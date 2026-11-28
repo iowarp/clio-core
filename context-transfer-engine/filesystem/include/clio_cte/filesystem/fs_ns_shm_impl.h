@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <mutex>
 #if !defined(_WIN32)
 #include <unistd.h>  // getuid, getgid: the root directory's owner
@@ -88,7 +89,14 @@ inline NsCrashCfg &NsCrash() {
 }
 inline void NsCrashHit(int point) {
   NsCrashCfg &c = NsCrash();
-  if (c.point_ == point && c.left_ != 0 && --c.left_ == 0) ::raise(SIGKILL);
+  if (c.point_ == point && c.left_ != 0 && --c.left_ == 0) {
+    // Die with no cleanup, as a crashed client does.
+#if defined(SIGKILL)
+    ::raise(SIGKILL);
+#else
+    std::_Exit(137);  // no SIGKILL (Windows)
+#endif
+  }
 }
 
 /** Back off while waiting on the namespace lock (spin, yield, then sleep). */
