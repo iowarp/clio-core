@@ -121,7 +121,14 @@ inline CrashCfg &Crash() {
 inline void CrashPointHit(int point) {
   CrashCfg &c = Crash();
   if (c.point_ != point) return;
-  if (c.left_.fetch_sub(1) == 1) ::raise(SIGKILL);
+  if (c.left_.fetch_sub(1) == 1) {
+    // Die with no cleanup, as a crashed client does.
+#if defined(SIGKILL)
+    ::raise(SIGKILL);
+#else
+    std::_Exit(137);  // no SIGKILL (Windows)
+#endif
+  }
 }
 
 /** Segments mapped in this process (by root address): a thread retiring
