@@ -692,6 +692,26 @@ class Client : public clio::run::ContainerClient {
   /** @return true when connected to a ready cache segment */
   bool HasCache() const { return cache_ != nullptr && cache_->Ready(); }
 
+  /**
+   * Writes of one blob still buffered in the shared-memory cache: logged by
+   * a put and not yet landed at the blob's home (wbegin_ - retired_).
+   * @param tag_id tag of the blob
+   * @param blob_name blob name
+   * @return the count; 0 when no cache is connected or the blob is not held
+   */
+  clio::run::u32 CachedPending(const TagId &tag_id,
+                               const std::string &blob_name) {
+    if (!HasCache()) return 0;
+    return cache_->BlobPending(tag_id.major_, tag_id.minor_, blob_name.data(),
+                               blob_name.size());
+  }
+
+  /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
+   *  a cache. */
+  void KickCacheFlusher() {
+    if (HasCache()) cache_->KickFlusher();
+  }
+
   /** @return the keys of the connected cache (zero when not connected) */
   const ShmCacheKeys &CacheKeys() const { return cache_keys_; }
 

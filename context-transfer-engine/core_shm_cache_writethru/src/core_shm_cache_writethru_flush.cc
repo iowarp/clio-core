@@ -668,6 +668,11 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
     auto *worker = CLIO_CUR_WORKER;
     if (worker != nullptr) {
       flusher_lane_.store(worker->GetLane(), std::memory_order_release);
+      clio::run::TaskLane *lane = worker->GetLane();
+      if (view_.Ready() && lane != nullptr && lane->GetTid() > 0) {
+        view_.SetFlusherThread(static_cast<std::int32_t>(getpid()),
+                               static_cast<std::int32_t>(lane->GetTid()));
+      }
     }
   }
   if (view_.Ready()) {

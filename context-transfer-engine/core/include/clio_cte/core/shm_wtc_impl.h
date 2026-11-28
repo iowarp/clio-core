@@ -1241,6 +1241,16 @@ inline Status View::TryGetSize(u32 tag_major, u32 tag_minor, const char *name,
   return Status::kOk;
 }
 
+inline void View::KickFlusher() const {
+  if (root_ == nullptr) return;
+  const i32 tid = root_->flusher_tid_.load(std::memory_order_acquire);
+  const i32 pid = root_->flusher_pid_.load(std::memory_order_relaxed);
+  if (tid <= 0 || pid <= 0) return;
+  // The worker's event loop takes SIGUSR1 as its wakeup (signalfd); a thread
+  // that already exited makes this fail with ESRCH, which is harmless.
+  (void)syscall(SYS_tgkill, pid, tid, SIGUSR1);
+}
+
 inline u32 View::BlobPending(u32 tag_major, u32 tag_minor, const char *name,
                              size_t name_len) {
   if (name_len > kMaxBlobName) {

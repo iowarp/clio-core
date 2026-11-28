@@ -119,6 +119,7 @@ void EncResp(const Runtime::FsResp &r, std::string *out) {
   e.Str(r.str_);
   e.U64(r.reg_);
   e.Str(r.deltas_);
+  e.Str(r.opened_);
 }
 
 /** Decode a response. @return false on a malformed buffer */
@@ -127,10 +128,20 @@ bool DecResp(const std::string &s, Runtime::FsResp *r) {
   return d.U32(&r->rc_) && d.U64(&r->id_) && d.U32(&r->type_) &&
          d.U64(&r->old_id_) && d.U32(&r->old_type_) && d.U32(&r->created_) &&
          d.U64(&r->handle_) && Runtime::DecodeAttr(d, &r->attr_) && d.Str(&r->str_) &&
-         d.U64(&r->reg_) && d.Str(&r->deltas_);
+         d.U64(&r->reg_) && d.Str(&r->deltas_) && d.Str(&r->opened_);
 }
 
 }  // namespace
+
+std::string Runtime::EncodeResp(const FsResp &r) {
+  std::string out;
+  EncResp(r, &out);
+  return out;
+}
+
+bool Runtime::DecodeResp(const std::string &s, FsResp *r) {
+  return DecResp(s, r);
+}
 
 void Runtime::EncodeAttr(FsEnc &e, const FsAttr &a) {
   e.U64(a.id_);
@@ -315,6 +326,9 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
       break;
     case kTablePush: rc = ApplyTablePush(req); break;
     case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
+    case kTableMirrorRam: rc = ApplyRamMirror(req); break;
+    case kTableBgImage: CLIO_CO_AWAIT(WriteDeferredImages()); break;
+    case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));
       rc = static_cast<int>(resp.rc_);
@@ -385,6 +399,7 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
       std::lock_guard<std::mutex> g(meta_mu_);
       InodeAttrLocked(*fi, &resp.attr_);
       resp.str_ = fi->symlink_;
+      resp.reg_ = fi->push_seq_;  // orders this copy against later pushes
       // A stat from another container caches the result: register it, so
       // every later change reaches it before being acknowledged.
       const clio::run::u32 who = static_cast<clio::run::u32>(req.a_);
@@ -1460,14 +1475,38 @@ void Runtime::PublishName(clio::cte::core::TagNameOp op,
   clio::cte::core::EncodeTagNameOp(&tn_batch_, op, id, 0, name, name2);
 }
 
+void Runtime::KickNameFlush() {
+  if (tn_flushing_.load(std::memory_order_acquire)) return;  // it will see ours
+  {
+    std::lock_guard<std::mutex> g(tn_mu_);
+    if (tn_batch_.empty()) return;
+  }
+  ParkPush(SendShard(container_id_, kTableTnFlush, FsReq()));
+}
+
 clio::run::TaskResume Runtime::FlushNames() {
   CLIO_TASK_BODY_BEGIN
+  // One sender at a time: two batches in flight could land out of order (an
+  // add after the remove that followed it). The sender loops until the queue
+  // is empty, so a publisher that finds it busy needs to do nothing.
+  if (tn_flushing_.exchange(true, std::memory_order_acq_rel)) CLIO_CO_RETURN;
+  for (;;) {
   std::string batch;
   {
     std::lock_guard<std::mutex> g(tn_mu_);
     batch.swap(tn_batch_);
   }
-  if (!batch.empty()) {
+  if (batch.empty()) {
+    tn_flushing_.store(false, std::memory_order_release);
+    // A publish between the swap and the store saw us sending: take it.
+    {
+      std::lock_guard<std::mutex> g(tn_mu_);
+      if (tn_batch_.empty()) break;
+    }
+    if (tn_flushing_.exchange(true, std::memory_order_acq_rel)) break;
+    continue;
+  }
+  {
     // One batched core call; the local CTE sends each step to the container
     // holding that name or tag. A call that fails outright is retried by the
     // next flush (#1182); every step is idempotent, so re-sending is harmless.
@@ -1507,6 +1546,13 @@ clio::run::TaskResume Runtime::FlushNames() {
       std::lock_guard<std::mutex> g(tn_mu_);
       tn_batch_.insert(0, again);  // ahead of what was published since
     }
+    if (!again.empty()) {
+      // Not all landed: stop here (no busy retry); the periodic drain
+      // resends it, still ahead of anything published since.
+      tn_flushing_.store(false, std::memory_order_release);
+      break;
+    }
+  }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

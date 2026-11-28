@@ -197,7 +197,12 @@ FsSsize Client::WritePages(const clio::cte::core::TagId &tag,
     done += n;
   }
   const clio::run::u64 end = off + done;
-  if (done > 0) UnsyncedNote(tag);
+  if (done > 0) {
+    UnsyncedNote(tag);
+    if (cte->HasCache()) {
+      UnlandedNote(tag, off / kFsPageSize, (off + done - 1) / kFsPageSize);
+    }
+  }
   const clio::run::u64 wtime =
       static_cast<clio::run::u64>(clio::cte::core::GetWallTimeNs());
   *size_recorded = shm_fs_root_ != nullptr &&
@@ -1374,6 +1379,100 @@ bool UnsyncedTake(const clio::cte::core::TagId &tag,
   return true;
 }
 }  // namespace
+
+namespace {
+/** Per tag: the page span written since its last WaitPagesLanded. */
+std::mutex &UnlandedMu() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<clio::run::u64,
+                   std::pair<clio::run::u64, clio::run::u64>> &Unlanded() {
+  static std::unordered_map<clio::run::u64,
+                            std::pair<clio::run::u64, clio::run::u64>> m;
+  return m;
+}
+}  // namespace
+
+void Client::UnlandedNote(const clio::cte::core::TagId &tag,
+                          clio::run::u64 first, clio::run::u64 last) {
+  if (tag.IsNull()) return;
+  std::lock_guard<std::mutex> g(UnlandedMu());
+  auto it = Unlanded().find(PackTag(tag));
+  if (it == Unlanded().end()) {
+    Unlanded().emplace(PackTag(tag), std::make_pair(first, last));
+  } else {
+    it->second.first = std::min(it->second.first, first);
+    it->second.second = std::max(it->second.second, last);
+  }
+}
+
+int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
+  if (tag.IsNull()) return 0;
+  std::pair<clio::run::u64, clio::run::u64> span;
+  {
+    std::lock_guard<std::mutex> g(UnlandedMu());
+    auto it = Unlanded().find(PackTag(tag));
+    if (it == Unlanded().end()) return 0;
+    span = it->second;
+    Unlanded().erase(it);  // a write racing this barrier notes a new span
+  }
+  auto *cte = Cte();
+  constexpr double kLandDeadlineMs = 30000.0;
+  constexpr int kLandPollUs = 20;
+  constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
+  const auto t0 = std::chrono::steady_clock::now();
+  // CLIO_LAND_TRACE=1: every 1000 barriers, log their mean wait and polls.
+  static const bool trace = [] {
+    const char *e = std::getenv("CLIO_LAND_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  static std::atomic<clio::run::u64> n_calls{0}, n_waited{0}, wait_us{0},
+      polls{0};
+  struct TraceOnExit {
+    bool on;
+    std::chrono::steady_clock::time_point t0;
+    clio::run::u64 my_polls = 0;
+    ~TraceOnExit() {
+      if (!on) return;
+      const auto us = static_cast<clio::run::u64>(
+          std::chrono::duration<double, std::micro>(
+              std::chrono::steady_clock::now() - t0).count());
+      if (my_polls != 0) n_waited.fetch_add(1);
+      wait_us.fetch_add(us);
+      polls.fetch_add(my_polls);
+      const clio::run::u64 n = n_calls.fetch_add(1) + 1;
+      if (n % 1000 == 0) {
+        HLOG(kInfo, "[LAND] {} barriers: {} waited, mean {} us, {} polls/barrier",
+             n, n_waited.load(), wait_us.load() / n, polls.load() / n);
+      }
+    }
+  } tr{trace, t0};
+  for (clio::run::u64 pg = span.first; pg <= span.second; ++pg) {
+    const std::string name = PageName(pg * kFsPageSize);
+    // The flusher's worker may be parked (a put wakes nothing): wake it on
+    // the first miss, and again about every millisecond after.
+    int since_kick = -1;
+    while (cte->CachedPending(tag, name) != 0) {
+      if (since_kick < 0 || since_kick >= kKickEveryPolls) {
+        cte->KickCacheFlusher();
+        since_kick = 0;
+      }
+      ++since_kick;
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+      if (ms >= kLandDeadlineMs) {
+        HLOG(kError, "filesystem: page {} of tag {}.{} did not land in {} ms",
+             pg, tag.major_, tag.minor_, kLandDeadlineMs);
+        UnlandedNote(tag, pg, span.second);  // still owed
+        return EIO;
+      }
+      ++tr.my_polls;
+      std::this_thread::sleep_for(std::chrono::microseconds(kLandPollUs));
+    }
+  }
+  return 0;
+}
 
 void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return;

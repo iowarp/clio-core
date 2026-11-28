@@ -84,6 +84,7 @@ namespace clio::cte::core::wtc {
 
 using u32 = clio::run::u32;
 using u64 = clio::run::u64;
+using i32 = std::int32_t;
 using WtcAlloc = CLIO_TASK_ALLOC_T;
 
 /** Pool id of the default-compose shm write-through cache. */
@@ -386,7 +387,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 14;
+  static constexpr u32 kVersion = 15;
 
   u64 magic_;
   u32 version_;
@@ -433,6 +434,13 @@ struct Root {
    *  invalidate copies THROUGH the home, so while it is down a copy here
    *  could go stale unseen (reads of old bytes during and after a failure). */
   std::atomic<u64> dead_homes_;
+  /** Where clients wake the flusher: the runtime's pid and the thread id of
+   *  the worker running FlushLog (0: unknown), republished on every run.
+   *  A put wakes no worker (it is not a task), and an idle worker parks for
+   *  up to max_sleep, so a client that must wait for its ranges to land
+   *  signals it (KickFlusher) instead of waiting out the park. */
+  std::atomic<i32> flusher_pid_;
+  std::atomic<i32> flusher_tid_;
   std::atomic<u32> num_homes_;     /**< containers homes are hashed over */
   u32 homes_pad_;
   u32 md_only_;                    /**< metadata only: no blob bytes */
@@ -667,6 +675,22 @@ class View {
   /** Pending (unflushed) ranges of one blob; 0 if unknown. */
   u32 BlobPending(u32 tag_major, u32 tag_minor, const char *name,
                   size_t name_len);
+
+  /**
+   * Wake the runtime's flusher worker if it is parked (SIGUSR1 to the thread
+   * FlushLog last ran on). Safe to call from any process of the same user;
+   * a no-op until the runtime published the thread.
+   */
+  void KickFlusher() const;
+  /**
+   * Record the thread FlushLog runs on (runtime side).
+   * @param pid the runtime's pid
+   * @param tid the worker thread id
+   */
+  void SetFlusherThread(i32 pid, i32 tid) {
+    root_->flusher_pid_.store(pid, std::memory_order_relaxed);
+    root_->flusher_tid_.store(tid, std::memory_order_release);
+  }
 
   /** True when the flusher has completed at least `target` ranges. */
   bool FlushedThrough(u64 target) const {

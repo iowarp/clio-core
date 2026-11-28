@@ -134,6 +134,13 @@ clio::cte::core::Context MetaCtx(bool volatile_only) {
 // Homes and blob I/O
 // ===========================================================================
 
+clio::run::u32 Runtime::NaturalBlockOwner(clio::run::u64 dir,
+                                          clio::run::u32 k) {
+  const clio::run::u32 n = NumContainers();
+  if (n <= 1) return 0;
+  return clio::cte::core::BlobHash(FsUnpack(dir), TableBlockName(k)) % n;
+}
+
 clio::run::u32 Runtime::BlockHome(clio::run::u64 dir, clio::run::u32 k) {
   const clio::run::u32 n = NumContainers();
   if (n <= 1) return 0;
@@ -157,8 +164,34 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
       // Nothing in this journal: either a stand-in for a dead home (the
       // block is in that node's journal and in its replicated CTE mirror,
       // #1263) or a block that does not exist. The CTE read tells them
-      // apart: only "no such blob" is ENOENT.
+      // apart: only "no such blob" is ENOENT. The home's RAM mirror here
+      // (kTableMirrorRam) may be newer than the CTE image, which it writes
+      // in the background: take the newer.
       CLIO_CO_AWAIT(ReadBlockCte(dir, k, out, rc));
+      if (TakeRamMirror(dir, k, rc == 0 ? out->version_ : 0, out)) rc = 0;
+      // The home reloading after a rejoin notice: the journal index only
+      // holds blocks from the startup replay, so a block this incarnation
+      // already loaded (and dropped on the notice) lands here too. Its
+      // stand-in's copy may be the newest, and the CTE copy may be missing
+      // while the replication hand-back is still running: ask the stand-in,
+      // as the journaled path does (#1322). Answering ENOENT there made the
+      // home recreate the block empty and lose every entry
+      // (partitioned_cache_not_stale).
+      if ((rc == 0 || rc == ENOENT) && NumContainers() > 1 &&
+          NaturalBlockOwner(dir, k) == container_id_ &&
+          BlockHome(dir, k) == container_id_ &&
+          SteadyMs() < standin_until_ms_.load(std::memory_order_acquire)) {
+        auto si_copy = std::make_shared<InodeTableBlock>();
+        int si_rc = 0;
+        CLIO_CO_AWAIT(ReadBlockStandIn(dir, k, si_copy.get(), si_rc));
+        if (si_rc == 0 && (rc == ENOENT || si_copy->version_ > out->version_)) {
+          HLOG(kWarning, "filesystem: block {}/{} took the stand-in's copy "
+               "(version {}; the journal index had none, CTE rc {})", dir, k,
+               si_copy->version_, rc);
+          *out = std::move(*si_copy);
+          rc = 0;
+        }
+      }
       CLIO_CO_RETURN;
     }
     if (rc != 0) CLIO_CO_RETURN;
@@ -473,6 +506,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       if (it != blocks_.end() && it->second == expired &&
           !expired->committing_) {
         blocks_.erase(it);  // the home moved: load it from the new one
+        BumpDirGenGlobal();
       }
       continue;
     }
@@ -495,6 +529,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
             handback_[key] = {EncodeTableBlock(s.blk_, false), SteadyMs()};
           }
           blocks_.erase(it);
+          BumpDirGenGlobal();
         }
       }
       const char *stage = "";
@@ -591,13 +626,19 @@ void Runtime::DropHomeBlocksAfterFailover() {
         ++it;
         continue;
       }
-      if (s.committing_ || s.splitting_ || s.persist_dirty_ ||
-          s.blob_image_due_ || !s.unpushed_.empty()) {
+      // An image owed only because a commit deferred it is no unwritten
+      // change: the journal holds it, and the stand-in started from its RAM
+      // copy. Keeping such a block lost every entry the stand-in made
+      // (failover_reload_keeps_entries).
+      const bool image_owed = s.blob_image_due_ && !s.bg_deferred_;
+      if (s.committing_ || s.splitting_ || s.persist_dirty_ || image_owed ||
+          !s.unpushed_.empty()) {
         ++kept;
         ++it;
         continue;
       }
       it = blocks_.erase(it);
+      BumpDirGenGlobal();
       ++dropped;
     }
   }
@@ -859,6 +900,125 @@ clio::run::TaskResume Runtime::ServeBlockFetch(const FsReq &req,
   CLIO_TASK_BODY_END
 }
 
+clio::run::u32 Runtime::LiveSuccessor() {
+  const clio::run::u32 n = NumContainers();
+  for (clio::run::u32 i = 1; i < n; ++i) {
+    const clio::run::u32 cand = (container_id_ + i) % n;
+    if (clio::cte::core::ContainerNodeAlive(pool_id_, cand)) return cand;
+  }
+  return container_id_;
+}
+
+int Runtime::ApplyRamMirror(const FsReq &req) {
+  const TableBlockKey key{req.dir_id_, req.block_};
+  std::lock_guard<std::mutex> g(ns_mu_);
+  auto &m = ram_mirror_[key];
+  if (req.b_ >= m.first) m = {req.b_, req.str_};
+  return 0;
+}
+
+bool Runtime::TakeRamMirror(clio::run::u64 dir, clio::run::u32 k,
+                            clio::run::u64 have_version, InodeTableBlock *out) {
+  std::string img;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = ram_mirror_.find(TableBlockKey{dir, k});
+    if (it == ram_mirror_.end() || it->second.first <= have_version) {
+      return false;
+    }
+    img = it->second.second;
+  }
+  InodeTableBlock b;
+  if (!DecodeTableBlock(img.data(), img.size(), &b) || b.dir_ != dir ||
+      b.index_ != k) {
+    return false;
+  }
+  *out = std::move(b);
+  return true;
+}
+
+bool Runtime::DeferredWritesSafe() {
+  // A rejoin notice not yet acted on: a peer held this node dead, so a stand-in
+  // may have written newer images of its blocks (the reload sorts it out).
+  if (CLIO_IPC->HeldDeadSeq() !=
+      seen_held_dead_seq_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  // A peer this node cannot see: this node may be the one cut off, and its
+  // blocks already failed over.
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    if (c != container_id_ &&
+        !clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+clio::run::TaskResume Runtime::WriteDeferredImages() {
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Membership unsettled: write nothing and keep what is due. A home that
+    // was cut off must never write its image over one a stand-in wrote while
+    // it was failed over (failover_reload_keeps_entries lost every entry the
+    // stand-in made); its blocks are reloaded on the rejoin notice.
+    if (!DeferredWritesSafe()) CLIO_CO_RETURN;
+    std::vector<TableBlockKey> due;
+    {
+      std::lock_guard<std::mutex> g(ns_mu_);
+      due.assign(bg_due_.begin(), bg_due_.end());
+      bg_due_.clear();
+    }
+    for (const TableBlockKey &key : due) {
+      BlockBlobWrite image;
+      clio::run::u64 ver = 0;
+      std::shared_ptr<TableBlockSlot> slot;
+      {
+        std::lock_guard<std::mutex> g(ns_mu_);
+        auto it = blocks_.find(key);
+        if (it == blocks_.end() || !it->second->home_) continue;
+        slot = it->second;
+        image = MakeImageWrite(slot->blk_);
+        ver = slot->blk_.version_;
+      }
+      // Fence: the stored image must not be newer than ours (written by a
+      // stand-in this node never heard of); then it is the truth, not ours.
+      {
+        InodeTableBlock stored;
+        int rrc = 0;
+        CLIO_CO_AWAIT(ReadBlockCte(key.dir_, key.index_, &stored, rrc));
+        if (rrc == 0 && stored.version_ > ver) {
+          HLOG(kWarning, "filesystem: block {}/{} stored at version {} is newer "
+               "than this home's {}: not overwriting it", key.dir_,
+               key.index_, stored.version_, ver);
+          continue;
+        }
+        if (rrc != 0 && rrc != ENOENT) {
+          std::lock_guard<std::mutex> g(ns_mu_);
+          bg_due_.insert(key);  // could not check: next sweep
+          continue;
+        }
+      }
+      if (!DeferredWritesSafe()) {
+        std::lock_guard<std::mutex> g(ns_mu_);
+        bg_due_.insert(key);
+        continue;
+      }
+      int rc = 0;
+      CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
+      std::lock_guard<std::mutex> g(ns_mu_);
+      if (rc == 0 && slot->blk_.version_ == ver) {
+        SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
+        slot->bg_deferred_ = false;
+      } else {
+        bg_due_.insert(key);  // changed meanwhile, or failed: next sweep
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 int Runtime::ServeStandInFetch(const FsReq &req, FsResp &resp) {
   // issue #1322: a returning home asks the container that served its block
   // while it was away. The newest copy is that container's in-memory home
@@ -909,18 +1069,47 @@ int Runtime::ApplyTablePush(const FsReq &req) {
       continue;
     }
     InodeTableBlock &b = it->second->blk_;
+    // Client copies of this directory (and, for a directory row, of every
+    // path through it) are stale once the push is applied (fs_dir_gen.h).
+    // Only a directory row going away changes paths through it (global);
+    // every other change invalidates just its own name (row generation).
+    bool dir_row = x.kind_ == TableDeltaKind::kDrop;
+    for (const TableDeltaOp &op : x.ops_) {
+      BumpRowGen(x.dir_, op.key_);
+      if (!op.present_) {
+        auto old = b.rows_.find(op.key_);
+        dir_row = dir_row || op.row_.type_ == kFsTypeDir ||
+                  (old != b.rows_.end() && old->second.type_ == kFsTypeDir);
+      }
+    }
     if (x.kind_ == TableDeltaKind::kDrop) {
       blocks_.erase(it);
     } else if (x.kind_ == TableDeltaKind::kSnapshot) {
       InodeTableBlock nb;
       if (DecodeTableBlock(x.snapshot_.data(), x.snapshot_.size(), &nb)) {
+        // Every name that differs is a change: removed, added or replaced.
+        for (const auto &kv : b.rows_) {
+          auto nt = nb.rows_.find(kv.first);
+          if (nt == nb.rows_.end() || nt->second.id_ != kv.second.id_ ||
+              nt->second.state_ != kv.second.state_) {
+            BumpRowGen(x.dir_, kv.first);
+            if (kv.second.type_ == kFsTypeDir) dir_row = true;
+          }
+        }
+        for (const auto &kv : nb.rows_) {
+          if (b.rows_.count(kv.first) == 0) BumpRowGen(x.dir_, kv.first);
+        }
         b = std::move(nb);
       } else {
         blocks_.erase(it);
+        dir_row = true;
       }
     } else if (x.new_version_ > b.version_ && !ApplyTableOps(&b, x)) {
       blocks_.erase(it);  // missed a change: refetch on next use
+      dir_row = true;
     }
+    BumpDirGen(x.dir_);
+    if (dir_row) BumpDirGenGlobal();
   }
   return missing ? ENOENT : 0;
 }
@@ -953,6 +1142,18 @@ TableDelta SnapshotDelta(const InodeTableBlock &b) {
 clio::run::u64 Runtime::RecordChangeLocked(TableBlockSlot &slot, TableDelta delta,
                                            bool persisted) {
   InodeTableBlock &b = slot.blk_;
+  // Applied here already (the caller changed the block): client copies of
+  // this directory's attributes, and of every path through a changed
+  // directory row, go stale before the change can be acknowledged.
+  BumpDirGen(b.dir_);
+  bool dir_gone = false;
+  for (const TableDeltaOp &op : delta.ops_) {
+    BumpRowGen(b.dir_, op.key_);
+    // A removed directory row changes every path through it. Removals carry
+    // the removed row's type; a split's moves carry none (paths unchanged).
+    dir_gone = dir_gone || (!op.present_ && op.row_.type_ == kFsTypeDir);
+  }
+  if (dir_gone) BumpDirGenGlobal();
   delta.kind_ = TableDeltaKind::kOps;
   delta.dir_ = b.dir_;
   delta.index_ = b.index_;
@@ -1121,10 +1322,12 @@ void WarnIfSlowCommit(clio::run::u64 dir, clio::run::u32 k,
 
 clio::run::TaskResume Runtime::WriteCommitRecords(
     clio::run::u64 dir, clio::run::u32 k, BlockBlobWrite &blob, FsLogRec jtype,
-    const std::string &jrec, int &wrc, bool &mirror_failed, bool ev_timed) {
+    const std::string &jrec, int &wrc, bool &mirror_failed, bool ev_timed,
+    const std::string &ram_img, clio::run::u64 ram_version, bool *deferred) {
   CLIO_TASK_BODY_BEGIN
   wrc = 0;
   mirror_failed = false;
+  if (deferred != nullptr) *deferred = false;
   if (!dir_journal_) {
     // The blob is the only persistence.
     if (!blob.bytes_.empty()) {
@@ -1141,6 +1344,30 @@ clio::run::TaskResume Runtime::WriteCommitRecords(
     const unsigned long long ev_j0 = ev_timed ? ev::Now() : 0;
     wrc = JournalAppend(jtype, jrec);
     ev::Span(ev::kFsRowJournal, ev_j0, ev::Now());
+  }
+  if (wrc == 0 && !blob.bytes_.empty() && !ram_img.empty() &&
+      deferred != nullptr) {
+    // Replicated in RAM: the image goes to the failover successor (the
+    // stand-in if this node dies) and the CTE image follows in the
+    // background (kTableBgImage). The change is acknowledged once it is in
+    // the journal and in that copy: a single-node failure loses nothing.
+    const clio::run::u32 succ = LiveSuccessor();
+    if (succ != container_id_) {
+      FsReq mr;
+      mr.dir_id_ = dir;
+      mr.block_ = k;
+      mr.b_ = ram_version;
+      mr.str_ = ram_img;
+      FsResp mresp;
+      const unsigned long long ev_m0 = ev_timed ? ev::Now() : 0;
+      CLIO_CO_AWAIT(CallShard(succ, kTableMirrorRam, mr, mresp));
+      ev::Span(ev::kFsRowBlob, ev_m0, ev::Now());
+      if (mresp.rc_ == 0) {
+        *deferred = true;
+        CLIO_CO_RETURN;
+      }
+    }
+    // No successor answered: the CTE image is the only replica; write it.
   }
   if (wrc == 0 && !blob.bytes_.empty()) {
     int mrc = 0;
@@ -1258,7 +1485,10 @@ void Runtime::SettleMutationReply(const FsReq &req, FsResp &resp, bool lost) {
   if (!drop) return;
   std::lock_guard<std::mutex> g(ns_mu_);
   auto it = blocks_.find(TableBlockKey{req.dir_id_, req.block_});
-  if (it != blocks_.end() && !it->second->home_) blocks_.erase(it);
+  if (it != blocks_.end() && !it->second->home_) {
+    blocks_.erase(it);
+    BumpDirGenGlobal();  // the copy may lack a change
+  }
 }
 
 clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
@@ -1274,6 +1504,8 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     std::vector<TableDelta> deltas;
     BlockBlobWrite blob;  // what the blob gets: an image or an appended frame
     std::string jrec;
+    std::string ram_img;  // replicated-in-RAM image (multi-node, journaled)
+    bool deferred = false;  // the CTE image was left to kTableBgImage
     FsLogRec jtype = FsLogRec::kBlockDeltas;
     CommitPush push;  // who is pushed, and what
     std::map<clio::run::u32, clio::run::u64> reg;  // registrations pushed to
@@ -1296,6 +1528,15 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
         }
         deltas.swap(slot->unpushed_);
         TakePersistLocked(*slot, deltas, &blob, &jtype, &jrec);
+        // Only the block's natural home defers the CTE image: its own journal
+        // holds the change for its reload. A stand-in (the home failed over
+        // to this node) writes the image before acking: the healed home
+        // reloads from its journal and the CTE, never from this node's.
+        if (dir_journal_ && NumContainers() > 1 && !blob.bytes_.empty() &&
+            NaturalBlockOwner(dir, k) == container_id_ &&
+            DeferredWritesSafe()) {
+          ram_img = EncodeTableBlock(slot->blk_, true);  // this version's image
+        }
         reg = slot->holders_;
         if (slot->holders_unknown_) {
           resync = true;
@@ -1317,7 +1558,8 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     bool mirror_failed = false;
     const auto commit_t0 = std::chrono::steady_clock::now();
     CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, jtype, jrec, wrc,
-                                     mirror_failed, ev != nullptr));
+                                     mirror_failed, ev != nullptr, ram_img, v,
+                                     &deferred));
     if (TraceDirBlock()) {
       HLOG(kWarning, "[DIRBLOCK] commit {}/{} wrote {} of {} bytes (rc {})",
            dir, k,
@@ -1359,7 +1601,16 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
       }
       DropGoneHolders(gone, reg, &slot->holders_, &slot->holder_lease_ms_);
       SettleOwedLocked(*slot, push, pushed);
-      SettleBlobWriteLocked(*slot, blob, wrc, mirror_failed);
+      if (deferred) {
+        // The blob was not written: its next write is a full image, made by
+        // the background sweep (or by a commit that cannot mirror in RAM).
+        slot->blob_image_due_ = true;
+        slot->bg_deferred_ = true;
+        bg_due_.insert(TableBlockKey{dir, k});
+      } else {
+        SettleBlobWriteLocked(*slot, blob, wrc, mirror_failed);
+        slot->bg_deferred_ = slot->bg_deferred_ && slot->blob_image_due_;
+      }
       slot->durable_version_ = v;
       slot->committing_ = false;
     }
@@ -1488,8 +1739,10 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   }
   if (req.id_ != 0 && !mine) return ENOENT;  // replaced underneath us
   if (e.state_ == kRowPending && mine) {  // abort a reservation
+    InodeRow gone_row;
+    gone_row.type_ = e.type_;  // holders bump generations by the type
     b.rows_.erase(it);
-    dl.ops_.push_back({key, false, InodeRow()});
+    dl.ops_.push_back({key, false, gone_row});
     RecordChangeLocked(slot, dl, false);
     return 0;
   }
@@ -1512,9 +1765,11 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
     return 0;
   }
   const clio::run::u64 gone = e.id_;
+  InodeRow gone_row;
+  gone_row.type_ = e.type_;  // holders bump generations by the type
   b.rows_.erase(it);
   b.mtime_ = NowNs();
-  dl.ops_.push_back({key, false, InodeRow()});
+  dl.ops_.push_back({key, false, gone_row});
   RecordChangeLocked(slot, dl, true);
   if ((f & kRmNoTagName) == 0) {
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(gone),
@@ -1557,6 +1812,51 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
+  // kInsCreateOpen: create and open the new file inode here first (its
+  // record stored and mirrored before its name exists, as in the two-step
+  // create). Only this container's own ids: anything else is the sender's
+  // to do in two steps, with nothing stored here.
+  FsResp opened;
+  const bool create_open =
+      op == kTableInsert && (req.flags_ & kInsCreateOpen) != 0;
+  if (create_open) {
+    if (req.id_ == 0 || InodeOwner(req.id_) != container_id_) {
+      resp.rc_ = static_cast<clio::run::u32>(kFsNoCombine);
+      CLIO_CO_RETURN;
+    }
+    FsReq c;
+    c.id_ = req.id_;
+    c.mode_ = req.mode_;
+    c.dir_ = FsJoin(req.dir_, req.leaf_);
+    int orc = 0;
+    CLIO_CO_AWAIT(InodeCreateOpen(c, opened, orc));
+    if (orc != 0) {
+      resp.rc_ = static_cast<clio::run::u32>(
+          orc == kFsRedirect ? kFsNoCombine : orc);
+      CLIO_CO_RETURN;
+    }
+  }
+  CLIO_CO_AWAIT(RowMutationBody(op, req, resp));
+  if (create_open) {
+    if (resp.rc_ == 0 && resp.created_ != 0 && resp.id_ == req.id_) {
+      resp.opened_ = EncodeResp(opened);
+    } else {
+      // The name went elsewhere (or the insert failed): the inode was never
+      // published; take it back so the sender's retry starts clean.
+      FsReq d;
+      d.id_ = req.id_;
+      d.a_ = opened.handle_;
+      CLIO_CO_AWAIT(InodeDiscard(d));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
+                                               const FsReq &req,
+                                               FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
   // CLIO_EVLAT: this container is the block's home. fs_row_exec is the whole
   // mutation from here; row_ev collects its waits (fs_row_wait).
   ev::ScopedSpan ev_exec(ev::kFsRowExec);
@@ -1610,7 +1910,10 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
   resp.rc_ = static_cast<clio::run::u32>(rc);
   // The row's CTE tag name changes before the operation returns, so a later
   // operation on the inode always follows it.
-  CLIO_CO_AWAIT(FlushNames());
+  // Sent in the background, in order (KickNameFlush): the CTE's tag-name
+  // index trails the namespace by about one round trip. POSIX access never
+  // reads it; CTE-API name lookups may briefly miss a just-created name.
+  KickNameFlush();
   if (rc == 0 && op == kTableInsert) {
     const unsigned long long ev_s0 = ev::Now();
     CLIO_CO_AWAIT(SplitBlock(slot));
@@ -1849,7 +2152,10 @@ clio::run::TaskResume Runtime::DropBlock(const FsReq &req, FsResp &resp) {
   if (sealed != nullptr) {
     std::lock_guard<std::mutex> g(ns_mu_);
     auto it = blocks_.find(TableBlockKey{req.dir_id_, req.block_});
-    if (it != blocks_.end() && it->second == sealed) blocks_.erase(it);
+    if (it != blocks_.end() && it->second == sealed) {
+      blocks_.erase(it);
+      BumpDirGenGlobal();
+    }
   }
   if (!holders.empty()) {
     TableDelta x;
@@ -2213,7 +2519,8 @@ clio::run::TaskResume Runtime::ScanDirRange(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp) {
+clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp,
+                                       clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
   std::vector<clio::run::u32> blocks;
   int rc = 0;
@@ -2225,13 +2532,14 @@ clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp) {
     if (rc != 0) break;
     std::lock_guard<std::mutex> g(ns_mu_);
     newest = std::max(newest, slot->blk_.mtime_);
+    LowerLease(*slot, lease);
   }
   if (rc != 0) {
     resp = FsResp();
     resp.rc_ = static_cast<clio::run::u32>(rc);
     CLIO_CO_RETURN;
   }
-  CLIO_CO_AWAIT(StatInode(dir, resp));
+  CLIO_CO_AWAIT(StatInode(dir, resp, lease));
   if (resp.rc_ != 0) CLIO_CO_RETURN;
   // Creates and removes change the table, not the record (writing the
   // record on every create would serialize a directory's creates on its
@@ -2246,7 +2554,7 @@ clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp) {
 clio::run::TaskResume Runtime::WalkToBlock(clio::run::u64 dir,
                                            const std::string &key,
                                            std::shared_ptr<TableBlockSlot> &slot,
-                                           int &rc) {
+                                           int &rc, clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
   const clio::run::u64 h = TableHash(key);
   clio::run::u32 k = 0;
@@ -2257,6 +2565,7 @@ clio::run::TaskResume Runtime::WalkToBlock(clio::run::u64 dir,
     {
       std::lock_guard<std::mutex> g(ns_mu_);
       next = NextTableBlock(slot->blk_, h);
+      LowerLease(*slot, lease);
     }
     if (next == k) CLIO_CO_RETURN;
     k = next;
@@ -2268,11 +2577,12 @@ clio::run::TaskResume Runtime::WalkToBlock(clio::run::u64 dir,
 
 clio::run::TaskResume Runtime::LookupRow(clio::run::u64 dir,
                                          const std::string &name,
-                                         InodeRow &out, int &rc) {
+                                         InodeRow &out, int &rc,
+                                         clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
   const std::string key = KeyOf(name);
   std::shared_ptr<TableBlockSlot> slot;
-  CLIO_CO_AWAIT(WalkToBlock(dir, key, slot, rc));
+  CLIO_CO_AWAIT(WalkToBlock(dir, key, slot, rc, lease));
   if (rc != 0) CLIO_CO_RETURN;
   std::lock_guard<std::mutex> g(ns_mu_);
   auto it = slot->blk_.rows_.find(key);
@@ -2287,7 +2597,8 @@ clio::run::TaskResume Runtime::LookupRow(clio::run::u64 dir,
 
 clio::run::TaskResume Runtime::ResolvePath(const std::string &path,
                                            InodeRow &ent,
-                                           clio::run::u64 &parent, int &rc) {
+                                           clio::run::u64 &parent, int &rc,
+                                           clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   parent = 0;
@@ -2317,7 +2628,7 @@ clio::run::TaskResume Runtime::ResolvePath(const std::string &path,
     }
     parent = ent.id_;
     InodeRow next;
-    CLIO_CO_AWAIT(LookupRow(parent, comp, next, rc));
+    CLIO_CO_AWAIT(LookupRow(parent, comp, next, rc, lease));
     if (rc != 0) CLIO_CO_RETURN;
     ent = next;
   }
@@ -2373,6 +2684,7 @@ clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
       if (it != blocks_.end() && !it->second->home_ &&
           !it->second->committing_) {
         blocks_.erase(it);
+        BumpDirGenGlobal();
       }
     }
     CLIO_CO_AWAIT(clio::run::yield(std::min(20000.0, 100.0 * (attempt + 1))));

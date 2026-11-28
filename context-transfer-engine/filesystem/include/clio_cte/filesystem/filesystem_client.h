@@ -30,6 +30,7 @@
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/filesystem/fs_shard.h>
 #include <clio_cte/filesystem/fs_ns_shm.h>
+#include <clio_cte/filesystem/fs_dir_gen.h>
 #include <clio_cte/filesystem/shm_fs_cache.h>
 
 namespace clio::cte::filesystem {
@@ -151,6 +152,31 @@ class Client : public clio::cte::core::Client {
   // =========================================================================
 
   /** Attach this filesystem pool's cache root via the segment directory. */
+  /**
+   * This node's directory generation table (fs_dir_gen.h), attached on first
+   * use; retried while the runtime has not published it.
+   * @return the table, or nullptr (no metadata segment, not formatted yet)
+   */
+  const ShmDirGenRoot *DirGen() {
+    if (dir_gen_ != nullptr) return dir_gen_;
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc == nullptr) return nullptr;
+    auto *alloc = ipc->GetMetadataAllocator();
+    auto *dir = ipc->GetMetadataDirectory();
+    if (alloc == nullptr || dir == nullptr) return nullptr;
+    const clio::run::u64 off = dir->FindRoot(DirGenKey(pool_id_.ToU64()));
+    if (off == 0) return nullptr;
+    const auto *root = reinterpret_cast<const ShmDirGenRoot *>(
+        reinterpret_cast<const char *>(alloc) + off);
+    if (root->magic_ != ShmDirGenRoot::kMagic ||
+        root->version_ != ShmDirGenRoot::kVersion ||
+        root->ready_.load(std::memory_order_acquire) != 1) {
+      return nullptr;
+    }
+    dir_gen_ = root;
+    return dir_gen_;
+  }
+
   bool AttachShmCache() {
     shm_fs_root_ = nullptr;
     auto *ipc = CLIO_CPU_IPC;
@@ -1036,6 +1062,28 @@ class Client : public clio::cte::core::Client {
   static void UnsyncedNote(const clio::cte::core::TagId &tag);
 
   /**
+   * Close-to-open barrier for page writes buffered in the shared-memory
+   * cache: wait until every page of `tag` written through this client
+   * since the last barrier has landed at its home. A put into the cache
+   * returns before its flush lands, so without this an operation another
+   * node issues after close(2) -- a truncate, an overwrite -- could be
+   * applied first and then be overwritten by the late flush.
+   * @param tag the file's tag (null: nothing to wait for)
+   * @return 0, or EIO when the pages did not land within the deadline
+   */
+  int WaitPagesLanded(const clio::cte::core::TagId &tag);
+
+  /**
+   * Record that pages [first, last] of `tag` were written through the
+   * shared-memory cache (WaitPagesLanded waits for them).
+   * @param tag the file's tag
+   * @param first first page index written
+   * @param last last page index written
+   */
+  static void UnlandedNote(const clio::cte::core::TagId &tag,
+                           clio::run::u64 first, clio::run::u64 last);
+
+  /**
    * Make one tag durable (SyncTagDurable) and apply its unsynced-write
    * window (see UnsyncedNote).
    * @param tag the tag (null is a no-op)
@@ -1572,6 +1620,7 @@ class Client : public clio::cte::core::Client {
   // when caching is unavailable. Not owned: the runtime owns the segment and
   // may drop the cache at any time, which is why every read is validated.
   ShmFsCacheRoot *shm_fs_root_ = nullptr;
+  const ShmDirGenRoot *dir_gen_ = nullptr;  ///< see DirGen()
 
   // Bound by BindPools from the filesystem pool's own config.
   clio::cte::core::Client data_cte_;

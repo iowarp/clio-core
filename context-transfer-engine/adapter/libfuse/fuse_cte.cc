@@ -139,6 +139,10 @@ using namespace clio::cae::fuse;
 // Defined below, outside the anonymous namespace; used by fsync's size step.
 static clio::cte::stream::Client &StreamClient();
 static clio::run::u64 PackTag(const clio::cte::core::TagId &tag);
+/** Wait for a read's access-time update of `p` still in flight. */
+static void AtimeSettle(const std::string &p);
+/** Wait for every access-time update still in flight. */
+static void AtimeSettleAll();
 // A handle's read-ahead cache (CLIO_FUSE_READAHEAD_PAGES), defined with the
 // read path; RaInit reads the setting at mount.
 struct RaCache;
@@ -669,10 +673,33 @@ void TimesOverlayDropMtime(const std::string &p);
 struct DirAttrEntry {
   cte_stat_t st;
   std::chrono::steady_clock::time_point expiry;
+  // Generation mode (multi-node, fs_dir_gen.h): valid while the node's
+  // generations equal these and before lease_ms (steady ms), not by TTL.
+  bool gen = false;
+  clio::run::u64 g_global = 0;
+  clio::run::u64 g_slot = 0;
+  clio::run::u32 slot_idx = 0;
+  clio::run::u64 lease_ms = 0;
+  clio::run::u64 g_row = 0;     ///< the name's row generation
+  clio::run::u32 row_idx = 0;
+  bool negative = false;        ///< the name does not exist (ENOENT)
+  // A file: the runtime's attributes as reported, before this mount's own
+  // overlays (unpublished write size, times); they are applied on every hit,
+  // so this mount's writes need not drop the entry.
+  bool raw = false;
+  StatAttrs a;
 };
 std::mutex g_dir_attr_mtx;
 PathMap<DirAttrEntry> g_dir_attr;
 double g_dir_attr_ttl_s = 0.0;  ///< set at init; 0 disables the cache
+/** Multi-node: cache directory attributes under the runtime's directory
+ *  generations (CLIO_FUSE_DIR_GEN, default on; 0 disables). */
+bool g_dir_gen_on = false;
+/** Also files under the generations (CLIO_FUSE_FILE_GEN, default on with
+ *  g_dir_gen_on; 0 keeps every file stat a task). */
+bool g_file_attr_gen_on = false;
+/** Drop one path's cached attributes (file or directory); defined below. */
+static void AttrCacheDrop(const std::string &p);
 double g_entry_ttl_s = 0.0;  ///< kernel entry TTL, set at init (#1323)
 
 /**
@@ -730,11 +757,58 @@ static void PrefetchDrop(const std::string &p) {
   g_pf.erase(p);
 }
 
-static bool DirAttrLookup(const std::string &p, cte_stat_t *stbuf) {
-  if (g_dir_attr_ttl_s <= 0.0) return false;
-  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+/** Steady clock in ms, as the runtime's SteadyMs (same clock, same node). */
+static clio::run::u64 DirGenNowMs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+/**
+ * Fill a stat from a file's cached attributes with this mount's overlays
+ * applied now (unpublished write size, times); defined after
+ * FillStatFromAttrs.
+ * @param a the attributes as the runtime reported them
+ * @param p the path
+ * @param stbuf receives the stat
+ */
+static void ApplyOverlays(const StatAttrs &a, const std::string &p,
+                          cte_stat_t *stbuf);
+
+static bool DirAttrLookup(const std::string &p, cte_stat_t *stbuf,
+                          bool *negative = nullptr) {
+  if (negative != nullptr) *negative = false;
+  if (g_dir_attr_ttl_s <= 0.0 && !g_dir_gen_on) return false;
+  std::unique_lock<std::mutex> lk(g_dir_attr_mtx);
   auto it = g_dir_attr.find(p);
   if (it == g_dir_attr.end()) return false;
+  if (it->second.gen) {
+    const clio::cte::filesystem::ShmDirGenRoot *dg =
+        CLIO_CFS_CLIENT->DirGen();
+    const DirAttrEntry &e = it->second;
+    if (dg == nullptr || DirGenNowMs() >= e.lease_ms ||
+        dg->global_.load(std::memory_order_acquire) != e.g_global ||
+        dg->slot_[e.row_idx].load(std::memory_order_acquire) != e.g_row ||
+        (!e.negative &&
+         dg->slot_[e.slot_idx].load(std::memory_order_acquire) != e.g_slot)) {
+      g_dir_attr.erase(it);
+      return false;
+    }
+    if (e.negative) {
+      if (negative == nullptr) return false;  // caller wants attributes only
+      *negative = true;
+      return true;
+    }
+    if (e.raw) {
+      const StatAttrs a = e.a;
+      lk.unlock();  // the overlays take their own locks
+      ApplyOverlays(a, p, stbuf);
+      return true;
+    }
+    *stbuf = e.st;
+    return true;
+  }
   if (std::chrono::steady_clock::now() >= it->second.expiry) {
     g_dir_attr.erase(it);
     return false;
@@ -757,6 +831,44 @@ static void DirAttrStore(const std::string &p, const cte_stat_t &st) {
   g_dir_attr[p] = DirAttrEntry{st, std::chrono::steady_clock::now() + ttl};
 }
 
+/**
+ * Remember a directory's attributes under the generations the runtime read
+ * them at (multi-node; see DirAttrEntry).
+ * @param p the directory path
+ * @param st its attributes
+ * @param t the getattr reply (dgen_* fields)
+ */
+static void DirAttrStoreGen(const std::string &p, const cte_stat_t &st,
+                            const clio::cte::filesystem::GetattrTask *t,
+                            const StatAttrs *raw = nullptr) {
+  if (!g_dir_gen_on || t->dgen_lease_ms_ == 0) return;
+  DirAttrEntry e;
+  e.st = st;
+  if (raw != nullptr) {
+    e.raw = true;
+    e.a = *raw;
+  }
+  e.gen = true;
+  e.g_global = t->dgen_global_;
+  e.g_slot = t->dgen_slot_;
+  e.slot_idx = t->dgen_slot_idx_ &
+               (clio::cte::filesystem::ShmDirGenRoot::kSlots - 1);
+  e.lease_ms = t->dgen_lease_ms_;
+  e.g_row = t->dgen_row_;
+  e.row_idx = t->dgen_row_idx_ &
+              (clio::cte::filesystem::ShmDirGenRoot::kSlots - 1);
+  e.negative = t->exists_ == 0;
+  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+  if (g_dir_attr.size() > 65536) g_dir_attr.clear();  // bound it
+  g_dir_attr[p] = e;
+}
+
+static void AttrCacheDrop(const std::string &p) {
+  if (!g_dir_gen_on && g_dir_attr_ttl_s <= 0.0) return;
+  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+  g_dir_attr.erase(p);
+}
+
 /** Drop every cached directory attribute (a rename moves whole subtrees). */
 static void DirAttrClear() {
   std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
@@ -770,7 +882,7 @@ static void DirAttrClear() {
  */
 static void DirAttrInvalidate(const std::string &p) {
   PrefetchDrop(p);
-  if (g_dir_attr_ttl_s <= 0.0) return;
+  if (g_dir_attr_ttl_s <= 0.0 && !g_dir_gen_on) return;
   std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
   g_dir_attr.erase(p);
   const size_t slash = p.find_last_of('/');
@@ -1046,6 +1158,7 @@ PathMap<TimesOverlay> g_times_overlay;
 
 void TimesOverlaySet(const std::string &p, clio::run::u64 a,
                      clio::run::u64 m, clio::run::u64 c) {
+  AttrCacheDrop(p);
   std::lock_guard<std::mutex> lk(g_to_mtx);
   g_times_overlay[p] = TimesOverlay{a, m, c, std::chrono::steady_clock::now()};
 }
@@ -1468,6 +1581,15 @@ static void *cte_fuse_init(struct fuse_conn_info *conn,
       g_dir_attr_ttl_s = std::max(0.0, atof(dir_ttl_env));
     }
   }
+  // Multi-node without a TTL cache: directory attributes are reused under
+  // the runtime's generations, which invalidate them exactly (fs_dir_gen.h).
+  {
+    const char *e = getenv("CLIO_FUSE_DIR_GEN");
+    g_dir_gen_on = MultiNode() && g_dir_attr_ttl_s <= 0.0 &&
+                   (e == nullptr || *e != '0');
+    const char *ef = getenv("CLIO_FUSE_FILE_GEN");
+    g_file_attr_gen_on = g_dir_gen_on && (ef == nullptr || *ef != '0');
+  }
   cfg->negative_timeout = attr_ttl;
   // Writeback cache: OFF by default. Enabling it batches write()s in the
   // kernel page cache, but the kernel then requires the filesystem to be a
@@ -1798,6 +1920,13 @@ static void FillStatFromAttrs(const StatAttrs &a, const std::string &p,
   }
 }
 
+namespace {
+static void ApplyOverlays(const StatAttrs &a, const std::string &p,
+                          cte_stat_t *stbuf) {
+  FillStatFromAttrs(a, p, stbuf, SizeFloorFor(p));
+}
+}  // namespace
+
 /**
  * Fill a stat buffer from a Getattr reply (see FillStatFromAttrs).
  * @param t the Getattr reply (exists_ != 0)
@@ -1934,7 +2063,27 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
     return 0;
   }
 
-  if (DirAttrLookup(p, stbuf)) return 0;
+  // Profile split of getattr (CLIO_FUSE_PROFILE): directory cache hits, and
+  // the directory / file getattrs that still went to the runtime.
+  static clio::cte::fuse_profile::OpStat st_dir_hit("getattr_dir_hit");
+  static clio::cte::fuse_profile::OpStat st_dir_task("getattr_dir_task");
+  static clio::cte::fuse_profile::OpStat st_file_task("getattr_file_task");
+  static clio::cte::fuse_profile::OpStat st_file_hit("getattr_file_hit");
+  static clio::cte::fuse_profile::OpStat st_neg_hit("getattr_neg_hit");
+  AtimeSettle(p);  // a read's access-time update lands before it is observed
+  {
+    bool neg = false;
+    if (DirAttrLookup(p, stbuf, &neg)) {
+      if (neg) {
+        st_neg_hit.calls.fetch_add(1, std::memory_order_relaxed);
+        memset(stbuf, 0, sizeof(*stbuf));
+        return -ENOENT;
+      }
+      (S_ISDIR(stbuf->st_mode) ? st_dir_hit : st_file_hit)
+          .calls.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+  }
 
   // A tombstone in the filesystem's path mirror answers ENOENT with no task.
   auto *cfs = CLIO_CFS_CLIENT;
@@ -1984,8 +2133,19 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
   // Delegate to the filesystem chimod: it owns exists/is-dir/logical-size.
   // The size overlay is read first (see FillStatFromAttrs).
   const clio::run::u64 hw_floor = SizeFloorFor(p);
+  const auto ga_t0 = std::chrono::steady_clock::now();
   auto t = cfs->AsyncGetattr(p);
   t.Wait();
+  {
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - ga_t0).count());
+    static clio::cte::fuse_profile::OpStat st_neg_task("getattr_neg_task");
+    auto &st = t->exists_ == 0 ? st_neg_task
+                               : (t->is_dir_ != 0 ? st_dir_task : st_file_task);
+    st.calls.fetch_add(1, std::memory_order_relaxed);
+    st.ns.fetch_add(ns, std::memory_order_relaxed);
+  }
   // A lookup that FAILED (its directory block's home unreachable, a timeout)
   // is EIO, never ENOENT: "no such file" for an existing file invites the
   // application to create it again over the real one.
@@ -1993,10 +2153,36 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
     return FsErrno(t->GetReturnCode());
   }
   if (t->exists_ == 0) {
+    // Not there: reusable until the name changes on any node (row
+    // generation), like a positive answer.
+    if (g_file_attr_gen_on) DirAttrStoreGen(p, *stbuf, t.get());
     return -ENOENT;
   }
   FillStatFromGetattr(t.get(), p, stbuf, hw_floor);
-  if (S_ISDIR(stbuf->st_mode)) DirAttrStore(p, *stbuf);
+  if (S_ISDIR(stbuf->st_mode)) {
+    if (g_dir_attr_ttl_s > 0.0) {
+      DirAttrStore(p, *stbuf);
+    } else {
+      DirAttrStoreGen(p, *stbuf, t.get());
+    }
+  } else if (g_file_attr_gen_on) {
+    // A file's attributes, size included, are kept coherent the same way
+    // (its home pushes them before acknowledging a change). They are kept
+    // as reported, and this mount's own overlays are applied on each hit.
+    StatAttrs a;
+    a.is_dir = false;
+    a.is_symlink = t->is_symlink_ != 0;
+    a.size = t->size_;
+    a.ino = t->ino_;
+    a.ctime = t->ctime_;
+    a.mtime = t->mtime_;
+    a.atime = t->atime_;
+    a.uid = t->uid_;
+    a.gid = t->gid_;
+    a.mode = t->mode_;
+    a.nlink = t->nlink_;
+    DirAttrStoreGen(p, *stbuf, t.get(), &a);
+  }
   return 0;
 }
 
@@ -2055,6 +2241,18 @@ static int GetattrOpenHandle(CfsHandle *h, const std::string &hp,
  */
 static int OpenHandleSize(CfsHandle *h, const std::string &hp,
                           clio::run::u64 *size) {
+  // The coherent attribute cache (generations + lease): its size is the
+  // home's, with this mount's own unpublished writes applied. Only when the
+  // path still names this handle's inode.
+  if (g_file_attr_gen_on && !h->tag.IsNull()) {
+    cte_stat_t st;
+    bool neg = false;
+    if (DirAttrLookup(hp, &st, &neg) && !neg &&
+        static_cast<clio::run::u64>(st.st_ino) == PackTag(h->tag)) {
+      *size = static_cast<clio::run::u64>(st.st_size);
+      return 0;
+    }
+  }
   if (PathStillNamesHandle(h, hp)) {
     bool exists = false;
     CfsGetAttrCompat(CLIO_CFS_CLIENT, hp, &exists, size);
@@ -2330,6 +2528,7 @@ static int cte_fuse_getattr(const char *path, cte_stat_t *stbuf,
 
 int cte_fuse_utimens(const char *path_in, const cte_timespec_t tv[2],
                             struct fuse_file_info *fi) {
+  if (path_in != nullptr) AtimeSettle(path_in);
   g_setattr_epoch.fetch_add(1);  // attributes kept from a create are stale
   if (path_in != nullptr) DirAttrInvalidate(path_in);
   const std::string path_s = OpPath(path_in, fi);
@@ -3911,17 +4110,47 @@ static int MergeAppendsBeforeTruncate(const clio::cte::core::TagId &tag) {
  * @return 0, or a negative errno if the size (or the replication barrier)
  *         could not be published
  */
+/**
+ * Whether close(2) waits for this handle's buffered pages to land
+ * (CLIO_FUSE_CLOSE_LAND, default on; 0 is for measurement only: it breaks
+ * close-to-open across nodes).
+ * @return true when the landing barrier runs
+ */
+static bool CloseLandEnabled() {
+  static const bool v = [] {
+    const char *e = getenv("CLIO_FUSE_CLOSE_LAND");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
 static int PublishOnClose(CfsHandle *handle, const std::string &hp) {
   auto *cfs = CLIO_CFS_CLIENT;
   const clio::run::u64 hiwater = HiwaterFor(hp);
   const int aerr = FlushAppends(handle, hp);
   if (aerr != 0) return aerr;
-  if (hiwater == 0 || handle->tag.IsNull()) return 0;
-  auto t = cfs->AsyncAdvanceSize(
-      (static_cast<clio::run::u64>(handle->tag.major_) << 32) |
-          static_cast<clio::run::u64>(handle->tag.minor_),
-      hiwater, PushTimeFor(hp));
+  const bool publish = hiwater != 0 && !handle->tag.IsNull();
+  // The size goes to the inode's home while the pages land at theirs: both
+  // finish before close(2) returns, which is all close-to-open needs (a
+  // reader that opens after the close sees both), so they overlap.
+  clio::run::Future<clio::cte::filesystem::AdvanceSizeTask> t;
+  if (publish) {
+    t = cfs->AsyncAdvanceSize(
+        (static_cast<clio::run::u64>(handle->tag.major_) << 32) |
+            static_cast<clio::run::u64>(handle->tag.minor_),
+        hiwater, PushTimeFor(hp));
+  }
+  // Close-to-open: the bytes this mount buffered in the shared-memory cache
+  // land at their homes before close(2) returns. An operation another node
+  // issues afterwards (a truncate, an overwrite) could otherwise be applied
+  // first and then be overwritten by the late flush.
+  int lerr = 0;
+  if (!handle->tag.IsNull() && CloseLandEnabled()) {
+    lerr = cfs->WaitPagesLanded(handle->tag);
+  }
+  if (!publish) return lerr != 0 ? -lerr : 0;
   t.Wait();
+  if (lerr != 0) return -lerr;
   if (t->GetReturnCode() != 0) {
     HLOG(kError, "clio_cte_fuse: publishing the size of {} failed (rc {}); "
          "reporting EIO", hp, t->GetReturnCode());
@@ -4007,6 +4236,10 @@ int cte_fuse_flush(const char *path, struct fuse_file_info *fi) {
     // attrs and pages would keep the old size and bytes (write via b, then
     // stat/read via a saw the old file) until their TTL ran out.
     for (const auto &sib : LinkGroupSiblings(p)) InvalidatePath(sib);
+    // Other nodes see the bytes only once they land (see PublishOnClose).
+    if (MultiNode() && !handle->tag.IsNull() && CloseLandEnabled()) {
+      return -CLIO_CFS_CLIENT->WaitPagesLanded(handle->tag);
+    }
     return 0;
   }
   // A file with hard links takes the awaited path: its size and pages are
@@ -4196,6 +4429,52 @@ static AtimeMode AtimeModeOf() {
  * @param handle the open file
  * @param hp its current path
  */
+// Access-time updates a read sent and nobody has waited for yet, by path.
+// The read does not wait (it was a round trip to the inode's home on every
+// first read of an open: 1.5 ms of a 2 ms read of a small file); whatever
+// can observe the access time of that path first waits for it
+// (AtimeSettle): getattr, utimens, unlink, rename.
+std::mutex g_atime_mtx;
+std::unordered_map<std::string,
+                   std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>>>
+    g_atime_pending;
+std::atomic<size_t> g_atime_pending_n{0};
+
+/**
+ * Wait for the access-time updates still in flight for `p` (none: no cost
+ * beyond one atomic load).
+ * @param p the path
+ */
+static void AtimeSettle(const std::string &p) {
+  if (g_atime_pending_n.load(std::memory_order_acquire) == 0) return;
+  std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>> mine;
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    auto it = g_atime_pending.find(p);
+    if (it == g_atime_pending.end()) return;
+    mine.swap(it->second);
+    g_atime_pending.erase(it);
+    g_atime_pending_n.fetch_sub(mine.size(), std::memory_order_acq_rel);
+  }
+  for (auto &f : mine) f.Wait();
+}
+
+/** Wait for every access-time update in flight (a rename moves paths). */
+static void AtimeSettleAll() {
+  if (g_atime_pending_n.load(std::memory_order_acquire) == 0) return;
+  std::unordered_map<std::string,
+                     std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>>>
+      all;
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    all.swap(g_atime_pending);
+    g_atime_pending_n.store(0, std::memory_order_release);
+  }
+  for (auto &kv : all) {
+    for (auto &f : kv.second) f.Wait();
+  }
+}
+
 static void TouchAtimeOnRead(CfsHandle *handle, const std::string &hp) {
   const AtimeMode mode = AtimeModeOf();
   if (mode == AtimeMode::kOff || handle->atime_done.exchange(true)) return;
@@ -4204,7 +4483,24 @@ static void TouchAtimeOnRead(CfsHandle *handle, const std::string &hp) {
     flags |= clio::cte::filesystem::kUtimensAccessStrict;
   }
   auto t = CLIO_CFS_CLIENT->AsyncUtimens(hp, 0, 0, flags);
-  t.Wait();
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    // Bound what is kept: reap finished updates when the map grows.
+    if (g_atime_pending.size() > 4096) {
+      for (auto it = g_atime_pending.begin(); it != g_atime_pending.end();) {
+        auto &v = it->second;
+        size_t before = v.size();
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [](auto &f) { return f.IsComplete(); }),
+                v.end());
+        g_atime_pending_n.fetch_sub(before - v.size(),
+                                    std::memory_order_acq_rel);
+        it = v.empty() ? g_atime_pending.erase(it) : std::next(it);
+      }
+    }
+    g_atime_pending[hp].push_back(std::move(t));
+    g_atime_pending_n.fetch_add(1, std::memory_order_acq_rel);
+  }
 }
 
 /**
@@ -4479,6 +4775,7 @@ int cte_fuse_write(const char *path, const char *buf, size_t size,
 // ============================================================================
 
 int cte_fuse_unlink(const char *path) {
+  if (path != nullptr) AtimeSettle(path);
   DirAttrInvalidate(path);
   if (NsOn()) {
     HiwaterErase(std::string(path));
@@ -5004,6 +5301,7 @@ static bool HideOpenFile(const char *from, const char *to, int *rc) {
 
 int cte_fuse_rename(const char *from, const char *to,
                            unsigned int flags) {
+  AtimeSettleAll();  // pending updates name the old paths
   DirAttrClear();  // a moved directory takes its subtree's paths with it
   if (NameTooLong(to)) return -ENAMETOOLONG;
   if (NsOn()) {

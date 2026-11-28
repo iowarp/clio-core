@@ -216,18 +216,21 @@ clio::run::u64 Runtime::DirtySeq() {
 
 namespace {
 /** Encode the attributes an inode push carries (attrs + symlink target). */
-std::string EncInodePush(const Runtime::FsAttr &a, const std::string &link) {
+std::string EncInodePush(const Runtime::FsAttr &a, const std::string &link,
+                         clio::run::u64 seq) {
   std::string out;
   FsEnc e(&out);
   Runtime::EncodeAttr(e, a);
   e.Str(link);
+  e.U64(seq);
   return out;
 }
 
 /** Decode what EncInodePush wrote. @return false if malformed */
-bool DecInodePush(const std::string &s, Runtime::FsAttr *a, std::string *link) {
+bool DecInodePush(const std::string &s, Runtime::FsAttr *a, std::string *link,
+                  clio::run::u64 *seq) {
   FsDec d(s.data(), s.size());
-  return Runtime::DecodeAttr(d, a) && d.Str(link);
+  return Runtime::DecodeAttr(d, a) && d.Str(link) && d.U64(seq);
 }
 
 /** One inode record to store and push. */
@@ -340,6 +343,9 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
     std::vector<clio::run::u32> *gone) {
   CLIO_TASK_BODY_BEGIN
   src = 0;
+  // The change is in memory here: client copies on this node go stale now,
+  // before the store and pushes that precede the ack (fs_dir_gen.h).
+  BumpDirGen(packed);
   const clio::run::u64 t_store = SteadyMs();
   CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, src));
   const clio::run::u64 t_push = SteadyMs();
@@ -421,7 +427,7 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
           w.rec = EncodeInodeRecord(fi, FileSize(fi), container_id_, false);
           FsAttr a;
           InodeAttrLocked(fi, &a);
-          w.push = EncInodePush(a, fi.symlink_);
+          w.push = EncInodePush(a, fi.symlink_, ++fit->second->push_seq_);
           w.holders = fi.holders_;
           w.leases = fi.holder_lease_ms_;
           if (fi.holders_unknown_) {
@@ -511,7 +517,7 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
 }
 
 clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
-                                         FsResp &resp) {
+                                         FsResp &resp, clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
   resp = FsResp();
   const clio::run::u32 home = InodeOwner(packed);
@@ -539,6 +545,9 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
       resp.attr_ = it->second.attr_;
       resp.str_ = it->second.symlink_;
       cached = true;
+      if (lease != nullptr) {
+        *lease = std::min(*lease, it->second.lease_until_ms_);
+      }
     } else if (iloading_.count(packed) == 0) {
       InodeCacheEnt none;
       none.home_ = ~0u;
@@ -547,10 +556,14 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     }
   }
   if (cached) {
-    // The size is not part of the pushed attributes: writes and truncates
-    // change it at the file's stream, not through the inode. Ask the stream
-    // (on the same home) so a stat is never behind an acknowledged write.
-    if (resp.attr_.type_ == kFsTypeFile) {
+    // The pushed size is current for every change a close, truncate or
+    // append flush acknowledged: each ends with the inode stored and pushed
+    // here (FlushInodes). CLIO_FS_STAT_STREAM_SIZE=1 asks the stream anyway.
+    static const bool ask_stream = [] {
+      const char *e = std::getenv("CLIO_FS_STAT_STREAM_SIZE");
+      return e != nullptr && e[0] == '1';
+    }();
+    if (ask_stream && resp.attr_.type_ == kFsTypeFile) {
       auto f = stream_.AsyncSizeOp(FsUnpack(packed), home,
                                    clio::cte::stream::StreamSizeOp::kGet);
       CLIO_CO_AWAIT(f);
@@ -564,6 +577,10 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   r.b_ = fetch ? 1u : 0u;  // register for pushes only when we will cache it
   const clio::run::u64 asked_ms = SteadyMs();
   CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp));
+  // Fetched now (registered with the lease from asked_ms) or not cached at
+  // all: a client may keep it no longer than that lease, and not at all
+  // when this node did not register.
+  if (lease != nullptr) *lease = fetch ? std::min(*lease, asked_ms + kCacheLeaseMs) : 0;
   if (!fetch) CLIO_CO_RETURN;
   std::lock_guard<std::mutex> g(icache_mu_);
   auto lit = iloading_.find(packed);
@@ -571,8 +588,18 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     InodeCacheEnt ent;
     ent.attr_ = resp.attr_;
     ent.symlink_ = resp.str_;
-    // A push that raced the fetch is newer than what the fetch returned.
-    if (lit != iloading_.end() && lit->second.home_ != ~0u) ent = lit->second;
+    ent.seq_ = resp.reg_;  // the home's push_seq_ at the stat
+    // A push that raced the fetch replaces it when it is newer.
+    if (lit != iloading_.end() && lit->second.home_ != ~0u &&
+        lit->second.seq_ > ent.seq_) {
+      if (lit->second.seq_ == ~0ull) {
+        // This node changed the inode while fetching: do not cache.
+        iloading_.erase(lit);
+        if (lease != nullptr) *lease = 0;
+        CLIO_CO_RETURN;
+      }
+      ent = lit->second;
+    }
     ent.home_ = home;
     ent.lease_until_ms_ = asked_ms + kCacheLeaseMs;
     icache_[packed] = ent;
@@ -583,29 +610,37 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
 }
 
 void Runtime::RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr) {
+  (void)attr;
+  // This node's own change, answered by the home: the copy is behind it.
+  // Drop it (the next stat fetches, with the home's sequence) rather than
+  // patch it with attributes that carry no order.
+  BumpDirGen(packed);
   std::lock_guard<std::mutex> g(icache_mu_);
-  auto it = icache_.find(packed);
-  if (it != icache_.end() && attr.ctime_ >= it->second.attr_.ctime_) {
-    // Keep the type-independent fields the reply carries; the size is
-    // always asked of the stream (see StatInode).
-    it->second.attr_ = attr;
-  }
+  icache_.erase(packed);
   auto lit = iloading_.find(packed);
-  if (lit != iloading_.end() &&
-      (lit->second.home_ == ~0u || attr.ctime_ >= lit->second.attr_.ctime_)) {
+  if (lit != iloading_.end()) {
     lit->second.attr_ = attr;
-    lit->second.home_ = 0;  // "newer than the fetch": see StatInode
+    lit->second.seq_ = ~0ull;  // the fetch in flight may predate the change
+    lit->second.home_ = 0;
   }
 }
 
 int Runtime::ApplyInodePush(const FsReq &req) {
   InodeCacheEnt ent;
-  if (!DecInodePush(req.str_, &ent.attr_, &ent.symlink_)) return EINVAL;
+  if (!DecInodePush(req.str_, &ent.attr_, &ent.symlink_, &ent.seq_)) {
+    return EINVAL;
+  }
   std::lock_guard<std::mutex> g(icache_mu_);
+  // Bumped on every exit: the push is applied (or superseded) once this
+  // returns, and the home acks the change after that (fs_dir_gen.h).
+  struct Bump {
+    Runtime *rt;
+    clio::run::u64 id;
+    ~Bump() { rt->BumpDirGen(id); }
+  } bump{this, req.id_};
   auto lit = iloading_.find(req.id_);
   if (lit != iloading_.end()) {
-    if (lit->second.home_ != ~0u &&
-        ent.attr_.ctime_ < lit->second.attr_.ctime_) {
+    if (lit->second.home_ != ~0u && ent.seq_ <= lit->second.seq_) {
       return 0;  // older than what already arrived
     }
     ent.home_ = 0;  // any value but ~0u: "a push arrived"
@@ -614,11 +649,10 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   }
   auto it = icache_.find(req.id_);
   if (it == icache_.end()) return ENOENT;
-  // Pushes are not ordered with each other or with this node's own setattr
-  // replies (RefreshCachedInode): every change bumps ctime on the home, so
-  // an older push must not roll a newer copy back -- a chmod read back as
-  // the mode before it (#1127).
-  if (ent.attr_.ctime_ < it->second.attr_.ctime_) return 0;
+  // Ordered by the home's push sequence: a push that lost a race with a
+  // newer one (or with a fetch that saw newer state) must not roll the copy
+  // back -- a chmod read back as the mode before it (#1127).
+  if (ent.seq_ <= it->second.seq_) return 0;
   ent.home_ = it->second.home_;
   ent.lease_until_ms_ = it->second.lease_until_ms_;  // a push is no renewal
   it->second = ent;
