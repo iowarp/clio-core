@@ -28,9 +28,9 @@ inline uint8_t Pixel(int t, int x, int y) {
   return static_cast<uint8_t>(16 + ((x + t) * 3 + y) % 200);
 }
 
-// Write a kFrames-frame mpeg4 clip to `path`. Returns false if FFmpeg lacks
+// Write a `frames`-frame mpeg4 clip to `path`. Returns false if FFmpeg lacks
 // the encoder or the mp4 muxer.
-inline bool MakeClip(const std::string &path) {
+inline bool MakeClip(const std::string &path, int frames = kFrames) {
   const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
   AVFormatContext *fmt = nullptr;
   if (codec == nullptr ||
@@ -68,7 +68,7 @@ inline bool MakeClip(const std::string &path) {
     }
     return true;
   };
-  for (int t = 0; ok && t < kFrames; ++t) {
+  for (int t = 0; ok && t < frames; ++t) {
     ok = av_frame_make_writable(f) >= 0;
     for (int y = 0; y < kH; ++y)
       for (int x = 0; x < kW; ++x)

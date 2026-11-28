@@ -560,6 +560,11 @@ if(NOT WIN32 AND ZLIB_FOUND)
         "Directory of libh5ffmpeg_shared.so, for the video round trips")
     set_tests_properties(cae_video_hdf5 PROPERTIES TIMEOUT 60 LABELS "cae;unit"
       ENVIRONMENT "HDF5_PLUGIN_PATH=${CLIO_CAE_H5FFMPEG_PLUGIN_DIR}")
+    # The same test with no plugin to find: every transcode is refused.
+    add_test(NAME cae_video_hdf5_no_plugin COMMAND cae_video_hdf5_test)
+    set_tests_properties(cae_video_hdf5_no_plugin PROPERTIES TIMEOUT 60
+      LABELS "cae;unit"
+      ENVIRONMENT "HDF5_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no_h5_plugins")
     install(TARGETS cae_video_hdf5_test DESTINATION bin)
   endif()
 

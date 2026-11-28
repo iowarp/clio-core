@@ -288,4 +288,46 @@ TEST_CASE("video_to_hdf5_source_width_and_errors", "[video]") {
   std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("video_to_hdf5_no_video_or_no_frames", "[video]") {
+  // An audio-only file has no video stream; a clip with no frames has nothing
+  // to store.
+  if (!cae::VideoFilterAvailable()) return;
+  const auto dir = TestDir("cae_video_empty");
+  const std::string wav = (dir / "tone.wav").string();
+  {
+    // 0.1 s of 8 kHz, 16-bit mono silence.
+    const uint32_t n = 800, data = n * 2;
+    auto u32 = [](std::FILE *f, uint32_t v) { std::fwrite(&v, 4, 1, f); };
+    auto u16 = [](std::FILE *f, uint16_t v) { std::fwrite(&v, 2, 1, f); };
+    std::FILE *f = std::fopen(wav.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs("RIFF", f);
+    u32(f, 36 + data);
+    std::fputs("WAVEfmt ", f);
+    u32(f, 16);
+    u16(f, 1);         // PCM
+    u16(f, 1);         // mono
+    u32(f, 8000);      // sample rate
+    u32(f, 16000);     // byte rate
+    u16(f, 2);         // block align
+    u16(f, 16);        // bits per sample
+    std::fputs("data", f);
+    u32(f, data);
+    const std::vector<char> zeros(data, 0);
+    std::fwrite(zeros.data(), 1, zeros.size(), f);
+    std::fclose(f);
+  }
+  cae::VideoHdf5Options opt;
+  auto r = cae::VideoToHdf5(wav, (dir / "tone.hdf5").string(), opt);
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.error.find("no decodable video stream") != std::string::npos);
+
+  const std::string empty = (dir / "empty.mp4").string();
+  REQUIRE(MakeClip(empty, 0));
+  r = cae::VideoToHdf5(empty, (dir / "empty.hdf5").string(), opt);
+  INFO(r.error);
+  REQUIRE_FALSE(r.ok);
+  std::filesystem::remove_all(dir);
+}
+
 SIMPLE_TEST_MAIN()

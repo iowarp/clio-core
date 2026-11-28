@@ -69,6 +69,10 @@ ignore:
   # stager. It defines main(), so no test can link it; the stager itself
   # (dataverse_fetch.cc) is covered by cae_dataverse_stage_test.
   - "**/factory/tools/dataverse_tool_main.cc"
+  # cae_video_hdf5 process entry: argument parsing and one call into the
+  # transcoder. It defines main(), so no test can link it; the transcoder
+  # itself (video_hdf5.cc) is covered by cae_video_hdf5_test.
+  - "**/factory/tools/video_hdf5_tool_main.cc"
   # cte_tiers process entry: CLIO_INIT plus one call. The report itself is
   # core/util/cte_tiers_report.h, covered by test_cte_tiers.
   - "**/util/cte_tiers.cc"
