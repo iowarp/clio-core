@@ -338,7 +338,7 @@ struct ThreadSlot {
   u64 tid_;                 /**< owner thread (gettid) */
   u64 ring_off_;            /**< DirtyRange[Root::qdepth_] */
   char pad0_[24];           /**< owner's fields start a new 64 B line
-                                 (padding, not alignas: the segment
+                                 (padding rather than alignas: the segment
                                  allocator does not align to 64) */
   std::atomic<u32> op_;     /**< JournalOp */
   std::atomic<u32> jkind_;   /**< JournalKind */
