@@ -381,7 +381,7 @@ def main():
     if a.policy.startswith("s1:"):
         # fast local model through s1_bridge.py (thinking off unless the model ends in +think)
         queue = os.environ.get("SSC_QUEUE_ROOT", "/ssc-bench") + "/live_queue_s1_" + a.policy[3:].replace(":", "_").replace(".", "_")
-    if a.ssc in ("v10", "v11") and os.path.exists(a.grid):
+    if a.ssc in ("v10", "v11", "v12d") and os.path.exists(a.grid):
         import statistics
         acc = {}
         for l in open(a.grid):

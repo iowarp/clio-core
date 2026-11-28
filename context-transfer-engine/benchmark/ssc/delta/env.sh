@@ -34,7 +34,7 @@ start_ollama() {
 start_bridge() {
   local m=${1%+think} q=$3/live_queue_s1_$(echo "$1" | tr ':.' '__')
   mkdir -p "$q"
-  curl -s "http://127.0.0.1:$2/api/generate" -d "{\"model\":\"$m\",\"keep_alive\":-1,\"options\":{\"num_ctx\":16384}}" > /dev/null
-  OLLAMA_URL=http://127.0.0.1:$2 taskset -c "$4" apptainer exec -B /work,/u,/tmp "$SIF" \
+  curl -s "http://127.0.0.1:$2/api/generate" -d "{\"model\":\"$m\",\"keep_alive\":-1,\"options\":{\"num_ctx\":16384${SSC_NUM_THREAD:+,\"num_thread\":$SSC_NUM_THREAD}}}" > /dev/null
+  SSC_NUM_THREAD=$SSC_NUM_THREAD OLLAMA_URL=http://127.0.0.1:$2 taskset -c "$4" apptainer exec -B /work,/u,/tmp "$SIF" \
     python3 "$HERE/s1_bridge.py" "$q" "$1" > "$LOGDIR/bridge_$(basename "$q")_$2.log" 2>&1 &
 }

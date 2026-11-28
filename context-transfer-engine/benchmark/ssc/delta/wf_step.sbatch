@@ -76,6 +76,14 @@ lane() { local g=$1; shift; start_ollama $g $((11500 + g)) ${CPUS[$g]}
 # All on the WfCommons campaign (app wf: seven workflows' phases on one node) with the SSC's experience
 # from the other workflows (--experience wf, leave-one-workflow-out). SSC v12d as frozen.
 UNITS=()
+# large scale first: 16g (16 GB DRAM + NVMe) and 16gp (16 GB DRAM + Lustre), then the small setups
+for n in 16g 16gp; do
+  UNITS+=("f_${n}_v12 $n wf 101-110 v12d@qwen3:4b,v12d@llama3.1:8b 900")
+  UNITS+=("f_${n}_nomodel $n wf 101-110 const,rules,rulesh,wknn10,guards 400")
+  UNITS+=("f_${n}_s1none $n wf 101-110 none@qwen3:4b 720")
+  UNITS+=("f_${n}_cold $n wf 101-110 v10x@qwen3:4b 720")
+  for s in 101 102 103; do UNITS+=("f_s2_${n}_$s $n wf $s none@qwen3:4b+think 1200"); done
+done
 for n in 1g 05g 05gp; do
   UNITS+=("f_${n}_v12 $n wf 101-110 v12d@qwen3:4b,v12d@llama3.1:8b 900")
   UNITS+=("f_${n}_nomodel $n wf 101-110 const,rules,rulesh,wknn10,guards 400")
@@ -85,14 +93,6 @@ done
 # model size (1 GB): every fast model with and without the SSC
 for m in qwen3:1.7b qwen3:8b qwen3:14b; do UNITS+=("f_sweep_${m//[:.]/_} 1g wf 101-110 v12d@$m,none@$m 1100"); done
 for s in 101 102 103 104 105; do UNITS+=("f_s2_1g_$s 1g wf $s none@qwen3:4b+think 1200"); done
-# large scale: the headline setups
-for n in 16g 16gp; do
-  UNITS+=("f_${n}_v12 $n wf 101-110 v12d@qwen3:4b,v12d@llama3.1:8b 900")
-  UNITS+=("f_${n}_nomodel $n wf 101-110 const,rules,rulesh,wknn10,guards 400")
-  UNITS+=("f_${n}_s1none $n wf 101-110 none@qwen3:4b 720")
-  UNITS+=("f_${n}_cold $n wf 101-110 v10x@qwen3:4b 720")
-  for s in 101 102 103; do UNITS+=("f_s2_${n}_$s $n wf $s none@qwen3:4b+think 1200"); done
-done
 for n in 05g 05gp; do for s in 101 102 103; do UNITS+=("f_s2_${n}_$s $n wf $s none@qwen3:4b+think 1200"); done; done
 # learning curve: the node has measured N of the 11 WfCommons phases (lc_subsets.py, seeded)
 while read k mem; do [ $k = 11 ] && continue
@@ -122,17 +122,18 @@ gpu_lane() {    # gpu_lane <gpu>: run units until none fits
   done
 }
 
-# live runs (1 GB, the WfCommons campaign, schedules 301-303); est seconds per arm (S2 blocking ~30 min)
+# live runs (1 GB, the WfCommons campaign, schedule 301 only for the deadline); est seconds per arm (S2 blocking ~30 min)
 WFPH=mt_project,mt_fit,ep_fastq,ep_map,kg_vcf,kg_indiv,$WF2
 LIVE_ARMS=("fixed-default 420 fixed:dram-nocache-noidx-none" "s1-ssc12 480 s1:qwen3:4b --ssc v12d --rules"
            "s1-ssc12-async 480 s1:qwen3:4b --ssc v12d --rules --async-decide" "fixed-best 420 fixed:BEST"
            "rules 420 heuristic2" "s1-nossc 480 s1:qwen3:4b --ssc none --rules" "oracle 420 oracle"
            "s2-nossc-async 600 s1:qwen3:4b+think --ssc none --rules --async-decide"
            "s2-nossc 2400 s1:qwen3:4b+think --ssc none --rules")
+LIVE_SEEDS="301"
 live() {
   local s best worst
   read best worst < <(ctr python3 choose_fixed.py $G/grid_1g.jsonl $WFPH 2>/dev/null)
-  for s in 301 302 303; do
+  for s in $LIVE_SEEDS; do
     for a in "${LIVE_ARMS[@]}"; do
       set -- ${a/BEST/$best}; local arm=$1 est=$2; shift 2
       local out=$L/1g_wf/${arm}_s${s}_r1.jsonl
@@ -156,17 +157,15 @@ if ready 1g; then
   for g in 1 2 3; do lane $g qwen3:4b llama3.1:8b qwen3:4b+think qwen3:1.7b qwen3:8b qwen3:14b; done
   for g in 1 2 3; do gpu_lane $g & PIDS+=($!); done
   wf2_done 05g || wf2_step 05g
-  grid_done 05gp || grid_step 05gp
-  grid_done 05gp && { wf2_done 05gp || wf2_step 05gp; }
-  # live runs on the 1 GB setup, then the large-scale grids (each step uses what is left of its hour)
+  # 0.5 GB + parallel FS: remeasured on a CPU node (delta/cpu_grid05gp.sbatch), which marks it done
+  # the 16 GB grid runs on a CPU node (delta/cpu_grid16.sbatch); its units start here once it is in.
+  # Live runs on the 1 GB setup after the DRAM+PFS grids.
   ready 05gp && { lane 0 qwen3:4b qwen3:4b+think; live; }
-  ready 05gp && { grid_done 16g || grid_step 16g; }
-  grid_done 16g && { grid_done 16gp || grid_step 16gp; }
   wait "${PIDS[@]}"
 fi
 # everything done?
 all=1; for u in "${UNITS[@]}"; do set -- $u; [ -f $D/$1.done ] || all=0; done
-for s in 301 302 303; do for a in "${LIVE_ARMS[@]}"; do set -- $a
+for s in $LIVE_SEEDS; do for a in "${LIVE_ARMS[@]}"; do set -- $a
   [ -s $L/1g_wf/${1}_s${s}_r1.jsonl ] || all=0; done; done
 [ $all = 1 ] && touch $D/ALL_DONE && echo ALL_DONE
 echo "$(date +%T) step done"

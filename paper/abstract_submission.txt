@@ -1,0 +1,18 @@
+Accio: Auto-Composable HPC I/O Stacks with Storage System Context
+
+HPC applications run on fixed I/O stacks: the same caching, indexing, compression and tier placement
+for every workload, phase and node, usually left at the default. Composable storage systems can now
+assemble the I/O path from modules at run time, but none of them decides the composition, and tuning
+it by hand does not scale to the many workloads and node types of an HPC center.
+
+We present Accio, automatic online I/O stack composition. Once per workload window, a small language
+model with thinking off chooses the composition from a Storage System Context (SSC) built from
+measurements of other workloads on the same node; the target workload is never measured in advance.
+Where a window resembles none of them, Accio checks its choice online, trying at most two runner-ups
+the SSC does not rule out. On NCSA Delta, with seven WfCommons workflows derived from real traces and
+six node setups (0.5-16 GB of DRAM in front of NVMe or a parallel file system, windows up to 23 GB),
+Accio is within 25% of the best composition on 94% of decisions at large scale, 1.12x faster than the
+best fixed stack chosen with hindsight and 1.52x faster than the default. In front of a parallel file
+system its online check beats the hand-tuned stack by 1.06-1.17x, including 1.17x (2.00x over the
+default) on a held-out setup measured after its design was frozen. It decides in about 1 s; a
+reasoning model needs 16 s, and without the SSC the same model is never within 25%.

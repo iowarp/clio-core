@@ -133,7 +133,12 @@ ARMS_MAIN = [
     ("fixed-best", "Best fixed stack (hand-tuned, hindsight)"),
     "Automatic composition (this work)",
     ("v12d@qwen3:4b", "S1 + SSC (qwen3-4B)"), ("v12d@llama3.1:8b", "S1 + SSC (llama3.1-8B)"),
+    ("tr_v12d@qwen3:4b", "S1 + SSC + trial, recurring campaign"), ("tc_v12d@qwen3:4b", "S1 + SSC + trial, single run"),
     ("v10@qwen3:4b", "S1 + SSC, v10 (qwen3-4B)"), ("v10@llama3.1:8b", "S1 + SSC, v10 (llama3.1-8B)"),
+    "Competitors: per-application tuners and learned online policies",
+    ("stellar5@qwen3:14b", "STELLAR-style LLM tuner, 5 runs/workflow"),
+    ("bo5", "Bayesian-opt.\\ autotuner, 5 runs/workflow"), ("bo10", "Bayesian-opt.\\ autotuner, 10 runs/workflow"),
+    ("linucb", "Contextual bandit (LinUCB), recurring campaign"),
     "Alternative deciders (design justification)",
     ("none@qwen3:4b+think", "S2, no SSC (qwen3-4B, thinking)"),
     ("none@qwen3:14b+think", "S2, no SSC (qwen3-14B, thinking)"),
@@ -141,7 +146,7 @@ ARMS_MAIN = [
     ("none@qwen3:4b", "S1, no SSC (qwen3-4B)"),
     ("v10x@qwen3:4b", "S1 + SSC, no node experience"),
     ("rules", "Expert rules"), ("rulesh", "Expert rules + capacity codec"),
-    ("wknn10", "SSC lookup, no model"),
+    ("wknn10", "SSC lookup, no model"), ("tr_wknn10", "SSC lookup + trial, recurring campaign"),
     ("explore-first", "Explore each stack, then exploit"), ("egreedy", "$\\epsilon$-greedy exploration"),
     ("explore-warm", "Exploration kept across 10 runs")]
 
@@ -220,7 +225,7 @@ def table_ablation(off, paper):
     rows = [("none@qwen3:4b", "No SSC (option list only)"), ("v10x@qwen3:4b", "SSC, no node experience"),
             ("v12d@qwen3:4b", "Full SSC"), ("ng_v12d@qwen3:4b", "Full SSC, guards off"),
             ("guards", "Guards only (no model)"), ("wknn10", "SSC lookup, no model")]
-    cols = [k for k in [("1g", "wf"), ("05g", "wf"), ("05gp", "wf")] if k in off]
+    cols = [k for k in [("1g", "wf"), ("05g", "wf"), ("05gp", "wf"), ("16g", "wf"), ("16gp", "wf"), ("L4gp", "wf")] if k in off]
     lines = ["\\begin{tabular}{l" + "rr" * len(cols) + "}", "\\toprule",
              " & " + " & ".join(f"\\multicolumn{{2}}{{c}}{{{APPS[a]}, {pp.NODES.get(n, n)}}}" for n, a in cols) + " \\\\",
              "Context & " + " & ".join("acc.\\,\\% & slow." for _ in cols) + " \\\\", "\\midrule"]
@@ -283,7 +288,7 @@ def table_live(res, paper):
         write(os.path.join(paper, "tables", f"live_{node}.tex"), "\n".join(lines) + "\n")
 
 
-def table_agreement(off, paper, keys=(("1g", "wf"), ("05g", "wf"), ("05gp", "wf")), v="v12d@qwen3:4b"):
+def table_agreement(off, paper, keys=(("1g", "wf"), ("05g", "wf"), ("05gp", "wf"), ("16g", "wf"), ("16gp", "wf"), ("L4gp", "wf")), v="v12d@qwen3:4b"):
     """How often the model's choice per axis equals the model-free lookup's (the option the SSC
     evidence ranks best), and who is right when they differ (both decisions scored on the grid)."""
     ax = ("placement", "cache", "compression")
@@ -348,10 +353,11 @@ def main():
             shutil.copy(os.path.join(figtmp, f), os.path.join(paper, "figures", f))
     fig_motivation(res, paper, [("1g", "wf", "1 GB DRAM node"), ("05g", "wf", "0.5 GB DRAM node"),
                                 ("05gp", "wf", "0.5 GB DRAM + parallel FS")])
-    table_best(res, paper, ["1g", "05g", "05gp"], "wf")
+    table_best(res, paper, [n for n in ["1g", "05g", "05gp", "16g", "16gp", "L4gp"]
+                            if os.path.exists(f"{res}/grid/grid_{n}.jsonl")], "wf")
     table_phases(paper)
     table_main(off, paper, pp.SCENARIOS)
-    for key in (("1g", "wf"), ("05g", "wf"), ("05gp", "wf")):
+    for key in (("1g", "wf"), ("05g", "wf"), ("05gp", "wf"), ("16g", "wf"), ("16gp", "wf"), ("L4gp", "wf")):
         table_modules(off, paper, key, arms=("v12d@qwen3:4b", "none@qwen3:4b+think", "none@qwen3:4b"))
     table_ablation(off, paper)
     table_sweep(off, paper)

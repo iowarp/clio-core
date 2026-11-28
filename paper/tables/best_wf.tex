@@ -1,18 +1,18 @@
-\begin{tabular}{lrrrr}
+\begin{tabular}{lrrrrrrrrrrrr}
 \toprule
-Phase & \multicolumn{2}{c}{1 GB DRAM} & \multicolumn{2}{c}{0.5 GB DRAM} \\
- & best & worst/best & best & worst/best \\
+Phase & \multicolumn{2}{c}{1 GB DRAM} & \multicolumn{2}{c}{0.5 GB DRAM} & \multicolumn{2}{c}{0.5 GB DRAM + parallel FS} & \multicolumn{2}{c}{16 GB DRAM, large scale} & \multicolumn{2}{c}{16 GB DRAM + parallel FS, large scale} & \multicolumn{2}{c}{4 GB DRAM + parallel FS, large scale} \\
+ & best & worst/best & best & worst/best & best & worst/best & best & worst/best & best & worst/best & best & worst/best \\
 \midrule
-Montage mProject images & DRAM/--/none & 2.9$\times$ & DRAM/--/lz4 & 2.9$\times$ \\
-Montage mDiffFit fits & DRAM/--/none & 3.0$\times$ & DRAM/--/none & 3.5$\times$ \\
-Epigenomics FASTQ & DRAM/--/none & 12.8$\times$ & DRAM/--/none & 9.9$\times$ \\
-Epigenomics map (searched) & DRAM/cache/none & 35.0$\times$ & DRAM/--/none & 33.6$\times$ \\
-1000Genome VCF & DRAM/--/none & 3.2$\times$ & DRAM/--/none & 3.0$\times$ \\
-1000Genome individuals & DRAM/--/none & 2.9$\times$ & DRAM/--/lz4 & 3.4$\times$ \\
-Cycles season output & pending &  & pending &  \\
-SoyKB realigned BAMs & pending &  & pending &  \\
-SoyKB gVCFs (searched) & pending &  & pending &  \\
-Seismology SAC traces & pending &  & pending &  \\
-SRAsearch reads & pending &  & pending &  \\
+Montage mProject images & DRAM/--/none & 2.9$\times$ & DRAM/--/lz4 & 2.9$\times$ & DRAM/--/none & 3.5$\times$ & DRAM/cache/none & 2.8$\times$ & DRAM/--/none & 3.7$\times$ & DRAM/--/none & 2.5$\times$ \\
+Montage mDiffFit fits & DRAM/--/none & 3.0$\times$ & DRAM/--/none & 3.5$\times$ & DRAM/--/none & 8.0$\times$ & DRAM/--/none & 3.1$\times$ & DRAM/--/none & 7.1$\times$ & DRAM/--/none & 15.1$\times$ \\
+Epigenomics FASTQ & DRAM/--/none & 12.8$\times$ & DRAM/--/none & 9.9$\times$ & DRAM/cache/none & 4.2$\times$ & DRAM/--/none & 14.0$\times$ & DRAM/--/none & 19.6$\times$ & DRAM/--/none & 3.4$\times$ \\
+Epigenomics map (searched) & DRAM/cache/none & 35.0$\times$ & DRAM/--/none & 33.6$\times$ & DRAM/--/none & 73.7$\times$ & DRAM/cache/none & 26.3$\times$ & DRAM/cache/none & 31.5$\times$ & DRAM/--/none & 43.7$\times$ \\
+1000Genome VCF & DRAM/--/none & 3.2$\times$ & DRAM/--/none & 3.0$\times$ & DRAM/cache/lz4 & 12.4$\times$ & DRAM/--/none & 2.8$\times$ & DRAM/--/lz4 & 7.1$\times$ & DRAM/cache/lz4 & 8.5$\times$ \\
+1000Genome individuals & DRAM/--/none & 2.9$\times$ & DRAM/--/lz4 & 3.4$\times$ & DRAM/--/none & 5.9$\times$ & DRAM/--/none & 2.8$\times$ & DRAM/--/none & 5.4$\times$ & DRAM/--/none & 10.8$\times$ \\
+Cycles season output & DRAM/--/none & 9.0$\times$ & DRAM/--/none & 9.4$\times$ & DRAM/--/none & 54.2$\times$ & DRAM/cache/none & 9.0$\times$ & DRAM/--/none & 44.2$\times$ & DRAM/--/none & 5.9$\times$ \\
+SoyKB realigned BAMs & DRAM/--/lz4 & 4.8$\times$ & DRAM/--/none & 4.6$\times$ & DRAM/--/none & 63.4$\times$ & DRAM/--/none & 3.0$\times$ & DRAM/--/lz4 & 5.8$\times$ & DRAM/cache/zstd & 3.6$\times$ \\
+SoyKB gVCFs (searched) & DRAM/cache/none & 2.9$\times$ & SSD/cache/none & 1.8$\times$ & DRAM/--/none & 7.4$\times$ & DRAM/--/none & 4.5$\times$ & DRAM/--/none & 8.2$\times$ & DRAM/--/none & 6.5$\times$ \\
+Seismology SAC traces & DRAM/--/none & 3.4$\times$ & DRAM/--/none & 3.3$\times$ & DRAM/--/none & 6.5$\times$ & DRAM/--/none & 3.3$\times$ & DRAM/--/none & 8.4$\times$ & DRAM/--/none & 16.1$\times$ \\
+SRAsearch reads & DRAM/--/none & 11.3$\times$ & DRAM/cache/none & 10.5$\times$ & DRAM/--/none & 3.9$\times$ & DRAM/cache/none & 10.2$\times$ & DRAM/cache/none & 7.8$\times$ & DRAM/--/none & 4.5$\times$ \\
 \bottomrule
 \end{tabular}

@@ -40,6 +40,8 @@ def fast_answer(body, model, url=None):
            "messages": [{"role": "user", "content": PROMPT.format(state=body["state"], questions="\n".join(qtext))}],
            "options": {"temperature": 0, "num_ctx": 16384,     # one size: no reload between modes
                        "num_predict": 8192 if think else 200}}
+    if os.environ.get("SSC_NUM_THREAD"):        # CPU-only runs: one thread per pinned core
+        req["options"]["num_thread"] = int(os.environ["SSC_NUM_THREAD"])
     if not think:
         req["format"] = "json"      # constrained decoding would cut the thinking off
     r = urllib.request.Request(url, data=json.dumps(req).encode(), method="POST",

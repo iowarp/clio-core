@@ -1,0 +1,13 @@
+\begin{tabular}{lrrrrr}
+\toprule
+Controller & sched. & I/O (s) & recomp. (s) & decision (s) & total (s) \\
+\midrule
+Oracle (knows the future) & 1 & 38 & 0.3 & 0 & 38 \\
+Default stack, as shipped & 1 & 15 & 0.0 & 0 & 15 \\
+Best fixed stack (hindsight) & 1 & 24 & 0.0 & 0 & 24 \\
+Expert rules & 1 & 60 & 0.9 & 0 & 61 \\
+S1, no SSC (qwen3-4B) & 1 & 129 & 1.9 & 80 & 211 \\
+S2, no SSC (qwen3-4B think) & 1 & 44 & 0.1 & 2205 & 2249 \\
+S2, no SSC, async & 1 & 49 & 0.5 & 0 & 49 \\
+\bottomrule
+\end{tabular}

@@ -59,7 +59,8 @@ MAIN = ["const", "guards", "rules", "wknn10", "none@qwen3:4b", "none@llama3.1:8b
         "none@qwen3:4b+think", "none@qwen3:14b+think", "v10@qwen3:4b+think",
         "v10@llama3.1:8b", "v10@qwen3:4b"]
 NODES = {"05g": "0.5 GB DRAM", "1g": "1 GB DRAM", "4g": "4 GB DRAM",
-         "05gp": "0.5 GB DRAM + parallel FS",
+         "05gp": "0.5 GB DRAM + parallel FS", "16g": "16 GB DRAM, large scale",
+         "16gp": "16 GB DRAM + parallel FS, large scale", "L4gp": "4 GB DRAM + parallel FS, large scale",
          # live result directories (node_app)
          "1g_app3": "WfCommons, 1 GB DRAM node", "1g_app2": "DL/HDF5, 1 GB DRAM node",
          "05g_app3": "WfCommons, 0.5 GB DRAM node", "1g_wf": "WfCommons campaign, 1 GB DRAM node"}
@@ -88,7 +89,9 @@ def boot_ci(per_seed, n=4000, seed=7):
 
 
 # ------------------------------------------------------------------ offline
-SEARCHED = {"gs_log", "gs_events", "h5_particles", "ep_map"}     # declared "searched later" (controller.DECLARED)
+# phases declared "searched later" (the indexer is required): read from the declarations, not copied
+import controller  # noqa: E402
+SEARCHED = {ph for ph, d in controller.DECLARED.items() if d.get("searched_later") == "yes"}
 
 
 def load_grid(path, rep=None):
@@ -406,7 +409,9 @@ def fig_phase_heatmap(off, figdir, node="1g", app="gs"):
 ACC_WITHIN = 1.25    # a decision is "accurate" if its window time is within 25% of the best setup
                      # (measurement noise between repeats is ~10% median, so 10% would mostly score noise)
 SCENARIOS = [(("1g", "wf"), "1 GB DRAM"), (("05g", "wf"), "0.5 GB DRAM"),
-             (("05gp", "wf"), "0.5 GB DRAM\n+ parallel FS")]
+             (("05gp", "wf"), "0.5 GB DRAM\n+ parallel FS"), (("16g", "wf"), "16 GB DRAM\n(large)"),
+             (("16gp", "wf"), "16 GB DRAM + PFS\n(large)"),
+             (("L4gp", "wf"), "4 GB DRAM + PFS\n(large)")]
 # main figure: automatic composition against the fixed stacks CLIO runs today; the reasoning model
 # without the SSC stays as the "why not just ask a thinking model" reference
 MAIN_ARMS = [("fixed-default", "Default stack, as shipped", "#cfcec9", True),

@@ -58,7 +58,7 @@ def main():
         try:
             r = subprocess.run([sys.executable, os.path.join(HERE, "measure.py"), json.dumps(c), a.phases,
                                 str(a.repeat)], env=lifecycle.env_for(c), capture_output=True, text=True,
-                               timeout=7200)
+                               timeout=float(os.environ.get("SSC_MEASURE_TIMEOUT", "7200")))
             lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
             if r.returncode != 0 or not lines:
                 print(f"FAIL {compose.name(c)} rc={r.returncode}\n{r.stderr[-2000:]}", file=sys.stderr)

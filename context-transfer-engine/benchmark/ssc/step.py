@@ -32,7 +32,13 @@ def main():
         # this fraction of what was free when the window started
         wm = float(os.environ["SSC_WATERMARK"])
         free0 = sum(t["remaining_gb"] for t in ssc_live.tier_state(client).values())
-        should_pause = lambda i: sum(t["remaining_gb"] for t in ssc_live.tier_state(client).values()) < wm * free0
+        # each check is a target-stat round trip (~35 ms); a window cannot have used (1 - wm) of the
+        # free space before writing that much, so checks start once it has written 10% of it (room
+        # for 10x allocation overhead on tiny blobs) instead of every 32 puts from the first put
+        blob = workload.PHASES[phase][0]
+        arm_bytes = 0.1 * (1 - wm) * free0 * (1 << 30)
+        should_pause = lambda i: ((i + 1 - start) * blob >= arm_bytes and
+                                  sum(t["remaining_gb"] for t in ssc_live.tier_state(client).values()) < wm * free0)
     tele.start()
     res = workload.run_phase(cte, phase, tag_name, seed=seed, trace=trace, start=start, should_pause=should_pause)
     core = tele.stop()

@@ -29,6 +29,7 @@ phase it describes with the measured grid: score 1 = the phase's best case, 0 = 
 import argparse
 import json
 import os
+import random
 import statistics
 import subprocess
 import time
@@ -38,6 +39,7 @@ from collections import defaultdict
 import e2e
 import jev_bridge
 import ssc_live
+import ssc_trial
 import ssc_v7
 import ssc_v8
 import workload
@@ -201,7 +203,16 @@ def main():
     tiers = {"dram": {"remaining_gb": float(e2e.os.environ.get("SSC_DRAM_GB", 1)), "score": 1.0},
              "disk": {"remaining_gb": float(e2e.os.environ.get("SSC_DISK_GB", 2)), "score": 0.5}}
     out = open(a.out, "a")
+    reps = defaultdict(list)          # every measured repeat of a grid cell (the trial samples one per window)
+    for l in open(a.grid):
+        r = json.loads(l)
+        reps[(r["phase"], key(r["composition"]))].append(1e9 if r.get("failed_puts", 0) else r["wall_s"])
     for variant in a.variants.split(","):
+        # tr_<variant>: the variant's choice plus the SSC-guided online trial (ssc_trial.py), trial
+        # measurements kept across the schedules (a recurring campaign); tc_<variant>: kept per schedule
+        label, trial_on, trial_warm = variant, variant[:3] in ("tr_", "tc_"), variant.startswith("tr_")
+        variant = variant[3:] if trial_on else variant
+        trial = {}
         guarded = not variant.startswith("ng_")
         e2e.CAPACITY_GATE = guarded
         e2e.SSC_VERSION = "v2" if variant == "v2" else "v3"
@@ -209,12 +220,17 @@ def main():
         if "@" in variant:
             # untimed warm-up: the model is loaded before the first timed decision
             base = variant[3:] if variant.startswith("ng_") else variant
-            jev_bridge.ask(s1_queue(base), {"state": "warm-up", "questions": []})
+            try:
+                jev_bridge.ask(s1_queue(base), {"state": "warm-up", "questions": []})
+            except RuntimeError as e:         # the warm-up is untimed and unscored; decisions retry
+                print("warm-up failed:", e, flush=True)
         for seed in range(lo, hi + 1):
             schedule = [ph for item in e2e.random_schedule(seed, phases=phases).split(",")
                         for ph in [item.split(":")[0]] * int(item.split(":")[1])]
             c = dict(e2e.compose.DEFAULT)
             builder = ssc_live.SSCBuilder(c)
+            if trial_on and not trial_warm:
+                trial = {}
             for i, phase in enumerate(schedule):
                 if guarded and DECLARED[phase]["searched_later"] == "yes":
                     c["indexer"] = True                     # declared-requirement gate
@@ -223,6 +239,19 @@ def main():
                 obs = {"window": w, "ratio": ratio, "tiers": tiers}
                 builder.current = dict(c)
                 builder.observe(w, ratio, DECLARED[phase])
+                sample = lambda rec: random.Random(seed * 100003 + i).choice(reps[(phase, key(rec))])
+                if trial_on and phase in trial:     # the phase's candidates are known: no new decision
+                    rec = trial[phase].next()
+                    trial[phase].observe(rec, sample(rec))
+                    score, violation = score_of(cell, best, worst, phase, rec)
+                    b = best[phase]
+                    out.write(json.dumps({"variant": label, "seed": seed, "step": i, "phase": phase,
+                                          "recommended": rec, "best": dict(zip(AXES, b[0])), "score": round(score, 3),
+                                          "axis_ok": {ax: rec[ax] == dict(zip(AXES, b[0]))[ax] for ax in AXES},
+                                          "answers": {}, "latency_s": 0.0, "violation": violation,
+                                          "trial": True, **MEMORY_TAG}) + "\n")
+                    c = rec
+                    continue
                 if variant in ("rules", "rulesh", "knn", "wknn", "wknn10", "wknn11", "const", "guards"):   # no model: heuristic2, or v8's nearest workload
                     if variant == "guards":
                         new = dict(e2e.compose.DEFAULT)
@@ -249,9 +278,13 @@ def main():
                                               "lz4" if need / max(ratio, 1.0) <= 0.8 * free else "zstd")
                     if DECLARED[phase]["searched_later"] == "yes":
                         rec["indexer"] = True
+                    if trial_on:
+                        trial[phase] = ssc_trial.Phase(ssc_trial.candidates(rec, w, ratio, DECLARED[phase], tiers, phase, cell))
+                        rec = trial[phase].next()
+                        trial[phase].observe(rec, sample(rec))
                     score, _ = score_of(cell, best, worst, phase, rec)
                     b = best[phase]
-                    out.write(json.dumps({"variant": variant, "seed": seed, "step": i, "phase": phase,
+                    out.write(json.dumps({"variant": label, "seed": seed, "step": i, "phase": phase,
                                           "recommended": rec, "best": dict(zip(AXES, b[0])),
                                           "score": round(score, 3),
                                           "axis_ok": {ax: rec[ax] == dict(zip(AXES, b[0]))[ax] for ax in AXES},
@@ -286,9 +319,13 @@ def main():
                     rec.update(ssc_v8.decisive(w, ratio, DECLARED[phase], tiers, phase, cell))
                 if guarded and DECLARED[phase]["searched_later"] == "yes":
                     rec["indexer"] = True
+                if trial_on:
+                    trial[phase] = ssc_trial.Phase(ssc_trial.candidates(rec, w, ratio, DECLARED[phase], tiers, phase, cell))
+                    rec = trial[phase].next()
+                    trial[phase].observe(rec, sample(rec))
                 score, violation = score_of(cell, best, worst, phase, rec)
                 b = best[phase]
-                row = {"variant": variant, "seed": seed, "step": i, "phase": phase,
+                row = {"variant": label, "seed": seed, "step": i, "phase": phase,
                        "recommended": rec, "best": dict(zip(AXES, b[0])), "score": round(score, 3),
                        "axis_ok": {ax: rec[ax] == dict(zip(AXES, b[0]))[ax] for ax in AXES},
                        "answers": info["answers"], "latency_s": round(info["decision_latency_s"], 3),
