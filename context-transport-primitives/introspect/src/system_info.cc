@@ -779,6 +779,17 @@ bool SystemInfo::CreateNewSharedMemory(File &fd, const std::string &name,
     SetLastError(map_err);
     return false;
   }
+
+  // Unlink the file now that the section holds it, so the segment dies with
+  // its last mapping the way Linux's memfd does. Nothing needs the path any
+  // more: every attacher opens the section by name, and the file was opened
+  // with FILE_SHARE_DELETE. Without this, a process that was killed left its
+  // segment file behind for good -- 0.5 GB per client, several GB a day on a
+  // machine whose runtimes were stopped by force -- and only a later clean
+  // stop of the same pid would have removed it. Best effort: where the
+  // filesystem cannot unlink an open file, DestroySharedMemory still removes
+  // it on a clean shutdown, as before.
+  DeleteFileA(shm_path.c_str());
   return true;
 #endif
 }
@@ -1109,11 +1120,20 @@ bool SystemInfo::IsProcessAlive(int pid) {
 #if CTP_ENABLE_PROCFS_SYSINFO
   return kill(pid, 0) != -1 || errno != ESRCH;
 #elif CTP_ENABLE_WINDOWS_SYSINFO
-  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                         static_cast<DWORD>(pid));
-  if (h == NULL) return false;
+  // OpenProcess alone is not a liveness test: it succeeds for a process that
+  // has exited for as long as anyone still holds a handle to it (a parent, a
+  // job, a debugger, an antivirus scanner), so a killed runtime read as alive
+  // and its pid's files were never reclaimed. Ask whether the process object
+  // is signaled instead -- a process object is signaled exactly when it has
+  // exited. ERROR_ACCESS_DENIED means the process exists but is not ours to
+  // open (another user, a protected process), which is alive, like EPERM from
+  // kill() above; only a pid that names no process is dead.
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                         FALSE, static_cast<DWORD>(pid));
+  if (h == NULL) return GetLastError() == ERROR_ACCESS_DENIED;
+  const DWORD wait = WaitForSingleObject(h, 0);
   CloseHandle(h);
-  return true;
+  return wait != WAIT_OBJECT_0;
 #endif
 }
 
