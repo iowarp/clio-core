@@ -1079,8 +1079,9 @@ class Client : public clio::cte::core::Client {
    * @param tag the file's tag
    * @param first first page index written
    * @param last last page index written
+   * @return true when the span is new (the tag had nothing unlanded)
    */
-  static void UnlandedNote(const clio::cte::core::TagId &tag,
+  static bool UnlandedNote(const clio::cte::core::TagId &tag,
                            clio::run::u64 first, clio::run::u64 last);
 
   /**

@@ -199,6 +199,9 @@ FsSsize Client::WritePages(const clio::cte::core::TagId &tag,
   const clio::run::u64 end = off + done;
   if (done > 0) {
     UnsyncedNote(tag);
+    // Recorded for close's landing barrier. The flusher is not woken here:
+    // on 4 nodes the signal cost a small write ~50 us (38 -> 90 us) and
+    // gained close nothing for write-once files; close wakes it instead.
     if (cte->HasCache()) {
       UnlandedNote(tag, off / kFsPageSize, (off + done - 1) / kFsPageSize);
     }
@@ -1394,17 +1397,19 @@ std::unordered_map<clio::run::u64,
 }
 }  // namespace
 
-void Client::UnlandedNote(const clio::cte::core::TagId &tag,
+
+bool Client::UnlandedNote(const clio::cte::core::TagId &tag,
                           clio::run::u64 first, clio::run::u64 last) {
-  if (tag.IsNull()) return;
+  if (tag.IsNull()) return false;
   std::lock_guard<std::mutex> g(UnlandedMu());
   auto it = Unlanded().find(PackTag(tag));
   if (it == Unlanded().end()) {
     Unlanded().emplace(PackTag(tag), std::make_pair(first, last));
-  } else {
-    it->second.first = std::min(it->second.first, first);
-    it->second.second = std::max(it->second.second, last);
+    return true;
   }
+  it->second.first = std::min(it->second.first, first);
+  it->second.second = std::max(it->second.second, last);
+  return false;
 }
 
 int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {

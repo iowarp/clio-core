@@ -143,6 +143,20 @@ static clio::run::u64 PackTag(const clio::cte::core::TagId &tag);
 static void AtimeSettle(const std::string &p);
 /** Wait for every access-time update still in flight. */
 static void AtimeSettleAll();
+/** Wait for the background size publish of `p` still in flight. */
+static void SizeSettle(const std::string &p);
+/** Wait for every background size publish still in flight. */
+static void SizeSettleAll();
+/** A background size publish in flight (see SizeStartPublish). */
+struct SizePending {
+  clio::run::Future<clio::cte::filesystem::AdvanceSizeTask> f;
+  clio::run::u64 value = 0;  ///< the size it publishes
+};
+std::mutex g_sz_mtx;
+std::unordered_map<std::string, SizePending> g_sz_pending;
+std::atomic<size_t> g_sz_n{0};
+/** Take `p`'s background publish out of the table, to wait for it. */
+static bool SizeTake(const std::string &p, SizePending *out);
 // A handle's read-ahead cache (CLIO_FUSE_READAHEAD_PAGES), defined with the
 // read path; RaInit reads the setting at mount.
 struct RaCache;
@@ -198,6 +212,10 @@ struct CfsHandle {
   std::atomic<bool> ns_appended{false};
   // Opened with O_NOATIME, or atime already touched by a read through it.
   std::atomic<bool> atime_done{false};
+  /** Writes through this handle that raised the size overlay: from the
+   *  second on, the size is published in the background (SizeStartPublish);
+   *  a write-once file publishes at close alone, so it pays nothing extra. */
+  std::atomic<clio::run::u32> size_raises{0};
   // Bytes were written through this handle since its last flush: only such
   // a flush has anything to publish (a scanner's or reader's close of a
   // freshly written file does not).
@@ -4129,12 +4147,18 @@ static int PublishOnClose(CfsHandle *handle, const std::string &hp) {
   const clio::run::u64 hiwater = HiwaterFor(hp);
   const int aerr = FlushAppends(handle, hp);
   if (aerr != 0) return aerr;
-  const bool publish = hiwater != 0 && !handle->tag.IsNull();
+  bool publish = hiwater != 0 && !handle->tag.IsNull();
+  // A publish the writes already started: if it carries the final size it
+  // is the one this close waits for; otherwise it is waited too and this
+  // close publishes the rest.
+  SizePending early;
+  const bool have_early = SizeTake(hp, &early);
+  const bool early_covers = have_early && early.value >= hiwater;
   // The size goes to the inode's home while the pages land at theirs: both
   // finish before close(2) returns, which is all close-to-open needs (a
   // reader that opens after the close sees both), so they overlap.
   clio::run::Future<clio::cte::filesystem::AdvanceSizeTask> t;
-  if (publish) {
+  if (publish && !early_covers) {
     t = cfs->AsyncAdvanceSize(
         (static_cast<clio::run::u64>(handle->tag.major_) << 32) |
             static_cast<clio::run::u64>(handle->tag.minor_),
@@ -4148,7 +4172,17 @@ static int PublishOnClose(CfsHandle *handle, const std::string &hp) {
   if (!handle->tag.IsNull() && CloseLandEnabled()) {
     lerr = cfs->WaitPagesLanded(handle->tag);
   }
+  if (have_early) early.f.Wait();
   if (!publish) return lerr != 0 ? -lerr : 0;
+  if (early_covers) {
+    if (early.f->GetReturnCode() != 0) {
+      // The early publish failed: publish now, as close always did.
+      t = cfs->AsyncAdvanceSize(PackTag(handle->tag), hiwater,
+                                PushTimeFor(hp));
+    } else {
+      t = std::move(early.f);
+    }
+  }
   t.Wait();
   if (lerr != 0) return -lerr;
   if (t->GetReturnCode() != 0) {
@@ -4475,6 +4509,78 @@ static void AtimeSettleAll() {
   }
 }
 
+// Background size publishing (multi-node). A write that extends a file sends
+// the new size to the inode's home at once, without waiting: one publish in
+// flight per path; close(2) waits for it and publishes only what grew after
+// it. Without this nothing left the node until close, which then paid the
+// whole round trip. CLIO_FUSE_EAGER_SIZE=0 restores close-only publishing.
+
+/** @return whether writes publish sizes in the background */
+static bool EagerSizeEnabled() {
+  static const bool v = [] {
+    const char *e = getenv("CLIO_FUSE_EAGER_SIZE");
+    return MultiNode() && (e == nullptr || *e != '0');
+  }();
+  return v;
+}
+
+/**
+ * Start publishing the size this mount's writes raised for `hp`, unless a
+ * publish is already in flight (close sends whatever grew after it).
+ * @param handle the open file (its tag set)
+ * @param hp its current path
+ */
+static void SizeStartPublish(CfsHandle *handle, const std::string &hp) {
+  if (!EagerSizeEnabled() || handle == nullptr || handle->tag.IsNull()) return;
+  const clio::run::u64 value = HiwaterFor(hp);
+  if (value == 0) return;
+  std::lock_guard<std::mutex> lk(g_sz_mtx);
+  auto it = g_sz_pending.find(hp);
+  if (it != g_sz_pending.end()) {
+    if (!it->second.f.IsComplete()) return;  // one in flight
+    if (it->second.value >= value) return;    // already published
+  } else {
+    g_sz_n.fetch_add(1, std::memory_order_acq_rel);
+  }
+  SizePending &sp = g_sz_pending[hp];
+  sp.value = value;
+  sp.f = CLIO_CFS_CLIENT->AsyncAdvanceSize(PackTag(handle->tag), value,
+                                           PushTimeFor(hp));
+}
+
+/**
+ * Take `p`'s background publish out of the table (to wait for it).
+ * @param p the path
+ * @param out receives it
+ * @return true when there was one
+ */
+static bool SizeTake(const std::string &p, SizePending *out) {
+  if (g_sz_n.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> lk(g_sz_mtx);
+  auto it = g_sz_pending.find(p);
+  if (it == g_sz_pending.end()) return false;
+  *out = std::move(it->second);
+  g_sz_pending.erase(it);
+  g_sz_n.fetch_sub(1, std::memory_order_acq_rel);
+  return true;
+}
+
+static void SizeSettle(const std::string &p) {
+  SizePending sp;
+  if (SizeTake(p, &sp)) sp.f.Wait();
+}
+
+static void SizeSettleAll() {
+  if (g_sz_n.load(std::memory_order_acquire) == 0) return;
+  std::unordered_map<std::string, SizePending> all;
+  {
+    std::lock_guard<std::mutex> lk(g_sz_mtx);
+    all.swap(g_sz_pending);
+    g_sz_n.store(0, std::memory_order_release);
+  }
+  for (auto &kv : all) kv.second.f.Wait();
+}
+
 static void TouchAtimeOnRead(CfsHandle *handle, const std::string &hp) {
   const AtimeMode mode = AtimeModeOf();
   if (mode == AtimeMode::kOff || handle->atime_done.exchange(true)) return;
@@ -4691,6 +4797,12 @@ static int WriteDirect(CfsHandle *handle, const std::string &hp,
   if (!recorded) {
     HiwaterRaise(hp, static_cast<clio::run::u64>(offset) +
                          static_cast<clio::run::u64>(n));
+    // A streaming writer (a second extending write) publishes in the
+    // background; a write-once file leaves it to close, where the send in
+    // write(2) cost more (~120 us) than the overlap saved.
+    if (handle->size_raises.fetch_add(1, std::memory_order_relaxed) >= 1) {
+      SizeStartPublish(handle, hp);
+    }
   }
   return static_cast<int>(n);
 }
@@ -4776,6 +4888,7 @@ int cte_fuse_write(const char *path, const char *buf, size_t size,
 
 int cte_fuse_unlink(const char *path) {
   if (path != nullptr) AtimeSettle(path);
+  if (path != nullptr) SizeSettle(path);
   DirAttrInvalidate(path);
   if (NsOn()) {
     HiwaterErase(std::string(path));
@@ -4813,6 +4926,8 @@ int cte_fuse_unlink(const char *path) {
 int cte_fuse_truncate(const char *path_in, cte_off_t size,
                              struct fuse_file_info *fi) {
   g_setattr_epoch.fetch_add(1);  // attributes kept from a create are stale
+  // A background size publish (it only raises) must land before the cut.
+  if (path_in != nullptr) SizeSettle(path_in);
   RaAllGuard ra_guard;  // read-ahead pages are dropped again once it is done
   // ftruncate of an open file with no name left (hard_remove) truncates it
   // by its inode key -- common for unlinked temp files (databases).
@@ -5302,6 +5417,7 @@ static bool HideOpenFile(const char *from, const char *to, int *rc) {
 int cte_fuse_rename(const char *from, const char *to,
                            unsigned int flags) {
   AtimeSettleAll();  // pending updates name the old paths
+  SizeSettleAll();
   DirAttrClear();  // a moved directory takes its subtree's paths with it
   if (NameTooLong(to)) return -ENAMETOOLONG;
   if (NsOn()) {
