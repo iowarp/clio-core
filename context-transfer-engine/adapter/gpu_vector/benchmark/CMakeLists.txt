@@ -73,7 +73,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
-            ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/compressor/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/gpu_vector/include
         LINK_LIBS
@@ -82,7 +81,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             clio_admin_client
             clio_bdev_client
             clio_cte_core_client
-            clio_cte_data_reorganizer_client
             clio_cte_core_runtime
             clio_cte_compressor_client
             clio_cte_compressor_runtime
@@ -103,7 +101,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
-            ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/gpu_vector/include
         LINK_LIBS
             clio_run_cxx
@@ -111,7 +108,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             clio_admin_client
             clio_bdev_client
             clio_cte_core_client
-            clio_cte_data_reorganizer_client
             clio_cte_core_runtime
             clio::cte::gpu_vector
             ctp::cuda_cxx
@@ -130,7 +126,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
-            ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/checkpoint/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/gpu_vector/include
         LINK_LIBS
@@ -139,7 +134,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             clio_admin_client
             clio_bdev_client
             clio_cte_core_client
-            clio_cte_data_reorganizer_client
             clio_cte_core_runtime
             clio::cte::gpu_vector
             ctp::cuda_cxx
@@ -163,7 +157,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
-            ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/gpu_vector/include
         LINK_LIBS
             clio_run_cxx
@@ -171,7 +164,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             clio_admin_client
             clio_bdev_client
             clio_cte_core_client
-            clio_cte_data_reorganizer_client
             clio_cte_core_runtime
             clio::cte::gpu_vector
             ctp::cuda_cxx
@@ -189,7 +181,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
             ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
-            ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
             ${CMAKE_SOURCE_DIR}/context-transfer-engine/adapter/gpu_vector/include
         LINK_LIBS
             clio_run_cxx
@@ -197,7 +188,6 @@ if(CLIO_CORE_ENABLE_CUDA)
             clio_admin_client
             clio_bdev_client
             clio_cte_core_client
-            clio_cte_data_reorganizer_client
             clio_cte_core_runtime
             clio::cte::gpu_vector
             ctp::cuda_cxx
@@ -208,3 +198,33 @@ if(CLIO_CORE_ENABLE_CUDA)
     )
     install(TARGETS clio_gpu_vector_access_bench RUNTIME DESTINATION bin)
 endif()
+
+#------------------------------------------------------------------------------
+# bench_phase.h (pulled in by every paged driver through bench_dist.h) sends
+# ReorganizeHint to the data reorganizer chimod, so every target here that
+# links the CTE core client also needs the reorganizer client. Applied once,
+# after every subdirectory has defined its targets, instead of on each
+# target. The baselines link nothing from clio and are left alone.
+#
+# The properties are appended directly rather than through
+# target_link_libraries: add_cuda_executable links with the plain signature
+# and the SYCL launch libraries with the keyword one, and CMake refuses to
+# mix the two on one target. Libraries also get it on their interface, so a
+# SYCL driver that reaches the core client only through its *_launch
+# library gets the reorganizer client the same way.
+#------------------------------------------------------------------------------
+set(_gv_bench_targets)
+gv_collect_targets("${CMAKE_CURRENT_SOURCE_DIR}" _gv_bench_targets)
+foreach(_t IN LISTS _gv_bench_targets)
+  get_target_property(_libs ${_t} LINK_LIBRARIES)
+  if(_libs AND ("clio_cte_core_client" IN_LIST _libs OR
+                "clio::cte::core_client" IN_LIST _libs))
+    set_property(TARGET ${_t} APPEND PROPERTY
+        LINK_LIBRARIES clio_cte_data_reorganizer_client)
+    get_target_property(_type ${_t} TYPE)
+    if(NOT _type STREQUAL "EXECUTABLE")
+      set_property(TARGET ${_t} APPEND PROPERTY
+          INTERFACE_LINK_LIBRARIES clio_cte_data_reorganizer_client)
+    endif()
+  endif()
+endforeach()
