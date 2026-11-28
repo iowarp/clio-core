@@ -530,6 +530,10 @@ if(NOT WIN32 AND ZLIB_FOUND)
       target_include_directories(h5ffmpeg_shared PRIVATE ${HDF5_INCLUDE_DIRS})
       target_link_libraries(h5ffmpeg_shared PRIVATE PkgConfig::CAE_FFMPEG
         ${HDF5_LIBRARIES})
+      # The filter exports generic names (encode, decode) and calls them
+      # through the PLT; bind those calls to its own definitions, or another
+      # library's `encode` in the process takes them over.
+      target_link_options(h5ffmpeg_shared PRIVATE -Wl,-Bsymbolic)
       set_target_properties(h5ffmpeg_shared PROPERTIES
         PREFIX "lib"
         C_STANDARD 11
