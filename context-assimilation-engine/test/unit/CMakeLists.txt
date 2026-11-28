@@ -542,7 +542,7 @@ if(NOT WIN32 AND ZLIB_FOUND)
     endif()
     add_executable(cae_video_hdf5_test
       ${CMAKE_CURRENT_SOURCE_DIR}/video/test_video_hdf5.cc
-      ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/video_hdf5.cc)
+      $<TARGET_OBJECTS:cae_video_hdf5_obj>)
     target_include_directories(cae_video_hdf5_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
       ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h

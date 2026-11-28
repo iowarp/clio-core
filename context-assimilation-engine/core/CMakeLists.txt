@@ -143,7 +143,18 @@ if(CLIO_CAE_ENABLE_VIDEO)
     libavformat libavcodec libavutil libswscale)
   message(STATUS "CAE video -> HDF5 support: ENABLED (FFmpeg ${CAE_FFMPEG_libavcodec_VERSION})")
   add_compile_definitions(CAE_ENABLE_VIDEO)
-  list(APPEND RUNTIME_SOURCES src/factory/video_hdf5.cc)
+  # Compiled once and shared by the runtime, cae_video_hdf5 and its unit test,
+  # so coverage from all of them lands on one object (lcov drops the data of a
+  # second, differently-built copy of the same source as a mismatch).
+  add_library(cae_video_hdf5_obj OBJECT src/factory/video_hdf5.cc)
+  set_target_properties(cae_video_hdf5_obj PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON)
+  target_include_directories(cae_video_hdf5_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(cae_video_hdf5_obj PRIVATE PkgConfig::CAE_FFMPEG)
+  list(APPEND RUNTIME_SOURCES $<TARGET_OBJECTS:cae_video_hdf5_obj>)
   list(APPEND RUNTIME_LINK_LIBRARIES PkgConfig::CAE_FFMPEG ${CMAKE_DL_LIBS})
   set(VIDEO_ENABLED TRUE)
 else()
@@ -276,7 +287,7 @@ endif()
 if(VIDEO_ENABLED)
   add_executable(cae_video_hdf5
     src/factory/tools/video_hdf5_tool_main.cc
-    src/factory/video_hdf5.cc)
+    $<TARGET_OBJECTS:cae_video_hdf5_obj>)
   target_include_directories(cae_video_hdf5 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${HDF5_INCLUDE_DIRS})
   target_link_libraries(cae_video_hdf5 PRIVATE PkgConfig::CAE_FFMPEG
