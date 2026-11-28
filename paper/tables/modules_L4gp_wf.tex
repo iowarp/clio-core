@@ -1,17 +1,17 @@
-\begin{tabular}{ll}
+\begin{tabular}{llll}
 \toprule
-Phase & best (place/cache/codec) &  \\
+Phase & best (place/cache/codec) & S1 + SSC & S1, no SSC \\
 \midrule
-Montage mProject images & DRAM/--/none \\
-Montage mDiffFit fits & DRAM/--/none \\
-Epigenomics FASTQ & DRAM/--/none \\
-Epigenomics map (searched) & DRAM/--/none/idx \\
-1000Genome VCF & DRAM/cache/lz4 \\
-1000Genome individuals & DRAM/--/none \\
-Cycles season output & DRAM/--/none \\
-SoyKB realigned BAMs & DRAM/cache/zstd \\
-SoyKB gVCFs (searched) & DRAM/--/none/idx \\
-Seismology SAC traces & DRAM/--/none \\
-SRAsearch reads & DRAM/--/none \\
+Montage mProject images & DRAM/--/none & DRAM/cache/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+Montage mDiffFit fits & DRAM/--/none & DRAM/--/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+Epigenomics FASTQ & DRAM/--/none & DRAM/cache/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+Epigenomics map (searched) & DRAM/--/none/idx & DRAM/cache/none/idx (100\%) & SSD/cache/lz4/idx (0\%) \\
+1000Genome VCF & DRAM/cache/lz4 & DRAM/cache/none (0\%) & SSD/cache/lz4/idx (0\%) \\
+1000Genome individuals & DRAM/--/none & DRAM/--/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+Cycles season output & DRAM/--/none & DRAM/--/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+SoyKB realigned BAMs & DRAM/cache/zstd & DRAM/cache/none (0\%) & SSD/cache/lz4/idx (0\%) \\
+SoyKB gVCFs (searched) & DRAM/--/none/idx & DRAM/--/none/idx (100\%) & SSD/cache/lz4/idx (0\%) \\
+Seismology SAC traces & DRAM/--/none & DRAM/--/none (100\%) & SSD/cache/lz4/idx (0\%) \\
+SRAsearch reads & DRAM/--/none & DRAM/cache/none (100\%) & SSD/cache/lz4/idx (0\%) \\
 \bottomrule
 \end{tabular}

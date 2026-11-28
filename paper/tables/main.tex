@@ -9,19 +9,25 @@ Default stack + declared indexer & 100 & 1.03 & 100 & 1.02 & 87 & 1.29 & 89 & 1.
 Best fixed stack (hand-tuned, hindsight) & 100 & 1.03 & 100 & 1.02 & 87 & 1.29 & 63 & 1.16 & 71 & 1.19 & 78 & 1.29 \\
 \midrule
 \multicolumn{13}{l}{\emph{Automatic composition (this work)}} \\
-S1 + SSC (qwen3-4B) & 100 & 1.03 & 100 & 1.02 & 72 & 1.39 & 94 & 1.04 & 76 & 1.20 & -- & -- \\
+S1 + SSC (qwen3-4B) & 100 & 1.03 & 100 & 1.02 & 72 & 1.39 & 94 & 1.04 & 76 & 1.20 & 78 & 1.33 \\
 S1 + SSC (llama3.1-8B) & 100 & 1.03 & 100 & 1.02 & 72 & 1.39 & -- & -- & -- & -- & -- & -- \\
-S1 + SSC + trial, recurring campaign & 97 & 1.06 & 98 & 1.05 & 90 & 1.10 & 96 & 1.05 & 85 & 1.12 & -- & -- \\
-S1 + SSC + trial, single run & 83 & 1.17 & 86 & 1.20 & 69 & 1.37 & 78 & 1.20 & 72 & 1.35 & -- & -- \\
+S1 + SSC + trial, recurring campaign & 97 & 1.06 & 98 & 1.05 & 90 & 1.10 & 96 & 1.05 & 85 & 1.12 & 86 & 1.10 \\
+S1 + SSC + trial, single run & 83 & 1.17 & 86 & 1.20 & 69 & 1.37 & 78 & 1.20 & 72 & 1.35 & 66 & 1.37 \\
+\midrule
+\multicolumn{13}{l}{\emph{Competitors: per-application tuners and learned online policies}} \\
+STELLAR-style LLM tuner, 5 runs/workflow & 100 & 1.02 & -- & -- & -- & -- & 89 & 1.18 & 88 & 1.09 & 87 & 1.16 \\
+Bayesian-opt.\ autotuner, 5 runs/workflow & 85 & 1.15 & -- & -- & 77 & 1.24 & 78 & 1.16 & 77 & 1.32 & 76 & 1.27 \\
+Bayesian-opt.\ autotuner, 10 runs/workflow & 100 & 1.01 & -- & -- & 93 & 1.05 & 97 & 1.06 & 99 & 1.03 & 87 & 1.16 \\
+Contextual bandit (LinUCB), recurring campaign & 65 & 1.30 & -- & -- & 64 & 1.41 & 66 & 1.41 & 66 & 1.41 & 75 & 1.33 \\
 \midrule
 \multicolumn{13}{l}{\emph{Alternative deciders (design justification)}} \\
 S2, no SSC (qwen3-4B, thinking) & 17$^\dagger$ & 2.47 & 0$^\dagger$ & 2.03 & -- & -- & 62$^\dagger$ & 1.30 & -- & -- & -- & -- \\
-S1, no SSC (qwen3-4B) & 0 & 4.37 & 0 & 4.72 & 0 & 8.09 & 0 & 4.65 & 0 & 8.76 & -- & -- \\
-S1 + SSC, no node experience & 0 & 3.50 & 0 & 3.50 & 0 & 7.71 & 0 & 2.92 & 0 & 6.51 & -- & -- \\
+S1, no SSC (qwen3-4B) & 0 & 4.37 & 0 & 4.72 & 0 & 8.09 & 0 & 4.65 & 0 & 8.76 & 0 & 5.64 \\
+S1 + SSC, no node experience & 0 & 3.50 & 0 & 3.50 & 0 & 7.71 & 0 & 2.92 & 0 & 6.51 & 0 & 4.46 \\
 Expert rules & 27 & 2.11 & 37 & 2.21 & 49 & 1.78 & 37 & 2.11 & 49 & 1.85 & 47 & 1.61 \\
 Expert rules + capacity codec & 90 & 1.04 & 87 & 1.09 & 81 & 1.36 & 83 & 1.22 & 64 & 1.26 & 72 & 1.31 \\
 SSC lookup, no model & 100 & 1.03 & 87 & 1.07 & 82 & 1.34 & 83 & 1.21 & 71 & 1.20 & 78 & 1.30 \\
-SSC lookup + trial, recurring campaign & 97 & 1.05 & 98 & 1.04 & 90 & 1.10 & 85 & 1.20 & 80 & 1.12 & -- & -- \\
+SSC lookup + trial, recurring campaign & 97 & 1.05 & 98 & 1.04 & 90 & 1.10 & 85 & 1.20 & 80 & 1.12 & 86 & 1.09 \\
 Explore each stack, then exploit & 36 & 2.10 & -- & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
 $\epsilon$-greedy exploration & 86 & 1.20 & -- & -- & -- & -- & -- & -- & -- & -- & -- & -- \\
 Exploration kept across 10 runs & 63 & 1.66 & -- & -- & -- & -- & -- & -- & -- & -- & -- & -- \\

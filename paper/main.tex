@@ -28,8 +28,8 @@ node, and a better fixed
 stack requires an expert who measures the target workload on the target node, again for every new
 workload and node.
 
-We present \sys{}, automatic online I/O stack composition. Once per workload window, a small
-language model with thinking off chooses the composition from a \emph{Storage System Context} (SSC)
+We present \sys{}, automatic online I/O stack composition. Once per workload window, a small System~1
+model, which answers in one pass without reasoning, chooses the composition from a \emph{Storage System Context} (SSC)
 that \sys{} builds from measurements of \emph{other} workloads on the same node; the target workload is
 never measured in advance. Where a window resembles none of them, \sys{} checks its choice on the
 target's own windows, trying at most two runner-ups that the SSC does not rule out. We evaluate \sys{}
@@ -43,7 +43,7 @@ online check beats the hand-tuned stack by 1.17$\times$ at 0.5\,GB and by 1.06$\
 (16\,GB), and on a held-out setup measured after its design was frozen (4\,GB DRAM in front of the
 parallel file system) it is 1.17$\times$ faster than the hand-tuned stack and 2.00$\times$ faster than the
 default.
-\sys{} decides in 1.0\,s, where a reasoning model needs 16\,s and is right on 17\% of decisions;
+\sys{} decides in 1.0\,s, where a System~2 (reasoning) model needs 16\,s and is right on 17\% of decisions;
 without the SSC, the same small model is never within 25\%.
 \end{abstract}
 
@@ -92,8 +92,10 @@ they need the target application's trace and trial runs of it, and they produce 
 configuration. A composition has to change \emph{within} a run, at phase changes a few seconds
 apart, for a workload that has not been measured in advance.
 
-\textbf{A fast model is fast enough, but not good enough on its own.} A 4B model with thinking off
-answers in about a second, but given only the options it enables every module on every window,
+\textbf{A fast model is fast enough, but not good enough on its own.} We call a model that answers
+in one pass, with thinking off, a \emph{System~1} (S1) fast model, and one that reasons before it answers
+a \emph{System~2} (S2) model, after the dual-process view of fast and slow thinking~\cite{sofai,fastslow}.
+A 4B System~1 model answers in about a second, but given only the options it enables every module on every window,
 4.37$\times$ slower than the best composition. The same model with thinking on needs 13--48\,s per
 decision (10th--90th percentile; median 16\,s), longer than the windows it controls, and is still wrong where general storage knowledge
 is wrong on this node.
@@ -367,7 +369,9 @@ NVMe; \emph{16\,GB+PFS}: 16\,GB DRAM + a 48\,GB tier on Lustre; and \emph{4\,GB+
 48\,GB tier on Lustre, where most windows outgrow DRAM. The DRAM+PFS and large-scale setups
 are measured on an exclusively allocated Delta CPU
 node with the same processor type (2$\times$ AMD EPYC 7763, 745\,GB local NVMe), with the runtime and
-workload on cores 0--31 as above; each setup's grid comes entirely from one node type.
+workload on cores 0--31 as above; each setup's grid comes entirely from one node type. The offline
+decisions of the large-scale setups ran the model on CPU cores of such a node (Ollama, thinking off,
+temperature 0), at a median of 1.7--1.8\,s per decision; decision times reported elsewhere are on the A100.
 
 \paragraph{Workload: a WfCommons campaign.} Seven scientific workflows from the WfInstances
 traces~\cite{wfcommons} (Pegasus on Chameleon) share the node, as on an allocation that runs a
@@ -565,11 +569,9 @@ alignments (1.45$\times$), because the SSC's evidence does not name the cache as
 
 \textbf{Held-out setup.} The check's constants were frozen before the 4\,GB+PFS setup was measured.
 There most large windows outgrow DRAM: the default is at 60\% and 2.20$\times$, the hand-tuned stack at
-78\% and 1.29$\times$, and the SSC alone matches it (78\%, 1.32$\times$). With the check \sys{} reaches
+78\% and 1.29$\times$, and the SSC alone matches it (78\%, 1.33$\times$). With the check \sys{} reaches
 86\% at 1.10$\times$, 1.17$\times$ faster than the hand-tuned stack and 2.00$\times$ faster than the
-default; it finds lz4 for the spilling VCF windows (5.85$\times$ to 1.13$\times$). One composition of this
-setup's grid (second-tier placement with the cache, the indexer and zstd) exceeded the 2-hour limit per
-composition; no controller chose it.
+default; it finds lz4 for the spilling VCF windows (5.85$\times$ to 1.13$\times$).
 
 \subsection{Live end-to-end runs}\label{sec:live}
 \begin{table}[t]
@@ -610,7 +612,7 @@ its decisions within 25\% of the best), 1\,GB node.}
 \end{table}
 
 \subsection{What each part contributes}\label{sec:ablation}
-Table~\ref{tab:ablation} removes one part at a time, on four node setups. With the option list only, the
+Table~\ref{tab:ablation} removes one part at a time, on six node setups. With the option list only, the
 model is never within 25\% (4.37$\times$). An SSC without node experience, as on a node that has
 measured nothing, is no better (0\%, 3.50$\times$): the typed facts alone do not tell the model that
 compression and the SSD tier cost time here. The full SSC reaches 100\% (1.03$\times$). The guards alone,
@@ -621,7 +623,11 @@ system the guards alone (87\%, 1.29$\times$) are better than the full SSC (72\%,
 node experience the SSC is at 0\% on all three small setups. At large scale (16\,GB) the parts separate most
 clearly: without the SSC the model is never within 25\% (4.65$\times$), without node experience neither
 (2.92$\times$), the guards alone and the lookup reach 89\% and 83\% (1.18$\times$, 1.21$\times$), and
-the full SSC with the model 94\% (1.04$\times$). \pending{Full SSC with the guards off.}
+the full SSC with the model 94\% (1.04$\times$). With the parallel file system behind DRAM at large
+scale, the full SSC and the guards alone are level (16\,GB: 76\% and 71\%, 1.20$\times$ and
+1.19$\times$; 4\,GB: 78\%, 1.33$\times$ and 1.29$\times$), and neither the option list nor an SSC without
+node experience is ever within 25\% (4.46--8.76$\times$); there the online check is what moves past the
+fixed stacks (\S\ref{sec:trial}). \pending{Full SSC with the guards off.}
 
 \begin{table}[t]
 \caption{What each part of the context contributes: accuracy and slowdown.}
@@ -764,8 +770,8 @@ declared searchable, which a configuration could also do; we report the default 
 
 \section{Conclusion}
 HPC applications still run on fixed I/O stacks, even where composable storage could give every
-workload its own. \sys{} composes the stack automatically and online: a fast model
-with thinking off, given a context built from the node's own measurements of other workloads, chooses
+workload its own. \sys{} composes the stack automatically and online: a System~1
+fast model, given a context built from the node's own measurements of other workloads, chooses
 a composition per window in about a second. On the 1\,GB node it is 1.56$\times$ faster than the
 default stack and as fast as a stack hand-tuned with hindsight, without measuring the target workflow; at 0.5\,GB it is 1.53$\times$ faster than the default and again
 as fast as the hand-tuned stack. With DRAM in front of the parallel file system it is 1.69$\times$ faster

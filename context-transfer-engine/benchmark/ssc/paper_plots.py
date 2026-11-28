@@ -143,15 +143,16 @@ def load_offline(res):
             r = json.loads(l)
             if "memory" in r:
                 continue
-            r["raw_score"] = r["score"]
-            r["score"] = max(0.0, r["score"])
+            if "score" in r:            # BO rows (one per tuner run) carry no score; slowdown is used
+                r["raw_score"] = r["score"]
+                r["score"] = max(0.0, r["score"])
             r["slowdown"] = slowdown(r, grids[node]) if grids[node] else float("nan")
             out[(node, app)][r["variant"]].append(r)
     for d in out.values():
         for v, rows in d.items():
             seen, keep = set(), []
             for r in rows:
-                k = (r["seed"], r["step"])
+                k = (r["seed"], r["step"], r.get("tuner_run"))   # BO: all 20 tuner runs
                 if k not in seen:
                     seen.add(k)
                     keep.append(r)
@@ -222,20 +223,21 @@ def load_lc(res):
 
 
 def summarize(rows):
+    sk = lambda r: r["seed"] if "seed" in r else r["tuner_run"]   # BO: one group per tuner run
     by_seed = defaultdict(list)
     for r in rows:
-        by_seed[r["seed"]].append(r["score"])
+        by_seed[sk(r)].append(r.get("score", float("nan")))
     m, lo, hi = boot_ci([statistics.mean(v) for v in by_seed.values()])
     slow_seed = defaultdict(list)
     for r in rows:
-        slow_seed[r["seed"]].append(math.log(r["slowdown"]))
+        slow_seed[sk(r)].append(math.log(r["slowdown"]))
     sm, slo, shi = boot_ci([statistics.mean(v) for v in slow_seed.values()])
     lat = [r.get("latency_s", 0.0) for r in rows]
     return {"score": m, "lo": lo, "hi": hi, "slow": math.exp(sm), "slow_lo": math.exp(slo),
             "slow_hi": math.exp(shi), "seeds": len(by_seed), "windows": len(rows),
             "lat_med": statistics.median(lat), "lat_p95": sorted(lat)[int(0.95 * (len(lat) - 1))],
             "lat_mean": statistics.mean(lat), "lat_sum_per_sched": sum(lat) / max(1, len(by_seed)),
-            "lost_or_violation": sum(1 for r in rows if r["score"] == 0.0),
+            "lost_or_violation": sum(1 for r in rows if r.get("score") == 0.0),
             "violations": sum(1 for r in rows if r.get("violation"))}
 
 
