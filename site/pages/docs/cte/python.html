@@ -49,7 +49,6 @@ client = cte.get_cte_client()
     <tr><td><code>TemporalSearch(tag_regex, blob_regex, time_begin=0, time_end=0, max_entries=0, pool_query=Broadcast())</code></td><td><code>list[TemporalSearchResult]</code>, ascending by <code>last_modified</code></td></tr>
     <tr><td><code>ReorganizeBlob(tag_id, blob_name, new_score)</code></td><td><code>True</code> on success</td></tr>
     <tr><td><code>DelBlob(tag_id, blob_name)</code></td><td><code>True</code> on success</td></tr>
-    <tr><td><code>PollTelemetryLog(minimum_logical_time)</code></td><td><code>list[CteTelemetry]</code></td></tr>
     <tr><td><code>RegisterTarget(target_name, bdev_type, total_size)</code> or <code>RegisterTarget(target_name, bdev_type, total_size, target_query, bdev_id)</code></td><td><code>int</code>, 0 on success</td></tr>
   </tbody>
 </table></div>
@@ -78,7 +77,6 @@ client = cte.get_cte_client()
     <tr><td><code>AsyncBlobQuery(tag_regex, blob_regex, max_blobs=0, pool_query=Broadcast())</code></td><td><code>list[tuple[str, str]]</code></td></tr>
     <tr><td><code>AsyncSemanticSearch(tag_regex, blob_regex, query_text, k=10, pool_query=Broadcast())</code></td><td><code>list[SemanticSearchResult]</code></td></tr>
     <tr><td><code>AsyncTemporalSearch(tag_regex, blob_regex, time_begin=0, time_end=0, max_entries=0, pool_query=Broadcast())</code></td><td><code>list[TemporalSearchResult]</code></td></tr>
-    <tr><td><code>AsyncPollTelemetryLog(minimum_logical_time)</code></td><td><code>list[CteTelemetry]</code></td></tr>
     <tr><td><code>AsyncRegisterTarget(target_name, bdev_type, total_size, target_query=Local(), bdev_id=UniqueId.GetNull(), pool_query=Dynamic(), attach_existing=0, growth_unit=1&lt;&lt;30)</code></td><td><code>None</code>; <code>wait()</code> gives the return code</td></tr>
     <tr><td><code>AsyncGetCapacity(pool_query=Local())</code></td><td><code>CapacityInfo</code>; raises <code>RuntimeError</code> on a failed query</td></tr>
     <tr><td><code>AsyncListTargets(pool_query=Local())</code></td><td><code>list[str]</code>; Broadcast appends names from replicas without deduplication</td></tr>
@@ -109,7 +107,6 @@ several <code>AsyncPutBlob</code> calls and wait on their futures.</p>
   <li><code>UniqueId(major, minor)</code>: the tag id, with <code>major_</code>, <code>minor_</code>, <code>IsNull()</code>, <code>ToU64()</code> and the static <code>GetNull()</code>.</li>
   <li><code>PoolQuery.Broadcast()</code>, <code>PoolQuery.Dynamic()</code>, <code>PoolQuery.Local(parallelism=32)</code>.</li>
   <li><code>SemanticSearchResult</code>: <code>tag_id</code>, <code>blob_name</code>, <code>score</code>. <code>TemporalSearchResult</code>: <code>tag_id</code>, <code>blob_name</code>, <code>last_modified</code>.</li>
-  <li><code>CteTelemetry</code>: <code>op_</code> (a <code>CteOp</code>), <code>off_</code>, <code>size_</code>, <code>tag_id_</code>, <code>mod_time_</code>, <code>read_time_</code>, <code>logical_time_</code>.</li>
   <li><code>CapacityInfo</code>: <code>total_capacity</code>, <code>remaining_capacity</code>. <code>TargetInfo</code>: <code>target_score</code>, <code>remaining_space</code>, <code>bytes_read</code>, <code>bytes_written</code>, <code>ops_read</code>, <code>ops_written</code>.</li>
   <li>Enums: <code>RuntimeMode</code> (<code>kClient</code>, <code>kServer</code>, <code>kRuntime</code>), <code>BdevType</code> (<code>kFile</code>, <code>kRam</code>), <code>CteOp</code> (<code>kPutBlob</code>, <code>kGetBlob</code>, <code>kDelBlob</code>, <code>kGetOrCreateTag</code>, <code>kDelTag</code>, <code>kGetTagSize</code>).</li>
 </ul>

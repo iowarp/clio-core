@@ -736,8 +736,8 @@ class YieldRunner {
 int main(int argc, char **argv) {
   u32 blocks = 16, threads = 256, cap = 0;
   // --organizer-hint: announce the spread->gather turn to the CTE data
-  // organizer via clio_bench_dist::SetPhase (a ReorganizeHint broadcast).
-  // ScatterDataOrganizer keys on it to promote the mesh before the first
+  // organizer via clio_bench_dist::SetPhase (a data reorganizer hint broadcast).
+  // the scatter policy keys on it to promote the mesh before the first
   // gather fault rather than one page-read after it.
   bool organizer_hint = false;
   // Z-PLANE SLAB DECOMPOSITION, exactly the MPI edition's: the mesh is the

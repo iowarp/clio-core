@@ -1332,34 +1332,6 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * Asynchronously set the data organizer's phase hint (Method::kReorganizeHint).
-   * The value is opaque to the core: it is stored on every container and read
-   * by the configured DataOrganizer on its next Reorganize round, which decides
-   * what a given value means for its policy.
-   * @param hint Opaque phase indicator (e.g. algorithm phase or iteration)
-   * @param pool_query Routing; Broadcast by default so all containers agree
-   */
-  clio::run::Future<ReorganizeHintTask> AsyncReorganizeHint(
-      clio::run::i32 hint,
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Broadcast()) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-    auto task = ipc_manager->NewTask<ReorganizeHintTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, hint);
-    return ipc_manager->Send(task);
-  }
-
-  /**
-   * Set the data organizer's phase hint and wait until every container has it.
-   * @param hint Opaque phase indicator; see AsyncReorganizeHint
-   * @return the task's return code (0 on success)
-   */
-  clio::run::u32 ReorganizeHint(clio::run::i32 hint) {
-    auto task = AsyncReorganizeHint(hint);
-    task.Wait();
-    return task->GetReturnCode();
-  }
-
-  /**
    * Asynchronously truncate a blob to an exact logical size (grow/shrink).
    * @param tag_id Tag the blob belongs to
    * @param blob_name Blob to resize
@@ -1679,23 +1651,6 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * Asynchronous poll telemetry log - returns immediately
-   * @param minimum_logical_time Minimum logical time filter
-   * @param pool_query Pool query for task routing (default: Dynamic)
-   */
-  clio::run::Future<PollTelemetryLogTask> AsyncPollTelemetryLog(
-      std::uint64_t minimum_logical_time,
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Dynamic()) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-
-    auto task = ipc_manager->NewTask<PollTelemetryLogTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query,
-        minimum_logical_time);
-
-    return ipc_manager->Send(task);
-  }
-
-  /**
    * Asynchronous get blob score - returns immediately
    * @param tag_id Tag ID
    * @param blob_name Name of the blob
@@ -1916,6 +1871,26 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Asynchronous blob-stat snapshot (Method::kListBlobStats). Read-only: the
+   * slice `shard_id` of `num_shards` cooperating callers, hash-partitioned by
+   * blob key, so each caller receives only its share of the map.
+   * @param shard_id Slice index owned by the caller, in [0, num_shards)
+   * @param num_shards Number of cooperating slices (1 returns every blob)
+   * @param pool_query Pool query for task routing (default: Local)
+   * @return future for the ListBlobStatsTask
+   */
+  clio::run::Future<ListBlobStatsTask> AsyncListBlobStats(
+      clio::run::u32 shard_id, clio::run::u32 num_shards,
+      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Local()) {
+    auto *ipc_manager = CLIO_CPU_IPC;
+
+    auto task = ipc_manager->NewTask<ListBlobStatsTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, shard_id, num_shards);
+
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * List the blobs (tag id + name) whose names fully match `blob_regex` on
    * the containers `pool_query` reaches - asynchronous. Local() lists this
    * node's blobs; Broadcast() the whole cluster's.
@@ -2043,30 +2018,6 @@ class Client : public clio::run::ContainerClient {
     return ipc_manager->Send(task);
   }
 
-  /**
-   * Asynchronous dynamic reorganize - periodic internal data-organizer driver
-   * (issue #738). Spawned from the CTE server's Create() once per configured
-   * organizer replica; each firing delegates to the configured DataOrganizer.
-   * @param pool_query Pool query for task routing (default: Local)
-   * @param replica_id 0-based organizer replica index (partitions blob space)
-   * @param period_us Period in microseconds (0 = one-shot)
-   */
-  clio::run::Future<DynamicReorganizeTask> AsyncDynamicReorganize(
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Local(),
-      clio::run::u32 replica_id = 0,
-      double period_us = 0) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-
-    auto task = ipc_manager->NewTask<DynamicReorganizeTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, replica_id);
-
-    if (period_us > 0) {
-      task->SetPeriod(period_us, clio::run::kMicro);
-      task->SetFlags(TASK_PERIODIC);
-    }
-
-    return ipc_manager->Send(task);
-  }
 #endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST

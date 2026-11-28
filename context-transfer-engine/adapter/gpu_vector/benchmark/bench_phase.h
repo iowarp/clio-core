@@ -1,5 +1,5 @@
 /**
- * Phase hints for the CTE data organizer.
+ * Phase hints for the CTE data reorganizer.
  *
  * Split out of bench_dist.h deliberately. bench_dist.h carries the CTE
  * COLLECTIVES (peer gets, reductions, slice exchange) and pulls in the vector
@@ -11,7 +11,7 @@
 #ifndef CLIO_CTE_GPU_VECTOR_BENCH_PHASE_H_
 #define CLIO_CTE_GPU_VECTOR_BENCH_PHASE_H_
 
-#include <clio_cte/core/core_client.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>
 
 #include <cstdio>
 
@@ -24,8 +24,8 @@ namespace clio_bench_dist {
  * cannot show: that the pass it is about to run reads what the last pass
  * wrote, that a checkpoint is next, that a sweep is starting over. The CTE
  * carries that as ONE OPAQUE INTEGER, broadcast to every container by
- * Client::ReorganizeHint (PoolQuery::Broadcast, so all nodes agree) and read
- * by the configured DataOrganizer on its next round.
+ * data_reorganizer::Client::ReorganizeHint (Broadcast, so all nodes agree) and read
+ * by the configured policy (DataOrganizer) on its next round.
  *
  * The integer is opaque to the CORE but not to the organizers, so the
  * benchmarks need a shared vocabulary or each one invents its own and no
@@ -70,14 +70,16 @@ enum Phase : int {
  */
 inline bool SetPhase(int phase, bool enabled = true) {
   if (!enabled) return true;
-  const clio::run::u32 rc = CLIO_CTE_CLIENT->ReorganizeHint(
-      static_cast<clio::run::i32>(phase));
+  clio::cte::data_reorganizer::Client reorganizer(
+      clio::cte::data_reorganizer::kDataReorganizerPoolId);
+  const clio::run::u32 rc =
+      reorganizer.ReorganizeHint(static_cast<clio::run::i32>(phase));
   if (rc != 0) {
     static bool warned = false;
     if (!warned) {
       warned = true;
       std::fprintf(stderr,
-                   "bench_dist: ReorganizeHint(%d) rc=%u; phase hints are "
+                   "bench_dist: data reorganizer hint(%d) rc=%u; phase hints are "
                    "off for the rest of this run\n", phase, rc);
     }
     return false;

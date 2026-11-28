@@ -33,12 +33,12 @@
 #ifndef WRPCTE_CORE_DATA_ORGANIZER_GRAYSCOTT_ORGANIZER_H_
 #define WRPCTE_CORE_DATA_ORGANIZER_GRAYSCOTT_ORGANIZER_H_
 
-#include <clio_cte/core/data_organizer/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
 
 #include <string>
 #include <vector>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 /**
  * Data organizer for the Gray-Scott paged stencil (and any workload shaped
@@ -183,6 +183,6 @@ class GrayScottDataOrganizer : public DataOrganizer {
                            clio::run::i32 hint, clio::run::u64 pages_in_tag);
 };
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer
 
 #endif  // WRPCTE_CORE_DATA_ORGANIZER_GRAYSCOTT_ORGANIZER_H_

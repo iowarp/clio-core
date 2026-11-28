@@ -31,49 +31,35 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifndef WRPCTE_CORE_DATA_ORGANIZER_CYCLIC_ORGANIZER_H_
-#define WRPCTE_CORE_DATA_ORGANIZER_CYCLIC_ORGANIZER_H_
+#ifndef WRPCTE_CORE_DATA_ORGANIZER_HOTSET_ORGANIZER_H_
+#define WRPCTE_CORE_DATA_ORGANIZER_HOTSET_ORGANIZER_H_
 
-#include <clio_cte/core/data_organizer/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
 
 #include <string>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 /**
- * Data organizer for workloads that sweep a fixed dataset CYCLICALLY: the
- * whole thing is walked in page order, then walked again. kmeans (one Lloyd
- * iteration per pass), weights (the model re-read every pass) and lbann (read
- * then update every step) are all this shape.
+ * Data organizer for workloads whose vectors have DIFFERENT reuse: some
+ * structure is re-read on every pass while bulk data streams past once.
+ * lammps_md is the case -- the Verlet neighbour list is rebuilt rarely and
+ * read by every force pass, while the atom position and velocity vectors are
+ * swept once per step -- and lbann's biases behave the same way against its
+ * weight matrices.
  *
- * WHY THE DEFAULT IS PESSIMAL HERE, AND WHY FRECENCY MAKES IT WORSE. Under a
- * cyclic sweep with a cache smaller than the dataset, recency is an
- * ANTI-signal: the page touched most recently is the one that will not be
- * touched again until the whole rest of the dataset has gone by, and the page
- * about to be needed is the coldest one there is. An LRU-shaped policy
- * therefore evicts every page just before its reuse and converges on a 0% hit
- * rate -- the classic sequential-flooding result. FrecencyDataOrganizer
- * scores exactly that way (recency blended with frequency), so on this access
- * pattern it actively promotes the wrong pages.
+ * WHY NOT cyclic. CyclicDataOrganizer promotes whatever it sees first until
+ * the tier is full, which on a mixed workload fills the fast tier with
+ * whichever vector happened to be written first. Reuse, not arrival order, is
+ * what should win the tier.
  *
- * THE POLICY: PIN A STABLE PREFIX, AND ONLY EVER PROMOTE. The fastest tier
- * holds C bytes; the dataset needs far more. Any FIXED subset of C bytes
- * gives a hit rate of C/dataset every pass, which is the best a
- * capacity-bound cyclic sweep can do without lookahead. So this organizer
- * picks the subset by PAGE NUMBER -- pages [0, C/page_size) of each tag -- and
- * raises them to kHotScore.
- *
- * Two properties follow from choosing the set by page number rather than by
- * access:
- *
- *   1. It is STABLE. The same pages are chosen every round, so they migrate
- *      once and every later round finds them already at kHotScore and skips
- *      them. That is what makes the migration cost amortize instead of
- *      recurring -- the failure mode GrayScottDataOrganizer measured.
- *   2. It is PROMOTE-ONLY. Pages outside the set are left alone at their put
- *      score, never demoted. A demotion is a page read plus a page write for
- *      data that is about to be read anyway; the eviction path reclaims those
- *      frames for free when the fast tier fills.
+ * THE POLICY: RANK BY OBSERVED REUSE, KEEP THE TOP. access_count_ counts
+ * put+get data ops per blob, so reads-per-byte is a direct measure of how
+ * much a page repays residency. Each round the organizer sorts the visible
+ * pages by access_count_ descending and promotes down that list until the
+ * fast tier's budget is spent. A page that keeps being read stays promoted
+ * (it is already hot, so it costs nothing to re-affirm); one that goes quiet
+ * is simply not re-promoted and ages out through ordinary eviction.
  *
  * MEASURED (RTX 4070 Laptop, single node, 3 reps each, file-backed slow tier:
  * fast tier at score 1.0 + a 4 GB file tier at 0.0, which is the regime where
@@ -108,52 +94,20 @@ namespace clio::cte::core {
  * target_score <= blob_score, so a fast tier at 1.0 is unreachable to it. On a
  * cyclic sweep recency is also an ANTI-signal -- the most recently touched
  * page is the one furthest from its reuse. *
- * It also fills a tier the workload cannot otherwise reach. The gpu_vector
- * writes pages at kVectorBlobScore = 0.5 and MaxBwDpe admits a tier only when
- * target_score <= blob_score, so with the benches' usual HBM 1.0 / host RAM
- * 0.2 configuration no live page EVER lands in HBM -- the benchmarks report
- * this as "nothing landed in the fastest tier". Promotion is what makes the
- * fast tier reachable at all.
+ * Promote-only, for the reason GrayScottDataOrganizer measured: demoting by
+ * rescore is a migration, and the eviction path reclaims the frame for less.
  */
-class CyclicDataOrganizer : public DataOrganizer {
+class HotSetDataOrganizer : public DataOrganizer {
  public:
-  /** Score that makes the fastest tier reachable (>= its target score). */
   static constexpr float kHotScore = 1.0f;
-  /** Fraction of the fast tier to claim; the rest is headroom for churn. */
   static constexpr double kFillFactor = 0.9;
-  /** Below this delta a rescore is a no-op to the CTE and only costs a task. */
   static constexpr float kEpsilon = 0.01f;
 
   clio::run::TaskResume Reorganize(Runtime *server,
                                    clio::run::u32 replica_id) override;
-  std::string GetName() const override { return "cyclic"; }
-
-  /**
-   * Decode the page number a gpu_vector blob is named with.
-   * @param blob_name Raw little-endian u32, as DeviceVector writes it
-   * @param out Page number on success
-   * @return false if the name is not a 4-byte raw int (not a vector page)
-   */
-  static bool PageOf(const std::string &blob_name, clio::run::u64 &out);
-
-  /**
-   * How many leading pages of one tag fit in that tag's share of the fast
-   * tier.
-   * @param fast_tier_bytes Capacity of the fastest tier
-   * @param page_bytes Size of one page (from a blob's stat)
-   * @param num_tags Tags sharing the tier; the budget is split evenly
-   * @return page count, 0 when nothing fits
-   */
-  static clio::run::u64 HotPageLimit(clio::run::u64 fast_tier_bytes,
-                                     clio::run::u64 page_bytes,
-                                     clio::run::u64 num_tags);
-
- private:
-  /** Bytes this container has already promoted. Carried ACROSS rounds so the
-   *  pinned set stays stable and the fast tier is not over-subscribed. */
-  clio::run::u64 promoted_bytes_ = 0;
+  std::string GetName() const override { return "hotset"; }
 };
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer
 
-#endif  // WRPCTE_CORE_DATA_ORGANIZER_CYCLIC_ORGANIZER_H_
+#endif  // WRPCTE_CORE_DATA_ORGANIZER_HOTSET_ORGANIZER_H_

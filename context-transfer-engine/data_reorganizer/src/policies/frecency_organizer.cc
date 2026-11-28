@@ -31,13 +31,13 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <clio_cte/core/data_organizer/frecency_organizer.h>
-#include <clio_cte/core/core_runtime.h>
+#include <clio_cte/data_reorganizer/policies/frecency_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 float FrecencyDataOrganizer::ComputeScore(const OrganizerBlobStat &stat,
                                           Timestamp now) {
@@ -85,23 +85,21 @@ clio::run::TaskResume FrecencyDataOrganizer::Reorganize(
   CLIO_TASK_BODY_BEGIN
   // Snapshot this replica's partition of the blob space. The snapshot (not
   // live map references) is what we iterate, so blob deletion racing this
-  // loop is benign — ReorganizeBlobInternal returns "not found" and we move
+  // loop is benign — ApplyScore returns "not found" and we move
   // on.
   std::vector<OrganizerBlobStat> stats;
-  server->CollectOrganizerBlobStats(replica_id, stats);
+  CLIO_CO_AWAIT(server->CollectOrganizerBlobStats(replica_id, stats));
 
   Timestamp now = GetCurrentTimeNs();
   for (const OrganizerBlobStat &stat : stats) {
     float new_score = ComputeScore(stat, now);
-    // ReorganizeBlobInternal applies the score through the normal
+    // ApplyScore applies the score through the normal
     // reorganization path (read → free old placement → re-put at the new
     // score) and itself skips blobs whose score delta is under the
     // configured score_difference_threshold, so steady-state hot/cold blobs
     // cost one metadata check per round, not a data movement.
     clio::run::u32 rc = 0;
-    CLIO_CO_AWAIT(server->ReorganizeBlobInternal(stat.tag_id_,
-                                                 stat.blob_name_, new_score,
-                                                 rc));
+    CLIO_CO_AWAIT(server->ApplyScore(stat, new_score, rc));
     if (rc != 0) {
       HLOG(kDebug,
            "FrecencyDataOrganizer: rescore skipped/failed: blob={}, "
@@ -113,4 +111,4 @@ clio::run::TaskResume FrecencyDataOrganizer::Reorganize(
   CLIO_TASK_BODY_END
 }
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer

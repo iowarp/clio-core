@@ -27,7 +27,7 @@ implementations: design your kernel from the workload in front of you.
 | **DESIGN.md** | before choosing a data layout or decomposition. The rules that decide whether a kernel is 1x or 10x its baseline. |
 | **COSTS.md** | before optimizing, choosing page/cache sizes, or adding a tier policy. |
 | **PITFALLS.md** | before running anything, and whenever a result looks too good, too bad, or hangs. Also: validation and debugging. |
-| ORGANIZER.md | only when designing a tier-placement policy (data organizer, phase hints, prefetch). |
+| ORGANIZER.md | only when designing a tier-placement policy (data reorganizer, phase hints, prefetch). |
 
 ## The mental model in eight lines
 

@@ -118,7 +118,7 @@ struct ShmBlobRecord {
    * Bumped by the runtime on every change to this blob's PLACEMENT. A client
    * must re-read this after copying the payload and discard the result if it
    * moved: the seqlock only protects the metadata copy, while the hazard
-   * (design §5.3) is the DataOrganizer relocating blocks during the payload
+   * (design §5.3) is the data reorganizer relocating blocks during the payload
    * read itself.
    */
   clio::run::u64 placement_gen_;

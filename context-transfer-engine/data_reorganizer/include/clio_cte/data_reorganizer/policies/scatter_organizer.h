@@ -34,11 +34,11 @@
 #ifndef WRPCTE_CORE_DATA_ORGANIZER_SCATTER_ORGANIZER_H_
 #define WRPCTE_CORE_DATA_ORGANIZER_SCATTER_ORGANIZER_H_
 
-#include <clio_cte/core/data_organizer/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
 
 #include <string>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 /**
  * Data organizer for SCATTER-THEN-GATHER workloads: a grid is written once,
@@ -121,6 +121,6 @@ class ScatterDataOrganizer : public DataOrganizer {
   clio::run::u64 promoted_bytes_ = 0;
 };
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer
 
 #endif  // WRPCTE_CORE_DATA_ORGANIZER_SCATTER_ORGANIZER_H_

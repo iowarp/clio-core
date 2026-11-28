@@ -150,6 +150,11 @@ else()
     message(STATUS "CTE: indexer chimod disabled (use -DCLIO_CTE_ENABLE_INDEXER=ON)")
 endif()
 
+# Data reorganizer (policy: prefetch / tiering) -- split out of the core (#738).
+# Drives the core over Local tasks; never on the data path. Always built: the
+# default config composes it and the reorganizer tests link it.
+add_subdirectory(data_reorganizer)
+
 # Add the bdev ChiMod (when it exists)
 # add_subdirectory(chimods/bdev)
 

@@ -69,11 +69,12 @@ function(clio_gv_newcoro_bench name)
       ${CMAKE_SOURCE_DIR}/context-runtime/modules/admin/include
       ${CMAKE_SOURCE_DIR}/context-runtime/modules/bdev/include
       ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
+      ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
       ${CMAKE_SOURCE_DIR}/context-transfer-engine/checkpoint/include
       ${CMAKE_SOURCE_DIR}/context-transfer-engine/compressor/include)
   target_link_libraries(${_tgt} PRIVATE
       clio_run_cxx clio_run_cxx_gpu clio_admin_client clio_bdev_client
-      clio_cte_core_client clio_cte_core_runtime
+      clio_cte_core_client clio_cte_core_runtime clio_cte_data_reorganizer_client
       clio_cte_compressor_client clio_cte_compressor_runtime
       clio::cte::gpu_vector ctp::cuda_cxx ${CMAKE_THREAD_LIBS_INIT})
   target_compile_definitions(${_tgt} PRIVATE CLIO_CTE_HAVE_COMPRESSOR=1)

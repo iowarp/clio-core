@@ -57,7 +57,6 @@
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/core_tasks.h>
-#include <clio_cte/core/data_organizer/data_organizer.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
 #include <clio_ctp/search/regex_search_engine.h>
@@ -343,51 +342,13 @@ public:
   clio::run::TaskResume GetBlob(clio::run::shared_ptr<GetBlobTask> &task);
   /** Reorganize single blob (Method::kReorganizeBlob) - update score. */
   clio::run::TaskResume ReorganizeBlob(clio::run::shared_ptr<ReorganizeBlobTask> &task);
+  /** List blobs with their placement and access metadata (Method::kListBlobStats).
+   *  Read-only; the task's shard_id_/num_shards_ select a hash-partitioned slice. */
+  clio::run::TaskResume ListBlobStats(clio::run::shared_ptr<ListBlobStatsTask> &task);
   /** Evict lowest-score blobs off a tier until a byte budget is reclaimed
    *  (Method::kEvict). Dynamic resolves Local; each container reports its own share.
    *  A cluster-wide sweep passes Broadcast explicitly. */
   clio::run::TaskResume Evict(clio::run::shared_ptr<EvictTask> &task);
-  /** Store the organizer phase hint (Method::kReorganizeHint). Dynamic resolves Local;
-   *  the value itself is opaque here and interpreted by the organizer. */
-  clio::run::TaskResume ReorganizeHint(
-      clio::run::shared_ptr<ReorganizeHintTask> &task);
-
-  /**
-   * The phase hint last set by ReorganizeHint (0 until one is set). Read by
-   * DataOrganizer::Reorganize; the organizer owns the meaning of each value.
-   * @return the current hint
-   */
-  clio::run::i32 OrganizerHint() const {
-    return organizer_hint_.load(std::memory_order_relaxed);
-  }
-
-  /**
-   * How many periodic organizer replicas partition the blob space. An
-   * organizer that infers geometry from the blob count of a tag needs this
-   * to scale its hash-partitioned slice back up.
-   * @return organizer_tasks from the config, at least 1
-   */
-  clio::run::u32 OrganizerReplicas() const {
-    return std::max(1u, config_.organizer_.organizer_tasks_);
-  }
-
-  /**
-   * Capacity of the highest-scored storage tier, in bytes.
-   *
-   * Read from the configured storage devices rather than the live target
-   * list: capacities are fixed when a target registers, and config_ needs no
-   * lock, which matters because an organizer reads this from a coroutine on a
-   * worker. Returns 0 when no tier is configured.
-   * @return bytes the fastest tier can hold
-   */
-  clio::run::u64 FastTierCapacityBytes() const {
-    clio::run::u64 cap = 0;
-    float best = -1.0f;
-    for (const StorageDeviceConfig &d : storage_devices_) {
-      if (d.score_ > best) { best = d.score_; cap = d.capacity_limit_; }
-    }
-    return cap;
-  }
   clio::run::TaskResume MultiPutBlob(
       clio::run::shared_ptr<MultiPutBlobTask> &task);
   /** Record that a node holds a cached/replicated copy of a blob
@@ -397,9 +358,8 @@ public:
 
   /**
    * Rescore-and-move one blob without spawning a ReorganizeBlobTask (issue
-   * #738). This is the body shared by the ReorganizeBlob task handler and
-   * the internal data organizers, which call it directly from the periodic
-   * DynamicReorganize coroutine. Applies the configured
+   * #738). This is the body the ReorganizeBlob task handler runs for each
+   * blob, so every score path shares one movement mechanism. Applies the configured
    * score_difference_threshold (small deltas are a successful no-op).
    * @param tag_id Owning tag
    * @param blob_name Blob to rescore
@@ -410,26 +370,6 @@ public:
                                                const std::string &blob_name,
                                                float new_score,
                                                clio::run::u32 &rc);
-
-  /**
-   * Periodic internal data-organizer driver (Method::kDynamicReorganize).
-   * One-liner delegation: all organization logic lives in the configured
-   * DataOrganizer (issue #738).
-   */
-  clio::run::TaskResume DynamicReorganize(
-      clio::run::shared_ptr<DynamicReorganizeTask> &task);
-
-  /**
-   * Snapshot organizer-relevant metadata for this replica's partition of the
-   * local blob map. Partitioning hashes each blob's composite key modulo the
-   * configured organizer_tasks, so the `organizer_tasks` periodic replicas
-   * cover the blob space disjointly. Empty blobs are skipped (nothing to
-   * move).
-   * @param replica_id 0-based replica index of the calling organizer task
-   * @param out Filled with one entry per blob owned by this replica
-   */
-  void CollectOrganizerBlobStats(clio::run::u32 replica_id,
-                                 std::vector<OrganizerBlobStat> &out);
 
   /** Fully-POD, GPU-compatible blob handlers (issue #556). Thin wrappers over
    *  the *Impl<TaskT> templates above. */
@@ -1001,17 +941,6 @@ private:
   // ExtendBlob does not allocate a fresh DPE on every PutBlob.
   std::unique_ptr<DataPlacementEngine> dpe_;
 
-  // Internal data organizer — built once from config_ in Create() (issue
-  // #738). nullptr when config_.organizer_.name_ is "none"/unknown; the
-  // periodic DynamicReorganize task then degrades to a no-op.
-  std::unique_ptr<DataOrganizer> organizer_;
-
-  // Organizer phase hint set by ReorganizeHint (Method::kReorganizeHint).
-  // Atomic: written by the task handler on a worker, read by the periodic
-  // DynamicReorganize coroutine on possibly another worker. Meaning is
-  // organizer-defined; 0 means "no hint given".
-  std::atomic<clio::run::i32> organizer_hint_{0};
-
   // Restart flag: set by Restart() before calling Init()/Create()
   bool is_restart_ = false;
 
@@ -1033,12 +962,6 @@ private:
   void NotePendingInval(clio::run::u64 node, const TagId &tag_id,
                         const std::string &blob_name);
   clio::run::TaskResume RetryPendingInvals();
-
-  // Telemetry ring buffer for performance monitoring
-  static inline constexpr size_t kTelemetryRingSize = 1024; // Ring buffer size
-  std::unique_ptr<ctp::ipc::circular_mpsc_ring_buffer<CteTelemetry, ctp::ipc::MallocAllocator>> telemetry_log_;
-  std::atomic<std::uint64_t>
-      telemetry_counter_; // Atomic counter for logical time
 
   // Write-Ahead Transaction Logs (per-worker)
   std::vector<std::unique_ptr<TransactionLog>> blob_txn_logs_;
@@ -1244,7 +1167,7 @@ private:
   clio::run::TaskResume FreeBlocksByPool(const PoolBlocks &plan);
 
   /**
-   * After a blob's blocks are freed: tag size, maps, mirror, telemetry and
+   * After a blob's blocks are freed: tag size, maps, mirror and
    * the WAL record -- the tail DelBlob and planned tag deletion share.
    * @param tag_id    the blob's tag
    * @param blob_name the blob's name
@@ -1548,24 +1471,6 @@ private:
                                   bool is_write);
 
   /**
-   * Log telemetry data for CTE operations
-   * @param op Operation type
-   * @param off Offset within blob
-   * @param size Size of operation
-   * @param tag_id Tag ID involved
-   * @param mod_time Last modification time
-   * @param read_time Last read time
-   */
-  void LogTelemetry(CteOp op, size_t off, size_t size, const TagId &tag_id,
-                    const Timestamp &mod_time, const Timestamp &read_time);
-
-  /**
-   * Get telemetry queue size for monitoring
-   * @return Current number of entries in telemetry queue
-   */
-  size_t GetTelemetryQueueSize();
-
-  /**
    * Parse capacity string to bytes
    * @param capacity_str Capacity string (e.g., "1TB", "500GB", "100MB")
    * @return Capacity in bytes
@@ -1652,7 +1557,7 @@ private:
 
   /**
    * Register the graceful-stop hook that marks this core as stopping
-   * (stopping_), so the organizer starts no new tier moves while the stop
+   * (stopping_), so no new tier moves start while the stop
    * drain finishes the ones in flight. Removed again by Destroy. The core
    * moves no data at stop: flushing dirty volatile data is the write-back
    * cache's stop hook.
@@ -1667,7 +1572,7 @@ private:
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;
-  /** Set first thing by the stop hook (#1137): the organizer starts no new
+  /** Set first thing by the stop hook (#1137): no new
    *  tier moves once the runtime is stopping, so the stop drain can finish
    *  the ones already in flight instead of tearing them off mid-write. */
   /** Physical bytes held by node-local cache copies (REPLICA_CACHE), as of
@@ -1707,22 +1612,6 @@ private:
    * @return number of cache copies dropped
    */
   size_t DropRestoredCacheReplicas();
-
-  /**
-   * Retrieve telemetry entries for analysis (non-destructive peek)
-   * @param entries Vector to store retrieved entries
-   * @param max_entries Maximum number of entries to retrieve
-   * @return Number of entries actually retrieved
-   */
-  size_t GetTelemetryEntries(std::vector<CteTelemetry> &entries,
-                             size_t max_entries = 100);
-
-  /**
-   * Poll telemetry log (Method::kPollTelemetryLog)
-   * @param task PollTelemetryLog task containing parameters and results
-   * @param rctx Runtime context for task execution
-   */
-  clio::run::TaskResume PollTelemetryLog(clio::run::shared_ptr<PollTelemetryLogTask> &task);
 
   /**
    * Get blob score operation - returns the score of a blob

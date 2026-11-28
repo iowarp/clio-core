@@ -184,25 +184,6 @@ struct DpeConfig {
 };
 
 /**
- * Data organizer configuration.
- *
- * The organizer is the CTE's built-in, periodically-driven reorganization
- * engine (issue #738). When enabled, Create() spawns `organizer_tasks_`
- * periodic DynamicReorganize tasks; each invokes the configured
- * DataOrganizer (e.g. "frecency"), which rescores blobs and moves them
- * between tiers through the server's ReorganizeBlob logic. "none" (the
- * default) disables periodic reorganization entirely.
- */
-struct OrganizerConfig {
-  std::string name_;         // Organizer name ("none", "frecency")
-  clio::run::u32 organizer_tasks_;  // Periodic task replicas to spawn
-                                    // (parallelizes the organization work)
-  clio::run::u32 period_ms_;        // Period between organizer invocations
-
-  OrganizerConfig() : name_("none"), organizer_tasks_(1), period_ms_(5000) {}
-};
-
-/**
  * Durability class of one CTE core: stated by its `durability` key, or
  * inferred from its devices' persistence_level at Create. Moving data
  * between a volatile and a persistent
@@ -238,11 +219,6 @@ class Config {
    * Data Placement Engine configuration
    */
   DpeConfig dpe_;
-
-  /**
-   * Data organizer configuration (periodic reorganization; off by default)
-   */
-  OrganizerConfig organizer_;
 
   /**
    * Durability class (YAML key `durability`): "volatile", "persistent",

@@ -136,20 +136,10 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method, clio::run::shared_ptr<
       CLIO_CO_AWAIT(PodReorganizeBlob(typed_task));
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = task_ptr.template Cast<DynamicReorganizeTask>();
-      CLIO_CO_AWAIT(DynamicReorganize(typed_task));
-      break;
-    }
     case Method::kDelBlob: {
       // Cast task FullPtr to specific type
       auto& typed_task = task_ptr.template Cast<DelBlobTask>();
       CLIO_CO_AWAIT(DelBlob(typed_task));
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = task_ptr.template Cast<ReorganizeHintTask>();
-      CLIO_CO_AWAIT(ReorganizeHint(typed_task));
       break;
     }
     case Method::kEvict: {
@@ -243,12 +233,6 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method, clio::run::shared_ptr<
       CLIO_CO_AWAIT(CowLink(typed_task));
       break;
     }
-    case Method::kPollTelemetryLog: {
-      // Cast task FullPtr to specific type
-      auto& typed_task = task_ptr.template Cast<PollTelemetryLogTask>();
-      CLIO_CO_AWAIT(PollTelemetryLog(typed_task));
-      break;
-    }
     case Method::kGetBlobScore: {
       // Cast task FullPtr to specific type
       auto& typed_task = task_ptr.template Cast<GetBlobScoreTask>();
@@ -318,6 +302,12 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method, clio::run::shared_ptr<
       // Cast task FullPtr to specific type
       auto& typed_task = task_ptr.template Cast<ListLocalBlobsTask>();
       CLIO_CO_AWAIT(ListLocalBlobs(typed_task));
+      break;
+    }
+    case Method::kListBlobStats: {
+      // Cast task FullPtr to specific type
+      auto& typed_task = task_ptr.template Cast<ListBlobStatsTask>();
+      CLIO_CO_AWAIT(ListBlobStats(typed_task));
       break;
     }
     case Method::kSemanticSearch: {
@@ -435,18 +425,8 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive& archiv
       archive << *typed_task;
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = task_ptr.template Cast<DynamicReorganizeTask>();
-      archive << *typed_task;
-      break;
-    }
     case Method::kDelBlob: {
       auto& typed_task = task_ptr.template Cast<DelBlobTask>();
-      archive << *typed_task;
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = task_ptr.template Cast<ReorganizeHintTask>();
       archive << *typed_task;
       break;
     }
@@ -535,11 +515,6 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive& archiv
       archive << *typed_task;
       break;
     }
-    case Method::kPollTelemetryLog: {
-      auto& typed_task = task_ptr.template Cast<PollTelemetryLogTask>();
-      archive << *typed_task;
-      break;
-    }
     case Method::kGetBlobScore: {
       auto& typed_task = task_ptr.template Cast<GetBlobScoreTask>();
       archive << *typed_task;
@@ -597,6 +572,11 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive& archiv
     }
     case Method::kListLocalBlobs: {
       auto& typed_task = task_ptr.template Cast<ListLocalBlobsTask>();
+      archive << *typed_task;
+      break;
+    }
+    case Method::kListBlobStats: {
+      auto& typed_task = task_ptr.template Cast<ListBlobStatsTask>();
       archive << *typed_task;
       break;
     }
@@ -705,18 +685,8 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive& archiv
       archive >> *typed_task;
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = task_ptr.template Cast<DynamicReorganizeTask>();
-      archive >> *typed_task;
-      break;
-    }
     case Method::kDelBlob: {
       auto& typed_task = task_ptr.template Cast<DelBlobTask>();
-      archive >> *typed_task;
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = task_ptr.template Cast<ReorganizeHintTask>();
       archive >> *typed_task;
       break;
     }
@@ -805,11 +775,6 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive& archiv
       archive >> *typed_task;
       break;
     }
-    case Method::kPollTelemetryLog: {
-      auto& typed_task = task_ptr.template Cast<PollTelemetryLogTask>();
-      archive >> *typed_task;
-      break;
-    }
     case Method::kGetBlobScore: {
       auto& typed_task = task_ptr.template Cast<GetBlobScoreTask>();
       archive >> *typed_task;
@@ -867,6 +832,11 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive& archiv
     }
     case Method::kListLocalBlobs: {
       auto& typed_task = task_ptr.template Cast<ListLocalBlobsTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kListBlobStats: {
+      auto& typed_task = task_ptr.template Cast<ListBlobStatsTask>();
       archive >> *typed_task;
       break;
     }
@@ -994,19 +964,8 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
       archive >> *typed_task;
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = task_ptr.template Cast<DynamicReorganizeTask>();
-      archive >> *typed_task;
-      break;
-    }
     case Method::kDelBlob: {
       auto& typed_task = task_ptr.template Cast<DelBlobTask>();
-      // Use archive operator which respects msg_type
-      archive >> *typed_task;
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = task_ptr.template Cast<ReorganizeHintTask>();
       // Use archive operator which respects msg_type
       archive >> *typed_task;
       break;
@@ -1110,12 +1069,6 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
       archive >> *typed_task;
       break;
     }
-    case Method::kPollTelemetryLog: {
-      auto& typed_task = task_ptr.template Cast<PollTelemetryLogTask>();
-      // Use archive operator which respects msg_type
-      archive >> *typed_task;
-      break;
-    }
     case Method::kGetBlobScore: {
       auto& typed_task = task_ptr.template Cast<GetBlobScoreTask>();
       // Use archive operator which respects msg_type
@@ -1184,6 +1137,12 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
     }
     case Method::kListLocalBlobs: {
       auto& typed_task = task_ptr.template Cast<ListLocalBlobsTask>();
+      // Use archive operator which respects msg_type
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kListBlobStats: {
+      auto& typed_task = task_ptr.template Cast<ListBlobStatsTask>();
       // Use archive operator which respects msg_type
       archive >> *typed_task;
       break;
@@ -1313,19 +1272,8 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
       archive << *typed_task;
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = task_ptr.template Cast<DynamicReorganizeTask>();
-      archive << *typed_task;
-      break;
-    }
     case Method::kDelBlob: {
       auto& typed_task = task_ptr.template Cast<DelBlobTask>();
-      // Use archive operator which respects msg_type
-      archive << *typed_task;
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = task_ptr.template Cast<ReorganizeHintTask>();
       // Use archive operator which respects msg_type
       archive << *typed_task;
       break;
@@ -1429,12 +1377,6 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
       archive << *typed_task;
       break;
     }
-    case Method::kPollTelemetryLog: {
-      auto& typed_task = task_ptr.template Cast<PollTelemetryLogTask>();
-      // Use archive operator which respects msg_type
-      archive << *typed_task;
-      break;
-    }
     case Method::kGetBlobScore: {
       auto& typed_task = task_ptr.template Cast<GetBlobScoreTask>();
       // Use archive operator which respects msg_type
@@ -1503,6 +1445,12 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
     }
     case Method::kListLocalBlobs: {
       auto& typed_task = task_ptr.template Cast<ListLocalBlobsTask>();
+      // Use archive operator which respects msg_type
+      archive << *typed_task;
+      break;
+    }
+    case Method::kListBlobStats: {
+      auto& typed_task = task_ptr.template Cast<ListBlobStatsTask>();
       // Use archive operator which respects msg_type
       archive << *typed_task;
       break;
@@ -1707,15 +1655,6 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
       }
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto new_task_ptr = ipc_manager->NewTask<DynamicReorganizeTask>();
-      if (!new_task_ptr.IsNull()) {
-        auto& task_typed = orig_task_ptr.template Cast<DynamicReorganizeTask>();
-        new_task_ptr->Copy(ctp::ipc::FullPtr<DynamicReorganizeTask>(task_typed.get()));
-        return new_task_ptr.template Cast<clio::run::Task>();
-      }
-      break;
-    }
     case Method::kDelBlob: {
       // Allocate new task
       auto new_task_ptr = ipc_manager->NewTask<DelBlobTask>();
@@ -1723,15 +1662,6 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
         // Copy task fields (includes base Task fields)
         auto& task_typed = orig_task_ptr.template Cast<DelBlobTask>();
         new_task_ptr->Copy(ctp::ipc::FullPtr<DelBlobTask>(task_typed.get()));
-        return new_task_ptr.template Cast<clio::run::Task>();
-      }
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto new_task_ptr = ipc_manager->NewTask<ReorganizeHintTask>();
-      if (!new_task_ptr.IsNull()) {
-        auto& task_typed = orig_task_ptr.template Cast<ReorganizeHintTask>();
-        new_task_ptr->Copy(ctp::ipc::FullPtr<ReorganizeHintTask>(task_typed.get()));
         return new_task_ptr.template Cast<clio::run::Task>();
       }
       break;
@@ -1901,17 +1831,6 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
       }
       break;
     }
-    case Method::kPollTelemetryLog: {
-      // Allocate new task
-      auto new_task_ptr = ipc_manager->NewTask<PollTelemetryLogTask>();
-      if (!new_task_ptr.IsNull()) {
-        // Copy task fields (includes base Task fields)
-        auto& task_typed = orig_task_ptr.template Cast<PollTelemetryLogTask>();
-        new_task_ptr->Copy(ctp::ipc::FullPtr<PollTelemetryLogTask>(task_typed.get()));
-        return new_task_ptr.template Cast<clio::run::Task>();
-      }
-      break;
-    }
     case Method::kGetBlobScore: {
       // Allocate new task
       auto new_task_ptr = ipc_manager->NewTask<GetBlobScoreTask>();
@@ -2044,6 +1963,17 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
       }
       break;
     }
+    case Method::kListBlobStats: {
+      // Allocate new task
+      auto new_task_ptr = ipc_manager->NewTask<ListBlobStatsTask>();
+      if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
+        auto& task_typed = orig_task_ptr.template Cast<ListBlobStatsTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<ListBlobStatsTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
     case Method::kSemanticSearch: {
       auto new_task_ptr = ipc_manager->NewTask<SemanticSearchTask>();
       if (!new_task_ptr.IsNull()) {
@@ -2152,16 +2082,8 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
       auto new_task_ptr = ipc_manager->NewTask<PodReorganizeBlobTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
-    case Method::kDynamicReorganize: {
-      auto new_task_ptr = ipc_manager->NewTask<DynamicReorganizeTask>();
-      return new_task_ptr.template Cast<clio::run::Task>();
-    }
     case Method::kDelBlob: {
       auto new_task_ptr = ipc_manager->NewTask<DelBlobTask>();
-      return new_task_ptr.template Cast<clio::run::Task>();
-    }
-    case Method::kReorganizeHint: {
-      auto new_task_ptr = ipc_manager->NewTask<ReorganizeHintTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
     case Method::kEvict: {
@@ -2232,10 +2154,6 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
       auto new_task_ptr = ipc_manager->NewTask<CowLinkTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
-    case Method::kPollTelemetryLog: {
-      auto new_task_ptr = ipc_manager->NewTask<PollTelemetryLogTask>();
-      return new_task_ptr.template Cast<clio::run::Task>();
-    }
     case Method::kGetBlobScore: {
       auto new_task_ptr = ipc_manager->NewTask<GetBlobScoreTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
@@ -2282,6 +2200,10 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
     }
     case Method::kListLocalBlobs: {
       auto new_task_ptr = ipc_manager->NewTask<ListLocalBlobsTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
+    case Method::kListBlobStats: {
+      auto new_task_ptr = ipc_manager->NewTask<ListBlobStatsTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
     case Method::kSemanticSearch: {
@@ -2387,18 +2309,8 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }
-    case Method::kDynamicReorganize: {
-      auto& typed_task = orig_task.template Cast<DynamicReorganizeTask>();
-      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
-      break;
-    }
     case Method::kDelBlob: {
       auto& typed_task = orig_task.template Cast<DelBlobTask>();
-      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
-      break;
-    }
-    case Method::kReorganizeHint: {
-      auto& typed_task = orig_task.template Cast<ReorganizeHintTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }
@@ -2487,11 +2399,6 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }
-    case Method::kPollTelemetryLog: {
-      auto& typed_task = orig_task.template Cast<PollTelemetryLogTask>();
-      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
-      break;
-    }
     case Method::kGetBlobScore: {
       auto& typed_task = orig_task.template Cast<GetBlobScoreTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
@@ -2549,6 +2456,11 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
     }
     case Method::kListLocalBlobs: {
       auto& typed_task = orig_task.template Cast<ListLocalBlobsTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kListBlobStats: {
+      auto& typed_task = orig_task.template Cast<ListBlobStatsTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }

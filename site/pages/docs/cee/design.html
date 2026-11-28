@@ -120,7 +120,7 @@ facts: Core class | ContextInterface ; Operations | bundle, query, retrieve, des
 </figure>
 
 <h2 id="mcp">The MCP server</h2>
-<p><code>iowarp-cei-mcp</code> is a Python server (FastMCP) that gives AI agents tools over the Model Context Protocol. It wraps the CTE's Python bindings (<code>clio_cte_core_ext</code>), not the context interface: its tools query tags and blobs by regular expression, put, get, size and delete blobs, rescore a blob, and poll the telemetry log.</p>
+<p><code>iowarp-cei-mcp</code> is a Python server (FastMCP) that gives AI agents tools over the Model Context Protocol. It wraps the CTE's Python bindings (<code>clio_cte_core_ext</code>), not the context interface: its tools query tags and blobs by regular expression, put, get, size and delete blobs, and rescore a blob.</p>
 
 <h2 id="tradeoffs">Costs of this design</h2>
 <table class="tradeoffs">
