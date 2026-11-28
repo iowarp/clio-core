@@ -40,6 +40,8 @@
 #include "clio_ctp/thread/lock/mutex.h"
 #include "clio_ctp/thread/lock/timed_mutex.h"
 #include "clio_ctp/thread/thread_model_manager.h"
+#include <chrono>
+#include <thread>
 #ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
@@ -315,7 +317,7 @@ class _ProducerConsumerAllocator : public Allocator {
     if (spin < 64) {
       CTP_THREAD_MODEL->Yield();
     } else {
-      usleep(50);
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
   }
 

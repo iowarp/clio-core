@@ -1248,7 +1248,14 @@ inline void View::KickFlusher() const {
   if (tid <= 0 || pid <= 0) return;
   // The worker's event loop takes SIGUSR1 as its wakeup (signalfd); a thread
   // that already exited makes this fail with ESRCH, which is harmless.
+  // Signalling one thread of another process is Linux-only; elsewhere the
+  // flusher runs on its own period (a wait for it just takes longer).
+#if defined(__linux__)
   (void)syscall(SYS_tgkill, pid, tid, SIGUSR1);
+#else
+  (void)pid;
+  (void)tid;
+#endif
 }
 
 inline u32 View::BlobPending(u32 tag_major, u32 tag_minor, const char *name,
