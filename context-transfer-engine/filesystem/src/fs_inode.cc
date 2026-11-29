@@ -523,7 +523,14 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   const clio::run::u32 home = InodeOwner(packed);
   if (home == container_id_) {
     int load_err = 0;
+    const clio::run::u64 ei_t0 = SteadyMs();
     CLIO_CO_AWAIT(EnsureInode(packed, &load_err));
+    if (SteadyMs() - ei_t0 >= 2000) {
+      HLOG(kWarning, "filesystem: loading inode {} here (its {} home {}) took "
+           "{} ms (rc {})", packed,
+           InodeHome(packed) == container_id_ ? "natural" : "stand-in for",
+           InodeHome(packed), SteadyMs() - ei_t0, load_err);
+    }
     std::shared_ptr<InodeState> fi = FindInode(packed);
     if (fi == nullptr) {
       // A record that could not be read is not a missing inode (#1166).

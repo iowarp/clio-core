@@ -2163,7 +2163,16 @@ void Runtime::FireIdleProbes() {
     } else {
       last_dead_reprobe_.erase(node);
       const clio::run::u64 heard_ns = ipc_manager->NsSinceHeardFrom(node);
-      if (heard_ns == ~clio::run::u64(0) || heard_ns / 1e9 < kIdleProbeSec) {
+      // A node we failed to send to recently is probed even while it is
+      // heard from: one-way loss (it reaches us, we cannot reach it) never
+      // goes silent, so it was never probed and never declared dead, and
+      // every request to its state failed for good instead of failing over
+      // (partitioned_cache_not_stale).
+      const clio::run::u64 fail_ns = ipc_manager->NsSinceSendFailure(node);
+      const bool unreachable = fail_ns != ~clio::run::u64(0) &&
+                               fail_ns / 1e9 < kIdleProbeSec;
+      if (!unreachable &&
+          (heard_ns == ~clio::run::u64(0) || heard_ns / 1e9 < kIdleProbeSec)) {
         continue;
       }
     }

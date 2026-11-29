@@ -2172,6 +2172,22 @@ void IpcManager::ControlChannelLoop() {
   zmq_ctx_term(ctx);
 }
 
+void IpcManager::NoteSendFailure(u64 node_id) {
+  if (node_id >= kHeardSlots) return;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  last_send_fail_ns_[node_id].store(now, std::memory_order_relaxed);
+}
+
+u64 IpcManager::NsSinceSendFailure(u64 node_id) const {
+  if (node_id >= kHeardSlots) return ~0ull;
+  const u64 last = last_send_fail_ns_[node_id].load(std::memory_order_relaxed);
+  if (last == 0) return ~0ull;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  return now > last ? now - last : 0;
+}
+
 u64 IpcManager::NsSinceHeardFrom(u64 node_id) const {
   if (node_id >= kHeardSlots) return ~0ull;
   const u64 last = last_heard_ns_[node_id].load(std::memory_order_relaxed);

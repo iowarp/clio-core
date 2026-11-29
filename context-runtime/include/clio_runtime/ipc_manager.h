@@ -865,6 +865,19 @@ class IpcManager {
   u64 NsSinceHeardFrom(u64 node_id) const;
 
   /**
+   * Record that a task for node_id could not be delivered (failed fast, or
+   * timed out in the retry queue). Hearing from a node does not prove we can
+   * reach it: one-way loss (it sends to us, we cannot send to it) leaves it
+   * "heard from" while every request to it fails, and only a liveness probe
+   * can then declare it dead so its state fails over. Cheap (one relaxed
+   * store), called from the send paths.
+   * @param node_id the unreachable target
+   */
+  void NoteSendFailure(u64 node_id);
+  /** Nanoseconds since a send to node_id last failed; ~0ull if never. */
+  u64 NsSinceSendFailure(u64 node_id) const;
+
+  /**
    * Nanoseconds since this node last got a pong from node_id on the control
    * channel (~0 if never). The control channel (base port + 2) is a
    * separate ZMQ context, socket pair and thread that carries only tiny
@@ -2060,6 +2073,9 @@ class IpcManager {
   /** Last-heard-from steady-clock ns per node id (see NoteHeardFrom). */
   static constexpr u64 kHeardSlots = 65536;
   std::unique_ptr<std::atomic<u64>[]> last_heard_ns_{
+      new std::atomic<u64>[kHeardSlots]()};
+  /** Last failed-send steady-clock ns per node id (see NoteSendFailure). */
+  std::unique_ptr<std::atomic<u64>[]> last_send_fail_ns_{
       new std::atomic<u64>[kHeardSlots]()};
   /** Last pong steady-clock ns per node id (control channel). */
   std::unique_ptr<std::atomic<u64>[]> last_pong_ns_{

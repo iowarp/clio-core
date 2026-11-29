@@ -167,7 +167,16 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
       // apart: only "no such blob" is ENOENT. The home's RAM mirror here
       // (kTableMirrorRam) may be newer than the CTE image, which it writes
       // in the background: take the newer.
-      CLIO_CO_AWAIT(ReadBlockCte(dir, k, out, rc));
+      {
+        const clio::run::u64 rc_t0 = SteadyMs();
+        CLIO_CO_AWAIT(ReadBlockCte(dir, k, out, rc));
+        if (SteadyMs() - rc_t0 >= 2000) {
+          HLOG(kWarning, "filesystem: CTE read of block {}/{} took {} ms "
+               "(rc {}, home {}, natural owner {})", dir, k,
+               SteadyMs() - rc_t0, rc, BlockHome(dir, k),
+               NaturalBlockOwner(dir, k));
+        }
+      }
       if (TakeRamMirror(dir, k, rc == 0 ? out->version_ : 0, out)) rc = 0;
       // The home reloading after a rejoin notice: the journal index only
       // holds blocks from the startup replay, so a block this incarnation
@@ -750,7 +759,13 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   const TableBlockKey key{dir, k};
   SetLoadStage(key, "home load: reading the block blob (GetBlobSize/GetBlob)");
   BlockLogInfo log;
+  const clio::run::u64 hl_t0 = SteadyMs();
   CLIO_CO_AWAIT(ReadBlockBlob(dir, k, &slot->blk_, lrc, &log));
+  if (SteadyMs() - hl_t0 >= 2000) {
+    HLOG(kWarning, "filesystem: home load of block {}/{} spent {} ms reading "
+         "it (rc {}, natural owner {}, home {})", dir, k, SteadyMs() - hl_t0,
+         lrc, NaturalBlockOwner(dir, k), BlockHome(dir, k));
+  }
   if (TraceDirBlock()) {
     HLOG(kWarning, "[DIRBLOCK] home load {}/{} on container {}: rc {} "
          "version {} rows {}", dir, k, container_id_, lrc,
@@ -794,7 +809,13 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
       wrc = JournalAppend(FsLogRec::kBlockImage,
                           EncodeTableBlock(slot->blk_, true));
     }
+    const clio::run::u64 ij_t0 = SteadyMs();
     if (wrc == 0) CLIO_CO_AWAIT(WriteBlockBlob(dir, k, image, wrc));
+    if (SteadyMs() - ij_t0 >= 2000) {
+      HLOG(kWarning, "filesystem: home load of block {}/{} spent {} ms "
+           "persisting the incarnation jump (rc {}, natural owner {})", dir,
+           k, SteadyMs() - ij_t0, wrc, NaturalBlockOwner(dir, k));
+    }
     // The jump is an image, so it also compacts whatever log the blob held.
     SettleBlobWriteLocked(*slot, image, wrc, false);
   }
@@ -2524,11 +2545,25 @@ clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp,
   CLIO_TASK_BODY_BEGIN
   std::vector<clio::run::u32> blocks;
   int rc = 0;
+  // A step of a directory stat that took seconds, and which (rate-limited).
+  auto slow_step = [&](const char *what, clio::run::u64 t0, int src) {
+    const clio::run::u64 ms = SteadyMs() - t0;
+    if (ms < 2000) return;
+    static std::atomic<clio::run::u64> logged{0};
+    if (logged.fetch_add(1) < 64) {
+      HLOG(kWarning, "filesystem: stat of dir {} spent {} ms in {} (rc {})",
+           dir, ms, what, src);
+    }
+  };
+  const clio::run::u64 sd_t0 = SteadyMs();
   CLIO_CO_AWAIT(TableBlocks(dir, &blocks, rc));
+  slow_step("TableBlocks", sd_t0, rc);
   clio::run::u64 newest = 0;
   for (size_t i = 0; rc == 0 && i < blocks.size(); ++i) {
     std::shared_ptr<TableBlockSlot> slot;
+    const clio::run::u64 lb_t0 = SteadyMs();
     CLIO_CO_AWAIT(LoadBlock(dir, blocks[i], slot, rc));
+    slow_step("LoadBlock", lb_t0, rc);
     if (rc != 0) break;
     std::lock_guard<std::mutex> g(ns_mu_);
     newest = std::max(newest, slot->blk_.mtime_);
@@ -2539,7 +2574,11 @@ clio::run::TaskResume Runtime::StatDir(clio::run::u64 dir, FsResp &resp,
     resp.rc_ = static_cast<clio::run::u32>(rc);
     CLIO_CO_RETURN;
   }
-  CLIO_CO_AWAIT(StatInode(dir, resp, lease));
+  {
+    const clio::run::u64 si_t0 = SteadyMs();
+    CLIO_CO_AWAIT(StatInode(dir, resp, lease));
+    slow_step("StatInode", si_t0, static_cast<int>(resp.rc_));
+  }
   if (resp.rc_ != 0) CLIO_CO_RETURN;
   // Creates and removes change the table, not the record (writing the
   // record on every create would serialize a directory's creates on its
