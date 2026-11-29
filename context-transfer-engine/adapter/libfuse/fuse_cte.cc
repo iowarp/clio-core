@@ -794,24 +794,120 @@ static clio::run::u64 DirGenNowMs() {
 static void ApplyOverlays(const StatAttrs &a, const std::string &p,
                           cte_stat_t *stbuf);
 
+/**
+ * Refresh a cached file entry from the node's attribute table
+ * (fs_attr_table.h) after its inode's generation moved: the runtime wrote
+ * the changed attributes there before the bump. Read the slot first, the
+ * table second, so the entry is never newer than the generation it keeps.
+ * @param e the cached entry (raw file attributes), updated on success
+ * @param s_now the inode slot's generation, read before this call
+ * @param g_now the global generation, read before this call
+ * @param now_ms steady ms now
+ * @return true when the table held a valid copy of this inode
+ */
+/**
+ * The node's lease-renewal bound (fs_dir_gen.h renew_ok_ms_), or 0 unless
+ * this mount opts in (CLIO_FUSE_LEASE_RENEW=1). Off by default: entries
+ * kept past their own lease under the bound twice served stale attributes
+ * after a failover (an entry on a copy that expired unrenewed; a size the
+ * home changed with no push), and keeping them bought nothing measurable --
+ * the runtime renews its copies regardless, so an expired entry is
+ * re-answered locally (10k small files: 503 vs 519 stat+read/s).
+ * @param dg the generation table (may be null)
+ * @return steady ms
+ */
+static clio::run::u64 RenewOkMs(const clio::cte::filesystem::ShmDirGenRoot *dg) {
+  static const bool on = [] {
+    const char *v = getenv("CLIO_FUSE_LEASE_RENEW");
+    return v != nullptr && *v == '1';
+  }();
+  if (!on || dg == nullptr) return 0;
+  return dg->renew_ok_ms_.load(std::memory_order_acquire);
+}
+
+static bool RefreshFromAttrTable(DirAttrEntry *e, clio::run::u64 s_now,
+                                 clio::run::u64 g_now, clio::run::u64 now_ms) {
+  static const bool on = [] {
+    const char *v = getenv("CLIO_FUSE_ATTR_TABLE");
+    return v == nullptr || *v != '0';
+  }();
+  if (!on) return false;
+  const clio::cte::filesystem::ShmAttrTableRoot *tab =
+      CLIO_CFS_CLIENT->AttrTable();
+  clio::cte::filesystem::AttrSnap s;
+  if (tab == nullptr || e->a.ino == 0 || !tab->Read(e->a.ino, &s)) {
+    return false;
+  }
+  if (now_ms >= std::max(s.lease_ms, RenewOkMs(CLIO_CFS_CLIENT->DirGen())) ||
+      s.g_global != g_now) {
+    return false;
+  }
+  if (s.type == clio::cte::filesystem::kFsTypeDir) return false;
+  e->a.size = s.size;
+  e->a.atime = s.atime;
+  e->a.mtime = s.mtime;
+  e->a.ctime = s.ctime;
+  e->a.uid = s.uid;
+  e->a.gid = s.gid;
+  e->a.mode = s.mode;
+  e->a.nlink = s.nlink;
+  e->g_slot = s_now;
+  e->lease_ms = std::min(e->lease_ms, s.lease_ms);
+  return true;
+}
+
 static bool DirAttrLookup(const std::string &p, cte_stat_t *stbuf,
                           bool *negative = nullptr) {
   if (negative != nullptr) *negative = false;
   if (g_dir_attr_ttl_s <= 0.0 && !g_dir_gen_on) return false;
+  // Why a cached entry was not served (CLIO_FUSE_PROFILE counts only).
+  static clio::cte::fuse_profile::OpStat m_absent("ac_miss_absent");
+  static clio::cte::fuse_profile::OpStat m_lease("ac_miss_lease");
+  static clio::cte::fuse_profile::OpStat m_global("ac_miss_global");
+  static clio::cte::fuse_profile::OpStat m_row("ac_miss_row");
+  static clio::cte::fuse_profile::OpStat m_slot("ac_miss_slot");
+  static clio::cte::fuse_profile::OpStat m_table("ac_hit_table");
   std::unique_lock<std::mutex> lk(g_dir_attr_mtx);
   auto it = g_dir_attr.find(p);
-  if (it == g_dir_attr.end()) return false;
+  if (it == g_dir_attr.end()) {
+    m_absent.calls.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   if (it->second.gen) {
     const clio::cte::filesystem::ShmDirGenRoot *dg =
         CLIO_CFS_CLIENT->DirGen();
-    const DirAttrEntry &e = it->second;
-    if (dg == nullptr || DirGenNowMs() >= e.lease_ms ||
-        dg->global_.load(std::memory_order_acquire) != e.g_global ||
-        dg->slot_[e.row_idx].load(std::memory_order_acquire) != e.g_row ||
-        (!e.negative &&
-         dg->slot_[e.slot_idx].load(std::memory_order_acquire) != e.g_slot)) {
+    DirAttrEntry &e = it->second;
+    const clio::run::u64 now_ms = DirGenNowMs();
+    const clio::run::u64 g_now =
+        dg != nullptr ? dg->global_.load(std::memory_order_acquire) : 0;
+    // Past its own lease an entry is still good while lease renewal keeps
+    // every copy on this node registered with its home (renew_ok_ms_).
+    const clio::run::u64 lease =
+        dg == nullptr ? 0
+                      : std::max(e.lease_ms, RenewOkMs(dg));
+    if (dg == nullptr || now_ms >= lease || g_now != e.g_global ||
+        dg->slot_[e.row_idx].load(std::memory_order_acquire) != e.g_row) {
+      (dg == nullptr || now_ms >= lease ? m_lease
+       : g_now != e.g_global                 ? m_global
+                                             : m_row)
+          .calls.fetch_add(1, std::memory_order_relaxed);
       g_dir_attr.erase(it);
       return false;
+    }
+    if (!e.negative) {
+      const clio::run::u64 s_now =
+          dg->slot_[e.slot_idx].load(std::memory_order_acquire);
+      // The inode changed (its slot moved). The name still maps to it, so a
+      // file's new attributes may already be in the attribute table: the
+      // runtime writes an update there before bumping the slot.
+      if (s_now != e.g_slot) {
+        if (!(e.raw && RefreshFromAttrTable(&e, s_now, g_now, now_ms))) {
+          m_slot.calls.fetch_add(1, std::memory_order_relaxed);
+          g_dir_attr.erase(it);
+          return false;
+        }
+        m_table.calls.fetch_add(1, std::memory_order_relaxed);
+      }
     }
     if (e.negative) {
       if (negative == nullptr) return false;  // caller wants attributes only

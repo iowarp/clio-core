@@ -56,6 +56,7 @@
 #include <clio_cte/filesystem/fs_shard.h>
 #include <clio_cte/filesystem/fs_canonical.h>
 #include <clio_cte/filesystem/fs_inode.h>
+#include <clio_cte/filesystem/fs_attr_table.h>
 #include <clio_cte/filesystem/fs_dir_gen.h>
 #include <clio_cte/filesystem/fs_inode_table.h>
 #include <clio_cte/filesystem/fs_meta_log.h>
@@ -69,6 +70,18 @@ namespace clio::cte::filesystem {
  * like the libfuse adapter), driving the CTE core client. The one addition is
  * per-file logical-size metadata so getattr is exact and truncate/append work.
  */
+/** One cached copy named in a lease renewal (kShardRenew). */
+struct RenewItem {
+  clio::run::u32 kind = 0;     ///< 0: directory block, 1: inode
+  clio::run::u64 id = 0;       ///< directory (block) or inode (packed)
+  clio::run::u32 index = 0;    ///< block index
+  clio::run::u64 version = 0;  ///< block version / inode push sequence
+  /** Block: its registration. Inode: the size the copy holds -- a size
+   *  can change at the home without a push (a staged append merged by the
+   *  stream), and a renewal must not extend a copy that missed one. */
+  clio::run::u64 reg = 0;
+};
+
 class Runtime : public clio::run::Container {
  public:
   using CreateParams = FilesystemConfig;  // required by CLIO_TASK_CC
@@ -407,12 +420,7 @@ class Runtime : public clio::run::Container {
      *  created by); empty when it has none. Not persisted. */
     std::string mirror_path_;
     clio::run::u32 open_count_ = 0;  ///< live handles
-    /** Home: sequence of the attribute pushes built for this inode. Holders
-     *  order pushes and fetches by it, never by ctime (ctimes come from
-     *  different nodes' clocks: a truncate stamped by a home whose clock
-     *  trailed the writer's was dropped as "older" and the old size stayed
-     *  cached). */
-    clio::run::u64 push_seq_ = 0;
+    // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
@@ -636,6 +644,50 @@ class Runtime : public clio::run::Container {
   clio::run::u32 InodeHome(clio::run::u64 packed);
   /** @return container that is home for inode `packed`. */
   clio::run::u32 InodeOwner(clio::run::u64 packed);
+
+  /**
+   * kInsCreateOpen at the inode's home, the name just inserted: register the
+   * creator (req.b_ = its container + 1) as a holder of the new inode, as a
+   * caching stat would, and return the inode's attributes and push sequence
+   * in \a opened, so the creator caches the inode without fetching it.
+   * @param req the combined create request
+   * @param opened the create-open response; reg_ = push_seq_ + 1 when
+   *        registered, 0 otherwise
+   */
+  void RegisterCreatorCopy(const FsReq &req, FsResp *opened);
+
+  /**
+   * A change timestamp that never moves an inode's time backwards: the
+   * wall clock, or just past the previous stamp when that is later. A
+   * stamp may come from another node's clock (a write's mtime is the
+   * writer's), so under clock skew the home's own clock can read behind it,
+   * and a chmod after a write reported an earlier ctime.
+   * @param prev the inode's current time (ctime or mtime)
+   * @param now this node's wall clock
+   * @return the time to store
+   */
+  static clio::run::u64 LaterStamp(clio::run::u64 prev, clio::run::u64 now) {
+    return now > prev ? now : prev + 1;
+  }
+
+  /**
+   * Before a combined create: mark \a packed as being fetched (iloading_),
+   * so a push that reaches this node before the reply is kept, as for a
+   * stat's fetch.
+   * @param packed the new inode
+   * @return whether the mark was placed (false: a fetch is already pending)
+   */
+  bool BeginCreatorCopy(clio::run::u64 packed);
+
+  /**
+   * After a combined create: install the creator's copy of the new inode
+   * from the home's reply (RegisterCreatorCopy), or just clear the mark.
+   * @param packed the new inode
+   * @param opened the decoded create-open response, or nullptr on failure
+   * @param asked_ms SteadyMs() when the create was sent (the lease start)
+   */
+  void EndCreatorCopy(clio::run::u64 packed, const FsResp *opened,
+                      clio::run::u64 asked_ms);
   /**
    * Run ShardOp `op` on container `target`: inline when it is this
    * container, otherwise as a task sent to it.
@@ -674,6 +726,129 @@ class Runtime : public clio::run::Container {
   clio::run::u32 LiveSuccessor();
   /** Directory generation table (fs_dir_gen.h); null when not formatted. */
   ShmDirGenRoot *dir_gen_ = nullptr;
+  /** Inode attribute table (fs_attr_table.h); null when not formatted. */
+  ShmAttrTableRoot *attr_tab_ = nullptr;
+  /** Attribute-table writes on (CLIO_FS_ATTR_TABLE, default on). */
+  bool attr_tab_on_ = true;
+
+  /**
+   * Write this node's copy of an inode homed elsewhere into the attribute
+   * table, so clients read the update itself (fs_attr_table.h). Caller
+   * holds icache_mu_ (it serializes the table's writers).
+   * @param packed the inode
+   * @param ent the copy as installed or updated
+   */
+  void PublishInodeCopyLocked(clio::run::u64 packed, const InodeCacheEnt &ent);
+
+  /**
+   * Whether two attribute sets are identical (every field a stat reports).
+   * @param a one set
+   * @param b the other
+   * @return true when equal
+   */
+  static bool SameAttr(const FsAttr &a, const FsAttr &b);
+
+  /**
+   * Whether an inode record's mirror waits for its primary store
+   * (CLIO_FS_SERIAL_MIRROR=1); by default both are sent together.
+   * @return true for the serial order
+   */
+  static bool SerialMirror();
+
+  /** Renewal period of cached copies (us, kShardRenewTick). */
+  static constexpr double kRenewPeriodUs = 2000000.0;
+  /** Copies expiring within this many ms are renewed by a tick. */
+  static constexpr clio::run::u64 kRenewAheadMs = 5000;
+
+  /**
+   * Periodic (kShardRenewTick): renew the leases of this node's cached
+   * copies (directory blocks and inodes homed elsewhere) that expire soon,
+   * one kShardRenew per home. A home renews a copy only while the copy is
+   * current: its version is the home's own and this node is still
+   * registered. A change records its push targets with their leases in the
+   * same critical section as its version bump, so a renewal either precedes
+   * the change (and the change waits for the renewed lease) or sees the
+   * new version and renews nothing. A renewed copy is served for
+   * kCacheLeaseMs from when the renewal was SENT, which ends before the
+   * home's renewed registration does.
+   */
+  clio::run::TaskResume RenewCopies();
+
+  /**
+   * kShardRenew at a home: renew \a req.a_'s registrations for the listed
+   * copies that are current (see RenewCopies).
+   * @param req a_ = the holder container; str_ = the encoded copies
+   * @param resp str_ = one byte per copy, 1 when renewed
+   */
+  void ServeRenew(const FsReq &req, FsResp &resp);
+
+  /** The current renewal round's start (steady ms, RenewCopies). */
+  clio::run::u64 renew_tick_ms_ = 0;
+  /** The current round's bound on every copy's validity (renew_ok_ms_). */
+  clio::run::u64 renew_ok_ = 0;
+
+  /**
+   * Lower this round's bound to the leases of copies it did not renew.
+   * @param items the copies (RenewItem, fs_inode_table.cc)
+   */
+  void LowerRenewOk(const std::vector<RenewItem> &items);
+
+  /**
+   * RenewCopies, inodes: drop copies that expired unrenewed (invalidating
+   * their clients' entries) and list the copies due for renewal by home.
+   * @param now the round's start (steady ms)
+   * @param by_home receives the copies to renew, per home
+   * @param floor lowered to the lease of any copy whose home moved
+   */
+  void CollectInodeRenewals(
+      clio::run::u64 now,
+      std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
+      clio::run::u64 *floor);
+
+  /**
+   * RenewCopies, directory blocks: as CollectInodeRenewals.
+   * @param now the round's start (steady ms)
+   * @param by_home receives the copies to renew, per home
+   * @param floor lowered to the lease of any copy whose home moved
+   */
+  void CollectBlockRenewals(
+      clio::run::u64 now,
+      std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
+      clio::run::u64 *floor);
+
+  /** How long a renewal round waits for the homes' answers (ms). */
+  static constexpr clio::run::u64 kRenewWaitMs = 1000;
+
+  /**
+   * Apply one home's answer to a renewal round: extend the renewed copies'
+   * leases to \a sent_ms + kCacheLeaseMs and lower the round's bound to
+   * the leases of the copies it did not renew.
+   * @param home the home asked
+   * @param items the copies named
+   * @param resp its answer (rc_ != 0: nothing renewed)
+   * @param sent_ms when the round was sent
+   */
+  void ApplyRenewReply(clio::run::u32 home, const std::vector<RenewItem> &items,
+                       const FsResp &resp, clio::run::u64 sent_ms);
+
+  /** Membership epoch last acted on (WatchMembership). */
+  clio::run::u64 seen_member_epoch_ = 0;
+
+  /**
+   * Runs every 1 ms (from WriteDeferredImages): on a membership change, bump
+   * the global generation and withdraw the renewal bound, so no client entry
+   * outlives a move of the homes it was fetched from.
+   */
+  void WatchMembership();
+
+  /**
+   * Remove an inode from the attribute table (its copy was dropped, or this
+   * node now serves it as its home). Caller holds icache_mu_.
+   * @param packed the inode
+   */
+  void ClearInodeCopyLocked(clio::run::u64 packed) {
+    if (attr_tab_ != nullptr) attr_tab_->Clear(packed);
+  }
   /**
    * Format and register this node's directory generation table.
    * @param pool the filesystem pool (its key)
@@ -2113,6 +2288,8 @@ enum FsShardOp : clio::run::u32 {
   kTableMirrorRam = 27,     ///< keep a home's block image in RAM (its failover successor)
   kTableBgImage = 28,       ///< periodic: write deferred block images to the CTE
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
+  kShardRenew = 30,         ///< renew a holder's registrations for current copies
+  kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
 };
 
 /** Insert flags (FsReq::flags_ of kTableInsert). */

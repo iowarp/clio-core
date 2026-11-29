@@ -181,7 +181,7 @@ add_clio_module_runtime(<same arguments>)
   <li><code>num_threads</code> (4): worker threads.</li>
   <li><code>queue_depth</code> (1024): task queue depth per worker.</li>
   <li><code>local_sched</code> (<code>"default"</code>): local scheduler.</li>
-  <li><code>first_busy_wait</code> (10000): microseconds to busy-wait before sleeping.</li>
+  <li><code>first_busy_wait</code> (50000): microseconds an idle worker polls, yielding the core, before it parks. Shorter saves idle CPU but puts a wakeup in front of each request or reply that reaches a parked worker. A worker with a task awaiting a reply does not park. Environment override: <code>CLIO_FIRST_BUSY_WAIT_US</code>.</li>
   <li><code>client_reap_grace_s</code> (30): seconds a dead, idle client's shared memory is kept before reclaim; 0 defers to the next start.</li>
   <li><code>task_progress_interval_ms</code> (5000): how long a cross-node task may sit quietly before its node is probed; 0 disables.</li>
   <li><code>learning_rate</code> (0.2): learning rate of the task cost model.</li>

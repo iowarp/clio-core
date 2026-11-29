@@ -97,7 +97,12 @@ runtime:
   num_threads: 4                       # Worker threads for task execution
   queue_depth: 1024                    # Task queue depth per worker
   local_sched: "default"               # Local task scheduler algorithm
-  first_busy_wait: 10000               # Microseconds to busy-wait before sleeping (10ms)
+  first_busy_wait: 50000               # Microseconds an idle worker polls (yielding the
+                                       # core) before it parks (50 ms). Shorter saves idle
+                                       # CPU but puts a wakeup in front of every request
+                                       # and reply that reaches a parked worker. A worker
+                                       # with a task awaiting a reply never parks.
+                                       # Env override: CLIO_FIRST_BUSY_WAIT_US.
   # max_sleep: 50000                   # Longest a parked worker sleeps before
   #                                    # re-polling its lanes (us, default 50 ms):
   #                                    # the bound on a missed wakeup.

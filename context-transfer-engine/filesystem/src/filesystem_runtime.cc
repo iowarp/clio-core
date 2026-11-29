@@ -346,6 +346,19 @@ void Runtime::FormatDirGen(const clio::run::PoolId &pool) {
   dir_gen_ = root;
   dir->RegisterRoot(DirGenKey(pool.ToU64()),
                     static_cast<clio::run::u64>(fp.ptr_ - reinterpret_cast<char *>(alloc)));
+  const char *at = std::getenv("CLIO_FS_ATTR_TABLE");
+  attr_tab_on_ = at == nullptr || *at != '0';
+  if (!attr_tab_on_) return;
+  auto ap = alloc->template Allocate<char>(sizeof(ShmAttrTableRoot));
+  if (ap.IsNull()) return;  // no table: clients ask after every change
+  std::memset(ap.ptr_, 0, sizeof(ShmAttrTableRoot));
+  auto *tab = reinterpret_cast<ShmAttrTableRoot *>(ap.ptr_);
+  tab->magic_ = ShmAttrTableRoot::kMagic;
+  tab->version_ = ShmAttrTableRoot::kVersion;
+  tab->ready_.store(1, std::memory_order_release);
+  attr_tab_ = tab;
+  dir->RegisterRoot(AttrTableKey(pool.ToU64()),
+                    static_cast<clio::run::u64>(ap.ptr_ - reinterpret_cast<char *>(alloc)));
 }
 
 clio::run::TaskResume Runtime::ReconcileRestoredStreams() {
@@ -406,6 +419,8 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   CLIO_TASK_BODY_END
 }
 
+static bool RenewEnabled();
+
 void Runtime::EnsurePurgeDrain() {
   {
     std::lock_guard<std::mutex> g(purge_mu_);
@@ -420,6 +435,12 @@ void Runtime::EnsurePurgeDrain() {
   // WriteCommitRecords); idle when nothing is due.
   self_.AsyncShardOp(kTableBgImage, std::string(),
                      clio::run::PoolQuery::Local(), 1000.0);
+  // Periodic (2 s): renew cached copies before their leases run out, so a
+  // copy that is still current keeps being served without a fetch.
+  if (NumContainers() > 1 && RenewEnabled()) {
+    self_.AsyncShardOp(kShardRenewTick, std::string(),
+                       clio::run::PoolQuery::Local(), kRenewPeriodUs);
+  }
   // Periodic (100 us): the shared-memory namespace's log, applied promptly
   // (see NsFastTick). The only caller of NsDrain, so one drainer pops it.
   if (ns_view_.Ready()) {
@@ -696,6 +717,34 @@ static bool CombinedInsertEnabled() {
   return v;
 }
 
+/**
+ * Whether a combined create caches the new inode on the creating node from
+ * the home's reply (RegisterCreatorCopy): CLIO_FS_CREATOR_COPY, default on;
+ * 0 makes the first stat after a create fetch it from the home.
+ * @return true when enabled
+ */
+/**
+ * Whether cached copies' leases are renewed in the background
+ * (kShardRenewTick): CLIO_FS_LEASE_RENEW, default on; 0 lets every copy
+ * expire kCacheLeaseMs after its fetch.
+ * @return true when enabled
+ */
+static bool RenewEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_FS_LEASE_RENEW");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
+static bool CreatorCopyEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_FS_CREATOR_COPY");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
 clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
                                            clio::run::u32 mode,
                                            const std::string &symlink,
@@ -763,19 +812,27 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     ci.mode_ = mode;
     ci.str_ = symlink;
     ci.flags_ = kInsNewInode | kInsCreateOpen | flags;
+    // Cache the new inode here from the reply (its home registers us), so
+    // the stats that follow a create are not each a fetch from the home.
+    const bool copy = CreatorCopyEnabled() && BeginCreatorCopy(ci.id_);
+    if (copy) ci.b_ = static_cast<clio::run::u64>(container_id_) + 1;
+    const clio::run::u64 asked_ms = SteadyMs();
     const unsigned long long ev_c0 = ev_file ? ev::Now() : 0;
     CLIO_CO_AWAIT(TableOp(kTableInsert, ci, er));
     ev::Span(ev::kFsCrRow, ev_c0, ev::Now());
     if (er.rc_ != static_cast<clio::run::u32>(kFsNoCombine)) {
       if (er.rc_ == 0 && er.created_ != 0 && er.id_ == ci.id_ &&
           !er.opened_.empty() && DecodeResp(er.opened_, opened)) {
+        if (copy) EndCreatorCopy(ci.id_, opened, asked_ms);
         CLIO_CO_RETURN;  // created, opened and named
       }
+      if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
       // Not ours (the name went to another inode) or failed: the home took
       // the inode back already.
       if (opened != nullptr) *opened = FsResp();
       CLIO_CO_RETURN;
     }
+    if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
     er = FsResp();  // fall back to the two-step create, same id
   }
   int crc = 0;
@@ -990,7 +1047,9 @@ void Runtime::StampSizePush(const AdvanceSizeTask &task, InodeState *fi) {
   // No write time: a reservation, or a client that does not track one.
   // Only a push that grew the file is a change; a repeated push is not.
   if (task.reserve_ != 0 || task.old_size_ < task.size_) {
-    fi->mtime_ = fi->ctime_ = clio::cte::core::GetWallTimeNs();
+    const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
+    fi->mtime_ = LaterStamp(fi->mtime_, now);
+    fi->ctime_ = LaterStamp(fi->ctime_, now);
   }
 }
 
@@ -1311,7 +1370,8 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     // file but never lead it. The record is logged at close.
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
-    fi->mtime_ = fi->ctime_ = now;
+    fi->mtime_ = LaterStamp(fi->mtime_, now);
+    fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
     if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
   }
@@ -2286,7 +2346,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     if (resp.rc_ == 0) {
       std::lock_guard<std::mutex> g(meta_mu_);
       fi->has_xattr_ = true;
-      fi->ctime_ = clio::cte::core::GetWallTimeNs();
+      fi->ctime_ = LaterStamp(fi->ctime_, clio::cte::core::GetWallTimeNs());
       LogInode(*fi);
     }
   }

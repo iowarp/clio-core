@@ -30,6 +30,7 @@
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/filesystem/fs_shard.h>
 #include <clio_cte/filesystem/fs_ns_shm.h>
+#include <clio_cte/filesystem/fs_attr_table.h>
 #include <clio_cte/filesystem/fs_dir_gen.h>
 #include <clio_cte/filesystem/shm_fs_cache.h>
 
@@ -175,6 +176,31 @@ class Client : public clio::cte::core::Client {
     }
     dir_gen_ = root;
     return dir_gen_;
+  }
+
+  /**
+   * This node's inode attribute table (fs_attr_table.h), attached on first
+   * use; retried while the runtime has not published it.
+   * @return the table, or nullptr (not formatted, or turned off)
+   */
+  const ShmAttrTableRoot *AttrTable() {
+    if (attr_tab_ != nullptr) return attr_tab_;
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc == nullptr) return nullptr;
+    auto *alloc = ipc->GetMetadataAllocator();
+    auto *dir = ipc->GetMetadataDirectory();
+    if (alloc == nullptr || dir == nullptr) return nullptr;
+    const clio::run::u64 off = dir->FindRoot(AttrTableKey(pool_id_.ToU64()));
+    if (off == 0) return nullptr;
+    const auto *root = reinterpret_cast<const ShmAttrTableRoot *>(
+        reinterpret_cast<const char *>(alloc) + off);
+    if (root->magic_ != ShmAttrTableRoot::kMagic ||
+        root->version_ != ShmAttrTableRoot::kVersion ||
+        root->ready_.load(std::memory_order_acquire) != 1) {
+      return nullptr;
+    }
+    attr_tab_ = root;
+    return attr_tab_;
   }
 
   bool AttachShmCache() {
@@ -1622,6 +1648,7 @@ class Client : public clio::cte::core::Client {
   // may drop the cache at any time, which is why every read is validated.
   ShmFsCacheRoot *shm_fs_root_ = nullptr;
   const ShmDirGenRoot *dir_gen_ = nullptr;  ///< see DirGen()
+  const ShmAttrTableRoot *attr_tab_ = nullptr;  ///< see AttrTable()
 
   // Bound by BindPools from the filesystem pool's own config.
   clio::cte::core::Client data_cte_;

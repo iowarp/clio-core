@@ -906,6 +906,35 @@ class Worker {
   u64 sleep_count_;  // Number of times sleep was called in current idle period
   ctp::Timepoint idle_start_;  // Time when worker became idle
 
+ public:
+  /** Tasks suspended on this worker awaiting a future (a subtask, local or
+   *  remote): while any are, the worker keeps polling instead of parking,
+   *  so their completion resumes them without a wakeup. */
+  std::atomic<u64> awaiting_{0};
+  /** Steady ns of the last change to awaiting_ (bounds a leaked count). */
+  std::atomic<u64> await_activity_ns_{0};
+
+  /**
+   * Count a task that just suspended awaiting a future on this worker.
+   * @param task the task
+   */
+  void NoteAwaitSuspend(Task *task);
+
+  /**
+   * Uncount a task resumed by its awaited future's completion.
+   * @param task the task
+   */
+  static void NoteAwaitResume(Task *task);
+
+  /**
+   * Whether an idle worker past its busy wait keeps polling because tasks on
+   * it await subtask completions (see awaiting_).
+   * @return true to keep polling instead of parking
+   */
+  bool KeepPollingForAwaits() const;
+
+ private:
+
   // EventManager for efficient worker suspension and event monitoring
   ctp::lbm::EventManager event_manager_;
 

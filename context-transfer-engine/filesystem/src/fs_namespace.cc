@@ -261,6 +261,8 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
     CLIO_CO_AWAIT(NsFastTick());
   } else if (task->op_ == kShardNsIds) {
     CLIO_CO_AWAIT(RefillNsIds());
+  } else if (task->op_ == kShardRenewTick) {
+    CLIO_CO_AWAIT(RenewCopies());
   } else if (task->op_ == kShardPurgeDrain) {
     CLIO_CO_AWAIT(SizeDrain());
     CLIO_CO_AWAIT(ExpireAppendRanges());
@@ -325,6 +327,7 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
       rc = static_cast<int>(resp.rc_);
       break;
     case kTablePush: rc = ApplyTablePush(req); break;
+    case kShardRenew: ServeRenew(req, resp); break;
     case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
     case kTableMirrorRam: rc = ApplyRamMirror(req); break;
     case kTableBgImage: CLIO_CO_AWAIT(WriteDeferredImages()); break;
@@ -561,7 +564,7 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
   std::shared_ptr<InodeState> fi = it->second;
   const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
   fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
-  fi->ctime_ = NowNs();
+  fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
   // Keep the name the inode publishes itself under current: a size push
   // after a rename must not re-publish (resurrect) the old name.
   if (!req.str_.empty() && fi->type_ != kFsTypeDir) {
@@ -619,7 +622,7 @@ int Runtime::InodeSetAttr(const FsReq &req, FsResp &resp) {
     fi.parent_ = req.b_;
     fi.parent_key_ = req.str_;
   }
-  fi.ctime_ = now;
+  fi.ctime_ = LaterStamp(fi.ctime_, now);
   LogInode(fi);
   if (!fi.mirror_path_.empty()) MirrorFile(fi.mirror_path_, fi);
   InodeAttrLocked(fi, &resp.attr_);
@@ -667,7 +670,8 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = NowNs();
-    fi->mtime_ = fi->ctime_ = now;
+    fi->mtime_ = LaterStamp(fi->mtime_, now);
+    fi->ctime_ = LaterStamp(fi->ctime_, now);
     LogInode(*fi);
     if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
     InodeAttrLocked(*fi, &resp.attr_);

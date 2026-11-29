@@ -68,13 +68,20 @@ namespace clio::cte::filesystem {
 /** Shared-memory root of the directory generation table. */
 struct ShmDirGenRoot {
   static constexpr std::uint64_t kMagic = 0x4E4547524944534Cull;  // "LSDIRGEN"
-  static constexpr std::uint32_t kVersion = 1;
+  static constexpr std::uint32_t kVersion = 2;
   static constexpr std::uint32_t kSlots = 1u << 16;
 
   std::uint64_t magic_;
   std::uint32_t version_;
   std::atomic<std::uint32_t> ready_;
   std::atomic<std::uint64_t> global_;
+  /**
+   * Steady ms until which every copy this node holds is still registered
+   * with, and pushed to by, its home, as lease renewal established
+   * (RenewCopies): a client may use an entry past its own lease until then.
+   * 0 when renewal is off or has not completed a round.
+   */
+  std::atomic<std::uint64_t> renew_ok_ms_;
   std::atomic<std::uint64_t> slot_[kSlots];
 
   /**

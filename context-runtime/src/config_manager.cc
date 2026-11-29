@@ -479,7 +479,12 @@ void ConfigManager::LoadDefault() {
   wait_for_restart_poll_period_ = 1;   // 1 second
 
   // Set default worker sleep configuration (in microseconds)
-  first_busy_wait_ = 1000;             // 1000us busy wait
+  // 50 ms: a worker parked after a short idle spell is woken by the next
+  // request or reply, and that wake sat in every cross-node hop (clio-fs
+  // 4 nodes, 10k small files: 1 ms -> 151 creates/s, 10 ms -> 190-197,
+  // 50 ms -> 226; the wait for a worker fell from 119 us to 29 us). An
+  // idle daemon still parks 50 ms after its last task.
+  first_busy_wait_ = 50000;            // 50000us busy wait
   max_sleep_ = 50000;                  // 50000us (50ms) maximum sleep
 
   // Set default task load prediction model learning rate
@@ -602,6 +607,13 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     // Note: heartbeat_interval parsing removed (not used by runtime)
   }
 
+  // CLIO_FIRST_BUSY_WAIT_US: how long an idle worker polls before parking
+  // (overrides runtime.first_busy_wait; for latency experiments).
+  if (const char *env = std::getenv("CLIO_FIRST_BUSY_WAIT_US")) {
+    if (*env != '\0') {
+      first_busy_wait_ = static_cast<u32>(std::strtoul(env, nullptr, 10));
+    }
+  }
   // Env override for the task-progress validity-check interval (issue #628):
   // env wins over yaml so it can be tuned per-run without editing a config.
   if (const char *env = std::getenv("CLIO_TASK_PROGRESS_INTERVAL_MS")) {
