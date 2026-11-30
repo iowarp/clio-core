@@ -13,7 +13,7 @@ import re
 import shlex
 import time
 
-from cluster import sh
+from cluster import parallel, sh
 from suite import test
 
 MiB = 1 << 20
@@ -637,3 +637,75 @@ def t_storm(ctx):
       rel = name[len(ctx.dir) + 1:]
       ctx.check(rel in m0 and m0[rel][1] == size,
                 f'{rel}: expected size {size}, manifest {m0.get(rel)}')
+
+
+def _posix_prodcons_cmd(ctx, args, nproc):
+  """Shell command running nproc copies of posix_prodcons.py on one node
+  under the POSIX interceptor; copy k gets --rank k."""
+  cl = ctx.cl
+  script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        'posix_prodcons.py')
+  env = (f'{cl.env_prefix()} CLIO_CFS_WRITE_WINDOW=16 '
+         f'LD_PRELOAD={cl.bin_dir}/libclio_cte_posix.so')
+  one = f'{env} {cl.python} -B {script} {args} --rank $k'
+  return (f'for k in $(seq 0 {nproc - 1}); do {one} & done; '
+          f'fail=0; for j in $(jobs -p); do wait $j || fail=1; done; '
+          f'exit $fail')
+
+
+@test('posix_prodcons_xnode', 'dist', min_nodes=2, timeout=2400)
+def t_posix_prodcons(ctx):
+  """#1226: producer ranks on node 0 write one file per step through the
+  POSIX interceptor and close it, then publish a marker. Consumer ranks on
+  node 1 read each file as soon as its marker shows. Every file must read
+  back byte-exact (the bug read 0 bytes from about half of them)."""
+  import json
+  from suite import TestUnsupported
+  lib = os.path.join(ctx.cl.bin_dir, 'libclio_cte_posix.so')
+  if not os.path.exists(lib):
+    raise TestUnsupported('build has no POSIX interceptor '
+                          '(configure with -DCLIO_CORE_ENABLE_ELF=ON)')
+  # CLIO_SUITE_PRODCONS=ranks,consumers,steps,MiB scales it up (the
+  # pipeline that found the bug ran 40,20,20,32).
+  cfg = os.environ.get('CLIO_SUITE_PRODCONS', '16,8,6,8').split(',')
+  ranks, consumers, steps = (int(x) for x in cfg[:3])
+  size = int(cfg[3]) * MiB + 4097  # not a whole number of pages
+  d = '/clio::' + ctx.dir[len(ctx.cl.mnt) + 1:]
+  common = f'--dir {d} --steps {steps} --size {size}'
+  prod = _posix_prodcons_cmd(ctx, f'write {common}', ranks)
+  cons = _posix_prodcons_cmd(
+      ctx, f'read {common} --ranks {ranks} --consumers {consumers} '
+           f'--timeout 1200', consumers)
+  t0 = time.time()
+  (prc, pout), (crc, cout) = parallel(
+      lambda job: sh(ctx.hosts[job[0]], job[1], timeout=1800),
+      [(0, prod), (1, cons)])
+  ctx.metrics['secs'] = round(time.time() - t0, 1)
+  ctx.check(prc == 0, f'producers rc={prc}: {pout[-1500:]}')
+  bad, files = [], 0
+  for line in cout.splitlines():
+    if line.startswith('{"rank"'):
+      rec = json.loads(line)
+      files += rec['files']
+      bad += rec['bad']
+  ctx.metrics['files'] = files
+  ctx.metrics['bad'] = len(bad)
+  ctx.check(crc == 0 and files == ranks * steps,
+            f'consumers rc={crc}, reported {files} of {ranks * steps} '
+            f'files: {cout[-1500:]}')
+  # How the bad files look through the FUSE mount on both nodes separates
+  # a reader-side defect from lost data.
+  if bad:
+    for i in (0, 1):
+      for s, r, _ in bad[:3]:
+        p = ctx.p(f'step{s}_rank{r}.dat')
+        ctx.note(f'node{i} stat {p}: {ctx.call(i, "stat", path=p)}')
+  ctx.check(not bad, f'{len(bad)} of {files} files read wrong on node1: '
+                     f'{bad[:10]}')
+  # The interceptor and the FUSE mount serve one namespace: the files the
+  # producers wrote have their full size on every node's mount.
+  for i in (0, 1):
+    for s, r in ((0, 0), (steps - 1, ranks - 1)):
+      st = ctx.ok(i, 'stat', path=ctx.p(f'step{s}_rank{r}.dat'))
+      ctx.check(st['size'] == size, f'node{i} FUSE size of step{s}_rank{r}: '
+                                    f'{st} (want {size})')

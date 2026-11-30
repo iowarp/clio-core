@@ -149,6 +149,8 @@ clio::run::u32 Runtime::BlockHome(clio::run::u64 dir, clio::run::u32 k) {
   return clio::cte::core::FailoverContainer(pool_id_, owner);
 }
 
+static bool TraceDirBlock();
+
 clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
                                              clio::run::u32 k, InodeTableBlock *out,
                                              int &rc, BlockLogInfo *log) {
@@ -177,7 +179,19 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
                NaturalBlockOwner(dir, k));
         }
       }
-      if (TakeRamMirror(dir, k, rc == 0 ? out->version_ : 0, out)) rc = 0;
+      if (TraceDirBlock()) {
+        HLOG(kWarning, "[DIRBLOCK] unjournaled load {}/{} on container {}: "
+             "CTE rc {} version {}", dir, k, container_id_, rc,
+             rc == 0 ? out->version_ : 0);
+      }
+      if (TakeRamMirror(dir, k, rc == 0 ? out->version_ : 0, out)) {
+        rc = 0;
+        if (TraceDirBlock()) {
+          HLOG(kWarning, "[DIRBLOCK] unjournaled load {}/{} on container {}: "
+               "took the RAM mirror (version {})", dir, k, container_id_,
+               out->version_);
+        }
+      }
       // The home reloading after a rejoin notice: the journal index only
       // holds blocks from the startup replay, so a block this incarnation
       // already loaded (and dropped on the notice) lands here too. Its
@@ -239,8 +253,6 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
-
-static bool TraceDirBlock();
 
 clio::run::TaskResume Runtime::ReadBlockStandIn(clio::run::u64 dir,
                                                 clio::run::u32 k,
@@ -997,6 +1009,22 @@ clio::run::TaskResume Runtime::WriteDeferredImages() {
     // was cut off must never write its image over one a stand-in wrote while
     // it was failed over (failover_reload_keeps_entries lost every entry the
     // stand-in made); its blocks are reloaded on the rejoin notice.
+    if (TraceDirBlock()) {
+      static std::atomic<clio::run::u64> last_ms{0};
+      size_t n_due = 0;
+      {
+        std::lock_guard<std::mutex> g(ns_mu_);
+        n_due = bg_due_.size();
+      }
+      const clio::run::u64 now = SteadyMs();
+      if (n_due != 0 && now - last_ms.load() >= 1000) {
+        last_ms.store(now);
+        HLOG(kWarning, "[DIRBLOCK] bg sweep on container {}: {} due, safe {} "
+             "(held-dead seq {} seen {})", container_id_, n_due,
+             DeferredWritesSafe(), CLIO_IPC->HeldDeadSeq(),
+             seen_held_dead_seq_.load());
+      }
+    }
     if (!DeferredWritesSafe()) CLIO_CO_RETURN;
     std::vector<TableBlockKey> due;
     {
@@ -1028,6 +1056,11 @@ clio::run::TaskResume Runtime::WriteDeferredImages() {
                key.index_, stored.version_, ver);
           continue;
         }
+        if (TraceDirBlock()) {
+          HLOG(kWarning, "[DIRBLOCK] bg fence {}/{} on container {}: stored "
+               "rc {} version {}, ours {}", key.dir_, key.index_,
+               container_id_, rrc, rrc == 0 ? stored.version_ : 0, ver);
+        }
         if (rrc != 0 && rrc != ENOENT) {
           std::lock_guard<std::mutex> g(ns_mu_);
           bg_due_.insert(key);  // could not check: next sweep
@@ -1041,6 +1074,10 @@ clio::run::TaskResume Runtime::WriteDeferredImages() {
       }
       int rc = 0;
       CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
+      if (TraceDirBlock()) {
+        HLOG(kWarning, "[DIRBLOCK] bg image {}/{} on container {}: version {} "
+             "rc {}", key.dir_, key.index_, container_id_, ver, rc);
+      }
       std::lock_guard<std::mutex> g(ns_mu_);
       if (rc == 0 && slot->blk_.version_ == ver) {
         SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
@@ -1599,8 +1636,9 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
       HLOG(kWarning, "[DIRBLOCK] commit {}/{} wrote {} of {} bytes (rc {})",
            dir, k,
            blob.bytes_.empty() ? "no blob"
-                               : (blob.append_ ? "a delta frame (appended)"
-                                               : "an image (replaced blob)"),
+           : deferred          ? "a RAM mirror (CTE image deferred)"
+           : (blob.append_ ? "a delta frame (appended)"
+                           : "an image (replaced blob)"),
            blob.bytes_.size(), wrc);
     }
     std::vector<clio::run::u32> gone;

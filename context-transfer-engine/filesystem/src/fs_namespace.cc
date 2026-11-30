@@ -267,6 +267,13 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
     CLIO_CO_AWAIT(SizeDrain());
     CLIO_CO_AWAIT(ExpireAppendRanges());
     CLIO_CO_AWAIT(PurgeDrain());
+  } else if (task->op_ == kTableBgImage) {
+    // Periodic, scheduled with an empty request like the ops above. Sent
+    // through DecReq it failed EINVAL on every tick, so no deferred block
+    // image ever reached the CTE: a stand-in then served the block's first
+    // image, and the healed home adopted it (safe_nodes_stop_and_restart
+    // lost every entry of '/').
+    CLIO_CO_AWAIT(WriteDeferredImages());
   } else if (!DecReq(task->req_.str(), &req)) {
     resp.rc_ = EINVAL;
   } else {
@@ -330,7 +337,6 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
     case kShardRenew: ServeRenew(req, resp); break;
     case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
     case kTableMirrorRam: rc = ApplyRamMirror(req); break;
-    case kTableBgImage: CLIO_CO_AWAIT(WriteDeferredImages()); break;
     case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));
