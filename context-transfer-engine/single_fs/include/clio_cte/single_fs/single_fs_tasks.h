@@ -50,7 +50,10 @@
 
 namespace clio::cte::single_fs {
 
-/** Sizing of one node's namespace segment (see ns::Limits). */
+/**
+ * Sizing, durability and the core pool of one node's namespace segment (see
+ * ns::Limits and single_fs/DESIGN.md, 2.2).
+ */
 struct SingleFsConfig {
   static constexpr const char *chimod_lib_name = "clio_cte_single_fs";
 
@@ -66,13 +69,27 @@ struct SingleFsConfig {
   clio::run::u32 max_xattrs_ = 4096;
   /** Op log ring size in bytes. */
   clio::run::u64 log_bytes_ = 16ULL * 1024 * 1024;
+  /** The node's CTE core pool: holds the journal, checkpoints and file data
+   *  (required; key core_pool_id). */
+  clio::run::PoolId core_pool_id_ = clio::run::PoolId::GetNull();
+  /** A checkpoint after this many records since the last one. */
+  clio::run::u32 checkpoint_records_ = 16384;
+  /** A checkpoint at least this often while records arrive (ms). */
+  clio::run::u32 checkpoint_ms_ = 5000;
+  /** The journal is made durable at least this often while it has records
+   *  not yet durable (ms). fsync does not wait for this period. */
+  clio::run::u32 journal_sync_ms_ = 100;
 
   SingleFsConfig() = default;
   SingleFsConfig(const clio::run::PoolId &pool_id, const SingleFsConfig &other)
       : max_inodes_(other.max_inodes_), max_dentries_(other.max_dentries_),
         max_targets_(other.max_targets_),
         max_append_files_(other.max_append_files_),
-        max_xattrs_(other.max_xattrs_), log_bytes_(other.log_bytes_) {
+        max_xattrs_(other.max_xattrs_), log_bytes_(other.log_bytes_),
+        core_pool_id_(other.core_pool_id_),
+        checkpoint_records_(other.checkpoint_records_),
+        checkpoint_ms_(other.checkpoint_ms_),
+        journal_sync_ms_(other.journal_sync_ms_) {
     (void)pool_id;
   }
 
@@ -80,7 +97,8 @@ struct SingleFsConfig {
   template <class Archive>
   void serialize(Archive &ar) {
     ar(max_inodes_, max_dentries_, max_targets_, max_append_files_,
-       max_xattrs_, log_bytes_);
+       max_xattrs_, log_bytes_, core_pool_id_, checkpoint_records_,
+       checkpoint_ms_, journal_sync_ms_);
   }
 
   /**
@@ -102,6 +120,19 @@ struct SingleFsConfig {
       }
       if (node["max_xattrs"]) max_xattrs_ = node["max_xattrs"].as<clio::run::u32>();
       if (node["log_bytes"]) log_bytes_ = node["log_bytes"].as<clio::run::u64>();
+      if (node["core_pool_id"]) {
+        core_pool_id_ = clio::run::PoolId::FromString(
+            node["core_pool_id"].as<std::string>());
+      }
+      if (node["checkpoint_records"]) {
+        checkpoint_records_ = node["checkpoint_records"].as<clio::run::u32>();
+      }
+      if (node["checkpoint_ms"]) {
+        checkpoint_ms_ = node["checkpoint_ms"].as<clio::run::u32>();
+      }
+      if (node["journal_sync_ms"]) {
+        journal_sync_ms_ = node["journal_sync_ms"].as<clio::run::u32>();
+      }
     } catch (const std::exception &) {
       // Malformed config: keep the defaults; Create logs the sizes used.
     }
@@ -132,7 +163,10 @@ struct DestroyTask : public clio::run::Task {
   template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
 };
 
-/** Drain: periodic. Pops the segment's op log and marks it applied. */
+/**
+ * Drain: periodic. Flushes the op ring to the journal, makes the journal
+ * durable when asked, checkpoints when due, and repairs a dead writer.
+ */
 struct DrainTask : public clio::run::Task {
   OUT clio::run::u32 popped_;  ///< records consumed by this pass
   DrainTask() : clio::run::Task(), popped_(0) {}
@@ -157,11 +191,14 @@ struct DrainTask : public clio::run::Task {
   }
 };
 
-/** Sync: completes once the op log is applied through seq_. */
+/**
+ * Sync: completes once the journal is durable through seq_ (every record
+ * through it is in a journal chunk or checkpoint the core has made durable).
+ */
 struct SyncTask : public clio::run::Task {
-  IN clio::run::u64 seq_;        ///< the seq to wait for
+  IN clio::run::u64 seq_;        ///< the seq to make durable
   IN double timeout_ms_;         ///< give up (ETIMEDOUT) after this long
-  OUT clio::run::u64 applied_;   ///< the applied seq when it returned
+  OUT clio::run::u64 applied_;   ///< the durable seq when it returned
   SyncTask() : clio::run::Task(), seq_(0), timeout_ms_(0), applied_(0) {}
   explicit SyncTask(const clio::run::TaskId &task_id,
                     const clio::run::PoolId &pool_id,

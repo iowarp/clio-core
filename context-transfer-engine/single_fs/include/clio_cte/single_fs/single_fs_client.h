@@ -34,22 +34,30 @@
 /**
  * Client of the single_fs pool. The namespace is not reached through tasks:
  * Attach maps the node's shared-memory segment and returns a View that
- * clients use for every namespace operation. The tasks here create the
- * pool, wait for the drain and run the periodic drain.
+ * clients use for every namespace operation. File data goes through the
+ * node's core pool (the locator names it): one tag per regular file,
+ * `sfs/<pool>/<inode id>`, with 1 MiB page blobs named by page index.
  */
 #ifndef CLIO_CTE_SINGLE_FS_SINGLE_FS_CLIENT_H_
 #define CLIO_CTE_SINGLE_FS_SINGLE_FS_CLIENT_H_
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/core_client.h>
 #include <clio_cte/single_fs/sfs_ns.h>
 #include <clio_cte/single_fs/single_fs_tasks.h>
 
 namespace clio::cte::single_fs {
 
-/** Client of one single_fs pool (one node's namespace). */
+/** Size of one file data page blob. */
+constexpr clio::run::u64 kSfsPageSize = clio::run::u64(1) << 20;
+
+/** Client of one single_fs pool (one node's namespace and file data). */
 class Client : public clio::run::ContainerClient {
  public:
   Client() { pool_id_ = clio::run::PoolId::GetNull(); }
@@ -64,7 +72,7 @@ class Client : public clio::run::ContainerClient {
    * @param pool_query where to create (use Dynamic)
    * @param pool_name pool name
    * @param custom_pool_id pool id to create
-   * @param params namespace sizing
+   * @param params namespace sizing and the core pool
    * @return creation future
    */
   clio::run::Future<CreateTask> AsyncCreate(
@@ -80,7 +88,7 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * Wait until the op log is applied through a seq (a mutation's seq, or
+   * Wait until the journal is durable through a seq (a mutation's seq, or
    * the segment's PushedSeq). Completes with ETIMEDOUT after timeout_ms.
    * @param seq the seq to wait for
    * @param timeout_ms give up after this long
@@ -110,15 +118,116 @@ class Client : public clio::run::ContainerClient {
 #endif  // CTP_IS_HOST
 
   /**
-   * Map this pool's namespace segment on this node. The View is cached: the
-   * first successful call attaches, later calls return the same View.
+   * Map this pool's namespace segment on this node and bind the core pool
+   * that holds its file data. The View is cached: the first successful call
+   * attaches, later calls return the same View.
    * @return the mapped View, or null when the segment is not formatted yet
    *         (or this process has no metadata segment, e.g. a remote client)
    */
   std::shared_ptr<ns::View> Attach();
 
+  // ---- file data (through the node's core pool) ----
+
+  /**
+   * Read up to n bytes of a regular file at an offset. Holes read as zeros;
+   * a read past the size is short.
+   * @param id the file's inode id
+   * @param off byte offset
+   * @param buf receives the bytes
+   * @param n most bytes to read
+   * @return bytes read (0 at or past the end), or -errno
+   */
+  std::int64_t Read(clio::run::u64 id, clio::run::u64 off, char *buf,
+                    size_t n);
+
+  /**
+   * Write bytes of a regular file at an offset, then raise its size. The
+   * pages are written before the size is logged, so a size never names bytes
+   * that are not stored.
+   * @param id the file's inode id
+   * @param off byte offset
+   * @param buf the bytes
+   * @param n how many
+   * @return bytes written, or -errno
+   */
+  std::int64_t Write(clio::run::u64 id, clio::run::u64 off, const char *buf,
+                     size_t n);
+
+  /**
+   * Truncate a regular file: the size is logged, whole pages past it are
+   * deleted and the tail of the last page is zeroed.
+   * @param id the file's inode id
+   * @param size the new size
+   * @return 0, or an errno
+   */
+  int Truncate(clio::run::u64 id, clio::run::u64 size);
+
+  /**
+   * fsync(2) of a regular file: its data is durable at the core, then the
+   * journal is durable through the file's last change.
+   * @param id the file's inode id
+   * @return 0, or an errno
+   */
+  int Fsync(clio::run::u64 id);
+
+  /**
+   * fsync(2) of a directory: the journal is durable through the directory's
+   * last change.
+   * @param id the directory's inode id
+   * @return 0, or an errno
+   */
+  int FsyncDir(clio::run::u64 id);
+
  private:
+  /** The data tags this client has resolved, shared by copies of the client. */
+  struct TagCache {
+    std::mutex mu_;
+    std::unordered_map<clio::run::u64, clio::cte::core::TagId> tags_;
+  };
+
+  /**
+   * Make the journal durable through a seq.
+   * @param seq the seq
+   * @return 0, or an errno
+   */
+  int SyncSeq(clio::run::u64 seq);
+  /**
+   * The data tag of a file, getting it from the core (created on first use).
+   * @param id the file's inode id
+   * @param rc receives 0, or an errno
+   * @return the tag (null on failure)
+   */
+  clio::cte::core::TagId DataTag(clio::run::u64 id, int *rc);
+  /**
+   * Read one page's slice; a missing page or missing bytes read as zeros.
+   * @param tag the file's tag
+   * @param page the page index
+   * @param page_off offset within the page
+   * @param n bytes wanted
+   * @param dst receives them
+   * @return 0, or an errno
+   */
+  int ReadPage(const clio::cte::core::TagId &tag, clio::run::u64 page,
+               clio::run::u64 page_off, size_t n, char *dst);
+  /**
+   * Delete the pages from first to last (exclusive) of a file.
+   * @param tag the file's tag
+   * @param first first page index to delete
+   * @param last one past the last page index to delete
+   */
+  void DeletePages(const clio::cte::core::TagId &tag, clio::run::u64 first,
+                   clio::run::u64 last);
+  /**
+   * Zero the bytes of the last page past the new size, where it has any.
+   * @param tag the file's tag
+   * @param size the new size
+   * @return 0, or an errno
+   */
+  int ZeroTail(const clio::cte::core::TagId &tag, clio::run::u64 size);
+
   std::shared_ptr<ns::View> view_;  ///< the cached mapping (null until Attach)
+  clio::cte::core::Client core_;    ///< the node's core pool (set by Attach)
+  std::shared_ptr<TagCache> tags_ = std::make_shared<TagCache>();
 };
 
 }  // namespace clio::cte::single_fs

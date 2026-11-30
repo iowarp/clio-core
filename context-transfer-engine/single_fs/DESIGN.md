@@ -63,36 +63,110 @@ needs a frame pool inside the shared segment.
 
 ### 2.2 Durability
 
-The runtime drains the op log in the background into a journal kept as CTE
-blobs on the local core pool (`sfs/journal`, append-only chunks), and
-periodically writes a checkpoint of both tables (`sfs/ckpt`). After a crash
-it rebuilds the segment from the last checkpoint plus the journal after it.
+Every change is logged as a complete redo record before it is applied (see
+2.2.2). The runtime moves the records through the core pool:
 
-- `fsync(file)`: data pages durable at the core, then the journal up to the
-  file's last change.
-- `fsync(dir)`: the journal up to the directory's last change.
+- **Ring to journal.** The drain copies the ring's next records into one
+  journal chunk, a blob `j<no>` in tag `sfs/<pool>/journal`. Only after that
+  write succeeds are the records consumed from the ring. Chunk numbers are
+  consecutive; a torn last chunk fails its checksum and ends the journal.
+- **Durable.** A Sync (or the periodic `journal_sync_ms`) runs `SyncTag` on
+  the journal tag. Journal durable through seq S means every record through S
+  is in a chunk the core has made durable, or in a checkpoint.
+- **Checkpoint.** Every `checkpoint_records` records or `checkpoint_ms`, the
+  whole live namespace is encoded under the read lock (writers wait for the
+  copy only), at seq S = the last pushed seq. The encoding is written as parts
+  `c<S>.<i>` (1 MiB each) in tag `sfs/<pool>/ckpt`, synced, then the
+  superblock, synced. Then the parts of the previous checkpoint and every
+  journal chunk whose last seq is at most S are deleted.
+- **Superblock.** `super.0` and `super.1`, written alternately, 52 bytes each
+  with a checksum: generation, checkpoint seq, part count and byte size, and
+  the first journal chunk recovery reads. The valid copy with the larger
+  generation is current, so a torn superblock write leaves the previous one.
+
+Formats (`include/clio_cte/single_fs/sfs_format.h`, little-endian): a chunk
+is a 48-byte header (magic, version, chunk no, first seq, last seq, payload
+bytes, FNV-1a 64 of the payload) then the raw op records. A checkpoint is a
+44-byte header (magic, version, seq, id counter, instance, body bytes, body
+checksum) then the body: inodes (every live field, including the seq of its
+last change), live entries only (negative entries name nothing a lookup can
+return), symlink targets, and xattrs.
+
+- `fsync(file)`: `SyncTag` on the file's data tag (its pages were put
+  synchronously), then Sync(seq) where seq is the file's last change.
+- `fsync(dir)`: Sync(seq) of the directory's last change.
 - Changes not yet journaled may be lost in a crash, as POSIX allows.
+- A file's data tag is deleted when the drain consumes the record that freed
+  its inode. A file freed while open loses writes made after the drain.
 
-### 2.2.1 Repair after a client dies holding the writer lock
+### 2.2.1 Repair after a client dies holding the writer lock, and recovery
 
-The runtime freezes the lock and sweeps the tables: entries whose parent or
-child inode is gone are dropped, inodes no entry names are freed, file link
-counts are recounted from the entries, and orphaned symlink-target and xattr
-slots are cleared, repeated until nothing changes.
+The namespace is never repaired piecemeal. Recovery and repair are one path:
 
-This derives link counts from local entries, which is only true on one
-node. Under hash_fs an inode's entries can live on other instances, so
-before milestone 4 the sweep must keep `nlink` as the authority (changed only
-by `InodeLink`) and free nothing on that basis. Open gap for milestone 2: a
-writer that dies after its change is consistent but before its op record is
-written leaves a change the journal never sees.
+1. wipe the tables in place (the root is re-created);
+2. restore the checkpoint (inodes, entries, targets, xattrs, the id counter);
+3. replay each journal chunk's records whose seq is past the cursor;
+4. replay the ring's records whose seq is past the cursor;
+5. the cursor is the seq the tables now reflect; the segment continues from it.
+
+Repair runs when the writer word names a dead process: the runtime fetches
+the durable image (superblock, checkpoint parts, journal chunks) before it
+freezes the lock, so the frozen section has no waits. It then freezes the
+lock out of the dead writer, waits for live readers, runs steps 1-5, and
+unfreezes. A dead writer whose record was written is redone (its change is
+present afterwards); one whose record was not written never happened.
+
+Startup runs the same steps with an image read from the core. The segment is
+formatted, recovered, then published to clients (the locator names the core
+pool). The id counter is restored as the maximum of the checkpoint's counter
+and every id in the replayed records, plus one.
+
+The sweep of milestone 1 (SweepDentriesLocked, SweepInodesLocked,
+SweepSidecarsLocked, SettleApplied) is gone: nothing recounts link counts
+from local entries, so the same code is correct under hash_fs (nlink stays
+the authority, changed only by the records that change it).
+
+### 2.2.2 Op records
+
+A record (`OpRec`, 120 bytes plus its paths) names everything needed to redo
+its change on a table that does not have it: the subject inode and the ids
+minted for it, the parents (`pid`, `pid2`), the displaced inode and its
+resulting link count (rename), the resulting size, mode, uid and gid, the
+resulting atime and mtime, the change time, the resulting link counts, the
+entry types, and the flags (noreplace, freed). Its paths are the entry's
+full path (its leaf names the entry), the second path, or the payload
+(symlink target; xattr name NUL value).
+
+Every mutation validates, reserves its slots, pushes its record under the
+writer lock, then applies it through `ApplyLocked`. Live ops and replay call
+the same `ApplyLocked`; it is idempotent (an entry already live under the
+same child is left alone; an inode already present is not re-inserted; a
+removal already applied finds nothing to remove; attribute and size records
+set absolute values). Replaying a record twice is therefore harmless, and
+the tests check it directly (`RedoRecords`).
+
+A dead writer that died after its push but before apply has a record, so the
+rebuild applies it. One that died before its push has none, so the rebuild
+leaves no trace of it.
+
+### 2.2.3 Checkpoint pause
+
+The read lock is held for the encoding of the live tables only. Measured by
+test_sfs_ns (debug build, 10k entries, one directory): about 6 ms for a 1.0
+MB checkpoint. On ares-comp-10 with the persistence test's 3000-entry
+namespace, the lock was held 3-8 ms per checkpoint.
 
 ### 2.3 Data path
 
-Reads and writes go straight to the core (`AsyncPutBlob`/`AsyncGetBlob` on
-the file's tag), as the current module does. `O_APPEND` on one node: take
-the inode's append lock in the segment, read the size, write, raise the size.
-Truncate shrinks the size and drops whole pages past it.
+Reads and writes go straight to the node's core pool (`PutBlob`/`GetBlob` on
+the file's tag `sfs/<pool>/<inode>`, pages named by decimal index, 1 MiB
+each). Write puts the pages, then `RaiseSize` logs the new size (so a size
+never names bytes that are not stored). Read clamps to the size: a page
+that is absent (rc 1) reads as zeros. Truncate logs the size, deletes whole
+pages past it and zeroes the tail of the last page. `O_APPEND` on one node:
+take the inode's append lock in the segment, read the size, write, raise the
+size. A write to a file freed while open is refused once its data is gone
+(milestone 2 limitation).
 
 ### 2.4 Instance primitives
 
@@ -212,3 +286,19 @@ callbacks are untouched.
    port the caches of 3.6.
 5. rmdir seal and rename intent protocols; crash tests.
 6. Replication, failover and the fault/safe suites.
+
+## 6. Open items (after milestone 2)
+
+- **Unlinked-but-open files.** Freeing an inode deletes its data when the
+  record drains, so a file unlinked while open loses later writes and its
+  fsync returns ENOENT. POSIX needs the inode kept until the last close: an
+  open count per inode (or an orphan list) in the segment, released on close
+  and by the dead-client repair. Must land with the FUSE backend (milestone 3).
+- **Destroy vs. a suspended drain:** Destroy can run while a drain is
+  suspended mid-flush.
+- **pid reuse:** liveness checks of lock holders compare pids only; the
+  existing module also checks the process start time.
+- **Superblock fallback:** a missing checkpoint part fails recovery instead
+  of falling back to the other superblock copy.
+- **Runtime crash:** ring records never journaled are lost (allowed: not
+  fsynced).

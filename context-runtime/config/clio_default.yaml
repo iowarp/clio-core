@@ -1054,3 +1054,35 @@ compose:
     # pool id: unset, the filesystem creates its own stream pool, named
     # "<pool_name>_stream", one minor above its own pool id.
     stream_pool_id: "565.0"
+
+  # === single_fs (single-node namespace, context-transfer-engine/single_fs) ===
+  # Not composed by default: a deployment that wants the single-node
+  # filesystem adds this entry. It keeps the node's namespace in shared
+  # memory (clients work on it directly) and its durable state on the node's
+  # core pool: journal chunks, checkpoints and the superblock under
+  # sfs/<pool>/journal and sfs/<pool>/ckpt, file data under sfs/<pool>/<id>.
+  # Recovery reads the last checkpoint, the journal after it, then the ring.
+  #   - mod_name: clio_cte_single_fs
+  #     pool_name: clio_cte_single_fs
+  #     pool_query: local
+  #     pool_id: "580.0"
+  #     # REQUIRED: the core pool that stores the journal, checkpoints and
+  #     # every file's data. Use a persistent core (a storage tier on disk).
+  #     core_pool_id: "512.0"
+  #     # Namespace sizing (table capacities are rounded up to a power of two).
+  #     max_inodes: 262144                 # inode table (default 262144)
+  #     max_dentries: 262144               # directory entry table (default 262144)
+  #     max_targets: 4096                  # symlink target table (default 4096)
+  #     max_append_files: 4096             # O_APPEND lock table (default 4096)
+  #     max_xattrs: 4096                   # xattr table (default 4096)
+  #     # Op log ring in shared memory, drained into the journal, in bytes
+  #     # (default 16777216).
+  #     log_bytes: 16777216
+  #     # A checkpoint after this many records since the last one (default 16384).
+  #     checkpoint_records: 16384
+  #     # A checkpoint at least this often while records arrive (default 5000 ms).
+  #     checkpoint_ms: 5000
+  #     # The journal is made durable at least this often while it has records
+  #     # not yet durable (default 100 ms). fsync never waits for this period:
+  #     # it asks for durability itself.
+  #     journal_sync_ms: 100

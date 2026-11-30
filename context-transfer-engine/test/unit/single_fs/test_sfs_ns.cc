@@ -37,7 +37,9 @@
  * segment, named with this process's pid, and destroys it when it ends.
  */
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -74,18 +76,115 @@ struct Seg {
   ns::View v;
   std::string name;
   bool ok = false;
-  explicit Seg(u32 instance = 0) : name(UniqueName()) {
+  explicit Seg(u32 instance = 0, bool big = false) : name(UniqueName()) {
     ns::Limits lim;
-    lim.max_inodes_ = 4096;
-    lim.max_dentries_ = 4096;
+    lim.max_inodes_ = big ? 32768 : 4096;
+    lim.max_dentries_ = big ? 32768 : 4096;
     lim.max_targets_ = 256;
     lim.max_append_files_ = 256;
     lim.max_xattrs_ = 512;
-    lim.log_bytes_ = 1u << 20;
+    lim.log_bytes_ = big ? (64u << 20) : (1u << 20);
     ok = v.Format(name, lim, instance);
   }
   ~Seg() { v.Detach(); }
 };
+
+/**
+ * Every op record in the ring, back to back (a copy: the ring is not
+ * consumed, so the same records can be replayed elsewhere).
+ * @param v the segment
+ * @return the record images
+ */
+std::string RingPayload(ns::View &v) {
+  std::string bytes;
+  u64 first = 0;
+  u64 last = 0;
+  u64 next = 0;
+  (void)v.PeekRing(~0ull, &bytes, &first, &last, &next);
+  return bytes;
+}
+
+/**
+ * The records of a payload whose seq is past `seq`.
+ * @param payload record images back to back
+ * @param seq the seq to pass
+ * @return the records after it
+ */
+std::string RecordsAfter(const std::string &payload, u64 seq) {
+  std::string out;
+  size_t off = 0;
+  while (off + sizeof(ns::OpRec) <= payload.size()) {
+    ns::OpRec r;
+    std::memcpy(&r, payload.data() + off, sizeof(ns::OpRec));
+    if (r.seq_ > seq) out.append(payload.data() + off, r.len_);
+    off += r.len_;
+  }
+  return out;
+}
+
+/**
+ * A canonical dump of a directory tree: every name, with the attributes,
+ * link text and xattrs of each node, in name order. Two namespaces with the
+ * same dump are the same namespace.
+ * @param v the segment
+ * @param dir the directory to start from
+ * @return the dump
+ */
+std::string Dump(ns::View &v, const std::string &dir) {
+  std::vector<ns::DirEnt> ents;
+  if (v.Readdir(dir, &ents) != 0) return "!readdir " + dir + "\n";
+  std::sort(ents.begin(), ents.end(),
+            [](const ns::DirEnt &a, const ns::DirEnt &b) {
+              return a.name < b.name;
+            });
+  std::string out;
+  for (const ns::DirEnt &e : ents) {
+    const std::string path = (dir == "/" ? "" : dir) + "/" + e.name;
+    ns::Attr a;
+    out += path + " ";
+    if (v.Lookup(path, &a) != 0) {
+      out += "!lookup\n";
+      continue;
+    }
+    out += std::to_string(a.id) + " t" + std::to_string(a.type) + " m" +
+           std::to_string(a.mode) + " u" + std::to_string(a.uid) + " g" +
+           std::to_string(a.gid) + " n" + std::to_string(a.nlink) + " s" +
+           std::to_string(a.size) + " a" + std::to_string(a.atime) + " m" +
+           std::to_string(a.mtime) + " c" + std::to_string(a.ctime) + "\n";
+    if (a.type == ns::kSfsTypeSymlink) {
+      std::string target;
+      (void)v.Readlink(path, &target);
+      out += "  -> " + target + "\n";
+    }
+    std::string names;
+    if (v.Listxattr(path, &names) == 0) {
+      for (size_t p = 0; p < names.size();) {
+        const std::string n(names.c_str() + p);
+        std::string val;
+        (void)v.Getxattr(path, n, &val);
+        out += "  x " + n + "=" + val + "\n";
+        p += n.size() + 1;
+      }
+    }
+    if (a.type == ns::kSfsTypeDir) out += Dump(v, path);
+  }
+  return out;
+}
+
+/**
+ * Truncate(path) with the old-size and seq outputs ignored.
+ * @param v the segment
+ * @param path the file
+ * @param size the new size
+ * @param now change time
+ * @return 0 or an errno
+ */
+int TruncateAt(ns::View &v, const std::string &path, u64 size, u64 now) {
+  u64 id = 0;
+  u64 old = 0;
+  u64 seq = 0;
+  return v.Truncate(path, size, now, &id, &old, &seq);
+}
 
 /**
  * Lookup returning only the errno-style code.
@@ -129,7 +228,7 @@ TEST_CASE("Format and attach", "[single_fs][ns]") {
   REQUIRE(s.ok);
   REQUIRE(s.v.Ready());
   REQUIRE(s.v.GetRoot()->magic_ == ns::Root::kMagic);
-  REQUIRE(s.v.GetRoot()->version_ == 1);
+  REQUIRE(s.v.GetRoot()->version_ == ns::Root::kVersion);
   ns::View client;
   REQUIRE(client.Attach(s.name));
   REQUIRE(Rc(client, "/") == 0);
@@ -363,6 +462,38 @@ TEST_CASE("extended attributes", "[single_fs][ns]") {
   REQUIRE(s.v.Getxattr("/nope", "user.k", &val) == ENOENT);
 }
 
+/**
+ * The namespace of one mixed workload: every kind of op, including a
+ * displaced file, a displaced empty directory and a symlink.
+ * @param v the segment
+ */
+void MixedOps(ns::View &v) {
+  REQUIRE(MakeFile(v, "/a") == 0);
+  REQUIRE(MakeFile(v, "/b") == 0);
+  REQUIRE(v.Mkdir("/d", 0755, 10, 10, 2) == 0);
+  REQUIRE(v.Mkdir("/d/e", 0700, 10, 10, 3) == 0);
+  REQUIRE(MakeFile(v, "/d/e/f") == 0);
+  REQUIRE(v.Symlink("/a", "/d/s", 0, 0, 4) == 0);
+  REQUIRE(v.Link("/a", "/d/hard", 5) == 0);
+  REQUIRE(v.Rename("/b", "/d/bb", false, 6) == 0);
+  REQUIRE(v.Rename("/d/e/f", "/g", false, 7) == 0);
+  REQUIRE(v.Chmod("/a", 0600, 8) == 0);
+  REQUIRE(v.Chown("/g", 5, 6, 9) == 0);
+  REQUIRE(v.Utimens("/a", 1000, 2000, 10) == 0);
+  REQUIRE(v.Setxattr("/a", "user.k", "value", 0, 11) == 0);
+  REQUIRE(v.Setxattr("/a", "user.gone", "x", 0, 12) == 0);
+  REQUIRE(v.Removexattr("/a", "user.gone", 13) == 0);
+  REQUIRE(TruncateAt(v, "/g", 77, 14) == 0);
+  v.RaiseSize(Get(v, "/g").id, 5000, 15);
+  REQUIRE(v.Unlink("/d/hard", 16) == 0);
+  REQUIRE(v.Rmdir("/d/e", 17) == 0);
+  REQUIRE(MakeFile(v, "/x") == 0);
+  REQUIRE(v.Rename("/x", "/g", false, 18) == 0);  // displaces the file /g
+  REQUIRE(v.Mkdir("/m", 0755, 0, 0, 19) == 0);
+  REQUIRE(v.Mkdir("/n", 0755, 0, 0, 20) == 0);
+  REQUIRE(v.Rename("/m", "/n", false, 21) == 0);  // displaces an empty dir
+}
+
 TEST_CASE("op log order and seq", "[single_fs][ns]") {
   Seg s;
   REQUIRE(s.ok);
@@ -371,28 +502,38 @@ TEST_CASE("op log order and seq", "[single_fs][ns]") {
   REQUIRE(s.v.Rename("/o1", "/o3", false, 3) == 0);
   REQUIRE(s.v.Unlink("/o3", 4) == 0);
   REQUIRE(s.v.Symlink("/o2", "/o4", 0, 0, 5) == 0);
+  // Records are complete: the ids and the parents are in them.
+  const std::string payload = RingPayload(s.v);
   std::vector<u32> types;
   std::vector<std::string> paths;
   std::vector<u64> seqs;
-  ns::OpRec rec;
-  std::string p;
-  std::string p2;
-  while (s.v.PeekOp(&rec, &p, &p2)) {
-    types.push_back(rec.type_);
-    paths.push_back(p);
-    seqs.push_back(rec.seq_);
-    if (rec.type_ == ns::kOpRename) REQUIRE(p2 == "/o3");
-    s.v.PopOp();
-  }
+  std::string p2_of_rename;
+  REQUIRE(ns::ForEachOpRecord(
+      payload.data(), payload.size(),
+      [&](const ns::OpRec &r, const std::string &p, const std::string &p2) {
+        types.push_back(r.type_);
+        paths.push_back(p);
+        seqs.push_back(r.seq_);
+        if (r.type_ == ns::kOpRename) p2_of_rename = p2;
+        return true;
+      }));
   REQUIRE(types == (std::vector<u32>{ns::kOpCreate, ns::kOpMkdir,
                                      ns::kOpRename, ns::kOpUnlink,
                                      ns::kOpSymlink}));
+  REQUIRE(p2_of_rename == "/o3");
   REQUIRE(paths[0] == "/o1");
   REQUIRE(paths[1] == "/o2");
   for (size_t i = 1; i < seqs.size(); ++i) {
     REQUIRE(seqs[i] == seqs[i - 1] + 1);  // one record per op, in order
   }
   REQUIRE(seqs.back() == s.v.PushedSeq());
+  // Consuming the ring empties it; the applied seq follows the drain.
+  std::string bytes;
+  u64 first = 0, last = 0, next = 0;
+  REQUIRE(s.v.PeekRing(~0ull, &bytes, &first, &last, &next) == types.size());
+  REQUIRE(first == seqs.front());
+  REQUIRE(last == seqs.back());
+  s.v.ConsumeRingTo(next);
   REQUIRE(s.v.LogEmpty());
   s.v.MarkApplied(s.v.PushedSeq());
   REQUIRE(s.v.WaitApplied(s.v.PushedSeq(), 1000.0));
@@ -446,6 +587,128 @@ TEST_CASE("append lock excludes", "[single_fs][ns]") {
   REQUIRE(max_inside.load() == 1);
 }
 
+TEST_CASE("redo of every op kind reproduces the namespace",
+          "[single_fs][ns][redo]") {
+  Seg src;
+  REQUIRE(src.ok);
+  MixedOps(src.v);
+  const std::string payload = RingPayload(src.v);
+  REQUIRE_FALSE(payload.empty());
+  Seg dst;
+  REQUIRE(dst.ok);
+  REQUIRE(dst.v.RedoRecords(payload) == 0);
+  const std::string want = Dump(src.v, "/");
+  REQUIRE_FALSE(want.empty());
+  REQUIRE(Dump(dst.v, "/") == want);
+}
+
+TEST_CASE("redo is idempotent: replaying the same records changes nothing",
+          "[single_fs][ns][redo]") {
+  Seg src;
+  REQUIRE(src.ok);
+  MixedOps(src.v);
+  const std::string payload = RingPayload(src.v);
+  const std::string want = Dump(src.v, "/");
+  // Applied on a namespace that already has every effect ...
+  REQUIRE(src.v.RedoRecords(payload) == 0);
+  REQUIRE(Dump(src.v, "/") == want);
+  // ... and twice on an empty one, which is the same as once.
+  Seg dst;
+  REQUIRE(dst.ok);
+  REQUIRE(dst.v.RedoRecords(payload) == 0);
+  REQUIRE(dst.v.RedoRecords(payload) == 0);
+  REQUIRE(Dump(dst.v, "/") == want);
+}
+
+TEST_CASE("recovery from checkpoint plus journal reproduces the namespace",
+          "[single_fs][ns][redo]") {
+  Seg src;
+  REQUIRE(src.ok);
+  MixedOps(src.v);
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(src.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+  REQUIRE(cseq == src.v.PushedSeq());
+  // Work after the checkpoint: it is the journal.
+  REQUIRE(MakeFile(src.v, "/after") == 0);
+  REQUIRE(src.v.Mkdir("/after/dir", 0755, 0, 0, 30) == ENOTDIR);
+  REQUIRE(src.v.Mkdir("/post", 0755, 0, 0, 31) == 0);
+  REQUIRE(TruncateAt(src.v, "/after", 0, 32) == 0);
+  const std::string payload = RingPayload(src.v);
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  img.chunks_.push_back(RecordsAfter(payload, cseq));
+  Seg dst;
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE(cursor == src.v.PushedSeq());
+  REQUIRE(Dump(dst.v, "/") == Dump(src.v, "/"));
+  // The id counter resumes where the source's does.
+  REQUIRE(MakeFile(src.v, "/next") == 0);
+  REQUIRE(MakeFile(dst.v, "/next") == 0);
+  REQUIRE(Get(dst.v, "/next").id == Get(src.v, "/next").id);
+}
+
+TEST_CASE("checkpoint with an overlapping journal skips what it holds",
+          "[single_fs][ns][redo]") {
+  Seg src;
+  REQUIRE(src.ok);
+  MixedOps(src.v);
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(src.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+  // The whole ring is also the journal: every record is at or before the
+  // checkpoint, so none may be applied twice.
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  img.chunks_.push_back(RingPayload(src.v));
+  Seg dst;
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE(cursor == cseq);
+  REQUIRE(Dump(dst.v, "/") == Dump(src.v, "/"));
+}
+
+TEST_CASE("10k-entry namespace: checkpoint pause and recovery",
+          "[single_fs][ns][redo][scale]") {
+  Seg src(/*instance=*/0, /*big=*/true);
+  REQUIRE(src.ok);
+  REQUIRE(src.v.Mkdir("/big", 0755, 0, 0, 1) == 0);
+  for (int i = 0; i < 10000; ++i) {
+    REQUIRE(MakeFile(src.v, "/big/f" + std::to_string(i)) == 0);
+  }
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(src.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 5000.0));
+  INFO("checkpoint of 10k entries: " << ckpt.size() << " bytes, read lock "
+                                     << "held " << pause_ms << " ms");
+  REQUIRE(pause_ms >= 0.0);
+  // Some work after it, then recover from checkpoint + journal.
+  for (int i = 0; i < 100; ++i) {
+    REQUIRE(src.v.Unlink("/big/f" + std::to_string(i * 7), 2) == 0);
+  }
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  img.chunks_.push_back(RecordsAfter(RingPayload(src.v), cseq));
+  Seg dst(/*instance=*/0, /*big=*/true);
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE(cursor == src.v.PushedSeq());
+  REQUIRE(Dump(dst.v, "/") == Dump(src.v, "/"));
+  ns::Attr a;
+  REQUIRE(dst.v.Lookup("/big/f0", &a) == ENOENT);
+  REQUIRE(dst.v.Lookup("/big/f1", &a) == 0);
+}
+
 TEST_CASE("dead writer is repaired", "[single_fs][ns]") {
   Seg s;
   REQUIRE(s.ok);
@@ -460,7 +723,10 @@ TEST_CASE("dead writer is repaired", "[single_fs][ns]") {
   int status = 0;
   REQUIRE(waitpid(pid, &status, 0) == pid);
   REQUIRE(s.v.GetRoot()->lock_.writer_.load() != 0);
-  REQUIRE(s.v.RepairDead() == 0);  // the child registered no thread
+  REQUIRE(s.v.DeadWriterPending());
+  ns::DurableImage img;
+  img.valid_ = true;  // the ring is the whole history of this segment
+  REQUIRE(s.v.RepairDead(&img) == 0);  // the child registered no thread
   REQUIRE(s.v.GetRoot()->lock_.writer_.load() == 0);
   REQUIRE_FALSE(s.v.Frozen());
   // The namespace stays usable, and what it held is still there.
@@ -469,17 +735,17 @@ TEST_CASE("dead writer is repaired", "[single_fs][ns]") {
   REQUIRE(Rc(s.v, "/after") == 0);
 }
 
-TEST_CASE("writer killed mid-create leaves a usable namespace",
-          "[single_fs][ns]") {
+TEST_CASE("writer killed after its record is written: the change is redone",
+          "[single_fs][ns][redo]") {
   Seg s;
   REQUIRE(s.ok);
   REQUIRE(MakeFile(s.v, "/before") == 0);
   const pid_t pid = fork();
   REQUIRE(pid >= 0);
   if (pid == 0) {
-    // Die inside Create, after its entries are linked and before its log
-    // record is written (the writer still holds the lock).
-    ns::detail::NsCrash().point_ = ns::detail::kNsCpCreateLinked;
+    // Die inside Create, after its record is written and before its change
+    // is applied (the writer still holds the lock).
+    ns::detail::NsCrash().point_ = ns::detail::kNsCpPushed;
     ns::detail::NsCrash().left_ = 1;
     MakeFile(s.v, "/torn");
     _exit(0);
@@ -487,12 +753,40 @@ TEST_CASE("writer killed mid-create leaves a usable namespace",
   int status = 0;
   REQUIRE(waitpid(pid, &status, 0) == pid);
   REQUIRE(WIFSIGNALED(status));
-  REQUIRE(s.v.RepairDead() == 0);  // the child registered no thread
+  ns::DurableImage img;
+  img.valid_ = true;
+  REQUIRE(s.v.RepairDead(&img) == 0);  // the child registered no thread
   REQUIRE(s.v.GetRoot()->lock_.writer_.load() == 0);
   REQUIRE(Rc(s.v, "/before") == 0);
+  REQUIRE(Rc(s.v, "/torn") == 0);  // its record existed: the change is redone
   REQUIRE(MakeFile(s.v, "/after") == 0);
   REQUIRE(Rc(s.v, "/after") == 0);
   REQUIRE(s.v.Mkdir("/after/dir", 0755, 0, 0, 1) == ENOTDIR);
+}
+
+TEST_CASE("writer killed before its record is written: the change is gone",
+          "[single_fs][ns][redo]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/before") == 0);
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) {
+    ns::detail::NsCrash().point_ = ns::detail::kNsCpBeforePush;
+    ns::detail::NsCrash().left_ = 1;
+    MakeFile(s.v, "/torn");
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFSIGNALED(status));
+  ns::DurableImage img;
+  img.valid_ = true;
+  REQUIRE(s.v.RepairDead(&img) == 0);
+  REQUIRE(s.v.GetRoot()->lock_.writer_.load() == 0);
+  REQUIRE(Rc(s.v, "/before") == 0);
+  REQUIRE(Rc(s.v, "/torn") == ENOENT);  // no record: it never happened
+  REQUIRE(MakeFile(s.v, "/after") == 0);
 }
 
 SIMPLE_TEST_MAIN()

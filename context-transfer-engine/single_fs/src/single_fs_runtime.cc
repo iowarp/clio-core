@@ -32,25 +32,29 @@
  */
 
 /**
- * single_fs runtime: formats the node's namespace segment at Create, drains
- * its op log periodically and repairs it after client deaths.
+ * single_fs runtime: formats the node's namespace segment, recovers it from
+ * the core (checkpoint, journal, ring), drains and checkpoints it while it
+ * runs, and repairs it after a client dies holding the writer lock.
  */
 
 #include <clio_cte/single_fs/single_fs_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace clio::cte::single_fs {
 
 namespace {
-/** Period of the op log drain (microseconds). */
+/** Period of the drain (microseconds). */
 constexpr double kDrainPeriodUs = 100.0;
-/** Most records one drain pass consumes (bounds the task's time). */
-constexpr clio::run::u32 kDrainBatch = 4096;
-/** Period of the dead-client repair (nanoseconds). */
+/** Most record bytes one journal chunk holds. */
+constexpr clio::run::u64 kChunkBytes = clio::run::u64(1) << 20;
+/** Period of the dead-process repair (nanoseconds). */
 constexpr clio::run::u64 kRepairPeriodNs = 500ULL * 1000 * 1000;
 /** Poll interval of a waiting Sync (microseconds). */
 constexpr double kSyncPollUs = 200.0;
+/** How long a checkpoint waits for the writer lock (milliseconds). */
+constexpr double kCkptWaitMs = 20.0;
 
 /**
  * Convert the pool's sizing into the segment's limits.
@@ -78,9 +82,22 @@ clio::run::u64 SteadyNs() {
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
 }
+
 }  // namespace
 
 bool Runtime::FormatSegment(const clio::run::PoolId &pool) {
+  segment_name_ = ns::SegmentName(
+      static_cast<clio::run::u32>(ctp::SystemInfo::GetPid()), pool.ToU64());
+  const ns::Limits lim = ToLimits(config_);
+  if (ns_view_.Format(segment_name_, lim)) return true;
+  // A segment of this name from an earlier life of this pid: map it.
+  if (ns_view_.Attach(segment_name_)) return true;
+  HLOG(kError, "single_fs: could not create or attach segment {}",
+       segment_name_);
+  return false;
+}
+
+bool Runtime::PublishLocator(const clio::run::PoolId &pool) {
   auto *ipc = CLIO_IPC;
   auto *alloc = ipc != nullptr ? ipc->GetMetadataAllocator() : nullptr;
   auto *dir = ipc != nullptr ? ipc->GetMetadataDirectory() : nullptr;
@@ -90,16 +107,6 @@ bool Runtime::FormatSegment(const clio::run::PoolId &pool) {
   }
   const clio::run::u32 pid =
       static_cast<clio::run::u32>(ctp::SystemInfo::GetPid());
-  segment_name_ = ns::SegmentName(pid, pool.ToU64());
-  const ns::Limits lim = ToLimits(config_);
-  if (!ns_view_.Format(segment_name_, lim)) {
-    // A segment of this name from an earlier life of this pid: map it.
-    if (!ns_view_.Attach(segment_name_)) {
-      HLOG(kError, "single_fs: could not create or attach segment {}",
-           segment_name_);
-      return false;
-    }
-  }
   auto loc = alloc->template Allocate<ns::Locator>(sizeof(ns::Locator));
   if (loc.IsNull()) {
     HLOG(kError, "single_fs: no room for the namespace locator");
@@ -108,26 +115,425 @@ bool Runtime::FormatSegment(const clio::run::PoolId &pool) {
   ns::Locator *l = loc.ptr_;
   l->magic_ = ns::Locator::kMagic;
   l->pid_ = pid;
+  l->core_major_ = core_pool_.major_;
+  l->core_minor_ = core_pool_.minor_;
   l->ready_.store(1, std::memory_order_release);
   dir->RegisterRoot(ns::LocatorKey(pool.ToU64()),
                     static_cast<clio::run::u64>(
                         reinterpret_cast<char *>(l) -
                         reinterpret_cast<char *>(alloc)));
-  HLOG(kInfo, "single_fs: segment {} (inodes={}, entries={}, log={} B)",
-       segment_name_, lim.max_inodes_, lim.max_dentries_, lim.log_bytes_);
+  HLOG(kInfo, "single_fs: segment {} (inodes={}, entries={}, log={} B, "
+       "core pool {})", segment_name_, config_.max_inodes_,
+       config_.max_dentries_, config_.log_bytes_, core_pool_);
   return true;
 }
+
+clio::run::TaskResume Runtime::EnsureTags(bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  auto jt = core_.AsyncGetOrCreateTag(format::JournalTagName(pool_u64_),
+                                      clio::cte::core::TagId::GetNull(),
+                                      clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(jt);
+  auto ct = core_.AsyncGetOrCreateTag(format::CkptTagName(pool_u64_),
+                                      clio::cte::core::TagId::GetNull(),
+                                      clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(ct);
+  if (jt->GetReturnCode() != 0 || ct->GetReturnCode() != 0) {
+    HLOG(kError, "single_fs: could not get the journal tags on core pool {}",
+         core_pool_);
+    CLIO_CO_RETURN;
+  }
+  journal_tag_ = jt->tag_id_;
+  ckpt_tag_ = ct->tag_id_;
+  *ok = true;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FetchDurable() {
+  CLIO_TASK_BODY_BEGIN
+  scan_ = DurableScan();
+  // The superblock: the valid copy with the larger generation.
+  format::SuperBlock best;
+  for (clio::run::u32 slot = 0; slot < 2; ++slot) {
+    const std::string name = format::SuperName(slot);
+    auto sz = core_.AsyncGetBlobSize(ckpt_tag_, name,
+                                     clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() == 1) continue;  // never written
+    if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;
+    std::string blob(sz->size_, '\0');
+    auto g = core_.AsyncGetBlob(ckpt_tag_, name, 0, blob.size(), 0,
+                                blob.data(), clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(g);
+    if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
+    format::SuperBlock sb;
+    if (format::DecodeSuper(blob, &sb) &&
+        (!scan_.have_sb_ || sb.gen_ > best.gen_)) {
+      best = sb;
+      scan_.have_sb_ = true;
+    }
+  }
+  scan_.sb_ = best;
+  // The checkpoint the superblock names, in its parts.
+  if (scan_.have_sb_ && best.ckpt_seq_ != 0) {
+    for (clio::run::u32 part = 0; part < best.ckpt_parts_; ++part) {
+      const std::string name = format::CkptPartName(best.ckpt_seq_, part);
+      auto sz = core_.AsyncGetBlobSize(ckpt_tag_, name,
+                                       clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(sz);
+      if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;  // scan_.ok_ stays false
+      std::string bytes(sz->size_, '\0');
+      auto g = core_.AsyncGetBlob(ckpt_tag_, name, 0, bytes.size(), 0,
+                                  bytes.data(), clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(g);
+      if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
+      scan_.img_.checkpoint_.append(bytes);
+    }
+  }
+  // The journal chunks from the first one the superblock names, in order,
+  // up to the first that is absent. A chunk that fails its check is the torn
+  // tail of an unfinished write: the journal ends before it.
+  clio::run::u64 k = scan_.have_sb_ ? best.first_chunk_ : 0;
+  for (;; ++k) {
+    const std::string name = format::ChunkName(k);
+    auto sz = core_.AsyncGetBlobSize(journal_tag_, name,
+                                     clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() == 1) break;  // the end of the journal
+    if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;
+    std::string blob(sz->size_, '\0');
+    auto g = core_.AsyncGetBlob(journal_tag_, name, 0, blob.size(), 0,
+                                blob.data(), clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(g);
+    if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
+    format::ChunkHeader h;
+    const char *payload = nullptr;
+    if (!format::DecodeChunk(blob, &h, &payload) || h.chunk_no_ != k) {
+      HLOG(kWarning, "single_fs: journal chunk {} is torn; the journal ends "
+           "before it", k);
+      break;
+    }
+    scan_.img_.chunks_.emplace_back(payload, static_cast<size_t>(h.nbytes_));
+    scan_.chunks_.push_back({k, h.last_seq_});
+  }
+  scan_.next_chunk_ = k;
+  scan_.img_.valid_ = true;
+  // A checkpoint that does not decode must not be rebuilt from: the rebuild
+  // would drop everything it held and the next checkpoint would keep that.
+  if (scan_.have_sb_ && best.ckpt_seq_ != 0) {
+    format::CkptHeader ch;
+    const char *body = nullptr;
+    if (!format::DecodeCkpt(scan_.img_.checkpoint_, &ch, &body) ||
+        ch.seq_ != best.ckpt_seq_) {
+      HLOG(kError, "single_fs: checkpoint seq {} fails its check", best.ckpt_seq_);
+      CLIO_CO_RETURN;
+    }
+  }
+  scan_.ok_ = true;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::CollectFreedFiles(const std::string &bytes,
+                                clio::run::u64 after_seq,
+                                std::vector<clio::run::u64> *ids) {
+  (void)ns::ForEachOpRecord(
+      bytes.data(), bytes.size(),
+      [&](const ns::OpRec &r, const std::string &, const std::string &) {
+        if (r.seq_ <= after_seq) return true;
+        if ((r.flags_ & ns::kOpFlagFreed) != 0 &&
+            r.etype_ == ns::kSfsTypeFile) {
+          ids->push_back(r.id_);
+        }
+        if ((r.flags_ & ns::kOpFlagFreed2) != 0 && r.id2_ != 0 &&
+            r.etype2_ == ns::kSfsTypeFile) {
+          ids->push_back(r.id2_);
+        }
+        return true;
+      });
+}
+
+clio::run::TaskResume Runtime::FreeFileData(std::vector<clio::run::u64> ids) {
+  CLIO_TASK_BODY_BEGIN
+  for (const clio::run::u64 id : ids) {
+    // A file with no data (never written) has no tag: that answer is fine.
+    auto d = core_.AsyncDelTag(format::DataTagName(pool_u64_, id),
+                               clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(d);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::Recover(bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  CLIO_CO_AWAIT(FetchDurable());
+  if (!scan_.ok_) {
+    HLOG(kError, "single_fs: could not read the durable state on core pool "
+         "{}", core_pool_);
+    CLIO_CO_RETURN;
+  }
+  clio::run::u64 cursor = 0;
+  if (!ns_view_.RecoverFrom(scan_.img_, &cursor)) {
+    HLOG(kError, "single_fs: the checkpoint on core pool {} is malformed",
+         core_pool_);
+    CLIO_CO_RETURN;
+  }
+  next_chunk_ = scan_.next_chunk_;
+  chunks_ = scan_.chunks_;
+  // Durable: what the checkpoint and the chunks hold. Ring records (none
+  // after a fresh segment) are not durable until they are journaled.
+  clio::run::u64 durable = scan_.have_sb_ ? scan_.sb_.ckpt_seq_ : 0;
+  for (const ChunkRef &c : chunks_) durable = std::max(durable, c.last_seq_);
+  durable_seq_.store(std::min(durable, cursor));
+  flushed_seq_ = durable_seq_.load();
+  if (scan_.have_sb_) {
+    super_gen_ = scan_.sb_.gen_;
+    ckpt_seq_ = scan_.sb_.ckpt_seq_;
+    ckpt_parts_ = scan_.sb_.ckpt_parts_;
+  }
+  last_ckpt_ns_ = last_sync_ns_ = SteadyNs();
+  // Files freed after the checkpoint may still hold their data: delete it.
+  std::vector<clio::run::u64> freed;
+  for (const std::string &chunk : scan_.img_.chunks_) {
+    CollectFreedFiles(chunk, ckpt_seq_, &freed);
+  }
+  CLIO_CO_AWAIT(FreeFileData(std::move(freed)));
+  HLOG(kInfo, "single_fs: recovered {} journal chunk(s), checkpoint seq {}, "
+       "namespace seq {}", chunks_.size(), ckpt_seq_, cursor);
+  *ok = true;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FlushJournal() {
+  CLIO_TASK_BODY_BEGIN
+  flushed_records_ = 0;
+  std::string bytes;
+  clio::run::u64 first = 0;
+  clio::run::u64 last = 0;
+  clio::run::u64 next_head = 0;
+  const clio::run::u32 n =
+      ns_view_.PeekRing(kChunkBytes, &bytes, &first, &last, &next_head);
+  if (n == 0) CLIO_CO_RETURN;
+  format::ChunkHeader h;
+  h.chunk_no_ = next_chunk_;
+  h.first_seq_ = first;
+  h.last_seq_ = last;
+  std::string blob;
+  format::EncodeChunk(h, bytes, &blob);
+  auto put = core_.AsyncPutBlob(journal_tag_, format::ChunkName(next_chunk_), 0,
+                                blob.size(), blob.data(), -1.0f,
+                                clio::cte::core::Context(), 0,
+                                clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(put);
+  if (put->GetReturnCode() != 0) {
+    // The records stay in the ring: the next pass tries again.
+    HLOG(kError, "single_fs: journal chunk {} not written (rc {})",
+         next_chunk_, put->GetReturnCode());
+    CLIO_CO_RETURN;
+  }
+  ns_view_.ConsumeRingTo(next_head);
+  ns_view_.MarkApplied(last);
+  chunks_.push_back({next_chunk_, last});
+  ++next_chunk_;
+  flushed_seq_ = last;
+  flushed_records_ = n;
+  std::vector<clio::run::u64> freed;
+  CollectFreedFiles(bytes, 0, &freed);
+  CLIO_CO_AWAIT(FreeFileData(std::move(freed)));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SyncJournal() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 now = SteadyNs();
+  const clio::run::u64 period_ns =
+      static_cast<clio::run::u64>(config_.journal_sync_ms_) * 1000000ULL;
+  const bool due = now - last_sync_ns_ >= period_ns;
+  if (flushed_seq_ <= durable_seq_.load() || !(sync_requested_.load() || due)) {
+    CLIO_CO_RETURN;
+  }
+  const clio::run::u64 target = flushed_seq_;
+  sync_requested_.store(false);  // a Sync that arrives now asks again
+  auto st = core_.AsyncSyncTag(journal_tag_, clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(st);
+  last_sync_ns_ = SteadyNs();
+  if (st->GetReturnCode() != 0) {
+    HLOG(kError, "single_fs: journal sync failed (rc {})",
+         st->GetReturnCode());
+    CLIO_CO_RETURN;
+  }
+  durable_seq_.store(std::max(durable_seq_.load(), target));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteCheckpoint() {
+  CLIO_TASK_BODY_BEGIN
+  // Retried no sooner than the period, even when this attempt fails.
+  last_ckpt_ns_ = SteadyNs();
+  // A dead writer holds the lock until the repair runs: checkpoint after it.
+  if (ns_view_.DeadWriterPending()) CLIO_CO_RETURN;
+  std::string blob;
+  clio::run::u64 seq = 0;
+  double pause_ms = 0.0;
+  if (!ns_view_.SerializeCheckpoint(&blob, &seq, &pause_ms, kCkptWaitMs)) {
+    HLOG(kWarning, "single_fs: no writer-lock window for a checkpoint; "
+         "retried later");
+    CLIO_CO_RETURN;
+  }
+  const clio::run::u32 parts = static_cast<clio::run::u32>(
+      std::max<size_t>(1, (blob.size() + format::kCkptPartBytes - 1) /
+                              format::kCkptPartBytes));
+  for (clio::run::u32 part = 0; part < parts; ++part) {
+    const size_t off = size_t(part) * format::kCkptPartBytes;
+    const size_t len = std::min(format::kCkptPartBytes, blob.size() - off);
+    auto put = core_.AsyncPutBlob(ckpt_tag_, format::CkptPartName(seq, part), 0,
+                                  len, blob.data() + off, -1.0f,
+                                  clio::cte::core::Context(), 0,
+                                  clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(put);
+    if (put->GetReturnCode() != 0) CLIO_CO_RETURN;
+  }
+  auto s1 = core_.AsyncSyncTag(ckpt_tag_, clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(s1);
+  if (s1->GetReturnCode() != 0) CLIO_CO_RETURN;
+  // The superblock names the new checkpoint and the first chunk it needs:
+  // written to the slot the current one is not in, so a torn write leaves
+  // the current superblock intact.
+  format::SuperBlock sb;
+  sb.gen_ = super_gen_ + 1;
+  sb.ckpt_seq_ = seq;
+  sb.ckpt_parts_ = parts;
+  sb.ckpt_bytes_ = blob.size();
+  sb.first_chunk_ = next_chunk_;
+  for (const ChunkRef &c : chunks_) {
+    if (c.last_seq_ > seq) {
+      sb.first_chunk_ = c.no_;
+      break;
+    }
+  }
+  std::string sbytes;
+  format::EncodeSuper(sb, &sbytes);
+  auto sput = core_.AsyncPutBlob(ckpt_tag_, format::SuperName(sb.gen_ % 2), 0,
+                                 sbytes.size(), sbytes.data(), -1.0f,
+                                 clio::cte::core::Context(), 0,
+                                 clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(sput);
+  if (sput->GetReturnCode() != 0) CLIO_CO_RETURN;
+  auto s2 = core_.AsyncSyncTag(ckpt_tag_, clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(s2);
+  if (s2->GetReturnCode() != 0) CLIO_CO_RETURN;
+  // Current now: the records through seq are durable in the checkpoint.
+  const clio::run::u64 old_seq = ckpt_seq_;
+  const clio::run::u32 old_parts = ckpt_parts_;
+  super_gen_ = sb.gen_;
+  ckpt_seq_ = seq;
+  ckpt_parts_ = parts;
+  durable_seq_.store(std::max(durable_seq_.load(), seq));
+  last_ckpt_ns_ = SteadyNs();
+  HLOG(kInfo, "single_fs: checkpoint at seq {} ({} bytes, {} part(s)); the "
+       "writer lock was held {} ms", seq, blob.size(), parts, pause_ms);
+  if (old_seq != 0 && old_seq != seq) {
+    for (clio::run::u32 part = 0; part < old_parts; ++part) {
+      auto d = core_.AsyncDelBlob(ckpt_tag_, format::CkptPartName(old_seq, part),
+                                  clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(d);
+    }
+  }
+  while (!chunks_.empty() && chunks_.front().last_seq_ <= seq) {
+    auto d = core_.AsyncDelBlob(journal_tag_,
+                                format::ChunkName(chunks_.front().no_),
+                                clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(d);
+    chunks_.pop_front();
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CheckpointIfDue() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 pushed = ns_view_.PushedSeq();
+  if (pushed <= ckpt_seq_) CLIO_CO_RETURN;
+  const clio::run::u64 period_ns =
+      static_cast<clio::run::u64>(config_.checkpoint_ms_) * 1000000ULL;
+  const bool many = pushed - ckpt_seq_ >= config_.checkpoint_records_;
+  const bool old = SteadyNs() - last_ckpt_ns_ >= period_ns;
+  if (!many && !old) CLIO_CO_RETURN;
+  CLIO_CO_AWAIT(WriteCheckpoint());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RepairIfDue() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 now = SteadyNs();
+  if (!ns_view_.DeadWriterPending()) {
+    if (now - last_repair_ns_ >= kRepairPeriodNs) {
+      last_repair_ns_ = now;
+      const clio::run::u32 freed = ns_view_.RepairDead(nullptr);
+      if (freed != 0) {
+        HLOG(kInfo, "single_fs: freed {} namespace thread registration(s) of "
+             "exited processes", freed);
+      }
+    }
+    CLIO_CO_RETURN;
+  }
+  // A client died holding the writer lock. The rebuild needs the durable
+  // image, which is read before the lock is frozen (no waits under it).
+  last_repair_ns_ = now;
+  CLIO_CO_AWAIT(FetchDurable());
+  if (!scan_.ok_) {
+    HLOG(kError, "single_fs: a dead writer holds the namespace lock, and the "
+         "durable state could not be read; repair retried");
+    CLIO_CO_RETURN;
+  }
+  ns_view_.RepairDead(&scan_.img_);
+  HLOG(kWarning, "single_fs: a client died holding the writer lock; the "
+       "namespace was rebuilt from the journal and the ring");
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+/**
+ * Work this container has queued. The drain is periodic and the namespace is
+ * served by clients directly, so nothing is ever queued here.
+ * @return 0
+ */
+clio::run::u64 Runtime::GetWorkRemaining() const { return 0; }
 
 clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   CLIO_TASK_BODY_BEGIN
   config_ = task->GetParams();
+  core_pool_ = config_.core_pool_id_;
+  if (core_pool_.IsNull()) {
+    HLOG(kError, "single_fs {}: core_pool_id is required (the CTE core pool "
+         "that holds the journal and file data)", task->new_pool_id_);
+    task->SetReturnCode(EINVAL);
+    CLIO_CO_RETURN;
+  }
+  core_ = clio::cte::core::Client(core_pool_);
   client_.Init(task->new_pool_id_);
+  pool_u64_ = task->new_pool_id_.ToU64();
   if (!FormatSegment(task->new_pool_id_)) {
     task->SetReturnCode(EIO);
     CLIO_CO_RETURN;
   }
-  // Periodic (100 us): the op log, drained as it fills. A periodic task
-  // never completes, so the future is dropped.
+  bool ok = false;
+  CLIO_CO_AWAIT(EnsureTags(&ok));
+  if (ok) CLIO_CO_AWAIT(Recover(&ok));
+  if (!ok || !PublishLocator(task->new_pool_id_)) {
+    task->SetReturnCode(EIO);
+    CLIO_CO_RETURN;
+  }
+  // Periodic (100 us): the drain. A periodic task never completes, so the
+  // future is dropped.
   client_.AsyncDrain(kDrainPeriodUs);
   task->SetReturnCode(0);
   CLIO_CO_RETURN;
@@ -151,45 +557,15 @@ clio::run::TaskResume Runtime::Monitor(
   CLIO_TASK_BODY_END
 }
 
-clio::run::u32 Runtime::DrainLog() {
-  clio::run::u32 n = 0;
-  clio::run::u64 last_seq = 0;
-  ns::OpRec rec;
-  std::string path;
-  std::string path2;
-  while (n < kDrainBatch && ns_view_.PeekOp(&rec, &path, &path2)) {
-    ns_view_.PopOp();
-    last_seq = rec.seq_;
-    ++n;
-  }
-  // Consumed records are applied: there is no journal yet, so their effect
-  // on the segment (made by the clients) is already the truth.
-  if (n != 0) ns_view_.MarkApplied(last_seq);
-  // A seq a dead writer took without its record: settled once the log is
-  // empty (the cheap test first; the lock is only tried then).
-  if (ns_view_.LogEmpty() && ns_view_.AppliedSeq() != ns_view_.PushedSeq()) {
-    ns_view_.SettleApplied();
-  }
-  return n;
-}
-
-void Runtime::RepairIfDue() {
-  const clio::run::u64 now = SteadyNs();
-  if (now - last_repair_ns_ < kRepairPeriodNs && !ns_view_.Frozen()) return;
-  last_repair_ns_ = now;
-  const clio::run::u32 freed = ns_view_.RepairDead();
-  if (freed != 0) {
-    HLOG(kInfo, "single_fs: freed {} namespace thread registration(s) of "
-         "exited processes", freed);
-  }
-}
-
 clio::run::TaskResume Runtime::Drain(clio::run::shared_ptr<DrainTask> &task) {
   CLIO_TASK_BODY_BEGIN
   if (ns_view_.Ready()) {
-    task->popped_ = DrainLog();
-    RepairIfDue();
+    CLIO_CO_AWAIT(RepairIfDue());
+    CLIO_CO_AWAIT(FlushJournal());
+    CLIO_CO_AWAIT(SyncJournal());
+    CLIO_CO_AWAIT(CheckpointIfDue());
   }
+  task->popped_ = flushed_records_;
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -202,7 +578,7 @@ clio::run::TaskResume Runtime::Sync(clio::run::shared_ptr<SyncTask> &task) {
     CLIO_CO_RETURN;
   }
   const auto t0 = std::chrono::steady_clock::now();
-  while (ns_view_.AppliedSeq() < task->seq_) {
+  while (durable_seq_.load() < task->seq_) {
     const double waited_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
@@ -210,12 +586,17 @@ clio::run::TaskResume Runtime::Sync(clio::run::shared_ptr<SyncTask> &task) {
       task->return_code_ = ETIMEDOUT;
       CLIO_CO_RETURN;
     }
+    sync_requested_.store(true);  // the drain makes the journal durable
     CLIO_CO_AWAIT(clio::run::yield(kSyncPollUs));
   }
-  task->applied_ = ns_view_.AppliedSeq();
+  task->applied_ = durable_seq_.load();
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
 }  // namespace clio::cte::single_fs
+
+// Define ChiMod entry points (alloc/new/name/destroy) so the runtime's module
+// manager can dlopen and instantiate this chimod.
+CLIO_TASK_CC(clio::cte::single_fs::Runtime)

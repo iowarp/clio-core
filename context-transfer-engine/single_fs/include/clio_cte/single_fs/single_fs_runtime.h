@@ -32,28 +32,35 @@
  */
 
 /**
- * single_fs runtime: the owner of one node's namespace segment.
+ * single_fs runtime: the owner of one node's namespace segment and of its
+ * durable state on the node's core pool (single_fs/DESIGN.md, 2.2).
  *
- * Create formats the shared-memory segment for this pool (sized from the
- * pool's SingleFsConfig). Clients attach and work on it directly. The
- * periodic Drain pops the segment's op log and marks it applied, and
- * repairs the segment after a client died holding it. Sync waits for the
- * drain to reach a seq. Nothing here talks to another node.
+ * Create formats the segment, recovers the namespace from the core (the
+ * last checkpoint, the journal after it), and publishes the segment to
+ * clients. The periodic Drain moves op records from the ring into journal
+ * chunks, makes them durable when a Sync asks, checkpoints when due, deletes
+ * the data of freed files, and rebuilds the segment after a client died
+ * holding the writer lock. Nothing here talks to another node.
  */
 #ifndef CLIO_CTE_SINGLE_FS_SINGLE_FS_RUNTIME_H_
 #define CLIO_CTE_SINGLE_FS_SINGLE_FS_RUNTIME_H_
 
+#include <atomic>
 #include <cerrno>
+#include <deque>
 #include <string>
+#include <vector>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/core_client.h>
+#include <clio_cte/single_fs/sfs_format.h>
 #include <clio_cte/single_fs/sfs_ns.h>
 #include <clio_cte/single_fs/single_fs_client.h>
 #include <clio_cte/single_fs/single_fs_tasks.h>
 
 namespace clio::cte::single_fs {
 
-/** single_fs container: formats, drains and repairs the node's segment. */
+/** single_fs container: formats, recovers, drains and repairs the segment. */
 class Runtime : public clio::run::Container {
  public:
   using CreateParams = SingleFsConfig;  // required by CLIO_TASK_CC
@@ -75,11 +82,11 @@ class Runtime : public clio::run::Container {
     }
     switch (task->method_) {
       case Method::kDrain:
-        return cost::Fixed(10, 20.0f);  // periodic: pop the op log
+        return cost::Fixed(10, 20.0f);  // periodic: ring, journal, checkpoint
       case Method::kSync:
-        return cost::Fixed(10, 50.0f);  // waits for the drain
+        return cost::Fixed(10, 50.0f);  // waits for the journal
       case Method::kCreate:
-        return cost::ContainerCreate();  // formats the segment
+        return cost::ContainerCreate();  // formats and recovers the segment
       case Method::kDestroy:
         return cost::ContainerDestroy();
       case Method::kMonitor:
@@ -90,23 +97,20 @@ class Runtime : public clio::run::Container {
   }
 
   // ---- Method handlers ----
-  /** Format the node's segment for this pool and register its locator. */
+  /** Format the node's segment, recover it from the core, publish it. */
   clio::run::TaskResume Create(clio::run::shared_ptr<CreateTask> &task);
   /** Detach the segment (the owner destroys it). */
   clio::run::TaskResume Destroy(clio::run::shared_ptr<DestroyTask> &task);
   /** No-op monitor. */
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);
-  /** Periodic: pop and apply-mark the op log; repair dead clients. */
+  /** Periodic: flush, sync, checkpoint and repair (see the file comment). */
   clio::run::TaskResume Drain(clio::run::shared_ptr<DrainTask> &task);
-  /** Wait until the op log is applied through the task's seq. */
+  /** Wait until the journal is durable through the task's seq. */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
 
   // ---- Container virtuals (autogen/single_fs_lib_exec.cc) ----
   void Init(const clio::run::PoolId &pool_id, const std::string &pool_name,
             clio::run::u32 container_id = 0) override;
-  /** Recovering start: Create formats the segment again (no journal yet). */
-  void Restart(const clio::run::PoolId &pool_id, const std::string &pool_name,
-               clio::run::u32 container_id = 0) override;
   clio::run::TaskResume Run(
       clio::run::u32 method,
       clio::run::shared_ptr<clio::run::Task> task_ptr) override;
@@ -138,26 +142,123 @@ class Runtime : public clio::run::Container {
       clio::run::u32 method) override;
 
  private:
+  /** A journal chunk on the core: its number and the last seq it holds. */
+  struct ChunkRef {
+    clio::run::u64 no_;
+    clio::run::u64 last_seq_;
+  };
+
+  /** What FetchDurable read back from the core. */
+  struct DurableScan {
+    bool ok_ = false;                 ///< every read the scan needed worked
+    bool have_sb_ = false;            ///< a valid superblock was found
+    format::SuperBlock sb_;           ///< the current superblock
+    clio::run::u64 next_chunk_ = 0;   ///< first chunk number not on the core
+    std::deque<ChunkRef> chunks_;     ///< the journal chunks found
+    ns::DurableImage img_;            ///< the image the segment is rebuilt from
+  };
+
   /**
-   * Format (or, failing that, attach to) this pool's segment and publish its
-   * locator in the metadata directory. Uses config_ for the sizes.
+   * Format this pool's segment (not yet published to clients).
    * @param pool the pool the segment serves
-   * @return true when the segment is ready
+   * @return true when the segment is formatted or attached
    */
   bool FormatSegment(const clio::run::PoolId &pool);
   /**
-   * Pop up to one batch of op records and mark the last one applied.
-   * @return records consumed
+   * Publish the segment's locator in the metadata directory, with the core
+   * pool it stores through. Called once the segment is recovered.
+   * @param pool the pool the segment serves
+   * @return true when published
    */
-  clio::run::u32 DrainLog();
-  /** Repair dead clients' holds now, or when the repair period is due. */
-  void RepairIfDue();
-
+  bool PublishLocator(const clio::run::PoolId &pool);
+  /**
+   * Get or create the journal and checkpoint tags on the core.
+   * @param ok receives false when a tag could not be made
+   * @return the coroutine
+   */
+  clio::run::TaskResume EnsureTags(bool *ok);
+  /**
+   * Read the superblock, checkpoint and journal chunks from the core into
+   * scan_ (the image the segment is rebuilt from).
+   * @return the coroutine
+   */
+  clio::run::TaskResume FetchDurable();
+  /**
+   * Startup recovery: fetch the durable state, rebuild the segment from it,
+   * and take over its journal numbering.
+   * @param ok receives false when recovery failed
+   * @return the coroutine
+   */
+  clio::run::TaskResume Recover(bool *ok);
+  /**
+   * Move the op ring's next records into one journal chunk on the core, then
+   * consume them. The data of files freed by those records is deleted.
+   * @return the coroutine
+   */
+  clio::run::TaskResume FlushJournal();
+  /**
+   * Make the journal durable when a Sync asks for it, or when the periodic
+   * sync is due.
+   * @return the coroutine
+   */
+  clio::run::TaskResume SyncJournal();
+  /**
+   * Write a checkpoint when the records since the last one, or the time, say
+   * it is due.
+   * @return the coroutine
+   */
+  clio::run::TaskResume CheckpointIfDue();
+  /**
+   * Write one checkpoint: the parts, then the superblock, then the journal
+   * chunks it covers are deleted.
+   * @return the coroutine
+   */
+  clio::run::TaskResume WriteCheckpoint();
+  /**
+   * Repair the segment: reap dead processes' registrations every period, and
+   * rebuild the tables when a dead writer holds the lock.
+   * @return the coroutine
+   */
+  clio::run::TaskResume RepairIfDue();
+  /**
+   * Delete the data tags of files freed by the given records.
+   * @param ids the freed regular files' inode ids
+   * @return the coroutine
+   */
+  clio::run::TaskResume FreeFileData(std::vector<clio::run::u64> ids);
+  /**
+   * Inode ids of regular files freed by records after a seq.
+   * @param bytes record images (a journal payload or ring copy)
+   * @param after_seq only records with a larger seq count
+   * @param ids receives the freed file ids
+   */
+  static void CollectFreedFiles(const std::string &bytes,
+                                clio::run::u64 after_seq,
+                                std::vector<clio::run::u64> *ids);
   SingleFsConfig config_;
   std::string segment_name_;
-  ns::View ns_view_;             ///< the segment this runtime owns
-  clio::run::u64 last_repair_ns_ = 0;  ///< when RepairDead last ran
-  Client client_;                ///< this pool: its periodic tasks, bound by Init
+  ns::View ns_view_;                      ///< the segment this runtime owns
+  clio::run::PoolId core_pool_ = clio::run::PoolId::GetNull();
+  clio::cte::core::Client core_;          ///< the node's core pool
+  clio::cte::core::TagId journal_tag_ = clio::cte::core::TagId::GetNull();
+  clio::cte::core::TagId ckpt_tag_ = clio::cte::core::TagId::GetNull();
+  clio::run::u64 pool_u64_ = 0;           ///< this pool's id (tag names)
+  Client client_;                         ///< this pool: its periodic tasks
+
+  // ---- journal state (lock-free: only the drain and recovery touch it) ----
+  clio::run::u64 next_chunk_ = 0;         ///< number of the next chunk to write
+  clio::run::u64 flushed_seq_ = 0;        ///< last seq in a chunk on the core
+  std::atomic<clio::run::u64> durable_seq_{0};  ///< journal durable through this seq (read by Sync)
+  std::atomic<bool> sync_requested_{false};     ///< a Sync waits: sync now
+  std::deque<ChunkRef> chunks_;           ///< journal chunks on the core
+  clio::run::u64 ckpt_seq_ = 0;           ///< seq of the current checkpoint
+  clio::run::u32 ckpt_parts_ = 0;         ///< its parts
+  clio::run::u64 super_gen_ = 0;          ///< generation of the superblock
+  clio::run::u64 last_ckpt_ns_ = 0;       ///< when the last checkpoint ran
+  clio::run::u64 last_sync_ns_ = 0;       ///< when the journal was last synced
+  clio::run::u64 last_repair_ns_ = 0;     ///< when RepairIfDue last ran
+  clio::run::u32 flushed_records_ = 0;    ///< records the last drain flushed
+  DurableScan scan_;                      ///< the last FetchDurable result
 };
 
 }  // namespace clio::cte::single_fs

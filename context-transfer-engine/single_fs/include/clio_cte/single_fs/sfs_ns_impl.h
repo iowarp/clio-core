@@ -31,7 +31,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-/** Implementation of sfs_ns.h (included at its end). */
+/**
+ * Implementation of sfs_ns.h (included at its end): the lock, the tables,
+ * the op ring, the redo function ApplyLocked, and the client operations.
+ * Repair, rebuild and checkpoints are in sfs_ns_repair_impl.h.
+ */
 #ifndef CLIO_CTE_SINGLE_FS_SFS_NS_IMPL_H_
 #define CLIO_CTE_SINGLE_FS_SFS_NS_IMPL_H_
 
@@ -90,7 +94,8 @@ namespace detail {
  *  time it reaches the point (set from a forked test child). */
 enum NsCrashPoint : int {
   kNsCpNone = 0,
-  kNsCpCreateLinked,  ///< Create: entries inserted and linked, op unlogged
+  kNsCpBeforePush,  ///< a mutation validated and reserved, its record unwritten
+  kNsCpPushed,      ///< a record written, its change not yet applied
 };
 struct NsCrashCfg {
   int point_ = kNsCpNone;
@@ -241,6 +246,31 @@ inline void NsLock::ReadLock() {
     if (writer_.load(std::memory_order_seq_cst) == 0) return;
     w.fetch_and(~bit, std::memory_order_seq_cst);  // a writer: step aside
     while (writer_.load(std::memory_order_acquire) != 0) {
+      detail::NsBackoff(spin++);
+    }
+  }
+}
+
+inline bool NsLock::TryReadLock(double timeout_ms) {
+  NsThread *t = Me();
+  if (t == nullptr) return false;
+  if (t->nest_++ > 0) return true;
+  const u32 i = static_cast<u32>(t - threads_);
+  const u64 bit = 1ull << (i % 64);
+  std::atomic<u64> &w = readers_[i / 64];
+  const auto t0 = std::chrono::steady_clock::now();
+  for (u32 spin = 0;; ++spin) {
+    w.fetch_or(bit, std::memory_order_seq_cst);
+    if (writer_.load(std::memory_order_seq_cst) == 0) return true;
+    w.fetch_and(~bit, std::memory_order_seq_cst);  // a writer: step aside
+    while (writer_.load(std::memory_order_acquire) != 0) {
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      if (ms >= timeout_ms) {
+        t->nest_--;  // not held
+        return false;
+      }
       detail::NsBackoff(spin++);
     }
   }
@@ -446,6 +476,23 @@ inline void View::FreeInodeLocked(Inode *ino) {
   root_->used_inodes_.fetch_sub(1, std::memory_order_relaxed);
 }
 
+inline void View::FreeRemovedLocked(Inode *ino) {
+  // A removed directory's negative entries can never be consulted again.
+  if (ino->type_ == kSfsTypeDir) {
+    Dentry *t = Dentries();
+    for (u32 s = ino->first_child_; s != kNoSlot;) {
+      Dentry &c = t[s];
+      s = c.next_;
+      if (c.state_ != kDentTomb) {
+        c.state_ = kDentTomb;
+        root_->used_dentries_.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
+    ino->first_child_ = kNoSlot;
+  }
+  FreeInodeLocked(ino);
+}
+
 inline Dentry *View::FindDentLocked(u64 parent, const std::string &name,
                                     u64 *hash) {
   const u64 h = NameHash(parent, name);
@@ -535,6 +582,62 @@ inline void View::ReapNegLocked() {
   }
 }
 
+inline bool View::HasInodeRoomLocked() const {
+  return root_->used_inodes_.load(std::memory_order_relaxed) < root_->n_inodes_;
+}
+
+inline bool View::HasEntryRoomLocked(const Dentry *existing) {
+  if (existing != nullptr) return true;  // reuses its slot
+  const u64 high = u64(root_->n_dentries_) * 7 / 8;
+  if (root_->used_dentries_.load(std::memory_order_relaxed) < high) return true;
+  ReapNegLocked();
+  return root_->used_dentries_.load(std::memory_order_relaxed) < high;
+}
+
+inline u32 View::FreeTargetLocked() {
+  Target *tg = Targets();
+  for (u32 i = 0; i < root_->n_targets_; ++i) {
+    if (tg[i].id_ == 0) return i;
+  }
+  return kNoSlot;
+}
+
+inline Dentry *View::EnsureEntryLocked(u64 parent, const std::string &name,
+                                       u64 child, u32 type, u64 seq) {
+  u64 h = 0;
+  Dentry *d = FindDentLocked(parent, name, &h);
+  if (d == nullptr) {
+    Inode *dir = FindInodeLocked(parent);
+    if (dir == nullptr) return nullptr;
+    d = InsertDentLocked(parent, h, name);
+    if (d == nullptr) return nullptr;
+    LinkDentLocked(dir, d);
+  }
+  d->child_ = child;
+  d->type_ = type;
+  d->state_ = kDentLive;
+  d->seq_ = seq;
+  return d;
+}
+
+inline void View::RemoveEntryLocked(u64 parent, const std::string &name,
+                                    u64 child, u64 seq) {
+  Dentry *d = FindDentLocked(parent, name, nullptr);
+  if (d != nullptr && d->state_ == kDentLive && d->child_ == child) {
+    d->state_ = kDentNeg;
+    d->child_ = 0;
+    d->seq_ = seq;
+  }
+}
+
+inline void View::NoteIdLocked(u64 id) {
+  if ((id >> kInstanceShift) != root_->instance_) return;
+  const u64 next = (id & kCounterMask) + 1;
+  if (next > root_->id_next_.load(std::memory_order_relaxed)) {
+    root_->id_next_.store(next, std::memory_order_relaxed);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Resolution (lock held)
 // ---------------------------------------------------------------------------
@@ -565,6 +668,21 @@ inline int View::ResolveLeafLocked(const std::string &path, Inode **parent,
   return 0;
 }
 
+inline int View::ResolveAnyLocked(const std::string &path, Inode **ino) {
+  const std::vector<std::string> comps = SplitPath(path);
+  if (comps.empty()) {
+    *ino = FindInodeLocked(root_->root_id_);
+    return *ino == nullptr ? EIO : 0;
+  }
+  Inode *parent = nullptr;
+  const int rc = ResolveDirLocked(comps, comps.size() - 1, &parent);
+  if (rc != 0) return rc;
+  Dentry *d = FindDentLocked(parent->id_, comps.back(), nullptr);
+  if (d == nullptr || d->state_ != kDentLive) return ENOENT;
+  *ino = FindInodeLocked(d->child_);
+  return *ino == nullptr ? EIO : 0;
+}
+
 inline void View::FillAttr(const Inode &ino, Attr *out) {
   out->id = ino.id_;
   out->type = ino.type_;
@@ -579,7 +697,7 @@ inline void View::FillAttr(const Inode &ino, Attr *out) {
 }
 
 // ---------------------------------------------------------------------------
-// Op log
+// Op ring (the log the runtime drains)
 // ---------------------------------------------------------------------------
 
 inline bool View::HasLogRoomLocked(size_t plen, size_t p2len) {
@@ -592,10 +710,18 @@ inline bool View::HasLogRoomLocked(size_t plen, size_t p2len) {
   return cap - (tail - head) >= need;
 }
 
-inline u64 View::PushOpLocked(u32 type, const std::string &path,
-                              const std::string &path2, u64 id, u64 size,
-                              u64 t1, u64 t2, u32 mode, u32 uid, u32 gid,
-                              u32 flags) {
+inline OpRec View::NewRecLocked(u32 type, u64 id, u64 now) {
+  OpRec r{};
+  r.type_ = type;
+  r.id_ = id;
+  r.t1_ = now;
+  r.t2_ = now;
+  r.t3_ = now;
+  return r;
+}
+
+inline u64 View::PushOpLocked(OpRec *r, const std::string &path,
+                              const std::string &path2) {
   const u64 cap = root_->log_bytes_;
   const u32 bytes = OpRecBytes(path.size(), path2.size());
   u64 tail = root_->log_tail_.load(std::memory_order_relaxed);
@@ -609,55 +735,51 @@ inline u64 View::PushOpLocked(u32 type, const std::string &path,
     pos = 0;
   }
   const u64 seq = root_->pushed_seq_.load(std::memory_order_relaxed) + 1;
-  OpRec *r = reinterpret_cast<OpRec *>(Log() + pos);
   r->len_ = bytes;
-  r->type_ = type;
   r->seq_ = seq;
-  r->id_ = id;
-  r->size_ = size;
-  r->t1_ = t1;
-  r->t2_ = t2;
-  r->mode_ = mode;
-  r->uid_ = uid;
-  r->gid_ = gid;
-  r->flags_ = flags;
   r->plen_ = static_cast<u16>(path.size());
   r->p2len_ = static_cast<u16>(path2.size());
   r->pad_ = 0;
-  char *p = reinterpret_cast<char *>(r + 1);
+  OpRec *dst = reinterpret_cast<OpRec *>(Log() + pos);
+  std::memcpy(static_cast<void *>(dst), r, sizeof(OpRec));
+  char *p = reinterpret_cast<char *>(dst + 1);
   std::memcpy(p, path.data(), path.size());
   std::memcpy(p + path.size(), path2.data(), path2.size());
-  root_->pushed_seq_.store(seq, std::memory_order_release);
-  // A seq can be visible before its record (a writer that dies between the
-  // two stores): SettleApplied covers that gap.
+  // Tail first: a writer that dies between the two stores leaves a record the
+  // ring holds, which the rebuild replays (no seq is burnt with no record).
   root_->log_tail_.store(tail + bytes, std::memory_order_release);
+  root_->pushed_seq_.store(seq, std::memory_order_release);
   return seq;
 }
 
-inline bool View::PeekOp(OpRec *rec, std::string *path, std::string *path2) {
+inline u32 View::PeekRing(u64 max_bytes, std::string *bytes, u64 *first_seq,
+                          u64 *last_seq, u64 *next_head) {
   const u64 cap = root_->log_bytes_;
-  for (;;) {
-    const u64 head = root_->log_head_.load(std::memory_order_relaxed);
-    const u64 tail = root_->log_tail_.load(std::memory_order_acquire);
-    if (head == tail) return false;
+  u64 head = root_->log_head_.load(std::memory_order_acquire);
+  const u64 tail = root_->log_tail_.load(std::memory_order_acquire);
+  bytes->clear();
+  *first_seq = 0;
+  *last_seq = 0;
+  u32 n = 0;
+  while (head != tail) {
     const OpRec *r = reinterpret_cast<const OpRec *>(Log() + head % cap);
     if (r->type_ == kOpWrap) {
-      root_->log_head_.store(head + r->len_, std::memory_order_release);
+      head += r->len_;
       continue;
     }
-    *rec = *r;
-    const char *p = reinterpret_cast<const char *>(r + 1);
-    path->assign(p, r->plen_);
-    path2->assign(p + r->plen_, r->p2len_);
-    return true;
+    if (n > 0 && bytes->size() + r->len_ > max_bytes) break;
+    bytes->append(reinterpret_cast<const char *>(r), r->len_);
+    if (n == 0) *first_seq = r->seq_;
+    *last_seq = r->seq_;
+    head += r->len_;
+    ++n;
   }
+  *next_head = head;
+  return n;
 }
 
-inline void View::PopOp() {
-  const u64 cap = root_->log_bytes_;
-  const u64 head = root_->log_head_.load(std::memory_order_relaxed);
-  const OpRec *r = reinterpret_cast<const OpRec *>(Log() + head % cap);
-  root_->log_head_.store(head + r->len_, std::memory_order_release);
+inline void View::ConsumeRingTo(u64 next_head) {
+  root_->log_head_.store(next_head, std::memory_order_release);
 }
 
 inline void View::MarkApplied(u64 seq) {
@@ -693,7 +815,231 @@ inline bool View::MintIdLocked(u64 *id) {
 }
 
 // ---------------------------------------------------------------------------
-// Client operations
+// Redo: ApplyLocked (single_fs/DESIGN.md, 2.2). Live ops and replay share it.
+// ---------------------------------------------------------------------------
+
+inline bool View::ApplyLocked(const OpRec &r, const std::string &path,
+                              const std::string &path2) {
+  NoteIdLocked(r.id_);
+  switch (r.type_) {
+    case kOpCreate:
+    case kOpMkdir:
+      return ApplyEntryNewLocked(r, path);
+    case kOpSymlink:
+      return ApplySymlinkLocked(r, path, path2);
+    case kOpUnlink:
+    case kOpRmdir:
+      return ApplyRemoveLocked(r, path);
+    case kOpLink:
+      return ApplyLinkLocked(r, path2);
+    case kOpRename:
+      return ApplyRenameLocked(r, path, path2);
+    case kOpChmod:
+    case kOpChown:
+    case kOpUtimens:
+      return ApplyAttrLocked(r);
+    case kOpTruncate:
+    case kOpSize:
+      return ApplySizeLocked(r);
+    case kOpSetxattr:
+      return ApplyXattrLocked(r, path2);
+    case kOpRemovexattr:
+      return ApplyRemoveXattrLocked(r, path2);
+    default:
+      return false;
+  }
+}
+
+inline void View::TouchDirLocked(u64 dir_id, const OpRec &r) {
+  if (Inode *d = FindInodeLocked(dir_id)) {
+    d->mtime_ = r.t1_;
+    d->ctime_ = r.t1_;
+    d->seq_ = r.seq_;
+  }
+}
+
+inline bool View::ApplyEntryNewLocked(const OpRec &r,
+                                      const std::string &path) {
+  if (FindInodeLocked(r.pid_) == nullptr) return false;
+  if (FindInodeLocked(r.id_) == nullptr) {
+    // A new inode: insert it before its entry, so a full table fails clean.
+    Inode *ino = InsertInodeLocked(r.id_);
+    if (ino == nullptr) return false;
+    ino->type_ = r.etype_;
+    ino->mode_ = r.mode_;
+    ino->uid_ = r.uid_;
+    ino->gid_ = r.gid_;
+    ino->nlink_ = r.etype_ == kSfsTypeDir ? 2 : 1;
+    ino->atime_ = r.t2_;
+    ino->mtime_ = r.t3_;
+    ino->ctime_ = r.t1_;
+  }
+  if (EnsureEntryLocked(r.pid_, LeafOf(path), r.id_, r.etype_, r.seq_) ==
+      nullptr) {
+    return false;
+  }
+  FindInodeLocked(r.id_)->seq_ = r.seq_;
+  TouchDirLocked(r.pid_, r);
+  return true;
+}
+
+inline bool View::ApplySymlinkLocked(const OpRec &r, const std::string &path,
+                                     const std::string &target) {
+  if (FindInodeLocked(r.pid_) == nullptr || target.size() > kMaxTarget) {
+    return false;
+  }
+  if (FindInodeLocked(r.id_) == nullptr) {
+    const u32 slot = FreeTargetLocked();
+    if (slot == kNoSlot) return false;
+    Inode *ino = InsertInodeLocked(r.id_);
+    if (ino == nullptr) return false;
+    Target &tg = Targets()[slot];
+    tg.id_ = r.id_;
+    tg.len_ = static_cast<u16>(target.size());
+    std::memcpy(tg.s_, target.data(), target.size());
+    tg.s_[target.size()] = '\0';
+    ino->type_ = kSfsTypeSymlink;
+    ino->mode_ = r.mode_;
+    ino->uid_ = r.uid_;
+    ino->gid_ = r.gid_;
+    ino->nlink_ = 1;
+    ino->size_ = r.size_;
+    ino->target_ = slot;
+    ino->atime_ = r.t2_;
+    ino->mtime_ = r.t3_;
+    ino->ctime_ = r.t1_;
+  }
+  if (EnsureEntryLocked(r.pid_, LeafOf(path), r.id_, kSfsTypeSymlink, r.seq_) ==
+      nullptr) {
+    return false;
+  }
+  FindInodeLocked(r.id_)->seq_ = r.seq_;
+  TouchDirLocked(r.pid_, r);
+  return true;
+}
+
+inline bool View::ApplyRemoveLocked(const OpRec &r, const std::string &path) {
+  RemoveEntryLocked(r.pid_, LeafOf(path), r.id_, r.seq_);
+  if (Inode *ino = FindInodeLocked(r.id_)) {
+    if (r.flags_ & kOpFlagFreed) {
+      FreeRemovedLocked(ino);
+    } else {
+      ino->nlink_ = r.nlink_;
+      ino->ctime_ = r.t1_;
+      ino->seq_ = r.seq_;
+    }
+  }
+  TouchDirLocked(r.pid_, r);
+  return true;
+}
+
+inline bool View::ApplyLinkLocked(const OpRec &r, const std::string &dst) {
+  Inode *ino = FindInodeLocked(r.id_);
+  if (ino == nullptr) return false;
+  if (EnsureEntryLocked(r.pid_, LeafOf(dst), r.id_, r.etype_, r.seq_) ==
+      nullptr) {
+    return false;
+  }
+  ino->nlink_ = r.nlink_;
+  ino->ctime_ = r.t1_;
+  ino->seq_ = r.seq_;
+  TouchDirLocked(r.pid_, r);
+  return true;
+}
+
+inline bool View::ApplyRenameLocked(const OpRec &r, const std::string &src,
+                                    const std::string &dst) {
+  RemoveEntryLocked(r.pid_, LeafOf(src), r.id_, r.seq_);
+  if (r.id2_ != 0) {
+    if (Inode *dino = FindInodeLocked(r.id2_)) {
+      if (r.flags_ & kOpFlagFreed2) {
+        FreeRemovedLocked(dino);
+      } else {
+        dino->nlink_ = r.nlink2_;
+        dino->ctime_ = r.t1_;
+        dino->seq_ = r.seq_;
+      }
+    }
+  }
+  if (EnsureEntryLocked(r.pid2_, LeafOf(dst), r.id_, r.etype_, r.seq_) ==
+      nullptr) {
+    return false;
+  }
+  if (Inode *moved = FindInodeLocked(r.id_)) {
+    moved->ctime_ = r.t1_;
+    moved->seq_ = r.seq_;
+  }
+  TouchDirLocked(r.pid_, r);
+  TouchDirLocked(r.pid2_, r);
+  return true;
+}
+
+inline bool View::ApplyAttrLocked(const OpRec &r) {
+  Inode *ino = FindInodeLocked(r.id_);
+  if (ino == nullptr) return false;
+  switch (r.type_) {
+    case kOpChmod:
+      ino->mode_ = r.mode_;
+      break;
+    case kOpChown:
+      ino->uid_ = r.uid_;
+      ino->gid_ = r.gid_;
+      break;
+    default:  // kOpUtimens: resulting atime and mtime
+      ino->atime_ = r.t2_;
+      ino->mtime_ = r.t3_;
+      break;
+  }
+  ino->ctime_ = r.t1_;
+  ino->seq_ = r.seq_;
+  return true;
+}
+
+inline bool View::ApplySizeLocked(const OpRec &r) {
+  Inode *ino = FindInodeLocked(r.id_);
+  if (ino == nullptr) return false;
+  ino->size_ = r.size_;
+  ino->ctime_ = r.t1_;
+  ino->mtime_ = r.t3_;
+  ino->seq_ = r.seq_;
+  return true;
+}
+
+inline bool View::ApplyXattrLocked(const OpRec &r, const std::string &path2) {
+  Inode *ino = FindInodeLocked(r.id_);
+  const size_t nul = path2.find('\0');
+  if (ino == nullptr || nul == std::string::npos) return false;
+  const std::string name = path2.substr(0, nul);
+  const std::string value = path2.substr(nul + 1);
+  if (value.size() > kMaxXattrValue) return false;
+  XattrSlot *x = XattrSlotLocked(r.id_, name, false);
+  if (x == nullptr) {
+    x = XattrSlotLocked(r.id_, name, true);
+    if (x == nullptr) return false;
+    ino->nxattr_++;
+  }
+  x->val_len_ = static_cast<u32>(value.size());
+  std::memcpy(x->val_, value.data(), value.size());
+  ino->ctime_ = r.t1_;
+  ino->seq_ = r.seq_;
+  return true;
+}
+
+inline bool View::ApplyRemoveXattrLocked(const OpRec &r,
+                                         const std::string &name) {
+  Inode *ino = FindInodeLocked(r.id_);
+  if (ino == nullptr) return false;
+  if (XattrSlot *x = XattrSlotLocked(r.id_, name, false)) {
+    x->id_ = detail::kFreedId;
+    ino->nxattr_--;
+  }
+  ino->ctime_ = r.t1_;
+  ino->seq_ = r.seq_;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Client operations: validate, reserve, push, apply (all under the lock)
 // ---------------------------------------------------------------------------
 
 inline int View::Lookup(const std::string &path, Attr *out) {
@@ -744,36 +1090,21 @@ inline int View::Create(const std::string &path, u32 mode, u32 uid, u32 gid,
       return 0;
     }
     if (leaf.size() > kMaxName) return ENAMETOOLONG;
+    if (!HasInodeRoomLocked() || !HasEntryRoomLocked(d)) return ENOSPC;
     u64 id = 0;
     if (!MintIdLocked(&id)) return EAGAIN;
-    Inode *ino = InsertInodeLocked(id);
-    if (ino == nullptr) return ENOSPC;
-    if (d == nullptr) {
-      d = InsertDentLocked(parent->id_, h, leaf);
-      if (d == nullptr) {
-        FreeInodeLocked(ino);
-        return ENOSPC;
-      }
-      LinkDentLocked(parent, d);
-    } else {
-      d->len_ = static_cast<u16>(leaf.size());  // this spelling now
-      std::memcpy(d->name_, leaf.data(), leaf.size());
-      d->name_[leaf.size()] = '\0';
-    }
-    ino->type_ = kSfsTypeFile;
-    ino->mode_ = mode & 07777u;
-    ino->uid_ = uid;
-    ino->gid_ = gid;
-    ino->nlink_ = 1;
-    ino->atime_ = ino->mtime_ = ino->ctime_ = now;
-    d->child_ = id;
-    d->type_ = kSfsTypeFile;
-    d->state_ = kDentLive;
-    parent->mtime_ = parent->ctime_ = now;
-    detail::NsCrashHit(detail::kNsCpCreateLinked);
-    d->seq_ = PushOpLocked(kOpCreate, path, std::string(), id, 0, now, 0,
-                           mode & 07777u, uid, gid, 0);
-    FillAttr(*ino, out);
+    OpRec r = NewRecLocked(kOpCreate, id, now);
+    r.pid_ = parent->id_;
+    r.etype_ = kSfsTypeFile;
+    r.mode_ = mode & 07777u;
+    r.uid_ = uid;
+    r.gid_ = gid;
+    r.nlink_ = 1;
+    detail::NsCrashHit(detail::kNsCpBeforePush);
+    PushOpLocked(&r, path, std::string());
+    detail::NsCrashHit(detail::kNsCpPushed);
+    if (!ApplyLocked(r, path, std::string())) return EIO;
+    FillAttr(*FindInodeLocked(id), out);
     *created = true;
     return 0;
   });
@@ -790,35 +1121,19 @@ inline int View::Mkdir(const std::string &path, u32 mode, u32 uid, u32 gid,
     if (rc != 0) return rc;
     if (d != nullptr && d->state_ == kDentLive) return EEXIST;
     if (leaf.size() > kMaxName) return ENAMETOOLONG;
+    if (!HasInodeRoomLocked() || !HasEntryRoomLocked(d)) return ENOSPC;
     u64 id = 0;
     if (!MintIdLocked(&id)) return EAGAIN;
-    Inode *ino = InsertInodeLocked(id);
-    if (ino == nullptr) return ENOSPC;
-    if (d == nullptr) {
-      d = InsertDentLocked(parent->id_, h, leaf);
-      if (d == nullptr) {
-        FreeInodeLocked(ino);
-        return ENOSPC;
-      }
-      LinkDentLocked(parent, d);
-    } else {
-      d->len_ = static_cast<u16>(leaf.size());
-      std::memcpy(d->name_, leaf.data(), leaf.size());
-      d->name_[leaf.size()] = '\0';
-    }
-    ino->type_ = kSfsTypeDir;
-    ino->mode_ = mode & 07777u;
-    ino->uid_ = uid;
-    ino->gid_ = gid;
-    ino->nlink_ = 2;
-    ino->atime_ = ino->mtime_ = ino->ctime_ = now;
-    d->child_ = id;
-    d->type_ = kSfsTypeDir;
-    d->state_ = kDentLive;
-    parent->mtime_ = parent->ctime_ = now;
-    d->seq_ = PushOpLocked(kOpMkdir, path, std::string(), id, 0, now, 0,
-                           mode & 07777u, uid, gid, 0);
-    return 0;
+    OpRec r = NewRecLocked(kOpMkdir, id, now);
+    r.pid_ = parent->id_;
+    r.etype_ = kSfsTypeDir;
+    r.mode_ = mode & 07777u;
+    r.uid_ = uid;
+    r.gid_ = gid;
+    detail::NsCrashHit(detail::kNsCpBeforePush);
+    PushOpLocked(&r, path, std::string());
+    detail::NsCrashHit(detail::kNsCpPushed);
+    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
   });
 }
 
@@ -834,46 +1149,22 @@ inline int View::Symlink(const std::string &target, const std::string &path,
     if (rc != 0) return rc;
     if (d != nullptr && d->state_ == kDentLive) return EEXIST;
     if (leaf.size() > kMaxName) return ENAMETOOLONG;
-    Target *tg = Targets();
-    u32 slot = kNoSlot;
-    for (u32 i = 0; i < root_->n_targets_; ++i) {
-      if (tg[i].id_ == 0) {
-        slot = i;
-        break;
-      }
-    }
-    if (slot == kNoSlot) return ENOSPC;
+    if (!HasInodeRoomLocked() || !HasEntryRoomLocked(d)) return ENOSPC;
+    if (FreeTargetLocked() == kNoSlot) return ENOSPC;
     u64 id = 0;
     if (!MintIdLocked(&id)) return EAGAIN;
-    Inode *ino = InsertInodeLocked(id);
-    if (ino == nullptr) return ENOSPC;
-    if (d == nullptr) {
-      d = InsertDentLocked(parent->id_, h, leaf);
-      if (d == nullptr) {
-        FreeInodeLocked(ino);
-        return ENOSPC;
-      }
-      LinkDentLocked(parent, d);
-    }
-    tg[slot].id_ = id;
-    tg[slot].len_ = static_cast<u16>(target.size());
-    std::memcpy(tg[slot].s_, target.data(), target.size());
-    tg[slot].s_[target.size()] = '\0';
-    ino->type_ = kSfsTypeSymlink;
-    ino->mode_ = 0777;
-    ino->uid_ = uid;
-    ino->gid_ = gid;
-    ino->nlink_ = 1;
-    ino->size_ = target.size();
-    ino->target_ = slot;
-    ino->atime_ = ino->mtime_ = ino->ctime_ = now;
-    d->child_ = id;
-    d->type_ = kSfsTypeSymlink;
-    d->state_ = kDentLive;
-    parent->mtime_ = parent->ctime_ = now;
-    d->seq_ = PushOpLocked(kOpSymlink, path, target, id, 0, now, 0, 0777, uid,
-                           gid, 0);
-    return 0;
+    OpRec r = NewRecLocked(kOpSymlink, id, now);
+    r.pid_ = parent->id_;
+    r.etype_ = kSfsTypeSymlink;
+    r.mode_ = 0777;
+    r.uid_ = uid;
+    r.gid_ = gid;
+    r.nlink_ = 1;
+    r.size_ = target.size();
+    detail::NsCrashHit(detail::kNsCpBeforePush);
+    PushOpLocked(&r, path, target);
+    detail::NsCrashHit(detail::kNsCpPushed);
+    return ApplyLocked(r, path, target) ? 0 : EIO;
   });
 }
 
@@ -905,6 +1196,7 @@ inline int View::Readlink(const std::string &path, std::string *target) {
 
 /**
  * Whether a directory has no live entries (lock held).
+ * @param table the dentry table
  * @param dir the directory's inode
  * @return true when none of its entries is live
  */
@@ -924,32 +1216,25 @@ inline int View::RemoveLocked(const std::string &path, bool dir, u64 now) {
   if (d == nullptr || d->state_ != kDentLive) return ENOENT;
   Inode *ino = FindInodeLocked(d->child_);
   if (ino == nullptr) return EIO;
+  OpRec r = NewRecLocked(dir ? kOpRmdir : kOpUnlink, ino->id_, now);
+  r.pid_ = parent->id_;
+  r.etype_ = ino->type_;
   if (dir) {
     if (ino->type_ != kSfsTypeDir) return ENOTDIR;
     if (!DirEmptyLocked(Dentries(), ino)) return ENOTEMPTY;
-    // Its negative entries can never be consulted again: free them.
-    for (u32 s = ino->first_child_; s != kNoSlot;) {
-      Dentry &c = Dentries()[s];
-      s = c.next_;
-      c.state_ = kDentTomb;
-      root_->used_dentries_.fetch_sub(1, std::memory_order_relaxed);
-    }
-    FreeInodeLocked(ino);
+    r.flags_ |= kOpFlagFreed;
   } else {
     if (ino->type_ == kSfsTypeDir) return EISDIR;
     if (ino->nlink_ > 1) {
-      ino->nlink_--;
-      ino->ctime_ = now;
+      r.nlink_ = ino->nlink_ - 1;
     } else {
-      FreeInodeLocked(ino);
+      r.flags_ |= kOpFlagFreed;
     }
   }
-  d->state_ = kDentNeg;
-  d->child_ = 0;
-  parent->mtime_ = parent->ctime_ = now;
-  d->seq_ = PushOpLocked(dir ? kOpRmdir : kOpUnlink, path, std::string(), 0,
-                         0, now, 0, 0, 0, 0, 0);
-  return 0;
+  detail::NsCrashHit(detail::kNsCpBeforePush);
+  PushOpLocked(&r, path, std::string());
+  detail::NsCrashHit(detail::kNsCpPushed);
+  return ApplyLocked(r, path, std::string()) ? 0 : EIO;
 }
 
 inline int View::Unlink(const std::string &path, u64 now) {
@@ -994,10 +1279,12 @@ inline int View::Rename(const std::string &src, const std::string &dst,
     rc = ResolveLeafLocked(dst, &dp, &dd, &dh, &dleaf);
     if (rc != 0) return rc;
     if (dleaf.size() > kMaxName) return ENAMETOOLONG;
-    if (dd == sd) {
-      // The same entry (no case folding: the same name). Nothing moves.
-      return noreplace ? EEXIST : 0;
-    }
+    if (dd == sd) return noreplace ? EEXIST : 0;  // the same entry
+    OpRec r = NewRecLocked(kOpRename, sino->id_, now);
+    r.pid_ = sp->id_;
+    r.pid2_ = dp->id_;
+    r.etype_ = sino->type_;
+    r.flags_ = noreplace ? static_cast<u32>(kOpFlagNoReplace) : 0u;
     if (dd != nullptr && dd->state_ == kDentLive) {
       if (noreplace) return EEXIST;
       if (dd->child_ == sd->child_) return 0;  // two names of one file
@@ -1009,37 +1296,22 @@ inline int View::Rename(const std::string &src, const std::string &dst,
       if (sino->type_ != kSfsTypeDir && dino->type_ == kSfsTypeDir) {
         return EISDIR;
       }
+      r.id2_ = dino->id_;
+      r.etype2_ = dino->type_;
       if (dino->type_ == kSfsTypeDir) {
         if (!DirEmptyLocked(Dentries(), dino)) return ENOTEMPTY;
-        FreeInodeLocked(dino);
+        r.flags_ |= kOpFlagFreed2;
       } else if (dino->nlink_ > 1) {
-        dino->nlink_--;
+        r.nlink2_ = dino->nlink_ - 1;
       } else {
-        FreeInodeLocked(dino);
+        r.flags_ |= kOpFlagFreed2;
       }
     }
-    if (dd == nullptr) {
-      dd = InsertDentLocked(dp->id_, dh, dleaf);
-      if (dd == nullptr) return ENOSPC;
-      LinkDentLocked(dp, dd);
-    } else {
-      dd->len_ = static_cast<u16>(dleaf.size());
-      std::memcpy(dd->name_, dleaf.data(), dleaf.size());
-      dd->name_[dleaf.size()] = '\0';
-    }
-    dd->child_ = sd->child_;
-    dd->type_ = sd->type_;
-    dd->state_ = kDentLive;
-    sd->state_ = kDentNeg;
-    sd->child_ = 0;
-    sino->ctime_ = now;
-    sp->mtime_ = sp->ctime_ = now;
-    dp->mtime_ = dp->ctime_ = now;
-    const u64 seq = PushOpLocked(kOpRename, src, dst, sino->id_, 0, now, 0, 0,
-                                 0, 0, noreplace ? 1u : 0u);
-    sd->seq_ = seq;
-    dd->seq_ = seq;
-    return 0;
+    if (!HasEntryRoomLocked(dd)) return ENOSPC;
+    detail::NsCrashHit(detail::kNsCpBeforePush);
+    PushOpLocked(&r, src, dst);
+    detail::NsCrashHit(detail::kNsCpPushed);
+    return ApplyLocked(r, src, dst) ? 0 : EIO;
   });
 }
 
@@ -1063,60 +1335,55 @@ inline int View::Link(const std::string &src, const std::string &dst,
     if (rc != 0) return rc;
     if (dd != nullptr && dd->state_ == kDentLive) return EEXIST;
     if (dleaf.size() > kMaxName) return ENAMETOOLONG;
-    if (dd == nullptr) {
-      dd = InsertDentLocked(dp->id_, dh, dleaf);
-      if (dd == nullptr) return ENOSPC;
-      LinkDentLocked(dp, dd);
-    }
-    dd->child_ = sino->id_;
-    dd->type_ = sino->type_;
-    dd->state_ = kDentLive;
-    sino->nlink_++;
-    sino->ctime_ = now;
-    dp->mtime_ = dp->ctime_ = now;
-    dd->seq_ = PushOpLocked(kOpLink, src, dst, sino->id_, 0, now, 0, 0, 0, 0,
-                            0);
-    return 0;
+    if (!HasEntryRoomLocked(dd)) return ENOSPC;
+    OpRec r = NewRecLocked(kOpLink, sino->id_, now);
+    r.pid_ = dp->id_;
+    r.etype_ = sino->type_;
+    r.nlink_ = sino->nlink_ + 1;
+    detail::NsCrashHit(detail::kNsCpBeforePush);
+    PushOpLocked(&r, src, dst);
+    detail::NsCrashHit(detail::kNsCpPushed);
+    return ApplyLocked(r, src, dst) ? 0 : EIO;
   });
 }
 
-/**
- * Apply an attribute change (body_, which sees `ino`) to the inode a path
- * names and log it as one op of type_ with the given fields.
- */
-#define CLIO_SFS_NS_SETATTR(path_, body_, type_, size_, t1_, t2_, mode_, uid_, \
-                            gid_)                                              \
-  Mutate((path_).size(), 0, [&]() -> int {                                     \
-    Inode *ino = nullptr;                                                      \
-    int rc = ResolveAnyLocked(path_, &ino);                                    \
-    if (rc != 0) return rc;                                                    \
-    body_;                                                                     \
-    PushOpLocked(type_, path_, std::string(), ino->id_, size_, t1_, t2_,       \
-                 mode_, uid_, gid_, 0);                                        \
-    return 0;                                                                  \
-  })
-
 inline int View::Chmod(const std::string &path, u32 mode, u64 now) {
-  return CLIO_SFS_NS_SETATTR(path,
-                             (ino->mode_ = mode & 07777u, ino->ctime_ = now),
-                             kOpChmod, 0, 0, 0, mode & 07777u, 0, 0);
+  return Mutate(path.size(), 0, [&]() -> int {
+    Inode *ino = nullptr;
+    const int rc = ResolveAnyLocked(path, &ino);
+    if (rc != 0) return rc;
+    OpRec r = NewRecLocked(kOpChmod, ino->id_, now);
+    r.mode_ = mode & 07777u;
+    PushOpLocked(&r, path, std::string());
+    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+  });
 }
 
 inline int View::Chown(const std::string &path, u32 uid, u32 gid, u64 now) {
-  return CLIO_SFS_NS_SETATTR(
-      path,
-      (ino->uid_ = (uid == kNoChange ? ino->uid_ : uid),
-       ino->gid_ = (gid == kNoChange ? ino->gid_ : gid), ino->ctime_ = now),
-      kOpChown, 0, 0, 0, 0, uid, gid);
+  return Mutate(path.size(), 0, [&]() -> int {
+    Inode *ino = nullptr;
+    const int rc = ResolveAnyLocked(path, &ino);
+    if (rc != 0) return rc;
+    OpRec r = NewRecLocked(kOpChown, ino->id_, now);
+    r.uid_ = (uid == kNoChange ? ino->uid_ : uid);  // resulting values
+    r.gid_ = (gid == kNoChange ? ino->gid_ : gid);
+    PushOpLocked(&r, path, std::string());
+    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+  });
 }
 
 inline int View::Utimens(const std::string &path, u64 atime, u64 mtime,
                          u64 now) {
-  return CLIO_SFS_NS_SETATTR(
-      path,
-      (ino->atime_ = (atime != 0 ? atime : ino->atime_),
-       ino->mtime_ = (mtime != 0 ? mtime : ino->mtime_), ino->ctime_ = now),
-      kOpUtimens, 0, atime, mtime, 0, 0, 0);
+  return Mutate(path.size(), 0, [&]() -> int {
+    Inode *ino = nullptr;
+    const int rc = ResolveAnyLocked(path, &ino);
+    if (rc != 0) return rc;
+    OpRec r = NewRecLocked(kOpUtimens, ino->id_, now);
+    r.t2_ = (atime != 0 ? atime : ino->atime_);  // resulting values
+    r.t3_ = (mtime != 0 ? mtime : ino->mtime_);
+    PushOpLocked(&r, path, std::string());
+    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+  });
 }
 
 inline bool View::WaitApplied(u64 seq, double timeout_ms) {
@@ -1138,8 +1405,8 @@ inline bool View::WaitApplied(u64 seq, double timeout_ms) {
   return ok;
 }
 
-inline int View::Truncate(const std::string &path, u64 size, u64 now,
-                          u64 *id, u64 *old_size, u64 *seq) {
+inline int View::Truncate(const std::string &path, u64 size, u64 now, u64 *id,
+                          u64 *old_size, u64 *seq) {
   return Mutate(path.size(), 0, [&]() -> int {
     Inode *ino = nullptr;
     int rc = ResolveAnyLocked(path, &ino);
@@ -1147,11 +1414,12 @@ inline int View::Truncate(const std::string &path, u64 size, u64 now,
     if (ino->type_ == kSfsTypeDir) return EISDIR;
     if (ino->type_ != kSfsTypeFile) return EINVAL;
     *old_size = ino->size_;
-    ino->size_ = size;
-    ino->mtime_ = ino->ctime_ = now;
     *id = ino->id_;
-    *seq = PushOpLocked(kOpTruncate, path, std::string(), ino->id_, size, now,
-                        0, 0, 0, 0, 0);
+    OpRec r = NewRecLocked(kOpTruncate, ino->id_, now);
+    r.size_ = size;
+    PushOpLocked(&r, path, std::string());
+    if (!ApplyLocked(r, path, std::string())) return EIO;
+    *seq = r.seq_;
     return 0;
   });
 }
@@ -1164,16 +1432,47 @@ inline int View::TruncateId(u64 id, u64 size, u64 now, u64 *old_size,
     if (ino->type_ == kSfsTypeDir) return EISDIR;
     if (ino->type_ != kSfsTypeFile) return EINVAL;
     *old_size = ino->size_;
-    ino->size_ = size;
-    ino->mtime_ = ino->ctime_ = now;
-    // No path: the runtime applies a truncate with an id by inode.
-    *seq = PushOpLocked(kOpTruncate, std::string(), std::string(), id, size,
-                        now, 0, 0, 0, 0, 0);
+    OpRec r = NewRecLocked(kOpTruncate, id, now);
+    r.size_ = size;
+    PushOpLocked(&r, std::string(), std::string());  // by id, no path
+    if (!ApplyLocked(r, std::string(), std::string())) return EIO;
+    *seq = r.seq_;
     return 0;
   });
 }
 
-#undef CLIO_SFS_NS_SETATTR
+inline void View::RaiseSize(u64 id, u64 end, u64 mtime) {
+  (void)Mutate(0, 0, [&]() -> int {
+    Inode *ino = FindInodeLocked(id);
+    if (ino == nullptr) return 0;
+    const u64 size = std::max(ino->size_, end);
+    const u64 m = std::max(ino->mtime_, mtime);
+    const u64 c = std::max(ino->ctime_, mtime);
+    if (size == ino->size_ && m == ino->mtime_ && c == ino->ctime_) return 0;
+    OpRec r = NewRecLocked(kOpSize, id, c);
+    r.size_ = size;
+    r.t3_ = m;
+    PushOpLocked(&r, std::string(), std::string());
+    (void)ApplyLocked(r, std::string(), std::string());
+    return 0;
+  });
+}
+
+inline bool View::StatId(u64 id, Attr *out) {
+  root_->lock_.ReadLock();
+  Inode *ino = FindInodeLocked(id);
+  if (ino != nullptr) FillAttr(*ino, out);
+  root_->lock_.ReadUnlock();
+  return ino != nullptr;
+}
+
+inline bool View::InodeSeq(u64 id, u64 *seq) {
+  root_->lock_.ReadLock();
+  Inode *ino = FindInodeLocked(id);
+  if (ino != nullptr) *seq = ino->seq_;
+  root_->lock_.ReadUnlock();
+  return ino != nullptr;
+}
 
 inline int View::Readdir(const std::string &path, std::vector<DirEnt> *out) {
   root_->lock_.ReadLock();
@@ -1199,37 +1498,134 @@ inline int View::Readdir(const std::string &path, std::vector<DirEnt> *out) {
   return rc;
 }
 
-inline void View::RaiseSize(u64 id, u64 end, u64 mtime) {
-  root_->lock_.WriteLock();
-  if (Inode *ino = FindInodeLocked(id)) {
-    if (end > ino->size_) ino->size_ = end;
-    if (mtime > ino->mtime_) ino->mtime_ = mtime;
-    if (mtime > ino->ctime_) ino->ctime_ = mtime;
+// ---------------------------------------------------------------------------
+// Extended attributes
+// ---------------------------------------------------------------------------
+
+inline XattrSlot *View::XattrSlotLocked(u64 id, const std::string &name,
+                                        bool insert) {
+  const u32 mask = root_->n_xattrs_ - 1;
+  XattrSlot *t = Xattrs();
+  u64 h = detail::Mix(id);
+  for (unsigned char c : name) {
+    h ^= c;
+    h *= 1099511628211ull;
   }
-  root_->lock_.WriteUnlock();
+  u32 i = static_cast<u32>(h) & mask;
+  XattrSlot *free_slot = nullptr;
+  for (u32 probes = 0; probes <= mask; ++probes, i = (i + 1) & mask) {
+    XattrSlot &x = t[i];
+    if (x.id_ == 0) {
+      if (free_slot == nullptr) free_slot = &x;
+      break;
+    }
+    if (x.id_ == detail::kFreedId) {
+      if (free_slot == nullptr) free_slot = &x;
+      continue;
+    }
+    if (x.id_ == id && x.hash_ == h && x.name_len_ == name.size() &&
+        std::memcmp(x.name_, name.data(), name.size()) == 0) {
+      return &x;
+    }
+  }
+  if (!insert || free_slot == nullptr) return nullptr;
+  free_slot->id_ = id;
+  free_slot->hash_ = h;
+  free_slot->name_len_ = static_cast<u16>(name.size());
+  std::memcpy(free_slot->name_, name.data(), name.size());
+  free_slot->name_[name.size()] = '\0';
+  free_slot->val_len_ = 0;
+  return free_slot;
 }
 
-inline bool View::StatId(u64 id, Attr *out) {
+inline bool View::HasXattrRoomLocked(u64 id, const std::string &name) {
+  if (XattrSlotLocked(id, name, false) != nullptr) return true;
+  const XattrSlot *t = Xattrs();
+  for (u32 i = 0; i < root_->n_xattrs_; ++i) {
+    if (t[i].id_ == 0 || t[i].id_ == detail::kFreedId) return true;
+  }
+  return false;
+}
+
+inline void View::FreeXattrsLocked(Inode *ino) {
+  XattrSlot *t = Xattrs();
+  for (u32 i = 0; i < root_->n_xattrs_ && ino->nxattr_ != 0; ++i) {
+    if (t[i].id_ == ino->id_) {
+      t[i].id_ = detail::kFreedId;
+      ino->nxattr_--;
+    }
+  }
+  ino->nxattr_ = 0;
+}
+
+inline int View::Setxattr(const std::string &path, const std::string &name,
+                          const std::string &value, u32 flags, u64 now) {
+  if (name.empty() || name.size() > kMaxName) return ERANGE;
+  if (value.size() > kMaxXattrValue) return E2BIG;
+  std::string rec2 = name;
+  rec2.push_back('\0');
+  rec2.append(value);
+  return Mutate(path.size(), rec2.size(), [&]() -> int {
+    Inode *ino = nullptr;
+    int rc = ResolveAnyLocked(path, &ino);
+    if (rc != 0) return rc;
+    XattrSlot *x = XattrSlotLocked(ino->id_, name, false);
+    if (x != nullptr && (flags & 1u)) return EEXIST;   // XATTR_CREATE
+    if (x == nullptr && (flags & 2u)) return ENODATA;  // XATTR_REPLACE
+    if (x == nullptr && !HasXattrRoomLocked(ino->id_, name)) return ENOSPC;
+    OpRec r = NewRecLocked(kOpSetxattr, ino->id_, now);
+    r.flags_ = flags;
+    PushOpLocked(&r, path, rec2);
+    return ApplyLocked(r, path, rec2) ? 0 : EIO;
+  });
+}
+
+inline int View::Getxattr(const std::string &path, const std::string &name,
+                          std::string *value) {
   root_->lock_.ReadLock();
-  Inode *ino = FindInodeLocked(id);
-  if (ino != nullptr) FillAttr(*ino, out);
+  Inode *ino = nullptr;
+  int rc = ResolveAnyLocked(path, &ino);
+  if (rc == 0) {
+    if (XattrSlot *x = XattrSlotLocked(ino->id_, name, false)) {
+      value->assign(x->val_, x->val_len_);
+    } else {
+      rc = ENODATA;
+    }
+  }
   root_->lock_.ReadUnlock();
-  return ino != nullptr;
+  return rc;
 }
 
-inline int View::ResolveAnyLocked(const std::string &path, Inode **ino) {
-  const std::vector<std::string> comps = SplitPath(path);
-  if (comps.empty()) {
-    *ino = FindInodeLocked(root_->root_id_);
-    return *ino == nullptr ? EIO : 0;
+inline int View::Listxattr(const std::string &path, std::string *names) {
+  root_->lock_.ReadLock();
+  Inode *ino = nullptr;
+  int rc = ResolveAnyLocked(path, &ino);
+  if (rc == 0) {
+    names->clear();
+    const XattrSlot *t = Xattrs();
+    u32 left = ino->nxattr_;
+    for (u32 i = 0; i < root_->n_xattrs_ && left != 0; ++i) {
+      if (t[i].id_ != ino->id_) continue;
+      names->append(t[i].name_, t[i].name_len_);
+      names->push_back('\0');
+      --left;
+    }
   }
-  Inode *parent = nullptr;
-  const int rc = ResolveDirLocked(comps, comps.size() - 1, &parent);
-  if (rc != 0) return rc;
-  Dentry *d = FindDentLocked(parent->id_, comps.back(), nullptr);
-  if (d == nullptr || d->state_ != kDentLive) return ENOENT;
-  *ino = FindInodeLocked(d->child_);
-  return *ino == nullptr ? EIO : 0;
+  root_->lock_.ReadUnlock();
+  return rc;
+}
+
+inline int View::Removexattr(const std::string &path, const std::string &name,
+                             u64 now) {
+  return Mutate(path.size(), name.size(), [&]() -> int {
+    Inode *ino = nullptr;
+    int rc = ResolveAnyLocked(path, &ino);
+    if (rc != 0) return rc;
+    if (XattrSlotLocked(ino->id_, name, false) == nullptr) return ENODATA;
+    OpRec r = NewRecLocked(kOpRemovexattr, ino->id_, now);
+    PushOpLocked(&r, path, name);
+    return ApplyLocked(r, path, name) ? 0 : EIO;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,138 +1683,7 @@ inline void View::AppendUnlock(u64 id) {
 }
 
 // ---------------------------------------------------------------------------
-// Extended attributes
-// ---------------------------------------------------------------------------
-
-inline XattrSlot *View::XattrSlotLocked(u64 id, const std::string &name,
-                                        bool insert) {
-  const u32 mask = root_->n_xattrs_ - 1;
-  XattrSlot *t = Xattrs();
-  u64 h = detail::Mix(id);
-  for (unsigned char c : name) {
-    h ^= c;
-    h *= 1099511628211ull;
-  }
-  u32 i = static_cast<u32>(h) & mask;
-  XattrSlot *free_slot = nullptr;
-  for (u32 probes = 0; probes <= mask; ++probes, i = (i + 1) & mask) {
-    XattrSlot &x = t[i];
-    if (x.id_ == 0) {
-      if (free_slot == nullptr) free_slot = &x;
-      break;
-    }
-    if (x.id_ == detail::kFreedId) {
-      if (free_slot == nullptr) free_slot = &x;
-      continue;
-    }
-    if (x.id_ == id && x.hash_ == h && x.name_len_ == name.size() &&
-        std::memcmp(x.name_, name.data(), name.size()) == 0) {
-      return &x;
-    }
-  }
-  if (!insert || free_slot == nullptr) return nullptr;
-  free_slot->id_ = id;
-  free_slot->hash_ = h;
-  free_slot->name_len_ = static_cast<u16>(name.size());
-  std::memcpy(free_slot->name_, name.data(), name.size());
-  free_slot->name_[name.size()] = '\0';
-  free_slot->val_len_ = 0;
-  return free_slot;
-}
-
-inline void View::FreeXattrsLocked(Inode *ino) {
-  XattrSlot *t = Xattrs();
-  for (u32 i = 0; i < root_->n_xattrs_ && ino->nxattr_ != 0; ++i) {
-    if (t[i].id_ == ino->id_) {
-      t[i].id_ = detail::kFreedId;
-      ino->nxattr_--;
-    }
-  }
-  ino->nxattr_ = 0;
-}
-
-inline int View::Setxattr(const std::string &path, const std::string &name,
-                          const std::string &value, u32 flags, u64 now) {
-  if (name.empty() || name.size() > kMaxName) return ERANGE;
-  if (value.size() > kMaxXattrValue) return E2BIG;
-  std::string rec2 = name;
-  rec2.push_back('\0');
-  rec2.append(value);
-  return Mutate(path.size(), rec2.size(), [&]() -> int {
-    Inode *ino = nullptr;
-    int rc = ResolveAnyLocked(path, &ino);
-    if (rc != 0) return rc;
-    XattrSlot *x = XattrSlotLocked(ino->id_, name, false);
-    if (x != nullptr && (flags & 1u)) return EEXIST;   // XATTR_CREATE
-    if (x == nullptr && (flags & 2u)) return ENODATA;  // XATTR_REPLACE
-    if (x == nullptr) {
-      x = XattrSlotLocked(ino->id_, name, true);
-      if (x == nullptr) return ENOSPC;
-      ino->nxattr_++;
-    }
-    x->val_len_ = static_cast<u32>(value.size());
-    std::memcpy(x->val_, value.data(), value.size());
-    ino->ctime_ = now;
-    PushOpLocked(kOpSetxattr, path, rec2, ino->id_, 0, now, 0, 0, 0, 0,
-                 flags);
-    return 0;
-  });
-}
-
-inline int View::Getxattr(const std::string &path, const std::string &name,
-                          std::string *value) {
-  root_->lock_.ReadLock();
-  Inode *ino = nullptr;
-  int rc = ResolveAnyLocked(path, &ino);
-  if (rc == 0) {
-    if (XattrSlot *x = XattrSlotLocked(ino->id_, name, false)) {
-      value->assign(x->val_, x->val_len_);
-    } else {
-      rc = ENODATA;
-    }
-  }
-  root_->lock_.ReadUnlock();
-  return rc;
-}
-
-inline int View::Listxattr(const std::string &path, std::string *names) {
-  root_->lock_.ReadLock();
-  Inode *ino = nullptr;
-  int rc = ResolveAnyLocked(path, &ino);
-  if (rc == 0) {
-    names->clear();
-    const XattrSlot *t = Xattrs();
-    u32 left = ino->nxattr_;
-    for (u32 i = 0; i < root_->n_xattrs_ && left != 0; ++i) {
-      if (t[i].id_ != ino->id_) continue;
-      names->append(t[i].name_, t[i].name_len_);
-      names->push_back('\0');
-      --left;
-    }
-  }
-  root_->lock_.ReadUnlock();
-  return rc;
-}
-
-inline int View::Removexattr(const std::string &path, const std::string &name,
-                             u64 now) {
-  return Mutate(path.size(), name.size(), [&]() -> int {
-    Inode *ino = nullptr;
-    int rc = ResolveAnyLocked(path, &ino);
-    if (rc != 0) return rc;
-    XattrSlot *x = XattrSlotLocked(ino->id_, name, false);
-    if (x == nullptr) return ENODATA;
-    x->id_ = detail::kFreedId;
-    ino->nxattr_--;
-    ino->ctime_ = now;
-    PushOpLocked(kOpRemovexattr, path, name, ino->id_, 0, now, 0, 0, 0, 0,
-                 0);
-    return 0;
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Crash repair (the runtime; single_fs/DESIGN.md 2.1)
+// Repair helpers that do not rebuild (sfs_ns_repair_impl.h has the rest)
 // ---------------------------------------------------------------------------
 
 inline View::RepairGuard::RepairGuard(View *v) : v_(v) {
@@ -1468,28 +1733,13 @@ inline bool View::FreezeDeadWriter(const std::set<u32> &dead,
       (!dead.count(wpid) && ctp::TimedMutex::IsProcessAlive(wpid, 0))) {
     return false;
   }
-  // A writer died mid-change: its table edits may be half-done and were
-  // never logged. Lock clients out (frozen) until the sweep is done.
+  // A writer died mid-change: its table edits may be half-done. Lock clients
+  // out (frozen) until the tables are rebuilt from the durable image.
   const u64 frozen = (static_cast<u64>(self) << 32) | NsLock::kFrozen;
   u64 expect = w;
   if (!l.writer_.compare_exchange_strong(expect, frozen)) return false;
   *frozen_pid = wpid;
   return true;
-}
-
-inline u32 View::RepairDead() {
-  std::lock_guard<std::mutex> g(repair_mu_);
-  std::set<u32> dead;
-  const u32 freed = ReapDeadThreads(&dead);
-  NsLock &l = root_->lock_;
-  const u32 self = static_cast<u32>(ctp::SystemInfo::GetPid());
-  u32 frozen_pid = 0;
-  if (FreezeDeadWriter(dead, &frozen_pid)) dead.insert(frozen_pid);
-  FreeDeadAppendLocks(dead);
-  if (l.Frozen() && static_cast<u32>(l.writer_.load() >> 32) == self) {
-    SweepAfterWriterDeath();
-  }
-  return freed;
 }
 
 inline u32 View::ReapDeadThreads(std::set<u32> *dead) {
@@ -1548,107 +1798,6 @@ inline void View::FreeDeadAppendLocks(const std::set<u32> &dead) {
       a[i].id_ = detail::kFreedId;
     }
   }
-}
-
-inline void View::SweepDentriesLocked() {
-  Dentry *t = Dentries();
-  for (u32 i = 0; i < root_->n_dentries_; ++i) {
-    Dentry &d = t[i];
-    if (d.state_ != kDentLive && d.state_ != kDentNeg) continue;
-    Inode *dir = FindInodeLocked(d.parent_);
-    const bool orphan =
-        dir == nullptr ||
-        (d.state_ == kDentLive && FindInodeLocked(d.child_) == nullptr);
-    if (!orphan) continue;
-    UnlinkDentLocked(dir, &d);
-    d.state_ = kDentTomb;
-    root_->used_dentries_.fetch_sub(1, std::memory_order_relaxed);
-  }
-}
-
-inline void View::SweepInodesLocked() {
-  // Count the live entries that name each inode: that is its link count.
-  std::unordered_map<u64, u32> refs;
-  const Dentry *t = Dentries();
-  for (u32 i = 0; i < root_->n_dentries_; ++i) {
-    if (t[i].state_ == kDentLive) ++refs[t[i].child_];
-  }
-  Inode *tab = Inodes();
-  for (u32 i = 0; i < root_->n_inodes_; ++i) {
-    Inode &ino = tab[i];
-    if (ino.id_ == 0 || ino.id_ == detail::kFreedId ||
-        ino.id_ == root_->root_id_) {
-      continue;
-    }
-    const auto it = refs.find(ino.id_);
-    if (it == refs.end()) {
-      FreeInodeLocked(&ino);  // minted by the dead writer, never linked
-    } else if (ino.type_ != kSfsTypeDir) {
-      ino.nlink_ = it->second;
-    }
-  }
-}
-
-inline void View::SweepSidecarsLocked() {
-  // Target and xattr slots whose inode is gone (a torn create or symlink).
-  Target *tg = Targets();
-  for (u32 i = 0; i < root_->n_targets_; ++i) {
-    if (tg[i].id_ != 0 && FindInodeLocked(tg[i].id_) == nullptr) tg[i].id_ = 0;
-  }
-  std::unordered_map<u64, u32> xattrs;
-  XattrSlot *xt = Xattrs();
-  for (u32 i = 0; i < root_->n_xattrs_; ++i) {
-    XattrSlot &x = xt[i];
-    if (x.id_ == 0 || x.id_ == detail::kFreedId) continue;
-    if (FindInodeLocked(x.id_) == nullptr) {
-      x.id_ = detail::kFreedId;
-      continue;
-    }
-    ++xattrs[x.id_];
-  }
-  // Each inode's xattr count is the number of its slots (a torn set may
-  // have inserted one without counting it).
-  Inode *tab = Inodes();
-  for (u32 i = 0; i < root_->n_inodes_; ++i) {
-    Inode &ino = tab[i];
-    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
-    const auto it = xattrs.find(ino.id_);
-    ino.nxattr_ = it == xattrs.end() ? 0 : it->second;
-  }
-}
-
-inline void View::SweepAfterWriterDeath() {
-  std::lock_guard<std::mutex> g(frozen_mu_);  // runtime threads stay out
-  // Live readers may still be inside a read section of the torn tables:
-  // wait for them (dead ones are cleared by the stall callback).
-  root_->lock_.WaitReaders([this] {
-    std::set<u32> dead;
-    ReapDeadThreads(&dead);
-  });
-  // Freeing an unreferenced directory orphans the entries under it, and
-  // dropping an entry can orphan an inode: sweep until nothing changes.
-  for (;;) {
-    const u64 before = root_->used_inodes_.load() + root_->used_dentries_.load();
-    SweepDentriesLocked();
-    SweepInodesLocked();
-    if (root_->used_inodes_.load() + root_->used_dentries_.load() == before) {
-      break;
-    }
-  }
-  SweepSidecarsLocked();
-  root_->lock_.writer_.store(0, std::memory_order_release);
-}
-
-inline void View::SettleApplied() {
-  // Only a writer in flight can make a seq visible before its record, so
-  // with the writer word free and an empty log every seq is applied. The
-  // word is tried, never waited for: a frozen or busy lock is retried on
-  // the next drain, so the runtime never blocks on a dead writer.
-  NsLock &l = root_->lock_;
-  u64 expect = 0;
-  if (!l.writer_.compare_exchange_strong(expect, l.NewWriterId())) return;
-  if (LogEmpty()) MarkApplied(PushedSeq());
-  l.writer_.store(0, std::memory_order_release);
 }
 
 }  // namespace clio::cte::single_fs::ns

@@ -38,21 +38,27 @@
  * mapped by every client process on the node. It is the whole namespace of
  * that node: inodes, directory entries, symlink targets, xattrs and the
  * append locks. Clients perform every namespace operation directly against
- * it -- lookup, stat, readdir, create, mkdir, unlink, rmdir, rename, link,
- * symlink, readlink, chmod, chown, utimens, truncate, xattrs -- and append
- * each change to the segment's op log. No operation submits a task; the
- * runtime drains the log (PeekOp / PopOp / MarkApplied).
+ * it and append each change to the segment's op log ring. No operation
+ * submits a task; the runtime drains the ring into a durable journal.
  *
  * Rules that keep it correct:
- *  - Every mutation and its log record happen under the segment's writer
- *    lock, so the log order is the mutation order.
+ *  - Every mutation runs under the segment's writer lock. It validates and
+ *    reserves its slots, then PUSHES its complete redo record, then APPLIES
+ *    it (ApplyLocked). A crash before the push leaves no record and the
+ *    change never happened; after the push the record is the change.
+ *  - ApplyLocked is idempotent and names everything by id and leaf name
+ *    (never by a path lookup), so replaying a record on a table that already
+ *    has its effect changes nothing, and replaying it on one that does not
+ *    reproduces it exactly.
+ *  - The table state is a pure function of (checkpoint, journal, ring): a
+ *    dead writer's half-done change is discarded by rebuilding the tables
+ *    from those (RepairDead, sfs_ns_repair_impl.h).
  *  - The segment is authoritative: a name it does not hold is ENOENT and an
  *    xattr it does not hold is ENODATA. There is no fill from elsewhere.
  *  - Inode ids are minted locally: (instance << 48) | counter, where the
  *    counter lives in the segment root. On one node the instance is 0.
  *  - A removed name stays as a NEGATIVE entry until the runtime has applied
- *    the removal (Root::applied_seq_), so a removal is never reused before
- *    the runtime has seen it.
+ *    the removal (Root::applied_seq_), so its slot is not reused early.
  */
 #ifndef CLIO_CTE_SINGLE_FS_SFS_NS_H_
 #define CLIO_CTE_SINGLE_FS_SFS_NS_H_
@@ -72,6 +78,8 @@
 #include <set>
 
 #include <clio_runtime/types.h>
+#include <clio_ctp/util/logging.h>
+#include <clio_cte/single_fs/sfs_format.h>
 #include <clio_ctp/data_structures/ipc/ring_buffer.h>
 #include <clio_ctp/thread/lock/timed_mutex.h>
 #include <clio_ctp/memory/backend/posix_shm_mmap.h>
@@ -127,22 +135,32 @@ enum : u32 {
   kDentTomb = 3,  ///< freed slot (keeps probe sequences intact)
 };
 
-/** Op log record types. */
+/** Op log record types. Each record is a complete redo record (see OpRec). */
 enum : u32 {
-  kOpCreate = 1,    ///< path, id, mode, uid, gid, t1 = ctime
-  kOpMkdir = 2,     ///< path, id, mode, uid, gid
-  kOpUnlink = 3,    ///< path
-  kOpRmdir = 4,     ///< path
-  kOpRename = 5,    ///< path -> path2, flags
-  kOpLink = 6,      ///< existing path -> new path2
-  kOpSymlink = 7,   ///< new path, path2 = target
-  kOpChmod = 8,     ///< path, mode
-  kOpChown = 9,     ///< path, uid, gid
-  kOpUtimens = 10,  ///< path, t1 = atime, t2 = mtime
-  kOpTruncate = 11, ///< path (or none: by id), id, size
-  kOpSetxattr = 13, ///< path, path2 = name NUL value, flags
-  kOpRemovexattr = 14,  ///< path, path2 = name
+  kOpCreate = 1,        ///< id = new file, pid = parent, path = entry
+  kOpMkdir = 2,         ///< id = new directory, pid = parent, path = entry
+  kOpUnlink = 3,        ///< id = unlinked inode, pid = parent, path = entry
+  kOpRmdir = 4,         ///< id = removed directory, pid = parent
+  kOpRename = 5,        ///< id = moved inode, pid/pid2 = parents, id2 = displaced
+  kOpLink = 6,          ///< id = linked inode, pid = new name's parent
+  kOpSymlink = 7,       ///< id = new link, pid = parent, path2 = target text
+  kOpChmod = 8,         ///< id, mode
+  kOpChown = 9,         ///< id, uid, gid (resulting values)
+  kOpUtimens = 10,      ///< id, t2 = atime, t3 = mtime (resulting values)
+  kOpTruncate = 11,     ///< id, size
+  kOpSize = 12,         ///< id, size, t3 = mtime: a file's size was raised
+  kOpSetxattr = 13,     ///< id, path2 = name NUL value, flags
+  kOpRemovexattr = 14,  ///< id, path2 = name
   kOpWrap = 0xFFFFFFFFu,  ///< filler at the end of the ring
+};
+
+/** OpRec flags. */
+enum : u32 {
+  kOpFlagNoReplace = 1,  ///< rename: RENAME_NOREPLACE
+  kOpFlagFreed = 2,      ///< id's inode was freed by this record
+  kOpFlagFreed2 = 4,     ///< id2's inode was freed by this record
+  kOpFlagXattrCreate = 1,   ///< setxattr: XATTR_CREATE (same bit, own op)
+  kOpFlagXattrReplace = 2,  ///< setxattr: XATTR_REPLACE
 };
 
 /**
@@ -185,6 +203,13 @@ struct NsLock {
   void Init(u64 format_id);
   /** Take the lock shared; nests within one thread. */
   void ReadLock();
+  /**
+   * Take the lock shared, giving up after a while (the runtime uses this
+   * where it must never wait on a writer that may be dead).
+   * @param timeout_ms how long to wait for a writer to finish
+   * @return true when the read lock is held (release it with ReadUnlock)
+   */
+  bool TryReadLock(double timeout_ms);
   /** Release one level of ReadLock. */
   void ReadUnlock();
   /** Take the lock exclusively (not while holding it shared). */
@@ -233,6 +258,7 @@ struct Inode {
   u32 target_;       ///< symlink: target slot
   u32 nxattr_;       ///< xattr slots it holds
   u32 pad2_;
+  u64 seq_;          ///< seq of the last record that changed this inode
 };
 
 /** One directory entry, keyed by (parent id, name). */
@@ -277,21 +303,37 @@ struct AppendSlot {
   u32 pad_;
 };
 
-/** Header of one op log record; path bytes follow. */
+/**
+ * Header of one op log record; path bytes follow (path, then path2).
+ * A record is a COMPLETE redo record: it names the minted ids, the parents,
+ * the resulting attributes and the link counts, so ApplyLocked can redo it
+ * on a table that does not have it yet.
+ *   t1_ = the change time (ctime); t2_ = atime; t3_ = mtime (resulting).
+ *   nlink_/nlink2_ = resulting link counts of id_ / id2_.
+ *   etype_/etype2_ = kSfsType* of id_ / id2_ (the entry's type).
+ */
 struct OpRec {
   u32 len_;   ///< whole record, 8-byte aligned
-  u32 type_;
+  u32 type_;  ///< kOp*
   u64 seq_;
-  u64 id_;
-  u64 size_;
-  u64 t1_;
-  u64 t2_;
+  u64 id_;    ///< subject inode
+  u64 pid_;   ///< parent of the entry (rename source; link destination)
+  u64 pid2_;  ///< rename destination parent
+  u64 id2_;   ///< rename: the inode it displaced (0: none)
+  u64 size_;  ///< resulting size (files; target length for symlinks)
+  u64 t1_;    ///< ctime
+  u64 t2_;    ///< atime
+  u64 t3_;    ///< mtime
   u32 mode_;
   u32 uid_;
   u32 gid_;
-  u32 flags_;
-  u16 plen_;
-  u16 p2len_;
+  u32 flags_;  ///< kOpFlag*
+  u32 nlink_;
+  u32 nlink2_;
+  u32 etype_;
+  u32 etype2_;
+  u16 plen_;   ///< path length
+  u16 p2len_;  ///< path2 length
   u32 pad_;
 };
 
@@ -329,7 +371,7 @@ struct Limits {
 /** Segment root. */
 struct Root {
   static constexpr u64 kMagic = 0x31534E5346534C43ull;  // "CLSFSNS1"
-  static constexpr u32 kVersion = 1;
+  static constexpr u32 kVersion = 2;
   u64 magic_;
   u32 version_;
   std::atomic<u32> ready_;
@@ -367,13 +409,27 @@ struct Root {
 
 /**
  * Published in the runtime's metadata segment and registered in its
- * MetadataDirectory under LocatorKey(pool): how a client finds the segment.
+ * MetadataDirectory under LocatorKey(pool): how a client finds the segment
+ * and the core pool its file data lives in.
  */
 struct Locator {
   static constexpr u64 kMagic = 0x31434F4C53465343ull;  // "CSFSLOC1"
   u64 magic_;
   std::atomic<u32> ready_;
   u32 pid_;
+  u32 core_major_;  ///< the core pool holding file data and the journal
+  u32 core_minor_;
+};
+
+/**
+ * What the runtime read back from the core for a recovery or a dead-writer
+ * repair: the durable image the tables are rebuilt from. valid_ is false
+ * when the image was not fetched (the repair must not run then).
+ */
+struct DurableImage {
+  bool valid_ = false;               ///< fetched; an empty image is valid
+  std::string checkpoint_;           ///< whole encoded checkpoint, or empty
+  std::vector<std::string> chunks_;  ///< journal payloads (OpRecs), in order
 };
 
 /**
@@ -422,6 +478,47 @@ inline std::vector<std::string> SplitPath(const std::string &path) {
     i = j;
   }
   return out;
+}
+
+/**
+ * The last component of a path (the name an entry is spelled with).
+ * @param path a normalized absolute path
+ * @return its last component, or empty for the root
+ */
+inline std::string LeafOf(const std::string &path) {
+  const std::vector<std::string> comps = SplitPath(path);
+  return comps.empty() ? std::string() : comps.back();
+}
+
+/**
+ * Walk the op records packed in a buffer (a journal chunk payload or a
+ * copy of ring bytes). Every record is a whole OpRec image.
+ * @param p the buffer
+ * @param n its length
+ * @param fn called per record with (record, path, path2); return false to
+ *        stop
+ * @return false when the buffer is malformed (a record overruns it)
+ */
+inline bool ForEachOpRecord(
+    const char *p, size_t n,
+    const std::function<bool(const OpRec &, const std::string &,
+                             const std::string &)> &fn) {
+  size_t off = 0;
+  while (off < n) {
+    if (n - off < sizeof(OpRec)) return false;
+    OpRec r;
+    std::memcpy(&r, p + off, sizeof(OpRec));
+    if (r.len_ < sizeof(OpRec) || r.len_ % 8 != 0 || r.len_ > n - off) {
+      return false;
+    }
+    const size_t body = sizeof(OpRec);
+    if (body + r.plen_ + r.p2len_ > r.len_) return false;
+    const std::string path(p + off + body, r.plen_);
+    const std::string path2(p + off + body + r.plen_, r.p2len_);
+    if (!fn(r, path, path2)) return true;
+    off += r.len_;
+  }
+  return true;
 }
 
 /**
@@ -636,14 +733,31 @@ class View {
   }
 
   /**
-   * Repair after client processes died (the runtime, periodically): free
-   * dead threads' registrations and read holds, release dead holders'
-   * append locks, and freeze out a dead writer. A frozen writer's half-done
-   * change is then swept (SweepAfterWriterDeath) before the lock is
-   * released. Clients never repair.
+   * The seq of the last record that changed an inode (the seq an fsync of
+   * that inode must make durable).
+   * @param id the inode id
+   * @param seq receives the seq (0 when the inode has no record)
+   * @return false when the inode is not held
+   */
+  bool InodeSeq(u64 id, u64 *seq);
+
+  /**
+   * Repair after client processes died (the runtime, periodically). Frees
+   * dead threads' registrations and read holds, and releases dead holders'
+   * append locks. When `img` is given and a dead writer holds the lock, it
+   * is frozen out and the tables are rebuilt from `img` plus the ring
+   * (RebuildAfterWriterDeath). With no image nothing is rebuilt: the caller
+   * has not fetched the durable state the rebuild needs.
+   * @param img the durable image, or null
    * @return thread registrations freed
    */
-  u32 RepairDead();
+  u32 RepairDead(const DurableImage *img);
+
+  /**
+   * @return true when the writer word names a dead process (or a frozen
+   * writer): a repair is due. Reads the word only; takes no lock.
+   */
+  bool DeadWriterPending() const;
 
   /** @return true while a dead writer's change is being repaired */
   bool Frozen() const { return root_->lock_.Frozen(); }
@@ -653,17 +767,16 @@ class View {
     return root_->pushed_seq_.load(std::memory_order_acquire);
   }
 
-  /**
-   * Mark the log applied through the last pushed seq when the log is empty
-   * and no writer is in flight. Never waits for the lock: a busy or frozen
-   * lock makes it a no-op, retried on the next drain.
-   */
-  void SettleApplied();
-
   /** @return the seq through which the runtime has applied the log */
   u64 AppliedSeq() const {
     return root_->applied_seq_.load(std::memory_order_acquire);
   }
+
+  /**
+   * Set the applied seq (the runtime, once its records are durable).
+   * @param seq the last record handled
+   */
+  void MarkApplied(u64 seq);
 
   /**
    * List a directory.
@@ -674,8 +787,8 @@ class View {
   int Readdir(const std::string &path, std::vector<DirEnt> *out);
 
   /**
-   * Raise a file's size and mtime after a page write (no log record: the
-   * size travels through the size table).
+   * Raise a file's size and mtime after a page write. The change is logged
+   * (kOpSize), so it is durable with the journal like any other change.
    * @param id the file's id
    * @param end the new end of the file (kept only if larger)
    * @param mtime modification time (ns), kept only if later
@@ -749,29 +862,57 @@ class View {
    */
   void AppendUnlock(u64 id);
 
-  // ---- runtime side ----
+  // ---- runtime side: the op log ring ----
 
   /**
-   * Next op record to apply, without consuming it.
-   * @param rec receives the header
-   * @param path receives the path
-   * @param path2 receives the second path (rename/link/symlink target)
-   * @return false when the log is empty
+   * Copy whole op records from the ring head without consuming them (the
+   * runtime's drain: copy, make the copy durable, then ConsumeRingTo).
+   * @param max_bytes most record bytes to copy (at least one record is
+   *        copied when any is present)
+   * @param bytes receives the record images, back to back
+   * @param first_seq receives the seq of the first record copied
+   * @param last_seq receives the seq of the last record copied
+   * @param next_head receives the ring head after these records
+   * @return records copied
    */
-  bool PeekOp(OpRec *rec, std::string *path, std::string *path2);
+  u32 PeekRing(u64 max_bytes, std::string *bytes, u64 *first_seq,
+               u64 *last_seq, u64 *next_head);
 
   /**
-   * Consume the record PeekOp returned (frees its log space). It is not
-   * applied yet: MarkApplied once its effect has landed.
+   * Consume the ring up to a head PeekRing returned (its records are
+   * durable, so their space may be reused).
+   * @param next_head the head PeekRing returned
    */
-  void PopOp();
+  void ConsumeRingTo(u64 next_head);
 
   /**
-   * Every record through `seq` has been handled: waiters (WaitApplied) may
-   * proceed, and negative entries they covered may be reclaimed.
-   * @param seq the last handled record's seq
+   * Rebuild the tables from a durable image (the runtime, at startup, before
+   * the segment is published). Takes the writer lock itself.
+   * @param img the durable image
+   * @param cursor receives the last seq replayed (the segment's new seq)
+   * @return false when the image's checkpoint is malformed
    */
-  void MarkApplied(u64 seq);
+  bool RecoverFrom(const DurableImage &img, u64 *cursor);
+
+  /**
+   * Redo op records on the tables: each goes through the same ApplyLocked a
+   * live op uses, whether or not its effect is already present.
+   * @param payload whole op records, back to back
+   * @return records that could not be applied
+   */
+  u32 RedoRecords(const std::string &payload);
+
+  /**
+   * Encode the segment's live state as a checkpoint. The copy is taken under
+   * the read lock, so writers pause for its length only.
+   * @param out receives the encoded checkpoint (header, then body)
+   * @param seq receives the checkpoint's seq (every record through it)
+   * @param pause_ms receives how long the read lock was held, in ms
+   * @param timeout_ms how long to wait for a writer before giving up
+   * @return false when no read lock was obtained in time
+   */
+  bool SerializeCheckpoint(std::string *out, u64 *seq, double *pause_ms,
+                           double timeout_ms);
 
  private:
   // All *Locked helpers require lock_ (writer for mutations).
@@ -791,14 +932,25 @@ class View {
     return reinterpret_cast<XattrSlot *>(Ptr(root_->xattrs_off_));
   }
 
+  /** Hash of an entry key (parent, name); never zero. */
   static u64 NameHash(u64 parent, const std::string &name);
 
+  // ---- tables ----
+  /** Find an inode by id (lock held); null when absent. */
   Inode *FindInodeLocked(u64 id);
+  /** Insert an inode slot for id (lock held): the existing one, or null when full. */
   Inode *InsertInodeLocked(u64 id);
+  /** Free an inode and its target and xattr slots (lock held). */
   void FreeInodeLocked(Inode *ino);
+  /** Free a removed inode: a directory's negative entries go with it. */
+  void FreeRemovedLocked(Inode *ino);
+  /** Find the entry (parent, name) in any live or negative state; sets *hash. */
   Dentry *FindDentLocked(u64 parent, const std::string &name, u64 *hash);
+  /** Insert a negative entry slot for (parent, name); null when the table is full. */
   Dentry *InsertDentLocked(u64 parent, u64 hash, const std::string &name);
+  /** Link an entry at the head of its directory's sibling list. */
   void LinkDentLocked(Inode *dir, Dentry *d);
+  /** Unlink an entry from its directory's sibling list. */
   void UnlinkDentLocked(Inode *dir, Dentry *d);
   /** Free negative entries whose removal has been applied. */
   void ReapNegLocked();
@@ -809,59 +961,71 @@ class View {
   void FreeXattrsLocked(Inode *ino);
   /** Find (or insert) an append-lock slot; lock held. */
   AppendSlot *AppendSlotLocked(u64 id, bool insert);
-
+  /** Room checks: an insert in Apply must not fail after its push. */
+  bool HasInodeRoomLocked() const;
+  /** Whether an entry can be set: it reuses a slot, or the table has room (reaps negatives first). */
+  bool HasEntryRoomLocked(const Dentry *existing);
+  /** Whether xattr (id, name) can be set: it exists, or a slot is free. */
+  bool HasXattrRoomLocked(u64 id, const std::string &name);
+  /** @return a free target slot, or kNoSlot */
+  u32 FreeTargetLocked();
   /**
-   * The runtime's exclusive access to the segment while it repairs: its own
-   * write lock or, while frozen (a dead writer being repaired), the repair
-   * mutex. Used for append locks, which stay usable while frozen.
+   * The entry (parent, name) set live under `child`, creating it if absent.
+   * @param parent the directory
+   * @param name the entry's name
+   * @param child the inode it names
+   * @param type the child's kSfsType*
+   * @param seq the record's seq
+   * @return the entry, or null when the table is full
    */
-  class RepairGuard {
-   public:
-    explicit RepairGuard(View *v);
-    ~RepairGuard();
-    RepairGuard(const RepairGuard &) = delete;
-    RepairGuard &operator=(const RepairGuard &) = delete;
-
-   private:
-    View *v_;
-    bool write_ = false;
-    std::unique_lock<std::mutex> frozen_;
-  };
-
-  /** Clear dead threads' read holds and freeze out a dead writer (takes no
-   *  mutex: it runs while a lock wait spins). */
-  void ReapAndFreeze();
+  Dentry *EnsureEntryLocked(u64 parent, const std::string &name, u64 child,
+                            u32 type, u64 seq);
   /**
-   * Freeze the lock out of a dead writer's hands (clients then wait until
-   * the repair finishes).
-   * @param dead pids already known dead
-   * @param frozen_pid receives the frozen writer's pid when this returns true
-   * @return true when frozen now
+   * Mark the entry (parent, name) removed when it still names `child`.
+   * @param parent the directory
+   * @param name the entry's name
+   * @param child the inode the removal is for
+   * @param seq the record's seq
    */
-  bool FreezeDeadWriter(const std::set<u32> &dead, u32 *frozen_pid);
-  /** Free the registrations of dead threads, clearing their read holds.
-   *  @param dead receives their pids
-   *  @return registrations freed */
-  u32 ReapDeadThreads(std::set<u32> *dead);
-  /** Release append locks whose holder pid died. */
-  void FreeDeadAppendLocks(const std::set<u32> &dead);
-  /**
-   * Repair the tables after a dead writer, while the lock is frozen by this
-   * process: wait for live readers, drop entries whose parent or child is
-   * missing, free unreferenced inodes and recount hard links, then unfreeze.
-   */
-  void SweepAfterWriterDeath();
-  /** Drop target and xattr slots whose inode is gone; recount xattrs. */
-  void SweepSidecarsLocked();
-  /** Drop live or negative entries whose parent or (live) child is gone. */
-  void SweepDentriesLocked();
-  /** Free inodes no live entry names and recount each file's nlink. */
-  void SweepInodesLocked();
-  /** Insert the root inode (Format). */
-  void InitRootInodeLocked();
-  /** Record this mapping for the threads' exit cleanup. */
-  void NoteMapped();
+  void RemoveEntryLocked(u64 parent, const std::string &name, u64 child,
+                         u64 seq);
+  /** Keep the id counter past an id that appears in a record. */
+  void NoteIdLocked(u64 id);
 
+  // ---- redo (single_fs/DESIGN.md, 2.2) ----
+  /**
+   * Apply one op record to the tables. Idempotent: applying a record whose
+   * effect is present changes nothing, and applying it to a table that
+   * lacks the effect produces it. Live ops and replay both call this.
+   * @param r the record
+   * @param path its path (the entry name is its leaf)
+   * @param path2 its second path, target or xattr payload
+   * @return false when a table is full or a named inode is missing
+   */
+  bool ApplyLocked(const OpRec &r, const std::string &path,
+                   const std::string &path2);
+  /** Apply a create or mkdir record: the new inode and its entry. */
+  bool ApplyEntryNewLocked(const OpRec &r, const std::string &path);
+  bool ApplySymlinkLocked(const OpRec &r, const std::string &path,
+                          const std::string &target);
+  /** Apply an unlink or rmdir record: the entry goes, the inode is freed or re-counted. */
+  bool ApplyRemoveLocked(const OpRec &r, const std::string &path);
+  /** Apply a link record: the new name and the new link count. */
+  bool ApplyLinkLocked(const OpRec &r, const std::string &dst);
+  bool ApplyRenameLocked(const OpRec &r, const std::string &src,
+                         const std::string &dst);
+  /** Apply a chmod, chown or utimens record (resulting values). */
+  bool ApplyAttrLocked(const OpRec &r);
+  /** Apply a truncate or size record (resulting size and times). */
+  bool ApplySizeLocked(const OpRec &r);
+  /** Apply a setxattr record: path2 is name NUL value. */
+  bool ApplyXattrLocked(const OpRec &r, const std::string &path2);
+  /** Apply a removexattr record: the named slot is freed. */
+  bool ApplyRemoveXattrLocked(const OpRec &r, const std::string &name);
+  /** Set the parent directory's times and seq after a change in it. */
+  void TouchDirLocked(u64 dir_id, const OpRec &r);
+
+  // ---- resolution (lock held) ----
   /**
    * Resolve a directory path to its inode.
    * @param comps the path's components
@@ -895,11 +1059,40 @@ class View {
 
   /** Fill attributes from an inode. */
   void FillAttr(const Inode &ino, Attr *out);
+
+  // ---- op log ----
+  /** Whether the ring has room for a record with these path lengths. */
   bool HasLogRoomLocked(size_t plen, size_t p2len);
-  u64 PushOpLocked(u32 type, const std::string &path,
-                   const std::string &path2, u64 id, u64 size, u64 t1,
-                   u64 t2, u32 mode, u32 uid, u32 gid, u32 flags);
+  /**
+   * Make a fresh record of one type.
+   * @param type kOp*
+   * @param id the subject inode
+   * @param now the change time (ns); also the default atime and mtime
+   * @return the record, seq unset
+   */
+  static OpRec NewRecLocked(u32 type, u64 id, u64 now);
+  /**
+   * Append a record to the ring (under the lock; room checked first).
+   * @param r the record; its seq_ is set here
+   * @param path the record's path
+   * @param path2 the record's second path or payload
+   * @return the record's seq
+   */
+  u64 PushOpLocked(OpRec *r, const std::string &path,
+                   const std::string &path2);
+  /**
+   * Mint a new inode id.
+   * @param id receives it
+   * @return false when the 48-bit counter is exhausted
+   */
   bool MintIdLocked(u64 *id);
+  /**
+   * rmdir(2) / unlink(2) under the lock.
+   * @param path the name to remove
+   * @param dir true for rmdir
+   * @param now wall ns
+   * @return 0 or an errno
+   */
   int RemoveLocked(const std::string &path, bool dir, u64 now);
 
   /**
@@ -911,6 +1104,94 @@ class View {
    * @return the mutation's result, or ENAMETOOLONG
    */
   int Mutate(size_t plen, size_t p2len, const std::function<int()> &fn);
+
+  // ---- repair and rebuild (sfs_ns_repair_impl.h) ----
+
+  /** Clear the tables (not the append locks) and restore the root. */
+  void WipeTablesLocked();
+  /**
+   * Replay a durable image into the (wiped) tables.
+   * @param img the image
+   * @param cursor the last seq applied so far; updated
+   * @return false when the checkpoint is malformed
+   */
+  bool ReplayImageLocked(const DurableImage &img, u64 *cursor);
+  /**
+   * Restore the checkpoint into the wiped tables.
+   * @param blob the encoded checkpoint
+   * @param seq receives its seq
+   * @return false when it is malformed
+   */
+  bool LoadCheckpointLocked(const std::string &blob, u64 *seq);
+  /**
+   * Encode the live tables (the checkpoint body). Lock held (read or write).
+   * @param out receives the body
+   */
+  void EncodeBodyLocked(std::string *out);
+  /**
+   * Redo one record if it is past the cursor.
+   * @param r the record
+   * @param path its path
+   * @param path2 its second path or payload
+   * @param cursor the last seq applied; advanced when the record is applied
+   * @return false when the record could not be applied
+   */
+  bool ReplayRecordLocked(const OpRec &r, const std::string &path,
+                          const std::string &path2, u64 *cursor);
+  /**
+   * Rebuild the tables from the image and the ring, under a writer lock this
+   * process holds (frozen, or taken by RecoverFrom).
+   * @param img the durable image
+   * @param ckpt_ok receives false when the image's checkpoint is malformed
+   * @return the last seq the tables now reflect
+   */
+  u64 RebuildLocked(const DurableImage &img, bool *ckpt_ok);
+  /**
+   * Rebuild after a dead writer, while the lock is frozen by this process:
+   * wait for live readers, rebuild, then unfreeze.
+   * @param img the durable image
+   */
+  void RebuildAfterWriterDeath(const DurableImage &img);
+  /** Insert the root inode (Format and rebuild). */
+  void InitRootInodeLocked();
+  /** Record this mapping for the threads' exit cleanup. */
+  void NoteMapped();
+
+  /**
+   * Freeze the lock out of a dead writer's hands (clients then wait until
+   * the repair finishes).
+   * @param dead pids already known dead
+   * @param frozen_pid receives the frozen writer's pid when this returns true
+   * @return true when frozen now
+   */
+  bool FreezeDeadWriter(const std::set<u32> &dead, u32 *frozen_pid);
+  /** Clear dead threads' read holds and freeze out a dead writer (takes no
+   *  mutex: it runs while a lock wait spins). */
+  void ReapAndFreeze();
+  /** Free the registrations of dead threads, clearing their read holds.
+   *  @param dead receives their pids
+   *  @return registrations freed */
+  u32 ReapDeadThreads(std::set<u32> *dead);
+  /** Release append locks whose holder pid died. */
+  void FreeDeadAppendLocks(const std::set<u32> &dead);
+
+  /**
+   * The runtime's exclusive access to the segment while it repairs: its own
+   * write lock or, while frozen (a dead writer being repaired), the repair
+   * mutex. Used for append locks, which stay usable while frozen.
+   */
+  class RepairGuard {
+   public:
+    explicit RepairGuard(View *v);
+    ~RepairGuard();
+    RepairGuard(const RepairGuard &) = delete;
+    RepairGuard &operator=(const RepairGuard &) = delete;
+
+   private:
+    View *v_;
+    bool write_ = false;
+    std::unique_lock<std::mutex> frozen_;
+  };
 
   ctp::ipc::PosixShmMmap backend_;
   bool mapped_ = false;
@@ -924,5 +1205,6 @@ class View {
 }  // namespace clio::cte::single_fs::ns
 
 #include <clio_cte/single_fs/sfs_ns_impl.h>
+#include <clio_cte/single_fs/sfs_ns_repair_impl.h>
 
 #endif  // CLIO_CTE_SINGLE_FS_SFS_NS_H_
