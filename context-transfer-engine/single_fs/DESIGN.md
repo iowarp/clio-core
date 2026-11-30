@@ -55,6 +55,11 @@ segment is authoritative: a missing name is ENOENT, so there is no fill or
 miss path.
 
 The segment size bounds the namespace (configurable; v1 does not spill).
+Direction after v1: hold the inode and entry tables as paged vectors backed
+by CTE blobs, in the style of `adapter/cpu_vector` (frames cached in memory,
+pages flushed to and fetched from the core), so the namespace can outgrow
+the segment. cpu_vector's frames are private process memory today, so this
+needs a frame pool inside the shared segment.
 
 ### 2.2 Durability
 
@@ -118,9 +123,9 @@ Each primitive is atomic on its instance and journaled like any change.
 | read, write | data path | file tag at the core; unchanged |
 | append | inode's instance | it owns the size: `SizeMax` there orders appends |
 
-A directory's nlink and size are not kept exactly: stat reports nlink 1 for
-directories (as btrfs and many distributed filesystems do), so no counter is
-shared across instances.
+A directory's nlink is not kept exactly: stat reports nlink 1 for
+directories, as btrfs does (tools such as find treat 1 as "unknown"), so no
+counter is shared across instances.
 
 ### 3.3 rmdir
 
@@ -159,9 +164,21 @@ before taking its slots back.
 
 ### 3.6 Caching across nodes
 
-v1: entries and inodes held on other nodes are not cached; every remote
-lookup is a task. A later step adds leased caches with invalidation from the
-holding instance.
+Ported from the `filesystem` module, not redesigned. Each instance is the
+home of the entries and inodes it holds, and pushes every change to the
+nodes caching them before acknowledging it:
+
+- `fs_attr_table.h`: a node's coherent, leased copies of other nodes'
+  inodes, readable by the FUSE mount without a task;
+- `fs_dir_gen.h`: per-directory generations, so a client reuses a
+  directory's attributes and listing while nothing changed;
+- directory-fragment caching with lease renewal (the directory-block caches
+  of `fs_inode_table`), one cache per (directory, instance) fragment;
+- `shm_fs_cache.h` and the coherence stamp for the per-path fast path.
+
+These live in hash_fs: the cache is a node caching another instance, which
+single_fs never sees. With them, a stat whose entry and inode live on two
+other nodes is served locally after the first access.
 
 ## 4. Mounting
 
@@ -177,6 +194,7 @@ callbacks are untouched.
 2. single_fs journal, checkpoint and crash recovery; data path; fsync.
 3. FUSE backend switch; run the one-node clio_fs_suite groups and the clone
    benchmark against single_fs.
-4. hash_fs placement, primitives as remote tasks, create/lookup/readdir.
+4. hash_fs placement, primitives as remote tasks, create/lookup/readdir;
+   port the caches of 3.6.
 5. rmdir seal and rename intent protocols; crash tests.
 6. Replication, failover and the fault/safe suites.
