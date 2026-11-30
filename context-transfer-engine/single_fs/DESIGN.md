@@ -73,6 +73,20 @@ it rebuilds the segment from the last checkpoint plus the journal after it.
 - `fsync(dir)`: the journal up to the directory's last change.
 - Changes not yet journaled may be lost in a crash, as POSIX allows.
 
+### 2.2.1 Repair after a client dies holding the writer lock
+
+The runtime freezes the lock and sweeps the tables: entries whose parent or
+child inode is gone are dropped, inodes no entry names are freed, file link
+counts are recounted from the entries, and orphaned symlink-target and xattr
+slots are cleared, repeated until nothing changes.
+
+This derives link counts from local entries, which is only true on one
+node. Under hash_fs an inode's entries can live on other instances, so
+before milestone 4 the sweep must keep `nlink` as the authority (changed only
+by `InodeLink`) and free nothing on that basis. Open gap for milestone 2: a
+writer that dies after its change is consistent but before its op record is
+written leaves a change the journal never sees.
+
 ### 2.3 Data path
 
 Reads and writes go straight to the core (`AsyncPutBlob`/`AsyncGetBlob` on

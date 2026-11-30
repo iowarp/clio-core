@@ -8,4 +8,5 @@ modules:
   - core
   - compressor
   - stream
+  - single_fs
   - core_shm_cache_writethru

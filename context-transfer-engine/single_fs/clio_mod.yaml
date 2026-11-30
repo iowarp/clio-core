@@ -1,0 +1,15 @@
+# single_fs ChiMod: a complete filesystem namespace for ONE node. The
+# namespace lives in a shared-memory segment that clients read and modify
+# directly (see single_fs/DESIGN.md). The runtime owns the segment: it
+# formats it at Create, drains its op log (kDrain, periodic) and repairs
+# it after client deaths. Nothing here talks to another node.
+module_name: single_fs
+namespace: clio::cte
+version: 1.0.0
+
+kCreate: 0
+kDestroy: 1
+kMonitor: 9
+
+kDrain: 10     # periodic: pop the op log and mark it applied
+kSync: 11      # wait until the log is applied through a seq

@@ -1,0 +1,498 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * Unit tests of the single_fs shared-memory namespace, exercised directly on
+ * a freshly formatted segment (no runtime). Each test formats its own
+ * segment, named with this process's pid, and destroys it when it ends.
+ */
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../../../../context-runtime/test/simple_test.h"
+#include <clio_cte/single_fs/sfs_ns.h>
+
+namespace ns = clio::cte::single_fs::ns;
+using ns::u32;
+using ns::u64;
+
+namespace {
+
+/**
+ * A process-unique segment name (the pid is part of it).
+ * @return the name
+ */
+std::string UniqueName() {
+  static std::atomic<int> counter{0};
+  return "clio_sfsns_ut_" + std::to_string(getpid()) + "_" +
+         std::to_string(counter++);
+}
+
+/** A formatted segment owned by one test; destroyed when it goes out of
+ *  scope. */
+struct Seg {
+  ns::View v;
+  std::string name;
+  bool ok = false;
+  explicit Seg(u32 instance = 0) : name(UniqueName()) {
+    ns::Limits lim;
+    lim.max_inodes_ = 4096;
+    lim.max_dentries_ = 4096;
+    lim.max_targets_ = 256;
+    lim.max_append_files_ = 256;
+    lim.max_xattrs_ = 512;
+    lim.log_bytes_ = 1u << 20;
+    ok = v.Format(name, lim, instance);
+  }
+  ~Seg() { v.Detach(); }
+};
+
+/**
+ * Lookup returning only the errno-style code.
+ * @param v the segment view
+ * @param path the path
+ * @return the Lookup code
+ */
+int Rc(ns::View &v, const std::string &path) {
+  ns::Attr a;
+  return v.Lookup(path, &a);
+}
+
+/**
+ * Create a plain file (exclusive) and return its code.
+ * @param v the segment view
+ * @param path the new file
+ * @return the Create code
+ */
+int MakeFile(ns::View &v, const std::string &path) {
+  ns::Attr a;
+  bool created = false;
+  return v.Create(path, 0644, 1000, 1000, true, 1, &a, &created);
+}
+
+/**
+ * Lookup that must succeed.
+ * @param v the segment view
+ * @param path the path
+ * @return its attributes
+ */
+ns::Attr Get(ns::View &v, const std::string &path) {
+  ns::Attr a;
+  REQUIRE(v.Lookup(path, &a) == 0);
+  return a;
+}
+
+}  // namespace
+
+TEST_CASE("Format and attach", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Ready());
+  REQUIRE(s.v.GetRoot()->magic_ == ns::Root::kMagic);
+  REQUIRE(s.v.GetRoot()->version_ == 1);
+  ns::View client;
+  REQUIRE(client.Attach(s.name));
+  REQUIRE(Rc(client, "/") == 0);
+  client.Detach();
+}
+
+TEST_CASE("Create, lookup and stat", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  ns::Attr a;
+  bool created = false;
+  REQUIRE(s.v.Create("/a", 0640, 7, 8, true, 42, &a, &created) == 0);
+  REQUIRE(created);
+  REQUIRE(a.type == ns::kSfsTypeFile);
+  REQUIRE(a.mode == 0640);
+  REQUIRE(a.uid == 7);
+  REQUIRE(a.gid == 8);
+  REQUIRE(a.nlink == 1);
+  REQUIRE(a.size == 0);
+  REQUIRE(a.mtime == 42);
+  const ns::Attr l = Get(s.v, "/a");
+  REQUIRE(l.id == a.id);
+  ns::Attr byid;
+  REQUIRE(s.v.StatId(a.id, &byid));
+  REQUIRE(byid.id == a.id);
+  REQUIRE(Rc(s.v, "/missing") == ENOENT);
+  const ns::Attr root = Get(s.v, "/");
+  REQUIRE(root.type == ns::kSfsTypeDir);
+}
+
+TEST_CASE("Create and path errors", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/a") == 0);
+  ns::Attr a;
+  bool created = true;
+  // O_EXCL on an existing name is EEXIST; without it, the same file opens.
+  REQUIRE(s.v.Create("/a", 0644, 0, 0, true, 1, &a, &created) == EEXIST);
+  REQUIRE(s.v.Create("/a", 0644, 0, 0, false, 1, &a, &created) == 0);
+  REQUIRE_FALSE(created);
+  REQUIRE(s.v.Mkdir("/a", 0755, 0, 0, 1) == EEXIST);
+  REQUIRE(MakeFile(s.v, "/nodir/x") == ENOENT);
+  REQUIRE(MakeFile(s.v, "/a/x") == ENOTDIR);
+  REQUIRE(s.v.Mkdir("/d", 0755, 0, 0, 1) == 0);
+  // O_EXCL on a directory is EEXIST (open(2)); a plain open is EISDIR.
+  REQUIRE(MakeFile(s.v, "/d") == EEXIST);
+  REQUIRE(s.v.Create("/d", 0644, 0, 0, false, 1, &a, &created) == EISDIR);
+  std::vector<ns::DirEnt> out;
+  REQUIRE(s.v.Readdir("/a", &out) == ENOTDIR);
+  REQUIRE(s.v.Unlink("/d", 1) == EISDIR);
+  REQUIRE(s.v.Rmdir("/a", 1) == ENOTDIR);
+  REQUIRE(Rc(s.v, "/a/x") == ENOTDIR);
+  REQUIRE(MakeFile(s.v, "/" + std::string(300, 'n')) == ENAMETOOLONG);
+}
+
+TEST_CASE("mkdir and rmdir", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Mkdir("/d", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Mkdir("/d/e", 0755, 0, 0, 1) == 0);
+  REQUIRE(Get(s.v, "/d").nlink == 2);
+  REQUIRE(s.v.Rmdir("/d", 2) == ENOTEMPTY);
+  REQUIRE(s.v.Rmdir("/d/e", 3) == 0);
+  REQUIRE(s.v.Rmdir("/d", 4) == 0);
+  REQUIRE(Rc(s.v, "/d") == ENOENT);
+  REQUIRE(s.v.Rmdir("/nope", 5) == ENOENT);
+}
+
+TEST_CASE("unlink and nlink", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/f") == 0);
+  REQUIRE(s.v.Link("/f", "/g", 2) == 0);
+  REQUIRE(Get(s.v, "/f").nlink == 2);
+  REQUIRE(Get(s.v, "/g").id == Get(s.v, "/f").id);
+  REQUIRE(s.v.Unlink("/f", 3) == 0);
+  REQUIRE(Rc(s.v, "/f") == ENOENT);
+  REQUIRE(Get(s.v, "/g").nlink == 1);
+  REQUIRE(s.v.Unlink("/g", 4) == 0);
+  REQUIRE(Rc(s.v, "/g") == ENOENT);
+  REQUIRE(s.v.Unlink("/g", 5) == ENOENT);
+}
+
+TEST_CASE("hard link errors", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Mkdir("/d", 0755, 0, 0, 1) == 0);
+  REQUIRE(MakeFile(s.v, "/f") == 0);
+  REQUIRE(MakeFile(s.v, "/h") == 0);
+  REQUIRE(s.v.Link("/d", "/dl", 2) == EPERM);
+  REQUIRE(s.v.Link("/f", "/h", 2) == EEXIST);
+  REQUIRE(s.v.Link("/nope", "/x", 2) == ENOENT);
+}
+
+TEST_CASE("symlink and readlink", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Symlink("/target/path", "/s", 0, 0, 1) == 0);
+  REQUIRE(Get(s.v, "/s").type == ns::kSfsTypeSymlink);
+  std::string t;
+  REQUIRE(s.v.Readlink("/s", &t) == 0);
+  REQUIRE(t == "/target/path");
+  REQUIRE(MakeFile(s.v, "/f") == 0);
+  REQUIRE(s.v.Readlink("/f", &t) == EINVAL);
+  REQUIRE(s.v.Readlink("/nope", &t) == ENOENT);
+  REQUIRE(s.v.Symlink("/x", "/s", 0, 0, 1) == EEXIST);
+}
+
+TEST_CASE("rename", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  // File over file: the destination takes the source's inode.
+  REQUIRE(MakeFile(s.v, "/x") == 0);
+  REQUIRE(MakeFile(s.v, "/y") == 0);
+  const u64 xid = Get(s.v, "/x").id;
+  REQUIRE(s.v.Rename("/x", "/y", false, 2) == 0);
+  REQUIRE(Rc(s.v, "/x") == ENOENT);
+  REQUIRE(Get(s.v, "/y").id == xid);
+  // Directory over an empty directory.
+  REQUIRE(s.v.Mkdir("/d1", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Mkdir("/d2", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Rename("/d1", "/d2", false, 3) == 0);
+  REQUIRE(Rc(s.v, "/d1") == ENOENT);
+  // Directory over a non-empty directory.
+  REQUIRE(s.v.Mkdir("/d3", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Mkdir("/d3/k", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Mkdir("/d4", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Rename("/d4", "/d3", false, 4) == ENOTEMPTY);
+  // RENAME_NOREPLACE refuses an existing target.
+  REQUIRE(MakeFile(s.v, "/p") == 0);
+  REQUIRE(MakeFile(s.v, "/q") == 0);
+  REQUIRE(s.v.Rename("/p", "/q", true, 5) == EEXIST);
+  // A directory may not move under itself.
+  REQUIRE(s.v.Mkdir("/t", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Mkdir("/t/u", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Rename("/t", "/t/u/v", false, 6) == EINVAL);
+  // A plain move into a subdirectory works.
+  REQUIRE(s.v.Rename("/q", "/t/q2", false, 7) == 0);
+  REQUIRE(Get(s.v, "/t/q2").type == ns::kSfsTypeFile);
+  REQUIRE(s.v.Rename("/nope", "/z", false, 8) == ENOENT);
+}
+
+TEST_CASE("chmod, chown and utimens", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/f") == 0);
+  REQUIRE(s.v.Chmod("/f", 0600, 9) == 0);
+  REQUIRE(Get(s.v, "/f").mode == 0600);
+  REQUIRE(s.v.Chown("/f", 5, ns::kNoChange, 10) == 0);
+  ns::Attr a = Get(s.v, "/f");
+  REQUIRE(a.uid == 5);
+  REQUIRE(a.gid == 1000);
+  REQUIRE(s.v.Utimens("/f", 111, 222, 11) == 0);
+  a = Get(s.v, "/f");
+  REQUIRE(a.atime == 111);
+  REQUIRE(a.mtime == 222);
+  REQUIRE(s.v.Chmod("/nope", 0600, 1) == ENOENT);
+}
+
+TEST_CASE("truncate and size", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/t") == 0);
+  u64 id = 0;
+  u64 old_size = 99;
+  u64 seq = 0;
+  REQUIRE(s.v.Truncate("/t", 100, 1, &id, &old_size, &seq) == 0);
+  REQUIRE(old_size == 0);
+  REQUIRE(seq != 0);
+  ns::Attr a;
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.size == 100);
+  s.v.RaiseSize(id, 500, 7);
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.size == 500);
+  s.v.RaiseSize(id, 200, 8);  // never shrinks
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.size == 500);
+  REQUIRE(s.v.TruncateId(id, 10, 9, &old_size, &seq) == 0);
+  REQUIRE(old_size == 500);
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.size == 10);
+  REQUIRE(s.v.Mkdir("/dd", 0755, 0, 0, 1) == 0);
+  REQUIRE(s.v.Truncate("/dd", 1, 1, &id, &old_size, &seq) == EISDIR);
+  REQUIRE(s.v.Truncate("/nope", 1, 1, &id, &old_size, &seq) == ENOENT);
+  REQUIRE(s.v.TruncateId(0xDEADBEEFull, 1, 1, &old_size, &seq) == ENOENT);
+}
+
+TEST_CASE("readdir contents", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Mkdir("/rd", 0755, 0, 0, 1) == 0);
+  REQUIRE(MakeFile(s.v, "/rd/a") == 0);
+  REQUIRE(MakeFile(s.v, "/rd/b") == 0);
+  REQUIRE(s.v.Mkdir("/rd/c", 0755, 0, 0, 1) == 0);
+  std::vector<ns::DirEnt> out;
+  REQUIRE(s.v.Readdir("/rd", &out) == 0);
+  REQUIRE(out.size() == 3);
+  std::set<std::string> names;
+  for (const auto &e : out) {
+    names.insert(e.name);
+    if (e.name == "c") REQUIRE(e.type == ns::kSfsTypeDir);
+    if (e.name == "a") REQUIRE(e.type == ns::kSfsTypeFile);
+  }
+  REQUIRE(names == (std::set<std::string>{"a", "b", "c"}));
+  REQUIRE(s.v.Unlink("/rd/a", 2) == 0);
+  out.clear();
+  REQUIRE(s.v.Readdir("/rd", &out) == 0);
+  REQUIRE(out.size() == 2);
+}
+
+TEST_CASE("extended attributes", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/xf") == 0);
+  REQUIRE(s.v.Setxattr("/xf", "user.k", "v", 0, 1) == 0);
+  std::string val;
+  REQUIRE(s.v.Getxattr("/xf", "user.k", &val) == 0);
+  REQUIRE(val == "v");
+  REQUIRE(s.v.Setxattr("/xf", "user.k", "w", 1, 2) == EEXIST);  // CREATE
+  REQUIRE(s.v.Setxattr("/xf", "user.none", "w", 2, 2) == ENODATA);  // REPLACE
+  REQUIRE(s.v.Getxattr("/xf", "user.nope", &val) == ENODATA);
+  std::string names;
+  REQUIRE(s.v.Listxattr("/xf", &names) == 0);
+  REQUIRE(names == std::string("user.k\0", 7));
+  REQUIRE(s.v.Removexattr("/xf", "user.k", 3) == 0);
+  REQUIRE(s.v.Getxattr("/xf", "user.k", &val) == ENODATA);
+  REQUIRE(s.v.Removexattr("/xf", "user.k", 4) == ENODATA);
+  REQUIRE(s.v.Setxattr("/xf", "user.big", std::string(3000, 'x'), 0, 5) ==
+          E2BIG);
+  REQUIRE(s.v.Getxattr("/nope", "user.k", &val) == ENOENT);
+}
+
+TEST_CASE("op log order and seq", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/o1") == 0);
+  REQUIRE(s.v.Mkdir("/o2", 0755, 0, 0, 2) == 0);
+  REQUIRE(s.v.Rename("/o1", "/o3", false, 3) == 0);
+  REQUIRE(s.v.Unlink("/o3", 4) == 0);
+  REQUIRE(s.v.Symlink("/o2", "/o4", 0, 0, 5) == 0);
+  std::vector<u32> types;
+  std::vector<std::string> paths;
+  std::vector<u64> seqs;
+  ns::OpRec rec;
+  std::string p;
+  std::string p2;
+  while (s.v.PeekOp(&rec, &p, &p2)) {
+    types.push_back(rec.type_);
+    paths.push_back(p);
+    seqs.push_back(rec.seq_);
+    if (rec.type_ == ns::kOpRename) REQUIRE(p2 == "/o3");
+    s.v.PopOp();
+  }
+  REQUIRE(types == (std::vector<u32>{ns::kOpCreate, ns::kOpMkdir,
+                                     ns::kOpRename, ns::kOpUnlink,
+                                     ns::kOpSymlink}));
+  REQUIRE(paths[0] == "/o1");
+  REQUIRE(paths[1] == "/o2");
+  for (size_t i = 1; i < seqs.size(); ++i) {
+    REQUIRE(seqs[i] == seqs[i - 1] + 1);  // one record per op, in order
+  }
+  REQUIRE(seqs.back() == s.v.PushedSeq());
+  REQUIRE(s.v.LogEmpty());
+  s.v.MarkApplied(s.v.PushedSeq());
+  REQUIRE(s.v.WaitApplied(s.v.PushedSeq(), 1000.0));
+}
+
+TEST_CASE("inode ids carry the instance", "[single_fs][ns]") {
+  Seg s(/*instance=*/7);
+  REQUIRE(s.ok);
+  REQUIRE(Get(s.v, "/").id == ((u64(7) << 48) | 1));
+  REQUIRE(MakeFile(s.v, "/a") == 0);
+  REQUIRE(MakeFile(s.v, "/b") == 0);
+  const u64 a = Get(s.v, "/a").id;
+  const u64 b = Get(s.v, "/b").id;
+  REQUIRE((a >> 48) == 7);
+  REQUIRE((b >> 48) == 7);
+  REQUIRE(b == a + 1);  // the counter advances
+  Seg zero;
+  REQUIRE(zero.ok);
+  REQUIRE(MakeFile(zero.v, "/c") == 0);
+  REQUIRE((Get(zero.v, "/c").id >> 48) == 0);
+}
+
+TEST_CASE("append lock excludes", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/ap") == 0);
+  const u64 id = Get(s.v, "/ap").id;
+  std::atomic<int> inside{0};
+  std::atomic<int> max_inside{0};
+  std::atomic<bool> lock_failed{false};
+  auto worker = [&]() {
+    for (int i = 0; i < 100; ++i) {
+      if (s.v.AppendLock(id) != 0) {
+        lock_failed = true;
+        return;
+      }
+      const int now = ++inside;
+      int m = max_inside.load();
+      while (now > m && !max_inside.compare_exchange_weak(m, now)) {
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+      --inside;
+      s.v.AppendUnlock(id);
+    }
+  };
+  std::thread t1(worker);
+  std::thread t2(worker);
+  t1.join();
+  t2.join();
+  REQUIRE_FALSE(lock_failed.load());
+  REQUIRE(max_inside.load() == 1);
+}
+
+TEST_CASE("dead writer is repaired", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/keep") == 0);
+  // The child takes the write lock and exits without releasing it.
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) {
+    s.v.GetRoot()->lock_.WriteLock();
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(s.v.GetRoot()->lock_.writer_.load() != 0);
+  REQUIRE(s.v.RepairDead() == 0);  // the child registered no thread
+  REQUIRE(s.v.GetRoot()->lock_.writer_.load() == 0);
+  REQUIRE_FALSE(s.v.Frozen());
+  // The namespace stays usable, and what it held is still there.
+  REQUIRE(Rc(s.v, "/keep") == 0);
+  REQUIRE(MakeFile(s.v, "/after") == 0);
+  REQUIRE(Rc(s.v, "/after") == 0);
+}
+
+TEST_CASE("writer killed mid-create leaves a usable namespace",
+          "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/before") == 0);
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) {
+    // Die inside Create, after its entries are linked and before its log
+    // record is written (the writer still holds the lock).
+    ns::detail::NsCrash().point_ = ns::detail::kNsCpCreateLinked;
+    ns::detail::NsCrash().left_ = 1;
+    MakeFile(s.v, "/torn");
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFSIGNALED(status));
+  REQUIRE(s.v.RepairDead() == 0);  // the child registered no thread
+  REQUIRE(s.v.GetRoot()->lock_.writer_.load() == 0);
+  REQUIRE(Rc(s.v, "/before") == 0);
+  REQUIRE(MakeFile(s.v, "/after") == 0);
+  REQUIRE(Rc(s.v, "/after") == 0);
+  REQUIRE(s.v.Mkdir("/after/dir", 0755, 0, 0, 1) == ENOTDIR);
+}
+
+SIMPLE_TEST_MAIN()

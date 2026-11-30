@@ -61,6 +61,15 @@ else()
     message(STATUS "CTE: stream chimod disabled (use -DCLIO_CTE_ENABLE_STREAM=ON)")
 endif()
 
+# single_fs chimod -- one-node filesystem namespace in shared memory
+option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs chimod" ON)
+if(CLIO_CTE_ENABLE_SINGLE_FS)
+    message(STATUS "CTE: building single_fs chimod")
+    add_subdirectory(single_fs)
+else()
+    message(STATUS "CTE: single_fs chimod disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
+endif()
+
 # Add the filesystem ChiMod (a filesystem interface over the CTE; the I/O
 # interceptors delegate to it). Default OFF while scaffolding (#552) so the
 # in-progress chimod can't break the default build; flip ON to develop it.

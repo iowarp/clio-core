@@ -1994,6 +1994,9 @@ endif()
 # Add Adapter Unit Tests
 # ------------------------------------------------------------------------------
 add_subdirectory(adapters)
+
+# single_fs namespace unit tests
+add_subdirectory(single_fs)
 # ------------------------------------------------------------------------------
 # Transaction log (WAL) unit tests — simple_test.h framework (NOT Catch2)
 # ------------------------------------------------------------------------------
