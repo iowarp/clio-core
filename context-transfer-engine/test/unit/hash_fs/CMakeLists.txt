@@ -18,20 +18,6 @@ set_tests_properties(cte_hfs_inode_table PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 
 if(UNIX)
-  add_executable(test_hfs_ns_shm test_hfs_ns_shm.cc)
-  target_include_directories(test_hfs_ns_shm PRIVATE
-      ${CMAKE_SOURCE_DIR}/context-runtime/test
-      ${CMAKE_SOURCE_DIR}/context-transfer-engine/hash_fs/include)
-  target_link_libraries(test_hfs_ns_shm
-      clio_cte_core_client
-      ctp::cxx
-      ${CMAKE_THREAD_LIBS_INIT})
-  add_test(NAME cte_hfs_ns_shm COMMAND test_hfs_ns_shm)
-  set_tests_properties(cte_hfs_ns_shm PROPERTIES
-      TIMEOUT 120
-      LABELS "unit;cte;hash_fs"
-      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
-
   # A live runtime: graceful and killed restarts on the same storage.
   add_executable(test_hfs_persistence test_hfs_persistence.cc)
   target_include_directories(test_hfs_persistence PRIVATE

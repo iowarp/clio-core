@@ -457,22 +457,10 @@ void EvictWritePhase(clio::cte::hash_fs::Client *cfs) {
 
 /** Child: write every file. Synced files are fsynced; one is not. */
 void WritePhase(clio::cte::hash_fs::Client *cfs) {
-  // Native writes take the shared-memory page path: every page slice is a
-  // copy into the CTE shm cache (its put counter moves by at least one per
-  // page), not a Write task.
-  const clio::cte::core::wtc::Stats *st = cfs->Cte()->CacheStats();
-  REQUIRE(st != nullptr);
-  const clio::run::u64 puts0 = st->puts_.load();
   WriteFile(cfs, kSynced, Pattern(kSyncedBytes, 1), true);
-  const clio::run::u64 pages =
-      (kSyncedBytes + clio::cte::hash_fs::kFsPageSize - 1) /
-      clio::cte::hash_fs::kFsPageSize;
-  INFO("shm cache puts: " << st->puts_.load() - puts0 << " for " << pages
-                          << " pages");
-  REQUIRE(st->puts_.load() - puts0 >= pages);
 
-  // A size raised by page writes is visible before close, to stat and to a
-  // second descriptor, with no size task (it is pending in shared memory).
+  // A size raised by writes is visible before close, to stat and to a
+  // second descriptor.
   {
     const std::vector<char> v = Pattern(kSmallBytes, 5);
     int wfd = cfs->OpenFd(kVisible, O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -656,7 +644,6 @@ void RunEvictCycle() {
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
   ctp::SystemInfo::Setenv("CLIO_HASH_FS_CACHE_MB", "0", 1);
   ctp::SystemInfo::Setenv("CLIO_HASH_FS_JOURNAL_COMPACT_KB", "1", 1);
-  ctp::SystemInfo::Setenv("CLIO_CFS_SHM_NAMESPACE", "0", 1);
   ctp::SystemInfo::Setenv("CLIO_TRACE_DIRBLOCK", "1", 1);
   {
     ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
@@ -694,7 +681,7 @@ void RunEvictCycle() {
   }
   for (const char *v : {"CLIO_TEST_SERVER_LOG", "CLIO_HASH_FS_CACHE_MB",
                         "CLIO_HASH_FS_JOURNAL_COMPACT_KB",
-                        "CLIO_CFS_SHM_NAMESPACE", "CLIO_TRACE_DIRBLOCK"}) {
+                        "CLIO_TRACE_DIRBLOCK"}) {
     ctp::SystemInfo::Unsetenv(v);
   }
   fs::remove_all(work);

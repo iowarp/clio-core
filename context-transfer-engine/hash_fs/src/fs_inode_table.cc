@@ -1037,11 +1037,7 @@ void Runtime::WatchMembership() {
   if (e == seen_member_epoch_) return;
   seen_member_epoch_ = e;
   // A node died or came back: homes moved, so copies fetched from a
-  // previous home are no longer current, and every client entry built on
-  // one must be asked again. Withdraw the renewal bound and bump global_.
-  if (dir_gen_ != nullptr) {
-    dir_gen_->renew_ok_ms_.store(0, std::memory_order_release);
-  }
+  // previous home are no longer current: revoke every daemon lease.
   BumpDirGenGlobal();
 }
 
@@ -1192,7 +1188,7 @@ int Runtime::ApplyTablePush(const FsReq &req) {
     }
     InodeTableBlock &b = it->second->blk_;
     // Client copies of this directory (and, for a directory row, of every
-    // path through it) are stale once the push is applied (fs_dir_gen.h).
+    // path through it) are stale once the push is applied.
     // Only a directory row going away changes paths through it (global);
     // every other change invalidates just its own name (row generation).
     bool dir_row = x.kind_ == TableDeltaKind::kDrop;
@@ -2983,36 +2979,11 @@ bool DecodeRenewItems(const std::string &s, std::vector<RenewItem> *items) {
 
 }  // namespace
 
-void Runtime::LowerRenewOk(const std::vector<RenewItem> &items) {
-  for (const RenewItem &it : items) {
-    clio::run::u64 lease = 0;
-    if (it.kind == 1) {
-      std::lock_guard<std::mutex> g(icache_mu_);
-      auto ci = icache_.find(it.id);
-      if (ci != icache_.end()) lease = ci->second.lease_until_ms_;
-    } else {
-      std::lock_guard<std::mutex> g(ns_mu_);
-      auto bi = blocks_.find(TableBlockKey{it.id, it.index});
-      if (bi != blocks_.end()) lease = bi->second->lease_until_ms_;
-    }
-    renew_ok_ = std::min(renew_ok_, lease);
-  }
-}
-
 void Runtime::ApplyRenewReply(clio::run::u32 home,
                               const std::vector<RenewItem> &items,
                               const FsResp &resp, clio::run::u64 sent_ms) {
-  if (resp.rc_ != 0 || resp.str_.size() != items.size()) {
-    LowerRenewOk(items);
-    return;
-  }
-  {
-    std::vector<RenewItem> refused;
-    for (size_t i = 0; i < items.size(); ++i) {
-      if (resp.str_[i] == 0) refused.push_back(items[i]);
-    }
-    LowerRenewOk(refused);
-  }
+  (void)home;
+  if (resp.rc_ != 0 || resp.str_.size() != items.size()) return;
   const clio::run::u64 until = sent_ms + kCacheLeaseMs;
   {
     std::lock_guard<std::mutex> g(icache_mu_);
@@ -3027,7 +2998,6 @@ void Runtime::ApplyRenewReply(clio::run::u32 home,
       }
       if (until > it->second.lease_until_ms_) {
         it->second.lease_until_ms_ = until;
-        PublishInodeCopyLocked(items[i].id, it->second);
       }
     }
   }
@@ -3107,8 +3077,7 @@ void Runtime::ServeRenew(const FsReq &req, FsResp &resp) {
 
 void Runtime::CollectInodeRenewals(
     clio::run::u64 now,
-    std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
-    clio::run::u64 *floor) {
+    std::map<clio::run::u32, std::vector<RenewItem>> *by_home) {
   const clio::run::u64 soon = now + kRenewAheadMs;
   std::lock_guard<std::mutex> g(icache_mu_);
   // A copy whose lease ran out without a renewal (its home was down,
@@ -3122,7 +3091,6 @@ void Runtime::CollectInodeRenewals(
     if (it->second.home_ != container_id_ &&
         it->second.lease_until_ms_ <= now &&
         iloading_.count(it->first) == 0) {
-      ClearInodeCopyLocked(it->first);
       BumpDirGen(it->first);
       it = icache_.erase(it);
     } else {
@@ -3132,12 +3100,8 @@ void Runtime::CollectInodeRenewals(
   for (auto &kv : icache_) {
     InodeCacheEnt &e = kv.second;
     if (e.home_ == container_id_ || e.lease_until_ms_ <= now) continue;
-    if (e.home_ != InodeOwner(kv.first)) {
-      // Its home moved (failover or handback): not renewable, and the
-      // round's bound may not exceed its own lease.
-      *floor = std::min(*floor, e.lease_until_ms_);
-      continue;
-    }
+    // Its home moved (failover or handback): not renewable.
+    if (e.home_ != InodeOwner(kv.first)) continue;
     if (e.lease_until_ms_ > soon) continue;
     // Unused for a lease period: let it expire (dropped above next round).
     if (!e.used_since_renew_) continue;
@@ -3153,8 +3117,7 @@ void Runtime::CollectInodeRenewals(
 
 void Runtime::CollectBlockRenewals(
     clio::run::u64 now,
-    std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
-    clio::run::u64 *floor) {
+    std::map<clio::run::u32, std::vector<RenewItem>> *by_home) {
   const clio::run::u64 soon = now + kRenewAheadMs;
   std::lock_guard<std::mutex> g(ns_mu_);
   bool dropped = false;  // an expired block copy (see the inodes above)
@@ -3172,10 +3135,7 @@ void Runtime::CollectBlockRenewals(
   for (const auto &kv : blocks_) {
     TableBlockSlot &s = *kv.second;
     if (s.home_ || s.lease_until_ms_ <= now) continue;
-    if (s.home_id_ != BlockHome(kv.first.dir_, kv.first.index_)) {
-      *floor = std::min(*floor, s.lease_until_ms_);
-      continue;
-    }
+    if (s.home_id_ != BlockHome(kv.first.dir_, kv.first.index_)) continue;
     if (s.committing_ || s.lease_until_ms_ > soon || s.reg_ == 0) continue;
     // Unused for a lease period: let it expire (dropped above next round).
     if (!s.used_since_renew_) continue;
@@ -3194,17 +3154,9 @@ clio::run::TaskResume Runtime::RenewCopies() {
   CLIO_TASK_BODY_BEGIN
   if (NumContainers() <= 1) CLIO_CO_RETURN;
   std::map<clio::run::u32, std::vector<RenewItem>> by_home;
-  const clio::run::u64 epoch0 = CLIO_IPC->GetMembershipEpoch();
-  // The round's start is read BEFORE the copies are classified: a copy not
-  // due then has a lease past start + kRenewAheadMs, which the bound uses.
   renew_tick_ms_ = SteadyMs();
-  clio::run::u64 renew_ok_floor = ~0ull;  // copies whose home moved
-  CollectInodeRenewals(renew_tick_ms_, &by_home, &renew_ok_floor);
-  CollectBlockRenewals(renew_tick_ms_, &by_home, &renew_ok_floor);
-  // Every copy stays valid until renew_ok: those not due were already
-  // valid past tick + kRenewAheadMs; those due were renewed past it, or
-  // lower it to their own lease (refused, behind, or their home down).
-  renew_ok_ = std::min(renew_tick_ms_ + kRenewAheadMs, renew_ok_floor);
+  CollectInodeRenewals(renew_tick_ms_, &by_home);
+  CollectBlockRenewals(renew_tick_ms_, &by_home);
   // One renewal per home, all sent at once and taken as they answer: in
   // turn, one home that had just died (not yet declared dead) held every
   // later home's renewal behind its ~10 s timeout, and their copies expired
@@ -3223,8 +3175,7 @@ clio::run::TaskResume Runtime::RenewCopies() {
       const clio::run::u32 home = hv.first;
       if (home == container_id_ ||
           !clio::cte::core::ContainerNodeAlive(pool_id_, home)) {
-        LowerRenewOk(hv.second);  // a dead home renews nothing
-        continue;
+        continue;  // a dead home renews nothing
       }
       FsReq r;
       r.a_ = container_id_;
@@ -3246,14 +3197,8 @@ clio::run::TaskResume Runtime::RenewCopies() {
     }
     for (Pending &pd : pend) {
       if (pd.done) continue;
-      LowerRenewOk(*pd.items);
       ParkPush(std::move(pd.f));
     }
-  }
-  // A membership change during the round may have moved homes after the
-  // copies were classified: publish nothing then (the watch below resets).
-  if (dir_gen_ != nullptr && CLIO_IPC->GetMembershipEpoch() == epoch0) {
-    dir_gen_->renew_ok_ms_.store(renew_ok_, std::memory_order_release);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

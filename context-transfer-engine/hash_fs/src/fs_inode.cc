@@ -108,13 +108,11 @@ clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CreateInodeRecord(
-    Inode ino, const std::string &mirror_path, int &rc) {
+clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   auto fi = std::make_shared<InodeState>();
   static_cast<Inode &>(*fi) = ino;
-  fi->mirror_path_ = ino.type_ == kFsTypeDir ? std::string() : mirror_path;
   if (fi->mode_ != 0xFFFFFFFFu) fi->mode_ &= 07777u;
   fi->nlink_ = 1;
   const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
@@ -165,7 +163,7 @@ clio::run::TaskResume Runtime::DiscardInodeRecord(
 }
 
 bool Runtime::CombinedCreateOk(clio::run::u64 packed) {
-  return InodeOwner(packed) != container_id_ && !shm_fs_cache_.IsEnabled();
+  return InodeOwner(packed) != container_id_;
 }
 
 clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
@@ -188,11 +186,8 @@ clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
   ino.mode_ = req.mode_;
   // Stored here and mirrored on the successor before anything is answered;
   // this container owns the id, so the inode is resident afterwards.
-  CLIO_CO_AWAIT(CreateInodeRecord(ino, req.dir_, rc));
+  CLIO_CO_AWAIT(CreateInodeRecord(ino, rc));
   if (rc != 0) CLIO_CO_RETURN;
-  // The path is already the inode's mirror_path_ (CreateInodeRecord); it is
-  // not passed to the open, which would publish it in the shared-memory
-  // mirror before the creator has published the name.
   FsReq o;
   o.id_ = req.id_;
   rc = InodeOpenLocal(o, resp);
@@ -391,13 +386,8 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
     std::vector<clio::run::u32> *gone) {
   CLIO_TASK_BODY_BEGIN
   src = 0;
-  // The change is in memory here: client copies on this node go stale now,
-  // before the store and pushes that precede the ack (fs_dir_gen.h). A copy
-  // this node held while the inode was homed elsewhere is not current.
-  {
-    std::lock_guard<std::mutex> g(icache_mu_);
-    ClearInodeCopyLocked(packed);
-  }
+  // The change is in memory here: the daemons' leases on it are revoked
+  // now, before the store and pushes that precede the ack.
   BumpDirGen(packed);
   const clio::run::u64 t_store = SteadyMs();
   // The mirror (best effort, for a stand-in) is sent with the store, not
@@ -680,7 +670,6 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     ent.home_ = home;
     ent.lease_until_ms_ = asked_ms + kCacheLeaseMs;
     icache_[packed] = ent;
-    PublishInodeCopyLocked(packed, ent);
   }
   if (lit != iloading_.end()) iloading_.erase(lit);
   CLIO_CO_RETURN;
@@ -717,7 +706,6 @@ void Runtime::EndCreatorCopy(clio::run::u64 packed, const FsResp *opened,
       ent.home_ = InodeOwner(packed);
       ent.lease_until_ms_ = asked_ms + kCacheLeaseMs;
       icache_[packed] = ent;
-      PublishInodeCopyLocked(packed, ent);
     }
   }
   if (lit != iloading_.end()) iloading_.erase(lit);
@@ -731,26 +719,6 @@ bool Runtime::SameAttr(const FsAttr &a, const FsAttr &b) {
          a.parent_key_ == b.parent_key_;
 }
 
-void Runtime::PublishInodeCopyLocked(clio::run::u64 packed,
-                                     const InodeCacheEnt &ent) {
-  if (attr_tab_ == nullptr || dir_gen_ == nullptr || packed == 0) return;
-  AttrSnap a;
-  a.ino = packed;  // InoFromPacked: the packed id, never 0 here
-  a.seq = ent.seq_;
-  a.lease_ms = ent.lease_until_ms_;
-  a.g_global = dir_gen_->global_.load(std::memory_order_acquire);
-  a.size = ent.attr_.size_;
-  a.atime = ent.attr_.atime_;
-  a.mtime = ent.attr_.mtime_;
-  a.ctime = ent.attr_.ctime_;
-  a.mode = ent.attr_.mode_;
-  a.type = ent.attr_.type_;
-  a.nlink = ent.attr_.nlink_;
-  a.uid = ent.attr_.uid_;
-  a.gid = ent.attr_.gid_;
-  attr_tab_->Write(a);
-}
-
 void Runtime::RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr) {
   // This node's own change, answered by the home. A registered copy took
   // the change as a push before the home answered: when it holds exactly
@@ -761,11 +729,10 @@ void Runtime::RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr) {
   auto cit = icache_.find(packed);
   if (cit != icache_.end() && SameAttr(cit->second.attr_, attr) &&
       iloading_.count(packed) == 0) {
-    BumpDirGen(packed);  // clients re-read it (the table holds it already)
+    BumpDirGen(packed);  // the daemons re-read it
     return;
   }
   if (cit != icache_.end()) icache_.erase(cit);
-  ClearInodeCopyLocked(packed);
   BumpDirGen(packed);
   auto lit = iloading_.find(packed);
   if (lit != iloading_.end()) {
@@ -782,7 +749,7 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   }
   std::lock_guard<std::mutex> g(icache_mu_);
   // Bumped on every exit: the push is applied (or superseded) once this
-  // returns, and the home acks the change after that (fs_dir_gen.h).
+  // returns, and the home acks the change after that.
   struct Bump {
     Runtime *rt;
     clio::run::u64 id;
@@ -826,7 +793,6 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   ent.home_ = it->second.home_;
   ent.lease_until_ms_ = it->second.lease_until_ms_;  // a push is no renewal
   it->second = ent;
-  PublishInodeCopyLocked(req.id_, ent);  // before the Bump (fs_attr_table.h)
   return 0;
 }
 
@@ -1042,7 +1008,7 @@ clio::run::TaskResume Runtime::MaterializeRoot(int &rc) {
   root.type_ = kFsTypeDir;
   root.volume_flags_ = case_insensitive_ ? kVolumeCaseInsensitive : 0u;
   root.fold_version_ = case_insensitive_ ? kFsFoldTableVersion : 0u;
-  CLIO_CO_AWAIT(CreateInodeRecord(root, std::string(), rc));
+  CLIO_CO_AWAIT(CreateInodeRecord(root, rc));
   if (rc == 0) {
     HLOG(kInfo, "filesystem: new volume, names compared case-{}",
          case_insensitive_ ? "insensitively" : "sensitively");

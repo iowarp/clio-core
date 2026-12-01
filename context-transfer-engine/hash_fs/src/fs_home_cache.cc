@@ -84,7 +84,7 @@ clio::run::u64 Runtime::BlockBytes(const TableBlockSlot &s) {
 
 clio::run::u64 Runtime::InodeBytes(const InodeState &fi) {
   return sizeof(InodeState) + 96 + fi.symlink_.size() +
-         fi.parent_key_.size() + fi.mirror_path_.size() +
+         fi.parent_key_.size() +
          static_cast<clio::run::u64>(fi.holders_.size()) * 96;
 }
 
@@ -268,12 +268,11 @@ size_t Runtime::EvictInodes(const std::vector<clio::run::u64> &ids,
     }
     const InodeState &fi = *it->second;
     const bool ordinary = !fi.holders_unknown_;
-    if ((multi && ordinary) || !fi.mirror_path_.empty()) {
+    if (multi && ordinary) {
       EvictMark &m = evicted_inodes_[id];
       m.version_ = fi.push_seq_;
       m.epoch_ = epoch;
-      m.ordinary_ = multi && ordinary;
-      m.mirror_path_ = fi.mirror_path_;
+      m.ordinary_ = true;
     }
     inodes_.erase(it);
     ++n;
@@ -371,9 +370,6 @@ void Runtime::ApplyInodeMarkLocked(clio::run::u64 id, InodeState *fi) {
   auto it = evicted_inodes_.find(id);
   if (it == evicted_inodes_.end()) return;
   const EvictMark &m = it->second;
-  if (fi->mirror_path_.empty() && fi->type_ != kFsTypeDir) {
-    fi->mirror_path_ = m.mirror_path_;
-  }
   if (m.ordinary_ && m.epoch_ == CLIO_IPC->GetMembershipEpoch()) {
     fi->holders_unknown_ = false;
   }

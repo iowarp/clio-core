@@ -285,80 +285,13 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // idempotent, and it names the files of a volume written before links
   // had flat CTE tag names (the core drops those old names itself).
   if (is_restart_) CLIO_CO_AWAIT(RepublishHomeNames());
-  // issue #817: shared-memory attribute mirror. Node-local derived state that
-  // clients treat as authoritative, so it is only safe when this node owns
-  // the whole namespace (a single node). CLIO_CFS_SHM_MIRROR_MULTINODE=1
-  // forces it on for deployments whose files are never shared across nodes.
-  {
-    size_t capacity = 256 * 1024;
-    if (const char *env = clio::run::env::GetCompat("CFS_SHM_FILE_CAPACITY")) {
-      char *end = nullptr;
-      unsigned long long v = std::strtoull(env, &end, 10);
-      if (end != env && v > 0) capacity = static_cast<size_t>(v);
-    }
-    auto *ipc = CLIO_IPC;
-    const bool multi_node = ipc != nullptr && ipc->GetNumHosts() > 1;
-    const char *force = clio::run::env::GetCompat("CFS_SHM_MIRROR_MULTINODE");
-    const bool forced = force != nullptr && *force == '1';
-    if (multi_node && !forced) {
-      HLOG(kInfo, "filesystem: shared-memory attribute cache disabled on a "
-           "{}-node deployment", ipc->GetNumHosts());
-    } else if (shm_fs_cache_.Create(capacity, fields->new_pool_id_,
-                                    case_insensitive_)) {
-      HLOG(kInfo, "filesystem: shared-memory attribute cache enabled "
-           "(files={})", capacity);
-    }
-  }
-  // The namespace segment: namespace and appends on one node, appends only
-  // on a multi-node volume (its namespace stays with the module).
-  FormatNsSegment(fields->new_pool_id_, shm_fs_cache_.IsEnabled());
-  FormatDirGen(fields->new_pool_id_);
-  // The clients' first block of inode ids, before any of them can create.
-  CLIO_CO_AWAIT(RefillNsIds());
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
        next_pool_id_.ToString(), NumContainers());
-  // Never claim the root complete: after a restart it has children the
-  // mirror has never seen.
-  MirrorDir("/", FsRootId(), /*complete=*/false);
   EnsurePurgeDrain();  // also publishes the queued tag names
   fields->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
-}
-
-void Runtime::FormatDirGen(const clio::run::PoolId &pool) {
-  auto *ipc = CLIO_IPC;
-  auto *alloc = ipc != nullptr ? ipc->GetMetadataAllocator() : nullptr;
-  auto *dir = ipc != nullptr ? ipc->GetMetadataDirectory() : nullptr;
-  if (alloc == nullptr || dir == nullptr || dir_gen_ != nullptr) return;
-  auto fp = alloc->template Allocate<char>(sizeof(ShmDirGenRoot));
-  if (fp.IsNull()) return;  // no table: clients ask every time
-  std::memset(fp.ptr_, 0, sizeof(ShmDirGenRoot));
-  auto *root = reinterpret_cast<ShmDirGenRoot *>(fp.ptr_);
-  root->magic_ = ShmDirGenRoot::kMagic;
-  root->version_ = ShmDirGenRoot::kVersion;
-  // A table from an earlier incarnation is replaced, never reused: start
-  // above anything a client may hold (its replies carried the old values).
-  root->global_.store(clio::cte::core::GetWallTimeNs(),
-                      std::memory_order_relaxed);
-  root->ready_.store(1, std::memory_order_release);
-  dir_gen_ = root;
-  dir->RegisterRoot(DirGenKey(pool.ToU64()),
-                    static_cast<clio::run::u64>(fp.ptr_ - reinterpret_cast<char *>(alloc)));
-  const char *at = std::getenv("CLIO_FS_ATTR_TABLE");
-  attr_tab_on_ = at == nullptr || *at != '0';
-  if (!attr_tab_on_) return;
-  auto ap = alloc->template Allocate<char>(sizeof(ShmAttrTableRoot));
-  if (ap.IsNull()) return;  // no table: clients ask after every change
-  std::memset(ap.ptr_, 0, sizeof(ShmAttrTableRoot));
-  auto *tab = reinterpret_cast<ShmAttrTableRoot *>(ap.ptr_);
-  tab->magic_ = ShmAttrTableRoot::kMagic;
-  tab->version_ = ShmAttrTableRoot::kVersion;
-  tab->ready_.store(1, std::memory_order_release);
-  attr_tab_ = tab;
-  dir->RegisterRoot(AttrTableKey(pool.ToU64()),
-                    static_cast<clio::run::u64>(ap.ptr_ - reinterpret_cast<char *>(alloc)));
 }
 
 clio::run::TaskResume Runtime::ReconcileRestoredStreams() {
@@ -446,123 +379,8 @@ void Runtime::EnsurePurgeDrain() {
     self_.AsyncShardOp(kShardRenewTick, std::string(),
                        clio::run::PoolQuery::Local(), kRenewPeriodUs);
   }
-  // Periodic (100 us): the shared-memory namespace's log, applied promptly
-  // (see NsFastTick). The only caller of NsDrain, so one drainer pops it.
-  if (ns_view_.Ready()) {
-    self_.AsyncShardOp(kShardNsDrain, std::string(),
-                       clio::run::PoolQuery::Local(), 100.0);
-    // Periodic (1 ms): the clients' inode-id block, refilled on its own. The
-    // drain also refills, but only between log ops: one op stuck behind a
-    // slow chain call (a delete waiting on the shm cache's flush) left the
-    // clients without ids, and every create failed EIO after 10 s.
-    self_.AsyncShardOp(kShardNsIds, std::string(),
-                       clio::run::PoolQuery::Local(), 1000.0);
-  }
 }
 
-void Runtime::FormatNsSegment(const clio::run::PoolId &pool,
-                              bool namespace_on) {
-  const char *off = clio::run::env::GetCompat("CFS_SHM_NAMESPACE");
-  if (off != nullptr && *off == '0') {
-    HLOG(kInfo, "filesystem: shared-memory namespace disabled "
-         "(CLIO_CFS_SHM_NAMESPACE=0)");
-    return;
-  }
-  auto *ipc = CLIO_IPC;
-  auto *alloc = ipc != nullptr ? ipc->GetMetadataAllocator() : nullptr;
-  auto *dir = ipc != nullptr ? ipc->GetMetadataDirectory() : nullptr;
-  if (alloc == nullptr || dir == nullptr) return;  // no metadata segment
-  ns::Limits lim;
-  if (const char *e = clio::run::env::GetCompat("CFS_SHM_NS_ENTRIES")) {
-    const unsigned long long v = std::strtoull(e, nullptr, 10);
-    if (v > 0) {
-      lim.max_inodes_ = static_cast<clio::run::u32>(v);
-      lim.max_dentries_ = static_cast<clio::run::u32>(v);
-    }
-  }
-  const clio::run::u32 pid =
-      static_cast<clio::run::u32>(ctp::SystemInfo::GetPid());
-  const std::string name = ns::SegmentName(pid, pool.ToU64());
-  // A fresh volume has nothing the table lacks: its root starts complete.
-  // After a restart the volume's names are filled in on first touch.
-  if (!ns_view_.Format(name, lim, case_insensitive_, FsPack(FsRootId()),
-                       /*root_complete=*/!is_restart_,
-                       static_cast<clio::run::u32>(container_id_),
-                       namespace_on)) {
-    HLOG(kWarning, "filesystem: could not create the shared-memory "
-         "namespace segment {}; clients use namespace tasks", name);
-    return;
-  }
-  auto loc = alloc->template Allocate<ns::Locator>(sizeof(ns::Locator));
-  if (loc.IsNull()) {
-    HLOG(kWarning, "filesystem: no room for the namespace locator; clients "
-         "use namespace tasks");
-    return;
-  }
-  ns::Locator *l = loc.ptr_;
-  l->magic_ = ns::Locator::kMagic;
-  l->pid_ = pid;
-  l->ready_.store(1, std::memory_order_release);
-  dir->RegisterRoot(ns::LocatorKey(pool.ToU64()),
-                    static_cast<clio::run::u64>(
-                        reinterpret_cast<char *>(l) -
-                        reinterpret_cast<char *>(alloc)));
-  HLOG(kInfo, "filesystem: shared-memory {} {} (inodes={}, entries={}, "
-       "log={} B)", namespace_on ? "namespace" : "append segment", name,
-       lim.max_inodes_, lim.max_dentries_, lim.log_bytes_);
-}
-
-// ===========================================================================
-// issue #817: shared-memory attribute mirror (single node only)
-// ===========================================================================
-
-void Runtime::MirrorFile(const std::string &path, const InodeState &fi,
-                         clio::run::u32 extra_flags) {
-  if (!shm_fs_cache_.IsEnabled()) return;
-  // A file with several names is refreshed only under its primary name;
-  // refuse the fast path for the others so they never serve a stale size.
-  if (KeyOfPath(path) != KeyOfPath(fi.mirror_path_) || fi.nlink_ > 1) {
-    extra_flags |= kShmFileNoFastPath;
-  }
-  ShmFileRecord rec;
-  rec.tag_id_ = fi.tag_id_;
-  rec.size_ = FileSize(fi);
-  rec.ino_ = InoFromPacked(FsPack(fi.tag_id_));
-  rec.ov_atime_ns_ = fi.atime_;
-  rec.ov_mtime_ns_ = fi.mtime_;
-  rec.ov_ctime_ns_ = fi.ctime_;
-  rec.mode_ = fi.mode_;
-  rec.uid_ = fi.uid_;
-  rec.gid_ = fi.gid_;
-  rec.flags_ = kShmFileExists | extra_flags;
-  if (fi.type_ == kFsTypeSymlink) rec.flags_ |= kShmFileNoFastPath;
-  shm_fs_cache_.PutFile(path, rec);
-}
-
-void Runtime::MirrorDir(const std::string &path,
-                        const clio::cte::core::TagId &tag_id, bool complete) {
-  if (!shm_fs_cache_.IsEnabled()) return;
-  ShmFileRecord rec;
-  rec.tag_id_ = tag_id;
-  rec.size_ = 0;
-  rec.ino_ = InoFromPacked(FsPack(tag_id));
-  rec.ov_atime_ns_ = 0;
-  rec.ov_mtime_ns_ = 0;
-  rec.ov_ctime_ns_ = 0;
-  rec.mode_ = kShmFileNoOverride;
-  rec.uid_ = kShmFileNoOverride;
-  rec.gid_ = kShmFileNoOverride;
-  rec.flags_ = kShmFileExists | kShmFileIsDir | (complete ? kShmDirComplete : 0u);
-  shm_fs_cache_.PutFile(path, rec);
-}
-
-void Runtime::MirrorRefuse(const std::string &path) {
-  if (!shm_fs_cache_.IsEnabled()) return;
-  ShmFileRecord rec;
-  if (!shm_fs_cache_.TryGetFile(path, &rec)) return;
-  rec.flags_ |= kShmFileNoFastPath;
-  shm_fs_cache_.PutFile(path, rec);
-}
 
 // ===========================================================================
 // Shared building blocks
@@ -852,7 +670,7 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     CLIO_CO_AWAIT(CreateOpenAtOwner(opened_at, FsPack(id), mode, path,
                                     *opened, crc, stored));
   }
-  if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, path, crc));
+  if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, crc));
   ev::Span(ev::kFsCrInode, ev_i0, ev::Now());
   if (crc != 0) {
     er.rc_ = static_cast<clio::run::u32>(crc);
@@ -1119,7 +937,6 @@ clio::run::TaskResume Runtime::AdvanceSize(
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
     LogInode(*fi);
-    if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
   }
   int ferr = 0;
   // The record carries the new size/mtime.
@@ -1169,21 +986,14 @@ clio::run::TaskResume Runtime::MultiCreate(
       enc.U32(er.rc_);
       continue;
     }
-    // Publish the new name's mirror record, as the unbatched create does
-    // when it opens the file (InodeOpenLocal). The parent may be a COMPLETE
-    // mirror dir, where a miss is authoritative ENOENT: without the record,
-    // once the client retired its pending entry every stat of the file
-    // failed ("unable to stat just-written file" in git checkout).
     if (auto fi = FindInode(e.tag_packed_)) {
       std::lock_guard<std::mutex> g(meta_mu_);
-      fi->mirror_path_ = path;
       if (e.ctime_ns_ != 0) {
         // The client's creation time, not this batch's arrival: stat
         // already reported it, and git compares it exactly.
         fi->atime_ = fi->mtime_ = fi->ctime_ = e.ctime_ns_;
         LogInode(*fi);
       }
-      MirrorFile(path, *fi);
     }
     task->num_ok_++;
   }
@@ -1232,8 +1042,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
     } else if (fi->dirty_) {
       fi->dirty_ = false;
       LogInode(*fi);
-      if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
-    }
+      }
   }
   int ferr = 0;
   CLIO_CO_AWAIT(FlushInodes(&ferr, since));
@@ -1378,7 +1187,6 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
-    if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
   }
   task->bytes_written_ = done;
   task->new_size_ = new_size;
@@ -1434,27 +1242,9 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
            resolve_ms, how, rc, k + 1);
     }
   };
-  // Directory generations (fs_dir_gen.h): read BEFORE the attributes, so a
-  // change applied after the read is seen as a newer generation.
-  const clio::run::u64 g0 =
-      dir_gen_ != nullptr ? dir_gen_->global_.load(std::memory_order_acquire) : 0;
-  clio::run::u64 s0 = 0;
-  clio::run::u64 r0 = 0;      // the leaf name's row generation
-  clio::run::u32 r_idx = 0;
+  // Bound by the cached copies the walk used (their leases); unused here,
+  // but the walk wants somewhere to put it.
   clio::run::u64 lease = ~0ull;
-  // Publish the generations a reply (positive or negative) may be reused
-  // under; lease 0 or ~0 handled by the caller of this lambda.
-  auto set_dgen = [&](clio::run::u64 slot_val, clio::run::u32 slot_idx) {
-    if (dir_gen_ == nullptr) return;
-    task->dgen_global_ = g0;
-    task->dgen_slot_ = slot_val;
-    task->dgen_slot_idx_ = slot_idx;
-    task->dgen_row_ = r0;
-    task->dgen_row_idx_ = r_idx;
-    // Every copy used is this node's own (a home): no lease bounds it, the
-    // generations alone do. Capped like any lease.
-    task->dgen_lease_ms_ = lease == ~0ull ? SteadyMs() + kCacheLeaseMs : lease;
-  };
   for (int attempt = 0;; ++attempt) {
     InodeRow ent;
     clio::run::u64 par = 0;
@@ -1463,24 +1253,15 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     if (path == "/") {
       CLIO_CO_AWAIT(ResolvePath(path, ent, par, erc, &lease));
     } else {
-      // The parent first, then the leaf's row generation, then the leaf: a
-      // change to the name applied after this read shows as a newer one.
       InodeRow pent;
       clio::run::u64 ppar = 0;
       CLIO_CO_AWAIT(ResolvePath(FsParentDir(path), pent, ppar, erc, &lease));
       if (erc == 0 && pent.type_ != kFsTypeDir) erc = ENOTDIR;
       if (erc == 0) {
         par = pent.id_;
-        const std::string key = KeyOf(FsLeaf(path));
-        r_idx = RowGenSlot(par, key);
-        if (dir_gen_ != nullptr) {
-          r0 = dir_gen_->slot_[r_idx].load(std::memory_order_acquire);
-        }
         CLIO_CO_AWAIT(LookupRow(par, FsLeaf(path), ent, erc, &lease));
         if (erc == ENOENT) {
-          // A negative answer, reusable until the name changes.
           slow_getattr("resolve: no entry", erc);
-          set_dgen(0, 0);
           task->return_code_ = 0;
           CLIO_CO_RETURN;
         }
@@ -1500,10 +1281,6 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
       CLIO_CO_RETURN;
     }
     sr = FsResp();
-    if (dir_gen_ != nullptr) {
-      s0 = dir_gen_->slot_[ShmDirGenRoot::SlotOf(ent.id_)].load(
-          std::memory_order_acquire);
-    }
     if (ent.type_ == kFsTypeDir) {
       CLIO_CO_AWAIT(StatDir(ent.id_, sr, &lease));
       if (sr.rc_ == ENOENT && ent.state_ == kRowLive && par != 0) {
@@ -1511,9 +1288,6 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
         CLIO_CO_AWAIT(StatRow(par, FsLeaf(path), ent, sr));
       }
     } else {
-      // A file's attributes (size included) are pushed by its home before
-      // any change to them is acknowledged, so a client may reuse them
-      // under the same generations and lease as a directory's.
       CLIO_CO_AWAIT(StatInode(ent.id_, sr, &lease));
     }
     // The inode the name led to is gone: a rename over the name raced us
@@ -1535,7 +1309,6 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     CLIO_CO_RETURN;
   }
   FillGetattr(sr.attr_, task.get());
-  set_dgen(s0, ShmDirGenRoot::SlotOf(sr.attr_.id_));
   slow_getattr("stat", 0);
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -1613,7 +1386,6 @@ clio::run::TaskResume Runtime::Truncate(clio::run::shared_ptr<TruncateTask> &tas
       CLIO_CO_RETURN;
     }
     r.id_ = ent.id_;
-    MirrorRefuse(path);  // pages are about to change under cached readers
   }
   FsResp tr;
   CLIO_CO_AWAIT(CallShard(InodeOwner(r.id_), kShardInodeTruncate, r, tr));
@@ -1662,7 +1434,6 @@ clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
     task->return_code_ = rr.rc_;
     CLIO_CO_RETURN;
   }
-  MirrorErase(path);
   // The name is gone; drop its link on the inode (destroyed at nlink 0, or
   // at its last close if still open).
   const unsigned long long ev_n0 = ev::Now();
@@ -1727,7 +1498,6 @@ clio::run::TaskResume Runtime::Mkdir(clio::run::shared_ptr<MkdirTask> &task) {
     // the negative-lookup fast path in every directory with a subdirectory
     // -- nearly all of a source tree -- and sent the lookup ahead of each
     // create to a task.
-    MirrorDir(path, FsUnpack(rr.id_), /*complete=*/true);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1782,7 +1552,6 @@ clio::run::TaskResume Runtime::Rmdir(clio::run::shared_ptr<RmdirTask> &task) {
   int rc = 0;
   CLIO_CO_AWAIT(RemoveDir(pe.id_, FsLeaf(path), 0, rc));
   task->return_code_ = rc;
-  if (rc == 0) MirrorErase(path);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1992,16 +1761,6 @@ clio::run::TaskResume Runtime::Rename(clio::run::shared_ptr<RenameTask> &task) {
       CLIO_CO_AWAIT(RenameFile(src, dst, sp, dpe.id_, se, rc));
     }
   }
-  if (rc == 0) {
-    // Demote the destination directory BEFORE erasing its entry's record:
-    // a "complete" directory makes a missing record an authoritative
-    // ENOENT, and in between the renamed-over name -- which exists all
-    // along -- was reported gone.
-    MirrorRefuse(FsParentDir(dst));
-    MirrorErase(src);
-    MirrorErase(dst);
-    if (is_dir) shm_fs_cache_.BumpNsGen();
-  }
   task->return_code_ = rc;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2051,8 +1810,6 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
     task->return_code_ = ir.rc_;
     CLIO_CO_RETURN;
   }
-  MirrorRefuse(target);
-  MirrorRefuse(FsParentDir(link));
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2070,7 +1827,6 @@ clio::run::TaskResume Runtime::Symlink(clio::run::shared_ptr<SymlinkTask> &task)
   r.dir_id_ = pe.id_;
   r.dir_ = FsParentDir(path);
   r.leaf_ = FsLeaf(path);
-  MirrorRefuse(r.dir_);  // before the name can exist (libfuse's post-op stat)
   FsResp rr;
   CLIO_CO_AWAIT(CreateEntry(r, kFsTypeSymlink, 0777u, task->target_.str(),
                             kInsExcl, rr));

@@ -145,7 +145,7 @@ class Cluster:
     # pools, the default), 'single_fs' (one node: the namespace lives in
     # the FUSE daemon over the core chain; no stream pool, no replication)
     # or 'hash' (the hash_fs module in the filesystem module's place, served
-    # by the low-level FUSE backend with no shared-memory namespace).
+    # by the low-level FUSE backend; no shared memory).
     self.fs_backend = fs_backend
     # single_fs: the pool the daemon's namespace stores into (the chain
     # top; set by write_config).
@@ -240,8 +240,6 @@ class Cluster:
       e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
     if self.fs_backend == 'hash':
       e['CLIO_FS_BACKEND'] = 'hash'
-      # The daemon reads no shared-memory namespace; the module keeps none.
-      e['CLIO_CFS_SHM_NAMESPACE'] = '0'
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():

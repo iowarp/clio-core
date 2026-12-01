@@ -36,8 +36,8 @@
  * CLIO_FS_BACKEND=hash: the hash_fs module behind FUSE's low-level API.
  *
  * The kernel is the cache. Every operation is a task to this node's hash_fs
- * container (no shared-memory namespace, attribute table or size table is
- * read here), and the kernel keeps what the container leases to this daemon:
+ * container (hash_fs keeps no shared memory), and the kernel keeps what the
+ * container leases to this daemon:
  *   - a dentry (positive or negative) for as long as the directory's
  *     kLeaseEntries lease, attributes for as long as the inode's kLeaseAttr
  *     lease;
@@ -1438,7 +1438,7 @@ bool MonitorQuery(const std::string &key, std::string *out) {
 
 /**
  * Bind the hash_fs pool (by CLIO_HFS_POOL, default its pool name) and the
- * pools it stores through, without attaching any shared-memory table.
+ * pools it stores through.
  * @return true on success
  */
 bool BindPool() {

@@ -56,12 +56,9 @@
 #include <clio_cte/hash_fs/fs_shard.h>
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
-#include <clio_cte/hash_fs/fs_attr_table.h>
 #include <clio_cte/hash_fs/fs_lease.h>
-#include <clio_cte/hash_fs/fs_dir_gen.h>
 #include <clio_cte/hash_fs/fs_inode_table.h>
 #include <clio_cte/hash_fs/fs_meta_log.h>
-#include <clio_cte/hash_fs/shm_fs_cache.h>
 
 namespace clio::cte::hash_fs {
 
@@ -455,9 +452,6 @@ class Runtime : public clio::run::Container {
    * Everything is guarded by meta_mu_.
    */
   struct InodeState : Inode {
-    /** The path the SHM mirror publishes it under (a name it was opened or
-     *  created by); empty when it has none. Not persisted. */
-    std::string mirror_path_;
     clio::run::u32 open_count_ = 0;  ///< live handles
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
@@ -649,7 +643,6 @@ class Runtime : public clio::run::Container {
     /** Reload may skip the restart steps (false: replayed from the
      *  journal, or the item's holders were unknown when evicted). */
     bool ordinary_ = false;
-    std::string mirror_path_;  ///< inodes: the SHM mirror key it had
   };
   /** Home blocks evicted and not loaded since (ns_mu_). With the
    *  directory journal this is also the journal's index of blocks whose
@@ -845,8 +838,6 @@ class Runtime : public clio::run::Container {
   clio::run::u32 next_minor_ = 1;     ///< next id minor (guarded by meta_mu_)
   clio::run::u32 minted_hi_ = 0;      ///< durably reserved up to (meta_mu_)
   bool reserving_ = false;            ///< a reservation write is in flight
-  /** A RefillNsIds is running (the drain and kShardNsIds both call it). */
-  std::atomic<bool> ns_refilling_{false};
   clio::run::u32 num_containers_ = 0; ///< pool size, fetched lazily
 
   // ---- deferred data purge (unlinked files' pages + xattrs) ----
@@ -962,22 +953,6 @@ class Runtime : public clio::run::Container {
    * @return its id, or container_id_ when no other container is alive
    */
   clio::run::u32 LiveSuccessor();
-  /** Directory generation table (fs_dir_gen.h); null when not formatted. */
-  ShmDirGenRoot *dir_gen_ = nullptr;
-  /** Inode attribute table (fs_attr_table.h); null when not formatted. */
-  ShmAttrTableRoot *attr_tab_ = nullptr;
-  /** Attribute-table writes on (CLIO_FS_ATTR_TABLE, default on). */
-  bool attr_tab_on_ = true;
-
-  /**
-   * Write this node's copy of an inode homed elsewhere into the attribute
-   * table, so clients read the update itself (fs_attr_table.h). Caller
-   * holds icache_mu_ (it serializes the table's writers).
-   * @param packed the inode
-   * @param ent the copy as installed or updated
-   */
-  void PublishInodeCopyLocked(clio::run::u64 packed, const InodeCacheEnt &ent);
-
   /**
    * Whether two attribute sets are identical (every field a stat reports).
    * @param a one set
@@ -1022,45 +997,32 @@ class Runtime : public clio::run::Container {
 
   /** The current renewal round's start (steady ms, RenewCopies). */
   clio::run::u64 renew_tick_ms_ = 0;
-  /** The current round's bound on every copy's validity (renew_ok_ms_). */
-  clio::run::u64 renew_ok_ = 0;
-
-  /**
-   * Lower this round's bound to the leases of copies it did not renew.
-   * @param items the copies (RenewItem, fs_inode_table.cc)
-   */
-  void LowerRenewOk(const std::vector<RenewItem> &items);
 
   /**
    * RenewCopies, inodes: drop copies that expired unrenewed (invalidating
    * their clients' entries) and list the copies due for renewal by home.
    * @param now the round's start (steady ms)
    * @param by_home receives the copies to renew, per home
-   * @param floor lowered to the lease of any copy whose home moved
    */
   void CollectInodeRenewals(
       clio::run::u64 now,
-      std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
-      clio::run::u64 *floor);
+      std::map<clio::run::u32, std::vector<RenewItem>> *by_home);
 
   /**
    * RenewCopies, directory blocks: as CollectInodeRenewals.
    * @param now the round's start (steady ms)
    * @param by_home receives the copies to renew, per home
-   * @param floor lowered to the lease of any copy whose home moved
    */
   void CollectBlockRenewals(
       clio::run::u64 now,
-      std::map<clio::run::u32, std::vector<RenewItem>> *by_home,
-      clio::run::u64 *floor);
+      std::map<clio::run::u32, std::vector<RenewItem>> *by_home);
 
   /** How long a renewal round waits for the homes' answers (ms). */
   static constexpr clio::run::u64 kRenewWaitMs = 1000;
 
   /**
    * Apply one home's answer to a renewal round: extend the renewed copies'
-   * leases to \a sent_ms + kCacheLeaseMs and lower the round's bound to
-   * the leases of the copies it did not renew.
+   * leases to \a sent_ms + kCacheLeaseMs.
    * @param home the home asked
    * @param items the copies named
    * @param resp its answer (rc_ != 0: nothing renewed)
@@ -1080,42 +1042,17 @@ class Runtime : public clio::run::Container {
   void WatchMembership();
 
   /**
-   * Remove an inode from the attribute table (its copy was dropped, or this
-   * node now serves it as its home). Caller holds icache_mu_.
-   * @param packed the inode
-   */
-  void ClearInodeCopyLocked(clio::run::u64 packed) {
-    if (attr_tab_ != nullptr) attr_tab_->Clear(packed);
-  }
-  /**
-   * Format and register this node's directory generation table.
-   * @param pool the filesystem pool (its key)
-   */
-  void FormatDirGen(const clio::run::PoolId &pool);
-  /**
-   * A change to directory `dir`'s attributes is applied here: invalidate
-   * client copies (call after the in-memory change, before the ack).
-   * @param dir packed directory id
+   * A change to directory (or inode) `dir`'s attributes is applied here:
+   * revoke the daemons' attribute leases on it (call after the in-memory
+   * change, before the ack).
+   * @param dir packed id
    */
   void BumpDirGen(clio::run::u64 dir) {
     if (leases_live_.load(std::memory_order_acquire)) RevokeAttrLeases(dir);
-    if (dir_gen_ != nullptr) {
-      dir_gen_->slot_[ShmDirGenRoot::SlotOf(dir)].fetch_add(
-          1, std::memory_order_acq_rel);
-    }
   }
   /**
-   * Generation slot of one name of a directory (its row).
-   * @param dir packed directory id
-   * @param key canonical name (KeyOf)
-   * @return slot index
-   */
-  static clio::run::u32 RowGenSlot(clio::run::u64 dir, const std::string &key) {
-    return ShmDirGenRoot::SlotOf(dir * 0x9E3779B97F4A7C15ull ^ TableHash(key));
-  }
-  /**
-   * A name of `dir` changed (created, removed, replaced, respelled): client
-   * entries for that path, positive or negative, go stale.
+   * A name of `dir` changed (created, removed, replaced, respelled): revoke
+   * the daemons' entry leases on that name, positive or negative.
    * @param dir packed directory id
    * @param key canonical name
    */
@@ -1123,19 +1060,12 @@ class Runtime : public clio::run::Container {
     if (leases_live_.load(std::memory_order_acquire)) {
       RevokeEntryLeases(dir, key);
     }
-    if (dir_gen_ != nullptr) {
-      dir_gen_->slot_[RowGenSlot(dir, key)].fetch_add(1,
-                                                      std::memory_order_acq_rel);
-    }
   }
-  /** Invalidate every client copy: a directory was removed or renamed away
+  /** Revoke every daemon lease: a directory was removed or renamed away
    *  (every path through it changes), a cached copy was dropped, a rejoin
-   *  notice. Creating a name never needs it (per-row generations). */
+   *  notice. Creating a name never needs it (per-name revokes). */
   void BumpDirGenGlobal() {
     if (leases_live_.load(std::memory_order_acquire)) RevokeAllLeases();
-    if (dir_gen_ != nullptr) {
-      dir_gen_->global_.fetch_add(1, std::memory_order_acq_rel);
-    }
   }
 
   // ---- daemon leases (fs_lease.h; filesystem/hash.md §8.2) ----
@@ -1833,8 +1763,8 @@ class Runtime : public clio::run::Container {
    * @param slot receives the block
    * @param rc 0, ENOENT or EIO
    * @param lease when set, lowered to the lease end (steady ms) of every
-   *        cached copy of another home's block the walk used (directory
-   *        generations, fs_dir_gen.h); a home's own block does not expire
+   *        cached copy of another home's block the walk used; a home's
+   *        own block does not expire
    */
   clio::run::TaskResume WalkToBlock(clio::run::u64 dir, const std::string &key,
                                     std::shared_ptr<TableBlockSlot> &slot, int &rc,
@@ -1916,12 +1846,9 @@ class Runtime : public clio::run::Container {
    * inode. When the home is this container the inode is made resident too.
    * @param ino the new inode: tag_id_, type_, mode_, symlink_ and (for a
    *        directory) parent_ / parent_key_ set; the times are set here
-   * @param mirror_path the path it is created under (SHM mirror key)
    * @param rc OUT 0, or ENOSPC / EIO when the record could not be stored
    */
-  clio::run::TaskResume CreateInodeRecord(Inode ino,
-                                          const std::string &mirror_path,
-                                          int &rc);
+  clio::run::TaskResume CreateInodeRecord(Inode ino, int &rc);
   /**
    * Undo CreateInodeRecord for an id whose name was never published (the
    * name was taken meanwhile, or the insert failed).
@@ -2078,26 +2005,6 @@ class Runtime : public clio::run::Container {
   /** Drain queued purges (periodic ShardOp body). */
   clio::run::TaskResume PurgeDrain();
   /**
-   * Publish the sizes clients' page writes raised in the shared-memory size
-   * table (ShmSizeTable) to each inode's home, in one parallel batch, and
-   * retire the entries the homes now cover (periodic ShardOp body).
-   */
-  clio::run::TaskResume SizeDrain();
-  /**
-   * Apply the shared-memory namespace's op log (fs_ns_shm.h) in order, at
-   * each name's home, through the namespace handlers: consecutive creates
-   * as one MultiCreate batch, every other op on its own (periodic ShardOp
-   * body). Also keeps the clients' id block topped up.
-   */
-  clio::run::TaskResume NsDrain();
-  /**
-   * Fast periodic body (kShardNsDrain, ~100 us): applies the namespace log
-   * whenever it holds records, and drains pending sizes while a client
-   * waits on them, so waits on the drain (truncate, fsync) take a fraction
-   * of a millisecond instead of the 20 ms purge period.
-   */
-  clio::run::TaskResume NsFastTick();
-  /**
    * Merge a file's staged appends (origin): seal its generation, reserve
    * its range at the owner (IdentifyRange), write the bytes into the file's
    * pages, commit, and drop the staging blob.
@@ -2110,22 +2017,6 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume PublishAppendSize(clio::run::u64 tag_packed,
                                           clio::run::u64 size,
                                           clio::run::u64 mtime_ns);
-  /** Hand the namespace segment a new block of the durable id reservation
-   *  when the current one runs low. */
-  clio::run::TaskResume RefillNsIds();
-  /**
-   * Apply one non-create op from the namespace log.
-   * @param rec the record
-   * @param path its path
-   * @param path2 its second path (rename/link destination, symlink target)
-   * @param rc receives the handler's return code
-   */
-  clio::run::TaskResume NsApplyOne(const ns::OpRec &rec,
-                                   const std::string &path,
-                                   const std::string &path2,
-                                   clio::run::u32 &rc);
-  /** Format the namespace segment next to the mirror (single node). */
-  void FormatNsSegment(const clio::run::PoolId &pool, bool namespace_on);
   /**
    * Delete, on THIS container only, the pages of every id in `req.str_`
    * (packed u64s). One such request per container replaces a cluster-wide
@@ -2544,13 +2435,6 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
                                     const std::string &name);
 
-  // ---- issue #817: shared-memory attribute mirror (single-node only) ----
-  ShmFsCache shm_fs_cache_;
-  /** The shared-memory namespace clients operate on (fs_ns_shm.h). */
-  ns::View ns_view_;
-  /** Steady-clock ns of the last ns_view_.RepairDead (NsFastTick). */
-  clio::run::u64 ns_repaired_ns_ = 0;
-
   /** One reserved append range of a file this container owns. */
   struct AppendRange {
     clio::run::u64 len_ = 0;
@@ -2574,16 +2458,6 @@ class Runtime : public clio::run::Container {
   /** Guards append_ranges_ (never held across a wait). */
   std::mutex append_mu_;
   std::unordered_map<clio::run::u64, AppendRanges> append_ranges_;
-  /** Publish a file's attributes under `path` (meta_mu_ held). */
-  void MirrorFile(const std::string &path, const InodeState &fi,
-                  clio::run::u32 extra_flags = 0);
-  /** Drop a path from the mirror (unlink/rename/rmdir). */
-  void MirrorErase(const std::string &path) { shm_fs_cache_.ErasePath(path); }
-  /** Publish a directory (complete = its full listing is mirrored). */
-  void MirrorDir(const std::string &path,
-                 const clio::cte::core::TagId &tag_id, bool complete);
-  /** Re-publish a path refusing the client fast path. */
-  void MirrorRefuse(const std::string &path);
 
   // ---- daemon leases (fs_lease.h) ----
   /** One daemon's state at this container (lease_mu_). */
@@ -2669,8 +2543,8 @@ enum FsShardOp : clio::run::u32 {
   kTableLoadBlocks = 22,    ///< load a group of a directory's blocks into this container's cache
   kShardInodeCreate = 23,   ///< store a new file's record, keep it resident and open it
   kShardInodeDiscard = 24,  ///< undo kShardInodeCreate: close its handle, drop its record
-  kShardNsDrain = 25,       ///< periodic (fast): apply the shm namespace log
-  kShardNsIds = 26,         ///< periodic: top up the shm namespace's inode ids
+  // 25, 26 are reserved (formerly the shared-memory namespace's drain and
+  // id refill, removed with it). Not renumbered.
   kTableMirrorRam = 27,     ///< keep a home's block image in RAM (its failover successor)
   kTableBgImage = 28,       ///< periodic: write deferred block images to the CTE
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order

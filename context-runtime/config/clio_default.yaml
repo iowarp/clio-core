@@ -1085,5 +1085,5 @@ compose:
   #   CLIO_HFS_POOL=clio_cte_hash_fs   the pool, by name or major.minor
   #   CLIO_HASH_FS_WRITEBACK_CACHE=1   kernel writeback cache on a one-
   #                                    container volume (always off on more)
-  #   CLIO_CFS_SHM_NAMESPACE=0         (runtime) keep no shared-memory
-  #                                    namespace; the hash backend reads none
+  # hash_fs keeps no shared-memory state: no attribute mirror, namespace
+  # segment, size table or directory-generation table.

@@ -30,10 +30,6 @@
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/hash_fs/fs_shard.h>
 #include <clio_cte/hash_fs/fs_lease.h>
-#include <clio_cte/hash_fs/fs_ns_shm.h>
-#include <clio_cte/hash_fs/fs_attr_table.h>
-#include <clio_cte/hash_fs/fs_dir_gen.h>
-#include <clio_cte/hash_fs/shm_fs_cache.h>
 
 namespace clio::cte::hash_fs {
 
@@ -110,12 +106,8 @@ class Client : public clio::cte::core::Client {
         data_cte_(other.data_cte_),
         stream_(other.stream_) {
     std::lock_guard<std::mutex> g(other.fd_mu_);
-    shm_fs_root_ = other.shm_fs_root_;
     fds_ = other.fds_;
     next_fd_ = other.next_fd_;
-    ns_view_ = other.ns_view_;
-    page_score_ = other.page_score_;
-    page_score_loaded_ = other.page_score_loaded_;
   }
 
   Client &operator=(const Client &other) {
@@ -134,189 +126,11 @@ class Client : public clio::cte::core::Client {
     }
     std::lock_guard<std::mutex> g1(*first);
     std::lock_guard<std::mutex> g2(*second);
-    shm_fs_root_ = other.shm_fs_root_;
     fds_ = other.fds_;
     next_fd_ = other.next_fd_;
-    ns_view_ = other.ns_view_;
-    page_score_ = other.page_score_;
-    page_score_loaded_ = other.page_score_loaded_;
     return *this;
   }
 #endif
-
-#if CTP_IS_HOST
-  // =========================================================================
-  // issue #817: shared-memory attribute cache (client side).
-  //
-  // Same contract as the CTE core's cache: strictly an OPTIMIZATION, every
-  // accessor reports failure rather than guessing, and `false` means "ask the
-  // runtime", never "the file does not exist".
-  // =========================================================================
-
-  /** Attach this filesystem pool's cache root via the segment directory. */
-  /**
-   * This node's directory generation table (fs_dir_gen.h), attached on first
-   * use; retried while the runtime has not published it.
-   * @return the table, or nullptr (no metadata segment, not formatted yet)
-   */
-  const ShmDirGenRoot *DirGen() {
-    if (dir_gen_ != nullptr) return dir_gen_;
-    auto *ipc = CLIO_CPU_IPC;
-    if (ipc == nullptr) return nullptr;
-    auto *alloc = ipc->GetMetadataAllocator();
-    auto *dir = ipc->GetMetadataDirectory();
-    if (alloc == nullptr || dir == nullptr) return nullptr;
-    const clio::run::u64 off = dir->FindRoot(DirGenKey(pool_id_.ToU64()));
-    if (off == 0) return nullptr;
-    const auto *root = reinterpret_cast<const ShmDirGenRoot *>(
-        reinterpret_cast<const char *>(alloc) + off);
-    if (root->magic_ != ShmDirGenRoot::kMagic ||
-        root->version_ != ShmDirGenRoot::kVersion ||
-        root->ready_.load(std::memory_order_acquire) != 1) {
-      return nullptr;
-    }
-    dir_gen_ = root;
-    return dir_gen_;
-  }
-
-  /**
-   * This node's inode attribute table (fs_attr_table.h), attached on first
-   * use; retried while the runtime has not published it.
-   * @return the table, or nullptr (not formatted, or turned off)
-   */
-  const ShmAttrTableRoot *AttrTable() {
-    if (attr_tab_ != nullptr) return attr_tab_;
-    auto *ipc = CLIO_CPU_IPC;
-    if (ipc == nullptr) return nullptr;
-    auto *alloc = ipc->GetMetadataAllocator();
-    auto *dir = ipc->GetMetadataDirectory();
-    if (alloc == nullptr || dir == nullptr) return nullptr;
-    const clio::run::u64 off = dir->FindRoot(AttrTableKey(pool_id_.ToU64()));
-    if (off == 0) return nullptr;
-    const auto *root = reinterpret_cast<const ShmAttrTableRoot *>(
-        reinterpret_cast<const char *>(alloc) + off);
-    if (root->magic_ != ShmAttrTableRoot::kMagic ||
-        root->version_ != ShmAttrTableRoot::kVersion ||
-        root->ready_.load(std::memory_order_acquire) != 1) {
-      return nullptr;
-    }
-    attr_tab_ = root;
-    return attr_tab_;
-  }
-
-  bool AttachShmCache() {
-    shm_fs_root_ = nullptr;
-    auto *ipc = CLIO_CPU_IPC;
-    if (ipc == nullptr) {
-      return false;
-    }
-    auto *alloc = ipc->GetMetadataAllocator();
-    auto *dir = ipc->GetMetadataDirectory();
-    if (alloc == nullptr || dir == nullptr) {
-      // No metadata segment (e.g. TCP client, remote node).
-      HLOG(kDebug, "[#817] AttachShmCache: no metadata segment (alloc={}, dir={})",
-           static_cast<const void *>(alloc), static_cast<const void *>(dir));
-      return false;
-    }
-    clio::run::u64 root_off = dir->FindRoot(pool_id_.ToU64());
-    if (root_off == 0) {
-      // Either this pool is not caching, or its chimod has not registered its
-      // root YET -- a client that raced pool creation must be able to attach
-      // later, which is why callers retry rather than latching a failure.
-      HLOG(kDebug, "[#817] AttachShmCache: no root for fs pool {} ({} entries)",
-           pool_id_.ToString(), dir->num_entries_);
-      return false;
-    }
-    auto *root = reinterpret_cast<ShmFsCacheRoot *>(
-        reinterpret_cast<char *>(alloc) + root_off);
-    // Refuse anything unrecognized: the cache is derived state, so declining
-    // is always safe, while guessing at a layout is not.
-    if (root->ready_ != 1 ||
-        root->version_ != ShmFsCacheRoot::kLayoutVersion) {
-      return false;
-    }
-    shm_fs_root_ = root;
-    return true;
-  }
-
-  /** Map the namespace segment its Locator names, once it is formatted. */
-  void AttachNs();
-
-  bool HasShmCache() const { return shm_fs_root_ != nullptr; }
-
-  /**
-   * Zero-IPC path lookup.
-   *
-   * @return true if a consistent record was read. false means "not cached /
-   *         could not read consistently" -- fall back to the RPC path.
-   */
-  /** True once the runtime's mirror dropped ANY record for capacity: a miss
-   *  then proves nothing and authoritative negatives must not fire. */
-  bool MirrorSaturated() const {
-    return shm_fs_root_ != nullptr &&
-           shm_fs_root_->overflow_.load(std::memory_order_acquire) != 0;
-  }
-
-  /**
-   * @param absent if non-null, set true only when a false return PROVES the
-   *        path has no record (or only a stale-generation one); a torn or
-   *        contended read leaves it false. Authoritative negatives must use
-   *        it: a record being rewritten (a size push right after close) used
-   *        to read as missing, and a COMPLETE parent turned that into ENOENT
-   *        for a file that existed ("unable to stat just-written file").
-   */
-  bool TryGetFileRecordShm(const std::string &path, ShmFileRecord *out,
-                           bool *absent = nullptr) const {
-    if (absent != nullptr) *absent = false;
-    if (shm_fs_root_ == nullptr || out == nullptr) {
-      return false;
-    }
-    const std::string key = shm_fs_root_->Key(path);
-    // Taken before the record: see the pending-size merge below.
-    const clio::run::u64 retire_seq0 = shm_fs_root_->sizes_.RetireSeq();
-    if (!shm_fs_root_->path_to_file_.TryGetBytes(key.data(), key.size(),
-                                                 out, 16, absent)) {
-      return false;
-    }
-    // A FILE record from an older namespace generation may sit under a stale
-    // path key (its directory was renamed): treat as absent. Directory
-    // records stay for IsDir purposes (a moved-away dir name SHOULD read
-    // negative, and dir self-stats never serve from the mirror) — but their
-    // COMPLETE claim dies with the generation: after the bump every file
-    // record reads absent, so a still-complete parent would turn that into
-    // authoritative ENOENT for REAL files across the whole tree (fsstress's
-    // one dir rename made rm -r skip everything it then could not rmdir).
-    if (out->nsgen_ !=
-        shm_fs_root_->nsgen_.load(std::memory_order_relaxed)) {
-      if (!(out->flags_ & kShmFileIsDir)) {
-        if (absent != nullptr) *absent = true;  // stale name: no record
-        return false;
-      }
-      out->flags_ &= ~kShmDirComplete;
-    }
-    // A file's size includes what page writes raised in the size table and
-    // the module has not drained to the home yet.
-    if (!(out->flags_ & kShmFileIsDir) && !out->tag_id_.IsNull()) {
-      const clio::run::u64 pending = shm_fs_root_->sizes_.Get(
-          (static_cast<clio::run::u64>(out->tag_id_.major_) << 32) |
-          static_cast<clio::run::u64>(out->tag_id_.minor_));
-      if (pending > out->size_) {
-        out->size_ = pending;
-      } else if (shm_fs_root_->sizes_.RetireSeq() != retire_seq0) {
-        // An entry was retired while this lookup ran: the drain may have
-        // landed this file's size AFTER the record above was read. The home
-        // republished the record before retiring, so a re-read has it.
-        ShmFileRecord again;
-        if (shm_fs_root_->path_to_file_.TryGetBytes(key.data(), key.size(),
-                                                    &again, 16, nullptr) &&
-            again.tag_id_ == out->tag_id_ && again.size_ > out->size_) {
-          out->size_ = again.size_;
-        }
-      }
-    }
-    return true;
-  }
-#endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST
   /**
@@ -910,10 +724,6 @@ class Client : public clio::cte::core::Client {
     if (count == 0) {
       return 0;
     }
-    FsSsize fast = TryReadShm(path, off, buf, count);
-    if (fast >= 0) {
-      return fast;
-    }
     auto *ipc = CLIO_IPC;
     ctp::ipc::FullPtr<char> shm = ipc->AllocateBuffer(count);
     if (shm.IsNull()) {
@@ -936,187 +746,6 @@ class Client : public clio::cte::core::Client {
     ipc->FreeBuffer(shm);
     return ret;
   }
-
-  // ---- Namespace: the shared-memory namespace (fs_ns_shm.h) ----
-  //
-  // Every namespace operation of the native API and the FUSE adapter is one
-  // of these. With the namespace segment attached each runs in this process
-  // against shared memory -- no task; names this node has never seen are
-  // filled from the module once (a cold miss). Without it (TCP client,
-  // multi-node volume) each returns kNsUnavailable and the caller uses its
-  // task path. Other returns: 0 or a positive errno.
-
-  /** Returned by the Fs* namespace calls when no segment is attached. */
-  static constexpr int kNsUnavailable = -2;
-
-  /** @return the attached namespace view when it runs the namespace, or
-   *  nullptr */
-  ns::View *Ns();
-
-  /** @return the attached segment (namespace or appends only), or nullptr */
-  ns::View *NsSegment();
-
-  /**
-   * append(2) of `count` bytes (O_APPEND). One node: under the file's
-   * append lock, at its current size (shared-memory page writes). Otherwise
-   * (or CLIO_CFS_APPEND_MERGE=1): staged in this node's append blob and
-   * merged by the module in the background (SHM_CACHE_DESIGN.md "Appends").
-   * @param tag the file's tag
-   * @param path its path
-   * @param buf source
-   * @param count bytes
-   * @param written receives the bytes accepted
-   * @return 0, an errno, or kNsUnavailable (no segment: use the task path)
-   */
-  int FsAppend(const clio::cte::core::TagId &tag, const std::string &path,
-               const void *buf, size_t count, FsSsize *written);
-
-  /**
-   * Wait until a file's staged appends have merged (truncate, unlink).
-   * @param tag the file's tag
-   * @return 0, or EIO when the merge does not come
-   */
-  int WaitAppendsMerged(const clio::cte::core::TagId &tag);
-
-  /**
-   * stat(2): the name's attributes; a file's size includes its pending
-   * (not yet drained) size.
-   * @param path bare path
-   * @param a receives the attributes
-   */
-  int FsStat(const std::string &path, ns::Attr *a);
-
-  /**
-   * Attributes of an open file by its id (fstat of a descriptor whose name
-   * has moved or gone).
-   * @param id the file's packed id
-   * @param a receives the attributes
-   * @return 0, ENOENT, or kNsUnavailable
-   */
-  int FsStatId(clio::run::u64 id, ns::Attr *a);
-
-  /**
-   * open(2)/creat(2) of a regular file. O_CREAT creates, O_EXCL is
-   * exclusive, O_TRUNC empties an existing file (FsTruncate).
-   * @param path bare path
-   * @param flags open flags
-   * @param mode permission bits for a new file
-   * @param a receives the file's attributes
-   * @param created set true when this call created the file
-   */
-  int FsOpen(const std::string &path, int flags, clio::run::u32 mode,
-             ns::Attr *a, bool *created);
-
-  /** mkdir(2). */
-  int FsMkdir(const std::string &path, clio::run::u32 mode);
-  /** rmdir(2). */
-  int FsRmdir(const std::string &path);
-  /** unlink(2). */
-  int FsUnlink(const std::string &path);
-  /** rename(2); noreplace = RENAME_NOREPLACE. */
-  int FsRename(const std::string &src, const std::string &dst,
-               bool noreplace);
-  /** link(2): dst becomes another name of src. */
-  int FsLink(const std::string &src, const std::string &dst);
-  /** symlink(2): path names a new link to target. */
-  int FsSymlink(const std::string &target, const std::string &path);
-  /** readlink(2). */
-  int FsReadlink(const std::string &path, std::string *target);
-  /** chmod(2). */
-  int FsChmod(const std::string &path, clio::run::u32 mode);
-  /** chown(2); 0xFFFFFFFF leaves a field alone. */
-  int FsChown(const std::string &path, clio::run::u32 uid, clio::run::u32 gid);
-  /** utimens(2); 0 leaves a time alone. */
-  int FsUtimens(const std::string &path, clio::run::u64 atime_ns,
-                clio::run::u64 mtime_ns);
-  /**
-   * truncate(2). Waits for the module to apply it (a wait on the background
-   * drain, not a task): a shrink's page cut must precede later writes and
-   * regrows, and a grow's zero-fill must not land after later writes.
-   */
-  int FsTruncate(const std::string &path, clio::run::u64 size);
-
-  /**
-   * ftruncate through an open descriptor on the shared-memory namespace:
-   * by the file's tag, so a file unlinked while open still truncates.
-   * @param tag the open file's tag
-   * @param size new size
-   * @return 0, an errno, or kNsUnavailable (no namespace, or the inode is
-   *         not in the table: the caller falls back to the path)
-   */
-  int FsTruncateTag(const clio::cte::core::TagId &tag, clio::run::u64 size);
-  /** fallocate(2) mode bits (the Linux values). */
-  static constexpr clio::run::u32 kFallocKeepSize = 0x01;
-  static constexpr clio::run::u32 kFallocZeroRange = 0x10;
-
-  /**
-   * fallocate(2). Page blobs are created on write and holes read as zeros,
-   * so nothing is reserved ahead of time:
-   *  - mode 0: grow the file to off + len (never shrinks);
-   *  - kFallocKeepSize: no size change;
-   *  - kFallocZeroRange: [off, off + len) reads as zeros afterwards (written
-   *    as zeros; with kFallocKeepSize the size is restored if it grew).
-   * A request larger than the store's remaining capacity fails with ENOSPC
-   * now, as on ext4. Layout-changing modes (punch, collapse, insert) are
-   * EOPNOTSUPP.
-   * @param tag the file's tag
-   * @param path the file's path
-   * @param mode fallocate mode bits
-   * @param off offset
-   * @param len length
-   * @return 0, an errno, or kNsUnavailable
-   */
-  int FsFallocate(const clio::cte::core::TagId &tag, const std::string &path,
-                  clio::run::u32 mode, clio::run::u64 off, clio::run::u64 len);
-
-  /** readdir(2): every entry of a directory. */
-  int FsReaddir(const std::string &path, std::vector<ns::DirEnt> *out);
-  /**
-   * setxattr(2) through the namespace. A value too large to hold inline is
-   * set through the module (after this node's changes land) and the file's
-   * xattrs are refilled on next access.
-   * @param path bare path
-   * @param name attribute name
-   * @param value attribute value
-   * @param flags XATTR_CREATE (1) / XATTR_REPLACE (2)
-   * @return 0, an errno, or kNsUnavailable
-   */
-  int FsSetxattr(const std::string &path, const std::string &name,
-                 const std::string &value, clio::run::u32 flags);
-  /** getxattr(2); 0, ENODATA, an errno, or kNsUnavailable. */
-  int FsGetxattr(const std::string &path, const std::string &name,
-                 std::string *value);
-  /** listxattr(2): names, each NUL-terminated. */
-  int FsListxattr(const std::string &path, std::string *names);
-  /** removexattr(2). */
-  int FsRemovexattr(const std::string &path, const std::string &name);
-  /**
-   * Fill a file's xattrs from the module (a cold miss).
-   * @return 0, ns::kTooBig (a value the segment cannot hold), or an errno
-   */
-  int NsFillXattrs(const std::string &path);
-
-  /**
-   * Wait until everything this node changed in the namespace so far has
-   * been applied at the homes (fsync's namespace half).
-   * @return 0, or EIO when it does not happen within the drain timeout
-   */
-  int FsWaitApplied();
-
-  /**
-   * Fill a path's missing components from the module, top down (a cold
-   * miss: a name this node has never seen).
-   * @param path bare path
-   * @return 0, or an errno
-   */
-  int NsFill(const std::string &path);
-
-  /**
-   * Fill a directory's whole listing and mark it complete.
-   * @param path bare directory path
-   * @return 0, or an errno
-   */
-  int NsFillDir(const std::string &path);
 
   /**
    * Open a file's unsynced-write window (issue #1133) if it is not open:
@@ -1157,161 +786,20 @@ class Client : public clio::cte::core::Client {
    */
   int SyncTagWindow(const clio::cte::core::TagId &tag);
 
-  /** Longest wait for the background namespace drain (ms). */
-  static constexpr double kNsDrainWaitMs = 60000.0;
-
-  // ---- Shared-memory data path (native API and FUSE share it) ----
-
-  /**
-   * Write a file range as page blobs through the CTE client: each page slice
-   * is Client::PutBlob, a copy into the CTE shm cache (no task). A write
-   * that extends the file raises its size in the shared-memory size table
-   * (no task); the filesystem module drains it to the home in the
-   * background.
-   * @param tag the file's tag
-   * @param off file offset
-   * @param buf source bytes
-   * @param count bytes to write
-   * @param size_recorded set false when the size table could not take the
-   *        new size (no table attached / full): the caller must publish it
-   * @return bytes written, or a negative errno (-ENOSPC full store, -ENOMEM,
-   *         else -EIO); bytes stored before a failing page are reported
-   */
-  FsSsize WritePages(const clio::cte::core::TagId &tag, clio::run::u64 off,
-                     const void *buf, size_t count, bool *size_recorded);
-
-  /**
-   * Read one page range through the CTE client: the shm cache when it holds
-   * the range, else a GetBlob task (the fill). Retries the transient answers
-   * of a page whose owner was just declared dead.
-   * @param tag the file's tag
-   * @param cur file offset of the range (inside one page)
-   * @param n bytes to read
-   * @param dst destination
-   * @return 0 read, 1 the page does not exist (a hole: dst untouched), else
-   *         an error code
-   */
-  int ReadPage(const clio::cte::core::TagId &tag, clio::run::u64 cur,
-               clio::run::u64 n, char *dst);
-
-  /**
-   * Read a file range: clamp to the logical size, zero holes, pages through
-   * ReadPage.
-   * @param tag the file's tag
-   * @param path bare path (for the size lookup)
-   * @param off file offset
-   * @param buf destination
-   * @param count bytes requested
-   * @return bytes read (0 at EOF), or a negative errno
-   */
-  FsSsize ReadPages(const clio::cte::core::TagId &tag, const std::string &path,
-                    clio::run::u64 off, void *buf, size_t count);
-
-  /**
-   * Logical size of a file: the shared-memory record (which includes pending
-   * sizes) when it has the file, else a StatSize task raised by the pending
-   * size.
-   * @param tag the file's tag
-   * @param path bare path
-   * @param size receives the size
-   * @return 0, or a negative errno
-   */
-  int FileSizeOf(const clio::cte::core::TagId &tag, const std::string &path,
-                 clio::run::u64 *size);
-
-  /**
-   * @param tag a file's tag
-   * @return the size its page writes raised and the module has not drained
-   *         to the home yet (0 when none, or no table attached)
-   */
-  clio::run::u64 PendingSize(const clio::cte::core::TagId &tag);
-
-  /**
-   * Pending size of the file a path names, through its shared-memory record
-   * (0 when the path has no record or nothing is pending). Read BEFORE a
-   * size request, it is a floor the reply cannot undercut: an entry retired
-   * after this read had already landed at the home.
-   * @param path bare path
-   * @return the pending size, or 0
-   */
-  clio::run::u64 PendingSizeOfPath(const std::string &path);
-
-  /**
-   * Wait until the home holds a file's pending size (fsync, truncate): the
-   * background drain retires the entry; a drain that does not come within
-   * kSizeDrainWaitMs is done here.
-   * @param tag the file's tag
-   * @return 0, or an errno
-   */
-  int WaitSizeDrained(const clio::cte::core::TagId &tag);
-
-  /** Longest wait for the background size drain before publishing here. */
-  static constexpr double kSizeDrainWaitMs = 1000.0;
-
-  /**
-   * stat(2)-shaped query: existence and logical size.
-   *
-   * @param path bare path
-   * @param exists receives whether the file is there
-   * @param size receives the logical size
-   * @return false when the query itself failed (ask again); *exists says
-   *         whether the file is there.
-   */
+  /** Whether getattr reports a path exists, and its size (one task). */
   bool GetAttr(const std::string &path, bool *exists, clio::run::u64 *size) {
-    {
-      ns::Attr a;
-      const int nrc = FsStat(path, &a);
-      if (nrc != kNsUnavailable) {
-        if (nrc == 0) {
-          *exists = true;
-          *size = a.size;
-          return true;
-        }
-        *exists = false;
-        *size = 0;
-        return nrc == ENOENT || nrc == ENOTDIR;
-      }
-    }
-    // Serve from the filesystem's shared-memory mirror when it has the path:
-    // stat(2) is the most frequent metadata call a filesystem sees, and the
-    // record the runtime publishes carries both answers. Writes are
-    // synchronous, so the published size already includes every write(2)
-    // that has returned.
-    if (HasShmCache() || AttachShmCache()) {
-      ShmFileRecord rec;
-      if (TryGetFileRecordShm(path, &rec)) {
-        *exists = rec.Exists();
-        *size = rec.Exists() ? rec.size_ : 0;
-        ShmStatHits().fetch_add(1, std::memory_order_relaxed);
-        return true;
-      }
-    }
-    ShmStatMisses().fetch_add(1, std::memory_order_relaxed);
     auto t = AsyncGetattr(path);
     t.Wait();
-    if (t->GetReturnCode() != 0) {
-      return false;
-    }
-    *exists = (t->exists_ != 0);
-    *size = t->size_;
+    if (t->GetReturnCode() != 0) return false;
+    *exists = t->exists_ != 0;
+    *size = *exists ? t->size_ : 0;
     return true;
   }
 
-  /**
-   * Logical size of `path` (0 when absent).
-   * @param path bare path
-   * @param size receives the size
-   * @return false when the query itself failed
-   */
+  /** @return true and the size of an existing path; false otherwise. */
   bool GetSize(const std::string &path, clio::run::u64 *size) {
     bool exists = false;
-    if (!GetAttr(path, &exists, size)) {
-      return false;
-    }
-    if (!exists) {
-      *size = 0;
-    }
-    return true;
+    return GetAttr(path, &exists, size) && exists;
   }
 
   // =========================================================================
@@ -1551,144 +1039,10 @@ class Client : public clio::cte::core::Client {
     return 0;
   }
 
-  /** Kill switch for the zero-IPC read fast path (diagnostics: forces every
-   *  read through the authoritative RPC so mirror-record corruption can be
-   *  discriminated from store corruption). */
-  static bool ShmReadFastPathEnabled() {
-    static const bool v = [] {
-      const char *e = std::getenv("CLIO_CFS_SHM_READ");
-      return e == nullptr || *e != '0';
-    }();
-    return v;
-  }
-
-  /**
-   * Read committed bytes from shared memory, refusing rather than inventing
-   * anything the shm cache does not hold (the HDF5 VFD's cache-over-file
-   * semantics). Same as TryReadShm: a page the cache does not hold is never
-   * zero-filled, because from this side "not cached" and "a hole" look alike.
-   * @param path bare path
-   * @param off file offset
-   * @param buf destination
-   * @param count bytes to read
-   * @return bytes read, or -1 meaning "not fast-pathable, use the
-   *         authoritative source"
-   */
-  FsSsize TryReadShmResident(const std::string &path, clio::run::u64 off,
-                             void *buf, size_t count) {
-    return TryReadShm(path, off, buf, count);
-  }
-
-  /**
-   * Zero-IPC read of committed bytes: resolves the path to its tag and
-   * logical size in this filesystem pool's shared-memory mirror, then copies
-   * each page out of the data client's shm cache segment
-   * (core::Client::TryGetCached).
-   *
-   * FsSsize, not ssize_t: MSVC has no ssize_t, and this layer's whole
-   * vocabulary was ported to FsSsize/FsOff so it builds on Windows.
-   *
-   * @param path bare path
-   * @param off file offset
-   * @param buf destination
-   * @param count bytes to read
-   * @return bytes read (possibly 0 at EOF), or -1 meaning "not
-   *         fast-pathable" -- NOT an error: mirror absent, path not mirrored,
-   *         pending appends, no shm cache connected, or a page the cache does
-   *         not hold. The caller then uses the task path, which is always
-   *         correct.
-   */
-  FsSsize TryReadShm(const std::string &path, clio::run::u64 off, void *buf,
-                     size_t count) {
-    if (!ShmReadFastPathEnabled()) {
-      return -1;
-    }
-    // Attach lazily, and RETRY when not yet attached: a client can come up
-    // before its pool has been composed, and a one-shot attach would leave
-    // that process on the task path forever.
-    if (!HasShmCache() && !AttachShmCache()) {
-      ShmReadMisses().fetch_add(1, std::memory_order_relaxed);
-      return -1;
-    }
-    auto *cte = Cte();
-    ShmFileRecord rec;
-    bool have = false;
-    if (ns::View *v = Ns()) {
-      // The namespace holds every file this node made, including ones whose
-      // create has not reached the module (and its mirror) yet.
-      ns::Attr a;
-      if (v->Lookup(path, &a) == 0 && a.type == kFsTypeFile) {
-        const clio::cte::core::TagId t = FsUnpack(a.id);
-        rec.tag_id_ = clio::run::UniqueId(t.major_, t.minor_);
-        rec.size_ = std::max(a.size, PendingSize(t));
-        rec.flags_ = kShmFileExists;
-        have = true;
-      }
-    }
-    if (!have) {
-      have = TryGetFileRecordShm(path, &rec) && rec.IsFastPathable();
-    }
-    if (cte->pool_id_.IsNull() || !cte->HasCache() || !have) {
-      ShmReadMisses().fetch_add(1, std::memory_order_relaxed);
-      return -1;
-    }
-    // Clamp to the LOGICAL size: the number the chimod owns and the one POSIX
-    // read() semantics are defined against. The runtime publishes a new size
-    // at the end of the Write handler, before the write() that grew the file
-    // returns, so a properly ordered reader never sees it too small.
-    if (off >= rec.size_) {
-      return 0;  // at or past EOF
-    }
-    const clio::run::u64 want = std::min<clio::run::u64>(count, rec.size_ - off);
-    char *dst = static_cast<char *>(buf);
-    clio::run::u64 done = 0;
-    while (done < want) {
-      const clio::run::u64 cur = off + done;
-      const clio::run::u64 page_off = cur % kFsPageSize;
-      const clio::run::u64 to_read =
-          std::min<clio::run::u64>(kFsPageSize - page_off, want - done);
-      if (!cte->TryGetCached(rec.tag_id_, PageName(cur), page_off, to_read,
-                             dst + done)) {
-        ShmReadMisses().fetch_add(1, std::memory_order_relaxed);
-        return -1;
-      }
-      done += to_read;
-    }
-    ShmReadHits().fetch_add(1, std::memory_order_relaxed);
-    return static_cast<FsSsize>(done);
-  }
-
-  // Zero-IPC read accounting. A silently-disabled fast path and a working one
-  // differ only in latency, which is exactly the failure mode that is easiest
-  // to misdiagnose as "the runtime is slow" -- so make the rate observable.
-  static std::atomic<clio::run::u64> &ShmReadHits() {
-    static std::atomic<clio::run::u64> v{0};
-    return v;
-  }
-  static std::atomic<clio::run::u64> &ShmReadMisses() {
-    static std::atomic<clio::run::u64> v{0};
-    return v;
-  }
-  static std::atomic<clio::run::u64> &ShmStatHits() {
-    static std::atomic<clio::run::u64> v{0};
-    return v;
-  }
-  static std::atomic<clio::run::u64> &ShmStatMisses() {
-    static std::atomic<clio::run::u64> v{0};
-    return v;
-  }
-
 #endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST
  private:
-  // Resolved address of the filesystem cache root in THIS process, or nullptr
-  // when caching is unavailable. Not owned: the runtime owns the segment and
-  // may drop the cache at any time, which is why every read is validated.
-  ShmFsCacheRoot *shm_fs_root_ = nullptr;
-  const ShmDirGenRoot *dir_gen_ = nullptr;  ///< see DirGen()
-  const ShmAttrTableRoot *attr_tab_ = nullptr;  ///< see AttrTable()
-
   // Bound by BindPools from the filesystem pool's own config.
   clio::cte::core::Client data_cte_;
   clio::cte::stream::Client stream_;
@@ -1700,13 +1054,6 @@ class Client : public clio::cte::core::Client {
   mutable std::mutex fd_mu_;
   std::unordered_map<int, OpenFile> fds_;
   int next_fd_ = kCfsFdBase;
-  /** The namespace segment, attached with the mirror (shared by copies
-   *  of this client). */
-  std::shared_ptr<ns::View> ns_view_;
-  /** Data-score rule for page writes (this filesystem's yaml), loaded on
-   *  first write; guarded by fd_mu_. */
-  clio::cte::core::PageScorePolicy page_score_;
-  bool page_score_loaded_ = false;
 #endif
 };
 

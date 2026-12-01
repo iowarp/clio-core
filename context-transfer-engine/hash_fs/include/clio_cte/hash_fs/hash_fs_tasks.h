@@ -526,7 +526,7 @@ inline bool GetRangeRec(const std::string &s, size_t i, clio::run::u32 *a,
 
 /**
  * IdentifyRange: reserve where a node's sealed append generation goes in a
- * file (see SHM_CACHE_DESIGN.md "Appends"). Sent with
+ * file. Sent with
  * PoolQuery::ManyToOne(owner, batch_key = file id): every node's request
  * for the file in a window is folded into one aggregate (AggregateIn appends
  * the member to members_) on the neighborhood leader -- ManyToOne runs
@@ -722,31 +722,18 @@ struct GetattrTask : public clio::run::Task {
   // The volume's flags (kVolume* in fs_inode.h); reported for "/" only, so a
   // client learns the volume's case policy from the volume itself.
   OUT clio::run::u32 volume_flags_;
-  // A directory's reply may be reused by the client while this node's
-  // directory generations (fs_dir_gen.h) still equal these and before
-  // dgen_lease_ms_ (steady ms); dgen_lease_ms_ 0: not reusable.
-  OUT clio::run::u64 dgen_global_;
-  OUT clio::run::u64 dgen_slot_;
-  OUT clio::run::u64 dgen_lease_ms_;
-  OUT clio::run::u32 dgen_slot_idx_;  // ShmDirGenRoot::SlotOf(directory id)
-  // The leaf name's row generation (Runtime::RowGenSlot): a reply, positive
-  // or negative (exists_ == 0), is reusable only while it is unchanged.
-  OUT clio::run::u64 dgen_row_;
-  OUT clio::run::u32 dgen_row_idx_;
   GetattrTask()
       : clio::run::Task(), path_(CTP_MALLOC), exists_(0), is_dir_(0), size_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0), dgen_global_(0), dgen_slot_(0), dgen_lease_ms_(0),
-        dgen_slot_idx_(0), dgen_row_(0), dgen_row_idx_(0) {}
+        volume_flags_(0) {}
   explicit GetattrTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                        const clio::run::PoolQuery &pool_query, const std::string &path)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kGetattr),
         path_(CTP_MALLOC, path), exists_(0), is_dir_(0), size_(0), ino_(0),
         ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0), dgen_global_(0), dgen_slot_(0), dgen_lease_ms_(0),
-        dgen_slot_idx_(0), dgen_row_(0), dgen_row_idx_(0) {}
+        volume_flags_(0) {}
   void Copy(const ctp::ipc::FullPtr<GetattrTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -756,9 +743,6 @@ struct GetattrTask : public clio::run::Task {
     mtime_ = o->mtime_; atime_ = o->atime_; is_symlink_ = o->is_symlink_;
     uid_ = o->uid_; gid_ = o->gid_; mode_ = o->mode_; nlink_ = o->nlink_;
     volume_flags_ = o->volume_flags_;
-    dgen_global_ = o->dgen_global_; dgen_slot_ = o->dgen_slot_;
-    dgen_lease_ms_ = o->dgen_lease_ms_; dgen_slot_idx_ = o->dgen_slot_idx_;
-    dgen_row_ = o->dgen_row_; dgen_row_idx_ = o->dgen_row_idx_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar); ar(path_);
@@ -766,8 +750,7 @@ struct GetattrTask : public clio::run::Task {
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(exists_, is_dir_, size_, ino_, ctime_, mtime_, atime_, is_symlink_,
-       uid_, gid_, mode_, nlink_, volume_flags_, dgen_global_, dgen_slot_,
-       dgen_lease_ms_, dgen_slot_idx_, dgen_row_, dgen_row_idx_);
+       uid_, gid_, mode_, nlink_, volume_flags_);
   }
 };
 
