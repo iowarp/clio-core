@@ -48,8 +48,10 @@
  * append lands between the snapshot and the rewrite.
  */
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -138,9 +140,10 @@ void Runtime::OpenDirJournal(const std::string &path) {
 
 size_t Runtime::ReplayDirJournal() {
   TableBlockState state;
+  std::unordered_set<TableBlockKey, TableBlockKeyHash> on_blob;
   size_t bad = 0;
   const size_t n = dir_log_.Replay(
-      [&state, &bad](FsLogRec t, const std::string &p) {
+      [&state, &on_blob, &bad](FsLogRec t, const std::string &p) {
         if (t == FsLogRec::kBlockImage) {
           InodeTableBlock b;
           if (!DecodeTableBlock(p.data(), p.size(), &b)) {
@@ -148,14 +151,23 @@ size_t Runtime::ReplayDirJournal() {
             return;
           }
           const TableBlockKey key{b.dir_, b.index_};
+          on_blob.erase(key);
           state[key] = std::move(b);
         } else if (t == FsLogRec::kBlockDeltas) {
           bad += ReplayBlockDeltas(p, &state);
-        } else if (t == FsLogRec::kBlockDrop) {
+        } else if (t == FsLogRec::kBlockDrop || t == FsLogRec::kBlockOnBlob) {
           clio::run::u64 dir = 0;
           clio::run::u32 k = 0;
-          if (DecBlockDrop(p, &dir, &k)) state.erase(TableBlockKey{dir, k});
-          else ++bad;
+          if (!DecBlockDrop(p, &dir, &k)) {
+            ++bad;
+            return;
+          }
+          state.erase(TableBlockKey{dir, k});
+          if (t == FsLogRec::kBlockOnBlob) {
+            on_blob.insert(TableBlockKey{dir, k});  // its CTE blob is current
+          } else {
+            on_blob.erase(TableBlockKey{dir, k});
+          }
         }
       });
   if (bad != 0) {
@@ -170,6 +182,10 @@ size_t Runtime::ReplayDirJournal() {
   for (const auto &kv : state) {
     journaled_[kv.first] = EncodeTableBlock(kv.second, true);
   }
+  // Blocks a compaction kept only by key: they load from their blob, as
+  // after any restart (not an ordinary reload).
+  evicted_blocks_.clear();
+  for (const TableBlockKey &key : on_blob) evicted_blocks_[key] = EvictMark();
   return n;
 }
 
@@ -188,6 +204,15 @@ void Runtime::CompactDirJournalLocked() {
       recs.emplace_back(FsLogRec::kBlockImage,
                         EncodeTableBlock(kv.second->blk_, true));
     }
+    // Evicted blocks: their CTE blob is current (only clean blocks leave
+    // memory), so the journal keeps just their key.
+    for (const auto &kv : evicted_blocks_) {
+      if (journaled_.count(kv.first) != 0 || blocks_.count(kv.first) != 0) {
+        continue;
+      }
+      recs.emplace_back(FsLogRec::kBlockOnBlob,
+                        EncBlockDrop(kv.first.dir_, kv.first.index_));
+    }
   }
   if (!dir_log_.Rewrite(recs)) {
     HLOG(kError, "filesystem: compacting the directory journal failed; it "
@@ -195,12 +220,23 @@ void Runtime::CompactDirJournalLocked() {
   }
 }
 
+clio::run::u64 Runtime::DirJournalCompactBytes() {
+  static const clio::run::u64 v = []() -> clio::run::u64 {
+    const char *e = std::getenv("CLIO_HASH_FS_JOURNAL_COMPACT_KB");
+    if (e == nullptr || *e == '\0') return kDirJournalCompactBytes;
+    const unsigned long long kb = std::strtoull(e, nullptr, 10);
+    return kb == 0 ? kDirJournalCompactBytes
+                   : static_cast<clio::run::u64>(kb) << 10;
+  }();
+  return v;
+}
+
 int Runtime::JournalAppend(FsLogRec type, const std::string &payload) {
   std::lock_guard<std::mutex> g(dir_log_mu_);
   if (!dir_log_.Append(type, payload)) {
     return errno == ENOSPC ? ENOSPC : EIO;
   }
-  if (dir_log_.BytesSinceCompact() > kDirJournalCompactBytes) {
+  if (dir_log_.BytesSinceCompact() > DirJournalCompactBytes()) {
     CompactDirJournalLocked();
   }
   return 0;
@@ -216,6 +252,7 @@ int Runtime::JournalDropBlock(clio::run::u64 dir, clio::run::u32 k) {
   const TableBlockKey key{dir, k};
   std::lock_guard<std::mutex> g(ns_mu_);
   journaled_.erase(key);
+  evicted_blocks_.erase(key);
   auto it = blocks_.find(key);
   if (it != blocks_.end() && it->second->home_ && it->second->blk_.sealed_) {
     blocks_.erase(it);
@@ -330,6 +367,11 @@ void Runtime::JournaledHomeKeys(std::vector<TableBlockKey> *out) {
   for (const auto &kv : journaled_) out->push_back(kv.first);
   for (const auto &kv : blocks_) {
     if (kv.second->home_ && journaled_.count(kv.first) == 0) {
+      out->push_back(kv.first);
+    }
+  }
+  for (const auto &kv : evicted_blocks_) {
+    if (journaled_.count(kv.first) == 0 && blocks_.count(kv.first) == 0) {
       out->push_back(kv.first);
     }
   }

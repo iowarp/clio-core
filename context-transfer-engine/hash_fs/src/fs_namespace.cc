@@ -274,6 +274,7 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
     // image, and the healed home adopted it (safe_nodes_stop_and_restart
     // lost every entry of '/').
     CLIO_CO_AWAIT(WriteDeferredImages());
+    EvictHomeItems();  // the home cache's budget (at most once a second)
   } else if (!DecReq(task->req_.str(), &req)) {
     resp.rc_ = EINVAL;
   } else {
@@ -486,7 +487,9 @@ clio::run::TaskResume Runtime::MintIdReady(clio::run::u32 home,
 std::shared_ptr<Runtime::InodeState> Runtime::FindInode(clio::run::u64 packed) {
   std::lock_guard<std::mutex> g(meta_mu_);
   auto it = inodes_.find(packed);
-  return it == inodes_.end() ? nullptr : it->second;
+  if (it == inodes_.end()) return nullptr;
+  it->second->last_use_ms_ = SteadyMs();  // the home cache's LRU
+  return it->second;
 }
 
 void Runtime::InodeAttrLocked(const InodeState &fi, FsAttr *attr) {
@@ -539,6 +542,8 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
     orphans_dirty_ = true;  // it leaves the orphan record
   }
   inodes_.erase(packed);
+  evicted_inodes_.erase(packed);
+  reconciled_recs_.erase(packed);
   // Its record still reads nlink 1 until the purge deletes it: an open
   // racing the rename that dropped it must not load it back (#1150).
   dying_.insert(packed);

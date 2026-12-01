@@ -79,6 +79,9 @@ enum class FsLogRec : clio::run::u32 {
   kBlockImage = 9,    /**< a directory block's whole durable image */
   kBlockDeltas = 10,  /**< EncodeDirDeltas of a block's committed changes */
   kBlockDrop = 11,    /**< a directory block was deleted (rmdir) */
+  /** A block evicted from its home's memory: no image here, its CTE blob
+   *  is current (a compaction writes this instead of the image). */
+  kBlockOnBlob = 12,
 };
 
 /** One container's append-only metadata log (a typed RecordLog). */

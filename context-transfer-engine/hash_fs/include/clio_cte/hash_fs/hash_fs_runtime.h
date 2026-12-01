@@ -470,6 +470,9 @@ class Runtime : public clio::run::Container {
     /** Wall time (ns) of the last explicit mtime set (utimens); a size push
      *  for a write before it keeps that mtime. Not persisted. */
     clio::run::u64 mtime_set_ns_ = 0;
+    /** Steady ms of its last use (FindInode, a load). The memory budget
+     *  evicts the least recently used clean inodes first. */
+    clio::run::u64 last_use_ms_ = 0;
   };
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
@@ -527,6 +530,9 @@ class Runtime : public clio::run::Container {
      *  for a lease period, so they expire and leave memory (a copy is a
      *  cache: the next use fetches it again). New copies start used. */
     bool used_since_renew_ = true;
+    /** Home: steady ms of its last use (FindCachedBlock, a load). The
+     *  memory budget evicts the least recently used clean blocks first. */
+    clio::run::u64 last_use_ms_ = 0;
     /** Copy: the registration number the home gave this copy when it was
      *  last fetched or revalidated (the home's holders_ entry). A row
      *  mutation names it, so the home hands the change back in its reply
@@ -628,6 +634,193 @@ class Runtime : public clio::run::Container {
                      TableBlockKeyHash> handback_;
   /** Steady ms of the journal's last periodic fsync. */
   clio::run::u64 dir_log_synced_ms_ = 0;
+
+  // ---- bounded home cache (fs_home_cache.cc) ----
+  /**
+   * What a home remembers of an item it evicted. Every evicted item was
+   * clean (its blob or record holds all of it) and held by no live lease,
+   * so reloading it in the same membership epoch is an ordinary load: no
+   * incarnation jump, no resync of unknown holders, no stand-in fetch.
+   */
+  struct EvictMark {
+    clio::run::u64 version_ = 0;  ///< block version / inode push_seq_
+    clio::run::u64 epoch_ = 0;    ///< membership epoch at eviction
+    /** Reload may skip the restart steps (false: replayed from the
+     *  journal, or the item's holders were unknown when evicted). */
+    bool ordinary_ = false;
+    std::string mirror_path_;  ///< inodes: the SHM mirror key it had
+  };
+  /** Home blocks evicted and not loaded since (ns_mu_). With the
+   *  directory journal this is also the journal's index of blocks whose
+   *  CTE blob is current (kBlockOnBlob), so a compaction keeps them. */
+  std::unordered_map<TableBlockKey, EvictMark, TableBlockKeyHash>
+      evicted_blocks_;
+  /** Home inodes evicted and not loaded since, when a reload needs the mark
+   *  (multi-node, or an SHM mirror key to restore) (meta_mu_). */
+  std::unordered_map<clio::run::u64, EvictMark> evicted_inodes_;
+  /** Steady ms of the last eviction sweep. */
+  std::atomic<clio::run::u64> evict_sweep_ms_{0};
+  /** Estimated bytes of home items at the last sweep. */
+  std::atomic<clio::run::u64> home_cache_bytes_{0};
+  /** Items evicted since start (blocks, inodes) and last logged totals. */
+  std::atomic<clio::run::u64> evicted_block_total_{0};
+  std::atomic<clio::run::u64> evicted_inode_total_{0};
+  clio::run::u64 evict_logged_ms_ = 0;
+  /** Sweep period (ms): eviction runs at most this often. */
+  static constexpr clio::run::u64 kEvictSweepMs = 1000;
+  /** An item used this recently (ms) is never evicted: a caller may be
+   *  between loading it and looking it up again. */
+  static constexpr clio::run::u64 kEvictIdleMs = 5000;
+  /** One candidate for eviction. */
+  struct EvictCand {
+    clio::run::u64 last_use_ms_ = 0;
+    clio::run::u64 bytes_ = 0;
+    bool inode_ = false;
+    TableBlockKey key_;
+    clio::run::u64 id_ = 0;
+  };
+  /**
+   * The home cache's byte budget: CLIO_HASH_FS_CACHE_MB (default 256; 0
+   * evicts every clean, idle item).
+   * @return bytes
+   */
+  static clio::run::u64 HomeCacheBudget();
+  /**
+   * Estimated memory of a home block.
+   * @param s the block
+   * @return bytes
+   */
+  static clio::run::u64 BlockBytes(const TableBlockSlot &s);
+  /**
+   * Estimated memory of a home inode.
+   * @param fi the inode
+   * @return bytes
+   */
+  static clio::run::u64 InodeBytes(const InodeState &fi);
+  /**
+   * Whether a home block may leave memory (ns_mu_ held): clean (its blob
+   * holds every change), idle, referenced only by blocks_, no live lease,
+   * nothing owed or in flight.
+   * @param key the block
+   * @param sp its slot
+   * @param now steady ms
+   * @param why receives the reason it is kept (a static string), if given
+   * @return true when evictable
+   */
+  bool EvictableBlockLocked(const TableBlockKey &key,
+                            const std::shared_ptr<TableBlockSlot> &sp,
+                            clio::run::u64 now, const char **why = nullptr);
+  /**
+   * Whether a home inode may leave memory (meta_mu_ held): its record is
+   * current, it is idle, unopened, referenced only by inodes_, and no
+   * holder's lease is live.
+   * @param id packed inode id
+   * @param sp its state
+   * @param now steady ms
+   * @param busy ids with an xattr change or append range in flight
+   * @param why receives the reason it is kept (a static string), if given
+   * @return true when evictable
+   */
+  bool EvictableInodeLocked(clio::run::u64 id,
+                            const std::shared_ptr<InodeState> &sp,
+                            clio::run::u64 now,
+                            const std::unordered_set<clio::run::u64> &busy,
+                            const char **why = nullptr);
+  /**
+   * Whether every holder's lease has run out (a holder with no recorded
+   * lease counts as live).
+   * @param holders registered holders
+   * @param leases their lease deadlines (steady ms)
+   * @param now steady ms
+   * @return true when none is live
+   */
+  static bool NoLiveLease(
+      const std::map<clio::run::u32, clio::run::u64> &holders,
+      const std::map<clio::run::u32, clio::run::u64> &leases,
+      clio::run::u64 now);
+  /**
+   * Periodic (kTableBgImage tick, at most every kEvictSweepMs): when home
+   * items exceed the budget, evict the least recently used evictable ones
+   * down to 90% of it, and prune expired hand-back images.
+   */
+  void EvictHomeItems();
+  /**
+   * Add every home block's estimated bytes to the total and collect the
+   * evictable ones (takes ns_mu_).
+   * @param now steady ms
+   * @param cands receives candidates
+   * @param kept counts the items kept, by reason
+   * @param owed receives blocks kept only for a missing CTE image
+   * @return estimated bytes of home blocks and replayed journal images
+   */
+  clio::run::u64 CollectBlockCands(clio::run::u64 now,
+                                   std::vector<EvictCand> *cands,
+                                   std::map<std::string, size_t> *kept,
+                                   std::vector<TableBlockKey> *owed);
+  /**
+   * Inode counterpart of CollectBlockCands (takes meta_mu_).
+   * @param now steady ms
+   * @param busy ids with an xattr change or append range in flight
+   * @param cands receives candidates
+   * @param kept counts the items kept, by reason
+   * @return estimated bytes of home inodes
+   */
+  clio::run::u64 CollectInodeCands(
+      clio::run::u64 now, const std::unordered_set<clio::run::u64> &busy,
+      std::vector<EvictCand> *cands, std::map<std::string, size_t> *kept);
+  /**
+   * Ids with an xattr change or append range in flight (takes xattr_mu_
+   * and append_mu_, one at a time).
+   * @return the ids
+   */
+  std::unordered_set<clio::run::u64> BusyInodeIds();
+  /**
+   * Evict the given blocks that are still evictable (takes ns_mu_).
+   * @param keys blocks chosen by the sweep
+   * @param now steady ms
+   * @return how many left memory
+   */
+  size_t EvictBlocks(const std::vector<TableBlockKey> &keys,
+                     clio::run::u64 now);
+  /**
+   * Evict the given inodes that are still evictable (takes meta_mu_).
+   * @param ids inodes chosen by the sweep
+   * @param now steady ms
+   * @param busy ids with an xattr change or append range in flight
+   * @return how many left memory
+   */
+  size_t EvictInodes(const std::vector<clio::run::u64> &ids,
+                     clio::run::u64 now,
+                     const std::unordered_set<clio::run::u64> &busy);
+  /**
+   * Whether a home block being loaded was evicted cleanly in this
+   * membership epoch at exactly this version (ns_mu_ taken): then the load
+   * is ordinary, with no restart steps.
+   * @param key the block
+   * @param version the version the load read
+   * @param marked set to whether any eviction mark exists
+   * @return true for an ordinary reload
+   */
+  bool OrdinaryBlockReload(const TableBlockKey &key, clio::run::u64 version,
+                           bool *marked);
+  /**
+   * Whether a home inode about to load was evicted cleanly in this
+   * membership epoch (meta_mu_ taken).
+   * @param id packed inode id
+   * @return true for an ordinary reload (skip the stand-in fetch)
+   */
+  bool OrdinaryInodeReload(clio::run::u64 id);
+  /**
+   * Apply and drop an inode's eviction mark as it is installed (meta_mu_
+   * held): restore its mirror key, and on an ordinary reload clear
+   * holders_unknown_ and keep push_seq_ from going backwards.
+   * @param id packed inode id
+   * @param fi the loaded state
+   */
+  void ApplyInodeMarkLocked(clio::run::u64 id, InodeState *fi);
+  /** Forget that evicted items may reload without the restart steps (a
+   *  rejoin notice: a stand-in may have changed them). */
+  void DistrustEvictMarks();
 
   // ---- inode attribute cache (inodes homed elsewhere) ----
   /** A cached stat of an inode homed on another container. */
@@ -955,8 +1148,20 @@ class Runtime : public clio::run::Container {
    * @return the container id (0 on one container)
    */
   clio::run::u32 NaturalBlockOwner(clio::run::u64 dir, clio::run::u32 k);
-  /** kTableMirrorRam: keep the image if newer than the one held. */
+  /** kTableMirrorRam flag: the home's CTE image reached req.b_, so drop
+   *  the mirror if it is not newer (bounds ram_mirror_). */
+  static constexpr clio::run::u32 kRamMirrorDrop = 1u << 30;
+  /** kTableMirrorRam: keep the image if newer than the one held, or with
+   *  kRamMirrorDrop, drop one the CTE image has caught up with. */
   int ApplyRamMirror(const FsReq &req);
+  /**
+   * Tell the failover successor its RAM mirror of a block is redundant:
+   * this home's CTE image reached `version` (best effort).
+   * @param key the block
+   * @param version the version now in the CTE image
+   */
+  clio::run::TaskResume DropSuccessorMirror(TableBlockKey key,
+                                            clio::run::u64 version);
   /**
    * The RAM-mirrored image of a block, when newer than `have_version`.
    * @param out receives it
@@ -1186,6 +1391,13 @@ class Runtime : public clio::run::Container {
   void JournaledHomeKeys(std::vector<TableBlockKey> *out);
   /** Journal size that triggers a compaction (bytes). */
   static constexpr clio::run::u64 kDirJournalCompactBytes = 64ull << 20;
+  /**
+   * The journal size that triggers a compaction: kDirJournalCompactBytes,
+   * or CLIO_HASH_FS_JOURNAL_COMPACT_KB (tests use a small value so a
+   * compaction runs while blocks are evicted).
+   * @return bytes
+   */
+  static clio::run::u64 DirJournalCompactBytes();
   /** Longest a journal record waits for its fsync on the drain tick (ms). */
   static constexpr clio::run::u64 kDirJournalSyncMs = 1000;
   /**

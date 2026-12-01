@@ -52,9 +52,13 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -88,6 +92,12 @@ constexpr const char *kRenameSrc = "clio::/persist_rename_src.bin";
 constexpr const char *kRenameDst = "clio::/persist_renamed.bin";
 constexpr const char *kUnsynced = "clio::/persist_unsynced.bin";
 constexpr const char *kVisible = "clio::/persist_visible.bin";
+
+/** Eviction cycle: directories and files per directory. */
+constexpr int kEvictDirs = 3;
+constexpr int kEvictFiles = 60;
+/** Long enough for an idle item to pass kEvictIdleMs and be swept. */
+constexpr int kEvictWaitMs = 9000;
 
 /** Env var naming the phase a child runs ("write" or "verify"). */
 constexpr const char *kPhaseEnv = "CLIO_PERSIST_PHASE";
@@ -308,6 +318,143 @@ void CheckFile(clio::cte::hash_fs::Client *cfs, const std::string &path,
   REQUIRE(cfs->CloseFd(fd) == 0);
 }
 
+/**
+ * Path of one file of the eviction cycle.
+ * @param d directory number
+ * @param name file name
+ * @return clio:: path
+ */
+std::string EvictPath(int d, const std::string &name) {
+  return "clio::/ev/d" + std::to_string(d) + "/" + name;
+}
+
+/**
+ * The names the eviction cycle leaves in directory `d`: f0..f59 minus the
+ * unlinked f0..f9, minus f10..f19 moved to d0 as m<dir>_<i> (in d0), plus
+ * n0..n9, plus "last" in d0.
+ * @param d directory number
+ * @return expected names
+ */
+std::set<std::string> EvictExpected(int d) {
+  std::set<std::string> want;
+  for (int i = 20; i < kEvictFiles; ++i) want.insert("f" + std::to_string(i));
+  for (int i = 0; i < 10; ++i) want.insert("n" + std::to_string(i));
+  if (d == 0) {
+    for (int s = 0; s < kEvictDirs; ++s) {
+      for (int i = 10; i < 20; ++i) {
+        want.insert("m" + std::to_string(s) + "_" + std::to_string(i));
+      }
+    }
+    want.insert("last");
+  }
+  return want;
+}
+
+/**
+ * The names a directory lists, as bare names ("." and ".." left out).
+ * @param cfs filesystem client
+ * @param path clio:: path
+ * @return names
+ */
+std::set<std::string> ListNames(clio::cte::hash_fs::Client *cfs,
+                                const std::string &path) {
+  std::vector<std::string> v;
+  REQUIRE(cfs->ReaddirPath(path, &v) == 0);
+  std::set<std::string> out;
+  for (const std::string &e : v) {
+    // Entries come back as full paths: keep the last component.
+    const size_t slash = e.find_last_of('/');
+    const std::string n = slash == std::string::npos ? e : e.substr(slash + 1);
+    if (!n.empty() && n != "." && n != "..") out.insert(n);
+  }
+  return out;
+}
+
+/**
+ * Require a directory to list exactly `want`, naming what differs.
+ * @param cfs filesystem client
+ * @param path clio:: path
+ * @param want expected names
+ */
+void RequireListing(clio::cte::hash_fs::Client *cfs, const std::string &path,
+                    const std::set<std::string> &want) {
+  const std::set<std::string> got = ListNames(cfs, path);
+  std::string missing, extra;
+  for (const std::string &n : want) {
+    if (got.count(n) == 0) missing += " " + n;
+  }
+  for (const std::string &n : got) {
+    if (want.count(n) == 0) extra += " " + n;
+  }
+  INFO(path << ": " << got.size() << " listed, " << want.size()
+            << " expected; missing:" << missing << "; extra:" << extra);
+  REQUIRE(got == want);
+}
+
+/**
+ * Create a directory through the namespace task.
+ * @param cfs filesystem client
+ * @param path bare path
+ */
+void MkdirTask(clio::cte::hash_fs::Client *cfs, const std::string &path) {
+  auto t = cfs->AsyncMkdir(path);
+  t.Wait();
+  INFO("mkdir " << path << " rc " << t->GetReturnCode());
+  REQUIRE(t->GetReturnCode() == 0);
+}
+
+/** Every directory of the eviction cycle lists what it should. */
+void CheckEvictTree(clio::cte::hash_fs::Client *cfs) {
+  for (int d = 0; d < kEvictDirs; ++d) {
+    INFO("listing d" << d);
+    RequireListing(cfs, "clio::/ev/d" + std::to_string(d), EvictExpected(d));
+  }
+  CheckFile(cfs, EvictPath(0, "f42"), Pattern(100, 42));
+  CheckFile(cfs, EvictPath(0, "m1_15"), Pattern(100, 15));
+  CheckFile(cfs, EvictPath(2, "n3"), Pattern(100, 3));
+}
+
+/**
+ * Child: build a tree, let the home cache (budget 0) evict it, then
+ * change it so every block and inode is reloaded, let it be evicted
+ * again, and force a journal compaction (the last create).
+ */
+void EvictWritePhase(clio::cte::hash_fs::Client *cfs) {
+  MkdirTask(cfs, "/ev");
+  for (int d = 0; d < kEvictDirs; ++d) {
+    MkdirTask(cfs, "/ev/d" + std::to_string(d));
+    for (int i = 0; i < kEvictFiles; ++i) {
+      WriteFile(cfs, EvictPath(d, "f" + std::to_string(i)), Pattern(100, i),
+                true);
+    }
+  }
+  REQUIRE(cfs->SyncMetaDurable() == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(kEvictWaitMs));
+  for (int d = 0; d < kEvictDirs; ++d) {
+    std::set<std::string> all;
+    for (int i = 0; i < kEvictFiles; ++i) all.insert("f" + std::to_string(i));
+    RequireListing(cfs, "clio::/ev/d" + std::to_string(d), all);
+    for (int i = 0; i < 10; ++i) {
+      REQUIRE(cfs->RemovePath(EvictPath(d, "f" + std::to_string(i))) == 0);
+    }
+    for (int i = 10; i < 20; ++i) {
+      REQUIRE(cfs->RenamePath(
+                  EvictPath(d, "f" + std::to_string(i)),
+                  EvictPath(0, "m" + std::to_string(d) + "_" +
+                                   std::to_string(i))) == 0);
+    }
+    for (int i = 0; i < 10; ++i) {
+      WriteFile(cfs, EvictPath(d, "n" + std::to_string(i)), Pattern(100, i),
+                true);
+    }
+  }
+  REQUIRE(cfs->SyncMetaDurable() == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(kEvictWaitMs));
+  WriteFile(cfs, EvictPath(0, "last"), Pattern(100, 7), true);
+  REQUIRE(cfs->SyncMetaDurable() == 0);
+  CheckEvictTree(cfs);
+}
+
 /** Child: write every file. Synced files are fsynced; one is not. */
 void WritePhase(clio::cte::hash_fs::Client *cfs) {
   // Native writes take the shared-memory page path: every page slice is a
@@ -441,9 +588,116 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "evict_write") {
+    EvictWritePhase(cfs);
+  } else if (phase == "evict_verify") {
+    CheckEvictTree(cfs);
   } else {
     VerifyPhase(cfs);
   }
+}
+
+/**
+ * Whether a log file contains a line.
+ * @param path log file
+ * @param needle text to find
+ * @return true when found
+ */
+bool LogHas(const fs::path &path, const std::string &needle) {
+  std::ifstream in(path);
+  std::string line;
+  bool found = false;
+  while (std::getline(in, line)) {
+    if (line.find(needle) == std::string::npos) continue;
+    std::cout << "  log| " << line << std::endl;  // the evidence, for a reader
+    found = true;
+  }
+  return found;
+}
+
+/**
+ * The largest "(B and I since start)" eviction totals the runtime logged.
+ * @param path runtime log
+ * @param blocks receives the block total
+ * @param inodes receives the inode total
+ */
+void EvictTotals(const fs::path &path, unsigned long *blocks,
+                 unsigned long *inodes) {
+  *blocks = *inodes = 0;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.find("home cache over budget") == std::string::npos) continue;
+    const size_t end = line.find(" since start)");
+    const size_t open = line.rfind('(', end);
+    if (end == std::string::npos || open == std::string::npos) continue;
+    unsigned long b = 0, i = 0;
+    if (std::sscanf(line.c_str() + open, "(%lu and %lu", &b, &i) == 2) {
+      *blocks = std::max(*blocks, b);
+      *inodes = std::max(*inodes, i);
+    }
+  }
+}
+
+/**
+ * Driver: run the eviction cycle on a home cache with no budget (every
+ * clean, idle block and inode leaves memory), kill the runtime, restart it
+ * and check the tree. The namespace is served by tasks (no shared-memory
+ * namespace), so every lookup goes through the home's blocks and inodes.
+ */
+void RunEvictCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_HASH_FS_CACHE_MB", "0", 1);
+  ctp::SystemInfo::Setenv("CLIO_HASH_FS_JOURNAL_COMPACT_KB", "1", 1);
+  ctp::SystemInfo::Setenv("CLIO_CFS_SHM_NAMESPACE", "0", 1);
+  ctp::SystemInfo::Setenv("CLIO_TRACE_DIRBLOCK", "1", 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("evict_write", work) == 0);
+    server.Stop();  // killed: the journal and blobs must hold the tree
+  }
+  INFO("runtime log: " << (work / "runtime_first.log").string());
+  {
+    // Every directory block (/, /ev, /ev/d*) and every file left memory at
+    // least once (the runtime traces each sweep under CLIO_TRACE_DIRBLOCK).
+    unsigned long blocks = 0, inodes = 0;
+    EvictTotals(work / "runtime_first.log", &blocks, &inodes);
+    std::cout << "  evicted " << blocks << " block(s), " << inodes
+              << " inode(s)" << std::endl;
+    REQUIRE(blocks >= static_cast<unsigned long>(kEvictDirs + 2));
+    REQUIRE(inodes >= static_cast<unsigned long>(kEvictDirs * kEvictFiles));
+  }
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_recovered.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("evict_verify", work) == 0);
+    (void)LogHas(work / "runtime_recovered.log", "directory journal");
+    const std::string log = (work / "stop2.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  for (const char *v : {"CLIO_TEST_SERVER_LOG", "CLIO_HASH_FS_CACHE_MB",
+                        "CLIO_HASH_FS_JOURNAL_COMPACT_KB",
+                        "CLIO_CFS_SHM_NAMESPACE", "CLIO_TRACE_DIRBLOCK"}) {
+    ctp::SystemInfo::Unsetenv(v);
+  }
+  fs::remove_all(work);
 }
 
 TEST_CASE("cfs persistent config: files survive a graceful stop",
@@ -454,6 +708,11 @@ TEST_CASE("cfs persistent config: files survive a graceful stop",
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/false);
+}
+
+TEST_CASE("hash_fs home cache: evicted blocks and inodes reload and survive a crash",
+          "[cfs][persist][evict]") {
+  RunEvictCycle();
 }
 
 SIMPLE_TEST_MAIN()

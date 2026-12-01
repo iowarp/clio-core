@@ -1069,3 +1069,13 @@ compose:
   #   CLIO_SINGLE_FS_TIMEOUT_S=3600    kernel entry/attr cache timeout
   #   CLIO_SINGLE_FS_WRITEBACK_CACHE=1 the kernel writeback cache (0: off)
   #   CLIO_SINGLE_FS_STATS_S=0         log a cache/free stats line this often
+
+  # === hash_fs home cache (context-transfer-engine/hash_fs) ===
+  # Each hash_fs container keeps the directory blocks and inodes it is home
+  # for in memory only up to a byte budget; past it, clean items held by no
+  # live lease are evicted (least recently used first) and reloaded from
+  # their CTE blob or record on demand. Runtime environment:
+  #   CLIO_HASH_FS_CACHE_MB=256        budget per container (0: evict every
+  #                                    clean, idle item)
+  #   CLIO_HASH_FS_JOURNAL_COMPACT_KB  directory-journal size that triggers a
+  #                                    compaction (default 65536; tests only)

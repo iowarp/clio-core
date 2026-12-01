@@ -132,6 +132,7 @@ clio::run::TaskResume Runtime::CreateInodeRecord(
   if (InodeOwner(packed) == container_id_) {
     // Homed here: resident at once. The record is stored, nothing is dirty.
     std::lock_guard<std::mutex> g(meta_mu_);
+    fi->last_use_ms_ = SteadyMs();
     if (inodes_.count(packed) == 0) inodes_[packed] = fi;
   }
   CLIO_CO_RETURN;
@@ -554,6 +555,9 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       }
       if (src == 0) {
         inode_store_failed_ms_.erase(w.packed);
+        // The record is now this container's: a reload has nothing of
+        // another's to reconcile.
+        reconciled_recs_.erase(w.packed);
         auto sit = inode_dirty_seq_.find(w.packed);
         if (inode_dirty_.count(w.packed) == 0 &&
             sit != inode_dirty_seq_.end() && sit->second == w.seq) {
@@ -890,7 +894,10 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
       CLIO_CO_RETURN;
     }
   }
-  if (InodeHome(packed) == container_id_ && NumContainers() > 1) {
+  if (InodeHome(packed) == container_id_ && NumContainers() > 1 &&
+      !OrdinaryInodeReload(packed)) {
+    // (An inode this home evicted cleanly in this membership epoch skips
+    // this: no stand-in served it since.)
     // While this node was down (or cut off) its successor served the inode
     // and stored every record it wrote -- creates included -- in ITS core:
     // tag xattrs are not blobs, so replication never hands them back. Left
@@ -993,6 +1000,8 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   std::lock_guard<std::mutex> lk(meta_mu_);
   // Dropped while the record was being read: it stays gone (#1150).
   if (dying_.count(packed) != 0) CLIO_CO_RETURN;
+  ApplyInodeMarkLocked(packed, fi.get());
+  fi->last_use_ms_ = SteadyMs();
   inodes_.emplace(packed, fi);  // a racing loader may have won: keep it
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
