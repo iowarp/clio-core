@@ -20,8 +20,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kMonitor = 9;
 // single_fs-specific methods
 GLOBAL_CROSS_CONST clio::run::u32 kDrain = 10;
 GLOBAL_CROSS_CONST clio::run::u32 kSync = 11;
+GLOBAL_CROSS_CONST clio::run::u32 kNsOp = 12;
 
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 12;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 13;
 
 inline const std::vector<std::string>& GetMethodNames() {
   static const std::vector<std::string> names = [] {
@@ -31,6 +32,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[9] = "Monitor";
     v[10] = "Drain";
     v[11] = "Sync";
+    v[12] = "NsOp";
     return v;
   }();
   return names;

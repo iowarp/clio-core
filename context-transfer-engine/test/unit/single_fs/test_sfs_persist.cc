@@ -63,6 +63,7 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_cte/single_fs/single_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -82,6 +83,10 @@ constexpr const char *kPhaseEnv = "CLIO_SFS_PERSIST_PHASE";
 constexpr const char *kExpectTornEnv = "CLIO_SFS_EXPECT_TORN";
 /** The driver's id file: phases hand an inode id to the next phase. */
 constexpr const char *kIdFileEnv = "CLIO_SFS_ID_FILE";
+/** hash_fs tests: the number of single_fs instances the config composes. */
+constexpr const char *kHashInstancesEnv = "SFS_TEST_HASH_INSTANCES";
+/** Instances in the hash_fs test. */
+constexpr int kHashInstances = 3;
 /** Env var: parent directory of the test's storage (optional). */
 constexpr const char *kStorageEnv = "SFS_TEST_STORAGE_DIR";
 /** Env var: the daemon's port (optional; else derived from the pid). */
@@ -174,6 +179,24 @@ std::string WriteConfig(const fs::path &work) {
        "    checkpoint_records: 1500\n"
        "    checkpoint_ms: 300\n"
        "    journal_sync_ms: 50\n";
+  // hash_fs tests: more single_fs instances on the same core, instance k at
+  // pool 580.k (the first pool is instance 0).
+  const std::string nh = ctp::SystemInfo::Getenv(kHashInstancesEnv);
+  const int n = nh.empty() ? 1 : std::atoi(nh.c_str());
+  for (int k = 1; k < n; ++k) {
+    f << "  - mod_name: clio_cte_single_fs\n"
+         "    pool_name: sfs_ns_" << k << "\n"
+         "    pool_query: local\n"
+         "    pool_id: \"580." << k << "\"\n"
+         "    core_pool_id: \"" << kCorePoolId << "\"\n"
+         "    instance: " << k << "\n"
+         "    max_inodes: 16384\n"
+         "    max_dentries: 16384\n"
+         "    log_bytes: 4194304\n"
+         "    checkpoint_records: 1500\n"
+         "    checkpoint_ms: 300\n"
+         "    journal_sync_ms: 50\n";
+  }
   return yaml;
 }
 
@@ -874,6 +897,265 @@ void MtExtendChild(sfs::Client *c, ns::View &v) {
 }
 
 /**
+ * Run one NsOpTask on this node's instance through the runtime (the path
+ * hash_fs takes to another node) and wait for it.
+ * @param c the client
+ * @param t the filled task
+ * @return the task after it completed
+ */
+clio::run::Future<sfs::NsOpTask> RunNsOp(sfs::Client *c,
+                                         clio::run::shared_ptr<sfs::NsOpTask> t) {
+  auto f = c->SendNsOp(t);
+  f.Wait();
+  REQUIRE(f->GetReturnCode() == 0);
+  return f;
+}
+
+/**
+ * Child, the instance primitives as runtime tasks (NsOpTask): every op
+ * agrees with the shared-memory view it changes.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void NsOpChild(sfs::Client *c, ns::View &v) {
+  const auto q = clio::run::PoolQuery::Local();
+  const u64 root = ns::RootInodeId(v.Instance());
+  auto t = c->NewNsOp(q, sfs::kNsCreateAt);
+  t->parent_ = root;
+  t->name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string("d"));
+  t->type_ = ns::kSfsTypeDir;
+  t->mode_ = 0750;
+  t->excl_ = 1;
+  t->now_ = 5;
+  auto f = RunNsOp(c, t);
+  REQUIRE(f->err_ == 0);
+  REQUIRE(f->created_ == 1);
+  const u64 dir = f->attr_.id;
+  REQUIRE(f->attr_.type == ns::kSfsTypeDir);
+  ns::Attr a;
+  REQUIRE(v.Lookup("/d", &a) == 0);
+  REQUIRE(a.id == dir);
+  REQUIRE(a.mode == 0750);
+  // Files under it, then the duplicate.
+  const std::vector<std::pair<std::string, clio::run::u32>> creates = {
+      {"x", 0}, {"y", 0}, {"x", EEXIST}};
+  for (const auto &[n, want] : creates) {
+    auto c1 = c->NewNsOp(q, sfs::kNsCreateAt);
+    c1->parent_ = dir;
+    c1->name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, n);
+    c1->type_ = ns::kSfsTypeFile;
+    c1->mode_ = 0644;
+    c1->excl_ = 1;
+    c1->now_ = 6;
+    auto g = RunNsOp(c, c1);
+    REQUIRE(g->err_ == want);
+    REQUIRE(g->created_ == (want == 0 ? 1u : 0u));
+  }
+  auto get = c->NewNsOp(q, sfs::kNsEntryGet);
+  get->parent_ = dir;
+  get->name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string("y"));
+  auto gy = RunNsOp(c, get);
+  REQUIRE(gy->err_ == 0);
+  REQUIRE(v.Lookup("/d/y", &a) == 0);
+  REQUIRE(gy->child_ == a.id);
+  REQUIRE(gy->type_ == ns::kSfsTypeFile);
+  auto lst = c->NewNsOp(q, sfs::kNsEntryList);
+  lst->parent_ = dir;
+  auto gl = RunNsOp(c, lst);
+  REQUIRE(gl->err_ == 0);
+  std::vector<ns::DirEnt> ents;
+  REQUIRE(sfs::DecodeDirEnts(gl->list_.str(), &ents));
+  REQUIRE(ents.size() == 2);
+  auto ch = c->NewNsOp(q, sfs::kNsChmod);
+  ch->id_ = a.id;
+  ch->mode_ = 0600;
+  ch->now_ = 7;
+  REQUIRE(RunNsOp(c, ch)->err_ == 0);
+  auto st = c->NewNsOp(q, sfs::kNsStat);
+  st->id_ = a.id;
+  auto gs = RunNsOp(c, st);
+  REQUIRE(gs->err_ == 0);
+  REQUIRE(gs->attr_.mode == 0600);
+  auto un = c->NewNsOp(q, sfs::kNsUnlinkAt);
+  un->parent_ = dir;
+  un->name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string("y"));
+  un->now_ = 8;
+  auto gu = RunNsOp(c, un);
+  REQUIRE(gu->err_ == 0);
+  REQUIRE(gu->child_ == a.id);
+  REQUIRE(v.Lookup("/d/y", &a) == ENOENT);
+  auto miss = c->NewNsOp(q, sfs::kNsStat);
+  miss->id_ = ns::MakeInodeId(v.Instance(), 999999);
+  REQUIRE(RunNsOp(c, miss)->err_ == ENOENT);
+  ns::FsckReport rep;
+  REQUIRE(v.Fsck(&rep));
+}
+
+/**
+ * The hash_fs client of the test: kHashInstances instances on this node,
+ * all reached through tasks except instance 0 (shared memory).
+ * @return the client
+ */
+clio::cte::hash_fs::Client HashClient() {
+  std::vector<clio::cte::hash_fs::Member> members;
+  for (int k = 0; k < kHashInstances; ++k) {
+    members.push_back(
+        {clio::run::PoolId::FromString("580." + std::to_string(k)),
+         clio::run::PoolQuery::Local()});
+  }
+  return clio::cte::hash_fs::Client(std::move(members), 0);
+}
+
+/** The hash_fs test tree: directories, then files in each, by name. */
+const std::vector<std::string> &HashDirs() {
+  static const std::vector<std::string> d = {"/a", "/a/b", "/c", "/a/b/deep"};
+  return d;
+}
+
+/**
+ * The names each test directory holds after the build phase (files f0..f29
+ * minus every third, plus its subdirectories).
+ * @param dir the directory
+ * @return its expected entries, sorted
+ */
+std::vector<std::string> HashExpect(const std::string &dir) {
+  std::vector<std::string> out;
+  for (int i = 0; i < 30; ++i) {
+    if (i % 3 != 0) out.push_back("f" + std::to_string(i));
+  }
+  for (const std::string &d : HashDirs()) {
+    const size_t slash = d.rfind('/');
+    const std::string parent = slash == 0 ? "/" : d.substr(0, slash);
+    if (parent == dir) out.push_back(d.substr(slash + 1));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+/**
+ * Check every test directory lists exactly what HashExpect says, every
+ * name resolves, and each instance's namespace passes fsck.
+ * @param h the hash_fs client
+ */
+void HashCheckTree(clio::cte::hash_fs::Client &h) {
+  std::vector<std::string> dirs = HashDirs();
+  dirs.push_back("/");
+  for (const std::string &dir : dirs) {
+    std::vector<ns::DirEnt> ents;
+    REQUIRE(h.Readdir(dir, &ents) == 0);
+    std::vector<std::string> names;
+    for (const ns::DirEnt &e : ents) names.push_back(e.name);
+    std::sort(names.begin(), names.end());
+    INFO("dir " << dir);
+    REQUIRE(names == HashExpect(dir));
+    for (const ns::DirEnt &e : ents) {
+      ns::Attr a;
+      const std::string path = (dir == "/" ? "" : dir) + "/" + e.name;
+      REQUIRE(h.Lookup(path, &a) == 0);
+      REQUIRE(a.id == e.id);
+    }
+  }
+  ns::Attr a;
+  REQUIRE(h.Lookup("/a/f1", &a) == 0);
+  REQUIRE(a.mode == 0600);  // the chmod of the build phase
+  for (int k = 0; k < kHashInstances; ++k) {
+    sfs::Client c(clio::run::PoolId::FromString("580." + std::to_string(k)));
+    auto v = WaitAttach(&c);
+    REQUIRE(v != nullptr);
+    REQUIRE(v->Instance() == static_cast<clio::run::u32>(k));
+    ns::FsckReport rep;
+    INFO("instance " << k);
+    REQUIRE(v->Fsck(&rep));
+  }
+}
+
+/**
+ * Child, hash_fs over kHashInstances instances: build a tree, check the
+ * entries spread over the instances, and the path operations agree.
+ * @param c the client of instance 0 (unused: the hash_fs client binds all)
+ * @param v instance 0's view
+ */
+void HashBuildChild(sfs::Client *c, ns::View &v) {
+  (void)c;
+  auto h = HashClient();
+  REQUIRE(h.Size() == static_cast<clio::run::u32>(kHashInstances));
+  for (const std::string &d : HashDirs()) {
+    REQUIRE(h.Mkdir(d, 0755, 0, 0, 1) == 0);
+  }
+  REQUIRE(h.Mkdir("/a", 0755, 0, 0, 1) == EEXIST);
+  std::vector<std::string> dirs = HashDirs();
+  dirs.push_back("/");
+  std::vector<int> per_instance(kHashInstances, 0);
+  for (const std::string &dir : dirs) {
+    ns::Attr da;
+    REQUIRE(h.Lookup(dir, &da) == 0);
+    for (int i = 0; i < 30; ++i) {
+      const std::string name = "f" + std::to_string(i);
+      const std::string path = (dir == "/" ? "" : dir) + "/" + name;
+      ns::Attr a;
+      bool created = false;
+      REQUIRE(h.Create(path, 0644, 0, 0, true, 2, &a, &created) == 0);
+      REQUIRE(created);
+      // The inode lives with its entry.
+      REQUIRE(clio::cte::hash_fs::Client::InodeInstance(a.id) ==
+              h.EntryInstance(da.id, name));
+      per_instance[h.EntryInstance(da.id, name)]++;
+      ns::Attr again;
+      REQUIRE(h.Create(path, 0644, 0, 0, false, 3, &again, &created) == 0);
+      REQUIRE_FALSE(created);
+      REQUIRE(again.id == a.id);
+    }
+  }
+  for (int k = 0; k < kHashInstances; ++k) {
+    INFO("instance " << k << " holds " << per_instance[k]);
+    REQUIRE(per_instance[k] > 0);  // the entries spread
+  }
+  ns::Attr a;
+  REQUIRE(h.Lookup("/nope", &a) == ENOENT);
+  REQUIRE(h.Lookup("/a/f1/x", &a) == ENOTDIR);
+  bool created = false;
+  REQUIRE(h.Create("/a/f1/x", 0644, 0, 0, true, 4, &a, &created) == ENOTDIR);
+  REQUIRE(h.Unlink("/a", 4) == EISDIR);
+  for (const std::string &dir : dirs) {
+    for (int i = 0; i < 30; i += 3) {
+      const std::string path =
+          (dir == "/" ? "" : dir) + "/f" + std::to_string(i);
+      REQUIRE(h.Unlink(path, 5) == 0);
+      REQUIRE(h.Lookup(path, &a) == ENOENT);
+    }
+  }
+  REQUIRE(h.Chmod("/a/f1", 0600, 6) == 0);
+  REQUIRE(h.Chown("/a/f2", 5, ns::kNoChange, 6) == 0);
+  REQUIRE(h.Lookup("/a/f2", &a) == 0);
+  REQUIRE(a.uid == 5);
+  // Wait until every instance's journal holds it all, so the kill that
+  // follows tests recovery rather than the unsynced tail.
+  for (int k = 0; k < kHashInstances; ++k) {
+    sfs::Client ck(clio::run::PoolId::FromString("580." + std::to_string(k)));
+    auto vk = WaitAttach(&ck);
+    REQUIRE(vk != nullptr);
+    auto sync = ck.AsyncSync(vk->PushedSeq(), 60000.0);
+    sync.Wait();
+    REQUIRE(sync->GetReturnCode() == 0);
+  }
+  (void)v;
+  HashCheckTree(h);
+}
+
+/**
+ * Child, after the runtime was killed and recovered: the tree is intact on
+ * every instance (fragment anchors rebuilt from checkpoints and journals).
+ * @param c unused
+ * @param v unused
+ */
+void HashVerifyChild(sfs::Client *c, ns::View &v) {
+  (void)c;
+  (void)v;
+  auto h = HashClient();
+  HashCheckTree(h);
+}
+
+/**
  * Child, a write racing a truncate (DESIGN.md section 6): the truncate runs
  * between the write's size check and its put, so the put lands after the
  * shrink's cleanup, past the new size. Growing the file again must read
@@ -1029,6 +1311,12 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     UnlinkUnsyncedChild(&c, *v);
   } else if (phase == "unlink_crash_verify") {
     UnlinkCrashVerifyChild(&c, *v);
+  } else if (phase == "hash_build") {
+    HashBuildChild(&c, *v);
+  } else if (phase == "hash_verify") {
+    HashVerifyChild(&c, *v);
+  } else if (phase == "nsop") {
+    NsOpChild(&c, *v);
   } else if (phase == "write_trunc_race") {
     WriteTruncRaceChild(&c, *v);
   } else if (phase == "mt_extend") {
@@ -1091,6 +1379,19 @@ TEST_CASE("single_fs: an unlinked open file is freed by recovery after a kill",
 TEST_CASE("single_fs: concurrent extending writers lose no bytes (#1441)",
           "[sfs][persist][mt]") {
   RunPhaseCycle({"mt_extend"});
+}
+
+TEST_CASE("single_fs: namespace primitives as runtime tasks",
+          "[sfs][persist][prim]") {
+  RunPhaseCycle({"nsop"});
+}
+
+TEST_CASE("hash_fs: a tree over 3 instances survives a killed runtime",
+          "[sfs][persist][hash]") {
+  ctp::SystemInfo::Setenv(kHashInstancesEnv, std::to_string(kHashInstances),
+                          1);
+  RunCrashRestart("hash_build", "", "hash_verify", 1500);
+  ctp::SystemInfo::Unsetenv(kHashInstancesEnv);
 }
 
 TEST_CASE("single_fs: a write racing a truncate leaves no stale bytes",

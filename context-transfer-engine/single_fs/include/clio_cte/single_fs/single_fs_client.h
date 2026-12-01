@@ -103,6 +103,32 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Send one namespace primitive to an instance (hash_fs's remote call).
+   * The caller fills the op's arguments on the returned task's fields
+   * before sending, so this only allocates: see NewNsOp / SendNsOp.
+   * @param query where it runs (PoolQuery::Physical(node) for a node's
+   *        instance)
+   * @param op the NsOp
+   * @return the task, not yet sent
+   */
+  clio::run::shared_ptr<NsOpTask> NewNsOp(const clio::run::PoolQuery &query,
+                                       clio::run::u32 op) {
+    auto *ipc = CLIO_CPU_IPC;
+    return ipc->NewTask<NsOpTask>(clio::run::CreateTaskId(), pool_id_, query,
+                                  op);
+  }
+
+  /**
+   * Send a task made by NewNsOp.
+   * @param task the filled task
+   * @return its future
+   */
+  clio::run::Future<NsOpTask> SendNsOp(clio::run::shared_ptr<NsOpTask> task) {
+    auto *ipc = CLIO_CPU_IPC;
+    return ipc->Send(task);
+  }
+
+  /**
    * Periodic drain of the op log (the runtime's own task: it never completes).
    * @param period_us the drain period in microseconds
    * @return the periodic task's future (dropped by the caller)

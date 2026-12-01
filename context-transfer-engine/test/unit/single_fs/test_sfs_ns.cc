@@ -945,4 +945,198 @@ TEST_CASE("recovery frees an unlinked file no handle keeps",
   REQUIRE(dst.v.TakeOrphans().empty());
 }
 
+// ---------------------------------------------------------------------------
+// Instance primitives (hash_fs): keyed by id and (parent, name)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** Sorted "name:id:type" of one instance's entries under a directory. */
+std::string Frag(ns::View &v, u64 parent) {
+  std::vector<ns::DirEnt> ents;
+  if (v.EntryList(parent, &ents) != 0) return "!list";
+  std::vector<std::string> rows;
+  for (const ns::DirEnt &e : ents) {
+    rows.push_back(e.name + ":" + std::to_string(e.id) + ":" +
+                   std::to_string(e.type));
+  }
+  std::sort(rows.begin(), rows.end());
+  std::string out;
+  for (const std::string &r : rows) out += r + ";";
+  return out;
+}
+
+/** CreateAt with the test's usual owner and a fixed time. */
+int CreateAtT(ns::View &v, u64 parent, const std::string &name, u32 type,
+              bool excl, ns::Attr *a) {
+  bool created = false;
+  return v.CreateAt(parent, name, type, 0640, 7, 8, excl, 5, a, &created);
+}
+
+}  // namespace
+
+TEST_CASE("primitives: create, get, list and unlink under a local parent",
+          "[single_fs][ns][prim]") {
+  Seg s;
+  REQUIRE(s.ok);
+  const u64 root = ns::RootInodeId(0);
+  REQUIRE(s.v.Instance() == 0);
+  ns::Attr f;
+  REQUIRE(CreateAtT(s.v, root, "f", ns::kSfsTypeFile, true, &f) == 0);
+  REQUIRE(s.v.IsLocalId(f.id));
+  ns::Attr d;
+  REQUIRE(CreateAtT(s.v, root, "d", ns::kSfsTypeDir, true, &d) == 0);
+  ns::Attr g;
+  REQUIRE(CreateAtT(s.v, d.id, "g", ns::kSfsTypeFile, true, &g) == 0);
+  // The path view sees the same namespace.
+  REQUIRE(Get(s.v, "/f").id == f.id);
+  REQUIRE(Get(s.v, "/d/g").id == g.id);
+  REQUIRE(Get(s.v, "/d/g").mode == 0640);
+  u64 child = 0;
+  u32 type = 0;
+  REQUIRE(s.v.EntryGet(root, "d", &child, &type) == 0);
+  REQUIRE(child == d.id);
+  REQUIRE(type == ns::kSfsTypeDir);
+  REQUIRE(s.v.EntryGet(root, "nope", &child, &type) == ENOENT);
+  REQUIRE(Frag(s.v, root) == "d:" + std::to_string(d.id) + ":2;f:" +
+                                 std::to_string(f.id) + ":1;");
+  // Errors.
+  ns::Attr x;
+  REQUIRE(CreateAtT(s.v, root, "f", ns::kSfsTypeFile, true, &x) == EEXIST);
+  REQUIRE(CreateAtT(s.v, root, "f", ns::kSfsTypeFile, false, &x) == 0);
+  REQUIRE(x.id == f.id);
+  REQUIRE(CreateAtT(s.v, root, "d", ns::kSfsTypeDir, false, &x) == EEXIST);
+  REQUIRE(CreateAtT(s.v, f.id, "y", ns::kSfsTypeFile, true, &x) == ENOTDIR);
+  REQUIRE(CreateAtT(s.v, ns::MakeInodeId(0, 999), "y", ns::kSfsTypeFile, true,
+                    &x) == ENOENT);
+  REQUIRE(CreateAtT(s.v, root, "a/b", ns::kSfsTypeFile, true, &x) == EINVAL);
+  REQUIRE(CreateAtT(s.v, root, "..", ns::kSfsTypeFile, true, &x) == EINVAL);
+  REQUIRE(CreateAtT(s.v, root, "s", ns::kSfsTypeSymlink, true, &x) == EINVAL);
+  std::vector<ns::DirEnt> none;
+  REQUIRE(s.v.EntryList(f.id, &none) == ENOTDIR);
+  // Unlink.
+  REQUIRE(s.v.UnlinkAt(root, "d", 6, &child) == EISDIR);
+  REQUIRE(s.v.UnlinkAt(root, "f", 6, &child) == 0);
+  REQUIRE(child == f.id);
+  REQUIRE(s.v.UnlinkAt(root, "f", 6, &child) == ENOENT);
+  REQUIRE(Rc(s.v, "/f") == ENOENT);
+  REQUIRE_FALSE(s.v.StatId(f.id, &x));
+  ns::FsckReport rep;
+  REQUIRE(s.v.Fsck(&rep));
+}
+
+TEST_CASE("primitives: attributes by id", "[single_fs][ns][prim]") {
+  Seg s;
+  REQUIRE(s.ok);
+  ns::Attr f;
+  REQUIRE(CreateAtT(s.v, ns::RootInodeId(0), "f", ns::kSfsTypeFile, true,
+                    &f) == 0);
+  REQUIRE(s.v.ChmodId(f.id, 0600, 10) == 0);
+  REQUIRE(s.v.ChownId(f.id, 11, ns::kNoChange, 11) == 0);
+  REQUIRE(s.v.UtimensId(f.id, 100, 0, 12) == 0);
+  ns::Attr a;
+  REQUIRE(s.v.StatId(f.id, &a));
+  REQUIRE(a.mode == 0600);
+  REQUIRE(a.uid == 11);
+  REQUIRE(a.gid == 8);
+  REQUIRE(a.atime == 100);
+  REQUIRE(a.mtime == f.mtime);
+  REQUIRE(s.v.ChmodId(ns::MakeInodeId(0, 999), 0600, 13) == ENOENT);
+  // The records redo to the same attributes.
+  Seg dst;
+  REQUIRE(dst.ok);
+  REQUIRE(dst.v.RedoRecords(RingPayload(s.v)) == 0);
+  REQUIRE(Dump(dst.v, "/") == Dump(s.v, "/"));
+}
+
+TEST_CASE("fragment anchor: entries under a directory another instance holds",
+          "[single_fs][ns][prim]") {
+  Seg s(/*instance=*/1);
+  REQUIRE(s.ok);
+  REQUIRE(s.v.Instance() == 1);
+  const u64 groot = ns::RootInodeId(0);  // the global root, on instance 0
+  REQUIRE_FALSE(s.v.IsLocalId(groot));
+  REQUIRE(Frag(s.v, groot) == "");  // no anchor yet: an empty fragment
+  ns::Attr f;
+  REQUIRE(CreateAtT(s.v, groot, "f", ns::kSfsTypeFile, true, &f) == 0);
+  REQUIRE(s.v.IsLocalId(f.id));
+  ns::Attr d;
+  REQUIRE(CreateAtT(s.v, groot, "d", ns::kSfsTypeDir, true, &d) == 0);
+  ns::Attr g;
+  REQUIRE(CreateAtT(s.v, d.id, "g", ns::kSfsTypeFile, true, &g) == 0);
+  // An entry naming an inode of a third instance is stored as given.
+  const u64 foreign_dir = ns::MakeInodeId(2, 40);
+  ns::Attr h;
+  REQUIRE(CreateAtT(s.v, foreign_dir, "h", ns::kSfsTypeFile, true, &h) == 0);
+  // The anchor is never visible as an inode.
+  ns::Attr a;
+  REQUIRE_FALSE(s.v.StatId(groot, &a));
+  REQUIRE_FALSE(s.v.StatId(foreign_dir, &a));
+  REQUIRE(s.v.ChmodId(groot, 0700, 1) == ENOENT);
+  REQUIRE(Frag(s.v, groot) == "d:" + std::to_string(d.id) + ":2;f:" +
+                                  std::to_string(f.id) + ":1;");
+  REQUIRE(Frag(s.v, foreign_dir) == "h:" + std::to_string(h.id) + ":1;");
+  REQUIRE(Frag(s.v, ns::MakeInodeId(2, 41)) == "");
+  ns::FsckReport rep;
+  REQUIRE(s.v.Fsck(&rep));
+  // Unlinking the anchor's last entry empties the fragment (the anchor
+  // itself goes when the negative entry is reaped).
+  u64 child = 0;
+  REQUIRE(s.v.UnlinkAt(foreign_dir, "h", 7, &child) == 0);
+  REQUIRE(Frag(s.v, foreign_dir) == "");
+  ns::FsckReport rep2;
+  REQUIRE(s.v.Fsck(&rep2));
+}
+
+TEST_CASE("fragment entries survive checkpoint recovery and redo",
+          "[single_fs][ns][prim][redo]") {
+  Seg src(/*instance=*/3);
+  REQUIRE(src.ok);
+  const u64 groot = ns::RootInodeId(0);
+  ns::Attr d;
+  REQUIRE(CreateAtT(src.v, groot, "d", ns::kSfsTypeDir, true, &d) == 0);
+  for (int i = 0; i < 20; ++i) {
+    ns::Attr a;
+    REQUIRE(CreateAtT(src.v, groot, "f" + std::to_string(i),
+                      ns::kSfsTypeFile, true, &a) == 0);
+  }
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(src.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+  // After the checkpoint: the journal.
+  ns::Attr a;
+  REQUIRE(CreateAtT(src.v, groot, "late", ns::kSfsTypeFile, true, &a) == 0);
+  REQUIRE(CreateAtT(src.v, d.id, "in_d", ns::kSfsTypeFile, true, &a) == 0);
+  u64 child = 0;
+  REQUIRE(src.v.UnlinkAt(groot, "f3", 9, &child) == 0);
+  REQUIRE(src.v.ChmodId(d.id, 0711, 9) == 0);
+  const std::string payload = RingPayload(src.v);
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  img.chunks_.push_back(RecordsAfter(payload, cseq));
+  Seg dst(/*instance=*/3);
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE(Frag(dst.v, groot) == Frag(src.v, groot));
+  REQUIRE(Frag(dst.v, d.id) == Frag(src.v, d.id));
+  ns::Attr sa;
+  ns::Attr da;
+  REQUIRE(src.v.StatId(d.id, &sa));
+  REQUIRE(dst.v.StatId(d.id, &da));
+  REQUIRE(da.mode == 0711);
+  REQUIRE(da.mode == sa.mode);
+  ns::FsckReport rep;
+  REQUIRE(dst.v.Fsck(&rep));
+  // Redo of the whole ring on an empty instance, twice, is the same.
+  Seg red(/*instance=*/3);
+  REQUIRE(red.ok);
+  REQUIRE(red.v.RedoRecords(payload) == 0);
+  REQUIRE(red.v.RedoRecords(payload) == 0);
+  REQUIRE(Frag(red.v, groot) == Frag(src.v, groot));
+  REQUIRE(Frag(red.v, d.id) == Frag(src.v, d.id));
+}
+
 SIMPLE_TEST_MAIN()

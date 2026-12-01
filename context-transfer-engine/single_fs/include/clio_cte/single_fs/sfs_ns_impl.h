@@ -410,6 +410,11 @@ inline u64 View::NameHash(u64 parent, const std::string &name) {
 }
 
 inline Inode *View::FindInodeLocked(u64 id) {
+  Inode *ino = FindAnyInodeLocked(id);
+  return ino != nullptr && ino->type_ == kSfsTypeFrag ? nullptr : ino;
+}
+
+inline Inode *View::FindAnyInodeLocked(u64 id) {
   const u32 mask = root_->n_inodes_ - 1;
   Inode *t = Inodes();
   u32 i = static_cast<u32>(detail::Mix(id)) & mask;
@@ -421,7 +426,7 @@ inline Inode *View::FindInodeLocked(u64 id) {
 }
 
 inline Inode *View::InsertInodeLocked(u64 id) {
-  if (Inode *hit = FindInodeLocked(id)) return hit;
+  if (Inode *hit = FindAnyInodeLocked(id)) return hit;
   const u32 mask = root_->n_inodes_ - 1;
   Inode *t = Inodes();
   u32 i = static_cast<u32>(detail::Mix(id)) & mask;
@@ -547,9 +552,11 @@ inline void View::ReapNegLocked() {
   for (u32 i = 0; i < root_->n_dentries_; ++i) {
     Dentry &d = t[i];
     if (d.state_ != kDentNeg || d.seq_ > applied) continue;
-    UnlinkDentLocked(FindInodeLocked(d.parent_), &d);
+    Inode *dir = FindDirOrAnchorLocked(d.parent_, false);
+    UnlinkDentLocked(dir, &d);
     d.state_ = kDentTomb;
     root_->used_dentries_.fetch_sub(1, std::memory_order_relaxed);
+    if (dir != nullptr) MaybeFreeAnchorLocked(dir);
   }
 }
 
@@ -578,7 +585,7 @@ inline Dentry *View::EnsureEntryLocked(u64 parent, const std::string &name,
   u64 h = 0;
   Dentry *d = FindDentLocked(parent, name, &h);
   if (d == nullptr) {
-    Inode *dir = FindInodeLocked(parent);
+    Inode *dir = FindDirOrAnchorLocked(parent, true);
     if (dir == nullptr) return nullptr;
     d = InsertDentLocked(parent, h, name);
     if (d == nullptr) return nullptr;
@@ -779,6 +786,10 @@ inline int View::Mutate(size_t plen, size_t p2len,
       return rc;
     }
     root_->lock_.WriteUnlock();
+    if (NoWait()) {
+      NoRoom() = true;
+      return EAGAIN;  // nothing ran: the caller retries after a yield
+    }
     // The runtime drains the log continuously; room follows.
     std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
@@ -846,7 +857,7 @@ inline void View::TouchDirLocked(u64 dir_id, const OpRec &r) {
 
 inline bool View::ApplyEntryNewLocked(const OpRec &r,
                                       const std::string &path) {
-  if (FindInodeLocked(r.pid_) == nullptr) return false;
+  if (FindDirOrAnchorLocked(r.pid_, true) == nullptr) return false;
   if (FindInodeLocked(r.id_) == nullptr) {
     // A new inode: insert it before its entry, so a full table fails clean.
     Inode *ino = InsertInodeLocked(r.id_);
@@ -871,7 +882,8 @@ inline bool View::ApplyEntryNewLocked(const OpRec &r,
 
 inline bool View::ApplySymlinkLocked(const OpRec &r, const std::string &path,
                                      const std::string &target) {
-  if (FindInodeLocked(r.pid_) == nullptr || target.size() > kMaxTarget) {
+  if (FindDirOrAnchorLocked(r.pid_, true) == nullptr ||
+      target.size() > kMaxTarget) {
     return false;
   }
   if (FindInodeLocked(r.id_) == nullptr) {

@@ -304,6 +304,33 @@ also calls on remote instances (as tasks):
 
 Each primitive is atomic on its instance and journaled like any change.
 
+Implemented (milestone 4, `sfs_ns_prim_impl.h`): `EntryGet`, `CreateAt`
+(InodeCreate + EntryInsert in one record, kOpCreate/kOpMkdir with the
+parent id and the bare name), `UnlinkAt` (EntryRemove + InodeLink(-1), one
+kOpUnlink record), `EntryList`, `StatId` (InodeGet), `ChmodId`, `ChownId`,
+`UtimensId`. They reuse the existing record types, so replay, checkpoints,
+the crash driver and fsck cover them with no format change.
+
+**Fragment anchors.** An entry's parent may be a directory another instance
+holds. Its entries here hang off a *fragment anchor*: an inode slot keyed
+by the foreign directory's id, of type `kSfsTypeFrag`, holding only the
+sibling list. `FindInodeLocked` never returns an anchor (so no stat, size
+or attribute op sees one); the entry-list paths use `FindDirOrAnchorLocked`.
+Anchors are derived state: never logged or checkpointed, made when an entry
+under a foreign parent is inserted (also by replay and checkpoint load) and
+freed when the reaping of negative entries empties their list. fsck checks
+an anchor's list and skips children another instance holds.
+
+**Remote calls.** `NsOpTask` (method kNsOp) runs one primitive on the
+instance's runtime; the primitive's errno travels in `err_`. The runtime
+runs it in no-wait mode: a mutation that finds the op log full runs nothing
+and the task yields and retries, because the log is drained by this same
+runtime and must never be waited for on a worker.
+
+**Instance numbers.** `hash_member: true` makes the instance (the top 16
+bits of every minted id) the node id; `instance: k` sets it explicitly
+(several instances on one node, as the tests do).
+
 ### 2.5 Crash points, crash driver and fsck
 
 **Named crash points** (`include/clio_cte/single_fs/sfs_crash.h`). A
@@ -388,6 +415,14 @@ pread/pwrite backend does not exist yet; the place to add one is a new
 - entry `(parent, name)` → instance `hash(parent, name) % N`
 - new inode → the instance of its entry, so create touches one instance
 - existing inode → the instance in its id
+
+The hash is FNV-1a over the parent id's 8 bytes and the name, modulo N:
+fixed so every node and process places alike. Instance k is node k on a
+cluster; the global root is instance 0's root directory (`RootInodeId(0)`),
+and every other instance holds its fragment of it under an anchor.
+`hash_fs::Client` (context-transfer-engine/hash_fs) composes the primitives:
+the instance on this node through shared memory, the others through
+`NsOpTask`; readdir asks every instance in parallel and merges.
 
 ### 3.2 Operations
 
@@ -475,7 +510,11 @@ callbacks are untouched.
 3. FUSE backend switch; run the one-node clio_fs_suite groups and the clone
    benchmark against single_fs.
 4. hash_fs placement, primitives as remote tasks, create/lookup/readdir;
-   port the caches of 3.6.
+   port the caches of 3.6. *In progress:* primitives, anchors, NsOpTask,
+   instance numbers and the hash_fs client (lookup, create, mkdir, unlink,
+   readdir, chmod/chown/utimens) are done; remaining are the data path
+   (a file's data and size at its inode's instance), the FUSE backend, a
+   multi-node run of the suite, and the caches.
 5. rmdir seal and rename intent protocols; crash tests.
 6. Replication, failover and the fault/safe suites.
 

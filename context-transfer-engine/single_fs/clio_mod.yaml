@@ -13,3 +13,4 @@ kMonitor: 9
 
 kDrain: 10     # periodic: pop the op log and mark it applied
 kSync: 11      # wait until the log is applied through a seq
+kNsOp: 12      # one namespace primitive (hash_fs calls it on other nodes)

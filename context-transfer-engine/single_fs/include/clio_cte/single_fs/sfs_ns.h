@@ -97,6 +97,13 @@ using clio::run::u64;
 inline constexpr u32 kSfsTypeFile = 1;
 inline constexpr u32 kSfsTypeDir = 2;
 inline constexpr u32 kSfsTypeSymlink = 3;
+/**
+ * A fragment anchor (hash_fs): a local stand-in for a directory held by
+ * another instance, carrying the list of the entries under it that live on
+ * this instance. Never logged or checkpointed (an entry insert creates it,
+ * the reaping of its last entry frees it) and never returned by a lookup.
+ */
+inline constexpr u32 kSfsTypeFrag = 4;
 
 /** Longest name component held in the table (POSIX NAME_MAX). */
 static constexpr u32 kMaxName = 255;
@@ -979,6 +986,119 @@ class View {
    */
   bool StatId(u64 id, Attr *out);
 
+  // ---- instance primitives (sfs_ns_prim_impl.h) ----
+  // Keyed by inode id and (parent id, name) instead of a path, for hash_fs:
+  // the parent may be a directory another instance holds (its entries here
+  // hang off a fragment anchor). Each is atomic and logged like any change.
+
+  /** @return the instance this segment mints ids for */
+  u32 Instance() const;
+
+  /**
+   * This thread's no-wait mode: a mutation that finds the op log full
+   * returns EAGAIN at once (running nothing) and sets NoRoom(), instead of
+   * sleeping until the runtime drains the log. The runtime sets it: its own
+   * Drain frees the room, so it must never wait for it on a worker.
+   * @return the thread's flag
+   */
+  static bool &NoWait() {
+    static thread_local bool no_wait = false;
+    return no_wait;
+  }
+  /** @return set when a no-wait mutation found no log room (cleared by the
+   *          caller) */
+  static bool &NoRoom() {
+    static thread_local bool no_room = false;
+    return no_room;
+  }
+
+  /**
+   * Whether an inode id was minted by this instance.
+   * @param id the inode id
+   * @return true when its instance bits name this segment
+   */
+  bool IsLocalId(u64 id) const;
+
+  /**
+   * One entry by (parent, name).
+   * @param parent the parent directory's id (any instance)
+   * @param name one path component
+   * @param child receives the child's id
+   * @param type receives the child's kSfsType*
+   * @return 0, ENOENT, EINVAL or ENAMETOOLONG
+   */
+  int EntryGet(u64 parent, const std::string &name, u64 *child, u32 *type);
+
+  /**
+   * Create a file or directory and its entry, atomically, on this instance.
+   * A local parent must exist and be a directory; a foreign parent is the
+   * caller's to have checked.
+   * @param parent the parent directory's id (any instance)
+   * @param name one path component
+   * @param type kSfsTypeFile or kSfsTypeDir
+   * @param mode permission bits
+   * @param uid owner
+   * @param gid group
+   * @param excl fail with EEXIST when the name exists (always for a dir)
+   * @param now wall ns
+   * @param out receives the attributes (of the existing file when it was
+   *        not created; only id and type when that file's inode is foreign)
+   * @param created set when a new inode was made
+   * @return 0 or an errno
+   */
+  int CreateAt(u64 parent, const std::string &name, u32 type, u32 mode,
+               u32 uid, u32 gid, bool excl, u64 now, Attr *out, bool *created);
+
+  /**
+   * Remove a non-directory's entry and drop its link (freed at nlink 0 with
+   * no open handle, as unlink(2)).
+   * @param parent the parent directory's id (any instance)
+   * @param name one path component
+   * @param now wall ns
+   * @param child receives the removed entry's inode id
+   * @return 0, ENOENT, EISDIR, EREMOTE (the inode is on another instance),
+   *         or another errno
+   */
+  int UnlinkAt(u64 parent, const std::string &name, u64 now, u64 *child);
+
+  /**
+   * This instance's entries under a directory (all of them on one node; a
+   * fragment under hash_fs).
+   * @param parent the directory's id (any instance)
+   * @param out receives the live entries
+   * @return 0, ENOENT (a local parent that is not held) or ENOTDIR
+   */
+  int EntryList(u64 parent, std::vector<DirEnt> *out);
+
+  /**
+   * chmod(2) by inode id.
+   * @param id the inode id
+   * @param mode permission bits
+   * @param now wall ns
+   * @return 0 or ENOENT
+   */
+  int ChmodId(u64 id, u32 mode, u64 now);
+
+  /**
+   * chown(2) by inode id (kNoChange keeps a field).
+   * @param id the inode id
+   * @param uid new owner
+   * @param gid new group
+   * @param now wall ns
+   * @return 0 or ENOENT
+   */
+  int ChownId(u64 id, u32 uid, u32 gid, u64 now);
+
+  /**
+   * utimensat(2) by inode id (0 keeps a time).
+   * @param id the inode id
+   * @param atime new atime (ns)
+   * @param mtime new mtime (ns)
+   * @param now wall ns
+   * @return 0 or ENOENT
+   */
+  int UtimensId(u64 id, u64 atime, u64 mtime, u64 now);
+
   // ---- extended attributes ----
 
   /**
@@ -1148,8 +1268,29 @@ class View {
   static u64 NameHash(u64 parent, const std::string &name);
 
   // ---- tables ----
-  /** Find an inode by id (lock held); null when absent. */
+  /** Find an inode by id (lock held); null when absent or an anchor. */
   Inode *FindInodeLocked(u64 id);
+  /** Find an inode slot by id, fragment anchors included (lock held). */
+  Inode *FindAnyInodeLocked(u64 id);
+  /**
+   * The inode an entry list hangs off: a local directory, or the fragment
+   * anchor of a foreign one (lock held).
+   * @param id the directory's id
+   * @param create make the anchor of a foreign id when it has none
+   * @return the inode, or null (a local id that is not held, no room)
+   */
+  Inode *FindDirOrAnchorLocked(u64 id, bool create);
+  /**
+   * Free a fragment anchor whose entry list is empty (lock held).
+   * @param ino the anchor (anything else is left alone)
+   */
+  void MaybeFreeAnchorLocked(Inode *ino);
+  /**
+   * Check one path component of an *At primitive.
+   * @param name the component
+   * @return 0, EINVAL or ENAMETOOLONG
+   */
+  static int CheckName(const std::string &name);
   /** Insert an inode slot for id (lock held): the existing one, or null when full. */
   Inode *InsertInodeLocked(u64 id);
   /** Free an inode and its target and xattr slots (lock held). */
@@ -1456,5 +1597,6 @@ class View {
 
 #include <clio_cte/single_fs/sfs_ns_impl.h>
 #include <clio_cte/single_fs/sfs_ns_repair_impl.h>
+#include <clio_cte/single_fs/sfs_ns_prim_impl.h>
 
 #endif  // CLIO_CTE_SINGLE_FS_SFS_NS_H_

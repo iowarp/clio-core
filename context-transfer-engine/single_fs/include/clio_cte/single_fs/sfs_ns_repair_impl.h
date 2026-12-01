@@ -172,6 +172,7 @@ inline void View::ReapOrphansLocked() {
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
     Inode &ino = t[i];
     if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFrag) continue;  // an anchor has no links
     if (ino.nlink_ != 0 || ino.opens_ != 0) continue;
     if (ino.type_ == kSfsTypeFile) orphans_.push_back(ino.id_);
     FreeRemovedLocked(&ino);
@@ -325,7 +326,7 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
       return false;
     }
     const std::string leaf(name, len);
-    Inode *dir = FindInodeLocked(parent);
+    Inode *dir = FindDirOrAnchorLocked(parent, true);
     if (dir == nullptr || len > kMaxName) {
       return detail::CkptLoadFail(6);
     }
@@ -394,13 +395,19 @@ inline void View::EncodeBodyLocked(std::string *out) {
   format::Writer w(out);
   const Inode *tab = Inodes();
   u32 n = 0;
+  // Fragment anchors are not written: loading an entry under a foreign
+  // parent makes its anchor again.
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
-    if (tab[i].id_ != 0 && tab[i].id_ != detail::kFreedId) ++n;
+    if (tab[i].id_ != 0 && tab[i].id_ != detail::kFreedId &&
+        tab[i].type_ != kSfsTypeFrag) {
+      ++n;
+    }
   }
   w.U32(n);
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
     const Inode &ino = tab[i];
     if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFrag) continue;
     w.U64(ino.id_);
     w.U32(ino.type_);
     w.U32(ino.mode_);
@@ -497,11 +504,14 @@ inline void View::FsckEntriesLocked(FsckReport *rep,
     rep->entries_++;
     const std::string where = std::to_string(d.parent_) + "/" +
                               std::string(d.name_, d.len_);
-    Inode *dir = FindInodeLocked(d.parent_);
-    Inode *child = FindInodeLocked(d.child_);
-    if (dir == nullptr || dir->type_ != kSfsTypeDir) {
+    Inode *dir = FindDirOrAnchorLocked(d.parent_, false);
+    if (dir == nullptr ||
+        (dir->type_ != kSfsTypeDir && dir->type_ != kSfsTypeFrag)) {
       rep->dangling_.push_back(where + " (no parent directory)");
     }
+    // A child another instance holds cannot be checked here.
+    if (!IsLocalId(d.child_)) continue;
+    Inode *child = FindInodeLocked(d.child_);
     if (child == nullptr) {
       rep->dangling_.push_back(where + " -> " + std::to_string(d.child_));
       continue;
@@ -515,7 +525,7 @@ inline void View::FsckEntriesLocked(FsckReport *rep,
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
     const Inode &dir = t[i];
     if (dir.id_ == 0 || dir.id_ == detail::kFreedId) continue;
-    if (dir.type_ != kSfsTypeDir) continue;
+    if (dir.type_ != kSfsTypeDir && dir.type_ != kSfsTypeFrag) continue;
     u32 steps = 0;
     for (u32 s = dir.first_child_; s != kNoSlot; s = dt[s].next_) {
       if (s >= root_->n_dentries_ || dt[s].parent_ != dir.id_ ||
@@ -536,6 +546,7 @@ inline bool View::Fsck(FsckReport *rep) {
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
     const Inode &ino = t[i];
     if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFrag) continue;  // checked with its entries
     rep->inodes_++;
     const std::string id = std::to_string(ino.id_);
     if (ino.id_ == root_->root_id_) continue;

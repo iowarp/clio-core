@@ -107,6 +107,13 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume Drain(clio::run::shared_ptr<DrainTask> &task);
   /** Wait until the journal is durable through the task's seq. */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
+  /**
+   * Run one namespace primitive on this instance (hash_fs's remote call).
+   * The primitive's errno is returned in err_.
+   * @param task the op and its arguments
+   * @return the coroutine
+   */
+  clio::run::TaskResume NsOp(clio::run::shared_ptr<NsOpTask> &task);
 
   // ---- Container virtuals (autogen/single_fs_lib_exec.cc) ----
   void Init(const clio::run::PoolId &pool_id, const std::string &pool_name,
@@ -142,6 +149,16 @@ class Runtime : public clio::run::Container {
       clio::run::u32 method) override;
 
  private:
+  /** Yield between retries of an NsOp that found the op log full (us). */
+  static constexpr double kNsOpRetryUs = 200.0;
+
+  /**
+   * Run the task's primitive against the namespace once.
+   * @param t the task (its OUT fields are set)
+   * @return the primitive's errno
+   */
+  int RunNsOp(NsOpTask *t);
+
   /** A journal chunk on the core: its number and the last seq it holds. */
   struct ChunkRef {
     clio::run::u64 no_;

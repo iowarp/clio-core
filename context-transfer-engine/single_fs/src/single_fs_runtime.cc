@@ -89,7 +89,14 @@ bool Runtime::FormatSegment(const clio::run::PoolId &pool) {
   segment_name_ = ns::SegmentName(
       static_cast<clio::run::u32>(ctp::SystemInfo::GetPid()), pool.ToU64());
   const ns::Limits lim = ToLimits(config_);
-  if (ns_view_.Format(segment_name_, lim)) return true;
+  clio::run::u32 instance = 0;
+  if (config_.instance_ != SingleFsConfig::kInstanceAuto) {
+    instance = config_.instance_;
+  } else if (config_.hash_member_) {
+    auto *ipc = CLIO_IPC;
+    instance = static_cast<clio::run::u32>(ipc->GetNodeId());
+  }
+  if (ns_view_.Format(segment_name_, lim, instance)) return true;
   // A segment of this name from an earlier life of this pid: map it.
   if (ns_view_.Attach(segment_name_)) return true;
   HLOG(kError, "single_fs: could not create or attach segment {}",
@@ -764,6 +771,78 @@ clio::run::TaskResume Runtime::Sync(clio::run::shared_ptr<SyncTask> &task) {
   }
   task->applied_ = durable_seq_.load();
   task->return_code_ = 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+int Runtime::RunNsOp(NsOpTask *t) {
+  const std::string name = t->name_.str();
+  ns::Attr a;
+  bool created = false;
+  int rc = 0;
+  switch (t->op_) {
+    case kNsEntryGet: {
+      clio::run::u32 type = 0;
+      rc = ns_view_.EntryGet(t->parent_, name, &t->child_, &type);
+      t->type_ = type;
+      break;
+    }
+    case kNsCreateAt:
+      rc = ns_view_.CreateAt(t->parent_, name, t->type_, t->mode_, t->uid_,
+                             t->gid_, t->excl_ != 0, t->now_, &a, &created);
+      t->attr_ = a;
+      t->created_ = created ? 1 : 0;
+      break;
+    case kNsUnlinkAt:
+      rc = ns_view_.UnlinkAt(t->parent_, name, t->now_, &t->child_);
+      break;
+    case kNsEntryList: {
+      std::vector<ns::DirEnt> ents;
+      rc = ns_view_.EntryList(t->parent_, &ents);
+      if (rc == 0) t->list_ = EncodeDirEnts(ents);
+      break;
+    }
+    case kNsStat:
+      rc = ns_view_.StatId(t->id_, &a) ? 0 : ENOENT;
+      t->attr_ = a;
+      break;
+    case kNsChmod:
+      rc = ns_view_.ChmodId(t->id_, t->mode_, t->now_);
+      break;
+    case kNsChown:
+      rc = ns_view_.ChownId(t->id_, t->uid_, t->gid_, t->now_);
+      break;
+    case kNsUtimens:
+      rc = ns_view_.UtimensId(t->id_, t->atime_, t->mtime_, t->now_);
+      break;
+    default:
+      rc = EINVAL;
+  }
+  return rc;
+}
+
+clio::run::TaskResume Runtime::NsOp(clio::run::shared_ptr<NsOpTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->SetReturnCode(0);
+  if (!ns_view_.Ready()) {
+    task->err_ = EIO;
+    CLIO_CO_RETURN;
+  }
+  for (;;) {
+    // A full op log is drained by this runtime's own Drain: never wait for
+    // it on this worker. A mutation that finds no room runs nothing; yield
+    // and retry.
+    ns::View::NoWait() = true;
+    ns::View::NoRoom() = false;
+    const int rc = RunNsOp(task.get());
+    const bool no_room = ns::View::NoRoom();
+    ns::View::NoWait() = false;
+    if (!no_room) {
+      task->err_ = static_cast<clio::run::u32>(rc);
+      break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kNsOpRetryUs));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

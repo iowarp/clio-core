@@ -27,6 +27,7 @@ if(UNIX)
       CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
       SFS_PERSIST_TEST_EXE="$<TARGET_FILE:test_sfs_persist>")
   target_link_libraries(test_sfs_persist
+      clio_cte_hash_fs_client
       clio_cte_single_fs_client
       clio_cte_core_client
       clio_cte_core_runtime
