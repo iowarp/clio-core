@@ -82,6 +82,14 @@ target_link_libraries(clio_cte_fuse
     clio_cte_stream_client       # deferred O_APPEND (StreamClient)
     ctp::cxx)
 
+# CLIO_FS_BACKEND=hash: the hash_fs module behind the low-level API, the
+# kernel caching under hash_fs daemon leases (Linux only, like single_fs).
+if(TARGET clio_cte_hash_fs_client AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(clio_cte_fuse PRIVATE fuse_hash.cc)
+  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_HASH)
+  target_link_libraries(clio_cte_fuse clio_cte_hash_fs_client)
+endif()
+
 # EXPERIMENTAL low-level adapter (issue #1007 follow-up): same delegated
 # operations, low-level session — attrs ride in create/lookup replies and
 # readdirplus, eliminating the per-create GETATTR round trips.

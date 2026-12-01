@@ -414,6 +414,11 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   if (task->query_ == "data_score") {
     task->results_[container_id_] = EncodePageScore(page_score_);
   }
+  // "num_containers": how many containers share the namespace. The FUSE
+  // backend lets the kernel keep listings and dirty pages only on one.
+  if (task->query_ == "num_containers") {
+    task->results_[container_id_] = std::to_string(NumContainers());
+  }
   task->SetReturnCode(0);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

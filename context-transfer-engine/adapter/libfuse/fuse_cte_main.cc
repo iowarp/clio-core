@@ -52,6 +52,9 @@
 #if defined(__linux__)
 #include "fuse_single_fs.h"  // CLIO_FS_BACKEND=single_fs: low-level session
 #endif
+#if defined(CLIO_CTE_FUSE_HASH)
+#include "fuse_hash.h"  // CLIO_FS_BACKEND=hash: hash_fs, low-level session
+#endif
 
 #include <cerrno>   // errno
 #include <climits>
@@ -236,8 +239,8 @@ static void MaybeAllowPtrace() {
 
 /**
  * Choose the operations table for the high-level session. Unset or
- * `filesystem` is cte_fuse_ops; `single_fs` (Linux only) runs its own
- * low-level session and never gets here. Any other value refuses the mount.
+ * `filesystem` is cte_fuse_ops; `single_fs` and `hash` (Linux only) run
+ * their own low-level sessions and never get here. Any other value refuses the mount.
  * @param ops receives the table to register with FUSE
  * @return false when the backend is unknown or unavailable on this platform
  */
@@ -248,8 +251,8 @@ static bool SelectFuseOps(const struct fuse_operations **ops) {
     return true;
   }
 #if defined(__linux__)
-  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem' "
-               "or 'single_fs'\n");
+  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem', "
+               "'single_fs' or 'hash'\n");
 #else
   std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
                "available on Linux\n", e);
@@ -271,6 +274,13 @@ int main(int argc, char *argv[]) {
   // single_fs runs its own low-level session (no fuse_main).
   if (clio::cte::fuse::single_fs::Requested()) {
     return clio::cte::fuse::single_fs::Main(argc, argv, FuseMaxThreads(),
+                                       EnforcePermissions());
+  }
+#endif
+#if defined(CLIO_CTE_FUSE_HASH)
+  // hash_fs runs its own low-level session too.
+  if (clio::cte::fuse::hash::Requested()) {
+    return clio::cte::fuse::hash::Main(argc, argv, FuseMaxThreads(),
                                        EnforcePermissions());
   }
 #endif

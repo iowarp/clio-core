@@ -370,11 +370,13 @@ def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
   ap.add_argument('--fs-backend', default='filesystem',
-                  choices=['filesystem', 'single_fs'],
+                  choices=['filesystem', 'single_fs', 'hash'],
                   help='namespace behind the mount: the filesystem module '
-                       '(default) or single_fs (one node: the namespace in '
-                       'the FUSE daemon, low-level API, kernel caching; '
-                       'tests in SINGLE_FS_UNSUP are reported UNSUP)')
+                       '(default), hash (the hash_fs module, low-level API, '
+                       'kernel caching under leases) or single_fs (one '
+                       'node: the namespace in the FUSE daemon, low-level '
+                       'API, kernel caching; tests in SINGLE_FS_UNSUP are '
+                       'reported UNSUP)')
   ap.add_argument('--out', required=True)
   ap.add_argument('--hosts', default='')
   ap.add_argument('--nodes', type=int, default=0,

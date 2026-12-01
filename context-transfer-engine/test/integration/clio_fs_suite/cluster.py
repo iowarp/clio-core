@@ -142,8 +142,10 @@ class Cluster:
                fs_backend='filesystem'):
     self.hosts = list(hosts)
     # The namespace the mount serves: 'filesystem' (the filesystem module's
-    # pools, the default) or 'single_fs' (one node: the namespace lives in
-    # the FUSE daemon over the core chain; no stream pool, no replication).
+    # pools, the default), 'single_fs' (one node: the namespace lives in
+    # the FUSE daemon over the core chain; no stream pool, no replication)
+    # or 'hash' (the hash_fs module in the filesystem module's place, served
+    # by the low-level FUSE backend with no shared-memory namespace).
     self.fs_backend = fs_backend
     # single_fs: the pool the daemon's namespace stores into (the chain
     # top; set by write_config).
@@ -236,6 +238,10 @@ class Cluster:
     if self.fs_backend == 'single_fs':
       e['CLIO_FS_BACKEND'] = 'single_fs'
       e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
+    if self.fs_backend == 'hash':
+      e['CLIO_FS_BACKEND'] = 'hash'
+      # The daemon reads no shared-memory namespace; the module keeps none.
+      e['CLIO_CFS_SHM_NAMESPACE'] = '0'
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -549,6 +555,8 @@ class Cluster:
       top_id = '568.0'
     else:
       shm_cache = ''
+    fs_mod = ('clio_cte_hash_fs' if self.fs_backend == 'hash'
+              else 'clio_cte_filesystem')
     if single_fs:
       pools = ''  # the namespace lives in the FUSE daemon
       self.single_fs_core_pool = top_id
@@ -560,8 +568,8 @@ class Cluster:
                f'    next_pool_id: "{top_id}"\n'
                f'    staging_pool_id: "{fs_next}"\n'
                f'{stream_extra}'
-               f'  - mod_name: clio_cte_filesystem\n'
-               f'    pool_name: clio_cte_filesystem\n'
+               f'  - mod_name: {fs_mod}\n'
+               f'    pool_name: {fs_mod}\n'
                f'    pool_query: local\n'
                f'    pool_id: "560.0"\n'
                f'    next_pool_id: "{top_id}"\n'

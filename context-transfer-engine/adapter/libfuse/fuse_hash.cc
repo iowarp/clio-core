@@ -1,0 +1,1571 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * @file fuse_hash.cc
+ * CLIO_FS_BACKEND=hash: the hash_fs module behind FUSE's low-level API.
+ *
+ * The kernel is the cache. Every operation is a task to this node's hash_fs
+ * container (no shared-memory namespace, attribute table or size table is
+ * read here), and the kernel keeps what the container leases to this daemon:
+ *   - a dentry (positive or negative) for as long as the directory's
+ *     kLeaseEntries lease, attributes for as long as the inode's kLeaseAttr
+ *     lease;
+ *   - file pages across opens (keep_cache) only while the file's attribute
+ *     lease is held: a change elsewhere revokes it first;
+ *   - listings (cache_readdir) and the writeback cache only on a one-node
+ *     volume. With the writeback cache the kernel never takes a regular
+ *     file's size from the server again, so another node's growth of a file
+ *     would stay invisible here.
+ * Revokes arrive through the LeaseHolder's long poll. Attribute revokes are
+ * applied on the poll thread (fuse_lowlevel_notify_inval_inode with a
+ * negative offset takes no inode lock). Entry revokes go to a notifier
+ * thread, and the poll thread waits for it: fuse_lowlevel_notify_inval_entry
+ * takes the directory's lock. An entry revoke for a directory in which this
+ * daemon's own create/unlink/rename is in flight is that operation's own
+ * (revoke-before-ack): it is not applied at all -- the operation's reply
+ * updates the kernel, and invalidating would wait for the operation (which
+ * waits for the ack) and unhash a dentry the kernel just moved.
+ * Environment:
+ *   CLIO_HFS_POOL                  the hash_fs pool (name or major.minor)
+ *   CLIO_HASH_FS_WRITEBACK_CACHE=0 turn off the writeback cache on one node
+ */
+
+#if defined(__linux__)
+
+#ifndef FUSE_USE_VERSION
+#define FUSE_USE_VERSION 35
+#endif
+
+#include <fuse3/fuse_lowlevel.h>
+
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <clio_cte/hash_fs/fs_lease.h>
+#include <clio_cte/hash_fs/fs_lease_holder.h>
+#include <clio_cte/hash_fs/fs_inode_table.h>
+#include <clio_cte/hash_fs/hash_fs_client.h>
+#include <clio_runtime/clio_runtime.h>
+
+#include "fuse_hash.h"
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)  // <linux/fs.h>
+#endif
+
+namespace clio::cte::fuse::hash {
+
+namespace {
+
+namespace hfs = clio::cte::hash_fs;
+using clio::run::u32;
+using clio::run::u64;
+
+/** One inode the kernel holds a reference to. */
+struct Node {
+  std::string path;  ///< its name as last looked up (for path-based tasks)
+  u64 nlookup = 0;   ///< the kernel's lookup count
+  bool is_dir = false;
+};
+
+/** A lease this daemon holds (or held) on one id. */
+struct LeaseState {
+  u64 until_ms = 0;  ///< steady-clock ms it ends; 0: not held
+  u64 epoch = 0;     ///< bumped by every revoke that touches it
+};
+
+/** An open file. */
+struct Handle {
+  u64 fh = 0;     ///< the module's handle
+  u64 id = 0;     ///< packed inode id
+  std::string path;
+};
+
+hfs::Client *g_cfs = nullptr;
+std::unique_ptr<hfs::LeaseHolder> g_lease;
+struct fuse_session *g_se = nullptr;
+u64 g_root_id = 0;
+bool g_multi = true;
+bool g_writeback = false;
+
+std::mutex g_mu;  ///< guards g_nodes, g_attr, g_ent, g_dirops
+std::unordered_map<fuse_ino_t, Node> g_nodes;
+std::unordered_map<fuse_ino_t, LeaseState> g_attr;
+std::unordered_map<fuse_ino_t, LeaseState> g_ent;
+std::unordered_map<fuse_ino_t, u32> g_dirops;  ///< mutations in flight
+
+/** @return steady-clock milliseconds */
+u64 NowMs() {
+  return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now()
+                                  .time_since_epoch())
+                              .count());
+}
+
+/** @return a task return code as an errno */
+int Errno(u32 rc) { return rc == 0 ? 0 : (rc < 4096 ? static_cast<int>(rc)
+                                                     : EIO); }
+
+/** @return the kernel's inode number for a packed id */
+fuse_ino_t ToIno(u64 id) { return id == g_root_id ? FUSE_ROOT_ID : id; }
+
+/** @return the packed id of a kernel inode number */
+u64 ToId(fuse_ino_t ino) { return ino == FUSE_ROOT_ID ? g_root_id : ino; }
+
+/**
+ * The path of an inode the kernel holds.
+ * @param ino inode
+ * @param out receives the path
+ * @return true if known
+ */
+bool PathOf(fuse_ino_t ino, std::string *out) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_nodes.find(ino);
+  if (it == g_nodes.end()) return false;
+  *out = it->second.path;
+  return true;
+}
+
+/** @return the path of `name` in directory path `dir` */
+std::string Join(const std::string &dir, const char *name) {
+  return dir == "/" ? "/" + std::string(name) : dir + "/" + name;
+}
+
+/** Marks a directory as mutated by this daemon while it lives (RAII). */
+class DirOp {
+ public:
+  /** @param dir the directory whose entries the operation changes */
+  explicit DirOp(fuse_ino_t dir) : dir_(dir) {
+    std::lock_guard<std::mutex> g(g_mu);
+    ++g_dirops[dir_];
+  }
+  ~DirOp() {
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_dirops.find(dir_);
+    if (it != g_dirops.end() && --it->second == 0) g_dirops.erase(it);
+  }
+  DirOp(const DirOp &) = delete;
+  DirOp &operator=(const DirOp &) = delete;
+
+ private:
+  fuse_ino_t dir_;
+};
+
+// ---------------------------------------------------------------------------
+// Revokes
+// ---------------------------------------------------------------------------
+
+/** One kernel invalidation the notifier thread performs. */
+struct Inval {
+  fuse_ino_t ino = 0;  ///< inode (entry: its directory)
+  std::string name;    ///< entry name; empty: the inode's data and listing
+};
+
+/** Runs entry invalidations off the poll thread (see the file comment). */
+class Notifier {
+ public:
+  /** Start the thread. */
+  void Start() {
+    run_ = true;
+    thread_ = std::thread([this] { Loop(); });
+  }
+  /** Stop the thread (pending invalidations are dropped). */
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      run_ = false;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+  /**
+   * Queue invalidations.
+   * @param v the invalidations
+   * @return the sequence number Wait takes
+   */
+  u64 Push(std::vector<Inval> &&v) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (auto &i : v) q_.push_back(std::move(i));
+    queued_ += v.size();
+    cv_.notify_all();
+    return queued_;
+  }
+  /**
+   * Wait until the invalidations up to `seq` are done.
+   * @param seq Push's return
+   * @param ms longest wait
+   */
+  void Wait(u64 seq, u64 ms) {
+    std::unique_lock<std::mutex> l(mu_);
+    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
+                      [&] { return done_ >= seq || !run_; });
+  }
+
+ private:
+  /** Apply queued invalidations until Stop. */
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    while (run_) {
+      if (q_.empty()) {
+        cv_.wait(l);
+        continue;
+      }
+      Inval i = std::move(q_.front());
+      q_.pop_front();
+      l.unlock();
+      if (g_se != nullptr) {
+        if (i.name.empty()) {
+          fuse_lowlevel_notify_inval_inode(g_se, i.ino, 0, 0);
+        } else {
+          fuse_lowlevel_notify_inval_entry(g_se, i.ino, i.name.data(),
+                                           i.name.size());
+        }
+      }
+      l.lock();
+      ++done_;
+      done_cv_.notify_all();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::deque<Inval> q_;
+  u64 queued_ = 0;
+  u64 done_ = 0;
+  bool run_ = false;
+  std::thread thread_;
+};
+
+Notifier g_notifier;
+
+/**
+ * Revoke everything: every lease ends, every known inode's attributes and
+ * every known file name are invalidated. Directory names are left to their
+ * (now unleased) timeouts: invalidating one unhashes it, and a process
+ * whose working directory it is then fails getcwd (ENOENT) although the
+ * directory never moved -- the global revoke is far broader than the
+ * change behind it.
+ * @param out receives the entry invalidations to queue
+ * @param attrs receives the inodes whose attributes to invalidate
+ */
+void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
+  for (auto &kv : g_attr) {
+    kv.second.until_ms = 0;
+    ++kv.second.epoch;
+  }
+  for (auto &kv : g_ent) {
+    kv.second.until_ms = 0;
+    ++kv.second.epoch;
+  }
+  std::unordered_map<std::string, fuse_ino_t> by_path;
+  for (const auto &kv : g_nodes) by_path[kv.second.path] = kv.first;
+  for (const auto &kv : g_nodes) {
+    attrs->push_back(kv.first);
+    const std::string &p = kv.second.path;
+    if (p == "/" || kv.second.is_dir) continue;
+    auto par = by_path.find(hfs::FsParentDir(p));
+    if (par == by_path.end()) continue;
+    out->push_back({par->second, p.substr(p.find_last_of('/') + 1)});
+  }
+}
+
+/**
+ * The LeaseHolder callback: apply a batch of revokes before it is acked.
+ * @param revs the revokes
+ */
+void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
+  std::vector<Inval> later;
+  std::vector<fuse_ino_t> attrs;
+  bool wait = false;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (const auto &r : revs) {
+      const fuse_ino_t ino = ToIno(r.id_);
+      if (r.kind_ == hfs::kRevokeAll) {
+        RevokeAllLocked(&later, &attrs);
+      } else if (r.kind_ == hfs::kRevokeAttr) {
+        LeaseState &l = g_attr[ino];
+        l.until_ms = 0;
+        ++l.epoch;
+        attrs.push_back(ino);
+        auto n = g_nodes.find(ino);
+        if (n != g_nodes.end() && n->second.is_dir) later.push_back({ino, ""});
+      } else if (r.kind_ == hfs::kRevokeEntry) {
+        ++g_ent[ino].epoch;
+        // A mutation of ours in that directory is in flight: the revoke is
+        // its own (revoke-before-ack), and its reply updates the kernel.
+        // Invalidating would only unhash the dentry the kernel just moved.
+        if (g_dirops.count(ino) != 0) continue;
+        later.push_back({ino, r.name_});
+        wait = true;
+      }
+    }
+  }
+  if (g_se == nullptr) return;  // not mounted yet: the kernel holds nothing
+  // Attributes only (negative offset): no inode lock, safe on this thread.
+  for (fuse_ino_t ino : attrs) {
+    fuse_lowlevel_notify_inval_inode(g_se, ino, -1, 0);
+  }
+  if (later.empty()) return;
+  const u64 seq = g_notifier.Push(std::move(later));
+  // No operation of ours holds those directories: the kernel can apply the
+  // entry invalidations now, and must before the change is acknowledged.
+  if (wait) g_notifier.Wait(seq, 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Leases
+// ---------------------------------------------------------------------------
+
+/**
+ * Hold a lease, renewing it once less than half of it is left.
+ * @param table g_attr or g_ent
+ * @param kind LeaseKind
+ * @param ino the inode (directory for kLeaseEntries)
+ * @param epoch receives the lease's epoch BEFORE any renewal (compare it
+ *        after the answer the kernel will cache was fetched)
+ * @param fresh set true when a lease was newly taken (not extended)
+ * @return seconds of lease left
+ */
+double HoldLease(std::unordered_map<fuse_ino_t, LeaseState> *table, u32 kind,
+                 fuse_ino_t ino, u64 *epoch, bool *fresh) {
+  const u64 now = NowMs();
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    LeaseState &l = (*table)[ino];
+    *epoch = l.epoch;
+    if (fresh != nullptr) *fresh = l.until_ms <= now;
+    if (l.until_ms > now + hfs::kMaxDaemonLeaseMs / 2) {
+      return static_cast<double>(l.until_ms - now) / 1000.0;
+    }
+  }
+  const u32 ms = g_lease->Lease(kind, {ToId(ino)});
+  std::lock_guard<std::mutex> g(g_mu);
+  LeaseState &l = (*table)[ino];
+  if (l.epoch != *epoch || ms == 0) return 0.0;  // revoked meanwhile
+  l.until_ms = now + ms;
+  return static_cast<double>(ms) / 1000.0;
+}
+
+/**
+ * Seconds a lease has left, or 0 if it was revoked since `epoch`.
+ * @param table g_attr or g_ent
+ * @param ino the inode
+ * @param epoch HoldLease's epoch
+ */
+double LeaseLeft(std::unordered_map<fuse_ino_t, LeaseState> *table,
+                 fuse_ino_t ino, u64 epoch) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = table->find(ino);
+  const u64 now = NowMs();
+  if (it == table->end() || it->second.epoch != epoch ||
+      it->second.until_ms <= now) {
+    return 0.0;
+  }
+  return static_cast<double>(it->second.until_ms - now) / 1000.0;
+}
+
+/** @return true while this daemon holds `ino`'s attribute lease */
+bool AttrLeaseHeld(fuse_ino_t ino) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_attr.find(ino);
+  return it != g_attr.end() && it->second.until_ms > NowMs();
+}
+
+/**
+ * Record a kernel reference (lookup reply) to an inode.
+ * @param ino the inode
+ * @param path the name it was reached by
+ * @param is_dir whether it is a directory
+ */
+void Intern(fuse_ino_t ino, const std::string &path, bool is_dir) {
+  std::lock_guard<std::mutex> g(g_mu);
+  Node &n = g_nodes[ino];
+  n.path = path;
+  n.is_dir = is_dir;
+  ++n.nlookup;
+}
+
+/**
+ * Drop kernel references; at the last, release the inode's leases.
+ * @param items (inode, count) pairs
+ */
+void ForgetMany(const std::vector<std::pair<fuse_ino_t, u64>> &items) {
+  std::vector<u64> attr_ids;
+  std::vector<u64> ent_ids;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    for (const auto &it : items) {
+      auto n = g_nodes.find(it.first);
+      if (n == g_nodes.end()) continue;
+      n->second.nlookup -= std::min(n->second.nlookup, it.second);
+      if (n->second.nlookup != 0 || it.first == FUSE_ROOT_ID) continue;
+      g_nodes.erase(n);
+      if (g_attr.erase(it.first) != 0) attr_ids.push_back(ToId(it.first));
+      if (g_ent.erase(it.first) != 0) ent_ids.push_back(ToId(it.first));
+    }
+  }
+  if (!attr_ids.empty()) g_lease->Release(hfs::kLeaseAttr, attr_ids);
+  if (!ent_ids.empty()) g_lease->Release(hfs::kLeaseEntries, ent_ids);
+}
+
+// ---------------------------------------------------------------------------
+// Attributes
+// ---------------------------------------------------------------------------
+
+/** The attributes Getattr and Open report. */
+struct Attr {
+  bool exists = false;
+  bool is_dir = false;
+  bool is_symlink = false;
+  u64 id = 0, size = 0, ctime = 0, mtime = 0, atime = 0;
+  u32 uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu, mode = 0xFFFFFFFFu, nlink = 1;
+};
+
+/**
+ * Stat by path or, for an inode, by id ("\x01id:<packed>").
+ * @param what a path or hfs::FsIdStatPath(id)
+ * @param a receives the attributes
+ * @return 0 or an errno (ENOENT when it does not exist)
+ */
+int Stat(const std::string &what, Attr *a) {
+  auto t = g_cfs->AsyncGetattr(what);
+  t.Wait();
+  if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  if (t->exists_ == 0) return ENOENT;
+  a->exists = true;
+  a->is_dir = t->is_dir_ != 0;
+  a->is_symlink = t->is_symlink_ != 0;
+  a->id = t->ino_;
+  a->size = t->size_;
+  a->ctime = t->ctime_;
+  a->mtime = t->mtime_;
+  a->atime = t->atime_;
+  a->uid = t->uid_;
+  a->gid = t->gid_;
+  a->mode = t->mode_;
+  a->nlink = t->nlink_;
+  return 0;
+}
+
+/**
+ * The attributes of a kernel inode. A file is stated by its id (its names
+ * may have moved or gone while it is open); a directory, which has exactly
+ * one name, by that name (its times live with its entries).
+ * @param ino the inode
+ * @param a receives the attributes
+ * @return 0 or an errno
+ */
+int StatIno(fuse_ino_t ino, Attr *a) {
+  if (ino == FUSE_ROOT_ID) return Stat("/", a);
+  std::string dir_path;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_nodes.find(ino);
+    if (it != g_nodes.end() && it->second.is_dir) dir_path = it->second.path;
+  }
+  if (!dir_path.empty()) return Stat(dir_path, a);
+  return Stat(hfs::FsIdStatPath(ToId(ino)), a);
+}
+
+/** Fill a struct stat (the module's defaults: the mounting user, 0644/0755).
+ */
+void ToStat(const Attr &a, struct stat *st) {
+  std::memset(st, 0, sizeof(*st));
+  st->st_ino = ToIno(a.id);
+  const bool have_mode = a.mode != 0xFFFFFFFFu;
+  const u32 perm = a.mode & 07777u;
+  if (a.is_dir) {
+    st->st_mode = S_IFDIR | (have_mode ? perm : 0755u);
+    st->st_nlink = 2;
+  } else if (a.is_symlink) {
+    st->st_mode = S_IFLNK | 0777;
+    st->st_nlink = 1;
+  } else {
+    st->st_mode = S_IFREG | (have_mode ? perm : 0644u);
+    st->st_nlink = a.nlink;
+  }
+  st->st_size = static_cast<off_t>(a.size);
+  st->st_uid = a.uid != 0xFFFFFFFFu ? a.uid : geteuid();
+  st->st_gid = a.gid != 0xFFFFFFFFu ? a.gid : getegid();
+  st->st_blksize = 4096;
+  st->st_blocks = static_cast<blkcnt_t>((a.size + 511) / 512);
+  auto ts = [](u64 ns) {
+    struct timespec t;
+    t.tv_sec = static_cast<time_t>(ns / 1000000000ull);
+    t.tv_nsec = static_cast<long>(ns % 1000000000ull);
+    return t;
+  };
+  st->st_atim = ts(a.atime);
+  st->st_mtim = ts(a.mtime != 0 ? a.mtime : a.ctime);
+  st->st_ctim = ts(a.ctime);
+}
+
+/**
+ * Resolve `name` in `parent` for the kernel: take the directory's entries
+ * lease, stat the name, take the inode's attribute lease. A revoke landing
+ * meanwhile zeroes the timeout it touched.
+ * @param parent the directory
+ * @param path the name's full path
+ * @param e receives the entry (ino 0: a negative entry)
+ * @return 0 or an errno
+ */
+int Resolve(fuse_ino_t parent, const std::string &path,
+            struct fuse_entry_param *e) {
+  std::memset(e, 0, sizeof(*e));
+  u64 ent_epoch = 0;
+  double ent_s = HoldLease(&g_ent, hfs::kLeaseEntries, parent, &ent_epoch,
+                           nullptr);
+  Attr a;
+  int rc = Stat(path, &a);
+  if (rc == ENOENT) {
+    e->entry_timeout = LeaseLeft(&g_ent, parent, ent_epoch);
+    return 0;
+  }
+  if (rc != 0) return rc;
+  const fuse_ino_t ino = ToIno(a.id);
+  u64 attr_epoch = 0;
+  bool fresh = false;
+  double attr_s = HoldLease(&g_attr, hfs::kLeaseAttr, ino, &attr_epoch, &fresh);
+  if (fresh && g_multi && attr_s > 0.0) {
+    // A change that committed between the stat and the lease revoked no
+    // lease of ours: read again under the lease.
+    rc = Stat(path, &a);
+    if (rc != 0) return rc == ENOENT ? Resolve(parent, path, e) : rc;
+  }
+  ent_s = std::min(ent_s, LeaseLeft(&g_ent, parent, ent_epoch));
+  attr_s = std::min(attr_s, LeaseLeft(&g_attr, ino, attr_epoch));
+  e->ino = ino;
+  e->generation = 1;
+  ToStat(a, &e->attr);
+  e->attr_timeout = attr_s;
+  e->entry_timeout = std::min(ent_s, attr_s);
+  Intern(ino, path, a.is_dir);
+  return 0;
+}
+
+/**
+ * Reply with an entry Resolve filled (dropping the reference on failure).
+ * @param req the request
+ * @param e the entry
+ */
+void ReplyEntry(fuse_req_t req, const struct fuse_entry_param &e) {
+  if (fuse_reply_entry(req, &e) != 0 && e.ino != 0) {
+    ForgetMany({{e.ino, 1}});
+  }
+}
+
+/**
+ * Reply with the attributes of an inode under its attribute lease.
+ * @param req the request
+ * @param ino the inode
+ */
+void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
+  u64 epoch = 0;
+  double s = HoldLease(&g_attr, hfs::kLeaseAttr, ino, &epoch, nullptr);
+  Attr a;
+  const int rc = StatIno(ino, &a);
+  if (rc != 0) {
+    if (rc != ENOENT) {
+      std::fprintf(stderr, "clio_cte_fuse: getattr of inode %llu failed: "
+                   "%s\n", static_cast<unsigned long long>(ino),
+                   std::strerror(rc));
+    }
+    fuse_reply_err(req, rc);
+    return;
+  }
+  struct stat st;
+  ToStat(a, &st);
+  st.st_ino = ino;
+  s = std::min(s, LeaseLeft(&g_attr, ino, epoch));
+  fuse_reply_attr(req, &st, s);
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+/**
+ * The path of `name` in `parent`, or an errno reply.
+ * @param req the request (answered on failure)
+ * @param parent the directory
+ * @param name the name
+ * @param out receives the path
+ * @return true on success
+ */
+bool ChildPath(fuse_req_t req, fuse_ino_t parent, const char *name,
+               std::string *out) {
+  std::string dir;
+  if (!PathOf(parent, &dir)) {
+    fuse_reply_err(req, ESTALE);
+    return false;
+  }
+  if (std::strlen(name) > 255) {
+    fuse_reply_err(req, ENAMETOOLONG);
+    return false;
+  }
+  *out = Join(dir, name);
+  return true;
+}
+
+/** FUSE init: choose the kernel caches this volume can keep. */
+void Init(void *, struct fuse_conn_info *conn) {
+  if (conn->capable & FUSE_CAP_PARALLEL_DIROPS) {
+    conn->want |= FUSE_CAP_PARALLEL_DIROPS;
+  }
+  if (conn->capable & FUSE_CAP_ASYNC_READ) conn->want |= FUSE_CAP_ASYNC_READ;
+  if (conn->capable & FUSE_CAP_CACHE_SYMLINKS) {
+    conn->want |= FUSE_CAP_CACHE_SYMLINKS;
+  }
+  // Plain readdir: the kernel looks up what it needs, under leases.
+  conn->want &= ~(FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO);
+  if (g_writeback && (conn->capable & FUSE_CAP_WRITEBACK_CACHE)) {
+    conn->want |= FUSE_CAP_WRITEBACK_CACHE;
+  } else {
+    g_writeback = false;
+  }
+  // Pages are dropped by revokes and keep_cache, not by every attribute
+  // refresh.
+  conn->want &= ~FUSE_CAP_AUTO_INVAL_DATA;
+  conn->max_write = 1u << 20;
+  conn->max_readahead = 1u << 20;
+  std::fprintf(stderr, "clio_cte_fuse: kernel writeback cache %s\n",
+               g_writeback ? "on" : "off");
+}
+
+/** lookup: resolve a name under leases (a negative entry if absent). */
+void Lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  struct fuse_entry_param e;
+  const int rc = Resolve(parent, path, &e);
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
+  ReplyEntry(req, e);
+}
+
+/** forget: drop kernel references. */
+void Forget(fuse_req_t req, fuse_ino_t ino, uint64_t n) {
+  ForgetMany({{ino, n}});
+  fuse_reply_none(req);
+}
+
+/** forget_multi: drop kernel references in a batch. */
+void ForgetMulti(fuse_req_t req, size_t count,
+                 struct fuse_forget_data *forgets) {
+  std::vector<std::pair<fuse_ino_t, u64>> v;
+  v.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    v.emplace_back(forgets[i].ino, forgets[i].nlookup);
+  }
+  ForgetMany(v);
+  fuse_reply_none(req);
+}
+
+/** getattr: attributes under the inode's lease. */
+void GetAttr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {
+  ReplyAttr(req, ino);
+}
+
+/** @return nanoseconds of a timespec (UTIME_NOW: now) */
+u64 Ns(const struct timespec &t, bool now) {
+  struct timespec n = t;
+  if (now) clock_gettime(CLOCK_REALTIME, &n);
+  return static_cast<u64>(n.tv_sec) * 1000000000ull +
+         static_cast<u64>(n.tv_nsec);
+}
+
+/**
+ * Truncate a file to `size`.
+ * @param path its path
+ * @param id its packed id
+ * @param size the new size
+ * @return 0 or an errno
+ */
+int Truncate(const std::string &path, u64 id, u64 size) {
+  auto t = g_cfs->AsyncTruncate(path, size, id, 0);
+  t.Wait();
+  return Errno(t->GetReturnCode());
+}
+
+/**
+ * Apply the changes a setattr asks for, by path.
+ * @param path the inode's path
+ * @param ino the inode
+ * @param attr the new values
+ * @param to_set FUSE_SET_ATTR_* bits
+ * @return 0 or an errno
+ */
+int ApplySetAttr(const std::string &path, fuse_ino_t ino, struct stat *attr,
+                 int to_set) {
+  if (to_set & FUSE_SET_ATTR_MODE) {
+    auto t = g_cfs->AsyncChmod(path, attr->st_mode & 07777u);
+    t.Wait();
+    if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  }
+  if (to_set & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)) {
+    const u32 uid = (to_set & FUSE_SET_ATTR_UID) ? attr->st_uid : 0xFFFFFFFFu;
+    const u32 gid = (to_set & FUSE_SET_ATTR_GID) ? attr->st_gid : 0xFFFFFFFFu;
+    auto t = g_cfs->AsyncChown(path, uid, gid);
+    t.Wait();
+    if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  }
+  if (to_set & FUSE_SET_ATTR_SIZE) {
+    const int rc = Truncate(path, ToId(ino), static_cast<u64>(attr->st_size));
+    if (rc != 0) return rc;
+  }
+  u32 tflags = 0;
+  u64 at = 0, mt = 0;
+  if (to_set & (FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW)) {
+    tflags |= 1u;
+    at = Ns(attr->st_atim, (to_set & FUSE_SET_ATTR_ATIME_NOW) != 0);
+  }
+  if (to_set & (FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_MTIME_NOW)) {
+    tflags |= 2u;
+    mt = Ns(attr->st_mtim, (to_set & FUSE_SET_ATTR_MTIME_NOW) != 0);
+  }
+  if (tflags != 0) {
+    auto t = g_cfs->AsyncUtimens(path, at, mt, tflags);
+    t.Wait();
+    if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  }
+  return 0;
+}
+
+/** setattr: chmod, chown, truncate and utimens through the module. */
+void SetAttr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set,
+             struct fuse_file_info *fi) {
+  std::string path;
+  if (fi != nullptr && fi->fh != 0) {
+    // Through an open file: by its inode, which may have no name left (the
+    // kernel flushes times and truncates unlinked-but-open files too).
+    path = hfs::FsIdStatPath(reinterpret_cast<Handle *>(fi->fh)->id);
+  } else if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  const int rc = ApplySetAttr(path, ino, attr, to_set);
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
+  ReplyAttr(req, ino);
+}
+
+/**
+ * Finish a create-type operation: resolve the new name and reply.
+ * @param req the request
+ * @param parent the directory
+ * @param path the new name's path
+ */
+void ReplyNew(fuse_req_t req, fuse_ino_t parent, const std::string &path) {
+  struct fuse_entry_param e;
+  const int rc = Resolve(parent, path, &e);
+  if (rc != 0 || e.ino == 0) {
+    fuse_reply_err(req, rc != 0 ? rc : EIO);
+    return;
+  }
+  ReplyEntry(req, e);
+}
+
+/** mkdir. */
+void Mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto t = g_cfs->AsyncMkdir(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    fuse_reply_err(req, Errno(t->GetReturnCode()));
+    return;
+  }
+  const u32 perm = (mode & ~fuse_req_ctx(req)->umask) & 07777u;
+  if (perm != 0755u) {
+    auto c = g_cfs->AsyncChmod(path, perm);
+    c.Wait();
+  }
+  ReplyNew(req, parent, path);
+}
+
+/**
+ * Open (or create) a file through the module.
+ * @param path its path
+ * @param flags open flags
+ * @param mode creation mode
+ * @param h receives the handle
+ * @param created set true when this call created the file
+ * @return 0 or an errno
+ */
+int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
+             bool *created) {
+  auto t = g_cfs->AsyncOpen(path, static_cast<u32>(flags), mode);
+  t.Wait();
+  if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  if (t->handle_ == 0) return ENOENT;
+  h->fh = t->handle_;
+  h->id = t->tag_packed_;
+  h->path = path;
+  *created = t->created_ != 0;
+  if ((flags & O_TRUNC) != 0 && !*created) {
+    const int rc = Truncate(path, h->id, 0);
+    if (rc != 0) {
+      auto c = g_cfs->AsyncClose(h->fh);
+      c.Wait();
+      return rc;
+    }
+  }
+  return 0;
+}
+
+/** mknod: regular files only. */
+void Mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+           dev_t) {
+  if (!S_ISREG(mode)) {
+    fuse_reply_err(req, EPERM);  // devices, fifos and sockets: not stored
+    return;
+  }
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  Handle h;
+  bool created = false;
+  const int rc = OpenPath(path, O_CREAT | O_EXCL | O_RDWR,
+                          (mode & ~fuse_req_ctx(req)->umask) & 07777u, &h,
+                          &created);
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
+  auto c = g_cfs->AsyncClose(h.fh);
+  c.Wait();
+  ReplyNew(req, parent, path);
+}
+
+/** symlink. */
+void Symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
+             const char *name) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto t = g_cfs->AsyncSymlink(link, path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    fuse_reply_err(req, Errno(t->GetReturnCode()));
+    return;
+  }
+  ReplyNew(req, parent, path);
+}
+
+/** link: another name for an inode. */
+void Link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t parent,
+          const char *name) {
+  std::string src;
+  std::string path;
+  if (!PathOf(ino, &src)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto t = g_cfs->AsyncLink(src, path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    fuse_reply_err(req, Errno(t->GetReturnCode()));
+    return;
+  }
+  ReplyNew(req, parent, path);
+}
+
+/** unlink. */
+void Unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto t = g_cfs->AsyncUnlink(path);
+  t.Wait();
+  fuse_reply_err(req, Errno(t->GetReturnCode()));
+}
+
+/** rmdir. */
+void Rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto t = g_cfs->AsyncRmdir(path);
+  t.Wait();
+  fuse_reply_err(req, Errno(t->GetReturnCode()));
+}
+
+/**
+ * Point every inode at or under `from` to its name under `to`.
+ * @param from the old path
+ * @param to the new path
+ */
+void RenamePaths(const std::string &from, const std::string &to) {
+  std::lock_guard<std::mutex> g(g_mu);
+  for (auto &kv : g_nodes) {
+    std::string &p = kv.second.path;
+    if (p == from) {
+      p = to;
+    } else if (p.size() > from.size() && p.compare(0, from.size(), from) == 0 &&
+               p[from.size()] == '/') {
+      p = to + p.substr(from.size());
+    }
+  }
+}
+
+/** rename (RENAME_NOREPLACE checked first; EXCHANGE unsupported). */
+void Rename(fuse_req_t req, fuse_ino_t parent, const char *name,
+            fuse_ino_t newparent, const char *newname, unsigned int flags) {
+  std::string from;
+  std::string to;
+  if (!ChildPath(req, parent, name, &from) ||
+      !ChildPath(req, newparent, newname, &to)) {
+    return;
+  }
+  if ((flags & ~static_cast<unsigned int>(RENAME_NOREPLACE)) != 0) {
+    fuse_reply_err(req, EINVAL);  // RENAME_EXCHANGE / RENAME_WHITEOUT
+    return;
+  }
+  DirOp op1(parent);
+  DirOp op2(newparent);
+  if ((flags & RENAME_NOREPLACE) != 0) {
+    Attr a;
+    if (Stat(to, &a) == 0) {
+      fuse_reply_err(req, EEXIST);
+      return;
+    }
+  }
+  auto t = g_cfs->AsyncRename(from, to);
+  t.Wait();
+  const int rc = Errno(t->GetReturnCode());
+  if (rc == 0) RenamePaths(from, to);
+  fuse_reply_err(req, rc);
+}
+
+/** readlink. */
+void Readlink(fuse_req_t req, fuse_ino_t ino) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto t = g_cfs->AsyncReadlink(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    fuse_reply_err(req, Errno(t->GetReturnCode()));
+    return;
+  }
+  fuse_reply_readlink(req, t->target_.str().c_str());
+}
+
+/**
+ * Open flags as the module should see them: with the writeback cache the
+ * kernel reads pages of write-only files and places appends itself.
+ * @param flags the kernel's flags
+ */
+int ModuleFlags(int flags) {
+  if (!g_writeback) return flags;
+  if ((flags & O_ACCMODE) == O_WRONLY) flags = (flags & ~O_ACCMODE) | O_RDWR;
+  return flags & ~O_APPEND;
+}
+
+/**
+ * Hand an open file to the kernel's file info.
+ * @param fi the file info
+ * @param h the handle (owned by fi from here on)
+ * @param ino the inode
+ */
+void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
+  fi->fh = reinterpret_cast<uint64_t>(h);
+  // Pages survive the open only under a lease nobody revoked since.
+  fi->keep_cache = AttrLeaseHeld(ino) ? 1 : 0;
+  fi->direct_io = 0;
+}
+
+/** open: a module handle; pages kept only under the attribute lease. */
+void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto *h = new Handle();
+  bool created = false;
+  const int rc = OpenPath(path, ModuleFlags(fi->flags) & ~(O_CREAT | O_EXCL),
+                          0, h, &created);
+  if (rc != 0) {
+    delete h;
+    fuse_reply_err(req, rc);
+    return;
+  }
+  SetOpen(fi, h, ino);
+  if (fuse_reply_open(req, fi) != 0) {
+    auto c = g_cfs->AsyncClose(h->fh);
+    c.Wait();
+    delete h;
+  }
+}
+
+/** create: open with O_CREAT and reply with the new entry. */
+void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
+            struct fuse_file_info *fi) {
+  std::string path;
+  if (!ChildPath(req, parent, name, &path)) return;
+  DirOp op(parent);
+  auto *h = new Handle();
+  bool created = false;
+  int rc = OpenPath(path, ModuleFlags(fi->flags) | O_CREAT,
+                    (mode & ~fuse_req_ctx(req)->umask) & 07777u, h, &created);
+  struct fuse_entry_param e;
+  if (rc == 0) {
+    rc = Resolve(parent, path, &e);
+    if (rc == 0 && e.ino == 0) rc = ENOENT;
+  }
+  if (rc != 0) {
+    if (h->fh != 0) {
+      auto c = g_cfs->AsyncClose(h->fh);
+      c.Wait();
+    }
+    delete h;
+    fuse_reply_err(req, rc);
+    return;
+  }
+  SetOpen(fi, h, e.ino);
+  if (fuse_reply_create(req, &e, fi) != 0) {
+    auto c = g_cfs->AsyncClose(h->fh);
+    c.Wait();
+    delete h;
+    ForgetMany({{e.ino, 1}});
+  }
+}
+
+/** read: one Read task through the module handle. */
+void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
+          struct fuse_file_info *fi) {
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  auto *ipc = CLIO_IPC;
+  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  if (buf.IsNull()) {
+    fuse_reply_err(req, ENOMEM);
+    return;
+  }
+  auto t = g_cfs->AsyncRead(h->fh, static_cast<u64>(off), size,
+                            ctp::ipc::ShmPtr<>(buf.shm_));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    fuse_reply_err(req, Errno(t->GetReturnCode()));
+  } else {
+    fuse_reply_buf(req, buf.ptr_, static_cast<size_t>(t->bytes_read_));
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/** write: one Write task through the module handle. */
+void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
+           off_t off, struct fuse_file_info *fi) {
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  const hfs::FsSsize n =
+      g_cfs->Write(h->fh, h->path, static_cast<u64>(off), data, size);
+  if (n < 0) {
+    const int err = errno != 0 ? errno : EIO;
+    static std::atomic<u64> logged{0};
+    if (logged.fetch_add(1) < 16) {
+      std::fprintf(stderr, "clio_cte_fuse: write of %zu bytes at %lld to %s "
+                   "failed: %s\n", size, static_cast<long long>(off),
+                   h->path.c_str(), std::strerror(err));
+    }
+    fuse_reply_err(req, err);
+    return;
+  }
+  fuse_reply_write(req, static_cast<size_t>(n));
+}
+
+/** flush: nothing to do (writes are synchronous). */
+void Flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *) {
+  fuse_reply_err(req, 0);  // writes are synchronous; fsync is durability
+}
+
+/** release: close the module handle. */
+void Release(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  auto c = g_cfs->AsyncClose(h->fh);
+  c.Wait();
+  delete h;
+  fuse_reply_err(req, 0);
+}
+
+/** fsync: the file's data and size, its directory and the namespace log. */
+void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  std::string path = h != nullptr ? h->path : std::string();
+  if (path.empty() && !PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  const u64 id = h != nullptr ? h->id : ToId(ino);
+  const int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path));
+  fuse_reply_err(req, rc < 0 ? -rc : rc);
+}
+
+/** A directory listing, fetched at opendir (and again on a rewind). */
+struct DirHandle {
+  std::string path;
+  std::vector<std::pair<std::string, u32>> ents;  ///< name, kFsType*
+  std::vector<u64> ids;
+  bool served = false;  ///< entries handed out since the last fetch
+};
+
+/**
+ * Fetch a directory's whole listing.
+ * @param d the listing (path set)
+ * @return 0 or an errno
+ */
+int FetchDir(DirHandle *d) {
+  d->ents.clear();
+  d->ids.clear();
+  size_t prefix = d->path.size() + (d->path == "/" ? 0 : 1);
+  u64 off = 0;
+  for (;;) {
+    auto t = g_cfs->AsyncReaddirRange(d->path, off, 8192);
+    t.Wait();
+    if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+    for (size_t i = 0; i < t->entries_.size(); ++i) {
+      std::string full = t->entries_[i].str();
+      std::string name = full.size() > prefix ? full.substr(prefix) : full;
+      if (!name.empty() && name.back() == '/') name.pop_back();
+      if (name.empty() || name.find('/') != std::string::npos) continue;
+      d->ents.emplace_back(std::move(name),
+                           i < t->types_.size() ? t->types_[i] : 0u);
+      d->ids.push_back(i < t->inos_.size() ? t->inos_[i] : 0);
+    }
+    if (t->next_off_ >= hfs::kDirOffEnd || t->next_off_ <= off) break;
+    off = t->next_off_;
+  }
+  d->served = false;
+  return 0;
+}
+
+/** opendir: fetch the listing; keep it only on one node under a lease. */
+void OpenDir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
+  auto *d = new DirHandle();
+  if (!PathOf(ino, &d->path)) {
+    delete d;
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  const int rc = FetchDir(d);
+  if (rc != 0) {
+    delete d;
+    fuse_reply_err(req, rc);
+    return;
+  }
+  fi->fh = reinterpret_cast<uint64_t>(d);
+  // One node: every change goes through this mount, which drops the cached
+  // listing itself. Several: a listing changed elsewhere has no revoke of
+  // its own, so it is never kept.
+  const bool keep = !g_multi && AttrLeaseHeld(ino);
+  fi->cache_readdir = keep ? 1 : 0;
+  fi->keep_cache = keep ? 1 : 0;
+  if (fuse_reply_open(req, fi) != 0) delete d;
+}
+
+/** @return a dirent's d_type bits (st_mode) for a kFsType* */
+mode_t DirentMode(u32 type) {
+  if (type == hfs::kFsTypeDir) return S_IFDIR;
+  if (type == hfs::kFsTypeSymlink) return S_IFLNK;
+  return S_IFREG;
+}
+
+/** readdir: entries of the listing fetched at opendir (or rewind). */
+void ReadDir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+             struct fuse_file_info *fi) {
+  auto *d = reinterpret_cast<DirHandle *>(fi->fh);
+  if (off == 0 && d->served) {
+    const int rc = FetchDir(d);  // rewinddir: see what changed
+    if (rc != 0) {
+      fuse_reply_err(req, rc);
+      return;
+    }
+  }
+  std::vector<char> buf(size);
+  size_t used = 0;
+  // Positions: 0 ".", 1 "..", 2 + i entry i; each entry's cookie is the
+  // next position (where the kernel resumes).
+  for (off_t pos = off; pos < static_cast<off_t>(d->ents.size()) + 2; ++pos) {
+    struct stat st;
+    std::memset(&st, 0, sizeof(st));
+    const char *name = nullptr;
+    if (pos == 0) {
+      name = ".";
+      st.st_mode = S_IFDIR;
+      st.st_ino = ino;
+    } else if (pos == 1) {
+      name = "..";
+      st.st_mode = S_IFDIR;
+      st.st_ino = FUSE_ROOT_ID;
+    } else {
+      const size_t i = static_cast<size_t>(pos - 2);
+      name = d->ents[i].first.c_str();
+      st.st_mode = DirentMode(d->ents[i].second);
+      st.st_ino = d->ids[i] != 0 ? ToIno(d->ids[i]) : 0xFFFFFFFFull + i;
+    }
+    const size_t need = fuse_add_direntry(req, buf.data() + used, size - used,
+                                          name, &st, pos + 1);
+    if (need > size - used) break;
+    used += need;
+  }
+  d->served = true;
+  fuse_reply_buf(req, buf.data(), used);
+}
+
+/** releasedir. */
+void ReleaseDir(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
+  delete reinterpret_cast<DirHandle *>(fi->fh);
+  fuse_reply_err(req, 0);
+}
+
+/** fsyncdir: the directory's entries and the namespace log. */
+void FsyncDir(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  const int rc = g_cfs->SyncDurable(clio::cte::core::TagId::GetNull(), path);
+  fuse_reply_err(req, rc < 0 ? -rc : rc);
+}
+
+/** statfs: nominal capacity (the CTE's is shared). */
+void StatFs(fuse_req_t req, fuse_ino_t) {
+  struct statvfs sv;
+  std::memset(&sv, 0, sizeof(sv));
+  sv.f_bsize = 4096;
+  sv.f_frsize = 4096;
+  // Capacity is the CTE's, shared with every other user of the core; the
+  // values here only have to let df and space checks proceed.
+  sv.f_blocks = sv.f_bfree = sv.f_bavail = u64(1) << 38;
+  sv.f_files = sv.f_ffree = sv.f_favail = u64(1) << 40;
+  sv.f_namemax = 255;
+  fuse_reply_statfs(req, &sv);
+}
+
+/** Reply to a get/list xattr with its size-probe convention. */
+void ReplyXattr(fuse_req_t req, int rc, const std::string &v, size_t size) {
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+  } else if (size == 0) {
+    fuse_reply_xattr(req, v.size());
+  } else if (v.size() > size) {
+    fuse_reply_err(req, ERANGE);
+  } else {
+    fuse_reply_buf(req, v.data(), v.size());
+  }
+}
+
+/** setxattr. */
+void SetXattr(fuse_req_t req, fuse_ino_t ino, const char *name,
+              const char *value, size_t size, int flags) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto t = g_cfs->AsyncSetxattr(path, name, std::string(value, size),
+                                static_cast<u32>(flags));
+  t.Wait();
+  fuse_reply_err(req, Errno(t->GetReturnCode()));
+}
+
+/** getxattr. */
+void GetXattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto t = g_cfs->AsyncGetxattr(path, name);
+  t.Wait();
+  int rc = Errno(t->GetReturnCode());
+  if (rc == 0 && t->found_ == 0) rc = ENODATA;
+  ReplyXattr(req, rc, rc == 0 ? t->value_.str() : std::string(), size);
+}
+
+/** listxattr. */
+void ListXattr(fuse_req_t req, fuse_ino_t ino, size_t size) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto t = g_cfs->AsyncListxattr(path);
+  t.Wait();
+  const int rc = Errno(t->GetReturnCode());
+  ReplyXattr(req, rc, rc == 0 ? t->names_.str() : std::string(), size);
+}
+
+/** removexattr. */
+void RemoveXattr(fuse_req_t req, fuse_ino_t ino, const char *name) {
+  std::string path;
+  if (!PathOf(ino, &path)) {
+    fuse_reply_err(req, ESTALE);
+    return;
+  }
+  auto t = g_cfs->AsyncRemovexattr(path, name);
+  t.Wait();
+  fuse_reply_err(req, Errno(t->GetReturnCode()));
+}
+
+/** fallocate: plain allocation grows the file; other modes EOPNOTSUPP. */
+void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
+               struct fuse_file_info *fi) {
+  if (mode != 0) {
+    fuse_reply_err(req, EOPNOTSUPP);  // only plain allocation (size growth)
+    return;
+  }
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  Attr a;
+  int rc = StatIno(ino, &a);
+  const u64 end = static_cast<u64>(off + len);
+  if (rc == 0 && end > a.size) rc = Truncate(h->path, h->id, end);
+  fuse_reply_err(req, rc);
+}
+
+const struct fuse_lowlevel_ops kOps = [] {
+  struct fuse_lowlevel_ops ops = {};
+  ops.init = Init;
+  ops.lookup = Lookup;
+  ops.forget = Forget;
+  ops.forget_multi = ForgetMulti;
+  ops.getattr = GetAttr;
+  ops.setattr = SetAttr;
+  ops.readlink = Readlink;
+  ops.mknod = Mknod;
+  ops.mkdir = Mkdir;
+  ops.unlink = Unlink;
+  ops.rmdir = Rmdir;
+  ops.symlink = Symlink;
+  ops.rename = Rename;
+  ops.link = Link;
+  ops.open = Open;
+  ops.read = Read;
+  ops.write = Write;
+  ops.flush = Flush;
+  ops.release = Release;
+  ops.fsync = Fsync;
+  ops.opendir = OpenDir;
+  ops.readdir = ReadDir;
+  ops.releasedir = ReleaseDir;
+  ops.fsyncdir = FsyncDir;
+  ops.statfs = StatFs;
+  ops.setxattr = SetXattr;
+  ops.getxattr = GetXattr;
+  ops.listxattr = ListXattr;
+  ops.removexattr = RemoveXattr;
+  ops.create = Create;
+  ops.fallocate = Fallocate;
+  return ops;
+}();
+
+/**
+ * Ask the hash_fs container a Monitor query.
+ * @param key the query
+ * @param out receives the answer
+ * @return true when it answered
+ */
+bool MonitorQuery(const std::string &key, std::string *out) {
+  auto *ipc = CLIO_CPU_IPC;
+  auto task = ipc->NewTask<hfs::MonitorTask>(
+      clio::run::CreateTaskId(), g_cfs->pool_id_,
+      clio::run::PoolQuery::Local(), key);
+  auto fut = ipc->Send(task);
+  fut.Wait();
+  if (fut->GetReturnCode() != 0 || fut->results_.empty()) return false;
+  *out = fut->results_.begin()->second;
+  return true;
+}
+
+/**
+ * Bind the hash_fs pool (by CLIO_HFS_POOL, default its pool name) and the
+ * pools it stores through, without attaching any shared-memory table.
+ * @return true on success
+ */
+bool BindPool() {
+  if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) {
+    std::fprintf(stderr, "clio_cte_fuse: CLIO_INIT failed\n");
+    return false;
+  }
+  g_cfs = CLIO_HFS_CLIENT;
+  std::string target = hfs::kCfsPoolName;
+  if (const char *e = std::getenv("CLIO_HFS_POOL")) {
+    if (*e != '\0') target = e;
+  }
+  unsigned major = 0, minor = 0;
+  char tail = 0;
+  if (std::sscanf(target.c_str(), "%u.%u%c", &major, &minor, &tail) == 2) {
+    g_cfs->Init(clio::run::PoolId(major, minor));
+  } else {
+    auto l = g_cfs->AsyncCreate(clio::run::PoolQuery::Dynamic(), target,
+                                clio::run::PoolId::GetNull(),
+                                hfs::FilesystemConfig());
+    l.Wait();
+    if (l->GetReturnCode() != 0 || l->new_pool_id_.IsNull()) {
+      std::fprintf(stderr, "clio_cte_fuse: no hash_fs pool named '%s'\n",
+                   target.c_str());
+      return false;
+    }
+    g_cfs->Init(l->new_pool_id_);
+  }
+  if (!g_cfs->BindPools()) {
+    std::fprintf(stderr, "clio_cte_fuse: hash_fs pool did not report its "
+                 "data and stream pools\n");
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Bind the pool, learn the root and the volume's size, start the leases.
+ * @return true on success
+ */
+bool MountFs() {
+  if (!BindPool()) return false;
+  Attr root;
+  if (Stat("/", &root) != 0 || !root.is_dir) {
+    std::fprintf(stderr, "clio_cte_fuse: hash_fs has no root directory\n");
+    return false;
+  }
+  g_root_id = root.id;
+  std::string n;
+  g_multi = !MonitorQuery("num_containers", &n) ||
+            std::strtoul(n.c_str(), nullptr, 10) != 1;
+  const char *wb = std::getenv("CLIO_HASH_FS_WRITEBACK_CACHE");
+  g_writeback = !g_multi && !(wb != nullptr && wb[0] == '0');
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    Node &r = g_nodes[FUSE_ROOT_ID];
+    r.path = "/";
+    r.is_dir = true;
+    r.nlookup = 1;
+  }
+  g_notifier.Start();
+  g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
+  g_lease->Start();
+  std::fprintf(stderr, "clio_cte_fuse: backend hash (%s, writeback cache "
+               "%s)\n", g_multi ? "several containers" : "one container",
+               g_writeback ? "on" : "off");
+  return true;
+}
+
+}  // namespace
+
+/** @return true when CLIO_FS_BACKEND=hash */
+bool Requested() {
+  const char *e = std::getenv("CLIO_FS_BACKEND");
+  return e != nullptr && std::strcmp(e, "hash") == 0;
+}
+
+int Main(int argc, char *argv[], unsigned max_threads,
+         bool default_permissions) {
+  // An allocated copy: fuse_opt_add_arg only appends to one.
+  struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
+  for (int i = 0; i < argc; ++i) fuse_opt_add_arg(&args, argv[i]);
+  if (default_permissions) fuse_opt_add_arg(&args, "-odefault_permissions");
+  struct fuse_cmdline_opts opts;
+  if (fuse_parse_cmdline(&args, &opts) != 0) return 1;
+  if (opts.show_help || opts.mountpoint == nullptr) {
+    std::printf("usage: %s [options] <mountpoint>\n", argv[0]);
+    fuse_cmdline_help();
+    fuse_lowlevel_help();
+    free(opts.mountpoint);
+    fuse_opt_free_args(&args);
+    return opts.show_help ? 0 : 1;
+  }
+  if (!MountFs()) {
+    free(opts.mountpoint);
+    fuse_opt_free_args(&args);
+    return 1;
+  }
+  int rc = 1;
+  g_se = fuse_session_new(&args, &kOps, sizeof(kOps), nullptr);
+  if (g_se != nullptr && fuse_set_signal_handlers(g_se) == 0) {
+    if (fuse_session_mount(g_se, opts.mountpoint) == 0) {
+      fuse_daemonize(opts.foreground);
+      if (opts.singlethread) {
+        rc = fuse_session_loop(g_se);
+      } else {
+        struct fuse_loop_config config;
+        std::memset(&config, 0, sizeof(config));
+        config.clone_fd = opts.clone_fd;
+        config.max_idle_threads = max_threads > 0 ? max_threads : 10;
+        rc = fuse_session_loop_mt(g_se, &config);
+      }
+      fuse_session_unmount(g_se);
+    }
+    fuse_remove_signal_handlers(g_se);
+  }
+  // Leases go before the session: a revoke must not reach a dead session.
+  g_lease->Stop();
+  g_notifier.Stop();
+  if (g_se != nullptr) fuse_session_destroy(g_se);
+  g_se = nullptr;
+  g_lease.reset();
+  free(opts.mountpoint);
+  fuse_opt_free_args(&args);
+  return rc != 0 ? 1 : 0;
+}
+
+}  // namespace clio::cte::fuse::hash
+
+#endif  // defined(__linux__)
