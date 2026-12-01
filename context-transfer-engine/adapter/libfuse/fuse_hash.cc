@@ -86,6 +86,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -120,13 +121,29 @@ struct Node {
 struct LeaseState {
   u64 until_ms = 0;  ///< steady-clock ms it ends; 0: not held
   u64 epoch = 0;     ///< bumped by every revoke that touches it
+  /**
+   * Attribute leases: revoked since the kernel last dropped the file's
+   * pages. A revoke only invalidates attributes (dropping pages from the
+   * poll thread can wait on a page our own in-flight write holds), and the
+   * stat before an open takes a fresh lease, so the next open must still
+   * drop the pages (keep_cache off) -- close-to-open.
+   */
+  bool pages_stale = false;
 };
 
 /** An open file. */
 struct Handle {
-  u64 fh = 0;     ///< the module's handle
+  std::atomic<u64> fh{0};  ///< the module's handle (replaced on failover)
   u64 id = 0;     ///< packed inode id
   std::string path;
+  /**
+   * O_APPEND without the writeback cache: the kernel places each write at
+   * its own idea of the file's end, which another node's appends make
+   * stale. The write is placed by a reservation at the inode's home.
+   */
+  bool append = false;
+  int flags = 0;           ///< module open flags, for a reopen
+  std::mutex reopen_mu;    ///< one reopen at a time
 };
 
 hfs::Client *g_cfs = nullptr;
@@ -141,6 +158,8 @@ std::unordered_map<fuse_ino_t, Node> g_nodes;
 std::unordered_map<fuse_ino_t, LeaseState> g_attr;
 std::unordered_map<fuse_ino_t, LeaseState> g_ent;
 std::unordered_map<fuse_ino_t, u32> g_dirops;  ///< mutations in flight
+/** Entry revokes that arrived while a mutation of ours held the directory. */
+std::unordered_map<fuse_ino_t, std::vector<std::string>> g_deferred;
 
 /** @return steady-clock milliseconds */
 u64 NowMs() {
@@ -179,7 +198,13 @@ std::string Join(const std::string &dir, const char *name) {
   return dir == "/" ? "/" + std::string(name) : dir + "/" + name;
 }
 
-/** Marks a directory as mutated by this daemon while it lives (RAII). */
+void FlushDeferred(fuse_ino_t dir);
+
+/**
+ * Marks a directory as mutated by this daemon while it lives (RAII). Entry
+ * revokes for it are deferred meanwhile (the kernel holds the directory's
+ * lock until our reply) and applied when the last such mutation ends.
+ */
 class DirOp {
  public:
   /** @param dir the directory whose entries the operation changes */
@@ -188,9 +213,16 @@ class DirOp {
     ++g_dirops[dir_];
   }
   ~DirOp() {
-    std::lock_guard<std::mutex> g(g_mu);
-    auto it = g_dirops.find(dir_);
-    if (it != g_dirops.end() && --it->second == 0) g_dirops.erase(it);
+    bool last = false;
+    {
+      std::lock_guard<std::mutex> g(g_mu);
+      auto it = g_dirops.find(dir_);
+      if (it != g_dirops.end() && --it->second == 0) {
+        g_dirops.erase(it);
+        last = true;
+      }
+    }
+    if (last) FlushDeferred(dir_);
   }
   DirOp(const DirOp &) = delete;
   DirOp &operator=(const DirOp &) = delete;
@@ -288,6 +320,44 @@ class Notifier {
 Notifier g_notifier;
 
 /**
+ * Apply the entry revokes deferred while this daemon mutated `dir`. A revoke
+ * that arrived then may be another node's later change to the same name
+ * (two renames onto one target), so it must not be dropped. File names are
+ * invalidated; directory names are left to their timeouts (invalidating a
+ * directory we just moved unhashes it under any process whose working
+ * directory it is). Runs after the reply, so the kernel's lock is released.
+ * @param dir the directory
+ */
+void FlushDeferred(fuse_ino_t dir) {
+  std::vector<Inval> later;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_deferred.find(dir);
+    if (it == g_deferred.end()) return;
+    std::vector<std::string> names = std::move(it->second);
+    g_deferred.erase(it);
+    auto d = g_nodes.find(dir);
+    const std::string base = d != g_nodes.end() ? d->second.path : "";
+    std::unordered_set<std::string> dirs;
+    if (!base.empty()) {
+      const std::string pre = base == "/" ? "/" : base + "/";
+      for (const auto &kv : g_nodes) {
+        const std::string &p = kv.second.path;
+        if (kv.second.is_dir && p.size() > pre.size() &&
+            p.compare(0, pre.size(), pre) == 0) {
+          dirs.insert(p.substr(pre.size()));
+        }
+      }
+    }
+    for (auto &n : names) {
+      if (dirs.count(n) == 0) later.push_back({dir, std::move(n)});
+    }
+  }
+  if (later.empty() || g_se == nullptr) return;
+  g_notifier.Wait(g_notifier.Push(std::move(later)), 1000);
+}
+
+/**
  * Revoke everything: every lease ends, every known inode's attributes and
  * every known file name are invalidated. Directory names are left to their
  * (now unleased) timeouts: invalidating one unhashes it, and a process
@@ -301,6 +371,7 @@ void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
   for (auto &kv : g_attr) {
     kv.second.until_ms = 0;
     ++kv.second.epoch;
+    kv.second.pages_stale = true;
   }
   for (auto &kv : g_ent) {
     kv.second.until_ms = 0;
@@ -336,15 +407,20 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         LeaseState &l = g_attr[ino];
         l.until_ms = 0;
         ++l.epoch;
+        l.pages_stale = true;
         attrs.push_back(ino);
         auto n = g_nodes.find(ino);
         if (n != g_nodes.end() && n->second.is_dir) later.push_back({ino, ""});
       } else if (r.kind_ == hfs::kRevokeEntry) {
         ++g_ent[ino].epoch;
-        // A mutation of ours in that directory is in flight: the revoke is
-        // its own (revoke-before-ack), and its reply updates the kernel.
-        // Invalidating would only unhash the dentry the kernel just moved.
-        if (g_dirops.count(ino) != 0) continue;
+        // A mutation of ours in that directory is in flight: the kernel
+        // holds the directory until our reply, so the invalidation is
+        // deferred to the mutation's end (FlushDeferred), not dropped -- it
+        // may be another node's later change to the same name.
+        if (g_dirops.count(ino) != 0) {
+          g_deferred[ino].push_back(r.name_);
+          continue;
+        }
         later.push_back({ino, r.name_});
         wait = true;
       }
@@ -414,11 +490,20 @@ double LeaseLeft(std::unordered_map<fuse_ino_t, LeaseState> *table,
   return static_cast<double>(it->second.until_ms - now) / 1000.0;
 }
 
-/** @return true while this daemon holds `ino`'s attribute lease */
-bool AttrLeaseHeld(fuse_ino_t ino) {
+/**
+ * Whether an open may keep the kernel's pages of `ino`: only while this
+ * daemon holds its attribute lease and no revoke came since the pages were
+ * last dropped. Answering false records that this open drops them.
+ * @param ino the inode
+ * @return true to set keep_cache
+ */
+bool KeepPages(fuse_ino_t ino) {
   std::lock_guard<std::mutex> g(g_mu);
   auto it = g_attr.find(ino);
-  return it != g_attr.end() && it->second.until_ms > NowMs();
+  if (it == g_attr.end()) return false;
+  if (it->second.until_ms > NowMs() && !it->second.pages_stale) return true;
+  it->second.pages_stale = false;  // keep_cache off: the open drops them
+  return false;
 }
 
 /**
@@ -1028,9 +1113,11 @@ int ModuleFlags(int flags) {
  * @param ino the inode
  */
 void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
+  h->append = !g_writeback && (fi->flags & O_APPEND) != 0;
+  h->flags = ModuleFlags(fi->flags) & ~(O_CREAT | O_EXCL | O_TRUNC);
   fi->fh = reinterpret_cast<uint64_t>(h);
   // Pages survive the open only under a lease nobody revoked since.
-  fi->keep_cache = AttrLeaseHeld(ino) ? 1 : 0;
+  fi->keep_cache = KeepPages(ino) ? 1 : 0;
   fi->direct_io = 0;
 }
 
@@ -1091,6 +1178,75 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
   }
 }
 
+/**
+ * Whether a handle's task failed because the node holding the handle is
+ * gone (or its successor does not know the handle): the file is reopened on
+ * its live home and the operation tried once more.
+ * @param rc the task's return code
+ */
+bool Retriable(u32 rc) {
+  return rc == EBADF || rc == EIO || clio::cte::core::IsNodeLostRc(rc);
+}
+
+/**
+ * Reopen a handle whose home was lost, on the file's live home (its
+ * successor while the home is down). Threads that failed on the same old
+ * handle share one reopen.
+ * @param h the handle
+ * @param rc the failure, for the log
+ * @return true when the handle is usable again
+ */
+bool Reopen(Handle *h, u32 rc) {
+  const u64 failed = h->fh.load();
+  std::lock_guard<std::mutex> g(h->reopen_mu);
+  if (h->fh.load() != failed) return true;  // another thread reopened it
+  // By the name it was opened by; only if that still names the same inode
+  // (a file renamed or unlinked while open fails as before).
+  u64 fh = 0;
+  auto p = g_cfs->AsyncOpen(h->path, static_cast<u32>(h->flags), 0);
+  p.Wait();
+  if (p->GetReturnCode() == 0 && p->tag_packed_ == h->id) fh = p->handle_;
+  std::fprintf(stderr, "clio_cte_fuse: handle of %s failed (rc %u); reopen "
+               "%s\n", h->path.c_str(), rc, fh != 0 ? "ok" : "failed");
+  if (fh == 0) return false;
+  h->fh.store(fh);
+  return true;
+}
+
+/**
+ * One Read task.
+ * @param fh the module handle
+ * @param off file offset
+ * @param size bytes wanted
+ * @param buf destination buffer
+ * @param got receives the bytes read
+ * @return the task's return code
+ */
+u32 ReadOnce(u64 fh, u64 off, size_t size, const ctp::ipc::FullPtr<char> &buf,
+             u64 *got) {
+  auto t = g_cfs->AsyncRead(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_));
+  t.Wait();
+  *got = t->bytes_read_;
+  return t->GetReturnCode();
+}
+
+/**
+ * One Write task.
+ * @param fh the module handle
+ * @param off file offset
+ * @param buf staged bytes
+ * @param size byte count
+ * @param n receives the bytes written
+ * @return the task's return code
+ */
+u32 WriteOnce(u64 fh, u64 off, const ctp::ipc::FullPtr<char> &buf,
+              size_t size, u64 *n) {
+  auto t = g_cfs->AsyncWrite(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_));
+  t.Wait();
+  *n = t->bytes_written_;
+  return t->GetReturnCode();
+}
+
 /** read: one Read task through the module handle. */
 void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
           struct fuse_file_info *fi) {
@@ -1101,25 +1257,61 @@ void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
     fuse_reply_err(req, ENOMEM);
     return;
   }
-  auto t = g_cfs->AsyncRead(h->fh, static_cast<u64>(off), size,
-                            ctp::ipc::ShmPtr<>(buf.shm_));
-  t.Wait();
-  if (t->GetReturnCode() != 0) {
-    fuse_reply_err(req, Errno(t->GetReturnCode()));
+  u64 got = 0;
+  u32 rc = ReadOnce(h->fh.load(), static_cast<u64>(off), size, buf, &got);
+  if (Retriable(rc) && Reopen(h, rc)) {
+    rc = ReadOnce(h->fh.load(), static_cast<u64>(off), size, buf, &got);
+  }
+  if (rc != 0) {
+    fuse_reply_err(req, Errno(rc));
   } else {
-    fuse_reply_buf(req, buf.ptr_, static_cast<size_t>(t->bytes_read_));
+    fuse_reply_buf(req, buf.ptr_, static_cast<size_t>(got));
   }
   ipc->FreeBuffer(buf);
+}
+
+/**
+ * The offset an O_APPEND write lands at: `size` bytes reserved at the end of
+ * the file by its home, which orders appends from every node.
+ * @param h the handle
+ * @param size bytes being appended
+ * @param off receives the offset
+ * @return 0 or an errno
+ */
+int ReserveAppend(const Handle *h, size_t size, off_t *off) {
+  auto t = g_cfs->AsyncReserveAppend(h->id, static_cast<u64>(size));
+  t.Wait();
+  if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  *off = static_cast<off_t>(t->old_size_);
+  return 0;
 }
 
 /** write: one Write task through the module handle. */
 void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
-  const hfs::FsSsize n =
-      g_cfs->Write(h->fh, h->path, static_cast<u64>(off), data, size);
-  if (n < 0) {
-    const int err = errno != 0 ? errno : EIO;
+  if (h->append && size > 0) {
+    const int rc = ReserveAppend(h, size, &off);
+    if (rc != 0) {
+      fuse_reply_err(req, rc);
+      return;
+    }
+  }
+  auto *ipc = CLIO_IPC;
+  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  if (buf.IsNull()) {
+    fuse_reply_err(req, ENOMEM);
+    return;
+  }
+  std::memcpy(buf.ptr_, data, size);
+  u64 n = 0;
+  u32 rc = WriteOnce(h->fh.load(), static_cast<u64>(off), buf, size, &n);
+  if (Retriable(rc) && Reopen(h, rc)) {
+    rc = WriteOnce(h->fh.load(), static_cast<u64>(off), buf, size, &n);
+  }
+  ipc->FreeBuffer(buf);
+  if (rc != 0) {
+    const int err = rc == ENOSPC ? ENOSPC : EIO;
     static std::atomic<u64> logged{0};
     if (logged.fetch_add(1) < 16) {
       std::fprintf(stderr, "clio_cte_fuse: write of %zu bytes at %lld to %s "
@@ -1215,7 +1407,7 @@ void OpenDir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   // One node: every change goes through this mount, which drops the cached
   // listing itself. Several: a listing changed elsewhere has no revoke of
   // its own, so it is never kept.
-  const bool keep = !g_multi && AttrLeaseHeld(ino);
+  const bool keep = !g_multi && KeepPages(ino);
   fi->cache_readdir = keep ? 1 : 0;
   fi->keep_cache = keep ? 1 : 0;
   if (fuse_reply_open(req, fi) != 0) delete d;

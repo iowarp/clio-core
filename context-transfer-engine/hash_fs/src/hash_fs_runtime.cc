@@ -1114,6 +1114,10 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
       task->return_code_ = EIO;
       CLIO_CO_RETURN;
     }
+    // A miss answered by a remote page owner still copies its (unfilled)
+    // transfer buffer into dst: the hole must be zeroed again here, or it
+    // reads as whatever that buffer last carried (issue #1448).
+    if (grc == 1) std::memset(dst + done, 0, to_read);
     done += to_read;
     cur += to_read;
   }
@@ -1173,20 +1177,28 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   }
   clio::run::u64 end = task->offset_ + done;
   clio::run::u64 new_size = 0;
+  clio::run::u64 old_size = 0;
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag_id, clio::cte::stream::StreamSizeOp::kMax,
-                             end, nullptr, &new_size, &rc));
+                             end, &old_size, &new_size, &rc));
     if (rc != 0) ok = false;
   }
   {
     // Published AFTER every PutBlob completed, so the mirror can lag the
-    // file but never lead it. The record is logged at close.
+    // file but never lead it. The record is logged at close -- except for
+    // a write that grew a file other containers cache: their copies (which
+    // answer their daemons' stats, e.g. lseek SEEK_END after a revoke)
+    // take the new size by the push below, before the write is acked.
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
+    if (new_size > old_size &&
+        (!fi->holders_.empty() || fi->holders_unknown_)) {
+      LogInode(*fi);
+    }
   }
   task->bytes_written_ = done;
   task->new_size_ = new_size;
