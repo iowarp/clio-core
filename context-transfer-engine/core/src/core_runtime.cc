@@ -186,6 +186,24 @@ inline bool TracePutEnv() {
   return v;
 }
 
+/**
+ * Test hook (#1446): microseconds a PutBlob waits, worker yielded, between
+ * resolving its blob and taking the blob's write token, so a test can delete
+ * the blob inside that window. CLIO_TEST_PUT_RESOLVE_DELAY_US; default 0.
+ * @return the delay in microseconds (0 = none)
+ */
+inline double PutResolveDelayUs() {
+  static const double v = [] {
+    if (const char *e = std::getenv("CLIO_TEST_PUT_RESOLVE_DELAY_US")) {
+      char *end = nullptr;
+      const double d = std::strtod(e, &end);
+      if (end != e && d > 0.0) return d;
+    }
+    return 0.0;
+  }();
+  return v;
+}
+
 inline double BlobWriteLockPollUs() {
   static const double v = [] {
     if (const char *e = std::getenv("CLIO_WRITE_TOKEN_POLL_US")) {
@@ -2290,104 +2308,121 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       CLIO_CO_RETURN;
     }
 
-    // Check if blob exists and resolve score
-    std::shared_ptr<BlobInfo> blob_info_ptr = CheckBlobExists(blob_name, tag_id);
-    bool blob_found = (blob_info_ptr != nullptr);
-    if (blob_found && (task->context_.op_flags_ & Context::kKeepScore)) {
-      blob_score = blob_info_ptr->score_;  // a rewrite in place: the blob stays where its score put it
-    }
-    if (blob_score < 0.0f) {
-      blob_score = blob_found ? blob_info_ptr->score_ : 1.0f;
-    }
-    if (blob_score > 1.0f) {
-      task->return_code_ = 5;
-      CLIO_CO_RETURN;
-    }
-
-    // Create blob metadata if new. CheckBlobExists..CreateNewBlob run with no
-    // intervening co_await, so two concurrent puts to a not-yet-existing blob
-    // cannot double-create it: whichever runs its synchronous prefix second
-    // sees the winner's freshly-inserted blob on its own CheckBlobExists.
+    // Resolve the blob and take its write token. The token is waited for
+    // with the worker yielded, so a DelBlob can remove the blob meanwhile:
+    // writing into the removed entry would lose the put (no reader finds it)
+    // and leak its new blocks (#1446). Re-resolve once the token is held and
+    // start over when the map no longer names this entry.
+    std::shared_ptr<BlobInfo> blob_info_ptr;
+    bool blob_found = false;
     clio::run::u64 old_blob_size = 0;
-    if (!blob_found && (task->context_.op_flags_ & Context::kNoFault) == 0) {
-      // FAULT HANDLER (checkpointing / lazy copy): a put into a blob this
-      // tag does not hold yet must materialise the source content FIRST, or
-      // a partial write would leave the untouched remainder of the page
-      // zero instead of carrying the copied-from bytes. A size-0 fault get
-      // asks the handler to materialise without serving data; the put then
-      // proceeds against whatever now exists. NOTE the await breaks the
-      // no-co_await double-create guarantee above, so existence is
-      // re-probed afterwards.
-      clio::run::PoolId fault_pool = clio::run::PoolId::GetNull();
-      std::string fault_params;
-      {
-        std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
-        if (ti != nullptr && !ti->fault_pool_id_.IsNull()) {
-          fault_pool = ti->fault_pool_id_;
-          fault_params = ti->fault_params_.str();
-        }
+    const float score_in = blob_score;
+    const clio::run::u64 lock_tok = reinterpret_cast<clio::run::u64>(task.get());
+    unsigned long long ev_tok0 = 0;
+    for (;;) {
+      // Check if blob exists and resolve score
+      blob_score = score_in;
+      blob_info_ptr = CheckBlobExists(blob_name, tag_id);
+      blob_found = (blob_info_ptr != nullptr);
+      if (blob_found && (task->context_.op_flags_ & Context::kKeepScore)) {
+        blob_score = blob_info_ptr->score_;  // a rewrite in place: the blob stays where its score put it
       }
-      if (!fault_pool.IsNull()) {
-        Context fault_ctx = task->context_;
-        // The sub-task carries the DECODED blob name (incl. any _pi suffix),
-        // so the raw-int32 name flag must not survive into it -- a forwarded
-        // decimal name with the flag still set gets decoded a second time.
-        fault_ctx.op_flags_ &= ~Context::kBlobNameRawInt32;
-        std::snprintf(fault_ctx.fault_params_, Context::kFaultParamsSize,
-                      "%s", fault_params.c_str());
-        auto *fault_ipc = CLIO_CPU_IPC;
-        auto sub = fault_ipc->NewTask<GetBlobTask>(
-            clio::run::CreateTaskId(), fault_pool,
-            clio::run::PoolQuery::Local(), tag_id, blob_name, 0, 0, 0,
-            ctp::ipc::ShmPtr<>::GetNull(), fault_ctx);
-        auto fault_fut = fault_ipc->Send(sub);
-        CLIO_CO_AWAIT(fault_fut);
-        blob_info_ptr = CheckBlobExists(blob_name, tag_id);
-        blob_found = (blob_info_ptr != nullptr);
+      if (blob_score < 0.0f) {
+        blob_score = blob_found ? blob_info_ptr->score_ : 1.0f;
       }
-    }
-    if (!blob_found) {
-      blob_info_ptr = CreateNewBlob(blob_name, tag_id, blob_score);
-      if (!blob_info_ptr) {
+      if (blob_score > 1.0f) {
         task->return_code_ = 5;
         CLIO_CO_RETURN;
       }
-    }
 
-    // Serialize this blob's read-modify-write against other concurrent
-    // PutBlob/Resize tasks for the SAME blob (issue #680 / generic/074). They
-    // hash to the same container and interleave on ONE worker at every co_await
-    // below (ExtendBlob, the sparse-hole zero-fill, ModifyExistingData), racing
-    // on blocks_ (the block layout) and the size read-modify-write — which
-    // corrupts data (fsx O_DIRECT content mismatches). Acquire this blob's write
-    // token; on contention busy-poll by yielding the worker. The busy-poll is
-    // deliberately lost-wakeup-proof: the waiter re-checks the token every time
-    // the worker re-runs it, so there is no wakeup signal that can be missed and
-    // hang the write path. A thread-blocking lock (ctp::Mutex / CoRwLock) is
-    // unusable here — it would deadlock the single worker the instant the holder
-    // suspends at one of those co_awaits. The guard releases the token on EVERY
-    // exit below (normal completion, early CLIO_CO_RETURN, or a thrown
-    // exception).
-    // #680 write-token re-check period; see BlobWriteLockPollUs() (default 10us,
-    // env CLIO_WRITE_TOKEN_POLL_US).
-    clio::run::u64 lock_tok = reinterpret_cast<clio::run::u64>(task.get());
-    clio::run::u64 _tok_spin = 0;  // [HANGWATCH-TOK] stuck-holder probe (#822)
-    const unsigned long long ev_tok0 = clio::run::evlat::Now();  // pb_tok
-    while (!blob_info_ptr->TryLockWrite(lock_tok, "PutBlob",
-                                        GetCurrentTimeNs())) {
-      if ((++_tok_spin % 20000) == 0) {
-        ctp::ipc::atomic_ref<clio::run::u64> _own(blob_info_ptr->write_owner_);
-        const char *site = blob_info_ptr->write_site_;
-        HLOG(kError,
-             "[HANGWATCH-TOK] PutBlob spinning on write token blob='{}' "
-             "owner_tok={} held by {} for {} ms; my_tok={} spins={}",
-             task->GetBlobName(),
-             _own.load(std::memory_order_relaxed),
-             site != nullptr ? site : "?",
-             (GetCurrentTimeNs() - blob_info_ptr->write_since_ns_) / 1e6,
-             lock_tok, _tok_spin);
+      // Create blob metadata if new. CheckBlobExists..CreateNewBlob run with no
+      // intervening co_await, so two concurrent puts to a not-yet-existing blob
+      // cannot double-create it: whichever runs its synchronous prefix second
+      // sees the winner's freshly-inserted blob on its own CheckBlobExists.
+      if (!blob_found && (task->context_.op_flags_ & Context::kNoFault) == 0) {
+        // FAULT HANDLER (checkpointing / lazy copy): a put into a blob this
+        // tag does not hold yet must materialise the source content FIRST, or
+        // a partial write would leave the untouched remainder of the page
+        // zero instead of carrying the copied-from bytes. A size-0 fault get
+        // asks the handler to materialise without serving data; the put then
+        // proceeds against whatever now exists. NOTE the await breaks the
+        // no-co_await double-create guarantee above, so existence is
+        // re-probed afterwards.
+        clio::run::PoolId fault_pool = clio::run::PoolId::GetNull();
+        std::string fault_params;
+        {
+          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
+          if (ti != nullptr && !ti->fault_pool_id_.IsNull()) {
+            fault_pool = ti->fault_pool_id_;
+            fault_params = ti->fault_params_.str();
+          }
+        }
+        if (!fault_pool.IsNull()) {
+          Context fault_ctx = task->context_;
+          // The sub-task carries the DECODED blob name (incl. any _pi suffix),
+          // so the raw-int32 name flag must not survive into it -- a forwarded
+          // decimal name with the flag still set gets decoded a second time.
+          fault_ctx.op_flags_ &= ~Context::kBlobNameRawInt32;
+          std::snprintf(fault_ctx.fault_params_, Context::kFaultParamsSize,
+                        "%s", fault_params.c_str());
+          auto *fault_ipc = CLIO_CPU_IPC;
+          auto sub = fault_ipc->NewTask<GetBlobTask>(
+              clio::run::CreateTaskId(), fault_pool,
+              clio::run::PoolQuery::Local(), tag_id, blob_name, 0, 0, 0,
+              ctp::ipc::ShmPtr<>::GetNull(), fault_ctx);
+          auto fault_fut = fault_ipc->Send(sub);
+          CLIO_CO_AWAIT(fault_fut);
+          blob_info_ptr = CheckBlobExists(blob_name, tag_id);
+          blob_found = (blob_info_ptr != nullptr);
+        }
       }
-      CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      if (!blob_found) {
+        blob_info_ptr = CreateNewBlob(blob_name, tag_id, blob_score);
+        if (!blob_info_ptr) {
+          task->return_code_ = 5;
+          CLIO_CO_RETURN;
+        }
+      }
+
+      // Serialize this blob's read-modify-write against other concurrent
+      // PutBlob/Resize tasks for the SAME blob (issue #680 / generic/074). They
+      // hash to the same container and interleave on ONE worker at every co_await
+      // below (ExtendBlob, the sparse-hole zero-fill, ModifyExistingData), racing
+      // on blocks_ (the block layout) and the size read-modify-write — which
+      // corrupts data (fsx O_DIRECT content mismatches). Acquire this blob's write
+      // token; on contention busy-poll by yielding the worker. The busy-poll is
+      // deliberately lost-wakeup-proof: the waiter re-checks the token every time
+      // the worker re-runs it, so there is no wakeup signal that can be missed and
+      // hang the write path. A thread-blocking lock (ctp::Mutex / CoRwLock) is
+      // unusable here — it would deadlock the single worker the instant the holder
+      // suspends at one of those co_awaits. The guard releases the token on EVERY
+      // exit below (normal completion, early CLIO_CO_RETURN, or a thrown
+      // exception).
+      // #680 write-token re-check period; see BlobWriteLockPollUs() (default 10us,
+      // env CLIO_WRITE_TOKEN_POLL_US).
+      clio::run::u64 _tok_spin = 0;  // [HANGWATCH-TOK] stuck-holder probe (#822)
+      if (PutResolveDelayUs() > 0.0) {
+        CLIO_CO_AWAIT(clio::run::yield(PutResolveDelayUs()));  // tests only
+      }
+      ev_tok0 = clio::run::evlat::Now();  // pb_tok
+      while (!blob_info_ptr->TryLockWrite(lock_tok, "PutBlob",
+                                          GetCurrentTimeNs())) {
+        if ((++_tok_spin % 20000) == 0) {
+          ctp::ipc::atomic_ref<clio::run::u64> _own(blob_info_ptr->write_owner_);
+          const char *site = blob_info_ptr->write_site_;
+          HLOG(kError,
+               "[HANGWATCH-TOK] PutBlob spinning on write token blob='{}' "
+               "owner_tok={} held by {} for {} ms; my_tok={} spins={}",
+               task->GetBlobName(),
+               _own.load(std::memory_order_relaxed),
+               site != nullptr ? site : "?",
+               (GetCurrentTimeNs() - blob_info_ptr->write_since_ns_) / 1e6,
+               lock_tok, _tok_spin);
+        }
+        CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      }
+      if (CheckBlobExists(blob_name, tag_id) == blob_info_ptr) break;
+      blob_info_ptr->UnlockWrite(lock_tok);  // deleted while waiting: retry
     }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
     clio::run::evlat::Span(clio::run::evlat::kPbTok, ev_tok0,
@@ -4050,6 +4085,12 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
                                    GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
     }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info.UnlockWrite(lock_tok);
+      rc = 3;  // Blob not found
+      CLIO_CO_RETURN;
+    }
     BlobWriteLockGuard blob_write_guard(&blob_info, lock_tok);
 
     // Step 3: Check if score needs updating. Read UNDER the token — a writer
@@ -4398,6 +4439,12 @@ clio::run::TaskResume Runtime::ReorganizeReplicaInternal(
     while (!blob_info.TryLockWrite(lock_tok, "ReorganizeReplica",
                                    GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info.UnlockWrite(lock_tok);
+      rc = 3;  // Blob not found
+      CLIO_CO_RETURN;
     }
     {
       // min_score floor (issue #886 cache chimod): the organizer never
@@ -5264,6 +5311,13 @@ clio::run::TaskResume Runtime::DeleteBlobsPlanned(
       while (!info->TryLockWrite(tok, "DelTag", GetCurrentTimeNs())) {
         CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
       }
+      if (CheckBlobExists(e.name_, e.tag_) != info) {
+        // #1446: deleted while this waited for its token: nothing to free
+        // (freeing its blocks again would double-free them).
+        info->UnlockWrite(tok);
+        plan.pop_back();
+        continue;
+      }
       write_guards.push_back(std::make_unique<BlobWriteLockGuard>(info.get(), tok));
       // COPY-ON-WRITE: lazy copies must hold the blob before it is freed. On
       // failure the blob is kept (its snapshot would otherwise be lost).
@@ -5399,6 +5453,13 @@ clio::run::TaskResume Runtime::DelBlob(clio::run::shared_ptr<DelBlobTask> &task)
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
     }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: another delete removed it while this waited for the token;
+      // freeing its blocks again would double-free them.
+      blob_info_ptr->UnlockWrite(lock_tok);
+      task->return_code_ = 1;  // Blob not found
+      CLIO_CO_RETURN;
+    }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
 
     // COPY-ON-WRITE: lazy copies must hold this blob's bytes before it is freed.
@@ -5493,6 +5554,12 @@ clio::run::TaskResume Runtime::ReclaimCacheReplica(const TagId &tag_id,
     while (!blob_info_ptr->TryLockWrite(lock_tok, "ReclaimCacheReplica",
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: the blob was deleted while this waited for its token.
+      blob_info_ptr->UnlockWrite(lock_tok);
+      rc = 1;
+      CLIO_CO_RETURN;
     }
     BlobWriteLockGuard guard(blob_info_ptr.get(), lock_tok);
     int idx = blob_info_ptr->CacheReplicaIndex(/*create=*/false);
@@ -5954,6 +6021,13 @@ clio::run::TaskResume Runtime::TruncateBlob(clio::run::shared_ptr<TruncateBlobTa
     while (!blob_info_ptr->TryLockWrite(lock_tok, "TruncateBlob",
                                         GetCurrentTimeNs())) {
       CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    if (CheckBlobExists(blob_name, tag_id) != blob_info_ptr) {
+      // #1446: deleted while this waited for its token: nothing is left to
+      // truncate (a missing blob is empty).
+      blob_info_ptr->UnlockWrite(lock_tok);
+      task->return_code_ = 0;
+      CLIO_CO_RETURN;
     }
     BlobWriteLockGuard blob_write_guard(blob_info_ptr.get(), lock_tok);
 

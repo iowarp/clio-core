@@ -1291,6 +1291,25 @@ set_tests_properties(cte_conditional_put PROPERTIES
     LABELS "unit;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
 
+# #1446: a PutBlob racing a DelBlob of the same blob loses no write.
+add_executable(test_cte_put_del_race test_cte_put_del_race.cc)
+target_include_directories(test_cte_put_del_race PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test)
+target_link_libraries(test_cte_put_del_race
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_put_del_race COMMAND test_cte_put_del_race)
+set_tests_properties(cte_put_del_race PROPERTIES
+    TIMEOUT 120
+    LABELS "unit;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
+
 add_executable(test_cte_tag_xattr test_cte_tag_xattr.cc)
 target_include_directories(test_cte_tag_xattr PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test)
