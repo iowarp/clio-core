@@ -1336,6 +1336,56 @@ static void SetDeviceFull(bool full) {
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
 }
 
+/**
+ * #1442: a full stripe reclaims a clean entry while the lower pool still
+ * holds the blob. A later partial put re-inserts the entry; it must not be
+ * taken as a brand-new blob of a created tag (kComplete), or the cache
+ * serves zeros before the put and a short size after it.
+ */
+TEST_CASE("ShmWtc - a put re-inserting a reclaimed blob is not complete",
+          "[cte][shm_wtc][1442]") {
+  wtc::View view;
+  FormatPrivateView(view, "reclaim");
+  view.NoteTagCreated(1, 1);
+  const std::string blob = "P";
+  const std::string bytes = Payload(65536, 'p');
+  view.CompleteRanges(PutAndPopSlot(view, blob, bytes), 1);
+  // Fill every stripe several times over with clean single-byte blobs of
+  // the same tag, so full stripes reclaim their least-used entries. P is
+  // not touched meanwhile (a touch would keep it recent).
+  std::vector<wtc::DirtyRange> rs;
+  for (int i = 0; i < 8192; ++i) {
+    const std::string name = "f" + std::to_string(i);
+    (void)view.TryPut(1, 1, name.data(), name.size(), 0, 1, "x", 0, false);
+    rs.clear();
+    view.Drain(&rs, 4096);
+    for (const auto &r : rs) view.CompleteRanges(r.slot_, 1);
+  }
+  // P's entry is gone: a get finds no entry at all.
+  auto &absent = view.GetRoot()->stats_.miss_absent_;
+  const clio::run::u64 before = absent.load();
+  std::string one(1, '\0');
+  (void)view.TryGet(1, 1, blob.data(), blob.size(), 0, 1, &one[0]);
+  REQUIRE(absent.load() > before);
+  // The bug's shape: a 100-byte write at 128 KiB into the reclaimed blob.
+  const clio::run::u64 off = 128 * 1024;
+  const std::string late = Payload(100, 'L');
+  REQUIRE(view.TryPut(1, 1, blob.data(), blob.size(), off, late.size(),
+                      late.data(), 0, false) == wtc::Status::kOk);
+  // Bytes outside the put are not the cache's to serve, nor is the size.
+  std::string head(4096, '\0');
+  REQUIRE(view.TryGet(1, 1, blob.data(), blob.size(), 0, head.size(),
+                      &head[0]) == wtc::Status::kMiss);
+  clio::run::u64 sz = 0;
+  REQUIRE(view.TryGetSize(1, 1, blob.data(), blob.size(), &sz) ==
+          wtc::Status::kMiss);
+  // The put's own bytes still are.
+  std::string back(late.size(), '\0');
+  REQUIRE(view.TryGet(1, 1, blob.data(), blob.size(), off, back.size(),
+                      &back[0]) == wtc::Status::kOk);
+  REQUIRE(back == late);
+}
+
 TEST_CASE("ShmWtc - a device out of space is ENOSPC, not an I/O error",
           "[cte][shm_wtc][nospace]") {
   // A full persistent device (a DAOS pool with no room left) used to fail

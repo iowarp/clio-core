@@ -556,6 +556,8 @@ inline bool View::ReleaseIfUnpinnedLocked(BlobEntry *e) {
 
 inline void View::DropUnpendingLocked(BlobEntry *e) {
   if (ReleaseIfUnpinnedLocked(e)) {
+    // Lock order stripe -> tag (the caller holds the stripe lock).
+    ForgetTagCreated(e->tag_major_, e->tag_minor_);  // #1442
     e->state_ = kSlotTomb;
     return;
   }
@@ -668,6 +670,9 @@ inline bool View::ReclaimSlotLocked(u32 stripe) {
   }
   JotVictim(static_cast<u32>(best - blobs_));
   ReleaseBufferLocked(best);
+  // The lower pool still holds this blob: a put that re-inserts it is not a
+  // brand-new blob (#1442). Lock order stripe -> tag.
+  ForgetTagCreated(best->tag_major_, best->tag_minor_);
   best->state_ = kSlotTomb;
   return true;
 }
@@ -1311,6 +1316,14 @@ inline void View::NoteTagCreated(u32 major, u32 minor) {
   TagEntry *t = FindTagLocked(major, minor, true);
   if (t != nullptr) {
     t->flags_ |= kTagCreated;
+  }
+}
+
+inline void View::ForgetTagCreated(u32 major, u32 minor) {
+  Guard g(this, root_->tag_lock_);
+  TagEntry *t = FindTagLocked(major, minor, false);
+  if (t != nullptr) {
+    t->flags_ &= ~kTagCreated;
   }
 }
 

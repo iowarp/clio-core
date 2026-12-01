@@ -712,6 +712,17 @@ class View {
   void NoteTagCreated(u32 major, u32 minor);
   /** True when this cache saw the tag created. */
   bool TagCreated(u32 major, u32 minor);
+
+  /**
+   * Forget that the core created this tag (#1442). Called when a blob entry
+   * of the tag leaves the table while the lower pool may still hold the
+   * blob's bytes: a later put that re-inserts the entry must not take it as
+   * a brand-new blob (kComplete), or the cache serves zeros for the bytes
+   * outside that put and a short size.
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   */
+  void ForgetTagCreated(u32 major, u32 minor);
   /** Record a failed flush for a tag (first error sticks). */
   void SetTagError(u32 major, u32 minor, u32 rc);
   /** Return and clear a tag's sticky error (0 = none). */
