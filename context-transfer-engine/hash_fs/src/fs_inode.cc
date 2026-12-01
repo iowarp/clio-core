@@ -67,6 +67,79 @@ clio::run::PoolQuery Runtime::InodeRecQuery(clio::run::u64 packed) {
                    static_cast<clio::run::ContainerId>(owner));
 }
 
+clio::run::TaskResume Runtime::RecStoreAt(clio::run::u64 packed,
+                                          const std::string &rec,
+                                          clio::run::PoolQuery where,
+                                          int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  if (sfs_pool_.IsNull()) {
+    auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where);
+    CLIO_CO_AWAIT(p);
+    rc = static_cast<int>(p->GetReturnCode());
+    CLIO_CO_RETURN;
+  }
+  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecPut);
+  t->id_ = packed;
+  t->data_ = clio::run::priv::string(CLIO_PRIV_ALLOC, rec);
+  auto f = sfs_.SendNsOp(t);
+  CLIO_CO_AWAIT(f);
+  // ENOSPC (28) is kPutDeviceNoSpaceRc: callers map it to ENOSPC as a put's.
+  rc = f->GetReturnCode() != 0 ? EIO : static_cast<int>(f->err_);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
+                                         clio::run::PoolQuery where,
+                                         std::string *rec, bool *found,
+                                         int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  rec->clear();
+  *found = false;
+  if (sfs_pool_.IsNull()) {
+    auto g = cte_.AsyncTagGetXattr(FsUnpack(packed), kInodeKey, where);
+    CLIO_CO_AWAIT(g);
+    rc = static_cast<int>(g->GetReturnCode());
+    if (rc == 0 && g->found_) {
+      *rec = g->value_.str();
+      *found = true;
+    }
+    CLIO_CO_RETURN;
+  }
+  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecGet);
+  t->id_ = packed;
+  auto f = sfs_.SendNsOp(t);
+  CLIO_CO_AWAIT(f);
+  if (f->GetReturnCode() != 0) {
+    rc = EIO;
+  } else if (f->err_ == 0) {
+    *rec = f->list_.str();
+    *found = true;
+  } else if (f->err_ != ENOENT) {
+    rc = static_cast<int>(f->err_);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
+                                        clio::run::PoolQuery where) {
+  CLIO_TASK_BODY_BEGIN
+  if (sfs_pool_.IsNull()) {
+    auto d = cte_.AsyncTagDelXattr(FsUnpack(packed), kInodeKey, 0, where);
+    CLIO_CO_AWAIT(d);
+    CLIO_CO_RETURN;
+  }
+  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecDel);
+  t->id_ = packed;
+  auto f = sfs_.SendNsOp(t);
+  CLIO_CO_AWAIT(f);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::CreateInodeRecord(
     Inode ino, const std::string &mirror_path, int &rc) {
   CLIO_TASK_BODY_BEGIN
@@ -107,17 +180,15 @@ clio::run::TaskResume Runtime::DiscardInodeRecord(
     inode_dirty_.erase(packed);
     inode_dirty_seq_.erase(packed);
   }
-  auto d = cte_.AsyncTagDelXattr(id, kInodeKey, 0, InodeRecQuery(packed));
-  CLIO_CO_AWAIT(d);  // best effort: a leftover record names nothing
+  // Best effort: a leftover record names nothing.
+  CLIO_CO_AWAIT(RecDelAt(packed, InodeRecQuery(packed)));
   if (NumContainers() > 1) {
     // And its mirror on the home's successor (StoreInodeRec).
     const clio::run::u32 succ = (InodeHome(packed) + 1) % NumContainers();
     if (succ != InodeOwner(packed)) {
-      auto dm = cte_.AsyncTagDelXattr(
-          id, kInodeKey, 0,
-          clio::run::PoolQuery::DirectId(
-              static_cast<clio::run::ContainerId>(succ)));
-      CLIO_CO_AWAIT(dm);
+      CLIO_CO_AWAIT(RecDelAt(packed, clio::run::PoolQuery::DirectId(
+                                         static_cast<clio::run::ContainerId>(
+                                             succ))));
     }
   }
   CLIO_CO_RETURN;
@@ -287,10 +358,7 @@ clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
   // a create's name inserter is usually not the inode's home -- is sent
   // there; stored Local it was invisible to the home (a dead home's records
   // are on its own node, #1263).
-  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0,
-                                 InodeRecQuery(packed));
-  CLIO_CO_AWAIT(p);
-  rc = static_cast<int>(p->GetReturnCode());
+  CLIO_CO_AWAIT(RecStoreAt(packed, rec, InodeRecQuery(packed), rc));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -303,9 +371,8 @@ bool Runtime::SerialMirror() {
   return v;
 }
 
-void Runtime::SendInodeMirror(
-    clio::run::u64 packed, const std::string &rec,
-    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> *out) {
+void Runtime::SendInodeMirror(clio::run::u64 packed, const std::string &rec,
+                              MirrorFutures *out) {
   const clio::run::u32 n = NumContainers();
   if (n <= 1) return;
   // Mirror the record on the home's first successor: that is the node
@@ -320,10 +387,17 @@ void Runtime::SendInodeMirror(
       !clio::cte::core::ContainerNodeAlive(pool_id_, succ)) {
     return;
   }
-  out->push_back(cte_.AsyncTagSetXattr(
-      FsUnpack(packed), kInodeKey, rec, 0,
-      clio::run::PoolQuery::DirectId(
-          static_cast<clio::run::ContainerId>(succ))));
+  const auto where = clio::run::PoolQuery::DirectId(
+      static_cast<clio::run::ContainerId>(succ));
+  if (sfs_pool_.IsNull()) {
+    out->xattr_.push_back(
+        cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where));
+    return;
+  }
+  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecPut);
+  t->id_ = packed;
+  t->data_ = clio::run::priv::string(CLIO_PRIV_ALLOC, rec);
+  out->sfs_.push_back(sfs_.SendNsOp(t));
 }
 
 clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
@@ -335,13 +409,14 @@ clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
   // store rather than after it: the two are independent, and awaiting them
   // in turn put the store's whole latency in front of every create's
   // mirror round trip. CLIO_FS_SERIAL_MIRROR=1 restores the order.
-  std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> mirror;
+  MirrorFutures mirror;
   if (!SerialMirror()) SendInodeMirror(packed, rec, &mirror);
   CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, rc));
   const unsigned long long ev_s1 = ev::Now();
   ev::Span(ev::kFsInoStore, ev_s0, ev_s1);
   if (rc == 0 && SerialMirror()) SendInodeMirror(packed, rec, &mirror);
-  for (auto &m : mirror) CLIO_CO_AWAIT(m);
+  for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
+  for (auto &m : mirror.sfs_) CLIO_CO_AWAIT(m);
   // Only when a mirror was sent (send -> reply).
   if (!mirror.empty()) ev::Span(ev::kFsInoMirror, ev_s1, ev::Now());
   CLIO_CO_RETURN;
@@ -366,7 +441,7 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
   const clio::run::u64 t_store = SteadyMs();
   // The mirror (best effort, for a stand-in) is sent with the store, not
   // after it (see StoreInodeRec). Its result is not an error.
-  std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> mirror;
+  MirrorFutures mirror;
   if (!SerialMirror()) SendInodeMirror(packed, rec, &mirror);
   CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, src));
   const clio::run::u64 t_push = SteadyMs();
@@ -397,7 +472,8 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
     CLIO_CO_AWAIT(PushToHolders(kShardInodePush, r, hs, ls, gone));
   }
   // Still awaited before the caller acknowledges the change.
-  for (auto &m : mirror) CLIO_CO_AWAIT(m);
+  for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
+  for (auto &m : mirror.sfs_) CLIO_CO_AWAIT(m);
   const clio::run::u64 t_done = SteadyMs();
   if (t_done - t_store >= kSlowCloseMs) {
     HLOG(kWarning, "filesystem: inode {} record took {} ms to store (rc {}) "
@@ -813,12 +889,15 @@ clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
   for (clio::run::u32 i = 1; i < n; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
     if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) continue;
-    auto g = cte_.AsyncTagGetXattr(
-        FsUnpack(packed), kInodeKey,
-        clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c)));
-    CLIO_CO_AWAIT(g);
-    if (g->GetReturnCode() == 0 && g->found_) {
-      *rec = g->value_.str();
+    std::string theirs;
+    bool found = false;
+    int lrc = 0;
+    CLIO_CO_AWAIT(RecLoadAt(
+        packed,
+        clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c)),
+        &theirs, &found, lrc));
+    if (lrc == 0 && found) {
+      *rec = theirs;
       *from = c;
     }
     break;
@@ -840,15 +919,17 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     if (!ready) CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(packed);
-  auto g = cte_.AsyncTagGetXattr(tag, kInodeKey,
-                                 clio::run::PoolQuery::Local());
-  CLIO_CO_AWAIT(g);
-  if (g->GetReturnCode() != 0) {
-    if (err != nullptr) *err = EIO;
-    CLIO_CO_RETURN;
+  std::string rec;
+  bool found = false;
+  {
+    int lrc = 0;
+    CLIO_CO_AWAIT(
+        RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found, lrc));
+    if (lrc != 0) {
+      if (err != nullptr) *err = EIO;
+      CLIO_CO_RETURN;
+    }
   }
-  std::string rec = g->found_ ? g->value_.str() : std::string();
-  bool found = g->found_;
   if (InodeHome(packed) == container_id_ && NumContainers() > 1) {
     // While this node was down (or cut off) its successor served the inode
     // and stored every record it wrote -- creates included -- in ITS core:

@@ -69,6 +69,10 @@ checkpoints are only as durable as the core under them.</p>
   <dt>max_xattrs</dt>
   <dd>Extended attribute table, rounded up to a power of two. Default
   4096.</dd>
+  <dt>max_records</dt>
+  <dd>Opaque record table, in 496-byte chunks, rounded up to a power of two.
+  Default 65536. hash_fs keeps its inode records here; a record is at most
+  8190 bytes, and a full table fails a put with <code>ENOSPC</code>.</dd>
   <dt>log_bytes</dt>
   <dd>Op log ring in shared memory, drained into the journal, in bytes.
   Default 16777216. A change waits while the ring is full.</dd>
@@ -120,15 +124,26 @@ log fails the <code>fsync</code> and every later one, rather than
 reporting success.</p>
 
 <h2>hash_fs</h2>
-<p>hash_fs is a namespace over one single_fs instance per node, composed
-with <code>hash_member: true</code>. A directory entry lives on the
-instance its (parent, name) hashes to, a new inode with its entry, and an
-existing inode on the instance in its id. No instance knows the others:
-the hash_fs client calls each instance's primitives, through shared memory
-for its own node's instance and through tasks for the others. It is in
-development: lookup, create, mkdir, unlink, readdir and attribute changes
-work; the data path, the FUSE backend, rmdir, rename and replication do
-not yet.</p>
+<p>hash_fs (<code>clio_cte_hash_fs</code>, source
+<code>context-transfer-engine/hash_fs</code>) starts as a copy of the
+<a href="/modules/filesystem.html">filesystem module</a>, with the same
+compose keys, placement, stream-owned file sizes and appends, and caches.
+It is moving the state each node stores onto single_fs one piece at a
+time. Its own client pool variable is <code>CLIO_HFS_POOL</code>. It does
+not yet have a FUSE backend. It names file tags by path, as filesystem
+does, so the two should not share a core.</p>
+<dl class="notes">
+  <dt>sfs_pool_id</dt>
+  <dd>A single_fs pool whose instance on each node stores the inode records
+  that node is home for, and the mirror copies its predecessor sends for
+  failover. The records are journaled and checkpointed with that instance's
+  namespace. Compose the single_fs pool before the hash_fs pool: hash_fs
+  stores the root's record while it is created, and refuses to start when
+  the pool does not exist. Default unset: records are keys of each inode's
+  CTE tag, as in filesystem.</dd>
+</dl>
+<p>Directory entries, the remaining per-node state, are the next piece to
+move.</p>
 
 <h2>Limits</h2>
 <ul>

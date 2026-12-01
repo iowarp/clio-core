@@ -1075,6 +1075,8 @@ compose:
   #     max_targets: 4096                  # symlink target table (default 4096)
   #     max_append_files: 4096             # O_APPEND lock table (default 4096)
   #     max_xattrs: 4096                   # xattr table (default 4096)
+  #     max_records: 65536                 # opaque record chunks, 496 B each
+  #                                        # (hash_fs inode records; default 65536)
   #     # Op log ring in shared memory, drained into the journal, in bytes
   #     # (default 16777216).
   #     log_bytes: 16777216

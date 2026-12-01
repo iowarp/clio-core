@@ -50,6 +50,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
+#include <clio_cte/single_fs/single_fs_client.h>
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/stream/stream_runtime.h>
 #include <clio_cte/hash_fs/fs_block_log.h>
@@ -336,6 +337,52 @@ class Runtime : public clio::run::Container {
  private:
   // CTE core client this filesystem sits over (set at Create from next_pool_id_).
   clio::cte::core::Client cte_;
+  /** The single_fs pool holding inode records (config sfs_pool_id); null
+   *  keeps them in the inodes' CTE tags. */
+  clio::run::PoolId sfs_pool_ = clio::run::PoolId::GetNull();
+  clio::cte::single_fs::Client sfs_;
+
+  /** A record mirror's pending sends: core xattr sets, or single_fs record
+   *  puts when the records live in single_fs. */
+  struct MirrorFutures {
+    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> xattr_;
+    std::vector<clio::run::Future<clio::cte::single_fs::NsOpTask>> sfs_;
+    /** @return true when nothing was sent */
+    bool empty() const { return xattr_.empty() && sfs_.empty(); }
+  };
+
+  /**
+   * Store an inode record at a container: its single_fs instance's record
+   * table, or the inode's tag xattr when no single_fs pool is configured.
+   * @param packed the inode
+   * @param rec the record bytes
+   * @param where the container (DirectId) or Local
+   * @param rc receives 0 or a nonzero code
+   * @return the coroutine
+   */
+  clio::run::TaskResume RecStoreAt(clio::run::u64 packed,
+                                   const std::string &rec,
+                                   clio::run::PoolQuery where, int &rc);
+  /**
+   * Load an inode record from a container (see RecStoreAt).
+   * @param packed the inode
+   * @param where the container (DirectId) or Local
+   * @param rec receives the record (empty when absent)
+   * @param found set when a record exists
+   * @param rc receives 0, or nonzero when the store could not answer
+   * @return the coroutine
+   */
+  clio::run::TaskResume RecLoadAt(clio::run::u64 packed,
+                                  clio::run::PoolQuery where, std::string *rec,
+                                  bool *found, int &rc);
+  /**
+   * Remove an inode record at a container (best effort; see RecStoreAt).
+   * @param packed the inode
+   * @param where the container (DirectId) or Local
+   * @return the coroutine
+   */
+  clio::run::TaskResume RecDelAt(clio::run::u64 packed,
+                                 clio::run::PoolQuery where);
   /** Set once Create has bound cte_. The container is reachable before its
    *  Create runs (PoolManager registers it first); metadata I/O before then
    *  went to the null pool and never completed (#1125). */
@@ -1984,9 +2031,8 @@ class Runtime : public clio::run::Container {
    * @param rec the encoded record
    * @param out the mirror's future is appended (nothing when not sent)
    */
-  void SendInodeMirror(
-      clio::run::u64 packed, const std::string &rec,
-      std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> *out);
+  void SendInodeMirror(clio::run::u64 packed, const std::string &rec,
+                       MirrorFutures *out);
   /**
    * FlushInodes' work on one inode: store its record here, then mirror it
    * on the successor and push the attributes to its holders at the same

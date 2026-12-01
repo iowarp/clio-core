@@ -61,6 +61,7 @@
 
 #include "clio_cte/core/core_client.h"
 #include "clio_cte/hash_fs/hash_fs_client.h"
+#include "clio_cte/single_fs/single_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -124,6 +125,16 @@ fs::path WorkDir() {
  * @param work working directory
  * @return the config path
  */
+/** Set (to 1) to keep hash_fs's inode records in a single_fs pool. */
+constexpr const char *kSfsRecordsEnv = "HFS_TEST_SFS_RECORDS";
+/** The single_fs pool holding the records under kSfsRecordsEnv. */
+constexpr const char *kSfsPoolId = "580.0";
+
+/** @return whether this run keeps inode records in single_fs */
+bool SfsRecords() {
+  return ctp::SystemInfo::Getenv(kSfsRecordsEnv) == "1";
+}
+
 std::string WriteConfig(const fs::path &work) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
@@ -189,12 +200,28 @@ std::string WriteConfig(const fs::path &work) {
        "    next_pool_id: \"568.0\"\n"
        "    staging_pool_id: \"561.0\"\n"
        "    log_path: \"" << p("cte_stream_log") << "\"\n"
-       "  - mod_name: clio_cte_hash_fs\n"
+       ;
+  if (SfsRecords()) {
+    // Inode records in a single_fs instance on the persistent core. It is
+    // composed first: hash_fs stores records while it is being created.
+    f << "  - mod_name: clio_cte_single_fs\n"
+         "    pool_name: hfs_records\n"
+         "    pool_query: local\n"
+         "    pool_id: \"" << kSfsPoolId << "\"\n"
+         "    core_pool_id: \"512.0\"\n"
+         "    max_inodes: 4096\n"
+         "    max_dentries: 4096\n"
+         "    log_bytes: 4194304\n"
+         "    checkpoint_ms: 300\n"
+         "    journal_sync_ms: 50\n";
+  }
+  f << "  - mod_name: clio_cte_hash_fs\n"
        "    pool_name: clio_cte_hash_fs\n"
        "    pool_query: local\n"
        "    pool_id: \"560.0\"\n"
        "    next_pool_id: \"568.0\"\n"
        "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
+  if (SfsRecords()) f << "    sfs_pool_id: \"" << kSfsPoolId << "\"\n";
   return yaml;
 }
 
@@ -443,6 +470,20 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   } else {
     VerifyPhase(cfs);
   }
+  if (SfsRecords()) {
+    // The records really are in single_fs (not the tags' xattrs).
+    clio::cte::single_fs::Client sfs(clio::run::PoolId::FromString(kSfsPoolId));
+    std::shared_ptr<clio::cte::single_fs::ns::View> v;
+    for (int i = 0; i < 200 && v == nullptr; ++i) {
+      v = sfs.Attach();
+      if (v == nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    REQUIRE(v != nullptr);
+    INFO("records in single_fs: " << v->RecCount());
+    REQUIRE(v->RecCount() > 0);
+    clio::cte::single_fs::ns::FsckReport rep;
+    REQUIRE(v->Fsck(&rep));
+  }
 }
 
 TEST_CASE("cfs persistent config: files survive a graceful stop",
@@ -453,6 +494,20 @@ TEST_CASE("cfs persistent config: files survive a graceful stop",
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/false);
+}
+
+TEST_CASE("hash_fs records in single_fs: files survive a graceful stop",
+          "[cfs][persist][sfs]") {
+  ctp::SystemInfo::Setenv(kSfsRecordsEnv, "1", 1);
+  RunRestartCycle(/*graceful=*/true);
+  ctp::SystemInfo::Unsetenv(kSfsRecordsEnv);
+}
+
+TEST_CASE("hash_fs records in single_fs: fsynced files survive a crash",
+          "[cfs][persist][sfs]") {
+  ctp::SystemInfo::Setenv(kSfsRecordsEnv, "1", 1);
+  RunRestartCycle(/*graceful=*/false);
+  ctp::SystemInfo::Unsetenv(kSfsRecordsEnv);
 }
 
 SIMPLE_TEST_MAIN()

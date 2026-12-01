@@ -223,6 +223,9 @@ inline void View::WipeTablesLocked() {
               u64(root_->n_targets_) * sizeof(Target));
   std::memset(static_cast<void *>(Xattrs()), 0,
               u64(root_->n_xattrs_) * sizeof(XattrSlot));
+  std::memset(static_cast<void *>(Records()), 0,
+              u64(root_->n_records_) * sizeof(RecSlot));
+  root_->used_records_.store(0);
   root_->used_inodes_.store(0);
   root_->used_dentries_.store(0);
   InitRootInodeLocked();
@@ -387,6 +390,19 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
     x->val_len_ = vlen;
     std::memcpy(x->val_, val, vlen);
   }
+  // Records (absent in a checkpoint written before the record table).
+  if (r.Left() != 0) {
+    if (!r.U32(&n)) return detail::CkptLoadFail(14);
+    for (u32 i = 0; i < n; ++i) {
+      u64 id = 0;
+      u32 len = 0;
+      const char *b = nullptr;
+      if (!r.U64(&id) || !r.U32(&len) || len > kMaxRecord ||
+          !r.Bytes(len, &b) || !RecStoreLocked(id, std::string(b, len))) {
+        return detail::CkptLoadFail(15);
+      }
+    }
+  }
   *seq = h.seq_;
   return r.Left() == 0;
 }
@@ -465,6 +481,25 @@ inline void View::EncodeBodyLocked(std::string *out) {
     w.Bytes(x.name_, x.name_len_);
     w.Bytes(x.val_, x.val_len_);
   }
+  // Records, one entry per record (chunk 0 names its chunk count).
+  const RecSlot *rt = Records();
+  n = 0;
+  for (u32 i = 0; i < root_->n_records_; ++i) {
+    if (rt[i].id_ != 0 && rt[i].id_ != detail::kFreedId && rt[i].chunk_ == 0) {
+      ++n;
+    }
+  }
+  w.U32(n);
+  for (u32 i = 0; i < root_->n_records_; ++i) {
+    if (rt[i].id_ == 0 || rt[i].id_ == detail::kFreedId || rt[i].chunk_ != 0) {
+      continue;
+    }
+    std::string rec;
+    (void)RecReadLocked(rt[i].id_, &rec);
+    w.U64(rt[i].id_);
+    w.U32(static_cast<u32>(rec.size()));
+    w.Bytes(rec.data(), rec.size());
+  }
 }
 
 inline bool View::SerializeCheckpoint(std::string *out, u64 *seq,
@@ -542,6 +577,17 @@ inline bool View::Fsck(FsckReport *rep) {
   std::unordered_map<u64, u32> links;
   std::set<u64> reached;
   FsckEntriesLocked(rep, &links, &reached);
+  // Every record has all of its chunks.
+  const RecSlot *rt = Records();
+  for (u32 i = 0; i < root_->n_records_; ++i) {
+    const RecSlot &c = rt[i];
+    if (c.id_ == 0 || c.id_ == detail::kFreedId) continue;
+    std::string rec;
+    if (!RecReadLocked(c.id_, &rec)) {
+      rep->other_.push_back("record " + std::to_string(c.id_) +
+                            " is missing a chunk");
+    }
+  }
   const Inode *t = Inodes();
   for (u32 i = 0; i < root_->n_inodes_; ++i) {
     const Inode &ino = t[i];

@@ -301,7 +301,9 @@ inline bool View::Format(const std::string &name, const Limits &lim,
   const u64 xat_off = detail::Align64(app_off + u64(na) * sizeof(AppendSlot));
   const u32 no = detail::Pow2(lim.max_open_files_);
   const u64 opn_off = detail::Align64(xat_off + u64(nx) * sizeof(XattrSlot));
-  const u64 log_off = detail::Align64(opn_off + u64(no) * sizeof(OpenSlot));
+  const u32 nr = detail::Pow2(lim.max_records_);
+  const u64 rec_off = detail::Align64(opn_off + u64(no) * sizeof(OpenSlot));
+  const u64 log_off = detail::Align64(rec_off + u64(nr) * sizeof(RecSlot));
   const u64 total = log_off + lb + 4096;
   const ctp::ipc::MemoryBackendId bid(0x4653u,
                                       static_cast<u32>(detail::Mix(
@@ -333,6 +335,8 @@ inline bool View::Format(const std::string &name, const Limits &lim,
   root_->n_appends_ = na;
   root_->opens_off_ = opn_off;
   root_->n_opens_ = no;
+  root_->records_off_ = rec_off;
+  root_->n_records_ = nr;
   root_->log_off_ = log_off;
   root_->log_bytes_ = lb;
   InitRootInodeLocked();
@@ -842,6 +846,9 @@ inline bool View::ApplyLocked(const OpRec &r, const std::string &path,
       return ApplyReleaseLocked(r);
     case kOpTrim:
       return ApplyTrimLocked(r);
+    case kOpRecPut:
+    case kOpRecDel:
+      return ApplyRecLocked(r, path, path2);
     default:
       return false;
   }

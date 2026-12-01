@@ -68,6 +68,7 @@ ns::Limits ToLimits(const SingleFsConfig &c) {
   lim.max_targets_ = c.max_targets_;
   lim.max_append_files_ = c.max_append_files_;
   lim.max_xattrs_ = c.max_xattrs_;
+  lim.max_records_ = c.max_records_;
   lim.log_bytes_ = c.log_bytes_;
   return lim;
 }
@@ -814,6 +815,18 @@ int Runtime::RunNsOp(NsOpTask *t) {
       break;
     case kNsUtimens:
       rc = ns_view_.UtimensId(t->id_, t->atime_, t->mtime_, t->now_);
+      break;
+    case kNsRecPut:
+      rc = ns_view_.RecPut(t->id_, t->data_.str());
+      break;
+    case kNsRecGet: {
+      std::string rec;
+      rc = ns_view_.RecGet(t->id_, &rec);
+      if (rc == 0) t->list_ = clio::run::priv::string(CLIO_PRIV_ALLOC, rec);
+      break;
+    }
+    case kNsRecDel:
+      rc = ns_view_.RecDel(t->id_);
       break;
     default:
       rc = EINVAL;

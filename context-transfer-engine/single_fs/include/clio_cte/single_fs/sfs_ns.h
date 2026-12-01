@@ -166,6 +166,9 @@ enum : u32 {
   kOpTrim = 16,         ///< id, size: no stored byte of the file lies at or
                         ///<   past size (its stale extent was cleaned and
                         ///<   synced): hw_ = size
+  kOpRecPut = 17,       ///< id: replace the id's record with path + path2
+                        ///<   (the record's bytes, split at kMaxPath)
+  kOpRecDel = 18,       ///< id: remove the id's record
   kOpWrap = 0xFFFFFFFFu,  ///< filler at the end of the ring
 };
 
@@ -307,6 +310,25 @@ struct Dentry {
   char name_[kMaxName + 1];  ///< as spelled
 };
 
+/** Bytes of a record one RecSlot holds. */
+static constexpr u32 kRecChunk = 496;
+/** Largest record (it travels in one op record's two paths). */
+static constexpr u32 kMaxRecord = 2 * kMaxPath;
+
+/**
+ * One chunk of an opaque record (RecPut): a byte string keyed by a 64-bit
+ * id this instance did not necessarily mint, e.g. hash_fs's inode records.
+ * A record of n bytes is chunks 0 .. ceil(n / kRecChunk) - 1, each keyed by
+ * (id, chunk) in an open-addressed table. id 0 = empty, ~0 = freed.
+ */
+struct RecSlot {
+  u64 id_;
+  u32 chunk_;   ///< index of this chunk in the record
+  u16 len_;     ///< bytes in data_
+  u16 chunks_;  ///< chunks of the whole record (same on every chunk)
+  char data_[kRecChunk];
+};
+
 /** One symlink target. */
 struct Target {
   u64 id_;  ///< owning inode, 0 = free
@@ -411,13 +433,14 @@ struct Limits {
   u32 max_append_files_ = 4096;
   u32 max_xattrs_ = 4096;
   u32 max_open_files_ = 16 * 1024;
+  u32 max_records_ = 64 * 1024;  ///< RecSlot chunks (power of two)
   u64 log_bytes_ = 16ull * 1024 * 1024;
 };
 
 /** Segment root. */
 struct Root {
   static constexpr u64 kMagic = 0x31534E5346534C43ull;  // "CLSFSNS1"
-  static constexpr u32 kVersion = 3;
+  static constexpr u32 kVersion = 4;  // 4: the record table
   u64 magic_;
   u32 version_;
   std::atomic<u32> ready_;
@@ -454,6 +477,10 @@ struct Root {
   /** Clients waiting on the drain (WaitApplied): the runtime drains on its
    *  fast period while nonzero. */
   std::atomic<u32> urgent_;
+  u32 n_records_;  ///< RecSlot table, power of two
+  u32 pad7_;
+  u64 records_off_;
+  std::atomic<u64> used_records_;
 };
 
 /**
@@ -1099,6 +1126,36 @@ class View {
    */
   int UtimensId(u64 id, u64 atime, u64 mtime, u64 now);
 
+  // ---- opaque records (sfs_ns_prim_impl.h) ----
+  // A byte string per 64-bit id, journaled and checkpointed with the
+  // namespace: hash_fs keeps its inode records here.
+
+  /**
+   * Replace an id's record.
+   * @param id any nonzero id other than ~0
+   * @param bytes the record (at most kMaxRecord bytes)
+   * @return 0, EINVAL, E2BIG or ENOSPC
+   */
+  int RecPut(u64 id, const std::string &bytes);
+
+  /**
+   * Read an id's record.
+   * @param id the id
+   * @param out receives the record
+   * @return 0 or ENOENT
+   */
+  int RecGet(u64 id, std::string *out);
+
+  /**
+   * Remove an id's record (absent is not an error).
+   * @param id the id
+   * @return 0 or EINVAL
+   */
+  int RecDel(u64 id);
+
+  /** @return the number of records held */
+  u64 RecCount();
+
   // ---- extended attributes ----
 
   /**
@@ -1260,6 +1317,47 @@ class View {
   XattrSlot *Xattrs() {
     return reinterpret_cast<XattrSlot *>(Ptr(root_->xattrs_off_));
   }
+  RecSlot *Records() {
+    return reinterpret_cast<RecSlot *>(Ptr(root_->records_off_));
+  }
+  /**
+   * Find (or, with insert, claim) the slot of one record chunk (lock held).
+   * @param id the record's id
+   * @param chunk the chunk index
+   * @param insert claim a free slot when absent
+   * @return the slot, or null (absent, or no room to insert)
+   */
+  RecSlot *RecSlotLocked(u64 id, u32 chunk, bool insert);
+  /**
+   * Free every chunk of a record (lock held).
+   * @param id the record's id
+   */
+  void RecDropLocked(u64 id);
+  /**
+   * Read a record's bytes from its chunks (lock held, read or write).
+   * @param id the record's id
+   * @param out receives the bytes
+   * @return false when absent or a chunk is missing
+   */
+  bool RecReadLocked(u64 id, std::string *out);
+  /**
+   * Chunks a record of n bytes takes.
+   * @param n the record's length
+   * @return the chunk count (at least 1)
+   */
+  static u32 RecChunks(size_t n) {
+    return n == 0 ? 1u : static_cast<u32>((n + kRecChunk - 1) / kRecChunk);
+  }
+  /**
+   * Store a record's bytes in its chunks (lock held; room checked).
+   * @param id the record's id
+   * @param bytes the record
+   * @return false when a chunk found no slot
+   */
+  bool RecStoreLocked(u64 id, const std::string &bytes);
+  /** Apply kOpRecPut / kOpRecDel. */
+  bool ApplyRecLocked(const OpRec &r, const std::string &path,
+                      const std::string &path2);
   OpenSlot *OpenSlots() {
     return reinterpret_cast<OpenSlot *>(Ptr(root_->opens_off_));
   }

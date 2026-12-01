@@ -1139,4 +1139,126 @@ TEST_CASE("fragment entries survive checkpoint recovery and redo",
   REQUIRE(Frag(red.v, d.id) == Frag(src.v, d.id));
 }
 
+// ---------------------------------------------------------------------------
+// Opaque records (hash_fs keeps its inode records here)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** A record of n bytes, binary (NULs included), varying with seed. */
+std::string RecBytes(size_t n, int seed) {
+  std::string s(n, '\0');
+  for (size_t i = 0; i < n; ++i) {
+    s[i] = static_cast<char>((i * 31 + seed * 7) % 256);
+  }
+  return s;
+}
+
+}  // namespace
+
+TEST_CASE("records: put, get, overwrite, delete", "[single_fs][ns][rec]") {
+  Seg s;
+  REQUIRE(s.ok);
+  const u64 a = 0x4000000100000007ull;  // ids this instance did not mint
+  const u64 b = 0x4000000200000009ull;
+  std::string out;
+  REQUIRE(s.v.RecGet(a, &out) == ENOENT);
+  REQUIRE(s.v.RecPut(a, RecBytes(120, 1)) == 0);
+  REQUIRE(s.v.RecGet(a, &out) == 0);
+  REQUIRE(out == RecBytes(120, 1));
+  // Grow to many chunks, shrink back to one, and an empty record.
+  REQUIRE(s.v.RecPut(a, RecBytes(ns::kMaxRecord, 2)) == 0);
+  REQUIRE(s.v.RecGet(a, &out) == 0);
+  REQUIRE(out == RecBytes(ns::kMaxRecord, 2));
+  REQUIRE(s.v.RecPut(a, RecBytes(7, 3)) == 0);
+  REQUIRE(s.v.RecGet(a, &out) == 0);
+  REQUIRE(out == RecBytes(7, 3));
+  REQUIRE(s.v.RecPut(b, std::string()) == 0);
+  REQUIRE(s.v.RecGet(b, &out) == 0);
+  REQUIRE(out.empty());
+  REQUIRE(s.v.RecCount() == 2);
+  // Errors.
+  REQUIRE(s.v.RecPut(0, "x") == EINVAL);
+  REQUIRE(s.v.RecPut(a, RecBytes(ns::kMaxRecord + 1, 4)) == E2BIG);
+  // Delete, twice.
+  REQUIRE(s.v.RecDel(a) == 0);
+  REQUIRE(s.v.RecDel(a) == 0);
+  REQUIRE(s.v.RecGet(a, &out) == ENOENT);
+  REQUIRE(s.v.RecCount() == 1);
+  ns::FsckReport rep;
+  REQUIRE(s.v.Fsck(&rep));
+}
+
+TEST_CASE("records: a full table fails with ENOSPC and changes nothing",
+          "[single_fs][ns][rec]") {
+  ns::View v;
+  ns::Limits lim;
+  lim.max_inodes_ = 256;
+  lim.max_dentries_ = 256;
+  lim.max_targets_ = 16;
+  lim.max_append_files_ = 16;
+  lim.max_xattrs_ = 16;
+  lim.max_records_ = 64;  // 56 usable chunks
+  REQUIRE(v.Format(UniqueName(), lim, 0));
+  int stored = 0;
+  int rc = 0;
+  for (u64 id = 1; rc == 0; ++id) {
+    rc = v.RecPut(id, RecBytes(1000, static_cast<int>(id)));  // 3 chunks
+    if (rc == 0) ++stored;
+  }
+  REQUIRE(rc == ENOSPC);
+  REQUIRE(stored == 18);
+  std::string out;
+  REQUIRE(v.RecGet(1, &out) == 0);
+  REQUIRE(out == RecBytes(1000, 1));
+  // Shrinking a record frees room for another.
+  REQUIRE(v.RecPut(1, "small") == 0);
+  REQUIRE(v.RecPut(1000, RecBytes(900, 5)) == 0);
+  ns::FsckReport rep;
+  REQUIRE(v.Fsck(&rep));
+  v.Detach();
+}
+
+TEST_CASE("records survive checkpoint recovery and redo",
+          "[single_fs][ns][rec][redo]") {
+  Seg src(/*instance=*/2);
+  REQUIRE(src.ok);
+  for (u64 i = 1; i <= 40; ++i) {
+    REQUIRE(src.v.RecPut(i << 8, RecBytes(i * 200, static_cast<int>(i))) == 0);
+  }
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(src.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+  // After the checkpoint: the journal.
+  REQUIRE(src.v.RecPut(1 << 8, "rewritten") == 0);
+  REQUIRE(src.v.RecDel(2 << 8) == 0);
+  REQUIRE(src.v.RecPut(99 << 8, RecBytes(5000, 9)) == 0);
+  const std::string payload = RingPayload(src.v);
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  img.chunks_.push_back(RecordsAfter(payload, cseq));
+  Seg dst(/*instance=*/2);
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  Seg red(/*instance=*/2);
+  REQUIRE(red.ok);
+  REQUIRE(red.v.RedoRecords(payload) == 0);
+  REQUIRE(red.v.RedoRecords(payload) == 0);
+  for (ns::View *v : {&dst.v, &red.v}) {
+    REQUIRE(v->RecCount() == src.v.RecCount());
+    for (u64 i = 1; i <= 99; ++i) {
+      std::string want;
+      std::string got;
+      const int wrc = src.v.RecGet(i << 8, &want);
+      REQUIRE(v->RecGet(i << 8, &got) == wrc);
+      REQUIRE(got == want);
+    }
+    ns::FsckReport rep;
+    REQUIRE(v->Fsck(&rep));
+  }
+}
+
 SIMPLE_TEST_MAIN()

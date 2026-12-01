@@ -70,6 +70,9 @@ struct SingleFsConfig {
   clio::run::u32 max_append_files_ = 4096;
   /** Xattr table capacity (rounded up to a power of two). */
   clio::run::u32 max_xattrs_ = 4096;
+  /** Opaque record table capacity in 496-byte chunks (rounded up to a
+   *  power of two; key max_records). hash_fs keeps its inode records here. */
+  clio::run::u32 max_records_ = 64 * 1024;
   /** Op log ring size in bytes. */
   clio::run::u64 log_bytes_ = 16ULL * 1024 * 1024;
   /** The node's CTE core pool: holds the journal, checkpoints and file data
@@ -98,7 +101,8 @@ struct SingleFsConfig {
       : max_inodes_(other.max_inodes_), max_dentries_(other.max_dentries_),
         max_targets_(other.max_targets_),
         max_append_files_(other.max_append_files_),
-        max_xattrs_(other.max_xattrs_), log_bytes_(other.log_bytes_),
+        max_xattrs_(other.max_xattrs_), max_records_(other.max_records_),
+        log_bytes_(other.log_bytes_),
         core_pool_id_(other.core_pool_id_),
         checkpoint_records_(other.checkpoint_records_),
         checkpoint_ms_(other.checkpoint_ms_),
@@ -111,7 +115,7 @@ struct SingleFsConfig {
   template <class Archive>
   void serialize(Archive &ar) {
     ar(max_inodes_, max_dentries_, max_targets_, max_append_files_,
-       max_xattrs_, log_bytes_, core_pool_id_, checkpoint_records_,
+       max_xattrs_, max_records_, log_bytes_, core_pool_id_, checkpoint_records_,
        checkpoint_ms_, journal_sync_ms_, hash_member_, instance_);
   }
 
@@ -133,6 +137,9 @@ struct SingleFsConfig {
         max_append_files_ = node["max_append_files"].as<clio::run::u32>();
       }
       if (node["max_xattrs"]) max_xattrs_ = node["max_xattrs"].as<clio::run::u32>();
+      if (node["max_records"]) {
+        max_records_ = node["max_records"].as<clio::run::u32>();
+      }
       if (node["log_bytes"]) log_bytes_ = node["log_bytes"].as<clio::run::u64>();
       if (node["core_pool_id"]) {
         core_pool_id_ = clio::run::PoolId::FromString(
@@ -254,6 +261,9 @@ enum NsOp : clio::run::u32 {
   kNsChmod = 6,      ///< id_, mode_
   kNsChown = 7,      ///< id_, uid_, gid_
   kNsUtimens = 8,    ///< id_, atime_, mtime_
+  kNsRecPut = 9,     ///< id_, data_
+  kNsRecGet = 10,    ///< id_ -> list_ (the record)
+  kNsRecDel = 11,    ///< id_
 };
 
 /**
@@ -274,6 +284,7 @@ struct NsOpTask : public clio::run::Task {
   IN clio::run::u64 atime_;
   IN clio::run::u64 mtime_;
   IN clio::run::u64 now_;
+  IN clio::run::priv::string data_;  ///< record ops: the record's bytes
   INOUT clio::run::u32 type_;     ///< create: the kind; get: the child's kind
   OUT clio::run::u32 err_;        ///< the primitive's errno (0 = success)
   OUT clio::run::u32 created_;    ///< create: a new inode was made
@@ -284,16 +295,17 @@ struct NsOpTask : public clio::run::Task {
   NsOpTask()
       : clio::run::Task(), op_(0), parent_(0), id_(0),
         name_(CLIO_PRIV_ALLOC), mode_(0), uid_(0), gid_(0), excl_(0),
-        atime_(0), mtime_(0), now_(0), type_(0), err_(0), created_(0),
-        child_(0), list_(CLIO_PRIV_ALLOC) {}
+        atime_(0), mtime_(0), now_(0), data_(CLIO_PRIV_ALLOC), type_(0),
+        err_(0), created_(0), child_(0), list_(CLIO_PRIV_ALLOC) {}
   explicit NsOpTask(const clio::run::TaskId &task_id,
                     const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query,
                     clio::run::u32 op)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kNsOp),
         op_(op), parent_(0), id_(0), name_(CLIO_PRIV_ALLOC), mode_(0),
-        uid_(0), gid_(0), excl_(0), atime_(0), mtime_(0), now_(0), type_(0),
-        err_(0), created_(0), child_(0), list_(CLIO_PRIV_ALLOC) {}
+        uid_(0), gid_(0), excl_(0), atime_(0), mtime_(0), now_(0),
+        data_(CLIO_PRIV_ALLOC), type_(0), err_(0), created_(0), child_(0),
+        list_(CLIO_PRIV_ALLOC) {}
   void Copy(const ctp::ipc::FullPtr<NsOpTask> &o) {
     Task::Copy(o.template Cast<clio::run::Task>());
     op_ = o->op_;
@@ -307,6 +319,7 @@ struct NsOpTask : public clio::run::Task {
     atime_ = o->atime_;
     mtime_ = o->mtime_;
     now_ = o->now_;
+    data_ = o->data_;
     type_ = o->type_;
     err_ = o->err_;
     created_ = o->created_;
@@ -328,7 +341,7 @@ struct NsOpTask : public clio::run::Task {
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar);
     ar(op_, parent_, id_, name_, mode_, uid_, gid_, excl_, atime_, mtime_,
-       now_, type_);
+       now_, data_, type_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
