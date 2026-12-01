@@ -137,6 +137,15 @@ inline u64 View::RebuildLocked(const DurableImage &img, bool *ckpt_ok) {
   // free the unlinked inodes that no handle keeps.
   RecountOpensLocked();
   ReapOrphansLocked();
+  // A write in flight may have widened an open file's bound without a log
+  // record (View::CoverWrite): the rebuilt bound of an open file is not
+  // trusted.
+  Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFile && ino.opens_ != 0) ino.hw_ = kHwUnknown;
+  }
   return cursor;
 }
 
@@ -191,6 +200,12 @@ inline void View::ReleaseDeadOpens() {
   for (u32 i = 0; i < root_->n_opens_; ++i) {
     // Each close removes one slot of this (id, pid); repeat until slot i is
     // free (duplicates of its pair may be the ones removed).
+    if (s[i].id_ != 0 && s[i].id_ != detail::kFreedId &&
+        gone.count(s[i].pid_) != 0) {
+      // The dead holder may have died between a put and its CoverWrite:
+      // its puts may lie anywhere past the size.
+      MarkHwUnknown(s[i].id_);
+    }
     while (s[i].id_ != 0 && s[i].id_ != detail::kFreedId &&
            gone.count(s[i].pid_) != 0) {
       if (CloseId(s[i].id_, s[i].pid_, now) != 0) break;

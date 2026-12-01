@@ -48,6 +48,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -182,6 +183,9 @@ inline int NsCrashPointByName(const std::string &name) {
 struct NsCrashCfg {
   int point_ = kNsCpNone;
   std::uint64_t left_ = 0;
+  /** Tests: a point whose next pass runs hook_ once instead of dying. */
+  int hook_point_ = kNsCpNone;
+  std::function<void()> hook_;
 };
 
 /**
@@ -210,6 +214,17 @@ inline std::mutex &NsCrashMu() {
  */
 inline void NsCrashHit(int point) {
   NsCrashCfg &c = NsCrash();
+  if (c.hook_point_ == point && point != kNsCpNone) {
+    std::function<void()> hook;
+    {
+      std::lock_guard<std::mutex> g(NsCrashMu());
+      if (c.hook_point_ == point) {
+        hook.swap(c.hook_);
+        c.hook_point_ = kNsCpNone;
+      }
+    }
+    if (hook) hook();  // outside the mutex: the hook may pass points too
+  }
   if (c.point_ != point || point == kNsCpNone) return;  // unarmed: one branch
   std::lock_guard<std::mutex> g(NsCrashMu());
   if (c.left_ != 0 && --c.left_ == 0) {
@@ -219,6 +234,20 @@ inline void NsCrashHit(int point) {
     std::_Exit(137);  // no SIGKILL (Windows)
 #endif
   }
+}
+
+/**
+ * Tests: run `hook` once, in the passing thread, the next time `point` is
+ * passed (a deterministic interleaving: e.g. a truncate between a write's
+ * size check and its put).
+ * @param point the point
+ * @param hook what to run there
+ */
+inline void NsTestHookOnce(int point, std::function<void()> hook) {
+  NsCrashCfg &c = NsCrash();
+  std::lock_guard<std::mutex> g(NsCrashMu());
+  c.hook_ = std::move(hook);
+  c.hook_point_ = point;
 }
 
 /**

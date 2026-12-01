@@ -665,6 +665,7 @@ inline void View::FillAttr(const Inode &ino, Attr *out) {
   out->atime = ino.atime_;
   out->mtime = ino.mtime_;
   out->ctime = ino.ctime_;
+  out->shrinks = ino.shrinks_;
 }
 
 // ---------------------------------------------------------------------------
@@ -983,6 +984,7 @@ inline bool View::ApplyAttrLocked(const OpRec &r) {
 inline bool View::ApplySizeLocked(const OpRec &r) {
   Inode *ino = FindInodeLocked(r.id_);
   if (ino == nullptr) return false;
+  if (r.size_ < ino->size_) ino->shrinks_ += 1;  // see Inode::shrinks_
   ino->size_ = r.size_;
   // A growth raises the stale-extent bound; a shrink keeps it (the bytes
   // past the new size are a pending trim until kOpTrim).
@@ -1503,6 +1505,23 @@ inline void View::MarkAllHwUnknown() {
     if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
     if (ino.type_ == kSfsTypeFile) ino.hw_ = kHwUnknown;
   }
+  root_->lock_.WriteUnlock();
+}
+
+inline void View::CoverWrite(u64 id, u64 end) {
+  root_->lock_.WriteLock();
+  Inode *ino = FindInodeLocked(id);
+  if (ino != nullptr && ino->type_ == kSfsTypeFile && ino->hw_ != kHwUnknown &&
+      end > ino->size_) {
+    ino->hw_ = std::max(ino->hw_, end);
+  }
+  root_->lock_.WriteUnlock();
+}
+
+inline void View::MarkHwUnknown(u64 id) {
+  root_->lock_.WriteLock();
+  Inode *ino = FindInodeLocked(id);
+  if (ino != nullptr && ino->type_ == kSfsTypeFile) ino->hw_ = kHwUnknown;
   root_->lock_.WriteUnlock();
 }
 

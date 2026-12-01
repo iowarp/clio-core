@@ -265,7 +265,13 @@ struct Inode {
   u32 first_child_;  ///< directory: head of its entry list (dentry slot)
   u32 target_;       ///< symlink: target slot
   u32 nxattr_;       ///< xattr slots it holds
-  u32 pad2_;
+  /**
+   * Files: bumped by every applied size decrease (not logged; a rebuild
+   * starts it over). A write that takes no size lock compares it before and
+   * after its puts: a change means a shrink's cleanup may have run before a
+   * put landed, leaving bytes past the size that hw_ must cover.
+   */
+  u32 shrinks_;
   u64 seq_;          ///< seq of the last record that changed this inode
   /**
    * Files: the stale-extent bound. Every stored data byte at or past size_
@@ -380,6 +386,7 @@ struct Attr {
   u64 atime = 0;
   u64 mtime = 0;
   u64 ctime = 0;
+  u32 shrinks = 0;  ///< Inode::shrinks_ (files)
 };
 
 /** One readdir entry. */
@@ -921,6 +928,24 @@ class View {
    * logged: every restart sets it again.
    */
   void MarkAllHwUnknown();
+
+  /**
+   * Cover a write's bytes with the stale-extent bound: hw_ = max(hw_, end).
+   * A write that ran concurrently with a shrink calls it (under the size
+   * lock) so the next growth cleans whatever of the write landed past the
+   * size. Not logged: a restart marks every bound unknown, and a live
+   * rebuild marks the bound of every open file unknown.
+   * @param id the file's id
+   * @param end the end of the write
+   */
+  void CoverWrite(u64 id, u64 end);
+
+  /**
+   * Mark one file's stale extent unknown (its writer died: puts of it may
+   * have landed anywhere past the size).
+   * @param id the file's id
+   */
+  void MarkHwUnknown(u64 id);
 
   // ---- size locks (one per file: growth, truncation, append) ----
 

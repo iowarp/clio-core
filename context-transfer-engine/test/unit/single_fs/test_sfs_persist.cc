@@ -874,6 +874,52 @@ void MtExtendChild(sfs::Client *c, ns::View &v) {
 }
 
 /**
+ * Child, a write racing a truncate (DESIGN.md section 6): the truncate runs
+ * between the write's size check and its put, so the put lands after the
+ * shrink's cleanup, past the new size. Growing the file again must read
+ * zeros there: the write may be ordered before the truncate, never left
+ * behind it. Once to size 0, once to mid-page (the tail-zeroing path).
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void WriteTruncRaceChild(sfs::Client *c, ns::View &v) {
+  const u64 page = sfs::kSfsPageSize;
+  const u64 full = 3 * page;
+  const u64 cuts[] = {0, page + 50};
+  int round = 0;
+  for (const u64 cut : cuts) {
+    const u64 id = CreateFile(v, "/wtr" + std::to_string(round++) + ".bin");
+    const std::vector<char> old_bytes = Pattern(full, 41);
+    REQUIRE(c->Write(id, 0, old_bytes.data(), full) ==
+            static_cast<std::int64_t>(full));
+    int trc = -1;
+    ns::detail::NsTestHookOnce(ns::detail::kNsCpWritePutBefore, [&]() {
+      trc = c->Truncate(id, cut);
+    });
+    const std::vector<char> late = Pattern(4096, 43);
+    REQUIRE(c->Write(id, page + 100, late.data(), late.size()) == 4096);
+    REQUIRE(trc == 0);
+    ns::Attr a;
+    REQUIRE(v.StatId(id, &a));
+    REQUIRE(a.size == cut);
+    REQUIRE(c->Truncate(id, full) == 0);
+    std::vector<char> got(full, 1);
+    REQUIRE(c->Read(id, 0, got.data(), full) ==
+            static_cast<std::int64_t>(full));
+    size_t first_bad = full;
+    for (size_t i = 0; i < full; ++i) {
+      const char want = i < cut ? old_bytes[i] : 0;
+      if (got[i] != want) {
+        first_bad = i;
+        break;
+      }
+    }
+    INFO("cut " << cut << ": first wrong byte at " << first_bad);
+    REQUIRE(first_bad == full);
+  }
+}
+
+/**
  * Driver: one phase in a live runtime, the runtime killed or armed to die
  * at a named point, a restart with recovery, then a verify phase.
  * @param phase the first child phase
@@ -983,6 +1029,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     UnlinkUnsyncedChild(&c, *v);
   } else if (phase == "unlink_crash_verify") {
     UnlinkCrashVerifyChild(&c, *v);
+  } else if (phase == "write_trunc_race") {
+    WriteTruncRaceChild(&c, *v);
   } else if (phase == "mt_extend") {
     MtExtendChild(&c, *v);
   } else if (phase == "unlink_close") {
@@ -1043,6 +1091,11 @@ TEST_CASE("single_fs: an unlinked open file is freed by recovery after a kill",
 TEST_CASE("single_fs: concurrent extending writers lose no bytes (#1441)",
           "[sfs][persist][mt]") {
   RunPhaseCycle({"mt_extend"});
+}
+
+TEST_CASE("single_fs: a write racing a truncate leaves no stale bytes",
+          "[sfs][persist][mt]") {
+  RunPhaseCycle({"write_trunc_race"});
 }
 
 SIMPLE_TEST_MAIN()

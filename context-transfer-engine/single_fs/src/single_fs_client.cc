@@ -224,6 +224,7 @@ std::int64_t Client::WriteImpl(clio::run::u64 id, clio::run::u64 off,
   if (a.type != ns::kSfsTypeFile) return -EISDIR;
   if (n == 0) return 0;
   const clio::run::u64 end = off + n;
+  const clio::run::u32 shrinks = a.shrinks;  // read with the size
   bool reserved = false;
   clio::run::u64 old_size = a.size;
   if (end > a.size) {  // writes wholly inside the size take no lock
@@ -255,8 +256,25 @@ std::int64_t Client::WriteImpl(clio::run::u64 id, clio::run::u64 off,
     ns::detail::NsCrashHit(ns::detail::kNsCpWriteMtimeBefore);
     v->RaiseSize(id, 0, WallNs());  // mtime only: never moves the size
   }
+  if (done > 0) CoverIfShrunk(id, shrinks, off + done, have_lock);
   if (done == 0) return -CoreErrno(prc);
   return static_cast<std::int64_t>(done);
+}
+
+void Client::CoverIfShrunk(clio::run::u64 id, clio::run::u32 shrinks,
+                           clio::run::u64 end, bool have_lock) {
+  auto v = Attach();
+  ns::Attr a;
+  if (!v->StatId(id, &a) || a.shrinks == shrinks) return;
+  // A shrink ran while the puts were in flight: its cleanup may have come
+  // before a put landed, leaving bytes past the size. Widen the bound under
+  // the size lock (a growth reads it, cleans and resets it under the lock).
+  if (!have_lock && v->SizeLock(id) != 0) {
+    v->MarkHwUnknown(id);  // cannot lock: fall back to a full cleanup
+    return;
+  }
+  v->CoverWrite(id, end);
+  if (!have_lock) v->SizeUnlock(id);
 }
 
 void Client::LowerAfterFailedWrite(clio::run::u64 id, clio::run::u64 expect,

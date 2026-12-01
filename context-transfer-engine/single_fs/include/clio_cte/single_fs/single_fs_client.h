@@ -286,6 +286,19 @@ class Client : public clio::run::ContainerClient {
   int ReserveForWrite(clio::run::u64 id, clio::run::u64 end, bool have_lock,
                       bool *reserved, clio::run::u64 *old_size);
   /**
+   * After a write's puts: if the file shrank since the write read its size
+   * (Inode::shrinks_ changed), widen its stale-extent bound to cover the
+   * write, so bytes a shrink's cleanup missed are cleaned by the next growth
+   * instead of exposed by it.
+   * @param id the file's id
+   * @param shrinks the file's shrink count read with its size before the puts
+   * @param end the end of the bytes put
+   * @param have_lock whether the caller holds the size lock
+   */
+  void CoverIfShrunk(clio::run::u64 id, clio::run::u32 shrinks,
+                     clio::run::u64 end, bool have_lock);
+
+  /**
    * Give back a failed write's reservation: lower the size from `expect` to
    * `to` if nobody changed it, then trim the bytes past it.
    * @param id the file's inode id

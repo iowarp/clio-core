@@ -484,13 +484,18 @@ callbacks are untouched.
 - **Unlinked-but-open files: done in milestone 3** (section 2.3.1).
 - **Crash points: done in milestone 4** (section 2.5).
 - **Concurrent writers: done in milestone 4** (#1441, section 2.3).
-- **A write racing a truncate of the same file.** Writes inside the size
-  take no lock, so a put that lands after a concurrent shrink's cleanup
-  leaves bytes past the new size that `hw_` does not cover; a later growth
-  of the same range can show them. Closing it needs writers to hold the
-  size lock shared for their puts (a shared hold that names its pids so a
-  dead one can be released). Two writers that never truncate, and a single
-  writer, are not affected.
+- **A write racing a truncate of the same file: done.** Writes inside the
+  size still take no lock. Each inode counts its applied shrinks
+  (`Inode::shrinks_`, unlogged). A write reads the count with the size and
+  again after its puts; if a shrink ran in between, its cleanup may have
+  come before a put landed, so the write widens `hw_` to cover its range
+  under the size lock (`View::CoverWrite`) and the next growth cleans it.
+  The widening is not logged: a restart marks every bound unknown, a live
+  rebuild marks the bound of every open file unknown, and releasing a dead
+  client's open handles marks those files unknown (it may have died between
+  a put and its widening). Test: `test_sfs_persist` "a write racing a
+  truncate leaves no stale bytes" (a hook runs the truncate between the
+  write's size check and its put).
 - **Destroy vs. a suspended drain:** Destroy can run while a drain is
   suspended mid-flush.
 - **pid reuse:** liveness checks of lock holders compare pids only; the
