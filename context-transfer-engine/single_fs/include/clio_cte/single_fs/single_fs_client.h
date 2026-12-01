@@ -141,9 +141,14 @@ class Client : public clio::run::ContainerClient {
                     size_t n);
 
   /**
-   * Write bytes of a regular file at an offset, then raise its size. The
-   * pages are written before the size is logged, so a size never names bytes
-   * that are not stored.
+   * Write bytes of a regular file at an offset (single_fs/DESIGN.md, 2.3).
+   * A write wholly inside the size takes no lock: it puts its pages, then
+   * logs the mtime. A write that extends the file takes the file's size
+   * lock, re-reads the size, cleans the stale extent past it (durably),
+   * logs a size reservation of off+n, releases the lock, and only then puts
+   * its pages; a short or failed write gives the reservation back (only if
+   * nobody changed the size since). A concurrent extending writer therefore
+   * never cleans bytes another writer is putting (#1441).
    * @param id the file's inode id
    * @param off byte offset
    * @param buf the bytes
@@ -154,8 +159,19 @@ class Client : public clio::run::ContainerClient {
                      size_t n);
 
   /**
-   * Truncate a regular file: the size is logged, whole pages past it are
-   * deleted and the tail of the last page is zeroed.
+   * O_APPEND write: under the file's size lock, write at its current size.
+   * @param id the file's inode id
+   * @param buf the bytes
+   * @param n how many
+   * @return bytes written, or -errno
+   */
+  std::int64_t Append(clio::run::u64 id, const char *buf, size_t n);
+
+  /**
+   * Truncate a regular file under its size lock. A shrink is logged (it
+   * leaves a pending trim, hw_ > size), whole pages past it are deleted, the
+   * tail of the last page is zeroed, the data tag is synced, and the trim is
+   * logged as done. A growth first cleans the stale extent (as Write does).
    * @param id the file's inode id
    * @param size the new size
    * @return 0, or an errno
@@ -163,15 +179,22 @@ class Client : public clio::run::ContainerClient {
   int Truncate(clio::run::u64 id, clio::run::u64 size);
 
   /**
-   * Make the bytes a growth exposes read as zeros before the growth is
-   * logged: the stored bytes past old_size are dropped (the tail of its
-   * page is zeroed, the pages wholly inside the gap are deleted, and the
-   * gap bytes of the page that holds `to` are zeroed). A shrink whose
-   * cleanup never ran leaves such bytes; this makes them invisible.
-   * Call it before RaiseSize or TruncateId that extends the file.
+   * fallocate(2) without KEEP_SIZE: extend the file to `end` (zeros) if it
+   * is shorter, as an extending write does, with no data put.
    * @param id the file's inode id
-   * @param old_size the file's size before the growth
-   * @param to the new end of the file (no-op unless above old_size)
+   * @param end the new end of the file
+   * @return 0, or an errno
+   */
+  int Allocate(clio::run::u64 id, clio::run::u64 end);
+
+  /**
+   * Make the bytes past the file's current size read as zeros, durably, so
+   * a growth may be logged (takes the size lock itself). Kept for callers
+   * that grow a file by other means; Write, Truncate and Allocate do this
+   * under the lock already.
+   * @param id the file's inode id
+   * @param old_size unused bound (the size is re-read under the lock)
+   * @param to the growth's end (no-op unless above old_size)
    * @return 0, or an errno
    */
   int PrepareGrow(clio::run::u64 id, clio::run::u64 old_size,
@@ -240,14 +263,92 @@ class Client : public clio::run::ContainerClient {
    */
   int ZeroTail(const clio::cte::core::TagId &tag, clio::run::u64 size);
   /**
-   * Zero the first `len` bytes of one page (the page may be absent: a hole).
-   * @param tag the file's tag
-   * @param page the page index
-   * @param len bytes to zero from the page start
+   * Write, with the size lock already held by the caller or not.
+   * @param id the file's inode id
+   * @param off byte offset
+   * @param buf the bytes
+   * @param n how many
+   * @param have_lock true when the caller holds the file's size lock
+   * @return bytes written, or -errno
+   */
+  std::int64_t WriteImpl(clio::run::u64 id, clio::run::u64 off,
+                         const char *buf, size_t n, bool have_lock);
+  /**
+   * Reserve the size an extending write needs (under the size lock): clean
+   * the stale extent past the current size, then log size = max(size, end).
+   * @param id the file's inode id
+   * @param end the write's end
+   * @param have_lock true when the caller holds the size lock
+   * @param reserved receives true when a reservation was logged
+   * @param old_size receives the size before the reservation
    * @return 0, or an errno
    */
-  int ZeroPageHead(const clio::cte::core::TagId &tag, clio::run::u64 page,
-                   clio::run::u64 len);
+  int ReserveForWrite(clio::run::u64 id, clio::run::u64 end, bool have_lock,
+                      bool *reserved, clio::run::u64 *old_size);
+  /**
+   * Give back a failed write's reservation: lower the size from `expect` to
+   * `to` if nobody changed it, then trim the bytes past it.
+   * @param id the file's inode id
+   * @param expect the reserved size
+   * @param to the size the stored bytes justify
+   * @param have_lock true when the caller holds the size lock
+   */
+  void LowerAfterFailedWrite(clio::run::u64 id, clio::run::u64 expect,
+                             clio::run::u64 to, bool have_lock);
+  /**
+   * Under the size lock: when the file has a pending or unknown stale extent
+   * past `size`, clean it, sync the data tag, and log the trim (kOpTrim).
+   * @param id the file's inode id
+   * @param size the file's current size
+   * @param hw its stale-extent bound
+   * @return 0, or an errno
+   */
+  int GrowPrepLocked(clio::run::u64 id, clio::run::u64 size,
+                     clio::run::u64 hw);
+  /**
+   * Under the size lock, after a logged shrink to `size`: clean the bytes
+   * past it, sync the data tag, log the trim.
+   * @param id the file's inode id
+   * @param size the new size
+   * @param hw the stale-extent bound
+   * @return 0, or an errno (the trim then stays pending)
+   */
+  int ShrinkCleanLocked(clio::run::u64 id, clio::run::u64 size,
+                        clio::run::u64 hw);
+  /**
+   * Truncate under the size lock (Truncate's body).
+   * @param id the file's inode id
+   * @param size the new size
+   * @return 0, or an errno
+   */
+  int TruncateLocked(clio::run::u64 id, clio::run::u64 size);
+  /**
+   * Make every stored byte at or past `from` gone: whole pages are deleted
+   * (those below hw, or all stored ones when hw is kHwUnknown), then the
+   * tail of `from`'s page is zeroed. Not synced.
+   * @param tag the file's tag
+   * @param from the offset from which no stored byte may remain
+   * @param hw the stale-extent bound (or ns::kHwUnknown)
+   * @param after_delete crash point passed after the deletes
+   * @param after_zero crash point passed after the zeroing
+   * @return 0, or an errno
+   */
+  int CleanStale(const clio::cte::core::TagId &tag, clio::run::u64 from,
+                 clio::run::u64 hw, int after_delete, int after_zero);
+  /**
+   * Delete every stored page of a tag whose index is at least `first`
+   * (enumerated from the core).
+   * @param tag the file's tag
+   * @param first the first page index to delete
+   * @return 0, or an errno
+   */
+  int DeletePagesFrom(const clio::cte::core::TagId &tag, clio::run::u64 first);
+  /**
+   * Make a file's data tag durable at the core (SyncTag).
+   * @param tag the file's tag
+   * @return 0, or an errno (ENOSPC when the store is full)
+   */
+  int SyncData(const clio::cte::core::TagId &tag);
 
   std::shared_ptr<ns::View> view_;  ///< the cached mapping (null until Attach)
   clio::cte::core::Client core_;    ///< the node's core pool (set by Attach)

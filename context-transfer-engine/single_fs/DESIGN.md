@@ -84,6 +84,18 @@ Every change is logged as a complete redo record before it is applied (see
   the first journal chunk recovery reads. The valid copy with the larger
   generation is current, so a torn superblock write leaves the previous one.
 
+**Torn and reused blobs.** A runtime killed inside the core's PutBlob can
+leave the blob empty (the core created it, its data never landed). Recovery
+treats an empty or unreadable superblock as absent, and an empty, unreadable
+or undecodable chunk as the torn end of the journal. The next runtime then
+rewrites that chunk number, and a checkpoint seq whose superblock never
+landed can be rewritten too; when the new blob is shorter the core keeps the
+old blob's tail. The decoders therefore ignore bytes past the payload: the
+header (with its length) and the checksum decide validity. Before this, a
+rewritten shorter chunk failed its length check and silently ended the
+journal there (losing fsynced records after it), and an empty chunk made
+recovery fail outright.
+
 Formats (`include/clio_cte/single_fs/sfs_format.h`, little-endian): a chunk
 is a 48-byte header (magic, version, chunk no, first seq, last seq, payload
 bytes, FNV-1a 64 of the payload) then the raw op records. A checkpoint is a
@@ -105,12 +117,13 @@ return), symlink targets, and xattrs.
   its unlink: the record says so, and the inode stays until its last handle
   closes (kOpRelease, below), so its data is deleted only then.
 - A crash after a free became durable but before its delete ran leaves the
-  data tag behind. Recovery garbage-collects it (GcLeakedData): every minted
-  inode id (ids are never reused, so the counter bounds them) that the
-  recovered namespace does not hold has its data tag deleted. The core has no
-  tag enumeration, so the walk is over ids. Its cost is one delete per id
-  ever minted in the pool, paid at each start; a durable high-water mark would
-  bound it, which is not done yet.
+  data tag behind. Recovery garbage-collects it (GcLeakedData): the pool's
+  data tags are enumerated from the core (`TagQuery` on `^sfs/<pool>/[0-9]+$`)
+  and every tag whose inode the recovered namespace does not hold is
+  deleted. The same pass keeps the id counter past every enumerated id
+  (`RaiseIdNext`): after a runtime crash, a create whose record never reached
+  the journal may already have put data under its id, and a reused id would
+  inherit those pages.
 
 ### 2.2.1 Repair after a client dies holding the writer lock, and recovery
 
@@ -150,6 +163,9 @@ entry types, and the flags (noreplace, freed). Its paths are the entry's
 full path (its leaf names the entry), the second path, or the payload
 (symlink target; xattr name NUL value).
 
+`kOpTrim` (16) records that a file's stale extent was cleaned and synced
+(`hw_ = size`, section 2.3).
+
 Every mutation validates, reserves its slots, pushes its record under the
 writer lock, then applies it through `ApplyLocked`. Live ops and replay call
 the same `ApplyLocked`; it is idempotent (an entry already live under the
@@ -173,23 +189,73 @@ namespace, the lock was held 3-8 ms per checkpoint.
 
 Reads and writes go straight to the node's core pool (`PutBlob`/`GetBlob` on
 the file's tag `sfs/<pool>/<inode>`, pages named by decimal index, 1 MiB
-each). Write puts the pages, then `RaiseSize` logs the new size (so a size
-never names bytes that are not stored). Read clamps to the size: a page
-that is absent (rc 1) reads as zeros.
+each). Read clamps to the size; a page that is absent (rc 1) reads as zeros.
 
-Invariant: bytes at or beyond the logical size are garbage and never visible.
-A shrink logs the size first, then drops whole pages past it and zeroes the
-tail of the last page; a crash before that cleanup leaves garbage behind the
-size. Every growth (a write past the end, a truncate up, a fallocate that
-extends) first calls `PrepareGrow`: the bytes past the old size are zeroed,
-the pages wholly inside the gap are deleted, and the gap bytes of the page
-that holds the new end are zeroed. Only then is the growth logged, so the
-gap reads as zeros whether or not the shrink's cleanup ran. Truncate logs
-the shrink and then cleans up; a crash point (kNsCpTruncPages) sits between
-the two. `O_APPEND` on one node:
-take the inode's append lock in the segment, read the size, write, raise the
-size. A handle on an unlinked file reads, writes, truncates and fsyncs by
-inode id, which stays valid until the last close.
+**Size lock.** Each file has a size lock in the segment (the `AppendSlot`
+table, named by holder pid, so the runtime's repair releases a dead
+holder's lock exactly as before). Every change of a file's size and every
+cleanup of bytes past it runs under it.
+
+**Stale extent (`Inode::hw_`).** Every stored data byte at or past `size_`
+lies below `hw_`, so `hw_ >= size_`. `hw_ > size_` is a *pending trim*;
+`kHwUnknown` means "anywhere". `hw_` is journaled: a size record raises it
+to `max(hw_, size)`, a shrink leaves it, and `kOpTrim` (logged only after the
+cleanup is synced) sets it to the size. The checkpoint stores it.
+
+**Write** (`Client::Write`):
+- wholly inside the size: no lock. Put the pages, then log the mtime
+  (`RaiseSize(id, 0, now)`, which never moves the size).
+- extending: take the size lock, re-read the size S and `hw_`, clean the
+  stale extent past S if there is one (below), then log a size reservation
+  `size = off+n` (kOpSize), release the lock, and only then put the pages.
+  A concurrent extending writer re-reads the reserved size under the lock
+  and only ever cleans past it, so it never zeroes bytes another writer is
+  putting (#1441). A short or failed write lowers the size back
+  (`LowerSize`, only if it still equals the reservation) and trims the
+  bytes past it like a shrink.
+- O_APPEND (`Client::Append`): the size lock is held across the read of
+  the size and the whole write.
+
+**Truncate** (`Client::Truncate`, under the size lock): a growth first
+cleans the stale extent; a shrink logs the new size (a pending trim), drops
+the whole pages past it, zeroes the tail of its last page, syncs the data
+tag, and logs `kOpTrim`. fallocate (`Client::Allocate`) is a reservation
+with no data.
+
+**Cleaning a stale extent** before a growth (`GrowPrepLocked`): when
+`hw_ > S` or `hw_` is unknown, delete the pages wholly past S (those below
+`hw_`, or every stored page the core enumerates when unknown), zero the
+tail of S's page, `SyncTag` the data tag, then log `kOpTrim`. Only then is
+the growth logged. With `hw_ == S` (every sequential append) it costs
+nothing.
+
+**Durability ordering rules** (the rule each crash window relies on):
+1. A record that makes bytes past a size visible (a growth) is pushed only
+   after the cleanup of those bytes is synced at the core; the journal is a
+   prefix of the ring, so a durable growth implies a durable cleanup.
+2. `kOpTrim` is pushed only after its cleanup is synced, so a durable trim
+   never hides stale bytes that a later growth would then expose.
+3. A shrink is logged before its cleanup. Losing the shrink after the
+   cleanup leaves zeros where the old bytes were (allowed: the shrink was
+   not fsynced); losing the cleanup leaves a pending trim (`hw_ > size`).
+4. A file's data tag is deleted only once its free is durable (2.2).
+5. `fsync(file)` syncs the data tag before the journal, so the size it makes
+   durable never names bytes the core lost.
+6. Data puts are not journaled: a put can be durable while the size record
+   that covers it is lost. Such bytes lie past the recovered size; recovery
+   marks every file's `hw_` unknown (`MarkAllHwUnknown`), so the first
+   growth of each file enumerates and cleans its pages first. A lost write
+   is never exposed later in a gap.
+
+**Recovery and repair finish pending trims** (`Runtime::FinishTrims`): at
+startup, after the rebuild and the frees, every file with a known
+`hw_ > size_` is trimmed (pages dropped, tail zeroed, synced, `kOpTrim`
+logged) before the segment is published; the live repair does the same
+after it releases a dead holder's size lock. A crash in the middle simply
+leaves the trim pending for the next pass.
+
+A handle on an unlinked file reads, writes, truncates and fsyncs by inode
+id, which stays valid until the last close.
 
 ### 2.3.1 Open handles and unlinked files
 
@@ -237,6 +303,83 @@ also calls on remote instances (as tasks):
 | `Sync(seq)` | journal durable through `seq` |
 
 Each primitive is atomic on its instance and journaled like any change.
+
+### 2.5 Crash points, crash driver and fsck
+
+**Named crash points** (`include/clio_cte/single_fs/sfs_crash.h`). A
+process arms one with `CLIO_SFS_CRASH_AT=<name>[:<n>]` and SIGKILLs itself
+the n-th time it passes it. The runtime reads the variable when it
+recovers its pool; a client when it first maps a segment; each side only
+arms its own points, so one variable may be inherited by both. Unarmed, a
+point is one branch.
+
+| side | points |
+|---|---|
+| every mutation (client or runtime) | `ns_before_push`, `ns_pushed`, `ns_applied` |
+| client data path | `size_locked`, `write_reserve_before`, `write_reserved`, `write_put_before`, `write_put_after`, `write_mtime_before`, `write_lowered`, `grow_clean_before`, `grow_cleaned`, `grow_synced`, `trunc_logged`, `trunc_deleted`, `trunc_zeroed`, `trunc_synced`, `fsync_data_synced` |
+| runtime drain | `flush_chunk_before`, `flush_chunk_put`, `flush_put` (a chunk that frees files), `flush_consumed`, `sync_before`, `sync_done` |
+| runtime checkpoint | `ckpt_parts_put`, `ckpt_synced`, `ckpt_super_put`, `ckpt_super_synced`, `ckpt_old_deleted`, `ckpt_chunks_deleted` |
+| runtime frees and GC | `free_pending`, `free_one`, `gc_one` |
+| runtime recovery | `recover_fetched`, `recover_rebuilt`, `recover_freed`, `rt_trim_cleaned`, `rt_trim_synced`, `recover_done` |
+| runtime repair | `repair_fetched`, `repair_done` (and `rt_trim_*` after a dead shrinker) |
+
+**Crash driver** (`test/unit/single_fs/test_sfs_crash.cc`, ctest is not
+run by default). Every case is two rounds. Round 1 is a random SIGKILL of
+the runtime and every client, then recovery and a check. Round 2 continues
+each worker's subtree from what round 1 observed and dies at the case's
+point (or at a random time), in mode a (one client dies; the runtime
+repairs it live), b (the runtime dies; clients are then killed) or c (both
+die). `recover_*` cases die inside recovery and recover again; `repair_*`
+and `rt_trim_*` cases pair a client point (`ns_pushed`, `trunc_logged`)
+with the runtime point. Three client processes each run a seeded workload
+(create, write, append, overwrite, truncate up and down, rename over files
+and across directories, unlink of open files, link, mkdir, rmdir, fsync,
+fsyncdir, open, close, write through a handle) and log every op as begun
+and acknowledged with write(2). The checker regenerates the ops from the
+seed and requires the observed subtree to equal the model after some
+prefix L with lo <= L <= begun (lo = acknowledged ops in mode a; the ops
+an acknowledged fsync/fsyncdir made durable otherwise): names, link
+structure, nlink and sizes exactly; every byte equal to the model's, zero,
+or a byte an op after the prefix wrote at that offset; and every byte of a
+file fsynced with no later data change exactly. A short fresh workload
+must then run. Each case prints its seed; `SFS_CRASH_SEED`,
+`SFS_CRASH_CASES` and `SFS_CRASH_OPS` reproduce it exactly.
+
+**fsck** (run by the checker after every recovery):
+- `View::Fsck`: live entries naming a missing inode or one of another type,
+  file nlink against the live entries naming it, inodes no entry reaches
+  and no handle holds, broken directory lists, `hw_ < size_`;
+- data pages: a stored page wholly past a file's size, or nonzero stored
+  bytes past the size in its last page, that no pending trim or unknown
+  extent covers;
+- leaked data tags: an enumerated `sfs/<pool>/<id>` tag whose inode is not
+  held, once the frees are durable and ran;
+- the durable image: superblock, checkpoint parts and journal chunks read
+  through the core as recovery reads them, with journal seq gaps reported,
+  then rebuilt in a private segment and checked with `View::Fsck`.
+The image and the data live in the core's own formats, so fsck needs a
+running core pool; it does not need the single_fs pool to be healthy.
+
+### 2.6 Power loss
+
+SIGKILL loses process memory only: an acknowledged `PutBlob`, `DelBlob` or
+`DelTag` is in the core's WAL (written with write(2)) and survives. Power
+loss also loses every storage write not yet fsynced. single_fs relies on
+exactly one primitive for that: `SyncTag` returns only after the tag's data
+and the core's metadata are durable. The rules of 2.3 are stated in terms of
+it. The core does not currently provide it in every case (core issues
+found in milestone 4, to be filed: SyncTag ignores a failed WAL fsync, the WAL has no
+record checksums and keeps appending after a torn tail, the allocator log
+can make a free durable ahead of the blob's delete record, and a DelBlob
+racing a PutBlob is resurrected at replay). Until those are fixed in the
+core, single_fs's power-loss guarantees are only as strong as SyncTag's.
+
+To run the core under a syscall recorder, the bdev's I/O path must be
+interposable: `CLIO_BDEV_AIO=posix` selects glibc POSIX AIO (whose helper
+threads call pwrite inside libc, invisible to LD_PRELOAD) and
+`CTP_POSIX_AIO_DIRECT=0` drops the O_DIRECT descriptors. A synchronous
+pread/pwrite backend does not exist yet; the place to add one is a new
+`AsyncIoBackend` value chosen in `OpenBackingFile`.
 
 ## 3. hash_fs
 
@@ -336,13 +479,18 @@ callbacks are untouched.
 5. rmdir seal and rename intent protocols; crash tests.
 6. Replication, failover and the fault/safe suites.
 
-## 6. Open items (after milestone 2)
+## 6. Open items
 
 - **Unlinked-but-open files: done in milestone 3** (section 2.3.1).
-- **Crash points** (test hooks, `CLIO_SFS_CRASH_AT=name[:N]` for the runtime,
-  `NsCrash()` for clients): `flush_put` (a chunk that frees files was put,
-  not yet synced), `free_pending` (a free is durable, its delete not run),
-  and the client's `kNsCpTruncPages`. Each is one branch when unarmed.
+- **Crash points: done in milestone 4** (section 2.5).
+- **Concurrent writers: done in milestone 4** (#1441, section 2.3).
+- **A write racing a truncate of the same file.** Writes inside the size
+  take no lock, so a put that lands after a concurrent shrink's cleanup
+  leaves bytes past the new size that `hw_` does not cover; a later growth
+  of the same range can show them. Closing it needs writers to hold the
+  size lock shared for their puts (a shared hold that names its pids so a
+  dead one can be released). Two writers that never truncate, and a single
+  writer, are not affected.
 - **Destroy vs. a suspended drain:** Destroy can run while a drain is
   suspended mid-flush.
 - **pid reuse:** liveness checks of lock holders compare pids only; the
@@ -351,3 +499,4 @@ callbacks are untouched.
   of falling back to the other superblock copy.
 - **Runtime crash:** ring records never journaled are lost (allowed: not
   fsynced).
+- **Power loss:** bounded by the core's SyncTag (section 2.6).

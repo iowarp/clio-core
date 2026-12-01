@@ -556,7 +556,7 @@ TEST_CASE("inode ids carry the instance", "[single_fs][ns]") {
   REQUIRE((Get(zero.v, "/c").id >> 48) == 0);
 }
 
-TEST_CASE("append lock excludes", "[single_fs][ns]") {
+TEST_CASE("size lock excludes", "[single_fs][ns]") {
   Seg s;
   REQUIRE(s.ok);
   REQUIRE(MakeFile(s.v, "/ap") == 0);
@@ -566,7 +566,7 @@ TEST_CASE("append lock excludes", "[single_fs][ns]") {
   std::atomic<bool> lock_failed{false};
   auto worker = [&]() {
     for (int i = 0; i < 100; ++i) {
-      if (s.v.AppendLock(id) != 0) {
+      if (s.v.SizeLock(id) != 0) {
         lock_failed = true;
         return;
       }
@@ -576,7 +576,7 @@ TEST_CASE("append lock excludes", "[single_fs][ns]") {
       }
       std::this_thread::sleep_for(std::chrono::microseconds(20));
       --inside;
-      s.v.AppendUnlock(id);
+      s.v.SizeUnlock(id);
     }
   };
   std::thread t1(worker);

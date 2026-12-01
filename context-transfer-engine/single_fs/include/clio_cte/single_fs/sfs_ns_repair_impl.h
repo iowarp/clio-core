@@ -244,27 +244,47 @@ inline bool View::ReplayRecordLocked(const OpRec &r, const std::string &path,
   return true;
 }
 
+namespace detail {
+/**
+ * Report why a checkpoint could not be loaded (which validation failed).
+ * @param check the number of the failed check in LoadCheckpointLocked
+ * @return false, for the caller to return
+ */
+inline bool CkptLoadFail(int check) {
+  HLOG(kError, "single_fs: checkpoint load failed (check {})", check);
+  return false;
+}
+}  // namespace detail
+
 inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
   format::CkptHeader h;
   const char *body = nullptr;
-  if (!format::DecodeCkpt(blob, &h, &body)) return false;
-  if (h.instance_ != root_->instance_) return false;
+  if (!format::DecodeCkpt(blob, &h, &body)) {
+    return detail::CkptLoadFail(1);
+  }
+  if (h.instance_ != root_->instance_) {
+    return detail::CkptLoadFail(2);
+  }
   if (h.id_next_ > root_->id_next_.load(std::memory_order_relaxed)) {
     root_->id_next_.store(h.id_next_, std::memory_order_relaxed);
   }
   format::Reader r(body, static_cast<size_t>(h.body_bytes_));
   u32 n = 0;
-  if (!r.U32(&n)) return false;
+  if (!r.U32(&n)) {
+    return detail::CkptLoadFail(3);
+  }
   for (u32 i = 0; i < n; ++i) {
-    u64 id = 0, size = 0, atime = 0, mtime = 0, ctime = 0, seq_i = 0;
+    u64 id = 0, size = 0, atime = 0, mtime = 0, ctime = 0, seq_i = 0, hw = 0;
     u32 type = 0, mode = 0, uid = 0, gid = 0, nlink = 0;
     if (!r.U64(&id) || !r.U32(&type) || !r.U32(&mode) || !r.U32(&uid) ||
         !r.U32(&gid) || !r.U32(&nlink) || !r.U64(&size) || !r.U64(&atime) ||
-        !r.U64(&mtime) || !r.U64(&ctime) || !r.U64(&seq_i)) {
+        !r.U64(&mtime) || !r.U64(&ctime) || !r.U64(&seq_i) || !r.U64(&hw)) {
       return false;
     }
     Inode *ino = InsertInodeLocked(id);
-    if (ino == nullptr) return false;
+    if (ino == nullptr) {
+      return detail::CkptLoadFail(4);
+    }
     ino->type_ = type;
     ino->mode_ = mode;
     ino->uid_ = uid;
@@ -275,8 +295,11 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
     ino->mtime_ = mtime;
     ino->ctime_ = ctime;
     ino->seq_ = seq_i;
+    ino->hw_ = hw;
   }
-  if (!r.U32(&n)) return false;
+  if (!r.U32(&n)) {
+    return detail::CkptLoadFail(5);
+  }
   for (u32 i = 0; i < n; ++i) {
     u64 parent = 0, child = 0, seq_d = 0;
     u32 type = 0;
@@ -288,23 +311,33 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
     }
     const std::string leaf(name, len);
     Inode *dir = FindInodeLocked(parent);
-    if (dir == nullptr || len > kMaxName) return false;
+    if (dir == nullptr || len > kMaxName) {
+      return detail::CkptLoadFail(6);
+    }
     Dentry *d = InsertDentLocked(parent, NameHash(parent, leaf), leaf);
-    if (d == nullptr) return false;
+    if (d == nullptr) {
+      return detail::CkptLoadFail(7);
+    }
     LinkDentLocked(dir, d);
     d->child_ = child;
     d->type_ = type;
     d->state_ = kDentLive;
     d->seq_ = seq_d;
   }
-  if (!r.U32(&n)) return false;
+  if (!r.U32(&n)) {
+    return detail::CkptLoadFail(8);
+  }
   for (u32 i = 0; i < n; ++i) {
     u64 id = 0;
     u16 len = 0;
     const char *s = nullptr;
-    if (!r.U64(&id) || !r.U16(&len) || !r.Bytes(len, &s)) return false;
+    if (!r.U64(&id) || !r.U16(&len) || !r.Bytes(len, &s)) {
+      return detail::CkptLoadFail(9);
+    }
     const u32 slot = FreeTargetLocked();
-    if (slot == kNoSlot || len > kMaxTarget) return false;
+    if (slot == kNoSlot || len > kMaxTarget) {
+      return detail::CkptLoadFail(10);
+    }
     Target &tg = Targets()[slot];
     tg.id_ = id;
     tg.len_ = len;
@@ -312,7 +345,9 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
     tg.s_[len] = '\0';
     if (Inode *ino = FindInodeLocked(id)) ino->target_ = slot;
   }
-  if (!r.U32(&n)) return false;
+  if (!r.U32(&n)) {
+    return detail::CkptLoadFail(11);
+  }
   for (u32 i = 0; i < n; ++i) {
     u64 id = 0;
     u16 nlen = 0;
@@ -323,11 +358,15 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
         !r.Bytes(nlen, &name) || !r.Bytes(vlen, &val)) {
       return false;
     }
-    if (vlen > kMaxXattrValue || nlen > kMaxName) return false;
+    if (vlen > kMaxXattrValue || nlen > kMaxName) {
+      return detail::CkptLoadFail(12);
+    }
     const std::string xname(name, nlen);
     XattrSlot *x = XattrSlotLocked(id, xname, true);
     Inode *ino = FindInodeLocked(id);
-    if (x == nullptr || ino == nullptr) return false;
+    if (x == nullptr || ino == nullptr) {
+      return detail::CkptLoadFail(13);
+    }
     ino->nxattr_++;
     x->val_len_ = vlen;
     std::memcpy(x->val_, val, vlen);
@@ -358,6 +397,7 @@ inline void View::EncodeBodyLocked(std::string *out) {
     w.U64(ino.mtime_);
     w.U64(ino.ctime_);
     w.U64(ino.seq_);
+    w.U64(ino.hw_);
   }
   // Live entries only: a negative entry names nothing a lookup can return.
   const Dentry *dt = Dentries();
@@ -430,6 +470,97 @@ inline bool View::SerializeCheckpoint(std::string *out, u64 *seq,
   out->append(body);
   *seq = s;
   return true;
+}
+
+inline void View::FsckEntriesLocked(FsckReport *rep,
+                                    std::unordered_map<u64, u32> *links,
+                                    std::set<u64> *reached) {
+  const Dentry *dt = Dentries();
+  for (u32 i = 0; i < root_->n_dentries_; ++i) {
+    const Dentry &d = dt[i];
+    if (d.state_ != kDentLive) continue;
+    rep->entries_++;
+    const std::string where = std::to_string(d.parent_) + "/" +
+                              std::string(d.name_, d.len_);
+    Inode *dir = FindInodeLocked(d.parent_);
+    Inode *child = FindInodeLocked(d.child_);
+    if (dir == nullptr || dir->type_ != kSfsTypeDir) {
+      rep->dangling_.push_back(where + " (no parent directory)");
+    }
+    if (child == nullptr) {
+      rep->dangling_.push_back(where + " -> " + std::to_string(d.child_));
+      continue;
+    }
+    if (child->type_ != d.type_) rep->other_.push_back(where + " type");
+    (*links)[d.child_] += 1;
+    reached->insert(d.child_);
+  }
+  // Each directory's sibling list holds exactly its own entries.
+  const Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    const Inode &dir = t[i];
+    if (dir.id_ == 0 || dir.id_ == detail::kFreedId) continue;
+    if (dir.type_ != kSfsTypeDir) continue;
+    u32 steps = 0;
+    for (u32 s = dir.first_child_; s != kNoSlot; s = dt[s].next_) {
+      if (s >= root_->n_dentries_ || dt[s].parent_ != dir.id_ ||
+          ++steps > root_->n_dentries_) {
+        rep->other_.push_back("bad entry list of " + std::to_string(dir.id_));
+        break;
+      }
+    }
+  }
+}
+
+inline bool View::Fsck(FsckReport *rep) {
+  root_->lock_.ReadLock();
+  std::unordered_map<u64, u32> links;
+  std::set<u64> reached;
+  FsckEntriesLocked(rep, &links, &reached);
+  const Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    const Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    rep->inodes_++;
+    const std::string id = std::to_string(ino.id_);
+    if (ino.id_ == root_->root_id_) continue;
+    const u32 n = links.count(ino.id_) ? links[ino.id_] : 0;
+    if (ino.type_ != kSfsTypeDir && n != ino.nlink_ && ino.nlink_ != 0) {
+      rep->bad_nlink_.push_back(id + ": nlink " + std::to_string(ino.nlink_) +
+                                ", entries " + std::to_string(n));
+    }
+    if (ino.type_ == kSfsTypeDir && n != 1) {
+      rep->bad_nlink_.push_back(id + ": directory with " + std::to_string(n) +
+                                " entries");
+    }
+    if (!reached.count(ino.id_) && ino.opens_ == 0) {
+      rep->unreachable_.push_back(id + " (nlink " + std::to_string(ino.nlink_) +
+                                  ")");
+    }
+    if (ino.nlink_ == 0 && n != 0) {
+      rep->bad_nlink_.push_back(id + ": nlink 0 but named");
+    }
+    if (ino.type_ == kSfsTypeFile && ino.hw_ != kHwUnknown &&
+        ino.hw_ < ino.size_) {
+      rep->bad_hw_.push_back(id + ": hw " + std::to_string(ino.hw_) +
+                             " < size " + std::to_string(ino.size_));
+    }
+  }
+  root_->lock_.ReadUnlock();
+  return rep->Ok();
+}
+
+inline std::vector<std::tuple<u64, u64, u64>> View::Files() {
+  std::vector<std::tuple<u64, u64, u64>> out;
+  root_->lock_.ReadLock();
+  const Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    const Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFile) out.emplace_back(ino.id_, ino.size_, ino.hw_);
+  }
+  root_->lock_.ReadUnlock();
+  return out;
 }
 
 }  // namespace clio::cte::single_fs::ns

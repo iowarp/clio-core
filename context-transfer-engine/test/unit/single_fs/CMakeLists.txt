@@ -48,4 +48,29 @@ if(UNIX)
       TIMEOUT 900
       LABELS "unit;cte;single_fs;persist"
       ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1")
+
+  # Crash driver and model checker (single_fs/DESIGN.md, 2.5): seeded random
+  # workloads in client processes, killed at every named crash point and at
+  # random times (client alone, runtime, both), recovered, then checked
+  # against a model and by fsck. Long: not part of the default ctest run.
+  add_executable(test_sfs_crash test_sfs_crash.cc)
+  target_include_directories(test_sfs_crash PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_compile_definitions(test_sfs_crash PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+      SFS_CRASH_TEST_EXE="$<TARGET_FILE:test_sfs_crash>")
+  target_link_libraries(test_sfs_crash
+      clio_cte_single_fs_client
+      clio_cte_core_client
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_dependencies(test_sfs_crash
+      clio_run
+      clio_cte_core_runtime
+      clio_cte_single_fs_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
 endif()

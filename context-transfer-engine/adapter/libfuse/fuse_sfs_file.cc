@@ -113,27 +113,17 @@ int FinishOpen(std::uint64_t id, int flags, bool created,
 }
 
 /**
- * Append one write at the inode's current size. The append lock makes the
- * read of the size, the write and the size raise one step, so concurrent
- * O_APPEND writers on this node do not overwrite each other.
+ * Append one write at the inode's current size. Client::Append takes the
+ * file's size lock, so reading the size, the write and the size change are
+ * one step and concurrent O_APPEND writers on this node do not overwrite
+ * each other.
  * @param id the inode id
  * @param buf the bytes
  * @param size how many
  * @return bytes written, or -errno
  */
 int WriteAppend(std::uint64_t id, const char *buf, size_t size) {
-  auto view = MappedView();
-  if (view == nullptr) return -EIO;
-  const int lrc = view->AppendLock(id);
-  if (lrc != 0) return -lrc;
-  sfs_ns::Attr a;
-  if (!view->StatId(id, &a)) {
-    view->AppendUnlock(id);
-    return -ENOENT;
-  }
-  const std::int64_t n = SfsClient().Write(id, a.size, buf, size);
-  view->AppendUnlock(id);
-  return static_cast<int>(n);
+  return static_cast<int>(SfsClient().Append(id, buf, size));
 }
 
 }  // namespace
@@ -219,18 +209,9 @@ int SfsFallocate(const char *path, int mode, off_t off, off_t len,
   const int rc = IdOf(path, fi, &id);
   if (rc != 0) return -rc;
   if ((mode & kFallocKeepSize) != 0) return 0;
-  auto view = MappedView();
-  if (view == nullptr) return -EIO;
-  sfs_ns::Attr a;
-  if (!view->StatId(id, &a)) return -ENOENT;
   const std::uint64_t end =
       static_cast<std::uint64_t>(off) + static_cast<std::uint64_t>(len);
-  if (end > a.size) {
-    const int grc = SfsClient().PrepareGrow(id, a.size, end);
-    if (grc != 0) return -grc;
-    view->RaiseSize(id, end, NowNs());
-  }
-  return 0;
+  return -SfsClient().Allocate(id, end);
 }
 
 }  // namespace clio::cte::fuse::sfs::detail

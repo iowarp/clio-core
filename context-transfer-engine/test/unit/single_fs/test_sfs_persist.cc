@@ -52,6 +52,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -820,6 +821,58 @@ void UnlinkCrashVerifyChild(sfs::Client *c, ns::View &v) {
   }
 }
 
+
+/** Threads of the concurrent extending-writer phase (#1441). */
+constexpr int kMtThreads = 16;
+/** Writes each thread makes. */
+constexpr int kMtRounds = 12;
+/** Bytes of one write: not page aligned, so writes straddle pages. */
+constexpr size_t kMtChunk = 48 * 1024 + 13;
+
+/**
+ * Child, concurrent extending writers (#1441): kMtThreads threads write
+ * disjoint chunks of one file, round by round, so almost every write
+ * extends the file past bytes another thread has put but not yet sized.
+ * Every byte must read back as written.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void MtExtendChild(sfs::Client *c, ns::View &v) {
+  const u64 id = CreateFile(v, "/mt.bin");
+  const size_t total = kMtChunk * kMtThreads * kMtRounds;
+  const std::vector<char> want = Pattern(total, 31);
+  std::vector<std::thread> threads;
+  std::atomic<int> bad{0};
+  for (int t = 0; t < kMtThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      for (int k = 0; k < kMtRounds; ++k) {
+        const size_t off = (size_t(k) * kMtThreads + size_t(t)) * kMtChunk;
+        if (c->Write(id, off, want.data() + off, kMtChunk) !=
+            static_cast<std::int64_t>(kMtChunk)) {
+          bad.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+  REQUIRE(bad.load() == 0);
+  ns::Attr a;
+  REQUIRE(v.StatId(id, &a));
+  REQUIRE(a.size == total);
+  std::vector<char> got(total, 0);
+  REQUIRE(c->Read(id, 0, got.data(), got.size()) ==
+          static_cast<std::int64_t>(total));
+  size_t first_bad = total;
+  for (size_t i = 0; i < total; ++i) {
+    if (got[i] != want[i]) {
+      first_bad = i;
+      break;
+    }
+  }
+  INFO("first wrong byte at " << first_bad << " of " << total);
+  REQUIRE(first_bad == total);
+}
+
 /**
  * Driver: one phase in a live runtime, the runtime killed or armed to die
  * at a named point, a restart with recovery, then a verify phase.
@@ -876,6 +929,36 @@ void RunCrashRestart(const std::string &phase, const std::string &crash_at,
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
+
+/**
+ * Driver: a live runtime runs the given child phases in order; each must
+ * pass. The runtime is then stopped gracefully.
+ * @param phases the child phases
+ */
+void RunPhaseCycle(const std::vector<std::string> &phases) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_phases.log").string(), 1);
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start(Port()));
+  REQUIRE(server.WaitForReady());
+  for (const std::string &p : phases) REQUIRE(RunPhase(p, work) == 0);
+  const std::string log = (work / "stop.log").string();
+  (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"}, log,
+                        120);
+  (void)WaitDaemonExit(&server, 60000);
+  server.Stop();
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
 }  // namespace
 
 TEST_CASE("single_fs child phase body (runs in a child process)",
@@ -900,6 +983,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     UnlinkUnsyncedChild(&c, *v);
   } else if (phase == "unlink_crash_verify") {
     UnlinkCrashVerifyChild(&c, *v);
+  } else if (phase == "mt_extend") {
+    MtExtendChild(&c, *v);
   } else if (phase == "unlink_close") {
     UnlinkCloseChild(&c, *v);
   } else if (phase == "unlink_die") {
@@ -953,6 +1038,11 @@ TEST_CASE("single_fs: a crash between a journal put and its sync is consistent",
 TEST_CASE("single_fs: an unlinked open file is freed by recovery after a kill",
           "[sfs][persist]") {
   RunUnlinkCrashCycle();
+}
+
+TEST_CASE("single_fs: concurrent extending writers lose no bytes (#1441)",
+          "[sfs][persist][mt]") {
+  RunPhaseCycle({"mt_extend"});
 }
 
 SIMPLE_TEST_MAIN()

@@ -90,44 +90,6 @@ constexpr u64 kFreedId = ~0ull;
 
 namespace detail {
 
-/** Fault injection for crash-repair tests: SIGKILL this process the n-th
- *  time it reaches the point (set from a forked test child). */
-enum NsCrashPoint : int {
-  kNsCpNone = 0,
-  kNsCpBeforePush,  ///< a mutation validated and reserved, its record unwritten
-  kNsCpPushed,      ///< a record written, its change not yet applied
-  kNsCpFlushPut,    ///< runtime: a journal chunk put, not yet synced
-  kNsCpFreePending, ///< runtime: a free durable, its data tag not yet deleted
-  kNsCpTruncPages,  ///< client: a shrink logged, its pages not yet dropped
-};
-struct NsCrashCfg {
-  int point_ = kNsCpNone;
-  u64 left_ = 0;
-};
-/**
- * The process-wide crash-injection configuration.
- * @return the configuration
- */
-inline NsCrashCfg &NsCrash() {
-  static NsCrashCfg cfg;
-  return cfg;
-}
-/**
- * Die with no cleanup, as a crashed client does, when the configured point
- * is reached for the last time.
- * @param point the point being passed
- */
-inline void NsCrashHit(int point) {
-  NsCrashCfg &c = NsCrash();
-  if (c.point_ == point && c.left_ != 0 && --c.left_ == 0) {
-#if defined(SIGKILL)
-    ::raise(SIGKILL);
-#else
-    std::_Exit(137);  // no SIGKILL (Windows)
-#endif
-  }
-}
-
 /**
  * Back off while waiting on the namespace lock (spin, yield, then sleep).
  * @param spin how many times the caller has already waited
@@ -402,6 +364,8 @@ inline void View::NoteMapped() {
 
 inline bool View::Attach(const std::string &name) {
   if (mapped_) return Ready();
+  // A client arms its crash point (CLIO_SFS_CRASH_AT) on its first mapping.
+  detail::NsCrashArmFromEnv(detail::kNsOwnClient);
   if (!backend_.shm_attach(name)) return false;
   mapped_ = true;
   base_ = backend_.data_;
@@ -759,6 +723,16 @@ inline u64 View::PushOpLocked(OpRec *r, const std::string &path,
   return seq;
 }
 
+inline bool View::PushApplyLocked(OpRec *r, const std::string &path,
+                                  const std::string &path2) {
+  detail::NsCrashHit(detail::kNsCpBeforePush);
+  PushOpLocked(r, path, path2);
+  detail::NsCrashHit(detail::kNsCpPushed);
+  const bool ok = ApplyLocked(*r, path, path2);
+  detail::NsCrashHit(detail::kNsCpApplied);
+  return ok;
+}
+
 inline u32 View::PeekRing(u64 max_bytes, std::string *bytes, u64 *first_seq,
                           u64 *last_seq, u64 *next_head) {
   const u64 cap = root_->log_bytes_;
@@ -854,6 +828,8 @@ inline bool View::ApplyLocked(const OpRec &r, const std::string &path,
       return ApplyRemoveXattrLocked(r, path2);
     case kOpRelease:
       return ApplyReleaseLocked(r);
+    case kOpTrim:
+      return ApplyTrimLocked(r);
     default:
       return false;
   }
@@ -1008,8 +984,19 @@ inline bool View::ApplySizeLocked(const OpRec &r) {
   Inode *ino = FindInodeLocked(r.id_);
   if (ino == nullptr) return false;
   ino->size_ = r.size_;
+  // A growth raises the stale-extent bound; a shrink keeps it (the bytes
+  // past the new size are a pending trim until kOpTrim).
+  if (ino->hw_ != kHwUnknown) ino->hw_ = std::max(ino->hw_, r.size_);
   ino->ctime_ = r.t1_;
   ino->mtime_ = r.t3_;
+  ino->seq_ = r.seq_;
+  return true;
+}
+
+inline bool View::ApplyTrimLocked(const OpRec &r) {
+  Inode *ino = FindInodeLocked(r.id_);
+  if (ino == nullptr) return false;
+  ino->hw_ = std::max(ino->size_, r.size_);
   ino->seq_ = r.seq_;
   return true;
 }
@@ -1109,10 +1096,7 @@ inline int View::Create(const std::string &path, u32 mode, u32 uid, u32 gid,
     r.uid_ = uid;
     r.gid_ = gid;
     r.nlink_ = 1;
-    detail::NsCrashHit(detail::kNsCpBeforePush);
-    PushOpLocked(&r, path, std::string());
-    detail::NsCrashHit(detail::kNsCpPushed);
-    if (!ApplyLocked(r, path, std::string())) return EIO;
+    if (!PushApplyLocked(&r, path, std::string())) return EIO;
     FillAttr(*FindInodeLocked(id), out);
     *created = true;
     return 0;
@@ -1139,10 +1123,7 @@ inline int View::Mkdir(const std::string &path, u32 mode, u32 uid, u32 gid,
     r.mode_ = mode & 07777u;
     r.uid_ = uid;
     r.gid_ = gid;
-    detail::NsCrashHit(detail::kNsCpBeforePush);
-    PushOpLocked(&r, path, std::string());
-    detail::NsCrashHit(detail::kNsCpPushed);
-    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+    return PushApplyLocked(&r, path, std::string()) ? 0 : EIO;
   });
 }
 
@@ -1170,10 +1151,7 @@ inline int View::Symlink(const std::string &target, const std::string &path,
     r.gid_ = gid;
     r.nlink_ = 1;
     r.size_ = target.size();
-    detail::NsCrashHit(detail::kNsCpBeforePush);
-    PushOpLocked(&r, path, target);
-    detail::NsCrashHit(detail::kNsCpPushed);
-    return ApplyLocked(r, path, target) ? 0 : EIO;
+    return PushApplyLocked(&r, path, target) ? 0 : EIO;
   });
 }
 
@@ -1242,10 +1220,7 @@ inline int View::RemoveLocked(const std::string &path, bool dir, u64 now) {
       r.nlink_ = 0;  // unlinked while open: kept until the last close
     }
   }
-  detail::NsCrashHit(detail::kNsCpBeforePush);
-  PushOpLocked(&r, path, std::string());
-  detail::NsCrashHit(detail::kNsCpPushed);
-  return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+  return PushApplyLocked(&r, path, std::string()) ? 0 : EIO;
 }
 
 inline int View::Unlink(const std::string &path, u64 now) {
@@ -1321,10 +1296,7 @@ inline int View::Rename(const std::string &src, const std::string &dst,
       }
     }
     if (!HasEntryRoomLocked(dd)) return ENOSPC;
-    detail::NsCrashHit(detail::kNsCpBeforePush);
-    PushOpLocked(&r, src, dst);
-    detail::NsCrashHit(detail::kNsCpPushed);
-    return ApplyLocked(r, src, dst) ? 0 : EIO;
+    return PushApplyLocked(&r, src, dst) ? 0 : EIO;
   });
 }
 
@@ -1353,10 +1325,7 @@ inline int View::Link(const std::string &src, const std::string &dst,
     r.pid_ = dp->id_;
     r.etype_ = sino->type_;
     r.nlink_ = sino->nlink_ + 1;
-    detail::NsCrashHit(detail::kNsCpBeforePush);
-    PushOpLocked(&r, src, dst);
-    detail::NsCrashHit(detail::kNsCpPushed);
-    return ApplyLocked(r, src, dst) ? 0 : EIO;
+    return PushApplyLocked(&r, src, dst) ? 0 : EIO;
   });
 }
 
@@ -1367,8 +1336,7 @@ inline int View::Chmod(const std::string &path, u32 mode, u64 now) {
     if (rc != 0) return rc;
     OpRec r = NewRecLocked(kOpChmod, ino->id_, now);
     r.mode_ = mode & 07777u;
-    PushOpLocked(&r, path, std::string());
-    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+    return PushApplyLocked(&r, path, std::string()) ? 0 : EIO;
   });
 }
 
@@ -1380,8 +1348,7 @@ inline int View::Chown(const std::string &path, u32 uid, u32 gid, u64 now) {
     OpRec r = NewRecLocked(kOpChown, ino->id_, now);
     r.uid_ = (uid == kNoChange ? ino->uid_ : uid);  // resulting values
     r.gid_ = (gid == kNoChange ? ino->gid_ : gid);
-    PushOpLocked(&r, path, std::string());
-    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+    return PushApplyLocked(&r, path, std::string()) ? 0 : EIO;
   });
 }
 
@@ -1394,8 +1361,7 @@ inline int View::Utimens(const std::string &path, u64 atime, u64 mtime,
     OpRec r = NewRecLocked(kOpUtimens, ino->id_, now);
     r.t2_ = (atime != 0 ? atime : ino->atime_);  // resulting values
     r.t3_ = (mtime != 0 ? mtime : ino->mtime_);
-    PushOpLocked(&r, path, std::string());
-    return ApplyLocked(r, path, std::string()) ? 0 : EIO;
+    return PushApplyLocked(&r, path, std::string()) ? 0 : EIO;
   });
 }
 
@@ -1430,8 +1396,7 @@ inline int View::Truncate(const std::string &path, u64 size, u64 now, u64 *id,
     *id = ino->id_;
     OpRec r = NewRecLocked(kOpTruncate, ino->id_, now);
     r.size_ = size;
-    PushOpLocked(&r, path, std::string());
-    if (!ApplyLocked(r, path, std::string())) return EIO;
+    if (!PushApplyLocked(&r, path, std::string())) return EIO;
     *seq = r.seq_;
     return 0;
   });
@@ -1447,8 +1412,7 @@ inline int View::TruncateId(u64 id, u64 size, u64 now, u64 *old_size,
     *old_size = ino->size_;
     OpRec r = NewRecLocked(kOpTruncate, id, now);
     r.size_ = size;
-    PushOpLocked(&r, std::string(), std::string());  // by id, no path
-    if (!ApplyLocked(r, std::string(), std::string())) return EIO;
+    if (!PushApplyLocked(&r, std::string(), std::string())) return EIO;
     *seq = r.seq_;
     return 0;
   });
@@ -1465,10 +1429,81 @@ inline void View::RaiseSize(u64 id, u64 end, u64 mtime) {
     OpRec r = NewRecLocked(kOpSize, id, c);
     r.size_ = size;
     r.t3_ = m;
-    PushOpLocked(&r, std::string(), std::string());
-    (void)ApplyLocked(r, std::string(), std::string());
+    (void)PushApplyLocked(&r, std::string(), std::string());
     return 0;
   });
+}
+
+inline int View::ReserveSize(u64 id, u64 end, u64 now) {
+  return Mutate(0, 0, [&]() -> int {
+    Inode *ino = FindInodeLocked(id);
+    if (ino == nullptr) return ENOENT;
+    OpRec r = NewRecLocked(kOpSize, id, std::max(ino->ctime_, now));
+    r.size_ = std::max(ino->size_, end);
+    r.t3_ = std::max(ino->mtime_, now);
+    return PushApplyLocked(&r, std::string(), std::string()) ? 0 : EIO;
+  });
+}
+
+inline bool View::LowerSize(u64 id, u64 expect, u64 to, u64 now) {
+  bool lowered = false;
+  (void)Mutate(0, 0, [&]() -> int {
+    Inode *ino = FindInodeLocked(id);
+    if (ino == nullptr || ino->size_ != expect || to >= expect) return 0;
+    OpRec r = NewRecLocked(kOpTruncate, id, std::max(ino->ctime_, now));
+    r.size_ = to;
+    r.t3_ = ino->mtime_;
+    lowered = PushApplyLocked(&r, std::string(), std::string());
+    return 0;
+  });
+  return lowered;
+}
+
+inline int View::MarkTrimmed(u64 id, u64 size) {
+  return Mutate(0, 0, [&]() -> int {
+    Inode *ino = FindInodeLocked(id);
+    if (ino == nullptr) return ENOENT;
+    OpRec r = NewRecLocked(kOpTrim, id, ino->ctime_);
+    r.size_ = size;
+    return PushApplyLocked(&r, std::string(), std::string()) ? 0 : EIO;
+  });
+}
+
+inline bool View::SizeAndHw(u64 id, u64 *size, u64 *hw, u32 *type) {
+  root_->lock_.ReadLock();
+  Inode *ino = FindInodeLocked(id);
+  if (ino != nullptr) {
+    *size = ino->size_;
+    *hw = ino->hw_;
+    if (type != nullptr) *type = ino->type_;
+  }
+  root_->lock_.ReadUnlock();
+  return ino != nullptr;
+}
+
+inline std::vector<std::tuple<u64, u64, u64>> View::PendingTrims() {
+  std::vector<std::tuple<u64, u64, u64>> out;
+  root_->lock_.ReadLock();
+  const Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    const Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ != kSfsTypeFile || ino.hw_ == kHwUnknown) continue;
+    if (ino.hw_ > ino.size_) out.emplace_back(ino.id_, ino.size_, ino.hw_);
+  }
+  root_->lock_.ReadUnlock();
+  return out;
+}
+
+inline void View::MarkAllHwUnknown() {
+  root_->lock_.WriteLock();
+  Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.type_ == kSfsTypeFile) ino.hw_ = kHwUnknown;
+  }
+  root_->lock_.WriteUnlock();
 }
 
 inline bool View::StatId(u64 id, Attr *out) {
@@ -1588,8 +1623,7 @@ inline int View::Setxattr(const std::string &path, const std::string &name,
     if (x == nullptr && !HasXattrRoomLocked(ino->id_, name)) return ENOSPC;
     OpRec r = NewRecLocked(kOpSetxattr, ino->id_, now);
     r.flags_ = flags;
-    PushOpLocked(&r, path, rec2);
-    return ApplyLocked(r, path, rec2) ? 0 : EIO;
+    return PushApplyLocked(&r, path, rec2) ? 0 : EIO;
   });
 }
 
@@ -1636,8 +1670,7 @@ inline int View::Removexattr(const std::string &path, const std::string &name,
     if (rc != 0) return rc;
     if (XattrSlotLocked(ino->id_, name, false) == nullptr) return ENODATA;
     OpRec r = NewRecLocked(kOpRemovexattr, ino->id_, now);
-    PushOpLocked(&r, path, name);
-    return ApplyLocked(r, path, name) ? 0 : EIO;
+    return PushApplyLocked(&r, path, name) ? 0 : EIO;
   });
 }
 
@@ -1667,8 +1700,9 @@ inline AppendSlot *View::AppendSlotLocked(u64 id, bool insert) {
   return free_slot;
 }
 
-inline int View::AppendLock(u64 id) {
-  for (;;) {
+inline int View::SizeLock(u64 id) {
+  const u32 me = static_cast<u32>(ctp::TimedMutex::MyPid());
+  for (u32 spin = 0;; ++spin) {
     root_->lock_.WriteLock();
     AppendSlot *a = AppendSlotLocked(id, true);
     if (a == nullptr) {
@@ -1677,16 +1711,26 @@ inline int View::AppendLock(u64 id) {
     }
     if (a->locked_ == 0) {
       // The holder's pid: the runtime frees it if the holder dies.
-      a->locked_ = static_cast<u32>(ctp::TimedMutex::MyPid());
+      a->locked_ = me;
       root_->lock_.WriteUnlock();
+      detail::NsCrashHit(detail::kNsCpSizeLocked);
       return 0;
     }
     root_->lock_.WriteUnlock();
-    std::this_thread::yield();
+    detail::NsBackoff(spin);
   }
 }
 
-inline void View::AppendUnlock(u64 id) {
+inline bool View::TrySizeLock(u64 id) {
+  root_->lock_.WriteLock();
+  AppendSlot *a = AppendSlotLocked(id, true);
+  const bool got = a != nullptr && a->locked_ == 0;
+  if (got) a->locked_ = static_cast<u32>(ctp::TimedMutex::MyPid());
+  root_->lock_.WriteUnlock();
+  return got;
+}
+
+inline void View::SizeUnlock(u64 id) {
   root_->lock_.WriteLock();
   if (AppendSlot *a = AppendSlotLocked(id, false)) {
     a->locked_ = 0;
@@ -1757,10 +1801,7 @@ inline int View::ReleaseOpenLocked(u64 id, u32 pid, u64 now) {
   OpRec r = NewRecLocked(kOpRelease, id, now);
   r.etype_ = ino->type_;
   r.flags_ = kOpFlagFreed;
-  detail::NsCrashHit(detail::kNsCpBeforePush);
-  PushOpLocked(&r, std::string(), std::string());
-  detail::NsCrashHit(detail::kNsCpPushed);
-  return ApplyLocked(r, std::string(), std::string()) ? 0 : EIO;
+  return PushApplyLocked(&r, std::string(), std::string()) ? 0 : EIO;
 }
 
 inline bool View::ApplyReleaseLocked(const OpRec &r) {
@@ -1892,6 +1933,7 @@ inline void View::FreeDeadAppendLocks(const std::set<u32> &dead) {
       a[i].id_ = detail::kFreedId;
     }
   }
+  released_size_locks_.store(true, std::memory_order_release);
 }
 
 }  // namespace clio::cte::single_fs::ns

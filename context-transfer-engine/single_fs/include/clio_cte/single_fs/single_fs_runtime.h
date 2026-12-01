@@ -225,7 +225,23 @@ class Runtime : public clio::run::Container {
    * @param ids the freed regular files' inode ids
    * @return the coroutine
    */
-  clio::run::TaskResume FreeFileData(std::vector<clio::run::u64> ids);
+  clio::run::TaskResume FreeFileData(std::vector<clio::run::u64> ids,
+                                     int crash_point = 0);
+  /**
+   * Finish the pending trims (files with hw_ > size): delete the pages past
+   * the size, zero the tail of the last page, sync the data tag, and log the
+   * trim. Each file is skipped while a live holder has its size lock.
+   * Recovery runs it before publishing; repair after releasing dead holders.
+   */
+  clio::run::TaskResume FinishTrims();
+  /**
+   * Trim one file (FinishTrims' body for one file; size lock held).
+   * @param id the file's id
+   * @param size its size
+   * @param hw its stale-extent bound (known)
+   */
+  clio::run::TaskResume TrimOne(clio::run::u64 id, clio::run::u64 size,
+                                clio::run::u64 hw);
   /**
    * Delete the data of queued frees whose record is durable in the journal
    * (a free is never applied to data before the journal says it happened).

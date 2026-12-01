@@ -71,14 +71,17 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <mutex>
 #include <set>
+#include <unordered_map>
 
 #include <clio_runtime/types.h>
 #include <clio_ctp/util/logging.h>
+#include <clio_cte/single_fs/sfs_crash.h>
 #include <clio_cte/single_fs/sfs_format.h>
 #include <clio_ctp/data_structures/ipc/ring_buffer.h>
 #include <clio_ctp/thread/lock/timed_mutex.h>
@@ -153,6 +156,9 @@ enum : u32 {
   kOpRemovexattr = 14,  ///< id, path2 = name
   kOpRelease = 15,      ///< id: its last open handle closed on an unlinked
                         ///<   inode (always with kOpFlagFreed)
+  kOpTrim = 16,         ///< id, size: no stored byte of the file lies at or
+                        ///<   past size (its stale extent was cleaned and
+                        ///<   synced): hw_ = size
   kOpWrap = 0xFFFFFFFFu,  ///< filler at the end of the ring
 };
 
@@ -261,7 +267,18 @@ struct Inode {
   u32 nxattr_;       ///< xattr slots it holds
   u32 pad2_;
   u64 seq_;          ///< seq of the last record that changed this inode
+  /**
+   * Files: the stale-extent bound. Every stored data byte at or past size_
+   * lies below hw_ (so hw_ >= size_). hw_ > size_ is a pending trim: a
+   * shrink (or a failed write) left bytes past the size that a growth must
+   * clean, durably, before it exposes them. kHwUnknown: not known (after a
+   * restart, unlogged puts may lie anywhere past the size).
+   */
+  u64 hw_;
 };
+
+/** Inode::hw_ value: the stale extent of the file is not known. */
+inline constexpr u64 kHwUnknown = ~0ull;
 
 /** One directory entry, keyed by (parent id, name). */
 struct Dentry {
@@ -296,8 +313,9 @@ struct XattrSlot {
 };
 
 /**
- * Per-file append lock. id 0 = empty, ~0 = freed. Held by one process at a
- * time (O_APPEND: lock, read the size, write, raise the size, unlock).
+ * Per-file size lock. id 0 = empty, ~0 = freed. Held by one thread at a time
+ * (named by its pid, so the runtime frees it when the holder dies). Every
+ * size change and stale-extent cleanup of the file runs under it.
  */
 struct AppendSlot {
   u64 id_;
@@ -385,7 +403,7 @@ struct Limits {
 /** Segment root. */
 struct Root {
   static constexpr u64 kMagic = 0x31534E5346534C43ull;  // "CLSFSNS1"
-  static constexpr u32 kVersion = 2;
+  static constexpr u32 kVersion = 3;
   u64 magic_;
   u32 version_;
   std::atomic<u32> ready_;
@@ -447,6 +465,22 @@ struct DurableImage {
   bool valid_ = false;               ///< fetched; an empty image is valid
   std::string checkpoint_;           ///< whole encoded checkpoint, or empty
   std::vector<std::string> chunks_;  ///< journal payloads (OpRecs), in order
+};
+
+/** What View::Fsck found wrong with a namespace (empty lists: consistent). */
+struct FsckReport {
+  std::vector<std::string> dangling_;     ///< live entries naming no inode
+  std::vector<std::string> bad_nlink_;    ///< files whose nlink != entries
+  std::vector<std::string> unreachable_;  ///< inodes no entry reaches
+  std::vector<std::string> bad_hw_;       ///< files with hw_ < size_
+  std::vector<std::string> other_;        ///< type mismatches, list breaks
+  u64 inodes_ = 0;                        ///< inodes checked
+  u64 entries_ = 0;                       ///< live entries checked
+  /** @return true when nothing is wrong */
+  bool Ok() const {
+    return dangling_.empty() && bad_nlink_.empty() && unreachable_.empty() &&
+           bad_hw_.empty() && other_.empty();
+  }
 };
 
 /**
@@ -813,6 +847,106 @@ class View {
   void RaiseSize(u64 id, u64 end, u64 mtime);
 
   /**
+   * Reserve a file's size for an extending write, under its size lock:
+   * size = max(size, end), mtime = max(mtime, now). Logged (kOpSize) before
+   * any byte of the write is put, so a concurrent extending writer sees the
+   * reservation and never cleans the bytes this write is putting.
+   * @param id the file's id
+   * @param end the end of the write
+   * @param now wall ns
+   * @return 0, or ENOENT
+   */
+  int ReserveSize(u64 id, u64 end, u64 now);
+
+  /**
+   * Lower the size a failed extending write reserved, only if nobody changed
+   * it since (size == expect). Logged as a shrink (kOpTruncate) that leaves
+   * hw_ above the size, so the write's stray bytes are a pending trim.
+   * @param id the file's id
+   * @param expect the size the write reserved
+   * @param to the size to lower it to
+   * @param now wall ns
+   * @return true when lowered
+   */
+  bool LowerSize(u64 id, u64 expect, u64 to, u64 now);
+
+  /**
+   * Log that the file's stale extent is cleaned and durable (kOpTrim):
+   * hw_ = size. The caller holds the size lock and has synced the data tag.
+   * @param id the file's id
+   * @param size the file's size (unchanged under the size lock)
+   * @return 0, or ENOENT
+   */
+  int MarkTrimmed(u64 id, u64 size);
+
+  /**
+   * A file's size and stale-extent bound.
+   * @param id the file's id
+   * @param size receives the size
+   * @param hw receives hw_ (kHwUnknown, or >= size)
+   * @param type receives the inode type (may be null)
+   * @return false when the inode is not held
+   */
+  bool SizeAndHw(u64 id, u64 *size, u64 *hw, u32 *type = nullptr);
+
+  /**
+   * Whether a repair released a dead holder's size lock since the last
+   * call (the runtime then finishes pending trims).
+   * @return true once per release batch
+   */
+  bool TakeReleasedSizeLocks() {
+    return released_size_locks_.exchange(false, std::memory_order_acq_rel);
+  }
+
+  /**
+   * Files with a pending trim (hw_ > size_, hw_ known): (id, size, hw).
+   * @return the list
+   */
+  std::vector<std::tuple<u64, u64, u64>> PendingTrims();
+
+  /**
+   * Keep the id counter past an id (recovery: an id whose data tag exists
+   * is never minted again, even if no record of it survived).
+   * @param id an inode id of this instance
+   */
+  void RaiseIdNext(u64 id) {
+    root_->lock_.WriteLock();
+    NoteIdLocked(id);
+    root_->lock_.WriteUnlock();
+  }
+
+  /**
+   * Mark every file's stale extent unknown (startup recovery: puts whose
+   * size reservation never reached the journal may lie past any size). Not
+   * logged: every restart sets it again.
+   */
+  void MarkAllHwUnknown();
+
+  // ---- size locks (one per file: growth, truncation, append) ----
+
+  /**
+   * Take a file's size lock (waits while another holder has it). Every
+   * change of a file's size and every cleanup of its stale extent runs
+   * under it. A holder that dies is released by the runtime's repair.
+   * @param id the file's id
+   * @return 0, or ENOSPC (lock table full)
+   */
+  int SizeLock(u64 id);
+
+  /**
+   * Take a file's size lock if it is free.
+   * @param id the file's id
+   * @return true when taken
+   */
+  bool TrySizeLock(u64 id);
+
+  /**
+   * Release SizeLock.
+   * @param id the file's id
+   */
+  void SizeUnlock(u64 id);
+
+  /**
    * Attributes of an inode by id.
    * @param id the inode id
    * @param out receives the attributes
@@ -861,23 +995,6 @@ class View {
    * @return 0, ENODATA, or ENOENT
    */
   int Removexattr(const std::string &path, const std::string &name, u64 now);
-
-  // ---- append locks (O_APPEND on one node) ----
-
-  /**
-   * Take the file's append lock (spins while another process holds it). The
-   * caller reads the inode's size, writes there, raises the size and calls
-   * AppendUnlock.
-   * @param id the file's id
-   * @return 0, or ENOSPC (append table full)
-   */
-  int AppendLock(u64 id);
-
-  /**
-   * Release AppendLock.
-   * @param id the file's id
-   */
-  void AppendUnlock(u64 id);
 
   // ---- open handles (POSIX: an unlinked file stays until its last close) ----
 
@@ -950,6 +1067,24 @@ class View {
    * @return records that could not be applied
    */
   u32 RedoRecords(const std::string &payload);
+
+  /**
+   * Check the namespace's internal consistency (fsck): every live entry
+   * names a held inode of its type, every file's nlink equals the live
+   * entries naming it (unlinked files must be held open), every inode is
+   * reachable from the root or held open, directory lists are well formed,
+   * and hw_ >= size_. Runs under the read lock.
+   * @param rep receives the findings
+   * @return true when consistent
+   */
+  bool Fsck(FsckReport *rep);
+
+  /**
+   * Every held file with its size and stale-extent bound (fsck's data
+   * checks): (id, size, hw).
+   * @return the list
+   */
+  std::vector<std::tuple<u64, u64, u64>> Files();
 
   /**
    * Encode the segment's live state as a checkpoint. The copy is taken under
@@ -1133,6 +1268,18 @@ class View {
   u64 PushOpLocked(OpRec *r, const std::string &path,
                    const std::string &path2);
   /**
+   * Push a record and apply it, passing the crash points before the push,
+   * after it, and after the apply.
+   * @param r the record; its seq_ is set here
+   * @param path the record's path
+   * @param path2 the record's second path or payload
+   * @return ApplyLocked's result
+   */
+  bool PushApplyLocked(OpRec *r, const std::string &path,
+                       const std::string &path2);
+  /** Apply a trim record: hw_ = size. */
+  bool ApplyTrimLocked(const OpRec &r);
+  /**
    * Mint a new inode id.
    * @param id receives it
    * @return false when the 48-bit counter is exhausted
@@ -1204,6 +1351,15 @@ class View {
    * @param img the durable image
    */
   void RebuildAfterWriterDeath(const DurableImage &img);
+  /**
+   * Fsck's per-entry pass: count each file's live entries, check entry
+   * targets, and walk the directory lists.
+   * @param rep the report
+   * @param links receives the live-entry count per inode id
+   * @param reached receives the ids some live entry names
+   */
+  void FsckEntriesLocked(FsckReport *rep, std::unordered_map<u64, u32> *links,
+                         std::set<u64> *reached);
   /** Insert the root inode (Format and rebuild). */
   void InitRootInodeLocked();
   /** Record this mapping for the threads' exit cleanup. */
@@ -1266,6 +1422,7 @@ class View {
   std::mutex orphan_mu_;  ///< guards orphans_
   std::vector<u64> orphans_;  ///< files freed by the last rebuild (TakeOrphans)
   std::mutex frozen_mu_;  ///< runtime threads while frozen (RepairGuard)
+  std::atomic<bool> released_size_locks_{false};  ///< see TakeReleasedSizeLocks
   char *base_ = nullptr;
   Root *root_ = nullptr;
 };

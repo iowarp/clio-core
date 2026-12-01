@@ -72,7 +72,7 @@ constexpr u32 kCkptMagic = 0x4B434653u;
 /** Magic of a superblock ("SFSB"). */
 constexpr u32 kSuperMagic = 0x42534653u;
 /** Version of every format above. */
-constexpr u32 kFormatVersion = 1;
+constexpr u32 kFormatVersion = 2;  // 2: inodes carry hw_
 /** Bytes of a journal chunk header. */
 constexpr size_t kChunkHeaderBytes = 48;
 /** Bytes of a checkpoint header (the first part starts with it). */
@@ -272,6 +272,7 @@ inline void EncodeChunk(ChunkHeader h, const std::string &payload,
  * @param h receives the header
  * @param payload receives a pointer to the op records inside blob
  * @return true when the magic, version, length and checksum all check out
+ *         (bytes past the payload are ignored)
  */
 inline bool DecodeChunk(const std::string &blob, ChunkHeader *h,
                         const char **payload) {
@@ -287,7 +288,10 @@ inline bool DecodeChunk(const std::string &blob, ChunkHeader *h,
       !r.U64(&h->checksum_)) {
     return false;
   }
-  if (h->nbytes_ != r.Left()) return false;
+  // Trailing bytes are ignored: a chunk number torn by a crash is rewritten
+  // by the next runtime, and the core keeps the old blob's tail when the
+  // new chunk is shorter. The header and checksum decide validity.
+  if (h->nbytes_ > r.Left()) return false;
   if (!r.Bytes(static_cast<size_t>(h->nbytes_), payload)) return false;
   return Checksum(*payload, static_cast<size_t>(h->nbytes_)) == h->checksum_;
 }
@@ -338,7 +342,9 @@ inline bool DecodeCkpt(const std::string &blob, CkptHeader *h,
       !r.U64(&h->body_bytes_) || !r.U64(&h->body_checksum_)) {
     return false;
   }
-  if (h->body_bytes_ != r.Left()) return false;
+  // Trailing bytes are ignored (a checkpoint seq rewritten by a later
+  // runtime keeps the old blob's tail when it is shorter; see DecodeChunk).
+  if (h->body_bytes_ > r.Left()) return false;
   if (!r.Bytes(static_cast<size_t>(h->body_bytes_), body)) return false;
   return Checksum(*body, static_cast<size_t>(h->body_bytes_)) ==
          h->body_checksum_;
