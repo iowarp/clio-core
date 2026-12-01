@@ -523,6 +523,10 @@ class Runtime : public clio::run::Container {
     std::map<clio::run::u32, clio::run::u64> holder_lease_ms_;
     /** Copy: served without asking the home until then (steady ms). */
     clio::run::u64 lease_until_ms_ = 0;
+    /** Copy: read since its last renewal. Renewal skips copies nobody used
+     *  for a lease period, so they expire and leave memory (a copy is a
+     *  cache: the next use fetches it again). New copies start used. */
+    bool used_since_renew_ = true;
     /** Copy: the registration number the home gave this copy when it was
      *  last fetched or revalidated (the home's holders_ entry). A row
      *  mutation names it, so the home hands the change back in its reply
@@ -633,6 +637,8 @@ class Runtime : public clio::run::Container {
     clio::run::u32 home_ = 0;  ///< the home that registered this copy
     clio::run::u64 lease_until_ms_ = 0;  ///< served without asking until
     clio::run::u64 seq_ = 0;  ///< the home's push_seq_ this copy reflects
+    /** Read since its last renewal (see TableBlockSlot). */
+    bool used_since_renew_ = true;
   };
   std::mutex icache_mu_;  ///< guards icache_ and iloading_
   std::unordered_map<clio::run::u64, InodeCacheEnt> icache_;

@@ -173,6 +173,12 @@ TEST_CASE("cfs fsync flushes a file's pages to the persistent core",
          "    pool_id: \"560.0\"\n"
          "    next_pool_id: \"567.0\"\n";
   }
+  // Hermetic: the runtime starts from an empty config of this test's own,
+  // never the user's ~/.clio/clio.yaml (which may compose pools this build
+  // lacks); the pools come from the compose below.
+  const std::string server_conf = (work / "server.yaml").string();
+  std::ofstream(server_conf) << "compose: []\n";
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", server_conf, 1);
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "15", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
 

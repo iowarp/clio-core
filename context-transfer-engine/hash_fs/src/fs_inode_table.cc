@@ -700,6 +700,7 @@ bool Runtime::FindCachedBlock(const TableBlockKey &key, clio::run::u32 home,
   TableBlockSlot &s = *it->second;
   if (s.home_ != mine || (!mine && s.home_id_ != home)) return false;
   if (mine || SteadyMs() < s.lease_until_ms_) {
+    if (!mine) s.used_since_renew_ = true;
     *out = it->second;
     return true;
   }
@@ -3079,8 +3080,8 @@ void Runtime::CollectInodeRenewals(
       ++it;
     }
   }
-  for (const auto &kv : icache_) {
-    const InodeCacheEnt &e = kv.second;
+  for (auto &kv : icache_) {
+    InodeCacheEnt &e = kv.second;
     if (e.home_ == container_id_ || e.lease_until_ms_ <= now) continue;
     if (e.home_ != InodeOwner(kv.first)) {
       // Its home moved (failover or handback): not renewable, and the
@@ -3089,12 +3090,15 @@ void Runtime::CollectInodeRenewals(
       continue;
     }
     if (e.lease_until_ms_ > soon) continue;
+    // Unused for a lease period: let it expire (dropped above next round).
+    if (!e.used_since_renew_) continue;
     RenewItem it;
     it.kind = 1;
     it.id = kv.first;
     it.version = e.seq_;
     it.reg = e.attr_.size_;
     (*by_home)[e.home_].push_back(it);
+    e.used_since_renew_ = false;  // renewed again only if read meanwhile
   }
 }
 
@@ -3117,13 +3121,15 @@ void Runtime::CollectBlockRenewals(
   }
   if (dropped) BumpDirGenGlobal();
   for (const auto &kv : blocks_) {
-    const TableBlockSlot &s = *kv.second;
+    TableBlockSlot &s = *kv.second;
     if (s.home_ || s.lease_until_ms_ <= now) continue;
     if (s.home_id_ != BlockHome(kv.first.dir_, kv.first.index_)) {
       *floor = std::min(*floor, s.lease_until_ms_);
       continue;
     }
     if (s.committing_ || s.lease_until_ms_ > soon || s.reg_ == 0) continue;
+    // Unused for a lease period: let it expire (dropped above next round).
+    if (!s.used_since_renew_) continue;
     RenewItem it;
     it.kind = 0;
     it.id = kv.first.dir_;
@@ -3131,6 +3137,7 @@ void Runtime::CollectBlockRenewals(
     it.version = s.blk_.version_;
     it.reg = s.reg_;
     (*by_home)[s.home_id_].push_back(it);
+    s.used_since_renew_ = false;  // renewed again only if read meanwhile
   }
 }
 

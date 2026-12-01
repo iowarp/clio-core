@@ -616,6 +616,7 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
         SteadyMs() < it->second.lease_until_ms_) {
       resp.attr_ = it->second.attr_;
       resp.str_ = it->second.symlink_;
+      it->second.used_since_renew_ = true;
       cached = true;
       if (lease != nullptr) {
         *lease = std::min(*lease, it->second.lease_until_ms_);
