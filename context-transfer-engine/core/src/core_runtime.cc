@@ -1159,31 +1159,31 @@ void Runtime::RegisterStopHook() {
 }
 
 void Runtime::SyncAndCloseLogs() {
+  if (!SyncLogs()) {
+    HLOG(kError, "SyncAndCloseLogs: a WAL shard is not durable; changes "
+         "since its last good sync may be lost");
+  }
   for (auto &log : blob_txn_logs_) {
-    if (log) {
-      log->Sync();
-      log->Close();
-    }
+    if (log) log->Close();
   }
   blob_txn_logs_.clear();
   for (auto &log : tag_txn_logs_) {
-    if (log) {
-      log->Sync();
-      log->Close();
-    }
+    if (log) log->Close();
   }
   tag_txn_logs_.clear();
 }
 
-void Runtime::SyncLogs() {
+bool Runtime::SyncLogs() {
   // Only Sync(): the shard vectors and their files stay as they are, so a
   // record appended concurrently still reaches the file.
+  bool ok = true;
   for (auto &log : blob_txn_logs_) {
-    if (log) log->Sync();
+    if (log && !log->Sync()) ok = false;
   }
   for (auto &log : tag_txn_logs_) {
-    if (log) log->Sync();
+    if (log && !log->Sync()) ok = false;
   }
+  return ok;
 }
 
 Runtime::~Runtime() {
@@ -7515,24 +7515,21 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     CLIO_CO_RETURN;
   }
 
+  // A failed WAL sync fails this flush, also when it ends early (#1443).
+  clio::run::u32 wal_rc = 0;
   {
     // The WAL is what makes each change durable: sync it every period. The
     // full snapshot below is compaction -- it costs a pass over every blob,
     // taking each one's write token -- so rebuild it only when the WAL must
     // be truncated, or when a change the WAL does not record is pending and
     // the last snapshot is old enough.
+    wal_rc = SyncLogs() ? 0 : kSyncIoRc;
     clio::run::u64 wal_bytes = 0;
     for (auto &log : blob_txn_logs_) {
-      if (log) {
-        log->Sync();
-        wal_bytes += log->Size();
-      }
+      if (log) wal_bytes += log->Size();
     }
     for (auto &log : tag_txn_logs_) {
-      if (log) {
-        log->Sync();
-        wal_bytes += log->Size();
-      }
+      if (log) wal_bytes += log->Size();
     }
     const clio::run::u64 now_ms = SteadyNowMs();
     const clio::run::u64 last_ms = last_snapshot_ms_.load();
@@ -7562,7 +7559,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // for one. Only the periodic task may skip it.
     const bool have_wal = !blob_txn_logs_.empty();
     if (have_wal && task->IsPeriodic() && !must_compact && !unlogged_due) {
-      task->return_code_ = 0;
+      task->return_code_ = wal_rc;
       CLIO_CO_RETURN;
     }
     snapshot_dirty_.store(false);  // changes after this point set it again
@@ -7868,18 +7865,13 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
 
     // WAL: sync and compact transaction logs after snapshot
     if (!blob_txn_logs_.empty()) {
+      if (!SyncLogs()) wal_rc = kSyncIoRc;  // #1443
       clio::run::u64 total_wal_size = 0;
       for (auto &log : blob_txn_logs_) {
-        if (log) {
-          log->Sync();
-          total_wal_size += log->Size();
-        }
+        if (log) total_wal_size += log->Size();
       }
       for (auto &log : tag_txn_logs_) {
-        if (log) {
-          log->Sync();
-          total_wal_size += log->Size();
-        }
+        if (log) total_wal_size += log->Size();
       }
       if (live_skipped > 0) {
         HLOG(kWarning, "FlushMetadata: {} blob(s) were mid-write without "
@@ -7899,7 +7891,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     }
 
     last_snapshot_done_ms_.store(SteadyNowMs());
-    task->return_code_ = 0;
+    task->return_code_ = wal_rc;
     const double snapshot_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - snapshot_t0).count();
     // A full snapshot runs every flush_metadata_period_ms and takes every
@@ -7954,12 +7946,7 @@ clio::run::TaskResume Runtime::FlushData(clio::run::shared_ptr<FlushDataTask> &t
         task->return_code_ = kSyncIoRc;
       }
     }
-    for (auto &log : blob_txn_logs_) {
-      if (log) log->Sync();
-    }
-    for (auto &log : tag_txn_logs_) {
-      if (log) log->Sync();
-    }
+    if (!SyncLogs()) task->return_code_ = kSyncIoRc;  // #1443
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8042,11 +8029,11 @@ clio::run::TaskResume Runtime::SyncTag(
     task->return_code_ = kSyncIoRc;
     CLIO_CO_RETURN;
   }
-  for (auto &log : blob_txn_logs_) {
-    if (log) log->Sync();
-  }
-  for (auto &log : tag_txn_logs_) {
-    if (log) log->Sync();
+  if (!SyncLogs()) {
+    // The bytes are on media but the records locating them may not be:
+    // the fsync is not durable (#1443).
+    task->return_code_ = kSyncIoRc;
+    CLIO_CO_RETURN;
   }
   HLOG(kDebug, "SyncTag {}.{}: {} blob(s) indexed, {} device(s) synced",
        tag.major_, tag.minor_, names.size(), task->bdevs_synced_);

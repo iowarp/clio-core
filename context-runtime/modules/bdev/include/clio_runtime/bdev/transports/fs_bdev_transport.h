@@ -233,9 +233,15 @@ class FsBdevTransport : public BdevTransport {
 
   /**
    * Flush every backing file's data to media (fdatasync per stripe file).
-   * @return 0, or the errno of the first failing file
+   * A failure is sticky (#1443): after a failed fdatasync the kernel may
+   * have dropped the dirty pages and marked them clean, so a retry on a
+   * fresh descriptor can succeed with the data lost. Every later call
+   * returns the first errno.
+   * @return 0, or the errno of the first failing file (now or earlier)
    */
   int SyncBackingFiles();
+  /** errno of the first failed fdatasync of a backing file; 0 = none. */
+  std::atomic<int> sync_errno_{0};
 
   /**
    * Size of the next write segment starting at logical offset `fo`: the

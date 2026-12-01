@@ -503,12 +503,33 @@ class TransactionLog {
    * last successful sync is skipped: every durability point syncs all of
    * the runtime's shards, and fsyncing the clean ones cost a client fsync
    * ~16 device flushes for the one or two shards it actually touched.
+   *
+   * A failure is sticky (#1443). After a failed fsync the kernel may have
+   * dropped the dirty pages and marked them clean, so a retry can succeed
+   * with the records lost ("fsyncgate"); a failed write(2) means records
+   * never reached the file. Either way no later sync of this log may report
+   * durability, until a restart replays what the file actually holds.
+   * @return true when every record written so far is durable
    */
-  void Sync() {
+  bool Sync() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!ofs_.is_open() || !dirty_) return;
+    if (sync_failed_) return false;
+    if (!ofs_.is_open() || !dirty_) return true;
     ofs_.flush();
-    if (FsyncPath(file_path_)) dirty_ = false;
+    if (ofs_.fail() || !FsyncPath(file_path_)) {
+      sync_failed_ = true;
+      HLOG(kError, "TransactionLog: sync of {} failed; this log reports every "
+           "later sync as failed until a restart", file_path_);
+      return false;
+    }
+    dirty_ = false;
+    return true;
+  }
+
+  /** @return true once a write or fsync of this log has failed (sticky). */
+  bool SyncFailed() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sync_failed_;
   }
 
   /**
@@ -852,6 +873,9 @@ class TransactionLog {
   /** Records were written since the last successful Sync() (guarded by
    *  mu_). Set conservatively: a failed or skipped durable rewrite keeps it. */
   bool dirty_ = false;
+  /** A write or fsync of this log failed; Sync() fails from then on
+   *  (guarded by mu_). */
+  bool sync_failed_ = false;
   std::vector<char> buffer_;  // Reusable serialization buffer
   /**
    * One log is shared by every worker whose id maps onto it: the runtime

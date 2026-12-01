@@ -1662,8 +1662,14 @@ private:
   /** fsync, close and drop every WAL shard (teardown). */
   void SyncAndCloseLogs();
 
-  /** fsync every WAL shard, leaving them open (a per-pool destroy). */
-  void SyncLogs();
+  /**
+   * fsync every WAL shard, leaving them open (a per-pool destroy, the
+   * periodic flush, fsync verbs). Every shard is synced even after one
+   * fails.
+   * @return true when every shard is durable; false when any sync failed
+   *         now or earlier (TransactionLog::Sync is sticky, #1443)
+   */
+  bool SyncLogs();
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;

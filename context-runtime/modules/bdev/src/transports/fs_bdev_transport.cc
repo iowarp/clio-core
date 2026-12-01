@@ -460,9 +460,16 @@ void FsBdevTransport::UndoStripeGrowth(
 }
 
 int FsBdevTransport::SyncBackingFiles() {
+  const int prior = sync_errno_.load(std::memory_order_acquire);
+  if (prior != 0) return prior;
   for (const std::string &path : BackingPaths()) {
     const int rc = SyncFileData(path);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+      int none = 0;
+      sync_errno_.compare_exchange_strong(none, rc,
+                                          std::memory_order_acq_rel);
+      return sync_errno_.load(std::memory_order_acquire);
+    }
   }
   return 0;
 }
@@ -662,6 +669,7 @@ bool FsBdevTransport::Sync() {
   // The caller's writes completed before it called Sync, so they are all
   // counted in mutations_ by now: a successful fdatasync that started after
   // every one of them leaves nothing to flush (the allocator log still is).
+  if (sync_errno_.load(std::memory_order_acquire) != 0) return false;
   if (synced_mutations_ >= mutations_.load(std::memory_order_acquire)) {
     lk.unlock();
     FlushAllocLog();
