@@ -1,0 +1,143 @@
+<!--
+title: single_fs module
+heading: single_fs: <em>one node, crash consistent.</em>
+description: The CTE single_fs module: a one-node POSIX namespace in shared memory with file data as CTE blobs, its journal and checkpoints, crash consistency, the FUSE backend switch, every compose key, and the hash_fs federation it is the building block of.
+eyebrow: Modules · Files and streams
+lede: single_fs is a complete filesystem for one node. Its namespace lives in a shared-memory segment that client processes read and change directly, its file data is CTE blobs on the node's core pool, and every change is journaled so that killing any client, the runtime or both leaves a consistent filesystem. It is not composed by default.
+facts: Library | clio_cte_single_fs ; Pool | 580.0 (not in the default compose) ; Build option | CLIO_CTE_ENABLE_SINGLE_FS (ON) ; Source | context-transfer-engine/single_fs
+-->
+<h2>What it does</h2>
+<p>The <a href="/modules/filesystem.html">filesystem module</a> spreads a
+namespace over every node. single_fs keeps one node's namespace in one
+place: a shared-memory segment holding the inode, directory entry, symlink
+target and xattr tables. A client maps the segment and runs lookups and
+changes on it directly, so a <code>stat</code> or a <code>create</code>
+needs no task. The runtime owns the segment: it formats it, drains the op
+log into the journal and repairs the tables after a client dies.</p>
+<p>File data is not in the segment. Each regular file is one CTE tag,
+<code>sfs/&lt;pool&gt;/&lt;inode id&gt;</code>, holding 1 MiB page blobs
+named by page index, on the core pool named by <code>core_pool_id</code>.</p>
+
+<h2>Where it sits</h2>
+<ul>
+  <li><strong>Below it</strong>: a CTE core pool, or the top of an
+  interposition chain (for example the <a href="/modules/shm-cache.html">shared-memory
+  cache</a> at 568.0). It stores the journal, checkpoints, the superblock
+  and every file's pages there.</li>
+  <li><strong>Above it</strong>: the FUSE adapter, started with
+  <code>CLIO_FS_BACKEND=single_fs</code> (Linux only). Unset or
+  <code>filesystem</code> keeps the filesystem module.</li>
+  <li><strong>Directories</strong> report <code>nlink</code> 1, as btrfs
+  does; tools such as <code>find</code> treat it as unknown.</li>
+</ul>
+
+<h2>Composing it</h2>
+<pre data-label="yaml">
+compose:
+  - mod_name: clio_cte_core
+    pool_name: cte_core
+    pool_query: local
+    pool_id: "512.0"
+    durability: persistent
+    storage:
+      - path: "/mnt/nvme/clio/cte_tier.dat"
+        bdev_type: file
+        capacity_limit: 100GB
+  - mod_name: clio_cte_single_fs
+    pool_name: clio_cte_single_fs
+    pool_query: local
+    pool_id: "580.0"
+    core_pool_id: "512.0"
+</pre>
+<p>Use a persistent core (a storage tier on disk): the journal and
+checkpoints are only as durable as the core under them.</p>
+
+<h2>Configuration</h2>
+<dl class="notes">
+  <dt>core_pool_id</dt>
+  <dd>Required. The pool that stores the journal, checkpoints, superblock
+  and file data.</dd>
+  <dt>max_inodes, max_dentries</dt>
+  <dd>Inode and directory entry table capacities, rounded up to a power of
+  two. Default 262144 each. The tables are in RAM; a full table fails the
+  change with <code>ENOSPC</code>.</dd>
+  <dt>max_targets</dt>
+  <dd>Symlink target table capacity. Default 4096.</dd>
+  <dt>max_append_files</dt>
+  <dd>Per-file size lock table (appends, extending writes, truncation),
+  rounded up to a power of two. Default 4096.</dd>
+  <dt>max_xattrs</dt>
+  <dd>Extended attribute table, rounded up to a power of two. Default
+  4096.</dd>
+  <dt>log_bytes</dt>
+  <dd>Op log ring in shared memory, drained into the journal, in bytes.
+  Default 16777216. A change waits while the ring is full.</dd>
+  <dt>checkpoint_records</dt>
+  <dd>A checkpoint after this many records since the last one. Default
+  16384.</dd>
+  <dt>checkpoint_ms</dt>
+  <dd>A checkpoint at least this often while records arrive. Default
+  5000.</dd>
+  <dt>journal_sync_ms</dt>
+  <dd>The journal is made durable at least this often while it holds
+  records not yet durable. Default 100. <code>fsync</code> never waits for
+  this period: it asks for durability itself.</dd>
+  <dt>hash_member</dt>
+  <dd>Default false. True makes this instance a member of a hash_fs
+  federation: its instance number, the top 16 bits of every inode id it
+  mints, is the node id, and it holds entries under directories other
+  nodes hold.</dd>
+  <dt>instance</dt>
+  <dd>Mint ids for this instance number instead (overrides
+  <code>hash_member</code>'s node id; for example several instances on one
+  node). Default unset: the node id under <code>hash_member</code>, else
+  0.</dd>
+</dl>
+<p>Configuration parsing is best-effort. A malformed value leaves the
+remaining keys at their defaults without an error.</p>
+
+<h2>Durability and crashes</h2>
+<ol class="steps">
+  <li>Every change is one complete redo record in the shared-memory op
+  log, written before the change is applied.</li>
+  <li>The runtime drains the log into journal chunks on the core and syncs
+  them every <code>journal_sync_ms</code>, or at once for an
+  <code>fsync</code>.</li>
+  <li>Checkpoints of the whole namespace bound the journal; a
+  double-buffered superblock names the latest one.</li>
+  <li>Recovery reads the last checkpoint, the journal after it and the
+  ring, frees the data of files whose deletion was journaled, deletes data
+  tags no inode holds, and finishes shrinks whose page cleanup did not
+  complete.</li>
+</ol>
+<p>A file's data is freed only once its deletion is durable, a file never
+grows over bytes a shrink left behind, and a client that dies holding a
+lock, a size reservation or an open handle is repaired by the runtime.
+These are tested by killing clients, the runtime, or both at 41 named
+points and at random times, and checking the result against what was
+acknowledged and what was fsynced. A failed write or fsync of the core's
+log fails the <code>fsync</code> and every later one, rather than
+reporting success.</p>
+
+<h2>hash_fs</h2>
+<p>hash_fs is a namespace over one single_fs instance per node, composed
+with <code>hash_member: true</code>. A directory entry lives on the
+instance its (parent, name) hashes to, a new inode with its entry, and an
+existing inode on the instance in its id. No instance knows the others:
+the hash_fs client calls each instance's primitives, through shared memory
+for its own node's instance and through tasks for the others. It is in
+development: lookup, create, mkdir, unlink, readdir and attribute changes
+work; the data path, the FUSE backend, rmdir, rename and replication do
+not yet.</p>
+
+<h2>Limits</h2>
+<ul>
+  <li>The namespace is bounded by RAM: the table sizes above.</li>
+  <li>Hard links to directories are refused, as everywhere.</li>
+  <li>A process id that is reused before the runtime notices its holder
+  died delays the repair of that holder's locks until the new process
+  exits.</li>
+  <li>Durability across power loss depends on the core's write-ahead log
+  and the operating system; the crash tests kill processes, not the
+  machine.</li>
+</ul>
