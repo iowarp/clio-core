@@ -528,10 +528,9 @@ class Cluster:
     # CLIO_FS_SUITE_SHM_CACHE_GB segment (default 8) and 1M entries.
     # CLIO_FS_SUITE_SHM_CACHE=0 leaves it out (the chain then ends at
     # top_id as before).
-    # Not for single_fs: the shm cache layer corrupts sequential appends of
-    # single_fs data (reproduced with a model check; the filesystem backend
-    # on the same stack is clean), so single_fs composes over the core.
-    if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') != '0' and not single_fs:
+    # single_fs composes over it too (#1442 fixed: a fill that found no
+    # room left a cached size of 0).
+    if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') != '0':
       shm_cache = ('  - mod_name: clio_cte_core_shm_cache_writethru\n'
                    '    pool_name: clio_cte_core_shm_cache_writethru\n'
                    '    pool_query: local\n'

@@ -1386,6 +1386,35 @@ TEST_CASE("ShmWtc - a put re-inserting a reclaimed blob is not complete",
   REQUIRE(back == late);
 }
 
+/**
+ * #1442: a fill that finds no room must leave nothing served. It used to
+ * zero the entry's size before allocating and return with kSizeKnown still
+ * set, so TryGetSize answered 0 and single_fs zero-filled whole pages.
+ */
+TEST_CASE("ShmWtc - a fill with no room leaves no size behind",
+          "[cte][shm_wtc][1442]") {
+  wtc::View view;
+  FormatPrivateView(view, "fillroom");
+  const std::string blob = "0";
+  clio::run::u64 gen = 0;
+  clio::run::u64 epoch = 0;
+  REQUIRE(view.SnapshotGens(1, 1, blob.data(), blob.size(), &gen, &epoch));
+  REQUIRE(view.FillSize(1, 1, blob.data(), blob.size(), 1 << 20, gen, epoch));
+  clio::run::u64 sz = 0;
+  REQUIRE(view.TryGetSize(1, 1, blob.data(), blob.size(), &sz) ==
+          wtc::Status::kOk);
+  REQUIRE(sz == (1u << 20));
+  // More bytes than the 16 MiB segment can hold: the allocation fails.
+  const std::string big(15u << 20, 'b');
+  REQUIRE_FALSE(view.Fill(1, 1, blob.data(), blob.size(), big.data(),
+                          big.size(), gen, epoch));
+  REQUIRE(view.TryGetSize(1, 1, blob.data(), blob.size(), &sz) ==
+          wtc::Status::kMiss);
+  std::string back(4096, '\0');
+  REQUIRE(view.TryGet(1, 1, blob.data(), blob.size(), 0, back.size(),
+                      &back[0]) == wtc::Status::kMiss);
+}
+
 TEST_CASE("ShmWtc - a device out of space is ENOSPC, not an I/O error",
           "[cte][shm_wtc][nospace]") {
   // A full persistent device (a DAOS pool with no room left) used to fail

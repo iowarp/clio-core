@@ -1576,6 +1576,9 @@ inline bool View::Fill(u32 tag_major, u32 tag_minor, const char *name,
   e->valid_lo_ = e->valid_hi_ = 0;
   e->size_ = 0;
   if (EnsureCapacityLocked(e, size == 0 ? 1 : size, stripe) != Status::kOk) {
+    // Nothing of the blob is held now, not even its size: a size kept
+    // known here would answer TryGetSize with 0 (#1442).
+    e->flags_ &= ~kSizeKnown;
     return false;
   }
   CopyIn(e, 0, data, size);
