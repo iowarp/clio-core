@@ -48,8 +48,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncMeta = 39;         // fsync the namespace
 GLOBAL_CROSS_CONST clio::run::u32 kReaddirRange = 40;     // one chunk of a listing, by offset
 GLOBAL_CROSS_CONST clio::run::u32 kIdentifyRange = 41;    // reserve an append range (ManyToOne)
 GLOBAL_CROSS_CONST clio::run::u32 kCommitRange = 42;      // an append range is written
+GLOBAL_CROSS_CONST clio::run::u32 kLease = 43;            // a daemon takes / drops leases
+GLOBAL_CROSS_CONST clio::run::u32 kLeasePoll = 44;        // a daemon's long poll for revokes
 
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 43;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 45;
 
 inline const std::vector<std::string>& GetMethodNames() {
   static const std::vector<std::string> names = [] {
@@ -83,6 +85,10 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[38] = "ShardOp";
     v[39] = "SyncMeta";
     v[40] = "ReaddirRange";
+    v[41] = "IdentifyRange";
+    v[42] = "CommitRange";
+    v[43] = "Lease";
+    v[44] = "LeasePoll";
     return v;
   }();
   return names;

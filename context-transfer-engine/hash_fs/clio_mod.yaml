@@ -45,3 +45,7 @@ kReaddirRange: 40    # one chunk of a directory listing, by stable offset
 # file's owner (ManyToOne collective), then commit it once written.
 kIdentifyRange: 41
 kCommitRange: 42
+# Daemon leases (filesystem/hash.md §8.2, fs_lease.h): a FUSE daemon takes
+# leases at its node's container and long-polls it for revokes.
+kLease: 43
+kLeasePoll: 44

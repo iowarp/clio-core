@@ -29,6 +29,7 @@
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/hash_fs/fs_shard.h>
+#include <clio_cte/hash_fs/fs_lease.h>
 #include <clio_cte/hash_fs/fs_ns_shm.h>
 #include <clio_cte/hash_fs/fs_attr_table.h>
 #include <clio_cte/hash_fs/fs_dir_gen.h>
@@ -433,6 +434,44 @@ class Client : public clio::cte::core::Client {
    * fsync the namespace log on every container (see SyncMetaTask).
    * @return future; rc != 0 if any container failed to sync
    */
+  /**
+   * Take, extend or give up a daemon's leases at this node's container
+   * (fs_lease.h). LeaseHolder wraps it.
+   * @param daemon the daemon's id
+   * @param op LeaseOp
+   * @param kind LeaseKind
+   * @param ms lease length asked for (capped at kMaxDaemonLeaseMs)
+   * @param ids inode ids (kLeaseAttr) or directory ids (kLeaseEntries)
+   * @return future; granted_ms_ is the lease granted
+   */
+  clio::run::Future<LeaseTask> AsyncLease(
+      clio::run::u64 daemon, clio::run::u32 op, clio::run::u32 kind,
+      clio::run::u32 ms, const std::vector<clio::run::u64> &ids) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<LeaseTask>(clio::run::CreateTaskId(), pool_id_,
+                                        clio::run::PoolQuery::Local(), daemon,
+                                        op, kind, ms, EncodeLeaseIds(ids));
+    return ipc->Send(task);
+  }
+
+  /**
+   * A daemon's long poll for revokes at this node's container (fs_lease.h).
+   * @param daemon the daemon's id
+   * @param ack_seq every revoke up to this seq has been applied
+   * @param wait_ms how long the poll may wait (capped at kMaxLeasePollMs)
+   * @return future; batch_ holds EncodeRevokes
+   */
+  clio::run::Future<LeasePollTask> AsyncLeasePoll(clio::run::u64 daemon,
+                                                  clio::run::u64 ack_seq,
+                                                  clio::run::u32 wait_ms) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<LeasePollTask>(clio::run::CreateTaskId(),
+                                            pool_id_,
+                                            clio::run::PoolQuery::Local(),
+                                            daemon, ack_seq, wait_ms);
+    return ipc->Send(task);
+  }
+
   clio::run::Future<SyncMetaTask> AsyncSyncMeta() {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<SyncMetaTask>(clio::run::CreateTaskId(), pool_id_,

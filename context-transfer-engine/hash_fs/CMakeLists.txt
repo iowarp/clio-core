@@ -15,12 +15,14 @@ add_clio_module_runtime(
     src/fs_inode_table.cc
     src/fs_table_journal.cc
     src/fs_home_cache.cc
+    src/fs_lease.cc
     src/autogen/hash_fs_lib_exec.cc
 )
 
 add_clio_module_client(
   SOURCES
     src/hash_fs_client.cc
+    src/fs_lease_holder.cc
 )
 
 # The filesystem chimod is an interface over the CTE core — link its client

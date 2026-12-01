@@ -57,6 +57,7 @@
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
 #include <clio_cte/hash_fs/fs_attr_table.h>
+#include <clio_cte/hash_fs/fs_lease.h>
 #include <clio_cte/hash_fs/fs_dir_gen.h>
 #include <clio_cte/hash_fs/fs_inode_table.h>
 #include <clio_cte/hash_fs/fs_meta_log.h>
@@ -1097,6 +1098,7 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    */
   void BumpDirGen(clio::run::u64 dir) {
+    if (leases_live_.load(std::memory_order_acquire)) RevokeAttrLeases(dir);
     if (dir_gen_ != nullptr) {
       dir_gen_->slot_[ShmDirGenRoot::SlotOf(dir)].fetch_add(
           1, std::memory_order_acq_rel);
@@ -1118,6 +1120,9 @@ class Runtime : public clio::run::Container {
    * @param key canonical name
    */
   void BumpRowGen(clio::run::u64 dir, const std::string &key) {
+    if (leases_live_.load(std::memory_order_acquire)) {
+      RevokeEntryLeases(dir, key);
+    }
     if (dir_gen_ != nullptr) {
       dir_gen_->slot_[RowGenSlot(dir, key)].fetch_add(1,
                                                       std::memory_order_acq_rel);
@@ -1127,10 +1132,54 @@ class Runtime : public clio::run::Container {
    *  (every path through it changes), a cached copy was dropped, a rejoin
    *  notice. Creating a name never needs it (per-row generations). */
   void BumpDirGenGlobal() {
+    if (leases_live_.load(std::memory_order_acquire)) RevokeAllLeases();
     if (dir_gen_ != nullptr) {
       dir_gen_->global_.fetch_add(1, std::memory_order_acq_rel);
     }
   }
+
+  // ---- daemon leases (fs_lease.h; filesystem/hash.md §8.2) ----
+  /**
+   * Handler of kLease: grant, extend or release a daemon's leases.
+   * @param task the request (granted_ms_ out)
+   */
+  clio::run::TaskResume Lease(clio::run::shared_ptr<LeaseTask> &task);
+  /**
+   * Handler of kLeasePoll: take the daemon's acks, then complete with the
+   * revokes queued for it, or empty after its wait.
+   * @param task the request (batch_ out)
+   */
+  clio::run::TaskResume LeasePoll(clio::run::shared_ptr<LeasePollTask> &task);
+  /**
+   * The newest revoke's sequence number: a task compares it before and
+   * after it runs to learn whether it queued (or saw queued) revokes.
+   * @return the counter
+   */
+  clio::run::u64 RevokeMark() const {
+    return revoke_seq_.load(std::memory_order_acquire);
+  }
+  /**
+   * Revoke-before-ack: wait until every revoke queued after `mark` (and up
+   * to now) was acked by its daemon, or the lease it revokes ran out.
+   * @param mark RevokeMark() when the task started
+   */
+  clio::run::TaskResume AwaitRevokes(clio::run::u64 mark);
+  /**
+   * An inode's (or directory's) attributes changed here: revoke every
+   * daemon's attribute lease on it (callable under ns_mu_ / icache_mu_).
+   * @param id inode id
+   */
+  void RevokeAttrLeases(clio::run::u64 id);
+  /**
+   * A name in a directory changed here: tell every daemon holding the
+   * directory's entry lease (the lease stays).
+   * @param dir directory id
+   * @param key canonical name
+   */
+  void RevokeEntryLeases(clio::run::u64 dir, const std::string &key);
+  /** A copy this node cached was dropped or may lack a change: revoke every
+   *  lease of every daemon. */
+  void RevokeAllLeases();
   /**
    * Lower a lease accumulator to a cached block copy's lease.
    * @param slot the block used
@@ -2331,6 +2380,33 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume EnsureInode(clio::run::u64 packed, int *err = nullptr);
   /**
+   * EnsureInode, home after an outage: take the record a stand-in stored
+   * while it served this home when it is newer than ours, and keep it here.
+   * Skipped for an inode evicted cleanly in this membership epoch.
+   * @param packed inode id
+   * @param rec in/out: the record loaded here (replaced by the stand-in's)
+   * @param found in/out: whether a record exists
+   * @param ok out: false if the newer record could not be stored here
+   */
+  clio::run::TaskResume AdoptStandInRecord(clio::run::u64 packed,
+                                           std::string *rec, bool *found,
+                                           bool &ok);
+  /**
+   * EnsureInode, after decoding a record: note who may cache it, and
+   * reconcile a file's size with this container's stream.
+   * @param packed inode id
+   * @param fi the decoded inode (tag_id_ set)
+   * @param rec the record bytes
+   * @param size the size the record holds
+   * @param writer the container that wrote the record
+   * @param fresh true if written at create (never cached anywhere)
+   */
+  clio::run::TaskResume ReconcileLoadedInode(clio::run::u64 packed,
+                                             std::shared_ptr<InodeState> fi,
+                                             const std::string &rec,
+                                             clio::run::u64 size,
+                                             clio::run::u32 writer, bool fresh);
+  /**
    * The inode record this home's first live successor stored while it
    * served the inode (this node down or cut off), if any.
    * @param packed inode
@@ -2509,6 +2585,61 @@ class Runtime : public clio::run::Container {
   /** Re-publish a path refusing the client fast path. */
   void MirrorRefuse(const std::string &path);
 
+  // ---- daemon leases (fs_lease.h) ----
+  /** One daemon's state at this container (lease_mu_). */
+  struct DaemonLeases {
+    clio::run::u64 last_seen_ms_ = 0;    ///< its last lease call or poll
+    clio::run::u64 acked_ = 0;           ///< highest revoke seq it applied
+    std::vector<LeaseRevoke> queue_;     ///< revokes not yet acked, by seq
+  };
+  /** Holders of one item: daemon -> lease end (steady ms). */
+  using LeaseHolders = std::unordered_map<clio::run::u64, clio::run::u64>;
+  /**
+   * Queue a revoke for a daemon (lease_mu_ held).
+   * @param daemon the daemon
+   * @param kind RevokeKind
+   * @param id inode / directory id
+   * @param name kRevokeEntry: the name
+   * @param until the revoked lease's end: past it nobody waits for the ack
+   */
+  void QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
+                         clio::run::u64 id, const std::string &name,
+                         clio::run::u64 until);
+  /**
+   * Drop the revokes a daemon acked, or whose lease ran out (lease_mu_).
+   * @param d the daemon
+   * @param now SteadyMs()
+   */
+  static void PruneRevokesLocked(DaemonLeases &d, clio::run::u64 now);
+  /**
+   * Whether a revoke in (mark, upto] is still owed an ack (lease_mu_ held;
+   * prunes what is settled).
+   * @param mark lower bound (exclusive)
+   * @param upto upper bound (inclusive)
+   * @return true if the caller must keep waiting
+   */
+  bool RevokesPendingLocked(clio::run::u64 mark, clio::run::u64 upto);
+  /**
+   * Forget a daemon that left or went silent (lease_mu_ held).
+   * @param daemon the daemon
+   */
+  void DropDaemonLocked(clio::run::u64 daemon);
+  /**
+   * Take a poll's acks and collect what to deliver (lease_mu_ held).
+   * @param daemon the daemon
+   * @param ack its ack
+   * @param out out: the revokes to deliver
+   */
+  void CollectRevokesLocked(clio::run::u64 daemon, clio::run::u64 ack,
+                            std::vector<LeaseRevoke> *out);
+  std::mutex lease_mu_;  ///< guards the members below (a leaf lock)
+  std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
+  std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
+  std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
+  /** Last revoke queued (RevokeMark). */
+  std::atomic<clio::run::u64> revoke_seq_{0};
+  /** Any lease was ever granted here: off, the Bump hooks skip the lock. */
+  std::atomic<bool> leases_live_{false};
 };
 
 /** ShardOp codes (see Runtime::ExecShardOp). */

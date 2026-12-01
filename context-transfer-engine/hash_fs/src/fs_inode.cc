@@ -870,30 +870,11 @@ clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
+clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
+                                                  std::string *rec,
+                                                  bool *found, bool &ok) {
   CLIO_TASK_BODY_BEGIN
-  if (err != nullptr) *err = 0;
-  if (packed == 0 || InodeOwner(packed) != container_id_ ||
-      FindInode(packed) != nullptr || IsDying(packed)) {
-    CLIO_CO_RETURN;
-  }
-  {
-    bool ready = false;
-    CLIO_CO_AWAIT(AwaitCteReady(ready));
-    if (!ready) CLIO_CO_RETURN;
-  }
-  const clio::cte::core::TagId tag = FsUnpack(packed);
-  std::string rec;
-  bool found = false;
-  {
-    int lrc = 0;
-    CLIO_CO_AWAIT(
-        RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found, lrc));
-    if (lrc != 0) {
-      if (err != nullptr) *err = EIO;
-      CLIO_CO_RETURN;
-    }
-  }
+  ok = true;
   if (InodeHome(packed) == container_id_ && NumContainers() > 1 &&
       !OrdinaryInodeReload(packed)) {
     // (An inode this home evicted cleanly in this membership epoch skips
@@ -907,56 +888,31 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     std::string theirs;
     clio::run::u32 from = 0;
     CLIO_CO_AWAIT(FetchStandInRecord(packed, &theirs, &from));
-    if (!theirs.empty() && (!found || RecordNewer(theirs, rec))) {
+    if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec))) {
       int src = 0;
       CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, src));
       if (src != 0) {
         // Not kept here: serve nothing rather than the older record.
-        if (err != nullptr) *err = EIO;
+        ok = false;
         CLIO_CO_RETURN;
       }
       HLOG(kWarning, "filesystem: inode {} took the record container {} "
            "stored while it served this home", packed, from);
-      rec = theirs;
-      found = true;
+      *rec = theirs;
+      *found = true;
     }
     // The successor's copy stays: it is the mirror the next outage needs.
   }
-  if (!found) {
-    if (packed == FsPack(FsRootId()) && InodeHome(packed) == container_id_) {
-      // "/" exists by definition: its home creates its record on first use,
-      // and with it the volume's flags.
-      int mrc = 0;
-      CLIO_CO_AWAIT(MaterializeRoot(mrc));
-      if (mrc != 0 && err != nullptr) *err = mrc;
-      CLIO_CO_RETURN;
-    }
-    // Serving a dead home's inode: its record is in that node's CTE, not
-    // here (#1263). Not "no such file", which would let a create replace it.
-    if (NumContainers() > 1 && InodeHome(packed) != container_id_ &&
-        err != nullptr) {
-      *err = EIO;
-    }
-    CLIO_CO_RETURN;
-  }
-  TraceInodeRec("load", packed, rec, container_id_);
-  auto fi = std::make_shared<InodeState>();
-  clio::run::u64 size = 0;
-  clio::run::u32 writer = kNoRecWriter;
-  bool fresh = false;
-  if (!DecodeInodeRecord(rec, fi.get(), &size, &writer, &fresh)) {
-    FsDec md(rec.data(), rec.size());
-    clio::run::u32 magic = 0;
-    if (md.U32(&magic) && magic == kOldInodeRecMagic) {
-      HLOG(kError, "filesystem: inode {} was written by an older clio-fs "
-           "(record format CFI1); this volume must be recreated", packed);
-    } else {
-      HLOG(kError, "filesystem: inode record {} unreadable", packed);
-    }
-    if (err != nullptr) *err = EIO;
-    CLIO_CO_RETURN;
-  }
-  fi->tag_id_ = tag;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReconcileLoadedInode(
+    clio::run::u64 packed, std::shared_ptr<InodeState> fi,
+    const std::string &rec, clio::run::u64 size, clio::run::u32 writer,
+    bool fresh) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::cte::core::TagId tag = fi->tag_id_;
   // Containers caching its attrs registered with an earlier incarnation of
   // this home: the next change goes to every container. A record written at
   // create (fresh) was never cached anywhere and has no stream to reconcile.
@@ -997,6 +953,78 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
       CLIO_CO_AWAIT(FileSizeOp(tag, op, size, nullptr, nullptr, &src));
     }
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
+  CLIO_TASK_BODY_BEGIN
+  if (err != nullptr) *err = 0;
+  if (packed == 0 || InodeOwner(packed) != container_id_ ||
+      FindInode(packed) != nullptr || IsDying(packed)) {
+    CLIO_CO_RETURN;
+  }
+  {
+    bool ready = false;
+    CLIO_CO_AWAIT(AwaitCteReady(ready));
+    if (!ready) CLIO_CO_RETURN;
+  }
+  const clio::cte::core::TagId tag = FsUnpack(packed);
+  std::string rec;
+  bool found = false;
+  {
+    int lrc = 0;
+    CLIO_CO_AWAIT(
+        RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found, lrc));
+    if (lrc != 0) {
+      if (err != nullptr) *err = EIO;
+      CLIO_CO_RETURN;
+    }
+  }
+  {
+    bool ok = true;
+    CLIO_CO_AWAIT(AdoptStandInRecord(packed, &rec, &found, ok));
+    if (!ok) {
+      if (err != nullptr) *err = EIO;
+      CLIO_CO_RETURN;
+    }
+  }
+  if (!found) {
+    if (packed == FsPack(FsRootId()) && InodeHome(packed) == container_id_) {
+      // "/" exists by definition: its home creates its record on first use,
+      // and with it the volume's flags.
+      int mrc = 0;
+      CLIO_CO_AWAIT(MaterializeRoot(mrc));
+      if (mrc != 0 && err != nullptr) *err = mrc;
+      CLIO_CO_RETURN;
+    }
+    // Serving a dead home's inode: its record is in that node's CTE, not
+    // here (#1263). Not "no such file", which would let a create replace it.
+    if (NumContainers() > 1 && InodeHome(packed) != container_id_ &&
+        err != nullptr) {
+      *err = EIO;
+    }
+    CLIO_CO_RETURN;
+  }
+  TraceInodeRec("load", packed, rec, container_id_);
+  auto fi = std::make_shared<InodeState>();
+  clio::run::u64 size = 0;
+  clio::run::u32 writer = kNoRecWriter;
+  bool fresh = false;
+  if (!DecodeInodeRecord(rec, fi.get(), &size, &writer, &fresh)) {
+    FsDec md(rec.data(), rec.size());
+    clio::run::u32 magic = 0;
+    if (md.U32(&magic) && magic == kOldInodeRecMagic) {
+      HLOG(kError, "filesystem: inode {} was written by an older clio-fs "
+           "(record format CFI1); this volume must be recreated", packed);
+    } else {
+      HLOG(kError, "filesystem: inode record {} unreadable", packed);
+    }
+    if (err != nullptr) *err = EIO;
+    CLIO_CO_RETURN;
+  }
+  fi->tag_id_ = tag;
+  CLIO_CO_AWAIT(ReconcileLoadedInode(packed, fi, rec, size, writer, fresh));
   std::lock_guard<std::mutex> lk(meta_mu_);
   // Dropped while the record was being read: it stays gone (#1150).
   if (dying_.count(packed) != 0) CLIO_CO_RETURN;

@@ -44,7 +44,9 @@ namespace clio::cte::hash_fs {
   X(kGetxattr, GetxattrTask, Getxattr)   \
   X(kListxattr, ListxattrTask, Listxattr)   \
   X(kRemovexattr, RemovexattrTask, Removexattr)   \
-  X(kChown, ChownTask, Chown)
+  X(kChown, ChownTask, Chown)             \
+  X(kLease, LeaseTask, Lease)             \
+  X(kLeasePoll, LeasePollTask, LeasePoll)
 
 void Runtime::Init(const clio::run::PoolId &pool_id, const std::string &pool_name,
                    clio::run::u32 container_id) {
@@ -65,6 +67,10 @@ clio::run::u64 Runtime::GetWorkRemaining() const { return 0; }
 clio::run::TaskResume Runtime::Run(clio::run::u32 method,
                              clio::run::shared_ptr<clio::run::Task> task_ptr) {
   CLIO_TASK_BODY_BEGIN
+  // Revoke-before-ack (fs_lease.h): a change this task made, or applied to
+  // a cached copy, is acknowledged only once the daemons holding leases on
+  // it acked their revokes or the leases ran out.
+  const clio::run::u64 revoke_mark = RevokeMark();
   switch (method) {
 #define X(MID, TASK, HANDLER)                                       \
     case Method::MID: {                                             \
@@ -76,6 +82,10 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
 #undef X
     default:
       break;
+  }
+  if (method != Method::kLease && method != Method::kLeasePoll &&
+      RevokeMark() != revoke_mark) {
+    CLIO_CO_AWAIT(AwaitRevokes(revoke_mark));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

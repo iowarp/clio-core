@@ -1271,6 +1271,76 @@ struct ShardOpTask : public clio::run::Task {
 
 
 
+/**
+ * Lease: a daemon takes, extends or gives up leases at its node's container
+ * (fs_lease.h). Sent Local.
+ */
+struct LeaseTask : public clio::run::Task {
+  IN clio::run::u64 daemon_;         ///< the daemon's id
+  IN clio::run::u32 op_;             ///< LeaseOp
+  IN clio::run::u32 kind_;           ///< LeaseKind
+  IN clio::run::u32 ms_;             ///< lease length asked for
+  IN clio::run::priv::string ids_;   ///< EncodeLeaseIds
+  OUT clio::run::u32 granted_ms_;    ///< lease length granted (0: none)
+  LeaseTask()
+      : clio::run::Task(), daemon_(0), op_(0), kind_(0), ms_(0),
+        ids_(CTP_MALLOC), granted_ms_(0) {}
+  explicit LeaseTask(const clio::run::TaskId &task_id,
+                     const clio::run::PoolId &pool_id,
+                     const clio::run::PoolQuery &pool_query,
+                     clio::run::u64 daemon, clio::run::u32 op,
+                     clio::run::u32 kind, clio::run::u32 ms,
+                     const std::string &ids)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kLease),
+        daemon_(daemon), op_(op), kind_(kind), ms_(ms),
+        ids_(CTP_MALLOC, ids), granted_ms_(0) {}
+  void Copy(const ctp::ipc::FullPtr<LeaseTask> &o) {
+    clio::run::Task::Copy(o.template Cast<clio::run::Task>());
+    daemon_ = o->daemon_; op_ = o->op_; kind_ = o->kind_; ms_ = o->ms_;
+    ids_ = o->ids_; granted_ms_ = o->granted_ms_;
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(daemon_, op_, kind_, ms_, ids_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) {
+    Task::SerializeOut(ar); ar(granted_ms_);
+  }
+};
+
+/**
+ * LeasePoll: a daemon's long poll for revokes (fs_lease.h). Acks every
+ * revoke up to ack_seq_, then completes with the revokes queued for the
+ * daemon, or empty after wait_ms_. Sent Local.
+ */
+struct LeasePollTask : public clio::run::Task {
+  IN clio::run::u64 daemon_;          ///< the daemon's id
+  IN clio::run::u64 ack_seq_;         ///< every revoke up to it is applied
+  IN clio::run::u32 wait_ms_;         ///< how long to wait for a revoke
+  OUT clio::run::priv::string batch_; ///< EncodeRevokes
+  LeasePollTask()
+      : clio::run::Task(), daemon_(0), ack_seq_(0), wait_ms_(0),
+        batch_(CTP_MALLOC) {}
+  explicit LeasePollTask(const clio::run::TaskId &task_id,
+                         const clio::run::PoolId &pool_id,
+                         const clio::run::PoolQuery &pool_query,
+                         clio::run::u64 daemon, clio::run::u64 ack_seq,
+                         clio::run::u32 wait_ms)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kLeasePoll),
+        daemon_(daemon), ack_seq_(ack_seq), wait_ms_(wait_ms),
+        batch_(CTP_MALLOC) {}
+  void Copy(const ctp::ipc::FullPtr<LeasePollTask> &o) {
+    clio::run::Task::Copy(o.template Cast<clio::run::Task>());
+    daemon_ = o->daemon_; ack_seq_ = o->ack_seq_; wait_ms_ = o->wait_ms_;
+    batch_ = o->batch_;
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(daemon_, ack_seq_, wait_ms_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) {
+    Task::SerializeOut(ar); ar(batch_);
+  }
+};
+
 }  // namespace clio::cte::hash_fs
 
 #endif  // CLIO_CTE_HASH_FS_FILESYSTEM_TASKS_H_

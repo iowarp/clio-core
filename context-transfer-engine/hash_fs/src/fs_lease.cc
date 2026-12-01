@@ -1,0 +1,268 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * Daemon leases at a hash_fs container (fs_lease.h): the lease tables, the
+ * revokes queued by the Bump hooks, the long poll that delivers them, and
+ * the revoke-before-ack wait every task runs before it completes.
+ */
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <clio_cte/hash_fs/hash_fs_runtime.h>
+
+namespace clio::cte::hash_fs {
+
+namespace {
+/** A daemon silent this long, holding no lease, is forgotten. */
+constexpr clio::run::u64 kDaemonIdleMs = 3ull * kMaxDaemonLeaseMs;
+/** A revoke-before-ack wait longer than this is logged. */
+constexpr clio::run::u64 kSlowRevokeMs = 2000;
+}  // namespace
+
+void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
+                                clio::run::u64 id, const std::string &name,
+                                clio::run::u64 until) {
+  auto it = daemons_.find(daemon);
+  if (it == daemons_.end()) return;  // it left: nothing to tell
+  LeaseRevoke r;
+  r.seq_ = revoke_seq_.load(std::memory_order_relaxed) + 1;
+  r.kind_ = kind;
+  r.id_ = id;
+  r.name_ = name;
+  r.until_ms_ = until;
+  it->second.queue_.push_back(std::move(r));
+  // Published after the record is queued: a task that sees the new mark
+  // finds the record when it takes lease_mu_.
+  revoke_seq_.store(it->second.queue_.back().seq_, std::memory_order_release);
+}
+
+void Runtime::RevokeAttrLeases(clio::run::u64 id) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  auto it = attr_leases_.find(id);
+  if (it == attr_leases_.end()) return;
+  const clio::run::u64 now = SteadyMs();
+  for (const auto &[daemon, until] : it->second) {
+    if (until > now) QueueRevokeLocked(daemon, kRevokeAttr, id, "", until);
+  }
+  attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
+}
+
+void Runtime::RevokeEntryLeases(clio::run::u64 dir, const std::string &key) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  auto it = entry_leases_.find(dir);
+  if (it == entry_leases_.end()) return;
+  const clio::run::u64 now = SteadyMs();
+  for (auto h = it->second.begin(); h != it->second.end();) {
+    if (h->second <= now) {
+      h = it->second.erase(h);
+      continue;
+    }
+    QueueRevokeLocked(h->first, kRevokeEntry, dir, key, h->second);
+    ++h;
+  }
+  if (it->second.empty()) entry_leases_.erase(it);
+}
+
+void Runtime::RevokeAllLeases() {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  // Each daemon's latest live lease: its kRevokeAll is owed until then.
+  std::unordered_map<clio::run::u64, clio::run::u64> latest;
+  for (auto *table : {&attr_leases_, &entry_leases_}) {
+    for (const auto &[id, holders] : *table) {
+      for (const auto &[daemon, until] : holders) {
+        if (until > now) latest[daemon] = std::max(latest[daemon], until);
+      }
+    }
+    table->clear();
+  }
+  for (const auto &[daemon, until] : latest) {
+    QueueRevokeLocked(daemon, kRevokeAll, 0, "", until);
+  }
+}
+
+void Runtime::PruneRevokesLocked(DaemonLeases &d, clio::run::u64 now) {
+  auto &q = d.queue_;
+  q.erase(std::remove_if(q.begin(), q.end(),
+                         [&](const LeaseRevoke &r) {
+                           return r.seq_ <= d.acked_ || r.until_ms_ <= now;
+                         }),
+          q.end());
+}
+
+bool Runtime::RevokesPendingLocked(clio::run::u64 mark, clio::run::u64 upto) {
+  const clio::run::u64 now = SteadyMs();
+  bool pending = false;
+  for (auto &[daemon, d] : daemons_) {
+    PruneRevokesLocked(d, now);
+    for (const LeaseRevoke &r : d.queue_) {
+      if (r.seq_ > mark && r.seq_ <= upto) {
+        pending = true;
+        break;
+      }
+    }
+  }
+  return pending;
+}
+
+clio::run::TaskResume Runtime::AwaitRevokes(clio::run::u64 mark) {
+  CLIO_TASK_BODY_BEGIN
+  // Only revokes queued up to now: later ones belong to later changes.
+  const clio::run::u64 upto = RevokeMark();
+  const auto t0 = std::chrono::steady_clock::now();
+  bool warned = false;
+  while (true) {
+    {
+      std::lock_guard<std::mutex> g(lease_mu_);
+      if (!RevokesPendingLocked(mark, upto)) break;
+    }
+    // Poll like PushToHolders: an eighth of the time waited so far,
+    // clamped to [25 us, 20 ms], notices a prompt ack within 1/8 of its
+    // latency and backs off from a daemon that is not answering.
+    const double waited_us = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (!warned && waited_us > kSlowRevokeMs * 1000.0) {
+      warned = true;
+      HLOG(kWarning, "hash_fs: a change waited {} ms for daemons to ack "
+           "lease revokes (bounded by their leases)",
+           static_cast<clio::run::u64>(waited_us / 1000.0));
+    }
+    CLIO_CO_AWAIT(clio::run::yield(std::clamp(waited_us / 8.0, 25.0,
+                                              20000.0)));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
+  for (auto *table : {&attr_leases_, &entry_leases_}) {
+    for (auto it = table->begin(); it != table->end();) {
+      it->second.erase(daemon);
+      it = it->second.empty() ? table->erase(it) : std::next(it);
+    }
+  }
+  daemons_.erase(daemon);
+}
+
+clio::run::TaskResume Runtime::Lease(clio::run::shared_ptr<LeaseTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->granted_ms_ = 0;
+  std::vector<clio::run::u64> ids;
+  if (!DecodeLeaseIds(task->ids_.str(), &ids) ||
+      (task->kind_ != kLeaseAttr && task->kind_ != kLeaseEntries)) {
+    task->SetReturnCode(EINVAL);
+    CLIO_CO_RETURN;
+  }
+  {
+    std::lock_guard<std::mutex> g(lease_mu_);
+    const clio::run::u64 now = SteadyMs();
+    if (task->op_ == kLeaseReleaseAll) {
+      DropDaemonLocked(task->daemon_);
+      CLIO_CO_RETURN;
+    }
+    daemons_[task->daemon_].last_seen_ms_ = now;
+    auto &table = task->kind_ == kLeaseAttr ? attr_leases_ : entry_leases_;
+    if (task->op_ == kLeaseRelease) {
+      for (clio::run::u64 id : ids) {
+        auto it = table.find(id);
+        if (it == table.end()) continue;
+        it->second.erase(task->daemon_);
+        if (it->second.empty()) table.erase(it);
+      }
+      CLIO_CO_RETURN;
+    }
+    const clio::run::u32 ms =
+        std::clamp<clio::run::u32>(task->ms_, 1u, kMaxDaemonLeaseMs);
+    for (clio::run::u64 id : ids) table[id][task->daemon_] = now + ms;
+    task->granted_ms_ = ms;
+    leases_live_.store(true, std::memory_order_release);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::CollectRevokesLocked(clio::run::u64 daemon, clio::run::u64 ack,
+                                   std::vector<LeaseRevoke> *out) {
+  const clio::run::u64 now = SteadyMs();
+  DaemonLeases &d = daemons_[daemon];
+  d.last_seen_ms_ = now;
+  d.acked_ = std::max(d.acked_, ack);
+  PruneRevokesLocked(d, now);
+  out->assign(d.queue_.begin(), d.queue_.end());
+  // Forget daemons that went silent and hold nothing (their leases ended).
+  for (auto it = daemons_.begin(); it != daemons_.end();) {
+    if (it->first != daemon && it->second.queue_.empty() &&
+        now > it->second.last_seen_ms_ + kDaemonIdleMs) {
+      const clio::run::u64 gone = it->first;
+      ++it;
+      DropDaemonLocked(gone);
+    } else {
+      ++it;
+    }
+  }
+}
+
+clio::run::TaskResume Runtime::LeasePoll(
+    clio::run::shared_ptr<LeasePollTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    const double wait_us =
+        std::min<clio::run::u32>(task->wait_ms_, kMaxLeasePollMs) * 1000.0;
+    clio::run::u64 ack = task->ack_seq_;
+    std::vector<LeaseRevoke> revs;
+    while (true) {
+      {
+        std::lock_guard<std::mutex> g(lease_mu_);
+        CollectRevokesLocked(task->daemon_, ack, &revs);
+      }
+      ack = 0;  // taken once
+      const double waited_us = std::chrono::duration<double, std::micro>(
+          std::chrono::steady_clock::now() - t0).count();
+      if (!revs.empty() || waited_us >= wait_us) break;
+      // A revoke waits on this poll, so look often: every 50 us at first,
+      // backing off to 1 ms while nothing comes.
+      CLIO_CO_AWAIT(clio::run::yield(std::clamp(waited_us / 8.0, 50.0,
+                                                1000.0)));
+    }
+    task->batch_ = clio::run::priv::string(CTP_MALLOC, EncodeRevokes(revs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+}  // namespace clio::cte::hash_fs
