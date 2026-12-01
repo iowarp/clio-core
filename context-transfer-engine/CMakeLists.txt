@@ -68,6 +68,8 @@ if(CLIO_CTE_ENABLE_SINGLE_FS)
     add_subdirectory(single_fs)
     # hash_fs: a namespace over one single_fs instance per node
     add_subdirectory(hash_fs)
+    # single_fs v2: the FUSE-oriented namespace library
+    add_subdirectory(sfs)
 else()
     message(STATUS "CTE: single_fs chimod disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
 endif()

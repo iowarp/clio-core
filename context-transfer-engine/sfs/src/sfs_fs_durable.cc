@@ -1,0 +1,561 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * @file sfs_fs_durable.cc
+ * Durability of single_fs v2 (single.md 9.3-9.5):
+ *   - FlushJournal: the buffered records become one journal chunk, synced
+ *     (records are applied in memory first, but no item reaches its blob
+ *     before its records are durable);
+ *   - WriteBack: at one instant under mu_, the buffered records are taken
+ *     for a chunk and the dirty items snapshotted, so every snapshot holds
+ *     exactly the records up to the chunk's last seq S. Chunk synced, items
+ *     written to their other slot and synced, then the superblock's W = S
+ *     synced; only then are chunks <= S deleted;
+ *   - Mount: the newest valid superblock, then the journal's records after
+ *     W, in sequence order, applied to the items (an item's seq makes the
+ *     apply skip records its blob already has).
+ */
+
+#include <cerrno>
+#include <unordered_set>
+
+#include <unistd.h>
+
+#include <clio_ctp/util/logging.h>
+
+#include "sfs_fs_internal.h"
+
+namespace clio::cte::sfs {
+
+Fs::Fs(Options opt) : opt_(std::move(opt)), store_(opt_.core, opt_.name) {}
+
+Fs::~Fs() { Unmount(); }
+
+template <typename F>
+int Fs::CommitSuper(F change) {
+  std::lock_guard<std::mutex> g(smu_);
+  Super s = committed_;
+  change(&s);
+  s.gen = committed_.gen + 1;
+  int rc = store_.WriteSuper(s);
+  if (rc == 0) rc = store_.SyncMeta();
+  if (rc == 0) committed_ = s;
+  return rc;
+}
+
+int Fs::MintInoLocked(u64 *ino) {
+  if (next_ino_ >= ino_ceiling_) {
+    // Reserve the next block of ids durably before using any of it, so an
+    // id is never handed out twice across crashes (single.md I6).
+    const u64 ceiling = next_ino_ + kIdBlock;
+    const int rc = CommitSuper([&](Super *s) { s->next_ino = ceiling; });
+    if (rc != 0) return rc;
+    ino_ceiling_ = ceiling;
+  }
+  *ino = next_ino_++;
+  return 0;
+}
+
+int Fs::Format() {
+  InodeRec root;
+  root.attr.ino = kRootIno;
+  root.attr.type = kTypeDir;
+  root.attr.mode = 0755;
+  // The root belongs to whoever formats the filesystem (the daemon's user).
+  root.attr.uid = static_cast<u32>(geteuid());
+  root.attr.gid = static_cast<u32>(getegid());
+  root.attr.nlink = 2;
+  root.attr.atime = root.attr.mtime = root.attr.ctime = NowNs();
+  int rc = store_.WriteInode(root, 0);
+  if (rc == 0) rc = store_.WriteDirBlock(kRootIno, 0, DirBlockRec(), 0);
+  if (rc == 0) rc = store_.SyncMeta();
+  if (rc != 0) return rc;
+  committed_ = Super();
+  return CommitSuper([](Super *s) {
+    s->written_back = 0;
+    s->next_ino = 2;
+    s->first_chunk = 0;
+    s->clean = 1;  // nothing was ever put: no stray bytes anywhere
+  });
+}
+
+int Fs::Mount() {
+  if (mounted_) return 0;
+  int rc = store_.Open();
+  if (rc != 0) {
+    HLOG(kError, "sfs {}: store open failed: {}", opt_.name, rc);
+    return rc;
+  }
+  std::vector<Super> supers;
+  rc = store_.ReadSupers(&supers);
+  if (rc != 0) {
+    HLOG(kError, "sfs {}: superblock read failed: {}", opt_.name, rc);
+    return rc;
+  }
+  if (supers.empty()) {
+    rc = Format();
+    if (rc != 0) return rc;
+  } else {
+    committed_ = supers.front();
+  }
+  unclean_ = committed_.clean == 0;
+  crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);
+  written_back_ = committed_.written_back;
+  next_ino_ = ino_ceiling_ = committed_.next_ino;
+  next_seq_ = written_back_ + 1;
+  // Unclean from here until Unmount says otherwise.
+  rc = CommitSuper([&](Super *s) {
+    s->clean = 0;
+    s->crash_gen = crash_gen_;
+  });
+  if (rc != 0) {
+    HLOG(kError, "sfs {}: superblock commit failed at mount: {}", opt_.name,
+         rc);
+    return rc;
+  }
+  rc = Recover();
+  if (rc != 0) {
+    HLOG(kError, "sfs {}: recovery failed: {}", opt_.name, rc);
+    return rc;
+  }
+  stop_ = false;
+  reaper_stop_ = false;
+  thread_ = std::thread([this] { Loop(); });
+  reaper_ = std::thread([this] { ReapLoop(); });
+  mounted_ = true;
+  return 0;
+}
+
+int Fs::Recover() {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    for (const u64 o : committed_.orphans) orphans_.insert(o);
+    // Frees whose deletion a crash may have cut short: delete them again
+    // (and never load them meanwhile).
+    for (const u64 f : committed_.frees) {
+      freeing_.insert(f);
+      PendingFree pf{0, f, {}};
+      pf.walk = true;
+      reap_queue_.push_back(std::move(pf));
+    }
+  }
+  const int rc = ReplayJournal(committed_.first_chunk, written_back_);
+  if (rc != 0) return rc;
+  // No kernel reference survives a remount: every orphan goes now.
+  FreeOrphans();
+  std::lock_guard<std::mutex> dg(dmu_);
+  return FlushJournal();
+}
+
+int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
+  std::vector<u64> nos;
+  int rc = store_.ListChunks(&nos);
+  if (rc != 0) return rc;
+  std::lock_guard<std::mutex> g(mu_);
+  replaying_ = true;
+  u64 expect = after_seq + 1;
+  bool stop = false;
+  next_chunk_ = from_chunk;
+  for (const u64 no : nos) {
+    if (no < from_chunk || stop) {
+      store_.DeleteChunk(no);  // covered by W, or past the journal's end
+      continue;
+    }
+    Chunk c;
+    rc = store_.ReadChunk(no, &c);
+    if (rc == ENOENT || rc == EBADMSG || (rc == 0 && c.first_seq != expect)) {
+      // Torn (its put never synced) or not the continuation: the journal
+      // ends before it. Only the last chunk can be torn, since a chunk is
+      // synced before the next is put.
+      const bool covered = rc == 0 && c.last_seq < expect;
+      rc = 0;  // handled: not an error of the mount
+      store_.DeleteChunk(no);
+      if (!covered) stop = true;
+      continue;
+    }
+    if (rc != 0) {
+      HLOG(kError, "sfs {}: journal chunk {} unreadable: {}", opt_.name, no,
+           rc);
+      break;
+    }
+    Reader rd(c.payload.data(), c.payload.size());
+    while (rc == 0 && rd.Left() > 0) {
+      Rec r;
+      if (!DecodeRec(&rd, &r)) {
+        rc = EIO;  // checksummed: a bad record is a format bug
+        break;
+      }
+      if (r.seq <= after_seq) continue;
+      rc = ApplyLocked(r);
+      if (GoneLocked(rc)) rc = 0;
+      if (rc != 0) {
+        HLOG(kError, "sfs {}: replay of record {} (type {}, ino {}) failed: {}",
+             opt_.name, r.seq, r.type, r.ino, rc);
+      }
+    }
+    if (rc != 0) break;
+    chunks_.emplace_back(no, c.last_seq);
+    expect = c.last_seq + 1;
+    next_chunk_ = no + 1;
+  }
+  replaying_ = false;
+  next_seq_ = expect;
+  durable_seq_ = expect - 1;
+  return rc;
+}
+
+void Fs::FreeOrphans() {
+  std::lock_guard<std::mutex> g(mu_);
+  const std::vector<u64> all(orphans_.begin(), orphans_.end());
+  for (const u64 ino : all) {
+    Rec r;
+    r.type = kRecRelease;
+    r.ino = ino;
+    (void)LogApplyLocked(&r);
+  }
+}
+
+int Fs::FlushJournal() {
+  std::string buf;
+  u64 first = 0;
+  u64 last = 0;
+  u64 no = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    if (jbuf_.empty()) return 0;
+    buf.swap(jbuf_);
+    first = jbuf_first_;
+    last = jbuf_last_;
+    jbuf_first_ = jbuf_last_ = 0;
+    no = next_chunk_++;
+  }
+  Chunk c;
+  c.no = no;
+  c.first_seq = first;
+  c.last_seq = last;
+  c.payload = std::move(buf);
+  int rc = store_.PutChunk(c);
+  if (rc == 0) rc = store_.SyncJournal();
+  std::lock_guard<std::mutex> g(mu_);
+  if (rc != 0) {
+    // Not durable: the records go back in front, and the next try rewrites
+    // the same chunk number (a torn copy there must not end the journal
+    // before a later chunk).
+    jbuf_.insert(0, c.payload);
+    jbuf_first_ = first;
+    if (jbuf_last_ == 0) jbuf_last_ = last;
+    next_chunk_ = no;
+    return rc;
+  }
+  chunks_.emplace_back(no, last);
+  durable_seq_ = last;
+  // Freed files whose free record is now durable: their data can go now,
+  // even when write-back is stuck (a full tier is exactly when it is).
+  bool queued = false;
+  for (auto &pf : pending_frees_) {
+    if (pf.seq <= last && !pf.data_queued) {
+      PendingFree job{pf.seq, pf.ino, {}};
+      job.data_only = true;
+      reap_queue_.push_back(std::move(job));
+      pf.data_queued = true;
+      queued = true;
+    }
+  }
+  if (queued) rcv_.notify_one();
+  return 0;
+}
+
+void Fs::ReapOne(const PendingFree &pf) {
+  if (pf.data_only || !pf.data_queued) {
+    const int drc = store_.DeleteData(pf.ino);
+    if (drc != 0) {
+      reap_errors_++;
+      HLOG(kWarning, "sfs {}: deleting the data of inode {} failed: {}",
+           opt_.name, pf.ino, drc);
+    }
+    if (pf.data_only) return;  // the items wait for write-back to pass W
+  }
+  std::vector<u64> blocks = pf.blocks;
+  if (pf.walk) {
+    // Recovered from the superblock: the blobs say whether it was a
+    // directory and which blocks it had.
+    InodeRec in;
+    u32 slot = 0;
+    if (store_.ReadInode(pf.ino, &in, &slot) == 0 &&
+        in.attr.type == kTypeDir) {
+      std::vector<std::pair<u64, u32>> todo = {{0, 0}};
+      while (!todo.empty()) {
+        const auto [k, c] = todo.back();
+        todo.pop_back();
+        DirBlockRec b;
+        if (store_.ReadDirBlock(pf.ino, k, &b, &slot) != 0) continue;
+        blocks.push_back(k);
+        BlockChildren(k, c, b.depth, &todo);
+      }
+    }
+  }
+  store_.DeleteItems(pf.ino, blocks);
+  reaped_++;
+  std::lock_guard<std::mutex> g(mu_);
+  freeing_.erase(pf.ino);
+}
+
+void Fs::ReapLoop() {
+  std::unique_lock<std::mutex> lk(mu_);
+  for (;;) {
+    rcv_.wait(lk, [this] { return reaper_stop_ || !reap_queue_.empty(); });
+    if (reap_queue_.empty()) return;  // stopping, nothing left
+    PendingFree pf = std::move(reap_queue_.front());
+    reap_queue_.pop_front();
+    lk.unlock();
+    ReapOne(pf);
+    lk.lock();
+  }
+}
+
+int Fs::WaitDurable(u64 seq) {
+  if (durable_seq_.load() >= seq) return 0;
+  std::lock_guard<std::mutex> dg(dmu_);
+  if (durable_seq_.load() >= seq) return 0;  // a concurrent flush covered it
+  return FlushJournal();
+}
+
+namespace {
+
+/** A dirty item captured for write-back. */
+template <typename K, typename R>
+struct Snap {
+  K key;
+  R rec;
+  u32 slot;   ///< the slot to write (the other one)
+  u64 gen;    ///< its dirty_gen when captured
+};
+
+}  // namespace
+
+int Fs::WriteBack() {
+  // Caller holds dmu_. Capture the chunk and the dirty items atomically.
+  std::vector<Snap<u64, InodeRec>> inodes;
+  std::vector<Snap<BlockKey, DirBlockRec>> blocks;
+  std::vector<u64> orphans;
+  std::vector<u64> frees;
+  u64 s_seq = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    s_seq = jbuf_last_ != 0 ? jbuf_last_ : durable_seq_.load();
+    // Frees at or before S not deleted yet: the superblock carries them,
+    // since W passing S lets their records leave the journal.
+    std::unordered_set<u64> later;
+    for (const auto &pf : pending_frees_) {
+      if (pf.seq > s_seq) later.insert(pf.ino);
+    }
+    for (const u64 ino : freeing_) {
+      if (later.count(ino) == 0) frees.push_back(ino);
+    }
+    for (const u64 ino : dirty_inodes_) {
+      InodeEnt *e = inodes_.at(ino).get();
+      inodes.push_back({ino, e->rec, 1u - e->slot, e->dirty_gen});
+      inodes.back().rec.crash_gen = crash_gen_;
+    }
+    for (const BlockKey &k : dirty_blocks_) {
+      BlockEnt *b = blocks_.at(k).get();
+      blocks.push_back({k, b->rec, 1u - b->slot, b->dirty_gen});
+    }
+    orphans.assign(orphans_.begin(), orphans_.end());
+  }
+  int rc = FlushJournal();  // takes exactly the records the snaps hold
+  if (rc != 0) return rc;
+  for (const auto &sn : inodes) {
+    if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
+  }
+  for (const auto &sn : blocks) {
+    if (rc == 0) rc = store_.WriteDirBlock(sn.key.dir, sn.key.block, sn.rec,
+                                           sn.slot);
+  }
+  if (rc == 0) rc = store_.SyncMeta();
+  if (rc != 0) return rc;  // items stay dirty; W does not move
+  u64 first_chunk = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    first_chunk = next_chunk_;
+    for (const auto &c : chunks_) {
+      if (c.second > s_seq) {
+        first_chunk = c.first;
+        break;
+      }
+    }
+  }
+  rc = CommitSuper([&](Super *s) {
+    s->written_back = s_seq;
+    s->first_chunk = first_chunk;
+    s->orphans = orphans;
+    s->frees = frees;
+  });
+  if (rc != 0) return rc;
+  std::vector<u64> covered;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    written_back_ = s_seq;
+    for (const auto &sn : inodes) {
+      auto it = inodes_.find(sn.key);
+      if (it == inodes_.end()) continue;
+      it->second->slot = sn.slot;
+      it->second->stored_seq = sn.rec.seq;
+      if (it->second->dirty_gen == sn.gen) dirty_inodes_.erase(sn.key);
+    }
+    for (const auto &sn : blocks) {
+      auto it = blocks_.find(sn.key);
+      if (it == blocks_.end()) continue;
+      it->second->slot = sn.slot;
+      it->second->stored_seq = sn.rec.seq;
+      if (it->second->dirty_gen == sn.gen) dirty_blocks_.erase(sn.key);
+    }
+    while (!chunks_.empty() && chunks_.front().second <= s_seq) {
+      covered.push_back(chunks_.front().first);
+      chunks_.erase(chunks_.begin());
+    }
+    // Frees at or before S go to the reaper: this write-back was the last
+    // that could hold their items (a later snapshot no longer has them).
+    auto keep = pending_frees_.begin();
+    for (auto &pf : pending_frees_) {
+      if (pf.seq <= s_seq) {
+        reap_queue_.push_back(std::move(pf));
+      } else {
+        *keep++ = std::move(pf);
+      }
+    }
+    pending_frees_.erase(keep, pending_frees_.end());
+  }
+  rcv_.notify_one();
+  for (const u64 no : covered) store_.DeleteChunk(no);
+  return 0;
+}
+
+void Fs::LogStats() {
+  size_t inodes = 0, blocks = 0, dirty = 0, orphans = 0, pending = 0,
+         queued = 0, freeing = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    inodes = inodes_.size();
+    blocks = blocks_.size();
+    dirty = dirty_inodes_.size() + dirty_blocks_.size();
+    orphans = orphans_.size();
+    pending = pending_frees_.size();
+    queued = reap_queue_.size();
+    freeing = freeing_.size();
+  }
+  HLOG(kWarning,
+       "sfs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
+       "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
+       "(errors {}); W {} durable {}",
+       opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
+       pending, queued, freeing, reaped_.load(), reap_errors_.load(),
+       written_back_, durable_seq_.load());
+}
+
+void Fs::Loop() {
+  auto last_wb = std::chrono::steady_clock::now();
+  auto last_stats = last_wb;
+  while (!stop_.load()) {
+    {
+      std::unique_lock<std::mutex> lk(dmu_);
+      dcv_.wait_for(lk, std::chrono::milliseconds(opt_.flush_ms),
+                    [this] { return stop_.load() || sync_asked_.load(); });
+      if (stop_.load()) break;
+      const auto now = std::chrono::steady_clock::now();
+      const bool over = cached_bytes_.load() > opt_.cache_bytes;
+      if (over || sync_asked_.load() ||
+          now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
+        sync_asked_ = false;
+        last_wb = now;
+        (void)WriteBack();
+      } else {
+        (void)FlushJournal();
+      }
+    }
+    if (cached_bytes_.load() > opt_.cache_bytes) {
+      std::lock_guard<std::mutex> g(mu_);
+      EvictLocked();
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (opt_.stats_s > 0 &&
+        now - last_stats >= std::chrono::seconds(opt_.stats_s)) {
+      last_stats = now;
+      LogStats();
+    }
+  }
+}
+
+int Fs::Checkpoint() {
+  int rc = 0;
+  {
+    std::lock_guard<std::mutex> dg(dmu_);
+    rc = WriteBack();
+  }
+  std::lock_guard<std::mutex> g(mu_);
+  EvictLocked();
+  return rc;
+}
+
+void Fs::Unmount() {
+  if (!mounted_) return;
+  stop_ = true;
+  dcv_.notify_all();
+  if (thread_.joinable()) thread_.join();
+  FreeOrphans();  // the kernel holds no reference after unmount
+  std::lock_guard<std::mutex> dg(dmu_);
+  int rc = WriteBack();  // queues every free for the reaper
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    reaper_stop_ = true;  // drains the queue, then exits
+  }
+  rcv_.notify_all();
+  if (reaper_.joinable()) reaper_.join();
+  if (rc == 0) rc = WriteBack();  // the superblock without them
+  if (rc == 0) {
+    bool all_clean = false;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      all_clean = dirty_inodes_.empty() && dirty_blocks_.empty() &&
+                  jbuf_.empty();
+    }
+    // Clean only if nothing is left for recovery to replay (or trim).
+    if (all_clean) {
+      (void)CommitSuper([](Super *s) { s->clean = 1; });
+    }
+  }
+  mounted_ = false;
+}
+
+}  // namespace clio::cte::sfs

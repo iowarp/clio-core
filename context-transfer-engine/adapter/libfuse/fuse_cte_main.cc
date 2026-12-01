@@ -50,6 +50,9 @@
 
 #include "fuse_cte.h"  // cte_fuse_ops (the operation table) + FUSE headers
 #include "fuse_sfs.h"  // CLIO_FS_BACKEND=single_fs: its operation table
+#if defined(__linux__)
+#include "fuse_sfs2.h"  // CLIO_FS_BACKEND=sfs: low-level session
+#endif
 
 #include <cerrno>   // errno
 #include <climits>
@@ -283,6 +286,13 @@ int main(int argc, char *argv[]) {
   MaybeAllowPtrace();
   DefaultMountServerWait();
   AtimeFromMountOptions(argc, argv);
+#if defined(__linux__)
+  // single_fs v2 runs its own low-level session (no fuse_main).
+  if (clio::cte::fuse::sfs2::Requested()) {
+    return clio::cte::fuse::sfs2::Main(argc, argv, FuseMaxThreads(),
+                                       EnforcePermissions());
+  }
+#endif
   const struct fuse_operations *ops = nullptr;
   if (!SelectFuseOps(&ops)) return 1;
 #if defined(_WIN32) || defined(__APPLE__)
