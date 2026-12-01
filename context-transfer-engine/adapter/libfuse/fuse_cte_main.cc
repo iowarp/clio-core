@@ -49,9 +49,8 @@
 // ============================================================================
 
 #include "fuse_cte.h"  // cte_fuse_ops (the operation table) + FUSE headers
-#include "fuse_sfs.h"  // CLIO_FS_BACKEND=single_fs: its operation table
 #if defined(__linux__)
-#include "fuse_sfs2.h"  // CLIO_FS_BACKEND=sfs: low-level session
+#include "fuse_single_fs.h"  // CLIO_FS_BACKEND=single_fs: low-level session
 #endif
 
 #include <cerrno>   // errno
@@ -236,60 +235,42 @@ static void MaybeAllowPtrace() {
 }
 
 /**
- * Choose the operations table the backend named by CLIO_FS_BACKEND serves.
- * Unset or `filesystem` is cte_fuse_ops; `single_fs` (Linux only) is the
- * single_fs table. Any other value refuses the mount.
+ * Choose the operations table for the high-level session. Unset or
+ * `filesystem` is cte_fuse_ops; `single_fs` (Linux only) runs its own
+ * low-level session and never gets here. Any other value refuses the mount.
  * @param ops receives the table to register with FUSE
  * @return false when the backend is unknown or unavailable on this platform
  */
 static bool SelectFuseOps(const struct fuse_operations **ops) {
   *ops = &cte_fuse_ops;
-#if defined(__linux__)
-  using clio::cte::fuse::sfs::Backend;
-  switch (clio::cte::fuse::sfs::RequestedBackend()) {
-    case Backend::kFilesystem:
-      return true;
-    case Backend::kSingleFs:
-      *ops = &clio::cte::fuse::sfs::kSingleFsOps;
-      std::fprintf(stderr, "clio_cte_fuse: backend single_fs "
-                   "(CLIO_FS_BACKEND)\n");
-      return true;
-    case Backend::kInvalid:
-      break;
+  const char *e = std::getenv("CLIO_FS_BACKEND");
+  if (e == nullptr || *e == '\0' || std::strcmp(e, "filesystem") == 0) {
+    return true;
   }
+#if defined(__linux__)
   std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem' "
                "or 'single_fs'\n");
-  return false;
 #else
-  const char *e = std::getenv("CLIO_FS_BACKEND");
-  if (e != nullptr && *e != '\0' && std::strcmp(e, "filesystem") != 0) {
-    std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
-                 "available on Linux\n", e);
-    return false;
-  }
-  return true;
+  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
+               "available on Linux\n", e);
 #endif
+  return false;
 }
 
 /**
- * Whether the mount failed to start, under whichever backend serves it.
- * @return true when a backend's init callback gave up the mount
+ * Whether the mount failed to start.
+ * @return true when the init callback gave up the mount
  */
-static bool MountInitFailed() {
-#if defined(__linux__)
-  if (clio::cte::fuse::sfs::InitFailed()) return true;
-#endif
-  return cte_fuse_init_failed();
-}
+static bool MountInitFailed() { return cte_fuse_init_failed(); }
 
 int main(int argc, char *argv[]) {
   MaybeAllowPtrace();
   DefaultMountServerWait();
   AtimeFromMountOptions(argc, argv);
 #if defined(__linux__)
-  // single_fs v2 runs its own low-level session (no fuse_main).
-  if (clio::cte::fuse::sfs2::Requested()) {
-    return clio::cte::fuse::sfs2::Main(argc, argv, FuseMaxThreads(),
+  // single_fs runs its own low-level session (no fuse_main).
+  if (clio::cte::fuse::single_fs::Requested()) {
+    return clio::cte::fuse::single_fs::Main(argc, argv, FuseMaxThreads(),
                                        EnforcePermissions());
   }
 #endif

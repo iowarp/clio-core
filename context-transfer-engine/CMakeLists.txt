@@ -61,17 +61,24 @@ else()
     message(STATUS "CTE: stream chimod disabled (use -DCLIO_CTE_ENABLE_STREAM=ON)")
 endif()
 
-# single_fs chimod -- one-node filesystem namespace in shared memory
-option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs chimod" ON)
+# single_fs -- the one-node filesystem namespace the FUSE daemon runs
+# in-process (a library over the CTE core; CLIO_FS_BACKEND=single_fs)
+option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs library" ON)
 if(CLIO_CTE_ENABLE_SINGLE_FS)
-    message(STATUS "CTE: building single_fs chimod")
+    message(STATUS "CTE: building single_fs")
     add_subdirectory(single_fs)
-    # hash_fs: a namespace over one single_fs instance per node
-    add_subdirectory(hash_fs)
-    # single_fs v2: the FUSE-oriented namespace library
-    add_subdirectory(sfs)
 else()
-    message(STATUS "CTE: single_fs chimod disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
+    message(STATUS "CTE: single_fs disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
+endif()
+
+# hash_fs chimod -- the distributed namespace (a copy of filesystem being
+# moved to the single_fs model; filesystem/hash.md section 8)
+option(CLIO_CTE_ENABLE_HASH_FS "Build the hash_fs chimod" ON)
+if(CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE: building hash_fs chimod")
+    add_subdirectory(hash_fs)
+else()
+    message(STATUS "CTE: hash_fs chimod disabled (use -DCLIO_CTE_ENABLE_HASH_FS=ON)")
 endif()
 
 # Add the filesystem ChiMod (a filesystem interface over the CTE; the I/O

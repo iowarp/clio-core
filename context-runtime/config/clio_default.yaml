@@ -1056,43 +1056,16 @@ compose:
     stream_pool_id: "565.0"
 
   # === single_fs (single-node namespace, context-transfer-engine/single_fs) ===
-  # Not composed by default: a deployment that wants the single-node
-  # filesystem adds this entry. It keeps the node's namespace in shared
-  # memory (clients work on it directly) and its durable state on the node's
-  # core pool: journal chunks, checkpoints and the superblock under
-  # sfs/<pool>/journal and sfs/<pool>/ckpt, file data under sfs/<pool>/<id>.
-  # Recovery reads the last checkpoint, the journal after it, then the ring.
-  #   - mod_name: clio_cte_single_fs
-  #     pool_name: clio_cte_single_fs
-  #     pool_query: local
-  #     pool_id: "580.0"
-  #     # REQUIRED: the core pool that stores the journal, checkpoints and
-  #     # every file's data. Use a persistent core (a storage tier on disk).
-  #     core_pool_id: "512.0"
-  #     # Namespace sizing (table capacities are rounded up to a power of two).
-  #     max_inodes: 262144                 # inode table (default 262144)
-  #     max_dentries: 262144               # directory entry table (default 262144)
-  #     max_targets: 4096                  # symlink target table (default 4096)
-  #     max_append_files: 4096             # O_APPEND lock table (default 4096)
-  #     max_xattrs: 4096                   # xattr table (default 4096)
-  #     max_records: 65536                 # opaque record chunks, 496 B each
-  #                                        # (hash_fs inode records; default 65536)
-  #     # Op log ring in shared memory, drained into the journal, in bytes
-  #     # (default 16777216).
-  #     log_bytes: 16777216
-  #     # A checkpoint after this many records since the last one (default 16384).
-  #     checkpoint_records: 16384
-  #     # A checkpoint at least this often while records arrive (default 5000 ms).
-  #     checkpoint_ms: 5000
-  #     # The journal is made durable at least this often while it has records
-  #     # not yet durable (default 100 ms). fsync never waits for this period:
-  #     # it asks for durability itself.
-  #     journal_sync_ms: 100
-  #     # A member of a hash_fs federation: the instance (the top 16 bits of
-  #     # every inode id it mints) is this node's id, and it holds entries
-  #     # under directories other nodes hold. Off (default false): a lone
-  #     # single_fs, instance 0.
-  #     hash_member: false
-  #     # Mint ids for this instance instead (overrides hash_member's node
-  #     # id; e.g. several instances on one node). Default: unset.
-  #     # instance: 1
+  # No pool: single_fs is a library the FUSE daemon runs in-process, a
+  # memory-bounded cache of per-item CTE blobs on a core pool (redo journal,
+  # item write-back, superblock under <name>/meta and <name>/journal; file
+  # data under <name>/d/<inode>). The kernel's caches sit in front of it.
+  # Selected and configured through the FUSE daemon's environment:
+  #   CLIO_FS_BACKEND=single_fs        serve single_fs (Linux only)
+  #   CLIO_SINGLE_FS_CORE_POOL=512.0   the core (chain top) pool storing it;
+  #                                    use a persistent core
+  #   CLIO_SINGLE_FS_NAME=single_fs    tag prefix (one filesystem per name)
+  #   CLIO_SINGLE_FS_CACHE_MB=256      memory budget of cached inodes/blocks
+  #   CLIO_SINGLE_FS_TIMEOUT_S=3600    kernel entry/attr cache timeout
+  #   CLIO_SINGLE_FS_WRITEBACK_CACHE=1 the kernel writeback cache (0: off)
+  #   CLIO_SINGLE_FS_STATS_S=0         log a cache/free stats line this often

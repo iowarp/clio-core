@@ -142,12 +142,12 @@ class Cluster:
                fs_backend='filesystem'):
     self.hosts = list(hosts)
     # The namespace the mount serves: 'filesystem' (the filesystem module's
-    # pools, the default) or 'single_fs' (one shared-memory namespace per
-    # node over the core pool; no stream pool, no replication chain).
+    # pools, the default) or 'single_fs' (one node: the namespace lives in
+    # the FUSE daemon over the core chain; no stream pool, no replication).
     self.fs_backend = fs_backend
-    # sfs: the pool the daemon's namespace stores into (the chain top;
-    # set by write_config).
-    self.sfs_core_pool = '512.0'
+    # single_fs: the pool the daemon's namespace stores into (the chain
+    # top; set by write_config).
+    self.single_fs_core_pool = '512.0'
     # Policy cache over the volatile and persistent cores: 'write_back'
     # (default, as in clio_default.yaml) or 'write_thru'.
     self.cache = cache
@@ -235,9 +235,7 @@ class Cluster:
       e['CLIO_FUSE_ATTR_CACHE_S'] = str(self.attr_cache_s)
     if self.fs_backend == 'single_fs':
       e['CLIO_FS_BACKEND'] = 'single_fs'
-    if self.fs_backend == 'sfs':
-      e['CLIO_FS_BACKEND'] = 'sfs'
-      e['CLIO_SFS_CORE_POOL'] = self.sfs_core_pool
+      e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -442,8 +440,8 @@ class Cluster:
       flush_period_ms = 2000
       organizer = (f'    organizer: "{self.organizer}"\n'
                    f'    organizer_period_ms: {self.organizer_period_ms}\n')
-    # Both single_fs backends store straight into the core chain.
-    single_fs = self.fs_backend in ('single_fs', 'sfs')
+    # single_fs stores straight into the core chain.
+    single_fs = self.fs_backend == 'single_fs'
     if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
         not single_fs:
       # A local persistent replica (num_replicas) guards against losing a
@@ -551,15 +549,9 @@ class Cluster:
       top_id = '568.0'
     else:
       shm_cache = ''
-    if self.fs_backend == 'sfs':
+    if single_fs:
       pools = ''  # the namespace lives in the FUSE daemon
-      self.sfs_core_pool = top_id
-    elif single_fs:
-      pools = (f'  - mod_name: clio_cte_single_fs\n'
-               f'    pool_name: single_fs\n'
-               f'    pool_query: local\n'
-               f'    pool_id: "580.0"\n'
-               f'    core_pool_id: "{top_id}"\n')
+      self.single_fs_core_pool = top_id
     else:
       pools = (f'  - mod_name: clio_cte_stream\n'
                f'    pool_name: clio_cte_stream\n'

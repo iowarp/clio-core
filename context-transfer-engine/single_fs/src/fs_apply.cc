@@ -32,8 +32,8 @@
  */
 
 /**
- * @file sfs_fs_apply.cc
- * Redo records of single_fs v2: logging and applying them. The same apply
+ * @file fs_apply.cc
+ * Redo records of single_fs: logging and applying them. The same apply
  * runs for live operations and for replay at Mount. Each item carries the
  * seq of the last record applied to it, and a record changes only items
  * whose seq is below its own -- so replaying a record onto an item whose
@@ -45,9 +45,9 @@
 #include <cerrno>
 #include <cstdint>
 
-#include "sfs_fs_internal.h"
+#include "fs_internal.h"
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 namespace {
 
@@ -370,4 +370,4 @@ int Fs::MaybeSplitLocked(u64 dir, const std::string &name) {
   return LogApplyLocked(&r);
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

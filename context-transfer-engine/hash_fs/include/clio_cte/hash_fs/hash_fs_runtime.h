@@ -50,7 +50,6 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
-#include <clio_cte/single_fs/single_fs_client.h>
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/stream/stream_runtime.h>
 #include <clio_cte/hash_fs/fs_block_log.h>
@@ -337,23 +336,15 @@ class Runtime : public clio::run::Container {
  private:
   // CTE core client this filesystem sits over (set at Create from next_pool_id_).
   clio::cte::core::Client cte_;
-  /** The single_fs pool holding inode records (config sfs_pool_id); null
-   *  keeps them in the inodes' CTE tags. */
-  clio::run::PoolId sfs_pool_ = clio::run::PoolId::GetNull();
-  clio::cte::single_fs::Client sfs_;
-
-  /** A record mirror's pending sends: core xattr sets, or single_fs record
-   *  puts when the records live in single_fs. */
+  /** A record mirror's pending sends (core xattr sets). */
   struct MirrorFutures {
     std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> xattr_;
-    std::vector<clio::run::Future<clio::cte::single_fs::NsOpTask>> sfs_;
     /** @return true when nothing was sent */
-    bool empty() const { return xattr_.empty() && sfs_.empty(); }
+    bool empty() const { return xattr_.empty(); }
   };
 
   /**
-   * Store an inode record at a container: its single_fs instance's record
-   * table, or the inode's tag xattr when no single_fs pool is configured.
+   * Store an inode record at a container: the inode's tag xattr.
    * @param packed the inode
    * @param rec the record bytes
    * @param where the container (DirectId) or Local

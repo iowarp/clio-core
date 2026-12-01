@@ -32,16 +32,16 @@
  */
 
 /**
- * @file sfs_fs_cache.cc
- * The item cache of single_fs v2: load on miss, LRU, eviction under the
+ * @file fs_cache.cc
+ * The item cache of single_fs: load on miss, LRU, eviction under the
  * memory budget (rule E: only items whose every record is written back).
  */
 
 #include <cerrno>
 
-#include "sfs_fs_internal.h"
+#include "fs_internal.h"
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 Fs::InodeEnt *Fs::AddInodeLocked(InodeRec rec, u64 stored_seq, u32 slot) {
   auto e = std::make_unique<InodeEnt>();
@@ -255,4 +255,4 @@ size_t Fs::CachedItems() {
   return inodes_.size() + blocks_.size();
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

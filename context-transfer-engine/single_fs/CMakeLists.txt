@@ -1,20 +1,18 @@
 cmake_minimum_required(VERSION 3.10)
 project(clio_cte_single_fs)
 
-#------------------------------------------------------------------------------
-# single_fs chimod: a one-node filesystem namespace in shared memory
-#------------------------------------------------------------------------------
-
-add_clio_module_runtime(
-  SOURCES
-    src/single_fs_runtime.cc
-    src/autogen/single_fs_lib_exec.cc
+# single_fs (FUSE-oriented; see filesystem/single.md section 9): the
+# namespace library the FUSE daemon runs in-process, a memory-bounded cache
+# of per-item CTE blobs.
+add_library(clio_cte_single_fs SHARED
+  src/types.cc
+  src/store.cc
+  src/fs_cache.cc
+  src/fs_apply.cc
+  src/fs_ops.cc
+  src/fs_data.cc
+  src/fs_durable.cc
 )
-
-add_clio_module_client(
-  SOURCES
-    src/single_fs_client.cc
-)
-
-target_link_libraries(clio_cte_single_fs_runtime PUBLIC clio_cte_core_client)
-target_link_libraries(clio_cte_single_fs_client PUBLIC clio_cte_core_client)
+target_include_directories(clio_cte_single_fs PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_link_libraries(clio_cte_single_fs PUBLIC clio_cte_core_client)

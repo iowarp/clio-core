@@ -73,19 +73,9 @@ clio::run::TaskResume Runtime::RecStoreAt(clio::run::u64 packed,
                                           int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
-  if (sfs_pool_.IsNull()) {
-    auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where);
-    CLIO_CO_AWAIT(p);
-    rc = static_cast<int>(p->GetReturnCode());
-    CLIO_CO_RETURN;
-  }
-  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecPut);
-  t->id_ = packed;
-  t->data_ = clio::run::priv::string(CLIO_PRIV_ALLOC, rec);
-  auto f = sfs_.SendNsOp(t);
-  CLIO_CO_AWAIT(f);
-  // ENOSPC (28) is kPutDeviceNoSpaceRc: callers map it to ENOSPC as a put's.
-  rc = f->GetReturnCode() != 0 ? EIO : static_cast<int>(f->err_);
+  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where);
+  CLIO_CO_AWAIT(p);
+  rc = static_cast<int>(p->GetReturnCode());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -98,27 +88,12 @@ clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
   rc = 0;
   rec->clear();
   *found = false;
-  if (sfs_pool_.IsNull()) {
-    auto g = cte_.AsyncTagGetXattr(FsUnpack(packed), kInodeKey, where);
-    CLIO_CO_AWAIT(g);
-    rc = static_cast<int>(g->GetReturnCode());
-    if (rc == 0 && g->found_) {
-      *rec = g->value_.str();
-      *found = true;
-    }
-    CLIO_CO_RETURN;
-  }
-  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecGet);
-  t->id_ = packed;
-  auto f = sfs_.SendNsOp(t);
-  CLIO_CO_AWAIT(f);
-  if (f->GetReturnCode() != 0) {
-    rc = EIO;
-  } else if (f->err_ == 0) {
-    *rec = f->list_.str();
+  auto g = cte_.AsyncTagGetXattr(FsUnpack(packed), kInodeKey, where);
+  CLIO_CO_AWAIT(g);
+  rc = static_cast<int>(g->GetReturnCode());
+  if (rc == 0 && g->found_) {
+    *rec = g->value_.str();
     *found = true;
-  } else if (f->err_ != ENOENT) {
-    rc = static_cast<int>(f->err_);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -127,15 +102,8 @@ clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
 clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
                                         clio::run::PoolQuery where) {
   CLIO_TASK_BODY_BEGIN
-  if (sfs_pool_.IsNull()) {
-    auto d = cte_.AsyncTagDelXattr(FsUnpack(packed), kInodeKey, 0, where);
-    CLIO_CO_AWAIT(d);
-    CLIO_CO_RETURN;
-  }
-  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecDel);
-  t->id_ = packed;
-  auto f = sfs_.SendNsOp(t);
-  CLIO_CO_AWAIT(f);
+  auto d = cte_.AsyncTagDelXattr(FsUnpack(packed), kInodeKey, 0, where);
+  CLIO_CO_AWAIT(d);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -389,15 +357,8 @@ void Runtime::SendInodeMirror(clio::run::u64 packed, const std::string &rec,
   }
   const auto where = clio::run::PoolQuery::DirectId(
       static_cast<clio::run::ContainerId>(succ));
-  if (sfs_pool_.IsNull()) {
-    out->xattr_.push_back(
-        cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where));
-    return;
-  }
-  auto t = sfs_.NewNsOp(where, clio::cte::single_fs::kNsRecPut);
-  t->id_ = packed;
-  t->data_ = clio::run::priv::string(CLIO_PRIV_ALLOC, rec);
-  out->sfs_.push_back(sfs_.SendNsOp(t));
+  out->xattr_.push_back(
+      cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where));
 }
 
 clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
@@ -416,7 +377,6 @@ clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
   ev::Span(ev::kFsInoStore, ev_s0, ev_s1);
   if (rc == 0 && SerialMirror()) SendInodeMirror(packed, rec, &mirror);
   for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
-  for (auto &m : mirror.sfs_) CLIO_CO_AWAIT(m);
   // Only when a mirror was sent (send -> reply).
   if (!mirror.empty()) ev::Span(ev::kFsInoMirror, ev_s1, ev::Now());
   CLIO_CO_RETURN;
@@ -473,7 +433,6 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
   }
   // Still awaited before the caller acknowledges the change.
   for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
-  for (auto &m : mirror.sfs_) CLIO_CO_AWAIT(m);
   const clio::run::u64 t_done = SteadyMs();
   if (t_done - t_store >= kSlowCloseMs) {
     HLOG(kWarning, "filesystem: inode {} record took {} ms to store (rc {}) "

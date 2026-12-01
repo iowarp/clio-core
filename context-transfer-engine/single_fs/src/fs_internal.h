@@ -32,12 +32,12 @@
  */
 
 /**
- * @file sfs_fs_internal.h
- * Cache entries of single_fs v2's Fs (private to the library).
+ * @file fs_internal.h
+ * Cache entries of single_fs's Fs (private to the library).
  */
 
-#ifndef CLIO_CTE_SFS_SFS_FS_INTERNAL_H_
-#define CLIO_CTE_SFS_SFS_FS_INTERNAL_H_
+#ifndef CLIO_CTE_SINGLE_FS_FS_INTERNAL_H_
+#define CLIO_CTE_SINGLE_FS_FS_INTERNAL_H_
 
 #include <chrono>
 #include <list>
@@ -45,9 +45,9 @@
 #include <utility>
 #include <vector>
 
-#include <clio_cte/sfs/sfs_fs.h>
+#include <clio_cte/single_fs/fs.h>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 /** An inode in memory. */
 struct Fs::InodeEnt {
@@ -139,6 +139,6 @@ inline size_t BlockBytes(const DirBlockRec &r) {
   return n;
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs
 
-#endif  // CLIO_CTE_SFS_SFS_FS_INTERNAL_H_
+#endif  // CLIO_CTE_SINGLE_FS_FS_INTERNAL_H_

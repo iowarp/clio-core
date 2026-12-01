@@ -32,8 +32,8 @@
  */
 
 /**
- * @file sfs_fs.h
- * single_fs v2: the namespace the FUSE daemon runs in-process. Operations
+ * @file fs.h
+ * single_fs: the namespace the FUSE daemon runs in-process. Operations
  * take inode numbers (FUSE's low-level API): the kernel walks paths and
  * caches dentries, attributes and pages. This class holds a memory-bounded
  * cache of the filesystem's items, applies every change as a redo record
@@ -47,8 +47,8 @@
  * See filesystem/single.md section 9 for the protocol and its invariants.
  */
 
-#ifndef CLIO_CTE_SFS_SFS_FS_H_
-#define CLIO_CTE_SFS_SFS_FS_H_
+#ifndef CLIO_CTE_SINGLE_FS_FS_H_
+#define CLIO_CTE_SINGLE_FS_FS_H_
 
 #include <atomic>
 #include <condition_variable>
@@ -63,15 +63,15 @@
 #include <unordered_set>
 #include <vector>
 
-#include <clio_cte/sfs/sfs_store.h>
-#include <clio_cte/sfs/sfs_types.h>
+#include <clio_cte/single_fs/store.h>
+#include <clio_cte/single_fs/types.h>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 /** Mount options. */
 struct Options {
   clio::run::PoolId core;            ///< the CTE core pool
-  std::string name = "sfs";          ///< the filesystem's tag prefix
+  std::string name = "single_fs";          ///< the filesystem's tag prefix
   size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
   u32 flush_ms = 100;                ///< journal flush and sync period
   u32 writeback_ms = 1000;           ///< item write-back period
@@ -197,7 +197,7 @@ class Fs {
     BlockKey key;  ///< inode: {ino, 0}
   };
 
-  // ---- cache (sfs_fs_cache.cc); every *Locked runs under mu_ ----
+  // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
   BlockEnt *BlockLocked(u64 dir, u64 block, int *rc);
   BlockEnt *BlockForLocked(u64 dir, const std::string &name, int *rc);
@@ -221,7 +221,7 @@ class Fs {
   int MintInoLocked(u64 *ino);
   bool EvictableLocked(const InodeEnt &e) const;
 
-  // ---- records (sfs_fs_apply.cc) ----
+  // ---- records (fs_apply.cc) ----
   /** Assign a seq, apply, buffer for the journal. @return the seq */
   int LogApplyLocked(Rec *r);
   /** Apply a record to the cached items (live ops and replay alike). */
@@ -238,7 +238,7 @@ class Fs {
   /** Split the block holding `name` when it is too full (logs kRecSplit). */
   int MaybeSplitLocked(u64 dir, const std::string &name);
 
-  // ---- data (sfs_fs_data.cc) ----
+  // ---- data (fs_data.cc) ----
   /**
    * Write at an offset; the caller may already hold the file's size lock.
    * @return bytes written, or -errno
@@ -269,7 +269,7 @@ class Fs {
   /** The size lock of an open (so pinned) file. */
   std::mutex *SizeMutex(u64 ino, int *rc);
 
-  // ---- durability (sfs_fs_durable.cc) ----
+  // ---- durability (fs_durable.cc) ----
   void Loop();
   int FlushJournal();
   int WriteBack();
@@ -363,6 +363,6 @@ class Fs {
   bool replaying_ = false;
 };
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs
 
-#endif  // CLIO_CTE_SFS_SFS_FS_H_
+#endif  // CLIO_CTE_SINGLE_FS_FS_H_

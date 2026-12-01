@@ -197,22 +197,6 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_RETURN;
   }
   cte_ = clio::cte::core::Client(next_pool_id_);
-  if (!cfg.sfs_pool_id_.IsNull()) {
-    // Records are stored while this pool is created (the root's): a
-    // single_fs pool composed after this one would never answer.
-    auto *pm = CLIO_POOL_MANAGER;
-    if (!pm->HasPool(cfg.sfs_pool_id_)) {
-      HLOG(kError, "clio_cte_hash_fs {}: sfs_pool_id {} does not exist; "
-           "compose the single_fs pool before this one",
-           fields->new_pool_id_, cfg.sfs_pool_id_);
-      fields->SetReturnCode(1);
-      CLIO_CO_RETURN;
-    }
-    sfs_pool_ = cfg.sfs_pool_id_;
-    sfs_ = clio::cte::single_fs::Client(sfs_pool_);
-    HLOG(kInfo, "clio_cte_hash_fs {}: inode records in single_fs pool {}",
-         fields->new_pool_id_, sfs_pool_);
-  }
   cte_ready_.store(true, std::memory_order_release);
   // Bind a client to our own pool for self-submitted tasks. Use the
   // assigned pool id from the CreateTask (pool_id_ isn't reliable yet here).

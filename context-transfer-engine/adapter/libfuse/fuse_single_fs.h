@@ -32,17 +32,17 @@
  */
 
 /**
- * @file fuse_sfs2.h
- * CLIO_FS_BACKEND=sfs: single_fs v2 served through FUSE's low-level API
- * (fuse_sfs2.cc).
+ * @file fuse_single_fs.h
+ * CLIO_FS_BACKEND=single_fs: single_fs served through FUSE's low-level API
+ * (fuse_single_fs.cc).
  */
 
-#ifndef CLIO_CTE_FUSE_SFS2_H_
-#define CLIO_CTE_FUSE_SFS2_H_
+#ifndef CLIO_CTE_FUSE_SINGLE_FS_H_
+#define CLIO_CTE_FUSE_SINGLE_FS_H_
 
-namespace clio::cte::fuse::sfs2 {
+namespace clio::cte::fuse::single_fs {
 
-/** @return true when CLIO_FS_BACKEND=sfs */
+/** @return true when CLIO_FS_BACKEND=single_fs */
 bool Requested();
 
 /**
@@ -57,6 +57,6 @@ bool Requested();
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions);
 
-}  // namespace clio::cte::fuse::sfs2
+}  // namespace clio::cte::fuse::single_fs
 
-#endif  // CLIO_CTE_FUSE_SFS2_H_
+#endif  // CLIO_CTE_FUSE_SINGLE_FS_H_

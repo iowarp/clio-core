@@ -32,8 +32,8 @@
  */
 
 /**
- * @file sfs_fs_data.cc
- * File data of single_fs v2: 1 MiB page blobs in the file's data tag. The
+ * @file fs_data.cc
+ * File data of single_fs: 1 MiB page blobs in the file's data tag. The
  * size protocol is the tested one of single_fs v1 (single.md 4.3, 7.4):
  * an extending write reserves the size under the file's size lock before
  * any byte is put, after cleaning (durably) any stale bytes past the size;
@@ -45,9 +45,9 @@
 #include <algorithm>
 #include <cerrno>
 
-#include "sfs_fs_internal.h"
+#include "fs_internal.h"
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 std::mutex *Fs::SizeMutex(u64 ino, int *rc) {
   std::lock_guard<std::mutex> g(mu_);
@@ -311,4 +311,4 @@ int Fs::Fsync(u64 ino) {
   return WaitDurable(seq);  // every record that changed the inode
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

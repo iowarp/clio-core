@@ -55,7 +55,6 @@ if(UNIX)
       clio_cte_core_shm_cache_writethru_runtime
       clio_cte_stream_runtime
       clio_cte_hash_fs_runtime
-      clio_cte_single_fs_runtime
       clio_bdev_runtime
       clio_admin_runtime)
   add_test(NAME hfs_persistence

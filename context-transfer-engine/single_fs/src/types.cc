@@ -31,9 +31,9 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <clio_cte/sfs/sfs_types.h>
+#include <clio_cte/single_fs/types.h>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 namespace {
 
@@ -281,4 +281,4 @@ bool DecodeSuper(const std::string &blob, Super *s) {
   return r.Left() == 0;
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

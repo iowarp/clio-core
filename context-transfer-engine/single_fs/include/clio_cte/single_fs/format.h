@@ -32,27 +32,14 @@
  */
 
 /**
- * On-blob formats of the single_fs durable state (single_fs/DESIGN.md, 2.2):
- * journal chunks, checkpoints, the superblock, and the tag and blob names
- * they live under. This file is pure encoding: it does no I/O.
- *
- * Layout (all integers little-endian):
- *  - Journal chunk `j<chunk no, 16 hex>` in tag `sfs/<pool>/journal`:
- *      header (48 B): magic, version, chunk_no, first_seq, last_seq, nbytes,
- *      checksum (FNV-1a 64 of the payload); payload = op records, each the
- *      raw OpRec image of the segment's op log (8-byte aligned).
- *  - Checkpoint parts `c<seq, 16 hex>.<part>` in tag `sfs/<pool>/ckpt`: the
- *      encoded checkpoint is split into 1 MiB parts. Part 0 starts with the
- *      checkpoint header (44 B): magic, version, seq, id_next, instance,
- *      body_bytes, body_checksum; the body follows (see sfs_ns_repair_impl.h).
- *  - Superblock `super.0` / `super.1` in the same tag: 52 B, double-buffered.
- *      The valid one with the larger gen is current. It names the checkpoint
- *      (ckpt_seq, ckpt_parts) and the first journal chunk recovery must read.
- *  - File data: tag `sfs/<pool>/<inode id>`, 1 MiB page blobs named by
- *      decimal page index (see single_fs_client.h).
+ * @file format.h
+ * Byte-level codecs single_fs stores with: a little-endian Writer/Reader,
+ * the FNV-1a checksum, and journal chunk framing (header: magic, version,
+ * chunk_no, first_seq, last_seq, nbytes, checksum; payload: redo records).
+ * Item and superblock framing are in types.h/types.cc.
  */
-#ifndef CLIO_CTE_SINGLE_FS_SFS_FORMAT_H_
-#define CLIO_CTE_SINGLE_FS_SFS_FORMAT_H_
+#ifndef CLIO_CTE_SINGLE_FS_FORMAT_H_
+#define CLIO_CTE_SINGLE_FS_FORMAT_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -67,20 +54,9 @@ using u64 = std::uint64_t;
 
 /** Magic of a journal chunk ("FJCK"). */
 constexpr u32 kChunkMagic = 0x4B434A46u;
-/** Magic of a checkpoint ("SFCK"). */
-constexpr u32 kCkptMagic = 0x4B434653u;
-/** Magic of a superblock ("SFSB"). */
-constexpr u32 kSuperMagic = 0x42534653u;
-/** Version of every format above. */
-constexpr u32 kFormatVersion = 2;  // 2: inodes carry hw_
-/** Bytes of a journal chunk header. */
-constexpr size_t kChunkHeaderBytes = 48;
-/** Bytes of a checkpoint header (the first part starts with it). */
-constexpr size_t kCkptHeaderBytes = 44;
-/** Bytes of a superblock. */
-constexpr size_t kSuperBytes = 52;
-/** Size of one checkpoint part blob. */
-constexpr size_t kCkptPartBytes = size_t(1) << 20;
+/** Journal chunk format version. */
+constexpr u32 kFormatVersion = 3;
+
 
 /** Append-only little-endian encoder. */
 class Writer {
@@ -296,111 +272,6 @@ inline bool DecodeChunk(const std::string &blob, ChunkHeader *h,
   return Checksum(*payload, static_cast<size_t>(h->nbytes_)) == h->checksum_;
 }
 
-/** Header fields of one checkpoint. */
-struct CkptHeader {
-  u64 seq_ = 0;            ///< every record through this seq is in the body
-  u64 id_next_ = 0;        ///< next local id counter
-  u32 instance_ = 0;       ///< the id space it was minted in
-  u64 body_bytes_ = 0;     ///< body length
-  u64 body_checksum_ = 0;  ///< Checksum of the body
-};
-
-/**
- * Encode a checkpoint header.
- * @param h the header (body_bytes_ and body_checksum_ are set by the caller)
- * @param out receives the header bytes
- */
-inline void EncodeCkptHeader(const CkptHeader &h, std::string *out) {
-  out->clear();
-  Writer w(out);
-  w.U32(kCkptMagic);
-  w.U32(kFormatVersion);
-  w.U64(h.seq_);
-  w.U64(h.id_next_);
-  w.U32(h.instance_);
-  w.U64(h.body_bytes_);
-  w.U64(h.body_checksum_);
-}
-
-/**
- * Decode a checkpoint header and check the body it describes.
- * @param blob the checkpoint (header, then body)
- * @param h receives the header
- * @param body receives a pointer to the body
- * @return true when the magic, version, length and checksum all check out
- */
-inline bool DecodeCkpt(const std::string &blob, CkptHeader *h,
-                       const char **body) {
-  Reader r(blob.data(), blob.size());
-  u32 magic = 0;
-  u32 version = 0;
-  if (!r.U32(&magic) || !r.U32(&version) || magic != kCkptMagic ||
-      version != kFormatVersion) {
-    return false;
-  }
-  if (!r.U64(&h->seq_) || !r.U64(&h->id_next_) || !r.U32(&h->instance_) ||
-      !r.U64(&h->body_bytes_) || !r.U64(&h->body_checksum_)) {
-    return false;
-  }
-  // Trailing bytes are ignored (a checkpoint seq rewritten by a later
-  // runtime keeps the old blob's tail when it is shorter; see DecodeChunk).
-  if (h->body_bytes_ > r.Left()) return false;
-  if (!r.Bytes(static_cast<size_t>(h->body_bytes_), body)) return false;
-  return Checksum(*body, static_cast<size_t>(h->body_bytes_)) ==
-         h->body_checksum_;
-}
-
-/** The superblock: which checkpoint is current and where the journal starts. */
-struct SuperBlock {
-  u64 gen_ = 0;           ///< increases with every write; the larger is current
-  u64 ckpt_seq_ = 0;      ///< seq of the current checkpoint (0: none)
-  u32 ckpt_parts_ = 0;    ///< parts of the current checkpoint
-  u64 ckpt_bytes_ = 0;    ///< total bytes of the current checkpoint
-  u64 first_chunk_ = 0;   ///< first journal chunk recovery reads
-};
-
-/**
- * Encode a superblock (fixed size).
- * @param sb the superblock
- * @param out receives kSuperBytes bytes
- */
-inline void EncodeSuper(const SuperBlock &sb, std::string *out) {
-  out->clear();
-  Writer w(out);
-  w.U32(kSuperMagic);
-  w.U32(kFormatVersion);
-  w.U64(sb.gen_);
-  w.U64(sb.ckpt_seq_);
-  w.U32(sb.ckpt_parts_);
-  w.U64(sb.ckpt_bytes_);
-  w.U64(sb.first_chunk_);
-  w.U64(Checksum(out->data(), out->size()));
-}
-
-/**
- * Decode and verify a superblock.
- * @param blob the blob read back
- * @param sb receives the superblock
- * @return true when it is a whole, checksummed superblock
- */
-inline bool DecodeSuper(const std::string &blob, SuperBlock *sb) {
-  if (blob.size() != kSuperBytes) return false;
-  Reader r(blob.data(), blob.size());
-  u32 magic = 0;
-  u32 version = 0;
-  if (!r.U32(&magic) || !r.U32(&version) || magic != kSuperMagic ||
-      version != kFormatVersion) {
-    return false;
-  }
-  if (!r.U64(&sb->gen_) || !r.U64(&sb->ckpt_seq_) ||
-      !r.U32(&sb->ckpt_parts_) || !r.U64(&sb->ckpt_bytes_) ||
-      !r.U64(&sb->first_chunk_)) {
-    return false;
-  }
-  u64 sum = 0;
-  if (!r.U64(&sum)) return false;
-  return Checksum(blob.data(), kSuperBytes - 8) == sum;
-}
 
 /**
  * Name of a journal chunk blob.
@@ -414,56 +285,6 @@ inline std::string ChunkName(u64 no) {
   return buf;
 }
 
-/**
- * Name of one checkpoint part blob.
- * @param seq the checkpoint's seq
- * @param part the part's index
- * @return "c" + 16 hex digits of seq + "." + the part index
- */
-inline std::string CkptPartName(u64 seq, u32 part) {
-  char buf[48];
-  std::snprintf(buf, sizeof(buf), "c%016llx.%u",
-                static_cast<unsigned long long>(seq), part);
-  return buf;
-}
-
-/**
- * Name of one of the two superblock blobs.
- * @param slot 0 or 1
- * @return "super.<slot>"
- */
-inline std::string SuperName(u32 slot) {
-  return "super." + std::to_string(slot);
-}
-
-/**
- * Tag holding a pool's journal chunks.
- * @param pool the single_fs pool id as a u64
- * @return "sfs/<pool>/journal"
- */
-inline std::string JournalTagName(u64 pool) {
-  return "sfs/" + std::to_string(pool) + "/journal";
-}
-
-/**
- * Tag holding a pool's checkpoints and superblocks.
- * @param pool the single_fs pool id as a u64
- * @return "sfs/<pool>/ckpt"
- */
-inline std::string CkptTagName(u64 pool) {
-  return "sfs/" + std::to_string(pool) + "/ckpt";
-}
-
-/**
- * Tag holding one regular file's data pages.
- * @param pool the single_fs pool id as a u64
- * @param inode the file's inode id
- * @return "sfs/<pool>/<inode>"
- */
-inline std::string DataTagName(u64 pool, u64 inode) {
-  return "sfs/" + std::to_string(pool) + "/" + std::to_string(inode);
-}
-
 }  // namespace clio::cte::single_fs::format
 
-#endif  // CLIO_CTE_SINGLE_FS_SFS_FORMAT_H_
+#endif  // CLIO_CTE_SINGLE_FS_FORMAT_H_

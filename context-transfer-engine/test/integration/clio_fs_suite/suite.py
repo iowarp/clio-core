@@ -363,23 +363,18 @@ def finished_tests(path):
 # Tests that cannot pass on the single_fs backend, with the reason (one line).
 # Only consulted when --fs-backend single_fs is given; the default backend
 # runs every test as before.
-SINGLE_FS_UNSUP = {
-    'hardlinks': 'high-level libfuse gives each name its own kernel inode, so '
-                 'a write through one hard link reaches the other only after '
-                 'the attribute cache expires (needs the low-level FUSE API)',
-}
+SINGLE_FS_UNSUP = {}
 
 
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
   ap.add_argument('--fs-backend', default='filesystem',
-                  choices=['filesystem', 'single_fs', 'sfs'],
+                  choices=['filesystem', 'single_fs'],
                   help='namespace behind the mount: the filesystem module '
-                       '(default), single_fs (one node, shared-memory '
-                       'namespace; tests in SINGLE_FS_UNSUP are reported '
-                       'UNSUP) or sfs (single_fs v2: the namespace in the '
-                       'FUSE daemon, low-level API, kernel caching)')
+                       '(default) or single_fs (one node: the namespace in '
+                       'the FUSE daemon, low-level API, kernel caching; '
+                       'tests in SINGLE_FS_UNSUP are reported UNSUP)')
   ap.add_argument('--out', required=True)
   ap.add_argument('--hosts', default='')
   ap.add_argument('--nodes', type=int, default=0,

@@ -32,8 +32,8 @@
  */
 
 /**
- * @file sfs_fs_durable.cc
- * Durability of single_fs v2 (single.md 9.3-9.5):
+ * @file fs_durable.cc
+ * Durability of single_fs (single.md 9.3-9.5):
  *   - FlushJournal: the buffered records become one journal chunk, synced
  *     (records are applied in memory first, but no item reaches its blob
  *     before its records are durable);
@@ -54,9 +54,9 @@
 
 #include <clio_ctp/util/logging.h>
 
-#include "sfs_fs_internal.h"
+#include "fs_internal.h"
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 Fs::Fs(Options opt) : opt_(std::move(opt)), store_(opt_.core, opt_.name) {}
 
@@ -114,13 +114,13 @@ int Fs::Mount() {
   if (mounted_) return 0;
   int rc = store_.Open();
   if (rc != 0) {
-    HLOG(kError, "sfs {}: store open failed: {}", opt_.name, rc);
+    HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
     return rc;
   }
   std::vector<Super> supers;
   rc = store_.ReadSupers(&supers);
   if (rc != 0) {
-    HLOG(kError, "sfs {}: superblock read failed: {}", opt_.name, rc);
+    HLOG(kError, "single_fs {}: superblock read failed: {}", opt_.name, rc);
     return rc;
   }
   if (supers.empty()) {
@@ -140,13 +140,13 @@ int Fs::Mount() {
     s->crash_gen = crash_gen_;
   });
   if (rc != 0) {
-    HLOG(kError, "sfs {}: superblock commit failed at mount: {}", opt_.name,
+    HLOG(kError, "single_fs {}: superblock commit failed at mount: {}", opt_.name,
          rc);
     return rc;
   }
   rc = Recover();
   if (rc != 0) {
-    HLOG(kError, "sfs {}: recovery failed: {}", opt_.name, rc);
+    HLOG(kError, "single_fs {}: recovery failed: {}", opt_.name, rc);
     return rc;
   }
   stop_ = false;
@@ -205,7 +205,7 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
       continue;
     }
     if (rc != 0) {
-      HLOG(kError, "sfs {}: journal chunk {} unreadable: {}", opt_.name, no,
+      HLOG(kError, "single_fs {}: journal chunk {} unreadable: {}", opt_.name, no,
            rc);
       break;
     }
@@ -220,7 +220,7 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
       rc = ApplyLocked(r);
       if (GoneLocked(rc)) rc = 0;
       if (rc != 0) {
-        HLOG(kError, "sfs {}: replay of record {} (type {}, ino {}) failed: {}",
+        HLOG(kError, "single_fs {}: replay of record {} (type {}, ino {}) failed: {}",
              opt_.name, r.seq, r.type, r.ino, rc);
       }
     }
@@ -301,7 +301,7 @@ void Fs::ReapOne(const PendingFree &pf) {
     const int drc = store_.DeleteData(pf.ino);
     if (drc != 0) {
       reap_errors_++;
-      HLOG(kWarning, "sfs {}: deleting the data of inode {} failed: {}",
+      HLOG(kWarning, "single_fs {}: deleting the data of inode {} failed: {}",
            opt_.name, pf.ino, drc);
     }
     if (pf.data_only) return;  // the items wait for write-back to pass W
@@ -476,7 +476,7 @@ void Fs::LogStats() {
     freeing = freeing_.size();
   }
   HLOG(kWarning,
-       "sfs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
+       "single_fs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
        "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
        "(errors {}); W {} durable {}",
        opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
@@ -558,4 +558,4 @@ void Fs::Unmount() {
   mounted_ = false;
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

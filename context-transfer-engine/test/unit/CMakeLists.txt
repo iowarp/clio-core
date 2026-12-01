@@ -2014,10 +2014,8 @@ endif()
 # ------------------------------------------------------------------------------
 add_subdirectory(adapters)
 
-# single_fs namespace unit tests
+# single_fs: the FUSE daemon's in-process namespace
 add_subdirectory(single_fs)
-# single_fs v2: the FUSE daemon's in-process namespace
-add_subdirectory(sfs)
 add_subdirectory(hash_fs)
 # ------------------------------------------------------------------------------
 # Transaction log (WAL) unit tests — simple_test.h framework (NOT Catch2)

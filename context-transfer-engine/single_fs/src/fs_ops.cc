@@ -32,8 +32,8 @@
  */
 
 /**
- * @file sfs_fs_ops.cc
- * Namespace operations of single_fs v2, by inode number (FUSE low-level).
+ * @file fs_ops.cc
+ * Namespace operations of single_fs, by inode number (FUSE low-level).
  * Each validates against the cached items under mu_, then logs and applies
  * one record (single.md 3, I1): no state is visible that a record does not
  * explain.
@@ -45,9 +45,9 @@
 
 #include <fcntl.h>
 
-#include "sfs_fs_internal.h"
+#include "fs_internal.h"
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 namespace {
 
@@ -490,4 +490,4 @@ void Fs::Release(u64 ino) {
   }
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

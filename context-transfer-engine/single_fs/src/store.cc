@@ -31,14 +31,14 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <clio_cte/sfs/sfs_store.h>
+#include <clio_cte/single_fs/store.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 namespace {
 
@@ -369,4 +369,4 @@ int Store::ListDataInodes(std::vector<u64> *out) {
   return 0;
 }
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs

@@ -119,13 +119,6 @@ struct FilesystemConfig {
    */
   clio::run::PoolId stream_pool_id_;
   /**
-   * single_fs pool (YAML `sfs_pool_id`) whose instance on each node stores
-   * the inode records this node is home for (single_fs records: journaled,
-   * checkpointed, crash-tested), and the mirrors its predecessor sends.
-   * Unset: records are keys of the inodes' CTE tags, as in filesystem.
-   */
-  clio::run::PoolId sfs_pool_id_;
-  /**
    * Entries a directory block holds before it splits in two (YAML
    * `dir_split_entries`). Small directories stay one block on one node; a
    * large one spreads over the cluster in blocks of about this many entries.
@@ -164,7 +157,6 @@ struct FilesystemConfig {
   FilesystemConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
         stream_pool_id_(clio::run::PoolId::GetNull()),
-        sfs_pool_id_(clio::run::PoolId::GetNull()),
         dir_split_entries_(1024),
         dir_log_compact_bytes_(256ull << 10),
         case_insensitive_(false),
@@ -174,7 +166,6 @@ struct FilesystemConfig {
       : next_pool_id_(other.next_pool_id_),
         metadata_log_path_(other.metadata_log_path_),
         stream_pool_id_(other.stream_pool_id_),
-        sfs_pool_id_(other.sfs_pool_id_),
         dir_split_entries_(other.dir_split_entries_),
         dir_log_compact_bytes_(other.dir_log_compact_bytes_),
         case_insensitive_(other.case_insensitive_),
@@ -187,7 +178,7 @@ struct FilesystemConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, metadata_log_path_, stream_pool_id_, dir_split_entries_,
        case_insensitive_, dir_log_compact_bytes_, data_score_,
-       data_score_head_pages_, sfs_pool_id_);
+       data_score_head_pages_);
   }
 
   /**
@@ -218,10 +209,6 @@ struct FilesystemConfig {
       }
       if (node["metadata_log_path"]) {
         metadata_log_path_ = node["metadata_log_path"].as<std::string>();
-      }
-      if (node["sfs_pool_id"]) {
-        sfs_pool_id_ = clio::run::PoolId::FromString(
-            node["sfs_pool_id"].as<std::string>());
       }
       if (node["stream_pool_id"]) {
         stream_pool_id_ = clio::run::PoolId::FromString(

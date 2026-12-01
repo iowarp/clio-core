@@ -32,16 +32,16 @@
  */
 
 /**
- * @file sfs_store.h
- * single_fs v2's view of the CTE: every durable byte of a filesystem goes
+ * @file store.h
+ * single_fs's view of the CTE: every durable byte of a filesystem goes
  * through this class. Items (inodes, directory blocks) are written to two
  * slots alternately, so a torn write leaves the previous version; the
  * journal is numbered chunks; file data is one tag per file of 1 MiB pages.
  * Every call is synchronous (the FUSE daemon's threads block on it).
  */
 
-#ifndef CLIO_CTE_SFS_SFS_STORE_H_
-#define CLIO_CTE_SFS_SFS_STORE_H_
+#ifndef CLIO_CTE_SINGLE_FS_STORE_H_
+#define CLIO_CTE_SINGLE_FS_STORE_H_
 
 #include <mutex>
 #include <string>
@@ -49,9 +49,9 @@
 #include <vector>
 
 #include <clio_cte/core/core_client.h>
-#include <clio_cte/sfs/sfs_types.h>
+#include <clio_cte/single_fs/types.h>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 /** A journal chunk as read back. */
 struct Chunk {
@@ -296,6 +296,6 @@ class Store {
   static constexpr size_t kMaxCachedTags = 65536;
 };
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs
 
-#endif  // CLIO_CTE_SFS_SFS_STORE_H_
+#endif  // CLIO_CTE_SINGLE_FS_STORE_H_

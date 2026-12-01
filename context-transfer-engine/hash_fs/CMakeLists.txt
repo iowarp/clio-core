@@ -20,20 +20,18 @@ add_clio_module_runtime(
 add_clio_module_client(
   SOURCES
     src/hash_fs_client.cc
-    src/sfs_federation.cc
 )
 
 # The filesystem chimod is an interface over the CTE core — link its client
 # (and pull in the core headers for TagId/Context/the core client API).
-target_link_libraries(clio_cte_hash_fs_runtime PUBLIC clio_cte_core_client
-    clio_cte_single_fs_client)
+target_link_libraries(clio_cte_hash_fs_runtime PUBLIC clio_cte_core_client)
 # File sizes and deferred appends are the stream module's (in-process size
 # reads call into the co-located stream container).
 target_link_libraries(clio_cte_hash_fs_runtime PUBLIC
     clio_cte_stream_runtime clio_cte_stream_client)
 # fsync syncs the size log at the file's stream home (SyncFileSize).
 target_link_libraries(clio_cte_hash_fs_client PUBLIC clio_cte_core_client
-    clio_cte_stream_client clio_cte_single_fs_client)
+    clio_cte_stream_client)
 target_include_directories(clio_cte_hash_fs_runtime PRIVATE
     ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include)
 target_include_directories(clio_cte_hash_fs_client PRIVATE

@@ -94,7 +94,7 @@ compose:
   <a href="/modules/compressor.html"><span class="feature-index">Data path</span><h3>Compressor</h3><p>Compresses blobs on the way down, with the codec chosen per workload.</p></a>
   <a href="/modules/checkpoint.html"><span class="feature-index">Data path</span><h3>Checkpoint</h3><p>Lazy copies of a tag for CPU and GPU vectors: faults a blob in on first access and saves old bytes before the source changes (copy-on-write).</p></a>
   <a href="/modules/filesystem.html"><span class="feature-index">Files</span><h3>Filesystem</h3><p>Pool 560.0: POSIX paths, inodes and directories over CTE tags and page blobs, for the FUSE and POSIX adapters.</p></a>
-  <a href="/modules/single-fs.html"><span class="feature-index">Files</span><h3>single_fs</h3><p>Pool 580.0: a crash-consistent one-node namespace in shared memory, and the building block of hash_fs. Opt-in.</p></a>
+  <a href="/modules/single-fs.html"><span class="feature-index">Files</span><h3>single_fs</h3><p>A crash-consistent one-node filesystem in the FUSE daemon, with the kernel as its cache. CLIO_FS_BACKEND=single_fs.</p></a>
   <a href="/modules/stream.html"><span class="feature-index">Files</span><h3>Stream</h3><p>Byte streams over tags: page layout, authoritative size and deferred appends merged at each stream's home.</p></a>
   <a href="/modules/indexer.html"><span class="feature-index">Context</span><h3>Indexer</h3><p>Keyword (BM25) and name search over what is written. Opt-in: not in the default compose.</p></a>
   <a href="/modules/cae-core.html"><span class="feature-index">Context</span><h3>CAE core</h3><p>Imports files, HDF5 and cloud objects into the store.</p></a>

@@ -191,7 +191,7 @@ NAV = {
         ]),
         ("Files and streams", [
             ("modules/filesystem.html", "Filesystem"),
-            ("modules/single-fs.html", "single_fs and hash_fs"),
+            ("modules/single-fs.html", "single_fs"),
             ("modules/stream.html", "Stream"),
         ]),
         ("Context", [

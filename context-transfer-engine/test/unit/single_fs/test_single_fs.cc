@@ -32,8 +32,8 @@
  */
 
 /**
- * @file test_sfs_fs.cc
- * single_fs v2 (the FUSE daemon's in-process namespace, sfs::Fs) against a
+ * @file test_single_fs.cc
+ * single_fs (the FUSE daemon's in-process namespace, sfs::Fs) against a
  * live runtime with a persistent CTE core pool. Each phase runs in a child
  * process of this binary, the way the FUSE daemon is a process of its own:
  *   - ns: every namespace operation, remounted between steps;
@@ -58,24 +58,24 @@
 #include <thread>
 #include <vector>
 
-#include "clio_cte/sfs/sfs_fs.h"
+#include "clio_cte/single_fs/fs.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
 #include "simple_test.h"
 
 namespace fs = std::filesystem;
-namespace sfs = clio::cte::sfs;
+namespace sfs = clio::cte::single_fs;
 using sfs::u32;
 using sfs::u64;
 
 namespace {
 
-constexpr const char *kPhaseEnv = "CLIO_SFSV2_PHASE";
+constexpr const char *kPhaseEnv = "CLIO_SINGLE_FS_TEST_PHASE";
 constexpr const char *kStorageEnv = "SFS_TEST_STORAGE_DIR";
 constexpr const char *kCorePoolId = "512.0";
 /** The kill phase's record of what it fsynced (written after each fsync). */
-constexpr const char *kLedgerEnv = "CLIO_SFSV2_LEDGER";
+constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 
 /** Deterministic bytes of file `seed`. */
 std::string Pattern(size_t n, int seed) {
@@ -90,7 +90,7 @@ fs::path WorkDir() {
   const std::string base = ctp::SystemInfo::Getenv(kStorageEnv);
   const fs::path parent =
       base.empty() ? fs::temp_directory_path() : fs::path(base);
-  return parent / ("sfsv2_test_" + std::to_string(getpid()));
+  return parent / ("single_fs_test_" + std::to_string(getpid()));
 }
 
 unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
@@ -98,11 +98,11 @@ unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
 /** Runtime config: one persistent core pool, nothing else. */
 std::string WriteConfig(const fs::path &work) {
   auto p = [&work](const char *name) { return (work / name).generic_string(); };
-  const std::string yaml = p("sfsv2.yaml");
+  const std::string yaml = p("single_fs.yaml");
   std::ofstream f(yaml);
   f << "compose:\n"
        "  - mod_name: clio_cte_core\n"
-       "    pool_name: sfsv2_core\n"
+       "    pool_name: single_fs_core\n"
        "    pool_query: local\n"
        "    pool_id: \"" << kCorePoolId << "\"\n"
        "    durability: persistent\n"
@@ -149,7 +149,7 @@ int RunPhase(const std::string &phase, const fs::path &work,
   int rc = 0;
   if (kill_after_ms > 0) {
     ctp::SpawnedProcess proc =
-        ctp::SystemInfo::SpawnProcess(SFSV2_TEST_EXE, {"[sfsv2_child]"}, log);
+        ctp::SystemInfo::SpawnProcess(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log);
     if (!proc.valid) return -1;
     if (ctp::SystemInfo::WaitForChild(proc, kill_after_ms, &rc)) {
       rc = rc == 0 ? -4 : rc;  // it was meant to still be running
@@ -158,7 +158,7 @@ int RunPhase(const std::string &phase, const fs::path &work,
       rc = 0;
     }
   } else {
-    rc = RunToCompletion(SFSV2_TEST_EXE, {"[sfsv2_child]"}, log, 600);
+    rc = RunToCompletion(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log, 600);
   }
   ctp::SystemInfo::Unsetenv(kPhaseEnv);
   if (rc != 0) DumpLog(log);
@@ -209,7 +209,7 @@ void RunPhases(const std::vector<std::string> &phases) {
 sfs::Options Opts(size_t cache = 64u << 20) {
   sfs::Options o;
   o.core = clio::run::PoolId::FromString(kCorePoolId);
-  o.name = "sfsv2";
+  o.name = "single_fs_test";
   o.cache_bytes = cache;
   o.flush_ms = 20;
   o.writeback_ms = 200;
@@ -559,8 +559,8 @@ void PhaseKillVerify() {
 
 }  // namespace
 
-TEST_CASE("sfsv2 child phase body (runs in a child process)",
-          "[sfsv2_child]") {
+TEST_CASE("single_fs child phase body (runs in a child process)",
+          "[single_fs_child]") {
   const std::string phase = ctp::SystemInfo::Getenv(kPhaseEnv);
   if (phase.empty()) return;
   REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
@@ -581,15 +581,15 @@ TEST_CASE("sfsv2 child phase body (runs in a child process)",
   _exit(0);  // skip client teardown: a phase is done when it returns
 }
 
-TEST_CASE("sfsv2: namespace operations across remounts", "[sfsv2]") {
+TEST_CASE("single_fs: namespace operations across remounts", "[single_fs]") {
   RunPhases({"ns"});
 }
 
-TEST_CASE("sfsv2: a directory across block splits", "[sfsv2]") {
+TEST_CASE("single_fs: a directory across block splits", "[single_fs]") {
   RunPhases({"dir"});
 }
 
-TEST_CASE("sfsv2: a tiny cache budget evicts and reloads", "[sfsv2]") {
+TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
   RunPhases({"evict"});
 }
 
@@ -616,13 +616,13 @@ void RunDaemonKills(int rounds, bool kill_runtime) {
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
-TEST_CASE("sfsv2: the daemon killed mid-workload keeps what it fsynced",
-          "[sfsv2][crash]") {
+TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
+          "[single_fs][crash]") {
   RunDaemonKills(4, false);
 }
 
-TEST_CASE("sfsv2: daemon and runtime killed keep what was fsynced",
-          "[sfsv2][crash]") {
+TEST_CASE("single_fs: daemon and runtime killed keep what was fsynced",
+          "[single_fs][crash]") {
   RunDaemonKills(3, true);
 }
 

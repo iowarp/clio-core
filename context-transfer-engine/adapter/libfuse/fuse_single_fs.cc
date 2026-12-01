@@ -32,9 +32,9 @@
  */
 
 /**
- * @file fuse_sfs2.cc
- * CLIO_FS_BACKEND=sfs: single_fs v2 behind FUSE's low-level API. The
- * namespace lives in this process (clio::cte::sfs::Fs, a memory-bounded
+ * @file fuse_single_fs.cc
+ * CLIO_FS_BACKEND=single_fs: single_fs behind FUSE's low-level API. The
+ * namespace lives in this process (clio::cte::single_fs::Fs, a memory-bounded
  * cache of CTE blobs); the kernel is the cache layer in front of it:
  *   - entries, negative entries and attributes are cached for a long
  *     timeout: every change on a single node goes through this mount, so
@@ -46,12 +46,12 @@
  *   - lookup counts are the kernel's references: an unlinked file is freed
  *     at its last forget or release.
  * Environment:
- *   CLIO_SFS_CORE_POOL   the CTE core (chain top) pool id, "major.minor"
- *   CLIO_SFS_NAME        the filesystem's tag prefix (default "sfs")
- *   CLIO_SFS_CACHE_MB    the namespace cache budget (default 256)
- *   CLIO_SFS_TIMEOUT_S   kernel entry/attr cache timeout (default 3600)
- *   CLIO_SFS_WRITEBACK_CACHE=0  turn off the kernel writeback cache
- *   CLIO_SFS_STATS_S     log a cache/free-pipeline stats line this often
+ *   CLIO_SINGLE_FS_CORE_POOL   the CTE core (chain top) pool id, "major.minor"
+ *   CLIO_SINGLE_FS_NAME        the filesystem's tag prefix (default "sfs")
+ *   CLIO_SINGLE_FS_CACHE_MB    the namespace cache budget (default 256)
+ *   CLIO_SINGLE_FS_TIMEOUT_S   kernel entry/attr cache timeout (default 3600)
+ *   CLIO_SINGLE_FS_WRITEBACK_CACHE=0  turn off the kernel writeback cache
+ *   CLIO_SINGLE_FS_STATS_S     log a cache/free-pipeline stats line this often
  */
 
 // Linux only: macFUSE's low-level API differs (see CMakeLists.txt).
@@ -71,16 +71,16 @@
 #include <string>
 #include <vector>
 
-#include <clio_cte/sfs/sfs_fs.h>
+#include <clio_cte/single_fs/fs.h>
 #include <clio_runtime/clio_runtime.h>
 
-#include "fuse_sfs2.h"
+#include "fuse_single_fs.h"
 
-namespace clio::cte::fuse::sfs2 {
+namespace clio::cte::fuse::single_fs {
 
 namespace {
 
-namespace sfs = clio::cte::sfs;
+namespace sfs = clio::cte::single_fs;
 using sfs::u32;
 using sfs::u64;
 
@@ -622,27 +622,27 @@ bool MountFs() {
     return false;
   }
   sfs::Options opt;
-  const char *pool = std::getenv("CLIO_SFS_CORE_POOL");
+  const char *pool = std::getenv("CLIO_SINGLE_FS_CORE_POOL");
   unsigned major = 512;
   unsigned minor = 0;
   if (pool != nullptr && *pool != '\0' &&
       std::sscanf(pool, "%u.%u", &major, &minor) != 2) {
-    std::fprintf(stderr, "clio_cte_fuse: CLIO_SFS_CORE_POOL=%s is not "
+    std::fprintf(stderr, "clio_cte_fuse: CLIO_SINGLE_FS_CORE_POOL=%s is not "
                  "major.minor\n", pool);
     return false;
   }
   opt.core = clio::run::PoolId(major, minor);
-  if (const char *n = std::getenv("CLIO_SFS_NAME")) {
+  if (const char *n = std::getenv("CLIO_SINGLE_FS_NAME")) {
     if (*n != '\0') opt.name = n;
   }
-  opt.cache_bytes = EnvUl("CLIO_SFS_CACHE_MB", 256) << 20;
-  opt.stats_s = static_cast<u32>(EnvUl("CLIO_SFS_STATS_S", 0));
-  g_timeout = static_cast<double>(EnvUl("CLIO_SFS_TIMEOUT_S", 3600));
-  g_writeback = EnvUl("CLIO_SFS_WRITEBACK_CACHE", 1) != 0;
+  opt.cache_bytes = EnvUl("CLIO_SINGLE_FS_CACHE_MB", 256) << 20;
+  opt.stats_s = static_cast<u32>(EnvUl("CLIO_SINGLE_FS_STATS_S", 0));
+  g_timeout = static_cast<double>(EnvUl("CLIO_SINGLE_FS_TIMEOUT_S", 3600));
+  g_writeback = EnvUl("CLIO_SINGLE_FS_WRITEBACK_CACHE", 1) != 0;
   g_fs = std::make_unique<sfs::Fs>(opt);
   const int rc = g_fs->Mount();
   if (rc != 0) {
-    std::fprintf(stderr, "clio_cte_fuse: sfs mount of '%s' on pool %u.%u "
+    std::fprintf(stderr, "clio_cte_fuse: single_fs mount of '%s' on pool %u.%u "
                  "failed: %s\n", opt.name.c_str(), major, minor,
                  std::strerror(rc));
     return false;
@@ -654,7 +654,7 @@ bool MountFs() {
 
 bool Requested() {
   const char *e = std::getenv("CLIO_FS_BACKEND");
-  return e != nullptr && std::strcmp(e, "sfs") == 0;
+  return e != nullptr && std::strcmp(e, "single_fs") == 0;
 }
 
 int Main(int argc, char *argv[], unsigned max_threads,
@@ -678,7 +678,7 @@ int Main(int argc, char *argv[], unsigned max_threads,
     fuse_opt_free_args(&args);
     return 1;
   }
-  std::fprintf(stderr, "clio_cte_fuse: backend sfs (CLIO_FS_BACKEND)\n");
+  std::fprintf(stderr, "clio_cte_fuse: backend single_fs (CLIO_FS_BACKEND)\n");
   int rc = 1;
   struct fuse_session *se =
       fuse_session_new(&args, &kOps, sizeof(kOps), nullptr);
@@ -706,6 +706,6 @@ int Main(int argc, char *argv[], unsigned max_threads,
   return rc != 0 ? 1 : 0;
 }
 
-}  // namespace clio::cte::fuse::sfs2
+}  // namespace clio::cte::fuse::single_fs
 
 #endif  // defined(__linux__)

@@ -32,15 +32,15 @@
  */
 
 /**
- * @file sfs_types.h
- * single_fs v2 (FUSE-oriented; see filesystem/single.md section 9): the
+ * @file types.h
+ * single_fs (FUSE-oriented; see filesystem/single.md section 9): the
  * namespace's items, the redo records that change them, and their
  * encodings. The namespace lives in the FUSE daemon as a memory-bounded
  * cache of per-item CTE blobs; the journal orders every change.
  */
 
-#ifndef CLIO_CTE_SFS_SFS_TYPES_H_
-#define CLIO_CTE_SFS_SFS_TYPES_H_
+#ifndef CLIO_CTE_SINGLE_FS_TYPES_H_
+#define CLIO_CTE_SINGLE_FS_TYPES_H_
 
 #include <cstdint>
 #include <map>
@@ -48,9 +48,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include <clio_cte/single_fs/sfs_format.h>
+#include <clio_cte/single_fs/format.h>
 
-namespace clio::cte::sfs {
+namespace clio::cte::single_fs {
 
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
@@ -256,6 +256,6 @@ void EncodeSuper(const Super &s, std::string *out);
  */
 bool DecodeSuper(const std::string &blob, Super *s);
 
-}  // namespace clio::cte::sfs
+}  // namespace clio::cte::single_fs
 
-#endif  // CLIO_CTE_SFS_SFS_TYPES_H_
+#endif  // CLIO_CTE_SINGLE_FS_TYPES_H_
