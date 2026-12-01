@@ -172,6 +172,10 @@ std::int64_t Client::Write(clio::run::u64 id, clio::run::u64 off,
   if (!v->StatId(id, &a)) return -ENOENT;
   if (a.type != ns::kSfsTypeFile) return -EISDIR;
   if (n == 0) return 0;
+  if (off > a.size) {
+    const int grc = PrepareGrow(id, a.size, off);
+    if (grc != 0) return -grc;
+  }
   int rc = 0;
   const clio::cte::core::TagId tag = DataTag(id, &rc);
   if (rc != 0) return -rc;
@@ -220,14 +224,55 @@ int Client::ZeroTail(const clio::cte::core::TagId &tag, clio::run::u64 size) {
   return rc == 0 ? 0 : EIO;
 }
 
+int Client::ZeroPageHead(const clio::cte::core::TagId &tag,
+                         clio::run::u64 page, clio::run::u64 len) {
+  if (len == 0) return 0;
+  const std::vector<char> zeros(len, '\0');
+  const clio::run::u32 rc =
+      core_.PutBlob(tag, PageName(page), 0, zeros.size(), zeros.data(), -1.0f,
+                    nullptr, 0, clio::run::PoolQuery::Local());
+  return rc == 0 ? 0 : EIO;
+}
+
+int Client::PrepareGrow(clio::run::u64 id, clio::run::u64 old_size,
+                        clio::run::u64 to) {
+  if (to <= old_size) return 0;
+  int rc = 0;
+  const clio::cte::core::TagId tag = DataTag(id, &rc);
+  if (rc != 0) return rc;
+  // Bytes past old_size in its last page (a shrink's cleanup may not have
+  // run): zero them.
+  if (const int z = ZeroTail(tag, old_size)) return z;
+  // Pages that lie wholly in the gap: drop them (a hole reads as zeros).
+  const clio::run::u64 first = (old_size + kSfsPageSize - 1) / kSfsPageSize;
+  const clio::run::u64 holder = to / kSfsPageSize;  // the page holding `to`
+  DeletePages(tag, first, holder);
+  // The page holding `to` keeps its bytes past `to`; the gap bytes before
+  // `to` in it must read as zeros when it starts inside the gap.
+  const clio::run::u64 holder_start = holder * kSfsPageSize;
+  if (holder_start >= old_size && holder_start < to) {
+    return ZeroPageHead(tag, holder, to - holder_start);
+  }
+  return 0;
+}
+
 int Client::Truncate(clio::run::u64 id, clio::run::u64 size) {
   auto v = Attach();
   if (v == nullptr) return EIO;
+  ns::Attr before;
+  if (!v->StatId(id, &before)) return ENOENT;
+  if (before.type == ns::kSfsTypeFile && size > before.size) {
+    const int grc = PrepareGrow(id, before.size, size);
+    if (grc != 0) return grc;
+  }
   clio::run::u64 old_size = 0;
   clio::run::u64 seq = 0;
   const int rc = v->TruncateId(id, size, WallNs(), &old_size, &seq);
   if (rc != 0) return rc;
-  if (size >= old_size) return 0;  // growing: holes read as zeros
+  if (size >= old_size) return 0;  // growing: PrepareGrow zeroed the gap
+  // The shrink is logged. Bytes past the new size are garbage from here on:
+  // a crash before the cleanup below is harmless, PrepareGrow hides them.
+  ns::detail::NsCrashHit(ns::detail::kNsCpTruncPages);
   int trc = 0;
   const clio::cte::core::TagId tag = DataTag(id, &trc);
   if (trc != 0) return trc;
@@ -257,7 +302,8 @@ int Client::Fsync(clio::run::u64 id) {
   // The data pages were put synchronously; make them durable at the core.
   auto st = core_.AsyncSyncTag(tag, clio::run::PoolQuery::Local());
   st.Wait();
-  if (st->GetReturnCode() != 0) return EIO;
+  // A full store fails the flush with a no-space code: report ENOSPC (#1129).
+  if (st->GetReturnCode() != 0) return CoreErrno(st->GetReturnCode());
   clio::run::u64 seq = 0;
   if (!v->InodeSeq(id, &seq)) return ENOENT;
   return SyncSeq(seq);

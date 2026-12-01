@@ -789,4 +789,160 @@ TEST_CASE("writer killed before its record is written: the change is gone",
   REQUIRE(MakeFile(s.v, "/after") == 0);
 }
 
+namespace {
+
+/**
+ * This process's pid, as the holder of an open handle.
+ * @return the pid
+ */
+u32 Me() { return static_cast<u32>(getpid()); }
+
+/**
+ * Whether an inode is still held by the segment.
+ * @param v the segment
+ * @param id the inode id
+ * @return true when held
+ */
+bool Held(ns::View &v, u64 id) {
+  ns::Attr a;
+  return v.StatId(id, &a);
+}
+
+/**
+ * Whether a payload holds a record of a type with a flag set.
+ * @param payload record images back to back
+ * @param type the kOp* type wanted
+ * @param flag the kOpFlag* bit wanted
+ * @return true when such a record is present
+ */
+bool HasRecord(const std::string &payload, u32 type, u32 flag) {
+  bool found = false;
+  (void)ns::ForEachOpRecord(
+      payload.data(), payload.size(),
+      [&](const ns::OpRec &r, const std::string &, const std::string &) {
+        if (r.type_ == type && (r.flags_ & flag) != 0) found = true;
+        return true;
+      });
+  return found;
+}
+
+}  // namespace
+
+TEST_CASE("unlink while open: the inode stays until the last close",
+          "[single_fs][ns][open]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/u") == 0);
+  const u64 id = Get(s.v, "/u").id;
+  REQUIRE(s.v.OpenId(id, Me()) == 0);
+  REQUIRE(s.v.OpenId(id, Me()) == 0);  // a second handle from this pid
+  REQUIRE(s.v.Unlink("/u", 2) == 0);
+  REQUIRE(Rc(s.v, "/u") == ENOENT);
+  ns::Attr a;
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.nlink == 0);
+  // The handle still writes, and its change has a seq fsync can wait for.
+  u64 old_size = 0;
+  u64 trunc_seq = 0;
+  REQUIRE(s.v.TruncateId(id, 4096, 3, &old_size, &trunc_seq) == 0);
+  u64 seq = 0;
+  REQUIRE(s.v.InodeSeq(id, &seq));
+  REQUIRE(seq != 0);
+  REQUIRE(s.v.StatId(id, &a));
+  REQUIRE(a.size == 4096);
+  REQUIRE(HasRecord(RingPayload(s.v), ns::kOpUnlink, ns::kOpFlagFreed) ==
+          false);
+  REQUIRE(s.v.CloseId(id, Me(), 4) == 0);
+  REQUIRE(Held(s.v, id));  // one handle left
+  REQUIRE(s.v.CloseId(id, Me(), 5) == 0);
+  REQUIRE_FALSE(Held(s.v, id));  // the last close freed it ...
+  REQUIRE(HasRecord(RingPayload(s.v), ns::kOpRelease, ns::kOpFlagFreed));
+  REQUIRE(s.v.CloseId(id, Me(), 6) == ENOENT);  // ... and no handle is left
+}
+
+TEST_CASE("rename over an open file keeps the displaced inode",
+          "[single_fs][ns][open]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/ra") == 0);
+  REQUIRE(MakeFile(s.v, "/rb") == 0);
+  const u64 displaced = Get(s.v, "/rb").id;
+  REQUIRE(s.v.OpenId(displaced, Me()) == 0);
+  REQUIRE(s.v.Rename("/ra", "/rb", false, 2) == 0);
+  REQUIRE(Get(s.v, "/rb").id != displaced);
+  ns::Attr a;
+  REQUIRE(s.v.StatId(displaced, &a));
+  REQUIRE(a.nlink == 0);
+  REQUIRE(s.v.CloseId(displaced, Me(), 3) == 0);
+  REQUIRE_FALSE(Held(s.v, displaced));
+}
+
+TEST_CASE("a dead client's open unlinked file is freed by repair",
+          "[single_fs][ns][open]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/d") == 0);
+  const u64 id = Get(s.v, "/d").id;
+  // The child opens the file and exits without closing it.
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+  if (pid == 0) {
+    _exit(s.v.OpenId(id, Me()) == 0 ? 0 : 1);
+  }
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+  REQUIRE(s.v.Unlink("/d", 2) == 0);
+  REQUIRE(Held(s.v, id));  // the dead child's handle keeps it
+  ns::DurableImage img;
+  img.valid_ = true;
+  REQUIRE(s.v.RepairDead(&img) == 0);  // the child registered no thread
+  REQUIRE_FALSE(Held(s.v, id));  // its handle was released: freed
+  REQUIRE(s.v.TakeOrphans().empty());  // freed by the release, not reaped
+}
+
+TEST_CASE("rebuild keeps the handles of live clients",
+          "[single_fs][ns][open]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/k") == 0);
+  const u64 id = Get(s.v, "/k").id;
+  REQUIRE(s.v.OpenId(id, Me()) == 0);
+  REQUIRE(s.v.Unlink("/k", 2) == 0);
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.chunks_.push_back(RingPayload(s.v));
+  u64 cursor = 0;
+  REQUIRE(s.v.RecoverFrom(img, &cursor));
+  REQUIRE(Held(s.v, id));  // the open slot survived the wipe
+  REQUIRE(s.v.TakeOrphans().empty());
+  REQUIRE(s.v.CloseId(id, Me(), 3) == 0);
+  REQUIRE_FALSE(Held(s.v, id));
+}
+
+TEST_CASE("recovery frees an unlinked file no handle keeps",
+          "[single_fs][ns][open]") {
+  Seg src;
+  REQUIRE(src.ok);
+  REQUIRE(MakeFile(src.v, "/x") == 0);
+  const u64 id = Get(src.v, "/x").id;
+  REQUIRE(src.v.OpenId(id, Me()) == 0);
+  REQUIRE(src.v.Unlink("/x", 2) == 0);  // kept: the handle is open
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.chunks_.push_back(RingPayload(src.v));
+  // A restart has no handles: the rebuilt namespace frees the orphan and
+  // lists it, so the runtime deletes its data.
+  Seg dst;
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE_FALSE(Held(dst.v, id));
+  const std::vector<u64> orphans = dst.v.TakeOrphans();
+  REQUIRE(orphans.size() == 1);
+  REQUIRE(orphans[0] == id);
+  REQUIRE(dst.v.TakeOrphans().empty());
+}
+
 SIMPLE_TEST_MAIN()

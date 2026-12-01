@@ -236,23 +236,70 @@ clio::run::TaskResume Runtime::FetchDurable() {
   CLIO_TASK_BODY_END
 }
 
-void Runtime::CollectFreedFiles(const std::string &bytes,
-                                clio::run::u64 after_seq,
-                                std::vector<clio::run::u64> *ids) {
+void Runtime::CollectFreedFiles(
+    const std::string &bytes, clio::run::u64 after_seq,
+    std::vector<std::pair<clio::run::u64, clio::run::u64>> *freed) {
   (void)ns::ForEachOpRecord(
       bytes.data(), bytes.size(),
       [&](const ns::OpRec &r, const std::string &, const std::string &) {
         if (r.seq_ <= after_seq) return true;
         if ((r.flags_ & ns::kOpFlagFreed) != 0 &&
             r.etype_ == ns::kSfsTypeFile) {
-          ids->push_back(r.id_);
+          freed->emplace_back(r.seq_, r.id_);
         }
         if ((r.flags_ & ns::kOpFlagFreed2) != 0 && r.id2_ != 0 &&
             r.etype2_ == ns::kSfsTypeFile) {
-          ids->push_back(r.id2_);
+          freed->emplace_back(r.seq_, r.id2_);
         }
         return true;
       });
+}
+
+std::vector<clio::run::u64> Runtime::IdsOf(
+    const std::vector<std::pair<clio::run::u64, clio::run::u64>> &freed) {
+  std::vector<clio::run::u64> ids;
+  ids.reserve(freed.size());
+  for (const auto &p : freed) ids.push_back(p.second);
+  return ids;
+}
+
+void Runtime::QueueOrphans() {
+  for (const clio::run::u64 id : ns_view_.TakeOrphans()) {
+    pending_frees_.emplace_back(ns_view_.PushedSeq(), id);
+  }
+}
+
+clio::run::TaskResume Runtime::FreeDurableData() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 durable = durable_seq_.load();
+  std::vector<clio::run::u64> ids;
+  while (!pending_frees_.empty() && pending_frees_.front().first <= durable) {
+    ids.push_back(pending_frees_.front().second);
+    pending_frees_.pop_front();
+  }
+  if (!ids.empty()) ns::detail::NsCrashHit(ns::detail::kNsCpFreePending);
+  CLIO_CO_AWAIT(FreeFileData(std::move(ids)));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::GcLeakedData() {
+  CLIO_TASK_BODY_BEGIN
+  auto *root = ns_view_.GetRoot();
+  const clio::run::u64 next = root->id_next_.load();
+  std::vector<clio::run::u64> ids;
+  ns::Attr a;
+  for (clio::run::u64 n = 2; n < next; ++n) {  // counter 1: the root
+    const clio::run::u64 id = ns::MakeInodeId(root->instance_, n);
+    if (!ns_view_.StatId(id, &a)) ids.push_back(id);
+  }
+  if (!ids.empty()) {
+    HLOG(kInfo, "single_fs: garbage-collecting data of {} unheld inode(s)",
+         ids.size());
+  }
+  CLIO_CO_AWAIT(FreeFileData(std::move(ids)));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::FreeFileData(std::vector<clio::run::u64> ids) {
@@ -270,6 +317,20 @@ clio::run::TaskResume Runtime::FreeFileData(std::vector<clio::run::u64> ids) {
 clio::run::TaskResume Runtime::Recover(bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = false;
+  // Test hook (the crash-consistency tests): CLIO_SFS_CRASH_AT names one
+  // point at which this runtime SIGKILLs itself, once.
+  const std::string crash_at = ctp::SystemInfo::Getenv("CLIO_SFS_CRASH_AT");
+  const size_t colon = crash_at.find(':');
+  const std::string crash_name = crash_at.substr(0, colon);
+  const std::string crash_hit =
+      colon == std::string::npos ? "1" : crash_at.substr(colon + 1);
+  int crash_point = ns::detail::kNsCpNone;
+  if (crash_name == "flush_put") crash_point = ns::detail::kNsCpFlushPut;
+  if (crash_name == "free_pending") crash_point = ns::detail::kNsCpFreePending;
+  if (crash_point != ns::detail::kNsCpNone) {
+    ns::detail::NsCrash().point_ = crash_point;
+    ns::detail::NsCrash().left_ = std::stoull(crash_hit);
+  }
   CLIO_CO_AWAIT(FetchDurable());
   if (!scan_.ok_) {
     HLOG(kError, "single_fs: could not read the durable state on core pool "
@@ -296,12 +357,16 @@ clio::run::TaskResume Runtime::Recover(bool *ok) {
     ckpt_parts_ = scan_.sb_.ckpt_parts_;
   }
   last_ckpt_ns_ = last_sync_ns_ = SteadyNs();
-  // Files freed after the checkpoint may still hold their data: delete it.
-  std::vector<clio::run::u64> freed;
+  // Files freed after the checkpoint may still hold their data: the chunks
+  // are durable, so their frees are too. Unlinked files that no open handle
+  // keeps (the rebuild reaped them) wait for the journal like any free.
+  std::vector<std::pair<clio::run::u64, clio::run::u64>> freed;
   for (const std::string &chunk : scan_.img_.chunks_) {
     CollectFreedFiles(chunk, ckpt_seq_, &freed);
   }
-  CLIO_CO_AWAIT(FreeFileData(std::move(freed)));
+  CLIO_CO_AWAIT(FreeFileData(IdsOf(freed)));
+  QueueOrphans();
+  CLIO_CO_AWAIT(GcLeakedData());
   HLOG(kInfo, "single_fs: recovered {} journal chunk(s), checkpoint seq {}, "
        "namespace seq {}", chunks_.size(), ckpt_seq_, cursor);
   *ok = true;
@@ -325,6 +390,8 @@ clio::run::TaskResume Runtime::FlushJournal() {
   h.last_seq_ = last;
   std::string blob;
   format::EncodeChunk(h, bytes, &blob);
+  std::vector<std::pair<clio::run::u64, clio::run::u64>> freed;
+  CollectFreedFiles(bytes, 0, &freed);
   auto put = core_.AsyncPutBlob(journal_tag_, format::ChunkName(next_chunk_), 0,
                                 blob.size(), blob.data(), -1.0f,
                                 clio::cte::core::Context(), 0,
@@ -336,15 +403,17 @@ clio::run::TaskResume Runtime::FlushJournal() {
          next_chunk_, put->GetReturnCode());
     CLIO_CO_RETURN;
   }
+  // A chunk that frees files: a crash here (put, not yet synced) must leave
+  // the files' data in place, which FreeDurableData guarantees.
+  if (!freed.empty()) ns::detail::NsCrashHit(ns::detail::kNsCpFlushPut);
   ns_view_.ConsumeRingTo(next_head);
   ns_view_.MarkApplied(last);
   chunks_.push_back({next_chunk_, last});
   ++next_chunk_;
   flushed_seq_ = last;
   flushed_records_ = n;
-  std::vector<clio::run::u64> freed;
-  CollectFreedFiles(bytes, 0, &freed);
-  CLIO_CO_AWAIT(FreeFileData(std::move(freed)));
+  // The data of these files goes once this chunk is durable (FreeDurableData).
+  for (const auto &p : freed) pending_frees_.push_back(p);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -495,6 +564,7 @@ clio::run::TaskResume Runtime::RepairIfDue() {
     CLIO_CO_RETURN;
   }
   ns_view_.RepairDead(&scan_.img_);
+  QueueOrphans();
   HLOG(kWarning, "single_fs: a client died holding the writer lock; the "
        "namespace was rebuilt from the journal and the ring");
   CLIO_CO_RETURN;
@@ -564,6 +634,7 @@ clio::run::TaskResume Runtime::Drain(clio::run::shared_ptr<DrainTask> &task) {
     CLIO_CO_AWAIT(FlushJournal());
     CLIO_CO_AWAIT(SyncJournal());
     CLIO_CO_AWAIT(CheckpointIfDue());
+    CLIO_CO_AWAIT(FreeDurableData());
   }
   task->popped_ = flushed_records_;
   task->return_code_ = 0;

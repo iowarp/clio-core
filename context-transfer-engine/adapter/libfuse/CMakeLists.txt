@@ -55,7 +55,9 @@ set(CLIO_FUSE3_LIBRARIES "${FUSE3_LIBRARIES}" CACHE INTERNAL "")
 
 add_executable(clio_cte_fuse
     fuse_cte.cc       # FUSE operation callbacks (unit-tested, coverage-tracked)
-    fuse_cte_main.cc) # process entry / mount glue (coverage-excluded)
+    fuse_cte_main.cc  # process entry / mount glue (coverage-excluded)
+    fuse_sfs.cc       # single_fs backend (CLIO_FS_BACKEND=single_fs): mount
+    fuse_sfs_file.cc) # single_fs backend: handle callbacks
 
 target_compile_definitions(clio_cte_fuse PRIVATE
     FUSE_USE_VERSION=35
@@ -70,8 +72,11 @@ target_include_directories(clio_cte_fuse PRIVATE
                           # `#include <fuse3/fuse.h>` resolves
 
 target_link_directories(clio_cte_fuse PRIVATE ${FUSE3_LIBRARY_DIRS})
+target_include_directories(clio_cte_fuse PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/single_fs/include)
 target_link_libraries(clio_cte_fuse
     ${FUSE3_LIBRARIES}
+    clio_cte_single_fs_client   # CLIO_FS_BACKEND=single_fs namespace and data
     clio_cte_filesystem_client  # the FUSE adapter now delegates to the chimod
     clio_cte_core_client
     clio_cte_replication_client  # FlushTagTask, for the async-replication

@@ -151,6 +151,8 @@ enum : u32 {
   kOpSize = 12,         ///< id, size, t3 = mtime: a file's size was raised
   kOpSetxattr = 13,     ///< id, path2 = name NUL value, flags
   kOpRemovexattr = 14,  ///< id, path2 = name
+  kOpRelease = 15,      ///< id: its last open handle closed on an unlinked
+                        ///<   inode (always with kOpFlagFreed)
   kOpWrap = 0xFFFFFFFFu,  ///< filler at the end of the ring
 };
 
@@ -249,7 +251,7 @@ struct Inode {
   u32 uid_;
   u32 gid_;
   u32 nlink_;
-  u32 pad_;
+  u32 opens_;  ///< open handles on this inode (OpenSlot rows naming it)
   u64 size_;  ///< logical size (files), target length (symlinks)
   u64 atime_;
   u64 mtime_;
@@ -300,6 +302,17 @@ struct XattrSlot {
 struct AppendSlot {
   u64 id_;
   u32 locked_;  ///< the holder's pid (0 = free)
+  u32 pad_;
+};
+
+/**
+ * One open handle: the inode it names and the pid that holds it. Repair
+ * releases the handles of dead pids, as AppendSlot releases a dead holder.
+ * id 0 = empty, ~0 = freed.
+ */
+struct OpenSlot {
+  u64 id_;
+  u32 pid_;
   u32 pad_;
 };
 
@@ -365,6 +378,7 @@ struct Limits {
   u32 max_targets_ = 4096;
   u32 max_append_files_ = 4096;
   u32 max_xattrs_ = 4096;
+  u32 max_open_files_ = 16 * 1024;
   u64 log_bytes_ = 16ull * 1024 * 1024;
 };
 
@@ -393,6 +407,9 @@ struct Root {
   u64 xattrs_off_;
   u32 n_xattrs_;  ///< power of two
   u32 pad5_;
+  u64 opens_off_;  ///< OpenSlot table
+  u32 n_opens_;    ///< power of two
+  u32 pad6_;
   u64 log_off_;
   u64 log_bytes_;
   // Op log: byte offsets, monotonically increasing.
@@ -862,6 +879,38 @@ class View {
    */
   void AppendUnlock(u64 id);
 
+  // ---- open handles (POSIX: an unlinked file stays until its last close) ----
+
+  /**
+   * Record an open handle on a held inode (open(2), or create(2) on a file
+   * that exists). The handle is an OpenSlot naming (id, pid); the inode's
+   * open count is its number of slots.
+   * @param id the inode id
+   * @param pid the holder's pid
+   * @return 0, ENOENT (the inode is not held), or ENOSPC (slot table full)
+   */
+  int OpenId(u64 id, u32 pid);
+
+  /**
+   * Release one open handle (close(2)). When the inode is unlinked and this
+   * was its last handle, the inode is freed by a logged kOpRelease record,
+   * so the runtime deletes its data once the record drains.
+   * @param id the inode id
+   * @param pid the holder's pid
+   * @param now wall ns (the release's change time)
+   * @return 0, or ENOENT when no such handle is recorded
+   */
+  int CloseId(u64 id, u32 pid, u64 now);
+
+  /**
+   * Take the inode ids the last rebuild freed as orphans (unlinked files
+   * with no open handle left at a restart or a repair). The caller deletes
+   * their data. Process-local: only the runtime that rebuilt the tables
+   * holds the list.
+   * @return the ids, cleared from the list
+   */
+  std::vector<u64> TakeOrphans();
+
   // ---- runtime side: the op log ring ----
 
   /**
@@ -930,6 +979,9 @@ class View {
   }
   XattrSlot *Xattrs() {
     return reinterpret_cast<XattrSlot *>(Ptr(root_->xattrs_off_));
+  }
+  OpenSlot *OpenSlots() {
+    return reinterpret_cast<OpenSlot *>(Ptr(root_->opens_off_));
   }
 
   /** Hash of an entry key (parent, name); never zero. */
@@ -1172,8 +1224,22 @@ class View {
    *  @param dead receives their pids
    *  @return registrations freed */
   u32 ReapDeadThreads(std::set<u32> *dead);
+  /** Find (or insert) the open slot of (id, pid); lock held. */
+  OpenSlot *OpenSlotLocked(u64 id, u32 pid, bool insert);
+  /** Close one handle and log the release if it frees an orphan; lock held. */
+  int ReleaseOpenLocked(u64 id, u32 pid, u64 now);
+  /** Recount every inode's open count from the open slots; lock held. */
+  void RecountOpensLocked();
+  /** Free the unlinked inodes with no open handle, and list the files
+   *  among them for data deletion; lock held. */
+  void ReapOrphansLocked();
+  /** Apply a kOpRelease record: the inode is freed when it says so. */
+  bool ApplyReleaseLocked(const OpRec &r);
   /** Release append locks whose holder pid died. */
   void FreeDeadAppendLocks(const std::set<u32> &dead);
+  /** Close the open handles of pids that died (their last close may free
+   *  an unlinked inode, which is logged like any other change). */
+  void ReleaseDeadOpens();
 
   /**
    * The runtime's exclusive access to the segment while it repairs: its own
@@ -1197,6 +1263,8 @@ class View {
   bool mapped_ = false;
   bool owner_ = false;
   std::mutex repair_mu_;  ///< one repair at a time (runtime)
+  std::mutex orphan_mu_;  ///< guards orphans_
+  std::vector<u64> orphans_;  ///< files freed by the last rebuild (TakeOrphans)
   std::mutex frozen_mu_;  ///< runtime threads while frozen (RepairGuard)
   char *base_ = nullptr;
   Root *root_ = nullptr;

@@ -96,8 +96,21 @@ return), symlink targets, and xattrs.
   synchronously), then Sync(seq) where seq is the file's last change.
 - `fsync(dir)`: Sync(seq) of the directory's last change.
 - Changes not yet journaled may be lost in a crash, as POSIX allows.
-- A file's data tag is deleted when the drain consumes the record that freed
-  its inode. A file freed while open loses writes made after the drain.
+- A file's data tag is deleted only once the free is durable. The drain
+  queues each freed file as (seq of its freeing record, inode id); after
+  SyncJournal and the checkpoint advance the durable seq, FreeDurableData
+  deletes the queued data whose seq is durable. A crash between the chunk put
+  and its sync therefore never leaves a durable-looking unlink whose data is
+  already gone. A file unlinked (or renamed over) while open is not freed by
+  its unlink: the record says so, and the inode stays until its last handle
+  closes (kOpRelease, below), so its data is deleted only then.
+- A crash after a free became durable but before its delete ran leaves the
+  data tag behind. Recovery garbage-collects it (GcLeakedData): every minted
+  inode id (ids are never reused, so the counter bounds them) that the
+  recovered namespace does not hold has its data tag deleted. The core has no
+  tag enumeration, so the walk is over ids. Its cost is one delete per id
+  ever minted in the pool, paid at each start; a durable high-water mark would
+  bound it, which is not done yet.
 
 ### 2.2.1 Repair after a client dies holding the writer lock, and recovery
 
@@ -162,11 +175,47 @@ Reads and writes go straight to the node's core pool (`PutBlob`/`GetBlob` on
 the file's tag `sfs/<pool>/<inode>`, pages named by decimal index, 1 MiB
 each). Write puts the pages, then `RaiseSize` logs the new size (so a size
 never names bytes that are not stored). Read clamps to the size: a page
-that is absent (rc 1) reads as zeros. Truncate logs the size, deletes whole
-pages past it and zeroes the tail of the last page. `O_APPEND` on one node:
+that is absent (rc 1) reads as zeros.
+
+Invariant: bytes at or beyond the logical size are garbage and never visible.
+A shrink logs the size first, then drops whole pages past it and zeroes the
+tail of the last page; a crash before that cleanup leaves garbage behind the
+size. Every growth (a write past the end, a truncate up, a fallocate that
+extends) first calls `PrepareGrow`: the bytes past the old size are zeroed,
+the pages wholly inside the gap are deleted, and the gap bytes of the page
+that holds the new end are zeroed. Only then is the growth logged, so the
+gap reads as zeros whether or not the shrink's cleanup ran. Truncate logs
+the shrink and then cleans up; a crash point (kNsCpTruncPages) sits between
+the two. `O_APPEND` on one node:
 take the inode's append lock in the segment, read the size, write, raise the
-size. A write to a file freed while open is refused once its data is gone
-(milestone 2 limitation).
+size. A handle on an unlinked file reads, writes, truncates and fsyncs by
+inode id, which stays valid until the last close.
+
+### 2.3.1 Open handles and unlinked files
+
+Each open handle is an `OpenSlot` row in the segment: (inode id, holder pid).
+`OpenId` adds one (ENOENT when the inode is not held), `CloseId` removes one.
+An inode's open count (`Inode::opens_`) is its number of slots.
+
+- Opening logs nothing: the open count is runtime state, so it is not
+  journaled.
+- Unlink and rename-over check the count. With no handle open, the record
+  carries kOpFlagFreed and the inode is freed as before. With handles open,
+  the inode keeps nlink 0 and is not freed.
+- The last close of an unlinked inode logs `kOpRelease` (flagged freed). Its
+  drain deletes the data through the same CollectFreedFiles path as an unlink.
+- Replay never reads the open count. Records say what to free, so an unlink
+  kept by a live handle replays as kept.
+- Every rebuild (startup recovery and dead-writer repair) recounts each
+  inode's opens from the slots, which clients own and a rebuild does not
+  touch. It then frees the unlinked inodes that no handle keeps and lists the
+  files among them (TakeOrphans). The runtime deletes their data. After a
+  restart no handle survives, so an orphan from before a crash is always
+  freed.
+- Repair releases the handles of dead pids (`ReleaseDeadOpens`, after the
+  writer is repaired). Each release goes through CloseId, so a last close that
+  frees an inode is logged like any other change. Liveness is the pid check
+  of the append locks; pid reuse is open item 3 below.
 
 ### 2.4 Instance primitives
 
@@ -289,11 +338,11 @@ callbacks are untouched.
 
 ## 6. Open items (after milestone 2)
 
-- **Unlinked-but-open files.** Freeing an inode deletes its data when the
-  record drains, so a file unlinked while open loses later writes and its
-  fsync returns ENOENT. POSIX needs the inode kept until the last close: an
-  open count per inode (or an orphan list) in the segment, released on close
-  and by the dead-client repair. Must land with the FUSE backend (milestone 3).
+- **Unlinked-but-open files: done in milestone 3** (section 2.3.1).
+- **Crash points** (test hooks, `CLIO_SFS_CRASH_AT=name[:N]` for the runtime,
+  `NsCrash()` for clients): `flush_put` (a chunk that frees files was put,
+  not yet synced), `free_pending` (a free is durable, its delete not run),
+  and the client's `kNsCpTruncPages`. Each is one branch when unarmed.
 - **Destroy vs. a suspended drain:** Destroy can run while a drain is
   suspended mid-flush.
 - **pid reuse:** liveness checks of lock holders compare pids only; the

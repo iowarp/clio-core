@@ -79,6 +79,8 @@ namespace {
 constexpr const char *kPhaseEnv = "CLIO_SFS_PERSIST_PHASE";
 /** Env var: "1" when the verify phase must find the torn creates' outcome. */
 constexpr const char *kExpectTornEnv = "CLIO_SFS_EXPECT_TORN";
+/** The driver's id file: phases hand an inode id to the next phase. */
+constexpr const char *kIdFileEnv = "CLIO_SFS_ID_FILE";
 /** Env var: parent directory of the test's storage (optional). */
 constexpr const char *kStorageEnv = "SFS_TEST_STORAGE_DIR";
 /** Env var: the daemon's port (optional; else derived from the pid). */
@@ -483,6 +485,397 @@ void RunLiveRepairCycle() {
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
+/**
+ * Lookup returning only the errno-style code.
+ * @param v the namespace view
+ * @param path the path
+ * @return the Lookup code
+ */
+int LookupCode(ns::View &v, const std::string &path) {
+  ns::Attr a;
+  return v.Lookup(path, &a);
+}
+
+/**
+ * Whether an inode is still held by the namespace.
+ * @param v the namespace view
+ * @param id the inode id
+ * @return true when held
+ */
+bool Held(ns::View &v, u64 id) {
+  ns::Attr a;
+  return v.StatId(id, &a);
+}
+
+/**
+ * The file that carries an inode id from one phase to the next.
+ * @return its path
+ */
+fs::path IdFile() {
+  return fs::path(ctp::SystemInfo::Getenv(kIdFileEnv));
+}
+
+/**
+ * Record an inode id for the phase that checks it.
+ * @param id the inode id
+ */
+void WriteIdFile(u64 id) {
+  std::ofstream f(IdFile());
+  f << id << "\n";
+}
+
+/**
+ * Read the inode id a previous phase recorded.
+ * @return the id (the test requires the file is there)
+ */
+u64 ReadIdFile() {
+  std::ifstream f(IdFile());
+  u64 id = 0;
+  REQUIRE(static_cast<bool>(f >> id));
+  return id;
+}
+
+/**
+ * Child, unlink phase: unlink a file while it is open, keep writing and
+ * reading it through the handle, fsync it, then close it. The last close
+ * frees the inode. Then rename over an open file and check the displaced
+ * one still reads through its handle.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void UnlinkCloseChild(sfs::Client *c, ns::View &v) {
+  const ns::u32 me = static_cast<ns::u32>(ctp::SystemInfo::GetPid());
+  const u64 id = CreateFile(v, "/a.bin");
+  const std::vector<char> first = Pattern(kSyncedBytes, 7);
+  REQUIRE(c->Write(id, 0, first.data(), first.size()) ==
+          static_cast<std::int64_t>(first.size()));
+  REQUIRE(v.OpenId(id, me) == 0);
+  REQUIRE(v.Unlink("/a.bin", 2) == 0);
+  REQUIRE(LookupCode(v, "/a.bin") == ENOENT);
+  // The handle still writes past the old end, fsyncs, and reads it all back.
+  const std::vector<char> tail = Pattern(kHoleTail, 8);
+  REQUIRE(c->Write(id, first.size(), tail.data(), tail.size()) ==
+          static_cast<std::int64_t>(tail.size()));
+  REQUIRE(c->Fsync(id) == 0);
+  std::vector<char> want = first;
+  want.insert(want.end(), tail.begin(), tail.end());
+  CheckBytes(c, id, want);
+  REQUIRE(v.CloseId(id, me, 3) == 0);
+  REQUIRE_FALSE(Held(v, id));  // the last close freed it
+  REQUIRE(v.CloseId(id, me, 4) == ENOENT);
+
+  // Rename over an open file: the displaced inode keeps its data.
+  const u64 r1 = CreateFile(v, "/r1");
+  const std::vector<char> r1_bytes = Pattern(kHoleTail, 9);
+  REQUIRE(c->Write(r1, 0, r1_bytes.data(), r1_bytes.size()) ==
+          static_cast<std::int64_t>(r1_bytes.size()));
+  const u64 r2 = CreateFile(v, "/r2");
+  const std::vector<char> r2_bytes = Pattern(kHoleTail, 10);
+  REQUIRE(c->Write(r2, 0, r2_bytes.data(), r2_bytes.size()) ==
+          static_cast<std::int64_t>(r2_bytes.size()));
+  REQUIRE(v.OpenId(r2, me) == 0);
+  REQUIRE(v.Rename("/r1", "/r2", false, 5) == 0);
+  REQUIRE(Lookup(v, "/r2").id == r1);
+  CheckBytes(c, r2, r2_bytes);  // the displaced file, through its handle
+  REQUIRE(c->Fsync(r2) == 0);
+  REQUIRE(v.CloseId(r2, me, 6) == 0);
+  REQUIRE_FALSE(Held(v, r2));
+}
+
+/**
+ * Child, die phase: unlink a file it holds open, fsync it (so the unlink
+ * is durable), record its id, and exit without closing the handle. The
+ * handle is then a dead client's: the runtime's repair releases it, or a
+ * restart frees the orphan because no handle survives it.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void UnlinkDieChild(sfs::Client *c, ns::View &v) {
+  const ns::u32 me = static_cast<ns::u32>(ctp::SystemInfo::GetPid());
+  const u64 id = CreateFile(v, "/c.bin");
+  const std::vector<char> bytes = Pattern(kSyncedBytes, 11);
+  REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) ==
+          static_cast<std::int64_t>(bytes.size()));
+  REQUIRE(v.OpenId(id, me) == 0);
+  REQUIRE(v.Unlink("/c.bin", 2) == 0);
+  REQUIRE(c->Fsync(id) == 0);
+  WriteIdFile(id);
+}
+
+/**
+ * Child, check phase: the file a die phase left unlinked and open is gone
+ * from the namespace and holds no inode. Waits (bounded) for the runtime's
+ * repair to release a dead client's handle.
+ * @param v the namespace view
+ */
+void UnlinkGoneChild(ns::View &v) {
+  const u64 id = ReadIdFile();
+  for (int i = 0; i < 100 && Held(v, id); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  REQUIRE_FALSE(Held(v, id));
+  REQUIRE(LookupCode(v, "/c.bin") == ENOENT);
+  // The namespace stays usable after the orphan was freed.
+  REQUIRE(CreateFile(v, "/after_unlink") != 0);
+}
+
+/**
+ * Driver: a live runtime. Closing, renaming over an open file, and a dead
+ * client's open unlinked file are each handled; the dead client's file is
+ * gone once the runtime's repair has run.
+ */
+void RunUnlinkLiveCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_unlink.log").string(), 1);
+  ctp::SystemInfo::Setenv(kIdFileEnv, (work / "unlink_id.txt").string(), 1);
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start(Port()));
+  REQUIRE(server.WaitForReady());
+  REQUIRE(RunPhase("unlink_close", work) == 0);
+  REQUIRE(RunPhase("unlink_die", work) == 0);
+  REQUIRE(RunPhase("unlink_gone", work) == 0);
+  const std::string log = (work / "stop.log").string();
+  (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"}, log,
+                        120);
+  (void)WaitDaemonExit(&server, 60000);
+  server.Stop();
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+/**
+ * Driver: the runtime is killed while a dead client's unlinked file is
+ * still open. The restart has no handles, so recovery frees the file and
+ * its name stays gone.
+ */
+void RunUnlinkCrashCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  const unsigned port = Port();
+  ctp::SystemInfo::Setenv(kIdFileEnv, (work / "unlink_id.txt").string(), 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_unlink_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(port));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("unlink_die", work) == 0);
+    server.Stop();  // killed with the unlinked file still open
+  }
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_unlink_recovered.log").string(),
+                            1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(port, "127.0.0.1", false, false, /*recover=*/true));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("unlink_gone", work) == 0);
+    const std::string log = (work / "stop2.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+
+/**
+ * Whether a data page exists, probed through the core (the data tag is
+ * fetched or created; an absent page reads as a hole).
+ * @param tag_name the data tag's name
+ * @param blob the page's blob name
+ * @return true when the page is stored
+ */
+bool PageExists(const std::string &tag_name, const std::string &blob) {
+  clio::cte::core::Client core(clio::run::PoolId::FromString(kCorePoolId));
+  auto f = core.AsyncGetOrCreateTag(tag_name, clio::cte::core::TagId::GetNull(),
+                                    clio::run::PoolQuery::Local());
+  f.Wait();
+  REQUIRE(f->GetReturnCode() == 0);
+  clio::run::u64 size = 0;
+  return core.GetBlobSize(f->tag_id_, blob, &size,
+                          clio::run::PoolQuery::Local()) == 0;
+}
+
+/**
+ * Child, truncate phase: write 2.5 MiB, fsync, record the id, then shrink to
+ * 100 bytes and die inside the shrink, after the shrink is logged and before
+ * its pages are dropped. The stale pages stay behind.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void TruncDieChild(sfs::Client *c, ns::View &v) {
+  const u64 id = CreateFile(v, "/t.bin");
+  const std::vector<char> bytes = Pattern(kHoleOff + kHoleTail, 12);
+  REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) ==
+          static_cast<std::int64_t>(bytes.size()));
+  REQUIRE(c->Fsync(id) == 0);
+  WriteIdFile(id);
+  ns::detail::NsCrash().point_ = ns::detail::kNsCpTruncPages;
+  ns::detail::NsCrash().left_ = 1;
+  (void)c->Truncate(id, 100);
+  _exit(3);  // not reached: the shrink killed this process
+}
+
+/**
+ * Child, verify phase: the shrink survived (100 bytes). Growing the file
+ * exposes only zeros: the stale bytes past 100 never come back.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void TruncVerifyChild(sfs::Client *c, ns::View &v) {
+  const u64 id = ReadIdFile();
+  ns::Attr a;
+  REQUIRE(v.StatId(id, &a));
+  REQUIRE(a.size == 100);
+  const std::vector<char> head = Pattern(kHoleOff + kHoleTail, 12);
+  CheckBytes(c, id, std::vector<char>(head.begin(), head.begin() + 100));
+  const u64 grown = 3 * kMiB;
+  REQUIRE(c->Truncate(id, grown) == 0);
+  std::vector<char> want(head.begin(), head.begin() + 100);
+  want.resize(grown, '\0');
+  CheckBytes(c, id, want);
+}
+
+/**
+ * Child, gc phase: write a file, fsync it, unlink it, and fsync the root so
+ * the unlink is durable. The runtime is armed to die right after the free
+ * is durable and before its data is deleted (a leaked data tag).
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void GcUnlinkChild(sfs::Client *c, ns::View &v) {
+  const u64 id = CreateFile(v, "/h.bin");
+  const std::vector<char> bytes = Pattern(100, 22);
+  REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) ==
+          static_cast<std::int64_t>(bytes.size()));
+  REQUIRE(c->Fsync(id) == 0);
+  WriteIdFile(id);
+  REQUIRE(v.Unlink("/h.bin", 2) == 0);
+  (void)c->FsyncDir(v.GetRoot()->root_id_);  // the runtime may die here
+}
+
+/**
+ * Child, verify phase: the unlinked file is gone, and recovery deleted its
+ * leaked data tag (its page 0 is absent).
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void GcVerifyChild(sfs::Client *c, ns::View &v) {
+  (void)c;
+  const u64 id = ReadIdFile();
+  REQUIRE_FALSE(Held(v, id));
+  const std::string tag = clio::cte::single_fs::format::DataTagName(
+      SfsPool().ToU64(), id);
+  REQUIRE_FALSE(PageExists(tag, "0"));
+}
+
+/**
+ * Child, unlink phase for the crash case: an fsynced file, then unlinked
+ * without fsync. The runtime dies at a journal put, before the sync.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void UnlinkUnsyncedChild(sfs::Client *c, ns::View &v) {
+  const u64 id = CreateFile(v, "/f.bin");
+  const std::vector<char> bytes = Pattern(kHoleOff + kHoleTail, 20);
+  REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) ==
+          static_cast<std::int64_t>(bytes.size()));
+  REQUIRE(c->Fsync(id) == 0);
+  WriteIdFile(id);
+  REQUIRE(v.Unlink("/f.bin", 2) == 0);
+}
+
+/**
+ * Child, verify phase after a crash between a journal put and its sync: the
+ * file is either still named with its exact bytes, or gone. Never named
+ * with its data deleted.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void UnlinkCrashVerifyChild(sfs::Client *c, ns::View &v) {
+  const u64 id = ReadIdFile();
+  ns::Attr a;
+  if (v.Lookup("/f.bin", &a) == 0) {
+    REQUIRE(a.id == id);
+    CheckBytes(c, id, Pattern(kHoleOff + kHoleTail, 20));
+  } else {
+    REQUIRE_FALSE(Held(v, id));
+  }
+}
+
+/**
+ * Driver: one phase in a live runtime, the runtime killed or armed to die
+ * at a named point, a restart with recovery, then a verify phase.
+ * @param phase the first child phase
+ * @param crash_at CLIO_SFS_CRASH_AT for the first runtime ("" for none)
+ * @param verify the child phase run after the restart
+ * @param settle_ms time given to the runtime before the kill (0 for none)
+ */
+void RunCrashRestart(const std::string &phase, const std::string &crash_at,
+                     const std::string &verify, int settle_ms) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kIdFileEnv, (work / "unlink_id.txt").string(), 1);
+  const unsigned port = Port();
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_crash_first.log").string(), 1);
+    if (!crash_at.empty()) {
+      ctp::SystemInfo::Setenv("CLIO_SFS_CRASH_AT", crash_at, 1);
+    }
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(port));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(phase, work, /*expect_exit=*/false) == 0);
+    if (settle_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
+    }
+    if (!crash_at.empty()) {
+      REQUIRE(WaitDaemonExit(&server, 20000));  // the armed point killed it
+    }
+    server.Stop();  // a no-op for a runtime that already died
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_SFS_CRASH_AT");
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_crash_recovered.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(port, "127.0.0.1", false, false, /*recover=*/true));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(verify, work) == 0);
+    const std::string log = (work / "stop2.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
 }  // namespace
 
 TEST_CASE("single_fs child phase body (runs in a child process)",
@@ -495,6 +888,24 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
   REQUIRE(v != nullptr);
   if (phase == "write") {
     WritePhase(&c, *v);
+  } else if (phase == "trunc_die") {
+    TruncDieChild(&c, *v);
+  } else if (phase == "trunc_verify") {
+    TruncVerifyChild(&c, *v);
+  } else if (phase == "gc_unlink") {
+    GcUnlinkChild(&c, *v);
+  } else if (phase == "gc_verify") {
+    GcVerifyChild(&c, *v);
+  } else if (phase == "unlink_unsynced") {
+    UnlinkUnsyncedChild(&c, *v);
+  } else if (phase == "unlink_crash_verify") {
+    UnlinkCrashVerifyChild(&c, *v);
+  } else if (phase == "unlink_close") {
+    UnlinkCloseChild(&c, *v);
+  } else if (phase == "unlink_die") {
+    UnlinkDieChild(&c, *v);
+  } else if (phase == "unlink_gone") {
+    UnlinkGoneChild(*v);
   } else if (phase == "die_pushed") {
     DiePhase(&c, *v, ns::detail::kNsCpPushed, "/torn_pushed");
   } else if (phase == "die_before") {
@@ -517,6 +928,31 @@ TEST_CASE("single_fs: fsynced state survives a killed runtime",
 TEST_CASE("single_fs: writers killed holding the lock are repaired live",
           "[sfs][persist]") {
   RunLiveRepairCycle();
+}
+
+TEST_CASE("single_fs: unlinked open files: last close, rename over, dead client",
+          "[sfs][persist]") {
+  RunUnlinkLiveCycle();
+}
+
+TEST_CASE("single_fs: a shrink killed before its page cleanup: growing reads zeros",
+          "[sfs][persist][crash]") {
+  RunCrashRestart("trunc_die", "", "trunc_verify", 1500);
+}
+
+TEST_CASE("single_fs: recovery garbage-collects the data of a freed file",
+          "[sfs][persist][crash]") {
+  RunCrashRestart("gc_unlink", "free_pending:1", "gc_verify", 0);
+}
+
+TEST_CASE("single_fs: a crash between a journal put and its sync is consistent",
+          "[sfs][persist][crash]") {
+  RunCrashRestart("unlink_unsynced", "flush_put:1", "unlink_crash_verify", 0);
+}
+
+TEST_CASE("single_fs: an unlinked open file is freed by recovery after a kill",
+          "[sfs][persist]") {
+  RunUnlinkCrashCycle();
 }
 
 SIMPLE_TEST_MAIN()

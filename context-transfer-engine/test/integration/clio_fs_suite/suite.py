@@ -277,6 +277,13 @@ def run_one(cl, t, hosts, log):
   rec = {'name': t['name'], 'group': t['group'], 'nodes': len(hosts),
          'doc': t['doc']}
   t0 = time.time()
+  if cl.fs_backend == 'single_fs' and t['name'] in SINGLE_FS_UNSUP:
+    rec['status'] = 'UNSUP'
+    rec['error'] = SINGLE_FS_UNSUP[t['name']]
+    rec['secs'] = 0.0
+    rec['notes'] = []
+    rec['metrics'] = {}
+    return rec
   try:
     # Every node's mount must be live: a test op on a dead mount would write
     # into the raw directory underneath and pass against local disk.
@@ -353,9 +360,26 @@ def finished_tests(path):
   return {n for n, st in last.items() if st != 'NOTRUN'}
 
 
+# Tests that cannot pass on the single_fs backend, with the reason (one line).
+# Only consulted when --fs-backend single_fs is given; the default backend
+# runs every test as before.
+SINGLE_FS_UNSUP = {
+    'hardlinks': 'high-level libfuse gives each name its own kernel inode, so '
+                 'a write through one hard link reaches the other only after '
+                 'the attribute cache expires (needs the low-level FUSE API)',
+    'xattrs': 'single_fs keeps an xattr value in a 2 KiB shared-memory slot '
+              '(kMaxXattrValue); a larger value fails with E2BIG',
+}
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
+  ap.add_argument('--fs-backend', default='filesystem',
+                  choices=['filesystem', 'single_fs'],
+                  help='namespace behind the mount: the filesystem module '
+                       '(default) or single_fs (one node, shared-memory '
+                       'namespace; tests in SINGLE_FS_UNSUP are reported UNSUP)')
   ap.add_argument('--out', required=True)
   ap.add_argument('--hosts', default='')
   ap.add_argument('--nodes', type=int, default=0,
@@ -469,7 +493,7 @@ def main():
                fast_mb=args.fast_mb, organizer=args.organizer,
                neighborhood=args.neighborhood, local_root=args.local_root,
                ssd_mb=args.ssd_mb, cache=args.cache,
-               net_suffix=args.net_suffix)
+               net_suffix=args.net_suffix, fs_backend=args.fs_backend)
   cl.working_set_mb = args.working_set_mb
   cl.probe_silence_s = args.probe_silence_s
   log(f'hosts={hosts} profile={args.profile} '

@@ -96,6 +96,9 @@ enum NsCrashPoint : int {
   kNsCpNone = 0,
   kNsCpBeforePush,  ///< a mutation validated and reserved, its record unwritten
   kNsCpPushed,      ///< a record written, its change not yet applied
+  kNsCpFlushPut,    ///< runtime: a journal chunk put, not yet synced
+  kNsCpFreePending, ///< runtime: a free durable, its data tag not yet deleted
+  kNsCpTruncPages,  ///< client: a shrink logged, its pages not yet dropped
 };
 struct NsCrashCfg {
   int point_ = kNsCpNone;
@@ -334,7 +337,9 @@ inline bool View::Format(const std::string &name, const Limits &lim,
   const u64 app_off = detail::Align64(tgt_off + u64(nt) * sizeof(Target));
   const u32 nx = detail::Pow2(lim.max_xattrs_);
   const u64 xat_off = detail::Align64(app_off + u64(na) * sizeof(AppendSlot));
-  const u64 log_off = detail::Align64(xat_off + u64(nx) * sizeof(XattrSlot));
+  const u32 no = detail::Pow2(lim.max_open_files_);
+  const u64 opn_off = detail::Align64(xat_off + u64(nx) * sizeof(XattrSlot));
+  const u64 log_off = detail::Align64(opn_off + u64(no) * sizeof(OpenSlot));
   const u64 total = log_off + lb + 4096;
   const ctp::ipc::MemoryBackendId bid(0x4653u,
                                       static_cast<u32>(detail::Mix(
@@ -364,6 +369,8 @@ inline bool View::Format(const std::string &name, const Limits &lim,
   root_->xattrs_off_ = xat_off;
   root_->n_xattrs_ = nx;
   root_->n_appends_ = na;
+  root_->opens_off_ = opn_off;
+  root_->n_opens_ = no;
   root_->log_off_ = log_off;
   root_->log_bytes_ = lb;
   InitRootInodeLocked();
@@ -845,6 +852,8 @@ inline bool View::ApplyLocked(const OpRec &r, const std::string &path,
       return ApplyXattrLocked(r, path2);
     case kOpRemovexattr:
       return ApplyRemoveXattrLocked(r, path2);
+    case kOpRelease:
+      return ApplyReleaseLocked(r);
     default:
       return false;
   }
@@ -1227,8 +1236,10 @@ inline int View::RemoveLocked(const std::string &path, bool dir, u64 now) {
     if (ino->type_ == kSfsTypeDir) return EISDIR;
     if (ino->nlink_ > 1) {
       r.nlink_ = ino->nlink_ - 1;
-    } else {
+    } else if (ino->opens_ == 0) {
       r.flags_ |= kOpFlagFreed;
+    } else {
+      r.nlink_ = 0;  // unlinked while open: kept until the last close
     }
   }
   detail::NsCrashHit(detail::kNsCpBeforePush);
@@ -1303,8 +1314,10 @@ inline int View::Rename(const std::string &src, const std::string &dst,
         r.flags_ |= kOpFlagFreed2;
       } else if (dino->nlink_ > 1) {
         r.nlink2_ = dino->nlink_ - 1;
-      } else {
+      } else if (dino->opens_ == 0) {
         r.flags_ |= kOpFlagFreed2;
+      } else {
+        r.nlink2_ = 0;  // replaced while open: kept until the last close
       }
     }
     if (!HasEntryRoomLocked(dd)) return ENOSPC;
@@ -1680,6 +1693,87 @@ inline void View::AppendUnlock(u64 id) {
     a->id_ = detail::kFreedId;
   }
   root_->lock_.WriteUnlock();
+}
+
+// ---------------------------------------------------------------------------
+// Open handles. Each open is its own OpenSlot (so a pid's opens of one inode
+// are counted separately); the inode's opens_ is the number of its slots.
+// Opening adds no record: the open count is runtime state, rebuilt from the
+// slots (RecountOpensLocked). Only a last close of an unlinked inode logs
+// (kOpRelease), because it frees the inode and its data.
+// ---------------------------------------------------------------------------
+
+inline OpenSlot *View::OpenSlotLocked(u64 id, u32 pid, bool insert) {
+  const u32 mask = root_->n_opens_ - 1;
+  OpenSlot *t = OpenSlots();
+  u32 i = static_cast<u32>(detail::Mix(id ^ (u64(pid) << 40))) & mask;
+  OpenSlot *spare = nullptr;  // first freed or empty slot on the probe path
+  for (u32 probes = 0; probes <= mask; ++probes, i = (i + 1) & mask) {
+    OpenSlot &s = t[i];
+    if (!insert && s.id_ == id && s.pid_ == pid) return &s;
+    if (s.id_ == 0 || s.id_ == detail::kFreedId) {
+      if (spare == nullptr) spare = &s;
+      if (s.id_ == 0) break;  // the probe chain ends here
+    }
+  }
+  if (!insert || spare == nullptr) return nullptr;
+  spare->id_ = id;
+  spare->pid_ = pid;
+  spare->pad_ = 0;
+  return spare;
+}
+
+inline int View::OpenId(u64 id, u32 pid) {
+  root_->lock_.WriteLock();
+  int rc = 0;
+  Inode *ino = FindInodeLocked(id);
+  if (ino == nullptr) {
+    rc = ENOENT;
+  } else if (OpenSlotLocked(id, pid, true) == nullptr) {
+    rc = ENOSPC;
+  } else {
+    ino->opens_ += 1;
+  }
+  root_->lock_.WriteUnlock();
+  return rc;
+}
+
+inline int View::CloseId(u64 id, u32 pid, u64 now) {
+  return Mutate(0, 0,
+                [&]() -> int { return ReleaseOpenLocked(id, pid, now); });
+}
+
+inline int View::ReleaseOpenLocked(u64 id, u32 pid, u64 now) {
+  OpenSlot *s = OpenSlotLocked(id, pid, false);
+  if (s == nullptr) return ENOENT;
+  s->id_ = detail::kFreedId;
+  s->pid_ = 0;
+  Inode *ino = FindInodeLocked(id);
+  if (ino == nullptr) return 0;
+  if (ino->opens_ > 0) ino->opens_ -= 1;
+  if (ino->opens_ != 0 || ino->nlink_ != 0) return 0;
+  // The last handle on an unlinked inode: free it, and let the drain delete
+  // its data (CollectFreedFiles reads kOpFlagFreed).
+  OpRec r = NewRecLocked(kOpRelease, id, now);
+  r.etype_ = ino->type_;
+  r.flags_ = kOpFlagFreed;
+  detail::NsCrashHit(detail::kNsCpBeforePush);
+  PushOpLocked(&r, std::string(), std::string());
+  detail::NsCrashHit(detail::kNsCpPushed);
+  return ApplyLocked(r, std::string(), std::string()) ? 0 : EIO;
+}
+
+inline bool View::ApplyReleaseLocked(const OpRec &r) {
+  if ((r.flags_ & kOpFlagFreed) == 0) return true;
+  if (Inode *ino = FindInodeLocked(r.id_)) FreeRemovedLocked(ino);
+  return true;  // already freed: replaying the release changes nothing
+}
+
+inline std::vector<u64> View::TakeOrphans() {
+  std::lock_guard<std::mutex> g(orphan_mu_);
+  std::vector<u64> out;
+  out.swap(orphans_);
+  return out;
 }
 
 // ---------------------------------------------------------------------------

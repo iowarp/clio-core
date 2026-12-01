@@ -227,14 +227,35 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume FreeFileData(std::vector<clio::run::u64> ids);
   /**
-   * Inode ids of regular files freed by records after a seq.
+   * Delete the data of queued frees whose record is durable in the journal
+   * (a free is never applied to data before the journal says it happened).
+   * @return the coroutine
+   */
+  clio::run::TaskResume FreeDurableData();
+  /**
+   * Delete the data tag of every minted inode id that the recovered
+   * namespace does not hold: a free that became durable before a crash
+   * whose delete never ran. Ids are never reused, so this finds them all.
+   * @return the coroutine
+   */
+  clio::run::TaskResume GcLeakedData();
+  /**
+   * Queue the files the last rebuild freed as orphans. They wait for the
+   * journal to be durable through the pushed seq, as any free does.
+   */
+  void QueueOrphans();
+  /**
+   * Freed regular files among records after a seq, with the seq of each.
    * @param bytes record images (a journal payload or ring copy)
    * @param after_seq only records with a larger seq count
-   * @param ids receives the freed file ids
+   * @param freed receives (seq, inode id) pairs
    */
-  static void CollectFreedFiles(const std::string &bytes,
-                                clio::run::u64 after_seq,
-                                std::vector<clio::run::u64> *ids);
+  static void CollectFreedFiles(
+      const std::string &bytes, clio::run::u64 after_seq,
+      std::vector<std::pair<clio::run::u64, clio::run::u64>> *freed);
+  /** @return the ids of the (seq, id) pairs. */
+  static std::vector<clio::run::u64> IdsOf(
+      const std::vector<std::pair<clio::run::u64, clio::run::u64>> &freed);
   SingleFsConfig config_;
   std::string segment_name_;
   ns::View ns_view_;                      ///< the segment this runtime owns
@@ -259,6 +280,8 @@ class Runtime : public clio::run::Container {
   clio::run::u64 last_repair_ns_ = 0;     ///< when RepairIfDue last ran
   clio::run::u32 flushed_records_ = 0;    ///< records the last drain flushed
   DurableScan scan_;                      ///< the last FetchDurable result
+  /** Frees waiting for the journal: (seq of the freeing record, inode id). */
+  std::deque<std::pair<clio::run::u64, clio::run::u64>> pending_frees_;
 };
 
 }  // namespace clio::cte::single_fs

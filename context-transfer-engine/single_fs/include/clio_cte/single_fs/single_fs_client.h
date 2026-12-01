@@ -163,6 +163,21 @@ class Client : public clio::run::ContainerClient {
   int Truncate(clio::run::u64 id, clio::run::u64 size);
 
   /**
+   * Make the bytes a growth exposes read as zeros before the growth is
+   * logged: the stored bytes past old_size are dropped (the tail of its
+   * page is zeroed, the pages wholly inside the gap are deleted, and the
+   * gap bytes of the page that holds `to` are zeroed). A shrink whose
+   * cleanup never ran leaves such bytes; this makes them invisible.
+   * Call it before RaiseSize or TruncateId that extends the file.
+   * @param id the file's inode id
+   * @param old_size the file's size before the growth
+   * @param to the new end of the file (no-op unless above old_size)
+   * @return 0, or an errno
+   */
+  int PrepareGrow(clio::run::u64 id, clio::run::u64 old_size,
+                  clio::run::u64 to);
+
+  /**
    * fsync(2) of a regular file: its data is durable at the core, then the
    * journal is durable through the file's last change.
    * @param id the file's inode id
@@ -224,6 +239,15 @@ class Client : public clio::run::ContainerClient {
    * @return 0, or an errno
    */
   int ZeroTail(const clio::cte::core::TagId &tag, clio::run::u64 size);
+  /**
+   * Zero the first `len` bytes of one page (the page may be absent: a hole).
+   * @param tag the file's tag
+   * @param page the page index
+   * @param len bytes to zero from the page start
+   * @return 0, or an errno
+   */
+  int ZeroPageHead(const clio::cte::core::TagId &tag, clio::run::u64 page,
+                   clio::run::u64 len);
 
   std::shared_ptr<ns::View> view_;  ///< the cached mapping (null until Attach)
   clio::cte::core::Client core_;    ///< the node's core pool (set by Attach)

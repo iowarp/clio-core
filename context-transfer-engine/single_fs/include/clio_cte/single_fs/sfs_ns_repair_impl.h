@@ -71,6 +71,7 @@ inline u32 View::RepairDead(const DurableImage *img) {
     }
   }
   FreeDeadAppendLocks(dead);
+  if (!DeadWriterPending()) ReleaseDeadOpens();
   return freed;
 }
 
@@ -131,7 +132,70 @@ inline u64 View::RebuildLocked(const DurableImage &img, bool *ckpt_ok) {
   if (cursor > PushedSeq()) {
     root_->pushed_seq_.store(cursor, std::memory_order_release);
   }
+  // The open counts were wiped with the inodes: take them back from the
+  // open slots (which clients own and the rebuild does not touch), then
+  // free the unlinked inodes that no handle keeps.
+  RecountOpensLocked();
+  ReapOrphansLocked();
   return cursor;
+}
+
+inline void View::RecountOpensLocked() {
+  Inode *t = Inodes();
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    if (t[i].id_ != 0 && t[i].id_ != detail::kFreedId) t[i].opens_ = 0;
+  }
+  OpenSlot *s = OpenSlots();
+  for (u32 i = 0; i < root_->n_opens_; ++i) {
+    if (s[i].id_ == 0 || s[i].id_ == detail::kFreedId) continue;
+    if (Inode *ino = FindInodeLocked(s[i].id_)) {
+      ino->opens_ += 1;
+    } else {  // its inode is gone: the handle names nothing
+      s[i].id_ = detail::kFreedId;
+      s[i].pid_ = 0;
+    }
+  }
+}
+
+inline void View::ReapOrphansLocked() {
+  Inode *t = Inodes();
+  std::lock_guard<std::mutex> g(orphan_mu_);
+  for (u32 i = 0; i < root_->n_inodes_; ++i) {
+    Inode &ino = t[i];
+    if (ino.id_ == 0 || ino.id_ == detail::kFreedId) continue;
+    if (ino.nlink_ != 0 || ino.opens_ != 0) continue;
+    if (ino.type_ == kSfsTypeFile) orphans_.push_back(ino.id_);
+    FreeRemovedLocked(&ino);
+  }
+}
+
+inline void View::ReleaseDeadOpens() {
+  OpenSlot *s = OpenSlots();
+  const u32 self = static_cast<u32>(ctp::SystemInfo::GetPid());
+  std::set<u32> alive;
+  std::set<u32> gone;
+  for (u32 i = 0; i < root_->n_opens_; ++i) {
+    if (s[i].id_ == 0 || s[i].id_ == detail::kFreedId) continue;
+    const u32 pid = s[i].pid_;
+    if (pid == self || alive.count(pid) || gone.count(pid)) continue;
+    if (ctp::TimedMutex::IsProcessAlive(pid, 0)) {
+      alive.insert(pid);
+    } else {
+      gone.insert(pid);
+    }
+  }
+  const u64 now = static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  for (u32 i = 0; i < root_->n_opens_; ++i) {
+    // Each close removes one slot of this (id, pid); repeat until slot i is
+    // free (duplicates of its pair may be the ones removed).
+    while (s[i].id_ != 0 && s[i].id_ != detail::kFreedId &&
+           gone.count(s[i].pid_) != 0) {
+      if (CloseId(s[i].id_, s[i].pid_, now) != 0) break;
+    }
+  }
 }
 
 inline void View::WipeTablesLocked() {

@@ -49,6 +49,7 @@
 // ============================================================================
 
 #include "fuse_cte.h"  // cte_fuse_ops (the operation table) + FUSE headers
+#include "fuse_sfs.h"  // CLIO_FS_BACKEND=single_fs: its operation table
 
 #include <cerrno>   // errno
 #include <climits>
@@ -231,10 +232,59 @@ static void MaybeAllowPtrace() {
 #endif
 }
 
+/**
+ * Choose the operations table the backend named by CLIO_FS_BACKEND serves.
+ * Unset or `filesystem` is cte_fuse_ops; `single_fs` (Linux only) is the
+ * single_fs table. Any other value refuses the mount.
+ * @param ops receives the table to register with FUSE
+ * @return false when the backend is unknown or unavailable on this platform
+ */
+static bool SelectFuseOps(const struct fuse_operations **ops) {
+  *ops = &cte_fuse_ops;
+#if defined(__linux__)
+  using clio::cte::fuse::sfs::Backend;
+  switch (clio::cte::fuse::sfs::RequestedBackend()) {
+    case Backend::kFilesystem:
+      return true;
+    case Backend::kSingleFs:
+      *ops = &clio::cte::fuse::sfs::kSingleFsOps;
+      std::fprintf(stderr, "clio_cte_fuse: backend single_fs "
+                   "(CLIO_FS_BACKEND)\n");
+      return true;
+    case Backend::kInvalid:
+      break;
+  }
+  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem' "
+               "or 'single_fs'\n");
+  return false;
+#else
+  const char *e = std::getenv("CLIO_FS_BACKEND");
+  if (e != nullptr && *e != '\0' && std::strcmp(e, "filesystem") != 0) {
+    std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
+                 "available on Linux\n", e);
+    return false;
+  }
+  return true;
+#endif
+}
+
+/**
+ * Whether the mount failed to start, under whichever backend serves it.
+ * @return true when a backend's init callback gave up the mount
+ */
+static bool MountInitFailed() {
+#if defined(__linux__)
+  if (clio::cte::fuse::sfs::InitFailed()) return true;
+#endif
+  return cte_fuse_init_failed();
+}
+
 int main(int argc, char *argv[]) {
   MaybeAllowPtrace();
   DefaultMountServerWait();
   AtimeFromMountOptions(argc, argv);
+  const struct fuse_operations *ops = nullptr;
+  if (!SelectFuseOps(&ops)) return 1;
 #if defined(_WIN32) || defined(__APPLE__)
   // Native Windows (WinFsp) and macOS (macFUSE): no Apptainer-style
   // /dev/fuse fd injection. fuse_main() parses argv (on Windows the
@@ -242,8 +292,8 @@ int main(int argc, char *argv[]) {
   // the FUSE protocol. The callbacks and the entire CTE data path below them
   // are identical to the Linux build.
   cte_fuse_mark_session_live();
-  const int rc = fuse_main(argc, argv, &cte_fuse_ops, nullptr);
-  return cte_fuse_init_failed() ? 1 : rc;
+  const int rc = fuse_main(argc, argv, ops, nullptr);
+  return MountInitFailed() ? 1 : rc;
 #else
   // Apptainer's --fusemount opens /dev/fuse on the host, performs the
   // kernel mount, and passes the fd to the FUSE binary as the last
@@ -272,8 +322,8 @@ int main(int argc, char *argv[]) {
     cte_fuse_mark_session_live();
     std::vector<char *> mount_argv = MountArgv(argc, argv);
     const int rc = fuse_main(static_cast<int>(mount_argv.size()) - 1,
-                             mount_argv.data(), &cte_fuse_ops, nullptr);
-    return cte_fuse_init_failed() ? 1 : rc;
+                             mount_argv.data(), ops, nullptr);
+    return MountInitFailed() ? 1 : rc;
   }
 
 #if FUSE_VERSION < FUSE_MAKE_VERSION(3, 14)
@@ -330,7 +380,7 @@ int main(int argc, char *argv[]) {
   if (EnforcePermissions()) fuse_opt_add_arg(&args, "-odefault_permissions");
   struct fuse *fuse =
       (cte_fuse_mark_session_live(),
-       fuse_new(&args, &cte_fuse_ops, sizeof(cte_fuse_ops), nullptr));
+       fuse_new(&args, ops, sizeof(*ops), nullptr));
   if (!fuse) {
     fuse_opt_free_args(&args);
     return 1;
