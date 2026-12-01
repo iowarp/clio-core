@@ -44,6 +44,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -340,10 +341,44 @@ class TransactionLog {
     const auto sz = fs::file_size(file_path_, ec);
     const bool is_new = ec || sz == 0;
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
+    OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
       dirty_ = true;  // the new file's magic (and name) are not durable yet
     }
+  }
+
+  /**
+   * Open the descriptor Sync() fsyncs: the file ofs_ writes, not whatever
+   * the path names when Sync runs. A path renamed over (compaction) or
+   * unlinked would otherwise sync another file, or fail with ENOENT.
+   */
+  void OpenSyncFd() {
+#ifndef _WIN32
+    CloseSyncFd();
+    if (ofs_.is_open()) {
+      sync_fd_ = ::open(file_path_.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+#endif
+  }
+
+  /** Close the descriptor OpenSyncFd opened. */
+  void CloseSyncFd() {
+#ifndef _WIN32
+    if (sync_fd_ >= 0) ::close(sync_fd_);
+#endif
+    sync_fd_ = -1;
+  }
+
+  /**
+   * fsync the file being written.
+   * @return true on success
+   */
+  bool FsyncLog() {
+#ifndef _WIN32
+    if (sync_fd_ >= 0) return ::fsync(sync_fd_) == 0;
+#endif
+    return FsyncPath(file_path_);  // Windows: _commit needs a writable handle
   }
 
  public:
@@ -516,10 +551,14 @@ class TransactionLog {
     if (sync_failed_) return false;
     if (!ofs_.is_open() || !dirty_) return true;
     ofs_.flush();
-    if (ofs_.fail() || !FsyncPath(file_path_)) {
+    const bool stream_failed = ofs_.fail();
+    errno = 0;
+    if (stream_failed || !FsyncLog()) {
+      const int err = errno;
       sync_failed_ = true;
-      HLOG(kError, "TransactionLog: sync of {} failed; this log reports every "
-           "later sync as failed until a restart", file_path_);
+      HLOG(kError, "TransactionLog: sync of {} failed ({}); this log reports "
+           "every later sync as failed until a restart", file_path_,
+           stream_failed ? "a write to it failed" : std::strerror(err));
       return false;
     }
     dirty_ = false;
@@ -690,6 +729,7 @@ class TransactionLog {
       ofs_.flush();
       ofs_.close();
     }
+    CloseSyncFd();
     std::vector<WalRecord> keep;
     for (auto &rec : Load()) {
       if (rec.seq_ > seq) keep.push_back(std::move(rec));
@@ -708,7 +748,10 @@ class TransactionLog {
            file_path_);
     }
     // A deactivated shard (volatile core) stays closed.
-    if (was_open) ofs_.open(file_path_, std::ios::binary | std::ios::app);
+    if (was_open) {
+      ofs_.open(file_path_, std::ios::binary | std::ios::app);
+      OpenSyncFd();
+    }
   }
 
   /** Sync then close the file handle */
@@ -717,6 +760,7 @@ class TransactionLog {
       ofs_.flush();
       ofs_.close();
     }
+    CloseSyncFd();
   }
 
   // ---- Static deserialization helpers ----
@@ -876,6 +920,8 @@ class TransactionLog {
   /** A write or fsync of this log failed; Sync() fails from then on
    *  (guarded by mu_). */
   bool sync_failed_ = false;
+  /** Descriptor of the file ofs_ writes, for Sync() (-1: none). */
+  int sync_fd_ = -1;
   std::vector<char> buffer_;  // Reusable serialization buffer
   /**
    * One log is shared by every worker whose id maps onto it: the runtime
