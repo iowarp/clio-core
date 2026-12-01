@@ -40,6 +40,8 @@
 #include <clio_cte/single_fs/single_fs_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 
 namespace clio::cte::single_fs {
@@ -85,6 +87,20 @@ clio::run::u64 SteadyNs() {
 }
 
 }  // namespace
+
+/**
+ * Test hook: microseconds a journal flush waits (worker yielded) between
+ * reading the ring and putting the chunk, so a test can destroy the pool
+ * while a drain is suspended there. CLIO_SFS_TEST_FLUSH_DELAY_US; default 0.
+ * @return the delay in microseconds (0 = none)
+ */
+static double FlushDelayUs() {
+  static const double v = [] {
+    const char *e = std::getenv("CLIO_SFS_TEST_FLUSH_DELAY_US");
+    return e != nullptr ? std::strtod(e, nullptr) : 0.0;
+  }();
+  return v;
+}
 
 bool Runtime::FormatSegment(const clio::run::PoolId &pool) {
   segment_name_ = ns::SegmentName(
@@ -162,8 +178,8 @@ clio::run::TaskResume Runtime::EnsureTags(bool *ok) {
 clio::run::TaskResume Runtime::FetchDurable() {
   CLIO_TASK_BODY_BEGIN
   scan_ = DurableScan();
-  // The superblock: the valid copy with the larger generation.
-  format::SuperBlock best;
+  // The valid superblock copies, newest first.
+  std::vector<format::SuperBlock> sbs;
   for (clio::run::u32 slot = 0; slot < 2; ++slot) {
     const std::string name = format::SuperName(slot);
     auto sz = core_.AsyncGetBlobSize(ckpt_tag_, name,
@@ -179,39 +195,76 @@ clio::run::TaskResume Runtime::FetchDurable() {
     CLIO_CO_AWAIT(g);
     if (g->GetReturnCode() != 0) continue;  // unreadable: as torn
     format::SuperBlock sb;
-    if (format::DecodeSuper(blob, &sb) &&
-        (!scan_.have_sb_ || sb.gen_ > best.gen_)) {
-      best = sb;
-      scan_.have_sb_ = true;
+    if (format::DecodeSuper(blob, &sb)) {
+      HLOG(kInfo, "single_fs: superblock slot {} gen {} checkpoint seq {} "
+           "({} part(s)) first chunk {}", slot, sb.gen_, sb.ckpt_seq_,
+           sb.ckpt_parts_, sb.first_chunk_);
+      sbs.push_back(sb);
     }
   }
-  scan_.sb_ = best;
-  // The checkpoint the superblock names, in its parts.
-  if (scan_.have_sb_ && best.ckpt_seq_ != 0) {
-    for (clio::run::u32 part = 0; part < best.ckpt_parts_; ++part) {
-      const std::string name = format::CkptPartName(best.ckpt_seq_, part);
-      auto sz = core_.AsyncGetBlobSize(ckpt_tag_, name,
-                                       clio::run::PoolQuery::Local());
-      CLIO_CO_AWAIT(sz);
-      if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;  // scan_.ok_ stays false
-      std::string bytes(sz->size_, '\0');
-      auto g = core_.AsyncGetBlob(ckpt_tag_, name, 0, bytes.size(), 0,
-                                  bytes.data(), clio::run::PoolQuery::Local());
-      CLIO_CO_AWAIT(g);
-      if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
-      scan_.img_.checkpoint_.append(bytes);
+  std::sort(sbs.begin(), sbs.end(),
+            [](const format::SuperBlock &a, const format::SuperBlock &b) {
+              return a.gen_ > b.gen_;
+            });
+  // The newest whose checkpoint loads. A checkpoint lost or damaged on the
+  // core falls back to the older copy: its checkpoint and the journal after
+  // it are kept until the next checkpoint (WriteCheckpoint).
+  for (size_t i = 0; i < sbs.size() && !scan_.have_sb_; ++i) {
+    int st = 0;
+    CLIO_CO_AWAIT(LoadCheckpoint(sbs[i], &st));
+    if (st == 2) CLIO_CO_RETURN;  // scan_.ok_ stays false
+    if (st == 1) {
+      HLOG(kError, "single_fs: checkpoint seq {} (superblock gen {}) is "
+           "missing or damaged{}", sbs[i].ckpt_seq_, sbs[i].gen_,
+           i + 1 < sbs.size() ? "; recovering from the older superblock" : "");
+      scan_.fell_back_ = true;
+      scan_.broken_sb_ = sbs[i];
+      continue;
+    }
+    scan_.have_sb_ = true;
+    scan_.sb_ = sbs[i];
+    if (i + 1 < sbs.size()) {
+      scan_.have_prev_ = true;
+      scan_.prev_sb_ = sbs[i + 1];
     }
   }
-  // The journal chunks from the first one the superblock names, in order,
-  // up to the first that is absent. A chunk that fails its check is the torn
-  // tail of an unfinished write: the journal ends before it.
-  clio::run::u64 k = scan_.have_sb_ ? best.first_chunk_ : 0;
-  for (;; ++k) {
-    const std::string name = format::ChunkName(k);
+  // Every copy named a checkpoint that does not load: rebuilding from the
+  // journal alone would drop everything the checkpoints held.
+  if (!sbs.empty() && !scan_.have_sb_) CLIO_CO_RETURN;
+  const format::SuperBlock &best = scan_.sb_;
+  // The journal: the chunks on the core from the first a kept superblock
+  // names, in number order. Chunks are deleted once a checkpoint covers
+  // every record in them, so a chunk a superblock names may be gone (it was
+  // the next number when the superblock was written and was later filled
+  // with records that checkpoint holds): gaps among covered chunks are fine.
+  // What must be contiguous is the SEQUENCE from the checkpoint on: each
+  // chunk holding records past it starts right after the last. A gap there,
+  // or a chunk that fails its check (the torn tail of an unfinished write),
+  // ends the journal.
+  clio::run::u64 start = scan_.have_sb_ ? best.first_chunk_ : 0;
+  if (scan_.have_prev_) start = std::min(start, scan_.prev_sb_.first_chunk_);
+  std::vector<clio::run::u64> present;
+  {
+    auto lf = core_.AsyncGetContainedBlobs(journal_tag_,
+                                           clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(lf);
+    if (lf->GetReturnCode() != 0) CLIO_CO_RETURN;
+    for (const std::string &name : lf->blob_names_) {
+      unsigned long long no = 0;
+      if (std::sscanf(name.c_str(), "j%16llx", &no) == 1 && no >= start) {
+        present.push_back(no);
+      }
+    }
+    std::sort(present.begin(), present.end());
+  }
+  clio::run::u64 expect = (scan_.have_sb_ ? best.ckpt_seq_ : 0) + 1;
+  clio::run::u64 k = start;
+  for (const clio::run::u64 no : present) {
+    k = no;
+    const std::string name = format::ChunkName(no);
     auto sz = core_.AsyncGetBlobSize(journal_tag_, name,
                                      clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 1) break;  // the end of the journal
     if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;
     std::string blob(sz->size_, '\0');
     clio::run::u32 grc = 0;
@@ -224,28 +277,116 @@ clio::run::TaskResume Runtime::FetchDurable() {
     format::ChunkHeader h;
     const char *payload = nullptr;
     if (blob.empty() || grc != 0 || !format::DecodeChunk(blob, &h, &payload) ||
-        h.chunk_no_ != k) {
+        h.chunk_no_ != no) {
       HLOG(kWarning, "single_fs: journal chunk {} is torn; the journal ends "
-           "before it", k);
+           "before it", no);
       break;
     }
+    if (h.last_seq_ >= expect) {
+      if (h.first_seq_ > expect) {
+        HLOG(kError, "single_fs: journal chunk {} starts at seq {} but seq {} "
+             "is in no chunk; the journal ends before it", no, h.first_seq_,
+             expect);
+        break;
+      }
+      expect = h.last_seq_ + 1;
+    }
     scan_.img_.chunks_.emplace_back(payload, static_cast<size_t>(h.nbytes_));
-    scan_.chunks_.push_back({k, h.last_seq_});
+    scan_.chunks_.push_back({no, h.last_seq_});
+    k = no + 1;
   }
   scan_.next_chunk_ = k;
+  HLOG(kInfo, "single_fs: journal chunks {} .. {} read ({} chunk(s))",
+       scan_.chunks_.empty() ? k : scan_.chunks_.front().no_, k,
+       scan_.chunks_.size());
   scan_.img_.valid_ = true;
-  // A checkpoint that does not decode must not be rebuilt from: the rebuild
-  // would drop everything it held and the next checkpoint would keep that.
-  if (scan_.have_sb_ && best.ckpt_seq_ != 0) {
-    format::CkptHeader ch;
-    const char *body = nullptr;
-    if (!format::DecodeCkpt(scan_.img_.checkpoint_, &ch, &body) ||
-        ch.seq_ != best.ckpt_seq_) {
-      HLOG(kError, "single_fs: checkpoint seq {} fails its check", best.ckpt_seq_);
-      CLIO_CO_RETURN;
+  scan_.ok_ = true;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::PruneDurableLeftovers() {
+  CLIO_TASK_BODY_BEGIN
+  {
+    auto f = core_.AsyncGetContainedBlobs(ckpt_tag_,
+                                          clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(f);
+    if (f->GetReturnCode() == 0) {
+      for (const std::string &name : f->blob_names_) {
+        unsigned long long seq = 0;
+        unsigned part = 0;
+        if (std::sscanf(name.c_str(), "c%16llx.%u", &seq, &part) != 2) {
+          continue;  // a superblock
+        }
+        if (seq == ckpt_seq_ || seq == prev_ckpt_seq_) continue;
+        auto d = core_.AsyncDelBlob(ckpt_tag_, name,
+                                    clio::run::PoolQuery::Local());
+        CLIO_CO_AWAIT(d);
+      }
     }
   }
-  scan_.ok_ = true;
+  const clio::run::u64 first =
+      chunks_.empty() ? next_chunk_ : chunks_.front().no_;
+  {
+    auto f = core_.AsyncGetContainedBlobs(journal_tag_,
+                                          clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(f);
+    if (f->GetReturnCode() == 0) {
+      for (const std::string &name : f->blob_names_) {
+        unsigned long long no = 0;
+        if (std::sscanf(name.c_str(), "j%16llx", &no) != 1 || no >= first) {
+          continue;
+        }
+        HLOG(kInfo, "single_fs: recovery deletes leftover journal chunk {} "
+             "(first in use {})", no, first);
+        auto d = core_.AsyncDelBlob(journal_tag_, name,
+                                    clio::run::PoolQuery::Local());
+        CLIO_CO_AWAIT(d);
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadCheckpoint(const format::SuperBlock &sb,
+                                              int *status) {
+  CLIO_TASK_BODY_BEGIN
+  *status = 0;
+  scan_.img_.checkpoint_.clear();
+  if (sb.ckpt_seq_ == 0) CLIO_CO_RETURN;  // no checkpoint yet: journal only
+  for (clio::run::u32 part = 0; part < sb.ckpt_parts_; ++part) {
+    const std::string name = format::CkptPartName(sb.ckpt_seq_, part);
+    auto sz = core_.AsyncGetBlobSize(ckpt_tag_, name,
+                                     clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() == 1) {
+      *status = 1;  // a part is gone
+      CLIO_CO_RETURN;
+    }
+    if (sz->GetReturnCode() != 0) {
+      *status = 2;
+      CLIO_CO_RETURN;
+    }
+    std::string bytes(sz->size_, '\0');
+    auto g = core_.AsyncGetBlob(ckpt_tag_, name, 0, bytes.size(), 0,
+                                bytes.data(), clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(g);
+    if (g->GetReturnCode() != 0) {
+      *status = 1;  // unreadable: as damaged
+      CLIO_CO_RETURN;
+    }
+    scan_.img_.checkpoint_.append(bytes);
+  }
+  // A checkpoint that does not decode must not be rebuilt from: the rebuild
+  // would drop everything it held and the next checkpoint would keep that.
+  format::CkptHeader ch;
+  const char *body = nullptr;
+  if (!format::DecodeCkpt(scan_.img_.checkpoint_, &ch, &body) ||
+      ch.seq_ != sb.ckpt_seq_) {
+    scan_.img_.checkpoint_.clear();
+    *status = 1;
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -438,9 +579,24 @@ clio::run::TaskResume Runtime::Recover(bool *ok) {
   durable_seq_.store(std::min(durable, cursor));
   flushed_seq_ = durable_seq_.load();
   if (scan_.have_sb_) {
+    // After a fallback the next superblock goes over the damaged copy (the
+    // generation after the one recovered from), never over the good one.
     super_gen_ = scan_.sb_.gen_;
     ckpt_seq_ = scan_.sb_.ckpt_seq_;
     ckpt_parts_ = scan_.sb_.ckpt_parts_;
+  }
+  if (scan_.have_prev_) {
+    prev_ckpt_seq_ = scan_.prev_sb_.ckpt_seq_;
+    prev_ckpt_parts_ = scan_.prev_sb_.ckpt_parts_;
+  }
+  if (scan_.fell_back_ && scan_.broken_sb_.ckpt_seq_ != ckpt_seq_) {
+    // The damaged checkpoint's remaining parts name nothing now.
+    for (clio::run::u32 part = 0; part < scan_.broken_sb_.ckpt_parts_; ++part) {
+      auto d = core_.AsyncDelBlob(
+          ckpt_tag_, format::CkptPartName(scan_.broken_sb_.ckpt_seq_, part),
+          clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(d);
+    }
   }
   last_ckpt_ns_ = last_sync_ns_ = SteadyNs();
   // Files freed after the checkpoint may still hold their data: the chunks
@@ -454,6 +610,7 @@ clio::run::TaskResume Runtime::Recover(bool *ok) {
   ns::detail::NsCrashHit(ns::detail::kNsCpRecoverFreed);
   QueueOrphans();
   CLIO_CO_AWAIT(GcLeakedData());
+  CLIO_CO_AWAIT(PruneDurableLeftovers());
   // Shrinks whose cleanup never finished: finish them now (logged, after
   // the cleanup is synced). Then every file's stale extent is marked
   // unknown: puts whose size reservation never reached the journal may lie
@@ -487,6 +644,9 @@ clio::run::TaskResume Runtime::FlushJournal() {
   std::vector<std::pair<clio::run::u64, clio::run::u64>> freed;
   CollectFreedFiles(bytes, 0, &freed);
   ns::detail::NsCrashHit(ns::detail::kNsCpFlushChunkBefore);
+  if (FlushDelayUs() > 0.0) {
+    CLIO_CO_AWAIT(clio::run::yield(FlushDelayUs()));  // tests only
+  }
   auto put = core_.AsyncPutBlob(journal_tag_, format::ChunkName(next_chunk_), 0,
                                 blob.size(), blob.data(), -1.0f,
                                 clio::cte::core::Context(), 0,
@@ -602,8 +762,12 @@ clio::run::TaskResume Runtime::WriteCheckpoint() {
   if (s2->GetReturnCode() != 0) CLIO_CO_RETURN;
   ns::detail::NsCrashHit(ns::detail::kNsCpCkptSuperSynced);
   // Current now: the records through seq are durable in the checkpoint.
-  const clio::run::u64 old_seq = ckpt_seq_;
-  const clio::run::u32 old_parts = ckpt_parts_;
+  // The checkpoint before the one just replaced goes; the one just replaced
+  // stays as the fallback (FetchDurable), with the journal after it.
+  const clio::run::u64 old_seq = prev_ckpt_seq_;
+  const clio::run::u32 old_parts = prev_ckpt_parts_;
+  prev_ckpt_seq_ = ckpt_seq_;
+  prev_ckpt_parts_ = ckpt_parts_;
   super_gen_ = sb.gen_;
   ckpt_seq_ = seq;
   ckpt_parts_ = parts;
@@ -619,7 +783,12 @@ clio::run::TaskResume Runtime::WriteCheckpoint() {
     }
   }
   ns::detail::NsCrashHit(ns::detail::kNsCpCkptOldDeleted);
-  while (!chunks_.empty() && chunks_.front().last_seq_ <= seq) {
+  HLOG(kInfo, "single_fs: checkpoint {} names first chunk {}; journal "
+       "chunks through seq {} go ({} chunk(s) held, front {} last seq {})",
+       seq, sb.first_chunk_, prev_ckpt_seq_, chunks_.size(),
+       chunks_.empty() ? 0 : chunks_.front().no_,
+       chunks_.empty() ? 0 : chunks_.front().last_seq_);
+  while (!chunks_.empty() && chunks_.front().last_seq_ <= prev_ckpt_seq_) {
     auto d = core_.AsyncDelBlob(journal_tag_,
                                 format::ChunkName(chunks_.front().no_),
                                 clio::run::PoolQuery::Local());
@@ -723,6 +892,22 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
 clio::run::TaskResume Runtime::Destroy(
     clio::run::shared_ptr<DestroyTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  // No new drain or namespace op enters the segment; the ones inside it
+  // (a drain suspended on a journal put) finish first: unmapping under them
+  // would have them resume into unmapped memory.
+  stopping_.store(true);
+  while (view_users_.load() > 0) {
+    CLIO_CO_AWAIT(clio::run::yield(kStopPollUs));
+  }
+  if (ns_view_.Ready()) {
+    // What the ring still holds is journaled and synced: a destroy loses
+    // nothing a client was told is applied.
+    do {
+      CLIO_CO_AWAIT(FlushJournal());
+    } while (flushed_records_ > 0);
+    sync_requested_.store(true);
+    CLIO_CO_AWAIT(SyncJournal());
+  }
   ns_view_.Detach();  // the owner destroys the segment
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -739,7 +924,8 @@ clio::run::TaskResume Runtime::Monitor(
 
 clio::run::TaskResume Runtime::Drain(clio::run::shared_ptr<DrainTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (ns_view_.Ready()) {
+  ViewUse use(&view_users_);
+  if (!stopping_.load() && ns_view_.Ready()) {
     CLIO_CO_AWAIT(RepairIfDue());
     CLIO_CO_AWAIT(FlushJournal());
     CLIO_CO_AWAIT(SyncJournal());
@@ -765,6 +951,10 @@ clio::run::TaskResume Runtime::Sync(clio::run::shared_ptr<SyncTask> &task) {
                                  .count();
     if (waited_ms >= task->timeout_ms_) {
       task->return_code_ = ETIMEDOUT;
+      CLIO_CO_RETURN;
+    }
+    if (stopping_.load() && !ns_view_.Ready()) {
+      task->return_code_ = EIO;  // destroyed before the seq was durable
       CLIO_CO_RETURN;
     }
     sync_requested_.store(true);  // the drain makes the journal durable
@@ -837,11 +1027,13 @@ int Runtime::RunNsOp(NsOpTask *t) {
 clio::run::TaskResume Runtime::NsOp(clio::run::shared_ptr<NsOpTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->SetReturnCode(0);
-  if (!ns_view_.Ready()) {
-    task->err_ = EIO;
-    CLIO_CO_RETURN;
-  }
+  ViewUse use(&view_users_);
   for (;;) {
+    // Checked every pass: a full log is only drained while not stopping.
+    if (stopping_.load() || !ns_view_.Ready()) {
+      task->err_ = ESHUTDOWN;
+      break;
+    }
     // A full op log is drained by this runtime's own Drain: never wait for
     // it on this worker. A mutation that finds no room runs nothing; yield
     // and retry.

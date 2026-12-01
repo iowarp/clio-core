@@ -107,14 +107,24 @@ inline constexpr u32 kSfsTypeFrag = 4;
 
 /** Longest name component held in the table (POSIX NAME_MAX). */
 static constexpr u32 kMaxName = 255;
-/** Longest symlink target held in the table. */
-static constexpr u32 kMaxTarget = 1023;
 /** Longest path an op log record carries. */
 static constexpr u32 kMaxPath = 4095;
+/** Longest symlink target held in the table (Linux's limit, PATH_MAX - 1;
+ *  a symlink record carries it as its second path). */
+static constexpr u32 kMaxTarget = kMaxPath;
 /** "No slot" in an index field. */
 static constexpr u32 kNoSlot = 0xFFFFFFFFu;
-/** Largest xattr value held in the segment (larger: E2BIG). */
-static constexpr u32 kMaxXattrValue = 2048;
+/** Largest xattr value (Linux's XATTR_SIZE_MAX; larger: E2BIG). */
+static constexpr u32 kMaxXattrValue = 65536;
+/** Xattr value bytes held in the slot itself; a longer value spills into
+ *  the record table (XattrRecId). */
+static constexpr u32 kXattrInline = 2048;
+/** Longest second path an op record carries (a setxattr's name, NUL and
+ *  value; every other op's second path is at most kMaxPath). */
+static constexpr u32 kMaxOpPath2 = kMaxName + 1 + kMaxXattrValue;
+/** Record ids at and above this are the namespace's own (spilled xattr
+ *  values); RecPut refuses them. */
+static constexpr u64 kInternalRecBase = 0xFFFF000000000000ull;
 /** chown(2) field value that leaves the field unchanged. */
 static constexpr u32 kNoChange = 0xFFFFFFFFu;
 
@@ -344,7 +354,7 @@ struct XattrSlot {
   u16 pad_;
   u32 val_len_;
   char name_[kMaxName + 1];
-  char val_[kMaxXattrValue];
+  char val_[kXattrInline];  ///< the value when val_len_ <= kXattrInline
 };
 
 /**
@@ -399,9 +409,18 @@ struct OpRec {
   u32 etype_;
   u32 etype2_;
   u16 plen_;   ///< path length
-  u16 p2len_;  ///< path2 length
-  u32 pad_;
+  u16 p2len_;  ///< path2 length, low 16 bits (OpPath2Len)
+  u32 p2hi_;   ///< path2 length, the bits above 16 (0 in older journals)
 };
+
+/**
+ * The second path's length of an op record.
+ * @param r the record
+ * @return its length in bytes
+ */
+inline u32 OpPath2Len(const OpRec &r) {
+  return static_cast<u32>(r.p2len_) | (r.p2hi_ << 16);
+}
 
 /** Attributes of one name, as lookups report them. */
 struct Attr {
@@ -440,7 +459,7 @@ struct Limits {
 /** Segment root. */
 struct Root {
   static constexpr u64 kMagic = 0x31534E5346534C43ull;  // "CLSFSNS1"
-  static constexpr u32 kVersion = 4;  // 4: the record table
+  static constexpr u32 kVersion = 5;  // 4: record table; 5: 4095-byte targets
   u64 magic_;
   u32 version_;
   std::atomic<u32> ready_;
@@ -604,9 +623,10 @@ inline bool ForEachOpRecord(
       return false;
     }
     const size_t body = sizeof(OpRec);
-    if (body + r.plen_ + r.p2len_ > r.len_) return false;
+    const u32 p2len = OpPath2Len(r);
+    if (body + r.plen_ + p2len > r.len_) return false;
     const std::string path(p + off + body, r.plen_);
-    const std::string path2(p + off + body + r.plen_, r.p2len_);
+    const std::string path2(p + off + body + r.plen_, p2len);
     if (!fn(r, path, path2)) return true;
     off += r.len_;
   }
@@ -1162,7 +1182,8 @@ class View {
    * setxattr(2).
    * @param path the file
    * @param name attribute name
-   * @param value attribute value (at most kMaxXattrValue bytes)
+   * @param value attribute value (at most kMaxXattrValue bytes; longer than
+   *        kXattrInline is kept in the record table)
    * @param flags XATTR_CREATE (1) / XATTR_REPLACE (2)
    * @param now wall ns (the file's new ctime)
    * @return 0, EEXIST, ENODATA, ENOENT, ERANGE (bad name), E2BIG (value too
@@ -1408,6 +1429,29 @@ class View {
   u32 SlotOf(const Dentry *d) { return static_cast<u32>(d - Dentries()); }
   /** Find (or insert) an xattr slot; lock held. */
   XattrSlot *XattrSlotLocked(u64 id, const std::string &name, bool insert);
+  /** @return the record id a spilled value of this slot is kept under */
+  u64 XattrRecId(const XattrSlot *x) {
+    return kInternalRecBase + static_cast<u64>(x - Xattrs());
+  }
+  /**
+   * Set a slot's value: inline, or spilled into the record table (lock
+   * held; room checked).
+   * @param x the slot
+   * @param value the value
+   * @return false when the record table had no room
+   */
+  bool XattrStoreLocked(XattrSlot *x, const std::string &value);
+  /**
+   * A slot's value (lock held).
+   * @param x the slot
+   * @param out receives the value
+   */
+  void XattrValueLocked(XattrSlot *x, std::string *out);
+  /**
+   * Drop a slot's spilled value, if any (lock held).
+   * @param x the slot
+   */
+  void XattrDropValueLocked(XattrSlot *x);
   /** Free every xattr slot of an inode; lock held. */
   void FreeXattrsLocked(Inode *ino);
   /** Find (or insert) an append-lock slot; lock held. */
@@ -1566,7 +1610,8 @@ class View {
    * @param fn the mutation, run under the writer lock; returns an errno or 0
    * @return the mutation's result, or ENAMETOOLONG
    */
-  int Mutate(size_t plen, size_t p2len, const std::function<int()> &fn);
+  int Mutate(size_t plen, size_t p2len, const std::function<int()> &fn,
+             size_t p2max = kMaxPath);
 
   // ---- repair and rebuild (sfs_ns_repair_impl.h) ----
 

@@ -383,12 +383,11 @@ inline bool View::LoadCheckpointLocked(const std::string &blob, u64 *seq) {
     const std::string xname(name, nlen);
     XattrSlot *x = XattrSlotLocked(id, xname, true);
     Inode *ino = FindInodeLocked(id);
-    if (x == nullptr || ino == nullptr) {
+    if (x == nullptr || ino == nullptr ||
+        !XattrStoreLocked(x, std::string(val, vlen))) {
       return detail::CkptLoadFail(13);
     }
     ino->nxattr_++;
-    x->val_len_ = vlen;
-    std::memcpy(x->val_, val, vlen);
   }
   // Records (absent in a checkpoint written before the record table).
   if (r.Left() != 0) {
@@ -473,25 +472,28 @@ inline void View::EncodeBodyLocked(std::string *out) {
   }
   w.U32(n);
   for (u32 i = 0; i < root_->n_xattrs_; ++i) {
-    const XattrSlot &x = xt[i];
+    XattrSlot &x = Xattrs()[i];
     if (x.id_ == 0 || x.id_ == detail::kFreedId) continue;
+    std::string val;
+    XattrValueLocked(&x, &val);  // inline, or spilled into the records
     w.U64(x.id_);
     w.U16(x.name_len_);
-    w.U32(x.val_len_);
+    w.U32(static_cast<u32>(val.size()));
     w.Bytes(x.name_, x.name_len_);
-    w.Bytes(x.val_, x.val_len_);
+    w.Bytes(val.data(), val.size());
   }
   // Records, one entry per record (chunk 0 names its chunk count).
   const RecSlot *rt = Records();
   n = 0;
   for (u32 i = 0; i < root_->n_records_; ++i) {
-    if (rt[i].id_ != 0 && rt[i].id_ != detail::kFreedId && rt[i].chunk_ == 0) {
+    // Spilled xattr values (internal ids) are written with their xattrs.
+    if (rt[i].id_ != 0 && rt[i].id_ < kInternalRecBase && rt[i].chunk_ == 0) {
       ++n;
     }
   }
   w.U32(n);
   for (u32 i = 0; i < root_->n_records_; ++i) {
-    if (rt[i].id_ == 0 || rt[i].id_ == detail::kFreedId || rt[i].chunk_ != 0) {
+    if (rt[i].id_ == 0 || rt[i].id_ >= kInternalRecBase || rt[i].chunk_ != 0) {
       continue;
     }
     std::string rec;
@@ -586,6 +588,17 @@ inline bool View::Fsck(FsckReport *rep) {
     if (!RecReadLocked(c.id_, &rec)) {
       rep->other_.push_back("record " + std::to_string(c.id_) +
                             " is missing a chunk");
+    }
+    // A spilled xattr value belongs to a live slot that says it spilled.
+    if (c.id_ >= kInternalRecBase && c.chunk_ == 0) {
+      const u64 slot = c.id_ - kInternalRecBase;
+      const XattrSlot *x =
+          slot < root_->n_xattrs_ ? &Xattrs()[slot] : nullptr;
+      if (x == nullptr || x->id_ == 0 || x->id_ == detail::kFreedId ||
+          x->val_len_ <= kXattrInline) {
+        rep->other_.push_back("spilled xattr value of slot " +
+                              std::to_string(slot) + " has no owner");
+      }
     }
   }
   const Inode *t = Inodes();

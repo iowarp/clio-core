@@ -535,12 +535,23 @@ callbacks are untouched.
   a put and its widening). Test: `test_sfs_persist` "a write racing a
   truncate leaves no stale bytes" (a hook runs the truncate between the
   write's size check and its put).
-- **Destroy vs. a suspended drain:** Destroy can run while a drain is
-  suspended mid-flush.
+- **Destroy vs. a suspended drain: done.** Destroy stops new drains and
+  namespace ops, waits for the ones inside the segment, journals and syncs
+  what the ring holds, then unmaps.
 - **pid reuse:** liveness checks of lock holders compare pids only; the
   existing module also checks the process start time.
-- **Superblock fallback:** a missing checkpoint part fails recovery instead
-  of falling back to the other superblock copy.
+- **Superblock fallback: done.** The checkpoint before the current one, and
+  the journal after it, are kept until the next checkpoint; recovery falls
+  back to the older superblock copy when the newer one's checkpoint is
+  missing or fails its check. The journal is read by listing its chunks and
+  requiring the record SEQUENCE to be contiguous from the checkpoint on
+  (chunk numbers may have gaps: a chunk every record of which a checkpoint
+  covers is deleted). Recovery deletes checkpoint parts and chunks a crash
+  mid-cleanup left behind.
+- **Table capacity:** every table (inodes, entries, targets, xattrs, size
+  locks, opens, records) is a fixed open-addressing array sized at format
+  time; a full table is ENOSPC. Moving them onto a growable shared-memory
+  map with per-bucket timed locks is planned.
 - **Runtime crash:** ring records never journaled are lost (allowed: not
   fsynced).
 - **Power loss:** bounded by the core's SyncTag (section 2.6).

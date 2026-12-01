@@ -63,6 +63,7 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
+#include "clio_runtime/admin/admin_client.h"
 #include "clio_cte/hash_fs/sfs_federation.h"
 #include "clio_cte/single_fs/single_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
@@ -737,6 +738,145 @@ bool PageExists(const std::string &tag_name, const std::string &blob) {
                           clio::run::PoolQuery::Local()) == 0;
 }
 
+/** Files of the destroy-during-drain phases. */
+constexpr int kDestroyFiles = 12;
+
+/**
+ * Child: write files (not fsynced) while every journal flush is held mid-put
+ * by the runtime's test delay, then destroy the single_fs pool while a drain
+ * is suspended there. The destroy must wait for it, journal and sync what is
+ * left, and the runtime must stay up.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void DestroyDrainChild(sfs::Client *c, ns::View &v) {
+  REQUIRE(v.Mkdir("/dd", 0755, 0, 0, 1) == 0);
+  for (int i = 0; i < kDestroyFiles; ++i) {
+    const u64 id = CreateFile(v, "/dd/f" + std::to_string(i));
+    const std::vector<char> bytes = Pattern(2000, 200 + i);
+    REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) == 2000);
+  }
+  // The drain picks the records up and is held before its journal put.
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  clio::run::admin::Client admin(clio::run::kAdminPoolId);
+  auto d = admin.AsyncDestroyPool(clio::run::PoolQuery::Local(), SfsPool());
+  d.Wait();
+  REQUIRE(d->GetReturnCode() == 0);
+  // The runtime survived the destroy: it still answers.
+  clio::cte::core::Client core(clio::run::PoolId::FromString(kCorePoolId));
+  auto t = core.AsyncGetOrCreateTag("dd_alive", clio::cte::core::TagId::GetNull(),
+                                    clio::run::PoolQuery::Local());
+  t.Wait();
+  REQUIRE(t->GetReturnCode() == 0);
+}
+
+/**
+ * Child, after a restart with recovery: every file written before the
+ * destroy is there (the destroy journaled and synced it).
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void DestroyDrainVerifyChild(sfs::Client *c, ns::View &v) {
+  for (int i = 0; i < kDestroyFiles; ++i) {
+    ns::Attr a;
+    INFO("file " << i);
+    REQUIRE(v.Lookup("/dd/f" + std::to_string(i), &a) == 0);
+    REQUIRE(a.size == 2000);
+    std::vector<char> got(2000, 0);
+    REQUIRE(c->Read(a.id, 0, got.data(), got.size()) == 2000);
+    REQUIRE(got == Pattern(2000, 200 + i));
+  }
+  ns::FsckReport rep;
+  REQUIRE(v.Fsck(&rep));
+}
+
+/** Files of the checkpoint-fallback phases. */
+constexpr int kCkptFiles = 40;
+
+/**
+ * Write and fsync files /cb/f<from> .. /cb/f<to - 1> (3000 bytes each).
+ * @param c the client
+ * @param v the view
+ * @param from first file number
+ * @param to one past the last
+ */
+void WriteCkptFiles(sfs::Client *c, ns::View &v, int from, int to) {
+  for (int i = from; i < to; ++i) {
+    const u64 id = CreateFile(v, "/cb/f" + std::to_string(i));
+    const std::vector<char> bytes = Pattern(3000, 100 + i);
+    REQUIRE(c->Write(id, 0, bytes.data(), bytes.size()) == 3000);
+    REQUIRE(c->Fsync(id) == 0);
+  }
+}
+
+/**
+ * Child: two batches of files with a checkpoint after each, then the newest
+ * checkpoint's first part is deleted on the core (storage losing it). The
+ * driver then kills and recovers the runtime: recovery must fall back to the
+ * older superblock's checkpoint and the journal kept after it.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void CkptBreakChild(sfs::Client *c, ns::View &v) {
+  REQUIRE(v.Mkdir("/cb", 0755, 0, 0, 1) == 0);
+  WriteCkptFiles(c, v, 0, kCkptFiles / 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // ckpt A
+  WriteCkptFiles(c, v, kCkptFiles / 2, kCkptFiles);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // ckpt B
+  // The newest superblock, and the checkpoint it names.
+  clio::cte::core::Client core(clio::run::PoolId::FromString(kCorePoolId));
+  auto t = core.AsyncGetOrCreateTag(sfs::format::CkptTagName(SfsPool().ToU64()),
+                                    clio::cte::core::TagId::GetNull(),
+                                    clio::run::PoolQuery::Local());
+  t.Wait();
+  REQUIRE(t->GetReturnCode() == 0);
+  sfs::format::SuperBlock newest;
+  int found = 0;
+  for (clio::run::u32 slot = 0; slot < 2; ++slot) {
+    const std::string name = sfs::format::SuperName(slot);
+    clio::run::u64 size = 0;
+    if (core.GetBlobSize(t->tag_id_, name, &size,
+                         clio::run::PoolQuery::Local()) != 0 || size == 0) {
+      continue;
+    }
+    std::string blob(size, '\0');
+    auto g = core.AsyncGetBlob(t->tag_id_, name, 0, size, 0, blob.data(),
+                               clio::run::PoolQuery::Local());
+    g.Wait();
+    sfs::format::SuperBlock sb;
+    if (g->GetReturnCode() == 0 && sfs::format::DecodeSuper(blob, &sb)) {
+      ++found;
+      if (sb.gen_ > newest.gen_) newest = sb;
+    }
+  }
+  REQUIRE(found == 2);  // two checkpoints were written
+  REQUIRE(newest.ckpt_seq_ != 0);
+  auto d = core.AsyncDelBlob(t->tag_id_,
+                             sfs::format::CkptPartName(newest.ckpt_seq_, 0),
+                             clio::run::PoolQuery::Local());
+  d.Wait();
+  REQUIRE(d->GetReturnCode() == 0);
+}
+
+/**
+ * Child, after the recovery: every file of both batches is intact.
+ * @param c the client (attached)
+ * @param v the namespace view
+ */
+void CkptBreakVerifyChild(sfs::Client *c, ns::View &v) {
+  for (int i = 0; i < kCkptFiles; ++i) {
+    ns::Attr a;
+    INFO("file " << i);
+    REQUIRE(v.Lookup("/cb/f" + std::to_string(i), &a) == 0);
+    REQUIRE(a.size == 3000);
+    std::vector<char> got(3000, 0);
+    REQUIRE(c->Read(a.id, 0, got.data(), got.size()) == 3000);
+    REQUIRE(got == Pattern(3000, 100 + i));
+  }
+  ns::FsckReport rep;
+  REQUIRE(v.Fsck(&rep));
+}
+
 /**
  * Child, truncate phase: write 2.5 MiB, fsync, record the id, then shrink to
  * 100 bytes and die inside the shrink, after the shrink is logged and before
@@ -1315,6 +1455,14 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     HashBuildChild(&c, *v);
   } else if (phase == "hash_verify") {
     HashVerifyChild(&c, *v);
+  } else if (phase == "destroy_drain") {
+    DestroyDrainChild(&c, *v);
+  } else if (phase == "destroy_drain_verify") {
+    DestroyDrainVerifyChild(&c, *v);
+  } else if (phase == "ckpt_break") {
+    CkptBreakChild(&c, *v);
+  } else if (phase == "ckpt_break_verify") {
+    CkptBreakVerifyChild(&c, *v);
   } else if (phase == "nsop") {
     NsOpChild(&c, *v);
   } else if (phase == "write_trunc_race") {
@@ -1379,6 +1527,19 @@ TEST_CASE("single_fs: an unlinked open file is freed by recovery after a kill",
 TEST_CASE("single_fs: concurrent extending writers lose no bytes (#1441)",
           "[sfs][persist][mt]") {
   RunPhaseCycle({"mt_extend"});
+}
+
+TEST_CASE("single_fs: destroying the pool while a drain is suspended",
+          "[sfs][persist]") {
+  // Every journal flush waits 1.5 s between reading the ring and its put.
+  ctp::SystemInfo::Setenv("CLIO_SFS_TEST_FLUSH_DELAY_US", "1500000", 1);
+  RunCrashRestart("destroy_drain", "", "destroy_drain_verify", 200);
+  ctp::SystemInfo::Unsetenv("CLIO_SFS_TEST_FLUSH_DELAY_US");
+}
+
+TEST_CASE("single_fs: a lost checkpoint falls back to the older superblock",
+          "[sfs][persist][crash]") {
+  RunCrashRestart("ckpt_break", "", "ckpt_break_verify", 500);
 }
 
 TEST_CASE("single_fs: namespace primitives as runtime tasks",

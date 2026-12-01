@@ -367,8 +367,6 @@ SINGLE_FS_UNSUP = {
     'hardlinks': 'high-level libfuse gives each name its own kernel inode, so '
                  'a write through one hard link reaches the other only after '
                  'the attribute cache expires (needs the low-level FUSE API)',
-    'xattrs': 'single_fs keeps an xattr value in a 2 KiB shared-memory slot '
-              '(kMaxXattrValue); a larger value fails with E2BIG',
 }
 
 

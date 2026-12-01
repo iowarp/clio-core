@@ -151,6 +151,22 @@ class Runtime : public clio::run::Container {
  private:
   /** Yield between retries of an NsOp that found the op log full (us). */
   static constexpr double kNsOpRetryUs = 200.0;
+  /** Destroy's poll while tasks are still inside the segment (us). */
+  static constexpr double kStopPollUs = 1000.0;
+
+  /** Set by Destroy: no Drain or NsOp starts on the segment any more. */
+  std::atomic<bool> stopping_{false};
+  /** Drain and NsOp bodies inside the segment: Destroy unmaps it only once
+   *  this is 0 (a drain suspended mid-flush resumes into the segment). */
+  std::atomic<int> view_users_{0};
+  /** Holds one view_users_ count for a scope. */
+  struct ViewUse {
+    std::atomic<int> *n_;
+    explicit ViewUse(std::atomic<int> *n) : n_(n) { n_->fetch_add(1); }
+    ~ViewUse() { n_->fetch_sub(1); }
+    ViewUse(const ViewUse &) = delete;
+    ViewUse &operator=(const ViewUse &) = delete;
+  };
 
   /**
    * Run the task's primitive against the namespace once.
@@ -169,7 +185,15 @@ class Runtime : public clio::run::Container {
   struct DurableScan {
     bool ok_ = false;                 ///< every read the scan needed worked
     bool have_sb_ = false;            ///< a valid superblock was found
-    format::SuperBlock sb_;           ///< the current superblock
+    format::SuperBlock sb_;           ///< the superblock recovered from
+    /** The other superblock copy, older than sb_, whose checkpoint is kept
+     *  as the fallback (have_prev_ when it exists). */
+    bool have_prev_ = false;
+    format::SuperBlock prev_sb_;
+    /** The newer superblock's checkpoint was missing or failed its check:
+     *  recovery fell back to the older copy. */
+    bool fell_back_ = false;
+    format::SuperBlock broken_sb_;    ///< the newer copy, when fell_back_
     clio::run::u64 next_chunk_ = 0;   ///< first chunk number not on the core
     std::deque<ChunkRef> chunks_;     ///< the journal chunks found
     ns::DurableImage img_;            ///< the image the segment is rebuilt from
@@ -200,6 +224,23 @@ class Runtime : public clio::run::Container {
    * @return the coroutine
    */
   clio::run::TaskResume FetchDurable();
+  /**
+   * Read the checkpoint a superblock names into scan_.img_.checkpoint_ and
+   * check it.
+   * @param sb the superblock
+   * @param status 0 loaded; 1 missing or failing its check (another copy may
+   *        do); 2 the core could not answer
+   * @return the coroutine
+   */
+  clio::run::TaskResume LoadCheckpoint(const format::SuperBlock &sb,
+                                       int *status);
+  /**
+   * Recovery: delete checkpoint parts neither kept checkpoint names, and
+   * journal chunks before the first one recovery read. A crash between a
+   * superblock write and the deletes that follow it leaves them behind.
+   * @return the coroutine
+   */
+  clio::run::TaskResume PruneDurableLeftovers();
   /**
    * Startup recovery: fetch the durable state, rebuild the segment from it,
    * and take over its journal numbering.
@@ -307,6 +348,11 @@ class Runtime : public clio::run::Container {
   std::deque<ChunkRef> chunks_;           ///< journal chunks on the core
   clio::run::u64 ckpt_seq_ = 0;           ///< seq of the current checkpoint
   clio::run::u32 ckpt_parts_ = 0;         ///< its parts
+  /** The checkpoint before it, kept (with the journal after it) so that a
+   *  current checkpoint lost or damaged on the core can be recovered from
+   *  the older superblock copy. 0: none. */
+  clio::run::u64 prev_ckpt_seq_ = 0;
+  clio::run::u32 prev_ckpt_parts_ = 0;
   clio::run::u64 super_gen_ = 0;          ///< generation of the superblock
   clio::run::u64 last_ckpt_ns_ = 0;       ///< when the last checkpoint ran
   clio::run::u64 last_sync_ns_ = 0;       ///< when the journal was last synced

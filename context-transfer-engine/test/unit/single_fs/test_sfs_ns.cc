@@ -457,7 +457,10 @@ TEST_CASE("extended attributes", "[single_fs][ns]") {
   REQUIRE(s.v.Removexattr("/xf", "user.k", 3) == 0);
   REQUIRE(s.v.Getxattr("/xf", "user.k", &val) == ENODATA);
   REQUIRE(s.v.Removexattr("/xf", "user.k", 4) == ENODATA);
-  REQUIRE(s.v.Setxattr("/xf", "user.big", std::string(3000, 'x'), 0, 5) ==
+  // Over Linux's XATTR_SIZE_MAX (64 KiB; 3000 bytes is fine since values
+  // spill into the record table).
+  REQUIRE(s.v.Setxattr("/xf", "user.big",
+                       std::string(ns::kMaxXattrValue + 1, 'x'), 0, 5) ==
           E2BIG);
   REQUIRE(s.v.Getxattr("/nope", "user.k", &val) == ENOENT);
 }
@@ -1259,6 +1262,92 @@ TEST_CASE("records survive checkpoint recovery and redo",
     ns::FsckReport rep;
     REQUIRE(v->Fsck(&rep));
   }
+}
+
+TEST_CASE("symlink targets up to 4095 bytes", "[single_fs][ns]") {
+  Seg s;
+  REQUIRE(s.ok);
+  const std::string longest(4095, 't');
+  REQUIRE(s.v.Symlink(longest, "/l", 1, 1, 2) == 0);
+  std::string got;
+  REQUIRE(s.v.Readlink("/l", &got) == 0);
+  REQUIRE(got == longest);
+  REQUIRE(Get(s.v, "/l").size == longest.size());
+  REQUIRE(s.v.Symlink(std::string(4096, 't'), "/m", 1, 1, 2) == ENAMETOOLONG);
+  // Redo and checkpoint recovery keep it whole.
+  Seg red;
+  REQUIRE(red.ok);
+  REQUIRE(red.v.RedoRecords(RingPayload(s.v)) == 0);
+  REQUIRE(red.v.Readlink("/l", &got) == 0);
+  REQUIRE(got == longest);
+  std::string ckpt;
+  u64 cseq = 0;
+  double pause_ms = 0.0;
+  REQUIRE(s.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+  ns::DurableImage img;
+  img.valid_ = true;
+  img.checkpoint_ = ckpt;
+  Seg dst;
+  REQUIRE(dst.ok);
+  u64 cursor = 0;
+  REQUIRE(dst.v.RecoverFrom(img, &cursor));
+  REQUIRE(dst.v.Readlink("/l", &got) == 0);
+  REQUIRE(got == longest);
+}
+
+TEST_CASE("xattr values up to 64 KiB, inline and spilled",
+          "[single_fs][ns][xattr]") {
+  Seg s;
+  REQUIRE(s.ok);
+  REQUIRE(MakeFile(s.v, "/x") == 0);
+  const std::string small(100, 's');
+  std::string big(ns::kMaxXattrValue, '\0');
+  for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>(i * 7);
+  REQUIRE(s.v.Setxattr("/x", "user.small", small, 0, 3) == 0);
+  REQUIRE(s.v.Setxattr("/x", "user.big", big, 0, 3) == 0);
+  REQUIRE(s.v.Setxattr("/x", "user.huge", big + "x", 0, 3) == E2BIG);
+  std::string got;
+  REQUIRE(s.v.Getxattr("/x", "user.big", &got) == 0);
+  REQUIRE(got == big);
+  // Spilled -> inline -> spilled again, then removed.
+  REQUIRE(s.v.Setxattr("/x", "user.big", "tiny", 0, 4) == 0);
+  REQUIRE(s.v.Getxattr("/x", "user.big", &got) == 0);
+  REQUIRE(got == "tiny");
+  REQUIRE(s.v.Setxattr("/x", "user.big", big, 0, 5) == 0);
+  REQUIRE(s.v.RecCount() == 0);  // spilled values are not user records
+  ns::FsckReport rep;
+  REQUIRE(s.v.Fsck(&rep));
+  // Redo and checkpoint recovery keep both values.
+  for (int pass = 0; pass < 2; ++pass) {
+    Seg dst;
+    REQUIRE(dst.ok);
+    if (pass == 0) {
+      REQUIRE(dst.v.RedoRecords(RingPayload(s.v)) == 0);
+    } else {
+      std::string ckpt;
+      u64 cseq = 0;
+      double pause_ms = 0.0;
+      REQUIRE(s.v.SerializeCheckpoint(&ckpt, &cseq, &pause_ms, 1000.0));
+      ns::DurableImage img;
+      img.valid_ = true;
+      img.checkpoint_ = ckpt;
+      u64 cursor = 0;
+      REQUIRE(dst.v.RecoverFrom(img, &cursor));
+    }
+    REQUIRE(dst.v.Getxattr("/x", "user.big", &got) == 0);
+    REQUIRE(got == big);
+    REQUIRE(dst.v.Getxattr("/x", "user.small", &got) == 0);
+    REQUIRE(got == small);
+    ns::FsckReport r2;
+    REQUIRE(dst.v.Fsck(&r2));
+  }
+  // Removing the attribute and unlinking the file free the spilled chunks.
+  REQUIRE(s.v.Removexattr("/x", "user.big", 6) == 0);
+  REQUIRE(s.v.Getxattr("/x", "user.big", &got) == ENODATA);
+  REQUIRE(s.v.Setxattr("/x", "user.big2", big, 0, 7) == 0);
+  REQUIRE(s.v.Unlink("/x", 8) == 0);
+  ns::FsckReport r3;
+  REQUIRE(s.v.Fsck(&r3));
 }
 
 SIMPLE_TEST_MAIN()

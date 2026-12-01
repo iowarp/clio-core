@@ -312,7 +312,7 @@ inline bool View::ApplyRecLocked(const OpRec &r, const std::string &path,
 }
 
 inline int View::RecPut(u64 id, const std::string &bytes) {
-  if (id == 0 || id == detail::kFreedId) return EINVAL;
+  if (id == 0 || id >= kInternalRecBase) return EINVAL;  // ~0 included
   if (bytes.size() > kMaxRecord) return E2BIG;
   const size_t split = std::min<size_t>(bytes.size(), kMaxPath);
   const std::string p1 = bytes.substr(0, split);
@@ -338,7 +338,7 @@ inline int View::RecGet(u64 id, std::string *out) {
 }
 
 inline int View::RecDel(u64 id) {
-  if (id == 0 || id == detail::kFreedId) return EINVAL;
+  if (id == 0 || id >= kInternalRecBase) return EINVAL;
   return Mutate(0, 0, [&]() -> int {
     if (RecSlotLocked(id, 0, false) == nullptr) return 0;  // nothing to log
     OpRec r = NewRecLocked(kOpRecDel, id, 0);
@@ -351,7 +351,7 @@ inline u64 View::RecCount() {
   u64 n = 0;
   const RecSlot *t = Records();
   for (u32 i = 0; i < root_->n_records_; ++i) {
-    if (t[i].id_ != 0 && t[i].id_ != detail::kFreedId && t[i].chunk_ == 0) ++n;
+    if (t[i].id_ != 0 && t[i].id_ < kInternalRecBase && t[i].chunk_ == 0) ++n;
   }
   root_->lock_.ReadUnlock();
   return n;

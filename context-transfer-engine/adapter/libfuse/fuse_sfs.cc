@@ -503,7 +503,8 @@ int SfsStatfs(const char *path, struct statvfs *st) {
 }
 
 /**
- * setxattr. The namespace holds values up to sfs_ns's kMaxXattrValue.
+ * setxattr. The namespace holds values up to sfs_ns's kMaxXattrValue
+ * (64 KiB, Linux's XATTR_SIZE_MAX).
  * @param path the file
  * @param name the attribute name
  * @param value the value

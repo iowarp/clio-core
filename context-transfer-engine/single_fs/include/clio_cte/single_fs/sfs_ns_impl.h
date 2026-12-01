@@ -721,8 +721,8 @@ inline u64 View::PushOpLocked(OpRec *r, const std::string &path,
   r->len_ = bytes;
   r->seq_ = seq;
   r->plen_ = static_cast<u16>(path.size());
-  r->p2len_ = static_cast<u16>(path2.size());
-  r->pad_ = 0;
+  r->p2len_ = static_cast<u16>(path2.size() & 0xFFFFu);
+  r->p2hi_ = static_cast<u32>(path2.size() >> 16);
   OpRec *dst = reinterpret_cast<OpRec *>(Log() + pos);
   std::memcpy(static_cast<void *>(dst), r, sizeof(OpRec));
   char *p = reinterpret_cast<char *>(dst + 1);
@@ -780,8 +780,8 @@ inline void View::MarkApplied(u64 seq) {
 }
 
 inline int View::Mutate(size_t plen, size_t p2len,
-                        const std::function<int()> &fn) {
-  if (plen > kMaxPath || p2len > kMaxPath) return ENAMETOOLONG;
+                        const std::function<int()> &fn, size_t p2max) {
+  if (plen > kMaxPath || p2len > p2max) return ENAMETOOLONG;
   for (;;) {
     root_->lock_.WriteLock();
     if (HasLogRoomLocked(plen, p2len)) {
@@ -1035,8 +1035,7 @@ inline bool View::ApplyXattrLocked(const OpRec &r, const std::string &path2) {
     if (x == nullptr) return false;
     ino->nxattr_++;
   }
-  x->val_len_ = static_cast<u32>(value.size());
-  std::memcpy(x->val_, value.data(), value.size());
+  if (!XattrStoreLocked(x, value)) return false;
   ino->ctime_ = r.t1_;
   ino->seq_ = r.seq_;
   return true;
@@ -1047,6 +1046,7 @@ inline bool View::ApplyRemoveXattrLocked(const OpRec &r,
   Inode *ino = FindInodeLocked(r.id_);
   if (ino == nullptr) return false;
   if (XattrSlot *x = XattrSlotLocked(r.id_, name, false)) {
+    XattrDropValueLocked(x);
     x->id_ = detail::kFreedId;
     ino->nxattr_--;
   }
@@ -1633,10 +1633,35 @@ inline bool View::HasXattrRoomLocked(u64 id, const std::string &name) {
   return false;
 }
 
+inline bool View::XattrStoreLocked(XattrSlot *x, const std::string &value) {
+  XattrDropValueLocked(x);
+  if (value.size() > kXattrInline) {
+    if (!RecStoreLocked(XattrRecId(x), value)) return false;
+  } else {
+    std::memcpy(x->val_, value.data(), value.size());
+  }
+  x->val_len_ = static_cast<u32>(value.size());
+  return true;
+}
+
+inline void View::XattrValueLocked(XattrSlot *x, std::string *out) {
+  if (x->val_len_ <= kXattrInline) {
+    out->assign(x->val_, x->val_len_);
+  } else if (!RecReadLocked(XattrRecId(x), out)) {
+    out->clear();  // fsck reports the missing chunk
+  }
+}
+
+inline void View::XattrDropValueLocked(XattrSlot *x) {
+  if (x->val_len_ > kXattrInline) RecDropLocked(XattrRecId(x));
+  x->val_len_ = 0;
+}
+
 inline void View::FreeXattrsLocked(Inode *ino) {
   XattrSlot *t = Xattrs();
   for (u32 i = 0; i < root_->n_xattrs_ && ino->nxattr_ != 0; ++i) {
     if (t[i].id_ == ino->id_) {
+      XattrDropValueLocked(&t[i]);
       t[i].id_ = detail::kFreedId;
       ino->nxattr_--;
     }
@@ -1659,10 +1684,20 @@ inline int View::Setxattr(const std::string &path, const std::string &name,
     if (x != nullptr && (flags & 1u)) return EEXIST;   // XATTR_CREATE
     if (x == nullptr && (flags & 2u)) return ENODATA;  // XATTR_REPLACE
     if (x == nullptr && !HasXattrRoomLocked(ino->id_, name)) return ENOSPC;
+    if (value.size() > kXattrInline) {
+      // The spilled value's chunks, less the ones its old value frees.
+      u32 old = 0;
+      if (x != nullptr && x->val_len_ > kXattrInline) {
+        old = RecChunks(x->val_len_);
+      }
+      const u64 high = u64(root_->n_records_) * 7 / 8;
+      const u64 used = root_->used_records_.load(std::memory_order_relaxed);
+      if (used - old + RecChunks(value.size()) > high) return ENOSPC;
+    }
     OpRec r = NewRecLocked(kOpSetxattr, ino->id_, now);
     r.flags_ = flags;
     return PushApplyLocked(&r, path, rec2) ? 0 : EIO;
-  });
+  }, kMaxOpPath2);
 }
 
 inline int View::Getxattr(const std::string &path, const std::string &name,
@@ -1672,7 +1707,7 @@ inline int View::Getxattr(const std::string &path, const std::string &name,
   int rc = ResolveAnyLocked(path, &ino);
   if (rc == 0) {
     if (XattrSlot *x = XattrSlotLocked(ino->id_, name, false)) {
-      value->assign(x->val_, x->val_len_);
+      XattrValueLocked(x, value);
     } else {
       rc = ENODATA;
     }
