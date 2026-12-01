@@ -1,0 +1,99 @@
+# ------------------------------------------------------------------------------
+# hash_fs unit tests: the filesystem module's own tests, run against the
+# hash_fs copy (simple_test.h framework, NOT Catch2).
+# ------------------------------------------------------------------------------
+
+add_executable(test_hfs_inode_table test_hfs_inode_table.cc)
+target_include_directories(test_hfs_inode_table PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/hash_fs/include)
+target_link_libraries(test_hfs_inode_table
+    clio_cte_core_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_hfs_inode_table COMMAND test_hfs_inode_table)
+set_tests_properties(cte_hfs_inode_table PROPERTIES
+    TIMEOUT 120
+    LABELS "unit;cte;hash_fs"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+
+if(UNIX)
+  add_executable(test_hfs_ns_shm test_hfs_ns_shm.cc)
+  target_include_directories(test_hfs_ns_shm PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test
+      ${CMAKE_SOURCE_DIR}/context-transfer-engine/hash_fs/include)
+  target_link_libraries(test_hfs_ns_shm
+      clio_cte_core_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME cte_hfs_ns_shm COMMAND test_hfs_ns_shm)
+  set_tests_properties(cte_hfs_ns_shm PROPERTIES
+      TIMEOUT 120
+      LABELS "unit;cte;hash_fs"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+
+  # A live runtime: graceful and killed restarts on the same storage.
+  add_executable(test_hfs_persistence test_hfs_persistence.cc)
+  target_include_directories(test_hfs_persistence PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_compile_definitions(test_hfs_persistence PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+      HFS_PERSIST_TEST_EXE="$<TARGET_FILE:test_hfs_persistence>")
+  target_link_libraries(test_hfs_persistence
+      clio_cte_hash_fs_client
+      clio_cte_core_client
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_dependencies(test_hfs_persistence
+      clio_run
+      clio_cte_core_runtime
+      clio_cte_replication_runtime
+      clio_cte_core_persist_write_back_runtime
+      clio_cte_core_shm_cache_writethru_runtime
+      clio_cte_stream_runtime
+      clio_cte_hash_fs_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
+  add_test(NAME hfs_persistence
+      COMMAND test_hfs_persistence "[persist]"
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set_tests_properties(hfs_persistence PROPERTIES
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 600
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+      LABELS "unit;cte;hash_fs;persist")
+
+  # fsync through the descriptor layer reaches a persistent tier (#1188).
+  add_executable(test_hfs_fsync_durable test_hfs_fsync_durable.cc)
+  target_include_directories(test_hfs_fsync_durable PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_compile_definitions(test_hfs_fsync_durable PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+  target_link_libraries(test_hfs_fsync_durable
+      clio_cte_hash_fs_client
+      clio_cte_core_client
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_dependencies(test_hfs_fsync_durable
+      clio_run
+      clio_cte_core_runtime
+      clio_cte_hash_fs_runtime
+      clio_cte_stream_runtime
+      clio_cte_core_persist_write_back_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
+  add_test(NAME hfs_fsync_durable
+      COMMAND test_hfs_fsync_durable
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set_tests_properties(hfs_fsync_durable PROPERTIES
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 180
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+      LABELS "unit;cte;hash_fs")
+endif()

@@ -63,7 +63,7 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
-#include "clio_cte/hash_fs/hash_fs_client.h"
+#include "clio_cte/hash_fs/sfs_federation.h"
 #include "clio_cte/single_fs/single_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -996,14 +996,14 @@ void NsOpChild(sfs::Client *c, ns::View &v) {
  * all reached through tasks except instance 0 (shared memory).
  * @return the client
  */
-clio::cte::hash_fs::Client HashClient() {
+clio::cte::hash_fs::SfsFederation HashClient() {
   std::vector<clio::cte::hash_fs::Member> members;
   for (int k = 0; k < kHashInstances; ++k) {
     members.push_back(
         {clio::run::PoolId::FromString("580." + std::to_string(k)),
          clio::run::PoolQuery::Local()});
   }
-  return clio::cte::hash_fs::Client(std::move(members), 0);
+  return clio::cte::hash_fs::SfsFederation(std::move(members), 0);
 }
 
 /** The hash_fs test tree: directories, then files in each, by name. */
@@ -1037,7 +1037,7 @@ std::vector<std::string> HashExpect(const std::string &dir) {
  * name resolves, and each instance's namespace passes fsck.
  * @param h the hash_fs client
  */
-void HashCheckTree(clio::cte::hash_fs::Client &h) {
+void HashCheckTree(clio::cte::hash_fs::SfsFederation &h) {
   std::vector<std::string> dirs = HashDirs();
   dirs.push_back("/");
   for (const std::string &dir : dirs) {
@@ -1097,7 +1097,7 @@ void HashBuildChild(sfs::Client *c, ns::View &v) {
       REQUIRE(h.Create(path, 0644, 0, 0, true, 2, &a, &created) == 0);
       REQUIRE(created);
       // The inode lives with its entry.
-      REQUIRE(clio::cte::hash_fs::Client::InodeInstance(a.id) ==
+      REQUIRE(clio::cte::hash_fs::SfsFederation::InodeInstance(a.id) ==
               h.EntryInstance(da.id, name));
       per_instance[h.EntryInstance(da.id, name)]++;
       ns::Attr again;
