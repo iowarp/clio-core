@@ -12,7 +12,9 @@
 // server supports ranges. The HTTP work is done by curl child processes, as in
 // the Globus assimilator: libcurl or Poco inside the runtime process has
 // crashed there, and curl honours the proxy variables (https_proxy, no_proxy)
-// that Aurora compute nodes need.
+// that Aurora compute nodes need. On POSIX the children come from posix_spawn;
+// on Windows from CreateProcess, with curl.exe (shipped with Windows 10+) and
+// only the three standard handles inherited.
 //
 // Credentials and the URL with its query.* params reach curl on its standard
 // input (curl -K -), never on its command line, so `ps` on a shared node does
@@ -113,6 +115,39 @@ std::string WgetConfig(const HttpAuth &auth, std::string *err);
  * the authenticated retry are skipped.
  */
 HttpProbe ParseProbeHeaders(const std::string &dump);
+
+/**
+ * Run curl once and collect its standard output.
+ *
+ * @param cfg    names the curl executable
+ * @param args   curl's arguments (the URL and credentials belong in `config`)
+ * @param config text fed to curl's standard input, for `-K -`; may be ""
+ * @param out    receives curl's standard output when not null
+ * @param err    set when curl could not be started
+ * @return curl's exit code, or -1 when it could not be started
+ */
+int RunCurl(const HttpFetchConfig &cfg, const std::vector<std::string> &args,
+            const std::string &config, std::string *out, std::string *err);
+
+/** The path that discards output: "/dev/null", or "NUL" on Windows. */
+const char *DevNull();
+
+/**
+ * Create `dir` and any missing parents.
+ *
+ * @param dir directory path; "" is accepted and does nothing
+ * @param err set when the directory does not exist afterwards
+ * @return true when the directory exists
+ */
+bool MkdirP(const std::string &dir, std::string *err);
+
+/**
+ * Size of a regular file.
+ *
+ * @param path file to measure
+ * @return its size in bytes, or -1 when it is missing or not a regular file
+ */
+int64_t RegularFileSize(const std::string &path);
 
 }  // namespace http_detail
 
