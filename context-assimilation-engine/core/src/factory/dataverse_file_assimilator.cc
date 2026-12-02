@@ -10,11 +10,20 @@
 #include <clio_cae/core/factory/dataverse.h>
 #include <clio_cae/core/factory/dataverse_file_assimilator.h>
 #include <clio_cae/core/factory/path_policy.h>
+#ifdef CAE_ENABLE_VIDEO
+#include <clio_cae/core/factory/video_hdf5.h>
+#endif
 #ifdef CLIO_CAE_ENABLE_HDF5
 #include <clio_cae/core/factory/hdf5_file_assimilator.h>
 #endif
 
+#ifdef CAE_ENABLE_VIDEO
+#include <fnmatch.h>
+#endif
+
+#include <chrono>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +47,15 @@ bool EndsWith(const std::string &s, const char *suf) {
          EndsWith(p, ".hdf");
 }
 
+#ifdef CAE_ENABLE_VIDEO
+// The same glob rule as dataset_filter: fnmatch(3) with '*' crossing '/'.
+bool MatchesAny(const std::vector<std::string> &globs, const std::string &p) {
+  for (const auto &g : globs)
+    if (fnmatch(g.c_str(), p.c_str(), 0) == 0) return true;
+  return false;
+}
+#endif
+
 }  // namespace
 
 DataverseFileAssimilator::DataverseFileAssimilator(
@@ -60,6 +78,10 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
   size_t skipped_empty = 0;
   std::string manifest;
   std::vector<std::string> obj_inc, obj_exc, h5_inc, h5_exc;
+  std::map<std::string, size_t> transcoded;  // path -> bytes of <path>.hdf5
+#ifdef CAE_ENABLE_VIDEO
+  std::map<std::string, VideoHdf5Result> videos;  // path -> its transcode
+#endif
 
   if (!ParseDataverseUrl(ctx.src, &source, &err)) {
     HLOG(kError, "DataverseFileAssimilator: {}", err);
@@ -92,6 +114,16 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
       CLIO_CO_RETURN;
     }
   }
+
+#ifndef CAE_ENABLE_VIDEO
+  if (!ctx.video_patterns.empty()) {
+    HLOG(kError,
+         "DataverseFileAssimilator: the transfer has a video block, but video "
+         "support is not compiled in (CLIO_CAE_ENABLE_VIDEO)");
+    error_code = -22;
+    CLIO_CO_RETURN;
+  }
+#endif
 
   // Blocking, like the http(s) download: the transfers run on curl children
   // and helper threads while this worker waits.
@@ -126,6 +158,52 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
     CLIO_CO_RETURN;
   }
 
+#ifdef CAE_ENABLE_VIDEO
+  // Transcode every selected video first, several at a time (video.jobs): the
+  // decode and the filter's encode run outside HDF5, so the threads overlap.
+  if (!ctx.video_patterns.empty()) {
+    std::vector<VideoHdf5Job> jobs;
+    std::vector<std::string> paths;
+    for (const auto &o : staged.objects) {
+      if (o.size > 0 && MatchesAny(ctx.video_patterns, o.path)) {
+        jobs.push_back({o.local, o.local + ".hdf5"});
+        paths.push_back(o.path);
+      }
+    }
+    VideoHdf5Options vo;
+    vo.width = ctx.video_width;
+    vo.codec = ctx.video_codec;
+    vo.crf = ctx.video_crf;
+    vo.preset = ctx.video_preset;
+    const int threads = VideoHdf5Threads(ctx.video_jobs, jobs.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<VideoHdf5Result> res = VideoToHdf5Batch(jobs, vo, threads);
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    size_t bytes_in = 0, bytes_out = 0;
+    for (size_t i = 0; i < res.size(); ++i) {
+      const VideoHdf5Result &vr = res[i];
+      if (!vr.ok) {
+        HLOG(kError, "DataverseFileAssimilator: video {} -> HDF5 failed: {}",
+             paths[i], vr.error);
+        error_code = -23;
+        CLIO_CO_RETURN;
+      }
+      HLOG(kInfo,
+           "DataverseFileAssimilator: video {}: {} frames {}x{} -> {} bytes "
+           "of HDF5 ({} bytes of video)",
+           paths[i], vr.frames, vr.width, vr.height, vr.bytes_out, vr.bytes_in);
+      bytes_in += vr.bytes_in;
+      bytes_out += vr.bytes_out;
+      videos[paths[i]] = vr;
+    }
+    HLOG(kInfo,
+         "DataverseFileAssimilator: transcoded {} videos ({} -> {} bytes) in "
+         "{:.1f} s with {} threads",
+         res.size(), bytes_in, bytes_out, secs, threads);
+  }
+#endif
+
   // Ingest each staged object into <tag_prefix>/<path>.
   for (size_t i = 0; i < staged.objects.size(); ++i) {
     const DataverseObject &o = staged.objects[i];
@@ -139,6 +217,17 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
     child.chunk_size = ctx.chunk_size;
     child.blob_prefix = ctx.blob_prefix;
     int rc = 0;
+#ifdef CAE_ENABLE_VIDEO
+    if (videos.count(o.path) != 0) {
+      // The HDF5 file is ingested whole: its frames stay compressed by the
+      // FFMPEG filter, and a reader decodes them with the same plugin.
+      child.dst = "iowarp::" + tag_prefix + "/" + o.path + ".hdf5";
+      child.src = "file::" + o.local + ".hdf5";
+      BinaryFileAssimilator bin(cte_client_);
+      CLIO_CO_AWAIT(bin.Schedule(child, rc));
+      transcoded[o.path] = videos[o.path].bytes_out;
+    } else
+#endif
 #ifdef CLIO_CAE_ENABLE_HDF5
     if (ctx.format == "hdf5" && IsHdf5Path(o.path)) {
       child.src = "hdf5::" + o.local;
@@ -177,8 +266,12 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
     m << "# " << ctx.src << " (" << staged.version << ")\n"
       << "# path\tsize\tfile_id\tmember\ttag\n";
     for (const auto &o : staged.objects) {
-      m << o.path << '\t' << o.size << '\t' << o.file_id << '\t' << o.member
-        << '\t' << tag_prefix << '/' << o.path << '\n';
+      const auto t = transcoded.find(o.path);
+      const bool video = t != transcoded.end();
+      const std::string ext = video ? ".hdf5" : "";
+      m << o.path << ext << '\t' << (video ? t->second : o.size) << '\t'
+        << o.file_id << '\t'
+        << o.member << '\t' << tag_prefix << '/' << o.path << ext << '\n';
     }
     manifest = m.str();
   }
