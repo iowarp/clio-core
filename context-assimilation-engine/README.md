@@ -208,6 +208,7 @@ breaks and `""`; LF or CRLF line ends; a UTF-8 BOM is skipped. A record with
 a different field count than the header, a duplicate header name or a broken
 quote fails the transfer with -5. The file is read whole on the node running
 the transfer.
+
 **Dataverse datasets (`dataverse://`):**
 
 ```yaml
