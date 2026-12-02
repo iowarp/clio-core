@@ -138,7 +138,7 @@ $ rm /mnt/disk1/clio.dat.fail
 <p>Over an erasure-coded array, local copies add little: the array already survives a failed disk. In that case you can set <code>num_replicas: 0</code>.</p>
 
 <h2>Control how data moves</h2>
-<p>Three settings in a <code>clio_cte_core</code> entry decide where data goes when it is written and where it moves later.</p>
+<p>Two settings in a <code>clio_cte_core</code> entry decide where data goes when it is written and how it moves. The tiering policy is a separate <code>clio_cte_data_reorganizer</code> entry.</p>
 
 <h3>Placement: where new data lands</h3>
 <pre data-label="yaml">
@@ -148,25 +148,31 @@ $ rm /mnt/disk1/clio.dat.fail
 <p><code>max_bw</code> (the default) picks the fastest tier with room. <code>round_robin</code> rotates across tiers, which suits several devices of the same speed. <code>random</code> is for testing.</p>
 
 <h3>Tiering: where data moves later</h3>
-<p>The data organizer runs periodically and moves blobs whose score no longer matches their tier. Put its keys directly in the <code>clio_cte_core</code> entry, at the same level as <code>storage</code>:</p>
+<p>The data reorganizer runs periodically and moves blobs whose score no longer matches their tier. It is its own chimod, so its keys go in a separate compose entry next to the core entry, with <code>core_pool_id</code> pointing at the core pool:</p>
 <pre data-label="yaml">
   - mod_name: clio_cte_core
     pool_name: cte_main
     pool_query: local
     pool_id: "512.0"
-    organizer: "frecency"        # none (default) | frecency | hotset | cyclic | scatter | grayscott
-    organizer_period_ms: 2000    # how often it runs (default 5000)
     storage:
       # ... your tiers ...
+  - mod_name: clio_cte_data_reorganizer
+    pool_name: clio_cte_data_reorganizer
+    pool_query: local
+    pool_id: "571.0"
+    core_pool_id: "512.0"        # default 512.0
+    organizer: "frecency"        # none (default) | frecency | hotset | cyclic | scatter | grayscott
+    organizer_tasks: 1           # must be >= 1
+    organizer_period_ms: 2000    # how often it runs (default 5000; 0 disables the periodic driver)
 </pre>
 <p>The runtime logs <code>organizer=frecency, period 2000 ms</code> when it starts. <code>frecency</code> scores each blob by how recently and how often it is used, so hot data rises toward RAM and cold data sinks toward disk.</p>
 <div class="callout warn">
-  <span class="callout-title">Not under performance</span>
-  <p>The commented example in <code>clio_default.yaml</code> shows the organizer keys inside the <code>performance:</code> block. They are ignored there. Put them at the top level of the <code>clio_cte_core</code> entry, as above.</p>
+  <span class="callout-title">Not in the core entry</span>
+  <p>The organizer keys are read only from the <code>clio_cte_data_reorganizer</code> entry. Keys placed in the <code>clio_cte_core</code> entry, or under its <code>performance:</code> block, are ignored. Put them in the reorganizer entry, as above.</p>
 </div>
 
 <h3>Moving data yourself</h3>
-<p>Any client can give a blob a new score, and the storage engine moves it to the matching tier. This marks a finished run as cold, so its pages move to the slowest tier. Use it with the default <code>organizer: none</code>: an organizer recomputes every score each period and overrides scores you set.</p>
+<p>Any client can give a blob a new score, and the storage engine moves it to the matching tier. This marks a finished run as cold, so its pages move to the slowest tier. Use it with the default <code>organizer: none</code>: a reorganizer policy recomputes every score each period and overrides scores you set.</p>
 <pre data-label="python · cool.py">
 import os
 os.environ["CLIO_WITH_RUNTIME"] = "0"

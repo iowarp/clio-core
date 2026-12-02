@@ -79,12 +79,12 @@ add_executable(test_evict
     test_evict.cc
 )
 
-# Organizer phase hint (Method::kReorganizeHint) API test
+# Data reorganizer phase hint (Method::kReorganizeHint) API test
 add_executable(test_reorganize_hint
     test_reorganize_hint.cc
 )
 
-# Gray-Scott data organizer (organizer: grayscott) policy + end-to-end test
+# Gray-Scott data reorganizer policy (organizer: grayscott) + end-to-end test
 add_executable(test_grayscott_organizer
     test_grayscott_organizer.cc
 )
@@ -95,8 +95,8 @@ add_executable(test_evict_trigger
     test_evict_trigger.cc
 )
 
-# Internal data organizer (issue #738): factory/frecency-score/config units
-# plus the end-to-end periodic DynamicReorganize promote/demote flow.
+# Data reorganizer policies (issue #738): factory/frecency-score/config units
+# plus the end-to-end periodic ReorganizePass promote/demote flow.
 add_executable(test_data_organizer
     test_data_organizer.cc
 )
@@ -387,9 +387,14 @@ target_link_libraries(test_evict
 )
 
 # Link test_reorganize_hint - same dependency set as test_evict
+target_include_directories(test_reorganize_hint PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_reorganize_hint
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)
@@ -399,9 +404,14 @@ target_link_libraries(test_reorganize_hint
 )
 
 # Link test_grayscott_organizer - same dependency set
+target_include_directories(test_grayscott_organizer PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_grayscott_organizer
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)
@@ -423,9 +433,14 @@ target_link_libraries(test_evict_trigger
 )
 
 # Link test_data_organizer - using simple_test.h framework (NOT Catch2)
+target_include_directories(test_data_organizer PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/data_reorganizer/include
+)
 target_link_libraries(test_data_organizer
     clio_cte_core_runtime         # CTE core runtime library
     clio_cte_core_client          # CTE core client library
+    clio_cte_data_reorganizer_runtime   # Data reorganizer policies (linked in-process)
+    clio_cte_data_reorganizer_client    # Data reorganizer client
     clio::run::admin_runtime      # Admin module runtime (required for runtime mode)
     clio::run::admin_client       # Admin module client
     clio::run::bdev_runtime       # Bdev module runtime (required for runtime mode)

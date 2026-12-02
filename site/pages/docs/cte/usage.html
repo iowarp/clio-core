@@ -119,7 +119,7 @@ for r in client.TemporalSearch("experiment/.*", ".*", time_begin=0, time_end=0, 
 </div>
 
 <h2>Move a blob between tiers</h2>
-<p>A blob's score decides its tier: 1.0 is the fastest, 0.0 the slowest. <code>ReorganizeBlob</code> gives the blob a new score and moves it to the tier that score selects. <code>Evict</code> frees the lowest-scored blobs off a tier, down to a minimum tier score and a byte count. With the default <code>organizer: none</code> these two calls are the only things that move data after a put.</p>
+<p>A blob's score decides its tier: 1.0 is the fastest, 0.0 the slowest. <code>ReorganizeBlob</code> gives the blob a new score and moves it to the tier that score selects. <code>Evict</code> frees the lowest-scored blobs off a tier, down to a minimum tier score and a byte count. With the default reorganizer policy <code>organizer: none</code> these two calls are the only things that move data after a put.</p>
 <pre data-label="cpp">
 tag.ReorganizeBlob("note0", 0.2f);                 // demote
 float s = tag.GetBlobScore("note0");               // 0.2

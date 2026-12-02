@@ -5,8 +5,7 @@ Runtime-free coverage for the CTE Python binding *types*.
 The existing test_bindings.py focuses on the runtime-dependent Tag/Client
 data path and skips most assertions when no runtime is available. This test
 exercises the pure value types and their bound methods — UniqueId/TagId,
-PoolQuery factory methods, the search-result repr lambdas, the CteTelemetry
-constructors/fields, and the enums — none of which need a running runtime.
+PoolQuery factory methods, the search-result repr lambdas, and the enums — none of which need a running runtime.
 That covers the binding definitions and lambda bodies (e.g. the __repr__
 implementations) deterministically.
 """
@@ -74,28 +73,17 @@ def test_search_result_repr():
     print("PASSED: test_search_result_repr")
 
 
-def test_telemetry_and_enums():
+def test_enums():
     # Enum values are bound.
     assert cte.CteOp.kPutBlob is not None
     assert cte.CteOp.kGetBlob is not None
     assert cte.CteOp.kDelBlob is not None
-
-    # Default-constructed telemetry + field read/write.
-    tel = cte.CteTelemetry()
-    tel.off_ = 64
-    tel.size_ = 4096
-    tel.logical_time_ = 7
-    tel.op_ = cte.CteOp.kPutBlob
-    tel.tag_id_ = cte.UniqueId(major=1, minor=2)
-    assert tel.off_ == 64
-    assert tel.size_ == 4096
-    assert tel.logical_time_ == 7
-    print("PASSED: test_telemetry_and_enums")
+    print("PASSED: test_enums")
 
 
 if __name__ == "__main__":
     test_unique_id()
     test_pool_query()
     test_search_result_repr()
-    test_telemetry_and_enums()
+    test_enums()
     print("\nAll CTE type-binding tests PASSED")

@@ -34,11 +34,11 @@
 #ifndef WRPCTE_CORE_DATA_ORGANIZER_FRECENCY_ORGANIZER_H_
 #define WRPCTE_CORE_DATA_ORGANIZER_FRECENCY_ORGANIZER_H_
 
-#include <clio_cte/core/data_organizer/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
 
 #include <string>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 /**
  * Frecency-based data organizer.
@@ -52,7 +52,7 @@ namespace clio::cte::core {
  *
  * Recently- or frequently-accessed blobs score high (float toward fast
  * tiers); cold blobs decay toward 0 (sink toward slow tiers). The new score
- * is applied through Runtime::ReorganizeBlobInternal, which already skips
+ * is applied through Runtime::ApplyScore, which already skips
  * moves whose score delta is below the configured
  * score_difference_threshold — so a hot blob that stays hot is not
  * repeatedly rewritten.
@@ -83,6 +83,6 @@ class FrecencyDataOrganizer : public DataOrganizer {
   static float ComputeScore(const OrganizerBlobStat &stat, Timestamp now);
 };
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer
 
 #endif  // WRPCTE_CORE_DATA_ORGANIZER_FRECENCY_ORGANIZER_H_

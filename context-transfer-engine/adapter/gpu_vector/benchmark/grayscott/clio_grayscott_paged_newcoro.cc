@@ -65,6 +65,7 @@
 #include <clio_runtime/gpu/yieldable.h>
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_cte/core/core_client.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>
 #include "../bench_flush_data.h"
 #include <clio_cte/gpu_vector/gpu_vector.h>
 #include <clio_ctp/util/gpu_api.h>
@@ -1738,7 +1739,9 @@ int main(int argc, char **argv) {
       if (organizer_hint) {
         // Broadcast and waited: cheap next to a step, and the organizer must
         // not see step s's hint while step s+1 is already writing.
-        (void)CLIO_CTE_CLIENT->ReorganizeHint(static_cast<clio::run::i32>(s + 1));
+        clio::cte::data_reorganizer::Client reorganizer(
+            clio::cte::data_reorganizer::kDataReorganizerPoolId);
+        (void)reorganizer.ReorganizeHint(static_cast<clio::run::i32>(s + 1));
       }
       if (baseline) {
         if (!run_baseline_step(cu, cv, nu, nv)) {

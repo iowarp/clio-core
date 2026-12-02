@@ -15,7 +15,7 @@ The client already tries to dodge this with fast paths (`TryShmGet` over the
 core's metadata mirror, the deferred-put registry). They live at the END of
 the chain, so they must second-guess everything above them: compressed?
 replica? generational? emulated? `CLIO_FORCE_NET`? Writes have no fast path at
-all (core_client.h:863 — a client cannot pin blocks against the DataOrganizer).
+all (core_client.h:863 — a client cannot pin blocks against the data reorganizer).
 
 ## Idea
 

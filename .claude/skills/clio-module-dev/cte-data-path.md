@@ -33,9 +33,10 @@ code, the code is described here and the conflict is listed in section 8.
   tags (`kGetOrCreateTag 14`, `kDelTag 19`, `kGetTagSize 20`, `kTagXattr 58`,
   `kUpdateTagNames 55`, `kMultiDelTag 61`), metadata/placement (22, 23, 25,
   17, 47, 60), durability (`kSyncTag 56` = fsync of a tag, `kFlushMetadata
-  33`, `kFlushData 34`, `kSetDurability 59`), queries (30, 31, 35),
-  `kDynamicReorganize 46`. Note the manifest drift warning in
-  `module-anatomy.md` section 2.
+  33`, `kFlushData 34`, `kSetDurability 59`), queries (30, 31, 35). The periodic
+  driver (`kDynamicReorganize`, formerly 46) is no longer a core method; it
+  lives in the `clio_cte_data_reorganizer` chimod. Note the manifest drift
+  warning in `module-anatomy.md` section 2.
 
 ### Payloads
 

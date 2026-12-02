@@ -558,20 +558,6 @@ compose:
       # Default: false (operations on the dead owner's blobs fail).
       # failover_to_successor: true
 
-    # Internal data organizer ---------------------------------------------
-    # Periodic tier re-placement. Commented out = "none" (disabled). Each
-    # replica runs DynamicReorganize every period and rescores blobs through
-    # ReorganizeBlobInternal; higher score = faster tier. These keys sit at
-    # the top level of this entry, NOT under performance: (ignored there).
-    # organizer: "none"                  # "none" | "frecency" (recency+frequency)
-    #                                    # | "grayscott" (reference policy: write-once
-    #                                    #   checkpoint tags sink to the slowest tier;
-    #                                    #   with a ReorganizeHint(step) the pair about
-    #                                    #   to be overwritten is demoted. Measured not
-    #                                    #   to pay on Gray-Scott -- see its header)
-    # organizer_tasks: 1                 # Periodic replicas (blob space is hash-partitioned)
-    # organizer_period_ms: 5000          # Period between organizer rounds (ms)
-
     # Performance tuning ---------------------------------------------------
     # Uncomment to override defaults:
     # performance:
@@ -601,6 +587,33 @@ compose:
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.
     #   transaction_log_capacity: "32MB" # Write-ahead log capacity
+
+  # === Data reorganizer (tier re-placement) =============================
+  # Periodic tier re-placement is not part of the core: it is this separate
+  # chimod, which drives the core named by core_pool_id over Local tasks.
+  # Each replica runs one policy round every period: it snapshots blob
+  # stats from the core, scores each blob, and moves blobs whose score
+  # changed through the core's ReorganizeBlob. Higher score = faster tier.
+  # A round is skipped while the core has fewer than two distinct target
+  # scores (one tier: nothing to move between), so with the single disk
+  # tier above this entry is idle until a faster tier is added. Remove the
+  # entry to run with no reorganizer (nothing moves data after a put).
+  # It must come after the core it drives.
+  - mod_name: clio_cte_data_reorganizer
+    pool_name: clio_cte_data_reorganizer
+    pool_query: local
+    pool_id: "571.0"
+    core_pool_id: "512.0"            # Core this reorganizer drives. Default 512.0.
+    organizer: "frecency"            # Policy: "none" (no rounds) | "frecency"
+                                     #   (recency + frequency) | "grayscott" (write-once
+                                     #   checkpoint tags sink to the slowest tier; with a
+                                     #   ReorganizeHint(step) the pair about to be
+                                     #   overwritten is demoted) | "cyclic" | "scatter" |
+                                     #   "hotset"
+    organizer_tasks: 1               # Periodic replicas, must be >= 1 (0 is rejected).
+                                     #   Each replica owns a hash slice of the blob space.
+    organizer_period_ms: 5000        # Period between policy rounds (ms). 0 disables the
+                                     #   periodic driver.
 
   # === Volatile CTE core ==================================================
   # DRAM (and optionally hbm, or NVMe scratch files marked "volatile").

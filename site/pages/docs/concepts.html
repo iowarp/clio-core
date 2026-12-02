@@ -21,7 +21,7 @@ facts: Written for | Anyone configuring or scripting CLIO Core ; Read time | 8 m
 
 <h2>Tiers and scores</h2>
 <p>A <strong>storage tier</strong> (also called a target) is one place the engine can put bytes: a slice of RAM, a file on an NVMe drive, a file on a disk. Each tier has a capacity and a <strong>score</strong> from 0.0 (slowest) to 1.0 (fastest).</p>
-<p>Blobs carry scores too. The data placement engine puts a new blob on the best tier that has room, using a policy you choose (<code>max_bw</code>, <code>round_robin</code> or <code>random</code>). Later, the organizer moves blobs whose score no longer matches their tier: hot data up, cold data down. With the <code>frecency</code> organizer, scores follow how recently and how often data is used.</p>
+<p>Blobs carry scores too. The data placement engine puts a new blob on the best tier that has room, using a policy you choose (<code>max_bw</code>, <code>round_robin</code> or <code>random</code>). Later, the data reorganizer moves blobs whose score no longer matches their tier: hot data up, cold data down. With the <code>frecency</code> policy, scores follow how recently and how often data is used.</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Tier type</th><th><code>bdev_type</code></th><th><code>path</code></th></tr></thead>
   <tbody>
