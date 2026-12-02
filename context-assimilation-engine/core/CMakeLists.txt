@@ -110,6 +110,57 @@ if(NOT WIN32)
     src/factory/http_fetch.cc)
 endif()
 
+# dataverse:// sources (dataverse.h): the http engine above plus zlib, to
+# inflate the selected members of remote zip files.
+if(NOT WIN32)
+  find_package(ZLIB QUIET)
+endif()
+if(NOT WIN32 AND ZLIB_FOUND)
+  message(STATUS "CAE Dataverse support: ENABLED")
+  add_compile_definitions(CAE_ENABLE_DATAVERSE)
+  list(APPEND RUNTIME_SOURCES
+    src/factory/dataverse_fetch.cc
+    src/factory/dataverse_file_assimilator.cc)
+  list(APPEND RUNTIME_LINK_LIBRARIES ZLIB::ZLIB)
+  set(DATAVERSE_ENABLED TRUE)
+else()
+  message(STATUS "CAE Dataverse support: DISABLED (needs POSIX and zlib)")
+  set(DATAVERSE_ENABLED FALSE)
+endif()
+
+# Video -> HDF5 transcoding for dataverse:// sources (OMNI `video:` block,
+# video_hdf5.h): FFmpeg's libraries decode, HDF5 writes the frames through the
+# FFMPEG HDF5 filter, a plugin loaded at run time from HDF5_PLUGIN_PATH.
+option(CLIO_CAE_ENABLE_VIDEO "Transcode videos to HDF5 in CAE (needs FFmpeg)" OFF)
+set(VIDEO_ENABLED FALSE)
+if(CLIO_CAE_ENABLE_VIDEO)
+  if(NOT (HDF5_ENABLED AND DATAVERSE_ENABLED))
+    message(FATAL_ERROR "CLIO_CAE_ENABLE_VIDEO needs HDF5 (CLIO_CORE_ENABLE_HDF5) "
+                        "and Dataverse support")
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(CAE_FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
+    libavformat libavcodec libavutil libswscale)
+  message(STATUS "CAE video -> HDF5 support: ENABLED (FFmpeg ${CAE_FFMPEG_libavcodec_VERSION})")
+  add_compile_definitions(CAE_ENABLE_VIDEO)
+  # Compiled once and shared by the runtime, cae_video_hdf5 and its unit test,
+  # so coverage from all of them lands on one object (lcov drops the data of a
+  # second, differently-built copy of the same source as a mismatch).
+  add_library(cae_video_hdf5_obj OBJECT src/factory/video_hdf5.cc)
+  set_target_properties(cae_video_hdf5_obj PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON)
+  target_include_directories(cae_video_hdf5_obj PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(cae_video_hdf5_obj PRIVATE PkgConfig::CAE_FFMPEG)
+  list(APPEND RUNTIME_SOURCES $<TARGET_OBJECTS:cae_video_hdf5_obj>)
+  list(APPEND RUNTIME_LINK_LIBRARIES PkgConfig::CAE_FFMPEG ${CMAKE_DL_LIBS})
+  set(VIDEO_ENABLED TRUE)
+else()
+  message(STATUS "CAE video -> HDF5 support: DISABLED")
+endif()
+
 # Conditionally add Globus assimilator if enabled
 if(GLOBUS_ENABLED)
   list(APPEND RUNTIME_SOURCES src/factory/globus_file_assimilator.cc)
@@ -217,6 +268,31 @@ if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(cae_http_tool PRIVATE Threads::Threads)
   install(TARGETS cae_http_tool DESTINATION bin)
+endif()
+
+# cae_dataverse_tool: list a Dataverse dataset, try dataset_filter patterns on
+# it and stage the selection, without a runtime.
+if(DATAVERSE_ENABLED)
+  add_executable(cae_dataverse_tool
+    src/factory/tools/dataverse_tool_main.cc
+    src/factory/dataverse_fetch.cc
+    src/factory/http_fetch.cc)
+  target_include_directories(cae_dataverse_tool PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(cae_dataverse_tool PRIVATE Threads::Threads ZLIB::ZLIB)
+  install(TARGETS cae_dataverse_tool DESTINATION bin)
+endif()
+
+# cae_video_hdf5: transcode one video to HDF5 the way a `video:` block does.
+if(VIDEO_ENABLED)
+  add_executable(cae_video_hdf5
+    src/factory/tools/video_hdf5_tool_main.cc
+    $<TARGET_OBJECTS:cae_video_hdf5_obj>)
+  target_include_directories(cae_video_hdf5 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${HDF5_INCLUDE_DIRS})
+  target_link_libraries(cae_video_hdf5 PRIVATE PkgConfig::CAE_FFMPEG
+    ${HDF5_LIBRARIES} ${CMAKE_DL_LIBS})
+  install(TARGETS cae_video_hdf5 DESTINATION bin)
 endif()
 
 # OMNI parsing, split out of the clio_cae binary so the unit tests can link it
