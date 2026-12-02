@@ -70,7 +70,6 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
   // Revoke-before-ack (fs_lease.h): a change this task made, or applied to
   // a cached copy, is acknowledged only once the daemons holding leases on
   // it acked their revokes or the leases ran out.
-  const clio::run::u64 revoke_mark = RevokeMark();
   switch (method) {
 #define X(MID, TASK, HANDLER)                                       \
     case Method::MID: {                                             \
@@ -83,8 +82,12 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
     default:
       break;
   }
-  if (RevokeMark() != revoke_mark && AcksAfterRevokes(method, task_ptr)) {
-    CLIO_CO_AWAIT(AwaitRevokes(revoke_mark));
+  {
+    std::vector<clio::run::u64> owed = TakeTaskRevokes(task_ptr.get());
+    if (!owed.empty() && AcksAfterRevokes(method, task_ptr)) {
+      CLIO_CO_AWAIT(AwaitRevokes(std::move(owed), task_ptr->task_id_.pid_,
+                                 task_ptr->task_id_.node_id_));
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

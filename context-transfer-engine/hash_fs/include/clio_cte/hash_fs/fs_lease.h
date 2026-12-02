@@ -88,6 +88,9 @@ enum RevokeKind : clio::run::u32 {
   kRevokeAttr = 1,   ///< id_'s attributes (and listing); its lease is gone
   kRevokeEntry = 2,  ///< the name name_ in directory id_; the lease stays
   kRevokeAll = 3,    ///< everything this daemon caches; every lease is gone
+  /** Every name in directory id_ and its attributes; both leases are gone
+   *  (this node's copy of it was dropped, or the directory was removed). */
+  kRevokeDir = 4,
 };
 
 /** Longest lease a daemon is granted (the hash_fs cache lease). */

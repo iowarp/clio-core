@@ -818,6 +818,46 @@ print(json.dumps({'fails': fails, 'secs': time.time() - t0}))
     return {'ops': procs * count, 'secs': time.time() - t0,
             'fails': fails[:20], 'nfails': len(fails)}
 
+  def op_fstat_after_write(self, dirpath, procs=8, count=400, seed=0):
+    """git checkout's pattern from `procs` processes at once: write a file
+    of 16-64 KiB in 16 KiB chunks, fstat the descriptor before close, stat
+    after. Every size seen must be the bytes written (a stale size there is
+    what git records in its index, #1452). Returns the mismatches."""
+    script = r'''
+import os, sys, json, random
+d, p, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+rnd = random.Random(seed * 1000 + p)
+bad = []
+os.makedirs(os.path.join(d, f'p{p}'), exist_ok=True)
+for i in range(count):
+  path = os.path.join(d, f'p{p}', f'f{i}.c')
+  size = rnd.randint(16385, 65536)
+  buf = os.urandom(size)
+  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+  off = 0
+  while off < size:
+    off += os.write(fd, buf[off:off + 16384])
+  fs = os.fstat(fd).st_size
+  os.close(fd)
+  st = os.stat(path).st_size
+  if fs != size or st != size:
+    bad.append([path, size, fs, st])
+print(json.dumps({'bad': bad}))
+'''
+    os.makedirs(dirpath, exist_ok=True)
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath, str(p),
+                            str(count), str(seed)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for p in range(procs)]
+    bad = []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        bad += json.loads(out.decode())['bad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        bad.append(['<proc>', (err or out).decode()[-300:]])
+    return {'files': procs * count, 'nbad': len(bad), 'bad': bad[:10]}
+
   def op_rename_storm(self, root, dirs, iters, seed):
     """Rename random directories of `dirs` (paths relative to root) into one
     another for `iters` rounds; the set of names each directory has is

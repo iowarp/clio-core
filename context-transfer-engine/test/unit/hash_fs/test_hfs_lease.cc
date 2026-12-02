@@ -165,6 +165,9 @@ void StartRuntime(const fs::path &work, clio::run::test::RuntimeServer *server) 
   ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", server_conf, 1);
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "15", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  // The lease holders share this process with the client making changes:
+  // the runtime must wait for them as for another daemon's.
+  ctp::SystemInfo::Setenv("CLIO_HASH_FS_LEASE_SKIP_ORIGIN", "0", 1);
   REQUIRE(server->Start(kPort));
   REQUIRE(server->WaitForReady());
   const std::string log = (work / "cli.log").string();

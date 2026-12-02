@@ -188,7 +188,7 @@ std::unordered_map<fuse_ino_t, std::unordered_map<std::string, fuse_ino_t>>
 
 /** Revoke counters, logged every CLIO_HASH_FS_STATS_S seconds. */
 struct RevokeStats {
-  std::atomic<u64> attr{0}, entry{0}, all{0};
+  std::atomic<u64> attr{0}, entry{0}, all{0}, dir{0};
   std::atomic<u64> skipped{0};   ///< entry revokes with no kernel dentry
   std::atomic<u64> deferred{0};  ///< entry revokes held for our own op
   std::atomic<u64> slow_waits{0};  ///< notifier waits over 100 ms
@@ -209,10 +209,11 @@ void LogStatsMaybe() {
     return;
   }
   std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
-               " skipped %llu deferred %llu slow_waits %llu\n",
+               " dir %llu skipped %llu deferred %llu slow_waits %llu\n",
                static_cast<unsigned long long>(g_rstats.attr.load()),
                static_cast<unsigned long long>(g_rstats.entry.load()),
                static_cast<unsigned long long>(g_rstats.all.load()),
+               static_cast<unsigned long long>(g_rstats.dir.load()),
                static_cast<unsigned long long>(g_rstats.skipped.load()),
                static_cast<unsigned long long>(g_rstats.deferred.load()),
                static_cast<unsigned long long>(g_rstats.slow_waits.load()));
@@ -466,6 +467,43 @@ void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
 }
 
 /**
+ * kRevokeDir: both leases on one directory end, and every file name the
+ * kernel may hold in it is invalidated (directory names keep to their
+ * timeouts, as in RevokeAllLocked). While a mutation of ours holds the
+ * directory the names are deferred to its end (FlushDeferred).
+ * @param dir the directory
+ * @param later receives the invalidations to apply before the ack
+ * @param attrs receives the directory, whose attributes to invalidate
+ * @return true if `later` grew (the ack waits for it)
+ */
+bool RevokeDirLocked(fuse_ino_t dir, std::vector<Inval> *later,
+                     std::vector<fuse_ino_t> *attrs) {
+  LeaseState &a = g_attr[dir];
+  a.until_ms = 0;
+  ++a.epoch;
+  a.pages_stale = true;
+  LeaseState &e = g_ent[dir];
+  e.until_ms = 0;
+  ++e.epoch;
+  attrs->push_back(dir);
+  auto k = g_kdents.find(dir);
+  if (k == g_kdents.end()) return false;
+  const bool defer = g_dirops.count(dir) != 0;
+  bool grew = false;
+  for (const auto &n : k->second) {
+    auto nd = g_nodes.find(n.second);
+    if (n.second != 0 && nd != g_nodes.end() && nd->second.is_dir) continue;
+    if (defer) {
+      g_deferred[dir].push_back(n.first);
+    } else {
+      later->push_back({dir, n.first});
+      grew = true;
+    }
+  }
+  return grew;
+}
+
+/**
  * The LeaseHolder callback: apply a batch of revokes before it is acked.
  * An entry revoke for a name the kernel holds is always applied: whether
  * the name still means what the kernel holds cannot be read reliably here
@@ -485,6 +523,9 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
       if (r.kind_ == hfs::kRevokeAll) {
         ++g_rstats.all;
         RevokeAllLocked(&lazy, &attrs);
+      } else if (r.kind_ == hfs::kRevokeDir) {
+        ++g_rstats.dir;
+        if (RevokeDirLocked(ino, &later, &attrs)) wait = true;
       } else if (r.kind_ == hfs::kRevokeAttr) {
         ++g_rstats.attr;
         LeaseState &l = g_attr[ino];

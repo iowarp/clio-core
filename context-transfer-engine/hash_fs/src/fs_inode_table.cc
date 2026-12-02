@@ -1189,15 +1189,21 @@ int Runtime::ApplyTablePush(const FsReq &req) {
     InodeTableBlock &b = it->second->blk_;
     // Client copies of this directory (and, for a directory row, of every
     // path through it) are stale once the push is applied.
-    // Only a directory row going away changes paths through it (global);
-    // every other change invalidates just its own name (row generation).
-    bool dir_row = x.kind_ == TableDeltaKind::kDrop;
+    // Every change invalidates its own name (row generation). A directory
+    // row going away also ends what daemons cache of that directory, and a
+    // copy dropped (or one that missed a change) ends what they cache of
+    // this one (BumpDirGone: those two directories, not every lease).
+    std::vector<clio::run::u64> gone;
+    if (x.kind_ == TableDeltaKind::kDrop) gone.push_back(x.dir_);
     for (const TableDeltaOp &op : x.ops_) {
       BumpRowGen(x.dir_, op.key_);
       if (!op.present_) {
         auto old = b.rows_.find(op.key_);
-        dir_row = dir_row || op.row_.type_ == kFsTypeDir ||
-                  (old != b.rows_.end() && old->second.type_ == kFsTypeDir);
+        if (old != b.rows_.end() && old->second.type_ == kFsTypeDir) {
+          gone.push_back(old->second.id_);
+        } else if (op.row_.type_ == kFsTypeDir) {
+          gone.push_back(op.row_.id_);
+        }
       }
     }
     if (x.kind_ == TableDeltaKind::kDrop) {
@@ -1211,7 +1217,7 @@ int Runtime::ApplyTablePush(const FsReq &req) {
           if (nt == nb.rows_.end() || nt->second.id_ != kv.second.id_ ||
               nt->second.state_ != kv.second.state_) {
             BumpRowGen(x.dir_, kv.first);
-            if (kv.second.type_ == kFsTypeDir) dir_row = true;
+            if (kv.second.type_ == kFsTypeDir) gone.push_back(kv.second.id_);
           }
         }
         for (const auto &kv : nb.rows_) {
@@ -1220,14 +1226,20 @@ int Runtime::ApplyTablePush(const FsReq &req) {
         b = std::move(nb);
       } else {
         blocks_.erase(it);
-        dir_row = true;
+        gone.push_back(x.dir_);
       }
     } else if (x.new_version_ > b.version_ && !ApplyTableOps(&b, x)) {
       blocks_.erase(it);  // missed a change: refetch on next use
-      dir_row = true;
+      gone.push_back(x.dir_);
     }
     BumpDirGen(x.dir_);
-    if (dir_row) BumpDirGenGlobal();
+    for (clio::run::u64 d : gone) {
+      if (d == 0) {
+        BumpDirGenGlobal();  // a removed directory row without its id
+      } else {
+        BumpDirGone(d);
+      }
+    }
   }
   return missing ? ENOENT : 0;
 }
@@ -1264,14 +1276,18 @@ clio::run::u64 Runtime::RecordChangeLocked(TableBlockSlot &slot, TableDelta delt
   // this directory's attributes, and of every path through a changed
   // directory row, go stale before the change can be acknowledged.
   BumpDirGen(b.dir_);
-  bool dir_gone = false;
   for (const TableDeltaOp &op : delta.ops_) {
     BumpRowGen(b.dir_, op.key_);
-    // A removed directory row changes every path through it. Removals carry
-    // the removed row's type; a split's moves carry none (paths unchanged).
-    dir_gone = dir_gone || (!op.present_ && op.row_.type_ == kFsTypeDir);
+    // A removed directory row ends what daemons cache of that directory.
+    // Removals carry the removed row's type; a split's moves carry none.
+    if (!op.present_ && op.row_.type_ == kFsTypeDir) {
+      if (op.row_.id_ == 0) {
+        BumpDirGenGlobal();
+      } else {
+        BumpDirGone(op.row_.id_);
+      }
+    }
   }
-  if (dir_gone) BumpDirGenGlobal();
   delta.kind_ = TableDeltaKind::kOps;
   delta.dir_ = b.dir_;
   delta.index_ = b.index_;
@@ -1605,7 +1621,7 @@ void Runtime::SettleMutationReply(const FsReq &req, FsResp &resp, bool lost) {
   auto it = blocks_.find(TableBlockKey{req.dir_id_, req.block_});
   if (it != blocks_.end() && !it->second->home_) {
     blocks_.erase(it);
-    BumpDirGenGlobal();  // the copy may lack a change
+    BumpDirGone(req.dir_id_);  // the copy may lack a change
   }
 }
 
@@ -1863,6 +1879,7 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   if (e.state_ == kRowPending && mine) {  // abort a reservation
     InodeRow gone_row;
     gone_row.type_ = e.type_;  // holders bump generations by the type
+    gone_row.id_ = e.id_;      // and revoke a removed directory's leases
     b.rows_.erase(it);
     dl.ops_.push_back({key, false, gone_row});
     RecordChangeLocked(slot, dl, false);
@@ -1889,6 +1906,7 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   const clio::run::u64 gone = e.id_;
   InodeRow gone_row;
   gone_row.type_ = e.type_;  // holders bump generations by the type
+  gone_row.id_ = e.id_;      // and revoke a removed directory's leases
   b.rows_.erase(it);
   b.mtime_ = NowNs();
   dl.ops_.push_back({key, false, gone_row});
@@ -2293,7 +2311,7 @@ clio::run::TaskResume Runtime::DropBlock(const FsReq &req, FsResp &resp) {
     auto it = blocks_.find(TableBlockKey{req.dir_id_, req.block_});
     if (it != blocks_.end() && it->second == sealed) {
       blocks_.erase(it);
-      BumpDirGenGlobal();
+      BumpDirGone(req.dir_id_);
     }
   }
   if (!holders.empty()) {
@@ -2841,7 +2859,7 @@ clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
       if (it != blocks_.end() && !it->second->home_ &&
           !it->second->committing_) {
         blocks_.erase(it);
-        BumpDirGenGlobal();
+        BumpDirGone(req.dir_id_);
       }
     }
     CLIO_CO_AWAIT(clio::run::yield(std::min(20000.0, 100.0 * (attempt + 1))));
@@ -3123,18 +3141,19 @@ void Runtime::CollectBlockRenewals(
     std::map<clio::run::u32, std::vector<RenewItem>> *by_home) {
   const clio::run::u64 soon = now + kRenewAheadMs;
   std::lock_guard<std::mutex> g(ns_mu_);
-  bool dropped = false;  // an expired block copy (see the inodes above)
+  // An expired block copy: no more pushes reach it, so what daemons cache
+  // of that directory ends (see the inodes above).
   for (auto it = blocks_.begin(); it != blocks_.end();) {
     const TableBlockSlot &s = *it->second;
     if (!s.home_ && s.lease_until_ms_ <= now && !s.committing_ &&
         !s.splitting_) {
+      const clio::run::u64 dir = it->first.dir_;
       it = blocks_.erase(it);
-      dropped = true;
+      BumpDirGone(dir);
     } else {
       ++it;
     }
   }
-  if (dropped) BumpDirGenGlobal();
   for (const auto &kv : blocks_) {
     TableBlockSlot &s = *kv.second;
     if (s.home_ || s.lease_until_ms_ <= now) continue;

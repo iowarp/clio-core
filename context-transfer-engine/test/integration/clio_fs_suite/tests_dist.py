@@ -171,6 +171,20 @@ def t_readdir_union(ctx):
                               is False, None), 'rmtree')
 
 
+@test('xnode_fstat_after_write', 'dist', min_nodes=2, timeout=900)
+def t_fstat_after_write(ctx):
+  """A file written in chunks reports every byte to fstat before close and
+  to stat after it, under concurrent writers, while its inode's home is
+  usually another node (#1452: git's index recorded a stale size)."""
+  for rnd in range(3):
+    d = ctx.p(f'fw{rnd}')
+    r = ctx.ok(0, 'fstat_after_write', dirpath=d, procs=8, count=300,
+               seed=rnd, timeout=600)
+    ctx.check(r['nbad'] == 0,
+              f'{r["nbad"]} of {r["files"]} sizes stale, e.g. {r["bad"][:5]}')
+    ctx.ok(0, 'rmtree', path=d, timeout=600)
+
+
 @test('xnode_excl_create_race', 'dist', min_nodes=2)
 def t_excl_race(ctx):
   """O_CREAT|O_EXCL on the same name from every node: exactly one wins."""

@@ -1079,6 +1079,13 @@ compose:
   #                                    clean, idle item)
   #   CLIO_HASH_FS_JOURNAL_COMPACT_KB  directory-journal size that triggers a
   #                                    compaction (default 65536; tests only)
+  #   CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1 a change does not wait for the lease
+  #                                    revoke ack of the daemon it came from
+  #                                    (its kernel takes the change from the
+  #                                    reply); 0 for tests whose lease holder
+  #                                    shares the changing client's process
+  #   CLIO_HASH_FS_STATS_S=0           FUSE daemon: log revoke counters every
+  #                                    N seconds (0: off)
   # Serving a clio_cte_hash_fs pool through FUSE (low-level API; the kernel
   # caches entries and attributes under the container's daemon leases):
   #   CLIO_FS_BACKEND=hash             the FUSE daemon serves hash_fs (Linux)

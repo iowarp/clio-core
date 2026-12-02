@@ -80,6 +80,17 @@ struct RenewItem {
   clio::run::u64 reg = 0;
 };
 
+/** One inode record FlushInodes stores and pushes. */
+struct FsInodeWork {
+  clio::run::u64 packed = 0;
+  std::string rec;                      ///< the CTE record
+  std::string push;                     ///< EncInodePush of the same state
+  std::map<clio::run::u32, clio::run::u64> holders;  ///< caching it (+ reg)
+  std::map<clio::run::u32, clio::run::u64> leases;   ///< their lease ends
+  bool resync = false;  ///< holders unknown: pushed to every container
+  clio::run::u64 seq = 0;  ///< dirty sequence number of the stored change
+};
+
 class Runtime : public clio::run::Container {
  public:
   using CreateParams = FilesystemConfig;  // required by CLIO_TASK_CC
@@ -1067,6 +1078,15 @@ class Runtime : public clio::run::Container {
   void BumpDirGenGlobal() {
     if (leases_live_.load(std::memory_order_acquire)) RevokeAllLeases();
   }
+  /**
+   * What daemons cache of one directory may go stale: this node's copy of
+   * it was dropped (no more pushes reach it), or it was removed. Revokes
+   * the daemons' entry and attribute leases on that directory only.
+   * @param dir packed directory id
+   */
+  void BumpDirGone(clio::run::u64 dir) {
+    if (leases_live_.load(std::memory_order_acquire)) RevokeDirLeases(dir);
+  }
 
   // ---- daemon leases (fs_lease.h; filesystem/hash.md §8.2) ----
   /**
@@ -1089,11 +1109,26 @@ class Runtime : public clio::run::Container {
     return revoke_seq_.load(std::memory_order_acquire);
   }
   /**
-   * Revoke-before-ack: wait until every revoke queued after `mark` (and up
-   * to now) was acked by its daemon, or the lease it revokes ran out.
-   * @param mark RevokeMark() when the task started
+   * Revoke-before-ack: wait until each of `seqs` (the revokes one task's
+   * changes queued) was acked by its daemon, or the lease it revokes ran
+   * out. Only the task's own revokes: waiting for revokes other tasks queued
+   * meanwhile closed a cycle -- a daemon's next change in a directory holds
+   * the directory's kernel lock while it waited for the previous change's
+   * revoke, whose kernel invalidation waits for that lock.
+   * A daemon whose own request the task serves is not waited for (see
+   * DaemonLeases::pid_): its kernel applies the change from our reply.
+   * @param seqs the revokes' sequence numbers (TakeTaskRevokes)
+   * @param pid the task's TaskId pid_ (the process it came from)
+   * @param node the task's TaskId node_id_
    */
-  clio::run::TaskResume AwaitRevokes(clio::run::u64 mark);
+  clio::run::TaskResume AwaitRevokes(std::vector<clio::run::u64> seqs,
+                                     clio::run::u32 pid, clio::run::u32 node);
+  /**
+   * Take the revokes the given task queued (and forget them).
+   * @param task the task (GetCurrentTask() while it queued them)
+   * @return their sequence numbers, ascending
+   */
+  std::vector<clio::run::u64> TakeTaskRevokes(const clio::run::Task *task);
   /**
    * Whether a task's completion waits for the lease revokes queued while it
    * ran (revoke-before-ack). Only changes do: a read (getattr, a lookup's
@@ -1123,6 +1158,12 @@ class Runtime : public clio::run::Container {
   /** A copy this node cached was dropped or may lack a change: revoke every
    *  lease of every daemon. */
   void RevokeAllLeases();
+  /**
+   * Revoke every daemon's entry and attribute leases on one directory
+   * (kRevokeDir; see BumpDirGone).
+   * @param dir directory id
+   */
+  void RevokeDirLeases(clio::run::u64 dir);
   /**
    * Lower a lease accumulator to a cached block copy's lease.
    * @param slot the block used
@@ -2253,6 +2294,41 @@ class Runtime : public clio::run::Container {
    * @return true when the inode was dirtied after `since`
    */
   bool DirtiedAfterLocked(clio::run::u64 packed, clio::run::u64 since);
+  /**
+   * The inode records other tasks are storing when a FlushInodes call first
+   * scans: a flush that took a record out of inode_dirty_ to store it may
+   * carry this caller's change, which is acknowledged only once that store
+   * and its pushes are done. A store that starts later finds the caller's
+   * record already taken by the caller. meta_mu_ held.
+   * @param since as for FlushInodes (0: every record being stored)
+   * @param owed receives the records to wait for
+   */
+  void CaptureStoringLocked(clio::run::u64 since,
+                            std::unordered_set<clio::run::u64> *owed);
+  /**
+   * Take inode `packed` out of the dirty set for storing: snapshot its
+   * record, push and holders, and mark it being stored. An inode no longer
+   * in memory is just dropped from the dirty set. meta_mu_ held.
+   * @param packed the dirty inode
+   * @param w receives the work
+   * @return true when there is a record to store
+   */
+  bool TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w);
+  /**
+   * Bookkeeping after storing and pushing one record: register a resync's
+   * holders, drop the ones gone, and clear or keep the dirty state.
+   * meta_mu_ held.
+   * @param w the work stored
+   * @param src the store's return code
+   * @param gone holders that no longer cache it
+   * @param since as for FlushInodes
+   * @param err as for FlushInodes (optional)
+   * @param failed records this call gave up on (gets w.packed on failure)
+   */
+  void FinishInodeWorkLocked(const FsInodeWork &w, int src,
+                             const std::vector<clio::run::u32> &gone,
+                             clio::run::u64 since, int *err,
+                             std::unordered_set<clio::run::u64> *failed);
   /** Inodes dropped and queued for purge, until the purge ran (meta_mu_). */
   std::unordered_set<clio::run::u64> dying_;
   /**
@@ -2477,6 +2553,11 @@ class Runtime : public clio::run::Container {
   struct DaemonLeases {
     clio::run::u64 last_seen_ms_ = 0;    ///< its last lease call or poll
     clio::run::u64 acked_ = 0;           ///< highest revoke seq it applied
+    /** The daemon's process (TaskId pid_/node_id_ of its polls): a change
+     *  that came from it (subtasks keep the root's TaskId) does not wait
+     *  for its ack -- its own kernel takes the change from the reply. */
+    clio::run::u32 pid_ = 0;
+    clio::run::u32 node_ = 0;
     std::vector<LeaseRevoke> queue_;     ///< revokes not yet acked, by seq
   };
   /** Holders of one item: daemon -> lease end (steady ms). */
@@ -2499,13 +2580,14 @@ class Runtime : public clio::run::Container {
    */
   static void PruneRevokesLocked(DaemonLeases &d, clio::run::u64 now);
   /**
-   * Whether a revoke in (mark, upto] is still owed an ack (lease_mu_ held;
-   * prunes what is settled).
-   * @param mark lower bound (exclusive)
-   * @param upto upper bound (inclusive)
+   * Whether any of `seqs` is still owed an ack (lease_mu_ held; prunes what
+   * is settled).
+   * @param seqs revoke sequence numbers, ascending
+   * @param pid,node the waiting task's origin: that daemon is not waited for
    * @return true if the caller must keep waiting
    */
-  bool RevokesPendingLocked(clio::run::u64 mark, clio::run::u64 upto);
+  bool RevokesPendingLocked(const std::vector<clio::run::u64> &seqs,
+                            clio::run::u32 pid, clio::run::u32 node);
   /**
    * Forget a daemon that left or went silent (lease_mu_ held).
    * @param daemon the daemon
@@ -2523,6 +2605,9 @@ class Runtime : public clio::run::Container {
   std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
   std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
   std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
+  /** Revokes each running task queued, until it takes them (lease_mu_). */
+  std::unordered_map<const clio::run::Task *, std::vector<clio::run::u64>>
+      task_revokes_;
   /** Last revoke queued (RevokeMark). */
   std::atomic<clio::run::u64> revoke_seq_{0};
   /** Any lease was ever granted here: off, the Bump hooks skip the lock. */

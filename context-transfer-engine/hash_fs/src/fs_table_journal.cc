@@ -256,7 +256,7 @@ int Runtime::JournalDropBlock(clio::run::u64 dir, clio::run::u32 k) {
   auto it = blocks_.find(key);
   if (it != blocks_.end() && it->second->home_ && it->second->blk_.sealed_) {
     blocks_.erase(it);
-    BumpDirGenGlobal();
+    BumpDirGone(dir);  // what daemons cache of that directory only
   }
   return 0;
 }

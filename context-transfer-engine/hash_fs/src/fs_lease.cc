@@ -38,6 +38,7 @@
  */
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +48,19 @@
 namespace clio::cte::hash_fs {
 
 namespace {
+/**
+ * Whether a change skips waiting for the ack of the daemon it came from
+ * (default yes). CLIO_HASH_FS_LEASE_SKIP_ORIGIN=0 makes it wait too: for a
+ * test whose lease holder shares a process with the client making changes.
+ * @return true to skip the origin daemon
+ */
+bool SkipOriginAck() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_HASH_FS_LEASE_SKIP_ORIGIN");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return v;
+}
 /** A daemon silent this long, holding no lease, is forgotten. */
 constexpr clio::run::u64 kDaemonIdleMs = 3ull * kMaxDaemonLeaseMs;
 /** A revoke-before-ack wait longer than this is logged. */
@@ -64,10 +78,24 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.id_ = id;
   r.name_ = name;
   r.until_ms_ = until;
+  const clio::run::u64 seq = r.seq_;
   it->second.queue_.push_back(std::move(r));
   // Published after the record is queued: a task that sees the new mark
   // finds the record when it takes lease_mu_.
-  revoke_seq_.store(it->second.queue_.back().seq_, std::memory_order_release);
+  revoke_seq_.store(seq, std::memory_order_release);
+  // Owed by the task whose change this is: it waits for the ack (Run).
+  const clio::run::Task *cur = clio::run::GetCurrentTask().get();
+  if (cur != nullptr) task_revokes_[cur].push_back(seq);
+}
+
+std::vector<clio::run::u64> Runtime::TakeTaskRevokes(
+    const clio::run::Task *task) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  auto it = task_revokes_.find(task);
+  if (it == task_revokes_.end()) return {};
+  std::vector<clio::run::u64> out = std::move(it->second);
+  task_revokes_.erase(it);
+  return out;
 }
 
 void Runtime::RevokeAttrLeases(clio::run::u64 id) {
@@ -97,6 +125,25 @@ void Runtime::RevokeEntryLeases(clio::run::u64 dir, const std::string &key) {
   if (it->second.empty()) entry_leases_.erase(it);
 }
 
+void Runtime::RevokeDirLeases(clio::run::u64 dir) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  // Each holder of either lease gets one kRevokeDir, owed until the later
+  // of its two leases ends.
+  std::unordered_map<clio::run::u64, clio::run::u64> owed;
+  for (auto *table : {&attr_leases_, &entry_leases_}) {
+    auto it = table->find(dir);
+    if (it == table->end()) continue;
+    for (const auto &[daemon, until] : it->second) {
+      if (until > now) owed[daemon] = std::max(owed[daemon], until);
+    }
+    table->erase(it);
+  }
+  for (const auto &[daemon, until] : owed) {
+    QueueRevokeLocked(daemon, kRevokeDir, dir, "", until);
+  }
+}
+
 void Runtime::RevokeAllLeases() {
   std::lock_guard<std::mutex> g(lease_mu_);
   const clio::run::u64 now = SteadyMs();
@@ -124,13 +171,17 @@ void Runtime::PruneRevokesLocked(DaemonLeases &d, clio::run::u64 now) {
           q.end());
 }
 
-bool Runtime::RevokesPendingLocked(clio::run::u64 mark, clio::run::u64 upto) {
+bool Runtime::RevokesPendingLocked(const std::vector<clio::run::u64> &seqs,
+                                   clio::run::u32 pid, clio::run::u32 node) {
   const clio::run::u64 now = SteadyMs();
   bool pending = false;
   for (auto &[daemon, d] : daemons_) {
     PruneRevokesLocked(d, now);
+    if (pid != 0 && d.pid_ == pid && d.node_ == node && SkipOriginAck()) {
+      continue;  // the change came from this daemon
+    }
     for (const LeaseRevoke &r : d.queue_) {
-      if (r.seq_ > mark && r.seq_ <= upto) {
+      if (std::binary_search(seqs.begin(), seqs.end(), r.seq_)) {
         pending = true;
         break;
       }
@@ -139,16 +190,16 @@ bool Runtime::RevokesPendingLocked(clio::run::u64 mark, clio::run::u64 upto) {
   return pending;
 }
 
-clio::run::TaskResume Runtime::AwaitRevokes(clio::run::u64 mark) {
+clio::run::TaskResume Runtime::AwaitRevokes(std::vector<clio::run::u64> seqs,
+                                            clio::run::u32 pid,
+                                            clio::run::u32 node) {
   CLIO_TASK_BODY_BEGIN
-  // Only revokes queued up to now: later ones belong to later changes.
-  const clio::run::u64 upto = RevokeMark();
   const auto t0 = std::chrono::steady_clock::now();
   bool warned = false;
   while (true) {
     {
       std::lock_guard<std::mutex> g(lease_mu_);
-      if (!RevokesPendingLocked(mark, upto)) break;
+      if (!RevokesPendingLocked(seqs, pid, node)) break;
     }
     // Poll like PushToHolders: an eighth of the time waited so far,
     // clamped to [25 us, 20 ms], notices a prompt ack within 1/8 of its
@@ -275,6 +326,9 @@ clio::run::TaskResume Runtime::LeasePoll(
       {
         std::lock_guard<std::mutex> g(lease_mu_);
         CollectRevokesLocked(task->daemon_, ack, &revs);
+        DaemonLeases &d = daemons_[task->daemon_];
+        d.pid_ = task->task_id_.pid_;
+        d.node_ = task->task_id_.node_id_;
       }
       ack = 0;  // taken once
       const double waited_us = std::chrono::duration<double, std::micro>(
