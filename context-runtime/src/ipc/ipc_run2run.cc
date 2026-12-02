@@ -444,6 +444,9 @@ void IpcManagerRun2Run::SendInExecutePlan(
       case SendInAction::kSkip:
         break;
       case SendInAction::kFailFast: {
+        // Evidence for the liveness prober (a node we cannot reach may still
+        // be heard from: one-way loss).
+        ipc_manager->NoteSendFailure(rp.target_node_id);
         static std::atomic<clio::run::u64> skip_logged{0};
         if (skip_logged.fetch_add(1, std::memory_order_relaxed) % 1000 == 0) {
           HLOG(kWarning,
@@ -1704,6 +1707,7 @@ void IpcManagerRun2Run::ProcessRetryQueues() {
     if (elapsed >= task_timeout) {
       HLOG(kError, "[RetryQueue] SendIn task timed out after {}s for node {}",
            elapsed, it->target_node_id);
+      ipc_manager->NoteSendFailure(it->target_node_id);
       // Do NOT just drop the entry: the replica copy's return code is invisible
       // to anyone, the origin task stays in send_map_ with this replica
       // unaccounted, and the client's Future::Wait() hangs FOREVER (issue #774

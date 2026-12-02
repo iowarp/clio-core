@@ -271,6 +271,59 @@ def t_cache_after_home_restart(ctx):
                         f'seen by a cache, e.g. {misses[:6]}')
 
 
+@test('dirs_cache_after_home_failover_restart', 'dirs', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_cache_after_home_failover_restart(ctx):
+  """As dirs_cache_after_home_restart, but the killed home stays down long
+  enough to be declared dead and failed over before it restarts, so its
+  directories and inodes are served by a stand-in meanwhile and handed back
+  after. Every node caches 40 directories (some homed on each node), then one
+  node's daemon is SIGKILLed and restarted.  The restarted home no longer
+  knows who caches its blocks; changes made after the restart must still
+  reach every cache at once: files created in each directory are visible
+  on every other node immediately, and listings agree."""
+  n = len(ctx.hosts)
+  root = ctx.p('rc')
+  ctx.ok(0, 'mkdir', path=root)
+  dirs = [f'{root}/d{j}' for j in range(40)]
+  for d in dirs:
+    ctx.ok(0, 'mkdir', path=d)
+    ctx.ok(0, 'write_file', path=f'{d}/before', size=100, seed=1)
+  for i in range(n):  # every node caches every block (and inode)
+    for d in dirs:
+      ctx.check(ctx.ok(i, 'scandir_count', path=d) == 1, f'node{i} {d}')
+      ctx.ok(i, 'stat', path=f'{d}/before')
+  v = n - 1
+  vh = ctx.hosts[v]
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  time.sleep(25)  # long enough to be declared dead and failed over
+  ctx.cl.start_runtime(vh)
+  ctx.check(ctx.cl.runtime_up(vh), 'victim restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(vh), 'victim remount')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  misses = []
+  for j, d in enumerate(dirs):
+    a = j % n
+    ctx.ok(a, 'write_file', path=f'{d}/after', size=200, seed=2)
+    ctx.ok(a, 'sh', cmd=f'chmod 600 {d}/before')
+    for i in range(n):
+      if i == a:
+        continue
+      if not ctx.call(i, 'stat', path=f'{d}/after')['ok']:
+        misses.append(('create', d, i))
+      st = ctx.call(i, 'stat', path=f'{d}/before')
+      if not st['ok'] or st['ret']['perm'] != 0o600:
+        misses.append(('chmod', d, i, st.get('ret', {}).get('perm')))
+      c = ctx.ok(i, 'scandir_count', path=d)
+      if c != 2:
+        misses.append(('list', d, i, c))
+  ctx.check(not misses, f'{len(misses)} changes after the home restart not '
+                        f'seen by a cache, e.g. {misses[:6]}')
+
+
 @test('failover_reload_keeps_entries', 'dirs', min_nodes=4,
       redeploy_after=True, timeout=2400)
 def t_failover_reload_keeps_entries(ctx):

@@ -147,6 +147,7 @@ RemoteExecByWorker g_remote_exec_init;
 #include <cstdio>
 #endif
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <unordered_set>
@@ -1165,6 +1166,62 @@ double Worker::GetSuspendPeriod() const {
   return found_task ? min_yield_time_us : -1;
 }
 
+namespace {
+/** A suspended await keeps its worker polling at most this long since the
+ *  worker's last await activity (Worker::SuspendMe). */
+constexpr clio::run::u64 kAwaitSpinMaxNs = 100ull * 1000ull * 1000ull;
+
+/** Steady-clock ns. */
+clio::run::u64 SteadyNowNs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+/**
+ * Whether workers keep polling while they have tasks awaiting a future
+ * (CLIO_SPIN_WHILE_AWAITING, default on; 0 lets them park after the busy
+ * wait regardless).
+ * @return true when enabled
+ */
+bool SpinWhileAwaiting() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_SPIN_WHILE_AWAITING");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+}  // namespace
+
+bool Worker::KeepPollingForAwaits() const {
+  // Tasks on this worker await subtask completions: do not park until they
+  // are resumed. A parked worker is woken by the completion's signal, and
+  // that wake (signal + epoll return + an idle core's exit latency) sat in
+  // front of every remote reply. Bounded by kAwaitSpinMaxNs since the last
+  // await activity, so a count that leaked (a task destroyed while
+  // suspended) costs at most that much spinning.
+  return SpinWhileAwaiting() &&
+         awaiting_.load(std::memory_order_acquire) != 0 &&
+         SteadyNowNs() - await_activity_ns_.load(std::memory_order_relaxed) <
+             kAwaitSpinMaxNs;
+}
+
+void Worker::NoteAwaitSuspend(Task *task) {
+  Worker *prev = task->ExchangeAwaitWorker(this);
+  if (prev == this) return;  // already counted here
+  if (prev != nullptr) prev->awaiting_.fetch_sub(1, std::memory_order_acq_rel);
+  awaiting_.fetch_add(1, std::memory_order_acq_rel);
+  await_activity_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+}
+
+void Worker::NoteAwaitResume(Task *task) {
+  if (task == nullptr) return;
+  Worker *w = task->ExchangeAwaitWorker(nullptr);
+  if (w == nullptr) return;
+  w->awaiting_.fetch_sub(1, std::memory_order_acq_rel);
+  w->await_activity_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+}
+
 void Worker::SuspendMe() {
   // GPU workers must never sleep — they need to poll GPU lanes continuously
   if (!gpu_lanes_.empty()) {
@@ -1204,6 +1261,9 @@ void Worker::SuspendMe() {
     // #807: measured a bare tight-spin here at only ~1us over the yield on a
     // spare-core box — sched_yield is already ~free when a core is idle — so it
     // is not worth risking the oversubscription livelock the yield prevents.)
+    CTP_THREAD_MODEL->Yield();
+    return;
+  } else if (KeepPollingForAwaits()) {
     CTP_THREAD_MODEL->Yield();
     return;
   } else {
@@ -1561,6 +1621,8 @@ void Worker::ExecTask(clio::run::shared_ptr<Task> &task_ptr, bool is_started) {
     // will resume it, so we must NOT add it to any queue here.
     if (task_ptr->YieldTimeUs() > 0) {
       AddToBlockedQueue(task_ptr);
+    } else if (task_ptr->RunCtxPtr() != nullptr) {
+      NoteAwaitSuspend(task_ptr.get());
     }
     // The worker is no longer running this coroutine; drop the current task so
     // between-task main-loop code (below) can't read it. See the note at the
@@ -2064,6 +2126,7 @@ void Worker::ProcessEventQueue() {
       continue;
     }
     parent->SetAwaitedFshm(nullptr);
+    NoteAwaitResume(parent.get());
 
     // Reset the is_yielded_ flag before executing the task
     parent->SetYielded(false);
