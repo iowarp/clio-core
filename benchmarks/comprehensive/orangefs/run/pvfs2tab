@@ -1,1 +1,0 @@
-tcp://172.25.101.12:3340/orangefs /mnt/nvme/llogan/mnt_orangefs pvfs2 defaults,noauto 0 0
