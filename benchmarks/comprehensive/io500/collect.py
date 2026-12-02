@@ -41,21 +41,36 @@ def app(d, key):
   return dict(KV.findall(lines[-1])) if lines else None
 
 
+def hang(d):
+  """The watchdog's HANG symptom for a cell, or None."""
+  log = d / "run.log"
+  if not log.exists():
+    return None
+  h = [l for l in log.read_text(errors="replace").splitlines() if "] HANG " in l]
+  return h[-1].split("] HANG ", 1)[1] if h else None
+
+
 def case_rows(c):
   """Every row of one case directory."""
   rows = {}
   if (c / "io500").is_dir():
     rows.update({f"io500 {k}": v for k, v in io500(c / "io500").items()})
+    if hang(c / "io500"):
+      rows["io500 status"] = "HANG: " + hang(c / "io500")
   r = app(c / "linux", "LINUX clone_s")
   if r:
     rows["linux clone/status/rm s"] = f"{r['clone_s']}/{r['status_s']}/{r['rm_s']}"
     rows["linux dirty files"] = r["dirty"]
+  if hang(c / "linux"):
+    rows["linux clone/status/rm s"] = "HANG: " + hang(c / "linux")
   for w in sorted(c.glob("wfc_*")):
     r = app(w, "WFCELL")
     if r:
       name = w.name[4:]
       rows[f"{name} makespan s"] = r.get("makespan_s", "NO_RESULT")
       rows[f"{name} ok/failed"] = f"{r.get('ok', '?')}/{r.get('failed', '?')}"
+    if hang(w):
+      rows[f"{w.name[4:]} makespan s"] = "HANG: " + hang(w)
   return rows
 
 
