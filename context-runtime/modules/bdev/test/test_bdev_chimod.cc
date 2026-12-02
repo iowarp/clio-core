@@ -1429,6 +1429,71 @@ TEST_CASE("bdev_ram_allocation_and_io", "[bdev][ram][io]") {
   }
 }
 
+// Phase one of an unplug (kDestroyPoolQuiesceOnly) runs bdev Destroy and
+// leaves the pool routable until phase two. Operations that reach it in
+// between must fail cleanly; they used to dereference the released transport
+// and take the runtime down.
+TEST_CASE("bdev_ram_ops_after_quiesce_fail_cleanly", "[bdev][ram][destroy]") {
+  BdevChimodFixture fixture;
+  REQUIRE(g_initialized);
+  std::this_thread::sleep_for(100ms);
+
+  clio::run::PoolId pool_id(8003, 0);
+  clio::run::bdev::Client bdev_client(pool_id);
+  const clio::run::u64 ram_size = 1024 * 1024;
+  std::string pool_name =
+      "ram_test_" + std::to_string(getpid()) + "_" + std::to_string(8003);
+  REQUIRE(BdevChimodFixture::CreateBdevAsync(
+      bdev_client, clio::run::PoolQuery::Dynamic(), pool_name, pool_id,
+      clio::run::bdev::BdevType::kRam, ram_size));
+  std::this_thread::sleep_for(100ms);
+
+  auto alloc = bdev_client.AsyncAllocateBlocks(clio::run::PoolQuery::Local(), k4KB);
+  alloc.Wait();
+  REQUIRE(alloc->return_code_ == 0);
+  REQUIRE(alloc->blocks_.size() > 0);
+  clio::run::bdev::Block block = alloc->blocks_[0];
+
+  clio::run::admin::Client admin(clio::run::kAdminPoolId);
+  auto quiesce = admin.AsyncDestroyPool(clio::run::PoolQuery::Dynamic(), pool_id,
+                                        clio::run::admin::kDestroyPoolQuiesceOnly);
+  quiesce.Wait();
+  REQUIRE(quiesce->GetReturnCode() == 0);
+
+  auto alloc_after =
+      bdev_client.AsyncAllocateBlocks(clio::run::PoolQuery::Local(), k4KB);
+  alloc_after.Wait();
+  REQUIRE(alloc_after->return_code_ != 0);
+
+  auto buffer = CLIO_IPC->AllocateBuffer(k4KB);
+  REQUIRE_FALSE(buffer.IsNull());
+  auto write_after = bdev_client.AsyncWrite(
+      clio::run::PoolQuery::Local(), WrapBlock(block),
+      buffer.shm_.template Cast<void>().template Cast<void>(), k4KB);
+  write_after.Wait();
+  REQUIRE(write_after->return_code_ != 0);
+  REQUIRE(write_after->bytes_written_ == 0);
+
+  auto read_after = bdev_client.AsyncRead(
+      clio::run::PoolQuery::Local(), WrapBlock(block),
+      buffer.shm_.template Cast<void>().template Cast<void>(), k4KB);
+  read_after.Wait();
+  REQUIRE(read_after->return_code_ != 0);
+  REQUIRE(read_after->bytes_read_ == 0);
+  CLIO_IPC->FreeBuffer(buffer);
+
+  std::vector<clio::run::bdev::Block> free_blocks{block};
+  auto free_after =
+      bdev_client.AsyncFreeBlocks(clio::run::PoolQuery::Local(), free_blocks);
+  free_after.Wait();
+  REQUIRE(free_after->return_code_ != 0);
+
+  auto remove =
+      admin.AsyncDestroyPool(clio::run::PoolQuery::Dynamic(), pool_id);
+  remove.Wait();
+  REQUIRE(remove->GetReturnCode() == 0);
+}
+
 TEST_CASE("bdev_pinned_allocation_and_io", "[bdev][pinned][io]") {
   // A kPinned pool routes to the same MemBdevTransport as kRam but backs its
   // pages with page-locked host memory (GpuApi::MallocHost). With a host source
