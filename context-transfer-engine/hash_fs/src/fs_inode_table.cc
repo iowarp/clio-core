@@ -1847,6 +1847,9 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   if (it == b.rows_.end()) return ENOENT;
   InodeRow &e = it->second;
   const bool mine = req.id_ != 0 && e.id_ == req.id_;
+  if ((f & kRmProbe) != 0) {
+    return (e.state_ == kRowLive && (req.id_ == 0 || mine)) ? 0 : ENOENT;
+  }
   TableDelta dl;
   if ((f & kRmRestore) != 0) {
     if (mine && e.state_ == kRowLeaving) {

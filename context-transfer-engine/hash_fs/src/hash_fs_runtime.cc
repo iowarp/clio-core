@@ -390,7 +390,6 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
                                        const std::string &name,
                                        const InodeRow &e, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  (void)name;
   if (e.type_ != kFsTypeDir) {
     CLIO_CO_AWAIT(StatInode(e.id_, resp));
     CLIO_CO_RETURN;
@@ -399,6 +398,22 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
   if (resp.rc_ == ENOENT && e.state_ == kRowLive && parent != 0) {
     // The parent's live row is authoritative: a table missing behind it
     // (crash between rmdir's halves) is recreated rather than reported gone.
+    // Only the row at its home is: a cached copy (or a resolve racing an
+    // rmdir) may still show the row live while the rmdir has dropped the
+    // table, and recreating it then lets a create land in a directory that
+    // is removed right after. An rmdir marks the row leaving before it
+    // seals and drops the table, so a live home row means no rmdir did.
+    FsReq probe;
+    probe.dir_id_ = parent;
+    probe.leaf_ = name;
+    probe.id_ = e.id_;
+    probe.flags_ = kRmProbe;
+    FsResp pr;
+    CLIO_CO_AWAIT(TableOp(kTableRemove, probe, pr));
+    if (pr.rc_ != 0) {
+      resp.rc_ = ENOENT;
+      CLIO_CO_RETURN;
+    }
     FsReq r;
     r.dir_id_ = e.id_;
     r.flags_ = kCreateRepair;

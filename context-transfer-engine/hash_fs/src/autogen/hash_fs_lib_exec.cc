@@ -83,8 +83,7 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
     default:
       break;
   }
-  if (method != Method::kLease && method != Method::kLeasePoll &&
-      RevokeMark() != revoke_mark) {
+  if (RevokeMark() != revoke_mark && AcksAfterRevokes(method, task_ptr)) {
     CLIO_CO_AWAIT(AwaitRevokes(revoke_mark));
   }
   CLIO_CO_RETURN;

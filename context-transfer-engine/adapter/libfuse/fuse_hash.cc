@@ -38,9 +38,15 @@
  * The kernel is the cache. Every operation is a task to this node's hash_fs
  * container (hash_fs keeps no shared memory), and the kernel keeps what the
  * container leases to this daemon:
- *   - a dentry (positive or negative) for as long as the directory's
- *     kLeaseEntries lease, attributes for as long as the inode's kLeaseAttr
- *     lease;
+ *   - a dentry for as long as the directory's kLeaseEntries lease (a
+ *     negative one only on a one-node volume: on several, a create
+ *     elsewhere would have to invalidate it under the directory's kernel
+ *     lock, which a create of ours there may hold while it waits for that
+ *     revoke's ack -- so entry revokes for names the kernel holds no dentry
+ *     for are acked without touching the kernel), attributes for as long as
+ *     the inode's kLeaseAttr lease;
+ *   - inode paths as parent links, so a moved directory moves everything
+ *     the kernel holds under it;
  *   - file pages across opens (keep_cache) only while the file's attribute
  *     lease is held: a change elsewhere revokes it first;
  *   - listings (cache_readdir) and the writeback cache only on a one-node
@@ -50,8 +56,8 @@
  * Revokes arrive through the LeaseHolder's long poll. Attribute revokes are
  * applied on the poll thread (fuse_lowlevel_notify_inval_inode with a
  * negative offset takes no inode lock). Entry revokes go to a notifier
- * thread, and the poll thread waits for it: fuse_lowlevel_notify_inval_entry
- * takes the directory's lock. An entry revoke for a directory in which this
+ * thread, and the poll thread waits for it (briefly: see OnRevokes):
+ * fuse_lowlevel_notify_inval_entry takes the directory's lock. An entry revoke for a directory in which this
  * daemon's own create/unlink/rename is in flight is that operation's own
  * (revoke-before-ack): it is not applied at all -- the operation's reply
  * updates the kernel, and invalidating would wait for the operation (which
@@ -110,10 +116,17 @@ namespace hfs = clio::cte::hash_fs;
 using clio::run::u32;
 using clio::run::u64;
 
-/** One inode the kernel holds a reference to. */
+/**
+ * One inode the kernel holds a reference to. Its path is rebuilt from the
+ * parent links each time (PathOfLocked), so a directory moved -- here or,
+ * once the kernel looks it up at its new place, on another node -- moves
+ * every inode under it too.
+ */
 struct Node {
-  std::string path;  ///< its name as last looked up (for path-based tasks)
-  u64 nlookup = 0;   ///< the kernel's lookup count
+  fuse_ino_t parent = 0;  ///< directory it was last reached in (0: root)
+  std::string name;       ///< its name there
+  std::string path;       ///< full path when interned (if a link is gone)
+  u64 nlookup = 0;        ///< the kernel's lookup count
   bool is_dir = false;
 };
 
@@ -160,6 +173,52 @@ std::unordered_map<fuse_ino_t, LeaseState> g_ent;
 std::unordered_map<fuse_ino_t, u32> g_dirops;  ///< mutations in flight
 /** Entry revokes that arrived while a mutation of ours held the directory. */
 std::unordered_map<fuse_ino_t, std::vector<std::string>> g_deferred;
+/**
+ * Names the kernel may hold a dentry for, per directory: every positive
+ * entry replied, and every name this daemon removed or renamed away (the
+ * kernel keeps a negative dentry for the rest of the old timeout). On
+ * several nodes lookups never leave a negative dentry, so an entry revoke
+ * for a name not here has nothing to invalidate -- in particular a create
+ * elsewhere -- and is acked without taking the directory's kernel lock
+ * (which a create of ours in that directory may hold while it waits for
+ * this very ack). A superset is safe; it is dropped with the directory.
+ */
+std::unordered_map<fuse_ino_t, std::unordered_map<std::string, fuse_ino_t>>
+    g_kdents;  ///< dir -> name -> inode replied (0: negative / removed)
+
+/** Revoke counters, logged every CLIO_HASH_FS_STATS_S seconds. */
+struct RevokeStats {
+  std::atomic<u64> attr{0}, entry{0}, all{0};
+  std::atomic<u64> skipped{0};   ///< entry revokes with no kernel dentry
+  std::atomic<u64> deferred{0};  ///< entry revokes held for our own op
+  std::atomic<u64> current{0};   ///< deferred names found still current
+  std::atomic<u64> slow_waits{0};  ///< notifier waits over 100 ms
+};
+RevokeStats g_rstats;
+u64 g_stats_ms = 0;                 ///< CLIO_HASH_FS_STATS_S, 0: off
+std::atomic<u64> g_stats_last_ms{0};
+
+u64 NowMs();
+
+/** Log the revoke counters if CLIO_HASH_FS_STATS_S has passed. */
+void LogStatsMaybe() {
+  if (g_stats_ms == 0) return;
+  const u64 now = NowMs();
+  u64 last = g_stats_last_ms.load();
+  if (now < last + g_stats_ms ||
+      !g_stats_last_ms.compare_exchange_strong(last, now)) {
+    return;
+  }
+  std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
+               " skipped %llu deferred %llu current %llu slow_waits %llu\n",
+               static_cast<unsigned long long>(g_rstats.attr.load()),
+               static_cast<unsigned long long>(g_rstats.entry.load()),
+               static_cast<unsigned long long>(g_rstats.all.load()),
+               static_cast<unsigned long long>(g_rstats.skipped.load()),
+               static_cast<unsigned long long>(g_rstats.deferred.load()),
+               static_cast<unsigned long long>(g_rstats.current.load()),
+               static_cast<unsigned long long>(g_rstats.slow_waits.load()));
+}
 
 /** @return steady-clock milliseconds */
 u64 NowMs() {
@@ -185,12 +244,47 @@ u64 ToId(fuse_ino_t ino) { return ino == FUSE_ROOT_ID ? g_root_id : ino; }
  * @param out receives the path
  * @return true if known
  */
-bool PathOf(fuse_ino_t ino, std::string *out) {
-  std::lock_guard<std::mutex> g(g_mu);
+/**
+ * PathOf with g_mu held.
+ * @param ino the inode
+ * @param out receives the path
+ * @return true if known
+ */
+bool PathOfLocked(fuse_ino_t ino, std::string *out) {
   auto it = g_nodes.find(ino);
   if (it == g_nodes.end()) return false;
-  *out = it->second.path;
+  std::vector<const std::string *> parts;
+  fuse_ino_t cur = ino;
+  for (int depth = 0; cur != FUSE_ROOT_ID; ++depth) {
+    auto n = g_nodes.find(cur);
+    if (n == g_nodes.end() || n->second.parent == 0 || depth > 4096) {
+      *out = it->second.path;  // a link is gone (hard link's other parent)
+      return !out->empty();
+    }
+    parts.push_back(&n->second.name);
+    cur = n->second.parent;
+  }
+  if (parts.empty()) {
+    *out = "/";
+    return true;
+  }
+  out->clear();
+  for (auto p = parts.rbegin(); p != parts.rend(); ++p) {
+    *out += '/';
+    *out += **p;
+  }
   return true;
+}
+
+/**
+ * The path of a kernel inode, built from its parent links.
+ * @param ino the inode
+ * @param out receives the path
+ * @return true if known
+ */
+bool PathOf(fuse_ino_t ino, std::string *out) {
+  std::lock_guard<std::mutex> g(g_mu);
+  return PathOfLocked(ino, out);
 }
 
 /** @return the path of `name` in directory path `dir` */
@@ -318,44 +412,15 @@ class Notifier {
 };
 
 Notifier g_notifier;
-
+/** Longest a revoke ack waits for the kernel to apply entry invalidations. */
+constexpr u64 kInvalWaitMs = 50;
 /**
- * Apply the entry revokes deferred while this daemon mutated `dir`. A revoke
- * that arrived then may be another node's later change to the same name
- * (two renames onto one target), so it must not be dropped. File names are
- * invalidated; directory names are left to their timeouts (invalidating a
- * directory we just moved unhashes it under any process whose working
- * directory it is). Runs after the reply, so the kernel's lock is released.
- * @param dir the directory
+ * Invalidations nobody waits for (FlushDeferred's: already acked). Their
+ * own thread, so one blocked on a directory's kernel lock never delays an
+ * invalidation a revoke ack waits for.
  */
-void FlushDeferred(fuse_ino_t dir) {
-  std::vector<Inval> later;
-  {
-    std::lock_guard<std::mutex> g(g_mu);
-    auto it = g_deferred.find(dir);
-    if (it == g_deferred.end()) return;
-    std::vector<std::string> names = std::move(it->second);
-    g_deferred.erase(it);
-    auto d = g_nodes.find(dir);
-    const std::string base = d != g_nodes.end() ? d->second.path : "";
-    std::unordered_set<std::string> dirs;
-    if (!base.empty()) {
-      const std::string pre = base == "/" ? "/" : base + "/";
-      for (const auto &kv : g_nodes) {
-        const std::string &p = kv.second.path;
-        if (kv.second.is_dir && p.size() > pre.size() &&
-            p.compare(0, pre.size(), pre) == 0) {
-          dirs.insert(p.substr(pre.size()));
-        }
-      }
-    }
-    for (auto &n : names) {
-      if (dirs.count(n) == 0) later.push_back({dir, std::move(n)});
-    }
-  }
-  if (later.empty() || g_se == nullptr) return;
-  g_notifier.Wait(g_notifier.Push(std::move(later)), 1000);
-}
+Notifier g_lazy_notifier;
+
 
 /**
  * Revoke everything: every lease ends, every known inode's attributes and
@@ -377,33 +442,67 @@ void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
     kv.second.until_ms = 0;
     ++kv.second.epoch;
   }
-  std::unordered_map<std::string, fuse_ino_t> by_path;
-  for (const auto &kv : g_nodes) by_path[kv.second.path] = kv.first;
   for (const auto &kv : g_nodes) {
     attrs->push_back(kv.first);
-    const std::string &p = kv.second.path;
-    if (p == "/" || kv.second.is_dir) continue;
-    auto par = by_path.find(hfs::FsParentDir(p));
-    if (par == by_path.end()) continue;
-    out->push_back({par->second, p.substr(p.find_last_of('/') + 1)});
+    if (kv.first == FUSE_ROOT_ID || kv.second.is_dir) continue;
+    if (kv.second.parent == 0 || g_nodes.count(kv.second.parent) == 0) {
+      continue;
+    }
+    out->push_back({kv.second.parent, kv.second.name});
+  }
+  // Names removed here may still be negative dentries: drop those too
+  // (directory names keep to their timeouts, as above).
+  std::unordered_map<fuse_ino_t, std::unordered_set<std::string>> dir_names;
+  for (const auto &kv : g_nodes) {
+    if (kv.second.is_dir) dir_names[kv.second.parent].insert(kv.second.name);
+  }
+  for (const auto &kv : g_kdents) {
+    auto d = dir_names.find(kv.first);
+    for (const auto &n : kv.second) {
+      if (n.second != 0) continue;  // positive file names: pushed above
+      if (d == dir_names.end() || d->second.count(n.first) == 0) {
+        out->push_back({kv.first, n.first});
+      }
+    }
   }
 }
 
+bool HeldEntryCurrent(const std::string &dir_path, const std::string &name,
+                      fuse_ino_t held);
+
+/** An entry revoke for a name the kernel holds, checked before applying. */
+struct HeldName {
+  fuse_ino_t dir = 0;
+  std::string dir_path;
+  std::string name;
+  fuse_ino_t held = 0;  ///< the inode the kernel's dentry names (0: none)
+};
+
 /**
  * The LeaseHolder callback: apply a batch of revokes before it is acked.
+ * An entry revoke for a name the kernel holds is applied only if the name
+ * no longer means what the kernel holds: most are a late echo of a change
+ * the kernel already has (our own create's push applied after its reply),
+ * and invalidating takes the directory's kernel lock, which the next
+ * create there holds while it waits for this ack.
  * @param revs the revokes
  */
 void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
+  LogStatsMaybe();
   std::vector<Inval> later;
+  std::vector<Inval> lazy;  ///< revoke-all's: every name, nobody waits
   std::vector<fuse_ino_t> attrs;
+  std::vector<HeldName> held;
   bool wait = false;
   {
     std::lock_guard<std::mutex> g(g_mu);
     for (const auto &r : revs) {
       const fuse_ino_t ino = ToIno(r.id_);
       if (r.kind_ == hfs::kRevokeAll) {
-        RevokeAllLocked(&later, &attrs);
+        ++g_rstats.all;
+        RevokeAllLocked(&lazy, &attrs);
       } else if (r.kind_ == hfs::kRevokeAttr) {
+        ++g_rstats.attr;
         LeaseState &l = g_attr[ino];
         l.until_ms = 0;
         ++l.epoch;
@@ -412,30 +511,68 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         auto n = g_nodes.find(ino);
         if (n != g_nodes.end() && n->second.is_dir) later.push_back({ino, ""});
       } else if (r.kind_ == hfs::kRevokeEntry) {
+        ++g_rstats.entry;
         ++g_ent[ino].epoch;
         // A mutation of ours in that directory is in flight: the kernel
         // holds the directory until our reply, so the invalidation is
         // deferred to the mutation's end (FlushDeferred), not dropped -- it
         // may be another node's later change to the same name.
+        if (g_multi) {
+          auto k = g_kdents.find(ino);
+          if (k == g_kdents.end() || k->second.count(r.name_) == 0) {
+            ++g_rstats.skipped;
+            continue;  // the kernel holds no dentry for it: nothing to drop
+          }
+        }
         if (g_dirops.count(ino) != 0) {
+          ++g_rstats.deferred;
           g_deferred[ino].push_back(r.name_);
           continue;
         }
-        later.push_back({ino, r.name_});
-        wait = true;
+        HeldName h;
+        auto k = g_kdents.find(ino);
+        if (k != g_kdents.end()) {
+          auto e = k->second.find(r.name_);
+          if (e != k->second.end()) h.held = e->second;
+        }
+        if (!g_multi || !PathOfLocked(ino, &h.dir_path)) {
+          later.push_back({ino, r.name_});
+          wait = true;
+          continue;
+        }
+        h.dir = ino;
+        h.name = r.name_;
+        held.push_back(std::move(h));
       }
     }
+  }
+  for (auto &h : held) {
+    if (HeldEntryCurrent(h.dir_path, h.name, h.held)) {
+      ++g_rstats.current;
+      continue;
+    }
+    later.push_back({h.dir, std::move(h.name)});
+    wait = true;
   }
   if (g_se == nullptr) return;  // not mounted yet: the kernel holds nothing
   // Attributes only (negative offset): no inode lock, safe on this thread.
   for (fuse_ino_t ino : attrs) {
     fuse_lowlevel_notify_inval_inode(g_se, ino, -1, 0);
   }
+  if (!lazy.empty()) g_lazy_notifier.Push(std::move(lazy));
   if (later.empty()) return;
   const u64 seq = g_notifier.Push(std::move(later));
-  // No operation of ours holds those directories: the kernel can apply the
-  // entry invalidations now, and must before the change is acknowledged.
-  if (wait) g_notifier.Wait(seq, 1000);
+  // The kernel applies an entry invalidation under the directory's lock.
+  // Free, it does so at once, before the change is acknowledged. Held, it
+  // is held by an operation of ours in that directory that may itself be
+  // waiting for another node's ack, whose poll waits the same way on us:
+  // the wait is bounded short, and the invalidation lands as soon as that
+  // operation ends (meanwhile a process here could still see the old name).
+  if (wait) {
+    const u64 t0 = NowMs();
+    g_notifier.Wait(seq, kInvalWaitMs);
+    if (NowMs() - t0 >= kInvalWaitMs) ++g_rstats.slow_waits;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -509,15 +646,34 @@ bool KeepPages(fuse_ino_t ino) {
 /**
  * Record a kernel reference (lookup reply) to an inode.
  * @param ino the inode
+ * @param parent the directory it was reached in
  * @param path the name it was reached by
  * @param is_dir whether it is a directory
  */
-void Intern(fuse_ino_t ino, const std::string &path, bool is_dir) {
+void Intern(fuse_ino_t ino, fuse_ino_t parent, const std::string &path,
+            bool is_dir) {
   std::lock_guard<std::mutex> g(g_mu);
+  const std::string name = path.substr(path.find_last_of('/') + 1);
   Node &n = g_nodes[ino];
+  if (ino != FUSE_ROOT_ID) {
+    n.parent = parent;
+    n.name = name;
+  }
   n.path = path;
   n.is_dir = is_dir;
   ++n.nlookup;
+  g_kdents[parent][name] = ino;
+}
+
+/**
+ * Note that the kernel may keep a (negative) dentry for a name this daemon
+ * removed or renamed away.
+ * @param dir the directory
+ * @param name the name
+ */
+void NoteKernelName(fuse_ino_t dir, const char *name) {
+  std::lock_guard<std::mutex> g(g_mu);
+  g_kdents[dir][name] = 0;
 }
 
 /**
@@ -535,6 +691,7 @@ void ForgetMany(const std::vector<std::pair<fuse_ino_t, u64>> &items) {
       n->second.nlookup -= std::min(n->second.nlookup, it.second);
       if (n->second.nlookup != 0 || it.first == FUSE_ROOT_ID) continue;
       g_nodes.erase(n);
+      g_kdents.erase(it.first);
       if (g_attr.erase(it.first) != 0) attr_ids.push_back(ToId(it.first));
       if (g_ent.erase(it.first) != 0) ent_ids.push_back(ToId(it.first));
     }
@@ -596,10 +753,77 @@ int StatIno(fuse_ino_t ino, Attr *a) {
   {
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_nodes.find(ino);
-    if (it != g_nodes.end() && it->second.is_dir) dir_path = it->second.path;
+    if (it != g_nodes.end() && it->second.is_dir) {
+      PathOfLocked(ino, &dir_path);
+    }
   }
   if (!dir_path.empty()) return Stat(dir_path, a);
   return Stat(hfs::FsIdStatPath(ToId(ino)), a);
+}
+
+/**
+ * Whether a name the kernel holds a dentry for still means the same thing:
+ * the same inode, or (held 0) still absent. A read: it never waits on
+ * revokes.
+ * @param dir_path the directory's path
+ * @param name the name
+ * @param held the inode the kernel's dentry names (0: negative / removed)
+ * @return true if the kernel's dentry is current
+ */
+bool HeldEntryCurrent(const std::string &dir_path, const std::string &name,
+                      fuse_ino_t held) {
+  Attr a;
+  const int rc = Stat(Join(dir_path, name.c_str()), &a);
+  return (rc == ENOENT && held == 0) || (rc == 0 && ToIno(a.id) == held);
+}
+
+/**
+ * Apply the entry revokes deferred while this daemon mutated `dir`. A revoke
+ * that arrived then may be another node's later change to the same name
+ * (two renames onto one target), so it must not be dropped -- but most are
+ * our own operation's revoke for the very name it just replied, so each
+ * name is checked first: one the kernel holds as the current entry (same
+ * inode, or absent and held negative) is left alone. Directory names are
+ * left to their timeouts (invalidating a directory we just moved unhashes
+ * it under any process whose working directory it is). The revokes were
+ * acked when deferred, so nothing waits: the invalidation takes the
+ * directory's kernel lock, which the next create there may already hold.
+ * @param dir the directory
+ */
+void FlushDeferred(fuse_ino_t dir) {
+  std::vector<std::pair<std::string, fuse_ino_t>> check;
+  std::string base;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_deferred.find(dir);
+    if (it == g_deferred.end()) return;
+    std::vector<std::string> names = std::move(it->second);
+    g_deferred.erase(it);
+    if (!PathOfLocked(dir, &base)) return;
+    auto k = g_kdents.find(dir);
+    std::unordered_set<std::string> seen;
+    for (auto &n : names) {
+      if (!seen.insert(n).second) continue;
+      fuse_ino_t held = 0;
+      if (k != g_kdents.end()) {
+        auto h = k->second.find(n);
+        if (h != k->second.end()) held = h->second;
+      }
+      auto nd = g_nodes.find(held);
+      if (held != 0 && nd != g_nodes.end() && nd->second.is_dir) continue;
+      check.emplace_back(std::move(n), held);
+    }
+  }
+  std::vector<Inval> later;
+  for (auto &c : check) {
+    if (HeldEntryCurrent(base, c.first, c.second)) {
+      ++g_rstats.current;
+      continue;
+    }
+    later.push_back({dir, std::move(c.first)});
+  }
+  if (later.empty() || g_se == nullptr) return;
+  g_lazy_notifier.Push(std::move(later));
 }
 
 /** Fill a struct stat (the module's defaults: the mounting user, 0644/0755).
@@ -653,7 +877,9 @@ int Resolve(fuse_ino_t parent, const std::string &path,
   Attr a;
   int rc = Stat(path, &a);
   if (rc == ENOENT) {
-    e->entry_timeout = LeaseLeft(&g_ent, parent, ent_epoch);
+    // Negative dentries only on one node: on several, a create elsewhere
+    // would have to invalidate one under the directory's kernel lock.
+    e->entry_timeout = g_multi ? 0.0 : LeaseLeft(&g_ent, parent, ent_epoch);
     return 0;
   }
   if (rc != 0) return rc;
@@ -674,7 +900,7 @@ int Resolve(fuse_ino_t parent, const std::string &path,
   ToStat(a, &e->attr);
   e->attr_timeout = attr_s;
   e->entry_timeout = std::min(ent_s, attr_s);
-  Intern(ino, path, a.is_dir);
+  Intern(ino, parent, path, a.is_dir);
   return 0;
 }
 
@@ -1019,6 +1245,7 @@ void Unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
   DirOp op(parent);
   auto t = g_cfs->AsyncUnlink(path);
   t.Wait();
+  if (t->GetReturnCode() == 0) NoteKernelName(parent, name);
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
@@ -1029,25 +1256,44 @@ void Rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
   DirOp op(parent);
   auto t = g_cfs->AsyncRmdir(path);
   t.Wait();
+  if (t->GetReturnCode() == 0) NoteKernelName(parent, name);
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
 /**
- * Point every inode at or under `from` to its name under `to`.
- * @param from the old path
- * @param to the new path
+ * Move the inode named (parent, name) to (newparent, newname); everything
+ * under it follows through the parent links.
+ * @param parent the old directory
+ * @param name the old name
+ * @param newparent the new directory
+ * @param newname the new name
+ * @param to the new full path
  */
-void RenamePaths(const std::string &from, const std::string &to) {
+void RenameNode(fuse_ino_t parent, const char *name, fuse_ino_t newparent,
+                const char *newname, const std::string &to) {
   std::lock_guard<std::mutex> g(g_mu);
+  if (parent == newparent && std::strcmp(name, newname) == 0) return;
   for (auto &kv : g_nodes) {
-    std::string &p = kv.second.path;
-    if (p == from) {
-      p = to;
-    } else if (p.size() > from.size() && p.compare(0, from.size(), from) == 0 &&
-               p[from.size()] == '/') {
-      p = to + p.substr(from.size());
+    Node &n = kv.second;
+    if (n.parent == newparent && n.name == newname) {
+      n.parent = 0;  // the replaced target: no name of its own any more
     }
   }
+  for (auto &kv : g_nodes) {
+    Node &n = kv.second;
+    if (n.parent == parent && n.name == name) {
+      n.parent = newparent;
+      n.name = newname;
+      n.path = to;
+      break;
+    }
+  }
+  fuse_ino_t moved = 0;
+  auto &src = g_kdents[parent];
+  auto si = src.find(name);
+  if (si != src.end()) moved = si->second;
+  src[name] = 0;
+  g_kdents[newparent][newname] = moved;
 }
 
 /** rename (RENAME_NOREPLACE checked first; EXCHANGE unsupported). */
@@ -1075,7 +1321,7 @@ void Rename(fuse_req_t req, fuse_ino_t parent, const char *name,
   auto t = g_cfs->AsyncRename(from, to);
   t.Wait();
   const int rc = Errno(t->GetReturnCode());
-  if (rc == 0) RenamePaths(from, to);
+  if (rc == 0) RenameNode(parent, name, newparent, newname, to);
   fuse_reply_err(req, rc);
 }
 
@@ -1684,6 +1930,8 @@ bool MountFs() {
             std::strtoul(n.c_str(), nullptr, 10) != 1;
   const char *wb = std::getenv("CLIO_HASH_FS_WRITEBACK_CACHE");
   g_writeback = !g_multi && !(wb != nullptr && wb[0] == '0');
+  const char *st = std::getenv("CLIO_HASH_FS_STATS_S");
+  g_stats_ms = st != nullptr ? std::strtoull(st, nullptr, 10) * 1000 : 0;
   {
     std::lock_guard<std::mutex> g(g_mu);
     Node &r = g_nodes[FUSE_ROOT_ID];
@@ -1692,6 +1940,7 @@ bool MountFs() {
     r.nlookup = 1;
   }
   g_notifier.Start();
+  g_lazy_notifier.Start();
   g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
   g_lease->Start();
   std::fprintf(stderr, "clio_cte_fuse: backend hash (%s, writeback cache "
@@ -1750,6 +1999,7 @@ int Main(int argc, char *argv[], unsigned max_threads,
   // Leases go before the session: a revoke must not reach a dead session.
   g_lease->Stop();
   g_notifier.Stop();
+  g_lazy_notifier.Stop();
   if (g_se != nullptr) fuse_session_destroy(g_se);
   g_se = nullptr;
   g_lease.reset();

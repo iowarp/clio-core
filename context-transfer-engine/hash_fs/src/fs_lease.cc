@@ -168,6 +168,32 @@ clio::run::TaskResume Runtime::AwaitRevokes(clio::run::u64 mark) {
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::AcksAfterRevokes(clio::run::u32 method,
+                               clio::run::shared_ptr<clio::run::Task> &task) {
+  switch (method) {
+    case Method::kLease:
+    case Method::kLeasePoll:
+    case Method::kMonitor:
+    case Method::kGetattr:
+    case Method::kRead:
+    case Method::kReaddir:
+    case Method::kReaddirRange:
+    case Method::kStatSize:
+    case Method::kReadlink:
+    case Method::kGetxattr:
+    case Method::kListxattr:
+      return false;
+    case Method::kShardOp: {
+      const clio::run::u32 op = task.template Cast<ShardOpTask>()->op_;
+      return op != kTableFetch && op != kShardInodeStat &&
+             op != kTableBgImage && op != kShardRenew &&
+             op != kShardRenewTick && op != kShardPurgeDrain;
+    }
+    default:
+      return true;
+  }
+}
+
 void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
   for (auto *table : {&attr_leases_, &entry_leases_}) {
     for (auto it = table->begin(); it != table->end();) {

@@ -1095,6 +1095,19 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume AwaitRevokes(clio::run::u64 mark);
   /**
+   * Whether a task's completion waits for the lease revokes queued while it
+   * ran (revoke-before-ack). Only changes do: a read (getattr, a lookup's
+   * stat, a fetch, a periodic sweep) acknowledges nothing, and making it
+   * wait closes a cycle -- a daemon's lookup holds the directory's kernel
+   * lock, its revoke ack waits for the kernel invalidation, which waits for
+   * that lock, which waits for the lookup.
+   * @param method the task's method
+   * @param task the task (its shard op code for kShardOp)
+   * @return true to wait
+   */
+  bool AcksAfterRevokes(clio::run::u32 method,
+                        clio::run::shared_ptr<clio::run::Task> &task);
+  /**
    * An inode's (or directory's) attributes changed here: revoke every
    * daemon's attribute lease on it (callable under ns_mu_ / icache_mu_).
    * @param id inode id
@@ -2577,6 +2590,9 @@ enum : clio::run::u32 {
   kRmRestore = 8u,       ///< make a leaving row live again (abort)
   kRmFailBusy = 16u,     ///< EBUSY instead of waiting on a busy name
   kRmNoTagName = 32u,    ///< do not publish the removal (rename publishes once)
+  /** Change nothing: rc 0 iff the row is live (and names req.id_ when it
+   *  is set). An authoritative read at the block's home. */
+  kRmProbe = 64u,
 };
 
 /** Attribute-change flags (FsReq::flags_ of kShardInodeSetAttr). */
