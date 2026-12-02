@@ -149,9 +149,6 @@ bool MkdirP(const std::string &dir, std::string *err);
  */
 int64_t RegularFileSize(const std::string &path);
 
-/** The id of this process, for unique temporary file names. */
-long ProcessId();
-
 }  // namespace http_detail
 
 }  // namespace clio::cae::core

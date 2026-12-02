@@ -489,11 +489,11 @@ bool SpawnChild(const std::string &exe, const std::vector<std::string> &args,
 
 /** Bytes read from the child's stdout; 0 at end of stream, -1 on error. */
 int64_t ReadOut(ChildProc *p, char *buf, size_t n) {
-  for (;;) {
-    ssize_t k = ::read(p->out, buf, n);
-    if (k < 0 && errno == EINTR) continue;
-    return static_cast<int64_t>(k);
-  }
+  ssize_t k;
+  do {
+    k = ::read(p->out, buf, n);
+  } while (k < 0 && errno == EINTR);
+  return static_cast<int64_t>(k);
 }
 
 void KillChild(ChildProc *p) {
@@ -564,8 +564,11 @@ class OutFile {
     int fd = fd_;
     fd_ = -1;
     if (::close(fd) != 0) {
+      // LCOV_EXCL_START: close() of a regular file only fails on a deferred
+      // write-back error (NFS, a full quota) that a unit test cannot provoke.
       *err = std::string("close: ") + std::strerror(errno);
       return false;
+      // LCOV_EXCL_STOP
     }
     return true;
   }
@@ -921,13 +924,6 @@ int64_t RegularFileSize(const std::string &path) {
   return ec ? -1 : static_cast<int64_t>(size);
 }
 
-long ProcessId() {
-#ifdef _WIN32
-  return static_cast<long>(_getpid());
-#else
-  return static_cast<long>(::getpid());
-#endif
-}
 
 std::string CurlConfig(const HttpAuth &auth, std::string *err) {
   auto bad = [](const std::string &v) {
@@ -1221,7 +1217,7 @@ void FetchParts(PartRun &run, size_t nthreads, uint64_t want,
 
   // Progress, from this thread, while the workers run.
   std::atomic<bool> finished{false};
-  std::thread watcher([&]() {
+  auto watch = [&]() {
     auto last = Clock::now();
     while (!finished.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1240,7 +1236,8 @@ void FetchParts(PartRun &run, size_t nthreads, uint64_t want,
       std::lock_guard<std::mutex> g(run.mu);
       run.say(m.str());
     }
-  });
+  };
+  std::thread watcher(watch);
   for (auto &t : pool) t.join();
   finished.store(true);
   watcher.join();
@@ -1343,9 +1340,11 @@ HttpFetchResult HttpFetch(const HttpFetchRequest &req,
     return r;
   }
   if (!out.Close(&err)) {
+    // LCOV_EXCL_START: see OutFile::Close.
     r.error = err + " (" + part_path + ")";
     RemoveFile(part_path);
     return r;
+    // LCOV_EXCL_STOP
   }
   if (pr.total >= 0 && r.bytes != want) {
     r.error = "got " + std::to_string(r.bytes) + " bytes, expected " +
