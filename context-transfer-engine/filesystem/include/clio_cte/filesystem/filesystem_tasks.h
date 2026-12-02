@@ -644,6 +644,19 @@ struct ReadTask : public clio::run::Task {
   ReadTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
         data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_read_(0) {}
+  /**
+   * A copy the runtime received over the network owns its data buffer
+   * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
+   * Without this every remote read leaked its size_-byte buffer in the
+   * receiving runtime's shared memory, which grows without bound (#1453).
+   * Client and SHM zero-copy tasks leave the flag clear: their owner frees.
+   */
+  ~ReadTask() {
+    if (task_flags_.Any(TASK_DATA_OWNER) && !data_.IsNull()) {
+      auto *ipc = CLIO_CPU_IPC;
+      if (ipc != nullptr) ipc->FreeBuffer(data_.template Cast<char>());
+    }
+  }
   explicit ReadTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
                     clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
@@ -678,6 +691,19 @@ struct WriteTask : public clio::run::Task {
   WriteTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
         data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_written_(0), new_size_(0) {}
+  /**
+   * A copy the runtime received over the network owns its data buffer
+   * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
+   * Without this every remote write leaked its size_-byte buffer in the
+   * receiving runtime's shared memory, which grows without bound (#1453).
+   * Client and SHM zero-copy tasks leave the flag clear: their owner frees.
+   */
+  ~WriteTask() {
+    if (task_flags_.Any(TASK_DATA_OWNER) && !data_.IsNull()) {
+      auto *ipc = CLIO_CPU_IPC;
+      if (ipc != nullptr) ipc->FreeBuffer(data_.template Cast<char>());
+    }
+  }
   explicit WriteTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                      const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
                      clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
