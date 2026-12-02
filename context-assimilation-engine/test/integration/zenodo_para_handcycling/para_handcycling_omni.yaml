@@ -1,0 +1,413 @@
+# OMNI: the N-of-1 para-handcycling physiological dataset (Spinazzola & Prono,
+# Sci Data 2026, doi:10.1038/s41597-026-08691-1), Zenodo v4.0
+# doi:10.5281/zenodo.23168228.
+#
+# 42 sessions, one zip per recording date: 36 training sessions (20230714 to
+# 20231211) and 6 race sessions (20231229 to 20240113). Each zip holds one
+# HDF5 file named after the date with the device-processed signals, plus the
+# authors' Variable.mat (HR, RR) and PRQ.mat features.
+#
+# Every transfer is a web zip: CAE reads the zip's directory and the selected
+# members with HTTP range requests, so the .h5 and .mat members are taken
+# without staging the rest. HDF5 members go through the HDF5 assimilator, one
+# CTE tag per dataset; the .mat members are ingested as binary blobs.
+#
+# HDF5 layout (paper, Table 3; confirmed with h5ls on 20231231.h5): one group
+# per modality, holding a device-specific subgroup (a hexadecimal id) with a
+# time vector t and one group per channel, whose datasets are v (native
+# values) and/or vEng (engineering units):
+#   /ACCELEROMETER_3D/<id>/{t, x/v, x/vEng, y/..., z/...}   m/s^2  100 Hz
+#   /ECG_LEAD_OFF_8_CH/<id>/{t, la, ll, ra, v1..v6}/vEng    mV     1 Hz
+#   /ELECTROCARDIOGRAM_8_CH/<id>/{t, l1, l2, v1..v6}/{v,vEng}  mV  500 Hz
+#   /RESPIRATION_3_CH/<id>/{t, abd, trx, xif}/vEng          RUS    50 Hz
+#   /SPO2/<id>/{t, spo2_eng, spo2_perfusion_eng, spo2_quality_eng,
+#               spo2_status_eng}/vEng                       %      ~1 Hz
+#   /TEMPERATURE/<id1>/{t, 0/v, 0/vEng}  (Tskin)            degC   1 Hz
+#   /TEMPERATURE/<id2>/{t, 0/v, 0/vEng}  (Tenv)
+#
+# Run (after `clio_run start` with CTE and CAE composed):
+#   clio_cae para_handcycling_omni.yaml
+# Tags land as iowarp::handcycling/<date>/<date>.zip/<member>[/<dataset>],
+# and iowarp::handcycling/<date> gets a `manifest` blob listing the objects.
+
+name: para_handcycling_n_of_1
+
+transfers:
+  # Training session 20230714
+  - src: https://zenodo.org/records/23168228/files/20230714.zip?download=1
+    dst: iowarp::handcycling/20230714
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230715
+  - src: https://zenodo.org/records/23168228/files/20230715.zip?download=1
+    dst: iowarp::handcycling/20230715
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230717
+  - src: https://zenodo.org/records/23168228/files/20230717.zip?download=1
+    dst: iowarp::handcycling/20230717
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230721
+  - src: https://zenodo.org/records/23168228/files/20230721.zip?download=1
+    dst: iowarp::handcycling/20230721
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230723
+  - src: https://zenodo.org/records/23168228/files/20230723.zip?download=1
+    dst: iowarp::handcycling/20230723
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230724
+  - src: https://zenodo.org/records/23168228/files/20230724.zip?download=1
+    dst: iowarp::handcycling/20230724
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230725
+  - src: https://zenodo.org/records/23168228/files/20230725.zip?download=1
+    dst: iowarp::handcycling/20230725
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230727
+  - src: https://zenodo.org/records/23168228/files/20230727.zip?download=1
+    dst: iowarp::handcycling/20230727
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230811
+  - src: https://zenodo.org/records/23168228/files/20230811.zip?download=1
+    dst: iowarp::handcycling/20230811
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230830
+  - src: https://zenodo.org/records/23168228/files/20230830.zip?download=1
+    dst: iowarp::handcycling/20230830
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230901
+  - src: https://zenodo.org/records/23168228/files/20230901.zip?download=1
+    dst: iowarp::handcycling/20230901
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230902
+  - src: https://zenodo.org/records/23168228/files/20230902.zip?download=1
+    dst: iowarp::handcycling/20230902
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230904
+  - src: https://zenodo.org/records/23168228/files/20230904.zip?download=1
+    dst: iowarp::handcycling/20230904
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230908
+  - src: https://zenodo.org/records/23168228/files/20230908.zip?download=1
+    dst: iowarp::handcycling/20230908
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230909
+  - src: https://zenodo.org/records/23168228/files/20230909.zip?download=1
+    dst: iowarp::handcycling/20230909
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230910
+  - src: https://zenodo.org/records/23168228/files/20230910.zip?download=1
+    dst: iowarp::handcycling/20230910
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230912
+  - src: https://zenodo.org/records/23168228/files/20230912.zip?download=1
+    dst: iowarp::handcycling/20230912
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230924
+  - src: https://zenodo.org/records/23168228/files/20230924.zip?download=1
+    dst: iowarp::handcycling/20230924
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230928
+  - src: https://zenodo.org/records/23168228/files/20230928.zip?download=1
+    dst: iowarp::handcycling/20230928
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20230929
+  - src: https://zenodo.org/records/23168228/files/20230929.zip?download=1
+    dst: iowarp::handcycling/20230929
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231001
+  - src: https://zenodo.org/records/23168228/files/20231001.zip?download=1
+    dst: iowarp::handcycling/20231001
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231004
+  - src: https://zenodo.org/records/23168228/files/20231004.zip?download=1
+    dst: iowarp::handcycling/20231004
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231005
+  - src: https://zenodo.org/records/23168228/files/20231005.zip?download=1
+    dst: iowarp::handcycling/20231005
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231006
+  - src: https://zenodo.org/records/23168228/files/20231006.zip?download=1
+    dst: iowarp::handcycling/20231006
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231008
+  - src: https://zenodo.org/records/23168228/files/20231008.zip?download=1
+    dst: iowarp::handcycling/20231008
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231009
+  - src: https://zenodo.org/records/23168228/files/20231009.zip?download=1
+    dst: iowarp::handcycling/20231009
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231011
+  - src: https://zenodo.org/records/23168228/files/20231011.zip?download=1
+    dst: iowarp::handcycling/20231011
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231013
+  - src: https://zenodo.org/records/23168228/files/20231013.zip?download=1
+    dst: iowarp::handcycling/20231013
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231015
+  - src: https://zenodo.org/records/23168228/files/20231015.zip?download=1
+    dst: iowarp::handcycling/20231015
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231016
+  - src: https://zenodo.org/records/23168228/files/20231016.zip?download=1
+    dst: iowarp::handcycling/20231016
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231018
+  - src: https://zenodo.org/records/23168228/files/20231018.zip?download=1
+    dst: iowarp::handcycling/20231018
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231105
+  - src: https://zenodo.org/records/23168228/files/20231105.zip?download=1
+    dst: iowarp::handcycling/20231105
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231118
+  - src: https://zenodo.org/records/23168228/files/20231118.zip?download=1
+    dst: iowarp::handcycling/20231118
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231119
+  - src: https://zenodo.org/records/23168228/files/20231119.zip?download=1
+    dst: iowarp::handcycling/20231119
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231127
+  - src: https://zenodo.org/records/23168228/files/20231127.zip?download=1
+    dst: iowarp::handcycling/20231127
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Training session 20231211
+  - src: https://zenodo.org/records/23168228/files/20231211.zip?download=1
+    dst: iowarp::handcycling/20231211
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20231229
+  - src: https://zenodo.org/records/23168228/files/20231229.zip?download=1
+    dst: iowarp::handcycling/20231229
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20231230
+  - src: https://zenodo.org/records/23168228/files/20231230.zip?download=1
+    dst: iowarp::handcycling/20231230
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20231231
+  - src: https://zenodo.org/records/23168228/files/20231231.zip?download=1
+    dst: iowarp::handcycling/20231231
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20240108
+  - src: https://zenodo.org/records/23168228/files/20240108.zip?download=1
+    dst: iowarp::handcycling/20240108
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20240109
+  - src: https://zenodo.org/records/23168228/files/20240109.zip?download=1
+    dst: iowarp::handcycling/20240109
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+
+  # Race session 20240113
+  - src: https://zenodo.org/records/23168228/files/20240113.zip?download=1
+    dst: iowarp::handcycling/20240113
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        - "*.zip/*.mat"
+

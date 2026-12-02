@@ -1,0 +1,39 @@
+# OMNI: one race session (2023-12-31, the smallest zip, 115 MB) of the
+# para-handcycling dataset (doi:10.5281/zenodo.23168228), ingesting only the
+# signals the paper's analyses use: the limb leads of the diagnostic ECG (HR,
+# HRV), the respiration channels (RR, PRQ), oxygen saturation and perfusion,
+# the dual temperature (Tskin, Tenv) and the accelerometer, each with its time
+# vector. The six precordial leads (v1-v6 at 500 Hz) are the bulk of the file
+# and are left out, as are the 1 Hz lead-off channels.
+#
+# Patterns: "*.zip/<member>" selects a member of the web zip; "hdf5:<glob>"
+# selects datasets inside the selected HDF5 file. `*` matches across `/`, so
+# a pattern names a modality group and a channel without spelling out the
+# device-specific subgroup between them. On 20231231.h5 these patterns keep
+# 27 of the 49 datasets (verified: Hdf5FileAssimilator "Filtered to 27").
+
+name: para_handcycling_race_20231231
+
+transfers:
+  - src: https://zenodo.org/records/23168228/files/20231231.zip?download=1
+    dst: iowarp::handcycling/20231231
+    format: hdf5
+    dataset_filter:
+      include_patterns:
+        - "*.zip/*.h5"
+        # time vectors of every modality
+        - "hdf5:*/t"
+        # diagnostic ECG: bipolar limb leads only
+        - "hdf5:/ELECTROCARDIOGRAM_8_CH/*/l1/*"
+        - "hdf5:/ELECTROCARDIOGRAM_8_CH/*/l2/*"
+        # respiration: abdominal, thoracic, xiphoid
+        - "hdf5:/RESPIRATION_3_CH/*"
+        # pulse oximetry
+        - "hdf5:/SPO2/*"
+        # skin and environment temperature
+        - "hdf5:/TEMPERATURE/*"
+        # three-axis acceleration
+        - "hdf5:/ACCELEROMETER_3D/*"
+      exclude_patterns:
+        - "hdf5:*/v[1-6]/*"
+        - "hdf5:/ECG_LEAD_OFF_8_CH/*"
