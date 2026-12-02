@@ -570,6 +570,10 @@ class Runtime : public clio::run::Container {
      *  kTableBgImage): the change is in the journal, so a rejoin reload may
      *  drop the block (DropHomeBlocksAfterFailover). */
     bool bg_deferred_ = false;
+    /** The background image writer is fencing or writing this block's image
+     *  (WriteDeferredImages). DropBlock waits for it to clear, so no image
+     *  lands after the block's blob (or its directory's tag) is gone. */
+    bool bg_writing_ = false;
     /** Home: bytes of delta frames appended to the blob since its image
      *  frame; the log is compacted once this would pass
      *  dir_log_compact_bytes_. */
@@ -1211,6 +1215,28 @@ class Runtime : public clio::run::Container {
   bool DeferredWritesSafe();
   /** kTableBgImage: write the CTE image of every block in bg_due_. */
   clio::run::TaskResume WriteDeferredImages();
+  /**
+   * Write the deferred CTE image of one due block, unless an rmdir holds it
+   * (sealed: kept due, DropBlock settles it) or it left the cache. Marks the
+   * slot bg_writing_ for the fence and the write, so DropBlock cannot delete
+   * the blob (and the purge the directory's tag) while an image is in
+   * flight (#1451: a removed directory's image was written after its tag
+   * was purged).
+   * @param key the due block
+   */
+  clio::run::TaskResume WriteOneDeferredImage(TableBlockKey key);
+  /**
+   * Fence and write one block image for WriteOneDeferredImage: skip it when
+   * the stored image is newer, requeue it when the fence cannot read or the
+   * block changed or was sealed meanwhile, settle the slot when it caught up.
+   * @param key the block
+   * @param slot its home slot (bg_writing_ held by the caller)
+   * @param image the image taken at version ver
+   * @param ver the block version the image holds
+   */
+  clio::run::TaskResume FenceAndWriteImage(
+      TableBlockKey key, std::shared_ptr<TableBlockSlot> slot,
+      BlockBlobWrite image, clio::run::u64 ver);
   /** Execute ShardOp `op` against this container's state. */
   clio::run::TaskResume ExecShardOp(clio::run::u32 op, const FsReq &req,
                                     FsResp &resp);

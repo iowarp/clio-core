@@ -185,6 +185,56 @@ def t_fstat_after_write(ctx):
     ctx.ok(0, 'rmtree', path=d, timeout=600)
 
 
+def _dir_block_left(ctx, inos):
+  """Directory-block blobs ('d.0') still stored for removed directories.
+
+  A directory's tag id is its packed inode number (st_ino): major in the high
+  32 bits, minor in the low. cte_search --blob-info reports the blob's
+  primary ('primary rc=0 total_size=N' when it exists).
+
+  @param ctx the test context
+  @param inos st_ino of every removed directory
+  @return (list of 'major.minor' tags whose d.0 still exists, error text)
+  """
+  tags = ','.join(f'{i >> 32}.{i & 0xffffffff}' for i in inos) + ','
+  cmd = (f'{ctx.cl.env_prefix()} {ctx.cl.bin_dir}/cte_search {tags} d.0 '
+         '--blob-info')
+  rc, out = sh(ctx.hosts[0], cmd, timeout=900)
+  if rc != 0:
+    return None, out[-500:]
+  if out.count('\nT ') + out.startswith('T ') < len(inos):
+    return None, f'probe answered fewer than {len(inos)} tags: {out[-300:]}'
+  left = []
+  for line in out.splitlines():
+    m = re.match(r'T (\S+) primary rc=(\d+) total_size=(\d+)', line.strip())
+    if m and m.group(2) == '0' and int(m.group(3)) > 0:
+      left.append(m.group(1))
+  return left, None
+
+
+@test('xnode_rmdir_leaves_no_block', 'dist', min_nodes=2, timeout=2400)
+def t_rmdir_leaves_no_block(ctx):
+  """Directories removed right after being filled leave no block blob behind
+  (#1451: the background image writer wrote a removed directory's image
+  after its tag was purged, and read it mid-deletion)."""
+  n = len(ctx.hosts)
+  inos = []
+  for rnd in range(3):
+    rs = ctx.each(lambda i: ctx.call(i, 'dir_churn',
+                                     dirpath=ctx.p(f'c{rnd}_{i}'), ndirs=150,
+                                     nfiles=6, timeout=900))
+    ctx.check(all(r['ok'] for r in rs),
+              f'round {rnd}: churn errors {[r for r in rs if not r["ok"]]}')
+    for r in rs:
+      inos += r['ret']['inos']
+  time.sleep(10)  # several background image sweeps
+  left, err = _dir_block_left(ctx, inos)
+  ctx.check(err is None, f'blob probe failed: {err}')
+  ctx.metrics['dirs_removed'] = len(inos)
+  ctx.check(not left, f'{len(left)} of {len(inos)} removed directories '
+                      f'({n} nodes) still store a block blob, e.g. {left[:6]}')
+
+
 @test('xnode_excl_create_race', 'dist', min_nodes=2)
 def t_excl_race(ctx):
   """O_CREAT|O_EXCL on the same name from every node: exactly one wins."""

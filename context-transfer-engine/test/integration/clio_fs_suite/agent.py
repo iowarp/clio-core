@@ -661,6 +661,29 @@ class Agent:
     shutil.rmtree(path)
     return True
 
+  def op_dir_churn(self, dirpath, ndirs, nfiles):
+    """Create ndirs directories of nfiles small files each, removing each one
+    right after filling it, and note each one's inode number: every
+    directory is deleted while its block's image is likely still due.
+
+    @param dirpath the tree's root (created, then removed)
+    @param ndirs directories to create under it
+    @param nfiles files per directory
+    @return {'inos': [st_ino of every removed directory]}
+    """
+    inos = []
+    os.makedirs(dirpath, exist_ok=True)
+    for d in range(ndirs):
+      p = os.path.join(dirpath, f'd{d}')
+      os.mkdir(p)
+      for f in range(nfiles):
+        with open(os.path.join(p, f'f{f}'), 'wb') as fh:
+          fh.write(b'x' * (16 + f))
+      inos.append(os.stat(p).st_ino)
+      shutil.rmtree(p)
+    os.rmdir(dirpath)
+    return {'inos': inos}
+
   def op_rename(self, src, dst, flags=0):
     if flags == 0:
       os.rename(src, dst)

@@ -1073,66 +1073,98 @@ clio::run::TaskResume Runtime::WriteDeferredImages() {
       bg_due_.clear();
     }
     for (const TableBlockKey &key : due) {
-      BlockBlobWrite image;
-      clio::run::u64 ver = 0;
-      std::shared_ptr<TableBlockSlot> slot;
-      {
-        std::lock_guard<std::mutex> g(ns_mu_);
-        auto it = blocks_.find(key);
-        if (it == blocks_.end() || !it->second->home_) continue;
-        slot = it->second;
-        image = MakeImageWrite(slot->blk_);
-        ver = slot->blk_.version_;
-      }
-      // Fence: the stored image must not be newer than ours (written by a
-      // stand-in this node never heard of); then it is the truth, not ours.
-      {
-        InodeTableBlock stored;
-        int rrc = 0;
-        CLIO_CO_AWAIT(ReadBlockCte(key.dir_, key.index_, &stored, rrc));
-        if (rrc == 0 && stored.version_ > ver) {
-          HLOG(kWarning, "filesystem: block {}/{} stored at version {} is newer "
-               "than this home's {}: not overwriting it", key.dir_,
-               key.index_, stored.version_, ver);
-          continue;
-        }
-        if (TraceDirBlock()) {
-          HLOG(kWarning, "[DIRBLOCK] bg fence {}/{} on container {}: stored "
-               "rc {} version {}, ours {}", key.dir_, key.index_,
-               container_id_, rrc, rrc == 0 ? stored.version_ : 0, ver);
-        }
-        if (rrc != 0 && rrc != ENOENT) {
-          std::lock_guard<std::mutex> g(ns_mu_);
-          bg_due_.insert(key);  // could not check: next sweep
-          continue;
-        }
-      }
-      if (!DeferredWritesSafe()) {
-        std::lock_guard<std::mutex> g(ns_mu_);
-        bg_due_.insert(key);
-        continue;
-      }
-      int rc = 0;
-      CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
-      if (TraceDirBlock()) {
-        HLOG(kWarning, "[DIRBLOCK] bg image {}/{} on container {}: version {} "
-             "rc {}", key.dir_, key.index_, container_id_, ver, rc);
-      }
-      bool caught_up = false;
-      {
-        std::lock_guard<std::mutex> g(ns_mu_);
-        if (rc == 0 && slot->blk_.version_ == ver) {
-          SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
-          slot->bg_deferred_ = false;
-          caught_up = true;
-        } else {
-          bg_due_.insert(key);  // changed meanwhile, or failed: next sweep
-        }
-      }
-      // The successor's RAM mirror of this version is now redundant.
-      if (caught_up) CLIO_CO_AWAIT(DropSuccessorMirror(key, ver));
+      CLIO_CO_AWAIT(WriteOneDeferredImage(key));
     }
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteOneDeferredImage(TableBlockKey key) {
+  CLIO_TASK_BODY_BEGIN
+  BlockBlobWrite image;
+  clio::run::u64 ver = 0;
+  std::shared_ptr<TableBlockSlot> slot;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = blocks_.find(key);
+    if (it == blocks_.end() || !it->second->home_) CLIO_CO_RETURN;
+    if (it->second->blk_.sealed_) {
+      // An rmdir holds it: its blob is about to go with the directory. If
+      // the rmdir fails it unseals, and the image is still owed.
+      bg_due_.insert(key);
+      CLIO_CO_RETURN;
+    }
+    slot = it->second;
+    slot->bg_writing_ = true;
+    image = MakeImageWrite(slot->blk_);
+    ver = slot->blk_.version_;
+  }
+  CLIO_CO_AWAIT(FenceAndWriteImage(key, slot, image, ver));
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    slot->bg_writing_ = false;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FenceAndWriteImage(
+    TableBlockKey key, std::shared_ptr<TableBlockSlot> slot,
+    BlockBlobWrite image, clio::run::u64 ver) {
+  CLIO_TASK_BODY_BEGIN
+  // Fence: the stored image must not be newer than ours (written by a
+  // stand-in this node never heard of); then it is the truth, not ours.
+  {
+    InodeTableBlock stored;
+    int rrc = 0;
+    CLIO_CO_AWAIT(ReadBlockCte(key.dir_, key.index_, &stored, rrc));
+    if (rrc == 0 && stored.version_ > ver) {
+      HLOG(kWarning, "filesystem: block {}/{} stored at version {} is newer "
+           "than this home's {}: not overwriting it", key.dir_, key.index_,
+           stored.version_, ver);
+      CLIO_CO_RETURN;
+    }
+    if (TraceDirBlock()) {
+      HLOG(kWarning, "[DIRBLOCK] bg fence {}/{} on container {}: stored rc {} "
+           "version {}, ours {}", key.dir_, key.index_, container_id_, rrc,
+           rrc == 0 ? stored.version_ : 0, ver);
+    }
+    if (rrc != 0 && rrc != ENOENT) {
+      std::lock_guard<std::mutex> g(ns_mu_);
+      bg_due_.insert(key);  // could not check: next sweep
+      CLIO_CO_RETURN;
+    }
+  }
+  {
+    // Sealed (an rmdir) or dropped while fencing: no image may land now.
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = blocks_.find(key);
+    if (it == blocks_.end() || it->second != slot) CLIO_CO_RETURN;
+    if (slot->blk_.sealed_ || !DeferredWritesSafe()) {
+      bg_due_.insert(key);
+      CLIO_CO_RETURN;
+    }
+  }
+  int rc = 0;
+  CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
+  if (TraceDirBlock()) {
+    HLOG(kWarning, "[DIRBLOCK] bg image {}/{} on container {}: version {} "
+         "rc {}", key.dir_, key.index_, container_id_, ver, rc);
+  }
+  bool caught_up = false;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    if (rc == 0 && slot->blk_.version_ == ver) {
+      SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
+      slot->bg_deferred_ = false;
+      caught_up = true;
+    } else {
+      bg_due_.insert(key);  // changed meanwhile, or failed: next sweep
+    }
+  }
+  // The successor's RAM mirror of this version is now redundant.
+  if (caught_up) CLIO_CO_AWAIT(DropSuccessorMirror(key, ver));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2297,7 +2329,16 @@ clio::run::TaskResume Runtime::DropBlock(const FsReq &req, FsResp &resp) {
   }
   // The sealed block stays cached until its blob is gone: a racing create
   // finds it sealed (ENOENT), and no load can bring back the blob's
-  // unsealed image in the meantime.
+  // unsealed image in the meantime. An image the background writer took
+  // before the seal must land (or be abandoned) first: written after the
+  // drop, it would bring the removed directory's blob back (#1451).
+  while (sealed != nullptr) {
+    {
+      std::lock_guard<std::mutex> g(ns_mu_);
+      if (!sealed->bg_writing_) break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kCommitPollUs));
+  }
   if (dir_journal_) {
     JournalDropBlock(req.dir_id_, req.block_);
   } else {

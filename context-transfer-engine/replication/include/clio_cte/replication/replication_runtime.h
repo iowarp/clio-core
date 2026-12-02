@@ -474,6 +474,22 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** @return true if `container`'s node is alive. */
   bool ContainerAlive(clio::run::u32 container) const;
   /**
+   * Warn (rate-limited) about a read no copy could serve, unless the blob is
+   * simply absent: no primary bytes, no replica, a live owner (a hole or a
+   * deleted blob answers "no such blob" natively).
+   * @param task the failed read
+   * @param blob_name its blob name
+   * @param lo first requested byte
+   * @param end end of the requested range
+   * @param primary_size the local primary's logical size
+   * @param primary_unreadable the primary's device could not serve it
+   * @param any_replica some local replica holds bytes of the blob
+   */
+  void LogUnservedRead(const clio::cte::core::GetBlobTask &task,
+                       const std::string &blob_name, clio::run::u64 lo,
+                       clio::run::u64 end, clio::run::u64 primary_size,
+                       bool primary_unreadable, bool any_replica);
+  /**
    * Record a change made here on behalf of a dead owner.
    * @param owner the owner container
    * @param tag blob's tag

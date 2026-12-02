@@ -137,7 +137,9 @@ static void PrintUsage(const char *prog) {
     "  --blob-info          tag_re is a tag id \"major.minor\", blob_re a blob\n"
     "                       name: print its primary blocks and the size and\n"
     "                       leading bytes of the primary and replica 1\n"
-    "                       (e.g. clio-fs directories)\n"
+    "                       (e.g. clio-fs directories). A comma-separated\n"
+    "                       list of tag ids prints one line per tag:\n"
+    "                       \"T <tag> primary rc=N total_size=N\"\n"
     "  --local              with --blob-info: this node's copy, not the\n"
     "                       owner's (routing Local instead of by hash)\n"
     "  --help               Show this message\n"
@@ -357,7 +359,36 @@ static Mode DetermineMode(const Args &a) {
  * @param a parsed args (tag_re = "major.minor", blob_re = blob name)
  * @return process exit code
  */
+/**
+ * --blob-info over a comma-separated list of tag ids: one line per tag with
+ * the blob's primary answer, so a caller can check many tags in one process.
+ * @param client the CTE client
+ * @param a the parsed arguments (tag_re holds the list, blob_re the blob)
+ * @return 0, or 1 on a malformed tag id
+ */
+static int RunBlobInfoList(clio::cte::core::Client *client, const Args &a) {
+  const clio::run::PoolQuery q =
+      a.local ? clio::run::PoolQuery::Local() : clio::run::PoolQuery::Dynamic();
+  std::stringstream ss(a.tag_re);
+  std::string one;
+  while (std::getline(ss, one, ',')) {
+    clio::cte::core::TagId tag;
+    if (std::sscanf(one.c_str(), "%u.%u", &tag.major_, &tag.minor_) != 2) {
+      std::cerr << "error: --blob-info needs tag ids major.minor\n";
+      return 1;
+    }
+    auto info = client->AsyncGetBlobInfo(tag, a.blob_re, q);
+    info.Wait();
+    std::cout << "T " << one << " primary rc=" << info->GetReturnCode()
+              << " total_size=" << info->total_size_ << "\n";
+  }
+  return 0;
+}
+
 static int RunBlobInfo(clio::cte::core::Client *client, const Args &a) {
+  if (a.tag_re.find(',') != std::string::npos) {
+    return RunBlobInfoList(client, a);
+  }
   clio::cte::core::TagId tag;
   if (std::sscanf(a.tag_re.c_str(), "%u.%u", &tag.major_, &tag.minor_) != 2) {
     std::cerr << "error: --blob-info needs a tag id major.minor\n";
