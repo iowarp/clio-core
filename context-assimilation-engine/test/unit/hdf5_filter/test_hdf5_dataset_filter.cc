@@ -56,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,6 +77,9 @@ constexpr double kLandTimeoutS = 60.0;
 
 /** Forced chunk size so even these tiny datasets span several blobs. */
 constexpr const char* kChunkSizeBytes = "256";
+
+/** Datasets the assimilator must discover in the generated file. */
+constexpr size_t kNumDatasetsInFile = 12;
 
 /** One int32 dataset in the generated file. */
 struct Dataset {
@@ -402,20 +406,125 @@ bool InitClients() {
 }
 
 /**
- * Force small chunk blobs before the runtime starts, on either platform.
+ * Set an environment variable before the in-process runtime starts.
+ * @param name Variable name.
+ * @param value Value to give it.
  */
-void SetChunkSizeEnv() {
+void SetEnv(const char* name, const std::string& value) {
 #ifdef _WIN32
-  _putenv_s("CLIO_VOL_CHUNK_SIZE", kChunkSizeBytes);
+  _putenv_s(name, value.c_str());
 #else
-  setenv("CLIO_VOL_CHUNK_SIZE", kChunkSizeBytes, 1);
+  setenv(name, value.c_str(), 1);
 #endif
+}
+
+/**
+ * Read the non-empty lines of a text file.
+ * @param path File to read; a missing file reads as no lines.
+ * @return The lines in file order.
+ */
+std::vector<std::string> ReadLines(const std::string& path) {
+  std::ifstream in(path);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty()) {
+      lines.push_back(line);
+    }
+  }
+  return lines;
+}
+
+/**
+ * Find the telemetry record a transfer wrote.
+ * @param records Lines of the CLIO_CAE_TELEMETRY file.
+ * @param prefix Transfer destination prefix.
+ * @param count Receives how many records name that destination.
+ * @return The last such record, or "" if there is none.
+ */
+std::string FindRecord(const std::vector<std::string>& records,
+                       const std::string& prefix, int* count) {
+  const std::string key = "\"dst\":\"iowarp::" + prefix + "\"";
+  std::string found;
+  *count = 0;
+  for (const auto& r : records) {
+    if (r.find(key) != std::string::npos) {
+      found = r;
+      ++*count;
+    }
+  }
+  return found;
+}
+
+/**
+ * Check the CLIO_CAE_TELEMETRY file: one JSON record per transfer, carrying
+ * its destination, how many datasets it discovered and selected, no errors,
+ * and its patterns escaped as JSON strings.
+ * @param path Telemetry file the runtime appended to.
+ * @return Number of failed checks.
+ */
+int VerifyTelemetry(const std::string& path) {
+  // A transfer writes its record as it finishes, which can be just after its
+  // last blob lands, so wait for all of them.
+  std::vector<std::string> records;
+  auto t0 = std::chrono::steady_clock::now();
+  while (true) {
+    records = ReadLines(path);
+    double s = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+    if (records.size() >= kTransfers.size() || s > kLandTimeoutS) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  int failures = 0;
+  if (records.size() != kTransfers.size()) {
+    HLOG(kError, "telemetry: {} record(s) in {}, expected {}", records.size(),
+         path, kTransfers.size());
+    ++failures;
+  }
+  for (const auto& t : kTransfers) {
+    int count = 0;
+    std::string r = FindRecord(records, t.tag_prefix, &count);
+    const std::vector<std::string> fields = {
+        "\"datasets_discovered\":" + std::to_string(kNumDatasetsInFile) + ",",
+        "\"datasets_filtered\":" + std::to_string(t.expected.size()) + ",",
+        "\"dataset_errors\":0,", "\"error_code\":0}", "\"total_ms\":"};
+    bool ok = count == 1;
+    for (const auto& f : fields) {
+      ok = ok && r.find(f) != std::string::npos;
+    }
+    if (!ok) {
+      HLOG(kError, "telemetry [{}]: {} record(s); last: {}", t.tag_prefix,
+           count, r);
+      ++failures;
+    }
+  }
+  // The escape row's pattern holds a backslash, which JSON must double.
+  int count = 0;
+  std::string r = FindRecord(records, "flt_escape", &count);
+  if (r.find("\"include_patterns\":[\"/star\\\\*name\"]") ==
+      std::string::npos) {
+    HLOG(kError, "telemetry [flt_escape]: pattern not JSON-escaped: {}", r);
+    ++failures;
+  }
+  if (failures == 0) {
+    HLOG(kSuccess, "telemetry: {} records, one per transfer -> OK",
+         records.size());
+  }
+  return failures;
 }
 
 }  // namespace
 
 int main(int, char**) {
-  SetChunkSizeEnv();
+  SetEnv("CLIO_VOL_CHUNK_SIZE", kChunkSizeBytes);
+  // Every transfer appends one record here; the file is checked at the end.
+  const std::filesystem::path telemetry =
+      std::filesystem::temp_directory_path() / "cae_hdf5_dataset_filter.jsonl";
+  std::error_code ec;
+  std::filesystem::remove(telemetry, ec);
+  SetEnv("CLIO_CAE_TELEMETRY", telemetry.generic_string());
   if (!InitClients()) {
     return 1;
   }
@@ -448,9 +557,10 @@ int main(int, char**) {
     for (const auto& t : kTransfers) {
       failures += VerifyTransfer(cte, t);
     }
+    failures += VerifyTelemetry(telemetry.generic_string());
   }
-  std::error_code ec;
   std::filesystem::remove(file, ec);
+  std::filesystem::remove(telemetry, ec);
   if (failures == 0) {
     HLOG(kSuccess, "HDF5 DATASET FILTER ROUND TRIP PASSED");
     return 0;
