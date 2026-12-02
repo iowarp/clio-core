@@ -429,25 +429,27 @@ set_tests_properties(cae_path_policy PROPERTIES LABELS "cae;unit")
 # http(s) sources: config-file rules (http_auth.h) and the offline parts of the
 # download engine (http_fetch.cc). No runtime, no network.
 #------------------------------------------------------------------------------
-if(NOT WIN32)
-  add_executable(cae_http_auth_test
-    ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
-  )
-  target_include_directories(cae_http_auth_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
-    ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
-  )
-  find_package(Threads REQUIRED)
-  target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
-  set_target_properties(cae_http_auth_test PROPERTIES
-    CXX_STANDARD 20
-    CXX_STANDARD_REQUIRED ON
-  )
-  add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
-  set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
-  install(TARGETS cae_http_auth_test DESTINATION bin)
+add_executable(cae_http_auth_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
+)
+target_include_directories(cae_http_auth_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+  ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+)
+find_package(Threads REQUIRED)
+target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
+set_target_properties(cae_http_auth_test PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+)
+add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
+set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
+install(TARGETS cae_http_auth_test DESTINATION bin)
 
+# The in-test HTTP server below is written against POSIX sockets, so the
+# end-to-end test is POSIX-only; the engine itself builds everywhere.
+if(NOT WIN32)
   # The download engine, HttpFileAssimilator::Run and the factory's http(s)
   # dispatch end to end against an HTTP server on 127.0.0.1 inside the test,
   # through the real curl. No runtime is started and nothing leaves the host.

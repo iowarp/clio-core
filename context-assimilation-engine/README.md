@@ -22,7 +22,11 @@ External Source          CAE Module              CTE Module
 **Supported formats:** `binary`, `hdf5`, `hdf5_vol`, `globus`
 
 **Supported source schemes:** `file::`, `string::`, `hdf5::`, `globus://`,
-`s3://` (Amazon S3 / MinIO), `gs://` and `gcs://` (Google Cloud Storage)
+`s3://` (Amazon S3 / MinIO), `gs://` and `gcs://` (Google Cloud Storage),
+`http://` and `https://` (a web file)
+
+The `http(s)://` engine downloads through `curl` child processes and builds on
+Linux, macOS and Windows (where `curl.exe` ships with the OS).
 
 ## Building
 

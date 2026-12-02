@@ -56,7 +56,9 @@
 
 #include <clio_cae/core/factory/aws_creds.h>  // detail::ParseIni, Trim, ...
 
+#ifndef _WIN32
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -320,11 +322,22 @@ inline HttpAuthResult ResolveHttpAuthFrom(const std::string &url,
   return r;
 }
 
+/**
+ * The user's home directory: $HOME, else $USERPROFILE (Windows).
+ *
+ * @return the directory, or "" when neither variable is set
+ */
+inline std::string HomeDir() {
+  std::string h = detail::Env("HOME");
+  if (h.empty()) h = detail::Env("USERPROFILE");
+  return h;
+}
+
 /** Path of the config file: $CAE_HTTP_AUTH_FILE, else ~/.clio/cae_http_auth.ini. */
 inline std::string HttpAuthFilePath() {
   std::string p = detail::Env("CAE_HTTP_AUTH_FILE");
   if (!p.empty()) return p;
-  std::string home = detail::Env("HOME");
+  std::string home = HomeDir();
   return home.empty() ? std::string() : home + "/.clio/cae_http_auth.ini";
 }
 
@@ -337,6 +350,9 @@ inline HttpAuthResult ResolveHttpAuth(const std::string &url,
                                       const std::string &src_token) {
   const std::string path = HttpAuthFilePath();
   const std::string text = detail::SlurpFile(path);
+#ifndef _WIN32
+  // Mode bits mean nothing on Windows (ACLs); the user's profile directory is
+  // private there by default.
   if (!text.empty()) {
     struct stat st;
     if (::stat(path.c_str(), &st) == 0 && (st.st_mode & 077) != 0) {
@@ -353,6 +369,7 @@ inline HttpAuthResult ResolveHttpAuth(const std::string &url,
       }
     }
   }
+#endif
   return ResolveHttpAuthFrom(url, src_token, text,
                              [](const std::string &n) { return detail::Env(n.c_str()); });
 }
