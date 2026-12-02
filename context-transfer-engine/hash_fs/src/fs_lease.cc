@@ -78,13 +78,17 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.id_ = id;
   r.name_ = name;
   r.until_ms_ = until;
+  // Owed by the task whose change this is: it waits for the ack (Run).
+  const clio::run::Task *cur = clio::run::GetCurrentTask().get();
+  // Subtasks keep the root's TaskId: a change from this very daemon.
+  const DaemonLeases &d = it->second;
+  r.own_ = (cur != nullptr && d.pid_ != 0 && cur->task_id_.pid_ == d.pid_ &&
+            cur->task_id_.node_id_ == d.node_) ? 1u : 0u;
   const clio::run::u64 seq = r.seq_;
   it->second.queue_.push_back(std::move(r));
   // Published after the record is queued: a task that sees the new mark
   // finds the record when it takes lease_mu_.
   revoke_seq_.store(seq, std::memory_order_release);
-  // Owed by the task whose change this is: it waits for the ack (Run).
-  const clio::run::Task *cur = clio::run::GetCurrentTask().get();
   if (cur != nullptr) task_revokes_[cur].push_back(seq);
 }
 

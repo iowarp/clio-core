@@ -105,6 +105,9 @@ struct LeaseRevoke {
   clio::run::u64 id_ = 0;           ///< inode / directory id
   std::string name_;                ///< kRevokeEntry: the name (canonical)
   clio::run::u64 until_ms_ = 0;     ///< runtime only: the revoked lease's end
+  /** 1: the change behind it came from the daemon it is sent to (an echo of
+   *  that daemon's own operation, whose reply already told its kernel). */
+  clio::run::u32 own_ = 0;
 };
 
 /**
@@ -152,6 +155,7 @@ inline std::string EncodeRevokes(const std::vector<LeaseRevoke> &revs) {
     e.U32(r.kind_);
     e.U64(r.id_);
     e.Str(r.name_);
+    e.U32(r.own_);
   }
   return out;
 }
@@ -172,7 +176,7 @@ inline bool DecodeRevokes(const std::string &s,
   revs->resize(n);
   for (LeaseRevoke &r : *revs) {
     if (!d.U64(&r.seq_) || !d.U32(&r.kind_) || !d.U64(&r.id_) ||
-        !d.Str(&r.name_)) {
+        !d.Str(&r.name_) || !d.U32(&r.own_)) {
       return false;
     }
   }
