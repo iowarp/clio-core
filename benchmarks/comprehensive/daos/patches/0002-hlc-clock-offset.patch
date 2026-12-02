@@ -1,0 +1,50 @@
+diff --git a/src/gurt/hlc.c b/src/gurt/hlc.c
+index 9bd03c7..3d8997e 100644
+--- a/src/gurt/hlc.c
++++ b/src/gurt/hlc.c
+@@ -31,15 +31,45 @@ static ATOMIC uint64_t d_hlc;
+ /** See d_hlc_epsilon_set's API doc */
+ static uint64_t d_hlc_epsilon = 1ULL * NSEC_PER_SEC * D_HLC_NSEC;
+ 
++/**
++ * Optional per-node correction of CLOCK_REALTIME, in signed nanoseconds, read
++ * once from D_HLC_CLOCK_OFFSET_NS.  For clusters where a node's clock is off
++ * by more than the 1 s HLC epsilon and cannot be fixed (no root to run NTP):
++ * every DAOS process on that node (engine, dfuse, tools) adds the offset so
++ * all HLCs agree.  0 (the default) keeps upstream behaviour.
++ */
++static int64_t
++d_hlc_clock_offset_ns(void)
++{
++	static int64_t offset;
++	static int     inited;
++
++	if (!inited) {
++		const char *env = getenv("D_HLC_CLOCK_OFFSET_NS");
++
++		offset = env != NULL ? strtoll(env, NULL, 10) : 0;
++		inited = 1;
++	}
++	return offset;
++}
++
+ /** Get local physical time */
+ static inline uint64_t d_hlc_localtime_get(void)
+ {
+ 	struct timespec now;
+ 	uint64_t	pt;
++	int64_t		 off;
+ 	int		rc;
+ 
+ 	rc = clock_gettime(CLOCK_REALTIME, &now);
+ 	D_ASSERTF(rc == 0, "clock_gettime: %d\n", errno);
++	off = d_hlc_clock_offset_ns();
++	if (off != 0) {
++		int64_t ns = (int64_t)now.tv_sec * NSEC_PER_SEC + now.tv_nsec + off;
++
++		now.tv_sec  = ns / NSEC_PER_SEC;
++		now.tv_nsec = ns % NSEC_PER_SEC;
++	}
+ 	D_ASSERT(now.tv_sec > D_HLC_START_SEC);
+ 	pt = ((now.tv_sec - D_HLC_START_SEC) * NSEC_PER_SEC + now.tv_nsec) *
+ 	     D_HLC_NSEC;
