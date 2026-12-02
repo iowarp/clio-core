@@ -46,7 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fnmatch.h>
+#include <clio_cae/core/factory/glob_match.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -445,7 +445,7 @@ inline bool ParseDataverseFiles(const std::string &body,
 // --------------------------------------------------------------------------
 
 inline bool DvGlob(const std::string &pat, const std::string &s) {
-  return ::fnmatch(pat.c_str(), s.c_str(), 0) == 0;  // '*' crosses '/'
+  return MatchGlob(pat, s);  // fnmatch(3) semantics; '*' crosses '/'
 }
 
 /** OMNI include/exclude patterns, split into whole-file and member rules. */

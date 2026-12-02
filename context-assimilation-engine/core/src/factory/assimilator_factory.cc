@@ -117,7 +117,9 @@ std::unique_ptr<BaseAssimilator> AssimilatorFactory::Get(
     // ~/.clio/cae_http_auth.ini). Globus web URLs were caught above.
     return std::make_unique<HttpFileAssimilator>(cte_client_);
 #else
-    HLOG(kError, "AssimilatorFactory: http(s) sources need a POSIX build");
+    HLOG(kError,
+         "AssimilatorFactory: http(s) sources are not enabled in this build "
+         "(CAE_ENABLE_HTTP)");
     return nullptr;
 #endif
   } else if (protocol == "csv") {
@@ -134,7 +136,8 @@ std::unique_ptr<BaseAssimilator> AssimilatorFactory::Get(
     return std::make_unique<DataverseFileAssimilator>(cte_client_);
 #else
     HLOG(kError,
-         "AssimilatorFactory: dataverse sources need a POSIX build with zlib");
+         "AssimilatorFactory: dataverse sources need a build with zlib "
+         "(CAE_ENABLE_DATAVERSE)");
     return nullptr;
 #endif
   } else if (protocol == "string") {

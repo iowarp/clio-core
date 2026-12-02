@@ -15,39 +15,31 @@
 #include <clio_cae/core/factory/http_auth.h>
 #include <clio_cae/core/factory/http_fetch.h>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <system_error>
 #include <thread>
 
 namespace clio::cae::core {
 
 namespace {
 
+namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-bool MkdirP(const std::string &dir) {
-  if (dir.empty()) return true;
-  struct stat st;
-  if (::stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-  size_t s = dir.rfind('/');
-  if (s != std::string::npos && s > 0 && !MkdirP(dir.substr(0, s))) return false;
-  return ::mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
-}
-
-std::string Dirname(const std::string &p) {
-  size_t s = p.rfind('/');
-  return s == std::string::npos ? "" : p.substr(0, s);
+/** Remove a file or an empty directory; errors are ignored (cleanup). */
+void RemovePath(const std::string &path) {
+  std::error_code ec;
+  fs::remove(fs::path(path), ec);
 }
 
 bool ReadFile(const std::string &path, std::string *out) {
@@ -61,8 +53,9 @@ bool ReadFile(const std::string &path, std::string *out) {
 
 bool WriteFileAtomic(const std::string &path, const char *data, size_t n,
                      std::string *err) {
-  if (!MkdirP(Dirname(path))) {
-    *err = "cannot create directory for " + path;
+  std::string why;
+  if (!http_detail::MkdirP(fs::path(path).parent_path().string(), &why)) {
+    *err = "cannot create directory for " + path + ": " + why;
     return false;
   }
   const std::string part = path + ".cae-part";
@@ -73,18 +66,15 @@ bool WriteFileAtomic(const std::string &path, const char *data, size_t n,
       return false;
     }
   }
-  if (std::rename(part.c_str(), path.c_str()) != 0) {
-    *err = "cannot rename " + part + " to " + path;
+  // std::filesystem::rename replaces an existing `path` on every platform;
+  // C's rename refuses to on Windows.
+  std::error_code ec;
+  fs::rename(fs::path(part), fs::path(path), ec);
+  if (ec) {
+    *err = "cannot rename " + part + " to " + path + ": " + ec.message();
     return false;
   }
   return true;
-}
-
-int64_t FileSize(const std::string &p) {
-  struct stat st;
-  return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)
-             ? static_cast<int64_t>(st.st_size)
-             : -1;
 }
 
 /** Shared state of one staging run. */
@@ -188,32 +178,15 @@ struct Run {
     if (!Auth(url, &a, err)) return false;
     std::string cfg_text = http_detail::CurlConfig(a, err);
     if (cfg_text.empty()) return false;
-    // The URL and any credentials go to curl in a private config file, never
-    // on its command line.
-    const std::string path = tmp_dir + "/resolve." + std::to_string(::getpid()) +
-                             "." + std::to_string(tmp_seq++);
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || ::write(fd, cfg_text.data(), cfg_text.size()) !=
-                      static_cast<ssize_t>(cfg_text.size())) {
-      if (fd >= 0) ::close(fd);
-      ::unlink(path.c_str());
-      *err = "cannot write " + path;
-      return false;
-    }
-    ::close(fd);
-    const std::string cmd = cfg.curl +
-                            " -sS -r 0-0 -o /dev/null --connect-timeout 30"
-                            " -w '%{http_code} %{redirect_url}' -K '" +
-                            path + "' 2>/dev/null";
-    FILE *p = ::popen(cmd.c_str(), "r");
+    // The URL and any credentials reach curl on its standard input (-K -),
+    // never on its command line.
     std::string outp;
-    if (p) {
-      char buf[8192];
-      size_t n;
-      while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) outp.append(buf, n);
-      ::pclose(p);
-    }
-    ::unlink(path.c_str());
+    int rc = http_detail::RunCurl(
+        cfg,
+        {"-sS", "-r", "0-0", "-o", http_detail::DevNull(), "--connect-timeout",
+         "30", "-w", "%{http_code} %{redirect_url}", "-K", "-"},
+        cfg_text, &outp, err);
+    if (rc < 0) return false;
     *code = std::atoi(outp.c_str());
     size_t sp = outp.find(' ');
     *loc = sp == std::string::npos ? "" : outp.substr(sp + 1);
@@ -254,7 +227,8 @@ struct Run {
     if (!Auth(url, &req.auth, err)) return false;
     req.range_off = off;
     req.range_size = len;
-    req.dst_path = tmp_dir + "/get." + std::to_string(::getpid()) + "." +
+    req.dst_path = tmp_dir + "/get." +
+                   std::to_string(http_detail::ProcessId()) + "." +
                    std::to_string(tmp_seq++);
     HttpFetchConfig c = cfg;
     c.overwrite = true;
@@ -263,13 +237,13 @@ struct Run {
     HttpFetchResult r = HttpFetch(req, c, nullptr);
     requests += 1 + r.parts;  // the probe, then the GETs
     if (!r.ok) {
-      ::unlink(req.dst_path.c_str());
+      RemovePath(req.dst_path);
       *err = url + ": " + r.error;
       return false;
     }
     fetched += r.bytes;
     bool ok = ReadFile(req.dst_path, out);
-    ::unlink(req.dst_path.c_str());
+    RemovePath(req.dst_path);
     if (!ok) *err = "cannot read back " + req.dst_path;
     return ok;
   }
@@ -517,8 +491,12 @@ std::string DataverseCacheDir(const DataverseSource &s) {
   if (const char *c = std::getenv("CAE_DATAVERSE_CACHE"); c && *c) {
     base = c;
   } else {
-    const char *h = std::getenv("HOME");
-    base = std::string(h ? h : "/tmp") + "/.clio/cae_dataverse";
+    std::string home = HomeDir();
+    if (home.empty()) {
+      std::error_code ec;
+      home = fs::temp_directory_path(ec).string();
+    }
+    base = home + "/.clio/cae_dataverse";
   }
   std::string id = s.pid;
   for (char &ch : id)
@@ -543,10 +521,7 @@ DataverseStageResult DataverseStage(const std::string &src,
   while (run.stage_dir.size() > 1 && run.stage_dir.back() == '/')
     run.stage_dir.pop_back();
   run.tmp_dir = run.stage_dir + "/.cae-tmp";
-  if (!MkdirP(run.tmp_dir)) {
-    res.error = "cannot create " + run.tmp_dir;
-    return res;
-  }
+  if (!http_detail::MkdirP(run.tmp_dir, &res.error)) return res;
 
   // 1. The dataset's files (a plain web URL is a dataset of one file).
   std::vector<DataverseFile> files;
@@ -625,7 +600,8 @@ DataverseStageResult DataverseStage(const std::string &src,
               Job &j = jobs[i];
               if (j.obj.member.empty()) return StageWhole(run, j, e);
               if (!run.cfg.overwrite &&
-                  FileSize(j.obj.local) == static_cast<int64_t>(j.obj.size)) {
+                  http_detail::RegularFileSize(j.obj.local) ==
+                      static_cast<int64_t>(j.obj.size)) {
                 j.obj.skipped = true;
               } else if (!StageMember(run, j, e)) {
                 return false;
@@ -656,7 +632,7 @@ DataverseStageResult DataverseStage(const std::string &src,
                          text.size(), &res.error))
       return res;
   }
-  ::rmdir(run.tmp_dir.c_str());
+  RemovePath(run.tmp_dir);
   res.requests = run.requests;
   res.fetched = run.fetched;
   res.seconds = std::chrono::duration<double>(Clock::now() - t0).count();

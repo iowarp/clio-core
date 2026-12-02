@@ -452,25 +452,27 @@ set_tests_properties(cae_path_policy PROPERTIES LABELS "cae;unit")
 # http(s) sources: config-file rules (http_auth.h) and the offline parts of the
 # download engine (http_fetch.cc). No runtime, no network.
 #------------------------------------------------------------------------------
-if(NOT WIN32)
-  add_executable(cae_http_auth_test
-    ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
-  )
-  target_include_directories(cae_http_auth_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
-    ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
-  )
-  find_package(Threads REQUIRED)
-  target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
-  set_target_properties(cae_http_auth_test PROPERTIES
-    CXX_STANDARD 20
-    CXX_STANDARD_REQUIRED ON
-  )
-  add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
-  set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
-  install(TARGETS cae_http_auth_test DESTINATION bin)
+add_executable(cae_http_auth_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
+)
+target_include_directories(cae_http_auth_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+  ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+)
+find_package(Threads REQUIRED)
+target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
+set_target_properties(cae_http_auth_test PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+)
+add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
+set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
+install(TARGETS cae_http_auth_test DESTINATION bin)
 
+# The in-test HTTP server below is written against POSIX sockets, so the
+# end-to-end tests are POSIX-only; the engine itself builds everywhere.
+if(NOT WIN32)
   # The download engine, HttpFileAssimilator::Run and the factory's http(s)
   # dispatch end to end against an HTTP server on 127.0.0.1 inside the test,
   # through the real curl. No runtime is started and nothing leaves the host.
@@ -503,10 +505,8 @@ endif()
 # dataverse:// sources (dataverse.h): URL, JSON reader, dataset_filter rules and
 # the ZIP/ZIP64 directory parser, on archives built in memory. No network.
 #------------------------------------------------------------------------------
-if(NOT WIN32)
-  find_package(ZLIB QUIET)
-endif()
-if(NOT WIN32 AND ZLIB_FOUND)
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
   add_executable(cae_dataverse_test
     ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse.cc
   )
@@ -593,7 +593,9 @@ if(NOT WIN32 AND ZLIB_FOUND)
 
   # DataverseStage (dataverse_fetch.cc) end to end against a fake Dataverse on
   # 127.0.0.1 inside the test, through the real curl. Nothing leaves the host.
-  if(TARGET clio_cae_core_runtime)
+  # The fake Dataverse server (fake_dataverse.h) uses POSIX sockets, so the
+  # staging and ingest tests are POSIX-only.
+  if(NOT WIN32 AND TARGET clio_cae_core_runtime)
     find_package(Threads REQUIRED)
     add_executable(cae_dataverse_stage_test
       ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse_stage.cc
@@ -623,7 +625,7 @@ if(NOT WIN32 AND ZLIB_FOUND)
 
   # The same sources through a runtime (ParseOmni): dataverse:// and http(s)
   # zips ingested into CTE, HDF5 members through the HDF5 assimilator.
-  if(HDF5_ENABLED AND TARGET clio_cae_core_runtime)
+  if(NOT WIN32 AND HDF5_ENABLED AND TARGET clio_cae_core_runtime)
     find_package(Threads REQUIRED)
     add_cae_unit_test(cae_dataverse_ingest
       ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse_ingest.cc
