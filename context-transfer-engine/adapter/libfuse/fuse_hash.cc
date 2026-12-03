@@ -1202,7 +1202,12 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
   e->generation = 1;
   ToStat(a, &e->attr);
   e->attr_timeout = attr_s;
-  e->entry_timeout = std::min(ent_s, attr_s);
+  // The dentry is the name -> inode binding, which the name lease covers:
+  // its timeout does not follow the attribute lease. A busy directory's
+  // attribute lease is revoked by every create in it (its mtime moves), and
+  // tying the two made every path walk through it look the directory up
+  // again (#1459: about 6 lookups per open in mdtest-hard).
+  e->entry_timeout = ent_s;
   if (a.is_dir) DropMovedAlias(ino, parent);
   Intern(ino, parent, path, a.is_dir);
   return 0;
@@ -1364,8 +1369,20 @@ void Init(void *, struct fuse_conn_info *conn) {
   conn->want &= ~FUSE_CAP_AUTO_INVAL_DATA;
   conn->max_write = 1u << 20;
   conn->max_readahead = 1u << 20;
-  std::fprintf(stderr, "clio_cte_fuse: kernel writeback cache %s\n",
-               g_writeback ? "on" : "off");
+  // Read-ahead and async writes go out as background requests, at most
+  // max_background in flight per mount. CLIO_FUSE_MAX_BACKGROUND raises it
+  // (the congestion threshold follows at 3/4). Unset: libfuse's default --
+  // 256 measured ior-easy reads 5.06 -> 3.82 GiB/s on 4 nodes (#1459).
+  if (const char *e = std::getenv("CLIO_FUSE_MAX_BACKGROUND")) {
+    const long v = std::strtol(e, nullptr, 10);
+    if (v > 0 && v < 65536) {
+      conn->max_background = static_cast<unsigned>(v);
+      conn->congestion_threshold = static_cast<unsigned>(v * 3 / 4);
+    }
+  }
+  std::fprintf(stderr,
+               "clio_cte_fuse: kernel writeback cache %s, max_background %u\n",
+               g_writeback ? "on" : "off", conn->max_background);
 }
 
 /** lookup: resolve a name under leases (a negative entry if absent). */
