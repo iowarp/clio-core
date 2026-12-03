@@ -294,7 +294,8 @@ def t_fresh_start(ctx):
 
 
 @test('node_loss_survivors_bounded', 'fault', min_nodes=2,
-      redeploy_after=True, timeout=3600)
+      redeploy_after=True, timeout=3600,
+      needs_replication=True)
 def t_node_loss(ctx):
   """SIGKILL one node's daemon.  Survivors: no op may hang (all return
   within OP_DEADLINE), their own new I/O keeps working; after the node
@@ -362,7 +363,8 @@ def t_node_loss(ctx):
 
 
 @test('node_kill_during_io', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=3600)
+      timeout=3600,
+      needs_replication=True)
 def t_kill_during_io(ctx):
   """Every node streams fsync'd writes; one node is SIGKILLed mid-stream.
   Survivors' ops must return within OP_DEADLINE; after restart every write
@@ -453,14 +455,12 @@ def _missing_creates(ctx, reader, dirs, acked):
 
 
 @test('create_storm_home_loss', 'fault', min_nodes=3, redeploy_after=True,
-      timeout=3600)
+      timeout=3600, needs_replication=True)
 def t_create_storm_home_loss(ctx):
-  """Directory blocks are mirrored to each home's successor as deltas. A
-  create storm runs while (1) the last node is killed and restarted, so it
-  comes back with no mirror and its homes must resync it with a full image,
+  """A create storm runs while (1) the last node is killed and restarted,
   then (2) the node it is successor of is killed: every acknowledged create
-  must still be listed, by the stand-in during the outage and after the
-  restart."""
+  must still be listed, by the stand-in during the outage (from the
+  replicated copy of the block's blob) and after the restart."""
   n = len(ctx.hosts)
   first, second = n - 1, n - 2  # first is the successor of second
   dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
@@ -535,7 +535,8 @@ def t_fuse_crash(ctx):
 
 
 @test('chaos_cycles', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=5400)
+      timeout=5400,
+      needs_replication=True)
 def t_chaos(ctx):
   """5 rounds: write a batch from every node, then crash a random node
   (daemon or FUSE) and recover it; all acknowledged data must survive
@@ -565,7 +566,8 @@ def t_chaos(ctx):
 
 
 @test('any_node_loss_bounded', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=3600)
+      timeout=3600,
+      needs_replication=True)
 def t_node_loss_partial(ctx):
   """SIGKILL one node (one owning no ancestor of the dataset root).  The
   namespace is hash-sharded, so only the entries and inodes that node owns
@@ -751,7 +753,8 @@ def t_append_home_restart(ctx):
 
 
 @test('data_available_while_page_owner_down', 'fault', min_nodes=3,
-      redeploy_after=True, timeout=1800)
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_data_failover(ctx):
   """Files whose names and inodes live on survivors stay fully readable and
   writable while the node holding some of their pages is down (the
@@ -828,7 +831,8 @@ def t_data_failover(ctx):
 
 
 @test('handoff_survives_successor_restart', 'fault', min_nodes=3,
-      redeploy_after=True, timeout=1800)
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_handoff_successor_restart(ctx):
   """A node covering for a dead owner restarts before the owner returns:
   the changes it made meanwhile must still be handed back (the replication
@@ -913,7 +917,8 @@ def t_handoff_successor_restart(ctx):
 
 
 @test('restart_with_slow_handback_peers', 'fault', min_nodes=4,
-      redeploy_after=True, timeout=1200)
+      redeploy_after=True, timeout=1200,
+      needs_replication=True)
 def t_restart_slow_handback_peers(ctx):
   """A node returns while every peer answers its hand-back pull late (a
   test hook, CLIO_TEST_HANDOFF_PULL_DELAY_MS: alive, probed fine, slower
@@ -1035,7 +1040,8 @@ def blob_info_notes(ctx, path, verdict):
 
 
 @test('truncate_during_failover', 'fault', min_nodes=2, redeploy_after=True,
-      timeout=1800)
+      timeout=1800,
+      needs_replication=True)
 def t_truncate_during_failover(ctx):
   """A file's home (which owns its size) is SIGKILLed; while it is down a
   survivor truncates the file (after failover takes the inode over) and
@@ -1131,7 +1137,8 @@ def t_truncate_during_failover(ctx):
 
 
 @test('open_handle_survives_home_loss', 'fault', min_nodes=2,
-      redeploy_after=True, timeout=1800)
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_open_handle_home_loss(ctx):
   """A process keeps a file open on one node while the file's home (which
   holds the open handle's state and the file's size) is SIGKILLed. Through

@@ -59,7 +59,6 @@
 #include <clio_cte/hash_fs/fs_inode.h>
 #include <clio_cte/hash_fs/fs_lease.h>
 #include <clio_cte/hash_fs/fs_inode_table.h>
-#include <clio_cte/hash_fs/fs_meta_log.h>
 
 namespace clio::cte::hash_fs {
 
@@ -571,22 +570,10 @@ class Runtime : public clio::run::Container {
      *  (what RecordChangeLocked charges its changes to); kBatchLocal
      *  outside one. */
     clio::run::u32 mutator_ = kBatchLocal;
-    /** Home, directory journal: the journal holds no image this block's
-     *  deltas build on (new, split off, materialized, or a journal write
-     *  failed), so the next commit journals the whole block. */
-    bool journal_image_ = true;
     /** Home: the blob's next write must be a full image, because it has no
      *  log to append to (new, split, sealed, a failed write, or a blob that
      *  LoadHomeBlock found holding more than one frame). */
     bool blob_image_due_ = true;
-    /** The image is owed only because a commit deferred it (replicated in RAM,
-     *  kTableBgImage): the change is in the journal, so a rejoin reload may
-     *  drop the block (DropHomeBlocksAfterFailover). */
-    bool bg_deferred_ = false;
-    /** The background image writer is fencing or writing this block's image
-     *  (WriteDeferredImages). DropBlock waits for it to clear, so no image
-     *  lands after the block's blob (or its directory's tag) is gone. */
-    bool bg_writing_ = false;
     /** Home: bytes of delta frames appended to the blob since its image
      *  frame; the log is compacted once this would pass
      *  dir_log_compact_bytes_. */
@@ -626,37 +613,14 @@ class Runtime : public clio::run::Container {
   /** Pushes that arrived while their block was loading. */
   std::unordered_map<TableBlockKey, std::vector<TableDelta>, TableBlockKeyHash> early_;
 
-  // ---- inode-table journal (fs_table_journal.cc) ----
-  /** True when directory blocks persist in dir_log_ (metadata_log_path is
-   *  set) instead of CTE blobs. */
-  bool dir_journal_ = false;
-  /** Set once OpenDirJournal has decided the journal (and replayed it): home
-   *  block loads wait for it, as must anything a peer asks before Create. */
+  // ---- directory-block persistence (fs_block_persist.cc) ----
+  /** Set once Create has started this container: home block writes wait
+   *  for it, as must anything a peer asks before Create. */
   std::atomic<bool> dir_ready_{false};
-  /** Node-local journal of the blocks this container is home for. */
-  FsMetaLog dir_log_;
-  /** Orders appends against a compaction's snapshot + rewrite. Taken
-   *  BEFORE ns_mu_, never while holding it. */
-  std::mutex dir_log_mu_;
-  /** Durable images replayed from the journal and not loaded yet (a home
-   *  block moves to blocks_ on first use). Guarded by ns_mu_. */
-  std::unordered_map<TableBlockKey, std::string, TableBlockKeyHash> journaled_;
-  /** RAM mirror: newest image (version, bytes) of each block whose home
-   *  named this container its failover successor (kTableMirrorRam). A
-   *  change is acknowledged once it is in the home's journal and here; the
-   *  CTE image follows in the background, so a stand-in for a dead home
-   *  takes whichever of the two is newer (ns_mu_). */
-  std::unordered_map<TableBlockKey, std::pair<clio::run::u64, std::string>,
-                     TableBlockKeyHash> ram_mirror_;
-  /** Home blocks whose CTE image is behind the RAM mirror (ns_mu_); the
-   *  kTableBgImage sweep writes them. */
-  std::unordered_set<TableBlockKey, TableBlockKeyHash> bg_due_;
   /** issue #1322: image + time of a block this container served as stand-in
    *  home, kept after the real home returns so it can fetch the newest copy. */
   std::unordered_map<TableBlockKey, std::pair<std::string, clio::run::u64>,
                      TableBlockKeyHash> handback_;
-  /** Steady ms of the journal's last periodic fsync. */
-  clio::run::u64 dir_log_synced_ms_ = 0;
 
   // ---- bounded home cache (fs_home_cache.cc) ----
   /**
@@ -668,13 +632,11 @@ class Runtime : public clio::run::Container {
   struct EvictMark {
     clio::run::u64 version_ = 0;  ///< block version / inode push_seq_
     clio::run::u64 epoch_ = 0;    ///< membership epoch at eviction
-    /** Reload may skip the restart steps (false: replayed from the
-     *  journal, or the item's holders were unknown when evicted). */
+    /** Reload may skip the restart steps (false: the item's holders were
+     *  unknown when evicted). */
     bool ordinary_ = false;
   };
-  /** Home blocks evicted and not loaded since (ns_mu_). With the
-   *  directory journal this is also the journal's index of blocks whose
-   *  CTE blob is current (kBlockOnBlob), so a compaction keeps them. */
+  /** Home blocks evicted and not loaded since (ns_mu_). */
   std::unordered_map<TableBlockKey, EvictMark, TableBlockKeyHash>
       evicted_blocks_;
   /** Home inodes evicted and not loaded since, when a reload needs the mark
@@ -772,13 +734,11 @@ class Runtime : public clio::run::Container {
    * @param now steady ms
    * @param cands receives candidates
    * @param kept counts the items kept, by reason
-   * @param owed receives blocks kept only for a missing CTE image
-   * @return estimated bytes of home blocks and replayed journal images
+   * @return estimated bytes of home blocks
    */
   clio::run::u64 CollectBlockCands(clio::run::u64 now,
                                    std::vector<EvictCand> *cands,
-                                   std::map<std::string, size_t> *kept,
-                                   std::vector<TableBlockKey> *owed);
+                                   std::map<std::string, size_t> *kept);
   /**
    * Inode counterpart of CollectBlockCands (takes meta_mu_).
    * @param now steady ms
@@ -976,12 +936,6 @@ class Runtime : public clio::run::Container {
    */
   static bool ReadShardResp(clio::run::Future<ShardOpTask> &f, FsResp *resp);
   /**
-   * The first live container after this one: the failover successor that
-   * stands in for this container's blocks if it dies (FailoverContainer).
-   * @return its id, or container_id_ when no other container is alive
-   */
-  clio::run::u32 LiveSuccessor();
-  /**
    * Whether two attribute sets are identical (every field a stat reports).
    * @param a one set
    * @param b the other
@@ -1063,7 +1017,7 @@ class Runtime : public clio::run::Container {
   clio::run::u64 seen_member_epoch_ = 0;
 
   /**
-   * Runs every 1 ms (from WriteDeferredImages): on a membership change, bump
+   * Runs every 100 ms (kTableBgImage tick): on a membership change, bump
    * the global generation and withdraw the renewal bound, so no client entry
    * outlives a move of the homes it was fetched from.
    */
@@ -1231,58 +1185,6 @@ class Runtime : public clio::run::Container {
    * @return the container id (0 on one container)
    */
   clio::run::u32 NaturalBlockOwner(clio::run::u64 dir, clio::run::u32 k);
-  /** kTableMirrorRam flag: the home's CTE image reached req.b_, so drop
-   *  the mirror if it is not newer (bounds ram_mirror_). */
-  static constexpr clio::run::u32 kRamMirrorDrop = 1u << 30;
-  /** kTableMirrorRam: keep the image if newer than the one held, or with
-   *  kRamMirrorDrop, drop one the CTE image has caught up with. */
-  int ApplyRamMirror(const FsReq &req);
-  /**
-   * Tell the failover successor its RAM mirror of a block is redundant:
-   * this home's CTE image reached `version` (best effort).
-   * @param key the block
-   * @param version the version now in the CTE image
-   */
-  clio::run::TaskResume DropSuccessorMirror(TableBlockKey key,
-                                            clio::run::u64 version);
-  /**
-   * The RAM-mirrored image of a block, when newer than `have_version`.
-   * @param out receives it
-   * @return true when taken
-   */
-  bool TakeRamMirror(clio::run::u64 dir, clio::run::u32 k,
-                     clio::run::u64 have_version, InodeTableBlock *out);
-  /**
-   * Whether this node may write deferred block images now: no rejoin notice
-   * pending and every peer visible (otherwise its blocks may have failed
-   * over and a stand-in's newer image must not be overwritten).
-   * @return true when safe
-   */
-  bool DeferredWritesSafe();
-  /** kTableBgImage: write the CTE image of every block in bg_due_. */
-  clio::run::TaskResume WriteDeferredImages();
-  /**
-   * Write the deferred CTE image of one due block, unless an rmdir holds it
-   * (sealed: kept due, DropBlock settles it) or it left the cache. Marks the
-   * slot bg_writing_ for the fence and the write, so DropBlock cannot delete
-   * the blob (and the purge the directory's tag) while an image is in
-   * flight (#1451: a removed directory's image was written after its tag
-   * was purged).
-   * @param key the due block
-   */
-  clio::run::TaskResume WriteOneDeferredImage(TableBlockKey key);
-  /**
-   * Fence and write one block image for WriteOneDeferredImage: skip it when
-   * the stored image is newer, requeue it when the fence cannot read or the
-   * block changed or was sealed meanwhile, settle the slot when it caught up.
-   * @param key the block
-   * @param slot its home slot (bg_writing_ held by the caller)
-   * @param image the image taken at version ver
-   * @param ver the block version the image holds
-   */
-  clio::run::TaskResume FenceAndWriteImage(
-      TableBlockKey key, std::shared_ptr<TableBlockSlot> slot,
-      BlockBlobWrite image, clio::run::u64 ver);
   /** Execute ShardOp `op` against this container's state. */
   clio::run::TaskResume ExecShardOp(clio::run::u32 op, const FsReq &req,
                                     FsResp &resp);
@@ -1331,7 +1233,7 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume WriteBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                        BlockBlobWrite &blob, int &rc);
   /**
-   * Read block (dir, k) from its CTE blob only (no journal lookup).
+   * Read block (dir, k) from its CTE blob only (no stand-in check).
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
@@ -1344,11 +1246,12 @@ class Runtime : public clio::run::Container {
   /**
    * issue #1322: read a block straight from the container that stood in for
    * this (returning) home: the first live successor. Its copy is newer than
-   * this node's journal until replication hands it back.
+   * this node's CTE copy until replication hands it back.
    * @param out receives the block when rc == 0
    * @param rc 0 when the stand-in holds a decodable copy, else nonzero
    */
-  /** issue #1322: answer kTableStandInFetch from the home slot or journal. */
+  /** issue #1322: answer kTableStandInFetch from the home slot or the
+   *  image kept when the home returned (handback_). */
   int ServeStandInFetch(const FsReq &req, FsResp &resp);
   clio::run::TaskResume ReadBlockStandIn(clio::run::u64 dir, clio::run::u32 k,
                                          InodeTableBlock *out, int &rc);
@@ -1365,64 +1268,16 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume PutBlockCte(clio::run::u64 dir, clio::run::u32 k,
                                     BlockBlobWrite &blob, int &rc);
   /**
-   * Open this container's directory journal, then replay it (restart) or
-   * empty it (fresh start). Leaves dir_journal_ false when `path` is empty
-   * or cannot be opened, so blocks stay in CTE blobs.
-   * @param path journal file (metadata_log_path + ".dirs." + container id)
-   */
-  void OpenDirJournal(const std::string &path);
-  /**
-   * Rebuild journaled_ from the journal: images, then each block's deltas
-   * in order, then the durable form (pending entries dropped, leaving ones
-   * live, unsealed), as a crash aborts the operations that set them.
-   * @return number of records replayed
-   */
-  size_t ReplayDirJournal();
-  /**
-   * Rewrite the journal as one image per block this container is home for.
-   * Caller holds dir_log_mu_ and not ns_mu_.
-   */
-  void CompactDirJournalLocked();
-  /**
-   * Append one record to the directory journal, compacting it when it has
-   * grown past kDirJournalCompactBytes. Never call with ns_mu_ held.
-   * @param type record type
-   * @param payload encoded record
-   * @return 0, ENOSPC or EIO
-   */
-  int JournalAppend(FsLogRec type, const std::string &payload);
-  /** Blocks rebuilt while replaying the directory journal. */
-  using TableBlockState = std::unordered_map<TableBlockKey, InodeTableBlock, TableBlockKeyHash>;
-  /**
-   * Apply one kBlockDeltas record during replay.
-   * @param p payload (EncodeTableDeltas)
-   * @param state blocks replayed so far
-   * @return number of deltas that could not be applied
-   */
-  static size_t ReplayBlockDeltas(const std::string &p, TableBlockState *state);
-  /**
-   * Journal the deletion of block (dir, k) (rmdir) and, in the same step,
-   * forget its replayed image and its sealed slot.
-   * @param dir packed directory id
-   * @param k block index
-   * @return 0, ENOSPC or EIO
-   */
-  int JournalDropBlock(clio::run::u64 dir, clio::run::u32 k);
-  /**
    * At the start of a commit (ns_mu_ held): take what this commit must make
-   * durable. CTE blob: one image when a full image is due (see
-   * blob_image_due_), else the commit's delta batch appended as one frame.
-   * Journal: the whole image for a block with none journaled yet, else the
-   * deltas.
+   * durable in the block's CTE blob: one image when a full image is due
+   * (see blob_image_due_), else the commit's delta batch appended as one
+   * frame.
    * @param slot the block (home)
    * @param deltas the changes this commit pushes
    * @param blob receives the CTE blob write (empty bytes: none)
-   * @param jtype receives the journal record type
-   * @param jrec receives the journal record (empty: none)
    */
   void TakePersistLocked(TableBlockSlot &slot, const std::vector<TableDelta> &deltas,
-                         BlockBlobWrite *blob, FsLogRec *jtype,
-                         std::string *jrec);
+                         BlockBlobWrite *blob);
   /**
    * Choose the CTE blob write for a commit (ns_mu_ held): the delta batch as
    * an append while the log stays within dir_log_compact_bytes_, else one
@@ -1437,74 +1292,27 @@ class Runtime : public clio::run::Container {
                            bool image_due, BlockBlobWrite *blob);
   /**
    * Record the outcome of a commit's writes (ns_mu_ held): a successful blob
-   * write advances the slot's log bookkeeping; a failed one, or a mirror the
-   * store could not take, makes the next commit write a full image.
+   * write advances the slot's log bookkeeping; a failed one makes the next
+   * commit write a full image.
    * @param slot the block (home)
    * @param blob the write the commit planned
-   * @param wrc 0, or the error the commit's writes returned
-   * @param mirror_failed true if the journal's replicated mirror was skipped
+   * @param wrc 0, or the error the commit's write returned
    */
   void SettleBlobWriteLocked(TableBlockSlot &slot, const BlockBlobWrite &blob,
-                             int wrc, bool mirror_failed);
+                             int wrc);
   /**
-   * Perform a commit's durable writes: with no journal, the blob write; with
-   * the journal, the journal record and then the blob mirror (#1263).
+   * Perform a commit's durable write: the block's CTE blob frame or image.
+   * The change is acknowledged once it returns 0.
    * @param dir packed directory id
    * @param k block index
    * @param blob the planned blob write
-   * @param jtype journal record type
-   * @param jrec journal record (empty: none)
    * @param wrc receives 0 or the error (ENOSPC or EIO)
-   * @param mirror_failed receives true when only the mirror hit a full store
-   * @param ev_timed true to record the journal append and the blob write on
-   *        the CLIO_EVLAT channels fs_row_journal / fs_row_blob
-   * @param ram_img multi-node with the journal: this version's block image.
-   *        When non-empty and the failover successor takes it in RAM
-   *        (kTableMirrorRam), the CTE blob is left to kTableBgImage
-   * @param ram_version the version ram_img is
-   * @param deferred out: true when the blob write was left to the sweep
+   * @param ev_timed true to record the blob write on the CLIO_EVLAT
+   *        channel fs_row_blob
    */
   clio::run::TaskResume WriteCommitRecords(clio::run::u64 dir, clio::run::u32 k,
-                                           BlockBlobWrite &blob, FsLogRec jtype,
-                                           const std::string &jrec, int &wrc,
-                                           bool &mirror_failed,
-                                           bool ev_timed = false,
-                                           const std::string &ram_img = {},
-                                           clio::run::u64 ram_version = 0,
-                                           bool *deferred = nullptr);
-  /**
-   * Hand the replayed image of block (dir, k) to its home's first load.
-   * @param dir packed directory id
-   * @param k block index
-   * @param out receives the block
-   * @return 0, ENOENT (no such block) or EIO (undecodable image)
-   */
-  int TakeJournaledBlock(clio::run::u64 dir, clio::run::u32 k, InodeTableBlock *out);
-  /**
-   * fsync the directory journal.
-   * @return 0 or EIO
-   */
-  int SyncDirJournal();
-  /** fsync the directory journal if it has unsynced records and the last
-   *  sync is older than kDirJournalSyncMs (called from the drain tick). */
-  void SyncDirJournalIfDue();
-  /**
-   * Blocks this container is home for according to its journal: replayed
-   * but not loaded, and loaded home slots.
-   * @param out receives the keys
-   */
-  void JournaledHomeKeys(std::vector<TableBlockKey> *out);
-  /** Journal size that triggers a compaction (bytes). */
-  static constexpr clio::run::u64 kDirJournalCompactBytes = 64ull << 20;
-  /**
-   * The journal size that triggers a compaction: kDirJournalCompactBytes,
-   * or CLIO_HASH_FS_JOURNAL_COMPACT_KB (tests use a small value so a
-   * compaction runs while blocks are evicted).
-   * @return bytes
-   */
-  static clio::run::u64 DirJournalCompactBytes();
-  /** Longest a journal record waits for its fsync on the drain tick (ms). */
-  static constexpr clio::run::u64 kDirJournalSyncMs = 1000;
+                                           BlockBlobWrite &blob, int &wrc,
+                                           bool ev_timed = false);
   /**
    * Home side of a fetch: register the caller as a holder and return the
    * block (req.dir_id_, req.block_; req.a_ = the caller's container).
@@ -1674,6 +1482,15 @@ class Runtime : public clio::run::Container {
   void PlanCommitPushLocked(TableBlockSlot &slot, bool resync,
                             const std::vector<TableDelta> &deltas,
                             CommitPush *push);
+  /**
+   * After a resync commit (ns_mu_ held): register every holder that took the
+   * snapshot and did not leave, with the lease the resync assumed.
+   * @param slot the block (home)
+   * @param push the commit's push targets and leases
+   * @param gone holders the push found gone
+   */
+  void RegisterResyncedLocked(TableBlockSlot &slot, const CommitPush &push,
+                              const std::vector<clio::run::u32> &gone);
   /**
    * After a commit's push (ns_mu_ held, holders already deregistered):
    * forget what the push delivered, and what is owed to containers that are
@@ -2831,7 +2648,7 @@ enum FsShardOp : clio::run::u32 {
   kShardInodeDiscard = 24,  ///< undo kShardInodeCreate: close its handle, drop its record
   // 25, 26 are reserved (formerly the shared-memory namespace's drain and
   // id refill, removed with it). Not renumbered.
-  kTableMirrorRam = 27,     ///< keep a home's block image in RAM (its failover successor)
+  // 27 was kTableMirrorRam (the successor RAM mirror, removed): not reused.
   kTableBgImage = 28,       ///< periodic: write deferred block images to the CTE
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
   kShardRenew = 30,         ///< renew a holder's registrations for current copies

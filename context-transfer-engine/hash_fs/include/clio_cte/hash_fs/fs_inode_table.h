@@ -708,7 +708,7 @@ enum class ReplayStep {
 };
 
 /**
- * Replay one delta read back from a log (the directory journal or a block
+ * Replay one delta read back from a block log (a block
  * blob) onto the block it builds on. A delta not newer than the block is one
  * a compaction's image already holds, so it is skipped.
  * @param b the block as replay has it

@@ -417,7 +417,7 @@ void CheckEvictTree(clio::cte::hash_fs::Client *cfs) {
 /**
  * Child: build a tree, let the home cache (budget 0) evict it, then
  * change it so every block and inode is reloaded, let it be evicted
- * again, and force a journal compaction (the last create).
+ * again (the last create).
  */
 void EvictWritePhase(clio::cte::hash_fs::Client *cfs) {
   MkdirTask(cfs, "/ev");
@@ -643,7 +643,6 @@ void RunEvictCycle() {
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
   ctp::SystemInfo::Setenv("CLIO_HASH_FS_CACHE_MB", "0", 1);
-  ctp::SystemInfo::Setenv("CLIO_HASH_FS_JOURNAL_COMPACT_KB", "1", 1);
   ctp::SystemInfo::Setenv("CLIO_TRACE_DIRBLOCK", "1", 1);
   {
     ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
@@ -652,7 +651,7 @@ void RunEvictCycle() {
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
     REQUIRE(RunPhase("evict_write", work) == 0);
-    server.Stop();  // killed: the journal and blobs must hold the tree
+    server.Stop();  // killed: the block and inode blobs must hold the tree
   }
   INFO("runtime log: " << (work / "runtime_first.log").string());
   {
@@ -672,7 +671,6 @@ void RunEvictCycle() {
     REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
     REQUIRE(server.WaitForReady());
     REQUIRE(RunPhase("evict_verify", work) == 0);
-    (void)LogHas(work / "runtime_recovered.log", "directory journal");
     const std::string log = (work / "stop2.log").string();
     (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
                           log, 120);
@@ -680,7 +678,6 @@ void RunEvictCycle() {
     server.Stop();
   }
   for (const char *v : {"CLIO_TEST_SERVER_LOG", "CLIO_HASH_FS_CACHE_MB",
-                        "CLIO_HASH_FS_JOURNAL_COMPACT_KB",
                         "CLIO_TRACE_DIRBLOCK"}) {
     ctp::SystemInfo::Unsetenv(v);
   }

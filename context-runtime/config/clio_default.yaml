@@ -995,14 +995,14 @@ compose:
     # inode -- file, symlink or directory -- has a record of its attributes:
     # one key of its tag's xattr section (in memory, made durable by the CTE
     # WAL), held by the container its id names.
-    # metadata_log_path names this node's on-disk metadata:
-    #   <path>.dirs.<container> -- journal of the table blocks this node
-    #                              is home for (one small record per change,
-    #                              fsync'd by fsync/fsyncdir and every 1 s)
+    # Directory blocks persist in CTE blobs: each block's blob holds an image
+    # plus appended change frames, and a change is acknowledged once its
+    # frame is in the CTE (concurrent changes to a block share one write).
+    # Redundancy comes from the chain below: compose the replication chimod
+    # for a copy on another node; without it, a dead node's directories are
+    # unavailable until it returns. hash_fs keeps no standby copy of its own.
+    # metadata_log_path names where the stream log lives:
     #   <path>.stream           -- the stream log (file sizes, appends)
-    # The journal is node-local: a node that never returns takes its
-    # directories with it (issue #1263). Unset, directory blocks are stored
-    # as CTE blobs instead (one blob write per change; slower).
     metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"
     # Rows a table block holds before it splits (default 1024).
     # dir_split_entries: 1024
@@ -1077,8 +1077,6 @@ compose:
   # their CTE blob or record on demand. Runtime environment:
   #   CLIO_HASH_FS_CACHE_MB=256        budget per container (0: evict every
   #                                    clean, idle item)
-  #   CLIO_HASH_FS_JOURNAL_COMPACT_KB  directory-journal size that triggers a
-  #                                    compaction (default 65536; tests only)
   #   CLIO_HASH_FS_LOCAL_INODE_HOME=0  1: a file created and opened on a
   #                                    node is homed on that node's container
   #                                    (its size raises stay local) instead of

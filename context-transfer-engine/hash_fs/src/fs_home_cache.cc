@@ -108,20 +108,16 @@ bool Runtime::EvictableBlockLocked(const TableBlockKey &key,
   if (!s.home_) return w = "copy", false;
   if (sp.use_count() != 1) return w = "referenced", false;
   if (now - s.last_use_ms_ < kEvictIdleMs) return w = "recent", false;
-  // The blob must hold every change: no image owed (deferred to the
-  // background, or after a failed write), nothing unwritten or in flight.
+  // The blob must hold every change: no image owed (after a failed write),
+  // nothing unwritten or in flight.
   if (s.committing_ || s.splitting_ || s.blk_.sealed_) {
     return w = "in flight", false;
   }
   if (s.persist_dirty_) return w = "unwritten", false;
-  if (s.bg_deferred_) return w = "image deferred", false;
   if (!s.unpushed_.empty() || !s.owed_.empty()) return w = "unpushed", false;
-  if (loading_.count(key) != 0 || early_.count(key) != 0 ||
-      bg_due_.count(key) != 0) {
+  if (loading_.count(key) != 0 || early_.count(key) != 0) {
     return w = "loading", false;
   }
-  // With the journal, a blob kept only in RAM is no persistence at all.
-  if (dir_journal_ && inode_volatile_only_) return w = "volatile", false;
   if (!NoLiveLease(s.holders_, s.holder_lease_ms_, now)) {
     return w = "leased", false;
   }
@@ -130,8 +126,8 @@ bool Runtime::EvictableBlockLocked(const TableBlockKey &key,
   for (const auto &kv : s.blk_.rows_) {
     if (kv.second.state_ != kRowLive) return w = "row in flight", false;
   }
-  // Checked last: the sweep asks the background writer for this image
-  // (a block loaded from the journal and only read since owes one).
+  // Checked last: a failed write owes an image, which the block's next
+  // commit writes.
   if (s.blob_image_due_) return w = "image owed", false;
   return true;
 }
@@ -173,7 +169,7 @@ std::unordered_set<clio::run::u64> Runtime::BusyInodeIds() {
 
 clio::run::u64 Runtime::CollectBlockCands(
     clio::run::u64 now, std::vector<EvictCand> *cands,
-    std::map<std::string, size_t> *kept, std::vector<TableBlockKey> *owed) {
+    std::map<std::string, size_t> *kept) {
   clio::run::u64 total = 0;
   std::lock_guard<std::mutex> g(ns_mu_);
   for (const auto &kv : blocks_) {
@@ -183,10 +179,6 @@ clio::run::u64 Runtime::CollectBlockCands(
     const char *why = nullptr;
     if (!EvictableBlockLocked(kv.first, kv.second, now, &why)) {
       if (why != nullptr) ++(*kept)[why];
-      if (owed != nullptr && why != nullptr &&
-          std::string(why) == "image owed") {
-        owed->push_back(kv.first);
-      }
       continue;
     }
     EvictCand c;
@@ -195,8 +187,6 @@ clio::run::u64 Runtime::CollectBlockCands(
     c.key_ = kv.first;
     cands->push_back(c);
   }
-  // Replayed images not loaded yet count too (they are not evictable).
-  for (const auto &kv : journaled_) total += kv.second.size() + 96;
   return total;
 }
 
@@ -236,11 +226,9 @@ size_t Runtime::EvictBlocks(const std::vector<TableBlockKey> &keys,
       continue;  // used or changed since the candidates were collected
     }
     const TableBlockSlot &s = *it->second;
-    // The journal needs every evicted key (its compaction keeps them as
-    // kBlockOnBlob); otherwise a mark only matters for an ordinary reload
-    // on several containers.
+    // A mark only matters for an ordinary reload on several containers.
     const bool ordinary = !s.holders_unknown_;
-    if (dir_journal_ || (multi && ordinary)) {
+    if (multi && ordinary) {
       EvictMark &m = evicted_blocks_[key];
       m.version_ = s.blk_.version_;
       m.epoch_ = epoch;
@@ -297,18 +285,11 @@ void Runtime::EvictHomeItems() {
   const std::unordered_set<clio::run::u64> busy = BusyInodeIds();
   std::vector<EvictCand> cands;
   std::map<std::string, size_t> kept;
-  std::vector<TableBlockKey> owed;
   const clio::run::u64 total =
-      CollectBlockCands(now, &cands, &kept, &owed) +
+      CollectBlockCands(now, &cands, &kept) +
       CollectInodeCands(now, busy, &cands, &kept);
   home_cache_bytes_.store(total, std::memory_order_relaxed);
   if (total <= budget) return;
-  if (!owed.empty()) {
-    // Clean but for a missing CTE image: let the background writer
-    // (kTableBgImage) write it, so the next sweep may evict them.
-    std::lock_guard<std::mutex> g(ns_mu_);
-    bg_due_.insert(owed.begin(), owed.end());
-  }
   std::sort(cands.begin(), cands.end(),
             [](const EvictCand &a, const EvictCand &b) {
               return a.last_use_ms_ < b.last_use_ms_;

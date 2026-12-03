@@ -35,12 +35,18 @@ TESTS = []
 
 
 def test(name, group, min_nodes=1, max_nodes=None, timeout=900,
-         redeploy_after=False):
-  """Register a test function f(ctx)."""
+         redeploy_after=False, needs_replication=False):
+  """Register a test function f(ctx).
+
+  needs_replication: the test expects data or metadata to stay available
+  while its node is down, which only a copy on another node (the
+  replication chimod) gives; under --replication none it is reported UNSUP.
+  """
   def deco(fn):
     TESTS.append({'name': name, 'group': group, 'fn': fn,
                   'min_nodes': min_nodes, 'max_nodes': max_nodes,
                   'timeout': timeout, 'redeploy_after': redeploy_after,
+                  'needs_replication': needs_replication,
                   'doc': (fn.__doc__ or '').strip().split('\n')[0]})
     return fn
   return deco
@@ -277,9 +283,15 @@ def run_one(cl, t, hosts, log):
   rec = {'name': t['name'], 'group': t['group'], 'nodes': len(hosts),
          'doc': t['doc']}
   t0 = time.time()
+  unsup = None
   if cl.fs_backend == 'single_fs' and t['name'] in SINGLE_FS_UNSUP:
+    unsup = SINGLE_FS_UNSUP[t['name']]
+  elif t.get('needs_replication') and cl.replication == 'none':
+    unsup = ('needs a copy on another node; --replication none keeps one '
+             'copy, so a down node\'s data and metadata are unavailable')
+  if unsup is not None:
     rec['status'] = 'UNSUP'
-    rec['error'] = SINGLE_FS_UNSUP[t['name']]
+    rec['error'] = unsup
     rec['secs'] = 0.0
     rec['notes'] = []
     rec['metrics'] = {}

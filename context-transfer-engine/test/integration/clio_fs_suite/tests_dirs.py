@@ -17,6 +17,7 @@ These tests hammer exactly that:
 """
 
 import random
+import json
 import time
 
 from suite import test
@@ -221,6 +222,75 @@ def t_dirs_crash_restart(ctx):
   ctx.check(c == want, f'big directory lists {c} of {want} after restart')
 
 
+_LEDGER_STORM = r"""
+import os, sys
+d, prefix, ledger, procs = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+def run(k):
+  with open(f'{ledger}.{k}', 'a', buffering=1) as led:
+    j = 0
+    while True:
+      name = f'{prefix}{k}_{j}'
+      try:
+        os.close(os.open(os.path.join(d, name), os.O_CREAT | os.O_EXCL |
+                         os.O_WRONLY, 0o644))
+      except OSError:
+        return  # the runtime went away under us
+      led.write(name + '\n')  # acked: the create returned
+      j += 1
+for k in range(procs):
+  if os.fork() == 0:
+    run(k)
+    os._exit(0)
+"""
+
+
+@test('dirs_crash_mid_create_storm', 'dirs', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_dirs_crash_mid_storm(ctx):
+  """Every node creates into one shared directory, 8 processes each, and
+  logs each create once it returns; every runtime and FUSE daemon is
+  SIGKILLed mid-storm, then restarted: every acknowledged create is listed
+  on every node (no fsync: a create is durable once acknowledged)."""
+  from tests_fault import restart_cluster
+  n = len(ctx.hosts)
+  d = ctx.p('midstorm')
+  ctx.ok(0, 'mkdir', path=d)
+  led = f'{ctx.cl.local_root}/midstorm_ledger'
+  script = f'{ctx.cl.local_root}/midstorm.py'
+  for i in range(n):
+    ctx.ok(i, 'sh', cmd=f'rm -f {led}.*; cat > {script} <<\'PYEOF\'\n'
+                        f'{_LEDGER_STORM}\nPYEOF', timeout=60)
+  for i in range(n):
+    r = ctx.ok(i, 'sh', cmd=f'nohup python3 {script} {d} n{i}p {led} '
+                            f'{STORM_PROCS} >/dev/null 2>&1 &', timeout=60)
+    ctx.check(r['rc'] == 0, f'node{i}: storm did not start: {r}')
+  time.sleep(20)
+  restart_cluster(ctx, crash=True)
+  # Each node checks its own ledger (node-local) against its listing; the
+  # agent's sh returns only a tail of stdout, so the names stay on the node.
+  check = (f'python3 -c "import glob, json, os; '
+           f'names = set(os.listdir({d!r})); '
+           f'acked = [l for f in glob.glob({led!r} + \'.*\') '
+           f'for l in open(f).read().split()]; '
+           f'miss = [a for a in acked if a not in names]; '
+           f'print(json.dumps(dict(acked=len(acked), missing=len(miss), '
+           f'eg=miss[:6], listed=len(names))))"')
+  total = 0
+  listed = set()
+  for i in range(n):
+    r = ctx.ok(i, 'sh', cmd=check, timeout=600)
+    ctx.check(r['rc'] == 0, f'node{i}: ledger check failed: {r["err"][-500:]}')
+    v = json.loads(r['out'].strip().splitlines()[-1])
+    total += v['acked']
+    listed.add(v['listed'])
+    ctx.check(v['missing'] == 0,
+              f'node{i}: {v["missing"]} of {v["acked"]} acknowledged creates '
+              f'missing after the crash, e.g. {v["eg"]}')
+  ctx.check(total > 0, 'no create was acknowledged before the crash')
+  ctx.check(len(listed) == 1, f'nodes list different counts: {sorted(listed)}')
+  ctx.metrics['acked'] = total
+
+
 @test('dirs_cache_after_home_restart', 'dirs', min_nodes=2,
       redeploy_after=True, timeout=1800)
 def t_cache_after_home_restart(ctx):
@@ -272,7 +342,8 @@ def t_cache_after_home_restart(ctx):
 
 
 @test('dirs_cache_after_home_failover_restart', 'dirs', min_nodes=2,
-      redeploy_after=True, timeout=1800)
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
 def t_cache_after_home_failover_restart(ctx):
   """As dirs_cache_after_home_restart, but the killed home stays down long
   enough to be declared dead and failed over before it restarts, so its
@@ -325,7 +396,8 @@ def t_cache_after_home_failover_restart(ctx):
 
 
 @test('failover_reload_keeps_entries', 'dirs', min_nodes=4,
-      redeploy_after=True, timeout=2400)
+      redeploy_after=True, timeout=2400,
+      needs_replication=True)
 def t_failover_reload_keeps_entries(ctx):
   """The home of a directory is cut off one way (nobody can send to it)
   long enough to be failed over, while every other node keeps creating
@@ -396,7 +468,8 @@ def t_failover_reload_keeps_entries(ctx):
 
 
 @test('partitioned_cache_not_stale', 'dirs', min_nodes=3, redeploy_after=True,
-      timeout=1800)
+      timeout=1800,
+      needs_replication=True)
 def t_partitioned_cache(ctx):
   """Every node caches a directory; then the last node is cut off (nobody
   can send to it) while it stays alive to everyone. Changes made

@@ -185,7 +185,7 @@ size_t ForEachBlockFrame(
  * replay ends at the first frame that is invalid or does not follow the block,
  * which is logged. A bare image is decoded as before. Replayed state is
  * normalized to the durable form (pending rows dropped, leaving rows live,
- * unsealed), as the directory journal's replay does.
+ * unsealed), as a crash aborts the operations that set them.
  * @param data blob bytes (trailing bytes are ignored)
  * @param len blob length
  * @param out receives the block

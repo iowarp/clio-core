@@ -170,16 +170,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Caches granted by an earlier incarnation of this container run out by
   // started_ms_ + lease; resync pushes wait at most that long for them.
   started_ms_ = SteadyMs();
-  // Directory blocks this container is home for: in memory, persisted in a
-  // node-local journal next to the stream log when metadata_log_path is set
-  // (else in CTE blobs). Replayed first, before any await: the container is
-  // registered before Create runs, so peers' lookups arrive while it awaits
-  // below, and a home block loaded before the replay came back empty -- for
-  // "/" a fresh empty root that then replaced the journaled one.
-  OpenDirJournal(cfg.metadata_log_path_.empty()
-                     ? std::string()
-                     : ctp::ConfigParse::ExpandPath(cfg.metadata_log_path_) +
-                           ".dirs." + std::to_string(container_id_));
+  // Directory blocks this container is home for live in memory, each
+  // persisted as an image plus appended delta frames in its own CTE blob.
+  dir_ready_.store(true, std::memory_order_release);
   next_pool_id_ = cfg.next_pool_id_;
   page_score_ = cfg.PageScore();
   if (page_score_.Enabled()) {
@@ -370,10 +363,9 @@ void Runtime::EnsurePurgeDrain() {
   // path. A periodic task never completes, so the future is dropped.
   self_.AsyncShardOp(kShardPurgeDrain, std::string(),
                      clio::run::PoolQuery::Local(), 20000.0);
-  // Periodic (1 ms): CTE images of blocks committed replicated-in-RAM (see
-  // WriteCommitRecords); idle when nothing is due.
+  // Periodic (100 ms): membership watch and the home cache's eviction sweep.
   self_.AsyncShardOp(kTableBgImage, std::string(),
-                     clio::run::PoolQuery::Local(), 1000.0);
+                     clio::run::PoolQuery::Local(), 100000.0);
   // Periodic (2 s): renew cached copies before their leases run out, so a
   // copy that is still current keeps being served without a fetch.
   if (NumContainers() > 1 && RenewEnabled()) {
@@ -881,11 +873,10 @@ clio::run::TaskResume Runtime::FileSizeOp(clio::cte::core::TagId tag,
 clio::run::TaskResume Runtime::SyncMeta(
     clio::run::shared_ptr<SyncMetaTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  // Inode records (and, without a journal, directory blocks) live in CTE
-  // blobs; fsync/fsyncdir make them durable with SyncTag on the tags
-  // involved. This container syncs its directory journal and its own
-  // system records.
-  task->return_code_ = SyncDirJournal() == 0 ? 0 : 5;  // EIO
+  // Inode records and directory blocks live in CTE blobs; fsync/fsyncdir
+  // make them durable with SyncTag on the tags involved. This container
+  // syncs its own system records.
+  task->return_code_ = 0;
   if (!sys_tag_id_.IsNull()) {
     auto st = cte_.AsyncSyncTag(sys_tag_id_, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(st);

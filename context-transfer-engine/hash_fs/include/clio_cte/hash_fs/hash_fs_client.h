@@ -1018,9 +1018,9 @@ class Client : public clio::cte::core::Client {
   int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir);
 
   /**
-   * fsync every filesystem container's directory journal and system
-   * records (SyncMeta, broadcast): the namespace half of fsync/fsyncdir.
-   * A container on a lost node does not fail it (its journal is its own).
+   * fsync every filesystem container's system records (SyncMeta,
+   * broadcast): the namespace half of fsync/fsyncdir. A container on a lost
+   * node does not fail it.
    * @return 0 or -EIO
    */
   int SyncMetaDurable();
