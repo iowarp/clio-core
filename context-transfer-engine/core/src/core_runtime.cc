@@ -146,6 +146,19 @@ constexpr bool CteAllocIsCapacityFailure(clio::run::u32 rc) {
 // placement engine's target choice, which is not exposed here.
 constexpr float kCteEvictAnyTier = 0.0f;
 
+// How long a make-room evict that freed nothing keeps later failed puts from
+// scanning again, absent any new droppable blob: blobs skipped as
+// write-locked by that scan may have become free since.
+constexpr clio::run::u64 kMakeRoomRecheckNs = 5ull * 1000 * 1000 * 1000;
+
+/** @return steady-clock nanoseconds (for intervals, not wall time). */
+clio::run::u64 SteadyNowNs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
 // Resends of a forwarded put whose owner died mid-flight, and the wait
 // between them (us) while the cluster marks the node dead.
 constexpr int kForwardRetries = 10;
@@ -2521,6 +2534,7 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     if ((task->flags_ & kCtePutDroppable) && !blob_found &&
         blob_info_ptr->GetTotalSize() == 0) {
       blob_info_ptr->droppable_ = 1;
+      droppable_gen_.fetch_add(1, std::memory_order_relaxed);
       // Persist it. The create record is written before the token is acquired
       // and cannot carry this, so droppability needs its own record or it is
       // lost on replay. Logged once per blob, at the transition.
@@ -8392,6 +8406,9 @@ void Runtime::RestoreMetadataFromLog() {
       blob_info.compress_preset_ = compress_preset;
       blob_info.trace_key_ = trace_key;
       blob_info.droppable_ = droppable;
+      if (droppable != 0) {
+        droppable_gen_.fetch_add(1, std::memory_order_relaxed);
+      }
       if (has_transform_flags) {
         blob_info.transform_flags_ = transform_flags;
       } else if (compress_lib != 0) {
@@ -9143,6 +9160,9 @@ void Runtime::ApplyWalSetBlobDroppable(const std::vector<char> &payload,
   }
   if (blob_info_ptr) {
     blob_info_ptr->droppable_ = txn.droppable_;
+    if (txn.droppable_ != 0) {
+      droppable_gen_.fetch_add(1, std::memory_order_relaxed);
+    }
     blobs_replayed++;
   }
 }
@@ -9589,6 +9609,28 @@ clio::run::TaskResume Runtime::PlaceBlobBytesOnce(
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::MakeRoomWorthScanning(clio::run::u64 gen) {
+  if (no_droppable_gen_.load(std::memory_order_relaxed) == gen) {
+    const clio::run::u64 since =
+        SteadyNowNs() - no_droppable_ns_.load(std::memory_order_relaxed);
+    if (since < kMakeRoomRecheckNs) {
+      return false;  // nothing new is droppable; the scan would free nothing
+    }
+  }
+  bool idle = false;
+  return make_room_busy_.compare_exchange_strong(idle, true);
+}
+
+void Runtime::NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed) {
+  if (reclaimed == 0) {
+    no_droppable_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+    no_droppable_gen_.store(gen, std::memory_order_relaxed);
+  } else {
+    no_droppable_gen_.store(0, std::memory_order_relaxed);
+  }
+  make_room_busy_.store(false, std::memory_order_release);
+}
+
 clio::run::TaskResume Runtime::PlaceBlobBytes(
     BlobInfo &blob_info, clio::run::u32 put_flags, clio::run::u64 offset,
     clio::run::u64 size, float blob_score, int min_persistence_level,
@@ -9634,11 +9676,19 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   // gated to droppable puts and fired rarely; now that any capacity failure
   // can reach it, a full tier would otherwise turn every subsequent put into
   // an all-to-all.
+  //
+  // GATED (#1459): skip the scan while nothing has become droppable since the
+  // last one freed nothing, and never stack scans -- one runs per container.
+  const clio::run::u64 gen = droppable_gen_.load(std::memory_order_relaxed);
+  if (!MakeRoomWorthScanning(gen)) {
+    CLIO_CO_RETURN;  // keep the original error_code
+  }
   auto evict = client_.AsyncEvict(kCteEvictAnyTier, shortfall,
                                   clio::run::PoolQuery::Local(),
                                   /*droppable_only=*/1);
   CLIO_CO_AWAIT(evict);
   const clio::run::u64 reclaimed = evict->bytes_evicted_;
+  NoteMakeRoomResult(gen, reclaimed);
   if (reclaimed == 0) {
     CLIO_CO_RETURN;  // nothing expendable; keep the original error_code
   }

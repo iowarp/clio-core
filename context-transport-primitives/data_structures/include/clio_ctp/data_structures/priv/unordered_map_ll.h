@@ -49,14 +49,16 @@
 //     concurrently from many threads when EnableLocking is true —
 //     INCLUDING while the table grows. They are safe to interleave with
 //     automatic rehash (growth) at any time.
-//   * Safe growth is provided by a map-wide RwLock (`global_lock_`): every
+//   * Safe growth is provided by a map-wide SharedRwLock (`global_lock_`,
+//     whose readers really run in parallel -- ctp::RwLock's do not): every
 //     single-key op holds it in READ mode (shared) for the duration of its
 //     bucket access, and rehash takes it in WRITE mode (exclusive). The
 //     write lock drains all in-flight ops before reallocating the bucket
 //     and per-bucket-lock arrays, and blocks new ops until growth finishes —
 //     so the old use-after-free (a rehash racing the lock-array realloc) can
 //     no longer happen. Automatic rehash fires inside maybe_rehash() once
-//     size reaches ext_percent_ * bucket_count() after an insert; explicit
+//     size reaches ext_percent_ * bucket_count() after an insert, if readers
+//     drain promptly (otherwise a later insert grows the table); explicit
 //     rehash() / clear() / for_each() also take the write lock.
 //   * Bucket-local concurrency is preserved: while the global lock is held
 //     shared, ops on DIFFERENT buckets still run in parallel via the
@@ -77,6 +79,7 @@
 #include "clio_ctp/types/hash.h"
 #include "clio_ctp/memory/allocator/malloc_allocator.h"
 #include "clio_ctp/thread/lock/rwlock.h"
+#include "clio_ctp/thread/lock/shared_rwlock.h"
 
 namespace ctp::priv {
 
@@ -144,7 +147,10 @@ class unordered_map_ll {
   // bucket access, so the bucket/lock arrays can't be reallocated underneath
   // it; rehash/clear/for_each take it in WRITE mode (exclusive), which drains
   // all in-flight ops first. See the THREAD-SAFETY CONTRACT above.
-  ctp::RwLock global_lock_;
+  // A SharedRwLock, not ctp::RwLock: RwLock's readers are exclusive (#927),
+  // which made every single-key op on the map wait for any in-flight op, and a
+  // shared for_each scan stall the whole map for its duration (#1459).
+  ctp::SharedRwLock global_lock_;
   // Reader/writer starvation note: ctp::RwLock is reader-preferring, so a
   // sustained insert/find stream would keep readers_ > 0 and starve the rehash
   // WriteLock (a Windows/icx livelock/timeout in the growth stress test). Both
@@ -308,12 +314,21 @@ class unordered_map_ll {
    *  lock arrays are reallocated, and blocks new ops until the rehash
    *  completes. The cheap pre-check is racy but harmless — it is re-evaluated
    *  under the exclusive lock. */
+  /** Attempts maybe_rehash makes for the map-wide write lock. */
+  static constexpr ctp::u32 kRehashSpins = 1024;
+
   CTP_INLINE_CROSS_FUN
   void maybe_rehash() {
     size_type cur_size = size_.load();
     size_type cap = buckets_.size();
     if (cur_size < rehash_threshold(cap)) return;
-    global_write_lock();
+    // Opportunistic: growth is only a performance matter, and the caller may
+    // be nested inside this thread's own shared for_each (whose read lock a
+    // blocking write would wait on forever). Give up if readers do not drain
+    // promptly; a later insert grows the table instead.
+    if constexpr (EnableLocking) {
+      if (!global_lock_.TryWriteLock(0, kRehashSpins)) return;
+    }
     cur_size = size_.load();
     cap = buckets_.size();
     if (cur_size >= rehash_threshold(cap)) {

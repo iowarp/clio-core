@@ -428,9 +428,31 @@ class Runtime : public clio::cte::core::CoreInterposer {
                      std::unordered_map<std::string,
                                         std::pair<TagId, std::string>>>
       remirror_;
+  /** Per holder: when its re-copies may next be tried, and the current
+   *  backoff (ms). A holder that copied nothing in a whole pass (e.g. its
+   *  disk tier is full) is retried with exponential backoff instead of every
+   *  sweep: retrying each failed blob every 500 ms re-sent the same MiB
+   *  thousands of times and loaded a full node further (#1459).
+   *  Guarded by remirror_mu_. */
+  std::unordered_map<clio::run::u32,
+                     std::pair<std::chrono::steady_clock::time_point,
+                               clio::run::u64>>
+      remirror_backoff_;
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);
+  /** Take the stale-copy lists of live holders whose backoff has passed.
+   *  @return (holder, blobs) to re-copy now */
+  std::vector<std::pair<clio::run::u32,
+                        std::vector<std::pair<TagId, std::string>>>>
+  TakeDueRemirrors();
+  /** Record a holder's re-copy pass: reset its backoff after any success,
+   *  double it (1 s .. 60 s) after a pass that copied nothing.
+   *  @param holder the container re-copied to
+   *  @param done blobs copied
+   *  @param total blobs tried */
+  void NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
+                        size_t total);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
    *  @param ok true when copied (or the blob is gone) */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,

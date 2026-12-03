@@ -33,11 +33,15 @@
 
 #include "basic_test.h"
 #include "clio_ctp/thread/lock.h"
+#include "clio_ctp/thread/lock/shared_rwlock.h"
+
+#include <atomic>
 #include "omp.h"
 
 using ctp::CvRwLock;
 using ctp::Mutex;
 using ctp::RwLock;
+using ctp::SharedRwLock;
 
 void MutexTest(int nthreads) {
   size_t loop_count = 10000;
@@ -92,6 +96,84 @@ void RwLockTest(int producers, int consumers, size_t loop_count) {
 #pragma omp barrier
     REQUIRE(count == total_size);
   }
+}
+
+/**
+ * SharedRwLock exclusion and parallelism.
+ * Writers bump `count` twice per hold and check it is even on entry, so a
+ * reader admitted alongside a writer would see an odd value. Readers record
+ * the most that were ever inside at once, which must exceed 1: readers of
+ * this lock run in parallel (ctp::RwLock's do not).
+ * @param writers threads taking the write lock
+ * @param readers threads taking the read lock
+ * @param loops acquisitions per thread
+ */
+void SharedRwLockTest(int writers, int readers, size_t loops) {
+  SharedRwLock lock;
+  size_t count = 0;
+  std::atomic<int> inside{0};
+  std::atomic<int> max_inside{0};
+  std::atomic<int> torn{0};
+  omp_set_dynamic(0);
+#pragma omp parallel shared(lock, count, inside, max_inside, torn) \
+    num_threads(writers + readers)
+  {
+    const bool writer = omp_get_thread_num() < writers;
+#pragma omp barrier
+    for (size_t i = 0; i < loops; ++i) {
+      if (writer) {
+        lock.WriteLock(0);
+        if (count % 2 != 0 || inside.load() != 0) torn.fetch_add(1);
+        count += 1;
+        count += 1;
+        lock.WriteUnlock();
+      } else {
+        lock.ReadLock(0, (i % 2) == 0);
+        const int now = inside.fetch_add(1) + 1;
+        int seen = max_inside.load();
+        while (now > seen && !max_inside.compare_exchange_weak(seen, now)) {
+        }
+        if (count % 2 != 0) torn.fetch_add(1);
+        for (volatile int spin = 0; spin < 50; spin = spin + 1) {
+        }
+        inside.fetch_sub(1);
+        lock.ReadUnlock();
+      }
+    }
+#pragma omp barrier
+  }
+  REQUIRE(torn.load() == 0);
+  REQUIRE(count == 2 * loops * static_cast<size_t>(writers));
+  if (readers > 1) REQUIRE(max_inside.load() > 1);
+}
+
+TEST_CASE("SharedRwLock") {
+  SharedRwLockTest(4, 0, 200000);
+  SharedRwLockTest(0, 8, 200000);
+  SharedRwLockTest(2, 6, 200000);
+  SharedRwLockTest(1, 7, 200000);
+}
+
+TEST_CASE("SharedRwLockRecursion") {
+  SharedRwLock lock;
+  // write -> write and write -> read re-enter on the holding thread.
+  lock.WriteLock(0);
+  lock.WriteLock(0);
+  lock.ReadLock(0, true);
+  REQUIRE(lock.IsWriteLocked());
+  lock.ReadUnlock();
+  lock.WriteUnlock();
+  REQUIRE(lock.IsWriteLocked());
+  lock.WriteUnlock();
+  REQUIRE_FALSE(lock.IsWriteLocked());
+  // read -> read nests; a write attempt from inside a read fails, not hangs.
+  lock.ReadLock(0, true);
+  lock.ReadLock(0, true);
+  REQUIRE_FALSE(lock.TryWriteLock(0, 16));
+  lock.ReadUnlock();
+  lock.ReadUnlock();
+  REQUIRE(lock.TryWriteLock(0));
+  lock.WriteUnlock();
 }
 
 TEST_CASE("Mutex") { MutexTest(8); }

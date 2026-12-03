@@ -804,6 +804,21 @@ private:
   ctp::priv::unordered_map_ll<TagId, std::shared_ptr<const std::vector<CowCopyLink>>>
       cow_links_;
   std::atomic<clio::run::u32> cow_link_count_{0};
+
+  // MAKE-ROOM GATE (#1459). A put that cannot be placed asks Evict to free
+  // droppable bytes, and Evict scans every blob in tag_blob_name_to_info_.
+  // When this container holds no droppable blobs that scan frees nothing,
+  // and a full tier then paid it on EVERY failed put -- several at once --
+  // holding the map lock across the scan. These let a failed put skip the
+  // scan while nothing has become droppable since the last empty one.
+  /** Bumped whenever a blob becomes droppable (put flag, restore, replay). */
+  std::atomic<clio::run::u64> droppable_gen_{1};
+  /** droppable_gen_ when a make-room evict last freed nothing (0: never). */
+  std::atomic<clio::run::u64> no_droppable_gen_{0};
+  /** Steady-clock ns of that empty evict, to re-check now and then. */
+  std::atomic<clio::run::u64> no_droppable_ns_{0};
+  /** One make-room evict per container at a time; others skip theirs. */
+  std::atomic<bool> make_room_busy_{false};
   ctp::priv::unordered_map_ll<std::string, std::shared_ptr<BlobInfo>>
       tag_blob_name_to_info_; // "tag_id.blob_name" -> BlobInfo
 
@@ -1366,6 +1381,18 @@ private:
    * failure is returned as-is.
    * @param error_code Output: 0 on success, allocator code otherwise
    */
+  /** Make-room gate for a failed put (#1459): whether a droppable-only
+   *  evict could free anything, and if so claim the container's one scan.
+   *  @param gen droppable_gen_ read before the decision
+   *  @return true if the caller should run the evict (and must then call
+   *          NoteMakeRoomResult) */
+  bool MakeRoomWorthScanning(clio::run::u64 gen);
+
+  /** Record a make-room evict's result and release the scan claim.
+   *  @param gen droppable_gen_ read before the evict
+   *  @param reclaimed bytes it freed */
+  void NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed);
+
   clio::run::TaskResume PlaceBlobBytes(BlobInfo &blob_info,
                                  clio::run::u32 put_flags,
                                  clio::run::u64 offset, clio::run::u64 size,

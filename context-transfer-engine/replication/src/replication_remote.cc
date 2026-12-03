@@ -193,6 +193,45 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
   CLIO_TASK_BODY_END
 }
 
+std::vector<std::pair<clio::run::u32,
+                      std::vector<std::pair<TagId, std::string>>>>
+Runtime::TakeDueRemirrors() {
+  std::vector<std::pair<clio::run::u32,
+                        std::vector<std::pair<TagId, std::string>>>>
+      todo;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (auto it = remirror_.begin(); it != remirror_.end();) {
+    auto bo = remirror_backoff_.find(it->first);
+    if (!ContainerAlive(it->first) ||
+        (bo != remirror_backoff_.end() && now < bo->second.first)) {
+      ++it;
+      continue;
+    }
+    std::vector<std::pair<TagId, std::string>> blobs;
+    for (auto &kv : it->second) blobs.push_back(kv.second);
+    todo.emplace_back(it->first, std::move(blobs));
+    it = remirror_.erase(it);
+  }
+  return todo;
+}
+
+void Runtime::NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
+                               size_t total) {
+  constexpr clio::run::u64 kFirstBackoffMs = 1000;
+  constexpr clio::run::u64 kMaxBackoffMs = 60000;
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  if (done != 0 || total == 0) {
+    remirror_backoff_.erase(holder);
+    return;
+  }
+  auto &bo = remirror_backoff_[holder];
+  bo.second = bo.second == 0 ? kFirstBackoffMs
+                             : std::min(kMaxBackoffMs, bo.second * 2);
+  bo.first = std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(bo.second);
+}
+
 void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
                            const std::string &name) {
   std::lock_guard<std::mutex> g(remirror_mu_);
@@ -771,22 +810,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
     // blobs from this owner's primary.
-    std::vector<std::pair<clio::run::u32, std::vector<std::pair<TagId,
-                                                                std::string>>>>
-        todo;
-    {
-      std::lock_guard<std::mutex> g(remirror_mu_);
-      for (auto it = remirror_.begin(); it != remirror_.end();) {
-        if (!ContainerAlive(it->first)) {
-          ++it;
-          continue;
-        }
-        std::vector<std::pair<TagId, std::string>> blobs;
-        for (auto &kv : it->second) blobs.push_back(kv.second);
-        todo.emplace_back(it->first, std::move(blobs));
-        it = remirror_.erase(it);
-      }
-    }
+    auto todo = TakeDueRemirrors();
     for (auto &hb : todo) {
       clio::run::u32 done = 0;
       for (auto &b : hb.second) {
@@ -798,6 +822,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
           NoteRemirror(hb.first, b.first, b.second);  // next sweep
         }
       }
+      NoteRemirrorPass(hb.first, done, hb.second.size());
       HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "
            "that missed them while down", done, hb.second.size(), hb.first);
     }
