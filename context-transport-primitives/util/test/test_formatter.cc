@@ -106,6 +106,10 @@ TEST_CASE("FormatterWidthAndAlignment") {
   REQUIRE(Formatter::format("[{:6}]", std::string("ab")) == "[ab    ]");
   REQUIRE(Formatter::format("[{:>6}]", "ab") == "[    ab]");
   REQUIRE(Formatter::format("{:.3}", std::string("abcdef")) == "abc");
+  // Character types with a spec render as text, not as numbers.
+  REQUIRE(Formatter::format("[{:3}]", 'x') == "[x  ]");
+  REQUIRE(Formatter::format("[{:>3}]", 'x') == "[  x]");
+  REQUIRE(Formatter::format("{:c}", 'A') == "A");
 }
 
 TEST_CASE("FormatterBraces") {
