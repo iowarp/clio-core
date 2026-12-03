@@ -420,6 +420,87 @@ def t_kill_during_io(ctx):
                       f'after node loss + rejoin, e.g. {lost[:3]}')
 
 
+def _create_storm(ctx, dirs, secs, tag):
+  """Survivor nodes create empty files round-robin over `dirs` for `secs`.
+  Returns ({writer: [path, ...]} of acknowledged creates, [hangs])."""
+  stop_at = time.time() + secs
+  hangs = []
+
+  def writer(i):
+    mine, k = [], 0
+    while time.time() < stop_at:
+      p = ctx.p(dirs[k % len(dirs)], f'{tag}{i}_{k}')
+      r = ctx.a(i).call('write_file', timeout=OP_DEADLINE, path=p, size=0,
+                        seed=0)
+      if r.get('hang') or r.get('agent_dead'):
+        hangs.append((i, p))
+        return mine
+      if r['ok']:
+        mine.append(p)
+      k += 1
+    return mine
+  return writer, hangs
+
+
+def _missing_creates(ctx, reader, dirs, acked):
+  """Acknowledged creates a listing from node `reader` does not show."""
+  have = set()
+  for d in dirs:
+    r = ctx.call(reader, 'listdir', path=ctx.p(d))
+    if r['ok']:
+      have.update(os.path.join(ctx.p(d), x) for x in r['ret'])
+  return [p for ps in acked for p in ps if p not in have]
+
+
+@test('create_storm_home_loss', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3600)
+def t_create_storm_home_loss(ctx):
+  """Directory blocks are mirrored to each home's successor as deltas. A
+  create storm runs while (1) the last node is killed and restarted, so it
+  comes back with no mirror and its homes must resync it with a full image,
+  then (2) the node it is successor of is killed: every acknowledged create
+  must still be listed, by the stand-in during the outage and after the
+  restart."""
+  n = len(ctx.hosts)
+  first, second = n - 1, n - 2  # first is the successor of second
+  dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
+  for d in dirs:
+    ctx.ok(0, 'makedirs', path=ctx.p(d))
+  acked = []
+  for victim, tag in ((first, 'a'), (second, 'b')):
+    vh = ctx.hosts[victim]
+    writers = [i for i in range(n) if i != victim]
+    w, hangs = _create_storm(ctx, dirs, 25, tag)
+
+    def killer(_, vh=vh):
+      time.sleep(8)
+      ctx.cl.kill_fuse(vh)
+      ctx.cl.kill_runtime(vh)
+      return []
+    outs = parallel(lambda f: f[0](f[1]),
+                    [(w, i) for i in writers] + [(killer, 0)])
+    for o in outs[:-1]:
+      if isinstance(o, Exception):
+        raise o
+      acked.append(o)
+    ctx.check(not hangs, f'creates hung after {vh} died: {hangs[:3]}')
+    reader = writers[0]
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    ctx.check(not miss, f'{len(miss)} acknowledged creates missing while '
+                        f'{vh} is down, e.g. {miss[:3]}')
+    ctx.cl.start_runtime(vh)
+    ctx.check(ctx.cl.runtime_up(vh), f'{vh} restart')
+    time.sleep(3)
+    ctx.check(ctx.cl.mount(vh), f'{vh} remount')
+    ctx.cl.agents.pop(vh, None)
+    time.sleep(2)
+  ctx.metrics['acked_creates'] = sum(len(a) for a in acked)
+  for reader in range(n):
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    ctx.check(not miss, f'{len(miss)} acknowledged creates missing on node '
+                        f'{reader} after both restarts, e.g. {miss[:3]}')
+
+
 @test('fuse_client_crash', 'fault', min_nodes=1, redeploy_after=True,
       timeout=1800)
 def t_fuse_crash(ctx):
