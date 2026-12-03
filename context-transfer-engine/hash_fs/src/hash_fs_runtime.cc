@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <clio_ctp/util/config_parse.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
 #include <clio_runtime/evlat.h>
 
@@ -891,6 +892,61 @@ void Runtime::StampSizePush(const AdvanceSizeTask &task, InodeState *fi) {
   }
 }
 
+namespace {
+
+/** Size-advance totals at the home, logged every CLIO_HASH_FS_STATS_S s. */
+struct AdvStats {
+  std::atomic<clio::run::u64> n{0};        ///< size raises handled here
+  std::atomic<clio::run::u64> home_us{0};  ///< their time at the home
+  std::atomic<clio::run::u64> pushes{0};   ///< raises that pushed the size
+  std::atomic<clio::run::u64> push_us{0};  ///< time in those pushes
+  std::atomic<clio::run::u64> last_ms{0};  ///< last log
+};
+AdvStats g_astats;
+
+/** Steady-clock microseconds. */
+clio::run::u64 AdvNowUs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+/**
+ * Record one size raise at the home and log the totals when due.
+ * @param container this container's id
+ * @param home_us the raise's time at the home
+ * @param push_us time spent pushing (0: no push)
+ * @param pushed whether it pushed
+ */
+void NoteAdvance(clio::run::u32 container, clio::run::u64 home_us,
+                 clio::run::u64 push_us, bool pushed) {
+  static const clio::run::u64 period_ms = [] {
+    const char *e = std::getenv("CLIO_HASH_FS_STATS_S");
+    return e != nullptr ? std::strtoull(e, nullptr, 10) * 1000ULL : 0ULL;
+  }();
+  if (period_ms == 0) return;
+  g_astats.n.fetch_add(1);
+  g_astats.home_us.fetch_add(home_us);
+  if (pushed) {
+    g_astats.pushes.fetch_add(1);
+    g_astats.push_us.fetch_add(push_us);
+  }
+  const clio::run::u64 now = AdvNowUs() / 1000;
+  clio::run::u64 last = g_astats.last_ms.load();
+  if (now - last < period_ms ||
+      !g_astats.last_ms.compare_exchange_strong(last, now)) {
+    return;
+  }
+  const clio::run::u64 n = g_astats.n.exchange(0);
+  const clio::run::u64 p = g_astats.pushes.exchange(0);
+  HLOG(kWarning, "hash_fs size stats c{}: raises={} avg_home_us={} pushes={} "
+       "avg_push_us={}", container, n, n ? g_astats.home_us.exchange(0) / n : 0,
+       p, p ? g_astats.push_us.exchange(0) / p : 0);
+}
+
+}  // namespace
+
 clio::run::TaskResume Runtime::AdvanceSize(
     clio::run::shared_ptr<AdvanceSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -923,6 +979,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
   }
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
+  const clio::run::u64 adv_t0 = AdvNowUs();
   CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
   // Only a record this update dirties can fail it (see FlushInodes).
   const clio::run::u64 since = DirtySeq();
@@ -948,16 +1005,37 @@ clio::run::TaskResume Runtime::AdvanceSize(
       CLIO_CO_RETURN;
     }
   }
+  bool push = true;       // store the record and push it
+  bool push_only = false; // push the attributes, store the record later
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
-    LogInode(*fi);
+    if (task->reserve_ == 0 && !fi->holders_unknown_) {
+      // A size raise: durable in the stream already, so the record (mtime)
+      // is stored at close or by the next flush. The copies only need the
+      // new size before the ack, and only if one may report less (#1452).
+      fi->dirty_ = true;
+      push = false;
+      push_only = NeedSizePushLocked(*fi, task->size_);
+    } else {
+      LogInode(*fi);
+    }
   }
   int ferr = 0;
-  // The record carries the new size/mtime.
-  const unsigned long long ev_f0 = ev::Now();
-  CLIO_CO_AWAIT(FlushInodes(&ferr, since));
-  ev::Span(ev::kFsSzFlush, ev_f0, ev::Now());
+  const clio::run::u64 adv_t1 = AdvNowUs();
+  if (push_only) {
+    CLIO_CO_AWAIT(PushInodeAttrs(task->tag_packed_));
+  }
+  if (task->reserve_ == 0) {
+    const clio::run::u64 adv_t2 = AdvNowUs();
+    NoteAdvance(container_id_, adv_t2 - adv_t0, adv_t2 - adv_t1, push_only);
+  }
+  if (push) {
+    // The record carries the new size/mtime.
+    const unsigned long long ev_f0 = ev::Now();
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    ev::Span(ev::kFsSzFlush, ev_f0, ev::Now());
+  }
   task->return_code_ = static_cast<clio::run::u32>(ferr);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1085,48 +1163,38 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
     if (it != handles_.end()) fi = it->second;           \
   } while (0)
 
-clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
+clio::run::PoolQuery Runtime::PageQuery(const clio::cte::core::TagId &tag,
+                                        const std::string &page) {
+  const clio::run::u32 n =
+      clio::cte::core::PoolContainers(clio::cte::core::kCtePoolId);
+  if (n <= 1) return clio::run::PoolQuery::Local();
+  const clio::run::u32 owner = clio::cte::core::BlobHash(tag, page) % n;
+  return clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(
+      clio::cte::core::FailoverContainer(clio::cte::core::kCtePoolId, owner)));
+}
+
+clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
+                                         clio::run::u64 offset,
+                                         clio::run::u64 want, char *dst,
+                                         clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
-  CLIO_FS_LOOKUP(fi, task->handle_);
-  if (!fi) {
-    task->return_code_ = EBADF;
-    CLIO_CO_RETURN;
-  }
-  clio::cte::core::TagId tag_id = fi->tag_id_;
-  clio::run::u64 file_size = FileSize(*fi);
-
-  auto *ipc = CLIO_IPC;
-  // Read directly into the task's payload via the PRIVATE-memory GetBlob path
-  // (issue #823): no staging buffer, no copy.
-  ctp::ipc::ShmPtr<char> data_base = task->data_.template Cast<char>();
-  char *dst = ipc->ToFullPtr<char>(data_base).ptr_;
-
-  clio::run::u64 offset = task->offset_;
-  clio::run::u64 want = task->size_;
-  if (offset >= file_size) {
-    task->bytes_read_ = 0;
-    task->return_code_ = 0;
-    CLIO_CO_RETURN;
-  }
-  if (offset + want > file_size) want = file_size - offset;  // logical EOF
+  *rc = 0;
   // Holes (never-written bytes within the logical size) read as zeros.
   std::memset(dst, 0, want);
-
   clio::run::u64 done = 0;
   clio::run::u64 cur = offset;
   while (done < want) {
-    clio::run::u64 page_off = cur % kFsPageSize;
-    clio::run::u64 to_read = std::min(kFsPageSize - page_off, want - done);
-    auto g = cte_.AsyncGetBlob(tag_id, PageName(cur), page_off, to_read,
-                               /*flags*/ 0u, dst + done,
-                               clio::run::PoolQuery::Dynamic());
+    const clio::run::u64 page_off = cur % kFsPageSize;
+    const clio::run::u64 to_read = std::min(kFsPageSize - page_off, want - done);
+    const std::string name = PageName(cur);
+    auto g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
+                               dst + done, PageQuery(tag, name));
     CLIO_CO_AWAIT(g);
     // A miss (rc 1) is a hole; any other code (a page on an unreachable node)
     // must fail the read, not read as zeros.
     const int grc = static_cast<int>(g->GetReturnCode());
     if (grc != 0 && grc != 1) {
-      task->bytes_read_ = 0;
-      task->return_code_ = EIO;
+      *rc = EIO;
       CLIO_CO_RETURN;
     }
     // A miss answered by a remote page owner still copies its (unfilled)
@@ -1136,32 +1204,23 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
     done += to_read;
     cur += to_read;
   }
-  task->bytes_read_ = done;
-  task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
+clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
+                                          clio::run::u64 offset,
+                                          clio::run::u64 want, const char *src,
+                                          clio::run::u64 *done,
+                                          clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
-  CLIO_FS_LOOKUP(fi, task->handle_);
-  if (!fi) {
-    task->return_code_ = EBADF;
-    CLIO_CO_RETURN;
-  }
-  clio::cte::core::TagId tag_id = fi->tag_id_;
-  auto *ipc = CLIO_IPC;
-  ctp::ipc::ShmPtr<char> data_base = task->data_.template Cast<char>();
-  const char *src = ipc->ToFullPtr<char>(data_base).ptr_;
-
-  clio::run::u64 want = task->size_;
-  clio::run::u64 done = 0;
-  clio::run::u64 cur = task->offset_;
-  bool ok = true;
-  bool no_space = false;  // the store is full: ENOSPC, not EIO
-  while (done < want) {
-    clio::run::u64 page_off = cur % kFsPageSize;
-    clio::run::u64 to_write = std::min(kFsPageSize - page_off, want - done);
+  *done = 0;
+  *rc = 0;
+  clio::run::u64 cur = offset;
+  while (*done < want) {
+    const clio::run::u64 page_off = cur % kFsPageSize;
+    const clio::run::u64 to_write =
+        std::min(kFsPageSize - page_off, want - *done);
     // DOUBLING preallocation (2x the written extent, floor 8 KiB, cap 64 KiB)
     // keeps runs of small appends in place without reserving a flat 64 KiB
     // per page (which made a checkout's RAM tier ~3x its data).
@@ -1176,54 +1235,232 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
             : std::min<clio::run::u64>(
                   kFsPreallocCap,
                   std::max<clio::run::u64>(2 * (page_off + to_write), 8192));
-    auto p = cte_.AsyncPutBlob(tag_id, PageName(cur), page_off, to_write,
-                               src + done,
+    const std::string name = PageName(cur);
+    auto p = cte_.AsyncPutBlob(tag, name, page_off, to_write, src + *done,
                                page_score_.ScoreOf(cur / kFsPageSize),
                                clio::cte::core::Context::Preallocate(prealloc),
-                               /*flags*/ 0u, clio::run::PoolQuery::Dynamic());
+                               /*flags*/ 0u, PageQuery(tag, name));
     CLIO_CO_AWAIT(p);
     if (p->GetReturnCode() != 0) {
-      ok = false;
-      no_space = clio::cte::core::PutRcIsNoSpace(p->GetReturnCode());
+      *rc = clio::cte::core::PutRcIsNoSpace(p->GetReturnCode()) ? ENOSPC : EIO;
       break;
     }
-    done += to_write;
+    *done += to_write;
     cur += to_write;
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  clio::cte::core::TagId tag_id;
+  clio::run::u64 file_size = 0;
+  if (task->tag_ != 0) {
+    // This node's container: the size from its copy of the inode (kept
+    // current by the pushes every growing write waits for), the pages from
+    // their owners.
+    FsResp sr;
+    CLIO_CO_AWAIT(StatInode(task->tag_, sr));
+    if (sr.rc_ != 0) {
+      task->return_code_ = sr.rc_ == ENOENT ? EBADF : EIO;
+      CLIO_CO_RETURN;
+    }
+    tag_id = FsUnpack(task->tag_);
+    file_size = sr.attr_.size_;
+  } else {
+    CLIO_FS_LOOKUP(fi, task->handle_);
+    if (!fi) {
+      task->return_code_ = EBADF;
+      CLIO_CO_RETURN;
+    }
+    tag_id = fi->tag_id_;
+    file_size = FileSize(*fi);
+  }
+  // Read directly into the task's payload via the PRIVATE-memory GetBlob path
+  // (issue #823): no staging buffer, no copy.
+  auto *ipc = CLIO_IPC;
+  char *dst = ipc->ToFullPtr<char>(task->data_.template Cast<char>()).ptr_;
+  const clio::run::u64 offset = task->offset_;
+  clio::run::u64 want = task->size_;
+  task->bytes_read_ = 0;
+  task->return_code_ = 0;
+  if (offset >= file_size) CLIO_CO_RETURN;
+  if (offset + want > file_size) want = file_size - offset;  // logical EOF
+  clio::run::u32 rc = 0;
+  CLIO_CO_AWAIT(ReadPages(tag_id, offset, want, dst, &rc));
+  task->bytes_read_ = rc == 0 ? want : 0;
+  task->return_code_ = rc;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::NeedSizePushLocked(const InodeState &fi, clio::run::u64 end) {
+  if (fi.holders_.empty() && !fi.holders_unknown_) return false;  // no copies
+  if (end > fi.pushed_size_) return true;  // a copy may report less
+  // A store of this record under way (a truncate's, say) may deliver a
+  // smaller size after this write is acked: push again behind it.
+  const clio::run::u64 packed = FsPack(fi.tag_id_);
+  return inode_dirty_.count(packed) != 0 || inode_storing_.count(packed) != 0;
+}
+
+namespace {
+
+/** Write-path phase totals, logged every CLIO_HASH_FS_STATS_S seconds. */
+struct WriteStats {
+  std::atomic<clio::run::u64> n{0};       ///< Write tasks
+  std::atomic<clio::run::u64> bytes{0};   ///< bytes written
+  std::atomic<clio::run::u64> put_us{0};  ///< page PutBlobs
+  std::atomic<clio::run::u64> size_us{0}; ///< FileSizeOp
+  std::atomic<clio::run::u64> flush_us{0};///< FlushInodes before the ack
+  std::atomic<clio::run::u64> pushed{0};  ///< writes that logged the record
+  std::atomic<clio::run::u64> last_ms{0}; ///< last log
+};
+
+WriteStats g_wstats;
+
+/** Microseconds on the steady clock. */
+clio::run::u64 SteadyUs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+/**
+ * Log the write-path totals (and reset them) when the stats period passed.
+ * @param container this container's id, for the log line
+ */
+void MaybeLogWriteStats(clio::run::u32 container) {
+  static const clio::run::u64 period_ms = [] {
+    const char *e = std::getenv("CLIO_HASH_FS_STATS_S");
+    return e != nullptr ? std::strtoull(e, nullptr, 10) * 1000ULL : 0ULL;
+  }();
+  if (period_ms == 0) return;
+  const clio::run::u64 now = static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  clio::run::u64 last = g_wstats.last_ms.load();
+  if (now - last < period_ms ||
+      !g_wstats.last_ms.compare_exchange_strong(last, now)) {
+    return;
+  }
+  const clio::run::u64 n = g_wstats.n.exchange(0);
+  if (n == 0) return;
+  HLOG(kWarning, "hash_fs write stats c{}: n={} MiB={} avg_us put={} size={} "
+       "flush={} pushed={}", container, n, g_wstats.bytes.exchange(0) >> 20,
+       g_wstats.put_us.exchange(0) / n, g_wstats.size_us.exchange(0) / n,
+       g_wstats.flush_us.exchange(0) / n, g_wstats.pushed.exchange(0));
+}
+
+}  // namespace
+
+clio::run::TaskResume Runtime::WriteLocal(
+    clio::run::shared_ptr<WriteTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 ws_t0 = SteadyUs();
+  auto *ipc = CLIO_IPC;
+  const char *src =
+      ipc->ToFullPtr<char>(task->data_.template Cast<char>()).ptr_;
+  clio::run::u64 done = 0;
+  clio::run::u32 rc = 0;
+  CLIO_CO_AWAIT(WritePages(FsUnpack(task->tag_), task->offset_, task->size_,
+                           src, &done, &rc));
+  const clio::run::u64 ws_t1 = SteadyUs();
+  const clio::run::u64 end = task->offset_ + done;
+  task->new_size_ = end;
+  if (done != 0) {
+    // The size (and mtime) at the inode's home, after every page landed: the
+    // home pushes it to the containers caching the inode before replying,
+    // when one of them may report less (#1452).
+    auto a = self_.AsyncAdvanceSize(task->tag_, end,
+                                    clio::cte::core::GetWallTimeNs());
+    CLIO_CO_AWAIT(a);
+    if (a->GetReturnCode() != 0 && rc == 0) {
+      rc = a->GetReturnCode() == ENOENT ? EBADF : EIO;
+    }
+    task->new_size_ = std::max(a->old_size_, end);
+  }
+  task->bytes_written_ = done;
+  task->return_code_ = rc;
+  g_wstats.n.fetch_add(1);
+  g_wstats.bytes.fetch_add(done);
+  g_wstats.put_us.fetch_add(ws_t1 - ws_t0);
+  g_wstats.size_us.fetch_add(SteadyUs() - ws_t1);
+  MaybeLogWriteStats(container_id_);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  if (task->tag_ != 0) {
+    CLIO_CO_AWAIT(WriteLocal(task));
+    CLIO_CO_RETURN;
+  }
+  const clio::run::u64 ws_t0 = SteadyUs();
+  CLIO_FS_LOOKUP(fi, task->handle_);
+  if (!fi) {
+    task->return_code_ = EBADF;
+    CLIO_CO_RETURN;
+  }
+  clio::cte::core::TagId tag_id = fi->tag_id_;
+  auto *ipc = CLIO_IPC;
+  const char *src =
+      ipc->ToFullPtr<char>(task->data_.template Cast<char>()).ptr_;
+  clio::run::u64 done = 0;
+  clio::run::u32 wrc = 0;
+  CLIO_CO_AWAIT(WritePages(tag_id, task->offset_, task->size_, src, &done,
+                           &wrc));
+  bool ok = wrc == 0;
+  const bool no_space = wrc == ENOSPC;  // the store is full: ENOSPC, not EIO
   clio::run::u64 end = task->offset_ + done;
   clio::run::u64 new_size = 0;
   clio::run::u64 old_size = 0;
+  const clio::run::u64 ws_t1 = SteadyUs();
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag_id, clio::cte::stream::StreamSizeOp::kMax,
                              end, &old_size, &new_size, &rc));
     if (rc != 0) ok = false;
   }
+  const clio::run::u64 ws_t2 = SteadyUs();
+  // Before this write marks the record: FlushInodes then stores and pushes
+  // only this inode's record (and waits for a store of it already under
+  // way), not every record this container has dirty.
+  const clio::run::u64 since = DirtySeq();
+  bool push = false;
   {
     // Published AFTER every PutBlob completed, so the mirror can lag the
-    // file but never lead it. The record is logged at close -- except for
-    // a write that grew a file other containers cache: their copies (which
-    // answer their daemons' stats, e.g. lseek SEEK_END after a revoke)
-    // take the new size by the push below, before the write is acked.
+    // file but never lead it. The record is logged at close -- except when
+    // other containers cache the file and their copies may report less than
+    // this write's end: they take the new size by the push below, before
+    // the write is acked (#1452).
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
-    if (new_size > old_size &&
-        (!fi->holders_.empty() || fi->holders_unknown_)) {
+    if (done != 0 && NeedSizePushLocked(*fi, end)) {
       LogInode(*fi);
+      push = true;
+      g_wstats.pushed.fetch_add(1);
     }
   }
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);
-  {
-    // The new size reaches the nodes caching this inode before the write is
-    // acknowledged (their stats reuse the pushed size).
+  if (push) {
     int ferr = 0;
-    CLIO_CO_AWAIT(FlushInodes(&ferr));
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
   }
+  g_wstats.n.fetch_add(1);
+  g_wstats.bytes.fetch_add(done);
+  g_wstats.put_us.fetch_add(ws_t1 - ws_t0);
+  g_wstats.size_us.fetch_add(ws_t2 - ws_t1);
+  g_wstats.flush_us.fetch_add(SteadyUs() - ws_t2);
+  MaybeLogWriteStats(container_id_);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

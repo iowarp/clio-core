@@ -89,6 +89,8 @@ struct FsInodeWork {
   std::map<clio::run::u32, clio::run::u64> leases;   ///< their lease ends
   bool resync = false;  ///< holders unknown: pushed to every container
   clio::run::u64 seq = 0;  ///< dirty sequence number of the stored change
+  clio::run::u64 size = 0;  ///< the file size the record and push carry
+  clio::run::u64 push_seq = 0;  ///< the push's sequence number
 };
 
 class Runtime : public clio::run::Container {
@@ -2190,6 +2192,52 @@ class Runtime : public clio::run::Container {
    */
   clio::run::u64 FileSize(const InodeState &fi);
   /**
+   * Where a file page's blob operations go: the container of the core
+   * owner of that page (its live stand-in while the owner's node is down),
+   * on the chain this module composes over. Every node reaches a page
+   * through that one container, so the node caches in the chain never hold
+   * two copies of it, and pages spread over the nodes instead of over the
+   * inode's home alone.
+   * @param tag the file's tag
+   * @param page the page's blob name (PageName)
+   * @return the pool query for the page
+   */
+  clio::run::PoolQuery PageQuery(const clio::cte::core::TagId &tag,
+                                 const std::string &page);
+  /**
+   * Read [offset, offset+want) of a file's pages into dst (holes read as
+   * zeros). The caller has clamped the range to the file size.
+   * @param tag the file's tag
+   * @param offset file offset
+   * @param want bytes
+   * @param dst destination buffer
+   * @param rc receives 0 or EIO (a page whose owner cannot answer)
+   */
+  clio::run::TaskResume ReadPages(clio::cte::core::TagId tag,
+                                  clio::run::u64 offset, clio::run::u64 want,
+                                  char *dst, clio::run::u32 *rc);
+  /**
+   * Write [offset, offset+want) of a file's pages from src, page by page in
+   * order, stopping at the first failed page. The size is not touched.
+   * @param tag the file's tag
+   * @param offset file offset
+   * @param want bytes
+   * @param src source bytes
+   * @param done receives the bytes written
+   * @param rc receives 0, ENOSPC (store full) or EIO
+   */
+  clio::run::TaskResume WritePages(clio::cte::core::TagId tag,
+                                   clio::run::u64 offset, clio::run::u64 want,
+                                   const char *src, clio::run::u64 *done,
+                                   clio::run::u32 *rc);
+  /**
+   * A write run on the writer's own container (WriteTask::tag_ set): pages
+   * to their owners, then the size and mtime to the inode's home
+   * (AdvanceSize), which pushes them to the inode's copies when needed.
+   * @param task the write
+   */
+  clio::run::TaskResume WriteLocal(clio::run::shared_ptr<WriteTask> &task);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
@@ -2355,6 +2403,36 @@ class Runtime : public clio::run::Container {
                              const std::vector<clio::run::u32> &gone,
                              clio::run::u64 since, int *err,
                              std::unordered_set<clio::run::u64> *failed);
+  /**
+   * Whether a write ending at `end` must push the inode's size to the
+   * containers caching it before it is acked (#1452): some copy may report
+   * less than `end`, or a store of the record is under way that could. A
+   * file nobody else caches, or a write inside the size every copy already
+   * holds, needs none. meta_mu_ held.
+   * @param fi the inode (this container is its home)
+   * @param end the write's end offset
+   * @return true when the write must log the record and flush it
+   */
+  bool NeedSizePushLocked(const InodeState &fi, clio::run::u64 end);
+  /**
+   * Note a completed push of `size` with sequence `seq` to every holder
+   * left: the size the copies now report, unless a later push already
+   * completed. meta_mu_ held.
+   * @param fi the inode
+   * @param seq the push's sequence
+   * @param size the size it carried
+   */
+  static void NotePushedLocked(InodeState *fi, clio::run::u64 seq,
+                               clio::run::u64 size);
+  /**
+   * Push an inode's current attributes (its size, for a write) to the
+   * containers caching it, without storing its record: the size is durable
+   * in the file's stream, and the record (mtime) is stored at close or by
+   * the next flush. Revokes the daemons' leases on it first, as a stored
+   * change does. Holders must be known (not holders_unknown_).
+   * @param packed the inode
+   */
+  clio::run::TaskResume PushInodeAttrs(clio::run::u64 packed);
   /** Inodes dropped and queued for purge, until the purge ran (meta_mu_). */
   std::unordered_set<clio::run::u64> dying_;
   /**

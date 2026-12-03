@@ -424,6 +424,59 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
   CLIO_TASK_BODY_END
 }
 
+void Runtime::NotePushedLocked(InodeState *fi, clio::run::u64 seq,
+                               clio::run::u64 size) {
+  if (seq <= fi->pushed_seq_) return;  // a later push already completed
+  fi->pushed_seq_ = seq;
+  fi->pushed_size_ = size;
+}
+
+clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq r;
+  r.id_ = packed;
+  std::map<clio::run::u32, clio::run::u64> holders, leases;
+  clio::run::u64 seq = 0, size = 0;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto fit = inodes_.find(packed);
+    if (fit == inodes_.end()) CLIO_CO_RETURN;
+    InodeState &fi = *fit->second;
+    seq = ++fi.push_seq_;
+    size = FileSize(fi);
+    FsAttr a;
+    InodeAttrLocked(fi, &a);
+    r.str_ = EncInodePush(a, fi.symlink_, seq);
+    holders = fi.holders_;
+    leases = fi.holder_lease_ms_;
+  }
+  // The change is in memory here: the daemons' leases on it are revoked
+  // now, before the pushes that precede the ack (as StoreAndPushInode).
+  BumpDirGen(packed);
+  std::vector<clio::run::u32> gone;
+  if (!holders.empty()) {
+    std::vector<clio::run::u32> hs;
+    std::vector<clio::run::u64> ls;
+    for (const auto &hv : holders) {
+      hs.push_back(hv.first);
+      auto lt = leases.find(hv.first);
+      ls.push_back(lt == leases.end() ? 0 : lt->second);
+    }
+    CLIO_CO_AWAIT(PushToHolders(kShardInodePush, r, hs, ls, &gone));
+  }
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto fit = inodes_.find(packed);
+    if (fit != inodes_.end()) {
+      DropGoneHolders(gone, holders, &fit->second->holders_,
+                      &fit->second->holder_lease_ms_);
+      NotePushedLocked(fit->second.get(), seq, size);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 void Runtime::CaptureStoringLocked(clio::run::u64 since,
                                    std::unordered_set<clio::run::u64> *owed) {
   for (clio::run::u64 packed : inode_storing_) {
@@ -452,7 +505,9 @@ bool Runtime::TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w) {
   // The sequence first: the stored record carries the sequence of the push
   // it precedes, so whoever loads it next continues above.
   const clio::run::u64 seq = ++fit->second->push_seq_;
-  w->rec = EncodeInodeRecord(fi, FileSize(fi), container_id_, false);
+  w->push_seq = seq;
+  w->size = FileSize(fi);
+  w->rec = EncodeInodeRecord(fi, w->size, container_id_, false);
   FsAttr a;
   InodeAttrLocked(fi, &a);
   w->push = EncInodePush(a, fi.symlink_, seq);
@@ -499,6 +554,9 @@ void Runtime::FinishInodeWorkLocked(const FsInodeWork &w, int src,
     }
     DropGoneHolders(gone, w.holders, &fit->second->holders_,
                     &fit->second->holder_lease_ms_);
+    // Every holder left now reports this size (records of one inode are
+    // stored one at a time, in order). A store that failed leaves it.
+    if (src == 0) NotePushedLocked(fit->second.get(), w.push_seq, w.size);
   }
   if (src == 0) {
     inode_store_failed_ms_.erase(w.packed);

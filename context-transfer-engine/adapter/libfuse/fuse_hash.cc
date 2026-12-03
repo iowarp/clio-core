@@ -198,6 +198,9 @@ struct RevokeStats {
   std::atomic<u64> deferred{0};  ///< entry revokes held for our own op
   std::atomic<u64> slow_waits{0};  ///< notifier waits over 100 ms
   std::atomic<u64> moved_dirs{0};  ///< old aliases dropped (DropMovedAlias)
+  std::atomic<u64> writes{0};      ///< write callbacks
+  std::atomic<u64> write_us{0};    ///< their total latency
+  std::atomic<u64> write_kib{0};   ///< their bytes, KiB
 };
 RevokeStats g_rstats;
 u64 g_stats_ms = 0;                 ///< CLIO_HASH_FS_STATS_S, 0: off
@@ -216,7 +219,7 @@ void LogStatsMaybe() {
   }
   std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
                " dir %llu skipped %llu deferred %llu slow_waits %llu"
-               " moved_dirs %llu\n",
+               " moved_dirs %llu writes %llu avg_write_us %llu write_mib %llu\n",
                static_cast<unsigned long long>(g_rstats.attr.load()),
                static_cast<unsigned long long>(g_rstats.entry.load()),
                static_cast<unsigned long long>(g_rstats.all.load()),
@@ -224,7 +227,12 @@ void LogStatsMaybe() {
                static_cast<unsigned long long>(g_rstats.skipped.load()),
                static_cast<unsigned long long>(g_rstats.deferred.load()),
                static_cast<unsigned long long>(g_rstats.slow_waits.load()),
-               static_cast<unsigned long long>(g_rstats.moved_dirs.load()));
+               static_cast<unsigned long long>(g_rstats.moved_dirs.load()),
+               static_cast<unsigned long long>(g_rstats.writes.load()),
+               static_cast<unsigned long long>(
+                   g_rstats.write_us.load() /
+                   std::max<u64>(1, g_rstats.writes.load())),
+               static_cast<unsigned long long>(g_rstats.write_kib.load() >> 10));
 }
 
 /** @return steady-clock milliseconds */
@@ -1522,40 +1530,43 @@ bool Reopen(Handle *h, u32 rc) {
 }
 
 /**
- * One Read task.
+ * One Read task, run on this node's container (pages from their owners).
  * @param fh the module handle
+ * @param tag the file's packed id
  * @param off file offset
  * @param size bytes wanted
  * @param buf destination buffer
  * @param got receives the bytes read
  * @return the task's return code
  */
-u32 ReadOnce(u64 fh, u64 off, size_t size, const ctp::ipc::FullPtr<char> &buf,
-             u64 *got) {
-  auto t = g_cfs->AsyncRead(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_));
+u32 ReadOnce(u64 fh, u64 tag, u64 off, size_t size,
+             const ctp::ipc::FullPtr<char> &buf, u64 *got) {
+  auto t = g_cfs->AsyncRead(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
   t.Wait();
   *got = t->bytes_read_;
   return t->GetReturnCode();
 }
 
 /**
- * One Write task.
+ * One Write task, run on this node's container (pages to their owners, the
+ * size to the inode's home).
  * @param fh the module handle
+ * @param tag the file's packed id
  * @param off file offset
  * @param buf staged bytes
  * @param size byte count
  * @param n receives the bytes written
  * @return the task's return code
  */
-u32 WriteOnce(u64 fh, u64 off, const ctp::ipc::FullPtr<char> &buf,
+u32 WriteOnce(u64 fh, u64 tag, u64 off, const ctp::ipc::FullPtr<char> &buf,
               size_t size, u64 *n) {
-  auto t = g_cfs->AsyncWrite(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_));
+  auto t = g_cfs->AsyncWrite(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
   t.Wait();
   *n = t->bytes_written_;
   return t->GetReturnCode();
 }
 
-/** read: one Read task through the module handle. */
+/** read: one Read task on this node's container. */
 void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
           struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
@@ -1566,9 +1577,10 @@ void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
     return;
   }
   u64 got = 0;
-  u32 rc = ReadOnce(h->fh.load(), static_cast<u64>(off), size, buf, &got);
+  u32 rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf,
+                    &got);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = ReadOnce(h->fh.load(), static_cast<u64>(off), size, buf, &got);
+    rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf, &got);
   }
   if (rc != 0) {
     fuse_reply_err(req, Errno(rc));
@@ -1594,7 +1606,7 @@ int ReserveAppend(const Handle *h, size_t size, off_t *off) {
   return 0;
 }
 
-/** write: one Write task through the module handle. */
+/** write: one Write task on this node's container. */
 void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
@@ -1612,10 +1624,12 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
     return;
   }
   std::memcpy(buf.ptr_, data, size);
+  const auto w_t0 = std::chrono::steady_clock::now();
   u64 n = 0;
-  u32 rc = WriteOnce(h->fh.load(), static_cast<u64>(off), buf, size, &n);
+  u32 rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size,
+                     &n);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = WriteOnce(h->fh.load(), static_cast<u64>(off), buf, size, &n);
+    rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size, &n);
   }
   ipc->FreeBuffer(buf);
   if (rc != 0) {
@@ -1629,6 +1643,12 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
     fuse_reply_err(req, err);
     return;
   }
+  g_rstats.writes.fetch_add(1);
+  g_rstats.write_kib.fetch_add(n >> 10);
+  g_rstats.write_us.fetch_add(static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - w_t0)
+          .count()));
   fuse_reply_write(req, static_cast<size_t>(n));
 }
 
@@ -2019,6 +2039,45 @@ bool Requested() {
   return e != nullptr && std::strcmp(e, "hash") == 0;
 }
 
+#if FUSE_MAJOR_VERSION * 100 + FUSE_MINOR_VERSION >= 312
+/* The 3.12 loop takes the opaque config that carries max_threads; this file
+ * builds against the 3.5 API, whose fuse_session_loop_mt is the 3.2 loop
+ * (a v1 config, at most 10 worker threads). */
+extern "C" int fuse_session_loop_mt_312(struct fuse_session *se,
+                                        struct fuse_loop_config *config);
+#endif
+
+/**
+ * Run the multi-threaded loop with up to `max_threads` workers. Through the
+ * 3.2 entry point libfuse caps the workers at 10: 16 ranks of a node then
+ * queue in the kernel behind 10 requests at a time.
+ * @param clone_fd one device fd per worker thread
+ * @param max_threads worker threads (0: libfuse's default)
+ * @return the loop's return code
+ */
+int RunLoopMt(int clone_fd, unsigned max_threads) {
+#if FUSE_MAJOR_VERSION * 100 + FUSE_MINOR_VERSION >= 312
+  if (fuse_version() >= 312) {
+    struct fuse_loop_config *cfg = fuse_loop_cfg_create();
+    if (cfg != nullptr) {
+      fuse_loop_cfg_set_clone_fd(cfg, static_cast<unsigned>(clone_fd));
+      if (max_threads > 0) {
+        fuse_loop_cfg_set_max_threads(cfg, max_threads);
+        fuse_loop_cfg_set_idle_threads(cfg, max_threads);
+      }
+      const int rc = fuse_session_loop_mt_312(g_se, cfg);
+      fuse_loop_cfg_destroy(cfg);
+      return rc;
+    }
+  }
+#endif
+  struct fuse_loop_config config;
+  std::memset(&config, 0, sizeof(config));
+  config.clone_fd = clone_fd;
+  config.max_idle_threads = max_threads > 0 ? max_threads : 10;
+  return fuse_session_loop_mt(g_se, &config);
+}
+
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions) {
   // An allocated copy: fuse_opt_add_arg only appends to one.
@@ -2045,15 +2104,8 @@ int Main(int argc, char *argv[], unsigned max_threads,
   if (g_se != nullptr && fuse_set_signal_handlers(g_se) == 0) {
     if (fuse_session_mount(g_se, opts.mountpoint) == 0) {
       fuse_daemonize(opts.foreground);
-      if (opts.singlethread) {
-        rc = fuse_session_loop(g_se);
-      } else {
-        struct fuse_loop_config config;
-        std::memset(&config, 0, sizeof(config));
-        config.clone_fd = opts.clone_fd;
-        config.max_idle_threads = max_threads > 0 ? max_threads : 10;
-        rc = fuse_session_loop_mt(g_se, &config);
-      }
+      rc = opts.singlethread ? fuse_session_loop(g_se)
+                             : RunLoopMt(opts.clone_fd, max_threads);
       fuse_session_unmount(g_se);
     }
     fuse_remove_signal_handlers(g_se);

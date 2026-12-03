@@ -640,10 +640,13 @@ struct ReadTask : public clio::run::Task {
   IN clio::run::u64 offset_;
   IN clio::run::u64 size_;
   INOUT ctp::ipc::ShmPtr<> data_;
+  /** Packed inode id. Nonzero: the read runs on the caller's own container,
+   *  pages straight from their owners (no hop through the inode's home). */
+  IN clio::run::u64 tag_;
   OUT clio::run::u64 bytes_read_;
   ReadTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
-        data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_read_(0) {}
+        data_(ctp::ipc::ShmPtr<>::GetNull()), tag_(0), bytes_read_(0) {}
   /**
    * A copy the runtime received over the network owns its data buffer
    * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
@@ -659,19 +662,20 @@ struct ReadTask : public clio::run::Task {
   }
   explicit ReadTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
-                    clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
+                    clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data,
+                    clio::run::u64 tag = 0)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kRead),
         handle_(handle), offset_(offset), size_(size), data_(data),
-        bytes_read_(0) {}
+        tag_(tag), bytes_read_(0) {}
   void Copy(const ctp::ipc::FullPtr<ReadTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
     handle_ = o->handle_; offset_ = o->offset_; size_ = o->size_;
-    data_ = o->data_; bytes_read_ = o->bytes_read_;
+    data_ = o->data_; tag_ = o->tag_; bytes_read_ = o->bytes_read_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(handle_, offset_, size_, data_);
+    Task::SerializeIn(ar); ar(handle_, offset_, size_, data_, tag_);
     ar.bulk(data_, size_, BULK_EXPOSE);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
@@ -686,11 +690,15 @@ struct WriteTask : public clio::run::Task {
   IN clio::run::u64 offset_;
   IN clio::run::u64 size_;
   IN ctp::ipc::ShmPtr<> data_;
+  /** Packed inode id. Nonzero: the write runs on the caller's own container,
+   *  pages straight to their owners and the size to the inode's home. */
+  IN clio::run::u64 tag_;
   OUT clio::run::u64 bytes_written_;
   OUT clio::run::u64 new_size_;  // logical size after the write
   WriteTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
-        data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_written_(0), new_size_(0) {}
+        data_(ctp::ipc::ShmPtr<>::GetNull()), tag_(0), bytes_written_(0),
+        new_size_(0) {}
   /**
    * A copy the runtime received over the network owns its data buffer
    * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
@@ -706,20 +714,21 @@ struct WriteTask : public clio::run::Task {
   }
   explicit WriteTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                      const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
-                     clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
+                     clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data,
+                     clio::run::u64 tag = 0)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kWrite),
-        handle_(handle), offset_(offset), size_(size), data_(data),
+        handle_(handle), offset_(offset), size_(size), data_(data), tag_(tag),
         bytes_written_(0), new_size_(0) {}
   void Copy(const ctp::ipc::FullPtr<WriteTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
     handle_ = o->handle_; offset_ = o->offset_; size_ = o->size_;
-    data_ = o->data_; bytes_written_ = o->bytes_written_;
+    data_ = o->data_; tag_ = o->tag_; bytes_written_ = o->bytes_written_;
     new_size_ = o->new_size_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(handle_, offset_, size_, data_);
+    Task::SerializeIn(ar); ar(handle_, offset_, size_, data_, tag_);
     ar.bulk(data_, size_, BULK_XFER);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {

@@ -411,21 +411,36 @@ class Client : public clio::cte::core::Client {
     ipc->Send(task);
   }
 
+  /**
+   * Read through an open handle.
+   * @param tag the file's packed id: nonzero runs the read on this node's
+   *        container (pages from their owners), 0 on the handle's home
+   */
   clio::run::Future<ReadTask> AsyncRead(clio::run::u64 handle, clio::run::u64 offset,
-                                  clio::run::u64 size, ctp::ipc::ShmPtr<> data) {
+                                  clio::run::u64 size, ctp::ipc::ShmPtr<> data,
+                                  clio::run::u64 tag = 0) {
     auto *ipc = CLIO_CPU_IPC;
-    auto task = ipc->NewTask<ReadTask>(clio::run::CreateTaskId(), pool_id_,
-                                       FsHandleQuery(handle), handle, offset,
-                                       size, data);
+    auto task = ipc->NewTask<ReadTask>(
+        clio::run::CreateTaskId(), pool_id_,
+        tag != 0 ? clio::run::PoolQuery::Local() : FsHandleQuery(handle),
+        handle, offset, size, data, tag);
     return ipc->Send(task);
   }
 
+  /**
+   * Write through an open handle.
+   * @param tag the file's packed id: nonzero runs the write on this node's
+   *        container (pages to their owners, the size to the inode's home),
+   *        0 on the handle's home
+   */
   clio::run::Future<WriteTask> AsyncWrite(clio::run::u64 handle, clio::run::u64 offset,
-                                    clio::run::u64 size, ctp::ipc::ShmPtr<> data) {
+                                    clio::run::u64 size, ctp::ipc::ShmPtr<> data,
+                                    clio::run::u64 tag = 0) {
     auto *ipc = CLIO_CPU_IPC;
-    auto task = ipc->NewTask<WriteTask>(clio::run::CreateTaskId(), pool_id_,
-                                        FsHandleQuery(handle), handle, offset,
-                                        size, data);
+    auto task = ipc->NewTask<WriteTask>(
+        clio::run::CreateTaskId(), pool_id_,
+        tag != 0 ? clio::run::PoolQuery::Local() : FsHandleQuery(handle),
+        handle, offset, size, data, tag);
     return ipc->Send(task);
   }
 

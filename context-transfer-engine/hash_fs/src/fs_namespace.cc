@@ -673,12 +673,12 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   const clio::run::u64 boundary_page = new_size / kFsPageSize;
   const clio::run::u64 boundary_off = new_size % kFsPageSize;
   {
-    auto bs = cte_.AsyncGetBlobSize(tag, std::to_string(boundary_page));
+    const std::string bname = std::to_string(boundary_page);
+    auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
     CLIO_CO_AWAIT(bs);
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
-      auto tb = cte_.AsyncTruncateBlob(tag, std::to_string(boundary_page),
-                                       boundary_off,
-                                       clio::run::PoolQuery::Dynamic());
+      auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
+                                       PageQuery(tag, bname));
       CLIO_CO_AWAIT(tb);
       old_size = std::max(old_size, boundary_page * kFsPageSize + bs->size_);
     }
@@ -703,7 +703,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
                                 zbuf.shm_.template Cast<void>(),
                                 page_score_.ScoreOf(boundary_page),
                                 ModuleWriteContext(), 0u,
-                                clio::run::PoolQuery::Dynamic());
+                                PageQuery(tag, std::to_string(boundary_page)));
     CLIO_CO_AWAIT(zp);
     ipc->FreeBuffer(zbuf);
     if (zp->GetReturnCode() != 0) {
@@ -721,8 +721,8 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   const clio::run::u64 last_page = (old_size - 1) / kFsPageSize;
   for (clio::run::u64 pg = boundary_page + 1;
        pg <= last_page + kMaxProbePages; ++pg) {
-    auto d = cte_.AsyncDelBlob(tag, std::to_string(pg),
-                               clio::run::PoolQuery::Dynamic());
+    const std::string pname = std::to_string(pg);
+    auto d = cte_.AsyncDelBlob(tag, pname, PageQuery(tag, pname));
     CLIO_CO_AWAIT(d);
     if (pg > last_page && d->GetReturnCode() != 0) break;  // past the data
   }

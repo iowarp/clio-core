@@ -79,6 +79,14 @@ struct Inode {
    *  home restart look older than the copies its holders kept, and they
    *  ignored it (dirs_cache_after_home_restart). */
   clio::run::u64 push_seq_ = 0;
+  /** Home: the largest size a completed push delivered to every holder.
+   *  A write ending at or below it needs no push before its ack (#1452:
+   *  every copy already reports at least that size). In memory only; 0
+   *  after a load, so the first growing write pushes. */
+  clio::run::u64 pushed_size_ = 0;
+  /** Home: the push sequence pushed_size_ came with (a later completed
+   *  push replaces it, an earlier one finishing late does not). */
+  clio::run::u64 pushed_seq_ = 0;
 };
 
 /** Record format tag ("CFI2"). Records of the earlier format ("CFI1") are
