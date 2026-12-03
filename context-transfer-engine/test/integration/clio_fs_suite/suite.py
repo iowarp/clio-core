@@ -369,6 +369,12 @@ SINGLE_FS_UNSUP = {}
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
+  ap.add_argument('--replication', default='remote',
+                  choices=['remote', 'none'],
+                  help="'remote' (default): replication chimod with a local "
+                       "replica and one remote copy (node-loss tests need "
+                       "it); 'none': one copy of every byte, as DAOS "
+                       "oclass SX rd_fac:0, for benchmark comparisons")
   ap.add_argument('--fs-backend', default='filesystem',
                   choices=['filesystem', 'single_fs', 'hash'],
                   help='namespace behind the mount: the filesystem module '
@@ -490,7 +496,8 @@ def main():
                fast_mb=args.fast_mb, organizer=args.organizer,
                neighborhood=args.neighborhood, local_root=args.local_root,
                ssd_mb=args.ssd_mb, cache=args.cache,
-               net_suffix=args.net_suffix, fs_backend=args.fs_backend)
+               net_suffix=args.net_suffix, fs_backend=args.fs_backend,
+               replication=args.replication)
   cl.working_set_mb = args.working_set_mb
   cl.probe_silence_s = args.probe_silence_s
   log(f'hosts={hosts} profile={args.profile} '

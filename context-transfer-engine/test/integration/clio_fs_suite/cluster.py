@@ -139,8 +139,15 @@ class Cluster:
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
                ssd_root=None, hdd_root=None, cache='write_back',
-               fs_backend='filesystem'):
+               fs_backend='filesystem', replication='remote'):
     self.hosts = list(hosts)
+    # 'remote' (default): the replication chimod sits over the core chain
+    # (a local persistent replica plus one copy on the next node), so data
+    # survives a node loss. 'none': no replication chimod at all, one copy
+    # of every byte -- the configuration DAOS runs as oclass SX, rd_fac:0,
+    # used for like-for-like benchmark comparisons. Node-loss tests (the
+    # fault group) need 'remote'.
+    self.replication = replication
     # The namespace the mount serves: 'filesystem' (the filesystem module's
     # pools, the default), 'single_fs' (one node: the namespace lives in
     # the FUSE daemon over the core chain; no stream pool, no replication)
@@ -447,7 +454,7 @@ class Cluster:
     # single_fs stores straight into the core chain.
     single_fs = self.fs_backend == 'single_fs'
     if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
-        not single_fs:
+        not single_fs and self.replication != 'none':
       # A local persistent replica (num_replicas) guards against losing a
       # device. On the safe profile the slow tier is a safe_bdev array that
       # already survives max_failures dead disks, so a second copy on that
