@@ -576,6 +576,26 @@ static bool RenewEnabled() {
   return v;
 }
 
+/**
+ * Whether a file created and opened on a node gets its inode home on that
+ * node's container (CLIO_HASH_FS_LOCAL_INODE_HOME=1; default off). Its
+ * writer is usually its creator, so the size raise of every write is
+ * answered locally instead of at the home of the directory's block, which
+ * every file of the directory shared. The create is the two-step one
+ * (record here, then the name at the block's home). Measured on 4 nodes
+ * (#1459): ior-easy write +15-30%, mdtest-hard create +12-23%, but
+ * mdtest-easy stat -14% and delete -10%; IO500 total unchanged (1.78 vs
+ * 1.82), hence opt-in.
+ * @return true when enabled
+ */
+static bool LocalInodeHomeEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_HASH_FS_LOCAL_INODE_HOME");
+    return e != nullptr && *e == '1';
+  }();
+  return v;
+}
+
 static bool CreatorCopyEnabled() {
   static const bool v = [] {
     const char *e = std::getenv("CLIO_FS_CREATOR_COPY");
@@ -596,6 +616,10 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   const bool ev_file = type == kFsTypeFile;
   const bool minted_here = r.id_ == 0;
   const std::string path = FsJoin(r.dir_, r.leaf_);
+  // One round trip to the block's home creates, opens and names the file
+  // (kInsCreateOpen); off when the inode is homed here instead.
+  bool combine = opened != nullptr && minted_here && type == kFsTypeFile &&
+                 NumContainers() > 1 && CombinedInsertEnabled();
   clio::cte::core::TagId id;
   if (r.id_ != 0) {
     // Client-minted (sieve create): its home must name a container.
@@ -609,8 +633,7 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     // of the block the name goes in, so one request to that home creates the
     // inode, opens it and inserts the name (kInsCreateOpen).
     clio::run::u32 mint_home = FsInodeHomeFor(path, NumContainers());
-    if (opened != nullptr && type == kFsTypeFile && NumContainers() > 1 &&
-        CombinedInsertEnabled()) {
+    if (combine) {
       std::shared_ptr<TableBlockSlot> slot;
       int wrc = 0;
       CLIO_CO_AWAIT(WalkToBlock(r.dir_id_, KeyOf(r.leaf_), slot, wrc));
@@ -621,6 +644,10 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
           k = slot->blk_.index_;
         }
         mint_home = BlockHome(r.dir_id_, k);
+      }
+      if (LocalInodeHomeEnabled() && mint_home != container_id_) {
+        mint_home = container_id_;  // homed with its writer (see above)
+        combine = false;
       }
     }
     int mrc = 0;
@@ -641,8 +668,7 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     ino.parent_ = r.dir_id_;
     ino.parent_key_ = KeyOf(r.leaf_);
   }
-  if (opened != nullptr && minted_here && type == kFsTypeFile &&
-      NumContainers() > 1 && CombinedInsertEnabled()) {
+  if (combine) {
     // One round trip: the name's home creates, opens and inserts. Anything
     // it cannot do as one step comes back kFsNoCombine with nothing stored.
     FsReq ci = r;

@@ -1079,6 +1079,16 @@ compose:
   #                                    clean, idle item)
   #   CLIO_HASH_FS_JOURNAL_COMPACT_KB  directory-journal size that triggers a
   #                                    compaction (default 65536; tests only)
+  #   CLIO_HASH_FS_LOCAL_INODE_HOME=0  1: a file created and opened on a
+  #                                    node is homed on that node's container
+  #                                    (its size raises stay local) instead of
+  #                                    with its directory's block. Off by
+  #                                    default: on 4 nodes it raised ior-easy
+  #                                    write and mdtest-hard create but cost
+  #                                    mdtest-easy stat (IO500 unchanged).
+  #   CLIO_FUSE_MAX_BACKGROUND (hash backend too): unset keeps libfuse's
+  #                                    default; 256 cut 4-node ior-easy reads
+  #                                    by a quarter there.
   #   CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1 a change does not wait for the lease
   #                                    revoke ack of the daemon it came from
   #                                    (its kernel takes the change from the
