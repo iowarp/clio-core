@@ -37,6 +37,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include <clio_cte/hash_fs/fs_lease.h>
@@ -96,6 +97,15 @@ class LeaseHolder {
   clio::run::u32 Lease(clio::run::u32 kind,
                        const std::vector<clio::run::u64> &ids,
                        clio::run::u32 ms = kMaxDaemonLeaseMs);
+  /**
+   * Take or extend a kLeaseName on one name of a directory.
+   * @param dir the directory's packed id
+   * @param name the name as spelled
+   * @param ms lease length asked for
+   * @return the lease granted in ms (0: none; cache nothing)
+   */
+  clio::run::u32 LeaseName(clio::run::u64 dir, const std::string &name,
+                           clio::run::u32 ms = kMaxDaemonLeaseMs);
   /**
    * Give up leases (the kernel forgot the items).
    * @param kind LeaseKind

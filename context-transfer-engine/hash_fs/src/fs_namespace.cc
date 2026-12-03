@@ -157,6 +157,7 @@ void Runtime::EncodeAttr(FsEnc &e, const FsAttr &a) {
   e.U64(a.parent_);
   e.Str(a.parent_key_);
   e.U32(a.volume_flags_);
+  e.U32(a.has_xattr_);
 }
 
 bool Runtime::DecodeAttr(FsDec &d, FsAttr *a) {
@@ -164,7 +165,7 @@ bool Runtime::DecodeAttr(FsDec &d, FsAttr *a) {
          d.U32(&a->nlink_) && d.U32(&a->mode_) && d.U32(&a->uid_) &&
          d.U32(&a->gid_) && d.U64(&a->atime_) && d.U64(&a->mtime_) &&
          d.U64(&a->ctime_) && d.U64(&a->parent_) && d.Str(&a->parent_key_) &&
-         d.U32(&a->volume_flags_);
+         d.U32(&a->volume_flags_) && d.U32(&a->has_xattr_);
 }
 
 // ===========================================================================
@@ -504,6 +505,7 @@ void Runtime::InodeAttrLocked(const InodeState &fi, FsAttr *attr) {
   attr->parent_ = fi.parent_;
   attr->parent_key_ = fi.parent_key_;
   attr->volume_flags_ = fi.volume_flags_;
+  attr->has_xattr_ = fi.has_xattr_ ? 1u : 0u;
 }
 
 int Runtime::InodeOpenLocal(const FsReq &req, FsResp &resp) {

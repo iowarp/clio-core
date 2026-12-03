@@ -757,18 +757,21 @@ struct GetattrTask : public clio::run::Task {
   // The volume's flags (kVolume* in fs_inode.h); reported for "/" only, so a
   // client learns the volume's case policy from the volume itself.
   OUT clio::run::u32 volume_flags_;
+  // 0: the inode has no extended attributes (a daemon holding its attribute
+  // lease may then answer a getxattr itself).
+  OUT clio::run::u32 has_xattr_;
   GetattrTask()
       : clio::run::Task(), path_(CTP_MALLOC), exists_(0), is_dir_(0), size_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0) {}
+        volume_flags_(0), has_xattr_(1) {}
   explicit GetattrTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                        const clio::run::PoolQuery &pool_query, const std::string &path)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kGetattr),
         path_(CTP_MALLOC, path), exists_(0), is_dir_(0), size_(0), ino_(0),
         ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0) {}
+        volume_flags_(0), has_xattr_(1) {}
   void Copy(const ctp::ipc::FullPtr<GetattrTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -777,7 +780,7 @@ struct GetattrTask : public clio::run::Task {
     size_ = o->size_; ino_ = o->ino_; ctime_ = o->ctime_;
     mtime_ = o->mtime_; atime_ = o->atime_; is_symlink_ = o->is_symlink_;
     uid_ = o->uid_; gid_ = o->gid_; mode_ = o->mode_; nlink_ = o->nlink_;
-    volume_flags_ = o->volume_flags_;
+    volume_flags_ = o->volume_flags_; has_xattr_ = o->has_xattr_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar); ar(path_);
@@ -785,7 +788,7 @@ struct GetattrTask : public clio::run::Task {
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(exists_, is_dir_, size_, ino_, ctime_, mtime_, atime_, is_symlink_,
-       uid_, gid_, mode_, nlink_, volume_flags_);
+       uid_, gid_, mode_, nlink_, volume_flags_, has_xattr_);
   }
 };
 

@@ -269,6 +269,29 @@ class Client : public clio::cte::core::Client {
   }
 
   /**
+   * Take, extend or release a daemon's kLeaseName on one name of a
+   * directory, at this node's container (fs_lease.h).
+   * @param daemon the daemon's id
+   * @param op LeaseOp (kLeaseGrant or kLeaseRelease)
+   * @param ms lease length asked for
+   * @param dir the directory's packed id
+   * @param name the name as spelled
+   * @return the task (granted_ms_ out)
+   */
+  clio::run::Future<LeaseTask> AsyncLeaseName(clio::run::u64 daemon,
+                                              clio::run::u32 op,
+                                              clio::run::u32 ms,
+                                              clio::run::u64 dir,
+                                              const std::string &name) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<LeaseTask>(clio::run::CreateTaskId(), pool_id_,
+                                        clio::run::PoolQuery::Local(), daemon,
+                                        op, kLeaseName, ms,
+                                        EncodeLeaseName(dir, name));
+    return ipc->Send(task);
+  }
+
+  /**
    * A daemon's long poll for revokes at this node's container (fs_lease.h).
    * @param daemon the daemon's id
    * @param ack_seq every revoke up to this seq has been applied

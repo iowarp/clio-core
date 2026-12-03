@@ -113,11 +113,26 @@ void Runtime::RevokeAttrLeases(clio::run::u64 id) {
   attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
 }
 
+void Runtime::RevokeNameLeaseLocked(clio::run::u64 dir,
+                                    const std::string &key,
+                                    clio::run::u64 now) {
+  auto d = name_leases_.find(dir);
+  if (d == name_leases_.end()) return;
+  auto n = d->second.find(key);
+  if (n == d->second.end()) return;
+  for (const auto &[daemon, until] : n->second) {
+    if (until > now) QueueRevokeLocked(daemon, kRevokeEntry, dir, key, until);
+  }
+  d->second.erase(n);  // revoked: the daemon leases it again to cache it
+  if (d->second.empty()) name_leases_.erase(d);
+}
+
 void Runtime::RevokeEntryLeases(clio::run::u64 dir, const std::string &key) {
   std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  RevokeNameLeaseLocked(dir, key, now);
   auto it = entry_leases_.find(dir);
   if (it == entry_leases_.end()) return;
-  const clio::run::u64 now = SteadyMs();
   for (auto h = it->second.begin(); h != it->second.end();) {
     if (h->second <= now) {
       h = it->second.erase(h);
@@ -143,6 +158,15 @@ void Runtime::RevokeDirLeases(clio::run::u64 dir) {
     }
     table->erase(it);
   }
+  auto names = name_leases_.find(dir);
+  if (names != name_leases_.end()) {
+    for (const auto &[key, holders] : names->second) {
+      for (const auto &[daemon, until] : holders) {
+        if (until > now) owed[daemon] = std::max(owed[daemon], until);
+      }
+    }
+    name_leases_.erase(names);
+  }
   for (const auto &[daemon, until] : owed) {
     QueueRevokeLocked(daemon, kRevokeDir, dir, "", until);
   }
@@ -161,6 +185,15 @@ void Runtime::RevokeAllLeases() {
     }
     table->clear();
   }
+  for (const auto &[dir, names] : name_leases_) {
+    for (const auto &[key, holders] : names) {
+      for (const auto &[daemon, until] : holders) {
+        if (until > now) latest[daemon] = std::max(latest[daemon], until);
+      }
+    }
+  }
+  name_leases_.clear();
+  name_lease_ends_.clear();
   for (const auto &[daemon, until] : latest) {
     QueueRevokeLocked(daemon, kRevokeAll, 0, "", until);
   }
@@ -256,12 +289,71 @@ void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
       it = it->second.empty() ? table->erase(it) : std::next(it);
     }
   }
+  for (auto d = name_leases_.begin(); d != name_leases_.end();) {
+    for (auto n = d->second.begin(); n != d->second.end();) {
+      n->second.erase(daemon);
+      n = n->second.empty() ? d->second.erase(n) : std::next(n);
+    }
+    d = d->second.empty() ? name_leases_.erase(d) : std::next(d);
+  }
   daemons_.erase(daemon);
+}
+
+void Runtime::PruneNameLeasesLocked(clio::run::u64 now) {
+  while (!name_lease_ends_.empty() && name_lease_ends_.front().until_ <= now) {
+    const NameLeaseEnd &e = name_lease_ends_.front();
+    auto d = name_leases_.find(e.dir_);
+    if (d != name_leases_.end()) {
+      auto n = d->second.find(e.key_);
+      if (n != d->second.end()) {
+        auto h = n->second.find(e.daemon_);
+        // Extended since: a later grant's end is further back in the queue.
+        if (h != n->second.end() && h->second <= now) n->second.erase(h);
+        if (n->second.empty()) d->second.erase(n);
+      }
+      if (d->second.empty()) name_leases_.erase(d);
+    }
+    name_lease_ends_.pop_front();
+  }
+}
+
+clio::run::u32 Runtime::NameLeaseLocked(LeaseTask *task, clio::run::u64 now) {
+  clio::run::u64 dir = 0;
+  std::string name;
+  if (!DecodeLeaseName(task->ids_.str(), &dir, &name)) return EINVAL;
+  const std::string key = FsCanonicalName(name, case_insensitive_);
+  if (task->op_ == kLeaseRelease) {
+    auto d = name_leases_.find(dir);
+    if (d == name_leases_.end()) return 0;
+    auto n = d->second.find(key);
+    if (n != d->second.end()) {
+      n->second.erase(task->daemon_);
+      if (n->second.empty()) d->second.erase(n);
+    }
+    if (d->second.empty()) name_leases_.erase(d);
+    return 0;
+  }
+  const clio::run::u32 ms =
+      std::clamp<clio::run::u32>(task->ms_, 1u, kMaxDaemonLeaseMs);
+  name_leases_[dir][key][task->daemon_] = now + ms;
+  name_lease_ends_.push_back({now + ms, dir, task->daemon_, key});
+  task->granted_ms_ = ms;
+  leases_live_.store(true, std::memory_order_release);
+  return 0;
 }
 
 clio::run::TaskResume Runtime::Lease(clio::run::shared_ptr<LeaseTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->granted_ms_ = 0;
+  if (task->kind_ == kLeaseName && task->op_ != kLeaseReleaseAll) {
+    std::lock_guard<std::mutex> g(lease_mu_);
+    const clio::run::u64 now = SteadyMs();
+    daemons_[task->daemon_].last_seen_ms_ = now;
+    PruneNameLeasesLocked(now);
+    const clio::run::u32 rc = NameLeaseLocked(task.get(), now);
+    if (rc != 0) task->SetReturnCode(rc);
+    CLIO_CO_RETURN;
+  }
   std::vector<clio::run::u64> ids;
   if (!DecodeLeaseIds(task->ids_.str(), &ids) ||
       (task->kind_ != kLeaseAttr && task->kind_ != kLeaseEntries)) {

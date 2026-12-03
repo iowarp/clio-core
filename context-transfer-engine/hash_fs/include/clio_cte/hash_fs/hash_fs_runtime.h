@@ -36,6 +36,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <memory>
@@ -271,6 +272,7 @@ class Runtime : public clio::run::Container {
     clio::run::u64 parent_ = 0;              ///< directories: Inode::parent_
     std::string parent_key_;                 ///< directories: Inode::parent_key_
     clio::run::u32 volume_flags_ = 0;        ///< root: Inode::volume_flags_
+    clio::run::u32 has_xattr_ = 1;           ///< 0: the inode has no xattrs
   };
 
   /**
@@ -2705,10 +2707,43 @@ class Runtime : public clio::run::Container {
    */
   void CollectRevokesLocked(clio::run::u64 daemon, clio::run::u64 ack,
                             std::vector<LeaseRevoke> *out);
+  /**
+   * Grant, extend or release one daemon's kLeaseName (lease_mu_ held).
+   * @param task the request (kind_ kLeaseName; granted_ms_ out)
+   * @param now steady ms
+   * @return 0 or an errno
+   */
+  clio::run::u32 NameLeaseLocked(LeaseTask *task, clio::run::u64 now);
+  /**
+   * Drop kLeaseName grants that ended (lease_mu_ held).
+   * @param now steady ms
+   */
+  void PruneNameLeasesLocked(clio::run::u64 now);
+  /**
+   * Revoke the holders of one name's kLeaseName (lease_mu_ held).
+   * @param dir directory
+   * @param key canonical name
+   * @param now steady ms
+   */
+  void RevokeNameLeaseLocked(clio::run::u64 dir, const std::string &key,
+                             clio::run::u64 now);
   std::mutex lease_mu_;  ///< guards the members below (a leaf lock)
   std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
   std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
   std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
+  /** kLeaseName holders: dir -> canonical name -> holders. */
+  std::unordered_map<clio::run::u64,
+                     std::unordered_map<std::string, LeaseHolders>>
+      name_leases_;
+  /** One kLeaseName grant, in grant order (all leases share one length,
+   *  so the front ends first): PruneNameLeasesLocked drops expired ones. */
+  struct NameLeaseEnd {
+    clio::run::u64 until_ = 0;   ///< lease end (steady ms)
+    clio::run::u64 dir_ = 0;     ///< directory
+    clio::run::u64 daemon_ = 0;  ///< holder
+    std::string key_;            ///< canonical name
+  };
+  std::deque<NameLeaseEnd> name_lease_ends_;
   /** Revokes each running task queued, until it takes them (lease_mu_). */
   std::unordered_map<const clio::run::Task *, std::vector<clio::run::u64>>
       task_revokes_;
@@ -2822,6 +2857,20 @@ static constexpr int kFsRedirect = 0x10000;
  *  step (it does not own the new id): nothing was stored or inserted; the
  *  sender uses the two-step create. */
 static constexpr int kFsNoCombine = 0x10001;
+
+/**
+ * Add one finished task to the per-method timing totals that
+ * CLIO_HASH_FS_STATS_S logs (handler time and revoke-before-ack wait).
+ * @param key the method id, or 100 + the shard op for ShardOp
+ * @param handler_us time in the handler
+ * @param revoke_us time waiting for revoke acks after it
+ * @param container this container's id, for the log line
+ */
+void RecordMethodTime(clio::run::u32 key, clio::run::u64 handler_us,
+                      clio::run::u64 revoke_us, clio::run::u32 container);
+
+/** Microseconds on the steady clock, for the method timing above. */
+clio::run::u64 MethodClockUs();
 
 }  // namespace clio::cte::hash_fs
 

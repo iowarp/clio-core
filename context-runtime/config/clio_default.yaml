@@ -1088,7 +1088,14 @@ compose:
   #                                    counters every N seconds (0: off). In
   #                                    the runtime: per-container write phase
   #                                    times and, at inode homes, size-raise
-  #                                    and push counts (kWarning lines).
+  #                                    and push counts, and per-method task
+  #                                    times ("method stats": handler and
+  #                                    revoke-before-ack wait; mN = method N,
+  #                                    opN = ShardOp N) (kWarning lines).
+  #   CLIO_FUSE_PROFILE=0              FUSE daemon (filesystem and hash
+  #                                    backends): log per-callback call
+  #                                    counts and times every N seconds
+  #                                    (0: off).
   # Serving a clio_cte_hash_fs pool through FUSE (low-level API; the kernel
   # caches entries and attributes under the container's daemon leases):
   #   CLIO_FS_BACKEND=hash             the FUSE daemon serves hash_fs (Linux)

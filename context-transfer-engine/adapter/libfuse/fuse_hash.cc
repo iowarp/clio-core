@@ -102,6 +102,7 @@
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_runtime/clio_runtime.h>
 
+#include "fuse_cte_profile.h"  // CLIO_FUSE_PROFILE: per-callback timing
 #include "fuse_hash.h"
 
 #ifndef RENAME_NOREPLACE
@@ -142,6 +143,13 @@ struct LeaseState {
    * drop the pages (keep_cache off) -- close-to-open.
    */
   bool pages_stale = false;
+  /** Attribute leases: the inode had no xattrs when last stated under this
+   *  lease, so a getxattr is answered ENODATA here (an xattr set anywhere
+   *  changes the inode, which revokes the lease). */
+  bool no_xattr = false;
+  /** Bumped around this daemon's own xattr changes: a stat that overlapped
+   *  one does not set no_xattr. */
+  u64 xgen = 0;
 };
 
 /** An open file. */
@@ -171,6 +179,13 @@ std::unordered_map<fuse_ino_t, Node> g_nodes;
 std::unordered_map<fuse_ino_t, LeaseState> g_attr;
 std::unordered_map<fuse_ino_t, LeaseState> g_ent;
 std::unordered_map<fuse_ino_t, u32> g_dirops;  ///< mutations in flight
+/**
+ * kLeaseName leases on several nodes: dir -> name -> lease. A positive
+ * dentry is cached for as long as its name's lease, so a change to other
+ * names of the directory (another node's create) asks nothing of us.
+ */
+std::unordered_map<fuse_ino_t, std::unordered_map<std::string, LeaseState>>
+    g_names;
 /** An entry revoke deferred while a mutation of ours held its directory. */
 struct DeferredName {
   std::string name;  ///< the entry
@@ -474,6 +489,12 @@ void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
     kv.second.until_ms = 0;
     ++kv.second.epoch;
   }
+  for (auto &d : g_names) {
+    for (auto &n : d.second) {
+      n.second.until_ms = 0;
+      ++n.second.epoch;
+    }
+  }
   for (const auto &kv : g_nodes) {
     attrs->push_back(kv.first);
     if (kv.first == FUSE_ROOT_ID || kv.second.is_dir) continue;
@@ -518,6 +539,13 @@ bool RevokeDirLocked(fuse_ino_t dir, std::vector<Inval> *later,
   LeaseState &e = g_ent[dir];
   e.until_ms = 0;
   ++e.epoch;
+  auto nl = g_names.find(dir);
+  if (nl != g_names.end()) {
+    for (auto &n : nl->second) {
+      n.second.until_ms = 0;
+      ++n.second.epoch;
+    }
+  }
   attrs->push_back(dir);
   auto k = g_kdents.find(dir);
   if (k == g_kdents.end()) return false;
@@ -571,6 +599,16 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
       } else if (r.kind_ == hfs::kRevokeEntry) {
         ++g_rstats.entry;
         ++g_ent[ino].epoch;
+        {
+          auto d = g_names.find(ino);
+          if (d != g_names.end()) {
+            auto n = d->second.find(r.name_);
+            if (n != d->second.end()) {
+              n->second.until_ms = 0;  // the container dropped the lease
+              ++n->second.epoch;
+            }
+          }
+        }
         // A mutation of ours in that directory is in flight: the kernel
         // holds the directory until our reply, so the invalidation is
         // deferred to the mutation's end (FlushDeferred), not dropped -- it
@@ -673,6 +711,103 @@ double LeaseLeft(std::unordered_map<fuse_ino_t, LeaseState> *table,
 }
 
 /**
+ * Hold a kLeaseName on one name of a directory, renewing it once less than
+ * half of it is left (several nodes: a positive dentry's lease).
+ * @param dir the directory
+ * @param name the name
+ * @param epoch receives the lease's epoch BEFORE any renewal
+ * @return seconds of lease left
+ */
+double HoldNameLease(fuse_ino_t dir, const std::string &name, u64 *epoch) {
+  const u64 now = NowMs();
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    LeaseState &l = g_names[dir][name];
+    *epoch = l.epoch;
+    if (l.until_ms > now + hfs::kMaxDaemonLeaseMs / 2) {
+      return static_cast<double>(l.until_ms - now) / 1000.0;
+    }
+  }
+  const u32 ms = g_lease->LeaseName(ToId(dir), name);
+  std::lock_guard<std::mutex> g(g_mu);
+  LeaseState &l = g_names[dir][name];
+  if (l.epoch != *epoch || ms == 0) return 0.0;  // revoked meanwhile
+  l.until_ms = now + ms;
+  return static_cast<double>(ms) / 1000.0;
+}
+
+/**
+ * Seconds a name's lease has left, or 0 if it was revoked since `epoch`.
+ * @param dir the directory
+ * @param name the name
+ * @param epoch HoldNameLease's epoch
+ */
+double NameLeaseLeft(fuse_ino_t dir, const std::string &name, u64 epoch) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto d = g_names.find(dir);
+  if (d == g_names.end()) return 0.0;
+  auto it = d->second.find(name);
+  const u64 now = NowMs();
+  if (it == d->second.end() || it->second.epoch != epoch ||
+      it->second.until_ms <= now) {
+    return 0.0;
+  }
+  return static_cast<double>(it->second.until_ms - now) / 1000.0;
+}
+
+/**
+ * The xattr generation of an inode, read before a stat (NoteXattrs).
+ * @param ino the inode
+ * @return its xgen
+ */
+u64 XattrGen(fuse_ino_t ino) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_attr.find(ino);
+  return it == g_attr.end() ? 0 : it->second.xgen;
+}
+
+/**
+ * Record whether an inode has xattrs, from a stat made under its attribute
+ * lease, unless the lease was revoked or an xattr change of ours overlapped.
+ * @param ino the inode
+ * @param epoch the lease's epoch when the stat began
+ * @param xgen XattrGen when the stat began
+ * @param has_xattr what the stat reported
+ */
+void NoteXattrs(fuse_ino_t ino, u64 epoch, u64 xgen, bool has_xattr) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_attr.find(ino);
+  if (it == g_attr.end() || it->second.epoch != epoch ||
+      it->second.xgen != xgen) {
+    return;
+  }
+  it->second.no_xattr = !has_xattr;
+}
+
+/**
+ * Whether a getxattr can be answered ENODATA without asking: the attribute
+ * lease is held and the inode had no xattrs under it.
+ * @param ino the inode
+ */
+bool NoXattrsUnderLease(fuse_ino_t ino) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto it = g_attr.find(ino);
+  return it != g_attr.end() && it->second.no_xattr &&
+         it->second.until_ms > NowMs();
+}
+
+/**
+ * Mark an xattr change of ours on an inode (before and after it is sent).
+ * @param ino the inode
+ */
+void BumpXattrGen(fuse_ino_t ino) {
+  std::lock_guard<std::mutex> g(g_mu);
+  LeaseState &l = g_attr[ino];
+  ++l.xgen;
+  l.no_xattr = false;
+}
+
+/**
  * Whether an open may keep the kernel's pages of `ino`: only while this
  * daemon holds its attribute lease and no revoke came since the pages were
  * last dropped. Answering false records that this open drops them.
@@ -737,6 +872,7 @@ void ForgetMany(const std::vector<std::pair<fuse_ino_t, u64>> &items) {
       if (n->second.nlookup != 0 || it.first == FUSE_ROOT_ID) continue;
       g_nodes.erase(n);
       g_kdents.erase(it.first);
+      g_names.erase(it.first);  // their leases end on their own
       if (g_attr.erase(it.first) != 0) attr_ids.push_back(ToId(it.first));
       if (g_ent.erase(it.first) != 0) ent_ids.push_back(ToId(it.first));
     }
@@ -756,6 +892,7 @@ struct Attr {
   bool is_symlink = false;
   u64 id = 0, size = 0, ctime = 0, mtime = 0, atime = 0;
   u32 uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu, mode = 0xFFFFFFFFu, nlink = 1;
+  bool has_xattr = true;  ///< false: the inode has no extended attributes
 };
 
 /**
@@ -781,6 +918,7 @@ int Stat(const std::string &what, Attr *a) {
   a->gid = t->gid_;
   a->mode = t->mode_;
   a->nlink = t->nlink_;
+  a->has_xattr = t->has_xattr_ != 0;
   return 0;
 }
 
@@ -929,9 +1067,10 @@ void DropMovedAlias(fuse_ino_t ino, fuse_ino_t parent) {
 }
 
 /**
- * Resolve `name` in `parent` for the kernel: take the directory's entries
- * lease, stat the name, take the inode's attribute lease. A revoke landing
- * meanwhile zeroes the timeout it touched.
+ * Resolve `name` in `parent` for the kernel: take the entries lease (several
+ * nodes: on this name; one node: on the directory), stat the name, take the
+ * inode's attribute lease. A revoke landing meanwhile zeroes the timeout it
+ * touched.
  * @param parent the directory
  * @param path the name's full path
  * @param e receives the entry (ino 0: a negative entry)
@@ -941,8 +1080,12 @@ int Resolve(fuse_ino_t parent, const std::string &path,
             struct fuse_entry_param *e) {
   std::memset(e, 0, sizeof(*e));
   u64 ent_epoch = 0;
-  double ent_s = HoldLease(&g_ent, hfs::kLeaseEntries, parent, &ent_epoch,
-                           nullptr);
+  // Several nodes: a lease on this name only (no negative dentries there);
+  // one node: the directory's, which also covers negative dentries.
+  const std::string leaf = path.substr(path.rfind('/') + 1);
+  double ent_s = g_multi ? HoldNameLease(parent, leaf, &ent_epoch)
+                         : HoldLease(&g_ent, hfs::kLeaseEntries, parent,
+                                     &ent_epoch, nullptr);
   Attr a;
   int rc = Stat(path, &a);
   if (rc == ENOENT) {
@@ -956,14 +1099,22 @@ int Resolve(fuse_ino_t parent, const std::string &path,
   u64 attr_epoch = 0;
   bool fresh = false;
   double attr_s = HoldLease(&g_attr, hfs::kLeaseAttr, ino, &attr_epoch, &fresh);
+  bool under_lease = false;  ///< `a` was read with the lease held
+  u64 xgen = 0;
   if (fresh && g_multi && attr_s > 0.0) {
     // A change that committed between the stat and the lease revoked no
     // lease of ours: read again under the lease.
+    xgen = XattrGen(ino);
     rc = Stat(path, &a);
     if (rc != 0) return rc == ENOENT ? Resolve(parent, path, e) : rc;
+    under_lease = ToIno(a.id) == ino;
   }
-  ent_s = std::min(ent_s, LeaseLeft(&g_ent, parent, ent_epoch));
+  ent_s = std::min(ent_s, g_multi ? NameLeaseLeft(parent, leaf, ent_epoch)
+                                  : LeaseLeft(&g_ent, parent, ent_epoch));
   attr_s = std::min(attr_s, LeaseLeft(&g_attr, ino, attr_epoch));
+  if (under_lease && attr_s > 0.0) {
+    NoteXattrs(ino, attr_epoch, xgen, a.has_xattr);
+  }
   e->ino = ino;
   e->generation = 1;
   ToStat(a, &e->attr);
@@ -993,6 +1144,7 @@ void ReplyEntry(fuse_req_t req, const struct fuse_entry_param &e) {
 void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
   u64 epoch = 0;
   double s = HoldLease(&g_attr, hfs::kLeaseAttr, ino, &epoch, nullptr);
+  const u64 xgen = XattrGen(ino);
   Attr a;
   const int rc = StatIno(ino, &a);
   if (rc != 0) {
@@ -1008,6 +1160,7 @@ void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
   ToStat(a, &st);
   st.st_ino = ino;
   s = std::min(s, LeaseLeft(&g_attr, ino, epoch));
+  if (s > 0.0) NoteXattrs(ino, epoch, xgen, a.has_xattr);
   fuse_reply_attr(req, &st, s);
 }
 
@@ -1842,14 +1995,22 @@ void SetXattr(fuse_req_t req, fuse_ino_t ino, const char *name,
     fuse_reply_err(req, ESTALE);
     return;
   }
+  BumpXattrGen(ino);
   auto t = g_cfs->AsyncSetxattr(path, name, std::string(value, size),
                                 static_cast<u32>(flags));
   t.Wait();
+  BumpXattrGen(ino);
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
 /** getxattr. */
 void GetXattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size) {
+  // The kernel asks for security.capability before every first write of a
+  // file: answered here while the inode is known to have no xattrs.
+  if (NoXattrsUnderLease(ino)) {
+    fuse_reply_err(req, ENODATA);
+    return;
+  }
   std::string path;
   if (!PathOf(ino, &path)) {
     fuse_reply_err(req, ESTALE);
@@ -1882,8 +2043,10 @@ void RemoveXattr(fuse_req_t req, fuse_ino_t ino, const char *name) {
     fuse_reply_err(req, ESTALE);
     return;
   }
+  BumpXattrGen(ino);
   auto t = g_cfs->AsyncRemovexattr(path, name);
   t.Wait();
+  BumpXattrGen(ino);
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
@@ -1902,39 +2065,64 @@ void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
   fuse_reply_err(req, rc);
 }
 
+/**
+ * Times a FUSE callback into a CLIO_FUSE_PROFILE row.
+ * @tparam F the callback; Call has its exact signature
+ */
+template <auto F>
+struct TimedOp;
+template <typename... A, void (*F)(A...)>
+struct TimedOp<F> {
+  static inline clio::cte::fuse_profile::OpStat *stat = nullptr;
+  /**
+   * Run the callback inside a profile scope.
+   * @param a the callback's arguments
+   */
+  static void Call(A... a) {
+    clio::cte::fuse_profile::Scope sc(*stat);
+    F(a...);
+  }
+};
+/** Register callback FN as ops.FIELD, timed under the row FIELD. */
+#define HFS_OP(field, fn)                                              \
+  do {                                                                 \
+    TimedOp<&fn>::stat = new clio::cte::fuse_profile::OpStat(#field);  \
+    ops.field = &TimedOp<&fn>::Call;                                   \
+  } while (0)
+
 const struct fuse_lowlevel_ops kOps = [] {
   struct fuse_lowlevel_ops ops = {};
   ops.init = Init;
-  ops.lookup = Lookup;
-  ops.forget = Forget;
-  ops.forget_multi = ForgetMulti;
-  ops.getattr = GetAttr;
-  ops.setattr = SetAttr;
-  ops.readlink = Readlink;
-  ops.mknod = Mknod;
-  ops.mkdir = Mkdir;
-  ops.unlink = Unlink;
-  ops.rmdir = Rmdir;
-  ops.symlink = Symlink;
-  ops.rename = Rename;
-  ops.link = Link;
-  ops.open = Open;
-  ops.read = Read;
-  ops.write = Write;
-  ops.flush = Flush;
-  ops.release = Release;
-  ops.fsync = Fsync;
-  ops.opendir = OpenDir;
-  ops.readdir = ReadDir;
-  ops.releasedir = ReleaseDir;
-  ops.fsyncdir = FsyncDir;
-  ops.statfs = StatFs;
-  ops.setxattr = SetXattr;
-  ops.getxattr = GetXattr;
-  ops.listxattr = ListXattr;
-  ops.removexattr = RemoveXattr;
-  ops.create = Create;
-  ops.fallocate = Fallocate;
+  HFS_OP(lookup, Lookup);
+  HFS_OP(forget, Forget);
+  HFS_OP(forget_multi, ForgetMulti);
+  HFS_OP(getattr, GetAttr);
+  HFS_OP(setattr, SetAttr);
+  HFS_OP(readlink, Readlink);
+  HFS_OP(mknod, Mknod);
+  HFS_OP(mkdir, Mkdir);
+  HFS_OP(unlink, Unlink);
+  HFS_OP(rmdir, Rmdir);
+  HFS_OP(symlink, Symlink);
+  HFS_OP(rename, Rename);
+  HFS_OP(link, Link);
+  HFS_OP(open, Open);
+  HFS_OP(read, Read);
+  HFS_OP(write, Write);
+  HFS_OP(flush, Flush);
+  HFS_OP(release, Release);
+  HFS_OP(fsync, Fsync);
+  HFS_OP(opendir, OpenDir);
+  HFS_OP(readdir, ReadDir);
+  HFS_OP(releasedir, ReleaseDir);
+  HFS_OP(fsyncdir, FsyncDir);
+  HFS_OP(statfs, StatFs);
+  HFS_OP(setxattr, SetXattr);
+  HFS_OP(getxattr, GetXattr);
+  HFS_OP(listxattr, ListXattr);
+  HFS_OP(removexattr, RemoveXattr);
+  HFS_OP(create, Create);
+  HFS_OP(fallocate, Fallocate);
   return ops;
 }();
 
@@ -2100,6 +2288,7 @@ int Main(int argc, char *argv[], unsigned max_threads,
     return 1;
   }
   int rc = 1;
+  clio::cte::fuse_profile::Start();
   g_se = fuse_session_new(&args, &kOps, sizeof(kOps), nullptr);
   if (g_se != nullptr && fuse_set_signal_handlers(g_se) == 0) {
     if (fuse_session_mount(g_se, opts.mountpoint) == 0) {

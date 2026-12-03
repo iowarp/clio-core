@@ -1356,6 +1356,71 @@ void MaybeLogWriteStats(clio::run::u32 container) {
 
 }  // namespace
 
+namespace {
+
+/** Per-method totals for RecordMethodTime (keys < kMethodKeys). */
+constexpr clio::run::u32 kMethodKeys = 400;
+struct MethodStat {
+  std::atomic<clio::run::u64> n{0};          ///< finished tasks
+  std::atomic<clio::run::u64> handler_us{0}; ///< time in the handler
+  std::atomic<clio::run::u64> revoke_us{0};  ///< revoke-before-ack wait
+  std::atomic<clio::run::u64> revoke_n{0};   ///< tasks that waited > 50 us
+  std::atomic<clio::run::u64> max_us{0};     ///< slowest task
+};
+MethodStat g_mstats[kMethodKeys];
+std::atomic<clio::run::u64> g_mstats_last_ms{0};
+
+/**
+ * Log every method row with traffic since the last log, then reset.
+ * @param container this container's id
+ */
+void LogMethodStats(clio::run::u32 container) {
+  std::string line;
+  for (clio::run::u32 k = 0; k < kMethodKeys; ++k) {
+    MethodStat &m = g_mstats[k];
+    const clio::run::u64 n = m.n.exchange(0);
+    if (n == 0) continue;
+    line += " " + std::string(k >= 100 ? "op" : "m") +
+            std::to_string(k >= 100 ? k - 100 : k) + ":n=" +
+            std::to_string(n) + ",h=" +
+            std::to_string(m.handler_us.exchange(0) / n) + ",rv=" +
+            std::to_string(m.revoke_us.exchange(0) / n) + ",rvn=" +
+            std::to_string(m.revoke_n.exchange(0)) + ",max=" +
+            std::to_string(m.max_us.exchange(0));
+  }
+  if (!line.empty()) {
+    HLOG(kWarning, "hash_fs method stats c{} (avg us):{}", container, line);
+  }
+}
+
+}  // namespace
+
+clio::run::u64 MethodClockUs() { return SteadyUs(); }
+
+void RecordMethodTime(clio::run::u32 key, clio::run::u64 handler_us,
+                      clio::run::u64 revoke_us, clio::run::u32 container) {
+  static const clio::run::u64 period_ms = [] {
+    const char *e = std::getenv("CLIO_HASH_FS_STATS_S");
+    return e != nullptr ? std::strtoull(e, nullptr, 10) * 1000ULL : 0ULL;
+  }();
+  if (period_ms == 0 || key >= kMethodKeys) return;
+  MethodStat &m = g_mstats[key];
+  m.n.fetch_add(1, std::memory_order_relaxed);
+  m.handler_us.fetch_add(handler_us, std::memory_order_relaxed);
+  m.revoke_us.fetch_add(revoke_us, std::memory_order_relaxed);
+  if (revoke_us > 50) m.revoke_n.fetch_add(1, std::memory_order_relaxed);
+  const clio::run::u64 tot = handler_us + revoke_us;
+  clio::run::u64 mx = m.max_us.load(std::memory_order_relaxed);
+  while (tot > mx && !m.max_us.compare_exchange_weak(mx, tot)) {
+  }
+  const clio::run::u64 now = SteadyUs() / 1000;
+  clio::run::u64 last = g_mstats_last_ms.load();
+  if (now - last >= period_ms &&
+      g_mstats_last_ms.compare_exchange_strong(last, now)) {
+    LogMethodStats(container);
+  }
+}
+
 clio::run::TaskResume Runtime::WriteLocal(
     clio::run::shared_ptr<WriteTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -1593,6 +1658,7 @@ void Runtime::FillGetattr(const FsAttr &a, GetattrTask *task) {
   task->mode_ = a.mode_;
   task->nlink_ = a.nlink_;
   task->volume_flags_ = a.volume_flags_;
+  task->has_xattr_ = a.has_xattr_;
 }
 
 void Runtime::FillOpenAttr(const FsAttr &a, OpenTask *task) {

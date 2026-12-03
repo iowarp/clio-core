@@ -67,6 +67,8 @@ clio::run::u64 Runtime::GetWorkRemaining() const { return 0; }
 clio::run::TaskResume Runtime::Run(clio::run::u32 method,
                              clio::run::shared_ptr<clio::run::Task> task_ptr) {
   CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 mt_t0 = MethodClockUs();
+  clio::run::u64 mt_t1 = 0;
   // Revoke-before-ack (fs_lease.h): a change this task made, or applied to
   // a cached copy, is acknowledged only once the daemons holding leases on
   // it acked their revokes or the leases ran out.
@@ -82,12 +84,21 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
     default:
       break;
   }
+  mt_t1 = MethodClockUs();
   {
     std::vector<clio::run::u64> owed = TakeTaskRevokes(task_ptr.get());
     if (!owed.empty() && AcksAfterRevokes(method, task_ptr)) {
       CLIO_CO_AWAIT(AwaitRevokes(std::move(owed), task_ptr->task_id_.pid_,
                                  task_ptr->task_id_.node_id_));
     }
+  }
+  {
+    const clio::run::u32 key =
+        method == Method::kShardOp
+            ? 100 + task_ptr.template Cast<ShardOpTask>()->op_
+            : method;
+    RecordMethodTime(key, mt_t1 - mt_t0, MethodClockUs() - mt_t1,
+                     container_id_);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

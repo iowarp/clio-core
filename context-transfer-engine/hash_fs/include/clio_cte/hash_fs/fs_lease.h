@@ -43,7 +43,11 @@
  * - kLeaseAttr on an inode id: its attributes (for a directory, also its
  *   listing);
  * - kLeaseEntries on a directory's inode id: the names in it, positive or
- *   negative.
+ *   negative (one node, where negative dentries are cached);
+ * - kLeaseName on one name of a directory: that positive dentry (several
+ *   nodes). Only a change to that name revokes it, so creates by other
+ *   nodes in a shared directory wait for no daemon that does not hold the
+ *   name.
  *
  * The container is the node's cache of every item the daemon can see: it
  * homes some, and holds pushed copies of the rest. Wherever a change reaches
@@ -74,6 +78,10 @@ namespace clio::cte::hash_fs {
 enum LeaseKind : clio::run::u32 {
   kLeaseAttr = 1,     ///< an inode's attributes (a directory's listing too)
   kLeaseEntries = 2,  ///< the names in a directory
+  /** One positive name in a directory (ids_ = EncodeLeaseName). Only a
+   *  change to that name revokes it, so a daemon caching some names of a
+   *  shared directory is not asked to ack every create there. */
+  kLeaseName = 3,
 };
 
 /** What a LeaseTask does. */
@@ -139,6 +147,34 @@ inline bool DecodeLeaseIds(const std::string &s,
     if (!d.U64(&(*ids)[i])) return false;
   }
   return true;
+}
+
+/**
+ * Encode one name of a directory (LeaseTask::ids_ for kLeaseName).
+ * @param dir the directory's packed id
+ * @param name the name as spelled (the container canonicalizes it)
+ * @return bytes
+ */
+inline std::string EncodeLeaseName(clio::run::u64 dir,
+                                   const std::string &name) {
+  std::string out;
+  FsEnc e(&out);
+  e.U64(dir);
+  e.Str(name);
+  return out;
+}
+
+/**
+ * Decode EncodeLeaseName's output.
+ * @param s bytes
+ * @param dir out: the directory
+ * @param name out: the name
+ * @return false if malformed
+ */
+inline bool DecodeLeaseName(const std::string &s, clio::run::u64 *dir,
+                            std::string *name) {
+  FsDec d(s.data(), s.size());
+  return d.U64(dir) && d.Str(name);
 }
 
 /**

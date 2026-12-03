@@ -82,6 +82,15 @@ clio::run::u32 LeaseHolder::Lease(clio::run::u32 kind,
   return f->granted_ms_;
 }
 
+clio::run::u32 LeaseHolder::LeaseName(clio::run::u64 dir,
+                                      const std::string &name,
+                                      clio::run::u32 ms) {
+  auto f = client_.AsyncLeaseName(id_, kLeaseGrant, ms, dir, name);
+  f.Wait();
+  if (f->GetReturnCode() != 0) return 0;
+  return f->granted_ms_;
+}
+
 void LeaseHolder::Release(clio::run::u32 kind,
                           const std::vector<clio::run::u64> &ids) {
   auto f = client_.AsyncLease(id_, kLeaseRelease, kind, 0, ids);

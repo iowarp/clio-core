@@ -257,6 +257,21 @@ TEST_CASE("hash_fs daemon leases: grant, revoke before ack, expiry",
   REQUIRE(took < kCallbackMs);
   std::printf("lease: chmod after release took %lld ms\n", took);
 
+  INFO("a name lease is revoked by a change to that name only");
+  holder_a.Release(clio::cte::hash_fs::kLeaseAttr, {dir});
+  REQUIRE(holder_a.LeaseName(dir, "x", 5000) == 5000);
+  took = Timed([&] { return mkdir("/ld/y"); }, &end_ms);
+  REQUIRE(took < kCallbackMs);  // another name of the directory: no wait
+  std::printf("lease: mkdir of another name took %lld ms\n", took);
+  took = Timed([&] { return mkdir("/ld/x"); }, &end_ms);
+  REQUIRE(Applied(seen, clio::cte::hash_fs::kRevokeEntry, dir, "x", &done_ms));
+  REQUIRE(done_ms <= end_ms);
+  REQUIRE(took >= kCallbackMs);
+  std::printf("lease: mkdir of the leased name took %lld ms\n", took);
+  took = Timed([&] { return chmod("/ld/x", 0700); }, &end_ms);
+  REQUIRE(took < kCallbackMs);  // revoked: the lease is gone until retaken
+  std::printf("lease: change after the name's revoke took %lld ms\n", took);
+
   INFO("a holder that never polls delays a change only until its lease ends");
   LeaseHolder holder_c(*cfs, nullptr);  // never started: never acks
   const long long leased_at = NowMs();
