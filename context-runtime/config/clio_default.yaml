@@ -1091,7 +1091,13 @@ compose:
   #                                    and push counts, and per-method task
   #                                    times ("method stats": handler and
   #                                    revoke-before-ack wait; mN = method N,
-  #                                    opN = ShardOp N) (kWarning lines).
+  #                                    opN = ShardOp N; then "revokes:"
+  #                                    k<kind><owed|free><own|other>=n, the
+  #                                    revokes queued by kind (1 attr, 2
+  #                                    entry, 3 all, 4 dir), whether the change
+  #                                    waited for them, and whether they echo
+  #                                    the receiving daemon's own change)
+  #                                    (kWarning lines).
   #   CLIO_FUSE_PROFILE=0              FUSE daemon (filesystem and hash
   #                                    backends): log per-callback call
   #                                    counts and times every N seconds
@@ -1104,3 +1110,11 @@ compose:
   #                                    container volume (always off on more)
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
+  # Lease semantics with more than one container: a change waits until every
+  # FUSE daemon caching what it changes has dropped it (revoke-before-ack),
+  # so names, listings, file attributes (size, mode, mtime) and xattrs are
+  # exact on every node when the change returns. One relaxation: a create,
+  # unlink or rename in a directory does not wait for other daemons to drop
+  # their cached attributes of that directory, so another node may report
+  # the directory's old mtime and size for at most one lease (10 s). A
+  # chmod, chown or utimes of the directory itself still waits.

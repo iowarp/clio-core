@@ -947,9 +947,10 @@ void NoteAdvance(clio::run::u32 container, clio::run::u64 home_us,
 
 }  // namespace
 
-clio::run::TaskResume Runtime::AdvanceSize(
-    clio::run::shared_ptr<AdvanceSizeTask> &task) {
+clio::run::TaskResume Runtime::ForwardAdvanceSize(
+    clio::run::shared_ptr<AdvanceSizeTask> &task, bool &at_home) {
   CLIO_TASK_BODY_BEGIN
+  at_home = false;
   // Clients send it here (Local); it runs on the inode's live home. When
   // that home dies with the forward in flight (before the cluster declares
   // it dead, so InodeOwner still named it), re-resolve and send again: a
@@ -957,17 +958,29 @@ clio::run::TaskResume Runtime::AdvanceSize(
   // not resent -- its caller sees the failure.
   for (int attempt = 0;; ++attempt) {
     const clio::run::u32 owner = InodeOwner(task->tag_packed_);
-    if (owner == container_id_) break;
+    if (owner == container_id_) {
+      at_home = true;
+      CLIO_CO_RETURN;
+    }
     // fs_sz_total: the forward to the inode's home, send -> reply.
     const unsigned long long ev_t0 = ev::Now();
     auto f = self_.AsyncAdvanceSizeAt(
         clio::run::PoolQuery::DirectId(
             static_cast<clio::run::ContainerId>(owner)),
-        task->tag_packed_, task->size_, task->reserve_, task->mtime_ns_);
+        task->tag_packed_, task->size_, task->reserve_, task->mtime_ns_,
+        container_id_);
     CLIO_CO_AWAIT(f);
     ev::Span(ev::kFsSzTotal, ev_t0, ev::Now());
     task->old_size_ = f->old_size_;
     task->return_code_ = f->GetReturnCode();
+    if (f->GetReturnCode() == 0 && !f->self_push_.str().empty()) {
+      // This container's copy takes the new size before the write is
+      // acked, as a push from the home would have delivered it (#1452).
+      FsReq pr;
+      pr.id_ = task->tag_packed_;
+      pr.str_ = f->self_push_.str();
+      ApplyInodePush(pr);
+    }
     if (task->reserve_ || attempt >= kAdvanceRetries ||
         !clio::cte::core::IsNodeLostRc(task->GetReturnCode())) {
       CLIO_CO_RETURN;
@@ -976,6 +989,17 @@ clio::run::TaskResume Runtime::AdvanceSize(
          "update in flight; resending (attempt {})", task->tag_packed_,
          attempt + 1);
     CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
+  }
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::AdvanceSize(
+    clio::run::shared_ptr<AdvanceSizeTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    bool at_home = false;
+    CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+    if (!at_home) CLIO_CO_RETURN;
   }
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
@@ -1024,7 +1048,11 @@ clio::run::TaskResume Runtime::AdvanceSize(
   int ferr = 0;
   const clio::run::u64 adv_t1 = AdvNowUs();
   if (push_only) {
-    CLIO_CO_AWAIT(PushInodeAttrs(task->tag_packed_));
+    std::string self_push;
+    CLIO_CO_AWAIT(PushInodeAttrs(task->tag_packed_, task->from_, &self_push));
+    if (!self_push.empty()) {
+      task->self_push_ = clio::run::priv::string(CTP_MALLOC, self_push);
+    }
   }
   if (task->reserve_ == 0) {
     const clio::run::u64 adv_t2 = AdvNowUs();
@@ -1356,6 +1384,13 @@ void MaybeLogWriteStats(clio::run::u32 container) {
 
 }  // namespace
 
+/**
+ * Revokes queued since the last call, by kind, owed (the change waits) or
+ * free, and own (an echo of the receiving daemon's change) or other; resets.
+ * @return " k<kind><owed|free><own|other>=<n>" items, or empty
+ */
+std::string RevokeCountsLine();
+
 namespace {
 
 /** Per-method totals for RecordMethodTime (keys < kMethodKeys). */
@@ -1389,7 +1424,8 @@ void LogMethodStats(clio::run::u32 container) {
             std::to_string(m.max_us.exchange(0));
   }
   if (!line.empty()) {
-    HLOG(kWarning, "hash_fs method stats c{} (avg us):{}", container, line);
+    HLOG(kWarning, "hash_fs method stats c{} (avg us):{} revokes:{}",
+         container, line, RevokeCountsLine());
   }
 }
 
@@ -1535,6 +1571,35 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
 // Stat / truncate
 // ===========================================================================
 
+namespace {
+
+/**
+ * Log a getattr that took 2 s or more (rate-limited): where it went,
+ * resolving the path or the stat at the inode's home (#1169).
+ * @param path the path stated
+ * @param t0 when the getattr started
+ * @param resolve_ms time spent resolving the path
+ * @param how where it ended
+ * @param rc its result
+ */
+void LogSlowGetattr(const std::string &path,
+                    std::chrono::steady_clock::time_point t0,
+                    double resolve_ms, const char *how, int rc) {
+  const double total_ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  if (total_ms < 2000.0) return;
+  static std::atomic<clio::run::u64> logged{0};
+  const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
+  if (k < 16 || k % 256 == 0) {
+    HLOG(kWarning, "filesystem: slow getattr of '{}': {} ms (resolve {} "
+         "ms) ended at {} with rc {} ({} such)", path, total_ms, resolve_ms,
+         how, rc, k + 1);
+  }
+}
+
+}  // namespace
+
 clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->exists_ = 0;
@@ -1546,6 +1611,7 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     FsResp sr;
     const clio::run::u64 packed = std::strtoull(
         raw.c_str() + sizeof(kFsIdStatPrefix) - 1, nullptr, 10);
+    GrantGetattrLease(task.get(), packed);
     CLIO_CO_AWAIT(StatInode(packed, sr));
     if (sr.rc_ == 0) FillGetattr(sr.attr_, task.get());
     task->return_code_ = sr.rc_ == ENOENT ? 0 : sr.rc_;
@@ -1554,22 +1620,10 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
   const std::string path = FsNormPath(raw);
   FsResp sr;
   clio::run::u64 last_id = 0;
-  // Where a slow getattr went: resolving the path, or the stat at the
-  // inode's home (#1169). Logged, rate-limited, past 2 s.
   const auto ga_t0 = std::chrono::steady_clock::now();
   double resolve_ms = 0;
   auto slow_getattr = [&](const char *how, int rc) {
-    const double total_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - ga_t0)
-                                .count();
-    if (total_ms < 2000.0) return;
-    static std::atomic<clio::run::u64> logged{0};
-    const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
-    if (k < 16 || k % 256 == 0) {
-      HLOG(kWarning, "filesystem: slow getattr of '{}': {} ms (resolve {} "
-           "ms) ended at {} with rc {} ({} such)", path, total_ms,
-           resolve_ms, how, rc, k + 1);
-    }
+    LogSlowGetattr(path, ga_t0, resolve_ms, how, rc);
   };
   // Bound by the cached copies the walk used (their leases); unused here,
   // but the walk wants somewhere to put it.
@@ -1610,6 +1664,7 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
       CLIO_CO_RETURN;
     }
     sr = FsResp();
+    GrantGetattrLease(task.get(), ent.id_);
     if (ent.type_ == kFsTypeDir) {
       CLIO_CO_AWAIT(StatDir(ent.id_, sr, &lease));
       if (sr.rc_ == ENOENT && ent.state_ == kRowLive && par != 0) {

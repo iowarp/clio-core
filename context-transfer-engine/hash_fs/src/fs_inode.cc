@@ -431,7 +431,9 @@ void Runtime::NotePushedLocked(InodeState *fi, clio::run::u64 seq,
   fi->pushed_size_ = size;
 }
 
-clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed) {
+clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed,
+                                              clio::run::u32 skip,
+                                              std::string *self_push) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
   r.id_ = packed;
@@ -454,15 +456,21 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed) {
   // now, before the pushes that precede the ack (as StoreAndPushInode).
   BumpDirGen(packed);
   std::vector<clio::run::u32> gone;
-  if (!holders.empty()) {
+  if (self_push != nullptr && holders.count(skip) != 0) {
+    *self_push = r.str_;  // the forwarder applies it before it replies
+  }
+  {
     std::vector<clio::run::u32> hs;
     std::vector<clio::run::u64> ls;
     for (const auto &hv : holders) {
+      if (self_push != nullptr && hv.first == skip) continue;
       hs.push_back(hv.first);
       auto lt = leases.find(hv.first);
       ls.push_back(lt == leases.end() ? 0 : lt->second);
     }
-    CLIO_CO_AWAIT(PushToHolders(kShardInodePush, r, hs, ls, &gone));
+    if (!hs.empty()) {
+      CLIO_CO_AWAIT(PushToHolders(kShardInodePush, r, hs, ls, &gone));
+    }
   }
   {
     std::lock_guard<std::mutex> g(meta_mu_);
@@ -470,7 +478,13 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed) {
     if (fit != inodes_.end()) {
       DropGoneHolders(gone, holders, &fit->second->holders_,
                       &fit->second->holder_lease_ms_);
-      NotePushedLocked(fit->second.get(), seq, size);
+      // A push handed back for the forwarder is not delivered yet (it lands
+      // when the forwarder takes the reply): until a push completes to
+      // every holder, a later raise -- even a smaller one, acked first --
+      // must carry the size to the forwarder again.
+      if (self_push == nullptr || self_push->empty()) {
+        NotePushedLocked(fit->second.get(), seq, size);
+      }
     }
   }
   CLIO_CO_RETURN;

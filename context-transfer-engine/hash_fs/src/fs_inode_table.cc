@@ -1264,7 +1264,7 @@ int Runtime::ApplyTablePush(const FsReq &req) {
       blocks_.erase(it);  // missed a change: refetch on next use
       gone.push_back(x.dir_);
     }
-    BumpDirGen(x.dir_);
+    BumpDirEntriesChanged(x.dir_);
     for (clio::run::u64 d : gone) {
       if (d == 0) {
         BumpDirGenGlobal();  // a removed directory row without its id
@@ -1305,9 +1305,10 @@ clio::run::u64 Runtime::RecordChangeLocked(TableBlockSlot &slot, TableDelta delt
                                            bool persisted) {
   InodeTableBlock &b = slot.blk_;
   // Applied here already (the caller changed the block): client copies of
-  // this directory's attributes, and of every path through a changed
-  // directory row, go stale before the change can be acknowledged.
-  BumpDirGen(b.dir_);
+  // this directory's attributes (without waiting: BumpDirEntriesChanged),
+  // and of every path through a changed directory row, go stale before the
+  // change can be acknowledged.
+  BumpDirEntriesChanged(b.dir_);
   for (const TableDeltaOp &op : delta.ops_) {
     BumpRowGen(b.dir_, op.key_);
     // A removed directory row ends what daemons cache of that directory.

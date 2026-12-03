@@ -469,10 +469,19 @@ struct AdvanceSizeTask : public clio::run::Task {
    * mtime a client had already reported, and git re-hashed every file.
    */
   IN clio::run::u64 mtime_ns_;
+  /**
+   * The container that forwarded it (~0u: none). When that container holds
+   * a copy of the inode, the home does not push the new size to it: the
+   * push comes back in self_push_ and the forwarder applies it before it
+   * replies (one round trip instead of two).
+   */
+  IN clio::run::u32 from_;
   OUT clio::run::u64 old_size_;
+  /** The inode push for from_'s own copy (EncInodePush), or empty. */
+  OUT clio::run::priv::string self_push_;
   AdvanceSizeTask()
       : clio::run::Task(), tag_packed_(0), size_(0), reserve_(0),
-        mtime_ns_(0), old_size_(0) {}
+        mtime_ns_(0), from_(~0u), old_size_(0), self_push_(CTP_MALLOC) {}
   explicit AdvanceSizeTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
                            const clio::run::PoolQuery &pool_query,
@@ -481,19 +490,21 @@ struct AdvanceSizeTask : public clio::run::Task {
                            clio::run::u64 mtime_ns = 0)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kAdvanceSize),
         tag_packed_(tag_packed), size_(size), reserve_(reserve),
-        mtime_ns_(mtime_ns), old_size_(0) {}
+        mtime_ns_(mtime_ns), from_(~0u), old_size_(0),
+        self_push_(CTP_MALLOC) {}
   void Copy(const ctp::ipc::FullPtr<AdvanceSizeTask> &o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
     tag_packed_ = o->tag_packed_; size_ = o->size_; reserve_ = o->reserve_;
-    mtime_ns_ = o->mtime_ns_; old_size_ = o->old_size_;
+    mtime_ns_ = o->mtime_ns_; from_ = o->from_; old_size_ = o->old_size_;
+    self_push_ = o->self_push_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(tag_packed_, size_, reserve_, mtime_ns_);
+    Task::SerializeIn(ar); ar(tag_packed_, size_, reserve_, mtime_ns_, from_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
-    Task::SerializeOut(ar); ar(old_size_);
+    Task::SerializeOut(ar); ar(old_size_, self_push_);
   }
 };
 
@@ -737,6 +748,9 @@ struct WriteTask : public clio::run::Task {
 };
 
 
+/** GetattrTask::lease_flags_: take an attribute lease on the inode found. */
+GLOBAL_CROSS_CONST clio::run::u32 kGetattrLeaseAttr = 2u;
+
 /** Getattr: exists / is-dir / logical size for a path. */
 struct GetattrTask : public clio::run::Task {
   IN clio::run::priv::string path_;
@@ -760,18 +774,27 @@ struct GetattrTask : public clio::run::Task {
   // 0: the inode has no extended attributes (a daemon holding its attribute
   // lease may then answer a getxattr itself).
   OUT clio::run::u32 has_xattr_;
+  // A daemon's attribute lease taken in the same task (one round trip): 0 =
+  // none. Taken here, at the daemon's own container, before the inode's
+  // attributes are read, so a change after the read revokes it.
+  IN clio::run::u64 lease_daemon_;
+  IN clio::run::u32 lease_flags_;  ///< kGetattrLease* bits
+  IN clio::run::u32 lease_ms_;     ///< requested length
+  OUT clio::run::u32 attr_ms_;     ///< granted attribute lease (0: none)
   GetattrTask()
       : clio::run::Task(), path_(CTP_MALLOC), exists_(0), is_dir_(0), size_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0), has_xattr_(1) {}
+        volume_flags_(0), has_xattr_(1), lease_daemon_(0), lease_flags_(0),
+        lease_ms_(0), attr_ms_(0) {}
   explicit GetattrTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                        const clio::run::PoolQuery &pool_query, const std::string &path)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kGetattr),
         path_(CTP_MALLOC, path), exists_(0), is_dir_(0), size_(0), ino_(0),
         ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0), has_xattr_(1) {}
+        volume_flags_(0), has_xattr_(1), lease_daemon_(0), lease_flags_(0),
+        lease_ms_(0), attr_ms_(0) {}
   void Copy(const ctp::ipc::FullPtr<GetattrTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -781,14 +804,17 @@ struct GetattrTask : public clio::run::Task {
     mtime_ = o->mtime_; atime_ = o->atime_; is_symlink_ = o->is_symlink_;
     uid_ = o->uid_; gid_ = o->gid_; mode_ = o->mode_; nlink_ = o->nlink_;
     volume_flags_ = o->volume_flags_; has_xattr_ = o->has_xattr_;
+    lease_daemon_ = o->lease_daemon_; lease_flags_ = o->lease_flags_;
+    lease_ms_ = o->lease_ms_; attr_ms_ = o->attr_ms_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(path_);
+    Task::SerializeIn(ar);
+    ar(path_, lease_daemon_, lease_flags_, lease_ms_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(exists_, is_dir_, size_, ino_, ctime_, mtime_, atime_, is_symlink_,
-       uid_, gid_, mode_, nlink_, volume_flags_, has_xattr_);
+       uid_, gid_, mode_, nlink_, volume_flags_, has_xattr_, attr_ms_);
   }
 };
 

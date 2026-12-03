@@ -341,15 +341,18 @@ class Client : public clio::cte::core::Client {
    * @param size new size (raise) or length (reserve)
    * @param reserve nonzero for an append reservation
    * @param mtime_ns raise mode: the file's new mtime (0 = when it lands)
+   * @param from the forwarding container (~0u: none; see
+   *        AdvanceSizeTask::from_)
    */
   clio::run::Future<AdvanceSizeTask> AsyncAdvanceSizeAt(
       const clio::run::PoolQuery &query, clio::run::u64 tag_packed,
       clio::run::u64 size, clio::run::u32 reserve,
-      clio::run::u64 mtime_ns = 0) {
+      clio::run::u64 mtime_ns = 0, clio::run::u32 from = ~0u) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<AdvanceSizeTask>(clio::run::CreateTaskId(),
                                               pool_id_, query, tag_packed,
                                               size, reserve, mtime_ns);
+    task->from_ = from;
     return ipc->Send(task);
   }
 
@@ -471,6 +474,27 @@ class Client : public clio::cte::core::Client {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<GetattrTask>(clio::run::CreateTaskId(), pool_id_,
                                           FsPathQuery(), path);
+    return ipc->Send(task);
+  }
+
+  /**
+   * Getattr that also takes a daemon's attribute lease at this node's
+   * container, in the same round trip (GetattrTask::lease_flags_).
+   * @param path the path, or FsIdStatPath(id)
+   * @param daemon the LeaseHolder's id
+   * @param flags kGetattrLease* bits
+   * @param ms the lease length requested
+   * @return the task's future
+   */
+  clio::run::Future<GetattrTask> AsyncGetattrLeased(
+      const std::string &path, clio::run::u64 daemon, clio::run::u32 flags,
+      clio::run::u32 ms) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<GetattrTask>(clio::run::CreateTaskId(), pool_id_,
+                                          FsPathQuery(), path);
+    task->lease_daemon_ = daemon;
+    task->lease_flags_ = flags;
+    task->lease_ms_ = ms;
     return ipc->Send(task);
   }
 

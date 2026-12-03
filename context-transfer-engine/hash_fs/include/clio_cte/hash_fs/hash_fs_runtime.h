@@ -185,6 +185,15 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume Close(clio::run::shared_ptr<CloseTask> &task);
   clio::run::TaskResume MultiCreate(clio::run::shared_ptr<MultiCreateTask> &task);
   clio::run::TaskResume AdvanceSize(clio::run::shared_ptr<AdvanceSizeTask> &task);
+  /**
+   * Send a size advance to the inode's live home, resending a raise when
+   * that home was lost with it in flight. The home's push for this
+   * container's own copy (self_push_) is applied before returning.
+   * @param task the advance (old_size_ and the return code out)
+   * @param at_home set true when this container is the home (nothing sent)
+   */
+  clio::run::TaskResume ForwardAdvanceSize(
+      clio::run::shared_ptr<AdvanceSizeTask> &task, bool &at_home);
   /** Reserve a sealed append generation's range (owner; ManyToOne). */
   clio::run::TaskResume IdentifyRange(
       clio::run::shared_ptr<IdentifyRangeTask> &task);
@@ -1070,6 +1079,23 @@ class Runtime : public clio::run::Container {
     if (leases_live_.load(std::memory_order_acquire)) RevokeAttrLeases(dir);
   }
   /**
+   * The entries of directory `dir` changed here (a create, unlink, rename,
+   * split): its mtime and size moved. With several containers the daemons'
+   * attribute leases on it are revoked WITHOUT revoke-before-ack: another
+   * node may report the directory's old mtime and size until the revoke
+   * lands, at most one lease (kMaxDaemonLeaseMs). Names and listings stay
+   * exact (BumpRowGen's per-name revokes are still waited for, and listings
+   * are not cached on several nodes). A change to the directory's own
+   * attributes (chmod, chown, utimes) goes through BumpDirGen and waits.
+   * One container keeps the wait: its kernel caches the listing itself.
+   * @param dir packed directory id
+   */
+  void BumpDirEntriesChanged(clio::run::u64 dir) {
+    if (leases_live_.load(std::memory_order_acquire)) {
+      RevokeAttrLeases(dir, NumContainers() <= 1);
+    }
+  }
+  /**
    * A name of `dir` changed (created, removed, replaced, respelled): revoke
    * the daemons' entry leases on that name, positive or negative.
    * @param dir packed directory id
@@ -1097,6 +1123,14 @@ class Runtime : public clio::run::Container {
   }
 
   // ---- daemon leases (fs_lease.h; filesystem/hash.md §8.2) ----
+  /**
+   * The attribute lease a GetattrTask asked for (lease_daemon_ /
+   * lease_flags_), granted here at the daemon's container as a LeaseTask
+   * would, before the inode is read, so a change after the read revokes it.
+   * @param task the getattr (attr_ms_ receives the grant)
+   * @param id the inode
+   */
+  void GrantGetattrLease(GetattrTask *task, clio::run::u64 id);
   /**
    * Handler of kLease: grant, extend or release a daemon's leases.
    * @param task the request (granted_ms_ out)
@@ -1154,8 +1188,16 @@ class Runtime : public clio::run::Container {
    * An inode's (or directory's) attributes changed here: revoke every
    * daemon's attribute lease on it (callable under ns_mu_ / icache_mu_).
    * @param id inode id
+   * @param owe false: the change does not wait for the acks (see
+   *        BumpDirEntriesChanged)
    */
-  void RevokeAttrLeases(clio::run::u64 id);
+  void RevokeAttrLeases(clio::run::u64 id, bool owe = true);
+  /**
+   * The current task also waits for every attribute revoke of `id` queued
+   * earlier without a wait and not yet acked (lease_mu_ held).
+   * @param id inode id
+   */
+  void OwePendingAttrRevokesLocked(clio::run::u64 id);
   /**
    * A name in a directory changed here: tell every daemon holding the
    * directory's entry lease (the lease stays).
@@ -2433,8 +2475,13 @@ class Runtime : public clio::run::Container {
    * the next flush. Revokes the daemons' leases on it first, as a stored
    * change does. Holders must be known (not holders_unknown_).
    * @param packed the inode
+   * @param skip a holder not pushed to (~0u: none): the container that
+   *        forwarded the write applies the push itself
+   * @param self_push receives the push for `skip` when it holds a copy
    */
-  clio::run::TaskResume PushInodeAttrs(clio::run::u64 packed);
+  clio::run::TaskResume PushInodeAttrs(clio::run::u64 packed,
+                                       clio::run::u32 skip = ~0u,
+                                       std::string *self_push = nullptr);
   /** Inodes dropped and queued for purge, until the purge ran (meta_mu_). */
   std::unordered_set<clio::run::u64> dying_;
   /**
@@ -2675,10 +2722,12 @@ class Runtime : public clio::run::Container {
    * @param id inode / directory id
    * @param name kRevokeEntry: the name
    * @param until the revoked lease's end: past it nobody waits for the ack
+   * @param owe false: the change that queued it does not wait for its ack
+   *        (a directory's mtime and size after a change to its entries)
    */
   void QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
                          clio::run::u64 id, const std::string &name,
-                         clio::run::u64 until);
+                         clio::run::u64 until, bool owe = true);
   /**
    * Drop the revokes a daemon acked, or whose lease ran out (lease_mu_).
    * @param d the daemon

@@ -140,6 +140,41 @@ def t_unlink_rename(ctx):
       ctx.note(f'rmdir after remote unlink needed {dt:.2f}s ({r["err"]})')
 
 
+@test('xnode_listing_exact', 'dist', min_nodes=2)
+def t_listing_exact(ctx):
+  """A name created, renamed or removed on one node is in (or gone from) a
+  listing on every other node as soon as the change returns -- no retry --
+  while those nodes keep the directory's attributes cached. (Only the
+  directory's own mtime and size may lag, by at most one lease: a change to
+  its entries does not wait for other daemons to drop those.)"""
+  n = len(ctx.hosts)
+  d = ctx.p('lx')
+  ctx.ok(0, 'mkdir', path=d)
+  for r in range(24):
+    w = r % n
+    for i in range(n):  # every node caches the directory's attributes
+      ctx.ok(i, 'stat', path=d)
+      ctx.ok(i, 'listdir', path=d)
+    a, b = f'{d}/n{r}', f'{d}/m{r}'
+    ctx.ok(w, 'write_file', path=a, size=10, seed=r)
+    for i in range(n):
+      got = ctx.ok(i, 'listdir', path=d)
+      ctx.check(f'n{r}' in got, f'round {r}: node{i} lists {sorted(got)} '
+                                f'right after node{w} created n{r}')
+    ctx.ok(w, 'rename', src=a, dst=b)
+    for i in range(n):
+      got = ctx.ok(i, 'listdir', path=d)
+      ctx.check(f'm{r}' in got and f'n{r}' not in got,
+                f'round {r}: node{i} lists {sorted(got)} right after node{w} '
+                f'renamed n{r} to m{r}')
+    if r % 2 == 0:
+      ctx.ok(w, 'unlink', path=b)
+      for i in range(n):
+        got = ctx.ok(i, 'listdir', path=d)
+        ctx.check(f'm{r}' not in got, f'round {r}: node{i} still lists m{r} '
+                                      f'after node{w} removed it')
+
+
 @test('xnode_readdir_union', 'dist', min_nodes=2, timeout=1800)
 def t_readdir_union(ctx):
   """All nodes create 1000 files each in ONE dir; every node lists all."""

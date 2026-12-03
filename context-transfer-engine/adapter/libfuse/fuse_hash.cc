@@ -206,6 +206,17 @@ std::unordered_map<fuse_ino_t, std::vector<DeferredName>> g_deferred;
 std::unordered_map<fuse_ino_t, std::unordered_map<std::string, fuse_ino_t>>
     g_kdents;  ///< dir -> name -> inode replied (0: negative / removed)
 
+/**
+ * Attribute revokes applied, in order (several nodes), so a getattr that
+ * took its lease inside the stat -- before it knew the inode -- can tell
+ * whether a revoke of that inode landed meanwhile (AttrRevokedSinceLocked).
+ */
+u64 g_attr_rev_seq = 0;                             ///< last revoke's number
+std::deque<std::pair<u64, fuse_ino_t>> g_attr_revs; ///< (number, inode)
+u64 g_attr_all_seq = 0;  ///< number of the last revoke-everything
+constexpr size_t kAttrRevLog = 8192;  ///< revokes remembered
+u64 g_xattr_ops = 0;  ///< xattr changes of ours begun (BumpXattrGen)
+
 /** Revoke counters, logged every CLIO_HASH_FS_STATS_S seconds. */
 struct RevokeStats {
   std::atomic<u64> attr{0}, entry{0}, all{0}, dir{0};
@@ -470,6 +481,32 @@ Notifier g_lazy_notifier;
 
 
 /**
+ * Record an attribute revoke of `ino` (g_mu held).
+ * @param ino the inode
+ */
+void NoteAttrRevokeLocked(fuse_ino_t ino) {
+  g_attr_revs.emplace_back(++g_attr_rev_seq, ino);
+  if (g_attr_revs.size() > kAttrRevLog) g_attr_revs.pop_front();
+}
+
+/**
+ * Whether an attribute revoke of `ino` (or of everything) was applied after
+ * revoke number `seq` (g_mu held). True when that is no longer known.
+ * @param ino the inode
+ * @param seq g_attr_rev_seq read before the lease was taken
+ */
+bool AttrRevokedSinceLocked(fuse_ino_t ino, u64 seq) {
+  if (g_attr_all_seq > seq) return true;
+  if (g_attr_rev_seq == seq) return false;
+  if (g_attr_revs.empty() || g_attr_revs.front().first > seq + 1) return true;
+  for (auto it = g_attr_revs.rbegin();
+       it != g_attr_revs.rend() && it->first > seq; ++it) {
+    if (it->second == ino) return true;
+  }
+  return false;
+}
+
+/**
  * Revoke everything: every lease ends, every known inode's attributes and
  * every known file name are invalidated. Directory names are left to their
  * (now unleased) timeouts: invalidating one unhashes it, and a process
@@ -480,6 +517,7 @@ Notifier g_lazy_notifier;
  * @param attrs receives the inodes whose attributes to invalidate
  */
 void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
+  g_attr_all_seq = ++g_attr_rev_seq;
   for (auto &kv : g_attr) {
     kv.second.until_ms = 0;
     ++kv.second.epoch;
@@ -536,6 +574,7 @@ bool RevokeDirLocked(fuse_ino_t dir, std::vector<Inval> *later,
   a.until_ms = 0;
   ++a.epoch;
   a.pages_stale = true;
+  NoteAttrRevokeLocked(dir);
   LeaseState &e = g_ent[dir];
   e.until_ms = 0;
   ++e.epoch;
@@ -593,6 +632,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         l.until_ms = 0;
         ++l.epoch;
         l.pages_stale = true;
+        NoteAttrRevokeLocked(ino);
         attrs.push_back(ino);
         auto n = g_nodes.find(ino);
         if (n != g_nodes.end() && n->second.is_dir) later.push_back({ino, ""});
@@ -804,6 +844,7 @@ void BumpXattrGen(fuse_ino_t ino) {
   std::lock_guard<std::mutex> g(g_mu);
   LeaseState &l = g_attr[ino];
   ++l.xgen;
+  ++g_xattr_ops;
   l.no_xattr = false;
 }
 
@@ -895,15 +936,26 @@ struct Attr {
   bool has_xattr = true;  ///< false: the inode has no extended attributes
 };
 
+/** Leases a getattr takes in the same round trip. */
+struct LeaseAsk {
+  u32 flags = 0;      ///< hfs::kGetattrLease* bits
+  u32 attr_ms = 0;    ///< out: the attribute lease granted
+};
+
 /**
  * Stat by path or, for an inode, by id ("\x01id:<packed>").
  * @param what a path or hfs::FsIdStatPath(id)
  * @param a receives the attributes
+ * @param ask leases to take in the same task (null: none)
  * @return 0 or an errno (ENOENT when it does not exist)
  */
-int Stat(const std::string &what, Attr *a) {
-  auto t = g_cfs->AsyncGetattr(what);
+int Stat(const std::string &what, Attr *a, LeaseAsk *ask = nullptr) {
+  auto t = ask != nullptr
+               ? g_cfs->AsyncGetattrLeased(what, g_lease->Id(), ask->flags,
+                                           hfs::kMaxDaemonLeaseMs)
+               : g_cfs->AsyncGetattr(what);
   t.Wait();
+  if (ask != nullptr) ask->attr_ms = t->attr_ms_;
   if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
   if (t->exists_ == 0) return ENOENT;
   a->exists = true;
@@ -928,10 +980,11 @@ int Stat(const std::string &what, Attr *a) {
  * one name, by that name (its times live with its entries).
  * @param ino the inode
  * @param a receives the attributes
+ * @param ask leases to take in the same task (null: none)
  * @return 0 or an errno
  */
-int StatIno(fuse_ino_t ino, Attr *a) {
-  if (ino == FUSE_ROOT_ID) return Stat("/", a);
+int StatIno(fuse_ino_t ino, Attr *a, LeaseAsk *ask = nullptr) {
+  if (ino == FUSE_ROOT_ID) return Stat("/", a, ask);
   std::string dir_path;
   {
     std::lock_guard<std::mutex> g(g_mu);
@@ -940,8 +993,8 @@ int StatIno(fuse_ino_t ino, Attr *a) {
       PathOfLocked(ino, &dir_path);
     }
   }
-  if (!dir_path.empty()) return Stat(dir_path, a);
-  return Stat(hfs::FsIdStatPath(ToId(ino)), a);
+  if (!dir_path.empty()) return Stat(dir_path, a, ask);
+  return Stat(hfs::FsIdStatPath(ToId(ino)), a, ask);
 }
 
 /**
@@ -1067,6 +1120,95 @@ void DropMovedAlias(fuse_ino_t ino, fuse_ino_t parent) {
 }
 
 /**
+ * What a getattr's revoke check needs, read before it is sent (g_mu).
+ */
+struct LeaseMark {
+  u64 t0 = 0;       ///< when the getattr was sent (steady ms)
+  u64 rev_seq = 0;  ///< g_attr_rev_seq then
+  u64 xops = 0;     ///< g_xattr_ops then
+};
+
+/** @return a LeaseMark taken now */
+LeaseMark MarkLeases() {
+  LeaseMark m;
+  m.t0 = NowMs();
+  std::lock_guard<std::mutex> g(g_mu);
+  m.rev_seq = g_attr_rev_seq;
+  m.xops = g_xattr_ops;
+  return m;
+}
+
+/**
+ * Adopt the attribute lease a getattr took, unless a revoke of the inode
+ * (or of everything) was applied after `m` was taken: then the answer may
+ * predate a change, and the kernel is told not to keep it (g_mu held).
+ * @param ino the inode
+ * @param ms the lease the container granted (0: none)
+ * @param m the mark taken before the getattr was sent
+ * @param epoch receives the lease's epoch
+ * @return seconds the kernel may keep the attributes
+ */
+double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, const LeaseMark &m,
+                            u64 *epoch) {
+  LeaseState &l = g_attr[ino];
+  *epoch = l.epoch;
+  if (ms == 0 || AttrRevokedSinceLocked(ino, m.rev_seq)) return 0.0;
+  l.until_ms = std::max(l.until_ms, m.t0 + ms);
+  const u64 now = NowMs();
+  return l.until_ms > now ? static_cast<double>(l.until_ms - now) / 1000.0
+                          : 0.0;
+}
+
+/**
+ * Resolve a name on several nodes: the name's lease, then one getattr at
+ * this node's container that also takes the inode's attribute lease before
+ * it reads the attributes (one round trip, not a lease call and a second
+ * stat).
+ * @param parent the directory
+ * @param path the name's full path
+ * @param e receives the entry (ino 0: absent; no negative dentries here)
+ * @return 0 or an errno
+ */
+int ResolveLeased(fuse_ino_t parent, const std::string &path,
+                  struct fuse_entry_param *e) {
+  std::memset(e, 0, sizeof(*e));
+  const std::string leaf = path.substr(path.rfind('/') + 1);
+  // The name's lease by its own call, renewed only past half its life (in
+  // the getattr it was re-granted on every lookup, and shared-directory
+  // creates ran at half the rate); the attribute lease in the getattr.
+  u64 name_epoch = 0;
+  const double held_s = HoldNameLease(parent, leaf, &name_epoch);
+  const LeaseMark m = MarkLeases();
+  LeaseAsk ask;
+  ask.flags = hfs::kGetattrLeaseAttr;
+  Attr a;
+  const int rc = Stat(path, &a, &ask);
+  if (rc == ENOENT) return 0;  // entry_timeout 0: nothing cached
+  if (rc != 0) return rc;
+  const fuse_ino_t ino = ToIno(a.id);
+  double attr_s = 0.0;
+  u64 attr_epoch = 0, xgen = 0;
+  bool xok = false;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    attr_s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m, &attr_epoch);
+    xok = g_xattr_ops == m.xops;
+    xgen = g_attr[ino].xgen;
+  }
+  const double ent_s =
+      std::min(held_s, NameLeaseLeft(parent, leaf, name_epoch));
+  if (attr_s > 0.0 && xok) NoteXattrs(ino, attr_epoch, xgen, a.has_xattr);
+  e->ino = ino;
+  e->generation = 1;
+  ToStat(a, &e->attr);
+  e->attr_timeout = attr_s;
+  e->entry_timeout = std::min(ent_s, attr_s);
+  if (a.is_dir) DropMovedAlias(ino, parent);
+  Intern(ino, parent, path, a.is_dir);
+  return 0;
+}
+
+/**
  * Resolve `name` in `parent` for the kernel: take the entries lease (several
  * nodes: on this name; one node: on the directory), stat the name, take the
  * inode's attribute lease. A revoke landing meanwhile zeroes the timeout it
@@ -1078,6 +1220,7 @@ void DropMovedAlias(fuse_ino_t ino, fuse_ino_t parent) {
  */
 int Resolve(fuse_ino_t parent, const std::string &path,
             struct fuse_entry_param *e) {
+  if (g_multi) return ResolveLeased(parent, path, e);
   std::memset(e, 0, sizeof(*e));
   u64 ent_epoch = 0;
   // Several nodes: a lease on this name only (no negative dentries there);
@@ -1142,11 +1285,12 @@ void ReplyEntry(fuse_req_t req, const struct fuse_entry_param &e) {
  * @param ino the inode
  */
 void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
-  u64 epoch = 0;
-  double s = HoldLease(&g_attr, hfs::kLeaseAttr, ino, &epoch, nullptr);
-  const u64 xgen = XattrGen(ino);
+  // The attribute lease is taken by the getattr itself, before it reads.
+  const LeaseMark m = MarkLeases();
+  LeaseAsk ask;
+  ask.flags = hfs::kGetattrLeaseAttr;
   Attr a;
-  const int rc = StatIno(ino, &a);
+  const int rc = StatIno(ino, &a, &ask);
   if (rc != 0) {
     if (rc != ENOENT) {
       std::fprintf(stderr, "clio_cte_fuse: getattr of inode %llu failed: "
@@ -1159,8 +1303,16 @@ void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
   struct stat st;
   ToStat(a, &st);
   st.st_ino = ino;
-  s = std::min(s, LeaseLeft(&g_attr, ino, epoch));
-  if (s > 0.0) NoteXattrs(ino, epoch, xgen, a.has_xattr);
+  double s = 0.0;
+  u64 epoch = 0, xgen = 0;
+  bool xok = false;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m, &epoch);
+    xok = g_xattr_ops == m.xops;
+    xgen = g_attr[ino].xgen;
+  }
+  if (s > 0.0 && xok) NoteXattrs(ino, epoch, xgen, a.has_xattr);
   fuse_reply_attr(req, &st, s);
 }
 

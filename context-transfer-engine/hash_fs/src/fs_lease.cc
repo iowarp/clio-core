@@ -67,9 +67,29 @@ constexpr clio::run::u64 kDaemonIdleMs = 3ull * kMaxDaemonLeaseMs;
 constexpr clio::run::u64 kSlowRevokeMs = 2000;
 }  // namespace
 
+namespace {
+/** Revokes queued, by [kind][owed][own] (CLIO_HASH_FS_STATS_S). */
+std::atomic<clio::run::u64> g_revoke_counts[5][2][2];
+}  // namespace
+
+std::string RevokeCountsLine() {
+  std::string line;
+  for (int k = 1; k < 5; ++k) {
+    for (int o = 0; o < 2; ++o) {
+      for (int w = 0; w < 2; ++w) {
+        const clio::run::u64 n = g_revoke_counts[k][o][w].exchange(0);
+        if (n == 0) continue;
+        line += " k" + std::to_string(k) + (o ? "owed" : "free") +
+                (w ? "own" : "other") + "=" + std::to_string(n);
+      }
+    }
+  }
+  return line;
+}
+
 void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
                                 clio::run::u64 id, const std::string &name,
-                                clio::run::u64 until) {
+                                clio::run::u64 until, bool owe) {
   auto it = daemons_.find(daemon);
   if (it == daemons_.end()) return;  // it left: nothing to tell
   LeaseRevoke r;
@@ -85,11 +105,15 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.own_ = (cur != nullptr && d.pid_ != 0 && cur->task_id_.pid_ == d.pid_ &&
             cur->task_id_.node_id_ == d.node_) ? 1u : 0u;
   const clio::run::u64 seq = r.seq_;
+  if (kind < 5) {
+    g_revoke_counts[kind][owe && cur != nullptr ? 1 : 0][r.own_ ? 1 : 0]
+        .fetch_add(1, std::memory_order_relaxed);
+  }
   it->second.queue_.push_back(std::move(r));
   // Published after the record is queued: a task that sees the new mark
   // finds the record when it takes lease_mu_.
   revoke_seq_.store(seq, std::memory_order_release);
-  if (cur != nullptr) task_revokes_[cur].push_back(seq);
+  if (cur != nullptr && owe) task_revokes_[cur].push_back(seq);
 }
 
 std::vector<clio::run::u64> Runtime::TakeTaskRevokes(
@@ -99,16 +123,38 @@ std::vector<clio::run::u64> Runtime::TakeTaskRevokes(
   if (it == task_revokes_.end()) return {};
   std::vector<clio::run::u64> out = std::move(it->second);
   task_revokes_.erase(it);
+  // Sorted for RevokesPendingLocked's binary search (an earlier unwaited
+  // revoke may be owed after newer ones).
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 
-void Runtime::RevokeAttrLeases(clio::run::u64 id) {
+void Runtime::OwePendingAttrRevokesLocked(clio::run::u64 id) {
+  const clio::run::Task *cur = clio::run::GetCurrentTask().get();
+  if (cur == nullptr) return;
+  for (auto &[daemon, d] : daemons_) {
+    for (const LeaseRevoke &r : d.queue_) {
+      if (r.kind_ == kRevokeAttr && r.id_ == id && r.seq_ > d.acked_) {
+        task_revokes_[cur].push_back(r.seq_);
+      }
+    }
+  }
+}
+
+void Runtime::RevokeAttrLeases(clio::run::u64 id, bool owe) {
   std::lock_guard<std::mutex> g(lease_mu_);
+  // A change that waits also waits for an earlier unwaited revoke of the
+  // same attributes not yet acked: that daemon's lease is already gone from
+  // the table, but its kernel may still hold what the revoke drops.
+  if (owe) OwePendingAttrRevokesLocked(id);
   auto it = attr_leases_.find(id);
   if (it == attr_leases_.end()) return;
   const clio::run::u64 now = SteadyMs();
   for (const auto &[daemon, until] : it->second) {
-    if (until > now) QueueRevokeLocked(daemon, kRevokeAttr, id, "", until);
+    if (until > now) {
+      QueueRevokeLocked(daemon, kRevokeAttr, id, "", until, owe);
+    }
   }
   attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
 }
@@ -340,6 +386,21 @@ clio::run::u32 Runtime::NameLeaseLocked(LeaseTask *task, clio::run::u64 now) {
   task->granted_ms_ = ms;
   leases_live_.store(true, std::memory_order_release);
   return 0;
+}
+
+void Runtime::GrantGetattrLease(GetattrTask *task, clio::run::u64 id) {
+  if (task->lease_daemon_ == 0 ||
+      (task->lease_flags_ & kGetattrLeaseAttr) == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  daemons_[task->lease_daemon_].last_seen_ms_ = now;
+  const clio::run::u32 ms =
+      std::clamp<clio::run::u32>(task->lease_ms_, 1u, kMaxDaemonLeaseMs);
+  attr_leases_[id][task->lease_daemon_] = now + ms;
+  task->attr_ms_ = ms;
+  leases_live_.store(true, std::memory_order_release);
 }
 
 clio::run::TaskResume Runtime::Lease(clio::run::shared_ptr<LeaseTask> &task) {
