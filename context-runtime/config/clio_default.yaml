@@ -1003,6 +1003,11 @@ compose:
     # Redundancy comes from the chain below: compose the replication chimod
     # for a copy on another node; without it, a dead node's directories are
     # unavailable until it returns. hash_fs keeps no standby copy of its own.
+    # hash_fs only: meta_pool_id is the pool the directory blocks go through
+    # (default: next_pool_id). Point it at the persistent core -- or the
+    # replication chimod over it -- to skip the caches: a commit is then one
+    # durable put that no cache copies first, and a full store is ENOSPC.
+    # meta_pool_id: "512.0"
     # metadata_log_path names where the stream log lives:
     #   <path>.stream           -- the stream log (file sizes, appends)
     metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"

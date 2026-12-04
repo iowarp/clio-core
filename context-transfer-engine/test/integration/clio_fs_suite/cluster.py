@@ -561,6 +561,12 @@ class Cluster:
       shm_cache = ''
     fs_mod = ('clio_cte_hash_fs' if self.fs_backend == 'hash'
               else 'clio_cte_filesystem')
+    # hash_fs stores its directory blocks below the caches: straight on the
+    # persistent core (or the replication chimod over it), one durable put
+    # per commit. CLIO_FS_SUITE_META_POOL=0 keeps them on the data chain.
+    if (self.fs_backend == 'hash' and storage and
+        os.environ.get('CLIO_FS_SUITE_META_POOL', '1') != '0'):
+      fs_extra += f'    meta_pool_id: "{fs_next}"\n'
     if single_fs:
       pools = ''  # the namespace lives in the FUSE daemon
       self.single_fs_core_pool = top_id

@@ -105,6 +105,13 @@ struct FilesystemConfig {
 
   clio::run::PoolId next_pool_id_;  ///< data chain pool (required)
   /**
+   * Pool the directory-block blobs (the namespace) are stored through (YAML
+   * `meta_pool_id`). Unset: next_pool_id_. Point it below the caches -- at
+   * the persistent core, or the replication chimod over it -- so every
+   * directory commit is one durable put that no cache layer copies first.
+   */
+  clio::run::PoolId meta_pool_id_;
+  /**
    * Node-local file persisting this container's slice of the namespace
    * (its inode-table blocks and the inodes it is home for). Empty =
    * the namespace is volatile (lost on restart). "~" and $VARS expand; the
@@ -156,6 +163,7 @@ struct FilesystemConfig {
 
   FilesystemConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
+        meta_pool_id_(clio::run::PoolId::GetNull()),
         stream_pool_id_(clio::run::PoolId::GetNull()),
         dir_split_entries_(1024),
         dir_log_compact_bytes_(256ull << 10),
@@ -164,6 +172,7 @@ struct FilesystemConfig {
         data_score_head_pages_(1) {}
   FilesystemConfig(const clio::run::PoolId &pool_id, const FilesystemConfig &other)
       : next_pool_id_(other.next_pool_id_),
+        meta_pool_id_(other.meta_pool_id_),
         metadata_log_path_(other.metadata_log_path_),
         stream_pool_id_(other.stream_pool_id_),
         dir_split_entries_(other.dir_split_entries_),
@@ -178,7 +187,7 @@ struct FilesystemConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, metadata_log_path_, stream_pool_id_, dir_split_entries_,
        case_insensitive_, dir_log_compact_bytes_, data_score_,
-       data_score_head_pages_);
+       data_score_head_pages_, meta_pool_id_);
   }
 
   /**
@@ -206,6 +215,10 @@ struct FilesystemConfig {
       if (node["next_pool_id"]) {
         next_pool_id_ = clio::run::PoolId::FromString(
             node["next_pool_id"].as<std::string>());
+      }
+      if (node["meta_pool_id"]) {
+        meta_pool_id_ = clio::run::PoolId::FromString(
+            node["meta_pool_id"].as<std::string>());
       }
       if (node["metadata_log_path"]) {
         metadata_log_path_ = node["metadata_log_path"].as<std::string>();

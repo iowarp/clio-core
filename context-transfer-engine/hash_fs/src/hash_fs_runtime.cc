@@ -191,6 +191,15 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_RETURN;
   }
   cte_ = clio::cte::core::Client(next_pool_id_);
+  meta_separate_ = !cfg.meta_pool_id_.IsNull() &&
+                   (cfg.meta_pool_id_.major_ != next_pool_id_.major_ ||
+                    cfg.meta_pool_id_.minor_ != next_pool_id_.minor_);
+  meta_ = clio::cte::core::Client(meta_separate_ ? cfg.meta_pool_id_
+                                                 : next_pool_id_);
+  if (meta_separate_) {
+    HLOG(kInfo, "filesystem: directory blocks are stored through pool {} "
+         "(below the data chain's caches)", cfg.meta_pool_id_.ToString());
+  }
   cte_ready_.store(true, std::memory_order_release);
   // Bind a client to our own pool for self-submitted tasks. Use the
   // assigned pool id from the CreateTask (pool_id_ isn't reliable yet here).

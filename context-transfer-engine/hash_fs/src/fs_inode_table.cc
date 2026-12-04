@@ -228,7 +228,7 @@ clio::run::TaskResume Runtime::ReadBlockStandIn(clio::run::u64 dir,
     const auto q = clio::run::PoolQuery::DirectId(
         static_cast<clio::run::ContainerId>(c));
     const clio::cte::core::TagId tag = FsUnpack(dir);
-    auto sz = cte_.AsyncGetBlobSize(tag, TableBlockName(k), q);
+    auto sz = meta_.AsyncGetBlobSize(tag, TableBlockName(k), q);
     CLIO_CO_AWAIT(sz);
     if (TraceDirBlock()) {
       HLOG(kWarning, "[DIRBLOCK] stand-in probe {}/{} on container {} -> {}: "
@@ -237,8 +237,8 @@ clio::run::TaskResume Runtime::ReadBlockStandIn(clio::run::u64 dir,
     }
     if (sz->GetReturnCode() != 0 || sz->size_ == 0) CLIO_CO_RETURN;
     std::string bytes(sz->size_, '\0');
-    auto g = cte_.AsyncGetBlob(tag, TableBlockName(k), 0, bytes.size(), 0u,
-                               bytes.data(), q);
+    auto g = meta_.AsyncGetBlob(tag, TableBlockName(k), 0, bytes.size(), 0u,
+                                bytes.data(), q);
     CLIO_CO_AWAIT(g);
     if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
     if (!DecodeBlockLog(bytes.data(), bytes.size(), out, nullptr) ||
@@ -264,7 +264,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(dir);
-  auto sz = cte_.AsyncGetBlobSize(tag, TableBlockName(k));
+  auto sz = meta_.AsyncGetBlobSize(tag, TableBlockName(k));
   CLIO_CO_AWAIT(sz);
   // Only "no such blob" means the block does not exist. Any other failure
   // (a lost node, a timeout, an unroutable request) must not read as an
@@ -279,12 +279,12 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   std::string bytes(sz->size_, '\0');
-  auto g = cte_.AsyncGetBlob(tag, TableBlockName(k), 0, bytes.size(), 0u,
-                             bytes.data());
+  auto g = meta_.AsyncGetBlob(tag, TableBlockName(k), 0, bytes.size(), 0u,
+                              bytes.data());
   CLIO_CO_AWAIT(g);
   if (g->GetReturnCode() != 0) {
     // Deleted between the two calls (an rmdir dropped it): it is gone.
-    auto again = cte_.AsyncGetBlobSize(tag, TableBlockName(k));
+    auto again = meta_.AsyncGetBlobSize(tag, TableBlockName(k));
     CLIO_CO_AWAIT(again);
     if (again->GetReturnCode() == kCteBlobNotFoundRc ||
         (again->GetReturnCode() == 0 && again->size_ == 0)) {
@@ -352,16 +352,18 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
   // refused non-volatile put then surfaced as a failed mkdir/create (rc 12;
   // IO500 mdtest at 64 and 256 nodes).
   const bool asked_volatile = inode_volatile_only_;
-  auto p = cte_.AsyncPutBlob(tag, TableBlockName(k), 0, blob.bytes_.size(),
-                             blob.bytes_.data(), -1.0f,
-                             MetaCtx(asked_volatile), flags,
-                             clio::run::PoolQuery::Dynamic());
+  auto p = meta_.AsyncPutBlob(tag, TableBlockName(k), 0, blob.bytes_.size(),
+                              blob.bytes_.data(), -1.0f,
+                              MetaCtx(asked_volatile), flags,
+                              clio::run::PoolQuery::Dynamic());
   CLIO_CO_AWAIT(p);
-  if (p->GetReturnCode() != 0 && !asked_volatile) {
+  if (p->GetReturnCode() != 0 && !asked_volatile && !meta_separate_) {
     // No non-volatile tier accepts it: keep it in RAM (lost on restart).
-    p = cte_.AsyncPutBlob(tag, TableBlockName(k), 0, blob.bytes_.size(),
-                          blob.bytes_.data(), -1.0f, MetaCtx(true), flags,
-                          clio::run::PoolQuery::Dynamic());
+    // Not with a metadata pool of its own: that pool is the persistent
+    // store, and a full one is ENOSPC (as on ext4).
+    p = meta_.AsyncPutBlob(tag, TableBlockName(k), 0, blob.bytes_.size(),
+                           blob.bytes_.data(), -1.0f, MetaCtx(true), flags,
+                           clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(p);
     if (p->GetReturnCode() == 0) {
       HLOG(kWarning, "filesystem: no non-volatile CTE tier accepts metadata; "
@@ -1955,9 +1957,9 @@ clio::run::TaskResume Runtime::DropBlock(const FsReq &req, FsResp &resp) {
   // finds it sealed (ENOENT), and no load can bring back the blob's
   // unsealed image in the meantime.
   {
-    auto d = cte_.AsyncDelBlob(FsUnpack(req.dir_id_),
-                               TableBlockName(req.block_),
-                               clio::run::PoolQuery::Dynamic());
+    auto d = meta_.AsyncDelBlob(FsUnpack(req.dir_id_),
+                                TableBlockName(req.block_),
+                                clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(d);
   }
   if (sealed != nullptr) {

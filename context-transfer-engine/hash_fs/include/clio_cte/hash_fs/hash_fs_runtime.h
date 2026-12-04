@@ -357,6 +357,11 @@ class Runtime : public clio::run::Container {
  private:
   // CTE core client this filesystem sits over (set at Create from next_pool_id_).
   clio::cte::core::Client cte_;
+  /** Client for the directory-block blobs (meta_pool_id, else cte_'s pool):
+   *  below the caches, so a commit is one durable put. */
+  clio::cte::core::Client meta_;
+  /** True when meta_ is a pool of its own (no RAM-only fallback there). */
+  bool meta_separate_ = false;
 
   /**
    * Store an inode record at a container: the inode's tag xattr.
