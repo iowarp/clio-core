@@ -135,7 +135,7 @@ fi
 # Device usage sampler: where the data actually lands, every 30 s.
 ( while [ ! -e "$OUT/.stop" ]; do
     for h in $HOSTS; do
-      echo "$(date +%T) $h $(ssh -n -o BatchMode=yes $h "for d in nvme ssd hdd; do printf '%s=%s ' \$d \$(du -smx /mnt/\$d/\$USER 2>/dev/null | cut -f1); done; free -m | awk '/Mem/{printf \"mem_used=%s \", \$3}'; ps -u \$USER -o rss=,comm= | awk '/clio_run|daos_engine|pvfs2-server/{r+=\$1} END{printf \"srv_rss_mb=%d \", r/1024}'; timeout 10 stat -f $MNT >/dev/null 2>&1 && echo mnt=up || echo mnt=DOWN")"
+      echo "$(date +%T) $h $(ssh -n -o BatchMode=yes $h "for d in nvme ssd hdd; do printf '%s=%s ' \$d \$(du -smx /mnt/\$d/\$USER 2>/dev/null | cut -f1); done; free -m | awk '/Mem/{printf \"mem_used=%s \", \$3}'; ps -u \$USER -o rss=,comm= | awk '/clio_run|clio_cte_fuse|daos_engine|pvfs2-server/{r+=\$1} END{printf \"srv_rss_mb=%d \", r/1024}'; timeout 10 stat -f $MNT >/dev/null 2>&1 && echo mnt=up || echo mnt=DOWN")"
     done
     sleep 30
   done > "$OUT/usage.log" 2>&1 ) &

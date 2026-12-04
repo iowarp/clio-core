@@ -11,7 +11,9 @@ Env: CLIO_BIN (build bin dir, required), CLIO_DISK_GB (persistent tier per
 node, default 48), CLIO_LOCAL_ROOT (default /mnt/nvme/$USER/clio_bench;
 the mount is <root>/mnt), CLIO_REPLICATION (none | remote, default none:
 one copy of every byte, as DAOS runs with oclass SX rd_fac:0; remote adds
-the replication chimod's local replica and one remote copy). Prints READY
+the replication chimod's local replica and one remote copy), CLIO_RUNTIME
+(separate | embedded, default separate: embedded runs the runtime inside
+the FUSE daemon, no clio_run). Prints READY
 when every node's mount is up.
 """
 import os
@@ -38,7 +40,8 @@ def make_cluster(backend, run_dir, hosts):
                  profile='persistent', cache='write_back',
                  disk_gb=int(os.environ.get('CLIO_DISK_GB', '48')),
                  local_root=root, fs_backend=backend,
-                 replication=os.environ.get('CLIO_REPLICATION', 'none'))
+                 replication=os.environ.get('CLIO_REPLICATION', 'none'),
+                 runtime=os.environ.get('CLIO_RUNTIME', 'separate'))
 
 
 def main():

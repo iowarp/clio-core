@@ -139,8 +139,16 @@ class Cluster:
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
                ssd_root=None, hdd_root=None, cache='write_back',
-               fs_backend='filesystem', replication='remote'):
+               fs_backend='filesystem', replication='remote',
+               runtime='separate'):
     self.hosts = list(hosts)
+    # 'separate' (default): a clio_run daemon per node, the FUSE daemon its
+    # client over SHM. 'embedded': no clio_run; the FUSE daemon starts the
+    # runtime in-process (CLIO_WITH_RUNTIME=1), composing the pools from the
+    # same server config. Other clients on the node (agents, cte_search)
+    # attach to it as before. An embedded runtime always starts fresh, so
+    # restart/recovery tests do not apply to it.
+    self.runtime = runtime
     # 'remote' (default): the replication chimod sits over the core chain
     # (a local persistent replica plus one copy on the next node), so data
     # survives a node loss. 'none': no replication chimod at all, one copy
@@ -634,7 +642,11 @@ compose:
 
   def start_runtime(self, host, fresh=False):
     """Launch `clio_run start` detached on host. It recovers the node's
-    persistent state; fresh=True passes --fresh (discard it, start empty)."""
+    persistent state; fresh=True passes --fresh (discard it, start empty).
+    With runtime='embedded' the FUSE daemon is the runtime: start it."""
+    if self.runtime == 'embedded':
+      self._launch_fuse(host)
+      return
     log = self.log_path(host, 'runtime')
     args = 'start --fresh' if fresh else 'start'
     # Never start over a daemon that has not finished exiting (see
@@ -689,11 +701,16 @@ compose:
     return False
 
   def runtime_pid(self, host):
+    if self.runtime == 'embedded':
+      return self.fuse_pid(host)
     rc, out = sh(host, 'pgrep -u $USER -f "^[^ ]*[c]lio_run (start|restart)"')
     return [int(x) for x in out.split()] if rc == 0 else []
 
   def stop_runtime(self, host, timeout=60):
     """Graceful `clio_run stop`; falls back to SIGKILL after timeout."""
+    if self.runtime == 'embedded':
+      self.unmount(host)
+      return True
     sh(host, f'{self.env_prefix()} timeout {timeout} '
              f'{self.bin_dir}/clio_run stop', timeout=timeout + 15)
     t0 = time.time()
@@ -720,6 +737,11 @@ compose:
     address space, I/O in flight): a restart in that window failed to bind
     ("Failed to initialize Clio runtime") while runtime_up() saw the dying
     process's socket and reported the node up (reliability6)."""
+    if self.runtime == 'embedded':
+      sh(host, f'pkill -{sig} -u $USER -f "[c]lio_cte_fuse"')
+      if sig == 'KILL':
+        self.force_unmount(host)
+      return
     sh(host, f'pkill -{sig} -u $USER -f "[c]lio_run (start|restart)"')
     if sig != 'KILL':
       return
@@ -731,7 +753,16 @@ compose:
       time.sleep(0.5)
 
   def mount(self, host, timeout=90):
-    """Start clio_cte_fuse on host and wait for a usable mount."""
+    """Start clio_cte_fuse on host and wait for a usable mount. Embedded:
+    start_runtime already launched it (it is the runtime); just wait."""
+    if self.runtime == 'embedded' and self.fuse_pid(host):
+      return self._wait_mount(host, timeout)
+    self._launch_fuse(host)
+    return self._wait_mount(host, timeout)
+
+  def _launch_fuse(self, host):
+    """Start clio_cte_fuse detached on host (embedded: with the runtime
+    in-process, CLIO_WITH_RUNTIME=1)."""
     log = self.log_path(host, 'fuse')
     # Any mount still at the mountpoint is a stale one (dead daemon): the
     # setuid fusermount3 then fails with EACCES on it. Clear it first.
@@ -741,11 +772,15 @@ compose:
         break
       self.force_unmount(host)
       time.sleep(0.5)
+    embed = ' CLIO_WITH_RUNTIME=1' if self.runtime == 'embedded' else ''
     sh(host, f'{self.seal_mnt_cmd()}; echo "=== {time.ctime()} mount" >> {log};'
-             f' {self.env_prefix()} nohup {self._gdb("fuse")}'
+             f' {self.env_prefix()}{embed} nohup {self._gdb("fuse")}'
              f'{self.bin_dir}/clio_cte_fuse '
              f'{self.mnt} -f {os.environ.get("CLIO_SUITE_FUSE_ARGS", "")} '
              f'</dev/null >>{log} 2>&1 &')
+
+  def _wait_mount(self, host, timeout):
+    """Wait until host's mount answers stat."""
     t0 = time.time()
     while time.time() - t0 < timeout:
       rc, _ = sh(host, f'grep -q " {self.mnt} " /proc/self/mountinfo && '

@@ -381,6 +381,12 @@ SINGLE_FS_UNSUP = {}
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
+  ap.add_argument('--runtime', default='separate',
+                  choices=['separate', 'embedded'],
+                  help="'separate' (default): a clio_run daemon per node and "
+                       "the FUSE daemon as its client. 'embedded': the FUSE "
+                       "daemon runs the runtime in-process "
+                       "(CLIO_WITH_RUNTIME=1); always starts fresh.")
   ap.add_argument('--replication', default='remote',
                   choices=['remote', 'none'],
                   help="'remote' (default): replication chimod with a local "
@@ -509,7 +515,7 @@ def main():
                neighborhood=args.neighborhood, local_root=args.local_root,
                ssd_mb=args.ssd_mb, cache=args.cache,
                net_suffix=args.net_suffix, fs_backend=args.fs_backend,
-               replication=args.replication)
+               replication=args.replication, runtime=args.runtime)
   cl.working_set_mb = args.working_set_mb
   cl.probe_silence_s = args.probe_silence_s
   log(f'hosts={hosts} profile={args.profile} '
