@@ -286,6 +286,36 @@ def t_excl_race(ctx):
               f'round {rnd}: loser errors {losers}')
 
 
+@test('xnode_shared_ocreat_race', 'dist', min_nodes=2)
+def t_shared_ocreat(ctx):
+  """IO500 ior-hard's open (#1461): 16 processes on every node
+  open(O_RDWR|O_CREAT) one new name at once, 40 rounds. Every open must
+  succeed and every process on every node must get the same inode."""
+  d = ctx.p('oc')
+  ctx.ok(0, 'mkdir', path=d)
+  n = len(ctx.hosts)
+  _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
+                            None), 'mkdir')
+  rounds, procs = 40, 16
+  start = time.time() + 5.0
+  rs = ctx.all_nodes('shared_ocreat', dirpath=d, rounds=rounds, procs=procs,
+                     start_at=start, timeout=300)
+  bad = [(i, r.get('err')) for i, r in enumerate(rs) if not r.get('ok')]
+  ctx.check(not bad, f'shared_ocreat failed: {bad}')
+  rets = [r['ret'] for r in rs]
+  fails = [(i, f) for i, r in enumerate(rets) for f in r['fails']]
+  ctx.check(not fails, f'{len(fails)} O_CREAT opens failed, e.g. {fails[:6]}')
+  ctx.check(all(len(r['inos']) == procs for r in rets),
+            f'missing process results: {[len(r["inos"]) for r in rets]}')
+  split = []
+  for rnd in range(rounds):
+    seen = {m.get(str(rnd)) for r in rets for m in r['inos']}
+    if len(seen) != 1:
+      split.append((rnd, sorted(str(s) for s in seen)))
+  ctx.check(not split, f'rounds where processes saw different inodes: '
+                       f'{split[:5]}')
+
+
 @test('xnode_mkdir_race', 'dist', min_nodes=2)
 def t_mkdir_race(ctx):
   """mkdir of the same name from every node: exactly one succeeds."""

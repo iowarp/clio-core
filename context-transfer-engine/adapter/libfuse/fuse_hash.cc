@@ -1571,10 +1571,12 @@ void Mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) {
  * @param mode creation mode
  * @param h receives the handle
  * @param created set true when this call created the file
+ * @param opened receives the attributes the inode's home reported at open
+ *        (exists stays false when it reported none); null: not wanted
  * @return 0 or an errno
  */
 int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
-             bool *created) {
+             bool *created, Attr *opened = nullptr) {
   auto t = g_cfs->AsyncOpen(path, static_cast<u32>(flags), mode);
   t.Wait();
   if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
@@ -1583,6 +1585,18 @@ int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
   h->id = t->tag_packed_;
   h->path = path;
   *created = t->created_ != 0;
+  if (opened != nullptr && t->has_attr_ != 0) {
+    opened->exists = true;
+    opened->id = t->ino_;
+    opened->size = t->size_;
+    opened->ctime = t->ctime_;
+    opened->mtime = t->mtime_;
+    opened->atime = t->atime_;
+    opened->uid = t->uid_;
+    opened->gid = t->gid_;
+    opened->mode = t->attr_mode_;
+    opened->nlink = t->nlink_;
+  }
   if ((flags & O_TRUNC) != 0 && !*created) {
     const int rc = Truncate(path, h->id, 0);
     if (rc != 0) {
@@ -1806,6 +1820,55 @@ void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   }
 }
 
+/**
+ * The entry for a file this daemon just opened, built from what its home
+ * reported at open (#1461). Used when resolving the name afterwards does not
+ * find that file: the open went to the name's authority, while the stat is
+ * answered at this node's container, whose copy of the directory may not yet
+ * hold a name another node's create published a moment ago. No lease backs
+ * it, so the kernel caches neither the name nor the attributes.
+ * @param parent the directory
+ * @param path the file's path
+ * @param a the attributes the open returned
+ * @param e receives the entry
+ */
+void EntryFromOpen(fuse_ino_t parent, const std::string &path, const Attr &a,
+                   struct fuse_entry_param *e) {
+  std::memset(e, 0, sizeof(*e));
+  const fuse_ino_t ino = ToIno(a.id);
+  e->ino = ino;
+  e->generation = 1;
+  ToStat(a, &e->attr);
+  e->attr_timeout = 0.0;
+  e->entry_timeout = 0.0;
+  Intern(ino, parent, path, false);
+}
+
+/**
+ * Resolve the entry of a file Create opened. An open with O_CREAT never
+ * fails with ENOENT once the open succeeded: a resolve that misses the file,
+ * or finds another inode under the name, yields to the open's own answer.
+ * @param parent the directory
+ * @param path the file's path
+ * @param opened the attributes the open returned (exists false: none)
+ * @param e receives the entry
+ * @return 0 or an errno
+ */
+int ResolveCreated(fuse_ino_t parent, const std::string &path,
+                   const Attr &opened, struct fuse_entry_param *e) {
+  int rc = Resolve(parent, path, e);
+  const bool missed = rc == ENOENT || (rc == 0 && e->ino == 0);
+  const bool other = rc == 0 && e->ino != 0 && opened.exists &&
+                     e->ino != ToIno(opened.id);
+  if ((missed || other) && opened.exists) {
+    if (other) ForgetMany({{e->ino, 1}});
+    EntryFromOpen(parent, path, opened, e);
+    return 0;
+  }
+  if (rc == 0 && e->ino == 0) rc = ENOENT;
+  return rc;
+}
+
 /** create: open with O_CREAT and reply with the new entry. */
 void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
             struct fuse_file_info *fi) {
@@ -1814,13 +1877,12 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
   DirOp op(parent);
   auto *h = new Handle();
   bool created = false;
+  Attr opened;
   int rc = OpenPath(path, ModuleFlags(fi->flags) | O_CREAT,
-                    (mode & ~fuse_req_ctx(req)->umask) & 07777u, h, &created);
+                    (mode & ~fuse_req_ctx(req)->umask) & 07777u, h, &created,
+                    &opened);
   struct fuse_entry_param e;
-  if (rc == 0) {
-    rc = Resolve(parent, path, &e);
-    if (rc == 0 && e.ino == 0) rc = ENOENT;
-  }
+  if (rc == 0) rc = ResolveCreated(parent, path, opened, &e);
   if (rc != 0) {
     if (h->fh != 0) {
       auto c = g_cfs->AsyncClose(h->fh);

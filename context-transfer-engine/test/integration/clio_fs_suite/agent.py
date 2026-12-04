@@ -841,6 +841,47 @@ print(json.dumps({'fails': fails, 'secs': time.time() - t0}))
     return {'ops': procs * count, 'secs': time.time() - t0,
             'fails': fails[:20], 'nfails': len(fails)}
 
+  def op_shared_ocreat(self, dirpath, rounds, procs, start_at, gap_s=0.4):
+    """IO500 ior-hard's open pattern (#1461): `procs` processes on this node
+    open(O_RDWR|O_CREAT) the same new name r{r} at the same instant, round
+    after round. Round r starts at wall time start_at + r * gap_s on every
+    node, so all nodes race on one name. Returns, per round, the inode each
+    process got, and every failure (O_CREAT on an existing parent must never
+    fail)."""
+    script = r'''
+import os, sys, json, time
+d, rounds, start, gap = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+inos, fails = {}, []
+for r in range(rounds):
+  t = start + r * gap
+  while True:
+    left = t - time.time()
+    if left <= 0: break
+    time.sleep(min(left, 0.01))
+  path = os.path.join(d, f'r{r}')
+  try:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+    inos[r] = os.fstat(fd).st_ino
+    os.close(fd)
+  except OSError as e:
+    fails.append([r, os.strerror(e.errno)])
+print(json.dumps({'inos': inos, 'fails': fails}))
+'''
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath,
+                            str(rounds), str(start_at), str(gap_s)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for _ in range(procs)]
+    inos, fails = [], []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        j = json.loads(out.decode())
+        inos.append(j['inos'])
+        fails += j['fails']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        fails.append([-1, (err or out).decode()[-300:]])
+    return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
+
   def op_fstat_after_write(self, dirpath, procs=8, count=400, seed=0):
     """git checkout's pattern from `procs` processes at once: write a file
     of 16-64 KiB in 16 KiB chunks, fstat the descriptor before close, stat
