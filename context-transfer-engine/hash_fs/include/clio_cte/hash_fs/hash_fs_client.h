@@ -1019,8 +1019,9 @@ class Client : public clio::cte::core::Client {
 
   /**
    * fsync every filesystem container's system records (SyncMeta,
-   * broadcast): the namespace half of fsync/fsyncdir. A container on a lost
-   * node does not fail it.
+   * broadcast). fsync/fsyncdir no longer call it: the SyncTag broadcasts in
+   * SyncDurable already sync every core WAL shard, and the other records
+   * are durable at ack. A container on a lost node does not fail it.
    * @return 0 or -EIO
    */
   int SyncMetaDurable();

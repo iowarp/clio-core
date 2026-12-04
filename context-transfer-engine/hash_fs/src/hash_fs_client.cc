@@ -579,9 +579,17 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   if (FsyncDeferred()) return 0;
   rc = SyncFileSize(tag);
   if (rc != 0) return rc;
-  rc = SyncTagWindow(TagOfPath(dir, /*want_dir=*/true));
-  if (rc != 0) return rc;
-  return SyncMetaDurable();
+  // No SyncMeta broadcast (it was SyncTag of each container's system tag).
+  // What it covered is already durable here:
+  // - the id reservation is a tag xattr: its WAL record reaches the kernel
+  //   before any id it covers is minted (EnsureIdReserve), and the SyncTag
+  //   broadcasts above and below fdatasync every core container's WAL
+  //   shards (core Runtime::SyncTag -> SyncLogs), the system tag's included;
+  // - directory blocks are durable delta frames before a change is acked
+  //   (ba1e2ce4a), inode records are xattrs replicated before the ack;
+  // - the orphan list is written by a drain tick that SyncMeta never forced;
+  //   it only bounds storage leaked by a crash.
+  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true));
 }
 
 int Client::SyncMetaDurable() {
