@@ -7,7 +7,8 @@
 #   clio/deploy.sh) ; others -> hdd | nvme
 # Deploys with <system>/deploy.sh, runs IO500 with PPN ranks/node on every
 # host, records per-device usage, tears down with <system>/teardown.sh.
-# Knobs: PPN (16), STONEWALL (300), DATASET_GB (40, per node; bounds every
+# Knobs: PPN (16), STONEWALL (300), IO500_VERBOSITY (1; >=3 makes IOR print
+# every data-check mismatch with its offset and expected vs got), DATASET_GB (40, per node; bounds every
 # phase so a full stonewall cannot write more than the tiers hold),
 # MDTEST_EASY_N / MDTEST_HARD_N (files per rank caps), IO500_EXTRA_INI.
 set -uo pipefail
@@ -97,7 +98,7 @@ resultdir = $OUT/results
 timestamp-resultdir = FALSE
 api = POSIX
 drop-caches = FALSE
-verbosity = 1
+verbosity = ${IO500_VERBOSITY:-1}
 [debug]
 stonewall-time = $SW
 [ior-easy]
