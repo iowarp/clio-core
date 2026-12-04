@@ -148,16 +148,8 @@ clio::run::TaskResume Runtime::DiscardInodeRecord(
     inode_dirty_seq_.erase(packed);
   }
   // Best effort: a leftover record names nothing.
+  // (The replication chimod drops its successor copies with it.)
   CLIO_CO_AWAIT(RecDelAt(packed, InodeRecQuery(packed)));
-  if (NumContainers() > 1) {
-    // And its mirror on the home's successor (StoreInodeRec).
-    const clio::run::u32 succ = (InodeHome(packed) + 1) % NumContainers();
-    if (succ != InodeOwner(packed)) {
-      CLIO_CO_AWAIT(RecDelAt(packed, clio::run::PoolQuery::DirectId(
-                                         static_cast<clio::run::ContainerId>(
-                                             succ))));
-    }
-  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -184,8 +176,9 @@ clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
   ino.tag_id_ = FsUnpack(req.id_);
   ino.type_ = kFsTypeFile;
   ino.mode_ = req.mode_;
-  // Stored here and mirrored on the successor before anything is answered;
-  // this container owns the id, so the inode is resident afterwards.
+  // Stored here (and copied to the successor by the replication chimod,
+  // when one is configured) before anything is answered; this container
+  // owns the id, so the inode is resident afterwards.
   CLIO_CO_AWAIT(CreateInodeRecord(ino, rc));
   if (rc != 0) CLIO_CO_RETURN;
   FsReq o;
@@ -317,54 +310,15 @@ clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-bool Runtime::SerialMirror() {
-  static const bool v = [] {
-    const char *e = std::getenv("CLIO_FS_SERIAL_MIRROR");
-    return e != nullptr && *e == '1';
-  }();
-  return v;
-}
-
-void Runtime::SendInodeMirror(clio::run::u64 packed, const std::string &rec,
-                              MirrorFutures *out) {
-  const clio::run::u32 n = NumContainers();
-  if (n <= 1) return;
-  // Mirror the record on the home's first successor: that is the node
-  // failover hands the inode to while the home is down, and it can only
-  // serve (stat, truncate, fsync an open file) what it has a record of.
-  // Tag xattrs are not blobs, so the replication chimod never copies them.
-  // Skipped when the successor is where it was just stored (it is the
-  // stand-in now). Best effort: a missed mirror costs availability during
-  // the next outage, never correctness (EnsureInode takes the newer).
-  const clio::run::u32 succ = (InodeHome(packed) + 1) % n;
-  if (succ == InodeOwner(packed) ||
-      !clio::cte::core::ContainerNodeAlive(pool_id_, succ)) {
-    return;
-  }
-  const auto where = clio::run::PoolQuery::DirectId(
-      static_cast<clio::run::ContainerId>(succ));
-  out->xattr_.push_back(
-      cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where));
-}
-
 clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
                                              const std::string &rec,
                                              int &rc) {
   CLIO_TASK_BODY_BEGIN
   const unsigned long long ev_s0 = ev::Now();
-  // The mirror (best effort, for a stand-in) goes out with the primary
-  // store rather than after it: the two are independent, and awaiting them
-  // in turn put the store's whole latency in front of every create's
-  // mirror round trip. CLIO_FS_SERIAL_MIRROR=1 restores the order.
-  MirrorFutures mirror;
-  if (!SerialMirror()) SendInodeMirror(packed, rec, &mirror);
+  // A copy for failover, when one is configured, is the replication
+  // chimod's job (it mirrors tag xattrs to the owner's successors).
   CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, rc));
-  const unsigned long long ev_s1 = ev::Now();
-  ev::Span(ev::kFsInoStore, ev_s0, ev_s1);
-  if (rc == 0 && SerialMirror()) SendInodeMirror(packed, rec, &mirror);
-  for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
-  // Only when a mirror was sent (send -> reply).
-  if (!mirror.empty()) ev::Span(ev::kFsInoMirror, ev_s1, ev::Now());
+  ev::Span(ev::kFsInoStore, ev_s0, ev::Now());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -380,15 +334,9 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
   // now, before the store and pushes that precede the ack.
   BumpDirGen(packed);
   const clio::run::u64 t_store = SteadyMs();
-  // The mirror (best effort, for a stand-in) is sent with the store, not
-  // after it (see StoreInodeRec). Its result is not an error.
-  MirrorFutures mirror;
-  if (!SerialMirror()) SendInodeMirror(packed, rec, &mirror);
   CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, src));
   const clio::run::u64 t_push = SteadyMs();
-  // The record is stored here. The holders' pushes go out now and are
-  // awaited with the mirror.
-  if (src == 0 && SerialMirror()) SendInodeMirror(packed, rec, &mirror);
+  // The record is stored here. The holders' pushes go out now.
   if (TraceInode()) {
     std::string hs;
     for (const auto &hv : holders) {
@@ -412,12 +360,10 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
     }
     CLIO_CO_AWAIT(PushToHolders(kShardInodePush, r, hs, ls, gone));
   }
-  // Still awaited before the caller acknowledges the change.
-  for (auto &m : mirror.xattr_) CLIO_CO_AWAIT(m);
   const clio::run::u64 t_done = SteadyMs();
   if (t_done - t_store >= kSlowCloseMs) {
     HLOG(kWarning, "filesystem: inode {} record took {} ms to store (rc {}) "
-         "and {} ms to mirror and push to {} holder(s)", packed,
+         "and {} ms to push to {} holder(s)", packed,
          t_push - t_store, src, t_done - t_push, holders.size());
   }
   CLIO_CO_RETURN;
@@ -939,7 +885,7 @@ clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
     // this: no stand-in served it since.)
     // While this node was down (or cut off) its successor served the inode
     // and stored every record it wrote -- creates included -- in ITS core:
-    // tag xattrs are not blobs, so replication never hands them back. Left
+    // replication copies tag xattrs but never hands them back. Left
     // there, a file created during the outage vanishes once this home is
     // back, and a change made there is undone. Take the stand-in's record
     // when it is newer and keep it here.
@@ -959,7 +905,8 @@ clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
       *rec = theirs;
       *found = true;
     }
-    // The successor's copy stays: it is the mirror the next outage needs.
+    // The successor's copy stays: the replication chimod's copy for the
+    // next outage.
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

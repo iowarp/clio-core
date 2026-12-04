@@ -161,6 +161,45 @@ bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
 // Writes
 // ===========================================================================
 
+clio::run::TaskResume Runtime::TagXattr(
+    clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u32 op = task->op_;
+  const bool copied = op == clio::cte::core::kTagXattrSet ||
+                      op == clio::cte::core::kTagXattrDel;
+  // Taken before the core runs on this task object.
+  const TagId tag = task->tag_id_;
+  const std::string key = task->key_.str();
+  const std::string value = copied ? task->value_.str() : std::string();
+  CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
+                              task.template Cast<clio::run::Task>()));
+  if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
+    CLIO_CO_RETURN;
+  }
+  {
+    // The copies take the change unconditionally (upsert / absent-is-fine):
+    // the create/replace/must-exist checks were the primary's. A dead
+    // holder misses it, which costs availability in the next outage, not
+    // correctness: the returning owner keeps the newer record.
+    const clio::run::u32 n = NumContainers();
+    for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
+         ++i) {
+      const clio::run::u32 c = (container_id_ + i) % n;
+      if (!ContainerAlive(c)) continue;
+      const auto where =
+          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
+      auto f = op == clio::cte::core::kTagXattrSet
+                   ? GetCoreClient()->AsyncTagSetXattr(tag, key, value, 0,
+                                                       where)
+                   : GetCoreClient()->AsyncTagDelXattr(tag, key, 0, where);
+      CLIO_CO_AWAIT(f);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+
 clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
                                            clio::run::u64 off,
                                            clio::run::u64 size,

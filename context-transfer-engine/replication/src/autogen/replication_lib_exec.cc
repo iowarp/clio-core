@@ -35,6 +35,7 @@ namespace clio::cte::replication {
   X(kDelBlob, clio::cte::core::DelBlobTask, DelBlob) \
   X(kTruncateBlob, clio::cte::core::TruncateBlobTask, TruncateBlob) \
   X(kSyncTag, clio::cte::core::SyncTagTask, SyncTag) \
+  X(kTagXattr, clio::cte::core::TagXattrTask, TagXattr) \
   X(kHandoffPull, HandoffPullTask, HandoffPull) \
   X(kHandoffSweep, HandoffSweepTask, HandoffSweep)
 

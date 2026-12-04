@@ -166,6 +166,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  does not also move primaries that have a durable replica (#1143). */
   clio::run::TaskResume SyncTag(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
+  /** Interposed tag xattr op (Method::kTagXattr): runs on the core here;
+   *  a set or delete that succeeds is then applied to the copies on the
+   *  next remote_copies_ live containers, so a stand-in for a dead owner
+   *  holds the owner's tag xattrs (hash_fs inode records). Gets and lists
+   *  are read from this container only. */
+  clio::run::TaskResume TagXattr(
+      clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task);
 
   // ---- Container virtuals (defined in autogen/replication_lib_exec.cc) ----
   /** Recovering start (a plain `clio_run start`): Create pulls the handoff. */

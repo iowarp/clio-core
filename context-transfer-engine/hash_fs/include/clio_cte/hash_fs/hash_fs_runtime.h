@@ -357,12 +357,6 @@ class Runtime : public clio::run::Container {
  private:
   // CTE core client this filesystem sits over (set at Create from next_pool_id_).
   clio::cte::core::Client cte_;
-  /** A record mirror's pending sends (core xattr sets). */
-  struct MirrorFutures {
-    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> xattr_;
-    /** @return true when nothing was sent */
-    bool empty() const { return xattr_.empty(); }
-  };
 
   /**
    * Store an inode record at a container: the inode's tag xattr.
@@ -942,13 +936,6 @@ class Runtime : public clio::run::Container {
    * @return true when equal
    */
   static bool SameAttr(const FsAttr &a, const FsAttr &b);
-
-  /**
-   * Whether an inode record's mirror waits for its primary store
-   * (CLIO_FS_SERIAL_MIRROR=1); by default both are sent together.
-   * @return true for the serial order
-   */
-  static bool SerialMirror();
 
   /** Renewal period of cached copies (us, kShardRenewTick). */
   static constexpr double kRenewPeriodUs = 2000000.0;
@@ -2160,21 +2147,8 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume StoreInodeRecPrimary(clio::run::u64 packed,
                                              const std::string &rec, int &rc);
   /**
-   * StoreInodeRec's second half, not awaited: send the record's mirror to
-   * the home's first successor, when there is one to send it to (more than
-   * one container, the successor alive and not the container the record was
-   * just stored on). The caller awaits what is appended; the result is not
-   * an error (the mirror is best effort).
-   * @param packed the inode's packed tag id
-   * @param rec the encoded record
-   * @param out the mirror's future is appended (nothing when not sent)
-   */
-  void SendInodeMirror(clio::run::u64 packed, const std::string &rec,
-                       MirrorFutures *out);
-  /**
-   * FlushInodes' work on one inode: store its record here, then mirror it
-   * on the successor and push the attributes to its holders at the same
-   * time; all three have completed when this returns.
+   * FlushInodes' work on one inode: store its record here, then push the
+   * attributes to its holders; both have completed when this returns.
    * @param packed the inode's packed tag id
    * @param rec the encoded record
    * @param push the encoded attribute push (kShardInodePush payload)
