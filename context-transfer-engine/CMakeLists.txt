@@ -81,6 +81,16 @@ else()
     message(STATUS "CTE: hash_fs chimod disabled (use -DCLIO_CTE_ENABLE_HASH_FS=ON)")
 endif()
 
+# shm_hashfs -- hash_fs with the file data path in the client process,
+# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_hash)
+option(CLIO_CTE_ENABLE_SHM_HASHFS "Build the shm_hashfs library" ON)
+if(CLIO_CTE_ENABLE_SHM_HASHFS AND CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE: building shm_hashfs")
+    add_subdirectory(shm_hashfs)
+else()
+    message(STATUS "CTE: shm_hashfs disabled (needs CLIO_CTE_ENABLE_HASH_FS)")
+endif()
+
 # Add the filesystem ChiMod (a filesystem interface over the CTE; the I/O
 # interceptors delegate to it). Default OFF while scaffolding (#552) so the
 # in-progress chimod can't break the default build; flip ON to develop it.

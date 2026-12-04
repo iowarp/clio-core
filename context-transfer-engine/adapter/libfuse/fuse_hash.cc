@@ -173,6 +173,9 @@ struct fuse_session *g_se = nullptr;
 u64 g_root_id = 0;
 bool g_multi = true;
 bool g_writeback = false;
+/** A file data path in this process (CLIO_FS_BACKEND=shm_hash); empty
+ *  members keep the Read/Write task path. */
+DataHooks g_data;
 
 std::mutex g_mu;  ///< guards g_nodes, g_attr, g_ent, g_dirops
 std::unordered_map<fuse_ino_t, Node> g_nodes;
@@ -971,6 +974,10 @@ int Stat(const std::string &what, Attr *a, LeaseAsk *ask = nullptr) {
   a->mode = t->mode_;
   a->nlink = t->nlink_;
   a->has_xattr = t->has_xattr_ != 0;
+  if (g_data.adjust && !a->is_dir && !a->is_symlink) {
+    // Bytes this process wrote and has not published yet (shm_hash).
+    g_data.adjust(a->id, &a->size, &a->mtime);
+  }
   return 0;
 }
 
@@ -1488,8 +1495,15 @@ int ApplySetAttr(const std::string &path, fuse_ino_t ino, struct stat *attr,
     if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
   }
   if (to_set & FUSE_SET_ATTR_SIZE) {
+    if (g_data.publish) {
+      // Land what this process buffered first: a page flushed after the
+      // truncate would bring cut bytes back.
+      const int prc = g_data.publish(ToId(ino));
+      if (prc != 0) return prc;
+    }
     const int rc = Truncate(path, ToId(ino), static_cast<u64>(attr->st_size));
     if (rc != 0) return rc;
+    if (g_data.truncated) g_data.truncated(ToId(ino));
   }
   u32 tflags = 0;
   u64 at = 0, mt = 0;
@@ -1977,6 +1991,17 @@ u32 WriteOnce(u64 fh, u64 tag, u64 off, const ctp::ipc::FullPtr<char> &buf,
 void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
           struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  if (g_data.read) {
+    thread_local std::vector<char> rbuf;
+    if (rbuf.size() < size) rbuf.resize(size);
+    const int rc = g_data.read(h->id, static_cast<u64>(off), size, rbuf.data());
+    if (rc != 0) {
+      fuse_reply_err(req, rc);
+    } else {
+      fuse_reply_buf(req, rbuf.data(), size);
+    }
+    return;
+  }
   auto *ipc = CLIO_IPC;
   ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
   if (buf.IsNull()) {
@@ -2024,6 +2049,16 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
       return;
     }
   }
+  if (g_data.write) {
+    u64 n = 0;
+    const int rc = g_data.write(h->id, static_cast<u64>(off), data, size, &n);
+    if (rc != 0) {
+      fuse_reply_err(req, rc == ENOSPC ? ENOSPC : EIO);
+    } else {
+      fuse_reply_write(req, static_cast<size_t>(n));
+    }
+    return;
+  }
   auto *ipc = CLIO_IPC;
   ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
   if (buf.IsNull()) {
@@ -2059,14 +2094,21 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
   fuse_reply_write(req, static_cast<size_t>(n));
 }
 
-/** flush: nothing to do (writes are synchronous). */
-void Flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *) {
+/** flush: nothing to do (writes are synchronous), or, with a data path in
+ *  this process, land the pages and publish the size (close-to-open). */
+void Flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
+  if (g_data.publish && fi != nullptr && fi->fh != 0) {
+    fuse_reply_err(req, g_data.publish(reinterpret_cast<Handle *>(fi->fh)->id));
+    return;
+  }
   fuse_reply_err(req, 0);  // writes are synchronous; fsync is durability
 }
 
 /** release: close the module handle. */
 void Release(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  // Writes after the last flush (mmap writeback) still publish.
+  if (g_data.publish) g_data.publish(h->id);
   auto c = g_cfs->AsyncClose(h->fh);
   c.Wait();
   delete h;
@@ -2082,6 +2124,13 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
     return;
   }
   const u64 id = h != nullptr ? h->id : ToId(ino);
+  if (g_data.publish) {
+    const int prc = g_data.publish(id);
+    if (prc != 0) {
+      fuse_reply_err(req, prc);
+      return;
+    }
+  }
   const int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path));
   fuse_reply_err(req, rc < 0 ? -rc : rc);
 }
@@ -2443,6 +2492,10 @@ bool BindPool() {
  */
 bool MountFs() {
   if (!BindPool()) return false;
+  if (g_data.bind && !g_data.bind(g_cfs)) {
+    std::fprintf(stderr, "clio_cte_fuse: the data path refused the mount\n");
+    return false;
+  }
   Attr root;
   if (Stat("/", &root) != 0 || !root.is_dir) {
     std::fprintf(stderr, "clio_cte_fuse: hash_fs has no root directory\n");
@@ -2522,6 +2575,13 @@ int RunLoopMt(int clone_fd, unsigned max_threads) {
 
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions) {
+  return MainWithHooks(argc, argv, max_threads, default_permissions,
+                       DataHooks());
+}
+
+int MainWithHooks(int argc, char *argv[], unsigned max_threads,
+                  bool default_permissions, const DataHooks &hooks) {
+  g_data = hooks;
   // An allocated copy: fuse_opt_add_arg only appends to one.
   struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
   for (int i = 0; i < argc; ++i) fuse_opt_add_arg(&args, argv[i]);

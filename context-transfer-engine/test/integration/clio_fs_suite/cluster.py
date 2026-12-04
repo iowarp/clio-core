@@ -253,8 +253,10 @@ class Cluster:
     if self.fs_backend == 'single_fs':
       e['CLIO_FS_BACKEND'] = 'single_fs'
       e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
-    if self.fs_backend == 'hash':
-      e['CLIO_FS_BACKEND'] = 'hash'
+    if self.fs_backend in ('hash', 'shm_hash'):
+      # shm_hash: the hash_fs module with the file data path in the FUSE
+      # daemon, through the shm write-through cache (shm_hashfs).
+      e['CLIO_FS_BACKEND'] = self.fs_backend
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -567,12 +569,12 @@ class Cluster:
       top_id = '568.0'
     else:
       shm_cache = ''
-    fs_mod = ('clio_cte_hash_fs' if self.fs_backend == 'hash'
+    fs_mod = ('clio_cte_hash_fs' if self.fs_backend in ('hash', 'shm_hash')
               else 'clio_cte_filesystem')
     # hash_fs stores its directory blocks below the caches: straight on the
     # persistent core (or the replication chimod over it), one durable put
     # per commit. CLIO_FS_SUITE_META_POOL=0 keeps them on the data chain.
-    if (self.fs_backend == 'hash' and storage and
+    if (self.fs_backend in ('hash', 'shm_hash') and storage and
         os.environ.get('CLIO_FS_SUITE_META_POOL', '1') != '0'):
       fs_extra += f'    meta_pool_id: "{fs_next}"\n'
     if single_fs:

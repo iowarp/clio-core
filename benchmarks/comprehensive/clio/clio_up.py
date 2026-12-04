@@ -29,7 +29,7 @@ from cluster import Cluster, parallel, sh  # noqa: E402
 def make_cluster(backend, run_dir, hosts):
   """Cluster with the suite's persistent write-back profile.
 
-  @param backend   hash | filesystem | single_fs
+  @param backend   hash | shm_hash | filesystem | single_fs
   @param run_dir   NFS directory for the config and daemon logs
   @param hosts     node names (the 40 GbE names are derived by Cluster)
   @return a Cluster object (not yet started)

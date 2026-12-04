@@ -41,7 +41,48 @@
 #ifndef CLIO_CTE_FUSE_HASH_H_
 #define CLIO_CTE_FUSE_HASH_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+namespace clio::cte::hash_fs {
+class Client;
+}  // namespace clio::cte::hash_fs
+
 namespace clio::cte::fuse::hash {
+
+/**
+ * A file data path run in this process in place of hash_fs Read/Write tasks
+ * (CLIO_FS_BACKEND=shm_hash: fuse_shm_hash.cc). Empty members keep the task
+ * path. Ids are packed inode ids; return values are 0 or an errno.
+ */
+struct DataHooks {
+  /** After the pools are bound; false refuses the mount. */
+  std::function<bool(clio::cte::hash_fs::Client *)> bind;
+  /** Write `size` bytes at `off`; *n receives the bytes written. */
+  std::function<int(uint64_t id, uint64_t off, const char *data, size_t size,
+                    uint64_t *n)> write;
+  /** Read `size` bytes at `off` into dst (holes and past-end as zeros). */
+  std::function<int(uint64_t id, uint64_t off, size_t size, char *dst)> read;
+  /** Land written pages and publish the size (close, fsync, truncate). */
+  std::function<int(uint64_t id)> publish;
+  /** Raise a stat's size and mtime to what is written but unpublished. */
+  std::function<void(uint64_t id, uint64_t *size, uint64_t *mtime_ns)> adjust;
+  /** A truncate through this process set the size at the home. */
+  std::function<void(uint64_t id)> truncated;
+};
+
+/**
+ * Main with a file data path in this process (see DataHooks).
+ * @param argc argument count
+ * @param argv fuse arguments (options and the mount point)
+ * @param max_threads FUSE worker threads (0: libfuse's default)
+ * @param default_permissions let the kernel check permission bits
+ * @param hooks the data path
+ * @return the process exit code
+ */
+int MainWithHooks(int argc, char *argv[], unsigned max_threads,
+                  bool default_permissions, const DataHooks &hooks);
 
 /** @return true when CLIO_FS_BACKEND=hash */
 bool Requested();
