@@ -38,13 +38,13 @@
  * The kernel is the cache. Every operation is a task to this node's hash_fs
  * container (hash_fs keeps no shared memory), and the kernel keeps what the
  * container leases to this daemon:
- *   - a dentry for as long as the directory's kLeaseEntries lease (a
- *     negative one only on a one-node volume: on several, a create
- *     elsewhere would have to invalidate it under the directory's kernel
- *     lock, which a create of ours there may hold while it waits for that
- *     revoke's ack -- so entry revokes for names the kernel holds no dentry
- *     for are acked without touching the kernel), attributes for as long as
- *     the inode's kLeaseAttr lease;
+ *   - a dentry, positive or negative, for as long as its lease: the
+ *     directory's kLeaseEntries on one node, the name's kLeaseName on
+ *     several (a create elsewhere revokes only the holders of that name;
+ *     entry revokes for names the kernel holds no dentry for are acked
+ *     without touching the kernel, and one that lands while an operation of
+ *     ours holds the directory is applied when it ends), attributes for as
+ *     long as the inode's kLeaseAttr lease;
  *   - inode paths as parent links, so a moved directory moves everything
  *     the kernel holds under it;
  *   - file pages across opens (keep_cache) only while the file's attribute
@@ -194,12 +194,12 @@ struct DeferredName {
 /** Entry revokes that arrived while a mutation of ours held the directory. */
 std::unordered_map<fuse_ino_t, std::vector<DeferredName>> g_deferred;
 /**
- * Names the kernel may hold a dentry for, per directory: every positive
- * entry replied, and every name this daemon removed or renamed away (the
- * kernel keeps a negative dentry for the rest of the old timeout). On
- * several nodes lookups never leave a negative dentry, so an entry revoke
- * for a name not here has nothing to invalidate -- in particular a create
- * elsewhere -- and is acked without taking the directory's kernel lock
+ * Names the kernel may hold a dentry for, per directory: every entry
+ * replied (positive, or negative under the name's lease), and every name
+ * this daemon removed or renamed away (the kernel keeps a negative dentry
+ * for the rest of the old timeout). An entry revoke for a name not here has
+ * nothing to invalidate -- in particular a create elsewhere of a name never
+ * looked up here -- and is acked without taking the directory's kernel lock
  * (which a create of ours in that directory may hold while it waits for
  * this very ack). A superset is safe; it is dropped with the directory.
  */
@@ -1039,7 +1039,7 @@ void FlushDeferred(fuse_ino_t dir) {
         }
       }
       // Our operation's reply is recorded by now: a name the kernel still
-      // holds no dentry for (no negative ones on several nodes) needs none.
+      // holds no dentry for (every one it holds is recorded) needs none.
       if (!kernel_has) continue;
       // A directory: only another node's move of it is dropped (the kernel
       // cannot splice it in at its new place while the old alias stands).
@@ -1160,13 +1160,36 @@ double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, const LeaseMark &m,
 }
 
 /**
+ * Reply an absent name on several nodes as a negative dentry, cached for as
+ * long as the name's lease covers it. The lease is on the name whether or
+ * not it exists, so a create of it anywhere revokes it before that create
+ * is acknowledged, and the revoke drops the negative dentry. The name is
+ * recorded as held before the lease left is read: a revoke landing after
+ * the read then finds it and invalidates it; one landing before zeroes it.
+ * @param parent the directory
+ * @param leaf the name
+ * @param held_s HoldNameLease's seconds
+ * @param epoch HoldNameLease's epoch
+ * @param e receives the negative entry (ino 0)
+ * @return 0
+ */
+int NegativeLeased(fuse_ino_t parent, const std::string &leaf, double held_s,
+                   u64 epoch, struct fuse_entry_param *e) {
+  if (held_s <= 0.0) return 0;  // entry_timeout 0: nothing cached
+  NoteKernelName(parent, leaf.c_str());
+  e->entry_timeout = std::min(held_s, NameLeaseLeft(parent, leaf, epoch));
+  return 0;
+}
+
+/**
  * Resolve a name on several nodes: the name's lease, then one getattr at
  * this node's container that also takes the inode's attribute lease before
  * it reads the attributes (one round trip, not a lease call and a second
  * stat).
  * @param parent the directory
  * @param path the name's full path
- * @param e receives the entry (ino 0: absent; no negative dentries here)
+ * @param e receives the entry (ino 0: absent, a negative dentry under the
+ *        name lease)
  * @return 0 or an errno
  */
 int ResolveLeased(fuse_ino_t parent, const std::string &path,
@@ -1183,7 +1206,7 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
   ask.flags = hfs::kGetattrLeaseAttr;
   Attr a;
   const int rc = Stat(path, &a, &ask);
-  if (rc == ENOENT) return 0;  // entry_timeout 0: nothing cached
+  if (rc == ENOENT) return NegativeLeased(parent, leaf, held_s, name_epoch, e);
   if (rc != 0) return rc;
   const fuse_ino_t ino = ToIno(a.id);
   double attr_s = 0.0;
