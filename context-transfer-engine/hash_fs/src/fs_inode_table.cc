@@ -723,6 +723,8 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   // itself writes nothing.
   slot->blob_image_due_ = lrc != 0 || log.NeedsImage();
   slot->blob_log_bytes_ = log.DeltaBytes();
+  slot->blob_log_frames_ =
+      log.frames_ > 1 ? static_cast<clio::run::u32>(log.frames_ - 1) : 0;
   slot->blob_end_ = log.valid_bytes_;
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first

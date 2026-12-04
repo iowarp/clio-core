@@ -37,9 +37,10 @@
  * The blocks live in memory (fs_inode_table.cc). Each block has one CTE
  * blob holding an image frame followed by appended delta frames; a commit
  * appends the commit's delta batch as one frame, or replaces the blob with
- * a full image when none is there to build on or the log has grown past
- * dir_log_compact_bytes. Concurrent changes to a block share one commit
- * (CommitBlock), so a create storm in one directory pays one put per batch.
+ * a full image when none is there to build on, the log has grown past
+ * dir_log_compact_bytes, or it holds kMaxBlockLogFrames frames. Concurrent
+ * changes to a block share one commit (CommitBlock), so a create storm in
+ * one directory pays one put per batch.
  *
  * The blob is the only persistence: a change is acknowledged once its frame
  * is in the CTE. Redundancy is the chain's business: with the replication
@@ -72,7 +73,8 @@ void Runtime::TakePersistLocked(TableBlockSlot &slot,
 void Runtime::PlanBlobWriteLocked(TableBlockSlot &slot,
                                   const std::vector<TableDelta> &deltas,
                                   bool image_due, BlockBlobWrite *blob) {
-  if (!image_due && dir_log_compact_bytes_ > 0) {
+  if (!image_due && dir_log_compact_bytes_ > 0 &&
+      slot.blob_log_frames_ < kMaxBlockLogFrames) {
     BlockBlobWrite w = MakeDeltaWrite(deltas);
     if (slot.blob_log_bytes_ + w.bytes_.size() <= dir_log_compact_bytes_) {
       w.expect_end_ = slot.blob_end_;
@@ -97,9 +99,11 @@ void Runtime::SettleBlobWriteLocked(TableBlockSlot &slot,
   slot.blob_image_due_ = false;
   if (blob.append_) {
     slot.blob_log_bytes_ += blob.bytes_.size();
+    slot.blob_log_frames_++;
     slot.blob_end_ += blob.bytes_.size();
   } else {
     slot.blob_log_bytes_ = 0;
+    slot.blob_log_frames_ = 0;
     slot.blob_end_ = blob.bytes_.size();
   }
 }

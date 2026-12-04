@@ -436,6 +436,13 @@ class Runtime : public clio::run::Container {
    *  before the next commit rewrites it whole (0: every commit writes an
    *  image). Set from FilesystemConfig::dir_log_compact_bytes_. */
   clio::run::u64 dir_log_compact_bytes_ = 256ull << 10;
+  /** Delta frames a block blob may hold before the next commit writes an
+   *  image. Each frame is one more extent of the blob, and the core logs a
+   *  blob's whole extent list in its metadata WAL on every put: an
+   *  uncapped log made that WAL grow with the square of the frames (1.4 GB
+   *  in two minutes of mdtest) and its forced snapshots stall a worker for
+   *  seconds. */
+  static constexpr clio::run::u32 kMaxBlockLogFrames = 32;
   /** Names are compared case-insensitively (FilesystemConfig; fixed for the
    *  volume's life by the root inode's record). */
   bool case_insensitive_ = false;
@@ -572,6 +579,9 @@ class Runtime : public clio::run::Container {
      *  frame; the log is compacted once this would pass
      *  dir_log_compact_bytes_. */
     clio::run::u64 blob_log_bytes_ = 0;
+    /** Home: delta frames appended since the image frame; the log is also
+     *  compacted once this reaches kMaxBlockLogFrames. */
+    clio::run::u32 blob_log_frames_ = 0;
     /** Home: the blob's length as this home last wrote or read it. An append
      *  must land there (BlockBlobWrite::expect_end_). */
     clio::run::u64 blob_end_ = 0;
