@@ -1953,6 +1953,23 @@ clio::run::TaskResume CacheBase::MultiPutBlob(
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Count batch puts still in flight after an earlier one in the same batch
+ * failed: before issue #1462 these were abandoned (not awaited) and read a
+ * freed buffer. Logged at doubling counts as a pressure indicator.
+ * @param n puts awaited past the first failure in one batch
+ */
+void CacheBase::NoteAbandonedPuts(size_t n) {
+  static std::atomic<unsigned long long> total{0};
+  const unsigned long long k = total.fetch_add(n) + n;
+  if ((k & (k - 1)) == 0 || n >= k) {
+    HLOG(kWarning,
+         "[#1462] batch: awaited {} volatile put(s) still in flight after "
+         "an earlier one failed ({} so far)",
+         n, k);
+  }
+}
+
 clio::run::TaskResume CacheBase::AbsorbBatchFast(
     clio::run::shared_ptr<core::MultiPutBlobTask> task, bool *done) {
   CLIO_TASK_BODY_BEGIN
@@ -2006,12 +2023,26 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
           batch.base_ + d.payload_off_, -1.0f, Context(), 0,
           clio::run::PoolQuery::Local());
     }
-    for (size_t i = 0; simple && i < n; ++i) {
+    // Await EVERY put that was sent, even after one fails (issue #1462).
+    // Each reads its bytes straight out of this batch's buffer. Stopping at
+    // the first failure (a full volatile tier) left the rest in flight while
+    // the batch task completed and its received buffer was freed and reused
+    // for another page: those puts then stored that page's bytes, and could
+    // land after the per-record retry, so the blob kept the wrong page.
+    const bool sent = simple;
+    size_t left_in_flight = 0;
+    for (size_t i = 0; sent && i < n; ++i) {
+      if (puts[i].get() == nullptr) {
+        simple = false;
+        continue;
+      }
+      if (!simple) ++left_in_flight;
       CLIO_CO_AWAIT(puts[i]);
-      if (puts[i].get() == nullptr || puts[i]->GetReturnCode() != 0) {
+      if (puts[i]->GetReturnCode() != 0) {
         simple = false;  // the per-record path retries (puts are idempotent)
       }
     }
+    if (left_in_flight != 0) NoteAbandonedPuts(left_in_flight);
     if (simple) {
       for (size_t i = 0; i < n; ++i) {
         const core::MultiPutDesc &d = batch.descs_[i];

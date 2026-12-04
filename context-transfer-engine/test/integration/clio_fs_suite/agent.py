@@ -922,6 +922,55 @@ print(json.dumps({'bad': bad}))
         bad.append(['<proc>', (err or out).decode()[-300:]])
     return {'files': procs * count, 'nbad': len(bad), 'bad': bad[:10]}
 
+  def op_tagged_files(self, dirpath, node, procs, mib, mode='write'):
+    """Write (mode='write') or verify (mode='verify') `procs` files of `mib`
+    MiB each, one process per file, in 2 MiB transfers. Every 8-byte word is
+    (fid << 40) | (offset / 8) with fid = node * 1000 + p, so a wrong word
+    names exactly whose bytes came back (#1462). Writes fsync. Returns the
+    first bad ranges (file, offset, the fid/offset found there)."""
+    script = r"""
+import os, sys, json, array
+d, node, p, mib, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+fid = node * 1000 + p
+path = os.path.join(d, f'f_{node}_{p}')
+X = 2 << 20
+def block(off):
+  return array.array('Q', ((fid << 40) | ((off >> 3) + k) for k in range(X >> 3)))
+bad = []
+if mode == 'write':
+  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+  for off in range(0, mib << 20, X):
+    os.pwrite(fd, block(off).tobytes(), off)
+  os.fsync(fd); os.close(fd)
+else:
+  fd = os.open(path, os.O_RDONLY)
+  for off in range(0, mib << 20, X):
+    got = os.pread(fd, X, off)
+    want = block(off).tobytes()
+    if got != want:
+      w = array.array('Q'); w.frombytes(got[:len(got) & ~7])
+      e = array.array('Q'); e.frombytes(want)
+      i = next((k for k in range(min(len(w), len(e))) if w[k] != e[k]), len(w))
+      v = w[i] if i < len(w) else 0
+      bad.append([path, off + 8 * i, len(got), v >> 40, (v & ((1 << 40) - 1)) * 8])
+      if len(bad) > 4: break
+  os.close(fd)
+print(json.dumps({'bad': bad}))
+"""
+    os.makedirs(dirpath, exist_ok=True)
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath, str(node),
+                            str(p), str(mib), mode],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for p in range(procs)]
+    bad = []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        bad += json.loads(out.decode())['bad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        bad.append(['<proc>', (err or out).decode()[-300:]])
+    return {'nbad': len(bad), 'bad': bad[:10]}
+
   def op_rename_storm(self, root, dirs, iters, seed):
     """Rename random directories of `dirs` (paths relative to root) into one
     another for `iters` rounds; the set of names each directory has is

@@ -486,6 +486,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param task the batch
    * @param done set true when the whole batch was absorbed here
    */
+  /** Count batch puts awaited past a failure (issue #1462). */
+  void NoteAbandonedPuts(size_t n);
   clio::run::TaskResume AbsorbBatchFast(
       clio::run::shared_ptr<core::MultiPutBlobTask> task, bool *done);
   /**

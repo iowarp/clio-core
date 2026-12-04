@@ -838,3 +838,27 @@ def t_posix_prodcons(ctx):
       st = ctx.ok(i, 'stat', path=ctx.p(f'step{s}_rank{r}.dat'))
       ctx.check(st['size'] == size, f'node{i} FUSE size of step{s}_rank{r}: '
                                     f'{st} (want {size})')
+
+
+@test('xnode_tier_fill_verify', 'dist', min_nodes=2, timeout=3600)
+def t_tier_fill_verify(ctx):
+  """Every node writes enough tagged data from many processes to overflow
+  the RAM tier (and churn it), fsyncs, then reads another node's files:
+  every acknowledged byte must come back as written. #1462: under tier
+  pressure the runtime's stall rescue resumed a coroutine on a second
+  worker while the first still drove it, and a put's source buffer was
+  reused under it -- pages came back holding another file's bytes."""
+  n = len(ctx.hosts)
+  procs = int(os.environ.get('CLIO_SUITE_FILL_PROCS', '16'))
+  mib = int(os.environ.get('CLIO_SUITE_FILL_MIB', '400'))
+  d = ctx.p('fill')
+  ctx.ok(0, 'mkdir', path=d)
+  rs = ctx.each(lambda i: ctx.ok(i, 'tagged_files', dirpath=d, node=i,
+                                 procs=procs, mib=mib, mode='write',
+                                 timeout=3000))
+  ctx.check(all(r['nbad'] == 0 for r in rs), f'write errors: {rs}')
+  rs = ctx.each(lambda i: ctx.ok(i, 'tagged_files', dirpath=d,
+                                 node=(i + 1) % n, procs=procs, mib=mib,
+                                 mode='verify', timeout=3000))
+  bad = [b for r in rs for b in r['bad']]
+  ctx.check(not bad, f'acknowledged bytes came back wrong: {bad[:5]}')

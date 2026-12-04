@@ -112,6 +112,7 @@ struct Args {
   bool tag_query = false;        // TagQuery: match tags, blobs or not
   bool blob_info = false;        // --blob-info: tag_re = "major.minor"
   bool local = false;            // --local: blob-info of THIS node's copy
+  std::string pool;              // --pool M.m: query this pool, not the default
 };
 
 static void PrintUsage(const char *prog) {
@@ -142,6 +143,8 @@ static void PrintUsage(const char *prog) {
     "                       \"T <tag> primary rc=N total_size=N\"\n"
     "  --local              with --blob-info: this node's copy, not the\n"
     "                       owner's (routing Local instead of by hash)\n"
+    "  --pool M.m           with --blob-info: ask this pool (e.g. a cache\n"
+    "                       layer of the chain) instead of the default\n"
     "  --help               Show this message\n"
     "\n"
     "Examples:\n"
@@ -210,6 +213,8 @@ static Args ParseArgs(int argc, char **argv) {
       ++mode_count;
     } else if (flag == "--local") {
       a.local = true;
+    } else if (flag == "--pool") {
+      a.pool = need_next();
     } else if (flag == "--tag-query") {
       a.tag_query = true;
       ++mode_count;
@@ -421,7 +426,12 @@ static int RunBlobInfo(clio::cte::core::Client *client, const Args &a) {
       for (char c : buf) zeros += (c == 0);
       std::cout << " read rc=" << g->GetReturnCode() << " head=\"";
       for (char c : buf) std::cout << (std::isprint(static_cast<unsigned char>(c)) ? c : '.');
-      std::cout << "\" zeros=" << zeros;
+      std::cout << "\" zeros=" << zeros << " words=";
+      for (size_t w = 0; w + 8 <= buf.size(); w += 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, buf.data() + w, 8);
+        std::cout << std::hex << v << std::dec << (w + 16 <= buf.size() ? "," : "");
+      }
     }
     std::cout << "\n";
   }
@@ -539,5 +549,14 @@ int main(int argc, char **argv) {
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
+  if (!args.pool.empty()) {
+    unsigned mj = 0, mn = 0;
+    if (std::sscanf(args.pool.c_str(), "%u.%u", &mj, &mn) != 2) {
+      std::cerr << "error: --pool needs major.minor\n";
+      return 1;
+    }
+    clio::cte::core::Client pool_client(clio::run::PoolId(mj, mn));
+    return RunSearch(&pool_client, args);
+  }
   return RunSearch(CLIO_CTE_CLIENT, args);
 }
