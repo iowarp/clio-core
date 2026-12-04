@@ -455,12 +455,11 @@ class Cluster:
     single_fs = self.fs_backend == 'single_fs'
     if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
         not single_fs and self.replication != 'none':
-      # A local persistent replica (num_replicas) guards against losing a
-      # device. On the safe profile the slow tier is a safe_bdev array that
-      # already survives max_failures dead disks, so a second copy on that
-      # same array protects nothing and doubles every fsynced byte (#1140);
-      # the remote copy (node loss) is kept.
-      local_replicas = 0 if self.profile == 'safe' else 1
+      # Replicated = 2 copies of each byte, one per node: the remote copy
+      # covers losing a node (and the device it sat on), so a local
+      # persistent replica on top (num_replicas) only doubled every byte
+      # again (#1460). CLIO_NUM_REPLICAS overrides it (measurements).
+      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS', '0'))
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'

@@ -408,6 +408,14 @@ clio::run::TaskResume Runtime::PutBlob(
     // write routed here because the owner is down (failover).
     const bool failover =
         (task->context_.op_flags_ & Context::kShadowCopy) == 0;
+    if (!failover) {
+      // A remote copy is ONE copy on this holder: no local replicas of it
+      // (num_replicas protects the owner's devices). Running the write-
+      // through here stored every byte 2 x (1 + num_replicas) times (#1460).
+      CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kPutBlob,
+                                  task.template Cast<clio::run::Task>()));
+      CLIO_CO_RETURN;
+    }
     task->context_.op_flags_ |= Context::kShadowCopy;
     CLIO_CO_AWAIT(PutBlobLocal(task));
     if (failover && task->GetReturnCode() == 0) {

@@ -677,7 +677,9 @@ compose:
   #   replica_score: 0.2                # disk copies' score = drop threshold
     # ADVANCED overrides of what replication_factor sets:
     # remote_copies: copies on the next containers by hash (other nodes).
-    #   Default: replication_factor - 1.
+    #   Default: replication_factor - 1. Each is ONE copy at its holder
+    #   (num_replicas applies to the owner only). Tag xattr sets and
+    #   deletes (hash_fs inode records) are copied to the same holders.
     # remote_copies: 1
     # num_replicas: extra persistent copies on the owner's OWN node, written
     #   through by every put (REPLICA_FIXED | REPLICA_PERSISTENT: never
