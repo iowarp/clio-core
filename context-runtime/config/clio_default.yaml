@@ -1147,8 +1147,16 @@ compose:
   #                                    file's inode lock; direct I/O sends
   #                                    one (IO500 ior-hard 4 nodes: write
   #                                    146 -> 250 MiB/s, read 1547 -> 1755).
-  #                                    Costs: no page cache, and a shared
-  #                                    writable mmap fails (ENODEV).
+  #                                    Costs: no page cache, and on kernels
+  #                                    before 6.6 (no FUSE_DIRECT_IO_ALLOW_
+  #                                    MMAP; libfuse >= 3.17 also needed) a
+  #                                    shared mmap of any file fails with
+  #                                    ENODEV: mmap(MAP_SHARED), SQLite's
+  #                                    WAL index (-shm), and tools built on
+  #                                    them break. Use it only for jobs that
+  #                                    never map files (MPI-IO/IOR-style
+  #                                    shared-file writes); leave it 0 for
+  #                                    general workloads.
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
   # Lease semantics with more than one container: a change waits until every

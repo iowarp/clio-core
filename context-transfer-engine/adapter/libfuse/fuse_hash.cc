@@ -164,6 +164,11 @@ struct Handle {
    */
   bool append = false;
   int flags = 0;           ///< module open flags, for a reopen
+  /**
+   * Opened with FOPEN_DIRECT_IO. Kept here because a read's fuse_file_info
+   * carries only fh and flags, never the direct_io bit the open set.
+   */
+  bool direct = false;
   std::mutex reopen_mu;    ///< one reopen at a time
 };
 
@@ -1825,6 +1830,7 @@ void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
   // Pages survive the open only under a lease nobody revoked since.
   fi->keep_cache = KeepPages(ino) ? 1 : 0;
   fi->direct_io = g_direct_io ? 1 : 0;
+  h->direct = fi->direct_io != 0;
 }
 
 /** open: a module handle; pages kept only under the attribute lease. */
@@ -2033,12 +2039,43 @@ int DirectReadSize(fuse_ino_t ino, u64 end, u64 *size) {
   return 0;
 }
 
+/**
+ * Read through this process's data path, retrying an EIO once. The first
+ * read that reaches a page owner which just died can wait out the transport
+ * and fail before the cluster has marked the owner dead; by then the next
+ * attempt is routed to its successor's copy. (The page cache hid this: a
+ * failed readahead is retried by a synchronous read.)
+ * @param h the handle
+ * @param ino the inode, for the log
+ * @param off file offset
+ * @param size bytes to read
+ * @param dst destination of size bytes
+ * @return 0 or an errno
+ */
+int DataRead(Handle *h, fuse_ino_t ino, u64 off, size_t size, char *dst) {
+  int rc = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const auto r0 = std::chrono::steady_clock::now();
+    rc = g_data.read(h->id, off, size, dst);
+    if (rc == 0) return 0;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - r0).count();
+    std::fprintf(stderr, "clio_cte_fuse: read ino %lu off %llu size %zu "
+                 "failed: %s after %lld ms (attempt %d)\n",
+                 static_cast<unsigned long>(ino),
+                 static_cast<unsigned long long>(off), size,
+                 std::strerror(rc), static_cast<long long>(ms), attempt + 1);
+    if (rc != EIO) break;
+  }
+  return rc;
+}
+
 /** read: one Read task on this node's container. */
 void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
           struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
   if (g_data.read) {
-    if (fi->direct_io) {
+    if (h->direct) {
       u64 fsz = 0;
       const int src = DirectReadSize(ino, static_cast<u64>(off) + size, &fsz);
       if (src != 0) {
@@ -2054,7 +2091,7 @@ void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
     }
     thread_local std::vector<char> rbuf;
     if (rbuf.size() < size) rbuf.resize(size);
-    const int rc = g_data.read(h->id, static_cast<u64>(off), size, rbuf.data());
+    const int rc = DataRead(h, ino, static_cast<u64>(off), size, rbuf.data());
     if (rc != 0) {
       fuse_reply_err(req, rc);
     } else {
