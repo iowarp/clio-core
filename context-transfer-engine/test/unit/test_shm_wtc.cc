@@ -1387,6 +1387,41 @@ TEST_CASE("ShmWtc - a put re-inserting a reclaimed blob is not complete",
 }
 
 /**
+ * A put deep inside a brand-new blob holds only granules, never zeroed or
+ * faulted in for the bytes before it. A short gap is zeroed so the blob
+ * stays complete; a long gap is not the cache's to serve.
+ */
+TEST_CASE("ShmWtc - a put deep inside a new blob zeroes only short gaps",
+          "[cte][shm_wtc][sparse]") {
+  wtc::View view;
+  FormatPrivateView(view, "sparse");
+  view.NoteTagCreated(1, 1);
+  const std::string x = Payload(4096, 'x');
+  // Short gap (32 KiB <= kZeroGapMax): complete, the gap reads as zeros.
+  const std::string a = "A";
+  const clio::run::u64 short_off = 32 * 1024;
+  REQUIRE(view.TryPut(1, 1, a.data(), a.size(), short_off, x.size(), x.data(),
+                      0, false) == wtc::Status::kOk);
+  std::string whole(short_off + x.size(), '\1');
+  REQUIRE(view.TryGet(1, 1, a.data(), a.size(), 0, whole.size(), &whole[0]) ==
+          wtc::Status::kOk);
+  REQUIRE(whole == std::string(short_off, '\0') + x);
+  // Long gap (950000 bytes): the bytes before the put are a miss, not junk.
+  const std::string b = "B";
+  const clio::run::u64 long_off = 950000;
+  REQUIRE(view.TryPut(1, 1, b.data(), b.size(), long_off, x.size(), x.data(),
+                      0, false) == wtc::Status::kOk);
+  std::string head(4096, '\0');
+  REQUIRE(view.TryGet(1, 1, b.data(), b.size(), 0, head.size(), &head[0]) ==
+          wtc::Status::kMiss);
+  std::string back(x.size(), '\0');
+  REQUIRE(view.TryGet(1, 1, b.data(), b.size(), long_off, back.size(),
+                      &back[0]) == wtc::Status::kOk);
+  REQUIRE(back == x);
+  REQUIRE(view.VerifyGranules());
+}
+
+/**
  * #1442: a fill that finds no room must leave nothing served. It used to
  * zero the entry's size before allocating and return with kSizeKnown still
  * set, so TryGetSize answered 0 and single_fs zero-filled whole pages.

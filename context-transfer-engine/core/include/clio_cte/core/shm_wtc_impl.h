@@ -778,10 +778,24 @@ inline Status View::EnsureCapacityLocked(BlobEntry *e, u64 need,
     return Status::kNoSpace;
   }
   detail::CrashPointHit(detail::kCpGrow);
-  // Holes read as zeros, exactly what the chain returns for unwritten bytes.
-  ZeroRange(e, have, e->cap_);
+  // The new granules are not zeroed here: a put that starts deep inside a
+  // blob would otherwise zero (and fault in) every byte before it. Bytes
+  // never written are never served (reads stay inside the written range,
+  // or inside size_ of a kComplete blob, whose gaps TryPut zeroes).
   e->flags_ |= kResident;
   return Status::kOk;
+}
+
+inline void View::KeepCompleteLocked(BlobEntry *e, u64 off) {
+  if (!(e->flags_ & kComplete) || off <= e->size_) return;
+  // A complete blob answers any read inside size_, so the bytes between its
+  // end and this write must read as zeros: zero a short gap, else stop
+  // answering whole-blob reads (they take the chain, which has the zeros).
+  if (off - e->size_ <= kZeroGapMax) {
+    ZeroRange(e, e->size_, off);
+  } else {
+    e->flags_ &= ~kComplete;
+  }
 }
 
 inline u64 View::NextFreeLocked(u64 from) const {
@@ -1109,6 +1123,7 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
     if (inserted && TagCreated(tag_major, tag_minor)) {
       e->flags_ |= kComplete;  // brand-new blob of a brand-new tag
     }
+    KeepCompleteLocked(e, off);
     if (need > e->size_) {
       e->size_ = need;
     }

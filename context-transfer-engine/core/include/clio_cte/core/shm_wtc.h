@@ -121,6 +121,9 @@ static constexpr u32 kFloorQueueDepth = 64;
 static constexpr u32 kFloorThreads = 16;
 /** Bytes per granule (the unit blob bytes are stored in). */
 static constexpr u64 kGranule = 4096;
+/** Longest gap before a put that a kComplete blob zeroes to stay complete;
+ *  a longer gap drops kComplete instead (see KeepCompleteLocked). */
+static constexpr u64 kZeroGapMax = 64 * 1024;
 /** Root::data_mode_: where blob bytes live (0 = metadata only). */
 static constexpr u32 kDataBdev = 1;  /**< granules of a leased RAM bdev */
 static constexpr u32 kDataSelf = 2;  /**< granules carved from this segment */
@@ -953,6 +956,14 @@ class View {
    *         changed) or kNoSpace (no buffer could be made)
    */
   Status EnsureCapacityLocked(BlobEntry *e, u64 need, u32 stripe);
+  /**
+   * Before a put at `off` extends a kComplete blob past its size_, keep the
+   * skipped bytes reading as zeros: zero a gap of at most kZeroGapMax, or
+   * clear kComplete (stripe lock held).
+   * @param e the entry
+   * @param off the put's offset
+   */
+  void KeepCompleteLocked(BlobEntry *e, u64 off);
   /** Thread slots. */
   ThreadSlot *Slots() const {
     return reinterpret_cast<ThreadSlot *>(Ptr(root_->threads_off_));
