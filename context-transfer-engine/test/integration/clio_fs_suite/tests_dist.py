@@ -316,6 +316,31 @@ def t_shared_ocreat(ctx):
                        f'{split[:5]}')
 
 
+@test('xnode_shared_fsync', 'dist', min_nodes=2, timeout=1800)
+def t_shared_fsync(ctx):
+  """IO500 ior-hard's write phase: 16 processes on every node write
+  interleaved 47008-byte records into one shared file and all fsync at once.
+  Every fsync must succeed (a large backlog still draining is not a
+  failure), and every record must then read back exact on another node."""
+  n = len(ctx.hosts)
+  p = ctx.p('hard.bin')
+  procs, segs = 16, 300
+  for mode in ('write', 'verify'):
+    out = [None] * n
+
+    def run(i, mode=mode, out=out):
+      out[i] = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=n,
+                      procs=procs, segs=segs, mode=mode, timeout=1200)
+    ctx.each(run)
+    if mode == 'write':
+      errs = [(i, r['fsync_errs']) for i, r in enumerate(out) if r['nerr']]
+      ctx.check(not errs, f'fsync failed on a shared file: {errs}')
+    else:
+      wrong = [(i, r['nbad'], r['bad']) for i, r in enumerate(out)
+               if r['nbad']]
+      ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
 @test('xnode_mkdir_race', 'dist', min_nodes=2)
 def t_mkdir_race(ctx):
   """mkdir of the same name from every node: exactly one succeeds."""

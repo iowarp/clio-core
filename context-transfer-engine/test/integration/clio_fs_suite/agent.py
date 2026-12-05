@@ -882,6 +882,61 @@ print(json.dumps({'inos': inos, 'fails': fails}))
         fails.append([-1, (err or out).decode()[-300:]])
     return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
 
+  def op_shared_fsync(self, path, node, nodes, procs, segs, rec=47008,
+                      mode='write'):
+    """IO500 ior-hard on one shared file: rank k = node * procs + p (of
+    nodes * procs) writes record (s * ranks + k) for s < segs, each word
+    (k << 40) | s, then fsyncs; every fsync of every process must succeed
+    (shared-file writers fsync at once). mode='verify' reads this node's
+    procs' share back instead (rank k reads record (s * ranks + k + procs)
+    % ranks, another node's) and reports wrong records."""
+    script = r'''
+import os, sys, json, struct
+path, k, ranks, segs, rec, mode = (sys.argv[1], int(sys.argv[2]),
+    int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6])
+def rec_bytes(r, s):
+  w = struct.pack('<Q', (r << 40) | s)
+  return (w * (rec // 8 + 1))[:rec]
+bad, err = [], None
+if mode == 'write':
+  fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+  for s in range(segs):
+    os.pwrite(fd, rec_bytes(k, s), (s * ranks + k) * rec)
+  try:
+    os.fsync(fd)
+  except OSError as e:
+    err = os.strerror(e.errno)
+  os.close(fd)
+else:
+  r = (k + ranks // 2) % ranks
+  fd = os.open(path, os.O_RDONLY)
+  for s in range(segs):
+    got = os.pread(fd, rec, (s * ranks + r) * rec)
+    if got != rec_bytes(r, s):
+      bad.append([r, s, len(got)])
+  os.close(fd)
+print(json.dumps({'fsync_err': err, 'bad': bad[:5], 'nbad': len(bad)}))
+'''
+    ranks = nodes * procs
+    ps = [subprocess.Popen([sys.executable, '-c', script, path,
+                            str(node * procs + q), str(ranks), str(segs),
+                            str(rec), mode],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for q in range(procs)]
+    errs, bad, nbad = [], [], 0
+    for pr in ps:
+      out, perr = pr.communicate()
+      try:
+        j = json.loads(out.decode())
+        if j['fsync_err']:
+          errs.append(j['fsync_err'])
+        bad += j['bad']
+        nbad += j['nbad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        errs.append((perr or out).decode()[-300:])
+    return {'fsync_errs': errs[:8], 'nerr': len(errs), 'bad': bad[:8],
+            'nbad': nbad}
+
   def op_fstat_after_write(self, dirpath, procs=8, count=400, seed=0):
     """git checkout's pattern from `procs` processes at once: write a file
     of 16-64 KiB in 16 KiB chunks, fstat the descriptor before close, stat

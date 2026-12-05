@@ -445,15 +445,19 @@ bool UnsyncedTake(const clio::cte::core::TagId &tag,
 }  // namespace
 
 namespace {
-/** Per tag: the page span written since its last WaitPagesLanded. */
+/** Pages of a tag written since a WaitPagesLanded last saw them all land. */
+struct UnlandedSpan {
+  clio::run::u64 first;  ///< first page
+  clio::run::u64 last;   ///< last page
+  clio::run::u64 gen;    ///< bumped by every note (a barrier erases only its own)
+};
 std::mutex &UnlandedMu() {
   static std::mutex mu;
   return mu;
 }
-std::unordered_map<clio::run::u64,
-                   std::pair<clio::run::u64, clio::run::u64>> &Unlanded() {
-  static std::unordered_map<clio::run::u64,
-                            std::pair<clio::run::u64, clio::run::u64>> m;
+/** Per tag: its UnlandedSpan (UnlandedMu). */
+std::unordered_map<clio::run::u64, UnlandedSpan> &Unlanded() {
+  static std::unordered_map<clio::run::u64, UnlandedSpan> m;
   return m;
 }
 }  // namespace
@@ -465,26 +469,31 @@ bool Client::UnlandedNote(const clio::cte::core::TagId &tag,
   std::lock_guard<std::mutex> g(UnlandedMu());
   auto it = Unlanded().find(PackTag(tag));
   if (it == Unlanded().end()) {
-    Unlanded().emplace(PackTag(tag), std::make_pair(first, last));
+    Unlanded().emplace(PackTag(tag), UnlandedSpan{first, last, 1});
     return true;
   }
   it->second.first = std::min(it->second.first, first);
-  it->second.second = std::max(it->second.second, last);
+  it->second.last = std::max(it->second.last, last);
+  ++it->second.gen;
   return false;
 }
 
 int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
-  std::pair<clio::run::u64, clio::run::u64> span;
+  // The span stays noted while this barrier waits: every concurrent fsync
+  // of the file (shared-file writers) waits for the same pages, not only
+  // the first one to take the span.
+  UnlandedSpan span;
   {
     std::lock_guard<std::mutex> g(UnlandedMu());
     auto it = Unlanded().find(PackTag(tag));
     if (it == Unlanded().end()) return 0;
     span = it->second;
-    Unlanded().erase(it);  // a write racing this barrier notes a new span
   }
   auto *cte = Cte();
-  constexpr double kLandDeadlineMs = 30000.0;
+  // A barrier fails only when landing stops making progress this long (a
+  // stuck flush), never because a large backlog is still draining.
+  constexpr double kLandStallMs = 30000.0;
   constexpr int kLandPollUs = 20;
   constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
   const auto t0 = std::chrono::steady_clock::now();
@@ -514,27 +523,45 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
       }
     }
   } tr{trace, t0};
-  for (clio::run::u64 pg = span.first; pg <= span.second; ++pg) {
+  auto t_progress = std::chrono::steady_clock::now();
+  for (clio::run::u64 pg = span.first; pg <= span.last; ++pg) {
     const std::string name = PageName(pg * kFsPageSize);
     // The flusher's worker may be parked (a put wakes nothing): wake it on
     // the first miss, and again about every millisecond after.
     int since_kick = -1;
-    while (cte->CachedPending(tag, name) != 0) {
+    clio::run::u64 seen = ~0ull;
+    for (;;) {
+      const clio::run::u64 pending = cte->CachedPending(tag, name);
+      if (pending == 0) break;
+      if (pending < seen) {
+        seen = pending;
+        t_progress = std::chrono::steady_clock::now();  // it is draining
+      }
       if (since_kick < 0 || since_kick >= kKickEveryPolls) {
         cte->KickCacheFlusher();
         since_kick = 0;
       }
       ++since_kick;
       const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0).count();
-      if (ms >= kLandDeadlineMs) {
-        HLOG(kError, "filesystem: page {} of tag {}.{} did not land in {} ms",
-             pg, tag.major_, tag.minor_, kLandDeadlineMs);
-        UnlandedNote(tag, pg, span.second);  // still owed
-        return EIO;
+                            std::chrono::steady_clock::now() - t_progress)
+                            .count();
+      if (ms >= kLandStallMs) {
+        HLOG(kError, "hash_fs: page {} of tag {}.{} made no landing progress "
+             "in {} ms", pg, tag.major_, tag.minor_, kLandStallMs);
+        return EIO;  // the span stays noted: still owed
       }
       ++tr.my_polls;
       std::this_thread::sleep_for(std::chrono::microseconds(kLandPollUs));
+    }
+    t_progress = std::chrono::steady_clock::now();  // a page landed
+  }
+  {
+    std::lock_guard<std::mutex> g(UnlandedMu());
+    auto it = Unlanded().find(PackTag(tag));
+    // Erase only the span this barrier saw land: a write noted since then
+    // (a new gen) is owed to the next barrier.
+    if (it != Unlanded().end() && it->second.gen == span.gen) {
+      Unlanded().erase(it);
     }
   }
   return 0;
