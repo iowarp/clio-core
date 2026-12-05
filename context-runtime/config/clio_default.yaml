@@ -869,6 +869,8 @@ compose:
     max_tags: 4096                      # tags tracked (new-tag completeness)
     max_blobs: 262144                   # blob entries (a kernel checkout is ~97k files)
     max_fill: "16M"                     # larger blobs are read, not cached
+    fill_max_read: "512K"               # a missing read larger than this is served by
+                                        # range and fills nothing (scan resistance); 0: always fill
     evict_sample: 16                    # clean entries sampled per eviction
     half_life_ms: 10000                 # frecency decay half-life
     max_sharer_entries: 65536           # blobs homed here that nodes cache

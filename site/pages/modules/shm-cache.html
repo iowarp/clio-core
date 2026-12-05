@@ -81,6 +81,7 @@ after every pool it names; the opt-in indexer, which names 568.0 as its
   max_tags: 4096
   max_blobs: 65536
   max_fill: "16M"
+  fill_max_read: "512K"
   evict_sample: 16
   half_life_ms: 10000
   max_sharer_entries: 65536
@@ -240,7 +241,8 @@ a record that does not fit is written around on its own.</p>
   <li><strong>Miss.</strong> The client sends a GetBlob task. The handler
   waits for the blob's own pending ranges to land, registers this node with
   the blob's home, asks the chain for the blob's size, and when it is at
-  most <code>max_fill</code> fetches the whole blob and installs it, unless
+  most <code>max_fill</code> (and the read itself is at most
+  <code>fill_max_read</code>) fetches the whole blob and installs it, unless
   a local write or an invalidation moved the entry's generations meanwhile.
   It then serves the read from the fresh copy, or forwards the read down the
   chain.</li>
@@ -397,6 +399,11 @@ remaining keys at their defaults without an error.</p>
   <dt><code>max_fill</code></dt>
   <dd>Largest blob a read miss copies into the cache; larger blobs are read
   through but not cached. Default 16 MiB.</dd>
+  <dt><code>fill_max_read</code></dt>
+  <dd>Largest read whose miss fills the cache. A larger read is served by
+  range from the chain and caches nothing, so a streaming pass over whole
+  blobs cannot evict the working set of small reads. 0 fills on every miss.
+  Default 512 KiB.</dd>
   <dt><code>evict_sample</code></dt>
   <dd>Clean entries sampled per eviction. Default 16.</dd>
   <dt><code>half_life_ms</code></dt>

@@ -554,7 +554,8 @@ class Cluster:
     # bytes needs no task. Sized to hold a whole Linux checkout and more:
     # CLIO_FS_SUITE_SHM_CACHE_GB segment (default 8) and 1M entries.
     # CLIO_FS_SUITE_SHM_CACHE=0 leaves it out (the chain then ends at
-    # top_id as before).
+    # top_id as before). CLIO_FS_SUITE_SHM_FILL_MAX_READ overrides the
+    # cache's fill_max_read (0: every read miss fills, the pre-#1469 rule).
     # single_fs composes over it too (#1442 fixed: a fill that found no
     # room left a cached size of 0).
     if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') != '0':
@@ -567,7 +568,9 @@ class Cluster:
                    '    capacity: "'
                    f'{os.environ.get("CLIO_FS_SUITE_SHM_CACHE_GB", "8")}G"\n'
                    '    max_blobs: 1048576\n'
-                   f'    sharer_log_path: "{lr}/data/cte_wtc_sharers"\n')
+                   + (f'    fill_max_read: "{fmr}"\n' if (fmr := os.environ.get(
+                       'CLIO_FS_SUITE_SHM_FILL_MAX_READ')) else '')
+                   + f'    sharer_log_path: "{lr}/data/cte_wtc_sharers"\n')
       top_id = '568.0'
     else:
       shm_cache = ''

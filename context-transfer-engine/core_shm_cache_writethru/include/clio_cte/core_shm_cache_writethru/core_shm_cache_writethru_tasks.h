@@ -69,6 +69,12 @@ struct WtcConfig {
   clio::run::u32 max_tags_ = 4096;              ///< [max_tags]
   clio::run::u32 max_blobs_ = 65536;            ///< [max_blobs]
   clio::run::u64 max_fill_ = 16ull << 20;       ///< [max_fill]
+  /** [fill_max_read] a get that misses fills the segment with the whole
+   *  blob only when it reads at most this many bytes; a larger read is
+   *  served by range from the chain and caches nothing. A streaming pass
+   *  (whole-page reads) then cannot evict the working set of small, shared
+   *  reads, which are the ones a fill pays off for. 0 = always fill. */
+  clio::run::u64 fill_max_read_ = 512ull << 10;
   clio::run::u32 evict_sample_ = 16;            ///< [evict_sample]
   clio::run::u64 half_life_ms_ = 10000;         ///< [half_life_ms]
   double flush_period_us_ = 50.0;               ///< [flush_period_us]
@@ -121,7 +127,7 @@ struct WtcConfig {
        max_blobs_, max_fill_, evict_sample_, half_life_ms_, flush_period_us_,
        flush_retries_, max_sharer_entries_, flush_shards_, flush_depth_,
        md_only_, entry_pool_id_, data_pool_, data_capacity_,
-       invalidate_on_flush_, nospace_wait_ms_, sharer_log_path_);
+       invalidate_on_flush_, nospace_wait_ms_, sharer_log_path_, fill_max_read_);
   }
 
   /** Parse "major.minor". */
@@ -154,6 +160,7 @@ struct WtcConfig {
       size_of("capacity", &capacity_);
       size_of("flush_batch_bytes", &flush_batch_bytes_);
       size_of("max_fill", &max_fill_);
+      size_of("fill_max_read", &fill_max_read_);
       size_of("data_capacity", &data_capacity_);
       if (node["data_pool"]) {
         data_pool_ = ParsePoolId(node["data_pool"].as<std::string>());

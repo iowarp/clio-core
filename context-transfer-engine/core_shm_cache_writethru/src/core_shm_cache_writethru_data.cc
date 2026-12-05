@@ -677,7 +677,12 @@ clio::run::TaskResume Runtime::GetBlob(
       }
       CLIO_CO_AWAIT(BeginChainRead(tag, name));
       bool filled = false;
-      CLIO_CO_AWAIT(FillFromChain(tag, name, &filled));
+      // A large read (a streaming pass over whole pages) is served by range
+      // below and fills nothing: filling would copy the blob twice and
+      // evict the pages small shared reads keep hitting.
+      if (config_.fill_max_read_ == 0 || task->size_ <= config_.fill_max_read_) {
+        CLIO_CO_AWAIT(FillFromChain(tag, name, &filled));
+      }
       if (filled &&
           view_.TryGet(tag.major_, tag.minor_, name.c_str(), name.size(),
                        task->offset_, task->size_, dst) == wtc::Status::kOk) {

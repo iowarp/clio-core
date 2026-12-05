@@ -278,7 +278,11 @@ fill(tag, blob):
   unlock
 ```
 
-  Blobs larger than `max_fill` are served but not cached.
+  Blobs larger than `max_fill` are served but not cached. A read larger
+  than `fill_max_read` (default 512 KiB) fills nothing either: it is served
+  by range from the chain. Whole-page streaming reads would otherwise copy
+  every blob twice and evict the pages that small, shared reads keep
+  hitting (IO500's ior-easy-read evicted ior-hard's pages, #1469).
 - `GetBlobSize`: `entry.size` when `kComplete`; otherwise barrier + chain,
   and the answer is recorded on the entry.
 
@@ -485,6 +489,7 @@ phase 2 lands, not off.
   max_blobs: 65536
   max_name: 128
   max_fill: 16M                # larger blobs are read but not cached
+  fill_max_read: 512K          # larger missing reads are not cached (0: always)
   evict_sample: 16             # clean entries sampled per eviction
   half_life_ms: 10000          # frecency decay
   max_sharer_entries: 65536    # blobs homed here that other nodes cache
