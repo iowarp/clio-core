@@ -52,6 +52,9 @@
 #if defined(__linux__)
 #include "fuse_single_fs.h"  // CLIO_FS_BACKEND=single_fs: low-level session
 #endif
+#if defined(CLIO_CTE_FUSE_SHM_SINGLE)
+#include "fuse_shm_single.h"  // CLIO_FS_BACKEND=shm_single: data path in-process
+#endif
 #if defined(CLIO_CTE_FUSE_HASH)
 #include "fuse_hash.h"  // CLIO_FS_BACKEND=hash: hash_fs, low-level session
 #if defined(CLIO_CTE_FUSE_SHM_HASH)
@@ -255,7 +258,7 @@ static bool SelectFuseOps(const struct fuse_operations **ops) {
   }
 #if defined(__linux__)
   std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem', "
-               "'single_fs', 'hash' or 'shm_hash'\n");
+               "'single_fs', 'shm_single', 'hash' or 'shm_hash'\n");
 #else
   std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
                "available on Linux\n", e);
@@ -278,6 +281,13 @@ int main(int argc, char *argv[]) {
   if (clio::cte::fuse::single_fs::Requested()) {
     return clio::cte::fuse::single_fs::Main(argc, argv, FuseMaxThreads(),
                                        EnforcePermissions());
+  }
+#endif
+#if defined(CLIO_CTE_FUSE_SHM_SINGLE)
+  // single_fs with its file data path through the shm cache segment.
+  if (clio::cte::fuse::shm_single::Requested()) {
+    return clio::cte::fuse::shm_single::Main(argc, argv, FuseMaxThreads(),
+                                             EnforcePermissions());
   }
 #endif
 #if defined(CLIO_CTE_FUSE_SHM_HASH)

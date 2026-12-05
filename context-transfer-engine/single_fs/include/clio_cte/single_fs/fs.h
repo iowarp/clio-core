@@ -111,6 +111,13 @@ class Fs {
   /** Flush, write everything back, stop the thread. Idempotent. */
   void Unmount();
 
+  /**
+   * The store under this namespace, for a layer that adjusts how it reaches
+   * the CTE before Mount (see Store::Core).
+   * @return the store (owned by this Fs)
+   */
+  Store *GetStore() { return &store_; }
+
   // ---- namespace (all return 0 or an errno) ----
 
   /** lookup: the child's attributes; counts a kernel reference. */

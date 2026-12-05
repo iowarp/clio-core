@@ -67,6 +67,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -615,8 +616,13 @@ const struct fuse_lowlevel_ops kOps = [] {
   return ops;
 }();
 
-/** Mount the namespace (before the kernel mount: fail early). */
-bool MountFs() {
+/**
+ * Mount the namespace (before the kernel mount: fail early).
+ * @param pre_mount called with the constructed Fs before it mounts (may be
+ *        empty)
+ * @return true on success
+ */
+bool MountFs(const PreMount &pre_mount) {
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true)) {
     std::fprintf(stderr, "clio_cte_fuse: CLIO_INIT failed\n");
     return false;
@@ -640,6 +646,7 @@ bool MountFs() {
   g_timeout = static_cast<double>(EnvUl("CLIO_SINGLE_FS_TIMEOUT_S", 3600));
   g_writeback = EnvUl("CLIO_SINGLE_FS_WRITEBACK_CACHE", 1) != 0;
   g_fs = std::make_unique<sfs::Fs>(opt);
+  if (pre_mount) pre_mount(g_fs.get());
   const int rc = g_fs->Mount();
   if (rc != 0) {
     std::fprintf(stderr, "clio_cte_fuse: single_fs mount of '%s' on pool %u.%u "
@@ -659,6 +666,13 @@ bool Requested() {
 
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions) {
+  return MainWithHook(argc, argv, max_threads, default_permissions, PreMount(),
+                      "single_fs");
+}
+
+int MainWithHook(int argc, char *argv[], unsigned max_threads,
+                 bool default_permissions, const PreMount &pre_mount,
+                 const char *backend) {
   // An allocated copy: fuse_opt_add_arg only appends to one.
   struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
   for (int i = 0; i < argc; ++i) fuse_opt_add_arg(&args, argv[i]);
@@ -673,12 +687,13 @@ int Main(int argc, char *argv[], unsigned max_threads,
     fuse_opt_free_args(&args);
     return opts.show_help ? 0 : 1;
   }
-  if (!MountFs()) {
+  if (!MountFs(pre_mount)) {
     free(opts.mountpoint);
     fuse_opt_free_args(&args);
     return 1;
   }
-  std::fprintf(stderr, "clio_cte_fuse: backend single_fs (CLIO_FS_BACKEND)\n");
+  std::fprintf(stderr, "clio_cte_fuse: backend %s (CLIO_FS_BACKEND)\n",
+               backend);
   int rc = 1;
   struct fuse_session *se =
       fuse_session_new(&args, &kOps, sizeof(kOps), nullptr);

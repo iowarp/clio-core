@@ -472,8 +472,15 @@ struct Root {
  */
 struct Locator {
   static constexpr u64 kMagic = 0x31434F4C43545743ull;  // "CWTCLOC1"
+  /** ready_: registered at the start of Create, before the segment exists
+   *  (or again during teardown); a client waits on it. */
+  static constexpr u32 kSettingUp = 0;
+  /** ready_: the segment is formatted and the fields below are valid. */
+  static constexpr u32 kReady = 1;
+  /** ready_: the segment could not be created; tasks only. */
+  static constexpr u32 kFailed = 2;
   u64 magic_;
-  std::atomic<u32> ready_;
+  std::atomic<u32> ready_;  ///< kSettingUp, kReady or kFailed
   u32 runtime_pid_;
   u64 root_off_;
   u64 seg_size_;

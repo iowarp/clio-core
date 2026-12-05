@@ -284,7 +284,8 @@ def run_one(cl, t, hosts, log):
          'doc': t['doc']}
   t0 = time.time()
   unsup = None
-  if cl.fs_backend == 'single_fs' and t['name'] in SINGLE_FS_UNSUP:
+  if (cl.fs_backend in ('single_fs', 'shm_single') and
+      t['name'] in SINGLE_FS_UNSUP):
     unsup = SINGLE_FS_UNSUP[t['name']]
   elif t.get('needs_replication') and cl.replication == 'none':
     unsup = ('needs a copy on another node; --replication none keeps one '
@@ -394,13 +395,16 @@ def main():
                        "it); 'none': one copy of every byte, as DAOS "
                        "oclass SX rd_fac:0, for benchmark comparisons")
   ap.add_argument('--fs-backend', default='filesystem',
-                  choices=['filesystem', 'single_fs', 'hash', 'shm_hash'],
+                  choices=['filesystem', 'single_fs', 'shm_single', 'hash',
+                           'shm_hash'],
                   help='namespace behind the mount: the filesystem module '
                        '(default), hash (the hash_fs module, low-level API, '
                        'kernel caching under leases) or single_fs (one '
                        'node: the namespace in the FUSE daemon, low-level '
                        'API, kernel caching; tests in SINGLE_FS_UNSUP are '
-                       'reported UNSUP)')
+                       'reported UNSUP); shm_single is single_fs with its '
+                       'file data path through the shm write-through '
+                       'cache (shm_singlefs)')
   ap.add_argument('--out', required=True)
   ap.add_argument('--hosts', default='')
   ap.add_argument('--nodes', type=int, default=0,

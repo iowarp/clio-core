@@ -231,8 +231,24 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::shared_ptr<clio::run::Task> NewTask(clio::run::u32 method) override;
 
  private:
-  /** Create and publish the segment. */
+  /** Create the segment (the locator is published by PublishLocator and
+   *  completed by FinishLocator). */
   bool OpenSegment();
+
+  /**
+   * Register this cache's locator in the runtime's metadata directory at the
+   * start of Create, marked as being set up (wtc::Locator::kSettingUp), so a
+   * client that looks while the segment is still being leased and formatted
+   * knows to wait for it instead of concluding there is no cache (#1463).
+   */
+  void PublishLocator();
+
+  /**
+   * Complete the locator once OpenSegment returned: fill in the segment and
+   * mark it ready, or mark it failed so waiting clients stop waiting.
+   * @param ok whether OpenSegment formatted the segment
+   */
+  void FinishLocator(bool ok);
   /**
    * Log the segment's counters (puts and refusals by reason, flushes,
    * fills, read hits and misses) at warning level, so a run's log shows

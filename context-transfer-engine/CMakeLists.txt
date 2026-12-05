@@ -71,6 +71,16 @@ else()
     message(STATUS "CTE: single_fs disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
 endif()
 
+# shm_singlefs -- single_fs with its file data path in the client process,
+# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_single)
+option(CLIO_CTE_ENABLE_SHM_SINGLEFS "Build the shm_singlefs library" ON)
+if(CLIO_CTE_ENABLE_SHM_SINGLEFS AND CLIO_CTE_ENABLE_SINGLE_FS)
+    message(STATUS "CTE: building shm_singlefs")
+    add_subdirectory(shm_singlefs)
+else()
+    message(STATUS "CTE: shm_singlefs disabled (needs CLIO_CTE_ENABLE_SINGLE_FS)")
+endif()
+
 # hash_fs chimod -- the distributed namespace (a copy of filesystem being
 # moved to the single_fs model; filesystem/hash.md section 8)
 option(CLIO_CTE_ENABLE_HASH_FS "Build the hash_fs chimod" ON)

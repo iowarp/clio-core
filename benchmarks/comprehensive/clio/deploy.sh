@@ -1,8 +1,9 @@
 #!/bin/bash
 # Deploy a clio filesystem (fs-split build) for the comprehensive harness.
 #   deploy.sh <backend> <mountpoint> <host1> [host2 ...]
-# <backend>: hash | shm_hash | filesystem | single_fs. <mountpoint> must be
-# $CLIO_LOCAL_ROOT/mnt (the suite Cluster's fixed mount); it is checked.
+# <backend>: hash | shm_hash | filesystem | single_fs | shm_single.
+# <mountpoint> must be $CLIO_LOCAL_ROOT/mnt (the suite Cluster's fixed
+# mount); it is checked.
 # Env: CLIO_BIN (default <repo>/build-bench/bin), CLIO_DISK_GB, RUN_DIR,
 # CLIO_REPLICATION (none = one copy, like DAOS SX rd_fac:0 [default] | remote),
 # CLIO_RUNTIME (separate [default] | embedded: the runtime inside the FUSE daemon).

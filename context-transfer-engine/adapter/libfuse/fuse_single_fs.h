@@ -40,7 +40,16 @@
 #ifndef CLIO_CTE_FUSE_SINGLE_FS_H_
 #define CLIO_CTE_FUSE_SINGLE_FS_H_
 
+#include <functional>
+
+namespace clio::cte::single_fs {
+class Fs;
+}  // namespace clio::cte::single_fs
+
 namespace clio::cte::fuse::single_fs {
+
+/** Called with the constructed namespace before it mounts. */
+using PreMount = std::function<void(clio::cte::single_fs::Fs *)>;
 
 /** @return true when CLIO_FS_BACKEND=single_fs */
 bool Requested();
@@ -56,6 +65,21 @@ bool Requested();
  */
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions);
+
+/**
+ * Main, with a hook that adjusts the namespace before it mounts (used by
+ * the shm_single backend to connect the data path to the shm cache).
+ * @param argc argument count
+ * @param argv fuse arguments (options and the mount point)
+ * @param max_threads FUSE worker threads (0: libfuse's default)
+ * @param default_permissions let the kernel check permission bits
+ * @param pre_mount called with the Fs before Mount (may be empty)
+ * @param backend the backend name logged at mount
+ * @return the process exit code
+ */
+int MainWithHook(int argc, char *argv[], unsigned max_threads,
+                 bool default_permissions, const PreMount &pre_mount,
+                 const char *backend);
 
 }  // namespace clio::cte::fuse::single_fs
 

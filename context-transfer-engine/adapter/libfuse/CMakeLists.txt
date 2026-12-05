@@ -82,6 +82,14 @@ target_link_libraries(clio_cte_fuse
     clio_cte_stream_client       # deferred O_APPEND (StreamClient)
     ctp::cxx)
 
+# CLIO_FS_BACKEND=shm_single: single_fs with its file data path through the
+# shm write-through cache (shm_singlefs library).
+if(TARGET clio_cte_shm_singlefs AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(clio_cte_fuse PRIVATE fuse_shm_single.cc)
+  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_SINGLE)
+  target_link_libraries(clio_cte_fuse clio_cte_shm_singlefs)
+endif()
+
 # CLIO_FS_BACKEND=hash: the hash_fs module behind the low-level API, the
 # kernel caching under hash_fs daemon leases (Linux only, like single_fs).
 if(TARGET clio_cte_hash_fs_client AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -243,6 +243,15 @@ class Store {
    */
   int ListDataInodes(std::vector<u64> *out);
 
+  /**
+   * The CTE client every store operation goes through. A layer above
+   * single_fs (shm_singlefs) may connect it to the node's shared-memory
+   * write-through cache before Mount, so page puts and gets run in this
+   * process; single_fs itself never does.
+   * @return the client (owned by this store)
+   */
+  clio::cte::core::Client *Core() { return &core_; }
+
  private:
   /**
    * The data tag of a file (created on first use, then cached).

@@ -250,8 +250,10 @@ class Cluster:
         'CLIO_SUITE_NET_DEAD_FAIL_FAST', '1')
     if self.attr_cache_s is not None:
       e['CLIO_FUSE_ATTR_CACHE_S'] = str(self.attr_cache_s)
-    if self.fs_backend == 'single_fs':
-      e['CLIO_FS_BACKEND'] = 'single_fs'
+    if self.fs_backend in ('single_fs', 'shm_single'):
+      # shm_single: single_fs with its file data path through the shm
+      # write-through cache segment (shm_singlefs).
+      e['CLIO_FS_BACKEND'] = self.fs_backend
       e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
     if self.fs_backend in ('hash', 'shm_hash'):
       # shm_hash: the hash_fs module with the file data path in the FUSE
@@ -462,7 +464,7 @@ class Cluster:
       organizer = (f'    organizer: "{self.organizer}"\n'
                    f'    organizer_period_ms: {self.organizer_period_ms}\n')
     # single_fs stores straight into the core chain.
-    single_fs = self.fs_backend == 'single_fs'
+    single_fs = self.fs_backend in ('single_fs', 'shm_single')
     if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
         not single_fs and self.replication != 'none':
       # Replicated = 2 copies of each byte, one per node: the remote copy

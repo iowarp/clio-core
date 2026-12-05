@@ -1077,6 +1077,19 @@ compose:
   #   CLIO_SINGLE_FS_WRITEBACK_CACHE=1 the kernel writeback cache (0: off)
   #   CLIO_SINGLE_FS_STATS_S=0         log a cache/free stats line this often
 
+  # === shm_singlefs (context-transfer-engine/shm_singlefs) ===
+  # single_fs with its file data path through the node's shared-memory
+  # write-through cache (clio_cte_core_shm_cache_writethru, e.g. pool 568.0):
+  # page puts and gets the segment can serve run in the FUSE daemon with no
+  # task. The namespace, journal and fsync guarantee are single_fs's; fsync
+  # waits for the buffered pages to land (SyncTag on the cache pool). Point
+  # CLIO_SINGLE_FS_CORE_POOL at the cache pool. All CLIO_SINGLE_FS_* settings
+  # apply. Runtime environment:
+  #   CLIO_FS_BACKEND=shm_single          serve shm_singlefs (Linux only)
+  #   CLIO_SHM_SINGLEFS_CACHE_WAIT_S=120  how long a mount waits for a cache
+  #                                       still leasing/formatting its segment
+  #                                       before using the task path (logged)
+
   # === hash_fs home cache (context-transfer-engine/hash_fs) ===
   # Each hash_fs container keeps the directory blocks and inodes it is home
   # for in memory only up to a byte budget; past it, clean items held by no

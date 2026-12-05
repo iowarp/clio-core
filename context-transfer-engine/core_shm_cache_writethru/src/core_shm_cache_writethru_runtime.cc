@@ -89,6 +89,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   OpenSharerLog();
   interposer_next_pool_ = config_.next_pool_id_;
   next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
+  PublishLocator();
   if (!config_.data_pool_.IsNull() && !config_.md_only_ &&
       config_.data_capacity_ > 0) {
     if (config_.data_pool_.minor_ == 0) {
@@ -96,7 +97,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     }
     CLIO_CO_AWAIT(LeaseExtents());
   }
-  if (OpenSegment()) {
+  const bool opened = OpenSegment();
+  FinishLocator(opened);
+  if (opened) {
     // The log's only consumer: a periodic flusher on this container.
     auto *ipc = CLIO_IPC;
     auto flush = ipc->NewTask<FlushLogTask>(clio::run::CreateTaskId(),
@@ -151,8 +154,6 @@ void Runtime::LogStats() {
 
 bool Runtime::OpenSegment() {
   auto *ipc = CLIO_IPC;
-  auto *meta = ipc->GetMetadataAllocator();
-  auto *dir = ipc->GetMetadataDirectory();
   const clio::run::u32 pid = static_cast<clio::run::u32>(ipc->GetRuntimePid());
   wtc::Limits lim;
   lim.seg_size_ = config_.capacity_;
@@ -197,30 +198,44 @@ bool Runtime::OpenSegment() {
     view_.Detach();
     return false;
   }
+  return true;
+}
+
+void Runtime::PublishLocator() {
+  auto *ipc = CLIO_IPC;
+  auto *meta = ipc->GetMetadataAllocator();
+  auto *dir = ipc->GetMetadataDirectory();
   if (meta == nullptr || dir == nullptr) {
-    return true;  // task callers still get the cache; clients cannot attach
+    return;  // task callers still get the cache; clients cannot attach
   }
   auto loc_fp = meta->template Allocate<wtc::Locator>(sizeof(wtc::Locator));
   if (loc_fp.IsNull()) {
-    return true;
+    return;
   }
   wtc::Locator *loc = loc_fp.ptr_;
   std::memset(static_cast<void *>(loc), 0, sizeof(wtc::Locator));
   loc->magic_ = wtc::Locator::kMagic;
-  loc->runtime_pid_ = pid;
-  loc->root_off_ = view_.RootOff();
-  loc->seg_size_ = view_.SegSize();
+  loc->runtime_pid_ = static_cast<clio::run::u32>(ipc->GetRuntimePid());
   loc->entry_pool_ = config_.entry_pool_id_.IsNull()
                          ? 0
                          : config_.entry_pool_id_.ToU64();
-  loc->ready_.store(1, std::memory_order_release);
+  loc->ready_.store(wtc::Locator::kSettingUp, std::memory_order_release);
   locator_ = loc;
   const clio::run::u64 off = static_cast<clio::run::u64>(
       reinterpret_cast<char *>(loc) - reinterpret_cast<char *>(meta));
   if (!dir->RegisterRoot(pool_id_.ToU64(), off)) {
     HLOG(kWarning, "core_shm_cache_writethru: metadata directory full");
   }
-  return true;
+}
+
+void Runtime::FinishLocator(bool ok) {
+  if (locator_ == nullptr) return;
+  if (ok) {
+    locator_->root_off_ = view_.RootOff();
+    locator_->seg_size_ = view_.SegSize();
+  }
+  locator_->ready_.store(ok ? wtc::Locator::kReady : wtc::Locator::kFailed,
+                         std::memory_order_release);
 }
 
 clio::run::TaskResume Runtime::LeaseExtents() {

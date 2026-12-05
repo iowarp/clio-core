@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "clio_cte/single_fs/fs.h"
+#include "clio_cte/shm_singlefs/data_cache.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -74,6 +75,13 @@ namespace {
 constexpr const char *kPhaseEnv = "CLIO_SINGLE_FS_TEST_PHASE";
 constexpr const char *kStorageEnv = "SFS_TEST_STORAGE_DIR";
 constexpr const char *kCorePoolId = "512.0";
+/** The shm write-through cache over the core (SFS_TEST_SHM_CACHE=1). */
+constexpr const char *kCachePoolId = "568.0";
+
+/** @return true when the tests run single_fs over the shm data cache */
+bool UseShmCache() {
+  return ctp::SystemInfo::Getenv("SFS_TEST_SHM_CACHE") == "1";
+}
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 
@@ -95,7 +103,8 @@ fs::path WorkDir() {
 
 unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
 
-/** Runtime config: one persistent core pool, nothing else. */
+/** Runtime config: one persistent core pool, plus the shm cache over it
+ *  when SFS_TEST_SHM_CACHE=1. */
 std::string WriteConfig(const fs::path &work) {
   auto p = [&work](const char *name) { return (work / name).generic_string(); };
   const std::string yaml = p("single_fs.yaml");
@@ -114,6 +123,16 @@ std::string WriteConfig(const fs::path &work) {
        "        persistence_level: long_term\n"
        "    performance:\n"
        "      metadata_log_path: \"" << p("core_meta") << "\"\n";
+  if (UseShmCache()) {
+    f << "  - mod_name: clio_cte_core_shm_cache_writethru\n"
+         "    pool_name: single_fs_shm_cache\n"
+         "    pool_query: local\n"
+         "    pool_id: \"" << kCachePoolId << "\"\n"
+         "    next_pool_id: \"" << kCorePoolId << "\"\n"
+         "    md_only: false\n"
+         "    capacity: \"256M\"\n"
+         "    max_blobs: 65536\n";
+  }
   return yaml;
 }
 
@@ -208,7 +227,8 @@ void RunPhases(const std::vector<std::string> &phases) {
 
 sfs::Options Opts(size_t cache = 64u << 20) {
   sfs::Options o;
-  o.core = clio::run::PoolId::FromString(kCorePoolId);
+  o.core = clio::run::PoolId::FromString(UseShmCache() ? kCachePoolId
+                                                      : kCorePoolId);
   o.name = "single_fs_test";
   o.cache_bytes = cache;
   o.flush_ms = 20;
@@ -287,6 +307,21 @@ std::string ReadAll(sfs::Fs &f, u64 ino) {
     }                                                                \
   } while (0)
 
+/**
+ * Mount @p f. Over the shm cache (SFS_TEST_SHM_CACHE=1) this is the
+ * shm_singlefs mount: the store is connected to the cache segment first, and
+ * the phase fails if it does not connect (the test would otherwise run the
+ * task path and prove nothing about the shm data path).
+ * @param f the namespace (not yet mounted)
+ * @return Mount's result
+ */
+int MountFs(sfs::Fs &f) {
+  if (UseShmCache()) {
+    CHK(clio::cte::shm_singlefs::ConnectDataCache(&f));
+  }
+  return f.Mount();
+}
+
 // ---- phase: ns ----
 
 void PhaseNs() {
@@ -294,7 +329,7 @@ void PhaseNs() {
   u64 d = 0, f1 = 0, f2 = 0, sl = 0;
   {
     sfs::Fs f(Opts());
-    CHK(f.Mount() == 0);
+    CHK(MountFs(f) == 0);
     d = Make(f, sfs::kRootIno, "d", sfs::kTypeDir);
     CHK(d != 0);
     CHK(Make(f, sfs::kRootIno, "d", sfs::kTypeDir) == 0);  // EEXIST
@@ -321,7 +356,7 @@ void PhaseNs() {
   }
   {
     sfs::Fs f(Opts());
-    CHK(f.Mount() == 0);
+    CHK(MountFs(f) == 0);
     sfs::Attr a;
     CHK(Resolve(f, "/d/f1b", &a) == 0 && a.ino == f1);
     CHK(a.nlink == 2 && a.size == data.size() + 4);
@@ -359,7 +394,7 @@ void PhaseNs() {
   }
   {
     sfs::Fs f(Opts());
-    CHK(f.Mount() == 0);
+    CHK(MountFs(f) == 0);
     sfs::Attr a;
     CHK(Resolve(f, "/d", &a) == ENOENT);
     CHK(Resolve(f, "/hard", &a) == 0 && a.ino == f2 && a.nlink == 1);
@@ -376,7 +411,7 @@ void PhaseDir() {
   u64 d = 0;
   {
     sfs::Fs f(Opts());
-    CHK(f.Mount() == 0);
+    CHK(MountFs(f) == 0);
     d = Make(f, sfs::kRootIno, "big", sfs::kTypeDir);
     for (int i = 0; i < kDirFiles; ++i) {
       CHK(Make(f, d, "n" + std::to_string(i), sfs::kTypeFile) != 0);
@@ -389,7 +424,7 @@ void PhaseDir() {
     f.Unmount();
   }
   sfs::Fs f(Opts());
-  CHK(f.Mount() == 0);
+  CHK(MountFs(f) == 0);
   auto names = List(f, d, 64);
   CHK(names.size() == static_cast<size_t>(kDirFiles - (kDirFiles + 2) / 3));
   for (int i = 0; i < kDirFiles; ++i) {
@@ -408,7 +443,7 @@ constexpr int kEvictFiles = 4000;
 
 void PhaseEvict() {
   sfs::Fs f(Opts(256u << 10));  // 256 KiB of items
-  CHK(f.Mount() == 0);
+  CHK(MountFs(f) == 0);
   const u64 d = Make(f, sfs::kRootIno, "e", sfs::kTypeDir);
   for (int i = 0; i < kEvictFiles; ++i) {
     const u64 ino = Make(f, d, "x" + std::to_string(i), sfs::kTypeFile);
@@ -445,7 +480,7 @@ void PhaseEvict() {
 void PhaseKillWork() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
   sfs::Fs f(Opts(1u << 20));
-  CHK(f.Mount() == 0);
+  CHK(MountFs(f) == 0);
   sfs::Attr a;
   u64 d = 0;
   if (Resolve(f, "/k", &a) == 0) {
@@ -516,7 +551,7 @@ void PhaseKillVerify() {
   fprintf(stderr, "kill verify: %zu ledgered files\n", want.size());
   CHK(!want.empty());
   sfs::Fs f(Opts());
-  CHK(f.Mount() == 0);
+  CHK(MountFs(f) == 0);
   for (const auto &[n, sv] : want) {
     sfs::Attr a;
     int rc = Resolve(f, "/k/" + n, &a);
