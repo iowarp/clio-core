@@ -176,6 +176,15 @@ bool g_writeback = false;
 /** A file data path in this process (CLIO_FS_BACKEND=shm_hash); empty
  *  members keep the Read/Write task path. */
 DataHooks g_data;
+/**
+ * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
+ * in this process): one FUSE request per write, no page cache, and no
+ * shared writable mmap (the kernel refuses MAP_SHARED with ENODEV).
+ */
+bool g_direct_io = false;
+/** Direct I/O: the size each file had at its last stat (g_dsz_mu). */
+std::mutex g_dsz_mu;
+std::unordered_map<fuse_ino_t, uint64_t> g_dsz;
 
 std::mutex g_mu;  ///< guards g_nodes, g_attr, g_ent, g_dirops
 std::unordered_map<fuse_ino_t, Node> g_nodes;
@@ -635,6 +644,10 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         l.until_ms = 0;
         ++l.epoch;
         l.pages_stale = true;
+        if (g_direct_io) {
+          std::lock_guard<std::mutex> dg(g_dsz_mu);  // never takes g_mu
+          g_dsz.erase(ino);
+        }
         NoteAttrRevokeLocked(ino);
         attrs.push_back(ino);
         auto n = g_nodes.find(ino);
@@ -1504,6 +1517,10 @@ int ApplySetAttr(const std::string &path, fuse_ino_t ino, struct stat *attr,
     const int rc = Truncate(path, ToId(ino), static_cast<u64>(attr->st_size));
     if (rc != 0) return rc;
     if (g_data.truncated) g_data.truncated(ToId(ino));
+    if (g_direct_io) {
+      std::lock_guard<std::mutex> g(g_dsz_mu);
+      g_dsz.erase(ino);
+    }
   }
   u32 tflags = 0;
   u64 at = 0, mt = 0;
@@ -1807,7 +1824,7 @@ void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
   fi->fh = reinterpret_cast<uint64_t>(h);
   // Pages survive the open only under a lease nobody revoked since.
   fi->keep_cache = KeepPages(ino) ? 1 : 0;
-  fi->direct_io = 0;
+  fi->direct_io = g_direct_io ? 1 : 0;
 }
 
 /** open: a module handle; pages kept only under the attribute lease. */
@@ -1987,11 +2004,54 @@ u32 WriteOnce(u64 fh, u64 tag, u64 off, const ctp::ipc::FullPtr<char> &buf,
   return t->GetReturnCode();
 }
 
+/**
+ * Direct I/O reads: the kernel does not clamp them at its file size, so the
+ * reply must stop at end of file. Bytes below the size seen at the last stat
+ * are served without asking again; a read past it re-stats (the size only
+ * grows here unless an attribute revoke dropped the cached value).
+ * @param ino the inode
+ * @param end offset past the last byte the read wants
+ * @param size receives the file's size
+ * @return 0 or an errno
+ */
+int DirectReadSize(fuse_ino_t ino, u64 end, u64 *size) {
+  {
+    std::lock_guard<std::mutex> g(g_dsz_mu);
+    auto it = g_dsz.find(ino);
+    if (it != g_dsz.end() && it->second >= end) {
+      *size = it->second;
+      return 0;
+    }
+  }
+  Attr a;
+  const int rc = StatIno(ino, &a);
+  if (rc != 0) return rc;
+  if (!a.exists) return ENOENT;
+  *size = a.size;
+  std::lock_guard<std::mutex> g(g_dsz_mu);
+  g_dsz[ino] = a.size;
+  return 0;
+}
+
 /** read: one Read task on this node's container. */
-void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t off,
+void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
           struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
   if (g_data.read) {
+    if (fi->direct_io) {
+      u64 fsz = 0;
+      const int src = DirectReadSize(ino, static_cast<u64>(off) + size, &fsz);
+      if (src != 0) {
+        fuse_reply_err(req, src);
+        return;
+      }
+      if (static_cast<u64>(off) >= fsz) {
+        fuse_reply_buf(req, nullptr, 0);
+        return;
+      }
+      size = static_cast<size_t>(
+          std::min<u64>(size, fsz - static_cast<u64>(off)));
+    }
     thread_local std::vector<char> rbuf;
     if (rbuf.size() < size) rbuf.resize(size);
     const int rc = g_data.read(h->id, static_cast<u64>(off), size, rbuf.data());
@@ -2495,6 +2555,12 @@ bool MountFs() {
   if (g_data.bind && !g_data.bind(g_cfs)) {
     std::fprintf(stderr, "clio_cte_fuse: the data path refused the mount\n");
     return false;
+  }
+  if (g_data.read) {
+    const char *dio = std::getenv("CLIO_HFS_DIRECT_IO");
+    g_direct_io = dio != nullptr && dio[0] == '1';
+    std::fprintf(stderr, "clio_cte_fuse: direct I/O on regular files %s\n",
+                 g_direct_io ? "on" : "off");
   }
   Attr root;
   if (Stat("/", &root) != 0 || !root.is_dir) {

@@ -1136,6 +1136,19 @@ compose:
   #   CLIO_HFS_POOL=clio_cte_hash_fs   the pool, by name or major.minor
   #   CLIO_HASH_FS_WRITEBACK_CACHE=1   kernel writeback cache on a one-
   #                                    container volume (always off on more)
+  #   CLIO_FS_BACKEND=shm_hash         as hash, with file data through the
+  #                                    node's shm write-through cache
+  #   CLIO_HFS_DIRECT_IO=0             shm_hash only: 1 opens regular files
+  #                                    with FUSE direct I/O. Without the
+  #                                    writeback cache, Linux 5.15 splits a
+  #                                    buffered write that starts mid-page
+  #                                    on an uncached page into two FUSE
+  #                                    requests, both serialized under the
+  #                                    file's inode lock; direct I/O sends
+  #                                    one (IO500 ior-hard 4 nodes: write
+  #                                    146 -> 250 MiB/s, read 1547 -> 1755).
+  #                                    Costs: no page cache, and a shared
+  #                                    writable mmap fails (ENODEV).
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
   # Lease semantics with more than one container: a change waits until every
