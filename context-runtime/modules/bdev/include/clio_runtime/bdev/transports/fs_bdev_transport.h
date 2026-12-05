@@ -94,7 +94,14 @@ class FsBdevTransport : public BdevTransport {
   // The log's fsync runs on its own thread, owned by the transport, so it
   // ends with the pool: a runtime periodic task outlives a destroyed pool
   // and retries forever.
-  static constexpr int kAllocLogSyncPeriodMs = 50;
+  //
+  // A safety net only (#1466). Records reach the page cache at allocation
+  // (Append), so a process kill loses none; power-loss ordering comes from
+  // the CTE core, which flushes this log (FlushAllocLog) before every WAL
+  // sync and snapshot, and from Sync, which flushes it after the data. The
+  // old 50 ms period forced an XFS log commit 20x/s that stalled the tier's
+  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s).
+  static constexpr int kAllocLogSyncPeriodMs = 2000;
   std::thread sync_thread_;
   std::mutex sync_mu_;
   /// Sync group commit: tickets issued, the last ticket a finished

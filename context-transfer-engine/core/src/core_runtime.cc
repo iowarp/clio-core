@@ -7611,7 +7611,9 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // taking each one's write token -- so rebuild it only when the WAL must
     // be truncated, or when a change the WAL does not record is pending and
     // the last snapshot is old enough.
-    wal_rc = SyncLogs() ? 0 : kSyncIoRc;
+    // Allocations before the WAL that names them (#1466).
+    CLIO_CO_AWAIT(FlushTargetAllocLogs(wal_rc));
+    if (!SyncLogs()) wal_rc = kSyncIoRc;
     clio::run::u64 wal_bytes = 0;
     for (auto &log : blob_txn_logs_) {
       if (log) wal_bytes += log->Size();
@@ -7943,6 +7945,12 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
            "flush wait; their layouts were snapshotted without it",
            stuck_blobs);
     }
+    // The snapshot names blocks too: their allocations first (#1466).
+    {
+      clio::run::u32 alloc_rc = 0;
+      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
+      if (alloc_rc != 0) wal_rc = alloc_rc;
+    }
     ofs.close();
     if (ofs.fail() || !TransactionLog::DurableReplace(tmp_path, log_path)) {
       HLOG(kError, "FlushMetadata: could not write snapshot {}; the previous "
@@ -8117,6 +8125,16 @@ clio::run::TaskResume Runtime::SyncTag(
     task->return_code_ = kSyncIoRc;
     CLIO_CO_RETURN;
   }
+  // Every target's allocations, then the WAL (#1466): the WAL sync covers
+  // records of other tags too, on devices SyncTagDevices did not touch.
+  {
+    clio::run::u32 alloc_rc = 0;
+    CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
+    if (alloc_rc != 0) {
+      task->return_code_ = kSyncIoRc;
+      CLIO_CO_RETURN;
+    }
+  }
   if (!SyncLogs()) {
     // The bytes are on media but the records locating them may not be:
     // the fsync is not durable (#1443).
@@ -8201,6 +8219,44 @@ clio::run::TaskResume Runtime::SyncTagDevices(
     CLIO_CO_AWAIT(f);
     if (f->GetReturnCode() != 0) rc = 1;
     ++synced;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FlushTargetAllocLogs(clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  std::vector<std::pair<clio::run::PoolId, clio::run::PoolQuery>> devices;
+  {
+    clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+    auto *pool_manager = CLIO_POOL_MANAGER;
+    for (const auto &t : target_list_) {
+      if (t.persistence_level_ ==
+          clio::run::bdev::PersistenceLevel::kVolatile) {
+        continue;
+      }
+      const clio::run::PoolId pid = t.bdev_client_.pool_id_;
+      const clio::run::PoolInfo *info =
+          pool_manager ? pool_manager->GetPoolInfo(pid) : nullptr;
+      // Method ids differ between bdev modules: only a pool known to be the
+      // plain bdev module gets bdev's FlushAllocLog.
+      if (info == nullptr || info->chimod_name_ != "clio_bdev") continue;
+      devices.emplace_back(pid, t.target_query_);
+    }
+  }
+  std::vector<clio::run::Future<clio::run::bdev::FlushAllocLogTask>> futs;
+  futs.reserve(devices.size());
+  for (const auto &d : devices) {
+    clio::run::bdev::Client bdev(d.first);
+    futs.push_back(bdev.AsyncFlushAllocLog(d.second));
+  }
+  for (auto &f : futs) {
+    CLIO_CO_AWAIT(f);
+    if (f->GetReturnCode() != 0) rc = kSyncIoRc;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

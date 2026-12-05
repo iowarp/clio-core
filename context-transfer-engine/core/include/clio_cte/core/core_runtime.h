@@ -332,6 +332,19 @@ public:
                                        clio::run::u64 &synced,
                                        clio::run::u32 &rc);
 
+  /**
+   * Make the allocator log of every non-volatile plain-bdev target durable
+   * (#1466). Called before every WAL sync: a WAL record names blocks the
+   * bdev allocated, so the allocation must be durable no later than the
+   * record, or a power-loss restart could hand those blocks out again. With
+   * this ordering the bdev's own periodic allocator-log sync is only a
+   * safety net and runs rarely (it stalled the tier's data writes).
+   * Targets of other modules (safe_bdev: different method ids) keep their
+   * own sync loops and are skipped.
+   * @param rc OUT 0, or kSyncIoRc if a flush did not complete
+   */
+  clio::run::TaskResume FlushTargetAllocLogs(clio::run::u32 &rc);
+
   clio::run::TaskResume ReclaimCacheReplica(const TagId &tag_id,
                                             const std::string &blob_name,
                                             clio::run::u64 &freed_bytes,
