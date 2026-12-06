@@ -165,22 +165,73 @@ def t_rename_storm(ctx):
     ctx.ok(0, 'makedirs', path=f'{root}/a{a}/b')
     ctx.ok(0, 'write_file', path=f'{root}/a{a}/b/file', size=4096 + a, seed=a)
     dirs += [f'a{a}', f'a{a}/b']
-  rs = ctx.each(lambda i: ctx.ok(i, 'rename_storm', root=root, dirs=dirs,
-                                 iters=300, seed=i + 1, timeout=1800))
   agg = {}
-  for r in rs:
-    for k, v in r.items():
-      agg[k] = agg.get(k, 0) + v
+  # Several rounds, each checked on every node: a node's stale view of a
+  # moved directory (a dentry left at its old place, a negative entry
+  # cached through it) shows up only in some rounds (#1456, #1471).
+  for rnd in range(3):
+    rs = ctx.each(lambda i: ctx.ok(i, 'rename_storm', root=root, dirs=dirs,
+                                   iters=300, seed=100 * rnd + i + 1,
+                                   timeout=1800))
+    for r in rs:
+      for k, v in r.items():
+        agg[k] = agg.get(k, 0) + v
+    mans = [ctx.ok(i, 'tree_manifest', root=root, timeout=600)
+            for i in range(n)]
+    for i in range(1, n):
+      ctx.check(mans[i] == mans[0],
+                f'round {rnd}: node{i} sees a different tree')
+    ndirs = sum(1 for v in mans[0].values() if v[0] == 'd')
+    nfiles = sum(1 for v in mans[0].values() if v[0] == 'f')
+    ctx.check(ndirs == 24, f'round {rnd}: {ndirs} of 24 directories '
+                           f'reachable from the root')
+    ctx.check(nfiles == 12, f'round {rnd}: {nfiles} of 12 files reachable '
+                            f'from the root')
+    # The next round starts from the tree as it is now.
+    dirs = sorted(k for k, v in mans[0].items() if v[0] == 'd')
   ctx.metrics['renames'] = agg
   bad = set(agg) - {'ok', 'ENOENT', 'EINVAL', 'EBUSY', 'ENOTEMPTY'}
   ctx.check(not bad, f'unexpected rename errors: {agg}')
+
+
+@test('dirs_own_rename_visible', 'dirs', min_nodes=2, timeout=2400)
+def t_own_rename_visible(ctx):
+  """A process sees its own completed rename, whatever other nodes move
+  meanwhile (#1471). Every node renames its private directory a/d <-> b/d
+  in a tight loop and, right after each rename, stats the new name, reads
+  the file in it and lists it, while every node also renames the sibling
+  directories of a shared tree into one another. No check after an own
+  rename may fail, and afterwards every node sees the same tree."""
+  n = len(ctx.hosts)
+  root = ctx.p('ownren')
+  storm = f'{root}/storm'
+  ctx.ok(0, 'mkdir', path=root)
+  ctx.ok(0, 'mkdir', path=storm)
+  dirs = []
+  for a in range(12):
+    ctx.ok(0, 'makedirs', path=f'{storm}/a{a}/b')
+    dirs += [f'a{a}', f'a{a}/b']
+  for i in range(n):
+    own = f'{root}/own{i}'
+    ctx.ok(i, 'makedirs', path=f'{own}/a/d/e')
+    ctx.ok(i, 'makedirs', path=f'{own}/b')
+    ctx.ok(i, 'write_hex', path=f'{own}/a/d/f',
+           data_hex=(f'own {own}'.encode() * 64).hex())
+  rs = ctx.each(lambda i: ctx.ok(i, 'own_rename_visible', root=storm,
+                                 storm_dirs=dirs, own=f'{root}/own{i}',
+                                 iters=400, seed=i + 1, timeout=1800))
+  agg = {}
+  for i, r in enumerate(rs):
+    for k, v in r['storm'].items():
+      agg[k] = agg.get(k, 0) + v
+    ctx.check(not r['bad'], f'node{i}: after {r["own_renames"]} own renames, '
+                            f'{len(r["bad"])} failed checks, e.g. '
+                            f'{r["bad"][:5]}')
+  ctx.metrics['own_renames'] = [r['own_renames'] for r in rs]
+  ctx.metrics['storm'] = agg
   mans = [ctx.ok(i, 'tree_manifest', root=root, timeout=600) for i in range(n)]
   for i in range(1, n):
     ctx.check(mans[i] == mans[0], f'node{i} sees a different tree')
-  ndirs = sum(1 for v in mans[0].values() if v[0] == 'd')
-  nfiles = sum(1 for v in mans[0].values() if v[0] == 'f')
-  ctx.check(ndirs == 24, f'{ndirs} of 24 directories reachable from the root')
-  ctx.check(nfiles == 12, f'{nfiles} of 12 files reachable from the root')
 
 
 @test('dirs_crash_restart', 'dirs', min_nodes=2, redeploy_after=True,

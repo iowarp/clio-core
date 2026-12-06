@@ -274,6 +274,7 @@ struct RevokeStats {
   std::atomic<u64> deferred{0};  ///< entry revokes held for our own op
   std::atomic<u64> slow_waits{0};  ///< notifier waits over 100 ms
   std::atomic<u64> moved_dirs{0};  ///< old aliases dropped (DropMovedAlias)
+  std::atomic<u64> moved_dir_enoent{0};  ///< lookups answered ENOENT there
   std::atomic<u64> writes{0};      ///< write callbacks
   std::atomic<u64> write_us{0};    ///< their total latency
   std::atomic<u64> write_kib{0};   ///< their bytes, KiB
@@ -295,7 +296,8 @@ void LogStatsMaybe() {
   }
   std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
                " dir %llu skipped %llu deferred %llu slow_waits %llu"
-               " moved_dirs %llu writes %llu avg_write_us %llu write_mib %llu\n",
+               " moved_dirs %llu moved_dir_enoent %llu writes %llu"
+               " avg_write_us %llu write_mib %llu\n",
                static_cast<unsigned long long>(g_rstats.attr.load()),
                static_cast<unsigned long long>(g_rstats.entry.load()),
                static_cast<unsigned long long>(g_rstats.all.load()),
@@ -304,6 +306,8 @@ void LogStatsMaybe() {
                static_cast<unsigned long long>(g_rstats.deferred.load()),
                static_cast<unsigned long long>(g_rstats.slow_waits.load()),
                static_cast<unsigned long long>(g_rstats.moved_dirs.load()),
+               static_cast<unsigned long long>(
+                   g_rstats.moved_dir_enoent.load()),
                static_cast<unsigned long long>(g_rstats.writes.load()),
                static_cast<unsigned long long>(
                    g_rstats.write_us.load() /
@@ -482,6 +486,14 @@ class Notifier {
     done_cv_.wait_for(l, std::chrono::milliseconds(ms),
                       [&] { return done_ >= seq || !run_; });
   }
+  /**
+   * @param seq Push's return
+   * @return true once the invalidations up to `seq` are done
+   */
+  bool Done(u64 seq) {
+    std::lock_guard<std::mutex> g(mu_);
+    return done_ >= seq || !run_;
+  }
 
  private:
   /** Apply queued invalidations until Stop. */
@@ -528,6 +540,16 @@ constexpr u64 kInvalWaitMs = 50;
  * locks never delay an invalidation a revoke ack (or a lookup) needs.
  */
 Notifier g_lazy_notifier;
+/**
+ * Moved directories' old dentries (DropMovedAlias). Their own thread: an
+ * entry invalidation of the ordinary queue can sit for the whole of a
+ * rename here (the rename holds that directory's kernel lock while it waits
+ * for a lookup), and a drop queued behind it missed its bound, so the
+ * lookup's reply made the kernel answer ESTALE (#1471).
+ */
+Notifier g_alias_notifier;
+/** Moved directories whose old dentry's drop is queued: inode -> seq (g_mu). */
+std::unordered_map<fuse_ino_t, u64> g_alias_pending;
 
 
 /**
@@ -1033,9 +1055,9 @@ int Stat(const std::string &what, Attr *a, LeaseAsk *ask = nullptr) {
 }
 
 /**
- * The attributes of a kernel inode. A file is stated by its id (its names
- * may have moved or gone while it is open); a directory, which has exactly
- * one name, by that name (its times live with its entries).
+ * The attributes of a kernel inode, stated by its id: a file's names may
+ * have moved or gone while it is open, and a directory may have been moved
+ * by another node since this daemon last saw its path.
  * @param ino the inode
  * @param a receives the attributes
  * @param ask leases to take in the same task (null: none)
@@ -1043,15 +1065,16 @@ int Stat(const std::string &what, Attr *a, LeaseAsk *ask = nullptr) {
  */
 int StatIno(fuse_ino_t ino, Attr *a, LeaseAsk *ask = nullptr) {
   if (ino == FUSE_ROOT_ID) return Stat("/", a, ask);
-  std::string dir_path;
+  bool is_dir = false;
   {
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_nodes.find(ino);
-    if (it != g_nodes.end() && it->second.is_dir) {
-      PathOfLocked(ino, &dir_path);
-    }
+    is_dir = it != g_nodes.end() && it->second.is_dir;
   }
-  if (!dir_path.empty()) return Stat(dir_path, a, ask);
+  // A directory by its id too (hfs::FsDirIdPath): its times live with its
+  // entries, which a stat by id reads as well, and the path this daemon
+  // last saw for it goes stale when another node moves it (#1471).
+  if (is_dir) return Stat(hfs::FsDirIdPath(ToId(ino)), a, ask);
   return Stat(hfs::FsIdStatPath(ToId(ino)), a, ask);
 }
 
@@ -1151,30 +1174,80 @@ void ToStat(const Attr &a, struct stat *st) {
  * that alias itself (d_splice_alias), which needs the filesystem's rename
  * lock and fails ESTALE when a rename here holds it. The wait is bounded:
  * the invalidation takes the old directory's lock, which an operation of
- * ours may hold; past the bound the reply goes out and the kernel's own
- * ESTALE retry usually finds the alias gone.
+ * ours may hold (the very rename whose lookup this is, when it moves the
+ * directory into its old place).
+ *
+ * Past the bound the lookup is answered ESTALE without the entry: the
+ * kernel retries the call once, after it let go of its locks. The entry is
+ * withheld so that the kernel never moves the alias itself while a drop is
+ * queued: a queued drop then always means the kernel still shows the
+ * directory at its old place. The retry takes the same locks again before
+ * its lookup, so a drop that lost the race for the lock can still be
+ * blocked when the retry asks, and replying the entry then handed ESTALE to
+ * the caller (#1471). That lookup is answered ENOENT: until the drop lands,
+ * this node's kernel shows the directory at its old place, and the name not
+ * yet existing at the new one is the matching view, so the directory is
+ * neither lost nor seen twice. A rename made here clears the queued drop
+ * (RenameNode): the kernel moved the directory's dentry itself, so a lookup
+ * after it never takes this path.
  * @param ino the directory being replied
  * @param parent the directory it is replied in
+ * @return 0 to reply the entry; ESTALE or ENOENT to answer that instead
+ *         (and not record the directory at the new place)
  */
-void DropMovedAlias(fuse_ino_t ino, fuse_ino_t parent) {
+int DropMovedAlias(fuse_ino_t ino, fuse_ino_t parent) {
   std::vector<Inval> drop;
+  u64 pending = 0;
+  bool again = false;  ///< an earlier lookup's drop is still queued
   {
     std::lock_guard<std::mutex> g(g_mu);
+    auto p = g_alias_pending.find(ino);
+    if (p != g_alias_pending.end()) {
+      pending = p->second;
+      again = !g_alias_notifier.Done(pending);
+    }
     auto it = g_nodes.find(ino);
-    if (it == g_nodes.end() || it->second.parent == 0) return;
-    const Node &n = it->second;
     // Same directory: the kernel renames the alias without the rename lock.
-    if (n.parent == parent) return;
-    auto k = g_kdents.find(n.parent);
-    if (k == g_kdents.end()) return;
-    auto h = k->second.find(n.name);
-    if (h == k->second.end() || h->second != ino) return;
-    h->second = 0;
-    drop.push_back({n.parent, n.name});
+    if (it != g_nodes.end() && it->second.parent != 0 &&
+        it->second.parent != parent) {
+      const Node &n = it->second;
+      auto k = g_kdents.find(n.parent);
+      if (k != g_kdents.end()) {
+        auto h = k->second.find(n.name);
+        if (h != k->second.end() && h->second == ino) {
+          h->second = 0;
+          drop.push_back({n.parent, n.name});
+        }
+      }
+    }
   }
-  ++g_rstats.moved_dirs;
-  const u64 seq = g_notifier.Push(std::move(drop));
-  g_notifier.Wait(seq, kInvalWaitMs);
+  if (!drop.empty()) {
+    ++g_rstats.moved_dirs;
+    pending = g_alias_notifier.Push(std::move(drop));
+    std::lock_guard<std::mutex> g(g_mu);
+    g_alias_pending[ino] = pending;
+  }
+  if (pending == 0) return 0;
+  g_alias_notifier.Wait(pending, kInvalWaitMs);
+  if (!g_alias_notifier.Done(pending)) {
+    static std::atomic<u64> missed{0};
+    if (missed.fetch_add(1) < 32) {
+      std::fprintf(stderr, "clio_cte_fuse: the old dentry of moved directory "
+                   "%llu is not dropped after %llu ms (its old directory is "
+                   "locked); answering %s\n",
+                   static_cast<unsigned long long>(ino),
+                   static_cast<unsigned long long>(kInvalWaitMs),
+                   again ? "ENOENT" : "ESTALE so the kernel retries");
+    }
+    if (again) ++g_rstats.moved_dir_enoent;
+    return again ? ENOENT : ESTALE;
+  }
+  std::lock_guard<std::mutex> g(g_mu);
+  auto p = g_alias_pending.find(ino);
+  if (p != g_alias_pending.end() && p->second <= pending) {
+    g_alias_pending.erase(p);
+  }
+  return 0;
 }
 
 /**
@@ -1240,6 +1313,22 @@ int NegativeLeased(fuse_ino_t parent, const std::string &leaf, double held_s,
 }
 
 /**
+ * What a lookup of `leaf` in kernel directory `parent` stats: the name in
+ * that directory by its id (hfs::FsDirIdPath), not the path this daemon
+ * last saw for it. The kernel holds the directory wherever it now is; that
+ * path goes stale when another node moves it or an ancestor, and its
+ * "absent" answer for a name the directory holds was cached as a negative
+ * dentry under the name's lease (#1471). The root never moves.
+ * @param parent the directory (kernel inode)
+ * @param path the name's full path (the root's children keep it)
+ * @return the Stat argument
+ */
+std::string LookupWhat(fuse_ino_t parent, const std::string &path) {
+  if (parent == FUSE_ROOT_ID) return path;
+  return hfs::FsDirIdPath(ToId(parent), path.substr(path.rfind('/') + 1));
+}
+
+/**
  * Resolve a name on several nodes: the name's lease, then one getattr at
  * this node's container that also takes the inode's attribute lease before
  * it reads the attributes (one round trip, not a lease call and a second
@@ -1263,7 +1352,7 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
   LeaseAsk ask;
   ask.flags = hfs::kGetattrLeaseAttr;
   Attr a;
-  const int rc = Stat(path, &a, &ask);
+  const int rc = Stat(LookupWhat(parent, path), &a, &ask);
   if (rc == ENOENT) return NegativeLeased(parent, leaf, held_s, name_epoch, e);
   if (rc != 0) return rc;
   const fuse_ino_t ino = ToIno(a.id);
@@ -1289,7 +1378,10 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
   // tying the two made every path walk through it look the directory up
   // again (#1459: about 6 lookups per open in mdtest-hard).
   e->entry_timeout = ent_s;
-  if (a.is_dir) DropMovedAlias(ino, parent);
+  if (a.is_dir) {
+    const int drc = DropMovedAlias(ino, parent);
+    if (drc != 0) return drc;
+  }
   Intern(ino, parent, path, a.is_dir);
   return 0;
 }
@@ -1316,7 +1408,8 @@ int Resolve(fuse_ino_t parent, const std::string &path,
                          : HoldLease(&g_ent, hfs::kLeaseEntries, parent,
                                      &ent_epoch, nullptr);
   Attr a;
-  int rc = Stat(path, &a);
+  const std::string what = LookupWhat(parent, path);
+  int rc = Stat(what, &a);
   if (rc == ENOENT) {
     // Negative dentries only on one node: on several, a create elsewhere
     // would have to invalidate one under the directory's kernel lock.
@@ -1334,7 +1427,7 @@ int Resolve(fuse_ino_t parent, const std::string &path,
     // A change that committed between the stat and the lease revoked no
     // lease of ours: read again under the lease.
     xgen = XattrGen(ino);
-    rc = Stat(path, &a);
+    rc = Stat(what, &a);
     if (rc != 0) return rc == ENOENT ? Resolve(parent, path, e) : rc;
     under_lease = ToIno(a.id) == ino;
   }
@@ -1349,7 +1442,10 @@ int Resolve(fuse_ino_t parent, const std::string &path,
   ToStat(a, &e->attr);
   e->attr_timeout = attr_s;
   e->entry_timeout = std::min(ent_s, attr_s);
-  if (a.is_dir && g_multi) DropMovedAlias(ino, parent);
+  if (a.is_dir && g_multi) {
+    const int drc = DropMovedAlias(ino, parent);
+    if (drc != 0) return drc;
+  }
   Intern(ino, parent, path, a.is_dir);
   return 0;
 }
@@ -1761,7 +1857,11 @@ void Rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
 
 /**
  * Move the inode named (parent, name) to (newparent, newname); everything
- * under it follows through the parent links.
+ * under it follows through the parent links. The kernel moved the inode's
+ * dentry itself, so an old dentry of it still queued for dropping
+ * (DropMovedAlias) no longer stands between a lookup and its entry: the
+ * queued drop is forgotten, and a lookup of the new name right after this
+ * rename is answered with the entry (#1471).
  * @param parent the old directory
  * @param name the old name
  * @param newparent the new directory
@@ -1784,6 +1884,7 @@ void RenameNode(fuse_ino_t parent, const char *name, fuse_ino_t newparent,
       n.parent = newparent;
       n.name = newname;
       n.path = to;
+      g_alias_pending.erase(kv.first);
       break;
     }
   }
@@ -1793,6 +1894,7 @@ void RenameNode(fuse_ino_t parent, const char *name, fuse_ino_t newparent,
   if (si != src.end()) moved = si->second;
   src[name] = 0;
   g_kdents[newparent][newname] = moved;
+  if (moved != 0) g_alias_pending.erase(moved);
 }
 
 /** rename (RENAME_NOREPLACE checked first; EXCHANGE unsupported). */
@@ -2420,11 +2522,11 @@ int FetchDir(DirHandle *d) {
 /** opendir: fetch the listing; keep it only on one node under a lease. */
 void OpenDir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   auto *d = new DirHandle();
-  if (!PathOf(ino, &d->path)) {
-    delete d;
-    fuse_reply_err(req, ESTALE);
-    return;
-  }
+  // The directory by its id (hfs::FsDirIdPath), as lookups in it go: the
+  // path this daemon last saw for it goes stale when another node moves it
+  // (#1471), and its listing then failed or named another directory.
+  d->path = ino == FUSE_ROOT_ID ? std::string("/")
+                                : hfs::FsDirIdPath(ToId(ino));
   const int rc = FetchDir(d);
   if (rc != 0) {
     delete d;
@@ -2776,6 +2878,7 @@ bool MountFs() {
   }
   g_notifier.Start();
   g_lazy_notifier.Start();
+  g_alias_notifier.Start();
   g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
   g_lease->Start();
   std::fprintf(stderr, "clio_cte_fuse: backend hash (%s, writeback cache "
@@ -2875,6 +2978,7 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   g_lease->Stop();
   g_notifier.Stop();
   g_lazy_notifier.Stop();
+  g_alias_notifier.Stop();
   if (g_se != nullptr) fuse_session_destroy(g_se);
   g_se = nullptr;
   g_lease.reset();

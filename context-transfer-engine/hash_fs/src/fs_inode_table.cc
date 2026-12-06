@@ -2448,6 +2448,20 @@ clio::run::TaskResume Runtime::ResolvePath(const std::string &path,
     CLIO_CO_RETURN;
   }
   size_t pos = 1;
+  if (path.rfind(kFsDirIdPrefix, 0) == 0) {
+    // FsDirIdPath: start at the named directory, not at "/". Its own
+    // parent is not known here (0); the components after it walk as usual.
+    const size_t id_at = sizeof(kFsDirIdPrefix) - 1;
+    const size_t slash = path.find('/', id_at);
+    ent.id_ = std::strtoull(path.c_str() + id_at, nullptr, 10);
+    ent.state_ = kRowLive;
+    if (ent.id_ == 0) {
+      rc = ENOENT;
+      CLIO_CO_RETURN;
+    }
+    if (slash == std::string::npos) CLIO_CO_RETURN;
+    pos = slash + 1;
+  }
   while (pos <= path.size()) {
     size_t slash = path.find('/', pos);
     if (slash == std::string::npos) slash = path.size();

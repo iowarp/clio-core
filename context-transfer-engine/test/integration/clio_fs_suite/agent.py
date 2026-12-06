@@ -1062,6 +1062,61 @@ print(json.dumps({'bad': bad}))
                    for dp, dns, _ in os.walk(root) for d in dns] or names
     return counts
 
+  def _own_rename_once(self, src, dst, payload):
+    """Rename this node's directory src -> dst, then at once look the new
+    name up, open the file in it and list it, and check the old name is
+    gone. Returns None, or what went wrong."""
+    try:
+      os.rename(src, dst)
+    except OSError as e:
+      return f'rename {src} -> {dst}: {os.strerror(e.errno)}'
+    try:
+      if not stat_mod.S_ISDIR(os.stat(dst).st_mode):
+        return f'stat {dst}: not a directory'
+      with open(os.path.join(dst, 'f'), 'rb') as f:
+        if f.read() != payload:
+          return f'{dst}/f: wrong contents'
+      if sorted(os.listdir(dst)) != ['e', 'f']:
+        return f'listdir {dst}: {sorted(os.listdir(dst))}'
+      os.stat(os.path.join(dst, 'e'))
+    except OSError as e:
+      return f'after rename to {dst}: {e.strerror} on {e.filename}'
+    if os.path.lexists(src):
+      return f'{src} still exists after it was renamed'
+    return None
+
+  def op_own_rename_visible(self, root, storm_dirs, own, iters, seed):
+    """A process sees its own completed rename (#1471): this node renames its
+    private directory `own`/a/d <-> `own`/b/d over and over, and right after
+    each rename stats the new name, reads the file in it and lists it, while
+    a thread on this node (and every other node) renames the sibling
+    directories `storm_dirs` (relative to root) into one another. Returns
+    the storm's errno counts, the number of own renames and every failure
+    seen after one (none is allowed)."""
+    out = {}
+
+    def storm():
+      out['storm'] = self.op_rename_storm(root, storm_dirs, iters, seed)
+
+    t = threading.Thread(target=storm)
+    t.start()
+    payload = f'own {own}'.encode() * 64
+    a, b = os.path.join(own, 'a', 'd'), os.path.join(own, 'b', 'd')
+    n, bad = 0, []
+    while t.is_alive() or n < 200:
+      src, dst = (a, b) if n % 2 == 0 else (b, a)
+      err = self._own_rename_once(src, dst, payload)
+      n += 1
+      if err is not None:
+        bad.append(err)
+        if len(bad) >= 20 or not os.path.isdir(src) and \
+            not os.path.isdir(dst):
+          break
+        if os.path.isdir(src) and not os.path.isdir(dst):
+          n -= 1  # the rename failed: try the same direction again
+    t.join()
+    return {'storm': out.get('storm', {}), 'own_renames': n, 'bad': bad}
+
   def op_race_dirs(self, paths, mode, seed):
     """One side of an rmdir-vs-create race: visit `paths` in a seeded random
     order and either rmdir each (mode 'rmdir') or create a file inside each

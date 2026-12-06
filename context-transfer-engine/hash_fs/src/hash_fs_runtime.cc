@@ -1746,7 +1746,9 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     clio::run::u64 par = 0;
     int erc = 0;
     lease = ~0ull;
-    if (path == "/") {
+    if (path == "/" || FsIsBareDirIdPath(path)) {
+      // The root, or a directory named by its id (FsDirIdPath): no row of
+      // its parent to read.
       CLIO_CO_AWAIT(ResolvePath(path, ent, par, erc, &lease));
     } else {
       InodeRow pent;

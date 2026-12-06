@@ -170,6 +170,40 @@ inline std::string FsIdStatPath(clio::run::u64 packed) {
   return std::string(kFsIdStatPrefix) + std::to_string(packed);
 }
 
+/** Prefix of a path that starts at a directory named by its id instead of
+ *  at "/" (FsDirIdPath). No real path can start with it. */
+inline constexpr const char kFsDirIdPrefix[] = "\x01" "dir:";
+
+/**
+ * A path that resolves from directory `dir` (by id) rather than from "/":
+ * "\x01dir:<dir>" names the directory itself, "\x01dir:<dir>/<leaf>" one of
+ * its entries. A FUSE daemon names the directory a lookup or a listing is
+ * for this way: the kernel holds that directory, wherever it now is, and
+ * the path its daemon last saw for it may be stale (another node moved it
+ * or an ancestor). Resolving that stale path answered "absent" for a name
+ * the directory holds, and the kernel cached the answer (#1471).
+ * Accepted by Getattr and ReaddirRange (through ResolvePath).
+ * @param dir packed directory id
+ * @param leaf entry name; empty names the directory itself
+ * @return the path
+ */
+inline std::string FsDirIdPath(clio::run::u64 dir,
+                               const std::string &leaf = std::string()) {
+  std::string p = std::string(kFsDirIdPrefix) + std::to_string(dir);
+  if (!leaf.empty()) p += "/" + leaf;
+  return p;
+}
+
+/**
+ * Whether `path` is a bare FsDirIdPath (the directory itself, no entry).
+ * @param path a normalized path
+ * @return true for "\x01dir:<id>"
+ */
+inline bool FsIsBareDirIdPath(const std::string &path) {
+  return path.rfind(kFsDirIdPrefix, 0) == 0 &&
+         path.find('/') == std::string::npos;
+}
+
 inline clio::run::PoolQuery FsPathQuery() {
   return clio::run::PoolQuery::Local();
 }
