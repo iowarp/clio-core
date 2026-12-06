@@ -183,6 +183,7 @@ clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
   if (rc != 0) CLIO_CO_RETURN;
   FsReq o;
   o.id_ = req.id_;
+  o.writer_ = req.writer_;
   rc = InodeOpenLocal(o, resp);
   if (rc != 0) {
     // Not resident after all (ownership moved while the record was being
@@ -205,6 +206,7 @@ clio::run::TaskResume Runtime::InodeDiscard(const FsReq &req) {
     // not close someone else's file.
     if (it != handles_.end() && FsPack(it->second->tag_id_) == req.id_) {
       if (it->second->open_count_ > 0) it->second->open_count_--;
+      ReleaseWriteHandleLocked(req.a_, *it->second);
       handles_.erase(it);
     }
   }

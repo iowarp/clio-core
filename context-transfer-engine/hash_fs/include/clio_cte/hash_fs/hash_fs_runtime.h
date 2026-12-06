@@ -324,6 +324,9 @@ class Runtime : public clio::run::Container {
     clio::run::u32 from_ = 0;
     clio::run::u64 have_ = 0;     ///< from_ != 0: version of the requester's copy
     clio::run::u64 reg_ = 0;      ///< from_ != 0: the registration its copy is under
+    /** Inode opens (kShardInodeOpen, kInsCreateOpen): the opening container
+     *  + 1 when the handle is for writing; 0 for a read-only open. */
+    clio::run::u32 writer_ = 0;
   };
 
   /** Response of one ShardOp. */
@@ -348,6 +351,9 @@ class Runtime : public clio::run::Container {
     /** kInsCreateOpen: the encoded response of the inode's create-and-open
      *  (its handle and attributes); empty when no inode was opened. */
     std::string opened_;
+    /** kShardInodeOpen of a write handle: 1 when another container already
+     *  holds the inode open for writing (InodeState::write_nodes_). */
+    clio::run::u32 multi_writer_ = 0;
   };
   /** Encode a shard response (as ShardOp replies carry it). */
   static std::string EncodeResp(const FsResp &r);
@@ -482,6 +488,11 @@ class Runtime : public clio::run::Container {
    */
   struct InodeState : Inode {
     clio::run::u32 open_count_ = 0;  ///< live handles
+    /** Write handles open on this inode, per requesting container. */
+    std::map<clio::run::u32, clio::run::u32> write_nodes_;
+    /** Write handles from two containers met while it was open: every write
+     *  open until the last write handle closes is reported multi-writer. */
+    bool shared_writes_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
     /** Containers caching its attrs -> their registration number. */
@@ -505,6 +516,14 @@ class Runtime : public clio::run::Container {
    *  inode (a hash of the record): reloading one only floors the size. */
   std::unordered_map<clio::run::u64, clio::run::u64> reconciled_recs_;  ///< meta_mu_
   std::atomic<clio::run::u64> next_handle_{1};
+  /** Write handles: handle -> requesting container + 1 (meta_mu_). */
+  std::unordered_map<clio::run::u64, clio::run::u32> handle_writer_;
+  /**
+   * Forget a write handle's per-container count (meta_mu_ held).
+   * @param h the handle being released
+   * @param fi its inode
+   */
+  void ReleaseWriteHandleLocked(clio::run::u64 h, InodeState &fi);
 
   // ---- inode-table blocks (fs_inode_table.cc) ----
   /** Identifies one block: (directory id, block index). */

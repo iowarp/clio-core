@@ -1159,6 +1159,20 @@ compose:
   #                                    never map files (MPI-IO/IOR-style
   #                                    shared-file writes); leave it 0 for
   #                                    general workloads.
+  #   CLIO_HFS_SHARED_DIRECT_IO=1      shm_hash only: a write open of a file
+  #                                    another node already holds open for
+  #                                    writing (the inode's home counts
+  #                                    write handles per node) gets direct
+  #                                    I/O for that open only. Concurrent
+  #                                    shared-file writers on several nodes
+  #                                    (IOR-hard) then send one request per
+  #                                    write; files written from one node
+  #                                    stay buffered and mmap-able. Once
+  #                                    two nodes write a file at once, every
+  #                                    write open of it until its last
+  #                                    writer closes is direct (and cannot
+  #                                    be mapped shared); opens made before
+  #                                    that stay buffered. 0 turns it off.
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
   # Lease semantics with more than one container: a change waits until every

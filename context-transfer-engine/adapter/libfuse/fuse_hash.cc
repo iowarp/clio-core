@@ -169,6 +169,8 @@ struct Handle {
    * carries only fh and flags, never the direct_io bit the open set.
    */
   bool direct = false;
+  /** The home reported another node writing this file when it opened. */
+  bool multi_writer = false;
   std::mutex reopen_mu;    ///< one reopen at a time
 };
 
@@ -187,6 +189,15 @@ DataHooks g_data;
  * shared writable mmap (the kernel refuses MAP_SHARED with ENODEV).
  */
 bool g_direct_io = false;
+/**
+ * Direct I/O for a write open of a file another node is writing too
+ * (CLIO_HFS_SHARED_DIRECT_IO, default on with a data path). Buffered writes
+ * that start mid-page reach the daemon as two requests on kernels without
+ * the writeback cache; concurrent shared-file writers on several nodes
+ * (IOR-hard) pay that on every record. Files written from one node stay
+ * buffered, so shared mmap (sqlite, MAP_SHARED) keeps working there.
+ */
+bool g_shared_direct_io = false;
 /** Direct I/O: the size each file had at its last stat (g_dsz_mu). */
 std::mutex g_dsz_mu;
 std::unordered_map<fuse_ino_t, uint64_t> g_dsz;
@@ -649,7 +660,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         l.until_ms = 0;
         ++l.epoch;
         l.pages_stale = true;
-        if (g_direct_io) {
+        {
           std::lock_guard<std::mutex> dg(g_dsz_mu);  // never takes g_mu
           g_dsz.erase(ino);
         }
@@ -1522,7 +1533,7 @@ int ApplySetAttr(const std::string &path, fuse_ino_t ino, struct stat *attr,
     const int rc = Truncate(path, ToId(ino), static_cast<u64>(attr->st_size));
     if (rc != 0) return rc;
     if (g_data.truncated) g_data.truncated(ToId(ino));
-    if (g_direct_io) {
+    {
       std::lock_guard<std::mutex> g(g_dsz_mu);
       g_dsz.erase(ino);
     }
@@ -1620,6 +1631,7 @@ int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
   h->fh = t->handle_;
   h->id = t->tag_packed_;
   h->path = path;
+  h->multi_writer = t->multi_writer_ != 0;
   *created = t->created_ != 0;
   if (opened != nullptr && t->has_attr_ != 0) {
     opened->exists = true;
@@ -1829,7 +1841,8 @@ void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
   fi->fh = reinterpret_cast<uint64_t>(h);
   // Pages survive the open only under a lease nobody revoked since.
   fi->keep_cache = KeepPages(ino) ? 1 : 0;
-  fi->direct_io = g_direct_io ? 1 : 0;
+  fi->direct_io = (g_direct_io || (g_shared_direct_io && h->multi_writer))
+                      ? 1 : 0;
   h->direct = fi->direct_io != 0;
 }
 
@@ -2596,8 +2609,12 @@ bool MountFs() {
   if (g_data.read) {
     const char *dio = std::getenv("CLIO_HFS_DIRECT_IO");
     g_direct_io = dio != nullptr && dio[0] == '1';
-    std::fprintf(stderr, "clio_cte_fuse: direct I/O on regular files %s\n",
-                 g_direct_io ? "on" : "off");
+    const char *sdio = std::getenv("CLIO_HFS_SHARED_DIRECT_IO");
+    g_shared_direct_io = sdio == nullptr || sdio[0] != '0';
+    std::fprintf(stderr, "clio_cte_fuse: direct I/O on regular files %s; "
+                 "for files written from several nodes %s\n",
+                 g_direct_io ? "on" : "off",
+                 (g_direct_io || g_shared_direct_io) ? "on" : "off");
   }
   Attr root;
   if (Stat("/", &root) != 0 || !root.is_dir) {

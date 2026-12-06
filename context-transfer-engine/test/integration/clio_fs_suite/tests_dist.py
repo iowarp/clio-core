@@ -341,6 +341,34 @@ def t_shared_fsync(ctx):
       ctx.check(not wrong, f'records read back wrong: {wrong}')
 
 
+@test('xnode_two_writer_shared_read', 'dist', min_nodes=3, timeout=1800)
+def t_two_writer_shared_read(ctx):
+  """Two nodes write one shared file at once with unaligned 47008-byte
+  records (on shm_hash the second node's opens can go direct I/O while the
+  first node's stay buffered); a third node, which never wrote, then opens
+  it buffered and must read every record of both writers exact, and so must
+  each writer for the other's records."""
+  p = ctx.p('two_writers.bin')
+  procs, segs = 4, 200
+
+  def write(i):
+    r = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=2, procs=procs,
+               segs=segs, mode='write', timeout=1200)
+    ctx.check(not r['nerr'], f'node {i}: fsync failed: {r["fsync_errs"]}')
+  for r in parallel(write, [0, 1]):
+    if isinstance(r, Exception):
+      raise r
+  wrong = []
+  # Node 2 reads as "node 0" (the second writer's records) and as "node 1"
+  # (the first writer's); each writer reads the other's.
+  for reader, as_node in ((2, 0), (2, 1), (0, 0), (1, 1)):
+    r = ctx.ok(reader, 'shared_fsync', path=p, node=as_node, nodes=2,
+               procs=procs, segs=segs, mode='verify', timeout=1200)
+    if r['nbad']:
+      wrong.append((reader, as_node, r['nbad'], r['bad']))
+  ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
 @test('xnode_mkdir_race', 'dist', min_nodes=2)
 def t_mkdir_race(ctx):
   """mkdir of the same name from every node: exactly one succeeds."""

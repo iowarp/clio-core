@@ -491,6 +491,9 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   r.dir_id_ = pe.id_;
   r.dir_ = FsParentDir(path);
   r.leaf_ = FsLeaf(path);
+  // A write open says who opens it: the inode's home counts write handles
+  // per container and reports a file written from several nodes.
+  if ((task->flags_ & O_ACCMODE) != O_RDONLY) r.writer_ = container_id_ + 1;
   clio::run::u64 last_id = 0;
   for (int attempt = 0;; ++attempt) {
     FsResp er, opened;
@@ -503,6 +506,7 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
       task->handle_ = opened.handle_;
       task->size_ = opened.attr_.size_;
       task->created_ = er.created_;
+      task->multi_writer_ = opened.multi_writer_;
       task->tag_packed_ = er.id_;
       FillOpenAttr(opened.attr_, task.get());
       task->return_code_ = 0;
@@ -514,6 +518,9 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
     o.id_ = er.id_;
     o.dir_ = path;  // the name it is opened by (mirror key)
     o.flags_ = er.created_ ? 0u : (task->flags_ & O_TRUNC);
+    // Who opens it and whether for writing: the home counts write handles
+    // per container and says when another node is writing too.
+    o.writer_ = r.writer_;
     FsResp orr;
     // fs_cr_open: the separate open of a file this Open just created.
     const unsigned long long ev_o0 = er.created_ ? ev::Now() : 0;
@@ -535,6 +542,7 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
     task->size_ = orr.attr_.size_;
     task->created_ = er.created_;
     task->tag_packed_ = er.id_;
+    task->multi_writer_ = orr.multi_writer_;
     // The home had the inode in hand to open it: its attributes go back
     // too, so the caller need not stat it there right after.
     if (orr.rc_ == 0) FillOpenAttr(orr.attr_, task.get());
@@ -1166,6 +1174,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
     if (it != handles_.end()) {
       fi = it->second;
       handles_.erase(it);
+      ReleaseWriteHandleLocked(task->handle_, *fi);
     }
   }
   if (fi == nullptr) {

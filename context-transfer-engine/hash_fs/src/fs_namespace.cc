@@ -92,6 +92,7 @@ void EncReq(const Runtime::FsReq &r, std::string *out) {
   e.U32(r.from_);
   e.U64(r.have_);
   e.U64(r.reg_);
+  e.U32(r.writer_);
 }
 
 /** Decode a request. @return false on a malformed buffer */
@@ -102,7 +103,7 @@ bool DecReq(const std::string &s, Runtime::FsReq *r) {
          d.U64(&r->b_) && d.U32(&r->type_) && d.U32(&r->flags_) &&
          d.U32(&r->mode_) && d.U32(&r->uid_) && d.U32(&r->gid_) &&
          d.U64(&r->dir_id_) && d.U32(&r->block_) && d.U32(&r->from_) &&
-         d.U64(&r->have_) && d.U64(&r->reg_);
+         d.U64(&r->have_) && d.U64(&r->reg_) && d.U32(&r->writer_);
 }
 
 /** Encode a response. */
@@ -120,6 +121,7 @@ void EncResp(const Runtime::FsResp &r, std::string *out) {
   e.U64(r.reg_);
   e.Str(r.deltas_);
   e.Str(r.opened_);
+  e.U32(r.multi_writer_);
 }
 
 /** Decode a response. @return false on a malformed buffer */
@@ -128,7 +130,8 @@ bool DecResp(const std::string &s, Runtime::FsResp *r) {
   return d.U32(&r->rc_) && d.U64(&r->id_) && d.U32(&r->type_) &&
          d.U64(&r->old_id_) && d.U32(&r->old_type_) && d.U32(&r->created_) &&
          d.U64(&r->handle_) && Runtime::DecodeAttr(d, &r->attr_) && d.Str(&r->str_) &&
-         d.U64(&r->reg_) && d.Str(&r->deltas_) && d.Str(&r->opened_);
+         d.U64(&r->reg_) && d.Str(&r->deltas_) && d.Str(&r->opened_) &&
+         d.U32(&r->multi_writer_);
 }
 
 }  // namespace
@@ -513,8 +516,34 @@ int Runtime::InodeOpenLocal(const FsReq &req, FsResp &resp) {
   fi->open_count_++;
   handles_[h] = fi;
   resp.handle_ = h;
+  // A write handle: counted per container, so the writers of a second node
+  // (and every writer after them) can be told.
+  if (req.writer_ != 0) {
+    const clio::run::u32 who = req.writer_ - 1;
+    for (const auto &kv : fi->write_nodes_) {
+      if (kv.first != who && kv.second != 0) fi->shared_writes_ = true;
+    }
+    if (fi->shared_writes_) resp.multi_writer_ = 1;
+    fi->write_nodes_[who]++;
+    handle_writer_[h] = req.writer_;
+  }
   InodeAttrLocked(*fi, &resp.attr_);
   return 0;
+}
+
+void Runtime::ReleaseWriteHandleLocked(clio::run::u64 h, InodeState &fi) {
+  auto w = handle_writer_.find(h);
+  if (w == handle_writer_.end()) return;
+  const clio::run::u32 who = w->second - 1;
+  handle_writer_.erase(w);
+  auto it = fi.write_nodes_.find(who);
+  if (it == fi.write_nodes_.end()) return;
+  if (it->second > 1) {
+    it->second--;
+  } else {
+    fi.write_nodes_.erase(it);
+  }
+  if (fi.write_nodes_.empty()) fi.shared_writes_ = false;
 }
 
 void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
