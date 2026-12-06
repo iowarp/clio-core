@@ -216,6 +216,13 @@ class Cluster:
     self.hostfile = os.path.join(run_dir, 'hostfile')
 
   # -- configuration -------------------------------------------------------
+
+  def env_for_runtime_probe_silence(self):
+    """The liveness probe silence (seconds) the runtimes run with: how long a
+    node may be quiet before it is probed and, failing, declared dead."""
+    return str(getattr(self, 'probe_silence_s', 0) or
+               os.environ.get('CLIO_SUITE_PROBE_SILENCE_S', '10'))
+
   def env(self):
     """Environment every daemon/mount/agent on a node runs with."""
     e = {
@@ -241,9 +248,7 @@ class Cluster:
     for k in ('CLIO_WTC_TRACE', 'CLIO_CTE_TRACE_PUT'):  # tracing (debug)
       if os.environ.get(k):
         e[k] = os.environ[k]
-    e['CLIO_PROBE_SILENCE_S'] = str(getattr(self, 'probe_silence_s', 0) or
-                                    os.environ.get(
-                                        'CLIO_SUITE_PROBE_SILENCE_S', '10'))
+    e['CLIO_PROBE_SILENCE_S'] = self.env_for_runtime_probe_silence()
     e['CLIO_NET_RETRY_TIMEOUT_S'] = os.environ.get(
         'CLIO_SUITE_NET_RETRY_TIMEOUT_S', '10')
     e['CLIO_NET_DEAD_FAIL_FAST'] = os.environ.get(

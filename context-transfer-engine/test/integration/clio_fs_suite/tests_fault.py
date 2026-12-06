@@ -817,18 +817,33 @@ def t_data_failover(ctx):
   vh = ctx.hosts[victim]
   ctx.cl.kill_fuse(vh)
   ctx.cl.kill_runtime(vh)
+  t_kill = time.time()
   time.sleep(3)
   survivors = [i for i in range(n) if i != victim]
   bad = []
+  slowest = (0.0, None)
   for i in survivors:
     for k, p in enumerate(files):
+      t0 = time.time()
       r = ctx.a(i).call('verify_file', timeout=OP_DEADLINE, path=p, size=size,
                         seed=100 + k)
+      dt = time.time() - t0
+      if dt > slowest[0]:
+        slowest = (dt, (i, p.rsplit('/', 1)[-1], round(t0 - t_kill, 1)))
       if not (r.get('ok') and r['ret']['ok']):
         bad.append((i, p, r.get('err') or r.get('ret')))
   ctx.metrics['unreadable_while_down'] = len(bad)
+  ctx.metrics['slowest_read_while_down_s'] = [round(slowest[0], 1),
+                                              slowest[1]]
   ctx.check(not bad, f'{len(bad)} reads failed while node{victim} was down, '
                      f'e.g. {bad[:2]}')
+  # Failover is bounded: the first reads of the dead owner's pages wait for
+  # the cluster to declare it dead (the probe silence), then go to the
+  # stand-in -- not for the network retry window on top (#1467: ~22 s).
+  bound = int(ctx.cl.env_for_runtime_probe_silence()) + 8
+  ctx.check(slowest[0] <= bound,
+            f'a read while node{victim} was down took {slowest[0]:.1f} s '
+            f'(bound {bound} s): {slowest[1]}')
   # Changes while it is down: new files and an overwrite.
   w = survivors[0]
   ctx.ok(w, 'write_file', path=files[0], size=size, seed=900, fsync=True)

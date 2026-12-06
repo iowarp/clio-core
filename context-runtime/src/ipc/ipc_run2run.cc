@@ -1833,6 +1833,12 @@ void IpcManagerRun2Run::ScanSendMapTimeouts() {
       if (task_net_timeout >= 0) {
         task_timeout = task_net_timeout;
       }
+      // Fail-fast: a task sent to a peer that is now declared dead went to
+      // a process that is gone; no answer will come. Waiting the retry
+      // window on top of the detection doubled a dead owner's stall (#1467:
+      // ~22 s, then EIO, for a read the stand-in could have served). The
+      // caller resends to the stand-in, as for a send that fails fast.
+      if (Run2RunFailFastDead()) task_timeout = 0.0f;
 
       OriginProgress &prog = kv.second;
       for (clio::run::u32 rid = 0; rid < prog.replicas.size(); ++rid) {

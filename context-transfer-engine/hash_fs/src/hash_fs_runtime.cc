@@ -63,6 +63,11 @@ struct OpenEvlat {
  *  between them (us) while the cluster marks the node dead. */
 constexpr int kAdvanceRetries = 10;
 constexpr double kAdvanceRetryUs = 1000000.0;
+/** Page reads and writes resent after their owner was lost (ReadPages,
+ *  WritePages), and the pause before each: the stand-in serves once the
+ *  owner is declared dead. */
+constexpr int kPageReadRetries = 10;
+constexpr double kPageReadRetryUs = 500000.0;
 /** UTC wallclock nanoseconds (system_clock) — the primary append order key. */
 inline clio::run::u64 NowUtcNs() {
   return static_cast<clio::run::u64>(
@@ -1326,6 +1331,18 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     auto g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
                                dst + done, PageQuery(tag, name));
     CLIO_CO_AWAIT(g);
+    // The page's owner died with the read in flight (#1467): by the time
+    // the read fails it is declared dead, so PageQuery now names its
+    // stand-in, which holds the replica. Ask there instead of failing.
+    for (int attempt = 0;
+         attempt < kPageReadRetries &&
+         clio::cte::core::IsNodeLostRc(g->GetReturnCode());
+         ++attempt) {
+      CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
+      g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
+                            dst + done, PageQuery(tag, name));
+      CLIO_CO_AWAIT(g);
+    }
     // A miss (rc 1) is a hole; any other code (a page on an unreachable node)
     // must fail the read, not read as zeros.
     const int grc = static_cast<int>(g->GetReturnCode());
@@ -1377,6 +1394,20 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
                                clio::cte::core::Context::Preallocate(prealloc),
                                /*flags*/ 0u, PageQuery(tag, name));
     CLIO_CO_AWAIT(p);
+    // As for reads: an owner lost with the put in flight is replaced by its
+    // stand-in once declared dead; the put (same bytes, same place) is
+    // idempotent, so send it again there.
+    for (int attempt = 0;
+         attempt < kPageReadRetries &&
+         clio::cte::core::IsNodeLostRc(p->GetReturnCode());
+         ++attempt) {
+      CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
+      p = cte_.AsyncPutBlob(tag, name, page_off, to_write, src + *done,
+                            page_score_.ScoreOf(cur / kFsPageSize),
+                            clio::cte::core::Context::Preallocate(prealloc),
+                            /*flags*/ 0u, PageQuery(tag, name));
+      CLIO_CO_AWAIT(p);
+    }
     if (p->GetReturnCode() != 0) {
       *rc = clio::cte::core::PutRcIsNoSpace(p->GetReturnCode()) ? ENOSPC : EIO;
       break;
