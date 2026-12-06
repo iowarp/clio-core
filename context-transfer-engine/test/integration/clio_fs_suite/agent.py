@@ -883,13 +883,15 @@ print(json.dumps({'inos': inos, 'fails': fails}))
     return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
 
   def op_shared_fsync(self, path, node, nodes, procs, segs, rec=47008,
-                      mode='write'):
+                      mode='write', job_env=False):
     """IO500 ior-hard on one shared file: rank k = node * procs + p (of
     nodes * procs) writes record (s * ranks + k) for s < segs, each word
     (k << 40) | s, then fsyncs; every fsync of every process must succeed
     (shared-file writers fsync at once). mode='verify' reads this node's
     procs' share back instead (rank k reads record (s * ranks + k + procs)
-    % ranks, another node's) and reports wrong records."""
+    % ranks, another node's) and reports wrong records. job_env: the
+    processes carry Open MPI's world / local sizes, as the ranks of a job
+    spanning `nodes` nodes would."""
     script = r'''
 import os, sys, json, struct
 path, k, ranks, segs, rec, mode = (sys.argv[1], int(sys.argv[2]),
@@ -918,10 +920,15 @@ else:
 print(json.dumps({'fsync_err': err, 'bad': bad[:5], 'nbad': len(bad)}))
 '''
     ranks = nodes * procs
+    env = dict(os.environ)
+    if job_env:
+      env['OMPI_COMM_WORLD_SIZE'] = str(ranks)
+      env['OMPI_COMM_WORLD_LOCAL_SIZE'] = str(procs)
     ps = [subprocess.Popen([sys.executable, '-c', script, path,
                             str(node * procs + q), str(ranks), str(segs),
                             str(rec), mode],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env)
           for q in range(procs)]
     errs, bad, nbad = [], [], 0
     for pr in ps:

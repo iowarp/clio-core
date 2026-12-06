@@ -1173,6 +1173,23 @@ compose:
   #                                    writer closes is direct (and cannot
   #                                    be mapped shared); opens made before
   #                                    that stay buffered. 0 turns it off.
+  #   CLIO_HFS_JOB_DIRECT_IO=1         shm_hash only (needs SHARED_DIRECT_IO):
+  #                                    a process of a job with ranks on
+  #                                    several nodes (Open MPI / MPICH world
+  #                                    size above the local size, or a
+  #                                    multi-node Slurm step; read from its
+  #                                    environment) gets direct I/O for
+  #                                    (a) a write open of a file another
+  #                                    handle of this node already has open
+  #                                    for writing -- the creator node's
+  #                                    ranks of a shared file, which open it
+  #                                    before any other node does; and
+  #                                    (b) a read-only open of a file whose
+  #                                    last write session had writers on
+  #                                    several nodes at once. Processes
+  #                                    outside such a job (sqlite, git,
+  #                                    MAP_SHARED users) are never affected.
+  #                                    0 turns it off.
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
   # Lease semantics with more than one container: a change waits until every

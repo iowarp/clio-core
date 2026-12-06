@@ -292,10 +292,12 @@ struct OpenTask : public clio::run::Task {
   OUT clio::run::u32 gid_;
   OUT clio::run::u32 attr_mode_;
   OUT clio::run::u32 nlink_;
-  // 1 when this open is for writing and another node already holds the file
-  // open for writing (its home counts write handles per node): the caller
-  // may switch this open to direct I/O, so concurrent writers on several
-  // nodes avoid the buffered path's per-page request split.
+  // A write open: 1 when another node already holds the file open for
+  // writing (its home counts write handles per node); the caller may switch
+  // this open to direct I/O, so concurrent writers on several nodes avoid
+  // the buffered path's per-page request split. A read-only open: 1 when
+  // the file's last write session had writers on several nodes at once (a
+  // shared-file output); the caller may read it direct.
   OUT clio::run::u32 multi_writer_;
 
   OpenTask()

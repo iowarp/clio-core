@@ -493,6 +493,12 @@ class Runtime : public clio::run::Container {
     /** Write handles from two containers met while it was open: every write
      *  open until the last write handle closes is reported multi-writer. */
     bool shared_writes_ = false;
+    /** The last write session (write handles open, from the first to the
+     *  last close) had writers on two containers at once. Kept after the
+     *  close so a read open can be told the file is a shared-file output
+     *  (IOR-hard, MPI-IO N-1); cleared when a new write session starts.
+     *  Not persisted: a lost bit only costs the read side's direct I/O. */
+    bool shared_history_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
     /** Containers caching its attrs -> their registration number. */

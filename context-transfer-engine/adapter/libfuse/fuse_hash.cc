@@ -86,6 +86,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -169,8 +170,11 @@ struct Handle {
    * carries only fh and flags, never the direct_io bit the open set.
    */
   bool direct = false;
-  /** The home reported another node writing this file when it opened. */
+  /** The home reported, for a write open, another node writing this file;
+   *  for a read open, that its last write session was on several nodes. */
   bool multi_writer = false;
+  /** Counted in g_wr_open (a write handle); uncounted when dropped. */
+  bool counted = false;
   std::mutex reopen_mu;    ///< one reopen at a time
 };
 
@@ -198,6 +202,24 @@ bool g_direct_io = false;
  * buffered, so shared mmap (sqlite, MAP_SHARED) keeps working there.
  */
 bool g_shared_direct_io = false;
+/**
+ * Direct I/O for a write open by a process of a job spanning several nodes
+ * (MPI or a multi-node Slurm step) of a file another handle of this mount
+ * already has open for writing (CLIO_HFS_JOB_DIRECT_IO, default on with
+ * g_shared_direct_io). The ranks on the node that created a shared file
+ * open it before any other node does, so the home cannot yet report a
+ * second writing node; without this they keep buffered handles and the
+ * slowest of them sets IOR-hard's time. Also: a read-only open by such a
+ * process of a file whose last write session had writers on several nodes
+ * (a shared-file output, as the home reports) reads direct.
+ */
+bool g_job_direct_io = false;
+/** Write handles open on this mount, per packed inode id (g_wr_mu). */
+std::mutex g_wr_mu;
+std::unordered_map<u64, u32> g_wr_open;
+/** Per caller pid: (spans several nodes, unix second it was read). */
+std::mutex g_job_mu;
+std::unordered_map<pid_t, std::pair<bool, int64_t>> g_job_cache;
 /** Direct I/O: the size each file had at its last stat (g_dsz_mu). */
 std::mutex g_dsz_mu;
 std::unordered_map<fuse_ino_t, uint64_t> g_dsz;
@@ -1830,20 +1852,129 @@ int ModuleFlags(int flags) {
 }
 
 /**
+ * Read an integer variable out of a NUL-separated environment block.
+ * @param env the block (/proc/<pid>/environ)
+ * @param name the variable's name
+ * @return its value, or -1 when absent or not a number
+ */
+long EnvInt(const std::string &env, const char *name) {
+  const size_t n = std::strlen(name);
+  size_t pos = 0;
+  while (pos < env.size()) {
+    const size_t end = env.find('\0', pos);
+    const size_t stop = end == std::string::npos ? env.size() : end;
+    if (stop - pos > n && env.compare(pos, n, name) == 0 && env[pos + n] == '=') {
+      char *e = nullptr;
+      const std::string v = env.substr(pos + n + 1, stop - pos - n - 1);
+      const long x = std::strtol(v.c_str(), &e, 10);
+      return (e != v.c_str() && *e == '\0') ? x : -1;
+    }
+    pos = stop + 1;
+  }
+  return -1;
+}
+
+/**
+ * Whether a process belongs to a job with ranks on several nodes: Open MPI
+ * (world size above the node's local size), MPICH / Hydra (PMI_SIZE above
+ * MPI_LOCALNRANKS), or a Slurm step on several nodes. Read from
+ * /proc/<pid>/environ, cached per pid for 10 s.
+ * @param pid the caller (fuse_req_ctx); 0 means unknown
+ * @return true when the job spans several nodes
+ */
+bool SpansNodes(pid_t pid) {
+  if (pid <= 0) return false;
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  {
+    std::lock_guard<std::mutex> g(g_job_mu);
+    auto it = g_job_cache.find(pid);
+    if (it != g_job_cache.end() && now - it->second.second < 10) {
+      return it->second.first;
+    }
+  }
+  std::string env;
+  if (FILE *f = std::fopen(("/proc/" + std::to_string(pid) + "/environ").c_str(),
+                           "re")) {
+    char buf[65536];
+    size_t got;
+    while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0) env.append(buf, got);
+    std::fclose(f);
+  }
+  const long ow = EnvInt(env, "OMPI_COMM_WORLD_SIZE");
+  const long ol = EnvInt(env, "OMPI_COMM_WORLD_LOCAL_SIZE");
+  const long pw = EnvInt(env, "PMI_SIZE");
+  const long pl = EnvInt(env, "MPI_LOCALNRANKS");
+  const long sn = EnvInt(env, "SLURM_STEP_NUM_NODES");
+  const bool spans = (ow > 0 && ol > 0 && ow > ol) ||
+                     (pw > 0 && pl > 0 && pw > pl) ||
+                     (sn > 1 && EnvInt(env, "SLURM_PROCID") >= 0);
+  std::lock_guard<std::mutex> g(g_job_mu);
+  if (g_job_cache.size() > 4096) g_job_cache.clear();
+  g_job_cache[pid] = {spans, now};
+  return spans;
+}
+
+/**
+ * Count a write handle on this mount.
+ * @param h the handle
+ * @return the write handles that were already open on its file
+ */
+u32 CountWriter(Handle *h) {
+  std::lock_guard<std::mutex> g(g_wr_mu);
+  h->counted = true;
+  return g_wr_open[h->id]++;
+}
+
+/**
+ * Uncount a write handle (release, or an open the kernel never took).
+ * @param h the handle
+ */
+void UncountWriter(Handle *h) {
+  if (!h->counted) return;
+  std::lock_guard<std::mutex> g(g_wr_mu);
+  h->counted = false;
+  auto it = g_wr_open.find(h->id);
+  if (it == g_wr_open.end()) return;
+  if (--it->second == 0) g_wr_open.erase(it);
+}
+
+/**
  * Hand an open file to the kernel's file info.
+ * @param req the open's request (its caller decides g_job_direct_io)
  * @param fi the file info
  * @param h the handle (owned by fi from here on)
  * @param ino the inode
  */
-void SetOpen(struct fuse_file_info *fi, Handle *h, fuse_ino_t ino) {
+void SetOpen(fuse_req_t req, struct fuse_file_info *fi, Handle *h,
+             fuse_ino_t ino) {
   h->append = !g_writeback && (fi->flags & O_APPEND) != 0;
   h->flags = ModuleFlags(fi->flags) & ~(O_CREAT | O_EXCL | O_TRUNC);
   fi->fh = reinterpret_cast<uint64_t>(h);
   // Pages survive the open only under a lease nobody revoked since.
   fi->keep_cache = KeepPages(ino) ? 1 : 0;
-  fi->direct_io = (g_direct_io || (g_shared_direct_io && h->multi_writer))
-                      ? 1 : 0;
-  h->direct = fi->direct_io != 0;
+  const bool write = (fi->flags & O_ACCMODE) != O_RDONLY;
+  bool direct = g_direct_io || (g_shared_direct_io && write && h->multi_writer);
+  if (!write && !direct && g_job_direct_io && h->multi_writer &&
+      SpansNodes(fuse_req_ctx(req)->pid)) {
+    // A rank of a multi-node job reading a shared-file output (written from
+    // several nodes at once): its strided records gain nothing from the
+    // page cache, and buffered reads go out as background requests the
+    // kernel caps per mount. Any other reader keeps the page cache and
+    // shared mmap.
+    direct = true;
+  }
+  if (write) {
+    const u32 others = CountWriter(h);
+    // A shared file of a multi-node job: another rank on this node holds it
+    // open for writing (the creator, typically), so ranks on other nodes
+    // are about to write it too.
+    if (!direct && g_job_direct_io && others != 0 &&
+        SpansNodes(fuse_req_ctx(req)->pid)) {
+      direct = true;
+    }
+  }
+  fi->direct_io = direct ? 1 : 0;
+  h->direct = direct;
 }
 
 /** open: a module handle; pages kept only under the attribute lease. */
@@ -1862,8 +1993,9 @@ void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     fuse_reply_err(req, rc);
     return;
   }
-  SetOpen(fi, h, ino);
+  SetOpen(req, fi, h, ino);
   if (fuse_reply_open(req, fi) != 0) {
+    UncountWriter(h);
     auto c = g_cfs->AsyncClose(h->fh);
     c.Wait();
     delete h;
@@ -1942,8 +2074,9 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
     fuse_reply_err(req, rc);
     return;
   }
-  SetOpen(fi, h, e.ino);
+  SetOpen(req, fi, h, e.ino);
   if (fuse_reply_create(req, &e, fi) != 0) {
+    UncountWriter(h);
     auto c = g_cfs->AsyncClose(h->fh);
     c.Wait();
     delete h;
@@ -2219,6 +2352,7 @@ void Release(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
   // Writes after the last flush (mmap writeback) still publish.
   if (g_data.publish) g_data.publish(h->id);
+  UncountWriter(h);
   auto c = g_cfs->AsyncClose(h->fh);
   c.Wait();
   delete h;
@@ -2611,10 +2745,14 @@ bool MountFs() {
     g_direct_io = dio != nullptr && dio[0] == '1';
     const char *sdio = std::getenv("CLIO_HFS_SHARED_DIRECT_IO");
     g_shared_direct_io = sdio == nullptr || sdio[0] != '0';
+    const char *jdio = std::getenv("CLIO_HFS_JOB_DIRECT_IO");
+    g_job_direct_io = g_shared_direct_io && (jdio == nullptr || jdio[0] != '0');
     std::fprintf(stderr, "clio_cte_fuse: direct I/O on regular files %s; "
-                 "for files written from several nodes %s\n",
+                 "for files written from several nodes %s; for shared files "
+                 "of multi-node jobs %s\n",
                  g_direct_io ? "on" : "off",
-                 (g_direct_io || g_shared_direct_io) ? "on" : "off");
+                 (g_direct_io || g_shared_direct_io) ? "on" : "off",
+                 (g_direct_io || g_job_direct_io) ? "on" : "off");
   }
   Attr root;
   if (Stat("/", &root) != 0 || !root.is_dir) {

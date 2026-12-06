@@ -915,3 +915,30 @@ def t_tier_fill_verify(ctx):
                                  mode='verify', timeout=3000))
   bad = [b for r in rs for b in r['bad']]
   ctx.check(not bad, f'acknowledged bytes came back wrong: {bad[:5]}')
+
+
+@test('xnode_job_shared_write', 'dist', min_nodes=3, timeout=1800)
+def t_job_shared_write(ctx):
+  """IOR-hard as a multi-node MPI job: the writers on both nodes carry Open
+  MPI's world / local sizes, so on shm_hash the ranks that open the shared
+  file while another rank of their node holds it go direct I/O even before
+  the other node's writers arrive (the creator's own open stays buffered).
+  Every fsync must succeed and every record must read back exact from a
+  third node and from each writer."""
+  p = ctx.p('job_shared.bin')
+  procs, segs = 4, 200
+
+  def write(i):
+    r = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=2, procs=procs,
+               segs=segs, mode='write', job_env=True, timeout=1200)
+    ctx.check(not r['nerr'], f'node {i}: fsync failed: {r["fsync_errs"]}')
+  for r in parallel(write, [0, 1]):
+    if isinstance(r, Exception):
+      raise r
+  wrong = []
+  for reader, as_node in ((2, 0), (2, 1), (0, 0), (1, 1)):
+    r = ctx.ok(reader, 'shared_fsync', path=p, node=as_node, nodes=2,
+               procs=procs, segs=segs, mode='verify', timeout=1200)
+    if r['nbad']:
+      wrong.append((reader, as_node, r['nbad'], r['bad']))
+  ctx.check(not wrong, f'records read back wrong: {wrong}')

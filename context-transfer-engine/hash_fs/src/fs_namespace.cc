@@ -520,12 +520,20 @@ int Runtime::InodeOpenLocal(const FsReq &req, FsResp &resp) {
   // (and every writer after them) can be told.
   if (req.writer_ != 0) {
     const clio::run::u32 who = req.writer_ - 1;
+    // The first write handle starts a new write session.
+    if (fi->write_nodes_.empty()) fi->shared_history_ = false;
     for (const auto &kv : fi->write_nodes_) {
       if (kv.first != who && kv.second != 0) fi->shared_writes_ = true;
     }
-    if (fi->shared_writes_) resp.multi_writer_ = 1;
+    if (fi->shared_writes_) {
+      resp.multi_writer_ = 1;
+      fi->shared_history_ = true;
+    }
     fi->write_nodes_[who]++;
     handle_writer_[h] = req.writer_;
+  } else if (fi->shared_writes_ || fi->shared_history_) {
+    // A read open of a shared-file output (written from several nodes).
+    resp.multi_writer_ = 1;
   }
   InodeAttrLocked(*fi, &resp.attr_);
   return 0;

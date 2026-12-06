@@ -475,6 +475,23 @@ def t_mmap(ctx):
   ctx.ok(0, 'close', h=h)
 
 
+@test('mmap_shared_second_writer', 'posix', max_nodes=1)
+def t_mmap_second_writer(ctx):
+  """sqlite's -shm pattern: a second write descriptor on a file another
+  one holds open for writing still maps MAP_SHARED (outside a multi-node
+  job the open stays buffered), and both see the mapped bytes."""
+  p = ctx.p('m2')
+  h1 = ctx.ok(0, 'open', path=p, flags='rwc')
+  ctx.ok(0, 'ftruncate', h=h1, size=2 * MiB)
+  h2 = ctx.ok(0, 'open', path=p, flags='rw')
+  mm = ctx.ok(0, 'mmap_rw', h=h2, off=4096 - 10, length=MiB, seed=3)
+  ctx.check(mm is None, f'mmap on the second descriptor: {mm}')
+  mm = ctx.ok(0, 'fpread_verify', h=h1, off=4096 - 10, length=MiB, seed=3)
+  ctx.check(mm is None, f'first descriptor misses the mapped bytes: {mm}')
+  ctx.ok(0, 'close', h=h2)
+  ctx.ok(0, 'close', h=h1)
+
+
 @test('locks_flock_posix', 'posix', max_nodes=1)
 def t_locks(ctx):
   """flock / fcntl locks conflict between two open file descriptions."""
