@@ -2101,6 +2101,48 @@ class Runtime : public clio::run::Container {
    * @param dst destination buffer
    * @param rc receives 0 or EIO (a page whose owner cannot answer)
    */
+  /** Most pages one read may warm ahead (CLIO_HFS_READAHEAD_PAGES cap). */
+  static constexpr clio::run::u32 kMaxReadaheadPages = 32;
+  /**
+   * Pick the pages a sweep of small reads of one file is about to reach, so
+   * the read can warm them on their owners first (IssueReadahead). A sweep
+   * is this node touching a page within kSweepBackPages after one it touched
+   * in the last kSweepWindowMs; each page is planned once per sweep.
+   * @param key       the file's packed tag (sweep state key)
+   * @param offset    read offset
+   * @param want      read length (already clamped to the file size)
+   * @param file_size the file's size (no page past it is planned)
+   * @param from      out: first page to warm
+   * @param to        out: last page to warm (to < from: none)
+   */
+  void PlanReadahead(clio::run::u64 key, clio::run::u64 offset,
+                     clio::run::u64 want, clio::run::u64 file_size,
+                     clio::run::u64 *from, clio::run::u64 *to);
+  /**
+   * Send a kCtePrefetchHint one-byte GetBlob to the owner of each planned
+   * page: an owner with a shared-memory cache starts filling the page in
+   * the background and answers at once (any other pool reads one byte).
+   * @param tag   the file's tag
+   * @param key   the file's packed tag
+   * @param offset, want, file_size  the read being served (see PlanReadahead)
+   * @param futs  out: the hints in flight (the caller awaits them after its
+   *              own read)
+   * @param scratch one byte per hint for the answers (kMaxReadaheadPages)
+   */
+  void IssueReadahead(const clio::cte::core::TagId &tag, clio::run::u64 key,
+                      clio::run::u64 offset, clio::run::u64 want,
+                      clio::run::u64 file_size,
+                      std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> &futs,
+                      char *scratch);
+  /** Per-file sweep detection for PlanReadahead (guarded by sweep_mu_). */
+  struct SweepState {
+    clio::run::u64 recent_[4] = {~0ULL, ~0ULL, ~0ULL, ~0ULL};  ///< pages
+    std::chrono::steady_clock::time_point recent_at_[4];  ///< first touched
+    clio::run::u32 next_ = 0;   ///< ring slot to overwrite next
+    clio::run::u64 high_ = 0;   ///< pages below this were planned already
+  };
+  std::mutex sweep_mu_;
+  std::unordered_map<clio::run::u64, SweepState> sweeps_;
   clio::run::TaskResume ReadPages(clio::cte::core::TagId tag,
                                   clio::run::u64 offset, clio::run::u64 want,
                                   char *dst, clio::run::u32 *rc);

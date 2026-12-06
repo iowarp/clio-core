@@ -43,6 +43,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <clio_runtime/bdev/bdev_client.h>
@@ -649,6 +650,34 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Fetch the whole blob from the chain into the segment. */
   clio::run::TaskResume FillFromChain(const TagId &tag, const std::string &name,
                                       bool *filled);
+  /**
+   * Fill a missed blob into the segment, one fill per blob at a time. The
+   * first miss fetches the blob (FillFromChain); a miss of the same blob
+   * while that fill is in flight waits for it instead of fetching the whole
+   * blob again. Many readers of one page (an N-to-1 strided read) otherwise
+   * each copy the full blob down the chain and into the segment, and each
+   * fill voids the entry the others are filling.
+   * @param tag    blob's tag
+   * @param name   blob name
+   * @param filled out: true when the blob may now be in the segment (this
+   *               call filled it, or it waited for a fill that finished);
+   *               the caller re-checks with TryGet and reads the chain on a
+   *               miss
+   */
+  clio::run::TaskResume FillOnce(const TagId &tag, const std::string &name,
+                                 bool *filled);
+  /**
+   * Answer a GetBlob flagged kCtePrefetchHint: start filling the blob into
+   * the segment in the background (a local fire-and-forget one-byte GetBlob,
+   * which takes the ordinary FillOnce path) unless it is already held or a
+   * fill of it is in flight, and complete the hint at once. The caller's
+   * buffer is not written. A reader sweeping a file warms the pages ahead
+   * of it on their owners, so the reads that follow hit the segment instead
+   * of waiting for a page-sized fill.
+   * @param tag  blob's tag
+   * @param name blob name
+   */
+  void StartPrefetch(const TagId &tag, const std::string &name);
 
   WtcConfig config_;
   clio::cte::core::wtc::View view_;
@@ -689,6 +718,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
   std::unordered_map<std::string, int> blob_reads_;   ///< chain reads per blob
+  /** Blobs with a FillOnce fetch in flight (guarded by fence_mu_). */
+  std::unordered_set<std::string> fills_inflight_;
   std::unordered_map<std::string, int> blob_writes_;  ///< chain writes per blob
   std::mutex sharers_mtx_;
   /** Write invalidations waiting for, or on their way to, one home. */

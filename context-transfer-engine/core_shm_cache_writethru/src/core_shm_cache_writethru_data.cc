@@ -65,6 +65,10 @@ namespace wtc = clio::cte::core::wtc;
 using clio::cte::core::BlobRegion;
 
 static constexpr double kBarrierPollUs = 10.0;
+/** FillOnce: how often a waiter checks the fill it waits for, and the most
+ *  it waits before reading the chain itself. */
+static constexpr double kFillWaitPollUs = 20.0;
+static constexpr int kFillWaitMaxMs = 500;
 static constexpr double kNoSpacePollUs = 50.0;
 /** Waits for segment room before a put writes around the cache (~1 ms),
  *  once no range buffered before the put's first refusal is still
@@ -653,9 +657,77 @@ clio::run::TaskResume Runtime::FillFromChain(const TagId &tag,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::FillOnce(const TagId &tag,
+                                        const std::string &name,
+                                        bool *filled) {
+  CLIO_TASK_BODY_BEGIN
+  *filled = false;
+  {
+    const std::string key = FenceKey(tag, name);
+    bool leader = false;
+    {
+      std::lock_guard<std::mutex> lk(fence_mu_);
+      leader = fills_inflight_.insert(key).second;
+    }
+    if (leader) {
+      CLIO_CO_AWAIT(FillFromChain(tag, name, filled));
+      std::lock_guard<std::mutex> lk(fence_mu_);
+      fills_inflight_.erase(key);
+      CLIO_CO_RETURN;
+    }
+    // Another miss of this blob is fetching it: wait for that fill rather
+    // than copy the whole blob down the chain again. Bounded, so a stalled
+    // fill costs its waiters at most the budget before they read the chain.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kFillWaitMaxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard<std::mutex> lk(fence_mu_);
+        if (fills_inflight_.count(key) == 0) break;
+      }
+      CLIO_CO_AWAIT(clio::run::yield(kFillWaitPollUs));
+    }
+    *filled = true;  // re-check the segment; a miss reads the chain
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::StartPrefetch(const TagId &tag, const std::string &name) {
+  if (!view_.Ready() || view_.MdOnly() || name.size() > wtc::kMaxBlobName) {
+    return;
+  }
+  char probe = 0;
+  if (view_.TryGet(tag.major_, tag.minor_, name.c_str(), name.size(), 0, 1,
+                   &probe) == wtc::Status::kOk) {
+    return;  // already held
+  }
+  {
+    std::lock_guard<std::mutex> lk(fence_mu_);
+    if (fills_inflight_.count(FenceKey(tag, name)) != 0) return;
+  }
+  // The warm-up is an ordinary one-byte read of the blob through this
+  // container: it misses, fills (FillOnce, with all its write fences), and
+  // copies one byte into a scratch byte nobody reads. Fire-and-forget, so the
+  // hint's caller is answered now; a local task owns no received buffer.
+  static char scratch[64];
+  auto *ipc = CLIO_IPC;
+  auto t = ipc->NewTask<clio::cte::core::GetBlobTask>(
+      clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local(), tag,
+      name, 0, 1, 0u, ctp::ipc::ShmPtr<>::FromRaw(scratch),
+      clio::cte::core::Context());
+  t.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+  ipc->Send(t);
+}
+
 clio::run::TaskResume Runtime::GetBlob(
     clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if ((task->flags_ & clio::cte::core::kCtePrefetchHint) != 0) {
+    StartPrefetch(task->tag_id_, task->GetBlobName());
+    task->SetReturnCode(0);
+    CLIO_CO_RETURN;
+  }
   {
     const std::string name = task->GetBlobName();
     auto *ipc = CLIO_IPC;
@@ -681,7 +753,7 @@ clio::run::TaskResume Runtime::GetBlob(
       // below and fills nothing: filling would copy the blob twice and
       // evict the pages small shared reads keep hitting.
       if (config_.fill_max_read_ == 0 || task->size_ <= config_.fill_max_read_) {
-        CLIO_CO_AWAIT(FillFromChain(tag, name, &filled));
+        CLIO_CO_AWAIT(FillOnce(tag, name, &filled));
       }
       if (filled &&
           view_.TryGet(tag.major_, tag.minor_, name.c_str(), name.size(),
