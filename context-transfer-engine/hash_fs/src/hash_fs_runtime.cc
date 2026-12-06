@@ -987,9 +987,13 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
   at_home = false;
   // Clients send it here (Local); it runs on the inode's live home. When
   // that home dies with the forward in flight (before the cluster declares
-  // it dead, so InodeOwner still named it), re-resolve and send again: a
-  // size advance (max) is idempotent. An append reservation adds, so it is
-  // not resent -- its caller sees the failure.
+  // it dead, so InodeOwner still named it), re-resolve and send again: to
+  // the restarted home, or its successor once the home is declared dead.
+  // A size advance (max) is idempotent. An append reservation adds: if the
+  // lost home had applied it, the resend reserves a second range and the
+  // first stays a run of zeros -- bytes no write was ever acknowledged for,
+  // which a crash may leave as zeros anyway. Failing it instead made the
+  // writer's append fail EIO long after the home was back (#1464).
   for (int attempt = 0;; ++attempt) {
     const clio::run::u32 owner = InodeOwner(task->tag_packed_);
     if (owner == container_id_) {
@@ -1015,13 +1019,13 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
       pr.str_ = f->self_push_.str();
       ApplyInodePush(pr);
     }
-    if (task->reserve_ || attempt >= kAdvanceRetries ||
+    if (attempt >= kAdvanceRetries ||
         !clio::cte::core::IsNodeLostRc(task->GetReturnCode())) {
       CLIO_CO_RETURN;
     }
     HLOG(kWarning, "filesystem: the home of inode {} was lost with a size "
-         "update in flight; resending (attempt {})", task->tag_packed_,
-         attempt + 1);
+         "{} in flight; resending (attempt {})", task->tag_packed_,
+         task->reserve_ ? "reservation" : "update", attempt + 1);
     CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
   }
   CLIO_TASK_BODY_END

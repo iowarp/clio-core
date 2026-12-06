@@ -327,11 +327,13 @@ class Agent:
     acked, fails, t0 = [], [], time.time()
     synced = []  # [last seq covered, wall time] per successful fsync
     fsync_fails = []  # [last seq covered, error] per failed fsync
+    max_write_s = [-1, 0.0, 0.0]  # slowest write: [seq, seconds, start time]
     try:
       for k in range(start, start + count):
         if max_secs and time.time() - t0 > max_secs:
           break
         rec = f'W{writer:03d}R{k:07d}'.ljust(reclen - 1, '.') + '\n'
+        tw = time.time()
         try:
           if os.write(fd, rec.encode()) == reclen:
             if acked and acked[-1][1] == k - 1:
@@ -341,9 +343,13 @@ class Agent:
           else:
             fails.append([k, 'short'])
         except OSError as e:
-          fails.append([k, _err(e)['err']])
+          # [seq, error, wall time the write started, seconds it took]
+          fails.append([k, _err(e)['err'], tw, round(time.time() - tw, 3)])
           if len(fails) > 200:
             break
+        slow = time.time() - tw
+        if slow > max_write_s[1]:
+          max_write_s[:] = [k, slow, tw]
         if fsync_every and (k + 1) % fsync_every == 0:
           try:
             os.fsync(fd)
@@ -359,7 +365,8 @@ class Agent:
           close_err = _err(e)['err']
     return {'acked': acked, 'fails': fails[:20], 'nfail': len(fails),
             'close_err': close_err, 'synced': synced,
-            'fsync_fails': fsync_fails[:50]}
+            'fsync_fails': fsync_fails[:50], 'max_write_s': max_write_s,
+            't0': t0, 't_end': time.time()}
 
   def op_scan_records(self, path, reclen=64):
     """Parse a file of append_records records. Returns the byte size, each

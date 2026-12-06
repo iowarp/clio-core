@@ -678,7 +678,7 @@ def inode_home(ctx, i, path):
 @test('append_home_restart', 'fault', min_nodes=2, redeploy_after=True,
       timeout=1800)
 def t_append_home_restart(ctx):
-  """Writers keep O_APPENDing (fsync every 500 records) to a file while its
+  """Writers keep O_APPENDing (fsync every 100 records) to a file while its
   home -- which owns its size and merges its appends -- is SIGKILLed and
   restarted. Every append fsync'd before the crash survives exactly once, in
   its writer's order; appends not yet fsync'd may be lost (as POSIX allows),
@@ -703,7 +703,7 @@ def t_append_home_restart(ctx):
     # below then failed by construction (4 of 6 runs without any fix,
     # ab_append). More fsyncs also bound more records as durable pre-kill.
     res[i] = ctx.a(i).call('append_records', timeout=600, path=p, writer=i,
-                           count=10 ** 7, max_secs=45, fsync_every=100)
+                           count=10 ** 7, max_secs=60, fsync_every=100)
   ts = [threading.Thread(target=app, args=(i,)) for i in writers]
   for t in ts:
     t.start()
@@ -721,9 +721,11 @@ def t_append_home_restart(ctx):
   time.sleep(3)
   ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
   ctx.cl.agents.pop(vh, None)
+  t_back = time.time()
   for t in ts:
     t.join()
   durable, maybe = {}, {}
+  unrecovered = []
   for i in writers:
     r = res.get(i) or {}
     ctx.check(r.get('ok'), f'node{i} writer: {r.get("err") or r}')
@@ -739,15 +741,37 @@ def t_append_home_restart(ctx):
     ctx.metrics[f'node{i}_acked'] = len(acked)
     ctx.metrics[f'node{i}_durable_before_kill'] = len(durable[i])
     ctx.metrics[f'node{i}_failed'] = ret.get('nfail', 0)
+    # When each failed write started and how long it took, relative to the
+    # kill, and the slowest write: tells a write that blocked through the
+    # outage from one that failed after the home was back.
+    ctx.metrics[f'node{i}_fails'] = [
+        [f[0], f[1], round(f[2] - t_kill, 2), f[3]] if len(f) >= 4 else f
+        for f in ret.get('fails', [])[:5]]
+    mw = ret.get('max_write_s') or [-1, 0.0, t_kill]
+    ctx.metrics[f'node{i}_slowest_write'] = [mw[0], round(mw[1], 2),
+                                             round(mw[2] - t_kill, 2)]
+    ctx.metrics[f'node{i}_writer_end'] = round(
+        (ret.get('t_end') or t_kill) - t_kill, 2)
     # The writer recovers: after its last error (a write or fsync that hit
     # the outage) at least one fsync succeeds.
-    last_err = max([k for k, _ in ret.get('fails', [])] +
+    last_err = max([f[0] for f in ret.get('fails', [])] +
                    [k for k, _ in ret.get('fsync_fails', [])], default=-1)
     ok_after = [k for k, _ in ret.get('synced', []) if k > last_err]
     ctx.metrics[f'node{i}_fsync_failed'] = len(ret.get('fsync_fails', []))
-    ctx.check(ok_after, f'node{i}: no fsync succeeded after its last error '
-                        f'(seq {last_err}); fsync errors '
-                        f'{ret.get("fsync_fails", [])[:5]}')
+    if not ok_after:
+      unrecovered.append(f'node{i}: no fsync succeeded after its last error '
+                         f'(seq {last_err}); fsync errors '
+                         f'{ret.get("fsync_fails", [])[:5]}')
+    # And the writer is not wedged: with the home back (the window runs
+    # ~30 s past the remount), its appends go on and an fsync succeeds --
+    # a write held through the outage that then failed at the end of the
+    # window was the #1464 failure.
+    if not [k for k, ts_ in ret.get('synced', []) if ts_ > t_back + 5.0]:
+      unrecovered.append(f'node{i}: no fsync succeeded in the '
+                         f'{round(ret.get("t_end", t_back) - t_back, 1)} s '
+                         f'after the home was back')
+  # Every writer's metrics first, then the verdict.
+  ctx.check(not unrecovered, '; '.join(unrecovered))
   for i in writers + [victim]:
     check_records(ctx, i, p, durable, maybe, zeros_ok=True)
 

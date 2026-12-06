@@ -2497,9 +2497,21 @@ void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
  * @return 0 or an errno
  */
 int ReserveAppend(const Handle *h, size_t size, off_t *off) {
+  const auto t0 = std::chrono::steady_clock::now();
   auto t = g_cfs->AsyncReserveAppend(h->id, static_cast<u64>(size));
   t.Wait();
-  if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
+  if (t->GetReturnCode() != 0) {
+    static std::atomic<u64> logged{0};
+    if (logged.fetch_add(1) < 16) {
+      std::fprintf(stderr, "clio_cte_fuse: append reservation of %zu bytes "
+                   "to %s failed: rc %u after %lld ms\n", size,
+                   h->path.c_str(), t->GetReturnCode(),
+                   static_cast<long long>(
+                       std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0).count()));
+    }
+    return Errno(t->GetReturnCode());
+  }
   *off = static_cast<off_t>(t->old_size_);
   return 0;
 }
