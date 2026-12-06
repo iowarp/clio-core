@@ -229,6 +229,11 @@ def t_own_rename_visible(ctx):
                             f'{r["bad"][:5]}')
   ctx.metrics['own_renames'] = [r['own_renames'] for r in rs]
   ctx.metrics['storm'] = agg
+  # The storm's renames may lose a race (ENOENT, EINVAL, ...) but never fail
+  # on a stale handle: a directory another node moved is looked up under a
+  # fresh kernel inode, so the kernel never has an alias to move (#1472).
+  bad = set(agg) - {'ok', 'ENOENT', 'EINVAL', 'EBUSY', 'ENOTEMPTY'}
+  ctx.check(not bad, f'unexpected storm rename errors: {agg}')
   mans = [ctx.ok(i, 'tree_manifest', root=root, timeout=600) for i in range(n)]
   for i in range(1, n):
     ctx.check(mans[i] == mans[0], f'node{i} sees a different tree')
