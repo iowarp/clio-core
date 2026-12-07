@@ -50,6 +50,10 @@
 #include <cerrno>
 #include <unordered_set>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <clio_ctp/util/logging.h>
 
 #include "fs_internal.h"
@@ -91,8 +95,13 @@ int Fs::Format() {
   root.attr.type = kTypeDir;
   root.attr.mode = 0755;
   // The root belongs to whoever formats the filesystem (the daemon's user).
+#ifdef _WIN32
+  root.attr.uid = 0;  // Windows has no POSIX ids; WinFsp maps 0 to the owner
+  root.attr.gid = 0;
+#else
   root.attr.uid = static_cast<u32>(geteuid());
   root.attr.gid = static_cast<u32>(getegid());
+#endif
   root.attr.nlink = 2;
   root.attr.atime = root.attr.mtime = root.attr.ctime = NowNs();
   int rc = store_.WriteInode(root, 0);
