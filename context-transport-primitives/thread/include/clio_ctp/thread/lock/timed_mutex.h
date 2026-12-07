@@ -92,6 +92,13 @@ CTP_INLINE_CROSS_FUN unsigned ProcIdentityGen() {
 }
 
 }  // namespace detail
+#else
+namespace detail {
+/** Device-pass stand-in: host-only callers (shm caches parsed while a .cu
+ *  file is compiled for the device) still need the name to resolve. Never
+ *  generated for the device; the host pass uses the real counter above. */
+inline unsigned ProcIdentityGen() { return 0; }
+}  // namespace detail
 #endif
 
 /**

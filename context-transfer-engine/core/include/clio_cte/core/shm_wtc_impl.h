@@ -58,10 +58,10 @@
 
 namespace clio::cte::core::wtc {
 
-/** RAII stripe/tag/data lock (View::LockSegment). */
+/** RAII stripe/tag/data lock (View::LockStripe). */
 class Guard {
  public:
-  Guard(View *v, ctp::TimedMutex &m) : m_(m), id_(v->LockSegment(m)) {}
+  Guard(View *v, ctp::TimedMutex &m) : m_(m), id_(v->LockStripe(m)) {}
   ~Guard() { m_.Unlock(id_); }
   Guard(const Guard &) = delete;
   Guard &operator=(const Guard &) = delete;
@@ -1939,7 +1939,7 @@ inline bool View::VerifyGranules() const {
   return root_->free_granules_.load() == n - used;
 }
 
-inline u64 View::LockSegment(ctp::TimedMutex &m) {
+inline u64 View::LockStripe(ctp::TimedMutex &m) {
   static thread_local bool in_repair = false;
   for (u32 spin = 0;; ++spin) {
     const u64 id = m.TryLock();
@@ -2121,7 +2121,7 @@ inline void View::RepairStripe(u32 stripe, u64 stolen,
     }
     if (held && in_stripe(v)) recs.emplace_back(v, nullptr);  // a victim
   }
-  const u64 id = stolen != 0 ? stolen : LockSegment(root_->stripes_[stripe]);
+  const u64 id = stolen != 0 ? stolen : LockStripe(root_->stripes_[stripe]);
   std::set<u32> touched;
   for (const auto &r : recs) touched.insert(r.first);
   WaitLiveCopies(touched, dead);
