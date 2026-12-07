@@ -1190,6 +1190,21 @@ compose:
   #                                    outside such a job (sqlite, git,
   #                                    MAP_SHARED users) are never affected.
   #                                    0 turns it off.
+  #   CLIO_HFS_SKIP_COVERED_SIZE=1     runtime (hash and shm_hash): a write
+  #                                    whose pages land inside the size the
+  #                                    writer's container holds in a live
+  #                                    leased copy of the inode is acked
+  #                                    without a size round trip to the
+  #                                    inode's home; its mtime follows as a
+  #                                    fire-and-forget stamp (other nodes
+  #                                    may see it a moment after the ack).
+  #                                    A truncate pushes a shrink to every
+  #                                    copy before cutting pages, so such a
+  #                                    write never leaves bytes past EOF.
+  #                                    IO500 ior-hard 4 nodes: the nodes
+  #                                    that are not the shared file's home
+  #                                    stop trailing it (#1476). 0 turns
+  #                                    it off.
   # hash_fs keeps no shared-memory state: no attribute mirror, namespace
   # segment, size table or directory-generation table.
   # Lease semantics with more than one container: a change waits until every
