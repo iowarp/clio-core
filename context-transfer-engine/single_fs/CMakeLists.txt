@@ -13,6 +13,9 @@ add_library(clio_cte_single_fs SHARED
   src/fs_data.cc
   src/fs_durable.cc
 )
+# On Windows, export every non-static symbol so dependents get an import
+# library (MSVC writes no .lib for a DLL that exports nothing).
+set_target_properties(clio_cte_single_fs PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(clio_cte_single_fs PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(clio_cte_single_fs PUBLIC clio_cte_core_client)

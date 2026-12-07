@@ -10,6 +10,9 @@ project(clio_cte_shm_singlefs)
 #------------------------------------------------------------------------------
 
 add_library(clio_cte_shm_singlefs SHARED src/data_cache.cc)
+# On Windows, export every non-static symbol so dependents get an import
+# library (MSVC writes no .lib for a DLL that exports nothing).
+set_target_properties(clio_cte_shm_singlefs PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(clio_cte_shm_singlefs PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
