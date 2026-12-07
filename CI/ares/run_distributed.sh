@@ -43,10 +43,11 @@ on_all() { "${ALL[@]}" "$@"; }
 
 # Kill anything a previous (crashed) run left on the nodes.
 reap() {
-  on_all bash -c '
+  env -u TMPDIR "${ALL[@]}" bash -c '
     pkill -9 -u "$USER" -f "[c]lio_run runtime" 2>/dev/null || true
     rm -f /dev/shm/chi_* /dev/shm/clio_* 2>/dev/null || true
-    rm -rf "'"$SCRATCH"'" 2>/dev/null || true' || true
+    rm -rf "'"$SCRATCH"'" 2>/dev/null || true
+    mkdir -p "'"$TMPDIR"'" && mkdir -m 700 -p "'"$CLIO_MEMFD_DIR"'"' || true
 }
 
 # $1 = source config, $2 = suite name. Rewrites container paths to real ones.
@@ -63,7 +64,7 @@ make_conf() {
 # $1 = config, $2 = suite name. Starts one runtime per node, waits for all.
 start_cluster() {
   local conf=$1 name=$2
-  on_all bash -c "mkdir -p $SCRATCH/hdd1 $SCRATCH/hdd2 $SCRATCH/hdd3 $SCRATCH/hdd4 $CLIO_MEMFD_DIR $TMPDIR"
+  on_all bash -c "mkdir -p $SCRATCH/hdd1 $SCRATCH/hdd2 $SCRATCH/hdd3 $SCRATCH/hdd4"
   CLIO_SERVER_CONF=$conf CLIO_WITH_RUNTIME=0 \
     srun --overlap -N"$NN" --ntasks-per-node=1 --kill-on-bad-exit=0 \
     --output="$LOGS/$name-runtime-%N.log" \
