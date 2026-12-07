@@ -1159,7 +1159,7 @@ compose:
   #                                    never map files (MPI-IO/IOR-style
   #                                    shared-file writes); leave it 0 for
   #                                    general workloads.
-  #   CLIO_HFS_SHARED_DIRECT_IO=1      shm_hash only: a write open of a file
+  #   CLIO_HFS_SHARED_DIRECT_IO=1      hash and shm_hash: a write open of a file
   #                                    another node already holds open for
   #                                    writing (the inode's home counts
   #                                    write handles per node) gets direct
@@ -1173,7 +1173,7 @@ compose:
   #                                    writer closes is direct (and cannot
   #                                    be mapped shared); opens made before
   #                                    that stay buffered. 0 turns it off.
-  #   CLIO_HFS_JOB_DIRECT_IO=1         shm_hash only (needs SHARED_DIRECT_IO):
+  #   CLIO_HFS_JOB_DIRECT_IO=1         hash and shm_hash (needs SHARED_DIRECT_IO):
   #                                    a process of a job with ranks on
   #                                    several nodes (Open MPI / MPICH world
   #                                    size above the local size, or a
