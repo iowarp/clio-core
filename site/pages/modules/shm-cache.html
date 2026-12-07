@@ -3,7 +3,7 @@ title: Shared-memory cache module
 heading: The <em>shared-memory</em> cache
 description: The CTE shared-memory write-through cache (clio_cte_core_shm_cache_writethru, pool 568.0): a per-node segment that client processes map to complete puts, gets, blob sizes and tag opens with no task, a background flusher that carries buffered writes down the chain, home-based invalidation across nodes, extent mode, every config key and its limits.
 eyebrow: Modules · Transfer engine
-lede: The shared-memory cache owns one segment per node that client processes map directly. A put the segment accepts is a memcpy plus a log entry, and a read or size query it can answer is a memcpy; neither creates a task. A periodic flusher drains the logged byte ranges into MultiPutBlob batches down the chain, and each blob's home node invalidates the other nodes' copies when it changes. In the default configuration it caches metadata only.
+lede: The shared-memory cache owns one segment per node that client processes map directly. A put the segment accepts is a memcpy plus a log entry, and a read or size query it can answer is a memcpy; neither creates a task. A periodic flusher drains the logged byte ranges into MultiPutBlob batches down the chain, and each blob's home node invalidates the other nodes' copies when it changes. In the default configuration it caches blob bytes as well as metadata (data mode).
 facts: Library | clio_cte_core_shm_cache_writethru ; Default pool | 568.0 ; Build option | CLIO_CTE_ENABLE_SHM_WTC (ON) ; Source | context-transfer-engine/core_shm_cache_writethru
 -->
 <h2>What it does</h2>
@@ -43,13 +43,15 @@ when composed, goes above it:</p>
   -> volatile core(540.0)
   -> replication(561.0) -> persistent core(512.0)
 </pre>
-<p>The default entry sets <code>md_only: true</code>: the write-back cache
-at 567.0 already holds the bytes in RAM, so this layer caches tag and blob
-metadata only (blob sizes, tag name-to-id bindings, tag size and times).
-Every put and every get then takes the task path through the chain, and
-only size queries and tag opens complete in the client.</p>
-<p>With <code>md_only: false</code> (data mode) the cache also holds blob
-bytes and absorbs plain writes, either in its own segment or, in
+<p>The default entry sets <code>md_only: false</code> (data mode) with a
+2 GB segment and 262,144 blob entries: the cache holds blob bytes, so a page
+write from a filesystem client is a copy into the segment and a read of
+cached bytes needs no task. With <code>md_only: true</code> the layer caches
+tag and blob metadata only (blob sizes, tag name-to-id bindings, tag size
+and times); every put and get then takes the task path through the chain,
+and only size queries and tag opens complete in the client.</p>
+<p>In data mode the cache holds blob bytes and absorbs plain writes, either
+in granules carved from its own segment or, in
 <a href="#extent-mode">extent mode</a>, in granules leased from a node-local
 RAM bdev. The four-node coherence suite runs it this way, directly over the
 <a href="/modules/cache.html">cache module</a>. The
@@ -67,9 +69,9 @@ after every pool it names; the opt-in indexer, which names 568.0 as its
   pool_id: "568.0"
   next_pool_id: "567.0"         # write-back cache (562.0 with compressor)
   # entry_pool_id: "564.0"      # with the opt-in indexer composed above
-  md_only: true                 # bytes are cached by the write-back cache
+  md_only: false                # cache blob bytes (filesystem page writes)
   invalidate_on_flush: true
-  capacity: "256M"
+  capacity: "2G"
   # data_pool: "540.0"          # extent mode (only with md_only: false)
   # data_capacity: "1G"
   log_depth: 0
@@ -79,7 +81,7 @@ after every pool it names; the opt-in indexer, which names 568.0 as its
   flush_shards: 8
   flush_depth: 4
   max_tags: 4096
-  max_blobs: 65536
+  max_blobs: 262144
   max_fill: "16M"
   fill_max_read: "512K"
   evict_sample: 16
@@ -174,15 +176,22 @@ is the root; the rest are:</p>
   bytes), size and times.</li>
   <li><strong>Name index</strong>: twice <code>max_tags</code> slots mapping
   a tag name to its id, for tag opens.</li>
-  <li><strong>Dirty-range log</strong>: one multi-producer ring of
-  <code>log_depth</code> entries, each a 24-byte record of slot, generation,
-  offset and size.</li>
-  <li><strong>Owner map</strong>: one word per 4 KiB of segment naming the
-  entry whose buffer starts there, used by eviction to free contiguous
-  windows.</li>
-  <li><strong>Blob buffers</strong>: the rest of the segment. Each blob has
-  one contiguous buffer, at least 4 KiB, rounded to 4 KiB and grown by half
-  its size at a time. Holes read as zeros.</li>
+  <li><strong>Thread slots</strong>: 256 by default. A client thread claims
+  one and owns its single-producer ring of dirty ranges (24-byte records of
+  slot, generation, offset and size) and a small journal of the operation it
+  is in, which lets the runtime repair a thread that died mid-operation. The
+  rings share <code>log_depth</code> entries: each holds at least 1024, and
+  they shrink (to 64 entries and 16 slots at least) until all of them fit in
+  an eighth of the segment.</li>
+  <li><strong>Granule tables</strong> (data mode): for every 4 KiB granule,
+  its offset and the entry that owns it, which eviction uses to free
+  windows of granules.</li>
+  <li><strong>Run sets</strong> (data mode): one per blob entry, up to 8 runs
+  of consecutive granules that hold the blob's bytes.</li>
+  <li><strong>Granules</strong>: the rest of the segment, less
+  min(4 MiB, 1/64 of it) left to the allocator; in extent mode, granules of
+  a leased RAM bdev instead. A blob grows by adding runs. Holes read as
+  zeros.</li>
 </ul>
 
 <h2>Write path</h2>
@@ -198,9 +207,10 @@ of a buffered blob carried.</p>
   <li><strong>Find or insert the entry</strong> under its stripe lock. If
   the stripe has no free slot, the lowest-frecency entry in the stripe with
   nothing pending or pinned is reclaimed, and the insert is retried.</li>
-  <li><strong>Make room in the buffer.</strong> A buffer that must grow is
-  reallocated, evicting clean buffers when the segment is full. A buffer
-  that is pinned (a flush or a read is copying it) is never grown or moved:
+  <li><strong>Make room in the buffer.</strong> A buffer that must grow
+  gains runs of granules, evicting clean entries when none are free (up to
+  32 rounds, each sampling 16 clean entries and taking the lowest frecency,
+  hits halved every <code>half_life_ms</code>). A buffer that is pinned (a flush or a read is copying it) is never grown or moved:
   the write is refused as busy and nothing is changed.</li>
   <li><strong>Publish.</strong> The logical size and the current range are
   updated, the pending count and write generation are bumped, the seqlock is
@@ -209,8 +219,9 @@ of a buffered blob carried.</p>
   buffer with only the pin held, then the seqlock closes and the pin
   drops.</li>
   <li><strong>Log the range.</strong> The <code>pushed</code> counter is
-  bumped before the exact range written enters the log, so a barrier taken
-  afterwards always covers it.</li>
+  bumped before the exact range written enters the thread's ring with one
+  store of its tail, so a barrier taken afterwards always covers it and a
+  thread that dies leaves no half-written record.</li>
 </ol>
 <p>A client retries a busy refusal up to 8 times with back-off from 4 to
 256 microseconds, holding no lock, and takes the task path on any other
@@ -367,13 +378,14 @@ remaining keys at their defaults without an error.</p>
   it to 564.0 when the opt-in indexer is composed above the cache.</dd>
   <dt><code>md_only</code></dt>
   <dd>Cache tag and blob metadata only; blob bytes go down the chain.
-  Default false; the default configuration sets true.</dd>
+  Default false, as in the default configuration.</dd>
   <dt><code>invalidate_on_flush</code></dt>
   <dd>Writes send no invalidation of their own; set it only with a
   write-back cache below whose <code>flush_pool</code> is this pool.
   Default false; the default configuration sets true.</dd>
   <dt><code>capacity</code></dt>
-  <dd>Segment bytes: buffers, tables and log. Default 256 MiB.</dd>
+  <dd>Segment bytes: buffers, tables and log. Default 256 MiB; the default
+  configuration sets 2G.</dd>
   <dt><code>log_depth</code></dt>
   <dd>Dirty-range log entries. Default 0: automatic, one entry per KiB of
   <code>capacity</code> with a floor of 65,536 and a cap of
@@ -395,7 +407,8 @@ remaining keys at their defaults without an error.</p>
   <dd>Tag table entries. Default 4096.</dd>
   <dt><code>max_blobs</code></dt>
   <dd>Blob table entries, metadata and buffers alike, divided evenly among 64
-  stripes. Default 65,536.</dd>
+  stripes. Default 65,536; the default configuration sets 262,144 (a Linux
+  kernel checkout is about 97,000 files).</dd>
   <dt><code>max_fill</code></dt>
   <dd>Largest blob a read miss copies into the cache; larger blobs are read
   through but not cached. Default 16 MiB.</dd>
