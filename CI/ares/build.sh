@@ -25,6 +25,12 @@ CATCH2=$(ls -d "$ARES_SPACK_ROOT"/catch2-3* 2>/dev/null | head -1)
 export PKG_CONFIG_PATH="$(ls -d "$ARES_SPACK_ROOT"/libfuse-3.16.2-*/lib{,64}/pkgconfig \
   "$ARES_SPACK_ROOT"/libzmq-4.3.5-*/lib/pkgconfig 2>/dev/null | tr '\n' ':')${PKG_CONFIG_PATH:-}"
 
+# Compiler temporaries go under the build dir: a compute node's / (and so
+# /tmp) is small and shared with whatever else ran there, and a full /tmp
+# failed the nightly build with "No space left on device".
+export TMPDIR="$BUILD/.tmp"
+mkdir -p "$TMPDIR"
+echo "tmpdir=$TMPDIR free_tmp=$(df -h /tmp | awk 'NR==2{print $4}')"
 echo "host=$(hostname) commit=$(git -C "$SRC" rev-parse --short HEAD) jobs=$JOBS"
 mkdir -p "$BUILD"
 "$CMAKE" -S "$SRC" -B "$BUILD" \
