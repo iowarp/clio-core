@@ -70,14 +70,22 @@ class Formatter {
  public:
   /** A parsed `{:spec}` placeholder. */
   struct Spec {
-    char fill_ = ' ';     /**< Padding character */
-    char align_ = '\0';   /**< '<', '>', '^', or '\0' for the default */
-    char sign_ = '\0';    /**< '+', ' ', or '\0' (only '-' shown) */
-    bool alt_ = false;    /**< '#': 0x / 0 / 0b prefix for integers */
-    bool zero_ = false;   /**< '0': pad numbers with zeros after the sign */
-    int width_ = -1;      /**< Minimum field width, -1 if unset */
-    int precision_ = -1;  /**< Precision, -1 if unset */
-    char type_ = '\0';    /**< Presentation type, '\0' if unset */
+    // No implicit padding: every byte is a member with an initializer. Under
+    // MSan, padding is never written, so it stays poisoned, and every copy of
+    // a Spec (one per placeholder, into the specs vector, on every log line)
+    // carries that poison into heap blocks. With poison_in_free off those
+    // blocks keep it after they are freed, and the next string an
+    // uninstrumented library (libstdc++.so's filesystem::path, Poco) writes
+    // into one is handed to an intercepted memchr and reported against Parse.
+    int width_ = -1;         /**< Minimum field width, -1 if unset */
+    int precision_ = -1;     /**< Precision, -1 if unset */
+    char fill_ = ' ';        /**< Padding character */
+    char align_ = '\0';      /**< '<', '>', '^', or '\0' for the default */
+    char sign_ = '\0';       /**< '+', ' ', or '\0' (only '-' shown) */
+    char type_ = '\0';       /**< Presentation type, '\0' if unset */
+    bool alt_ = false;       /**< '#': 0x / 0 / 0b prefix for integers */
+    bool zero_ = false;      /**< '0': pad numbers with zeros after the sign */
+    char reserved_[2] = {};  /**< Explicit tail padding; always zero */
 
     /** @return true when the placeholder was a plain `{}`. */
     bool IsDefault() const {
@@ -85,6 +93,8 @@ class Formatter {
              width_ < 0 && precision_ < 0 && type_ == '\0';
     }
   };
+  static_assert(sizeof(Spec) == 2 * sizeof(int) + 8,
+                "Formatter::Spec must have no implicit padding (see above)");
 
   /**
    * Format @p fmt, replacing each placeholder with the next argument.
@@ -238,6 +248,22 @@ class Formatter {
       std::is_same_v<T, char16_t> || std::is_same_v<T, char32_t>;
 
   /**
+   * The text an ostringstream holds, as a string MSan sees as initialized.
+   *
+   * Every byte of it was written by libstdc++.so, which is not instrumented
+   * -- for short text, into the small-string buffer inside the stream object
+   * itself, which still carries the poison of the stack slot it was allocated
+   * in. Clear the copy here, where it is made, not only the finished line:
+   * the intermediate strings are freed, keep their poison (poison_in_free is
+   * off), and hand it to whatever uninstrumented code reuses the block next.
+   */
+  static std::string StreamText(const std::ostringstream &ss) {
+    std::string text = ss.str();
+    CTP_MSAN_UNPOISON_STRING(text);
+    return text;
+  }
+
+  /**
    * Render one argument according to its spec.
    *
    * @param spec the placeholder spec
@@ -250,7 +276,7 @@ class Formatter {
     std::ostringstream ss;
     if (spec.IsDefault()) {
       ss << arg;  // Exactly the historical `{}` output.
-      return ss.str();
+      return StreamText(ss);
     }
     bool numeric = false;
     std::string body;
@@ -260,14 +286,14 @@ class Formatter {
     } else if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) {
       if (kIsCharType<D> && (spec.type_ == '\0' || spec.type_ == 'c')) {
         ss << arg;
-        body = ss.str();
+        body = StreamText(ss);
       } else {
         numeric = true;
         body = FormatInteger(spec, arg);
       }
     } else {
       ss << arg;
-      body = ss.str();
+      body = StreamText(ss);
       if constexpr (std::is_convertible_v<const D &, std::string_view>) {
         if (spec.precision_ >= 0 &&
             body.size() > static_cast<size_t>(spec.precision_)) {
@@ -303,7 +329,7 @@ class Formatter {
       ss << std::showpos;
     }
     ss << value;
-    std::string out = ss.str();
+    std::string out = StreamText(ss);
     if (spec.sign_ == ' ' && !std::signbit(value)) {
       out.insert(out.begin(), ' ');
     }
