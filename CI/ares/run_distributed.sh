@@ -34,6 +34,9 @@ for h in "${NODES[@]}"; do getent hosts "$h" | awk '{print $1; exit}'; done > "$
 echo "nodes: ${NODES[*]} (head $HEAD)"; cat "$HOSTFILE"
 
 export PATH="$BIN:$PATH" LD_LIBRARY_PATH="$BIN:${LD_LIBRARY_PATH:-}" CLIO_REPO_PATH="$BIN"
+# Nothing on /tmp: the runtime's memfd/IPC bookkeeping dir (default
+# /tmp/clio_$USER) and every temporary file live in node-local scratch.
+export CLIO_MEMFD_DIR="$SCRATCH/memfd" TMPDIR="$SCRATCH/tmp" CLIO_TEST_DATA_DIR="$SCRATCH/tmp"
 ALL=(srun --overlap -N"$NN" --ntasks-per-node=1 --kill-on-bad-exit=0)
 ONHEAD=(srun --overlap -N1 -n1 -w "$HEAD")
 on_all() { "${ALL[@]}" "$@"; }
@@ -60,7 +63,7 @@ make_conf() {
 # $1 = config, $2 = suite name. Starts one runtime per node, waits for all.
 start_cluster() {
   local conf=$1 name=$2
-  on_all bash -c "mkdir -p $SCRATCH/hdd1 $SCRATCH/hdd2 $SCRATCH/hdd3 $SCRATCH/hdd4"
+  on_all bash -c "mkdir -p $SCRATCH/hdd1 $SCRATCH/hdd2 $SCRATCH/hdd3 $SCRATCH/hdd4 $CLIO_MEMFD_DIR $TMPDIR"
   CLIO_SERVER_CONF=$conf CLIO_WITH_RUNTIME=0 \
     srun --overlap -N"$NN" --ntasks-per-node=1 --kill-on-bad-exit=0 \
     --output="$LOGS/$name-runtime-%N.log" \

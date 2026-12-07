@@ -30,7 +30,7 @@ export PKG_CONFIG_PATH="$(ls -d "$ARES_SPACK_ROOT"/libfuse-3.16.2-*/lib{,64}/pkg
 # failed the nightly build with "No space left on device".
 export TMPDIR="$BUILD/.tmp"
 mkdir -p "$TMPDIR"
-echo "tmpdir=$TMPDIR free_tmp=$(df -h /tmp | awk 'NR==2{print $4}')"
+echo "tmpdir=$TMPDIR"
 echo "host=$(hostname) commit=$(git -C "$SRC" rev-parse --short HEAD) jobs=$JOBS"
 mkdir -p "$BUILD"
 "$CMAKE" -S "$SRC" -B "$BUILD" \

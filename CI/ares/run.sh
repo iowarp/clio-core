@@ -100,6 +100,11 @@ fi
 HOSTS="$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n "${NODES}" | paste -sd,)"
 NHOSTS="$(echo "${HOSTS}" | tr ',' '\n' | wc -l)"
 echo "nodes (${NHOSTS}): ${HOSTS}"
+# Nothing on /tmp (small, shared root partition): the runtime's memfd/IPC
+# bookkeeping dir and every temporary file go to node-local NVMe scratch.
+ARES_TMP="/mnt/nvme/${USER}/gh-ci-${SLURM_JOB_ID}"
+export CLIO_MEMFD_DIR="${ARES_TMP}/memfd" TMPDIR="${ARES_TMP}/tmp"
+srun -N "${NHOSTS}" -w "${HOSTS}" --ntasks-per-node=1 mkdir -p "${CLIO_MEMFD_DIR}" "${TMPDIR}"
 
 # Tier capacities for one ares_tiers leg from DRAM:NVMe:SSD:HDD percentages
 # of where each node's working set (WORKING_SET_MB, which the overflow,
