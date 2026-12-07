@@ -17,6 +17,7 @@ These tests hammer exactly that:
 """
 
 import random
+import json
 import time
 
 from suite import test
@@ -164,22 +165,78 @@ def t_rename_storm(ctx):
     ctx.ok(0, 'makedirs', path=f'{root}/a{a}/b')
     ctx.ok(0, 'write_file', path=f'{root}/a{a}/b/file', size=4096 + a, seed=a)
     dirs += [f'a{a}', f'a{a}/b']
-  rs = ctx.each(lambda i: ctx.ok(i, 'rename_storm', root=root, dirs=dirs,
-                                 iters=300, seed=i + 1, timeout=1800))
   agg = {}
-  for r in rs:
-    for k, v in r.items():
-      agg[k] = agg.get(k, 0) + v
+  # Several rounds, each checked on every node: a node's stale view of a
+  # moved directory (a dentry left at its old place, a negative entry
+  # cached through it) shows up only in some rounds (#1456, #1471).
+  for rnd in range(3):
+    rs = ctx.each(lambda i: ctx.ok(i, 'rename_storm', root=root, dirs=dirs,
+                                   iters=300, seed=100 * rnd + i + 1,
+                                   timeout=1800))
+    for r in rs:
+      for k, v in r.items():
+        agg[k] = agg.get(k, 0) + v
+    mans = [ctx.ok(i, 'tree_manifest', root=root, timeout=600)
+            for i in range(n)]
+    for i in range(1, n):
+      ctx.check(mans[i] == mans[0],
+                f'round {rnd}: node{i} sees a different tree')
+    ndirs = sum(1 for v in mans[0].values() if v[0] == 'd')
+    nfiles = sum(1 for v in mans[0].values() if v[0] == 'f')
+    ctx.check(ndirs == 24, f'round {rnd}: {ndirs} of 24 directories '
+                           f'reachable from the root')
+    ctx.check(nfiles == 12, f'round {rnd}: {nfiles} of 12 files reachable '
+                            f'from the root')
+    # The next round starts from the tree as it is now.
+    dirs = sorted(k for k, v in mans[0].items() if v[0] == 'd')
   ctx.metrics['renames'] = agg
   bad = set(agg) - {'ok', 'ENOENT', 'EINVAL', 'EBUSY', 'ENOTEMPTY'}
   ctx.check(not bad, f'unexpected rename errors: {agg}')
+
+
+@test('dirs_own_rename_visible', 'dirs', min_nodes=2, timeout=2400)
+def t_own_rename_visible(ctx):
+  """A process sees its own completed rename, whatever other nodes move
+  meanwhile (#1471). Every node renames its private directory a/d <-> b/d
+  in a tight loop and, right after each rename, stats the new name, reads
+  the file in it and lists it, while every node also renames the sibling
+  directories of a shared tree into one another. No check after an own
+  rename may fail, and afterwards every node sees the same tree."""
+  n = len(ctx.hosts)
+  root = ctx.p('ownren')
+  storm = f'{root}/storm'
+  ctx.ok(0, 'mkdir', path=root)
+  ctx.ok(0, 'mkdir', path=storm)
+  dirs = []
+  for a in range(12):
+    ctx.ok(0, 'makedirs', path=f'{storm}/a{a}/b')
+    dirs += [f'a{a}', f'a{a}/b']
+  for i in range(n):
+    own = f'{root}/own{i}'
+    ctx.ok(i, 'makedirs', path=f'{own}/a/d/e')
+    ctx.ok(i, 'makedirs', path=f'{own}/b')
+    ctx.ok(i, 'write_hex', path=f'{own}/a/d/f',
+           data_hex=(f'own {own}'.encode() * 64).hex())
+  rs = ctx.each(lambda i: ctx.ok(i, 'own_rename_visible', root=storm,
+                                 storm_dirs=dirs, own=f'{root}/own{i}',
+                                 iters=400, seed=i + 1, timeout=1800))
+  agg = {}
+  for i, r in enumerate(rs):
+    for k, v in r['storm'].items():
+      agg[k] = agg.get(k, 0) + v
+    ctx.check(not r['bad'], f'node{i}: after {r["own_renames"]} own renames, '
+                            f'{len(r["bad"])} failed checks, e.g. '
+                            f'{r["bad"][:5]}')
+  ctx.metrics['own_renames'] = [r['own_renames'] for r in rs]
+  ctx.metrics['storm'] = agg
+  # The storm's renames may lose a race (ENOENT, EINVAL, ...) but never fail
+  # on a stale handle: a directory another node moved is looked up under a
+  # fresh kernel inode, so the kernel never has an alias to move (#1472).
+  bad = set(agg) - {'ok', 'ENOENT', 'EINVAL', 'EBUSY', 'ENOTEMPTY'}
+  ctx.check(not bad, f'unexpected storm rename errors: {agg}')
   mans = [ctx.ok(i, 'tree_manifest', root=root, timeout=600) for i in range(n)]
   for i in range(1, n):
     ctx.check(mans[i] == mans[0], f'node{i} sees a different tree')
-  ndirs = sum(1 for v in mans[0].values() if v[0] == 'd')
-  nfiles = sum(1 for v in mans[0].values() if v[0] == 'f')
-  ctx.check(ndirs == 24, f'{ndirs} of 24 directories reachable from the root')
-  ctx.check(nfiles == 12, f'{nfiles} of 12 files reachable from the root')
 
 
 @test('dirs_crash_restart', 'dirs', min_nodes=2, redeploy_after=True,
@@ -219,6 +276,75 @@ def t_dirs_crash_restart(ctx):
   want = n * STORM_PROCS * 600
   c = ctx.ok(n - 1, 'scandir_count', path=big, timeout=600)
   ctx.check(c == want, f'big directory lists {c} of {want} after restart')
+
+
+_LEDGER_STORM = r"""
+import os, sys
+d, prefix, ledger, procs = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+def run(k):
+  with open(f'{ledger}.{k}', 'a', buffering=1) as led:
+    j = 0
+    while True:
+      name = f'{prefix}{k}_{j}'
+      try:
+        os.close(os.open(os.path.join(d, name), os.O_CREAT | os.O_EXCL |
+                         os.O_WRONLY, 0o644))
+      except OSError:
+        return  # the runtime went away under us
+      led.write(name + '\n')  # acked: the create returned
+      j += 1
+for k in range(procs):
+  if os.fork() == 0:
+    run(k)
+    os._exit(0)
+"""
+
+
+@test('dirs_crash_mid_create_storm', 'dirs', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_dirs_crash_mid_storm(ctx):
+  """Every node creates into one shared directory, 8 processes each, and
+  logs each create once it returns; every runtime and FUSE daemon is
+  SIGKILLed mid-storm, then restarted: every acknowledged create is listed
+  on every node (no fsync: a create is durable once acknowledged)."""
+  from tests_fault import restart_cluster
+  n = len(ctx.hosts)
+  d = ctx.p('midstorm')
+  ctx.ok(0, 'mkdir', path=d)
+  led = f'{ctx.cl.local_root}/midstorm_ledger'
+  script = f'{ctx.cl.local_root}/midstorm.py'
+  for i in range(n):
+    ctx.ok(i, 'sh', cmd=f'rm -f {led}.*; cat > {script} <<\'PYEOF\'\n'
+                        f'{_LEDGER_STORM}\nPYEOF', timeout=60)
+  for i in range(n):
+    r = ctx.ok(i, 'sh', cmd=f'nohup python3 {script} {d} n{i}p {led} '
+                            f'{STORM_PROCS} >/dev/null 2>&1 &', timeout=60)
+    ctx.check(r['rc'] == 0, f'node{i}: storm did not start: {r}')
+  time.sleep(20)
+  restart_cluster(ctx, crash=True)
+  # Each node checks its own ledger (node-local) against its listing; the
+  # agent's sh returns only a tail of stdout, so the names stay on the node.
+  check = (f'python3 -c "import glob, json, os; '
+           f'names = set(os.listdir({d!r})); '
+           f'acked = [l for f in glob.glob({led!r} + \'.*\') '
+           f'for l in open(f).read().split()]; '
+           f'miss = [a for a in acked if a not in names]; '
+           f'print(json.dumps(dict(acked=len(acked), missing=len(miss), '
+           f'eg=miss[:6], listed=len(names))))"')
+  total = 0
+  listed = set()
+  for i in range(n):
+    r = ctx.ok(i, 'sh', cmd=check, timeout=600)
+    ctx.check(r['rc'] == 0, f'node{i}: ledger check failed: {r["err"][-500:]}')
+    v = json.loads(r['out'].strip().splitlines()[-1])
+    total += v['acked']
+    listed.add(v['listed'])
+    ctx.check(v['missing'] == 0,
+              f'node{i}: {v["missing"]} of {v["acked"]} acknowledged creates '
+              f'missing after the crash, e.g. {v["eg"]}')
+  ctx.check(total > 0, 'no create was acknowledged before the crash')
+  ctx.check(len(listed) == 1, f'nodes list different counts: {sorted(listed)}')
+  ctx.metrics['acked'] = total
 
 
 @test('dirs_cache_after_home_restart', 'dirs', min_nodes=2,
@@ -271,8 +397,63 @@ def t_cache_after_home_restart(ctx):
                         f'seen by a cache, e.g. {misses[:6]}')
 
 
+@test('dirs_cache_after_home_failover_restart', 'dirs', min_nodes=2,
+      redeploy_after=True, timeout=1800,
+      needs_replication=True)
+def t_cache_after_home_failover_restart(ctx):
+  """As dirs_cache_after_home_restart, but the killed home stays down long
+  enough to be declared dead and failed over before it restarts, so its
+  directories and inodes are served by a stand-in meanwhile and handed back
+  after. Every node caches 40 directories (some homed on each node), then one
+  node's daemon is SIGKILLed and restarted.  The restarted home no longer
+  knows who caches its blocks; changes made after the restart must still
+  reach every cache at once: files created in each directory are visible
+  on every other node immediately, and listings agree."""
+  n = len(ctx.hosts)
+  root = ctx.p('rc')
+  ctx.ok(0, 'mkdir', path=root)
+  dirs = [f'{root}/d{j}' for j in range(40)]
+  for d in dirs:
+    ctx.ok(0, 'mkdir', path=d)
+    ctx.ok(0, 'write_file', path=f'{d}/before', size=100, seed=1)
+  for i in range(n):  # every node caches every block (and inode)
+    for d in dirs:
+      ctx.check(ctx.ok(i, 'scandir_count', path=d) == 1, f'node{i} {d}')
+      ctx.ok(i, 'stat', path=f'{d}/before')
+  v = n - 1
+  vh = ctx.hosts[v]
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  time.sleep(25)  # long enough to be declared dead and failed over
+  ctx.cl.start_runtime(vh)
+  ctx.check(ctx.cl.runtime_up(vh), 'victim restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(vh), 'victim remount')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  misses = []
+  for j, d in enumerate(dirs):
+    a = j % n
+    ctx.ok(a, 'write_file', path=f'{d}/after', size=200, seed=2)
+    ctx.ok(a, 'sh', cmd=f'chmod 600 {d}/before')
+    for i in range(n):
+      if i == a:
+        continue
+      if not ctx.call(i, 'stat', path=f'{d}/after')['ok']:
+        misses.append(('create', d, i))
+      st = ctx.call(i, 'stat', path=f'{d}/before')
+      if not st['ok'] or st['ret']['perm'] != 0o600:
+        misses.append(('chmod', d, i, st.get('ret', {}).get('perm')))
+      c = ctx.ok(i, 'scandir_count', path=d)
+      if c != 2:
+        misses.append(('list', d, i, c))
+  ctx.check(not misses, f'{len(misses)} changes after the home restart not '
+                        f'seen by a cache, e.g. {misses[:6]}')
+
+
 @test('failover_reload_keeps_entries', 'dirs', min_nodes=4,
-      redeploy_after=True, timeout=2400)
+      redeploy_after=True, timeout=2400,
+      needs_replication=True)
 def t_failover_reload_keeps_entries(ctx):
   """The home of a directory is cut off one way (nobody can send to it)
   long enough to be failed over, while every other node keeps creating
@@ -343,7 +524,8 @@ def t_failover_reload_keeps_entries(ctx):
 
 
 @test('partitioned_cache_not_stale', 'dirs', min_nodes=3, redeploy_after=True,
-      timeout=1800)
+      timeout=1800,
+      needs_replication=True)
 def t_partitioned_cache(ctx):
   """Every node caches a directory; then the last node is cut off (nobody
   can send to it) while it stays alive to everyone. Changes made

@@ -125,11 +125,18 @@ void Runtime::NoteOwnerWrite(const TagId &tag, const std::string &name) {
                           std::to_string(tag.minor_) + "." + name;
   std::lock_guard<std::mutex> g(owner_write_mu_);
   owner_write_ns_[key] = now;
-  if (owner_write_ns_.size() > 65536) {
+  // Prune expired entries only when the map has doubled since the last pass.
+  // Pruning whenever it held more than 65536 rescanned the whole map on EVERY
+  // write once that many blobs had been written within kOwnerWriteKeepNs
+  // (nothing expired, so it never shrank): O(n) per record under this mutex,
+  // and a git checkout's batches held a worker for seconds each.
+  if (owner_write_ns_.size() > owner_write_prune_at_) {
     for (auto it = owner_write_ns_.begin(); it != owner_write_ns_.end();) {
       it = now - it->second > kOwnerWriteKeepNs ? owner_write_ns_.erase(it)
                                                 : std::next(it);
     }
+    owner_write_prune_at_ =
+        std::max<size_t>(65536, owner_write_ns_.size() * 2);
   }
 }
 
@@ -153,6 +160,45 @@ bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
 // ===========================================================================
 // Writes
 // ===========================================================================
+
+clio::run::TaskResume Runtime::TagXattr(
+    clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u32 op = task->op_;
+  const bool copied = op == clio::cte::core::kTagXattrSet ||
+                      op == clio::cte::core::kTagXattrDel;
+  // Taken before the core runs on this task object.
+  const TagId tag = task->tag_id_;
+  const std::string key = task->key_.str();
+  const std::string value = copied ? task->value_.str() : std::string();
+  CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
+                              task.template Cast<clio::run::Task>()));
+  if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
+    CLIO_CO_RETURN;
+  }
+  {
+    // The copies take the change unconditionally (upsert / absent-is-fine):
+    // the create/replace/must-exist checks were the primary's. A dead
+    // holder misses it, which costs availability in the next outage, not
+    // correctness: the returning owner keeps the newer record.
+    const clio::run::u32 n = NumContainers();
+    for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
+         ++i) {
+      const clio::run::u32 c = (container_id_ + i) % n;
+      if (!ContainerAlive(c)) continue;
+      const auto where =
+          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
+      auto f = op == clio::cte::core::kTagXattrSet
+                   ? GetCoreClient()->AsyncTagSetXattr(tag, key, value, 0,
+                                                       where)
+                   : GetCoreClient()->AsyncTagDelXattr(tag, key, 0, where);
+      CLIO_CO_AWAIT(f);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 
 clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
                                            clio::run::u64 off,
@@ -184,6 +230,45 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+std::vector<std::pair<clio::run::u32,
+                      std::vector<std::pair<TagId, std::string>>>>
+Runtime::TakeDueRemirrors() {
+  std::vector<std::pair<clio::run::u32,
+                        std::vector<std::pair<TagId, std::string>>>>
+      todo;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (auto it = remirror_.begin(); it != remirror_.end();) {
+    auto bo = remirror_backoff_.find(it->first);
+    if (!ContainerAlive(it->first) ||
+        (bo != remirror_backoff_.end() && now < bo->second.first)) {
+      ++it;
+      continue;
+    }
+    std::vector<std::pair<TagId, std::string>> blobs;
+    for (auto &kv : it->second) blobs.push_back(kv.second);
+    todo.emplace_back(it->first, std::move(blobs));
+    it = remirror_.erase(it);
+  }
+  return todo;
+}
+
+void Runtime::NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
+                               size_t total) {
+  constexpr clio::run::u64 kFirstBackoffMs = 1000;
+  constexpr clio::run::u64 kMaxBackoffMs = 60000;
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  if (done != 0 || total == 0) {
+    remirror_backoff_.erase(holder);
+    return;
+  }
+  auto &bo = remirror_backoff_[holder];
+  bo.second = bo.second == 0 ? kFirstBackoffMs
+                             : std::min(kMaxBackoffMs, bo.second * 2);
+  bo.first = std::chrono::steady_clock::now() +
+             std::chrono::milliseconds(bo.second);
 }
 
 void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
@@ -323,6 +408,14 @@ clio::run::TaskResume Runtime::PutBlob(
     // write routed here because the owner is down (failover).
     const bool failover =
         (task->context_.op_flags_ & Context::kShadowCopy) == 0;
+    if (!failover) {
+      // A remote copy is ONE copy on this holder: no local replicas of it
+      // (num_replicas protects the owner's devices). Running the write-
+      // through here stored every byte 2 x (1 + num_replicas) times (#1460).
+      CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kPutBlob,
+                                  task.template Cast<clio::run::Task>()));
+      CLIO_CO_RETURN;
+    }
     task->context_.op_flags_ |= Context::kShadowCopy;
     CLIO_CO_AWAIT(PutBlobLocal(task));
     if (failover && task->GetReturnCode() == 0) {
@@ -764,22 +857,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
     // blobs from this owner's primary.
-    std::vector<std::pair<clio::run::u32, std::vector<std::pair<TagId,
-                                                                std::string>>>>
-        todo;
-    {
-      std::lock_guard<std::mutex> g(remirror_mu_);
-      for (auto it = remirror_.begin(); it != remirror_.end();) {
-        if (!ContainerAlive(it->first)) {
-          ++it;
-          continue;
-        }
-        std::vector<std::pair<TagId, std::string>> blobs;
-        for (auto &kv : it->second) blobs.push_back(kv.second);
-        todo.emplace_back(it->first, std::move(blobs));
-        it = remirror_.erase(it);
-      }
-    }
+    auto todo = TakeDueRemirrors();
     for (auto &hb : todo) {
       clio::run::u32 done = 0;
       for (auto &b : hb.second) {
@@ -791,6 +869,7 @@ clio::run::TaskResume Runtime::HandoffSweep(
           NoteRemirror(hb.first, b.first, b.second);  // next sweep
         }
       }
+      NoteRemirrorPass(hb.first, done, hb.second.size());
       HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "
            "that missed them while down", done, hb.second.size(), hb.first);
     }

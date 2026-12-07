@@ -498,6 +498,125 @@ struct AdvanceSizeTask : public clio::run::Task {
 };
 
 /**
+ * One (a, b, c) record of an IdentifyRange member list or offset map:
+ * (node, generation, length) on the way in, (node, generation, offset) on
+ * the way out. Fixed 16-byte records in a string.
+ */
+inline void PutRangeRec(std::string *s, clio::run::u32 a, clio::run::u32 b,
+                        clio::run::u64 c) {
+  char rec[16];
+  std::memcpy(rec, &a, 4);
+  std::memcpy(rec + 4, &b, 4);
+  std::memcpy(rec + 8, &c, 8);
+  s->append(rec, sizeof(rec));
+}
+
+/**
+ * Read record i of a PutRangeRec string.
+ * @return false past the end
+ */
+inline bool GetRangeRec(const std::string &s, size_t i, clio::run::u32 *a,
+                        clio::run::u32 *b, clio::run::u64 *c) {
+  if ((i + 1) * 16 > s.size()) return false;
+  std::memcpy(a, s.data() + i * 16, 4);
+  std::memcpy(b, s.data() + i * 16 + 4, 4);
+  std::memcpy(c, s.data() + i * 16 + 8, 8);
+  return true;
+}
+
+/**
+ * IdentifyRange: reserve where a node's sealed append generation goes in a
+ * file (see SHM_CACHE_DESIGN.md "Appends"). Sent with
+ * PoolQuery::ManyToOne(owner, batch_key = file id): every node's request
+ * for the file in a window is folded into one aggregate (AggregateIn appends
+ * the member to members_) on the neighborhood leader -- ManyToOne runs
+ * there, not on the container it names -- and the leader's handler sends
+ * the aggregate to the file's owner (DirectId). The owner
+ * reserves the batch's total at the file's end WITHOUT publishing a size and
+ * returns every member's offset in offsets_ (broadcast to all members; each
+ * takes its own (node, gen) entry).
+ */
+struct IdentifyRangeTask : public clio::run::Task {
+  IN clio::run::u64 tag_packed_;
+  IN clio::run::u32 node_;
+  IN clio::run::u32 gen_;
+  IN clio::run::u64 len_;
+  /** Aggregate: (node, gen, len) of every member, in arrival order. */
+  IN clio::run::priv::string members_;
+  /** (node, gen, offset) of every member. */
+  OUT clio::run::priv::string offsets_;
+  OUT clio::run::u64 base_;
+  IdentifyRangeTask()
+      : clio::run::Task(), tag_packed_(0), node_(0), gen_(0), len_(0),
+        members_(CTP_MALLOC), offsets_(CTP_MALLOC), base_(0) {}
+  explicit IdentifyRangeTask(const clio::run::TaskId &task_id,
+                             const clio::run::PoolId &pool_id,
+                             const clio::run::PoolQuery &pool_query,
+                             clio::run::u64 tag_packed, clio::run::u32 node,
+                             clio::run::u32 gen, clio::run::u64 len)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kIdentifyRange),
+        tag_packed_(tag_packed), node_(node), gen_(gen), len_(len),
+        members_(CTP_MALLOC), offsets_(CTP_MALLOC), base_(0) {}
+  void Copy(const ctp::ipc::FullPtr<IdentifyRangeTask> &o) {
+    clio::run::Task::Copy(o.template Cast<clio::run::Task>());
+    tag_packed_ = o->tag_packed_; node_ = o->node_; gen_ = o->gen_;
+    len_ = o->len_; members_ = o->members_; offsets_ = o->offsets_;
+    base_ = o->base_;
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(tag_packed_, node_, gen_, len_, members_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) {
+    Task::SerializeOut(ar); ar(offsets_, base_);
+  }
+  /**
+   * Fold a batched member into this aggregate (ManyToOne, on the
+   * neighborhood leader): the aggregate starts as a copy of the first
+   * member, so its own request is listed first.
+   * @param member_base the member
+   */
+  void AggregateIn(const ctp::ipc::FullPtr<clio::run::Task> &member_base) {
+    auto m = member_base.template Cast<IdentifyRangeTask>();
+    std::string s = members_.str();
+    if (s.empty()) PutRangeRec(&s, node_, gen_, len_);
+    PutRangeRec(&s, m->node_, m->gen_, m->len_);
+    members_ = clio::run::priv::string(CTP_MALLOC, s);
+  }
+};
+
+/**
+ * CommitRange: an origin wrote its reserved range [offset, offset + len)
+ * of a file. Runs on the file's owner, which publishes the file's size as
+ * the end of the committed prefix of its reservations.
+ */
+struct CommitRangeTask : public clio::run::Task {
+  IN clio::run::u64 tag_packed_;
+  IN clio::run::u64 offset_;
+  IN clio::run::u64 len_;
+  IN clio::run::u64 mtime_ns_;
+  CommitRangeTask()
+      : clio::run::Task(), tag_packed_(0), offset_(0), len_(0),
+        mtime_ns_(0) {}
+  explicit CommitRangeTask(const clio::run::TaskId &task_id,
+                           const clio::run::PoolId &pool_id,
+                           const clio::run::PoolQuery &pool_query,
+                           clio::run::u64 tag_packed, clio::run::u64 offset,
+                           clio::run::u64 len, clio::run::u64 mtime_ns)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kCommitRange),
+        tag_packed_(tag_packed), offset_(offset), len_(len),
+        mtime_ns_(mtime_ns) {}
+  void Copy(const ctp::ipc::FullPtr<CommitRangeTask> &o) {
+    clio::run::Task::Copy(o.template Cast<clio::run::Task>());
+    tag_packed_ = o->tag_packed_; offset_ = o->offset_; len_ = o->len_;
+    mtime_ns_ = o->mtime_ns_;
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(tag_packed_, offset_, len_, mtime_ns_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
+};
+
+/**
  * SyncMeta: fsync the namespace log (inode-table blocks,
  * orphan inodes) so creates, renames and unlinks survive power loss.
  * Broadcast: every container fsyncs the log of the namespace shard it owns.
@@ -525,6 +644,19 @@ struct ReadTask : public clio::run::Task {
   ReadTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
         data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_read_(0) {}
+  /**
+   * A copy the runtime received over the network owns its data buffer
+   * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
+   * Without this every remote read leaked its size_-byte buffer in the
+   * receiving runtime's shared memory, which grows without bound (#1453).
+   * Client and SHM zero-copy tasks leave the flag clear: their owner frees.
+   */
+  ~ReadTask() {
+    if (task_flags_.Any(TASK_DATA_OWNER) && !data_.IsNull()) {
+      auto *ipc = CLIO_CPU_IPC;
+      if (ipc != nullptr) ipc->FreeBuffer(data_.template Cast<char>());
+    }
+  }
   explicit ReadTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
                     clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
@@ -559,6 +691,19 @@ struct WriteTask : public clio::run::Task {
   WriteTask()
       : clio::run::Task(), handle_(0), offset_(0), size_(0),
         data_(ctp::ipc::ShmPtr<>::GetNull()), bytes_written_(0), new_size_(0) {}
+  /**
+   * A copy the runtime received over the network owns its data buffer
+   * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
+   * Without this every remote write leaked its size_-byte buffer in the
+   * receiving runtime's shared memory, which grows without bound (#1453).
+   * Client and SHM zero-copy tasks leave the flag clear: their owner frees.
+   */
+  ~WriteTask() {
+    if (task_flags_.Any(TASK_DATA_OWNER) && !data_.IsNull()) {
+      auto *ipc = CLIO_CPU_IPC;
+      if (ipc != nullptr) ipc->FreeBuffer(data_.template Cast<char>());
+    }
+  }
   explicit WriteTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                      const clio::run::PoolQuery &pool_query, clio::run::u64 handle,
                      clio::run::u64 offset, clio::run::u64 size, ctp::ipc::ShmPtr<> data)
@@ -603,18 +748,31 @@ struct GetattrTask : public clio::run::Task {
   // The volume's flags (kVolume* in fs_inode.h); reported for "/" only, so a
   // client learns the volume's case policy from the volume itself.
   OUT clio::run::u32 volume_flags_;
+  // A directory's reply may be reused by the client while this node's
+  // directory generations (fs_dir_gen.h) still equal these and before
+  // dgen_lease_ms_ (steady ms); dgen_lease_ms_ 0: not reusable.
+  OUT clio::run::u64 dgen_global_;
+  OUT clio::run::u64 dgen_slot_;
+  OUT clio::run::u64 dgen_lease_ms_;
+  OUT clio::run::u32 dgen_slot_idx_;  // ShmDirGenRoot::SlotOf(directory id)
+  // The leaf name's row generation (Runtime::RowGenSlot): a reply, positive
+  // or negative (exists_ == 0), is reusable only while it is unchanged.
+  OUT clio::run::u64 dgen_row_;
+  OUT clio::run::u32 dgen_row_idx_;
   GetattrTask()
       : clio::run::Task(), path_(CTP_MALLOC), exists_(0), is_dir_(0), size_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0) {}
+        volume_flags_(0), dgen_global_(0), dgen_slot_(0), dgen_lease_ms_(0),
+        dgen_slot_idx_(0), dgen_row_(0), dgen_row_idx_(0) {}
   explicit GetattrTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                        const clio::run::PoolQuery &pool_query, const std::string &path)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kGetattr),
         path_(CTP_MALLOC, path), exists_(0), is_dir_(0), size_(0), ino_(0),
         ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
-        volume_flags_(0) {}
+        volume_flags_(0), dgen_global_(0), dgen_slot_(0), dgen_lease_ms_(0),
+        dgen_slot_idx_(0), dgen_row_(0), dgen_row_idx_(0) {}
   void Copy(const ctp::ipc::FullPtr<GetattrTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -624,6 +782,9 @@ struct GetattrTask : public clio::run::Task {
     mtime_ = o->mtime_; atime_ = o->atime_; is_symlink_ = o->is_symlink_;
     uid_ = o->uid_; gid_ = o->gid_; mode_ = o->mode_; nlink_ = o->nlink_;
     volume_flags_ = o->volume_flags_;
+    dgen_global_ = o->dgen_global_; dgen_slot_ = o->dgen_slot_;
+    dgen_lease_ms_ = o->dgen_lease_ms_; dgen_slot_idx_ = o->dgen_slot_idx_;
+    dgen_row_ = o->dgen_row_; dgen_row_idx_ = o->dgen_row_idx_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar); ar(path_);
@@ -631,7 +792,8 @@ struct GetattrTask : public clio::run::Task {
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(exists_, is_dir_, size_, ino_, ctime_, mtime_, atime_, is_symlink_,
-       uid_, gid_, mode_, nlink_, volume_flags_);
+       uid_, gid_, mode_, nlink_, volume_flags_, dgen_global_, dgen_slot_,
+       dgen_lease_ms_, dgen_slot_idx_, dgen_row_, dgen_row_idx_);
   }
 };
 

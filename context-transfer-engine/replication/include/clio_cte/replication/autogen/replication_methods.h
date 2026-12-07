@@ -50,6 +50,8 @@ GLOBAL_CROSS_CONST clio::run::u32 kTruncateBlob =
     clio::cte::core::Method::kTruncateBlob;
 // fsync's SyncTag: the replica barrier runs before the core's sync (#1143).
 GLOBAL_CROSS_CONST clio::run::u32 kSyncTag = clio::cte::core::Method::kSyncTag;
+// Tag xattr sets/deletes are copied to the remote copies' holders.
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattr = clio::cte::core::Method::kTagXattr;
 
 GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 105;
 
@@ -71,6 +73,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[kDelBlob] = "DelBlob";
     v[kTruncateBlob] = "TruncateBlob";
     v[kSyncTag] = "SyncTag";
+    v[kTagXattr] = "TagXattr";
     return v;
   }();
   return names;

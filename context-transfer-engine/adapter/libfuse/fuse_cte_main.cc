@@ -49,6 +49,18 @@
 // ============================================================================
 
 #include "fuse_cte.h"  // cte_fuse_ops (the operation table) + FUSE headers
+#if defined(__linux__)
+#include "fuse_single_fs.h"  // CLIO_FS_BACKEND=single_fs: low-level session
+#endif
+#if defined(CLIO_CTE_FUSE_SHM_SINGLE)
+#include "fuse_shm_single.h"  // CLIO_FS_BACKEND=shm_single: data path in-process
+#endif
+#if defined(CLIO_CTE_FUSE_HASH)
+#include "fuse_hash.h"  // CLIO_FS_BACKEND=hash: hash_fs, low-level session
+#if defined(CLIO_CTE_FUSE_SHM_HASH)
+#include "fuse_shm_hash.h"  // CLIO_FS_BACKEND=shm_hash: data path in-process
+#endif
+#endif
 
 #include <cerrno>   // errno
 #include <climits>
@@ -231,10 +243,69 @@ static void MaybeAllowPtrace() {
 #endif
 }
 
+/**
+ * Choose the operations table for the high-level session. Unset or
+ * `filesystem` is cte_fuse_ops; `single_fs` and `hash` (Linux only) run
+ * their own low-level sessions and never get here. Any other value refuses the mount.
+ * @param ops receives the table to register with FUSE
+ * @return false when the backend is unknown or unavailable on this platform
+ */
+static bool SelectFuseOps(const struct fuse_operations **ops) {
+  *ops = &cte_fuse_ops;
+  const char *e = std::getenv("CLIO_FS_BACKEND");
+  if (e == nullptr || *e == '\0' || std::strcmp(e, "filesystem") == 0) {
+    return true;
+  }
+#if defined(__linux__)
+  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND must be 'filesystem', "
+               "'single_fs', 'shm_single', 'hash' or 'shm_hash'\n");
+#else
+  std::fprintf(stderr, "clio_cte_fuse: CLIO_FS_BACKEND=%s is only "
+               "available on Linux\n", e);
+#endif
+  return false;
+}
+
+/**
+ * Whether the mount failed to start.
+ * @return true when the init callback gave up the mount
+ */
+static bool MountInitFailed() { return cte_fuse_init_failed(); }
+
 int main(int argc, char *argv[]) {
   MaybeAllowPtrace();
   DefaultMountServerWait();
   AtimeFromMountOptions(argc, argv);
+#if defined(__linux__)
+  // single_fs runs its own low-level session (no fuse_main).
+  if (clio::cte::fuse::single_fs::Requested()) {
+    return clio::cte::fuse::single_fs::Main(argc, argv, FuseMaxThreads(),
+                                       EnforcePermissions());
+  }
+#endif
+#if defined(CLIO_CTE_FUSE_SHM_SINGLE)
+  // single_fs with its file data path through the shm cache segment.
+  if (clio::cte::fuse::shm_single::Requested()) {
+    return clio::cte::fuse::shm_single::Main(argc, argv, FuseMaxThreads(),
+                                             EnforcePermissions());
+  }
+#endif
+#if defined(CLIO_CTE_FUSE_SHM_HASH)
+  // hash_fs with its file data path in this process.
+  if (clio::cte::fuse::shm_hash::Requested()) {
+    return clio::cte::fuse::shm_hash::Main(argc, argv, FuseMaxThreads(),
+                                           EnforcePermissions());
+  }
+#endif
+#if defined(CLIO_CTE_FUSE_HASH)
+  // hash_fs runs its own low-level session too.
+  if (clio::cte::fuse::hash::Requested()) {
+    return clio::cte::fuse::hash::Main(argc, argv, FuseMaxThreads(),
+                                       EnforcePermissions());
+  }
+#endif
+  const struct fuse_operations *ops = nullptr;
+  if (!SelectFuseOps(&ops)) return 1;
 #if defined(_WIN32) || defined(__APPLE__)
   // Native Windows (WinFsp) and macOS (macFUSE): no Apptainer-style
   // /dev/fuse fd injection. fuse_main() parses argv (on Windows the
@@ -242,8 +313,8 @@ int main(int argc, char *argv[]) {
   // the FUSE protocol. The callbacks and the entire CTE data path below them
   // are identical to the Linux build.
   cte_fuse_mark_session_live();
-  const int rc = fuse_main(argc, argv, &cte_fuse_ops, nullptr);
-  return cte_fuse_init_failed() ? 1 : rc;
+  const int rc = fuse_main(argc, argv, ops, nullptr);
+  return MountInitFailed() ? 1 : rc;
 #else
   // Apptainer's --fusemount opens /dev/fuse on the host, performs the
   // kernel mount, and passes the fd to the FUSE binary as the last
@@ -272,8 +343,8 @@ int main(int argc, char *argv[]) {
     cte_fuse_mark_session_live();
     std::vector<char *> mount_argv = MountArgv(argc, argv);
     const int rc = fuse_main(static_cast<int>(mount_argv.size()) - 1,
-                             mount_argv.data(), &cte_fuse_ops, nullptr);
-    return cte_fuse_init_failed() ? 1 : rc;
+                             mount_argv.data(), ops, nullptr);
+    return MountInitFailed() ? 1 : rc;
   }
 
 #if FUSE_VERSION < FUSE_MAKE_VERSION(3, 14)
@@ -330,7 +401,7 @@ int main(int argc, char *argv[]) {
   if (EnforcePermissions()) fuse_opt_add_arg(&args, "-odefault_permissions");
   struct fuse *fuse =
       (cte_fuse_mark_session_live(),
-       fuse_new(&args, &cte_fuse_ops, sizeof(cte_fuse_ops), nullptr));
+       fuse_new(&args, ops, sizeof(*ops), nullptr));
   if (!fuse) {
     fuse_opt_free_args(&args);
     return 1;

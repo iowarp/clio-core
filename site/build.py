@@ -138,12 +138,14 @@ NAV = {
     "tutorials": [
         ("Overview", [
             ("tutorials/index.html", "All tutorials"),
+            ("tutorials/quickstart.html", "Quickstart"),
         ]),
         ("Compose", [
             ("tutorials/compose.html", "Compose local tiers"),
             ("tutorials/operators.html", "Compose data operators"),
             ("tutorials/cloud-storage.html", "Amazon S3 and Google Cloud"),
             ("tutorials/agent-compose.html", "Compose using an agent"),
+            ("tutorials/persistent-fs.html", "Persistent local filesystem"),
         ]),
         ("Mount", [
             ("tutorials/fuse-linux.html", "FUSE on Linux"),
@@ -169,15 +171,28 @@ NAV = {
         ("Modules", [
             ("modules/index.html", "Module reference"),
         ]),
+        ("Runtime", [
+            ("modules/admin.html", "Admin"),
+            ("modules/module-template.html", "Module template (MOD_NAME)"),
+        ]),
         ("Storage", [
             ("modules/bdev.html", "Block devices (bdev)"),
             ("modules/safe-bdev.html", "Erasure-coded arrays (safe_bdev)"),
             ("modules/cte-core.html", "CTE core"),
         ]),
         ("Data path", [
+            ("modules/shm-cache.html", "Shared-memory cache"),
+            ("modules/write-back.html", "Write-back cache"),
+            ("modules/write-through.html", "Write-through cache"),
             ("modules/cache.html", "Cache"),
             ("modules/replication.html", "Replication"),
             ("modules/compressor.html", "Compressor"),
+            ("modules/checkpoint.html", "Checkpoint"),
+        ]),
+        ("Files and streams", [
+            ("modules/filesystem.html", "Filesystem"),
+            ("modules/single-fs.html", "single_fs"),
+            ("modules/stream.html", "Stream"),
         ]),
         ("Context", [
             ("modules/indexer.html", "Indexer"),

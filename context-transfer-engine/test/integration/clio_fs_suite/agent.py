@@ -327,11 +327,13 @@ class Agent:
     acked, fails, t0 = [], [], time.time()
     synced = []  # [last seq covered, wall time] per successful fsync
     fsync_fails = []  # [last seq covered, error] per failed fsync
+    max_write_s = [-1, 0.0, 0.0]  # slowest write: [seq, seconds, start time]
     try:
       for k in range(start, start + count):
         if max_secs and time.time() - t0 > max_secs:
           break
         rec = f'W{writer:03d}R{k:07d}'.ljust(reclen - 1, '.') + '\n'
+        tw = time.time()
         try:
           if os.write(fd, rec.encode()) == reclen:
             if acked and acked[-1][1] == k - 1:
@@ -341,9 +343,13 @@ class Agent:
           else:
             fails.append([k, 'short'])
         except OSError as e:
-          fails.append([k, _err(e)['err']])
+          # [seq, error, wall time the write started, seconds it took]
+          fails.append([k, _err(e)['err'], tw, round(time.time() - tw, 3)])
           if len(fails) > 200:
             break
+        slow = time.time() - tw
+        if slow > max_write_s[1]:
+          max_write_s[:] = [k, slow, tw]
         if fsync_every and (k + 1) % fsync_every == 0:
           try:
             os.fsync(fd)
@@ -359,7 +365,8 @@ class Agent:
           close_err = _err(e)['err']
     return {'acked': acked, 'fails': fails[:20], 'nfail': len(fails),
             'close_err': close_err, 'synced': synced,
-            'fsync_fails': fsync_fails[:50]}
+            'fsync_fails': fsync_fails[:50], 'max_write_s': max_write_s,
+            't0': t0, 't_end': time.time()}
 
   def op_scan_records(self, path, reclen=64):
     """Parse a file of append_records records. Returns the byte size, each
@@ -398,6 +405,77 @@ class Agent:
     return {'size': len(data), 'by_writer': by_writer, 'bad': bad,
             'tail': len(data) % reclen, 'bad_sample': bad_sample,
             'zero_runs': zero_runs[:10], 'nonzero_bad': nonzero_bad}
+
+  def op_write_open_files(self, paths, size, seed, chunk=1 << 20):
+    """Write `size` bytes to each path WITHOUT fsync and keep every fd open
+    (for op_finish_open_files). A write that fails stops that file; its
+    acknowledged bytes are recorded."""
+    files = []
+    for k, p in enumerate(paths):
+      fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      acked, werr = 0, None
+      while acked < size:
+        n = min(chunk, size - acked)
+        try:
+          w = os.write(fd, pattern(seed + k, acked, n))
+        except OSError as e:
+          werr = _err(e)['err']
+          break
+        if w <= 0:
+          werr = 'no progress'
+          break
+        acked += w
+      self.held_fds = getattr(self, 'held_fds', {})
+      self.held_fds[p] = (fd, seed + k, acked)
+      files.append({'path': p, 'acked': acked, 'write_err': werr})
+    return {'files': files}
+
+  def op_finish_open_files(self, fsync_every=2, chunk=1 << 20):
+    """Close the fds op_write_open_files kept (every `fsync_every`-th one is
+    fsync'd first), then read each file's acknowledged bytes back. Returns
+    per file: fsync and close errors, and whether the acknowledged bytes
+    are all there."""
+    out = []
+    held = getattr(self, 'held_fds', {})
+    for i, (p, (fd, seed, acked)) in enumerate(sorted(held.items())):
+      r = {'path': p, 'acked': acked, 'fsync_err': None, 'close_err': None}
+      if fsync_every and i % fsync_every == 0:
+        r['fsynced'] = True
+        try:
+          os.fsync(fd)
+        except OSError as e:
+          r['fsync_err'] = _err(e)['err']
+      try:
+        os.close(fd)
+      except OSError as e:
+        r['close_err'] = _err(e)['err']
+      r['intact'] = self._prefix_intact(p, acked, seed, chunk)
+      out.append(r)
+    self.held_fds = {}
+    return {'files': out}
+
+  def _prefix_intact(self, path, size, seed, chunk):
+    """True when path's first `size` bytes equal pattern(seed)."""
+    try:
+      fd = os.open(path, os.O_RDONLY)
+    except OSError:
+      return False
+    try:
+      # Read the store, not this node's page cache: the pages of a write
+      # the store refused may still sit there, clean, after close.
+      os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+      off = 0
+      while off < size:
+        n = min(chunk, size - off)
+        if _compare(sr._pread_full(fd, n, off), pattern(seed, off, n),
+                    off) is not None:
+          return False
+        off += n
+      return True
+    except OSError:
+      return False
+    finally:
+      os.close(fd)
 
   def op_verify_file(self, path, size, seed, chunk=1 << 20):
     """Read path; check size and content against pattern(seed)."""
@@ -661,6 +739,29 @@ class Agent:
     shutil.rmtree(path)
     return True
 
+  def op_dir_churn(self, dirpath, ndirs, nfiles):
+    """Create ndirs directories of nfiles small files each, removing each one
+    right after filling it, and note each one's inode number: every
+    directory is deleted while its block's image is likely still due.
+
+    @param dirpath the tree's root (created, then removed)
+    @param ndirs directories to create under it
+    @param nfiles files per directory
+    @return {'inos': [st_ino of every removed directory]}
+    """
+    inos = []
+    os.makedirs(dirpath, exist_ok=True)
+    for d in range(ndirs):
+      p = os.path.join(dirpath, f'd{d}')
+      os.mkdir(p)
+      for f in range(nfiles):
+        with open(os.path.join(p, f'f{f}'), 'wb') as fh:
+          fh.write(b'x' * (16 + f))
+      inos.append(os.stat(p).st_ino)
+      shutil.rmtree(p)
+    os.rmdir(dirpath)
+    return {'inos': inos}
+
   def op_rename(self, src, dst, flags=0):
     if flags == 0:
       os.rename(src, dst)
@@ -818,6 +919,198 @@ print(json.dumps({'fails': fails, 'secs': time.time() - t0}))
     return {'ops': procs * count, 'secs': time.time() - t0,
             'fails': fails[:20], 'nfails': len(fails)}
 
+  def op_shared_ocreat(self, dirpath, rounds, procs, start_at, gap_s=0.4):
+    """IO500 ior-hard's open pattern (#1461): `procs` processes on this node
+    open(O_RDWR|O_CREAT) the same new name r{r} at the same instant, round
+    after round. Round r starts at wall time start_at + r * gap_s on every
+    node, so all nodes race on one name. Returns, per round, the inode each
+    process got, and every failure (O_CREAT on an existing parent must never
+    fail)."""
+    script = r'''
+import os, sys, json, time
+d, rounds, start, gap = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+inos, fails = {}, []
+for r in range(rounds):
+  t = start + r * gap
+  while True:
+    left = t - time.time()
+    if left <= 0: break
+    time.sleep(min(left, 0.01))
+  path = os.path.join(d, f'r{r}')
+  try:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+    inos[r] = os.fstat(fd).st_ino
+    os.close(fd)
+  except OSError as e:
+    fails.append([r, os.strerror(e.errno)])
+print(json.dumps({'inos': inos, 'fails': fails}))
+'''
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath,
+                            str(rounds), str(start_at), str(gap_s)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for _ in range(procs)]
+    inos, fails = [], []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        j = json.loads(out.decode())
+        inos.append(j['inos'])
+        fails += j['fails']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        fails.append([-1, (err or out).decode()[-300:]])
+    return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
+
+  def op_shared_fsync(self, path, node, nodes, procs, segs, rec=47008,
+                      mode='write', job_env=False):
+    """IO500 ior-hard on one shared file: rank k = node * procs + p (of
+    nodes * procs) writes record (s * ranks + k) for s < segs, each word
+    (k << 40) | s, then fsyncs; every fsync of every process must succeed
+    (shared-file writers fsync at once). mode='verify' reads this node's
+    procs' share back instead (rank k reads record (s * ranks + k + procs)
+    % ranks, another node's) and reports wrong records. job_env: the
+    processes carry Open MPI's world / local sizes, as the ranks of a job
+    spanning `nodes` nodes would."""
+    script = r'''
+import os, sys, json, struct
+path, k, ranks, segs, rec, mode = (sys.argv[1], int(sys.argv[2]),
+    int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6])
+def rec_bytes(r, s):
+  w = struct.pack('<Q', (r << 40) | s)
+  return (w * (rec // 8 + 1))[:rec]
+bad, err = [], None
+if mode == 'write':
+  fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+  for s in range(segs):
+    os.pwrite(fd, rec_bytes(k, s), (s * ranks + k) * rec)
+  try:
+    os.fsync(fd)
+  except OSError as e:
+    err = os.strerror(e.errno)
+  os.close(fd)
+else:
+  r = (k + ranks // 2) % ranks
+  fd = os.open(path, os.O_RDONLY)
+  for s in range(segs):
+    got = os.pread(fd, rec, (s * ranks + r) * rec)
+    if got != rec_bytes(r, s):
+      bad.append([r, s, len(got)])
+  os.close(fd)
+print(json.dumps({'fsync_err': err, 'bad': bad[:5], 'nbad': len(bad)}))
+'''
+    ranks = nodes * procs
+    env = dict(os.environ)
+    if job_env:
+      env['OMPI_COMM_WORLD_SIZE'] = str(ranks)
+      env['OMPI_COMM_WORLD_LOCAL_SIZE'] = str(procs)
+    ps = [subprocess.Popen([sys.executable, '-c', script, path,
+                            str(node * procs + q), str(ranks), str(segs),
+                            str(rec), mode],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=env)
+          for q in range(procs)]
+    errs, bad, nbad = [], [], 0
+    for pr in ps:
+      out, perr = pr.communicate()
+      try:
+        j = json.loads(out.decode())
+        if j['fsync_err']:
+          errs.append(j['fsync_err'])
+        bad += j['bad']
+        nbad += j['nbad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        errs.append((perr or out).decode()[-300:])
+    return {'fsync_errs': errs[:8], 'nerr': len(errs), 'bad': bad[:8],
+            'nbad': nbad}
+
+  def op_fstat_after_write(self, dirpath, procs=8, count=400, seed=0):
+    """git checkout's pattern from `procs` processes at once: write a file
+    of 16-64 KiB in 16 KiB chunks, fstat the descriptor before close, stat
+    after. Every size seen must be the bytes written (a stale size there is
+    what git records in its index, #1452). Returns the mismatches."""
+    script = r'''
+import os, sys, json, random
+d, p, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+rnd = random.Random(seed * 1000 + p)
+bad = []
+os.makedirs(os.path.join(d, f'p{p}'), exist_ok=True)
+for i in range(count):
+  path = os.path.join(d, f'p{p}', f'f{i}.c')
+  size = rnd.randint(16385, 65536)
+  buf = os.urandom(size)
+  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+  off = 0
+  while off < size:
+    off += os.write(fd, buf[off:off + 16384])
+  fs = os.fstat(fd).st_size
+  os.close(fd)
+  st = os.stat(path).st_size
+  if fs != size or st != size:
+    bad.append([path, size, fs, st])
+print(json.dumps({'bad': bad}))
+'''
+    os.makedirs(dirpath, exist_ok=True)
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath, str(p),
+                            str(count), str(seed)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for p in range(procs)]
+    bad = []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        bad += json.loads(out.decode())['bad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        bad.append(['<proc>', (err or out).decode()[-300:]])
+    return {'files': procs * count, 'nbad': len(bad), 'bad': bad[:10]}
+
+  def op_tagged_files(self, dirpath, node, procs, mib, mode='write'):
+    """Write (mode='write') or verify (mode='verify') `procs` files of `mib`
+    MiB each, one process per file, in 2 MiB transfers. Every 8-byte word is
+    (fid << 40) | (offset / 8) with fid = node * 1000 + p, so a wrong word
+    names exactly whose bytes came back (#1462). Writes fsync. Returns the
+    first bad ranges (file, offset, the fid/offset found there)."""
+    script = r"""
+import os, sys, json, array
+d, node, p, mib, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+fid = node * 1000 + p
+path = os.path.join(d, f'f_{node}_{p}')
+X = 2 << 20
+def block(off):
+  return array.array('Q', ((fid << 40) | ((off >> 3) + k) for k in range(X >> 3)))
+bad = []
+if mode == 'write':
+  fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+  for off in range(0, mib << 20, X):
+    os.pwrite(fd, block(off).tobytes(), off)
+  os.fsync(fd); os.close(fd)
+else:
+  fd = os.open(path, os.O_RDONLY)
+  for off in range(0, mib << 20, X):
+    got = os.pread(fd, X, off)
+    want = block(off).tobytes()
+    if got != want:
+      w = array.array('Q'); w.frombytes(got[:len(got) & ~7])
+      e = array.array('Q'); e.frombytes(want)
+      i = next((k for k in range(min(len(w), len(e))) if w[k] != e[k]), len(w))
+      v = w[i] if i < len(w) else 0
+      bad.append([path, off + 8 * i, len(got), v >> 40, (v & ((1 << 40) - 1)) * 8])
+      if len(bad) > 4: break
+  os.close(fd)
+print(json.dumps({'bad': bad}))
+"""
+    os.makedirs(dirpath, exist_ok=True)
+    ps = [subprocess.Popen([sys.executable, '-c', script, dirpath, str(node),
+                            str(p), str(mib), mode],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for p in range(procs)]
+    bad = []
+    for pr in ps:
+      out, err = pr.communicate()
+      try:
+        bad += json.loads(out.decode())['bad']
+      except Exception:  # noqa: BLE001 -- report the child's crash
+        bad.append(['<proc>', (err or out).decode()[-300:]])
+    return {'nbad': len(bad), 'bad': bad[:10]}
+
   def op_rename_storm(self, root, dirs, iters, seed):
     """Rename random directories of `dirs` (paths relative to root) into one
     another for `iters` rounds; the set of names each directory has is
@@ -846,6 +1139,61 @@ print(json.dumps({'fails': fails, 'secs': time.time() - t0}))
           names = [os.path.relpath(os.path.join(dp, d), root)
                    for dp, dns, _ in os.walk(root) for d in dns] or names
     return counts
+
+  def _own_rename_once(self, src, dst, payload):
+    """Rename this node's directory src -> dst, then at once look the new
+    name up, open the file in it and list it, and check the old name is
+    gone. Returns None, or what went wrong."""
+    try:
+      os.rename(src, dst)
+    except OSError as e:
+      return f'rename {src} -> {dst}: {os.strerror(e.errno)}'
+    try:
+      if not stat_mod.S_ISDIR(os.stat(dst).st_mode):
+        return f'stat {dst}: not a directory'
+      with open(os.path.join(dst, 'f'), 'rb') as f:
+        if f.read() != payload:
+          return f'{dst}/f: wrong contents'
+      if sorted(os.listdir(dst)) != ['e', 'f']:
+        return f'listdir {dst}: {sorted(os.listdir(dst))}'
+      os.stat(os.path.join(dst, 'e'))
+    except OSError as e:
+      return f'after rename to {dst}: {e.strerror} on {e.filename}'
+    if os.path.lexists(src):
+      return f'{src} still exists after it was renamed'
+    return None
+
+  def op_own_rename_visible(self, root, storm_dirs, own, iters, seed):
+    """A process sees its own completed rename (#1471): this node renames its
+    private directory `own`/a/d <-> `own`/b/d over and over, and right after
+    each rename stats the new name, reads the file in it and lists it, while
+    a thread on this node (and every other node) renames the sibling
+    directories `storm_dirs` (relative to root) into one another. Returns
+    the storm's errno counts, the number of own renames and every failure
+    seen after one (none is allowed)."""
+    out = {}
+
+    def storm():
+      out['storm'] = self.op_rename_storm(root, storm_dirs, iters, seed)
+
+    t = threading.Thread(target=storm)
+    t.start()
+    payload = f'own {own}'.encode() * 64
+    a, b = os.path.join(own, 'a', 'd'), os.path.join(own, 'b', 'd')
+    n, bad = 0, []
+    while t.is_alive() or n < 200:
+      src, dst = (a, b) if n % 2 == 0 else (b, a)
+      err = self._own_rename_once(src, dst, payload)
+      n += 1
+      if err is not None:
+        bad.append(err)
+        if len(bad) >= 20 or not os.path.isdir(src) and \
+            not os.path.isdir(dst):
+          break
+        if os.path.isdir(src) and not os.path.isdir(dst):
+          n -= 1  # the rename failed: try the same direction again
+    t.join()
+    return {'storm': out.get('storm', {}), 'own_renames': n, 'bad': bad}
 
   def op_race_dirs(self, paths, mode, seed):
     """One side of an rmdir-vs-create race: visit `paths` in a seeded random
@@ -986,7 +1334,13 @@ def main():
       break
     box = {}
 
-    def run(fn=fn, args=req.get('args', {}), box=box):
+    args_ = req.get('args', {})
+    if req['op'] == 'sh' and 'timeout' not in args_:
+      # The caller's deadline is the request's `timeout`; without this the
+      # shell ran under op_sh's own 600 s default whatever the test asked.
+      args_['timeout'] = req.get('timeout', 600)
+
+    def run(fn=fn, args=args_, box=box):
       t0 = time.monotonic()
       try:
         box['r'] = {'ok': True, 'ret': fn(**args)}

@@ -1,0 +1,391 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * @file fs.h
+ * single_fs: the namespace the FUSE daemon runs in-process. Operations
+ * take inode numbers (FUSE's low-level API): the kernel walks paths and
+ * caches dentries, attributes and pages. This class holds a memory-bounded
+ * cache of the filesystem's items, applies every change as a redo record
+ * (logged before it takes effect), and keeps the CTE current:
+ *   - journal flush: buffered records -> a journal chunk, synced;
+ *   - write-back: changed items -> their blobs, then the superblock's
+ *     write-back mark W advances and covered chunks are deleted;
+ *   - eviction: over the budget, items with no record past W, no kernel
+ *     reference and no open handle leave memory (rule E, single.md 9.4);
+ *   - recovery at Mount: superblock, then replay of the journal after W.
+ * See filesystem/single.md section 9 for the protocol and its invariants.
+ */
+
+#ifndef CLIO_CTE_SINGLE_FS_FS_H_
+#define CLIO_CTE_SINGLE_FS_FS_H_
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <list>
+#include <memory>
+#include <set>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <clio_cte/single_fs/store.h>
+#include <clio_cte/single_fs/types.h>
+
+namespace clio::cte::single_fs {
+
+/** Mount options. */
+struct Options {
+  clio::run::PoolId core;            ///< the CTE core pool
+  std::string name = "single_fs";          ///< the filesystem's tag prefix
+  size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
+  u32 flush_ms = 100;                ///< journal flush and sync period
+  u32 writeback_ms = 1000;           ///< item write-back period
+  u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+};
+
+/** One readdir result. */
+struct DirItem {
+  std::string name;
+  u64 ino = 0;
+  u32 type = 0;
+  u64 cookie = 0;  ///< resume after this entry with this cookie
+};
+
+/** setattr mask bits. */
+inline constexpr u32 kSetMode = 1;
+inline constexpr u32 kSetUid = 2;
+inline constexpr u32 kSetGid = 4;
+inline constexpr u32 kSetSize = 8;
+inline constexpr u32 kSetAtime = 16;
+inline constexpr u32 kSetMtime = 32;
+
+class Fs {
+ public:
+  explicit Fs(Options opt);
+  ~Fs();
+  Fs(const Fs &) = delete;
+  Fs &operator=(const Fs &) = delete;
+
+  /**
+   * Recover the filesystem from the CTE (formatting it when empty) and
+   * start the background flush/write-back thread.
+   * @return 0 or an errno
+   */
+  int Mount();
+
+  /** Flush, write everything back, stop the thread. Idempotent. */
+  void Unmount();
+
+  /**
+   * The store under this namespace, for a layer that adjusts how it reaches
+   * the CTE before Mount (see Store::Core).
+   * @return the store (owned by this Fs)
+   */
+  Store *GetStore() { return &store_; }
+
+  // ---- namespace (all return 0 or an errno) ----
+
+  /** lookup: the child's attributes; counts a kernel reference. */
+  int Lookup(u64 parent, const std::string &name, Attr *out);
+  /** forget: drop `n` kernel references. */
+  void Forget(u64 ino, u64 n);
+  /** getattr. */
+  int GetAttr(u64 ino, Attr *out);
+  /**
+   * Create a file, directory or symlink and its entry; counts a kernel
+   * reference. @param created set when made (vs found, without excl)
+   */
+  int Create(u64 parent, const std::string &name, u32 type, u32 mode, u32 uid,
+             u32 gid, const std::string &target, bool excl, Attr *out,
+             bool *created);
+  /** link: a new name for `ino`; counts a kernel reference. */
+  int Link(u64 ino, u64 parent, const std::string &name, Attr *out);
+  /** unlink a non-directory. */
+  int Unlink(u64 parent, const std::string &name);
+  /** rmdir an empty directory. */
+  int Rmdir(u64 parent, const std::string &name);
+  /** rename (flags: RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2). */
+  int Rename(u64 parent, const std::string &name, u64 parent2,
+             const std::string &name2, u32 flags);
+  /** setattr of the fields in `mask` (kSet*); returns the new attributes. */
+  int SetAttr(u64 ino, u32 mask, const Attr &in, Attr *out);
+  /** readlink. */
+  int Readlink(u64 ino, std::string *target);
+  /**
+   * readdir: entries with cookie > `after`, in cookie order, at most `max`.
+   */
+  int Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out);
+  /** Extended attributes. */
+  int SetXattr(u64 ino, const std::string &name, const std::string &value,
+               int flags);
+  int GetXattr(u64 ino, const std::string &name, std::string *value);
+  int ListXattr(u64 ino, std::string *names);
+  int RemoveXattr(u64 ino, const std::string &name);
+
+  // ---- files ----
+
+  /** open: counts a handle; O_TRUNC truncates. */
+  int Open(u64 ino, int flags);
+  /** release: drops a handle (frees an unlinked, unreferenced file). */
+  void Release(u64 ino);
+  /** read: bytes read (short at EOF), or -errno. */
+  std::int64_t Read(u64 ino, u64 off, size_t n, char *buf);
+  /** write at an offset: bytes written, or -errno. */
+  std::int64_t Write(u64 ino, u64 off, const char *buf, size_t n);
+  /** write at the end (O_APPEND): bytes written, or -errno. */
+  std::int64_t Append(u64 ino, const char *buf, size_t n);
+  /** fallocate without KEEP_SIZE: raise the size to `end`. */
+  int Allocate(u64 ino, u64 end);
+  /** fsync / fsyncdir: the inode's data and every record changing it. */
+  int Fsync(u64 ino);
+  /**
+   * close of a handle that may have written: wait until the pages written
+   * since the last close landed below the shm cache, and report any write
+   * that could not be stored. Not a durable sync (fsync is).
+   * @param ino the inode
+   * @return 0, or the errno of a failed flush (ENOSPC for a full store)
+   */
+  int Flush(u64 ino);
+
+  /** Approximate bytes the cache holds (tests, statistics). */
+  size_t CachedBytes() const { return cached_bytes_.load(); }
+  /** Items in memory (tests). */
+  size_t CachedItems();
+  /** Write back everything now and evict down to the budget (tests). */
+  int Checkpoint();
+
+ private:
+  struct PendingFree;
+  struct InodeEnt;
+  struct BlockEnt;
+  /** (dir ino, block number) */
+  struct BlockKey {
+    u64 dir;
+    u64 block;
+    bool operator==(const BlockKey &o) const {
+      return dir == o.dir && block == o.block;
+    }
+  };
+  struct BlockKeyHash {
+    size_t operator()(const BlockKey &k) const {
+      return std::hash<u64>()(k.dir * 0x9E3779B97F4A7C15ull ^ k.block);
+    }
+  };
+  /** An LRU list position: an inode or a block. */
+  struct LruKey {
+    bool is_block;
+    BlockKey key;  ///< inode: {ino, 0}
+  };
+
+  /**
+   * Sync a file's data and keep a failure: the store reports a failed
+   * flush once, the file reports it to every fsync and close after.
+   * @param ino the file
+   * @return 0 or the file's data errno
+   */
+  int SyncDataSticky(u64 ino);
+
+  // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
+  InodeEnt *InodeLocked(u64 ino, int *rc);
+  BlockEnt *BlockLocked(u64 dir, u64 block, int *rc);
+  BlockEnt *BlockForLocked(u64 dir, const std::string &name, int *rc);
+  void TouchLocked(InodeEnt *e);
+  void TouchLocked(BlockEnt *b, const BlockKey &k);
+  /** Set or erase one entry of a block, keeping its charge current. */
+  void SetEntryLocked(BlockEnt *b, const std::string &name, const Dirent &e);
+  void EraseEntryLocked(BlockEnt *b, const std::string &name);
+  void EvictLocked();
+  void MarkDirtyLocked(InodeEnt *e);
+  void MarkDirtyLocked(BlockEnt *b);
+  /** Insert a new inode entry (created, or loaded). */
+  InodeEnt *AddInodeLocked(InodeRec rec, u64 stored_seq, u32 slot);
+  /** Insert a new block entry. */
+  BlockEnt *AddBlockLocked(const BlockKey &k, DirBlockRec rec, u64 stored_seq,
+                           u32 slot);
+  /** Remove an inode (and, for a directory, its cached blocks) from memory
+   *  after a record freed it; queue its data and blobs for deletion. */
+  void DropFreedLocked(u64 ino, u64 seq);
+  /** Mint a new inode id (raising the durable reservation when needed). */
+  int MintInoLocked(u64 *ino);
+  bool EvictableLocked(const InodeEnt &e) const;
+
+  // ---- records (fs_apply.cc) ----
+  /** Assign a seq, apply, buffer for the journal. @return the seq */
+  int LogApplyLocked(Rec *r);
+  /** Apply a record to the cached items (live ops and replay alike). */
+  int ApplyLocked(const Rec &r);
+  /** In replay, ENOENT means "freed later in the log": skip that part. */
+  bool GoneLocked(int rc) const;
+  /** A directory's entries changed: stamp it and move its entry count. */
+  void DirChangedLocked(u64 dir, const Rec &r, int delta);
+  int ApplyCreate(const Rec &r);
+  int ApplyEntryChange(const Rec &r);
+  int ApplyRename(const Rec &r);
+  int ApplyInodeOnly(const Rec &r);
+  int ApplySplit(const Rec &r);
+  /** Split the block holding `name` when it is too full (logs kRecSplit). */
+  int MaybeSplitLocked(u64 dir, const std::string &name);
+
+  // ---- data (fs_data.cc) ----
+  /**
+   * Write at an offset; the caller may already hold the file's size lock.
+   * @return bytes written, or -errno
+   */
+  std::int64_t WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
+                         bool have_lock);
+  /**
+   * Under the file's size lock: clean the stale extent past the size if
+   * any (durably, then logged), then log the size raised to `end`.
+   * @param ino the file
+   * @param end the new size (no-op when not past the size)
+   * @param old_size receives the size before
+   * @param reserved set when the size was raised
+   * @return 0 or an errno
+   */
+  int ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved);
+  /**
+   * Under the size lock: give back a reservation whose bytes were not all
+   * stored (only if no one changed the size since).
+   */
+  void LowerHeld(u64 ino, u64 expect, u64 to);
+  /** Delete/zero stored bytes in [from, hw) (hw may be kHwUnknown). */
+  int CleanStale(u64 ino, u64 from, u64 hw);
+  /** Truncate to `size` (grow or shrink), under the size lock. */
+  int TruncateFile(u64 ino, u64 size);
+  /** Log that no stored byte lies at or past `size` (kRecTrim). */
+  int MarkTrimmed(u64 ino, u64 size);
+  /** The size lock of an open (so pinned) file. */
+  std::mutex *SizeMutex(u64 ino, int *rc);
+
+  // ---- durability (fs_durable.cc) ----
+  void Loop();
+  int FlushJournal();
+  int WriteBack();
+  /**
+   * Make a superblock durable: committed_ with `change` applied, the next
+   * generation, in the other slot. Takes smu_.
+   */
+  template <typename F>
+  int CommitSuper(F change);
+  /** Format an empty filesystem: the root directory and a superblock. */
+  int Format();
+  /** Log the cache and free-pipeline counters (Options::stats_s). */
+  void LogStats();
+  std::atomic<u64> reaped_{0};       ///< inodes the reaper deleted
+  std::atomic<u64> reap_errors_{0};  ///< data deletions the core refused
+  /** The reaper thread: deletes queued frees, outside every lock. */
+  void ReapLoop();
+  /** Delete one freed inode's data and blobs, then forget it. */
+  void ReapOne(const PendingFree &pf);
+  /** Free every orphan (recovery and unmount: no kernel reference left). */
+  void FreeOrphans();
+  int WaitDurable(u64 seq);
+  int Recover();
+  int ReplayJournal(u64 from_chunk, u64 after_seq);
+
+  Options opt_;
+  Store store_;
+  std::mutex mu_;  ///< the namespace: maps, records, LRU
+  std::unordered_map<u64, std::unique_ptr<InodeEnt>> inodes_;
+  std::unordered_map<BlockKey, std::unique_ptr<BlockEnt>, BlockKeyHash> blocks_;
+  std::list<LruKey> lru_;  ///< front = most recently used
+  std::atomic<size_t> cached_bytes_{0};
+
+  // records
+  u64 next_seq_ = 1;
+  u64 next_ino_ = 2;
+  std::string jbuf_;          ///< records not yet in a chunk
+  u64 jbuf_first_ = 0;        ///< seq of jbuf_'s first record (0: empty)
+  u64 jbuf_last_ = 0;
+  u64 next_chunk_ = 0;
+  std::vector<std::pair<u64, u64>> chunks_;  ///< (chunk no, last seq) on core
+  u64 written_back_ = 0;      ///< W
+  u64 crash_gen_ = 0;         ///< this mount's crash count (InodeRec)
+  /** An inode freed by a record: its data and blobs go once that record
+   *  is durable (single.md I5). */
+  struct PendingFree {
+    u64 seq;
+    u64 ino;
+    std::vector<u64> blocks;  ///< a directory's block numbers
+    bool walk = false;  ///< recovered: find the blocks from the store
+    /** Its data deletion is queued (it needs only the free record to be
+     *  durable: no write-back ever puts a freed file's pages). */
+    bool data_queued = false;
+    bool data_only = false;  ///< a reaper job for the data alone
+  };
+  /** Frees whose record write-back has passed (seq <= W): no write-back in
+   *  flight can still hold their items, so the reaper deletes them. */
+  std::deque<PendingFree> reap_queue_;
+  std::condition_variable rcv_;  ///< with mu_: the reaper's wakeup
+  std::thread reaper_;
+  bool reaper_stop_ = false;
+  std::vector<PendingFree> pending_frees_;
+  /** Unlinked inodes still referenced (kernel or handle): freed when the
+   *  last reference goes, or at the next mount. Written back as a blob. */
+  std::set<u64> orphans_;
+  /** Inode ids below this are reserved durably (in the superblock); minting
+   *  past it first raises it by kIdBlock (single.md I6). */
+  u64 ino_ceiling_ = 2;
+  static constexpr u64 kIdBlock = 4096;
+
+  // durability thread
+  std::mutex dmu_;  ///< serializes flush/write-back
+  std::condition_variable dcv_;
+  std::atomic<u64> durable_seq_{0};
+  std::atomic<bool> sync_asked_{false};
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+  bool mounted_ = false;
+  /** Items whose memory version is newer than their blob. */
+  std::unordered_set<u64> dirty_inodes_;
+  std::unordered_set<BlockKey, BlockKeyHash> dirty_blocks_;
+  /** Freed inodes whose blobs are not deleted yet (never reload them). */
+  std::unordered_set<u64> freeing_;
+  /** The last durable superblock (under smu_; mu_ -> smu_, dmu_ -> smu_). */
+  std::mutex smu_;
+  Super committed_;
+  /** This mount followed an unclean stop (stray puts may exist). */
+  bool unclean_ = false;
+  /** Set while Mount replays the journal: applies probe the store for
+   *  items a record creates (live creates mint fresh ids, so never do). */
+  bool replaying_ = false;
+};
+
+}  // namespace clio::cte::single_fs
+
+#endif  // CLIO_CTE_SINGLE_FS_FS_H_

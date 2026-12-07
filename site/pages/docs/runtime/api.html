@@ -72,7 +72,7 @@ clio-run compose list  [--restartable]
   <li><code>mod_name</code>: the module's <code>chimod_lib_name</code>, such as <code>clio_bdev</code> or <code>clio_cte_core</code>.</li>
   <li><code>pool_name</code>: the pool's name. For block devices it is also the device path (<code>ram::name</code> or a file path).</li>
   <li><code>pool_query</code>: routing of the create task. One of <code>local</code>, <code>broadcast</code>, <code>dynamic</code>, <code>direct_id:N</code>, <code>direct_hash:N</code>, <code>range:OFFSET:COUNT</code>, <code>physical:NODE</code>, <code>many_to_one:HASH[:KEY[:NS]]</code>.</li>
-  <li><code>pool_id</code>: <code>"major.minor"</code> as a string.</li>
+  <li><code>pool_id</code>: <code>"major.minor"</code> as a string. Each entry needs its own: a compose that reuses a <code>pool_id</code> is refused at startup.</li>
   <li><code>restart</code>: <code>true</code> records the pool for recreation on the next start.</li>
 </ul>
 <pre data-label="yaml · tiers.yaml">
@@ -181,7 +181,7 @@ add_clio_module_runtime(<same arguments>)
   <li><code>num_threads</code> (4): worker threads.</li>
   <li><code>queue_depth</code> (1024): task queue depth per worker.</li>
   <li><code>local_sched</code> (<code>"default"</code>): local scheduler.</li>
-  <li><code>first_busy_wait</code> (10000): microseconds to busy-wait before sleeping.</li>
+  <li><code>first_busy_wait</code> (50000): microseconds an idle worker polls, yielding the core, before it parks. Shorter saves idle CPU but puts a wakeup in front of each request or reply that reaches a parked worker. A worker with a task awaiting a reply does not park. Environment override: <code>CLIO_FIRST_BUSY_WAIT_US</code>.</li>
   <li><code>client_reap_grace_s</code> (30): seconds a dead, idle client's shared memory is kept before reclaim; 0 defers to the next start.</li>
   <li><code>task_progress_interval_ms</code> (5000): how long a cross-node task may sit quietly before its node is probed; 0 disables.</li>
   <li><code>learning_rate</code> (0.2): learning rate of the task cost model.</li>

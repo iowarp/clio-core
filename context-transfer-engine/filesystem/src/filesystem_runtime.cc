@@ -309,6 +309,12 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            "(files={})", capacity);
     }
   }
+  // The namespace segment: namespace and appends on one node, appends only
+  // on a multi-node volume (its namespace stays with the module).
+  FormatNsSegment(fields->new_pool_id_, shm_fs_cache_.IsEnabled());
+  FormatDirGen(fields->new_pool_id_);
+  // The clients' first block of inode ids, before any of them can create.
+  CLIO_CO_AWAIT(RefillNsIds());
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
        next_pool_id_.ToString(), NumContainers());
@@ -319,6 +325,40 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   fields->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::FormatDirGen(const clio::run::PoolId &pool) {
+  auto *ipc = CLIO_IPC;
+  auto *alloc = ipc != nullptr ? ipc->GetMetadataAllocator() : nullptr;
+  auto *dir = ipc != nullptr ? ipc->GetMetadataDirectory() : nullptr;
+  if (alloc == nullptr || dir == nullptr || dir_gen_ != nullptr) return;
+  auto fp = alloc->template Allocate<char>(sizeof(ShmDirGenRoot));
+  if (fp.IsNull()) return;  // no table: clients ask every time
+  std::memset(fp.ptr_, 0, sizeof(ShmDirGenRoot));
+  auto *root = reinterpret_cast<ShmDirGenRoot *>(fp.ptr_);
+  root->magic_ = ShmDirGenRoot::kMagic;
+  root->version_ = ShmDirGenRoot::kVersion;
+  // A table from an earlier incarnation is replaced, never reused: start
+  // above anything a client may hold (its replies carried the old values).
+  root->global_.store(clio::cte::core::GetWallTimeNs(),
+                      std::memory_order_relaxed);
+  root->ready_.store(1, std::memory_order_release);
+  dir_gen_ = root;
+  dir->RegisterRoot(DirGenKey(pool.ToU64()),
+                    static_cast<clio::run::u64>(fp.ptr_ - reinterpret_cast<char *>(alloc)));
+  const char *at = std::getenv("CLIO_FS_ATTR_TABLE");
+  attr_tab_on_ = at == nullptr || *at != '0';
+  if (!attr_tab_on_) return;
+  auto ap = alloc->template Allocate<char>(sizeof(ShmAttrTableRoot));
+  if (ap.IsNull()) return;  // no table: clients ask after every change
+  std::memset(ap.ptr_, 0, sizeof(ShmAttrTableRoot));
+  auto *tab = reinterpret_cast<ShmAttrTableRoot *>(ap.ptr_);
+  tab->magic_ = ShmAttrTableRoot::kMagic;
+  tab->version_ = ShmAttrTableRoot::kVersion;
+  tab->ready_.store(1, std::memory_order_release);
+  attr_tab_ = tab;
+  dir->RegisterRoot(AttrTableKey(pool.ToU64()),
+                    static_cast<clio::run::u64>(ap.ptr_ - reinterpret_cast<char *>(alloc)));
 }
 
 clio::run::TaskResume Runtime::ReconcileRestoredStreams() {
@@ -379,6 +419,8 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   CLIO_TASK_BODY_END
 }
 
+static bool RenewEnabled();
+
 void Runtime::EnsurePurgeDrain() {
   {
     std::lock_guard<std::mutex> g(purge_mu_);
@@ -389,6 +431,80 @@ void Runtime::EnsurePurgeDrain() {
   // path. A periodic task never completes, so the future is dropped.
   self_.AsyncShardOp(kShardPurgeDrain, std::string(),
                      clio::run::PoolQuery::Local(), 20000.0);
+  // Periodic (1 ms): CTE images of blocks committed replicated-in-RAM (see
+  // WriteCommitRecords); idle when nothing is due.
+  self_.AsyncShardOp(kTableBgImage, std::string(),
+                     clio::run::PoolQuery::Local(), 1000.0);
+  // Periodic (2 s): renew cached copies before their leases run out, so a
+  // copy that is still current keeps being served without a fetch.
+  if (NumContainers() > 1 && RenewEnabled()) {
+    self_.AsyncShardOp(kShardRenewTick, std::string(),
+                       clio::run::PoolQuery::Local(), kRenewPeriodUs);
+  }
+  // Periodic (100 us): the shared-memory namespace's log, applied promptly
+  // (see NsFastTick). The only caller of NsDrain, so one drainer pops it.
+  if (ns_view_.Ready()) {
+    self_.AsyncShardOp(kShardNsDrain, std::string(),
+                       clio::run::PoolQuery::Local(), 100.0);
+    // Periodic (1 ms): the clients' inode-id block, refilled on its own. The
+    // drain also refills, but only between log ops: one op stuck behind a
+    // slow chain call (a delete waiting on the shm cache's flush) left the
+    // clients without ids, and every create failed EIO after 10 s.
+    self_.AsyncShardOp(kShardNsIds, std::string(),
+                       clio::run::PoolQuery::Local(), 1000.0);
+  }
+}
+
+void Runtime::FormatNsSegment(const clio::run::PoolId &pool,
+                              bool namespace_on) {
+  const char *off = clio::run::env::GetCompat("CFS_SHM_NAMESPACE");
+  if (off != nullptr && *off == '0') {
+    HLOG(kInfo, "filesystem: shared-memory namespace disabled "
+         "(CLIO_CFS_SHM_NAMESPACE=0)");
+    return;
+  }
+  auto *ipc = CLIO_IPC;
+  auto *alloc = ipc != nullptr ? ipc->GetMetadataAllocator() : nullptr;
+  auto *dir = ipc != nullptr ? ipc->GetMetadataDirectory() : nullptr;
+  if (alloc == nullptr || dir == nullptr) return;  // no metadata segment
+  ns::Limits lim;
+  if (const char *e = clio::run::env::GetCompat("CFS_SHM_NS_ENTRIES")) {
+    const unsigned long long v = std::strtoull(e, nullptr, 10);
+    if (v > 0) {
+      lim.max_inodes_ = static_cast<clio::run::u32>(v);
+      lim.max_dentries_ = static_cast<clio::run::u32>(v);
+    }
+  }
+  const clio::run::u32 pid =
+      static_cast<clio::run::u32>(ctp::SystemInfo::GetPid());
+  const std::string name = ns::SegmentName(pid, pool.ToU64());
+  // A fresh volume has nothing the table lacks: its root starts complete.
+  // After a restart the volume's names are filled in on first touch.
+  if (!ns_view_.Format(name, lim, case_insensitive_, FsPack(FsRootId()),
+                       /*root_complete=*/!is_restart_,
+                       static_cast<clio::run::u32>(container_id_),
+                       namespace_on)) {
+    HLOG(kWarning, "filesystem: could not create the shared-memory "
+         "namespace segment {}; clients use namespace tasks", name);
+    return;
+  }
+  auto loc = alloc->template Allocate<ns::Locator>(sizeof(ns::Locator));
+  if (loc.IsNull()) {
+    HLOG(kWarning, "filesystem: no room for the namespace locator; clients "
+         "use namespace tasks");
+    return;
+  }
+  ns::Locator *l = loc.ptr_;
+  l->magic_ = ns::Locator::kMagic;
+  l->pid_ = pid;
+  l->ready_.store(1, std::memory_order_release);
+  dir->RegisterRoot(ns::LocatorKey(pool.ToU64()),
+                    static_cast<clio::run::u64>(
+                        reinterpret_cast<char *>(l) -
+                        reinterpret_cast<char *>(alloc)));
+  HLOG(kInfo, "filesystem: shared-memory {} {} (inodes={}, entries={}, "
+       "log={} B)", namespace_on ? "namespace" : "append segment", name,
+       lim.max_inodes_, lim.max_dentries_, lim.log_bytes_);
 }
 
 // ===========================================================================
@@ -588,6 +704,47 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Whether creates use the one-round-trip create-open-insert (kInsCreateOpen):
+ * CLIO_FS_COMBINED_CREATE, default on; 0 restores the two-step create.
+ * @return true when enabled
+ */
+static bool CombinedInsertEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_FS_COMBINED_CREATE");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
+/**
+ * Whether a combined create caches the new inode on the creating node from
+ * the home's reply (RegisterCreatorCopy): CLIO_FS_CREATOR_COPY, default on;
+ * 0 makes the first stat after a create fetch it from the home.
+ * @return true when enabled
+ */
+/**
+ * Whether cached copies' leases are renewed in the background
+ * (kShardRenewTick): CLIO_FS_LEASE_RENEW, default on; 0 lets every copy
+ * expire kCacheLeaseMs after its fetch.
+ * @return true when enabled
+ */
+static bool RenewEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_FS_LEASE_RENEW");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
+static bool CreatorCopyEnabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_FS_CREATOR_COPY");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
 clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
                                            clio::run::u32 mode,
                                            const std::string &symlink,
@@ -609,9 +766,27 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     }
     id = FsUnpack(r.id_);
   } else {
+    // A file opened by its creator lives with its name: minted for the home
+    // of the block the name goes in, so one request to that home creates the
+    // inode, opens it and inserts the name (kInsCreateOpen).
+    clio::run::u32 mint_home = FsInodeHomeFor(path, NumContainers());
+    if (opened != nullptr && type == kFsTypeFile && NumContainers() > 1 &&
+        CombinedInsertEnabled()) {
+      std::shared_ptr<TableBlockSlot> slot;
+      int wrc = 0;
+      CLIO_CO_AWAIT(WalkToBlock(r.dir_id_, KeyOf(r.leaf_), slot, wrc));
+      if (wrc == 0 && slot != nullptr) {
+        clio::run::u32 k = 0;
+        {
+          std::lock_guard<std::mutex> g(ns_mu_);
+          k = slot->blk_.index_;
+        }
+        mint_home = BlockHome(r.dir_id_, k);
+      }
+    }
     int mrc = 0;
     const unsigned long long ev_m0 = ev_file ? ev::Now() : 0;
-    CLIO_CO_AWAIT(MintIdReady(FsInodeHomeFor(path, NumContainers()), id, mrc));
+    CLIO_CO_AWAIT(MintIdReady(mint_home, id, mrc));
     ev::Span(ev::kFsCrMint, ev_m0, ev::Now());
     if (mrc != 0) {
       er.rc_ = static_cast<clio::run::u32>(mrc);
@@ -626,6 +801,39 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   if (type == kFsTypeDir) {
     ino.parent_ = r.dir_id_;
     ino.parent_key_ = KeyOf(r.leaf_);
+  }
+  if (opened != nullptr && minted_here && type == kFsTypeFile &&
+      NumContainers() > 1 && CombinedInsertEnabled()) {
+    // One round trip: the name's home creates, opens and inserts. Anything
+    // it cannot do as one step comes back kFsNoCombine with nothing stored.
+    FsReq ci = r;
+    ci.id_ = FsPack(id);
+    ci.type_ = type;
+    ci.mode_ = mode;
+    ci.str_ = symlink;
+    ci.flags_ = kInsNewInode | kInsCreateOpen | flags;
+    // Cache the new inode here from the reply (its home registers us), so
+    // the stats that follow a create are not each a fetch from the home.
+    const bool copy = CreatorCopyEnabled() && BeginCreatorCopy(ci.id_);
+    if (copy) ci.b_ = static_cast<clio::run::u64>(container_id_) + 1;
+    const clio::run::u64 asked_ms = SteadyMs();
+    const unsigned long long ev_c0 = ev_file ? ev::Now() : 0;
+    CLIO_CO_AWAIT(TableOp(kTableInsert, ci, er));
+    ev::Span(ev::kFsCrRow, ev_c0, ev::Now());
+    if (er.rc_ != static_cast<clio::run::u32>(kFsNoCombine)) {
+      if (er.rc_ == 0 && er.created_ != 0 && er.id_ == ci.id_ &&
+          !er.opened_.empty() && DecodeResp(er.opened_, opened)) {
+        if (copy) EndCreatorCopy(ci.id_, opened, asked_ms);
+        CLIO_CO_RETURN;  // created, opened and named
+      }
+      if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
+      // Not ours (the name went to another inode) or failed: the home took
+      // the inode back already.
+      if (opened != nullptr) *opened = FsResp();
+      CLIO_CO_RETURN;
+    }
+    if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
+    er = FsResp();  // fall back to the two-step create, same id
   }
   int crc = 0;
   // The record exists (on its owner and the owner's successor) before the
@@ -839,7 +1047,9 @@ void Runtime::StampSizePush(const AdvanceSizeTask &task, InodeState *fi) {
   // No write time: a reservation, or a client that does not track one.
   // Only a push that grew the file is a change; a repeated push is not.
   if (task.reserve_ != 0 || task.old_size_ < task.size_) {
-    fi->mtime_ = fi->ctime_ = clio::cte::core::GetWallTimeNs();
+    const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
+    fi->mtime_ = LaterStamp(fi->mtime_, now);
+    fi->ctime_ = LaterStamp(fi->ctime_, now);
   }
 }
 
@@ -1160,13 +1370,20 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     // file but never lead it. The record is logged at close.
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
-    fi->mtime_ = fi->ctime_ = now;
+    fi->mtime_ = LaterStamp(fi->mtime_, now);
+    fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
     if (!fi->mirror_path_.empty()) MirrorFile(fi->mirror_path_, *fi);
   }
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);
+  {
+    // The new size reaches the nodes caching this inode before the write is
+    // acknowledged (their stats reuse the pushed size).
+    int ferr = 0;
+    CLIO_CO_AWAIT(FlushInodes(&ferr));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1212,8 +1429,58 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
            resolve_ms, how, rc, k + 1);
     }
   };
+  // Directory generations (fs_dir_gen.h): read BEFORE the attributes, so a
+  // change applied after the read is seen as a newer generation.
+  const clio::run::u64 g0 =
+      dir_gen_ != nullptr ? dir_gen_->global_.load(std::memory_order_acquire) : 0;
+  clio::run::u64 s0 = 0;
+  clio::run::u64 r0 = 0;      // the leaf name's row generation
+  clio::run::u32 r_idx = 0;
+  clio::run::u64 lease = ~0ull;
+  // Publish the generations a reply (positive or negative) may be reused
+  // under; lease 0 or ~0 handled by the caller of this lambda.
+  auto set_dgen = [&](clio::run::u64 slot_val, clio::run::u32 slot_idx) {
+    if (dir_gen_ == nullptr) return;
+    task->dgen_global_ = g0;
+    task->dgen_slot_ = slot_val;
+    task->dgen_slot_idx_ = slot_idx;
+    task->dgen_row_ = r0;
+    task->dgen_row_idx_ = r_idx;
+    // Every copy used is this node's own (a home): no lease bounds it, the
+    // generations alone do. Capped like any lease.
+    task->dgen_lease_ms_ = lease == ~0ull ? SteadyMs() + kCacheLeaseMs : lease;
+  };
   for (int attempt = 0;; ++attempt) {
-    CLIO_FS_RESOLVE(path, ent, par, erc);
+    InodeRow ent;
+    clio::run::u64 par = 0;
+    int erc = 0;
+    lease = ~0ull;
+    if (path == "/") {
+      CLIO_CO_AWAIT(ResolvePath(path, ent, par, erc, &lease));
+    } else {
+      // The parent first, then the leaf's row generation, then the leaf: a
+      // change to the name applied after this read shows as a newer one.
+      InodeRow pent;
+      clio::run::u64 ppar = 0;
+      CLIO_CO_AWAIT(ResolvePath(FsParentDir(path), pent, ppar, erc, &lease));
+      if (erc == 0 && pent.type_ != kFsTypeDir) erc = ENOTDIR;
+      if (erc == 0) {
+        par = pent.id_;
+        const std::string key = KeyOf(FsLeaf(path));
+        r_idx = RowGenSlot(par, key);
+        if (dir_gen_ != nullptr) {
+          r0 = dir_gen_->slot_[r_idx].load(std::memory_order_acquire);
+        }
+        CLIO_CO_AWAIT(LookupRow(par, FsLeaf(path), ent, erc, &lease));
+        if (erc == ENOENT) {
+          // A negative answer, reusable until the name changes.
+          slow_getattr("resolve: no entry", erc);
+          set_dgen(0, 0);
+          task->return_code_ = 0;
+          CLIO_CO_RETURN;
+        }
+      }
+    }
     resolve_ms = std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - ga_t0)
                      .count();
@@ -1228,7 +1495,22 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
       CLIO_CO_RETURN;
     }
     sr = FsResp();
-    CLIO_CO_AWAIT(StatRow(par, FsLeaf(path), ent, sr));
+    if (dir_gen_ != nullptr) {
+      s0 = dir_gen_->slot_[ShmDirGenRoot::SlotOf(ent.id_)].load(
+          std::memory_order_acquire);
+    }
+    if (ent.type_ == kFsTypeDir) {
+      CLIO_CO_AWAIT(StatDir(ent.id_, sr, &lease));
+      if (sr.rc_ == ENOENT && ent.state_ == kRowLive && par != 0) {
+        lease = 0;  // StatRow repairs a missing table: do not reuse
+        CLIO_CO_AWAIT(StatRow(par, FsLeaf(path), ent, sr));
+      }
+    } else {
+      // A file's attributes (size included) are pushed by its home before
+      // any change to them is acknowledged, so a client may reuse them
+      // under the same generations and lease as a directory's.
+      CLIO_CO_AWAIT(StatInode(ent.id_, sr, &lease));
+    }
     // The inode the name led to is gone: a rename over the name raced us
     // (look again, see Open) unless it is the same missing inode twice.
     if (sr.rc_ != ENOENT || ent.type_ == kFsTypeDir ||
@@ -1248,6 +1530,7 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     CLIO_CO_RETURN;
   }
   FillGetattr(sr.attr_, task.get());
+  set_dgen(s0, ShmDirGenRoot::SlotOf(sr.attr_.id_));
   slow_getattr("stat", 0);
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -1555,7 +1838,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     }
     PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id),
                 FsTagName(sr.str_, id), FsTagName(FsLeaf(dst), id));
-    CLIO_CO_AWAIT(FlushNames());
+    KickNameFlush();  // in order, in the background
   }
   rc = 0;
   CLIO_CO_RETURN;
@@ -1630,7 +1913,7 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
     }
     PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id),
                 FsTagName(sr.str_, id), FsTagName(FsLeaf(dst), id));
-    CLIO_CO_AWAIT(FlushNames());
+    KickNameFlush();  // in order, in the background
   } else if (victim != 0) {
     int urc = 0;
     CLIO_CO_AWAIT(SealTable(victim, false, urc));
@@ -2063,7 +2346,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     if (resp.rc_ == 0) {
       std::lock_guard<std::mutex> g(meta_mu_);
       fi->has_xattr_ = true;
-      fi->ctime_ = clio::cte::core::GetWallTimeNs();
+      fi->ctime_ = LaterStamp(fi->ctime_, clio::cte::core::GetWallTimeNs());
       LogInode(*fi);
     }
   }

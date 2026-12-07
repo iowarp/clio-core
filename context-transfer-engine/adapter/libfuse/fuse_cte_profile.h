@@ -188,7 +188,7 @@ inline void Report(std::vector<std::pair<OpStat *, Row>> *last, double secs) {
       std::chrono::duration<double>(
           std::chrono::system_clock::now().time_since_epoch())
           .count();
-  HLOG(kInfo, "clio_cte_fuse profile at {:.3f} (unix s), last {} s:{}",
+  HLOG(kWarning, "clio_cte_fuse profile at {:.3f} (unix s), last {} s:{}",
        unix_s, secs, out);
 }
 inline OpStat::OpStat(const char *n) : name(n) {
@@ -308,7 +308,7 @@ inline void Start() {
   if (e == nullptr || *e == '\0') return;
   const double secs = std::max(1.0, std::atof(e));
   g_enabled.store(true);
-  HLOG(kInfo, "clio_cte_fuse: profiling callbacks, reporting every {} s",
+  HLOG(kWarning, "clio_cte_fuse: profiling callbacks, reporting every {} s",
        secs);
   std::thread([secs]() {
     std::vector<std::pair<OpStat *, Row>> last;
