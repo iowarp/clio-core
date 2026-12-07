@@ -473,8 +473,80 @@ clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
 // Open / close / size
 // ===========================================================================
 
+clio::run::TaskResume Runtime::FillChangeLeases(
+    clio::run::u64 daemon, clio::run::u32 ms, clio::run::u64 dir,
+    std::string leaf, clio::run::u64 file, LeaseGrants &out,
+    FsResp &file_attr) {
+  CLIO_TASK_BODY_BEGIN
+  out = LeaseGrants();
+  file_attr = FsResp();
+  if (daemon == 0 || dir == 0) CLIO_CO_RETURN;
+  GrantChangeLeases(daemon, ms, dir, leaf, file, &out);
+  // Read only now: a change applied here after the grant revokes it.
+  FsResp dr;
+  CLIO_CO_AWAIT(StatDir(dir, dr));
+  if (dr.rc_ == 0 && dr.attr_.type_ == kFsTypeDir) {
+    const FsAttr &a = dr.attr_;
+    out.dir_id_ = dir;
+    out.dir_ino_ = InoFromPacked(a.id_);
+    out.dir_size_ = a.size_;
+    out.dir_atime_ = a.atime_;
+    out.dir_mtime_ = a.mtime_;
+    out.dir_ctime_ = a.ctime_;
+    out.dir_uid_ = a.uid_;
+    out.dir_gid_ = a.gid_;
+    out.dir_mode_ = a.mode_;
+    out.dir_nlink_ = a.nlink_;
+    out.dir_has_xattr_ = a.has_xattr_;
+  } else {
+    out.dir_ms_ = 0;  // the daemon caches nothing of the parent
+  }
+  if (file != 0) {
+    CLIO_CO_AWAIT(StatInode(file, file_attr));
+    if (file_attr.rc_ != 0 || file_attr.attr_.id_ == 0) out.attr_ms_ = 0;
+  }
+  // The name lease lets the daemon answer the name from this change (a
+  // positive or negative dentry, no lookup). Only when this container's own
+  // lookup -- the one a later open or stat by path is answered from --
+  // already agrees: a name another node put in a block homed elsewhere
+  // reaches this container's cached copy of the block later.
+  InodeRow row;
+  int lrc = 0;
+  CLIO_CO_AWAIT(LookupRow(dir, leaf, row, lrc));
+  const bool agrees =
+      file == 0 ? lrc == ENOENT : (lrc == 0 && row.id_ == file);
+  if (!agrees) out.name_ms_ = 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  clio::run::u64 parent = 0;
+  CLIO_CO_AWAIT(OpenFile(task, parent));
+  // A create (or open) for a daemon holding leases: it keeps the name's,
+  // the file's and the parent's leases across its own change, granted after
+  // the change's revokes were queued, and the attributes read after that.
+  if (task->lease_daemon_ != 0 && parent != 0 && task->return_code_ == 0 &&
+      task->handle_ != 0) {
+    LeaseGrants g;
+    FsResp fa;
+    CLIO_CO_AWAIT(FillChangeLeases(task->lease_daemon_, task->lease_ms_,
+                                   parent,
+                                   FsLeaf(FsNormPath(task->path_.str())),
+                                   task->tag_packed_, g, fa));
+    if (g.attr_ms_ != 0) FillOpenAttr(fa.attr_, task.get());
+    if (task->has_attr_ == 0) g.attr_ms_ = 0;  // not a regular file
+    task->grants_ = clio::run::priv::string(CTP_MALLOC, EncodeLeaseGrants(g));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
+                                        clio::run::u64 &parent) {
+  CLIO_TASK_BODY_BEGIN
+  parent = 0;
   OpenEvlat ev_open(task.get());
   EnsurePurgeDrain();
   const std::string path = FsNormPath(task->path_.str());
@@ -489,6 +561,7 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   ev_open.p0_ = ev::Now();
   CLIO_FS_PARENT(path, pe, perc);
   ev_open.p1_ = ev::Now();
+  if (perc == 0) parent = pe.id_;
   if (perc != 0) {
     // handle_ = 0 means ENOENT to the client. A create whose parent is gone
     // says so outright: a caller that forgets to check the handle must not
@@ -1771,6 +1844,7 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     CLIO_CO_RETURN;
   }
   const std::string path = FsNormPath(raw);
+  GrantGetattrNameLease(task.get());  // a lookup's lease, before the read
   FsResp sr;
   clio::run::u64 last_id = 0;
   const auto ga_t0 = std::chrono::steady_clock::now();
@@ -1778,8 +1852,7 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
   auto slow_getattr = [&](const char *how, int rc) {
     LogSlowGetattr(path, ga_t0, resolve_ms, how, rc);
   };
-  // Bound by the cached copies the walk used (their leases); unused here,
-  // but the walk wants somewhere to put it.
+  // Lease bound of the walk's cached copies; unused here.
   clio::run::u64 lease = ~0ull;
   for (int attempt = 0;; ++attempt) {
     InodeRow ent;
@@ -1947,6 +2020,27 @@ clio::run::TaskResume Runtime::Truncate(clio::run::shared_ptr<TruncateTask> &tas
 
 clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  clio::run::u64 parent = 0;
+  CLIO_CO_AWAIT(UnlinkName(task, parent));
+  // The daemon that removed the name keeps its (now negative) name lease and
+  // the parent's attribute lease (see Open).
+  if (task->lease_daemon_ != 0 && parent != 0 && task->return_code_ == 0) {
+    LeaseGrants g;
+    FsResp none;
+    CLIO_CO_AWAIT(FillChangeLeases(task->lease_daemon_, task->lease_ms_,
+                                   parent,
+                                   FsLeaf(FsNormPath(task->path_.str())), 0,
+                                   g, none));
+    task->grants_ = clio::run::priv::string(CTP_MALLOC, EncodeLeaseGrants(g));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::UnlinkName(
+    clio::run::shared_ptr<UnlinkTask> &task, clio::run::u64 &parent) {
+  CLIO_TASK_BODY_BEGIN
+  parent = 0;
   // CLIO_EVLAT fs_un_*: recorded at the end, for an unlink that removed a name.
   const unsigned long long ev_t0 = ev::Now();
   EnsurePurgeDrain();
@@ -1958,6 +2052,7 @@ clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
   const unsigned long long ev_p0 = ev::Now();
   CLIO_FS_PARENT(path, pe, perc);
   const unsigned long long ev_p1 = ev::Now();
+  if (perc == 0) parent = pe.id_;
   if (perc != 0) {
     task->return_code_ = perc;
     CLIO_CO_RETURN;

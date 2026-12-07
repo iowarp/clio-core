@@ -181,6 +181,13 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume Destroy(clio::run::shared_ptr<DestroyTask> &task);
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);
   clio::run::TaskResume Open(clio::run::shared_ptr<OpenTask> &task);
+  /**
+   * Open's work before the leases it grants its daemon (Open).
+   * @param task the open
+   * @param parent receives the parent directory's packed id (0: unknown)
+   */
+  clio::run::TaskResume OpenFile(clio::run::shared_ptr<OpenTask> &task,
+                                 clio::run::u64 &parent);
   clio::run::TaskResume Close(clio::run::shared_ptr<CloseTask> &task);
   clio::run::TaskResume MultiCreate(clio::run::shared_ptr<MultiCreateTask> &task);
   clio::run::TaskResume AdvanceSize(clio::run::shared_ptr<AdvanceSizeTask> &task);
@@ -209,6 +216,13 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume Getattr(clio::run::shared_ptr<GetattrTask> &task);
   clio::run::TaskResume Truncate(clio::run::shared_ptr<TruncateTask> &task);
   clio::run::TaskResume Unlink(clio::run::shared_ptr<UnlinkTask> &task);
+  /**
+   * Unlink's work before the leases it grants its daemon (Unlink).
+   * @param task the unlink
+   * @param parent receives the parent directory's packed id (0: unknown)
+   */
+  clio::run::TaskResume UnlinkName(clio::run::shared_ptr<UnlinkTask> &task,
+                                   clio::run::u64 &parent);
   clio::run::TaskResume Mkdir(clio::run::shared_ptr<MkdirTask> &task);
   clio::run::TaskResume Rmdir(clio::run::shared_ptr<RmdirTask> &task);
   clio::run::TaskResume Rename(clio::run::shared_ptr<RenameTask> &task);
@@ -1112,6 +1126,62 @@ class Runtime : public clio::run::Container {
    * @param id the inode
    */
   void GrantGetattrLease(GetattrTask *task, clio::run::u64 id);
+  /**
+   * The name lease a GetattrTask asked for (kGetattrLeaseName), granted
+   * before the name is read, so a change to it after the read revokes it.
+   * Sets the task's name_ms_ and grant_seq_.
+   * @param task the getattr
+   */
+  void GrantGetattrNameLease(GetattrTask *task);
+  /**
+   * Grant a name lease (lease_mu_ held).
+   * @param daemon the daemon
+   * @param dir the directory's packed id
+   * @param name the name as spelled (canonicalized here)
+   * @param ms the length asked for (clamped to kMaxDaemonLeaseMs)
+   * @param now steady ms
+   * @return the lease granted in ms
+   */
+  clio::run::u32 GrantNameLeaseLocked(clio::run::u64 daemon,
+                                      clio::run::u64 dir,
+                                      const std::string &name,
+                                      clio::run::u32 ms, clio::run::u64 now);
+  /**
+   * After a change made for a daemon (a create or unlink it asked for),
+   * grant it the leases on what it changed (fs_lease.h LeaseGrants): the
+   * name's, the parent's attributes' and, for a file, the file's attributes'.
+   * Call after the change and its revokes are queued, and read what the
+   * leases cover only after this returns.
+   * @param daemon the daemon
+   * @param ms the lease length asked for
+   * @param dir the parent's packed id
+   * @param leaf the name changed
+   * @param file the named file's packed id (0: none, e.g. an unlink)
+   * @param out receives seq_ and the *_ms_ grants
+   */
+  void GrantChangeLeases(clio::run::u64 daemon, clio::run::u32 ms,
+                         clio::run::u64 dir, const std::string &leaf,
+                         clio::run::u64 file, LeaseGrants *out);
+  /**
+   * Fill a change's LeaseGrants for its daemon: grant (GrantChangeLeases),
+   * then read the parent's attributes and, for a file, the file's. The name
+   * grant is withdrawn (name_ms_ 0) unless this container's lookup of the
+   * name already finds `file` (0: finds nothing), since later opens and
+   * stats by path are answered from it.
+   * @param daemon the daemon (0: no grants, nothing done)
+   * @param ms the lease length asked for
+   * @param dir the parent's packed id
+   * @param leaf the name changed
+   * @param file the named file's packed id (0: none)
+   * @param out receives the grants and the parent's attributes
+   * @param file_attr receives the file's attributes when `file` != 0
+   *        (rc_ != 0 or attr_.id_ == 0: unknown)
+   */
+  clio::run::TaskResume FillChangeLeases(clio::run::u64 daemon,
+                                         clio::run::u32 ms,
+                                         clio::run::u64 dir, std::string leaf,
+                                         clio::run::u64 file,
+                                         LeaseGrants &out, FsResp &file_attr);
   /**
    * Handler of kLease: grant, extend or release a daemon's leases.
    * @param task the request (granted_ms_ out)

@@ -299,13 +299,20 @@ struct OpenTask : public clio::run::Task {
   // the file's last write session had writers on several nodes at once (a
   // shared-file output); the caller may read it direct.
   OUT clio::run::u32 multi_writer_;
+  // A create made for a daemon holding leases (fs_lease.h): its id. The
+  // container grants it the name's, the file's and the parent's leases after
+  // the change, and grants_ carries them (EncodeLeaseGrants). 0: none.
+  IN clio::run::u64 lease_daemon_;
+  IN clio::run::u32 lease_ms_;            ///< lease length asked for
+  OUT clio::run::priv::string grants_;    ///< EncodeLeaseGrants; empty: none
 
   OpenTask()
       : clio::run::Task(), path_(CTP_MALLOC), flags_(0), mode_(0644),
         handle_(0), size_(0), created_(0), tag_packed_(0), has_attr_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
-        multi_writer_(0) {}
+        multi_writer_(0), lease_daemon_(0), lease_ms_(0),
+        grants_(CTP_MALLOC) {}
   explicit OpenTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, const std::string &path,
                     clio::run::u32 flags, clio::run::u32 mode)
@@ -314,7 +321,8 @@ struct OpenTask : public clio::run::Task {
         size_(0), created_(0), tag_packed_(0), has_attr_(0), ino_(0),
         ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
-        multi_writer_(0) {}
+        multi_writer_(0), lease_daemon_(0), lease_ms_(0),
+        grants_(CTP_MALLOC) {}
   void Copy(const ctp::ipc::FullPtr<OpenTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -326,14 +334,16 @@ struct OpenTask : public clio::run::Task {
     mtime_ = o->mtime_; atime_ = o->atime_; uid_ = o->uid_; gid_ = o->gid_;
     attr_mode_ = o->attr_mode_; nlink_ = o->nlink_;
     multi_writer_ = o->multi_writer_;
+    lease_daemon_ = o->lease_daemon_; lease_ms_ = o->lease_ms_;
+    grants_ = o->grants_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(path_, flags_, mode_);
+    Task::SerializeIn(ar); ar(path_, flags_, mode_, lease_daemon_, lease_ms_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(handle_, size_, created_, tag_packed_, has_attr_, ino_, ctime_, mtime_,
-       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_);
+       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_, grants_);
   }
 };
 
@@ -773,6 +783,10 @@ struct WriteTask : public clio::run::Task {
 
 /** GetattrTask::lease_flags_: take an attribute lease on the inode found. */
 GLOBAL_CROSS_CONST clio::run::u32 kGetattrLeaseAttr = 2u;
+/** GetattrTask::lease_flags_: take the name lease on (lease_dir_,
+ *  lease_name_) before the name is read (a lookup's lease and stat in one
+ *  round trip). */
+GLOBAL_CROSS_CONST clio::run::u32 kGetattrLeaseName = 4u;
 
 /** Getattr: exists / is-dir / logical size for a path. */
 struct GetattrTask : public clio::run::Task {
@@ -804,12 +818,20 @@ struct GetattrTask : public clio::run::Task {
   IN clio::run::u32 lease_flags_;  ///< kGetattrLease* bits
   IN clio::run::u32 lease_ms_;     ///< requested length
   OUT clio::run::u32 attr_ms_;     ///< granted attribute lease (0: none)
+  // kGetattrLeaseName: the directory (packed id) and name to lease.
+  IN clio::run::u64 lease_dir_;
+  IN clio::run::priv::string lease_name_;
+  OUT clio::run::u32 name_ms_;     ///< granted name lease (0: none)
+  /** The container's revoke sequence when the leases were granted
+   *  (fs_lease.h LeaseGrants): only a later revoke ends them. */
+  OUT clio::run::u64 grant_seq_;
   GetattrTask()
       : clio::run::Task(), path_(CTP_MALLOC), exists_(0), is_dir_(0), size_(0),
         ino_(0), ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
         volume_flags_(0), has_xattr_(1), lease_daemon_(0), lease_flags_(0),
-        lease_ms_(0), attr_ms_(0) {}
+        lease_ms_(0), attr_ms_(0), lease_dir_(0), lease_name_(CTP_MALLOC),
+        name_ms_(0), grant_seq_(0) {}
   explicit GetattrTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                        const clio::run::PoolQuery &pool_query, const std::string &path)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kGetattr),
@@ -817,7 +839,8 @@ struct GetattrTask : public clio::run::Task {
         ctime_(0), mtime_(0), atime_(0), is_symlink_(0),
         uid_(0xFFFFFFFFu), gid_(0xFFFFFFFFu), mode_(0xFFFFFFFFu), nlink_(1),
         volume_flags_(0), has_xattr_(1), lease_daemon_(0), lease_flags_(0),
-        lease_ms_(0), attr_ms_(0) {}
+        lease_ms_(0), attr_ms_(0), lease_dir_(0), lease_name_(CTP_MALLOC),
+        name_ms_(0), grant_seq_(0) {}
   void Copy(const ctp::ipc::FullPtr<GetattrTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -829,15 +852,18 @@ struct GetattrTask : public clio::run::Task {
     volume_flags_ = o->volume_flags_; has_xattr_ = o->has_xattr_;
     lease_daemon_ = o->lease_daemon_; lease_flags_ = o->lease_flags_;
     lease_ms_ = o->lease_ms_; attr_ms_ = o->attr_ms_;
+    lease_dir_ = o->lease_dir_; lease_name_ = o->lease_name_;
+    name_ms_ = o->name_ms_; grant_seq_ = o->grant_seq_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar);
-    ar(path_, lease_daemon_, lease_flags_, lease_ms_);
+    ar(path_, lease_daemon_, lease_flags_, lease_ms_, lease_dir_, lease_name_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(exists_, is_dir_, size_, ino_, ctime_, mtime_, atime_, is_symlink_,
-       uid_, gid_, mode_, nlink_, volume_flags_, has_xattr_, attr_ms_);
+       uid_, gid_, mode_, nlink_, volume_flags_, has_xattr_, attr_ms_,
+       name_ms_, grant_seq_);
   }
 };
 
@@ -969,10 +995,43 @@ struct ChownTask : public clio::run::Task {
     template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); } \
   }
 
-CLIO_HFS_PATH_TASK(UnlinkTask, Method::kUnlink);
 CLIO_HFS_PATH_TASK(MkdirTask, Method::kMkdir);
 CLIO_HFS_PATH_TASK(RmdirTask, Method::kRmdir);
 #undef CLIO_HFS_PATH_TASK
+
+/** Unlink: remove a non-directory name (its inode goes at nlink 0). */
+struct UnlinkTask : public clio::run::Task {
+  IN clio::run::priv::string path_;
+  // An unlink made for a daemon holding leases (fs_lease.h): its id. The
+  // container grants it the (now absent) name's and the parent's leases
+  // after the change, and grants_ carries them. 0: none.
+  IN clio::run::u64 lease_daemon_;
+  IN clio::run::u32 lease_ms_;            ///< lease length asked for
+  OUT clio::run::priv::string grants_;    ///< EncodeLeaseGrants; empty: none
+  UnlinkTask()
+      : clio::run::Task(), path_(CTP_MALLOC), lease_daemon_(0), lease_ms_(0),
+        grants_(CTP_MALLOC) {}
+  explicit UnlinkTask(const clio::run::TaskId &task_id,
+                      const clio::run::PoolId &pool_id,
+                      const clio::run::PoolQuery &pool_query,
+                      const std::string &path)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kUnlink),
+        path_(CTP_MALLOC, path), lease_daemon_(0), lease_ms_(0),
+        grants_(CTP_MALLOC) {}
+  void Copy(const ctp::ipc::FullPtr<UnlinkTask> &o) {
+    clio::run::Task::Copy(o.template Cast<clio::run::Task>());
+    path_ = o->path_;
+    lease_daemon_ = o->lease_daemon_;
+    lease_ms_ = o->lease_ms_;
+    grants_ = o->grants_;
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(path_, lease_daemon_, lease_ms_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) {
+    Task::SerializeOut(ar); ar(grants_);
+  }
+};
 
 /** Rename: move src -> dst (re-tags / re-keys blobs). */
 struct RenameTask : public clio::run::Task {

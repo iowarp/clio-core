@@ -379,12 +379,8 @@ clio::run::u32 Runtime::NameLeaseLocked(LeaseTask *task, clio::run::u64 now) {
     if (d->second.empty()) name_leases_.erase(d);
     return 0;
   }
-  const clio::run::u32 ms =
-      std::clamp<clio::run::u32>(task->ms_, 1u, kMaxDaemonLeaseMs);
-  name_leases_[dir][key][task->daemon_] = now + ms;
-  name_lease_ends_.push_back({now + ms, dir, task->daemon_, key});
-  task->granted_ms_ = ms;
-  leases_live_.store(true, std::memory_order_release);
+  task->granted_ms_ =
+      GrantNameLeaseLocked(task->daemon_, dir, name, task->ms_, now);
   return 0;
 }
 
@@ -400,6 +396,62 @@ void Runtime::GrantGetattrLease(GetattrTask *task, clio::run::u64 id) {
       std::clamp<clio::run::u32>(task->lease_ms_, 1u, kMaxDaemonLeaseMs);
   attr_leases_[id][task->lease_daemon_] = now + ms;
   task->attr_ms_ = ms;
+  // The earliest grant of the task: its name lease, when it took one first
+  // (GrantGetattrNameLease runs before the name is read).
+  if (task->name_ms_ == 0) {
+    task->grant_seq_ = revoke_seq_.load(std::memory_order_relaxed);
+  }
+  leases_live_.store(true, std::memory_order_release);
+}
+
+clio::run::u32 Runtime::GrantNameLeaseLocked(clio::run::u64 daemon,
+                                             clio::run::u64 dir,
+                                             const std::string &name,
+                                             clio::run::u32 ms,
+                                             clio::run::u64 now) {
+  ms = std::clamp<clio::run::u32>(ms, 1u, kMaxDaemonLeaseMs);
+  const std::string key = FsCanonicalName(name, case_insensitive_);
+  name_leases_[dir][key][daemon] = now + ms;
+  name_lease_ends_.push_back({now + ms, dir, daemon, key});
+  leases_live_.store(true, std::memory_order_release);
+  return ms;
+}
+
+void Runtime::GrantGetattrNameLease(GetattrTask *task) {
+  if (task->lease_daemon_ == 0 ||
+      (task->lease_flags_ & kGetattrLeaseName) == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  daemons_[task->lease_daemon_].last_seen_ms_ = now;
+  PruneNameLeasesLocked(now);
+  task->name_ms_ = GrantNameLeaseLocked(task->lease_daemon_, task->lease_dir_,
+                                        task->lease_name_.str(),
+                                        task->lease_ms_, now);
+  task->grant_seq_ = revoke_seq_.load(std::memory_order_relaxed);
+}
+
+void Runtime::GrantChangeLeases(clio::run::u64 daemon, clio::run::u32 ms,
+                                clio::run::u64 dir, const std::string &leaf,
+                                clio::run::u64 file, LeaseGrants *out) {
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 now = SteadyMs();
+  daemons_[daemon].last_seen_ms_ = now;
+  PruneNameLeasesLocked(now);
+  // Every revoke the change queued (this task's, and any applied to this
+  // container's copies before it) is numbered at or below this: the reads
+  // that follow the grant see those changes.
+  out->seq_ = revoke_seq_.load(std::memory_order_relaxed);
+  out->name_ms_ = GrantNameLeaseLocked(daemon, dir, leaf, ms, now);
+  const clio::run::u32 lms =
+      std::clamp<clio::run::u32>(ms, 1u, kMaxDaemonLeaseMs);
+  attr_leases_[dir][daemon] = now + lms;
+  out->dir_ms_ = lms;
+  if (file != 0) {
+    attr_leases_[file][daemon] = now + lms;
+    out->attr_ms_ = lms;
+  }
   leases_live_.store(true, std::memory_order_release);
 }
 
