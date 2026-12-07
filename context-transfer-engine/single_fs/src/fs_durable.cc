@@ -50,8 +50,6 @@
 #include <cerrno>
 #include <unordered_set>
 
-#include <unistd.h>
-
 #include <clio_ctp/util/logging.h>
 
 #include "fs_internal.h"

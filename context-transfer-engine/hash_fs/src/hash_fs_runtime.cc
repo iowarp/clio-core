@@ -32,6 +32,11 @@
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
 #include <clio_runtime/evlat.h>
 
+// MSVC's <fcntl.h> has O_RDONLY/O_WRONLY/O_RDWR but no O_ACCMODE mask.
+#ifndef O_ACCMODE
+#define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
+#endif
+
 namespace clio::cte::hash_fs {
 
 namespace ev = clio::run::evlat;
