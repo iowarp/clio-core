@@ -34,16 +34,20 @@ for h in "${NODES[@]}"; do getent hosts "$h" | awk '{print $1; exit}'; done > "$
 echo "nodes: ${NODES[*]} (head $HEAD)"; cat "$HOSTFILE"
 
 export PATH="$BIN:$PATH" LD_LIBRARY_PATH="$BIN:${LD_LIBRARY_PATH:-}" CLIO_REPO_PATH="$BIN"
+# Nothing on /tmp: the runtime's memfd/IPC bookkeeping dir (default
+# /tmp/clio_$USER) and every temporary file live in node-local scratch.
+export CLIO_MEMFD_DIR="$SCRATCH/memfd" TMPDIR="$SCRATCH/tmp" CLIO_TEST_DATA_DIR="$SCRATCH/tmp"
 ALL=(srun --overlap -N"$NN" --ntasks-per-node=1 --kill-on-bad-exit=0)
 ONHEAD=(srun --overlap -N1 -n1 -w "$HEAD")
 on_all() { "${ALL[@]}" "$@"; }
 
 # Kill anything a previous (crashed) run left on the nodes.
 reap() {
-  on_all bash -c '
+  env -u TMPDIR "${ALL[@]}" bash -c '
     pkill -9 -u "$USER" -f "[c]lio_run runtime" 2>/dev/null || true
     rm -f /dev/shm/chi_* /dev/shm/clio_* 2>/dev/null || true
-    rm -rf "'"$SCRATCH"'" 2>/dev/null || true' || true
+    rm -rf "'"$SCRATCH"'" 2>/dev/null || true
+    mkdir -p "'"$TMPDIR"'" && mkdir -m 700 -p "'"$CLIO_MEMFD_DIR"'"' || true
 }
 
 # $1 = source config, $2 = suite name. Rewrites container paths to real ones.
