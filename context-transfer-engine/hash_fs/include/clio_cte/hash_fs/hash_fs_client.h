@@ -357,6 +357,24 @@ class Client : public clio::cte::core::Client {
   }
 
   /**
+   * Fire-and-forget mtime stamp (TASK_FIRE_AND_FORGET; see
+   * AsyncCloseDetached): a size raise to 0, which never changes the size, so
+   * only the write time reaches the inode's home. Sent for a write whose end
+   * the size already covered, which needs no size update before its ack.
+   * @param tag_packed the file's packed TagId
+   * @param mtime_ns wall time (ns) of the write
+   */
+  void AsyncStampMtimeDetached(clio::run::u64 tag_packed,
+                               clio::run::u64 mtime_ns) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<AdvanceSizeTask>(
+        clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local(),
+        tag_packed, 0, 0u, mtime_ns);
+    task.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+    ipc->Send(task);
+  }
+
+  /**
    * Reserve `len` bytes at the end of a file, cluster-wide: the home grows
    * the logical size atomically and reports the old end in old_size_ (the
    * offset an O_APPEND write must use).
