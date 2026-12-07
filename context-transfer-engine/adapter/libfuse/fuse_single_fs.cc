@@ -332,10 +332,14 @@ void Readlink(fuse_req_t req, fuse_ino_t ino) {
   fuse_reply_readlink(req, t.c_str());
 }
 
+/** fh of a handle opened with write access: its close lands the data. */
+constexpr uint64_t kWriterFh = 1;
+
 /** Handle flags common to open and create. */
 void SetOpenFlags(struct fuse_file_info *fi) {
   fi->keep_cache = 1;  // pages stay valid across opens
-  fi->fh = 0;
+  // Flush requests carry no open flags, only fh: mark writers here.
+  fi->fh = (fi->flags & O_ACCMODE) != O_RDONLY ? kWriterFh : 0;
 }
 
 void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
@@ -407,8 +411,15 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size,
   fuse_reply_write(req, static_cast<size_t>(n));
 }
 
-void Flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *) {
-  fuse_reply_err(req, 0);  // close is not a durability point (fsync is)
+void Flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
+  // close flushes fully: a handle that may have written lands the file's
+  // data, so a write the store could not hold fails close (ENOSPC), not
+  // only a later fsync -- or nothing, if the program never calls one.
+  if (fi == nullptr || fi->fh != kWriterFh) {
+    fuse_reply_err(req, 0);
+    return;
+  }
+  fuse_reply_err(req, g_fs->Flush(ino));
 }
 
 void Release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {

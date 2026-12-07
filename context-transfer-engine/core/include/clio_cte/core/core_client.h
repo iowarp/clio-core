@@ -706,6 +706,17 @@ class Client : public clio::run::ContainerClient {
                                blob_name.size());
   }
 
+  /**
+   * A tag's sticky flush error in the shared-memory cache, left in place
+   * for the next SyncTag (which returns and clears it).
+   * @param tag_id the tag
+   * @return the first failed flush's rc; 0 when none or no cache
+   */
+  clio::run::u32 CachedTagError(const TagId &tag_id) {
+    if (!HasCache()) return 0;
+    return cache_->PeekTagError(tag_id.major_, tag_id.minor_);
+  }
+
   /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
    *  a cache. */
   void KickCacheFlusher() {

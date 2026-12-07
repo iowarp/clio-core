@@ -173,6 +173,14 @@ class Fs {
   int Allocate(u64 ino, u64 end);
   /** fsync / fsyncdir: the inode's data and every record changing it. */
   int Fsync(u64 ino);
+  /**
+   * close of a handle that may have written: wait until the pages written
+   * since the last close landed below the shm cache, and report any write
+   * that could not be stored. Not a durable sync (fsync is).
+   * @param ino the inode
+   * @return 0, or the errno of a failed flush (ENOSPC for a full store)
+   */
+  int Flush(u64 ino);
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
@@ -203,6 +211,14 @@ class Fs {
     bool is_block;
     BlockKey key;  ///< inode: {ino, 0}
   };
+
+  /**
+   * Sync a file's data and keep a failure: the store reports a failed
+   * flush once, the file reports it to every fsync and close after.
+   * @param ino the file
+   * @return 0 or the file's data errno
+   */
+  int SyncDataSticky(u64 ino);
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);

@@ -1058,7 +1058,7 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
   if (name_len > kMaxBlobName) {
     return Status::kTooLong;
   }
-  if (MdOnly() || (put_flags & ~kPerBlobPutFlags) != 0 ||
+  if (MdOnly() || (put_flags & ~kPerBlobPutFlags) != 0 || TierFull() ||
       HomeDown(tag_major, tag_minor, name, name_len)) {
     root_->stats_.put_miss_.fetch_add(1, std::memory_order_relaxed);
     return Status::kMiss;  // not expressible here: take the task path
@@ -1364,6 +1364,13 @@ inline u32 View::TakeTagError(u32 major, u32 minor) {
     rc = root_->global_rc_.exchange(0);
   }
   return rc;
+}
+
+inline u32 View::PeekTagError(u32 major, u32 minor) {
+  if (root_ == nullptr) return 0;
+  Guard g(this, root_->tag_lock_);
+  TagEntry *t = FindTagLocked(major, minor, false);
+  return t != nullptr ? t->sticky_rc_.load() : 0;
 }
 
 inline void View::DropTag(u32 major, u32 minor) {

@@ -432,6 +432,7 @@ clio::run::TaskResume Runtime::PutBlob(
       CLIO_CO_AWAIT(ForwardToCore(Method::kPutBlob,
                                   task.template Cast<clio::run::Task>()));
     }
+    NoteThroughRc(task->GetReturnCode());
     // Drop again now that the write landed: a local reader may have cached
     // the pre-write size (or bytes) between the drop above and the landing,
     // and neither the home (it skips the writer) nor a single-node run
@@ -445,6 +446,15 @@ clio::run::TaskResume Runtime::PutBlob(
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteThroughRc(clio::run::u32 rc) {
+  if (!view_.Ready()) return;
+  if (clio::cte::core::PutRcIsNoSpace(rc)) {
+    view_.SetTierFull(true);
+  } else if (rc == 0 && view_.TierFull()) {
+    view_.SetTierFull(false);  // room again: buffer puts once more
+  }
 }
 
 clio::run::TaskResume Runtime::WriteAroundRecord(
@@ -466,6 +476,7 @@ clio::run::TaskResume Runtime::WriteAroundRecord(
     CLIO_CO_AWAIT(f);
     *rc = f.get() == nullptr ? 1u : f->GetReturnCode();
   }
+  NoteThroughRc(*rc);
   if (view_.Ready()) {  // see PutBlob: drop what a reader cached meanwhile
     view_.Invalidate(tag.major_, tag.minor_, name.c_str(), name.size());
   }
@@ -541,7 +552,15 @@ clio::run::TaskResume Runtime::MultiPutBlob(
           CLIO_CO_AWAIT(WriteAroundRecord(d.tag_id_, d.blob_name_, d.offset_,
                                           d.size_, batch.base_ + d.payload_off_,
                                           d.flags_, &rc));
-          st = rc == 0 ? wtc::Status::kOk : wtc::Status::kMiss;
+          if (rc != 0) {
+            // The chain's own code (a full tier is a no-space code the
+            // caller reports as ENOSPC), not a generic failure.
+            if (task->first_rc_ == 0) {
+              task->first_rc_ = static_cast<decltype(task->first_rc_)>(rc);
+            }
+            continue;
+          }
+          st = wtc::Status::kOk;
         }
         if (st != wtc::Status::kOk) {
           if (task->first_rc_ == 0) task->first_rc_ = 1;

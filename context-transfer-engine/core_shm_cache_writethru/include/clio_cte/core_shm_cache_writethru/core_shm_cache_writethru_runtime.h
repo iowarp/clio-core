@@ -635,6 +635,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                        clio::run::u32 flags,
                                        clio::cte::core::wtc::Status *st);
   /**
+   * Track the tier-full latch from a put written through the chain: a
+   * no-space code sets it, a success clears it (see wtc::Root::tier_full_).
+   * @param rc the chain's return code for the put
+   */
+  void NoteThroughRc(clio::run::u32 rc);
+
+  /**
    * Write one record around the cache (segment full): drain the blob's
    * logged ranges, fence chain reads, drop the local copy, put down the
    * chain, then invalidate other nodes' copies.

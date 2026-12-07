@@ -187,6 +187,47 @@ bool g_writeback = false;
 /** A file data path in this process (CLIO_FS_BACKEND=shm_hash); empty
  *  members keep the Read/Write task path. */
 DataHooks g_data;
+
+/**
+ * Sticky data errors, per packed inode id: bytes this daemon acknowledged
+ * (a write, a writeback) that could not be made durable. Every later flush
+ * (close) and fsync of the file returns it, not only the first: a sync
+ * consumes the cache's own error report, and an application that closes
+ * without fsync must still learn of the loss. Cleared when the file is
+ * truncated to empty or forgotten.
+ */
+std::mutex g_derr_mu;
+std::unordered_map<u64, int> g_derr;
+
+/**
+ * Remember that a file lost acknowledged data.
+ * @param id the packed inode id
+ * @param err the errno (ENOSPC or EIO); the first one is kept
+ */
+void NoteDataErr(u64 id, int err) {
+  if (err == 0) return;
+  std::lock_guard<std::mutex> g(g_derr_mu);
+  g_derr.emplace(id, err);
+}
+
+/**
+ * @param id the packed inode id
+ * @return the file's sticky data error, or 0
+ */
+int DataErr(u64 id) {
+  std::lock_guard<std::mutex> g(g_derr_mu);
+  auto it = g_derr.find(id);
+  return it == g_derr.end() ? 0 : it->second;
+}
+
+/**
+ * Forget a file's sticky data error (truncated to empty, or forgotten).
+ * @param id the packed inode id
+ */
+void ClearDataErr(u64 id) {
+  std::lock_guard<std::mutex> g(g_derr_mu);
+  g_derr.erase(id);
+}
 /**
  * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
  * in this process): one FUSE request per write, no page cache, and no
@@ -1126,6 +1167,7 @@ void ForgetMany(const std::vector<std::pair<fuse_ino_t, u64>> &items) {
       n->second.nlookup -= std::min(n->second.nlookup, it.second);
       if (n->second.nlookup != 0 || it.first == FUSE_ROOT_ID) continue;
       const u64 id = ToId(it.first);
+      ClearDataErr(id);
       g_nodes.erase(n);
       g_kdents.erase(it.first);
       g_names.erase(it.first);  // their leases end on their own
@@ -1727,7 +1769,9 @@ u64 Ns(const struct timespec &t, bool now) {
 int Truncate(const std::string &path, u64 id, u64 size) {
   auto t = g_cfs->AsyncTruncate(path, size, id, 0);
   t.Wait();
-  return Errno(t->GetReturnCode());
+  const int rc = Errno(t->GetReturnCode());
+  if (rc == 0 && size == 0) ClearDataErr(id);  // nothing left to have lost
+  return rc;
 }
 
 /**
@@ -2516,6 +2560,36 @@ int ReserveAppend(const Handle *h, size_t size, off_t *off) {
   return 0;
 }
 
+/**
+ * A write failed. Without the kernel writeback cache the writer gets the
+ * error itself; with it, the write is the kernel's writeback of bytes the
+ * application was already told were written, so the loss is kept for the
+ * file's next flush and fsync.
+ * @param h the handle
+ * @param err the errno returned for the write
+ */
+void WriteFailed(Handle *h, int err) {
+  if (g_writeback) NoteDataErr(h->id, err);
+}
+
+/**
+ * Close of a write handle: land the pages this process buffered and publish
+ * the size (as before), then report a flush of the file's bytes that
+ * failed. No durable sync: that is fsync's. The shm cache keeps a failed
+ * flush as the tag's sticky error; it is read here without clearing it (the
+ * next fsync still takes it) and kept as the file's sticky data error.
+ * @param h the handle
+ * @return 0, or the file's sticky data error
+ */
+int FlushWritten(Handle *h) {
+  if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
+  const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
+  if (terr != 0) {
+    NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
+  }
+  return DataErr(h->id);
+}
+
 /** write: one Write task on this node's container. */
 void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
@@ -2531,6 +2605,7 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
     u64 n = 0;
     const int rc = g_data.write(h->id, static_cast<u64>(off), data, size, &n);
     if (rc != 0) {
+      WriteFailed(h, rc == ENOSPC ? ENOSPC : EIO);
       fuse_reply_err(req, rc == ENOSPC ? ENOSPC : EIO);
     } else {
       fuse_reply_write(req, static_cast<size_t>(n));
@@ -2560,6 +2635,7 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
                    "failed: %s\n", size, static_cast<long long>(off),
                    h->path.c_str(), std::strerror(err));
     }
+    WriteFailed(h, err);
     fuse_reply_err(req, err);
     return;
   }
@@ -2575,11 +2651,19 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
 /** flush: nothing to do (writes are synchronous), or, with a data path in
  *  this process, land the pages and publish the size (close-to-open). */
 void Flush(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
-  if (g_data.publish && fi != nullptr && fi->fh != 0) {
-    fuse_reply_err(req, g_data.publish(reinterpret_cast<Handle *>(fi->fh)->id));
+  if (fi == nullptr || fi->fh == 0) {
+    fuse_reply_err(req, 0);
     return;
   }
-  fuse_reply_err(req, 0);  // writes are synchronous; fsync is durability
+  auto *h = reinterpret_cast<Handle *>(fi->fh);
+  if ((h->flags & O_ACCMODE) == O_RDONLY) {
+    if (g_data.publish) g_data.publish(h->id);  // close-to-open, as before
+    fuse_reply_err(req, 0);
+    return;
+  }
+  // Every close of a write handle of a file that lost acknowledged bytes
+  // reports it (its buffered pages land first, so their failure counts).
+  fuse_reply_err(req, FlushWritten(h));
 }
 
 /** release: close the module handle. */
@@ -2606,12 +2690,17 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   if (g_data.publish) {
     const int prc = g_data.publish(id);
     if (prc != 0) {
+      NoteDataErr(id, prc);
       fuse_reply_err(req, prc);
       return;
     }
   }
-  const int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path));
-  fuse_reply_err(req, rc < 0 ? -rc : rc);
+  int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path));
+  rc = rc < 0 ? -rc : rc;
+  // A data loss stays reported: this sync consumed the cache's report of it.
+  if (rc == ENOSPC || rc == EIO) NoteDataErr(id, rc);
+  if (rc == 0) rc = DataErr(id);
+  fuse_reply_err(req, rc);
 }
 
 /** A directory listing, fetched at opendir (and again on a rewind). */

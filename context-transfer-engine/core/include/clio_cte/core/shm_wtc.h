@@ -390,7 +390,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 15;
+  static constexpr u32 kVersion = 16;
 
   u64 magic_;
   u32 version_;
@@ -431,6 +431,13 @@ struct Root {
    *  read-your-writes guard; remote writes invalidate through the home). */
   std::atomic<u64> local_write_seq_;
   std::atomic<u32> global_rc_;     /**< sticky rc for tags not in TagTable */
+  /** Nonzero while the tier below has no room: a flush of buffered bytes
+   *  failed with a no-space code (#1447). While set, puts are not buffered
+   *  (TryPut answers kMiss) but written through the chain, so each one gets
+   *  the tier's real answer (ENOSPC) instead of an acknowledgement for
+   *  bytes that cannot land. The first such put that succeeds clears it. */
+  std::atomic<u32> tier_full_;
+  u32 tier_full_pad_;
   /** Containers (one per node) whose node is down, as a bitmap of container
    *  ids < 64; written by the runtime on every liveness change. A blob whose
    *  home is down is neither cached nor served here: remote writes
@@ -584,6 +591,25 @@ class View {
   u64 SegSize() const { return seg_size_; }
   /** True when the segment caches metadata only (no blob bytes). */
   bool MdOnly() const { return root_ != nullptr && root_->md_only_ != 0; }
+
+  /**
+   * Whether the tier below is known to be full (see Root::tier_full_).
+   * @return true while puts must be written through instead of buffered
+   */
+  bool TierFull() const {
+    return root_ != nullptr &&
+           root_->tier_full_.load(std::memory_order_acquire) != 0;
+  }
+
+  /**
+   * Latch or clear the tier-full state (runtime side): set when a flush
+   * fails for lack of space, cleared when a written-through put succeeds.
+   * @param full the new state
+   */
+  void SetTierFull(bool full) {
+    if (root_ == nullptr) return;
+    root_->tier_full_.store(full ? 1u : 0u, std::memory_order_release);
+  }
   /** Root accessor (counters, seqs). */
   Root *GetRoot() const { return root_; }
   // ---- Dirty queues (the runtime drains them) -------------------------------
@@ -737,6 +763,14 @@ class View {
   void SetTagError(u32 major, u32 minor, u32 rc);
   /** Return and clear a tag's sticky error (0 = none). */
   u32 TakeTagError(u32 major, u32 minor);
+  /**
+   * Read a tag's sticky flush error without clearing it: close reports a
+   * lost write while the next SyncTag still takes the error (#1447).
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   * @return the first failed flush's rc, or 0
+   */
+  u32 PeekTagError(u32 major, u32 minor);
   /** Forget a tag (DelTag). */
   void DropTag(u32 major, u32 minor);
 

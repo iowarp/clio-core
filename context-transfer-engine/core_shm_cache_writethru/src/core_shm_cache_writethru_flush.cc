@@ -367,6 +367,9 @@ clio::run::TaskResume Runtime::RetryGroup(const std::vector<FlushRecord> &recs,
       HLOG(kError, "core_shm_cache_writethru: flush of {}.{}/{} failed rc={}",
            recs[i].key_.major_, recs[i].key_.minor_, recs[i].key_.name_, rc);
       view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc);
+      // The tier below is full: stop acknowledging buffered puts whose
+      // bytes cannot land either; write them through until one fits (#1447).
+      if (clio::cte::core::PutRcIsNoSpace(rc)) view_.SetTierFull(true);
     }
   }
   CLIO_CO_RETURN;

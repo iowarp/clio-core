@@ -34,9 +34,13 @@
 #include <clio_cte/single_fs/store.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <thread>
 
 namespace clio::cte::single_fs {
 
@@ -83,7 +87,12 @@ Store::Store(const clio::run::PoolId &core, const std::string &fs_name)
 
 int Store::CoreErrno(clio::run::u32 rc) {
   if (rc == 0) return 0;
-  return core::PutRcIsNoSpace(rc) ? ENOSPC : EIO;
+  if (core::PutRcIsNoSpace(rc)) return ENOSPC;
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1) < 16) {
+    std::fprintf(stderr, "single_fs: core rc %u reported as EIO\n", rc);
+  }
+  return EIO;
 }
 
 int Store::Open() {
@@ -354,6 +363,34 @@ int Store::SyncData(u64 ino) {
   core::TagId tag;
   if (DataTag(ino, &tag) != 0) return EIO;
   return SyncTag(tag);
+}
+
+int Store::LandPages(u64 ino, u64 first, u64 last) {
+  core::TagId tag;
+  if (DataTag(ino, &tag) != 0) return EIO;
+  // Fails only when landing stops making progress this long (a stuck
+  // flush), never because a large backlog is still draining.
+  constexpr auto kStall = std::chrono::seconds(30);
+  constexpr int kPollUs = 20;
+  constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
+  for (u64 pg = first; pg <= last; ++pg) {
+    const std::string name = PageName(pg);
+    auto t_progress = std::chrono::steady_clock::now();
+    clio::run::u32 seen = ~0u;
+    for (int polls = 0;; ++polls) {
+      const clio::run::u32 pending = core_.CachedPending(tag, name);
+      if (pending == 0) break;
+      if (pending < seen) {
+        seen = pending;
+        t_progress = std::chrono::steady_clock::now();
+      }
+      if (polls % kKickEveryPolls == 0) core_.KickCacheFlusher();
+      if (std::chrono::steady_clock::now() - t_progress >= kStall) return EIO;
+      std::this_thread::sleep_for(std::chrono::microseconds(kPollUs));
+    }
+  }
+  const clio::run::u32 terr = core_.CachedTagError(tag);
+  return terr == 0 ? 0 : CoreErrno(terr);
 }
 
 int Store::ListDataInodes(std::vector<u64> *out) {

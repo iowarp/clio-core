@@ -178,8 +178,22 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     if (!have_lock) size_mu->unlock();
   }
   std::lock_guard<std::mutex> g(mu_);
-  InodeEnt *e = InodeLocked(ino, &rc);
+  // Its own code: rc still holds why a put failed (ENOSPC on a full store),
+  // which a failed write must report -- this lookup used to overwrite it
+  // with 0, and the write then failed EIO (#1447).
+  int lrc = 0;
+  InodeEnt *e = InodeLocked(ino, &lrc);
+  if (e != nullptr && done < n && rc != 0 && e->data_err == 0) {
+    // With the kernel's writeback cache this write was acknowledged to the
+    // program long ago: keep the failure for every later fsync and close,
+    // not only the fsync whose writeback hit it (#1447).
+    e->data_err = rc;
+  }
   if (e != nullptr && done > 0) {
+    const u64 pf = off / kPageSize, pl = (off + done - 1) / kPageSize;
+    e->ul_first = e->ul_any ? std::min(e->ul_first, pf) : pf;
+    e->ul_last = e->ul_any ? std::max(e->ul_last, pl) : pl;
+    e->ul_any = true;
     if (!reserved) {
       Rec r;  // mtime only: never moves the size
       r.type = kRecSize;
@@ -266,6 +280,13 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   rc = CleanStale(ino, size, hw);
   if (rc == 0) rc = store_.SyncData(ino);
   if (rc == 0) rc = MarkTrimmed(ino, size);
+  if (rc == 0 && size == 0) {
+    // Emptied: the bytes a failed flush lost are gone from the file too.
+    std::lock_guard<std::mutex> g(mu_);
+    int lrc = 0;
+    InodeEnt *e = InodeLocked(ino, &lrc);
+    if (e != nullptr) e->data_err = 0;
+  }
   return rc;
 }
 
@@ -305,10 +326,44 @@ int Fs::Fsync(u64 ino) {
     file = e->rec.attr.type == kTypeFile;
   }
   if (file) {
-    const int rc = store_.SyncData(ino);  // the pages put so far
+    const int rc = SyncDataSticky(ino);  // the pages put so far
     if (rc != 0) return rc;
   }
   return WaitDurable(seq);  // every record that changed the inode
+}
+
+int Fs::SyncDataSticky(u64 ino) {
+  const int rc = store_.SyncData(ino);
+  std::lock_guard<std::mutex> g(mu_);
+  int lrc = 0;
+  InodeEnt *e = InodeLocked(ino, &lrc);
+  if (e == nullptr) return rc;
+  if (rc != 0 && e->data_err == 0) e->data_err = rc;
+  return e->data_err != 0 ? e->data_err : rc;
+}
+
+int Fs::Flush(u64 ino) {
+  bool any = false;
+  u64 first = 0, last = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    int rc = 0;
+    InodeEnt *e = InodeLocked(ino, &rc);
+    if (e == nullptr) return rc;
+    if (e->rec.attr.type != kTypeFile) return 0;
+    any = e->ul_any;
+    first = e->ul_first;
+    last = e->ul_last;
+    e->ul_any = false;
+  }
+  // Land what was written since the last close (no durable sync: fsync's).
+  const int lrc = any ? store_.LandPages(ino, first, last) : 0;
+  std::lock_guard<std::mutex> g(mu_);
+  int rc = 0;
+  InodeEnt *e = InodeLocked(ino, &rc);
+  if (e == nullptr) return lrc;
+  if (lrc != 0 && e->data_err == 0) e->data_err = lrc;
+  return e->data_err;
 }
 
 }  // namespace clio::cte::single_fs

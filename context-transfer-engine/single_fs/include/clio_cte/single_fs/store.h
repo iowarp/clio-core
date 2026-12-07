@@ -237,6 +237,17 @@ class Store {
   int SyncData(u64 ino);
 
   /**
+   * Wait until pages [first, last] of a file, put into the shm cache, have
+   * landed below it, then report a flush of the file that failed. Leaves
+   * the cache's error for the next SyncData. No durable sync.
+   * @param ino the file
+   * @param first first page index
+   * @param last last page index
+   * @return 0, ENOSPC (a full store) or EIO (a failed or stuck flush)
+   */
+  int LandPages(u64 ino, u64 first, u64 last);
+
+  /**
    * The inode numbers that have a data tag (recovery's leak check).
    * @param out receives them
    * @return 0 or EIO

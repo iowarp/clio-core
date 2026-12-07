@@ -406,6 +406,77 @@ class Agent:
             'tail': len(data) % reclen, 'bad_sample': bad_sample,
             'zero_runs': zero_runs[:10], 'nonzero_bad': nonzero_bad}
 
+  def op_write_open_files(self, paths, size, seed, chunk=1 << 20):
+    """Write `size` bytes to each path WITHOUT fsync and keep every fd open
+    (for op_finish_open_files). A write that fails stops that file; its
+    acknowledged bytes are recorded."""
+    files = []
+    for k, p in enumerate(paths):
+      fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      acked, werr = 0, None
+      while acked < size:
+        n = min(chunk, size - acked)
+        try:
+          w = os.write(fd, pattern(seed + k, acked, n))
+        except OSError as e:
+          werr = _err(e)['err']
+          break
+        if w <= 0:
+          werr = 'no progress'
+          break
+        acked += w
+      self.held_fds = getattr(self, 'held_fds', {})
+      self.held_fds[p] = (fd, seed + k, acked)
+      files.append({'path': p, 'acked': acked, 'write_err': werr})
+    return {'files': files}
+
+  def op_finish_open_files(self, fsync_every=2, chunk=1 << 20):
+    """Close the fds op_write_open_files kept (every `fsync_every`-th one is
+    fsync'd first), then read each file's acknowledged bytes back. Returns
+    per file: fsync and close errors, and whether the acknowledged bytes
+    are all there."""
+    out = []
+    held = getattr(self, 'held_fds', {})
+    for i, (p, (fd, seed, acked)) in enumerate(sorted(held.items())):
+      r = {'path': p, 'acked': acked, 'fsync_err': None, 'close_err': None}
+      if fsync_every and i % fsync_every == 0:
+        r['fsynced'] = True
+        try:
+          os.fsync(fd)
+        except OSError as e:
+          r['fsync_err'] = _err(e)['err']
+      try:
+        os.close(fd)
+      except OSError as e:
+        r['close_err'] = _err(e)['err']
+      r['intact'] = self._prefix_intact(p, acked, seed, chunk)
+      out.append(r)
+    self.held_fds = {}
+    return {'files': out}
+
+  def _prefix_intact(self, path, size, seed, chunk):
+    """True when path's first `size` bytes equal pattern(seed)."""
+    try:
+      fd = os.open(path, os.O_RDONLY)
+    except OSError:
+      return False
+    try:
+      # Read the store, not this node's page cache: the pages of a write
+      # the store refused may still sit there, clean, after close.
+      os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+      off = 0
+      while off < size:
+        n = min(chunk, size - off)
+        if _compare(sr._pread_full(fd, n, off), pattern(seed, off, n),
+                    off) is not None:
+          return False
+        off += n
+      return True
+    except OSError:
+      return False
+    finally:
+      os.close(fd)
+
   def op_verify_file(self, path, size, seed, chunk=1 << 20):
     """Read path; check size and content against pattern(seed)."""
     st = os.stat(path)
