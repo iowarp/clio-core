@@ -31,8 +31,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifndef WRPCTE_CORE_DATA_ORGANIZER_DATA_ORGANIZER_H_
-#define WRPCTE_CORE_DATA_ORGANIZER_DATA_ORGANIZER_H_
+#ifndef CLIO_CTE_DATA_REORGANIZER_POLICIES_DATA_ORGANIZER_H_
+#define CLIO_CTE_DATA_REORGANIZER_POLICIES_DATA_ORGANIZER_H_
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_tasks.h>
@@ -41,21 +41,27 @@
 #include <string>
 #include <vector>
 
-// Data organizer interface + factory (issue #738). Each organization POLICY
-// lives in its own header/source pair in this directory (e.g.
-// frecency_organizer.h) — add a new policy by adding a new pair and
+// Data organizer (policy) interface + factory (issue #738). Each organization
+// POLICY lives in its own header/source pair in this directory (e.g.
+// frecency_organizer.h) -- add a new policy by adding a new pair and
 // registering it in DataOrganizerFactory::Get
-// (src/data_organizer/data_organizer.cc).
+// (src/policies/data_organizer.cc). Policies run inside the data reorganizer
+// chimod and reach the CTE core only through its Runtime helpers.
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
+
+// Blob and time types are the CTE core's.
+using clio::cte::core::GetCurrentTimeNs;
+using clio::cte::core::TagId;
+using clio::cte::core::Timestamp;
 
 // Forward declaration — organizers hold only a Runtime* in their interface;
-// the implementations (src/data_organizer/*.cc) include core_runtime.h.
+// the implementations (src/policies/*.cc) include data_reorganizer_runtime.h.
 class Runtime;
 
 /**
- * A read-only snapshot of one blob's organizer-relevant metadata, taken by
- * Runtime::CollectOrganizerBlobStats. Organizers score blobs from this
+ * A read-only snapshot of one blob's organizer-relevant metadata, taken from
+ * the core by Runtime::CollectOrganizerBlobStats. Organizers score blobs from this
  * snapshot instead of holding references into the live blob map, so the
  * (potentially long) rescoring loop never pins map entries across co_awaits.
  */
@@ -81,12 +87,12 @@ struct OrganizerBlobStat {
 /**
  * Abstract data organizer (issue #738).
  *
- * A DataOrganizer is the CTE's internal, periodically-driven reorganization
- * engine. The periodic DynamicReorganize task delegates each firing to
- * Reorganize(), which owns ALL organization logic: deciding which blobs to
- * rescore (event queues, access statistics, model-driven prefetching, ...)
- * and applying the new scores through the server's ReorganizeBlob logic
- * directly — it must NOT spawn per-blob ReorganizeBlobTasks.
+ * A DataOrganizer is the data reorganizer's periodically-driven policy engine.
+ * The periodic ReorganizePass task delegates each firing to Reorganize(),
+ * which owns ALL organization logic: deciding which blobs to rescore (event
+ * queues, access statistics, model-driven prefetching, ...) and applying the
+ * new scores through Runtime::ApplyScore, one serial core task per blob that
+ * actually changes.
  *
  * Reorganize is a coroutine (returns TaskResume) so implementations can
  * CLIO_CO_AWAIT the server's data-movement helpers without blocking the
@@ -124,6 +130,6 @@ class DataOrganizerFactory {
   static std::unique_ptr<DataOrganizer> Get(const std::string &name);
 };
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer
 
-#endif  // WRPCTE_CORE_DATA_ORGANIZER_DATA_ORGANIZER_H_
+#endif  // CLIO_CTE_DATA_REORGANIZER_POLICIES_DATA_ORGANIZER_H_

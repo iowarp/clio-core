@@ -1,7 +1,7 @@
 <!--
 title: CTE core module
 heading: CTE <em>core</em>
-description: Reference for the Context Transfer Engine core module: tags, blobs, scores, storage targets, its operations, configuration keys, placement and organizer hooks, and how the other CTE modules attach to it.
+description: Reference for the Context Transfer Engine core module: tags, blobs, scores, storage targets, its operations, configuration keys, placement hooks, and how the other CTE modules attach to it.
 eyebrow: Modules · Context Transfer Engine
 lede: The core module is the storage engine every other CTE module ends at. It owns the tag and blob namespace, registers the storage tiers as targets, places each blob by its score, and executes every put, get, delete, query and reorganize. This page is the reference for using and configuring it; the internals are on the design page.
 facts: Module | clio_cte_core ; Pool | 512.0 (kCtePoolId) ; Source | context-transfer-engine/core ; Python | clio_cte_core_ext
@@ -169,9 +169,9 @@ the <code>Tag</code> wrapper adds blocking convenience calls.</p>
   <strong>GetBlobInfo</strong> (score, size, blocks and targets) and
   <strong>GetResidency</strong>.</li>
   <li><strong>ReorganizeBlob</strong> sets a new score and moves the blob
-  to the tier that score selects. <strong>ReorganizeHint</strong> passes a
-  phase hint to the data organizer. <strong>Evict</strong> frees the
-  lowest-scored blobs off a tier.</li>
+  to the tier that score selects. The phase hint (<strong>ReorganizeHint</strong>)
+  now lives on the separate data reorganizer module, not the core.
+  <strong>Evict</strong> frees the lowest-scored blobs off a tier.</li>
   <li><strong>Pod</strong> variants of put, get and reorganize, and batched
   multi-put, multi-get and multi-score forms, exist for GPU callers with
   fixed-length names.</li>
@@ -189,8 +189,6 @@ the <code>Tag</code> wrapper adds blocking convenience calls.</p>
   <strong>TemporalSearch</strong> returns blobs whose last-modified time
   falls in an inclusive range, filtered by tag and blob patterns and
   sorted by timestamp.</li>
-  <li><strong>PollTelemetryLog</strong> returns telemetry records newer
-  than a given logical time.</li>
 </ul>
 
 <h2 id="api">Client API</h2>
@@ -215,7 +213,7 @@ Blob payloads are <code>bytes</code>. The <code>Tag</code> class binds
 PutBlob, GetBlob, GetBlobScore, GetBlobSize, GetContainedBlobs,
 ReorganizeBlob and GetTagId; the <code>Client</code> class adds DelBlob,
 RegisterTarget, TagQuery, BlobQuery, SemanticSearch, TemporalSearch,
-PollTelemetryLog, the conditional and deferred puts, and the asynchronous
+the conditional and deferred puts, and the asynchronous
 forms, which return a future with <code>wait</code>, <code>done</code> and
 <code>result</code>. All blocking calls release the GIL.</p>
 <pre data-label="python">
@@ -306,21 +304,21 @@ suffixes from <code>k</code> to <code>p</code> (powers of 1024).</p>
   to the first live successor, which serves the replication module's
   remote copy.</li>
 </ul>
-<h3>dpe and organizer</h3>
+<h3>dpe</h3>
 <ul>
   <li><code>dpe.dpe_type</code>: <code>max_bw</code> (default),
   <code>round_robin</code> or <code>random</code>.</li>
-  <li><code>organizer</code> (top level of the entry, not under performance):
-  <code>none</code> (default), <code>frecency</code>, <code>grayscott</code>,
-  <code>cyclic</code>, <code>scatter</code> or <code>hotset</code>.
-  <code>organizer_tasks</code> (1) periodic replicas partition the blob
-  space; <code>organizer_period_ms</code> (5000) is the round period.</li>
 </ul>
+<p>The organizer keys (<code>organizer</code>, <code>organizer_tasks</code>,
+<code>organizer_period_ms</code>) are no longer read from the core entry.
+They belong to the separate <code>clio_cte_data_reorganizer</code> compose
+entry (pool 571.0, <code>core_pool_id</code> 512.0), which runs the periodic
+rescoring (see the data reorganizer module, <code>clio_cte_data_reorganizer</code>).</p>
 <p>The config class can also load a standalone CTE configuration file
 from the path in <code>CLIO_SERVER_CONF</code>; an unset variable means
 built-in defaults, not an error.</p>
 
-<h2 id="hooks">Placement and organizer hooks</h2>
+<h2 id="hooks">Placement hooks</h2>
 <p>Two policy interfaces are pluggable without touching the data path.</p>
 <ul>
   <li><strong>Data placement engine.</strong> <code>DataPlacementEngine::SelectTargets</code>
@@ -330,15 +328,14 @@ built-in defaults, not an error.</p>
   are registered in <code>DpeFactory::CreateDpe</code>. The
   <a href="/design/placement.html">placement page</a> describes how
   <code>max_bw</code> uses the score and capacity.</li>
-  <li><strong>Data organizer.</strong> <code>DataOrganizer::Reorganize</code>
-  in <code>include/clio_cte/core/data_organizer/data_organizer.h</code> is
-  a coroutine called by each periodic DynamicReorganize task. It receives
-  a read-only snapshot per blob (score, last read and write, access count,
-  size) and applies new scores through the runtime's reorganize logic.
-  Policies are registered in <code>DataOrganizerFactory::Get</code>. With
-  <code>organizer: none</code> no periodic task is spawned and placement
-  changes only through explicit ReorganizeBlob calls.</li>
 </ul>
+<p>The data organizer policies (<code>DataOrganizer::Reorganize</code>,
+registered in <code>DataOrganizerFactory::Get</code>) are not part of the
+core. They live in the <code>clio_cte_data_reorganizer</code> chimod under
+<code>context-transfer-engine/data_reorganizer/</code>, which calls the
+core's ReorganizeBlob to apply new scores. With <code>organizer: none</code>
+in that module's entry, no periodic task runs and placement changes only
+through explicit ReorganizeBlob calls.</p>
 
 <h2 id="attach">How other modules attach</h2>
 <p>Every interposer derives from <code>CoreInterposer</code> in

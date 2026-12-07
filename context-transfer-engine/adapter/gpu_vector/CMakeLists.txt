@@ -28,6 +28,27 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
 # benchmarks: a ~benchmark Spack build (or any -DCLIO_CORE_ENABLE_BENCHMARKS=OFF
 # configure) still compiled all 32 of these, and on the spack (cuda) CI job
 # clang 22 crashed compiling clio_lammps_md_paged_bench for sm_89.
+# gv_collect_targets(<dir> <out_var>)
+#
+# Appends to <out_var> every executable and library target defined in <dir>
+# or any of its subdirectories (BUILDSYSTEM_TARGETS is per-directory, so the
+# walk recurses through SUBDIRECTORIES).
+function(gv_collect_targets dir out_var)
+  get_property(_tgts DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+  set(_found ${${out_var}})
+  foreach(_t IN LISTS _tgts)
+    get_target_property(_type ${_t} TYPE)
+    if(_type MATCHES "EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY")
+      list(APPEND _found ${_t})
+    endif()
+  endforeach()
+  get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+  foreach(_d IN LISTS _subdirs)
+    gv_collect_targets("${_d}" _found)
+  endforeach()
+  set(${out_var} ${_found} PARENT_SCOPE)
+endfunction()
+
 if(CLIO_CORE_ENABLE_BENCHMARKS)
   add_subdirectory(benchmark)
 endif()
@@ -65,26 +86,6 @@ set(GV_ALL_KNOWN_BROKEN
     clio_grayscott_paged_bench
     clio_gmx_paged_bench)
 
-# gv_collect_targets(<dir> <out_var>)
-#
-# Appends to <out_var> every executable and library target defined in <dir>
-# or any of its subdirectories (BUILDSYSTEM_TARGETS is per-directory, so the
-# walk recurses through SUBDIRECTORIES).
-function(gv_collect_targets dir out_var)
-  get_property(_tgts DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
-  set(_found ${${out_var}})
-  foreach(_t IN LISTS _tgts)
-    get_target_property(_type ${_t} TYPE)
-    if(_type MATCHES "EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY")
-      list(APPEND _found ${_t})
-    endif()
-  endforeach()
-  get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
-  foreach(_d IN LISTS _subdirs)
-    gv_collect_targets("${_d}" _found)
-  endforeach()
-  set(${out_var} ${_found} PARENT_SCOPE)
-endfunction()
 
 set(_gv_all_targets)
 gv_collect_targets("${CMAKE_CURRENT_SOURCE_DIR}" _gv_all_targets)

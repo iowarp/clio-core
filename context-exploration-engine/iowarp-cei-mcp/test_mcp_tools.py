@@ -228,16 +228,6 @@ async def main():
             else:
                 results["FAIL"].append("blob_query")
             
-            result = await test_tool(session, "poll_telemetry_log", {
-                "minimum_logical_time": 0
-            }, expected_fields=["minimum_logical_time", "entries", "count"])
-            if result == "EXPECTED_FAILURE":
-                results["EXPECTED_FAILURE"].append("poll_telemetry_log")
-            elif result:
-                results["PASS"].append("poll_telemetry_log")
-            else:
-                results["FAIL"].append("poll_telemetry_log")
-            
             result = await test_tool(session, "reorganize_blob", {
                 "tag_id_major": 0,
                 "tag_id_minor": 0,

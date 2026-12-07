@@ -229,6 +229,7 @@ inline bool CoreControlTaskStats(clio::run::u32 method,
       return true;
     case Method::kBlobQuery:
     case Method::kListLocalBlobs:
+    case Method::kListBlobStats:
       *stat = cost::Fixed(300, 400.0f);  // regex over tags AND their blobs
       return true;
     case Method::kSemanticSearch:
@@ -265,12 +266,6 @@ inline bool CoreControlTaskStats(clio::run::u32 method,
     case Method::kPodReorganizeBlob:
       // Re-place one blob; the copy itself runs as bdev subtasks.
       *stat = cost::Fixed(30, 100.0f);
-      return true;
-    case Method::kDynamicReorganize:
-      *stat = cost::Fixed(100, 200.0f);  // periodic organizer pass
-      return true;
-    case Method::kPollTelemetryLog:
-      *stat = cost::Fixed(20, 30.0f);  // drain the telemetry ring
       return true;
     case Method::kCreate:
       *stat = cost::ContainerCreate();
@@ -314,7 +309,6 @@ inline bool CoreMetadataTaskStats(clio::run::u32 method,
       return true;
     case Method::kListTargets:
     case Method::kSetDurability:
-    case Method::kReorganizeHint:
     case Method::kMonitor:
       *stat = cost::Fixed(5, 10.0f);  // read or flip one in-memory field
       return true;

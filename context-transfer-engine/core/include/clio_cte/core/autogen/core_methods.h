@@ -29,7 +29,6 @@ GLOBAL_CROSS_CONST clio::run::u32 kReorganizeBlob = 17;
 GLOBAL_CROSS_CONST clio::run::u32 kDelBlob = 18;
 GLOBAL_CROSS_CONST clio::run::u32 kDelTag = 19;
 GLOBAL_CROSS_CONST clio::run::u32 kGetTagSize = 20;
-GLOBAL_CROSS_CONST clio::run::u32 kPollTelemetryLog = 21;
 GLOBAL_CROSS_CONST clio::run::u32 kGetBlobScore = 22;
 GLOBAL_CROSS_CONST clio::run::u32 kGetBlobSize = 23;
 GLOBAL_CROSS_CONST clio::run::u32 kGetContainedBlobs = 24;
@@ -52,9 +51,6 @@ GLOBAL_CROSS_CONST clio::run::u32 kGetNumAliases = 42;
 GLOBAL_CROSS_CONST clio::run::u32 kPodPutBlob = 43;
 GLOBAL_CROSS_CONST clio::run::u32 kPodGetBlob = 44;
 GLOBAL_CROSS_CONST clio::run::u32 kPodReorganizeBlob = 45;
-
-// Periodic internal data-organizer driver (issue #738)
-GLOBAL_CROSS_CONST clio::run::u32 kDynamicReorganize = 46;
 
 // Score-driven capacity eviction: free the lowest-score blobs off a tier
 // (targets with score >= min) until a byte budget is reclaimed.
@@ -97,12 +93,6 @@ GLOBAL_CROSS_CONST clio::run::u32 kPodMultiPutBlob = 51;
 GLOBAL_CROSS_CONST clio::run::u32 kPodMultiGetBlob = 52;
 GLOBAL_CROSS_CONST clio::run::u32 kPodMultiScore = 53;
 
-// Organizer phase hint (issue: ReorganizeHint). A single integer the
-// application sets to tell the data organizer which phase of its algorithm
-// it is in; stored per container as Runtime::organizer_hint_ and read by
-// DataOrganizer::Reorganize through Runtime::OrganizerHint(). Broadcast.
-GLOBAL_CROSS_CONST clio::run::u32 kReorganizeHint = 54;
-
 // Batched, broadcast tag-NAME maintenance (add / remove / rename a name,
 // set the root) for tags whose data and ids are owned elsewhere -- the
 // filesystem chimod publishes its namespace here so tag search sees paths.
@@ -128,7 +118,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kMultiDelBlob = 60;
 GLOBAL_CROSS_CONST clio::run::u32 kMultiDelTag = 61;
 
 GLOBAL_CROSS_CONST clio::run::u32 kCowLink = 62;
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 63;
+// Read-only blob placement/access snapshot, hash-sliced by shard (data
+// reorganizer policy input). Local per container.
+GLOBAL_CROSS_CONST clio::run::u32 kListBlobStats = 63;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 64;
 
 inline const std::vector<std::string>& GetMethodNames() {
   static const std::vector<std::string> names = [] {
@@ -147,7 +140,6 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[18] = "DelBlob";
     v[19] = "DelTag";
     v[20] = "GetTagSize";
-    v[21] = "PollTelemetryLog";
     v[22] = "GetBlobScore";
     v[23] = "GetBlobSize";
     v[24] = "GetContainedBlobs";
@@ -166,6 +158,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[55] = "UpdateTagNames";
     v[56] = "SyncTag";
     v[57] = "ListLocalBlobs";
+    v[63] = "ListBlobStats";
     v[58] = "TagXattr";
     v[59] = "SetDurability";
     v[41] = "GetCapacity";
@@ -173,7 +166,6 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[43] = "PodPutBlob";
     v[44] = "PodGetBlob";
     v[45] = "PodReorganizeBlob";
-    v[46] = "DynamicReorganize";
     v[47] = "Evict";
     v[48] = "MultiPutBlob";
     v[60] = "MultiDelBlob";

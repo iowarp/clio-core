@@ -26,24 +26,27 @@ are below it.
 
 ## The three levers
 
-1. **A `DataOrganizer`** in the CTE core factory: a periodic coroutine that
-   sees every page's stats (`OrganizerBlobStat`: current score, last read,
-   last modified, access count, size) and rescores them
-   (`ReorganizeBlobInternal`).
-2. **`ReorganizeHint(int)`** from host code: the application tells the
-   organizer which *phase* it is in. The integer is opaque to the core; the
+1. **A `DataOrganizer`** in the `clio_cte_data_reorganizer` chimod (not the
+   CTE core): a periodic coroutine that sees every page's stats
+   (`OrganizerBlobStat`: current score, last read, last modified, access
+   count, size) and rescores them (`ReorganizeBlobInternal`, which calls the
+   core's ReorganizeBlob).
+2. **`ReorganizeHint(int)`** on the data reorganizer client
+   (`clio::cte::data_reorganizer::Client`, method 10): the application tells
+   the organizer which *phase* it is in. The integer is opaque to the core; the
    organizer reads it with `server->OrganizerHint()`.
 3. **Device-side prefetch**: a kernel raises the score of pages it is about to
    need (`PodMultiScore`, `PrefetchPolicy` in `gpu_vector/prefetch.h`). For
    lookahead within a pass; use the organizer for decisions across passes.
 
-Where things are: `context-transfer-engine/core/include/clio_cte/core/data_organizer/data_organizer.h`
-(interface, factory, `OrganizerBlobStat`), `core/src/data_organizer/data_organizer.cc`
-(factory registration), `frecency_organizer.{h,cc}` (reference implementation:
+Where things are: `context-transfer-engine/data_reorganizer/include/clio_cte/data_reorganizer/policies/data_organizer.h`
+(interface, factory, `OrganizerBlobStat`), `data_reorganizer/src/policies/data_organizer.cc`
+(factory registration), `policies/frecency_organizer.{h,cc}` (reference implementation:
 recency blended with saturating frequency), `Runtime::CollectOrganizerBlobStats`,
-`Runtime::ReorganizeBlobInternal`, `Runtime::OrganizerHint` (`core_runtime.{h,cc}`).
+`Runtime::ReorganizeBlobInternal`, `Runtime::OrganizerHint` (`data_reorganizer_runtime.{h,cc}`).
 Config: `organizer`, `organizer_tasks`, `organizer_period_ms` under the
-`clio_cte_core` compose entry.
+`clio_cte_data_reorganizer` compose entry (pool 571.0, `core_pool_id` 512.0),
+not the `clio_cte_core` entry.
 
 ## Workflow
 
@@ -78,13 +81,15 @@ clio::run::TaskResume MyOrganizer::Reorganize(Runtime *server, clio::run::u32 re
   CLIO_CO_RETURN;
 }
 ```
-Register the name in `DataOrganizerFactory::Get`, add the source to the CTE
-core CMakeLists, document new config keys. Phase hints when the application
-knows something stats cannot show: `CLIO_CTE_CLIENT->ReorganizeHint(k)` at the
-boundary, with a small enum of meanings written next to the organizer.
+Register the name in `DataOrganizerFactory::Get` and in `IsKnownOrganizerName`
+(`data_reorganizer_tasks.h`), add the source to the data reorganizer
+CMakeLists, document new config keys. Phase hints when the application
+knows something stats cannot show: the `ReorganizeHint(k)` call on the data
+reorganizer client at the boundary, with a small enum of meanings written next
+to the organizer.
 
 **4. Prove it, single node, with tiers.** Two or three tiers with a fast tier
-smaller than the working set; A/B against `organizer: none`, same input;
+smaller than the working set; A/B against `organizer: none` in the reorganizer entry, same input;
 report faults, evictions, wall time. Cover a regime the policy should help
 and one it should not. A run with zero evictions proves nothing about
 placement.
@@ -119,7 +124,7 @@ placement.
 - **Recency is an anti-signal for cyclic sweeps**: the most recently touched
   page is the one furthest from its next use. A frecency policy's scores top
   out near 0.85 and never clear a 1.0 tier.
-- `organizer_tasks` replicas partition pages by name hash: a policy needing a
+- `organizer_tasks` replicas (in the `clio_cte_data_reorganizer` entry) partition pages by name hash: a policy needing a
   global view ("top-k hottest") must not assume it sees every page.
 - Task structs are ABI: rebuild everything after touching one. Never log in
   lock paths; the organizer runs on a worker thread.

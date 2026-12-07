@@ -128,9 +128,11 @@ bytes to match. A move does the following:</p>
   shutdown waits for them instead of tearing a blob in half.</li>
 </ul>
 
-<h2 id="organizer">The data organizer</h2>
-<p>The organizer is an optional background policy that rescores blobs
-automatically. It is <strong>off by default</strong>. When enabled, one or
+<h2 id="organizer">The data reorganizer</h2>
+<p>The data reorganizer is an optional background policy that rescores blobs
+automatically. It lives in a separate chimod, <code>clio_cte_data_reorganizer</code>
+(pool 571.0), not in the CTE core. The core only supplies the score-to-tier
+movement (<code>ReorganizeBlob</code>). It is <strong>off by default</strong>. When enabled, one or
 more periodic tasks each take a hash partition of all blobs and rescore
 them in turn, reorganizing those whose score changes. Five policies are
 built in:</p>
@@ -228,7 +230,7 @@ blobs.</p>
   <tr><td><code>performance.flush_data_min_persistence</code></td><td>1</td><td>The persistence level flushes and syncs aim for.</td></tr>
   <tr><td><code>performance.fsync_mode</code></td><td><code>durable</code></td><td><code>deferred</code> makes fsync return immediately.</td></tr>
   <tr><td><code>performance.stat_targets_period_ms</code></td><td>1000</td><td>How fresh capacity and health figures are.</td></tr>
-  <tr><td><code>organizer</code>, <code>organizer_tasks</code>, <code>organizer_period_ms</code></td><td>none, 1, 5000</td><td>Background rescoring. These keys sit at the top level of the CTE pool entry.</td></tr>
+  <tr><td><code>organizer</code>, <code>organizer_tasks</code>, <code>organizer_period_ms</code></td><td>none, 1, 5000</td><td>Background rescoring. These keys belong to the <code>clio_cte_data_reorganizer</code> compose entry, not the core entry.</td></tr>
 </table>
 
 <h2 id="tradeoffs">Tradeoffs at a glance</h2>
@@ -236,7 +238,7 @@ blobs.</p>
   <tr><th>Decision</th><th>Buys</th><th>Costs</th></tr>
   <tr><td>Operator scores rank tiers</td><td class="good">Predictable placement. A misprediction cannot demote the cache tier.</td><td class="cost">A mis-scored tier is followed exactly as configured.</td></tr>
   <tr><td>Copy-based moves under the write token</td><td class="good">Moves are atomic and failure-safe.</td><td class="cost">Readers of that blob wait during the move, and the blob briefly needs twice the space.</td></tr>
-  <tr><td>Organizer off by default</td><td class="good">No surprise migrations stealing bandwidth from short jobs.</td><td class="cost">Cold data stays on the fast tier unless something demotes it.</td></tr>
+  <tr><td>Data reorganizer off by default</td><td class="good">No surprise migrations stealing bandwidth from short jobs.</td><td class="cost">Cold data stays on the fast tier unless something demotes it.</td></tr>
   <tr><td>Eviction only of droppable data, only on demand</td><td class="good">Authoritative data is never silently discarded.</td><td class="cost">A full tier of authoritative data returns "no space" instead of spilling, and each pass is a full scan.</td></tr>
   <tr><td>Periodic flush plus explicit sync</td><td class="good">Writes run at RAM speed, with durability on request.</td><td class="cost">Between flushes, data on volatile tiers exists only in memory.</td></tr>
 </table>

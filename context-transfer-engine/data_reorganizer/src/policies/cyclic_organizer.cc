@@ -31,8 +31,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <clio_cte/core/data_organizer/cyclic_organizer.h>
-#include <clio_cte/core/core_runtime.h>
+#include <clio_cte/data_reorganizer/policies/cyclic_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +40,7 @@
 #include <string>
 #include <vector>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 bool CyclicDataOrganizer::PageOf(const std::string &blob_name,
                                  clio::run::u64 &out) {
@@ -81,8 +81,9 @@ clio::run::TaskResume CyclicDataOrganizer::Reorganize(
 #endif
   CLIO_TASK_BODY_BEGIN
   std::vector<OrganizerBlobStat> stats;
-  server->CollectOrganizerBlobStats(replica_id, stats);
-  const clio::run::u64 fast_bytes = server->FastTierCapacityBytes();
+  CLIO_CO_AWAIT(server->CollectOrganizerBlobStats(replica_id, stats));
+  clio::run::u64 fast_bytes = 0;
+  CLIO_CO_AWAIT(server->FastTierCapacityBytes(fast_bytes));
   if (fast_bytes == 0 || stats.empty()) {
     CLIO_CO_RETURN;
   }
@@ -105,8 +106,7 @@ clio::run::TaskResume CyclicDataOrganizer::Reorganize(
     if (std::fabs(kHotScore - stat.score_) < kEpsilon) { ++n_hot; continue; }
     if (promoted_bytes_ + stat.size_ > budget) { ++n_full; continue; }
     clio::run::u32 rc = 0;
-    CLIO_CO_AWAIT(server->ReorganizeBlobInternal(stat.tag_id_, stat.blob_name_,
-                                                 kHotScore, rc));
+    CLIO_CO_AWAIT(server->ApplyScore(stat, kHotScore, rc));
     if (rc != 0) { ++n_fail; continue; }
     promoted_bytes_ += stat.size_;
     ++n_promo;
@@ -121,4 +121,4 @@ clio::run::TaskResume CyclicDataOrganizer::Reorganize(
   CLIO_TASK_BODY_END
 }
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer

@@ -30,7 +30,6 @@ The core Context Interface operations as defined in `test_bindings.py`:
 
 - **tag_query**: Query tags by regex pattern
 - **blob_query**: Query blobs by tag and blob regex patterns  
-- **poll_telemetry_log**: Poll telemetry log with time filter
 - **reorganize_blob**: Reorganize blob placement with new score
 
 ### Runtime Management
@@ -127,7 +126,7 @@ python3 -c "import clio_cte_core_ext as cte; print('✅ CTE bindings available')
 ## Important: CTE Runtime Initialization
 
 **CRITICAL**: Query and reorganization functions (`tag_query`, `blob_query`, 
-`poll_telemetry_log`, `reorganize_blob`) require CTE runtime to be initialized 
+`reorganize_blob`) require CTE runtime to be initialized 
 before use. Without runtime initialization, these functions will cause a 
 segmentation fault that crashes the server process.
 
@@ -138,7 +137,6 @@ segmentation fault that crashes the server process.
 **Runtime-dependent functions** (require initialization):
 - `tag_query` - Query tags
 - `blob_query` - Query blobs  
-- `poll_telemetry_log` - Poll telemetry
 - `reorganize_blob` - Reorganize blobs
 
 ## Usage with MCP Clients

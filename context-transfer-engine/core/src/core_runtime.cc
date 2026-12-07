@@ -653,14 +653,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Get IPC manager for later use
   auto *ipc_manager = CLIO_IPC;
 
-  // Initialize telemetry ring buffer using unique_ptr with CTP_MALLOC
-  telemetry_log_ = std::make_unique<
-      ctp::ipc::circular_mpsc_ring_buffer<CteTelemetry, ctp::ipc::MallocAllocator>>(
-      CTP_MALLOC, kTelemetryRingSize);
-
   // Initialize atomic counters
   next_tag_id_minor_ = 1;
-  telemetry_counter_ = 0;
 
   // Initialize WAL vectors (will be opened later if metadata_log_path is set)
   blob_txn_logs_.clear();
@@ -944,28 +938,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // The core moves no data between durability classes (a core is uniform),
   // so there is no periodic data flush and no stop-time flush here: both
   // belong to the write-back cache module above the cores. The stop hook
-  // only quiesces the organizer's tier moves.
+  // only quiesces the tier moves of the data reorganizer module above.
   RegisterStopHook();
-
-  // Build the internal data organizer and spawn its periodic
-  // DynamicReorganize drivers (issue #738). One periodic task per configured
-  // replica; each replica organizes a disjoint hash partition of the blob
-  // space so the work parallelizes instead of duplicating.
-  organizer_ = DataOrganizerFactory::Get(config_.organizer_.name_);
-  if (organizer_ && config_.organizer_.period_ms_ > 0) {
-    clio::run::u32 num_organizer_tasks =
-        std::max(1u, config_.organizer_.organizer_tasks_);
-    HLOG(kInfo,
-         "Starting {} periodic DynamicReorganize task(s), organizer={}, "
-         "period {} ms",
-         num_organizer_tasks, organizer_->GetName(),
-         config_.organizer_.period_ms_);
-    for (clio::run::u32 replica_id = 0; replica_id < num_organizer_tasks;
-         ++replica_id) {
-      client_.AsyncDynamicReorganize(clio::run::PoolQuery::Local(), replica_id,
-                                     config_.organizer_.period_ms_ * 1000.0);
-    }
-  }
 
   // Re-serialize the params back into chimod_params_ (a
   // clio::run::priv::string) so the client's GetParams() sees the OUT
@@ -1446,8 +1420,8 @@ clio::run::PoolQuery Runtime::ScheduleTask(const clio::run::shared_ptr<clio::run
     // A caller that wants the cluster-wide answer passes Broadcast explicitly.
     case Method::kGetContainedBlobs:
     case Method::kBlobQuery:
+    case Method::kListBlobStats:
     case Method::kEvict:
-    case Method::kReorganizeHint:
       return clio::run::PoolQuery::Local();
 
     default:
@@ -2084,8 +2058,6 @@ clio::run::TaskResume Runtime::GetOrCreateTag(
           tag_info_ptr->fault_params_ = task->fault_params_;
         }
         task->tag_size_ = tag_info_ptr->total_size_;
-        LogTelemetry(CteOp::kGetOrCreateTag, 0, 0, tag_id,
-                     tag_info_ptr->last_modified_, now);
       }
     }
     // COPY-ON-WRITE registration (lazy checkpoint). Only the name owner gets
@@ -2140,6 +2112,7 @@ clio::run::TaskResume Runtime::GetTargetInfo(clio::run::shared_ptr<GetTargetInfo
     task->bytes_written_ = target_ptr->bytes_written_;
     task->ops_read_ = target_ptr->ops_read_;
     task->ops_written_ = target_ptr->ops_written_;
+    task->capacity_ = target_ptr->max_capacity_;
 
     task->return_code_ = 0;  // Success
 
@@ -2611,7 +2584,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     old_blob_size = blob_info_ptr->GetTotalSize();
     // kCtePutAppend: the write position is the blob's size as it stands under
     // the token, read just above. The caller's offset_ input is ignored. Every
-    // later use of `offset` (extend, hole fill, modify, WAL, telemetry, size
     // accounting, generation stamp, SLOW-PUT) sees this resolved value.
     if (task->flags_ & kCtePutAppend) {
       offset = old_blob_size;
@@ -2964,7 +2936,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    // Update compression metadata (provenance/telemetry; see BlobInfo).
     // Unconditional like the fields themselves (unified Context layout).
     blob_info_ptr->compress_lib_ = context.compress_lib_;
     blob_info_ptr->compress_preset_ = context.compress_preset_;
@@ -3062,8 +3033,6 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    LogTelemetry(CteOp::kPutBlob, offset, size, tag_id, now,
-                 blob_info_ptr->last_read_);
     // issue #886 distributed coherence: a primary write invalidates every
     // registered remote cached copy BEFORE the put completes, so after an
     // acked write no node can serve its stale cache — its next read misses
@@ -3950,9 +3919,6 @@ clio::run::TaskResume Runtime::GetBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       }
     }
 
-    // Log telemetry and success messages after releasing lock
-    LogTelemetry(CteOp::kGetBlob, offset, size, tag_id,
-                 blob_info_ptr->last_modified_, now);
 
     task->return_code_ = 0;
 
@@ -5120,78 +5086,6 @@ clio::run::TaskResume Runtime::PodMultiScore(
   CLIO_CO_RETURN;
 }
 
-// Periodic internal data-organizer driver (issue #738). All organization
-// logic lives in the configured DataOrganizer; this handler only delegates.
-clio::run::TaskResume Runtime::DynamicReorganize(
-    clio::run::shared_ptr<DynamicReorganizeTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  // A stopping runtime starts no new moves (#1137).
-  if (organizer_ && !stopping_.load(std::memory_order_acquire)) {
-    CLIO_CO_AWAIT(organizer_->Reorganize(this, task->replica_id_));
-  }
-  task->return_code_ = 0;
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-void Runtime::CollectOrganizerBlobStats(clio::run::u32 replica_id,
-                                        std::vector<OrganizerBlobStat> &out) {
-  clio::run::u32 num_replicas =
-      std::max(1u, config_.organizer_.organizer_tasks_);
-  std::hash<std::string> hasher;
-  tag_blob_name_to_info_.for_each(
-      [&](const std::string &key,
-          const std::shared_ptr<BlobInfo> &blob_info_sp) {
-        const BlobInfo &blob_info = *blob_info_sp;
-        // Skip empty blobs (nothing to move) and blobs owned by another
-        // organizer replica. The key hash partitions the blob space
-        // disjointly across the `organizer_tasks` periodic replicas.
-        if (blob_info.blocks_.empty()) return;
-        // Skip blobs whose access timestamps have not been written yet. A
-        // BlobInfo is constructed with last_modified_/last_read_ zeroed and
-        // stamped shortly after (PutBlobImpl), so a periodic organizer round
-        // can observe one in between. Scoring it would treat the zero as a
-        // real timestamp and derive an age from the steady_clock epoch — see
-        // the sentinel note in FrecencyDataOrganizer::ComputeScore (#792).
-        // Skipping costs nothing: the next round rescores it correctly.
-        if (blob_info.last_modified_ == 0 && blob_info.last_read_ == 0) return;
-        if (num_replicas > 1 && (hasher(key) % num_replicas) != replica_id) {
-          return;
-        }
-
-        OrganizerBlobStat stat;
-        stat.blob_name_ = blob_info.blob_name_.str();
-        stat.score_ = blob_info.score_;
-        stat.last_modified_ = blob_info.last_modified_;
-        stat.last_read_ = blob_info.last_read_;
-        stat.access_count_ = blob_info.access_count_;
-        stat.size_ = blob_info.GetTotalSize();
-
-        // Parse tag_id from the composite key "major.minor.blob_name"
-        // (same scheme FlushData uses).
-        size_t first_dot = key.find('.');
-        size_t second_dot = key.find('.', first_dot + 1);
-        if (first_dot == std::string::npos ||
-            second_dot == std::string::npos) {
-          return;
-        }
-        stat.tag_id_.major_ =
-            static_cast<clio::run::u32>(std::stoul(key.substr(0, first_dot)));
-        stat.tag_id_.minor_ = static_cast<clio::run::u32>(std::stoul(
-            key.substr(first_dot + 1, second_dot - first_dot - 1)));
-
-        // The canonical tag name, so a policy can recognise a tag family
-        // (checkpoints, scratch, ...) without a lookup of its own. Missing
-        // tags (deleted mid-round) leave it empty rather than skipping the
-        // blob: the stat is still true, the name is just not known.
-        if (tag_id_to_info_.contains(stat.tag_id_)) {
-          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(stat.tag_id_);
-          if (ti) stat.tag_name_ = ti->tag_name_.str();
-        }
-        out.push_back(std::move(stat));
-      });
-}
-
 clio::run::TaskResume Runtime::MultiDelBlob(
     clio::run::shared_ptr<MultiDelBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -5409,9 +5303,7 @@ void Runtime::FinishBlobDelete(const TagId &tag_id, const std::string &blob_name
     BlobIndexErase(compound_key);
   }
 
-  // Step 6: Log telemetry for DelBlob operation
   auto now = GetCurrentTimeNs();
-  LogTelemetry(CteOp::kDelBlob, 0, blob_size, tag_id, now, now);
 
   // WAL: log blob deletion
   if (!blob_txn_logs_.empty()) {
@@ -5802,7 +5694,6 @@ clio::run::TaskResume Runtime::Evict(clio::run::shared_ptr<EvictTask> &task) {
             });
 
   // 3. Evict lowest-score-first until the byte budget is met. Reuse the DelBlob
-  //    path (frees blocks back to the tier + removes metadata + WAL/telemetry);
   //    each of these blobs hashes to THIS container, so AsyncDelBlob routes back
   //    here. Await serially so bytes_evicted_ reflects only confirmed frees and
   //    we can stop as soon as the budget is satisfied.
@@ -5829,21 +5720,6 @@ clio::run::TaskResume Runtime::Evict(clio::run::shared_ptr<EvictTask> &task) {
 }
 
 
-
-/**
- * Store the organizer phase hint. The value is opaque here: it is published to
- * organizer_hint_ for DataOrganizer::Reorganize to read on its next round via
- * OrganizerHint(). Broadcast, so every container ends up with the same value.
- * @param task carries the hint in hint_
- */
-clio::run::TaskResume Runtime::ReorganizeHint(
-    clio::run::shared_ptr<ReorganizeHintTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  organizer_hint_.store(task->hint_, std::memory_order_relaxed);
-  task->SetReturnCode(0);
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
 
 clio::run::TaskResume Runtime::MultiPutBlob(
     clio::run::shared_ptr<MultiPutBlobTask> &task) {
@@ -6371,7 +6247,6 @@ clio::run::TaskResume Runtime::DelTagShare(TagId tag_id, bool *found) {
     }
     if (*found) {
       auto now = GetCurrentTimeNs();
-      LogTelemetry(CteOp::kDelTag, 0, total_size, tag_id, now, now);
     }
   }
   CLIO_CO_RETURN;
@@ -6637,9 +6512,6 @@ clio::run::TaskResume Runtime::GetTagSize(clio::run::shared_ptr<GetTagSizeTask> 
     tag_info_ptr->last_read_ = GetWallTimeNs()  /* atime: wall clock */;
     task->return_code_ = 0;
 
-    // Log telemetry for GetTagSize operation
-    LogTelemetry(CteOp::kGetTagSize, 0, tag_info_ptr->total_size_, tag_id,
-                 tag_info_ptr->last_modified_, now);
 
     HLOG(kDebug, "GetTagSize successful: tag_id={},{}, total_size={}",
          tag_id.major_, tag_id.minor_, task->tag_size_);
@@ -8172,6 +8044,62 @@ clio::run::TaskResume Runtime::ListLocalBlobs(
          task->blob_regex_.str(), e.what());
     task->return_code_ = 1;
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+/**
+ * Read-only per-blob placement and access snapshot (Method::kListBlobStats).
+ *
+ * The slice filter hashes the composite blob key, the same partition the
+ * data reorganizer's replicas used before this verb existed, so a set of
+ * `num_shards_` callers still covers the blob space disjointly. Blobs with no
+ * blocks, or with both access timestamps still zero, are skipped: the first
+ * is nothing to move, the second has not been stamped yet (#792).
+ * @param task Output vectors are filled one entry per matching blob
+ */
+clio::run::TaskResume Runtime::ListBlobStats(
+    clio::run::shared_ptr<ListBlobStatsTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->tag_ids_.clear();
+  task->tag_names_.clear();
+  task->blob_names_.clear();
+  task->scores_.clear();
+  task->last_modified_.clear();
+  task->last_read_.clear();
+  task->access_counts_.clear();
+  task->sizes_.clear();
+  task->return_code_ = 0;
+  const clio::run::u32 num_shards = std::max(1u, task->num_shards_);
+  const clio::run::u32 shard_id = task->shard_id_;
+  std::hash<std::string> hasher;
+  tag_blob_name_to_info_.for_each(
+      [&](const std::string &key, const std::shared_ptr<BlobInfo> &info_sp) {
+        const BlobInfo &info = *info_sp;
+        if (info.blocks_.empty()) return;
+        if (info.last_modified_ == 0 && info.last_read_ == 0) return;
+        if (num_shards > 1 && (hasher(key) % num_shards) != shard_id) return;
+        TagId tag_id;
+        std::string blob_name;
+        if (!SplitBlobKey(key, &tag_id, &blob_name)) return;
+        // Missing tags (deleted mid-round) leave the name empty: the stat is
+        // still true, only the name is unknown.
+        std::string tag_name;
+        if (tag_id_to_info_.contains(tag_id)) {
+          std::shared_ptr<TagInfo> ti = tag_id_to_info_.get(tag_id);
+          if (ti) tag_name = ti->tag_name_.str();
+        }
+        task->tag_ids_.push_back(
+            (static_cast<clio::run::u64>(tag_id.major_) << 32) | tag_id.minor_);
+        task->tag_names_.push_back(std::move(tag_name));
+        task->blob_names_.push_back(std::move(blob_name));
+        task->scores_.push_back(info.score_);
+        task->last_modified_.push_back(info.last_modified_);
+        task->last_read_.push_back(info.last_read_);
+        task->access_counts_.push_back(info.access_count_);
+        task->sizes_.push_back(info.GetTotalSize());
+      },
+      ctp::priv::ForEachLock::kShared);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -9717,7 +9645,7 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   // with no make-room path whatsoever: once its tiers filled, every later
   // flush failed with rc 13 and nothing in the CTE would ever reclaim a byte,
   // because there is no other capacity-driven eviction trigger anywhere --
-  // FlushData is periodic and DynamicReorganize does not reduce footprint.
+  // FlushData is periodic and a reorganization does not reduce footprint.
   //
   // One retry. Either eviction freed enough or it did not, and looping turns a
   // full tier into a treadmill.
@@ -11307,89 +11235,6 @@ clio::run::TaskResume Runtime::FreeAllBlobBlocks(BlobInfo &blob_info,
   CLIO_TASK_BODY_END
 }
 
-void Runtime::LogTelemetry(CteOp op, size_t off, size_t size,
-                           const TagId &tag_id, const Timestamp &mod_time,
-                           const Timestamp &read_time) {
-  // Increment atomic counter and get current logical time
-  std::uint64_t logical_time = telemetry_counter_.fetch_add(1) + 1;
-
-  // Create telemetry entry with logical time and enqueue it
-  CteTelemetry telemetry_entry(op, off, size, tag_id, mod_time, read_time,
-                               logical_time);
-
-  // Circular queue automatically overwrites oldest entries when full
-  telemetry_log_->Push(telemetry_entry);
-}
-
-size_t Runtime::GetTelemetryQueueSize() { return telemetry_log_->Size(); }
-
-size_t Runtime::GetTelemetryEntries(std::vector<CteTelemetry> &entries,
-                                    size_t max_entries) {
-  entries.clear();
-  size_t queue_size = telemetry_log_->Size();
-  size_t entries_to_read = std::min(max_entries, queue_size);
-
-  entries.reserve(entries_to_read);
-
-  // Read entries by popping and re-pushing them (since peek may not be
-  // available)
-  std::vector<CteTelemetry> temp_entries;
-  temp_entries.reserve(entries_to_read);
-
-  // Pop entries temporarily
-  for (size_t i = 0; i < entries_to_read; ++i) {
-    CteTelemetry entry;
-    bool success = telemetry_log_->Pop(entry);
-    if (success) {
-      temp_entries.push_back(entry);
-    } else {
-      break;  // Queue is empty
-    }
-  }
-
-  // Re-push entries back to queue (in reverse order to maintain order)
-  for (auto it = temp_entries.rbegin(); it != temp_entries.rend(); ++it) {
-    telemetry_log_->Push(*it);
-  }
-
-  // Copy to output vector
-  entries = temp_entries;
-  return entries.size();
-}
-
-clio::run::TaskResume Runtime::PollTelemetryLog(
-    clio::run::shared_ptr<PollTelemetryLogTask> &task) {
-  CLIO_TASK_BODY_BEGIN
-  try {
-    std::uint64_t minimum_logical_time = task->minimum_logical_time_;
-
-    // Get telemetry entries with logical time filtering
-    std::vector<CteTelemetry> all_entries;
-    size_t retrieved_count = GetTelemetryEntries(all_entries, 1000);
-    (void)retrieved_count;
-
-    // Filter entries by minimum logical time
-    task->entries_.clear();
-    std::uint64_t max_logical_time = minimum_logical_time;
-
-    for (const auto &entry : all_entries) {
-      if (entry.logical_time_ >= minimum_logical_time) {
-        task->entries_.push_back(entry);
-        max_logical_time = std::max(max_logical_time, entry.logical_time_);
-      }
-    }
-
-    task->last_logical_time_ = max_logical_time;
-    task->return_code_ = 0;
-
-  } catch (const std::exception &e) {
-    task->return_code_ = 1;
-    task->last_logical_time_ = 0;
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::GetBlobScore(clio::run::shared_ptr<GetBlobScoreTask> &task) {
   CLIO_TASK_BODY_BEGIN
   try {
@@ -11414,14 +11259,10 @@ clio::run::TaskResume Runtime::GetBlobScore(clio::run::shared_ptr<GetBlobScoreTa
     // Step 2: Return the blob score
     task->score_ = blob_info_ptr->score_;
 
-    // Step 3: Update timestamps and log telemetry
     auto now = GetCurrentTimeNs();
     blob_info_ptr->last_read_ = now;
 
-    // No specific telemetry enum for GetBlobScore, using GetBlob as closest
     // match
-    LogTelemetry(CteOp::kGetBlob, 0, 0, tag_id, blob_info_ptr->last_modified_,
-                 now);
 
     // Success
     task->return_code_ = 0;
@@ -11615,14 +11456,10 @@ clio::run::TaskResume Runtime::GetBlobSize(clio::run::shared_ptr<GetBlobSizeTask
           blob_info_ptr->LogicalSize() - blob_info_ptr->GetTotalSize();
     }
 
-    // Step 3: Update timestamps and log telemetry
     auto now = GetCurrentTimeNs();
     blob_info_ptr->last_read_ = now;
 
-    // No specific telemetry enum for GetBlobSize, using GetBlob as closest
     // match
-    LogTelemetry(CteOp::kGetBlob, 0, 0, tag_id, blob_info_ptr->last_modified_,
-                 now);
 
     // Success
     task->return_code_ = 0;
@@ -11724,10 +11561,6 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     // Success
     task->return_code_ = 0;
 
-    // Log telemetry for this operation
-    LogTelemetry(CteOp::kGetOrCreateTag, task->blob_names_.size(), 0, tag_id,
-                 GetCurrentTimeNs(),
-                 GetCurrentTimeNs());
 
     HLOG(kDebug, "GetContainedBlobs successful: tag_id={},{}, found {} blobs",
          tag_id.major_, tag_id.minor_, task->blob_names_.size());

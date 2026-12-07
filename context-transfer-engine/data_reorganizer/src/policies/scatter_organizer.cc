@@ -31,49 +31,68 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <clio_cte/core/data_organizer/hotset_organizer.h>
-#include <clio_cte/core/core_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+#include <atomic>
+#include <clio_cte/data_reorganizer/policies/scatter_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_runtime.h>
 
-#include <algorithm>
 #include <cmath>
 #include <vector>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
-clio::run::TaskResume HotSetDataOrganizer::Reorganize(
+bool ScatterDataOrganizer::ShouldPromote(const OrganizerBlobStat &stat,
+                                         bool gather_phase) {
+  if (gather_phase) return true;
+  // A page that has been read at all is past its write-once life.
+  return stat.last_read_ != 0;
+}
+
+clio::run::TaskResume ScatterDataOrganizer::Reorganize(
     Runtime *server, clio::run::u32 replica_id) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   std::vector<OrganizerBlobStat> stats;
-  server->CollectOrganizerBlobStats(replica_id, stats);
-  const clio::run::u64 fast_bytes = server->FastTierCapacityBytes();
+  CLIO_CO_AWAIT(server->CollectOrganizerBlobStats(replica_id, stats));
+  clio::run::u64 fast_bytes = 0;
+  CLIO_CO_AWAIT(server->FastTierCapacityBytes(fast_bytes));
   if (fast_bytes == 0 || stats.empty()) {
     CLIO_CO_RETURN;
   }
-  // Most-reused first. Stable tie-break on name so the chosen set does not
-  // churn between rounds when counts are equal -- churn means migrations.
-  std::sort(stats.begin(), stats.end(),
-            [](const OrganizerBlobStat &a, const OrganizerBlobStat &b) {
-              if (a.access_count_ != b.access_count_) {
-                return a.access_count_ > b.access_count_;
-              }
-              return a.blob_name_ < b.blob_name_;
-            });
+  const clio::run::i32 hint = server->OrganizerHint();
+  const bool gather = hint == kPhaseGather;
+  // CLIO_ORGANIZER_TRACE=1 reports each distinct phase hint this organizer
+  // observes, once. The hint arrives by ReorganizeHint broadcast from the
+  // application, and a hint that never lands is indistinguishable from a
+  // policy that does not help -- both just look like "no effect" -- so the
+  // arrival has to be observable on its own.
+  {
+    static std::atomic<clio::run::i32> last_seen{-12345};
+    if (last_seen.exchange(hint) != hint) {
+      const char *tr = getenv("CLIO_ORGANIZER_TRACE");
+      if (tr != nullptr && tr[0] != '\0' && tr[0] != '0') {
+        std::fprintf(stderr, "[organizer scatter] phase hint -> %d "
+                     "(blobs=%zu fast_bytes=%llu)\n", (int)hint, stats.size(),
+                     (unsigned long long)fast_bytes);
+        std::fflush(stderr);
+      }
+    }
+  }
   const clio::run::u64 budget =
       static_cast<clio::run::u64>(static_cast<double>(fast_bytes) * kFillFactor);
-  clio::run::u64 spent = 0;
   for (const OrganizerBlobStat &stat : stats) {
-    if (spent + stat.size_ > budget) break;   // tier full; the rest stay put
-    spent += stat.size_;
-    if (std::fabs(kHotScore - stat.score_) < kEpsilon) continue;  // already hot
+    if (!ShouldPromote(stat, gather)) continue;
+    if (std::fabs(kHotScore - stat.score_) < kEpsilon) continue;
+    if (promoted_bytes_ + stat.size_ > budget) continue;
     clio::run::u32 rc = 0;
-    CLIO_CO_AWAIT(server->ReorganizeBlobInternal(stat.tag_id_, stat.blob_name_,
-                                                 kHotScore, rc));
+    CLIO_CO_AWAIT(server->ApplyScore(stat, kHotScore, rc));
+    if (rc == 0) promoted_bytes_ += stat.size_;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer

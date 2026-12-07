@@ -727,22 +727,6 @@ TEST_CASE("Client - AsyncBlobQuery", "[core][client][query]") {
 }
 
 // ============================================================================
-// Core Client API Tests - Telemetry
 // ============================================================================
-
-TEST_CASE("Client - AsyncPollTelemetryLog", "[core][client][telemetry]") {
-  CoreClientConfigFixture fixture;
-  fixture.SetupTarget();
-
-  auto *client = CLIO_CTE_CLIENT;
-
-  // Poll telemetry log
-  auto telemetry_task = client->AsyncPollTelemetryLog(0);
-  telemetry_task.Wait();
-
-  REQUIRE(telemetry_task->GetReturnCode() == 0);
-  INFO("AsyncPollTelemetryLog returned " << telemetry_task->entries_.size()
-                                         << " entries");
-}
 
 SIMPLE_TEST_MAIN()

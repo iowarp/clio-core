@@ -119,7 +119,7 @@ def run_test(cte) -> int:
     assert df.wait() == 0, "AsyncDelBlob returned non-zero"
     print("OK async delete")
 
-    # --- list-result futures (query / telemetry) --------------------------
+    # --- list-result futures (query) --------------------------------------
     tq = client.AsyncTagQuery(".*", 0, cte.PoolQuery.Local())
     tags = tq.result()
     assert isinstance(tags, list), f"AsyncTagQuery result not a list: {type(tags).__name__}"
@@ -129,9 +129,7 @@ def run_test(cte) -> int:
     pairs = bq.result()
     assert isinstance(pairs, list), "AsyncBlobQuery result not a list"
 
-    tel = client.AsyncPollTelemetryLog(0)
-    assert isinstance(tel.result(), list), "AsyncPollTelemetryLog result not a list"
-    print("OK async list-result futures (tag/blob query, telemetry)")
+    print("OK async list-result futures (tag/blob query)")
 
     return 0
 

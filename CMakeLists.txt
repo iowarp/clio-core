@@ -2515,6 +2515,11 @@ endif()
 if(TARGET clio_cte_indexer_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_indexer_client clio_cte_indexer_runtime)
 endif()
+# Data reorganizer chimod: the default config composes it (571.0) over the
+# persistent core, so a wheel without it fails to create that pool.
+if(TARGET clio_cte_data_reorganizer_client)
+  list(APPEND PIP_LIB_TARGETS clio_cte_data_reorganizer_client clio_cte_data_reorganizer_runtime)
+endif()
 # Filesystem chimod: NEEDED by the clio_cte_fuse adapter binary that ships
 # in the wheel when CLIO_CTE_ENABLE_FUSE_ADAPTER is ON (#899).
 # The filesystem chimod depends on the stream chimod (file sizes, deferred
