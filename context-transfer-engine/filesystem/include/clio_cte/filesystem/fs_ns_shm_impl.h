@@ -326,6 +326,13 @@ inline void View::InitRootInodeLocked(bool complete) {
 #if !defined(_WIN32)
   r->uid_ = static_cast<u32>(getuid());
   r->gid_ = static_cast<u32>(getgid());
+#else
+  // Windows has no POSIX ids. Record "no owner" (all-ones), which every
+  // frontend reports as the requesting user -- WinFsp's per-request uid/gid.
+  // Left at 0, WinFsp mapped the root to a foreign SID with mode 0755, and
+  // denied every create at the top of the mount (Access denied).
+  r->uid_ = 0xFFFFFFFFu;
+  r->gid_ = 0xFFFFFFFFu;
 #endif
   r->nlink_ = 2;
   r->first_child_ = kNoSlot;
