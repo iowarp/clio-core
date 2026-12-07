@@ -138,12 +138,14 @@ NAV = {
     "tutorials": [
         ("Overview", [
             ("tutorials/index.html", "All tutorials"),
+            ("tutorials/quickstart.html", "Quickstart"),
         ]),
         ("Compose", [
             ("tutorials/compose.html", "Compose local tiers"),
             ("tutorials/operators.html", "Compose data operators"),
             ("tutorials/cloud-storage.html", "Amazon S3 and Google Cloud"),
             ("tutorials/agent-compose.html", "Compose using an agent"),
+            ("tutorials/persistent-fs.html", "Persistent local filesystem"),
         ]),
         ("Mount", [
             ("tutorials/fuse-linux.html", "FUSE on Linux"),
@@ -189,6 +191,7 @@ NAV = {
         ]),
         ("Files and streams", [
             ("modules/filesystem.html", "Filesystem"),
+            ("modules/single-fs.html", "single_fs"),
             ("modules/stream.html", "Stream"),
         ]),
         ("Context", [

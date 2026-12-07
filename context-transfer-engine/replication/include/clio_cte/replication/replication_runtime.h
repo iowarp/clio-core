@@ -166,6 +166,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  does not also move primaries that have a durable replica (#1143). */
   clio::run::TaskResume SyncTag(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
+  /** Interposed tag xattr op (Method::kTagXattr): runs on the core here;
+   *  a set or delete that succeeds is then applied to the copies on the
+   *  next remote_copies_ live containers, so a stand-in for a dead owner
+   *  holds the owner's tag xattrs (hash_fs inode records). Gets and lists
+   *  are read from this container only. */
+  clio::run::TaskResume TagXattr(
+      clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task);
 
   // ---- Container virtuals (defined in autogen/replication_lib_exec.cc) ----
   /** Recovering start (a plain `clio_run start`): Create pulls the handoff. */
@@ -412,6 +419,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  at once, and the stand-in's older copy must not land over them. */
   std::unordered_map<std::string, clio::run::u64> owner_write_ns_;
   std::mutex owner_write_mu_;
+  /** Size of owner_write_ns_ at which the next prune pass runs
+   *  (owner_write_mu_). Doubles past the live set after each pass. */
+  size_t owner_write_prune_at_ = 65536;
   /** Last HandoffEntry::seq_ handed out (handoff_mu_). */
   clio::run::u64 handoff_seq_ = 0;
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
@@ -425,9 +435,31 @@ class Runtime : public clio::cte::core::CoreInterposer {
                      std::unordered_map<std::string,
                                         std::pair<TagId, std::string>>>
       remirror_;
+  /** Per holder: when its re-copies may next be tried, and the current
+   *  backoff (ms). A holder that copied nothing in a whole pass (e.g. its
+   *  disk tier is full) is retried with exponential backoff instead of every
+   *  sweep: retrying each failed blob every 500 ms re-sent the same MiB
+   *  thousands of times and loaded a full node further (#1459).
+   *  Guarded by remirror_mu_. */
+  std::unordered_map<clio::run::u32,
+                     std::pair<std::chrono::steady_clock::time_point,
+                               clio::run::u64>>
+      remirror_backoff_;
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);
+  /** Take the stale-copy lists of live holders whose backoff has passed.
+   *  @return (holder, blobs) to re-copy now */
+  std::vector<std::pair<clio::run::u32,
+                        std::vector<std::pair<TagId, std::string>>>>
+  TakeDueRemirrors();
+  /** Record a holder's re-copy pass: reset its backoff after any success,
+   *  double it (1 s .. 60 s) after a pass that copied nothing.
+   *  @param holder the container re-copied to
+   *  @param done blobs copied
+   *  @param total blobs tried */
+  void NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
+                        size_t total);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
    *  @param ok true when copied (or the blob is gone) */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,
@@ -470,6 +502,22 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u32 OwnerOf(const TagId &tag, const std::string &name) const;
   /** @return true if `container`'s node is alive. */
   bool ContainerAlive(clio::run::u32 container) const;
+  /**
+   * Warn (rate-limited) about a read no copy could serve, unless the blob is
+   * simply absent: no primary bytes, no replica, a live owner (a hole or a
+   * deleted blob answers "no such blob" natively).
+   * @param task the failed read
+   * @param blob_name its blob name
+   * @param lo first requested byte
+   * @param end end of the requested range
+   * @param primary_size the local primary's logical size
+   * @param primary_unreadable the primary's device could not serve it
+   * @param any_replica some local replica holds bytes of the blob
+   */
+  void LogUnservedRead(const clio::cte::core::GetBlobTask &task,
+                       const std::string &blob_name, clio::run::u64 lo,
+                       clio::run::u64 end, clio::run::u64 primary_size,
+                       bool primary_unreadable, bool any_replica);
   /**
    * Record a change made here on behalf of a dead owner.
    * @param owner the owner container

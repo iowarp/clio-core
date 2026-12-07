@@ -307,5 +307,5 @@ that appear in older notes but are read nowhere: `CLIO_X`,
 - `work_orchestrator.cc:86-96` log text "task + 1 dedicated network" (the
   DefaultScheduler layout differs).
 - `scheduler.h:84`, `default_sched.h:98`: monitor "~500 ms" (it is 100 ms).
-- `config/clio_default.yaml:100` documents `first_busy_wait: 10000`; the code
-  default is 1000 us (`src/config_manager.cc:464`).
+- `first_busy_wait`: code default and `config/clio_default.yaml` both 50000 us
+  (they disagreed, 1000 vs 10000, until the parking change).

@@ -331,6 +331,19 @@ public:
                                        clio::run::u64 &synced,
                                        clio::run::u32 &rc);
 
+  /**
+   * Make the allocator log of every non-volatile plain-bdev target durable
+   * (#1466). Called before every WAL sync: a WAL record names blocks the
+   * bdev allocated, so the allocation must be durable no later than the
+   * record, or a power-loss restart could hand those blocks out again. With
+   * this ordering the bdev's own periodic allocator-log sync is only a
+   * safety net and runs rarely (it stalled the tier's data writes).
+   * Targets of other modules (safe_bdev: different method ids) keep their
+   * own sync loops and are skipped.
+   * @param rc OUT 0, or kSyncIoRc if a flush did not complete
+   */
+  clio::run::TaskResume FlushTargetAllocLogs(clio::run::u32 &rc);
+
   clio::run::TaskResume ReclaimCacheReplica(const TagId &tag_id,
                                             const std::string &blob_name,
                                             clio::run::u64 &freed_bytes,
@@ -744,6 +757,21 @@ private:
   ctp::priv::unordered_map_ll<TagId, std::shared_ptr<const std::vector<CowCopyLink>>>
       cow_links_;
   std::atomic<clio::run::u32> cow_link_count_{0};
+
+  // MAKE-ROOM GATE (#1459). A put that cannot be placed asks Evict to free
+  // droppable bytes, and Evict scans every blob in tag_blob_name_to_info_.
+  // When this container holds no droppable blobs that scan frees nothing,
+  // and a full tier then paid it on EVERY failed put -- several at once --
+  // holding the map lock across the scan. These let a failed put skip the
+  // scan while nothing has become droppable since the last empty one.
+  /** Bumped whenever a blob becomes droppable (put flag, restore, replay). */
+  std::atomic<clio::run::u64> droppable_gen_{1};
+  /** droppable_gen_ when a make-room evict last freed nothing (0: never). */
+  std::atomic<clio::run::u64> no_droppable_gen_{0};
+  /** Steady-clock ns of that empty evict, to re-check now and then. */
+  std::atomic<clio::run::u64> no_droppable_ns_{0};
+  /** One make-room evict per container at a time; others skip theirs. */
+  std::atomic<bool> make_room_busy_{false};
   ctp::priv::unordered_map_ll<std::string, std::shared_ptr<BlobInfo>>
       tag_blob_name_to_info_; // "tag_id.blob_name" -> BlobInfo
 
@@ -1289,6 +1317,18 @@ private:
    * failure is returned as-is.
    * @param error_code Output: 0 on success, allocator code otherwise
    */
+  /** Make-room gate for a failed put (#1459): whether a droppable-only
+   *  evict could free anything, and if so claim the container's one scan.
+   *  @param gen droppable_gen_ read before the decision
+   *  @return true if the caller should run the evict (and must then call
+   *          NoteMakeRoomResult) */
+  bool MakeRoomWorthScanning(clio::run::u64 gen);
+
+  /** Record a make-room evict's result and release the scan claim.
+   *  @param gen droppable_gen_ read before the evict
+   *  @param reclaimed bytes it freed */
+  void NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed);
+
   clio::run::TaskResume PlaceBlobBytes(BlobInfo &blob_info,
                                  clio::run::u32 put_flags,
                                  clio::run::u64 offset, clio::run::u64 size,
@@ -1567,8 +1607,14 @@ private:
   /** fsync, close and drop every WAL shard (teardown). */
   void SyncAndCloseLogs();
 
-  /** fsync every WAL shard, leaving them open (a per-pool destroy). */
-  void SyncLogs();
+  /**
+   * fsync every WAL shard, leaving them open (a per-pool destroy, the
+   * periodic flush, fsync verbs). Every shard is synced even after one
+   * fails.
+   * @return true when every shard is durable; false when any sync failed
+   *         now or earlier (TransactionLog::Sync is sticky, #1443)
+   */
+  bool SyncLogs();
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;

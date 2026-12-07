@@ -720,6 +720,36 @@ clio::run::TaskResume Runtime::HealPrimaryFromRemote(
   CLIO_TASK_BODY_END
 }
 
+void Runtime::LogUnservedRead(const clio::cte::core::GetBlobTask &task,
+                              const std::string &blob_name, clio::run::u64 lo,
+                              clio::run::u64 end, clio::run::u64 primary_size,
+                              bool primary_unreadable, bool any_replica) {
+  if (task.GetReturnCode() == 0) return;
+  const clio::run::u32 owner = OwnerOf(task.tag_id_, blob_name);
+  // A blob no copy holds at a live owner is simply absent (a file hole, a
+  // deleted blob): the native "no such blob", not a failure (#1451).
+  if (primary_size == 0 && !primary_unreadable && !any_replica &&
+      ContainerAlive(owner)) {
+    return;
+  }
+  // Which answer a read nobody could serve ends with, and where it was asked
+  // (#1169: a double node loss took ~80 s per read to fail). Rate-limited:
+  // every page of a dead pair lands here.
+  static std::atomic<clio::run::u64> logged{0};
+  const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
+  if (k >= 8 && k % 256 != 0) return;
+  // Which core answer and why (#1290): the stand-in flag the router set, and
+  // the local entry's size (0 = absent or emptied), so a "no blob" answered
+  // for a dead owner's page names its path.
+  HLOG(kWarning, "replication: {}.{}/{} [{}, {}) served by no copy; core rc "
+       "{} at container {} (owner {}, owner alive {}, stand-in flag {}, local "
+       "size {}, unreadable {}; {} such reads so far)", task.tag_id_.major_,
+       task.tag_id_.minor_, blob_name, lo, end, task.GetReturnCode(),
+       container_id_, owner, ContainerAlive(owner),
+       (task.context_.op_flags_ & clio::cte::core::Context::kStandInRead) != 0,
+       primary_size, primary_unreadable, k + 1);
+}
+
 clio::run::TaskResume Runtime::GetBlob(
     clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -782,6 +812,7 @@ clio::run::TaskResume Runtime::GetBlob(
     //    range (the post-drop state), then restore the DRAM fast path by
     //    copying the WHOLE replica back into the primary (best-effort).
     bool served = false;
+    bool any_replica = false;  // some replica holds bytes of this blob
     static const bool heal_trace = getenv("CLIO_HEAL_TRACE") != nullptr;
     if (heal_trace) {
       fprintf(stderr, "[heal] blob=%s primary_size=%llu end=%llu replicas=%d\n",
@@ -803,6 +834,7 @@ clio::run::TaskResume Runtime::GetBlob(
           continue;
         }
         rep_size = size_task->size_;
+        any_replica = any_replica || rep_size > 0;
       }
       // COVERAGE IS A STORED-BYTES QUESTION, AND `end` IS LOGICAL.
       //
@@ -900,29 +932,8 @@ clio::run::TaskResume Runtime::GetBlob(
       // interposition must not invent its own error space.
       CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlob,
                              task.template Cast<clio::run::Task>()));
-      if (task->GetReturnCode() != 0) {
-        // Which answer a read nobody could serve ends with, and where it
-        // was asked (#1169: a double node loss took ~80 s per read to fail).
-        // Rate-limited: every page of a dead pair lands here.
-        static std::atomic<clio::run::u64> logged{0};
-        const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
-        if (k < 8 || k % 256 == 0) {
-          const clio::run::u32 owner = OwnerOf(task->tag_id_, blob_name);
-          // Which core answer and why (#1290): the stand-in flag the router
-          // set, and the local entry's size (0 = absent or emptied), so a
-          // "no blob" answered for a dead owner's page names its path.
-          HLOG(kWarning, "replication: {}.{}/{} [{}, {}) served by no copy; "
-               "core rc {} at container {} (owner {}, owner alive {}, "
-               "stand-in flag {}, local size {}, unreadable {}; {} such "
-               "reads so far)", task->tag_id_.major_,
-               task->tag_id_.minor_, blob_name, req_lo, end,
-               task->GetReturnCode(), container_id_, owner,
-               ContainerAlive(owner),
-               (task->context_.op_flags_ &
-                clio::cte::core::Context::kStandInRead) != 0,
-               primary_size, primary_unreadable, k + 1);
-        }
-      }
+      LogUnservedRead(*task, blob_name, req_lo, end, primary_size,
+                      primary_unreadable, any_replica);
       CLIO_CO_RETURN;
     }
 

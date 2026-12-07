@@ -1,0 +1,111 @@
+<!--
+title: single_fs
+heading: single_fs: <em>one node, the kernel as the cache.</em>
+description: single_fs, the one-node POSIX filesystem the FUSE daemon runs in-process: a memory-bounded cache of CTE blobs behind FUSE's low-level API, its redo journal and write-back, crash consistency, every setting, and how it compares with the FUSE passthrough.
+eyebrow: Modules · Files and streams
+lede: single_fs is a complete filesystem for one node. Its namespace lives in the FUSE daemon, as a memory-bounded cache of per-item CTE blobs, and the kernel's dentry, attribute and page caches sit in front of it. Every change is a journaled redo record, so killing the daemon, the runtime or both leaves a consistent filesystem holding everything that was fsynced.
+facts: Library | clio_cte_single_fs ; Backend | CLIO_FS_BACKEND=single_fs (Linux) ; Build option | CLIO_CTE_ENABLE_SINGLE_FS (ON) ; Source | context-transfer-engine/single_fs
+-->
+<h2>What it does</h2>
+<p>The <a href="/modules/filesystem.html">filesystem module</a> spreads a
+namespace over every node. single_fs is for one node, and it is built to
+leave as much as possible to FUSE:</p>
+<ul>
+  <li><strong>No shared memory and no runtime module.</strong> The FUSE
+  daemon holds the namespace in ordinary containers, under a memory budget.
+  The runtime only sees CTE puts and gets.</li>
+  <li><strong>The kernel is the cache.</strong> It serves the low-level FUSE
+  API with long entry and attribute timeouts, cached negative lookups,
+  <code>keep_cache</code>, the writeback cache, cached directory listings
+  and <code>readdirplus</code>. On one node every change goes through the
+  mount, so the kernel's copies never go stale behind its back.</li>
+  <li><strong>Everything is a CTE blob.</strong> Inodes and directory blocks
+  are small blobs under <code>&lt;name&gt;/meta</code>. The journal is
+  <code>&lt;name&gt;/journal</code>. Each file's data is one tag,
+  <code>&lt;name&gt;/d/&lt;inode&gt;</code>, of 1 MiB page blobs.</li>
+</ul>
+
+<h2>Starting it</h2>
+<p>Compose a core pool as usual (use a persistent core: a storage tier on
+disk), then start the FUSE daemon with the backend set:</p>
+<pre data-label="bash">
+CLIO_FS_BACKEND=single_fs CLIO_SINGLE_FS_CORE_POOL=512.0 \
+  clio_cte_fuse /mnt/clio
+</pre>
+<p>There is no pool to compose for single_fs itself. Point
+<code>CLIO_SINGLE_FS_CORE_POOL</code> at the top of the chain the data
+should go through (for example the <a href="/modules/shm-cache.html">shared-memory
+cache</a> at 568.0).</p>
+
+<h2>Configuration</h2>
+<dl class="notes">
+  <dt>CLIO_SINGLE_FS_CORE_POOL</dt>
+  <dd>The pool storing the namespace and the data, as
+  <code>major.minor</code>. Default 512.0.</dd>
+  <dt>CLIO_SINGLE_FS_NAME</dt>
+  <dd>The tag prefix. Each name is a separate filesystem on the same core.
+  Default <code>single_fs</code>.</dd>
+  <dt>CLIO_SINGLE_FS_CACHE_MB</dt>
+  <dd>The memory budget for cached inodes and directory blocks. Past it,
+  clean items the kernel no longer references are evicted and reloaded from
+  their blobs on demand. Default 256.</dd>
+  <dt>CLIO_SINGLE_FS_TIMEOUT_S</dt>
+  <dd>The kernel's entry and attribute cache timeout. Default 3600.</dd>
+  <dt>CLIO_SINGLE_FS_WRITEBACK_CACHE</dt>
+  <dd>0 turns off the kernel's writeback cache. Default 1.</dd>
+  <dt>CLIO_SINGLE_FS_STATS_S</dt>
+  <dd>Log a line of cache and free-pipeline counters this often (seconds).
+  Default 0, off.</dd>
+</dl>
+
+<h2>How a change becomes durable</h2>
+<ol>
+  <li>Each operation is one redo record. It is applied to the cached items
+  and appended to a buffer; nothing is visible that no record explains.</li>
+  <li>fsync, and a background timer, write the buffer as one journal chunk
+  and sync it.</li>
+  <li>Write-back takes the dirty items at the instant a chunk is cut,
+  writes each to the other of its two slots, and then advances the
+  superblock's write-back mark. Journal chunks below the mark are
+  deleted.</li>
+  <li>Freed files lose their data as soon as the free is durable, and their
+  item blobs once write-back passes it. A background reaper does both, so
+  deleting many files never slows an fsync. Pending frees ride in the
+  superblock, so a crash re-queues them.</li>
+</ol>
+<p>Mount reads the newest valid superblock and replays the journal after
+its mark onto the item blobs. Each item records the last change it holds,
+so a record already in a blob is skipped.</p>
+
+<h2>What is tested</h2>
+<ul>
+  <li><strong>Crash loop</strong>: the daemon SIGKILLed mid-workload, and
+  the daemon and the runtime killed together, 70 rounds; after each, every
+  file whose fsync returned is present with its bytes.</li>
+  <li><strong>clio_fs_suite</strong>, one node, <code>--fs-backend
+  single_fs</code>: posix, dirs and apps (including hard links, 64 KiB
+  xattrs and RENAME_EXCHANGE), stress, fault, copy and
+  <code>capacity_full_is_enospc</code> pass. The buffered-write capacity
+  test still hangs in the shared-memory cache below it (issue #1447).</li>
+</ul>
+
+<h2>Performance</h2>
+<p>Clone, status and rm of the suite's repository on one node (NVMe, XFS),
+three interleaved runs:</p>
+<table>
+  <tr><th></th><th>clone</th><th>status</th><th>rm -rf</th></tr>
+  <tr><td>single_fs</td><td>3.3–3.5 s</td><td>0.19–0.29 s</td><td>0.30 s</td></tr>
+  <tr><td>libfuse passthrough_hp</td><td>3.1 s</td><td>0.22–0.43 s</td><td>0.36 s</td></tr>
+  <tr><td>native XFS</td><td>1.7 s</td><td>0.11–0.20 s</td><td>0.10 s</td></tr>
+</table>
+<p>single_fs runs within about 10% of the FUSE passthrough on clone and
+matches it on status and rm: on one node, FUSE itself is the cost.</p>
+
+<h2>Limits</h2>
+<ul>
+  <li>One node. The distributed namespace is the
+  <a href="/modules/filesystem.html">filesystem module</a>.</li>
+  <li>Power loss is the operating system's: the crash bar is killing the
+  daemon, the runtime or both.</li>
+  <li>Device files, FIFOs and sockets cannot be created (EPERM).</li>
+</ul>

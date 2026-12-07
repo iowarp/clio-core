@@ -6,6 +6,7 @@ build on one node and consume the result on another.
 """
 
 import os
+import time
 
 from suite import test
 
@@ -66,6 +67,28 @@ def t_git(ctx):
             timeout=1500)
   ctx.check(out.strip().split('\n')[-1].strip() in ('1', ''),
             f'clone state: {out[-500:]}')
+
+
+@test('bench_git_clone_status_rm', 'bench_clone', max_nodes=1, timeout=1800)
+def t_bench_git_clone(ctx):
+  """Timed on one node: git clone (--no-local, pack transport), git status
+  and rm -rf of the clone, on the mount. Times in ms in the metrics."""
+  tb = src_tarball(ctx)
+  d = ctx.p('bench_repo')
+  run(ctx, 0, f'mkdir -p {d} && tar -C {d} -xf {tb} && cd {d} && '
+              f'git init -q && git add -A && '
+              f'git -c user.email=t@t -c user.name=t commit -qm init')
+  c = ctx.p('bench_clone')
+  t0 = time.monotonic()
+  run(ctx, 0, f'git clone -q --no-local {d} {c}', timeout=1500)
+  ctx.metrics['clone_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
+  t0 = time.monotonic()
+  out = run(ctx, 0, f'cd {c} && git status --porcelain | wc -l', timeout=1500)
+  ctx.metrics['status_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
+  ctx.check(out.strip() == '0', f'clone is not clean: {out[-300:]}')
+  t0 = time.monotonic()
+  run(ctx, 0, f'rm -rf {c}', timeout=1500)
+  ctx.metrics['rm_ms'] = round((time.monotonic() - t0) * 1000.0, 1)
 
 
 @test('app_compile', 'apps', max_nodes=1, timeout=1800)

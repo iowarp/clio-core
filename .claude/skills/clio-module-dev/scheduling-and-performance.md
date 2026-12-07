@@ -145,8 +145,8 @@ Consequences:
 5. GPU tasks (one per poll, GPU worker only);
 6. `ContinueBlockedTasks`: periodic, blocked and retry queues;
 7. worker 0: flush due collective batches;
-8. idle: spin-yield for `runtime.first_busy_wait` us (code default 1000),
-   then sleep in epoll for up to the next periodic deadline (min 1000 us,
+8. idle: spin-yield for `runtime.first_busy_wait` us (default 50000; never
+   parks while a task on it awaits a future, `Worker::awaiting_`), then sleep in epoll for up to the next periodic deadline (min 1000 us,
    doubling backoff, max 50 ms) (`SuspendMe`, `:1168-1350`).
 
 Suspension rules (`src/worker.cc:1546-1570`, `task.h:1958-2030`):
