@@ -191,7 +191,10 @@ NAV = {
         ]),
         ("Files and streams", [
             ("modules/filesystem.html", "Filesystem"),
+            ("modules/hash-fs.html", "hash_fs"),
+            ("modules/shm-hashfs.html", "shm_hashfs"),
             ("modules/single-fs.html", "single_fs"),
+            ("modules/shm-singlefs.html", "shm_singlefs"),
             ("modules/stream.html", "Stream"),
         ]),
         ("Context", [
@@ -209,6 +212,7 @@ NAV = {
             ("design/durability.html", "Durability and recovery"),
             ("design/chain.html", "The interposition chain"),
             ("design/filesystem.html", "Filesystem and FUSE"),
+            ("design/fs-backends.html", "Filesystem backends"),
             ("design/adapters.html", "I/O adapters"),
         ]),
     ],

@@ -70,8 +70,9 @@ copy, where, and when.</p>
   above the compressor.</li>
   <li><strong>Shm cache at the top by default.</strong> The filesystem,
   stream module and CAE forward to 568.0. Client processes map
-  its segment and answer metadata lookups with no task. It is
-  <code>md_only</code> because the write-back cache holds the bytes.</li>
+  its segment, so page writes, cached reads and metadata lookups complete
+  with no task; its flusher carries the writes down the chain in
+  batches.</li>
   <li><strong>Write-back cache at the bottom.</strong> It owns every
   durability decision: puts are acknowledged in the volatile core, and
   dirty copies are flushed periodically, on fsync and before eviction.</li>
