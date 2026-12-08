@@ -279,12 +279,20 @@ jobs:
             $s = $t | Sort-Object
             "{0}: p50 {1:N2} ms  p90 {2:N2} ms  max {3:N2} ms" -f $kind, $s[50], $s[90], $s[99]
           }
-      - name: TEMP stream cte_shm_wtc with timestamps (issue 1492)
-        if: github.event_name != 'pull_request' && matrix.os == 'windows-2025'
+      - name: TEMP cte_shm_wtc at info vs debug log level (issue 1492)
+        if: github.event_name != 'pull_request'
         continue-on-error: true
         run: |
           $env:PATH = "${{ github.workspace }}\build\vcpkg_installed\${{ matrix.triplet }}\debug\bin;${{ github.workspace }}\build\vcpkg_installed\${{ matrix.triplet }}\bin;$env:PATH"
-          ctest --test-dir build --build-config Debug -R "^cte_shm_wtc$" -V --timeout 600 --repeat until-fail:3
+          $pat = "ext_frag:|large puts took|Test +#|Timeout|\[FAIL\]"
+          foreach ($lvl in @("info", "info", "debug")) {
+            $env:CTP_LOG_LEVEL = $lvl
+            Write-Host "=== CTP_LOG_LEVEL=$lvl"
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            ctest --test-dir build --build-config Debug -R "^cte_shm_wtc$" -V --timeout 400 2>&1 | Select-String -Pattern $pat | ForEach-Object { $_.Line.Substring(0, [Math]::Min(240, $_.Line.Length)) }
+            Write-Host "=== CTP_LOG_LEVEL=$lvl wall $($sw.Elapsed.TotalSeconds) s"
+          }
+          Remove-Item Env:CTP_LOG_LEVEL
       - name: Run tests
         if: github.event_name != 'pull_request'
         # VCPKG_APPLOCAL_DEPS=OFF above (see #848: the z-applocal DLL copy
