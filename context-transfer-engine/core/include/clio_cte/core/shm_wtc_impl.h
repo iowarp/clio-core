@@ -59,6 +59,11 @@
 
 namespace clio::cte::core::wtc {
 
+/** Sleep between polls of a contended lock or a full queue (us). Slept with
+ *  SystemInfo::SleepForUs, not std::this_thread::sleep_for, which on
+ *  Windows rounds up to the 15.6 ms timer tick (300x the intent). */
+inline constexpr size_t kWaitPollUs = 50;
+
 /** RAII stripe/tag/data lock (View::LockStripe). */
 class Guard {
  public:
@@ -1086,7 +1091,7 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
       root_->stats_.put_full_log_.fetch_add(1, std::memory_order_relaxed);
       return Status::kNoSpace;  // nothing touched; caller yields and retries
     }
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    ctp::SystemInfo::SleepForUs(kWaitPollUs);
   }
   u64 h = KeyHash(tag_major, tag_minor, name, name_len);
   u32 stripe = StripeOf(h);
@@ -1955,7 +1960,7 @@ inline u64 View::LockStripe(ctp::TimedMutex &m) {
       std::this_thread::yield();
       continue;
     }
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    ctp::SystemInfo::SleepForUs(kWaitPollUs);
     // The runtime (never a client) repairs what a dead holder left: a
     // runtime thread blocked here would otherwise wait for the background
     // sweep, which may need this very thread's worker.
@@ -2160,7 +2165,7 @@ inline void View::WaitLiveCopies(const std::set<u32> &touched,
              touched.count(t->jslot_.load(std::memory_order_acquire)) != 0;
     }
     if (!busy) return;
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    ctp::SystemInfo::SleepForUs(kWaitPollUs);
   }
 }
 
