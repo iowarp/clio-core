@@ -51,6 +51,7 @@
 // LCOV_EXCL_STOP
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1325,10 +1326,14 @@ void SystemInfo::TerminateChild(SpawnedProcess &proc, int grace_ms) {
     pid_t r = waitpid(proc.pid, &status, WNOHANG);
     if (r == 0) {  // still running: graceful SIGTERM, then SIGKILL
       kill(proc.pid, SIGTERM);
+      // A wall-clock deadline, not a count of sleeps: a sleep can last far
+      // longer than asked on a loaded host (#1490).
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(grace_ms);
       bool reaped = false;
-      for (int i = 0; i < grace_ms / 100; ++i) {
+      while (std::chrono::steady_clock::now() < deadline) {
         if (waitpid(proc.pid, &status, WNOHANG) != 0) { reaped = true; break; }
-        struct timespec ts = {0, 100 * 1000 * 1000};  // 100 ms
+        struct timespec ts = {0, 10 * 1000 * 1000};  // 10 ms
         nanosleep(&ts, nullptr);
       }
       if (!reaped) {
@@ -1360,9 +1365,13 @@ bool SystemInfo::WaitForChild(SpawnedProcess &proc, int timeout_ms,
 #if CTP_ENABLE_PROCFS_SYSINFO
   int status = 0;
   pid_t r = 0;
-  for (int waited = 0; proc.pid > 0; waited += 10) {
+  // A wall-clock deadline, not a count of 10 ms sleeps: on a loaded macOS
+  // runner each sleep took ~65 ms, so a 1.5 s wait ran ~10 s (#1490).
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  while (proc.pid > 0) {
     r = waitpid(proc.pid, &status, WNOHANG);
-    if (r != 0 || waited >= timeout_ms) break;
+    if (r != 0 || std::chrono::steady_clock::now() >= deadline) break;
     struct timespec ts = {0, 10 * 1000 * 1000};  // 10 ms
     nanosleep(&ts, nullptr);
   }
