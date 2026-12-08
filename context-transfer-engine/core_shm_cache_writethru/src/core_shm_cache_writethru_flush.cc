@@ -611,7 +611,13 @@ void Runtime::DrainToStage(bool force) {
 }
 
 clio::run::u64 Runtime::BarrierTarget() {
-  DrainToStage();
+  // Forced, so the count is read under stage_mu_. Unforced, DrainToStage
+  // returns without the lock when the queues look empty -- and they do
+  // while another drain (the flusher's) has advanced the queue heads but
+  // not yet added those ranges to staged_total_. A barrier read in that
+  // window missed ranges published before it: GetTagSize then reached the
+  // core before a buffered write landed and cached the old size (#1492).
+  DrainToStage(/*force=*/true);
   return staged_total_.load(std::memory_order_seq_cst);
 }
 
