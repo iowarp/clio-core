@@ -224,6 +224,19 @@ struct AppendTask : public clio::run::Task {
       : clio::run::Task(), tag_id_(clio::cte::core::TagId::GetNull()),
         home_(0), size_(0), data_(ctp::ipc::ShmPtr<>::GetNull()),
         bytes_written_(0) {}
+  /**
+   * A copy the runtime received over the network owns its data buffer
+   * (TASK_DATA_OWNER: LoadTaskArchive allocated it); free it with the task.
+   * Without this every remote append leaked its size_-byte buffer in the
+   * receiving runtime's shared memory, which grows without bound (#1453).
+   * Client and SHM zero-copy tasks leave the flag clear: their owner frees.
+   */
+  ~AppendTask() {
+    if (task_flags_.Any(TASK_DATA_OWNER) && !data_.IsNull()) {
+      auto *ipc = CLIO_CPU_IPC;
+      if (ipc != nullptr) ipc->FreeBuffer(data_.template Cast<char>());
+    }
+  }
   explicit AppendTask(const clio::run::TaskId &task_id,
                       const clio::run::PoolId &pool_id,
                       const clio::run::PoolQuery &pool_query,

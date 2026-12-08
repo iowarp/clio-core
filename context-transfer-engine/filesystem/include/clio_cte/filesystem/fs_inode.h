@@ -70,6 +70,15 @@ struct Inode {
   std::string parent_key_;       ///< directories: its canonical name there
   clio::run::u32 volume_flags_ = 0;  ///< root only: kVolume* bits
   clio::run::u32 fold_version_ = 0;  ///< root only: fold table of the volume
+  /** Home: sequence of the attribute pushes built for this inode. Holders
+   *  order pushes and fetches by it, never by ctime (ctimes come from
+   *  different nodes' clocks: a truncate stamped by a home whose clock
+   *  trailed the writer's was dropped as "older" and the old size stayed
+   *  cached). Persisted in the record, so a restarted home or a stand-in
+   *  continues the sequence: restarting it at 0 made every push after a
+   *  home restart look older than the copies its holders kept, and they
+   *  ignored it (dirs_cache_after_home_restart). */
+  clio::run::u64 push_seq_ = 0;
 };
 
 /** Record format tag ("CFI2"). Records of the earlier format ("CFI1") are
@@ -116,6 +125,7 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   e.Str(ino.parent_key_);
   e.U32(ino.volume_flags_);
   e.U32(ino.fold_version_);
+  e.U64(ino.push_seq_);  // optional on decode: older records end before it
   return p;
 }
 
@@ -142,6 +152,8 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
       !d.U32(&ino->fold_version_)) {
     return false;
   }
+  ino->push_seq_ = 0;
+  if (!d.Done() && !d.U64(&ino->push_seq_)) return false;
   ino->orphan_ = (flags & kInodeRecOrphan) != 0;
   ino->has_xattr_ = (flags & kInodeRecXattr) != 0;
   if (fresh != nullptr) *fresh = (flags & kInodeRecFresh) != 0;

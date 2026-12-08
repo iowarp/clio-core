@@ -299,77 +299,34 @@ class AllocatorLog {
    * original. Bounds the file size to ~live-block count.
    */
   void Compact() {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!enabled_) return;
-    // Fold any buffered (not-yet-flushed) records into the model first so we
-    // compact against the complete current state.
-    for (const auto &rec : buffer_) {
-      ApplyRecordLocked(rec);
-    }
-    buffer_.clear();
-
+    // Snapshot under the lock, write and fsync it WITHOUT the lock (#1459:
+    // a compaction of a large log held mu_ for the whole rewrite and fsync,
+    // and every worker logging an allocation waited on it), then fold in
+    // what was appended meanwhile and swap the file under the lock.
+    std::vector<AllocLogRecord> snap;
+    if (!BeginCompact(&snap)) return;
     namespace fs = std::filesystem;
-    std::string tmp = path_ + ".compact.tmp";
-    std::FILE *f = std::fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return;
-
-    clio::run::u64 written = 0;
-    // One kGroupOpen per live group.
-    for (const auto &kv : groups_) {
-      const GroupRec &g = kv.second;
-      AllocLogRecord rec{};
-      rec.type = static_cast<clio::run::u32>(AllocLogType::kGroupOpen);
-      rec.group_id = g.group_id;
-      rec.block_type = g.k;
-      rec.offset = g.logical_base;
-      rec.size = g.num_rows;
-      rec.row = g.first_row;
-      std::fwrite(&rec, sizeof(rec), 1, f);
-      ++written;
-    }
-    // One kAlloc per live block (no frees).
-    for (const auto &gkv : live_) {
-      clio::run::u32 group_id = gkv.first;
-      for (const auto &bkv : gkv.second) {
-        const LiveBlock &b = bkv.second;
-        AllocLogRecord rec{};
-        rec.type = static_cast<clio::run::u32>(AllocLogType::kAlloc);
-        rec.group_id = group_id;
-        rec.block_type = b.block_type;
-        rec.offset = b.offset;
-        rec.size = b.size;
-        std::fwrite(&rec, sizeof(rec), 1, f);
-        ++written;
-      }
-    }
-    std::fflush(f);
-#ifndef _WIN32
-    int fd = ::fileno(f);
-    if (fd >= 0) {
-      ::fsync(fd);
-    }
-#endif
-    std::fclose(f);
-
+    const std::string tmp = path_ + ".compact.tmp";
+    bool ok = WriteRecordsDurably(tmp, "wb", snap);
+    std::lock_guard<std::mutex> lock(mu_);
+    AppendLocked();  // anything still buffered lands in the old file and tail_
+    compacting_ = false;
+    std::vector<AllocLogRecord> tail;
+    tail.swap(tail_);
+    if (ok && !tail.empty()) ok = WriteRecordsDurably(tmp, "ab", tail);
     std::error_code ec;
+    if (!ok) {
+      fs::remove(tmp, ec);
+      return;
+    }
     CloseFileLocked();
     fs::rename(tmp, path_, ec);
     if (ec) {
       fs::remove(tmp, ec);
     } else {
-      records_on_disk_ = written;
+      records_on_disk_ = snap.size() + tail.size();
       live_cache_valid_ = false;
-#ifndef _WIN32
-      // The rename is durable only with its directory: otherwise a power
-      // loss brings back the old log and loses what is appended from here.
-      const std::string dir = fs::path(path_).parent_path().string();
-      const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
-                             O_RDONLY | O_DIRECTORY);
-      if (dfd >= 0) {
-        (void)::fsync(dfd);
-        ::close(dfd);
-      }
-#endif
+      SyncDirOf(path_);
     }
     // Appends continue on whichever file now sits at path_.
     file_ = std::fopen(path_.c_str(), "ab");
@@ -447,6 +404,10 @@ class AllocatorLog {
   clio::run::u64 durable_seq_ = 0;  /**< append_seq_ covered by a completed sync */
   clio::run::u64 records_on_disk_ = 0;
   std::mutex mu_;
+  /** A Compact() is writing its snapshot outside the lock. */
+  bool compacting_ = false;
+  /** Records appended while compacting_: carried into the compacted file. */
+  std::vector<AllocLogRecord> tail_;
 
   // Recovered in-memory model. live_[group_id][offset] = LiveBlock.
   std::map<clio::run::u32, std::map<clio::run::u64, LiveBlock>> live_;
@@ -460,10 +421,89 @@ class AllocatorLog {
   std::vector<LiveBlock> empty_live_;
 
   /** Write the buffer to the append handle (no fsync) and apply it. */
+  /**
+   * Start a compaction: fold buffered records into the model and render the
+   * minimal record set (one kGroupOpen per live group, one kAlloc per live
+   * block) into @p snap. Records appended from here until the compaction
+   * finishes are also kept in tail_, so they can be carried into the new file.
+   * @param snap receives the snapshot records
+   * @return false if disabled or a compaction is already running
+   */
+  bool BeginCompact(std::vector<AllocLogRecord> *snap) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_ || compacting_) return false;
+    AppendLocked();
+    for (const auto &kv : groups_) {
+      const GroupRec &g = kv.second;
+      AllocLogRecord rec{};
+      rec.type = static_cast<clio::run::u32>(AllocLogType::kGroupOpen);
+      rec.group_id = g.group_id;
+      rec.block_type = g.k;
+      rec.offset = g.logical_base;
+      rec.size = g.num_rows;
+      rec.row = g.first_row;
+      snap->push_back(rec);
+    }
+    for (const auto &gkv : live_) {
+      for (const auto &bkv : gkv.second) {
+        const LiveBlock &b = bkv.second;
+        AllocLogRecord rec{};
+        rec.type = static_cast<clio::run::u32>(AllocLogType::kAlloc);
+        rec.group_id = gkv.first;
+        rec.block_type = b.block_type;
+        rec.offset = b.offset;
+        rec.size = b.size;
+        snap->push_back(rec);
+      }
+    }
+    compacting_ = true;
+    tail_.clear();
+    return true;
+  }
+
+  /**
+   * Write records to a file and fsync it.
+   * @param path file to write
+   * @param mode fopen mode ("wb" to create, "ab" to append)
+   * @param recs records to write
+   * @return true if every record was written and synced
+   */
+  static bool WriteRecordsDurably(const std::string &path, const char *mode,
+                                  const std::vector<AllocLogRecord> &recs) {
+    std::FILE *f = std::fopen(path.c_str(), mode);
+    if (f == nullptr) return false;
+    bool ok = recs.empty() ||
+              std::fwrite(recs.data(), sizeof(AllocLogRecord), recs.size(),
+                          f) == recs.size();
+    ok = std::fflush(f) == 0 && ok;
+#ifndef _WIN32
+    const int fd = ::fileno(f);
+    if (fd >= 0) ok = ::fsync(fd) == 0 && ok;
+#endif
+    return std::fclose(f) == 0 && ok;
+  }
+
+  /** Make a rename in @p path's directory durable (fsync the directory). */
+  static void SyncDirOf(const std::string &path) {
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    const std::string dir = fs::path(path).parent_path().string();
+    const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
+                           O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+#else
+    (void)path;
+#endif
+  }
+
   void AppendLocked() {
     if (!enabled_ || buffer_.empty() || file_ == nullptr) return;
     std::fwrite(buffer_.data(), sizeof(AllocLogRecord), buffer_.size(), file_);
     std::fflush(file_);
+    if (compacting_) tail_.insert(tail_.end(), buffer_.begin(), buffer_.end());
     for (const auto &rec : buffer_) {
       ApplyRecordLocked(rec);
     }

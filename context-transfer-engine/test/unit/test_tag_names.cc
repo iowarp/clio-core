@@ -56,6 +56,7 @@
 #include <tuple>
 #include <vector>
 
+#include "clio_ctp/util/msan.h"
 #include "simple_test.h"
 
 using clio::cte::core::EncodeTagNameOp;
@@ -339,6 +340,7 @@ TEST_CASE("a snapshot from before flat names restores every name",
   const TagId flat(1, 4243), dirent(1, 4244);
   {
     std::ofstream out(log_path, std::ios::binary | std::ios::trunc);
+    CTP_MSAN_UNPOISON_OBJ(out);  // stream state is owned by libstdc++.so
     REQUIRE(out.is_open());
     WriteType5(out, "compat_flat", flat, {"compat_alias"});
     WriteType5(out, "$tagid{1.4243}/leaf", dirent, {});

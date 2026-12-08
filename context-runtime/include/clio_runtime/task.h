@@ -443,6 +443,10 @@ class Task {
    *  awaiting a future). See RunContext::awaited_fshm_ / issue #705. */
   const void* AwaitedFshm() const;
   void SetAwaitedFshm(const void* fshm);
+  /** Swap the worker counting this task as awaiting a future (see
+   *  RunContext::await_worker_). @param w the new one (or nullptr)
+   *  @return the previous one */
+  Worker* ExchangeAwaitWorker(Worker* w);
   /** Whether this task's coroutine/fiber has run to completion, without
    *  dereferencing the (possibly cross-thread-freed) coroutine frame. */
   bool IsCoroCompleted() const;
@@ -1056,6 +1060,10 @@ class RunContext {
    *  (issue #705). Atomic: written on the fiber's executing worker, read on
    *  the parent's event-queue worker. */
   std::atomic<const void*> awaited_fshm_;
+  /** The worker that counts this task among its tasks awaiting a future
+   *  (Worker::awaiting_), from the suspend until the event resumes it;
+   *  nullptr otherwise. */
+  std::atomic<Worker*> await_worker_{nullptr};
   // Set true by the top-level coroutine's final_suspend when the task
   // completes. The worker reads THIS instead of coro_handle_.done() to detect
   // completion, so it never dereferences a coroutine frame that a cross-thread
@@ -1447,6 +1455,10 @@ inline void Task::SetAwaitedFshm(const void* fshm) {
     CLIO_RCTX_NULL(SetAwaitedFshm);
   }
   run_ctx_->awaited_fshm_.store(fshm);
+}
+inline Worker* Task::ExchangeAwaitWorker(Worker* w) {
+  if (!run_ctx_) return nullptr;
+  return run_ctx_->await_worker_.exchange(w, std::memory_order_acq_rel);
 }
 inline bool Task::IsCoroCompleted() const {
   if (!run_ctx_) {

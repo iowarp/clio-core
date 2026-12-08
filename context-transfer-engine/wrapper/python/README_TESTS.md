@@ -12,7 +12,6 @@ Example-driven test suite demonstrating MCP (Model Context Protocol) integration
 - Context bundle operations (PutBlob)
 - Context query operations (GetContainedBlobs, GetBlob, GetBlobSize)
 - Context delete operations (DelBlob)
-- **NEW**: PollTelemetryLog operation testing
 - Runtime initialization patterns
 - Error handling examples
 
@@ -23,83 +22,6 @@ python3 test_bindings.py
 
 # Run without runtime initialization (external runtime)
 CLIO_X=0 python3 test_bindings.py
-```
-
-### 2. `test_cte_telemetry.py`
-Focused unit test suite for telemetry functionality.
-
-**Purpose**: Unit testing with pytest framework
-**Features**:
-- Comprehensive PollTelemetryLog tests
-- Telemetry entry structure validation
-- Logical time filtering tests
-- Operation tracking (PutBlob, GetBlob) validation
-
-**Usage with pytest**:
-```bash
-# Set environment variables
-export CLIO_X=1
-export CLIO_X=/path/to/cte_config.yaml
-
-# Run all tests
-pytest test_cte_telemetry.py -v
-
-# Run specific test
-pytest test_cte_telemetry.py::TestPollTelemetryLog::test_poll_telemetry_log_putblob_and_getblob -v
-
-# Run with output
-pytest test_cte_telemetry.py -v -s
-```
-
-**Usage as standalone script**:
-```bash
-CLIO_X=1 CLIO_X=/path/to/cte_config.yaml python3 test_cte_telemetry.py
-```
-
-## PollTelemetryLog Test Details
-
-The main test requested performs these steps:
-
-1. **PutBlob Operation**: Store test data in a blob
-2. **GetBlob Operation**: Retrieve the blob data
-3. **PollTelemetryLog**: Query the telemetry log with `minimum_logical_time=0`
-4. **Verification**: Check that log has entries for both PutBlob and GetBlob operations
-
-### Telemetry Entry Structure
-
-Each `CteTelemetry` entry contains:
-
-- `op_`: Operation type (`CteOp.kPutBlob`, `CteOp.kGetBlob`, `CteOp.kDelBlob`, etc.)
-- `off_`: Byte offset in blob
-- `size_`: Size of operation in bytes
-- `tag_id_`: TagId where operation occurred
-- `mod_time_`: Modification timestamp
-- `read_time_`: Read timestamp
-- `logical_time_`: Logical timestamp for ordering
-
-### Example Usage
-
-```python
-import clio_cte_core_ext as cte
-
-# Initialize runtime
-cte.clio_init(cte.RuntimeMode.kClient, True)
-cte.initialize_cte(config_path, cte.PoolQuery.Dynamic())
-
-# Perform operations
-tag = cte.Tag("my_tag")
-tag.PutBlob("my_blob", b"Hello, World!", 0)
-
-blob_size = tag.GetBlobSize("my_blob")
-data = tag.GetBlob("my_blob", blob_size, 0)
-
-# Poll telemetry log
-client = cte.get_cte_client()
-entries = client.PollTelemetryLog(minimum_logical_time=0)
-
-# Analyze entries
-for entry in entries:
-    print(f"Operation: {entry.op_}, Size: {entry.size_}, Time: {entry.logical_time_}")
 ```
 
 ## Environment Variables
@@ -154,7 +76,7 @@ export CLIO_X=/workspace/context-transfer-engine/test/unit/adapters/adios2/cte_c
 python3 /workspace/context-transfer-engine/wrapper/python/test_bindings.py
 
 # Run unit tests with pytest
-pytest /workspace/context-transfer-engine/wrapper/python/test_cte_telemetry.py -v
+pytest /workspace/context-transfer-engine/wrapper/python/test_cte_async.py -v
 ```
 
 ### From Source Directory
@@ -169,7 +91,7 @@ export PYTHONPATH=/workspace/build/bin:$PYTHONPATH
 
 # Run tests
 python3 test_bindings.py
-pytest test_cte_telemetry.py -v
+pytest test_cte_async.py -v
 ```
 
 ## Troubleshooting
@@ -192,47 +114,6 @@ If runtime initialization fails:
 4. Ensure no other runtime instance is running
 5. Check logs for detailed error messages
 
-### Empty Telemetry Log
-
-If `PollTelemetryLog` returns empty list:
-
-1. Telemetry logging may be disabled in configuration
-2. Operations may not have completed yet (add small delay)
-3. Check `minimum_logical_time` filter (try `0` to get all entries)
-4. Verify operations actually succeeded (check return codes)
-
-## Adding New Tests
-
-To add new tests to `test_cte_telemetry.py`:
-
-1. Add test method to `TestPollTelemetryLog` class
-2. Use fixtures: `cte_module`, `cte_client`, `test_tag`
-3. Follow naming convention: `test_poll_telemetry_log_<description>`
-4. Add descriptive docstring explaining test purpose
-5. Use assertions to validate behavior
-6. Print informative messages for debugging
-
-Example:
-
-```python
-def test_poll_telemetry_log_custom(self, cte_module, cte_client, test_tag):
-    """Test custom telemetry scenario"""
-    # Your test code here
-    test_tag.PutBlob("test", b"data", 0)
-    entries = cte_client.PollTelemetryLog(0)
-    assert len(entries) > 0, "Should have telemetry entries"
-```
-
-## Test Coverage
-
-Current test coverage for PollTelemetryLog:
-
-- ✅ Basic PollTelemetryLog call
-- ✅ PollTelemetryLog after PutBlob
-- ✅ **PollTelemetryLog after PutBlob + GetBlob (main requested test)**
-- ✅ Telemetry entry structure validation
-- ✅ Logical time filtering
-
 ## CI/CD Integration
 
 To integrate these tests in CI/CD:
@@ -248,11 +129,11 @@ To integrate these tests in CI/CD:
   run: |
     cd context-transfer-engine/wrapper/python
     python3 test_bindings.py
-    pytest test_cte_telemetry.py -v --junitxml=test-results.xml
+    pytest test_cte_async.py -v --junitxml=test-results.xml
 ```
 
 ## Documentation References
 
-- [CTE Core API Documentation](../../docs/cte/cte.md)
+- [CTE Core API Documentation](https://core.iowarp.ai/docs/cte/api.html)
 - [Python Bindings Implementation](core_bindings.cc)
 - [Module Development Guide](https://core.iowarp.ai/develop/)

@@ -33,9 +33,10 @@ code, the code is described here and the conflict is listed in section 8.
   tags (`kGetOrCreateTag 14`, `kDelTag 19`, `kGetTagSize 20`, `kTagXattr 58`,
   `kUpdateTagNames 55`, `kMultiDelTag 61`), metadata/placement (22, 23, 25,
   17, 47, 60), durability (`kSyncTag 56` = fsync of a tag, `kFlushMetadata
-  33`, `kFlushData 34`, `kSetDurability 59`), queries (30, 31, 35),
-  `kDynamicReorganize 46`. Note the manifest drift warning in
-  `module-anatomy.md` section 2.
+  33`, `kFlushData 34`, `kSetDurability 59`), queries (30, 31, 35). The periodic
+  driver (`kDynamicReorganize`, formerly 46) is no longer a core method; it
+  lives in the `clio_cte_data_reorganizer` chimod. Note the manifest drift
+  warning in `module-anatomy.md` section 2.
 
 ### Payloads
 
@@ -342,14 +343,8 @@ Under write-back verify after fsync; under write-through verify immediately.
 ## 7. Where config is documented
 
 Every key above must appear, with its default and a comment, in
-`RT/config/clio_default.yaml`, and in the docs repo page
-`docs/deployment/configuration.md` (a checkout of github.com/iowarp/docs
-lives at `docs/` in this repository, so the file is
-`docs/docs/deployment/configuration.md`). At the time of writing that page
-lacks the shm cache's `flush_retries`, `flush_shards`, `flush_depth`,
-`evict_sample`, `half_life_ms`, `max_sharer_entries`, `data_pool`,
-`data_capacity`, and lists `invalidate_on_flush` under the `clio_cte_cache`
-(563) section, whose module does not have that key.
+`RT/config/clio_default.yaml`, and in the module's compose-key table under
+`site/pages/modules/`.
 
 ## 8. Known conflicts between design docs and code
 

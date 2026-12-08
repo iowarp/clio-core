@@ -1,7 +1,7 @@
 <!--
 title: Extend the storage system
 heading: Extend <em>the storage system.</em>
-description: Where to add a new storage backend, block device type, placement policy or data organizer to CLIO Core, and which of these can be built outside the source tree.
+description: Where to add a new storage backend, block device type, placement policy or data reorganizer to CLIO Core, and which of these can be built outside the source tree.
 eyebrow: Develop · Reference
 lede: Below the operator chain, the storage engine places data on tiers, and each tier is a block device. You can add a new kind of block device, or change how data is placed and moved. This page shows where each change goes.
 facts: Kind | Reference, with source pointers ; Paths | Relative to the clio-core repository
@@ -43,7 +43,7 @@ kGetStats: 14           # Get performance statistics
     <tr><td>Let the storage engine accept it as a tier type</td><td>The <code>bdev_type</code> check in <code>context-transfer-engine/core/src/core_config.cc</code> and the string-to-type mapping in <code>context-transfer-engine/core/src/core_runtime.cc</code></td></tr>
   </tbody>
 </table></div>
-<p>Per the <a href="https://github.com/iowarp/clio-core/blob/main/AGENTS.md">contributor guide</a>, document new configuration keys in <code>context-runtime/config/clio_default.yaml</code>.</p>
+<p>Document new configuration keys, with their defaults and options, in <code>context-runtime/config/clio_default.yaml</code>.</p>
 
 <h2>Placement and tiering policies</h2>
 <p>Placement and tiering run inside the storage engine and use its internal state, so new policies are added to CLIO Core itself.</p>
@@ -51,7 +51,7 @@ kGetStats: 14           # Get performance statistics
   <thead><tr><th>Policy</th><th>Interface</th><th>Register it in</th><th>Selected by</th></tr></thead>
   <tbody>
     <tr><td>Placement: which tier a new blob goes to</td><td><code>DataPlacementEngine::SelectTargets</code> in <code>context-transfer-engine/core/include/clio_cte/core/dpe/dpe.h</code></td><td><code>DpeFactory::CreateDpe</code> and <code>StringToDpeType</code> in <code>core/src/dpe/dpe.cc</code>, plus the allowed values in <code>core/src/core_config.cc</code></td><td><code>dpe: {dpe_type: ...}</code></td></tr>
-    <tr><td>Tiering: when blobs move between tiers</td><td><code>DataOrganizer::Reorganize</code> in <code>context-transfer-engine/core/include/clio_cte/core/data_organizer/data_organizer.h</code></td><td><code>DataOrganizerFactory::Get</code> in <code>core/src/data_organizer/data_organizer.cc</code>, plus the allowed values in <code>core/src/core_config.cc</code></td><td><code>organizer: ...</code></td></tr>
+    <tr><td>Tiering: when blobs move between tiers</td><td><code>DataOrganizer::Reorganize</code> in <code>context-transfer-engine/data_reorganizer/include/clio_cte/data_reorganizer/policies/data_organizer.h</code></td><td><code>DataOrganizerFactory::Get</code> in <code>context-transfer-engine/data_reorganizer/src/policies/data_organizer.cc</code>, plus the allowed names checked by <code>IsKnownOrganizerName</code> in <code>data_reorganizer/include/clio_cte/data_reorganizer/data_reorganizer_tasks.h</code></td><td><code>organizer: ...</code> in the <code>clio_cte_data_reorganizer</code> compose entry</td></tr>
   </tbody>
 </table></div>
 <p>To move data from outside without a new policy, change blob scores from a client, as <a href="/tutorials/operators.html#moving-data-yourself">Compose data operators</a> shows. The storage engine moves each blob to the tier that matches its new score.</p>

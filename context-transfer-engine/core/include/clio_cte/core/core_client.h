@@ -692,6 +692,37 @@ class Client : public clio::run::ContainerClient {
   /** @return true when connected to a ready cache segment */
   bool HasCache() const { return cache_ != nullptr && cache_->Ready(); }
 
+  /**
+   * Writes of one blob still buffered in the shared-memory cache: logged by
+   * a put and not yet landed at the blob's home (wbegin_ - retired_).
+   * @param tag_id tag of the blob
+   * @param blob_name blob name
+   * @return the count; 0 when no cache is connected or the blob is not held
+   */
+  clio::run::u32 CachedPending(const TagId &tag_id,
+                               const std::string &blob_name) {
+    if (!HasCache()) return 0;
+    return cache_->BlobPending(tag_id.major_, tag_id.minor_, blob_name.data(),
+                               blob_name.size());
+  }
+
+  /**
+   * A tag's sticky flush error in the shared-memory cache, left in place
+   * for the next SyncTag (which returns and clears it).
+   * @param tag_id the tag
+   * @return the first failed flush's rc; 0 when none or no cache
+   */
+  clio::run::u32 CachedTagError(const TagId &tag_id) {
+    if (!HasCache()) return 0;
+    return cache_->PeekTagError(tag_id.major_, tag_id.minor_);
+  }
+
+  /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
+   *  a cache. */
+  void KickCacheFlusher() {
+    if (HasCache()) cache_->KickFlusher();
+  }
+
   /** @return the keys of the connected cache (zero when not connected) */
   const ShmCacheKeys &CacheKeys() const { return cache_keys_; }
 
@@ -716,7 +747,8 @@ class Client : public clio::run::ContainerClient {
    * @param size bytes to write
    * @param src source bytes (private memory; reusable when this returns)
    * @param score placement score (task path only)
-   * @param ctx operation context, or nullptr for none (task path only)
+   * @param ctx operation context, or nullptr for none (task path only;
+   *        Context::kBypassShmCache in op_flags_ skips the cache segment)
    * @param flags put flags (kCtePut*)
    * @param pool_query task-path routing
    * @return 0 on success; EINVAL for a null source, ENOMEM when the task
@@ -734,7 +766,12 @@ class Client : public clio::run::ContainerClient {
     if (src == nullptr) {
       return EINVAL;
     }
-    if (TryPutCached(tag_id, blob_name, offset, size, src, flags)) {
+    // An explicit score is a placement the cache cannot record (it flushes
+    // with the auto score), so such a put takes the task path.
+    const bool bypass =
+        score >= 0.0f ||
+        (ctx != nullptr && (ctx->op_flags_ & Context::kBypassShmCache) != 0);
+    if (!bypass && TryPutCached(tag_id, blob_name, offset, size, src, flags)) {
       return 0;
     }
     const Context none;
@@ -754,6 +791,12 @@ class Client : public clio::run::ContainerClient {
   /** Back-off cap between kBusy retries (us). With the start above the
    *  whole retry budget is under 1 ms before the task path takes over. */
   static constexpr clio::run::u64 kCacheBusyBackoffMaxUs = 256;
+  /** Poll interval while a full cache waits for the flusher (us). */
+  static constexpr clio::run::u64 kCacheRoomPollUs = 50;
+  /** How long a put refused for room waits for the flusher to land what
+   *  was buffered before it (ms), matching the task path's
+   *  nospace_wait_ms default, before it writes around the cache. */
+  static constexpr double kCacheRoomWaitMs = 250.0;
 
   /**
    * The SHM cache half of PutBlob alone: copy a write into the segment or
@@ -761,7 +804,11 @@ class Client : public clio::run::ContainerClient {
    * pinned (kBusy: a flush in flight, its buffer must grow) is retried
    * with a bounded exponential back-off, holding no lock while it sleeps,
    * so the flush that holds the pin (and the home's invalidation it
-   * waits on) can finish. Any other refusal returns at once.
+   * waits on) can finish. A put refused for room (kNoSpace: the log or the
+   * buffers are full) waits, in this process, for the flusher to land the
+   * ranges buffered before it -- landed ranges are clean and evictable --
+   * instead of sending a task; only a segment that frees nothing within
+   * kCacheRoomWaitMs writes around it. Any other refusal returns at once.
    * @param tag_id tag of the blob
    * @param blob_name blob name
    * @param offset offset within the blob
@@ -777,7 +824,11 @@ class Client : public clio::run::ContainerClient {
       return false;
     }
     clio::run::u64 backoff_us = kCacheBusyBackoffStartUs;
-    for (int attempt = 0;; ++attempt) {
+    int busy_tries = 0;
+    bool waiting_room = false;
+    clio::run::u64 room_target = 0;
+    std::chrono::steady_clock::time_point room_t0;
+    for (;;) {
       const wtc::Status st =
           cache_->TryPut(tag_id.major_, tag_id.minor_, blob_name.data(),
                          blob_name.size(), offset, size, src, flags,
@@ -785,9 +836,39 @@ class Client : public clio::run::ContainerClient {
       if (st == wtc::Status::kOk) {
         return true;
       }
-      if (st != wtc::Status::kBusy || attempt >= kCacheBusyRetries) {
+      if (st == wtc::Status::kNoSpace) {
+        if (!waiting_room) {
+          waiting_room = true;
+          room_target = cache_->PushedNow();
+          room_t0 = std::chrono::steady_clock::now();
+        }
+        const double waited_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - room_t0)
+                .count();
+        // Room follows the flusher landing what was buffered before this
+        // put; once that has landed (or the wait ran out) nothing more is
+        // coming, so the put writes around the cache.
+        if (cache_->FlushedThrough(room_target) ||
+            waited_ms >= kCacheRoomWaitMs) {
+          if (cache_->FlushedThrough(room_target)) {
+            // Landed: one more try, now that those buffers are clean.
+            const wtc::Status st2 = cache_->TryPut(
+                tag_id.major_, tag_id.minor_, blob_name.data(),
+                blob_name.size(), offset, size, src, flags,
+                /*may_block=*/false);
+            if (st2 == wtc::Status::kOk) return true;
+          }
+          return false;
+        }
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(kCacheRoomPollUs));
+        continue;
+      }
+      if (st != wtc::Status::kBusy || busy_tries >= kCacheBusyRetries) {
         return false;
       }
+      ++busy_tries;
       std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
       backoff_us = std::min(backoff_us * 2, kCacheBusyBackoffMaxUs);
     }
@@ -1332,34 +1413,6 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * Asynchronously set the data organizer's phase hint (Method::kReorganizeHint).
-   * The value is opaque to the core: it is stored on every container and read
-   * by the configured DataOrganizer on its next Reorganize round, which decides
-   * what a given value means for its policy.
-   * @param hint Opaque phase indicator (e.g. algorithm phase or iteration)
-   * @param pool_query Routing; Broadcast by default so all containers agree
-   */
-  clio::run::Future<ReorganizeHintTask> AsyncReorganizeHint(
-      clio::run::i32 hint,
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Broadcast()) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-    auto task = ipc_manager->NewTask<ReorganizeHintTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, hint);
-    return ipc_manager->Send(task);
-  }
-
-  /**
-   * Set the data organizer's phase hint and wait until every container has it.
-   * @param hint Opaque phase indicator; see AsyncReorganizeHint
-   * @return the task's return code (0 on success)
-   */
-  clio::run::u32 ReorganizeHint(clio::run::i32 hint) {
-    auto task = AsyncReorganizeHint(hint);
-    task.Wait();
-    return task->GetReturnCode();
-  }
-
-  /**
    * Asynchronously truncate a blob to an exact logical size (grow/shrink).
    * @param tag_id Tag the blob belongs to
    * @param blob_name Blob to resize
@@ -1679,23 +1732,6 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * Asynchronous poll telemetry log - returns immediately
-   * @param minimum_logical_time Minimum logical time filter
-   * @param pool_query Pool query for task routing (default: Dynamic)
-   */
-  clio::run::Future<PollTelemetryLogTask> AsyncPollTelemetryLog(
-      std::uint64_t minimum_logical_time,
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Dynamic()) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-
-    auto task = ipc_manager->NewTask<PollTelemetryLogTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query,
-        minimum_logical_time);
-
-    return ipc_manager->Send(task);
-  }
-
-  /**
    * Asynchronous get blob score - returns immediately
    * @param tag_id Tag ID
    * @param blob_name Name of the blob
@@ -1916,6 +1952,26 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Asynchronous blob-stat snapshot (Method::kListBlobStats). Read-only: the
+   * slice `shard_id` of `num_shards` cooperating callers, hash-partitioned by
+   * blob key, so each caller receives only its share of the map.
+   * @param shard_id Slice index owned by the caller, in [0, num_shards)
+   * @param num_shards Number of cooperating slices (1 returns every blob)
+   * @param pool_query Pool query for task routing (default: Local)
+   * @return future for the ListBlobStatsTask
+   */
+  clio::run::Future<ListBlobStatsTask> AsyncListBlobStats(
+      clio::run::u32 shard_id, clio::run::u32 num_shards,
+      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Local()) {
+    auto *ipc_manager = CLIO_CPU_IPC;
+
+    auto task = ipc_manager->NewTask<ListBlobStatsTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, shard_id, num_shards);
+
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * List the blobs (tag id + name) whose names fully match `blob_regex` on
    * the containers `pool_query` reaches - asynchronous. Local() lists this
    * node's blobs; Broadcast() the whole cluster's.
@@ -2043,30 +2099,6 @@ class Client : public clio::run::ContainerClient {
     return ipc_manager->Send(task);
   }
 
-  /**
-   * Asynchronous dynamic reorganize - periodic internal data-organizer driver
-   * (issue #738). Spawned from the CTE server's Create() once per configured
-   * organizer replica; each firing delegates to the configured DataOrganizer.
-   * @param pool_query Pool query for task routing (default: Local)
-   * @param replica_id 0-based organizer replica index (partitions blob space)
-   * @param period_us Period in microseconds (0 = one-shot)
-   */
-  clio::run::Future<DynamicReorganizeTask> AsyncDynamicReorganize(
-      const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Local(),
-      clio::run::u32 replica_id = 0,
-      double period_us = 0) {
-    auto *ipc_manager = CLIO_CPU_IPC;
-
-    auto task = ipc_manager->NewTask<DynamicReorganizeTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, replica_id);
-
-    if (period_us > 0) {
-      task->SetPeriod(period_us, clio::run::kMicro);
-      task->SetFlags(TASK_PERIODIC);
-    }
-
-    return ipc_manager->Send(task);
-  }
 #endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST
@@ -2077,10 +2109,13 @@ class Client : public clio::run::ContainerClient {
   ShmCacheKeys cache_keys_;
 
   /** Guards CacheViews(). A function-local static, not a member, so Client
-   *  stays copyable (callers copy it; a mutex member would delete that). */
+   *  stays copyable (callers copy it; a mutex member would delete that).
+   *  Leaked so a client attaching from an atexit handler or a late thread
+   *  never locks a destroyed mutex (macOS libc++ throws on that).
+   *  @return the process-wide mutex over CacheViews() (never destroyed) */
   static std::mutex &CacheViewMutex() {
-    static std::mutex mu;
-    return mu;
+    static std::mutex *mu = new std::mutex();
+    return *mu;
   }
 
   /** Process-wide segment views, one per (runtime pid, cache pool). Clients

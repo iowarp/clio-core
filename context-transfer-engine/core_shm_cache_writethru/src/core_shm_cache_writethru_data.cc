@@ -65,6 +65,10 @@ namespace wtc = clio::cte::core::wtc;
 using clio::cte::core::BlobRegion;
 
 static constexpr double kBarrierPollUs = 10.0;
+/** FillOnce: how often a waiter checks the fill it waits for, and the most
+ *  it waits before reading the chain itself. */
+static constexpr double kFillWaitPollUs = 20.0;
+static constexpr int kFillWaitMaxMs = 500;
 static constexpr double kNoSpacePollUs = 50.0;
 /** Waits for segment room before a put writes around the cache (~1 ms),
  *  once no range buffered before the put's first refusal is still
@@ -428,6 +432,7 @@ clio::run::TaskResume Runtime::PutBlob(
       CLIO_CO_AWAIT(ForwardToCore(Method::kPutBlob,
                                   task.template Cast<clio::run::Task>()));
     }
+    NoteThroughRc(task->GetReturnCode());
     // Drop again now that the write landed: a local reader may have cached
     // the pre-write size (or bytes) between the drop above and the landing,
     // and neither the home (it skips the writer) nor a single-node run
@@ -441,6 +446,15 @@ clio::run::TaskResume Runtime::PutBlob(
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteThroughRc(clio::run::u32 rc) {
+  if (!view_.Ready()) return;
+  if (clio::cte::core::PutRcIsNoSpace(rc)) {
+    view_.SetTierFull(true);
+  } else if (rc == 0 && view_.TierFull()) {
+    view_.SetTierFull(false);  // room again: buffer puts once more
+  }
 }
 
 clio::run::TaskResume Runtime::WriteAroundRecord(
@@ -462,6 +476,7 @@ clio::run::TaskResume Runtime::WriteAroundRecord(
     CLIO_CO_AWAIT(f);
     *rc = f.get() == nullptr ? 1u : f->GetReturnCode();
   }
+  NoteThroughRc(*rc);
   if (view_.Ready()) {  // see PutBlob: drop what a reader cached meanwhile
     view_.Invalidate(tag.major_, tag.minor_, name.c_str(), name.size());
   }
@@ -477,9 +492,16 @@ clio::run::TaskResume Runtime::MultiPutBlob(
   {
     clio::cte::core::MultiPutBatchView batch;
     const bool attached = clio::cte::core::MultiPutBatchView::Attach(*task, &batch);
-    if (view_.Ready() && view_.MdOnly() && attached) {
-      // Metadata only: the batch goes down as one task, then every
-      // record's cached metadata is dropped here and at its home.
+    // A write-back cache's flush landing (cache_base, flush_pool = this
+    // pool) is acknowledged data on its way to persistent storage: pass it
+    // down unchanged and drop the copies it supersedes, exactly as in
+    // metadata-only mode. Absorbing it (data mode) would flush it back to
+    // the write-back cache as a new dirty write, around and around.
+    const bool landing =
+        task->route_blob_.str() == clio::cte::core::kCacheLandBlob;
+    if (view_.Ready() && (view_.MdOnly() || landing) && attached) {
+      // Metadata only (or a landing): the batch goes down as one task, then
+      // every record's cached metadata is dropped here and at its home.
       std::vector<BlobKey> keys;
       std::vector<TagId> tags;
       for (size_t i = 0; i < batch.size(); ++i) {
@@ -530,7 +552,15 @@ clio::run::TaskResume Runtime::MultiPutBlob(
           CLIO_CO_AWAIT(WriteAroundRecord(d.tag_id_, d.blob_name_, d.offset_,
                                           d.size_, batch.base_ + d.payload_off_,
                                           d.flags_, &rc));
-          st = rc == 0 ? wtc::Status::kOk : wtc::Status::kMiss;
+          if (rc != 0) {
+            // The chain's own code (a full tier is a no-space code the
+            // caller reports as ENOSPC), not a generic failure.
+            if (task->first_rc_ == 0) {
+              task->first_rc_ = static_cast<decltype(task->first_rc_)>(rc);
+            }
+            continue;
+          }
+          st = wtc::Status::kOk;
         }
         if (st != wtc::Status::kOk) {
           if (task->first_rc_ == 0) task->first_rc_ = 1;
@@ -592,6 +622,14 @@ clio::run::TaskResume Runtime::RegisterSharer(const TagId &tag,
           container_id_, PackKeys({k}));
       auto fut = ipc->Send(reg);
       CLIO_CO_AWAIT(fut);
+      if (fut.get() == nullptr || fut->GetReturnCode() != 0) {
+        // The home did not record us (down, or restarting): no write's
+        // invalidation would reach this copy. Bump the entry's epoch so the
+        // fill the caller is about to make is voided and nothing is served.
+        if (view_.Ready()) {
+          view_.Invalidate(tag.major_, tag.minor_, name.c_str(), name.size());
+        }
+      }
     }
   }
   CLIO_CO_RETURN;
@@ -638,9 +676,77 @@ clio::run::TaskResume Runtime::FillFromChain(const TagId &tag,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::FillOnce(const TagId &tag,
+                                        const std::string &name,
+                                        bool *filled) {
+  CLIO_TASK_BODY_BEGIN
+  *filled = false;
+  {
+    const std::string key = FenceKey(tag, name);
+    bool leader = false;
+    {
+      std::lock_guard<std::mutex> lk(fence_mu_);
+      leader = fills_inflight_.insert(key).second;
+    }
+    if (leader) {
+      CLIO_CO_AWAIT(FillFromChain(tag, name, filled));
+      std::lock_guard<std::mutex> lk(fence_mu_);
+      fills_inflight_.erase(key);
+      CLIO_CO_RETURN;
+    }
+    // Another miss of this blob is fetching it: wait for that fill rather
+    // than copy the whole blob down the chain again. Bounded, so a stalled
+    // fill costs its waiters at most the budget before they read the chain.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kFillWaitMaxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard<std::mutex> lk(fence_mu_);
+        if (fills_inflight_.count(key) == 0) break;
+      }
+      CLIO_CO_AWAIT(clio::run::yield(kFillWaitPollUs));
+    }
+    *filled = true;  // re-check the segment; a miss reads the chain
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::StartPrefetch(const TagId &tag, const std::string &name) {
+  if (!view_.Ready() || view_.MdOnly() || name.size() > wtc::kMaxBlobName) {
+    return;
+  }
+  char probe = 0;
+  if (view_.TryGet(tag.major_, tag.minor_, name.c_str(), name.size(), 0, 1,
+                   &probe) == wtc::Status::kOk) {
+    return;  // already held
+  }
+  {
+    std::lock_guard<std::mutex> lk(fence_mu_);
+    if (fills_inflight_.count(FenceKey(tag, name)) != 0) return;
+  }
+  // The warm-up is an ordinary one-byte read of the blob through this
+  // container: it misses, fills (FillOnce, with all its write fences), and
+  // copies one byte into a scratch byte nobody reads. Fire-and-forget, so the
+  // hint's caller is answered now; a local task owns no received buffer.
+  static char scratch[64];
+  auto *ipc = CLIO_IPC;
+  auto t = ipc->NewTask<clio::cte::core::GetBlobTask>(
+      clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local(), tag,
+      name, 0, 1, 0u, ctp::ipc::ShmPtr<>::FromRaw(scratch),
+      clio::cte::core::Context());
+  t.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+  ipc->Send(t);
+}
+
 clio::run::TaskResume Runtime::GetBlob(
     clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if ((task->flags_ & clio::cte::core::kCtePrefetchHint) != 0) {
+    StartPrefetch(task->tag_id_, task->GetBlobName());
+    task->SetReturnCode(0);
+    CLIO_CO_RETURN;
+  }
   {
     const std::string name = task->GetBlobName();
     auto *ipc = CLIO_IPC;
@@ -662,7 +768,12 @@ clio::run::TaskResume Runtime::GetBlob(
       }
       CLIO_CO_AWAIT(BeginChainRead(tag, name));
       bool filled = false;
-      CLIO_CO_AWAIT(FillFromChain(tag, name, &filled));
+      // A large read (a streaming pass over whole pages) is served by range
+      // below and fills nothing: filling would copy the blob twice and
+      // evict the pages small shared reads keep hitting.
+      if (config_.fill_max_read_ == 0 || task->size_ <= config_.fill_max_read_) {
+        CLIO_CO_AWAIT(FillOnce(tag, name, &filled));
+      }
       if (filled &&
           view_.TryGet(tag.major_, tag.minor_, name.c_str(), name.size(),
                        task->offset_, task->size_, dst) == wtc::Status::kOk) {

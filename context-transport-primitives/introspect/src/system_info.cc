@@ -576,18 +576,59 @@ std::string SystemInfo::GetMemfdPath(const std::string &name) {
   return GetMemfdDir() + "/" + base;
 }
 
-void SystemInfo::EnsureMemfdDir() {
+SystemInfo::MemfdDirState SystemInfo::CheckMemfdDir() {
+#if CTP_ENABLE_PROCFS_SYSINFO
+  // lstat, not stat: a link is refused even when it points at a directory of
+  // this user's, because whoever owns the link chooses where it points.
+  struct stat st;
+  if (lstat(GetMemfdDir().c_str(), &st) != 0) {
+    return errno == ENOENT ? MemfdDirState::kMissing : MemfdDirState::kUnsafe;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+      (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    return MemfdDirState::kUnsafe;
+  }
+  return MemfdDirState::kPrivate;
+#else
+  // Windows: the directory is under the user's own %TEMP%.
+  std::error_code ec;
+  return std::filesystem::is_directory(GetMemfdDir(), ec)
+             ? MemfdDirState::kPrivate
+             : MemfdDirState::kMissing;
+#endif
+}
+
+bool SystemInfo::EnsureMemfdDir() {
   std::string dir = GetMemfdDir();
 #if CTP_ENABLE_PROCFS_SYSINFO
   // All POSIX platforms (Linux, macOS, BSD) need this per-user dir to exist:
   // it holds the file-backed shared-memory segments and the IPC Unix-domain
   // socket. It was previously Linux-only, so on macOS the IPC socket bind
   // failed ("failed to bind Unix socket") because the parent dir was absent.
+  // mkdir fails with EEXIST when the directory is already there, which is the
+  // usual case; CheckMemfdDir then decides whether it is ours.
   mkdir(dir.c_str(), 0700);
 #elif CTP_ENABLE_WINDOWS_SYSINFO
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
 #endif
+  switch (CheckMemfdDir()) {
+    case MemfdDirState::kPrivate:
+      return true;
+    case MemfdDirState::kMissing:
+      fprintf(stderr, "clio: could not create the directory %s\n",
+              dir.c_str());
+      return false;
+    case MemfdDirState::kUnsafe:
+      break;
+  }
+  fprintf(stderr,
+          "clio: %s must be a directory owned by this user that no other user "
+          "can write. Remove it, or set CLIO_MEMFD_DIR to a directory of your "
+          "own.\n",
+          dir.c_str());
+  errno = EACCES;  // reported by GetLastSharedMemoryError
+  return false;
 }
 
 bool SystemInfo::CreateNewSharedMemory(File &fd, const std::string &name,
@@ -603,7 +644,10 @@ bool SystemInfo::CreateNewSharedMemory(File &fd, const std::string &name,
     close(fd.posix_fd_);
     return false;
   }
-  EnsureMemfdDir();
+  if (!EnsureMemfdDir()) {
+    close(fd.posix_fd_);
+    return false;
+  }
   std::string memfd_path = GetMemfdPath(name);
   unlink(memfd_path.c_str());
   std::string proc_path =
@@ -623,7 +667,9 @@ bool SystemInfo::CreateNewSharedMemory(File &fd, const std::string &name,
   // with "Address already in use". Back the segment with a regular file in
   // the memfd dir instead: arbitrary-length names, an openable path for
   // cross-process attach, and MAP_SHARED gives identical semantics.
-  EnsureMemfdDir();
+  if (!EnsureMemfdDir()) {
+    return false;
+  }
   std::string shm_path = GetMemfdPath(name);
   fd.posix_fd_ = open(shm_path.c_str(), O_CREAT | O_RDWR, 0600);
   if (fd.posix_fd_ < 0) {
@@ -733,12 +779,28 @@ bool SystemInfo::CreateNewSharedMemory(File &fd, const std::string &name,
     SetLastError(map_err);
     return false;
   }
+
+  // Unlink the file now that the section holds it, so the segment dies with
+  // its last mapping the way Linux's memfd does. Nothing needs the path any
+  // more: every attacher opens the section by name, and the file was opened
+  // with FILE_SHARE_DELETE. Without this, a process that was killed left its
+  // segment file behind for good -- 0.5 GB per client, several GB a day on a
+  // machine whose runtimes were stopped by force -- and only a later clean
+  // stop of the same pid would have removed it. Best effort: where the
+  // filesystem cannot unlink an open file, DestroySharedMemory still removes
+  // it on a clean shutdown, as before.
+  DeleteFileA(shm_path.c_str());
   return true;
 #endif
 }
 
 bool SystemInfo::OpenSharedMemory(File &fd, const std::string &name) {
 #if CTP_ENABLE_PROCFS_SYSINFO
+  // A segment found in a directory another user controls could be theirs.
+  if (CheckMemfdDir() != MemfdDirState::kPrivate) {
+    errno = EACCES;
+    return false;
+  }
 #if __linux__
   std::string memfd_path = GetMemfdPath(name);
   fd.posix_fd_ = open(memfd_path.c_str(), O_RDWR);
@@ -1058,11 +1120,20 @@ bool SystemInfo::IsProcessAlive(int pid) {
 #if CTP_ENABLE_PROCFS_SYSINFO
   return kill(pid, 0) != -1 || errno != ESRCH;
 #elif CTP_ENABLE_WINDOWS_SYSINFO
-  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                         static_cast<DWORD>(pid));
-  if (h == NULL) return false;
+  // OpenProcess alone is not a liveness test: it succeeds for a process that
+  // has exited for as long as anyone still holds a handle to it (a parent, a
+  // job, a debugger, an antivirus scanner), so a killed runtime read as alive
+  // and its pid's files were never reclaimed. Ask whether the process object
+  // is signaled instead -- a process object is signaled exactly when it has
+  // exited. ERROR_ACCESS_DENIED means the process exists but is not ours to
+  // open (another user, a protected process), which is alive, like EPERM from
+  // kill() above; only a pid that names no process is dead.
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                         FALSE, static_cast<DWORD>(pid));
+  if (h == NULL) return GetLastError() == ERROR_ACCESS_DENIED;
+  const DWORD wait = WaitForSingleObject(h, 0);
   CloseHandle(h);
-  return true;
+  return wait != WAIT_OBJECT_0;
 #endif
 }
 

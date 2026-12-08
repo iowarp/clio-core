@@ -59,6 +59,46 @@ TEST_CASE("TransactionLog - Open Log Sync Size", "[cte][txnlog]") {
   TxnRemove(path);
 }
 
+TEST_CASE("TransactionLog - Sync reports success on a healthy log",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_sync_ok");
+  TxnRemove(path);
+  TransactionLog log;
+  log.Open(path, 4096);
+  TxnDelTag txn;
+  txn.tag_major_ = 1;
+  txn.tag_minor_ = 2;
+  log.Log(TxnType::kDelTag, txn);
+  REQUIRE(log.Sync());
+  REQUIRE(log.Sync());  // clean: nothing to flush, still durable
+  REQUIRE_FALSE(log.SyncFailed());
+  log.Close();
+  TxnRemove(path);
+}
+
+/**
+ * #1443: a log whose records cannot be written must say so, and keep
+ * saying so. /dev/full accepts the open and fails every write with ENOSPC,
+ * the same as a full device under the WAL.
+ */
+TEST_CASE("TransactionLog - a failed sync is reported and sticky",
+          "[cte][txnlog]") {
+  if (!fs::exists("/dev/full")) return;
+  TransactionLog log;
+  log.Open("/dev/full", 4096);
+  REQUIRE(log.IsActive());
+  TxnDelTag txn;
+  txn.tag_major_ = 3;
+  txn.tag_minor_ = 4;
+  log.Log(TxnType::kDelTag, txn);
+  REQUIRE_FALSE(log.Sync());
+  REQUIRE(log.SyncFailed());
+  // A retry must not report durability: nothing new was written, yet the
+  // earlier records are still lost.
+  REQUIRE_FALSE(log.Sync());
+  log.Close();
+}
+
 TEST_CASE("TransactionLog - CreateNewBlob roundtrip", "[cte][txnlog]") {
   std::string path = TxnTempFile("txn_create_blob");
   TxnRemove(path);

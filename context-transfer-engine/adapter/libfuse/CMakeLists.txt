@@ -55,7 +55,8 @@ set(CLIO_FUSE3_LIBRARIES "${FUSE3_LIBRARIES}" CACHE INTERNAL "")
 
 add_executable(clio_cte_fuse
     fuse_cte.cc       # FUSE operation callbacks (unit-tested, coverage-tracked)
-    fuse_cte_main.cc) # process entry / mount glue (coverage-excluded)
+    fuse_cte_main.cc  # process entry / mount glue (coverage-excluded)
+    fuse_single_fs.cc)  # CLIO_FS_BACKEND=single_fs: low-level session
 
 target_compile_definitions(clio_cte_fuse PRIVATE
     FUSE_USE_VERSION=35
@@ -72,6 +73,7 @@ target_include_directories(clio_cte_fuse PRIVATE
 target_link_directories(clio_cte_fuse PRIVATE ${FUSE3_LIBRARY_DIRS})
 target_link_libraries(clio_cte_fuse
     ${FUSE3_LIBRARIES}
+    clio_cte_single_fs          # CLIO_FS_BACKEND=single_fs: in-process namespace
     clio_cte_filesystem_client  # the FUSE adapter now delegates to the chimod
     clio_cte_core_client
     clio_cte_replication_client  # FlushTagTask, for the async-replication
@@ -79,6 +81,31 @@ target_link_libraries(clio_cte_fuse
                                  # no replication pool required at runtime)
     clio_cte_stream_client       # deferred O_APPEND (StreamClient)
     ctp::cxx)
+
+# CLIO_FS_BACKEND=shm_single: single_fs with its file data path through the
+# shm write-through cache (shm_singlefs library).
+if(TARGET clio_cte_shm_singlefs AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(clio_cte_fuse PRIVATE fuse_shm_single.cc)
+  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_SINGLE)
+  target_link_libraries(clio_cte_fuse clio_cte_shm_singlefs)
+endif()
+
+# CLIO_FS_BACKEND=hash: the hash_fs module behind the low-level API, the
+# kernel caching under hash_fs daemon leases (Linux only, like single_fs).
+if(TARGET clio_cte_hash_fs_client AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(clio_cte_fuse PRIVATE fuse_hash.cc)
+  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_HASH)
+  target_link_libraries(clio_cte_fuse clio_cte_hash_fs_client)
+endif()
+
+# CLIO_FS_BACKEND=shm_hash: the hash backend with its file data path in the
+# daemon, through the shm write-through cache (shm_hashfs library).
+if(TARGET clio_cte_shm_hashfs AND TARGET clio_cte_hash_fs_client AND
+   CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(clio_cte_fuse PRIVATE fuse_shm_hash.cc)
+  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_HASH)
+  target_link_libraries(clio_cte_fuse clio_cte_shm_hashfs)
+endif()
 
 # EXPERIMENTAL low-level adapter (issue #1007 follow-up): same delegated
 # operations, low-level session — attrs ride in create/lookup replies and

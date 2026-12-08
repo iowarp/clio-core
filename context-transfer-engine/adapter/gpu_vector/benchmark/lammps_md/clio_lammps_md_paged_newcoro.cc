@@ -82,7 +82,7 @@ struct Args {
   u32 maxneigh = 96;       // Verlet-list capacity per atom slot
   u32 rowchunk = 4;        // rows per block in the force pass (hold reuse)
   // --organizer-hint: announce the build->force turn to the CTE data
-  // organizer with a ReorganizeHint broadcast (clio_bench_phase SetPhase).
+  // organizer with a data reorganizer hint broadcast (clio_bench_phase SetPhase).
   // ONLY EFFECTIVE WITH --md: build_list/force live under `if (a.md)`, and
   // the non-MD path is a different loop entirely, so without --md the flag
   // parses and then does nothing.

@@ -231,6 +231,22 @@ inline std::string LocalZmqIpcPath(u32 port) {
 IpcMode IpcManager::SelectBestIpcMode() {
   ConfigManager *config = CLIO_CONFIG_MANAGER;
 
+  // Both probes look in the per-user memfd dir. If another user controls it,
+  // what is found there is not this user's runtime.
+  switch (ctp::SystemInfo::CheckMemfdDir()) {
+    case ctp::SystemInfo::MemfdDirState::kPrivate:
+      break;
+    case ctp::SystemInfo::MemfdDirState::kMissing:
+      HLOG(kDebug, "SelectBestIpcMode: no memfd dir -> TCP");
+      return IpcMode::kTcp;
+    case ctp::SystemInfo::MemfdDirState::kUnsafe:
+      HLOG(kWarning,
+           "SelectBestIpcMode: {} is not a private directory of this user; "
+           "using TCP",
+           ctp::SystemInfo::GetMemfdDir());
+      return IpcMode::kTcp;
+  }
+
   // 1. SHM: is the server's main segment present on this host?
   if (config) {
     std::string main_seg = config->GetSharedMemorySegmentName(kMainSegment);
@@ -296,6 +312,16 @@ bool IpcManager::ClientInit() {
          ipc_mode_ == IpcMode::kShm   ? "SHM"
          : ipc_mode_ == IpcMode::kIpc ? "IPC"
                                       : "TCP");
+  }
+
+  // SHM and IPC reach the runtime through the per-user memfd dir (and so does
+  // the local control socket on macOS); refuse a dir another user controls.
+  if ((ipc_mode_ != IpcMode::kTcp || UseLocalZmqIpc()) &&
+      !ctp::SystemInfo::EnsureMemfdDir()) {
+    HLOG(kError,
+         "IpcManager::ClientInit: {} is not a private directory of this user",
+         ctp::SystemInfo::GetMemfdDir());
+    return false;
   }
 
   // Parse retry timeout environment variable
@@ -544,6 +570,17 @@ bool IpcManager::ServerInit() {
     chi_cur_worker_key_created_ = true;
   }
   CTP_THREAD_MODEL->SetTls(chi_cur_worker_key_, static_cast<Worker *>(nullptr));
+
+  // Segments, the IPC socket and the pid record all go in the per-user memfd
+  // dir. Its default name under /tmp is predictable, so another user may have
+  // created it first; do not start in a dir this user does not own.
+  if (!ctp::SystemInfo::EnsureMemfdDir()) {
+    HLOG(kError,
+         "IpcManager::ServerInit: {} is not a private directory of this user; "
+         "refusing to start",
+         ctp::SystemInfo::GetMemfdDir());
+    return false;
+  }
 
   // Clear leftover shared memory segments from previous runs
   ClearUserIpcs();
@@ -2135,6 +2172,22 @@ void IpcManager::ControlChannelLoop() {
   zmq_ctx_term(ctx);
 }
 
+void IpcManager::NoteSendFailure(u64 node_id) {
+  if (node_id >= kHeardSlots) return;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  last_send_fail_ns_[node_id].store(now, std::memory_order_relaxed);
+}
+
+u64 IpcManager::NsSinceSendFailure(u64 node_id) const {
+  if (node_id >= kHeardSlots) return ~0ull;
+  const u64 last = last_send_fail_ns_[node_id].load(std::memory_order_relaxed);
+  if (last == 0) return ~0ull;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  return now > last ? now - last : 0;
+}
+
 u64 IpcManager::NsSinceHeardFrom(u64 node_id) const {
   if (node_id >= kHeardSlots) return ~0ull;
   const u64 last = last_heard_ns_[node_id].load(std::memory_order_relaxed);
@@ -2909,7 +2962,15 @@ void IpcManager::FreeBuffer(FullPtr<char> buffer_ptr) {
     allocator_map_lock_.ReadUnlock();
   }
   if (resolved_alloc != nullptr) {
-    resolved_alloc->Free(buffer_ptr);
+    // A process that died holding its segment's allocator lock would hold
+    // this thread forever: the free is abandoned instead (the reaper
+    // unmaps the dead process's segments whole).
+    if (!resolved_alloc->FreeOffsetUnlessHolderDead(
+            ctp::ipc::OffsetPtr<>(buffer_ptr.shm_.off_.load()))) {
+      HLOG(kDebug, "FreeBuffer: allocator {}.{} held by a dead process; "
+           "free abandoned", buffer_ptr.shm_.alloc_id_.major_,
+           buffer_ptr.shm_.alloc_id_.minor_);
+    }
     return;
   }
 
@@ -5221,6 +5282,30 @@ void Task::EnsureRunCtx() {
   }
 }
 
+/**
+ * Point a task addressed to an unplugged pool at that pool's successor.
+ * Used by RouteTask and Task::BeginRunContext, so a task still addressed to
+ * an unplugged pool (sent by a pool stacked above it that was never
+ * reconfigured) runs on the successor. Periodic tasks are NOT rewritten here:
+ * RouteTask retires them instead (see RouteTask).
+ * @param task Task whose pool_id_ may be rewritten in place
+ * @param pool_manager PoolManager holding the redirects; null is a no-op
+ * @return true if pool_id_ was rewritten
+ */
+static bool FollowUnplugRedirect(Task *task, PoolManager *pool_manager) {
+  if (pool_manager == nullptr) {
+    return false;
+  }
+  PoolId successor = pool_manager->RedirectOf(task->pool_id_);
+  if (successor.IsNull()) {
+    return false;
+  }
+  HLOG(kDebug, "Task: pool {} is unplugged; rerouting method {} to pool {}",
+       task->pool_id_, task->method_, successor);
+  task->pool_id_ = successor;
+  return true;
+}
+
 void Task::BeginRunContext() {
   // Reuse an existing RunContext (e.g. one created at RecvIn to hold the
   // response-routing state) rather than clobbering it — re-allocating here
@@ -5231,6 +5316,11 @@ void Task::BeginRunContext() {
   UnsetComplete();
   UnsetNewData();
 #if CTP_IS_HOST
+  // Network-received tasks arrive already routed and skip RouteTask's redirect
+  // step, so apply it here too (periodic tasks are retired by RouteTask).
+  if (!IsPeriodic()) {
+    FollowUnplugRedirect(this, CLIO_POOL_MANAGER);
+  }
   // Resolve the execution container: the real (local) container if one exists
   // (the common case), otherwise the static container.
   ExecContainer() = CLIO_POOL_MANAGER->GetRealOrStaticContainer(pool_id_);
@@ -5246,6 +5336,23 @@ RouteResult IpcManager::RouteTask(Future<Task> &future, bool force_enqueue) {
     HLOG(kWarning, "Worker {}: RouteTask - task_ptr is null",
          worker ? worker->GetId() : 0);
     return RouteResult::Dne;
+  }
+
+  // Pool unplugged with a successor (see PoolManager::RedirectOf). A periodic
+  // task of it (e.g. the cache's FlushData) must die, never run against the
+  // successor; any other task is rewritten to the successor and routed on.
+  // This runs before the collective and routed branches below.
+  PoolManager *redirect_pm = CLIO_POOL_MANAGER;
+  if (redirect_pm != nullptr &&
+      !redirect_pm->RedirectOf(task_ptr->pool_id_).IsNull()) {
+    if (task_ptr->IsPeriodic()) {
+      HLOG(kDebug, "RouteTask: retiring periodic task of unplugged pool {} "
+           "(method {})", task_ptr->pool_id_, task_ptr->method_);
+      task_ptr->SetReturnCode(1);
+      future.SetComplete();
+      return RouteResult::Dne;
+    }
+    FollowUnplugRedirect(task_ptr.get(), redirect_pm);
   }
 
   // Collective (ManyToOne / AllToOne) routing is handled before the normal

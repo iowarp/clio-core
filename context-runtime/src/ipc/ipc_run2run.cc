@@ -444,6 +444,9 @@ void IpcManagerRun2Run::SendInExecutePlan(
       case SendInAction::kSkip:
         break;
       case SendInAction::kFailFast: {
+        // Evidence for the liveness prober (a node we cannot reach may still
+        // be heard from: one-way loss).
+        ipc_manager->NoteSendFailure(rp.target_node_id);
         static std::atomic<clio::run::u64> skip_logged{0};
         if (skip_logged.fetch_add(1, std::memory_order_relaxed) % 1000 == 0) {
           HLOG(kWarning,
@@ -869,8 +872,8 @@ bool IpcManagerRun2Run::AllContainersPresent(
   // Registered is not enough either: the real container is registered before
   // its Create body has run, and a peer that finished startup first can send
   // it work in that window. CTE's GetOrCreateTag then ran against a container
-  // whose Create had not yet allocated its telemetry ring and dereferenced
-  // null in LogTelemetry (SIGSEGV on one rank of a 4-node clio-ml run). Hold
+  // whose Create had not yet allocated its per-container state and
+  // dereferenced null there (SIGSEGV on one rank of a 4-node clio-ml run). Hold
   // the archive until the pool's Create has finished, like IsClientAdmissible
   // does for local clients.
   for (const auto &task_info : archive.GetTaskInfos()) {
@@ -1704,6 +1707,7 @@ void IpcManagerRun2Run::ProcessRetryQueues() {
     if (elapsed >= task_timeout) {
       HLOG(kError, "[RetryQueue] SendIn task timed out after {}s for node {}",
            elapsed, it->target_node_id);
+      ipc_manager->NoteSendFailure(it->target_node_id);
       // Do NOT just drop the entry: the replica copy's return code is invisible
       // to anyone, the origin task stays in send_map_ with this replica
       // unaccounted, and the client's Future::Wait() hangs FOREVER (issue #774
@@ -1829,6 +1833,12 @@ void IpcManagerRun2Run::ScanSendMapTimeouts() {
       if (task_net_timeout >= 0) {
         task_timeout = task_net_timeout;
       }
+      // Fail-fast: a task sent to a peer that is now declared dead went to
+      // a process that is gone; no answer will come. Waiting the retry
+      // window on top of the detection doubled a dead owner's stall (#1467:
+      // ~22 s, then EIO, for a read the stand-in could have served). The
+      // caller resends to the stand-in, as for a send that fails fast.
+      if (Run2RunFailFastDead()) task_timeout = 0.0f;
 
       OriginProgress &prog = kv.second;
       for (clio::run::u32 rid = 0; rid < prog.replicas.size(); ++rid) {

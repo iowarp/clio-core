@@ -16,7 +16,7 @@ Paths are relative to `context-runtime/` unless they name another component
 
 ## 2. Processes
 
-- **Runtime (server) process**: `clio_run start` (kServer mode). Owns the
+- **Runtime (server) process**: `clio-run start` (kServer mode). Owns the
   shared-memory segments, the workers, every pool's containers, and the
   network endpoints. One runtime per node; nodes are listed in the hostfile.
 - **Client processes**: applications and adapters linking module client
@@ -42,8 +42,6 @@ Paths are relative to `context-runtime/` unless they name another component
   `ServerFinalize` then `ClientFinalize` (`:163-183`). Call
   `CLIO_RUNTIME_FINALIZE()` before exit in tests (ZMQ context teardown hangs
   otherwise).
-- There is no `CLIO_RUNTIME_INIT` macro any more (only a stale mention in a
-  comment, `clio_runtime.h:81`).
 
 ## 3. Managers (singletons)
 
@@ -222,7 +220,10 @@ Never hardcode `/tmp/clio_*`. Use (`CTP introspect/src/system_info.cc:524-573`):
   `/tmp/clio_$USER` (Windows: `%TEMP%/clio_<USERNAME>`).
 - `ctp::SystemInfo::GetMemfdPath(name)` -> `<dir>/<name>` (a leading `/` is
   stripped).
-- `ctp::SystemInfo::EnsureMemfdDir()` -> creates the directory (0700).
+- `ctp::SystemInfo::EnsureMemfdDir()` -> creates the directory (0700) and
+  returns false unless it is a real directory owned by this user that no
+  other user can write (`CheckMemfdDir()`). The runtime refuses to start and
+  SHM/IPC clients refuse to attach otherwise.
 - IPC socket: `ctp::SystemInfo::GetMemfdPath("clio_" + std::to_string(port) + ".ipc")`.
 
 ### Automatic cleanup at runtime start
@@ -306,5 +307,5 @@ that appear in older notes but are read nowhere: `CLIO_X`,
 - `work_orchestrator.cc:86-96` log text "task + 1 dedicated network" (the
   DefaultScheduler layout differs).
 - `scheduler.h:84`, `default_sched.h:98`: monitor "~500 ms" (it is 100 ms).
-- `config/clio_default.yaml:100` documents `first_busy_wait: 10000`; the code
-  default is 1000 us (`src/config_manager.cc:464`).
+- `first_busy_wait`: code default and `config/clio_default.yaml` both 50000 us
+  (they disagreed, 1000 vs 10000, until the parking change).

@@ -23,7 +23,11 @@
 #include <clio_cte/gpu_vector/page.h>
 #include <clio_cte/gpu_vector/prefetch.h>
 
+#if defined(_WIN32)
+#include <io.h>  // _write: the async-signal-safe stderr write below
+#else
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <csignal>
@@ -36,6 +40,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <mutex>
+#include <list>
 
 namespace clio::cte::gpu_vector {
 
@@ -53,30 +60,53 @@ namespace clio::cte::gpu_vector {
  * implied by it).
  */
 
-/** A device-resident task region and its host snapshot (see
- *  ResumeWhenComplete). One per vector device table; host-only. */
+/** A device-resident task region (see ResumeWhenComplete). One per vector device table; host-only. */
 struct TaskRegion {
   char *base = nullptr;
+  size_t bytes = 0;
+};
+/** A thread's host snapshot of one task region. */
+struct TaskRegionSnap {
   std::vector<char> snap;
   clio::run::u32 last_block = 0;
   bool fresh = false;
 };
-inline std::vector<TaskRegion> &TaskRegions() {
-  static std::vector<TaskRegion> regions;
+/**
+ * The registry is shared by every thread that builds a vector or drives a
+ * paged kernel, so it is locked, and lookups return a COPY of the region's
+ * bounds. It was an unlocked std::vector handing out pointers into itself: a
+ * vector constructed on one thread (a ProcessGroup's) reallocated it while
+ * another thread's driver read through such a pointer -- a read at
+ * 0 + offset in ResumeWhenComplete, the FSDP / ProcessGroup crash. Regions
+ * are unregistered when their vector frees them (they used to accumulate).
+ */
+inline std::mutex &TaskRegionMutex() {
+  static std::mutex m;
+  return m;
+}
+inline std::list<TaskRegion> &TaskRegions() {
+  static std::list<TaskRegion> regions;
   return regions;
 }
 inline void RegisterTaskRegion(char *base, size_t bytes) {
-  TaskRegion r;
-  r.base = base;
-  r.snap.resize(bytes);
-  TaskRegions().push_back(std::move(r));
+  std::lock_guard<std::mutex> lk(TaskRegionMutex());
+  TaskRegions().push_back(TaskRegion{base, bytes});
 }
-inline TaskRegion *FindTaskRegion(clio::run::u64 tag) {
-  for (auto &r : TaskRegions()) {
+inline void UnregisterTaskRegion(char *base) {
+  std::lock_guard<std::mutex> lk(TaskRegionMutex());
+  TaskRegions().remove_if([base](const TaskRegion &r) { return r.base == base; });
+}
+/** The region holding the 4-byte word at `tag`, copied into *out; false if none. */
+inline bool FindTaskRegion(clio::run::u64 tag, TaskRegion *out) {
+  std::lock_guard<std::mutex> lk(TaskRegionMutex());
+  for (const auto &r : TaskRegions()) {
     const auto lo = reinterpret_cast<clio::run::u64>(r.base);
-    if (tag >= lo && tag + sizeof(unsigned int) <= lo + r.snap.size()) return &r;
+    if (tag >= lo && tag + sizeof(unsigned int) <= lo + r.bytes) {
+      *out = r;
+      return true;
+    }
   }
-  return nullptr;
+  return false;
 }
 
 /**
@@ -103,20 +133,29 @@ inline bool ResumeWhenComplete(clio::run::u32 block, clio::run::u64 tag) {
   // walks pending blocks in increasing order, so a block index that does not
   // increase marks a new spin) and every block's word is read from that.
   if (tag == 0) return true;
-  TaskRegion *r = FindTaskRegion(tag);
-  if (r == nullptr) {
+  TaskRegion r;
+  if (!FindTaskRegion(tag, &r)) {
     unsigned int done = 0;
     ctp::GpuApi::Memcpy(reinterpret_cast<char *>(&done),
                         reinterpret_cast<const char *>(tag), sizeof(done));
     return (done & 1u) != 0u;
   }
-  if (!r->fresh || block <= r->last_block) {
-    ctp::GpuApi::Memcpy(r->snap.data(), r->base, r->snap.size());
-    r->fresh = true;
+  // Each driver thread keeps its own snapshot: the spin detection below is per
+  // driver, and concurrent drivers (paging lanes on one vector) shared one
+  // snapshot and overwrote it under each other.
+  thread_local std::unordered_map<char *, TaskRegionSnap> snaps;
+  TaskRegionSnap &sn = snaps[r.base];
+  if (sn.snap.size() != r.bytes) {  // new, or a region re-registered at the same address
+    sn.snap.assign(r.bytes, 0);
+    sn.fresh = false;
   }
-  r->last_block = block;
+  if (!sn.fresh || block <= sn.last_block) {
+    ctp::GpuApi::Memcpy(sn.snap.data(), r.base, sn.snap.size());
+    sn.fresh = true;
+  }
+  sn.last_block = block;
   unsigned int done = 0;
-  std::memcpy(&done, r->snap.data() + (tag - reinterpret_cast<clio::run::u64>(r->base)),
+  std::memcpy(&done, sn.snap.data() + (tag - reinterpret_cast<clio::run::u64>(r.base)),
               sizeof(done));
   return (done & 1u) != 0u;
 #else
@@ -247,7 +286,11 @@ inline unsigned long long *FatalMirror() {
         char buf[512];
         const int w = FatalFormat(FatalMirror(), buf, sizeof(buf));
         if (w > 0) {
+#if defined(_WIN32)
+          const int r = ::_write(2, buf, static_cast<unsigned>(w));
+#else
           const ssize_t r = ::write(2, buf, static_cast<size_t>(w));
+#endif
           (void)r;
         }
         std::signal(sig, SIG_DFL);
@@ -293,6 +336,8 @@ class Vector {
     clio::run::u64 flush_skipped = 0;  // flush pages not resident: DROPPED
     clio::run::u64 put_errors = 0;   // writebacks that returned non-zero
     clio::run::u64 alloc_waits = 0;  // page-cache backoff retries (FaultPage)
+    clio::run::u64 allocs = 0;       // pages Allocate claimed without a read
+    clio::run::u64 writebacks = 0;   // dirty frames written back so they could be evicted
     // GV_COMM_TIMING only (zero otherwise): GPU cycles in the Fetch, Hold
     // and Flush calls, a benchmark's busy segments, and the call counts.
     clio::run::u64 fetch_cyc = 0, hold_cyc = 0, flush_cyc = 0, busy_cyc = 0;
@@ -667,6 +712,11 @@ class Vector {
   clio::cte::core::TagId TagId() const { return tag_id_; }
   clio::run::u64 PageBytes() const { return page_bytes_; }
   clio::run::u64 ElemsPerPage() const { return page_bytes_ / sizeof(T); }
+  /** CUDA blocks the vector was built for: a kernel over its device view
+   *  launches exactly this many (block b uses block b's task set). */
+  clio::run::u32 NumBlocks() const { return nblocks_; }
+  /** Page-sized device frames the cache owns (what it costs in HBM). */
+  clio::run::u32 CapacityPages() const { return capacity_pages_; }
   clio::run::u64 NumPages() const {
     const clio::run::u64 epp = ElemsPerPage();
     return (num_elems_ + epp - 1) / epp;
@@ -676,7 +726,7 @@ class Vector {
 #if CTP_ENABLE_GPU
     for (auto &kv : devs_) {
       if (kv.second.stats != nullptr) continue;
-      const size_t bytes = 17 * sizeof(unsigned long long);
+      const size_t bytes = 19 * sizeof(unsigned long long);
       auto *c = reinterpret_cast<unsigned long long *>(
           ctp::GpuApi::Malloc<char>(bytes));
       if (c == nullptr) throw std::runtime_error("gpu_vector: stats alloc failed");
@@ -696,6 +746,8 @@ class Vector {
       kv.second.hdr.stat_flush_skipped_ = c + 8;
       kv.second.hdr.stat_alloc_waits_ = c + 9;
       kv.second.hdr.stat_cyc_ = c + 10;        // 7 slots: see VecHeader
+      kv.second.hdr.stat_allocs_ = c + 17;     // after the timing slots
+      kv.second.hdr.stat_writebacks_ = c + 18;
       PublishHeader(kv.second);
     }
 #endif
@@ -839,6 +891,8 @@ class Vector {
     for (auto &kv : devs_) {
       if (kv.second.stats == nullptr) continue;
       ctp::GpuApi::Memset(kv.second.stats, 0, 5 * sizeof(unsigned long long));
+      // allocs (slot 17) pairs with faults: a read and a skipped read.
+      ctp::GpuApi::Memset(kv.second.stats + 17, 0, 2 * sizeof(unsigned long long));  // + writebacks (18)
     }
 #endif
   }
@@ -889,7 +943,7 @@ class Vector {
 #if CTP_ENABLE_GPU
     auto it = devs_.find(gpu_id);
     if (it == devs_.end() || it->second.stats == nullptr) return s;
-    unsigned long long h[17] = {};
+    unsigned long long h[19] = {};
     ctp::GpuApi::Memcpy(h, it->second.stats, sizeof(h));
     s.fetch_cyc = h[10];
     s.hold_cyc = h[11];
@@ -908,6 +962,8 @@ class Vector {
     s.gen_busy = h[7];
     s.flush_skipped = h[8];
     s.put_errors = h[4];
+    s.allocs = h[17];
+    s.writebacks = h[18];
 #else
     (void) gpu_id;
 #endif
@@ -1329,6 +1385,8 @@ class Vector {
     st.hdr.stat_flush_skipped_ = nullptr;
     st.hdr.stat_put_errors_ = nullptr;
     st.hdr.stat_alloc_waits_ = nullptr;
+    st.hdr.stat_allocs_ = nullptr;
+    st.hdr.stat_writebacks_ = nullptr;
     st.hdr.stat_cyc_ = nullptr;
     st.hdr.fatal_ = FatalSlots();
     st.hdr.fatal_mirror_ = FatalMirror();
@@ -1569,7 +1627,10 @@ class Vector {
     if (ipc != nullptr) {
       if (!st.pages_alloc.IsNull()) ipc->FreeGpuBackend(gpu, st.pages_alloc);
       if (!st.table_alloc.IsNull()) ipc->FreeGpuBackend(gpu, st.table_alloc);
-      if (!st.tasks_alloc.IsNull()) ipc->FreeGpuBackend(gpu, st.tasks_alloc);
+      if (!st.tasks_alloc.IsNull()) {
+        UnregisterTaskRegion(st.tasks_base);
+        ipc->FreeGpuBackend(gpu, st.tasks_alloc);
+      }
       if (!st.btbl_alloc.IsNull()) ipc->FreeGpuBackend(gpu, st.btbl_alloc);
     }
     st.pages_alloc = ctp::ipc::AllocatorId::GetNull();

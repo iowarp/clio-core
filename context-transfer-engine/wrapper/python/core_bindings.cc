@@ -407,23 +407,6 @@ NB_MODULE(clio_cte_core_ext, m) {
                std::to_string(r.last_modified_) + ")";
       });
 
-  // Bind CteTelemetry structure
-  nb::class_<clio::cte::core::CteTelemetry>(m, "CteTelemetry")
-      .def(nb::init<>())
-      .def(nb::init<clio::cte::core::CteOp, size_t, size_t,
-                    const clio::cte::core::TagId &,
-                    const clio::cte::core::Timestamp &,
-                    const clio::cte::core::Timestamp &, std::uint64_t>(),
-           "op"_a, "off"_a, "size"_a, "tag_id"_a, "mod_time"_a,
-           "read_time"_a, "logical_time"_a = 0)
-      .def_rw("op_", &clio::cte::core::CteTelemetry::op_)
-      .def_rw("off_", &clio::cte::core::CteTelemetry::off_)
-      .def_rw("size_", &clio::cte::core::CteTelemetry::size_)
-      .def_rw("tag_id_", &clio::cte::core::CteTelemetry::tag_id_)
-      .def_rw("mod_time_", &clio::cte::core::CteTelemetry::mod_time_)
-      .def_rw("read_time_", &clio::cte::core::CteTelemetry::read_time_)
-      .def_rw("logical_time_", &clio::cte::core::CteTelemetry::logical_time_);
-
   // Bind Client class with async API methods wrapped for synchronous Python use
   // Note: All methods use lambda wrappers to call async methods and wait for completion
   // Async handle returned by every Client.Async*() method. Wait for the task,
@@ -447,23 +430,6 @@ NB_MODULE(clio_cte_core_ext, m) {
   nb::class_<clio::cte::core::Client>(m, "Client")
       .def(nb::init<>())
       .def(nb::init<const clio::run::PoolId &>())
-      .def("PollTelemetryLog",
-          [](clio::cte::core::Client &self, std::uint64_t minimum_logical_time) {
-            auto task = self.AsyncPollTelemetryLog(minimum_logical_time);
-            {
-              nb::gil_scoped_release release;
-              task.Wait();
-            }
-            // Convert clio::run::priv::vector to std::vector for Python
-            std::vector<clio::cte::core::CteTelemetry> result;
-            for (size_t i = 0; i < task->entries_.size(); ++i) {
-              result.push_back(task->entries_[i]);
-            }
-            return result;
-          },
-          "minimum_logical_time"_a,
-          "Poll telemetry log with minimum logical time filter. "
-          "Releases GIL during blocking RPC.")
       .def("ReorganizeBlob",
           [](clio::cte::core::Client &self,
              const clio::cte::core::TagId &tag_id, const std::string &blob_name,
@@ -1024,29 +990,7 @@ NB_MODULE(clio_cte_core_ext, m) {
          "time_end"_a = uint64_t{0}, "max_entries"_a = uint32_t{0},
          "pool_query"_a = clio::run::PoolQuery::Broadcast(),
          "Asynchronously search by last-modified time. "
-         ".result() -> list[TemporalSearchResult].")
-     .def("AsyncPollTelemetryLog",
-         [](clio::cte::core::Client &self,
-            std::uint64_t minimum_logical_time) {
-           using TaskT = clio::cte::core::PollTelemetryLogTask;
-           clio::run::Future<TaskT> fut;
-           {
-             nb::gil_scoped_release release;
-             fut = self.AsyncPollTelemetryLog(minimum_logical_time);
-           }
-           return MakePyFuture<TaskT>(std::move(fut), [](TaskT *t) {
-             std::vector<clio::cte::core::CteTelemetry> out;
-             if (t) {
-               for (size_t i = 0; i < t->entries_.size(); ++i) {
-                 out.push_back(t->entries_[i]);
-               }
-             }
-             return nb::cast(out);
-           });
-         },
-         "minimum_logical_time"_a,
-         "Asynchronously poll the telemetry log. "
-         ".result() -> list[CteTelemetry].");
+         ".result() -> list[TemporalSearchResult].");
 
   // Bind Tag wrapper class - provides convenient API for tag operations
   // This class wraps tag operations and provides automatic memory management

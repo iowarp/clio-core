@@ -257,8 +257,9 @@ namespace {
  * Restart replay of this node's pool log -- the one restart registry: every
  * durable pool (compose `restart: true`, or API-created by a client with
  * SetPersistent) is re-created here, in creation order, taking the
- * Restart() path. A fresh start forgets them instead: it begins a new
- * cluster lifetime, and test pools must never come back.
+ * Restart() path. A fresh start forgets them instead (ServerInit clears the
+ * log before the server compose): it begins a new cluster lifetime, and test
+ * pools must never come back.
  * @param is_restart true for a recovering `clio_run start`, false for
  *        `clio_run start --fresh`
  */
@@ -266,8 +267,7 @@ void ReplayPoolLog(bool is_restart) {
   auto *pool_manager = CLIO_POOL_MANAGER;
   auto *admin = CLIO_ADMIN;
   if (!is_restart) {
-    pool_manager->ClearPoolLog();
-    return;
+    return;  // a fresh start cleared the log before its compose (ServerInit)
   }
   const auto pools = pool_manager->LoadPoolLog();
   if (pools.empty() || admin == nullptr) return;
@@ -443,12 +443,32 @@ bool RuntimeManager::ServerInit() {
     std::atomic<bool> &flag_;
     ~ComposeDoneGuard() { flag_.store(true, std::memory_order_release); }
   } compose_done_guard{compose_done_};
+  // A failure from here on leaves a RUNNING server: the workers are up and the
+  // pools so far exist. Mark it initialized so CLIO_RUNTIME_FINALIZE still stops
+  // it, while ServerInit reports the failure. Returning without this left the
+  // workers running and unreachable from finalize (ServerFinalize requires
+  // is_initialized_) all the way into process teardown, where they polled
+  // pinned queues CUDA was freeing: an access violation at every exit of a
+  // process whose compose failed (e.g. a ChiMod that is not built).
+  auto FailedRunning = [this]() {
+    is_initialized_ = true;
+    runtime_is_initializing_ = false;
+    return false;
+  };
 
   // Process compose section if present — unless this runtime is ephemeral
   // (--ephemeral / CLIO_EPHEMERAL), in which case it starts bare and is
   // composed explicitly (e.g. a spawned per-app runtime backed by a main
   // runtime via the fallback).
   const auto &compose_config = config_manager->GetComposeConfig();
+  // A fresh start forgets the previous lifetime's durable pools BEFORE the
+  // server compose runs: clearing after it (in ReplayPoolLog) also erased the
+  // entries the compose had just recorded for its own `restart: true` pools,
+  // so `clio_run pool start` and `compose list --restartable` could not see
+  // them until the next recovering start.
+  if (!is_restart_ && !config_manager->IsEphemeral()) {
+    pool_manager->ClearPoolLog();
+  }
   if (config_manager->IsEphemeral() && !compose_config.pools_.empty()) {
     HLOG(kInfo,
          "Ephemeral runtime: skipping default compose ({} pools in config)",
@@ -462,7 +482,7 @@ bool RuntimeManager::ServerInit() {
     auto *admin_client = CLIO_ADMIN;
     if (!admin_client) {
       HLOG(kError, "Failed to get admin client for compose processing");
-      return false;
+      return FailedRunning();
     }
 
     // Iterate over each pool configuration and create asynchronously
@@ -486,7 +506,7 @@ bool RuntimeManager::ServerInit() {
         HLOG(kError,
              "Compose: Failed to create pool {} (module: {}), return code: {}",
              pool_config.pool_name_, pool_config.mod_name_, return_code);
-        return false;
+        return FailedRunning();
       }
 
       HLOG(kInfo, "Compose: Successfully created pool {} (module: {})",
@@ -523,7 +543,7 @@ bool RuntimeManager::ServerInit() {
       auto *admin_client = CLIO_ADMIN;
       if (!admin_client) {
         HLOG(kError, "Failed to get admin client for restart-log replay");
-        return false;
+        return FailedRunning();
       }
       HLOG(kInfo, "Restart log: replaying {} registered container(s) from {}",
            containers.size(), restart_log.path());

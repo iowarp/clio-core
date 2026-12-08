@@ -69,6 +69,12 @@ struct WtcConfig {
   clio::run::u32 max_tags_ = 4096;              ///< [max_tags]
   clio::run::u32 max_blobs_ = 65536;            ///< [max_blobs]
   clio::run::u64 max_fill_ = 16ull << 20;       ///< [max_fill]
+  /** [fill_max_read] a get that misses fills the segment with the whole
+   *  blob only when it reads at most this many bytes; a larger read is
+   *  served by range from the chain and caches nothing. A streaming pass
+   *  (whole-page reads) then cannot evict the working set of small, shared
+   *  reads, which are the ones a fill pays off for. 0 = always fill. */
+  clio::run::u64 fill_max_read_ = 512ull << 10;
   clio::run::u32 evict_sample_ = 16;            ///< [evict_sample]
   clio::run::u64 half_life_ms_ = 10000;         ///< [half_life_ms]
   double flush_period_us_ = 50.0;               ///< [flush_period_us]
@@ -100,6 +106,11 @@ struct WtcConfig {
    *  are clean and evictable, so room follows) before it stops waiting and,
    *  after a few last retries, writes around the cache. */
   clio::run::u32 nospace_wait_ms_ = 250;
+  /** [sharer_log_path] Base path of each container's sharer-directory WAL
+   *  ("" = none); the container appends "." + its container id. A blob's
+   *  home records which containers cache it there, so a home that restarts
+   *  still invalidates copies cached before it went down. */
+  std::string sharer_log_path_;
 
   WtcConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
@@ -116,7 +127,7 @@ struct WtcConfig {
        max_blobs_, max_fill_, evict_sample_, half_life_ms_, flush_period_us_,
        flush_retries_, max_sharer_entries_, flush_shards_, flush_depth_,
        md_only_, entry_pool_id_, data_pool_, data_capacity_,
-       invalidate_on_flush_, nospace_wait_ms_);
+       invalidate_on_flush_, nospace_wait_ms_, sharer_log_path_, fill_max_read_);
   }
 
   /** Parse "major.minor". */
@@ -149,9 +160,13 @@ struct WtcConfig {
       size_of("capacity", &capacity_);
       size_of("flush_batch_bytes", &flush_batch_bytes_);
       size_of("max_fill", &max_fill_);
+      size_of("fill_max_read", &fill_max_read_);
       size_of("data_capacity", &data_capacity_);
       if (node["data_pool"]) {
         data_pool_ = ParsePoolId(node["data_pool"].as<std::string>());
+      }
+      if (node["sharer_log_path"]) {
+        sharer_log_path_ = node["sharer_log_path"].as<std::string>();
       }
       if (node["log_depth"]) log_depth_ = node["log_depth"].as<clio::run::u32>();
       if (node["max_tags"]) max_tags_ = node["max_tags"].as<clio::run::u32>();

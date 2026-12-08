@@ -33,17 +33,19 @@
 /**
  * REORGANIZE HINT TEST
  *
- * Exercises Client::AsyncReorganizeHint / ReorganizeHint (Method::kReorganizeHint):
- * the application-facing knob that tells the data organizer which phase of its
- * algorithm is running. The core treats the value as opaque and stores it per
- * container (Runtime::organizer_hint_); this test checks the task is accepted,
- * broadcast completes with return code 0, and repeated hints (including
- * negative and zero) are all accepted -- the value's meaning belongs to the
- * organizer, so there is nothing else for the core to assert.
+ * Exercises data_reorganizer::Client::AsyncReorganizeHint / ReorganizeHint
+ * (Method::kReorganizeHint) on the reorganizer pool:
+ * the application-facing knob that tells the active policy which phase of its
+ * algorithm is running. The reorganizer treats the value as opaque and stores
+ * it per container (Runtime::organizer_hint_); this test checks the task is
+ * accepted, broadcast completes with return code 0, and repeated hints
+ * (including negative and zero) are all accepted -- the value's meaning
+ * belongs to the policy, so there is nothing else to assert.
  */
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -109,6 +111,13 @@ compose:
 
     dpe:
       dpe_type: "max_bw"
+
+  - mod_name: clio_cte_data_reorganizer
+    pool_name: clio_cte_data_reorganizer
+    pool_query: local
+    pool_id: "571.0"
+    core_pool_id: "512.0"
+    organizer: none
 )";
     config_file.close();
   }
@@ -116,24 +125,24 @@ compose:
 
 TEST_CASE("ReorganizeHint is accepted and broadcast completes", "[cte][reorganize_hint]") {
   ReorganizeHintFixture fx;
-  auto *client = CLIO_CTE_CLIENT;
-  REQUIRE(client != nullptr);
+  clio::cte::data_reorganizer::Client client(
+      clio::cte::data_reorganizer::kDataReorganizerPoolId);
 
   SECTION("a positive phase hint") {
-    auto task = client->AsyncReorganizeHint(3);
+    auto task = client.AsyncReorganizeHint(3);
     task.Wait();
     REQUIRE(task->GetReturnCode() == 0);
   }
   SECTION("the synchronous wrapper returns the task's code") {
-    REQUIRE(client->ReorganizeHint(7) == 0);
+    REQUIRE(client.ReorganizeHint(7) == 0);
   }
   SECTION("zero and negative hints are just values, not errors") {
-    REQUIRE(client->ReorganizeHint(0) == 0);
-    REQUIRE(client->ReorganizeHint(-1) == 0);
+    REQUIRE(client.ReorganizeHint(0) == 0);
+    REQUIRE(client.ReorganizeHint(-1) == 0);
   }
   SECTION("repeated hints in sequence all complete") {
     for (clio::run::i32 phase = 1; phase <= 5; ++phase) {
-      REQUIRE(client->ReorganizeHint(phase) == 0);
+      REQUIRE(client.ReorganizeHint(phase) == 0);
     }
   }
 }

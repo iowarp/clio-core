@@ -26,5 +26,6 @@ kFlushTag: 101
 kDelBlob: 18
 kTruncateBlob: 37
 kSyncTag: 56          # fsync: flush the tag's pending replicas, then the core's sync (#1143)
+kTagXattr: 58         # tag xattr set/del copied to the remote copies' holders
 kHandoffPull: 103     # a restarted owner pulls what its successors changed
 kHandoffSweep: 104    # periodic: push changes back to owners that returned

@@ -1,0 +1,20 @@
+# Data reorganizer ChiMod -- owns the data-reorganization POLICY (prefetch,
+# tiering, hot/cold placement) that used to live inside the CTE core. It is
+# NOT an interposer and never sits on the data path: it reads blob metadata
+# and issues score changes to the core, which keeps only the mechanism
+# (ReorganizeBlob: score -> tier movement).
+#
+# The reorganizer ASSUMES A LOCAL CORE: every task it sends to the core uses
+# PoolQuery::Local() against the core pool named in its create params
+# (core_pool_id, default 512.0).
+module_name: data_reorganizer
+namespace: clio::cte
+version: 1.0.0
+
+kCreate: 0
+kDestroy: 1
+kMonitor: 9
+
+# Module verbs (custom verbs start at 10; the reorganizer forwards nothing)
+kReorganizeHint: 10   # Set the phase hint the active policy reads each round
+kReorganizePass: 11   # Periodic driver: one policy round over this replica's slice

@@ -13,7 +13,7 @@ import re
 import shlex
 import time
 
-from cluster import sh
+from cluster import parallel, sh
 from suite import test
 
 MiB = 1 << 20
@@ -140,6 +140,41 @@ def t_unlink_rename(ctx):
       ctx.note(f'rmdir after remote unlink needed {dt:.2f}s ({r["err"]})')
 
 
+@test('xnode_listing_exact', 'dist', min_nodes=2)
+def t_listing_exact(ctx):
+  """A name created, renamed or removed on one node is in (or gone from) a
+  listing on every other node as soon as the change returns -- no retry --
+  while those nodes keep the directory's attributes cached. (Only the
+  directory's own mtime and size may lag, by at most one lease: a change to
+  its entries does not wait for other daemons to drop those.)"""
+  n = len(ctx.hosts)
+  d = ctx.p('lx')
+  ctx.ok(0, 'mkdir', path=d)
+  for r in range(24):
+    w = r % n
+    for i in range(n):  # every node caches the directory's attributes
+      ctx.ok(i, 'stat', path=d)
+      ctx.ok(i, 'listdir', path=d)
+    a, b = f'{d}/n{r}', f'{d}/m{r}'
+    ctx.ok(w, 'write_file', path=a, size=10, seed=r)
+    for i in range(n):
+      got = ctx.ok(i, 'listdir', path=d)
+      ctx.check(f'n{r}' in got, f'round {r}: node{i} lists {sorted(got)} '
+                                f'right after node{w} created n{r}')
+    ctx.ok(w, 'rename', src=a, dst=b)
+    for i in range(n):
+      got = ctx.ok(i, 'listdir', path=d)
+      ctx.check(f'm{r}' in got and f'n{r}' not in got,
+                f'round {r}: node{i} lists {sorted(got)} right after node{w} '
+                f'renamed n{r} to m{r}')
+    if r % 2 == 0:
+      ctx.ok(w, 'unlink', path=b)
+      for i in range(n):
+        got = ctx.ok(i, 'listdir', path=d)
+        ctx.check(f'm{r}' not in got, f'round {r}: node{i} still lists m{r} '
+                                      f'after node{w} removed it')
+
+
 @test('xnode_readdir_union', 'dist', min_nodes=2, timeout=1800)
 def t_readdir_union(ctx):
   """All nodes create 1000 files each in ONE dir; every node lists all."""
@@ -171,6 +206,70 @@ def t_readdir_union(ctx):
                               is False, None), 'rmtree')
 
 
+@test('xnode_fstat_after_write', 'dist', min_nodes=2, timeout=900)
+def t_fstat_after_write(ctx):
+  """A file written in chunks reports every byte to fstat before close and
+  to stat after it, under concurrent writers, while its inode's home is
+  usually another node (#1452: git's index recorded a stale size)."""
+  for rnd in range(3):
+    d = ctx.p(f'fw{rnd}')
+    r = ctx.ok(0, 'fstat_after_write', dirpath=d, procs=8, count=300,
+               seed=rnd, timeout=600)
+    ctx.check(r['nbad'] == 0,
+              f'{r["nbad"]} of {r["files"]} sizes stale, e.g. {r["bad"][:5]}')
+    ctx.ok(0, 'rmtree', path=d, timeout=600)
+
+
+def _dir_block_left(ctx, inos):
+  """Directory-block blobs ('d.0') still stored for removed directories.
+
+  A directory's tag id is its packed inode number (st_ino): major in the high
+  32 bits, minor in the low. cte_search --blob-info reports the blob's
+  primary ('primary rc=0 total_size=N' when it exists).
+
+  @param ctx the test context
+  @param inos st_ino of every removed directory
+  @return (list of 'major.minor' tags whose d.0 still exists, error text)
+  """
+  tags = ','.join(f'{i >> 32}.{i & 0xffffffff}' for i in inos) + ','
+  cmd = (f'{ctx.cl.env_prefix()} {ctx.cl.bin_dir}/cte_search {tags} d.0 '
+         '--blob-info')
+  rc, out = sh(ctx.hosts[0], cmd, timeout=900)
+  if rc != 0:
+    return None, out[-500:]
+  if out.count('\nT ') + out.startswith('T ') < len(inos):
+    return None, f'probe answered fewer than {len(inos)} tags: {out[-300:]}'
+  left = []
+  for line in out.splitlines():
+    m = re.match(r'T (\S+) primary rc=(\d+) total_size=(\d+)', line.strip())
+    if m and m.group(2) == '0' and int(m.group(3)) > 0:
+      left.append(m.group(1))
+  return left, None
+
+
+@test('xnode_rmdir_leaves_no_block', 'dist', min_nodes=2, timeout=2400)
+def t_rmdir_leaves_no_block(ctx):
+  """Directories removed right after being filled leave no block blob behind
+  (#1451: the background image writer wrote a removed directory's image
+  after its tag was purged, and read it mid-deletion)."""
+  n = len(ctx.hosts)
+  inos = []
+  for rnd in range(3):
+    rs = ctx.each(lambda i: ctx.call(i, 'dir_churn',
+                                     dirpath=ctx.p(f'c{rnd}_{i}'), ndirs=150,
+                                     nfiles=6, timeout=900))
+    ctx.check(all(r['ok'] for r in rs),
+              f'round {rnd}: churn errors {[r for r in rs if not r["ok"]]}')
+    for r in rs:
+      inos += r['ret']['inos']
+  time.sleep(10)  # several background image sweeps
+  left, err = _dir_block_left(ctx, inos)
+  ctx.check(err is None, f'blob probe failed: {err}')
+  ctx.metrics['dirs_removed'] = len(inos)
+  ctx.check(not left, f'{len(left)} of {len(inos)} removed directories '
+                      f'({n} nodes) still store a block blob, e.g. {left[:6]}')
+
+
 @test('xnode_excl_create_race', 'dist', min_nodes=2)
 def t_excl_race(ctx):
   """O_CREAT|O_EXCL on the same name from every node: exactly one wins."""
@@ -185,6 +284,89 @@ def t_excl_race(ctx):
                                  f'{winners}; losers {losers}')
     ctx.check(all('EEXIST' in (e or '') for e in losers),
               f'round {rnd}: loser errors {losers}')
+
+
+@test('xnode_shared_ocreat_race', 'dist', min_nodes=2)
+def t_shared_ocreat(ctx):
+  """IO500 ior-hard's open (#1461): 16 processes on every node
+  open(O_RDWR|O_CREAT) one new name at once, 40 rounds. Every open must
+  succeed and every process on every node must get the same inode."""
+  d = ctx.p('oc')
+  ctx.ok(0, 'mkdir', path=d)
+  n = len(ctx.hosts)
+  _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
+                            None), 'mkdir')
+  rounds, procs = 40, 16
+  start = time.time() + 5.0
+  rs = ctx.all_nodes('shared_ocreat', dirpath=d, rounds=rounds, procs=procs,
+                     start_at=start, timeout=300)
+  bad = [(i, r.get('err')) for i, r in enumerate(rs) if not r.get('ok')]
+  ctx.check(not bad, f'shared_ocreat failed: {bad}')
+  rets = [r['ret'] for r in rs]
+  fails = [(i, f) for i, r in enumerate(rets) for f in r['fails']]
+  ctx.check(not fails, f'{len(fails)} O_CREAT opens failed, e.g. {fails[:6]}')
+  ctx.check(all(len(r['inos']) == procs for r in rets),
+            f'missing process results: {[len(r["inos"]) for r in rets]}')
+  split = []
+  for rnd in range(rounds):
+    seen = {m.get(str(rnd)) for r in rets for m in r['inos']}
+    if len(seen) != 1:
+      split.append((rnd, sorted(str(s) for s in seen)))
+  ctx.check(not split, f'rounds where processes saw different inodes: '
+                       f'{split[:5]}')
+
+
+@test('xnode_shared_fsync', 'dist', min_nodes=2, timeout=1800)
+def t_shared_fsync(ctx):
+  """IO500 ior-hard's write phase: 16 processes on every node write
+  interleaved 47008-byte records into one shared file and all fsync at once.
+  Every fsync must succeed (a large backlog still draining is not a
+  failure), and every record must then read back exact on another node."""
+  n = len(ctx.hosts)
+  p = ctx.p('hard.bin')
+  procs, segs = 16, 300
+  for mode in ('write', 'verify'):
+    out = [None] * n
+
+    def run(i, mode=mode, out=out):
+      out[i] = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=n,
+                      procs=procs, segs=segs, mode=mode, timeout=1200)
+    ctx.each(run)
+    if mode == 'write':
+      errs = [(i, r['fsync_errs']) for i, r in enumerate(out) if r['nerr']]
+      ctx.check(not errs, f'fsync failed on a shared file: {errs}')
+    else:
+      wrong = [(i, r['nbad'], r['bad']) for i, r in enumerate(out)
+               if r['nbad']]
+      ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
+@test('xnode_two_writer_shared_read', 'dist', min_nodes=3, timeout=1800)
+def t_two_writer_shared_read(ctx):
+  """Two nodes write one shared file at once with unaligned 47008-byte
+  records (on shm_hash the second node's opens can go direct I/O while the
+  first node's stay buffered); a third node, which never wrote, then opens
+  it buffered and must read every record of both writers exact, and so must
+  each writer for the other's records."""
+  p = ctx.p('two_writers.bin')
+  procs, segs = 4, 200
+
+  def write(i):
+    r = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=2, procs=procs,
+               segs=segs, mode='write', timeout=1200)
+    ctx.check(not r['nerr'], f'node {i}: fsync failed: {r["fsync_errs"]}')
+  for r in parallel(write, [0, 1]):
+    if isinstance(r, Exception):
+      raise r
+  wrong = []
+  # Node 2 reads as "node 0" (the second writer's records) and as "node 1"
+  # (the first writer's); each writer reads the other's.
+  for reader, as_node in ((2, 0), (2, 1), (0, 0), (1, 1)):
+    r = ctx.ok(reader, 'shared_fsync', path=p, node=as_node, nodes=2,
+               procs=procs, segs=segs, mode='verify', timeout=1200)
+    if r['nbad']:
+      wrong.append((reader, as_node, r['nbad'], r['bad']))
+  ctx.check(not wrong, f'records read back wrong: {wrong}')
 
 
 @test('xnode_mkdir_race', 'dist', min_nodes=2)
@@ -637,3 +819,126 @@ def t_storm(ctx):
       rel = name[len(ctx.dir) + 1:]
       ctx.check(rel in m0 and m0[rel][1] == size,
                 f'{rel}: expected size {size}, manifest {m0.get(rel)}')
+
+
+def _posix_prodcons_cmd(ctx, args, nproc):
+  """Shell command running nproc copies of posix_prodcons.py on one node
+  under the POSIX interceptor; copy k gets --rank k."""
+  cl = ctx.cl
+  script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        'posix_prodcons.py')
+  env = (f'{cl.env_prefix()} CLIO_CFS_WRITE_WINDOW=16 '
+         f'LD_PRELOAD={cl.bin_dir}/libclio_cte_posix.so')
+  one = f'{env} {cl.python} -B {script} {args} --rank $k'
+  return (f'for k in $(seq 0 {nproc - 1}); do {one} & done; '
+          f'fail=0; for j in $(jobs -p); do wait $j || fail=1; done; '
+          f'exit $fail')
+
+
+@test('posix_prodcons_xnode', 'dist', min_nodes=2, timeout=2400)
+def t_posix_prodcons(ctx):
+  """#1226: producer ranks on node 0 write one file per step through the
+  POSIX interceptor and close it, then publish a marker. Consumer ranks on
+  node 1 read each file as soon as its marker shows. Every file must read
+  back byte-exact (the bug read 0 bytes from about half of them)."""
+  import json
+  from suite import TestUnsupported
+  lib = os.path.join(ctx.cl.bin_dir, 'libclio_cte_posix.so')
+  if not os.path.exists(lib):
+    raise TestUnsupported('build has no POSIX interceptor '
+                          '(configure with -DCLIO_CORE_ENABLE_ELF=ON)')
+  # CLIO_SUITE_PRODCONS=ranks,consumers,steps,MiB scales it up (the
+  # pipeline that found the bug ran 40,20,20,32).
+  cfg = os.environ.get('CLIO_SUITE_PRODCONS', '16,8,6,8').split(',')
+  ranks, consumers, steps = (int(x) for x in cfg[:3])
+  size = int(cfg[3]) * MiB + 4097  # not a whole number of pages
+  d = '/clio::' + ctx.dir[len(ctx.cl.mnt) + 1:]
+  common = f'--dir {d} --steps {steps} --size {size}'
+  prod = _posix_prodcons_cmd(ctx, f'write {common}', ranks)
+  cons = _posix_prodcons_cmd(
+      ctx, f'read {common} --ranks {ranks} --consumers {consumers} '
+           f'--timeout 1200', consumers)
+  t0 = time.time()
+  (prc, pout), (crc, cout) = parallel(
+      lambda job: sh(ctx.hosts[job[0]], job[1], timeout=1800),
+      [(0, prod), (1, cons)])
+  ctx.metrics['secs'] = round(time.time() - t0, 1)
+  ctx.check(prc == 0, f'producers rc={prc}: {pout[-1500:]}')
+  bad, files = [], 0
+  for line in cout.splitlines():
+    if line.startswith('{"rank"'):
+      rec = json.loads(line)
+      files += rec['files']
+      bad += rec['bad']
+  ctx.metrics['files'] = files
+  ctx.metrics['bad'] = len(bad)
+  ctx.check(crc == 0 and files == ranks * steps,
+            f'consumers rc={crc}, reported {files} of {ranks * steps} '
+            f'files: {cout[-1500:]}')
+  # How the bad files look through the FUSE mount on both nodes separates
+  # a reader-side defect from lost data.
+  if bad:
+    for i in (0, 1):
+      for s, r, _ in bad[:3]:
+        p = ctx.p(f'step{s}_rank{r}.dat')
+        ctx.note(f'node{i} stat {p}: {ctx.call(i, "stat", path=p)}')
+  ctx.check(not bad, f'{len(bad)} of {files} files read wrong on node1: '
+                     f'{bad[:10]}')
+  # The interceptor and the FUSE mount serve one namespace: the files the
+  # producers wrote have their full size on every node's mount.
+  for i in (0, 1):
+    for s, r in ((0, 0), (steps - 1, ranks - 1)):
+      st = ctx.ok(i, 'stat', path=ctx.p(f'step{s}_rank{r}.dat'))
+      ctx.check(st['size'] == size, f'node{i} FUSE size of step{s}_rank{r}: '
+                                    f'{st} (want {size})')
+
+
+@test('xnode_tier_fill_verify', 'dist', min_nodes=2, timeout=3600)
+def t_tier_fill_verify(ctx):
+  """Every node writes enough tagged data from many processes to overflow
+  the RAM tier (and churn it), fsyncs, then reads another node's files:
+  every acknowledged byte must come back as written. #1462: under tier
+  pressure the runtime's stall rescue resumed a coroutine on a second
+  worker while the first still drove it, and a put's source buffer was
+  reused under it -- pages came back holding another file's bytes."""
+  n = len(ctx.hosts)
+  procs = int(os.environ.get('CLIO_SUITE_FILL_PROCS', '16'))
+  mib = int(os.environ.get('CLIO_SUITE_FILL_MIB', '400'))
+  d = ctx.p('fill')
+  ctx.ok(0, 'mkdir', path=d)
+  rs = ctx.each(lambda i: ctx.ok(i, 'tagged_files', dirpath=d, node=i,
+                                 procs=procs, mib=mib, mode='write',
+                                 timeout=3000))
+  ctx.check(all(r['nbad'] == 0 for r in rs), f'write errors: {rs}')
+  rs = ctx.each(lambda i: ctx.ok(i, 'tagged_files', dirpath=d,
+                                 node=(i + 1) % n, procs=procs, mib=mib,
+                                 mode='verify', timeout=3000))
+  bad = [b for r in rs for b in r['bad']]
+  ctx.check(not bad, f'acknowledged bytes came back wrong: {bad[:5]}')
+
+
+@test('xnode_job_shared_write', 'dist', min_nodes=3, timeout=1800)
+def t_job_shared_write(ctx):
+  """IOR-hard as a multi-node MPI job: the writers on both nodes carry Open
+  MPI's world / local sizes, so on shm_hash the ranks that open the shared
+  file while another rank of their node holds it go direct I/O even before
+  the other node's writers arrive (the creator's own open stays buffered).
+  Every fsync must succeed and every record must read back exact from a
+  third node and from each writer."""
+  p = ctx.p('job_shared.bin')
+  procs, segs = 4, 200
+
+  def write(i):
+    r = ctx.ok(i, 'shared_fsync', path=p, node=i, nodes=2, procs=procs,
+               segs=segs, mode='write', job_env=True, timeout=1200)
+    ctx.check(not r['nerr'], f'node {i}: fsync failed: {r["fsync_errs"]}')
+  for r in parallel(write, [0, 1]):
+    if isinstance(r, Exception):
+      raise r
+  wrong = []
+  for reader, as_node in ((2, 0), (2, 1), (0, 0), (1, 1)):
+    r = ctx.ok(reader, 'shared_fsync', path=p, node=as_node, nodes=2,
+               procs=procs, segs=segs, mode='verify', timeout=1200)
+    if r['nbad']:
+      wrong.append((reader, as_node, r['nbad'], r['bad']))
+  ctx.check(not wrong, f'records read back wrong: {wrong}')

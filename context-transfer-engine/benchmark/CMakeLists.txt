@@ -46,10 +46,12 @@ add_executable(clio_cte_vector_stress
 )
 target_include_directories(clio_cte_vector_stress PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../adapter/gpu_vector/benchmark
+  ${CMAKE_CURRENT_SOURCE_DIR}/../data_reorganizer/include
 )
 target_link_libraries(clio_cte_vector_stress
   clio::cte::checkpoint_client
   clio::cte::core_client
+  clio::cte::data_reorganizer_client
   clio::run::cxx
   ${CMAKE_THREAD_LIBS_INIT}
 )

@@ -25,7 +25,7 @@ facts: Mount | FUSE 3 (libfuse, macFUSE, WinFsp) ; Metadata | Distributed, no me
 
 <h2>FUSE on every desktop and cluster</h2>
 <pre data-label="Linux">
-$ clio_run start &
+$ clio-run start &
 $ mkdir -p ~/clio-mnt
 $ CLIO_WITH_RUNTIME=0 clio_cte_fuse ~/clio-mnt -f &
 $ cp -r ./results ~/clio-mnt/
@@ -255,7 +255,7 @@ $ ls ~/clio-mnt/results
   </figure>
 </div>
 <p class="bars-caption">The asynchronous snapshot is 15-25% faster in every composition. Persisting the grid four times still moves 25-62 s of data against 10-48 s of computation; the snapshot lets that traffic proceed in the background instead of blocking the run on the slowest tier. For a science application at larger scale, see the <a href="/technologies/memory-expansion.html">Gray-Scott comparison against DDN, Hermes and cuFile</a>.</p>
-<h3>Against ext4: cloning the Linux kernel</h3>
+<h3>Cloning the Linux Kernel</h3>
 <ul class="bars" aria-label="git clone of the Linux kernel, seconds">
   <li><span>ext4</span><span class="bar"><i style="width:23%"></i></span><span class="val">39 s</span></li>
   <li class="ours"><span>Context FS</span><span class="bar"><i style="width:100%"></i></span><span class="val">171 s</span></li>
@@ -298,6 +298,17 @@ $ ls ~/clio-mnt/results
 </div>
 <p class="bars-caption">Bars are the mean of two runs; the two runs were within 1,081-1,258 vs 2,347-3,838 MB/s for writes and 2,122-2,278 vs 965-1,354 MB/s for reads (NTFS vs Context FS).</p>
 <p>Read the write result carefully: in this run the runtime registered a single storage target, the DRAM tier, so Context FS writes landed in memory and were not on disk when fsync returned, which NTFS guarantees. With a persistent disk tier active, writes also pay for the replica. Reads, file creation and metadata cross the WinFsp kernel boundary on every call, which is where NTFS leads. Defender real-time scanning was on for both. Single machine, two runs each.</p>
+
+<h2 id="source-build">Build from source</h2>
+<p>A source build has many settings and configurations to optimize the installation for your specific system. We keep an <a href="https://github.com/iowarp/clio-core/blob/main/INSTALL.md"><code>INSTALL.md</code></a> in the root of the repository, written to help AI agents install CLIO Core. The default installers include Context FS on Linux and Windows. Build from source to mount on macOS, or to tune the build for your machine. To have a coding agent do it, give it a prompt like this:</p>
+<pre data-label="prompt for a coding agent">
+Clone https://github.com/iowarp/clio-core and follow INSTALL.md to build CLIO Core
+from source on this machine with the FUSE mount enabled
+(-DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON). Install the system packages it lists for my
+OS, then start the runtime, mount a test directory and copy a file through it
+to verify the install.
+</pre>
+<p>The agent should name the options it chose for your system; the <a href="/docs/context-fs/install.html">install page</a> lists the options that matter here.</p>
 
 <h2>Where to go next</h2>
 <ul>

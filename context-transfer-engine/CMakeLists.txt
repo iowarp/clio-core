@@ -61,6 +61,46 @@ else()
     message(STATUS "CTE: stream chimod disabled (use -DCLIO_CTE_ENABLE_STREAM=ON)")
 endif()
 
+# single_fs -- the one-node filesystem namespace the FUSE daemon runs
+# in-process (a library over the CTE core; CLIO_FS_BACKEND=single_fs)
+option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs library" ON)
+if(CLIO_CTE_ENABLE_SINGLE_FS)
+    message(STATUS "CTE: building single_fs")
+    add_subdirectory(single_fs)
+else()
+    message(STATUS "CTE: single_fs disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
+endif()
+
+# shm_singlefs -- single_fs with its file data path in the client process,
+# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_single)
+option(CLIO_CTE_ENABLE_SHM_SINGLEFS "Build the shm_singlefs library" ON)
+if(CLIO_CTE_ENABLE_SHM_SINGLEFS AND CLIO_CTE_ENABLE_SINGLE_FS)
+    message(STATUS "CTE: building shm_singlefs")
+    add_subdirectory(shm_singlefs)
+else()
+    message(STATUS "CTE: shm_singlefs disabled (needs CLIO_CTE_ENABLE_SINGLE_FS)")
+endif()
+
+# hash_fs chimod -- the distributed namespace (a copy of filesystem being
+# moved to the single_fs model; filesystem/hash.md section 8)
+option(CLIO_CTE_ENABLE_HASH_FS "Build the hash_fs chimod" ON)
+if(CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE: building hash_fs chimod")
+    add_subdirectory(hash_fs)
+else()
+    message(STATUS "CTE: hash_fs chimod disabled (use -DCLIO_CTE_ENABLE_HASH_FS=ON)")
+endif()
+
+# shm_hashfs -- hash_fs with the file data path in the client process,
+# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_hash)
+option(CLIO_CTE_ENABLE_SHM_HASHFS "Build the shm_hashfs library" ON)
+if(CLIO_CTE_ENABLE_SHM_HASHFS AND CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE: building shm_hashfs")
+    add_subdirectory(shm_hashfs)
+else()
+    message(STATUS "CTE: shm_hashfs disabled (needs CLIO_CTE_ENABLE_HASH_FS)")
+endif()
+
 # Add the filesystem ChiMod (a filesystem interface over the CTE; the I/O
 # interceptors delegate to it). Default OFF while scaffolding (#552) so the
 # in-progress chimod can't break the default build; flip ON to develop it.
@@ -149,6 +189,11 @@ if(CLIO_CTE_ENABLE_INDEXER)
 else()
     message(STATUS "CTE: indexer chimod disabled (use -DCLIO_CTE_ENABLE_INDEXER=ON)")
 endif()
+
+# Data reorganizer (policy: prefetch / tiering) -- split out of the core (#738).
+# Drives the core over Local tasks; never on the data path. Always built: the
+# default config composes it and the reorganizer tests link it.
+add_subdirectory(data_reorganizer)
 
 # Add the bdev ChiMod (when it exists)
 # add_subdirectory(chimods/bdev)
