@@ -148,6 +148,12 @@ bool ConfigManager::ClientInit() {
   // path still honors CLIO_PORT et al.
   if (!config_file_path_.empty()) {
     if (!LoadYaml(config_file_path_)) {
+      if (compose_invalid_) {
+        // Composing it anyway would put two containers behind one id.
+        HLOG(kError, "Refusing to start with an invalid compose in {}",
+             config_file_path_);
+        return false;
+      }
       HLOG(kError,
             "Warning: Failed to load configuration from {}, using defaults",
             config_file_path_);
@@ -320,8 +326,9 @@ bool ConfigManager::LoadYaml(const std::string &config_path) {
     // values, and the runtime's operational config is never silently retargeted
     // by a config reload.
     LoadFromFile(config_path, true);
-    return true;
+    return !compose_invalid_;
   } catch (const std::exception &e) {
+    HLOG(kError, "Config: failed to parse {}: {}", config_path, e.what());
     return false;
   }
 }
@@ -472,7 +479,12 @@ void ConfigManager::LoadDefault() {
   wait_for_restart_poll_period_ = 1;   // 1 second
 
   // Set default worker sleep configuration (in microseconds)
-  first_busy_wait_ = 1000;             // 1000us busy wait
+  // 50 ms: a worker parked after a short idle spell is woken by the next
+  // request or reply, and that wake sat in every cross-node hop (clio-fs
+  // 4 nodes, 10k small files: 1 ms -> 151 creates/s, 10 ms -> 190-197,
+  // 50 ms -> 226; the wait for a worker fell from 119 us to 29 us). An
+  // idle daemon still parks 50 ms after its last task.
+  first_busy_wait_ = 50000;            // 50000us busy wait
   max_sleep_ = 50000;                  // 50000us (50ms) maximum sleep
 
   // Set default task load prediction model learning rate
@@ -516,6 +528,11 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     }
     if (runtime["first_busy_wait"]) {
       first_busy_wait_ = runtime["first_busy_wait"].as<u32>();
+    }
+    // Longest a parked worker sleeps before re-polling its lanes (us): the
+    // bound on a missed wakeup (see Worker::SuspendMe).
+    if (runtime["max_sleep"]) {
+      max_sleep_ = std::max<u32>(1, runtime["max_sleep"].as<u32>());
     }
 
     // Periodic cross-node task-validity check interval (issue #628)
@@ -590,6 +607,13 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     // Note: heartbeat_interval parsing removed (not used by runtime)
   }
 
+  // CLIO_FIRST_BUSY_WAIT_US: how long an idle worker polls before parking
+  // (overrides runtime.first_busy_wait; for latency experiments).
+  if (const char *env = std::getenv("CLIO_FIRST_BUSY_WAIT_US")) {
+    if (*env != '\0') {
+      first_busy_wait_ = static_cast<u32>(std::strtoul(env, nullptr, 10));
+    }
+  }
   // Env override for the task-progress validity-check interval (issue #628):
   // env wins over yaml so it can be tuned per-run without editing a config.
   if (const char *env = std::getenv("CLIO_TASK_PROGRESS_INTERVAL_MS")) {
@@ -689,7 +713,9 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
   // to consolidate worker thread configuration with other runtime parameters
 
   // Parse compose section
+  compose_invalid_ = false;
   if (yaml_conf["compose"]) {
+    const size_t first_new_pool = compose_config_.pools_.size();
     auto compose_list = yaml_conf["compose"];
     if (compose_list.IsSequence()) {
       for (const auto& pool_node : compose_list) {
@@ -744,7 +770,30 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
         compose_config_.pools_.push_back(pool_config);
       }
     }
+    ValidateComposePoolIds(first_new_pool);
   }
+}
+
+bool ConfigManager::ValidateComposePoolIds(size_t first) {
+  const auto &pools = compose_config_.pools_;
+  for (size_t i = first; i < pools.size(); ++i) {
+    if (pools[i].pool_id_.IsNull()) continue;
+    for (size_t j = i + 1; j < pools.size(); ++j) {
+      if (pools[j].pool_id_ == pools[i].pool_id_) {
+        HLOG(kError,
+             "Config: compose pools '{}' ({}) and '{}' ({}) both use pool_id "
+             "{}.{}; every pool needs its own id",
+             pools[i].pool_name_, pools[i].mod_name_, pools[j].pool_name_,
+             pools[j].mod_name_, pools[i].pool_id_.major_,
+             pools[i].pool_id_.minor_);
+        compose_invalid_ = true;
+        compose_config_.pools_.erase(compose_config_.pools_.begin() + first,
+                                     compose_config_.pools_.end());
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 size_t ConfigManager::CalculateMainSegmentSize() const {

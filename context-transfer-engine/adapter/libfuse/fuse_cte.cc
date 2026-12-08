@@ -122,10 +122,6 @@ static constexpr int kOpenVanishedErrno = ESTALE;
 #else
 static constexpr int kOpenVanishedErrno = ENOENT;
 #endif
-/** Re-sends of a page read that completed with the node-lost code. */
-static constexpr int kReadNodeLostRetries = 20;
-/** Pause between them (ms): node death is declared within ~10 s. */
-static constexpr int kReadNodeLostRetryMs = 500;
 
 using namespace clio::cae::fuse;
 
@@ -143,6 +139,24 @@ using namespace clio::cae::fuse;
 // Defined below, outside the anonymous namespace; used by fsync's size step.
 static clio::cte::stream::Client &StreamClient();
 static clio::run::u64 PackTag(const clio::cte::core::TagId &tag);
+/** Wait for a read's access-time update of `p` still in flight. */
+static void AtimeSettle(const std::string &p);
+/** Wait for every access-time update still in flight. */
+static void AtimeSettleAll();
+/** Wait for the background size publish of `p` still in flight. */
+static void SizeSettle(const std::string &p);
+/** Wait for every background size publish still in flight. */
+static void SizeSettleAll();
+/** A background size publish in flight (see SizeStartPublish). */
+struct SizePending {
+  clio::run::Future<clio::cte::filesystem::AdvanceSizeTask> f;
+  clio::run::u64 value = 0;  ///< the size it publishes
+};
+std::mutex g_sz_mtx;
+std::unordered_map<std::string, SizePending> g_sz_pending;
+std::atomic<size_t> g_sz_n{0};
+/** Take `p`'s background publish out of the table, to wait for it. */
+static bool SizeTake(const std::string &p, SizePending *out);
 // A handle's read-ahead cache (CLIO_FUSE_READAHEAD_PAGES), defined with the
 // read path; RaInit reads the setting at mount.
 struct RaCache;
@@ -191,8 +205,17 @@ struct CfsHandle {
   // Deferred appends accepted through this handle and not yet flushed: a
   // read, fstat, fsync or close through it first waits for their merge.
   std::atomic<bool> appended{false};
+  // Appends accepted through this handle by the clio-fs client's append
+  // (FsAppend: staged and merged by the module on a multi-node volume) and
+  // not yet seen merged: a read, fstat, fsync or close through it first
+  // waits for the file's staged appends to merge.
+  std::atomic<bool> ns_appended{false};
   // Opened with O_NOATIME, or atime already touched by a read through it.
   std::atomic<bool> atime_done{false};
+  /** Writes through this handle that raised the size overlay: from the
+   *  second on, the size is published in the background (SizeStartPublish);
+   *  a write-once file publishes at close alone, so it pays nothing extra. */
+  std::atomic<clio::run::u32> size_raises{0};
   // Bytes were written through this handle since its last flush: only such
   // a flush has anything to publish (a scanner's or reader's close of a
   // freshly written file does not).
@@ -629,111 +652,6 @@ static int FlushReplicationBarrier(const clio::cte::core::TagId &tag) {
   return fut->GetReturnCode() == 0 ? 0 : -EIO;
 }
 
-// Unsynced-write windows (issue #1133). With replication_factor 1 the bytes
-// a node holds between two fsyncs (RAM tier, write-behind) die with it, and
-// failover makes the next SyncTag succeed on the survivors. So each file
-// written since its last fsync remembers when (wall clock) that window
-// opened; fsync fails with EIO when a peer that has since died was last
-// heard from after the window opened (SyncTagTask::liveness_change_ns_) --
-// it may have accepted, and lost, some of those bytes. Writes made after
-// it went silent went to live successors and fsync cleanly. Conservative:
-// the node may have held none of them. Reported once, like Linux's errseq.
-static std::mutex g_unsynced_mtx;
-static std::unordered_map<clio::run::u64, clio::run::u64> g_unsynced;
-
-/**
- * Note that `tag` was written and is not yet fsynced; the first write after
- * an fsync opens the window at the current wall-clock time.
- * @param tag the file's tag (null: nothing to track)
- */
-static void UnsyncedNote(const clio::cte::core::TagId &tag) {
-  if (tag.IsNull()) return;
-  const clio::run::u64 k = PackTag(tag);
-  std::lock_guard<std::mutex> lk(g_unsynced_mtx);
-  if (g_unsynced.count(k) != 0) return;
-  g_unsynced.emplace(
-      k, static_cast<clio::run::u64>(
-             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                 std::chrono::system_clock::now().time_since_epoch())
-                 .count()));
-}
-
-/**
- * Close `tag`'s unsynced window (taken BEFORE the sync, so a write racing
- * it opens a new one).
- * @param tag the file's tag
- * @param opened_ns receives the wall-clock ns the window opened at
- * @return true if the tag had a window
- */
-static bool UnsyncedTake(const clio::cte::core::TagId &tag,
-                         clio::run::u64 *opened_ns) {
-  const clio::run::u64 k = PackTag(tag);
-  std::lock_guard<std::mutex> lk(g_unsynced_mtx);
-  auto it = g_unsynced.find(k);
-  if (it == g_unsynced.end()) return false;
-  *opened_ns = it->second;
-  g_unsynced.erase(it);
-  return true;
-}
-
-/**
- * Make one CTE tag durable (the filesystem client's SyncTagDurable), and
- * apply this mount's unsynced-write window (#1133) on top.
- * @param tag the tag (null is a no-op)
- * @return 0, -ENOSPC when no persistent tier had room, or -EIO
- */
-static int SyncOneTag(const clio::cte::core::TagId &tag) {
-  using clio::cte::filesystem::Client;
-  if (Client::FsyncDeferred()) return 0;
-  if (CLIO_CFS_CLIENT->Cte() == nullptr || tag.IsNull()) return 0;
-  clio::run::u64 opened_ns = 0;
-  const bool unsynced = UnsyncedTake(tag, &opened_ns);
-  bool lost_node = false;
-  clio::run::u64 liveness_ns = 0;
-  int rc = Client::SyncTagDurable(tag, &lost_node, &liveness_ns);
-  if (rc != 0 || Client::FsyncDeferred()) return rc;
-  // The live containers synced. A container whose node is down answers with
-  // the lost-node code; once the cluster declares the node dead the sync
-  // routes around it and succeeds. Either way, bytes written since the last
-  // fsync that the node held are gone (#1133): fail if the window saw one.
-  const bool moved = liveness_ns >= opened_ns;
-  if (unsynced && (lost_node || moved)) {
-    HLOG(kError, "clio_cte_fuse: fsync of tag {}.{}: a node {} while the "
-         "file had unsynced writes; they may be lost, reporting EIO",
-         tag.major_, tag.minor_,
-         lost_node ? "is down" : "died");
-    return -EIO;
-  }
-  if (lost_node) {
-    HLOG(kWarning, "clio_cte_fuse: fsync of tag {}.{}: a container's node "
-         "is down; the file had no unsynced writes", tag.major_, tag.minor_);
-  }
-  return 0;
-}
-
-/**
- * fsync(2)'s durability step, as the filesystem client's SyncDurable but
- * through this mount's SyncOneTag: the file's blobs, its size, then the
- * directory blocks naming it.
- * @param tag the file's tag (null: only the directory)
- * @param dir the directory whose entries must be durable
- * @return 0, -ENOSPC when no persistent tier had room, or -EIO
- */
-static int SyncDurable(const clio::cte::core::TagId &tag,
-                       const std::string &dir) {
-  using clio::cte::filesystem::Client;
-  int rc = SyncOneTag(tag);
-  if (rc != 0) return rc;
-  if (Client::FsyncDeferred()) return 0;
-  rc = Client::SyncFileSize(tag);
-  if (rc != 0) return rc;
-  auto *cfs = CLIO_CFS_CLIENT;
-  if (cfs == nullptr) return 0;
-  rc = SyncOneTag(cfs->TagOfPath(dir, /*want_dir=*/true));
-  if (rc != 0) return rc;
-  return cfs->SyncMetaDurable();  // the directory journal
-}
-
 // Logical-size high-water for files written through direct page puts: the chimod
 // only learns the size at close (CloseTask::advance_size_), so getattr and
 // read-clamping consult this in the meantime. Path-keyed; renames move the
@@ -773,10 +691,33 @@ void TimesOverlayDropMtime(const std::string &p);
 struct DirAttrEntry {
   cte_stat_t st;
   std::chrono::steady_clock::time_point expiry;
+  // Generation mode (multi-node, fs_dir_gen.h): valid while the node's
+  // generations equal these and before lease_ms (steady ms), not by TTL.
+  bool gen = false;
+  clio::run::u64 g_global = 0;
+  clio::run::u64 g_slot = 0;
+  clio::run::u32 slot_idx = 0;
+  clio::run::u64 lease_ms = 0;
+  clio::run::u64 g_row = 0;     ///< the name's row generation
+  clio::run::u32 row_idx = 0;
+  bool negative = false;        ///< the name does not exist (ENOENT)
+  // A file: the runtime's attributes as reported, before this mount's own
+  // overlays (unpublished write size, times); they are applied on every hit,
+  // so this mount's writes need not drop the entry.
+  bool raw = false;
+  StatAttrs a;
 };
 std::mutex g_dir_attr_mtx;
 PathMap<DirAttrEntry> g_dir_attr;
 double g_dir_attr_ttl_s = 0.0;  ///< set at init; 0 disables the cache
+/** Multi-node: cache directory attributes under the runtime's directory
+ *  generations (CLIO_FUSE_DIR_GEN, default on; 0 disables). */
+bool g_dir_gen_on = false;
+/** Also files under the generations (CLIO_FUSE_FILE_GEN, default on with
+ *  g_dir_gen_on; 0 keeps every file stat a task). */
+bool g_file_attr_gen_on = false;
+/** Drop one path's cached attributes (file or directory); defined below. */
+static void AttrCacheDrop(const std::string &p);
 double g_entry_ttl_s = 0.0;  ///< kernel entry TTL, set at init (#1323)
 
 /**
@@ -834,11 +775,154 @@ static void PrefetchDrop(const std::string &p) {
   g_pf.erase(p);
 }
 
-static bool DirAttrLookup(const std::string &p, cte_stat_t *stbuf) {
-  if (g_dir_attr_ttl_s <= 0.0) return false;
-  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+/** Steady clock in ms, as the runtime's SteadyMs (same clock, same node). */
+static clio::run::u64 DirGenNowMs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+/**
+ * Fill a stat from a file's cached attributes with this mount's overlays
+ * applied now (unpublished write size, times); defined after
+ * FillStatFromAttrs.
+ * @param a the attributes as the runtime reported them
+ * @param p the path
+ * @param stbuf receives the stat
+ */
+static void ApplyOverlays(const StatAttrs &a, const std::string &p,
+                          cte_stat_t *stbuf);
+
+/**
+ * Refresh a cached file entry from the node's attribute table
+ * (fs_attr_table.h) after its inode's generation moved: the runtime wrote
+ * the changed attributes there before the bump. Read the slot first, the
+ * table second, so the entry is never newer than the generation it keeps.
+ * @param e the cached entry (raw file attributes), updated on success
+ * @param s_now the inode slot's generation, read before this call
+ * @param g_now the global generation, read before this call
+ * @param now_ms steady ms now
+ * @return true when the table held a valid copy of this inode
+ */
+/**
+ * The node's lease-renewal bound (fs_dir_gen.h renew_ok_ms_), or 0 unless
+ * this mount opts in (CLIO_FUSE_LEASE_RENEW=1). Off by default: entries
+ * kept past their own lease under the bound twice served stale attributes
+ * after a failover (an entry on a copy that expired unrenewed; a size the
+ * home changed with no push), and keeping them bought nothing measurable --
+ * the runtime renews its copies regardless, so an expired entry is
+ * re-answered locally (10k small files: 503 vs 519 stat+read/s).
+ * @param dg the generation table (may be null)
+ * @return steady ms
+ */
+static clio::run::u64 RenewOkMs(const clio::cte::filesystem::ShmDirGenRoot *dg) {
+  static const bool on = [] {
+    const char *v = getenv("CLIO_FUSE_LEASE_RENEW");
+    return v != nullptr && *v == '1';
+  }();
+  if (!on || dg == nullptr) return 0;
+  return dg->renew_ok_ms_.load(std::memory_order_acquire);
+}
+
+static bool RefreshFromAttrTable(DirAttrEntry *e, clio::run::u64 s_now,
+                                 clio::run::u64 g_now, clio::run::u64 now_ms) {
+  static const bool on = [] {
+    const char *v = getenv("CLIO_FUSE_ATTR_TABLE");
+    return v == nullptr || *v != '0';
+  }();
+  if (!on) return false;
+  const clio::cte::filesystem::ShmAttrTableRoot *tab =
+      CLIO_CFS_CLIENT->AttrTable();
+  clio::cte::filesystem::AttrSnap s;
+  if (tab == nullptr || e->a.ino == 0 || !tab->Read(e->a.ino, &s)) {
+    return false;
+  }
+  if (now_ms >= std::max(s.lease_ms, RenewOkMs(CLIO_CFS_CLIENT->DirGen())) ||
+      s.g_global != g_now) {
+    return false;
+  }
+  if (s.type == clio::cte::filesystem::kFsTypeDir) return false;
+  e->a.size = s.size;
+  e->a.atime = s.atime;
+  e->a.mtime = s.mtime;
+  e->a.ctime = s.ctime;
+  e->a.uid = s.uid;
+  e->a.gid = s.gid;
+  e->a.mode = s.mode;
+  e->a.nlink = s.nlink;
+  e->g_slot = s_now;
+  e->lease_ms = std::min(e->lease_ms, s.lease_ms);
+  return true;
+}
+
+static bool DirAttrLookup(const std::string &p, cte_stat_t *stbuf,
+                          bool *negative = nullptr) {
+  if (negative != nullptr) *negative = false;
+  if (g_dir_attr_ttl_s <= 0.0 && !g_dir_gen_on) return false;
+  // Why a cached entry was not served (CLIO_FUSE_PROFILE counts only).
+  static clio::cte::fuse_profile::OpStat m_absent("ac_miss_absent");
+  static clio::cte::fuse_profile::OpStat m_lease("ac_miss_lease");
+  static clio::cte::fuse_profile::OpStat m_global("ac_miss_global");
+  static clio::cte::fuse_profile::OpStat m_row("ac_miss_row");
+  static clio::cte::fuse_profile::OpStat m_slot("ac_miss_slot");
+  static clio::cte::fuse_profile::OpStat m_table("ac_hit_table");
+  std::unique_lock<std::mutex> lk(g_dir_attr_mtx);
   auto it = g_dir_attr.find(p);
-  if (it == g_dir_attr.end()) return false;
+  if (it == g_dir_attr.end()) {
+    m_absent.calls.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  if (it->second.gen) {
+    const clio::cte::filesystem::ShmDirGenRoot *dg =
+        CLIO_CFS_CLIENT->DirGen();
+    DirAttrEntry &e = it->second;
+    const clio::run::u64 now_ms = DirGenNowMs();
+    const clio::run::u64 g_now =
+        dg != nullptr ? dg->global_.load(std::memory_order_acquire) : 0;
+    // Past its own lease an entry is still good while lease renewal keeps
+    // every copy on this node registered with its home (renew_ok_ms_).
+    const clio::run::u64 lease =
+        dg == nullptr ? 0
+                      : std::max(e.lease_ms, RenewOkMs(dg));
+    if (dg == nullptr || now_ms >= lease || g_now != e.g_global ||
+        dg->slot_[e.row_idx].load(std::memory_order_acquire) != e.g_row) {
+      (dg == nullptr || now_ms >= lease ? m_lease
+       : g_now != e.g_global                 ? m_global
+                                             : m_row)
+          .calls.fetch_add(1, std::memory_order_relaxed);
+      g_dir_attr.erase(it);
+      return false;
+    }
+    if (!e.negative) {
+      const clio::run::u64 s_now =
+          dg->slot_[e.slot_idx].load(std::memory_order_acquire);
+      // The inode changed (its slot moved). The name still maps to it, so a
+      // file's new attributes may already be in the attribute table: the
+      // runtime writes an update there before bumping the slot.
+      if (s_now != e.g_slot) {
+        if (!(e.raw && RefreshFromAttrTable(&e, s_now, g_now, now_ms))) {
+          m_slot.calls.fetch_add(1, std::memory_order_relaxed);
+          g_dir_attr.erase(it);
+          return false;
+        }
+        m_table.calls.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (e.negative) {
+      if (negative == nullptr) return false;  // caller wants attributes only
+      *negative = true;
+      return true;
+    }
+    if (e.raw) {
+      const StatAttrs a = e.a;
+      lk.unlock();  // the overlays take their own locks
+      ApplyOverlays(a, p, stbuf);
+      return true;
+    }
+    *stbuf = e.st;
+    return true;
+  }
   if (std::chrono::steady_clock::now() >= it->second.expiry) {
     g_dir_attr.erase(it);
     return false;
@@ -861,6 +945,44 @@ static void DirAttrStore(const std::string &p, const cte_stat_t &st) {
   g_dir_attr[p] = DirAttrEntry{st, std::chrono::steady_clock::now() + ttl};
 }
 
+/**
+ * Remember a directory's attributes under the generations the runtime read
+ * them at (multi-node; see DirAttrEntry).
+ * @param p the directory path
+ * @param st its attributes
+ * @param t the getattr reply (dgen_* fields)
+ */
+static void DirAttrStoreGen(const std::string &p, const cte_stat_t &st,
+                            const clio::cte::filesystem::GetattrTask *t,
+                            const StatAttrs *raw = nullptr) {
+  if (!g_dir_gen_on || t->dgen_lease_ms_ == 0) return;
+  DirAttrEntry e;
+  e.st = st;
+  if (raw != nullptr) {
+    e.raw = true;
+    e.a = *raw;
+  }
+  e.gen = true;
+  e.g_global = t->dgen_global_;
+  e.g_slot = t->dgen_slot_;
+  e.slot_idx = t->dgen_slot_idx_ &
+               (clio::cte::filesystem::ShmDirGenRoot::kSlots - 1);
+  e.lease_ms = t->dgen_lease_ms_;
+  e.g_row = t->dgen_row_;
+  e.row_idx = t->dgen_row_idx_ &
+              (clio::cte::filesystem::ShmDirGenRoot::kSlots - 1);
+  e.negative = t->exists_ == 0;
+  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+  if (g_dir_attr.size() > 65536) g_dir_attr.clear();  // bound it
+  g_dir_attr[p] = e;
+}
+
+static void AttrCacheDrop(const std::string &p) {
+  if (!g_dir_gen_on && g_dir_attr_ttl_s <= 0.0) return;
+  std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
+  g_dir_attr.erase(p);
+}
+
 /** Drop every cached directory attribute (a rename moves whole subtrees). */
 static void DirAttrClear() {
   std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
@@ -874,7 +996,7 @@ static void DirAttrClear() {
  */
 static void DirAttrInvalidate(const std::string &p) {
   PrefetchDrop(p);
-  if (g_dir_attr_ttl_s <= 0.0) return;
+  if (g_dir_attr_ttl_s <= 0.0 && !g_dir_gen_on) return;
   std::lock_guard<std::mutex> lk(g_dir_attr_mtx);
   g_dir_attr.erase(p);
   const size_t slash = p.find_last_of('/');
@@ -924,6 +1046,18 @@ clio::run::u64 HiwaterFor(const std::string &path) {
   std::lock_guard<std::mutex> lk(g_hw_mtx);
   auto it = g_hiwater.find(path);
   return it == g_hiwater.end() ? 0 : it->second;
+}
+
+/**
+ * Size floor of a path taken BEFORE a size request: this mount's hiwater
+ * overlay and the clio-fs client's pending (shared-memory) size. A pending
+ * entry retired after this read had already landed at the home, so the
+ * request's reply covers it.
+ * @param path the path
+ * @return the floor
+ */
+clio::run::u64 SizeFloorFor(const std::string &path) {
+  return std::max(HiwaterFor(path), CLIO_CFS_CLIENT->PendingSizeOfPath(path));
 }
 void HiwaterErase(const std::string &path) {
   std::lock_guard<std::mutex> lk(g_hw_mtx);
@@ -1138,6 +1272,7 @@ PathMap<TimesOverlay> g_times_overlay;
 
 void TimesOverlaySet(const std::string &p, clio::run::u64 a,
                      clio::run::u64 m, clio::run::u64 c) {
+  AttrCacheDrop(p);
   std::lock_guard<std::mutex> lk(g_to_mtx);
   g_times_overlay[p] = TimesOverlay{a, m, c, std::chrono::steady_clock::now()};
 }
@@ -1560,6 +1695,15 @@ static void *cte_fuse_init(struct fuse_conn_info *conn,
       g_dir_attr_ttl_s = std::max(0.0, atof(dir_ttl_env));
     }
   }
+  // Multi-node without a TTL cache: directory attributes are reused under
+  // the runtime's generations, which invalidate them exactly (fs_dir_gen.h).
+  {
+    const char *e = getenv("CLIO_FUSE_DIR_GEN");
+    g_dir_gen_on = MultiNode() && g_dir_attr_ttl_s <= 0.0 &&
+                   (e == nullptr || *e != '0');
+    const char *ef = getenv("CLIO_FUSE_FILE_GEN");
+    g_file_attr_gen_on = g_dir_gen_on && (ef == nullptr || *ef != '0');
+  }
   cfg->negative_timeout = attr_ttl;
   // Writeback cache: OFF by default. Enabling it batches write()s in the
   // kernel page cache, but the kernel then requires the filesystem to be a
@@ -1831,7 +1975,9 @@ static void FillStatFromAttrs(const StatAttrs &a, const std::string &p,
       (t->uid != 0xFFFFFFFFu) ? static_cast<uid_t>(t->uid) : getuid();
   stbuf->st_gid =
       (t->gid != 0xFFFFFFFFu) ? static_cast<gid_t>(t->gid) : getgid();
-  stbuf->st_ino = static_cast<ino_t>(t->ino);  // stable inode = packed TagId
+  // The field's own type: ino_t is 16 bits on Windows, and a cast to it cut
+  // every inode number to its low bits (colliding st_ino for git's index).
+  stbuf->st_ino = static_cast<decltype(stbuf->st_ino)>(t->ino);  // packed TagId
   // A chmod/create recorded permission bits (t->mode_ != 0xFFFFFFFF) win over
   // the synthesized defaults; keep only the low 12 bits (perms + setuid/gid/sticky).
   const bool have_mode = (t->mode != 0xFFFFFFFFu);
@@ -1853,7 +1999,11 @@ static void FillStatFromAttrs(const StatAttrs &a, const std::string &p,
     stbuf->st_size = static_cast<cte_off_t>(t->size);
     // Direct page puts advance the chimod size only at close: overlay the
     // local hiwater in the meantime.
-    const clio::run::u64 hw = std::max(hw_floor, HiwaterFor(p));
+    const clio::run::u64 hw = std::max(
+        {hw_floor, HiwaterFor(p),
+         t->ino > 1 ? CLIO_CFS_CLIENT->PendingSize(
+                          clio::cte::filesystem::FsUnpack(t->ino))
+                    : clio::run::u64{0}});
     if (hw > static_cast<clio::run::u64>(stbuf->st_size)) {
       stbuf->st_size = static_cast<cte_off_t>(hw);
     }
@@ -1884,6 +2034,13 @@ static void FillStatFromAttrs(const StatAttrs &a, const std::string &p,
   }
 }
 
+namespace {
+static void ApplyOverlays(const StatAttrs &a, const std::string &p,
+                          cte_stat_t *stbuf) {
+  FillStatFromAttrs(a, p, stbuf, SizeFloorFor(p));
+}
+}  // namespace
+
 /**
  * Fill a stat buffer from a Getattr reply (see FillStatFromAttrs).
  * @param t the Getattr reply (exists_ != 0)
@@ -1907,6 +2064,47 @@ static void FillStatFromGetattr(clio::cte::filesystem::GetattrTask *t,
   a.mode = t->mode_;
   a.nlink = t->nlink_;
   FillStatFromAttrs(a, p, stbuf, hw_floor);
+}
+
+// ============================================================================
+// Shared-memory namespace (the clio-fs client's Fs* calls)
+// ============================================================================
+//
+// When the clio-fs client has the node's namespace segment attached, every
+// namespace callback is one call into the client -- which resolves and
+// changes names in shared memory, with no task -- and this adapter only
+// translates arguments and results. The task paths below each branch serve
+// mounts without the segment (multi-node volumes, a disabled segment).
+
+namespace cfsns = clio::cte::filesystem::ns;
+
+/** @return true when this mount runs on the shared-memory namespace */
+static bool NsOn() { return CLIO_CFS_CLIENT->Ns() != nullptr; }
+
+/**
+ * Fill a stat buffer from a namespace entry.
+ * @param a the entry's attributes
+ * @param p the path (keys this mount's overlays)
+ * @param stbuf the buffer to fill
+ */
+static void FillStatFromNs(const cfsns::Attr &a, const std::string &p,
+                           cte_stat_t *stbuf) {
+  StatAttrs s;
+  s.is_dir = a.type == clio::cte::filesystem::kFsTypeDir;
+  s.is_symlink = a.type == clio::cte::filesystem::kFsTypeSymlink;
+  s.size = a.size;
+  // The root's inode is 1, as the task path reports it.
+  s.ino = a.id == clio::cte::filesystem::FsPack(clio::cte::filesystem::FsRootId())
+              ? 1
+              : a.id;
+  s.ctime = a.ctime;
+  s.mtime = a.mtime;
+  s.atime = a.atime;
+  s.uid = a.uid;
+  s.gid = a.gid;
+  s.mode = a.mode;
+  s.nlink = a.nlink;
+  FillStatFromAttrs(s, p, stbuf, 0);
 }
 
 /** How long attributes kept from a create may wait for the getattr of the
@@ -1979,7 +2177,27 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
     return 0;
   }
 
-  if (DirAttrLookup(p, stbuf)) return 0;
+  // Profile split of getattr (CLIO_FUSE_PROFILE): directory cache hits, and
+  // the directory / file getattrs that still went to the runtime.
+  static clio::cte::fuse_profile::OpStat st_dir_hit("getattr_dir_hit");
+  static clio::cte::fuse_profile::OpStat st_dir_task("getattr_dir_task");
+  static clio::cte::fuse_profile::OpStat st_file_task("getattr_file_task");
+  static clio::cte::fuse_profile::OpStat st_file_hit("getattr_file_hit");
+  static clio::cte::fuse_profile::OpStat st_neg_hit("getattr_neg_hit");
+  AtimeSettle(p);  // a read's access-time update lands before it is observed
+  {
+    bool neg = false;
+    if (DirAttrLookup(p, stbuf, &neg)) {
+      if (neg) {
+        st_neg_hit.calls.fetch_add(1, std::memory_order_relaxed);
+        memset(stbuf, 0, sizeof(*stbuf));
+        return -ENOENT;
+      }
+      (S_ISDIR(stbuf->st_mode) ? st_dir_hit : st_file_hit)
+          .calls.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+  }
 
   // A tombstone in the filesystem's path mirror answers ENOENT with no task.
   auto *cfs = CLIO_CFS_CLIENT;
@@ -2028,9 +2246,20 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
   if (PrefetchTake(p, stbuf)) return 0;
   // Delegate to the filesystem chimod: it owns exists/is-dir/logical-size.
   // The size overlay is read first (see FillStatFromAttrs).
-  const clio::run::u64 hw_floor = HiwaterFor(p);
+  const clio::run::u64 hw_floor = SizeFloorFor(p);
+  const auto ga_t0 = std::chrono::steady_clock::now();
   auto t = cfs->AsyncGetattr(p);
   t.Wait();
+  {
+    const uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - ga_t0).count());
+    static clio::cte::fuse_profile::OpStat st_neg_task("getattr_neg_task");
+    auto &st = t->exists_ == 0 ? st_neg_task
+                               : (t->is_dir_ != 0 ? st_dir_task : st_file_task);
+    st.calls.fetch_add(1, std::memory_order_relaxed);
+    st.ns.fetch_add(ns, std::memory_order_relaxed);
+  }
   // A lookup that FAILED (its directory block's home unreachable, a timeout)
   // is EIO, never ENOENT: "no such file" for an existing file invites the
   // application to create it again over the real one.
@@ -2038,10 +2267,36 @@ static int cte_fuse_getattr_stat_inner(const char *path, cte_stat_t *stbuf,
     return FsErrno(t->GetReturnCode());
   }
   if (t->exists_ == 0) {
+    // Not there: reusable until the name changes on any node (row
+    // generation), like a positive answer.
+    if (g_file_attr_gen_on) DirAttrStoreGen(p, *stbuf, t.get());
     return -ENOENT;
   }
   FillStatFromGetattr(t.get(), p, stbuf, hw_floor);
-  if (S_ISDIR(stbuf->st_mode)) DirAttrStore(p, *stbuf);
+  if (S_ISDIR(stbuf->st_mode)) {
+    if (g_dir_attr_ttl_s > 0.0) {
+      DirAttrStore(p, *stbuf);
+    } else {
+      DirAttrStoreGen(p, *stbuf, t.get());
+    }
+  } else if (g_file_attr_gen_on) {
+    // A file's attributes, size included, are kept coherent the same way
+    // (its home pushes them before acknowledging a change). They are kept
+    // as reported, and this mount's own overlays are applied on each hit.
+    StatAttrs a;
+    a.is_dir = false;
+    a.is_symlink = t->is_symlink_ != 0;
+    a.size = t->size_;
+    a.ino = t->ino_;
+    a.ctime = t->ctime_;
+    a.mtime = t->mtime_;
+    a.atime = t->atime_;
+    a.uid = t->uid_;
+    a.gid = t->gid_;
+    a.mode = t->mode_;
+    a.nlink = t->nlink_;
+    DirAttrStoreGen(p, *stbuf, t.get(), &a);
+  }
   return 0;
 }
 
@@ -2100,6 +2355,18 @@ static int GetattrOpenHandle(CfsHandle *h, const std::string &hp,
  */
 static int OpenHandleSize(CfsHandle *h, const std::string &hp,
                           clio::run::u64 *size) {
+  // The coherent attribute cache (generations + lease): its size is the
+  // home's, with this mount's own unpublished writes applied. Only when the
+  // path still names this handle's inode.
+  if (g_file_attr_gen_on && !h->tag.IsNull()) {
+    cte_stat_t st;
+    bool neg = false;
+    if (DirAttrLookup(hp, &st, &neg) && !neg &&
+        static_cast<clio::run::u64>(st.st_ino) == PackTag(h->tag)) {
+      *size = static_cast<clio::run::u64>(st.st_size);
+      return 0;
+    }
+  }
   if (PathStillNamesHandle(h, hp)) {
     bool exists = false;
     CfsGetAttrCompat(CLIO_CFS_CLIENT, hp, &exists, size);
@@ -2181,6 +2448,23 @@ int cte_fuse_getattr_stat(const char *path, cte_stat_t *stbuf,
 
 static int GetattrStatImpl(const char *path, cte_stat_t *stbuf,
                            struct fuse_file_info *fi) {
+  if (NsOn()) {
+    auto *cfs = CLIO_CFS_CLIENT;
+    CfsHandle *h = fi != nullptr ? GetHandle(fi) : nullptr;
+    const std::string p =
+        h != nullptr ? HandlePath(h, path)
+                     : std::string(path != nullptr ? path : "");
+    cfsns::Attr a;
+    int rc = ENOENT;
+    // fstat: the descriptor's own file, whatever its name is now.
+    if (h != nullptr && !h->tag.IsNull()) {
+      rc = cfs->FsStatId(clio::cte::filesystem::FsPack(h->tag), &a);
+    }
+    if (rc != 0) rc = cfs->FsStat(p, &a);
+    if (rc != 0) return -rc;
+    FillStatFromNs(a, p, stbuf);
+    return 0;
+  }
   // fstat through a handle with deferred appends sees them.
   CfsHandle *handle = fi != nullptr ? GetHandle(fi) : nullptr;
   std::string hidden;
@@ -2210,7 +2494,7 @@ static int GetattrStatImpl(const char *path, cte_stat_t *stbuf,
       FillStatFromAttrs(kept, key, stbuf, 0);
     } else {
       clio::run::Future<clio::cte::filesystem::GetattrTask> t;
-      const clio::run::u64 hw_floor = HiwaterFor(key);
+      const clio::run::u64 hw_floor = SizeFloorFor(key);
       rc = GetattrOpenHandle(handle, key, &t);
       if (rc == 0) {
         memset(stbuf, 0, sizeof(*stbuf));
@@ -2223,7 +2507,7 @@ static int GetattrStatImpl(const char *path, cte_stat_t *stbuf,
       // The name was renamed over between the mirror check and the lookup:
       // the descriptor's own file is still there.
       clio::run::Future<clio::cte::filesystem::GetattrTask> t;
-      const clio::run::u64 hw_floor = HiwaterFor(key);
+      const clio::run::u64 hw_floor = SizeFloorFor(key);
       rc = GetattrOpenHandle(handle, key, &t);
       if (rc == 0) {
         memset(stbuf, 0, sizeof(*stbuf));
@@ -2358,6 +2642,7 @@ static int cte_fuse_getattr(const char *path, cte_stat_t *stbuf,
 
 int cte_fuse_utimens(const char *path_in, const cte_timespec_t tv[2],
                             struct fuse_file_info *fi) {
+  if (path_in != nullptr) AtimeSettle(path_in);
   g_setattr_epoch.fetch_add(1);  // attributes kept from a create are stale
   if (path_in != nullptr) DirAttrInvalidate(path_in);
   const std::string path_s = OpPath(path_in, fi);
@@ -2408,6 +2693,17 @@ int cte_fuse_utimens(const char *path_in, const cte_timespec_t tv[2],
   flags |= 0x4u | 0x8u;
 #endif
   auto *cfs = CLIO_CFS_CLIENT;
+  if (NsOn()) {
+    const clio::run::u64 now_ns = static_cast<clio::run::u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const clio::run::u64 a = (flags & 0x4u) ? now_ns
+                             : (flags & 0x1u) ? atime_ns : 0;
+    const clio::run::u64 m = (flags & 0x8u) ? now_ns
+                             : (flags & 0x2u) ? mtime_ns : 0;
+    return -cfs->FsUtimens(path_s, a, m);
+  }
   // AWAITED by default. Fire-and-forget (CLIO_FUSE_ASYNC_UTIMENS=1) was
   // built for writeback-cache SETATTR storms, but writeback is off by
   // default, and a detached stamp REORDERS with the caller's next
@@ -2452,6 +2748,10 @@ int cte_fuse_chmod(const char *path, cte_mode_t mode,
   auto *cfs = CLIO_CFS_CLIENT;
   std::string p = OpPath(path, fi);
   if (p.empty()) return -EBADF;
+  if (NsOn()) {
+    return -CLIO_CFS_CLIENT->FsChmod(
+        p, static_cast<clio::run::u32>(mode) & 07777u);
+  }
   // Probe existence first: the chmod path resolves via GetOrCreateTag, so a
   // missing target would otherwise be silently created. chmod(2) must ENOENT.
   auto g = cfs->AsyncGetattr(p);
@@ -2474,6 +2774,10 @@ int cte_fuse_chown(const char *path, uid_t uid, gid_t gid,
   auto *cfs = CLIO_CFS_CLIENT;
   const std::string p = OpPath(path, fi);
   if (p.empty()) return -EBADF;
+  if (NsOn()) {
+    return -cfs->FsChown(p, static_cast<clio::run::u32>(uid),
+                         static_cast<clio::run::u32>(gid));
+  }
   auto t = cfs->AsyncChown(p,
                            static_cast<clio::run::u32>(uid),
                            static_cast<clio::run::u32>(gid));
@@ -2608,7 +2912,7 @@ static void PrefetchChunkStats(const std::string &dir, size_t raw_entries,
   };
   const int64_t pf_t0 = PfNowNs();
   for (const std::string &full : fulls) {
-    const clio::run::u64 hw_floor = HiwaterFor(full);
+    const clio::run::u64 hw_floor = SizeFloorFor(full);
     auto f = cfs->AsyncGetattr(full);
     inflight.push_back(Inflight{full, hw_floor, std::move(f)});
     if (inflight.size() >= static_cast<size_t>(win)) drain();
@@ -2708,7 +3012,7 @@ static int EmitDirent(void *buf, ClioFuseFillDirT filler,
   cte_stat_t st;
   memset(&st, 0, sizeof(st));
   st.st_mode = DirentMode(e.type);
-  st.st_ino = static_cast<ino_t>(e.ino);
+  st.st_ino = static_cast<decltype(st.st_ino)>(e.ino);
   const cte_off_t off = static_cast<cte_off_t>(next_off);
 #ifdef __APPLE__
   // macFUSE's fill-dir callback consumes a fuse_darwin_attr, not a
@@ -2841,6 +3145,38 @@ int cte_fuse_readdir(const char *path, void *buf,
   // hard_remove: a directory removed while open has no path; it is empty.
   if (path == nullptr || off >= kDirOffEnd) return 0;
   const std::string p(path);
+  if (NsOn()) {
+    std::vector<cfsns::DirEnt> ents;
+    const int nrc = CLIO_CFS_CLIENT->FsReaddir(p, &ents);
+    if (nrc != 0) return -nrc;
+    // Entry i resumes at offset 3 + i ("." and ".." are 1 and 2).
+    const size_t start = off >= 3 ? static_cast<size_t>(off - 3) + 1 : 0;
+    for (size_t i = start; i < ents.size(); ++i) {
+      if (IsHiddenName(ents[i].name.c_str())) continue;
+      // d_ino and d_type, as the task path supplies them (generic/637).
+      cte_stat_t st;
+      memset(&st, 0, sizeof(st));
+      st.st_mode = DirentMode(ents[i].type);
+      st.st_ino = static_cast<decltype(st.st_ino)>(ents[i].id);
+#ifdef __APPLE__
+      // macFUSE's fill-dir callback consumes a fuse_darwin_attr.
+      struct fuse_darwin_attr attr;
+      CopyStatToDarwinAttr(st, &attr);
+      if (filler(buf, ents[i].name.c_str(), &attr,
+                 static_cast<cte_off_t>(3 + i),
+                 static_cast<fuse_fill_dir_flags>(0)) != 0) {
+        break;
+      }
+#else
+      if (filler(buf, ents[i].name.c_str(), &st,
+                 static_cast<cte_off_t>(3 + i),
+                 static_cast<fuse_fill_dir_flags>(0)) != 0) {
+        break;
+      }
+#endif
+    }
+    return 0;
+  }
   // A caller without a handle keeps nothing between calls: each call
   // fetches, and one that stops inside a run of equal offsets cannot resume
   // past it (its filler must take the whole run; the collectors that call
@@ -2882,6 +3218,10 @@ static bool NameTooLong(const char *path) {
 int cte_fuse_mkdir(const char *path, cte_mode_t mode) {
   DirAttrInvalidate(path);
   if (NameTooLong(path)) return -ENAMETOOLONG;
+  if (NsOn()) {
+    return -CLIO_CFS_CLIENT->FsMkdir(
+        path, static_cast<clio::run::u32>(mode) & 07777u);
+  }
   auto *cfs = CLIO_CFS_CLIENT;
   auto t = cfs->AsyncMkdir(std::string(path));
   t.Wait();
@@ -2899,6 +3239,7 @@ int cte_fuse_mkdir(const char *path, cte_mode_t mode) {
 
 int cte_fuse_rmdir(const char *path) {
   DirAttrInvalidate(path);
+  if (NsOn()) return -CLIO_CFS_CLIENT->FsRmdir(path);
   auto *cfs = CLIO_CFS_CLIENT;
   auto t = cfs->AsyncRmdir(std::string(path));
   t.Wait();
@@ -2980,11 +3321,40 @@ static inline void MaybeTruncateOnOpen(clio::cte::filesystem::Client *cfs,
   }
 }
 
+/**
+ * open(2)/creat(2) through the shared-memory namespace.
+ * @param p the path
+ * @param flags open flags (O_CREAT/O_EXCL/O_TRUNC honored)
+ * @param mode permission bits for a new file
+ * @param fi receives the handle
+ * @return 0 or a negative errno
+ */
+static int NsOpenFile(const std::string &p, int flags, cte_mode_t mode,
+                      struct fuse_file_info *fi) {
+  cfsns::Attr a;
+  bool created = false;
+  const int rc = CLIO_CFS_CLIENT->FsOpen(
+      p, flags, static_cast<clio::run::u32>(mode) & 07777u, &a, &created);
+  if (rc != 0) return -rc;
+  auto *handle = new CfsHandle();
+  handle->fh = 0;  // no module handle: the namespace holds the file
+  handle->path = p;
+  handle->tag = clio::cte::filesystem::FsUnpack(a.id);
+  handle->append = (flags & O_APPEND) != 0;
+  handle->atime_done = (flags & O_NOATIME) != 0;
+  fi->fh = reinterpret_cast<uint64_t>(handle);
+  RegisterOpenFile(handle, fi);
+  MaybeDirectIo(fi);
+  if (flags & O_TRUNC) HiwaterClamp(p, 0);
+  return 0;
+}
+
 int cte_fuse_create(const char *path, cte_mode_t mode,
                            struct fuse_file_info *fi) {
   if (path != nullptr) DirAttrInvalidate(path);
   if (NameTooLong(path)) return -ENAMETOOLONG;
   std::string p(path);
+  if (NsOn()) return NsOpenFile(p, fi->flags | O_CREAT, mode, fi);
   auto *cfs = CLIO_CFS_CLIENT;
   // O_EXCL goes to the chimod, which decides it against every node's
   // creates (the kernel's negative lookup only covers this mount).
@@ -3020,6 +3390,12 @@ int cte_fuse_open(const char *path, struct fuse_file_info *fi) {
   // moved off it: ESTALE makes the kernel look the real name up again.
   if (IsHiddenName(path)) return -kOpenVanishedErrno;
   std::string p(path);
+  if (NsOn()) {
+    // The kernel only opens a name it just looked up: gone now means a
+    // rename or unlink won the race (ESTALE makes the kernel look again).
+    const int nrc = NsOpenFile(p, fi->flags & ~O_CREAT, 0644, fi);
+    return nrc == -ENOENT ? -kOpenVanishedErrno : nrc;
+  }
   auto *cfs = CLIO_CFS_CLIENT;
   // The chimod honors O_CREAT: a plain open of a missing file returns
   // handle==0 so we can surface ENOENT.
@@ -3767,6 +4143,14 @@ static std::set<clio::run::u64> g_unmerged_appends;
  */
 static int FlushAppends(CfsHandle *handle, const std::string &hp) {
   (void)hp;
+  // Close-to-open: appends staged through the clio-fs client merge before
+  // a close (or read/fstat/fsync) through this handle returns. Without it a
+  // reader that opened the file after both writers closed saw the size the
+  // owner had published before the merge (0 bytes of a 6600-byte file).
+  if (handle->ns_appended.exchange(false) && !handle->tag.IsNull()) {
+    const int wrc = CLIO_CFS_CLIENT->WaitAppendsMerged(handle->tag);
+    if (wrc != 0) return -wrc;
+  }
   if (!handle->appended.exchange(false)) return 0;
   const clio::run::u64 packed = PackTag(handle->tag);
   const clio::run::u64 ra_mark = RaAppendMark(handle->tag);
@@ -3851,17 +4235,63 @@ static int MergeAppendsBeforeTruncate(const clio::cte::core::TagId &tag) {
  * @return 0, or a negative errno if the size (or the replication barrier)
  *         could not be published
  */
+/**
+ * Whether close(2) waits for this handle's buffered pages to land
+ * (CLIO_FUSE_CLOSE_LAND, default on; 0 is for measurement only: it breaks
+ * close-to-open across nodes).
+ * @return true when the landing barrier runs
+ */
+static bool CloseLandEnabled() {
+  static const bool v = [] {
+    const char *e = getenv("CLIO_FUSE_CLOSE_LAND");
+    return e == nullptr || *e != '0';
+  }();
+  return v;
+}
+
 static int PublishOnClose(CfsHandle *handle, const std::string &hp) {
   auto *cfs = CLIO_CFS_CLIENT;
   const clio::run::u64 hiwater = HiwaterFor(hp);
   const int aerr = FlushAppends(handle, hp);
   if (aerr != 0) return aerr;
-  if (hiwater == 0 || handle->tag.IsNull()) return 0;
-  auto t = cfs->AsyncAdvanceSize(
-      (static_cast<clio::run::u64>(handle->tag.major_) << 32) |
-          static_cast<clio::run::u64>(handle->tag.minor_),
-      hiwater, PushTimeFor(hp));
+  bool publish = hiwater != 0 && !handle->tag.IsNull();
+  // A publish the writes already started: if it carries the final size it
+  // is the one this close waits for; otherwise it is waited too and this
+  // close publishes the rest.
+  SizePending early;
+  const bool have_early = SizeTake(hp, &early);
+  const bool early_covers = have_early && early.value >= hiwater;
+  // The size goes to the inode's home while the pages land at theirs: both
+  // finish before close(2) returns, which is all close-to-open needs (a
+  // reader that opens after the close sees both), so they overlap.
+  clio::run::Future<clio::cte::filesystem::AdvanceSizeTask> t;
+  if (publish && !early_covers) {
+    t = cfs->AsyncAdvanceSize(
+        (static_cast<clio::run::u64>(handle->tag.major_) << 32) |
+            static_cast<clio::run::u64>(handle->tag.minor_),
+        hiwater, PushTimeFor(hp));
+  }
+  // Close-to-open: the bytes this mount buffered in the shared-memory cache
+  // land at their homes before close(2) returns. An operation another node
+  // issues afterwards (a truncate, an overwrite) could otherwise be applied
+  // first and then be overwritten by the late flush.
+  int lerr = 0;
+  if (!handle->tag.IsNull() && CloseLandEnabled()) {
+    lerr = cfs->WaitPagesLanded(handle->tag);
+  }
+  if (have_early) early.f.Wait();
+  if (!publish) return lerr != 0 ? -lerr : 0;
+  if (early_covers) {
+    if (early.f->GetReturnCode() != 0) {
+      // The early publish failed: publish now, as close always did.
+      t = cfs->AsyncAdvanceSize(PackTag(handle->tag), hiwater,
+                                PushTimeFor(hp));
+    } else {
+      t = std::move(early.f);
+    }
+  }
   t.Wait();
+  if (lerr != 0) return -lerr;
   if (t->GetReturnCode() != 0) {
     HLOG(kError, "clio_cte_fuse: publishing the size of {} failed (rc {}); "
          "reporting EIO", hp, t->GetReturnCode());
@@ -3939,6 +4369,20 @@ int cte_fuse_flush(const char *path, struct fuse_file_info *fi) {
   const std::string p =
       handle ? HandlePath(handle, path) : std::string(path ? path : "");
   if (p.empty()) return 0;
+  // A namespace-held file has nothing to publish at close: its name, size
+  // and bytes are already in shared memory.
+  if (handle != nullptr && handle->fh == 0 && HiwaterFor(p) == 0 &&
+      !handle->appended.load()) {
+    // The kernel still caches each NAME separately: its hard links' cached
+    // attrs and pages would keep the old size and bytes (write via b, then
+    // stat/read via a saw the old file) until their TTL ran out.
+    for (const auto &sib : LinkGroupSiblings(p)) InvalidatePath(sib);
+    // Other nodes see the bytes only once they land (see PublishOnClose).
+    if (MultiNode() && !handle->tag.IsNull() && CloseLandEnabled()) {
+      return -CLIO_CFS_CLIENT->WaitPagesLanded(handle->tag);
+    }
+    return 0;
+  }
   // A file with hard links takes the awaited path: its size and pages are
   // overlaid under THIS name only, so a stat or read through a sibling
   // right after close(2) saw the old file until the queued publish landed.
@@ -3987,9 +4431,18 @@ int cte_fuse_fsync(const char *path, int /*datasync*/,
     int rc = PublishOnClose(handle, p);
     if (rc != 0) return rc;
   }
+  // The size page writes raised in the shared-memory table reaches the home.
+  if (handle != nullptr) {
+    const int drc = CLIO_CFS_CLIENT->WaitSizeDrained(handle->tag);
+    if (drc != 0) return -drc;
+  }
+  if (NsOn()) {
+    const int nrc = CLIO_CFS_CLIENT->FsWaitApplied();
+    if (nrc != 0) return -nrc;
+  }
   // Everything above landed the bytes on the store; fsync's contract is
   // that they are ON A PERSISTENT DEVICE when it returns.
-  return SyncDurable(handle != nullptr ? handle->tag
+  return CLIO_CFS_CLIENT->SyncDurable(handle != nullptr ? handle->tag
                                        : clio::cte::core::TagId::GetNull(),
                      clio::cte::filesystem::FsParentDir(p));
 }
@@ -4006,7 +4459,7 @@ int cte_fuse_fsyncdir(const char *path, int /*datasync*/,
   // A directory's entries live in blocks in its own tag: syncing it makes
   // creates, renames and unlinks under the directory durable (the
   // write-tmp, fsync, rename, fsync-dir pattern).
-  return SyncDurable(clio::cte::core::TagId::GetNull(),
+  return CLIO_CFS_CLIENT->SyncDurable(clio::cte::core::TagId::GetNull(),
                      path != nullptr ? std::string(path) : std::string("/"));
 }
 
@@ -4024,6 +4477,27 @@ int cte_fuse_release(const char *path, struct fuse_file_info *fi) {
   // file, which made its round trip ~30% of the per-file cost on a kernel
   // checkout. release's return code is not delivered to close(2) by FUSE
   // anyway. CLIO_FUSE_ASYNC_CLOSE=0 restores the awaited close.
+  if (handle->fh == 0) {
+    // A namespace-held file: its size travels through the size table. Only
+    // a size the table could not take (kept in the hiwater) is sent here.
+    int nrc = 0;
+    const clio::run::u64 hw = HiwaterFor(handle->path);
+    if (hw != 0 && !handle->tag.IsNull()) {
+      auto t = cfs->AsyncAdvanceSize(
+          clio::cte::filesystem::FsPack(handle->tag), hw);
+      t.Wait();
+      if (t->GetReturnCode() == 0) {
+        HiwaterEraseIfCovered(handle->path, hw);
+      } else {
+        nrc = -EIO;
+      }
+    }
+    UnregisterOpenFile(handle);
+    RaRelease(handle);
+    delete handle;
+    fi->fh = 0;
+    return nrc;
+  }
   static const bool async_close = [] {
     const char *e = getenv("CLIO_FUSE_ASYNC_CLOSE");
     return e == nullptr || *e != '0';
@@ -4096,6 +4570,124 @@ static AtimeMode AtimeModeOf() {
  * @param handle the open file
  * @param hp its current path
  */
+// Access-time updates a read sent and nobody has waited for yet, by path.
+// The read does not wait (it was a round trip to the inode's home on every
+// first read of an open: 1.5 ms of a 2 ms read of a small file); whatever
+// can observe the access time of that path first waits for it
+// (AtimeSettle): getattr, utimens, unlink, rename.
+std::mutex g_atime_mtx;
+std::unordered_map<std::string,
+                   std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>>>
+    g_atime_pending;
+std::atomic<size_t> g_atime_pending_n{0};
+
+/**
+ * Wait for the access-time updates still in flight for `p` (none: no cost
+ * beyond one atomic load).
+ * @param p the path
+ */
+static void AtimeSettle(const std::string &p) {
+  if (g_atime_pending_n.load(std::memory_order_acquire) == 0) return;
+  std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>> mine;
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    auto it = g_atime_pending.find(p);
+    if (it == g_atime_pending.end()) return;
+    mine.swap(it->second);
+    g_atime_pending.erase(it);
+    g_atime_pending_n.fetch_sub(mine.size(), std::memory_order_acq_rel);
+  }
+  for (auto &f : mine) f.Wait();
+}
+
+/** Wait for every access-time update in flight (a rename moves paths). */
+static void AtimeSettleAll() {
+  if (g_atime_pending_n.load(std::memory_order_acquire) == 0) return;
+  std::unordered_map<std::string,
+                     std::vector<clio::run::Future<clio::cte::filesystem::UtimensTask>>>
+      all;
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    all.swap(g_atime_pending);
+    g_atime_pending_n.store(0, std::memory_order_release);
+  }
+  for (auto &kv : all) {
+    for (auto &f : kv.second) f.Wait();
+  }
+}
+
+// Background size publishing (multi-node). A write that extends a file sends
+// the new size to the inode's home at once, without waiting: one publish in
+// flight per path; close(2) waits for it and publishes only what grew after
+// it. Without this nothing left the node until close, which then paid the
+// whole round trip. CLIO_FUSE_EAGER_SIZE=0 restores close-only publishing.
+
+/** @return whether writes publish sizes in the background */
+static bool EagerSizeEnabled() {
+  static const bool v = [] {
+    const char *e = getenv("CLIO_FUSE_EAGER_SIZE");
+    return MultiNode() && (e == nullptr || *e != '0');
+  }();
+  return v;
+}
+
+/**
+ * Start publishing the size this mount's writes raised for `hp`, unless a
+ * publish is already in flight (close sends whatever grew after it).
+ * @param handle the open file (its tag set)
+ * @param hp its current path
+ */
+static void SizeStartPublish(CfsHandle *handle, const std::string &hp) {
+  if (!EagerSizeEnabled() || handle == nullptr || handle->tag.IsNull()) return;
+  const clio::run::u64 value = HiwaterFor(hp);
+  if (value == 0) return;
+  std::lock_guard<std::mutex> lk(g_sz_mtx);
+  auto it = g_sz_pending.find(hp);
+  if (it != g_sz_pending.end()) {
+    if (!it->second.f.IsComplete()) return;  // one in flight
+    if (it->second.value >= value) return;    // already published
+  } else {
+    g_sz_n.fetch_add(1, std::memory_order_acq_rel);
+  }
+  SizePending &sp = g_sz_pending[hp];
+  sp.value = value;
+  sp.f = CLIO_CFS_CLIENT->AsyncAdvanceSize(PackTag(handle->tag), value,
+                                           PushTimeFor(hp));
+}
+
+/**
+ * Take `p`'s background publish out of the table (to wait for it).
+ * @param p the path
+ * @param out receives it
+ * @return true when there was one
+ */
+static bool SizeTake(const std::string &p, SizePending *out) {
+  if (g_sz_n.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> lk(g_sz_mtx);
+  auto it = g_sz_pending.find(p);
+  if (it == g_sz_pending.end()) return false;
+  *out = std::move(it->second);
+  g_sz_pending.erase(it);
+  g_sz_n.fetch_sub(1, std::memory_order_acq_rel);
+  return true;
+}
+
+static void SizeSettle(const std::string &p) {
+  SizePending sp;
+  if (SizeTake(p, &sp)) sp.f.Wait();
+}
+
+static void SizeSettleAll() {
+  if (g_sz_n.load(std::memory_order_acquire) == 0) return;
+  std::unordered_map<std::string, SizePending> all;
+  {
+    std::lock_guard<std::mutex> lk(g_sz_mtx);
+    all.swap(g_sz_pending);
+    g_sz_n.store(0, std::memory_order_release);
+  }
+  for (auto &kv : all) kv.second.f.Wait();
+}
+
 static void TouchAtimeOnRead(CfsHandle *handle, const std::string &hp) {
   const AtimeMode mode = AtimeModeOf();
   if (mode == AtimeMode::kOff || handle->atime_done.exchange(true)) return;
@@ -4104,87 +4696,24 @@ static void TouchAtimeOnRead(CfsHandle *handle, const std::string &hp) {
     flags |= clio::cte::filesystem::kUtimensAccessStrict;
   }
   auto t = CLIO_CFS_CLIENT->AsyncUtimens(hp, 0, 0, flags);
-  t.Wait();
-}
-
-/**
- * Read one range of one page blob into `dst`: from the shm cache when the
- * CTE client is connected and holds it, else a GetBlob task. The task is
- * waited in slices so a read whose completion never arrives is named in the
- * log; it still waits for the completion, since the runtime may yet write
- * into dst.
- * @param cte the CTE client of the file's data chain
- * @param tag the file's tag
- * @param page the page blob name
- * @param page_off offset inside the page
- * @param n bytes to read
- * @param dst destination
- * @return the GetBlob return code (0 read, 1 the page does not exist),
- *         ENOMEM when the task could not stage the read
- */
-static int ReadPageOnce(clio::cte::core::Client *cte,
-                        const clio::cte::core::TagId &tag,
-                        const std::string &page, clio::run::u64 page_off,
-                        clio::run::u64 n, char *dst) {
-  if (cte->TryGetCached(tag, page, page_off, n, dst)) return 0;
-  auto g = cte->AsyncGetBlob(tag, page, page_off, n, 0, dst);
-  if (g.get() == nullptr) return ENOMEM;
-  for (int slice = 1; !g.Wait(30.0f); ++slice) {
-    HLOG(kWarning, "clio_cte_fuse: read of tag {}.{} page {} (off {} len {}) "
-         "still outstanding after {} s", tag.major_, tag.minor_, page,
-         page_off, n, slice * 30);
-  }
-  return static_cast<int>(g->GetReturnCode());
-}
-
-/**
- * Read one page range, retrying the transient answers of a page whose owner
- * was just declared dead: sent again it routes to the stand-in, which
- * serves it. Only after the retries is it an error.
- * @param cte the CTE client of the file's data chain
- * @param tag the file's tag
- * @param cur file offset of the range
- * @param page_off offset inside the page
- * @param n bytes to read
- * @param dst destination
- * @return the final GetBlob return code (0 read, 1 a hole, else an error)
- */
-static int ReadPageRetrying(clio::cte::core::Client *cte,
-                            const clio::cte::core::TagId &tag,
-                            clio::run::u64 cur, clio::run::u64 page_off,
-                            clio::run::u64 n, char *dst) {
-  const std::string page = clio::cte::filesystem::PageName(cur);
-  const auto read_t0 = std::chrono::steady_clock::now();
-  int grc = 0;
-  int attempt = 0;
-  for (;; ++attempt) {
-    grc = ReadPageOnce(cte, tag, page, page_off, n, dst);
-    // Owner-down from a stand-in (#1280) can be as transient as node-lost:
-    // the stand-in's liveness view lags the router's until it too declares
-    // the owner dead and serves its copies.
-    const bool transient =
-        clio::cte::core::IsNodeLostRc(static_cast<clio::run::u32>(grc)) ||
-        static_cast<clio::run::u32>(grc) == clio::cte::core::kBlobOwnerDownRc;
-    if (!transient || attempt >= kReadNodeLostRetries) break;
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(kReadNodeLostRetryMs));
-  }
-  if (attempt > 0) {
-    // Where a slow failing read spent its time (#1169). Rate-limited: with
-    // a node down every page read of that node lands here.
-    static std::atomic<clio::run::u64> logged{0};
-    const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
-    if (k < 8 || k % 256 == 0) {
-      const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - read_t0)
-                            .count();
-      HLOG(kWarning, "clio_cte_fuse: read of tag {}.{} page {} got the "
-           "node-lost code {} time(s) over {} ms; final rc {} ({} such "
-           "reads so far)", tag.major_, tag.minor_, page, attempt, ms, grc,
-           k + 1);
+  {
+    std::lock_guard<std::mutex> lk(g_atime_mtx);
+    // Bound what is kept: reap finished updates when the map grows.
+    if (g_atime_pending.size() > 4096) {
+      for (auto it = g_atime_pending.begin(); it != g_atime_pending.end();) {
+        auto &v = it->second;
+        size_t before = v.size();
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [](auto &f) { return f.IsComplete(); }),
+                v.end());
+        g_atime_pending_n.fetch_sub(before - v.size(),
+                                    std::memory_order_acq_rel);
+        it = v.empty() ? g_atime_pending.erase(it) : std::next(it);
+      }
     }
+    g_atime_pending[hp].push_back(std::move(t));
+    g_atime_pending_n.fetch_add(1, std::memory_order_acq_rel);
   }
-  return grc;
 }
 
 /**
@@ -4242,10 +4771,21 @@ static int ReadDirect(CfsHandle *handle, const std::string &hp,
   // it as soon as the chimod acknowledges the size push, so read after a
   // lookup answered just before the push landed, neither would cover the
   // file's bytes and the read returned EOF (see FillStatFromAttrs).
-  const clio::run::u64 hw_floor = HiwaterFor(hp);
+  const clio::run::u64 hw_floor =
+      std::max(SizeFloorFor(hp), CLIO_CFS_CLIENT->PendingSize(handle->tag));
   clio::run::u64 fsize = 0;
-  const int src = ReadClampSize(
-      handle, hp, static_cast<clio::run::u64>(offset), size, &fsize);
+  int src = 0;
+  if (handle->fh == 0) {
+    // A namespace-held file: its inode (with any pending size) is in shared
+    // memory, whether or not its create has reached the module yet.
+    clio::cte::filesystem::ns::Attr a;
+    src = -CLIO_CFS_CLIENT->FsStatId(
+        clio::cte::filesystem::FsPack(handle->tag), &a);
+    fsize = a.size;
+  } else {
+    src = ReadClampSize(handle, hp, static_cast<clio::run::u64>(offset),
+                        size, &fsize);
+  }
   const double size_ms = ms_since_start();
   if (src == -EIO) {
     LogSlowRead(handle->tag, offset, size, ms_since_start(), size_ms, 0, -EIO);
@@ -4254,7 +4794,8 @@ static int ReadDirect(CfsHandle *handle, const std::string &hp,
   // The descriptor's own file is gone on the server: a silent EOF would
   // read as a truncated file. ESTALE, as NFS reports a vanished file.
   if (src == -ENOENT) return -kOpenVanishedErrno;
-  fsize = std::max({fsize, hw_floor, HiwaterFor(hp)});
+  fsize = std::max({fsize, hw_floor, HiwaterFor(hp),
+                    CLIO_CFS_CLIENT->PendingSize(handle->tag)});
   ev::Span(ev::kRdSize, ev_sz0, ev::Now());
   const clio::run::u64 off = static_cast<clio::run::u64>(offset);
   if (off >= fsize) return 0;
@@ -4276,8 +4817,7 @@ static int ReadDirect(CfsHandle *handle, const std::string &hp,
     }
     const unsigned long long ev_pg0 = ev::Now();
     ++ev_pages;
-    const int grc =
-        ReadPageRetrying(cte, handle->tag, cur, page_off, n, buf + done);
+    const int grc = CLIO_CFS_CLIENT->ReadPage(handle->tag, cur, n, buf + done);
     ev::Span(ev::kRdPage, ev_pg0, ev::Now());
     // 0 = read, 1 = the page does not exist (a hole: the pre-zeroed buffer
     // is the right answer). Anything else -- above all the network-timeout
@@ -4353,32 +4893,25 @@ int cte_fuse_read(const char *path, char *buf, size_t size,
 static int WriteDirect(CfsHandle *handle, const std::string &hp,
                        clio::cte::core::Client *cte, const char *buf,
                        size_t size, cte_off_t offset) {
-  namespace ev = clio::run::evlat;
-  using clio::cte::filesystem::kFsPageSize;
-  size_t done = 0;
-  while (done < size) {
-    const clio::run::u64 cur = static_cast<clio::run::u64>(offset) + done;
-    const clio::run::u64 page_off = cur % kFsPageSize;
-    const clio::run::u64 n =
-        std::min<clio::run::u64>(kFsPageSize - page_off, size - done);
-    const unsigned long long ev_pg0 = ev::Now();
-    const clio::run::u32 rc = cte->PutBlob(
-        handle->tag, clio::cte::filesystem::PageName(cur), page_off, n,
-        buf + done, g_page_score.ScoreOf(cur / kFsPageSize));
-    ev::Span(ev::kWrPage, ev_pg0, ev::Now());
-    if (rc != 0) {
-      // Bytes already stored by earlier pages of this write are kept: the
-      // file grows to them, and write(2) reports what was stored.
-      if (done > 0) break;
-      // A full store is ENOSPC (as on ext4); anything else is EIO.
-      if (clio::cte::core::PutRcIsNoSpace(rc)) return -ENOSPC;
-      return rc == ENOMEM ? -ENOMEM : -EIO;
+  (void)cte;
+  // The clio-fs client's page path: shm cache copies, size raised in the
+  // shared-memory size table. Only when the table could not take the size
+  // does this mount keep it in its hiwater overlay for close to carry.
+  bool recorded = true;
+  const clio::cte::filesystem::FsSsize n = CLIO_CFS_CLIENT->WritePages(
+      handle->tag, static_cast<clio::run::u64>(offset), buf, size, &recorded);
+  if (n < 0) return static_cast<int>(n);
+  if (!recorded) {
+    HiwaterRaise(hp, static_cast<clio::run::u64>(offset) +
+                         static_cast<clio::run::u64>(n));
+    // A streaming writer (a second extending write) publishes in the
+    // background; a write-once file leaves it to close, where the send in
+    // write(2) cost more (~120 us) than the overlap saved.
+    if (handle->size_raises.fetch_add(1, std::memory_order_relaxed) >= 1) {
+      SizeStartPublish(handle, hp);
     }
-    done += n;
   }
-  UnsyncedNote(handle->tag);
-  HiwaterRaise(hp, static_cast<clio::run::u64>(offset) + done);
-  return static_cast<int>(done);
+  return static_cast<int>(n);
 }
 
 /**
@@ -4415,10 +4948,22 @@ int cte_fuse_write(const char *path, const char *buf, size_t size,
   // appending 200 records lost half of them. Either stage the bytes for the
   // file's stream home to append at the real end (deferred, no round trip
   // to the home per write), or reserve the end there first and write at it.
+  // With the namespace segment, appends are the clio-fs client's (one node:
+  // under the file's append lock; otherwise staged and merged by the
+  // module); the stream paths below serve mounts without it.
+  if (handle->append && !handle->tag.IsNull()) {
+    clio::cte::filesystem::FsSsize n = 0;
+    const int arc = CLIO_CFS_CLIENT->FsAppend(handle->tag, hp, buf, size, &n);
+    if (arc != clio::cte::filesystem::Client::kNsUnavailable) {
+      if (arc != 0) return -arc;
+      handle->ns_appended.store(true);
+      return static_cast<int>(n);
+    }
+  }
   if (handle->append && !handle->tag.IsNull() &&
       AppendModeOf() == AppendMode::kDeferred &&
       clio::cte::filesystem::FsIdHasHome(PackTag(handle->tag))) {
-    UnsyncedNote(handle->tag);
+    clio::cte::filesystem::Client::UnsyncedNote(handle->tag);
     return DeferredAppend(handle, buf, size);
   }
   if (handle->append && !handle->tag.IsNull() &&
@@ -4436,7 +4981,7 @@ int cte_fuse_write(const char *path, const char *buf, size_t size,
     return WriteDirect(handle, hp, cte, buf, size, offset);
   }
   auto *cfs = CLIO_CFS_CLIENT;
-  UnsyncedNote(handle->tag);
+  clio::cte::filesystem::Client::UnsyncedNote(handle->tag);
   ssize_t wrote = CfsWriteCompat(cfs, handle->fh, hp,
                                  static_cast<clio::run::u64>(offset), buf,
                                  size);
@@ -4449,7 +4994,19 @@ int cte_fuse_write(const char *path, const char *buf, size_t size,
 // ============================================================================
 
 int cte_fuse_unlink(const char *path) {
+  if (path != nullptr) AtimeSettle(path);
+  if (path != nullptr) SizeSettle(path);
   DirAttrInvalidate(path);
+  if (NsOn()) {
+    HiwaterErase(std::string(path));
+    const int nrc = CLIO_CFS_CLIENT->FsUnlink(path);
+    if (nrc == 0) {
+      for (const auto &sib : LinkGroupDrop(std::string(path))) {
+        InvalidatePath(sib);  // their nlink/ctime changed under the TTL
+      }
+    }
+    return -nrc;
+  }
   // libfuse removes a hidden name when the file's last descriptor closes.
   // Unless the hide fell back to a server rename, the name never existed on
   // the server (HideOpenFile), which purges the file at its last close.
@@ -4476,6 +5033,8 @@ int cte_fuse_unlink(const char *path) {
 int cte_fuse_truncate(const char *path_in, cte_off_t size,
                              struct fuse_file_info *fi) {
   g_setattr_epoch.fetch_add(1);  // attributes kept from a create are stale
+  // A background size publish (it only raises) must land before the cut.
+  if (path_in != nullptr) SizeSettle(path_in);
   RaAllGuard ra_guard;  // read-ahead pages are dropped again once it is done
   // ftruncate of an open file with no name left (hard_remove) truncates it
   // by its inode key -- common for unlinked temp files (databases).
@@ -4483,6 +5042,20 @@ int cte_fuse_truncate(const char *path_in, cte_off_t size,
   if (path_s.empty()) return -EBADF;
   const char *path = path_s.c_str();
   auto *cfs = CLIO_CFS_CLIENT;
+  if (NsOn()) {
+    // ftruncate: by the handle's inode, so a file unlinked while open (the
+    // temp-file pattern) still truncates; its name no longer resolves.
+    int nrc = clio::cte::filesystem::Client::kNsUnavailable;
+    auto *fh = fi != nullptr ? GetHandle(fi) : nullptr;
+    if (fh != nullptr && !fh->tag.IsNull()) {
+      nrc = cfs->FsTruncateTag(fh->tag, static_cast<clio::run::u64>(size));
+    }
+    if (nrc == clio::cte::filesystem::Client::kNsUnavailable) {
+      nrc = cfs->FsTruncate(path_s, static_cast<clio::run::u64>(size));
+    }
+    if (nrc == 0) HiwaterClamp(path_s, static_cast<clio::run::u64>(size));
+    return -nrc;
+  }
   // Page writes are synchronous, so nothing of this file is in flight; the
   // tag is resolved for the appends merge and the truncate itself, and the
   // hiwater overlay is clamped so stat reflects the truncation immediately.
@@ -4525,6 +5098,13 @@ int cte_fuse_truncate(const char *path_in, cte_off_t size,
     }
     tr_old_extent = HiwaterFor(p);
     HiwaterClamp(p, static_cast<clio::run::u64>(size));
+  }
+  if (!tr_tag.IsNull()) {
+    // Staged appends and a pending size landing after the truncate would
+    // resurrect the length.
+    int drc = cfs->WaitAppendsMerged(tr_tag);
+    if (drc == 0) drc = cfs->WaitSizeDrained(tr_tag);
+    if (drc != 0) return -drc;
   }
   auto t = cfs->AsyncTruncate(
       std::string(path), static_cast<clio::run::u64>(size),
@@ -4594,6 +5174,28 @@ static int cte_fuse_fallocate(const char *path, int mode, cte_off_t offset,
                               cte_off_t length, struct fuse_file_info *fi) {
   g_setattr_epoch.fetch_add(1);  // attributes kept from a create are stale
   RaAllGuard ra_guard;  // read-ahead pages are dropped again once it is done
+  if (NsOn()) {
+    if (offset < 0 || length <= 0) return -EINVAL;
+    CfsHandle *h = fi != nullptr ? GetHandle(fi) : nullptr;
+    clio::cte::filesystem::ns::Attr a;
+    clio::cte::core::TagId tag =
+        h != nullptr ? h->tag : clio::cte::core::TagId::GetNull();
+    if (tag.IsNull()) {
+      const int src = CLIO_CFS_CLIENT->FsStat(path, &a);
+      if (src != 0) return -src;
+      tag = clio::cte::filesystem::FsUnpack(a.id);
+    }
+    const int nrc = CLIO_CFS_CLIENT->FsFallocate(
+        tag, h != nullptr ? HandlePath(h, path) : std::string(path),
+        static_cast<clio::run::u32>(mode), static_cast<clio::run::u64>(offset),
+        static_cast<clio::run::u64>(length));
+    // The kernel drops its own cached pages only for PUNCH_HOLE: zeros
+    // written here must invalidate them (generic/075 fsx).
+    if (nrc == 0 && (mode & FALLOC_FL_ZERO_RANGE) && path != nullptr) {
+      InvalidatePath(std::string(path));
+    }
+    return -nrc;
+  }
   const int kSupportedModes = FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE;
   if (mode & ~kSupportedModes) {
     return -EOPNOTSUPP;  // punch/collapse/insert: layout-changing
@@ -4655,6 +5257,14 @@ static int cte_fuse_fallocate(const char *path, int mode, cte_off_t offset,
 int cte_fuse_link(const char *from, const char *to) {
   DirAttrInvalidate(to);
   if (NameTooLong(to)) return -ENAMETOOLONG;
+  if (NsOn()) {
+    const int nrc = CLIO_CFS_CLIENT->FsLink(from, to);
+    if (nrc == 0) {
+      LinkGroupJoin(std::string(from), std::string(to));
+      InvalidatePath(std::string(from));  // nlink/ctime changed under the TTL
+    }
+    return -nrc;
+  }
   if (IsHiddenName(from) || IsHiddenName(to)) return -ENOENT;
   // The new name resolves through the store, not this daemon's per-path
   // overlays, so the source's queued close-to-open publish must land first
@@ -4678,6 +5288,7 @@ int cte_fuse_link(const char *from, const char *to) {
 int cte_fuse_symlink(const char *target, const char *path) {
   DirAttrInvalidate(path);
   if (NameTooLong(path)) return -ENAMETOOLONG;
+  if (NsOn()) return -CLIO_CFS_CLIENT->FsSymlink(target, path);
   // Create a symlink at `path` pointing at `target`. The chimod stores the
   // target string in a reserved marker blob under `path`'s tag.
   auto *cfs = CLIO_CFS_CLIENT;
@@ -4692,6 +5303,15 @@ int cte_fuse_readlink(const char *path, char *buf, size_t size) {
   // 0 on success (not the length).
   if (size == 0) {
     return -EINVAL;
+  }
+  if (NsOn()) {
+    std::string target;
+    const int nrc = CLIO_CFS_CLIENT->FsReadlink(path, &target);
+    if (nrc != 0) return -nrc;
+    const size_t n = std::min(target.size(), size - 1);
+    std::memcpy(buf, target.data(), n);
+    buf[n] = '\0';
+    return 0;
   }
   auto *cfs = CLIO_CFS_CLIENT;
   auto t = cfs->AsyncReadlink(std::string(path));
@@ -4715,6 +5335,11 @@ static int cte_fuse_setxattr(const char *path, const char *name,
   // preserve its length rather than treating it as a C string. `flags` carries
   // XATTR_CREATE(1) / XATTR_REPLACE(2), matching the runtime's bit checks.
   auto *cfs = CLIO_CFS_CLIENT;
+  {
+    const int nrc = cfs->FsSetxattr(path, name, std::string(value, size),
+                                    static_cast<clio::run::u32>(flags));
+    if (nrc != clio::cte::filesystem::Client::kNsUnavailable) return -nrc;
+  }
   auto t = cfs->AsyncSetxattr(std::string(path), std::string(name),
                               std::string(value, size),
                               static_cast<unsigned int>(flags));
@@ -4750,6 +5375,17 @@ static int cte_fuse_getxattr(const char *path, const char *name, char *value,
     return -ENODATA;
   }
   auto *cfs = CLIO_CFS_CLIENT;
+  {
+    std::string val;
+    const int nrc = cfs->FsGetxattr(path, name, &val);
+    if (nrc != clio::cte::filesystem::Client::kNsUnavailable) {
+      if (nrc != 0) return -nrc;
+      if (size == 0) return static_cast<int>(val.size());  // length query
+      if (size < val.size()) return -ERANGE;
+      std::memcpy(value, val.data(), val.size());
+      return static_cast<int>(val.size());
+    }
+  }
   auto t = cfs->AsyncGetxattr(std::string(path), std::string(name));
   t.Wait();
   int rc = static_cast<int>(t->GetReturnCode());
@@ -4801,6 +5437,17 @@ static int cte_fuse_listxattr(const char *path, char *list, size_t size) {
   // Return the NUL-separated, NUL-terminated list of xattr names. size==0 is a
   // length query.
   auto *cfs = CLIO_CFS_CLIENT;
+  {
+    std::string names;
+    const int nrc = cfs->FsListxattr(path, &names);
+    if (nrc != clio::cte::filesystem::Client::kNsUnavailable) {
+      if (nrc != 0) return -nrc;
+      if (size == 0) return static_cast<int>(names.size());  // length query
+      if (size < names.size()) return -ERANGE;
+      std::memcpy(list, names.data(), names.size());
+      return static_cast<int>(names.size());
+    }
+  }
   auto t = cfs->AsyncListxattr(std::string(path));
   t.Wait();
   int rc = static_cast<int>(t->GetReturnCode());
@@ -4823,6 +5470,10 @@ static int cte_fuse_removexattr(const char *path, const char *name) {
   std::string hidden;
   if (const int hrc = MapHiddenPath(&path, &hidden)) return hrc;
   auto *cfs = CLIO_CFS_CLIENT;
+  {
+    const int nrc = cfs->FsRemovexattr(path, name);
+    if (nrc != clio::cte::filesystem::Client::kNsUnavailable) return -nrc;
+  }
   auto t = cfs->AsyncRemovexattr(std::string(path), std::string(name));
   t.Wait();
   int rc = static_cast<int>(t->GetReturnCode());
@@ -4872,8 +5523,25 @@ static bool HideOpenFile(const char *from, const char *to, int *rc) {
 
 int cte_fuse_rename(const char *from, const char *to,
                            unsigned int flags) {
+  AtimeSettleAll();  // pending updates name the old paths
+  SizeSettleAll();
   DirAttrClear();  // a moved directory takes its subtree's paths with it
   if (NameTooLong(to)) return -ENAMETOOLONG;
+  if (NsOn()) {
+    // libfuse's hide-on-unlink rename is an ordinary rename here: the
+    // hidden name lives in the namespace until its last close unlinks it.
+    if ((flags & ~static_cast<unsigned int>(RENAME_NOREPLACE)) != 0) {
+      return -EINVAL;  // RENAME_EXCHANGE / RENAME_WHITEOUT unsupported
+    }
+    const int nrc = CLIO_CFS_CLIENT->FsRename(
+        from, to, (flags & RENAME_NOREPLACE) != 0);
+    if (nrc == 0) {
+      HiwaterRename(std::string(from), std::string(to));
+      LinkGroupRename(std::string(from), std::string(to));
+      OpenFilesRenamed(std::string(from), std::string(to));
+    }
+    return -nrc;
+  }
   if (IsHiddenName(from)) return -ENOENT;  // only libfuse knows these names
   auto *cfs = CLIO_CFS_CLIENT;
   // Queued closer entries are keyed by PATH; one running after the rename

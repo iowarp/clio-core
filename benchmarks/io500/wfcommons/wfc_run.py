@@ -112,12 +112,20 @@ def run_wfbench(tid, argv, workdir, in_sizes, out_sizes, python, wfbench, inputs
 
 
 def make_config(a, run_dir):
-    """Parsl config: HTEX, one worker pool per node via mpiexec."""
+    """Parsl config: HTEX, one worker pool per node via mpiexec or srun."""
     from parsl.config import Config
     from parsl.executors import HighThroughputExecutor
-    from parsl.launchers import MpiExecLauncher, SimpleLauncher
+    from parsl.launchers import MpiExecLauncher, SimpleLauncher, SrunLauncher
     from parsl.providers import LocalProvider
     venv_bin = os.path.dirname(a.python)
+    if a.local:
+        launcher = SimpleLauncher()
+    elif a.launcher == "srun":
+        # Slurm (Ares): one pool per node of the running allocation.
+        launcher = SrunLauncher(overrides=f"--nodes={a.nodes} --ntasks-per-node=1 "
+                                          f"--overlap {a.srun_args}")
+    else:
+        launcher = MpiExecLauncher(bind_cmd="--cpu-bind", overrides="--envall --ppn 1")
     htex = HighThroughputExecutor(
         label="wf", address=a.address or socket.gethostbyname(socket.gethostname()),
         max_workers_per_node=a.wpn, cores_per_worker=1, cpu_affinity="none",
@@ -125,8 +133,7 @@ def make_config(a, run_dir):
         prefetch_capacity=0,
         provider=LocalProvider(
             nodes_per_block=a.nodes, init_blocks=1, min_blocks=1, max_blocks=1,
-            launcher=(SimpleLauncher() if a.local else
-                      MpiExecLauncher(bind_cmd="--cpu-bind", overrides="--envall --ppn 1")),
+            launcher=launcher,
             worker_init=f"export PATH={venv_bin}:$PATH; ulimit -c 0",
             cmd_timeout=300))
     return Config(executors=[htex], run_dir=run_dir, strategy="none",
@@ -209,6 +216,10 @@ def main():
     ap.add_argument("--address", default=None)
     ap.add_argument("--connect-timeout", type=int, default=600)
     ap.add_argument("--local", action="store_true", help="one local pool (testing)")
+    ap.add_argument("--launcher", choices=("mpiexec", "srun"), default="mpiexec",
+                    help="worker-pool launcher: mpiexec (PBS/Aurora) or srun (Slurm)")
+    ap.add_argument("--srun-args", default="",
+                    help="extra srun options, e.g. --jobid=N -w host1,host2")
     a = ap.parse_args()
     import parsl
     from parsl.app.app import python_app

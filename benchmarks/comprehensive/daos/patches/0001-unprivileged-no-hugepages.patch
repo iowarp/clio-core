@@ -1,0 +1,122 @@
+diff --git a/src/bio/bio_xstream.c b/src/bio/bio_xstream.c
+index 868de1e..6afe668 100644
+--- a/src/bio/bio_xstream.c
++++ b/src/bio/bio_xstream.c
+@@ -152,6 +152,8 @@ bio_spdk_env_init(void)
+ {
+ 	struct spdk_env_opts opts;
+ 	int                  rc;
++	bool                 no_huge     = false;
++	char                *no_huge_ctx = NULL;
+ 
+ 	/* Only print error and more severe to stderr. */
+ 	spdk_log_set_print_level(SPDK_LOG_ERROR);
+@@ -179,6 +181,28 @@ bio_spdk_env_init(void)
+ 		opts.iova_mode = "va"; // workaround for spdk issue #2683 when running as non-root
+ 	}
+ 
++	/*
++	 * Unprivileged emulated-NVMe (AIO file bdev) mode: run DPDK without hugepages.
++	 * DMA memory is a lazily-backed memfd of bd_mem_size MB; no PCI devices are
++	 * touched and no shared runtime config is created (needs no root).
++	 * --no-huge implies legacy mem; passing --legacy-mem also stops SPDK from
++	 * adding --match-allocations, which DPDK rejects together with --no-huge.
++	 */
++	d_getenv_bool("DAOS_SPDK_NO_HUGE", &no_huge);
++	if (no_huge) {
++		D_ASPRINTF(no_huge_ctx, "%s --no-huge --legacy-mem --no-shconf",
++			   dpdk_cli_override_opts);
++		if (no_huge_ctx == NULL) {
++			rc = -DER_NOMEM;
++			goto out;
++		}
++		opts.env_context = no_huge_ctx;
++		opts.mem_size    = nvme_glb.bd_mem_size;
++		opts.no_pci      = true;
++		opts.iova_mode   = "va";
++		D_WARN("SPDK without hugepages: %d MB anonymous DMA memory\n", opts.mem_size);
++	}
++
+ 	/* Don't pass opt for reinitialization, otherwise it will fail */
+ 	rc = spdk_env_init(spdk_env_dpdk_external_init() ? &opts : NULL);
+ 	if (rc != 0) {
+@@ -197,6 +221,7 @@ bio_spdk_env_init(void)
+ 	}
+ out:
+ 	D_FREE(opts.pci_allowed);
++	D_FREE(no_huge_ctx);
+ 	return rc;
+ }
+ 
+diff --git a/src/control/lib/spdk/src/nvme_control.c b/src/control/lib/spdk/src/nvme_control.c
+index 15cd4fc..863fdd6 100644
+--- a/src/control/lib/spdk/src/nvme_control.c
++++ b/src/control/lib/spdk/src/nvme_control.c
+@@ -514,6 +514,29 @@ daos_spdk_init(int mem_sz, char *env_ctx, size_t nr_pcil, char **pcil)
+ 		opts.iova_mode = "va"; // workaround for spdk issue #2683 when running as non-root
+ 	}
+ 
++	/*
++	 * Unprivileged emulated-NVMe mode (DAOS_NOHUGE_DMA_MB set): initialize
++	 * DPDK without hugepages, PCI access or shared runtime config, so that
++	 * storage format/scan of AIO file bdevs works without root.
++	 */
++	if (getenv("DAOS_NOHUGE_DMA_MB") != NULL) {
++		static const char nohuge_opts[] = " --no-huge --legacy-mem --no-shconf";
++		const char       *base        = env_ctx != NULL ? env_ctx : "";
++		/* Not freed: the env stays initialized for the life of the helper. */
++		char             *nohuge_ctx  = malloc(strlen(base) + sizeof(nohuge_opts));
++
++		if (nohuge_ctx == NULL) {
++			rc = -ENOMEM;
++			goto out;
++		}
++		strcpy(nohuge_ctx, base);
++		strcat(nohuge_ctx, nohuge_opts);
++		opts.env_context = nohuge_ctx;
++		opts.mem_size    = 64;
++		opts.no_pci      = true;
++		opts.iova_mode   = "va";
++	}
++
+ 	rc = spdk_env_init(&opts);
+ 	if (rc < 0) {
+ 		sprintf(ret->info, "daos_spdk_init(): spdk_env_init()");
+diff --git a/src/control/server/server_utils.go b/src/control/server/server_utils.go
+index 718361e..0ffdb8a 100644
+--- a/src/control/server/server_utils.go
++++ b/src/control/server/server_utils.go
+@@ -305,6 +305,13 @@ func prepBdevStorage(srv *server, iommuChecker hardware.IOMMUDetector, thpChecke
+ 		return nil
+ 	}
+ 
++	// Unprivileged emulated-NVMe mode: SPDK runs with --no-huge in the engine,
++	// so there are no hugepages or devices to prepare (needs root otherwise).
++	if os.Getenv("DAOS_NOHUGE_DMA_MB") != "" {
++		srv.log.Noticef("skip nvme prepare: DAOS_NOHUGE_DMA_MB set (no-hugepage mode)")
++		return nil
++	}
++
+ 	// Fail to start if transparent hugepages are enabled. DAOS requires exclusive control over
+ 	// hugepages and therefore needs feature disabled. AllowTHP override flag provided for
+ 	// edge cases.
+@@ -450,6 +457,19 @@ func updateHugeMemValues(srv *server, ei *EngineInstance, mi *common.MemInfo) er
+ 	}
+ 	ei.RUnlock()
+ 
++	// Unprivileged emulated-NVMe mode: engine SPDK uses anonymous (non-hugepage)
++	// memory of the given size; report 2MiB "hugepages" for the engine's math.
++	if v := os.Getenv("DAOS_NOHUGE_DMA_MB"); v != "" {
++		mb, err := strconv.Atoi(v)
++		if err != nil || mb <= 0 {
++			return errors.Errorf("invalid DAOS_NOHUGE_DMA_MB %q", v)
++		}
++		srv.log.Noticef("engine %d: no-hugepage mode, mem_size %dMB", eIdx, mb)
++		ei.setMemSize(mb)
++		ei.setHugepageSz(2)
++		return nil
++	}
++
+ 	// Calculate mem_size per I/O engine (in MB) from number of hugepages required per engine.
+ 	nrPagesRequired := srv.cfg.NrHugepages / len(srv.cfg.Engines)
+ 	pageSizeMiB := mi.HugepageSizeKiB / humanize.KiByte // kib to mib

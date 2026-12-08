@@ -1,0 +1,328 @@
+<!--
+title: single_fs
+heading: single_fs: <em>one node, the kernel as the cache.</em>
+description: single_fs, the one-node POSIX filesystem the FUSE daemon runs in-process: its in-memory inode and directory-block cache and memory budget, the item, superblock and journal blobs it keeps in the CTE, the redo journal and two-slot write-back that make it crash consistent, recovery at mount, its namespace rules, every setting, and how it compares with the FUSE passthrough.
+eyebrow: Modules · Files and streams
+lede: single_fs is a complete filesystem for one node. Its namespace lives in the FUSE daemon, as a memory-bounded cache of per-item CTE blobs, and the kernel's dentry, attribute and page caches sit in front of it. Every change is one journaled redo record, so killing the daemon, the runtime or both leaves a consistent filesystem holding everything that was fsynced.
+facts: Library | clio_cte_single_fs (no runtime module) ; Backend | CLIO_FS_BACKEND=single_fs (Linux) ; Build option | CLIO_CTE_ENABLE_SINGLE_FS (ON) ; Source | context-transfer-engine/single_fs
+-->
+<h2>What it is</h2>
+<p>The <a href="/modules/hash-fs.html">hash_fs</a> and
+<a href="/modules/filesystem.html">filesystem</a> modules spread a namespace
+over every node. single_fs is for one node, and it is built to leave as much
+as possible to FUSE:</p>
+<ul>
+  <li><strong>No runtime module and no shared memory.</strong> single_fs is a
+  library linked into <code>clio_cte_fuse</code>. The namespace, the journal,
+  write-back, eviction, recovery and the free-space reaper all run in the
+  daemon. The runtime sees only CTE tag and blob calls.</li>
+  <li><strong>The kernel is the cache.</strong> It serves the low-level FUSE
+  API with one-hour entry and attribute timeouts, cached negative lookups,
+  <code>keep_cache</code>, the writeback cache, cached directory listings
+  and <code>readdirplus</code>. On one node every change goes through the
+  mount, so the kernel's copies never go stale behind its back.</li>
+  <li><strong>Everything is a CTE blob.</strong> Inodes, directory blocks
+  and the superblock are small blobs in <code>&lt;name&gt;/meta</code>, the
+  journal is <code>&lt;name&gt;/journal</code>, and each file's data is its
+  own tag <code>&lt;name&gt;/d/&lt;inode&gt;</code> of 1 MiB page blobs.</li>
+</ul>
+<p><a href="/modules/shm-singlefs.html">shm_singlefs</a> is the same code
+with the CTE client under its store connected to the node's shared-memory
+cache.</p>
+
+<h2>Starting it</h2>
+<p>Compose a core pool as usual (use a persistent core: a storage tier on
+disk), then start the FUSE daemon with the backend set:</p>
+<pre data-label="bash">
+CLIO_FS_BACKEND=single_fs CLIO_SINGLE_FS_CORE_POOL=512.0 \
+  clio_cte_fuse /mnt/clio
+</pre>
+<p>There is no pool to compose for single_fs itself.
+<code>CLIO_SINGLE_FS_CORE_POOL</code> names the pool every call goes to: the
+persistent core (512.0, the default) or the top of a chain such as the
+<a href="/modules/shm-cache.html">shared-memory cache</a> at 568.0. The daemon
+initializes as a client that starts an embedded runtime when none is
+listening; with no separate <code>clio-run</code>, killing the daemon kills
+the runtime too.</p>
+
+<h2 id="structures">Data structures</h2>
+<figure class="diagram">
+  <svg viewBox="0 0 860 400" role="img" aria-label="single_fs: the FUSE daemon's inode and block cache, the journal buffer and background threads, and the meta, journal and per-file data tags in the CTE">
+    <defs><marker id="sf0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+    <rect class="box alt" x="20" y="20" width="820" height="150" rx="10"/><text class="title" x="32" y="42">FUSE daemon (clio_cte_fuse, single_fs)</text>
+    <rect class="box" x="32" y="54" width="260" height="104" rx="6"/><text class="title" x="44" y="74">Item cache (one mutex)</text><text class="muted" x="44" y="94">inodes: ino → InodeRec + refs</text><text class="muted" x="44" y="110">blocks: (dir, k) → names</text><text class="muted" x="44" y="126">one LRU, 256 MiB budget</text><text class="muted" x="44" y="142">dirty sets, orphans, frees</text>
+    <rect class="box" x="304" y="54" width="250" height="104" rx="6"/><text class="title" x="316" y="74">Journal buffer</text><text class="muted" x="316" y="94">redo records not yet in a chunk</text><text class="muted" x="316" y="110">seq assigned before apply</text><text class="muted" x="316" y="126">same apply code live and</text><text class="muted" x="316" y="142">in replay</text>
+    <rect class="box" x="566" y="54" width="262" height="104" rx="6"/><text class="title" x="578" y="74">Background threads</text><text class="muted" x="578" y="94">every 100 ms: flush journal chunk</text><text class="muted" x="578" y="110">every 1 s or over budget: write-back</text><text class="muted" x="578" y="126">reaper: delete freed data and items</text><text class="muted" x="578" y="142">eviction after write-back</text>
+    <rect class="box hl" x="20" y="210" width="400" height="174" rx="10"/><text class="title" x="32" y="232">Tag &lt;name&gt;/meta</text>
+    <text class="muted" x="32" y="254">i&lt;ino&gt;.0, i&lt;ino&gt;.1   inode, two slots ("SFI1")</text>
+    <text class="muted" x="32" y="272">d&lt;dir&gt;.&lt;k&gt;.0 / .1   directory block k ("SFD1")</text>
+    <text class="muted" x="32" y="290">super.0, super.1    superblock ("SFS1"):</text>
+    <text class="muted" x="48" y="308">gen, written-back mark W, next_ino,</text>
+    <text class="muted" x="48" y="326">first chunk, crash gen, clean flag,</text>
+    <text class="muted" x="48" y="344">orphans[], pending frees[]</text>
+    <text class="muted" x="32" y="368">every write replaces the older slot whole</text>
+    <rect class="box hl" x="440" y="210" width="400" height="80" rx="10"/><text class="title" x="452" y="232">Tag &lt;name&gt;/journal</text><text class="muted" x="452" y="254">j%016x chunks: 48-byte header "FJCK" v3</text><text class="muted" x="452" y="272">+ redo records ("SFR1"), FNV-1a checked</text>
+    <rect class="box hl" x="440" y="304" width="400" height="80" rx="10"/><text class="title" x="452" y="326">Tag &lt;name&gt;/d/&lt;ino&gt; (one per file)</text><text class="muted" x="452" y="348">blobs "0", "1", ... : 1 MiB pages</text><text class="muted" x="452" y="366">not journaled; holes read as zeros</text>
+    <path class="edge hl" d="M160,158 L160,208" marker-end="url(#sf0)"/>
+    <path class="edge hl" d="M430,158 L560,208" marker-end="url(#sf0)"/>
+    <path class="edge" d="M700,158 L700,208" marker-end="url(#sf0)"/>
+  </svg>
+  <figcaption>Each change is a redo record. Records reach the journal in
+  chunks; write-back later copies the changed items into the other of their
+  two slots and moves the superblock's mark W, after which the chunks below W
+  are deleted.</figcaption>
+</figure>
+
+<h3>In the daemon</h3>
+<div class="table-wrap"><table>
+  <thead><tr><th>Structure</th><th>Contents</th><th>Cost charged to the budget</th></tr></thead>
+  <tbody>
+    <tr><td>Inode cache</td><td><code>InodeRec</code>: ino, type (file 1, directory 2, symlink 3), mode, uid, gid, nlink, size, atime/mtime/ctime in ns, the stale-extent bound <code>hw</code>, a directory's block-0 depth, the symlink target (up to 4095 bytes), xattrs (inline, up to 64 KiB per value), the last record applied (<code>seq</code>) and a crash generation. In memory also: kernel lookup count, open count, the slot holding its current version, a per-file size lock, sticky data error, pages put since the last close.</td><td>256 bytes + target + each xattr's key and value + 64</td></tr>
+    <tr><td>Directory block cache</td><td><code>DirBlockRec</code>: depth, a hash map name → (ino, type), <code>seq</code>. Keyed by (directory, block index).</td><td>128 bytes + each name + 64</td></tr>
+    <tr><td>LRU list</td><td>One list over inodes and blocks together</td><td>(none)</td></tr>
+    <tr><td>Dirty sets</td><td>Inodes and blocks changed since their last write-back</td><td>(none)</td></tr>
+    <tr><td>Orphans, frees</td><td>Unlinked inodes still referenced by the kernel; inodes whose data and items are being freed</td><td>(none)</td></tr>
+    <tr><td>Data tag ids</td><td>ino → CTE tag id of <code>&lt;name&gt;/d/&lt;ino&gt;</code>; cleared when it reaches 65,536 entries</td><td>(none)</td></tr>
+  </tbody>
+</table></div>
+<p>Directories use extendible hashing over a name's FNV-1a hash: block
+<em>k</em> at depth <em>d</em> holds the names whose hash mod 2<sup>d</sup>
+is <em>k</em>. A block over 1024 entries below depth 24 splits into block
+<em>k</em> + 2<sup>d</sup>, logged as a Split record that carries the moved
+entries. Lookups walk the split trie from block 0; there is no
+directory-wide table. A readdir cookie is the bit-reversed name hash in 63
+bits (never 0 to 2), so each block covers one contiguous cookie range and a
+listing resumes correctly across splits.</p>
+
+<h3>In the CTE</h3>
+<p>Item and superblock blobs are framed as <code>[u32 magic][u32
+len][payload][u64 FNV-1a of payload]</code>, little-endian, variable length.
+An inode payload is 96 bytes plus its target and xattrs. Each item has two
+slots: a write goes to the slot that does not hold the current version, and
+a read takes the valid slot with the larger <code>seq</code>. Every metadata
+put replaces the blob whole (<code>kCtePutReplace</code>), so no stale tail
+survives, and a torn write leaves the other slot intact. The superblock's
+slot is its generation mod 2; the newest valid one wins.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>#</th><th>Redo record</th><th>#</th><th>Redo record</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Create</td><td>7</td><td>Trim (stale bytes past the size removed)</td></tr>
+    <tr><td>2</td><td>Link</td><td>8</td><td>SetXattr</td></tr>
+    <tr><td>3</td><td>Unlink (flag Freed)</td><td>9</td><td>RmXattr</td></tr>
+    <tr><td>4</td><td>Rename (flags NoReplace, Exchange)</td><td>10</td><td>Release (last reference of an orphan)</td></tr>
+    <tr><td>5</td><td>SetAttr</td><td>11</td><td>Split</td></tr>
+    <tr><td>6</td><td>Size</td><td></td><td></td></tr>
+  </tbody>
+</table></div>
+<p>A record is 128 bytes plus its two names, carries resulting values rather
+than deltas, and is applied to an item only when the item's
+<code>seq</code> is below the record's, so replay is idempotent. A journal
+chunk is a 48-byte header (magic <code>FJCK</code>, version 3, chunk number,
+first and last seq, payload length, payload checksum) followed by records;
+it is valid only when its checksum matches.</p>
+
+<h2 id="memory">Memory</h2>
+<p><code>CLIO_SINGLE_FS_CACHE_MB</code> (default 256) bounds the cached
+inodes and blocks. It is a soft bound. Every 100 ms the durability thread
+checks it; over budget it runs a full write-back instead of only a journal
+flush, then evicts from the cold end of the LRU. A block is evictable when
+clean. An inode is evictable when it is clean, not the root, not an orphan,
+not open, and no longer referenced by the kernel (lookup count 0). Dirty
+items are never evicted, so a blob read on a miss is always current. Nothing
+fails when the budget is exceeded: memory simply stays above it while the
+kernel holds references, which with a one-hour entry timeout can be most of
+the working set. File pages are never cached by single_fs; the kernel's page
+cache holds them. A cache miss reads the item's blob while holding the
+namespace mutex, so it stalls other namespace operations for one CTE
+read.</p>
+
+<h2 id="cte">How it uses the CTE</h2>
+<p>Every call is synchronous and <code>PoolQuery::Local()</code> on the
+pool <code>CLIO_SINGLE_FS_CORE_POOL</code>: <code>GetOrCreateTag</code>,
+<code>GetBlobSize</code>, <code>GetBlob</code>, <code>PutBlob</code>,
+<code>DelBlob</code>, <code>DelTag</code>, <code>GetContainedBlobs</code>
+(journal listing, cutting pages past a size) and <code>SyncTag</code>, the
+durability barrier. <code>MultiPutBlob</code> and the stream module are not
+used.</p>
+<ul>
+  <li><strong>Data.</strong> A write is split per 1 MiB page; each piece is a
+  <code>PutBlob</code> at its offset in the file's data tag. A read is
+  <code>GetBlobSize</code> plus <code>GetBlob</code>; a missing page or bytes
+  past the blob read as zeros.</li>
+  <li><strong>Size before bytes.</strong> An extending write first logs a
+  Size record under the file's size lock. If the file may hold stray bytes
+  past its size (after a crash), it first deletes the page blobs at or past
+  the size, syncs, and logs a Trim. A failed write lowers the size again only
+  if nobody changed it since. A truncate that shrinks logs the size, cuts the
+  pages, syncs, then logs the Trim. Old bytes past a truncate can therefore
+  never reappear.</li>
+</ul>
+
+<h3>How a change becomes durable</h3>
+<ol class="steps">
+  <li><strong>Apply.</strong> Each operation assigns the next seq, appends
+  its record to the journal buffer, then applies it to the cached items.
+  Nothing is visible that no record explains.</li>
+  <li><strong>Journal flush, every 100 ms.</strong> The buffer becomes one
+  chunk: <code>PutBlob</code> of <code>j&lt;chunk&gt;</code>, then
+  <code>SyncTag</code> of the journal tag. Only then does the durable seq
+  advance. On failure the records go back to the front of the buffer and the
+  chunk number is reused.</li>
+  <li><strong>Write-back, every 1 s or when over budget.</strong> Under the
+  mutex, snapshot the dirty items and the journal end S; flush the journal;
+  write each item to its other slot; sync the meta tag; commit the
+  superblock with W = S, the first live chunk, orphans and pending frees, to
+  its other slot, and sync again. Only then delete the chunks whose records
+  are all at or below S.</li>
+  <li><strong>fsync.</strong> <code>SyncTag</code> of the file's data tag
+  (returning any sticky write error), then wait until the journal is durable
+  through the inode's last record. <code>fsyncdir</code> does the same for
+  the directory.</li>
+  <li><strong>close.</strong> Not a durability point. For a handle opened for
+  writing it reports a sticky data error or <code>ENOSPC</code>; over the shm
+  cache it also waits for the file's buffered pages to land.</li>
+  <li><strong>Frees.</strong> When an unlink's Freed record is durable, the
+  file's data tag is deleted; once W passes it, a reaper thread deletes the
+  item blobs. Pending frees ride in the superblock, so a crash re-queues
+  them, and deleting many files never slows an fsync.</li>
+</ol>
+
+<h3>Mount and recovery</h3>
+<ol class="steps">
+  <li>Read both superblocks and take the newest valid one. With none, format:
+  root directory (inode 1, mode 0755, owned by the daemon's user) and its
+  block 0.</li>
+  <li>Commit <code>clean = 0</code>, and a new crash generation if the last
+  stop was not clean.</li>
+  <li>Re-queue pending frees; load the orphan list.</li>
+  <li>Replay chunks from the first live one, skipping records at or below W.
+  The journal ends at the first torn, missing or out-of-sequence chunk; that
+  chunk and everything after it are deleted.</li>
+  <li>Free the orphans (no kernel reference survives a remount), then flush
+  the journal.</li>
+</ol>
+<p>Inodes loaded from a previous crash generation, and creates replayed
+after an unclean stop, get an unknown stale-extent bound, so the next growth
+of such a file cuts any stray pages first. A clean unmount frees orphans,
+writes back twice around draining the reaper, and sets <code>clean =
+1</code> only if nothing is dirty.</p>
+<p>The guarantee after a kill of the daemon, the runtime or both: the
+namespace comes back as an exact prefix of the operation sequence,
+containing every fsynced operation and whatever was flushed up to about
+100 ms before the kill. An operation acknowledged to FUSE but not yet
+flushed can be lost, never half-applied: rename and exchange are one record,
+and item writes cannot tear. File data that was not fsynced is not
+journaled: after a crash it may be partly present, or a size may cover
+zeros, but it never exposes bytes from before a truncate.</p>
+
+<h2 id="namespace">Namespace</h2>
+<ul>
+  <li><strong>Inode numbers</strong> come from <code>next_ino</code> in the
+  superblock, a durable ceiling: minting reserves 4096 more ids with a synced
+  superblock commit before handing any out. Ids are never reused, so the
+  FUSE generation is always 1; ids reserved but unused before a crash are
+  skipped.</li>
+  <li><strong>One node, one mount per name.</strong> Everything is in one
+  daemon. <code>CLIO_SINGLE_FS_NAME</code> separates filesystems on one core.
+  Nothing prevents two daemons from mounting the same name at once, and doing
+  so corrupts it.</li>
+  <li><strong>Directories</strong> report <code>nlink</code> 2 regardless of
+  subdirectories, and <code>st_size</code> equal to their entry count, which
+  rmdir uses for <code>ENOTEMPTY</code>.</li>
+  <li><strong>Unlink of an open file</strong> removes the name at once; the
+  inode becomes an orphan, freed by a Release record at the last forget or
+  release. Orphans are in the superblock, so a crash frees them at the next
+  mount. There are no <code>.fuse_hidden</code> files.</li>
+  <li><strong>Rename</strong> supports <code>RENAME_NOREPLACE</code> and
+  <code>RENAME_EXCHANGE</code> as one record each. The kernel VFS refuses
+  moving a directory into its own subtree.</li>
+  <li><strong>Hard links</strong> for files and symlinks; a directory gets
+  <code>EPERM</code>. A symlink's target is in its inode.</li>
+  <li><strong>readdir</strong> walks blocks in cookie order, up to 256
+  entries per call plus <code>.</code> and <code>..</code>. With
+  <code>readdirplus</code> each entry is a real lookup that the kernel then
+  holds.</li>
+  <li><code>mknod</code> of anything but a regular file is
+  <code>EPERM</code>; <code>fallocate</code> supports mode 0 only.</li>
+</ul>
+
+<h2 id="fuse">The FUSE session</h2>
+<p>Low-level libfuse (<code>FUSE_USE_VERSION 35</code>), Linux only,
+multi-threaded with up to <code>CLIO_FUSE_MAX_THREADS</code> idle threads
+(default 64); <code>-s</code> runs single-threaded.
+<code>default_permissions</code> is added unless
+<code>CLIO_FUSE_PERMISSIONS=0</code>. <code>readdirplus</code> (always),
+the writeback cache, parallel directory operations, symlink caching and
+asynchronous reads are on; <code>AUTO_INVAL_DATA</code> is off.
+<code>max_write</code> and <code>max_readahead</code> are 1 MiB. Entry,
+attribute and negative-entry timeouts are all
+<code>CLIO_SINGLE_FS_TIMEOUT_S</code>. Files open with
+<code>keep_cache</code>; directories with <code>cache_readdir</code>.
+<code>O_APPEND</code> goes to single_fs's append only when the writeback
+cache is off (otherwise the kernel supplies the offset).</p>
+
+<h2>Configuration</h2>
+<dl class="notes">
+  <dt>CLIO_SINGLE_FS_CORE_POOL</dt>
+  <dd>The pool storing the namespace and the data, as
+  <code>major.minor</code>. Default 512.0.</dd>
+  <dt>CLIO_SINGLE_FS_NAME</dt>
+  <dd>The tag prefix. Each name is a separate filesystem on the same core.
+  Default <code>single_fs</code> (a comment in
+  <code>fuse_single_fs.cc</code> says <code>sfs</code>; the code default is
+  <code>single_fs</code>).</dd>
+  <dt>CLIO_SINGLE_FS_CACHE_MB</dt>
+  <dd>The memory budget for cached inodes and directory blocks. Default
+  256.</dd>
+  <dt>CLIO_SINGLE_FS_TIMEOUT_S</dt>
+  <dd>The kernel's entry and attribute cache timeout. Default 3600.</dd>
+  <dt>CLIO_SINGLE_FS_WRITEBACK_CACHE</dt>
+  <dd>0 turns off the kernel's writeback cache. Default 1.</dd>
+  <dt>CLIO_SINGLE_FS_STATS_S</dt>
+  <dd>Log a line of cache and free-pipeline counters this often (seconds).
+  Default 0, off.</dd>
+</dl>
+<p>The journal flush period (100 ms) and write-back period (1 s) are fixed
+in <code>Options</code> and have no environment variable.</p>
+
+<h2>What is tested</h2>
+<ul>
+  <li><strong>Unit</strong>: <code>test/unit/single_fs/test_single_fs.cc</code>
+  (ctest <code>cte_single_fs</code>, and <code>cte_shm_singlefs</code> over
+  the shm cache): the namespace across remounts, directory splits, eviction
+  under a tiny budget, SIGKILL of the daemon, and of the daemon and runtime
+  together.</li>
+  <li><strong>Crash loop</strong>: the daemon SIGKILLed mid-workload, and
+  the daemon and the runtime killed together, 70 rounds; after each, every
+  file whose fsync returned is present with its bytes.</li>
+  <li><strong>clio_fs_suite</strong>, one node, <code>--fs-backend
+  single_fs</code>: posix, dirs and apps (including hard links, 64 KiB
+  xattrs and RENAME_EXCHANGE), stress, fault, copy and
+  <code>capacity_full_is_enospc</code> pass. The buffered-write capacity
+  test still hangs in the shared-memory cache below it (issue #1447).</li>
+</ul>
+
+<h2>Performance</h2>
+<p>Clone, status and rm of the suite's repository on one node (NVMe, XFS),
+three interleaved runs:</p>
+<table>
+  <tr><th></th><th>clone</th><th>status</th><th>rm -rf</th></tr>
+  <tr><td>single_fs</td><td>3.3–3.5 s</td><td>0.19–0.29 s</td><td>0.30 s</td></tr>
+  <tr><td>libfuse passthrough_hp</td><td>3.1 s</td><td>0.22–0.43 s</td><td>0.36 s</td></tr>
+  <tr><td>native XFS</td><td>1.7 s</td><td>0.11–0.20 s</td><td>0.10 s</td></tr>
+</table>
+<p>single_fs runs within about 10% of the FUSE passthrough on clone and
+matches it on status and rm: on one node, FUSE itself is the cost.</p>
+
+<h2>Limits</h2>
+<ul>
+  <li>One node, one daemon per filesystem name. The distributed namespaces
+  are <a href="/modules/hash-fs.html">hash_fs</a> and the
+  <a href="/modules/filesystem.html">filesystem module</a>.</li>
+  <li>Power loss is the operating system's: the crash bar is killing the
+  daemon, the runtime or both.</li>
+  <li>Device files, FIFOs and sockets cannot be created
+  (<code>EPERM</code>).</li>
+  <li>Leaked data tags (a file whose free never ran) are not swept; the
+  recovery check that would find them is not called.</li>
+</ul>

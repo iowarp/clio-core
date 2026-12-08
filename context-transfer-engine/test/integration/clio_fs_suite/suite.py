@@ -35,12 +35,18 @@ TESTS = []
 
 
 def test(name, group, min_nodes=1, max_nodes=None, timeout=900,
-         redeploy_after=False):
-  """Register a test function f(ctx)."""
+         redeploy_after=False, needs_replication=False):
+  """Register a test function f(ctx).
+
+  needs_replication: the test expects data or metadata to stay available
+  while its node is down, which only a copy on another node (the
+  replication chimod) gives; under --replication none it is reported UNSUP.
+  """
   def deco(fn):
     TESTS.append({'name': name, 'group': group, 'fn': fn,
                   'min_nodes': min_nodes, 'max_nodes': max_nodes,
                   'timeout': timeout, 'redeploy_after': redeploy_after,
+                  'needs_replication': needs_replication,
                   'doc': (fn.__doc__ or '').strip().split('\n')[0]})
     return fn
   return deco
@@ -202,19 +208,32 @@ def snapshot_bins(src, dst):
   """
   import shutil
   os.makedirs(dst, exist_ok=True)
-  for name in os.listdir(src):
-    if name in ('clio_run', 'clio_cte_fuse', 'cte_search',
-                'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover') or (
-        name.startswith('lib') and '.so' in name):
-      sp = os.path.join(src, name)
-      dp = os.path.join(dst, name)
-      if os.path.islink(sp):
-        if os.path.lexists(dp):
-          os.unlink(dp)
-        os.symlink(os.readlink(sp), dp)
-      else:
-        shutil.copy2(sp, dp)
-        _rpath_to_origin(dp, src)
+  wanted = [n for n in os.listdir(src)
+            if n in ('clio_run', 'clio_cte_fuse', 'cte_search',
+                     'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover') or
+            (n.startswith('lib') and '.so' in n)]
+  # A wanted symlink drags in its target: clio_run is a link to clio-run
+  # since the CLI rename, and a snapshot with only the link cannot start a
+  # runtime (sh: clio_run: not found).
+  i = 0
+  while i < len(wanted):
+    sp = os.path.join(src, wanted[i])
+    if os.path.islink(sp):
+      target = os.readlink(sp)
+      if '/' not in target and target not in wanted and \
+          os.path.exists(os.path.join(src, target)):
+        wanted.append(target)
+    i += 1
+  for name in wanted:
+    sp = os.path.join(src, name)
+    dp = os.path.join(dst, name)
+    if os.path.islink(sp):
+      if os.path.lexists(dp):
+        os.unlink(dp)
+      os.symlink(os.readlink(sp), dp)
+    else:
+      shutil.copy2(sp, dp)
+      _rpath_to_origin(dp, src)
   return dst
 
 
@@ -264,6 +283,20 @@ def run_one(cl, t, hosts, log):
   rec = {'name': t['name'], 'group': t['group'], 'nodes': len(hosts),
          'doc': t['doc']}
   t0 = time.time()
+  unsup = None
+  if (cl.fs_backend in ('single_fs', 'shm_single') and
+      t['name'] in SINGLE_FS_UNSUP):
+    unsup = SINGLE_FS_UNSUP[t['name']]
+  elif t.get('needs_replication') and cl.replication == 'none':
+    unsup = ('needs a copy on another node; --replication none keeps one '
+             'copy, so a down node\'s data and metadata are unavailable')
+  if unsup is not None:
+    rec['status'] = 'UNSUP'
+    rec['error'] = unsup
+    rec['secs'] = 0.0
+    rec['notes'] = []
+    rec['metrics'] = {}
+    return rec
   try:
     # Every node's mount must be live: a test op on a dead mount would write
     # into the raw directory underneath and pass against local disk.
@@ -340,9 +373,38 @@ def finished_tests(path):
   return {n for n, st in last.items() if st != 'NOTRUN'}
 
 
+# Tests that cannot pass on the single_fs backend, with the reason (one line).
+# Only consulted when --fs-backend single_fs is given; the default backend
+# runs every test as before.
+SINGLE_FS_UNSUP = {}
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
+  ap.add_argument('--runtime', default='separate',
+                  choices=['separate', 'embedded'],
+                  help="'separate' (default): a clio_run daemon per node and "
+                       "the FUSE daemon as its client. 'embedded': the FUSE "
+                       "daemon runs the runtime in-process "
+                       "(CLIO_WITH_RUNTIME=1); always starts fresh.")
+  ap.add_argument('--replication', default='remote',
+                  choices=['remote', 'none'],
+                  help="'remote' (default): replication chimod with a local "
+                       "replica and one remote copy (node-loss tests need "
+                       "it); 'none': one copy of every byte, as DAOS "
+                       "oclass SX rd_fac:0, for benchmark comparisons")
+  ap.add_argument('--fs-backend', default='filesystem',
+                  choices=['filesystem', 'single_fs', 'shm_single', 'hash',
+                           'shm_hash'],
+                  help='namespace behind the mount: the filesystem module '
+                       '(default), hash (the hash_fs module, low-level API, '
+                       'kernel caching under leases) or single_fs (one '
+                       'node: the namespace in the FUSE daemon, low-level '
+                       'API, kernel caching; tests in SINGLE_FS_UNSUP are '
+                       'reported UNSUP); shm_single is single_fs with its '
+                       'file data path through the shm write-through '
+                       'cache (shm_singlefs)')
   ap.add_argument('--out', required=True)
   ap.add_argument('--hosts', default='')
   ap.add_argument('--nodes', type=int, default=0,
@@ -456,7 +518,8 @@ def main():
                fast_mb=args.fast_mb, organizer=args.organizer,
                neighborhood=args.neighborhood, local_root=args.local_root,
                ssd_mb=args.ssd_mb, cache=args.cache,
-               net_suffix=args.net_suffix)
+               net_suffix=args.net_suffix, fs_backend=args.fs_backend,
+               replication=args.replication, runtime=args.runtime)
   cl.working_set_mb = args.working_set_mb
   cl.probe_silence_s = args.probe_silence_s
   log(f'hosts={hosts} profile={args.profile} '

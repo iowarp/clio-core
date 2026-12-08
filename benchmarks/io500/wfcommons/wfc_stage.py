@@ -20,7 +20,8 @@ BUF = 16 << 20
 
 def rank_size(nranks):
     """This process's rank and the number of ranks (nranks if given)."""
-    r = os.environ.get("PMI_RANK", os.environ.get("PALS_RANKID", "0"))
+    r = os.environ.get("PMI_RANK", os.environ.get(
+        "PALS_RANKID", os.environ.get("OMPI_COMM_WORLD_RANK", "0")))
     n = nranks or os.environ.get("PMI_SIZE", os.environ.get("PALS_SIZE", "1"))
     return int(r), int(n)
 

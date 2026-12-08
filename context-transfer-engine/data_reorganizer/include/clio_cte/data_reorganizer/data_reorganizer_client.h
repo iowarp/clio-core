@@ -35,7 +35,12 @@
 #define CLIO_CTE_DATA_REORGANIZER_DATA_REORGANIZER_CLIENT_H_
 
 #include <clio_runtime/clio_runtime.h>
+// admin_client.h has methods outside CTP_IS_HOST that call NewTask, which the
+// GPU IpcManager lacks; GPU benchmarks include this header (bench_phase.h),
+// and only the host-only methods below need it.
+#if CTP_IS_HOST
 #include <clio_runtime/admin/admin_client.h>
+#endif
 #include <clio_cte/data_reorganizer/data_reorganizer_tasks.h>
 
 #include <string>

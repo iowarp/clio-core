@@ -94,7 +94,14 @@ class FsBdevTransport : public BdevTransport {
   // The log's fsync runs on its own thread, owned by the transport, so it
   // ends with the pool: a runtime periodic task outlives a destroyed pool
   // and retries forever.
-  static constexpr int kAllocLogSyncPeriodMs = 50;
+  //
+  // A safety net only (#1466). Records reach the page cache at allocation
+  // (Append), so a process kill loses none; power-loss ordering comes from
+  // the CTE core, which flushes this log (FlushAllocLog) before every WAL
+  // sync and snapshot, and from Sync, which flushes it after the data. The
+  // old 50 ms period forced an XFS log commit 20x/s that stalled the tier's
+  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s).
+  static constexpr int kAllocLogSyncPeriodMs = 2000;
   std::thread sync_thread_;
   std::mutex sync_mu_;
   /// Sync group commit: tickets issued, the last ticket a finished
@@ -105,6 +112,15 @@ class FsBdevTransport : public BdevTransport {
   clio::run::u64 gc_done_ = 0;
   clio::run::u64 gc_ok_through_ = 0;
   bool gc_running_ = false;
+  /// Changes to the backing files (completed writes, growth): a Sync with
+  /// none since the last successful fdatasync started has nothing to flush.
+  /// One client fsync syncs the device several times (the file, its
+  /// directory, the namespace), each a full fdatasync of a multi-GB file.
+  std::atomic<clio::run::u64> mutations_{0};
+  /// mutations_ as read when the last successful fdatasync started (gc_mu_).
+  clio::run::u64 synced_mutations_ = 0;
+  /** Record a completed change to the backing files. */
+  void NoteMutation() { mutations_.fetch_add(1, std::memory_order_acq_rel); }
   std::condition_variable sync_cv_;
   bool sync_stop_ = false;
 
@@ -153,6 +169,42 @@ class FsBdevTransport : public BdevTransport {
   AlignedBuf TakeBounce(size_t size);
   /** Return a bounce buffer of `size` bytes to the pool. */
   void GiveBounce(AlignedBuf buf, size_t size);
+
+  /**
+   * Host staging for task data that lives in device memory. Page-aligned, so
+   * the unbuffered fd reads / writes it directly (no aligned bounce copy), and
+   * reused, so no 64 MB allocation, zero-fill and page faults per page. Up to
+   * kStagingPinnedBytes of it is pinned (one DMA for the device copy instead
+   * of a pageable copy through the driver's bounce); that pinned set is
+   * allocated once and freed only in Destroy -- freeing pinned memory
+   * synchronizes the whole GPU. Beyond it a buffer is plain aligned memory,
+   * freed on return. Nothing ever waits for a buffer.
+   */
+  struct Staging {
+    char *p = nullptr;
+    size_t size = 0;
+    bool pinned = false;
+  };
+  static constexpr size_t kStagingPinnedBytes = size_t(1) << 30;
+  std::mutex staging_mu_;
+  std::vector<Staging> staging_pool_;  // free pinned buffers
+  size_t staging_pinned_ = 0;          // pinned bytes allocated (free + in use)
+  /** @return staging of exactly `size` bytes. */
+  Staging TakeStaging(size_t size);
+  /** Return staging: a pinned buffer to the pool, an unpinned one freed. */
+  void GiveStaging(Staging s);
+  /** Free one staging buffer. */
+  static void FreeStaging(Staging s);
+  /** Returns its Staging on every exit path of an I/O task. */
+  struct StagingGuard {
+    FsBdevTransport *t = nullptr;
+    Staging s;
+    void Release() {
+      if (t != nullptr && s.p != nullptr) t->GiveStaging(s);
+      s.p = nullptr;
+    }
+    ~StagingGuard() { Release(); }
+  };
 
   StandardBlockAllocator allocator_;
   std::vector<WorkerIOContext> io_contexts_;
@@ -224,9 +276,15 @@ class FsBdevTransport : public BdevTransport {
 
   /**
    * Flush every backing file's data to media (fdatasync per stripe file).
-   * @return 0, or the errno of the first failing file
+   * A failure is sticky (#1443): after a failed fdatasync the kernel may
+   * have dropped the dirty pages and marked them clean, so a retry on a
+   * fresh descriptor can succeed with the data lost. Every later call
+   * returns the first errno.
+   * @return 0, or the errno of the first failing file (now or earlier)
    */
   int SyncBackingFiles();
+  /** errno of the first failed fdatasync of a backing file; 0 = none. */
+  std::atomic<int> sync_errno_{0};
 
   /**
    * Size of the next write segment starting at logical offset `fo`: the

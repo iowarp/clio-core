@@ -5,6 +5,12 @@ description: Design of clio-fs, the distributed POSIX namespace built on CTE tag
 eyebrow: Design
 lede: clio-fs is a POSIX-shaped, distributed namespace built entirely out of CTE tags and blobs. It has no metadata server and no separate namespace log: directories, inodes and file data are all ordinary blobs, so they inherit the CTE's tiering, replication and durability. The FUSE daemon <code>clio_cte_fuse</code> mounts it as a normal directory on Linux, macOS and Windows.
 -->
+<div class="callout">
+  <p>This page describes the <a href="/modules/filesystem.html">filesystem
+  module</a>, the default FUSE backend. The hash_fs, shm_hashfs, single_fs
+  and shm_singlefs backends are built differently; see
+  <a href="/design/fs-backends.html">Filesystem backends</a>.</p>
+</div>
 <h2 id="layers">Layers</h2>
 <figure class="diagram">
   <svg viewBox="0 0 860 330" role="img" aria-label="Filesystem layering">
@@ -15,7 +21,7 @@ lede: clio-fs is a POSIX-shaped, distributed namespace built entirely out of CTE
     <rect class="box hl" x="20" y="184" width="530" height="56" rx="8"/><text class="title" x="36" y="208">Filesystem client</text><text class="muted" x="36" y="226">descriptor table, synchronous writes, zero-IPC read and stat mirrors</text>
     <rect class="box hl" x="20" y="268" width="250" height="52" rx="8"/><text class="title" x="36" y="292">Filesystem ChiMod</text><text class="muted" x="36" y="310">directories, inodes, handles</text>
     <rect class="box" x="300" y="268" width="120" height="52" rx="8"/><text class="title" x="314" y="298">Stream</text>
-    <rect class="box" x="440" y="268" width="400" height="52" rx="8"/><text class="title" x="456" y="292">CTE chain (indexer → … → cores)</text><text class="muted" x="456" y="310">pages, directory blocks, inode records</text>
+    <rect class="box" x="440" y="268" width="400" height="52" rx="8"/><text class="title" x="456" y="292">CTE chain (shm cache → … → cores)</text><text class="muted" x="456" y="310">pages, directory blocks, inode records</text>
     <path class="edge" d="M145,72 L145,98" marker-end="url(#ah5)"/>
     <path class="edge" d="M145,156 L145,182" marker-end="url(#ah5)"/>
     <path class="edge" d="M425,72 L425,182" marker-end="url(#ah5)"/>

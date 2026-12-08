@@ -479,6 +479,159 @@ if(NOT WIN32)
 endif()
 
 #------------------------------------------------------------------------------
+# dataverse:// sources (dataverse.h): URL, JSON reader, dataset_filter rules and
+# the ZIP/ZIP64 directory parser, on archives built in memory. No network.
+#------------------------------------------------------------------------------
+if(NOT WIN32)
+  find_package(ZLIB QUIET)
+endif()
+if(NOT WIN32 AND ZLIB_FOUND)
+  add_executable(cae_dataverse_test
+    ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse.cc
+  )
+  target_include_directories(cae_dataverse_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+    ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+  )
+  target_link_libraries(cae_dataverse_test PRIVATE ctp::cxx ZLIB::ZLIB)
+  set_target_properties(cae_dataverse_test PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+  )
+  add_test(NAME cae_dataverse COMMAND cae_dataverse_test)
+  set_tests_properties(cae_dataverse PROPERTIES TIMEOUT 60 LABELS "cae;unit")
+  install(TARGETS cae_dataverse_test DESTINATION bin)
+
+  # Video -> HDF5 (video_hdf5.h): filter values, and a round trip of a clip the
+  # test encodes. The round trip runs when CLIO_CAE_H5FFMPEG_PLUGIN_DIR names
+  # the directory of libh5ffmpeg_shared.so; otherwise it checks the refusal.
+  # CLIO_CAE_BUILD_H5FFMPEG_PLUGIN fetches the filter (pinned) and builds that
+  # plugin here, for CI; it then becomes the default plugin directory.
+  if(CLIO_CAE_ENABLE_VIDEO AND TARGET PkgConfig::CAE_FFMPEG)
+    find_package(Threads REQUIRED)
+    option(CLIO_CAE_BUILD_H5FFMPEG_PLUGIN
+      "Fetch and build the FFMPEG HDF5 filter plugin for the video tests" OFF)
+    set(_h5ffmpeg_built_dir "")
+    if(CLIO_CAE_BUILD_H5FFMPEG_PLUGIN)
+      include(FetchContent)
+      # Sources only: the filter's own CMake project builds the Python wheel.
+      FetchContent_Populate(h5ffmpeg_filter QUIET
+        GIT_REPOSITORY
+          https://github.com/Cai-Lab-at-University-of-Michigan/ffmpeg_HDF5_filter.git
+        GIT_TAG 78f8dfa8b08c2ba610e28e7a5bcce9016b88f723
+        GIT_SHALLOW FALSE
+        SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/h5ffmpeg_filter-src
+        SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/h5ffmpeg_filter-subbuild)
+      set(_h5ffmpeg_src ${CMAKE_BINARY_DIR}/_deps/h5ffmpeg_filter-src/src)
+      set(_h5ffmpeg_built_dir ${CMAKE_BINARY_DIR}/h5ffmpeg_plugin)
+      add_library(h5ffmpeg_shared MODULE
+        ${_h5ffmpeg_src}/ffmpeg_h5filter.c
+        ${_h5ffmpeg_src}/ffmpeg_h5plugin.c
+        ${_h5ffmpeg_src}/ffmpeg_native.c
+        ${_h5ffmpeg_src}/ffmpeg_utils.c)
+      target_include_directories(h5ffmpeg_shared PRIVATE ${HDF5_INCLUDE_DIRS})
+      target_link_libraries(h5ffmpeg_shared PRIVATE PkgConfig::CAE_FFMPEG
+        ${HDF5_LIBRARIES})
+      # The filter exports generic names (encode, decode) and calls them
+      # through the PLT; bind those calls to its own definitions, or another
+      # library's `encode` in the process takes them over.
+      target_link_options(h5ffmpeg_shared PRIVATE -Wl,-Bsymbolic)
+      set_target_properties(h5ffmpeg_shared PROPERTIES
+        PREFIX "lib"
+        C_STANDARD 11
+        C_EXTENSIONS ON
+        LIBRARY_OUTPUT_DIRECTORY ${_h5ffmpeg_built_dir})
+    endif()
+    add_executable(cae_video_hdf5_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/video/test_video_hdf5.cc
+      $<TARGET_OBJECTS:cae_video_hdf5_obj>)
+    target_include_directories(cae_video_hdf5_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+      ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+      ${HDF5_INCLUDE_DIRS})
+    target_link_libraries(cae_video_hdf5_test PRIVATE ctp::cxx
+      PkgConfig::CAE_FFMPEG ${HDF5_LIBRARIES} ${CMAKE_DL_LIBS} Threads::Threads)
+    set_target_properties(cae_video_hdf5_test PROPERTIES
+      CXX_STANDARD 20
+      CXX_STANDARD_REQUIRED ON)
+    if(TARGET h5ffmpeg_shared)
+      add_dependencies(cae_video_hdf5_test h5ffmpeg_shared)
+    endif()
+    add_test(NAME cae_video_hdf5 COMMAND cae_video_hdf5_test)
+    set(CLIO_CAE_H5FFMPEG_PLUGIN_DIR "${_h5ffmpeg_built_dir}" CACHE PATH
+        "Directory of libh5ffmpeg_shared.so, for the video round trips")
+    set_tests_properties(cae_video_hdf5 PROPERTIES TIMEOUT 60 LABELS "cae;unit"
+      ENVIRONMENT "HDF5_PLUGIN_PATH=${CLIO_CAE_H5FFMPEG_PLUGIN_DIR}")
+    # The same test with no plugin to find: every transcode is refused.
+    add_test(NAME cae_video_hdf5_no_plugin COMMAND cae_video_hdf5_test)
+    set_tests_properties(cae_video_hdf5_no_plugin PROPERTIES TIMEOUT 60
+      LABELS "cae;unit"
+      ENVIRONMENT "HDF5_PLUGIN_PATH=${CMAKE_CURRENT_BINARY_DIR}/no_h5_plugins")
+    install(TARGETS cae_video_hdf5_test DESTINATION bin)
+  endif()
+
+  # DataverseStage (dataverse_fetch.cc) end to end against a fake Dataverse on
+  # 127.0.0.1 inside the test, through the real curl. Nothing leaves the host.
+  if(TARGET clio_cae_core_runtime)
+    find_package(Threads REQUIRED)
+    add_executable(cae_dataverse_stage_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse_stage.cc
+    )
+    target_include_directories(cae_dataverse_stage_test PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+    )
+    target_link_libraries(cae_dataverse_stage_test PRIVATE
+      clio_cae_core_runtime
+      clio_cte_core_client
+      clio::run::cxx
+      Threads::Threads
+      ZLIB::ZLIB
+    )
+    set_target_properties(cae_dataverse_stage_test PROPERTIES
+      CXX_STANDARD 20
+      CXX_STANDARD_REQUIRED ON
+    )
+    add_test(NAME cae_dataverse_stage COMMAND cae_dataverse_stage_test)
+    set_tests_properties(cae_dataverse_stage PROPERTIES
+      TIMEOUT 120
+      LABELS "cae;http;msan_skip"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+    )
+    install(TARGETS cae_dataverse_stage_test DESTINATION bin)
+  endif()
+
+  # The same sources through a runtime (ParseOmni): dataverse:// and http(s)
+  # zips ingested into CTE, HDF5 members through the HDF5 assimilator.
+  if(HDF5_ENABLED AND TARGET clio_cae_core_runtime)
+    find_package(Threads REQUIRED)
+    add_cae_unit_test(cae_dataverse_ingest
+      ${CMAKE_CURRENT_SOURCE_DIR}/dataverse/test_dataverse_ingest.cc
+      EXTRA_LIBS ${HDF5_LIBRARIES} ZLIB::ZLIB Threads::Threads
+      EXTRA_INCLUDES ${HDF5_INCLUDE_DIRS}
+                     ${CMAKE_SOURCE_DIR}/context-runtime/test  # simple_test.h
+    )
+    set_target_properties(cae_dataverse_ingest PROPERTIES
+      CXX_STANDARD 20
+      CXX_STANDARD_REQUIRED ON
+    )
+    set_tests_properties(cae_dataverse_ingest PROPERTIES
+      LABELS "cae;http;hdf5;msan_skip")
+    # Video builds also ingest an MP4 through the `video:` block.
+    if(CLIO_CAE_ENABLE_VIDEO AND TARGET PkgConfig::CAE_FFMPEG)
+      target_compile_definitions(cae_dataverse_ingest PRIVATE CAE_TEST_VIDEO)
+      target_include_directories(cae_dataverse_ingest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/video)                # make_clip.h
+      target_link_libraries(cae_dataverse_ingest PRIVATE PkgConfig::CAE_FFMPEG)
+      if(TARGET h5ffmpeg_shared)
+        add_dependencies(cae_dataverse_ingest h5ffmpeg_shared)
+      endif()
+      set_property(TEST cae_dataverse_ingest APPEND PROPERTY ENVIRONMENT
+        "HDF5_PLUGIN_PATH=${CLIO_CAE_H5FFMPEG_PLUGIN_DIR}")
+    endif()
+  endif()
+endif()
+
+#------------------------------------------------------------------------------
 # In-process AWS credential/region resolver (aws_creds.h). Pure functions --
 # env + INI parsing, no runtime, no network, no real ~/.aws -- so it is built
 # hermetically (no CLIO client libs, no live runtime), like cae_hdf5_export.

@@ -56,8 +56,17 @@ def t_full_is_enospc(ctx):
   # each one succeeding or failing ENOSPC. (Inode records that could not be
   # stored used to be retried forever, so every create and close hung.)
   t0 = time.time()
-  ctx.call(0, 'mkdir', path=ctx.p('meta_when_full'), timeout=120)
-  r = ctx.call(0, 'create_many', dirpath=ctx.p('meta_when_full'), prefix='m',
+  md = ctx.call(0, 'mkdir', path=ctx.p('meta_when_full'), timeout=120)
+  ctx.check(not md.get('hang') and not md.get('agent_dead'),
+            'mkdir on the full cluster hung')
+  md_err = '' if md['ok'] else (md.get('err') or '')
+  ctx.metrics['mkdir_when_full'] = md_err.split(':', 1)[0] or 'ok'
+  ctx.check(md['ok'] or md_err.startswith('ENOSPC'),
+            f'mkdir on a full cluster failed with {md_err!r}, not ENOSPC')
+  # A refused mkdir leaves no directory: create in the test's own instead
+  # (every create in a missing directory is ENOENT, which says nothing).
+  meta_dir = ctx.p('meta_when_full') if md['ok'] else ctx.dir
+  r = ctx.call(0, 'create_many', dirpath=meta_dir, prefix='m',
                count=200, timeout=120)
   ctx.metrics['meta_when_full_s'] = round(time.time() - t0, 1)
   ctx.check(not r.get('hang') and not r.get('agent_dead'),
@@ -100,7 +109,16 @@ def t_writeback_full_is_enospc(ctx):
   or close. That failure, a mkdir and a create on the full filesystem all
   fail ENOSPC -- never EIO -- and deleting files makes room again."""
   written, err = [], None
-  for k in range(MAX_FILES):
+  # Twice everything the cluster can hold (every node's RAM and disk tier):
+  # buffered writes acknowledged past that are bytes that cannot have been
+  # stored. The write-back cache used to accept them all -- its flushes
+  # failed no-space and the bytes were dropped behind a sticky error only
+  # fsync reports (#1447) -- which read as "never filled" and hid the bug.
+  cl = ctx.cl
+  cap_gib = (getattr(cl, 'ram_gb', 0) + getattr(cl, 'disk_gb', 0)) * \
+      len(ctx.hosts)
+  limit = min(MAX_FILES, (2 * cap_gib * 1024 * MiB) // FILE_SIZE + 4)
+  for k in range(limit):
     path = ctx.p(f'wb{k}')
     r = ctx.call(0, 'write_file', path=path, size=FILE_SIZE, seed=k,
                  timeout=900)
@@ -109,6 +127,11 @@ def t_writeback_full_is_enospc(ctx):
       break
     written.append(path)
   ctx.metrics['files_before_full'] = len(written)
+  ctx.metrics['capacity_gib'] = cap_gib
+  ctx.check(err is not None or limit == MAX_FILES,
+            f'{len(written) * FILE_SIZE // MiB // 1024} GiB of buffered '
+            f'writes acknowledged on a cluster that holds {cap_gib} GiB: '
+            f'bytes that cannot be stored were reported written')
   ctx.check(err is not None, 'the cluster never filled; use a smaller '
                              '--disk-gb')
   ctx.metrics['full_error'] = (err or '')[:120]
@@ -134,3 +157,64 @@ def t_writeback_full_is_enospc(ctx):
       break
     time.sleep(10)
   ctx.check(ok, 'after deleting every file a 256 MiB write still fails')
+
+
+@test('capacity_close_reports_lost_writes', 'capacity', min_nodes=1,
+      redeploy_after=True, timeout=7200)
+def t_close_reports_lost_writes(ctx):
+  """Acknowledged writes the store cannot hold are never lost silently.
+  Files are written past the cluster's capacity without fsync, all fds held
+  open; then room is made (so a no-space state the cache latched is cleared
+  by a later write) and every fd is closed, half after an fsync. For each
+  file: either all of its acknowledged bytes read back, or its close -- and
+  its fsync, if it had one -- failed (ENOSPC, or EIO). close flushes fully
+  (#1447: buffered bytes whose flush failed used to vanish with close and
+  fsync both returning 0)."""
+  cl = ctx.cl
+  cap_gib = (getattr(cl, 'ram_gb', 0) + getattr(cl, 'disk_gb', 0)) * \
+      len(ctx.hosts)
+  # Some room to free later: fsync'd files, a tenth of the capacity.
+  spare = []
+  for k in range(max(1, cap_gib * 1024 * MiB // 10 // FILE_SIZE)):
+    p = ctx.p(f'spare{k}')
+    if not ctx.call(0, 'write_file', path=p, size=FILE_SIZE, seed=500 + k,
+                    fsync=True, timeout=900)['ok']:
+      break
+    spare.append(p)
+  n = min(MAX_FILES, (2 * cap_gib * 1024 * MiB) // FILE_SIZE + 2)
+  paths = [ctx.p(f'held{k}') for k in range(n)]
+  w = ctx.call(0, 'write_open_files', paths=paths, size=FILE_SIZE, seed=700,
+               timeout=7000)
+  ctx.check(w['ok'], f'writing the held files failed: {w.get("err")}')
+  wrote = w['ret']['files']
+  ctx.metrics['held_files'] = len(wrote)
+  ctx.metrics['held_write_errors'] = sum(1 for f in wrote if f['write_err'])
+  ctx.metrics['acked_gib'] = round(sum(f['acked'] for f in wrote) / 2**30, 1)
+  # Make room, and land one write so a latched full state is cleared.
+  for p in spare:
+    ctx.call(0, 'unlink', path=p, timeout=300)
+  time.sleep(5)
+  ctx.call(0, 'write_file', path=ctx.p('after_room'), size=4096, seed=1,
+           fsync=True)
+  r = ctx.call(0, 'finish_open_files', fsync_every=2, timeout=7000)
+  ctx.check(r['ok'], f'closing the held files failed: {r.get("err")}')
+  fin = r['ret']['files']
+  errs = {(f['close_err'] or '').split(':', 1)[0] for f in fin} | \
+      {(f['fsync_err'] or '').split(':', 1)[0] for f in fin}
+  errs.discard('')
+  silent = [f['path'].rsplit('/', 1)[-1] for f in fin
+            if not f['intact'] and not f['close_err']]
+  fsync_only = [f['path'].rsplit('/', 1)[-1] for f in fin
+                if f['fsync_err'] and not f['close_err']]
+  ctx.metrics['close_errors'] = sum(1 for f in fin if f['close_err'])
+  ctx.metrics['fsync_errors'] = sum(1 for f in fin if f['fsync_err'])
+  ctx.metrics['lost_reported'] = sum(1 for f in fin if not f['intact'])
+  ctx.metrics['errnos'] = sorted(errs)
+  ctx.check(not silent, f'{len(silent)} files lost acknowledged bytes while '
+                        f'their close returned 0, e.g. {silent[:4]}')
+  ctx.check(not fsync_only, f'{len(fsync_only)} files whose fsync failed '
+                            f'closed without error, e.g. {fsync_only[:4]}')
+  ctx.check(errs <= {'ENOSPC', 'EIO'}, f'unexpected errors {sorted(errs)}')
+  for f in fin:
+    ctx.call(0, 'unlink', path=f['path'], timeout=300)
+  ctx.call(0, 'unlink', path=ctx.p('after_room'))

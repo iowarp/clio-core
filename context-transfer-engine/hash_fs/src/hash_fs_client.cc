@@ -1,0 +1,727 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved. BSD 3-Clause license.
+ */
+#include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/core_client.h>
+#include <clio_cte/hash_fs/hash_fs_client.h>
+#include <clio_cte/stream/stream_client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace clio::cte::hash_fs {
+
+// Process-wide filesystem client singleton (defined inside the namespace so it
+// is clio::cte::hash_fs::g_fs_client, matching the CLIO_HFS_CLIENT macro).
+CLIO_CTE_HFS_DEFINE_GLOBAL_PTR_VAR_CC(clio::cte::hash_fs::Client, g_fs_client);
+
+/**
+ * Find the filesystem pool this process should use, by name or id.
+ * @param fs_client client to bind (pool_id_ is set on success)
+ * @param pool_query routing of the lookup
+ * @return true when the pool exists
+ */
+static bool ResolveFsPool(Client *fs_client,
+                          const clio::run::PoolQuery &pool_query) {
+  std::string target = kCfsPoolName;
+  if (const char *env = std::getenv("CLIO_HFS_POOL")) {
+    if (*env != '\0') target = env;
+  }
+  unsigned major = 0, minor = 0;
+  char tail = 0;
+  if (std::sscanf(target.c_str(), "%u.%u%c", &major, &minor, &tail) == 2) {
+    fs_client->Init(clio::run::PoolId(major, minor));
+    return true;
+  }
+  // A get-or-create with no pool id is a lookup by name: it returns the
+  // existing pool's id and creates nothing (the admin waits for compose to
+  // create a pool its config names, so a client racing startup still binds).
+  auto lookup = fs_client->AsyncCreate(pool_query, target,
+                                       clio::run::PoolId::GetNull(),
+                                       FilesystemConfig());
+  lookup.Wait();
+  if (lookup->GetReturnCode() != 0 || lookup->new_pool_id_.IsNull()) {
+    HLOG(kError,
+         "CFS ClientInit: no filesystem pool named '{}' (rc={}); compose a "
+         "clio_cte_hash_fs pool with that pool_name, or set CLIO_HFS_POOL",
+         target, lookup->GetReturnCode());
+    return false;
+  }
+  fs_client->Init(lookup->new_pool_id_);
+  return true;
+}
+
+/**
+ * Bind the process-wide filesystem client to the composed filesystem pool
+ * and to the pools that pool is configured with. Creates no pool: the
+ * deployment's compose owns every pool and its id.
+ */
+bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
+                          const clio::run::PoolQuery &pool_query) {
+  static bool s_initialized = false;
+  if (s_initialized) {
+    return true;
+  }
+  (void)config_path;  // configuration now flows through clio compose
+  if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) {
+    HLOG(kError, "CFS ClientInit: runtime client init failed");
+    return false;
+  }
+
+  // CLIO_HFS_CLIENT lazily allocates the global Client on first access.
+  auto *fs_client = CLIO_HFS_CLIENT;
+  if (fs_client == nullptr || !ResolveFsPool(fs_client, pool_query)) {
+    return false;
+  }
+  if (!fs_client->BindPools()) {
+    HLOG(kError,
+         "CFS ClientInit: filesystem pool {}.{} did not report its data and "
+         "stream pools", fs_client->pool_id_.major_,
+         fs_client->pool_id_.minor_);
+    return false;
+  }
+
+  s_initialized = true;
+  return true;
+}
+
+// Descriptor layer -- POSIX only, see hash_fs_client.h.
+
+/**
+ * Bind the filesystem pool on first tracked use.
+ *
+ * Separate from the constructor so a process that never opens a clio:: path
+ * never creates a pool -- every interceptor links this client, including ones
+ * loaded into programs that do no clio I/O at all.
+ */
+bool Client::EnsureInit() {
+  static bool ready = false;
+  if (ready) {
+    return true;
+  }
+  ready = CLIO_CFS_CLIENT_INIT();
+  if (!ready) {
+    HLOG(kError, "clio-fs: failed to initialize the filesystem client");
+  }
+  return ready;
+}
+
+void Client::MakeParents(const std::string &path) {
+  // Every ancestor, outermost first; EEXIST (or a race with another creator)
+  // is fine -- the create that follows reports any real failure.
+  size_t pos = 1;
+  while ((pos = path.find('/', pos)) != std::string::npos) {
+    auto m = AsyncMkdir(path.substr(0, pos));
+    m.Wait();
+    ++pos;
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Descriptor layer: every call is a task to the filesystem module.
+// ---------------------------------------------------------------------------
+
+namespace {
+/** @return wall-clock ns */
+clio::run::u64 NowNs() {
+  return static_cast<clio::run::u64>(clio::cte::core::GetWallTimeNs());
+}
+
+/** @return the packed (major << 32 | minor) form of a tag */
+clio::run::u64 PackTag(const clio::cte::core::TagId &tag) {
+  return (static_cast<clio::run::u64>(tag.major_) << 32) |
+         static_cast<clio::run::u64>(tag.minor_);
+}
+
+/** @return a task return code as an errno */
+int TaskErrno(clio::run::u32 rc) {
+  return rc < 4096 ? static_cast<int>(rc) : EIO;
+}
+}  // namespace
+
+int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  std::string path = StripClioPrefix(raw_path);
+  auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
+                     static_cast<clio::run::u32>(mode));
+  t.Wait();
+  if ((flags & O_CREAT) != 0 && t->GetReturnCode() == ENOENT) {
+    // A `clio::` path mirrors a host path whose directories exist on the
+    // host but not (yet) in clio-fs: create the missing parents, then retry.
+    MakeParents(path);
+    t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
+                  static_cast<clio::run::u32>(mode));
+    t.Wait();
+  }
+  const clio::run::u32 rc = t->GetReturnCode();
+  if (rc != 0 || t->handle_ == 0) {
+    errno = rc != 0 ? TaskErrno(rc) : ENOENT;
+    return -1;
+  }
+  clio::run::u64 size = t->size_;
+  if ((flags & O_TRUNC) != 0 && t->created_ == 0) {
+    auto tr = AsyncTruncate(path, 0, t->tag_packed_);
+    tr.Wait();
+    size = 0;
+  }
+  std::lock_guard<std::mutex> g(fd_mu_);
+  const int fd = next_fd_++;
+  OpenFile of;
+  of.handle = t->handle_;
+  of.path = path;
+  of.flags = flags;
+  of.off = (flags & O_APPEND) ? size : 0;
+  if (t->tag_packed_ != 0) of.tag = FsUnpack(t->tag_packed_);
+  fds_[fd] = of;
+  return fd;
+}
+
+FsSsize Client::ReadFd(int fd, void *buf, size_t count) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  const FsSsize n = Read(of.handle, of.path, of.off, buf, count);
+  if (n > 0) AdvanceFd(fd, static_cast<clio::run::u64>(n));
+  return n;
+}
+
+FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  const FsSsize n = Write(of.handle, of.path, of.off, buf, count);
+  if (n > 0) {
+    UnsyncedNote(of.tag);
+    AdvanceFd(fd, static_cast<clio::run::u64>(n));
+  }
+  return n;
+}
+
+FsSsize Client::PreadFd(int fd, void *buf, size_t count, FsOff offset) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  return Read(of.handle, of.path, static_cast<clio::run::u64>(offset), buf,
+              count);
+}
+
+FsSsize Client::PwriteFd(int fd, const void *buf, size_t count, FsOff offset) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  const FsSsize n = Write(of.handle, of.path,
+                          static_cast<clio::run::u64>(offset), buf, count);
+  if (n > 0) UnsyncedNote(of.tag);
+  return n;
+}
+
+/**
+ * The size of an open file, by its inode (its name may have moved).
+ * @param cfs the client
+ * @param of the open file
+ * @param size receives the size
+ * @return 0 or an errno
+ */
+static int OpenFileSize(Client *cfs, const Client::OpenFile &of,
+                        clio::run::u64 *size) {
+  auto t = cfs->AsyncGetattr(of.tag.IsNull() ? of.path
+                                             : FsIdStatPath(PackTag(of.tag)));
+  t.Wait();
+  if (t->GetReturnCode() != 0) return TaskErrno(t->GetReturnCode());
+  if (t->exists_ == 0) return ENOENT;
+  *size = t->size_;
+  return 0;
+}
+
+FsOff Client::SeekFd(int fd, FsOff offset, int whence) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) {
+    return -1;
+  }
+  clio::run::u64 base = 0;
+  switch (whence) {
+    case SEEK_SET:
+      base = 0;
+      break;
+    case SEEK_CUR:
+      base = of.off;
+      break;
+    case SEEK_END: {
+      clio::run::u64 size = 0;
+      const int src = OpenFileSize(this, of, &size);
+      if (src != 0) {
+        errno = src;
+        return -1;
+      }
+      base = size;
+      break;
+    }
+    default:
+      errno = EINVAL;
+      return -1;
+  }
+  FsOff newoff = static_cast<FsOff>(base) + offset;
+  if (newoff < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  std::lock_guard<std::mutex> g(fd_mu_);
+  auto it = fds_.find(fd);
+  if (it == fds_.end()) {
+    errno = EBADF;
+    return -1;
+  }
+  it->second.off = static_cast<clio::run::u64>(newoff);
+  return newoff;
+}
+
+FsOff Client::TellFd(int fd) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) {
+    return -1;
+  }
+  return static_cast<FsOff>(of.off);
+}
+
+FsOff Client::SizeFd(int fd) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) {
+    return -1;
+  }
+  clio::run::u64 size = 0;
+  const int src = OpenFileSize(this, of, &size);
+  if (src != 0) {
+    errno = src;
+    return -1;
+  }
+  return static_cast<FsOff>(size);
+}
+
+int Client::SyncFd(int fd) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) {
+    return -1;
+  }
+  // Every write(2) is put on a persistent device (otherwise it stays on
+  // whatever tier took it until the periodic flush, #1188).
+  int rc = SyncDurable(of.tag.IsNull()
+                           ? TagOfPath(of.path, /*want_dir=*/false)
+                           : of.tag,
+                       FsParentDir(of.path));
+  if (rc != 0) {
+    errno = -rc;
+    return -1;
+  }
+  return 0;
+}
+
+namespace {
+/** CTE performance.fsync_mode from the first SyncTag reply: -1 not yet
+ *  known, 0 "durable", 1 "deferred". */
+std::atomic<int> g_fsync_deferred{-1};
+}  // namespace
+
+bool Client::FsyncDeferred() {
+  return g_fsync_deferred.load(std::memory_order_relaxed) == 1;
+}
+
+int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
+                           clio::run::u64 *liveness_change_ns) {
+  if (lost_node != nullptr) *lost_node = false;
+  if (liveness_change_ns != nullptr) *liveness_change_ns = 0;
+  if (FsyncDeferred()) return 0;
+  // Through the filesystem's own chain: a cache above the cores flushes
+  // its dirty copies of the tag before the cores sync.
+  auto *cte_c = CLIO_HFS_CLIENT->Cte();
+  if (cte_c->pool_id_.IsNull() || tag.IsNull()) return 0;
+  auto fut = cte_c->AsyncSyncTag(tag);
+  fut.Wait();
+  const bool deferred = fut->deferred_ != 0;
+  g_fsync_deferred.store(deferred ? 1 : 0, std::memory_order_relaxed);
+  if (deferred) return 0;
+  if (fut->containers_ == 0) {
+    // A module in front of the core dropped the sync: nothing was made
+    // durable, so fsync must not claim it was.
+    static std::once_flag warned;
+    std::call_once(warned, [&] {
+      HLOG(kError, "fsync reached no CTE core container through pool {}.{}; "
+           "fsync fails with EIO", cte_c->pool_id_.major_,
+           cte_c->pool_id_.minor_);
+    });
+    return -EIO;
+  }
+  const clio::run::u32 rc = fut->GetReturnCode();
+  if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
+  if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
+    HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
+         tag.major_, tag.minor_,
+         static_cast<long long>(static_cast<clio::run::i32>(rc)));
+    return -EIO;
+  }
+  // rc != 0 here is the lost-node code: the live containers synced.
+  if (lost_node != nullptr) *lost_node = rc != 0;
+  if (liveness_change_ns != nullptr) {
+    *liveness_change_ns = fut->liveness_change_ns_;
+  }
+  return 0;
+}
+
+int Client::SyncFileSize(const clio::cte::core::TagId &tag) {
+  if (tag.IsNull()) return 0;
+  const clio::run::u64 packed = FsPack(tag);
+  if (!FsIdHasHome(packed)) return 0;
+  auto f = CLIO_HFS_CLIENT->Stream()->AsyncSizeOp(
+      tag, FsIdHome(packed), clio::cte::stream::StreamSizeOp::kSync);
+  f.Wait();
+  const clio::run::u32 rc = f->GetReturnCode();
+  if (rc == 0) return 0;
+  if (clio::cte::core::IsNodeLostRc(rc)) {
+    // The home died: a size it logged is in its log (replayed when it
+    // restarts); sizes set since then are logged by its successor.
+    HLOG(kWarning, "fsync of the size of {}.{}: its home is down",
+         tag.major_, tag.minor_);
+    return 0;
+  }
+  HLOG(kError, "fsync of the size of {}.{} failed (rc {})", tag.major_,
+       tag.minor_, rc);
+  return -EIO;
+}
+
+clio::cte::core::TagId Client::TagOfPath(const std::string &path,
+                                         bool want_dir) {
+  auto t = AsyncGetattr(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0 || t->exists_ == 0 ||
+      (want_dir && t->is_dir_ == 0)) {
+    return clio::cte::core::TagId::GetNull();
+  }
+  return FsUnpack(t->ino_);
+}
+
+// Unsynced-write windows (issue #1133). With replication_factor 1 the bytes
+// a node holds between two fsyncs (RAM tier, write-behind) die with it, and
+// failover makes the next SyncTag succeed on the survivors. So each file
+// written since its last fsync remembers when (wall clock) that window
+// opened; fsync fails with EIO when a peer that has since died was last
+// heard from after the window opened (SyncTagTask::liveness_change_ns_) --
+// it may have accepted, and lost, some of those bytes. Conservative: the
+// node may have held none of them. Reported once, like Linux's errseq.
+namespace {
+std::mutex &UnsyncedMu() {
+  static std::mutex mu;
+  return mu;
+}
+std::unordered_map<clio::run::u64, clio::run::u64> &Unsynced() {
+  static std::unordered_map<clio::run::u64, clio::run::u64> m;
+  return m;
+}
+
+/**
+ * Close a file's unsynced window (taken BEFORE the sync, so a write racing
+ * it opens a new one).
+ * @param tag the file's tag
+ * @param opened_ns receives the wall-clock ns the window opened at
+ * @return true if the file had a window
+ */
+bool UnsyncedTake(const clio::cte::core::TagId &tag,
+                  clio::run::u64 *opened_ns) {
+  std::lock_guard<std::mutex> g(UnsyncedMu());
+  auto it = Unsynced().find(PackTag(tag));
+  if (it == Unsynced().end()) return false;
+  *opened_ns = it->second;
+  Unsynced().erase(it);
+  return true;
+}
+}  // namespace
+
+namespace {
+/** Pages of a tag written since a WaitPagesLanded last saw them all land. */
+struct UnlandedSpan {
+  clio::run::u64 first;  ///< first page
+  clio::run::u64 last;   ///< last page
+  clio::run::u64 gen;    ///< bumped by every note (a barrier erases only its own)
+};
+std::mutex &UnlandedMu() {
+  static std::mutex mu;
+  return mu;
+}
+/** Per tag: its UnlandedSpan (UnlandedMu). */
+std::unordered_map<clio::run::u64, UnlandedSpan> &Unlanded() {
+  static std::unordered_map<clio::run::u64, UnlandedSpan> m;
+  return m;
+}
+}  // namespace
+
+
+bool Client::UnlandedNote(const clio::cte::core::TagId &tag,
+                          clio::run::u64 first, clio::run::u64 last) {
+  if (tag.IsNull()) return false;
+  std::lock_guard<std::mutex> g(UnlandedMu());
+  auto it = Unlanded().find(PackTag(tag));
+  if (it == Unlanded().end()) {
+    Unlanded().emplace(PackTag(tag), UnlandedSpan{first, last, 1});
+    return true;
+  }
+  it->second.first = std::min(it->second.first, first);
+  it->second.last = std::max(it->second.last, last);
+  ++it->second.gen;
+  return false;
+}
+
+int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
+  if (tag.IsNull()) return 0;
+  // The span stays noted while this barrier waits: every concurrent fsync
+  // of the file (shared-file writers) waits for the same pages, not only
+  // the first one to take the span.
+  UnlandedSpan span;
+  {
+    std::lock_guard<std::mutex> g(UnlandedMu());
+    auto it = Unlanded().find(PackTag(tag));
+    if (it == Unlanded().end()) return 0;
+    span = it->second;
+  }
+  auto *cte = Cte();
+  // A barrier fails only when landing stops making progress this long (a
+  // stuck flush), never because a large backlog is still draining.
+  constexpr double kLandStallMs = 30000.0;
+  constexpr int kLandPollUs = 20;
+  constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
+  const auto t0 = std::chrono::steady_clock::now();
+  // CLIO_LAND_TRACE=1: every 1000 barriers, log their mean wait and polls.
+  static const bool trace = [] {
+    const char *e = std::getenv("CLIO_LAND_TRACE");
+    return e != nullptr && e[0] == '1';
+  }();
+  static std::atomic<clio::run::u64> n_calls{0}, n_waited{0}, wait_us{0},
+      polls{0};
+  struct TraceOnExit {
+    bool on;
+    std::chrono::steady_clock::time_point t0;
+    clio::run::u64 my_polls = 0;
+    ~TraceOnExit() {
+      if (!on) return;
+      const auto us = static_cast<clio::run::u64>(
+          std::chrono::duration<double, std::micro>(
+              std::chrono::steady_clock::now() - t0).count());
+      if (my_polls != 0) n_waited.fetch_add(1);
+      wait_us.fetch_add(us);
+      polls.fetch_add(my_polls);
+      const clio::run::u64 n = n_calls.fetch_add(1) + 1;
+      if (n % 1000 == 0) {
+        HLOG(kInfo, "[LAND] {} barriers: {} waited, mean {} us, {} polls/barrier",
+             n, n_waited.load(), wait_us.load() / n, polls.load() / n);
+      }
+    }
+  } tr{trace, t0};
+  auto t_progress = std::chrono::steady_clock::now();
+  for (clio::run::u64 pg = span.first; pg <= span.last; ++pg) {
+    const std::string name = PageName(pg * kFsPageSize);
+    // The flusher's worker may be parked (a put wakes nothing): wake it on
+    // the first miss, and again about every millisecond after.
+    int since_kick = -1;
+    clio::run::u64 seen = ~0ull;
+    for (;;) {
+      const clio::run::u64 pending = cte->CachedPending(tag, name);
+      if (pending == 0) break;
+      if (pending < seen) {
+        seen = pending;
+        t_progress = std::chrono::steady_clock::now();  // it is draining
+      }
+      if (since_kick < 0 || since_kick >= kKickEveryPolls) {
+        cte->KickCacheFlusher();
+        since_kick = 0;
+      }
+      ++since_kick;
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_progress)
+                            .count();
+      if (ms >= kLandStallMs) {
+        HLOG(kError, "hash_fs: page {} of tag {}.{} made no landing progress "
+             "in {} ms", pg, tag.major_, tag.minor_, kLandStallMs);
+        return EIO;  // the span stays noted: still owed
+      }
+      ++tr.my_polls;
+      std::this_thread::sleep_for(std::chrono::microseconds(kLandPollUs));
+    }
+    t_progress = std::chrono::steady_clock::now();  // a page landed
+  }
+  {
+    std::lock_guard<std::mutex> g(UnlandedMu());
+    auto it = Unlanded().find(PackTag(tag));
+    // Erase only the span this barrier saw land: a write noted since then
+    // (a new gen) is owed to the next barrier.
+    if (it != Unlanded().end() && it->second.gen == span.gen) {
+      Unlanded().erase(it);
+    }
+  }
+  return 0;
+}
+
+void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
+  if (tag.IsNull()) return;
+  std::lock_guard<std::mutex> g(UnsyncedMu());
+  Unsynced().emplace(PackTag(tag), NowNs());  // keeps an open window
+}
+
+int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
+  if (FsyncDeferred() || tag.IsNull()) return 0;
+  clio::run::u64 opened_ns = 0;
+  const bool unsynced = UnsyncedTake(tag, &opened_ns);
+  bool lost_node = false;
+  clio::run::u64 liveness_ns = 0;
+  const int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
+  if (rc != 0) return rc;
+  // The live containers synced. A container whose node is down answers with
+  // the lost-node code; once the cluster declares the node dead the sync
+  // routes around it and succeeds. Either way, bytes written since the last
+  // fsync that the node held are gone (#1133): fail if the window saw one.
+  const bool moved = liveness_ns >= opened_ns;
+  if (unsynced && (lost_node || moved)) {
+    HLOG(kError, "clio-fs: fsync of tag {}.{}: a node {} while the file had "
+         "unsynced writes; they may be lost, reporting EIO", tag.major_,
+         tag.minor_, lost_node ? "is down" : "died");
+    return -EIO;
+  }
+  if (lost_node) {
+    HLOG(kWarning, "clio-fs: fsync of tag {}.{}: a container's node is down; "
+         "the file had no unsynced writes", tag.major_, tag.minor_);
+  }
+  return 0;
+}
+
+int Client::SyncDurable(const clio::cte::core::TagId &tag,
+                        const std::string &dir) {
+  int rc = SyncTagWindow(tag);
+  if (rc != 0) return rc;
+  if (FsyncDeferred()) return 0;
+  rc = SyncFileSize(tag);
+  if (rc != 0) return rc;
+  // No SyncMeta broadcast (it was SyncTag of each container's system tag).
+  // What it covered is already durable here:
+  // - the id reservation is a tag xattr: its WAL record reaches the kernel
+  //   before any id it covers is minted (EnsureIdReserve), and the SyncTag
+  //   broadcasts above and below fdatasync every core container's WAL
+  //   shards (core Runtime::SyncTag -> SyncLogs), the system tag's included;
+  // - directory blocks are durable delta frames before a change is acked
+  //   (ba1e2ce4a), inode records are xattrs replicated before the ack;
+  // - the orphan list is written by a drain tick that SyncMeta never forced;
+  //   it only bounds storage leaked by a crash.
+  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true));
+}
+
+int Client::SyncMetaDurable() {
+  if (FsyncDeferred()) return 0;
+  auto t = AsyncSyncMeta();
+  t.Wait();
+  const clio::run::u32 rc = t->GetReturnCode();
+  if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
+    HLOG(kError, "fsync of the filesystem namespace failed (rc {})", rc);
+    return -EIO;
+  }
+  return 0;
+}
+
+
+int Client::FtruncateFd(int fd, FsOff length) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  auto t = AsyncTruncate(of.path, static_cast<clio::run::u64>(length),
+                         of.tag.IsNull() ? 0 : PackTag(of.tag));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::TruncatePath(const std::string &raw_path, FsOff length) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncTruncate(StripClioPrefix(raw_path),
+                         static_cast<clio::run::u64>(length));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::RemovePath(const std::string &raw_path) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncUnlink(StripClioPrefix(raw_path));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::RenamePath(const std::string &raw_src, const std::string &raw_dst) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncRename(StripClioPrefix(raw_src), StripClioPrefix(raw_dst));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::ReaddirPath(const std::string &raw_path,
+                        std::vector<std::string> *out) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncReaddir(StripClioPrefix(raw_path));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    // A listing that failed (EAGAIN, EIO) is not a missing directory (#1029).
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  out->clear();
+  out->reserve(t->entries_.size());
+  for (const auto &e : t->entries_) out->emplace_back(e.str());
+  return 0;
+}
+
+int Client::CloseFd(int fd) {
+  clio::run::u64 handle;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    auto it = fds_.find(fd);
+    if (it == fds_.end()) {
+      errno = EBADF;
+      return -1;
+    }
+    handle = it->second.handle;
+    fds_.erase(it);
+  }
+  auto t = AsyncClose(handle);
+  t.Wait();
+  return (t->GetReturnCode() == 0) ? 0 : -1;
+}
+
+}  // namespace clio::cte::hash_fs
