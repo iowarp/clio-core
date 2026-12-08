@@ -1760,6 +1760,20 @@ u64 Ns(const struct timespec &t, bool now) {
 }
 
 /**
+ * Open the file's unsynced-write window (#1133, #1494) before its bytes
+ * reach any node. A write is acknowledged once the page's owner holds it,
+ * possibly only in a RAM tier or a write-back cache; if that node dies
+ * before the next fsync, the bytes die with it, and the fsync -- which then
+ * reaches only the survivors -- must fail with EIO rather than report them
+ * durable. hash_fs SyncDurable applies the window; without it an fsync
+ * that met the dead node succeeded and the file read back as zeros.
+ * @param id the file's packed id (0: unknown, nothing to track)
+ */
+void NoteUnsynced(u64 id) {
+  if (id != 0) hfs::Client::UnsyncedNote(hfs::FsUnpack(id));
+}
+
+/**
  * Truncate a file to `size`.
  * @param path its path
  * @param id its packed id
@@ -1767,6 +1781,9 @@ u64 Ns(const struct timespec &t, bool now) {
  * @return 0 or an errno
  */
 int Truncate(const std::string &path, u64 id, u64 size) {
+  // A shrink zeroes the boundary page's tail and a growth may write pages:
+  // bytes a node holds unsynced, like a write's (see NoteUnsynced).
+  NoteUnsynced(id);
   auto t = g_cfs->AsyncTruncate(path, size, id, 0);
   t.Wait();
   const int rc = Errno(t->GetReturnCode());
@@ -2594,6 +2611,7 @@ int FlushWritten(Handle *h) {
 void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  NoteUnsynced(h->id);
   if (h->append && size > 0) {
     const int rc = ReserveAppend(h, size, &off);
     if (rc != 0) {
