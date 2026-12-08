@@ -47,10 +47,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -61,7 +59,6 @@
 #include <thread>
 #include <vector>
 
-#include "clio_cte/core/core_client.h"
 #include "clio_cte/single_fs/fs.h"
 #include "clio_cte/shm_singlefs/data_cache.h"
 #include "clio_ctp/introspect/system_info.h"
@@ -161,45 +158,6 @@ void DumpLog(const std::string &log) {
 }
 
 /**
- * Print the "[timing]" lines a child wrote to its log, so a passing run's
- * output still shows where its time went.
- * @param log the child's log file
- */
-void EchoTimingLines(const std::string &log) {
-  std::ifstream in(log);
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.rfind("[timing]", 0) == 0) std::cout << "  " << line << std::endl;
-  }
-}
-
-/**
- * TEMP (#1490): time 200 sequential metadata round trips to the runtime
- * (GetBlobSize of a missing blob: no bdev I/O) and log p50/p90/max.
- * @param where label for the log line
- */
-void ProbeRoundTrips(const char *where) {
-  clio::cte::core::Client core(clio::cte::core::kCtePoolId);
-  auto t = core.AsyncGetOrCreateTag("sfs_rt_probe");
-  t.Wait();
-  const clio::cte::core::TagId tag = t->tag_id_;
-  std::vector<double> us;
-  for (int i = 0; i < 200; ++i) {
-    const auto t0 = std::chrono::steady_clock::now();
-    u64 size = 0;
-    (void)core.GetBlobSize(tag, "missing", &size,
-                           clio::run::PoolQuery::Local());
-    us.push_back(std::chrono::duration<double, std::micro>(
-                     std::chrono::steady_clock::now() - t0)
-                     .count());
-  }
-  std::sort(us.begin(), us.end());
-  std::printf("[timing] %s round trips: p50 %.0f us, p90 %.0f us, max %.0f us\n",
-              where, us[100], us[180], us[199]);
-  std::fflush(stdout);
-}
-
-/**
  * Run a phase in a child process.
  * @param kill_after_ms > 0: SIGKILL the child after this long
  * @return its exit code (0 when killed as planned)
@@ -224,12 +182,12 @@ int RunPhase(const std::string &phase, const fs::path &work,
     rc = RunToCompletion(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log, 600);
   }
   ctp::SystemInfo::Unsetenv(kPhaseEnv);
+  // Printed for passing runs too, so CI logs show where the time went.
   std::cout << "  [timing] phase " << phase << ": "
             << std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - t0)
                    .count()
             << " ms" << std::endl;
-  EchoTimingLines(log);
   if (rc != 0) DumpLog(log);
   return rc;
 }
@@ -462,7 +420,6 @@ void PhaseDir() {
   {
     sfs::Fs f(Opts());
     CHK(MountFs(f) == 0);
-    ProbeRoundTrips("dir");
     d = Make(f, sfs::kRootIno, "big", sfs::kTypeDir);
     for (int i = 0; i < kDirFiles; ++i) {
       CHK(Make(f, d, "n" + std::to_string(i), sfs::kTypeFile) != 0);
@@ -495,7 +452,6 @@ constexpr int kEvictFiles = 4000;
 void PhaseEvict() {
   sfs::Fs f(Opts(256u << 10));  // 256 KiB of items
   CHK(MountFs(f) == 0);
-  ProbeRoundTrips("evict");
   const u64 d = Make(f, sfs::kRootIno, "e", sfs::kTypeDir);
   for (int i = 0; i < kEvictFiles; ++i) {
     const u64 ino = Make(f, d, "x" + std::to_string(i), sfs::kTypeFile);
