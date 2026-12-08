@@ -2150,6 +2150,17 @@ class Runtime : public clio::run::Container {
    */
   clio::run::u64 FileSize(const InodeState &fi);
   /**
+   * Whether a size raise to `end` of an inode this container is home for
+   * would change nothing: its co-located stream already reports at least
+   * `end` (see clio::cte::stream::Runtime::SizeCovers).
+   * @param fi the inode
+   * @param end the size to raise to
+   * @param size receives the stream's size when known
+   * @return true when the raise can skip the stream
+   */
+  bool StreamCovers(const InodeState &fi, clio::run::u64 end,
+                    clio::run::u64 *size);
+  /**
    * Where a file page's blob operations go: the container of the core
    * owner of that page (its live stand-in while the owner's node is down),
    * on the chain this module composes over. Every node reaches a page
@@ -2237,6 +2248,20 @@ class Runtime : public clio::run::Container {
    * @param task the write
    */
   clio::run::TaskResume WriteLocal(clio::run::shared_ptr<WriteTask> &task);
+  /**
+   * Whether a write ending at `end` needs no size update at the inode's
+   * remote home: this container holds a live leased copy of the inode whose
+   * size is at least `end`. Every size the home acknowledged reached the copy
+   * before that ack (#1452), and a shrink reaches it before any page is cut
+   * (InodeTruncate), so a write whose pages landed inside it is covered.
+   * CLIO_HFS_SKIP_COVERED_SIZE=0 turns it off.
+   * @param packed the inode
+   * @param end the write's end offset
+   * @param size receives the copy's size (when there is a live copy)
+   * @return true when the write may skip AdvanceSize
+   */
+  bool CopyCovers(clio::run::u64 packed, clio::run::u64 end,
+                  clio::run::u64 *size);
   /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag

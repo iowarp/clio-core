@@ -6,6 +6,15 @@ eyebrow: Docs · Context FS
 lede: Context FS is three layers of code: a client library shared by the FUSE daemon and the interceptors, the filesystem and stream modules in the runtime, and the CTE underneath. This page names the pieces and what each owns. The Filesystem and FUSE design page covers every operation and the consistency model in depth.
 facts: Modules | filesystem, stream ; Daemon | clio_cte_fuse ; Page size | 1 MiB blobs ; Directory block split | 1024 entries
 -->
+<div class="callout">
+  <p>This page describes the default backend. <code>CLIO_FS_BACKEND</code>
+  selects four others with different structures:
+  <a href="/modules/hash-fs.html">hash_fs</a>,
+  <a href="/modules/shm-hashfs.html">shm_hashfs</a>,
+  <a href="/modules/single-fs.html">single_fs</a> and
+  <a href="/modules/shm-singlefs.html">shm_singlefs</a>, compared on
+  <a href="/design/fs-backends.html">Filesystem backends</a>.</p>
+</div>
 <h2 id="pieces">The pieces</h2>
 <figure class="diagram">
   <svg viewBox="0 0 860 380" role="img" aria-label="Context FS layers: entry points, the shared client library, the filesystem and stream modules, and the CTE chain">

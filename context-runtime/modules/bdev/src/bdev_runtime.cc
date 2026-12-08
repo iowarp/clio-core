@@ -460,9 +460,13 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
   const clio::run::u64 size = *static_cast<clio::run::u64 *>(in);
   clio::run::Worker *worker = CLIO_CUR_WORKER;
   const int worker_id = (worker != nullptr) ? static_cast<int>(worker->GetId()) : 0;
+  const std::shared_ptr<BdevTransport> transport = Transport();
+  if (!transport) {
+    return false;  // destroyed: the task path reports the error
+  }
   std::vector<Block> local_blocks;
-  if (!transport_->AllocateBlocks(static_cast<size_t>(size), worker_id,
-                                  local_blocks)) {
+  if (!transport->AllocateBlocks(static_cast<size_t>(size), worker_id,
+                                 local_blocks)) {
     return false;  // ENOSPC etc. — task-path fallback owns error reporting
   }
   for (const auto &b : local_blocks) {
@@ -486,25 +490,29 @@ clio::run::TaskResume Runtime::AllocateBlocks(clio::run::shared_ptr<AllocateBloc
   int worker_id = (worker != nullptr) ? static_cast<int>(worker->GetId()) : 0;
   std::vector<Block> local_blocks;
 
+  // Held until this allocation finishes, even if the pool is destroyed
+  // meanwhile (see transport_).
+  const std::shared_ptr<BdevTransport> transport = Transport();
   clio::run::u64 need = 0;
-  if (!transport_->AllocateBlocksDeferred(task->size_, worker_id, local_blocks,
-                                          &need)) {
+  if (!transport ||
+      !transport->AllocateBlocksDeferred(task->size_, worker_id, local_blocks,
+                                         &need)) {
     task->blocks_.clear();
     task->return_code_ = 1;
     CLIO_CO_RETURN;
   }
   if (need != 0) {
     // Growing the backing file (fallocate) can take seconds: off the worker.
-    BdevTransport *t = transport_.get();
     auto job = BlockingOffload::Get().Submit(
-        [t, need] { return t->EnsureBacked(need) ? 0 : 1; }, "bdev grow");
+        [t = transport, need] { return t->EnsureBacked(need) ? 0 : 1; },
+        "bdev grow");
     while (!job->done.load(std::memory_order_acquire)) {
       CLIO_CO_AWAIT(clio::run::yield(kOffloadPollUs));
     }
     // Resumed possibly on another worker: free into the current one's list.
     clio::run::Worker *now = CLIO_CUR_WORKER;
     const int wid = now != nullptr ? static_cast<int>(now->GetId()) : 0;
-    transport_->FinishAllocate(job->rc == 0, wid, local_blocks);
+    transport->FinishAllocate(job->rc == 0, wid, local_blocks);
     if (job->rc != 0) {
       task->blocks_.clear();
       task->return_code_ = 1;
@@ -536,7 +544,12 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
     local_blocks.push_back(task->blocks_[i]);
   }
 
-  transport_->FreeBlocks(worker_id, local_blocks);
+  const std::shared_ptr<BdevTransport> transport = Transport();
+  if (!transport) {
+    task->return_code_ = 1;  // destroyed: the blocks went with it
+    CLIO_CO_RETURN;
+  }
+  transport->FreeBlocks(worker_id, local_blocks);
 
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -638,8 +651,10 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     CLIO_CO_RETURN;
   }
 
-  if (transport_) {
-    CLIO_CO_AWAIT(transport_->WriteBlocks(ctp::ipc::FullPtr<WriteTask>(task.get())));
+  // Held until this write finishes, even if the pool is destroyed meanwhile.
+  const std::shared_ptr<BdevTransport> transport = Transport();
+  if (transport) {
+    CLIO_CO_AWAIT(transport->WriteBlocks(ctp::ipc::FullPtr<WriteTask>(task.get())));
     total_writes_.fetch_add(1);
     total_bytes_written_.fetch_add(task->bytes_written_);
     TraceIo(task->bytes_written_, true);
@@ -671,8 +686,10 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
   CLIO_CO_RETURN;
   }
 
-  if (transport_) {
-    CLIO_CO_AWAIT(transport_->ReadBlocks(ctp::ipc::FullPtr<ReadTask>(task.get())));
+  // Held until this read finishes, even if the pool is destroyed meanwhile.
+  const std::shared_ptr<BdevTransport> transport = Transport();
+  if (transport) {
+    CLIO_CO_AWAIT(transport->ReadBlocks(ctp::ipc::FullPtr<ReadTask>(task.get())));
     total_reads_.fetch_add(1);
     total_bytes_read_.fetch_add(task->bytes_read_);
     if (throttle_mbps_ > 0.0) {
@@ -717,9 +734,9 @@ clio::run::TaskResume Runtime::GetStats(clio::run::shared_ptr<GetStatsTask> &tas
   task->metrics_.write_latency_us_ = write_wall_us;
   task->metrics_.iops_ = perf_metrics_.iops_;
 
-  if (transport_) {
-    task->remaining_size_ = transport_->GetRemainingSize();
-    task->total_size_ = transport_->GetCapacity();
+  if (const std::shared_ptr<BdevTransport> transport = Transport()) {
+    task->remaining_size_ = transport->GetRemainingSize();
+    task->total_size_ = transport->GetCapacity();
   } else {
     task->remaining_size_ = 0;
     task->total_size_ = 0;
@@ -770,9 +787,8 @@ clio::run::TaskResume Runtime::SetLifespan(
 clio::run::TaskResume Runtime::FlushAllocLog(
     clio::run::shared_ptr<FlushAllocLogTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (transport_) {
+  if (std::shared_ptr<BdevTransport> t = Transport()) {
     // fsyncs the allocator log: off the worker (see BlockingOffload).
-    BdevTransport *t = transport_.get();
     auto job = BlockingOffload::Get().Submit([t] {
       t->FlushAllocLog();
       return 0;
@@ -788,14 +804,14 @@ clio::run::TaskResume Runtime::FlushAllocLog(
 
 clio::run::TaskResume Runtime::Sync(clio::run::shared_ptr<SyncTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (!transport_) {
+  std::shared_ptr<BdevTransport> t = Transport();
+  if (!t) {
     task->return_code_ = 0;
     CLIO_CO_RETURN;
   }
   {
     // fdatasync of a large tier file: seconds to over a minute under load.
     // Never on the worker (see BlockingOffload).
-    BdevTransport *t = transport_.get();
     auto job = BlockingOffload::Get().Submit(
         [t] { return t->Sync() ? 0 : 1; }, "bdev sync");
     while (!job->done.load(std::memory_order_acquire)) {
@@ -846,8 +862,9 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     pk.pack_map(16);
     pk.pack("pool_name");              pk.pack(pool_name_);
     pk.pack("bdev_type");              pk.pack(static_cast<clio::run::u32>(bdev_type_));
-    pk.pack("total_capacity");         pk.pack(transport_ ? transport_->GetCapacity() : 0);
-    pk.pack("remaining_capacity");     pk.pack(transport_ ? transport_->GetRemainingSize() : 0);
+    const std::shared_ptr<BdevTransport> transport = Transport();
+    pk.pack("total_capacity");         pk.pack(transport ? transport->GetCapacity() : 0);
+    pk.pack("remaining_capacity");     pk.pack(transport ? transport->GetRemainingSize() : 0);
     pk.pack("read_bandwidth_mbps");    pk.pack(read_bw);
     pk.pack("write_bandwidth_mbps");   pk.pack(write_bw);
     pk.pack("read_latency_us");        pk.pack(static_cast<double>(read_wall_us));
@@ -1087,15 +1104,26 @@ void Runtime::StopHealthPolling() {
   if (health_poll_thread_.joinable()) {
     health_poll_thread_.join();
   }
-  if (transport_) {
-    // Retract the direct entries BEFORE tearing down the transport they
-    // point at (no-ops if this pool never registered them).
+  std::shared_ptr<BdevTransport> released;
+  {
+    std::lock_guard<std::mutex> lock(transport_mu_);
+    released.swap(transport_);
+  }
+  if (released) {
+    // Retract the direct entries BEFORE the transport they point at can go
+    // (no-ops if this pool never registered them).
     clio_direct_read_unregister(pool_id_.ToU64());
     clio_direct_write_unregister(pool_id_.ToU64());
     clio_direct_dev_base_unregister(pool_id_.ToU64());
-    transport_->Destroy();
-    transport_.reset();
   }
+  // Not destroyed here: a Write, Read or allocation still running on another
+  // worker holds its own reference, and the transport is destroyed when the
+  // last of those releases it. Destroying it now freed memory under them.
+}
+
+std::shared_ptr<BdevTransport> Runtime::Transport() const {
+  std::lock_guard<std::mutex> lock(transport_mu_);
+  return transport_;
 }
 
 // ---------------------------------------------------------------------------

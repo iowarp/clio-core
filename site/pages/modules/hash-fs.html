@@ -1,0 +1,378 @@
+<!--
+title: hash_fs
+heading: hash_fs: <em>hashed homes, the kernel as the cache.</em>
+description: The hash_fs module, the distributed FUSE filesystem with no metadata server and no shared memory: its inode records, extendible-hash directory blocks and block logs, how each runtime container budgets memory, which CTE and stream calls make it durable, where every item lives in a cluster, and the daemon leases that let the kernel cache names and attributes.
+eyebrow: Modules · Files and streams
+lede: hash_fs is the distributed namespace behind CLIO_FS_BACKEND=hash. Every directory block, inode and page has one home container chosen by a hash, which is the only writer of that item. The FUSE daemon keeps no namespace of its own; the kernel caches names and attributes under leases that the homes revoke before a change is acknowledged.
+facts: Library | clio_cte_hash_fs ; Pool name | clio_cte_hash_fs (CLIO_HFS_POOL) ; Backend | CLIO_FS_BACKEND=hash (Linux) ; Build option | CLIO_CTE_ENABLE_HASH_FS (ON) ; Source | context-transfer-engine/hash_fs
+-->
+<h2>What it is</h2>
+<p>hash_fs started as a copy of the <a href="/modules/filesystem.html">filesystem
+module</a> and keeps its storage model: directory blocks split by extendible
+hashing, inode records as tag attributes, 1 MiB page blobs and sizes in the
+<a href="/modules/stream.html">stream module</a>. What it removed is
+everything the client side kept in shared memory. hash_fs has no attribute
+mirror, no namespace segment, no size table and no directory-generation
+table. The kernel's dentry, attribute and page caches are the client cache,
+and a lease protocol between each runtime container and each FUSE daemon
+keeps them exact.</p>
+<ul>
+  <li><strong>Runtime side</strong>: one hash_fs container per node. Path
+  operations go to the local container, which resolves the path from its
+  copies of directory blocks and sends changes to the items' homes.</li>
+  <li><strong>FUSE side</strong>: <code>clio_cte_fuse</code> with
+  <code>CLIO_FS_BACKEND=hash</code> runs a low-level libfuse session. Every
+  callback is one hash_fs task to the local container, including reads and
+  writes.</li>
+  <li><strong>Storage</strong>: CTE tags and blobs only, at
+  <code>next_pool_id</code> (pages, xattrs, system records) and
+  <code>meta_pool_id</code> (directory blocks).</li>
+</ul>
+<p><a href="/modules/shm-hashfs.html">shm_hashfs</a> is the same module with
+the file data path moved into the FUSE daemon. The
+<a href="/design/fs-backends.html">filesystem backends</a> page compares the
+four FUSE filesystems.</p>
+
+<h2>Composing and mounting it</h2>
+<p>hash_fs is a pool. Compose it after the chain and the stream pool, then
+mount. The shipped <code>clio_default.yaml</code> composes the
+<code>clio_cte_filesystem</code> module at 560.0 instead; to run hash_fs,
+change that entry's <code>mod_name</code> and <code>pool_name</code> as below.
+The <code>clio_fs_suite</code> test harness composes it the same way.</p>
+<pre data-label="yaml">
+compose:
+  # ... bdevs, cores, replication, write-back, shm cache (568.0) ...
+  - mod_name: clio_cte_stream
+    pool_name: clio_cte_stream
+    pool_query: local
+    pool_id: "565.0"
+    next_pool_id: "568.0"
+    staging_pool_id: "561.0"
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
+    pool_query: local
+    pool_id: "560.0"
+    next_pool_id: "568.0"      # required: pages, xattrs, system records
+    meta_pool_id: "561.0"      # directory blocks below the caches (optional)
+    stream_pool_id: "565.0"
+    # metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"  (stream log only)
+    # dir_split_entries: 1024
+    # dir_log_compact_bytes: 256KB
+    # case_insensitive: false
+</pre>
+<pre data-label="bash">
+CLIO_FS_BACKEND=hash clio_cte_fuse /mnt/clio
+</pre>
+<p>The daemon finds the pool by the name <code>clio_cte_hash_fs</code>, or
+by <code>CLIO_HFS_POOL</code> (a name or a <code>major.minor</code> id). It
+creates nothing.</p>
+
+<h2 id="structures">Data structures</h2>
+<figure class="diagram">
+  <svg viewBox="0 0 860 420" role="img" aria-label="hash_fs storage: a directory tag with its inode record and d.k block blobs made of image and delta frames, a file tag with its inode record and 1 MiB page blobs, the stream size, the xattr store and the system tag">
+    <defs><marker id="hf0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+    <rect class="box" x="20" y="20" width="400" height="290" rx="10" stroke-dasharray="6 5"/>
+    <text class="title" x="32" y="44">Tag of directory /a (id = inode number)</text><text class="muted" x="32" y="62">at meta_pool_id; record at next_pool_id</text>
+    <rect class="box alt" x="36" y="74" width="368" height="44" rx="8"/><text class="title" x="48" y="94">~i · inode record "CFI2"</text><text class="muted" x="48" y="110">tag xattr: type, mode, owner, times, nlink, parent</text>
+    <rect class="box hl" x="36" y="130" width="368" height="100" rx="8"/><text class="title" x="48" y="150">blob d.0 · block log</text>
+    <text class="muted" x="48" y="170">[CLG1 · Image] whole block: rows name → id, type, state</text>
+    <text class="muted" x="48" y="186">[CLG1 · Deltas] one commit's row changes</text>
+    <text class="muted" x="48" y="202">[CLG1 · Deltas] ...  (≤ 32 frames or 256 KiB,</text>
+    <text class="muted" x="48" y="218">then rewritten as one image)</text>
+    <rect class="box hl" x="36" y="240" width="176" height="56" rx="8"/><text class="title" x="48" y="262">blob d.1</text><text class="muted" x="48" y="280">split off d.0 by bit 0</text>
+    <rect class="box hl" x="228" y="240" width="176" height="56" rx="8"/><text class="title" x="240" y="262">blob d.2 ...</text><text class="muted" x="240" y="280">up to 2^24 blocks</text>
+    <rect class="box" x="440" y="20" width="400" height="290" rx="10" stroke-dasharray="6 5"/>
+    <text class="title" x="452" y="44">Tag of file /a/x</text><text class="muted" x="452" y="62">at next_pool_id (the data chain)</text>
+    <rect class="box alt" x="456" y="74" width="368" height="44" rx="8"/><text class="title" x="468" y="94">~i · inode record "CFI2"</text><text class="muted" x="468" y="110">tag xattr: attributes, size snapshot, flags</text>
+    <rect class="box hl" x="456" y="130" width="84" height="46" rx="8"/><text class="title" x="468" y="158">"0"</text>
+    <rect class="box hl" x="550" y="130" width="84" height="46" rx="8"/><text class="title" x="562" y="158">"1"</text>
+    <rect class="box" x="644" y="130" width="84" height="46" rx="8" stroke-dasharray="4 4"/><text class="muted" x="656" y="158">hole</text>
+    <rect class="box hl" x="738" y="130" width="84" height="46" rx="8"/><text class="title" x="750" y="158">"3"</text>
+    <text class="muted" x="456" y="196">1 MiB page blobs named by index; each page</text><text class="muted" x="456" y="212">owned by hash(tag, page) mod N</text>
+    <rect class="box alt" x="456" y="236" width="368" height="60" rx="8"/><text class="title" x="468" y="258">Stream (pool 565.0)</text><text class="muted" x="468" y="278">authoritative logical size, at the inode's home</text>
+    <path class="edge hl" d="M404,170 L454,96" marker-end="url(#hf0)"/>
+    <rect class="box" x="20" y="330" width="400" height="74" rx="8"/><text class="title" x="32" y="354">_clio_hfs_xattr_store</text><text class="muted" x="32" y="374">one blob per inode, named by its packed id:</text><text class="muted" x="32" y="390">[u32 nlen][name][u32 vlen][value] ...</text>
+    <rect class="box" x="440" y="330" width="400" height="74" rx="8"/><text class="title" x="452" y="354">_clio_hfs_sys</text><text class="muted" x="452" y="374">xattr ~ids.&lt;c&gt;: each container's id reservation</text><text class="muted" x="452" y="390">blob orphans.&lt;c&gt;: unlinked-while-open inodes</text>
+  </svg>
+  <figcaption>Everything hash_fs stores is CTE tags, tag attributes and blobs.
+  A name row only points at an inode id, so a hard link is a second row and a
+  directory rename moves one row.</figcaption>
+</figure>
+<div class="table-wrap"><table>
+  <thead><tr><th>Structure</th><th>Where</th><th>Format and size</th></tr></thead>
+  <tbody>
+    <tr><td>Inode record</td><td>Tag attribute <code>~i</code> of the inode's own tag, held by its home</td><td>Magic <code>CFI2</code>; type, nlink, mode, uid, gid, atime/mtime/ctime (ns), symlink target, flags (orphan 1, has-xattrs 2, fresh 4), logical-size snapshot, writer container, a directory's parent id and name key, a persisted push sequence. Variable-length little-endian; no fixed size. <code>CFI1</code> records are refused.</td></tr>
+    <tr><td>Name row</td><td>In a directory block</td><td><code>InodeRow</code>: inode id, type, spelling (empty when it equals the key), state: live 0, pending 1 (reserved, invisible), leaving 2 (visible, frozen).</td></tr>
+    <tr><td>Directory block</td><td>Blob <code>d.&lt;k&gt;</code> in the directory's tag</td><td>Magic <code>CIT1</code>: directory, index, birth depth, depth, version, mtime, seal, rows. The durable image drops pending rows and writes leaving rows as live, so a crash aborts any half-done multi-step operation.</td></tr>
+    <tr><td>Block log frame</td><td>Inside each <code>d.&lt;k&gt;</code> blob</td><td>16-byte header <code>[u32 "CLG1"][u32 kind][u32 len][u32 FNV-1a]</code>, then the payload. Kind 1 is a whole image, kind 2 one commit's deltas. Replay takes the last valid image and applies deltas up to the first torn or out-of-sequence frame. Rewritten as one image past <code>dir_log_compact_bytes</code> (256 KiB), at 32 frames, and on create, split or seal.</td></tr>
+    <tr><td>Page blob</td><td>Blob <code>"&lt;page index&gt;"</code> in the file's tag</td><td>1 MiB pages (<code>kFsPageSize</code>). A missing page within the size is a hole. Puts preallocate twice the written extent, between 8 KiB and 64 KiB (<code>CLIO_CFS_PREALLOC</code> sets a flat value).</td></tr>
+    <tr><td>Logical size</td><td>Stream pool, stream home = inode home</td><td>Raised by writes (<code>kMax</code>), set by truncate, reserved by appends. The record's snapshot is only used to reconcile after a restart.</td></tr>
+    <tr><td>Extended attributes</td><td>One blob per inode in <code>_clio_hfs_xattr_store</code></td><td>Repeated <code>[u32 nlen][name][u32 vlen][value]</code>. Kept out of the file's tag so they never count toward its size.</td></tr>
+    <tr><td>Id reservation</td><td>Tag attribute <code>~ids.&lt;container&gt;</code> of <code>_clio_hfs_sys</code></td><td>A u32 high-water mark. Ids are reserved durably ahead of use, so a restart never reissues one.</td></tr>
+    <tr><td>Orphan list</td><td>Blob <code>orphans.&lt;container&gt;</code> of <code>_clio_hfs_sys</code></td><td>u32 count, then u64 ids of inodes unlinked while open.</td></tr>
+    <tr><td>Published name</td><td>The inode's CTE tag name</td><td><code>&lt;leaf&gt;/&lt;packed id&gt;</code>, published in batches after namespace changes so tag queries and the indexer see file names. Eventually consistent; the blocks are the authority.</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Directory blocks: extendible hashing</h3>
+<p>A name's key is its spelling, or its Unicode simple case fold when the
+volume is <code>case_insensitive</code> (1428 fold pairs from Unicode
+15.0.0, version recorded on the root). The key's hash is FNV-1a followed by
+a splitmix64 mix. Block 0 starts at depth 0 and holds every name. A block
+over <code>dir_split_entries</code> rows (default 1024, at least 16) at
+depth <em>d</em> splits: rows whose hash has bit <em>d</em> set move to block
+<em>k</em> + 2<sup><em>d</em></sup>. A lookup walks down from block 0 by the
+hash bits, so no block directory has to be kept consistent. Blocks never
+merge, and the depth stops at 24.</p>
+<p>A readdir offset is the bit-reversed hash shifted to 63 bits (0, 1 and 2
+are reserved for the start, <code>.</code> and <code>..</code>). Each block
+therefore covers one contiguous offset range, offsets are the same in every
+process and across opens, and <code>seekdir</code> works across splits.</p>
+
+<h2 id="memory">Memory</h2>
+<div class="table-wrap"><table>
+  <thead><tr><th>Process</th><th>Holds</th><th>Bound</th></tr></thead>
+  <tbody>
+    <tr><td>Runtime, each hash_fs container</td><td>The directory blocks and inodes it is home for (the one writable copy), copies of blocks and inodes homed elsewhere, open handles, the holders and leases of each item</td><td>Home items: <code>CLIO_HASH_FS_CACHE_MB</code>, default 256 MiB per container. Copies: dropped when unused for one lease period.</td></tr>
+    <tr><td>FUSE daemon</td><td>An inode-to-parent-and-name map (paths are rebuilt from it), per-inode lease state, the whole listing of each open directory handle, per-file sticky data errors</td><td>No budget; the kernel's references bound it</td></tr>
+    <tr><td>Kernel</td><td>Dentries, negative dentries (one-container volumes), attributes, page cache</td><td>Lease-limited timeouts</td></tr>
+    <tr><td>Shared memory</td><td>Only the per-call IPC buffer that carries a Read or Write task's bytes</td><td>The call's size</td></tr>
+  </tbody>
+</table></div>
+<p>The home budget is a soft target. Every 1 s at most, the container evicts
+least-recently-used home items down to 90% of the budget. An item is
+evictable only when it is clean (its blob or record holds every change),
+idle for 5 s, has nothing in flight and no live holder lease. It is reloaded
+from its blob or record on the next access. The charge per block is the
+slot plus 128 bytes, plus about 96 bytes per row and per holder; per inode
+the state plus 96 bytes, its strings and 96 bytes per holder. When nothing is
+evictable, memory goes over the budget; no operation is refused. There is no
+fixed table to fill: blocks split instead, bounded by depth 24 and RAM.
+<code>CLIO_HASH_FS_CACHE_MB=0</code> evicts every clean idle item.</p>
+
+<h2 id="cte">How it uses the CTE</h2>
+<dl class="notes">
+  <dt>Pools</dt>
+  <dd><code>next_pool_id</code> (required) carries file pages, inode records,
+  xattrs and the system tag, normally the chain top (568.0).
+  <code>meta_pool_id</code> (default: <code>next_pool_id</code>) carries the
+  directory-block blobs. Pointing it at the persistent core, or the
+  replication module over it, makes each commit one durable put that no
+  cache copies first, and a full store an <code>ENOSPC</code>. The stream
+  pool holds sizes; unset, hash_fs creates one named
+  <code>&lt;pool_name&gt;_stream</code> one minor above its own id, logging
+  to <code>&lt;metadata_log_path&gt;.stream</code>.</dd>
+  <dt>Calls</dt>
+  <dd><code>PutBlob</code>, <code>GetBlob</code>, <code>GetBlobSize</code>,
+  <code>DelBlob</code> and <code>TruncateBlob</code> on pages and blocks;
+  <code>TagSetXattr</code>, <code>TagGetXattr</code> and
+  <code>TagDelXattr</code> for records and id reservations;
+  <code>MultiDelTag</code> to purge dead files; <code>SyncTag</code> for
+  fsync; <code>UpdateTagNames</code> to publish names;
+  <code>ListLocalBlobs</code> at restart. <code>MultiPutBlob</code> is not
+  used.</dd>
+  <dt>Redundancy</dt>
+  <dd>From the chain below. hash_fs keeps no standby copy of its own; compose
+  the <a href="/modules/replication.html">replication module</a> to keep a
+  dead node's directories and records reachable (it mirrors blobs and tag
+  attributes to successors). Without it they are unavailable until the node
+  returns.</dd>
+</dl>
+
+<h3>When a change is durable</h3>
+<ul>
+  <li><strong>Directory change</strong>: acknowledged once its delta frame
+  is in the CTE at <code>meta_pool_id</code>. Changes that arrive while a
+  block's commit is in flight share the next one (group commit).</li>
+  <li><strong>Inode change</strong>: the record is stored, and pushed to
+  every container caching it, before the operation returns.</li>
+  <li><strong>Data write</strong>: the local container puts each page into
+  the chain and raises the size at the inode's home before the task returns.
+  Where the bytes are at that moment is the chain's business: with the shm
+  cache in data mode they are in its segment until its flusher lands them,
+  so only fsync promises the persistent tier.</li>
+  <li><strong>fsync</strong> (<code>SyncDurable</code>): <code>SyncTag</code>
+  of the file's tag through the chain (caches flush, replicas catch up,
+  devices sync), then a stream <code>kSync</code> of the size at the inode's
+  home, then <code>SyncTag</code> of the parent directory's tag. It returns
+  <code>EIO</code> when no core container was reached or a node holding
+  unsynced writes died. fsync no longer broadcasts <code>SyncMeta</code>,
+  which now only syncs the system tag.</li>
+</ul>
+
+<h3>Restart and failover</h3>
+<ul>
+  <li>A restarting container loads its id reservation and orphan list,
+  destroys the orphans (handles do not survive), reconciles restored stream
+  sizes with inode records, checks the volume's case flag and republishes
+  the tag names of its blocks. Blocks and inodes then load lazily from their
+  blobs and records.</li>
+  <li>A home that reloads a block jumps its version by 2<sup>32</sup>, so a
+  cached copy that was ahead of the blob cannot pass as current, and resyncs
+  holders it no longer knows.</li>
+  <li>While a home's node is dead its first live successor serves its items
+  from the CTE; loads wait up to 15 s for an unresponsive home first. A
+  returning home takes back the newer copy from the stand-in.</li>
+</ul>
+
+<h2 id="namespace">Namespace</h2>
+<h3>Ids and homes</h3>
+<p>Every file, directory and symlink is a CTE tag, and its packed 64-bit tag
+id is the inode number. A container-minted id has major
+<code>0x40000000 | 0x20000000 | minter &lt;&lt; 16 | home</code> and a
+per-container counter as minor; client-minted ids (batched creates) set
+<code>0x80000000</code>. The root is <code>0x3FFFFFFF.1</code>. The home is
+part of the id, so it never moves.</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>Item</th><th>Home</th></tr></thead>
+  <tbody>
+    <tr><td>Directory block <em>k</em></td><td><code>BlobHash(directory id, "d.k") mod N</code>, then CTE failover. A small directory lives on one node; a large one spreads block by block.</td></tr>
+    <tr><td>File created and opened on a multi-node volume</td><td>The home of the block its name goes in. One request to that home creates the inode, opens it and inserts the name. <code>CLIO_FS_COMBINED_CREATE=0</code> restores the two-step create; <code>CLIO_HASH_FS_LOCAL_INODE_HOME=1</code> homes it on the creating node instead.</td></tr>
+    <tr><td>Any other new inode</td><td>FNV-1a of its full path at creation, mod N. A later rename does not move it.</td></tr>
+    <tr><td>Root</td><td>A mix of its id, mod N</td></tr>
+    <tr><td>Logical size</td><td>The stream at the inode's home</td></tr>
+    <tr><td>Open handle</td><td>The inode's home</td></tr>
+    <tr><td>Page <em>p</em></td><td><code>BlobHash(tag, p) mod N</code>, then failover: one large file spreads over every node</td></tr>
+  </tbody>
+</table></div>
+<p>There is no metadata server and no coordinator. Path requests go to the
+local container, which walks the path through its copies of the blocks; a
+copy it lacks is fetched once from the home, which registers it as a
+holder.</p>
+
+<h3>Coherence: two levels of lease</h3>
+<ul>
+  <li><strong>Between containers.</strong> The home is the only writer of
+  each block and inode. It bumps the version and pushes the delta or new
+  attributes to every holder before acknowledging; a holder whose version
+  does not match drops its copy and refetches. A copy is trusted for 10 s;
+  multi-node volumes renew live copies in the background every 2 s
+  (<code>CLIO_FS_LEASE_RENEW=0</code> turns that off). A home that cannot
+  reach a holder waits out its lease plus 2 s of slack, so a partitioned node
+  delays a change rather than serving a stale name.</li>
+  <li><strong>Between a container and FUSE daemons.</strong> A daemon's
+  lookup or getattr takes a lease: attribute (an inode, and a directory's
+  listing), entries (every name in a directory, including negative ones) or
+  one name, for at most 10 s. A change is acknowledged only after every
+  leasing daemon has acknowledged the revoke or its lease has run out
+  (revoke-before-ack). Revokes travel back on a long-poll
+  <code>LeasePoll</code> task, and the daemon turns them into
+  <code>notify_inval_inode</code> and entry invalidations. The daemon that
+  made the change does not have to acknowledge it
+  (<code>CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1</code>, the default); its kernel
+  takes the change from the reply.</li>
+</ul>
+<p>So names, listings, sizes, modes, mtimes and xattrs are exact on every
+node when a change returns. One relaxation: a create, unlink or rename in a
+directory does not wait for other daemons to drop the directory's cached
+attributes, so another node can report the directory's old mtime and size
+for up to one lease (10 s).</p>
+
+<h3>Operations</h3>
+<dl class="notes">
+  <dt>create</dt>
+  <dd>Mint an id, store the inode record, then insert the name as an
+  exclusive insert at the block's home. Of racing creators exactly one
+  wins.</dd>
+  <dt>mkdir</dt>
+  <dd>Reserve the name as a pending row, create block 0 of the new directory
+  on its own home, then make the row live or roll back.</dd>
+  <dt>rename</dt>
+  <dd>Same directory and same key: a respell. A file: mark the source row
+  leaving, hold an extra link, insert at the destination (replacing a
+  non-directory), remove the source, drop the extra link. A directory also
+  walks parent pointers from the destination to refuse a move into its own
+  subtree (<code>EINVAL</code>) or under a moving ancestor
+  (<code>EBUSY</code>), and seals an empty directory it replaces. Crossing
+  renames get <code>EBUSY</code>, roll back and retry up to 400 times with a
+  random 20 µs to 2 ms back-off. Cross-shard renames run the same protocol
+  against different homes.</dd>
+  <dt>unlink</dt>
+  <dd>Remove the row, then drop a link at the inode's home. At zero links an
+  open file becomes an orphan (persisted in <code>orphans.&lt;c&gt;</code>)
+  and is destroyed at its last close. Dead files are purged by a drain every
+  20 ms that sends <code>MultiDelTag</code> to the owning containers.</dd>
+  <dt>link, symlink</dt>
+  <dd>A hard link raises the link count first, then inserts a second row with
+  the same id; directories get <code>EPERM</code>. A symlink is an inode
+  record whose target is stored in the record.</dd>
+  <dt>readdir</dt>
+  <dd><code>ReaddirRange</code> returns up to 8192 entries per call from a
+  stable offset, reading whole blocks; pending rows are hidden. The daemon
+  fetches the listing at <code>opendir</code>. A row in the middle of a
+  rename can appear under both names or neither.</dd>
+  <dt>appends</dt>
+  <dd>The FUSE daemon reserves the offset at the inode's home
+  (<code>AdvanceSize</code> with reserve set), which returns the old end.
+  hash_fs uses the stream pool for sizes only, not its deferred-append
+  staging.</dd>
+</dl>
+
+<h2 id="fuse">The FUSE daemon</h2>
+<ul>
+  <li>Low-level libfuse (<code>FUSE_USE_VERSION 35</code>), Linux only.
+  Parallel directory operations, asynchronous reads and symlink caching are
+  on; <code>readdirplus</code> and <code>AUTO_INVAL_DATA</code> are off.
+  <code>max_write</code> and <code>max_readahead</code> are 1 MiB.</li>
+  <li>Entry and attribute timeouts are the time left on the lease. Negative
+  dentries, cached listings and the kernel writeback cache are used only on
+  a one-container volume (<code>CLIO_HASH_FS_WRITEBACK_CACHE=0</code> turns
+  the last off). <code>keep_cache</code> is set on open only while the
+  attribute lease is held, which gives close-to-open.</li>
+  <li>Data: the daemon copies the bytes into an IPC buffer and sends a
+  <code>Write</code> or <code>Read</code> task to the local container, which
+  puts or gets each page through the chain at <code>next_pool_id</code>
+  (through the shm cache's flusher when 568.0 is the chain top) and, for a
+  write, raises the size at the inode's home before replying. With
+  <code>CLIO_HFS_SHARED_DIRECT_IO=1</code> (default), a write open of a file
+  another node is writing gets direct I/O, so concurrent shared-file writers
+  send one request per write; <code>CLIO_HFS_JOB_DIRECT_IO=1</code>
+  (default) extends that to ranks of a multi-node MPI or Slurm job.</li>
+  <li>Data errors are sticky: they surface on every later flush and
+  fsync.</li>
+</ul>
+
+<h2>Configuration</h2>
+<p>Compose keys (<code>FilesystemConfig</code> in
+<code>hash_fs_tasks.h</code>): <code>next_pool_id</code> (required),
+<code>meta_pool_id</code>, <code>stream_pool_id</code>,
+<code>metadata_log_path</code> (used only for the stream log
+<code>&lt;path&gt;.stream</code>), <code>dir_split_entries</code> (1024),
+<code>dir_log_compact_bytes</code> (256KB), <code>case_insensitive</code>
+(false, fixed at volume creation), <code>data_score</code> (-1.0, off) and
+<code>data_score_head_pages</code> (1). The environment variables, all
+documented in <code>clio_default.yaml</code>:</p>
+<dl class="notes">
+  <dt>CLIO_HFS_POOL</dt><dd>FUSE daemon: the pool, by name or id. Default <code>clio_cte_hash_fs</code>.</dd>
+  <dt>CLIO_HASH_FS_CACHE_MB</dt><dd>Runtime: home-item budget per container. Default 256.</dd>
+  <dt>CLIO_HASH_FS_LOCAL_INODE_HOME</dt><dd>Runtime: home a created-and-opened file on the creating node. Default 0.</dd>
+  <dt>CLIO_HASH_FS_LEASE_SKIP_ORIGIN</dt><dd>Runtime: a change does not wait for the revoke ack of the daemon it came from. Default 1.</dd>
+  <dt>CLIO_HFS_SKIP_COVERED_SIZE</dt><dd>Runtime: a write inside the size the writer's container holds in a live leased copy is acknowledged without a size round trip to the home. Default 1.</dd>
+  <dt>CLIO_HASH_FS_WRITEBACK_CACHE</dt><dd>FUSE daemon: the kernel writeback cache on a one-container volume. Default 1.</dd>
+  <dt>CLIO_HFS_SHARED_DIRECT_IO, CLIO_HFS_JOB_DIRECT_IO</dt><dd>FUSE daemon: direct I/O for files written from several nodes, and for multi-node job ranks. Default 1.</dd>
+  <dt>CLIO_HASH_FS_STATS_S</dt><dd>Both sides: log counters every N seconds. Default 0, off.</dd>
+</dl>
+
+<h2>Limits</h2>
+<ul>
+  <li>Linux only (the low-level session).</li>
+  <li>Inode records are tag attributes; their redundancy is whatever the
+  chain gives tag attributes (the replication module copies them).</li>
+  <li>Rename is a multi-step protocol. A crash in the middle of a file rename
+  can leave the file under both names as two consistent hard links; the
+  link count was raised first, so it is a leak, never a dangling name.</li>
+  <li>A directory splits to at most 2<sup>24</sup> blocks, and blocks never
+  merge.</li>
+  <li>Mutations can stall up to about 12 s behind an unreachable holder that
+  is not yet declared dead.</li>
+</ul>
+<div class="callout">
+  <p>Some comments in the source still describe the older design: the
+  <code>kSyncMeta</code> entry in <code>clio_mod.yaml</code> and the
+  <code>metadata_log_path</code> field comment mention a namespace log that
+  no longer exists, <code>FsDirQuery</code> in <code>fs_shard.h</code>
+  ("directory home = hash of its path") is unused, and the Monitor comment
+  says the FUSE adapter writes pages directly, which only
+  <a href="/modules/shm-hashfs.html">shm_hashfs</a> does. This page follows
+  the code.</p>
+</div>

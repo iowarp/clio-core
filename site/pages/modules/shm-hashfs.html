@@ -1,0 +1,167 @@
+<!--
+title: shm_hashfs
+heading: shm_hashfs: <em>hash_fs with the data path in the daemon.</em>
+description: shm_hashfs, the hash_fs backend whose file reads and writes run in the FUSE daemon against the node's shared-memory write-through cache: what it changes relative to hash_fs and what it reuses, its per-process pending-size table, how pages and sizes reach the CTE, close-to-open sizes, fsync, and what a crash of the daemon or the runtime loses.
+eyebrow: Modules · Files and streams
+lede: shm_hashfs is not a second filesystem. It is a client library that replaces one thing in a hash_fs mount, the file data path. Writes are copies into the node's shared-memory cache segment with no task, sizes are published at close, fsync and truncate, and every namespace operation, lease and inode is still hash_fs's.
+facts: Library | clio_cte_shm_hashfs (client only) ; Backend | CLIO_FS_BACKEND=shm_hash (Linux) ; Needs | a clio_cte_hash_fs pool whose next_pool_id is the shm cache (568.0) ; Build option | CLIO_CTE_ENABLE_SHM_HASHFS (ON) ; Source | context-transfer-engine/shm_hashfs
+-->
+<h2>How it relates to hash_fs</h2>
+<p>shm_hashfs has no runtime part, no pool and no shared-memory segment of its
+own. It is one class, <code>shm_hashfs::DataPath</code>, linked into the FUSE
+daemon. <code>CLIO_FS_BACKEND=shm_hash</code> runs the
+<a href="/modules/hash-fs.html">hash_fs</a> FUSE session unchanged and
+installs six hooks into it: bind, write, read, publish, adjust and
+truncated. Everything else is hash_fs:</p>
+<div class="table-wrap"><table>
+  <thead><tr><th></th><th>hash (hash_fs)</th><th>shm_hash (shm_hashfs)</th></tr></thead>
+  <tbody>
+    <tr><td>Lookup, create, readdir, rename, unlink, xattrs, setattr</td><td>hash_fs task to the local container</td><td>The same</td></tr>
+    <tr><td>Kernel caching and daemon leases</td><td>Leases revoked before a change is acknowledged</td><td>The same</td></tr>
+    <tr><td>Inodes, directory blocks, block logs, homes</td><td>hash_fs containers</td><td>The same</td></tr>
+    <tr><td><code>write()</code></td><td>Bytes copied into an IPC buffer, one <code>Write</code> task; the container puts the pages into the chain and raises the size at the inode's home before replying</td><td>Each page copied into the node's shm cache segment by the daemon, no task; the size is remembered in the daemon</td></tr>
+    <tr><td><code>read()</code></td><td>One <code>Read</code> task</td><td>Segment hit: a copy, no task. Miss: one hash_fs <code>Read</code> task, or a <code>GetBlob</code> task to the local cache when this daemon has unpublished writes of the file</td></tr>
+    <tr><td>File size seen by other nodes</td><td>Raised by every write</td><td>Raised at close, fsync and truncate (close-to-open)</td></tr>
+  </tbody>
+</table></div>
+<p>The pool to compose is the hash_fs pool; there is nothing to compose for
+shm_hashfs. It needs the hash_fs pool's <code>next_pool_id</code> to be the
+<a href="/modules/shm-cache.html">shared-memory cache</a> (568.0, or the
+indexer above it at 564.0) in data mode, and the daemon on the same node as
+the runtime with the SHM transport.</p>
+<pre data-label="bash">
+CLIO_FS_BACKEND=shm_hash clio_cte_fuse /mnt/clio
+</pre>
+<p>At mount the hash_fs client asks the pool for its <code>next_pool</code>
+and <code>stream_pool</code>, binds a CTE client to <code>next_pool</code> and
+calls <code>ConnectCache()</code>. If the segment cannot be mapped (another
+pool, a TCP client, a different runtime) the daemon logs <code>backend
+shm_hash (data path on the task path: no shm cache segment)</code> and every
+page operation takes the task path through the cache container. That is
+slower but still correct.</p>
+
+<h2 id="structures">Data structures</h2>
+<figure class="diagram">
+  <svg viewBox="0 0 860 360" role="img" aria-label="shm_hashfs: the FUSE daemon's pending table and page copies into the shm cache segment, the runtime's cache flusher, the hash_fs container and the inode home">
+    <defs><marker id="sh0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+    <rect class="box alt" x="20" y="20" width="380" height="128" rx="8"/><text class="title" x="32" y="42">FUSE daemon (clio_cte_fuse, shm_hash)</text>
+    <rect class="box" x="32" y="54" width="170" height="82" rx="6"/><text class="title" x="44" y="74">DataPath</text><text class="muted" x="44" y="92">pending_: id → end,</text><text class="muted" x="44" y="108">mtime, gen (process</text><text class="muted" x="44" y="124">heap, one mutex)</text>
+    <rect class="box" x="214" y="54" width="174" height="82" rx="6"/><text class="title" x="226" y="74">hash_fs FUSE ops</text><text class="muted" x="226" y="92">namespace, leases,</text><text class="muted" x="226" y="108">kernel caches</text><text class="muted" x="226" y="124">(unchanged)</text>
+    <rect class="box hl" x="20" y="186" width="380" height="76" rx="8"/><text class="title" x="32" y="208">shm cache segment (568.0, runtime-owned)</text><text class="muted" x="32" y="228">blob entries, 4 KiB granules, per-thread dirty rings</text><text class="muted" x="32" y="246">page "&lt;index&gt;" of tag &lt;inode id&gt;</text>
+    <path class="edge hl" d="M117,136 L117,184" marker-end="url(#sh0)"/><text class="muted" x="124" y="166">memcpy, no task</text>
+    <rect class="box hl" x="460" y="20" width="380" height="128" rx="8"/><text class="title" x="472" y="42">Runtime, this node</text><text class="muted" x="472" y="62">hash_fs container: paths, homes, leases</text><text class="muted" x="472" y="80">shm cache container: FlushLog every 50 µs</text><text class="muted" x="472" y="98">coalesces ranges per blob, MultiPutBlob</text><text class="muted" x="472" y="116">down the chain or HomeFlush to the</text><text class="muted" x="472" y="134">blob's home cache on another node</text>
+    <path class="edge hl" d="M300,136 L458,84" marker-end="url(#sh0)"/><text class="muted" x="330" y="98">namespace tasks</text>
+    <path class="edge" d="M400,224 L458,130" marker-end="url(#sh0)"/><text class="muted" x="404" y="176">drained</text>
+    <rect class="box" x="460" y="186" width="380" height="76" rx="8"/><text class="title" x="472" y="208">Inode home (any node)</text><text class="muted" x="472" y="228">AdvanceSize(id, end, mtime) at Publish</text><text class="muted" x="472" y="246">stream size, inode record</text>
+    <path class="edge" d="M200,136 C260,300 400,300 458,240" marker-end="url(#sh0)"/><text class="muted" x="232" y="300">Publish: wait pages landed, then one task</text>
+    <rect class="box" x="20" y="290" width="160" height="50" rx="8" stroke-dasharray="4 4"/><text class="muted" x="32" y="312">Write-back, cores,</text><text class="muted" x="32" y="328">replication below</text>
+  </svg>
+  <figcaption>The daemon owns only a table of what it wrote and has not
+  published. The bytes live in the runtime's segment from the moment the
+  copy finishes; the cache's flusher, not the daemon, carries them down the
+  chain.</figcaption>
+</figure>
+<div class="table-wrap"><table>
+  <thead><tr><th>Structure</th><th>Where</th><th>What it holds</th></tr></thead>
+  <tbody>
+    <tr><td><code>DataPath::pending_</code></td><td>FUSE daemon heap, an <code>unordered_map</code> under one mutex</td><td>Per file with unpublished writes: the highest byte written + 1, the wall-clock ns of the last write, a generation bumped per write (a publish erases the entry only if no write came after it). No size bound: one entry per file written since its last publish.</td></tr>
+    <tr><td>Unlanded page spans</td><td>FUSE daemon, a process-wide map in the hash_fs client</td><td>For each file, the first and last page written since they were last seen to land, so a publish waits only on those pages.</td></tr>
+    <tr><td>Page bytes</td><td>The node's shm cache segment</td><td>Blob <code>"&lt;page index&gt;"</code> of the tag whose id is the inode id, 1 MiB pages, the same names hash_fs uses. Segment layout, eviction and flushing are the <a href="/modules/shm-cache.html#segment-layout">cache's</a>.</td></tr>
+    <tr><td>Everything else</td><td>hash_fs</td><td>See <a href="/modules/hash-fs.html#structures">hash_fs data structures</a>.</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="memory">Memory</h2>
+<ul>
+  <li><strong>Daemon</strong>: the pending table and the unlanded spans,
+  a few dozen bytes per file being written. No page bytes are held in the
+  daemon beyond the call.</li>
+  <li><strong>Shared memory</strong>: the cache segment, created and owned by
+  the runtime's <code>clio_cte_core_shm_cache_writethru</code> container
+  (2 GB in the default configuration). The daemon maps it and copies into
+  it; it never allocates in it.</li>
+  <li><strong>When the segment is full</strong>: a put that finds no room
+  waits up to 250 ms for the flusher to land older writes (so they become
+  clean and evictable), then writes around the cache with a put task to the
+  local cache container. A put to an entry that is pinned retries 8 times
+  with 4 to 256 µs back-off, then takes the task path.</li>
+  <li><strong>Runtime</strong>: hash_fs's containers, unchanged.</li>
+</ul>
+
+<h2 id="cte">How it uses the CTE</h2>
+<ol class="steps">
+  <li><strong>Write.</strong> For each 1 MiB page range,
+  <code>PutBlob(tag, page, offset, len, data)</code> with no score and no
+  context on the client bound to <code>next_pool</code>. The client tries the
+  segment first (<code>TryPutCached</code>: a copy plus one dirty-range
+  record). A refusal becomes a put task on this node's cache container,
+  which orders it after what the segment already buffers. <code>ENOSPC</code>
+  and <code>EIO</code> stop the write; bytes already copied are reported and
+  the next call reports the error. Because no score is passed, hash_fs's
+  <code>data_score</code> placement is not applied to pages written this
+  way.</li>
+  <li><strong>Flush.</strong> The cache's <code>FlushLog</code> task drains
+  every thread's ring, merges ranges per blob and groups them by the blob's
+  home: <code>MultiPutBlob</code> down the chain for blobs homed on this node,
+  <code>HomeFlush</code> to the home node's cache for the rest, which
+  forwards them down its chain and invalidates other nodes' cached copies
+  before acknowledging.</li>
+  <li><strong>Publish</strong> (on flush/close, release, fsync and before a
+  truncate through this node). Wait until the file's unlanded pages have
+  landed (polling every 20 µs, waking the flusher about every 1 ms, failing
+  with <code>EIO</code> after 30 s without progress), then send one
+  <code>AdvanceSize(id, end, mtime)</code> to the inode's home. The size
+  never reaches the home ahead of its bytes. <code>ENOENT</code> (the file is
+  gone) counts as success.</li>
+  <li><strong>Read.</strong> Per page, <code>TryGetCached</code> from the
+  segment. On a miss with nothing unpublished for the file, publish and send
+  one hash_fs <code>Read</code> task for the rest of the range, which reads
+  from the page owners or a dead owner's stand-in and does not fill this
+  node's segment. On a miss with unpublished writes, a <code>GetBlob</code>
+  task to the local cache container, which waits for this node's buffered
+  ranges of that page first. <code>CLIO_SHM_HASHFS_READ_FILL=1</code> sends
+  every miss through the cache and fills whole pages; the code records
+  ior-easy reads at 5.6 against 4.6 GiB/s with it, ior-hard reads at 0.54
+  against 1.5 GiB/s.</li>
+  <li><strong>fsync.</strong> Publish, then hash_fs's <code>SyncDurable</code>:
+  <code>SyncTag</code> through the cache (a barrier on every range this node
+  logged so far, the tag's sticky flush error, then a sync down the chain),
+  a stream sync of the size at the inode's home, and a sync of the parent
+  directory's tag.</li>
+</ol>
+<p>Between publishes this daemon reports
+<code>max(home size, local end)</code> and the later mtime for files it
+wrote (<code>Adjust</code>), so its own processes see their writes at once.
+Other nodes see the size and bytes as of the last publish: close-to-open.
+A truncate through this node publishes first, then drops the pending
+entry.</p>
+
+<h2 id="crashes">What a crash loses</h2>
+<div class="table-wrap"><table>
+  <thead><tr><th>Event</th><th>Outcome</th></tr></thead>
+  <tbody>
+    <tr><td>FUSE daemon killed</td><td>Ranges it already logged in the segment are still flushed by the runtime. A copy in progress is rolled back by the cache's repair of the dead thread (the entry stops serving those bytes). The pending table dies with the daemon, so sizes it had not published stay at the home's last value: bytes written past that size are stored but not visible until something extends the file.</td></tr>
+    <tr><td>Runtime killed</td><td>The segment is gone (it is named by the runtime's pid; a new runtime formats a new one) with every range not yet flushed. hash_fs recovers its namespace as described on its page. Data and sizes are durable only up to the last successful fsync.</td></tr>
+    <tr><td>Another node dies</td><td>Pages homed there bypass the cache; reads fall back to the hash_fs <code>Read</code> task, which reaches the stand-in.</td></tr>
+  </tbody>
+</table></div>
+
+<h2>Configuration</h2>
+<dl class="notes">
+  <dt>CLIO_FS_BACKEND=shm_hash</dt><dd>Select this backend. Built when <code>CLIO_CTE_ENABLE_SHM_HASHFS</code> is on (it needs hash_fs).</dd>
+  <dt>CLIO_SHM_HASHFS_READ_FILL</dt><dd>1 fills whole pages into the segment on a read miss. Default 0.</dd>
+  <dt>CLIO_HFS_DIRECT_IO</dt><dd>shm_hash only: 1 opens regular files with FUSE direct I/O, which sends one request per write instead of two for buffered writes that start mid-page. No page cache, and on kernels before 6.6 a shared <code>mmap</code> of any file fails with <code>ENODEV</code>. Default 0.</dd>
+</dl>
+<p>Every hash_fs setting (<code>CLIO_HFS_POOL</code>,
+<code>CLIO_HASH_FS_*</code>, <code>CLIO_HFS_SHARED_DIRECT_IO</code>,
+<code>CLIO_HFS_JOB_DIRECT_IO</code>) applies, and the cache's own keys
+(<code>capacity</code>, <code>max_blobs</code>, flusher settings) are on the
+<a href="/modules/shm-cache.html">shared-memory cache</a> page.</p>
+
+<div class="callout">
+  <p>The design note <code>shm_design.md</code> plans a runtime-owned
+  metadata segment ("H") with inode and dentry tables, write leases and a
+  runtime-side size publisher. None of that is implemented. What exists is
+  the client-side data path above: sizes are published by the daemon, and
+  metadata still goes through hash_fs tasks and the kernel's caches.</p>
+</div>

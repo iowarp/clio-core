@@ -259,7 +259,7 @@ void ClearDataErr(u64 id) {
 bool g_direct_io = false;
 /**
  * Direct I/O for a write open of a file another node is writing too
- * (CLIO_HFS_SHARED_DIRECT_IO, default on with a data path). Buffered writes
+ * (CLIO_HFS_SHARED_DIRECT_IO, default on). Buffered writes
  * that start mid-page reach the daemon as two requests on kernels without
  * the writeback cache; concurrent shared-file writers on several nodes
  * (IOR-hard) pay that on every record. Files written from one node stay
@@ -3551,9 +3551,14 @@ bool MountFs() {
     std::fprintf(stderr, "clio_cte_fuse: the data path refused the mount\n");
     return false;
   }
-  if (g_data.read) {
+  {
+    // Direct I/O on every regular file only with a data path in this
+    // process. The shared-file rules hold for both backends: the kernel
+    // (5.15) serializes the writes of one file on a node either way, so a
+    // record's latency is the node's throughput, and a buffered record that
+    // starts mid-page costs two requests (two Write tasks) instead of one.
     const char *dio = std::getenv("CLIO_HFS_DIRECT_IO");
-    g_direct_io = dio != nullptr && dio[0] == '1';
+    g_direct_io = g_data.read && dio != nullptr && dio[0] == '1';
     const char *sdio = std::getenv("CLIO_HFS_SHARED_DIRECT_IO");
     g_shared_direct_io = sdio == nullptr || sdio[0] != '0';
     const char *jdio = std::getenv("CLIO_HFS_JOB_DIRECT_IO");
