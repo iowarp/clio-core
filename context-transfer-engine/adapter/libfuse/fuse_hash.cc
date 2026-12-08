@@ -167,6 +167,9 @@ struct LeaseState {
    */
   bool has_dattr = false;
   u64 dattr_seq = 0;
+  /** g_dattr_gen when they were kept: they count only while it is
+   *  unchanged (DropAllDirAttrsLocked bumps it, in O(1)). */
+  u64 dattr_mgen = 0;
   struct stat dattr {};
   /** Bumped by each own change of this directory (DirOp, AttrOp): a
    *  getattr that overlapped one does not keep its answer. */
@@ -599,10 +602,20 @@ void DropDirAttrLocked(fuse_ino_t dir) {
   ++it->second.dgen;
 }
 
-/** Forget every kept directory attribute (g_mu held). */
-void DropAllDirAttrsLocked() {
-  ++g_dattr_gen;
-  for (auto &kv : g_attr) kv.second.has_dattr = false;
+/**
+ * Forget every kept directory attribute (g_mu held): kept attributes count
+ * only under the generation they were kept in (HasDirAttrLocked), so no walk
+ * of every inode under the global lock.
+ */
+void DropAllDirAttrsLocked() { ++g_dattr_gen; }
+
+/**
+ * Whether a directory's kept attributes still count (g_mu held).
+ * @param l the directory's attribute lease state
+ * @return true when kept and not dropped since
+ */
+bool HasDirAttrLocked(const LeaseState &l) {
+  return l.has_dattr && l.dattr_mgen == g_dattr_gen;
 }
 
 /**
@@ -1666,7 +1679,7 @@ void KeepDirAttrLocked(fuse_ino_t dir, const struct stat &st, u64 seq,
                        const LeaseMark *m) {
   LeaseState &l = g_attr[dir];
   if (l.until_ms <= NowMs() || AttrRevokedSinceLocked(dir, seq)) return;
-  if (l.has_dattr && l.dattr_seq > seq) return;
+  if (HasDirAttrLocked(l) && l.dattr_seq > seq) return;
   if (m != nullptr && (m->dgen != l.dgen || m->mgen != g_dattr_gen ||
                        g_dattr_busy.count(dir) != 0 ||
                        g_dirops.count(dir) != 0 || g_dattr_moves != 0)) {
@@ -1674,6 +1687,7 @@ void KeepDirAttrLocked(fuse_ino_t dir, const struct stat &st, u64 seq,
   }
   l.dattr = st;
   l.dattr_seq = seq;
+  l.dattr_mgen = g_dattr_gen;
   l.has_dattr = true;
 }
 
@@ -1689,7 +1703,7 @@ double KeptDirAttrLocked(fuse_ino_t dir, struct stat *st) {
     return 0.0;  // an own change of it is in flight
   }
   auto it = g_attr.find(dir);
-  if (it == g_attr.end() || !it->second.has_dattr) return 0.0;
+  if (it == g_attr.end() || !HasDirAttrLocked(it->second)) return 0.0;
   const double left = LeftLocked(it->second);
   // A margin: the kernel must not keep them past the lease.
   if (left < 0.05) return 0.0;
@@ -2239,6 +2253,13 @@ class ChangeGrants {
       *attr_s = file == 0 ? 0.0
                           : AdoptAttrLeaseLocked(file, g.attr_ms_, mark_.t0,
                                                  g.seq_, &epoch);
+      // Read after the grant, as a leased getattr's: a getxattr (the
+      // kernel's security.capability check on every write) is answered
+      // here while the lease lasts, unless an xattr change of ours
+      // overlapped the change.
+      if (*attr_s > 0.0 && g_xattr_ops == mark_.xops) {
+        g_attr[file].no_xattr = g.file_has_xattr_ == 0;
+      }
     }
     if (g.dir_ms_ != 0 && KeepDirLocked(g, &epoch)) {
       op->Kept();

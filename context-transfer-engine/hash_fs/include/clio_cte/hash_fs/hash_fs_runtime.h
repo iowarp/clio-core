@@ -1165,9 +1165,9 @@ class Runtime : public clio::run::Container {
   /**
    * Fill a change's LeaseGrants for its daemon: grant (GrantChangeLeases),
    * then read the parent's attributes and, for a file, the file's. The name
-   * grant is withdrawn (name_ms_ 0) unless this container's lookup of the
-   * name already finds `file` (0: finds nothing), since later opens and
-   * stats by path are answered from it.
+   * is granted only with a file (not to an unlink), and withdrawn (name_ms_
+   * 0) unless this container's lookup of it already finds `file`, since
+   * later opens and stats by path are answered from that lookup.
    * @param daemon the daemon (0: no grants, nothing done)
    * @param ms the lease length asked for
    * @param dir the parent's packed id

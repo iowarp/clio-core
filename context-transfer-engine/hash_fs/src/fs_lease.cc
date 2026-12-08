@@ -443,7 +443,11 @@ void Runtime::GrantChangeLeases(clio::run::u64 daemon, clio::run::u32 ms,
   // container's copies before it) is numbered at or below this: the reads
   // that follow the grant see those changes.
   out->seq_ = revoke_seq_.load(std::memory_order_relaxed);
-  out->name_ms_ = GrantNameLeaseLocked(daemon, dir, leaf, ms, now);
+  // A removed name gets none: the kernel drops the dentry's timeout after
+  // an unlink (fuse_invalidate_entry_cache), so it could not use one.
+  if (file != 0) {
+    out->name_ms_ = GrantNameLeaseLocked(daemon, dir, leaf, ms, now);
+  }
   const clio::run::u32 lms =
       std::clamp<clio::run::u32>(ms, 1u, kMaxDaemonLeaseMs);
   attr_leases_[dir][daemon] = now + lms;

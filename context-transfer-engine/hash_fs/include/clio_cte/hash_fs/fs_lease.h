@@ -140,6 +140,8 @@ struct LeaseGrants {
   clio::run::u32 dir_uid_ = 0xFFFFFFFFu, dir_gid_ = 0xFFFFFFFFu;
   clio::run::u32 dir_mode_ = 0xFFFFFFFFu, dir_nlink_ = 2;
   clio::run::u32 dir_has_xattr_ = 1;
+  /** Whether the named inode has xattrs (valid when attr_ms_ != 0). */
+  clio::run::u32 file_has_xattr_ = 1;
 };
 
 /**
@@ -165,6 +167,7 @@ inline std::string EncodeLeaseGrants(const LeaseGrants &g) {
   e.U32(g.dir_mode_);
   e.U32(g.dir_nlink_);
   e.U32(g.dir_has_xattr_);
+  e.U32(g.file_has_xattr_);
   return out;
 }
 
@@ -183,7 +186,8 @@ inline bool DecodeLeaseGrants(const std::string &s, LeaseGrants *g) {
          d.U64(&g->dir_size_) && d.U64(&g->dir_atime_) &&
          d.U64(&g->dir_mtime_) && d.U64(&g->dir_ctime_) &&
          d.U32(&g->dir_uid_) && d.U32(&g->dir_gid_) && d.U32(&g->dir_mode_) &&
-         d.U32(&g->dir_nlink_) && d.U32(&g->dir_has_xattr_);
+         d.U32(&g->dir_nlink_) && d.U32(&g->dir_has_xattr_) &&
+         d.U32(&g->file_has_xattr_);
 }
 
 /**

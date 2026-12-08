@@ -504,18 +504,19 @@ clio::run::TaskResume Runtime::FillChangeLeases(
   if (file != 0) {
     CLIO_CO_AWAIT(StatInode(file, file_attr));
     if (file_attr.rc_ != 0 || file_attr.attr_.id_ == 0) out.attr_ms_ = 0;
+    out.file_has_xattr_ = file_attr.attr_.has_xattr_;
   }
   // The name lease lets the daemon answer the name from this change (a
   // positive or negative dentry, no lookup). Only when this container's own
   // lookup -- the one a later open or stat by path is answered from --
   // already agrees: a name another node put in a block homed elsewhere
   // reaches this container's cached copy of the block later.
-  InodeRow row;
-  int lrc = 0;
-  CLIO_CO_AWAIT(LookupRow(dir, leaf, row, lrc));
-  const bool agrees =
-      file == 0 ? lrc == ENOENT : (lrc == 0 && row.id_ == file);
-  if (!agrees) out.name_ms_ = 0;
+  if (out.name_ms_ != 0) {
+    InodeRow row;
+    int lrc = 0;
+    CLIO_CO_AWAIT(LookupRow(dir, leaf, row, lrc));
+    if (lrc != 0 || row.id_ != file) out.name_ms_ = 0;
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
