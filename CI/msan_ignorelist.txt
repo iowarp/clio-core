@@ -101,6 +101,13 @@ fun:*FatalConditionHandler*
 #    uninitialized.
 fun:*ReusableStringStream*
 
+# Poco, header half -- the same split as libstdc++ above. libPocoNet.so is
+# prebuilt, but its inline header functions compile into our binaries and are
+# called back from the .so on objects only the .so ever wrote: e.g.
+# IPv6SocketAddressImpl::host() (SocketAddressImpl.h) reading the sockaddr
+# HTTPClientSession::reconnect() filled in, reported from cr_viz_tests.
+src:*/include/Poco/*
+
 # cereal binary archive (not instrumented)
 fun:*cereal*
 

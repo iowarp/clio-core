@@ -38,7 +38,7 @@
  *    nothing else does by age; with a ReorganizeHint(step) the region
  *    pair about to be overwritten goes warm; everything else is left alone;
  *  - end to end: blobs in a gv_gs_ck* tag are demoted to the slow tier by the
- *    periodic DynamicReorganize round without any explicit call, while a blob
+ *    periodic ReorganizePass round without any explicit call, while a blob
  *    that has been read stays where it is.
  *
  * What this test does NOT claim: a speedup. Measured on the paged Gray-Scott
@@ -51,8 +51,9 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
-#include <clio_cte/core/data_organizer/data_organizer.h>
-#include <clio_cte/core/data_organizer/grayscott_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/grayscott_organizer.h>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -63,8 +64,8 @@
 #include "simple_test.h"
 
 namespace fs = std::filesystem;
-using clio::cte::core::GrayScottDataOrganizer;
-using clio::cte::core::OrganizerBlobStat;
+using clio::cte::data_reorganizer::GrayScottDataOrganizer;
+using clio::cte::data_reorganizer::OrganizerBlobStat;
 
 static std::string chi_test_data_dir() {
   const char *d = clio::run::env::GetCompat("TEST_DATA_DIR");
@@ -191,6 +192,11 @@ compose:
     dpe:
       dpe_type: "max_bw"
 
+  - mod_name: clio_cte_data_reorganizer
+    pool_name: clio_cte_data_reorganizer
+    pool_query: local
+    pool_id: "571.0"
+    core_pool_id: "512.0"
     organizer: "grayscott"
     organizer_tasks: 2
     organizer_period_ms: )" << kOrganizerPeriodMs << R"(

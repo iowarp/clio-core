@@ -3158,11 +3158,22 @@ int cte_fuse_readdir(const char *path, void *buf,
       memset(&st, 0, sizeof(st));
       st.st_mode = DirentMode(ents[i].type);
       st.st_ino = static_cast<decltype(st.st_ino)>(ents[i].id);
+#ifdef __APPLE__
+      // macFUSE's fill-dir callback consumes a fuse_darwin_attr.
+      struct fuse_darwin_attr attr;
+      CopyStatToDarwinAttr(st, &attr);
+      if (filler(buf, ents[i].name.c_str(), &attr,
+                 static_cast<cte_off_t>(3 + i),
+                 static_cast<fuse_fill_dir_flags>(0)) != 0) {
+        break;
+      }
+#else
       if (filler(buf, ents[i].name.c_str(), &st,
                  static_cast<cte_off_t>(3 + i),
                  static_cast<fuse_fill_dir_flags>(0)) != 0) {
         break;
       }
+#endif
     }
     return 0;
   }

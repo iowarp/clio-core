@@ -23,6 +23,17 @@ POSIX, STDIO and MPI-IO interceptors and the HDF5 VFD all delegate to it.</p>
   <a href="/modules/stream.html">stream module</a>, which also merges
   deferred <code>O_APPEND</code> writes from many nodes.</li>
 </ul>
+<div class="callout">
+  <p>This is the backend <code>clio_cte_fuse</code> serves when
+  <code>CLIO_FS_BACKEND</code> is unset or <code>filesystem</code>, and the
+  one the interceptors use. Four newer FUSE backends exist beside it:
+  <a href="/modules/hash-fs.html">hash_fs</a> (a separate distributed module
+  with no shared memory), <a href="/modules/shm-hashfs.html">shm_hashfs</a>,
+  <a href="/modules/single-fs.html">single_fs</a> and
+  <a href="/modules/shm-singlefs.html">shm_singlefs</a>. They do not use this
+  module or its shared-memory mirror. <a href="/design/fs-backends.html">Filesystem
+  backends</a> compares all five.</p>
+</div>
 <p>For what Context FS is and how to mount it, start at the
 <a href="/docs/context-fs/index.html">Context FS overview</a>. The
 <a href="/design/filesystem.html">filesystem design page</a> walks through
@@ -352,9 +363,12 @@ on the design page covers the client-side relaxations.</p>
   <li><code>case_insensitive</code> cannot be changed on an existing
   volume.</li>
   <li>A directory splits to at most 2<sup>24</sup> blocks.</li>
-  <li><code>SHM_CACHE_DESIGN.md</code> in the module directory is a proposal
-  for a separate write-through shared-memory cache chimod. It is not built;
-  the mirror described above is what exists.</li>
+  <li><code>SHM_CACHE_DESIGN.md</code> in the module directory proposes
+  making this filesystem entirely shared-memory (every namespace operation
+  completed in the client against a filesystem segment). That is not built:
+  the attribute mirror and namespace view described above are what exist.
+  The separate blob cache it builds on is built, as the
+  <a href="/modules/shm-cache.html">shared-memory cache</a> at 568.0.</li>
 </ul>
 
 <h2>How it is tested</h2>

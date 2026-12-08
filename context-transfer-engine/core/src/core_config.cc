@@ -317,30 +317,17 @@ bool Config::ParseYamlNode(const YAML::Node &node) {
     }
   }
 
-  // Parse data organizer configuration (top-level keys, issue #738)
-  if (node["organizer"]) {
-    std::string organizer = node["organizer"].as<std::string>();
-    if (organizer != "none" && organizer != "frecency" &&
-        organizer != "grayscott" &&
-        organizer != "cyclic" &&
-        organizer != "scatter" && organizer != "hotset") {
+  // Reorganization policy moved to the data_reorganizer chimod. Reject the
+  // old CTE-level keys instead of ignoring them: ignoring them would run a
+  // config that asks for an organizer with no organizer at all.
+  for (const char *key : {"organizer", "organizer_tasks", "organizer_period_ms"}) {
+    if (node[key]) {
       HLOG(kError,
-           "Config error: Invalid organizer '{}' (must be 'none' or "
-           "'frecency')",
-           organizer);
+           "Config error: '{}' is no longer a CTE core key; move it to a "
+           "clio_cte_data_reorganizer compose entry",
+           key);
       return false;
     }
-    organizer_.name_ = organizer;
-  }
-  if (node["organizer_tasks"]) {
-    organizer_.organizer_tasks_ = node["organizer_tasks"].as<clio::run::u32>();
-    if (organizer_.organizer_tasks_ == 0) {
-      HLOG(kError, "Config error: organizer_tasks must be >= 1");
-      return false;
-    }
-  }
-  if (node["organizer_period_ms"]) {
-    organizer_.period_ms_ = node["organizer_period_ms"].as<clio::run::u32>();
   }
 
   // Durability class (volatile | persistent); empty = infer at Create.
@@ -430,13 +417,6 @@ void Config::EmitYaml(YAML::Emitter &emitter) const {
   emitter << YAML::Key << "dpe" << YAML::Value << YAML::BeginMap;
   emitter << YAML::Key << "dpe_type" << YAML::Value << dpe_.dpe_type_;
   emitter << YAML::EndMap;
-
-  // Emit data organizer configuration (top-level keys)
-  emitter << YAML::Key << "organizer" << YAML::Value << organizer_.name_;
-  emitter << YAML::Key << "organizer_tasks" << YAML::Value
-          << organizer_.organizer_tasks_;
-  emitter << YAML::Key << "organizer_period_ms" << YAML::Value
-          << organizer_.period_ms_;
 
   emitter << YAML::EndMap;
 }

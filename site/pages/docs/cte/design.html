@@ -1,10 +1,10 @@
 <!--
 title: Design
 heading: Inside the <em>Context Transfer Engine.</em>
-description: How the CTE is built: the core module and its client, hash-owned tag and blob metadata, the placement engines and data organizers, block-device targets, the metadata log, the shared-memory read path, and the interposer base the chain modules share.
+description: How the CTE is built: the core module and its client, hash-owned tag and blob metadata, the placement engines and data reorganizer policies, block-device targets, the metadata log, the shared-memory read path, and the interposer base the chain modules share.
 eyebrow: Docs · Context Transfer Engine
 lede: The CTE is one runtime module, the core, plus a family of modules that stand in front of it. This page names the pieces of the code and how a request moves through them. The Design section's pages explain each mechanism and its tradeoffs in depth.
-facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; Organizers | hotset, frecency, cyclic, scatter, grayscott
+facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; Reorganizer policies | hotset, frecency, cyclic, scatter, grayscott
 -->
 <h2 id="pieces">The pieces</h2>
 <figure class="diagram">
@@ -16,7 +16,7 @@ facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; O
     <path class="edge hl" d="M145,80 L145,108" marker-end="url(#ce0)"/>
     <rect class="box hl" x="20" y="200" width="820" height="110" rx="8"/><text class="title" x="32" y="224">Core container (one per node)</text>
     <text class="muted" x="32" y="248">tag and blob tables for the keys this node owns (by hash)</text>
-    <text class="muted" x="32" y="268">placement engine (DPE) · data organizer · blob transform flags</text>
+    <text class="muted" x="32" y="268">placement engine (DPE) · data reorganizer · blob transform flags</text>
     <text class="muted" x="32" y="288">per-worker metadata log · eviction · failover routing</text>
     <path class="edge hl" d="M285,170 L285,198" marker-end="url(#ce0)"/>
     <path class="edge" d="M425,80 L700,198" marker-end="url(#ce0)"/><text class="muted" x="600" y="120">metadata published</text><text class="muted" x="600" y="136">to shared memory</text>
@@ -84,11 +84,11 @@ facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; O
   tier filled, so its last 1 MiB went to disk.</figcaption>
 </figure>
 
-<h2 id="placement">Placement engines and organizers</h2>
+<h2 id="placement">Placement engines and reorganizer policies</h2>
 <p>Two pluggable policies decide where bytes go.</p>
 <dl class="notes">
   <div><dt>Placement engine (DPE)</dt><dd>Chooses targets for a new write, from the blob's score and the targets' scores and free space. <code>max_bw</code> (default) matches score to tier and breaks ties by bandwidth; <code>round_robin</code> and <code>random</code> spread writes. Chosen by <code>dpe.dpe_type</code>.</dd></div>
-  <div><dt>Data organizer</dt><dd>Optional (top-level <code>organizer</code> key; <code>none</code> disables it). A periodic task rescores blobs from snapshots of their access statistics and moves the ones whose score changed. Variants: <code>hotset</code>, <code>frecency</code> (frequency and recency), <code>cyclic</code>, <code>scatter</code>, and a workload-specific <code>grayscott</code> organizer.</dd></div>
+  <div><dt>Data reorganizer</dt><dd>Optional, and a separate chimod (<code>clio_cte_data_reorganizer</code>, pool 571.0). Its <code>organizer</code> key sits in its own compose entry, not the core entry; <code>none</code> disables it. A periodic task rescores blobs from snapshots of their access statistics and moves the ones whose score changed. Variants: <code>hotset</code>, <code>frecency</code> (frequency and recency), <code>cyclic</code>, <code>scatter</code>, and a workload-specific <code>grayscott</code> organizer.</dd></div>
 </dl>
 <p>Movement always copies before it frees: a reorganized blob is written to its new target, its extents are swapped in the table and logged, and only then is the old space released. <a href="/design/placement.html">Placement and tiering</a> covers scores, flushing and eviction.</p>
 
@@ -107,7 +107,7 @@ facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; O
     <text class="muted" x="20" y="134">The shm cache answers hits in the caller's process; the other layers route each blob to its owner node by hash, as the core does.</text>
 
     <rect class="box" x="20" y="150" width="820" height="288" rx="10" stroke-dasharray="6 5"/><text class="muted" x="32" y="168">CORE CONTAINER ON THE BLOB'S OWNER NODE</text>
-    <rect class="box alt" x="36" y="178" width="388" height="104" rx="8"/><text class="title" x="48" y="200">Data organizer (optional)</text>
+    <rect class="box alt" x="36" y="178" width="388" height="104" rx="8"/><text class="title" x="48" y="200">Data reorganizer (optional, separate chimod)</text>
     <text class="muted" x="48" y="220">every 5 s: snapshot blob stats and rescore them</text><text class="muted" x="48" y="236">(hotset, frecency, cyclic, scatter, grayscott)</text><text class="muted" x="48" y="252">move a blob only if its score moved by 0.05 or more:</text><text class="muted" x="48" y="268">place a new copy, swap it in, log, then free the old</text>
     <rect class="box alt" x="436" y="178" width="388" height="104" rx="8"/><text class="title" x="448" y="200">Eviction (and the write-back flush)</text>
     <text class="muted" x="448" y="220">a core never moves data to another core; the</text><text class="muted" x="448" y="236">write-back cache flushes dirty volatile blobs to</text><text class="muted" x="448" y="252">the persistent core every 10 s, on fsync and at stop;</text><text class="muted" x="448" y="268">eviction is a DelBlob on the volatile core</text>
@@ -133,7 +133,7 @@ facts: Core module | clio_cte_core ; Placement | max_bw, round_robin, random ; O
   <figcaption>A put passes the interposers and reaches the core container that
   owns the blob. There the placement engine picks extents, the blob table
   takes them, the worker's log shard records them, and the node's
-  shared-memory mirror is refreshed. The organizer moves
+  shared-memory mirror is refreshed. The data reorganizer moves
   blobs later through the same steps, always writing the new copy before
   freeing the old, and a reader on the same node copies a RAM-resident blob
   with no task at all.</figcaption>

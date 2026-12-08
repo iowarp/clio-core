@@ -922,6 +922,16 @@ int Runtime::ApplyTablePush(const FsReq &req) {
       continue;
     }
     InodeTableBlock &b = it->second->blk_;
+    // A change this copy already has (its version covers it) is no change
+    // here: a home replays a holder's own changes, which reached the copy in
+    // that holder's replies, in the next push that mixes in another node's
+    // (WithOwedDeltas). Revoking for it again took the daemon's fresh lease
+    // on a name it had just created, and the revoke's ack waited for the
+    // kernel's directory lock, held by the node's next create, which waited
+    // for this very commit: up to kInvalWaitMs per create (#1480).
+    if (x.kind_ == TableDeltaKind::kOps && x.new_version_ <= b.version_) {
+      continue;
+    }
     // Client copies of this directory (and, for a directory row, of every
     // path through it) are stale once the push is applied.
     // Every change invalidates its own name (row generation). A directory

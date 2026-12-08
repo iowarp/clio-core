@@ -463,11 +463,18 @@ class Cluster:
       # Nothing but fsync may move bytes off the RAM tier: no replica on the
       # disk tier, and the periodic volatile->disk flush pushed out an hour.
       flush_period_ms = 3600000
-    organizer = ''
+    # The data reorganizer is its own chimod (571.0) driving the core over
+    # Local tasks; its policy keys go in its own compose entry, not the core's.
+    reorganizer = ''
     if tiered:
       flush_period_ms = 2000
-      organizer = (f'    organizer: "{self.organizer}"\n'
-                   f'    organizer_period_ms: {self.organizer_period_ms}\n')
+      reorganizer = ('  - mod_name: clio_cte_data_reorganizer\n'
+                     '    pool_name: clio_cte_data_reorganizer\n'
+                     '    pool_query: local\n'
+                     '    pool_id: "571.0"\n'
+                     '    core_pool_id: "512.0"\n'
+                     f'    organizer: "{self.organizer}"\n'
+                     f'    organizer_period_ms: {self.organizer_period_ms}\n')
     # single_fs stores straight into the core chain.
     single_fs = self.fs_backend in ('single_fs', 'shm_single')
     if self.profile in ('persistent', 'tiered', 'safe', 'ares_tiers') and \
@@ -506,7 +513,7 @@ class Cluster:
                '    pool_id: "512.0"\n'
                '    durability: persistent\n'
                '    storage:\n'
-               f"{''.join(storage)}{perf}{organizer}"
+               f"{''.join(storage)}{perf}"
                '    dpe:\n'
                '      dpe_type: "max_bw"\n'
                f'{targets}')
@@ -540,7 +547,7 @@ class Cluster:
                '    pool_id: "512.0"\n'
                '    durability: volatile\n'
                '    storage:\n'
-               f"{''.join(ram_storage)}{organizer}"
+               f"{''.join(ram_storage)}"
                '    dpe:\n'
                '      dpe_type: "max_bw"\n'
                f'{targets}')
@@ -619,7 +626,7 @@ runtime:
   queue_depth: 1024
   conf_dir: {lr}/conf
 compose:
-{self.safe_compose()}{cores}{chain}{top}{shm_cache}{pools}"""
+{self.safe_compose()}{cores}{reorganizer}{chain}{top}{shm_cache}{pools}"""
     with open(self.conf, 'w') as f:
       f.write(cfg)
 

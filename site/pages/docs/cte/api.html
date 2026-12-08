@@ -53,7 +53,7 @@ class Tag {
 </ul>
 
 <h2 id="client">C++: Client</h2>
-<p>Every verb is asynchronous. Results live on the task after <code>Wait()</code>: <code>return_code_</code> or <code>GetReturnCode()</code> is 0 on success; <code>tag_id_</code> for GetOrCreateTag; <code>size_</code> for GetBlobSize; <code>results_</code> for TagQuery, SemanticSearch and TemporalSearch; parallel <code>tag_names_</code> and <code>blob_names_</code> for BlobQuery; <code>blob_names_</code> for GetContainedBlobs; <code>entries_</code> for PollTelemetryLog; <code>target_names_</code> for ListTargets.</p>
+<p>Every verb is asynchronous. Results live on the task after <code>Wait()</code>: <code>return_code_</code> or <code>GetReturnCode()</code> is 0 on success; <code>tag_id_</code> for GetOrCreateTag; <code>size_</code> for GetBlobSize; <code>results_</code> for TagQuery, SemanticSearch and TemporalSearch; parallel <code>tag_names_</code> and <code>blob_names_</code> for BlobQuery; <code>blob_names_</code> for GetContainedBlobs; <code>target_names_</code> for ListTargets.</p>
 <h3>Tags</h3>
 <pre data-label="cpp">
 Future<GetOrCreateTagTask<CreateParams>> AsyncGetOrCreateTag(const std::string &tag_name,
@@ -110,7 +110,7 @@ Future<EvictTask>          AsyncEvict(float min_tier_score, u64 bytes,
     const PoolQuery &pool_query = PoolQuery::Broadcast(), u32 droppable_only = 0);
 </pre>
 <p><code>Context</code> flags: <code>kNoFault</code> suppresses fault-handler dispatch for one operation; <code>kPutIfAbsent</code> fails with <code>kPutExistsRc</code> when the blob exists; <code>kPutIfVersion</code> applies the put only at the expected content version and fails with a version-mismatch code otherwise. A deferred put returns 0 when submitted. The private-buffer <code>AsyncGetBlob</code> has three paths: a copy out of the shared-memory cache with no task (the future is empty), a direct read when the caller is inside the runtime, and client staging.</p>
-<h3>Queries and telemetry</h3>
+<h3>Queries</h3>
 <pre data-label="cpp">
 Future<TagQueryTask>       AsyncTagQuery(const std::string &tag_regex, u32 max_tags = 0,
     const PoolQuery &pool_query = PoolQuery::Broadcast());
@@ -121,8 +121,6 @@ Future<SemanticSearchTask> AsyncSemanticSearch(const std::string &tag_regex, con
 Future<TemporalSearchTask> AsyncTemporalSearch(const std::string &tag_regex, const std::string &blob_regex,
     Timestamp time_begin = 0, Timestamp time_end = 0, u32 max_entries = 0,
     const PoolQuery &pool_query = PoolQuery::Broadcast());
-Future<PollTelemetryLogTask> AsyncPollTelemetryLog(std::uint64_t minimum_logical_time,
-    const PoolQuery &pool_query = PoolQuery::Dynamic());
 Future<ListTargetsTask>    AsyncListTargets(const PoolQuery &pool_query = PoolQuery::Dynamic());
 </pre>
 <p>Patterns are matched against the whole name with <code>std::regex_match</code>. <code>SemanticSearchResult</code> has <code>tag_id_</code>, <code>blob_name_</code> and <code>score_</code>; <code>TemporalSearchResult</code> has <code>tag_id_</code>, <code>blob_name_</code> and <code>last_modified_</code>. <code>Timestamp</code> is a <code>u64</code> of nanoseconds on <code>std::chrono::steady_clock</code> (see the note on the <a href="/docs/cte/usage.html">usage page</a>). SemanticSearch is answered by the indexer module, so the client must be bound to it.</p>
@@ -138,9 +136,9 @@ Future<ListTargetsTask>    AsyncListTargets(const PoolQuery &pool_query = PoolQu
 <ul>
   <li><strong>Setup:</strong> <code>clio_init(mode, default_with_runtime=False, is_restart=False)</code>, <code>initialize_cte(config_path, pool_query)</code>, <code>get_cte_client()</code>.</li>
   <li><strong>Tag:</strong> <code>Tag(tag_name)</code> or <code>Tag(tag_id)</code>; <code>PutBlob(blob_name, data, off=0)</code>, <code>GetBlob(blob_name, data_size, off=0)</code>, <code>GetBlobScore</code>, <code>GetBlobSize</code>, <code>GetContainedBlobs</code>, <code>ReorganizeBlob(blob_name, new_score)</code>, <code>GetTagId</code>.</li>
-  <li><strong>Client, blocking:</strong> <code>TagQuery</code>, <code>BlobQuery</code>, <code>SemanticSearch</code>, <code>TemporalSearch</code>, <code>ReorganizeBlob</code>, <code>DelBlob</code>, <code>PollTelemetryLog</code>, <code>RegisterTarget</code>.</li>
-  <li><strong>Client, asynchronous:</strong> <code>AsyncGetOrCreateTag</code>, <code>AsyncPutBlob</code>, <code>AsyncPutBlobIfAbsent</code>, <code>AsyncPutBlobIfVersion</code>, <code>AsyncGetBlob</code>, <code>AsyncGetBlobVersioned</code>, <code>AsyncGetBlobSize</code>, <code>AsyncGetContainedBlobs</code>, <code>AsyncDelBlob</code>, <code>AsyncReorganizeBlob</code>, <code>AsyncTagQuery</code>, <code>AsyncBlobQuery</code>, <code>AsyncSemanticSearch</code>, <code>AsyncTemporalSearch</code>, <code>AsyncPollTelemetryLog</code>, <code>AsyncRegisterTarget</code>, <code>AsyncGetCapacity</code>, <code>AsyncListTargets</code>, <code>AsyncStatTargets</code>, <code>AsyncGetTargetInfo</code>.</li>
-  <li><strong>Types:</strong> <code>UniqueId</code> (the tag id), <code>PoolQuery</code>, <code>Future</code>, <code>SemanticSearchResult</code>, <code>TemporalSearchResult</code>, <code>CteTelemetry</code>, <code>CapacityInfo</code>, <code>TargetInfo</code>, and the enums <code>RuntimeMode</code>, <code>BdevType</code> (<code>kFile</code>, <code>kRam</code>) and <code>CteOp</code>.</li>
+  <li><strong>Client, blocking:</strong> <code>TagQuery</code>, <code>BlobQuery</code>, <code>SemanticSearch</code>, <code>TemporalSearch</code>, <code>ReorganizeBlob</code>, <code>DelBlob</code>, <code>RegisterTarget</code>.</li>
+  <li><strong>Client, asynchronous:</strong> <code>AsyncGetOrCreateTag</code>, <code>AsyncPutBlob</code>, <code>AsyncPutBlobIfAbsent</code>, <code>AsyncPutBlobIfVersion</code>, <code>AsyncGetBlob</code>, <code>AsyncGetBlobVersioned</code>, <code>AsyncGetBlobSize</code>, <code>AsyncGetContainedBlobs</code>, <code>AsyncDelBlob</code>, <code>AsyncReorganizeBlob</code>, <code>AsyncTagQuery</code>, <code>AsyncBlobQuery</code>, <code>AsyncSemanticSearch</code>, <code>AsyncTemporalSearch</code>, <code>AsyncRegisterTarget</code>, <code>AsyncGetCapacity</code>, <code>AsyncListTargets</code>, <code>AsyncStatTargets</code>, <code>AsyncGetTargetInfo</code>.</li>
+  <li><strong>Types:</strong> <code>UniqueId</code> (the tag id), <code>PoolQuery</code>, <code>Future</code>, <code>SemanticSearchResult</code>, <code>TemporalSearchResult</code>, <code>CapacityInfo</code>, <code>TargetInfo</code>, and the enums <code>RuntimeMode</code>, <code>BdevType</code> (<code>kFile</code>, <code>kRam</code>) and <code>CteOp</code>.</li>
 </ul>
 
 <h2 id="env">Environment variables</h2>
@@ -204,11 +202,11 @@ compose:
   <li><code>default_target_timeout_ms</code> (30000), <code>poll_period_ms</code> (5000).</li>
   <li><code>failover_to_successor</code> (false): route a dead owner's blobs to the first live successor.</li>
 </ul>
-<h3>dpe and organizer</h3>
+<h3>dpe</h3>
 <ul>
   <li><code>dpe.dpe_type</code>: <code>max_bw</code> (default), <code>round_robin</code> or <code>random</code>.</li>
-  <li><code>organizer</code>: <code>none</code> (default), <code>frecency</code>, <code>grayscott</code>, <code>cyclic</code>, <code>scatter</code> or <code>hotset</code>. <code>organizer_tasks</code> (1) and <code>organizer_period_ms</code> (5000) size and pace the periodic rescoring.</li>
 </ul>
+<p>The organizer keys (<code>organizer</code>: <code>none</code> (default), <code>frecency</code>, <code>grayscott</code>, <code>cyclic</code>, <code>scatter</code> or <code>hotset</code>; <code>organizer_tasks</code> (1); <code>organizer_period_ms</code> (5000)) are no longer read from the core entry. They belong to the separate <code>clio_cte_data_reorganizer</code> compose entry (pool 571.0, <code>core_pool_id</code> 512.0), which runs the periodic rescoring.</p>
 
 <h2>Where to go next</h2>
 <ul>

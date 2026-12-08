@@ -30,15 +30,15 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
-#include <clio_cte/core/data_organizer/grayscott_organizer.h>
-#include <clio_cte/core/core_runtime.h>
+#include <clio_cte/data_reorganizer/policies/grayscott_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
 
-namespace clio::cte::core {
+namespace clio::cte::data_reorganizer {
 
 bool GrayScottDataOrganizer::PageOf(const std::string &blob_name,
                                     clio::run::u64 &out) {
@@ -96,7 +96,7 @@ clio::run::TaskResume GrayScottDataOrganizer::Reorganize(
 #endif
   CLIO_TASK_BODY_BEGIN
   std::vector<OrganizerBlobStat> stats;
-  server->CollectOrganizerBlobStats(replica_id, stats);
+  CLIO_CO_AWAIT(server->CollectOrganizerBlobStats(replica_id, stats));
   // Page count per tag gives the region geometry. With several replicas each
   // sees a hash-partitioned slice, so scale the slice back up; the ratio is
   // what matters and 4*nz is large.
@@ -110,8 +110,7 @@ clio::run::TaskResume GrayScottDataOrganizer::Reorganize(
     const float target = TargetScore(stat, now, hint, pages);
     if (target < 0.0f || std::fabs(target - stat.score_) < kEpsilon) continue;
     clio::run::u32 rc = 0;
-    CLIO_CO_AWAIT(server->ReorganizeBlobInternal(stat.tag_id_, stat.blob_name_,
-                                                 target, rc));
+    CLIO_CO_AWAIT(server->ApplyScore(stat, target, rc));
     if (rc != 0) {
       HLOG(kDebug, "GrayScottDataOrganizer: rescore skipped/failed: tag={} blob={} target={} rc={}",
            stat.tag_name_, stat.blob_name_, target, rc);
@@ -121,4 +120,4 @@ clio::run::TaskResume GrayScottDataOrganizer::Reorganize(
   CLIO_TASK_BODY_END
 }
 
-}  // namespace clio::cte::core
+}  // namespace clio::cte::data_reorganizer

@@ -872,8 +872,8 @@ bool IpcManagerRun2Run::AllContainersPresent(
   // Registered is not enough either: the real container is registered before
   // its Create body has run, and a peer that finished startup first can send
   // it work in that window. CTE's GetOrCreateTag then ran against a container
-  // whose Create had not yet allocated its telemetry ring and dereferenced
-  // null in LogTelemetry (SIGSEGV on one rank of a 4-node clio-ml run). Hold
+  // whose Create had not yet allocated its per-container state and
+  // dereferenced null there (SIGSEGV on one rank of a 4-node clio-ml run). Hold
   // the archive until the pool's Create has finished, like IsClientAdmissible
   // does for local clients.
   for (const auto &task_info : archive.GetTaskInfos()) {

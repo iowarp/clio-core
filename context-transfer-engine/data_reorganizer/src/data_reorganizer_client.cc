@@ -31,41 +31,6 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-// DataOrganizerFactory: name -> organizer instance. Each organization POLICY
-// implementation lives in its own source file in this directory; register
-// new policies here.
-
-#include <clio_cte/core/data_organizer/data_organizer.h>
-#include <clio_cte/core/data_organizer/frecency_organizer.h>
-#include <clio_cte/core/data_organizer/cyclic_organizer.h>
-#include <clio_cte/core/data_organizer/grayscott_organizer.h>
-#include <clio_cte/core/data_organizer/hotset_organizer.h>
-#include <clio_cte/core/data_organizer/scatter_organizer.h>
-
-namespace clio::cte::core {
-
-std::unique_ptr<DataOrganizer> DataOrganizerFactory::Get(
-    const std::string &name) {
-  if (name.empty() || name == "none") {
-    return nullptr;
-  }
-  if (name == "frecency") {
-    return std::make_unique<FrecencyDataOrganizer>();
-  }
-  if (name == "grayscott") {
-    return std::make_unique<GrayScottDataOrganizer>();
-  }
-  if (name == "cyclic") {
-    return std::make_unique<CyclicDataOrganizer>();
-  }
-  if (name == "scatter") {
-    return std::make_unique<ScatterDataOrganizer>();
-  }
-  if (name == "hotset") {
-    return std::make_unique<HotSetDataOrganizer>();
-  }
-  HLOG(kError, "DataOrganizerFactory: unknown organizer '{}'", name);
-  return nullptr;
-}
-
-}  // namespace clio::cte::core
+// The data reorganizer client is header-only (data_reorganizer_client.h);
+// this translation unit gives the client library its compilation unit.
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>

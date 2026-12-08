@@ -1378,38 +1378,6 @@ TEST_CASE("Autogen - CTE GetTagSizeTask coverage", "[autogen][cte][gettagsize]")
   }
 }
 
-TEST_CASE("Autogen - CTE PollTelemetryLogTask coverage", "[autogen][cte][polltelemetrylog]") {
-  EnsureInitialized();
-
-  auto* ipc_manager = CLIO_IPC;
-
-  SECTION("NewTask and SaveTask/LoadTask for PollTelemetryLogTask") {
-    auto orig_task = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-
-    if (orig_task.IsNull()) {
-      INFO("Failed to create PollTelemetryLogTask - skipping test");
-      return;
-    }
-
-    INFO("PollTelemetryLogTask created successfully");
-
-    clio::run::SaveTaskArchive save_archive(clio::run::MsgType::kSerializeIn);
-    save_archive << *orig_task;
-
-    std::string save_data = save_archive.GetData();
-    clio::run::LoadTaskArchive load_archive(save_data);
-    load_archive.msg_type_ = clio::run::MsgType::kSerializeIn;
-
-    auto loaded_task = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    load_archive >> *loaded_task;
-
-    REQUIRE(!loaded_task.IsNull());
-    INFO("PollTelemetryLogTask SaveTask/LoadTask completed");
-
-    orig_task.reset();
-    loaded_task.reset();
-  }
-}
 
 TEST_CASE("Autogen - CTE GetBlobScoreTask coverage", "[autogen][cte][getblobscore]") {
   EnsureInitialized();
@@ -2283,17 +2251,6 @@ TEST_CASE("Autogen - CTE Additional Task Coverage", "[autogen][cte][additional]"
     }
   }
 
-  SECTION("Copy for PollTelemetryLogTask") {
-    auto task1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto task2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-
-    if (!task1.IsNull() && !task2.IsNull()) {
-      task2->Copy(task1);
-      INFO("PollTelemetryLogTask Copy completed");
-      task1.reset();
-      task2.reset();
-    }
-  }
 
   SECTION("Copy for TagQueryTask") {
     auto task1 = ipc_manager->NewTask<clio::cte::core::TagQueryTask>();
@@ -2409,17 +2366,6 @@ TEST_CASE("Autogen - CTE Additional AggregateOut Tests", "[autogen][cte][aggrega
     }
   }
 
-  SECTION("AggregateOut for PollTelemetryLogTask") {
-    auto task1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto task2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-
-    if (!task1.IsNull() && !task2.IsNull()) {
-      task1->AggregateOut(task2.template Cast<clio::run::Task>());
-      INFO("PollTelemetryLogTask AggregateOut completed");
-      task1.reset();
-      task2.reset();
-    }
-  }
 
   SECTION("AggregateOut for RegisterTargetTask") {
     auto task1 = ipc_manager->NewTask<clio::cte::core::RegisterTargetTask>();
@@ -3008,16 +2954,6 @@ TEST_CASE("Autogen - CTE Comprehensive Copy tests", "[autogen][cte][copy][compre
 
   auto* ipc_manager = CLIO_IPC;
 
-  SECTION("Copy for PollTelemetryLogTask") {
-    auto task1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto task2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task1.IsNull() && !task2.IsNull()) {
-      task2->Copy(task1);
-      INFO("PollTelemetryLogTask Copy completed");
-      task1.reset();
-      task2.reset();
-    }
-  }
 
   SECTION("Copy for UnregisterTargetTask") {
     auto task1 = ipc_manager->NewTask<clio::cte::core::UnregisterTargetTask>();
@@ -3690,21 +3626,6 @@ TEST_CASE("Autogen - CTE More SerializeOut", "[autogen][cte][serializeout][more]
     }
   }
 
-  SECTION("SerializeOut for PollTelemetryLogTask") {
-    auto task = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task.IsNull()) {
-      clio::run::SaveTaskArchive save_archive(clio::run::MsgType::kSerializeOut);
-      save_archive << *task;
-      std::string data = save_archive.GetData();
-      clio::run::LoadTaskArchive load_archive(data);
-      load_archive.msg_type_ = clio::run::MsgType::kSerializeOut;
-      auto loaded = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-      load_archive >> *loaded;
-      INFO("PollTelemetryLogTask SerializeOut completed");
-      task.reset();
-      loaded.reset();
-    }
-  }
 
   SECTION("SerializeOut for GetBlobScoreTask") {
     auto task = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -4048,17 +3969,6 @@ TEST_CASE("Autogen - CTE Remaining tasks Copy and AggregateOut", "[autogen][cte]
     }
   }
 
-  SECTION("PollTelemetryLogTask Copy+AggregateOut") {
-    auto task1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto task2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task1.IsNull() && !task2.IsNull()) {
-      task2->Copy(task1);
-      task1->AggregateOut(task2.template Cast<clio::run::Task>());
-      INFO("PollTelemetryLogTask Copy+AggregateOut completed");
-      task1.reset();
-      task2.reset();
-    }
-  }
 
   SECTION("GetBlobScoreTask Copy+AggregateOut") {
     auto task1 = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -4678,20 +4588,6 @@ TEST_CASE("Autogen - CTE All Methods SaveTask/LoadTask", "[autogen][cte][all][sa
     }
   }
 
-  SECTION("PollTelemetryLogTask both modes") {
-    auto task = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task.IsNull()) {
-      clio::run::SaveTaskArchive save_in(clio::run::MsgType::kSerializeIn);
-      save_in << *task;
-      clio::run::LoadTaskArchive load_in(save_in.GetData());
-      load_in.msg_type_ = clio::run::MsgType::kSerializeIn;
-      auto loaded = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-      load_in >> *loaded;
-      INFO("PollTelemetryLogTask SerializeIn completed");
-      loaded.reset();
-      task.reset();
-    }
-  }
 
   SECTION("GetBlobScoreTask both modes") {
     auto task = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -5494,31 +5390,6 @@ TEST_CASE("Autogen - CTE Full Coverage Per Task", "[autogen][cte][full]") {
     }
   }
 
-  SECTION("PollTelemetryLogTask full") {
-    auto t1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto t2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!t1.IsNull() && !t2.IsNull()) {
-      clio::run::SaveTaskArchive si(clio::run::MsgType::kSerializeIn);
-      si << *t1;
-      clio::run::LoadTaskArchive li(si.GetData());
-      li.msg_type_ = clio::run::MsgType::kSerializeIn;
-      auto l1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-      li >> *l1;
-      clio::run::SaveTaskArchive so(clio::run::MsgType::kSerializeOut);
-      so << *t1;
-      clio::run::LoadTaskArchive lo(so.GetData());
-      lo.msg_type_ = clio::run::MsgType::kSerializeOut;
-      auto l2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-      lo >> *l2;
-      t2->Copy(t1);
-      t1->AggregateOut(t2.template Cast<clio::run::Task>());
-      INFO("PollTelemetryLogTask full completed");
-      l1.reset();
-      l2.reset();
-      t1.reset();
-      t2.reset();
-    }
-  }
 
   SECTION("GetBlobScoreTask full") {
     auto t1 = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -5682,7 +5553,6 @@ TEST_CASE("Autogen - CTE Runtime Container Methods", "[autogen][cte][runtime]") 
     auto task_delblob = cte_runtime.NewTask(clio::cte::core::Method::kDelBlob);
     auto task_deltag = cte_runtime.NewTask(clio::cte::core::Method::kDelTag);
     auto task_tagsize = cte_runtime.NewTask(clio::cte::core::Method::kGetTagSize);
-    auto task_telem = cte_runtime.NewTask(clio::cte::core::Method::kPollTelemetryLog);
     auto task_score = cte_runtime.NewTask(clio::cte::core::Method::kGetBlobScore);
     auto task_blobsize = cte_runtime.NewTask(clio::cte::core::Method::kGetBlobSize);
     auto task_contained = cte_runtime.NewTask(clio::cte::core::Method::kGetContainedBlobs);
@@ -5706,7 +5576,6 @@ TEST_CASE("Autogen - CTE Runtime Container Methods", "[autogen][cte][runtime]") 
     if (!task_delblob.IsNull()) task_delblob.reset();
     if (!task_deltag.IsNull()) task_deltag.reset();
     if (!task_tagsize.IsNull()) task_tagsize.reset();
-    if (!task_telem.IsNull()) task_telem.reset();
     if (!task_score.IsNull()) task_score.reset();
     if (!task_blobsize.IsNull()) task_blobsize.reset();
     if (!task_contained.IsNull()) task_contained.reset();
@@ -5913,20 +5782,6 @@ TEST_CASE("Autogen - CTE Runtime Container Methods", "[autogen][cte][runtime]") 
       loaded.reset();
     }
 
-    // Test SaveTask and LoadTask for PollTelemetryLogTask
-    auto task_te = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task_te.IsNull()) {
-      clio::run::shared_ptr<clio::run::Task> task_ptr = task_te.template Cast<clio::run::Task>();
-      clio::run::SaveTaskArchive save_archive(clio::run::MsgType::kSerializeIn);
-      cte_runtime.SaveTask(clio::cte::core::Method::kPollTelemetryLog, save_archive, task_ptr);
-      clio::run::LoadTaskArchive load_archive(save_archive.GetData());
-      load_archive.msg_type_ = clio::run::MsgType::kSerializeIn;
-      auto loaded = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-      clio::run::shared_ptr<clio::run::Task> loaded_ptr = loaded.template Cast<clio::run::Task>();
-      cte_runtime.LoadTask(clio::cte::core::Method::kPollTelemetryLog, load_archive, loaded_ptr);
-      task_te.reset();
-      loaded.reset();
-    }
 
     // Test SaveTask and LoadTask for GetBlobScoreTask
     auto task_sc = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -6128,14 +5983,6 @@ TEST_CASE("Autogen - CTE Runtime Container Methods", "[autogen][cte][runtime]") 
       orig_ts.reset();
     }
 
-    // Test NewCopyTask for PollTelemetryLogTask
-    auto orig_te = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!orig_te.IsNull()) {
-      clio::run::shared_ptr<clio::run::Task> orig_ptr = orig_te.template Cast<clio::run::Task>();
-      auto copy = cte_runtime.NewCopyTask(clio::cte::core::Method::kPollTelemetryLog, orig_ptr, false);
-      if (!copy.IsNull()) copy.reset();
-      orig_te.reset();
-    }
 
     // Test NewCopyTask for GetBlobScoreTask
     auto orig_sc = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -6339,16 +6186,6 @@ TEST_CASE("Autogen - CTE Runtime Container Methods", "[autogen][cte][runtime]") 
       t2_ts.reset();
     }
 
-    // Test AggregateOut for PollTelemetryLogTask
-    auto t1_tl = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto t2_tl = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!t1_tl.IsNull() && !t2_tl.IsNull()) {
-      clio::run::shared_ptr<clio::run::Task> ptr1 = t1_tl.template Cast<clio::run::Task>();
-      clio::run::shared_ptr<clio::run::Task> ptr2 = t2_tl.template Cast<clio::run::Task>();
-      ptr1->AggregateOut(ptr2.template Cast<clio::run::Task>());
-      t1_tl.reset();
-      t2_tl.reset();
-    }
 
     // Test AggregateOut for GetBlobScoreTask
     auto t1_sc = ipc_manager->NewTask<clio::cte::core::GetBlobScoreTask>();
@@ -8176,41 +8013,6 @@ TEST_CASE("Autogen - CTE GetBlobScoreTask coverage", "[autogen][cte][getblobscor
   }
 }
 
-TEST_CASE("Autogen - CTE PollTelemetryLogTask coverage", "[autogen][cte][polltelemetry]") {
-  EnsureInitialized();
-
-  auto* ipc_manager = CLIO_IPC;
-
-  SECTION("PollTelemetryLogTask NewTask and SerializeIn/SerializeOut") {
-    auto task = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-
-    if (task.IsNull()) {
-      INFO("Failed to create PollTelemetryLogTask - skipping test");
-      return;
-    }
-
-    clio::run::SaveTaskArchive save_in(clio::run::MsgType::kSerializeIn);
-    task->SerializeIn(save_in);
-
-    clio::run::SaveTaskArchive save_out(clio::run::MsgType::kSerializeOut);
-    task->SerializeOut(save_out);
-
-    task.reset();
-    INFO("PollTelemetryLogTask serialization tests passed");
-  }
-
-  SECTION("PollTelemetryLogTask Copy and AggregateOut") {
-    auto task1 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    auto task2 = ipc_manager->NewTask<clio::cte::core::PollTelemetryLogTask>();
-    if (!task1.IsNull() && !task2.IsNull()) {
-      task1->Copy(task2);
-      task1->AggregateOut(task2.template Cast<clio::run::Task>());
-      task1.reset();
-      task2.reset();
-    }
-    INFO("PollTelemetryLogTask Copy and AggregateOut test passed");
-  }
-}
 
 TEST_CASE("Autogen - CTE GetContainedBlobsTask coverage", "[autogen][cte][getcontainedblobs]") {
   EnsureInitialized();
@@ -10220,24 +10022,6 @@ TEST_CASE("Autogen - CTE Core LocalSaveTask/LocalLoadTask Safe Methods", "[autog
     }
   }
 
-  SECTION("PollTelemetryLog LocalLoadTask only") {
-    // PollTelemetryLog SerializeIn only has minimum_logical_time_ (u64 - safe)
-    auto task = cte_runtime.NewTask(clio::cte::core::Method::kPollTelemetryLog);
-    if (!task.IsNull()) {
-      clio::run::priv::vector<char> save_buf(CLIO_PRIV_ALLOC);
-    clio::run::DefaultSaveArchive save_archive(clio::run::LocalMsgType::kSerializeOut, save_buf);
-      cte_runtime.LocalSaveTask(clio::cte::core::Method::kPollTelemetryLog, save_archive, task);
-
-      auto loaded = cte_runtime.NewTask(clio::cte::core::Method::kPollTelemetryLog);
-      if (!loaded.IsNull()) {
-        clio::run::DefaultLoadArchive load_archive(save_archive.GetMutableData());
-        cte_runtime.LocalLoadTask(clio::cte::core::Method::kPollTelemetryLog, load_archive, loaded);
-        loaded.reset();
-      }
-      task.reset();
-      INFO("CTE PollTelemetryLog LocalLoadTask completed");
-    }
-  }
 }
 
 TEST_CASE("Autogen - CTE Core LocalAllocLoadTask Safe Methods", "[autogen][cte][localallocload]") {
@@ -11459,7 +11243,6 @@ TEST_CTE_TASK_METHODS(clio::cte::core::ReorganizeBlobTask, "ReorganizeBlobTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::DelBlobTask, "DelBlobTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::DelTagTask, "DelTagTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::GetTagSizeTask, "GetTagSizeTask")
-TEST_CTE_TASK_METHODS(clio::cte::core::PollTelemetryLogTask, "PollTelemetryLogTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::GetBlobScoreTask, "GetBlobScoreTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::GetBlobSizeTask, "GetBlobSizeTask")
 TEST_CTE_TASK_METHODS(clio::cte::core::GetContainedBlobsTask, "GetContainedBlobsTask")
@@ -12073,7 +11856,6 @@ TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::ReorganizeBlobTask, "Reorgani
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::DelBlobTask, "DelBlobTask")
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::DelTagTask, "DelTagTask")
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::GetTagSizeTask, "GetTagSizeTask")
-TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::PollTelemetryLogTask, "PollTelemetryLogTask")
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::GetBlobScoreTask, "GetBlobScoreTask")
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::GetBlobSizeTask, "GetBlobSizeTask")
 TEST_CTE_TASK_SERIALIZE_ROUNDTRIP(clio::cte::core::GetContainedBlobsTask, "GetContainedBlobsTask")
@@ -12388,29 +12170,6 @@ TEST_CASE("Autogen - CTE Context struct GlobalSerialize", "[autogen][cte][contex
     INFO("Context GlobalSerialize roundtrip completed");
   }
 
-  SECTION("CteTelemetry GlobalSerialize roundtrip") {
-    clio::cte::core::CteTelemetry telem;
-    telem.op_ = clio::cte::core::CteOp::kPutBlob;
-    telem.off_ = 100;
-    telem.size_ = 200;
-    telem.logical_time_ = 42;
-
-    std::vector<char> buf;
-    {
-      ctp::ipc::GlobalSerialize<std::vector<char>> oar(buf);
-      oar(telem);
-      oar.Finalize();
-    }
-    clio::cte::core::CteTelemetry loaded;
-    {
-      ctp::ipc::GlobalDeserialize<std::vector<char>> iar(buf);
-      iar(loaded);
-    }
-    REQUIRE(loaded.off_ == 100);
-    REQUIRE(loaded.size_ == 200);
-    REQUIRE(loaded.logical_time_ == 42);
-    INFO("CteTelemetry GlobalSerialize roundtrip completed");
-  }
 
   SECTION("Context default constructor") {
     clio::cte::core::Context ctx;
@@ -12426,17 +12185,6 @@ TEST_CASE("Autogen - CTE Context struct GlobalSerialize", "[autogen][cte][contex
     INFO("Context default ctor completed");
   }
 
-  SECTION("CteTelemetry parameterized constructor") {
-    auto now_tp = std::chrono::steady_clock::now();
-    auto now = static_cast<clio::run::u64>(now_tp.time_since_epoch().count());
-    clio::cte::core::CteTelemetry telem(
-        clio::cte::core::CteOp::kGetBlob, 10, 20,
-        clio::cte::core::TagId::GetNull(), now, now, 99);
-    REQUIRE(telem.off_ == 10);
-    REQUIRE(telem.size_ == 20);
-    REQUIRE(telem.logical_time_ == 99);
-    INFO("CteTelemetry parameterized ctor completed");
-  }
 }
 
 // ============================================================================
@@ -13054,7 +12802,6 @@ TEST_CASE("Autogen - CTE Container LocalSave/Load dispatch extended", "[autogen]
     }
   }
 
-  // NOTE: PollTelemetryLogTask has priv::vector<CteTelemetry> - unsafe for binary serialization
 
   SECTION("LocalSaveTask/LocalLoadTask for GetContainedBlobsTask") {
     auto task = cte_runtime.NewTask(clio::cte::core::Method::kGetContainedBlobs);

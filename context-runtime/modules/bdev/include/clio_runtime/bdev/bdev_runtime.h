@@ -234,7 +234,18 @@ class Runtime : public clio::run::Container {
   /** Reserve this transfer's slice of the device timeline and wait for it. */
   clio::run::TaskResume ThrottleFor(clio::run::u64 bytes);
 
-  std::unique_ptr<BdevTransport> transport_;
+  /**
+   * The storage transport. Shared because Destroy() can run while tasks on
+   * other workers are still inside it: every operation holds its own
+   * reference (Transport()) for its whole duration, so the transport is torn
+   * down (its destructor calls Destroy()) when the last of them finishes.
+   * Operations that start after Destroy() see null and fail.
+   */
+  std::shared_ptr<BdevTransport> transport_;
+  /** Guards the transport_ pointer itself, not the transport. */
+  mutable std::mutex transport_mu_;
+  /** This pool's transport, or null once Destroy() has released it. */
+  std::shared_ptr<BdevTransport> Transport() const;
 
   std::atomic<clio::run::u64> total_reads_;
   std::atomic<clio::run::u64> total_writes_;

@@ -39,7 +39,7 @@
  * - FrecencyDataOrganizer::ComputeScore (pure scoring function)
  * - Organizer config parsing (organizer / organizer_tasks /
  *   organizer_period_ms)
- * - End-to-end: the periodic DynamicReorganize task rescores blobs by
+ * - End-to-end: the periodic ReorganizePass task rescores blobs by
  *   frecency — a frequently-read blob placed cold floats up, an untouched
  *   blob placed hot sinks down — with data integrity preserved across the
  *   internally-driven moves.
@@ -48,8 +48,9 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
-#include <clio_cte/core/data_organizer/data_organizer.h>
-#include <clio_cte/core/data_organizer/frecency_organizer.h>
+#include <clio_cte/data_reorganizer/data_reorganizer_client.h>
+#include <clio_cte/data_reorganizer/policies/data_organizer.h>
+#include <clio_cte/data_reorganizer/policies/frecency_organizer.h>
 
 #include <chrono>
 #include <cstdio>
@@ -204,6 +205,11 @@ compose:
     dpe:
       dpe_type: "max_bw"
 
+  - mod_name: clio_cte_data_reorganizer
+    pool_name: clio_cte_data_reorganizer
+    pool_query: local
+    pool_id: "571.0"
+    core_pool_id: "512.0"
     organizer: "frecency"
     organizer_tasks: 2
     organizer_period_ms: )" << kOrganizerPeriodMs << R"(
@@ -236,7 +242,7 @@ static DataOrganizerTestFixture *g_fixture = nullptr;
  * Test: factory resolves organizer names
  */
 TEST_CASE("DataOrganizer - Factory", "[organizer][factory]") {
-  using clio::cte::core::DataOrganizerFactory;
+  using clio::cte::data_reorganizer::DataOrganizerFactory;
 
   auto frecency = DataOrganizerFactory::Get("frecency");
   REQUIRE(frecency != nullptr);
@@ -253,8 +259,8 @@ TEST_CASE("DataOrganizer - Factory", "[organizer][factory]") {
  * Test: frecency scoring math — hot beats cold, bounds hold
  */
 TEST_CASE("DataOrganizer - Frecency Score", "[organizer][frecency][score]") {
-  using clio::cte::core::FrecencyDataOrganizer;
-  using clio::cte::core::OrganizerBlobStat;
+  using clio::cte::data_reorganizer::FrecencyDataOrganizer;
+  using clio::cte::data_reorganizer::OrganizerBlobStat;
   using clio::cte::core::Timestamp;
 
   // Arbitrary steady-clock ns — large enough that subtracting ten recency
@@ -306,32 +312,38 @@ TEST_CASE("DataOrganizer - Frecency Score", "[organizer][frecency][score]") {
  * Test: organizer config keys parse (and invalid names are rejected)
  */
 TEST_CASE("DataOrganizer - Config Parse", "[organizer][config]") {
-  clio::cte::core::Config config;
+  using clio::cte::data_reorganizer::DataReorganizerConfig;
+  auto parse = [](const std::string &yaml, DataReorganizerConfig &out) {
+    clio::run::PoolConfig pool_config;
+    pool_config.config_ = yaml;
+    out.LoadConfig(pool_config);
+  };
 
-  bool ok = config.LoadFromString(R"(
-organizer: "frecency"
-organizer_tasks: 4
-organizer_period_ms: 250
-)");
-  REQUIRE(ok);
-  REQUIRE(config.organizer_.name_ == "frecency");
-  REQUIRE(config.organizer_.organizer_tasks_ == 4);
-  REQUIRE(config.organizer_.period_ms_ == 250);
+  DataReorganizerConfig config;
+  parse("organizer: \"frecency\"\norganizer_tasks: 4\norganizer_period_ms: 250\n",
+        config);
+  REQUIRE(config.organizer_ == "frecency");
+  REQUIRE(config.organizer_tasks_ == 4);
+  REQUIRE(config.organizer_period_ms_ == 250);
 
-  // Defaults: disabled, 1 task
-  clio::cte::core::Config defaults;
-  REQUIRE(defaults.organizer_.name_ == "none");
-  REQUIRE(defaults.organizer_.organizer_tasks_ == 1);
+  // Defaults: disabled, 1 task, 5 s period, core 512.0
+  DataReorganizerConfig defaults;
+  REQUIRE(defaults.organizer_ == "none");
+  REQUIRE(defaults.organizer_tasks_ == 1);
+  REQUIRE(defaults.organizer_period_ms_ == 5000);
+  REQUIRE(defaults.core_pool_id_ == clio::cte::core::kCtePoolId);
 
-  // Invalid organizer name is rejected
-  clio::cte::core::Config bad;
-  REQUIRE(!bad.LoadFromString("organizer: \"bogus\"\n"));
+  // Invalid organizer name falls back to "none"
+  DataReorganizerConfig bad;
+  parse("organizer: \"bogus\"\n", bad);
+  REQUIRE(bad.organizer_ == "none");
 
-  // organizer_tasks: 0 is rejected
-  clio::cte::core::Config zero_tasks;
-  REQUIRE(!zero_tasks.LoadFromString("organizer_tasks: 0\n"));
+  // organizer_tasks: 0 falls back to 1
+  DataReorganizerConfig zero_tasks;
+  parse("organizer_tasks: 0\n", zero_tasks);
+  REQUIRE(zero_tasks.organizer_tasks_ == 1);
 
-  INFO("SUCCESS: organizer config parsing");
+  INFO("SUCCESS: data reorganizer config parsing");
 }
 
 /**
@@ -339,7 +351,7 @@ organizer_period_ms: 250
  *
  * The blob starts at score 0.2 and is then read repeatedly. Frecency for a
  * just-read blob with ~30 accesses is ~0.85 (recency ~1.0, frequency
- * ~30/40), so after a few DynamicReorganize periods the score must have
+ * ~30/40), so after a few ReorganizePass periods the score must have
  * risen well past 0.5 without any explicit ReorganizeBlob call.
  */
 TEST_CASE("DataOrganizer - Hot Blob Promoted", "[organizer][promote][noleak]") {

@@ -1,0 +1,115 @@
+<!--
+title: shm_singlefs
+heading: shm_singlefs: <em>single_fs over the shared-memory cache.</em>
+description: shm_singlefs, single_fs with the CTE client under its store connected to the node's shared-memory write-through cache: which calls become copies into the segment and which stay tasks, why fsync and crash consistency are unchanged, how it finds the cache, and what to set.
+eyebrow: Modules · Files and streams
+lede: shm_singlefs runs single_fs unchanged and connects one thing before mount, the CTE client its store calls through, to the node's shared-memory cache segment. File page writes and cached reads then complete in the FUSE daemon with no task. The namespace, journal, write-back, recovery and fsync guarantee are single_fs's.
+facts: Library | clio_cte_shm_singlefs (client only) ; Backend | CLIO_FS_BACKEND=shm_single (Linux) ; Needs | CLIO_SINGLE_FS_CORE_POOL set to the shm cache (568.0) ; Build option | CLIO_CTE_ENABLE_SHM_SINGLEFS (ON) ; Source | context-transfer-engine/shm_singlefs
+-->
+<h2>How it relates to single_fs</h2>
+<p>shm_singlefs is about a hundred lines. <code>CLIO_FS_BACKEND=shm_single</code>
+starts the <a href="/modules/single-fs.html">single_fs</a> FUSE session with
+one pre-mount hook, <code>ConnectDataCache(fs)</code>, which finds the
+<a href="/modules/shm-cache.html">shared-memory cache</a> fronting the
+store's pool and calls <code>ConnectCache</code> on the store's CTE client.
+It does not subclass single_fs, and it has no segment, table or thread of its
+own: every data structure on the <a href="/modules/single-fs.html#structures">single_fs
+page</a> is unchanged, in the same daemon process, with the same blobs in
+the CTE. The design note <code>shm_design.md</code> plans a dedicated
+single_fs segment ("S") that the runtime would own; it is not
+implemented.</p>
+<pre data-label="bash">
+CLIO_FS_BACKEND=shm_single CLIO_SINGLE_FS_CORE_POOL=568.0 \
+  clio_cte_fuse /mnt/clio
+</pre>
+<p><code>CLIO_SINGLE_FS_CORE_POOL</code> must name the cache pool (or its
+entry pool, 564.0 when the indexer is composed above it). With the default
+512.0 the connect is refused and the daemon logs <code>shm_singlefs:
+WARNING: data path on the task path</code>; it still works, as plain
+single_fs.</p>
+
+<h2 id="paths">Which calls take the segment</h2>
+<figure class="diagram">
+  <svg viewBox="0 0 860 300" role="img" aria-label="shm_singlefs: single_fs in the FUSE daemon; page puts and cached gets go into the shm segment, metadata, journal and sync calls go as tasks to the cache container, which orders them behind buffered writes">
+    <defs><marker id="ss0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
+    <rect class="box alt" x="20" y="20" width="820" height="80" rx="10"/><text class="title" x="32" y="42">FUSE daemon: single_fs (namespace, journal, write-back, recovery)</text><text class="muted" x="32" y="62">Store → CTE client bound to 568.0, connected to the segment</text><text class="muted" x="32" y="80">page PutBlob / GetBlob / GetBlobSize try the segment; everything else is a task</text>
+    <rect class="box hl" x="20" y="150" width="380" height="80" rx="10"/><text class="title" x="32" y="172">shm cache segment (runtime-owned)</text><text class="muted" x="32" y="192">page bytes of &lt;name&gt;/d/&lt;ino&gt;</text><text class="muted" x="32" y="210">dirty ranges per client thread</text>
+    <rect class="box hl" x="460" y="150" width="380" height="80" rx="10"/><text class="title" x="472" y="172">shm cache container (568.0)</text><text class="muted" x="472" y="192">meta and journal puts, SyncTag, deletes</text><text class="muted" x="472" y="210">ordered behind this node's buffered writes</text>
+    <path class="edge hl" d="M200,100 L200,148" marker-end="url(#ss0)"/><text class="muted" x="208" y="130">memcpy, no task</text>
+    <path class="edge" d="M640,100 L640,148" marker-end="url(#ss0)"/><text class="muted" x="648" y="130">tasks</text>
+    <path class="edge" d="M400,190 L458,190" marker-end="url(#ss0)"/><text class="muted" x="404" y="180">FlushLog</text>
+    <rect class="box" x="460" y="250" width="380" height="40" rx="8" stroke-dasharray="4 4"/><text class="muted" x="472" y="275">down the chain: write-back 567.0 → cores, replication</text>
+    <path class="edge" d="M650,230 L650,248" marker-end="url(#ss0)"/>
+  </svg>
+  <figcaption>Only plain page writes and reads the segment can serve change
+  path. Metadata puts carry the replace flag, which the segment refuses, so
+  they stay tasks and the cache orders them after the data before them.</figcaption>
+</figure>
+<div class="table-wrap"><table>
+  <thead><tr><th>single_fs call</th><th>Over the shm cache</th></tr></thead>
+  <tbody>
+    <tr><td>Page <code>PutBlob</code> (flags 0) into <code>&lt;name&gt;/d/&lt;ino&gt;</code></td><td>A copy into the segment plus one dirty-range record. No task.</td></tr>
+    <tr><td>Page <code>GetBlob</code>, <code>GetBlobSize</code></td><td>Served from the segment when it holds the bytes or the size; otherwise a task to the cache container, which waits for this node's buffered ranges of the blob first.</td></tr>
+    <tr><td>Item, superblock and journal-chunk puts</td><td>Tasks to the cache container: they use <code>kCtePutReplace</code>, which the segment refuses. The container orders them behind the writes it buffers.</td></tr>
+    <tr><td><code>SyncTag</code> (journal flush, write-back, fsync)</td><td>A task. The cache waits until every range this node logged so far has flushed, returns the tag's sticky flush error, then syncs down the chain. fsync's guarantee is therefore the same as single_fs's.</td></tr>
+    <tr><td>FUSE flush (close of a writing handle)</td><td>Polls the cache until the file's pages have landed (gives up after 30 s with no progress), then reports a sticky error or <code>ENOSPC</code>. Plain single_fs only reports the error.</td></tr>
+    <tr><td>Deletes, tag opens, listings</td><td>Tasks, as in single_fs (tag opens may be answered from the segment's tag table).</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="memory">Memory</h2>
+<ul>
+  <li><strong>Daemon</strong>: single_fs's item cache under
+  <code>CLIO_SINGLE_FS_CACHE_MB</code>, unchanged. The daemon also maps the
+  segment.</li>
+  <li><strong>Shared memory</strong>: the cache segment, created by the
+  runtime's cache container and sized by its <code>capacity</code> (2 GB in
+  the default configuration, 256 MiB if unset). It counts against
+  <code>/dev/shm</code>.</li>
+  <li><strong>Full segment</strong>: a page put waits up to 250 ms for the
+  flusher to free room, then writes around the cache as a task. A put to a
+  pinned entry retries 8 times with 4 to 256 µs back-off, then takes the
+  task path.</li>
+</ul>
+
+<h2 id="crashes">Crashes</h2>
+<p>single_fs's crash argument holds unchanged, because the journal, item and
+superblock writes and every <code>SyncTag</code> barrier go through the same
+cache container as tasks, after the data before them:</p>
+<ul>
+  <li><strong>Daemon killed</strong>: the segment lives in the runtime, so
+  ranges the daemon logged are still flushed; a copy in progress is rolled
+  back by the cache's repair of the dead thread. At the next mount single_fs
+  replays its journal as usual.</li>
+  <li><strong>Runtime killed</strong>: buffered pages not yet flushed are
+  lost with the segment. As with single_fs, only data fsynced before the
+  kill is promised; the size-before-bytes and trim rules keep stale bytes
+  from reappearing.</li>
+</ul>
+
+<h2>Finding the cache</h2>
+<ol class="steps">
+  <li>Read the locator registered for the store's pool in the runtime's
+  metadata directory. A cache registers it at the start of its Create, before
+  its segment exists, so a mount that races the runtime's startup waits
+  (<code>CLIO_SHM_SINGLEFS_CACHE_WAIT_S</code>, default 120 s) for the
+  locator to turn ready instead of falling back.</li>
+  <li>Otherwise ask the canonical core pool for the keys of the cache whose
+  chain ends at it.</li>
+  <li><code>ConnectCache(keys)</code> succeeds only when the store's pool is
+  the cache or its entry pool and the daemon is attached to that runtime's
+  shared memory. Either way the daemon logs one line naming the data path it
+  uses.</li>
+</ol>
+
+<h2>Configuration</h2>
+<dl class="notes">
+  <dt>CLIO_FS_BACKEND=shm_single</dt><dd>Select this backend. Built when <code>CLIO_CTE_ENABLE_SHM_SINGLEFS</code> is on (it needs single_fs).</dd>
+  <dt>CLIO_SINGLE_FS_CORE_POOL</dt><dd>Set it to the cache pool, 568.0.</dd>
+  <dt>CLIO_SHM_SINGLEFS_CACHE_WAIT_S</dt><dd>How long a mount waits for a cache still setting up its segment. Default 120.</dd>
+</dl>
+<p>Every <code>CLIO_SINGLE_FS_*</code> setting applies. The cache must run in
+data mode (<code>md_only: false</code>, the default configuration) for page
+writes to be absorbed.</p>
+<p>Tested by <code>cte_shm_singlefs</code>, the single_fs unit test run with
+<code>SFS_TEST_SHM_CACHE=1</code>, including its kill phases.</p>

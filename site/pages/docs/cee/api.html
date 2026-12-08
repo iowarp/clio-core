@@ -147,7 +147,7 @@ cee.AssimilationCtx(src, dst, format, src_data, depends_on="", range_off=0, rang
 <h3>Safe before initialization</h3>
 <ul>
   <li><code>get_client_status()</code>: <code>available</code>, <code>initialized</code>, <code>pool_query_available</code>, <code>message</code>, plus <code>note</code> or <code>warning</code> when something is missing.</li>
-  <li><code>get_cte_types()</code>: which of <code>TagId</code>, <code>BlobId</code>, <code>CteTelemetry</code> and <code>PoolQuery</code> are bound, and the <code>CteOp</code> values.</li>
+  <li><code>get_cte_types()</code>: which of <code>TagId</code>, <code>BlobId</code> and <code>PoolQuery</code> are bound, and the <code>CteOp</code> values.</li>
   <li><code>initialize_cte_runtime()</code>: sets <code>CLIO_REPO_PATH</code> and <code>LD_LIBRARY_PATH</code> to the module's directory, uses <code>CLIO_SERVER_CONF</code> or generates a one-tier file configuration (port 9129 to 9199, <code>num_threads: 2</code>, a 512MB <code>file</code> tier under the temp directory), calls <code>clio_init(RuntimeMode.kClient, True)</code>, waits 0.5 s, calls <code>initialize_cte(config_path, PoolQuery.Dynamic())</code>, and registers a 512 MB file target at pool id 700.0. Returns <code>success</code>, <code>runtime_init</code>, <code>client_init</code>, <code>cte_init</code>, <code>messages</code>, and <code>target_registered</code> and <code>target_path</code> when it got that far. Progress is also written to <code>cte_init_log_&lt;pid&gt;.json</code> in the temp directory.</li>
 </ul>
 <h3>Data operations</h3>
@@ -162,7 +162,6 @@ cee.AssimilationCtx(src, dst, format, src_data, depends_on="", range_off=0, rang
 <ul>
   <li><code>tag_query(tag_regex, max_tags=0)</code>: <code>Client.TagQuery</code> with <code>PoolQuery.Dynamic()</code>; <code>tags</code> and <code>count</code>.</li>
   <li><code>blob_query(tag_regex, blob_regex, max_blobs=0)</code>: <code>Client.BlobQuery</code>; <code>blobs</code> as (tag name, blob name) pairs and <code>count</code>.</li>
-  <li><code>poll_telemetry_log(minimum_logical_time=0)</code>: entries with <code>op</code>, <code>off</code>, <code>size</code>, <code>tag_id</code> (<code>major</code>, <code>minor</code>, <code>is_null</code>), <code>logical_time</code>, and <code>mod_time</code> and <code>read_time</code> when serializable.</li>
   <li><code>reorganize_blob(tag_id_major, tag_id_minor, blob_name, new_score)</code>: <code>Client.ReorganizeBlob</code>; <code>result_code</code> and <code>success</code>.</li>
 </ul>
 <p>The query and placement tools return an error object when the client is not initialized, but the README documents that calling them before <code>initialize_cte_runtime</code> can still crash the server process.</p>

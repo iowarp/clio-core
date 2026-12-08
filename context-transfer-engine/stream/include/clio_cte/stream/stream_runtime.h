@@ -224,6 +224,19 @@ class Runtime : public clio::run::Container {
   bool LocalSize(const clio::cte::core::TagId &tag, clio::run::u64 *size);
 
   /**
+   * Whether a co-located caller may skip a size raise to `end`: the stream
+   * is known here, not held for reconciliation after a restart, and its size
+   * is already at least `end` (a kMax to `end` would change nothing). Read
+   * under the same lock as SizeOp, so it orders with a truncate's kSet.
+   * @param tag stream tag
+   * @param end the size the caller would raise to
+   * @param size receives the current size (when known)
+   * @return true when the raise would be a no-op
+   */
+  bool SizeCovers(const clio::cte::core::TagId &tag, clio::run::u64 end,
+                  clio::run::u64 *size);
+
+  /**
    * Streams restored from this container's log that the owner of their
    * sizes (clio-fs) has not reconciled yet. After a restart a stream's size
    * may be older than the truth: its file was served elsewhere while this

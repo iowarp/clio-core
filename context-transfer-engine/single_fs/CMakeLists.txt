@@ -17,5 +17,12 @@ add_library(clio_cte_single_fs SHARED
 # library (MSVC writes no .lib for a DLL that exports nothing).
 set_target_properties(clio_cte_single_fs PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(clio_cte_single_fs PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
 target_link_libraries(clio_cte_single_fs PUBLIC clio_cte_core_client)
+# clio_cte_fuse links this library, so it ships with every install.
+install(TARGETS clio_cte_single_fs
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin)
+install(DIRECTORY include/ DESTINATION include)

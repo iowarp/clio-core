@@ -869,6 +869,13 @@ clio::run::TaskResume Runtime::OpenName(OpenTask *task, const FsReq &name,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::StreamCovers(const InodeState &fi, clio::run::u64 end,
+                           clio::run::u64 *size) {
+  if (!stream_hold_) return false;
+  auto &stream = static_cast<clio::cte::stream::Runtime &>(*stream_hold_);
+  return stream.SizeCovers(fi.tag_id_, end, size);
+}
+
 clio::run::u64 Runtime::FileSize(const InodeState &fi) {
   if (fi.type_ == kFsTypeDir) return 0;
   if (fi.type_ == kFsTypeSymlink) return fi.symlink_.size();
@@ -1062,8 +1069,11 @@ clio::run::TaskResume Runtime::AdvanceSize(
   }
   // A size push means the file was WRITTEN (the adapter only sends one for a
   // handle that wrote): it is the file's new mtime. The size itself lives in
-  // the file's stream (durable in the stream log once this returns).
-  {
+  // the file's stream (durable in the stream log once this returns). A raise
+  // the stream already covers is a no-op there: skip the stream task (an
+  // mtime-only stamp, or a write inside the size another writer set).
+  if (task->reserve_ != 0 ||
+      !StreamCovers(*fi, task->size_, &task->old_size_)) {
     clio::run::u32 rc = 0;
     const unsigned long long ev_s0 = ev::Now();
     CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_,
@@ -1495,6 +1505,7 @@ struct WriteStats {
   std::atomic<clio::run::u64> size_us{0}; ///< FileSizeOp
   std::atomic<clio::run::u64> flush_us{0};///< FlushInodes before the ack
   std::atomic<clio::run::u64> pushed{0};  ///< writes that logged the record
+  std::atomic<clio::run::u64> covered{0}; ///< writes the size already covered
   std::atomic<clio::run::u64> last_ms{0}; ///< last log
 };
 
@@ -1530,9 +1541,10 @@ void MaybeLogWriteStats(clio::run::u32 container) {
   const clio::run::u64 n = g_wstats.n.exchange(0);
   if (n == 0) return;
   HLOG(kWarning, "hash_fs write stats c{}: n={} MiB={} avg_us put={} size={} "
-       "flush={} pushed={}", container, n, g_wstats.bytes.exchange(0) >> 20,
-       g_wstats.put_us.exchange(0) / n, g_wstats.size_us.exchange(0) / n,
-       g_wstats.flush_us.exchange(0) / n, g_wstats.pushed.exchange(0));
+       "flush={} pushed={} covered={}", container, n,
+       g_wstats.bytes.exchange(0) >> 20, g_wstats.put_us.exchange(0) / n,
+       g_wstats.size_us.exchange(0) / n, g_wstats.flush_us.exchange(0) / n,
+       g_wstats.pushed.exchange(0), g_wstats.covered.exchange(0));
 }
 
 }  // namespace
@@ -1610,6 +1622,27 @@ void RecordMethodTime(clio::run::u32 key, clio::run::u64 handler_us,
   }
 }
 
+bool Runtime::CopyCovers(clio::run::u64 packed, clio::run::u64 end,
+                         clio::run::u64 *size) {
+  static const bool enabled = [] {
+    const char *e = std::getenv("CLIO_HFS_SKIP_COVERED_SIZE");
+    return e == nullptr || e[0] != '0';
+  }();
+  if (!enabled) return false;
+  const clio::run::u32 home = InodeOwner(packed);
+  if (home == container_id_) return false;  // AdvanceSize is local: cheap
+  std::lock_guard<std::mutex> g(icache_mu_);
+  auto it = icache_.find(packed);
+  if (it == icache_.end() || it->second.home_ != home ||
+      SteadyMs() >= it->second.lease_until_ms_) {
+    return false;
+  }
+  // In use: keep it renewed, so a long write session keeps its copy.
+  it->second.used_since_renew_ = true;
+  *size = it->second.attr_.size_;
+  return it->second.attr_.size_ >= end;
+}
+
 clio::run::TaskResume Runtime::WriteLocal(
     clio::run::shared_ptr<WriteTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -1624,7 +1657,17 @@ clio::run::TaskResume Runtime::WriteLocal(
   const clio::run::u64 ws_t1 = SteadyUs();
   const clio::run::u64 end = task->offset_ + done;
   task->new_size_ = end;
-  if (done != 0) {
+  clio::run::u64 covered = 0;
+  if (done != 0 && rc == 0 && CopyCovers(task->tag_, end, &covered)) {
+    // Every page landed inside the size this container's leased copy of the
+    // inode reports, so the home's size already covers the write and a
+    // shrink would have reached the copy before cutting pages (InodeTruncate
+    // pushes first): no size round trip before the ack (#1476). The write
+    // time still reaches the home, off the ack path.
+    self_.AsyncStampMtimeDetached(task->tag_, clio::cte::core::GetWallTimeNs());
+    task->new_size_ = covered;
+    g_wstats.covered.fetch_add(1);
+  } else if (done != 0) {
     // The size (and mtime) at the inode's home, after every page landed: the
     // home pushes it to the containers caching the inode before replying,
     // when one of them may report less (#1452).

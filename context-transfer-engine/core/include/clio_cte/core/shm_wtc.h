@@ -113,7 +113,7 @@ static constexpr u32 kAllocRounds = 32;
 static constexpr u32 kDefaultThreads = 256;
 /** Fewest entries in one thread's dirty queue (segment size permitting). */
 static constexpr u32 kMinQueueDepth = 1024;
-/** LockSegment: a runtime waiter checks the holder's liveness every this
+/** LockStripe: a runtime waiter checks the holder's liveness every this
  *  many sleeps (~10 ms). */
 static constexpr u32 kRepairCheckSpins = 200;
 /** Queue depth and thread slots a small segment may shrink to. */
@@ -667,7 +667,8 @@ class View {
    * @param m the lock
    * @return the acquisition id (pass it to Unlock)
    */
-  u64 LockSegment(ctp::TimedMutex &m);
+  // Not "LockSegment": <winbase.h> defines that name as a macro.
+  u64 LockStripe(ctp::TimedMutex &m);
 
   // ---- Data path (client or runtime) ---------------------------------------
 

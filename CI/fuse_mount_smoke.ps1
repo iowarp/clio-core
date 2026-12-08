@@ -119,5 +119,17 @@ finally {
             Stop-Process -Id $runtimeProc.Id -Force -ErrorAction SilentlyContinue
         }
     }
+    # On failure, show what the daemons said: the step's own error rarely
+    # names the cause (e.g. WinFsp's "Access denied" for a bad root owner).
+    if ($exitCode -ne 0) {
+        foreach ($log in @("clio_fuse.out", "clio_fuse.err",
+                           "clio_runtime.out", "clio_runtime.err")) {
+            $f = Join-Path $env:TEMP $log
+            if (Test-Path $f) {
+                Info "---- tail of $log ----"
+                Get-Content $f -Tail 100 -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 exit $exitCode

@@ -133,6 +133,16 @@ bool Runtime::LocalSize(const clio::cte::core::TagId &tag,
   return it != streams_.end();
 }
 
+bool Runtime::SizeCovers(const clio::cte::core::TagId &tag,
+                         clio::run::u64 end, clio::run::u64 *size) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (GatedLocked(tag)) return false;
+  auto it = streams_.find(tag);
+  if (it == streams_.end()) return false;
+  *size = it->second.size_;
+  return it->second.size_ >= end;
+}
+
 clio::run::u64 Runtime::ApplySizeOpLocked(const clio::cte::core::TagId &tag,
                                           StreamSizeOp op,
                                           clio::run::u64 value,

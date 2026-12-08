@@ -5,6 +5,12 @@ description: Design of clio-fs, the distributed POSIX namespace built on CTE tag
 eyebrow: Design
 lede: clio-fs is a POSIX-shaped, distributed namespace built entirely out of CTE tags and blobs. It has no metadata server and no separate namespace log: directories, inodes and file data are all ordinary blobs, so they inherit the CTE's tiering, replication and durability. The FUSE daemon <code>clio_cte_fuse</code> mounts it as a normal directory on Linux, macOS and Windows.
 -->
+<div class="callout">
+  <p>This page describes the <a href="/modules/filesystem.html">filesystem
+  module</a>, the default FUSE backend. The hash_fs, shm_hashfs, single_fs
+  and shm_singlefs backends are built differently; see
+  <a href="/design/fs-backends.html">Filesystem backends</a>.</p>
+</div>
 <h2 id="layers">Layers</h2>
 <figure class="diagram">
   <svg viewBox="0 0 860 330" role="img" aria-label="Filesystem layering">

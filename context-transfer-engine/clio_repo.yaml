@@ -9,3 +9,4 @@ modules:
   - compressor
   - stream
   - core_shm_cache_writethru
+  - data_reorganizer

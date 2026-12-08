@@ -14,7 +14,6 @@ Context Interface Operations (from test_bindings.py):
 Additional CTE Operations:
 - tag_query: Query tags by regex pattern
 - blob_query: Query blobs by tag and blob regex patterns
-- poll_telemetry_log: Poll telemetry log with time filter
 - reorganize_blob: Reorganize blob placement with new score
 
 Runtime Management:
@@ -401,83 +400,6 @@ def blob_query(tag_regex: str, blob_regex: str, max_blobs: int = 0) -> str:
             'blob_regex': blob_regex,
             'max_blobs': max_blobs,
             'blobs': [],
-            'count': 0,
-            'error': str(type(e).__name__),
-            'message': str(e),
-            'note': 'Query failed - CTE runtime may not be initialized'
-        }, indent=2)
-
-@mcp.tool()
-def poll_telemetry_log(minimum_logical_time: int = 0) -> str:
-    """Poll telemetry log with a minimum logical time filter.
-    
-    Args:
-        minimum_logical_time: Minimum logical time for filtering entries (0 = all)
-    
-    Returns:
-        JSON with list of telemetry entries
-    """
-    if not CTE_AVAILABLE:
-        return json.dumps({
-            'minimum_logical_time': minimum_logical_time,
-            'entries': [],
-            'count': 0,
-            'error': 'CTE Python bindings not available',
-            'message': 'CTE Python bindings (clio_cte_core_ext) must be built and available'
-        }, indent=2)
-    
-    if not _ensure_initialized():
-        return json.dumps({
-            'error': 'CTE client not initialized. Initialize CTE first.'
-        }, indent=2)
-    
-    # Note: Auto-initialization disabled - call initialize_cte_runtime manually first
-    
-    try:
-        # Attempt the query - this may fail if CTE runtime is not initialized
-        telemetry = _client.PollTelemetryLog(minimum_logical_time)
-        
-        # Serialize telemetry entries
-        entries = []
-        for entry in telemetry:
-            entry_dict = {
-                'op': str(entry.op_),
-                'off': int(entry.off_),
-                'size': int(entry.size_),
-                'tag_id': {
-                    'major': int(entry.tag_id_.major_),
-                    'minor': int(entry.tag_id_.minor_),
-                    'is_null': bool(entry.tag_id_.IsNull())
-                },
-                'logical_time': int(entry.logical_time_),
-            }
-            # Try to serialize timestamps if possible
-            try:
-                entry_dict['mod_time'] = str(entry.mod_time_)
-                entry_dict['read_time'] = str(entry.read_time_)
-            except Exception:
-                pass
-            entries.append(entry_dict)
-        
-        return json.dumps({
-            'minimum_logical_time': minimum_logical_time,
-            'entries': entries,
-            'count': len(entries)
-        }, indent=2)
-    except RuntimeError as e:
-        return json.dumps({
-            'minimum_logical_time': minimum_logical_time,
-            'entries': [],
-            'count': 0,
-            'error': 'CTE runtime error',
-            'message': str(e),
-            'note': 'CTE runtime may not be initialized. Initialize CTE runtime before using telemetry functions.'
-        }, indent=2)
-    except Exception as e:
-        # Catch any other exceptions
-        return json.dumps({
-            'minimum_logical_time': minimum_logical_time,
-            'entries': [],
             'count': 0,
             'error': str(type(e).__name__),
             'message': str(e),
@@ -1276,10 +1198,6 @@ def get_cte_types() -> str:
         if hasattr(cte, 'BlobId'):
             types_info['types']['BlobId'] = 'Available'
         
-        
-        # Check for CteTelemetry
-        if hasattr(cte, 'CteTelemetry'):
-            types_info['types']['CteTelemetry'] = 'Available'
         
         # Check for PoolQuery (may not be bound)
         if hasattr(cte, 'PoolQuery'):

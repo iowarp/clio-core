@@ -693,6 +693,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     }
   }
   old_size = std::max<clio::run::u64>(old_size, req.b_);
+  const clio::run::u64 since = DirtySeq();
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     const clio::run::u64 now = NowNs();
@@ -700,6 +701,16 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
+  }
+  if (new_size < old_size) {
+    // A shrink reaches every copy of the inode before any page is cut. A
+    // writer whose pages land inside its copy's size acks without a size
+    // update (CopyCovers); pages landing after the cut below must find the
+    // copy already shrunk, or they would sit past the end and reappear in
+    // the hole a later extension opens. The push goes out even if the store
+    // fails; the record then stays dirty and the op's own flush reports it.
+    int ferr = 0;
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
   }
   // The pages are the truth, not the size: a client pushes a file's size
   // lazily (at close), so the recorded size can trail bytes already stored.
