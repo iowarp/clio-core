@@ -7973,6 +7973,23 @@ clio::run::TaskResume Runtime::SyncTag(
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
+  // The latest peer death as an AGE on this node's clock (liveness_age_ns_),
+  // stamped on every way out: as late as possible, so a death declared
+  // while this sync ran counts and the caller's receive time minus the age
+  // is off only by the reply's transit.
+  struct LivenessAgeStamp {
+    SyncTagTask *t;
+    ~LivenessAgeStamp() {
+      auto *ipc = CLIO_IPC;
+      const clio::run::u64 change = ipc->LastLivenessChangeNs();
+      const clio::run::u64 now = static_cast<clio::run::u64>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+      t->liveness_age_ns_ =
+          change == 0 ? ~0ull : (now > change ? now - change : 0);
+    }
+  } liveness_age_stamp{task.get()};
   if (config_.performance_.fsync_deferred_) {
     task->deferred_ = 1;  // durability is the write-back cache's job
     CLIO_CO_RETURN;

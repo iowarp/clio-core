@@ -422,6 +422,49 @@ def t_kill_during_io(ctx):
                       f'after node loss + rejoin, e.g. {lost[:3]}')
 
 
+@test('fsync_after_page_owner_killed', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_fsync_after_owner_kill(ctx):
+  """#1494: node0 writes a file whose pages hash over every node and does
+  not fsync; the last node is SIGKILLed with its share of the pages only in
+  its write-back cache. node0's fsync then reaches only the survivors: it
+  must fail with EIO, and if it reports success instead, every byte must
+  read back once the node is back. A file written and fsynced after the
+  rejoin must sync cleanly and read back."""
+  import errno
+  n = len(ctx.hosts)
+  vh = ctx.hosts[n - 1]
+  size = 32 * MiB  # 1 MiB pages: every node owns some
+  path = ctx.p('unsynced')
+  h = ctx.ok(0, 'open', path=path, flags='wct')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=11, timeout=600)
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  r = ctx.call(0, 'fsync', h=h, timeout=600)
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.call(0, 'close', h=h)
+  ctx.cl.start_runtime(vh)
+  ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{n - 1} died: {r.get("err")}; expected EIO')
+  if synced:
+    v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=11,
+               timeout=600)
+    ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
+                       f'unsynced pages, and they are gone: {v}')
+  after = ctx.p('after_rejoin')
+  ctx.ok(0, 'write_file', path=after, size=size, seed=12, fsync=True,
+         timeout=600)
+  v = ctx.ok(n - 1, 'verify_file', path=after, size=size, seed=12,
+             timeout=600)
+  ctx.check(v['ok'], f'file fsynced after the rejoin: {v}')
+
+
 def _create_storm(ctx, dirs, secs, tag):
   """Survivor nodes create empty files round-robin over `dirs` for `secs`.
   Returns ({writer: [path, ...]} of acknowledged creates, [hangs])."""

@@ -6363,6 +6363,13 @@ struct SyncTagTask : public clio::run::Task {
    *  than the start of a file's unsynced window means that node may have
    *  accepted, and lost, some of its unsynced bytes (issue #1133). */
   OUT clio::run::u64 liveness_change_ns_;
+  /** How long before it answered (ns, its own clock) each container's
+   *  runtime last declared a peer dead, dated to when that peer was last
+   *  heard from; the min over containers, ~0 when none ever died. A
+   *  DURATION, so a caller places the change on its own clock (its receive
+   *  time minus this, which can only make the change look later) instead
+   *  of comparing another node's wall clock with its own (#1494). */
+  OUT clio::run::u64 liveness_age_ns_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6374,7 +6381,8 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
-        liveness_change_ns_(0) {}
+        liveness_change_ns_(0),
+        liveness_age_ns_(~0ull) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6390,7 +6398,8 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
-        liveness_change_ns_(0) {
+        liveness_change_ns_(0),
+        liveness_age_ns_(~0ull) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6409,7 +6418,8 @@ struct SyncTagTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
-    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_);
+    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
+       liveness_age_ns_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6423,10 +6433,11 @@ struct SyncTagTask : public clio::run::Task {
     bdevs_synced_ = other->bdevs_synced_;
     containers_ = other->containers_;
     liveness_change_ns_ = other->liveness_change_ns_;
+    liveness_age_ns_ = other->liveness_age_ns_;
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
-   *  the latest liveness change. */
+   *  the latest liveness change (and the youngest age). */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
@@ -6436,6 +6447,9 @@ struct SyncTagTask : public clio::run::Task {
     containers_ += replica->containers_;
     if (replica->liveness_change_ns_ > liveness_change_ns_) {
       liveness_change_ns_ = replica->liveness_change_ns_;
+    }
+    if (replica->liveness_age_ns_ < liveness_age_ns_) {
+      liveness_age_ns_ = replica->liveness_age_ns_;
     }
   }
 };
