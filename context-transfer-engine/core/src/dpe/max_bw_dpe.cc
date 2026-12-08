@@ -82,21 +82,11 @@ std::vector<TargetInfo> MaxBwDpe::SelectTargets(const std::vector<TargetInfo>& t
   std::vector<TargetInfo> low_score_targets;
   std::vector<TargetInfo> high_score_targets;
 
-  HLOG(kDebug, "MaxBwDpe::SelectTargets: blob_score={}, ranking {} targets",
-       blob_score, available_targets.size());
-
   for (const auto& target : available_targets) {
-    HLOG(kDebug, "  Target pool_id=({},{}), target_score_={}, remaining_space_={}",
-         target.bdev_client_.pool_id_.major_, target.bdev_client_.pool_id_.minor_,
-         target.target_score_, target.remaining_space_);
     if (target.target_score_ <= blob_score) {
-      low_score_targets.push_back(target);
-      HLOG(kDebug, "    -> LOW_SCORE (preferred): target_score_ {} <= blob_score {}",
-           target.target_score_, blob_score);
+      low_score_targets.push_back(target);  // preferred
     } else {
-      high_score_targets.push_back(target);
-      HLOG(kDebug, "    -> HIGH_SCORE (fallback): target_score_ {} > blob_score {}",
-           target.target_score_, blob_score);
+      high_score_targets.push_back(target);  // fallback
     }
   }
 
@@ -156,14 +146,22 @@ std::vector<TargetInfo> MaxBwDpe::SelectTargets(const std::vector<TargetInfo>& t
     result.push_back(target);
   }
 
-  HLOG(kDebug, "MaxBwDpe::SelectTargets: returning {} targets ({} preferred, {} fallback)",
-       result.size(), low_score_targets.size(), high_score_targets.size());
-  for (size_t i = 0; i < result.size(); ++i) {
-    HLOG(kDebug, "  RANK[{}] pool=({},{}) score={} write_bw={} remaining={}", i,
-         result[i].bdev_client_.pool_id_.major_,
-         result[i].bdev_client_.pool_id_.minor_, result[i].target_score_,
-         result[i].perf_metrics_.write_bandwidth_mbps_,
-         result[i].remaining_space_);
+  // One line per call, built only when it will be printed: this runs on
+  // every put, and a line per target made debug builds log-bound (#1492).
+  if constexpr (kDebug >= CTP_LOG_LEVEL) {
+    auto *logger = CTP_LOG;
+    if (logger->ShouldLog(kDebug)) {
+      std::string ranks;
+      for (const auto& t : result) {
+        ranks += ctp::Formatter::format(
+            " ({},{}):score={},bw={},free={}", t.bdev_client_.pool_id_.major_,
+            t.bdev_client_.pool_id_.minor_, t.target_score_,
+            t.perf_metrics_.write_bandwidth_mbps_, t.remaining_space_);
+      }
+      HLOG(kDebug, "MaxBwDpe::SelectTargets: blob_score={} {} preferred, {} "
+           "fallback, ranked:{}", blob_score, low_score_targets.size(),
+           high_score_targets.size(), ranks);
+    }
   }
 
   return result;

@@ -176,18 +176,6 @@ jobs:
           fi
           echo "OK: clio_cte_fuse present (macFUSE libfuse3 path compiled and linked)"
 
-      - name: TEMP single_fs phase timings (issue 1490)
-        if: github.event_name != 'pull_request'
-        continue-on-error: true
-        run: |
-          if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
-            source "$HOME/miniconda3/etc/profile.d/conda.sh"
-          elif command -v conda >/dev/null 2>&1; then
-            eval "$(conda shell.bash hook)"
-          fi
-          conda activate iowarp
-          cd build
-          ctest -R "^(cte_single_fs|cte_shm_singlefs)$" -V --timeout 900 | grep -E "\[timing\]|Test +#|\[PASS\]|\[FAIL\]"
       - name: Run ctest
         if: github.event_name != 'pull_request'
         run: |

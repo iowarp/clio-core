@@ -1413,9 +1413,6 @@ void PoolManager::FlushModels(bool force) {
 
 u32 PoolManager::GetContainerNodeId(PoolId pool_id,
                                     ContainerId container_id) const {
-  HLOG(kDebug, "GetContainerNodeId - pool_id={}, container_id={}", pool_id,
-       container_id);
-
   if (!is_initialized_) {
     HLOG(kDebug, "GetContainerNodeId - not initialized, returning 0");
     return 0;  // Default to local node
@@ -1432,15 +1429,9 @@ u32 PoolManager::GetContainerNodeId(PoolId pool_id,
   }
   const PoolInfo &pool_info = pit->second;
 
-  HLOG(kDebug, "GetContainerNodeId - pool has {} containers",
-       pool_info.num_containers_);
-
   // Look up node ID from the address map
   auto it = pool_info.address_map_.find(container_id);
   if (it != pool_info.address_map_.end()) {
-    HLOG(kDebug,
-         "GetContainerNodeId - found mapping: container_id={} -> node_id={}",
-         container_id, it->second);
     return it->second;
   }
 
