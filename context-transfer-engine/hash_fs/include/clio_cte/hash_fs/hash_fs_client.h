@@ -1002,8 +1002,11 @@ class Client : public clio::cte::core::Client {
    * Make one CTE tag durable: SyncTag, broadcast to every core container.
    * @param tag the tag (null is a no-op)
    * @param lost_node out (optional): a container's node was down
-   * @param liveness_change_ns out (optional): wall-clock ns of the last
-   *        liveness change the sync saw (SyncTagTask::liveness_change_ns_)
+   * @param liveness_change_ns out (optional): when the latest peer death the
+   *        sync saw happened (that peer last heard from), on THIS node's
+   *        steady clock (SteadyNowNs), 0 if none: the reply's receive time
+   *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
+   *        enters it and transit can only make it later
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,

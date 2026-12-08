@@ -2289,6 +2289,7 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->bdevs_synced_ = out.bdevs_synced_;
       task->containers_ = out.containers_;
       task->liveness_change_ns_ = out.liveness_change_ns_;
+      task->liveness_age_ns_ = out.liveness_age_ns_;
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
@@ -2320,6 +2321,7 @@ clio::run::TaskResume CacheBase::SyncTag(
     out.bdevs_synced_ = task->bdevs_synced_;
     out.containers_ = task->containers_;
     out.liveness_change_ns_ = task->liveness_change_ns_;
+    out.liveness_age_ns_ = task->liveness_age_ns_;
     LeaveRound(id, task->GetReturnCode(), &out);
   }
   CLIO_CO_RETURN;
