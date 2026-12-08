@@ -2109,10 +2109,13 @@ class Client : public clio::run::ContainerClient {
   ShmCacheKeys cache_keys_;
 
   /** Guards CacheViews(). A function-local static, not a member, so Client
-   *  stays copyable (callers copy it; a mutex member would delete that). */
+   *  stays copyable (callers copy it; a mutex member would delete that).
+   *  Leaked so a client attaching from an atexit handler or a late thread
+   *  never locks a destroyed mutex (macOS libc++ throws on that).
+   *  @return the process-wide mutex over CacheViews() (never destroyed) */
   static std::mutex &CacheViewMutex() {
-    static std::mutex mu;
-    return mu;
+    static std::mutex *mu = new std::mutex();
+    return *mu;
   }
 
   /** Process-wide segment views, one per (runtime pid, cache pool). Clients

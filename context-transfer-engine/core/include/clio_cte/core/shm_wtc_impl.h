@@ -49,6 +49,7 @@
 #include <set>
 
 #include <clio_ctp/introspect/system_info.h>
+#include <clio_ctp/lightbeam/event_manager.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -132,10 +133,18 @@ inline void CrashPointHit(int point) {
 }
 
 /** Segments mapped in this process (by root address): a thread retiring
- *  its slots at exit touches only segments still mapped. */
+ *  its slots at exit touches only segments still mapped.
+ *
+ *  Guards Mapped(). Leaked on purpose, like the set it guards: it is locked
+ *  by View::Detach and ~SlotCache, which run from the runtime's atexit
+ *  finalize (the cache container's View) and from thread exits -- both
+ *  after a function-local static mutex constructed later than that atexit
+ *  registration has already been destroyed. glibc tolerates locking a
+ *  destroyed pthread mutex; macOS libc++ throws system_error (EINVAL).
+ *  @return the process-wide mutex over Mapped() (never destroyed) */
 inline std::mutex &MappedMu() {
-  static std::mutex mu;
-  return mu;
+  static std::mutex *mu = new std::mutex();
+  return *mu;
 }
 inline std::set<const Root *> &Mapped() {
   static std::set<const Root *> *roots = new std::set<const Root *>();
@@ -1273,16 +1282,10 @@ inline void View::KickFlusher() const {
   const i32 tid = root_->flusher_tid_.load(std::memory_order_acquire);
   const i32 pid = root_->flusher_pid_.load(std::memory_order_relaxed);
   if (tid <= 0 || pid <= 0) return;
-  // The worker's event loop takes SIGUSR1 as its wakeup (signalfd); a thread
-  // that already exited makes this fail with ESRCH, which is harmless.
-  // Signalling one thread of another process is Linux-only; elsewhere the
-  // flusher runs on its own period (a wait for it just takes longer).
-#if defined(__linux__)
-  (void)syscall(SYS_tgkill, pid, tid, SIGUSR1);
-#else
-  (void)pid;
-  (void)tid;
-#endif
+  // The worker's event loop wakeup, wherever the runtime runs: tgkill +
+  // signalfd on Linux, the thread's wake socket on macOS, its named event on
+  // Windows. A thread that already exited makes this fail, which is harmless.
+  (void)ctp::lbm::EventManager::Signal(pid, tid);
 }
 
 inline u32 View::BlobPending(u32 tag_major, u32 tag_minor, const char *name,
