@@ -251,6 +251,34 @@ jobs:
             cmake --build build --config Debug -j $env:NUMBER_OF_PROCESSORS
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: TEMP timer resolution probe (issue 1492)
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @"
+          using System; using System.Runtime.InteropServices;
+          public static class TR {
+            [DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint min, out uint max, out uint cur);
+            [DllImport("kernel32.dll")] public static extern void Sleep(uint ms);
+            [DllImport("kernel32.dll")] public static extern IntPtr CreateEventW(IntPtr a, bool m, bool i, IntPtr n);
+            [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
+          }
+          "@
+          $min=0; $max=0; $cur=0
+          [void][TR]::NtQueryTimerResolution([ref]$min, [ref]$max, [ref]$cur)
+          "global timer resolution: current {0} ms (coarsest {1}, finest {2})" -f ($cur/10000), ($min/10000), ($max/10000)
+          $ev = [TR]::CreateEventW([IntPtr]::Zero, $false, $false, [IntPtr]::Zero)
+          foreach ($kind in 'Sleep(1)', 'WaitForSingleObject(ev, 1)') {
+            $sw = [Diagnostics.Stopwatch]::new(); $t = @()
+            for ($i = 0; $i -lt 100; $i++) {
+              $sw.Restart()
+              if ($kind -eq 'Sleep(1)') { [TR]::Sleep(1) } else { [void][TR]::WaitForSingleObject($ev, 1) }
+              $t += $sw.Elapsed.TotalMilliseconds
+            }
+            $s = $t | Sort-Object
+            "{0}: p50 {1:N2} ms  p90 {2:N2} ms  max {3:N2} ms" -f $kind, $s[50], $s[90], $s[99]
+          }
       - name: Run tests
         if: github.event_name != 'pull_request'
         # VCPKG_APPLOCAL_DEPS=OFF above (see #848: the z-applocal DLL copy
