@@ -233,6 +233,11 @@ public:
    */
   /** Blobs FlushMetadata serializes between yields to its worker. */
   static constexpr size_t kSnapshotYieldEvery = 256;
+  /**
+   * Tag, tag-xattr and name-binding entries FlushMetadata writes between
+   * yields (each is a few hundred bytes of copying, no token to take).
+   */
+  static constexpr size_t kSnapshotCheapYieldEvery = 4096;
 
   /** A PutBlob slower than this (ms) logs its per-phase times. */
   static constexpr double kSlowPutMs = 2000.0;
@@ -343,6 +348,15 @@ public:
    * @param rc OUT 0, or kSyncIoRc if a flush did not complete
    */
   clio::run::TaskResume FlushTargetAllocLogs(clio::run::u32 &rc);
+
+  /**
+   * Run a blocking call (fsync, a WAL rewrite) on a helper thread while the
+   * task yields its worker, so the worker's other tasks keep running. For
+   * rare, long calls only (one thread per call).
+   * @param fn the call; its result is returned in ok
+   * @param ok OUT what fn returned
+   */
+  clio::run::TaskResume RunOffWorker(std::function<bool()> fn, bool &ok);
 
   clio::run::TaskResume ReclaimCacheReplica(const TagId &tag_id,
                                             const std::string &blob_name,
@@ -1041,11 +1055,28 @@ private:
   bool HasTagXattrs(const TagId &tag_id);
   /**
    * Write every xattr section to a FlushMetadata snapshot, one
-   * kSnapTagXattrEntry record per tag.
+   * kSnapTagXattrEntry record per tag. Sections are copied a batch at a time
+   * under tag_xattr_mu_ and written outside it, yielding to the worker
+   * between batches: one copy of every section held the mutex -- and so
+   * every TagXattr (a filesystem's inode stores) -- for the whole copy.
+   * Every record logged before the caller read snapshot_seq is in its
+   * section when that section is copied; later records stay in the WAL.
    * @param ofs the snapshot being written
-   * @return number of sections written
+   * @param count OUT number of sections written
    */
-  size_t WriteTagXattrSnapshot(std::ofstream &ofs);
+  clio::run::TaskResume WriteTagXattrSnapshot(std::ofstream &ofs,
+                                              size_t &count);
+  /**
+   * Write the tag (kind 5), tag-xattr (kind 7, WriteTagXattrSnapshot) and
+   * name-binding (kind 8) entries of a FlushMetadata snapshot, in that order. Entries are copied under a shared scan of each
+   * map and written outside it, yielding to the worker every
+   * kSnapshotCheapYieldEvery entries: writing them inside an exclusive
+   * for_each held each map's write lock -- every tag lookup of the
+   * container -- for the whole pass (over a second with ~10^5 tags).
+   * @param ofs the snapshot being written
+   * @param count OUT number of entries written
+   */
+  clio::run::TaskResume WriteTagSnapshot(std::ofstream &ofs, size_t &count);
   /**
    * Install one tag's section read back from a snapshot, replacing any
    * section already held for it.

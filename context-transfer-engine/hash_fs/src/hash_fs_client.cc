@@ -133,9 +133,13 @@ void Client::MakeParents(const std::string &path) {
 // ---------------------------------------------------------------------------
 
 namespace {
-/** @return wall-clock ns */
-clio::run::u64 NowNs() {
-  return static_cast<clio::run::u64>(clio::cte::core::GetWallTimeNs());
+/** @return this node's steady (monotonic) clock in ns: the one clock an
+ *  unsynced window and a peer death are compared on (#1494) */
+clio::run::u64 SteadyNowNs() {
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
 }
 
 /** @return the packed (major << 32 | minor) form of a tag */
@@ -371,7 +375,9 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   // rc != 0 here is the lost-node code: the live containers synced.
   if (lost_node != nullptr) *lost_node = rc != 0;
   if (liveness_change_ns != nullptr) {
-    *liveness_change_ns = fut->liveness_change_ns_;
+    const clio::run::u64 age = fut->liveness_age_ns_;
+    const clio::run::u64 now = SteadyNowNs();
+    *liveness_change_ns = age == ~0ull ? 0 : (now > age ? now - age : 1);
   }
   return 0;
 }
@@ -411,11 +417,14 @@ clio::cte::core::TagId Client::TagOfPath(const std::string &path,
 // Unsynced-write windows (issue #1133). With replication_factor 1 the bytes
 // a node holds between two fsyncs (RAM tier, write-behind) die with it, and
 // failover makes the next SyncTag succeed on the survivors. So each file
-// written since its last fsync remembers when (wall clock) that window
-// opened; fsync fails with EIO when a peer that has since died was last
-// heard from after the window opened (SyncTagTask::liveness_change_ns_) --
-// it may have accepted, and lost, some of those bytes. Conservative: the
-// node may have held none of them. Reported once, like Linux's errseq.
+// written since its last fsync remembers when that window opened, on this
+// node's steady clock; fsync fails with EIO when a peer that has since died
+// was last heard from after the window opened -- it may have accepted, and
+// lost, some of those bytes. Both times are on THIS node's clock: the death
+// arrives as an age (SyncTagTask::liveness_age_ns_) placed back from the
+// reply's receive time, so clock skew cannot hide a death inside the window
+// and transit only makes it look later (#1494). Conservative: the node may
+// have held none of them. Reported once, like Linux's errseq.
 namespace {
 std::mutex &UnsyncedMu() {
   static std::mutex mu;
@@ -430,7 +439,7 @@ std::unordered_map<clio::run::u64, clio::run::u64> &Unsynced() {
  * Close a file's unsynced window (taken BEFORE the sync, so a write racing
  * it opens a new one).
  * @param tag the file's tag
- * @param opened_ns receives the wall-clock ns the window opened at
+ * @param opened_ns receives when the window opened (SteadyNowNs)
  * @return true if the file had a window
  */
 bool UnsyncedTake(const clio::cte::core::TagId &tag,
@@ -570,7 +579,7 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
 void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return;
   std::lock_guard<std::mutex> g(UnsyncedMu());
-  Unsynced().emplace(PackTag(tag), NowNs());  // keeps an open window
+  Unsynced().emplace(PackTag(tag), SteadyNowNs());  // keeps an open window
 }
 
 int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
@@ -579,12 +588,27 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
   const bool unsynced = UnsyncedTake(tag, &opened_ns);
   bool lost_node = false;
   clio::run::u64 liveness_ns = 0;
-  const int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
+  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
   if (rc != 0) return rc;
+  if (unsynced && lost_node) {
+    // The sync met a node that is down, but not WHEN it went down: a node
+    // that died before this window opened held none of its bytes (#1494:
+    // a write after the home died, then fsync, reported EIO). The lost-node
+    // code comes back once the cluster has declared the node dead, which
+    // records when it was last heard from; sync again (it now routes around
+    // the node) and judge the window by that time below.
+    bool lost_again = false;
+    clio::run::u64 again_ns = 0;
+    rc = SyncTagDurable(tag, &lost_again, &again_ns);
+    if (rc != 0) return rc;
+    lost_node = lost_again;
+    liveness_ns = std::max(liveness_ns, again_ns);
+  }
   // The live containers synced. A container whose node is down answers with
   // the lost-node code; once the cluster declares the node dead the sync
   // routes around it and succeeds. Either way, bytes written since the last
-  // fsync that the node held are gone (#1133): fail if the window saw one.
+  // fsync that the node held are gone (#1133): fail if the node was last
+  // heard from after the window opened, or is still down unaccounted for.
   const bool moved = liveness_ns >= opened_ns;
   if (unsynced && (lost_node || moved)) {
     HLOG(kError, "clio-fs: fsync of tag {}.{}: a node {} while the file had "

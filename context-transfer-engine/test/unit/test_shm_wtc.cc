@@ -896,6 +896,13 @@ TEST_CASE("ShmWtc - truncate through the cache drops cached bytes",
   REQUIRE(back == v.substr(0, 100));
 }
 
+/** Milliseconds since `t0`. */
+static double MsSince(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
 /**
  * The cache's put-refusal counters, for an INFO: when a put the test expects
  * cached is written around, they say why it was refused.
@@ -1078,10 +1085,17 @@ TEST_CASE("ShmWtc - extent mode keeps bytes in leased RAM-bdev granules",
     // Fill the whole lease with clean single-granule blobs: evicting any
     // one frees one scattered granule, never a run a 1 MiB blob can use.
     const std::string small = Payload(4096, 's');
+    const clio::run::u64 cached0 = st->puts_.load();
+    const auto fill_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4200; ++i) {
       REQUIRE(io.PutBlob(tag, "s" + std::to_string(i), 0, small.size(), small.data()) == 0);
     }
     REQUIRE(WaitFlushed(io));
+    // Reported, not bounded: a put that waits out the room wait writes
+    // around the cache, so a slow flusher wake shows up here (#1492).
+    std::cout << "  ext_frag: 4200 small puts + flush took "
+              << MsSince(fill_t0) << " ms; " << st->puts_.load() - cached0
+              << " cached; " << RefusalCounters(st) << std::endl;
     const clio::run::u64 puts0 = st->puts_.load();
     const std::string before = RefusalCounters(st);
     auto t0 = std::chrono::steady_clock::now();
@@ -1151,13 +1165,6 @@ static clio::run::u32 PutAndPopSlot(wtc::View &view, const std::string &blob,
   std::vector<wtc::DirtyRange> rs;
   REQUIRE(view.Drain(&rs, 1) == 1);
   return rs[0].slot_;
-}
-
-/** Milliseconds since `t0`. */
-static double MsSince(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double, std::milli>(
-             std::chrono::steady_clock::now() - t0)
-      .count();
 }
 
 /** How long the pin tests wait for a step that must not block before they

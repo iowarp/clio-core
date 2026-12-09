@@ -36,6 +36,7 @@
 
 #include <tuple>
 #include <clio_runtime/clio_runtime.h>
+#include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/util/singleton.h>
 #include <clio_cte/api.h>
 #include <clio_cte/core/core_tasks.h>
@@ -793,6 +794,8 @@ class Client : public clio::run::ContainerClient {
   static constexpr clio::run::u64 kCacheBusyBackoffMaxUs = 256;
   /** Poll interval while a full cache waits for the flusher (us). */
   static constexpr clio::run::u64 kCacheRoomPollUs = 50;
+  /** Polls between flusher kicks while a put waits for room (~1 ms). */
+  static constexpr int kCacheRoomKickEveryPolls = 20;
   /** How long a put refused for room waits for the flusher to land what
    *  was buffered before it (ms), matching the task path's
    *  nospace_wait_ms default, before it writes around the cache. */
@@ -809,6 +812,11 @@ class Client : public clio::run::ContainerClient {
    * ranges buffered before it -- landed ranges are clean and evictable --
    * instead of sending a task; only a segment that frees nothing within
    * kCacheRoomWaitMs writes around it. Any other refusal returns at once.
+   * The waiting put wakes the flusher (KickCacheFlusher) as it starts and
+   * about every millisecond after: a put creates no task, so nothing else
+   * tells a parked flusher worker that a full cache is waiting on it, and
+   * left to its park timeout the put waited out kCacheRoomWaitMs and wrote
+   * around the cache (issue #1492).
    * @param tag_id tag of the blob
    * @param blob_name blob name
    * @param offset offset within the blob
@@ -826,6 +834,7 @@ class Client : public clio::run::ContainerClient {
     clio::run::u64 backoff_us = kCacheBusyBackoffStartUs;
     int busy_tries = 0;
     bool waiting_room = false;
+    int room_polls = 0;
     clio::run::u64 room_target = 0;
     std::chrono::steady_clock::time_point room_t0;
     for (;;) {
@@ -861,8 +870,9 @@ class Client : public clio::run::ContainerClient {
           }
           return false;
         }
-        std::this_thread::sleep_for(
-            std::chrono::microseconds(kCacheRoomPollUs));
+        if (room_polls++ % kCacheRoomKickEveryPolls == 0) KickCacheFlusher();
+        // Not sleep_for: on Windows that rounds up to the timer tick.
+        ctp::SystemInfo::SleepForUs(kCacheRoomPollUs);
         continue;
       }
       if (st != wtc::Status::kBusy || busy_tries >= kCacheBusyRetries) {

@@ -119,6 +119,78 @@ struct LeaseRevoke {
 };
 
 /**
+ * Leases a change grants back to the daemon that made it (OpenTask with
+ * O_CREAT, UnlinkTask), taken at its container after the change's own
+ * revokes were queued, and the parent directory's attributes read after
+ * that. A lease granted at revoke sequence seq_ is ended only by a revoke
+ * numbered above seq_: the container queues every revoke after the change
+ * behind it is in its memory, so a revoke at or below seq_ reports a change
+ * the reads that followed the grant already saw.
+ */
+struct LeaseGrants {
+  clio::run::u64 seq_ = 0;      ///< the container's revoke sequence at grant
+  clio::run::u32 name_ms_ = 0;  ///< lease on the name changed (0: none)
+  clio::run::u32 attr_ms_ = 0;  ///< lease on the named inode's attributes
+  clio::run::u32 dir_ms_ = 0;   ///< lease on the parent's attributes
+  /** The parent's attributes (valid when dir_ms_ != 0). */
+  clio::run::u64 dir_id_ = 0;   ///< packed id
+  clio::run::u64 dir_ino_ = 0;  ///< inode number reported (GetattrTask::ino_)
+  clio::run::u64 dir_size_ = 0;
+  clio::run::u64 dir_atime_ = 0, dir_mtime_ = 0, dir_ctime_ = 0;  ///< ns
+  clio::run::u32 dir_uid_ = 0xFFFFFFFFu, dir_gid_ = 0xFFFFFFFFu;
+  clio::run::u32 dir_mode_ = 0xFFFFFFFFu, dir_nlink_ = 2;
+  clio::run::u32 dir_has_xattr_ = 1;
+  /** Whether the named inode has xattrs (valid when attr_ms_ != 0). */
+  clio::run::u32 file_has_xattr_ = 1;
+};
+
+/**
+ * Encode LeaseGrants (OpenTask::grants_, UnlinkTask::grants_).
+ * @param g the grants
+ * @return bytes
+ */
+inline std::string EncodeLeaseGrants(const LeaseGrants &g) {
+  std::string out;
+  FsEnc e(&out);
+  e.U64(g.seq_);
+  e.U32(g.name_ms_);
+  e.U32(g.attr_ms_);
+  e.U32(g.dir_ms_);
+  e.U64(g.dir_id_);
+  e.U64(g.dir_ino_);
+  e.U64(g.dir_size_);
+  e.U64(g.dir_atime_);
+  e.U64(g.dir_mtime_);
+  e.U64(g.dir_ctime_);
+  e.U32(g.dir_uid_);
+  e.U32(g.dir_gid_);
+  e.U32(g.dir_mode_);
+  e.U32(g.dir_nlink_);
+  e.U32(g.dir_has_xattr_);
+  e.U32(g.file_has_xattr_);
+  return out;
+}
+
+/**
+ * Decode EncodeLeaseGrants' output.
+ * @param s bytes (empty: no grants)
+ * @param g out: the grants (all zero when `s` is empty)
+ * @return false if malformed
+ */
+inline bool DecodeLeaseGrants(const std::string &s, LeaseGrants *g) {
+  *g = LeaseGrants();
+  if (s.empty()) return true;
+  FsDec d(s.data(), s.size());
+  return d.U64(&g->seq_) && d.U32(&g->name_ms_) && d.U32(&g->attr_ms_) &&
+         d.U32(&g->dir_ms_) && d.U64(&g->dir_id_) && d.U64(&g->dir_ino_) &&
+         d.U64(&g->dir_size_) && d.U64(&g->dir_atime_) &&
+         d.U64(&g->dir_mtime_) && d.U64(&g->dir_ctime_) &&
+         d.U32(&g->dir_uid_) && d.U32(&g->dir_gid_) && d.U32(&g->dir_mode_) &&
+         d.U32(&g->dir_nlink_) && d.U32(&g->dir_has_xattr_) &&
+         d.U32(&g->file_has_xattr_);
+}
+
+/**
  * Encode a list of ids (LeaseTask::ids_).
  * @param ids inode or directory ids
  * @return bytes

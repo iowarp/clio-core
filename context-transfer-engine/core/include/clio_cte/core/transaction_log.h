@@ -43,6 +43,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -289,6 +290,7 @@ class TransactionLog {
    *  left exactly as it is -- appending must never rewrite bytes a
    *  not-yet-replayed reader may still need. */
   void Open(const std::string &file_path, clio::run::u64 capacity_bytes) {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     Configure(file_path, capacity_bytes);
     OpenFile();
   }
@@ -312,6 +314,7 @@ class TransactionLog {
    * either dropped or fully written.
    */
   void Activate() {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     if (!ofs_.is_open()) OpenFile();
   }
@@ -321,8 +324,9 @@ class TransactionLog {
    * Later records are dropped until Activate().
    */
   void Deactivate() {
+    std::lock_guard<std::mutex> sl(sync_mu_);
     std::lock_guard<std::mutex> lk(mu_);
-    Close();
+    CloseFile();
   }
 
   /** @return true while records are being written to the file */
@@ -371,15 +375,73 @@ class TransactionLog {
   }
 
   /**
-   * fsync the file being written.
-   * @return true on success
+   * Write a new shard file holding the records of the first `end` bytes of
+   * this one whose seq is above `seq` (TruncateThrough's first phase).
+   * @param tmp the file to write
+   * @param seq highest seq the snapshot covers
+   * @param end bytes of this shard to read (a record boundary)
    */
-  bool FsyncLog() {
-#ifndef _WIN32
-    if (sync_fd_ >= 0) return ::fsync(sync_fd_) == 0;
-#endif
-    return FsyncPath(file_path_);  // Windows: _commit needs a writable handle
+  void WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
+                        clio::run::u64 end) const {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    uint32_t magic = kWalMagic;
+    out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    for (const auto &rec : Load(end)) {
+      if (rec.seq_ > seq) {
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+      }
+    }
   }
+
+  /**
+   * Append this shard's bytes past `end` -- whole records appended since
+   * TruncateThrough's first phase -- to `tmp` (mu_ held).
+   * @param tmp the rewritten shard
+   * @param end where the first phase stopped
+   * @return false if the copy failed
+   */
+  bool CopyTail(const std::string &tmp, clio::run::u64 end) const {
+    const clio::run::u64 now = Size();
+    if (now <= end) return true;
+    std::ifstream in(file_path_, std::ios::binary);
+    std::ofstream out(tmp, std::ios::binary | std::ios::app);
+    if (!in.is_open() || !out.is_open()) return false;
+    in.seekg(static_cast<std::streamoff>(end));
+    std::vector<char> buf(now - end);
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    if (static_cast<clio::run::u64>(in.gcount()) != buf.size()) return false;
+    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    out.flush();
+    return !out.fail();
+  }
+
+  /**
+   * Flush and close the file and the descriptor Sync() fsyncs (sync_mu_
+   * held).
+   */
+  void CloseFile() {
+    if (ofs_.is_open()) {
+      ofs_.flush();
+      ofs_.close();
+    }
+    CloseSyncFd();
+  }
+
+  /**
+   * Record a failed sync, sticky (mu_ held; see Sync()).
+   * @param stream_failed whether a write to the file failed (else the fsync)
+   * @return false
+   */
+  bool SyncFailedLocked(bool stream_failed) {
+    const int err = errno;
+    sync_failed_ = true;
+    dirty_ = true;
+    HLOG(kError, "TransactionLog: sync of {} failed ({}); this log reports "
+         "every later sync as failed until a restart", file_path_,
+         stream_failed ? "a write to it failed" : std::strerror(err));
+    return false;
+  }
+
 
  public:
 
@@ -547,22 +609,32 @@ class TransactionLog {
    * @return true when every record written so far is durable
    */
   bool Sync() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (sync_failed_) return false;
-    if (!ofs_.is_open() || !dirty_) return true;
-    ofs_.flush();
-    const bool stream_failed = ofs_.fail();
-    errno = 0;
-    if (stream_failed || !FsyncLog()) {
-      const int err = errno;
-      sync_failed_ = true;
-      HLOG(kError, "TransactionLog: sync of {} failed ({}); this log reports "
-           "every later sync as failed until a restart", file_path_,
-           stream_failed ? "a write to it failed" : std::strerror(err));
-      return false;
+    // The fsync runs outside mu_: every record is already in the kernel
+    // (WriteRecord flushes each one), so it needs no exclusion from Log(),
+    // only from a change of sync_fd_ (sync_mu_). Holding mu_ across it
+    // blocked every record of this shard -- the worker thread logging it --
+    // for the whole fsync, hundreds of ms with a busy WAL.
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    int fd = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (sync_failed_) return false;
+      if (!ofs_.is_open() || !dirty_) return true;
+      ofs_.flush();
+      if (ofs_.fail()) return SyncFailedLocked(true);
+      dirty_ = false;  // a record logged from here on sets it again
+      fd = sync_fd_;
     }
-    dirty_ = false;
-    return true;
+    errno = 0;
+#ifndef _WIN32
+    const bool ok = fd >= 0 ? ::fsync(fd) == 0 : FsyncPath(file_path_);
+#else
+    (void)fd;
+    const bool ok = FsyncPath(file_path_);
+#endif
+    if (ok) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    return SyncFailedLocked(false);
   }
 
   /** @return true once a write or fsync of this log has failed (sticky). */
@@ -647,8 +719,10 @@ class TransactionLog {
    * it is not parseable as this format, so it is rejected wholesale with a
    * log line rather than guessed at record-by-record -- this branch is new,
    * so no deployed WAL is expected to be in the old, magic-less format.
+   * @param limit read only the records within the file's first `limit`
+   *        bytes (a record boundary; default: the whole file)
    */
-  std::vector<WalRecord> Load() const {
+  std::vector<WalRecord> Load(clio::run::u64 limit = ~clio::run::u64(0)) const {
     std::vector<WalRecord> entries;
     namespace fs = std::filesystem;
     if (!fs::exists(file_path_)) return entries;
@@ -656,8 +730,9 @@ class TransactionLog {
     std::ifstream ifs(file_path_, std::ios::binary);
     if (!ifs.is_open()) return entries;
     std::error_code size_ec;
-    const clio::run::u64 file_size =
-        static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec));
+    const clio::run::u64 file_size = std::min<clio::run::u64>(
+        static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec)),
+        limit);
     if (size_ec) return entries;
 
     uint32_t magic = 0;
@@ -672,7 +747,8 @@ class TransactionLog {
       return entries;
     }
 
-    while (ifs.peek() != EOF) {
+    while (ifs.peek() != EOF &&
+           static_cast<clio::run::u64>(ifs.tellg()) < file_size) {
       uint8_t type_byte;
       ifs.read(reinterpret_cast<char *>(&type_byte), sizeof(type_byte));
       if (!ifs.good()) break;
@@ -723,27 +799,28 @@ class TransactionLog {
    * @param seq highest seq the snapshot covers
    */
   void TruncateThrough(clio::run::u64 seq) {
-    std::lock_guard<std::mutex> lk(mu_);
-    const bool was_open = ofs_.is_open();
-    if (ofs_.is_open()) {
-      ofs_.flush();
-      ofs_.close();
-    }
-    CloseSyncFd();
-    std::vector<WalRecord> keep;
-    for (auto &rec : Load()) {
-      if (rec.seq_ > seq) keep.push_back(std::move(rec));
+    // Two phases, so records keep being appended meanwhile (only sync_mu_
+    // is held): the records up to the file's current end are filtered into
+    // the temp file outside mu_; then, under mu_, the bytes appended since
+    // are copied over raw (whole records: each is flushed under mu_) and
+    // the temp file replaces the shard. Rewriting a busy shard under mu_
+    // blocked every record of it for the whole read, rewrite and fsync.
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    clio::run::u64 end = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (ofs_.is_open()) ofs_.flush();
+      end = Size();
     }
     const std::string tmp = file_path_ + ".tmp";
-    {
-      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      uint32_t magic = kWalMagic;
-      out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
-      for (const auto &rec : keep) {
-        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
-      }
-    }
-    if (!DurableReplace(tmp, file_path_)) {
+    WriteKeptRecords(tmp, seq, end);
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool was_open = ofs_.is_open();
+    if (was_open) ofs_.flush();
+    const bool tail_ok = CopyTail(tmp, end);
+    if (was_open) ofs_.close();
+    CloseSyncFd();
+    if (!tail_ok || !DurableReplace(tmp, file_path_)) {
       HLOG(kError, "TransactionLog: could not rewrite {}; keeping it whole",
            file_path_);
     }
@@ -754,13 +831,10 @@ class TransactionLog {
     }
   }
 
-  /** Sync then close the file handle */
+  /** Flush then close the file handle */
   void Close() {
-    if (ofs_.is_open()) {
-      ofs_.flush();
-      ofs_.close();
-    }
-    CloseSyncFd();
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    CloseFile();
   }
 
   // ---- Static deserialization helpers ----
@@ -932,6 +1006,11 @@ class TransactionLog {
    * defect 14). Log() never suspends, so a plain mutex is correct here.
    */
   std::mutex mu_;
+  /**
+   * Serializes Sync() with every change of sync_fd_ (open, close,
+   * truncate), so the fsync can run outside mu_. Taken before mu_.
+   */
+  std::mutex sync_mu_;
 
   /** Shared global sequence-number source (see SetSeqCounter). Null means
    *  "not wired up yet" (e.g. a standalone TransactionLog used in a unit

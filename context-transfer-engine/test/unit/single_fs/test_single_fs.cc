@@ -52,6 +52,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <set>
 #include <string>
@@ -165,6 +166,7 @@ int RunPhase(const std::string &phase, const fs::path &work,
              int kill_after_ms = 0) {
   ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
   const std::string log = (work / ("phase_" + phase + ".log")).string();
+  const auto t0 = std::chrono::steady_clock::now();
   int rc = 0;
   if (kill_after_ms > 0) {
     ctp::SpawnedProcess proc =
@@ -180,6 +182,12 @@ int RunPhase(const std::string &phase, const fs::path &work,
     rc = RunToCompletion(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log, 600);
   }
   ctp::SystemInfo::Unsetenv(kPhaseEnv);
+  // Printed for passing runs too, so CI logs show where the time went.
+  std::cout << "  [timing] phase " << phase << ": "
+            << std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count()
+            << " ms" << std::endl;
   if (rc != 0) DumpLog(log);
   return rc;
 }

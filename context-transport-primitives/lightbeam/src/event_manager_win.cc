@@ -35,12 +35,54 @@
 
 #include "clio_ctp/util/logging.h"
 
+// Defined in winnt.h for SDK 10.0.17134 (Windows 10 1803) and later; define
+// defensively so an older SDK still compiles (creation then fails and Wait
+// falls back to the tick-quantized WFMO timeout).
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace ctp::lbm {
 
 struct EventManager::Impl {
   HANDLE signal_event = nullptr;
   EventAction *signal_action = nullptr;
   int next_event_id = 0;
+  /** High-resolution waitable timer that ends a timed Wait (lazily made). */
+  HANDLE park_timer = nullptr;
+  /** Creation was attempted (it is not retried after a failure). */
+  bool park_timer_tried = false;
+
+  /**
+   * Arm the park timer to fire @p timeout_us from now.
+   *
+   * A WFMO timeout expires only at a timer interrupt -- every 15.6 ms
+   * unless this process raised its timer resolution -- so a worker that
+   * parks for 1 ms to run a periodic task (a cache flusher every 50 us, the
+   * net pollers) slept 15.6 ms instead, and everything waiting on that
+   * periodic slowed down by the same factor (issue #1492). A
+   * high-resolution waitable timer (Windows 10 1803+) fires on time without
+   * changing the process's timer rate; SystemInfo::SleepForUs uses the
+   * same mechanism.
+   * @param timeout_us how long the wait may last; <= 0 arms nothing
+   * @return the armed timer, or nullptr (no timeout, or no timer available)
+   */
+  HANDLE ArmParkTimer(int timeout_us) {
+    if (timeout_us <= 0) return nullptr;
+    if (!park_timer_tried) {
+      park_timer_tried = true;
+      park_timer = ::CreateWaitableTimerExW(
+          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+          TIMER_ALL_ACCESS);
+    }
+    if (park_timer == nullptr) return nullptr;
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(timeout_us) * 10;  // relative, 100ns
+    if (!::SetWaitableTimer(park_timer, &due, 0, nullptr, nullptr, FALSE)) {
+      return nullptr;
+    }
+    return park_timer;
+  }
 
   struct EventRegistration {
     int fd;
@@ -94,6 +136,9 @@ EventManager::~EventManager() {
   }
   if (impl_->signal_event) {
     ::CloseHandle(impl_->signal_event);
+  }
+  if (impl_->park_timer) {
+    ::CloseHandle(impl_->park_timer);
   }
 }
 
@@ -181,9 +226,15 @@ int EventManager::Wait(int timeout_us) {
   }
 
   std::vector<HANDLE> wait_handles;
-  wait_handles.reserve(1 + impl_->registrations.size());
+  wait_handles.reserve(2 + impl_->registrations.size());
   if (impl_->signal_event) wait_handles.push_back(impl_->signal_event);
   for (auto &reg : impl_->registrations) wait_handles.push_back(reg.wsa_event);
+  // The precise end of a timed wait, as the LAST handle: WFMO reports the
+  // lowest signaled index, so it wins only when nothing else is ready. The
+  // WFMO timeout stays as a backstop (it can only expire later).
+  HANDLE timer = impl_->ArmParkTimer(timeout_us);
+  const DWORD timer_index = static_cast<DWORD>(wait_handles.size());
+  if (timer) wait_handles.push_back(timer);
 
   if (wait_handles.empty()) {
     if (timeout_ms != 0 && timeout_ms != INFINITE) ::Sleep(timeout_ms);
@@ -200,6 +251,7 @@ int EventManager::Wait(int timeout_us) {
       static_cast<DWORD>(wait_handles.size()), wait_handles.data(),
       /*wait_all=*/FALSE, timeout_ms, /*alertable=*/FALSE);
   if (r == WAIT_TIMEOUT) return 0;
+  if (timer && r == WAIT_OBJECT_0 + timer_index) return 0;  // timed out
   if (r == WAIT_FAILED) {
     HLOG(kError, "EventManager::Wait: WFMO failed: {}", ::GetLastError());
     return -1;
@@ -207,9 +259,17 @@ int EventManager::Wait(int timeout_us) {
 
   int fired = 0;
 
-  bool signal_ready =
-      impl_->signal_event &&
-      ::WaitForSingleObject(impl_->signal_event, 0) == WAIT_OBJECT_0;
+  // The signal event is auto-reset, and a wait that returns it has already
+  // reset it: polling it again here read "not signaled", so every wakeup
+  // was reported as a timeout (0 fired) and the worker counted it as an
+  // idle park, backing its next park off toward max_sleep. Trust the index
+  // WFMO returned; poll only when another handle won.
+  bool signal_ready = false;
+  if (impl_->signal_event) {
+    signal_ready = (r == WAIT_OBJECT_0) ||
+                   ::WaitForSingleObject(impl_->signal_event, 0) ==
+                       WAIT_OBJECT_0;
+  }
   if (signal_ready) {
     if (impl_->signal_action) {
       EventInfo info;

@@ -309,9 +309,7 @@ class EventManager {
       if (it == fd_to_reg_.end()) continue;
       const EventRegistration& reg = it->second;
       if (fd == signal_rfd_ || fd == wake_fd_) {
-        // Drain the wakeup byte(s) / datagrams written by Signal().
-        char buf[64];
-        while (::read(signal_rfd_, buf, sizeof(buf)) > 0) {}
+        DrainWakeups(fd);
       }
       if (reg.action_) {
         EventInfo info;
@@ -332,6 +330,24 @@ class EventManager {
 
  private:
   static constexpr int kMaxEvents = 256;
+
+  /**
+   * Consume every pending wakeup on @p fd: the bytes Signal() wrote to the
+   * in-process socketpair, or the datagrams SignalRemote() sent to the
+   * cross-process wake socket (one read per datagram).
+   *
+   * It must read the descriptor that fired. kqueue's EVFILT_READ is
+   * level-triggered, so a wakeup left unread keeps the descriptor ready and
+   * every later Wait() returns at once: the thread never parks again and
+   * spins. Draining signal_rfd_ when wake_fd_ fired did exactly that to
+   * every thread that ever got a cross-process wakeup (issue #1490).
+   * @param fd signal_rfd_ or wake_fd_ (both non-blocking)
+   */
+  static void DrainWakeups(int fd) {
+    char buf[64];
+    while (::read(fd, buf, sizeof(buf)) > 0) {
+    }
+  }
 
   /**
    * Make @p fd non-blocking and close-on-exec.
