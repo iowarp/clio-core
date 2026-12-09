@@ -102,6 +102,15 @@ struct WalBlockKey {
 };
 
 /**
+ * A blob's identity in the WAL, for helpers that only see its BlobInfo
+ * (which does not carry its tag) but must log a record for it.
+ */
+struct BlobWalKey {
+  TagId tag_id_;                          // the blob's tag
+  const std::string *blob_name_;          // its name (caller-owned)
+};
+
+/**
  * CTE Core Runtime Container
  * Implements target management and tag/blob operations
  */
@@ -1271,8 +1280,12 @@ private:
   clio::run::TaskResume FreeBlocksByPool(const PoolBlocks &plan);
 
   /**
-   * After a blob's blocks are freed: tag size, maps, mirror and
-   * the WAL record -- the tail DelBlob and planned tag deletion share.
+   * Unpublish a deleted blob: tag size, maps, mirror and the WAL record --
+   * the step DelBlob and planned tag deletion share. Call it BEFORE freeing
+   * the blob's blocks (the caller keeps the BlobInfo alive and holds its
+   * write token): a free is durable at once in the bdev's allocator log, so
+   * a delete record logged after it could be lost to a kill and the blob
+   * replayed onto reused extents (#1513).
    * @param tag_id    the blob's tag
    * @param blob_name the blob's name
    * @param blob_info the blob (still alive through the caller's shared_ptr)
@@ -1375,6 +1388,7 @@ private:
    * call.
    * @param error_code Output: 0 on success, allocator code otherwise
    * @param shortfall Output: bytes that could not be placed (see ExtendBlob)
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
   clio::run::TaskResume PlaceBlobBytesOnce(BlobInfo &blob_info,
                                      clio::run::u32 put_flags,
@@ -1383,7 +1397,8 @@ private:
                                      int min_persistence_level,
                                      clio::run::u64 preallocate,
                                      clio::run::u32 &error_code,
-                                     clio::run::u64 &shortfall);
+                                     clio::run::u64 &shortfall,
+                                     const BlobWalKey *wal_key = nullptr);
 
   /**
    * Place a put's bytes, making room once if the tier is full.
@@ -1392,6 +1407,7 @@ private:
    * the shortfall from other expendable blobs and retries once. Any other
    * failure is returned as-is.
    * @param error_code Output: 0 on success, allocator code otherwise
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
   /** Make-room gate for a failed put (#1459): whether a droppable-only
    *  evict could free anything, and if so claim the container's one scan.
@@ -1410,7 +1426,8 @@ private:
                                  clio::run::u64 offset, clio::run::u64 size,
                                  float blob_score, int min_persistence_level,
                                  clio::run::u64 preallocate,
-                                 clio::run::u32 &error_code);
+                                 clio::run::u32 &error_code,
+                                 const BlobWalKey *wal_key = nullptr);
 
   /**
    * Undo the size growth of a PutBlob whose data write failed (issue #1059).
@@ -1443,11 +1460,38 @@ private:
    * @param error_code Output: 0 for success, non-zero for failure
    * @param min_persistence_level Minimum persistence level for target filtering
    * @param shortfall Optional output: see ExtendBlob.
+   * @param wal_key Optional: the blob's WAL identity. When set, a shrink logs
+   *        the kept layout (LogPutLayout) BEFORE freeing the dropped blocks, so
+   *        a kill between the free and the caller's own record cannot replay
+   *        the old layout onto extents reallocated meanwhile (#1513). Leave
+   *        it null for scratch BlobInfos that are not in the WAL.
    */
   clio::run::TaskResume ResizeBlob(BlobInfo &blob_info, clio::run::u64 new_size,
                              float blob_score, clio::run::u32 &error_code,
                              int min_persistence_level = 0,
-                             clio::run::u64 *shortfall = nullptr);
+                             clio::run::u64 *shortfall = nullptr,
+                             const BlobWalKey *wal_key = nullptr);
+
+  /**
+   * Whether a bdev target keeps its bytes across a restart (registered and
+   * not volatile).
+   * @param pool_id the target's pool
+   * @return true for a durable target
+   */
+  bool IsDurablePool(const clio::run::PoolId &pool_id);
+
+  /**
+   * Whether any of `blocks` lies on a durable target (IsDurablePool).
+   * @param blocks a block list (BlobBlock elements)
+   * @return true if one does
+   */
+  template <typename BlockList>
+  bool HasDurableBlock(const BlockList &blocks) {
+    for (const auto &b : blocks) {
+      if (IsDurablePool(b.bdev_client_.pool_id_)) return true;
+    }
+    return false;
+  }
 
   /**
    * Invalidate every registered remote cached copy of a blob (issue #886

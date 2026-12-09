@@ -1345,3 +1345,47 @@ def t_xattrs_survive_crash(ctx):
   ctx.metrics['xattrs_lost'] = len(lost)
   ctx.check(not lost, f'{len(lost)} xattr reads wrong after a crash '
                       f'restart: {lost[:6]}')
+
+
+@test('kill_between_free_and_wal', 'fault', min_nodes=1, redeploy_after=True,
+      timeout=1800)
+def t_kill_between_free_and_wal(ctx):
+  """A daemon SIGKILLed right after a page delete freed its blocks (#1513)
+  must not replay the page onto them: files fsynced after the restart keep
+  their bytes once the stale file is deleted and its space reused."""
+  cl, r = ctx.cl, ctx.dir
+  size = 3 * MiB + 5
+  a, b, c = f'{r}/kbfw_a', f'{r}/kbfw_b', f'{r}/kbfw_c'
+  ctx.ok(0, 'write_file', path=a, size=size, seed=11, fsync=True)
+  # Data pages only: every backend names them "<page>" or "<ino>.<page>".
+  # Every node is armed: a page's owner may be any of them.
+  for h in cl.hosts:
+    cl.arm_kill_after_free(h, r'^([0-9]+[.])?[0-9]+$')
+  try:
+    # Truncating A deletes its pages; an owner dies inside the first one.
+    # Detached, not through the agent: the truncate cannot finish once its
+    # daemon is gone, and the restart below ends it.
+    sh(ctx.hosts[0], f'nohup timeout {OP_DEADLINE} truncate -s 0 {a} '
+                     '>/dev/null 2>&1 </dev/null &')
+    t0 = time.time()
+    while time.time() - t0 < 60 and all(cl.runtime_pid(h) for h in cl.hosts):
+      time.sleep(0.5)
+    ctx.check(not all(cl.runtime_pid(h) for h in cl.hosts),
+              'the kill-after-free hook never fired')
+  finally:
+    for h in cl.hosts:
+      cl.disarm_kill_after_free(h)
+  restart_cluster(ctx, crash=True)
+  ctx.ok(0, 'write_file', path=b, size=size, seed=33, fsync=True)
+  ctx.check(ctx.ok(0, 'verify_file', path=b, size=size, seed=33)['ok'],
+            'B wrong right after its fsync')
+  ctx.ok(0, 'unlink', path=a)
+  ctx.ok(0, 'write_file', path=c, size=size, seed=44, fsync=True)
+  # Read B and C back from storage, not from a RAM-tier copy: a clobbered
+  # durable copy only shows once the daemons restart.
+  restart_cluster(ctx, crash=True)
+  for p, s in ((b, 33), (c, 44)):
+    ctx.check(ctx.ok(0, 'verify_file', path=p, size=size, seed=s)['ok'],
+              f'{os.path.basename(p)} wrong after A was unlinked, C written '
+              'and the daemons restarted: a page of A was replayed onto '
+              'blocks that were freed and given to another file')
