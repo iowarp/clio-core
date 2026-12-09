@@ -56,7 +56,9 @@
  * Revokes arrive through the LeaseHolder's long poll. Attribute revokes are
  * applied on the poll thread (fuse_lowlevel_notify_inval_inode with a
  * negative offset takes no inode lock). Entry revokes go to a notifier
- * thread, and the poll thread waits for it (briefly: see OnRevokes):
+ * thread, and the poll thread waits for it (briefly: see OnRevokes); the
+ * echoes of this daemon's own changes go to one of their own, unwaited
+ * (#1481), since
  * fuse_lowlevel_notify_inval_entry takes the directory's lock. An entry revoke for a directory in which this
  * daemon's own create/unlink/rename is in flight is that operation's own
  * (revoke-before-ack): it is not applied at all -- the operation's reply
@@ -824,6 +826,16 @@ Notifier g_lazy_notifier;
  * for a lookup), and a drop queued behind it would wait as long (#1471).
  */
 Notifier g_alias_notifier;
+/**
+ * Echoes: entry invalidations of revokes whose change came from this daemon
+ * (LeaseRevoke::own_). Nobody waits for them -- the container skips the
+ * origin's ack (SkipOriginAck), and the reply already told the kernel -- yet
+ * each takes the directory's kernel lock, which this node's next create or
+ * unlink there holds until its reply. On the ordinary queue every revoke
+ * ack the poll waits for sat behind them, up to kInvalWaitMs per batch
+ * (slow_waits); on their own thread they wait only for each other (#1481).
+ */
+Notifier g_echo_notifier;
 
 
 /**
@@ -993,10 +1005,12 @@ bool RevokeDirLocked(fuse_ino_t dir, u64 seq, std::vector<Inval> *later,
  * @param r the revoke
  * @param ino the directory's kernel inode
  * @param later receives the invalidation to apply before the ack
+ * @param echoes receives it instead when the change was this daemon's own
+ *        (g_echo_notifier: the ack does not wait for it)
  * @return true if `later` grew (the ack waits for it)
  */
 bool RevokeEntryLocked(const hfs::LeaseRevoke &r, fuse_ino_t ino,
-                       std::vector<Inval> *later) {
+                       std::vector<Inval> *later, std::vector<Inval> *echoes) {
   ++g_ent[ino].epoch;
   auto d = g_names.find(ino);
   if (d != g_names.end()) {
@@ -1029,6 +1043,10 @@ bool RevokeEntryLocked(const hfs::LeaseRevoke &r, fuse_ino_t ino,
       ++g_rstats.skipped;
       return false;  // our own move's echo: unhashing it breaks getcwd
     }
+  }
+  if (r.own_ != 0) {
+    echoes->push_back({ino, r.name_});
+    return false;
   }
   later->push_back({ino, r.name_});
   return true;
@@ -1068,6 +1086,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
   LogStatsMaybe();
   std::vector<Inval> later;
   std::vector<Inval> lazy;  ///< revoke-all's: every name, nobody waits
+  std::vector<Inval> echoes;  ///< own changes' entry revokes, nobody waits
   std::vector<fuse_ino_t> attrs;
   bool wait = false;
   {
@@ -1087,7 +1106,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
         } else if (r.kind_ == hfs::kRevokeAttr) {
           RevokeAttrLocked(ino, r.seq_, &later, &attrs);
         } else if (r.kind_ == hfs::kRevokeEntry) {
-          if (RevokeEntryLocked(r, ino, &later)) wait = true;
+          if (RevokeEntryLocked(r, ino, &later, &echoes)) wait = true;
         }
       }
     }
@@ -1098,6 +1117,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
     fuse_lowlevel_notify_inval_inode(g_se, ino, -1, 0);
   }
   if (!lazy.empty()) g_lazy_notifier.Push(std::move(lazy));
+  if (!echoes.empty()) g_echo_notifier.Push(std::move(echoes));
   if (later.empty()) return;
   const u64 seq = g_notifier.Push(std::move(later));
   // The kernel applies an entry invalidation under the directory's lock.
@@ -1452,11 +1472,13 @@ int StatIno(fuse_ino_t ino, Attr *a, LeaseAsk *ask = nullptr) {
  * whose working directory it is.
  * The revokes were acked when deferred, so nothing waits: the invalidation
  * takes the directory's kernel lock, which the next create there may
- * already hold.
+ * already hold. Names only our own changes revoked go to the echo queue,
+ * so a revoke ack waiting on the ordinary one never queues behind them.
  * @param dir the directory
  */
 void FlushDeferred(fuse_ino_t dir) {
   std::vector<Inval> later;
+  std::vector<Inval> echoes;
   {
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_deferred.find(dir);
@@ -1487,10 +1509,12 @@ void FlushDeferred(fuse_ino_t dir) {
       // A directory: only another node's move of it is dropped (the kernel
       // cannot splice it in at its new place while the old alias stands).
       if (own && IsDirLocked(held)) continue;
-      later.push_back({dir, n});
+      (own ? echoes : later).push_back({dir, n});
     }
   }
-  if (later.empty() || g_se == nullptr) return;
+  if (g_se == nullptr) return;
+  if (!echoes.empty()) g_echo_notifier.Push(std::move(echoes));
+  if (later.empty()) return;
   // The prompt queue, not the revoke-all one: these follow the reply at
   // once, while the kernel's lock is usually free, and a process here may
   // look the name up right after (another node's rename onto it is acked).
@@ -3610,6 +3634,7 @@ bool MountFs() {
   }
   g_notifier.Start();
   g_lazy_notifier.Start();
+  g_echo_notifier.Start();
   g_alias_notifier.Start();
   g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
   g_lease->Start();
@@ -3710,6 +3735,7 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   g_lease->Stop();
   g_notifier.Stop();
   g_lazy_notifier.Stop();
+  g_echo_notifier.Stop();
   g_alias_notifier.Stop();
   if (g_se != nullptr) fuse_session_destroy(g_se);
   g_se = nullptr;
