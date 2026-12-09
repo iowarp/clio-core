@@ -1713,6 +1713,72 @@ clio::run::TaskResume Runtime::ListContainers(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::RegisterFederation(
+    clio::run::shared_ptr<RegisterFederationTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  clio::run::FederationInfo info;
+  info.id = task->fed_id_;
+  info.name = task->fed_name_.str();
+  info.addr = task->fed_addr_.str();
+  info.port = task->fed_port_;
+  clio::run::FederationInfo stored;
+  std::string err;
+  if (CLIO_IPC->RegisterFederation(info, &stored, &err) != 0) {
+    task->error_message_ = clio::run::priv::string(CTP_MALLOC, err);
+    task->SetReturnCode(1);
+  } else {
+    task->out_id_ = stored.id;
+    task->out_addr_ = clio::run::priv::string(CTP_MALLOC, stored.addr);
+    task->out_port_ = stored.port;
+    task->SetReturnCode(0);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::EditFederation(
+    clio::run::shared_ptr<EditFederationTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  clio::run::FederationInfo stored;
+  std::string err;
+  if (CLIO_IPC->EditFederation(task->fed_name_.str(), task->new_addr_.str(),
+                               task->new_port_, &stored, &err) != 0) {
+    task->error_message_ = clio::run::priv::string(CTP_MALLOC, err);
+    task->SetReturnCode(1);
+  } else {
+    // A new address is a new peer: forget the old one's liveness verdict
+    // and incarnation.
+    CLIO_IPC->GetRun2Run()->ResetFederationLink(stored.id);
+    task->out_id_ = stored.id;
+    task->out_addr_ = clio::run::priv::string(CTP_MALLOC, stored.addr);
+    task->out_port_ = stored.port;
+    task->SetReturnCode(0);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ListFederations(
+    clio::run::shared_ptr<ListFederationsTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->fed_ids_.clear();
+  task->fed_names_.clear();
+  task->fed_addrs_.clear();
+  task->fed_ports_.clear();
+  task->fed_alive_.clear();
+  for (const auto &fed : CLIO_IPC->ListFederations()) {
+    task->fed_ids_.push_back(fed.id);
+    task->fed_names_.push_back(fed.name);
+    task->fed_addrs_.push_back(fed.addr);
+    task->fed_ports_.push_back(fed.port);
+    task->fed_alive_.push_back(
+        CLIO_IPC->GetRun2Run()->IsFederationDead(fed.id) ? 0 : 1);
+  }
+  task->SetReturnCode(0);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AddNode(clio::run::shared_ptr<AddNodeTask> &task) {
   CLIO_TASK_BODY_BEGIN
   HLOG(kInfo, "Admin: Executing AddNode for {}:{}", task->new_node_ip_.str(),
@@ -1998,7 +2064,77 @@ void Runtime::ScanTaskProgress() {
       CLIO_CONFIG_MANAGER->GetTaskProgressIntervalMs();
   FireStuckProbes(interval_ms);
   if (interval_ms != 0) FireIdleProbes();
+  ScanFederations(now, judge);
   CLIO_IPC->GetRun2Run()->ReportOldRecvTasks();
+}
+
+void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
+                              bool judge) {
+  auto *ipc_manager = CLIO_IPC;
+  auto *run2run = ipc_manager->GetRun2Run();
+  const double silence_s = FederationSilenceSec();
+
+  // Reap answered probes; judge silent ones.
+  size_t keep = 0;
+  for (size_t i = 0; i < pending_fed_probes_.size(); ++i) {
+    PendingFederationProbe &pp = pending_fed_probes_[i];
+    if (pp.future.IsComplete()) {
+      // Only a successful answer proves life. A failed probe was completed
+      // by a dead verdict or a send that could not go out; the next round
+      // probes again.
+      if (pp.future->GetReturnCode() == 0) {
+        run2run->SetFederationDead(pp.fed_id, false);
+      }
+      continue;
+    }
+    if (!judge) {
+      pp.fired_at = now;
+    } else {
+      const double silent_s =
+          std::chrono::duration<double>(now - pp.fired_at).count();
+      const double heard_s =
+          run2run->NsSinceFederationHeard(pp.fed_id) / 1e9;
+      if (silent_s >= silence_s && heard_s >= silence_s) {
+        HLOG(kError,
+             "[Federation] federation {} has not answered a liveness probe "
+             "for {} s",
+             pp.fed_id, static_cast<clio::run::u32>(silent_s));
+        run2run->SetFederationDead(pp.fed_id, true);
+        // Also completes this probe (and any earlier one stuck in a queue
+        // to the dead peer), so the next round can probe again.
+        run2run->FailFederationInFlight(pp.fed_id,
+                                        clio::run::kFederationDeadRc);
+      }
+    }
+    if (keep != i) pending_fed_probes_[keep] = std::move(pp);
+    ++keep;
+  }
+  pending_fed_probes_.resize(keep);
+
+  // Fire: one probe per federation every FederationProbeMs(), even while
+  // earlier ones are unanswered. A probe in flight when the federation
+  // crashed is lost with it; the next one reaches the restarted process
+  // (the peer socket reconnects) and its answer carries the new incarnation,
+  // so a restart is seen within a probe period instead of after the
+  // silence. Capped so a dead federation does not pile them up.
+  constexpr size_t kMaxProbesInFlight = 16;
+  if (std::chrono::duration<double, std::milli>(now - last_fed_probe_round_)
+          .count() < FederationProbeMs()) {
+    return;
+  }
+  last_fed_probe_round_ = now;
+  for (const auto &fed : ipc_manager->ListFederations()) {
+    size_t in_flight = 0;
+    for (const auto &pp : pending_fed_probes_) {
+      if (pp.fed_id == fed.id) ++in_flight;
+    }
+    if (in_flight >= kMaxProbesInFlight) continue;
+    PendingFederationProbe pp;
+    pp.fed_id = fed.id;
+    pp.future = client_.AsyncHeartbeat(clio::run::PoolQuery::Federated(fed.id));
+    pp.fired_at = now;
+    pending_fed_probes_.push_back(std::move(pp));
+  }
 }
 
 void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,

@@ -17,5 +17,6 @@ int Config(int argc, char** argv);
 int Migrate(int argc, char** argv);
 int RefreshRepo(int argc, char** argv);
 int Viz(int argc, char** argv);
+int Federation(int argc, char** argv);
 
 #endif  // CLIO_RUN_COMMANDS_H_

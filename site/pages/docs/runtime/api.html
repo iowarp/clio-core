@@ -66,6 +66,21 @@ clio-run compose list  [--restartable]
   <li><code>list</code>: list the active containers in the local runtime. <code>--restartable</code> lists the pool-log entries instead, read from <code>&lt;conf_dir&gt;/wal</code> without contacting the runtime.</li>
 </ul>
 <p>The old forms <code>compose &lt;file&gt;</code> and <code>compose --unregister &lt;file&gt;</code> still work with a deprecation warning.</p>
+<h3 id="federation">federation</h3>
+<p>A federation is a separate runtime that this one does not manage: it runs its own nodes, and this runtime only sends tasks to its name node. Register it on the main runtime, then route tasks to it with <a href="#poolquery"><code>PoolQuery::Federated</code></a>.</p>
+<pre data-label="usage">
+clio-run federation register --fed-name <name> [--fed-id <id>] [--fed-addr <addr>] [--fed-port <port>]
+clio-run federation edit     --fed-name <name> [--new-addr <addr>] [--new-port <port>]
+clio-run federation list
+</pre>
+<ul>
+  <li><code>register</code>: remember a federation. <code>--fed-id</code> is the number tasks carry (default: the next free id, from 1). <code>--fed-addr</code> defaults to this machine (a second runtime on the same host). <code>--fed-port</code> defaults to the main runtime's own port. A name or id that is already taken is refused.</li>
+  <li><code>edit</code>: point a registered federation at a new address and/or port.</li>
+  <li><code>list</code>: the federations the main runtime knows, with their state (<code>alive</code> or <code>dead</code>).</li>
+  <li>Every subcommand takes <code>--main-addr</code> and <code>--main-port</code> to reach a main runtime other than the default one (the same as <code>CLIO_SERVER_ADDR</code> and <code>CLIO_PORT</code>).</li>
+</ul>
+<p>The registry lives in the main runtime's memory, so register again after restarting it. The pool a federated task targets must exist on both runtimes: the sender serializes the task with the module's code, and the federation runs it. The federation replies to the main runtime's own address: its hostfile entry, or its hostname when it binds <code>0.0.0.0</code>; set <code>CLIO_FEDERATION_ADDR</code> to override it. The federation must be able to reach that address.</p>
+<p>The main runtime watches each federation itself; the cluster's failure detector does not cover it. It sends an admin Heartbeat to every federation each second (<code>CLIO_FEDERATION_PROBE_MS</code>). When one goes unanswered for 10 s (<code>CLIO_FEDERATION_SILENCE_S</code>) and nothing else arrived from that federation in the meantime, the federation is held dead. Its in-flight tasks then complete with return code -1004, and new tasks to it fail at once with the same code. The next answered heartbeat marks it alive again. Every reply carries the sender's incarnation, so a federation that restarted is caught on its first reply rather than after the silence: the tasks it held before the restart fail with -1004 at that point. <code>federation edit</code> clears the state.</p>
 <h3 id="compose-file">Compose file entries</h3>
 <p>A compose file is any YAML file with a <code>compose:</code> list; the runtime's own configuration is one. The runtime reads these keys of each entry and hands everything else to the module as a YAML string:</p>
 <ul>
@@ -105,7 +120,7 @@ void CLIO_RUNTIME_FINALIZE();
 </ul>
 <p>Call <code>CLIO_RUNTIME_FINALIZE()</code> before the process exits; it closes the sockets and joins the background threads the client started.</p>
 
-<h2>PoolQuery</h2>
+<h2 id="poolquery">PoolQuery</h2>
 <p>Factories in <code>clio_runtime/pool_query.h</code>. <code>net_timeout</code> is the per-task network timeout in seconds; <code>-1</code> uses the runtime default.</p>
 <ul>
   <li><code>PoolQuery::Local(u32 parallelism = 32)</code>: the container on this node. The default for creates.</li>
@@ -117,6 +132,7 @@ void CLIO_RUNTIME_FINALIZE();
   <li><code>PoolQuery::Physical(u32 node_id, float net_timeout = -1)</code>: the container on a specific node.</li>
   <li><code>PoolQuery::ManyToOne(u32 container_hash, u64 batch_key = 0, u64 batch_for_ns = 10000)</code>: tasks with the same pool, method, hash and key that arrive within the window are folded into one task with <code>AggregateIn</code>, run once, and the result is sent back to every submitter. The neighbourhood width is <code>networking.neighborhood_size</code>.</li>
   <li><code>PoolQuery::AllToOne(u32 container_hash, u64 batch_key = 0)</code>: like <code>ManyToOne</code>, but the folded task runs once a task from every container in the pool has arrived. A barrier or reduction.</li>
+  <li><code>PoolQuery::Federated(FederationId fed_id, PoolQuery inner = Local())</code>: send the task to the name node of a federation registered with <a href="#federation"><code>clio-run federation</code></a>, which runs it on its container for the pool and returns the result. An unregistered id completes the task with return code -1002; a send that fails, with -1003; a federation <a href="#federation">held dead</a> or restarted, with -1004. As a string: <code>fed:&lt;id&gt;[:&lt;inner&gt;]</code>.</li>
   <li><code>PoolQuery::Null()</code>: no routing.</li>
   <li><code>PoolQuery::FromString(const std::string&amp;)</code>: parses the <code>pool_query</code> strings of a compose entry.</li>
 </ul>
@@ -217,6 +233,7 @@ add_clio_module_runtime(<same arguments>)
   <li><code>CLIO_NUM_THREADS</code>: overrides <code>runtime.num_threads</code>.</li>
   <li><code>CLIO_EPHEMERAL=1</code>: what <code>--ephemeral</code> sets.</li>
   <li><code>CLIO_REPO_PATH</code>: directories searched for module libraries, <code>:</code>-separated (<code>;</code> on Windows).</li>
+  <li><code>CLIO_FEDERATION_ADDR</code>: the address federations send replies to (default: this node's hostfile address, or its hostname).</li>
 </ul>
 <h3>Failure detection</h3>
 <ul>

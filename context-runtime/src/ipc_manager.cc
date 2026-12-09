@@ -5401,6 +5401,20 @@ RouteResult IpcManager::RouteTask(Future<Task> &future, bool force_enqueue) {
     FollowUnplugRedirect(task_ptr.get(), redirect_pm);
   }
 
+  // Federated task (issue #270): it runs on another runtime's name node, not
+  // in this cluster, so none of the pool resolution below applies. Hand it to
+  // the network path as a single replica; IpcManagerRun2Run::SendIn sees the
+  // federation id and sends it to the registered address. A task received
+  // from a federation arrives with the id cleared, so this never loops.
+  // An unknown federation id is failed there too (kFederationUnknownRc), through
+  // the same completion path as any network task, so every kind of client
+  // gets its answer.
+  if (task_ptr->pool_query_.IsFederated() && !task_ptr->IsRouted()) {
+    std::vector<PoolQuery> fed_queries{task_ptr->pool_query_};
+    fed_queries[0].SetReturnNode(GetNodeId());
+    return RouteGlobal(future, fed_queries);
+  }
+
   // Collective (ManyToOne / AllToOne) routing is handled before the normal
   // resolve path: forward to the neighborhood leader, or park into the batch
   // manager if we are the leader. Both modes share this routing; they differ

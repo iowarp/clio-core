@@ -319,6 +319,19 @@ public:
    */
   clio::run::TaskResume ListContainers(clio::run::shared_ptr<ListContainersTask> &task);
 
+  /** Handle RegisterFederation (issue #270): store a federation in the
+   *  IpcManager. */
+  clio::run::TaskResume RegisterFederation(
+      clio::run::shared_ptr<RegisterFederationTask> &task);
+
+  /** Handle EditFederation (issue #270): change a federation's address. */
+  clio::run::TaskResume EditFederation(
+      clio::run::shared_ptr<EditFederationTask> &task);
+
+  /** Handle ListFederations (issue #270). */
+  clio::run::TaskResume ListFederations(
+      clio::run::shared_ptr<ListFederationsTask> &task);
+
   /**
    * Handle AddNode - Register a new node with this runtime
    * Updates IpcManager's hostfile and calls Expand on all containers
@@ -587,6 +600,52 @@ private:
   void FireStuckProbes(clio::run::u32 interval_ms);
   /** Step 3: probe silent idle peers, one probe per peer at a time. */
   void FireIdleProbes();
+
+  /**
+   * Step 4 (issue #270): federation liveness. Federations are outside the
+   * cluster, so SWIM and the progress probes never cover them. Each
+   * registered federation gets an admin Heartbeat (routed
+   * PoolQuery::Federated) every FederationProbeMs(), up to 16 in flight.
+   * One unanswered for FederationSilenceSec(), with
+   * nothing else heard from that federation meanwhile, declares it dead:
+   * its in-flight tasks fail with kFederationDeadRc and new ones fail fast
+   * until a probe is answered again.
+   * @param now scan time
+   * @param judge false when this node's own scan was delayed (re-arm)
+   */
+  void ScanFederations(std::chrono::steady_clock::time_point now, bool judge);
+
+  /** One in-flight federation liveness probe. */
+  struct PendingFederationProbe {
+    clio::run::FederationId fed_id;
+    clio::run::Future<HeartbeatTask> future;
+    std::chrono::steady_clock::time_point fired_at;
+  };
+  std::vector<PendingFederationProbe> pending_fed_probes_;
+  std::chrono::steady_clock::time_point last_fed_probe_round_{};
+
+  /** Period of federation probes (CLIO_FEDERATION_PROBE_MS, default 1000). */
+  static double FederationProbeMs() {
+    static const double v = [] {
+      const char *e = std::getenv("CLIO_FEDERATION_PROBE_MS");
+      const double d = (e != nullptr && *e != '\0') ? std::strtod(e, nullptr)
+                                                     : 0.0;
+      return d > 0.0 ? d : 1000.0;
+    }();
+    return v;
+  }
+
+  /** Silence that declares a federation dead (CLIO_FEDERATION_SILENCE_S,
+   *  default 10). */
+  static double FederationSilenceSec() {
+    static const double v = [] {
+      const char *e = std::getenv("CLIO_FEDERATION_SILENCE_S");
+      const double d = (e != nullptr && *e != '\0') ? std::strtod(e, nullptr)
+                                                     : 0.0;
+      return d > 0.0 ? d : 10.0;
+    }();
+    return v;
+  }
   /** When ScanTaskProgress last ran (detects this node's own stalls). */
   std::chrono::steady_clock::time_point last_progress_scan_{};
   std::mt19937 probe_rng_{std::random_device{}()};

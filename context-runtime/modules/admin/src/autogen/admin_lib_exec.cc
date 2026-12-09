@@ -197,8 +197,27 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method, clio::run::shared_ptr<
       break;
     }
     case Method::kQueryTaskProgress: {
+      // Cast task FullPtr to specific type
       auto& typed_task = task_ptr.template Cast<QueryTaskProgressTask>();
       CLIO_CO_AWAIT(QueryTaskProgress(typed_task));
+      break;
+    }
+    case Method::kRegisterFederation: {
+      // Cast task FullPtr to specific type
+      auto& typed_task = task_ptr.template Cast<RegisterFederationTask>();
+      CLIO_CO_AWAIT(RegisterFederation(typed_task));
+      break;
+    }
+    case Method::kEditFederation: {
+      // Cast task FullPtr to specific type
+      auto& typed_task = task_ptr.template Cast<EditFederationTask>();
+      CLIO_CO_AWAIT(EditFederation(typed_task));
+      break;
+    }
+    case Method::kListFederations: {
+      // Cast task FullPtr to specific type
+      auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
+      CLIO_CO_AWAIT(ListFederations(typed_task));
       break;
     }
     default: {
@@ -353,6 +372,21 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive& archiv
       archive << *typed_task;
       break;
     }
+    case Method::kRegisterFederation: {
+      auto& typed_task = task_ptr.template Cast<RegisterFederationTask>();
+      archive << *typed_task;
+      break;
+    }
+    case Method::kEditFederation: {
+      auto& typed_task = task_ptr.template Cast<EditFederationTask>();
+      archive << *typed_task;
+      break;
+    }
+    case Method::kListFederations: {
+      auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
+      archive << *typed_task;
+      break;
+    }
     default: {
       // Unknown method - do nothing
       break;
@@ -500,6 +534,21 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive& archiv
     }
     case Method::kQueryTaskProgress: {
       auto& typed_task = task_ptr.template Cast<QueryTaskProgressTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kRegisterFederation: {
+      auto& typed_task = task_ptr.template Cast<RegisterFederationTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kEditFederation: {
+      auto& typed_task = task_ptr.template Cast<EditFederationTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kListFederations: {
+      auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
       archive >> *typed_task;
       break;
     }
@@ -689,6 +738,24 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
       archive >> *typed_task;
       break;
     }
+    case Method::kRegisterFederation: {
+      auto& typed_task = task_ptr.template Cast<RegisterFederationTask>();
+      // Use archive operator which respects msg_type
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kEditFederation: {
+      auto& typed_task = task_ptr.template Cast<EditFederationTask>();
+      // Use archive operator which respects msg_type
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kListFederations: {
+      auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
+      // Use archive operator which respects msg_type
+      archive >> *typed_task;
+      break;
+    }
     default: {
       // Unknown method - do nothing
       break;
@@ -871,6 +938,24 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
     }
     case Method::kQueryTaskProgress: {
       auto& typed_task = task_ptr.template Cast<QueryTaskProgressTask>();
+      // Use archive operator which respects msg_type
+      archive << *typed_task;
+      break;
+    }
+    case Method::kRegisterFederation: {
+      auto& typed_task = task_ptr.template Cast<RegisterFederationTask>();
+      // Use archive operator which respects msg_type
+      archive << *typed_task;
+      break;
+    }
+    case Method::kEditFederation: {
+      auto& typed_task = task_ptr.template Cast<EditFederationTask>();
+      // Use archive operator which respects msg_type
+      archive << *typed_task;
+      break;
+    }
+    case Method::kListFederations: {
+      auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
       // Use archive operator which respects msg_type
       archive << *typed_task;
       break;
@@ -1187,10 +1272,45 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
       break;
     }
     case Method::kQueryTaskProgress: {
+      // Allocate new task
       auto new_task_ptr = ipc_manager->NewTask<QueryTaskProgressTask>();
       if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
         auto& task_typed = orig_task_ptr.template Cast<QueryTaskProgressTask>();
         new_task_ptr->Copy(ctp::ipc::FullPtr<QueryTaskProgressTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
+    case Method::kRegisterFederation: {
+      // Allocate new task
+      auto new_task_ptr = ipc_manager->NewTask<RegisterFederationTask>();
+      if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
+        auto& task_typed = orig_task_ptr.template Cast<RegisterFederationTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<RegisterFederationTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
+    case Method::kEditFederation: {
+      // Allocate new task
+      auto new_task_ptr = ipc_manager->NewTask<EditFederationTask>();
+      if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
+        auto& task_typed = orig_task_ptr.template Cast<EditFederationTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<EditFederationTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
+    case Method::kListFederations: {
+      // Allocate new task
+      auto new_task_ptr = ipc_manager->NewTask<ListFederationsTask>();
+      if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
+        auto& task_typed = orig_task_ptr.template Cast<ListFederationsTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<ListFederationsTask>(task_typed.get()));
         return new_task_ptr.template Cast<clio::run::Task>();
       }
       break;
@@ -1327,6 +1447,18 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
     }
     case Method::kQueryTaskProgress: {
       auto new_task_ptr = ipc_manager->NewTask<QueryTaskProgressTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
+    case Method::kRegisterFederation: {
+      auto new_task_ptr = ipc_manager->NewTask<RegisterFederationTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
+    case Method::kEditFederation: {
+      auto new_task_ptr = ipc_manager->NewTask<EditFederationTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
+    case Method::kListFederations: {
+      auto new_task_ptr = ipc_manager->NewTask<ListFederationsTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
     default: {
@@ -1476,6 +1608,21 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
     }
     case Method::kQueryTaskProgress: {
       auto& typed_task = orig_task.template Cast<QueryTaskProgressTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kRegisterFederation: {
+      auto& typed_task = orig_task.template Cast<RegisterFederationTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kEditFederation: {
+      auto& typed_task = orig_task.template Cast<EditFederationTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kListFederations: {
+      auto& typed_task = orig_task.template Cast<ListFederationsTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }

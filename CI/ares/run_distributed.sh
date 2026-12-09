@@ -9,6 +9,10 @@
 #     with CLIO_IPC_MODE = SHM, TCP, IPC (context-runtime/test/integration/distributed)
 #   * CTE distributed:     test_core_functionality
 #     (context-transfer-engine/test/integration/distributed)
+#   * federation (issue #270): every node runs its own single-node runtime;
+#     the first is MAIN and registers the rest as federations. Tasks cross
+#     between them, then federations are crashed, restarted and recovered
+#     mid-run (clio_run_federation_test "[distributed]", CI/ares/fed_node.sh)
 #
 # Each suite gets fresh runtimes on every node and is torn down afterwards, so
 # one failing suite cannot poison the next. Exit status is non-zero if any
@@ -106,6 +110,8 @@ run_suite() {   # $1 = name, $2 = source config, rest = command on the head node
 }
 
 reap
+# ONLY_SUITE=federation runs just that suite (for iterating on it by hand).
+if [[ -z "${ONLY_SUITE:-}" ]]; then
 RT=$SRC/context-runtime/test/integration/distributed/clio_conf.yaml
 for mode in SHM TCP IPC; do
   run_suite "runtime-distributed-${mode,,}" "$RT" \
@@ -114,6 +120,50 @@ done
 run_suite cte-distributed \
   "$SRC/context-transfer-engine/test/integration/distributed/clio_config.yaml" \
   test_core_functionality
+fi
+
+# Federation suite: no shared hostfile; one independent runtime per node.
+run_federation() {
+  local name=federation-distributed rc=0
+  echo "::group::$name"
+  if (( NN < 2 )); then
+    echo "$name: needs 2+ nodes, have $NN; skipped"; echo "::endgroup::"; return
+  fi
+  export FED_SCRATCH=$SCRATCH/federation FED_LOGS=$LOGS
+  export FED_COMPOSE=$WORK/federation-compose.yaml
+  export CLIO_PORT=10800 CLIO_BIND_ADDR=0.0.0.0 CLIO_WAIT_SERVER=30
+  # Liveness bounds the test checks against: probe each second, a federation
+  # silent for 15 s is dead.
+  export CLIO_FEDERATION_PROBE_MS=1000 CLIO_FEDERATION_SILENCE_S=15
+  cat > "$FED_COMPOSE" <<'YAML'
+compose:
+  - mod_name: clio_fed_test
+    pool_name: "fed_test_pool"
+    pool_query: local
+    pool_id: "721.0"
+YAML
+  local fed_node="bash $SRC/CI/ares/fed_node.sh" pids=() h
+  for h in "${NODES[@]}"; do $fed_node start "$h" & pids+=($!); done
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  if (( rc == 0 )); then
+    echo "$name: $NN runtimes ready"
+    CLIO_FED_HOSTS=$(IFS=,; echo "${NODES[*]:1}") CLIO_FED_NODE_CMD="$fed_node" \
+      CLIO_WITH_RUNTIME=0 timeout "$SUITE_TIMEOUT" "${ONHEAD[@]}" \
+      bash -c 'export HOME=$FED_SCRATCH/home; exec clio_run_federation_test "[distributed]"' \
+      2>&1 | grep -av " DEBUG \| INFO " | tee "$LOGS/$name.log"
+    rc=${PIPESTATUS[0]}
+    # A test that skipped itself (env not passed through) must not pass.
+    grep -q "main on " "$LOGS/$name.log" || rc=1
+  else
+    echo "ERROR: $name: a runtime did not come up"
+  fi
+  for h in "${NODES[@]}"; do $fed_node stop "$h" & done; wait
+  unset CLIO_PORT CLIO_BIND_ADDR CLIO_WAIT_SERVER CLIO_FEDERATION_PROBE_MS CLIO_FEDERATION_SILENCE_S
+  reap
+  echo "::endgroup::"
+  if (( rc == 0 )); then echo "PASS $name"; else echo "::error::FAIL $name (rc=$rc)"; FAILED+=("$name"); fi
+}
+if [[ -z "${ONLY_SUITE:-}" || "$ONLY_SUITE" == federation ]]; then run_federation; fi
 
 echo "=================="
 if (( ${#FAILED[@]} )); then echo "FAILED suites: ${FAILED[*]}"; exit 1; fi

@@ -520,6 +520,59 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * RegisterFederation - remember a federated runtime (issue #270) on the
+   * runtime this client is connected to.
+   * @param pool_query Pool routing (use Local())
+   * @param fed_name Semantic name to remember the federation by (required)
+   * @param fed_addr Name node address ("" = 127.0.0.1, same machine)
+   * @param fed_port Name node peer port (0 = the runtime's own port)
+   * @param fed_id Federation id tasks will carry (0 = pick the next free one)
+   * @return Future for the RegisterFederationTask; out_id_/out_addr_/
+   *         out_port_ hold the entry as stored
+   */
+  clio::run::Future<RegisterFederationTask> AsyncRegisterFederation(
+      const clio::run::PoolQuery& pool_query, const std::string& fed_name,
+      const std::string& fed_addr = "", clio::run::u32 fed_port = 0,
+      clio::run::FederationId fed_id = clio::run::kNullFederationId) {
+    auto* ipc_manager = CLIO_IPC;
+    auto task = ipc_manager->NewTask<RegisterFederationTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, fed_name, fed_addr,
+        fed_port, fed_id);
+    return ipc_manager->Send(task);
+  }
+
+  /**
+   * EditFederation - change where a registered federation is reached.
+   * @param pool_query Pool routing (use Local())
+   * @param fed_name Name the federation was registered under
+   * @param new_addr New name node address ("" = keep)
+   * @param new_port New name node port (0 = keep)
+   * @return Future for the EditFederationTask
+   */
+  clio::run::Future<EditFederationTask> AsyncEditFederation(
+      const clio::run::PoolQuery& pool_query, const std::string& fed_name,
+      const std::string& new_addr, clio::run::u32 new_port) {
+    auto* ipc_manager = CLIO_IPC;
+    auto task = ipc_manager->NewTask<EditFederationTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, fed_name, new_addr,
+        new_port);
+    return ipc_manager->Send(task);
+  }
+
+  /**
+   * ListFederations - the federations a runtime knows.
+   * @param pool_query Pool routing (use Local())
+   * @return Future for the ListFederationsTask
+   */
+  clio::run::Future<ListFederationsTask> AsyncListFederations(
+      const clio::run::PoolQuery& pool_query) {
+    auto* ipc_manager = CLIO_IPC;
+    auto task = ipc_manager->NewTask<ListFederationsTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query);
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * AddNode - Register a new node with all nodes in the cluster
    * @param pool_query Pool routing (use Broadcast to reach all nodes)
    * @param new_node_ip IP address of the new node

@@ -43,3 +43,6 @@ kAnnounceShutdown: 32    # Broadcast shutdown announcement to all nodes
 kRegisterGpuContainer: 33  # Register a GPU container with the GPU orchestrator
 kListContainers: 34        # List active pools/containers in the local daemon
 kQueryTaskProgress: 35     # #628: ask a node whether a specific replica task is still alive
+kRegisterFederation: 36    # #270: remember a federated runtime (id, name, addr, port)
+kEditFederation: 37        # #270: change a federation's address/port
+kListFederations: 38       # #270: list the federations this runtime knows

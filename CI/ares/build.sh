@@ -47,7 +47,7 @@ mkdir -p "$BUILD"
   -DCLIO_JNI_INCLUDE_DIR="$JAVA_HOME/include"
 "$CMAKE" --build "$BUILD" -j"$JOBS"
 
-for b in clio_run clio_run_bdev_chimod_tests test_core_functionality \
+for b in clio_run clio_run_bdev_chimod_tests test_core_functionality clio_run_federation_test \
          clio_cte_fuse libclio_ycsb_jni.so; do
   [ -e "$BUILD/bin/$b" ] || { echo "ERROR: $BUILD/bin/$b was not built" >&2; exit 1; }
 done

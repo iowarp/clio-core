@@ -494,6 +494,43 @@ if(CLIO_CORE_ENABLE_TESTS)
   )
   endif()
 
+  # Federation test (issue #270): three runtimes on this host (MAIN plus two
+  # federations it does not manage), each with the fed_test pool. MAIN
+  # registers a federation via `clio-run federation register`, a
+  # PoolQuery::Federated Echo runs on the federation and comes back, then
+  # `federation edit` moves it to the third runtime.
+  add_executable(clio_run_federation_test test_federation.cc)
+  target_include_directories(clio_run_federation_test PRIVATE
+    ${CLIO_RUN_ROOT}/include
+    ${CLIO_RUN_ROOT}/test
+  )
+  target_link_libraries(clio_run_federation_test
+    clio_fed_test_client
+    clio_admin_client
+    clio_run_cxx
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+  )
+  target_compile_definitions(clio_run_federation_test PRIVATE
+    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+  add_dependencies(clio_run_federation_test clio_run clio_fed_test_runtime)
+  set_target_properties(clio_run_federation_test PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  add_test(
+    NAME cr_cli_federation
+    COMMAND clio_run_federation_test
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_cli_federation PROPERTIES
+    ENVIRONMENT "${_cli_live_env}"
+    RESOURCE_LOCK "clio_runtime"
+    TIMEOUT 180
+    LABELS "msan_skip"
+  )
+
   # RestartLog unit test: pure file-level WAL behavior (no daemon).
   add_executable(clio_run_restart_log_test test_restart_log.cc)
   target_include_directories(clio_run_restart_log_test PRIVATE

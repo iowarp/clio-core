@@ -326,6 +326,13 @@ void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_tas
     send_map_[send_map_key] = origin_task;
   }
 
+  // Issue #270: a federated task goes to another runtime's name node, which
+  // is in no hostfile here; it skips replica planning entirely.
+  if (origin_task->pool_query_.IsFederated()) {
+    SendInFederated(ipc_manager, origin_task, send_map_key);
+    return;
+  }
+
   const std::vector<clio::run::PoolQuery> &pool_queries =
       origin_task->PoolQueries();
   size_t num_replicas = pool_queries.size();
@@ -371,6 +378,245 @@ void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_tas
   // #1197: the origin may now be completed by probes and dead-node sweeps;
   // apply any verdict that was parked while we were transmitting.
   FinishOriginSend(send_map_key);
+}
+
+void IpcManagerRun2Run::SendInFederated(
+    clio::run::IpcManager *ipc_manager,
+    clio::run::shared_ptr<clio::run::Task> origin_task, size_t send_map_key) {
+  const clio::run::FederationId fed_id =
+      origin_task->pool_query_.GetFederationId();
+  auto fail = [&](const char *why, int rc = kFederationSendFailedRc) {
+    HLOG(kError, "[SendIn] Task {} to federation {}: {}",
+         origin_task->task_id_, fed_id, why);
+    origin_task->SetReturnCode(rc);
+    RecvOutCompleteOriginTask(send_map_key, origin_task);
+  };
+
+  clio::run::FederationInfo fed;
+  if (!ipc_manager->GetFederation(fed_id, &fed)) {
+    fail("federation is not registered", kFederationUnknownRc);
+    return;
+  }
+  // A federation held dead fails new work at once; only its liveness probe
+  // (admin Heartbeat) still goes out, so it can come back.
+  const bool is_probe =
+      origin_task->pool_id_ == clio::run::kAdminPoolId &&
+      origin_task->method_ == clio::run::admin::Method::kHeartbeat;
+  if (!is_probe && IsFederationDead(fed_id)) {
+    fail("federation is held dead", kFederationDeadRc);
+    return;
+  }
+  clio::run::ContainerHold container =
+      CLIO_POOL_MANAGER->GetStaticContainer(origin_task->pool_id_).get();
+  if (!container) {
+    // The task's module must be loaded here to serialize the request and
+    // load the reply, which means the pool must exist on this runtime too.
+    fail("pool does not exist on this runtime (compose it here as well)");
+    return;
+  }
+
+  // One replica. Its net_key/replica id let RecvOut match the reply to the
+  // origin, exactly as for an in-cluster send.
+  origin_task->Subtasks().resize(1);
+  clio::run::shared_ptr<clio::run::Task> task_copy =
+      container->NewCopyTask(origin_task->method_, origin_task, true);
+  task_copy->task_id_.net_key_ = send_map_key;
+  task_copy->task_id_.replica_id_ = 0;
+  task_copy->pool_query_ = origin_task->pool_query_;
+  task_copy->pool_query_.SetReturnNode(ipc_manager->GetNodeId());
+  origin_task->Subtasks()[0] = task_copy;
+
+  ctp::lbm::Transport *lbm_transport =
+      ipc_manager->GetOrCreateClient(fed.addr, static_cast<int>(fed.port),
+                                     "fed");
+  if (lbm_transport == nullptr) {
+    fail("could not connect to the federation's name node");
+    return;
+  }
+
+  clio::run::SaveTaskArchive archive(clio::run::MsgType::kSerializeIn,
+                                     lbm_transport);
+  StampSender(archive);
+  archive.federated_ = 1;
+  archive.fed_ret_addr_ = ipc_manager->GetFederationReturnAddr();
+  archive.client_port_ = static_cast<int>(CLIO_CONFIG_MANAGER->GetPort());
+  container->SaveTask(task_copy->method_, archive, task_copy);
+
+  const bool fire_and_forget =
+      origin_task->task_flags_.Any(TASK_FIRE_AND_FORGET);
+  HLOG(kDebug, "[SendIn] Task {} -> federation {} ({}:{}), reply to {}:{}",
+       origin_task->task_id_, fed.name, fed.addr, fed.port,
+       archive.fed_ret_addr_, archive.client_port_);
+  ctp::lbm::LbmContext ctx(ctp::lbm::LBM_SYNC);
+  int rc = lbm_transport->Send(archive, ctx);
+  if (rc != 0) {
+    // The reply cannot arrive for a request that never left, so the origin
+    // is still ours to complete.
+    fail("send to the federation's name node failed");
+    return;
+  }
+  if (fire_and_forget) {
+    RecvOutCompleteOriginTask(send_map_key, origin_task);
+  }
+  // Otherwise the reply completes the origin through RecvOut. Do not touch
+  // origin_task past this point: the reply may already have completed it.
+}
+
+bool IpcManagerRun2Run::IsFederationDead(
+    clio::run::FederationId fed_id) const {
+  std::lock_guard<std::mutex> lk(fed_links_mutex_);
+  auto it = fed_links_.find(fed_id);
+  return it != fed_links_.end() && it->second.dead;
+}
+
+size_t IpcManagerRun2Run::SetFederationDead(clio::run::FederationId fed_id,
+                                            bool dead) {
+  {
+    std::lock_guard<std::mutex> lk(fed_links_mutex_);
+    FederationLink &link = fed_links_[fed_id];
+    if (link.dead == dead) {
+      return 0;
+    }
+    link.dead = dead;
+  }
+  if (!dead) {
+    HLOG(kWarning, "[Federation] federation {} answered: alive again", fed_id);
+    return 0;
+  }
+  size_t failed = FailFederationInFlight(fed_id, kFederationDeadRc);
+  HLOG(kError,
+       "[Federation] federation {} is dead; failed {} task(s) in flight to it",
+       fed_id, failed);
+  return failed;
+}
+
+clio::run::u64 IpcManagerRun2Run::NsSinceFederationHeard(
+    clio::run::FederationId fed_id) const {
+  std::lock_guard<std::mutex> lk(fed_links_mutex_);
+  auto it = fed_links_.find(fed_id);
+  if (it == fed_links_.end() ||
+      it->second.last_heard.time_since_epoch().count() == 0) {
+    return ~clio::run::u64(0);
+  }
+  return static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - it->second.last_heard)
+          .count());
+}
+
+void IpcManagerRun2Run::ResetFederationLink(clio::run::FederationId fed_id) {
+  std::lock_guard<std::mutex> lk(fed_links_mutex_);
+  fed_links_.erase(fed_id);
+}
+
+size_t IpcManagerRun2Run::FailFederationInFlight(
+    clio::run::FederationId fed_id, int rc,
+    const std::unordered_set<size_t> &keep) {
+  std::vector<std::pair<size_t, clio::run::shared_ptr<clio::run::Task>>> victims;
+  {
+    std::lock_guard<std::mutex> lk(send_map_mutex_);
+    send_map_.for_each([&](size_t key,
+                           clio::run::shared_ptr<clio::run::Task> &origin) {
+      if (!origin.IsNull() && origin->pool_query_.IsFederated() &&
+          origin->pool_query_.GetFederationId() == fed_id &&
+          keep.count(key) == 0) {
+        victims.emplace_back(key, origin);
+      }
+    }, ctp::priv::ForEachLock::kShared);
+  }
+  // Completed outside the lock. ClaimOrigin inside settles a race with a
+  // reply that lands meanwhile: exactly one of them completes the origin.
+  for (auto &v : victims) {
+    v.second->SetReturnCode(rc);
+    RecvOutCompleteOriginTask(v.first, v.second);
+  }
+  return victims.size();
+}
+
+void IpcManagerRun2Run::NoteFederatedReply(
+    const clio::run::LoadTaskArchive &archive) {
+  // Which federation sent it: the origin of any task it answers.
+  clio::run::FederationId fed_id = clio::run::kNullFederationId;
+  std::unordered_set<size_t> answered;
+  {
+    std::lock_guard<std::mutex> lk(send_map_mutex_);
+    for (const auto &ti : archive.GetTaskInfos()) {
+      const size_t key = ti.task_id_.net_key_;
+      answered.insert(key);
+      if (fed_id != clio::run::kNullFederationId) continue;
+      auto *origin = send_map_.find(key);
+      if (origin != nullptr && !origin->IsNull() &&
+          (*origin)->pool_query_.IsFederated()) {
+        fed_id = (*origin)->pool_query_.GetFederationId();
+      }
+    }
+  }
+  if (fed_id == clio::run::kNullFederationId) {
+    return;  // a late reply whose origin already completed
+  }
+  bool restarted = false;
+  {
+    std::lock_guard<std::mutex> lk(fed_links_mutex_);
+    FederationLink &link = fed_links_[fed_id];
+    link.last_heard = std::chrono::steady_clock::now();
+    if (archive.sender_inc_ != 0) {
+      restarted = link.incarnation != 0 &&
+                  link.incarnation != archive.sender_inc_;
+      link.incarnation = archive.sender_inc_;
+    }
+  }
+  if (restarted) {
+    // Everything sent to the old process is lost; this reply's own tasks
+    // were answered by the new one and complete normally.
+    size_t failed =
+        FailFederationInFlight(fed_id, kFederationDeadRc, answered);
+    HLOG(kError,
+         "[Federation] federation {} restarted; failed {} task(s) sent to "
+         "its previous incarnation",
+         fed_id, failed);
+  }
+}
+
+void IpcManagerRun2Run::SendOutFederated(
+    clio::run::IpcManager *ipc_manager,
+    clio::run::shared_ptr<clio::run::Task> origin_task) {
+  std::pair<std::string, int> ret;
+  {
+    std::lock_guard<std::mutex> lk(fed_reply_mutex_);
+    auto it = fed_reply_map_.find(origin_task.get());
+    if (it == fed_reply_map_.end()) {
+      HLOG(kError,
+           "[SendOut] Task {} came from a federation but has no reply "
+           "address; dropping its reply",
+           origin_task->task_id_);
+      return;
+    }
+    ret = std::move(it->second);
+    fed_reply_map_.erase(it);
+  }
+  clio::run::ContainerHold container =
+      CLIO_POOL_MANAGER->GetStaticContainer(origin_task->pool_id_).get();
+  ctp::lbm::Transport *lbm_transport =
+      ipc_manager->GetOrCreateClient(ret.first, ret.second, "fedresp");
+  if (!container || lbm_transport == nullptr) {
+    HLOG(kError,
+         "[SendOut] Task {}: cannot reach federated origin {}:{}; dropping "
+         "its reply",
+         origin_task->task_id_, ret.first, ret.second);
+    return;
+  }
+  clio::run::SaveTaskArchive archive(clio::run::MsgType::kSerializeOut,
+                                     lbm_transport);
+  StampSender(archive);
+  archive.federated_ = 1;
+  container->SaveTask(origin_task->method_, archive, origin_task);
+  ctp::lbm::LbmContext ctx(ctp::lbm::LBM_SYNC);
+  int rc = lbm_transport->Send(archive, ctx);
+  if (rc != 0) {
+    HLOG(kError,
+         "[SendOut] Task {}: reply to federated origin {}:{} failed rc={}",
+         origin_task->task_id_, ret.first, ret.second, rc);
+  }
 }
 
 IpcManagerRun2Run::SendInPlan IpcManagerRun2Run::SendInPlanReplica(
@@ -603,6 +849,12 @@ void IpcManagerRun2Run::SendOut(clio::run::shared_ptr<clio::run::Task> origin_ta
   // RecvInHandleOne and stored in this task's RunContext). It is freed
   // automatically when the RunContext (and its Future copy) is destroyed by
   // DelTask below — no manual capture/FreeBuffer needed.
+  // Issue #270: the origin is another runtime, not a node of our hostfile.
+  if (origin_task->task_flags_.Any(TASK_FEDERATED)) {
+    SendOutFederated(ipc_manager, origin_task);
+    return;
+  }
+
   clio::run::u64 target_node_id = origin_task->pool_query_.GetReturnNode();
 
   // The answer to a liveness probe goes out even to a node we hold dead:
@@ -683,7 +935,10 @@ bool IpcManagerRun2Run::RecvInHandleOne(
   // counted as node 0 being heard from, and node 0 could never be declared
   // dead while any client was active (#1162). A message without a stamp (a
   // client's own, or an older peer) identifies no runtime: no proof of life.
-  if (archive.sender_inc_ != 0) {
+  // A federated sender's node id names a node of ANOTHER cluster: keep it out
+  // of our liveness bookkeeping (issue #270).
+  const bool federated = archive.federated_ != 0;
+  if (archive.sender_inc_ != 0 && !federated) {
     clio::run::u64 sender = archive.sender_node_;
     auto *im = CLIO_IPC;
     if (im != nullptr) im->NoteHeardFrom(sender);
@@ -721,6 +976,35 @@ bool IpcManagerRun2Run::RecvInHandleOne(
          task_ptr->task_id_.net_key_, task_ptr->pool_query_.GetReturnNode());
   }
 
+  if (federated) {
+    // Issue #270: this runtime is the federation's name node. Run the task
+    // here, as an ordinary task of this runtime (its federation id meant
+    // something only to the sender, so clear it), and remember where the
+    // reply goes. Nothing about the sender enters recv_map_ or the liveness
+    // tables: it is not one of our nodes.
+    task_ptr->pool_query_.SetFederationId(clio::run::kNullFederationId);
+    task_ptr->SetFlags(TASK_REMOTE | TASK_FEDERATED);
+    if (archive.daemon_allocated_bulk_count_ > 0) {
+      task_ptr->SetFlags(TASK_DATA_OWNER);
+    }
+    task_ptr->ClearFlags(TASK_PERIODIC);
+    if (!task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET)) {
+      std::lock_guard<std::mutex> lk(fed_reply_mutex_);
+      fed_reply_map_[task_ptr.get()] = {archive.fed_ret_addr_,
+                                        archive.client_port_};
+    }
+    HLOG(kDebug,
+         "[RecvIn] federated task {} method={} pool_id={} (reply to {}:{})",
+         task_ptr->task_id_, task_ptr->method_, task_ptr->pool_id_,
+         archive.fed_ret_addr_, archive.client_port_);
+    if (!DispatchReceivedTask(ipc_manager, task_ptr, ev_arrive)) {
+      std::lock_guard<std::mutex> lk(fed_reply_mutex_);
+      fed_reply_map_.erase(task_ptr.get());
+      return false;
+    }
+    return true;
+  }
+
   clio::run::u64 sender_node = task_ptr->pool_query_.GetReturnNode();
   // Bytes from a peer are proof it is alive (issue #856). SWIM's probes ride
   // ordinary admin tasks, so a merely STARVED node can miss its probe window
@@ -756,6 +1040,13 @@ bool IpcManagerRun2Run::RecvInHandleOne(
     recv_since_[recv_key] = std::chrono::steady_clock::now();
   }
 
+  return DispatchReceivedTask(ipc_manager, task_ptr, ev_arrive);
+}
+
+bool IpcManagerRun2Run::DispatchReceivedTask(
+    clio::run::IpcManager *ipc_manager,
+    clio::run::shared_ptr<clio::run::Task> task_ptr,
+    unsigned long long ev_arrive) {
   HLOG(kDebug, "[RecvIn] Task {} method={} pool_id={} dispatching to workers",
        task_ptr->task_id_, task_ptr->method_, task_ptr->pool_id_);
 
@@ -1040,6 +1331,16 @@ int IpcManagerRun2Run::RecvOutDeserialize(
       std::lock_guard<std::mutex> lk(send_map_mutex_);
       auto send_it = send_map_.find(net_key);
       if (send_it == nullptr) {
+        if (archive.federated_ != 0) {
+          // Expected: a federation held dead had its tasks (and liveness
+          // probes) failed, and the ones queued to it are answered late
+          // once it is back.
+          HLOG(kDebug,
+               "[RecvOut] late federated reply for task {} (already "
+               "completed)",
+               task_info.task_id_);
+          return 5;
+        }
         HLOG(kError,
              "[RecvOut] Task {} FAILED: Origin task not found in send_map "
              "(size: {}) with net_key {}",
@@ -1490,6 +1791,8 @@ void IpcManagerRun2Run::StampSender(clio::run::NetTaskArchive &archive) {
 void IpcManagerRun2Run::CheckPeerIncarnation(
     const clio::run::NetTaskArchive &archive) {
   if (archive.sender_inc_ == 0) return;  // a client, or an older peer
+  // A federated runtime's node id belongs to another cluster (issue #270).
+  if (archive.federated_ != 0) return;
   auto *ipc = CLIO_IPC;
   if (ipc->NotePeerIncarnation(archive.sender_node_, archive.sender_inc_)) {
     FailInFlightToNode(archive.sender_node_);
@@ -1612,6 +1915,10 @@ int IpcManagerRun2Run::RecvOut(clio::run::LoadTaskArchive &archive,
   }
 
   archive.SetTransport(lbm_transport);
+
+  if (archive.federated_ != 0) {
+    NoteFederatedReply(archive);
+  }
 
   int rc = RecvOutDeserialize(pool_manager, task_infos, archive);
   if (rc != 0) {
