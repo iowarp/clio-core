@@ -151,6 +151,29 @@ struct LeaseState {
   /** Bumped around this daemon's own xattr changes: a stat that overlapped
    *  one does not set no_xattr. */
   u64 xgen = 0;
+  /**
+   * The container's revoke sequence at the newest grant this lease holds
+   * (fs_lease.h LeaseGrants): a revoke numbered at or below it ended an
+   * earlier grant and leaves this one alone.
+   */
+  u64 grant_seq = 0;
+  /** Highest revoke sequence applied to this item (whether or not it ended
+   *  the lease): an answer read after grant G is stale if this is above G. */
+  u64 rev_seq = 0;
+  /**
+   * Directories: the attributes last read under this lease (at or after
+   * grant dattr_seq), so a getattr the kernel sends after invalidating its
+   * own copy (every create or unlink there does) is answered here.
+   */
+  bool has_dattr = false;
+  u64 dattr_seq = 0;
+  /** g_dattr_gen when they were kept: they count only while it is
+   *  unchanged (DropAllDirAttrsLocked bumps it, in O(1)). */
+  u64 dattr_mgen = 0;
+  struct stat dattr {};
+  /** Bumped by each own change of this directory (DirOp, AttrOp): a
+   *  getattr that overlapped one does not keep its answer. */
+  u64 dgen = 0;
 };
 
 /** An open file. */
@@ -281,6 +304,8 @@ std::unordered_map<fuse_ino_t, std::unordered_map<std::string, LeaseState>>
 struct DeferredName {
   std::string name;  ///< the entry
   bool own = true;   ///< an echo of this daemon's own change (LeaseRevoke)
+  /** The entry revoke's sequence (EntryCoveredLocked); max: never covered */
+  u64 seq = ~0ull;
 };
 /** Entry revokes that arrived while a mutation of ours held the directory. */
 std::unordered_map<fuse_ino_t, std::vector<DeferredName>> g_deferred;
@@ -302,9 +327,10 @@ std::unordered_map<fuse_ino_t, std::unordered_map<std::string, fuse_ino_t>>
  * took its lease inside the stat -- before it knew the inode -- can tell
  * whether a revoke of that inode landed meanwhile (AttrRevokedSinceLocked).
  */
-u64 g_attr_rev_seq = 0;                             ///< last revoke's number
-std::deque<std::pair<u64, u64>> g_attr_revs;  ///< (number, packed id)
-u64 g_attr_all_seq = 0;  ///< number of the last revoke-everything
+u64 g_attr_rev_seq = 0;  ///< newest attribute revoke's (runtime) sequence
+std::deque<std::pair<u64, u64>> g_attr_revs;  ///< (sequence, packed id)
+u64 g_attr_all_seq = 0;  ///< sequence of the last revoke-everything
+u64 g_attr_rev_trim = 0;  ///< newest sequence dropped from g_attr_revs
 constexpr size_t kAttrRevLog = 8192;  ///< revokes remembered
 u64 g_xattr_ops = 0;  ///< xattr changes of ours begun (BumpXattrGen)
 
@@ -316,6 +342,8 @@ struct RevokeStats {
   std::atomic<u64> slow_waits{0};  ///< notifier waits over 100 ms
   std::atomic<u64> moved_dirs{0};  ///< directories replied at a new place
                                    ///< under a new number (PlaceDirLocked)
+  std::atomic<u64> kept_dir_attrs{0};  ///< directory getattrs answered here
+  std::atomic<u64> own_grants{0};      ///< changes that kept their leases
   std::atomic<u64> writes{0};      ///< write callbacks
   std::atomic<u64> write_us{0};    ///< their total latency
   std::atomic<u64> write_kib{0};   ///< their bytes, KiB
@@ -337,8 +365,8 @@ void LogStatsMaybe() {
   }
   std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
                " dir %llu skipped %llu deferred %llu slow_waits %llu"
-               " moved_dirs %llu writes %llu"
-               " avg_write_us %llu write_mib %llu\n",
+               " moved_dirs %llu kept_dir_attrs %llu own_grants %llu"
+               " writes %llu avg_write_us %llu write_mib %llu\n",
                static_cast<unsigned long long>(g_rstats.attr.load()),
                static_cast<unsigned long long>(g_rstats.entry.load()),
                static_cast<unsigned long long>(g_rstats.all.load()),
@@ -347,6 +375,8 @@ void LogStatsMaybe() {
                static_cast<unsigned long long>(g_rstats.deferred.load()),
                static_cast<unsigned long long>(g_rstats.slow_waits.load()),
                static_cast<unsigned long long>(g_rstats.moved_dirs.load()),
+               static_cast<unsigned long long>(g_rstats.kept_dir_attrs.load()),
+               static_cast<unsigned long long>(g_rstats.own_grants.load()),
                static_cast<unsigned long long>(g_rstats.writes.load()),
                static_cast<unsigned long long>(
                    g_rstats.write_us.load() /
@@ -550,9 +580,50 @@ std::string Join(const std::string &dir, const char *name) {
 void FlushDeferred(fuse_ino_t dir);
 
 /**
+ * Kept directory attributes (LeaseState::dattr) and this daemon's own
+ * changes. Our change reaches the kept copy only through its revoke, which
+ * the poll delivers after our reply, so while an own change of a directory
+ * is in flight -- and once it ends, unless the change kept fresh attributes
+ * from its own grants (a create or unlink) -- the kept copy is not used,
+ * and a getattr sent before the change ended does not keep its answer.
+ */
+std::unordered_map<fuse_ino_t, u32> g_dattr_busy;  ///< own attr changes
+u32 g_dattr_moves = 0;  ///< own renames / rmdirs in flight (any directory)
+u64 g_dattr_gen = 0;    ///< bumped at each start and end of those
+
+/**
+ * Forget a directory's kept attributes and bump its generation (g_mu held).
+ * @param dir the directory's kernel inode
+ */
+void DropDirAttrLocked(fuse_ino_t dir) {
+  auto it = g_attr.find(dir);
+  if (it == g_attr.end()) return;
+  it->second.has_dattr = false;
+  ++it->second.dgen;
+}
+
+/**
+ * Forget every kept directory attribute (g_mu held): kept attributes count
+ * only under the generation they were kept in (HasDirAttrLocked), so no walk
+ * of every inode under the global lock.
+ */
+void DropAllDirAttrsLocked() { ++g_dattr_gen; }
+
+/**
+ * Whether a directory's kept attributes still count (g_mu held).
+ * @param l the directory's attribute lease state
+ * @return true when kept and not dropped since
+ */
+bool HasDirAttrLocked(const LeaseState &l) {
+  return l.has_dattr && l.dattr_mgen == g_dattr_gen;
+}
+
+/**
  * Marks a directory as mutated by this daemon while it lives (RAII). Entry
  * revokes for it are deferred meanwhile (the kernel holds the directory's
- * lock until our reply) and applied when the last such mutation ends.
+ * lock until our reply) and applied when the last such mutation ends. Its
+ * kept attributes are not used meanwhile, and dropped at the end unless the
+ * operation kept fresh ones (Kept).
  */
 class DirOp {
  public:
@@ -560,6 +631,7 @@ class DirOp {
   explicit DirOp(fuse_ino_t dir) : dir_(dir) {
     std::lock_guard<std::mutex> g(g_mu);
     ++g_dirops[dir_];
+    DropDirAttrLocked(dir_);
   }
   ~DirOp() {
     bool last = false;
@@ -570,14 +642,65 @@ class DirOp {
         g_dirops.erase(it);
         last = true;
       }
+      if (!kept_) DropDirAttrLocked(dir_);
     }
     if (last) FlushDeferred(dir_);
   }
+  /** The operation kept the directory's attributes from its own grants. */
+  void Kept() { kept_ = true; }
   DirOp(const DirOp &) = delete;
   DirOp &operator=(const DirOp &) = delete;
 
  private:
   fuse_ino_t dir_;
+  bool kept_ = false;
+};
+
+/**
+ * Marks an inode's own attributes as changed by this daemon while it lives
+ * (setattr, xattrs; RAII): a directory's kept attributes are not used
+ * meanwhile and are dropped at both ends.
+ */
+class AttrOp {
+ public:
+  /** @param ino the inode whose attributes the operation changes */
+  explicit AttrOp(fuse_ino_t ino) : ino_(ino) {
+    std::lock_guard<std::mutex> g(g_mu);
+    ++g_dattr_busy[ino_];
+    DropDirAttrLocked(ino_);
+  }
+  ~AttrOp() {
+    std::lock_guard<std::mutex> g(g_mu);
+    auto it = g_dattr_busy.find(ino_);
+    if (it != g_dattr_busy.end() && --it->second == 0) g_dattr_busy.erase(it);
+    DropDirAttrLocked(ino_);
+  }
+  AttrOp(const AttrOp &) = delete;
+  AttrOp &operator=(const AttrOp &) = delete;
+
+ private:
+  fuse_ino_t ino_;
+};
+
+/**
+ * Marks a rename or rmdir of this daemon in flight (RAII): it may change a
+ * directory's own attributes (the one moved or removed), so no kept
+ * directory attributes are used meanwhile, and all are dropped at both ends.
+ */
+class MoveOp {
+ public:
+  MoveOp() {
+    std::lock_guard<std::mutex> g(g_mu);
+    ++g_dattr_moves;
+    DropAllDirAttrsLocked();
+  }
+  ~MoveOp() {
+    std::lock_guard<std::mutex> g(g_mu);
+    --g_dattr_moves;
+    DropAllDirAttrsLocked();
+  }
+  MoveOp(const MoveOp &) = delete;
+  MoveOp &operator=(const MoveOp &) = delete;
 };
 
 // ---------------------------------------------------------------------------
@@ -706,30 +829,74 @@ Notifier g_alias_notifier;
 /**
  * Record an attribute revoke of `ino` (g_mu held).
  * @param ino the inode
+ * @param seq the revoke's sequence at the container
  */
-void NoteAttrRevokeLocked(fuse_ino_t ino) {
+void NoteAttrRevokeLocked(fuse_ino_t ino, u64 seq) {
   // By id: a directory's kernel inode minted after the revoke (#1472) must
   // still see it.
-  g_attr_revs.emplace_back(++g_attr_rev_seq, ToId(ino));
-  if (g_attr_revs.size() > kAttrRevLog) g_attr_revs.pop_front();
+  g_attr_revs.emplace_back(seq, ToId(ino));
+  g_attr_rev_seq = std::max(g_attr_rev_seq, seq);
+  if (g_attr_revs.size() > kAttrRevLog) {
+    g_attr_rev_trim = std::max(g_attr_rev_trim, g_attr_revs.front().first);
+    g_attr_revs.pop_front();
+  }
 }
 
 /**
- * Whether an attribute revoke of `ino` (or of everything) was applied after
- * revoke number `seq` (g_mu held). True when that is no longer known.
+ * Whether an attribute revoke of `ino` (or of everything) numbered above
+ * `seq` was applied (g_mu held): an answer read after a grant at `seq` may
+ * then predate a change. True when that is no longer known.
  * @param ino the inode
- * @param seq g_attr_rev_seq read before the lease was taken
+ * @param seq the container's revoke sequence at the grant
  */
 bool AttrRevokedSinceLocked(fuse_ino_t ino, u64 seq) {
-  if (g_attr_all_seq > seq) return true;
+  if (g_attr_all_seq > seq || g_attr_rev_trim > seq) return true;
   const u64 id = ToId(ino);
-  if (g_attr_rev_seq == seq) return false;
-  if (g_attr_revs.empty() || g_attr_revs.front().first > seq + 1) return true;
   for (auto it = g_attr_revs.rbegin();
        it != g_attr_revs.rend() && it->first > seq; ++it) {
     if (it->second == id) return true;
   }
   return false;
+}
+
+/**
+ * Apply a revoke to one lease of this daemon (g_mu held). It ends the lease
+ * unless the lease was granted at or after the revoke (fs_lease.h
+ * LeaseGrants): then it reports a change the grant's reads already saw.
+ * @param l the lease
+ * @param seq the revoke's sequence at the container
+ * @return true if the lease ended
+ */
+bool EndLeaseLocked(LeaseState *l, u64 seq) {
+  l->rev_seq = std::max(l->rev_seq, seq);
+  if (seq <= l->grant_seq) return false;
+  l->until_ms = 0;
+  ++l->epoch;
+  l->has_dattr = false;
+  return true;
+}
+
+/**
+ * Whether an entry revoke needs no kernel invalidation (g_mu held): this
+ * daemon holds the name's lease under a grant numbered at or above the
+ * revoke and no later revoke reached it. Every reply that gave the kernel
+ * a cached dentry for the name since that grant was read after it (a
+ * reply whose read preceded a grant is given entry_timeout 0: the grant
+ * moves the lease's epoch), and the kernel asks for the name again only
+ * when it holds no valid dentry, so its dentry already reflects the change.
+ * @param dir the directory
+ * @param name the name
+ * @param seq the revoke's sequence
+ */
+bool EntryCoveredLocked(fuse_ino_t dir, const std::string &name, u64 seq) {
+  if (!g_multi) return false;  // one node: entries leases, not name leases
+  auto d = g_names.find(dir);
+  if (d == g_names.end()) return false;
+  auto n = d->second.find(name);
+  if (n == d->second.end()) return false;
+  const LeaseState &l = n->second;
+  return seq <= l.grant_seq && l.rev_seq <= l.grant_seq &&
+         l.until_ms > NowMs();
 }
 
 /**
@@ -739,25 +906,21 @@ bool AttrRevokedSinceLocked(fuse_ino_t ino, u64 seq) {
  * whose working directory it is then fails getcwd (ENOENT) although the
  * directory never moved -- the global revoke is far broader than the
  * change behind it.
+ * @param seq the revoke's sequence at the container
  * @param out receives the entry invalidations to queue
  * @param attrs receives the inodes whose attributes to invalidate
  */
-void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
-  g_attr_all_seq = ++g_attr_rev_seq;
+void RevokeAllLocked(u64 seq, std::vector<Inval> *out,
+                     std::vector<fuse_ino_t> *attrs) {
+  g_attr_all_seq = std::max(g_attr_all_seq, seq);
+  g_attr_rev_seq = std::max(g_attr_rev_seq, seq);
   for (auto &kv : g_attr) {
-    kv.second.until_ms = 0;
-    ++kv.second.epoch;
+    EndLeaseLocked(&kv.second, seq);
     kv.second.pages_stale = true;
   }
-  for (auto &kv : g_ent) {
-    kv.second.until_ms = 0;
-    ++kv.second.epoch;
-  }
+  for (auto &kv : g_ent) EndLeaseLocked(&kv.second, seq);
   for (auto &d : g_names) {
-    for (auto &n : d.second) {
-      n.second.until_ms = 0;
-      ++n.second.epoch;
-    }
+    for (auto &n : d.second) EndLeaseLocked(&n.second, seq);
   }
   for (const auto &kv : g_nodes) {
     attrs->push_back(kv.first);
@@ -790,26 +953,21 @@ void RevokeAllLocked(std::vector<Inval> *out, std::vector<fuse_ino_t> *attrs) {
  * timeouts, as in RevokeAllLocked). While a mutation of ours holds the
  * directory the names are deferred to its end (FlushDeferred).
  * @param dir the directory
+ * @param seq the revoke's sequence at the container
  * @param later receives the invalidations to apply before the ack
  * @param attrs receives the directory, whose attributes to invalidate
  * @return true if `later` grew (the ack waits for it)
  */
-bool RevokeDirLocked(fuse_ino_t dir, std::vector<Inval> *later,
+bool RevokeDirLocked(fuse_ino_t dir, u64 seq, std::vector<Inval> *later,
                      std::vector<fuse_ino_t> *attrs) {
   LeaseState &a = g_attr[dir];
-  a.until_ms = 0;
-  ++a.epoch;
+  EndLeaseLocked(&a, seq);
   a.pages_stale = true;
-  NoteAttrRevokeLocked(dir);
-  LeaseState &e = g_ent[dir];
-  e.until_ms = 0;
-  ++e.epoch;
+  NoteAttrRevokeLocked(dir, seq);
+  EndLeaseLocked(&g_ent[dir], seq);
   auto nl = g_names.find(dir);
   if (nl != g_names.end()) {
-    for (auto &n : nl->second) {
-      n.second.until_ms = 0;
-      ++n.second.epoch;
-    }
+    for (auto &n : nl->second) EndLeaseLocked(&n.second, seq);
   }
   attrs->push_back(dir);
   auto k = g_kdents.find(dir);
@@ -843,10 +1001,12 @@ bool RevokeEntryLocked(const hfs::LeaseRevoke &r, fuse_ino_t ino,
   auto d = g_names.find(ino);
   if (d != g_names.end()) {
     auto n = d->second.find(r.name_);
-    if (n != d->second.end()) {
-      n->second.until_ms = 0;  // the container dropped the lease
-      ++n->second.epoch;
-    }
+    // The container dropped the lease, unless it granted it again since.
+    if (n != d->second.end()) EndLeaseLocked(&n->second, r.seq_);
+  }
+  if (EntryCoveredLocked(ino, r.name_, r.seq_)) {
+    ++g_rstats.skipped;
+    return false;  // the kernel's dentry was given after this change
   }
   // A mutation of ours in that directory is in flight: the kernel holds the
   // directory until our reply, so the invalidation is deferred to the
@@ -856,7 +1016,7 @@ bool RevokeEntryLocked(const hfs::LeaseRevoke &r, fuse_ino_t ino,
   // rename or create whose reply has not been recorded yet).
   if (g_dirops.count(ino) != 0) {
     ++g_rstats.deferred;
-    g_deferred[ino].push_back({r.name_, r.own_ != 0});
+    g_deferred[ino].push_back({r.name_, r.own_ != 0, r.seq_});
     return false;
   }
   if (g_multi) {
@@ -877,20 +1037,20 @@ bool RevokeEntryLocked(const hfs::LeaseRevoke &r, fuse_ino_t ino,
 /**
  * Apply one attribute revoke (kRevokeAttr) to one kernel inode (g_mu held).
  * @param ino the kernel inode
+ * @param seq the revoke's sequence at the container
  * @param later receives a directory's listing invalidation
  * @param attrs receives the inode, whose attributes to invalidate
  */
-void RevokeAttrLocked(fuse_ino_t ino, std::vector<Inval> *later,
+void RevokeAttrLocked(fuse_ino_t ino, u64 seq, std::vector<Inval> *later,
                       std::vector<fuse_ino_t> *attrs) {
   LeaseState &l = g_attr[ino];
-  l.until_ms = 0;
-  ++l.epoch;
+  EndLeaseLocked(&l, seq);
   l.pages_stale = true;
   {
     std::lock_guard<std::mutex> dg(g_dsz_mu);  // never takes g_mu
     g_dsz.erase(ino);
   }
-  NoteAttrRevokeLocked(ino);
+  NoteAttrRevokeLocked(ino, seq);
   attrs->push_back(ino);
   auto n = g_nodes.find(ino);
   if (n != g_nodes.end() && n->second.is_dir) later->push_back({ino, ""});
@@ -915,7 +1075,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
     for (const auto &r : revs) {
       if (r.kind_ == hfs::kRevokeAll) {
         ++g_rstats.all;
-        RevokeAllLocked(&lazy, &attrs);
+        RevokeAllLocked(r.seq_, &lazy, &attrs);
         continue;
       }
       if (r.kind_ == hfs::kRevokeDir) ++g_rstats.dir;
@@ -923,9 +1083,9 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
       if (r.kind_ == hfs::kRevokeEntry) ++g_rstats.entry;
       for (fuse_ino_t ino : InosOf(r.id_)) {
         if (r.kind_ == hfs::kRevokeDir) {
-          if (RevokeDirLocked(ino, &later, &attrs)) wait = true;
+          if (RevokeDirLocked(ino, r.seq_, &later, &attrs)) wait = true;
         } else if (r.kind_ == hfs::kRevokeAttr) {
-          RevokeAttrLocked(ino, &later, &attrs);
+          RevokeAttrLocked(ino, r.seq_, &later, &attrs);
         } else if (r.kind_ == hfs::kRevokeEntry) {
           if (RevokeEntryLocked(r, ino, &later)) wait = true;
         }
@@ -1206,7 +1366,11 @@ struct Attr {
 /** Leases a getattr takes in the same round trip. */
 struct LeaseAsk {
   u32 flags = 0;      ///< hfs::kGetattrLease* bits
+  u64 name_dir = 0;   ///< kGetattrLeaseName: the directory's packed id
+  std::string name;   ///< kGetattrLeaseName: the name
   u32 attr_ms = 0;    ///< out: the attribute lease granted
+  u32 name_ms = 0;    ///< out: the name lease granted
+  u64 seq = 0;        ///< out: the container's revoke sequence at the grant
 };
 
 /**
@@ -1219,10 +1383,15 @@ struct LeaseAsk {
 int Stat(const std::string &what, Attr *a, LeaseAsk *ask = nullptr) {
   auto t = ask != nullptr
                ? g_cfs->AsyncGetattrLeased(what, g_lease->Id(), ask->flags,
-                                           hfs::kMaxDaemonLeaseMs)
+                                           hfs::kMaxDaemonLeaseMs,
+                                           ask->name_dir, ask->name)
                : g_cfs->AsyncGetattr(what);
   t.Wait();
-  if (ask != nullptr) ask->attr_ms = t->attr_ms_;
+  if (ask != nullptr) {
+    ask->attr_ms = t->attr_ms_;
+    ask->name_ms = t->name_ms_;
+    ask->seq = t->grant_seq_;
+  }
   if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
   if (t->exists_ == 0) return ENOENT;
   a->exists = true;
@@ -1295,6 +1464,8 @@ void FlushDeferred(fuse_ino_t dir) {
     // One entry per name: foreign if any revoke of it came from elsewhere.
     std::unordered_map<std::string, bool> names;
     for (auto &dn : it->second) {
+      // Re-granted by the very mutation that deferred it (ChangeGrants).
+      if (EntryCoveredLocked(dir, dn.name, dn.seq)) continue;
       auto ins = names.emplace(std::move(dn.name), dn.own);
       if (!ins.second) ins.first->second = ins.first->second && dn.own;
     }
@@ -1409,43 +1580,135 @@ void DropOldPlaces(std::vector<Inval> &&drop) {
 }
 
 /**
- * What a getattr's revoke check needs, read before it is sent (g_mu).
+ * What a getattr's lease adoption needs, read before it is sent (g_mu).
  */
 struct LeaseMark {
-  u64 t0 = 0;       ///< when the getattr was sent (steady ms)
-  u64 rev_seq = 0;  ///< g_attr_rev_seq then
-  u64 xops = 0;     ///< g_xattr_ops then
+  u64 t0 = 0;     ///< when the getattr was sent (steady ms)
+  u64 xops = 0;   ///< g_xattr_ops then
+  u64 dgen = 0;   ///< the inode's LeaseState::dgen then (MarkLeases(ino))
+  u64 mgen = 0;   ///< g_dattr_gen then
 };
 
-/** @return a LeaseMark taken now */
-LeaseMark MarkLeases() {
+/**
+ * @param ino the inode the getattr is for (0: not known yet)
+ * @return a LeaseMark taken now
+ */
+LeaseMark MarkLeases(fuse_ino_t ino = 0) {
   LeaseMark m;
   m.t0 = NowMs();
   std::lock_guard<std::mutex> g(g_mu);
-  m.rev_seq = g_attr_rev_seq;
   m.xops = g_xattr_ops;
+  m.mgen = g_dattr_gen;
+  if (ino != 0) m.dgen = g_attr[ino].dgen;
   return m;
 }
 
 /**
- * Adopt the attribute lease a getattr took, unless a revoke of the inode
- * (or of everything) was applied after `m` was taken: then the answer may
- * predate a change, and the kernel is told not to keep it (g_mu held).
- * @param ino the inode
- * @param ms the lease the container granted (0: none)
- * @param m the mark taken before the getattr was sent
- * @param epoch receives the lease's epoch
- * @return seconds the kernel may keep the attributes
+ * Seconds a lease has left (g_mu held).
+ * @param l the lease
+ * @return seconds, 0 when ended
  */
-double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, const LeaseMark &m,
-                            u64 *epoch) {
-  LeaseState &l = g_attr[ino];
-  *epoch = l.epoch;
-  if (ms == 0 || AttrRevokedSinceLocked(ino, m.rev_seq)) return 0.0;
-  l.until_ms = std::max(l.until_ms, m.t0 + ms);
+double LeftLocked(const LeaseState &l) {
   const u64 now = NowMs();
   return l.until_ms > now ? static_cast<double>(l.until_ms - now) / 1000.0
                           : 0.0;
+}
+
+/**
+ * Adopt the attribute lease a getattr (or a change's grants) took, unless a
+ * revoke of the inode (or of everything) numbered after the grant was
+ * applied: then the answer may predate a change, and the kernel is told not
+ * to keep it (g_mu held).
+ * @param ino the inode
+ * @param ms the lease the container granted (0: none)
+ * @param t0 when the request was sent (steady ms)
+ * @param seq the container's revoke sequence at the grant
+ * @param epoch receives the lease's epoch
+ * @return seconds the kernel may keep the attributes
+ */
+double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, u64 t0, u64 seq,
+                            u64 *epoch) {
+  LeaseState &l = g_attr[ino];
+  *epoch = l.epoch;
+  if (ms == 0 || AttrRevokedSinceLocked(ino, seq)) return 0.0;
+  l.until_ms = std::max(l.until_ms, t0 + ms);
+  l.grant_seq = std::max(l.grant_seq, seq);
+  return LeftLocked(l);
+}
+
+/**
+ * Adopt a name lease granted with a change of ours or a lookup's getattr,
+ * unless a revoke of the name numbered after the grant was applied (g_mu
+ * held). Operations of ours on the name still in flight read it before the
+ * grant: the epoch moves, so they cache nothing.
+ * @param dir the directory
+ * @param name the name
+ * @param ms the lease the container granted (0: none)
+ * @param t0 when the request was sent (steady ms)
+ * @param seq the container's revoke sequence at the grant
+ * @param epoch receives the lease's epoch after the adoption
+ * @return seconds the name may be cached
+ */
+double AdoptNameLeaseLocked(fuse_ino_t dir, const std::string &name, u32 ms,
+                            u64 t0, u64 seq, u64 *epoch) {
+  LeaseState &l = g_names[dir][name];
+  // A grant older than one already adopted read before it: cache nothing.
+  if (ms == 0 || l.rev_seq > seq || seq < l.grant_seq) {
+    *epoch = l.epoch;
+    return 0.0;
+  }
+  ++l.epoch;
+  l.until_ms = std::max(l.until_ms, t0 + ms);
+  l.grant_seq = seq;
+  *epoch = l.epoch;
+  return LeftLocked(l);
+}
+
+/**
+ * Keep a directory's attributes, read at or after grant `seq` under its
+ * attribute lease, to answer the kernel's next getattr of it here (g_mu
+ * held). An older read never replaces a newer one, and a getattr that
+ * overlapped an own change of the directory keeps nothing.
+ * @param dir the directory's kernel inode
+ * @param st the attributes
+ * @param seq the container's revoke sequence at the grant
+ * @param m the mark taken before the getattr was sent (null: the grants of
+ *        an own change, read after it)
+ */
+void KeepDirAttrLocked(fuse_ino_t dir, const struct stat &st, u64 seq,
+                       const LeaseMark *m) {
+  LeaseState &l = g_attr[dir];
+  if (l.until_ms <= NowMs() || AttrRevokedSinceLocked(dir, seq)) return;
+  if (HasDirAttrLocked(l) && l.dattr_seq > seq) return;
+  if (m != nullptr && (m->dgen != l.dgen || m->mgen != g_dattr_gen ||
+                       g_dattr_busy.count(dir) != 0 ||
+                       g_dirops.count(dir) != 0 || g_dattr_moves != 0)) {
+    return;
+  }
+  l.dattr = st;
+  l.dattr_seq = seq;
+  l.dattr_mgen = g_dattr_gen;
+  l.has_dattr = true;
+}
+
+/**
+ * A directory's attributes kept under its live attribute lease (g_mu held).
+ * @param dir the directory's kernel inode
+ * @param st receives the attributes
+ * @return seconds the kernel may keep them; 0: none kept
+ */
+double KeptDirAttrLocked(fuse_ino_t dir, struct stat *st) {
+  if (g_dattr_moves != 0 || g_dirops.count(dir) != 0 ||
+      g_dattr_busy.count(dir) != 0) {
+    return 0.0;  // an own change of it is in flight
+  }
+  auto it = g_attr.find(dir);
+  if (it == g_attr.end() || !HasDirAttrLocked(it->second)) return 0.0;
+  const double left = LeftLocked(it->second);
+  // A margin: the kernel must not keep them past the lease.
+  if (left < 0.05) return 0.0;
+  *st = it->second.dattr;
+  return left;
 }
 
 /**
@@ -1457,8 +1720,8 @@ double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, const LeaseMark &m,
  * the read then finds it and invalidates it; one landing before zeroes it.
  * @param parent the directory
  * @param leaf the name
- * @param held_s HoldNameLease's seconds
- * @param epoch HoldNameLease's epoch
+ * @param held_s the name lease's seconds left
+ * @param epoch the name lease's epoch when they were read
  * @param e receives the negative entry (ino 0)
  * @return 0
  */
@@ -1487,10 +1750,49 @@ std::string LookupWhat(fuse_ino_t parent, const std::string &path) {
 }
 
 /**
- * Resolve a name on several nodes: the name's lease, then one getattr at
- * this node's container that also takes the inode's attribute lease before
- * it reads the attributes (one round trip, not a lease call and a second
- * stat).
+ * The name lease a lookup holds before it reads the name: kept, when more
+ * than half of it is left, or renewed by the lookup's getattr itself
+ * (kGetattrLeaseName). Renewing only past half its life keeps the grants
+ * (and the owed revokes they cause) rare in a shared directory.
+ * @param dir the directory
+ * @param name the name
+ * @param epoch receives the lease's epoch now (a kept lease)
+ * @return true when the getattr must take the lease
+ */
+bool NeedNameLease(fuse_ino_t dir, const std::string &name, u64 *epoch) {
+  std::lock_guard<std::mutex> g(g_mu);
+  LeaseState &l = g_names[dir][name];
+  *epoch = l.epoch;
+  return l.until_ms <= NowMs() + hfs::kMaxDaemonLeaseMs / 2;
+}
+
+/**
+ * The name lease a lookup ends up with (g_mu held): the one its getattr
+ * took, or the one it kept, if no revoke reached it meanwhile.
+ * @param dir the directory
+ * @param name the name
+ * @param ask the getattr's leases (name_ms 0 when it took none)
+ * @param t0 when the getattr was sent
+ * @param renew whether the getattr took the lease
+ * @param epoch the kept lease's epoch (NeedNameLease); receives the lease's
+ *        epoch after the lookup
+ * @return seconds the name may be cached
+ */
+double NameLeaseAfterLocked(fuse_ino_t dir, const std::string &name,
+                            const LeaseAsk &ask, u64 t0, bool renew,
+                            u64 *epoch) {
+  if (renew) {
+    return AdoptNameLeaseLocked(dir, name, ask.name_ms, t0, ask.seq, epoch);
+  }
+  LeaseState &l = g_names[dir][name];
+  if (l.epoch != *epoch) return 0.0;  // revoked while the getattr ran
+  return LeftLocked(l);
+}
+
+/**
+ * Resolve a name on several nodes: one getattr at this node's container
+ * takes the name's lease (when it needs renewing) and the inode's attribute
+ * lease before it reads them, so a change after the read revokes them.
  * @param parent the directory
  * @param path the name's full path
  * @param e receives the entry (ino 0: absent, a negative dentry under the
@@ -1501,27 +1803,36 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
                   struct fuse_entry_param *e) {
   std::memset(e, 0, sizeof(*e));
   const std::string leaf = path.substr(path.rfind('/') + 1);
-  // The name's lease by its own call, renewed only past half its life (in
-  // the getattr it was re-granted on every lookup, and shared-directory
-  // creates ran at half the rate); the attribute lease in the getattr.
   u64 name_epoch = 0;
-  const double held_s = HoldNameLease(parent, leaf, &name_epoch);
+  const bool renew = NeedNameLease(parent, leaf, &name_epoch);
   const LeaseMark m = MarkLeases();
   LeaseAsk ask;
   ask.flags = hfs::kGetattrLeaseAttr;
+  if (renew) {
+    ask.flags |= hfs::kGetattrLeaseName;
+    ask.name_dir = ToId(parent);
+    ask.name = leaf;
+  }
   Attr a;
   const int rc = Stat(LookupWhat(parent, path), &a, &ask);
+  if (rc != 0 && rc != ENOENT) return rc;
+  double held_s = 0.0;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    held_s = NameLeaseAfterLocked(parent, leaf, ask, m.t0, renew, &name_epoch);
+  }
   if (rc == ENOENT) return NegativeLeased(parent, leaf, held_s, name_epoch, e);
-  if (rc != 0) return rc;
   fuse_ino_t ino = ToIno(a.id);
   std::vector<Inval> drop;  ///< a moved directory's old dentry
   double attr_s = 0.0;
   u64 attr_epoch = 0, xgen = 0;
   bool xok = false;
+  struct stat st;
+  ToStat(a, &st);
   {
     std::lock_guard<std::mutex> g(g_mu);
     if (a.is_dir) ino = PlaceDirLocked(a.id, parent, &drop);
-    attr_s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m, &attr_epoch);
+    attr_s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m.t0, ask.seq, &attr_epoch);
     xok = g_xattr_ops == m.xops;
     xgen = g_attr[ino].xgen;
   }
@@ -1530,7 +1841,7 @@ int ResolveLeased(fuse_ino_t parent, const std::string &path,
   if (attr_s > 0.0 && xok) NoteXattrs(ino, attr_epoch, xgen, a.has_xattr);
   e->ino = ino;
   e->generation = 1;
-  ToStat(a, &e->attr);
+  e->attr = st;
   e->attr_timeout = attr_s;
   // The dentry is the name -> inode binding, which the name lease covers:
   // its timeout does not follow the attribute lease. A busy directory's
@@ -1621,7 +1932,7 @@ void ReplyEntry(fuse_req_t req, const struct fuse_entry_param &e) {
  */
 void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
   // The attribute lease is taken by the getattr itself, before it reads.
-  const LeaseMark m = MarkLeases();
+  const LeaseMark m = MarkLeases(ino);
   LeaseAsk ask;
   ask.flags = hfs::kGetattrLeaseAttr;
   Attr a;
@@ -1643,7 +1954,8 @@ void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
   bool xok = false;
   {
     std::lock_guard<std::mutex> g(g_mu);
-    s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m, &epoch);
+    s = AdoptAttrLeaseLocked(ino, ask.attr_ms, m.t0, ask.seq, &epoch);
+    if (a.is_dir && s > 0.0) KeepDirAttrLocked(ino, st, ask.seq, &m);
     xok = g_xattr_ops == m.xops;
     xgen = g_attr[ino].xgen;
   }
@@ -1746,8 +2058,24 @@ void ForgetMulti(fuse_req_t req, size_t count,
   fuse_reply_none(req);
 }
 
-/** getattr: attributes under the inode's lease. */
+/**
+ * getattr: attributes under the inode's lease. A directory's are answered
+ * here while this daemon holds its attribute lease and kept them (the
+ * kernel drops its own copy after every create or unlink in it, and checks
+ * permissions on the next path walk through it).
+ */
 void GetAttr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {
+  struct stat st;
+  double s = 0.0;
+  {
+    std::lock_guard<std::mutex> g(g_mu);
+    if (IsDirLocked(ino) || ino == FUSE_ROOT_ID) s = KeptDirAttrLocked(ino, &st);
+  }
+  if (s > 0.0) {
+    ++g_rstats.kept_dir_attrs;
+    fuse_reply_attr(req, &st, s);
+    return;
+  }
   ReplyAttr(req, ino);
 }
 
@@ -1858,7 +2186,11 @@ void SetAttr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int to_set,
     fuse_reply_err(req, ESTALE);
     return;
   }
-  const int rc = ApplySetAttr(path, ino, attr, to_set);
+  int rc = 0;
+  {
+    AttrOp aop(ino);
+    rc = ApplySetAttr(path, ino, attr, to_set);
+  }
   if (rc != 0) {
     fuse_reply_err(req, rc);
     return;
@@ -1902,6 +2234,104 @@ void Mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) {
 }
 
 /**
+ * The leases the container granted this daemon with one of its own changes
+ * (hfs::LeaseGrants): the changed name's, the named inode's attributes' and
+ * the parent's attributes'. Their reads followed the change, so the revokes
+ * the change queued (numbered at or below the grant) leave them in place.
+ * Built before the change is sent: the parent's kept attributes are
+ * installed only if no other change of ours that could move them began or
+ * ended meanwhile (their own revokes may not have arrived yet).
+ */
+class ChangeGrants {
+ public:
+  /**
+   * @param parent the directory changed (kernel inode)
+   * @param name the name changed
+   */
+  ChangeGrants(fuse_ino_t parent, const char *name)
+      : parent_(parent), name_(name), mark_(MarkLeases(parent)) {}
+
+  /**
+   * Adopt the grants (g_mu taken here).
+   * @param g the grants (all zero: none)
+   * @param file the named inode's kernel number (0: none)
+   * @param op the change's DirOp, told when the parent's attributes are kept
+   * @param attr_s receives seconds the inode's attributes may be cached
+   * @return seconds the name may be cached
+   */
+  double Adopt(const hfs::LeaseGrants &g, fuse_ino_t file, DirOp *op,
+               double *attr_s = nullptr) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    u64 epoch = 0;
+    const double name_s = AdoptNameLeaseLocked(parent_, name_, g.name_ms_,
+                                               mark_.t0, g.seq_, &epoch);
+    name_epoch_ = epoch;
+    if (attr_s != nullptr) {
+      *attr_s = file == 0 ? 0.0
+                          : AdoptAttrLeaseLocked(file, g.attr_ms_, mark_.t0,
+                                                 g.seq_, &epoch);
+      // Read after the grant, as a leased getattr's: a getxattr (the
+      // kernel's security.capability check on every write) is answered
+      // here while the lease lasts, unless an xattr change of ours
+      // overlapped the change.
+      if (*attr_s > 0.0 && g_xattr_ops == mark_.xops) {
+        g_attr[file].no_xattr = g.file_has_xattr_ == 0;
+      }
+    }
+    if (g.dir_ms_ != 0 && KeepDirLocked(g, &epoch)) {
+      op->Kept();
+      ++g_rstats.own_grants;
+    }
+    return name_s;
+  }
+
+  /** @return the name lease's epoch after Adopt */
+  u64 NameEpoch() const { return name_epoch_; }
+
+ private:
+  /**
+   * Adopt the parent's attribute lease and keep its attributes (g_mu held).
+   * @param g the grants
+   * @param epoch scratch
+   * @return true if kept
+   */
+  bool KeepDirLocked(const hfs::LeaseGrants &g, u64 *epoch) {
+    if (ToId(parent_) != g.dir_ino_) return false;  // not the one we hold
+    LeaseState &l = g_attr[parent_];
+    auto ops = g_dirops.find(parent_);
+    const bool alone = l.dgen == mark_.dgen && g_dattr_gen == mark_.mgen &&
+                       g_dattr_moves == 0 && g_dattr_busy.count(parent_) == 0 &&
+                       ops != g_dirops.end() && ops->second == 1;
+    if (AdoptAttrLeaseLocked(parent_, g.dir_ms_, mark_.t0, g.seq_, epoch) <=
+            0.0 || !alone) {
+      return false;
+    }
+    Attr a;
+    a.exists = true;
+    a.is_dir = true;
+    a.id = g.dir_ino_;
+    a.size = g.dir_size_;
+    a.atime = g.dir_atime_;
+    a.mtime = g.dir_mtime_;
+    a.ctime = g.dir_ctime_;
+    a.uid = g.dir_uid_;
+    a.gid = g.dir_gid_;
+    a.mode = g.dir_mode_;
+    a.nlink = g.dir_nlink_;
+    struct stat st;
+    ToStat(a, &st);
+    st.st_ino = parent_;
+    KeepDirAttrLocked(parent_, st, g.seq_, nullptr);
+    return true;
+  }
+
+  fuse_ino_t parent_;
+  std::string name_;
+  LeaseMark mark_;
+  u64 name_epoch_ = 0;
+};
+
+/**
  * Open (or create) a file through the module.
  * @param path its path
  * @param flags open flags
@@ -1910,14 +2340,23 @@ void Mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) {
  * @param created set true when this call created the file
  * @param opened receives the attributes the inode's home reported at open
  *        (exists stays false when it reported none); null: not wanted
+ * @param grants receives the leases the container granted with a create
+ *        (ChangeGrants); null: none asked
  * @return 0 or an errno
  */
 int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
-             bool *created, Attr *opened = nullptr) {
-  auto t = g_cfs->AsyncOpen(path, static_cast<u32>(flags), mode);
+             bool *created, Attr *opened = nullptr,
+             hfs::LeaseGrants *grants = nullptr) {
+  const bool ask = grants != nullptr && g_multi;
+  auto t = g_cfs->AsyncOpen(path, static_cast<u32>(flags), mode,
+                            ask ? g_lease->Id() : 0,
+                            ask ? hfs::kMaxDaemonLeaseMs : 0);
   t.Wait();
   if (t->GetReturnCode() != 0) return Errno(t->GetReturnCode());
   if (t->handle_ == 0) return ENOENT;
+  if (ask && !hfs::DecodeLeaseGrants(t->grants_.str(), grants)) {
+    *grants = hfs::LeaseGrants();
+  }
   h->fh = t->handle_;
   h->id = t->tag_packed_;
   h->path = path;
@@ -2010,9 +2449,17 @@ void Unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
   std::string path;
   if (!ChildPath(req, parent, name, &path)) return;
   DirOp op(parent);
-  auto t = g_cfs->AsyncUnlink(path);
+  ChangeGrants cg(parent, name);
+  auto t = g_cfs->AsyncUnlink(path, g_multi ? g_lease->Id() : 0,
+                              g_multi ? hfs::kMaxDaemonLeaseMs : 0);
   t.Wait();
-  if (t->GetReturnCode() == 0) NoteKernelName(parent, name);
+  if (t->GetReturnCode() == 0) {
+    NoteKernelName(parent, name);
+    hfs::LeaseGrants g;
+    if (g_multi && hfs::DecodeLeaseGrants(t->grants_.str(), &g)) {
+      cg.Adopt(g, 0, &op);
+    }
+  }
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
@@ -2020,6 +2467,7 @@ void Unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
 void Rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
   std::string path;
   if (!ChildPath(req, parent, name, &path)) return;
+  MoveOp mop;
   DirOp op(parent);
   auto t = g_cfs->AsyncRmdir(path);
   t.Wait();
@@ -2092,6 +2540,7 @@ void Rename(fuse_req_t req, fuse_ino_t parent, const char *name,
     fuse_reply_err(req, EINVAL);  // RENAME_EXCHANGE / RENAME_WHITEOUT
     return;
   }
+  MoveOp mop;
   DirOp op1(parent);
   DirOp op2(newparent);
   if ((flags & RENAME_NOREPLACE) != 0) {
@@ -2311,6 +2760,38 @@ void EntryFromOpen(fuse_ino_t parent, const std::string &path, const Attr &a,
 }
 
 /**
+ * The entry for a file this daemon just created, from what the open
+ * returned and the leases granted with it (one round trip; no lookup).
+ * @param parent the directory
+ * @param path the file's path
+ * @param opened the attributes the open returned (exists false: none)
+ * @param g the grants (seq_ 0 and no leases: none)
+ * @param cg the change's grants holder
+ * @param op the change's DirOp
+ * @param e receives the entry
+ * @return false when there is nothing to build it from (resolve instead)
+ */
+bool EntryFromGrants(fuse_ino_t parent, const std::string &path,
+                     const Attr &opened, const hfs::LeaseGrants &g,
+                     ChangeGrants *cg, DirOp *op,
+                     struct fuse_entry_param *e) {
+  if (!g_multi || !opened.exists || g.name_ms_ == 0) return false;
+  std::memset(e, 0, sizeof(*e));
+  const fuse_ino_t ino = ToIno(opened.id);
+  double attr_s = 0.0;
+  cg->Adopt(g, ino, op, &attr_s);
+  e->ino = ino;
+  e->generation = 1;
+  ToStat(opened, &e->attr);
+  e->attr_timeout = attr_s;
+  Intern(ino, parent, path, false);
+  // Read after the name is interned: a revoke landing later finds it.
+  const std::string leaf = path.substr(path.rfind('/') + 1);
+  e->entry_timeout = NameLeaseLeft(parent, leaf, cg->NameEpoch());
+  return true;
+}
+
+/**
  * Resolve the entry of a file Create opened. An open with O_CREAT never
  * fails with ENOENT once the open succeeded: a resolve that misses the file,
  * or finds another inode under the name, yields to the open's own answer.
@@ -2341,14 +2822,18 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
   std::string path;
   if (!ChildPath(req, parent, name, &path)) return;
   DirOp op(parent);
+  ChangeGrants cg(parent, name);
   auto *h = new Handle();
   bool created = false;
   Attr opened;
+  hfs::LeaseGrants grants;
   int rc = OpenPath(path, ModuleFlags(fi->flags) | O_CREAT,
                     (mode & ~fuse_req_ctx(req)->umask) & 07777u, h, &created,
-                    &opened);
+                    &opened, &grants);
   struct fuse_entry_param e;
-  if (rc == 0) rc = ResolveCreated(parent, path, opened, &e);
+  if (rc == 0 && !EntryFromGrants(parent, path, opened, grants, &cg, &op, &e)) {
+    rc = ResolveCreated(parent, path, opened, &e);
+  }
   if (rc != 0) {
     if (h->fh != 0) {
       auto c = g_cfs->AsyncClose(h->fh);
@@ -2884,6 +3369,7 @@ void SetXattr(fuse_req_t req, fuse_ino_t ino, const char *name,
     fuse_reply_err(req, ESTALE);
     return;
   }
+  AttrOp aop(ino);
   BumpXattrGen(ino);
   auto t = g_cfs->AsyncSetxattr(path, name, std::string(value, size),
                                 static_cast<u32>(flags));
@@ -2932,6 +3418,7 @@ void RemoveXattr(fuse_req_t req, fuse_ino_t ino, const char *name) {
     fuse_reply_err(req, ESTALE);
     return;
   }
+  AttrOp aop(ino);
   BumpXattrGen(ino);
   auto t = g_cfs->AsyncRemovexattr(path, name);
   t.Wait();

@@ -41,6 +41,7 @@
 
 #include <clio_cte/core/core_runtime.h>
 
+#include <algorithm>
 #include <fstream>
 #include <map>
 #include <string>
@@ -181,34 +182,155 @@ void Runtime::ApplyWalTagXattr(const std::vector<char> &payload, bool del) {
   if (it->second.empty()) tag_xattrs_.erase(it);
 }
 
-size_t Runtime::WriteTagXattrSnapshot(std::ofstream &ofs) {
-  // Copy under the lock, write outside it: a set holds the lock while it
-  // logs, so every record before the caller's snapshot_seq is in the copy.
-  std::vector<std::pair<clio::run::u64, std::map<std::string, std::string>>>
-      sections;
+namespace {
+/** Delay (us) of a snapshot's yield: > 0, or nothing wakes the task. */
+constexpr double kSnapshotYieldUs = 10.0;
+
+/** A tag's snapshot fields, copied under the map's shared scan. */
+struct TagSnapEntry {
+  TagId id_;
+  std::string name_;
+  clio::run::u64 total_size_ = 0;
+  std::vector<std::string> aliases_;
+};
+
+/**
+ * Write one length-prefixed string to a snapshot.
+ * @param ofs the snapshot
+ * @param s the string
+ */
+void PutSnapStr(std::ofstream &ofs, const std::string &s) {
+  const uint32_t len = static_cast<uint32_t>(s.size());
+  ofs.write(reinterpret_cast<const char *>(&len), sizeof(len));
+  ofs.write(s.data(), len);
+}
+
+/**
+ * Write one tag entry (kind 5; see RestoreMetadataFromLog).
+ * @param ofs the snapshot
+ * @param t the tag
+ */
+void PutTagEntry(std::ofstream &ofs, const TagSnapEntry &t) {
+  const uint8_t entry_type = 5;
+  const uint32_t name_len = static_cast<uint32_t>(t.name_.size());
+  const uint32_t num_aliases = static_cast<uint32_t>(t.aliases_.size());
+  ofs.write(reinterpret_cast<const char *>(&entry_type), sizeof(entry_type));
+  ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
+  ofs.write(t.name_.data(), name_len);
+  ofs.write(reinterpret_cast<const char *>(&t.id_), sizeof(t.id_));
+  ofs.write(reinterpret_cast<const char *>(&t.total_size_),
+            sizeof(t.total_size_));
+  ofs.write(reinterpret_cast<const char *>(&num_aliases), sizeof(num_aliases));
+  for (const auto &alias : t.aliases_) PutSnapStr(ofs, alias);
+}
+}  // namespace
+
+clio::run::TaskResume Runtime::WriteTagXattrSnapshot(std::ofstream &ofs,
+                                                     size_t &count) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  count = 0;
+  // The section ids first (cheap), then each batch of sections copied under
+  // the mutex and written outside it. A section removed meanwhile is gone
+  // from the WAL's view too (its removal is logged after snapshot_seq).
+  std::vector<clio::run::u64> ids;
   {
     std::lock_guard<std::mutex> g(tag_xattr_mu_);
-    sections.assign(tag_xattrs_.begin(), tag_xattrs_.end());
+    ids.reserve(tag_xattrs_.size());
+    for (const auto &sec : tag_xattrs_) ids.push_back(sec.first);
   }
-  auto put_str = [&ofs](const std::string &s) {
-    const uint32_t len = static_cast<uint32_t>(s.size());
-    ofs.write(reinterpret_cast<const char *>(&len), sizeof(len));
-    ofs.write(s.data(), len);
-  };
-  for (const auto &sec : sections) {
-    const uint8_t entry_type = kSnapTagXattrEntry;
-    const TagId id{static_cast<clio::run::u32>(sec.first >> 32),
-                   static_cast<clio::run::u32>(sec.first)};
-    const uint32_t count = static_cast<uint32_t>(sec.second.size());
+  std::vector<std::pair<clio::run::u64, std::map<std::string, std::string>>>
+      batch;
+  for (size_t i = 0; i < ids.size(); i += kSnapshotCheapYieldEvery) {
+    const size_t end = std::min(ids.size(), i + kSnapshotCheapYieldEvery);
+    batch.clear();
+    {
+      std::lock_guard<std::mutex> g(tag_xattr_mu_);
+      for (size_t j = i; j < end; ++j) {
+        auto it = tag_xattrs_.find(ids[j]);
+        if (it != tag_xattrs_.end()) batch.emplace_back(*it);
+      }
+    }
+    for (const auto &sec : batch) {
+      const uint8_t entry_type = kSnapTagXattrEntry;
+      const TagId id{static_cast<clio::run::u32>(sec.first >> 32),
+                     static_cast<clio::run::u32>(sec.first)};
+      const uint32_t n = static_cast<uint32_t>(sec.second.size());
+      ofs.write(reinterpret_cast<const char *>(&entry_type),
+                sizeof(entry_type));
+      ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
+      ofs.write(reinterpret_cast<const char *>(&n), sizeof(n));
+      for (const auto &kv : sec.second) {
+        PutSnapStr(ofs, kv.first);
+        PutSnapStr(ofs, kv.second);
+      }
+    }
+    count += batch.size();
+    CLIO_CO_AWAIT(clio::run::yield(kSnapshotYieldUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteTagSnapshot(std::ofstream &ofs,
+                                                size_t &count) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  count = 0;
+  {
+    std::vector<TagSnapEntry> tags;
+    tags.reserve(tag_id_to_info_.size());
+    tag_id_to_info_.for_each(
+        [&](const TagId &id, const std::shared_ptr<TagInfo> &info) {
+          // Names and aliases are copy-on-write (EditTagInfo swaps the
+          // pointer); total_size_ was read unlocked before too.
+          if (info == nullptr) return;
+          TagSnapEntry e;
+          e.id_ = id;
+          e.name_ = info->tag_name_.str();
+          e.total_size_ = info->total_size_;
+          e.aliases_.reserve(info->aliases_.size());
+          for (const auto &a : info->aliases_) e.aliases_.push_back(a.str());
+          tags.push_back(std::move(e));
+        },
+        ctp::priv::ForEachLock::kShared);
+    for (size_t i = 0; i < tags.size(); ++i) {
+      PutTagEntry(ofs, tags[i]);
+      if ((i + 1) % kSnapshotCheapYieldEvery == 0) {
+        CLIO_CO_AWAIT(clio::run::yield(kSnapshotYieldUs));
+      }
+    }
+    count += tags.size();
+  }
+  {
+    size_t n = 0;
+    CLIO_CO_AWAIT(WriteTagXattrSnapshot(ofs, n));
+    count += n;
+  }
+  std::vector<std::pair<std::string, TagId>> names;
+  names.reserve(tag_name_to_id_.size());
+  tag_name_to_id_.for_each(
+      [&](const std::string &name, const TagId &id) {
+        names.emplace_back(name, id);
+      },
+      ctp::priv::ForEachLock::kShared);
+  for (size_t i = 0; i < names.size(); ++i) {
+    const uint8_t entry_type = kSnapNameBindEntry;
     ofs.write(reinterpret_cast<const char *>(&entry_type), sizeof(entry_type));
-    ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
-    ofs.write(reinterpret_cast<const char *>(&count), sizeof(count));
-    for (const auto &kv : sec.second) {
-      put_str(kv.first);
-      put_str(kv.second);
+    PutSnapStr(ofs, names[i].first);
+    ofs.write(reinterpret_cast<const char *>(&names[i].second),
+              sizeof(names[i].second));
+    if ((i + 1) % kSnapshotCheapYieldEvery == 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kSnapshotYieldUs));
     }
   }
-  return sections.size();
+  count += names.size();
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::RestoreTagXattrSection(

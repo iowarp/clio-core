@@ -235,12 +235,26 @@ class Client : public clio::cte::core::Client {
     return ipc->Send(task);
   }
 
+  /**
+   * Open (or create) a file.
+   * @param path the path
+   * @param flags open flags
+   * @param mode creation mode
+   * @param lease_daemon a LeaseHolder's id: a create grants it the name's,
+   *        the file's and the parent's leases (OpenTask::grants_); 0: none
+   * @param lease_ms the lease length requested
+   * @return the task's future
+   */
   clio::run::Future<OpenTask> AsyncOpen(const std::string &path, clio::run::u32 flags,
-                                  clio::run::u32 mode = 0644) {
+                                  clio::run::u32 mode = 0644,
+                                  clio::run::u64 lease_daemon = 0,
+                                  clio::run::u32 lease_ms = 0) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<OpenTask>(clio::run::CreateTaskId(), pool_id_,
                                        FsPathQuery(), path, flags,
                                        mode);
+    task->lease_daemon_ = lease_daemon;
+    task->lease_ms_ = lease_ms;
     return ipc->Send(task);
   }
 
@@ -502,17 +516,22 @@ class Client : public clio::cte::core::Client {
    * @param daemon the LeaseHolder's id
    * @param flags kGetattrLease* bits
    * @param ms the lease length requested
+   * @param lease_dir kGetattrLeaseName: the directory's packed id
+   * @param lease_name kGetattrLeaseName: the name in it, as spelled
    * @return the task's future
    */
   clio::run::Future<GetattrTask> AsyncGetattrLeased(
       const std::string &path, clio::run::u64 daemon, clio::run::u32 flags,
-      clio::run::u32 ms) {
+      clio::run::u32 ms, clio::run::u64 lease_dir = 0,
+      const std::string &lease_name = std::string()) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<GetattrTask>(clio::run::CreateTaskId(), pool_id_,
                                           FsPathQuery(), path);
     task->lease_daemon_ = daemon;
     task->lease_flags_ = flags;
     task->lease_ms_ = ms;
+    task->lease_dir_ = lease_dir;
+    task->lease_name_ = clio::run::priv::string(CTP_MALLOC, lease_name);
     return ipc->Send(task);
   }
 
@@ -527,10 +546,22 @@ class Client : public clio::cte::core::Client {
     return ipc->Send(task);
   }
 
-  clio::run::Future<UnlinkTask> AsyncUnlink(const std::string &path) {
+  /**
+   * Remove a non-directory name.
+   * @param path the path
+   * @param lease_daemon a LeaseHolder's id: grants it the name's and the
+   *        parent's leases after the change (UnlinkTask::grants_); 0: none
+   * @param lease_ms the lease length requested
+   * @return the task's future
+   */
+  clio::run::Future<UnlinkTask> AsyncUnlink(const std::string &path,
+                                            clio::run::u64 lease_daemon = 0,
+                                            clio::run::u32 lease_ms = 0) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<UnlinkTask>(clio::run::CreateTaskId(), pool_id_,
                                          FsPathQuery(), path);
+    task->lease_daemon_ = lease_daemon;
+    task->lease_ms_ = lease_ms;
     return ipc->Send(task);
   }
 

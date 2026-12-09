@@ -77,6 +77,7 @@ extern "C" void clio_cte_locate_register(
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <thread>
 #include <limits>
 #include <memory>
 #include <regex>
@@ -170,6 +171,8 @@ constexpr double kSlowSnapshotMs = 1000.0;
 // Unlogged metadata changes (blob scores) wait at most this long for a full
 // snapshot (milliseconds).
 constexpr clio::run::u64 kSnapshotMaxAgeMs = 60000;
+/** Poll period (us) of a task waiting for RunOffWorker's helper thread. */
+constexpr double kOffWorkerPollUs = 1000.0;
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -7485,7 +7488,12 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // the last snapshot is old enough.
     // Allocations before the WAL that names them (#1466).
     CLIO_CO_AWAIT(FlushTargetAllocLogs(wal_rc));
-    if (!SyncLogs()) wal_rc = kSyncIoRc;
+    {
+      // The fsyncs block: off this worker (its lane keeps running).
+      bool synced = false;
+      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      if (!synced) wal_rc = kSyncIoRc;
+    }
     clio::run::u64 wal_bytes = 0;
     for (auto &log : blob_txn_logs_) {
       if (log) wal_bytes += log->Size();
@@ -7571,46 +7579,17 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       CLIO_CO_RETURN;
     }
 
-    // Write TagInfo entries (entry_type 5: name + total_size + aliases; see
+    // TagInfo entries (entry_type 5: name + total_size + aliases; see
     // RestoreMetadataFromLog -- carrying aliases_ here is what lets a hard
     // link survive a restart even when the WAL that recorded it has since
-    // been compacted into this snapshot).
-    tag_id_to_info_.for_each([&](const TagId &id, const std::shared_ptr<TagInfo> &info_sp) { const TagInfo &info = *info_sp; (void)info;
-      uint8_t entry_type = 5;
-      uint32_t name_len = static_cast<uint32_t>(info.tag_name_.size());
-      clio::run::u64 total_size = info.total_size_;
-      uint32_t num_aliases = static_cast<uint32_t>(info.aliases_.size());
-      ofs.write(reinterpret_cast<const char *>(&entry_type),
-                sizeof(entry_type));
-      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
-      ofs.write(info.tag_name_.data(), name_len);
-      ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
-      ofs.write(reinterpret_cast<const char *>(&total_size),
-                sizeof(total_size));
-      ofs.write(reinterpret_cast<const char *>(&num_aliases),
-                sizeof(num_aliases));
-      for (const auto &alias : info.aliases_) {
-        uint32_t alias_len = static_cast<uint32_t>(alias.size());
-        ofs.write(reinterpret_cast<const char *>(&alias_len),
-                  sizeof(alias_len));
-        ofs.write(alias.data(), alias_len);
-      }
-      task->entries_flushed_++;
-    });
-    // Each tag's xattr section (entry_type 7): the WAL records that built
-    // it are truncated once this snapshot is in place.
-    task->entries_flushed_ += WriteTagXattrSnapshot(ofs);
-    // The name bindings this container holds (entry_type 8). A tag's name
-    // list (type 5) lives on its home; the bindings on the names' owners.
-    tag_name_to_id_.for_each([&](const std::string &name, const TagId &id) {
-      const uint8_t entry_type = kSnapNameBindEntry;
-      const uint32_t name_len = static_cast<uint32_t>(name.size());
-      ofs.write(reinterpret_cast<const char *>(&entry_type), sizeof(entry_type));
-      ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
-      ofs.write(name.data(), name_len);
-      ofs.write(reinterpret_cast<const char *>(&id), sizeof(id));
-      task->entries_flushed_++;
-    });
+    // been compacted into this snapshot), then each tag's xattr section
+    // (entry_type 7), then the name bindings this container holds
+    // (entry_type 8). All are written outside the maps' locks, yielding.
+    {
+      size_t n = 0;
+      CLIO_CO_AWAIT(WriteTagSnapshot(ofs, n));
+      task->entries_flushed_ += n;
+    }
 
     // Write BlobInfo entries (entry_type 2; see below)
     // Serialize each blob while HOLDING its write token.
@@ -7824,7 +7803,15 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       if (alloc_rc != 0) wal_rc = alloc_rc;
     }
     ofs.close();
-    if (ofs.fail() || !TransactionLog::DurableReplace(tmp_path, log_path)) {
+    bool replaced = false;
+    if (!ofs.fail()) {
+      CLIO_CO_AWAIT(RunOffWorker(
+          [&tmp_path, &log_path] {
+            return TransactionLog::DurableReplace(tmp_path, log_path);
+          },
+          replaced));
+    }
+    if (!replaced) {
       HLOG(kError, "FlushMetadata: could not write snapshot {}; the previous "
            "snapshot and the WAL stay authoritative", log_path);
       task->return_code_ = 1;
@@ -7833,7 +7820,9 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
 
     // WAL: sync and compact transaction logs after snapshot
     if (!blob_txn_logs_.empty()) {
-      if (!SyncLogs()) wal_rc = kSyncIoRc;  // #1443
+      bool synced = false;
+      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      if (!synced) wal_rc = kSyncIoRc;  // #1443
       clio::run::u64 total_wal_size = 0;
       for (auto &log : blob_txn_logs_) {
         if (log) total_wal_size += log->Size();
@@ -7847,12 +7836,19 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
              live_skipped);
       } else if (total_wal_size >
           config_.performance_.transaction_log_capacity_bytes_) {
-        for (auto &log : blob_txn_logs_) {
-          if (log) log->TruncateThrough(snapshot_seq);
-        }
-        for (auto &log : tag_txn_logs_) {
-          if (log) log->TruncateThrough(snapshot_seq);
-        }
+        bool truncated = false;
+        CLIO_CO_AWAIT(RunOffWorker(
+            [this, snapshot_seq] {
+              for (auto &log : blob_txn_logs_) {
+                if (log) log->TruncateThrough(snapshot_seq);
+              }
+              for (auto &log : tag_txn_logs_) {
+                if (log) log->TruncateThrough(snapshot_seq);
+              }
+              return true;
+            },
+            truncated));
+        (void)truncated;
         HLOG(kDebug, "FlushMetadata: Truncated WAL files (was {} bytes)",
              total_wal_size);
       }
@@ -8164,6 +8160,30 @@ clio::run::TaskResume Runtime::SyncTagDevices(
     CLIO_CO_AWAIT(f);
     if (f->GetReturnCode() != 0) rc = 1;
     ++synced;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RunOffWorker(std::function<bool()> fn,
+                                            bool &ok) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Shared with the thread, which may outlive nothing: it is joined below.
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto result = std::make_shared<bool>(false);
+    std::thread th([fn = std::move(fn), done, result] {
+      *result = fn();
+      done->store(true, std::memory_order_release);
+    });
+    while (!done->load(std::memory_order_acquire)) {
+      CLIO_CO_AWAIT(clio::run::yield(kOffWorkerPollUs));
+    }
+    th.join();
+    ok = *result;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
