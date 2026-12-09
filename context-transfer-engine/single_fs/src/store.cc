@@ -36,11 +36,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <thread>
 
 namespace clio::cte::single_fs {
 
@@ -384,31 +382,6 @@ int Store::ListPageEnds(std::unordered_map<u64, u64> *out) {
 }
 
 int Store::SyncData() { return SyncTag(data_); }
-
-int Store::LandPages(u64 ino, u64 first, u64 last) {
-  // Fails only when landing stops making progress this long (a stuck
-  // flush), never because a large backlog is still draining.
-  constexpr auto kStall = std::chrono::seconds(30);
-  constexpr int kPollUs = 20;
-  constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
-  for (u64 pg = first; pg <= last; ++pg) {
-    const std::string name = PageName(ino, pg);
-    auto t_progress = std::chrono::steady_clock::now();
-    clio::run::u32 seen = ~0u;
-    for (int polls = 0;; ++polls) {
-      const clio::run::u32 pending = core_.CachedPending(data_, name);
-      if (pending == 0) break;
-      if (pending < seen) {
-        seen = pending;
-        t_progress = std::chrono::steady_clock::now();
-      }
-      if (polls % kKickEveryPolls == 0) core_.KickCacheFlusher();
-      if (std::chrono::steady_clock::now() - t_progress >= kStall) return EIO;
-      std::this_thread::sleep_for(std::chrono::microseconds(kPollUs));
-    }
-  }
-  return 0;
-}
 
 int Store::PendingDataError() {
   const clio::run::u32 rc = core_.CachedTagError(data_);

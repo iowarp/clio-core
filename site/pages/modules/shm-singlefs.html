@@ -52,7 +52,7 @@ single_fs.</p>
     <tr><td>Page <code>GetBlob</code>, <code>GetBlobSize</code></td><td>Served from the segment when it holds the bytes or the size; otherwise a task to the cache container, which waits for this node's buffered ranges of the blob first.</td></tr>
     <tr><td>Item, superblock and journal-chunk puts</td><td>Tasks to the cache container: they use <code>kCtePutReplace</code>, which the segment refuses. The container orders them behind the writes it buffers.</td></tr>
     <tr><td><code>SyncTag</code> (journal flush, write-back, fsync)</td><td>A task. The cache waits until every range this node logged so far has flushed, returns the tag's sticky flush error, then syncs down the chain. fsync's guarantee is therefore the same as single_fs's.</td></tr>
-    <tr><td>FUSE flush (close of a writing handle)</td><td>Polls the cache until the file's pages have landed (gives up after 30 s with no progress), then reports a sticky error or <code>ENOSPC</code>. Plain single_fs only reports the error.</td></tr>
+    <tr><td>FUSE flush (close of a writing handle)</td><td>No wait for the pages to land: the runtime owns the segment, so a killed daemon's buffered pages still flush. Reports an error already known (if the cache holds a sticky flush error, a data sync takes it first). A later failure surfaces at fsync or a later close.</td></tr>
     <tr><td>Deletes, tag opens, listings</td><td>Tasks, as in single_fs (tag opens may be answered from the segment's tag table).</td></tr>
   </tbody>
 </table></div>

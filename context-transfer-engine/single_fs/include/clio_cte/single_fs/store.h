@@ -248,17 +248,6 @@ class Store {
   int SyncData();
 
   /**
-   * Wait until pages [first, last] of a file, put into the shm cache, have
-   * landed below it. No durable sync, and no error: a failed flush is the
-   * data tag's (PendingDataError), not this file's.
-   * @param ino the file
-   * @param first first page index
-   * @param last last page index
-   * @return 0, or EIO when landing stopped making progress (a stuck flush)
-   */
-  int LandPages(u64 ino, u64 first, u64 last);
-
-  /**
    * A flush of buffered file data that failed after its put returned (the
    * shm cache's sticky error on the data tag), left in place for the next
    * SyncData to take. Not attributable to one file: the tag is shared.

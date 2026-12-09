@@ -174,9 +174,10 @@ class Fs {
   /** fsync / fsyncdir: the inode's data and every record changing it. */
   int Fsync(u64 ino);
   /**
-   * close of a handle that may have written: wait until the pages written
-   * since the last close landed below the shm cache, and report any write
-   * that could not be stored. Not a durable sync (fsync is).
+   * close of a handle that may have written: report a write that could not
+   * be stored, as far as known now. It neither syncs (fsync does) nor waits
+   * for buffered pages to land below the shm cache: a flush failing later
+   * is reported by fsync, or by a later close of a file with unsynced data.
    * @param ino the inode
    * @return 0, or the errno of a failed flush (ENOSPC for a full store)
    */

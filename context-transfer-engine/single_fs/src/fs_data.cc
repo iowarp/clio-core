@@ -240,10 +240,6 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   }
   if (e != nullptr && done > 0) {
     e->data_seq = std::max(e->data_seq, data_seq);
-    const u64 pf = off / kPageSize, pl = (off + done - 1) / kPageSize;
-    e->ul_first = e->ul_any ? std::min(e->ul_first, pf) : pf;
-    e->ul_last = e->ul_any ? std::max(e->ul_last, pl) : pl;
-    e->ul_any = true;
     if (!reserved) {
       Rec r;  // mtime only: never moves the size
       r.type = kRecSize;
@@ -391,33 +387,20 @@ int Fs::Fsync(u64 ino) {
 }
 
 int Fs::Flush(u64 ino) {
-  bool any = false;
-  u64 first = 0, last = 0;
-  {
-    std::lock_guard<std::mutex> g(mu_);
-    int rc = 0;
-    InodeEnt *e = InodeLocked(ino, &rc);
-    if (e == nullptr) return rc;
-    if (e->rec.attr.type != kTypeFile) return 0;
-    any = e->ul_any;
-    first = e->ul_first;
-    last = e->ul_last;
-    e->ul_any = false;
-  }
-  // Land what was written since the last close (no durable sync: fsync's).
-  int lrc = any ? store_.LandPages(ino, first, last) : 0;
-  if (lrc == 0 && store_.PendingDataError() != 0) {
-    // A buffered flush failed, of this file or another (the data tag is
-    // shared): a sync takes the error and leaves it on every file with
-    // unsynced data, this one included if it has any.
+  // Not a sync, and no wait for the runtime to take buffered pages: a
+  // killed daemon leaves them in the runtime's segment, which flushes them.
+  // A flush that failed since (a full store) is reported here once the
+  // cache has seen it, else at fsync or a later close.
+  if (store_.PendingDataError() != 0) {
+    // The data tag is shared: a sync takes the error and leaves it on every
+    // file with unsynced data, this one included if it has any.
     (void)SyncAllData(data_ops_.load(), /*force=*/true);
   }
   std::lock_guard<std::mutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
-  if (e == nullptr) return lrc;
-  if (lrc != 0 && e->data_err == 0) e->data_err = lrc;
-  return e->data_err;
+  if (e == nullptr) return rc;
+  return e->rec.attr.type == kTypeFile ? e->data_err : 0;
 }
 
 }  // namespace clio::cte::single_fs

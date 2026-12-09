@@ -66,11 +66,6 @@ struct Fs::InodeEnt {
    *  silent -- the store hands its sticky error out only once (#1447).
    *  Cleared when the file is truncated to empty. */
   int data_err = 0;
-  /** Pages [ul_first, ul_last] were put since the last close landed them
-   *  (ul_any): a put into the shm cache returns before its flush lands. */
-  bool ul_any = false;
-  u64 ul_first = 0;
-  u64 ul_last = 0;
   /** Fs::data_ops_ after this file's last write: its data is durable once
    *  a data sync that started at or after it succeeded (data_synced_). */
   u64 data_seq = 0;
