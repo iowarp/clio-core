@@ -814,7 +814,13 @@ clio::run::TaskResume Runtime::ClientConnect(clio::run::shared_ptr<ClientConnect
   task->server_pid_ = static_cast<int32_t>(getpid());
   task->worker_queues_off_ = CLIO_IPC->GetWorkerQueuesOffset();
   // issue #807: tell the client how many inbound SHM rings to shard across.
-  task->shm_in_shards_ = CLIO_CONFIG_MANAGER->GetShmInShards();
+  // The IPC manager's count, not the config's: the config holds 0 for "auto",
+  // which a client ignores, so every SHM client sent every request to shard
+  // 0 and worker 0 ran them all (#1489).
+  {
+    clio::run::IpcManager *ipc = CLIO_IPC;
+    task->shm_in_shards_ = ipc->GetShmInShards();
+  }
   // Report this runtime's pid-based allocator ids so the client attaches the
   // correct allocators (segments are no longer the hardcoded (1,0)/(2,0)).
   task->main_alloc_id_ = CLIO_IPC->GetMainAllocatorId();

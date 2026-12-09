@@ -91,6 +91,17 @@ struct CowCopyLink {
 };
 
 /**
+ * A block's identity as the WAL records it (#1488): its target, offset and
+ * size. Two layouts agree on a block when these match.
+ */
+struct WalBlockKey {
+  clio::run::u32 bdev_major_ = 0;
+  clio::run::u32 bdev_minor_ = 0;
+  clio::run::u64 target_offset_ = 0;
+  clio::run::u64 size_ = 0;
+};
+
+/**
  * CTE Core Runtime Container
  * Implements target management and tag/blob operations
  */
@@ -304,6 +315,40 @@ public:
    */
   void LogBlobLayout(const TagId &tag_id, const std::string &blob_name,
                      const BlobInfo &blob_info);
+
+  /**
+   * Where a put's block layout starts to differ from the layout before it
+   * (#1488): the length of the longest common prefix of the two layouts,
+   * comparing each block's target, offset and size.
+   * @param before the layout before the put (WalLayoutKeys of it)
+   * @param after the blob's blocks now
+   * @return index of the first block that changed (after.size() when none)
+   */
+  static size_t FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after);
+
+  /**
+   * The identity of each block of a layout, for FirstChangedBlock.
+   * @param blocks a blob's blocks
+   * @return one key per block
+   */
+  static std::vector<WalBlockKey> WalLayoutKeys(
+      const clio::run::priv::vector<BlobBlock> &blocks);
+
+  /**
+   * Log the layout a put left (#1488): the blocks from the first one the put
+   * changed (kExtendBlobTail), or the whole layout (kExtendBlob) when the
+   * first block changed. A small append to a long blob then logs one or two
+   * blocks, not all of them.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   * @param blob_info the blob, under its write token
+   * @param first index of the first changed block (FirstChangedBlock)
+   * @param wall_ns wall-clock ns of the content change (#796)
+   */
+  void LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                    const BlobInfo &blob_info, size_t first,
+                    clio::run::u64 wall_ns);
 
   /**
    * fsync(2) for one tag on this container (Method::kSyncTag): sync the
@@ -1590,6 +1635,17 @@ private:
    *  transform/droppable/replica/block state already seen for this key. */
   void ApplyWalCreateNewBlob(const std::vector<char> &payload,
                              clio::run::u32 &blobs_replayed);
+  /**
+   * Apply one replayed kExtendBlobTail record (#1488): keep the blob's
+   * first first_ blocks, replace the rest with the record's. A blob that
+   * came back with fewer than first_ blocks (a volatile block was dropped
+   * before them) keeps what it has; the rest is counted as lost.
+   * @param payload the record
+   * @param blobs_replayed incremented
+   */
+  void ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                              clio::run::u32 &blobs_replayed);
+
   /** Apply one replayed kExtendBlob record (full primary-block replacement,
    *  volatile targets filtered out). */
   void ApplyWalExtendBlob(const std::vector<char> &payload,

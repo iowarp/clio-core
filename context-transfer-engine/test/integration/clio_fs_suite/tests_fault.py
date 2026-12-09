@@ -544,6 +544,40 @@ def t_create_storm_home_loss(ctx):
                         f'{reader} after both restarts, e.g. {miss[:3]}')
 
 
+@test('create_storm_crash_all', 'fault', min_nodes=1, redeploy_after=True,
+      timeout=3600)
+def t_create_storm_crash_all(ctx):
+  """Every node creates files in shared directories; every daemon and FUSE
+  client is SIGKILLed mid-storm. After the restart every create that was
+  acknowledged must be listed on every node (#1488: directory blocks are
+  logged as layout tails, so replay rebuilds them from tail records)."""
+  n = len(ctx.hosts)
+  dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
+  for d in dirs:
+    ctx.ok(0, 'makedirs', path=ctx.p(d))
+  w, _ = _create_storm(ctx, dirs, 20, 's')
+
+  def killer(_):
+    time.sleep(10)
+    parallel(lambda h: ctx.cl.kill_fuse(h), ctx.cl.hosts)
+    parallel(lambda h: ctx.cl.kill_runtime(h), ctx.cl.hosts)
+    return []
+  outs = parallel(lambda f: f[0](f[1]),
+                  [(w, i) for i in range(n)] + [(killer, 0)])
+  acked = []
+  for o in outs[:-1]:
+    if isinstance(o, Exception):
+      raise o
+    acked.append(o)
+  ctx.metrics['acked_creates'] = sum(len(a) for a in acked)
+  ctx.check(ctx.metrics['acked_creates'] > 0, 'no create was acknowledged')
+  restart_cluster(ctx, crash=True)
+  for reader in range(n):
+    miss = _missing_creates(ctx, reader, dirs, acked)
+    ctx.check(not miss, f'{len(miss)} acknowledged creates missing on node '
+                        f'{reader} after the crash, e.g. {miss[:3]}')
+
+
 @test('fuse_client_crash', 'fault', min_nodes=1, redeploy_after=True,
       timeout=1800)
 def t_fuse_crash(ctx):
