@@ -1339,6 +1339,17 @@ class IpcManager {
   u32 GetShmInShards() const { return shm_in_shards_; }
 
   /**
+   * Shrink the inbound SHM shard count clients are told to use (#1489), when
+   * it was chosen automatically. The scheduler calls this with the number of
+   * workers that serve client requests: a shard owned by a network or GPU
+   * worker waits behind that worker's peer traffic. The rings past the new
+   * count stay allocated and simply go unused. A count set in the config or
+   * by CLIO_SHM_IN_SHARDS is left as configured.
+   * @param max_shards workers 0..max_shards-1 drain client shards (>= 1)
+   */
+  void LimitShmInShards(u32 max_shards);
+
+  /**
    * Get or create a dial-back connection for returning a response to a client.
    *
    * Dial-back connections live in their own LRU-bounded table, separate from
@@ -1805,6 +1816,9 @@ class IpcManager {
   // GetShmInShards(); on a client it is learned from ClientConnect and selects
   // which shard (clio-<pid>-shm-in-<k>) a request is sent to.
   u32 shm_in_shards_ = 1;
+  // #1489: shm_in_shards_ was the automatic default (one per worker), so the
+  // scheduler may lower it to the workers that serve clients.
+  bool shm_in_shards_auto_ = false;
 
   // Monotonic counter, set from epoch nanos at init
   std::atomic<u64> server_generation_{0};

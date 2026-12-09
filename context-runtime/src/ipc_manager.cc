@@ -1341,6 +1341,7 @@ bool IpcManager::ServerInitShm() {
       // would have no consumer and its clients would hang.
       u32 nworkers = CLIO_CONFIG_MANAGER->GetNumThreads();
       u32 shards = CLIO_CONFIG_MANAGER->GetShmInShards();
+      shm_in_shards_auto_ = (shards == 0);
       if (shards == 0 || shards > nworkers) shards = nworkers;
       if (shards < 1) shards = 1;
       shm_in_shards_ = shards;
@@ -1369,6 +1370,16 @@ bool IpcManager::ServerInitShm() {
   } catch (const std::exception &e) {
     return false;
   }
+}
+
+void IpcManager::LimitShmInShards(u32 max_shards) {
+  if (!shm_in_shards_auto_ || max_shards < 1 ||
+      max_shards >= shm_in_shards_) {
+    return;
+  }
+  HLOG(kInfo, "SHM ingest: clients use {} of {} inbound ring(s), one per "
+       "task worker", max_shards, shm_in_shards_);
+  shm_in_shards_ = max_shards;
 }
 
 bool IpcManager::ClientInitShm() {
