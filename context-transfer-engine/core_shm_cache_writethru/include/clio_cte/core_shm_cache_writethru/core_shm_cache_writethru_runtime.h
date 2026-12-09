@@ -403,7 +403,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   void DrainToStage(bool force = false);
   /**
-   * Exact barrier target: drain, then the count staged. Every range
+   * Exact barrier target: drain, then the count staged, read under
+   * stage_mu_ so a concurrent drain's ranges are counted. Every range
    * published before the call is staged at a position below it, and
    * flushed_ advances as a prefix of the stage order, so FlushedThrough of
    * it means every one of them landed.

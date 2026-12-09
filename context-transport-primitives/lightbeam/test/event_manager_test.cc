@@ -197,6 +197,57 @@ void TestSignalEventWithAction() {
   std::cout << "[EventManager Signal Event With Action] Test passed!\n";
 }
 
+/**
+ * Wake @p em through @p wake, then check that the wakeup is consumed: the
+ * first Wait returns it, the second parks for its whole timeout. A wakeup
+ * left pending keeps the manager ready and its thread spins instead of
+ * parking (issue #1490: macOS drained the wrong descriptor).
+ * @param em   manager with a registered signal event
+ * @param wake sends one wakeup to the calling thread
+ * @param what label for the log
+ */
+template <typename WakeFn>
+void CheckWakeupConsumed(EventManager &em, WakeFn wake, const char *what) {
+  for (int round = 0; round < 3; ++round) {
+    int rc = wake();
+    assert(rc == 0);
+    (void)rc;
+    int nfds = em.Wait(1000000);
+    assert(nfds >= 1);
+    auto start = std::chrono::steady_clock::now();
+    nfds = em.Wait(50000);  // 50 ms, nothing pending
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count();
+    std::cout << "  " << what << " round " << round << ": idle Wait returned "
+              << nfds << " after " << ms << " ms\n";
+    assert(nfds == 0);
+    assert(ms >= 25);
+    (void)ms;
+  }
+}
+
+/** A consumed wakeup leaves nothing pending, for every wake path. */
+void TestWakeupIsConsumed() {
+  std::cout << "\n==== Testing EventManager wakeups are consumed ====\n";
+  ctp::SystemInfo::EnsureMemfdDir();  // where the wake socket is bound
+  EventManager em;
+  int event_id = em.AddSignalEvent();
+  assert(event_id >= 0);
+  (void)event_id;
+  pid_t pid = getpid();
+  pid_t tid = static_cast<pid_t>(ctp::SystemInfo::GetTid());
+  CheckWakeupConsumed(
+      em, [&] { return EventManager::Signal(pid, tid); }, "Signal");
+#ifdef __APPLE__
+  // The cross-process path: a datagram on the thread's wake socket.
+  CheckWakeupConsumed(
+      em, [&] { return EventManager::SignalRemote(pid, tid); },
+      "SignalRemote");
+#endif
+  std::cout << "[EventManager wakeups are consumed] Test passed!\n";
+}
+
 void TestWaitTimeout() {
   std::cout << "\n==== Testing EventManager Wait Timeout ====\n";
 
@@ -402,6 +453,7 @@ int main() {
   TestAddEventWithAction();
   TestAddSignalEvent();
   TestSignalEventWithAction();
+  TestWakeupIsConsumed();
   TestWaitTimeout();
   TestMultipleEvents();
 #endif

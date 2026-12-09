@@ -9945,8 +9945,6 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
             return true;
           }),
       ordered_targets.end());
-  HLOG(kDebug, "ExtendBlob: {} candidate target(s) after TTL health filter",
-       ordered_targets.size());
 
   if (ordered_targets.empty()) {
     // Say WHY nothing qualified (rate-limited): every registered target with
@@ -10616,9 +10614,6 @@ clio::run::TaskResume Runtime::ModifyExistingData(
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  HLOG(kDebug,
-       "ModifyExistingData: blocks={}, data_size={}, data_offset_in_blob={}",
-       blocks.size(), data_size, data_offset_in_blob);
 
   static thread_local size_t mod_count = 0;
   static thread_local double t_setup_ms = 0, t_vec_alloc_ms = 0;
@@ -11005,19 +11000,6 @@ clio::run::TaskResume Runtime::AllocateFromTarget(
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  // NOTE: .c_str(), not .data(). The logger formats a char* as a
-  // null-terminated C string (operator<< -> strlen), but priv::string::data()
-  // returns the raw buffer WITHOUT a guaranteed terminator — only c_str()
-  // writes ptr[size_] = '\0'. Passing .data() here caused strlen to run off
-  // the end of the heap buffer, an AddressSanitizer heap-buffer-overflow on
-  // the hot PutBlob path (core_runtime.cc via ExtendBlob/AllocateFromTarget).
-  HLOG(kDebug,
-       "AllocateFromTarget: ENTER - target_name={}, "
-       "bdev_client_.pool_id_=({},{}), size={}, remaining_space={}",
-       target_info.target_name_.c_str(),
-       target_info.bdev_client_.pool_id_.major_,
-       target_info.bdev_client_.pool_id_.minor_, size,
-       target_info.remaining_space_);
 
   // Check if target has sufficient space
   if (target_info.remaining_space_ < size) {
