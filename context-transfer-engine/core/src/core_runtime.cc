@@ -203,6 +203,20 @@ inline bool TracePutEnv() {
 }
 
 /**
+ * CLIO_CTE_WAL_FULL_LAYOUT=1: log every put's whole block layout
+ * (kExtendBlob), as before #1488, instead of only the blocks it changed.
+ * For A/B measurement of the WAL volume.
+ * @return true when the full-layout records are forced
+ */
+inline bool TailWalDisabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_CTE_WAL_FULL_LAYOUT");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
+
+/**
  * Test hook (#1446): microseconds a PutBlob waits, worker yielded, between
  * resolving its blob and taking the blob's write token, so a test can delete
  * the blob inside that window. CLIO_TEST_PUT_RESOLVE_DELAY_US; default 0.
@@ -2595,6 +2609,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // the last block's index and its start offset in the blob (blocks' sizes sum
     // to old_blob_size, so the last block starts at old_blob_size - its size).
     const size_t old_num_blocks = blob_info_ptr->blocks_.size();
+    // #1488: the layout before this put, so the WAL logs only what changed.
+    const std::vector<WalBlockKey> wal_before =
+        (!task->context_.emulate_ && !blob_txn_logs_.empty())
+            ? WalLayoutKeys(blob_info_ptr->blocks_)
+            : std::vector<WalBlockKey>();
     const clio::run::u64 old_last_blk_size =
         (old_num_blocks > 0)
             ? blob_info_ptr->blocks_[old_num_blocks - 1].size_
@@ -2823,25 +2842,13 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // Skipped in emulation mode (issue #747): emulated puts are training
     // traffic, not recoverable state — no data was written, so replaying
     // their block layout after a crash would resurrect garbage.
+    // Only the blocks from the first one this put changed (#1488); the
+    // whole layout when that is the first block.
     if (!task->context_.emulate_ && !blob_txn_logs_.empty() &&
         !blob_info_ptr->blocks_.empty()) {
-      clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
-      TxnExtendBlob txn;
-      txn.wall_ns_ = GetWallTimeNs();  // a put changed the content (#796)
-      txn.tag_major_ = tag_id.major_;
-      txn.tag_minor_ = tag_id.minor_;
-      txn.blob_name_ = blob_name;
-      for (const auto &blk : blob_info_ptr->blocks_) {
-        TxnExtendBlobBlock tb;
-        tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
-        tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
-        tb.target_query_ = blk.target_query_;
-        tb.target_offset_ = blk.target_offset_;
-        tb.size_ = blk.size_;
-        txn.new_blocks_.push_back(tb);
-      }
-      blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob,
-                                                       txn);
+      LogPutLayout(tag_id, blob_name, *blob_info_ptr,
+                   FirstChangedBlock(wal_before, blob_info_ptr->blocks_),
+                   GetWallTimeNs());  // a put changed the content (#796)
       if (TracePutEnv()) {
         HLOG(kInfo, "[TRACE-PUT] wal blob='{}' off={} size={} nblocks={} size_now={} tok={}",
              blob_name, offset, size, blob_info_ptr->blocks_.size(),
@@ -7963,6 +7970,78 @@ void Runtime::LogBlobLayout(const TagId &tag_id, const std::string &blob_name,
   blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob, txn);
 }
 
+std::vector<WalBlockKey> Runtime::WalLayoutKeys(
+    const clio::run::priv::vector<BlobBlock> &blocks) {
+  std::vector<WalBlockKey> keys;
+  keys.reserve(blocks.size());
+  for (const auto &blk : blocks) {
+    WalBlockKey k;
+    k.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    k.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    k.target_offset_ = blk.target_offset_;
+    k.size_ = blk.size_;
+    keys.push_back(k);
+  }
+  return keys;
+}
+
+size_t Runtime::FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after) {
+  const size_t n = std::min(before.size(), after.size());
+  for (size_t i = 0; i < n; ++i) {
+    const WalBlockKey &b = before[i];
+    const BlobBlock &a = after[i];
+    if (b.bdev_major_ != a.bdev_client_.pool_id_.major_ ||
+        b.bdev_minor_ != a.bdev_client_.pool_id_.minor_ ||
+        b.target_offset_ != a.target_offset_ || b.size_ != a.size_) {
+      return i;
+    }
+  }
+  return n;
+}
+
+void Runtime::LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                           const BlobInfo &blob_info, size_t first,
+                           clio::run::u64 wall_ns) {
+  if (blob_txn_logs_.empty()) return;
+  const clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+  TransactionLog *log = blob_txn_logs_[wid % blob_txn_logs_.size()].get();
+  const auto to_txn_block = [](const BlobBlock &blk) {
+    TxnExtendBlobBlock tb;
+    tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    tb.target_query_ = blk.target_query_;
+    tb.target_offset_ = blk.target_offset_;
+    tb.size_ = blk.size_;
+    return tb;
+  };
+  const auto &blocks = blob_info.blocks_;
+  first = std::min(first, blocks.size());
+  if (first == 0 || TailWalDisabled()) {
+    TxnExtendBlob txn;
+    txn.wall_ns_ = wall_ns;
+    txn.tag_major_ = tag_id.major_;
+    txn.tag_minor_ = tag_id.minor_;
+    txn.blob_name_ = blob_name;
+    txn.new_blocks_.reserve(blocks.size());
+    for (const auto &blk : blocks) txn.new_blocks_.push_back(to_txn_block(blk));
+    log->Log(TxnType::kExtendBlob, txn);
+    return;
+  }
+  TxnExtendBlobTail txn;
+  txn.wall_ns_ = wall_ns;
+  txn.tag_major_ = tag_id.major_;
+  txn.tag_minor_ = tag_id.minor_;
+  txn.blob_name_ = blob_name;
+  txn.first_ = static_cast<clio::run::u32>(first);
+  for (size_t i = 0; i < first; ++i) txn.prefix_bytes_ += blocks[i].size_;
+  txn.blocks_.reserve(blocks.size() - first);
+  for (size_t i = first; i < blocks.size(); ++i) {
+    txn.blocks_.push_back(to_txn_block(blocks[i]));
+  }
+  log->Log(TxnType::kExtendBlobTail, txn);
+}
+
 clio::run::TaskResume Runtime::SyncTag(
     clio::run::shared_ptr<SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -8743,6 +8822,9 @@ void Runtime::ReplayTransactionLogs() {
       case TxnType::kExtendBlob:
         ApplyWalExtendBlob(rec.payload_, blobs_replayed);
         break;
+      case TxnType::kExtendBlobTail:
+        ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
+        break;
       case TxnType::kExtendReplica:
         ApplyWalExtendReplica(rec.payload_, blobs_replayed);
         break;
@@ -9054,6 +9136,76 @@ void Runtime::ApplyWalExtendBlob(const std::vector<char> &payload,
            "after offset {}", composite_key, volatile_dropped, lost_bytes,
            blob_info_ptr->GetTotalSize());
     }
+  }
+  blobs_replayed++;
+}
+
+void Runtime::ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                                     clio::run::u32 &blobs_replayed) {
+  auto txn = TransactionLog::DeserializeExtendBlobTail(payload);
+  TagId tag_id{txn.tag_major_, txn.tag_minor_};
+  std::string composite_key = std::to_string(tag_id.major_) + "." +
+                              std::to_string(tag_id.minor_) + "." +
+                              txn.blob_name_;
+  std::shared_ptr<BlobInfo> blob_info_ptr =
+      tag_blob_name_to_info_.get(composite_key);
+  if (!blob_info_ptr) {
+    // Same as kExtendBlob: replay never depends on which record of a blob
+    // the merge applied first.
+    BlobInfo fresh;
+    fresh.blob_name_ = txn.blob_name_;
+    tag_blob_name_to_info_.insert_or_assign(
+        composite_key, std::make_shared<BlobInfo>(fresh));
+    BlobIndexAdd(composite_key);
+    blob_info_ptr = tag_blob_name_to_info_.get(composite_key);
+  }
+  if (!blob_info_ptr) {
+    blobs_replayed++;
+    return;
+  }
+  auto &blocks = blob_info_ptr->blocks_;
+  clio::run::u64 lost_bytes = 0;
+  if (blocks.size() < txn.first_) {
+    // The prefix this record keeps is not all here: a volatile block before
+    // it was dropped (kExtendBlob kept the prefix up to it), so nothing past
+    // what survived can keep its offset (#1163). A later full or tail record
+    // that starts at or before blocks.size() recomputes this.
+    clio::run::u64 kept = 0;
+    for (const auto &b : blocks) kept += b.size_;
+    lost_bytes = txn.prefix_bytes_ > kept ? txn.prefix_bytes_ - kept : 0;
+    for (const auto &tb : txn.blocks_) lost_bytes += tb.size_;
+  } else {
+    // Positional: keep [0, first_), replace the rest. Idempotent, so a
+    // snapshot that already holds this layout replays it unchanged.
+    while (blocks.size() > txn.first_) blocks.pop_back();
+    for (const auto &tb : txn.blocks_) {
+      clio::run::PoolId bdev_pool_id(tb.bdev_major_, tb.bdev_minor_);
+      bool is_volatile = false;
+      {
+        clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+        TargetInfo *tinfo = registered_targets_.find(bdev_pool_id);
+        is_volatile = tinfo != nullptr &&
+                      tinfo->persistence_level_ ==
+                          clio::run::bdev::PersistenceLevel::kVolatile;
+      }
+      if (is_volatile || lost_bytes != 0) {
+        lost_bytes += tb.size_;
+        continue;
+      }
+      clio::run::bdev::Client bdev_client(bdev_pool_id);
+      blocks.push_back(BlobBlock(bdev_client, tb.target_query_,
+                                 tb.target_offset_, tb.size_));
+    }
+  }
+  blob_info_ptr->RecomputeTotalSize();
+  blob_info_ptr->SetRestoreLoss(lost_bytes);
+  blob_info_ptr->last_modified_ = std::max(blob_info_ptr->last_modified_,
+                                           WallToSteadyNs(txn.wall_ns_));
+  if (lost_bytes != 0) {
+    NoteRestoreLoss(lost_bytes);
+    HLOG(kDebug, "WAL replay: blob {} lost {} byte(s) after offset {} "
+         "(tail record from block {})", composite_key, lost_bytes,
+         blob_info_ptr->GetTotalSize(), txn.first_);
   }
   blobs_replayed++;
 }

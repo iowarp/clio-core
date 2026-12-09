@@ -137,6 +137,22 @@ enum class TxnType : uint8_t {
   kBindName = 12,
   /** A name's binding was dropped (TxnCreateTag payload: name, its tag). */
   kUnbindName = 13,
+  /**
+   * A put changed only the END of a blob's block layout (issue #1488): the
+   * record holds the blocks from index first_ on, and replay keeps the
+   * replayed blob's first first_ blocks and replaces the rest. A small
+   * append to a blob of N blocks logs one or two blocks instead of N; a
+   * clio-fs directory block blob (one delta frame per commit) was logging
+   * ~110 blocks, ~9 KB, per create.
+   *
+   * Positional, not a delta: applying a record twice, or on a layout that a
+   * snapshot already brought past it, leaves the same result once the later
+   * records replay, so it is as safe as kExtendBlob around snapshots.
+   *
+   * An older runtime skips this type and would restore such a blob at its
+   * last full kExtendBlob layout: do not downgrade across a crash.
+   */
+  kExtendBlobTail = 14,
 };
 
 /** A single block entry within TxnExtendBlob */
@@ -174,6 +190,22 @@ struct TxnExtendBlob {
   std::vector<TxnExtendBlobBlock> new_blocks_;
   /** Wall-clock ns of the content change (issue #796); 0 when the record
    *  only moves or restores the layout. Trailing, as in TxnCreateNewBlob. */
+  clio::run::u64 wall_ns_ = 0;
+};
+
+/** Payload: replace the blocks of a blob from index first_ on (#1488). */
+struct TxnExtendBlobTail {
+  clio::run::u32 tag_major_;
+  clio::run::u32 tag_minor_;
+  std::string blob_name_;
+  /** Blocks before this index are unchanged and not in the record. */
+  clio::run::u32 first_ = 0;
+  /** Bytes the first first_ blocks hold (what a replay that is missing some
+   *  of them counts as lost). */
+  clio::run::u64 prefix_bytes_ = 0;
+  /** The layout from index first_ to the end. */
+  std::vector<TxnExtendBlobBlock> blocks_;
+  /** Wall-clock ns of the content change (#796), as in TxnExtendBlob. */
   clio::run::u64 wall_ns_ = 0;
 };
 
@@ -495,6 +527,26 @@ class TransactionLog {
     WriteString(buffer_, txn.blob_name_);
     WriteU32(buffer_, static_cast<clio::run::u32>(txn.new_blocks_.size()));
     for (const auto &blk : txn.new_blocks_) {
+      WriteU32(buffer_, blk.bdev_major_);
+      WriteU32(buffer_, blk.bdev_minor_);
+      WriteRaw(buffer_, &blk.target_query_, sizeof(clio::run::PoolQuery));
+      WriteU64(buffer_, blk.target_offset_);
+      WriteU64(buffer_, blk.size_);
+    }
+    WriteU64(buffer_, txn.wall_ns_);
+    WriteRecord(type, buffer_);
+  }
+
+  void Log(TxnType type, const TxnExtendBlobTail &txn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    buffer_.clear();
+    WriteU32(buffer_, txn.tag_major_);
+    WriteU32(buffer_, txn.tag_minor_);
+    WriteString(buffer_, txn.blob_name_);
+    WriteU32(buffer_, txn.first_);
+    WriteU64(buffer_, txn.prefix_bytes_);
+    WriteU32(buffer_, static_cast<clio::run::u32>(txn.blocks_.size()));
+    for (const auto &blk : txn.blocks_) {
       WriteU32(buffer_, blk.bdev_major_);
       WriteU32(buffer_, blk.bdev_minor_);
       WriteRaw(buffer_, &blk.target_query_, sizeof(clio::run::PoolQuery));
@@ -878,6 +930,29 @@ class TransactionLog {
       txn.new_blocks_[i].size_ = ReadU64(data, off);
     }
     txn.wall_ns_ = ReadTrailingU64(data, off);
+    return txn;
+  }
+
+  static TxnExtendBlobTail DeserializeExtendBlobTail(
+      const std::vector<char> &data) {
+    TxnExtendBlobTail txn;
+    size_t off = 0;
+    txn.tag_major_ = ReadU32(data, off);
+    txn.tag_minor_ = ReadU32(data, off);
+    txn.blob_name_ = ReadString(data, off);
+    txn.first_ = ReadU32(data, off);
+    txn.prefix_bytes_ = ReadU64(data, off);
+    clio::run::u32 num_blocks = ReadCount(data, off, kBlockRecordBytes);
+    txn.blocks_.resize(num_blocks);
+    for (clio::run::u32 i = 0; i < num_blocks; ++i) {
+      txn.blocks_[i].bdev_major_ = ReadU32(data, off);
+      txn.blocks_[i].bdev_minor_ = ReadU32(data, off);
+      ReadRaw(data, off, &txn.blocks_[i].target_query_,
+              sizeof(clio::run::PoolQuery));
+      txn.blocks_[i].target_offset_ = ReadU64(data, off);
+      txn.blocks_[i].size_ = ReadU64(data, off);
+    }
+    txn.wall_ns_ = ReadU64(data, off);
     return txn;
   }
 
