@@ -213,12 +213,33 @@ class Fs {
   };
 
   /**
-   * Sync a file's data and keep a failure: the store reports a failed
-   * flush once, the file reports it to every fsync and close after.
-   * @param ino the file
-   * @return 0 or the file's data errno
+   * Make file data durable, group-committed: one data tag holds every
+   * file's pages, so one sync covers every put and delete that completed
+   * before it started. A caller whose operations a later-started sync
+   * already covered returns at once.
+   * @param need data_ops_ value the caller's operations reached
+   * @param force sync even when covered (to take a pending flush error)
+   * @return 0 or the sync's errno (also left on every file with unsynced
+   *         data: a failed sync cannot say whose bytes it lost)
    */
-  int SyncDataSticky(u64 ino);
+  int SyncAllData(u64 need, bool force);
+
+  /**
+   * A data sync failed: every cached file with data written since the last
+   * successful sync keeps the error for its next fsync and close.
+   * @param rc the errno
+   */
+  void AttributeDataErrorLocked(int rc);
+
+  /**
+   * One past the highest page of `ino` the data tag holds, from a scan of
+   * the tag made once per mount on first need (files whose stale extent a
+   * crash left unknown).
+   * @param ino the file
+   * @param end receives the page bound (0: no page)
+   * @return 0 or EIO
+   */
+  int StoredPagesEnd(u64 ino, u64 *end);
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
@@ -283,8 +304,17 @@ class Fs {
    * stored (only if no one changed the size since).
    */
   void LowerHeld(u64 ino, u64 expect, u64 to);
-  /** Delete/zero stored bytes in [from, hw) (hw may be kHwUnknown). */
-  int CleanStale(u64 ino, u64 from, u64 hw);
+  /**
+   * Delete/zero stored bytes in [from, hw).
+   * @param ino the file
+   * @param from first byte to clean
+   * @param hw the stale-extent bound, or kHwUnknown (then every stored page
+   *        at or past `from`, by the data tag scan and `known_end`)
+   * @param known_end bytes this mount may have stored (the size before a
+   *        shrink); bounds the cleanup when hw is unknown
+   * @return 0 or an errno
+   */
+  int CleanStale(u64 ino, u64 from, u64 hw, u64 known_end);
   /** Truncate to `size` (grow or shrink), under the size lock. */
   int TruncateFile(u64 ino, u64 size);
   /** Log that no stored byte lies at or past `size` (kRecTrim). */
@@ -310,8 +340,24 @@ class Fs {
   std::atomic<u64> reap_errors_{0};  ///< data deletions the core refused
   /** The reaper thread: deletes queued frees, outside every lock. */
   void ReapLoop();
-  /** Delete one freed inode's data and blobs, then forget it. */
-  void ReapOne(const PendingFree &pf);
+  /**
+   * Delete freed inodes' data and blobs, then forget them. Many at once: the
+   * pages and item slots of the whole batch go in few core tasks.
+   * @param batch the frees (data-only jobs delete only the data)
+   */
+  void ReapBatch(std::vector<PendingFree> *batch);
+  /**
+   * The data pages a reap job deletes.
+   * @param pf the job
+   * @param out receives (ino, 0, end); nothing when it holds no data
+   */
+  void ReapPages(const PendingFree &pf, std::vector<PageRange> *out);
+  /**
+   * The directory blocks a recovered free left (read from the store).
+   * @param ino the inode
+   * @param blocks receives its block numbers (none for a file)
+   */
+  void WalkFreedBlocks(u64 ino, std::vector<u64> *blocks);
   /** Free every orphan (recovery and unmount: no kernel reference left). */
   void FreeOrphans();
   int WaitDurable(u64 seq);
@@ -347,6 +393,12 @@ class Fs {
      *  durable: no write-back ever puts a freed file's pages). */
     bool data_queued = false;
     bool data_only = false;  ///< a reaper job for the data alone
+    /** Its data: pages [0, pages) of the shared data tag (0 for a
+     *  directory or symlink). */
+    u64 pages = 0;
+    /** The extent is not known (written before a crash, or never
+     *  loaded): the data tag scan finds it. */
+    bool pages_unknown = false;
   };
   /** Frees whose record write-back has passed (seq <= W): no write-back in
    *  flight can still hold their items, so the reaper deletes them. */
@@ -384,6 +436,18 @@ class Fs {
   /** Set while Mount replays the journal: applies probe the store for
    *  items a record creates (live creates mint fresh ids, so never do). */
   bool replaying_ = false;
+
+  // file data durability (one shared data tag)
+  /** Data puts/deletes completed (bumped after each returns). */
+  std::atomic<u64> data_ops_{0};
+  /** data_ops_ when the last successful data sync started. */
+  std::atomic<u64> data_synced_{0};
+  std::mutex sync_mu_;  ///< one data sync at a time (group commit)
+  /** Per-page cleanup: ino -> one past its highest stored page, scanned
+   *  once per mount on first need (px_mu_). */
+  std::mutex px_mu_;
+  bool px_built_ = false;
+  std::unordered_map<u64, u64> px_ends_;
 };
 
 }  // namespace clio::cte::single_fs

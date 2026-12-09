@@ -33,7 +33,7 @@ single_fs.</p>
   <svg viewBox="0 0 860 300" role="img" aria-label="shm_singlefs: single_fs in the FUSE daemon; page puts and cached gets go into the shm segment, metadata, journal and sync calls go as tasks to the cache container, which orders them behind buffered writes">
     <defs><marker id="ss0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
     <rect class="box alt" x="20" y="20" width="820" height="80" rx="10"/><text class="title" x="32" y="42">FUSE daemon: single_fs (namespace, journal, write-back, recovery)</text><text class="muted" x="32" y="62">Store → CTE client bound to 568.0, connected to the segment</text><text class="muted" x="32" y="80">page PutBlob / GetBlob / GetBlobSize try the segment; everything else is a task</text>
-    <rect class="box hl" x="20" y="150" width="380" height="80" rx="10"/><text class="title" x="32" y="172">shm cache segment (runtime-owned)</text><text class="muted" x="32" y="192">page bytes of &lt;name&gt;/d/&lt;ino&gt;</text><text class="muted" x="32" y="210">dirty ranges per client thread</text>
+    <rect class="box hl" x="20" y="150" width="380" height="80" rx="10"/><text class="title" x="32" y="172">shm cache segment (runtime-owned)</text><text class="muted" x="32" y="192">page bytes of &lt;name&gt;/data</text><text class="muted" x="32" y="210">dirty ranges per client thread</text>
     <rect class="box hl" x="460" y="150" width="380" height="80" rx="10"/><text class="title" x="472" y="172">shm cache container (568.0)</text><text class="muted" x="472" y="192">meta and journal puts, SyncTag, deletes</text><text class="muted" x="472" y="210">ordered behind this node's buffered writes</text>
     <path class="edge hl" d="M200,100 L200,148" marker-end="url(#ss0)"/><text class="muted" x="208" y="130">memcpy, no task</text>
     <path class="edge" d="M640,100 L640,148" marker-end="url(#ss0)"/><text class="muted" x="648" y="130">tasks</text>
@@ -48,7 +48,7 @@ single_fs.</p>
 <div class="table-wrap"><table>
   <thead><tr><th>single_fs call</th><th>Over the shm cache</th></tr></thead>
   <tbody>
-    <tr><td>Page <code>PutBlob</code> (flags 0) into <code>&lt;name&gt;/d/&lt;ino&gt;</code></td><td>A copy into the segment plus one dirty-range record. No task.</td></tr>
+    <tr><td>Page <code>PutBlob</code> (flags 0) into <code>&lt;name&gt;/data</code></td><td>A copy into the segment plus one dirty-range record. No task.</td></tr>
     <tr><td>Page <code>GetBlob</code>, <code>GetBlobSize</code></td><td>Served from the segment when it holds the bytes or the size; otherwise a task to the cache container, which waits for this node's buffered ranges of the blob first.</td></tr>
     <tr><td>Item, superblock and journal-chunk puts</td><td>Tasks to the cache container: they use <code>kCtePutReplace</code>, which the segment refuses. The container orders them behind the writes it buffers.</td></tr>
     <tr><td><code>SyncTag</code> (journal flush, write-back, fsync)</td><td>A task. The cache waits until every range this node logged so far has flushed, returns the tag's sticky flush error, then syncs down the chain. fsync's guarantee is therefore the same as single_fs's.</td></tr>

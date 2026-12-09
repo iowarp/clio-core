@@ -36,14 +36,14 @@
  * single_fs's view of the CTE: every durable byte of a filesystem goes
  * through this class. Items (inodes, directory blocks) are written to two
  * slots alternately, so a torn write leaves the previous version; the
- * journal is numbered chunks; file data is one tag per file of 1 MiB pages.
+ * journal is numbered chunks; file data is one shared tag of 1 MiB pages
+ * named "<ino>.<page>" (no tag to create or delete per file).
  * Every call is synchronous (the FUSE daemon's threads block on it).
  */
 
 #ifndef CLIO_CTE_SINGLE_FS_STORE_H_
 #define CLIO_CTE_SINGLE_FS_STORE_H_
 
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +61,13 @@ struct Chunk {
   std::string payload;  ///< encoded records
 };
 
+/** Pages [first, last) of one file. */
+struct PageRange {
+  u64 ino = 0;
+  u64 first = 0;
+  u64 last = 0;
+};
+
 class Store {
  public:
   /**
@@ -70,7 +77,8 @@ class Store {
   Store(const clio::run::PoolId &core, const std::string &fs_name);
 
   /**
-   * Bind the filesystem's tags (created on first use).
+   * Bind the filesystem's tags (meta, journal and the shared data tag;
+   * created on first use).
    * @return 0 or EIO
    */
   int Open();
@@ -172,7 +180,7 @@ class Store {
    */
   int WriteSuper(const Super &s);
 
-  // ---- file data: one tag per file, 1 MiB pages ----
+  // ---- file data: one shared data tag, 1 MiB pages "<ino>.<page>" ----
 
   /**
    * Put bytes into one page.
@@ -207,52 +215,56 @@ class Store {
   int ZeroPageTail(u64 ino, u64 page, u64 off);
 
   /**
-   * Delete pages [first, last).
+   * Delete pages [first, last) of one file (absent pages are fine).
    * @param ino the file
    * @param first first page
    * @param last one past the last
+   * @return 0, or an errno when the core refused a deletion
    */
-  void DeletePages(u64 ino, u64 first, u64 last);
+  int DeletePages(u64 ino, u64 first, u64 last);
 
   /**
-   * Delete every stored page numbered >= first (the extent is not known).
-   * @param ino the file
-   * @param first first page
+   * Delete page ranges of many files at once, batched into few core tasks
+   * (the reaper frees many files per round).
+   * @param ranges (ino, first page, one past the last page) triples
+   * @return 0, or an errno when the core refused a deletion
+   */
+  int DeletePageRanges(const std::vector<PageRange> &ranges);
+
+  /**
+   * Scan the data tag once: for every file with a stored page, one past its
+   * highest page number. Recovery's per-page cleanup uses it for files
+   * whose stale extent is not known (stray puts of a crashed run).
+   * @param out receives ino -> one past the highest stored page
    * @return 0 or EIO
    */
-  int DeletePagesFrom(u64 ino, u64 first);
+  int ListPageEnds(std::unordered_map<u64, u64> *out);
 
   /**
-   * Delete a file's data tag (all its pages).
-   * @param ino the file
-   * @return 0, or an errno when the core refused the deletion
-   */
-  int DeleteData(u64 ino);
-
-  /**
-   * Make a file's completed puts and deletes durable.
-   * @param ino the file
+   * Make every completed put and delete of file data durable. The data tag
+   * is shared by all files, so this covers every file's data.
    * @return 0 or an errno (ENOSPC for a full store)
    */
-  int SyncData(u64 ino);
+  int SyncData();
 
   /**
    * Wait until pages [first, last] of a file, put into the shm cache, have
-   * landed below it, then report a flush of the file that failed. Leaves
-   * the cache's error for the next SyncData. No durable sync.
+   * landed below it. No durable sync, and no error: a failed flush is the
+   * data tag's (PendingDataError), not this file's.
    * @param ino the file
    * @param first first page index
    * @param last last page index
-   * @return 0, ENOSPC (a full store) or EIO (a failed or stuck flush)
+   * @return 0, or EIO when landing stopped making progress (a stuck flush)
    */
   int LandPages(u64 ino, u64 first, u64 last);
 
   /**
-   * The inode numbers that have a data tag (recovery's leak check).
-   * @param out receives them
-   * @return 0 or EIO
+   * A flush of buffered file data that failed after its put returned (the
+   * shm cache's sticky error on the data tag), left in place for the next
+   * SyncData to take. Not attributable to one file: the tag is shared.
+   * @return 0, or the errno the next SyncData will report
    */
-  int ListDataInodes(std::vector<u64> *out);
+  int PendingDataError();
 
   /**
    * The CTE client every store operation goes through. A layer above
@@ -264,14 +276,6 @@ class Store {
   clio::cte::core::Client *Core() { return &core_; }
 
  private:
-  /**
-   * The data tag of a file (created on first use, then cached).
-   * @param ino the file
-   * @param tag receives it
-   * @return 0 or EIO
-   */
-  int DataTag(u64 ino, clio::cte::core::TagId *tag);
-
   /**
    * Read a blob whole.
    * @param tag the tag
@@ -300,6 +304,15 @@ class Store {
   int SyncTag(const clio::cte::core::TagId &tag);
 
   /**
+   * Delete a set of blobs: a few in parallel single deletes (each orders
+   * only against its own blob's buffered writes), many as batched
+   * MultiDelBlob tasks. An absent blob is not an error.
+   * @param keys the blobs (consumed)
+   * @return 0, or an errno when the core refused a deletion
+   */
+  int DeleteKeys(std::vector<clio::cte::core::MultiDelKey> *keys);
+
+  /**
    * Map a core return code to an errno.
    * @param rc the core code
    * @return the errno
@@ -310,10 +323,8 @@ class Store {
   std::string name_;
   clio::cte::core::TagId meta_;
   clio::cte::core::TagId journal_;
-  std::mutex tags_mu_;
-  /** Data tags in use (bounded: trimmed when it grows past kMaxCachedTags). */
-  std::unordered_map<u64, clio::cte::core::TagId> data_tags_;
-  static constexpr size_t kMaxCachedTags = 65536;
+  /** The shared data tag: every file's pages. */
+  clio::cte::core::TagId data_;
 };
 
 }  // namespace clio::cte::single_fs

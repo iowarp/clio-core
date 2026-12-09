@@ -33,7 +33,8 @@
 
 /**
  * @file fs_data.cc
- * File data of single_fs: 1 MiB page blobs in the file's data tag. The
+ * File data of single_fs: 1 MiB page blobs "<ino>.<page>" in the
+ * filesystem's one data tag (no tag to create per file). The
  * size protocol is the tested one of single_fs v1 (single.md 4.3, 7.4):
  * an extending write reserves the size under the file's size lock before
  * any byte is put, after cleaning (durably) any stale bytes past the size;
@@ -60,18 +61,63 @@ std::mutex *Fs::SizeMutex(u64 ino, int *rc) {
   return &e->size_mu;
 }
 
-int Fs::CleanStale(u64 ino, u64 from, u64 hw) {
-  const u64 first = (from + kPageSize - 1) / kPageSize;
-  if (hw == kHwUnknown) {
-    const int rc = store_.DeletePagesFrom(ino, first);
+int Fs::StoredPagesEnd(u64 ino, u64 *end) {
+  std::lock_guard<std::mutex> g(px_mu_);
+  if (!px_built_) {
+    const int rc = store_.ListPageEnds(&px_ends_);
     if (rc != 0) return rc;
+    px_built_ = true;
+  }
+  auto it = px_ends_.find(ino);
+  *end = it == px_ends_.end() ? 0 : it->second;
+  return 0;
+}
+
+int Fs::CleanStale(u64 ino, u64 from, u64 hw, u64 known_end) {
+  const u64 first = (from + kPageSize - 1) / kPageSize;
+  u64 last = 0;
+  if (hw == kHwUnknown) {
+    // Stray pages of a crashed run lie anywhere past the size: the scan
+    // finds them; pages this mount put lie below known_end.
+    const int rc = StoredPagesEnd(ino, &last);
+    if (rc != 0) return rc;
+    last = std::max(last, (known_end + kPageSize - 1) / kPageSize);
   } else {
-    store_.DeletePages(ino, first, (hw + kPageSize - 1) / kPageSize);
+    last = (hw + kPageSize - 1) / kPageSize;
+  }
+  if (last > first) {
+    const int rc = store_.DeletePages(ino, first, last);
+    if (rc != 0) return rc;
   }
   if (from % kPageSize != 0) {
     return store_.ZeroPageTail(ino, from / kPageSize, from % kPageSize);
   }
   return 0;
+}
+
+int Fs::SyncAllData(u64 need, bool force) {
+  std::lock_guard<std::mutex> g(sync_mu_);
+  if (!force && need <= data_synced_.load()) return 0;  // a later sync did
+  const u64 start = data_ops_.load();
+  const int rc = store_.SyncData();
+  if (rc == 0) {
+    if (start > data_synced_.load()) data_synced_.store(start);
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  AttributeDataErrorLocked(rc);
+  return rc;
+}
+
+void Fs::AttributeDataErrorLocked(int rc) {
+  const u64 synced = data_synced_.load();
+  for (auto &[ino, e] : inodes_) {
+    (void)ino;
+    if (e->rec.attr.type == kTypeFile && e->data_seq > synced &&
+        e->data_err == 0) {
+      e->data_err = rc;
+    }
+  }
 }
 
 int Fs::MarkTrimmed(u64 ino, u64 size) {
@@ -100,8 +146,8 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   if (hw == kHwUnknown || hw > size) {
     // Stale bytes may lie past the size: clean and sync them before the
     // growth is logged, so a size never covers them (single.md I4).
-    int rc = CleanStale(ino, size, hw);
-    if (rc == 0) rc = store_.SyncData(ino);
+    int rc = CleanStale(ino, size, hw, size);
+    if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
     if (rc == 0) rc = MarkTrimmed(ino, size);
     if (rc != 0) return rc;
   }
@@ -135,7 +181,8 @@ void Fs::LowerHeld(u64 ino, u64 expect, u64 to) {
     if (LogApplyLocked(&r) != 0) return;
     hw = e->rec.hw;  // stays above the size: the stray bytes are a trim
   }
-  if (CleanStale(ino, to, hw) == 0 && store_.SyncData(ino) == 0) {
+  if (CleanStale(ino, to, hw, expect) == 0 &&
+      SyncAllData(data_ops_.fetch_add(1) + 1, false) == 0) {
     (void)MarkTrimmed(ino, to);
   }
 }
@@ -172,6 +219,8 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     rc = store_.PutPage(ino, cur / kPageSize, po, len, buf + done);
     if (rc == 0) done += len;
   }
+  // The puts returned: a data sync that starts from here covers them.
+  const u64 data_seq = done > 0 ? data_ops_.fetch_add(1) + 1 : 0;
   if (reserved && done < n) {
     if (!have_lock) size_mu->lock();
     LowerHeld(ino, end, done == 0 ? old_size : off + done);
@@ -190,6 +239,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     e->data_err = rc;
   }
   if (e != nullptr && done > 0) {
+    e->data_seq = std::max(e->data_seq, data_seq);
     const u64 pf = off / kPageSize, pl = (off + done - 1) / kPageSize;
     e->ul_first = e->ul_any ? std::min(e->ul_first, pf) : pf;
     e->ul_last = e->ul_any ? std::max(e->ul_last, pl) : pl;
@@ -277,8 +327,8 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     if (rc != 0) return rc;
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
-  rc = CleanStale(ino, size, hw);
-  if (rc == 0) rc = store_.SyncData(ino);
+  rc = CleanStale(ino, size, hw, cur);
+  if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
   if (rc == 0) rc = MarkTrimmed(ino, size);
   if (rc == 0 && size == 0) {
     // Emptied: the bytes a failed flush lost are gone from the file too.
@@ -316,6 +366,7 @@ std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
 
 int Fs::Fsync(u64 ino) {
   u64 seq = 0;
+  u64 data_seq = 0;
   bool file = false;
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -323,23 +374,20 @@ int Fs::Fsync(u64 ino) {
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
     seq = e->rec.seq;
+    data_seq = e->data_seq;
     file = e->rec.attr.type == kTypeFile;
   }
   if (file) {
-    const int rc = SyncDataSticky(ino);  // the pages put so far
+    int rc = SyncAllData(data_seq, false);  // the pages put so far
+    std::lock_guard<std::mutex> g(mu_);
+    int lrc = 0;
+    InodeEnt *e = InodeLocked(ino, &lrc);
+    // A failed flush of this file's acknowledged writes, kept since: every
+    // later fsync and close reports it (#1447).
+    if (e != nullptr && e->data_err != 0) rc = e->data_err;
     if (rc != 0) return rc;
   }
   return WaitDurable(seq);  // every record that changed the inode
-}
-
-int Fs::SyncDataSticky(u64 ino) {
-  const int rc = store_.SyncData(ino);
-  std::lock_guard<std::mutex> g(mu_);
-  int lrc = 0;
-  InodeEnt *e = InodeLocked(ino, &lrc);
-  if (e == nullptr) return rc;
-  if (rc != 0 && e->data_err == 0) e->data_err = rc;
-  return e->data_err != 0 ? e->data_err : rc;
 }
 
 int Fs::Flush(u64 ino) {
@@ -357,7 +405,13 @@ int Fs::Flush(u64 ino) {
     e->ul_any = false;
   }
   // Land what was written since the last close (no durable sync: fsync's).
-  const int lrc = any ? store_.LandPages(ino, first, last) : 0;
+  int lrc = any ? store_.LandPages(ino, first, last) : 0;
+  if (lrc == 0 && store_.PendingDataError() != 0) {
+    // A buffered flush failed, of this file or another (the data tag is
+    // shared): a sync takes the error and leaves it on every file with
+    // unsynced data, this one included if it has any.
+    (void)SyncAllData(data_ops_.load(), /*force=*/true);
+  }
   std::lock_guard<std::mutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);

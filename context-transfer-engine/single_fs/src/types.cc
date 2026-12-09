@@ -252,6 +252,7 @@ void EncodeSuper(const Super &s, std::string *out) {
   for (const u64 o : s.orphans) w.U64(o);
   w.U32(static_cast<u32>(s.frees.size()));
   for (const u64 f : s.frees) w.U64(f);
+  w.U32(s.layout);
   Frame(kSuperMagic, body, out);
 }
 
@@ -278,6 +279,8 @@ bool DecodeSuper(const std::string &blob, Super *s) {
     if (!r.U64(&f)) return false;
     s->frees.push_back(f);
   }
+  s->layout = kLayoutTagPerFile;  // older superblocks end here
+  if (r.Left() > 0 && !r.U32(&s->layout)) return false;
   return r.Left() == 0;
 }
 

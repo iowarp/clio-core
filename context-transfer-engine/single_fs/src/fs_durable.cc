@@ -47,6 +47,7 @@
  *     apply skip records its blob already has).
  */
 
+#include <algorithm>
 #include <cerrno>
 #include <unordered_set>
 
@@ -136,6 +137,12 @@ int Fs::Mount() {
   } else {
     committed_ = supers.front();
   }
+  if (committed_.layout != kLayoutSharedData) {
+    HLOG(kError, "single_fs {}: formatted with one data tag per file (layout "
+         "{}); this version keeps file data in one shared tag: reformat",
+         opt_.name, committed_.layout);
+    return EPROTO;
+  }
   unclean_ = committed_.clean == 0;
   crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);
   written_back_ = committed_.written_back;
@@ -181,6 +188,15 @@ int Fs::Recover() {
   if (rc != 0) return rc;
   // No kernel reference survives a remount: every orphan goes now.
   FreeOrphans();
+  // Data a previous daemon put and never synced (it may still be buffered
+  // in the runtime) becomes durable now, so "no unsynced write since the
+  // last data sync" holds for every file this mount has not written.
+  const int src = store_.SyncData();
+  if (src != 0) {
+    HLOG(kWarning, "single_fs {}: syncing the data a previous mount left "
+         "failed: {} (writes of a dead mount, nobody left to report to)",
+         opt_.name, src);
+  }
   std::lock_guard<std::mutex> dg(dmu_);
   return FlushJournal();
 }
@@ -294,6 +310,8 @@ int Fs::FlushJournal() {
     if (pf.seq <= last && !pf.data_queued) {
       PendingFree job{pf.seq, pf.ino, {}};
       job.data_only = true;
+      job.pages = pf.pages;
+      job.pages_unknown = pf.pages_unknown;
       reap_queue_.push_back(std::move(job));
       pf.data_queued = true;
       queued = true;
@@ -303,50 +321,87 @@ int Fs::FlushJournal() {
   return 0;
 }
 
-void Fs::ReapOne(const PendingFree &pf) {
-  if (pf.data_only || !pf.data_queued) {
-    const int drc = store_.DeleteData(pf.ino);
-    if (drc != 0) {
-      reap_errors_++;
-      HLOG(kWarning, "single_fs {}: deleting the data of inode {} failed: {}",
-           opt_.name, pf.ino, drc);
-    }
-    if (pf.data_only) return;  // the items wait for write-back to pass W
+void Fs::WalkFreedBlocks(u64 ino, std::vector<u64> *blocks) {
+  InodeRec in;
+  u32 slot = 0;
+  if (store_.ReadInode(ino, &in, &slot) != 0 || in.attr.type != kTypeDir) {
+    return;
   }
-  std::vector<u64> blocks = pf.blocks;
+  std::vector<std::pair<u64, u32>> todo = {{0, 0}};
+  while (!todo.empty()) {
+    const auto [k, c] = todo.back();
+    todo.pop_back();
+    DirBlockRec b;
+    if (store_.ReadDirBlock(ino, k, &b, &slot) != 0) continue;
+    blocks->push_back(k);
+    BlockChildren(k, c, b.depth, &todo);
+  }
+}
+
+void Fs::ReapPages(const PendingFree &pf, std::vector<PageRange> *out) {
+  u64 pages = pf.pages;
+  bool unknown = pf.pages_unknown;
   if (pf.walk) {
-    // Recovered from the superblock: the blobs say whether it was a
-    // directory and which blocks it had.
+    // Recovered from the superblock: its blob says what it held (a crash
+    // since it was written leaves the extent to the scan).
     InodeRec in;
     u32 slot = 0;
-    if (store_.ReadInode(pf.ino, &in, &slot) == 0 &&
-        in.attr.type == kTypeDir) {
-      std::vector<std::pair<u64, u32>> todo = {{0, 0}};
-      while (!todo.empty()) {
-        const auto [k, c] = todo.back();
-        todo.pop_back();
-        DirBlockRec b;
-        if (store_.ReadDirBlock(pf.ino, k, &b, &slot) != 0) continue;
-        blocks.push_back(k);
-        BlockChildren(k, c, b.depth, &todo);
+    unknown = true;
+    if (store_.ReadInode(pf.ino, &in, &slot) == 0) {
+      unknown = in.attr.type == kTypeFile &&
+                (in.hw == kHwUnknown || in.crash_gen < crash_gen_);
+      if (!unknown && in.attr.type == kTypeFile) {
+        pages = (std::max(in.hw, in.attr.size) + kPageSize - 1) / kPageSize;
       }
     }
   }
-  store_.DeleteItems(pf.ino, blocks);
-  reaped_++;
+  if (unknown && StoredPagesEnd(pf.ino, &pages) != 0) {
+    reap_errors_++;  // the scan failed: its pages leak, as a refused delete
+    return;
+  }
+  if (pages > 0) out->push_back(PageRange{pf.ino, 0, pages});
+}
+
+void Fs::ReapBatch(std::vector<PendingFree> *batch) {
+  std::vector<PageRange> ranges;
+  for (const PendingFree &pf : *batch) {
+    if (pf.data_only || !pf.data_queued) ReapPages(pf, &ranges);
+  }
+  if (!ranges.empty()) {
+    const int drc = store_.DeletePageRanges(ranges);
+    if (drc != 0) {
+      reap_errors_++;
+      HLOG(kWarning, "single_fs {}: deleting the data of {} freed inode(s) "
+           "failed: {}", opt_.name, ranges.size(), drc);
+    }
+  }
+  std::vector<u64> done;
+  for (const PendingFree &pf : *batch) {
+    if (pf.data_only) continue;  // the items wait for write-back to pass W
+    std::vector<u64> blocks = pf.blocks;
+    if (pf.walk) WalkFreedBlocks(pf.ino, &blocks);
+    store_.DeleteItems(pf.ino, blocks);
+    reaped_++;
+    done.push_back(pf.ino);
+  }
   std::lock_guard<std::mutex> g(mu_);
-  freeing_.erase(pf.ino);
+  for (const u64 ino : done) freeing_.erase(ino);
 }
 
 void Fs::ReapLoop() {
+  // Frees taken per round: their pages and item slots go in few tasks.
+  constexpr size_t kReapBatch = 256;
   std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
     rcv_.wait(lk, [this] { return reaper_stop_ || !reap_queue_.empty(); });
     if (reap_queue_.empty()) return;  // stopping, nothing left
-    PendingFree pf = std::move(reap_queue_.front());
-    reap_queue_.pop_front();
+    std::vector<PendingFree> batch;
+    while (!reap_queue_.empty() && batch.size() < kReapBatch) {
+      batch.push_back(std::move(reap_queue_.front()));
+      reap_queue_.pop_front();
+    }
     lk.unlock();
-    ReapOne(pf);
+    ReapBatch(&batch);
     lk.lock();
   }
 }
@@ -512,6 +567,10 @@ void Fs::Loop() {
       }
     }
     if (cached_bytes_.load() > opt_.cache_bytes) {
+      // Files with unsynced data cannot leave (EvictableLocked): sync them
+      // so the budget holds even when nobody calls fsync.
+      const u64 ops = data_ops_.load();
+      if (ops > data_synced_.load()) (void)SyncAllData(ops, false);
       std::lock_guard<std::mutex> g(mu_);
       EvictLocked();
     }

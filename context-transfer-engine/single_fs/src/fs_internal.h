@@ -71,6 +71,9 @@ struct Fs::InodeEnt {
   bool ul_any = false;
   u64 ul_first = 0;
   u64 ul_last = 0;
+  /** Fs::data_ops_ after this file's last write: its data is durable once
+   *  a data sync that started at or after it succeeded (data_synced_). */
+  u64 data_seq = 0;
 };
 
 /** A directory block in memory. */
