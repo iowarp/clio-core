@@ -148,9 +148,10 @@ durability barrier. <code>MultiPutBlob</code> and the stream module are not
 used.</p>
 <ul>
   <li><strong>Data.</strong> A write is split per 1 MiB page; each piece is a
-  <code>PutBlob</code> of <code>&lt;inode&gt;.&lt;page&gt;</code> at its offset in the data tag. A read is
-  <code>GetBlobSize</code> plus <code>GetBlob</code>; a missing page or bytes
-  past the blob read as zeros.</li>
+  <code>PutBlob</code> of <code>&lt;inode&gt;.&lt;page&gt;</code> at its offset in the data tag. A read is one
+  <code>GetBlob</code>: bytes past the blob read as zeros. Only when it
+  fails as not found does a <code>GetBlobSize</code> tell a missing page (a
+  hole, zeros) from a failed read (<code>EIO</code>).</li>
   <li><strong>Size before bytes.</strong> An extending write first logs a
   Size record under the file's size lock. If the file may hold stray bytes
   past its size (after a crash), it first deletes the page blobs at or past

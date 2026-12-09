@@ -324,20 +324,17 @@ int Store::PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src) {
 
 int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
   const std::string name = PageName(ino, page);
+  // One call: the core (and the shm cache) return zeros past a blob's end.
+  const clio::run::u32 grc =
+      core_.GetBlob(data_, name, off, n, dst, 0, nullptr, PoolQuery::Local());
+  if (grc == 0) return 0;
+  if (grc != 1) return EIO;
+  // rc 1 is a missing blob (a hole) or a refused read: ask which.
   clio::run::u64 bsize = 0;
   const clio::run::u32 src =
       core_.GetBlobSize(data_, name, &bsize, PoolQuery::Local());
-  if (src == 1) {  // a hole
-    std::fill(dst, dst + n, 0);
-    return 0;
-  }
-  if (src != 0) return EIO;
-  const u64 avail = bsize > off ? std::min<u64>(n, bsize - off) : 0;
-  if (avail > 0 && core_.GetBlob(data_, name, off, avail, dst, 0, nullptr,
-                                 PoolQuery::Local()) != 0) {
-    return EIO;
-  }
-  std::fill(dst + avail, dst + n, 0);
+  if (src != 1) return EIO;  // the page exists: its read failed
+  std::fill(dst, dst + n, 0);
   return 0;
 }
 
