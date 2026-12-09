@@ -1339,6 +1339,20 @@ class IpcManager {
   u32 GetShmInShards() const { return shm_in_shards_; }
 
   /**
+   * Choose the inbound SHM ring for a request this thread is about to send
+   * (#1489). A thread keeps its ring while its previous request is still in
+   * flight, so its requests stay in order. A thread with nothing in flight
+   * picks the ring with the fewest of this process's requests in flight,
+   * the lowest index on a tie: a serial client keeps landing on ring 0,
+   * whose worker stays hot, and concurrent requests spread evenly. Keying
+   * by thread id instead sent a serial client's requests round all the
+   * rings and cost git rm 7%. Caller holds pending_futures_mutex_.
+   * @param net_key the request's key in pending_zmq_futures_
+   * @return the ring index, < shm_in_shards_
+   */
+  u32 PickShmShardLocked(size_t net_key);
+
+  /**
    * Shrink the inbound SHM shard count clients are told to use (#1489), when
    * it was chosen automatically. The scheduler calls this with the number of
    * workers that serve client requests: a shard owned by a network or GPU
@@ -2055,6 +2069,7 @@ class IpcManager {
   struct PendingClientFuture {
     Task *task = nullptr;  // waiter (task->fut_) + SetComplete()/SetNewData()
     unsigned long long submit_cyc = 0;  // CLIO_EVLAT c_e2e start (0 = off)
+    u32 shard = 0xffffffffu;  // #1489: inbound SHM ring it went to (SHM only)
   };
   // Pending futures (client-side, keyed by net_key)
   std::unordered_map<size_t, PendingClientFuture> pending_zmq_futures_;

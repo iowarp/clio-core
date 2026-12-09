@@ -90,19 +90,15 @@ Future<TaskT> IpcCpu2Cpu::SendIn(IpcManager *ipc,
 
   // Register for response matching. The raw pointer stays valid as long as the
   // returned Future (or a copy) is alive — the client holds it until Recv.
+  // issue #807 / #1489: pick one of the runtime's S inbound rings (see
+  // PickShmShardLocked), under the same lock that registers the request.
+  u32 shard = 0;
   {
     std::lock_guard<std::mutex> lock(ipc->pending_futures_mutex_);
+    shard = ipc->PickShmShardLocked(net_key);
     ipc->pending_zmq_futures_[net_key] = {task_ptr.get(),
-                                          clio::run::evlat::Now()};
+                                          clio::run::evlat::Now(), shard};
   }
-
-  // issue #807: shard across the runtime's S inbound rings. Key by this client
-  // thread's tid so a given thread always targets the same ring — preserves
-  // per-thread request order and keeps the ring's producer set stable (locality).
-  // Each shard ring has its own dedicated drain thread on the runtime, so this
-  // spreads both the MPSC-tail contention and the deserialize+route work.
-  u32 shards = ipc->shm_in_shards_ >= 1 ? ipc->shm_in_shards_ : 1;
-  u32 shard = static_cast<u32>(ctp::SystemInfo::GetTid()) % shards;
   ctp::lbm::ShmMpscTransport *conn = ipc->GetOrCreateShmConn(
       "clio-" + std::to_string(ipc->runtime_pid_) + "-shm-in-" +
       std::to_string(shard));
