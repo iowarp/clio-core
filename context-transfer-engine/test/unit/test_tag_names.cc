@@ -305,6 +305,47 @@ TEST_CASE("batched name ops (clio-fs style <leaf>/<inode> names)",
           std::set<std::string>({"e.txt/11", "f.txt/13"}));
 }
 
+TEST_CASE("large batches apply in slices, two at once (#1511)",
+          "[cte][tagnames][batch]") {
+  TagNameFixture fx;
+  // Each batch is far more than one slice of steps, and the two run at
+  // once: their slices interleave on the name lock, and neither may lose,
+  // repeat or misplace a step.
+  constexpr clio::run::u32 kPerBatch = 20000;
+  std::string a, b;
+  for (clio::run::u32 i = 0; i < kPerBatch; ++i) {
+    EncodeTagNameOp(&a, TagNameOp::kAddName, TagId(kMajor, 100000 + i), 0,
+                    "big_a_" + std::to_string(i) + "/x");
+    EncodeTagNameOp(&b, TagNameOp::kAddName, TagId(kMajor, 200000 + i), 0,
+                    "big_b_" + std::to_string(i) + "/x");
+  }
+  auto ta = CLIO_CTE_CLIENT->AsyncUpdateTagNames(a);
+  auto tb = CLIO_CTE_CLIENT->AsyncUpdateTagNames(b);
+  ta.Wait();
+  tb.Wait();
+  REQUIRE(ta->GetReturnCode() == 0);
+  REQUIRE(tb->GetReturnCode() == 0);
+  REQUIRE(ta->applied_ == kPerBatch);
+  REQUIRE(tb->applied_ == kPerBatch);
+  REQUIRE(Query("^big_a_[0-9]+/x$").size() == kPerBatch);
+  REQUIRE(Query("^big_b_[0-9]+/x$").size() == kPerBatch);
+  REQUIRE(NameOf(TagId(kMajor, 100000)) == "big_a_0/x");
+  REQUIRE(NameOf(TagId(kMajor, 200000 + kPerBatch - 1)) ==
+          "big_b_" + std::to_string(kPerBatch - 1) + "/x");
+  // Remove them all again in one batch: the slices apply in order.
+  std::string rm;
+  for (clio::run::u32 i = 0; i < kPerBatch; ++i) {
+    EncodeTagNameOp(&rm, TagNameOp::kRemoveName, TagId(kMajor, 100000 + i), 0,
+                    "big_a_" + std::to_string(i) + "/x");
+  }
+  auto tr = CLIO_CTE_CLIENT->AsyncUpdateTagNames(rm);
+  tr.Wait();
+  REQUIRE(tr->GetReturnCode() == 0);
+  REQUIRE(tr->applied_ == kPerBatch);
+  REQUIRE(Query("^big_a_[0-9]+/x$").empty());
+  REQUIRE(Query("^big_b_[0-9]+/x$").size() == kPerBatch);
+}
+
 namespace {
 
 /** Append one type-5 snapshot entry (name list of a tag) to `out`. */

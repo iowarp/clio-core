@@ -132,7 +132,7 @@ class RegexSearchEngine {
       // invalidates it, and Delete scrubs the postings first). This avoids
       // copying the (possibly long) key into every one of its trigram postings.
       const std::string *kp = &res.first->first;
-      std::vector<std::string> tg;
+      std::vector<uint32_t> tg;
       Trigrams(key, tg);
       for (const auto &t : tg) {
         index_[t].insert(kp);
@@ -150,7 +150,7 @@ class RegexSearchEngine {
     // Scrub the postings (by pointer) BEFORE erasing the entries_ node, so the
     // stored pointer never dangles.
     const std::string *kp = &it->first;
-    std::vector<std::string> tg;
+    std::vector<uint32_t> tg;
     Trigrams(key, tg);
     for (const auto &t : tg) {
       auto p = index_.find(t);
@@ -356,7 +356,7 @@ class RegexSearchEngine {
     // a superset of the true matches.
     const std::unordered_set<const std::string *> *smallest = nullptr;
     for (const auto &t : required) {
-      auto it = index_.find(t);
+      auto it = index_.find(PackTrigram(t.data()));
       if (it == index_.end()) {
         return false;
       }
@@ -367,7 +367,7 @@ class RegexSearchEngine {
     for (const std::string *kp : *smallest) {
       bool in_all = true;
       for (const auto &t : required) {
-        const auto &posting = index_.find(t)->second;
+        const auto &posting = index_.find(PackTrigram(t.data()))->second;
         if (posting.find(kp) == posting.end()) {
           in_all = false;
           break;
@@ -428,17 +428,34 @@ class RegexSearchEngine {
                    std::memory_order_relaxed);
   }
 
-  /** Append the unique overlapping trigrams of `s` to `out` (empty if <3). */
-  static void Trigrams(const std::string &s, std::vector<std::string> &out) {
+  /**
+   * One trigram as an index key: its three bytes packed into a word, so
+   * indexing a key allocates no strings (#1511).
+   * @param p the trigram's first byte (three are read)
+   * @return the packed trigram
+   */
+  static uint32_t PackTrigram(const char *p) {
+    return static_cast<uint32_t>(static_cast<unsigned char>(p[0])) |
+           static_cast<uint32_t>(static_cast<unsigned char>(p[1])) << 8 |
+           static_cast<uint32_t>(static_cast<unsigned char>(p[2])) << 16;
+  }
+
+  /**
+   * The unique overlapping trigrams of `s`, packed (empty if <3).
+   * @param s the key
+   * @param out receives the trigrams, sorted and unique
+   */
+  static void Trigrams(const std::string &s, std::vector<uint32_t> &out) {
     out.clear();
     if (s.size() < 3) {
       return;
     }
-    std::set<std::string> uniq;
+    out.reserve(s.size() - 2);
     for (size_t i = 0; i + 3 <= s.size(); ++i) {
-      uniq.insert(s.substr(i, 3));
+      out.push_back(PackTrigram(s.data() + i));
     }
-    out.assign(uniq.begin(), uniq.end());
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
   }
 
   /**
@@ -575,9 +592,9 @@ class RegexSearchEngine {
   }
 
   std::unordered_map<std::string, ValueT> entries_;
-  // trigram -> set of pointers to keys (owned by entries_). Pointers, not
-  // copies, to keep the index small for long keys.
-  std::unordered_map<std::string, std::unordered_set<const std::string *>>
+  // trigram (PackTrigram) -> set of pointers to keys (owned by entries_).
+  // Pointers, not copies, to keep the index small for long keys.
+  std::unordered_map<uint32_t, std::unordered_set<const std::string *>>
       index_;
   // Guards entries_ + index_: exclusive for mutators, shared for queries.
   mutable std::shared_mutex mtx_;

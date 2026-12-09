@@ -684,12 +684,7 @@ clio::run::TaskResume Runtime::NoteTagsWritten(const std::vector<TagId> &tags,
     // counted when they were absorbed, and counting them again would void
     // every fill that drained the log (the drain lands this very batch).
     if (count_local) view_.NoteLocalWrite();
-    std::set<std::pair<clio::run::u32, clio::run::u32>> seen;
-    for (const TagId &t : tags) {
-      if (t.IsNull() || !seen.insert({t.major_, t.minor_}).second) continue;
-      CLIO_CO_AWAIT(FanoutInvalidate(
-          t, std::string(wtc::kTagMetaName, wtc::kTagMetaNameLen)));
-    }
+    CLIO_CO_AWAIT(FanoutKeys(std::vector<BlobKey>(), tags));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -807,14 +802,9 @@ clio::run::TaskResume Runtime::InvalidateAfterForward(
         if (!t.IsNull()) view_.DropTagMeta(t.major_, t.minor_);
       }
     }
-    for (const BlobKey &k : blobs) {
-      CLIO_CO_AWAIT(FanoutInvalidate(TagId(k.major_, k.minor_), k.name_));
-    }
-    for (const TagId &t : tag_meta) {
-      if (t.IsNull()) continue;
-      CLIO_CO_AWAIT(FanoutInvalidate(
-          t, std::string(wtc::kTagMetaName, wtc::kTagMetaNameLen)));
-    }
+    // One batched fan-out for every key, not a round trip per key: a
+    // batch of published names carries thousands of tags (#1511).
+    CLIO_CO_AWAIT(FanoutKeys(blobs, tag_meta));
     CLIO_CO_AWAIT(DropTagDataEverywhere(tag_wide));
     {
       std::vector<TagId> written;

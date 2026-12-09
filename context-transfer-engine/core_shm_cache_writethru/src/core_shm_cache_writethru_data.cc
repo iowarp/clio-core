@@ -43,7 +43,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <clio_cte/core/blob_batch.h>
@@ -266,6 +269,39 @@ clio::run::TaskResume Runtime::FanoutInvalidate(const TagId &tag,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::FanoutKeys(const std::vector<BlobKey> &blobs,
+                                          const std::vector<TagId> &tags) {
+  CLIO_TASK_BODY_BEGIN
+  if (CLIO_IPC->GetNumHosts() > 1) {
+    std::vector<BlobKey> keys = blobs;
+    std::set<std::pair<clio::run::u32, clio::run::u32>> seen;
+    for (const TagId &t : tags) {
+      if (t.IsNull() || !seen.insert({t.major_, t.minor_}).second) continue;
+      keys.push_back(BlobKey{t.major_, t.minor_,
+                             std::string(wtc::kTagMetaName,
+                                         wtc::kTagMetaNameLen)});
+    }
+    if (!keys.empty()) CLIO_CO_AWAIT(FanoutBatched(std::move(keys)));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+namespace {
+/**
+ * A key's identity for duplicate checks in one invalidation lane.
+ * @param k the key
+ * @return major, minor and name packed into one string
+ */
+std::string LaneKeyId(const BlobKey &k) {
+  std::string id(8, '\0');
+  std::memcpy(&id[0], &k.major_, 4);
+  std::memcpy(&id[4], &k.minor_, 4);
+  id += k.name_;
+  return id;
+}
+}  // namespace
+
 clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
   CLIO_TASK_BODY_BEGIN
   {
@@ -277,17 +313,26 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
     std::vector<Wait> waits;
     {
       std::lock_guard<std::mutex> lk(inv_mtx_);
+      // Each lane's queued keys, as a set, built once per call: a batch of
+      // thousands of keys checked one by one against the queue was
+      // quadratic (#1511).
+      std::unordered_map<clio::run::u32, std::unordered_set<std::string>> ids;
       for (BlobKey &k : keys) {
         const clio::run::u32 home =
             HomeOf(TagId(k.major_, k.minor_), k.name_);
         InvLane &lane = inv_lanes_[home];
-        bool dup = false;
-        for (const BlobKey &p : lane.pending_) {
-          dup = dup || (p.major_ == k.major_ && p.minor_ == k.minor_ &&
-                        p.name_ == k.name_);
+        auto in = ids.try_emplace(home);
+        if (in.second) {
+          for (const BlobKey &p : lane.pending_) {
+            in.first->second.insert(LaneKeyId(p));
+          }
         }
-        if (!dup) lane.pending_.push_back(std::move(k));
-        waits.push_back(Wait{home, lane.open_seq_});
+        // One wait per lane is enough: every key of the lane leaves in the
+        // same batch (open_seq_ cannot move while inv_mtx_ is held).
+        if (in.second) waits.push_back(Wait{home, lane.open_seq_});
+        if (in.first->second.insert(LaneKeyId(k)).second) {
+          lane.pending_.push_back(std::move(k));
+        }
       }
     }
     auto *ipc = CLIO_IPC;

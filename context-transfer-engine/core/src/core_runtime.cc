@@ -6870,6 +6870,50 @@ bool IsCallerNameOp(TagNameOp op) {
 
 }  // namespace
 
+namespace {
+/** Longest a name-step slice holds tag_names_mu_ (and its worker), us. */
+constexpr double kNameStepSliceUs = 1000.0;
+/** Steps applied between clock reads inside a slice. */
+constexpr size_t kNameStepClockEvery = 16;
+/** Pause between slices, and between tries of a busy lock, us (> 0: a
+ *  yield(0) parks the task until a Future wakes it). */
+constexpr double kNameStepYieldUs = 20.0;
+}  // namespace
+
+clio::run::TaskResume Runtime::ApplyNameSteps(
+    const std::vector<TagNameOpRec> &steps, const std::vector<size_t> &idx,
+    std::vector<TagNameOpRec> *results) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    size_t k = 0;
+    while (k < idx.size()) {
+      // A worker never blocks here: a lock held by another worker's slice
+      // is retried after a yield, so neither worker stalls (#1511).
+      while (!tag_names_mu_.try_lock()) {
+        CLIO_CO_AWAIT(clio::run::yield(kNameStepYieldUs));
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      for (size_t n = 1; k < idx.size(); ++k, ++n) {
+        (*results)[idx[k]] = ApplyNameStep(steps[idx[k]]);
+        if (n % kNameStepClockEvery == 0 &&
+            std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - t0).count() >=
+                kNameStepSliceUs) {
+          ++k;
+          break;
+        }
+      }
+      tag_names_mu_.unlock();
+      if (k < idx.size()) CLIO_CO_AWAIT(clio::run::yield(kNameStepYieldUs));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
                                              std::vector<TagNameOpRec> *results) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -6909,10 +6953,7 @@ clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
           buf, clio::run::PoolQuery::DirectId(
                    static_cast<clio::run::ContainerId>(grp.first))));
     }
-    {
-      std::lock_guard<std::mutex> g(tag_names_mu_);
-      for (size_t i : local) (*results)[i] = ApplyNameStep(steps[i]);
-    }
+    if (!local.empty()) CLIO_CO_AWAIT(ApplyNameSteps(steps, local, results));
     for (size_t g = 0; g < futs.size(); ++g) {
       CLIO_CO_AWAIT(futs[g]);
       std::vector<TagNameOpRec> got;
@@ -7202,8 +7243,10 @@ clio::run::TaskResume Runtime::UpdateTagNames(
       CLIO_CO_AWAIT(RunNameOps(std::move(ops), &res));
     } else {
       // Steps another container sent here: this container holds their state.
-      std::lock_guard<std::mutex> g(tag_names_mu_);
-      for (const auto &r : ops) res.push_back(ApplyNameStep(r));
+      std::vector<size_t> all(ops.size());
+      for (size_t i = 0; i < all.size(); ++i) all[i] = i;
+      res.resize(ops.size());
+      CLIO_CO_AWAIT(ApplyNameSteps(ops, all, &res));
     }
     std::string out;
     clio::run::u32 applied = 0;

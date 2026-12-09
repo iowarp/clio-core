@@ -578,6 +578,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
   static constexpr clio::run::u32 kDropStripesPerYield = 4;
   /** DropTagsBlobs' yield between stripes (us): a plain yield, not a park. */
   static constexpr double kDropYieldUs = 1.0;
+  /**
+   * Fan out invalidations for many keys at once (one batch per home lane)
+   * and wait until every home has them: single blobs, plus each distinct
+   * tag's metadata entry.
+   * @param blobs single-blob keys
+   * @param tags tags whose metadata entry (kTagMetaName) is invalidated
+   */
+  clio::run::TaskResume FanoutKeys(const std::vector<BlobKey> &blobs,
+                                   const std::vector<TagId> &tags);
   /** Drop every node's cached blobs and metadata of these tags. */
   clio::run::TaskResume DropTagDataEverywhere(const std::vector<TagId> &tags);
   clio::run::TaskResume FanoutInvalidate(const TagId &tag,

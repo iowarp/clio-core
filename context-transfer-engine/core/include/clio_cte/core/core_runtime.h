@@ -531,7 +531,11 @@ public:
   void LogTagIdentity(const TagId &tag_id, const TagInfo &info);
 
   // ---- flat tag names (UpdateTagNames; see TagNameOp) ----
-  /** Serializes this container's name steps (no suspension inside). */
+  /**
+   * Serializes this container's name steps. Held only between suspensions,
+   * and by ApplyNameSteps for one time slice at a time; a worker never
+   * blocks on it there (a busy lock yields, #1511).
+   */
   std::mutex tag_names_mu_;
   /**
    * Apply one per-container name step (kBind ... kHomeNames) to this
@@ -540,6 +544,20 @@ public:
    * @return its result record (op_ = TagNameResult)
    */
   TagNameOpRec ApplyNameStep(const TagNameOpRec &r);
+  /**
+   * Apply some of a batch's steps here, in order, without holding a worker
+   * (#1511): tag_names_mu_ is taken only when free (a busy lock yields), held
+   * for at most kNameStepSliceUs of steps, and released with a yield between
+   * slices. Each step stays atomic under the lock; a batch as a whole was
+   * never ordered against another container's batch, so slices of two
+   * batches may interleave.
+   * @param steps the batch's steps
+   * @param idx indices into `steps` of the ones applied here, in order
+   * @param results receives result idx[k] for step idx[k] (sized by caller)
+   */
+  clio::run::TaskResume ApplyNameSteps(const std::vector<TagNameOpRec> &steps,
+                                       const std::vector<size_t> &idx,
+                                       std::vector<TagNameOpRec> *results);
   /**
    * Send per-container steps to the containers that hold their state: the
    * local group is applied inline, each remote group goes as one task.
