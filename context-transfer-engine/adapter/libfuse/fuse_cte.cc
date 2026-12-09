@@ -5106,6 +5106,9 @@ int cte_fuse_truncate(const char *path_in, cte_off_t size,
     if (drc == 0) drc = cfs->WaitSizeDrained(tr_tag);
     if (drc != 0) return -drc;
   }
+  // Pages the truncate zeroes are bytes a node holds unsynced, like a
+  // write's: open the file's unsynced window first (#1498).
+  clio::cte::filesystem::Client::UnsyncedNote(tr_tag);
   auto t = cfs->AsyncTruncate(
       std::string(path), static_cast<clio::run::u64>(size),
       tr_tag.IsNull() ? 0ULL

@@ -1288,6 +1288,21 @@ set_tests_properties(cte_fs_inode_table PROPERTIES
     LABELS "unit;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 
+# The fuse_cte fsync decision for a file's unsynced window under clock skew
+# between nodes (#1498): pure, no runtime.
+add_executable(test_fsync_window test_fsync_window.cc)
+target_include_directories(test_fsync_window PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include)
+target_link_libraries(test_fsync_window
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_fsync_window COMMAND test_fsync_window)
+set_tests_properties(cte_fsync_window PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+
 add_executable(test_cte_conditional_put test_cte_conditional_put.cc)
 target_include_directories(test_cte_conditional_put PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test)
