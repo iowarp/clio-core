@@ -159,6 +159,10 @@ void DefaultScheduler::DivideWorkers(WorkOrchestrator *work_orch) {
   IpcManager *ipc = CLIO_IPC;
   if (ipc) {
     ipc->SetNumSchedQueues(1);
+    // #1489: client requests go only to the pool workers' shards, never to
+    // the GPU or network workers', where they would queue behind peer
+    // traffic. The pool's first members are workers 0..n-1.
+    ipc->LimitShmInShards(static_cast<u32>(PoolSnapshot().size()));
   }
 
   int send_id = net_send_worker_ ? (int)net_send_worker_->GetId() : -1;

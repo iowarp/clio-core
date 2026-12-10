@@ -1339,6 +1339,31 @@ class IpcManager {
   u32 GetShmInShards() const { return shm_in_shards_; }
 
   /**
+   * Choose the inbound SHM ring for a request this thread is about to send
+   * (#1489). A thread keeps its ring while its previous request is still in
+   * flight, so its requests stay in order. A thread with nothing in flight
+   * picks the ring with the fewest of this process's requests in flight,
+   * the lowest index on a tie: a serial client keeps landing on ring 0,
+   * whose worker stays hot, and concurrent requests spread evenly. Keying
+   * by thread id instead sent a serial client's requests round all the
+   * rings and cost git rm 7%. Caller holds pending_futures_mutex_.
+   * @param net_key the request's key in pending_zmq_futures_
+   * @return the ring index, < shm_in_shards_
+   */
+  u32 PickShmShardLocked(size_t net_key);
+
+  /**
+   * Shrink the inbound SHM shard count clients are told to use (#1489), when
+   * it was chosen automatically. The scheduler calls this with the number of
+   * workers that serve client requests: a shard owned by a network or GPU
+   * worker waits behind that worker's peer traffic. The rings past the new
+   * count stay allocated and simply go unused. A count set in the config or
+   * by CLIO_SHM_IN_SHARDS is left as configured.
+   * @param max_shards workers 0..max_shards-1 drain client shards (>= 1)
+   */
+  void LimitShmInShards(u32 max_shards);
+
+  /**
    * Get or create a dial-back connection for returning a response to a client.
    *
    * Dial-back connections live in their own LRU-bounded table, separate from
@@ -1805,6 +1830,9 @@ class IpcManager {
   // GetShmInShards(); on a client it is learned from ClientConnect and selects
   // which shard (clio-<pid>-shm-in-<k>) a request is sent to.
   u32 shm_in_shards_ = 1;
+  // #1489: shm_in_shards_ was the automatic default (one per worker), so the
+  // scheduler may lower it to the workers that serve clients.
+  bool shm_in_shards_auto_ = false;
 
   // Monotonic counter, set from epoch nanos at init
   std::atomic<u64> server_generation_{0};
@@ -2041,6 +2069,7 @@ class IpcManager {
   struct PendingClientFuture {
     Task *task = nullptr;  // waiter (task->fut_) + SetComplete()/SetNewData()
     unsigned long long submit_cyc = 0;  // CLIO_EVLAT c_e2e start (0 = off)
+    u32 shard = 0xffffffffu;  // #1489: inbound SHM ring it went to (SHM only)
   };
   // Pending futures (client-side, keyed by net_key)
   std::unordered_map<size_t, PendingClientFuture> pending_zmq_futures_;

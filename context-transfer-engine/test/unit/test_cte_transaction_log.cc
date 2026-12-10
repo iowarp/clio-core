@@ -182,6 +182,65 @@ TEST_CASE("TransactionLog - ExtendBlob roundtrip with blocks", "[cte][txnlog]") 
   TxnRemove(path);
 }
 
+TEST_CASE("TransactionLog - ExtendBlobTail roundtrip", "[cte][txnlog]") {
+  // #1488: a put that changed only the end of a layout logs that end.
+  std::string path = TxnTempFile("txn_extend_blob_tail");
+  TxnRemove(path);
+
+  TransactionLog log;
+  log.Open(path, 4096);
+
+  TxnExtendBlobTail txn;
+  txn.tag_major_ = 5;
+  txn.tag_minor_ = 6;
+  txn.blob_name_ = "d.0";
+  txn.first_ = 107;
+  txn.prefix_bytes_ = 438272;
+  txn.wall_ns_ = 1759800000987654321ULL;
+  TxnExtendBlobBlock blk;
+  blk.bdev_major_ = 600;
+  blk.bdev_minor_ = 3;
+  blk.target_query_ = clio::run::PoolQuery::Local();
+  blk.target_offset_ = 1u << 20;
+  blk.size_ = 3500;
+  txn.blocks_.push_back(blk);
+  log.Log(TxnType::kExtendBlobTail, txn);
+  // A truncating put: no blocks after first_.
+  TxnExtendBlobTail cut = txn;
+  cut.first_ = 2;
+  cut.blocks_.clear();
+  log.Log(TxnType::kExtendBlobTail, cut);
+  log.Sync();
+
+  auto entries = log.Load();
+  REQUIRE(entries.size() == 2);
+  REQUIRE(entries[0].type_ == TxnType::kExtendBlobTail);
+  TxnExtendBlobTail out =
+      TransactionLog::DeserializeExtendBlobTail(entries[0].payload_);
+  REQUIRE(out.tag_major_ == 5);
+  REQUIRE(out.tag_minor_ == 6);
+  REQUIRE(out.blob_name_ == "d.0");
+  REQUIRE(out.first_ == 107);
+  REQUIRE(out.prefix_bytes_ == 438272);
+  REQUIRE(out.wall_ns_ == 1759800000987654321ULL);
+  REQUIRE(out.blocks_.size() == 1);
+  REQUIRE(out.blocks_[0].bdev_major_ == 600);
+  REQUIRE(out.blocks_[0].bdev_minor_ == 3);
+  REQUIRE(out.blocks_[0].target_offset_ == (1u << 20));
+  REQUIRE(out.blocks_[0].size_ == 3500);
+  REQUIRE(std::memcmp(&out.blocks_[0].target_query_, &blk.target_query_,
+                      sizeof(clio::run::PoolQuery)) == 0);
+  // The record is far smaller than the full layout it stands for.
+  REQUIRE(entries[0].payload_.size() < 200);
+  TxnExtendBlobTail out2 =
+      TransactionLog::DeserializeExtendBlobTail(entries[1].payload_);
+  REQUIRE(out2.first_ == 2);
+  REQUIRE(out2.blocks_.empty());
+
+  log.Close();
+  TxnRemove(path);
+}
+
 TEST_CASE("TransactionLog - ExtendReplica roundtrip", "[cte][txnlog]") {
   // issue #886: the record that persists a replica's block layout between the
   // replica write that produced it and the next metadata flush. A separate

@@ -1341,6 +1341,7 @@ bool IpcManager::ServerInitShm() {
       // would have no consumer and its clients would hang.
       u32 nworkers = CLIO_CONFIG_MANAGER->GetNumThreads();
       u32 shards = CLIO_CONFIG_MANAGER->GetShmInShards();
+      shm_in_shards_auto_ = (shards == 0);
       if (shards == 0 || shards > nworkers) shards = nworkers;
       if (shards < 1) shards = 1;
       shm_in_shards_ = shards;
@@ -1369,6 +1370,51 @@ bool IpcManager::ServerInitShm() {
   } catch (const std::exception &e) {
     return false;
   }
+}
+
+namespace {
+/** Per-thread inbound ring choice (#1489): the ring and the request last sent
+ *  on it, whose completion frees the thread to pick again. */
+struct ShmShardChoice {
+  u32 shard = 0;
+  size_t last_key = 0;
+  bool have_last = false;
+};
+thread_local ShmShardChoice tl_shm_shard;
+}  // namespace
+
+u32 IpcManager::PickShmShardLocked(size_t net_key) {
+  const u32 shards = shm_in_shards_ >= 1 ? shm_in_shards_ : 1;
+  ShmShardChoice &c = tl_shm_shard;
+  const bool busy = c.have_last && c.shard < shards &&
+                    pending_zmq_futures_.count(c.last_key) != 0;
+  if (!busy) {
+    // Least-loaded ring. The map holds this process's in-flight requests
+    // (tens at most), so a scan per send is cheap next to the send itself.
+    u32 load[64] = {};
+    const u32 n = shards < 64 ? shards : 64;
+    for (const auto &kv : pending_zmq_futures_) {
+      if (kv.second.shard < n) ++load[kv.second.shard];
+    }
+    u32 best = 0;
+    for (u32 k = 1; k < n; ++k) {
+      if (load[k] < load[best]) best = k;
+    }
+    c.shard = best;
+  }
+  c.last_key = net_key;
+  c.have_last = true;
+  return c.shard;
+}
+
+void IpcManager::LimitShmInShards(u32 max_shards) {
+  if (!shm_in_shards_auto_ || max_shards < 1 ||
+      max_shards >= shm_in_shards_) {
+    return;
+  }
+  HLOG(kInfo, "SHM ingest: clients use {} of {} inbound ring(s), one per "
+       "task worker", max_shards, shm_in_shards_);
+  shm_in_shards_ = max_shards;
 }
 
 bool IpcManager::ClientInitShm() {

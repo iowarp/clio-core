@@ -69,6 +69,7 @@ extern "C" void clio_cte_locate_register(
 #include <chrono>
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -200,6 +201,59 @@ inline bool TracePutEnv() {
     return e != nullptr && e[0] != '\0' && e[0] != '0';
   }();
   return v;
+}
+
+/**
+ * CLIO_CTE_WAL_FULL_LAYOUT=1: log every put's whole block layout
+ * (kExtendBlob), as before #1488, instead of only the blocks it changed.
+ * For A/B measurement of the WAL volume.
+ * @return true when the full-layout records are forced
+ */
+inline bool TailWalDisabled() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_CTE_WAL_FULL_LAYOUT");
+    return e != nullptr && e[0] == '1';
+  }();
+  return v;
+}
+
+/**
+ * Test hook (#1513): whether to SIGKILL this runtime once a delete or shrink
+ * of `blob_name` has returned its blocks to the bdev -- the point at which
+ * the WAL record dropping them must already be written. Armed while the file
+ * named by CLIO_TEST_KILL_AFTER_FREE_FILE exists; its first line, if not
+ * empty, is an ECMAScript regex the blob's name must match. Unset: one
+ * cached getenv. Callers also require a durable block among those freed
+ * (a volatile one is dropped on restart, so its free is no crash point).
+ * @param blob_name the blob whose blocks are about to be freed
+ * @return true if KillAfterFree must run after the free
+ */
+static bool KillAfterFreeArmed(const std::string &blob_name) {
+  static const char *path = [] {
+    const char *e = std::getenv("CLIO_TEST_KILL_AFTER_FREE_FILE");
+    return (e != nullptr && *e != '\0') ? e : nullptr;
+  }();
+  if (path == nullptr) return false;
+  std::ifstream in(path);
+  if (!in.is_open()) return false;
+  std::string pattern;
+  std::getline(in, pattern);
+  return pattern.empty() || std::regex_search(blob_name, std::regex(pattern));
+}
+
+/**
+ * Test hook (#1513): SIGKILL this runtime (see KillAfterFreeArmed).
+ * @param blob_name the blob whose blocks were just freed, for the log
+ */
+[[noreturn]] static void KillAfterFree(const std::string &blob_name) {
+  HLOG(kError, "CLIO_TEST_KILL_AFTER_FREE_FILE: killing the runtime after "
+       "freeing blob '{}'", blob_name);
+#if defined(SIGKILL)
+  std::raise(SIGKILL);
+  std::abort();
+#else
+  std::_Exit(137);  // no SIGKILL (Windows)
+#endif
 }
 
 /**
@@ -2595,6 +2649,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // the last block's index and its start offset in the blob (blocks' sizes sum
     // to old_blob_size, so the last block starts at old_blob_size - its size).
     const size_t old_num_blocks = blob_info_ptr->blocks_.size();
+    // #1488: the layout before this put, so the WAL logs only what changed.
+    const std::vector<WalBlockKey> wal_before =
+        (!task->context_.emulate_ && !blob_txn_logs_.empty())
+            ? WalLayoutKeys(blob_info_ptr->blocks_)
+            : std::vector<WalBlockKey>();
     const clio::run::u64 old_last_blk_size =
         (old_num_blocks > 0)
             ? blob_info_ptr->blocks_[old_num_blocks - 1].size_
@@ -2616,10 +2675,15 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // in the first place.
     const auto pi_ext0 = std::chrono::steady_clock::now();
     const unsigned long long ev_al0 = clio::run::evlat::Now();  // pb_alloc
+    // Emulated puts write no data and log no layout (#747), so their
+    // replace-shrink logs none either.
+    const BlobWalKey put_wal_key{tag_id, &blob_name};
     CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, task->flags_, offset, size,
                                  blob_score,
                                  task->context_.min_persistence_level_,
-                                 task->context_.preallocate_, alloc_result));
+                                 task->context_.preallocate_, alloc_result,
+                                 task->context_.emulate_ ? nullptr
+                                                         : &put_wal_key));
     clio::run::evlat::Span(clio::run::evlat::kPbAlloc, ev_al0,
                            clio::run::evlat::Now());
     const auto pi_ext1 = std::chrono::steady_clock::now();
@@ -2823,25 +2887,13 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // Skipped in emulation mode (issue #747): emulated puts are training
     // traffic, not recoverable state — no data was written, so replaying
     // their block layout after a crash would resurrect garbage.
+    // Only the blocks from the first one this put changed (#1488); the
+    // whole layout when that is the first block.
     if (!task->context_.emulate_ && !blob_txn_logs_.empty() &&
         !blob_info_ptr->blocks_.empty()) {
-      clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
-      TxnExtendBlob txn;
-      txn.wall_ns_ = GetWallTimeNs();  // a put changed the content (#796)
-      txn.tag_major_ = tag_id.major_;
-      txn.tag_minor_ = tag_id.minor_;
-      txn.blob_name_ = blob_name;
-      for (const auto &blk : blob_info_ptr->blocks_) {
-        TxnExtendBlobBlock tb;
-        tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
-        tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
-        tb.target_query_ = blk.target_query_;
-        tb.target_offset_ = blk.target_offset_;
-        tb.size_ = blk.size_;
-        txn.new_blocks_.push_back(tb);
-      }
-      blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob,
-                                                       txn);
+      LogPutLayout(tag_id, blob_name, *blob_info_ptr,
+                   FirstChangedBlock(wal_before, blob_info_ptr->blocks_),
+                   GetWallTimeNs());  // a put changed the content (#796)
       if (TracePutEnv()) {
         HLOG(kInfo, "[TRACE-PUT] wal blob='{}' off={} size={} nblocks={} size_now={} tok={}",
              blob_name, offset, size, blob_info_ptr->blocks_.size(),
@@ -4131,9 +4183,26 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
         while (blob_info.HasReadPins()) {
           CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
         }
-        clio::run::u32 free_rc = 0;
-        CLIO_CO_AWAIT(FreeAllBlobBlocks(blob_info, free_rc));
+        // Empty the primary and log kClearBlob BEFORE the free (#1513): a
+        // free is durable at once in the bdev's allocator log, and a record
+        // logged after it could be lost to a kill, replaying the primary
+        // onto extents another blob was given.
+        BlobInfo old_primary;
+        old_primary.blocks_ = std::move(blob_info.blocks_);
+        blob_info.blocks_.clear();
+        blob_info.total_size_cache_ = 0;
         blob_info.BumpPlacementGen();
+        if (!blob_txn_logs_.empty()) {
+          clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+          TxnClearBlob txn;
+          txn.tag_major_ = tag_id.major_;
+          txn.tag_minor_ = tag_id.minor_;
+          txn.blob_name_ = blob_name;
+          blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kClearBlob,
+                                                           txn);
+        }
+        clio::run::u32 free_rc = 0;
+        CLIO_CO_AWAIT(FreeAllBlobBlocks(old_primary, free_rc));
         if (blob_info.score_ != new_score) snapshot_dirty_.store(true);
         blob_info.score_ = new_score;
         // The primary's bytes leave the tag (same bookkeeping as DelBlob):
@@ -4148,17 +4217,8 @@ clio::run::TaskResume Runtime::ReorganizeBlobInternal(
             }
           }
         }
-        // WAL: kClearBlob replays as "primary emptied"; the replica records
-        // replay separately and rebuild the persistent copies.
-        if (!blob_txn_logs_.empty()) {
-          clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
-          TxnClearBlob txn;
-          txn.tag_major_ = tag_id.major_;
-          txn.tag_minor_ = tag_id.minor_;
-          txn.blob_name_ = blob_name;
-          blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kClearBlob,
-                                                           txn);
-        }
+        // (kClearBlob, logged above, replays as "primary emptied"; the
+        // replica records replay separately and rebuild the copies.)
         HLOG(kDebug,
              "ReorganizeBlob: dropped primary of blob={} (new_score={} < "
              "persistent replica score {})",
@@ -5262,13 +5322,24 @@ clio::run::TaskResume Runtime::DeleteBlobsPlanned(
       }
       CollectBlobBlocks(*info, &free_plan);
     }
+    // Unpublish and WAL-log every blob BEFORE its blocks go back: the bdev
+    // logs a free at once, and a kill between that free and a later delete
+    // record replayed the blob onto extents another blob then took (#1513).
+    const Entry *kill_hook = nullptr;  // test hook (#1513)
+    for (Entry &e : plan) {
+      if (kill_hook == nullptr && KillAfterFreeArmed(e.name_) &&
+          HasDurableBlock(e.info_->blocks_)) {
+        kill_hook = &e;
+      }
+      FinishBlobDelete(e.tag_, e.name_, *e.info_, e.size_);
+    }
     // ONE FreeBlocks per pool for every blob of the plan.
     CLIO_CO_AWAIT(FreeBlocksByPool(free_plan));
+    if (kill_hook != nullptr) KillAfterFree(kill_hook->name_);
     for (Entry &e : plan) {
       e.info_->blocks_.clear();
       e.info_->total_size_cache_ = 0;
       e.info_->BumpPlacementGen();
-      FinishBlobDelete(e.tag_, e.name_, *e.info_, e.size_);
     }
     if (deleted != nullptr) *deleted = static_cast<clio::run::u32>(plan.size());
     // Guards release (drain, then write tokens) as the scope ends.
@@ -5416,18 +5487,23 @@ clio::run::TaskResume Runtime::DelBlob(clio::run::shared_ptr<DelBlobTask> &task)
       rep.total_size_cache_ = 0;
     }
 
-    // Step 2.5: Free all blocks back to their targets before removing blob.
+    // Step 2.5: unpublish the blob and log its delete, THEN free its blocks.
+    // The bdev records a free at once (its allocator log survives a kill), so
+    // the delete record must already be there: logged after, a kill in
+    // between replayed the blob onto extents the next allocation took --
+    // another file's page read back as this one's (#1513). Killed after the
+    // log and before the free, the extents only leak.
+    const bool kill_hook = KillAfterFreeArmed(blob_name) &&
+                           HasDurableBlock(blob_info_ptr->blocks_);
+    FinishBlobDelete(tag_id, blob_name, *blob_info_ptr, blob_size);
     clio::run::u32 free_result = 0;
     CLIO_CO_AWAIT(FreeAllBlobBlocks(*blob_info_ptr, free_result));
     if (free_result != 0) {
       HLOG(kWarning,
-           "Failed to free some blocks for blob={}, continuing with deletion",
+           "Failed to free some blocks for blob={}; the blob is deleted",
            blob_name);
-      // Continue with deletion even if freeing fails to avoid orphaned blob
-      // entries
     }
-
-    FinishBlobDelete(tag_id, blob_name, *blob_info_ptr, blob_size);
+    if (kill_hook) KillAfterFree(blob_name);
 
     // Success
     task->return_code_ = 0;
@@ -5943,8 +6019,9 @@ clio::run::TaskResume Runtime::TruncateBlob(clio::run::shared_ptr<TruncateBlobTa
     // path drains in-flight readers itself before freeing dropped extents
     // (issue #753, reader half) — see ResizeBlob.
     clio::run::u32 resize_result = 0;
+    const BlobWalKey wal_key{tag_id, &blob_name};
     CLIO_CO_AWAIT(ResizeBlob(*blob_info_ptr, new_size, blob_score,
-                        resize_result, 0));
+                        resize_result, 0, nullptr, &wal_key));
     if (resize_result != 0) {
       task->return_code_ = 10 + resize_result;
       CLIO_CO_RETURN;
@@ -7963,6 +8040,78 @@ void Runtime::LogBlobLayout(const TagId &tag_id, const std::string &blob_name,
   blob_txn_logs_[wid % blob_txn_logs_.size()]->Log(TxnType::kExtendBlob, txn);
 }
 
+std::vector<WalBlockKey> Runtime::WalLayoutKeys(
+    const clio::run::priv::vector<BlobBlock> &blocks) {
+  std::vector<WalBlockKey> keys;
+  keys.reserve(blocks.size());
+  for (const auto &blk : blocks) {
+    WalBlockKey k;
+    k.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    k.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    k.target_offset_ = blk.target_offset_;
+    k.size_ = blk.size_;
+    keys.push_back(k);
+  }
+  return keys;
+}
+
+size_t Runtime::FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after) {
+  const size_t n = std::min(before.size(), after.size());
+  for (size_t i = 0; i < n; ++i) {
+    const WalBlockKey &b = before[i];
+    const BlobBlock &a = after[i];
+    if (b.bdev_major_ != a.bdev_client_.pool_id_.major_ ||
+        b.bdev_minor_ != a.bdev_client_.pool_id_.minor_ ||
+        b.target_offset_ != a.target_offset_ || b.size_ != a.size_) {
+      return i;
+    }
+  }
+  return n;
+}
+
+void Runtime::LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                           const BlobInfo &blob_info, size_t first,
+                           clio::run::u64 wall_ns) {
+  if (blob_txn_logs_.empty()) return;
+  const clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+  TransactionLog *log = blob_txn_logs_[wid % blob_txn_logs_.size()].get();
+  const auto to_txn_block = [](const BlobBlock &blk) {
+    TxnExtendBlobBlock tb;
+    tb.bdev_major_ = blk.bdev_client_.pool_id_.major_;
+    tb.bdev_minor_ = blk.bdev_client_.pool_id_.minor_;
+    tb.target_query_ = blk.target_query_;
+    tb.target_offset_ = blk.target_offset_;
+    tb.size_ = blk.size_;
+    return tb;
+  };
+  const auto &blocks = blob_info.blocks_;
+  first = std::min(first, blocks.size());
+  if (first == 0 || TailWalDisabled()) {
+    TxnExtendBlob txn;
+    txn.wall_ns_ = wall_ns;
+    txn.tag_major_ = tag_id.major_;
+    txn.tag_minor_ = tag_id.minor_;
+    txn.blob_name_ = blob_name;
+    txn.new_blocks_.reserve(blocks.size());
+    for (const auto &blk : blocks) txn.new_blocks_.push_back(to_txn_block(blk));
+    log->Log(TxnType::kExtendBlob, txn);
+    return;
+  }
+  TxnExtendBlobTail txn;
+  txn.wall_ns_ = wall_ns;
+  txn.tag_major_ = tag_id.major_;
+  txn.tag_minor_ = tag_id.minor_;
+  txn.blob_name_ = blob_name;
+  txn.first_ = static_cast<clio::run::u32>(first);
+  for (size_t i = 0; i < first; ++i) txn.prefix_bytes_ += blocks[i].size_;
+  txn.blocks_.reserve(blocks.size() - first);
+  for (size_t i = first; i < blocks.size(); ++i) {
+    txn.blocks_.push_back(to_txn_block(blocks[i]));
+  }
+  log->Log(TxnType::kExtendBlobTail, txn);
+}
+
 clio::run::TaskResume Runtime::SyncTag(
     clio::run::shared_ptr<SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -8743,6 +8892,9 @@ void Runtime::ReplayTransactionLogs() {
       case TxnType::kExtendBlob:
         ApplyWalExtendBlob(rec.payload_, blobs_replayed);
         break;
+      case TxnType::kExtendBlobTail:
+        ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
+        break;
       case TxnType::kExtendReplica:
         ApplyWalExtendReplica(rec.payload_, blobs_replayed);
         break;
@@ -9054,6 +9206,76 @@ void Runtime::ApplyWalExtendBlob(const std::vector<char> &payload,
            "after offset {}", composite_key, volatile_dropped, lost_bytes,
            blob_info_ptr->GetTotalSize());
     }
+  }
+  blobs_replayed++;
+}
+
+void Runtime::ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                                     clio::run::u32 &blobs_replayed) {
+  auto txn = TransactionLog::DeserializeExtendBlobTail(payload);
+  TagId tag_id{txn.tag_major_, txn.tag_minor_};
+  std::string composite_key = std::to_string(tag_id.major_) + "." +
+                              std::to_string(tag_id.minor_) + "." +
+                              txn.blob_name_;
+  std::shared_ptr<BlobInfo> blob_info_ptr =
+      tag_blob_name_to_info_.get(composite_key);
+  if (!blob_info_ptr) {
+    // Same as kExtendBlob: replay never depends on which record of a blob
+    // the merge applied first.
+    BlobInfo fresh;
+    fresh.blob_name_ = txn.blob_name_;
+    tag_blob_name_to_info_.insert_or_assign(
+        composite_key, std::make_shared<BlobInfo>(fresh));
+    BlobIndexAdd(composite_key);
+    blob_info_ptr = tag_blob_name_to_info_.get(composite_key);
+  }
+  if (!blob_info_ptr) {
+    blobs_replayed++;
+    return;
+  }
+  auto &blocks = blob_info_ptr->blocks_;
+  clio::run::u64 lost_bytes = 0;
+  if (blocks.size() < txn.first_) {
+    // The prefix this record keeps is not all here: a volatile block before
+    // it was dropped (kExtendBlob kept the prefix up to it), so nothing past
+    // what survived can keep its offset (#1163). A later full or tail record
+    // that starts at or before blocks.size() recomputes this.
+    clio::run::u64 kept = 0;
+    for (const auto &b : blocks) kept += b.size_;
+    lost_bytes = txn.prefix_bytes_ > kept ? txn.prefix_bytes_ - kept : 0;
+    for (const auto &tb : txn.blocks_) lost_bytes += tb.size_;
+  } else {
+    // Positional: keep [0, first_), replace the rest. Idempotent, so a
+    // snapshot that already holds this layout replays it unchanged.
+    while (blocks.size() > txn.first_) blocks.pop_back();
+    for (const auto &tb : txn.blocks_) {
+      clio::run::PoolId bdev_pool_id(tb.bdev_major_, tb.bdev_minor_);
+      bool is_volatile = false;
+      {
+        clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+        TargetInfo *tinfo = registered_targets_.find(bdev_pool_id);
+        is_volatile = tinfo != nullptr &&
+                      tinfo->persistence_level_ ==
+                          clio::run::bdev::PersistenceLevel::kVolatile;
+      }
+      if (is_volatile || lost_bytes != 0) {
+        lost_bytes += tb.size_;
+        continue;
+      }
+      clio::run::bdev::Client bdev_client(bdev_pool_id);
+      blocks.push_back(BlobBlock(bdev_client, tb.target_query_,
+                                 tb.target_offset_, tb.size_));
+    }
+  }
+  blob_info_ptr->RecomputeTotalSize();
+  blob_info_ptr->SetRestoreLoss(lost_bytes);
+  blob_info_ptr->last_modified_ = std::max(blob_info_ptr->last_modified_,
+                                           WallToSteadyNs(txn.wall_ns_));
+  if (lost_bytes != 0) {
+    NoteRestoreLoss(lost_bytes);
+    HLOG(kDebug, "WAL replay: blob {} lost {} byte(s) after offset {} "
+         "(tail record from block {})", composite_key, lost_bytes,
+         blob_info_ptr->GetTotalSize(), txn.first_);
   }
   blobs_replayed++;
 }
@@ -9606,14 +9828,14 @@ clio::run::TaskResume Runtime::PlaceBlobBytesOnce(
     BlobInfo &blob_info, clio::run::u32 put_flags, clio::run::u64 offset,
     clio::run::u64 size, float blob_score, int min_persistence_level,
     clio::run::u64 preallocate, clio::run::u32 &error_code,
-    clio::run::u64 &shortfall) {
+    clio::run::u64 &shortfall, const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   if (put_flags & kCtePutReplace) {
     CLIO_CO_AWAIT(ResizeBlob(blob_info, offset + size, blob_score, error_code,
-                             min_persistence_level, &shortfall));
+                             min_persistence_level, &shortfall, wal_key));
   } else if (offset + size > blob_info.GetTotalSize()) {
     // LEVEL COLLAPSE. ExtendBlob's first statement is exactly this comparison,
     // returning untouched when the write fits inside the current size -- but
@@ -9655,7 +9877,8 @@ void Runtime::NoteMakeRoomResult(clio::run::u64 gen, clio::run::u64 reclaimed) {
 clio::run::TaskResume Runtime::PlaceBlobBytes(
     BlobInfo &blob_info, clio::run::u32 put_flags, clio::run::u64 offset,
     clio::run::u64 size, float blob_score, int min_persistence_level,
-    clio::run::u64 preallocate, clio::run::u32 &error_code) {
+    clio::run::u64 preallocate, clio::run::u32 &error_code,
+    const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -9664,7 +9887,8 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   error_code = 0;
   CLIO_CO_AWAIT(PlaceBlobBytesOnce(blob_info, put_flags, offset, size,
                                    blob_score, min_persistence_level,
-                                   preallocate, error_code, shortfall));
+                                   preallocate, error_code, shortfall,
+                                   wal_key));
 
   // Placement failed. Make room and try once more, by reclaiming EXPENDABLE
   // bytes and only those: CTE core also stores blobs that ARE the data, and
@@ -9726,7 +9950,8 @@ clio::run::TaskResume Runtime::PlaceBlobBytes(
   shortfall = 0;
   CLIO_CO_AWAIT(PlaceBlobBytesOnce(blob_info, put_flags, offset, size,
                                    blob_score, min_persistence_level,
-                                   preallocate, error_code, shortfall));
+                                   preallocate, error_code, shortfall,
+                                   wal_key));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -10265,7 +10490,9 @@ clio::run::TaskResume Runtime::RollbackFailedPut(BlobInfo &blob_info,
     CLIO_CO_RETURN;
   }
   clio::run::u32 shrink_rc = 0;
-  CLIO_CO_AWAIT(ResizeBlob(blob_info, old_size, blob_score, shrink_rc));
+  const BlobWalKey wal_key{tag_id, &blob_name};
+  CLIO_CO_AWAIT(ResizeBlob(blob_info, old_size, blob_score, shrink_rc, 0,
+                           nullptr, &wal_key));
   if (shrink_rc != 0) {
     HLOG(kError,
          "PutBlob rollback: could not shrink blob '{}' from {} to {} bytes "
@@ -10450,10 +10677,18 @@ void Runtime::LogReplicaLayout(const TagId &tag_id,
                                                    txn);
 }
 
+bool Runtime::IsDurablePool(const clio::run::PoolId &pool_id) {
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  TargetInfo *tinfo = registered_targets_.find(pool_id);
+  return tinfo != nullptr && tinfo->persistence_level_ !=
+                                 clio::run::bdev::PersistenceLevel::kVolatile;
+}
+
 clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 new_size,
                                     float blob_score, clio::run::u32 &error_code,
                                     int min_persistence_level,
-                                    clio::run::u64 *shortfall) {
+                                    clio::run::u64 *shortfall,
+                                    const BlobWalKey *wal_key) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -10514,6 +10749,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
 
   std::vector<BlobBlock> keep;
   std::vector<BlobBlock> drop;
+  bool trimmed = false;  // the last kept block was cut short
   clio::run::u64 block_start = 0;
   for (size_t i = 0; i < blob_info.blocks_.size(); ++i) {
     BlobBlock blk = blob_info.blocks_[i];
@@ -10522,6 +10758,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       drop.push_back(blk);  // entirely beyond the new end
     } else if (block_end > new_size) {
       blk.size_ = new_size - block_start;  // boundary block: trim
+      trimmed = true;
       keep.push_back(blk);
     } else {
       keep.push_back(blk);
@@ -10541,6 +10778,18 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
   // so the O(1) size cache is precisely new_size.
   blob_info.total_size_cache_ = new_size;
   blob_info.NoteTruncated(new_size);  // lost bytes past the cut are discarded
+  // #1513: the kept layout reaches the WAL before the dropped blocks are
+  // freed. A free is durable at once in the bdev's allocator log; were the
+  // caller's record (logged after this returns) lost to a kill, replay would
+  // restore the old layout over extents another blob has since been given.
+  // Only the tail changed (#1488): the blocks before the cut are as logged.
+  if (wal_key != nullptr && !drop.empty()) {
+    LogPutLayout(wal_key->tag_id_, *wal_key->blob_name_, blob_info,
+                 trimmed ? keep.size() - 1 : keep.size(), GetWallTimeNs());
+  }
+  const bool kill_hook = !drop.empty() &&
+                         KillAfterFreeArmed(blob_info.blob_name_.str()) &&
+                         HasDurableBlock(drop);
 
   // Free the dropped blocks, grouped by pool, and credit remaining_space_
   // (mirrors FreeAllBlobBlocks).
@@ -10591,6 +10840,7 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       }
     }
   }
+  if (kill_hook) KillAfterFree(blob_info.blob_name_.str());
   error_code = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

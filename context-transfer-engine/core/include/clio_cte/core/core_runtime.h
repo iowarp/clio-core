@@ -91,6 +91,26 @@ struct CowCopyLink {
 };
 
 /**
+ * A block's identity as the WAL records it (#1488): its target, offset and
+ * size. Two layouts agree on a block when these match.
+ */
+struct WalBlockKey {
+  clio::run::u32 bdev_major_ = 0;
+  clio::run::u32 bdev_minor_ = 0;
+  clio::run::u64 target_offset_ = 0;
+  clio::run::u64 size_ = 0;
+};
+
+/**
+ * A blob's identity in the WAL, for helpers that only see its BlobInfo
+ * (which does not carry its tag) but must log a record for it.
+ */
+struct BlobWalKey {
+  TagId tag_id_;                          // the blob's tag
+  const std::string *blob_name_;          // its name (caller-owned)
+};
+
+/**
  * CTE Core Runtime Container
  * Implements target management and tag/blob operations
  */
@@ -304,6 +324,40 @@ public:
    */
   void LogBlobLayout(const TagId &tag_id, const std::string &blob_name,
                      const BlobInfo &blob_info);
+
+  /**
+   * Where a put's block layout starts to differ from the layout before it
+   * (#1488): the length of the longest common prefix of the two layouts,
+   * comparing each block's target, offset and size.
+   * @param before the layout before the put (WalLayoutKeys of it)
+   * @param after the blob's blocks now
+   * @return index of the first block that changed (after.size() when none)
+   */
+  static size_t FirstChangedBlock(const std::vector<WalBlockKey> &before,
+                                  const clio::run::priv::vector<BlobBlock> &after);
+
+  /**
+   * The identity of each block of a layout, for FirstChangedBlock.
+   * @param blocks a blob's blocks
+   * @return one key per block
+   */
+  static std::vector<WalBlockKey> WalLayoutKeys(
+      const clio::run::priv::vector<BlobBlock> &blocks);
+
+  /**
+   * Log the layout a put left (#1488): the blocks from the first one the put
+   * changed (kExtendBlobTail), or the whole layout (kExtendBlob) when the
+   * first block changed. A small append to a long blob then logs one or two
+   * blocks, not all of them.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   * @param blob_info the blob, under its write token
+   * @param first index of the first changed block (FirstChangedBlock)
+   * @param wall_ns wall-clock ns of the content change (#796)
+   */
+  void LogPutLayout(const TagId &tag_id, const std::string &blob_name,
+                    const BlobInfo &blob_info, size_t first,
+                    clio::run::u64 wall_ns);
 
   /**
    * fsync(2) for one tag on this container (Method::kSyncTag): sync the
@@ -1226,8 +1280,12 @@ private:
   clio::run::TaskResume FreeBlocksByPool(const PoolBlocks &plan);
 
   /**
-   * After a blob's blocks are freed: tag size, maps, mirror and
-   * the WAL record -- the tail DelBlob and planned tag deletion share.
+   * Unpublish a deleted blob: tag size, maps, mirror and the WAL record --
+   * the step DelBlob and planned tag deletion share. Call it BEFORE freeing
+   * the blob's blocks (the caller keeps the BlobInfo alive and holds its
+   * write token): a free is durable at once in the bdev's allocator log, so
+   * a delete record logged after it could be lost to a kill and the blob
+   * replayed onto reused extents (#1513).
    * @param tag_id    the blob's tag
    * @param blob_name the blob's name
    * @param blob_info the blob (still alive through the caller's shared_ptr)
@@ -1330,6 +1388,7 @@ private:
    * call.
    * @param error_code Output: 0 on success, allocator code otherwise
    * @param shortfall Output: bytes that could not be placed (see ExtendBlob)
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
   clio::run::TaskResume PlaceBlobBytesOnce(BlobInfo &blob_info,
                                      clio::run::u32 put_flags,
@@ -1338,7 +1397,8 @@ private:
                                      int min_persistence_level,
                                      clio::run::u64 preallocate,
                                      clio::run::u32 &error_code,
-                                     clio::run::u64 &shortfall);
+                                     clio::run::u64 &shortfall,
+                                     const BlobWalKey *wal_key = nullptr);
 
   /**
    * Place a put's bytes, making room once if the tier is full.
@@ -1347,6 +1407,7 @@ private:
    * the shortfall from other expendable blobs and retries once. Any other
    * failure is returned as-is.
    * @param error_code Output: 0 on success, allocator code otherwise
+   * @param wal_key Optional WAL identity, forwarded to ResizeBlob (#1513)
    */
   /** Make-room gate for a failed put (#1459): whether a droppable-only
    *  evict could free anything, and if so claim the container's one scan.
@@ -1365,7 +1426,8 @@ private:
                                  clio::run::u64 offset, clio::run::u64 size,
                                  float blob_score, int min_persistence_level,
                                  clio::run::u64 preallocate,
-                                 clio::run::u32 &error_code);
+                                 clio::run::u32 &error_code,
+                                 const BlobWalKey *wal_key = nullptr);
 
   /**
    * Undo the size growth of a PutBlob whose data write failed (issue #1059).
@@ -1398,11 +1460,38 @@ private:
    * @param error_code Output: 0 for success, non-zero for failure
    * @param min_persistence_level Minimum persistence level for target filtering
    * @param shortfall Optional output: see ExtendBlob.
+   * @param wal_key Optional: the blob's WAL identity. When set, a shrink logs
+   *        the kept layout (LogPutLayout) BEFORE freeing the dropped blocks, so
+   *        a kill between the free and the caller's own record cannot replay
+   *        the old layout onto extents reallocated meanwhile (#1513). Leave
+   *        it null for scratch BlobInfos that are not in the WAL.
    */
   clio::run::TaskResume ResizeBlob(BlobInfo &blob_info, clio::run::u64 new_size,
                              float blob_score, clio::run::u32 &error_code,
                              int min_persistence_level = 0,
-                             clio::run::u64 *shortfall = nullptr);
+                             clio::run::u64 *shortfall = nullptr,
+                             const BlobWalKey *wal_key = nullptr);
+
+  /**
+   * Whether a bdev target keeps its bytes across a restart (registered and
+   * not volatile).
+   * @param pool_id the target's pool
+   * @return true for a durable target
+   */
+  bool IsDurablePool(const clio::run::PoolId &pool_id);
+
+  /**
+   * Whether any of `blocks` lies on a durable target (IsDurablePool).
+   * @param blocks a block list (BlobBlock elements)
+   * @return true if one does
+   */
+  template <typename BlockList>
+  bool HasDurableBlock(const BlockList &blocks) {
+    for (const auto &b : blocks) {
+      if (IsDurablePool(b.bdev_client_.pool_id_)) return true;
+    }
+    return false;
+  }
 
   /**
    * Invalidate every registered remote cached copy of a blob (issue #886
@@ -1590,6 +1679,17 @@ private:
    *  transform/droppable/replica/block state already seen for this key. */
   void ApplyWalCreateNewBlob(const std::vector<char> &payload,
                              clio::run::u32 &blobs_replayed);
+  /**
+   * Apply one replayed kExtendBlobTail record (#1488): keep the blob's
+   * first first_ blocks, replace the rest with the record's. A blob that
+   * came back with fewer than first_ blocks (a volatile block was dropped
+   * before them) keeps what it has; the rest is counted as lost.
+   * @param payload the record
+   * @param blobs_replayed incremented
+   */
+  void ApplyWalExtendBlobTail(const std::vector<char> &payload,
+                              clio::run::u32 &blobs_replayed);
+
   /** Apply one replayed kExtendBlob record (full primary-block replacement,
    *  volatile targets filtered out). */
   void ApplyWalExtendBlob(const std::vector<char> &payload,
