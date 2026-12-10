@@ -232,6 +232,9 @@ class Cluster:
         'CLIO_MEMFD_DIR': f'{self.local_root}/memfd',
         # Test-only partition hook (see partition()): absent file = none.
         'CLIO_TEST_PARTITION_FILE': f'{self.local_root}/test_partition',
+        # Test-only crash hook (see arm_kill_after_free()): absent = none.
+        'CLIO_TEST_KILL_AFTER_FREE_FILE':
+            f'{self.local_root}/test_kill_after_free',
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -745,6 +748,17 @@ compose:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
     ids = ' '.join(str(i) for i in node_ids)
     sh(host, f'echo "{ids}" > {self.local_root}/test_partition')
+
+  def arm_kill_after_free(self, host, pattern=''):
+    """Make `host`'s daemon SIGKILL itself right after it next frees the
+    blocks of a blob whose name matches `pattern` (a regex; '' = any blob).
+    Test hook CLIO_TEST_KILL_AFTER_FREE_FILE (#1513)."""
+    sh(host, f'printf "%s\\n" {shlex.quote(pattern)} '
+             f'> {self.local_root}/test_kill_after_free')
+
+  def disarm_kill_after_free(self, host):
+    """Undo arm_kill_after_free() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_kill_after_free')
 
   def heal(self, host):
     """Undo partition() on `host`."""
