@@ -53,6 +53,23 @@ set(CLIO_FUSE3_INCLUDE_DIRS "${FUSE3_INCLUDE_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARY_DIRS "${FUSE3_LIBRARY_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARIES "${FUSE3_LIBRARIES}" CACHE INTERNAL "")
 
+# clio_fuse (#1518): one front end for every filesystem chimod. It links no
+# filesystem module: GenericFs loads the client of whichever chimod runs the
+# pool (CLIO_FS_POOL), and every operation goes through that client.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(clio_fuse clio_fuse.cc)
+  target_include_directories(clio_fuse PRIVATE
+      ${FUSE3_INCLUDE_DIRS}
+      ${FUSE3_INCLUDEDIR})
+  target_link_directories(clio_fuse PRIVATE ${FUSE3_LIBRARY_DIRS})
+  target_link_libraries(clio_fuse
+      ${FUSE3_LIBRARIES}
+      clio_cte_generic_fs
+      ctp::cxx)
+  install(TARGETS clio_fuse RUNTIME DESTINATION bin)
+  install(TARGETS clio_fuse COMPONENT pip_package RUNTIME DESTINATION bin)
+endif()
+
 add_executable(clio_cte_fuse
     fuse_cte.cc       # FUSE operation callbacks (unit-tested, coverage-tracked)
     fuse_cte_main.cc  # process entry / mount glue (coverage-excluded)

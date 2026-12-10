@@ -95,6 +95,13 @@ class CLIO_CTE_GFS_API GenericFs {
   int RemovePath(const std::string &raw_path);
   int RenamePath(const std::string &raw_src, const std::string &raw_dst);
   int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out);
+  int MkdirPath(const std::string &raw_path, uint32_t mode);
+  int RmdirPath(const std::string &raw_path);
+  int SymlinkPath(const std::string &target, const std::string &raw_path);
+  int ReadlinkPath(const std::string &raw_path, std::string *target);
+  int ChmodPath(const std::string &raw_path, uint32_t mode);
+  int UtimensPath(const std::string &raw_path, int64_t atime_ns,
+                  int64_t mtime_ns);
 
   /** fstat(2) into the caller's own stat struct. */
   template <typename StatT>
@@ -165,6 +172,21 @@ class CLIO_CTE_GFS_API GenericFs {
     if constexpr (requires { buf->st_blocks; }) {
       buf->st_blocks = static_cast<decltype(buf->st_blocks)>(st.st_blocks);
     }
+    if constexpr (requires { buf->st_mtim.tv_nsec; }) {
+      SetTs(&buf->st_atim, st.st_atime_ns);
+      SetTs(&buf->st_mtim, st.st_mtime_ns);
+      SetTs(&buf->st_ctim, st.st_ctime_ns);
+    } else if constexpr (requires { buf->st_mtime; }) {
+      buf->st_atime = static_cast<decltype(buf->st_atime)>(st.st_atime_ns / 1000000000);
+      buf->st_mtime = static_cast<decltype(buf->st_mtime)>(st.st_mtime_ns / 1000000000);
+      buf->st_ctime = static_cast<decltype(buf->st_ctime)>(st.st_ctime_ns / 1000000000);
+    }
+  }
+
+  template <typename TsT>
+  static void SetTs(TsT *ts, int64_t ns) {
+    ts->tv_sec = static_cast<decltype(ts->tv_sec)>(ns / 1000000000);
+    ts->tv_nsec = static_cast<decltype(ts->tv_nsec)>(ns % 1000000000);
   }
 
   std::atomic<Filesystem *> fs_{nullptr};

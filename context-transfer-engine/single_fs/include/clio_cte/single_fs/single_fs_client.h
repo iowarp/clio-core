@@ -138,6 +138,13 @@ class Client : public clio::run::ContainerClient,
                    clio::cte::fs::FsOff length) override;
   int RemovePath(const std::string &path) override;
   int RenamePath(const std::string &src, const std::string &dst) override;
+  int MkdirPath(const std::string &path, uint32_t mode) override;
+  int RmdirPath(const std::string &path) override;
+  int SymlinkPath(const std::string &target, const std::string &path) override;
+  int ReadlinkPath(const std::string &path, std::string *target) override;
+  int ChmodPath(const std::string &path, uint32_t mode) override;
+  int UtimensPath(const std::string &path, int64_t atime_ns,
+                  int64_t mtime_ns) override;
   int ReaddirPath(const std::string &path,
                   std::vector<std::string> *out) override;
   int StatPathInfo(const std::string &path,

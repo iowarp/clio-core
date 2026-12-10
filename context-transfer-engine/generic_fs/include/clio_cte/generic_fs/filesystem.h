@@ -53,7 +53,13 @@ struct FsStat {
   int64_t st_size = 0;
   int64_t st_blksize = 0;
   int64_t st_blocks = 0;
+  int64_t st_atime_ns = 0;  ///< 0 if the filesystem does not keep it
+  int64_t st_mtime_ns = 0;
+  int64_t st_ctime_ns = 0;
 };
+
+/** UtimensPath: leave this timestamp as it is. */
+inline constexpr int64_t kFsTimeOmit = -1;
 
 /** The client interface of a filesystem module. */
 class CLIO_CTE_GFS_API Filesystem {
@@ -89,10 +95,23 @@ class CLIO_CTE_GFS_API Filesystem {
   virtual int TruncatePath(const std::string &path, FsOff length) = 0;
   virtual int RemovePath(const std::string &path) = 0;
   virtual int RenamePath(const std::string &src, const std::string &dst) = 0;
+  /** The bare names in a directory ("." and ".." left out). */
   virtual int ReaddirPath(const std::string &path,
                           std::vector<std::string> *out) = 0;
   /** ENOENT (and -1) if the path does not exist. */
   virtual int StatPathInfo(const std::string &path, FsStat *out) = 0;
+
+  // Namespace operations a mount needs beyond the adapters' set. Each
+  // returns 0, or -1 with errno set, like the system call it is named after.
+  virtual int MkdirPath(const std::string &path, uint32_t mode) = 0;
+  virtual int RmdirPath(const std::string &path) = 0;
+  virtual int SymlinkPath(const std::string &target,
+                          const std::string &path) = 0;
+  virtual int ReadlinkPath(const std::string &path, std::string *target) = 0;
+  virtual int ChmodPath(const std::string &path, uint32_t mode) = 0;
+  /** Times in ns since the epoch; kFsTimeOmit leaves one unchanged. */
+  virtual int UtimensPath(const std::string &path, int64_t atime_ns,
+                          int64_t mtime_ns) = 0;
 };
 
 }  // namespace clio::cte::fs

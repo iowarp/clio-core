@@ -134,6 +134,39 @@ int GenericFs::ReaddirPath(const std::string &raw_path,
   return f ? f->ReaddirPath(StripClioPrefix(raw_path), out) : -1;
 }
 
+int GenericFs::MkdirPath(const std::string &raw_path, uint32_t mode) {
+  Filesystem *f = Connected();
+  return f ? f->MkdirPath(StripClioPrefix(raw_path), mode) : -1;
+}
+
+int GenericFs::RmdirPath(const std::string &raw_path) {
+  Filesystem *f = Connected();
+  return f ? f->RmdirPath(StripClioPrefix(raw_path)) : -1;
+}
+
+int GenericFs::SymlinkPath(const std::string &target,
+                           const std::string &raw_path) {
+  Filesystem *f = Connected();
+  return f ? f->SymlinkPath(target, StripClioPrefix(raw_path)) : -1;
+}
+
+int GenericFs::ReadlinkPath(const std::string &raw_path, std::string *target) {
+  Filesystem *f = Connected();
+  return f ? f->ReadlinkPath(StripClioPrefix(raw_path), target) : -1;
+}
+
+int GenericFs::ChmodPath(const std::string &raw_path, uint32_t mode) {
+  Filesystem *f = Connected();
+  return f ? f->ChmodPath(StripClioPrefix(raw_path), mode) : -1;
+}
+
+int GenericFs::UtimensPath(const std::string &raw_path, int64_t atime_ns,
+                           int64_t mtime_ns) {
+  Filesystem *f = Connected();
+  return f ? f->UtimensPath(StripClioPrefix(raw_path), atime_ns, mtime_ns)
+           : -1;
+}
+
 GenericFs *GetGenericFs() {
   // Never destroyed: interceptors run during static destruction.
   static GenericFs *g = new GenericFs();

@@ -333,6 +333,9 @@ void Client::ToStat(const OpAttr &a, clio::cte::fs::FsStat *out) const {
   out->st_size = static_cast<int64_t>(a.size);
   out->st_blksize = 1 << 20;  // the page size: the preferred I/O unit
   out->st_blocks = static_cast<int64_t>((a.size + 511) / 512);
+  out->st_atime_ns = static_cast<int64_t>(a.atime);
+  out->st_mtime_ns = static_cast<int64_t>(a.mtime);
+  out->st_ctime_ns = static_cast<int64_t>(a.ctime);
 }
 
 int Client::Resolve(const std::string &path, u64 *ino, OpAttr *attr) {
@@ -619,6 +622,79 @@ int Client::StatPathInfo(const std::string &path,
   if (rc != 0) return Fail(rc);
   ToStat(a, out);
   return 0;
+}
+
+int Client::MkdirPath(const std::string &path, uint32_t mode) {
+  u64 parent = 0;
+  std::string name;
+  int rc = ResolveParent(path, &parent, &name);
+  if (rc != 0) return Fail(rc);
+  OpAttr a;
+  bool created = false;
+  rc = CreateNode(parent, name, kOpTypeDir, mode & 07777u,
+                  static_cast<u32>(getuid()), static_cast<u32>(getgid()),
+                  std::string(), true, &a, &created);
+  if (rc != 0) return Fail(rc);
+  Forget(a.ino, 1);
+  return 0;
+}
+
+int Client::RmdirPath(const std::string &path) {
+  u64 parent = 0;
+  std::string name;
+  const int rc = ResolveParent(path, &parent, &name);
+  if (rc != 0) return Fail(rc);
+  return Fail(Rmdir(parent, name));
+}
+
+int Client::SymlinkPath(const std::string &target, const std::string &path) {
+  u64 parent = 0;
+  std::string name;
+  int rc = ResolveParent(path, &parent, &name);
+  if (rc != 0) return Fail(rc);
+  OpAttr a;
+  bool created = false;
+  rc = CreateNode(parent, name, kOpTypeSymlink, 0777u,
+                  static_cast<u32>(getuid()), static_cast<u32>(getgid()),
+                  target, true, &a, &created);
+  if (rc != 0) return Fail(rc);
+  Forget(a.ino, 1);
+  return 0;
+}
+
+int Client::ReadlinkPath(const std::string &path, std::string *target) {
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  return Fail(Readlink(ino, target));
+}
+
+int Client::ChmodPath(const std::string &path, uint32_t mode) {
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  OpAttr in;
+  in.mode = mode & 07777u;
+  return Fail(SetAttr(ino, kOpSetMode, in, nullptr));
+}
+
+int Client::UtimensPath(const std::string &path, int64_t atime_ns,
+                        int64_t mtime_ns) {
+  u32 mask = 0;
+  OpAttr in;
+  if (atime_ns != clio::cte::fs::kFsTimeOmit) {
+    mask |= kOpSetAtime;
+    in.atime = static_cast<u64>(atime_ns);
+  }
+  if (mtime_ns != clio::cte::fs::kFsTimeOmit) {
+    mask |= kOpSetMtime;
+    in.mtime = static_cast<u64>(mtime_ns);
+  }
+  if (mask == 0) return 0;
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  return Fail(SetAttr(ino, mask, in, nullptr));
 }
 
 }  // namespace clio::cte::single_fs

@@ -1132,16 +1132,28 @@ class Client : public clio::cte::core::Client,
    */
   bool Create(const std::string &pool_name) override;
 
-  /** Filesystem::StatFdInfo: fstat(2) into an FsStat. */
+  /**
+   * Filesystem::StatFdInfo: fstat(2) into an FsStat -- the same answer as
+   * stat(2) of the file's path, or (the name is gone) its size alone.
+   */
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {
+    OpenFile of;
+    if (!LookupFd(fd, &of)) return -1;
+    if (StatPathInfo(of.path, out) == 0) return 0;
     return StatFd(fd, out);
   }
 
-  /** Filesystem::StatPathInfo: stat(2) into an FsStat. */
+
+  // Filesystem namespace operations (#1518): 0, or -1 with errno set.
   int StatPathInfo(const std::string &path,
-                   clio::cte::fs::FsStat *out) override {
-    return StatPath(path, out);
-  }
+                   clio::cte::fs::FsStat *out) override;
+  int MkdirPath(const std::string &path, uint32_t mode) override;
+  int RmdirPath(const std::string &path) override;
+  int SymlinkPath(const std::string &target, const std::string &path) override;
+  int ReadlinkPath(const std::string &path, std::string *target) override;
+  int ChmodPath(const std::string &path, uint32_t mode) override;
+  int UtimensPath(const std::string &path, int64_t atime_ns,
+                  int64_t mtime_ns) override;
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */
   template <typename StatT>
