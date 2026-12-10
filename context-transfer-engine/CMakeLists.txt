@@ -68,7 +68,7 @@ add_subdirectory(generic_fs)
 
 # single_fs -- the one-node filesystem namespace the FUSE daemon runs
 # in-process (a library over the CTE core; CLIO_FS_BACKEND=single_fs)
-option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs library" ON)
+option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs chimod" ON)
 if(CLIO_CTE_ENABLE_SINGLE_FS)
     message(STATUS "CTE: building single_fs")
     add_subdirectory(single_fs)
@@ -78,7 +78,7 @@ endif()
 
 # shm_singlefs -- single_fs with its file data path in the client process,
 # through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_single)
-option(CLIO_CTE_ENABLE_SHM_SINGLEFS "Build the shm_singlefs library" ON)
+option(CLIO_CTE_ENABLE_SHM_SINGLEFS "Build the shm_singlefs chimod" ON)
 if(CLIO_CTE_ENABLE_SHM_SINGLEFS AND CLIO_CTE_ENABLE_SINGLE_FS)
     message(STATUS "CTE: building shm_singlefs")
     add_subdirectory(shm_singlefs)
@@ -98,7 +98,7 @@ endif()
 
 # shm_hashfs -- hash_fs with the file data path in the client process,
 # through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_hash)
-option(CLIO_CTE_ENABLE_SHM_HASHFS "Build the shm_hashfs library" ON)
+option(CLIO_CTE_ENABLE_SHM_HASHFS "Build the shm_hashfs chimod" ON)
 if(CLIO_CTE_ENABLE_SHM_HASHFS AND CLIO_CTE_ENABLE_HASH_FS)
     message(STATUS "CTE: building shm_hashfs")
     add_subdirectory(shm_hashfs)

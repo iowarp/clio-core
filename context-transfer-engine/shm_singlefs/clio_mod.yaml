@@ -1,0 +1,14 @@
+# single_fs ChiMod: a single-node filesystem over the CTE. One container owns
+# the namespace (a memory-bounded cache of per-item CTE blobs with a redo
+# journal, see include/clio_cte/single_fs/fs.h) and serves every operation as
+# a task; clients reach it through GenericFs (#1509) or the inode API.
+module_name: shm_singlefs
+namespace: clio::cte
+version: 1.0.0
+
+kCreate: 0
+kDestroy: 1
+kMonitor: 9
+
+# One task carries every filesystem operation (SingleFsOp selects it).
+kOp: 10

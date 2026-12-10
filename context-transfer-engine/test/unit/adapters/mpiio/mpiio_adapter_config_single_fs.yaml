@@ -17,8 +17,8 @@ compose:
     dpe:
       dpe_type: "max_bw"
 
-  # The same tests against hash_fs (#1509): CLIO_FS_POOL=clio_cte_hash_fs.
-  # No filesystem pool: hash_fs is the only module that can serve them.
+  # The same tests against single_fs (#1509):
+  # CLIO_FS_POOL=clio_cte_single_fs. No other filesystem pool.
   - mod_name: clio_cte_single_fs
     pool_name: clio_cte_single_fs
     pool_query: local

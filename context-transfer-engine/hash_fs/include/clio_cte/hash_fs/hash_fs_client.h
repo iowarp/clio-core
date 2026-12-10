@@ -1184,7 +1184,7 @@ class Client : public clio::cte::core::Client,
 #endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST
- private:
+ protected:  // a derived module's client (shm_hashfs) keeps this table
   // Bound by BindPools from the filesystem pool's own config.
   clio::cte::core::Client data_cte_;
   clio::cte::stream::Client stream_;

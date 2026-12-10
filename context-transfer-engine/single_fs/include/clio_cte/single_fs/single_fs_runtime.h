@@ -122,6 +122,14 @@ class Runtime : public clio::run::Container {
   clio::run::shared_ptr<clio::run::Task> NewTask(
       clio::run::u32 method) override;
 
+ protected:
+  /**
+   * Prepare the filesystem before it mounts, on an executor thread. A module
+   * built on this container (shm_singlefs) connects its store here.
+   * @param fs the constructed, not yet mounted filesystem
+   */
+  virtual void PrepareFs(Fs *fs) { (void)fs; }
+
  private:
   /** Run one operation on the filesystem (on an executor thread). */
   void Execute(OpTask *t);

@@ -128,7 +128,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Mount recovers from the CTE: off the worker, like every Fs call.
   auto done = std::make_shared<std::atomic<int>>(-1);
   Fs *fs = fs_.get();
-  exec_.Submit([fs, done] { done->store(fs->Mount()); });
+  exec_.Submit([this, fs, done] {
+    PrepareFs(fs);
+    done->store(fs->Mount());
+  });
   while (done->load() < 0) CLIO_CO_AWAIT(clio::run::yield(kPollUs));
   const int rc = done->load();
   if (rc != 0) {

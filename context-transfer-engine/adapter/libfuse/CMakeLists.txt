@@ -100,11 +100,11 @@ endif()
 
 # CLIO_FS_BACKEND=shm_hash: the hash backend with its file data path in the
 # daemon, through the shm write-through cache (shm_hashfs library).
-if(TARGET clio_cte_shm_hashfs AND TARGET clio_cte_hash_fs_client AND
+if(TARGET clio_cte_shm_hashfs_client AND TARGET clio_cte_hash_fs_client AND
    CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(clio_cte_fuse PRIVATE fuse_shm_hash.cc)
   target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_HASH)
-  target_link_libraries(clio_cte_fuse clio_cte_shm_hashfs)
+  target_link_libraries(clio_cte_fuse clio_cte_shm_hashfs_client)
 endif()
 
 # EXPERIMENTAL low-level adapter (issue #1007 follow-up): same delegated
