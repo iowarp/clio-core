@@ -951,7 +951,13 @@ def t_fsync_after_false_death(ctx):
     ctx.check(back, f'{host} did not see node{peer} rejoin within 120 s of '
                     f'the heal')
   ctx.metrics['rejoined_s'] = round(time.time() - t0, 1)
-  time.sleep(1)  # the REJOINED line is logged just before SetAlive
+  # A rejoin alone settles nothing: each end withdraws its verdict only
+  # once the other's own process has stamped a message after it (#1440).
+  # Without the fix no such line is ever logged; go on after 60 s.
+  for host, peer in ((ch, v), (vh, c)):
+    _await_log(ctx, host, rf'node {peer} rejoined and its own process .* '
+                          rf'withdrawn', marks[host], 60)
+  ctx.metrics['settled_s'] = round(time.time() - t0, 1)
   r = ctx.call(w, 'fsync', h=h, timeout=600)
   ctx.metrics['fsync'] = 'ok' if r.get('ok') else r.get('err')
   ctx.call(w, 'close', h=h)
@@ -962,6 +968,67 @@ def t_fsync_after_false_death(ctx):
     got = ctx.ok(i, 'verify_file', path=path, size=size, seed=21,
                  timeout=600)
     ctx.check(got['ok'], f'node{i} reading the file back: {got}')
+
+
+@test('fsync_after_held_dead_home_restarts', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_fsync_after_held_dead_home_restarts(ctx):
+  """#1440, the other direction: a death verdict about a process that really
+  died must never be withdrawn. node w writes a file whose pages hash over
+  every node, hands the bytes to its daemon and does not fsync; w is cut
+  off from the file's home v until it declares v dead; v is then SIGKILLed
+  and restarted while still cut off, and only then does the cut heal -- so
+  w meets the new process first through the rejoin. w's fsync must fail
+  with EIO (v's share of the unsynced pages died with it); if it reports
+  success instead, every byte must read back."""
+  import errno
+  n = len(ctx.hosts)
+  path = ctx.p('heldrestart')
+  size = 32 * MiB
+  ctx.ok(0, 'write_file', path=path, size=0, seed=0)
+  v = inode_home(ctx, 0, path)
+  if v is None or v >= n:
+    raise TestUnsupported(f'inode number does not carry the home ({v})')
+  w = [i for i in range(n) if i != v][0]
+  ctx.note(f'file homed on node{v}: writer node{w} cut off from it')
+  h = ctx.ok(w, 'open', path=path, flags='w')
+  ctx.ok(w, 'fpwrite', h=h, off=0, length=size, seed=23, timeout=600)
+  ctx.ok(w, 'push_dirty', h=h, timeout=600)
+  vh, wh = ctx.hosts[v], ctx.hosts[w]
+  mark = _log_size(ctx, wh)
+  ctx.cl.partition(wh, [v])
+  ctx.cl.partition(vh, [w])
+  try:
+    dead = _await_log(ctx, wh, rf'Node {v} \(.*marked as DEAD', mark, 120)
+    ctx.check(dead, f'node{w} never declared node{v} dead in 120 s')
+    ctx.cl.kill_fuse(vh)
+    ctx.cl.kill_runtime(vh)
+    ctx.cl.start_runtime(vh)
+    ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+    ctx.cl.partition(vh, [w])  # the restarted daemon re-reads the hook
+    time.sleep(3)
+  finally:
+    ctx.cl.heal(wh)
+    ctx.cl.heal(vh)
+  back = _await_log(ctx, wh, rf'node {v} answered an? (liveness |indirect )?'
+                             rf'probe .{{1,4}} REJOINED', mark, 120)
+  ctx.check(back, f'node{v} did not rejoin node{w} within 120 s of the heal')
+  time.sleep(2)
+  r = ctx.call(w, 'fsync', h=h, timeout=600)
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.call(w, 'close', h=h)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{v} restarted while held dead: '
+            f'{r.get("err")}; expected EIO')
+  if synced:
+    got = ctx.ok(w, 'verify_file', path=path, size=size, seed=23,
+                 timeout=600)
+    ctx.check(got['ok'], f'fsync succeeded though node{v} died holding '
+                         f'unsynced pages, and they are gone: {got}')
 
 
 @test('data_available_while_page_owner_down', 'fault', min_nodes=3,

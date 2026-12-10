@@ -2082,14 +2082,20 @@ bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
     auto it = peer_inc_.find(node_id);
     if (it == peer_inc_.end()) {
       peer_inc_[node_id] = incarnation;
-      return false;
+    } else if (it->second != incarnation) {
+      ended = it->second;
+      it->second = incarnation;
     }
-    if (it->second == incarnation) return false;
-    ended = it->second;
-    it->second = incarnation;
   }
-  NoteIncarnationEnded(node_id, ended);
-  return true;
+  if (ended != 0) {
+    NoteIncarnationEnded(node_id, ended);
+    return true;
+  }
+  // The peer's own process stamped this: it may settle a rejoin (#1440).
+  if (held_count_.load(std::memory_order_acquire) != 0) {
+    SettleRejoined(node_id, incarnation);
+  }
+  return false;
 }
 
 u64 IpcManager::PeerIncarnation(u64 node_id) {
@@ -2120,10 +2126,23 @@ void IpcManager::NoteLivenessChange(u64 node_id) {
   d.heard_ns = WallLastHeardNs(node_id);
   d.incarnation = PeerIncarnation(node_id);
   std::lock_guard<std::mutex> g(liveness_mu_);
-  HeldDeath &cur = held_dead_[node_id];
-  // A second verdict before the first resolved keeps the later time.
-  cur.heard_ns = std::max(cur.heard_ns, d.heard_ns);
-  cur.incarnation = d.incarnation;
+  auto ins = held_dead_.emplace(node_id, d);
+  if (!ins.second) {
+    // A second verdict before the first settled: keep the later time and
+    // the first verdict's incarnation, and wait for a new rejoin.
+    HeldDeath &cur = ins.first->second;
+    cur.heard_ns = std::max(cur.heard_ns, d.heard_ns);
+    cur.rejoined = false;
+  }
+  held_count_.store(held_dead_.size(), std::memory_order_release);
+  PublishLivenessLocked();
+}
+
+void IpcManager::CountHeldAsLossLocked(
+    std::unordered_map<u64, HeldDeath>::iterator it) {
+  lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
+  held_dead_.erase(it);
+  held_count_.store(held_dead_.size(), std::memory_order_release);
   PublishLivenessLocked();
 }
 
@@ -2136,24 +2155,35 @@ void IpcManager::NoteIncarnationEnded(u64 node_id, u64 incarnation) {
   }
   // The verdict was about the process that ended: it did die, and what it
   // held is gone. Keep it, at the time it was last heard from.
-  lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
-  held_dead_.erase(it);
-  PublishLivenessLocked();
+  CountHeldAsLossLocked(it);
 }
 
 void IpcManager::ResolveHeldDeath(u64 node_id) {
-  const u64 inc = PeerIncarnation(node_id);
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it != held_dead_.end()) it->second.rejoined = true;
+}
+
+void IpcManager::SettleRejoined(u64 node_id, u64 incarnation) {
   std::lock_guard<std::mutex> g(liveness_mu_);
   auto it = held_dead_.find(node_id);
   if (it == held_dead_.end()) return;
-  if (it->second.incarnation == 0 || it->second.incarnation != inc) {
-    lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
-  } else {
-    HLOG(kWarning, "IpcManager: node {} rejoined under the same incarnation: "
-         "its process never died, so its death verdict is withdrawn for "
-         "fsync", node_id);
+  if (it->second.incarnation != 0 && it->second.incarnation != incarnation) {
+    // Another process: it died. (NotePeerIncarnation also gets here first
+    // through NoteIncarnationEnded when the change is seen as one.)
+    CountHeldAsLossLocked(it);
+    return;
   }
+  if (!it->second.rejoined) return;  // still held dead: nothing to settle
+  if (it->second.incarnation == 0) {
+    CountHeldAsLossLocked(it);  // never knew which process: assume it died
+    return;
+  }
+  HLOG(kWarning, "IpcManager: node {} rejoined and its own process "
+       "(incarnation {}) answered: it never died, so its death verdict is "
+       "withdrawn for fsync", node_id, incarnation);
   held_dead_.erase(it);
+  held_count_.store(held_dead_.size(), std::memory_order_release);
   PublishLivenessLocked();
 }
 
@@ -2332,7 +2362,8 @@ void IpcManager::SetAlive(u64 node_id) {
     // A dead node's rejoin adds no risk to unsynced data: whatever it held
     // was lost when it died (recorded then, in SetDead), and writes made
     // while it was down went to live successors. A node that never died
-    // (same incarnation) lost nothing: its verdict is withdrawn.
+    // lost nothing: its verdict is withdrawn once its own process proves
+    // it is the same one (SettleRejoined), never on the rejoin alone.
     ResolveHeldDeath(node_id);
 
     SetNodeStateLocked(node_id, NodeState::kAlive);

@@ -2120,11 +2120,14 @@ class IpcManager {
   std::atomic<u64> last_liveness_change_ns_{0};
   /** A peer this node declared dead and has not yet seen come back. */
   struct HeldDeath {
-    u64 heard_ns = 0;     ///< wall ns it was last heard from at the verdict
-    u64 incarnation = 0;  ///< its incarnation then (0 = never heard)
+    u64 heard_ns = 0;      ///< wall ns it was last heard from at the verdict
+    u64 incarnation = 0;   ///< its incarnation then (0 = never heard)
+    bool rejoined = false; ///< SetAlive seen; awaiting a stamped message
   };
-  /** Guards lost_heard_ns_ and held_dead_; taken after hostfile_mu_ and
-   *  never while peer_inc_mu_ is held. */
+  /** held_dead_.size(), readable without liveness_mu_ (hot receive path). */
+  std::atomic<size_t> held_count_{0};
+  /** Guards lost_heard_ns_ and held_dead_; may be taken under hostfile_mu_,
+   *  never together with peer_inc_mu_. */
   std::mutex liveness_mu_;
   /** The latest wall ns a peer held dead was last heard from, over the
    *  verdicts confirmed as real deaths (it came back under another
@@ -2162,13 +2165,28 @@ class IpcManager {
    */
   void NoteIncarnationEnded(u64 node_id, u64 incarnation);
   /**
-   * Resolve a declared death when the peer rejoins (#1440): under the same
-   * incarnation its process never died -- it kept everything it held, and a
-   * sync reaches it again -- so the verdict no longer counts as a loss.
-   * Under another (or an unknown) one it did die: the verdict stays.
+   * Note that a peer held dead rejoined (SetAlive). The verdict is NOT
+   * settled here: a rejoin proves a process answers at that address, not
+   * which one (an indirect probe's answer, or an AddNode, carries no word
+   * from the peer's own process). It stays held until SettleRejoined sees
+   * the peer's own incarnation stamp (#1440).
    * @param node_id the peer
    */
   void ResolveHeldDeath(u64 node_id);
+  /**
+   * Settle a rejoined peer's held verdict on a message stamped by its own
+   * process: the incarnation the verdict was about means that process never
+   * died, and the verdict is withdrawn; any other (or a verdict about an
+   * unknown incarnation) means it did, and the verdict stays as a loss.
+   * Cheap when nothing is held (an atomic load).
+   * @param node_id the peer that sent the message
+   * @param incarnation the incarnation stamped on it (nonzero)
+   */
+  void SettleRejoined(u64 node_id, u64 incarnation);
+  /** Count a held verdict as a real loss and drop it (liveness_mu_ held).
+   *  @param it the verdict */
+  void CountHeldAsLossLocked(
+      std::unordered_map<u64, HeldDeath>::iterator it);
   mutable std::vector<Host>
       hosts_cache_;  // Cached vector of hosts for GetAllHosts
   // Atomic: SetNodeState clears it under hostfile_mu_'s SHARED side.
