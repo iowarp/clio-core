@@ -316,6 +316,71 @@ def t_shared_ocreat(ctx):
                        f'{split[:5]}')
 
 
+def _unlink_then_ocreat(ctx, sub, busy, overlap=False):
+  """#1323: every node holds a positive dentry for 16 names, one node
+  unlinks them, the next node then opens each name with
+  O_WRONLY|O_CREAT|O_TRUNC inside the kernel's entry TTL (it creates them),
+  and the node after it does the same once that is done (its dentries name
+  the unlinked files), 50 rounds with the roles rotating. O_CREAT must
+  create or open, never fail ENOENT. The opens never overlap: concurrent
+  O_CREAT of one name is xnode_shared_ocreat_race's case (#1506). busy:
+  every node also creates and unlinks other names in the directory.
+  overlap: the first opener starts while the unlinks are still going on."""
+  d = ctx.p(sub)
+  ctx.ok(0, 'mkdir', path=d)
+  n = len(ctx.hosts)
+  _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
+                            None), 'mkdir')
+  names, rounds = 16, 50
+  for k in range(names):
+    ctx.ok(0, 'write_file', path=f'{d}/n{k}', size=8, seed=k)
+  start = time.time() + 5.0
+  rs = parallel(lambda i: ctx.a(i).call(
+      'unlink_ocreat_race', timeout=300, dirpath=d, names=names,
+      rounds=rounds, node=i, nodes=n, start_at=start, busy=busy,
+      overlap=overlap),
+      list(range(n)))
+  bad = [(i, r) for i, r in enumerate(rs)
+         if isinstance(r, Exception) or r.get('hang') or not r.get('ok')]
+  ctx.check(not bad, f'unlink_ocreat_race failed: {bad}')
+  rets = [r['ret'] for r in rs]
+  ctx.metrics['opens'] = sum(r['opens'] for r in rets)
+  ctx.metrics['unlinks_in_time'] = sum(r['unlinked_in_time'] for r in rets)
+  fails = [(i, f) for i, r in enumerate(rets) for f in r['fails']]
+  nfails = sum(r['nfails'] for r in rets)
+  ctx.metrics['ocreat_fails'] = nfails
+  # Failures by the name's position in each process's run of opens.
+  ctx.metrics['fails_by_name'] = [sum(r.get('by_k', [0] * names)[k]
+                                      for r in rets) for k in range(names)]
+  ctx.check(not nfails, f'{nfails} of {ctx.metrics["opens"]} '
+                        f'open(O_CREAT|O_TRUNC) failed after a remote '
+                        f'unlink, e.g. {fails[:6]}')
+
+
+@test('xnode_unlink_then_ocreat', 'dist', min_nodes=2, timeout=900)
+def t_unlink_then_ocreat(ctx):
+  """#1323: O_CREAT|O_TRUNC right after another node unlinked the name
+  never fails ENOENT (see _unlink_then_ocreat)."""
+  _unlink_then_ocreat(ctx, 'uoc', busy=False)
+
+
+@test('xnode_unlink_then_ocreat_busy', 'dist', min_nodes=2, timeout=900)
+def t_unlink_then_ocreat_busy(ctx):
+  """#1323 with every node changing other names of the directory
+  throughout: an unlink announced while this node's own change holds the
+  directory must still not fail a later O_CREAT here."""
+  _unlink_then_ocreat(ctx, 'uocb', busy=True)
+
+
+@test('xnode_unlink_ocreat_overlap', 'dist', min_nodes=2, timeout=900)
+def t_unlink_ocreat_overlap(ctx):
+  """#1323 at its sharpest: one node unlinks names while another node,
+  holding positive dentries for them, opens each with O_CREAT|O_TRUNC at
+  the same time (with the busy directory churn). Either order is legal;
+  ENOENT never is."""
+  _unlink_then_ocreat(ctx, 'uoco', busy=True, overlap=True)
+
+
 @test('xnode_shared_fsync', 'dist', min_nodes=2, timeout=1800)
 def t_shared_fsync(ctx):
   """IO500 ior-hard's write phase: 16 processes on every node write
