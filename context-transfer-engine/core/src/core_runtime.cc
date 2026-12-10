@@ -6872,12 +6872,19 @@ bool IsCallerNameOp(TagNameOp op) {
 
 namespace {
 /** Longest a name-step slice holds tag_names_mu_ (and its worker), us. */
-constexpr double kNameStepSliceUs = 1000.0;
+constexpr double kNameStepSliceUs = 5000.0;
 /** Steps applied between clock reads inside a slice. */
 constexpr size_t kNameStepClockEvery = 16;
-/** Pause between slices, and between tries of a busy lock, us (> 0: a
- *  yield(0) parks the task until a Future wakes it). */
+/** Pause between slices, us (> 0: a yield(0) parks the task until a Future
+ *  wakes it). */
 constexpr double kNameStepYieldUs = 20.0;
+/**
+ * A batch waiting for its turn polls every kNameTurnPollMinUs at first,
+ * doubling up to kNameTurnPollMaxUs, rather than retrying a busy lock every
+ * 20 us for as long as the publishing backlog after a create storm lasts.
+ */
+constexpr double kNameTurnPollMinUs = 50.0;
+constexpr double kNameTurnPollMaxUs = 1000.0;
 }  // namespace
 
 clio::run::TaskResume Runtime::ApplyNameSteps(
@@ -6888,13 +6895,18 @@ clio::run::TaskResume Runtime::ApplyNameSteps(
 #endif
   CLIO_TASK_BODY_BEGIN
   {
+    // A worker never blocks here: a batch waits for its turn by yielding,
+    // and the mutex is only ever taken by the batch whose turn it is (or,
+    // briefly, by a name migration), so neither worker stalls (#1511).
+    const clio::run::u64 turn = name_ticket_next_.fetch_add(1);
+    double poll_us = kNameTurnPollMinUs;
+    while (name_ticket_serving_.load(std::memory_order_acquire) != turn) {
+      CLIO_CO_AWAIT(clio::run::yield(poll_us));
+      poll_us = std::min(poll_us * 2.0, kNameTurnPollMaxUs);
+    }
     size_t k = 0;
     while (k < idx.size()) {
-      // A worker never blocks here: a lock held by another worker's slice
-      // is retried after a yield, so neither worker stalls (#1511).
-      while (!tag_names_mu_.try_lock()) {
-        CLIO_CO_AWAIT(clio::run::yield(kNameStepYieldUs));
-      }
+      tag_names_mu_.lock();
       const auto t0 = std::chrono::steady_clock::now();
       for (size_t n = 1; k < idx.size(); ++k, ++n) {
         (*results)[idx[k]] = ApplyNameStep(steps[idx[k]]);
@@ -6909,6 +6921,7 @@ clio::run::TaskResume Runtime::ApplyNameSteps(
       tag_names_mu_.unlock();
       if (k < idx.size()) CLIO_CO_AWAIT(clio::run::yield(kNameStepYieldUs));
     }
+    name_ticket_serving_.fetch_add(1, std::memory_order_release);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

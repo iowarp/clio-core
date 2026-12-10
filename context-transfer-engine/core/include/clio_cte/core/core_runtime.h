@@ -533,10 +533,14 @@ public:
   // ---- flat tag names (UpdateTagNames; see TagNameOp) ----
   /**
    * Serializes this container's name steps. Held only between suspensions,
-   * and by ApplyNameSteps for one time slice at a time; a worker never
-   * blocks on it there (a busy lock yields, #1511).
+   * and by ApplyNameSteps for one time slice at a time, in its turn (the
+   * tickets below), so a worker never waits on it there (#1511).
    */
   std::mutex tag_names_mu_;
+  /** ApplyNameSteps' turns: the next ticket handed out, and the one whose
+   *  batch applies now. Batches apply whole, in arrival order. */
+  std::atomic<clio::run::u64> name_ticket_next_{0};
+  std::atomic<clio::run::u64> name_ticket_serving_{0};
   /**
    * Apply one per-container name step (kBind ... kHomeNames) to this
    * container's binding table / tag name lists. Caller holds tag_names_mu_.
@@ -546,11 +550,11 @@ public:
   TagNameOpRec ApplyNameStep(const TagNameOpRec &r);
   /**
    * Apply some of a batch's steps here, in order, without holding a worker
-   * (#1511): tag_names_mu_ is taken only when free (a busy lock yields), held
-   * for at most kNameStepSliceUs of steps, and released with a yield between
-   * slices. Each step stays atomic under the lock; a batch as a whole was
-   * never ordered against another container's batch, so slices of two
-   * batches may interleave.
+   * (#1511). The batch waits for its turn (a ticket; the wait polls with a
+   * backoff up to kNameTurnPollMaxUs), then applies its steps in slices of
+   * at most kNameStepSliceUs under tag_names_mu_, yielding between slices.
+   * Batches apply in arrival order and never interleave, as under a plain
+   * mutex.
    * @param steps the batch's steps
    * @param idx indices into `steps` of the ones applied here, in order
    * @param results receives result idx[k] for step idx[k] (sized by caller)
