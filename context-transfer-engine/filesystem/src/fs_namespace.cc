@@ -253,6 +253,35 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   CLIO_TASK_BODY_END
 }
 
+/** How long a call to an inode's owner keeps asking while the container it
+ *  asked says it does not serve the inode (ms): two nodes' views of a death
+ *  agree within the failure detector's ~10 s. Past it the call fails EIO. */
+constexpr clio::run::u64 kOwnerAgreeWaitMs = 15000;
+/** Pause between those attempts (us). */
+constexpr double kOwnerAgreePollUs = 50000.0;
+
+clio::run::TaskResume Runtime::CallInodeOwner(clio::run::u32 op,
+                                              const FsReq &req, FsResp &resp,
+                                              clio::run::u32 *served_by) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 t0 = SteadyMs();
+  for (;;) {
+    // Resolved again each time: the answer is "ask the owner I see".
+    const clio::run::u32 target = InodeOwner(req.id_);
+    if (served_by != nullptr) *served_by = target;
+    CLIO_CO_AWAIT(CallShard(target, op, req, resp));
+    if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) break;
+    if (SteadyMs() - t0 >= kOwnerAgreeWaitMs) {
+      resp = FsResp();
+      resp.rc_ = EIO;
+      break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kOwnerAgreePollUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task) {
   CLIO_TASK_BODY_BEGIN
   FsReq req;
@@ -393,6 +422,15 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
                                            FsResp &resp, int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  if (InodeOwner(req.id_) != container_id_) {
+    // The sender's view of who serves this inode differs from ours: a node
+    // died (or came back) and only one of us has seen it yet. Nothing here
+    // may answer for it -- with no record loaded, a stat of an existing
+    // directory answered ENOENT (#1506). The sender asks again
+    // (CallInodeOwner) until the views agree.
+    rc = kFsRedirect;
+    CLIO_CO_RETURN;
+  }
   int load_err = 0;
   CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
   if (load_err != 0 && FindInode(req.id_) == nullptr) {

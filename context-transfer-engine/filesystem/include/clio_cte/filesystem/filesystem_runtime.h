@@ -82,6 +82,17 @@ struct RenewItem {
   clio::run::u64 reg = 0;
 };
 
+/** One inode record FlushInodes stores and pushes. */
+struct FsInodeWork {
+  clio::run::u64 packed = 0;
+  std::string rec;                      ///< the CTE record
+  std::string push;                     ///< EncInodePush of the same state
+  std::map<clio::run::u32, clio::run::u64> holders;  ///< caching it (+ reg)
+  std::map<clio::run::u32, clio::run::u64> leases;   ///< their lease ends
+  bool resync = false;  ///< holders unknown: pushed to every container
+  clio::run::u64 seq = 0;  ///< dirty sequence number of the stored change
+};
+
 class Runtime : public clio::run::Container {
  public:
   using CreateParams = FilesystemConfig;  // required by CLIO_TASK_CC
@@ -516,6 +527,10 @@ class Runtime : public clio::run::Container {
      *  kTableBgImage): the change is in the journal, so a rejoin reload may
      *  drop the block (DropHomeBlocksAfterFailover). */
     bool bg_deferred_ = false;
+    /** The background image writer is fencing or writing this block's image
+     *  (WriteDeferredImages). DropBlock waits for it to clear, so no image
+     *  lands after the block's blob (or its directory's tag) is gone. */
+    bool bg_writing_ = false;
     /** Home: bytes of delta frames appended to the blob since its image
      *  frame; the log is compacted once this would pass
      *  dir_log_compact_bytes_. */
@@ -702,6 +717,21 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume CallShard(clio::run::u32 target, clio::run::u32 op,
                                   const FsReq &req, FsResp &resp,
                                   bool *node_lost = nullptr);
+  /**
+   * Run inode ShardOp `op` (kShardInodeStat..kShardInodeXattr) on the
+   * container serving inode req.id_. A container that does not see itself
+   * as the owner answers kFsRedirect (a node died or came back and the two
+   * views have not converged yet): the owner is resolved again and asked
+   * again, for as long as failure detectors may disagree; past that the
+   * call fails EIO.
+   * @param op FsShardOp code
+   * @param req request (id_ names the inode)
+   * @param resp filled with the response (never kFsRedirect)
+   * @param served_by if non-null, set to the container that answered
+   */
+  clio::run::TaskResume CallInodeOwner(clio::run::u32 op, const FsReq &req,
+                                       FsResp &resp,
+                                       clio::run::u32 *served_by = nullptr);
   /**
    * Send ShardOp `op` to container `target` without waiting (fan-out).
    * @param target container (may be this one)
@@ -929,6 +959,28 @@ class Runtime : public clio::run::Container {
   bool DeferredWritesSafe();
   /** kTableBgImage: write the CTE image of every block in bg_due_. */
   clio::run::TaskResume WriteDeferredImages();
+  /**
+   * Write the deferred CTE image of one due block, unless an rmdir holds it
+   * (sealed: kept due, DropBlock settles it) or it left the cache. Marks the
+   * slot bg_writing_ for the fence and the write, so DropBlock cannot delete
+   * the blob (and the purge the directory's tag) while an image is in
+   * flight (#1506; hash_fs #1451: a removed directory's image was written
+   * after its tag was purged).
+   * @param key the due block
+   */
+  clio::run::TaskResume WriteOneDeferredImage(TableBlockKey key);
+  /**
+   * Fence and write one block image for WriteOneDeferredImage: skip it when
+   * the stored image is newer, requeue it when the fence cannot read or the
+   * block changed or was sealed meanwhile, settle the slot when it caught up.
+   * @param key the block
+   * @param slot its home slot (bg_writing_ held by the caller)
+   * @param image the image taken at version ver
+   * @param ver the block version the image holds
+   */
+  clio::run::TaskResume FenceAndWriteImage(
+      TableBlockKey key, std::shared_ptr<TableBlockSlot> slot,
+      BlockBlobWrite image, clio::run::u64 ver);
   /** Execute ShardOp `op` against this container's state. */
   clio::run::TaskResume ExecShardOp(clio::run::u32 op, const FsReq &req,
                                     FsResp &resp);
@@ -2045,6 +2097,65 @@ class Runtime : public clio::run::Container {
    * @return true when the inode was dirtied after `since`
    */
   bool DirtiedAfterLocked(clio::run::u64 packed, clio::run::u64 since);
+  /**
+   * Record that a FlushInodes caller owes an inode another task is storing:
+   * that store may carry the caller's change, which is acknowledged only
+   * once a store taken after it, and its pushes, are done (#1506; hash_fs
+   * #1452). The target is the inode's dirty sequence now, capped at the
+   * caller's horizon: a later store number covers the caller's change, and
+   * changes made after the caller started are not waited for.
+   * meta_mu_ held.
+   * @param packed the inode
+   * @param upto DirtySeq() when the FlushInodes call started
+   * @param owed inode -> dirty sequence a finished store must reach
+   */
+  void NoteOwedLocked(clio::run::u64 packed, clio::run::u64 upto,
+                      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
+  /**
+   * NoteOwedLocked for every inode being stored with a change after `since`
+   * (every one when `since` is 0). meta_mu_ held.
+   * @param since as for FlushInodes
+   * @param upto DirtySeq() when the FlushInodes call started
+   * @param owed as for NoteOwedLocked
+   */
+  void CaptureStoringLocked(
+      clio::run::u64 since, clio::run::u64 upto,
+      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
+  /**
+   * Drop the owed inodes whose change is stored and pushed: a store that
+   * reached the target finished, the inode has nothing left to store, or
+   * this call's own store of it failed (reported already). meta_mu_ held.
+   * @param failed inodes this call failed to store
+   * @param owed as for NoteOwedLocked; covered entries are erased
+   * @return how many are still owed
+   */
+  size_t OwedPendingLocked(
+      const std::unordered_set<clio::run::u64> &failed,
+      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
+  /**
+   * Take inode `packed` out of the dirty set for storing: snapshot its
+   * record, push and holders, and mark it being stored. An inode no longer
+   * in memory is just dropped from the dirty set. meta_mu_ held.
+   * @param packed the dirty inode
+   * @param w receives the work
+   * @return true when there is a record to store
+   */
+  bool TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w);
+  /**
+   * Bookkeeping after storing and pushing one record: register a resync's
+   * holders, drop the ones gone, and clear or keep the dirty state.
+   * meta_mu_ held.
+   * @param w the work stored
+   * @param src the store's return code
+   * @param gone holders that no longer cache it
+   * @param since as for FlushInodes
+   * @param err as for FlushInodes (optional)
+   * @param failed records this call gave up on (gets w.packed on failure)
+   */
+  void FinishInodeWorkLocked(const FsInodeWork &w, int src,
+                             const std::vector<clio::run::u32> &gone,
+                             clio::run::u64 since, int *err,
+                             std::unordered_set<clio::run::u64> *failed);
   /** Inodes dropped and queued for purge, until the purge ran (meta_mu_). */
   std::unordered_set<clio::run::u64> dying_;
   /**
@@ -2142,6 +2253,9 @@ class Runtime : public clio::run::Container {
   std::unordered_map<clio::run::u64, clio::run::u64> inode_dirty_seq_;
   clio::run::u64 dirty_seq_ = 0;  ///< meta_mu_; last number handed out
   std::unordered_set<clio::run::u64> inode_storing_;  ///< meta_mu_
+  /** meta_mu_; highest dirty sequence a finished store of the inode carried
+   *  (kept while inode_dirty_seq_ holds the inode) */
+  std::unordered_map<clio::run::u64, clio::run::u64> inode_stored_seq_;
 
   // ---- public-handler building blocks (filesystem_runtime.cc) ----
   /**

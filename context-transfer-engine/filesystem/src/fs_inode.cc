@@ -106,6 +106,7 @@ clio::run::TaskResume Runtime::DiscardInodeRecord(
     inodes_.erase(packed);
     inode_dirty_.erase(packed);
     inode_dirty_seq_.erase(packed);
+    inode_stored_seq_.erase(packed);
   }
   auto d = cte_.AsyncTagDelXattr(id, kInodeKey, 0, InodeRecQuery(packed));
   CLIO_CO_AWAIT(d);  // best effort: a leftover record names nothing
@@ -233,16 +234,6 @@ bool DecInodePush(const std::string &s, Runtime::FsAttr *a, std::string *link,
   return Runtime::DecodeAttr(d, a) && d.Str(link) && d.U64(seq);
 }
 
-/** One inode record to store and push. */
-struct InodeWork {
-  clio::run::u64 packed = 0;
-  std::string rec;                      ///< the CTE record
-  std::string push;                     ///< EncInodePush of the same state
-  std::map<clio::run::u32, clio::run::u64> holders;  ///< caching it (+ reg)
-  std::map<clio::run::u32, clio::run::u64> leases;   ///< their lease ends
-  bool resync = false;  ///< holders unknown: pushed to every container
-  clio::run::u64 seq = 0;  ///< dirty sequence number of the stored change
-};
 }  // namespace
 
 /** CLIO_TRACE_INODE=1: log every inode record stored and loaded (size,
@@ -408,19 +399,162 @@ clio::run::TaskResume Runtime::StoreAndPushInode(
   CLIO_TASK_BODY_END
 }
 
+void Runtime::NoteOwedLocked(
+    clio::run::u64 packed, clio::run::u64 upto,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
+  if (owed->count(packed) != 0) return;
+  auto sit = inode_dirty_seq_.find(packed);
+  if (sit == inode_dirty_seq_.end()) return;  // nothing left to store
+  (*owed)[packed] = std::min(sit->second, upto);
+}
+
+void Runtime::CaptureStoringLocked(
+    clio::run::u64 since, clio::run::u64 upto,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
+  for (clio::run::u64 packed : inode_storing_) {
+    if (since == 0 || DirtiedAfterLocked(packed, since)) {
+      NoteOwedLocked(packed, upto, owed);
+    }
+  }
+}
+
+size_t Runtime::OwedPendingLocked(
+    const std::unordered_set<clio::run::u64> &failed,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
+  for (auto it = owed->begin(); it != owed->end();) {
+    const clio::run::u64 packed = it->first;
+    auto st = inode_stored_seq_.find(packed);
+    const bool covered =
+        failed.count(packed) != 0 || inode_dirty_seq_.count(packed) == 0 ||
+        (st != inode_stored_seq_.end() && st->second >= it->second) ||
+        (inode_storing_.count(packed) == 0 &&
+         inode_dirty_.count(packed) == 0);
+    it = covered ? owed->erase(it) : std::next(it);
+  }
+  return owed->size();
+}
+
+bool Runtime::TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w) {
+  auto fit = inodes_.find(packed);
+  if (fit == inodes_.end()) {
+    if (TraceInode()) {
+      // Suspected loss path: a dirty inode no longer in memory has its
+      // unstored change discarded while the flush reports success.
+      HLOG(kWarning, "[INODE] DROP dirty {} on container {}: not in "
+           "memory, its pending record is discarded", packed, container_id_);
+    }
+    inode_dirty_seq_.erase(packed);
+    inode_stored_seq_.erase(packed);
+    inode_store_failed_ms_.erase(packed);
+    return false;
+  }
+  const InodeState &fi = *fit->second;
+  inode_storing_.insert(packed);
+  w->packed = packed;
+  auto sit = inode_dirty_seq_.find(packed);
+  w->seq = sit == inode_dirty_seq_.end() ? 0 : sit->second;
+  // The sequence first: the stored record carries the sequence of the push
+  // it precedes, so whoever loads it next continues above.
+  const clio::run::u64 seq = ++fit->second->push_seq_;
+  w->rec = EncodeInodeRecord(fi, FileSize(fi), container_id_, false);
+  FsAttr a;
+  InodeAttrLocked(fi, &a);
+  w->push = EncInodePush(a, fi.symlink_, seq);
+  w->holders = fi.holders_;
+  w->leases = fi.holder_lease_ms_;
+  if (fi.holders_unknown_) {
+    fit->second->holders_unknown_ = false;
+    w->resync = true;
+    // Caches from an earlier incarnation expire by this horizon.
+    const clio::run::u64 horizon =
+        started_ms_ + kCacheLeaseMs + kCacheLeaseSlackMs;
+    for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+      if (c == container_id_) continue;
+      w->holders.emplace(c, 0);
+      w->leases[c] = std::max(w->leases[c], horizon);
+    }
+  }
+  return true;
+}
+
+void Runtime::FinishInodeWorkLocked(const FsInodeWork &w, int src,
+                                    const std::vector<clio::run::u32> &gone,
+                                    clio::run::u64 since, int *err,
+                                    std::unordered_set<clio::run::u64> *failed) {
+  inode_storing_.erase(w.packed);
+  auto fit = inodes_.find(w.packed);
+  if (fit != inodes_.end()) {
+    if (w.resync) {
+      // Everyone who took the push caches it: register them, with the
+      // lease the resync assumed (see CommitBlock).
+      for (const auto &hv : w.holders) {
+        if (std::find(gone.begin(), gone.end(), hv.first) != gone.end()) {
+          continue;
+        }
+        if (fit->second->holders_.count(hv.first) == 0) {
+          fit->second->holders_[hv.first] = reg_seq_++;
+        }
+        auto lt = w.leases.find(hv.first);
+        if (lt != w.leases.end()) {
+          clio::run::u64 &lease = fit->second->holder_lease_ms_[hv.first];
+          lease = std::max(lease, lt->second);
+        }
+      }
+    }
+    DropGoneHolders(gone, w.holders, &fit->second->holders_,
+                    &fit->second->holder_lease_ms_);
+  }
+  if (src == 0) {
+    inode_store_failed_ms_.erase(w.packed);
+    auto sit = inode_dirty_seq_.find(w.packed);
+    if (inode_dirty_.count(w.packed) == 0 && sit != inode_dirty_seq_.end() &&
+        sit->second == w.seq) {
+      inode_dirty_seq_.erase(sit);
+      inode_stored_seq_.erase(w.packed);
+    } else if (sit != inode_dirty_seq_.end()) {
+      clio::run::u64 &done = inode_stored_seq_[w.packed];
+      done = std::max(done, w.seq);
+    }
+    return;
+  }
+  HLOG(kWarning, "filesystem: storing inode {} failed (rc {}); will retry",
+       w.packed, src);
+  if (fit != inodes_.end()) inode_dirty_.insert(w.packed);
+  inode_store_failed_ms_[w.packed] = SteadyMs();
+  failed->insert(w.packed);
+  if (err != nullptr && *err == 0 && w.seq > since) {
+    *err = clio::cte::core::PutRcIsNoSpace(static_cast<clio::run::u32>(src))
+               ? ENOSPC
+               : EIO;
+  }
+}
+
 clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
   std::unordered_set<clio::run::u64> failed;  // tried this call; stay dirty
+  // Records other tasks store that may carry this caller's change, with the
+  // dirty sequence a finished store of each must reach.
+  std::unordered_map<clio::run::u64, clio::run::u64> owed;
+  clio::run::u64 upto = 0;  // DirtySeq() as this call starts
+  bool first_scan = true;
   // Store what is dirty now, then push it to every container caching the
-  // inode. An inode another task is storing stays dirty and is picked up
-  // after it finishes: that store may predate this task's change, which must
-  // be durable and pushed before this task replies.
+  // inode. An inode another task is storing stays owed until a store that
+  // carries this task's change finishes: the store in flight may predate the
+  // change, and the change must be durable and pushed before this task
+  // replies -- whichever task ends up storing it (#1506: a size advance was
+  // acked while a third task stored it, and the writer's next stat on
+  // another node saw the old size).
   for (;;) {
-    std::vector<InodeWork> work;
+    std::vector<FsInodeWork> work;
     size_t busy = 0;
     {
       std::lock_guard<std::mutex> g(meta_mu_);
+      if (first_scan) {
+        upto = dirty_seq_;
+        CaptureStoringLocked(since, upto, &owed);  // before this takes any
+        first_scan = false;
+      }
       for (auto it = inode_dirty_.begin(); it != inode_dirty_.end();) {
         const clio::run::u64 packed = *it;
         if (failed.count(packed) != 0) {
@@ -435,7 +569,7 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
           continue;
         }
         if (inode_storing_.count(packed) != 0) {
-          ++busy;
+          NoteOwedLocked(packed, upto, &owed);
           ++it;
           continue;
         }
@@ -443,103 +577,25 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
           ++it;  // failed moments ago and not this caller's change
           continue;
         }
-        auto fit = inodes_.find(packed);
-        if (fit != inodes_.end()) {
-          const InodeState &fi = *fit->second;
-          inode_storing_.insert(packed);
-          InodeWork w;
-          w.packed = packed;
-          auto sit = inode_dirty_seq_.find(packed);
-          w.seq = sit == inode_dirty_seq_.end() ? 0 : sit->second;
-          // The sequence first: the stored record carries the sequence of
-          // the push it precedes, so whoever loads it next continues above.
-          const clio::run::u64 seq = ++fit->second->push_seq_;
-          w.rec = EncodeInodeRecord(fi, FileSize(fi), container_id_, false);
-          FsAttr a;
-          InodeAttrLocked(fi, &a);
-          w.push = EncInodePush(a, fi.symlink_, seq);
-          w.holders = fi.holders_;
-          w.leases = fi.holder_lease_ms_;
-          if (fi.holders_unknown_) {
-            fit->second->holders_unknown_ = false;
-            w.resync = true;
-            // Caches from an earlier incarnation expire by this horizon.
-            const clio::run::u64 horizon =
-                started_ms_ + kCacheLeaseMs + kCacheLeaseSlackMs;
-            for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
-              if (c == container_id_) continue;
-              w.holders.emplace(c, 0);
-              w.leases[c] = std::max(w.leases[c], horizon);
-            }
-          }
-          work.push_back(std::move(w));
-        }
-        if (fit == inodes_.end()) {
-          if (TraceInode()) {
-            // Suspected loss path: a dirty inode no longer in memory has its
-            // unstored change discarded while the flush reports success.
-            HLOG(kWarning, "[INODE] DROP dirty {} on container {}: not in "
-                 "memory, its pending record is discarded", packed,
-                 container_id_);
-          }
-          inode_dirty_seq_.erase(packed);
-          inode_store_failed_ms_.erase(packed);
-        }
+        FsInodeWork w;
+        if (TakeInodeWorkLocked(packed, &w)) work.push_back(std::move(w));
         it = inode_dirty_.erase(it);  // dropped inodes need no record
       }
     }
-    for (const InodeWork &w : work) {
+    for (const FsInodeWork &w : work) {
       int src = 0;
       std::vector<clio::run::u32> gone;
       CLIO_CO_AWAIT(StoreAndPushInode(w.packed, w.rec, w.push, w.holders,
                                       w.leases, src, &gone));
       std::lock_guard<std::mutex> g(meta_mu_);
-      inode_storing_.erase(w.packed);
-      auto fit = inodes_.find(w.packed);
-      if (fit != inodes_.end()) {
-        if (w.resync) {
-          // Everyone who took the push caches it: register them, with the
-          // lease the resync assumed (see CommitBlock).
-          for (const auto &hv : w.holders) {
-            if (std::find(gone.begin(), gone.end(), hv.first) != gone.end()) {
-              continue;
-            }
-            if (fit->second->holders_.count(hv.first) == 0) {
-              fit->second->holders_[hv.first] = reg_seq_++;
-            }
-            auto lt = w.leases.find(hv.first);
-            if (lt != w.leases.end()) {
-              clio::run::u64 &lease = fit->second->holder_lease_ms_[hv.first];
-              lease = std::max(lease, lt->second);
-            }
-          }
-        }
-        DropGoneHolders(gone, w.holders, &fit->second->holders_,
-                        &fit->second->holder_lease_ms_);
-      }
-      if (src == 0) {
-        inode_store_failed_ms_.erase(w.packed);
-        auto sit = inode_dirty_seq_.find(w.packed);
-        if (inode_dirty_.count(w.packed) == 0 &&
-            sit != inode_dirty_seq_.end() && sit->second == w.seq) {
-          inode_dirty_seq_.erase(sit);
-        }
-      } else {
-        HLOG(kWarning, "filesystem: storing inode {} failed (rc {}); will "
-             "retry", w.packed, src);
-        if (fit != inodes_.end()) inode_dirty_.insert(w.packed);
-        inode_store_failed_ms_[w.packed] = SteadyMs();
-        failed.insert(w.packed);
-        if (err != nullptr && *err == 0 && w.seq > since) {
-          *err = clio::cte::core::PutRcIsNoSpace(
-                     static_cast<clio::run::u32>(src))
-                     ? ENOSPC
-                     : EIO;
-        }
-      }
+      FinishInodeWorkLocked(w, src, gone, since, err, &failed);
     }
-    if (busy == 0 && work.empty()) break;
-    if (busy == 0) continue;  // anything dirtied meanwhile goes too
+    if (!work.empty()) continue;  // anything dirtied meanwhile goes too
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      busy = OwedPendingLocked(failed, &owed);
+    }
+    if (busy == 0) break;
     CLIO_CO_AWAIT(clio::run::yield(kStoreBusyPollUs));
   }
   CLIO_CO_RETURN;
@@ -613,15 +669,19 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   r.a_ = container_id_;
   r.b_ = fetch ? 1u : 0u;  // register for pushes only when we will cache it
   const clio::run::u64 asked_ms = SteadyMs();
-  CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp));
-  // Fetched now (registered with the lease from asked_ms) or not cached at
-  // all: a client may keep it no longer than that lease, and not at all
-  // when this node did not register.
-  if (lease != nullptr) *lease = fetch ? std::min(*lease, asked_ms + kCacheLeaseMs) : 0;
+  clio::run::u32 served = home;
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeStat, r, resp, &served));
+  // Answered by another owner than the one this copy would be kept for
+  // (membership changed while asking): the answer stands, the copy is not
+  // kept. Otherwise fetched now (registered with the lease from asked_ms) or
+  // not cached at all: a client may keep it no longer than that lease, and
+  // not at all when this node did not register.
+  const bool keep = fetch && served == home;
+  if (lease != nullptr) *lease = keep ? std::min(*lease, asked_ms + kCacheLeaseMs) : 0;
   if (!fetch) CLIO_CO_RETURN;
   std::lock_guard<std::mutex> g(icache_mu_);
   auto lit = iloading_.find(packed);
-  if (resp.rc_ == 0) {
+  if (resp.rc_ == 0 && keep) {
     InodeCacheEnt ent;
     ent.attr_ = resp.attr_;
     ent.symlink_ = resp.str_;
