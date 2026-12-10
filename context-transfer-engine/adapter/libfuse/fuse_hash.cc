@@ -1925,12 +1925,65 @@ void ReplyEntry(fuse_req_t req, const struct fuse_entry_param &e) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// A file another node removed under a dentry the kernel still holds (#1323)
+// ---------------------------------------------------------------------------
+//
+// An unlink elsewhere revokes this daemon's lease on the name before it is
+// acknowledged, but the kernel applies that invalidation only once it can
+// take the directory's lock, and the wait for it is bounded (kInvalWaitMs).
+// Meanwhile open(O_CREAT) here still walks onto the old positive dentry: the
+// permission check refreshes the inode's revoked attributes (GETATTR) and
+// the open goes to the inode (OPEN), and both find the file gone. ENOENT
+// there failed the open outright -- the kernel never falls back to CREATE.
+// ESTALE makes the VFS walk the path again with LOOKUP_REVAL: the forced
+// lookup finds the name gone (or another node's new file under it) and the
+// open creates (or opens) as POSIX requires. A plain stat ends in ENOENT, as
+// before. The VFS retries an ESTALE syscall once, so a thread is given ESTALE
+// for an inode once: if its retry reaches the same inode again (this node's
+// view of the directory still names it) the answer is the real ENOENT.
+
+/** A thread's last ESTALE for a vanished inode (guarded by g_stale_mu). */
+struct StaleGiven {
+  fuse_ino_t ino = 0;
+  std::chrono::steady_clock::time_point when;
+};
+std::mutex g_stale_mu;
+std::unordered_map<pid_t, StaleGiven> g_stale_given;
+/** Longest a thread's retry may take to come back to the same inode. */
+constexpr std::chrono::seconds kStaleRetryBound{1};
+
+/**
+ * The errno for an operation that found a file inode gone, given the kernel
+ * reached it through a dentry it still holds: ESTALE once per thread and
+ * inode (the VFS then looks the path up again), ENOENT on that retry.
+ * @param req the request (its thread)
+ * @param ino the kernel inode
+ * @return ESTALE or ENOENT
+ */
+int VanishedErrno(fuse_req_t req, fuse_ino_t ino) {
+  const pid_t tid = fuse_req_ctx(req)->pid;
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> g(g_stale_mu);
+  auto it = g_stale_given.find(tid);
+  if (it != g_stale_given.end() && it->second.ino == ino &&
+      now - it->second.when < kStaleRetryBound) {
+    g_stale_given.erase(it);
+    return ENOENT;
+  }
+  if (g_stale_given.size() >= 4096) g_stale_given.clear();
+  g_stale_given[tid] = StaleGiven{ino, now};
+  return ESTALE;
+}
+
 /**
  * Reply with the attributes of an inode under its attribute lease.
  * @param req the request
  * @param ino the inode
+ * @param by_name the kernel asked through a dentry, not an open file: a
+ *        file found gone is answered VanishedErrno (#1323)
  */
-void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
+void ReplyAttr(fuse_req_t req, fuse_ino_t ino, bool by_name = false) {
   // The attribute lease is taken by the getattr itself, before it reads.
   const LeaseMark m = MarkLeases(ino);
   LeaseAsk ask;
@@ -1943,7 +1996,12 @@ void ReplyAttr(fuse_req_t req, fuse_ino_t ino) {
                    "%s\n", static_cast<unsigned long long>(ino),
                    std::strerror(rc));
     }
-    fuse_reply_err(req, rc);
+    bool file = by_name && rc == ENOENT && ino != FUSE_ROOT_ID;
+    if (file) {
+      std::lock_guard<std::mutex> g(g_mu);
+      file = !IsDirLocked(ino);
+    }
+    fuse_reply_err(req, file ? VanishedErrno(req, ino) : rc);
     return;
   }
   struct stat st;
@@ -2064,7 +2122,7 @@ void ForgetMulti(fuse_req_t req, size_t count,
  * kernel drops its own copy after every create or unlink in it, and checks
  * permissions on the next path walk through it).
  */
-void GetAttr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {
+void GetAttr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   struct stat st;
   double s = 0.0;
   {
@@ -2076,7 +2134,7 @@ void GetAttr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {
     fuse_reply_attr(req, &st, s);
     return;
   }
-  ReplyAttr(req, ino);
+  ReplyAttr(req, ino, fi == nullptr);
 }
 
 /** @return nanoseconds of a timespec (UTIME_NOW: now) */
@@ -2723,7 +2781,9 @@ void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
                           0, h, &created);
   if (rc != 0) {
     delete h;
-    fuse_reply_err(req, rc);
+    // The kernel opens only a file it holds a dentry for: gone means another
+    // node's unlink or rename won the race (#1323).
+    fuse_reply_err(req, rc == ENOENT ? VanishedErrno(req, ino) : rc);
     return;
   }
   SetOpen(req, fi, h, ino);
