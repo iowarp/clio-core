@@ -65,6 +65,26 @@ bool SkipOriginAck() {
 constexpr clio::run::u64 kDaemonIdleMs = 3ull * kMaxDaemonLeaseMs;
 /** A revoke-before-ack wait longer than this is logged. */
 constexpr clio::run::u64 kSlowRevokeMs = 2000;
+/**
+ * Longest a LeasePoll holding only revokes nobody waits for keeps gathering
+ * more before it returns (us). Returned one at a time, a daemon's echoes
+ * and unowed attribute revokes made a poll round trip each, with the poll
+ * task re-checking every 50 us all its short life (#1481).
+ */
+constexpr double kRevokeGatherUs = 2000.0;
+/** How often a gathering LeasePoll looks for a waited revoke (us). */
+constexpr double kRevokeGatherPollUs = 200.0;
+
+/**
+ * @param revs revokes collected for a daemon
+ * @return true if a change waits for the ack of any of them
+ */
+bool AnyWaited(const std::vector<LeaseRevoke> &revs) {
+  for (const LeaseRevoke &r : revs) {
+    if (r.waited_) return true;
+  }
+  return false;
+}
 }  // namespace
 
 namespace {
@@ -108,6 +128,8 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.own_ = (cur != nullptr && d.pid_ != 0 && cur->task_id_.pid_ == d.pid_ &&
             cur->task_id_.node_id_ == d.node_) ? 1u : 0u;
   const clio::run::u64 seq = r.seq_;
+  // AwaitRevokes skips the origin daemon (RevokesPendingLocked).
+  r.waited_ = cur != nullptr && owe && !(r.own_ != 0 && SkipOriginAck());
   if (kind < 5) {
     g_revoke_counts[kind][owe && cur != nullptr ? 1 : 0][r.own_ ? 1 : 0]
         .fetch_add(1, std::memory_order_relaxed);
@@ -137,9 +159,10 @@ void Runtime::OwePendingAttrRevokesLocked(clio::run::u64 id) {
   const clio::run::Task *cur = clio::run::GetCurrentTask().get();
   if (cur == nullptr) return;
   for (auto &[daemon, d] : daemons_) {
-    for (const LeaseRevoke &r : d.queue_) {
+    for (LeaseRevoke &r : d.queue_) {
       if (r.kind_ == kRevokeAttr && r.id_ == id && r.seq_ > d.acked_) {
         task_revokes_[cur].push_back(r.seq_);
+        r.waited_ = true;
       }
     }
   }
@@ -562,6 +585,7 @@ clio::run::TaskResume Runtime::LeasePoll(
         std::min<clio::run::u32>(task->wait_ms_, kMaxLeasePollMs) * 1000.0;
     clio::run::u64 ack = task->ack_seq_;
     std::vector<LeaseRevoke> revs;
+    double first_us = -1.0;  // when the first revoke was collected
     while (true) {
       {
         std::lock_guard<std::mutex> g(lease_mu_);
@@ -573,7 +597,15 @@ clio::run::TaskResume Runtime::LeasePoll(
       ack = 0;  // taken once
       const double waited_us = std::chrono::duration<double, std::micro>(
           std::chrono::steady_clock::now() - t0).count();
-      if (!revs.empty() || waited_us >= wait_us) break;
+      if (waited_us >= wait_us) break;
+      if (!revs.empty()) {
+        // A revoke a change waits for leaves at once; revokes nobody waits
+        // for (echoes, unowed attribute revokes) gather a little first.
+        if (first_us < 0.0) first_us = waited_us;
+        if (AnyWaited(revs) || waited_us - first_us >= kRevokeGatherUs) break;
+        CLIO_CO_AWAIT(clio::run::yield(kRevokeGatherPollUs));
+        continue;
+      }
       // A revoke waits on this poll, so look often: every 50 us at first,
       // backing off to 1 ms while nothing comes.
       CLIO_CO_AWAIT(clio::run::yield(std::clamp(waited_us / 8.0, 50.0,

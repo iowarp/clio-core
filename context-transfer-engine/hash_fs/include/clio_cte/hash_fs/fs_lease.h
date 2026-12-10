@@ -121,6 +121,9 @@ struct LeaseRevoke {
    *  several containers: BumpDirEntriesChanged). The daemon may coalesce
    *  its kernel invalidation (#1481). */
   clio::run::u32 lazy_ = 0;
+  /** Runtime only: a change waits for this revoke's ack (LeasePoll returns
+   *  at once for it; others it gathers briefly). */
+  bool waited_ = false;
 };
 
 /**
