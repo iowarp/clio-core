@@ -598,9 +598,16 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       }
     }
     InstallLoadedBlock(key, slot, lrc, &out);
-    if (lrc == kFsRedirect && attempt < 50) {
-      // The home and this node disagree about membership for a moment.
-      CLIO_CO_AWAIT(clio::run::yield(1000.0));
+    if (lrc == kFsRedirect &&
+        std::chrono::steady_clock::now() - wait_t0 <
+            std::chrono::seconds(kHomeFailoverWaitS)) {
+      // The home and this node disagree about membership: one has declared
+      // a node dead (or back) and the other not yet. Two failure detectors
+      // agree within ~10 s, not within the 50 ms this used to wait (#1506:
+      // a listing during an outage failed EIO while the stand-in had not yet
+      // seen the death this node had).
+      CLIO_CO_AWAIT(clio::run::yield(attempt < 50 ? 1000.0
+                                                  : kHomeFailoverPollUs));
       continue;
     }
     if (!mine && lrc == EIO && BlockHome(dir, k) != home && attempt < 3) {
@@ -1033,58 +1040,92 @@ clio::run::TaskResume Runtime::WriteDeferredImages() {
       bg_due_.clear();
     }
     for (const TableBlockKey &key : due) {
-      BlockBlobWrite image;
-      clio::run::u64 ver = 0;
-      std::shared_ptr<TableBlockSlot> slot;
-      {
-        std::lock_guard<std::mutex> g(ns_mu_);
-        auto it = blocks_.find(key);
-        if (it == blocks_.end() || !it->second->home_) continue;
-        slot = it->second;
-        image = MakeImageWrite(slot->blk_);
-        ver = slot->blk_.version_;
-      }
-      // Fence: the stored image must not be newer than ours (written by a
-      // stand-in this node never heard of); then it is the truth, not ours.
-      {
-        InodeTableBlock stored;
-        int rrc = 0;
-        CLIO_CO_AWAIT(ReadBlockCte(key.dir_, key.index_, &stored, rrc));
-        if (rrc == 0 && stored.version_ > ver) {
-          HLOG(kWarning, "filesystem: block {}/{} stored at version {} is newer "
-               "than this home's {}: not overwriting it", key.dir_,
-               key.index_, stored.version_, ver);
-          continue;
-        }
-        if (TraceDirBlock()) {
-          HLOG(kWarning, "[DIRBLOCK] bg fence {}/{} on container {}: stored "
-               "rc {} version {}, ours {}", key.dir_, key.index_,
-               container_id_, rrc, rrc == 0 ? stored.version_ : 0, ver);
-        }
-        if (rrc != 0 && rrc != ENOENT) {
-          std::lock_guard<std::mutex> g(ns_mu_);
-          bg_due_.insert(key);  // could not check: next sweep
-          continue;
-        }
-      }
-      if (!DeferredWritesSafe()) {
-        std::lock_guard<std::mutex> g(ns_mu_);
-        bg_due_.insert(key);
-        continue;
-      }
-      int rc = 0;
-      CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
-      if (TraceDirBlock()) {
-        HLOG(kWarning, "[DIRBLOCK] bg image {}/{} on container {}: version {} "
-             "rc {}", key.dir_, key.index_, container_id_, ver, rc);
-      }
+      CLIO_CO_AWAIT(WriteOneDeferredImage(key));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteOneDeferredImage(TableBlockKey key) {
+  CLIO_TASK_BODY_BEGIN
+  BlockBlobWrite image;
+  clio::run::u64 ver = 0;
+  std::shared_ptr<TableBlockSlot> slot;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = blocks_.find(key);
+    if (it == blocks_.end() || !it->second->home_) CLIO_CO_RETURN;
+    if (it->second->blk_.sealed_) {
+      // An rmdir holds it: its blob is about to go with the directory. If
+      // the rmdir fails it unseals, and the image is still owed.
+      bg_due_.insert(key);
+      CLIO_CO_RETURN;
+    }
+    slot = it->second;
+    slot->bg_writing_ = true;
+    image = MakeImageWrite(slot->blk_);
+    ver = slot->blk_.version_;
+  }
+  CLIO_CO_AWAIT(FenceAndWriteImage(key, slot, image, ver));
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    slot->bg_writing_ = false;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FenceAndWriteImage(
+    TableBlockKey key, std::shared_ptr<TableBlockSlot> slot,
+    BlockBlobWrite image, clio::run::u64 ver) {
+  CLIO_TASK_BODY_BEGIN
+  // Fence: the stored image must not be newer than ours (written by a
+  // stand-in this node never heard of); then it is the truth, not ours.
+  {
+    InodeTableBlock stored;
+    int rrc = 0;
+    CLIO_CO_AWAIT(ReadBlockCte(key.dir_, key.index_, &stored, rrc));
+    if (rrc == 0 && stored.version_ > ver) {
+      HLOG(kWarning, "filesystem: block {}/{} stored at version {} is newer "
+           "than this home's {}: not overwriting it", key.dir_, key.index_,
+           stored.version_, ver);
+      CLIO_CO_RETURN;
+    }
+    if (TraceDirBlock()) {
+      HLOG(kWarning, "[DIRBLOCK] bg fence {}/{} on container {}: stored rc {} "
+           "version {}, ours {}", key.dir_, key.index_, container_id_, rrc,
+           rrc == 0 ? stored.version_ : 0, ver);
+    }
+    if (rrc != 0 && rrc != ENOENT) {
       std::lock_guard<std::mutex> g(ns_mu_);
-      if (rc == 0 && slot->blk_.version_ == ver) {
-        SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
-        slot->bg_deferred_ = false;
-      } else {
-        bg_due_.insert(key);  // changed meanwhile, or failed: next sweep
-      }
+      bg_due_.insert(key);  // could not check: next sweep
+      CLIO_CO_RETURN;
+    }
+  }
+  {
+    // Sealed (an rmdir) or dropped while fencing: no image may land now.
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = blocks_.find(key);
+    if (it == blocks_.end() || it->second != slot) CLIO_CO_RETURN;
+    if (slot->blk_.sealed_ || !DeferredWritesSafe()) {
+      bg_due_.insert(key);
+      CLIO_CO_RETURN;
+    }
+  }
+  int rc = 0;
+  CLIO_CO_AWAIT(WriteBlockBlob(key.dir_, key.index_, image, rc));
+  if (TraceDirBlock()) {
+    HLOG(kWarning, "[DIRBLOCK] bg image {}/{} on container {}: version {} "
+         "rc {}", key.dir_, key.index_, container_id_, ver, rc);
+  }
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    if (rc == 0 && slot->blk_.version_ == ver) {
+      SettleBlobWriteLocked(*slot, image, 0, false);  // the CTE caught up
+      slot->bg_deferred_ = false;
+    } else {
+      bg_due_.insert(key);  // changed meanwhile, or failed: next sweep
     }
   }
   CLIO_CO_RETURN;
@@ -1994,6 +2035,17 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
     int crc = 0;
     CLIO_CO_AWAIT(CommitBlock(slot, after, crc, evp));
     if (crc != 0 && rc == 0) rc = crc;
+  } else if (rc == 0 && op == kTableInsert) {
+    // The name was already there (an O_CREAT open of a file another node
+    // is creating at this moment): its creator's change may not be
+    // committed and pushed yet. Answering now handed out a row this
+    // requester's own copy did not have, so the getattr libfuse makes right
+    // after the create answered ENOENT and open(O_CREAT) failed (#1506 --
+    // and a row that is not yet durable must not be revealed anyway). Wait
+    // for the version that holds it, as its creator does.
+    int crc = 0;
+    CLIO_CO_AWAIT(CommitBlock(slot, after, crc, evp));
+    if (crc != 0) rc = crc;
   }
   // One sample per mutation that reached its block, 0 included.
   ev::Add(ev::kFsRowWait, row_ev.wait_cyc_);
@@ -2230,7 +2282,16 @@ clio::run::TaskResume Runtime::DropBlock(const FsReq &req, FsResp &resp) {
   }
   // The sealed block stays cached until its blob is gone: a racing create
   // finds it sealed (ENOENT), and no load can bring back the blob's
-  // unsealed image in the meantime.
+  // unsealed image in the meantime. An image the background writer took
+  // before the seal must land (or be abandoned) first: written after the
+  // drop, it would bring the removed directory's blob back (#1506).
+  while (sealed != nullptr) {
+    {
+      std::lock_guard<std::mutex> g(ns_mu_);
+      if (!sealed->bg_writing_) break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kCommitPollUs));
+  }
   if (dir_journal_) {
     JournalDropBlock(req.dir_id_, req.block_);
   } else {
@@ -2747,7 +2808,13 @@ clio::run::TaskResume Runtime::ResolvePath(const std::string &path,
 clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
                                        FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  for (int attempt = 0; attempt < 200; ++attempt) {
+  const auto t0 = std::chrono::steady_clock::now();
+  // At least 200 attempts, and for as long as two nodes' views of a death
+  // may disagree (the home redirects until it has seen it, #1506).
+  for (int attempt = 0;
+       attempt < 200 || std::chrono::steady_clock::now() - t0 <
+                            std::chrono::seconds(kHomeFailoverWaitS);
+       ++attempt) {
     std::shared_ptr<TableBlockSlot> slot;
     int rc = 0;
     CLIO_CO_AWAIT(WalkToBlock(req.dir_id_, KeyOf(req.leaf_), slot, rc));

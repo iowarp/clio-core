@@ -33,12 +33,10 @@
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_runtime/ipc_manager.h>
-#ifndef _WIN32
-#include <fnmatch.h>
-#endif
 #include <clio_cae/core/constants.h>  // For kCaePoolId
 #include <clio_cae/core/core_client.h>
 #include <clio_cae/core/core_tasks.h>
+#include <clio_cae/core/factory/glob_match.h>
 #include <clio_cae/core/factory/hdf5_file_assimilator.h>
 
 #include "adapter/hdf5_vol/clio_vol_layout.h"
@@ -180,11 +178,34 @@ std::string Hdf5AttrValueJson(hid_t attr) {
     for (int64_t x : v)
       vals.push_back(sign ? std::to_string(x)
                           : std::to_string(static_cast<uint64_t>(x)));
+  } else if (ok && cls == H5T_ENUM) {
+    // An enum (h5py stores numpy bools as one: FALSE=0, TRUE=1) is written
+    // as its member name; h5py's bool enum as JSON true/false.
+    const size_t sz = H5Tget_size(ftype);
+    std::vector<unsigned char> raw(static_cast<size_t>(n) * sz);
+    hid_t mt = H5Tget_native_type(ftype, H5T_DIR_DEFAULT);
+    ok = mt >= 0 && (n == 0 || H5Aread(attr, mt, raw.data()) >= 0);
+    for (hssize_t i = 0; ok && i < n; ++i) {
+      char name[256] = {0};
+      if (H5Tenum_nameof(mt, raw.data() + i * sz, name, sizeof name) < 0) {
+        vals.push_back("null");
+      } else if (!std::strcmp(name, "TRUE") || !std::strcmp(name, "FALSE")) {
+        vals.push_back(name[0] == 'T' ? "true" : "false");
+      } else {
+        vals.push_back("\"" + CaeJsonEscape(name) + "\"");
+      }
+    }
+    if (mt >= 0) H5Tclose(mt);
   } else if (ok && cls == H5T_STRING) {
+    // The memory type must carry the file type's character set: HDF5 has no
+    // conversion between ASCII and UTF-8 strings (h5py writes str as UTF-8),
+    // so an ASCII memory type fails every UTF-8 attribute.
+    const H5T_cset_t cset = H5Tget_cset(ftype);
     if (H5Tis_variable_str(ftype) > 0) {
       std::vector<char*> v(static_cast<size_t>(n), nullptr);
       hid_t mt = H5Tcopy(H5T_C_S1);
       H5Tset_size(mt, H5T_VARIABLE);
+      H5Tset_cset(mt, cset);
       ok = n == 0 || H5Aread(attr, mt, v.data()) >= 0;
       for (char* x : v) vals.push_back("\"" + CaeJsonEscape(x ? x : "") + "\"");
       if (ok && n > 0) H5Dvlen_reclaim(mt, space, H5P_DEFAULT, v.data());
@@ -194,6 +215,7 @@ std::string Hdf5AttrValueJson(hid_t attr) {
       std::vector<char> buf(static_cast<size_t>(n) * len + 1, '\0');
       hid_t mt = H5Tcopy(H5T_C_S1);
       H5Tset_size(mt, len);
+      H5Tset_cset(mt, cset);
       ok = n == 0 || H5Aread(attr, mt, buf.data()) >= 0;
       H5Tclose(mt);
       for (hssize_t i = 0; i < n; ++i) {
@@ -233,6 +255,39 @@ std::string Hdf5AttributesJson(hid_t obj) {
       },
       &acc);
   return acc.json.empty() ? "" : acc.json + "}";
+}
+
+/** (path, attributes JSON) of every group below the root that has
+ *  attributes; paths carry a leading slash like the dataset paths. A group
+ *  that holds only attributes (h5py's metadata groups) has no dataset, so
+ *  without this its attributes never reach the CTE. */
+std::vector<std::pair<std::string, std::string>> Hdf5GroupAttributes(
+    hid_t file_id) {
+  std::vector<std::pair<std::string, std::string>> out;
+  H5Lvisit(
+      file_id, H5_INDEX_NAME, H5_ITER_NATIVE,
+      [](hid_t loc, const char* name, const H5L_info_t*, void* op) -> herr_t {
+        H5O_info_t info;
+#if H5_VERSION_GE(1, 12, 0)
+        if (H5Oget_info_by_name(loc, name, &info, H5O_INFO_BASIC,
+                                H5P_DEFAULT) < 0)
+#else
+        if (H5Oget_info_by_name(loc, name, &info, H5P_DEFAULT) < 0)
+#endif
+          return 0;
+        if (info.type != H5O_TYPE_GROUP) return 0;
+        hid_t g = H5Gopen2(loc, name, H5P_DEFAULT);
+        if (g < 0) return 0;
+        std::string json = Hdf5AttributesJson(g);
+        H5Gclose(g);
+        if (!json.empty()) {
+          static_cast<std::vector<std::pair<std::string, std::string>>*>(op)
+              ->emplace_back("/" + std::string(name), std::move(json));
+        }
+        return 0;
+      },
+      &out);
+  return out;
 }
 
 }  // namespace
@@ -408,6 +463,19 @@ clio::run::TaskResume Hdf5FileAssimilator::Schedule(const AssimilationCtx& ctx,
 
   // The root group's attributes go to the file's own tag (tag_prefix).
   const std::string root_attrs = Hdf5AttributesJson(file_id);
+  // Other groups' attributes go to "<tag_prefix>/<group path>", the prefix of
+  // their datasets' tags, when the group passes the dataset filter or holds a
+  // selected dataset.
+  std::vector<std::pair<std::string, std::string>> group_attrs;
+  for (auto& ga : Hdf5GroupAttributes(file_id)) {
+    bool keep = MatchesFilter(ga.first, ctx.include_patterns,
+                              ctx.exclude_patterns);
+    for (size_t i = 0; !keep && i < filtered_paths.size(); ++i) {
+      keep = filtered_paths[i].compare(0, ga.first.size() + 1,
+                                       ga.first + "/") == 0;
+    }
+    if (keep) group_attrs.push_back(std::move(ga));
+  }
 
   // Close file before distributing tasks (each task will open it independently)
   HLOG(kDebug,
@@ -434,6 +502,32 @@ clio::run::TaskResume Hdf5FileAssimilator::Schedule(const AssimilationCtx& ctx,
            "Hdf5FileAssimilator: Failed to store the root attributes of '{}' "
            "under '{}' ({})",
            src_path, tag_prefix, rput_rc);
+      error_code = -7;
+      CLIO_CO_RETURN;
+    }
+  }
+  for (const auto& ga : group_attrs) {
+    const std::string gtag_name = tag_prefix + ga.first;
+    auto gtag = cte_client_->AsyncGetOrCreateTag(gtag_name);
+    CLIO_CO_AWAIT(gtag);
+    const clio::cte::core::TagId gtag_id = gtag->tag_id_;
+    int gput_rc = -1;
+    if (!gtag_id.IsNull()) {
+      auto gbuf = CLIO_IPC->AllocateBuffer(ga.second.size());
+      std::memcpy(gbuf.ptr_, ga.second.data(), ga.second.size());
+      auto gput = cte_client_->AsyncPutBlob(
+          gtag_id, "attributes", 0, ga.second.size(),
+          gbuf.shm_.template Cast<void>(), 1.0f, clio::cte::core::Context(),
+          0);
+      CLIO_CO_AWAIT(gput);
+      gput_rc = static_cast<int>(gput->return_code_);
+      CLIO_IPC->FreeBuffer(gput->blob_data_.template Cast<char>());
+    }
+    if (gput_rc != 0) {
+      HLOG(kError,
+           "Hdf5FileAssimilator: Failed to store the attributes of group '{}' "
+           "of '{}' under '{}' ({})",
+           ga.first, src_path, gtag_name, gput_rc);
       error_code = -7;
       CLIO_CO_RETURN;
     }
@@ -925,6 +1019,41 @@ clio::run::TaskResume Hdf5FileAssimilator::ProcessDataset(
     total_elements *= dim;
   }
   size_t total_bytes = total_elements * type_size;
+  // A variable-length string dataset holds pointers in memory: copying the
+  // H5Dread buffer stored heap addresses. Read the strings and keep their
+  // bytes instead, each followed by a NUL.
+  const bool vstring = H5Tget_class(datatype_id) == H5T_STRING &&
+                       H5Tis_variable_str(datatype_id) > 0;
+  std::string vstring_data;
+  if (vstring) {
+    std::vector<char*> v(total_elements, nullptr);
+    hid_t mt = H5Tcopy(H5T_C_S1);
+    H5Tset_size(mt, H5T_VARIABLE);
+    H5Tset_cset(mt, H5Tget_cset(datatype_id));
+    const bool rd = total_elements == 0 ||
+                    H5Dread(dataset_id, mt, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+                            v.data()) >= 0;
+    if (rd) {
+      for (char* s : v) {
+        if (s) vstring_data += s;
+        vstring_data.push_back('\0');
+      }
+      if (total_elements > 0) {
+        H5Dvlen_reclaim(mt, dataspace_id, H5P_DEFAULT, v.data());
+      }
+    }
+    H5Tclose(mt);
+    if (!rd) {
+      HLOG(kError, "Hdf5FileAssimilator: H5Dread failed for strings '{}'",
+           dataset_path);
+      H5Tclose(datatype_id);
+      H5Sclose(dataspace_id);
+      H5Dclose(dataset_id);
+      error_code = -8;
+      CLIO_CO_RETURN;
+    }
+    total_bytes = vstring_data.size();
+  }
   HLOG(kDebug,
        "ProcessDataset: Dataset info - rank: {}, total_elements: {}, "
        "type_size: {}, total_bytes: {}",
@@ -1044,8 +1173,13 @@ clio::run::TaskResume Hdf5FileAssimilator::ProcessDataset(
 
   // Read the entire dataset in one H5Dread call
   HLOG(kDebug, "ProcessDataset: Reading entire dataset with H5Dread...");
-  herr_t read_status = H5Dread(dataset_id, datatype_id, H5S_ALL, H5S_ALL,
-                               H5P_DEFAULT, dataset_buffer);
+  herr_t read_status = 0;
+  if (vstring) {
+    std::memcpy(dataset_buffer, vstring_data.data(), total_bytes);
+  } else {
+    read_status = H5Dread(dataset_id, datatype_id, H5S_ALL, H5S_ALL,
+                          H5P_DEFAULT, dataset_buffer);
+  }
   if (read_status < 0) {
     HLOG(kError, "Hdf5FileAssimilator: H5Dread failed for dataset '{}'",
          dataset_path);
@@ -1185,6 +1319,13 @@ std::string Hdf5FileAssimilator::GetTypeName(hid_t datatype) {
       }
       return "unknown";
 
+    case H5T_STRING:
+      // Variable-length strings are stored NUL-terminated, one after the
+      // other (see ProcessDataset); fixed-length ones as their raw
+      // NUL-padded records, numpy's "S<n>".
+      if (H5Tis_variable_str(datatype) > 0) return "vstring";
+      return "S" + std::to_string(type_size);
+
     default:
       return "unknown";
   }
@@ -1238,121 +1379,12 @@ std::string Hdf5FileAssimilator::GetUrlPath(const std::string& url) {
   return url.substr(pos + 2);
 }
 
-#ifdef _WIN32
-namespace {
-
-/**
- * Match one character against a bracket expression in a glob pattern.
- *
- * Supports "[abc]", ranges "[a-z]" and negation "[!abc]" / "[^abc]", with a
- * leading ']' taken literally, mirroring fnmatch(3). An unterminated bracket
- * is treated as a literal '[' character, as fnmatch does.
- *
- * @param pattern The full glob pattern.
- * @param pos In: index of the opening '['. Out: index just past the
- *            expression (or past the literal '[' when unterminated).
- * @param c The character to test.
- * @return true if c matches the bracket expression.
- */
-bool MatchBracket(const std::string& pattern, size_t& pos, char c) {
-  size_t i = pos + 1;
-  bool negate = false;
-  if (i < pattern.size() && (pattern[i] == '!' || pattern[i] == '^')) {
-    negate = true;
-    ++i;
-  }
-  bool matched = false;
-  bool first = true;
-  while (i < pattern.size() && (first || pattern[i] != ']')) {
-    first = false;
-    char lo = pattern[i];
-    char hi = lo;
-    if (i + 2 < pattern.size() && pattern[i + 1] == '-' &&
-        pattern[i + 2] != ']') {
-      hi = pattern[i + 2];
-      i += 2;
-    }
-    if (lo <= c && c <= hi) {
-      matched = true;
-    }
-    ++i;
-  }
-  if (i >= pattern.size()) {  // no closing ']': literal '['
-    pos = pos + 1;
-    return c == '[';
-  }
-  pos = i + 1;
-  return matched != negate;
-}
-
-/**
- * Portable glob matcher equivalent to fnmatch(pattern, str, 0).
- *
- * '*' matches any sequence (including '/'), '?' any single character,
- * "[...]" a bracket expression, and '\\' escapes the next pattern character.
- * Uses the classic single-backtrack-point algorithm for '*'.
- *
- * @param pattern Glob pattern.
- * @param str String to test.
- * @return true if the whole string matches the whole pattern.
- */
-bool GlobMatch(const std::string& pattern, const std::string& str) {
-  const size_t npos = std::string::npos;
-  size_t p = 0, s = 0, star_p = npos, star_s = 0;
-  while (s < str.size()) {
-    if (p < pattern.size()) {
-      size_t next_p = p + 1;
-      bool matched = false;
-      char pc = pattern[p];
-      if (pc == '*') {
-        star_p = p;
-        star_s = s;
-        ++p;
-        continue;
-      } else if (pc == '?') {
-        matched = true;
-      } else if (pc == '[') {
-        next_p = p;
-        matched = MatchBracket(pattern, next_p, str[s]);
-      } else {
-        if (pc == '\\' && p + 1 < pattern.size()) {
-          pc = pattern[p + 1];
-          next_p = p + 2;
-        }
-        matched = (pc == str[s]);
-      }
-      if (matched) {
-        p = next_p;
-        ++s;
-        continue;
-      }
-    }
-    if (star_p == npos) {
-      return false;
-    }
-    p = star_p + 1;  // backtrack: let the last '*' absorb one more char
-    s = ++star_s;
-  }
-  while (p < pattern.size() && pattern[p] == '*') {
-    ++p;
-  }
-  return p == pattern.size();
-}
-
-}  // namespace
-#endif
 
 bool Hdf5FileAssimilator::MatchGlobPattern(const std::string& str,
                                            const std::string& pattern) {
-#ifdef _WIN32
-  // MSVC/icx-cl have no fnmatch(3); use the portable matcher above.
-  return GlobMatch(pattern, str);
-#else
-  // Use fnmatch for glob pattern matching (supports *, ?, [])
-  // No FNM_PATHNAME: '*' also matches '/', so "*/RawData" spans groups.
-  int result = fnmatch(pattern.c_str(), str.c_str(), 0);
-  return result == 0;
-#endif
+  // fnmatch(3) with flags 0 on POSIX ('*' also matches '/', so "*/RawData"
+  // spans groups); the portable matcher on Windows, which has no fnmatch.
+  return MatchGlob(pattern, str);
 }
 
 bool Hdf5FileAssimilator::MatchesFilter(

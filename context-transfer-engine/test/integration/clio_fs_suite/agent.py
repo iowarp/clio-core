@@ -220,6 +220,20 @@ class Agent:
     os.fsync(self.fds[h])
     return True
 
+  def op_push_dirty(self, h):
+    """Write handle h's dirty page-cache pages out to the filesystem and
+    wait for them (sync_file_range WAIT_BEFORE|WRITE|WAIT_AFTER), without
+    an fsync: under a FUSE writeback cache the bytes reach the daemon as
+    plain writes, so the file's unsynced window opens now, not at the next
+    fsync."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.sync_file_range.argtypes = [ctypes.c_int, ctypes.c_int64,
+                                     ctypes.c_int64, ctypes.c_uint]
+    if libc.sync_file_range(self.fds[h], 0, 0, 7) != 0:
+      e = ctypes.get_errno()
+      raise OSError(e, os.strerror(e))
+    return True
+
   def op_fdatasync(self, h):
     os.fdatasync(self.fds[h])
     return True

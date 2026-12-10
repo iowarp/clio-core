@@ -800,6 +800,100 @@ class IpcManager {
    */
   const Host *GetHostByIp(const std::string &ip_address) const;
 
+  // ---------------------------------------------------------------------
+  // Federations (issue #270): separate runtimes this runtime does not
+  // manage. A task whose PoolQuery carries a non-null FederationId is sent
+  // to that federation's name node over the ordinary runtime-to-runtime
+  // path and its reply comes back here. Runtime-only (clients hold none).
+  // ---------------------------------------------------------------------
+
+  /**
+   * Register a federation.
+   * @param info id (kNullFederationId = pick the next free id), name
+   *        (required, unique), addr (empty = 127.0.0.1) and port
+   *        (0 = this runtime's configured port)
+   * @param out The entry as stored (with defaults filled in), if non-null
+   * @param err Reason for a failure, if non-null
+   * @return 0 on success, nonzero if the name or id is already taken or the
+   *         name is empty
+   */
+  int RegisterFederation(const FederationInfo &info, FederationInfo *out,
+                         std::string *err);
+
+  /**
+   * Change the address and/or port of a registered federation.
+   * @param name Name it was registered under
+   * @param new_addr New address (empty = keep)
+   * @param new_port New port (0 = keep)
+   * @param out The entry after the edit, if non-null
+   * @param err Reason for a failure, if non-null
+   * @return 0 on success, nonzero if no federation has that name
+   */
+  int EditFederation(const std::string &name, const std::string &new_addr,
+                     u32 new_port, FederationInfo *out, std::string *err);
+
+  /**
+   * Register a federation, or update the one already registered under the
+   * same name (what a compose file does, so composing it twice is fine).
+   * An existing entry keeps its id; a different non-null info.id is an
+   * error. Defaults as for RegisterFederation.
+   * @param info federation to apply
+   * @param out The entry as stored, if non-null
+   * @param err Reason for a failure, if non-null
+   * @return 0 on success, nonzero on an id conflict or an empty name
+   */
+  int ApplyFederation(const FederationInfo &info, FederationInfo *out,
+                      std::string *err);
+
+  // Federation journal: every register/edit is appended (and fsynced) to
+  // <conf_dir>/wal/federations.<node>.<port>.bin, so the registry survives a
+  // restart. Keyed by port too: runtimes on one host share the conf dir and
+  // are all node 0 of their own cluster.
+
+  /** Start journaling register/edit calls (ServerInit; off in clients and
+   *  ephemeral runtimes). */
+  void EnableFederationJournal() { fed_journal_enabled_ = true; }
+
+  /** @return path of this runtime's federation journal */
+  std::string FederationLogPath() const;
+
+  /**
+   * Restore the registry from the journal (a recovering start), compacting
+   * it to one record per federation.
+   * @return number of federations restored
+   */
+  size_t LoadFederationLog();
+
+  /** Forget the journal (a `start --fresh` begins a new lifetime). */
+  void ClearFederationLog();
+
+  /**
+   * Look up a federation by id.
+   * @param fed_id Federation id
+   * @param out Filled with the entry when found
+   * @return true if registered
+   */
+  bool GetFederation(FederationId fed_id, FederationInfo *out) const;
+
+  /**
+   * Look up a federation by name.
+   * @param name Registered name
+   * @param out Filled with the entry when found
+   * @return true if registered
+   */
+  bool GetFederationByName(const std::string &name, FederationInfo *out) const;
+
+  /** @return Every registered federation, ordered by id */
+  std::vector<FederationInfo> ListFederations() const;
+
+  /**
+   * The address a federated runtime should send replies to: this node's
+   * own reachable address. CLIO_FEDERATION_ADDR overrides it; otherwise it
+   * is this node's hostfile address, or the hostname when that is the
+   * 0.0.0.0 wildcard.
+   */
+  std::string GetFederationReturnAddr() const;
+
   /**
    * Get all hosts from hostfile
    * @return Const reference to vector of all Host structs
@@ -2099,6 +2193,16 @@ class IpcManager {
    * *Locked helpers.
    */
   mutable std::shared_mutex hostfile_mu_;
+
+  /** Federations by id (issue #270). Guarded by federations_mu_. */
+  std::unordered_map<FederationId, FederationInfo> federations_;
+  /** Guards federations_. Lookups (every federated send) take it shared. */
+  mutable std::shared_mutex federations_mu_;
+  /** Journal register/edit calls (see EnableFederationJournal). */
+  bool fed_journal_enabled_ = false;
+  /** Append one federation record to the journal. Caller holds
+   *  federations_mu_ exclusively, so records land in registry order. */
+  void JournalFederationLocked(const FederationInfo &info);
   /** Last-heard-from steady-clock ns per node id (see NoteHeardFrom). */
   static constexpr u64 kHeardSlots = 65536;
   std::unique_ptr<std::atomic<u64>[]> last_heard_ns_{
@@ -2115,25 +2219,78 @@ class IpcManager {
   /** Confirmed membership changes; see GetMembershipEpoch (issue #856). */
   std::atomic<u64> membership_epoch_{0};
   /** Time of the latest real peer liveness transition; see
-   *  LastLivenessChangeNs (#1133). */
+   *  LastLivenessChangeNs (#1133). The maximum of lost_heard_ns_ and every
+   *  held_dead_ entry, recomputed under liveness_mu_ on each change. */
   std::atomic<u64> last_liveness_change_ns_{0};
+  /** A peer this node declared dead and has not yet seen come back. */
+  struct HeldDeath {
+    u64 heard_ns = 0;      ///< wall ns it was last heard from at the verdict
+    u64 incarnation = 0;   ///< its incarnation then (0 = never heard)
+    bool rejoined = false; ///< SetAlive seen; awaiting a stamped message
+  };
+  /** held_dead_.size(), readable without liveness_mu_ (hot receive path). */
+  std::atomic<size_t> held_count_{0};
+  /** Guards lost_heard_ns_ and held_dead_; may be taken under hostfile_mu_,
+   *  never together with peer_inc_mu_. */
+  std::mutex liveness_mu_;
+  /** The latest wall ns a peer held dead was last heard from, over the
+   *  verdicts confirmed as real deaths (it came back under another
+   *  incarnation, or rejoined under an unknown one). */
+  u64 lost_heard_ns_ = 0;
+  /** Deaths declared and not yet resolved, by node id. */
+  std::unordered_map<u64, HeldDeath> held_dead_;
   /**
-   * Record that a peer was just declared dead: raise the liveness-change
-   * time to the wall-clock moment it was last heard from (now, if never).
+   * Wall-clock ns `node_id` was last heard from (now, if never).
+   * @param node_id the peer
+   * @return the wall-clock time
+   */
+  u64 WallLastHeardNs(u64 node_id) const;
+  /**
+   * The incarnation last seen for `node_id` (peer_inc_mu_ taken here).
+   * @param node_id the peer
+   * @return its incarnation, 0 if never seen
+   */
+  u64 PeerIncarnation(u64 node_id);
+  /** Recompute last_liveness_change_ns_ (liveness_mu_ held). */
+  void PublishLivenessLocked();
+  /**
+   * Record that a peer was just declared dead: held at the wall-clock moment
+   * it was last heard from (now, if never) until it is seen again (#1133).
    * @param node_id the peer
    */
-  void NoteLivenessChange(u64 node_id) {
-    const u64 now = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    const u64 since = NsSinceHeardFrom(node_id);
-    const u64 at = (since == ~0ull || since > now) ? now : now - since;
-    u64 cur = last_liveness_change_ns_.load(std::memory_order_acquire);
-    while (at > cur && !last_liveness_change_ns_.compare_exchange_weak(
-                           cur, at, std::memory_order_acq_rel)) {
-    }
-  }
+  void NoteLivenessChange(u64 node_id);
+  /**
+   * Settle a held death verdict when `node_id` turns out to have restarted
+   * (#1440): a verdict about the incarnation that ended was a real death
+   * and stays counted, at the time that process was last heard from; a
+   * verdict about the new process is left for its rejoin to settle.
+   * @param node_id the peer
+   * @param incarnation the incarnation that ended
+   */
+  void NoteIncarnationEnded(u64 node_id, u64 incarnation);
+  /**
+   * Note that a peer held dead rejoined (SetAlive). The verdict is NOT
+   * settled here: a rejoin proves a process answers at that address, not
+   * which one (an indirect probe's answer, or an AddNode, carries no word
+   * from the peer's own process). It stays held until SettleRejoined sees
+   * the peer's own incarnation stamp (#1440).
+   * @param node_id the peer
+   */
+  void ResolveHeldDeath(u64 node_id);
+  /**
+   * Settle a rejoined peer's held verdict on a message stamped by its own
+   * process: the incarnation the verdict was about means that process never
+   * died, and the verdict is withdrawn; any other (or a verdict about an
+   * unknown incarnation) means it did, and the verdict stays as a loss.
+   * Cheap when nothing is held (an atomic load).
+   * @param node_id the peer that sent the message
+   * @param incarnation the incarnation stamped on it (nonzero)
+   */
+  void SettleRejoined(u64 node_id, u64 incarnation);
+  /** Count a held verdict as a real loss and drop it (liveness_mu_ held).
+   *  @param it the verdict */
+  void CountHeldAsLossLocked(
+      std::unordered_map<u64, HeldDeath>::iterator it);
   mutable std::vector<Host>
       hosts_cache_;  // Cached vector of hosts for GetAllHosts
   // Atomic: SetNodeState clears it under hostfile_mu_'s SHARED side.

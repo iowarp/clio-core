@@ -23,6 +23,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,6 +62,7 @@ std::string Pattern(size_t n) {
  *   /norange.bin   ignores Range (200 + Content-Length)
  *   /nolen.bin     ignores Range, no Content-Length (body ends at close)
  *   /empty.bin     an empty resource (416 bytes * /0 for a Range)
+ *   /grows.bin     ignores Range; empty to the probe, /data.bin to a GET
  *   /redirect.bin  302 to /data.bin
  *   /needq.bin     400 text/html unless the query has key=val
  *   /page.html     /data.bin as text/html
@@ -182,6 +184,9 @@ class TestServer {
       length = false;
     } else if (path == "/empty.bin") {
       body = &kEmpty;
+    } else if (path == "/grows.bin") {
+      ranges = false;
+      if (probe) body = &kEmpty;
     } else if (path == "/redirect.bin") {
       Reply(fd, "302 Found", "Location: /data.bin\r\nContent-Length: 0\r\n", "", 0);
       ::close(fd);
@@ -598,6 +603,17 @@ TEST_CASE("http_fetch_local_errors", "[http_fetch]") {
     REQUIRE(r.error.find("open") != std::string::npos);
   }
 
+  // The destination is a directory: the final rename fails and the part
+  // file is removed.
+  const std::string dir_dst = TmpDir() + "/isdir";
+  ::mkdir(dir_dst.c_str(), 0755);
+  WriteFile(dir_dst + "/keep", "x", 0644);
+  req.dst_path = dir_dst;
+  r = cae::HttpFetch(req, cfg, nullptr);
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.error.find("rename to " + dir_dst) != std::string::npos);
+  REQUIRE_FALSE(Exists(dir_dst + ".cae-part"));
+
   // Nothing listening.
   req.auth.url = "http://127.0.0.1:" + std::to_string(DeadPort()) + "/x";
   req.dst_path = TmpDir() + "/dead.bin";
@@ -605,6 +621,78 @@ TEST_CASE("http_fetch_local_errors", "[http_fetch]") {
   REQUIRE_FALSE(r.ok);
   REQUIRE(r.error.find("probe failed") != std::string::npos);
 }
+
+TEST_CASE("http_fetch_body_longer_than_advertised", "[http_fetch]") {
+  // The probe said 0 bytes, the GET sent more: the size check refuses it.
+  auto req = Req("/grows.bin", "grows.bin");
+  auto r = cae::HttpFetch(req, Cfg(), nullptr);
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.error == "got " + std::to_string(Server().data().size()) +
+                         " bytes, expected 0");
+  REQUIRE_FALSE(Exists(req.dst_path));
+  REQUIRE_FALSE(Exists(req.dst_path + ".cae-part"));
+}
+
+TEST_CASE("http_fetch_wget_private_files_need_a_temp_dir", "[http_fetch]") {
+  // The wgetrc is written before wget runs, so this needs no wget.
+  const char* old = std::getenv("TMPDIR");
+  const std::string saved = old ? old : "";
+  ::setenv("TMPDIR", (TmpDir() + "/no/such/dir").c_str(), 1);
+  auto req = Req("/data.bin", "wget_notmp.bin");
+  req.auth.client = "wget";
+  auto r = cae::HttpFetch(req, Cfg(), nullptr);
+  if (old) ::setenv("TMPDIR", saved.c_str(), 1); else ::unsetenv("TMPDIR");
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.error.find("probe failed: mkstemp") != std::string::npos);
+}
+
+#ifdef __linux__
+TEST_CASE("http_fetch_write_errors_under_a_file_size_limit", "[http_fetch]") {
+  // With RLIMIT_FSIZE lowered (and SIGXFSZ ignored), ftruncate, pwrite and
+  // write past the limit fail with EFBIG: the local write errors a full disk
+  // would cause. The limit is restored before any check can return early.
+  Server();
+  rlimit old{};
+  REQUIRE(::getrlimit(RLIMIT_FSIZE, &old) == 0);
+  auto old_sig = ::signal(SIGXFSZ, SIG_IGN);
+  rlimit lim = old;
+  lim.rlim_cur = 1 << 20;
+  const bool limited = ::setrlimit(RLIMIT_FSIZE, &lim) == 0;
+
+  auto cfg = Cfg();
+  // Size known: presizing the 3 MB output fails.
+  auto sized = Req("/data.bin", "fsize_sized.bin");
+  auto r_sized = cae::HttpFetch(sized, cfg, nullptr);
+  // Size unknown, so no presizing: the write past 1 MiB fails, not retried.
+  auto nolen = Req("/nolen.bin", "fsize_nolen.bin");
+  auto r_nolen = cae::HttpFetch(nolen, cfg, nullptr);
+  // client = wget: its private wgetrc cannot be written.
+  lim.rlim_cur = 1;
+  const bool tiny = limited && ::setrlimit(RLIMIT_FSIZE, &lim) == 0;
+  auto wreq = Req("/data.bin", "fsize_wget.bin");
+  wreq.auth.client = "wget";
+  wreq.auth.userpwd = "u:p";
+  auto r_wget = cae::HttpFetch(wreq, cfg, nullptr);
+
+  ::setrlimit(RLIMIT_FSIZE, &old);
+  ::signal(SIGXFSZ, old_sig);
+  REQUIRE(limited);
+  REQUIRE(tiny);
+
+  REQUIRE_FALSE(r_sized.ok);
+  REQUIRE(r_sized.error.find("ftruncate") != std::string::npos);
+  REQUIRE_FALSE(Exists(sized.dst_path + ".cae-part"));
+
+  REQUIRE_FALSE(r_nolen.ok);
+  REQUIRE(r_nolen.error.find("write: ") != std::string::npos);
+  REQUIRE(r_nolen.error.find("after 1 tries") != std::string::npos);
+  REQUIRE_FALSE(Exists(nolen.dst_path));
+  REQUIRE_FALSE(Exists(nolen.dst_path + ".cae-part"));
+
+  REQUIRE_FALSE(r_wget.ok);
+  REQUIRE(r_wget.error.find("probe failed: write ") != std::string::npos);
+}
+#endif  // __linux__
 
 TEST_CASE("http_fetch_config_from_env", "[http_fetch]") {
   ::setenv("CAE_HTTP_STREAMS", "999", 1);   // clamped to 64
@@ -711,6 +799,17 @@ TEST_CASE("http_fetch_wget_client_passes_a_wget_only_site", "[http_fetch]") {
   r = cae::HttpFetch(ranged, cfg, nullptr);
   REQUIRE_FALSE(r.ok);
   REQUIRE(r.error.find("not supported with client = wget") != std::string::npos);
+
+  // The destination is a directory: the rename fails, the part is removed.
+  auto todir = Req("/wgetonly.bin", "wget_isdir");
+  todir.auth.client = "wget";
+  todir.auth.userpwd = "u:p";
+  ::mkdir(todir.dst_path.c_str(), 0755);
+  WriteFile(todir.dst_path + "/keep", "x", 0644);
+  r = cae::HttpFetch(todir, cfg, nullptr);
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.error.find("rename to " + todir.dst_path) != std::string::npos);
+  REQUIRE_FALSE(Exists(todir.dst_path + ".cae-part"));
 
   REQUIRE(CountEntries(scratch) == 0);
   if (old) ::setenv("TMPDIR", saved.c_str(), 1); else ::unsetenv("TMPDIR");

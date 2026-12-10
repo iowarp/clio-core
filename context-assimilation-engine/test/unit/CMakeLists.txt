@@ -388,6 +388,29 @@ if(HDF5_ENABLED)
 endif()
 
 #------------------------------------------------------------------------------
+# Test: CSV assimilation (always on; no optional dependencies)
+#------------------------------------------------------------------------------
+# cae_csv_table: RFC 4180 parsing, type inference and encoding, and the
+# shared dataset_filter matcher -- plain executable, no runtime.
+add_executable(cae_csv_table
+  ${CMAKE_CURRENT_SOURCE_DIR}/csv_assim/test_csv_table.cc
+  ${CMAKE_SOURCE_DIR}/context-assimilation-engine/core/src/factory/csv_table.cc
+)
+target_include_directories(cae_csv_table
+  PRIVATE ${CMAKE_SOURCE_DIR}/context-assimilation-engine/core/include
+)
+install(TARGETS cae_csv_table DESTINATION bin)
+add_test(NAME cae_csv_table COMMAND cae_csv_table)
+set_tests_properties(cae_csv_table PROPERTIES LABELS "format;cae;csv" TIMEOUT 60)
+
+# cae_csv_assim: csv:: transfers with dataset_filters through ParseOmni on an
+# in-process runtime, each selected column verified byte-for-byte in CTE.
+add_cae_unit_test(cae_csv_assim
+  ${CMAKE_CURRENT_SOURCE_DIR}/csv_assim/test_csv_assim.cc
+)
+set_tests_properties(cae_csv_assim PROPERTIES LABELS "format;cae;csv;msan_skip")
+
+#------------------------------------------------------------------------------
 # Test: Cloud Assimilator Factory Guard (always on)
 #------------------------------------------------------------------------------
 # Exercises AssimilatorFactory protocol dispatch for s3://, gs://, gcs:// — the
@@ -416,7 +439,7 @@ endif()
 set_tests_properties(cae_cloud_factory_guard PROPERTIES LABELS "cloud;cae;factory;msan_skip")
 
 #------------------------------------------------------------------------------
-# Local path policy (path_policy.h): which paths file::/hdf5:: sources may read
+# Local path policy (path_policy.h): which paths file::/hdf5::/csv:: sources may read
 # and ExportData may write. No runtime; scratch files under the temp directory.
 #------------------------------------------------------------------------------
 add_cae_unit_test(cae_path_policy
@@ -429,25 +452,27 @@ set_tests_properties(cae_path_policy PROPERTIES LABELS "cae;unit")
 # http(s) sources: config-file rules (http_auth.h) and the offline parts of the
 # download engine (http_fetch.cc). No runtime, no network.
 #------------------------------------------------------------------------------
-if(NOT WIN32)
-  add_executable(cae_http_auth_test
-    ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
-  )
-  target_include_directories(cae_http_auth_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
-    ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
-  )
-  find_package(Threads REQUIRED)
-  target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
-  set_target_properties(cae_http_auth_test PROPERTIES
-    CXX_STANDARD 20
-    CXX_STANDARD_REQUIRED ON
-  )
-  add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
-  set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
-  install(TARGETS cae_http_auth_test DESTINATION bin)
+add_executable(cae_http_auth_test
+  ${CMAKE_CURRENT_SOURCE_DIR}/http_auth/test_http_auth.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/factory/http_fetch.cc
+)
+target_include_directories(cae_http_auth_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+  ${CMAKE_SOURCE_DIR}/context-runtime/test         # simple_test.h
+)
+find_package(Threads REQUIRED)
+target_link_libraries(cae_http_auth_test PRIVATE ctp::cxx Threads::Threads)
+set_target_properties(cae_http_auth_test PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+)
+add_test(NAME cae_http_auth COMMAND cae_http_auth_test)
+set_tests_properties(cae_http_auth PROPERTIES TIMEOUT 60 LABELS "cae;http")
+install(TARGETS cae_http_auth_test DESTINATION bin)
 
+# The in-test HTTP server below is written against POSIX sockets, so the
+# end-to-end test is POSIX-only; the engine itself builds everywhere.
+if(NOT WIN32)
   # The download engine, HttpFileAssimilator::Run and the factory's http(s)
   # dispatch end to end against an HTTP server on 127.0.0.1 inside the test,
   # through the real curl. No runtime is started and nothing leaves the host.

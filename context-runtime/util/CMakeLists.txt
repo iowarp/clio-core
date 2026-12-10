@@ -17,6 +17,7 @@ add_library(clio_run_commands STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/clio_run_cmd_migrate.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/clio_run_cmd_refresh_repo.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/clio_run_cmd_viz.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/clio_run_cmd_federation.cc
 )
 target_link_libraries(clio_run_commands
   PUBLIC clio_run_cxx

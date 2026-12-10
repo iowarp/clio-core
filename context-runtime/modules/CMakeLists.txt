@@ -7,6 +7,7 @@ message(STATUS "Building Clio modules (ChiMods)...")
 
 # Add individual module subdirectories
 add_subdirectory(MOD_NAME)  # Test module for Wait functionality
+add_subdirectory(fed_test)  # Federation test module (issue #270)
 
 # Add admin module (critical system module)
 add_subdirectory(admin)

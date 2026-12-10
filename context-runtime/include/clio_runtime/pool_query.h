@@ -85,7 +85,8 @@ class PoolQuery {
         container_id_(kInvalidContainerId),
         range_offset_(0), range_count_(0), node_id_(0), ret_node_(0),
         net_timeout_(-1.0f), ttl_(-1.0f), parallelism_(32),
-        batch_key_(0), batch_for_ns_(0) {}
+        batch_key_(0), batch_for_ns_(0),
+        federation_id_(kNullFederationId), reserved_(0) {}
 
   // Copy/move/destructor are intentionally left implicit (compiler-generated)
   // so PoolQuery stays *trivially copyable*. It is raw-byte serialized and
@@ -221,6 +222,24 @@ class PoolQuery {
     PoolQuery query;
     query.routing_mode_ = RoutingMode::Null;
     return query;
+  }
+
+  /**
+   * Create a query that sends the task to a federated runtime (issue #270).
+   *
+   * The task is shipped to the name node registered for @p fed_id (see
+   * `clio-run federation register`) and runs there; its result comes back to
+   * this runtime. @p inner is kept for the remote side and for logging; the
+   * remote name node executes the task on its own container for the pool.
+   *
+   * @param fed_id Federation registered on this runtime (not kNullFederationId)
+   * @param inner Routing to carry along (default Local)
+   * @return PoolQuery with the federation id set
+   */
+  static PoolQuery Federated(FederationId fed_id,
+                             PoolQuery inner = PoolQuery::Local()) {
+    inner.federation_id_ = fed_id;
+    return inner;
   }
 
   /**
@@ -446,6 +465,28 @@ class PoolQuery {
   CTP_CROSS_FUN u64 GetBatchForNs() const { return batch_for_ns_; }
 
   /**
+   * Get the federation this query targets (issue #270)
+   * @return FederationId, or kNullFederationId for this runtime's own cluster
+   */
+  CTP_CROSS_FUN FederationId GetFederationId() const { return federation_id_; }
+
+  /**
+   * Set the federation this query targets
+   * @param fed_id FederationId, or kNullFederationId to route locally
+   */
+  CTP_CROSS_FUN void SetFederationId(FederationId fed_id) {
+    federation_id_ = fed_id;
+  }
+
+  /**
+   * Check whether the task goes to a federated runtime
+   * @return true if the federation id is not null
+   */
+  CTP_CROSS_FUN bool IsFederated() const {
+    return federation_id_ != kNullFederationId;
+  }
+
+  /**
    * Serialization support for any archive type
    * @param ar Archive for serialization
    */
@@ -453,7 +494,7 @@ class PoolQuery {
   CTP_CROSS_FUN void serialize(Archive& ar) {
     ar.range(routing_mode_, hash_value_, container_id_, range_offset_,
              range_count_, node_id_, ret_node_, net_timeout_, ttl_, parallelism_,
-             batch_key_, batch_for_ns_);
+             batch_key_, batch_for_ns_, federation_id_);
   }
 
  private:
@@ -467,8 +508,20 @@ class PoolQuery {
   float net_timeout_;        /**< Per-task network timeout in seconds (-1 = use default) */
   float ttl_;                /**< #628: task TTL in seconds; <0 = infinity (no hard cap) */
   u32 parallelism_;          /**< GPU parallelism: 1 (lane 0), 32 (full warp), >32 (multi-warp) */
-  u64 batch_key_;            /**< ManyToOne: batch sub-key */
+  u64 batch_key_;           /**< ManyToOne: batch sub-key */
   u64 batch_for_ns_;         /**< ManyToOne: batch window in nanoseconds */
+  // Fields added after the original 56-byte layout go LAST, so the first
+  // kLegacySize bytes keep their old meaning (the CTE WAL stores PoolQuery
+  // raw and still reads logs written with the old size; see kLegacySize).
+  FederationId federation_id_; /**< #270: federated runtime to send to; 0 = none */
+  u32 reserved_;             /**< Explicit pad (keeps the layout free of
+                                  implicit padding bytes; always 0) */
+
+ public:
+  /** sizeof(PoolQuery) before federation_id_ was added (issue #270). Raw
+   *  images of this size are valid PoolQuery prefixes: the remaining fields
+   *  default to "not federated". */
+  static constexpr size_t kLegacySize = 56;
 };
 
 // PoolQuery is raw-byte serialized and memcmp-compared (CTE transaction log,
@@ -477,6 +530,9 @@ class PoolQuery {
 // breaking those raw-byte roundtrips.
 static_assert(std::is_trivially_copyable<PoolQuery>::value,
               "PoolQuery must remain trivially copyable (raw-byte serialized)");
+static_assert(sizeof(PoolQuery) == PoolQuery::kLegacySize + 8,
+              "PoolQuery grew: new fields go at the end, after the legacy "
+              "prefix, and the CTE WAL format magic must be bumped");
 
 }  // namespace clio::run
 
