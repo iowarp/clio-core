@@ -218,6 +218,7 @@ clio::run::TaskResume Runtime::DiscardInodeRecord(
     inodes_.erase(packed);
     inode_dirty_.erase(packed);
     inode_dirty_seq_.erase(packed);
+    inode_stored_seq_.erase(packed);
   }
   // Best effort: a leftover record names nothing.
   // (The replication chimod drops its successor copies with it.)
@@ -511,11 +512,43 @@ clio::run::TaskResume Runtime::PushInodeAttrs(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-void Runtime::CaptureStoringLocked(clio::run::u64 since,
-                                   std::unordered_set<clio::run::u64> *owed) {
+void Runtime::NoteOwedLocked(
+    clio::run::u64 packed, clio::run::u64 upto,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
+  if (owed->count(packed) != 0) return;
+  auto sit = inode_dirty_seq_.find(packed);
+  if (sit == inode_dirty_seq_.end()) return;  // nothing left to store
+  (*owed)[packed] = std::min(sit->second, upto);
+}
+
+void Runtime::CaptureStoringLocked(
+    clio::run::u64 since, clio::run::u64 upto,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
   for (clio::run::u64 packed : inode_storing_) {
-    if (since == 0 || DirtiedAfterLocked(packed, since)) owed->insert(packed);
+    if (since == 0 || DirtiedAfterLocked(packed, since)) {
+      NoteOwedLocked(packed, upto, owed);
+    }
   }
+}
+
+size_t Runtime::OwedPendingLocked(
+    const std::unordered_set<clio::run::u64> &failed,
+    std::unordered_map<clio::run::u64, clio::run::u64> *owed) {
+  for (auto it = owed->begin(); it != owed->end();) {
+    const clio::run::u64 packed = it->first;
+    auto st = inode_stored_seq_.find(packed);
+    // Not merely "no longer being stored": the record may have been
+    // re-dirtied and be about to go out with a third task's store (#1514).
+    // A record neither dirty nor being stored has no store left to wait for
+    // (taking it out of inode_dirty_ marks it storing under the same lock).
+    const bool covered =
+        failed.count(packed) != 0 || inode_dirty_seq_.count(packed) == 0 ||
+        (st != inode_stored_seq_.end() && st->second >= it->second) ||
+        (inode_storing_.count(packed) == 0 &&
+         inode_dirty_.count(packed) == 0);
+    it = covered ? owed->erase(it) : std::next(it);
+  }
+  return owed->size();
 }
 
 bool Runtime::TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w) {
@@ -528,6 +561,7 @@ bool Runtime::TakeInodeWorkLocked(clio::run::u64 packed, FsInodeWork *w) {
            "memory, its pending record is discarded", packed, container_id_);
     }
     inode_dirty_seq_.erase(packed);
+    inode_stored_seq_.erase(packed);
     inode_store_failed_ms_.erase(packed);
     return false;
   }
@@ -601,6 +635,11 @@ void Runtime::FinishInodeWorkLocked(const FsInodeWork &w, int src,
     if (inode_dirty_.count(w.packed) == 0 && sit != inode_dirty_seq_.end() &&
         sit->second == w.seq) {
       inode_dirty_seq_.erase(sit);
+      inode_stored_seq_.erase(w.packed);
+    } else if (sit != inode_dirty_seq_.end()) {
+      // Changed again meanwhile: what is stored now reaches w.seq.
+      clio::run::u64 &done = inode_stored_seq_[w.packed];
+      done = std::max(done, w.seq);
     }
     return;
   }
@@ -620,19 +659,25 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
   std::unordered_set<clio::run::u64> failed;  // tried this call; stay dirty
-  std::unordered_set<clio::run::u64> owed;    // stored by others at first scan
+  // Records other tasks store that may carry this caller's change, with the
+  // dirty sequence a finished store of each must reach.
+  std::unordered_map<clio::run::u64, clio::run::u64> owed;
+  clio::run::u64 upto = 0;  // DirtySeq() as this call starts
   bool first_scan = true;
   // Store what is dirty now, then push it to every container caching the
-  // inode. An inode another task is storing stays dirty and is picked up
-  // after it finishes: that store may predate this task's change, which must
-  // be durable and pushed before this task replies.
+  // inode. An inode another task is storing stays owed until a store that
+  // carries this task's change finishes: the store in flight may predate the
+  // change, and the change must be durable and pushed before this task
+  // replies -- whichever task ends up storing it (#1514: a third task took
+  // the re-dirtied record after the first store ended, and the caller,
+  // seeing it neither dirty nor owed, acked before that store's push).
   for (;;) {
     std::vector<FsInodeWork> work;
-    size_t busy = 0;
     {
       std::lock_guard<std::mutex> g(meta_mu_);
       if (first_scan) {
-        CaptureStoringLocked(since, &owed);  // before this call takes any
+        upto = dirty_seq_;
+        CaptureStoringLocked(since, upto, &owed);  // before this takes any
         first_scan = false;
       }
       for (auto it = inode_dirty_.begin(); it != inode_dirty_.end();) {
@@ -649,7 +694,7 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
           continue;
         }
         if (inode_storing_.count(packed) != 0) {
-          ++busy;
+          NoteOwedLocked(packed, upto, &owed);
           ++it;
           continue;
         }
@@ -674,8 +719,9 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       std::lock_guard<std::mutex> g(meta_mu_);
       FinishInodeWorkLocked(w, src, gone, since, err, &failed);
     }
+    if (!work.empty()) continue;  // anything dirtied meanwhile goes too
     clio::run::u64 armed = 0;
-    const double hold_us = work.empty() ? ArmedOwedDelayUs(owed, &armed) : 0.0;
+    const double hold_us = ArmedOwedDelayUs(owed, &armed);
     for (double waited = 0.0; waited < hold_us; waited += kStoreBusyPollUs) {
       // Test hook (#1514): the store in flight finishes before the check.
       {
@@ -684,17 +730,12 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       }
       CLIO_CO_AWAIT(clio::run::yield(kStoreBusyPollUs));
     }
-    if (work.empty() && !owed.empty()) {
-      // Records another task took out of inode_dirty_ to store may carry
-      // this caller's change: their pushes must land before it is acked.
+    size_t busy = 0;
+    {
       std::lock_guard<std::mutex> g(meta_mu_);
-      for (auto it = owed.begin(); it != owed.end();) {
-        it = inode_storing_.count(*it) == 0 ? owed.erase(it) : std::next(it);
-      }
-      busy += owed.size();
+      busy = OwedPendingLocked(failed, &owed);
     }
-    if (busy == 0 && work.empty()) break;
-    if (busy == 0) continue;  // anything dirtied meanwhile goes too
+    if (busy == 0) break;
     // Test hook (#1514): a third task may take the record meanwhile.
     CLIO_CO_AWAIT(clio::run::yield(hold_us > 0.0 ? hold_us / 3.0
                                                  : kStoreBusyPollUs));
