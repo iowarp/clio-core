@@ -2123,14 +2123,52 @@ class Runtime : public clio::run::Container {
   clio::run::u32 tn_flush_failures_ = 0;
   /**
    * Queue one name operation for the next publish.
+   *
+   * A name's changes are published by more than one container (a create's
+   * add by the home of the new row, a rename's or unlink's change by the
+   * container running it), so nothing orders them on the way to the CTE.
+   * Each carries a name version instead (#1519), and the CTE drops a change
+   * older than one it already applied for the name: a create's add is the
+   * name's first change (kNameVerFirst); every later change carries a
+   * change stamp of the inode taken at its owner (NameVersionOf), which
+   * serializes every link change of the inode.
    * @param op operation
    * @param id tag id (the file/dir id)
    * @param name tag name (FsTagName: "<leaf>/<inode>")
    * @param name2 new tag name (rename only)
+   * @param ver the change's name version (see clio::cte::core::kNameVerNone)
    */
   void PublishName(clio::cte::core::TagNameOp op,
                    const clio::cte::core::TagId &id, const std::string &name,
-                   const std::string &name2 = std::string());
+                   const std::string &name2, clio::run::u64 ver);
+  /**
+   * The name version of a link change, from the reply of the inode-owner
+   * call that serialized it (kShardInodeNlink): the inode's change stamp,
+   * which only grows. Falls back to this node's wall clock when the owner
+   * did not answer.
+   * @param r the owner's reply
+   * @return a version >= 2
+   */
+  static clio::run::u64 NameVersionOf(const FsResp &r);
+  /**
+   * Queue a move's name change "<from_leaf>/<id>" -> "<to_leaf>/<id>"; a
+   * move that keeps the leaf (another directory, same name) changes no name.
+   * @param id the moved inode (packed)
+   * @param from_leaf its old leaf, as it was spelled
+   * @param to_leaf its new leaf
+   * @param ver the move's name version
+   */
+  void PublishRename(clio::run::u64 id, const std::string &from_leaf,
+                     const std::string &to_leaf, clio::run::u64 ver);
+  /**
+   * Stamp a change of an inode's names at its owner without changing its
+   * link count (kShardInodeNlink with a zero delta: ctime moves, as for a
+   * rename), for a change that makes no other owner call before its row
+   * becomes visible (directory rename, respelling).
+   * @param packed the inode
+   * @param ver receives the change's name version (NameVersionOf)
+   */
+  clio::run::TaskResume NameStamp(clio::run::u64 packed, clio::run::u64 &ver);
   /** Send queued name operations as one batched core call (UpdateTagNames),
    *  awaited: a namespace operation calls it before it returns. */
   clio::run::TaskResume FlushNames();
@@ -2670,9 +2708,12 @@ class Runtime : public clio::run::Container {
    * @param packed inode id
    * @param name the name that went away (the inode stops mirroring under
    *        it); empty for a link that had no name of its own
+   * @param ver when not null, receives the name version of the change
+   *        (NameVersionOf the owner's reply)
    */
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
-                                    const std::string &name);
+                                    const std::string &name,
+                                    clio::run::u64 *ver = nullptr);
 
   /** One reserved append range of a file this container owns. */
   struct AppendRange {

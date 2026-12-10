@@ -602,6 +602,13 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
   auto it = inodes_.find(req.id_);
   if (it == inodes_.end()) return ENOENT;
   std::shared_ptr<InodeState> fi = it->second;
+  if (delta == 0) {
+    // A name change stamp (NameStamp): ctime moves, the links do not.
+    fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
+    LogInode(*fi);
+    InodeAttrLocked(*fi, &resp.attr_);
+    return 0;
+  }
   const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
   fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
   fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
@@ -1179,9 +1186,38 @@ double NameAddDelayUs(const std::string &batch) {
 
 void Runtime::PublishName(clio::cte::core::TagNameOp op,
                           const clio::cte::core::TagId &id,
-                          const std::string &name, const std::string &name2) {
+                          const std::string &name, const std::string &name2,
+                          clio::run::u64 ver) {
   std::lock_guard<std::mutex> g(tn_mu_);
-  clio::cte::core::EncodeTagNameOp(&tn_batch_, op, id, 0, name, name2);
+  clio::cte::core::EncodeTagNameOp(&tn_batch_, op, id, 0, name, name2, ver);
+}
+
+clio::run::u64 Runtime::NameVersionOf(const FsResp &r) {
+  // A real version is >= 2 (0 and 1 are reserved); a ctime always is.
+  if (r.rc_ == 0 && r.attr_.ctime_ >= 2) return r.attr_.ctime_;
+  return std::max<clio::run::u64>(NowNs(), 2);
+}
+
+void Runtime::PublishRename(clio::run::u64 id, const std::string &from_leaf,
+                            const std::string &to_leaf, clio::run::u64 ver) {
+  const std::string from = FsTagName(from_leaf, id);
+  const std::string to = FsTagName(to_leaf, id);
+  if (from == to) return;
+  PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id), from, to,
+              ver);
+}
+
+clio::run::TaskResume Runtime::NameStamp(clio::run::u64 packed,
+                                         clio::run::u64 &ver) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq r;
+  r.id_ = packed;
+  r.a_ = 0;  // no link change: the owner only moves the change stamp
+  FsResp resp;
+  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  ver = NameVersionOf(resp);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::KickNameFlush() {
@@ -1241,7 +1277,7 @@ clio::run::TaskResume Runtime::FlushNames() {
         if (!unreached) continue;
         const auto &r = ops[i];
         clio::cte::core::EncodeTagNameOp(&again, r.op_, r.tag_, r.flags_,
-                                         r.name_, r.name2_);
+                                         r.name_, r.name2_, r.ver_);
       }
     }
     if (again.empty()) {

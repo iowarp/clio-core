@@ -1464,8 +1464,10 @@ int Runtime::InsertRowLocked(TableBlockSlot &slot, const FsReq &req,
     b.mtime_ = NowNs();
     dl.ops_.push_back({key, true, it->second});
     RecordChangeLocked(slot, dl, true);
+    // A new inode's first name: no change of it can precede this one.
     PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(req.id_),
-                FsTagName(RowName(key, it->second), req.id_));
+                FsTagName(RowName(key, it->second), req.id_), std::string(),
+                clio::cte::core::kNameVerFirst);
     return 0;
   }
   if (it != b.rows_.end()) {
@@ -1494,8 +1496,10 @@ int Runtime::InsertRowLocked(TableBlockSlot &slot, const FsReq &req,
     RecordChangeLocked(slot, dl, true);
     if ((f & kInsNoTagName) == 0) {
       PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
-                  FsTagName(resp.str_, victim));
-      PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(e.id_), tn);
+                  FsTagName(resp.str_, victim), std::string(),
+                  clio::cte::core::kNameVerFirst);
+      PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(e.id_), tn,
+                  std::string(), clio::cte::core::kNameVerFirst);
     }
     resp.id_ = req.id_;
     resp.type_ = req.type_;
@@ -1513,7 +1517,10 @@ int Runtime::InsertRowLocked(TableBlockSlot &slot, const FsReq &req,
   dl.ops_.push_back({key, true, e});
   RecordChangeLocked(slot, dl, live);
   if (live && (f & kInsNoTagName) == 0) {
-    PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(e.id_), tn);
+    // A new inode's first name (a link of an existing inode is inserted
+    // kInsNoTagName and published by Link with its own version).
+    PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(e.id_), tn,
+                std::string(), clio::cte::core::kNameVerFirst);
   }
   resp.id_ = e.id_;
   resp.type_ = e.type_;
@@ -1580,8 +1587,11 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   dl.ops_.push_back({key, false, gone_row});
   RecordChangeLocked(slot, dl, true);
   if ((f & kRmNoTagName) == 0) {
+    // Unlink and rmdir remove kRmNoTagName and publish with the version
+    // their inode-owner call gives them; this is for any other caller.
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(gone),
-                FsTagName(resp.str_, gone));
+                FsTagName(resp.str_, gone), std::string(),
+                clio::cte::core::kNameVerFirst);
   }
   return 0;
 }
@@ -1608,8 +1618,10 @@ int Runtime::RespellRowLocked(TableBlockSlot &slot, const FsReq &req,
   TableDelta dl;
   dl.ops_.push_back({key, true, e});
   RecordChangeLocked(slot, dl, true);
+  // req.b_: the version RespellName stamped at the inode's owner.
   PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(e.id_),
-              FsTagName(resp.str_, e.id_), FsTagName(req.leaf_, e.id_));
+              FsTagName(resp.str_, e.id_), FsTagName(req.leaf_, e.id_),
+              req.b_ >= 2 ? req.b_ : clio::cte::core::kNameVerFirst);
   return 0;
 }
 
@@ -2612,9 +2624,12 @@ clio::run::TaskResume Runtime::RepublishHomeNames() {
       std::lock_guard<std::mutex> g(ns_mu_);
       for (const auto &kv : slot->blk_.rows_) {
         if (kv.second.state_ == kRowPending) continue;
+        // Re-published as a first change: dropped wherever a newer change
+        // of the name (a rename or unlink racing this restart) landed.
         PublishName(clio::cte::core::TagNameOp::kAddName,
                     FsUnpack(kv.second.id_),
-                    FsTagName(RowName(kv.first, kv.second), kv.second.id_));
+                    FsTagName(RowName(kv.first, kv.second), kv.second.id_),
+                    std::string(), clio::cte::core::kNameVerFirst);
         ++queued;
       }
     }

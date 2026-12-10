@@ -1578,7 +1578,7 @@ clio::run::TaskResume Runtime::FlushNames() {
         if (!unreached) continue;
         const auto &r = ops[i];
         clio::cte::core::EncodeTagNameOp(&again, r.op_, r.tag_, r.flags_,
-                                         r.name_, r.name2_);
+                                         r.name_, r.name2_, r.ver_);
       }
     }
     if (again.empty()) {

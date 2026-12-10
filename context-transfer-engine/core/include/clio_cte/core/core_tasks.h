@@ -5029,6 +5029,26 @@ constexpr clio::run::u64 kTnMustExist = 2;
 /** kHomeUnlink flag: POSIX unlink (keep the tag while another name is left). */
 constexpr clio::run::u64 kTnPosix = 4;
 
+/**
+ * Name versions (TagNameOpRec::ver_, #1519). A publisher whose name changes
+ * can reach the core from more than one sender stamps each change with a
+ * version that grows, per name, in the order the changes were made. Every
+ * container that holds a name's state remembers the newest version it
+ * applied for that name -- a removed name keeps it as a tombstone -- and
+ * drops a step older than that, so a change that arrives late can no
+ * longer undo a newer one (a late add resurrecting a renamed-away name).
+ *
+ *  - 0 (kNameVerNone): unversioned; applied as is, remembers nothing.
+ *  - 1 (kNameVerFirst): the name's first change (a create's add, or a
+ *    re-publication of a name that exists): dropped when any versioned
+ *    change of the name was applied, remembers nothing.
+ *  - >= 2: a versioned change; dropped when an older-than-applied one,
+ *    remembered otherwise.
+ */
+constexpr clio::run::u64 kNameVerNone = 0;
+/** See kNameVerNone: a name's first change (create / re-publication). */
+constexpr clio::run::u64 kNameVerFirst = 1;
+
 /** Step results (TagNameOpRec::op_ of a result record). */
 enum TagNameResult : clio::run::u32 {
   kTnOk = 0,        ///< applied; tag_ = the tag now bound / affected
@@ -5061,17 +5081,20 @@ inline clio::run::u32 NameHash(const std::string &name) {
 
 /**
  * Append one tag-name operation to an UpdateTagNames batch.
- * Record: [u32 op][u32 major][u32 minor][u64 flags][u32 len][name][u32 len][name2]
+ * Record: [u32 op][u32 major][u32 minor][u64 flags][u64 ver]
+ *         [u32 len][name][u32 len][name2]
  * @param out batch buffer
  * @param op operation
  * @param tag tag id
  * @param flags kTn* flags (kTnMustExist on kAddName; step flags); 0 for none
  * @param name tag name
  * @param name2 new tag name (kRename / kHomeRename only)
+ * @param ver the change's name version (kNameVerNone: unversioned)
  */
 inline void EncodeTagNameOp(std::string *out, TagNameOp op, const TagId &tag,
                             clio::run::u64 flags, const std::string &name,
-                            const std::string &name2 = std::string()) {
+                            const std::string &name2 = std::string(),
+                            clio::run::u64 ver = kNameVerNone) {
   auto put32 = [out](clio::run::u32 v) {
     out->append(reinterpret_cast<const char *>(&v), sizeof(v));
   };
@@ -5079,6 +5102,7 @@ inline void EncodeTagNameOp(std::string *out, TagNameOp op, const TagId &tag,
   put32(tag.major_);
   put32(tag.minor_);
   out->append(reinterpret_cast<const char *>(&flags), sizeof(flags));
+  out->append(reinterpret_cast<const char *>(&ver), sizeof(ver));
   put32(static_cast<clio::run::u32>(name.size()));
   out->append(name);
   put32(static_cast<clio::run::u32>(name2.size()));
@@ -5090,6 +5114,7 @@ struct TagNameOpRec {
   TagNameOp op_ = TagNameOp::kAddName;
   TagId tag_;
   clio::run::u64 flags_ = 0;  ///< kTn* flags; a kBind result: the displaced tag
+  clio::run::u64 ver_ = kNameVerNone;  ///< name version (see kNameVerNone)
   std::string name_;
   std::string name2_;
 };
@@ -5121,7 +5146,8 @@ inline bool DecodeTagNameOps(const char *data, size_t len,
     TagNameOpRec r;
     clio::run::u32 op = 0;
     if (!get(&op, 4) || !get(&r.tag_.major_, 4) || !get(&r.tag_.minor_, 4) ||
-        !get(&r.flags_, 8) || !get_str(&r.name_) || !get_str(&r.name2_)) {
+        !get(&r.flags_, 8) || !get(&r.ver_, 8) || !get_str(&r.name_) ||
+        !get_str(&r.name2_)) {
       return false;
     }
     r.op_ = static_cast<TagNameOp>(op);
