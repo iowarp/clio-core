@@ -98,6 +98,9 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.id_ = id;
   r.name_ = name;
   r.until_ms_ = until;
+  // Nobody waits for an unowed attribute revoke: its kernel invalidation
+  // may be coalesced (fs_lease.h LeaseRevoke::lazy_).
+  r.lazy_ = (kind == kRevokeAttr && !owe) ? 1u : 0u;
   // Owed by the task whose change this is: it waits for the ack (Run).
   const clio::run::Task *cur = clio::run::GetCurrentTask().get();
   // Subtasks keep the root's TaskId: a change from this very daemon.
@@ -148,15 +151,39 @@ void Runtime::RevokeAttrLeases(clio::run::u64 id, bool owe) {
   // same attributes not yet acked: that daemon's lease is already gone from
   // the table, but its kernel may still hold what the revoke drops.
   if (owe) OwePendingAttrRevokesLocked(id);
+  const clio::run::u64 now = SteadyMs();
+  // A change that waits also revokes, owed, the holders an earlier unowed
+  // revoke ended: they acked it before their kernel dropped the attributes.
+  auto lz = lazy_attr_leases_.find(id);
+  if (lz != lazy_attr_leases_.end() && owe) {
+    for (const auto &[daemon, until] : lz->second) {
+      if (until > now) QueueRevokeLocked(daemon, kRevokeAttr, id, "", until);
+    }
+    lazy_attr_leases_.erase(lz);
+  }
   auto it = attr_leases_.find(id);
   if (it == attr_leases_.end()) return;
-  const clio::run::u64 now = SteadyMs();
   for (const auto &[daemon, until] : it->second) {
-    if (until > now) {
-      QueueRevokeLocked(daemon, kRevokeAttr, id, "", until, owe);
+    if (until <= now) continue;
+    QueueRevokeLocked(daemon, kRevokeAttr, id, "", until, owe);
+    if (!owe) {
+      clio::run::u64 &l = lazy_attr_leases_[id][daemon];
+      l = std::max(l, until);
     }
   }
   attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
+  if (!owe) SweepLazyAttrLeasesLocked(now);
+}
+
+void Runtime::SweepLazyAttrLeasesLocked(clio::run::u64 now) {
+  if (lazy_attr_leases_.size() < lazy_attr_sweep_at_) return;
+  for (auto it = lazy_attr_leases_.begin(); it != lazy_attr_leases_.end();) {
+    for (auto h = it->second.begin(); h != it->second.end();) {
+      h = h->second <= now ? it->second.erase(h) : std::next(h);
+    }
+    it = it->second.empty() ? lazy_attr_leases_.erase(it) : std::next(it);
+  }
+  lazy_attr_sweep_at_ = std::max<size_t>(4096, 2 * lazy_attr_leases_.size());
 }
 
 void Runtime::RevokeNameLeaseLocked(clio::run::u64 dir,
@@ -196,7 +223,7 @@ void Runtime::RevokeDirLeases(clio::run::u64 dir) {
   // Each holder of either lease gets one kRevokeDir, owed until the later
   // of its two leases ends.
   std::unordered_map<clio::run::u64, clio::run::u64> owed;
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &entry_leases_, &lazy_attr_leases_}) {
     auto it = table->find(dir);
     if (it == table->end()) continue;
     for (const auto &[daemon, until] : it->second) {
@@ -223,7 +250,7 @@ void Runtime::RevokeAllLeases() {
   const clio::run::u64 now = SteadyMs();
   // Each daemon's latest live lease: its kRevokeAll is owed until then.
   std::unordered_map<clio::run::u64, clio::run::u64> latest;
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &entry_leases_, &lazy_attr_leases_}) {
     for (const auto &[id, holders] : *table) {
       for (const auto &[daemon, until] : holders) {
         if (until > now) latest[daemon] = std::max(latest[daemon], until);
@@ -329,7 +356,7 @@ bool Runtime::AcksAfterRevokes(clio::run::u32 method,
 }
 
 void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
-  for (auto *table : {&attr_leases_, &entry_leases_}) {
+  for (auto *table : {&attr_leases_, &entry_leases_, &lazy_attr_leases_}) {
     for (auto it = table->begin(); it != table->end();) {
       it->second.erase(daemon);
       it = it->second.empty() ? table->erase(it) : std::next(it);

@@ -1244,6 +1244,13 @@ class Runtime : public clio::run::Container {
    */
   void RevokeAttrLeases(clio::run::u64 id, bool owe = true);
   /**
+   * Drop expired lazy_attr_leases_ entries once the map has grown past
+   * lazy_attr_sweep_at_ (lease_mu_ held): ids never changed again would
+   * otherwise keep theirs forever.
+   * @param now SteadyMs()
+   */
+  void SweepLazyAttrLeasesLocked(clio::run::u64 now);
+  /**
    * The current task also waits for every attribute revoke of `id` queued
    * earlier without a wait and not yet acked (lease_mu_ held).
    * @param id inode id
@@ -2748,6 +2755,15 @@ class Runtime : public clio::run::Container {
   std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
   std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
   std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
+  /**
+   * Holders whose attribute lease ended by an unowed revoke (lazy_, by id,
+   * until the lease's end). The daemon acks such a revoke before its kernel
+   * drops the attributes (it coalesces them, #1481), so a later change that
+   * waits -- or a directory or global revoke -- revokes them again, owed.
+   */
+  std::unordered_map<clio::run::u64, LeaseHolders> lazy_attr_leases_;
+  /** lazy_attr_leases_ size at which expired entries are next swept. */
+  size_t lazy_attr_sweep_at_ = 4096;
   /** kLeaseName holders: dir -> canonical name -> holders. */
   std::unordered_map<clio::run::u64,
                      std::unordered_map<std::string, LeaseHolders>>

@@ -55,7 +55,8 @@
  *     would stay invisible here.
  * Revokes arrive through the LeaseHolder's long poll. Attribute revokes are
  * applied on the poll thread (fuse_lowlevel_notify_inval_inode with a
- * negative offset takes no inode lock). Entry revokes go to a notifier
+ * negative offset takes no inode lock); unowed ones, which nobody waits
+ * for, are coalesced (AttrCoalescer). Entry revokes go to a notifier
  * thread, and the poll thread waits for it (briefly: see OnRevokes); the
  * echoes of this daemon's own changes go to one of their own, unwaited
  * (#1481), since
@@ -348,6 +349,7 @@ struct RevokeStats {
                                    ///< under a new number (PlaceDirLocked)
   std::atomic<u64> kept_dir_attrs{0};  ///< directory getattrs answered here
   std::atomic<u64> own_grants{0};      ///< changes that kept their leases
+  std::atomic<u64> lazy_attrs{0};  ///< coalesced attribute invalidations
   std::atomic<u64> writes{0};      ///< write callbacks
   std::atomic<u64> write_us{0};    ///< their total latency
   std::atomic<u64> write_kib{0};   ///< their bytes, KiB
@@ -370,7 +372,8 @@ void LogStatsMaybe() {
   std::fprintf(stderr, "clio_cte_fuse: revokes attr %llu entry %llu all %llu"
                " dir %llu skipped %llu deferred %llu slow_waits %llu"
                " moved_dirs %llu kept_dir_attrs %llu own_grants %llu"
-               " writes %llu avg_write_us %llu write_mib %llu\n",
+               " writes %llu avg_write_us %llu write_mib %llu"
+               " lazy_attrs %llu\n",
                static_cast<unsigned long long>(g_rstats.attr.load()),
                static_cast<unsigned long long>(g_rstats.entry.load()),
                static_cast<unsigned long long>(g_rstats.all.load()),
@@ -385,7 +388,8 @@ void LogStatsMaybe() {
                static_cast<unsigned long long>(
                    g_rstats.write_us.load() /
                    std::max<u64>(1, g_rstats.writes.load())),
-               static_cast<unsigned long long>(g_rstats.write_kib.load() >> 10));
+               static_cast<unsigned long long>(g_rstats.write_kib.load() >> 10),
+               static_cast<unsigned long long>(g_rstats.lazy_attrs.load()));
 }
 
 /** @return steady-clock milliseconds */
@@ -839,6 +843,81 @@ Notifier g_alias_notifier;
  */
 Notifier g_echo_notifier;
 
+/** How long lazy attribute invalidations are gathered before applied. */
+constexpr u64 kLazyAttrMs = 20;
+
+/**
+ * Applies the kernel invalidations of unowed attribute revokes
+ * (LeaseRevoke::lazy_: a directory whose entries another node changed),
+ * each inode at most once per kLazyAttrMs. Applied one by one, each made
+ * the kernel fetch the directory's attributes again on the next path walk
+ * through it -- mdtest-hard-delete paid more than one getattr per unlink
+ * once nothing else paced the poll thread (#1481). Nobody waits for these
+ * revokes; a change that does revokes again, owed (lazy_attr_leases_).
+ */
+class AttrCoalescer {
+ public:
+  /** Start the thread. */
+  void Start() {
+    run_ = true;
+    thread_ = std::thread([this] { Loop(); });
+  }
+  /** Stop the thread (pending invalidations are dropped). */
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      run_ = false;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+  /**
+   * Queue invalidations.
+   * @param attrs inodes whose attributes to invalidate
+   * @param listings directories whose listing to invalidate too
+   */
+  void Push(const std::vector<fuse_ino_t> &attrs,
+            const std::vector<Inval> &listings) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (fuse_ino_t ino : attrs) pending_.emplace(ino, false);
+    for (const Inval &i : listings) pending_[i.ino] = true;
+    cv_.notify_all();
+  }
+
+ private:
+  /** Gather for kLazyAttrMs, then apply, until Stop. */
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    while (run_) {
+      if (pending_.empty()) {
+        cv_.wait(l);
+        continue;
+      }
+      cv_.wait_for(l, std::chrono::milliseconds(kLazyAttrMs),
+                   [this] { return !run_; });
+      std::unordered_map<fuse_ino_t, bool> now;
+      now.swap(pending_);
+      l.unlock();
+      for (const auto &[ino, listing] : now) {
+        // A listing's invalidation (offset 0) drops the attributes too.
+        if (g_se != nullptr) {
+          fuse_lowlevel_notify_inval_inode(g_se, ino, listing ? 0 : -1, 0);
+        }
+      }
+      g_rstats.lazy_attrs.fetch_add(now.size(), std::memory_order_relaxed);
+      l.lock();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  /** inode -> whether its listing is invalidated too */
+  std::unordered_map<fuse_ino_t, bool> pending_;
+  bool run_ = false;
+  std::thread thread_;
+};
+AttrCoalescer g_lazy_attrs;
+
 
 /**
  * Record an attribute revoke of `ino` (g_mu held).
@@ -1090,6 +1169,8 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
   std::vector<Inval> lazy;  ///< revoke-all's: every name, nobody waits
   std::vector<Inval> echoes;  ///< own changes' entry revokes, nobody waits
   std::vector<fuse_ino_t> attrs;
+  std::vector<Inval> lazy_lists;        ///< unowed attribute revokes'
+  std::vector<fuse_ino_t> lazy_attrs;   ///< (coalesced, nobody waits)
   bool wait = false;
   {
     std::lock_guard<std::mutex> g(g_mu);
@@ -1105,6 +1186,8 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
       for (fuse_ino_t ino : InosOf(r.id_)) {
         if (r.kind_ == hfs::kRevokeDir) {
           if (RevokeDirLocked(ino, r.seq_, &later, &attrs)) wait = true;
+        } else if (r.kind_ == hfs::kRevokeAttr && r.lazy_ != 0) {
+          RevokeAttrLocked(ino, r.seq_, &lazy_lists, &lazy_attrs);
         } else if (r.kind_ == hfs::kRevokeAttr) {
           RevokeAttrLocked(ino, r.seq_, &later, &attrs);
         } else if (r.kind_ == hfs::kRevokeEntry) {
@@ -1120,6 +1203,7 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
   }
   if (!lazy.empty()) g_lazy_notifier.Push(std::move(lazy));
   if (!echoes.empty()) g_echo_notifier.Push(std::move(echoes));
+  if (!lazy_attrs.empty()) g_lazy_attrs.Push(lazy_attrs, lazy_lists);
   if (later.empty()) return;
   const u64 seq = g_notifier.Push(std::move(later));
   // The kernel applies an entry invalidation under the directory's lock.
@@ -3658,6 +3742,7 @@ bool MountFs() {
   g_notifier.Start();
   g_lazy_notifier.Start();
   g_echo_notifier.Start();
+  g_lazy_attrs.Start();
   g_alias_notifier.Start();
   g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
   g_lease->Start();
@@ -3759,6 +3844,7 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   g_notifier.Stop();
   g_lazy_notifier.Stop();
   g_echo_notifier.Stop();
+  g_lazy_attrs.Stop();
   g_alias_notifier.Stop();
   if (g_se != nullptr) fuse_session_destroy(g_se);
   g_se = nullptr;

@@ -116,6 +116,11 @@ struct LeaseRevoke {
   /** 1: the change behind it came from the daemon it is sent to (an echo of
    *  that daemon's own operation, whose reply already told its kernel). */
   clio::run::u32 own_ = 0;
+  /** 1: the change behind it does not wait for this ack, and may be seen
+   *  late (an attribute revoke of a directory whose entries changed, on
+   *  several containers: BumpDirEntriesChanged). The daemon may coalesce
+   *  its kernel invalidation (#1481). */
+  clio::run::u32 lazy_ = 0;
 };
 
 /**
@@ -264,6 +269,7 @@ inline std::string EncodeRevokes(const std::vector<LeaseRevoke> &revs) {
     e.U64(r.id_);
     e.Str(r.name_);
     e.U32(r.own_);
+    e.U32(r.lazy_);
   }
   return out;
 }
@@ -284,7 +290,7 @@ inline bool DecodeRevokes(const std::string &s,
   revs->resize(n);
   for (LeaseRevoke &r : *revs) {
     if (!d.U64(&r.seq_) || !d.U32(&r.kind_) || !d.U64(&r.id_) ||
-        !d.Str(&r.name_) || !d.U32(&r.own_)) {
+        !d.Str(&r.name_) || !d.U32(&r.own_) || !d.U32(&r.lazy_)) {
       return false;
     }
   }
