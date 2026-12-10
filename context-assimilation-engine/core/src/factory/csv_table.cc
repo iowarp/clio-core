@@ -33,8 +33,11 @@
 
 #include <clio_cae/core/factory/csv_table.h>
 
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -216,14 +219,39 @@ bool ParseInt64(const std::string& s, int64_t* out) {
   return res.ec == std::errc() && res.ptr == e;
 }
 
-/** Parse a whole field as double (optional leading '+'; nan/inf ok). */
+/**
+ * Parse a whole field as double (optional leading '+'; nan/inf ok).
+ *
+ * Uses std::strtod rather than the floating-point std::from_chars overload,
+ * which Apple's libc++ marks deleted below macOS 13.3 (the wheel build's
+ * deployment target). Input strtod would take but from_chars would not --
+ * leading whitespace and hexadecimal floats -- is rejected up front, so both
+ * accept the same fields.
+ *
+ * @param s the field text
+ * @param out receives the value on success
+ * @return true if the entire field is a finite or nan/inf double in range
+ */
 bool ParseFloat64(const std::string& s, double* out) {
-  const char* b = s.data();
+  const char* b = s.c_str();
   const char* e = b + s.size();
   if (b != e && *b == '+') ++b;
   if (b == e) return false;
-  auto res = std::from_chars(b, e, *out);
-  return res.ec == std::errc() && res.ptr == e;
+  const char* digits = (*b == '-') ? b + 1 : b;
+  if (digits == e || std::isspace(static_cast<unsigned char>(*b)) ||
+      std::isspace(static_cast<unsigned char>(*digits))) {
+    return false;
+  }
+  if (*digits == '0' && digits + 1 != e &&
+      (digits[1] == 'x' || digits[1] == 'X')) {
+    return false;  // hex floats: from_chars' general format rejects them
+  }
+  char* end = nullptr;
+  errno = 0;
+  const double v = std::strtod(b, &end);
+  if (end != e || errno == ERANGE) return false;
+  *out = v;
+  return true;
 }
 
 template <typename T>
