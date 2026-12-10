@@ -17,18 +17,9 @@ namespace clio::cte::fs {
 // once: every module client and every caller cast against the same type.
 Filesystem::~Filesystem() = default;
 
-namespace {
-/** The pool used when CLIO_FS_POOL is unset (the default compose's). */
-constexpr const char *kDefaultFsPool = "clio_cte_filesystem";
-}  // namespace
-
-std::string GenericFs::PoolName() {
-  // CLIO_CFS_POOL is the name this setting had before GenericFs.
-  for (const char *var : {"CLIO_FS_POOL", "CLIO_CFS_POOL"}) {
-    const char *v = std::getenv(var);
-    if (v != nullptr && *v != '\0') return v;
-  }
-  return kDefaultFsPool;
+std::string GenericFs::Wanted() {
+  const char *v = std::getenv("CLIO_FS");
+  return (v != nullptr && *v != '\0') ? std::string(v) : kInterface;
 }
 
 Filesystem *GenericFs::Connected() {
@@ -42,18 +33,25 @@ Filesystem *GenericFs::Connected() {
     errno = EIO;
     return nullptr;
   }
-  const std::string pool = PoolName();
+  // The composed filesystem, whatever module runs it (CLIO_FS narrows it).
+  const std::string want = Wanted();
+  const std::string pool = CLIO_MODULE_MANAGER->FindPool(want);
+  if (pool.empty()) {
+    HLOG(kError, "GenericFs: no single composed pool is '{}' (CLIO_FS)", want);
+    errno = EIO;
+    return nullptr;
+  }
   f = CLIO_POOL_MANAGER->GetPoolClient<Filesystem>(pool);
   if (f == nullptr) {
     HLOG(kError,
-         "GenericFs: pool '{}' has no filesystem client (no such pool, or "
-         "its module does not implement clio::cte::fs::Filesystem); compose "
-         "a filesystem pool with that name or set CLIO_FS_POOL", pool);
+         "GenericFs: filesystem pool {} has no client implementing "
+         "clio::cte::fs::Filesystem", pool);
     errno = EIO;
     return nullptr;
   }
   if (!f->Connect()) {
-    HLOG(kError, "GenericFs: pool '{}' refused the connection", pool);
+    HLOG(kError, "GenericFs: filesystem pool {} refused the connection",
+         pool);
     errno = EIO;
     return nullptr;
   }

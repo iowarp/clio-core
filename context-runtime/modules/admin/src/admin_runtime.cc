@@ -1741,13 +1741,42 @@ clio::run::TaskResume Runtime::GetPoolModule(
     clio::run::shared_ptr<GetPoolModuleTask> &task) {
   CLIO_TASK_BODY_BEGIN
   auto *pool_manager = CLIO_POOL_MANAGER;
-  const std::string name = task->pool_name_.str();
-  unsigned major = 0, minor = 0;
-  char tail = 0;
-  clio::run::PoolId id =
-      std::sscanf(name.c_str(), "%u.%u%c", &major, &minor, &tail) == 2
-          ? clio::run::PoolId(major, minor)
-          : pool_manager->FindPoolByName(name);
+  std::string name = task->pool_name_.str();
+  clio::run::PoolId id;
+  if (name.empty()) {
+    // By what it is (#1518): the one active pool whose module declares
+    // interface_ (CLIO_MOD_INTERFACES), or whose module or pool is named so.
+    const std::string iface = task->interface_.str();
+    std::string names;
+    clio::run::u32 count = 0;
+    for (const auto &pid : pool_manager->GetAllPoolIds()) {
+      const auto *pi = pool_manager->GetPoolInfo(pid);
+      if (pi == nullptr || !pi->is_active_) continue;
+      const auto *mod = CLIO_MODULE_MANAGER->GetChiMod(pi->chimod_name_);
+      const bool match = (mod != nullptr && mod->Implements(iface)) ||
+                         pi->chimod_name_ == iface || pi->pool_name_ == iface;
+      if (!match) continue;
+      if (count++ == 0) {
+        id = pid;
+        name = pi->pool_name_;
+      }
+      names += (names.empty() ? "" : ",") + pi->pool_name_;
+    }
+    task->match_count_ = count;
+    task->match_names_ = clio::run::priv::string(CTP_MALLOC, names);
+    if (count != 1) {
+      HLOG(kDebug, "Admin: GetPoolModule: {} pools implement '{}' ({})",
+           count, iface, names);
+      task->SetReturnCode(ENOENT);
+      CLIO_CO_RETURN;
+    }
+  } else {
+    unsigned major = 0, minor = 0;
+    char tail = 0;
+    id = std::sscanf(name.c_str(), "%u.%u%c", &major, &minor, &tail) == 2
+             ? clio::run::PoolId(major, minor)
+             : pool_manager->FindPoolByName(name);
+  }
   const auto *info = id.IsNull() ? nullptr : pool_manager->GetPoolInfo(id);
   if (info == nullptr || !info->is_active_) {
     HLOG(kDebug, "Admin: GetPoolModule: no pool '{}'", name);

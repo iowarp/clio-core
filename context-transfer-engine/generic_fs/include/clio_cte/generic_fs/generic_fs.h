@@ -7,11 +7,13 @@
  * @file generic_fs.h
  * GenericFs: the one filesystem client the I/O interceptors link (#1509).
  *
- * GenericFs serves the filesystem pool this process is configured for
- * (CLIO_FS_POOL, by name or "major.minor"). On the first clio:: call it asks
- * the runtime for that pool's client -- PoolManager::GetPoolClient<Filesystem>
- * loads whichever module implements the pool -- and forwards every call to
- * it. Nothing here names a filesystem module, and nothing here touches pages
+ * GenericFs serves whichever filesystem the deployment composes: on the
+ * first clio:: call it asks the runtime for the one pool that is CLIO_FS --
+ * by default "filesystem", the interface every filesystem module declares
+ * (CLIO_MOD_INTERFACES, #1518), so any composed filesystem matches; a module
+ * or pool name picks one when several are composed -- loads that pool's
+ * client (PoolManager::GetPoolClient<Filesystem>) and forwards every call
+ * to it. Nothing here names a filesystem module, and nothing here touches pages
  * or blobs: data written through it is exactly what that module writes for
  * any other client of the pool.
  */
@@ -124,8 +126,14 @@ class CLIO_CTE_GFS_API GenericFs {
    */
   Filesystem *Connected();
 
-  /** The pool GenericFs serves: CLIO_FS_POOL, else the default. */
-  static std::string PoolName();
+  /** The interface a filesystem module declares (CLIO_MOD_INTERFACES) */
+  static constexpr const char *kInterface = "filesystem";
+
+  /**
+   * What to serve: CLIO_FS (an interface, module or pool name), else
+   * kInterface -- whichever filesystem is composed.
+   */
+  static std::string Wanted();
 
  private:
   /** The filesystem for a call on an already-open fd (errno EBADF if none). */

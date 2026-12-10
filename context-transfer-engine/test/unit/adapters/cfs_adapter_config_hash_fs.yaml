@@ -1,8 +1,8 @@
 # The descriptor-layer adapter tests (POSIX, STDIO, MPI-IO) against a hash_fs
-# pool (#1509). The interceptors link only GenericFs: CLIO_FS_POOL picks the
-# pool, and the runtime says which module serves it. Same chain as
-# cfs_adapter_config.yaml, plus the hash_fs pool (its stream pool is created
-# at 581.0).
+# pool (#1509). The interceptors link only GenericFs, which serves the one
+# composed pool that implements "filesystem" (#1518) -- here, hash_fs. Same
+# chain as cfs_adapter_config.yaml, plus the hash_fs pool (its stream pool is
+# created at 581.0).
 # No filesystem pool: hash_fs is the only module that can serve these tests.
 compose:
   - mod_name: clio_cte_core

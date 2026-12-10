@@ -522,16 +522,21 @@ class Client : public clio::run::ContainerClient {
   /**
    * GetPoolModule - Resolve a pool to its module's client library (#1509).
    * @param pool_query Pool routing information (use Local)
-   * @param pool_name the pool's name, or "major.minor" for its id
+   * @param pool_name the pool's name, or "major.minor" for its id; empty to
+   *        resolve by @p iface instead
+   * @param iface with an empty pool_name, the interface the pool's module
+   *        must implement (CLIO_MOD_INTERFACES); exactly one pool may match
    * @return Future whose task holds found_pool_id_, chimod_name_ and
-   *         client_lib_path_; return code ENOENT if the pool or its client
-   *         library does not exist
+   *         client_lib_path_ (and match_count_ for an interface); return code
+   *         ENOENT if the pool or its client library does not exist, or not
+   *         exactly one pool implements the interface
    */
   clio::run::Future<GetPoolModuleTask> AsyncGetPoolModule(
-      const clio::run::PoolQuery& pool_query, const std::string& pool_name) {
+      const clio::run::PoolQuery& pool_query, const std::string& pool_name,
+      const std::string& iface = std::string()) {
     auto* ipc_manager = CLIO_IPC;
     auto task = ipc_manager->NewTask<GetPoolModuleTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, pool_name);
+        clio::run::CreateTaskId(), pool_id_, pool_query, pool_name, iface);
     return ipc_manager->Send(task);
   }
 

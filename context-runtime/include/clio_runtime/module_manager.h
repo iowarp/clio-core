@@ -54,6 +54,7 @@ typedef Container* (*new_chimod_t)(const PoolId* pool_id, const char* pool_name)
 typedef const char* (*get_chimod_name_t)(void);
 typedef void (*destroy_chimod_t)(Container* container);
 typedef const char* (*get_chimod_abi_t)(void);
+typedef const char* (*get_chimod_interfaces_t)(void);
 
 /**
  * ChiMod metadata and shared library wrapper
@@ -68,6 +69,17 @@ struct ChiModInfo {
   new_chimod_t new_func;
   get_chimod_name_t name_func;
   destroy_chimod_t destroy_func;
+
+  /** Interfaces the module declares (CLIO_MOD_INTERFACES), e.g. filesystem */
+  std::vector<std::string> interfaces;
+
+  /** @return whether the module declares the interface @p iface */
+  bool Implements(const std::string& iface) const {
+    for (const auto& i : interfaces) {
+      if (i == iface) return true;
+    }
+    return false;
+  }
 
   ChiModInfo() : alloc_func(nullptr), new_func(nullptr),
                  name_func(nullptr), destroy_func(nullptr) {}
@@ -121,6 +133,17 @@ class ModuleManager {
    */
   ClientModInfo* ClientLoadModule(const std::string& pool,
                                   PoolId* pool_id = nullptr);
+
+  /**
+   * Find, from a client process, the one composed pool that is @p what: its
+   * module declares that interface (CLIO_MOD_INTERFACES), or the module or
+   * the pool has that name. With an interface nothing names the module or
+   * the pool: whichever the deployment composes is the one returned.
+   * @param what an interface ("filesystem"), module name or pool name
+   * @return the pool's id as "major.minor", or empty (logged) if no pool, or
+   *         more than one, matches
+   */
+  std::string FindPool(const std::string& what);
 
   /**
    * Initialize module manager (server/runtime only)

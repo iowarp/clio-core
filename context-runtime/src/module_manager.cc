@@ -139,6 +139,27 @@ bool ModuleManager::LoadChiMod(const std::string &lib_path) {
     return false;
   }
 
+  // Interfaces the module implements (CLIO_MOD_INTERFACES), optional. Only a
+  // symbol defined in this very file counts: dlsym also searches the
+  // library's dependencies (see IsAbiCompatible).
+  if (void *ifs = chimod_info->lib.GetSymbol("get_chimod_interfaces")) {
+    std::error_code ec;
+    const std::string at = ctp::SystemInfo::GetModulePathFor(ifs);
+    if (!at.empty() && std::filesystem::equivalent(at, lib_path, ec)) {
+      const char *list = reinterpret_cast<get_chimod_interfaces_t>(ifs)();
+      std::string item;
+      for (const char *c = list ? list : ""; ; ++c) {
+        if (*c == ',' || *c == '\0') {
+          if (!item.empty()) chimod_info->interfaces.push_back(item);
+          item.clear();
+          if (*c == '\0') break;
+        } else if (*c != ' ') {
+          item.push_back(*c);
+        }
+      }
+    }
+  }
+
   // First-wins policy: skip if this module name is already loaded.
   // This prevents duplicate directories (e.g. same path via different NFS
   // mount points or LD_LIBRARY_PATH entries) or stale spack installations
@@ -478,6 +499,27 @@ ClientModInfo *ModuleManager::ClientLoadModule(const std::string &pool,
   ClientModInfo *out = mod.get();
   client_mods_.emplace(lib_path, std::move(mod));
   return out;
+}
+
+std::string ModuleManager::FindPool(const std::string &what) {
+  auto *admin = CLIO_ADMIN;
+  if (admin == nullptr) {
+    HLOG(kError,
+         "FindPool: no admin client (runtime not initialized)");
+    return std::string();
+  }
+  auto fut = admin->AsyncGetPoolModule(PoolQuery::Local(), std::string(),
+                                       what);
+  fut.Wait();
+  if (fut->match_count_ != 1) {
+    HLOG(kError,
+         "FindPool: {} composed pools match '{}' ({}); a match is a pool "
+         "whose module implements it, or a module or pool of that name",
+         fut->match_count_, what,
+         fut->match_names_.str());
+    return std::string();
+  }
+  return fut->found_pool_id_.ToString();
 }
 
 }  // namespace clio::run

@@ -18,7 +18,7 @@ compose:
     dpe:
       dpe_type: "max_bw"
 
-  # The same tests against hash_fs (#1509): CLIO_FS_POOL=clio_cte_hash_fs.
+  # The same tests against hash_fs (#1509), with no setting: GenericFs finds it.
   # No filesystem pool: hash_fs is the only module that can serve them.
   - mod_name: clio_cte_hash_fs
     pool_name: clio_cte_hash_fs
