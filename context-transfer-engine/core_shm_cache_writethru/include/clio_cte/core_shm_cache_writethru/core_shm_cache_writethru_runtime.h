@@ -179,6 +179,32 @@ class Runtime : public clio::cte::core::CoreInterposer {
   bool RoomMayFollowFlush(clio::run::u64 target,
                           std::chrono::steady_clock::time_point t0) const;
   clio::run::TaskResume Invalidate(clio::run::shared_ptr<InvalidateTask> &task);
+  /**
+   * Keys one Invalidate handles between yields. A published-names batch
+   * arrives as one task of thousands of keys (FanoutKeys, #1511); walked
+   * in one go under sharers_mtx_ it held a worker, and blocked every other
+   * worker's write fan-out on that mutex, for the whole batch.
+   */
+  static constexpr size_t kInvalidateChunk = 256;
+  /**
+   * Drop this node's cached copies of some keys (kInvalidateDrop).
+   * @param keys the keys
+   * @param begin first key
+   * @param end one past the last key
+   */
+  void DropKeys(const std::vector<BlobKey> &keys, size_t begin, size_t end);
+  /**
+   * Route some keys of a home's fan-out to their sharers and forget those
+   * (kInvalidateFanout); takes sharers_mtx_.
+   * @param keys the keys
+   * @param begin first key
+   * @param end one past the last key
+   * @param sender the writer's container (not told)
+   * @param fan receives, per container, the keys to drop there
+   */
+  void FanoutKeysAtHome(const std::vector<BlobKey> &keys, size_t begin,
+                        size_t end, clio::run::u32 sender,
+                        std::map<clio::run::u32, std::vector<BlobKey>> *fan);
   clio::run::TaskResume HomeFlush(clio::run::shared_ptr<HomeFlushTask> &task);
   /** Any other core method: drain the local log, then forward verbatim. */
   clio::run::TaskResume BarrierForward(clio::run::u32 method,

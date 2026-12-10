@@ -942,6 +942,43 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
   CLIO_TASK_BODY_END
 }
 
+void Runtime::DropKeys(const std::vector<BlobKey> &keys, size_t begin,
+                       size_t end) {
+  for (size_t i = begin; i < end; ++i) {
+    const BlobKey &k = keys[i];
+    if (WtcTrace() && k.name_.size() == wtc::kTagMetaNameLen &&
+        k.name_.compare(0, wtc::kTagMetaNameLen, wtc::kTagMetaName) == 0) {
+      HLOG(kInfo, "[WTC-TRACE] tagmeta-drop at={} tag={}.{}", container_id_,
+           k.major_, k.minor_);
+    }
+    view_.Invalidate(k.major_, k.minor_, k.name_.c_str(), k.name_.size());
+  }
+}
+
+void Runtime::FanoutKeysAtHome(
+    const std::vector<BlobKey> &keys, size_t begin, size_t end,
+    clio::run::u32 sender,
+    std::map<clio::run::u32, std::vector<BlobKey>> *fan) {
+  std::lock_guard<std::mutex> lk(sharers_mtx_);
+  for (size_t i = begin; i < end; ++i) {
+    const BlobKey &k = keys[i];
+    auto it = sharers_.find(SharerKey(k.major_, k.minor_, k.name_));
+    if (WtcTrace() && k.name_.size() == wtc::kTagMetaNameLen &&
+        k.name_.compare(0, wtc::kTagMetaNameLen, wtc::kTagMetaName) == 0) {
+      HLOG(kInfo, "[WTC-TRACE] tagmeta-fanout at={} tag={}.{} from={} "
+           "sharers={}", container_id_, k.major_, k.minor_, sender,
+           it == sharers_.end() ? 0 : it->second.nodes_.size());
+    }
+    // This home's copy is untracked: another container's write drops it.
+    if (sender != container_id_) (*fan)[container_id_].push_back(k);
+    if (it == sharers_.end()) continue;
+    for (clio::run::u32 n : it->second.nodes_) {
+      if (n != sender && n != container_id_) (*fan)[n].push_back(k);
+    }
+    sharers_.erase(it);
+  }
+}
+
 clio::run::TaskResume Runtime::Invalidate(
     clio::run::shared_ptr<InvalidateTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -949,14 +986,18 @@ clio::run::TaskResume Runtime::Invalidate(
     std::vector<BlobKey> keys = UnpackKeys(task->keys_.str());
     const clio::run::u32 sender = task->sender_node_;
     std::map<clio::run::u32, std::vector<BlobKey>> fan;
-    if (task->mode_ == kInvalidateDrop && view_.Ready()) {
-      for (const BlobKey &k : keys) {
-        if (WtcTrace() && k.name_.size() == wtc::kTagMetaNameLen &&
-            k.name_.compare(0, wtc::kTagMetaNameLen, wtc::kTagMetaName) == 0) {
-          HLOG(kInfo, "[WTC-TRACE] tagmeta-drop at={} tag={}.{} from={}",
-               container_id_, k.major_, k.minor_, sender);
+    if ((task->mode_ == kInvalidateDrop && view_.Ready()) ||
+        task->mode_ == kInvalidateFanout) {
+      // In chunks, yielding between them: each key is still handled whole
+      // (under sharers_mtx_ for a fan-out), and all before the reply.
+      for (size_t b = 0; b < keys.size(); b += kInvalidateChunk) {
+        const size_t e = std::min(keys.size(), b + kInvalidateChunk);
+        if (task->mode_ == kInvalidateDrop) {
+          DropKeys(keys, b, e);
+        } else {
+          FanoutKeysAtHome(keys, b, e, sender, &fan);
         }
-        view_.Invalidate(k.major_, k.minor_, k.name_.c_str(), k.name_.size());
+        if (e < keys.size()) CLIO_CO_AWAIT(clio::run::yield(kDropYieldUs));
       }
     } else if ((task->mode_ == kInvalidateDropTagData ||
                 task->mode_ == kInvalidateDropTag) &&
@@ -980,24 +1021,6 @@ clio::run::TaskResume Runtime::Invalidate(
         if (sharers_[sk].nodes_.insert(sender).second) {
           LogSharerLocked(sk, sender, kSharerRecNode);
         }
-      }
-    } else if (task->mode_ == kInvalidateFanout) {
-      std::lock_guard<std::mutex> lk(sharers_mtx_);
-      for (const BlobKey &k : keys) {
-        auto it = sharers_.find(SharerKey(k.major_, k.minor_, k.name_));
-        if (WtcTrace() && k.name_.size() == wtc::kTagMetaNameLen &&
-            k.name_.compare(0, wtc::kTagMetaNameLen, wtc::kTagMetaName) == 0) {
-          HLOG(kInfo, "[WTC-TRACE] tagmeta-fanout at={} tag={}.{} from={} "
-               "sharers={}", container_id_, k.major_, k.minor_, sender,
-               it == sharers_.end() ? 0 : it->second.nodes_.size());
-        }
-        // This home's copy is untracked: another container's write drops it.
-        if (sender != container_id_) fan[container_id_].push_back(k);
-        if (it == sharers_.end()) continue;
-        for (clio::run::u32 n : it->second.nodes_) {
-          if (n != sender && n != container_id_) fan[n].push_back(k);
-        }
-        sharers_.erase(it);
       }
     }
     if (!fan.empty()) {
