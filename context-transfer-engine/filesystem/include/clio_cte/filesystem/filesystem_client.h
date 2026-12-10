@@ -1361,7 +1361,7 @@ class Client : public clio::cte::core::Client,
   /** Bind the filesystem pool on first tracked use. */
   bool EnsureInit();
 
-  /** Connect() bound this client itself (it may not be the singleton). */
+  /** Create() bound this client itself (it may not be the singleton). */
   bool connected_ = false;
 
   /**
@@ -1485,12 +1485,13 @@ class Client : public clio::cte::core::Client,
   // ---- clio::cte::fs::Filesystem (#1509) ---------------------------------
 
   /**
-   * Bind the pools this filesystem is configured with (after Init) and
-   * become this process's client of the module, as CLIO_CFS_CLIENT_INIT does
-   * for the singleton. GenericFs calls this on the client it loads.
-   * @return false if the pool did not report its pools
+   * Filesystem::Create: attach to the pool @p pool_name through this
+   * module's Create (a get-or-create by name: it returns the composed pool's
+   * id), bind the pools it is configured with, and become this process's
+   * client of the module, as CLIO_CFS_CLIENT_INIT does for the singleton.
+   * @return false if the pool does not exist or did not report its pools
    */
-  bool Connect() override;
+  bool Create(const std::string &pool_name) override;
 
   /** Filesystem::StatFdInfo: fstat(2) into an FsStat. */
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {

@@ -61,11 +61,13 @@ class CLIO_CTE_GFS_API Filesystem {
   virtual ~Filesystem();
 
   /**
-   * Finish binding after Init(pool_id): reach the pools this filesystem is
-   * configured with and become this process's client of the module.
-   * @return false if the pool cannot be served
+   * Attach this client to the filesystem pool @p pool_name (or "major.minor"
+   * for its id) through the module's own Create, bind the pools it is
+   * configured with, and become this process's client of the module.
+   * GenericFs calls this on the client the runtime loaded for that pool.
+   * @return false if the pool does not exist or cannot be served
    */
-  virtual bool Connect() = 0;
+  virtual bool Create(const std::string &pool_name) = 0;
 
   /** Whether fd was issued by this filesystem and is still open. */
   virtual bool IsFdTracked(int fd) = 0;

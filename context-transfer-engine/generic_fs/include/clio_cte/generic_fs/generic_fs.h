@@ -7,13 +7,13 @@
  * @file generic_fs.h
  * GenericFs: the one filesystem client the I/O interceptors link (#1509).
  *
- * GenericFs serves whichever filesystem the deployment composes: on the
- * first clio:: call it asks the runtime for the one pool that is CLIO_FS --
- * by default "filesystem", the interface every filesystem module declares
- * (CLIO_MOD_INTERFACES, #1518), so any composed filesystem matches; a module
- * or pool name picks one when several are composed -- loads that pool's
- * client (PoolManager::GetPoolClient<Filesystem>) and forwards every call
- * to it. Nothing here names a filesystem module, and nothing here touches pages
+ * GenericFs::Create(pool) connects to an arbitrary filesystem chimod by
+ * pool name: PoolManager::GetPoolClient<Filesystem>(pool) asks the runtime
+ * for the client library of the module that runs the pool, loads it,
+ * instantiates its client and casts it to Filesystem; GenericFs then calls
+ * that client's Create(pool) and forwards every call to it. The pool is
+ * CLIO_FS_POOL (a name or "major.minor"), else kDefaultPool; the first
+ * clio:: call creates it lazily. Nothing here names a filesystem module, and nothing here touches pages
  * or blobs: data written through it is exactly what that module writes for
  * any other client of the pool.
  */
@@ -121,19 +121,23 @@ class CLIO_CTE_GFS_API GenericFs {
   }
 
   /**
-   * The filesystem, connected on first use.
+   * Connect to the filesystem pool @p pool: load the client of whichever
+   * chimod runs it, cast it to Filesystem and call its Create(pool).
+   * @return false (errno EIO) if the pool, its client or its Create fails
+   */
+  bool Create(const std::string &pool);
+
+  /**
+   * The filesystem, created on first use from PoolName().
    * @return null (errno EIO) if the pool or its module cannot be reached
    */
   Filesystem *Connected();
 
-  /** The interface a filesystem module declares (CLIO_MOD_INTERFACES) */
-  static constexpr const char *kInterface = "filesystem";
+  /** The pool used when CLIO_FS_POOL is unset. */
+  static constexpr const char *kDefaultPool = "clio_cte_filesystem";
 
-  /**
-   * What to serve: CLIO_FS (an interface, module or pool name), else
-   * kInterface -- whichever filesystem is composed.
-   */
-  static std::string Wanted();
+  /** The pool GenericFs serves: CLIO_FS_POOL, else kDefaultPool. */
+  static std::string PoolName();
 
  private:
   /** The filesystem for a call on an already-open fd (errno EBADF if none). */

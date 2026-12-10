@@ -1003,10 +1003,9 @@ compose:
     pool_id: "560.0"
     # REQUIRED: the pool its pages go through (no default). Clients find
     # this filesystem by pool_name and learn this chain and the stream pool
-    # from it. The POSIX / STDIO / MPI-IO interceptors serve the one composed
-    # pool whose module implements "filesystem", whichever module that is
-    # (GenericFs, #1509/#1518). With several filesystem pools composed, set
-    # CLIO_FS to the module or pool name to serve.
+    # from it. The POSIX / STDIO / MPI-IO interceptors serve the pool named by
+    # CLIO_FS_POOL (default clio_cte_filesystem), whichever filesystem chimod
+    # runs it (GenericFs::Create, #1509).
     next_pool_id: "568.0"               # chain top (shm cache) — see entries above
     # No metadata server. Names live in the inode table: each directory's
     # rows (name -> inode) are split into table blocks, each block has one

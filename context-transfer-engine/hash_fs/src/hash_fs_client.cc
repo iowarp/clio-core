@@ -26,7 +26,7 @@ namespace clio::cte::hash_fs {
 CLIO_CTE_HFS_DEFINE_GLOBAL_PTR_VAR_CC(clio::cte::hash_fs::Client, g_fs_client);
 
 namespace {
-/** This process's client of the module is bound (INIT or Connect). */
+/** This process's client of the module is bound (INIT or Create). */
 std::atomic<bool> g_client_ready{false};
 }  // namespace
 
@@ -37,11 +37,8 @@ std::atomic<bool> g_client_ready{false};
  * @return true when the pool exists
  */
 static bool ResolveFsPool(Client *fs_client,
-                          const clio::run::PoolQuery &pool_query) {
-  std::string target = kCfsPoolName;
-  if (const char *env = std::getenv("CLIO_HFS_POOL")) {
-    if (*env != '\0') target = env;
-  }
+                          const clio::run::PoolQuery &pool_query,
+                          const std::string &target) {
   unsigned major = 0, minor = 0;
   char tail = 0;
   if (std::sscanf(target.c_str(), "%u.%u%c", &major, &minor, &tail) == 2) {
@@ -84,7 +81,12 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
 
   // CLIO_HFS_CLIENT lazily allocates the global Client on first access.
   auto *fs_client = CLIO_HFS_CLIENT;
-  if (fs_client == nullptr || !ResolveFsPool(fs_client, pool_query)) {
+  std::string target = kCfsPoolName;
+  if (const char *env = std::getenv("CLIO_HFS_POOL")) {
+    if (*env != '\0') target = env;
+  }
+  if (fs_client == nullptr ||
+      !ResolveFsPool(fs_client, pool_query, target)) {
     return false;
   }
   if (!fs_client->BindPools()) {
@@ -119,10 +121,13 @@ bool Client::EnsureInit() {
   return ready;
 }
 
-bool Client::Connect() {
+bool Client::Create(const std::string &pool_name) {
+  if (!ResolveFsPool(this, clio::run::PoolQuery::Dynamic(), pool_name)) {
+    return false;
+  }
   if (!BindPools()) {
     HLOG(kError,
-         "clio-fs Connect: pool {}.{} did not report its data and stream pools",
+         "clio-fs Create: pool {}.{} did not report its data and stream pools",
          pool_id_.major_, pool_id_.minor_);
     return false;
   }
@@ -138,7 +143,7 @@ bool Client::Connect() {
     g_client_ready.store(true, std::memory_order_release);
   } else if (expected != this) {
     HLOG(kWarning,
-         "clio-fs Connect: another client of this module (pool {}.{}) already "
+         "clio-fs Create: another client of this module (pool {}.{}) already "
          "serves this process's module-wide helpers",
          expected->pool_id_.major_, expected->pool_id_.minor_);
   }

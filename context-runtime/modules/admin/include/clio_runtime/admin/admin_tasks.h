@@ -1906,21 +1906,10 @@ struct ListContainersTask : public clio::run::Task {
  * GetPoolModuleTask - Resolve a pool to the client library of the module
  * that implements it (issue #1509). A client process loads that library to
  * talk to the pool without linking, or naming, the module itself.
- *
- * The pool is named either directly (pool_name_) or, with pool_name_ empty,
- * by what it is (interface_, #1518): the one composed pool whose module
- * declares that interface (CLIO_MOD_INTERFACES), or whose module or pool has
- * that name, is resolved, and match_count_ says how many matched.
  */
 struct GetPoolModuleTask : public clio::run::Task {
   /** Pool name, or "major.minor" for a pool id */
   IN clio::run::priv::string pool_name_;
-  /** Interface, module or pool name to match, used when pool_name_ is empty */
-  IN clio::run::priv::string interface_;
-  /** Pools that implement interface_ (resolved only when exactly one) */
-  OUT clio::run::u32 match_count_ = 0;
-  /** Their names, comma separated, for the caller's error message */
-  OUT clio::run::priv::string match_names_;
   /** The pool's id */
   OUT clio::run::PoolId found_pool_id_;
   /** The module's library name (PoolInfo::chimod_name_) */
@@ -1932,8 +1921,6 @@ struct GetPoolModuleTask : public clio::run::Task {
   GetPoolModuleTask()
       : clio::run::Task(),
         pool_name_(CLIO_PRIV_ALLOC),
-        interface_(CLIO_PRIV_ALLOC),
-        match_names_(CLIO_PRIV_ALLOC),
         chimod_name_(CLIO_PRIV_ALLOC),
         client_lib_path_(CLIO_PRIV_ALLOC) {}
 
@@ -1941,13 +1928,10 @@ struct GetPoolModuleTask : public clio::run::Task {
   explicit GetPoolModuleTask(const clio::run::TaskId &task_node,
                              const clio::run::PoolId &pool_id,
                              const clio::run::PoolQuery &pool_query,
-                             const std::string &pool_name,
-                             const std::string &iface = std::string())
+                             const std::string &pool_name)
       : clio::run::Task(task_node, pool_id, pool_query,
                         Method::kGetPoolModule),
         pool_name_(CLIO_PRIV_ALLOC, pool_name),
-        interface_(CLIO_PRIV_ALLOC, iface),
-        match_names_(CLIO_PRIV_ALLOC),
         chimod_name_(CLIO_PRIV_ALLOC),
         client_lib_path_(CLIO_PRIV_ALLOC) {
     task_id_ = task_node;
@@ -1960,22 +1944,18 @@ struct GetPoolModuleTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(pool_name_, interface_);
+    ar(pool_name_);
   }
 
   template <typename Archive>
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
-    ar(match_count_, match_names_, found_pool_id_, chimod_name_,
-       client_lib_path_);
+    ar(found_pool_id_, chimod_name_, client_lib_path_);
   }
 
   void Copy(const ctp::ipc::FullPtr<GetPoolModuleTask> &other) {
     Task::Copy(other.template Cast<Task>());
     pool_name_ = other->pool_name_;
-    interface_ = other->interface_;
-    match_count_ = other->match_count_;
-    match_names_ = other->match_names_;
     found_pool_id_ = other->found_pool_id_;
     chimod_name_ = other->chimod_name_;
     client_lib_path_ = other->client_lib_path_;
@@ -1986,8 +1966,6 @@ struct GetPoolModuleTask : public clio::run::Task {
     // OUT fields only (issue #915). The first replica that resolved wins.
     auto replica = other_base.template Cast<GetPoolModuleTask>();
     if (found_pool_id_.IsNull()) {
-      match_count_ = replica->match_count_;
-      match_names_ = replica->match_names_;
       found_pool_id_ = replica->found_pool_id_;
       chimod_name_ = replica->chimod_name_;
       client_lib_path_ = replica->client_lib_path_;

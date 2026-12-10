@@ -2442,6 +2442,3 @@ clio::run::TaskResume Runtime::Removexattr(
 // Define ChiMod entry points (alloc/new/name/destroy) so the runtime's module
 // manager can dlopen and instantiate this chimod.
 CLIO_TASK_CC(clio::cte::filesystem::Runtime)
-// Found by what it implements, not by name (#1518): GenericFs serves the
-// one composed pool that declares "filesystem".
-CLIO_MOD_INTERFACES("filesystem")

@@ -1047,17 +1047,4 @@ typedef const char* (*get_chimod_abi_t)(void);
   }                                                                   \
   }
 
-/**
- * Macro to declare the interfaces a module implements, in its runtime source
- * file (#1518). Clients find a pool by what it implements instead of by name:
- * Admin::GetPoolModule with an interface returns the one composed pool whose
- * module declares it, so nothing has to list or select modules.
- *
- * Usage: CLIO_MOD_INTERFACES("filesystem")  (several: "a,b")
- */
-#define CLIO_MOD_INTERFACES(IFACES)                                   \
-  extern "C" {                                                        \
-  const char* get_chimod_interfaces() { return IFACES; }              \
-  }
-
 #endif  // CLIO_RUNTIME_INCLUDE_CONTAINER_H_

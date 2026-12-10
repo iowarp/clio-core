@@ -17,46 +17,42 @@ namespace clio::cte::fs {
 // once: every module client and every caller cast against the same type.
 Filesystem::~Filesystem() = default;
 
-std::string GenericFs::Wanted() {
-  const char *v = std::getenv("CLIO_FS");
-  return (v != nullptr && *v != '\0') ? std::string(v) : kInterface;
+std::string GenericFs::PoolName() {
+  const char *v = std::getenv("CLIO_FS_POOL");
+  return (v != nullptr && *v != '\0') ? std::string(v) : kDefaultPool;
+}
+
+bool GenericFs::Create(const std::string &pool) {
+  std::lock_guard<std::mutex> g(connect_mu_);
+  if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) {
+    HLOG(kError, "GenericFs: runtime client init failed");
+    errno = EIO;
+    return false;
+  }
+  // The runtime names the client library of the chimod that runs `pool`;
+  // GetPoolClient loads it, instantiates the client and casts it.
+  Filesystem *f = CLIO_POOL_MANAGER->GetPoolClient<Filesystem>(pool);
+  if (f == nullptr) {
+    HLOG(kError,
+         "GenericFs: pool '{}' has no filesystem client (no such pool, or "
+         "its chimod's client is not a clio::cte::fs::Filesystem)", pool);
+    errno = EIO;
+    return false;
+  }
+  if (!f->Create(pool)) {
+    HLOG(kError, "GenericFs: Create of filesystem pool '{}' failed", pool);
+    errno = EIO;
+    return false;
+  }
+  fs_.store(f, std::memory_order_release);
+  return true;
 }
 
 Filesystem *GenericFs::Connected() {
   Filesystem *f = fs_.load(std::memory_order_acquire);
   if (f != nullptr) return f;
-  std::lock_guard<std::mutex> g(connect_mu_);
-  f = fs_.load(std::memory_order_acquire);
-  if (f != nullptr) return f;
-  if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) {
-    HLOG(kError, "GenericFs: runtime client init failed");
-    errno = EIO;
-    return nullptr;
-  }
-  // The composed filesystem, whatever module runs it (CLIO_FS narrows it).
-  const std::string want = Wanted();
-  const std::string pool = CLIO_MODULE_MANAGER->FindPool(want);
-  if (pool.empty()) {
-    HLOG(kError, "GenericFs: no single composed pool is '{}' (CLIO_FS)", want);
-    errno = EIO;
-    return nullptr;
-  }
-  f = CLIO_POOL_MANAGER->GetPoolClient<Filesystem>(pool);
-  if (f == nullptr) {
-    HLOG(kError,
-         "GenericFs: filesystem pool {} has no client implementing "
-         "clio::cte::fs::Filesystem", pool);
-    errno = EIO;
-    return nullptr;
-  }
-  if (!f->Connect()) {
-    HLOG(kError, "GenericFs: filesystem pool {} refused the connection",
-         pool);
-    errno = EIO;
-    return nullptr;
-  }
-  fs_.store(f, std::memory_order_release);
-  return f;
+  if (!Create(PoolName())) return nullptr;
+  return fs_.load(std::memory_order_acquire);
 }
 
 int GenericFs::OpenFd(const std::string &raw_path, int flags, int mode) {
