@@ -69,4 +69,25 @@ if(CLIO_CORE_ENABLE_TESTS)
             LABELS "msan_skip"
         )
     endif()
+
+    # ...and against a single_fs pool (the single_fs chimod).
+    if(TARGET clio_cte_single_fs_runtime)
+        add_dependencies(clio_cte_mpiio_unit_tests clio_cte_single_fs_runtime clio_cte_single_fs_client)
+        add_test(
+            NAME clio_cte_mpiio_unit_tests_single_fs
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:clio_cte_mpiio_unit_tests>
+                    # single_fs keeps a failed flush's error until the file is
+                    # emptied (#1447); this case expects it reported once.
+                    "~MPI-IO Adapter: a failed write is reported at sync"
+                    ${MPIEXEC_POSTFLAGS}
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+        )
+        set_tests_properties(clio_cte_mpiio_unit_tests_single_fs PROPERTIES
+            ENVIRONMENT "CLIO_SERVER_CONF=${CMAKE_CURRENT_SOURCE_DIR}/mpiio_adapter_config_single_fs.yaml;CLIO_MPIIO_TEST_DIR=${CMAKE_CURRENT_BINARY_DIR};CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_FS_POOL=clio_cte_single_fs"
+            RESOURCE_LOCK "clio_runtime"
+            TIMEOUT 120
+            LABELS "msan_skip"
+        )
+    endif()
 endif()
