@@ -2381,16 +2381,42 @@ class Runtime : public clio::run::Container {
    */
   bool DirtiedAfterLocked(clio::run::u64 packed, clio::run::u64 since);
   /**
-   * The inode records other tasks are storing when a FlushInodes call first
-   * scans: a flush that took a record out of inode_dirty_ to store it may
-   * carry this caller's change, which is acknowledged only once that store
-   * and its pushes are done. A store that starts later finds the caller's
-   * record already taken by the caller. meta_mu_ held.
-   * @param since as for FlushInodes (0: every record being stored)
-   * @param owed receives the records to wait for
+   * Record that a FlushInodes caller owes an inode another task is storing:
+   * that store may predate the caller's change, which is acknowledged only
+   * once a store that carries it, and its pushes, are done -- whichever task
+   * takes the record (#1514: a third task stored the re-dirtied record after
+   * the first store finished, and the caller acked meanwhile). The target is
+   * the inode's dirty sequence now, capped at the caller's horizon: a store
+   * that reaches it carries the caller's change, and changes made after the
+   * caller started are not waited for. meta_mu_ held.
+   * @param packed the inode
+   * @param upto DirtySeq() when the FlushInodes call started
+   * @param owed inode -> dirty sequence a finished store must reach
    */
-  void CaptureStoringLocked(clio::run::u64 since,
-                            std::unordered_set<clio::run::u64> *owed);
+  void NoteOwedLocked(clio::run::u64 packed, clio::run::u64 upto,
+                      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
+  /**
+   * NoteOwedLocked for every inode being stored with a change after `since`
+   * (every one when `since` is 0), at a FlushInodes call's first scan.
+   * meta_mu_ held.
+   * @param since as for FlushInodes
+   * @param upto DirtySeq() when the FlushInodes call started
+   * @param owed as for NoteOwedLocked
+   */
+  void CaptureStoringLocked(
+      clio::run::u64 since, clio::run::u64 upto,
+      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
+  /**
+   * Drop the owed inodes whose change is stored and pushed: a store that
+   * reached the target finished, the inode has nothing left to store, or
+   * this call's own store of it failed (reported already). meta_mu_ held.
+   * @param failed inodes this call failed to store
+   * @param owed as for NoteOwedLocked; covered entries are erased
+   * @return how many are still owed
+   */
+  size_t OwedPendingLocked(
+      const std::unordered_set<clio::run::u64> &failed,
+      std::unordered_map<clio::run::u64, clio::run::u64> *owed);
   /**
    * Take inode `packed` out of the dirty set for storing: snapshot its
    * record, push and holders, and mark it being stored. An inode no longer
@@ -2574,6 +2600,9 @@ class Runtime : public clio::run::Container {
   std::unordered_map<clio::run::u64, clio::run::u64> inode_dirty_seq_;
   clio::run::u64 dirty_seq_ = 0;  ///< meta_mu_; last number handed out
   std::unordered_set<clio::run::u64> inode_storing_;  ///< meta_mu_
+  /** meta_mu_; highest dirty sequence a finished store of the inode carried
+   *  (kept while inode_dirty_seq_ holds the inode; see OwedPendingLocked) */
+  std::unordered_map<clio::run::u64, clio::run::u64> inode_stored_seq_;
 
   // ---- public-handler building blocks (hash_fs_runtime.cc) ----
   /**
