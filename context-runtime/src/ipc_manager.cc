@@ -2068,20 +2068,93 @@ void IpcManager::SetDead(u64 node_id) {
     client_pool_.Erase(key + "#resp");
   }
 
-  HLOG(kWarning, "IpcManager: Node {} ({}) marked as DEAD", node_id, ip);
+  HLOG(kWarning, "IpcManager: Node {} ({}) marked as DEAD (last heard {} ms "
+       "ago)", node_id, ip, NsSinceHeardFrom(node_id) == ~0ull
+                                ? -1.0
+                                : NsSinceHeardFrom(node_id) / 1e6);
 }
 
 bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
   if (incarnation == 0 || node_id == GetNodeId()) return false;
+  u64 ended = 0;
+  {
+    std::lock_guard<std::mutex> g(peer_inc_mu_);
+    auto it = peer_inc_.find(node_id);
+    if (it == peer_inc_.end()) {
+      peer_inc_[node_id] = incarnation;
+      return false;
+    }
+    if (it->second == incarnation) return false;
+    ended = it->second;
+    it->second = incarnation;
+  }
+  NoteIncarnationEnded(node_id, ended);
+  return true;
+}
+
+u64 IpcManager::PeerIncarnation(u64 node_id) {
   std::lock_guard<std::mutex> g(peer_inc_mu_);
   auto it = peer_inc_.find(node_id);
-  if (it == peer_inc_.end()) {
-    peer_inc_[node_id] = incarnation;
-    return false;
+  return it == peer_inc_.end() ? 0 : it->second;
+}
+
+u64 IpcManager::WallLastHeardNs(u64 node_id) const {
+  const u64 now = static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  const u64 since = NsSinceHeardFrom(node_id);
+  return (since == ~0ull || since > now) ? now : now - since;
+}
+
+void IpcManager::PublishLivenessLocked() {
+  u64 latest = lost_heard_ns_;
+  for (const auto &kv : held_dead_) {
+    latest = std::max(latest, kv.second.heard_ns);
   }
-  if (it->second == incarnation) return false;
-  it->second = incarnation;
-  return true;
+  last_liveness_change_ns_.store(latest, std::memory_order_release);
+}
+
+void IpcManager::NoteLivenessChange(u64 node_id) {
+  HeldDeath d;
+  d.heard_ns = WallLastHeardNs(node_id);
+  d.incarnation = PeerIncarnation(node_id);
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  HeldDeath &cur = held_dead_[node_id];
+  // A second verdict before the first resolved keeps the later time.
+  cur.heard_ns = std::max(cur.heard_ns, d.heard_ns);
+  cur.incarnation = d.incarnation;
+  PublishLivenessLocked();
+}
+
+void IpcManager::NoteIncarnationEnded(u64 node_id, u64 incarnation) {
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it == held_dead_.end()) return;
+  if (it->second.incarnation != incarnation && it->second.incarnation != 0) {
+    return;  // the verdict is about the new process; its rejoin decides it
+  }
+  // The verdict was about the process that ended: it did die, and what it
+  // held is gone. Keep it, at the time it was last heard from.
+  lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
+  held_dead_.erase(it);
+  PublishLivenessLocked();
+}
+
+void IpcManager::ResolveHeldDeath(u64 node_id) {
+  const u64 inc = PeerIncarnation(node_id);
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  auto it = held_dead_.find(node_id);
+  if (it == held_dead_.end()) return;
+  if (it->second.incarnation == 0 || it->second.incarnation != inc) {
+    lost_heard_ns_ = std::max(lost_heard_ns_, it->second.heard_ns);
+  } else {
+    HLOG(kWarning, "IpcManager: node {} rejoined under the same incarnation: "
+         "its process never died, so its death verdict is withdrawn for "
+         "fsync", node_id);
+  }
+  held_dead_.erase(it);
+  PublishLivenessLocked();
 }
 
 void IpcManager::NoteHeardFrom(u64 node_id) {
@@ -2258,7 +2331,9 @@ void IpcManager::SetAlive(u64 node_id) {
     if (it->second.state == NodeState::kAlive) return;  // Already alive
     // A dead node's rejoin adds no risk to unsynced data: whatever it held
     // was lost when it died (recorded then, in SetDead), and writes made
-    // while it was down went to live successors.
+    // while it was down went to live successors. A node that never died
+    // (same incarnation) lost nothing: its verdict is withdrawn.
+    ResolveHeldDeath(node_id);
 
     SetNodeStateLocked(node_id, NodeState::kAlive);
 

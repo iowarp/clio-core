@@ -611,9 +611,13 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
   // heard from after the window opened, or is still down unaccounted for.
   const bool moved = liveness_ns >= opened_ns;
   if (unsynced && (lost_node || moved)) {
+    const clio::run::u64 now = SteadyNowNs();
     HLOG(kError, "clio-fs: fsync of tag {}.{}: a node {} while the file had "
-         "unsynced writes; they may be lost, reporting EIO", tag.major_,
-         tag.minor_, lost_node ? "is down" : "died");
+         "unsynced writes; they may be lost, reporting EIO (window opened "
+         "{} ms ago, the node last heard {} ms ago)", tag.major_, tag.minor_,
+         lost_node ? "is down" : "died", (now - opened_ns) / 1000000,
+         liveness_ns == 0 ? -1.0
+                          : static_cast<double>(now - liveness_ns) / 1e6);
     return -EIO;
   }
   if (lost_node) {

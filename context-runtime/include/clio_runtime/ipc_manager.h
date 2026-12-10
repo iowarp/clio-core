@@ -2115,25 +2115,60 @@ class IpcManager {
   /** Confirmed membership changes; see GetMembershipEpoch (issue #856). */
   std::atomic<u64> membership_epoch_{0};
   /** Time of the latest real peer liveness transition; see
-   *  LastLivenessChangeNs (#1133). */
+   *  LastLivenessChangeNs (#1133). The maximum of lost_heard_ns_ and every
+   *  held_dead_ entry, recomputed under liveness_mu_ on each change. */
   std::atomic<u64> last_liveness_change_ns_{0};
+  /** A peer this node declared dead and has not yet seen come back. */
+  struct HeldDeath {
+    u64 heard_ns = 0;     ///< wall ns it was last heard from at the verdict
+    u64 incarnation = 0;  ///< its incarnation then (0 = never heard)
+  };
+  /** Guards lost_heard_ns_ and held_dead_; taken after hostfile_mu_ and
+   *  never while peer_inc_mu_ is held. */
+  std::mutex liveness_mu_;
+  /** The latest wall ns a peer held dead was last heard from, over the
+   *  verdicts confirmed as real deaths (it came back under another
+   *  incarnation, or rejoined under an unknown one). */
+  u64 lost_heard_ns_ = 0;
+  /** Deaths declared and not yet resolved, by node id. */
+  std::unordered_map<u64, HeldDeath> held_dead_;
   /**
-   * Record that a peer was just declared dead: raise the liveness-change
-   * time to the wall-clock moment it was last heard from (now, if never).
+   * Wall-clock ns `node_id` was last heard from (now, if never).
+   * @param node_id the peer
+   * @return the wall-clock time
+   */
+  u64 WallLastHeardNs(u64 node_id) const;
+  /**
+   * The incarnation last seen for `node_id` (peer_inc_mu_ taken here).
+   * @param node_id the peer
+   * @return its incarnation, 0 if never seen
+   */
+  u64 PeerIncarnation(u64 node_id);
+  /** Recompute last_liveness_change_ns_ (liveness_mu_ held). */
+  void PublishLivenessLocked();
+  /**
+   * Record that a peer was just declared dead: held at the wall-clock moment
+   * it was last heard from (now, if never) until it is seen again (#1133).
    * @param node_id the peer
    */
-  void NoteLivenessChange(u64 node_id) {
-    const u64 now = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    const u64 since = NsSinceHeardFrom(node_id);
-    const u64 at = (since == ~0ull || since > now) ? now : now - since;
-    u64 cur = last_liveness_change_ns_.load(std::memory_order_acquire);
-    while (at > cur && !last_liveness_change_ns_.compare_exchange_weak(
-                           cur, at, std::memory_order_acq_rel)) {
-    }
-  }
+  void NoteLivenessChange(u64 node_id);
+  /**
+   * Settle a held death verdict when `node_id` turns out to have restarted
+   * (#1440): a verdict about the incarnation that ended was a real death
+   * and stays counted, at the time that process was last heard from; a
+   * verdict about the new process is left for its rejoin to settle.
+   * @param node_id the peer
+   * @param incarnation the incarnation that ended
+   */
+  void NoteIncarnationEnded(u64 node_id, u64 incarnation);
+  /**
+   * Resolve a declared death when the peer rejoins (#1440): under the same
+   * incarnation its process never died -- it kept everything it held, and a
+   * sync reaches it again -- so the verdict no longer counts as a loss.
+   * Under another (or an unknown) one it did die: the verdict stays.
+   * @param node_id the peer
+   */
+  void ResolveHeldDeath(u64 node_id);
   mutable std::vector<Host>
       hosts_cache_;  // Cached vector of hosts for GetAllHosts
   // Atomic: SetNodeState clears it under hostfile_mu_'s SHARED side.
