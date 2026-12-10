@@ -172,12 +172,13 @@ TEST_CASE("Federation - task runs on a federated runtime and returns",
                                work / "fed_c_runtime.log"));
 
   // Register FED_B on MAIN. No --fed-addr: same machine.
-  REQUIRE(RunCliTimed({"federation", "register", "--main-port",
+  REQUIRE(RunCliTimed({"federation", "add", "--main-port",
                        std::to_string(kMainPort), "--fed-name", "node2",
                        "--fed-id", std::to_string(kFedId), "--fed-port",
                        std::to_string(kFedBPort)},
                       60) == 0);
-  // A second registration under the same name is refused.
+  // A second registration under the same name is refused (`register` is
+  // the long spelling of `add`).
   REQUIRE(RunCliTimed({"federation", "register", "--main-port",
                        std::to_string(kMainPort), "--fed-name", "node2",
                        "--fed-port", std::to_string(kFedCPort)},
@@ -468,7 +469,58 @@ TEST_CASE("Federation - compose files; the pool log keeps federations",
   REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
   REQUIRE(echo_on_fed());
 
+  // federation rm: gone from the list, tasks to it fail as unknown, a second
+  // rm fails.
+  auto fed_cli = [&](std::vector<std::string> args) {
+    args.insert(args.begin(), "federation");
+    args.push_back("--main-port");
+    args.push_back(port);
+    return RunCliTimed(args, 60);
+  };
+  REQUIRE(fed_cli({"rm", "--fed-name", "jb"}) == 0);
+  listed = ListFederationsText(kMainPort, list_out);
+  REQUIRE(listed.find("No federations registered") != std::string::npos);
+  {
+    clio::run::fed_test::Client echo(clio::run::PoolId(721, 0));
+    auto f = echo.AsyncEcho(clio::run::PoolQuery::Federated(kFedId), "gone?");
+    REQUIRE(f.Wait(10));
+    REQUIRE(static_cast<int>(f->GetReturnCode()) ==
+            clio::run::kFederationUnknownRc);
+  }
+  REQUIRE(fed_cli({"rm", "--fed-name", "jb"}) != 0);
+
+  // The removal is in the pool log too: still gone after a crash and a
+  // recovering start.
+  if (main_server.Pid() > 0) kill(main_server.Pid(), SIGKILL);
+  main_server.Stop();
+  REQUIRE(main_server.Start(kMainPort, "127.0.0.1", false, false,
+                            /*recover=*/true));
+  REQUIRE(main_server.WaitForReady());
+  listed = ListFederationsText(kMainPort, list_out);
+  HIPRINT("after rm + recovering restart:\n{}", listed);
+  REQUIRE(listed.find("No federations registered") != std::string::npos);
+
+  // compose rm forgets the file's federations; compose stop keeps them.
+  REQUIRE(RunCliTimed({"compose", "start", with_feds}, 60) == 0);
+  REQUIRE(RunCliTimed({"compose", "stop", with_feds}, 60) == 0);
+  REQUIRE(ListFederationsText(kMainPort, list_out).find("5\tjb\t") !=
+          std::string::npos);
+  REQUIRE(RunCliTimed({"compose", "rm", with_feds}, 60) == 0);
+  listed = ListFederationsText(kMainPort, list_out);
+  HIPRINT("after compose rm:\n{}", listed);
+  REQUIRE(listed.find("No federations registered") != std::string::npos);
+
+  // The long spellings: register / remove.
+  REQUIRE(fed_cli({"register", "--fed-name", "alias", "--fed-port",
+                   std::to_string(kFedPort)}) == 0);
+  REQUIRE(fed_cli({"remove", "--fed-name", "alias"}) == 0);
+  REQUIRE(ListFederationsText(kMainPort, list_out)
+              .find("No federations registered") != std::string::npos);
+
   // A fresh start forgets them.
+  REQUIRE(fed_cli({"add", "--fed-name", "jb", "--fed-id",
+                   std::to_string(kFedId), "--fed-port",
+                   std::to_string(kFedPort)}) == 0);
   main_server.Stop();
   REQUIRE(main_server.Start(kMainPort));
   REQUIRE(main_server.WaitForReady());
@@ -537,7 +589,7 @@ TEST_CASE("Federation - across real nodes, with node failures",
   };
 
   for (size_t i = 0; i < hosts.size(); ++i) {
-    REQUIRE(RunCliTimed({"federation", "register", "--main-port", port,
+    REQUIRE(RunCliTimed({"federation", "add", "--main-port", port,
                          "--fed-name", "fed-" + hosts[i], "--fed-id",
                          std::to_string(fed_id(i)), "--fed-addr", hosts[i],
                          "--fed-port", port},

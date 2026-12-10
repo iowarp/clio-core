@@ -116,6 +116,25 @@ int IpcManager::EditFederation(const std::string &name,
   return 1;
 }
 
+int IpcManager::RemoveFederation(const std::string &name,
+                                 FederationInfo *out, std::string *err) {
+  std::unique_lock<std::shared_mutex> lk(federations_mu_);
+  for (auto it = federations_.begin(); it != federations_.end(); ++it) {
+    if (it->second.name != name) continue;
+    const FederationInfo removed = it->second;
+    federations_.erase(it);
+    if (fed_journal_enabled_ && CLIO_POOL_MANAGER != nullptr) {
+      CLIO_POOL_MANAGER->LogFederation(removed, /*removed=*/true);
+    }
+    lk.unlock();
+    HLOG(kInfo, "Federation removed: id={} name={}", removed.id, removed.name);
+    if (out != nullptr) *out = removed;
+    return 0;
+  }
+  if (err != nullptr) *err = "no federation named '" + name + "'";
+  return 1;
+}
+
 int IpcManager::ApplyFederation(const FederationInfo &info,
                                 FederationInfo *out, std::string *err) {
   FederationInfo existing;

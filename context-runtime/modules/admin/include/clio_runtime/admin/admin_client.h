@@ -561,6 +561,20 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * RemoveFederation - forget a federation.
+   * @param pool_query Pool routing (use Local())
+   * @param fed_name Name the federation was registered under
+   * @return Future for the RemoveFederationTask
+   */
+  clio::run::Future<RemoveFederationTask> AsyncRemoveFederation(
+      const clio::run::PoolQuery& pool_query, const std::string& fed_name) {
+    auto* ipc_manager = CLIO_IPC;
+    auto task = ipc_manager->NewTask<RemoveFederationTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, fed_name);
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * ListFederations - the federations a runtime knows.
    * @param pool_query Pool routing (use Local())
    * @return Future for the ListFederationsTask

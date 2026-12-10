@@ -46,8 +46,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kQueryTaskProgress = 35;
 GLOBAL_CROSS_CONST clio::run::u32 kRegisterFederation = 36;
 GLOBAL_CROSS_CONST clio::run::u32 kEditFederation = 37;
 GLOBAL_CROSS_CONST clio::run::u32 kListFederations = 38;
+GLOBAL_CROSS_CONST clio::run::u32 kRemoveFederation = 39;
 
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 39;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 40;
 
 inline const std::vector<std::string>& GetMethodNames() {
   static const std::vector<std::string> names = [] {
@@ -83,6 +84,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[36] = "RegisterFederation";
     v[37] = "EditFederation";
     v[38] = "ListFederations";
+    v[39] = "RemoveFederation";
     return v;
   }();
   return names;

@@ -220,6 +220,12 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method, clio::run::shared_ptr<
       CLIO_CO_AWAIT(ListFederations(typed_task));
       break;
     }
+    case Method::kRemoveFederation: {
+      // Cast task FullPtr to specific type
+      auto& typed_task = task_ptr.template Cast<RemoveFederationTask>();
+      CLIO_CO_AWAIT(RemoveFederation(typed_task));
+      break;
+    }
     default: {
       // Unknown method - do nothing
       break;
@@ -387,6 +393,11 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive& archiv
       archive << *typed_task;
       break;
     }
+    case Method::kRemoveFederation: {
+      auto& typed_task = task_ptr.template Cast<RemoveFederationTask>();
+      archive << *typed_task;
+      break;
+    }
     default: {
       // Unknown method - do nothing
       break;
@@ -549,6 +560,11 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive& archiv
     }
     case Method::kListFederations: {
       auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kRemoveFederation: {
+      auto& typed_task = task_ptr.template Cast<RemoveFederationTask>();
       archive >> *typed_task;
       break;
     }
@@ -756,6 +772,12 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
       archive >> *typed_task;
       break;
     }
+    case Method::kRemoveFederation: {
+      auto& typed_task = task_ptr.template Cast<RemoveFederationTask>();
+      // Use archive operator which respects msg_type
+      archive >> *typed_task;
+      break;
+    }
     default: {
       // Unknown method - do nothing
       break;
@@ -956,6 +978,12 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
     }
     case Method::kListFederations: {
       auto& typed_task = task_ptr.template Cast<ListFederationsTask>();
+      // Use archive operator which respects msg_type
+      archive << *typed_task;
+      break;
+    }
+    case Method::kRemoveFederation: {
+      auto& typed_task = task_ptr.template Cast<RemoveFederationTask>();
       // Use archive operator which respects msg_type
       archive << *typed_task;
       break;
@@ -1315,6 +1343,17 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(clio::run::u32 metho
       }
       break;
     }
+    case Method::kRemoveFederation: {
+      // Allocate new task
+      auto new_task_ptr = ipc_manager->NewTask<RemoveFederationTask>();
+      if (!new_task_ptr.IsNull()) {
+        // Copy task fields (includes base Task fields)
+        auto& task_typed = orig_task_ptr.template Cast<RemoveFederationTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<RemoveFederationTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
     default: {
       // For unknown methods, create base Task copy
       auto new_task_ptr = ipc_manager->NewTask<clio::run::Task>();
@@ -1459,6 +1498,10 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
     }
     case Method::kListFederations: {
       auto new_task_ptr = ipc_manager->NewTask<ListFederationsTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
+    case Method::kRemoveFederation: {
+      auto new_task_ptr = ipc_manager->NewTask<RemoveFederationTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
     default: {
@@ -1623,6 +1666,11 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
     }
     case Method::kListFederations: {
       auto& typed_task = orig_task.template Cast<ListFederationsTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kRemoveFederation: {
+      auto& typed_task = orig_task.template Cast<RemoveFederationTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }

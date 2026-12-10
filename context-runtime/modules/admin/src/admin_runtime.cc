@@ -1746,6 +1746,30 @@ clio::run::TaskResume Runtime::RegisterFederation(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::RemoveFederation(
+    clio::run::shared_ptr<RemoveFederationTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  clio::run::FederationInfo removed;
+  std::string err;
+  if (CLIO_IPC->RemoveFederation(task->fed_name_.str(), &removed, &err) != 0) {
+    task->error_message_ = clio::run::priv::string(CTP_MALLOC, err);
+    task->SetReturnCode(1);
+  } else {
+    // Nothing more will answer for it here: fail what is still in flight to
+    // it and drop its liveness state (its probes stop with the entry).
+    auto *run2run = CLIO_IPC->GetRun2Run();
+    run2run->FailFederationInFlight(removed.id,
+                                    clio::run::kFederationUnknownRc);
+    run2run->ResetFederationLink(removed.id);
+    task->out_id_ = removed.id;
+    task->out_addr_ = clio::run::priv::string(CTP_MALLOC, removed.addr);
+    task->out_port_ = removed.port;
+    task->SetReturnCode(0);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::EditFederation(
     clio::run::shared_ptr<EditFederationTask> &task) {
   CLIO_TASK_BODY_BEGIN

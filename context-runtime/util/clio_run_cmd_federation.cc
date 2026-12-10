@@ -36,11 +36,14 @@
  * runtimes -- separate runtimes it does not manage -- so tasks whose
  * PoolQuery carries a federation id are sent to them.
  *
- *   clio-run federation register --fed-name N [--fed-id I] [--fed-addr A]
- *                                [--fed-port P] [--main-addr A] [--main-port P]
+ *   clio-run federation add --fed-name N [--fed-id I] [--fed-addr A]
+ *                           [--fed-port P] [--main-addr A] [--main-port P]
+ *   clio-run federation rm --fed-name N [--main-addr A] [--main-port P]
  *   clio-run federation edit --fed-name N [--new-addr A] [--new-port P]
  *                            [--main-addr A] [--main-port P]
  *   clio-run federation list [--main-addr A] [--main-port P]
+ *
+ * `register` is an alias of add, `remove` of rm.
  */
 
 #include <cstdlib>
@@ -58,21 +61,26 @@ namespace {
 /** Print usage for `clio-run federation`. */
 void PrintFederationUsage() {
   std::cout
-      << "Usage: clio-run federation <register|edit|list> [options]\n"
+      << "Usage: clio-run federation <add|rm|edit|list> [options]\n"
          "  A federation is a separate clio runtime this one does not manage.\n"
          "  Tasks whose PoolQuery carries its id (PoolQuery::Federated) are\n"
          "  sent to its name node and their results come back here.\n"
          "\n"
-         "  register  Remember a federation:\n"
+         "  add       Remember a federation (alias: register):\n"
          "    --fed-name <name>   Name to remember it by (required)\n"
          "    --fed-id <id>       Id tasks carry (default: next free, from 1)\n"
          "    --fed-addr <addr>   Name node address (default: this machine)\n"
          "    --fed-port <port>   Name node port (default: the main runtime's)\n"
+         "  rm        Forget a federation (alias: remove); tasks in flight\n"
+         "            to it fail:\n"
+         "    --fed-name <name>   Federation to forget (required)\n"
          "  edit      Change where a federation is reached:\n"
          "    --fed-name <name>   Federation to change (required)\n"
          "    --new-addr <addr>   New name node address\n"
          "    --new-port <port>   New name node port\n"
          "  list      Show the federations the main runtime knows\n"
+         "  Registrations are kept in the main runtime's pool log and come\n"
+         "  back after a restart (not after `start --fresh`).\n"
          "\n"
          "  Every subcommand also takes:\n"
          "    --main-addr <addr>  Main runtime address (default: as `start`)\n"
@@ -193,7 +201,10 @@ int Federation(int argc, char **argv) {
     PrintFederationUsage();
     return 1;
   }
-  const std::string sub = argv[0];
+  // register/remove are the long spellings of add/rm.
+  std::string sub = argv[0];
+  if (sub == "register") sub = "add";
+  if (sub == "remove") sub = "rm";
   if (sub == "--help" || sub == "-h") {
     PrintFederationUsage();
     return 0;
@@ -208,7 +219,7 @@ int Federation(int argc, char **argv) {
     PrintFederationUsage();
     return 1;
   }
-  if (sub != "register" && sub != "edit" && sub != "list") {
+  if (sub != "add" && sub != "rm" && sub != "edit" && sub != "list") {
     std::cerr << "Unknown federation subcommand: " << sub << "\n";
     PrintFederationUsage();
     return 1;
@@ -231,18 +242,28 @@ int Federation(int argc, char **argv) {
   }
   const auto local = clio::run::PoolQuery::Local();
 
-  if (sub == "register") {
+  if (sub == "add") {
     auto task = admin->AsyncRegisterFederation(local, args.fed_name,
                                                args.fed_addr, args.fed_port,
                                                args.fed_id);
     task.Wait();
     if (task->GetReturnCode() != 0) {
-      std::cerr << "federation register: " << task->error_message_.str()
-                << "\n";
+      std::cerr << "federation add: " << task->error_message_.str() << "\n";
       return 1;
     }
-    PrintEntry("Registered", task->out_id_, args.fed_name,
-               task->out_addr_.str(), task->out_port_);
+    PrintEntry("Added", task->out_id_, args.fed_name, task->out_addr_.str(),
+               task->out_port_);
+    return 0;
+  }
+  if (sub == "rm") {
+    auto task = admin->AsyncRemoveFederation(local, args.fed_name);
+    task.Wait();
+    if (task->GetReturnCode() != 0) {
+      std::cerr << "federation rm: " << task->error_message_.str() << "\n";
+      return 1;
+    }
+    PrintEntry("Removed", task->out_id_, args.fed_name, task->out_addr_.str(),
+               task->out_port_);
     return 0;
   }
   if (sub == "edit") {

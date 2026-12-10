@@ -833,6 +833,17 @@ class IpcManager {
                      u32 new_port, FederationInfo *out, std::string *err);
 
   /**
+   * Forget a federation (recorded in the pool log, so it stays forgotten
+   * after a restart).
+   * @param name Name it was registered under
+   * @param out The removed entry, if non-null
+   * @param err Reason for a failure, if non-null
+   * @return 0 on success, nonzero if no federation has that name
+   */
+  int RemoveFederation(const std::string &name, FederationInfo *out,
+                       std::string *err);
+
+  /**
    * Register a federation, or update the one already registered under the
    * same name (what a compose file does, so composing it twice is fine).
    * An existing entry keeps its id; a different non-null info.id is an

@@ -2416,6 +2416,81 @@ struct EditFederationTask : public clio::run::Task {
 };
 
 /**
+ * RemoveFederationTask - forget a federation (issue #270). Runs on the
+ * runtime it is sent to (route Local()). Tasks in flight to it fail with
+ * kFederationUnknownRc; the removal is recorded in the pool log, so it stays
+ * gone after a restart. The removed entry comes back in the out_* fields.
+ */
+struct RemoveFederationTask : public clio::run::Task {
+  IN clio::run::priv::string fed_name_;
+  OUT clio::run::u32 out_id_;
+  OUT clio::run::priv::string out_addr_;
+  OUT clio::run::u32 out_port_;
+  OUT clio::run::priv::string error_message_;
+
+  /** SHM default constructor */
+  RemoveFederationTask()
+      : clio::run::Task(),
+        fed_name_(CLIO_PRIV_ALLOC),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {}
+
+  /** Emplace constructor */
+  explicit RemoveFederationTask(const clio::run::TaskId &task_node,
+                                const clio::run::PoolId &pool_id,
+                                const clio::run::PoolQuery &pool_query,
+                                const std::string &fed_name)
+      : clio::run::Task(task_node, pool_id, pool_query,
+                        Method::kRemoveFederation),
+        fed_name_(CLIO_PRIV_ALLOC, fed_name),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {
+    task_id_ = task_node;
+    pool_id_ = pool_id;
+    method_ = Method::kRemoveFederation;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(fed_name_);
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(out_id_, out_addr_, out_port_, error_message_);
+  }
+
+  void Copy(const ctp::ipc::FullPtr<RemoveFederationTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    fed_name_ = other->fed_name_;
+    out_id_ = other->out_id_;
+    out_addr_ = other->out_addr_;
+    out_port_ = other->out_port_;
+    error_message_ = other->error_message_;
+  }
+
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    // OUT fields only (issue #915).
+    Task::AggregateOut(other_base);
+    auto replica = other_base.template Cast<RemoveFederationTask>();
+    out_id_ = replica->out_id_;
+    out_addr_ = replica->out_addr_;
+    out_port_ = replica->out_port_;
+    if (error_message_.size() == 0 && replica->error_message_.size() > 0) {
+      error_message_ = replica->error_message_;
+    }
+  }
+};
+
+/**
  * ListFederationsTask - the federations a runtime knows (issue #270), as
  * parallel vectors ordered by id. Route Local().
  */

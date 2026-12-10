@@ -44,8 +44,8 @@ Every other module depends on it:</p>
   <code>clio-run status</code> sends Heartbeat, <code>clio-run pool</code> and
   <code>clio-run compose</code> use Compose, ListContainers and the two-phase
   DestroyPool, <code>clio-run migrate</code> sends MigrateContainers,
-  <code>clio-run federation</code> sends RegisterFederation, EditFederation
-  and ListFederations,
+  <code>clio-run federation</code> sends RegisterFederation, EditFederation,
+  ListFederations and RemoveFederation,
   <code>clio-run monitor</code> sends the <code>worker_stats</code> Monitor
   query and <code>clio-run viz</code> sends the <code>viz_*</code>
   queries.</li>
@@ -108,6 +108,7 @@ implemented; id 17 is unused.</p>
     <tr><td>36</td><td>RegisterFederation</td><td>Remembers a federated runtime (id, name, address, port) in this runtime's IPC manager, so tasks routed with <code>PoolQuery::Federated</code> reach it.</td></tr>
     <tr><td>37</td><td>EditFederation</td><td>Changes the address or port of a registered federation.</td></tr>
     <tr><td>38</td><td>ListFederations</td><td>Lists the federations this runtime knows.</td></tr>
+    <tr><td>39</td><td>RemoveFederation</td><td>Forgets a federation, records the removal in the pool log, and fails the tasks still in flight to it.</td></tr>
   </tbody>
 </table></div>
 

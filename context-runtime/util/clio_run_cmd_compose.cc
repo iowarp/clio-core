@@ -29,7 +29,8 @@ void PrintComposeUsage() {
   HIPRINT("                         --force skips the flush.");
   HIPRINT("  rm    <config.yaml> [--force]");
   HIPRINT("                         Flush and stop the pools AND drop them from the");
-  HIPRINT("                         pool log. Does NOT delete the compose file.");
+  HIPRINT("                         pool log, and forget the file's federations.");
+  HIPRINT("                         Does NOT delete the compose file.");
   HIPRINT("  list  [--restartable]  List active containers in the local daemon.");
   HIPRINT("                         --restartable: list the pool-log entries.");
 }
@@ -205,6 +206,29 @@ int ComposeRm(const std::string& path, bool force) {
   }
   ClientFinalizeGuard guard;
   int rc = DestroyComposePools(path, /*keep_restartable=*/false, force);
+  if (rc != 0) {
+    return rc;
+  }
+
+  // The file's federations: are forgotten too, as `federation rm` would
+  // (stop leaves them: a federation is not running anything here). One
+  // that is not registered is only a warning, like a pool that is gone.
+  clio::run::ComposeConfig compose;
+  if (LoadComposeFile(path, &compose)) {
+    auto* admin = CLIO_ADMIN;
+    for (const auto& fed : compose.federations_) {
+      auto task = admin->AsyncRemoveFederation(clio::run::PoolQuery::Local(),
+                                               fed.name);
+      task.Wait();
+      if (task->GetReturnCode() != 0) {
+        HLOG(kWarning, "Federation {} not removed: {}", fed.name,
+             task->error_message_.str());
+      } else {
+        HLOG(kSuccess, "Removed federation {} (id {})", fed.name,
+             task->out_id_);
+      }
+    }
+  }
 
   // DestroyPool removes each pool from the nodes' pool logs; the compose
   // file itself is kept.

@@ -324,6 +324,10 @@ public:
   clio::run::TaskResume RegisterFederation(
       clio::run::shared_ptr<RegisterFederationTask> &task);
 
+  /** Handle RemoveFederation (issue #270): forget a federation. */
+  clio::run::TaskResume RemoveFederation(
+      clio::run::shared_ptr<RemoveFederationTask> &task);
+
   /** Handle EditFederation (issue #270): change a federation's address. */
   clio::run::TaskResume EditFederation(
       clio::run::shared_ptr<EditFederationTask> &task);

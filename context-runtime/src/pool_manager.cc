@@ -1667,7 +1667,8 @@ void SyncFileAndDir(const std::string &path) {
 /** Pool log record kinds (the record's first byte). */
 constexpr uint8_t kLogPoolRemove = 0;
 constexpr uint8_t kLogPoolAdd = 1;
-constexpr uint8_t kLogFederation = 2;  // issue #270
+constexpr uint8_t kLogFederation = 2;         // issue #270
+constexpr uint8_t kLogFederationRemove = 3;   // issue #270: [u8 3][u32 id]
 
 /** Write one pool record: [u8 op][u8 compose][PoolId][name][chimod][params]. */
 void PutRecord(std::ofstream &o, bool add, const PoolManager::PoolLogEntry &e) {
@@ -1719,7 +1720,7 @@ void PoolManager::LogPool(bool add, const PoolLogEntry &e) {
   SyncFileAndDir(path);
 }
 
-void PoolManager::LogFederation(const FederationInfo &f) {
+void PoolManager::LogFederation(const FederationInfo &f, bool removed) {
   if (CLIO_CONFIG_MANAGER == nullptr) return;
   std::lock_guard<std::mutex> lk(pool_log_mu_);
   const std::string path = PoolLogPath();
@@ -1733,7 +1734,13 @@ void PoolManager::LogFederation(const FederationInfo &f) {
            "will be forgotten at the next restart", path, f.name);
       return;
     }
-    PutFederationRecord(ofs, f);
+    if (removed) {
+      ofs.write(reinterpret_cast<const char *>(&kLogFederationRemove),
+                sizeof(kLogFederationRemove));
+      ofs.write(reinterpret_cast<const char *>(&f.id), sizeof(f.id));
+    } else {
+      PutFederationRecord(ofs, f);
+    }
   }
   SyncFileAndDir(path);
 }
@@ -1756,6 +1763,12 @@ std::vector<PoolManager::PoolLogEntry> PoolManager::ReadPoolLogFile(
         break;  // torn tail
       }
       fed_live[f.id] = std::move(f);
+      continue;
+    }
+    if (op == kLogFederationRemove) {
+      FederationId id = 0;
+      if (!ifs.read(reinterpret_cast<char *>(&id), sizeof(id))) break;
+      fed_live.erase(id);
       continue;
     }
     if (op != kLogPoolAdd && op != kLogPoolRemove) {

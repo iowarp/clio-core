@@ -497,8 +497,9 @@ class PoolManager {
    * start restores it with the pools. A later record for the same id
    * replaces an earlier one.
    * @param f the federation as registered (or as edited)
+   * @param removed true to record that it was removed (only f.id is used)
    */
-  void LogFederation(const FederationInfo &f);
+  void LogFederation(const FederationInfo &f, bool removed = false);
 
   /**
    * The live entries of this node's pool log, in creation order (a pool may
