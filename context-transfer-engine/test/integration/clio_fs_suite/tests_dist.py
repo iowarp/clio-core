@@ -753,6 +753,79 @@ def t_tag_names(ctx):
     _tags_match(ctx, i, rx, want(), 'after unlinking a hard-linked name')
 
 
+@test('xnode_tag_name_order', 'dist', min_nodes=2, timeout=1800)
+def t_tag_name_order(ctx):
+  """A name's CTE tag-name changes land in namespace order even when they
+  come from different containers (#1519). A create's name add is sent by
+  the container holding the new row; a rename's or unlink's change can be
+  sent by another one. With every create's add held 600 ms (test hook), a
+  rename to a fresh name, a rename over an existing file, an unlink, a
+  cross-directory move that keeps the leaf, a directory rename and a rename
+  back to the original name are issued right after each create, from
+  another node. Once the hook is off and the senders drain, every node's
+  tag search must equal the namespace: no name a later change removed (the
+  late add brought back), none missing."""
+  from suite import TestUnsupported
+  if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
+    raise TestUnsupported('hook in hash_fs only')
+  n = len(ctx.hosts)
+  r = ctx.dir
+  px = f'xto{os.getpid() % 100000}_'
+  rx = '^' + re.escape(px) + '[^/]*/[0-9]+$'
+  links = {}
+
+  def ino(i, rel):
+    return ctx.ok(i, 'stat', path=r + rel)['ino']
+
+  def mk(i, rel):
+    ctx.ok(i, 'mkdir', path=r + rel)
+    links[rel] = ino(i, rel)
+
+  def wr(i, rel):
+    ctx.ok(i, 'write_file', path=r + rel, size=64, seed=len(rel))
+    links[rel] = ino(i, rel)
+
+  def mv(i, a, b):
+    ctx.ok(i, 'rename', src=r + a, dst=r + b)
+    for w in [w for w in links if w == a or w.startswith(a + '/')]:
+      links[b + w[len(a):]] = links.pop(w)
+
+  def want():
+    return {os.path.basename(k) + '/' + str(v) for k, v in links.items()}
+
+  d1, d2 = f'/{px}d1', f'/{px}d2'
+  mk(0, d1)
+  mk(0, d2)
+  for h in ctx.hosts:
+    ctx.cl.arm_name_add_delay(h, px, 600)
+  time.sleep(1.5)  # the hook reads its file every 0.5 s
+  rounds = 6
+  try:
+    for k in range(rounds):
+      a, b = k % n, (k + 1) % n
+      wr(a, f'{d1}/{px}s{k}')                     # rename to a fresh name
+      mv(b, f'{d1}/{px}s{k}', f'{d1}/{px}t{k}')
+      wr(a, f'{d1}/{px}v{k}')                     # rename over a file
+      wr(b, f'{d1}/{px}w{k}')
+      mv(a, f'{d1}/{px}w{k}', f'{d1}/{px}v{k}')
+      wr(a, f'{d1}/{px}u{k}')                     # unlink
+      ctx.ok(b, 'unlink', path=f'{r}{d1}/{px}u{k}')
+      links.pop(f'{d1}/{px}u{k}')
+      wr(a, f'{d1}/{px}m{k}')                     # move, same leaf
+      mv(b, f'{d1}/{px}m{k}', f'{d2}/{px}m{k}')
+      mk(a, f'{d1}/{px}dd{k}')                    # directory rename
+      mv(b, f'{d1}/{px}dd{k}', f'{d1}/{px}de{k}')
+      wr(a, f'{d1}/{px}b{k}')                     # rename there and back
+      mv(b, f'{d1}/{px}b{k}', f'{d1}/{px}c{k}')
+      mv(a, f'{d1}/{px}c{k}', f'{d1}/{px}b{k}')
+  finally:
+    for h in ctx.hosts:
+      ctx.cl.disarm_name_add_delay(h)
+  for i in range(n):
+    _tags_match(ctx, i, rx, want(), 'after renames/unlinks raced the adds',
+                timeout=30)
+
+
 @test('xnode_truncate_cache_coherence', 'dist', min_nodes=2)
 def t_trunc_coherence(ctx):
   """Node B caches a file's pages; node A truncates it and writes past the

@@ -50,7 +50,10 @@
 #include <algorithm>
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1116,6 +1119,64 @@ clio::run::TaskResume Runtime::SendPurgeRequests(const std::vector<FsReq> &reqs)
 // CTE tag-name publisher
 // ===========================================================================
 
+namespace {
+
+/**
+ * Test hook (#1519): how long FlushNames holds a batch that adds a name
+ * starting with the armed prefix, before sending it -- the window in which
+ * another container's later change of the same name lands first. Armed
+ * while the file named by CLIO_TEST_NAME_ADD_DELAY_FILE exists; its first
+ * line is "<name prefix> <milliseconds>". The file is read at most every
+ * 500 ms. Unset: one cached getenv.
+ * @param batch the EncodeTagNameOp records about to be sent
+ * @return the delay in microseconds (0 = none)
+ */
+double NameAddDelayUs(const std::string &batch) {
+  static const char *path = [] {
+    const char *e = std::getenv("CLIO_TEST_NAME_ADD_DELAY_FILE");
+    return (e != nullptr && *e != '\0') ? e : nullptr;
+  }();
+  if (path == nullptr) return 0.0;
+  static std::mutex mu;
+  static std::chrono::steady_clock::time_point read_at;
+  static bool read_once = false;
+  static std::string armed_prefix;
+  static double armed_us = 0.0;
+  std::string prefix;
+  double us = 0.0;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (!read_once || now - read_at >= std::chrono::milliseconds(500)) {
+      read_once = true;
+      read_at = now;
+      armed_prefix.clear();
+      armed_us = 0.0;
+      std::ifstream in(path);
+      std::string p;
+      double ms = 0.0;
+      if (in.is_open() && (in >> p >> ms) && ms > 0.0) {
+        armed_prefix = p;
+        armed_us = ms * 1000.0;
+      }
+    }
+    prefix = armed_prefix;
+    us = armed_us;
+  }
+  if (us <= 0.0) return 0.0;
+  std::vector<clio::cte::core::TagNameOpRec> ops;
+  clio::cte::core::DecodeTagNameOps(batch.data(), batch.size(), &ops);
+  for (const auto &r : ops) {
+    if (r.op_ == clio::cte::core::TagNameOp::kAddName &&
+        r.name_.compare(0, prefix.size(), prefix) == 0) {
+      return us;
+    }
+  }
+  return 0.0;
+}
+
+}  // namespace
+
 void Runtime::PublishName(clio::cte::core::TagNameOp op,
                           const clio::cte::core::TagId &id,
                           const std::string &name, const std::string &name2) {
@@ -1158,6 +1219,8 @@ clio::run::TaskResume Runtime::FlushNames() {
     // One batched core call; the local CTE sends each step to the container
     // holding that name or tag. A call that fails outright is retried by the
     // next flush (#1182); every step is idempotent, so re-sending is harmless.
+    const double hold_us = NameAddDelayUs(batch);
+    if (hold_us > 0.0) CLIO_CO_AWAIT(clio::run::yield(hold_us));
     auto u = cte_.AsyncUpdateTagNames(batch, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(u);
     // Re-send what did not land: the whole batch when the call failed, else
