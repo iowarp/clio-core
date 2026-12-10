@@ -30,7 +30,7 @@ $ clio-run start &
 $ mkdir -p ~/clio-mnt
 $ CLIO_WITH_RUNTIME=0 clio_cte_fuse ~/clio-mnt -f
 </pre>
-<p>The daemon creates or binds the filesystem pool on its own; no extra compose step is needed. <code>CLIO_WITH_RUNTIME=0</code> attaches it to your runtime, so Python clients and other mounts see the same files.</p>
+<p>The daemon binds the filesystem pool the runtime composed: <code>clio_cte_hash_fs</code>, which the default configuration composes, or the pool named by <code>CLIO_FS_POOL</code>. It creates none, and waits up to <code>CLIO_FUSE_CONNECT_TIMEOUT</code> seconds (default 60) for the pool to appear. <code>CLIO_WITH_RUNTIME=0</code> attaches it to your runtime, so Python clients and other mounts see the same files.</p>
 <p>Every argument after the mountpoint goes to libfuse:</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Option</th><th>Effect</th></tr></thead>
@@ -57,12 +57,13 @@ $ fusermount3 -u ~/clio-mnt
 <p>Files stay in CLIO Core; mount again to see them. Unmount with <code>fusermount3 -u</code> rather than Ctrl+C: the daemon does not exit on Ctrl+C.</p>
 
 <h2>Coherence and caching</h2>
-<p>Writes always go straight through to the runtime, so sizes are exact after <code>write()</code>. Two settings trade coherence for speed:</p>
+<p>The mount keeps no cache of its own. The kernel's attribute and entry timeouts are 0 and its page cache is dropped on every open, so every call reaches the filesystem pool, which decides caching and coherence. A file written through the mount is the same file the POSIX, STDIO and MPI-IO interceptors see. The mount's own settings:</p>
 <div class="table-wrap"><table>
   <thead><tr><th>Variable</th><th>Default</th><th>When to change it</th></tr></thead>
   <tbody>
-    <tr><td><code>CLIO_FUSE_ATTR_CACHE_S</code></td><td>1.0 on one node, 0 on several</td><td>Set to <code>0</code> when several processes on one node modify the same files and must see each other's metadata at once.</td></tr>
-    <tr><td><code>CLIO_FUSE_WRITEBACK</code></td><td>off</td><td>Set to <code>1</code> for a single writer doing many small writes. Unsafe with several writers.</td></tr>
+    <tr><td><code>CLIO_FS_POOL</code></td><td><code>clio_cte_hash_fs</code></td><td>Mount another filesystem pool, by name or <code>major.minor</code>.</td></tr>
+    <tr><td><code>CLIO_FUSE_MAX_THREADS</code></td><td>64</td><td>The cap on FUSE worker threads (Linux, libfuse 3.12 and later).</td></tr>
+    <tr><td><code>CLIO_FUSE_PERMISSIONS</code></td><td>on</td><td>Set to <code>0</code> to mount without <code>default_permissions</code> (the kernel then does not check mode bits).</td></tr>
   </tbody>
 </table></div>
 

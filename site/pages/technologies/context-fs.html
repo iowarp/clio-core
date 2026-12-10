@@ -21,7 +21,7 @@ facts: Mount | FUSE 3 (libfuse, macFUSE, WinFsp) ; Metadata | Distributed, no me
 </ul>
 
 <h2>What it is</h2>
-<p>Context FS is a product of CLIO Core, not the whole of it. It is the filesystem adapter (<code>clio_cte_fuse</code>) plus the filesystem module, composed over the Context Transfer Engine. Directories, inodes and file data are all stored as CTE tags and blobs, so the filesystem inherits tiering, replication, durability and indexing from the engine, and has no central metadata server: each inode is homed on a node by its path.</p>
+<p>Context FS is a product of CLIO Core, not the whole of it. It is the filesystem adapter (<code>clio_cte_fuse</code>) plus a filesystem module (<a href="/modules/hash-fs.html">hash_fs</a> by default), composed over the Context Transfer Engine. Directories, inodes and file data are all stored as CTE tags and blobs, so the filesystem inherits tiering, replication, durability and indexing from the engine, and has no central metadata server: each directory block and inode has a home node chosen by a hash.</p>
 
 <h2>FUSE on every desktop and cluster</h2>
 <pre data-label="Linux">
@@ -37,7 +37,7 @@ $ ls ~/clio-mnt/results
   <li><strong>Windows</strong>: WinFsp (FUSE 3 compatibility layer), mounted as a drive letter, included in the pip wheel.</li>
   <li><strong>macOS</strong>: macFUSE, or FSKit on macOS 15.4 and newer; build from source.</li>
 </ul>
-<p>Writes go straight through, so a file's size is exact as soon as <code>write()</code> returns. Attribute and negative-lookup caches last 1 s, and a shared-memory mirror answers <code>stat</code> without a round trip to the runtime. See the <a href="/tutorials/fuse-linux.html">Linux</a>, <a href="/tutorials/fuse-macos.html">macOS</a> and <a href="/tutorials/fuse-windows.html">Windows</a> tutorials.</p>
+<p>The mount keeps no cache of its own: the kernel's attribute and entry timeouts are 0 and its page cache is dropped on every open, so every call reaches the filesystem pool, which owns caching and coherence. <code>CLIO_FS_POOL</code> picks the pool to mount (default <code>clio_cte_hash_fs</code>). See the <a href="/tutorials/fuse-linux.html">Linux</a>, <a href="/tutorials/fuse-macos.html">macOS</a> and <a href="/tutorials/fuse-windows.html">Windows</a> tutorials.</p>
 
 <h2>Tiering</h2>
 <p>Each tier in the YAML gets a capacity and a score between 0 and 1. New data lands on the fastest tier with room; data you stop touching is demoted to slower, larger tiers, and a replica on a persistent tier keeps files across restarts.</p>
@@ -153,7 +153,7 @@ $ ls ~/clio-mnt/results
 <h3>Against DAOS and Flare on Aurora: IOR read bandwidth at 128 nodes</h3>
 <p>IOR on 128 compute nodes of Aurora, 16 ranks per node (2,048 ranks), in four access patterns. Each system reads its data for 60 seconds, and each rank reads data written by another node. Every read uses direct I/O (<code>--posix.odirect</code>), so the kernel page cache serves nothing and each system is measured on its own data path.</p>
 <ul class="checks">
-  <li><strong>Context FS</strong>: build of <code>clio-cache-cow-cost-models</code> (PR #1376, 33fedf5de). The shared-memory cache holds file data over write-through, with a DRAM tier twice the size of the data over a DAOS tier reached natively through libdfs. <code>CLIO_FUSE_ODIRECT=1</code> makes the FUSE mount honor <code>O_DIRECT</code>.</li>
+  <li><strong>Context FS</strong>: build of <code>clio-cache-cow-cost-models</code> (PR #1376, 33fedf5de). The shared-memory cache holds file data over write-through, with a DRAM tier twice the size of the data over a DAOS tier reached natively through libdfs. That build's FUSE mount was run with <code>CLIO_FUSE_ODIRECT=1</code>, an option of that build's front end (no longer present) that made it honor <code>O_DIRECT</code>.</li>
   <li><strong>DAOS</strong>: a POSIX container in the same pool, mounted with <code>dfuse</code>.</li>
   <li><strong>Context FS and DAOS</strong> each read a 256 GiB footprint. <strong>Flare</strong> (Lustre) ran in a separate job with a 96 GiB footprint because of the project's storage quota, so its numbers are a rough comparison, not a matched one.</li>
 </ul>
@@ -192,7 +192,7 @@ $ ls ~/clio-mnt/results
 </table>
 <p>Context FS ran this module composition on every node, with the write-through cache:</p>
 <ul class="checks">
-  <li><strong>Filesystem</strong> (<code>clio_cte_filesystem</code>, pool 560): the FUSE mount's directories, inodes and file pages, writing through the shared-memory cache.</li>
+  <li><strong>Filesystem</strong> (<code>clio_cte_filesystem</code>, pool 560, that build's filesystem module; its role is now <a href="/modules/hash-fs.html">hash_fs</a>'s): the FUSE mount's directories, inodes and file pages, writing through the shared-memory cache.</li>
   <li><strong>Shared-memory cache</strong> (<code>core_shm_cache_writethru</code>, pool 568): a 32 GB segment holding file data, which every process on the node reads and writes directly; it flushes to the policy cache below, eight batches in flight.</li>
   <li><strong>Write-through policy cache</strong> (<code>core_persist_write_thru</code>, pool 567): every write goes to both cores below before it completes.</li>
   <li><strong>Volatile core</strong> (<code>clio_cte_core</code>, pool 540): DRAM, 512 MB reserved for filesystem metadata plus a data tier sized at eight times the node's share of the workflow.</li>

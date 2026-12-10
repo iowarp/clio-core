@@ -14,7 +14,7 @@ facts: Time | 15 minutes ; Prerequisite | <a href="/tutorials/quickstart.html">Q
     <tr><td>File bytes</td><td>The persistent core's (512.0) file tier, on a durable disk</td><td><code>persistence_level: long_term</code> on the tier. The write-back cache (567.0) flushes to it through replication (561.0)</td></tr>
     <tr><td>Which blob owns which bytes</td><td>The persistent core's metadata log</td><td><code>performance.metadata_log_path</code> on the 512.0 entry</td></tr>
     <tr><td>File sizes</td><td>The stream pool's size log</td><td><code>log_path</code> on <code>clio_cte_stream</code></td></tr>
-    <tr><td>Names and directories</td><td>The filesystem's namespace log</td><td><code>metadata_log_path</code> on <code>clio_cte_filesystem</code></td></tr>
+    <tr><td>Names and directories</td><td>Directory-block blobs and inode records in the CTE, flushed to the persistent core like file bytes</td><td>Nothing extra: the persistent core's tier and metadata log above</td></tr>
   </tbody>
 </table></div>
 <p>The default file sets the two metadata logs, but its only disk tier is <code>temporary</code> and its stream pool has no <code>log_path</code>, so file sizes are lost on a restart. Put every path on a durable disk, not under <code>/tmp</code> or another scratch directory.</p>
@@ -93,8 +93,8 @@ compose:
     staging_pool_id: "561.0"
     log_path: "${CLIO_STORAGE_ROOT}/cte_stream_log"   # (4) file sizes survive a restart
 
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     next_pool_id: "568.0"
@@ -106,7 +106,7 @@ compose:
   <li><strong>The persistent core's metadata log.</strong> Without it the tier's bytes are kept but nothing remembers which blob they belong to.</li>
   <li><strong>A write-back cache that flushes to the persistent core.</strong> <code>next_persistent</code> points through replication (561.0) to the persistent core (512.0). Data that has only reached the volatile core is not durable.</li>
   <li><strong>A stream size log.</strong> Without <code>log_path</code>, file sizes are lost on a restart.</li>
-  <li><strong>The filesystem's namespace log.</strong> It journals the directory tables; without it, names are not recovered from disk.</li>
+  <li><strong>The filesystem pool.</strong> <code>clio_cte_hash_fs</code> keeps its directory blocks and inode records as CTE blobs and tag attributes, so they persist through the chain like file data. Its <code>metadata_log_path</code> only names a stream log (<code>&lt;path&gt;.stream</code>) for a stream pool it creates itself.</li>
 </ol>
 <p>Each <code>compose</code> entry must come after every pool it names, and each needs its own <code>pool_id</code>: a compose that reuses one is refused at startup.</p>
 

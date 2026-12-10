@@ -1,101 +1,100 @@
 <!--
 title: Filesystem backends
-heading: Five ways to <em>mount</em> the CTE.
-description: How the FUSE filesystems built on the CTE differ: hash_fs, shm_hashfs, single_fs and shm_singlefs beside the default filesystem module. Where each keeps its namespace and data, what memory it uses, how it reaches the CTE, what a crash loses, and when to use which.
+heading: Four filesystems <em>over</em> the CTE.
+description: How the filesystem chimods built on the CTE differ: hash_fs (the default), shm_hashfs, single_fs and shm_singlefs. Where each keeps its namespace and data, what memory it uses, how it reaches the CTE, what a crash loses, and when to use which.
 eyebrow: Design
-lede: clio_cte_fuse serves one of five backends, chosen by CLIO_FS_BACKEND. Two axes separate the four newer ones. hash_fs and single_fs differ in where the namespace lives (hashed homes in the runtime, or one FUSE daemon). The shm variants differ from their base only in the file data path, which moves into the daemon through the node's shared-memory cache.
+lede: Every filesystem is a chimod, and every client (clio_cte_fuse, the POSIX, STDIO and MPI-IO interceptors, the HDF5 VFD) reaches whichever one runs the pool named by CLIO_FS_POOL, default clio_cte_hash_fs. Two axes separate them. hash_fs and single_fs differ in where the namespace lives (hashed homes in every container, or one container). The shm variants differ from their base only in the file data path, which goes through the node's shared-memory cache.
 -->
-<h2 id="map">The backends</h2>
+<h2 id="map">The filesystems</h2>
+<p>There is no list of filesystems anywhere in the clients. GenericFs asks
+the runtime which chimod runs the pool, loads that chimod's client library,
+casts it to the <code>clio::cte::fs::Filesystem</code> interface and calls
+its <code>Create(pool)</code>. Choosing a filesystem means composing its pool
+and setting <code>CLIO_FS_POOL</code> to that pool's name or id.</p>
 <div class="table-wrap"><table>
-  <thead><tr><th><code>CLIO_FS_BACKEND</code></th><th>Code</th><th>Namespace lives in</th><th>File data path</th><th>Nodes</th></tr></thead>
+  <thead><tr><th>Module (default pool name)</th><th>Namespace lives in</th><th>File data path</th><th>Nodes</th></tr></thead>
   <tbody>
-    <tr><td>unset or <code>filesystem</code></td><td><a href="/modules/filesystem.html">filesystem</a> module (pool 560.0 in the default configuration), high-level FUSE</td><td>Runtime containers, plus a shared-memory attribute mirror and namespace view in the client</td><td>Daemon puts page blobs itself when it knows the file's tag</td><td>Any</td></tr>
-    <tr><td><code>hash</code></td><td><a href="/modules/hash-fs.html">hash_fs</a> module, low-level FUSE</td><td>Runtime containers: each block and inode at its hashed home; kernel caches under daemon leases</td><td>Read and Write tasks to the local container</td><td>Any</td></tr>
-    <tr><td><code>shm_hash</code></td><td><a href="/modules/shm-hashfs.html">shm_hashfs</a> library over a hash_fs pool</td><td>The same as <code>hash</code></td><td>Daemon copies pages into the shm cache segment; sizes published at close, fsync, truncate</td><td>Any</td></tr>
-    <tr><td><code>single_fs</code></td><td><a href="/modules/single-fs.html">single_fs</a> library, low-level FUSE</td><td>The FUSE daemon's memory, journaled to CTE blobs</td><td>Daemon put and get tasks on the core pool</td><td>One</td></tr>
-    <tr><td><code>shm_single</code></td><td><a href="/modules/shm-singlefs.html">shm_singlefs</a> library over single_fs</td><td>The same as <code>single_fs</code></td><td>Daemon copies pages into the shm cache segment</td><td>One</td></tr>
+    <tr><td><a href="/modules/hash-fs.html">hash_fs</a> (<code>clio_cte_hash_fs</code>, the default)</td><td>Runtime containers: each block and inode at its hashed home</td><td>Read and Write tasks to the local container</td><td>Any</td></tr>
+    <tr><td><a href="/modules/shm-hashfs.html">shm_hashfs</a> (<code>clio_cte_shm_hashfs</code>)</td><td>The same as hash_fs (its runtime is hash_fs's container)</td><td>The client process copies pages into the shm cache segment; sizes published at close, fsync, truncate</td><td>Any</td></tr>
+    <tr><td><a href="/modules/single-fs.html">single_fs</a> (<code>clio_cte_single_fs</code>)</td><td>Container 0 of its pool, journaled to CTE blobs</td><td>One task per call to that container, which puts and gets pages on the core pool</td><td>One</td></tr>
+    <tr><td><a href="/modules/shm-singlefs.html">shm_singlefs</a> (<code>clio_cte_shm_singlefs</code>)</td><td>The same as single_fs</td><td>The container copies pages into the shm cache segment</td><td>One</td></tr>
   </tbody>
 </table></div>
-<p>hash_fs and single_fs share no code; both descend from ideas in the
-filesystem module (extendible-hash directory blocks, 1 MiB page blobs,
-inode numbers that are never reused). Each shm variant is a thin client
-library over its base: it adds no runtime module, no pool and no segment of
-its own, and uses the segment of the
+<p>hash_fs and single_fs share no code; both use extendible-hash directory
+blocks, 1 MiB page blobs and inode numbers that are never reused. Each shm
+variant is a thin chimod over its base: same tasks and compose keys, no
+segment of its own, using the segment of the
 <a href="/modules/shm-cache.html">shared-memory cache</a> (568.0) that the
 chain already has.</p>
 
 <figure class="diagram">
-  <svg viewBox="0 0 860 330" role="img" aria-label="Where each backend runs: hash and shm_hash put the namespace in runtime containers, single_fs and shm_single put it in the FUSE daemon; the shm variants send page bytes through the shm cache segment">
+  <svg viewBox="0 0 860 330" role="img" aria-label="Where each filesystem runs: hash_fs and shm_hashfs put the namespace in runtime containers, single_fs and shm_singlefs put it in one container; the shm variants send page bytes through the shm cache segment">
     <defs><marker id="fb0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrowhead" d="M0,0 L10,5 L0,10 z"/></marker></defs>
     <text class="muted" x="20" y="20">HASH_FS FAMILY (ANY NUMBER OF NODES)</text>
-    <rect class="box alt" x="20" y="30" width="190" height="60" rx="8"/><text class="title" x="32" y="54">FUSE daemon: hash</text><text class="muted" x="32" y="74">kernel caches, leases</text>
-    <rect class="box alt" x="230" y="30" width="190" height="60" rx="8"/><text class="title" x="242" y="54">FUSE daemon: shm_hash</text><text class="muted" x="242" y="74">+ DataPath (pages)</text>
+    <rect class="box alt" x="20" y="30" width="190" height="60" rx="8"/><text class="title" x="32" y="54">Client: hash_fs</text><text class="muted" x="32" y="74">FUSE mount or adapters</text>
+    <rect class="box alt" x="230" y="30" width="190" height="60" rx="8"/><text class="title" x="242" y="54">Client: shm_hashfs</text><text class="muted" x="242" y="74">+ DataPath (pages)</text>
     <rect class="box hl" x="20" y="130" width="400" height="60" rx="8"/><text class="title" x="32" y="154">hash_fs containers, one per node</text><text class="muted" x="32" y="174">homes of blocks and inodes; Read/Write tasks</text>
     <path class="edge hl" d="M115,90 L115,128" marker-end="url(#fb0)"/><text class="muted" x="122" y="114">all ops</text>
     <path class="edge hl" d="M300,90 L300,128" marker-end="url(#fb0)"/><text class="muted" x="306" y="114">namespace ops</text>
     <path class="edge hl" d="M400,90 C440,140 440,220 410,236" marker-end="url(#fb0)"/>
     <text class="muted" x="460" y="20">SINGLE_FS FAMILY (ONE NODE)</text>
-    <rect class="box alt" x="460" y="30" width="380" height="100" rx="8"/><text class="title" x="472" y="54">FUSE daemon: single_fs or shm_single</text><text class="muted" x="472" y="74">namespace cache, redo journal, write-back,</text><text class="muted" x="472" y="92">recovery, reaper: all in this process</text><text class="muted" x="472" y="110">shm_single: store's CTE client mapped to the segment</text>
+    <rect class="box alt" x="460" y="30" width="380" height="100" rx="8"/><text class="title" x="472" y="54">single_fs or shm_singlefs container 0</text><text class="muted" x="472" y="74">namespace cache, redo journal, write-back,</text><text class="muted" x="472" y="92">recovery, reaper: all in this container</text><text class="muted" x="472" y="110">shm_singlefs: store's CTE client mapped to the segment</text>
     <rect class="box hl" x="20" y="238" width="400" height="56" rx="8"/><text class="title" x="32" y="262">shm cache segment (568.0)</text><text class="muted" x="32" y="280">page bytes, copied with no task (shm variants)</text>
-    <path class="edge hl" d="M560,130 C560,220 460,262 422,264" marker-end="url(#fb0)"/><text class="muted" x="520" y="214">shm_single pages</text>
+    <path class="edge hl" d="M560,130 C560,220 460,262 422,264" marker-end="url(#fb0)"/><text class="muted" x="520" y="214">shm_singlefs pages</text>
     <rect class="box" x="460" y="238" width="380" height="56" rx="8"/><text class="title" x="472" y="262">CTE chain → cores</text><text class="muted" x="472" y="280">all blobs and tags, both families</text>
     <path class="edge" d="M220,190 L470,240" marker-end="url(#fb0)"/>
     <path class="edge" d="M760,130 L760,236" marker-end="url(#fb0)"/><text class="muted" x="766" y="190">tasks</text>
     <path class="edge" d="M420,266 L458,266" marker-end="url(#fb0)"/>
   </svg>
   <figcaption>The two families differ in where the namespace runs; the shm
-  variants differ from their base only in how page bytes leave the
-  daemon.</figcaption>
+  variants differ from their base only in how page bytes reach the
+  chain. Clients of the single_fs family send every call to container 0 as
+  a task.</figcaption>
 </figure>
 
 <h2 id="compare">Side by side</h2>
 <div class="table-wrap"><table>
   <thead><tr><th></th><th>hash_fs</th><th>shm_hashfs</th><th>single_fs</th><th>shm_singlefs</th></tr></thead>
   <tbody>
-    <tr><td>Runtime module</td><td>Yes, <code>clio_cte_hash_fs</code> pool</td><td>Uses hash_fs's</td><td>None</td><td>None</td></tr>
+    <tr><td>Runtime module</td><td><code>clio_cte_hash_fs</code></td><td><code>clio_cte_shm_hashfs</code> (hash_fs's container)</td><td><code>clio_cte_single_fs</code></td><td><code>clio_cte_shm_singlefs</code> (single_fs's container)</td></tr>
     <tr><td>Directory representation</td><td>Extendible-hash blocks, blob <code>d.&lt;k&gt;</code> per block in the directory's tag, image + delta frames</td><td>Same</td><td>Extendible-hash blocks, two-slot blobs <code>d&lt;dir&gt;.&lt;k&gt;.&lt;slot&gt;</code> in <code>&lt;name&gt;/meta</code></td><td>Same</td></tr>
     <tr><td>Inode representation</td><td>Record <code>~i</code>, a tag attribute of the inode's own tag</td><td>Same</td><td>Two-slot blob <code>i&lt;ino&gt;.&lt;slot&gt;</code>; xattrs inline</td><td>Same</td></tr>
     <tr><td>Inode number</td><td>Packed CTE tag id; encodes the home</td><td>Same</td><td>Counter from a durable superblock ceiling</td><td>Same</td></tr>
     <tr><td>File size</td><td>Stream pool at the inode's home</td><td>Same, raised at publish</td><td>In the inode, a Size record per extension</td><td>Same</td></tr>
     <tr><td>Metadata durability</td><td>Each change's delta frame or record stored before the ack</td><td>Same</td><td>Redo journal, flushed every 100 ms; items written back every 1 s</td><td>Same</td></tr>
-    <tr><td>Process memory</td><td>Runtime: home items under 256 MiB per container, plus leased copies</td><td>Same, plus a small pending-size table in the daemon</td><td>Daemon: items under a 256 MiB soft budget</td><td>Same</td></tr>
+    <tr><td>Process memory</td><td>Runtime: home items under 256 MiB per container, plus leased copies</td><td>Same, plus a small pending-size table in the client process</td><td>Runtime (container 0): items under a 256 MiB soft budget</td><td>Same</td></tr>
     <tr><td>Shared memory</td><td>None beyond per-call IPC buffers</td><td>The shm cache segment</td><td>None</td><td>The shm cache segment</td></tr>
-    <tr><td>Kernel caching</td><td>Lease-bounded; negative entries, listings and writeback cache only with one container</td><td>Same</td><td>One-hour timeouts, negative entries, listings, writeback cache</td><td>Same</td></tr>
+    <tr><td>Kernel caching (FUSE mount)</td><td colspan="4">None for any of them: <code>clio_cte_fuse</code> sets attribute, entry and negative timeouts to 0 and drops the page cache on open; caching and coherence belong to the chimod</td></tr>
     <tr><td>Cross-node coherence</td><td>Exact at return (revoke-before-ack), except a directory's own mtime/size for one lease</td><td>Namespace exact; file size and bytes close-to-open</td><td>Not applicable</td><td>Not applicable</td></tr>
-    <tr><td>Cost per small write</td><td>One task; the container puts the page and raises the size at the home</td><td>A memcpy</td><td>One put task</td><td>A memcpy</td></tr>
-    <tr><td>Daemon crash loses</td><td>Nothing acknowledged</td><td>Unpublished size raises</td><td>Up to ~100 ms of unflushed operations; unfsynced data</td><td>Same</td></tr>
-    <tr><td>Runtime crash loses</td><td>Data the chain had not made durable</td><td>Plus pages still in the segment</td><td>Unfsynced data; journal state not yet synced</td><td>Plus pages still in the segment</td></tr>
+    <tr><td>Cost per small write</td><td>One task; the container puts the page and raises the size at the home</td><td>A memcpy</td><td>One task to container 0, which puts the page</td><td>One task to container 0, which copies the page into the segment</td></tr>
+    <tr><td>Client crash loses</td><td>Nothing acknowledged</td><td>Unpublished size raises</td><td>Nothing acknowledged</td><td>Same</td></tr>
+    <tr><td>Runtime crash loses</td><td>Data the chain had not made durable</td><td>Plus pages still in the segment</td><td>Up to ~100 ms of unflushed operations; unfsynced data</td><td>Plus pages still in the segment</td></tr>
   </tbody>
 </table></div>
 
 <h2 id="choose">When to use which</h2>
 <dl class="notes">
-  <dt>single_fs</dt>
-  <dd>One node, a persistent core, workloads dominated by metadata (git,
-  builds, archives). It gets close to the libfuse passthrough because almost
-  every lookup and stat is answered by the kernel. Use the plain variant when
-  the chain below has no shm cache or runs in metadata-only mode.</dd>
-  <dt>shm_singlefs</dt>
-  <dd>The same, when the node composes the shm cache in data mode and writes
-  are many and small: each page write becomes a copy instead of a task.
-  Costs segment memory in <code>/dev/shm</code>, and close waits for the
-  file's pages to land.</dd>
-  <dt>hash_fs</dt>
-  <dd>Several nodes sharing one namespace, with exact attributes on every
-  node when a call returns. Every data call is a task to the runtime, and
-  each write raises the size at the inode's home (skipped when the writer's
-  leased copy already covers it). On one container it also gets the writeback
-  cache and negative entries.</dd>
+  <dt>hash_fs (default)</dt>
+  <dd>What an unconfigured client uses (<code>CLIO_FS_POOL</code> unset).
+  Several nodes sharing one namespace, with exact attributes on every node
+  when a call returns. Every data call is a task to the runtime, and each
+  write raises the size at the inode's home (skipped when the writer's
+  leased copy already covers it).</dd>
   <dt>shm_hashfs</dt>
   <dd>Several nodes, bandwidth-bound I/O (IOR-style) with the shm cache in
   data mode. Writes are copies and size round trips happen at close, so
   other nodes see a file's growth only after the writer closes or fsyncs it
   (close-to-open, as NFS gives).</dd>
-  <dt>filesystem (default)</dt>
-  <dd>What an unconfigured mount runs, and what the POSIX, STDIO, MPI-IO and
-  HDF5 interceptors use. It is the only backend with deferred multi-node
-  appends through the stream module and a shared-memory stat mirror, and the
-  only one on macOS and Windows.</dd>
+  <dt>single_fs</dt>
+  <dd>One node, a persistent core, workloads dominated by metadata (git,
+  builds, archives): one container holds the whole namespace and journals
+  it. Use the plain variant when the chain below has no shm cache or runs in
+  metadata-only mode.</dd>
+  <dt>shm_singlefs</dt>
+  <dd>The same, when the node composes the shm cache in data mode and writes
+  are many and small: each page write in the container becomes a copy
+  instead of a CTE task. Costs segment memory in <code>/dev/shm</code>, and
+  close waits for the file's pages to land.</dd>
 </dl>
 
 <h2 id="relationship">What "shm" means here</h2>
@@ -110,8 +109,8 @@ bases:</p>
   that copy, and so must take over size publishing that the Write task did:
   it keeps the end each file was written to and raises the size at the home
   only after the pages have landed.</li>
-  <li><strong>shm_singlefs</strong> already wrote pages from the daemon, so
-  connecting its store's client is the whole change. Its metadata blobs are
+  <li><strong>shm_singlefs</strong> already wrote pages from its container,
+  so connecting its store's client is the whole change. Its metadata blobs are
   replace-puts that the segment refuses, so they stay ordered tasks through
   the same cache container, which is why its crash guarantee is unchanged.</li>
 </ul>

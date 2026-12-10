@@ -3,11 +3,11 @@ title: POSIX interceptor
 heading: Intercept <em>POSIX I/O.</em>
 description: How to use the CLIO Core POSIX interceptor: build it with CLIO_CORE_ENABLE_ELF, preload libclio_cte_posix.so, open files under a clio:: path, and what it intercepts, what it does not, and how writes, fsync and errors behave.
 eyebrow: Docs · I/O adapters
-lede: The POSIX interceptor sends <code>open</code>, <code>read</code>, <code>write</code>, <code>stat</code> and related calls on <code>clio::</code> paths to the CLIO filesystem module instead of the kernel. The program needs no changes and no recompile: preload the library and point the program at a <code>clio::</code> path.
+lede: The POSIX interceptor sends <code>open</code>, <code>read</code>, <code>write</code>, <code>stat</code> and related calls on <code>clio::</code> paths to a CLIO filesystem pool instead of the kernel. The program needs no changes and no recompile: preload the library and point the program at a <code>clio::</code> path.
 facts: Library | libclio_cte_posix.so ; Build | CLIO_CTE_ENABLE_POSIX_ADAPTER=ON CLIO_CORE_ENABLE_ELF=ON ; Load | LD_PRELOAD ; Platform | Linux ; Install | Source builds: Spack (+posix) or CMake
 -->
 <h2>How it works</h2>
-<p>The library defines <code>open</code>, <code>write</code> and the other functions below itself. Loaded with <code>LD_PRELOAD</code>, its definitions win over the C library's. Each call checks the path (or the descriptor): if the path has a component starting with <code>clio::</code>, the call goes to the <code>clio_cte_filesystem</code> module in the runtime; anything else goes to the real C library untouched. The marker is removed, so <code>clio::/data/out.bin</code> is the file <code>/data/out.bin</code> in the clio-fs namespace, the same namespace a <a href="/docs/context-fs/index.html">Context FS</a> mount shows. Nothing is written to <code>/data/out.bin</code> on the host's own filesystem.</p>
+<p>The library defines <code>open</code>, <code>write</code> and the other functions below itself. Loaded with <code>LD_PRELOAD</code>, its definitions win over the C library's. Each call checks the path (or the descriptor): if the path has a component starting with <code>clio::</code>, the call goes to the filesystem pool in the runtime (<code>clio_cte_hash_fs</code> unless <code>CLIO_FS_POOL</code> names another), through GenericFs; anything else goes to the real C library untouched. The marker is removed, so <code>clio::/data/out.bin</code> is the file <code>/data/out.bin</code> in the clio-fs namespace, the same namespace a <a href="/docs/context-fs/index.html">Context FS</a> mount shows. Nothing is written to <code>/data/out.bin</code> on the host's own filesystem.</p>
 <p>The interceptor attaches to the runtime on the first <code>clio::</code> open, not at load time, so a preloaded program that never opens a <code>clio::</code> path never connects.</p>
 
 <h2>1. Build it</h2>
@@ -20,11 +20,11 @@ $ ls build/bin/libclio_cte_posix.so
 <p>ELF support needs libelf through pkg-config. See <a href="/docs/io-adapters/install.html">Install</a> for the details and for the other adapters. The interceptor is not in the pip wheel, conda or Docker; Spack builds it with <code>+posix</code> (on by default).</p>
 
 <h2>2. Start a runtime</h2>
-<p>The interceptor needs a running runtime with a filesystem pool. The default configuration composes one (<code>clio_cte_filesystem</code> at <code>560.0</code>), so the plain command is enough:</p>
+<p>The interceptor needs a running runtime with a filesystem pool. The default configuration composes one (<code>clio_cte_hash_fs</code> at <code>560.0</code>), so the plain command is enough:</p>
 <pre data-label="shell">
 $ build/bin/clio-run start &
 </pre>
-<p>If you use your own configuration, it must contain a <code>clio_cte_filesystem</code> entry; the interceptor looks the pool up by that name and creates none. Set <code>CLIO_CFS_POOL</code> to use a pool with another name, or to name it by id (<code>CLIO_CFS_POOL=560.0</code>).</p>
+<p>If you use your own configuration, it must compose a filesystem pool; the interceptor looks it up and creates none. By default it uses the pool named <code>clio_cte_hash_fs</code>. Set <code>CLIO_FS_POOL</code> to use another pool, by name or by id (<code>CLIO_FS_POOL=560.0</code>). Any filesystem module works (<code>clio_cte_hash_fs</code>, <code>clio_cte_shm_hashfs</code>, <code>clio_cte_single_fs</code>, <code>clio_cte_shm_singlefs</code>): the interceptor asks the runtime which module runs the pool and loads that module's client.</p>
 <p>When no runtime or no filesystem pool can be reached, opening a <code>clio::</code> path fails with <code>EIO</code>. The attach first waits for a server for <code>CLIO_WAIT_SERVER</code> seconds (30 by default).</p>
 
 <h2>3. Run a program under the interceptor</h2>
@@ -73,7 +73,7 @@ read 33 bytes: hello from the POSIX interceptor
 <ul>
   <li><strong>Writes are synchronous.</strong> <code>write</code> returns once the filesystem module has the bytes, and a failure is reported by that <code>write</code> itself: <code>ENOSPC</code> when the store is full, <code>EIO</code> otherwise.</li>
   <li><strong><code>fsync</code> is a durability barrier.</strong> It puts the file's bytes on a persistent device, the same guarantee as <code>fsync</code> through the Context FS mount. Without it, data stays on whichever tier took it (RAM, typically) until the runtime's periodic flush.</li>
-  <li><strong>Reads can skip the runtime.</strong> When the configuration composes the shared-memory cache module (<code>clio_cte_core_shm_cache_writethru</code>, part of the default configuration), committed pages are read straight from shared memory. Otherwise each read is a task to the filesystem module. <code>CLIO_CFS_SHM_READ=0</code> turns the shared-memory path off, for diagnosis.</li>
+  <li><strong>Reads can skip the runtime.</strong> When the configuration composes the shared-memory cache module (<code>clio_cte_core_shm_cache_writethru</code>, part of the default configuration), committed pages are read straight from shared memory. Otherwise each read is a task to the filesystem module.</li>
   <li><strong>Durability is the compose's.</strong> There is no backing file on a parallel filesystem; the tiers the runtime composes decide where the data lives and how long it survives.</li>
 </ul>
 
@@ -88,6 +88,6 @@ read 33 bytes: hello from the POSIX interceptor
 <h2>Where to go next</h2>
 <ul>
   <li><a href="/docs/io-adapters/stdio.html">STDIO interceptor</a> for <code>fopen</code>/<code>fwrite</code> code, and <a href="/docs/io-adapters/mpiio.html">MPI-IO</a> for <code>MPI_File_*</code>. Preload several at once with <code>LD_PRELOAD="libA.so libB.so"</code>.</li>
-  <li><a href="/docs/io-adapters/configuration.html">Configuration reference</a>: <code>CLIO_CFS_POOL</code>, <code>CLIO_CFS_SHM_READ</code> and the runtime attach variables.</li>
+  <li><a href="/docs/io-adapters/configuration.html">Configuration reference</a>: <code>CLIO_FS_POOL</code> and the runtime attach variables.</li>
   <li><a href="/design/adapters.html#interceptors">Interceptor design</a>.</li>
 </ul>

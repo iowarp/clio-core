@@ -20,7 +20,7 @@ facts: Time | 10 minutes ; Needs | An install with <code>clio_cte_fuse</code> an
 <div class="table-wrap"><table>
   <thead><tr><th>Pool</th><th>Module</th><th>Role</th></tr></thead>
   <tbody>
-    <tr><td>560.0</td><td><code>clio_cte_filesystem</code></td><td>The filesystem. Maps paths to tags and file offsets to 1 MiB page blobs; journals its directory tables to <code>~/.clio/cfs_namespace_log</code>.</td></tr>
+    <tr><td>560.0</td><td><code>clio_cte_hash_fs</code></td><td>The filesystem (hash_fs). Maps paths to tags and file offsets to 1 MiB page blobs; stores its directory blocks as CTE blobs.</td></tr>
     <tr><td>565.0</td><td><code>clio_cte_stream</code></td><td>Each file's logical size, and appends from several writers. It has no size log in the default file.</td></tr>
     <tr><td>568.0</td><td><code>clio_cte_core_shm_cache_writethru</code></td><td>The top of the chain, where clients, the filesystem, the stream pool and the CAE enter. Caches tag and blob metadata in a shared-memory segment (256 MB) that programs on this machine map (<code>md_only: true</code>: no blob bytes).</td></tr>
     <tr><td>567.0</td><td><code>clio_cte_core_persist_write_back</code></td><td>Write-back cache. Lands each write in the volatile core and acknowledges it; flushes dirty data every 10 s through replication to the persistent core, and on <code>fsync</code>.</td></tr>
