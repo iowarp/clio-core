@@ -1618,10 +1618,11 @@ int Runtime::RespellRowLocked(TableBlockSlot &slot, const FsReq &req,
   TableDelta dl;
   dl.ops_.push_back({key, true, e});
   RecordChangeLocked(slot, dl, true);
-  // req.b_: the version RespellName stamped at the inode's owner.
+  // req.b_: the version RespellName stamped at the inode's owner; none
+  // (unordered) when the owner could not be reached.
   PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(e.id_),
               FsTagName(resp.str_, e.id_), FsTagName(req.leaf_, e.id_),
-              req.b_ >= 2 ? req.b_ : clio::cte::core::kNameVerFirst);
+              req.b_ >= 2 ? req.b_ : clio::cte::core::kNameVerNone);
   return 0;
 }
 

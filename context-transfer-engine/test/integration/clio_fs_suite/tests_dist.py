@@ -826,6 +826,71 @@ def t_tag_name_order(ctx):
                 timeout=30)
 
 
+@test('xnode_tag_name_recreate', 'dist', min_nodes=2, timeout=1800)
+def t_tag_name_recreate(ctx):
+  """Recreating a removed name is not mistaken for a late add (#1519). An
+  unlink, or a rename over the name, leaves the old link's name version
+  behind for 600 s; a new file created under the same name right after must
+  still be indexed. Tag names are "<leaf>/<inode>" and inode ids are never
+  reused, so the new file's name is a different key from the tombstone.
+  With every create's add held 600 ms (test hook), each round unlinks a
+  name and recreates it, and renames a file over another and recreates
+  the source's name -- once on the node that removed it, once on another
+  node. Every node's tag search must then hold exactly the live names: the
+  recreated ones present, the removed and renamed-away ones gone."""
+  from suite import TestUnsupported
+  if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
+    raise TestUnsupported('hook in hash_fs only')
+  n = len(ctx.hosts)
+  r = ctx.dir
+  px = f'xtr{os.getpid() % 100000}_'
+  rx = '^' + re.escape(px) + '[^/]*/[0-9]+$'
+  links = {}
+
+  def wr(i, rel):
+    ctx.ok(i, 'write_file', path=r + rel, size=64, seed=len(rel))
+    links[rel] = ctx.ok(i, 'stat', path=r + rel)['ino']
+
+  def want():
+    return {os.path.basename(k) + '/' + str(v) for k, v in links.items()}
+
+  d = f'/{px}d'
+  ctx.ok(0, 'mkdir', path=r + d)
+  links[d] = ctx.ok(0, 'stat', path=r + d)['ino']
+  for h in ctx.hosts:
+    ctx.cl.arm_name_add_delay(h, px, 600)
+  time.sleep(1.5)  # the hook reads its file every 0.5 s
+  old = set()
+  try:
+    for k in range(6):
+      a = k % n
+      for tag, c in (('same', a), ('other', (k + 1) % n)):
+        u = f'{d}/{px}u{tag}{k}'                  # unlink, then recreate
+        wr(a, u)
+        old.add(os.path.basename(u) + '/' + str(links[u]))
+        ctx.ok(a, 'unlink', path=r + u)
+        links.pop(u)
+        wr(c, u)
+        s, t = f'{d}/{px}s{tag}{k}', f'{d}/{px}t{tag}{k}'
+        wr(a, s)                                  # rename over, recreate src
+        wr(c, t)
+        old.add(os.path.basename(s) + '/' + str(links[s]))
+        old.add(os.path.basename(t) + '/' + str(links[t]))
+        ctx.ok(a, 'rename', src=r + s, dst=r + t)
+        links[t] = links.pop(s)
+        wr(c, s)
+  finally:
+    for h in ctx.hosts:
+      ctx.cl.disarm_name_add_delay(h)
+  w = want()
+  # A recreated name is a new key: same leaf, a new inode id.
+  ctx.check(not (old & w), f'a recreated name reused a removed one: '
+                           f'{sorted(old & w)[:4]}')
+  for i in range(n):
+    _tags_match(ctx, i, rx, w, 'after names were removed and recreated',
+                timeout=30)
+
+
 @test('xnode_truncate_cache_coherence', 'dist', min_nodes=2)
 def t_trunc_coherence(ctx):
   """Node B caches a file's pages; node A truncates it and writes past the

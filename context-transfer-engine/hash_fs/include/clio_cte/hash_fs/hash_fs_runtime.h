@@ -528,6 +528,10 @@ class Runtime : public clio::run::Container {
     /** Steady ms of its last use (FindInode, a load). The memory budget
      *  evicts the least recently used clean inodes first. */
     clio::run::u64 last_use_ms_ = 0;
+    /** A link change or name stamp moved its ctime since it was created or
+     *  loaded here: ctime is then a published name version (#1519), and a
+     *  batch create's client creation time may no longer replace it. */
+    bool name_stamped_ = false;
   };
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
@@ -2144,12 +2148,23 @@ class Runtime : public clio::run::Container {
   /**
    * The name version of a link change, from the reply of the inode-owner
    * call that serialized it (kShardInodeNlink): the inode's change stamp,
-   * which only grows. Falls back to this node's wall clock when the owner
-   * did not answer.
+   * LaterStamp(prev, now), which only grows and is durable before the reply,
+   * so an owner after a restart or failover continues above it.
    * @param r the owner's reply
-   * @return a version >= 2
+   * @return a version >= 2, or kNameVerNone when the call failed (no
+   *         version: a wall-clock guess could reorder later changes)
    */
   static clio::run::u64 NameVersionOf(const FsResp &r);
+  /**
+   * NameVersionOf, asking the owner again with a NameStamp when the call
+   * failed for a reason other than ENOENT (the owner's node died and its
+   * successor now answers).
+   * @param packed the inode
+   * @param r the reply of the link-count call
+   * @param ver receives the version (kNameVerNone if still unanswered)
+   */
+  clio::run::TaskResume NameVersionOr(clio::run::u64 packed, const FsResp &r,
+                                      clio::run::u64 &ver);
   /**
    * Queue a move's name change "<from_leaf>/<id>" -> "<to_leaf>/<id>"; a
    * move that keeps the leaf (another directory, same name) changes no name.

@@ -447,7 +447,9 @@ clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
   CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
-  if (ver != nullptr) *ver = NameVersionOf(resp);
+  if (ver != nullptr) {
+    CLIO_CO_AWAIT(NameVersionOr(packed, resp, *ver));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1243,7 +1245,9 @@ clio::run::TaskResume Runtime::MultiCreate(
     }
     if (auto fi = FindInode(e.tag_packed_)) {
       std::lock_guard<std::mutex> g(meta_mu_);
-      if (e.ctime_ns_ != 0) {
+      // Not once a rename or link stamped it (its row is visible before
+      // this): that ctime is a name version, which must only grow (#1519).
+      if (e.ctime_ns_ != 0 && !fi->name_stamped_) {
         // The client's creation time, not this batch's arrival: stat
         // already reported it, and git compares it exactly.
         fi->atime_ = fi->mtime_ = fi->ctime_ = e.ctime_ns_;
@@ -2277,7 +2281,8 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
   CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeNlink, n, nr));
   // The move's name version (#1519): taken before the destination row is
   // visible, so any later change of the new name carries a newer one.
-  const clio::run::u64 ver = NameVersionOf(nr);
+  clio::run::u64 ver = 0;
+  CLIO_CO_AWAIT(NameVersionOr(id, nr, ver));
   FsReq ins;
   ins.dir_id_ = dp;
   ins.leaf_ = FsLeaf(dst);

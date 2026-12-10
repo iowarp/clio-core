@@ -602,6 +602,8 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
   auto it = inodes_.find(req.id_);
   if (it == inodes_.end()) return ENOENT;
   std::shared_ptr<InodeState> fi = it->second;
+  // ctime is now a name version (#1519): nothing may move it back.
+  fi->name_stamped_ = true;
   if (delta == 0) {
     // A name change stamp (NameStamp): ctime moves, the links do not.
     fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
@@ -1193,9 +1195,28 @@ void Runtime::PublishName(clio::cte::core::TagNameOp op,
 }
 
 clio::run::u64 Runtime::NameVersionOf(const FsResp &r) {
-  // A real version is >= 2 (0 and 1 are reserved); a ctime always is.
+  // A real version is >= 2 (0 and 1 are reserved); a ctime always is. With
+  // no answer from the owner there is no version: this node's clock could
+  // sit below a recorded one (the change dropped) or above the owner's next
+  // stamps (later changes dropped), so the change goes unordered instead.
   if (r.rc_ == 0 && r.attr_.ctime_ >= 2) return r.attr_.ctime_;
-  return std::max<clio::run::u64>(NowNs(), 2);
+  return clio::cte::core::kNameVerNone;
+}
+
+clio::run::TaskResume Runtime::NameVersionOr(clio::run::u64 packed,
+                                             const FsResp &r,
+                                             clio::run::u64 &ver) {
+  CLIO_TASK_BODY_BEGIN
+  ver = NameVersionOf(r);
+  // The owner call failed (its node died, say): ask once more, which reaches
+  // the owner's successor. It continues from the durable record's stamp, as
+  // every acknowledged stamp was stored before its reply (ExecShardOp).
+  if (ver == clio::cte::core::kNameVerNone &&
+      r.rc_ != static_cast<clio::run::u32>(ENOENT)) {
+    CLIO_CO_AWAIT(NameStamp(packed, ver));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::PublishRename(clio::run::u64 id, const std::string &from_leaf,

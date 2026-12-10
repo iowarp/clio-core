@@ -403,6 +403,43 @@ TEST_CASE("versioned name ops: a late change never undoes a newer one",
   REQUIRE(Query("^v[pq]/25$") == std::set<std::string>({"vq/25"}));
 }
 
+TEST_CASE("a tombstone blocks only its own name; unordered ops record none",
+          "[cte][tagnames][version]") {
+  TagNameFixture fx;
+  using clio::cte::core::kNameVerFirst;
+  using clio::cte::core::kNameVerNone;
+  const TagId gone(kMajor, 31), fresh(kMajor, 32), loose(kMajor, 33);
+  // Unlink "a" (inode 31), then create a new file "a" (inode 32): its name
+  // is "a/32", a different key from the tombstone of "a/31", so its first
+  // add lands -- even though it is sent after the remove.
+  std::string ops;
+  VerOp(&ops, TagNameOp::kAddName, gone, "ra/31", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRemoveName, gone, "ra/31", "", kVerBase + 10);
+  VerOp(&ops, TagNameOp::kAddName, fresh, "ra/32", "", kNameVerFirst);
+  Batch(ops);
+  REQUIRE(Query("^ra/3[0-9]$") == std::set<std::string>({"ra/32"}));
+  REQUIRE(NameOf(fresh) == "ra/32");
+  // The old inode's late add is still dropped.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, gone, "ra/31", "", kNameVerFirst);
+  Batch(ops);
+  REQUIRE(Query("^ra/3[0-9]$") == std::set<std::string>({"ra/32"}));
+
+  // A change made without an owner's version (the owner unreachable) is
+  // applied as is and leaves no version: a later versioned change of the
+  // same name, whatever its stamp, is not held back by it.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, loose, "rn/33", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRename, loose, "rn/33", "rm/33", kNameVerNone);
+  Batch(ops);
+  REQUIRE(Query("^r[nmo]/33$") == std::set<std::string>({"rm/33"}));
+  ops.clear();
+  VerOp(&ops, TagNameOp::kRename, loose, "rm/33", "ro/33", 2);
+  Batch(ops);
+  REQUIRE(Query("^r[nmo]/33$") == std::set<std::string>({"ro/33"}));
+  REQUIRE(NameOf(loose) == "ro/33");
+}
+
 TEST_CASE("name versions survive a restart (WAL and snapshot)",
           "[cte][tagnames][version][wal]") {
   TagNameFixture fx;
