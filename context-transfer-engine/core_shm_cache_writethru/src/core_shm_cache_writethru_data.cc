@@ -289,6 +289,15 @@ clio::run::TaskResume Runtime::FanoutKeys(const std::vector<BlobKey> &blobs,
 
 namespace {
 /**
+ * Keys in one FanoutBatched call from which duplicates are found with a
+ * per-lane set instead of a scan of the lane's queue. A write's one or two
+ * keys scan (no allocation under inv_mtx_, which every write takes); a
+ * published-names batch of thousands of tags would scan the queue once per
+ * key, quadratic (#1511).
+ */
+constexpr size_t kInvSetDedupKeys = 32;
+
+/**
  * A key's identity for duplicate checks in one invalidation lane.
  * @param k the key
  * @return major, minor and name packed into one string
@@ -299,6 +308,21 @@ std::string LaneKeyId(const BlobKey &k) {
   std::memcpy(&id[4], &k.minor_, 4);
   id += k.name_;
   return id;
+}
+
+/**
+ * Whether a lane's queue already holds a key (a linear scan).
+ * @param pending the lane's queued keys
+ * @param k the key
+ * @return true if queued
+ */
+bool LaneHas(const std::vector<BlobKey> &pending, const BlobKey &k) {
+  for (const BlobKey &p : pending) {
+    if (p.major_ == k.major_ && p.minor_ == k.minor_ && p.name_ == k.name_) {
+      return true;
+    }
+  }
+  return false;
 }
 }  // namespace
 
@@ -313,26 +337,33 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
     std::vector<Wait> waits;
     {
       std::lock_guard<std::mutex> lk(inv_mtx_);
-      // Each lane's queued keys, as a set, built once per call: a batch of
-      // thousands of keys checked one by one against the queue was
-      // quadratic (#1511).
+      // A large call checks duplicates against each lane's queued keys as a
+      // set, built once per lane (kInvSetDedupKeys); a small one scans.
+      const bool use_set = keys.size() >= kInvSetDedupKeys;
       std::unordered_map<clio::run::u32, std::unordered_set<std::string>> ids;
       for (BlobKey &k : keys) {
         const clio::run::u32 home =
             HomeOf(TagId(k.major_, k.minor_), k.name_);
         InvLane &lane = inv_lanes_[home];
-        auto in = ids.try_emplace(home);
-        if (in.second) {
-          for (const BlobKey &p : lane.pending_) {
-            in.first->second.insert(LaneKeyId(p));
+        bool fresh = true;  // first key of this call in the lane
+        bool dup = false;
+        if (use_set) {
+          auto in = ids.try_emplace(home);
+          fresh = in.second;
+          if (fresh) {
+            for (const BlobKey &p : lane.pending_) {
+              in.first->second.insert(LaneKeyId(p));
+            }
           }
+          dup = !in.first->second.insert(LaneKeyId(k)).second;
+        } else {
+          for (const Wait &w : waits) fresh = fresh && w.home_ != home;
+          dup = LaneHas(lane.pending_, k);
         }
         // One wait per lane is enough: every key of the lane leaves in the
         // same batch (open_seq_ cannot move while inv_mtx_ is held).
-        if (in.second) waits.push_back(Wait{home, lane.open_seq_});
-        if (in.first->second.insert(LaneKeyId(k)).second) {
-          lane.pending_.push_back(std::move(k));
-        }
+        if (fresh) waits.push_back(Wait{home, lane.open_seq_});
+        if (!dup) lane.pending_.push_back(std::move(k));
       }
     }
     auto *ipc = CLIO_IPC;
