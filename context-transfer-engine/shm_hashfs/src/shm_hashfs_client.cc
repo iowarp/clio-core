@@ -76,11 +76,45 @@ FsSsize Client::WriteAt(const OpenFile &of, u64 id, const void *buf,
   return static_cast<FsSsize>(n);
 }
 
+bool Client::KnownSize(int fd, u64 *size) {
+  std::lock_guard<std::mutex> g(ksz_mu_);
+  auto it = known_size_.find(fd);
+  if (it == known_size_.end()) return false;
+  *size = it->second;
+  return true;
+}
+
+void Client::RaiseKnownSize(int fd, u64 size) {
+  std::lock_guard<std::mutex> g(ksz_mu_);
+  u64 &k = known_size_[fd];
+  k = std::max(k, size);
+}
+
+void Client::ForgetKnownSize(int fd) {
+  std::lock_guard<std::mutex> g(ksz_mu_);
+  known_size_.erase(fd);
+}
+
+void Client::ForgetAllKnownSizes() {
+  std::lock_guard<std::mutex> g(ksz_mu_);
+  known_size_.clear();
+}
+
 FsSsize Client::ReadAt(const OpenFile &of, int fd, u64 id, void *buf,
                        size_t count, u64 off) {
   (void)of;
-  const FsOff size = SizeFd(fd);  // the home's size, raised to our writes
-  if (size < 0) return -1;
+  // Inside the size this descriptor already knows: no round trip to the
+  // home. Past it: ask (the home's size, raised to our writes).
+  u64 known = 0;
+  FsOff size = 0;
+  if (KnownSize(fd, &known) && off + count <= known) {
+    size = static_cast<FsOff>(known);
+  } else {
+    size = SizeFd(fd);
+    if (size < 0) return -1;
+    ForgetKnownSize(fd);
+    RaiseKnownSize(fd, static_cast<u64>(size));
+  }
   if (off >= static_cast<u64>(size) || count == 0) return 0;
   const size_t n =
       static_cast<size_t>(std::min<u64>(count, static_cast<u64>(size) - off));
@@ -116,6 +150,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
     off = static_cast<u64>(size);
   }
   const FsSsize n = WriteAt(of, id, buf, count, off);
+  if (n > 0) RaiseKnownSize(fd, off + static_cast<u64>(n));
   if (n > 0) {
     // O_APPEND moves the offset to the end it wrote to.
     std::lock_guard<std::mutex> g(fd_mu_);
@@ -141,7 +176,9 @@ FsSsize Client::PwriteFd(int fd, const void *buf, size_t count,
   const int k = IdOf(fd, &of, &id);
   if (k < 0) return -1;
   if (k == 0) return hfs::Client::PwriteFd(fd, buf, count, offset);
-  return WriteAt(of, id, buf, count, static_cast<u64>(offset));
+  const FsSsize n = WriteAt(of, id, buf, count, static_cast<u64>(offset));
+  if (n > 0) RaiseKnownSize(fd, static_cast<u64>(offset) + static_cast<u64>(n));
+  return n;
 }
 
 FsOff Client::SeekFd(int fd, FsOff offset, int whence) {
@@ -212,6 +249,7 @@ int Client::CloseFd(int fd) {
   u64 id = 0;
   int prc = 0;
   if (IdOf(fd, &of, &id) > 0) prc = dp_.Publish(id);  // close-to-open
+  ForgetKnownSize(fd);
   const int rc = hfs::Client::CloseFd(fd);
   if (rc == 0 && prc != 0) {
     errno = prc;  // the descriptor is gone; report the lost writes once
@@ -246,6 +284,8 @@ int Client::FtruncateFd(int fd, FsOff length) {
   }
   const int rc = hfs::Client::FtruncateFd(fd, length);
   if (rc == 0 && cached) dp_.Truncated(id);
+  // Every descriptor of the file in this process may know a larger size.
+  ForgetAllKnownSizes();
   return rc;
 }
 

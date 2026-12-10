@@ -43,6 +43,9 @@
 #ifndef CLIO_CTE_SHM_HASHFS_SHM_HASHFS_CLIENT_H_
 #define CLIO_CTE_SHM_HASHFS_SHM_HASHFS_CLIENT_H_
 
+#include <mutex>
+#include <unordered_map>
+
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/shm_hashfs/data_path.h>
 #include <clio_cte/shm_hashfs/shm_hashfs_tasks.h>
@@ -97,7 +100,23 @@ class Client : public clio::cte::hash_fs::Client {
   /** Raise *out's size to this process's unpublished writes of the file. */
   void AdjustStat(u64 id, clio::cte::fs::FsStat *out);
 
+  /**
+   * The size a read may trust without asking the home: the home's size
+   * when this descriptor last asked, raised by its own writes. A read that
+   * reaches past it asks again, so another writer's growth shows up at the
+   * first read that needs it (close-to-open for shrinking, as on NFS).
+   * @return true with *size when known
+   */
+  bool KnownSize(int fd, u64 *size);
+  /** Remember the home's answer, or this descriptor's own write's end. */
+  void RaiseKnownSize(int fd, u64 size);
+  /** Forget what descriptors know: after a truncate or close. */
+  void ForgetKnownSize(int fd);
+  void ForgetAllKnownSizes();
+
   DataPath dp_;
+  std::mutex ksz_mu_;
+  std::unordered_map<int, u64> known_size_;
 };
 
 }  // namespace clio::cte::shm_hashfs

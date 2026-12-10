@@ -224,6 +224,20 @@ class Runtime : public clio::run::Container {
   bool LocalSize(const clio::cte::core::TagId &tag, clio::run::u64 *size);
 
   /**
+   * SizeOp kMax applied in place by a co-located caller (the filesystem
+   * container that is this stream's home), without a task: what SizeOp does
+   * for kMax when nothing gates the stream.
+   * @param tag the stream
+   * @param value the size to grow to
+   * @param old_size receives the size before
+   * @param new_size receives the size after
+   * @return false when the caller must send the SizeOp task instead (not
+   *         ready yet, or the stream is gated)
+   */
+  bool LocalSizeMax(const clio::cte::core::TagId &tag, clio::run::u64 value,
+                    clio::run::u64 *old_size, clio::run::u64 *new_size);
+
+  /**
    * Whether a co-located caller may skip a size raise to `end`: the stream
    * is known here, not held for reconciliation after a restart, and its size
    * is already at least `end` (a kMax to `end` would change nothing). Read
