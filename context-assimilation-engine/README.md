@@ -26,6 +26,10 @@ External Source          CAE Module              CTE Module
 `dataverse://` (files and zip members of a Dataverse dataset), `http://` and
 `https://` (a web file; to `iowarp::`, also the members of a web zip)
 
+The `http(s)://` engine downloads through `curl` child processes and builds on
+Linux, macOS and Windows (where `curl.exe` ships with the OS). Zip members and
+`dataverse://` need the POSIX build with zlib, so not Windows.
+
 ## Building
 
 CAE is built as part of CLIO Core; it is enabled by default
