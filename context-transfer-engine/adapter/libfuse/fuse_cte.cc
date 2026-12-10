@@ -2575,11 +2575,29 @@ static int cte_fuse_getattr(const char *path, struct fuse_darwin_attr *attr,
 // LOOKUP gets the real ENOENT, and the open proceeds to CREATE (a plain stat
 // ends in ENOENT as before). The one-shot erase keeps the REVAL retry from
 // seeing ESTALE again.
+//
+// The VFS retries an ESTALE syscall exactly ONCE, so the retry itself must
+// never see one: a rename walks two recently-positive paths, and an ESTALE
+// for the second on the retry would reach the application
+// (dirs_rename_storm). After an ESTALE for path X a thread is in its retry
+// until it asks for X again (the retry's walk reaches X, and past a vanished
+// X there is either the syscall's ENOENT or X is its last, created name) or
+// kRetryBound passes; no ESTALE is given to it meanwhile. A process that
+// opens many such names in a row gets one ESTALE per open, where a
+// one-per-second cap failed every open after its first (#1323).
 static std::mutex g_pos_mtx;
 static std::unordered_map<std::string, std::chrono::steady_clock::time_point>
     g_recent_pos;
-static std::unordered_map<int64_t, std::chrono::steady_clock::time_point>
-    g_estale_tid;  ///< last ESTALE per calling thread (guarded by g_pos_mtx)
+
+/** A thread's ESTALE retry in progress (guarded by g_pos_mtx). */
+struct EstaleRetry {
+  std::string path;                            ///< the path answered ESTALE
+  std::chrono::steady_clock::time_point when;  ///< when it was answered
+};
+static std::unordered_map<int64_t, EstaleRetry> g_estale_tid;
+
+/** Longest a thread's retry may take to come back to its ESTALE path. */
+static constexpr std::chrono::seconds kRetryBound{1};
 
 static bool StaleOnVanished() {
 #if defined(__linux__)
@@ -2587,6 +2605,52 @@ static bool StaleOnVanished() {
 #else
   return false;
 #endif
+}
+
+/**
+ * The calling thread's id as FUSE reports it (-1 outside a request).
+ * @return the thread id
+ */
+static int64_t CallerTid() {
+  const fuse_context *fc = fuse_get_context();
+  return fc != nullptr ? static_cast<int64_t>(fc->pid) : -1;
+}
+
+/**
+ * Whether the calling thread is inside the VFS retry of an earlier ESTALE
+ * (g_pos_mtx held). A getattr of the ESTALE path itself ends the retry.
+ * @param tid the calling thread
+ * @param path the path being stated
+ * @param now the current time
+ * @return true when no ESTALE may be given to this call
+ */
+static bool InEstaleRetryLocked(int64_t tid, const char *path,
+                                std::chrono::steady_clock::time_point now) {
+  auto tt = g_estale_tid.find(tid);
+  if (tt == g_estale_tid.end()) return false;
+  if (now - tt->second.when >= kRetryBound || tt->second.path == path) {
+    g_estale_tid.erase(tt);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Remember a path this mount just resolved positive (g_pos_mtx held).
+ * @param path the path
+ * @param now the current time
+ * @param window how long an entry stays relevant
+ */
+static void NotePositiveLocked(const char *path,
+                               std::chrono::steady_clock::time_point now,
+                               std::chrono::steady_clock::duration window) {
+  if (g_recent_pos.size() >= 65536) {
+    for (auto it = g_recent_pos.begin(); it != g_recent_pos.end();) {
+      it = (now - it->second > window) ? g_recent_pos.erase(it) : ++it;
+    }
+    if (g_recent_pos.size() >= 65536) g_recent_pos.clear();
+  }
+  g_recent_pos[path] = now;
 }
 
 // Linux (struct stat) and Windows (WinFsp stat via cte_stat_t).
@@ -2598,45 +2662,26 @@ static int cte_fuse_getattr(const char *path, cte_stat_t *stbuf,
   const auto window = std::chrono::duration_cast<
       std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(g_entry_ttl_s * 2.0 + 0.5));
+  const int64_t tid = CallerTid();
   std::lock_guard<std::mutex> lk(g_pos_mtx);
+  const bool retrying = InEstaleRetryLocked(tid, path, now);
   if (rc == 0) {
-    if (g_recent_pos.size() >= 65536) {
-      for (auto it = g_recent_pos.begin(); it != g_recent_pos.end();) {
-        it = (now - it->second > window) ? g_recent_pos.erase(it) : ++it;
-      }
-      if (g_recent_pos.size() >= 65536) g_recent_pos.clear();
-    }
-    g_recent_pos[path] = now;
-  } else if (rc == -ENOENT) {
-    auto it = g_recent_pos.find(path);
-    if (it != g_recent_pos.end()) {
-      bool fresh = now - it->second <= window;
-      g_recent_pos.erase(it);
-      // The VFS retries an ESTALE syscall exactly ONCE. A syscall that walks
-      // two such paths (rename: source and target) would see a second ESTALE
-      // on the retry and leak it to the application (dirs_rename_storm). Give
-      // each calling thread at most one per second: its retry then always
-      // sees the real answer.
-      if (fresh) {
-        const fuse_context *fc = fuse_get_context();
-        const int64_t tid = fc != nullptr ? static_cast<int64_t>(fc->pid) : -1;
-        auto tt = g_estale_tid.find(tid);
-        if (tt != g_estale_tid.end() &&
-            now - tt->second < std::chrono::seconds(1)) {
-          fresh = false;
-        } else {
-          if (g_estale_tid.size() >= 4096) g_estale_tid.clear();
-          g_estale_tid[tid] = now;
-        }
-      }
-#if defined(__linux__)
-      if (fresh) return -ESTALE;
-#else
-      (void)fresh;
-#endif
-    }
+    NotePositiveLocked(path, now, window);
+    return rc;
   }
+  if (rc != -ENOENT) return rc;
+  auto it = g_recent_pos.find(path);
+  if (it == g_recent_pos.end()) return rc;
+  const bool fresh = now - it->second <= window;
+  g_recent_pos.erase(it);
+  if (!fresh || retrying) return rc;
+#if defined(__linux__)
+  if (g_estale_tid.size() >= 4096) g_estale_tid.clear();
+  g_estale_tid[tid] = EstaleRetry{path, now};
+  return -ESTALE;
+#else
   return rc;
+#endif
 }
 #endif
 
