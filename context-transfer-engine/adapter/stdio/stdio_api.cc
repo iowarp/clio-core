@@ -89,8 +89,11 @@ class StdioShim {
 };
 
 StdioShim &Shim() {
-  static StdioShim shim;
-  return shim;
+  // Never destroyed: stdio calls keep arriving during exit (libstdc++ flushes
+  // stdout from a global destructor that can run after this library's), and
+  // a destroyed table there crashed the process.
+  static StdioShim *shim = new StdioShim();
+  return *shim;
 }
 
 }  // namespace
