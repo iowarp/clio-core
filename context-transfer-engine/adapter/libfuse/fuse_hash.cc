@@ -711,6 +711,8 @@ class MoveOp {
 struct Inval {
   fuse_ino_t ino = 0;  ///< inode (entry: its directory)
   std::string name;    ///< entry name; empty: the inode's data and listing
+  off_t off = 0;       ///< data: first byte of the pages to drop
+  off_t len = 0;       ///< data: bytes from off (0: to the end)
 };
 
 /**
@@ -786,7 +788,7 @@ class Notifier {
       l.unlock();
       if (g_se != nullptr) {
         if (i.name.empty()) {
-          fuse_lowlevel_notify_inval_inode(g_se, i.ino, 0, 0);
+          fuse_lowlevel_notify_inval_inode(g_se, i.ino, i.off, i.len);
         } else {
           fuse_lowlevel_notify_inval_entry(g_se, i.ino, i.name.data(),
                                            i.name.size());
@@ -824,6 +826,11 @@ Notifier g_lazy_notifier;
  * for a lookup), and a drop queued behind it would wait as long (#1471).
  */
 Notifier g_alias_notifier;
+/**
+ * Page drops after O_DIRECT writes (DropDirectWritePages). Their own thread:
+ * one can wait on a page lock the kernel holds for a write of ours.
+ */
+Notifier g_dio_notifier;
 
 
 /**
@@ -2433,12 +2440,17 @@ int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
     opened->nlink = t->nlink_;
   }
   if ((flags & O_TRUNC) != 0 && !*created) {
-    const int rc = Truncate(path, h->id, 0);
+    // As setattr's truncate: what this process buffered of the file (another
+    // descriptor's writes) lands first and is then forgotten, so neither a
+    // late page nor a later publish of the old end undoes the truncate.
+    int rc = g_data.publish ? g_data.publish(h->id) : 0;
+    if (rc == 0) rc = Truncate(path, h->id, 0);
     if (rc != 0) {
       auto c = g_cfs->AsyncClose(h->fh);
       c.Wait();
       return rc;
     }
+    if (g_data.truncated) g_data.truncated(h->id);
   }
   return 0;
 }
@@ -3152,8 +3164,42 @@ int FlushWritten(Handle *h) {
   return DataErr(h->id);
 }
 
+/**
+ * After an O_DIRECT write, drop the kernel's pages of the range before the
+ * write is acknowledged.
+ *
+ * The kernel drops them itself after a synchronous direct write, but not
+ * after an asynchronous one (io_submit: generic_file_direct_write skips the
+ * second invalidation, and FUSE's completion has none), so pages a buffered
+ * reader brought in while the write was in flight would keep the old bytes
+ * (xfstests generic/451, #1028). Dropped here -- after the bytes are stored,
+ * before the reply -- a read that raced the write either finished first
+ * (its page goes) or reaches the store after it (new bytes).
+ *
+ * Bounded: when the kernel fell back to a buffered write (a direct write
+ * it could not do whole) it holds those pages locked until this reply, and
+ * the drop then completes just after it.
+ * @param ino the inode
+ * @param off file offset of the write
+ * @param n bytes written
+ * @param fi the write's file info (open flags; writepage for writeback)
+ */
+void DropDirectWritePages(fuse_ino_t ino, off_t off, u64 n,
+                          const struct fuse_file_info *fi) {
+  if (n == 0 || fi->writepage || (fi->flags & O_DIRECT) == 0) return;
+  if (g_se == nullptr) return;
+  Inval i;
+  i.ino = ino;
+  i.off = off;
+  i.len = static_cast<off_t>(n);
+  std::vector<Inval> v;
+  v.push_back(std::move(i));
+  const u64 seq = g_dio_notifier.Push(std::move(v));
+  g_dio_notifier.Wait(seq, kInvalWaitMs);
+}
+
 /** write: one Write task on this node's container. */
-void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
+void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
   auto *h = reinterpret_cast<Handle *>(fi->fh);
   NoteUnsynced(h->id);
@@ -3171,6 +3217,7 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
       WriteFailed(h, rc == ENOSPC ? ENOSPC : EIO);
       fuse_reply_err(req, rc == ENOSPC ? ENOSPC : EIO);
     } else {
+      DropDirectWritePages(ino, off, n, fi);
       fuse_reply_write(req, static_cast<size_t>(n));
     }
     return;
@@ -3208,6 +3255,7 @@ void Write(fuse_req_t req, fuse_ino_t, const char *data, size_t size,
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - w_t0)
           .count()));
+  DropDirectWritePages(ino, off, n, fi);
   fuse_reply_write(req, static_cast<size_t>(n));
 }
 
@@ -3671,6 +3719,7 @@ bool MountFs() {
   g_notifier.Start();
   g_lazy_notifier.Start();
   g_alias_notifier.Start();
+  g_dio_notifier.Start();
   g_lease = std::make_unique<hfs::LeaseHolder>(*g_cfs, OnRevokes);
   g_lease->Start();
   std::fprintf(stderr, "clio_cte_fuse: backend hash (%s, writeback cache "
@@ -3771,6 +3820,7 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   g_notifier.Stop();
   g_lazy_notifier.Stop();
   g_alias_notifier.Stop();
+  g_dio_notifier.Stop();
   if (g_se != nullptr) fuse_session_destroy(g_se);
   g_se = nullptr;
   g_lease.reset();
