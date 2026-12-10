@@ -314,8 +314,10 @@ std::unordered_map<fuse_ino_t, std::vector<DeferredName>> g_deferred;
 /**
  * Names the kernel may hold a dentry for, per directory: every entry
  * replied (positive, or negative under the name's lease), and every name
- * this daemon removed or renamed away (the kernel keeps a negative dentry
- * for the rest of the old timeout). An entry revoke for a name not here has
+ * this daemon renamed away (the kernel keeps a negative dentry for the rest
+ * of the old timeout). A name this daemon unlinked or removed is not here:
+ * the kernel zeroes that dentry's timeout itself (ForgetKernelName). An
+ * entry revoke for a name not here has
  * nothing to invalidate -- in particular a create elsewhere of a name never
  * looked up here -- and is acked without taking the directory's kernel lock
  * (which a create of ours in that directory may hold while it waits for
@@ -1330,6 +1332,27 @@ void Intern(fuse_ino_t ino, fuse_ino_t parent, const std::string &path,
 void NoteKernelName(fuse_ino_t dir, const char *name) {
   std::lock_guard<std::mutex> g(g_mu);
   g_kdents[dir][name] = 0;
+}
+
+/**
+ * Note that the kernel holds no usable dentry for a name this daemon just
+ * unlinked or removed. On a successful FUSE unlink or rmdir the kernel
+ * zeroes the dentry's timeout (fuse_invalidate_entry_cache), so its next use
+ * of the name asks us again whatever happens meanwhile: invalidating it
+ * changes nothing. Every revoke of the name that reaches us before another
+ * reply gives the kernel a dentry for it -- our own unlink's echo, deferred
+ * or not, above all -- is then acked without taking the directory's kernel
+ * lock (held by this node's next unlink there) and without the parent
+ * attribute invalidation the kernel does for each entry it drops, which
+ * cost the next unlink a getattr of the directory (#1481).
+ * Call with the change's DirOp still held, before the reply.
+ * @param dir the directory
+ * @param name the name
+ */
+void ForgetKernelName(fuse_ino_t dir, const char *name) {
+  std::lock_guard<std::mutex> g(g_mu);
+  auto k = g_kdents.find(dir);
+  if (k != g_kdents.end()) k->second.erase(name);
 }
 
 /**
@@ -2478,7 +2501,7 @@ void Unlink(fuse_req_t req, fuse_ino_t parent, const char *name) {
                               g_multi ? hfs::kMaxDaemonLeaseMs : 0);
   t.Wait();
   if (t->GetReturnCode() == 0) {
-    NoteKernelName(parent, name);
+    ForgetKernelName(parent, name);
     hfs::LeaseGrants g;
     if (g_multi && hfs::DecodeLeaseGrants(t->grants_.str(), &g)) {
       cg.Adopt(g, 0, &op);
@@ -2495,7 +2518,7 @@ void Rmdir(fuse_req_t req, fuse_ino_t parent, const char *name) {
   DirOp op(parent);
   auto t = g_cfs->AsyncRmdir(path);
   t.Wait();
-  if (t->GetReturnCode() == 0) NoteKernelName(parent, name);
+  if (t->GetReturnCode() == 0) ForgetKernelName(parent, name);
   fuse_reply_err(req, Errno(t->GetReturnCode()));
 }
 
