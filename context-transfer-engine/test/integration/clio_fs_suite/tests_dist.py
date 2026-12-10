@@ -236,22 +236,22 @@ def t_attr_ack_third_store(ctx):
   if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
     raise TestUnsupported('hook in hash_fs only')
   n = len(ctx.hosts)
-  writer, observer = 0, 1
-  others = [i for i in range(n) if i not in (writer, observer)]
-  noise = [others[0], others[-1]]  # the same node twice on 3 nodes
   d = ctx.p('ats')
-  ctx.ok(writer, 'mkdir', path=d)
-  path, ino = None, 0
-  for k in range(64):  # a home on neither the writer nor the observer
-    cand = f'{d}/f{k}'
-    ctx.ok(writer, 'write_file', path=cand, size=10, seed=k)
-    ino = ctx.ok(writer, 'stat', path=cand)['ino']
-    home = (ino >> 32) & 0xFFFF if (ino >> 32) & 0xC0000000 else None
-    if home is not None and home not in (writer, observer):
-      path = cand
-      break
-  if path is None:
-    raise TestUnsupported('no candidate file homed away from both nodes')
+  ctx.ok(0, 'mkdir', path=d)
+  path = f'{d}/f'
+  ctx.ok(0, 'write_file', path=path, size=10, seed=1)
+  ino = ctx.ok(0, 'stat', path=path)['ino']
+  if not (ino >> 32) & 0xC0000000:
+    raise TestUnsupported(f'inode number {ino} carries no home')
+  home = (ino >> 32) & 0xFFFF
+  # The writer and the observer are both away from the home, so both get
+  # the change by push; the chmods come from the other nodes.
+  away = [i for i in range(n) if i != home]
+  writer, observer = away[0], away[1]
+  noise = [i for i in range(n) if i not in (writer, observer)]
+  noise = [noise[0], noise[-1]]  # the same node twice on 3 nodes
+  ctx.note(f'file homed on node{home}: writer node{writer}, observer '
+           f'node{observer}, chmods from nodes {noise}')
   delay_us = 600000
   for h in ctx.hosts:
     ctx.cl.arm_inode_flush_delay(h, ino, delay_us)
