@@ -366,12 +366,12 @@ std::string ListFederationsText(unsigned port, const fs::path &out) {
                      std::istreambuf_iterator<char>());
 }
 
-TEST_CASE("Federation - compose files and the journal survive a restart",
-          "[federation][journal]") {
+TEST_CASE("Federation - compose files; the pool log keeps federations",
+          "[federation][persist]") {
   constexpr unsigned kMainPort = 10780;
   constexpr unsigned kFedPort = 10790;
   constexpr clio::run::FederationId kFedId = 5;
-  const fs::path work = fs::temp_directory_path() / "federation_journal_test";
+  const fs::path work = fs::temp_directory_path() / "federation_persist_test";
   fs::remove_all(work);
   fs::create_directories(work);
   setenv("CLIO_WAIT_SERVER", "20", 1);
@@ -435,17 +435,33 @@ TEST_CASE("Federation - compose files and the journal survive a restart",
            f->exec_port_ == kFedPort;
   };
 
+  // The federation is a record in the pool log (the restart registry), so
+  // it is listed with the restartable pools, without a running runtime.
+  REQUIRE(RunCliTimed({"compose", "list", "--restartable"}, 60,
+                      (work / "restartable.txt").string()) == 0);
+  {
+    std::ifstream in(work / "restartable.txt");
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    HIPRINT("compose list --restartable:\n{}", text);
+    REQUIRE(text.find("federation jb  (fed_id=5, 127.0.0.1:" +
+                      std::to_string(kFedPort)) != std::string::npos);
+  }
+
   // Crash MAIN (SIGKILL: no shutdown path runs) and start it recovering:
-  // the journal brings the federation back.
-  if (main_server.Pid() > 0) kill(main_server.Pid(), SIGKILL);
-  main_server.Stop();
-  REQUIRE(main_server.Start(kMainPort, "127.0.0.1", false, false,
-                            /*recover=*/true));
-  REQUIRE(main_server.WaitForReady());
-  listed = ListFederationsText(kMainPort, list_out);
-  HIPRINT("after recovering restart:\n{}", listed);
-  REQUIRE(listed.find("5\tjb\t127.0.0.1:" + std::to_string(kFedPort)) !=
-          std::string::npos);
+  // the pool log brings the federation back. Twice: the first recovering
+  // start compacts the pool log, and the federation must survive that.
+  for (int round = 1; round <= 2; ++round) {
+    if (main_server.Pid() > 0) kill(main_server.Pid(), SIGKILL);
+    main_server.Stop();
+    REQUIRE(main_server.Start(kMainPort, "127.0.0.1", false, false,
+                              /*recover=*/true));
+    REQUIRE(main_server.WaitForReady());
+    listed = ListFederationsText(kMainPort, list_out);
+    HIPRINT("after recovering restart {}:\n{}", round, listed);
+    REQUIRE(listed.find("5\tjb\t127.0.0.1:" + std::to_string(kFedPort)) !=
+            std::string::npos);
+  }
   RunCliTimed({"compose", "start", pools_only}, 60);  // pool, if not back
   // The restored entry routes: one client for the whole test (a client is
   // initialized once per process).

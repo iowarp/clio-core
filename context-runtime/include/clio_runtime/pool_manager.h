@@ -493,6 +493,14 @@ class PoolManager {
   void LogPool(bool add, const PoolLogEntry &e);
 
   /**
+   * Record a federation (issue #270) in the same pool log, so a recovering
+   * start restores it with the pools. A later record for the same id
+   * replaces an earlier one.
+   * @param f the federation as registered (or as edited)
+   */
+  void LogFederation(const FederationInfo &f);
+
+  /**
    * The live entries of this node's pool log, in creation order (a pool may
    * need one created before it, e.g. an array's member disks), compacting
    * the log to that set.
@@ -500,9 +508,15 @@ class PoolManager {
    */
   std::vector<PoolLogEntry> LoadPoolLog();
 
-  /** Read the live entries of a pool log file without compacting it.
-   *  @param path the log file  @return live entries */
-  static std::vector<PoolLogEntry> ReadPoolLogFile(const std::string &path);
+  /**
+   * Read the live entries of a pool log file without compacting it.
+   * @param path the log file
+   * @param feds if non-null, filled with the live federation records,
+   *        ordered by id
+   * @return live pool entries
+   */
+  static std::vector<PoolLogEntry> ReadPoolLogFile(
+      const std::string &path, std::vector<FederationInfo> *feds = nullptr);
 
   /** Forget every durable pool of this node and its address-table WAL: a
    *  fresh (`start --fresh`) start begins a new cluster lifetime. */
@@ -510,13 +524,6 @@ class PoolManager {
 
   /** @return path of this node's pool log. */
   std::string PoolLogPath() const;
-
-  /**
-   * fsync a file and the directory holding it, so its contents and name
-   * survive power loss. Best effort; failures are logged.
-   * @param path the file
-   */
-  static void SyncFileAndDirectory(const std::string &path);
 
   /** While true, pools being created are re-creations from the pool log:
    *  their containers take the Restart() path and are not logged again. */
@@ -530,6 +537,8 @@ class PoolManager {
     std::chrono::steady_clock::time_point start_;  /**< when it began */
     PoolId pool_id_;  /**< set once known (SetCreatingPoolId); null before */
   };
+  /** Serializes appends to, and the compaction of, the pool log. */
+  std::mutex pool_log_mu_;
   mutable std::mutex creates_mu_;  /**< guards creates_ and next_create_ */
   std::unordered_map<u64, CreateInProgress> creates_;  /**< by handle */
   u64 next_create_ = 1;  /**< next BeginCreate handle */

@@ -525,13 +525,13 @@ if(CLIO_CORE_ENABLE_TESTS)
     COMMAND clio_run_federation_test "[cli]"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
-  # Compose federations: and the journal across a crash + recovering start.
+  # Compose federations: and the pool log keeping them across crashes.
   add_test(
-    NAME cr_cli_federation_journal
-    COMMAND clio_run_federation_test "[journal]"
+    NAME cr_cli_federation_persist
+    COMMAND clio_run_federation_test "[persist]"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
-  set_tests_properties(cr_cli_federation cr_cli_federation_journal PROPERTIES
+  set_tests_properties(cr_cli_federation cr_cli_federation_persist PROPERTIES
     ENVIRONMENT "${_cli_live_env}"
     RESOURCE_LOCK "clio_runtime"
     TIMEOUT 180

@@ -46,6 +46,7 @@
 #include "clio_runtime/viz/viz_server.h"
 
 #include <algorithm>
+#include <map>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -1663,9 +1664,14 @@ void SyncFileAndDir(const std::string &path) {
   (void)path;
 #endif
 }
-/** Write one record: [u8 op][u8 compose][PoolId][name][chimod][params]. */
+/** Pool log record kinds (the record's first byte). */
+constexpr uint8_t kLogPoolRemove = 0;
+constexpr uint8_t kLogPoolAdd = 1;
+constexpr uint8_t kLogFederation = 2;  // issue #270
+
+/** Write one pool record: [u8 op][u8 compose][PoolId][name][chimod][params]. */
 void PutRecord(std::ofstream &o, bool add, const PoolManager::PoolLogEntry &e) {
-  const uint8_t op = add ? 1 : 0;
+  const uint8_t op = add ? kLogPoolAdd : kLogPoolRemove;
   const uint8_t compose = e.compose ? 1 : 0;
   o.write(reinterpret_cast<const char *>(&op), sizeof(op));
   o.write(reinterpret_cast<const char *>(&compose), sizeof(compose));
@@ -1674,11 +1680,16 @@ void PutRecord(std::ofstream &o, bool add, const PoolManager::PoolLogEntry &e) {
   PutStr(o, e.chimod_name);
   PutStr(o, e.chimod_params);
 }
-}  // namespace
-
-void PoolManager::SyncFileAndDirectory(const std::string &path) {
-  SyncFileAndDir(path);
+/** Write one federation record: [u8 2][u32 id][u32 port][name][addr]. */
+void PutFederationRecord(std::ofstream &o, const FederationInfo &f) {
+  o.write(reinterpret_cast<const char *>(&kLogFederation),
+          sizeof(kLogFederation));
+  o.write(reinterpret_cast<const char *>(&f.id), sizeof(f.id));
+  o.write(reinterpret_cast<const char *>(&f.port), sizeof(f.port));
+  PutStr(o, f.name);
+  PutStr(o, f.addr);
 }
+}  // namespace
 
 std::string PoolManager::PoolLogPath() const {
   auto *config_manager = CLIO_CONFIG_MANAGER;
@@ -1689,6 +1700,7 @@ std::string PoolManager::PoolLogPath() const {
 
 void PoolManager::LogPool(bool add, const PoolLogEntry &e) {
   if (CLIO_CONFIG_MANAGER == nullptr) return;
+  std::lock_guard<std::mutex> lk(pool_log_mu_);
   const std::string path = PoolLogPath();
   std::error_code ec;
   std::filesystem::create_directories(
@@ -1707,15 +1719,48 @@ void PoolManager::LogPool(bool add, const PoolLogEntry &e) {
   SyncFileAndDir(path);
 }
 
+void PoolManager::LogFederation(const FederationInfo &f) {
+  if (CLIO_CONFIG_MANAGER == nullptr) return;
+  std::lock_guard<std::mutex> lk(pool_log_mu_);
+  const std::string path = PoolLogPath();
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(path).parent_path(), ec);
+  {
+    std::ofstream ofs(path, std::ios::binary | std::ios::app);
+    if (!ofs.is_open()) {
+      HLOG(kError, "PoolManager: cannot open pool log {}; federation '{}' "
+           "will be forgotten at the next restart", path, f.name);
+      return;
+    }
+    PutFederationRecord(ofs, f);
+  }
+  SyncFileAndDir(path);
+}
+
 std::vector<PoolManager::PoolLogEntry> PoolManager::ReadPoolLogFile(
-    const std::string &path) {
+    const std::string &path, std::vector<FederationInfo> *feds) {
   std::vector<PoolLogEntry> live;
+  std::map<FederationId, FederationInfo> fed_live;
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs.is_open()) return live;
   while (true) {
     uint8_t op = 0, compose = 0;
     PoolLogEntry e;
     if (!ifs.read(reinterpret_cast<char *>(&op), sizeof(op))) break;
+    if (op == kLogFederation) {
+      FederationInfo f;
+      if (!ifs.read(reinterpret_cast<char *>(&f.id), sizeof(f.id)) ||
+          !ifs.read(reinterpret_cast<char *>(&f.port), sizeof(f.port)) ||
+          !GetStr(ifs, &f.name) || !GetStr(ifs, &f.addr)) {
+        break;  // torn tail
+      }
+      fed_live[f.id] = std::move(f);
+      continue;
+    }
+    if (op != kLogPoolAdd && op != kLogPoolRemove) {
+      break;  // unknown record (a newer runtime's): stop, as at a torn tail
+    }
     if (!ifs.read(reinterpret_cast<char *>(&compose), sizeof(compose)) ||
         !ifs.read(reinterpret_cast<char *>(&e.pool_id), sizeof(e.pool_id)) ||
         !GetStr(ifs, &e.pool_name) || !GetStr(ifs, &e.chimod_name) ||
@@ -1728,20 +1773,28 @@ std::vector<PoolManager::PoolLogEntry> PoolManager::ReadPoolLogFile(
                              return x.pool_id == e.pool_id;
                            });
     if (it != live.end()) live.erase(it);
-    if (op == 1) live.push_back(std::move(e));
+    if (op == kLogPoolAdd) live.push_back(std::move(e));
+  }
+  if (feds != nullptr) {
+    feds->clear();
+    for (auto &kv : fed_live) feds->push_back(std::move(kv.second));
   }
   return live;
 }
 
 std::vector<PoolManager::PoolLogEntry> PoolManager::LoadPoolLog() {
   if (CLIO_CONFIG_MANAGER == nullptr) return {};
+  std::lock_guard<std::mutex> lk(pool_log_mu_);
   const std::string path = PoolLogPath();
-  std::vector<PoolLogEntry> live = ReadPoolLogFile(path);
+  std::vector<FederationInfo> feds;
+  std::vector<PoolLogEntry> live = ReadPoolLogFile(path, &feds);
   if (!std::filesystem::exists(path)) return live;
   const std::string tmp = path + ".tmp";
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     for (const auto &e : live) PutRecord(ofs, true, e);
+    // Compaction keeps the federations (one record each) too.
+    for (const auto &f : feds) PutFederationRecord(ofs, f);
   }
   // The compacted copy must be on disk before it replaces the log: renamed
   // over it unsynced, a power loss could leave an empty log (every pool

@@ -470,20 +470,18 @@ bool RuntimeManager::ServerInit() {
     pool_manager->ClearPoolLog();
   }
 
-  // Federations (issue #270): a recovering start restores the registry from
-  // its journal, a fresh one forgets it (like the pool log). Then the
-  // config's own `federations:` section is applied on top, so editing the
-  // config and restarting updates them.
+  // Federations (issue #270) are records in the same pool log: a
+  // recovering start restores them (a fresh one just cleared the log, above).
+  // Then the config's own `federations:` section is applied on top, so
+  // editing the config and restarting updates them.
   if (!config_manager->IsEphemeral()) {
     auto *ipc = CLIO_IPC;
     if (is_restart_) {
-      const size_t n = ipc->LoadFederationLog();
+      const size_t n = ipc->RestoreFederations();
       if (n > 0) {
         HLOG(kInfo, "Restart: {} federation(s) back from {}", n,
-             ipc->FederationLogPath());
+             pool_manager->PoolLogPath());
       }
-    } else {
-      ipc->ClearFederationLog();
     }
     ipc->EnableFederationJournal();
     // An ephemeral runtime starts bare: it skips the config's federations

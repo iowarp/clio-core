@@ -845,27 +845,20 @@ class IpcManager {
   int ApplyFederation(const FederationInfo &info, FederationInfo *out,
                       std::string *err);
 
-  // Federation journal: every register/edit is appended (and fsynced) to
-  // <conf_dir>/wal/federations.<node>.<port>.bin, so the registry survives a
-  // restart. Keyed by port too: runtimes on one host share the conf dir and
-  // are all node 0 of their own cluster.
+  // Federations are recorded in this node's pool log (PoolManager::
+  // LogFederation) on every register/edit, so a recovering start restores
+  // them with the durable pools and `start --fresh` forgets them.
 
-  /** Start journaling register/edit calls (ServerInit; off in clients and
-   *  ephemeral runtimes). */
+  /** Start recording register/edit calls in the pool log (ServerInit; off
+   *  in clients and ephemeral runtimes). */
   void EnableFederationJournal() { fed_journal_enabled_ = true; }
 
-  /** @return path of this runtime's federation journal */
-  std::string FederationLogPath() const;
-
   /**
-   * Restore the registry from the journal (a recovering start), compacting
-   * it to one record per federation.
+   * Restore the registry from the pool log's federation records (a
+   * recovering start).
    * @return number of federations restored
    */
-  size_t LoadFederationLog();
-
-  /** Forget the journal (a `start --fresh` begins a new lifetime). */
-  void ClearFederationLog();
+  size_t RestoreFederations();
 
   /**
    * Look up a federation by id.
@@ -2200,8 +2193,8 @@ class IpcManager {
   mutable std::shared_mutex federations_mu_;
   /** Journal register/edit calls (see EnableFederationJournal). */
   bool fed_journal_enabled_ = false;
-  /** Append one federation record to the journal. Caller holds
-   *  federations_mu_ exclusively, so records land in registry order. */
+  /** Record one federation in the pool log. Caller holds federations_mu_
+   *  exclusively, so records land in registry order. */
   void JournalFederationLocked(const FederationInfo &info);
   /** Last-heard-from steady-clock ns per node id (see NoteHeardFrom). */
   static constexpr u64 kHeardSlots = 65536;

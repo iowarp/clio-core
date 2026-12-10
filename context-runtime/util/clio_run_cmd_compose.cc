@@ -219,21 +219,29 @@ int ComposeList(bool restartable) {
     cfg->Init();
     const std::filesystem::path wal = cfg->GetConfDir() + "/wal";
     std::error_code ec;
-    size_t n = 0;
+    size_t n = 0, n_feds = 0;
     for (const auto &f : std::filesystem::directory_iterator(wal, ec)) {
       const std::string name = f.path().filename().string();
       if (name.rfind("pools.", 0) != 0 || f.path().extension() != ".bin") {
         continue;
       }
+      std::vector<clio::run::FederationInfo> feds;
       for (const auto &e :
-           clio::run::PoolManager::ReadPoolLogFile(f.path().string())) {
+           clio::run::PoolManager::ReadPoolLogFile(f.path().string(), &feds)) {
         std::cout << "  " << e.pool_name << "  (pool_id=" << e.pool_id
                   << ", " << e.chimod_name << ", "
                   << (e.compose ? "compose" : "api") << ", " << name << ")\n";
         ++n;
       }
+      for (const auto &fed : feds) {
+        std::cout << "  federation " << fed.name << "  (fed_id=" << fed.id
+                  << ", " << fed.addr << ":" << fed.port << ", " << name
+                  << ")\n";
+        ++n_feds;
+      }
     }
     std::cout << "Restartable pools: " << n << "\n";
+    std::cout << "Restartable federations: " << n_feds << "\n";
     return 0;
   }
 

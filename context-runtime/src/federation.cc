@@ -42,8 +42,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <shared_mutex>
 
@@ -176,108 +174,26 @@ std::vector<FederationInfo> IpcManager::ListFederations() const {
   return all;
 }
 
-namespace {
-/** Journal record: [u8 kFedRecord][u32 id][u32 port][str name][str addr];
- *  a later record for the same id replaces the earlier one. */
-constexpr uint8_t kFedRecord = 1;
-
-void PutU32(std::ofstream &o, u32 v) {
-  o.write(reinterpret_cast<const char *>(&v), sizeof(v));
-}
-bool GetU32(std::ifstream &i, u32 *v) {
-  return static_cast<bool>(i.read(reinterpret_cast<char *>(v), sizeof(*v)));
-}
-void PutStr(std::ofstream &o, const std::string &v) {
-  PutU32(o, static_cast<u32>(v.size()));
-  o.write(v.data(), static_cast<std::streamsize>(v.size()));
-}
-bool GetStr(std::ifstream &i, std::string *v) {
-  u32 n = 0;
-  if (!GetU32(i, &n) || n > (1u << 20)) return false;  // torn or garbage
-  v->resize(n);
-  return n == 0 || static_cast<bool>(i.read(&(*v)[0], n));
-}
-void PutRecord(std::ofstream &o, const FederationInfo &f) {
-  o.write(reinterpret_cast<const char *>(&kFedRecord), sizeof(kFedRecord));
-  PutU32(o, f.id);
-  PutU32(o, f.port);
-  PutStr(o, f.name);
-  PutStr(o, f.addr);
-}
-}  // namespace
-
-std::string IpcManager::FederationLogPath() const {
-  auto *config = CLIO_CONFIG_MANAGER;
-  return config->GetConfDir() + "/wal/federations." +
-         std::to_string(GetNodeId()) + "." +
-         std::to_string(config->GetPort()) + ".bin";
-}
-
 void IpcManager::JournalFederationLocked(const FederationInfo &info) {
-  if (!fed_journal_enabled_ || CLIO_CONFIG_MANAGER == nullptr) return;
-  const std::string path = FederationLogPath();
-  std::error_code ec;
-  std::filesystem::create_directories(
-      std::filesystem::path(path).parent_path(), ec);
-  {
-    std::ofstream ofs(path, std::ios::binary | std::ios::app);
-    if (!ofs.is_open()) {
-      HLOG(kError,
-           "Federation journal {} cannot be opened; federation '{}' will be "
-           "forgotten at the next restart",
-           path, info.name);
-      return;
-    }
-    PutRecord(ofs, info);
-  }
-  // Registrations are rare; one made just before a power loss must not
-  // vanish at the next start.
-  PoolManager::SyncFileAndDirectory(path);
+  // Recorded in the pool log, the one registry a recovering start replays.
+  if (!fed_journal_enabled_ || CLIO_POOL_MANAGER == nullptr) return;
+  CLIO_POOL_MANAGER->LogFederation(info);
 }
 
-size_t IpcManager::LoadFederationLog() {
-  if (CLIO_CONFIG_MANAGER == nullptr) return 0;
-  const std::string path = FederationLogPath();
-  std::unordered_map<FederationId, FederationInfo> live;
-  {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) return 0;
-    while (true) {
-      uint8_t op = 0;
-      FederationInfo f;
-      if (!ifs.read(reinterpret_cast<char *>(&op), sizeof(op))) break;
-      if (op != kFedRecord || !GetU32(ifs, &f.id) || !GetU32(ifs, &f.port) ||
-          !GetStr(ifs, &f.name) || !GetStr(ifs, &f.addr)) {
-        break;  // torn tail from a crash mid-append
-      }
-      live[f.id] = std::move(f);
-    }
-  }
-  // Compact: one record per federation, synced before it replaces the log.
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-    for (const auto &kv : live) PutRecord(ofs, kv.second);
-  }
-  PoolManager::SyncFileAndDirectory(tmp);
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  if (!ec) PoolManager::SyncFileAndDirectory(path);
+size_t IpcManager::RestoreFederations() {
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  if (pool_manager == nullptr) return 0;
+  std::vector<FederationInfo> feds;
+  PoolManager::ReadPoolLogFile(pool_manager->PoolLogPath(), &feds);
   {
     std::unique_lock<std::shared_mutex> lk(federations_mu_);
-    for (auto &kv : live) federations_[kv.first] = kv.second;
+    for (const auto &f : feds) federations_[f.id] = f;
   }
-  for (const auto &kv : live) {
-    HLOG(kInfo, "Federation restored: id={} name={} addr={}:{}", kv.first,
-         kv.second.name, kv.second.addr, kv.second.port);
+  for (const auto &f : feds) {
+    HLOG(kInfo, "Federation restored: id={} name={} addr={}:{}", f.id, f.name,
+         f.addr, f.port);
   }
-  return live.size();
-}
-
-void IpcManager::ClearFederationLog() {
-  if (CLIO_CONFIG_MANAGER == nullptr) return;
-  std::error_code ec;
-  std::filesystem::remove(FederationLogPath(), ec);
+  return feds.size();
 }
 
 std::string IpcManager::GetFederationReturnAddr() const {
