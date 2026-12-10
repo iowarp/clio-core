@@ -220,6 +220,75 @@ def t_fstat_after_write(ctx):
     ctx.ok(0, 'rmtree', path=d, timeout=600)
 
 
+@test('xnode_attr_ack_third_store', 'dist', min_nodes=3, timeout=900)
+def t_attr_ack_third_store(ctx):
+  """A change is on every node caching the inode when it is acknowledged,
+  even when a third task ends up storing it (#1514). Each round three
+  changes of one file reach its home close together: chmods from two other
+  nodes around a utime from the writer. The first chmod's store is slow
+  (test hook), so the utime and the second chmod both wait on it; when it
+  ends, whichever looks first stores the utime's change. Right after the
+  utime returns, a fourth node -- one caching the inode -- must report its
+  mtime. Before the fix the utime could be acked while the other chmod was
+  still storing it, and that node then reported the old mtime."""
+  from suite import TestUnsupported
+  import threading
+  if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
+    raise TestUnsupported('hook in hash_fs only')
+  n = len(ctx.hosts)
+  writer, observer = 0, 1
+  others = [i for i in range(n) if i not in (writer, observer)]
+  noise = [others[0], others[-1]]  # the same node twice on 3 nodes
+  d = ctx.p('ats')
+  ctx.ok(writer, 'mkdir', path=d)
+  path, ino = None, 0
+  for k in range(64):  # a home on neither the writer nor the observer
+    cand = f'{d}/f{k}'
+    ctx.ok(writer, 'write_file', path=cand, size=10, seed=k)
+    ino = ctx.ok(writer, 'stat', path=cand)['ino']
+    home = (ino >> 32) & 0xFFFF if (ino >> 32) & 0xC0000000 else None
+    if home is not None and home not in (writer, observer):
+      path = cand
+      break
+  if path is None:
+    raise TestUnsupported('no candidate file homed away from both nodes')
+  delay_us = 600000
+  for h in ctx.hosts:
+    ctx.cl.arm_inode_flush_delay(h, ino, delay_us)
+  time.sleep(1.5)  # the hook reads its file every 0.5 s
+  stale, rounds = [], 30
+  try:
+    for r in range(rounds):
+      ctx.ok(observer, 'stat', path=path)  # caches the inode there
+      want = (1700000000 + r) * 10 ** 9
+      res = {}
+
+      def chmod(i, after_s, key):
+        time.sleep(after_s)
+        res[key] = ctx.a(i).call('chmod', timeout=60, path=path, mode=0o644)
+
+      ts = [threading.Thread(target=chmod, args=(noise[0], 0.0, 'c1')),
+            threading.Thread(target=chmod, args=(noise[1], 0.25, 'c2'))]
+      for t in ts:
+        t.start()
+      time.sleep(0.12)
+      ctx.ok(writer, 'utime', path=path, atime_ns=want, mtime_ns=want)
+      got = ctx.ok(observer, 'stat', path=path)['mtime_ns']
+      if got != want:
+        stale.append([r, got, want])
+      for t in ts:
+        t.join()
+      for key, v in res.items():
+        ctx.check(v.get('ok'), f'round {r}: chmod {key}: {v.get("err")}')
+  finally:
+    for h in ctx.hosts:
+      ctx.cl.disarm_inode_flush_delay(h)
+  ctx.metrics['stale_rounds'] = len(stale)
+  ctx.check(not stale, f'{len(stale)} of {rounds} utimes acked before node'
+                       f'{observer} (caching the inode) had them, e.g. '
+                       f'[round, mtime seen, mtime set] {stale[:4]}')
+
+
 def _dir_block_left(ctx, inos):
   """Directory-block blobs ('d.0') still stored for removed directories.
 
