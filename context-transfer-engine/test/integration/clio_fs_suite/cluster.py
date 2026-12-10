@@ -139,7 +139,7 @@ class Cluster:
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
                ssd_root=None, hdd_root=None, cache='write_back',
-               fs_backend='filesystem', replication='remote',
+               fs_backend='hash', replication='remote',
                runtime='separate'):
     self.hosts = list(hosts)
     # 'separate' (default): a clio_run daemon per node, the FUSE daemon its
@@ -156,11 +156,10 @@ class Cluster:
     # used for like-for-like benchmark comparisons. Node-loss tests (the
     # fault group) need 'remote'.
     self.replication = replication
-    # The namespace the mount serves: 'filesystem' (the filesystem module's
-    # pools, the default), 'single_fs' (one node: the namespace lives in
-    # the FUSE daemon over the core chain; no stream pool, no replication)
-    # or 'hash' (the hash_fs module in the filesystem module's place, served
-    # by the low-level FUSE backend; no shared memory).
+    # The filesystem chimod composed: 'hash' (hash_fs, the default),
+    # 'shm_hash' (shm_hashfs), 'single_fs' (one node; no stream pool, no
+    # replication) or 'shm_single' (shm_singlefs). The mount reaches it
+    # through GenericFs (CLIO_FS_POOL).
     self.fs_backend = fs_backend
     # single_fs: the pool the daemon's namespace stores into (the chain
     # top; set by write_config).
@@ -635,7 +634,7 @@ compose:
             'shm_hash': 'clio_cte_shm_hashfs',
             'single_fs': 'clio_cte_single_fs',
             'shm_single': 'clio_cte_shm_singlefs'}.get(
-                self.fs_backend, 'clio_cte_filesystem')
+                self.fs_backend, 'clio_cte_hash_fs')
 
   # -- per-node lifecycle --------------------------------------------------
   def log_path(self, host, what):

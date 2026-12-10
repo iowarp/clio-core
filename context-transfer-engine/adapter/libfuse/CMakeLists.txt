@@ -53,15 +53,11 @@ set(CLIO_FUSE3_INCLUDE_DIRS "${FUSE3_INCLUDE_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARY_DIRS "${FUSE3_LIBRARY_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARIES "${FUSE3_LIBRARIES}" CACHE INTERNAL "")
 
-# clio_cte_fuse (#1518): one FUSE front end for every filesystem chimod. It
-# links no filesystem module: GenericFs loads the client of whichever chimod
-# runs the pool (CLIO_FS_POOL), and every operation goes through that
-# client's clio::cte::fs::Filesystem interface. Linux only for now.
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(STATUS "clio_cte_fuse is built on Linux only")
-  return()
-endif()
-
+# clio_cte_fuse (#1518): one thin FUSE front end for every filesystem chimod
+# on Linux (libfuse 3), macOS (macFUSE) and Windows (WinFsp). It links no
+# filesystem module: GenericFs loads the client of whichever chimod runs the
+# pool (CLIO_FS_POOL), and every operation goes through that client's
+# clio::cte::fs::Filesystem interface.
 add_executable(clio_cte_fuse clio_cte_fuse.cc)
 target_include_directories(clio_cte_fuse PRIVATE
     ${FUSE3_INCLUDE_DIRS}

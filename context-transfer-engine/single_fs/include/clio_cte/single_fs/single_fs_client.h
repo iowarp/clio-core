@@ -145,6 +145,14 @@ class Client : public clio::run::ContainerClient,
   int ChmodPath(const std::string &path, uint32_t mode) override;
   int UtimensPath(const std::string &path, int64_t atime_ns,
                   int64_t mtime_ns) override;
+  int GetxattrPath(const std::string &path, const std::string &name,
+                   std::string *value) override;
+  int SetxattrPath(const std::string &path, const std::string &name,
+                   const std::string &value, int flags) override;
+  int ListxattrPath(const std::string &path,
+                    std::vector<std::string> *names) override;
+  int RemovexattrPath(const std::string &path,
+                      const std::string &name) override;
   int ReaddirPath(const std::string &path,
                   std::vector<std::string> *out) override;
   int StatPathInfo(const std::string &path,

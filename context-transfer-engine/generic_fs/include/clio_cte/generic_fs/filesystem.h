@@ -112,6 +112,33 @@ class CLIO_CTE_GFS_API Filesystem {
   /** Times in ns since the epoch; kFsTimeOmit leaves one unchanged. */
   virtual int UtimensPath(const std::string &path, int64_t atime_ns,
                           int64_t mtime_ns) = 0;
+
+  // Extended attributes: 0, or -1 with errno (ENODATA: no such attribute).
+  virtual int GetxattrPath(const std::string &path, const std::string &name,
+                           std::string *value) = 0;
+  /** flags: XATTR_CREATE / XATTR_REPLACE, or 0 for create-or-replace. */
+  virtual int SetxattrPath(const std::string &path, const std::string &name,
+                           const std::string &value, int flags) = 0;
+  virtual int ListxattrPath(const std::string &path,
+                            std::vector<std::string> *names) = 0;
+  virtual int RemovexattrPath(const std::string &path,
+                              const std::string &name) = 0;
+
+  /**
+   * Read [offset, offset + count) of an open file only if this process can
+   * serve it from memory it already holds (a cache), never from storage and
+   * never zero-filling what it does not hold: a cache tier over another file
+   * (the HDF5 VFD) must tell "not cached" from "a hole".
+   * @return count when served whole; -1 when not (not an error)
+   */
+  virtual FsSsize ReadResidentFd(int fd, void *buf, size_t count,
+                                 FsOff offset) {
+    (void)fd;
+    (void)buf;
+    (void)count;
+    (void)offset;
+    return -1;
+  }
 };
 
 }  // namespace clio::cte::fs

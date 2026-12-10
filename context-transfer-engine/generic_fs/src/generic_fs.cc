@@ -167,6 +167,43 @@ int GenericFs::UtimensPath(const std::string &raw_path, int64_t atime_ns,
            : -1;
 }
 
+int GenericFs::GetxattrPath(const std::string &raw_path,
+                            const std::string &name, std::string *value) {
+  Filesystem *f = Connected();
+  return f ? f->GetxattrPath(StripClioPrefix(raw_path), name, value) : -1;
+}
+
+int GenericFs::SetxattrPath(const std::string &raw_path,
+                            const std::string &name, const std::string &value,
+                            int flags) {
+  Filesystem *f = Connected();
+  return f ? f->SetxattrPath(StripClioPrefix(raw_path), name, value, flags)
+           : -1;
+}
+
+int GenericFs::ListxattrPath(const std::string &raw_path,
+                             std::vector<std::string> *names) {
+  Filesystem *f = Connected();
+  return f ? f->ListxattrPath(StripClioPrefix(raw_path), names) : -1;
+}
+
+int GenericFs::RemovexattrPath(const std::string &raw_path,
+                               const std::string &name) {
+  Filesystem *f = Connected();
+  return f ? f->RemovexattrPath(StripClioPrefix(raw_path), name) : -1;
+}
+
+FsSsize GenericFs::ReadResidentFd(int fd, void *buf, size_t count,
+                                  FsOff offset) {
+  Filesystem *f = fs_.load(std::memory_order_acquire);
+  return f ? f->ReadResidentFd(fd, buf, count, offset) : -1;
+}
+
+int GenericFs::StatPathInfo(const std::string &raw_path, FsStat *out) {
+  Filesystem *f = Connected();
+  return f ? f->StatPathInfo(StripClioPrefix(raw_path), out) : -1;
+}
+
 GenericFs *GetGenericFs() {
   // Never destroyed: interceptors run during static destruction.
   static GenericFs *g = new GenericFs();

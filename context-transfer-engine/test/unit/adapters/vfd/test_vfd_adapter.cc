@@ -55,7 +55,7 @@
 #include "clio_runtime/clio_runtime.h"
 #include "clio_runtime/bdev/bdev_client.h"
 #include "clio_cte/core/core_client.h"
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/generic_fs/generic_fs.h>
 #include "adapter/vfd/H5FDclio.h"
 #include "adapter/vfd/H5FDclio_compat.h"
 
@@ -1012,7 +1012,7 @@ int main() {
     struct stat nst;
     CHECK(::stat(kNativeDel, &nst) == 0, "14: native file exists before delete");
     struct stat cst;
-    CHECK(CLIO_CFS_CLIENT->StatPath(kClioDel, &cst) == 0,
+    CHECK(CLIO_GENERIC_FS->StatPath(kClioDel, &cst) == 0,
           "14: CTE cache tag exists before delete");
 
     // Delete through the VFD (drives H5FD__clio_del via H5Fdelete).
@@ -1031,7 +1031,7 @@ int main() {
     CHECK(reopened < 0, "14: deleted file no longer opens");
 
     // Postcondition (CLIO side): the CTE cache tag is gone, not orphaned.
-    CHECK(CLIO_CFS_CLIENT->StatPath(kClioDel, &cst) != 0,
+    CHECK(CLIO_GENERIC_FS->StatPath(kClioDel, &cst) != 0,
           "14: CTE cache tag removed after H5Fdelete (not orphaned)");
     std::printf("[vfd-suite] ok 14: del removes both native file and CTE tag\n");
   }

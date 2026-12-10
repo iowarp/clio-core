@@ -1,38 +1,126 @@
 /**
  * clio_cte_fuse: mount whichever CLIO filesystem is composed (#1518).
  *
- * The mount names no filesystem. GenericFs connects to the pool named by
- * CLIO_FS_POOL (or its default): it asks the runtime for the client library
- * of the chimod that runs that pool, loads it and casts it to
- * clio::cte::fs::Filesystem. Every FUSE operation below is a call on that
- * interface, so hash_fs, single_fs, shm_hashfs, shm_singlefs, or any future
- * filesystem chimod, is mounted by the same code.
+ * A thin FUSE front end over a portable filesystem. The mount names no
+ * filesystem: GenericFs connects to the pool named by CLIO_FS_POOL (or its
+ * default), asking the runtime for the client library of the chimod that
+ * runs that pool, loading it and casting it to clio::cte::fs::Filesystem.
+ * Every FUSE operation below is one call on that interface, so hash_fs,
+ * single_fs, shm_hashfs, shm_singlefs, or any future filesystem chimod, is
+ * mounted by the same code.
  *
  * This front end keeps no policy of its own: no data or metadata cache, no
  * chunking, no layout. The kernel's attribute and name caches are off
  * (timeouts of 0) and its page cache is dropped on every open, so each call
  * reaches the filesystem, which owns coherence and caching. A file written
- * through the mount is the same file the POSIX/STDIO/MPI-IO adapters see.
+ * through the mount is the same file the POSIX/STDIO/MPI-IO adapters and the
+ * HDF5 VFD see.
+ *
+ * Platforms: Linux (libfuse 3), macOS (macFUSE's libfuse 3, whose getattr,
+ * readdir, statfs and xattr callbacks take Darwin types) and Windows (WinFsp's
+ * FUSE 3 compatibility layer). The platform differences are confined to the
+ * "Platform" section; the operations are written once.
  */
 
+#ifndef FUSE_USE_VERSION
 #define FUSE_USE_VERSION 35
+#endif
 
 #include <fuse3/fuse.h>
 
 #include <errno.h>
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "clio_cte/generic_fs/generic_fs.h"
+
+// ===========================================================================
+// Platform
+// ===========================================================================
+#if defined(_WIN32)
+// WinFsp: its FUSE 3 layer declares its own fuse_* spellings of the POSIX
+// types and has no sys/stat.h S_IF* or UTIME_* values.
+using FuseStat = struct fuse_stat;
+using FuseOff = fuse_off_t;
+using FuseMode = fuse_mode_t;
+using FuseUid = fuse_uid_t;
+using FuseGid = fuse_gid_t;
+using FuseTimespec = struct fuse_timespec;
+using FuseStatvfs = struct fuse_statvfs;
+#ifndef S_IFMT
+#define S_IFMT 0170000
+#endif
+#ifndef S_IFDIR
+#define S_IFDIR 0040000
+#endif
+#ifndef S_IFREG
+#define S_IFREG 0100000
+#endif
+#ifndef S_IFLNK
+#define S_IFLNK 0120000
+#endif
+#ifndef UTIME_NOW
+#define UTIME_NOW ((1l << 30) - 1l)
+#endif
+#ifndef UTIME_OMIT
+#define UTIME_OMIT ((1l << 30) - 2l)
+#endif
+#ifndef O_ACCMODE
+#define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
+#endif
+#else  // POSIX
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/mount.h>  // struct statfs: macFUSE's statfs callback type
+#include <sys/param.h>
+#endif
+using FuseStat = struct stat;
+using FuseOff = off_t;
+using FuseMode = mode_t;
+using FuseUid = uid_t;
+using FuseGid = gid_t;
+using FuseTimespec = struct timespec;
+#ifdef __APPLE__
+using FuseStatvfs = struct statfs;
+#else
+using FuseStatvfs = struct statvfs;
+#endif
+#endif  // _WIN32
+
+// Linux spells these in <linux/fs.h>; elsewhere the kernel never asks.
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+// "No such attribute": ENODATA on Linux, ENOATTR on Darwin.
+#if defined(__APPLE__) && defined(ENOATTR)
+#define CLIO_ENOATTR ENOATTR
+#elif defined(ENODATA)
+#define CLIO_ENOATTR ENODATA
+#else
+#define CLIO_ENOATTR ENOENT
+#endif
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <fuse3/fuse_lowlevel.h>
+#include <sys/mount.h>
+#include <sys/uio.h>
+#endif
 
 namespace {
 
@@ -44,7 +132,13 @@ using clio::cte::fs::kFsTimeOmit;
 Filesystem *g_fs = nullptr;
 
 /** -errno of the last failed call (the interface returns -1 + errno). */
-int Err() { return errno != 0 ? -errno : -EIO; }
+int Err() {
+  const int e = errno != 0 ? errno : EIO;
+#ifdef __APPLE__
+  if (e == ENODATA) return -CLIO_ENOATTR;
+#endif
+  return -e;
+}
 
 /** Per-open state kept in fuse_file_info::fh. */
 struct Handle {
@@ -57,36 +151,47 @@ Handle *H(const fuse_file_info *fi) {
   return reinterpret_cast<Handle *>(static_cast<uintptr_t>(fi->fh));
 }
 
-void ToStat(const FsStat &in, struct stat *st) {
-  std::memset(st, 0, sizeof(*st));
-  st->st_dev = static_cast<dev_t>(in.st_dev);
-  st->st_ino = static_cast<ino_t>(in.st_ino);
-  st->st_mode = static_cast<mode_t>(in.st_mode);
-  st->st_nlink = static_cast<nlink_t>(in.st_nlink);
-  st->st_uid = static_cast<uid_t>(in.st_uid);
-  st->st_gid = static_cast<gid_t>(in.st_gid);
-  st->st_size = static_cast<off_t>(in.st_size);
-  st->st_blksize = static_cast<blksize_t>(in.st_blksize);
-  st->st_blocks = static_cast<blkcnt_t>(in.st_blocks);
-  st->st_atim.tv_sec = in.st_atime_ns / 1000000000;
-  st->st_atim.tv_nsec = in.st_atime_ns % 1000000000;
-  st->st_mtim.tv_sec = in.st_mtime_ns / 1000000000;
-  st->st_mtim.tv_nsec = in.st_mtime_ns % 1000000000;
-  st->st_ctim.tv_sec = in.st_ctime_ns / 1000000000;
-  st->st_ctim.tv_nsec = in.st_ctime_ns % 1000000000;
+int64_t NowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
 }
 
-int64_t TsNs(const timespec &ts) {
+template <typename TsT>
+void SetTs(TsT *ts, int64_t ns) {
+  ts->tv_sec = static_cast<decltype(ts->tv_sec)>(ns / 1000000000);
+  ts->tv_nsec = static_cast<decltype(ts->tv_nsec)>(ns % 1000000000);
+}
+
+void ToStat(const FsStat &in, FuseStat *st) {
+  std::memset(st, 0, sizeof(*st));
+  st->st_dev = static_cast<decltype(st->st_dev)>(in.st_dev);
+  st->st_ino = static_cast<decltype(st->st_ino)>(in.st_ino);
+  st->st_mode = static_cast<decltype(st->st_mode)>(in.st_mode);
+  st->st_nlink = static_cast<decltype(st->st_nlink)>(in.st_nlink);
+  st->st_uid = static_cast<decltype(st->st_uid)>(in.st_uid);
+  st->st_gid = static_cast<decltype(st->st_gid)>(in.st_gid);
+  st->st_size = static_cast<decltype(st->st_size)>(in.st_size);
+  st->st_blksize = static_cast<decltype(st->st_blksize)>(in.st_blksize);
+  st->st_blocks = static_cast<decltype(st->st_blocks)>(in.st_blocks);
+#if defined(__APPLE__)
+  SetTs(&st->st_atimespec, in.st_atime_ns);
+  SetTs(&st->st_mtimespec, in.st_mtime_ns);
+  SetTs(&st->st_ctimespec, in.st_ctime_ns);
+#else
+  SetTs(&st->st_atim, in.st_atime_ns);
+  SetTs(&st->st_mtim, in.st_mtime_ns);
+  SetTs(&st->st_ctim, in.st_ctime_ns);
+#endif
+}
+
+int64_t TsNs(const FuseTimespec &ts) {
   if (ts.tv_nsec == UTIME_OMIT) return kFsTimeOmit;
-  if (ts.tv_nsec == UTIME_NOW) {
-    timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    return static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
-  }
+  if (ts.tv_nsec == UTIME_NOW) return NowNs();
   return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
-// ---- operations ----------------------------------------------------------
+// ---- operations (written once for every platform) ------------------------
 
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   (void)conn;
@@ -98,15 +203,15 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   cfg->kernel_cache = 0;
   cfg->auto_cache = 0;
   // Connect after daemonizing: the runtime client's threads must live in
-  // the process that serves the mount.
-  // The pool may not exist yet when the mount starts with the runtime (its
-  // compose still running): retry for CLIO_FUSE_CONNECT_TIMEOUT seconds.
+  // the process that serves the mount. The pool may not exist yet when the
+  // mount starts with the runtime (its compose still running): retry for
+  // CLIO_FUSE_CONNECT_TIMEOUT seconds.
   const char *tv = std::getenv("CLIO_FUSE_CONNECT_TIMEOUT");
   const int timeout_s = (tv != nullptr && *tv != '\0') ? std::atoi(tv) : 60;
   for (int waited = 0;; ++waited) {
     g_fs = CLIO_GENERIC_FS->Connected();
     if (g_fs != nullptr || waited >= timeout_s) break;
-    sleep(1);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
   }
   if (g_fs == nullptr) {
     std::fprintf(stderr,
@@ -117,39 +222,20 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   return nullptr;
 }
 
-int GetAttr(const char *path, struct stat *st, fuse_file_info *fi) {
+int GetAttrStat(const char *path, FuseStat *st, fuse_file_info *fi) {
   FsStat s;
   errno = 0;
-  int rc = (fi != nullptr && fi->fh != 0)
-               ? g_fs->StatFdInfo(H(fi)->fd, &s)
-               : g_fs->StatPathInfo(path, &s);
+  const int rc = (fi != nullptr && fi->fh != 0)
+                     ? g_fs->StatFdInfo(H(fi)->fd, &s)
+                     : g_fs->StatPathInfo(path, &s);
   if (rc != 0) return Err();
   ToStat(s, st);
   return 0;
 }
 
-int ReadDir(const char *path, void *buf, fuse_fill_dir_t filler, off_t off,
-            fuse_file_info *fi, fuse_readdir_flags flags) {
-  (void)off;
-  (void)fi;
-  (void)flags;
-  std::vector<std::string> names;
+int Mkdir(const char *path, FuseMode mode) {
   errno = 0;
-  if (g_fs->ReaddirPath(path, &names) != 0) return Err();
-  filler(buf, ".", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
-  filler(buf, "..", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
-  for (const auto &n : names) {
-    if (filler(buf, n.c_str(), nullptr, 0,
-               static_cast<fuse_fill_dir_flags>(0)) != 0) {
-      break;
-    }
-  }
-  return 0;
-}
-
-int Mkdir(const char *path, mode_t mode) {
-  errno = 0;
-  return g_fs->MkdirPath(path, mode) == 0 ? 0 : Err();
+  return g_fs->MkdirPath(path, static_cast<uint32_t>(mode)) == 0 ? 0 : Err();
 }
 
 int Rmdir(const char *path) {
@@ -188,27 +274,27 @@ int Readlink(const char *path, char *buf, size_t size) {
   return 0;
 }
 
-int Chmod(const char *path, mode_t mode, fuse_file_info *fi) {
+int Chmod(const char *path, FuseMode mode, fuse_file_info *fi) {
   (void)fi;
   errno = 0;
-  return g_fs->ChmodPath(path, mode) == 0 ? 0 : Err();
+  return g_fs->ChmodPath(path, static_cast<uint32_t>(mode)) == 0 ? 0 : Err();
 }
 
-int Chown(const char *path, uid_t uid, gid_t gid, fuse_file_info *fi) {
+int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
   (void)fi;
   // The interface has no chown: allow a no-op to the current owner (cp -p,
   // tar), refuse a real change.
   FsStat s;
   errno = 0;
   if (g_fs->StatPathInfo(path, &s) != 0) return Err();
-  if ((uid != static_cast<uid_t>(-1) && uid != s.st_uid) ||
-      (gid != static_cast<gid_t>(-1) && gid != s.st_gid)) {
+  if ((uid != static_cast<FuseUid>(-1) && uid != s.st_uid) ||
+      (gid != static_cast<FuseGid>(-1) && gid != s.st_gid)) {
     return -EPERM;
   }
   return 0;
 }
 
-int Truncate(const char *path, off_t size, fuse_file_info *fi) {
+int Truncate(const char *path, FuseOff size, fuse_file_info *fi) {
   errno = 0;
   const int rc = (fi != nullptr && fi->fh != 0)
                      ? g_fs->FtruncateFd(H(fi)->fd, size)
@@ -216,19 +302,15 @@ int Truncate(const char *path, off_t size, fuse_file_info *fi) {
   return rc == 0 ? 0 : Err();
 }
 
-int Utimens(const char *path, const timespec tv[2], fuse_file_info *fi) {
+int Utimens(const char *path, const FuseTimespec tv[2], fuse_file_info *fi) {
   (void)fi;
-  timespec now[2];
-  if (tv == nullptr) {
-    now[0].tv_nsec = UTIME_NOW;
-    now[1].tv_nsec = UTIME_NOW;
-    tv = now;
-  }
+  const int64_t a = tv != nullptr ? TsNs(tv[0]) : NowNs();
+  const int64_t m = tv != nullptr ? TsNs(tv[1]) : NowNs();
   errno = 0;
-  return g_fs->UtimensPath(path, TsNs(tv[0]), TsNs(tv[1])) == 0 ? 0 : Err();
+  return g_fs->UtimensPath(path, a, m) == 0 ? 0 : Err();
 }
 
-int OpenWith(const char *path, int flags, mode_t mode, fuse_file_info *fi) {
+int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   errno = 0;
   const int fd = g_fs->OpenFd(path, flags, static_cast<int>(mode));
   if (fd < 0) return Err();
@@ -244,11 +326,11 @@ int Open(const char *path, fuse_file_info *fi) {
   return OpenWith(path, fi->flags, 0, fi);
 }
 
-int CreateFile(const char *path, mode_t mode, fuse_file_info *fi) {
+int CreateFile(const char *path, FuseMode mode, fuse_file_info *fi) {
   return OpenWith(path, fi->flags | O_CREAT, mode, fi);
 }
 
-int Read(const char *path, char *buf, size_t size, off_t off,
+int Read(const char *path, char *buf, size_t size, FuseOff off,
          fuse_file_info *fi) {
   (void)path;
   errno = 0;
@@ -256,7 +338,7 @@ int Read(const char *path, char *buf, size_t size, off_t off,
   return n < 0 ? Err() : static_cast<int>(n);
 }
 
-int Write(const char *path, const char *buf, size_t size, off_t off,
+int Write(const char *path, const char *buf, size_t size, FuseOff off,
           fuse_file_info *fi) {
   (void)path;
   Handle *h = H(fi);
@@ -295,19 +377,139 @@ int Release(const char *path, fuse_file_info *fi) {
   return 0;
 }
 
-int Statfs(const char *path, struct statvfs *sv) {
+int SetXattr(const char *path, const char *name, const char *value,
+             size_t size, int flags) {
+  errno = 0;
+  return g_fs->SetxattrPath(path, name, std::string(value, size), flags) == 0
+             ? 0
+             : Err();
+}
+
+int GetXattr(const char *path, const char *name, char *value, size_t size) {
+  std::string v;
+  errno = 0;
+  if (g_fs->GetxattrPath(path, name, &v) != 0) return Err();
+  if (size == 0) return static_cast<int>(v.size());
+  if (v.size() > size) return -ERANGE;
+  std::memcpy(value, v.data(), v.size());
+  return static_cast<int>(v.size());
+}
+
+int ListXattr(const char *path, char *list, size_t size) {
+  std::vector<std::string> names;
+  errno = 0;
+  if (g_fs->ListxattrPath(path, &names) != 0) return Err();
+  size_t total = 0;
+  for (const auto &n : names) total += n.size() + 1;
+  if (size == 0) return static_cast<int>(total);
+  if (total > size) return -ERANGE;
+  char *p = list;
+  for (const auto &n : names) {
+    std::memcpy(p, n.c_str(), n.size() + 1);
+    p += n.size() + 1;
+  }
+  return static_cast<int>(total);
+}
+
+int RemoveXattr(const char *path, const char *name) {
+  errno = 0;
+  return g_fs->RemovexattrPath(path, name) == 0 ? 0 : Err();
+}
+
+int Statfs(const char *path, FuseStatvfs *sv) {
   (void)path;
   std::memset(sv, 0, sizeof(*sv));
   sv->f_bsize = 1 << 20;
-  sv->f_frsize = 1 << 20;
   sv->f_blocks = 1ull << 30;
   sv->f_bfree = 1ull << 30;
   sv->f_bavail = 1ull << 30;
   sv->f_files = 1ull << 32;
   sv->f_ffree = 1ull << 32;
+#ifdef __APPLE__
+  sv->f_iosize = 1 << 20;  // Darwin's statfs: no f_frsize / f_namemax
+#else
+  sv->f_frsize = 1 << 20;
   sv->f_namemax = 255;
+#endif
   return 0;
 }
+
+/** The names of a directory, "." and ".." first; emit(name) each. */
+template <typename EmitFn>
+int ListDir(const char *path, EmitFn emit) {
+  std::vector<std::string> names;
+  errno = 0;
+  if (g_fs->ReaddirPath(path, &names) != 0) return Err();
+  if (emit(".") != 0 || emit("..") != 0) return 0;
+  for (const auto &n : names) {
+    if (emit(n.c_str()) != 0) break;
+  }
+  return 0;
+}
+
+// ---- callback shapes that differ by platform ------------------------------
+#ifdef __APPLE__
+// macFUSE: getattr and readdir carry a fuse_darwin_attr, and the xattr
+// callbacks a resource-fork position (only 0 is meaningful here).
+void ToDarwinAttr(const FuseStat &st, struct fuse_darwin_attr *a) {
+  std::memset(a, 0, sizeof(*a));
+  a->ino = st.st_ino;
+  a->mode = st.st_mode;
+  a->nlink = st.st_nlink;
+  a->uid = st.st_uid;
+  a->gid = st.st_gid;
+  a->size = st.st_size;
+  a->blocks = st.st_blocks;
+  a->blksize = st.st_blksize;
+  a->atimespec = st.st_atimespec;
+  a->mtimespec = st.st_mtimespec;
+  a->ctimespec = st.st_ctimespec;
+}
+
+int GetAttr(const char *path, struct fuse_darwin_attr *attr,
+            fuse_file_info *fi) {
+  FuseStat st;
+  const int rc = GetAttrStat(path, &st, fi);
+  if (rc == 0) ToDarwinAttr(st, attr);
+  return rc;
+}
+
+int ReadDir(const char *path, void *buf, fuse_darwin_fill_dir_t filler,
+            FuseOff off, fuse_file_info *fi, fuse_readdir_flags flags) {
+  (void)off;
+  (void)fi;
+  (void)flags;
+  return ListDir(path, [&](const char *n) {
+    return filler(buf, n, nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
+  });
+}
+
+int SetXattrDarwin(const char *path, const char *name, const char *value,
+                   size_t size, int flags, uint32_t position) {
+  if (position != 0) return -EINVAL;
+  return SetXattr(path, name, value, size, flags);
+}
+
+int GetXattrDarwin(const char *path, const char *name, char *value,
+                   size_t size, uint32_t position) {
+  if (position != 0) return -EINVAL;
+  return GetXattr(path, name, value, size);
+}
+#else
+int GetAttr(const char *path, FuseStat *st, fuse_file_info *fi) {
+  return GetAttrStat(path, st, fi);
+}
+
+int ReadDir(const char *path, void *buf, fuse_fill_dir_t filler, FuseOff off,
+            fuse_file_info *fi, fuse_readdir_flags flags) {
+  (void)off;
+  (void)fi;
+  (void)flags;
+  return ListDir(path, [&](const char *n) {
+    return filler(buf, n, nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
+  });
+}
+#endif
 
 fuse_operations MakeOps() {
   fuse_operations ops;
@@ -333,12 +535,126 @@ fuse_operations MakeOps() {
   ops.fsync = Fsync;
   ops.release = Release;
   ops.statfs = Statfs;
+#ifdef __APPLE__
+  ops.setxattr = SetXattrDarwin;
+  ops.getxattr = GetXattrDarwin;
+#else
+  ops.setxattr = SetXattr;
+  ops.getxattr = GetXattr;
+#endif
+  ops.listxattr = ListXattr;
+  ops.removexattr = RemoveXattr;
   return ops;
 }
+
+// ---- mounting ---------------------------------------------------------------
+
+/** FUSE worker threads when CLIO_FUSE_MAX_THREADS is unset. */
+constexpr unsigned kDefaultMaxThreads = 64;
+
+/**
+ * argv for fuse_main plus the mount options every platform takes:
+ * default_permissions (the kernel checks mode bits; CLIO_FUSE_PERMISSIONS=0
+ * turns it off) and, on libfuse >= 3.12, the worker cap (libfuse's default
+ * of 10 serializes many-rank jobs; CLIO_FUSE_MAX_THREADS overrides 64).
+ */
+std::vector<std::string> MountArgs(int argc, char *argv[]) {
+  std::vector<std::string> args(argv, argv + argc);
+  const char *perm = std::getenv("CLIO_FUSE_PERMISSIONS");
+  if (perm == nullptr || std::strcmp(perm, "0") != 0) {
+    args.emplace_back("-odefault_permissions");
+  }
+#if !defined(_WIN32) && !defined(__APPLE__) && \
+    FUSE_VERSION >= FUSE_MAKE_VERSION(3, 12)
+  const char *mt = std::getenv("CLIO_FUSE_MAX_THREADS");
+  const unsigned n = (mt != nullptr && *mt != '\0')
+                         ? static_cast<unsigned>(std::atoi(mt))
+                         : kDefaultMaxThreads;
+  if (n > 0) args.emplace_back("-omax_threads=" + std::to_string(n));
+#endif
+  return args;
+}
+
+#if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
+ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
+  return writev(fd, iov, count);
+}
+ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
+  return read(fd, buf, len);
+}
+
+/**
+ * Apptainer --fusemount hands the binary an opened /dev/fuse as its last
+ * argument ("/dev/fd/N") and mounts nothing itself: bind the fd at
+ * CLIO_CTE_FUSE_MOUNTPOINT and drive the protocol on it.
+ */
+int MainOnFd(int argc, char *argv[], int fd, const fuse_operations *ops) {
+  const char *mnt = std::getenv("CLIO_CTE_FUSE_MOUNTPOINT");
+  if (mnt == nullptr) {
+    std::fprintf(stderr,
+                 "clio_cte_fuse: got fd %d but CLIO_CTE_FUSE_MOUNTPOINT is "
+                 "not set\n", fd);
+    return 1;
+  }
+  char opts[256];
+  std::snprintf(opts, sizeof(opts),
+                "fd=%d,rootmode=040000,user_id=%u,group_id=%u", fd,
+                static_cast<unsigned>(getuid()),
+                static_cast<unsigned>(getgid()));
+  if (mount("nodev", mnt, "fuse", MS_NODEV | MS_NOSUID, opts) != 0) {
+    std::fprintf(stderr, "clio_cte_fuse: mount(%s) failed: %s\n", mnt,
+                 std::strerror(errno));
+    return 1;
+  }
+  fuse_args args = FUSE_ARGS_INIT(argc, argv);
+  fuse *f = fuse_new(&args, ops, sizeof(*ops), nullptr);
+  if (f == nullptr) {
+    fuse_opt_free_args(&args);
+    return 1;
+  }
+  static const fuse_custom_io io = {CustomWritev, CustomRead, nullptr,
+                                    nullptr};
+  // Resolved at run time: the build headers may be newer than the libfuse
+  // the binary runs against.
+  using CustomIoFn = int (*)(fuse_session *, const fuse_custom_io *, int);
+  auto custom_io = reinterpret_cast<CustomIoFn>(
+      dlsym(RTLD_DEFAULT, "fuse_session_custom_io"));
+  using LoopMtFn = int (*)(struct fuse *, struct fuse_loop_config *);
+  auto loop_mt =
+      reinterpret_cast<LoopMtFn>(dlsym(RTLD_DEFAULT, "fuse_loop_mt"));
+  int rc = 1;
+  if (custom_io == nullptr ||
+      custom_io(fuse_get_session(f), &io, fd) != 0) {
+    std::fprintf(stderr,
+                 "clio_cte_fuse: fuse_session_custom_io unavailable (needs "
+                 "libfuse 3.14+)\n");
+  } else if (loop_mt != nullptr) {
+    fuse_loop_config cfg = {};
+    cfg.clone_fd = 0;
+    cfg.max_idle_threads = 32;
+    rc = loop_mt(f, &cfg);
+  } else {
+    rc = fuse_loop(f);
+  }
+  fuse_destroy(f);
+  fuse_opt_free_args(&args);
+  return rc;
+}
+#endif
 
 }  // namespace
 
 int main(int argc, char *argv[]) {
-  const fuse_operations ops = MakeOps();
-  return fuse_main(argc, argv, &ops, nullptr);
+  static const fuse_operations ops = MakeOps();
+#if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
+  if (argc >= 2 && std::strncmp(argv[argc - 1], "/dev/fd/", 8) == 0) {
+    const int fd = std::atoi(argv[argc - 1] + 8);
+    if (fd >= 0) return MainOnFd(argc - 1, argv, fd, &ops);
+  }
+#endif
+  std::vector<std::string> args = MountArgs(argc, argv);
+  std::vector<char *> cargv;
+  for (auto &a : args) cargv.push_back(a.data());
+  cargv.push_back(nullptr);
+  return fuse_main(static_cast<int>(args.size()), cargv.data(), &ops, nullptr);
 }

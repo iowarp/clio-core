@@ -102,6 +102,16 @@ class CLIO_CTE_GFS_API GenericFs {
   int ChmodPath(const std::string &raw_path, uint32_t mode);
   int UtimensPath(const std::string &raw_path, int64_t atime_ns,
                   int64_t mtime_ns);
+  int GetxattrPath(const std::string &raw_path, const std::string &name,
+                   std::string *value);
+  int SetxattrPath(const std::string &raw_path, const std::string &name,
+                   const std::string &value, int flags);
+  int ListxattrPath(const std::string &raw_path,
+                    std::vector<std::string> *names);
+  int RemovexattrPath(const std::string &raw_path, const std::string &name);
+  FsSsize ReadResidentFd(int fd, void *buf, size_t count, FsOff offset);
+  /** stat(2) of a clio:: path as an FsStat. */
+  int StatPathInfo(const std::string &raw_path, FsStat *out);
 
   /** fstat(2) into the caller's own stat struct. */
   template <typename StatT>
@@ -141,7 +151,7 @@ class CLIO_CTE_GFS_API GenericFs {
   Filesystem *Connected();
 
   /** The pool used when CLIO_FS_POOL is unset. */
-  static constexpr const char *kDefaultPool = "clio_cte_filesystem";
+  static constexpr const char *kDefaultPool = "clio_cte_hash_fs";
 
   /** The pool GenericFs serves: CLIO_FS_POOL, else kDefaultPool. */
   static std::string PoolName();

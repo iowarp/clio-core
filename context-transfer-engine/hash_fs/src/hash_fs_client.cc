@@ -914,6 +914,108 @@ int Client::UtimensPath(const std::string &path, int64_t atime_ns,
 #undef NS_STAT_FAST_PATH
 #undef NS_FAST_PATH
 
+int Client::GetxattrPath(const std::string &path, const std::string &name,
+                         std::string *value) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncGetxattr(path, name);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  if (t->found_ != 1) {
+    errno = ENODATA;
+    return -1;
+  }
+  *value = t->value_.str();
+  return 0;
+}
+
+int Client::SetxattrPath(const std::string &path, const std::string &name,
+                         const std::string &value, int flags) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncSetxattr(path, name, value, static_cast<clio::run::u32>(flags));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::ListxattrPath(const std::string &path,
+                          std::vector<std::string> *names) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncListxattr(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  names->clear();
+  const std::string all = t->names_.str();  // NUL-terminated names
+  for (size_t i = 0; i < all.size();) {
+    const size_t end = all.find('\0', i);
+    const size_t stop = end == std::string::npos ? all.size() : end;
+    if (stop > i) names->emplace_back(all.substr(i, stop - i));
+    i = stop + 1;
+  }
+  return 0;
+}
+
+int Client::RemovexattrPath(const std::string &path, const std::string &name) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncRemovexattr(path, name);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+clio::cte::fs::FsSsize Client::ReadResidentFd(int fd, void *buf, size_t count,
+                                              clio::cte::fs::FsOff offset) {
+  if (count == 0 || offset < 0) return -1;
+  OpenFile of;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    auto it = fds_.find(fd);
+    if (it == fds_.end()) return -1;
+    of = it->second;
+  }
+  if (of.tag.IsNull()) return -1;
+  // Page by page from this node's shm cache segment; any page it does not
+  // hold whole refuses the read (no fill, no zeros).
+  char *dst = static_cast<char *>(buf);
+  clio::run::u64 cur = static_cast<clio::run::u64>(offset);
+  size_t done = 0;
+  while (done < count) {
+    const clio::run::u64 page_off = cur % kFsPageSize;
+    const clio::run::u64 len =
+        std::min<clio::run::u64>(kFsPageSize - page_off, count - done);
+    if (!data_cte_.TryGetCached(of.tag, PageName(cur), page_off, len,
+                                dst + done)) {
+      return -1;
+    }
+    done += len;
+    cur += len;
+  }
+  return static_cast<clio::cte::fs::FsSsize>(count);
+}
+
 int Client::CloseFd(int fd) {
   clio::run::u64 handle;
   {

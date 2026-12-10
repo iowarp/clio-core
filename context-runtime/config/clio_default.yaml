@@ -956,7 +956,7 @@ compose:
 
   # === Context Filesystem (CFS) ===
   # POSIX-style filesystem chimod that the libfuse / POSIX adapters drive. It
-  # sits at the canonical filesystem pool 560.0 (clio::cte::filesystem::
+  # sits at the canonical filesystem pool 560.0 (clio::cte::hash_fs::
   # kCfsPoolId) over the interposition chain at next_pool_id: paths map to CTE
   # tags and offsets to 1 MiB page-blobs, and every page rides the full chain
   # (indexer -> shm cache -> [compressor ->] write-back -> cores). The
@@ -997,14 +997,14 @@ compose:
   #                               for up to it (writes through this mount
   #                               never do). Costs up to N+1 MiB per open
   #                               handle being read sequentially.
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     # REQUIRED: the pool its pages go through (no default). Clients find
     # this filesystem by pool_name and learn this chain and the stream pool
     # from it. The POSIX / STDIO / MPI-IO interceptors serve the pool named by
-    # CLIO_FS_POOL (default clio_cte_filesystem), whichever filesystem chimod
+    # CLIO_FS_POOL (default clio_cte_hash_fs), whichever filesystem chimod
     # runs it (GenericFs::Create, #1509).
     next_pool_id: "568.0"               # chain top (shm cache) — see entries above
     # No metadata server. Names live in the inode table: each directory's
@@ -1088,7 +1088,7 @@ compose:
   # clio_cte_fuse mounts whichever filesystem pool is composed; it names no
   # filesystem and keeps no cache of its own. The adapters (POSIX, STDIO,
   # MPI-IO) reach the same pool the same way:
-  #   CLIO_FS_POOL=clio_cte_filesystem  the pool, by name or major.minor;
+  #   CLIO_FS_POOL=clio_cte_hash_fs     the pool, by name or major.minor;
   #                                     the runtime loads the client of the
   #                                     chimod that runs it
   #   CLIO_FUSE_CONNECT_TIMEOUT=60      seconds a mount waits for the pool

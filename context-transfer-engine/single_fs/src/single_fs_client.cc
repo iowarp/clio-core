@@ -697,6 +697,47 @@ int Client::UtimensPath(const std::string &path, int64_t atime_ns,
   return Fail(SetAttr(ino, mask, in, nullptr));
 }
 
+int Client::GetxattrPath(const std::string &path, const std::string &name,
+                         std::string *value) {
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  return Fail(GetXattr(ino, name, value));
+}
+
+int Client::SetxattrPath(const std::string &path, const std::string &name,
+                         const std::string &value, int flags) {
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  return Fail(SetXattr(ino, name, value, flags));
+}
+
+int Client::ListxattrPath(const std::string &path,
+                          std::vector<std::string> *names) {
+  u64 ino = 0;
+  int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  std::string all;
+  rc = ListXattr(ino, &all);
+  if (rc != 0) return Fail(rc);
+  names->clear();
+  for (size_t i = 0; i < all.size();) {
+    const size_t end = all.find('\0', i);
+    const size_t stop = end == std::string::npos ? all.size() : end;
+    if (stop > i) names->emplace_back(all.substr(i, stop - i));
+    i = stop + 1;
+  }
+  return 0;
+}
+
+int Client::RemovexattrPath(const std::string &path, const std::string &name) {
+  u64 ino = 0;
+  const int rc = Resolve(path, &ino, nullptr);
+  if (rc != 0) return Fail(rc);
+  return Fail(RemoveXattr(ino, name));
+}
+
 }  // namespace clio::cte::single_fs
 
 CLIO_CLIENT_CC(clio::cte::single_fs::Client)

@@ -5,11 +5,10 @@
 if(TARGET clio_cte_fuse)
   set(_fuse_cfg_dir ${CMAKE_CURRENT_SOURCE_DIR}/..)
   set(_fuse_cases
-      "hash_fs|cfs_adapter_config_hash_fs.yaml|clio_cte_hash_fs|clio_cte_hash_fs_client"
+      "hash_fs|cfs_adapter_config.yaml|clio_cte_hash_fs|clio_cte_hash_fs_client"
       "shm_hashfs|cfs_adapter_config_shm_hashfs.yaml|clio_cte_shm_hashfs|clio_cte_shm_hashfs_client"
       "single_fs|cfs_adapter_config_single_fs.yaml|clio_cte_single_fs|clio_cte_single_fs_client"
-      "shm_singlefs|cfs_adapter_config_shm_singlefs.yaml|clio_cte_shm_singlefs|clio_cte_shm_singlefs_client"
-      "filesystem|cfs_adapter_config.yaml|clio_cte_filesystem|clio_cte_filesystem_client")
+      "shm_singlefs|cfs_adapter_config_shm_singlefs.yaml|clio_cte_shm_singlefs|clio_cte_shm_singlefs_client")
   foreach(_case ${_fuse_cases})
     string(REPLACE "|" ";" _f "${_case}")
     list(GET _f 0 _name)

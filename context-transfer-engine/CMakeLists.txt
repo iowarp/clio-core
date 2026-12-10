@@ -86,8 +86,8 @@ else()
     message(STATUS "CTE: shm_singlefs disabled (needs CLIO_CTE_ENABLE_SINGLE_FS)")
 endif()
 
-# hash_fs chimod -- the distributed namespace (a copy of filesystem being
-# moved to the single_fs model; filesystem/hash.md section 8)
+# hash_fs chimod -- the distributed namespace, and GenericFs's default
+# filesystem pool
 option(CLIO_CTE_ENABLE_HASH_FS "Build the hash_fs chimod" ON)
 if(CLIO_CTE_ENABLE_HASH_FS)
     message(STATUS "CTE: building hash_fs chimod")
@@ -106,30 +106,14 @@ else()
     message(STATUS "CTE: shm_hashfs disabled (needs CLIO_CTE_ENABLE_HASH_FS)")
 endif()
 
-# Add the filesystem ChiMod (a filesystem interface over the CTE; the I/O
-# interceptors delegate to it). Default OFF while scaffolding (#552) so the
-# in-progress chimod can't break the default build; flip ON to develop it.
-option(CLIO_CTE_ENABLE_FILESYSTEM "Build the filesystem chimod (WIP, #552)" OFF)
-# The HDF5 VFD still links the filesystem chimod's client. The FUSE, POSIX,
-# STDIO and MPI-IO adapters link only GenericFs, but their tests also run
-# against a filesystem pool, so it stays on with any of them.
+# The I/O adapters (FUSE, POSIX, STDIO, MPI-IO, HDF5 VFD) link only GenericFs
+# and reach whichever filesystem chimod is composed. Their tests compose
+# hash_fs, the default pool (GenericFs::kDefaultPool).
 if((CLIO_CTE_ENABLE_FUSE_ADAPTER OR CLIO_CTE_ENABLE_POSIX_ADAPTER OR
     CLIO_CTE_ENABLE_STDIO_ADAPTER OR CLIO_CTE_ENABLE_MPIIO_ADAPTER OR
-    CLIO_CTE_ENABLE_VFD)
-   AND NOT CLIO_CTE_ENABLE_FILESYSTEM)
-    message(STATUS "CTE: enabling filesystem chimod (required by the I/O adapters)")
-    set(CLIO_CTE_ENABLE_FILESYSTEM ON CACHE BOOL
-        "Build the filesystem chimod (WIP, #552)" FORCE)
-endif()
-if(CLIO_CTE_ENABLE_FILESYSTEM)
-    if(NOT TARGET clio_cte_stream_runtime)
-        message(FATAL_ERROR "The filesystem chimod requires the stream chimod "
-                            "(-DCLIO_CTE_ENABLE_STREAM=ON)")
-    endif()
-    message(STATUS "CTE: building filesystem chimod")
-    add_subdirectory(filesystem)
-else()
-    message(STATUS "CTE: filesystem chimod disabled (use -DCLIO_CTE_ENABLE_FILESYSTEM=ON)")
+    CLIO_CTE_ENABLE_VFD) AND NOT CLIO_CTE_ENABLE_HASH_FS)
+    message(WARNING "CTE: the I/O adapters are enabled without hash_fs; "
+                    "compose another filesystem chimod and set CLIO_FS_POOL")
 endif()
 
 # Add the replication ChiMod (issue #886) — policy layer over the CTE core's

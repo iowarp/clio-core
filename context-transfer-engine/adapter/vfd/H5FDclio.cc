@@ -60,8 +60,8 @@
 #include "adapter/clio_require_runtime.h"
 #include "adapter/clio_coherence_stamp.h"
 #include "H5FDclio_trace.h"
-#include <clio_cte/filesystem/filesystem_client.h>
-#include "clio_cte/core/core_client.h"
+#include <clio_cte/generic_fs/generic_fs.h>
+#include "clio_ctp/util/logging.h"
 #include <clio_ctp/util/logging.h>
 #include <chrono>
 #include <cstdlib>
@@ -215,13 +215,9 @@ class H5FD__clio_QuietQuery {
 
 /* Whether the CTE cache tier can be compiled at all.
  *
- * The tier is driven through clio::cte::filesystem::Client's descriptor API
- * (OpenFd/PwriteFd/CloseFd/FtruncateFd/RemovePath), and that API is POSIX-only
- * upstream -- filesystem_client.h puts it inside `#if !defined(_WIN32)`
- * because it is specified in terms of ssize_t/off_t and POSIX descriptor
- * semantics. Until it is ported, the Windows build is native-only: the
- * authoritative on-disk file is written exactly as on every other platform,
- * and the cache tier is off.
+ * The tier is driven through GenericFs's descriptor API
+ * (OpenFd/PwriteFd/CloseFd/FtruncateFd/RemovePath) against whichever
+ * filesystem pool is composed (CLIO_FS_POOL; #1509).
  *
  * This is the same degradation the driver already applies at run time when the
  * CLIO runtime is unreachable (see H5FD__clio_cache_available below); on
@@ -462,7 +458,7 @@ static bool H5FD__clio_cache_available(void) {
      running (HDF5 reopens nothing, but H5FD__clio_del does open a FAPL path)
      must not attach to a client that is being torn down. */
   if (H5FDclio_exiting_g) return false;
-  static const bool available = clio::cte::core::CLIO_CTE_CLIENT_INIT();
+  static const bool available = CLIO_GENERIC_FS->Connected() != nullptr;
   return available;
 }
 
@@ -1026,7 +1022,7 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
   // lets query() advertise POSIX_COMPAT_HANDLE / DEFAULT_VFD_COMPATIBLE.
   // Refused rather than silently stripped, because HDF5 would keep the marked
   // name in its own bookkeeping even if we stripped it for open(2).
-  if (clio::cte::filesystem::HasClioPrefix(name)) {
+  if (clio::cte::fs::HasClioPrefix(name)) {
     H5FD_CLIO_ERROR("the clio:: prefix is not accepted by this driver; pass "
                     "the plain filesystem path (CLIO is selected by "
                     "HDF5_DRIVER=clio_vfd or H5Pset_fapl_clio, not by the "
@@ -1059,7 +1055,7 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
 #if H5FD_CLIO_HAVE_CACHE_TIER
   if (fa.cache_enabled) {
     int cache_flags = (o_flags & ~O_ACCMODE) | O_RDWR | O_CREAT;
-    fd = CLIO_CFS_CLIENT->OpenFd(name, cache_flags,
+    fd = CLIO_GENERIC_FS->OpenFd(name, cache_flags,
                                  H5FD_CLIO_POSIX_CREATE_MODE_RW);
     HLOG(kDebug, "");
   }
@@ -1087,19 +1083,19 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
       // still hands back a valid fd, so "the tier copy is empty" was an
       // assumption. Do it explicitly and check: if the previous file's pages
       // survive, marking the tier coherent would serve them.
-      if (CLIO_CFS_CLIENT->FtruncateFd(fd, 0) == 0) {
+      if (CLIO_GENERIC_FS->FtruncateFd(fd, 0) == 0) {
         tier_coherent = true;
       } else {
         cache_degraded = true;
       }
     } else {
       const std::string want = H5FD__clio_stamp_of(native_path.c_str());
-      auto got = CLIO_CFS_CLIENT->AsyncGetxattr(name, H5FD_CLIO_STAMP_XATTR);
-      got.Wait();
-      const bool have = got->GetReturnCode() == 0 && got->found_ == 1;
+      std::string got;
+      const bool have =
+          CLIO_GENERIC_FS->GetxattrPath(name, H5FD_CLIO_STAMP_XATTR, &got) == 0;
       // want.empty() means the file could not be stat'd: no verdict is
       // possible, so refuse rather than compare against nothing.
-      tier_coherent = have && !want.empty() && got->value_.str() == want;
+      tier_coherent = have && !want.empty() && got == want;
       if (!tier_coherent) {
         // Drop the cached copy and take a fresh handle on the empty one. This
         // removes only the tier's pages and xattrs -- CFS is a blob-backed
@@ -1110,10 +1106,10 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
         // survive, and while this session is safe (it will not read them), its
         // close must not stamp -- a stamp would tell the NEXT session that a
         // tier still holding pre-change pages describes the file.
-        CLIO_CFS_CLIENT->CloseFd(fd);
-        const int rc = CLIO_CFS_CLIENT->RemovePath(name);
+        CLIO_GENERIC_FS->CloseFd(fd);
+        const int rc = CLIO_GENERIC_FS->RemovePath(name);
         H5FDclio_cache_stale_invalidations_g++;
-        fd = CLIO_CFS_CLIENT->OpenFd(name,
+        fd = CLIO_GENERIC_FS->OpenFd(name,
                                      (o_flags & ~O_ACCMODE) | O_RDWR | O_CREAT,
                                      H5FD_CLIO_POSIX_CREATE_MODE_RW);
         if (rc == 0 && fd >= 0) {
@@ -1142,7 +1138,7 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
     clio_vfd_close(posix_fd);
 #if H5FD_CLIO_HAVE_CACHE_TIER
     if (fd >= 0) {
-      CLIO_CFS_CLIENT->CloseFd(fd);
+      CLIO_GENERIC_FS->CloseFd(fd);
     }
 #endif
     return nullptr;
@@ -1162,7 +1158,7 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
     clio_vfd_close(posix_fd);
 #if H5FD_CLIO_HAVE_CACHE_TIER
     if (fd >= 0) {
-      CLIO_CFS_CLIENT->CloseFd(fd);
+      CLIO_GENERIC_FS->CloseFd(fd);
     }
 #endif
     free(file);
@@ -1183,7 +1179,7 @@ static H5FD_t *H5FD__clio_open(const char *name, unsigned flags,
     clio_vfd_close(posix_fd);
 #if H5FD_CLIO_HAVE_CACHE_TIER
     if (fd >= 0) {
-      CLIO_CFS_CLIENT->CloseFd(fd);
+      CLIO_GENERIC_FS->CloseFd(fd);
     }
 #endif
     free(file);
@@ -1265,7 +1261,7 @@ static herr_t H5FD__clio_close(H5FD_t *_file) {
 #if H5FD_CLIO_HAVE_CACHE_TIER
   const bool cache_live = H5FD__clio_cache_live(file->fd);
   if (cache_live) {
-    if (CLIO_CFS_CLIENT->CloseFd(file->fd) != 0) {
+    if (CLIO_GENERIC_FS->CloseFd(file->fd) != 0) {
       file->cache_degraded = true;
     }
     HLOG(kDebug, "");
@@ -1291,20 +1287,17 @@ static herr_t H5FD__clio_close(H5FD_t *_file) {
             ? std::string()
             : now;
     if (stamp.empty()) {
-      auto rm = CLIO_CFS_CLIENT->AsyncRemovexattr(
-          std::string(file->filename_), H5FD_CLIO_STAMP_XATTR);
-      rm.Wait();
+      (void)CLIO_GENERIC_FS->RemovexattrPath(std::string(file->filename_),
+                                             H5FD_CLIO_STAMP_XATTR);
     } else {
       // flags 0 = create-or-replace: a file opened, closed and reopened must
       // overwrite its own previous stamp rather than fail with EEXIST.
-      auto set = CLIO_CFS_CLIENT->AsyncSetxattr(
-          std::string(file->filename_), H5FD_CLIO_STAMP_XATTR, stamp, 0);
-      set.Wait();
-      if (set->GetReturnCode() != 0) {
+      if (CLIO_GENERIC_FS->SetxattrPath(std::string(file->filename_),
+                                        H5FD_CLIO_STAMP_XATTR, stamp, 0) != 0) {
         HLOG(kWarning,
-             "clio-vfd: coherence stamp for {} failed to store (rc={}); the "
-             "cached copy will be dropped on the next open",
-             file->filename_, set->GetReturnCode());
+             "clio-vfd: coherence stamp for {} failed to store (errno={}); "
+             "the cached copy will be dropped on the next open",
+             file->filename_, errno);
       }
     }
   }
@@ -1482,8 +1475,8 @@ static herr_t H5FD__clio_do_read(H5FD_clio_t *file, haddr_t addr, size_t size,
   if (H5FD__clio_read_tier_on() && file->tier_coherent &&
       H5FD__clio_cache_live(file->fd) && file->filename_ != nullptr &&
       H5FD__clio_resident_covers(file->resident, addr, size)) {
-    const ssize_t served = CLIO_CFS_CLIENT->TryReadShmResident(
-        file->filename_, static_cast<clio::run::u64>(addr), buf, size);
+    const ssize_t served = static_cast<ssize_t>(CLIO_GENERIC_FS->ReadResidentFd(
+        file->fd, buf, size, static_cast<clio::cte::fs::FsOff>(addr)));
     if (served == static_cast<ssize_t>(size)) {
       H5FDclio_cache_read_hits_g++;
       if (getenv("CLIO_VFD_DEBUG"))
@@ -1540,7 +1533,7 @@ static herr_t H5FD__clio_do_read(H5FD_clio_t *file, haddr_t addr, size_t size,
        count. Treating either as a complete populate would mark bytes resident
        that the tier may never hold -- reintroducing exactly this commit's
        defect by a different route. */
-    if (CLIO_CFS_CLIENT->PwriteFd(file->fd, buf, size,
+    if (CLIO_GENERIC_FS->PwriteFd(file->fd, buf, size,
                                   static_cast<off_t>(addr)) ==
         static_cast<clio_vfd_ssize_t>(size)) {
       H5FD__clio_resident_add(file->resident, addr, size);
@@ -1625,7 +1618,7 @@ static herr_t H5FD__clio_do_write(H5FD_clio_t *file, haddr_t addr, size_t size,
      cost -- and this commit's residency recording, which only matters when the
      populate actually happens. */
   if (H5FD__clio_cache_live(file->fd) && H5FD__clio_read_tier_on()) {
-    if (CLIO_CFS_CLIENT->PwriteFd(file->fd, buf, size,
+    if (CLIO_GENERIC_FS->PwriteFd(file->fd, buf, size,
                                   static_cast<off_t>(addr)) ==
         static_cast<clio_vfd_ssize_t>(size)) {
       H5FD__clio_resident_add(file->resident, addr, size);
@@ -2111,7 +2104,7 @@ static herr_t H5FD__clio_truncate(H5FD_t *_file, hid_t dxpl_id, bool closing) {
     // a tier that did not shrink still holds bytes past the new EOF.
 #if H5FD_CLIO_HAVE_CACHE_TIER
     if (H5FD__clio_cache_live(file->fd)) {
-      if (CLIO_CFS_CLIENT->FtruncateFd(file->fd, (off_t)file->eoa) < 0) {
+      if (CLIO_GENERIC_FS->FtruncateFd(file->fd, (off_t)file->eoa) < 0) {
         H5FDclio_cache_truncate_failures_g++;
         HLOG(kWarning,
              "CTE cache truncate to {} failed (native file is unaffected and "
@@ -2301,7 +2294,7 @@ static herr_t H5FD__clio_del(const char *name, hid_t fapl) {
   // is down (same reasoning as open()).
   if (H5FD__clio_cache_available()) {
 #if H5FD_CLIO_HAVE_CACHE_TIER
-    CLIO_CFS_CLIENT->RemovePath(name);
+    CLIO_GENERIC_FS->RemovePath(name);
 #endif
   }
 

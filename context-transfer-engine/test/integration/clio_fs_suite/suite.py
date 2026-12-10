@@ -394,8 +394,8 @@ def main():
                        "replica and one remote copy (node-loss tests need "
                        "it); 'none': one copy of every byte, as DAOS "
                        "oclass SX rd_fac:0, for benchmark comparisons")
-  ap.add_argument('--fs-backend', default='filesystem',
-                  choices=['filesystem', 'single_fs', 'shm_single', 'hash',
+  ap.add_argument('--fs-backend', default='hash',
+                  choices=['single_fs', 'shm_single', 'hash',
                            'shm_hash'],
                   help='namespace behind the mount: the filesystem module '
                        '(default), hash (the hash_fs module, low-level API, '
