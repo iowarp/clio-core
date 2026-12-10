@@ -112,6 +112,20 @@ public:
   u64 sender_inc_ = 0;
 
   /**
+   * Federation traffic (issue #270). Nonzero on a message between two
+   * runtimes that do not share a cluster: the sender's node id and
+   * incarnation mean nothing in the receiver's hostfile, so the receiver
+   * keeps them out of its liveness / incarnation bookkeeping.
+   */
+  u32 federated_ = 0;
+
+  /**
+   * On a federated request (kSerializeIn): the address the receiver sends
+   * the reply to, paired with client_port_. Empty otherwise.
+   */
+  std::string fed_ret_addr_;
+
+  /**
    * Default constructor
    */
   NetTaskArchive() : msg_type_(MsgType::kSerializeIn) {}
@@ -136,7 +150,9 @@ public:
         msg_type_(other.msg_type_),
         client_port_(other.client_port_),
         sender_node_(other.sender_node_),
-        sender_inc_(other.sender_inc_) {}
+        sender_inc_(other.sender_inc_),
+        federated_(other.federated_),
+        fed_ret_addr_(std::move(other.fed_ret_addr_)) {}
 
   /**
    * Move assignment operator
@@ -149,6 +165,8 @@ public:
       client_port_ = other.client_port_;
       sender_node_ = other.sender_node_;
       sender_inc_ = other.sender_inc_;
+      federated_ = other.federated_;
+      fed_ret_addr_ = std::move(other.fed_ret_addr_);
     }
     return *this;
   }
@@ -288,7 +306,8 @@ public:
   template <typename Ar>
   void serialize(Ar &ar) {
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_);
+    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
+       federated_, fed_ret_addr_);
     serializer_.Finalize();
     ar(buffer_);
   }
@@ -452,7 +471,8 @@ public:
   template <typename Ar>
   void serialize(Ar &ar) {
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_);
+    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
+       federated_, fed_ret_addr_);
     ar(data_);
     // Reinitialize deserializer with new data
     new (&deserializer_)

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -575,6 +576,88 @@ TEST_CASE("TransactionLog - Truncated trailing record is skipped",
   auto entries = log.Load();
   REQUIRE(entries.size() == 1);
   REQUIRE(entries[0].type_ == TxnType::kCreateTag);
+
+  log.Close();
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - WAL2 shard is read and migrated to WAL3",
+          "[cte][txnlog]") {
+  // Issue #270 appended federation_id_ to PoolQuery, so the raw query in
+  // ExtendBlob blocks grew. A WAL2 shard written before that must still
+  // replay, and records appended after it must replay too.
+  std::string path = TxnTempFile("txn_wal2_compat");
+  TxnRemove(path);
+
+  // Hand-write a WAL2 shard: magic, then one kExtendBlob record whose
+  // block query is the legacy 56-byte PoolQuery prefix.
+  clio::run::PoolQuery q = clio::run::PoolQuery::DirectId(5);
+  {
+    std::vector<char> payload;
+    auto put = [&payload](const void *p, size_t n) {
+      const char *c = static_cast<const char *>(p);
+      payload.insert(payload.end(), c, c + n);
+    };
+    clio::run::u32 u;
+    u = 9; put(&u, 4);                         // tag_major_
+    u = 10; put(&u, 4);                        // tag_minor_
+    const std::string name = "legacy_blob";
+    u = static_cast<clio::run::u32>(name.size()); put(&u, 4);
+    put(name.data(), name.size());             // blob_name_
+    u = 1; put(&u, 4);                         // one block
+    u = 512; put(&u, 4);                       // bdev_major_
+    u = 7; put(&u, 4);                         // bdev_minor_
+    put(&q, clio::run::PoolQuery::kLegacySize);  // legacy query
+    clio::run::u64 v = 4096; put(&v, 8);       // target_offset_
+    v = 1024; put(&v, 8);                      // size_
+    v = 123; put(&v, 8);                       // wall_ns_
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    uint32_t magic = TransactionLog::kWalMagicV2;
+    out.write(reinterpret_cast<const char *>(&magic), 4);
+    uint8_t type = static_cast<uint8_t>(TxnType::kExtendBlob);
+    clio::run::u64 seq = 1;
+    uint32_t size = static_cast<uint32_t>(payload.size());
+    out.write(reinterpret_cast<const char *>(&type), 1);
+    out.write(reinterpret_cast<const char *>(&seq), 8);
+    out.write(reinterpret_cast<const char *>(&size), 4);
+    out.write(payload.data(), payload.size());
+  }
+
+  auto check = [&q](const WalRecord &rec) {
+    REQUIRE(rec.type_ == TxnType::kExtendBlob);
+    TxnExtendBlob out = TransactionLog::DeserializeExtendBlob(rec.payload_);
+    REQUIRE(out.tag_major_ == 9);
+    REQUIRE(out.blob_name_ == "legacy_blob");
+    REQUIRE(out.new_blocks_.size() == 1);
+    REQUIRE(out.new_blocks_[0].bdev_minor_ == 7);
+    REQUIRE(out.new_blocks_[0].target_query_.IsDirectIdMode());
+    REQUIRE(out.new_blocks_[0].target_query_.GetContainerId() == 5u);
+    REQUIRE_FALSE(out.new_blocks_[0].target_query_.IsFederated());
+    REQUIRE(out.new_blocks_[0].target_offset_ == 4096);
+    REQUIRE(out.new_blocks_[0].size_ == 1024);
+    REQUIRE(out.wall_ns_ == 123);
+  };
+
+  // Open migrates the shard to WAL3; the old record still reads back.
+  TransactionLog log;
+  log.Open(path, 4096);
+  {
+    std::ifstream in(path, std::ios::binary);
+    uint32_t magic = 0;
+    in.read(reinterpret_cast<char *>(&magic), 4);
+    REQUIRE(magic == TransactionLog::kWalMagic);
+  }
+  TxnCreateNewBlob nb;
+  nb.tag_major_ = 1;
+  nb.tag_minor_ = 2;
+  nb.blob_name_ = "after";
+  log.Log(TxnType::kCreateNewBlob, nb);
+  log.Sync();
+  auto entries = log.Load();
+  REQUIRE(entries.size() == 2);
+  check(entries[0]);
+  REQUIRE(entries[1].type_ == TxnType::kCreateNewBlob);
 
   log.Close();
   TxnRemove(path);

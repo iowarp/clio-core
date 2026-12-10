@@ -41,7 +41,9 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <clio_runtime/task.h>
@@ -59,6 +61,19 @@ static constexpr int kRun2RunNetworkTimeoutRC = -1000;
 /** Return code set on a task sent to the null pool, which can never be
  *  routed: it is completed with this instead of being left pending. */
 static constexpr int kRouteNullPoolRc = -1001;
+
+/** Return code set on a task whose PoolQuery names a federation id this
+ *  runtime has not registered (issue #270). */
+static constexpr int kFederationUnknownRc = -1002;
+
+/** Return code set on a federated task that could not be sent to its
+ *  federation's name node (no connection, or the send failed). */
+static constexpr int kFederationSendFailedRc = -1003;
+
+/** Return code set on a federated task whose federation was declared dead
+ *  (its liveness probes went unanswered) or restarted while the task was in
+ *  flight, and on new federated tasks while it is held dead. */
+static constexpr int kFederationDeadRc = -1004;
 
 /**
  * Sentinel for "no target node resolved".  Node id 0 is a valid node (the
@@ -323,6 +338,44 @@ class IpcManagerRun2Run {
    * [HANGWATCH-REPLICA]. Each entry is reported once.
    */
   void ReportOldRecvTasks();
+
+  // ---------------------------------------------------------------------
+  // Federation liveness (issue #270). A federation is outside this
+  // cluster, so SWIM and the task-progress probes never cover it. Its
+  // link state is kept here: any reply from it is proof of life, a new
+  // incarnation in a reply means it restarted (what the old process held
+  // is lost), and the admin container's federation probe declares it dead
+  // after a silence. Dead = its in-flight tasks fail with
+  // kFederationDeadRc, and new ones fail fast until a probe is answered.
+  // ---------------------------------------------------------------------
+
+  /** @return true if the federation is currently held dead */
+  bool IsFederationDead(clio::run::FederationId fed_id) const;
+
+  /**
+   * Hold a federation dead (failing every task in flight to it) or alive.
+   * @param fed_id federation
+   * @param dead new state
+   * @return number of in-flight tasks failed (0 when marking alive)
+   */
+  size_t SetFederationDead(clio::run::FederationId fed_id, bool dead);
+
+  /** @return ns since anything was last received from the federation
+   *  (~0 if never) */
+  clio::run::u64 NsSinceFederationHeard(clio::run::FederationId fed_id) const;
+
+  /**
+   * Fail every task in flight to a federation, except the ones in @p keep.
+   * @param fed_id federation
+   * @param rc return code to complete them with
+   * @param keep send_map keys to leave alone
+   * @return number failed
+   */
+  size_t FailFederationInFlight(clio::run::FederationId fed_id, int rc,
+                                const std::unordered_set<size_t> &keep = {});
+
+  /** Forget a federation's link state (its address changed). */
+  void ResetFederationLink(clio::run::FederationId fed_id);
   /**
    * Log a remote task whose response is late at a given step (#1149): how
    * long since this node received it, when that exceeds kSlowResponseMs.
@@ -429,6 +482,35 @@ class IpcManagerRun2Run {
                               clio::run::shared_ptr<clio::run::Task> task_copy,
                               clio::run::u64 target_node_id,
                               clio::run::shared_ptr<clio::run::Task> origin_task);
+
+  /**
+   * Send a federated origin (issue #270) to its federation's name node.
+   *
+   * One replica, no hostfile, no liveness checks, no progress probes: the
+   * federation is a runtime outside this cluster. The request carries this
+   * runtime's return address, so the reply comes back over the ordinary
+   * RecvOut path and is matched by net_key like any other. A send that
+   * cannot go out completes the origin with kFederationSendFailedRc.
+   */
+  void SendInFederated(clio::run::IpcManager *ipc_manager,
+                       clio::run::shared_ptr<clio::run::Task> origin_task,
+                       size_t send_map_key);
+
+  /**
+   * Send the reply of a task received from a federation (TASK_FEDERATED) to
+   * the address its request carried. Erases the reply address.
+   */
+  void SendOutFederated(clio::run::IpcManager *ipc_manager,
+                        clio::run::shared_ptr<clio::run::Task> origin_task);
+
+  /**
+   * Hand a deserialized, registered inbound task to a worker: build its
+   * Future, begin its RunContext, mark it routed and push it to a lane.
+   * @return false if the Future could not be built
+   */
+  bool DispatchReceivedTask(clio::run::IpcManager *ipc_manager,
+                            clio::run::shared_ptr<clio::run::Task> task_ptr,
+                            unsigned long long ev_arrive);
 
   /** What SendIn decided for one replica once its target was resolved. */
   enum class SendInAction : clio::run::u32 {
@@ -589,6 +671,27 @@ class IpcManagerRun2Run {
   static constexpr size_t kNumMapBuckets = 1024;
   mutable std::mutex send_map_mutex_;
   mutable std::mutex recv_map_mutex_;
+  /** Where to reply for tasks received from a federation (TASK_FEDERATED),
+   *  keyed by the received Task pointer: {address, port}. Written by
+   *  RecvInHandleOne, consumed by SendOutFederated. */
+  /** Link state of one federation (see IsFederationDead). */
+  struct FederationLink {
+    clio::run::u64 incarnation = 0;  /**< sender_inc_ of its replies */
+    bool dead = false;
+    std::chrono::steady_clock::time_point last_heard{};
+  };
+  mutable std::mutex fed_links_mutex_;
+  std::unordered_map<clio::run::FederationId, FederationLink> fed_links_;
+
+  /**
+   * A federated reply archive arrived: credit its federation with life and
+   * check its incarnation (a change fails what the old process held).
+   */
+  void NoteFederatedReply(const clio::run::LoadTaskArchive &archive);
+
+  std::mutex fed_reply_mutex_;
+  std::unordered_map<const clio::run::Task *, std::pair<std::string, int>>
+      fed_reply_map_;
   /** Responses sent whose receive record was already gone (#1149). */
   std::atomic<clio::run::u64> recv_erase_misses_{0};
   ctp::priv::unordered_map_ll<size_t, clio::run::shared_ptr<clio::run::Task>> send_map_;

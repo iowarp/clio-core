@@ -2233,6 +2233,252 @@ struct QueryTaskProgressTask : public clio::run::Task {
 };
 
 /**
+ * RegisterFederationTask - remember a federated runtime (issue #270).
+ *
+ * Runs on the runtime it is sent to (route with Local()). Stores
+ * {fed_id_, fed_name_, fed_addr_, fed_port_} in that runtime's IpcManager so
+ * tasks whose PoolQuery carries the id are sent to fed_addr_:fed_port_.
+ * fed_id_ 0 = pick the next free id; fed_addr_ empty = 127.0.0.1;
+ * fed_port_ 0 = the runtime's own port. upsert_ 1 updates an entry already
+ * registered under the same name instead of refusing it (compose). The
+ * entry as stored comes back in the out_* fields.
+ */
+struct RegisterFederationTask : public clio::run::Task {
+  IN clio::run::priv::string fed_name_;
+  IN clio::run::priv::string fed_addr_;
+  IN clio::run::u32 fed_port_;
+  IN clio::run::u32 fed_id_;
+  IN clio::run::u32 upsert_;
+  OUT clio::run::u32 out_id_;
+  OUT clio::run::priv::string out_addr_;
+  OUT clio::run::u32 out_port_;
+  OUT clio::run::priv::string error_message_;
+
+  /** SHM default constructor */
+  RegisterFederationTask()
+      : clio::run::Task(),
+        fed_name_(CLIO_PRIV_ALLOC),
+        fed_addr_(CLIO_PRIV_ALLOC),
+        fed_port_(0),
+        fed_id_(0),
+        upsert_(0),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {}
+
+  /** Emplace constructor */
+  explicit RegisterFederationTask(const clio::run::TaskId &task_node,
+                                  const clio::run::PoolId &pool_id,
+                                  const clio::run::PoolQuery &pool_query,
+                                  const std::string &fed_name,
+                                  const std::string &fed_addr,
+                                  clio::run::u32 fed_port,
+                                  clio::run::u32 fed_id,
+                                  clio::run::u32 upsert = 0)
+      : clio::run::Task(task_node, pool_id, pool_query,
+                        Method::kRegisterFederation),
+        fed_name_(CLIO_PRIV_ALLOC, fed_name),
+        fed_addr_(CLIO_PRIV_ALLOC, fed_addr),
+        fed_port_(fed_port),
+        fed_id_(fed_id),
+        upsert_(upsert),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {
+    task_id_ = task_node;
+    pool_id_ = pool_id;
+    method_ = Method::kRegisterFederation;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(fed_name_, fed_addr_, fed_port_, fed_id_, upsert_);
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(out_id_, out_addr_, out_port_, error_message_);
+  }
+
+  void Copy(const ctp::ipc::FullPtr<RegisterFederationTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    fed_name_ = other->fed_name_;
+    fed_addr_ = other->fed_addr_;
+    fed_port_ = other->fed_port_;
+    fed_id_ = other->fed_id_;
+    upsert_ = other->upsert_;
+    out_id_ = other->out_id_;
+    out_addr_ = other->out_addr_;
+    out_port_ = other->out_port_;
+    error_message_ = other->error_message_;
+  }
+
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    // OUT fields only (issue #915).
+    Task::AggregateOut(other_base);
+    auto replica = other_base.template Cast<RegisterFederationTask>();
+    out_id_ = replica->out_id_;
+    out_addr_ = replica->out_addr_;
+    out_port_ = replica->out_port_;
+    if (error_message_.size() == 0 && replica->error_message_.size() > 0) {
+      error_message_ = replica->error_message_;
+    }
+  }
+};
+
+/**
+ * EditFederationTask - change where a registered federation is reached
+ * (issue #270). new_addr_ empty = keep; new_port_ 0 = keep. Route Local().
+ */
+struct EditFederationTask : public clio::run::Task {
+  IN clio::run::priv::string fed_name_;
+  IN clio::run::priv::string new_addr_;
+  IN clio::run::u32 new_port_;
+  OUT clio::run::u32 out_id_;
+  OUT clio::run::priv::string out_addr_;
+  OUT clio::run::u32 out_port_;
+  OUT clio::run::priv::string error_message_;
+
+  /** SHM default constructor */
+  EditFederationTask()
+      : clio::run::Task(),
+        fed_name_(CLIO_PRIV_ALLOC),
+        new_addr_(CLIO_PRIV_ALLOC),
+        new_port_(0),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {}
+
+  /** Emplace constructor */
+  explicit EditFederationTask(const clio::run::TaskId &task_node,
+                              const clio::run::PoolId &pool_id,
+                              const clio::run::PoolQuery &pool_query,
+                              const std::string &fed_name,
+                              const std::string &new_addr,
+                              clio::run::u32 new_port)
+      : clio::run::Task(task_node, pool_id, pool_query,
+                        Method::kEditFederation),
+        fed_name_(CLIO_PRIV_ALLOC, fed_name),
+        new_addr_(CLIO_PRIV_ALLOC, new_addr),
+        new_port_(new_port),
+        out_id_(0),
+        out_addr_(CLIO_PRIV_ALLOC),
+        out_port_(0),
+        error_message_(CLIO_PRIV_ALLOC) {
+    task_id_ = task_node;
+    pool_id_ = pool_id;
+    method_ = Method::kEditFederation;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(fed_name_, new_addr_, new_port_);
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(out_id_, out_addr_, out_port_, error_message_);
+  }
+
+  void Copy(const ctp::ipc::FullPtr<EditFederationTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    fed_name_ = other->fed_name_;
+    new_addr_ = other->new_addr_;
+    new_port_ = other->new_port_;
+    out_id_ = other->out_id_;
+    out_addr_ = other->out_addr_;
+    out_port_ = other->out_port_;
+    error_message_ = other->error_message_;
+  }
+
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    // OUT fields only (issue #915).
+    Task::AggregateOut(other_base);
+    auto replica = other_base.template Cast<EditFederationTask>();
+    out_id_ = replica->out_id_;
+    out_addr_ = replica->out_addr_;
+    out_port_ = replica->out_port_;
+    if (error_message_.size() == 0 && replica->error_message_.size() > 0) {
+      error_message_ = replica->error_message_;
+    }
+  }
+};
+
+/**
+ * ListFederationsTask - the federations a runtime knows (issue #270), as
+ * parallel vectors ordered by id. Route Local().
+ */
+struct ListFederationsTask : public clio::run::Task {
+  OUT std::vector<clio::run::u32> fed_ids_;
+  OUT std::vector<std::string> fed_names_;
+  OUT std::vector<std::string> fed_addrs_;
+  OUT std::vector<clio::run::u32> fed_ports_;
+  OUT std::vector<clio::run::u32> fed_alive_;  // 1 = alive, 0 = held dead
+
+  /** SHM default constructor */
+  ListFederationsTask() : clio::run::Task() {}
+
+  /** Emplace constructor */
+  explicit ListFederationsTask(const clio::run::TaskId &task_node,
+                               const clio::run::PoolId &pool_id,
+                               const clio::run::PoolQuery &pool_query)
+      : clio::run::Task(task_node, pool_id, pool_query,
+                        Method::kListFederations) {
+    task_id_ = task_node;
+    pool_id_ = pool_id;
+    method_ = Method::kListFederations;
+    task_flags_.Clear();
+    pool_query_ = pool_query;
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+  }
+
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(fed_ids_, fed_names_, fed_addrs_, fed_ports_, fed_alive_);
+  }
+
+  void Copy(const ctp::ipc::FullPtr<ListFederationsTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    fed_ids_ = other->fed_ids_;
+    fed_names_ = other->fed_names_;
+    fed_addrs_ = other->fed_addrs_;
+    fed_ports_ = other->fed_ports_;
+    fed_alive_ = other->fed_alive_;
+  }
+
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    Task::AggregateOut(other_base);
+    auto other = other_base.template Cast<ListFederationsTask>();
+    fed_ids_.insert(fed_ids_.end(), other->fed_ids_.begin(),
+                    other->fed_ids_.end());
+    fed_names_.insert(fed_names_.end(), other->fed_names_.begin(),
+                      other->fed_names_.end());
+    fed_addrs_.insert(fed_addrs_.end(), other->fed_addrs_.begin(),
+                      other->fed_addrs_.end());
+    fed_ports_.insert(fed_ports_.end(), other->fed_ports_.begin(),
+                      other->fed_ports_.end());
+    fed_alive_.insert(fed_alive_.end(), other->fed_alive_.begin(),
+                      other->fed_alive_.end());
+  }
+};
+
+/**
  * HeartbeatProbeTask - Periodic SWIM failure detector
  * Local periodic task, no extra fields needed
  */

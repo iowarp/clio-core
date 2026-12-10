@@ -450,6 +450,30 @@ using WorkerId = u32;
 using LaneId = u32;
 using ContainerId = u32;
 static constexpr ContainerId kInvalidContainerId = static_cast<ContainerId>(-1);
+
+/**
+ * Identifier of a federated runtime (issue #270): a separate clio runtime that
+ * this runtime does not manage, registered with `clio-run federation register`.
+ * A PoolQuery carrying a non-null FederationId is sent to that runtime's name
+ * node instead of being routed inside this cluster.
+ */
+using FederationId = u32;
+/** The null FederationId: route inside this runtime's own cluster. */
+static constexpr FederationId kNullFederationId = 0;
+
+/**
+ * One federated runtime known to this runtime (issue #270).
+ *
+ * Tasks whose PoolQuery carries @ref id are sent to the runtime listening on
+ * @ref addr : @ref port (its "name node"), which runs them and replies to us.
+ * Only the runtime's IpcManager holds these; clients never do.
+ */
+struct FederationInfo {
+  FederationId id = kNullFederationId; /**< Number tasks carry in PoolQuery */
+  std::string name;                    /**< Semantic name it is registered as */
+  std::string addr;                    /**< Name node address of the federation */
+  u32 port = 0;                        /**< Name node peer port */
+};
 /** Container id of a pool's static container. The static container is not a
  *  member of the pool's container set (it is never addressed, never routed to,
  *  and holds no module state) — it exists once per pool per node to own the
@@ -554,6 +578,12 @@ struct AddressHash {
                                ///< reachable node must be able to answer and REJOIN;
                                ///< parking the probe in the retry queue (which only
                                ///< sends to live nodes) made death permanent (#1222).
+#define TASK_FEDERATED \
+  BIT_OPT(clio::run::u32, 12)  ///< Issue #270: set on a task this runtime received
+                               ///< from a FEDERATED runtime (one outside its
+                               ///< cluster). Its reply goes to the address the
+                               ///< request carried, not to a hostfile node, and
+                               ///< it stays out of recv_map_ / liveness tracking.
 #define TASK_EXTERNAL_CLIENT \
   BIT_OPT(clio::run::u32, 9)  ///< Task ingressed from an external user client (set in
                         ///< the IpcCpu2Cpu / IpcCpu2CpuZmq client-receive paths,

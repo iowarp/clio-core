@@ -15,6 +15,7 @@ modules:
   - MOD_NAME
   - admin
   - bdev
+  - fed_test
 
 # Build configuration
 build:

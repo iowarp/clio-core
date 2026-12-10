@@ -1,0 +1,18 @@
+# Federation test ChiMod (issue #270)
+# One method, Echo, that reports which runtime executed it, so a test can
+# prove a federated task ran on the federation and came back.
+
+module_name: fed_test
+namespace: clio::run
+version: 1.0.0
+
+# Inherited Methods
+kCreate: 0        # 0 - Create the container
+kDestroy: 1       # 1 - Destroy the container
+kNodeFailure: -1  # 2 - Not implemented
+kRecover: -1      # 3 - Not implemented
+kMigrate: -1      # 4 - Not implemented
+kUpgrade: -1      # 5 - Not implemented
+kMonitor: 9       # 9 - Monitor container state
+
+kEcho: 10         # Echo a message back, tagged with the executing runtime
