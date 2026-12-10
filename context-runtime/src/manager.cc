@@ -469,6 +469,34 @@ bool RuntimeManager::ServerInit() {
   if (!is_restart_ && !config_manager->IsEphemeral()) {
     pool_manager->ClearPoolLog();
   }
+
+  // Federations (issue #270): a recovering start restores the registry from
+  // its journal, a fresh one forgets it (like the pool log). Then the
+  // config's own `federations:` section is applied on top, so editing the
+  // config and restarting updates them.
+  if (!config_manager->IsEphemeral()) {
+    auto *ipc = CLIO_IPC;
+    if (is_restart_) {
+      const size_t n = ipc->LoadFederationLog();
+      if (n > 0) {
+        HLOG(kInfo, "Restart: {} federation(s) back from {}", n,
+             ipc->FederationLogPath());
+      }
+    } else {
+      ipc->ClearFederationLog();
+    }
+    ipc->EnableFederationJournal();
+    // An ephemeral runtime starts bare: it skips the config's federations
+    // like its compose pools.
+    for (const auto &fed : compose_config.federations_) {
+      std::string err;
+      if (ipc->ApplyFederation(fed, nullptr, &err) != 0) {
+        HLOG(kError, "Compose: federation '{}' not registered: {}", fed.name,
+             err);
+        return FailedRunning();
+      }
+    }
+  }
   if (config_manager->IsEphemeral() && !compose_config.pools_.empty()) {
     HLOG(kInfo,
          "Ephemeral runtime: skipping default compose ({} pools in config)",

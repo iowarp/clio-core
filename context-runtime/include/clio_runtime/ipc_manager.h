@@ -833,6 +833,41 @@ class IpcManager {
                      u32 new_port, FederationInfo *out, std::string *err);
 
   /**
+   * Register a federation, or update the one already registered under the
+   * same name (what a compose file does, so composing it twice is fine).
+   * An existing entry keeps its id; a different non-null info.id is an
+   * error. Defaults as for RegisterFederation.
+   * @param info federation to apply
+   * @param out The entry as stored, if non-null
+   * @param err Reason for a failure, if non-null
+   * @return 0 on success, nonzero on an id conflict or an empty name
+   */
+  int ApplyFederation(const FederationInfo &info, FederationInfo *out,
+                      std::string *err);
+
+  // Federation journal: every register/edit is appended (and fsynced) to
+  // <conf_dir>/wal/federations.<node>.<port>.bin, so the registry survives a
+  // restart. Keyed by port too: runtimes on one host share the conf dir and
+  // are all node 0 of their own cluster.
+
+  /** Start journaling register/edit calls (ServerInit; off in clients and
+   *  ephemeral runtimes). */
+  void EnableFederationJournal() { fed_journal_enabled_ = true; }
+
+  /** @return path of this runtime's federation journal */
+  std::string FederationLogPath() const;
+
+  /**
+   * Restore the registry from the journal (a recovering start), compacting
+   * it to one record per federation.
+   * @return number of federations restored
+   */
+  size_t LoadFederationLog();
+
+  /** Forget the journal (a `start --fresh` begins a new lifetime). */
+  void ClearFederationLog();
+
+  /**
    * Look up a federation by id.
    * @param fed_id Federation id
    * @param out Filled with the entry when found
@@ -2163,6 +2198,11 @@ class IpcManager {
   std::unordered_map<FederationId, FederationInfo> federations_;
   /** Guards federations_. Lookups (every federated send) take it shared. */
   mutable std::shared_mutex federations_mu_;
+  /** Journal register/edit calls (see EnableFederationJournal). */
+  bool fed_journal_enabled_ = false;
+  /** Append one federation record to the journal. Caller holds
+   *  federations_mu_ exclusively, so records land in registry order. */
+  void JournalFederationLocked(const FederationInfo &info);
   /** Last-heard-from steady-clock ns per node id (see NoteHeardFrom). */
   static constexpr u64 kHeardSlots = 65536;
   std::unique_ptr<std::atomic<u64>[]> last_heard_ns_{

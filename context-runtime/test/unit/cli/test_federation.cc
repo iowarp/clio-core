@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,7 +110,7 @@ bool WaitFor(FutureT &f, double timeout_s) {
 
 }  // namespace
 
-TEST_CASE("PoolQuery federation id round-trips", "[federation]") {
+TEST_CASE("PoolQuery federation id round-trips", "[cli][federation][query]") {
   using clio::run::PoolQuery;
   PoolQuery q = PoolQuery::Federated(7);
   REQUIRE(q.IsFederated());
@@ -352,6 +353,124 @@ TEST_CASE("Federation - task runs on a federated runtime and returns",
   fed_b.Stop();
   main_server.Stop();
   fs::remove_all(work);
+}
+
+/** `clio_run federation list` on @p port, as text ("" if it failed). */
+std::string ListFederationsText(unsigned port, const fs::path &out) {
+  if (RunCliTimed({"federation", "list", "--main-port", std::to_string(port)},
+                  60, out.string()) != 0) {
+    return "";
+  }
+  std::ifstream in(out);
+  return std::string(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
+}
+
+TEST_CASE("Federation - compose files and the journal survive a restart",
+          "[federation][journal]") {
+  constexpr unsigned kMainPort = 10780;
+  constexpr unsigned kFedPort = 10790;
+  constexpr clio::run::FederationId kFedId = 5;
+  const fs::path work = fs::temp_directory_path() / "federation_journal_test";
+  fs::remove_all(work);
+  fs::create_directories(work);
+  setenv("CLIO_WAIT_SERVER", "20", 1);
+  setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  unsetenv("CLIO_FEDERATION_PROBE_MS");
+  unsetenv("CLIO_FEDERATION_SILENCE_S");
+
+  const std::string pool =
+      "  - mod_name: clio_fed_test\n"
+      "    pool_name: \"fed_test_pool\"\n"
+      "    pool_query: local\n"
+      "    pool_id: \"721.0\"\n";
+  auto write = [&](const char *name, const std::string &text) {
+    const fs::path path = work / name;
+    std::ofstream(path) << text;
+    return path.string();
+  };
+  const std::string pools_only = write("pools.yaml", "compose:\n" + pool);
+  const std::string fed_entry = "federations:\n"
+                                "  - fed_name: jb\n"
+                                "    fed_id: " + std::to_string(kFedId) +
+                                "\n"
+                                "    fed_port: " + std::to_string(kFedPort) +
+                                "\n";
+  const std::string with_feds =
+      write("with_feds.yaml", "compose:\n" + pool + fed_entry);
+  const std::string id_clash = write(
+      "id_clash.yaml", "federations:\n  - fed_name: jb\n    fed_id: 6\n"
+                       "    fed_port: " + std::to_string(kFedPort) + "\n");
+  const std::string no_name =
+      write("no_name.yaml", "federations:\n  - fed_id: 9\n");
+
+  clio::run::test::RuntimeServer fed;
+  REQUIRE(StartRuntimeWithPool(fed, kFedPort, pools_only,
+                               work / "fed_runtime.log"));
+  clio::run::test::RuntimeServer main_server;
+  SetEnvStr("CLIO_TEST_SERVER_LOG", (work / "main_runtime.log").string());
+  REQUIRE(main_server.Start(kMainPort));
+  REQUIRE(main_server.WaitForReady());
+  SetEnvStr("CLIO_PORT", std::to_string(kMainPort));
+  const std::string port = std::to_string(kMainPort);
+  const fs::path list_out = work / "list.txt";
+
+  // compose start registers the federations: section.
+  REQUIRE(RunCliTimed({"compose", "start", with_feds}, 60) == 0);
+  std::string listed = ListFederationsText(kMainPort, list_out);
+  HIPRINT("after compose:\n{}", listed);
+  REQUIRE(listed.find("5\tjb\t127.0.0.1:" + std::to_string(kFedPort)) !=
+          std::string::npos);
+  // Composing the same federations again is fine (pools are not: they exist).
+  REQUIRE(RunCliTimed({"compose", "start", write("feds_only.yaml", fed_entry)},
+                      60) == 0);
+  // The same name under another id is refused; so is an entry with no name.
+  REQUIRE(RunCliTimed({"compose", "start", id_clash}, 60) != 0);
+  REQUIRE(RunCliTimed({"compose", "start", no_name}, 60) != 0);
+
+  auto echo_on_fed = [&]() {
+    clio::run::fed_test::Client echo(clio::run::PoolId(721, 0));
+    auto f = echo.AsyncEcho(clio::run::PoolQuery::Federated(kFedId), "j");
+    return f.Wait(30) && f->GetReturnCode() == 0 &&
+           f->exec_port_ == kFedPort;
+  };
+
+  // Crash MAIN (SIGKILL: no shutdown path runs) and start it recovering:
+  // the journal brings the federation back.
+  if (main_server.Pid() > 0) kill(main_server.Pid(), SIGKILL);
+  main_server.Stop();
+  REQUIRE(main_server.Start(kMainPort, "127.0.0.1", false, false,
+                            /*recover=*/true));
+  REQUIRE(main_server.WaitForReady());
+  listed = ListFederationsText(kMainPort, list_out);
+  HIPRINT("after recovering restart:\n{}", listed);
+  REQUIRE(listed.find("5\tjb\t127.0.0.1:" + std::to_string(kFedPort)) !=
+          std::string::npos);
+  RunCliTimed({"compose", "start", pools_only}, 60);  // pool, if not back
+  // The restored entry routes: one client for the whole test (a client is
+  // initialized once per process).
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  REQUIRE(echo_on_fed());
+
+  // A fresh start forgets them.
+  main_server.Stop();
+  REQUIRE(main_server.Start(kMainPort));
+  REQUIRE(main_server.WaitForReady());
+  listed = ListFederationsText(kMainPort, list_out);
+  REQUIRE(listed.find("No federations registered") != std::string::npos);
+  main_server.Stop();
+
+  // The runtime's own config is a compose file: its federations: section is
+  // registered at start.
+  SetEnvStr("CLIO_SERVER_CONF", with_feds);
+  REQUIRE(main_server.Start(kMainPort));
+  REQUIRE(main_server.WaitForReady());
+  unsetenv("CLIO_SERVER_CONF");
+  listed = ListFederationsText(kMainPort, list_out);
+  HIPRINT("from the server config:\n{}", listed);
+  REQUIRE(listed.find("5\tjb\t") != std::string::npos);
+  main_server.Stop();
+  fed.Stop();
 }
 
 TEST_CASE("Federation - across real nodes, with node failures",

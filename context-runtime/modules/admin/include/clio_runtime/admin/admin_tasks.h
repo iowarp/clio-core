@@ -2239,14 +2239,16 @@ struct QueryTaskProgressTask : public clio::run::Task {
  * {fed_id_, fed_name_, fed_addr_, fed_port_} in that runtime's IpcManager so
  * tasks whose PoolQuery carries the id are sent to fed_addr_:fed_port_.
  * fed_id_ 0 = pick the next free id; fed_addr_ empty = 127.0.0.1;
- * fed_port_ 0 = the runtime's own port. The entry as stored comes back in
- * the out_* fields.
+ * fed_port_ 0 = the runtime's own port. upsert_ 1 updates an entry already
+ * registered under the same name instead of refusing it (compose). The
+ * entry as stored comes back in the out_* fields.
  */
 struct RegisterFederationTask : public clio::run::Task {
   IN clio::run::priv::string fed_name_;
   IN clio::run::priv::string fed_addr_;
   IN clio::run::u32 fed_port_;
   IN clio::run::u32 fed_id_;
+  IN clio::run::u32 upsert_;
   OUT clio::run::u32 out_id_;
   OUT clio::run::priv::string out_addr_;
   OUT clio::run::u32 out_port_;
@@ -2259,6 +2261,7 @@ struct RegisterFederationTask : public clio::run::Task {
         fed_addr_(CLIO_PRIV_ALLOC),
         fed_port_(0),
         fed_id_(0),
+        upsert_(0),
         out_id_(0),
         out_addr_(CLIO_PRIV_ALLOC),
         out_port_(0),
@@ -2271,13 +2274,15 @@ struct RegisterFederationTask : public clio::run::Task {
                                   const std::string &fed_name,
                                   const std::string &fed_addr,
                                   clio::run::u32 fed_port,
-                                  clio::run::u32 fed_id)
+                                  clio::run::u32 fed_id,
+                                  clio::run::u32 upsert = 0)
       : clio::run::Task(task_node, pool_id, pool_query,
                         Method::kRegisterFederation),
         fed_name_(CLIO_PRIV_ALLOC, fed_name),
         fed_addr_(CLIO_PRIV_ALLOC, fed_addr),
         fed_port_(fed_port),
         fed_id_(fed_id),
+        upsert_(upsert),
         out_id_(0),
         out_addr_(CLIO_PRIV_ALLOC),
         out_port_(0),
@@ -2292,7 +2297,7 @@ struct RegisterFederationTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(fed_name_, fed_addr_, fed_port_, fed_id_);
+    ar(fed_name_, fed_addr_, fed_port_, fed_id_, upsert_);
   }
 
   template <typename Archive>
@@ -2307,6 +2312,7 @@ struct RegisterFederationTask : public clio::run::Task {
     fed_addr_ = other->fed_addr_;
     fed_port_ = other->fed_port_;
     fed_id_ = other->fed_id_;
+    upsert_ = other->upsert_;
     out_id_ = other->out_id_;
     out_addr_ = other->out_addr_;
     out_port_ = other->out_port_;

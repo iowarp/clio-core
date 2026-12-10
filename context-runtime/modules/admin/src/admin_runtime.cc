@@ -1721,12 +1721,22 @@ clio::run::TaskResume Runtime::RegisterFederation(
   info.name = task->fed_name_.str();
   info.addr = task->fed_addr_.str();
   info.port = task->fed_port_;
-  clio::run::FederationInfo stored;
+  clio::run::FederationInfo stored, before;
   std::string err;
-  if (CLIO_IPC->RegisterFederation(info, &stored, &err) != 0) {
+  const bool existed =
+      task->upsert_ != 0 && CLIO_IPC->GetFederationByName(info.name, &before);
+  const int rc = task->upsert_ != 0
+                     ? CLIO_IPC->ApplyFederation(info, &stored, &err)
+                     : CLIO_IPC->RegisterFederation(info, &stored, &err);
+  if (rc != 0) {
     task->error_message_ = clio::run::priv::string(CTP_MALLOC, err);
     task->SetReturnCode(1);
   } else {
+    if (existed &&
+        (before.addr != stored.addr || before.port != stored.port)) {
+      // Moved: a new peer, as for an edit.
+      CLIO_IPC->GetRun2Run()->ResetFederationLink(stored.id);
+    }
     task->out_id_ = stored.id;
     task->out_addr_ = clio::run::priv::string(CTP_MALLOC, stored.addr);
     task->out_port_ = stored.port;

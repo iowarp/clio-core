@@ -519,12 +519,19 @@ if(CLIO_CORE_ENABLE_TESTS)
     CXX_STANDARD_REQUIRED ON
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
+  # One process per case: a client is initialized once per process.
   add_test(
     NAME cr_cli_federation
-    COMMAND clio_run_federation_test
+    COMMAND clio_run_federation_test "[cli]"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
-  set_tests_properties(cr_cli_federation PROPERTIES
+  # Compose federations: and the journal across a crash + recovering start.
+  add_test(
+    NAME cr_cli_federation_journal
+    COMMAND clio_run_federation_test "[journal]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_cli_federation cr_cli_federation_journal PROPERTIES
     ENVIRONMENT "${_cli_live_env}"
     RESOURCE_LOCK "clio_runtime"
     TIMEOUT 180

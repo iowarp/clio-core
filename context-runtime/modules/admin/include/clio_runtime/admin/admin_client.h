@@ -533,11 +533,12 @@ class Client : public clio::run::ContainerClient {
   clio::run::Future<RegisterFederationTask> AsyncRegisterFederation(
       const clio::run::PoolQuery& pool_query, const std::string& fed_name,
       const std::string& fed_addr = "", clio::run::u32 fed_port = 0,
-      clio::run::FederationId fed_id = clio::run::kNullFederationId) {
+      clio::run::FederationId fed_id = clio::run::kNullFederationId,
+      bool upsert = false) {
     auto* ipc_manager = CLIO_IPC;
     auto task = ipc_manager->NewTask<RegisterFederationTask>(
         clio::run::CreateTaskId(), pool_id_, pool_query, fed_name, fed_addr,
-        fed_port, fed_id);
+        fed_port, fed_id, upsert ? 1u : 0u);
     return ipc_manager->Send(task);
   }
 

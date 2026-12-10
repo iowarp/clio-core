@@ -79,7 +79,7 @@ clio-run federation list
   <li><code>list</code>: the federations the main runtime knows, with their state (<code>alive</code> or <code>dead</code>).</li>
   <li>Every subcommand takes <code>--main-addr</code> and <code>--main-port</code> to reach a main runtime other than the default one (the same as <code>CLIO_SERVER_ADDR</code> and <code>CLIO_PORT</code>).</li>
 </ul>
-<p>The registry lives in the main runtime's memory, so register again after restarting it. The pool a federated task targets must exist on both runtimes: the sender serializes the task with the module's code, and the federation runs it. The federation replies to the main runtime's own address: its hostfile entry, or its hostname when it binds <code>0.0.0.0</code>; set <code>CLIO_FEDERATION_ADDR</code> to override it. The federation must be able to reach that address.</p>
+<p>Every register and edit is journaled (and fsynced) to <code>&lt;conf_dir&gt;/wal/federations.&lt;node&gt;.&lt;port&gt;.bin</code>. A recovering <code>clio-run start</code> restores the federations from it, and <code>clio-run start --fresh</code> forgets them, as it does the pool log. Federations can also be listed in a compose file (see <a href="#compose-file">below</a>). The pool a federated task targets must exist on both runtimes: the sender serializes the task with the module's code, and the federation runs it. The federation replies to the main runtime's own address: its hostfile entry, or its hostname when it binds <code>0.0.0.0</code>; set <code>CLIO_FEDERATION_ADDR</code> to override it. The federation must be able to reach that address.</p>
 <p>The main runtime watches each federation itself; the cluster's failure detector does not cover it. It sends an admin Heartbeat to every federation each second (<code>CLIO_FEDERATION_PROBE_MS</code>). When one goes unanswered for 10 s (<code>CLIO_FEDERATION_SILENCE_S</code>) and nothing else arrived from that federation in the meantime, the federation is held dead. Its in-flight tasks then complete with return code -1004, and new tasks to it fail at once with the same code. The next answered heartbeat marks it alive again. Every reply carries the sender's incarnation, so a federation that restarted is caught on its first reply rather than after the silence: the tasks it held before the restart fail with -1004 at that point. <code>federation edit</code> clears the state.</p>
 <h3 id="compose-file">Compose file entries</h3>
 <p>A compose file is any YAML file with a <code>compose:</code> list; the runtime's own configuration is one. The runtime reads these keys of each entry and hands everything else to the module as a YAML string:</p>
@@ -99,6 +99,23 @@ compose:
     bdev_type: ram
     capacity: "256MB"
     restart: true
+</pre>
+<p>A compose file may also carry a top-level <code>federations:</code> list. <code>clio-run compose start</code> registers each entry as <a href="#federation"><code>clio-run federation register</code></a> would, and the runtime does the same for its own configuration's list at startup. An entry already registered under the same name is updated rather than refused, so composing a file twice is harmless. The same name under a different <code>fed_id</code>, a missing <code>fed_name</code>, or two entries sharing a name or id make the whole file invalid.</p>
+<ul>
+  <li><code>fed_name</code> (required): the name to register it under.</li>
+  <li><code>fed_id</code>: the id tasks carry in <code>PoolQuery::Federated</code>. Default: the next free id.</li>
+  <li><code>fed_addr</code>: the federation's name node. Default: this machine.</li>
+  <li><code>fed_port</code>: its port. Default: this runtime's port.</li>
+</ul>
+<pre data-label="yaml · federations.yaml">
+federations:
+  - fed_name: site-b
+    fed_id: 1
+    fed_addr: site-b-login.example.org
+    fed_port: 9413
+  - fed_name: local-gpu
+    fed_id: 2
+    fed_port: 9513
 </pre>
 <p>Module keys are documented with each module: the <a href="/modules/index.html">module reference</a> for storage and chain modules, and the <a href="/docs/context-fs/api.html">Context FS reference</a> for the filesystem and stream modules.</p>
 

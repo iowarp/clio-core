@@ -1676,6 +1676,10 @@ void PutRecord(std::ofstream &o, bool add, const PoolManager::PoolLogEntry &e) {
 }
 }  // namespace
 
+void PoolManager::SyncFileAndDirectory(const std::string &path) {
+  SyncFileAndDir(path);
+}
+
 std::string PoolManager::PoolLogPath() const {
   auto *config_manager = CLIO_CONFIG_MANAGER;
   auto *ipc_manager = CLIO_IPC;
