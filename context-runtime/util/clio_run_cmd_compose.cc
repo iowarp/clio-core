@@ -21,6 +21,8 @@ void PrintComposeUsage() {
   HIPRINT("                         Pools with 'restart: true' are recorded in");
   HIPRINT("                         each node's pool log (<conf_dir>/wal) and");
   HIPRINT("                         re-created by the next `clio_run start`.");
+  HIPRINT("                         Entries of a 'federations:' list are");
+  HIPRINT("                         registered as by `federation register`.");
   HIPRINT("  stop  <config.yaml> [--force]");
   HIPRINT("                         Flush and stop the pools in the compose file.");
   HIPRINT("                         Keeps them in the pool log (still restartable).");
@@ -85,8 +87,8 @@ int ComposeStart(const std::string& path) {
   if (!LoadComposeFile(path, &compose)) {
     return 1;
   }
-  if (compose.pools_.empty()) {
-    HLOG(kError, "No compose section found in {}", path);
+  if (compose.pools_.empty() && compose.federations_.empty()) {
+    HLOG(kError, "No compose or federations section found in {}", path);
     return 1;
   }
 
@@ -94,6 +96,23 @@ int ComposeStart(const std::string& path) {
   if (admin == nullptr) {
     HLOG(kError, "Failed to get admin client");
     return 1;
+  }
+
+  // federations: registered like `clio-run federation register`, except an
+  // entry already registered under the same name is updated, so composing a
+  // file twice is fine. The runtime journals them (survive a restart).
+  for (const auto& fed : compose.federations_) {
+    auto task = admin->AsyncRegisterFederation(
+        clio::run::PoolQuery::Local(), fed.name, fed.addr, fed.port, fed.id,
+        /*upsert=*/true);
+    task.Wait();
+    if (task->GetReturnCode() != 0) {
+      HLOG(kError, "Failed to register federation {}: {}", fed.name,
+           task->error_message_.str());
+      return 1;
+    }
+    HLOG(kSuccess, "Federation {} registered as id {} at {}:{}", fed.name,
+         task->out_id_, task->out_addr_.str(), task->out_port_);
   }
 
   bool any_restart = false;
@@ -121,7 +140,8 @@ int ComposeStart(const std::string& path) {
          "log", AbsPath(path));
   }
 
-  HLOG(kSuccess, "compose start: all {} pools created", compose.pools_.size());
+  HLOG(kSuccess, "compose start: all {} pools created, {} federation(s) "
+       "registered", compose.pools_.size(), compose.federations_.size());
   return 0;
 }
 

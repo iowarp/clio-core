@@ -772,6 +772,52 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     }
     ValidateComposePoolIds(first_new_pool);
   }
+
+  // Parse federations section (issue #270). A malformed entry invalidates
+  // the compose, like a duplicate pool id: registering half of it would
+  // leave the runtime routing to the wrong place.
+  if (yaml_conf["federations"]) {
+    auto fed_list = yaml_conf["federations"];
+    if (!fed_list.IsSequence()) {
+      HLOG(kError, "Config: 'federations' must be a list");
+      compose_invalid_ = true;
+    } else {
+      std::vector<FederationInfo> feds;
+      for (const auto &node : fed_list) {
+        FederationInfo f;
+        try {
+          if (node["fed_name"]) f.name = node["fed_name"].as<std::string>();
+          if (node["fed_id"]) f.id = node["fed_id"].as<u32>();
+          if (node["fed_addr"]) f.addr = node["fed_addr"].as<std::string>();
+          if (node["fed_port"]) f.port = node["fed_port"].as<u32>();
+        } catch (const YAML::Exception &e) {
+          HLOG(kError, "Config: bad federations entry: {}", e.what());
+          compose_invalid_ = true;
+          break;
+        }
+        if (f.name.empty()) {
+          HLOG(kError, "Config: every federations entry needs a fed_name");
+          compose_invalid_ = true;
+          break;
+        }
+        for (const auto &g : feds) {
+          if (g.name == f.name ||
+              (f.id != kNullFederationId && g.id == f.id)) {
+            HLOG(kError,
+                 "Config: federations '{}' and '{}' share a name or fed_id",
+                 g.name, f.name);
+            compose_invalid_ = true;
+          }
+        }
+        if (compose_invalid_) break;
+        feds.push_back(f);
+      }
+      if (!compose_invalid_) {
+        compose_config_.federations_.insert(
+            compose_config_.federations_.end(), feds.begin(), feds.end());
+      }
+    }
+  }
 }
 
 bool ConfigManager::ValidateComposePoolIds(size_t first) {

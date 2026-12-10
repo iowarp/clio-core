@@ -89,6 +89,10 @@ struct PoolConfig {
  */
 struct ComposeConfig {
   std::vector<PoolConfig> pools_; /**< List of pool configurations */
+  /** The `federations:` section (issue #270): runtimes to register, as
+   *  `clio-run federation register` would. id 0 = pick one, empty addr =
+   *  this machine, port 0 = this runtime's port. */
+  std::vector<FederationInfo> federations_;
 
   ComposeConfig() = default;
 };

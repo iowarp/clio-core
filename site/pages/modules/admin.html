@@ -44,6 +44,8 @@ Every other module depends on it:</p>
   <code>clio-run status</code> sends Heartbeat, <code>clio-run pool</code> and
   <code>clio-run compose</code> use Compose, ListContainers and the two-phase
   DestroyPool, <code>clio-run migrate</code> sends MigrateContainers,
+  <code>clio-run federation</code> sends RegisterFederation, EditFederation
+  and ListFederations,
   <code>clio-run monitor</code> sends the <code>worker_stats</code> Monitor
   query and <code>clio-run viz</code> sends the <code>viz_*</code>
   queries.</li>
@@ -103,6 +105,9 @@ implemented; id 17 is unused.</p>
     <tr><td>33</td><td>RegisterGpuContainer</td><td>Placeholder that logs and returns. GPU containers are registered by pool creation.</td></tr>
     <tr><td>34</td><td>ListContainers</td><td>Lists the names and ids of the active pools on this node.</td></tr>
     <tr><td>35</td><td>QueryTaskProgress</td><td>Answers whether this node still holds a given cross-node task. Also carries the rejoin notice for nodes held dead.</td></tr>
+    <tr><td>36</td><td>RegisterFederation</td><td>Remembers a federated runtime (id, name, address, port) in this runtime's IPC manager, so tasks routed with <code>PoolQuery::Federated</code> reach it.</td></tr>
+    <tr><td>37</td><td>EditFederation</td><td>Changes the address or port of a registered federation.</td></tr>
+    <tr><td>38</td><td>ListFederations</td><td>Lists the federations this runtime knows.</td></tr>
   </tbody>
 </table></div>
 

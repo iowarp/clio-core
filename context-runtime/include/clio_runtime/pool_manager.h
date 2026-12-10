@@ -552,6 +552,13 @@ class PoolManager {
   /** @return path of this node's pool log. */
   std::string PoolLogPath() const;
 
+  /**
+   * fsync a file and the directory holding it, so its contents and name
+   * survive power loss. Best effort; failures are logged.
+   * @param path the file
+   */
+  static void SyncFileAndDirectory(const std::string &path);
+
   /** While true, pools being created are re-creations from the pool log:
    *  their containers take the Restart() path and are not logged again. */
   void SetReplayingPools(bool v) { replaying_pools_ = v; }

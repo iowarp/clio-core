@@ -142,6 +142,22 @@ PoolQuery PoolQuery::FromString(const std::string& str) {
   std::transform(lower_str.begin(), lower_str.end(), lower_str.begin(),
                  [](unsigned char c) { return std::tolower(c); });
 
+  // Federated form (issue #270): "fed:<federation_id>[:<inner query>]".
+  if (lower_str.rfind("fed:", 0) == 0) {
+    std::string rest = str.substr(4);
+    size_t colon = rest.find(':');
+    FederationId fed_id =
+        static_cast<FederationId>(std::stoul(rest.substr(0, colon)));
+    if (fed_id == kNullFederationId) {
+      throw std::invalid_argument("Invalid PoolQuery string: '" + str +
+                                  "' (federation id 0 is the null id)");
+    }
+    PoolQuery inner = (colon == std::string::npos)
+                          ? PoolQuery::Local()
+                          : PoolQuery::FromString(rest.substr(colon + 1));
+    return PoolQuery::Federated(fed_id, inner);
+  }
+
   if (lower_str == "local") {
     return PoolQuery::Local();
   } else if (lower_str == "broadcast") {
@@ -199,6 +215,11 @@ PoolQuery PoolQuery::FromString(const std::string& str) {
 }
 
 std::string PoolQuery::ToString() const {
+  if (IsFederated()) {
+    PoolQuery inner = *this;
+    inner.federation_id_ = kNullFederationId;
+    return "fed:" + std::to_string(federation_id_) + ":" + inner.ToString();
+  }
   switch (routing_mode_) {
     case RoutingMode::Local:
       return "local";

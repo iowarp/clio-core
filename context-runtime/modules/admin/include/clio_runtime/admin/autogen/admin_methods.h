@@ -43,6 +43,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kAnnounceShutdown = 32;
 GLOBAL_CROSS_CONST clio::run::u32 kRegisterGpuContainer = 33;
 GLOBAL_CROSS_CONST clio::run::u32 kListContainers = 34;
 GLOBAL_CROSS_CONST clio::run::u32 kQueryTaskProgress = 35;
+GLOBAL_CROSS_CONST clio::run::u32 kRegisterFederation = 36;
+GLOBAL_CROSS_CONST clio::run::u32 kEditFederation = 37;
+GLOBAL_CROSS_CONST clio::run::u32 kListFederations = 38;
 GLOBAL_CROSS_CONST clio::run::u32 kGetPoolModule = 39;
 
 GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 40;
@@ -78,6 +81,9 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[33] = "RegisterGpuContainer";
     v[34] = "ListContainers";
     v[35] = "QueryTaskProgress";
+    v[36] = "RegisterFederation";
+    v[37] = "EditFederation";
+    v[38] = "ListFederations";
     v[39] = "GetPoolModule";
     return v;
   }();

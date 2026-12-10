@@ -231,6 +231,12 @@ class Cluster:
         'CLIO_MEMFD_DIR': f'{self.local_root}/memfd',
         # Test-only partition hook (see partition()): absent file = none.
         'CLIO_TEST_PARTITION_FILE': f'{self.local_root}/test_partition',
+        # Test-only crash hook (see arm_kill_after_free()): absent = none.
+        'CLIO_TEST_KILL_AFTER_FREE_FILE':
+            f'{self.local_root}/test_kill_after_free',
+        # Test-only inode flush interleaving (see arm_inode_flush_delay()).
+        'CLIO_TEST_INODE_FLUSH_DELAY_FILE':
+            f'{self.local_root}/test_inode_flush_delay',
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -751,6 +757,31 @@ compose:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
     ids = ' '.join(str(i) for i in node_ids)
     sh(host, f'echo "{ids}" > {self.local_root}/test_partition')
+
+  def arm_kill_after_free(self, host, pattern=''):
+    """Make `host`'s daemon SIGKILL itself right after it next frees the
+    blocks of a blob whose name matches `pattern` (a regex; '' = any blob).
+    Test hook CLIO_TEST_KILL_AFTER_FREE_FILE (#1513)."""
+    sh(host, f'printf "%s\\n" {shlex.quote(pattern)} '
+             f'> {self.local_root}/test_kill_after_free')
+
+  def disarm_kill_after_free(self, host):
+    """Undo arm_kill_after_free() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_kill_after_free')
+
+  def arm_inode_flush_delay(self, host, ino, us):
+    """Make `host`'s hash_fs hold inode `ino` (st_ino, the packed id) for
+    `us` microseconds before each store of its record, and make a flush
+    waiting on another task's store of it check what it owes right after
+    that store ends, then wait us/3 before looking again -- the window in
+    which a third task takes the record (#1514). Test hook
+    CLIO_TEST_INODE_FLUSH_DELAY_FILE; takes effect within ~0.5 s."""
+    sh(host, f'echo "{int(ino)} {int(us)}" > '
+             f'{self.local_root}/test_inode_flush_delay')
+
+  def disarm_inode_flush_delay(self, host):
+    """Undo arm_inode_flush_delay() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_inode_flush_delay')
 
   def heal(self, host):
     """Undo partition() on `host`."""

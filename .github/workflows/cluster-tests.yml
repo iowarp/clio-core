@@ -7,7 +7,6 @@ name: Cluster Tests
 #   * ManyToOne  — PoolQuery::ManyToOne (time-windowed batch + AggregateIn +
 #     1->N broadcast on the neighborhood leader). Single-node, run in-container:
 #       - clio_run_bdev_chimod_tests "[manytoone]" (bdev AllocateBlocks batch)
-#       - clio_run_cfs_test (context-filesystem deferred-append sequencer)
 #   * AllToOne   — PoolQuery::AllToOne count-based barrier: the aggregate is held
 #     until a task from EVERY container in the pool has arrived. Exercised on a
 #     real 4-node cluster.
@@ -90,7 +89,6 @@ jobs:
       # Compile ONCE inside the deps-cpu image so the binaries link against the
       # same libraries the runtime node containers provide at runtime. The flag
       # set is the SUPERSET of all three suites' needs:
-      #   * CLIO_CTE_ENABLE_FILESYSTEM=ON   — builds clio_run_cfs_test (ManyToOne)
       #   * CLIO_CTE_ENABLE_FUSE_ADAPTER=ON — builds clio_cte_fuse (needs libfuse3)
       #   * CLIO_CORE_ENABLE_MPI=ON         — builds test_with_runtime_cache, the
       #     MPI driver for the CLIO_WITH_RUNTIME=1 attach-or-start suite (#1015)
@@ -111,7 +109,6 @@ jobs:
               # FATAL_ERROR without the headers.
               for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq libfuse3-dev && break || sleep 5; done
               cmake --preset release -DCLIO_CORE_ENABLE_PYTHON=OFF \
-                -DCLIO_CTE_ENABLE_FILESYSTEM=ON \
                 -DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON \
                 -DCLIO_CORE_ENABLE_MPI=ON \
                 -DCLIO_CORE_ENABLE_DOCKER_CI=ON
@@ -143,9 +140,6 @@ jobs:
 
               echo "==== ManyToOne collective (bdev AllocateBlocks batch) ===="
               ./clio_run_bdev_chimod_tests "[manytoone]"
-
-              echo "==== ManyToOne via context-filesystem deferred append ===="
-              ./clio_run_cfs_test
 
               # Hand back any root-owned artifacts the tests left behind.
               chown -R "$HOST_UID:$HOST_GID" . 2>/dev/null || true

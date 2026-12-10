@@ -312,7 +312,14 @@ class TransactionLog {
  public:
   /** Format marker written as the first 4 bytes of every WAL shard file
    *  created by this (sequence-numbered) record format. */
-  static constexpr uint32_t kWalMagic = 0x57414C32;  // "WAL2"
+  static constexpr uint32_t kWalMagic = 0x57414C33;  // "WAL3"
+
+  /** Magic of the previous format: identical records, except that the raw
+   *  PoolQuery in kExtendBlob / kExtendReplica blocks is
+   *  PoolQuery::kLegacySize bytes (before the federation id was appended,
+   *  issue #270). Load() reads it and upgrades those payloads; an existing
+   *  WAL2 shard is migrated to WAL3 before anything is appended to it. */
+  static constexpr uint32_t kWalMagicV2 = 0x57414C32;  // "WAL2"
 
   TransactionLog() = default;
   ~TransactionLog() { Close(); }
@@ -376,11 +383,107 @@ class TransactionLog {
     std::error_code ec;
     const auto sz = fs::file_size(file_path_, ec);
     const bool is_new = ec || sz == 0;
+    if (!is_new && ReadFileMagic(file_path_) == kWalMagicV2) {
+      MigrateLegacyFile();
+    }
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
       dirty_ = true;  // the new file's magic (and name) are not durable yet
+    }
+  }
+
+  /**
+   * Read the 4-byte format magic a shard file opens with.
+   * @param path shard file
+   * @return the magic, or 0 if the file is missing or shorter than 4 bytes
+   */
+  static uint32_t ReadFileMagic(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    uint32_t magic = 0;
+    if (!ifs.is_open()) return 0;
+    ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+    return ifs.good() ? magic : 0;
+  }
+
+  /**
+   * Rewrite a WAL2 shard as WAL3 (issue #270), so records appended after it
+   * share one format. Load() already upgrades every record it returns; they
+   * are written to a temp file under the current magic and durably renamed
+   * over the shard. On failure the shard is left as it was (and appending
+   * would then mix formats, so the error is loud).
+   */
+  void MigrateLegacyFile() {
+    const std::string tmp = file_path_ + ".v3tmp";
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      uint32_t magic = kWalMagic;
+      out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+      for (const auto &rec : Load()) {
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+      }
+    }
+    if (!DurableReplace(tmp, file_path_)) {
+      HLOG(kError,
+           "TransactionLog: could not migrate WAL2 shard {} to WAL3; new "
+           "records appended to it will not replay",
+           file_path_);
+      return;
+    }
+    HLOG(kInfo, "TransactionLog: migrated {} from WAL2 to WAL3", file_path_);
+  }
+
+  /**
+   * Upgrade one record of a WAL2 shard to the WAL3 payload layout: in
+   * kExtendBlob / kExtendReplica, every block's raw PoolQuery grows from
+   * PoolQuery::kLegacySize bytes to sizeof(PoolQuery). The appended bytes
+   * are the new trailing fields' defaults (no federation: all zero). Other
+   * record types are unchanged.
+   * @param type record type
+   * @param payload WAL2 payload
+   * @return the WAL3 payload (the input unchanged if it cannot be parsed:
+   *         replay then reports it as corrupt, as it would have before)
+   */
+  static std::vector<char> UpgradeLegacyPayload(TxnType type,
+                                                const std::vector<char> &payload) {
+    if (type != TxnType::kExtendBlob && type != TxnType::kExtendReplica) {
+      return payload;
+    }
+    constexpr size_t kOld = clio::run::PoolQuery::kLegacySize;
+    constexpr size_t kGrow = sizeof(clio::run::PoolQuery) - kOld;
+    try {
+      size_t off = 0;
+      ReadU32(payload, off);  // tag_major_
+      ReadU32(payload, off);  // tag_minor_
+      ReadString(payload, off);  // blob_name_
+      if (type == TxnType::kExtendReplica) {
+        ReadU32(payload, off);     // replica_
+        ReadString(payload, off);  // replica_name_
+        ReadFloat(payload, off);   // score_
+        ReadU32(payload, off);     // flags_
+        ReadU32(payload, off);     // transform_flags_
+        ReadFloat(payload, off);   // min_score_
+      }
+      const clio::run::u32 n = ReadCount(
+          payload, off, 2 * sizeof(clio::run::u32) + kOld +
+                            2 * sizeof(clio::run::u64));
+      std::vector<char> out(payload.begin(), payload.begin() + off);
+      out.reserve(payload.size() + n * kGrow);
+      for (clio::run::u32 i = 0; i < n; ++i) {
+        const size_t blk = 2 * sizeof(clio::run::u32) + kOld;
+        Need(payload, off, blk + 2 * sizeof(clio::run::u64));
+        out.insert(out.end(), payload.begin() + off, payload.begin() + off + blk);
+        out.insert(out.end(), kGrow, 0);
+        off += blk;
+        out.insert(out.end(), payload.begin() + off,
+                   payload.begin() + off + 2 * sizeof(clio::run::u64));
+        off += 2 * sizeof(clio::run::u64);
+      }
+      out.insert(out.end(), payload.begin() + off, payload.end());
+      return out;
+    } catch (const std::out_of_range &) {
+      return payload;
     }
   }
 
@@ -789,7 +892,8 @@ class TransactionLog {
 
     uint32_t magic = 0;
     ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
-    if (!ifs.good() || magic != kWalMagic) {
+    const bool legacy = ifs.good() && magic == kWalMagicV2;
+    if (!ifs.good() || (magic != kWalMagic && !legacy)) {
       HLOG(kWarning,
            "TransactionLog::Load: '{}' is not a sequence-numbered WAL file "
            "(missing/mismatched format magic) -- ignoring it. Old-format "
@@ -829,6 +933,9 @@ class TransactionLog {
       ifs.read(payload.data(), payload_size);
       if (static_cast<uint32_t>(ifs.gcount()) != payload_size) break;
 
+      if (legacy) {
+        payload = UpgradeLegacyPayload(static_cast<TxnType>(type_byte), payload);
+      }
       entries.push_back(
           WalRecord{static_cast<TxnType>(type_byte), seq, std::move(payload)});
     }

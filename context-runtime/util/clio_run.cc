@@ -46,6 +46,8 @@ void PrintUsage() {
             << "  refresh         Autogenerate ChiMod method files\n"
             << "  viz             Control the web dashboard:\n"
             << "                  viz <start|stop|status> (see viz --help)\n"
+            << "  federation      Register federated runtimes:\n"
+            << "                  federation <register|edit|list> (see federation --help)\n"
             << "  version         Print the version (also --version, -V)\n"
             << "\n"
             << "Legacy nested forms (still supported):\n"
@@ -161,6 +163,8 @@ int main(int argc, char* argv[]) {
       return Config(new_argc, new_argv);
     } else if (cmd == "viz") {
       return Viz(new_argc, new_argv);
+    } else if (cmd == "federation") {
+      return Federation(new_argc, new_argv);
     }
   }
 
