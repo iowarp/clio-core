@@ -149,6 +149,19 @@ class Client : public clio::run::ContainerClient,
                    std::string *value) override;
   int SetxattrPath(const std::string &path, const std::string &name,
                    const std::string &value, int flags) override;
+  /**
+   * single_fs serves one node, so a mount may cache like a local
+   * filesystem: attributes and names for a second, pages across opens while
+   * a file is unchanged, and the writeback cache.
+   */
+  clio::cte::fs::FsCacheHints CacheHints() override {
+    clio::cte::fs::FsCacheHints h;
+    h.attr_timeout_s = 1.0;
+    h.entry_timeout_s = 1.0;
+    h.keep_pages = true;
+    h.writeback = true;
+    return h;
+  }
   int ListxattrPath(const std::string &path,
                     std::vector<std::string> *names) override;
   int RemovexattrPath(const std::string &path,

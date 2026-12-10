@@ -61,6 +61,32 @@ struct FsStat {
 /** UtimensPath: leave this timestamp as it is. */
 inline constexpr int64_t kFsTimeOmit = -1;
 
+/**
+ * How much a kernel mount (clio_cte_fuse) may cache in front of this
+ * filesystem. The filesystem knows who else can change its files, so it
+ * decides; the mount only applies the answer. The defaults cache nothing,
+ * which is always correct.
+ */
+struct FsCacheHints {
+  /** Seconds the kernel may reuse a file's attributes (stat). */
+  double attr_timeout_s = 0.0;
+  /** Seconds the kernel may reuse a name lookup (positive dentry). */
+  double entry_timeout_s = 0.0;
+  /** Seconds the kernel may remember that a name does not exist. */
+  double negative_timeout_s = 0.0;
+  /**
+   * Keep a file's pages across opens while its size and mtime are
+   * unchanged (checked at open: close-to-open, as on NFS).
+   */
+  bool keep_pages = false;
+  /**
+   * Let the kernel buffer writes and send them down in large batches. Only
+   * safe when nobody else changes a file's size behind this mount: the
+   * kernel then stops asking the filesystem for it.
+   */
+  bool writeback = false;
+};
+
 /** The client interface of a filesystem module. */
 class CLIO_CTE_GFS_API Filesystem {
  public:
@@ -123,6 +149,9 @@ class CLIO_CTE_GFS_API Filesystem {
                             std::vector<std::string> *names) = 0;
   virtual int RemovexattrPath(const std::string &path,
                               const std::string &name) = 0;
+
+  /** What a kernel mount may cache in front of this filesystem. */
+  virtual FsCacheHints CacheHints() { return FsCacheHints(); }
 
   /**
    * Read [offset, offset + count) of an open file only if this process can

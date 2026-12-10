@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -984,6 +985,28 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
     return -1;
   }
   return 0;
+}
+
+clio::cte::fs::FsCacheHints Client::CacheHints() {
+  clio::cte::fs::FsCacheHints h;
+  h.attr_timeout_s = 1.0;
+  h.entry_timeout_s = 1.0;
+  h.negative_timeout_s = 0.0;  // a create elsewhere must show up at once
+  h.keep_pages = true;
+  // How many containers share the namespace: with one, every change to a
+  // file reaches this node's container, so a size the kernel tracks itself
+  // (writeback) stays right for this mount's own writers.
+  auto *ipc = CLIO_CPU_IPC;
+  auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
+                                        clio::run::PoolQuery::Local(),
+                                        std::string("num_containers"));
+  auto fut = ipc->Send(task);
+  fut.Wait();
+  if (fut->GetReturnCode() == 0 && !fut->results_.empty()) {
+    h.writeback = std::strtoul(fut->results_.begin()->second.c_str(),
+                               nullptr, 10) == 1;
+  }
+  return h;
 }
 
 clio::cte::fs::FsSsize Client::ReadResidentFd(int fd, void *buf, size_t count,

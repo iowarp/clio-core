@@ -9,10 +9,12 @@
  * single_fs, shm_hashfs, shm_singlefs, or any future filesystem chimod, is
  * mounted by the same code.
  *
- * This front end keeps no policy of its own: no data or metadata cache, no
- * chunking, no layout. The kernel's attribute and name caches are off
- * (timeouts of 0) and its page cache is dropped on every open, so each call
- * reaches the filesystem, which owns coherence and caching. A file written
+ * This front end keeps no policy of its own: no cache, no chunking, no
+ * layout. How much the kernel may cache in front of the filesystem
+ * (attribute and name timeouts, pages across opens, the writeback cache) is
+ * the filesystem's answer to Filesystem::CacheHints(): it knows who else can
+ * change its files. CLIO_FUSE_{ATTR,ENTRY,NEGATIVE}_TIMEOUT,
+ * CLIO_FUSE_KEEP_PAGES and CLIO_FUSE_WRITEBACK override it. A file written
  * through the mount is the same file the POSIX/STDIO/MPI-IO adapters and the
  * HDF5 VFD see.
  *
@@ -193,15 +195,22 @@ int64_t TsNs(const FuseTimespec &ts) {
 
 // ---- operations (written once for every platform) ------------------------
 
+/** Whether the kernel writeback cache is on (set once in Init). */
+bool g_writeback = false;
+
+/** Env override of a hint: a number of seconds, or the hint when unset. */
+double EnvSeconds(const char *name, double hint) {
+  const char *v = std::getenv(name);
+  return (v != nullptr && *v != '\0') ? std::atof(v) : hint;
+}
+
+/** Env override of a boolean hint: "0" or "1", or the hint when unset. */
+bool EnvFlag(const char *name, bool hint) {
+  const char *v = std::getenv(name);
+  return (v != nullptr && *v != '\0') ? std::strcmp(v, "0") != 0 : hint;
+}
+
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
-  (void)conn;
-  // No caching policy here: the filesystem decides what is current.
-  cfg->use_ino = 1;
-  cfg->entry_timeout = 0;
-  cfg->attr_timeout = 0;
-  cfg->negative_timeout = 0;
-  cfg->kernel_cache = 0;
-  cfg->auto_cache = 0;
   // Connect after daemonizing: the runtime client's threads must live in
   // the process that serves the mount. The pool may not exist yet when the
   // mount starts with the runtime (its compose still running): retry for
@@ -218,7 +227,36 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
                  "clio_cte_fuse: cannot connect to filesystem pool '%s'\n",
                  clio::cte::fs::GenericFs::PoolName().c_str());
     fuse_exit(fuse_get_context()->fuse);
+    return nullptr;
   }
+  // What the kernel may cache is the filesystem's call: it knows who else
+  // changes its files. CLIO_FUSE_* variables override it (benchmarks, or a
+  // user who knows the workload).
+  const clio::cte::fs::FsCacheHints h = g_fs->CacheHints();
+  cfg->use_ino = 1;
+  cfg->attr_timeout = EnvSeconds("CLIO_FUSE_ATTR_TIMEOUT", h.attr_timeout_s);
+  cfg->entry_timeout =
+      EnvSeconds("CLIO_FUSE_ENTRY_TIMEOUT", h.entry_timeout_s);
+  cfg->negative_timeout =
+      EnvSeconds("CLIO_FUSE_NEGATIVE_TIMEOUT", h.negative_timeout_s);
+  cfg->kernel_cache = 0;
+  // Pages survive an open only while size and mtime are unchanged.
+  cfg->auto_cache = EnvFlag("CLIO_FUSE_KEEP_PAGES", h.keep_pages) ? 1 : 0;
+  conn->max_write = 1u << 20;
+  conn->max_readahead = 1u << 20;
+#ifdef FUSE_CAP_WRITEBACK_CACHE
+  if (EnvFlag("CLIO_FUSE_WRITEBACK", h.writeback) &&
+      (conn->capable & FUSE_CAP_WRITEBACK_CACHE)) {
+    conn->want |= FUSE_CAP_WRITEBACK_CACHE;
+    g_writeback = true;
+  }
+#endif
+  std::fprintf(stderr,
+               "clio_cte_fuse: pool '%s': attr %.1fs, entry %.1fs, "
+               "negative %.1fs, keep pages %s, writeback %s\n",
+               clio::cte::fs::GenericFs::PoolName().c_str(),
+               cfg->attr_timeout, cfg->entry_timeout, cfg->negative_timeout,
+               cfg->auto_cache ? "on" : "off", g_writeback ? "on" : "off");
   return nullptr;
 }
 
@@ -311,6 +349,13 @@ int Utimens(const char *path, const FuseTimespec tv[2], fuse_file_info *fi) {
 }
 
 int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
+  if (g_writeback) {
+    // The kernel now owns the end of file and may read pages back to fill
+    // a partial write: appends arrive as writes at its offset, and a
+    // write-only open must be readable.
+    flags &= ~O_APPEND;
+    if ((flags & O_ACCMODE) == O_WRONLY) flags = (flags & ~O_ACCMODE) | O_RDWR;
+  }
   errno = 0;
   const int fd = g_fs->OpenFd(path, flags, static_cast<int>(mode));
   if (fd < 0) return Err();
@@ -318,7 +363,6 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   h->fd = fd;
   h->append = (flags & O_APPEND) != 0;
   fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
-  fi->keep_cache = 0;  // the next open sees what others wrote
   return 0;
 }
 
