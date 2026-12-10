@@ -2531,6 +2531,11 @@ endif()
 if(TARGET clio_cte_filesystem_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_filesystem_client clio_cte_filesystem_runtime)
 endif()
+# GenericFs (#1509): NEEDED by every filesystem module's client and by the
+# POSIX / STDIO / MPI-IO interceptors.
+if(TARGET clio_cte_generic_fs)
+  list(APPEND PIP_LIB_TARGETS clio_cte_generic_fs)
+endif()
 # Stream chimod: NEEDED by the filesystem chimod (file sizes and deferred
 # appends) and so, transitively, by clio_cte_fuse.
 if(TARGET clio_cte_stream_client)

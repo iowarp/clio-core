@@ -12,8 +12,6 @@ add_executable(clio_cte_posix_unit_tests
 
 target_link_libraries(clio_cte_posix_unit_tests
     clio_cte_posix
-    clio_cte_filesystem_client  # descriptor layer + chimod client
-    clio_cte_filesystem_client
     clio_cte_core_client
     ctp::cxx
     ctp::interceptor
@@ -50,4 +48,22 @@ if(CLIO_CORE_ENABLE_TESTS)
         RESOURCE_LOCK "clio_runtime"
         TIMEOUT 120
         LABELS "msan_skip")
+
+    # The same tests through GenericFs against a hash_fs pool (#1509): the
+    # adapter links no filesystem module; CLIO_FS_POOL picks the pool and the
+    # runtime loads the module that serves it.
+    if(TARGET clio_cte_hash_fs_runtime)
+        add_dependencies(clio_cte_posix_unit_tests clio_cte_hash_fs_runtime clio_cte_hash_fs_client)
+        add_test(
+            NAME clio_cte_posix_unit_tests_hash_fs
+            COMMAND clio_cte_posix_unit_tests
+            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+        )
+        set_tests_properties(clio_cte_posix_unit_tests_hash_fs PROPERTIES
+            ENVIRONMENT "CLIO_SERVER_CONF=${CMAKE_CURRENT_SOURCE_DIR}/../cfs_adapter_config_hash_fs.yaml;CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_FS_POOL=clio_cte_hash_fs"
+            RESOURCE_LOCK "clio_runtime"
+            TIMEOUT 120
+            LABELS "msan_skip"
+        )
+    endif()
 endif()

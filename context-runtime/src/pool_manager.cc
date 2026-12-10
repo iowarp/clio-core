@@ -1771,4 +1771,26 @@ void PoolManager::ClearPoolLog() {
   }
 }
 
+ContainerClient *PoolManager::MakePoolClientBase(const std::string &pool) {
+  PoolId pool_id;
+  ClientModInfo *mod = CLIO_MODULE_MANAGER->ClientLoadModule(pool, &pool_id);
+  if (mod == nullptr) return nullptr;
+  ContainerClient *client = mod->alloc_func();
+  if (client == nullptr) return nullptr;
+  client->Init(pool_id);
+  std::lock_guard<std::mutex> g(pool_clients_mu_);
+  pool_clients_[pool] = client;
+  pool_clients_[pool_id.ToString()] = client;
+  return client;
+}
+
+ContainerClient *PoolManager::GetPoolClientBase(const std::string &pool) {
+  {
+    std::lock_guard<std::mutex> g(pool_clients_mu_);
+    auto it = pool_clients_.find(pool);
+    if (it != pool_clients_.end()) return it->second;
+  }
+  return MakePoolClientBase(pool);
+}
+
 }  // namespace clio::run

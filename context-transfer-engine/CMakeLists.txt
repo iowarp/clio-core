@@ -61,6 +61,11 @@ else()
     message(STATUS "CTE: stream chimod disabled (use -DCLIO_CTE_ENABLE_STREAM=ON)")
 endif()
 
+# GenericFs (#1509) -- the filesystem interface every filesystem module's
+# client implements, and the client the I/O interceptors link. Built before
+# the filesystem modules, whose clients derive from it.
+add_subdirectory(generic_fs)
+
 # single_fs -- the one-node filesystem namespace the FUSE daemon runs
 # in-process (a library over the CTE core; CLIO_FS_BACKEND=single_fs)
 option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs library" ON)

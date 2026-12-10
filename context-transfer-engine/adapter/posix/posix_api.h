@@ -43,7 +43,6 @@
 
 #include "clio_ctp/util/logging.h"
 #include "clio_ctp/util/real_api.h"
-#include "adapter/adapter_constants.h"
 
 #ifndef O_TMPFILE
 #define O_TMPFILE 0

@@ -1,0 +1,98 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved. BSD 3-Clause license.
+ */
+
+/**
+ * @file filesystem.h
+ * The client interface every clio filesystem module implements (#1509).
+ *
+ * A filesystem module's client derives from Filesystem and exports itself
+ * with CLIO_CLIENT_CC. GenericFs then reaches it through the pool it serves
+ * (PoolManager::GetPoolClient<Filesystem>) without naming the module, so no
+ * caller -- POSIX, STDIO, MPI-IO -- links or chooses a filesystem. How a
+ * module lays files out in the CTE is its own business; nothing above this
+ * interface splits I/O into pages or blobs.
+ *
+ * Paths passed in are filesystem paths: GenericFs strips the clio:: marker
+ * before calling. Descriptors are the module's own (they are only ever handed
+ * back to the module that issued them). Errors follow POSIX: -1 and errno.
+ */
+
+#ifndef CLIO_CTE_GENERIC_FS_FILESYSTEM_H_
+#define CLIO_CTE_GENERIC_FS_FILESYSTEM_H_
+
+#include <sys/types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "clio_cte/generic_fs/api.h"
+
+namespace clio::cte::fs {
+
+/** 64-bit file offset (MSVC's off_t is 32 bits). */
+using FsOff = int64_t;
+
+/** Byte count / error return, mirroring ssize_t. */
+using FsSsize = int64_t;
+
+/**
+ * A file's attributes, named like struct stat's members so a module can fill
+ * it with the same code that fills a struct stat.
+ */
+struct FsStat {
+  uint64_t st_dev = 0;
+  uint64_t st_ino = 0;
+  uint32_t st_mode = 0;
+  uint64_t st_nlink = 0;
+  uint32_t st_uid = 0;
+  uint32_t st_gid = 0;
+  int64_t st_size = 0;
+  int64_t st_blksize = 0;
+  int64_t st_blocks = 0;
+};
+
+/** The client interface of a filesystem module. */
+class CLIO_CTE_GFS_API Filesystem {
+ public:
+  virtual ~Filesystem();
+
+  /**
+   * Finish binding after Init(pool_id): reach the pools this filesystem is
+   * configured with and become this process's client of the module.
+   * @return false if the pool cannot be served
+   */
+  virtual bool Connect() = 0;
+
+  /** Whether fd was issued by this filesystem and is still open. */
+  virtual bool IsFdTracked(int fd) = 0;
+
+  virtual int OpenFd(const std::string &path, int flags, int mode) = 0;
+  virtual FsSsize ReadFd(int fd, void *buf, size_t count) = 0;
+  virtual FsSsize WriteFd(int fd, const void *buf, size_t count) = 0;
+  virtual FsSsize PreadFd(int fd, void *buf, size_t count, FsOff offset) = 0;
+  virtual FsSsize PwriteFd(int fd, const void *buf, size_t count,
+                           FsOff offset) = 0;
+  virtual FsOff SeekFd(int fd, FsOff offset, int whence) = 0;
+  virtual FsOff TellFd(int fd) = 0;
+  virtual FsOff SizeFd(int fd) = 0;
+  virtual int CloseFd(int fd) = 0;
+  virtual int SyncFd(int fd) = 0;
+  virtual int FtruncateFd(int fd, FsOff length) = 0;
+  virtual int StatFdInfo(int fd, FsStat *out) = 0;
+
+  virtual int TruncatePath(const std::string &path, FsOff length) = 0;
+  virtual int RemovePath(const std::string &path) = 0;
+  virtual int RenamePath(const std::string &src, const std::string &dst) = 0;
+  virtual int ReaddirPath(const std::string &path,
+                          std::vector<std::string> *out) = 0;
+  /** ENOENT (and -1) if the path does not exist. */
+  virtual int StatPathInfo(const std::string &path, FsStat *out) = 0;
+};
+
+}  // namespace clio::cte::fs
+
+#endif  // CLIO_CTE_GENERIC_FS_FILESYSTEM_H_

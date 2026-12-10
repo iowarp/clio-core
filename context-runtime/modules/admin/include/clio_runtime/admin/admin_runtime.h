@@ -359,6 +359,13 @@ public:
       clio::run::shared_ptr<QueryTaskProgressTask> &task);
 
   /**
+   * Handle GetPoolModule - resolve a pool to its module's client library.
+   * @param task names the pool; receives its id, module and client library
+   */
+  clio::run::TaskResume GetPoolModule(
+      clio::run::shared_ptr<GetPoolModuleTask> &task);
+
+  /**
    * Handle HeartbeatProbe - Periodic SWIM failure detector
    * Sends direct probes, escalates to indirect probes, manages suspicion
    */

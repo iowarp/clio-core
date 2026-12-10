@@ -6,6 +6,7 @@
 #define CLIO_CTE_HASH_FS_FILESYSTEM_CLIENT_H_
 
 #include <clio_cte/core/core_client.h>
+#include <clio_cte/generic_fs/filesystem.h>
 #include <atomic>
 #include "clio_cte/hash_fs/api.h"
 
@@ -87,7 +88,8 @@ static constexpr dev_t kClioStDev = static_cast<dev_t>(0xC110);
  * filesystem operations routed through the filesystem chimod, which owns the
  * path->tag mapping, page-blob I/O, and per-file logical-size metadata.
  */
-class Client : public clio::cte::core::Client {
+class Client : public clio::cte::core::Client,
+               public clio::cte::fs::Filesystem {
  public:
   Client() = default;
   explicit Client(const clio::run::PoolId &fs_pool_id) { Init(fs_pool_id); }
@@ -958,7 +960,7 @@ class Client : public clio::cte::core::Client {
   }
 
   /** Whether fd was issued by us (and is still open). */
-  bool IsFdTracked(int fd) {
+  bool IsFdTracked(int fd) override {
     if (fd < kCfsFdBase) {
       return false;
     }
@@ -995,7 +997,10 @@ class Client : public clio::cte::core::Client {
   }
 
   /** Bind the filesystem pool on first tracked use. */
-  static bool EnsureInit();
+  bool EnsureInit();
+
+  /** Connect() bound this client itself (it may not be the singleton). */
+  bool connected_ = false;
 
   /**
    * open(2) for a `clio::`-prefixed path (the interception adapters). With
@@ -1006,18 +1011,18 @@ class Client : public clio::cte::core::Client {
    * @param mode creation mode
    * @return a descriptor, or -1 with errno set
    */
-  int OpenFd(const std::string &raw_path, int flags, int mode);
-  FsSsize ReadFd(int fd, void *buf, size_t count);
-  FsSsize WriteFd(int fd, const void *buf, size_t count);
-  FsSsize PreadFd(int fd, void *buf, size_t count, FsOff offset);
-  FsSsize PwriteFd(int fd, const void *buf, size_t count, FsOff offset);
-  FsOff SeekFd(int fd, FsOff offset, int whence);
-  FsOff TellFd(int fd);
-  FsOff SizeFd(int fd);
-  int CloseFd(int fd);
+  int OpenFd(const std::string &raw_path, int flags, int mode) override;
+  FsSsize ReadFd(int fd, void *buf, size_t count) override;
+  FsSsize WriteFd(int fd, const void *buf, size_t count) override;
+  FsSsize PreadFd(int fd, void *buf, size_t count, FsOff offset) override;
+  FsSsize PwriteFd(int fd, const void *buf, size_t count, FsOff offset) override;
+  FsOff SeekFd(int fd, FsOff offset, int whence) override;
+  FsOff TellFd(int fd) override;
+  FsOff SizeFd(int fd) override;
+  int CloseFd(int fd) override;
   /** fsync(2): make the file durable (SyncDurable). Writes are synchronous,
    *  so there is nothing to drain first. */
-  int SyncFd(int fd);
+  int SyncFd(int fd) override;
 
   // ---- fsync(2) durability (shared by the interceptors and FUSE) ----
 
@@ -1077,11 +1082,11 @@ class Client : public clio::cte::core::Client {
    * @return 0 or -EIO
    */
   int SyncMetaDurable();
-  int FtruncateFd(int fd, FsOff length);
-  int TruncatePath(const std::string &raw_path, FsOff length);
-  int RemovePath(const std::string &raw_path);
-  int RenamePath(const std::string &raw_src, const std::string &raw_dst);
-  int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out);
+  int FtruncateFd(int fd, FsOff length) override;
+  int TruncatePath(const std::string &raw_path, FsOff length) override;
+  int RemovePath(const std::string &raw_path) override;
+  int RenamePath(const std::string &raw_src, const std::string &raw_dst) override;
+  int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out) override;
 
   /** Stable 64-bit synthetic inode from the bare path. */
   static uint64_t SyntheticInode(const std::string &path) {
@@ -1114,6 +1119,27 @@ class Client : public clio::cte::core::Client {
       buf->st_blocks =
           static_cast<decltype(buf->st_blocks)>((size + 511) / 512);
     }
+  }
+
+  // ---- clio::cte::fs::Filesystem (#1509) ---------------------------------
+
+  /**
+   * Bind the pools this filesystem is configured with (after Init) and
+   * become this process's client of the module, as CLIO_CFS_CLIENT_INIT does
+   * for the singleton. GenericFs calls this on the client it loads.
+   * @return false if the pool did not report its pools
+   */
+  bool Connect() override;
+
+  /** Filesystem::StatFdInfo: fstat(2) into an FsStat. */
+  int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {
+    return StatFd(fd, out);
+  }
+
+  /** Filesystem::StatPathInfo: stat(2) into an FsStat. */
+  int StatPathInfo(const std::string &path,
+                   clio::cte::fs::FsStat *out) override {
+    return StatPath(path, out);
   }
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */

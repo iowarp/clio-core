@@ -51,6 +51,7 @@
 
 #include "clio_ctp/data_structures/serialization/global_serialize.h"
 #include <cerrno>
+#include <cstdio>
 #include <chrono>
 #include <climits>
 #include <filesystem>
@@ -1713,6 +1714,58 @@ clio::run::TaskResume Runtime::ListContainers(
   CLIO_TASK_BODY_END
 }
 
+namespace {
+/**
+ * The client library beside a module's runtime library: the build and the
+ * install put lib<name>_client next to lib<name>_runtime.
+ * @param runtime_lib absolute path of the runtime library
+ * @return the client library's path, or empty if there is none
+ */
+std::string ClientLibOf(const std::string &runtime_lib) {
+  namespace fs = std::filesystem;
+  static constexpr char kRuntimeSuffix[] = "_runtime";
+  const fs::path p(runtime_lib);
+  std::string stem = p.stem().string();
+  const size_t n = sizeof(kRuntimeSuffix) - 1;
+  if (stem.size() <= n || stem.compare(stem.size() - n, n, kRuntimeSuffix)) {
+    return std::string();
+  }
+  stem.replace(stem.size() - n, n, "_client");
+  const fs::path client = p.parent_path() / (stem + p.extension().string());
+  std::error_code ec;
+  return fs::exists(client, ec) ? client.string() : std::string();
+}
+}  // namespace
+
+clio::run::TaskResume Runtime::GetPoolModule(
+    clio::run::shared_ptr<GetPoolModuleTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  const std::string name = task->pool_name_.str();
+  unsigned major = 0, minor = 0;
+  char tail = 0;
+  clio::run::PoolId id =
+      std::sscanf(name.c_str(), "%u.%u%c", &major, &minor, &tail) == 2
+          ? clio::run::PoolId(major, minor)
+          : pool_manager->FindPoolByName(name);
+  const auto *info = id.IsNull() ? nullptr : pool_manager->GetPoolInfo(id);
+  if (info == nullptr || !info->is_active_) {
+    HLOG(kDebug, "Admin: GetPoolModule: no pool '{}'", name);
+    task->SetReturnCode(ENOENT);
+    CLIO_CO_RETURN;
+  }
+  const std::string lib =
+      ClientLibOf(CLIO_MODULE_MANAGER->GetChiModLibPath(info->chimod_name_));
+  task->found_pool_id_ = id;
+  task->chimod_name_ = clio::run::priv::string(CTP_MALLOC, info->chimod_name_);
+  task->client_lib_path_ = clio::run::priv::string(CTP_MALLOC, lib);
+  task->SetReturnCode(lib.empty() ? ENOENT : 0);
+  HLOG(kDebug, "Admin: GetPoolModule '{}' -> {} ({}) client '{}'", name,
+       id.ToString(), info->chimod_name_, lib);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AddNode(clio::run::shared_ptr<AddNodeTask> &task) {
   CLIO_TASK_BODY_BEGIN
   HLOG(kInfo, "Admin: Executing AddNode for {}:{}", task->new_node_ip_.str(),
@@ -2643,6 +2696,7 @@ bool AdminClusterStats(clio::run::u32 method, clio::run::TaskStat *stat) {
     case Method::kAnnounceShutdown:
     case Method::kRegisterGpuContainer:
     case Method::kQueryTaskProgress:
+    case Method::kGetPoolModule:
       *stat = cost::Metadata();  // one table/map update or lookup
       return true;
     case Method::kMigrateContainers:

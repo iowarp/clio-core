@@ -26,6 +26,11 @@ namespace clio::cte::filesystem {
 // is clio::cte::filesystem::g_fs_client, matching the CLIO_CFS_CLIENT macro).
 CLIO_CTE_FS_DEFINE_GLOBAL_PTR_VAR_CC(clio::cte::filesystem::Client, g_fs_client);
 
+namespace {
+/** This process's client of the module is bound (INIT or Connect). */
+std::atomic<bool> g_client_ready{false};
+}  // namespace
+
 /**
  * Find the filesystem pool this process should use, by name or id.
  * @param fs_client client to bind (pool_id_ is set on success)
@@ -69,8 +74,7 @@ static bool ResolveFsPool(Client *fs_client,
  */
 bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
                           const clio::run::PoolQuery &pool_query) {
-  static bool s_initialized = false;
-  if (s_initialized) {
+  if (g_client_ready.load(std::memory_order_acquire)) {
     return true;
   }
   (void)config_path;  // configuration now flows through clio compose
@@ -100,7 +104,7 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
          "CFS ClientInit: SHM attribute cache unavailable; using RPC");
   }
 
-  s_initialized = true;
+  g_client_ready.store(true, std::memory_order_release);
   return true;
 }
 
@@ -114,15 +118,43 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
  * loaded into programs that do no clio I/O at all.
  */
 bool Client::EnsureInit() {
-  static bool ready = false;
-  if (ready) {
+  if (connected_ || g_client_ready.load(std::memory_order_acquire)) {
     return true;
   }
-  ready = CLIO_CFS_CLIENT_INIT();
+  const bool ready = CLIO_CFS_CLIENT_INIT();
   if (!ready) {
     HLOG(kError, "clio-fs: failed to initialize the filesystem client");
   }
   return ready;
+}
+
+bool Client::Connect() {
+  if (!BindPools()) {
+    HLOG(kError,
+         "clio-fs Connect: pool {}.{} did not report its data and stream pools",
+         pool_id_.major_, pool_id_.minor_);
+    return false;
+  }
+  if (!AttachShmCache()) {
+    HLOG(kDebug, "clio-fs Connect: SHM attribute cache unavailable; using RPC");
+  }
+  // The module's static helpers reach the process's client through the
+  // singleton: this client is that one from now on.
+  connected_ = true;
+  // If another client already holds that role (code in this process that
+  // uses the module directly, e.g. the HDF5 VFD), it keeps it: this client
+  // still serves every call made on it.
+  Client *expected = nullptr;
+  if (g_fs_client.compare_exchange_strong(expected, this,
+                                          std::memory_order_acq_rel)) {
+    g_client_ready.store(true, std::memory_order_release);
+  } else if (expected != this) {
+    HLOG(kWarning,
+         "clio-fs Connect: another client of this module (pool {}.{}) already "
+         "serves this process's module-wide helpers",
+         expected->pool_id_.major_, expected->pool_id_.minor_);
+  }
+  return true;
 }
 
 void Client::MakeParents(const std::string &path) {
@@ -1738,3 +1770,7 @@ int Client::CloseFd(int fd) {
 
 
 }  // namespace clio::cte::filesystem
+
+// The module's client entry points (#1509): a client process that names
+// only a pool loads this library and builds its Client through them.
+CLIO_CLIENT_CC(clio::cte::filesystem::Client)
