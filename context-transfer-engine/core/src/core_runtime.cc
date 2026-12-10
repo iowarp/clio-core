@@ -248,8 +248,12 @@ static bool KillAfterFreeArmed(const std::string &blob_name) {
 [[noreturn]] static void KillAfterFree(const std::string &blob_name) {
   HLOG(kError, "CLIO_TEST_KILL_AFTER_FREE_FILE: killing the runtime after "
        "freeing blob '{}'", blob_name);
+#if defined(SIGKILL)
   std::raise(SIGKILL);
   std::abort();
+#else
+  std::_Exit(137);  // no SIGKILL (Windows)
+#endif
 }
 
 /**
