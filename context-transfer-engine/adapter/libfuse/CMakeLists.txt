@@ -53,107 +53,25 @@ set(CLIO_FUSE3_INCLUDE_DIRS "${FUSE3_INCLUDE_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARY_DIRS "${FUSE3_LIBRARY_DIRS}" CACHE INTERNAL "")
 set(CLIO_FUSE3_LIBRARIES "${FUSE3_LIBRARIES}" CACHE INTERNAL "")
 
-# clio_fuse (#1518): one front end for every filesystem chimod. It links no
-# filesystem module: GenericFs loads the client of whichever chimod runs the
-# pool (CLIO_FS_POOL), and every operation goes through that client.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_executable(clio_fuse clio_fuse.cc)
-  target_include_directories(clio_fuse PRIVATE
-      ${FUSE3_INCLUDE_DIRS}
-      ${FUSE3_INCLUDEDIR})
-  target_link_directories(clio_fuse PRIVATE ${FUSE3_LIBRARY_DIRS})
-  target_link_libraries(clio_fuse
-      ${FUSE3_LIBRARIES}
-      clio_cte_generic_fs
-      ctp::cxx)
-  install(TARGETS clio_fuse RUNTIME DESTINATION bin)
-  install(TARGETS clio_fuse COMPONENT pip_package RUNTIME DESTINATION bin)
+# clio_cte_fuse (#1518): one FUSE front end for every filesystem chimod. It
+# links no filesystem module: GenericFs loads the client of whichever chimod
+# runs the pool (CLIO_FS_POOL), and every operation goes through that
+# client's clio::cte::fs::Filesystem interface. Linux only for now.
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(STATUS "clio_cte_fuse is built on Linux only")
+  return()
 endif()
 
-add_executable(clio_cte_fuse
-    fuse_cte.cc       # FUSE operation callbacks (unit-tested, coverage-tracked)
-    fuse_cte_main.cc  # process entry / mount glue (coverage-excluded)
-    fuse_single_fs.cc)  # CLIO_FS_BACKEND=single_fs: low-level session
-
-target_compile_definitions(clio_cte_fuse PRIVATE
-    FUSE_USE_VERSION=35
-    CLIO_CTE_FUSE_ENABLED)
-
+add_executable(clio_cte_fuse clio_cte_fuse.cc)
 target_include_directories(clio_cte_fuse PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CLIO_CTE_ROOT}
-    ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include
     ${FUSE3_INCLUDE_DIRS}
     ${FUSE3_INCLUDEDIR})  # parent of include/fuse3 so
                           # `#include <fuse3/fuse.h>` resolves
-
 target_link_directories(clio_cte_fuse PRIVATE ${FUSE3_LIBRARY_DIRS})
 target_link_libraries(clio_cte_fuse
     ${FUSE3_LIBRARIES}
-    clio_cte_single_fs          # CLIO_FS_BACKEND=single_fs: in-process namespace
-    clio_cte_filesystem_client  # the FUSE adapter now delegates to the chimod
-    clio_cte_core_client
-    clio_cte_replication_client  # FlushTagTask, for the async-replication
-                                 # fsync durability barrier (header-only use;
-                                 # no replication pool required at runtime)
-    clio_cte_stream_client       # deferred O_APPEND (StreamClient)
+    clio_cte_generic_fs
     ctp::cxx)
-
-# CLIO_FS_BACKEND=shm_single: single_fs with its file data path through the
-# shm write-through cache (shm_singlefs library).
-if(TARGET clio_cte_shm_singlefs AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_sources(clio_cte_fuse PRIVATE fuse_shm_single.cc)
-  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_SINGLE)
-  target_link_libraries(clio_cte_fuse clio_cte_shm_singlefs)
-endif()
-
-# CLIO_FS_BACKEND=hash: the hash_fs module behind the low-level API, the
-# kernel caching under hash_fs daemon leases (Linux only, like single_fs).
-if(TARGET clio_cte_hash_fs_client AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_sources(clio_cte_fuse PRIVATE fuse_hash.cc)
-  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_HASH)
-  target_link_libraries(clio_cte_fuse clio_cte_hash_fs_client)
-endif()
-
-# CLIO_FS_BACKEND=shm_hash: the hash backend with its file data path in the
-# daemon, through the shm write-through cache (shm_hashfs library).
-if(TARGET clio_cte_shm_hashfs_client AND TARGET clio_cte_hash_fs_client AND
-   CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_sources(clio_cte_fuse PRIVATE fuse_shm_hash.cc)
-  target_compile_definitions(clio_cte_fuse PRIVATE CLIO_CTE_FUSE_SHM_HASH)
-  target_link_libraries(clio_cte_fuse clio_cte_shm_hashfs_client)
-endif()
-
-# EXPERIMENTAL low-level adapter (issue #1007 follow-up): same delegated
-# operations, low-level session — attrs ride in create/lookup replies and
-# readdirplus, eliminating the per-create GETATTR round trips.
-#
-# Linux-only, and the guard has to SAY Linux: macFUSE's low-level API diverges
-# from libfuse's (different fuse_reply_entry/attr/create/statfs shapes, no
-# fuse_add_direntry_plus, struct fuse_darwin_attr in place of struct stat), so
-# a `NOT WIN32` guard silently opted macOS in and broke that build.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_executable(clio_cte_fuse_ll
-      fuse_cte.cc
-      fuse_cte_ll.cc)
-  target_compile_definitions(clio_cte_fuse_ll PRIVATE
-      FUSE_USE_VERSION=35
-      CLIO_CTE_FUSE_ENABLED)
-  target_include_directories(clio_cte_fuse_ll PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}
-      ${CLIO_CTE_ROOT}
-      ${CMAKE_SOURCE_DIR}/context-transfer-engine/filesystem/include
-      ${FUSE3_INCLUDE_DIRS}
-      ${FUSE3_INCLUDEDIR})
-  target_link_directories(clio_cte_fuse_ll PRIVATE ${FUSE3_LIBRARY_DIRS})
-  target_link_libraries(clio_cte_fuse_ll
-      ${FUSE3_LIBRARIES}
-      clio_cte_filesystem_client
-      clio_cte_core_client
-      clio_cte_replication_client
-      clio_cte_stream_client
-      ctp::cxx)
-endif()
 
 install(TARGETS clio_cte_fuse
     RUNTIME DESTINATION bin)

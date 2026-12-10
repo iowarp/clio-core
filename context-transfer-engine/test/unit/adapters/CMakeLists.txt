@@ -31,7 +31,7 @@ if(CLIO_CTE_ENABLE_ADIOS2_ADAPTER)
     add_subdirectory(adios2)
 endif()
 
-# FUSE adapter tests (doesn't require ELF or libfuse3 — tests internal components)
+# clio_cte_fuse mount tests, one per filesystem chimod (#1518)
 if(CLIO_CTE_ENABLE_FUSE_ADAPTER)
     add_subdirectory(libfuse)
 endif()

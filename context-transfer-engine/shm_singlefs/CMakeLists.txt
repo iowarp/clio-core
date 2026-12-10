@@ -22,9 +22,8 @@ foreach(_t clio_cte_shm_singlefs_runtime clio_cte_shm_singlefs_client)
       $<INSTALL_INTERFACE:include>)
 endforeach()
 
-# ConnectDataCache: the runtime's and the FUSE daemon's in-process single_fs
-# (CLIO_FS_BACKEND=shm_single, until the mount goes through GenericFs,
-# #1518) connect their store with it.
+# ConnectDataCache: the shm_singlefs container connects its single_fs
+# engine's store to the shm cache segment with it.
 add_library(clio_cte_shm_singlefs SHARED src/data_cache.cc)
 set_target_properties(clio_cte_shm_singlefs PROPERTIES
     WINDOWS_EXPORT_ALL_SYMBOLS ON EXPORT_NAME shm_singlefs_data_cache)

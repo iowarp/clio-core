@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.10)
 project(clio_cte_single_fs)
 
-# single_fs (FUSE-oriented; see filesystem/single.md section 9): the
-# namespace library the FUSE daemon runs in-process, a memory-bounded cache
-# of per-item CTE blobs.
+# single_fs engine (see filesystem/single.md section 9): the namespace, a
+# memory-bounded cache of per-item CTE blobs, that the single_fs chimod's
+# container runs.
 add_library(clio_cte_single_fs SHARED
   src/types.cc
   src/store.cc
@@ -20,7 +20,6 @@ target_include_directories(clio_cte_single_fs PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(clio_cte_single_fs PUBLIC clio_cte_core_client)
-# clio_cte_fuse links this library, so it ships with every install.
 # In the chimod's export set: its runtime links this engine.
 set_target_properties(clio_cte_single_fs PROPERTIES EXPORT_NAME single_fs_engine)
 install(TARGETS clio_cte_single_fs

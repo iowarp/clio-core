@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Mount one filesystem pool with clio_fuse and exercise it (#1518).
+# Mount one filesystem pool with clio_cte_fuse and exercise it (#1518).
 #
-# clio_fuse names no filesystem: CLIO_FS_POOL picks the pool and GenericFs
+# clio_cte_fuse names no filesystem: CLIO_FS_POOL picks the pool and GenericFs
 # loads the client of whichever chimod runs it. ctest runs this once per
 # filesystem chimod (hash_fs, shm_hashfs, single_fs, shm_singlefs, ...), each
 # with a compose that has only that filesystem.
@@ -13,7 +13,7 @@
 # Environment:
 #   CLIO_SERVER_CONF  the compose to start the runtime with (required)
 #   CLIO_FS_POOL      the filesystem pool to mount (required)
-#   CLIO_BIN_DIR      directory holding clio_run, clio_fuse and the adapters
+#   CLIO_BIN_DIR      directory holding clio_run, clio_cte_fuse and the adapters
 #   CLIO_FUSE_SCRATCH where the mount point and local files go
 set -u
 
@@ -25,7 +25,7 @@ CLUSTER_NODE="${SCRIPT_DIR}/../../../../../CI/cluster_node.sh"
 
 SCRATCH_ROOT="${CLIO_FUSE_SCRATCH:-/mnt/ssd/${USER:-clio}}"
 mkdir -p "$SCRATCH_ROOT" 2>/dev/null || SCRATCH_ROOT="$BIN"
-WORK="$(mktemp -d "${SCRATCH_ROOT}/clio_fuse_${CLIO_FS_POOL}.XXXXXX")"
+WORK="$(mktemp -d "${SCRATCH_ROOT}/clio_cte_fuse_${CLIO_FS_POOL}.XXXXXX")"
 MNT="$WORK/mnt"
 LOCAL="$WORK/local"
 mkdir -p "$MNT" "$LOCAL"
@@ -61,7 +61,7 @@ cleanup() {
   fi
   # Keep the logs of a failed run next to the binaries.
   if [ "${KEEP_LOGS:-0}" = 1 ]; then
-    local keep="$BIN/../clio_fuse_logs/$CLIO_FS_POOL"
+    local keep="$BIN/../clio_cte_fuse_logs/$CLIO_FS_POOL"
     mkdir -p "$keep" && cp "$WORK"/*.log "$keep"/ 2>/dev/null
     echo "logs kept in $keep"
   fi
@@ -89,7 +89,7 @@ export LD_LIBRARY_PATH="$BIN:${LD_LIBRARY_PATH:-}"
 export CLIO_REPO_PATH="$BIN"
 export CLIO_BIND_ADDR="${CLIO_BIND_ADDR:-127.0.0.1}"
 
-echo "== clio_fuse over pool '$CLIO_FS_POOL' ($(basename "$CLIO_SERVER_CONF"))"
+echo "== clio_cte_fuse over pool '$CLIO_FS_POOL' ($(basename "$CLIO_SERVER_CONF"))"
 
 if runtime_up; then
   echo "a runtime is already running here; stopping it first"
@@ -99,7 +99,7 @@ fi
 CLIO_WITH_RUNTIME=1 "$BIN/clio_run" runtime start --fresh \
   >"$WORK/runtime.log" 2>&1 &
 RUNTIME_PID=$!
-if ! CLIO_RUN_BIN="$BIN/clio_run" bash "$CLUSTER_NODE" ready - clio_fuse \
+if ! CLIO_RUN_BIN="$BIN/clio_run" bash "$CLUSTER_NODE" ready - clio_cte_fuse \
     "$RUNTIME_PID" 120; then
   echo "runtime did not come up:"; tail -40 "$WORK/runtime.log"
   KEEP_LOGS=1
@@ -118,7 +118,7 @@ if ! grep -q "Compose: All .* pools created" "$WORK/runtime.log"; then
   exit 1
 fi
 
-CLIO_WITH_RUNTIME=0 "$BIN/clio_fuse" "$MNT" -f >"$WORK/fuse.log" 2>&1 &
+CLIO_WITH_RUNTIME=0 "$BIN/clio_cte_fuse" "$MNT" -f >"$WORK/fuse.log" 2>&1 &
 FUSE_PID=$!
 for _ in $(seq 1 60); do
   mountpoint -q "$MNT" && break
@@ -133,7 +133,7 @@ fi
 # Init connects to the pool; a mount that could not connect exits.
 ls "$MNT" >/dev/null 2>&1
 if ! kill -0 "$FUSE_PID" 2>/dev/null; then
-  echo "clio_fuse exited:"; tail -40 "$WORK/fuse.log"
+  echo "clio_cte_fuse exited:"; tail -40 "$WORK/fuse.log"
   FUSE_PID=""
   KEEP_LOGS=1
   exit 1
@@ -218,7 +218,7 @@ check "root is empty again" sh -c "out=\$(ls -A '$MNT') && [ -z \"\$out\" ]"
 
 if [ "$FAILS" -ne 0 ]; then
   echo "== $FAILS check(s) failed for pool '$CLIO_FS_POOL'"
-  echo "-- clio_fuse log:"; tail -30 "$WORK/fuse.log"
+  echo "-- clio_cte_fuse log:"; tail -30 "$WORK/fuse.log"
   KEEP_LOGS=1
   exit 1
 fi

@@ -1,5 +1,5 @@
 /**
- * clio_fuse: mount whichever CLIO filesystem is composed (#1518).
+ * clio_cte_fuse: mount whichever CLIO filesystem is composed (#1518).
  *
  * The mount names no filesystem. GenericFs connects to the pool named by
  * CLIO_FS_POOL (or its default): it asks the runtime for the client library
@@ -110,7 +110,7 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   }
   if (g_fs == nullptr) {
     std::fprintf(stderr,
-                 "clio_fuse: cannot connect to filesystem pool '%s'\n",
+                 "clio_cte_fuse: cannot connect to filesystem pool '%s'\n",
                  clio::cte::fs::GenericFs::PoolName().c_str());
     fuse_exit(fuse_get_context()->fuse);
   }

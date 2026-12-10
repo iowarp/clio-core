@@ -66,8 +66,8 @@ endif()
 # the filesystem modules, whose clients derive from it.
 add_subdirectory(generic_fs)
 
-# single_fs -- the one-node filesystem namespace the FUSE daemon runs
-# in-process (a library over the CTE core; CLIO_FS_BACKEND=single_fs)
+# single_fs -- the one-node filesystem chimod (its container owns the
+# namespace and data path over the CTE core)
 option(CLIO_CTE_ENABLE_SINGLE_FS "Build the single_fs chimod" ON)
 if(CLIO_CTE_ENABLE_SINGLE_FS)
     message(STATUS "CTE: building single_fs")
@@ -76,8 +76,8 @@ else()
     message(STATUS "CTE: single_fs disabled (use -DCLIO_CTE_ENABLE_SINGLE_FS=ON)")
 endif()
 
-# shm_singlefs -- single_fs with its file data path in the client process,
-# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_single)
+# shm_singlefs -- single_fs with its container's store going
+# through the shared-memory write-through cache
 option(CLIO_CTE_ENABLE_SHM_SINGLEFS "Build the shm_singlefs chimod" ON)
 if(CLIO_CTE_ENABLE_SHM_SINGLEFS AND CLIO_CTE_ENABLE_SINGLE_FS)
     message(STATUS "CTE: building shm_singlefs")
@@ -97,7 +97,7 @@ else()
 endif()
 
 # shm_hashfs -- hash_fs with the file data path in the client process,
-# through the shared-memory write-through cache (CLIO_FS_BACKEND=shm_hash)
+# through the shared-memory write-through cache
 option(CLIO_CTE_ENABLE_SHM_HASHFS "Build the shm_hashfs chimod" ON)
 if(CLIO_CTE_ENABLE_SHM_HASHFS AND CLIO_CTE_ENABLE_HASH_FS)
     message(STATUS "CTE: building shm_hashfs")
@@ -110,9 +110,9 @@ endif()
 # interceptors delegate to it). Default OFF while scaffolding (#552) so the
 # in-progress chimod can't break the default build; flip ON to develop it.
 option(CLIO_CTE_ENABLE_FILESYSTEM "Build the filesystem chimod (WIP, #552)" OFF)
-# The interceptor adapters (libfuse, POSIX, STDIO, MPI-IO) now delegate to the
-# filesystem chimod (#552), so they require the chimod to be built. Force it on
-# whenever any of them is enabled.
+# The HDF5 VFD still links the filesystem chimod's client. The FUSE, POSIX,
+# STDIO and MPI-IO adapters link only GenericFs, but their tests also run
+# against a filesystem pool, so it stays on with any of them.
 if((CLIO_CTE_ENABLE_FUSE_ADAPTER OR CLIO_CTE_ENABLE_POSIX_ADAPTER OR
     CLIO_CTE_ENABLE_STDIO_ADAPTER OR CLIO_CTE_ENABLE_MPIIO_ADAPTER OR
     CLIO_CTE_ENABLE_VFD)
