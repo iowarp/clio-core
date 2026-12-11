@@ -237,8 +237,10 @@ bool GenerateTestHDF5File(const std::string& file_path) {
 
   // Dataset 6: strings, as h5py writes them. /meta is a group that holds only
   // attributes (UTF-8 variable-length, ASCII fixed-length, and a numpy bool,
-  // which h5py stores as an enum FALSE/TRUE); /labels holds a UTF-8
-  // variable-length string dataset and a fixed-length "S4" one.
+  // which h5py stores as an enum FALSE/TRUE, and an enum array holding a
+  // value that is no member); /labels holds a UTF-8 variable-length string
+  // dataset and a fixed-length "S4" one. /dangling is a soft link to nothing,
+  // which the group-attribute walk must skip.
   {
     hid_t scalar = H5Screate(H5S_SCALAR);
     hid_t u8 = H5Tcopy(H5T_C_S1);
@@ -261,7 +263,20 @@ bool GenerateTestHDF5File(const std::string& file_path) {
     put(meta, "participant_id", u8, &pid);
     put(meta, "code", s4, "RKP\0");
     put(meta, "video", be, &tv);
+    hid_t color = H5Tenum_create(H5T_NATIVE_INT8);
+    const int8_t red = 0, green = 1;
+    H5Tenum_insert(color, "RED", &red);
+    H5Tenum_insert(color, "GREEN", &green);
+    hsize_t two_colors[1] = {2};
+    hid_t csp = H5Screate_simple(1, two_colors, NULL);
+    const int8_t colors[2] = {green, 7};  // 7 names no member: null
+    hid_t ca = H5Acreate2(meta, "color", color, csp, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(ca, color, colors);
+    H5Aclose(ca);
+    H5Sclose(csp);
+    H5Tclose(color);
     H5Gclose(meta);
+    H5Lcreate_soft("/nowhere", file_id, "/dangling", H5P_DEFAULT, H5P_DEFAULT);
 
     hid_t labels = H5Gcreate2(file_id, "/labels", H5P_DEFAULT, H5P_DEFAULT,
                               H5P_DEFAULT);
@@ -890,7 +905,8 @@ int main(int argc, char* argv[]) {
           {get("/labels/codes", "description"), "tensor<S4, 2>"},
           {get("/labels/codes", "chunk_0"), std::string("RKP\0LS\0\0", 8)},
           {get("/meta", "attributes"),
-           "{\"code\":\"RKP\",\"participant_id\":\"P0001\",\"video\":true}"},
+           "{\"code\":\"RKP\",\"color\":[\"GREEN\",null],"
+           "\"participant_id\":\"P0001\",\"video\":true}"},
       };
       for (const auto& c : checks) {
         if (c.first != c.second) {
