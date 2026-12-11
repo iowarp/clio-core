@@ -2,7 +2,9 @@
 # One mount binary, no backend setting: CLIO_FS_POOL names the pool and the
 # runtime says which chimod serves it. Each compose holds only that
 # filesystem. The script also checks the mount against the POSIX adapter.
-if(TARGET clio_cte_fuse)
+# Linux only: it mounts through /dev/fuse and unmounts with fusermount3.
+# WinFsp and macFUSE mounts are checked by CI/fuse_mount_smoke.{ps1,sh}.
+if(TARGET clio_cte_fuse AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(_fuse_cfg_dir ${CMAKE_CURRENT_SOURCE_DIR}/..)
   # The mount <-> POSIX adapter cross-check runs (and must pass) whenever
   # the adapter is part of the build; FUSE-only builds skip it.
