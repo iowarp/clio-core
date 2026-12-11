@@ -18,6 +18,7 @@ and that it survives daemon crashes, node loss and restarts.
 | `tests_perf.py` | mdtest/IOR-shaped scaling measurements |
 | `tests_fault.py` | crash + restart, node loss (partial availability of the hash-sharded namespace), FUSE crash, chaos |
 | `fsx_model.py` | fsx-style model checker (single node or rotating across nodes) |
+| `tests_coherence.py`, `coherence.py` | silent-wrong-data checks on one mount: files grown by concurrent writers (#995), O_DIRECT vs the page cache and mmap (#1028, the xfstests generic/209, 451, 647, 729 workloads), O_TRUNC while another descriptor writes. Group `coherence` (opt-in) runs the real xfstests programs from `CLIO_SUITE_XFSTESTS`; `CLIO_SUITE_REPEAT=N` repeats each workload |
 
 ## Running
 

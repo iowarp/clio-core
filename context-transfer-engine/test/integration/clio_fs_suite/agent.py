@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 
+import coherence
 import stress_records as sr
 
 
@@ -1355,6 +1356,24 @@ print(json.dumps({'bad': bad}))
           out[rel] = ['f', s.st_size, stat_mod.S_IMODE(s.st_mode),
                       h.hexdigest()]
     return out
+
+  # -- coherence workloads (#995, #1028; see coherence.py) ---------------
+  def op_grow_writers(self, path, writers, chunk, nchunks, seed, procs=True):
+    """Writers extend one file concurrently; return the verification."""
+    return coherence.grow_writers(path, writers, chunk, nchunks, seed,
+                                  pattern, procs)
+
+  def op_mmap_rw_fault(self, path, opt2=False):
+    """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""
+    return coherence.mmap_rw_fault(path, opt2)
+
+  def op_dio_vs_readahead(self, path, secs, size=8 << 20, seed=0):
+    """xfstests aio-dio-invalidate-readahead (generic/209)."""
+    return coherence.dio_vs_readahead(path, secs, size, seed)
+
+  def op_cycle_write(self, path, secs, size=655360, readers=4):
+    """xfstests aio-dio-cycle-write with buffered readers (generic/451)."""
+    return coherence.cycle_write(path, secs, size, readers)
 
   def op_read_tree(self, root):
     """Read every regular file under root to its end (1 MiB reads, as
