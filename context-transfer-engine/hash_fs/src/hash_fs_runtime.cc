@@ -438,7 +438,8 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 }
 
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
-                                           const std::string &name) {
+                                           const std::string &name,
+                                           clio::run::u64 *ver) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
   r.id_ = packed;
@@ -446,6 +447,9 @@ clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
   CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  if (ver != nullptr) {
+    CLIO_CO_AWAIT(NameVersionOr(packed, resp, *ver));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1241,7 +1245,9 @@ clio::run::TaskResume Runtime::MultiCreate(
     }
     if (auto fi = FindInode(e.tag_packed_)) {
       std::lock_guard<std::mutex> g(meta_mu_);
-      if (e.ctime_ns_ != 0) {
+      // Not once a rename or link stamped it (its row is visible before
+      // this): that ctime is a name version, which must only grow (#1519).
+      if (e.ctime_ns_ != 0 && !fi->name_stamped_) {
         // The client's creation time, not this batch's arrival: stat
         // already reported it, and git compares it exactly.
         fi->atime_ = fi->mtime_ = fi->ctime_ = e.ctime_ns_;
@@ -2104,7 +2110,7 @@ clio::run::TaskResume Runtime::UnlinkName(
   FsReq r;
   r.dir_id_ = pe.id_;
   r.leaf_ = FsLeaf(path);
-  r.flags_ = kRmNonDir;
+  r.flags_ = kRmNonDir | kRmNoTagName;  // published below, versioned
   FsResp rr;
   const unsigned long long ev_r0 = ev::Now();
   CLIO_CO_AWAIT(TableOp(kTableRemove, r, rr));
@@ -2116,8 +2122,14 @@ clio::run::TaskResume Runtime::UnlinkName(
   // The name is gone; drop its link on the inode (destroyed at nlink 0, or
   // at its last close if still open).
   const unsigned long long ev_n0 = ev::Now();
-  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path));
+  clio::run::u64 ver = 0;
+  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver));
   const unsigned long long ev_n1 = ev::Now();
+  // The owner's link change orders this removal after every earlier change
+  // of the name, whichever container sent that (#1519).
+  PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(rr.old_id_),
+              FsTagName(rr.str_, rr.old_id_), std::string(), ver);
+  KickNameFlush();
   ev::Span(ev::kFsUnParent, ev_p0, ev_p1);
   ev::Span(ev::kFsUnRow, ev_r0, ev_r1);
   ev::Span(ev::kFsUnNlink, ev_n0, ev_n1);
@@ -2206,12 +2218,19 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
   if (src == 0) CLIO_CO_AWAIT(DropTable(dir));
   // 3. Remove the row, or restore it.
   r.id_ = dir;
-  r.flags_ = src == 0 ? 0u : kRmRestore;
+  r.flags_ = src == 0 ? kRmNoTagName : kRmRestore;
   FsResp fr;
   CLIO_CO_AWAIT(TableOp(kTableRemove, r, fr));
   rc = src != 0 ? src : static_cast<int>(fr.rc_);
-  // 4. Its only name is gone: drop the directory's inode.
-  if (rc == 0) CLIO_CO_AWAIT(UnlinkInode(dir, std::string()));
+  // 4. Its only name is gone: drop the directory's inode, and its CTE tag
+  //    name under the version the owner's link change gives (#1519).
+  if (rc == 0) {
+    clio::run::u64 ver = 0;
+    CLIO_CO_AWAIT(UnlinkInode(dir, std::string(), &ver));
+    PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(dir),
+                FsTagName(fr.str_, dir), std::string(), ver);
+    KickNameFlush();
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2260,6 +2279,10 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
   n.str_ = dst;
   FsResp nr;
   CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeNlink, n, nr));
+  // The move's name version (#1519): taken before the destination row is
+  // visible, so any later change of the new name carries a newer one.
+  clio::run::u64 ver = 0;
+  CLIO_CO_AWAIT(NameVersionOr(id, nr, ver));
   FsReq ins;
   ins.dir_id_ = dp;
   ins.leaf_ = FsLeaf(dst);
@@ -2279,19 +2302,21 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     rc = static_cast<int>(ir.rc_);
     CLIO_CO_RETURN;
   }
+  clio::run::u64 victim_ver = 0;
   if (!same && ir.old_id_ != 0) {
-    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst));  // the replaced destination
+    // The replaced destination.
+    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver));
   }
   if (!same) {
     // ONE name change for the whole move (the per-home steps publish none),
     // under the names as they were spelled.
     if (ir.old_id_ != 0) {
       PublishName(clio::cte::core::TagNameOp::kRemoveName,
-                  FsUnpack(ir.old_id_), FsTagName(ir.str_, ir.old_id_));
+                  FsUnpack(ir.old_id_), FsTagName(ir.str_, ir.old_id_),
+                  std::string(), victim_ver);
     }
-    PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id),
-                FsTagName(sr.str_, id), FsTagName(FsLeaf(dst), id));
-    KickNameFlush();  // in order, in the background
+    PublishRename(id, sr.str_, FsLeaf(dst), ver);
+    KickNameFlush();  // in the background; the versions order it
   }
   rc = 0;
   CLIO_CO_RETURN;
@@ -2335,8 +2360,11 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
     }
   }
   // 4. Move the one entry. The subtree does not move: its blocks are keyed
-  //    by directory id, not path.
+  //    by directory id, not path. Its name version is stamped first, before
+  //    the new row is visible (#1519).
   FsResp ir;
+  clio::run::u64 ver = 0;
+  if (rc == 0) CLIO_CO_AWAIT(NameStamp(id, ver));
   if (rc == 0) {
     FsReq ins;
     ins.dir_id_ = dp;
@@ -2356,17 +2384,17 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
     FsResp par;
     CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeSetAttr, pa, par));
     if (par.rc_ == 0) RefreshCachedInode(id, par.attr_);
+    clio::run::u64 victim_ver = 0;
     if (victim != 0) {
       CLIO_CO_AWAIT(DropTable(victim));
-      CLIO_CO_AWAIT(UnlinkInode(victim, std::string()));
+      CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver));
     }
     if (victim != 0) {
       PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
-                  FsTagName(ir.str_, victim));
+                  FsTagName(ir.str_, victim), std::string(), victim_ver);
     }
-    PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id),
-                FsTagName(sr.str_, id), FsTagName(FsLeaf(dst), id));
-    KickNameFlush();  // in order, in the background
+    PublishRename(id, sr.str_, FsLeaf(dst), ver);
+    KickNameFlush();  // in the background; the versions order it
   } else if (victim != 0) {
     int urc = 0;
     CLIO_CO_AWAIT(SealTable(victim, false, urc));
@@ -2390,6 +2418,9 @@ clio::run::TaskResume Runtime::RespellName(const std::string &src,
   r.leaf_ = FsLeaf(dst);
   r.id_ = se.id_;
   r.flags_ = kInsFailBusy;
+  // The respelling's name version, stamped before it is visible (#1519);
+  // the row's home publishes the change with it.
+  CLIO_CO_AWAIT(NameStamp(se.id_, r.b_));
   FsResp rr;
   CLIO_CO_AWAIT(TableOp(kTableRespell, r, rr));
   rc = static_cast<int>(rr.rc_);
@@ -2481,7 +2512,7 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   ins.leaf_ = FsLeaf(link);
   ins.id_ = id;
   ins.type_ = te.type_;
-  ins.flags_ = kInsExcl;
+  ins.flags_ = kInsExcl | kInsNoTagName;  // published below, versioned
   FsResp ir;
   CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
   if (ir.rc_ != 0) {
@@ -2489,6 +2520,11 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
     task->return_code_ = ir.rc_;
     CLIO_CO_RETURN;
   }
+  // The new name's version: the link count change above, made before the
+  // row was visible, so a later change of the name carries a newer one.
+  PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(id),
+              FsTagName(FsLeaf(link), id), std::string(), NameVersionOf(nr));
+  KickNameFlush();
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
