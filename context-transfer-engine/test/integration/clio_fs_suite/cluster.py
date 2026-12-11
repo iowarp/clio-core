@@ -139,7 +139,7 @@ class Cluster:
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
                ssd_root=None, hdd_root=None, cache='write_back',
-               fs_backend='filesystem', replication='remote',
+               fs_backend='hash', replication='remote',
                runtime='separate'):
     self.hosts = list(hosts)
     # 'separate' (default): a clio_run daemon per node, the FUSE daemon its
@@ -156,11 +156,10 @@ class Cluster:
     # used for like-for-like benchmark comparisons. Node-loss tests (the
     # fault group) need 'remote'.
     self.replication = replication
-    # The namespace the mount serves: 'filesystem' (the filesystem module's
-    # pools, the default), 'single_fs' (one node: the namespace lives in
-    # the FUSE daemon over the core chain; no stream pool, no replication)
-    # or 'hash' (the hash_fs module in the filesystem module's place, served
-    # by the low-level FUSE backend; no shared memory).
+    # The filesystem chimod composed: 'hash' (hash_fs, the default),
+    # 'shm_hash' (shm_hashfs), 'single_fs' (one node; no stream pool, no
+    # replication) or 'shm_single' (shm_singlefs). The mount reaches it
+    # through GenericFs (CLIO_FS_POOL).
     self.fs_backend = fs_backend
     # single_fs: the pool the daemon's namespace stores into (the chain
     # top; set by write_config).
@@ -264,15 +263,9 @@ class Cluster:
         'CLIO_SUITE_NET_DEAD_FAIL_FAST', '1')
     if self.attr_cache_s is not None:
       e['CLIO_FUSE_ATTR_CACHE_S'] = str(self.attr_cache_s)
-    if self.fs_backend in ('single_fs', 'shm_single'):
-      # shm_single: single_fs with its file data path through the shm
-      # write-through cache segment (shm_singlefs).
-      e['CLIO_FS_BACKEND'] = self.fs_backend
-      e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
-    if self.fs_backend in ('hash', 'shm_hash'):
-      # shm_hash: the hash_fs module with the file data path in the FUSE
-      # daemon, through the shm write-through cache (shm_hashfs).
-      e['CLIO_FS_BACKEND'] = self.fs_backend
+    # The mount names no filesystem: CLIO_FS_POOL is the composed pool, and
+    # the runtime loads the client of whichever chimod runs it (#1518).
+    e['CLIO_FS_POOL'] = self.fs_pool_name()
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -595,8 +588,7 @@ class Cluster:
       top_id = '568.0'
     else:
       shm_cache = ''
-    fs_mod = ('clio_cte_hash_fs' if self.fs_backend in ('hash', 'shm_hash')
-              else 'clio_cte_filesystem')
+    fs_mod = self.fs_pool_name()
     # hash_fs stores its directory blocks below the caches: straight on the
     # persistent core (or the replication chimod over it), one durable put
     # per commit. CLIO_FS_SUITE_META_POOL=0 keeps them on the data chain.
@@ -604,8 +596,14 @@ class Cluster:
         os.environ.get('CLIO_FS_SUITE_META_POOL', '1') != '0'):
       fs_extra += f'    meta_pool_id: "{fs_next}"\n'
     if single_fs:
-      pools = ''  # the namespace lives in the FUSE daemon
-      self.single_fs_core_pool = top_id
+      # The single_fs chimod's container owns the namespace, journal and
+      # page cache over the top of the core chain (shm_singlefs: over the
+      # shm cache, which is then the top).
+      pools = (f'  - mod_name: {fs_mod}\n'
+               f'    pool_name: {fs_mod}\n'
+               f'    pool_query: local\n'
+               f'    pool_id: "590.0"\n'
+               f'    next_pool_id: "{top_id}"\n')
     else:
       pools = (f'  - mod_name: clio_cte_stream\n'
                f'    pool_name: clio_cte_stream\n'
@@ -638,6 +636,14 @@ compose:
 {self.safe_compose()}{cores}{reorganizer}{chain}{top}{shm_cache}{pools}"""
     with open(self.conf, 'w') as f:
       f.write(cfg)
+
+  def fs_pool_name(self):
+    """The filesystem pool (and chimod) the --fs-backend composes."""
+    return {'hash': 'clio_cte_hash_fs',
+            'shm_hash': 'clio_cte_shm_hashfs',
+            'single_fs': 'clio_cte_single_fs',
+            'shm_single': 'clio_cte_shm_singlefs'}.get(
+                self.fs_backend, 'clio_cte_hash_fs')
 
   # -- per-node lifecycle --------------------------------------------------
   def log_path(self, host, what):

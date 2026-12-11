@@ -13,7 +13,7 @@ p99 latency; for the metadata operations, average and p99 latency. The delta
 between the two profiles is the interference cost -- how much an operation
 degrades purely because the other seven are running alongside it.
 
-The runtime and the clio_cte_filesystem pool must already be composed; this
+The runtime and the clio_cte_hash_fs pool must already be composed; this
 driver only launches the benchmark binary.
 
 Usage:

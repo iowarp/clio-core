@@ -199,7 +199,7 @@
       "binaryDir": "${sourceDir}/build-boost",
       "cacheVariables": {
         "CLIO_CORE_ENABLE_BOOST_COROUTINES": "ON",
-        "CLIO_CTE_ENABLE_FILESYSTEM": "ON",
+        "CLIO_CTE_ENABLE_HASH_FS": "ON",
         "CLIO_CORE_ENABLE_PYTHON": "OFF"
       }
     },

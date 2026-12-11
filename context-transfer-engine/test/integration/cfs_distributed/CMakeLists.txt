@@ -7,8 +7,8 @@
 cmake_minimum_required(VERSION 3.10)
 
 # The CFS adapter must be built for this test to be meaningful.
-if(NOT CLIO_CTE_ENABLE_FILESYSTEM)
-    message(STATUS "CTE cfs_distributed test skipped (CLIO_CTE_ENABLE_FILESYSTEM=OFF)")
+if(NOT CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE cfs_distributed test skipped (CLIO_CTE_ENABLE_HASH_FS=OFF)")
     return()
 endif()
 
@@ -18,14 +18,14 @@ add_executable(test_cfs_distributed test_cfs_distributed.cc)
 set_target_properties(test_cfs_distributed PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 target_link_libraries(test_cfs_distributed
-    clio_cte_filesystem_client
+    clio_cte_hash_fs_client
     clio_cte_core_client
     clio_admin_client
     clio_run_cxx
     ctp::cxx
     ${CMAKE_THREAD_LIBS_INIT}
 )
-add_dependencies(test_cfs_distributed clio_run clio_cte_filesystem_runtime)
+add_dependencies(test_cfs_distributed clio_run clio_cte_hash_fs_runtime)
 
 set(CFS_DIST_TEST_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 

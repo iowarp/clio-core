@@ -342,6 +342,17 @@ int SystemInfo::GetUid() {
 #endif
 };
 
+bool SystemInfo::IsSyncOpenFlags(int flags) {
+  int sync = 0;
+#ifdef O_SYNC
+  sync |= O_SYNC;
+#endif
+#ifdef O_DSYNC
+  sync |= O_DSYNC;
+#endif
+  return (flags & sync) != 0;
+}
+
 int SystemInfo::GetGid() {
 #if CTP_ENABLE_PROCFS_SYSINFO
   return getgid();

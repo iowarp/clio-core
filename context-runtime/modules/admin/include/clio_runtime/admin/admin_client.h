@@ -574,6 +574,22 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * GetPoolModule - Resolve a pool to its module's client library (#1509).
+   * @param pool_query Pool routing information (use Local)
+   * @param pool_name the pool's name, or "major.minor" for its id
+   * @return Future whose task holds found_pool_id_, chimod_name_ and
+   *         client_lib_path_; return code ENOENT if the pool or its client
+   *         library does not exist
+   */
+  clio::run::Future<GetPoolModuleTask> AsyncGetPoolModule(
+      const clio::run::PoolQuery& pool_query, const std::string& pool_name) {
+    auto* ipc_manager = CLIO_IPC;
+    auto task = ipc_manager->NewTask<GetPoolModuleTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, pool_name);
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * AddNode - Register a new node with all nodes in the cluster
    * @param pool_query Pool routing (use Broadcast to reach all nodes)
    * @param new_node_ip IP address of the new node

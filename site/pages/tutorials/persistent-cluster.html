@@ -36,7 +36,7 @@ facts: Time | 45 minutes ; You need | A Slurm cluster with node-local NVMe and a
   <tbody>
     <tr><td>Blob and tag metadata (WAL and snapshots)</td><td><code>clio_cte_core</code> 512.0 → <code>performance.metadata_log_path</code></td><td>the bytes persist, but nothing knows which blob they belong to</td></tr>
     <tr><td>File sizes and pending appends</td><td><code>clio_cte_stream</code> → <code>log_path</code></td><td>files come back empty or truncated</td></tr>
-    <tr><td>Directory blocks</td><td><code>clio_cte_filesystem</code> → <code>metadata_log_path</code></td><td>the namespace is lost</td></tr>
+    <tr><td>Directory blocks</td><td><code>clio_cte_hash_fs</code>: CTE blobs, covered by the 512.0 metadata log above</td><td>the namespace is lost</td></tr>
     <tr><td>Search index</td><td><code>clio_cte_indexer</code> → <code>index_log_path</code></td><td>search finds nothing until a rescan</td></tr>
     <tr><td>Restart log</td><td><code>${CLIO_STORAGE_ROOT}/restart_log.bin</code>, set with <code>clio-run start --disk</code></td><td>pools composed at run time are not re-created</td></tr>
     <tr><td>Pool log</td><td><code>runtime.conf_dir</code> → <code>&lt;conf_dir&gt;/wal/pools.&lt;node&gt;.bin</code></td><td>the same</td></tr>
@@ -190,8 +190,8 @@ compose:
     staging_pool_id: "561.0"
     log_path: "$SSD/cte_stream_log"        # file sizes survive a restart
 
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     next_pool_id: "564.0"
@@ -311,7 +311,6 @@ shutdown_clio
 │   ├── cte_ssd_tier.dat_node0      # SSD tier bytes
 │   ├── cte_metadata_log*           # blob and tag WAL, snapshots
 │   ├── cte_stream_log.*            # file sizes
-│   ├── cfs_namespace_log.dirs.*    # directory blocks
 │   └── cte_indexer_index*
 ├── node1/ ...
 └── node3/ ...

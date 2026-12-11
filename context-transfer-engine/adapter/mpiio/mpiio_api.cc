@@ -3,7 +3,8 @@
  * All rights reserved. BSD 3-Clause license.
  *
  * MPI-IO interceptor. Tracked paths (those carrying the "clio::" marker) are
- * routed to the context-filesystem chimod via the filesystem client; a clio::
+ * routed to GenericFs (#1509), which serves whichever filesystem module the
+ * configured pool runs; a clio::
  * MPI_File is an opaque heap token mapped to a client descriptor. Everything
  * else falls through to the real MPI-IO API.
  *
@@ -38,7 +39,7 @@ bool mpiio_intercepted = true;
 
 #include "mpiio_api.h"
 
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/generic_fs/generic_fs.h>
 #include <fcntl.h>
 
 #include <algorithm>
@@ -210,7 +211,7 @@ bool IsContiguous(MPI_Datatype t) {
   return b.size() == 1 && b[0].first == 0 && b[0].second == ext;
 }
 
-/** Maps clio:: MPI_File tokens to their filesystem-client descriptors. */
+/** Maps clio:: MPI_File tokens to their GenericFs descriptors. */
 class MpiioShim {
  public:
   static int AmodeToFlags(int amode) {
@@ -338,7 +339,7 @@ void SetStatusBytes(MPI_Status *status, size_t bytes) {
  * @param status the caller's status (may be MPI_STATUS_IGNORE)
  * @return MPI_SUCCESS, or the mapped error class
  */
-int FinishXfer(clio::cte::filesystem::FsSsize n, MPI_Status *status) {
+int FinishXfer(clio::cte::fs::FsSsize n, MPI_Status *status) {
   if (n < 0) {
     int err = errno;
     SetStatusBytes(status, 0);
@@ -376,7 +377,7 @@ int DoRead(MPI_File fh, int fd, void* buf, int count, MPI_Datatype datatype,
            MPI_Status* status) {
   int rc = CheckSimple(fh, datatype);
   if (rc != MPI_SUCCESS) return rc;
-  return FinishXfer(CLIO_CFS_CLIENT->ReadFd(fd, buf, Bytes(count, datatype)),
+  return FinishXfer(CLIO_GENERIC_FS->ReadFd(fd, buf, Bytes(count, datatype)),
                     status);
 }
 /** Sequential write at the file pointer. */
@@ -384,7 +385,7 @@ int DoWrite(MPI_File fh, int fd, const void* buf, int count,
             MPI_Datatype datatype, MPI_Status* status) {
   int rc = CheckSimple(fh, datatype);
   if (rc != MPI_SUCCESS) return rc;
-  return FinishXfer(CLIO_CFS_CLIENT->WriteFd(fd, buf, Bytes(count, datatype)),
+  return FinishXfer(CLIO_GENERIC_FS->WriteFd(fd, buf, Bytes(count, datatype)),
                     status);
 }
 
@@ -463,8 +464,8 @@ int XferAt(MPI_File fh, int fd, MPI_Offset off, void* buf, int count,
   }
   // Fast path: one file segment, contiguous memory.
   if (mem_contig && segs.size() == 1) {
-    auto r = is_write ? CLIO_CFS_CLIENT->PwriteFd(fd, buf, n, segs[0].first)
-                      : CLIO_CFS_CLIENT->PreadFd(fd, buf, n, segs[0].first);
+    auto r = is_write ? CLIO_GENERIC_FS->PwriteFd(fd, buf, n, segs[0].first)
+                      : CLIO_GENERIC_FS->PreadFd(fd, buf, n, segs[0].first);
     return FinishXfer(r, status);
   }
   std::vector<char> packed(n);
@@ -487,7 +488,7 @@ int XferAt(MPI_File fh, int fd, MPI_Offset off, void* buf, int count,
   const MPI_Aint hi = segs.back().first + segs.back().second;
   if (!is_write && ascending && hi - lo <= MPI_Aint(2 * n) + kSieveSlack) {
     std::vector<char> span(hi - lo);
-    auto got = CLIO_CFS_CLIENT->PreadFd(fd, span.data(), span.size(), lo);
+    auto got = CLIO_GENERIC_FS->PreadFd(fd, span.data(), span.size(), lo);
     if (got < 0) return FinishXfer(got, status);
     size_t q = 0;
     for (const auto& sg : segs) {
@@ -502,9 +503,9 @@ int XferAt(MPI_File fh, int fd, MPI_Offset off, void* buf, int count,
   } else {
     size_t q = 0;
     for (const auto& sg : segs) {
-      auto r = is_write ? CLIO_CFS_CLIENT->PwriteFd(fd, packed.data() + q,
+      auto r = is_write ? CLIO_GENERIC_FS->PwriteFd(fd, packed.data() + q,
                                                     sg.second, sg.first)
-                        : CLIO_CFS_CLIENT->PreadFd(fd, packed.data() + q,
+                        : CLIO_GENERIC_FS->PreadFd(fd, packed.data() + q,
                                                    sg.second, sg.first);
       if (r < 0) return FinishXfer(r, status);
       done += r;
@@ -522,7 +523,7 @@ int XferAt(MPI_File fh, int fd, MPI_Offset off, void* buf, int count,
       CopyLayout(user, mem, packed.data(), false);
     }
   }
-  return FinishXfer(static_cast<clio::cte::filesystem::FsSsize>(done), status);
+  return FinishXfer(static_cast<clio::cte::fs::FsSsize>(done), status);
 }
 
 /**
@@ -571,9 +572,9 @@ int CLIO_CTE_DECL(MPI_Waitall)(int count, MPI_Request *req,
 int CLIO_CTE_DECL(MPI_File_open)(MPI_Comm comm, const char *filename, int amode,
                                  MPI_Info info, MPI_File *fh) {
   auto real_api = CLIO_CTE_MPIIO_API;
-  if (clio::cte::filesystem::Client::IsPathTracked(filename)) {
+  if (clio::cte::fs::GenericFs::IsPathTracked(filename)) {
     HLOG(kDebug, "Intercept MPI_File_open {} amode {}", filename, amode);
-    int fd = CLIO_CFS_CLIENT->OpenFd(filename, MpiioShim::AmodeToFlags(amode), 0644);
+    int fd = CLIO_GENERIC_FS->OpenFd(filename, MpiioShim::AmodeToFlags(amode), 0644);
     if (fd < 0) {
       return ErrnoToMpi(errno);
     }
@@ -590,7 +591,7 @@ int CLIO_CTE_DECL(MPI_File_close)(MPI_File *fh) {
     HLOG(kDebug, "Intercept MPI_File_close");
     // The handle is released either way, as close(2) releases the fd; a
     // non-success return reports a deferred write that failed.
-    int rc = CLIO_CFS_CLIENT->CloseFd(fd);
+    int rc = CLIO_GENERIC_FS->CloseFd(fd);
     int err = errno;
     *fh = MPI_FILE_NULL;
     return (rc == 0) ? MPI_SUCCESS : ErrnoToMpi(err);
@@ -605,7 +606,7 @@ int CLIO_CTE_DECL(MPI_File_seek)(MPI_File fh, MPI_Offset offset, int whence) {
     int w = (whence == MPI_SEEK_SET)   ? SEEK_SET
             : (whence == MPI_SEEK_CUR) ? SEEK_CUR
                                        : SEEK_END;
-    return (CLIO_CFS_CLIENT->SeekFd(fd, static_cast<off_t>(offset), w) >= 0)
+    return (CLIO_GENERIC_FS->SeekFd(fd, static_cast<off_t>(offset), w) >= 0)
                ? MPI_SUCCESS
                : ErrnoToMpi(errno);
   }
@@ -624,7 +625,7 @@ int CLIO_CTE_DECL(MPI_File_get_position)(MPI_File fh, MPI_Offset *offset) {
   auto real_api = CLIO_CTE_MPIIO_API;
   int fd = Shim().FdOf(fh);
   if (fd >= 0) {
-    *offset = static_cast<MPI_Offset>(CLIO_CFS_CLIENT->TellFd(fd));
+    *offset = static_cast<MPI_Offset>(CLIO_GENERIC_FS->TellFd(fd));
     return MPI_SUCCESS;
   }
   return real_api->MPI_File_get_position(fh, offset);
@@ -834,7 +835,7 @@ int CLIO_CTE_DECL(MPI_File_sync)(MPI_File fh) {
   if (fd >= 0) {
     // Writes are deferred (write-behind): wait for this file's writes and
     // report, once, a failure any of them latched -- fsync(2) semantics.
-    return (CLIO_CFS_CLIENT->SyncFd(fd) == 0) ? MPI_SUCCESS
+    return (CLIO_GENERIC_FS->SyncFd(fd) == 0) ? MPI_SUCCESS
                                               : ErrnoToMpi(errno);
   }
   return CLIO_CTE_MPIIO_API->MPI_File_sync(fh);
@@ -848,7 +849,7 @@ int CLIO_CTE_DECL(MPI_File_sync)(MPI_File fh) {
 int CLIO_CTE_DECL(MPI_File_get_size)(MPI_File fh, MPI_Offset* size) {
   int fd = Shim().FdOf(fh);
   if (fd >= 0) {
-    auto n = CLIO_CFS_CLIENT->SizeFd(fd);
+    auto n = CLIO_GENERIC_FS->SizeFd(fd);
     if (n < 0) return ErrnoToMpi(errno);
     *size = static_cast<MPI_Offset>(n);
     return MPI_SUCCESS;
@@ -859,7 +860,7 @@ int CLIO_CTE_DECL(MPI_File_get_size)(MPI_File fh, MPI_Offset* size) {
 int CLIO_CTE_DECL(MPI_File_set_size)(MPI_File fh, MPI_Offset size) {
   int fd = Shim().FdOf(fh);
   if (fd >= 0) {
-    return (CLIO_CFS_CLIENT->FtruncateFd(fd, static_cast<off_t>(size)) == 0)
+    return (CLIO_GENERIC_FS->FtruncateFd(fd, static_cast<off_t>(size)) == 0)
                ? MPI_SUCCESS
                : ErrnoToMpi(errno);
   }
@@ -939,8 +940,8 @@ int CLIO_CTE_DECL(MPI_File_set_view)(MPI_File fh, MPI_Offset disp,
 }
 
 int CLIO_CTE_DECL(MPI_File_delete)(const char* filename, MPI_Info info) {
-  if (clio::cte::filesystem::Client::IsPathTracked(filename)) {
-    return (CLIO_CFS_CLIENT->RemovePath(filename) == 0) ? MPI_SUCCESS
+  if (clio::cte::fs::GenericFs::IsPathTracked(filename)) {
+    return (CLIO_GENERIC_FS->RemovePath(filename) == 0) ? MPI_SUCCESS
                                                         : ErrnoToMpi(errno);
   }
   return CLIO_CTE_MPIIO_API->MPI_File_delete(filename, info);

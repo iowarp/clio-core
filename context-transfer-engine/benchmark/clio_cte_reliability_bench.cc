@@ -34,7 +34,7 @@
 /**
  * Mixed metadata + I/O reliability benchmark for the clio-fs filesystem chimod.
  *
- * Drives eight operations against a composed clio_cte_filesystem pool:
+ * Drives eight operations against a composed clio_cte_hash_fs pool:
  *
  *   write_4k, read_4k, write_1m, read_1m   -- the I/O mix
  *   stat_size, readdir_small (10 entries),
@@ -77,8 +77,8 @@
 #include <clio_ctp/util/logging.h>
 
 #include "clio_cte/core/core_client.h"
-#include "clio_cte/filesystem/filesystem_client.h"
-#include <clio_cte/filesystem/filesystem_client.h>
+#include "clio_cte/hash_fs/hash_fs_client.h"
+#include <clio_cte/hash_fs/hash_fs_client.h>
 #include "clio_runtime/clio_runtime.h"
 
 namespace {
@@ -351,7 +351,7 @@ std::string RenamePath(const BenchConfig &cfg, size_t tid, int slot) {
 }
 
 /** mkdir that tolerates an existing directory. */
-bool EnsureDir(clio::cte::filesystem::Client *fs, const std::string &path) {
+bool EnsureDir(clio::cte::hash_fs::Client *fs, const std::string &path) {
   auto task = fs->AsyncMkdir(path);
   task.Wait();
   // A pre-existing directory is fine; only a hard failure with no directory
@@ -364,7 +364,7 @@ bool EnsureDir(clio::cte::filesystem::Client *fs, const std::string &path) {
  * Pre-filling is what makes the read operations legitimate: every offset a
  * read can pick has real data behind it.
  */
-bool CreateAndFill(clio::cte::filesystem::Client *fs, const std::string &path,
+bool CreateAndFill(clio::cte::hash_fs::Client *fs, const std::string &path,
                    clio::run::u64 size, ctp::ipc::FullPtr<char> &buf) {
   auto open = fs->AsyncOpen(path, O_CREAT | O_RDWR, 0644);
   open.Wait();
@@ -392,7 +392,7 @@ bool CreateAndFill(clio::cte::filesystem::Client *fs, const std::string &path,
 }
 
 /** Populate a directory with `count` small files so Readdir has entries. */
-bool PopulateDir(clio::cte::filesystem::Client *fs, const std::string &dir,
+bool PopulateDir(clio::cte::hash_fs::Client *fs, const std::string &dir,
                  size_t count, ctp::ipc::FullPtr<char> &buf) {
   if (!EnsureDir(fs, dir)) {
     return false;
@@ -421,7 +421,7 @@ bool PopulateDir(clio::cte::filesystem::Client *fs, const std::string &dir,
 
 /** The adapter intercepts a path only if it carries the clio:: marker. */
 inline std::string Clio(const std::string &p) {
-  return std::string(clio::cte::filesystem::kClioPrefix) + p;
+  return std::string(clio::cte::hash_fs::kClioPrefix) + p;
 }
 
 /** Sub-intervals the measurement window is split into for stability
@@ -462,7 +462,7 @@ void Worker(const BenchConfig &cfg, ThreadContext &ctx,
             std::chrono::steady_clock::time_point measure_start,
             std::chrono::steady_clock::time_point deadline,
             std::atomic<bool> &abort_flag) {
-  auto *cfs = CLIO_CFS_CLIENT;
+  auto *cfs = CLIO_HFS_CLIENT;
   std::mt19937_64 rng(0x9E3779B97F4A7C15ULL ^ (ctx.tid * 1000003ULL));
   std::uniform_real_distribution<double> pick(0.0, 1.0);
 
@@ -605,11 +605,11 @@ int main(int argc, char **argv) {
     HLOG(kError, "ERROR: Failed to initialize CTE client");
     return 1;
   }
-  if (!clio::cte::filesystem::CLIO_CFS_CLIENT_INIT()) {
+  if (!clio::cte::hash_fs::CLIO_CFS_CLIENT_INIT()) {
     HLOG(kError, "ERROR: Failed to bind the clio-fs pool (is it composed?)");
     return 1;
   }
-  auto *fs = CLIO_CFS_CLIENT;
+  auto *fs = CLIO_HFS_CLIENT;
 
   //=========================================================================
   // Setup: lay down exactly --max-data bytes plus the metadata fixtures.
@@ -702,7 +702,7 @@ int main(int argc, char **argv) {
     ctxs[t].file_size = per_thread;
     ctxs[t].buf.assign(kMaxIoSize, 0x5A);
     ctxs[t].buckets.assign(kNumBuckets, 0);
-    ctxs[t].fd = CLIO_CFS_CLIENT->OpenFd(Clio(DataFilePath(cfg, t)), O_RDWR, 0644);
+    ctxs[t].fd = CLIO_HFS_CLIENT->OpenFd(Clio(DataFilePath(cfg, t)), O_RDWR, 0644);
     if (ctxs[t].fd < 0) {
       HLOG(kError, "ERROR: thread {} could not open its data file", t);
       return 1;
@@ -738,7 +738,7 @@ int main(int argc, char **argv) {
   for (size_t t = 0; t < cfg.threads; ++t) {
     // close(2) drains this file's deferred writes — the cost of the write
     // tail belongs to the run, not to whatever runs next.
-    CLIO_CFS_CLIENT->CloseFd(ctxs[t].fd);
+    CLIO_HFS_CLIENT->CloseFd(ctxs[t].fd);
   }
 
   //=========================================================================
@@ -751,27 +751,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Whether reads were served without IPC is the single biggest determinant
-  // of read latency here, and it is invisible in the timings alone -- a
-  // disabled fast path just looks like a slow runtime.
-  {
-    const auto hits =
-        clio::cte::filesystem::Client::ShmReadHits().load();
-    const auto misses =
-        clio::cte::filesystem::Client::ShmReadMisses().load();
-    const auto total = hits + misses;
-    HIPRINT("\nZero-IPC read fast path: {} / {} reads ({}%)", hits, total,
-            total ? (100.0 * static_cast<double>(hits) /
-                     static_cast<double>(total))
-                  : 0.0);
-    const auto shits = clio::cte::filesystem::Client::ShmStatHits().load();
-    const auto smiss = clio::cte::filesystem::Client::ShmStatMisses().load();
-    const auto stotal = shits + smiss;
-    HIPRINT("Zero-IPC stat fast path: {} / {} stats ({}%)", shits, stotal,
-            stotal ? (100.0 * static_cast<double>(shits) /
-                      static_cast<double>(stotal))
-                   : 0.0);
-  }
 
   {
     std::vector<double> per_bucket(kNumBuckets, 0.0);

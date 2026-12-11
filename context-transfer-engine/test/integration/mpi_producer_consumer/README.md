@@ -35,7 +35,7 @@ The consumer's cross-node `GetBlob`/`Read` is the authoritative assertion:
 ## Running
 
 Requires Docker + a build with `-DCLIO_CORE_ENABLE_MPI=ON`,
-`-DCLIO_CTE_ENABLE_FILESYSTEM=ON`, and `-DCLIO_CORE_ENABLE_DOCKER_CI=ON` (so the
+`-DCLIO_CTE_ENABLE_HASH_FS=ON` (the default), and `-DCLIO_CORE_ENABLE_DOCKER_CI=ON` (so the
 ctest is registered) whose binaries are in `build/bin/`:
 
 ```

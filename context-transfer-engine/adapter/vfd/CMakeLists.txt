@@ -1,4 +1,5 @@
-# HDF5 Virtual File Driver (VFD) backed by the context-filesystem chimod.
+# HDF5 Virtual File Driver (VFD) whose cache tier is whichever filesystem
+# pool GenericFs connects to (CLIO_FS_POOL).
 #
 # The driver uses the HDF5 1.14+ multi-version H5FD_class_t API (read_vector /
 # read_selection / H5FD_CLASS_VERSION), so it requires HDF5 >= 1.14. Point the
@@ -34,8 +35,7 @@ target_include_directories(clio_vfd SYSTEM PUBLIC ${HDF5_INCLUDE_DIRS})
 # target is gone, so name it here as the other adapters now do.
 target_include_directories(clio_vfd PRIVATE ${CLIO_CTE_ROOT})
 target_link_libraries(clio_vfd
-  clio_cte_filesystem_client  # descriptor layer + chimod client
-  clio_cte_core_client
+  clio_cte_generic_fs  # GenericFs (#1509): no filesystem module linked
   ctp::cxx
   ctp::interceptor
   ${HDF5_LIBRARIES})

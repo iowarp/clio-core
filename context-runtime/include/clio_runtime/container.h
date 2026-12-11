@@ -1023,4 +1023,28 @@ typedef const char* (*get_chimod_abi_t)(void);
 // Backward-compat alias (clio_run rebrand). External code that still
 // uses the legacy CHI_* spelling keeps working unchanged.
 
+
+/**
+ * Macro to define a module's client entry points, in its client source file
+ * (#1509). ModuleManager::ClientLoadModule resolves these from the client
+ * library the runtime names for a pool, so a client process can talk to a
+ * pool without linking, or naming, the module that implements it.
+ *
+ * Usage: CLIO_CLIENT_CC(my_module::Client)
+ */
+#define CLIO_CLIENT_CC(CLIENT_CLASS)                                  \
+  extern "C" {                                                        \
+  clio::run::ContainerClient* alloc_chimod_client() {                 \
+    return static_cast<clio::run::ContainerClient*>(new CLIENT_CLASS()); \
+  }                                                                   \
+                                                                      \
+  void destroy_chimod_client(clio::run::ContainerClient* client) {    \
+    delete client;                                                    \
+  }                                                                   \
+                                                                      \
+  const char* get_chimod_client_abi() {                               \
+    return CLIO_RUNTIME_ABI_FINGERPRINT;                              \
+  }                                                                   \
+  }
+
 #endif  // CLIO_RUNTIME_INCLUDE_CONTAINER_H_

@@ -185,8 +185,8 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   InodeEnt *e = InodeLocked(ino, &lrc);
   if (e != nullptr && done < n && rc != 0 && e->data_err == 0) {
     // With the kernel's writeback cache this write was acknowledged to the
-    // program long ago: keep the failure for every later fsync and close,
-    // not only the fsync whose writeback hit it (#1447).
+    // program long ago: keep the failure until an fsync or close reports it
+    // (#1447) -- once, as Linux reports a writeback error.
     e->data_err = rc;
   }
   if (e != nullptr && done > 0) {
@@ -326,20 +326,24 @@ int Fs::Fsync(u64 ino) {
     file = e->rec.attr.type == kTypeFile;
   }
   if (file) {
-    const int rc = SyncDataSticky(ino);  // the pages put so far
+    const int rc = SyncDataReport(ino);  // the pages put so far
     if (rc != 0) return rc;
   }
   return WaitDurable(seq);  // every record that changed the inode
 }
 
-int Fs::SyncDataSticky(u64 ino) {
+int Fs::SyncDataReport(u64 ino) {
   const int rc = store_.SyncData(ino);
   std::lock_guard<std::mutex> g(mu_);
   int lrc = 0;
   InodeEnt *e = InodeLocked(ino, &lrc);
   if (e == nullptr) return rc;
-  if (rc != 0 && e->data_err == 0) e->data_err = rc;
-  return e->data_err != 0 ? e->data_err : rc;
+  // A latched failure is reported here, once, then cleared (Linux reports a
+  // writeback error to one fsync; later ones succeed unless a new write
+  // fails).
+  const int out = e->data_err != 0 ? e->data_err : rc;
+  e->data_err = 0;
+  return out;
 }
 
 int Fs::Flush(u64 ino) {
@@ -362,8 +366,10 @@ int Fs::Flush(u64 ino) {
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return lrc;
-  if (lrc != 0 && e->data_err == 0) e->data_err = lrc;
-  return e->data_err;
+  // Reported once, like fsync's (SyncDataReport).
+  const int out = e->data_err != 0 ? e->data_err : lrc;
+  e->data_err = 0;
+  return out;
 }
 
 }  // namespace clio::cte::single_fs

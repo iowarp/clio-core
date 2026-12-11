@@ -12,8 +12,8 @@ if(NOT CLIO_CORE_ENABLE_MPI)
     message(STATUS "CTE mpi_producer_consumer test skipped (CLIO_CORE_ENABLE_MPI=OFF)")
     return()
 endif()
-if(NOT CLIO_CTE_ENABLE_FILESYSTEM)
-    message(STATUS "CTE mpi_producer_consumer test skipped (CLIO_CTE_ENABLE_FILESYSTEM=OFF)")
+if(NOT CLIO_CTE_ENABLE_HASH_FS)
+    message(STATUS "CTE mpi_producer_consumer test skipped (CLIO_CTE_ENABLE_HASH_FS=OFF)")
     return()
 endif()
 
@@ -38,7 +38,7 @@ add_executable(test_cfs_producer_consumer test_cfs_producer_consumer.cc)
 set_target_properties(test_cfs_producer_consumer PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 target_link_libraries(test_cfs_producer_consumer
-    clio_cte_filesystem_client
+    clio_cte_hash_fs_client
     clio_cte_core_client
     clio_admin_client
     clio_run_cxx
@@ -46,7 +46,7 @@ target_link_libraries(test_cfs_producer_consumer
     ctp::mpi
     ${CMAKE_THREAD_LIBS_INIT}
 )
-add_dependencies(test_cfs_producer_consumer clio_run clio_cte_filesystem_runtime)
+add_dependencies(test_cfs_producer_consumer clio_run clio_cte_hash_fs_runtime)
 
 # Docker-based ctest: spins up the 2-node cluster and runs mpirun across it.
 add_test(
