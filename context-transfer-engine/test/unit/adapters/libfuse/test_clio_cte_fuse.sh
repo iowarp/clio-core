@@ -209,8 +209,10 @@ off = 0
 while off < len(data):
     off += os.write(fd, data[off:off + (1 << 20)])
 os.close(fd)' '$LOCAL/x2' /t/x/clio::from_adapter && cmp -s '$LOCAL/x2' '$M/x/from_adapter'"
-else
+elif [ "${CLIO_FUSE_REQUIRE_POSIX:-0}" = 1 ]; then
   fail "POSIX adapter not built: $POSIX"
+else
+  echo "  [SKIP] mount <-> POSIX adapter cross-check: adapter not in this build"
 fi
 
 check "rm -r everything" rm -r "$M"

@@ -141,6 +141,9 @@ class Client : public clio::run::ContainerClient,
   int MkdirPath(const std::string &path, uint32_t mode) override;
   int RmdirPath(const std::string &path) override;
   int SymlinkPath(const std::string &target, const std::string &path) override;
+  int LinkPath(const std::string &target, const std::string &link) override;
+  int ReaddirPlusPath(const std::string &path,
+                      std::vector<clio::cte::fs::FsDirEntry> *out) override;
   int ReadlinkPath(const std::string &path, std::string *target) override;
   int ChmodPath(const std::string &path, uint32_t mode) override;
   int UtimensPath(const std::string &path, int64_t atime_ns,
@@ -156,7 +159,10 @@ class Client : public clio::run::ContainerClient,
    */
   clio::cte::fs::FsCacheHints CacheHints() override {
     clio::cte::fs::FsCacheHints h;
-    h.attr_timeout_s = 1.0;
+    // 0: hard links. The mount gives each name its own kernel inode, so an
+    // unlink through one name cannot expire attributes cached under another
+    // (link count, ctime). Names, pages and writeback stay cached.
+    h.attr_timeout_s = 0.0;
     h.entry_timeout_s = 1.0;
     h.keep_pages = true;
     h.writeback = true;

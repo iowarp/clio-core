@@ -12,14 +12,13 @@
 #include <clio_cte/single_fs/single_fs_client.h>
 
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 
+#include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/util/logging.h>
 
 namespace clio::cte::single_fs {
@@ -28,6 +27,10 @@ namespace {
 
 using clio::run::u32;
 using clio::run::u64;
+
+/** This process's user and group (portable: no getuid on Windows). */
+u32 Uid() { return static_cast<u32>(CTP_SYSTEM_INFO->uid_); }
+u32 Gid() { return static_cast<u32>(CTP_SYSTEM_INFO->gid_); }
 
 /** Split "a/b/c" into its non-empty components. */
 std::vector<std::string> Components(const std::string &path) {
@@ -322,9 +325,9 @@ void Client::ToStat(const OpAttr &a, clio::cte::fs::FsStat *out) const {
   // Non-zero, and distinct per pool, so (st_dev, st_ino) is a unique key.
   out->st_dev = (static_cast<uint64_t>(pool_id_.major_) << 32 |
                  pool_id_.minor_) + 1;
-  u32 kind = S_IFREG;
-  if (a.type == kOpTypeDir) kind = S_IFDIR;
-  if (a.type == kOpTypeSymlink) kind = S_IFLNK;
+  u32 kind = clio::cte::fs::kFsModeReg;
+  if (a.type == kOpTypeDir) kind = clio::cte::fs::kFsModeDir;
+  if (a.type == kOpTypeSymlink) kind = clio::cte::fs::kFsModeLnk;
   out->st_ino = a.ino;
   out->st_mode = kind | (a.mode & 07777);
   out->st_nlink = a.nlink;
@@ -394,8 +397,8 @@ int Client::MakeParents(const std::string &path) {
   for (const auto &c : parts) {
     OpAttr a;
     bool created = false;
-    int rc = CreateNode(cur, c, kOpTypeDir, 0755, static_cast<u32>(getuid()),
-                        static_cast<u32>(getgid()), std::string(), false, &a,
+    int rc = CreateNode(cur, c, kOpTypeDir, 0755, Uid(),
+                        Gid(), std::string(), false, &a,
                         &created);
     if (rc == EEXIST) rc = Lookup(cur, c, &a);  // already there
     if (rc != 0) return rc;
@@ -419,7 +422,7 @@ int Client::OpenFd(const std::string &path, int flags, int mode) {
   if (flags & O_CREAT) {
     bool created = false;
     rc = CreateNode(parent, name, kOpTypeFile, static_cast<u32>(mode) & 07777,
-                    static_cast<u32>(getuid()), static_cast<u32>(getgid()),
+                    Uid(), Gid(),
                     std::string(), (flags & O_EXCL) != 0, &a, &created);
     // Without O_EXCL an existing file is opened, not an error.
     if (rc == EEXIST && !(flags & O_EXCL)) rc = Lookup(parent, name, &a);
@@ -615,6 +618,52 @@ int Client::ReaddirPath(const std::string &path,
   return 0;
 }
 
+int Client::ReaddirPlusPath(const std::string &path,
+                            std::vector<clio::cte::fs::FsDirEntry> *out) {
+  u64 dir = 0;
+  OpAttr a;
+  int rc = Resolve(path, &dir, &a);
+  if (rc != 0) return Fail(rc);
+  if (a.type != kOpTypeDir) return Fail(ENOTDIR);
+  out->clear();
+  u64 after = 0;
+  for (;;) {
+    std::vector<OpDirItem> items;
+    rc = Readdir(dir, after, 1024, &items);
+    if (rc != 0) return Fail(rc);
+    if (items.empty()) break;
+    for (auto &d : items) {
+      after = d.cookie;
+      if (d.name == "." || d.name == "..") continue;
+      clio::cte::fs::FsDirEntry e;
+      e.name = std::move(d.name);
+      e.ino = d.ino;
+      e.mode = d.type == kOpTypeDir       ? clio::cte::fs::kFsModeDir
+               : d.type == kOpTypeSymlink ? clio::cte::fs::kFsModeLnk
+                                          : clio::cte::fs::kFsModeReg;
+      out->push_back(std::move(e));
+    }
+  }
+  return 0;
+}
+
+int Client::LinkPath(const std::string &target, const std::string &link) {
+  u64 ino = 0;
+  OpAttr a;
+  int rc = Resolve(target, &ino, &a);
+  if (rc != 0) return Fail(rc);
+  if (a.type == kOpTypeDir) return Fail(EPERM);
+  u64 parent = 0;
+  std::string name;
+  rc = ResolveParent(link, &parent, &name);
+  if (rc != 0) return Fail(rc);
+  OpAttr out;
+  rc = Link(ino, parent, name, &out);
+  if (rc != 0) return Fail(rc);
+  Forget(out.ino, 1);
+  return 0;
+}
+
 int Client::StatPathInfo(const std::string &path,
                          clio::cte::fs::FsStat *out) {
   OpAttr a;
@@ -632,7 +681,7 @@ int Client::MkdirPath(const std::string &path, uint32_t mode) {
   OpAttr a;
   bool created = false;
   rc = CreateNode(parent, name, kOpTypeDir, mode & 07777u,
-                  static_cast<u32>(getuid()), static_cast<u32>(getgid()),
+                  Uid(), Gid(),
                   std::string(), true, &a, &created);
   if (rc != 0) return Fail(rc);
   Forget(a.ino, 1);
@@ -655,7 +704,7 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
   OpAttr a;
   bool created = false;
   rc = CreateNode(parent, name, kOpTypeSymlink, 0777u,
-                  static_cast<u32>(getuid()), static_cast<u32>(getgid()),
+                  Uid(), Gid(),
                   target, true, &a, &created);
   if (rc != 0) return Fail(rc);
   Forget(a.ino, 1);

@@ -5,7 +5,9 @@
 
 #include "clio_cte/generic_fs/generic_fs.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <vector>
 
 #include "clio_ctp/util/logging.h"
 #include "clio_runtime/clio_runtime.h"
@@ -16,6 +18,62 @@ namespace clio::cte::fs {
 // Out of line so the interface's type information lives in this library
 // once: every module client and every caller cast against the same type.
 Filesystem::~Filesystem() = default;
+
+int Filesystem::ReaddirPlusPath(const std::string &path,
+                                std::vector<FsDirEntry> *out) {
+  std::vector<std::string> names;
+  if (ReaddirPath(path, &names) != 0) return -1;
+  const std::string dir =
+      (!path.empty() && path.back() == '/') ? path : path + "/";
+  out->clear();
+  out->reserve(names.size());
+  for (auto &n : names) {
+    FsDirEntry e;
+    FsStat st;
+    // An entry removed since the listing is still listed, typeless.
+    if (StatPathInfo(dir + n, &st) == 0) {
+      e.ino = st.st_ino;
+      e.mode = st.st_mode & kFsModeTypeMask;
+    }
+    e.name = std::move(n);
+    out->push_back(std::move(e));
+  }
+  return 0;
+}
+
+int Filesystem::FallocateFd(int fd, int mode, FsOff offset, FsOff length) {
+  if ((mode & ~(kFsFallocKeepSize | kFsFallocZeroRange)) != 0) {
+    errno = EOPNOTSUPP;  // punch / collapse / insert change the layout
+    return -1;
+  }
+  if (offset < 0 || length <= 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  const FsOff size = SizeFd(fd);
+  if (size < 0) return -1;
+  const FsOff end = offset + length;
+  const bool keep = (mode & kFsFallocKeepSize) != 0;
+  if ((mode & kFsFallocZeroRange) != 0) {
+    // Zero what the file holds in the range; past EOF only when growing.
+    const FsOff zero_end = keep ? std::min(end, size) : end;
+    static const std::vector<char> kZeros(1u << 20, 0);
+    for (FsOff at = offset; at < zero_end;) {
+      const size_t n = static_cast<size_t>(
+          std::min<FsOff>(zero_end - at, static_cast<FsOff>(kZeros.size())));
+      const FsSsize w = PwriteFd(fd, kZeros.data(), n, at);
+      if (w <= 0) {
+        if (w == 0) errno = EIO;
+        return -1;
+      }
+      at += w;
+    }
+    return 0;
+  }
+  // Plain allocation: storage is reserved on write, so only the size moves.
+  if (keep || end <= size) return 0;
+  return FtruncateFd(fd, end);
+}
 
 std::string GenericFs::PoolName() {
   const char *v = std::getenv("CLIO_FS_POOL");
@@ -148,6 +206,24 @@ int GenericFs::SymlinkPath(const std::string &target,
                            const std::string &raw_path) {
   Filesystem *f = Connected();
   return f ? f->SymlinkPath(target, StripClioPrefix(raw_path)) : -1;
+}
+
+int GenericFs::LinkPath(const std::string &raw_target,
+                        const std::string &raw_link) {
+  Filesystem *f = Connected();
+  return f ? f->LinkPath(StripClioPrefix(raw_target), StripClioPrefix(raw_link))
+           : -1;
+}
+
+int GenericFs::ReaddirPlusPath(const std::string &raw_path,
+                               std::vector<FsDirEntry> *out) {
+  Filesystem *f = Connected();
+  return f ? f->ReaddirPlusPath(StripClioPrefix(raw_path), out) : -1;
+}
+
+int GenericFs::FallocateFd(int fd, int mode, FsOff offset, FsOff length) {
+  Filesystem *f = Opened();
+  return f ? f->FallocateFd(fd, mode, offset, length) : -1;
 }
 
 int GenericFs::ReadlinkPath(const std::string &raw_path, std::string *target) {

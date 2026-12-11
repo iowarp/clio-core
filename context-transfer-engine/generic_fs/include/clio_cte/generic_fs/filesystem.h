@@ -22,8 +22,8 @@
 #ifndef CLIO_CTE_GENERIC_FS_FILESYSTEM_H_
 #define CLIO_CTE_GENERIC_FS_FILESYSTEM_H_
 
-#include <sys/types.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -56,6 +56,24 @@ struct FsStat {
   int64_t st_atime_ns = 0;  ///< 0 if the filesystem does not keep it
   int64_t st_mtime_ns = 0;
   int64_t st_ctime_ns = 0;
+};
+
+/** FsStat::st_mode file types, the Linux S_IF* values (Windows lacks some). */
+inline constexpr uint32_t kFsModeTypeMask = 0170000;
+inline constexpr uint32_t kFsModeReg = 0100000;
+inline constexpr uint32_t kFsModeDir = 0040000;
+inline constexpr uint32_t kFsModeLnk = 0120000;
+
+/** FallocateFd modes, the Linux FALLOC_FL_* values. */
+inline constexpr int kFsFallocKeepSize = 0x01;
+inline constexpr int kFsFallocPunchHole = 0x02;
+inline constexpr int kFsFallocZeroRange = 0x10;
+
+/** One directory entry with what readdir(3) reports beside its name. */
+struct FsDirEntry {
+  std::string name;
+  uint64_t ino = 0;   ///< the st_ino a stat of the entry reports
+  uint32_t mode = 0;  ///< kFsMode* type of the entry (0 if unknown)
 };
 
 /** UtimensPath: leave this timestamp as it is. */
@@ -149,6 +167,33 @@ class CLIO_CTE_GFS_API Filesystem {
                             std::vector<std::string> *names) = 0;
   virtual int RemovexattrPath(const std::string &path,
                               const std::string &name) = 0;
+
+  /**
+   * A hard link: `link` names the file `target` names. 0, or -1 with errno;
+   * EPERM where the filesystem has no hard links.
+   */
+  virtual int LinkPath(const std::string &target, const std::string &link) {
+    (void)target;
+    (void)link;
+    errno = EPERM;
+    return -1;
+  }
+
+  /**
+   * The entries of a directory ("." and ".." left out) with their inode
+   * numbers and types. The default stats each entry; a filesystem whose
+   * listing already carries them overrides it.
+   */
+  virtual int ReaddirPlusPath(const std::string &path,
+                              std::vector<FsDirEntry> *out);
+
+  /**
+   * fallocate(2) on an open file. mode: 0 (allocate, growing the size),
+   * kFsFallocKeepSize, kFsFallocZeroRange (optionally with KeepSize).
+   * Hole punching is EOPNOTSUPP. The default does it with SizeFd, PwriteFd
+   * and FtruncateFd; a filesystem that reserves space overrides it.
+   */
+  virtual int FallocateFd(int fd, int mode, FsOff offset, FsOff length);
 
   /** What a kernel mount may cache in front of this filesystem. */
   virtual FsCacheHints CacheHints() { return FsCacheHints(); }

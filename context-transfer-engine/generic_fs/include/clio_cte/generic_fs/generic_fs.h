@@ -99,6 +99,10 @@ class CLIO_CTE_GFS_API GenericFs {
   int RmdirPath(const std::string &raw_path);
   int SymlinkPath(const std::string &target, const std::string &raw_path);
   int ReadlinkPath(const std::string &raw_path, std::string *target);
+  int LinkPath(const std::string &raw_target, const std::string &raw_link);
+  int ReaddirPlusPath(const std::string &raw_path,
+                      std::vector<FsDirEntry> *out);
+  int FallocateFd(int fd, int mode, FsOff offset, FsOff length);
   int ChmodPath(const std::string &raw_path, uint32_t mode);
   int UtimensPath(const std::string &raw_path, int64_t atime_ns,
                   int64_t mtime_ns);

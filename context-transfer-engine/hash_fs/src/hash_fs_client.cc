@@ -779,6 +779,40 @@ int Client::ReaddirPath(const std::string &raw_path,
   return 0;
 }
 
+int Client::ReaddirPlusPath(const std::string &raw_path,
+                            std::vector<clio::cte::fs::FsDirEntry> *out) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  const std::string path = StripClioPrefix(raw_path);
+  auto t = AsyncReaddir(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  const std::string dir =
+      (!path.empty() && path.back() == '/') ? path : path + "/";
+  out->clear();
+  out->reserve(t->entries_.size());
+  for (size_t i = 0; i < t->entries_.size(); ++i) {
+    clio::cte::fs::FsDirEntry e;
+    e.name = EntryName(t->entries_[i].str());
+    if (e.name.empty() || e.name == "." || e.name == "..") continue;
+    // The same inode number StatPathInfo reports for the entry.
+    const clio::run::u64 ino = i < t->inos_.size() ? t->inos_[i] : 0;
+    e.ino = ino != 0 ? ino : SyntheticInode(dir + e.name);
+    const clio::run::u32 type = i < t->types_.size() ? t->types_[i] : 0;
+    e.mode = type == kFsTypeDir       ? clio::cte::fs::kFsModeDir
+             : type == kFsTypeSymlink ? clio::cte::fs::kFsModeLnk
+             : type == kFsTypeFile    ? clio::cte::fs::kFsModeReg
+                                      : 0;
+    out->push_back(std::move(e));
+  }
+  return 0;
+}
+
 #define NS_TASK_ERRNO(rc) TaskErrno(rc)
 #define NS_STAT_FAST_PATH
 #define NS_FAST_PATH(call)
@@ -799,7 +833,9 @@ int WaitNsTask(FutureT &t) {
 /** S_IF* type plus permission bits of a Getattr reply. */
 template <typename TaskT>
 uint32_t GetattrMode(const TaskT &t) {
-  const uint32_t type = t.is_symlink_ ? S_IFLNK : (t.is_dir_ ? S_IFDIR : S_IFREG);
+  const uint32_t type = t.is_symlink_ ? clio::cte::fs::kFsModeLnk
+                        : (t.is_dir_ ? clio::cte::fs::kFsModeDir
+                                     : clio::cte::fs::kFsModeReg);
   uint32_t perm = t.is_symlink_ ? 0777u : (t.is_dir_ ? 0755u : 0644u);
   if (t.mode_ != 0xFFFFFFFFu) perm = t.mode_ & 07777u;
   return type | perm;
@@ -870,6 +906,15 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
   }
   NS_FAST_PATH(FsSymlink(target, path))
   auto t = AsyncSymlink(target, path);
+  return WaitNsTask(t);
+}
+
+int Client::LinkPath(const std::string &target, const std::string &link) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncLink(target, link);
   return WaitNsTask(t);
 }
 
@@ -989,7 +1034,10 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
 
 clio::cte::fs::FsCacheHints Client::CacheHints() {
   clio::cte::fs::FsCacheHints h;
-  h.attr_timeout_s = 1.0;
+  // 0: hard links. The mount gives each name its own kernel inode, so an
+  // unlink through one name cannot expire attributes cached under another
+  // (link count, ctime). Names, pages and writeback stay cached.
+  h.attr_timeout_s = 0.0;
   h.entry_timeout_s = 1.0;
   h.negative_timeout_s = 0.0;  // a create elsewhere must show up at once
   h.keep_pages = true;

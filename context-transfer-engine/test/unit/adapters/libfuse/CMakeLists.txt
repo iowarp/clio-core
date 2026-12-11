@@ -4,6 +4,12 @@
 # filesystem. The script also checks the mount against the POSIX adapter.
 if(TARGET clio_cte_fuse)
   set(_fuse_cfg_dir ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  # The mount <-> POSIX adapter cross-check runs (and must pass) whenever
+  # the adapter is part of the build; FUSE-only builds skip it.
+  set(_fuse_require_posix 0)
+  if(TARGET clio_cte_posix)
+    set(_fuse_require_posix 1)
+  endif()
   set(_fuse_cases
       "hash_fs|cfs_adapter_config.yaml|clio_cte_hash_fs|clio_cte_hash_fs_client"
       "shm_hashfs|cfs_adapter_config_shm_hashfs.yaml|clio_cte_shm_hashfs|clio_cte_shm_hashfs_client"
@@ -21,7 +27,7 @@ if(TARGET clio_cte_fuse)
     add_test(NAME clio_cte_fuse_${_name}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_clio_cte_fuse.sh)
     set_tests_properties(clio_cte_fuse_${_name} PROPERTIES
-        ENVIRONMENT "CLIO_SERVER_CONF=${_fuse_cfg_dir}/${_cfg};CLIO_FS_POOL=${_pool};CLIO_BIN_DIR=${CMAKE_BINARY_DIR}/bin"
+        ENVIRONMENT "CLIO_SERVER_CONF=${_fuse_cfg_dir}/${_cfg};CLIO_FS_POOL=${_pool};CLIO_BIN_DIR=${CMAKE_BINARY_DIR}/bin;CLIO_FUSE_REQUIRE_POSIX=${_fuse_require_posix}"
         RESOURCE_LOCK "clio_runtime"
         TIMEOUT 300
         LABELS "adapter;fuse;msan_skip")

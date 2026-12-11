@@ -301,6 +301,11 @@ int Symlink(const char *target, const char *path) {
   return g_fs->SymlinkPath(target, path) == 0 ? 0 : Err();
 }
 
+int Link(const char *target, const char *path) {
+  errno = 0;
+  return g_fs->LinkPath(target, path) == 0 ? 0 : Err();
+}
+
 int Readlink(const char *path, char *buf, size_t size) {
   if (size == 0) return -EINVAL;
   std::string target;
@@ -331,6 +336,16 @@ int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
   }
   return 0;
 }
+
+#ifdef __linux__
+int Fallocate(const char *path, int mode, FuseOff off, FuseOff len,
+              fuse_file_info *fi) {
+  (void)path;
+  if (fi == nullptr || fi->fh == 0) return -EBADF;
+  errno = 0;
+  return g_fs->FallocateFd(H(fi)->fd, mode, off, len) == 0 ? 0 : Err();
+}
+#endif
 
 int Truncate(const char *path, FuseOff size, fuse_file_info *fi) {
   errno = 0;
@@ -478,15 +493,24 @@ int Statfs(const char *path, FuseStatvfs *sv) {
   return 0;
 }
 
-/** The names of a directory, "." and ".." first; emit(name) each. */
+/**
+ * A directory's entries, "." and ".." first; emit(name, ino, type) each,
+ * with the inode number a stat of the entry reports (0 when unknown).
+ */
 template <typename EmitFn>
 int ListDir(const char *path, EmitFn emit) {
-  std::vector<std::string> names;
+  std::vector<clio::cte::fs::FsDirEntry> ents;
   errno = 0;
-  if (g_fs->ReaddirPath(path, &names) != 0) return Err();
-  if (emit(".") != 0 || emit("..") != 0) return 0;
-  for (const auto &n : names) {
-    if (emit(n.c_str()) != 0) break;
+  if (g_fs->ReaddirPlusPath(path, &ents) != 0) return Err();
+  clio::cte::fs::FsStat self;
+  const uint64_t self_ino =
+      g_fs->StatPathInfo(path, &self) == 0 ? self.st_ino : 0;
+  if (emit(".", self_ino, clio::cte::fs::kFsModeDir) != 0 ||
+      emit("..", 0, clio::cte::fs::kFsModeDir) != 0) {
+    return 0;
+  }
+  for (const auto &e : ents) {
+    if (emit(e.name.c_str(), e.ino, e.mode) != 0) break;
   }
   return 0;
 }
@@ -523,8 +547,13 @@ int ReadDir(const char *path, void *buf, fuse_darwin_fill_dir_t filler,
   (void)off;
   (void)fi;
   (void)flags;
-  return ListDir(path, [&](const char *n) {
-    return filler(buf, n, nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
+  return ListDir(path, [&](const char *n, uint64_t ino, uint32_t type) {
+    struct fuse_darwin_attr a;
+    std::memset(&a, 0, sizeof(a));
+    a.ino = ino;
+    a.mode = type;
+    return filler(buf, n, ino != 0 ? &a : nullptr, 0,
+                  static_cast<fuse_fill_dir_flags>(0));
   });
 }
 
@@ -549,8 +578,13 @@ int ReadDir(const char *path, void *buf, fuse_fill_dir_t filler, FuseOff off,
   (void)off;
   (void)fi;
   (void)flags;
-  return ListDir(path, [&](const char *n) {
-    return filler(buf, n, nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
+  return ListDir(path, [&](const char *n, uint64_t ino, uint32_t type) {
+    FuseStat st;
+    std::memset(&st, 0, sizeof(st));
+    st.st_ino = static_cast<decltype(st.st_ino)>(ino);
+    st.st_mode = static_cast<decltype(st.st_mode)>(type);
+    return filler(buf, n, ino != 0 ? &st : nullptr, 0,
+                  static_cast<fuse_fill_dir_flags>(0));
   });
 }
 #endif
@@ -567,6 +601,10 @@ fuse_operations MakeOps() {
   ops.rename = Rename;
   ops.symlink = Symlink;
   ops.readlink = Readlink;
+  ops.link = Link;
+#ifdef __linux__
+  ops.fallocate = Fallocate;
+#endif
   ops.chmod = Chmod;
   ops.chown = Chown;
   ops.truncate = Truncate;

@@ -19,9 +19,6 @@
 // written in (FsSsize/FsOff/FsSsize) on every platform.
 #include "clio_cte/hash_fs/api.h"
 #include "clio_cte/hash_fs/posix_compat.h"
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 #include <cerrno>
 #include <unordered_map>
 #include <vector>
@@ -760,10 +757,10 @@ class Client : public clio::cte::core::Client,
   // POSIX-SHAPED, but not POSIX-only: nothing here makes a system call. The
   // layer is a descriptor table and a set of seek offsets over the task API,
   // so what tied it to POSIX was its vocabulary -- ssize_t, off_t, O_SYNC --
-  // rather than its behaviour. That vocabulary comes from posix_compat.h now
-  // (FsSsize/FsOff), and the layer builds on Windows too. Offsets are FsOff
-  // and deliberately not off_t: MSVC's off_t is 32 bits and would cap every
-  // offset here at 2 GiB.
+  // rather than its behaviour. Its types come from posix_compat.h
+  // (FsSsize/FsOff) and O_SYNC from SystemInfo, so it builds everywhere.
+  // Offsets are FsOff and deliberately not off_t: MSVC's off_t is 32 bits
+  // and would cap every offset here at 2 GiB.
   //
   // THIS is the interface an interceptor calls. An adapter (POSIX, STDIO,
   // MPI-IO, libfuse) should own nothing but its handle table and its seek
@@ -947,16 +944,7 @@ class Client : public clio::cte::core::Client,
   /** O_SYNC/O_DSYNC keep the blocking behaviour: the caller asked for
    *  durability over latency, and honouring that is the point of the flag. */
   static bool IsSyncFd(int flags) {
-#ifdef O_DSYNC
-    if (flags & O_DSYNC) return true;
-#endif
-#ifdef O_SYNC
-    return (flags & O_SYNC) != 0;
-#else
-    /* MSVC defines neither, so no caller there can have requested it. */
-    (void)flags;
-    return false;
-#endif
+    return ctp::SystemInfo::IsSyncOpenFlags(flags);
   }
 
   /** Whether fd was issued by us (and is still open). */
@@ -1087,6 +1075,9 @@ class Client : public clio::cte::core::Client,
   int RemovePath(const std::string &raw_path) override;
   int RenamePath(const std::string &raw_src, const std::string &raw_dst) override;
   int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out) override;
+  int ReaddirPlusPath(const std::string &raw_path,
+                      std::vector<clio::cte::fs::FsDirEntry> *out) override;
+  int LinkPath(const std::string &target, const std::string &link) override;
 
   /** Stable 64-bit synthetic inode from the bare path. */
   static uint64_t SyntheticInode(const std::string &path) {
@@ -1100,7 +1091,7 @@ class Client : public clio::cte::core::Client,
     std::memset(buf, 0, sizeof(StatT));
     buf->st_dev = kClioStDev;
     buf->st_ino = SyntheticInode(path);
-    buf->st_mode = S_IFREG | 0644;
+    buf->st_mode = clio::cte::fs::kFsModeReg | 0644;
     buf->st_nlink = 1;
     buf->st_uid = CTP_SYSTEM_INFO->uid_;
     buf->st_gid = CTP_SYSTEM_INFO->gid_;
