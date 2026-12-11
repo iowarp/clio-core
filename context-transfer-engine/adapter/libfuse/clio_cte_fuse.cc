@@ -382,7 +382,15 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
 }
 
 int Open(const char *path, fuse_file_info *fi) {
-  return OpenWith(path, fi->flags, 0, fi);
+  const int rc = OpenWith(path, fi->flags, 0, fi);
+#ifdef ESTALE
+  // The kernel opens only a name it holds a dentry for; the file being gone
+  // means another writer removed it while the dentry was cached. ESTALE
+  // makes the VFS look the path up again (LOOKUP_REVAL), so open(O_CREAT)
+  // creates the file instead of failing with ENOENT (#1323).
+  if (rc == -ENOENT) return -ESTALE;
+#endif
+  return rc;
 }
 
 int CreateFile(const char *path, FuseMode mode, fuse_file_info *fi) {
