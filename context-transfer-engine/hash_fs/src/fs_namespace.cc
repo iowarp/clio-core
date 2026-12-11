@@ -50,7 +50,10 @@
 #include <algorithm>
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -599,6 +602,15 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
   auto it = inodes_.find(req.id_);
   if (it == inodes_.end()) return ENOENT;
   std::shared_ptr<InodeState> fi = it->second;
+  // ctime is now a name version (#1519): nothing may move it back.
+  fi->name_stamped_ = true;
+  if (delta == 0) {
+    // A name change stamp (NameStamp): ctime moves, the links do not.
+    fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
+    LogInode(*fi);
+    InodeAttrLocked(*fi, &resp.attr_);
+    return 0;
+  }
   const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
   fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
   fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
@@ -1116,11 +1128,117 @@ clio::run::TaskResume Runtime::SendPurgeRequests(const std::vector<FsReq> &reqs)
 // CTE tag-name publisher
 // ===========================================================================
 
+namespace {
+
+/**
+ * Test hook (#1519): how long FlushNames holds a batch that adds a name
+ * starting with the armed prefix, before sending it -- the window in which
+ * another container's later change of the same name lands first. Armed
+ * while the file named by CLIO_TEST_NAME_ADD_DELAY_FILE exists; its first
+ * line is "<name prefix> <milliseconds>". The file is read at most every
+ * 500 ms. Unset: one cached getenv.
+ * @param batch the EncodeTagNameOp records about to be sent
+ * @return the delay in microseconds (0 = none)
+ */
+double NameAddDelayUs(const std::string &batch) {
+  static const char *path = [] {
+    const char *e = std::getenv("CLIO_TEST_NAME_ADD_DELAY_FILE");
+    return (e != nullptr && *e != '\0') ? e : nullptr;
+  }();
+  if (path == nullptr) return 0.0;
+  static std::mutex mu;
+  static std::chrono::steady_clock::time_point read_at;
+  static bool read_once = false;
+  static std::string armed_prefix;
+  static double armed_us = 0.0;
+  std::string prefix;
+  double us = 0.0;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (!read_once || now - read_at >= std::chrono::milliseconds(500)) {
+      read_once = true;
+      read_at = now;
+      armed_prefix.clear();
+      armed_us = 0.0;
+      std::ifstream in(path);
+      std::string p;
+      double ms = 0.0;
+      if (in.is_open() && (in >> p >> ms) && ms > 0.0) {
+        armed_prefix = p;
+        armed_us = ms * 1000.0;
+      }
+    }
+    prefix = armed_prefix;
+    us = armed_us;
+  }
+  if (us <= 0.0) return 0.0;
+  std::vector<clio::cte::core::TagNameOpRec> ops;
+  clio::cte::core::DecodeTagNameOps(batch.data(), batch.size(), &ops);
+  for (const auto &r : ops) {
+    if (r.op_ == clio::cte::core::TagNameOp::kAddName &&
+        r.name_.compare(0, prefix.size(), prefix) == 0) {
+      return us;
+    }
+  }
+  return 0.0;
+}
+
+}  // namespace
+
 void Runtime::PublishName(clio::cte::core::TagNameOp op,
                           const clio::cte::core::TagId &id,
-                          const std::string &name, const std::string &name2) {
+                          const std::string &name, const std::string &name2,
+                          clio::run::u64 ver) {
   std::lock_guard<std::mutex> g(tn_mu_);
-  clio::cte::core::EncodeTagNameOp(&tn_batch_, op, id, 0, name, name2);
+  clio::cte::core::EncodeTagNameOp(&tn_batch_, op, id, 0, name, name2, ver);
+}
+
+clio::run::u64 Runtime::NameVersionOf(const FsResp &r) {
+  // A real version is >= 2 (0 and 1 are reserved); a ctime always is. With
+  // no answer from the owner there is no version: this node's clock could
+  // sit below a recorded one (the change dropped) or above the owner's next
+  // stamps (later changes dropped), so the change goes unordered instead.
+  if (r.rc_ == 0 && r.attr_.ctime_ >= 2) return r.attr_.ctime_;
+  return clio::cte::core::kNameVerNone;
+}
+
+clio::run::TaskResume Runtime::NameVersionOr(clio::run::u64 packed,
+                                             const FsResp &r,
+                                             clio::run::u64 &ver) {
+  CLIO_TASK_BODY_BEGIN
+  ver = NameVersionOf(r);
+  // The owner call failed (its node died, say): ask once more, which reaches
+  // the owner's successor. It continues from the durable record's stamp, as
+  // every acknowledged stamp was stored before its reply (ExecShardOp).
+  if (ver == clio::cte::core::kNameVerNone &&
+      r.rc_ != static_cast<clio::run::u32>(ENOENT)) {
+    CLIO_CO_AWAIT(NameStamp(packed, ver));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::PublishRename(clio::run::u64 id, const std::string &from_leaf,
+                            const std::string &to_leaf, clio::run::u64 ver) {
+  const std::string from = FsTagName(from_leaf, id);
+  const std::string to = FsTagName(to_leaf, id);
+  if (from == to) return;
+  PublishName(clio::cte::core::TagNameOp::kRename, FsUnpack(id), from, to,
+              ver);
+}
+
+clio::run::TaskResume Runtime::NameStamp(clio::run::u64 packed,
+                                         clio::run::u64 &ver) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq r;
+  r.id_ = packed;
+  r.a_ = 0;  // no link change: the owner only moves the change stamp
+  FsResp resp;
+  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  ver = NameVersionOf(resp);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::KickNameFlush() {
@@ -1158,6 +1276,8 @@ clio::run::TaskResume Runtime::FlushNames() {
     // One batched core call; the local CTE sends each step to the container
     // holding that name or tag. A call that fails outright is retried by the
     // next flush (#1182); every step is idempotent, so re-sending is harmless.
+    const double hold_us = NameAddDelayUs(batch);
+    if (hold_us > 0.0) CLIO_CO_AWAIT(clio::run::yield(hold_us));
     auto u = cte_.AsyncUpdateTagNames(batch, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(u);
     // Re-send what did not land: the whole batch when the call failed, else
@@ -1178,7 +1298,7 @@ clio::run::TaskResume Runtime::FlushNames() {
         if (!unreached) continue;
         const auto &r = ops[i];
         clio::cte::core::EncodeTagNameOp(&again, r.op_, r.tag_, r.flags_,
-                                         r.name_, r.name2_);
+                                         r.name_, r.name2_, r.ver_);
       }
     }
     if (again.empty()) {

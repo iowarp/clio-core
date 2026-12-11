@@ -74,6 +74,12 @@ class Client : public clio::cte::hash_fs::Client {
                    FsOff offset) override;
   FsOff SeekFd(int fd, FsOff offset, int whence) override;
   FsOff SizeFd(int fd) override;
+  /**
+   * open(2); O_TRUNC goes through FtruncateFd, so what this process wrote
+   * through another descriptor is published first and cannot land after
+   * the truncate.
+   */
+  int OpenFd(const std::string &raw_path, int flags, int mode) override;
   int CloseFd(int fd) override;
   int SyncFd(int fd) override;
   int FtruncateFd(int fd, FsOff length) override;

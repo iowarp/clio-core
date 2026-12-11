@@ -307,6 +307,223 @@ TEST_CASE("batched name ops (clio-fs style <leaf>/<inode> names)",
 
 namespace {
 
+/** Name version of a change stamped after `kVerBase`. */
+constexpr clio::run::u64 kVerBase = 1000;
+
+/**
+ * Append one versioned name op to a batch.
+ * @param ops the batch
+ * @param op the op
+ * @param id the tag
+ * @param name the name
+ * @param name2 the new name (kRename)
+ * @param ver its name version
+ */
+void VerOp(std::string *ops, TagNameOp op, const TagId &id,
+           const std::string &name, const std::string &name2,
+           clio::run::u64 ver) {
+  EncodeTagNameOp(ops, op, id, 0, name, name2, ver);
+}
+
+/**
+ * Run one batch on a given CTE pool.
+ * @param c the pool's client
+ * @param ops the batch
+ */
+void BatchOn(clio::cte::core::Client &c, const std::string &ops) {
+  auto t = c.AsyncUpdateTagNames(ops);
+  t.Wait();
+  REQUIRE(t->GetReturnCode() == 0);
+}
+
+/**
+ * Names matching `re` in a given pool's search index.
+ * @param c the pool's client
+ * @param re the regex
+ * @return the names
+ */
+std::set<std::string> QueryOn(clio::cte::core::Client &c, const std::string &re) {
+  auto q = c.AsyncTagQuery(re, 0);
+  q.Wait();
+  REQUIRE(q->GetReturnCode() == 0);
+  return std::set<std::string>(q->results_.begin(), q->results_.end());
+}
+
+}  // namespace
+
+TEST_CASE("versioned name ops: a late change never undoes a newer one",
+          "[cte][tagnames][version]") {
+  TagNameFixture fx;
+  using clio::cte::core::kNameVerFirst;
+  const TagId src(kMajor, 21), victim(kMajor, 22), back(kMajor, 23),
+      link(kMajor, 24), plain(kMajor, 25);
+  // A rename and a rename-over land before the creates' adds (#1519).
+  std::string ops;
+  VerOp(&ops, TagNameOp::kRename, src, "vsrc/21", "vdst/21", kVerBase + 1);
+  VerOp(&ops, TagNameOp::kRemoveName, victim, "vvic/22", "", kVerBase + 1);
+  Batch(ops);
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, src, "vsrc/21", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kAddName, victim, "vvic/22", "", kNameVerFirst);
+  Batch(ops);
+  REQUIRE(Query("^v[a-z]+/2[0-9]$") == std::set<std::string>({"vdst/21"}));
+  REQUIRE(NameOf(src) == "vdst/21");
+  REQUIRE(NameOf(victim).empty());
+
+  // There and back again, the second move first: the first, late, is moot.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, back, "vb/23", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRename, back, "vc/23", "vb/23", kVerBase + 3);
+  Batch(ops);
+  ops.clear();
+  VerOp(&ops, TagNameOp::kRename, back, "vb/23", "vc/23", kVerBase + 2);
+  Batch(ops);
+  REQUIRE(Query("^v[bc]/23$") == std::set<std::string>({"vb/23"}));
+  REQUIRE(NameOf(back) == "vb/23");
+
+  // A versioned add (a hard link) outlives an older remove that comes late.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, link, "vl/24", "", kVerBase + 5);
+  VerOp(&ops, TagNameOp::kRemoveName, link, "vl/24", "", kVerBase + 4);
+  Batch(ops);
+  REQUIRE(Query("^vl/24$") == std::set<std::string>({"vl/24"}));
+
+  // Re-sending versioned ops is harmless, and in-order ops apply as before.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, plain, "vp/25", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRename, plain, "vp/25", "vq/25", kVerBase + 6);
+  VerOp(&ops, TagNameOp::kRemoveName, plain, "vq/25", "", kVerBase + 7);
+  Batch(ops);
+  Batch(ops);
+  REQUIRE(Query("^v[pq]/25$").empty());
+  // A later re-add under a newer version (rename back into the name) wins.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, plain, "vq/25", "", kVerBase + 8);
+  Batch(ops);
+  REQUIRE(Query("^v[pq]/25$") == std::set<std::string>({"vq/25"}));
+}
+
+TEST_CASE("a tombstone blocks only its own name; unordered ops record none",
+          "[cte][tagnames][version]") {
+  TagNameFixture fx;
+  using clio::cte::core::kNameVerFirst;
+  using clio::cte::core::kNameVerNone;
+  const TagId gone(kMajor, 31), fresh(kMajor, 32), loose(kMajor, 33);
+  // Unlink "a" (inode 31), then create a new file "a" (inode 32): its name
+  // is "a/32", a different key from the tombstone of "a/31", so its first
+  // add lands -- even though it is sent after the remove.
+  std::string ops;
+  VerOp(&ops, TagNameOp::kAddName, gone, "ra/31", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRemoveName, gone, "ra/31", "", kVerBase + 10);
+  VerOp(&ops, TagNameOp::kAddName, fresh, "ra/32", "", kNameVerFirst);
+  Batch(ops);
+  REQUIRE(Query("^ra/3[0-9]$") == std::set<std::string>({"ra/32"}));
+  REQUIRE(NameOf(fresh) == "ra/32");
+  // The old inode's late add is still dropped.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, gone, "ra/31", "", kNameVerFirst);
+  Batch(ops);
+  REQUIRE(Query("^ra/3[0-9]$") == std::set<std::string>({"ra/32"}));
+
+  // A change made without an owner's version (the owner unreachable) is
+  // applied as is and leaves no version: a later versioned change of the
+  // same name, whatever its stamp, is not held back by it.
+  ops.clear();
+  VerOp(&ops, TagNameOp::kAddName, loose, "rn/33", "", kNameVerFirst);
+  VerOp(&ops, TagNameOp::kRename, loose, "rn/33", "rm/33", kNameVerNone);
+  Batch(ops);
+  REQUIRE(Query("^r[nmo]/33$") == std::set<std::string>({"rm/33"}));
+  ops.clear();
+  VerOp(&ops, TagNameOp::kRename, loose, "rm/33", "ro/33", 2);
+  Batch(ops);
+  REQUIRE(Query("^r[nmo]/33$") == std::set<std::string>({"ro/33"}));
+  REQUIRE(NameOf(loose) == "ro/33");
+}
+
+TEST_CASE("name versions survive a restart (WAL and snapshot)",
+          "[cte][tagnames][version][wal]") {
+  TagNameFixture fx;
+  namespace fs = std::filesystem;
+  using clio::cte::core::kNameVerFirst;
+  const std::string log_path = DataDir() + "/tag_names_ver_meta.log";
+  auto pool_cfg = [&log_path](clio::run::u32 major, const std::string &name,
+                              bool restart) {
+    clio::run::PoolConfig cfg;
+    cfg.mod_name_ = "clio_cte_core";
+    cfg.pool_name_ = name;
+    cfg.pool_id_ = clio::run::PoolId(major, 0);
+    cfg.pool_query_ = clio::run::PoolQuery::Local();
+    cfg.restart_ = restart;
+    std::ostringstream y;
+    y << "targets:\n  neighborhood: 1\nstorage:\n"
+      << "  - path: \"" << log_path + ".dat" << "\"\n"
+      << "    bdev_type: \"file\"\n    capacity_limit: \"16MB\"\n"
+      << "    persistence_level: \"temporary\"\n"
+      << "performance:\n  metadata_log_path: " << log_path << "\n"
+      << "  stat_targets_period_ms: 100\n";
+    cfg.config_ = y.str();
+    return cfg;
+  };
+  auto cleanup = [&log_path]() {
+    std::error_code ec;
+    for (const auto &e :
+         fs::directory_iterator(fs::path(log_path).parent_path(), ec)) {
+      if (e.path().filename().string().rfind("tag_names_ver_meta.log", 0) == 0) {
+        fs::remove(e.path(), ec);
+      }
+    }
+  };
+  cleanup();
+  clio::run::admin::Client admin(clio::run::kAdminPoolId);
+  auto compose = [&admin](const clio::run::PoolConfig &cfg) {
+    auto t = admin.AsyncCompose(cfg);
+    t.Wait();
+    return t->GetReturnCode();
+  };
+  auto destroy = [&admin](clio::run::u32 major) {
+    auto d = admin.AsyncDestroyPool(clio::run::PoolQuery::Local(),
+                                    clio::run::PoolId(major, 0));
+    d.Wait();
+  };
+  const TagId a(kMajor, 31), b(kMajor, 32);
+  // A source pool applies a rename and an unlink whose creates' adds are
+  // still in flight; two cold pools restored from its log (once from the
+  // WAL, once from a snapshot) must still drop those late adds.
+  const clio::run::u32 src_rc = compose(pool_cfg(517, "clio_cte_ver_src", false));
+  std::set<std::string> from_wal, from_snap;
+  if (src_rc == 0) {
+    clio::cte::core::Client src(clio::run::PoolId(517, 0));
+    std::string ops;
+    VerOp(&ops, TagNameOp::kRename, a, "wa/31", "wb/31", kVerBase + 11);
+    VerOp(&ops, TagNameOp::kRemoveName, b, "wc/32", "", kVerBase + 11);
+    BatchOn(src, ops);
+    std::string late;
+    VerOp(&late, TagNameOp::kAddName, a, "wa/31", "", kNameVerFirst);
+    VerOp(&late, TagNameOp::kAddName, b, "wc/32", "", kNameVerFirst);
+    if (compose(pool_cfg(518, "clio_cte_ver_wal", true)) == 0) {
+      clio::cte::core::Client c(clio::run::PoolId(518, 0));
+      BatchOn(c, late);
+      from_wal = QueryOn(c, "^w[a-c]/3[12]$");
+      destroy(518);
+    }
+    auto flush = src.AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+    flush.Wait();
+    if (compose(pool_cfg(519, "clio_cte_ver_snap", true)) == 0) {
+      clio::cte::core::Client c(clio::run::PoolId(519, 0));
+      BatchOn(c, late);
+      from_snap = QueryOn(c, "^w[a-c]/3[12]$");
+      destroy(519);
+    }
+    destroy(517);
+  }
+  cleanup();
+  REQUIRE(src_rc == 0);
+  REQUIRE(from_wal == std::set<std::string>({"wb/31"}));
+  REQUIRE(from_snap == std::set<std::string>({"wb/31"}));
+}
+
+namespace {
+
 /** Append one type-5 snapshot entry (name list of a tag) to `out`. */
 void WriteType5(std::ofstream &out, const std::string &name, const TagId &id,
                 const std::vector<std::string> &aliases) {

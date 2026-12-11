@@ -36,10 +36,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -405,9 +408,70 @@ int Read(const char *path, char *buf, size_t size, FuseOff off,
   return n < 0 ? Err() : static_cast<int>(n);
 }
 
+#if defined(__linux__) && defined(O_DIRECT)
+/**
+ * Drops the kernel's cached pages of a path off the request thread, with a
+ * bounded wait for the caller (see DropDirectWritePages).
+ */
+class PageDropper {
+ public:
+  /** Queue a drop of `path`'s pages; wait for it at most `ms`. */
+  void DropAndWait(struct fuse *f, std::string path, int ms) {
+    std::unique_lock<std::mutex> l(mu_);
+    if (!started_) {
+      started_ = true;
+      std::thread([this] { Loop(); }).detach();
+    }
+    q_.emplace_back(f, std::move(path));
+    const uint64_t seq = ++queued_;
+    cv_.notify_all();
+    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
+                      [&] { return done_ >= seq; });
+  }
+
+ private:
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    for (;;) {
+      cv_.wait(l, [this] { return !q_.empty(); });
+      auto item = std::move(q_.front());
+      q_.pop_front();
+      l.unlock();
+      fuse_invalidate_path(item.first, item.second.c_str());
+      l.lock();
+      ++done_;
+      done_cv_.notify_all();
+    }
+  }
+  std::mutex mu_;
+  std::condition_variable cv_, done_cv_;
+  std::deque<std::pair<struct fuse *, std::string>> q_;
+  uint64_t queued_ = 0, done_ = 0;
+  bool started_ = false;
+};
+
+/**
+ * After an O_DIRECT write, drop the kernel's pages of the file before the
+ * write is acknowledged. The kernel does so itself after a synchronous
+ * direct write but not after an asynchronous one (io_submit), so pages a
+ * buffered reader brought in meanwhile would keep the old bytes (xfstests
+ * generic/451, #1028). Bounded: when the kernel fell back to a buffered
+ * write it holds those pages locked until this reply.
+ */
+void DropDirectWritePages(const char *path, const fuse_file_info *fi) {
+  if (fi->writepage || (fi->flags & O_DIRECT) == 0) return;
+  struct fuse_context *cx = fuse_get_context();
+  if (cx == nullptr || cx->fuse == nullptr) return;
+  static PageDropper *dropper = new PageDropper();  // its thread outlives us
+  constexpr int kDropWaitMs = 50;
+  dropper->DropAndWait(cx->fuse, path, kDropWaitMs);
+}
+#else
+void DropDirectWritePages(const char *, const fuse_file_info *) {}
+#endif
+
 int Write(const char *path, const char *buf, size_t size, FuseOff off,
           fuse_file_info *fi) {
-  (void)path;
   Handle *h = H(fi);
   errno = 0;
   // O_APPEND: the filesystem places the bytes at its own end of file.
@@ -415,6 +479,7 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
                            : g_fs->PwriteFd(h->fd, buf, size, off);
   if (n < 0) return Err();
   h->dirty.store(true, std::memory_order_relaxed);
+  if (n > 0) DropDirectWritePages(path, fi);
   return static_cast<int>(n);
 }
 

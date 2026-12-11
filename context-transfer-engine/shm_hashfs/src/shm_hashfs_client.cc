@@ -244,6 +244,19 @@ int Client::StatPathInfo(const std::string &path,
   return 0;
 }
 
+int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
+  if ((flags & O_TRUNC) == 0) return hfs::Client::OpenFd(raw_path, flags, mode);
+  const int fd = hfs::Client::OpenFd(raw_path, flags & ~O_TRUNC, mode);
+  if (fd < 0) return fd;
+  if (FtruncateFd(fd, 0) != 0) {
+    const int err = errno;
+    hfs::Client::CloseFd(fd);
+    errno = err;
+    return -1;
+  }
+  return fd;
+}
+
 int Client::CloseFd(int fd) {
   OpenFile of;
   u64 id = 0;
