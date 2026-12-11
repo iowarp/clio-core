@@ -174,8 +174,18 @@ void ToStat(const FsStat &in, FuseStat *st) {
   st->st_ino = static_cast<decltype(st->st_ino)>(in.st_ino);
   st->st_mode = static_cast<decltype(st->st_mode)>(in.st_mode);
   st->st_nlink = static_cast<decltype(st->st_nlink)>(in.st_nlink);
+#if defined(_WIN32)
+  // Windows has no POSIX owner: WinFsp maps the calling user to a uid/gid
+  // per request and checks access against the owner reported here, so a
+  // file the filesystem attributes to any other id is "access denied".
+  // Report the caller as the owner.
+  struct fuse_context *cx = fuse_get_context();
+  st->st_uid = static_cast<decltype(st->st_uid)>(cx ? cx->uid : 0);
+  st->st_gid = static_cast<decltype(st->st_gid)>(cx ? cx->gid : 0);
+#else
   st->st_uid = static_cast<decltype(st->st_uid)>(in.st_uid);
   st->st_gid = static_cast<decltype(st->st_gid)>(in.st_gid);
+#endif
   st->st_size = static_cast<decltype(st->st_size)>(in.st_size);
   st->st_blksize = static_cast<decltype(st->st_blksize)>(in.st_blksize);
   st->st_blocks = static_cast<decltype(st->st_blocks)>(in.st_blocks);
