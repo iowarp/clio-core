@@ -42,8 +42,8 @@ on:
   # Push to dev does NOT trigger this directly: dev-full-ci.yml dispatches
   # the full matrix once dev has been quiet for 30 minutes, so a burst of
   # merges gets one full run instead of one per merge.
-  # PRs run only the Linux adapter job (single node, inside deps-cpu); the
-  # macOS/Windows adapter jobs run in the full dev sweep and on push to main.
+  # PRs run the Linux and Windows (WinFsp) adapter jobs; macOS (macFUSE)
+  # runs inside ci-macos.yml's macos-15 job, also on PRs.
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
@@ -109,10 +109,10 @@ jobs:
   # old pkg-config gate never matched WinFsp) and the live mount smoke below.
   windows-adapters:
     name: adapters (windows, hdf5_vol + winfsp)
-    # Push-only (#921): the linux job above covers all five adapters on
-    # every PR; these two re-verify the platform-specific mount layers
-    # (macfuse / winfsp) at the merge point.
-    if: github.event_name != 'pull_request'
+    # Runs on PRs too: the FUSE mount is one portable front end, so a change
+    # to it (or to any filesystem chimod) must prove the WinFsp path compiles
+    # and mounts before merge, not only after it lands on main.
+    if: ${{ !(github.event_name == 'pull_request' && github.head_ref == 'dev' && github.base_ref == 'main') }}
     runs-on: windows-2025
     timeout-minutes: 120
     env:
