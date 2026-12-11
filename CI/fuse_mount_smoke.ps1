@@ -131,8 +131,11 @@ finally {
                 if ($log -eq "clio_fuse.err") {
                     # -d: WinFsp traces every operation; show the failed ones.
                     Info "---- WinFsp operations that failed ----"
-                    Select-String -Path $f -Pattern "STATUS_|\[-?[1-9][0-9]*\]|= -[0-9]" |
-                        Select-Object -Last 60 | ForEach-Object { $_.Line }
+                    Select-String -Path $f -Pattern "IoStatus=c0" -Context 1,0 |
+                        Select-Object -Last 40 | ForEach-Object { $_.Context.PreContext; $_.Line }
+                    Info "---- WinFsp operations on smoke.txt ----"
+                    Select-String -Path $f -Pattern "smoke\.txt" -Context 0,4 |
+                        Select-Object -Last 12 | ForEach-Object { $_.Line; $_.Context.PostContext }
                 }
             }
         }
