@@ -235,6 +235,82 @@ def t_double_crash(ctx):
   audit_all(ctx, root2, exp2, 'generation 2 after crash')
 
 
+def _fill_for_crash(ctx, root, cycle):
+  """One crash cycle's data from every node: a shared directory of empty
+  files (a create storm), and per node fsynced files plus files written
+  and closed but never fsynced (their RAM-tier pages are lost by the
+  crash). Returns {relpath: (size, seed)} of the fsynced files."""
+  big = f'{root}/big{cycle}'
+  ctx.ok(0, 'mkdir', path=big)
+  ctx.each(lambda i: ctx.ok(i, 'meta_storm', dirpath=big,
+                            prefix=f'c{cycle}n{i}p', count=150, procs=4,
+                            mode='create', timeout=900))
+
+  def files(i):
+    rng = random.Random(f'crash-read-{cycle}-{i}')
+    d = f'{root}/c{cycle}n{i}'
+    ctx.ok(i, 'mkdir', path=d)
+    synced = {}
+    for k in range(24):
+      size = rng.choice([1, 4096, 65536 + 3, MiB, 3 * MiB + 11, 6 * MiB])
+      seed = cycle * 100000 + i * 1000 + k
+      ctx.ok(i, 'write_file', path=f'{d}/s{k}', size=size, seed=seed,
+             fsync=True, timeout=300)
+      synced[f'c{cycle}n{i}/s{k}'] = (size, seed)
+    # Never fsynced: a separate interpreter, so the agent's write-back
+    # fsync-on-close does not apply.
+    sizes = [rng.choice([4096, MiB + 5, 4 * MiB, 8 * MiB]) for _ in range(24)]
+    r = ctx.ok(i, 'sh', cmd=f'python3 -c "import os\n'
+                        f'for k, n in enumerate({sizes!r}):\n'
+                        f'  open(os.path.join({d!r}, \'u%d\' % k), \'wb\')'
+                        f'.write(os.urandom(n))"', timeout=600)
+    ctx.check(r['rc'] == 0, f'node{i} unsynced writes: {r["err"][-300:]}')
+    return synced
+  out = {}
+  for s in ctx.each(files):
+    out.update(s)
+  for i in range(len(ctx.hosts)):
+    ctx.ok(i, 'sh', cmd=f'python3 -c "import os; '
+                        f'[os.fsync(os.open(d, os.O_RDONLY)) for d, _, _ in '
+                        f'os.walk({root!r})]"', timeout=600)
+  return out
+
+
+@test('crash_restart_read_storm', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=5400)
+def t_crash_restart_read_storm(ctx):
+  """#1321: three whole-cluster SIGKILLs, each after a create storm into a
+  shared directory and a mix of fsynced and never-fsynced files. After each
+  restart every node reads every file under the root to its end at once:
+  no read may hang (a lost never-fsynced page is an error or zeros, never
+  a wait without end), and every fsynced file reads back byte-exact."""
+  root = ctx.p('crs')
+  ctx.ok(0, 'mkdir', path=root)
+  synced = {}
+  errs = 0
+  for cycle in range(3):
+    synced.update(_fill_for_crash(ctx, root, cycle))
+    restart_cluster(ctx, crash=True)
+    rs = ctx.all_nodes('read_tree', root=root, timeout=600)
+    for i, r in enumerate(rs):
+      ctx.check(r.get('ok'), f'cycle {cycle} node{i} read_tree: '
+                             f'{r.get("err")}')
+      errs += r['ret']['nerrs']
+      if r['ret']['nerrs']:
+        ctx.note(f'cycle {cycle} node{i}: {r["ret"]["nerrs"]} read errors, '
+                 f'e.g. {r["ret"]["errs"][:3]}')
+    bad = []
+    for rel, (size, seed) in sorted(synced.items()):
+      i = random.Random(rel).randrange(len(ctx.hosts))
+      r = ctx.call(i, 'verify_file', path=f'{root}/{rel}', size=size,
+                   seed=seed, timeout=OP_DEADLINE)
+      if not r.get('ok') or not r['ret']['ok']:
+        bad.append((rel, i, r.get('err') or r.get('ret')))
+    ctx.check(not bad, f'cycle {cycle}: {len(bad)} fsynced files wrong '
+                       f'after restart, e.g. {bad[:4]}')
+  ctx.metrics['read_errors'] = errs
+
+
 @test('plain_start_keeps_data', 'fault', min_nodes=1, redeploy_after=True,
       timeout=3600)
 def t_plain_start(ctx):

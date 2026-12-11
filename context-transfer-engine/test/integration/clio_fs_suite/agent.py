@@ -974,6 +974,95 @@ print(json.dumps({'inos': inos, 'fails': fails}))
         fails.append([-1, (err or out).decode()[-300:]])
     return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
 
+  def op_unlink_ocreat_race(self, dirpath, names, rounds, node, nodes,
+                            start_at, gap_s=1.2, busy=False, overlap=False):
+    """#1323: open(O_CREAT|O_TRUNC) right after another node unlinked the
+    name. Round r starts at wall time start_at + r * gap_s on every node.
+    At the start every node stats names n0..n{names-1} (a positive dentry
+    for each); at 0.3 * gap_s node u = r % nodes unlinks them all. At 0.5 *
+    gap_s node u + 1 opens each with O_WRONLY|O_CREAT|O_TRUNC, writes 8
+    bytes and closes (it creates them anew); at 0.75 * gap_s node u + 2
+    does the same (its dentries name the unlinked files; the names now
+    hold the new ones). Opens never overlap, so no two nodes race to create
+    one name. O_CREAT on an existing parent must never fail. Returns the
+    failures, how many opens ran, and, on the unlinking node, how many
+    rounds its unlinks finished before the first opens began. busy: a
+    thread on every node creates and unlinks other names in the same
+    directory throughout, so this node's own changes there often hold the
+    directory when another node's unlink is announced. overlap: node u + 1
+    opens at 0.3 * gap_s too, while u's unlinks are still going on (any
+    order of an unlink and an O_CREAT open is legal; ENOENT never is)."""
+    script = r'''
+import os, sys, json, threading, time
+d, names, rounds, node, nodes, start, gap, busy, overlap = (sys.argv[1],
+    int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]),
+    float(sys.argv[6]), float(sys.argv[7]), sys.argv[8] == '1',
+    sys.argv[9] == '1')
+stop = start + rounds * gap + 0.2
+def churn():
+  i = 0
+  while time.time() < stop:
+    p = os.path.join(d, f'b{node}_{i % 64}')
+    try:
+      os.close(os.open(p, os.O_WRONLY | os.O_CREAT, 0o644))
+      os.unlink(p)
+    except OSError: pass
+    i += 1
+if busy: threading.Thread(target=churn, daemon=True).start()
+def at(t):
+  while True:
+    left = t - time.time()
+    if left <= 0: return
+    time.sleep(min(left, 0.005))
+fails, opens, unlinked_in_time = [], 0, 0
+for r in range(rounds):
+  t = start + r * gap
+  at(t)
+  for k in range(names):
+    try: os.stat(os.path.join(d, f'n{k}'))
+    except OSError: pass
+  at(t + 0.3 * gap)
+  role = (node - r) % nodes
+  if role == 0:
+    for k in range(names):
+      try: os.unlink(os.path.join(d, f'n{k}'))
+      except OSError: pass
+    if time.time() < t + 0.5 * gap: unlinked_in_time += 1
+    continue
+  if role > 2:
+    continue
+  at(t + ((0.3 if overlap else 0.5) if role == 1 else 0.75) * gap)
+  for k in range(names):
+    try:
+      fd = os.open(os.path.join(d, f'n{k}'),
+                   os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      os.write(fd, b'%08d' % r)
+      os.close(fd)
+    except OSError as e:
+      fails.append([r, k, os.strerror(e.errno)])
+    opens += 1
+print(json.dumps({'fails': fails, 'opens': opens,
+                  'unlinked_in_time': unlinked_in_time}))
+'''
+    pr = subprocess.Popen([sys.executable, '-c', script, dirpath, str(names),
+                           str(rounds), str(node), str(nodes), str(start_at),
+                           str(gap_s), '1' if busy else '0',
+                           '1' if overlap else '0'],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = pr.communicate()
+    try:
+      j = json.loads(out.decode())
+    except Exception:  # noqa: BLE001 -- report the child's crash
+      return {'fails': [[-1, -1, (err or out).decode()[-300:]]], 'nfails': 1,
+              'opens': 0, 'unlinked_in_time': 0}
+    by_k = [0] * names
+    for f in j['fails']:
+      if 0 <= f[1] < names:
+        by_k[f[1]] += 1
+    return {'fails': j['fails'][:20], 'nfails': len(j['fails']),
+            'by_k': by_k, 'opens': j['opens'],
+            'unlinked_in_time': j['unlinked_in_time']}
+
   def op_shared_fsync(self, path, node, nodes, procs, segs, rec=47008,
                       mode='write', job_env=False):
     """IO500 ior-hard on one shared file: rank k = node * procs + p (of
@@ -1266,6 +1355,28 @@ print(json.dumps({'bad': bad}))
           out[rel] = ['f', s.st_size, stat_mod.S_IMODE(s.st_mode),
                       h.hexdigest()]
     return out
+
+  def op_read_tree(self, root):
+    """Read every regular file under root to its end (1 MiB reads, as
+    tree_manifest does) and keep going past errors. Returns the file and
+    byte counts and the errors seen ([relpath, errno name], first 20).
+    A read that never returns is the caller's HANG (#1321)."""
+    files, nbytes, errs = 0, 0, []
+    for dp, _, fns in os.walk(root):
+      for f in fns:
+        p = os.path.join(dp, f)
+        try:
+          if stat_mod.S_ISLNK(os.lstat(p).st_mode):
+            continue
+          with open(p, 'rb') as fh:
+            for b in iter(lambda: fh.read(1 << 20), b''):
+              nbytes += len(b)
+          files += 1
+        except OSError as e:
+          errs.append([os.path.relpath(p, root),
+                       errno_mod.errorcode.get(e.errno, str(e.errno))])
+    return {'files': files, 'bytes': nbytes, 'errs': errs[:20],
+            'nerrs': len(errs)}
 
   # -- shell ---------------------------------------------------------------
   def op_sh(self, cmd, cwd=None, env=None, timeout=600):
