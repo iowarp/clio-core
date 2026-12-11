@@ -72,8 +72,20 @@
 # it has been green across several CI runs. Do not re-admit on a local pass —
 # these flake only under the runner's constrained scheduling.
 # ---------------------------------------------------------------------------
+# 2026-12-10 RE-ADMITTED generic/209 451 647 729 (issue #1028). On a 5.15
+# kernel generic/451 failed every run on the hash and shm_hash backends
+# ("get stale data from buffer read"): after an ASYNC O_DIRECT write the
+# kernel never drops the page cache (generic_file_direct_write skips the
+# post-write invalidation for aio and FUSE's completion has none), so pages
+# the buffered readers loaded during the write keep the old bytes. The
+# filesystem backend hid it behind auto_inval_data's mtime check, which a
+# reader that already saw the new mtime defeats -- the CI flake. Every FUSE
+# backend now drops the written range before acknowledging an O_DIRECT write.
+# Re-admitted on that root cause, not on a local pass alone. With the fix:
+# ./check of all four, 10 rounds on the filesystem backend: 40/40 pass; the
+# four xfstests programs run directly (clio_fs_suite xfstests_dio_family),
+# 10 each on filesystem, hash and shm_hash at 4 nodes and hash/shm_hash at 1
+# node: all pass (451 failed 10/10 on dev on hash and shm_hash). 209, 647
+# and 729 did not fail on dev either; 729's O_TRUNC hole was 02f43d669.
+# ---------------------------------------------------------------------------
 generic/070
-generic/209
-generic/451
-generic/647
-generic/729
