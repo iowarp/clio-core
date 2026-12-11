@@ -338,13 +338,16 @@ int Chmod(const char *path, FuseMode mode, fuse_file_info *fi) {
 
 int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
   (void)fi;
-  // The interface has no chown: allow a no-op to the current owner (cp -p,
-  // tar), refuse a real change.
+  // The interface has no chown: allow a no-op to the owner getattr reports
+  // (cp -p, tar; WinFsp sets the creator as owner after every create),
+  // refuse a real change.
   FsStat s;
   errno = 0;
   if (g_fs->StatPathInfo(path, &s) != 0) return Err();
-  if ((uid != static_cast<FuseUid>(-1) && uid != s.st_uid) ||
-      (gid != static_cast<FuseGid>(-1) && gid != s.st_gid)) {
+  FuseStat st;
+  ToStat(s, &st);
+  if ((uid != static_cast<FuseUid>(-1) && uid != st.st_uid) ||
+      (gid != static_cast<FuseGid>(-1) && gid != st.st_gid)) {
     return -EPERM;
   }
   return 0;

@@ -71,7 +71,7 @@ try {
     Info "mounting clio_cte_fuse at $mount"
     $env:CLIO_WITH_RUNTIME = "0"
     $fuseProc = Start-Process -FilePath (Join-Path $bin "clio_cte_fuse.exe") `
-        -ArgumentList $mount, "-f" -PassThru -NoNewWindow `
+        -ArgumentList $mount, "-f", "-d" -PassThru -NoNewWindow `
         -RedirectStandardOutput "$env:TEMP\clio_fuse.out" `
         -RedirectStandardError "$env:TEMP\clio_fuse.err"
     $mounted = $false
@@ -128,6 +128,12 @@ finally {
             if (Test-Path $f) {
                 Info "---- tail of $log ----"
                 Get-Content $f -Tail 100 -ErrorAction SilentlyContinue
+                if ($log -eq "clio_fuse.err") {
+                    # -d: WinFsp traces every operation; show the failed ones.
+                    Info "---- WinFsp operations that failed ----"
+                    Select-String -Path $f -Pattern "STATUS_|\[-?[1-9][0-9]*\]|= -[0-9]" |
+                        Select-Object -Last 60 | ForEach-Object { $_.Line }
+                }
             }
         }
     }
