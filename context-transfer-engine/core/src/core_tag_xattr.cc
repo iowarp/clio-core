@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -329,6 +330,25 @@ clio::run::TaskResume Runtime::WriteTagSnapshot(std::ofstream &ofs,
     }
   }
   count += names.size();
+  // Name versions (#1519): the tombstones and newest versioned changes, so
+  // a compacted WAL still orders the changes in flight across a restart.
+  std::vector<std::pair<std::string, clio::run::u64>> vers;
+  {
+    std::lock_guard<std::mutex> g(tag_names_mu_);
+    vers.reserve(name_vers_.size());
+    for (const auto &kv : name_vers_) vers.emplace_back(kv.first, kv.second.ver_);
+  }
+  for (size_t i = 0; i < vers.size(); ++i) {
+    const uint8_t entry_type = kSnapNameVersionEntry;
+    ofs.write(reinterpret_cast<const char *>(&entry_type), sizeof(entry_type));
+    PutSnapStr(ofs, vers[i].first);
+    ofs.write(reinterpret_cast<const char *>(&vers[i].second),
+              sizeof(vers[i].second));
+    if ((i + 1) % kSnapshotCheapYieldEvery == 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kSnapshotYieldUs));
+    }
+  }
+  count += vers.size();
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

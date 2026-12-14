@@ -4960,6 +4960,120 @@ static int WriteDirect(CfsHandle *handle, const std::string &hp,
 }
 
 /**
+ * Drops the kernel's pages of files written with O_DIRECT, off the request
+ * threads (see DropDirectWritePages). One thread, started on first use.
+ */
+class DioPageDropper {
+ public:
+  /**
+   * Queue a drop of every cached page of `path`.
+   * @param f the mount (fuse_get_context()->fuse of the write)
+   * @param path the file's path
+   * @return the sequence number Wait takes
+   */
+  clio::run::u64 Push(struct fuse *f, std::string path) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (!started_) {
+      started_ = true;
+      std::thread([this] { Loop(); }).detach();
+    }
+    q_.emplace_back(f, std::move(path));
+    cv_.notify_all();
+    return ++queued_;
+  }
+  /**
+   * Wait until the drops up to `seq` are done, at most `ms`.
+   * @param seq Push's return
+   * @param ms longest wait
+   */
+  void Wait(clio::run::u64 seq, int ms) {
+    std::unique_lock<std::mutex> l(mu_);
+    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
+                      [&] { return done_ >= seq; });
+  }
+
+ private:
+  /** Apply queued drops for the life of the process. */
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    for (;;) {
+      cv_.wait(l, [this] { return !q_.empty(); });
+      auto item = std::move(q_.front());
+      q_.pop_front();
+      l.unlock();
+      fuse_invalidate_path(item.first, item.second.c_str());
+      l.lock();
+      ++done_;
+      done_cv_.notify_all();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::deque<std::pair<struct fuse *, std::string>> q_;
+  clio::run::u64 queued_ = 0;
+  clio::run::u64 done_ = 0;
+  bool started_ = false;
+};
+
+/**
+ * After an O_DIRECT write, drop the kernel's cached pages of the file before
+ * the write is acknowledged.
+ *
+ * The kernel drops them itself after a synchronous direct write, but not
+ * after an asynchronous one (io_submit: generic_file_direct_write skips the
+ * second invalidation and FUSE's completion has none), so pages a buffered
+ * reader brought in while the write was in flight keep the old bytes
+ * (xfstests generic/451, #1028). The attribute check that drops pages when
+ * the mtime moved misses a reader that saw the new mtime first. Dropped
+ * here -- after the bytes are stored, before the reply -- a read that raced
+ * the write either finished first (its page goes) or reads the new bytes.
+ * Bounded wait: when the kernel fell back to a buffered write it holds the
+ * pages locked until this reply, and the drop completes just after it.
+ * @param fi the write's file info (open flags; writepage for writeback)
+ * @param hp the file's path
+ */
+static void DropDirectWritePages(const struct fuse_file_info *fi,
+                                 const std::string &hp) {
+#ifdef O_DIRECT  // not defined on Windows, which builds this file too
+  if (fi == nullptr || fi->writepage || (fi->flags & O_DIRECT) == 0) return;
+  if (!g_fuse_session_live.load(std::memory_order_acquire)) return;
+  struct fuse_context *cx = fuse_get_context();
+  if (cx == nullptr || cx->fuse == nullptr) return;
+  // Never destroyed: its thread waits on it for the life of the process.
+  static DioPageDropper *dropper = new DioPageDropper();
+  constexpr int kDropWaitMs = 50;
+  dropper->Wait(dropper->Push(cx->fuse, hp), kDropWaitMs);
+#else
+  (void)fi;
+  (void)hp;
+#endif
+}
+
+static int WriteImpl(const char *path, const char *buf, size_t size,
+                     cte_off_t offset, struct fuse_file_info *fi);
+
+/**
+ * write(2): WriteImpl, then the page drop an O_DIRECT write needs.
+ * @param path libfuse's path
+ * @param buf source
+ * @param size bytes
+ * @param offset file offset (O_APPEND may move it)
+ * @param fi the open file
+ * @return bytes written or a negative errno
+ */
+int cte_fuse_write(const char *path, const char *buf, size_t size,
+                   cte_off_t offset, struct fuse_file_info *fi) {
+  const int rc = WriteImpl(path, buf, size, offset, fi);
+  if (rc > 0) {
+    auto *handle = GetHandle(fi);
+    if (handle != nullptr) DropDirectWritePages(fi, HandlePath(handle, path));
+  }
+  return rc;
+}
+
+/**
  * write(2): O_APPEND placement, then page blobs through the CTE client
  * (WriteDirect) when the file's tag is known, else the filesystem client.
  * @param path libfuse's path
@@ -4969,8 +5083,8 @@ static int WriteDirect(CfsHandle *handle, const std::string &hp,
  * @param fi the open file
  * @return bytes written or a negative errno
  */
-int cte_fuse_write(const char *path, const char *buf, size_t size,
-                          cte_off_t offset, struct fuse_file_info *fi) {
+static int WriteImpl(const char *path, const char *buf, size_t size,
+                     cte_off_t offset, struct fuse_file_info *fi) {
   namespace ev = clio::run::evlat;
   ev::ScopedSpan ev_total(ev::kWrTotal);
   auto *handle = GetHandle(fi);

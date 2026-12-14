@@ -175,6 +175,7 @@ def load_tests():
   import tests_tier  # noqa: F401
   import tests_replcache  # noqa: F401
   import tests_cache  # noqa: F401
+  import tests_coherence  # noqa: F401
 
 
 def pbs_hosts():

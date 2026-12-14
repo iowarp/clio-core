@@ -153,6 +153,13 @@ enum class TxnType : uint8_t {
    * last full kExtendBlob layout: do not downgrade across a crash.
    */
   kExtendBlobTail = 14,
+  /**
+   * The newest versioned change of a tag name this container applied
+   * (TxnNameVersion, #1519): replay restores it, so a change older than
+   * it that is still in flight when the container restarts is dropped
+   * there as before the crash. An older runtime skips this type.
+   */
+  kNameVersion = 15,
 };
 
 /** A single block entry within TxnExtendBlob */
@@ -270,6 +277,12 @@ struct TxnSetTagIdentity {
   clio::run::u32 tag_minor_;
   std::string canonical_name_;
   std::vector<std::string> aliases_;
+};
+
+/** Payload: a tag name's newest applied version (TxnType::kNameVersion). */
+struct TxnNameVersion {
+  std::string name_;
+  clio::run::u64 ver_ = 0;
 };
 
 /** Payload: set or remove one key of a tag's xattr section (value unused
@@ -740,6 +753,14 @@ class TransactionLog {
     WriteRecord(type, buffer_);
   }
 
+  void Log(TxnType type, const TxnNameVersion &txn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    buffer_.clear();
+    WriteString(buffer_, txn.name_);
+    WriteU64(buffer_, txn.ver_);
+    WriteRecord(type, buffer_);
+  }
+
   void Log(TxnType type, const TxnTagXattr &txn) {
     std::lock_guard<std::mutex> lk(mu_);
     buffer_.clear();
@@ -1115,6 +1136,19 @@ class TransactionLog {
     txn.tag_major_ = ReadU32(data, off);
     txn.tag_minor_ = ReadU32(data, off);
     txn.blob_name_ = ReadString(data, off);
+    return txn;
+  }
+
+  /**
+   * Read a kNameVersion payload.
+   * @param data the payload
+   * @return the name and its version
+   */
+  static TxnNameVersion DeserializeNameVersion(const std::vector<char> &data) {
+    TxnNameVersion txn;
+    size_t off = 0;
+    txn.name_ = ReadString(data, off);
+    txn.ver_ = ReadU64(data, off);
     return txn;
   }
 

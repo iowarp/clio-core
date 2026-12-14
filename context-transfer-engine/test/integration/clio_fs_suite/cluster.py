@@ -238,6 +238,9 @@ class Cluster:
         # Test-only inode flush interleaving (see arm_inode_flush_delay()).
         'CLIO_TEST_INODE_FLUSH_DELAY_FILE':
             f'{self.local_root}/test_inode_flush_delay',
+        # Test-only tag-name add delay (see arm_name_add_delay()).
+        'CLIO_TEST_NAME_ADD_DELAY_FILE':
+            f'{self.local_root}/test_name_add_delay',
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -776,6 +779,19 @@ compose:
   def disarm_inode_flush_delay(self, host):
     """Undo arm_inode_flush_delay() on `host`."""
     sh(host, f'rm -f {self.local_root}/test_inode_flush_delay')
+
+  def arm_name_add_delay(self, host, prefix, ms):
+    """Make `host`'s hash_fs hold every tag-name batch that adds a name
+    starting with `prefix` for `ms` milliseconds before sending it: the
+    window in which another container's later rename or unlink of the same
+    name reaches the CTE first (#1519). Test hook
+    CLIO_TEST_NAME_ADD_DELAY_FILE; takes effect within ~0.5 s."""
+    sh(host, f'echo {shlex.quote(prefix)} {int(ms)} > '
+             f'{self.local_root}/test_name_add_delay')
+
+  def disarm_name_add_delay(self, host):
+    """Undo arm_name_add_delay() on `host`."""
+    sh(host, f'rm -f {self.local_root}/test_name_add_delay')
 
   def heal(self, host):
     """Undo partition() on `host`."""

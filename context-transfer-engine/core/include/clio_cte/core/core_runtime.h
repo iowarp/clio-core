@@ -536,10 +536,73 @@ public:
   /**
    * Apply one per-container name step (kBind ... kHomeNames) to this
    * container's binding table / tag name lists. Caller holds tag_names_mu_.
+   * A versioned step older than the newest change of its name applied here
+   * is dropped (answered kTnOk, nothing changed); see kNameVerNone.
    * @param r the step
    * @return its result record (op_ = TagNameResult)
    */
   TagNameOpRec ApplyNameStep(const TagNameOpRec &r);
+  /**
+   * ApplyNameStep for a name owner's steps (kBind, kUnbind, kLookup).
+   * @param r the step
+   * @return its result record
+   */
+  TagNameOpRec ApplyBindStep(const TagNameOpRec &r);
+  /**
+   * ApplyNameStep for a tag home's steps (kHomeAdd ... kHomeNames).
+   * @param r the step
+   * @return its result record
+   */
+  TagNameOpRec ApplyHomeStep(const TagNameOpRec &r);
+
+  /** The newest versioned change of one name applied here (#1519). */
+  struct NameVersion {
+    clio::run::u64 ver_ = 0;    ///< its version (see kNameVerNone)
+    clio::run::u64 at_ms_ = 0;  ///< steady ms it was applied (or restored)
+  };
+  /**
+   * Per-name versions this container applied, a removed name's included
+   * (its tombstone), under tag_names_mu_. An entry is dropped once it is
+   * kNameVersionTtlMs old, so the map holds at most the versioned changes
+   * of the last TTL: a change delayed longer than that (a holder down for
+   * longer) is no longer ordered against the ones before it.
+   */
+  std::unordered_map<std::string, NameVersion> name_vers_;
+  /** Steady ms of the last SweepNameVersions pass. */
+  clio::run::u64 name_vers_swept_ms_ = 0;
+  /** How long a name's version is kept after its last change (ms). */
+  static constexpr clio::run::u64 kNameVersionTtlMs = 600000;
+  /** How often SweepNameVersions drops expired versions (ms). */
+  static constexpr clio::run::u64 kNameVersionSweepMs = 10000;
+  /**
+   * Whether a step on `name` carrying version `ver` is older than the
+   * newest change of the name applied here. When it is not and `ver` is a
+   * real version (>= 2), records it (and WAL-logs it) as the newest.
+   * Caller holds tag_names_mu_.
+   * @param name the name the step changes
+   * @param ver the step's version (kNameVerNone: never stale)
+   * @return true to drop the step
+   */
+  bool NameStepStale(const std::string &name, clio::run::u64 ver);
+  /**
+   * Drop the versions older than kNameVersionTtlMs, at most once every
+   * kNameVersionSweepMs. Caller holds tag_names_mu_.
+   * @param now_ms the steady clock (ms)
+   */
+  void SweepNameVersions(clio::run::u64 now_ms);
+  /**
+   * WAL-log a name's newest applied version (TxnType::kNameVersion).
+   * @param name the name
+   * @param ver its version
+   */
+  void LogNameVersion(const std::string &name, clio::run::u64 ver);
+  /**
+   * Restore a name's version from the WAL or a snapshot (keeps the newer
+   * of it and what is held; restarts its TTL). Takes tag_names_mu_.
+   * @param name the name
+   * @param ver its version
+   */
+  void RestoreNameVersion(const std::string &name, clio::run::u64 ver);
   /**
    * Send per-container steps to the containers that hold their state: the
    * local group is applied inline, each remote group goes as one task.
@@ -1073,6 +1136,8 @@ private:
   static constexpr uint8_t kSnapTagXattrEntry = 7;
   /** Snapshot entry: one name binding this container holds, [name][TagId]. */
   static constexpr uint8_t kSnapNameBindEntry = 8;
+  /** Snapshot entry: one name version (#1519), [name][u64 version]. */
+  static constexpr uint8_t kSnapNameVersionEntry = 9;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1667,6 +1732,11 @@ private:
    *  canonical name + alias list (rename / hard link / unlink survival). */
   void ApplyWalSetTagIdentity(const std::vector<char> &payload,
                              clio::run::u32 &tags_replayed);
+  /**
+   * Apply one replayed kNameVersion record.
+   * @param payload the record's payload
+   */
+  void ApplyWalNameVersion(const std::vector<char> &payload);
   /** Apply one replayed kBindName (bind) or kUnbindName (unbind) record. */
   void ApplyWalBindName(const std::vector<char> &payload, bool unbind);
   /**

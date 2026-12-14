@@ -51,6 +51,8 @@
 # run_ci_xfstests.sh and reported non-gating instead. Per-test failure rates
 # and the 157-run evidence they came from are in ci_flaky_quarantine.txt.
 # Enforced gate: 72 -> 67.
+# 2026-12-10: generic/209 451 647 729 re-admitted (#1028); only generic/070
+# stays quarantined. Enforced gate: 67 -> 71.
 generic/001
 generic/002
 generic/005

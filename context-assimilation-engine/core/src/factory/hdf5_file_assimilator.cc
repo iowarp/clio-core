@@ -187,7 +187,12 @@ std::string Hdf5AttrValueJson(hid_t attr) {
     ok = mt >= 0 && (n == 0 || H5Aread(attr, mt, raw.data()) >= 0);
     for (hssize_t i = 0; ok && i < n; ++i) {
       char name[256] = {0};
-      if (H5Tenum_nameof(mt, raw.data() + i * sz, name, sizeof name) < 0) {
+      herr_t found = -1;
+      // A value that is no member is expected (null): no HDF5-DIAG for it.
+      H5E_BEGIN_TRY {
+        found = H5Tenum_nameof(mt, raw.data() + i * sz, name, sizeof name);
+      } H5E_END_TRY
+      if (found < 0) {
         vals.push_back("null");
       } else if (!std::strcmp(name, "TRUE") || !std::strcmp(name, "FALSE")) {
         vals.push_back(name[0] == 'T' ? "true" : "false");
@@ -236,57 +241,62 @@ std::string Hdf5AttrValueJson(hid_t attr) {
   return out + "]";
 }
 
+/** H5Aiterate2 callback: appends one attribute to the JSON object in op.
+ *  A named function, not a lambda, so coverage counts its lines. */
+herr_t Hdf5AttrVisit(hid_t loc, const char* name, const H5A_info_t*,
+                     void* op) {
+  auto* json = static_cast<std::string*>(op);
+  hid_t attr = H5Aopen(loc, name, H5P_DEFAULT);
+  if (attr < 0) return 0;
+  *json += (json->empty() ? "{" : ",");
+  *json += "\"" + CaeJsonEscape(name) + "\":" + Hdf5AttrValueJson(attr);
+  H5Aclose(attr);
+  return 0;
+}
+
 /** The attributes of an object (group or dataset) as one JSON object, or ""
  *  when it has none. */
 std::string Hdf5AttributesJson(hid_t obj) {
-  struct Acc {
-    std::string json;
-  } acc;
-  H5Aiterate2(
-      obj, H5_INDEX_NAME, H5_ITER_INC, nullptr,
-      [](hid_t loc, const char* name, const H5A_info_t*, void* op) -> herr_t {
-        auto* a = static_cast<Acc*>(op);
-        hid_t attr = H5Aopen(loc, name, H5P_DEFAULT);
-        if (attr < 0) return 0;
-        a->json += (a->json.empty() ? "{" : ",");
-        a->json += "\"" + CaeJsonEscape(name) + "\":" + Hdf5AttrValueJson(attr);
-        H5Aclose(attr);
-        return 0;
-      },
-      &acc);
-  return acc.json.empty() ? "" : acc.json + "}";
+  std::string json;
+  H5Aiterate2(obj, H5_INDEX_NAME, H5_ITER_INC, nullptr, Hdf5AttrVisit, &json);
+  return json.empty() ? json : json + "}";
+}
+
+using Hdf5GroupAttrList = std::vector<std::pair<std::string, std::string>>;
+
+/** H5Lvisit callback: records a group's path and attributes JSON in op when
+ *  it has attributes. A link that resolves to nothing (a dangling soft link)
+ *  is skipped quietly. */
+herr_t Hdf5GroupAttrVisit(hid_t loc, const char* name, const H5L_info_t*,
+                          void* op) {
+  H5O_info_t info;
+  herr_t status = -1;
+  H5E_BEGIN_TRY {
+#if H5_VERSION_GE(1, 12, 0)
+    status = H5Oget_info_by_name(loc, name, &info, H5O_INFO_BASIC, H5P_DEFAULT);
+#else
+    status = H5Oget_info_by_name(loc, name, &info, H5P_DEFAULT);
+#endif
+  } H5E_END_TRY
+  if (status < 0 || info.type != H5O_TYPE_GROUP) return 0;
+  hid_t g = H5Gopen2(loc, name, H5P_DEFAULT);
+  if (g < 0) return 0;
+  std::string json = Hdf5AttributesJson(g);
+  H5Gclose(g);
+  if (!json.empty()) {
+    static_cast<Hdf5GroupAttrList*>(op)->emplace_back("/" + std::string(name),
+                                                      std::move(json));
+  }
+  return 0;
 }
 
 /** (path, attributes JSON) of every group below the root that has
  *  attributes; paths carry a leading slash like the dataset paths. A group
  *  that holds only attributes (h5py's metadata groups) has no dataset, so
  *  without this its attributes never reach the CTE. */
-std::vector<std::pair<std::string, std::string>> Hdf5GroupAttributes(
-    hid_t file_id) {
-  std::vector<std::pair<std::string, std::string>> out;
-  H5Lvisit(
-      file_id, H5_INDEX_NAME, H5_ITER_NATIVE,
-      [](hid_t loc, const char* name, const H5L_info_t*, void* op) -> herr_t {
-        H5O_info_t info;
-#if H5_VERSION_GE(1, 12, 0)
-        if (H5Oget_info_by_name(loc, name, &info, H5O_INFO_BASIC,
-                                H5P_DEFAULT) < 0)
-#else
-        if (H5Oget_info_by_name(loc, name, &info, H5P_DEFAULT) < 0)
-#endif
-          return 0;
-        if (info.type != H5O_TYPE_GROUP) return 0;
-        hid_t g = H5Gopen2(loc, name, H5P_DEFAULT);
-        if (g < 0) return 0;
-        std::string json = Hdf5AttributesJson(g);
-        H5Gclose(g);
-        if (!json.empty()) {
-          static_cast<std::vector<std::pair<std::string, std::string>>*>(op)
-              ->emplace_back("/" + std::string(name), std::move(json));
-        }
-        return 0;
-      },
-      &out);
+Hdf5GroupAttrList Hdf5GroupAttributes(hid_t file_id) {
+  Hdf5GroupAttrList out;
+  H5Lvisit(file_id, H5_INDEX_NAME, H5_ITER_NATIVE, Hdf5GroupAttrVisit, &out);
   return out;
 }
 
@@ -904,15 +914,20 @@ herr_t Hdf5FileAssimilator::VisitCallback(hid_t loc_id, const char* name,
 
   // Check if this is a dataset
   H5O_info_t obj_info;
-  // Handle HDF5 API version differences for H5Oget_info_by_name
+  herr_t status = -1;
+  // A link that resolves to nothing (a dangling soft link) fails here; skip
+  // it without an HDF5-DIAG dump.
+  H5E_BEGIN_TRY {
+    // Handle HDF5 API version differences for H5Oget_info_by_name
 #if H5_VERSION_GE(1, 12, 0)
-  // HDF5 1.12+ API: includes fields parameter for selective info retrieval
-  herr_t status =
-      H5Oget_info_by_name(loc_id, name, &obj_info, H5O_INFO_BASIC, H5P_DEFAULT);
+    // HDF5 1.12+ API: includes fields parameter for selective info retrieval
+    status = H5Oget_info_by_name(loc_id, name, &obj_info, H5O_INFO_BASIC,
+                                 H5P_DEFAULT);
 #else
-  // HDF5 1.10 API: no fields parameter
-  herr_t status = H5Oget_info_by_name(loc_id, name, &obj_info, H5P_DEFAULT);
+    // HDF5 1.10 API: no fields parameter
+    status = H5Oget_info_by_name(loc_id, name, &obj_info, H5P_DEFAULT);
 #endif
+  } H5E_END_TRY
   if (status < 0) {
     return 0;  // Continue iteration even on error
   }

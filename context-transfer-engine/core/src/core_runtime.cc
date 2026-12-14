@@ -6196,14 +6196,25 @@ std::string JoinNameList(const std::vector<std::string> &names) {
   return out;
 }
 
-/** One step record. */
+/**
+ * One step record.
+ * @param op the step
+ * @param tag the tag it names
+ * @param name the name
+ * @param flags kTn* step flags
+ * @param name2 the new name (kHomeRename)
+ * @param ver the name version the step carries (kNameVerNone: unversioned)
+ * @return the record
+ */
 TagNameOpRec NameStep(TagNameOp op, const TagId &tag, const std::string &name,
                       clio::run::u64 flags = 0,
-                      const std::string &name2 = std::string()) {
+                      const std::string &name2 = std::string(),
+                      clio::run::u64 ver = kNameVerNone) {
   TagNameOpRec r;
   r.op_ = op;
   r.tag_ = tag;
   r.flags_ = flags;
+  r.ver_ = ver;
   r.name_ = name;
   r.name2_ = name2;
   return r;
@@ -6708,7 +6719,178 @@ bool Runtime::UnbindNameLocal(const std::string &name, const TagId &id) {
   return true;
 }
 
+namespace {
+
+/**
+ * Add a name to a tag's name list: canonical when it has none, else an alias
+ * (a name already listed is left as is).
+ * @param t the tag's info
+ * @param n the name
+ */
+void ListAddName(TagInfo &t, const std::string &n) {
+  if (t.tag_name_.empty()) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, n);
+    return;
+  }
+  if (t.tag_name_.str() == n) return;
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == n) return;
+  }
+  t.aliases_.push_back(clio::run::priv::string(CLIO_PRIV_ALLOC, n));
+}
+
+/**
+ * Remove a name from a tag's name list, promoting the first alias when it
+ * was the canonical name.
+ * @param t the tag's info
+ * @param n the name
+ */
+void ListRemoveName(TagInfo &t, const std::string &n) {
+  if (t.tag_name_.str() == n) {
+    std::string promoted;
+    if (!t.aliases_.empty()) {
+      promoted = t.aliases_[0].str();
+      t.aliases_.erase(t.aliases_.begin());
+    }
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, promoted);
+    return;
+  }
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == n) {
+      t.aliases_.erase(t.aliases_.begin() + i);
+      return;
+    }
+  }
+}
+
+/**
+ * Replace `from` with `to` in a tag's name list, in place (so a canonical
+ * name stays canonical). A list without `from` just gains `to`; a list that
+ * already holds `to` just loses `from`.
+ * @param t the tag's info
+ * @param from the old name
+ * @param to the new name
+ */
+void ListRenameName(TagInfo &t, const std::string &from,
+                    const std::string &to) {
+  bool has_to = t.tag_name_.str() == to;
+  for (size_t i = 0; !has_to && i < t.aliases_.size(); ++i) {
+    has_to = t.aliases_[i].str() == to;
+  }
+  if (has_to) {
+    if (from != to) ListRemoveName(t, from);
+    return;
+  }
+  if (t.tag_name_.str() == from) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, to);
+    return;
+  }
+  for (size_t i = 0; i < t.aliases_.size(); ++i) {
+    if (t.aliases_[i].str() == from) {
+      t.aliases_[i] = clio::run::priv::string(CLIO_PRIV_ALLOC, to);
+      return;
+    }
+  }
+  ListAddName(t, to);  // never had the old name: just a bind
+}
+
+}  // namespace
+
+bool Runtime::NameStepStale(const std::string &name, clio::run::u64 ver) {
+  if (ver == kNameVerNone) return false;
+  const clio::run::u64 now_ms = SteadyNowMs();
+  SweepNameVersions(now_ms);
+  auto it = name_vers_.find(name);
+  if (it != name_vers_.end() && it->second.ver_ > ver) return true;
+  if (ver == kNameVerFirst) return false;  // a first change remembers nothing
+  if (it == name_vers_.end()) {
+    name_vers_.emplace(name, NameVersion{ver, now_ms});
+  } else {
+    if (it->second.ver_ == ver) return false;  // a re-sent step
+    it->second = NameVersion{ver, now_ms};
+  }
+  LogNameVersion(name, ver);
+  return false;
+}
+
+void Runtime::SweepNameVersions(clio::run::u64 now_ms) {
+  if (now_ms - name_vers_swept_ms_ < kNameVersionSweepMs) return;
+  name_vers_swept_ms_ = now_ms;
+  for (auto it = name_vers_.begin(); it != name_vers_.end();) {
+    if (now_ms - it->second.at_ms_ >= kNameVersionTtlMs) {
+      it = name_vers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void Runtime::LogNameVersion(const std::string &name, clio::run::u64 ver) {
+  if (tag_txn_logs_.empty()) return;
+  TxnNameVersion txn;
+  txn.name_ = name;
+  txn.ver_ = ver;
+  const clio::run::u32 wid = CLIO_CUR_WORKER->GetWorkerStats().worker_id_;
+  tag_txn_logs_[wid % tag_txn_logs_.size()]->Log(TxnType::kNameVersion, txn);
+}
+
+void Runtime::RestoreNameVersion(const std::string &name, clio::run::u64 ver) {
+  std::lock_guard<std::mutex> g(tag_names_mu_);
+  NameVersion &v = name_vers_[name];
+  if (ver > v.ver_) v.ver_ = ver;
+  v.at_ms_ = SteadyNowMs();  // a restored version gets a full TTL
+}
+
 TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
+  switch (r.op_) {
+    case TagNameOp::kBind:
+    case TagNameOp::kUnbind:
+    case TagNameOp::kLookup:
+      return ApplyBindStep(r);
+    default:
+      return ApplyHomeStep(r);
+  }
+}
+
+TagNameOpRec Runtime::ApplyBindStep(const TagNameOpRec &r) {
+  TagNameOpRec out;
+  out.tag_ = r.tag_;
+  auto done = [&out](clio::run::u32 rc) {
+    out.op_ = static_cast<TagNameOp>(rc);
+    return out;
+  };
+  switch (r.op_) {
+    case TagNameOp::kBind: {
+      // A newer change of the name already landed here: this one is moot.
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
+      TagId *bound = tag_name_to_id_.find(r.name_);
+      if (bound != nullptr && !(*bound == r.tag_)) {
+        if ((r.flags_ & kTnReplace) == 0) {
+          out.tag_ = *bound;
+          return done(kTnTaken);
+        }
+        // Report the tag that lost the name: its home must drop it too.
+        out.flags_ = (static_cast<clio::run::u64>(bound->major_) << 32) |
+                   bound->minor_;
+      }
+      if (bound == nullptr || !(*bound == r.tag_)) BindNameLocal(r.name_, r.tag_);
+      return done(kTnOk);
+    }
+    case TagNameOp::kUnbind:
+      // An unbind leaves the name's version behind (a tombstone): an add
+      // older than it, arriving late, is dropped.
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
+      return done(UnbindNameLocal(r.name_, r.tag_) ? kTnOk : kTnMissing);
+    default: {  // kLookup
+      TagId *bound = tag_name_to_id_.find(r.name_);
+      if (bound == nullptr) return done(kTnMissing);
+      out.tag_ = *bound;
+      return done(kTnOk);
+    }
+  }
+}
+
+TagNameOpRec Runtime::ApplyHomeStep(const TagNameOpRec &r) {
   TagNameOpRec out;
   out.tag_ = r.tag_;
   auto done = [&out](clio::run::u32 rc) {
@@ -6724,84 +6906,40 @@ TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
     std::shared_ptr<TagInfo> now = tag_id_to_info_.get(r.tag_);
     if (now != nullptr) LogTagIdentity(r.tag_, *now);
   };
-  auto add = [&r](TagInfo &t, const std::string &n) {
-    if (t.tag_name_.empty()) {
-      t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, n);
-      return;
-    }
-    if (t.tag_name_.str() == n) return;
-    for (size_t i = 0; i < t.aliases_.size(); ++i) {
-      if (t.aliases_[i].str() == n) return;
-    }
-    t.aliases_.push_back(clio::run::priv::string(CLIO_PRIV_ALLOC, n));
-    (void)r;
-  };
-  auto remove = [](TagInfo &t, const std::string &n) {
-    if (t.tag_name_.str() == n) {
-      std::string promoted;
-      if (!t.aliases_.empty()) {
-        promoted = t.aliases_[0].str();
-        t.aliases_.erase(t.aliases_.begin());
-      }
-      t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, promoted);
-      return;
-    }
-    for (size_t i = 0; i < t.aliases_.size(); ++i) {
-      if (t.aliases_[i].str() == n) {
-        t.aliases_.erase(t.aliases_.begin() + i);
-        return;
-      }
-    }
+  auto clear = [](TagInfo &t) {
+    t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
+    t.aliases_.clear();
   };
   std::shared_ptr<TagInfo> cur;
   switch (r.op_) {
-    case TagNameOp::kBind: {
-      TagId *bound = tag_name_to_id_.find(r.name_);
-      if (bound != nullptr && !(*bound == r.tag_)) {
-        if ((r.flags_ & kTnReplace) == 0) {
-          out.tag_ = *bound;
-          return done(kTnTaken);
-        }
-        // Report the tag that lost the name: its home must drop it too.
-        out.flags_ = (static_cast<clio::run::u64>(bound->major_) << 32) |
-                   bound->minor_;
-      }
-      if (bound == nullptr || !(*bound == r.tag_)) BindNameLocal(r.name_, r.tag_);
-      return done(kTnOk);
-    }
-    case TagNameOp::kUnbind:
-      return done(UnbindNameLocal(r.name_, r.tag_) ? kTnOk : kTnMissing);
-    case TagNameOp::kLookup: {
-      TagId *bound = tag_name_to_id_.find(r.name_);
-      if (bound == nullptr) return done(kTnMissing);
-      out.tag_ = *bound;
-      return done(kTnOk);
-    }
     case TagNameOp::kHomeAdd:
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
       if ((r.flags_ & kTnMustExist) != 0 && !tag_id_to_info_.contains(r.tag_)) {
         return done(kTnMissing);
       }
-      edit_names([&](TagInfo &t) { add(t, r.name_); });
+      edit_names([&](TagInfo &t) { ListAddName(t, r.name_); });
       return done(kTnOk);
     case TagNameOp::kHomeRemove:
+      if (NameStepStale(r.name_, r.ver_)) return done(kTnOk);
       if (!tag_id_to_info_.contains(r.tag_)) return done(kTnMissing);
-      edit_names([&](TagInfo &t) { remove(t, r.name_); });
+      edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
       return done(kTnOk);
-    case TagNameOp::kHomeRename:
-      edit_names([&](TagInfo &t) {
-        if (t.tag_name_.str() == r.name_) {
-          t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, r.name2_);
-          return;
+    case TagNameOp::kHomeRename: {
+      // Each half stands on its own version: the old name is dropped unless
+      // a newer change of it landed, the new one added likewise.
+      const bool drop = !NameStepStale(r.name_, r.ver_);
+      const bool add = !NameStepStale(r.name2_, r.ver_);
+      if (drop && add) {
+        edit_names([&](TagInfo &t) { ListRenameName(t, r.name_, r.name2_); });
+      } else if (drop) {
+        if (tag_id_to_info_.contains(r.tag_)) {
+          edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
         }
-        for (size_t i = 0; i < t.aliases_.size(); ++i) {
-          if (t.aliases_[i].str() == r.name_) {
-            t.aliases_[i] = clio::run::priv::string(CLIO_PRIV_ALLOC, r.name2_);
-            return;
-          }
-        }
-        add(t, r.name2_);  // never had the old name: just a bind
-      });
+      } else if (add) {
+        edit_names([&](TagInfo &t) { ListAddName(t, r.name2_); });
+      }
       return done(kTnOk);
+    }
     case TagNameOp::kHomeUnlink: {
       cur = tag_id_to_info_.get(r.tag_);
       std::vector<std::string> names;
@@ -6817,27 +6955,20 @@ TagNameOpRec Runtime::ApplyNameStep(const TagNameOpRec &r) {
       }
       if (!listed) return done(kTnOk);  // a stale binding: unbind just it
       if (!canonical || ((r.flags_ & kTnPosix) != 0 && names.size() > 1)) {
-        edit_names([&](TagInfo &t) { remove(t, r.name_); });
+        edit_names([&](TagInfo &t) { ListRemoveName(t, r.name_); });
         return done(kTnOk);
       }
-      edit_names([](TagInfo &t) {
-        t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
-        t.aliases_.clear();
-      });
+      edit_names(clear);
       out.name_ = JoinNameList(names);
       return done(kTnDeleted);
     }
-    case TagNameOp::kHomeDrop: {
+    case TagNameOp::kHomeDrop:
       cur = tag_id_to_info_.get(r.tag_);
       if (cur != nullptr) {
         out.name_ = JoinNameList(NamesOf(*cur));
-        edit_names([](TagInfo &t) {
-          t.tag_name_ = clio::run::priv::string(CLIO_PRIV_ALLOC, std::string());
-          t.aliases_.clear();
-        });
+        edit_names(clear);
       }
       return done(kTnDeleted);
-    }
     case TagNameOp::kHomeNames:
       cur = tag_id_to_info_.get(r.tag_);
       if (cur == nullptr) return done(kTnMissing);
@@ -6903,7 +7034,8 @@ clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
       std::string buf;
       for (size_t i : grp.second) {
         const TagNameOpRec &r = steps[i];
-        EncodeTagNameOp(&buf, r.op_, r.tag_, r.flags_, r.name_, r.name2_);
+        EncodeTagNameOp(&buf, r.op_, r.tag_, r.flags_, r.name_, r.name2_,
+                        r.ver_);
       }
       futs.push_back(client_.AsyncUpdateTagNames(
           buf, clio::run::PoolQuery::DirectId(
@@ -6936,6 +7068,99 @@ clio::run::TaskResume Runtime::SendNameSteps(std::vector<TagNameOpRec> steps,
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
+
+namespace {
+
+/**
+ * Expand one caller op (kAddName / kRemoveName / kRename, tag resolved) into
+ * its per-container steps, each carrying the op's name version.
+ * @param o the op
+ * @param steps receives its steps, in the order they apply
+ */
+void AppendCallerSteps(const TagNameOpRec &o, std::vector<TagNameOpRec> *steps) {
+  switch (o.op_) {
+    case TagNameOp::kAddName:
+      steps->push_back(
+          NameStep(TagNameOp::kBind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kHomeAdd, o.tag_, o.name_,
+                                o.flags_ & kTnMustExist, "", o.ver_));
+      break;
+    case TagNameOp::kRemoveName:
+      steps->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(
+          NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_, 0, "", o.ver_));
+      break;
+    default:  // kRename
+      if (o.name2_.empty()) break;
+      steps->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kBind, o.tag_, o.name2_,
+                                kTnReplace, "", o.ver_));
+      steps->push_back(NameStep(TagNameOp::kHomeRename, o.tag_, o.name_, 0,
+                                o.name2_, o.ver_));
+      break;
+  }
+}
+
+/**
+ * Log the undo steps RunNameOps is about to send (the first 20, then every
+ * power of two).
+ * @param undo the steps
+ */
+void ReportNameUndos(const std::vector<TagNameOpRec> &undo) {
+  static std::atomic<clio::run::u64> undos{0};
+  for (const TagNameOpRec &u : undo) {
+    const clio::run::u64 nu = undos.fetch_add(1) + 1;
+    if (nu <= 20 || (nu & (nu - 1)) == 0) {
+      HLOG(kWarning, "UpdateTagNames: undo #{} {} of '{}' on tag {}.{} "
+           "(a step lost a race or its container did not answer)", nu,
+           static_cast<clio::run::u32>(u.op_), u.name_, u.tag_.major_,
+           u.tag_.minor_);
+    }
+  }
+}
+
+/**
+ * Turn a caller op's step results into its result, and queue the undo of a
+ * step whose partner lost a race (a kAddName whose name is taken, or whose
+ * tag does not exist; a kRename that took the name from another tag).
+ * @param o the op
+ * @param got every step result
+ * @param first index of the op's first step in `got`
+ * @param res the op's result (kTnOk on entry)
+ * @param undo receives the undo steps
+ */
+void ResolveCallerResult(const TagNameOpRec &o,
+                         const std::vector<TagNameOpRec> &got, size_t first,
+                         TagNameOpRec *res, std::vector<TagNameOpRec> *undo) {
+  if (o.op_ == TagNameOp::kAddName) {
+    const TagNameOpRec &bind = got[first];
+    const TagNameOpRec &home = got[first + 1];
+    if (StepIs(bind, kTnTaken)) {  // the name already names another tag
+      *res = bind;
+      if (StepIs(home, kTnOk)) {
+        undo->push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_,
+                                 0, "", o.ver_));
+      }
+    } else if (!StepIs(home, kTnOk)) {  // the target does not exist
+      res->op_ = static_cast<TagNameOp>(kTnMissing);
+      undo->push_back(
+          NameStep(TagNameOp::kUnbind, o.tag_, o.name_, 0, "", o.ver_));
+    }
+  } else if (o.op_ == TagNameOp::kRemoveName) {
+    if (!StepIs(got[first], kTnOk) && !StepIs(got[first + 1], kTnOk)) {
+      res->op_ = static_cast<TagNameOp>(kTnMissing);
+    }
+  } else if (got[first + 1].flags_ != 0) {  // rename took the name from a tag
+    const TagId lost(static_cast<clio::run::u32>(got[first + 1].flags_ >> 32),
+                     static_cast<clio::run::u32>(got[first + 1].flags_));
+    undo->push_back(
+        NameStep(TagNameOp::kHomeRemove, lost, o.name2_, 0, "", o.ver_));
+  }
+}
+
+}  // namespace
 
 clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
                                           std::vector<TagNameOpRec> *results) {
@@ -6980,25 +7205,7 @@ clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
         continue;
       }
       if (o.tag_.IsNull() || o.name_.empty()) continue;  // unresolved
-      switch (o.op_) {
-        case TagNameOp::kAddName:
-          steps.push_back(NameStep(TagNameOp::kBind, o.tag_, o.name_));
-          steps.push_back(NameStep(TagNameOp::kHomeAdd, o.tag_, o.name_,
-                                   o.flags_ & kTnMustExist));
-          break;
-        case TagNameOp::kRemoveName:
-          steps.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-          steps.push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_));
-          break;
-        default:  // kRename
-          if (o.name2_.empty()) break;
-          steps.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-          steps.push_back(
-              NameStep(TagNameOp::kBind, o.tag_, o.name2_, kTnReplace));
-          steps.push_back(NameStep(TagNameOp::kHomeRename, o.tag_, o.name_, 0,
-                                   o.name2_));
-          break;
-      }
+      AppendCallerSteps(o, &steps);
     }
     std::vector<TagNameOpRec> got;
     CLIO_CO_AWAIT(SendNameSteps(steps, &got));
@@ -7026,39 +7233,10 @@ clio::run::TaskResume Runtime::RunNameOps(std::vector<TagNameOpRec> ops,
         res.op_ = static_cast<TagNameOp>(kTnUnreached);
         continue;
       }
-      if (o.op_ == TagNameOp::kAddName) {
-        const TagNameOpRec &bind = got[s];
-        const TagNameOpRec &home = got[s + 1];
-        if (StepIs(bind, kTnTaken)) {  // the name already names another tag
-          res = bind;
-          if (StepIs(home, kTnOk)) {
-            undo.push_back(NameStep(TagNameOp::kHomeRemove, o.tag_, o.name_));
-          }
-        } else if (!StepIs(home, kTnOk)) {  // the target does not exist
-          res.op_ = static_cast<TagNameOp>(kTnMissing);
-          undo.push_back(NameStep(TagNameOp::kUnbind, o.tag_, o.name_));
-        }
-      } else if (o.op_ == TagNameOp::kRemoveName) {
-        if (!StepIs(got[s], kTnOk) && !StepIs(got[s + 1], kTnOk)) {
-          res.op_ = static_cast<TagNameOp>(kTnMissing);
-        }
-      } else if (got[s + 1].flags_ != 0) {  // rename took the name from a tag
-        const TagId lost(static_cast<clio::run::u32>(got[s + 1].flags_ >> 32),
-                         static_cast<clio::run::u32>(got[s + 1].flags_));
-        undo.push_back(NameStep(TagNameOp::kHomeRemove, lost, o.name2_));
-      }
+      ResolveCallerResult(o, got, s, &res, &undo);
     }
     if (!undo.empty()) {
-      static std::atomic<clio::run::u64> undos{0};
-      for (const TagNameOpRec &u : undo) {
-        const clio::run::u64 nu = undos.fetch_add(1) + 1;
-        if (nu <= 20 || (nu & (nu - 1)) == 0) {
-          HLOG(kWarning, "UpdateTagNames: undo #{} {} of '{}' on tag {}.{} "
-               "(a step lost a race or its container did not answer)", nu,
-               static_cast<clio::run::u32>(u.op_), u.name_, u.tag_.major_,
-               u.tag_.minor_);
-        }
-      }
+      ReportNameUndos(undo);
       std::vector<TagNameOpRec> ignored;
       CLIO_CO_AWAIT(SendNameSteps(std::move(undo), &ignored));
     }
@@ -8782,6 +8960,14 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       tag_name_to_id_.insert_or_assign(name, tag_id);
 
+    } else if (entry_type == kSnapNameVersionEntry) {
+      std::string name;
+      if (!read_str(name, "name version length")) break;
+      clio::run::u64 ver = 0;
+      read_raw(reinterpret_cast<char *>(&ver), sizeof(ver));
+      if (!ifs.good()) break;
+      RestoreNameVersion(name, ver);
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -8879,6 +9065,9 @@ void Runtime::ReplayTransactionLogs() {
       case TxnType::kUnbindName:
         ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
         ++tags_replayed;
+        break;
+      case TxnType::kNameVersion:
+        ApplyWalNameVersion(rec.payload_);
         break;
       case TxnType::kSetTagXattr:
         ApplyWalTagXattr(rec.payload_, false);
@@ -9070,6 +9259,11 @@ void Runtime::ApplyWalSetTagIdentity(const std::vector<char> &payload,
     }
   });
   tags_replayed++;
+}
+
+void Runtime::ApplyWalNameVersion(const std::vector<char> &payload) {
+  auto txn = TransactionLog::DeserializeNameVersion(payload);
+  RestoreNameVersion(txn.name_, txn.ver_);
 }
 
 void Runtime::ApplyWalBindName(const std::vector<char> &payload, bool unbind) {
