@@ -80,14 +80,43 @@ int Fs::CommitSuper(F change) {
 int Fs::MintInoLocked(u64 *ino) {
   if (next_ino_ >= ino_ceiling_) {
     // Reserve the next block of ids durably before using any of it, so an
-    // id is never handed out twice across crashes (single.md I6).
+    // id is never handed out twice across crashes (single.md I6). The
+    // background loop normally reserves ahead (ReserveInosAhead), so this
+    // superblock sync under mu_ runs only when creates outpace it.
     const u64 ceiling = next_ino_ + kIdBlock;
-    const int rc = CommitSuper([&](Super *s) { s->next_ino = ceiling; });
+    u64 durable = 0;
+    const int rc = CommitSuper([&](Super *s) {
+      s->next_ino = std::max(s->next_ino, ceiling);
+      durable = s->next_ino;
+    });
     if (rc != 0) return rc;
-    ino_ceiling_ = ceiling;
+    ino_ceiling_ = std::max(ino_ceiling_, durable);
   }
   *ino = next_ino_++;
   return 0;
+}
+
+void Fs::ReserveInosAhead() {
+  u64 want = 0;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    // Less than half a block left: reserve the next block now, outside the
+    // namespace lock, so no create waits for a superblock sync.
+    if (ino_ceiling_ - std::min(next_ino_, ino_ceiling_) >= kIdBlock / 2) {
+      return;
+    }
+    want = std::max(ino_ceiling_, next_ino_) + kIdBlock;
+  }
+  u64 durable = 0;
+  // A ceiling only rises: a concurrent MintInoLocked commit may have raised
+  // it further, and committing a lower value would un-reserve ids in use.
+  const int rc = CommitSuper([&](Super *s) {
+    s->next_ino = std::max(s->next_ino, want);
+    durable = s->next_ino;
+  });
+  if (rc != 0) return;  // MintInoLocked reserves synchronously instead
+  std::lock_guard<std::mutex> g(mu_);
+  ino_ceiling_ = std::max(ino_ceiling_, durable);
 }
 
 int Fs::Format() {
@@ -555,6 +584,7 @@ void Fs::Loop() {
       dcv_.wait_for(lk, std::chrono::milliseconds(opt_.flush_ms),
                     [this] { return stop_.load() || sync_asked_.load(); });
       if (stop_.load()) break;
+      ReserveInosAhead();
       const auto now = std::chrono::steady_clock::now();
       const bool over = cached_bytes_.load() > opt_.cache_bytes;
       if (over || sync_asked_.load() ||

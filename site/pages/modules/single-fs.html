@@ -232,8 +232,11 @@ zeros, but it never exposes bytes from before a truncate.</p>
 <h2 id="namespace">Namespace</h2>
 <ul>
   <li><strong>Inode numbers</strong> come from <code>next_ino</code> in the
-  superblock, a durable ceiling: minting reserves 4096 more ids with a synced
-  superblock commit before handing any out. Ids are never reused, so the
+  superblock, a durable ceiling: ids are handed out only below it. The
+  durability loop raises it by 65536 with a synced superblock commit once
+  less than half a block is left, outside the namespace lock; a create
+  that finds the ceiling reached reserves synchronously. Ids are never
+  reused, so the
   FUSE generation is always 1; ids reserved but unused before a crash are
   skipped.</li>
   <li><strong>One node, one mount per name.</strong> Everything is in one

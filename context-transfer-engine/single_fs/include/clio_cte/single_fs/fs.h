@@ -264,6 +264,13 @@ class Fs {
   void DropFreedLocked(u64 ino, u64 seq);
   /** Mint a new inode id (raising the durable reservation when needed). */
   int MintInoLocked(u64 *ino);
+  /**
+   * Raise the durable inode-id reservation by kIdBlock when less than half
+   * a block is left, committing the superblock outside mu_ (the durability
+   * loop calls it each round). Without it every kIdBlock-th create synced
+   * the superblock while holding mu_, stalling every operation ~0.1-1 s.
+   */
+  void ReserveInosAhead();
   bool EvictableLocked(const InodeEnt &e) const;
 
   // ---- records (fs_apply.cc) ----
@@ -414,7 +421,7 @@ class Fs {
   /** Inode ids below this are reserved durably (in the superblock); minting
    *  past it first raises it by kIdBlock (single.md I6). */
   u64 ino_ceiling_ = 2;
-  static constexpr u64 kIdBlock = 4096;
+  static constexpr u64 kIdBlock = 65536;
 
   // durability thread
   std::mutex dmu_;  ///< serializes flush/write-back
