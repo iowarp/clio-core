@@ -378,7 +378,7 @@ TEST_CASE("safe_bdev_stress_add_during_allocations", "[safe_bdev][stress]") {
   EnsureInit();
   REQUIRE(g_initialized);
   Array a("sbs_addalloc",
-          92000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+          98000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
   Disk d0, p0;
   REQUIRE(a.NewDisk(&d0));
   REQUIRE(a.Create(d0, 1) == 0);
@@ -405,6 +405,219 @@ TEST_CASE("safe_bdev_stress_add_during_allocations", "[safe_bdev][stress]") {
        "refused frees", allocs.load(), bad.load());
   REQUIRE(allocs.load() > 0);
   REQUIRE(bad.load() == 0);
+}
+
+TEST_CASE("safe_bdev_stress_write_lands_during_rebuild",
+          "[safe_bdev][stress]") {
+  // #1432: a write that took its rebuild note before a redo pass swapped the
+  // redo set, but its stripe locks only after that pass rebuilt the stripe,
+  // landed degraded (in parity only) and was never redone: the rebuilt
+  // member kept the stripe's old bytes and served them once active. The
+  // test delay holds one overwrite between its intent and its stripe locks
+  // for longer than the whole rebuild's first pass takes.
+  EnsureInit();
+  REQUIRE(g_initialized);
+  Array a("sbs_wlr",
+          99000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+  Disk d0, d1, p0;
+  REQUIRE(a.NewDisk(&d0));
+  REQUIRE(a.Create(d0, 1) == 0);
+  REQUIRE(a.NewDisk(&p0));
+  REQUIRE(a.Add(p0, true) == 0);
+  REQUIRE(a.NewDisk(&d1));
+  REQUIRE(a.Add(d1, false) == 0);
+  for (clio::run::u32 i = 0; i < 40; ++i) REQUIRE(a.WriteOne(5000u + i));
+  REQUIRE(a.BuildParity() == 0);
+  REQUIRE(a.Unplug(d1) == 0);
+  Disk fresh;
+  REQUIRE(a.NewDisk(&fresh));
+  // Overwrite every block while the rebuild runs, each held back by the
+  // test delay: whichever rebuild pass they straddle, they land on stripes
+  // the rebuild already passed.
+  setenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS", "1500", 1);
+  std::atomic<size_t> refused{0};
+  std::vector<std::thread> writers;
+  for (size_t i = 0; i < 40; ++i) {
+    writers.emplace_back([&, i] {
+      if (!a.OverwriteOne(i, 9000u + static_cast<clio::run::u32>(i))) {
+        ++refused;
+      }
+    });
+  }
+  std::this_thread::sleep_for(100ms);  // every overwrite is in its delay
+  const clio::run::u32 rc = a.Recover(d1, fresh);
+  for (auto &th : writers) th.join();
+  unsetenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS");
+  REQUIRE(rc == 0);
+  REQUIRE(refused.load() == 0);
+  REQUIRE(a.VerifyAll("after writes that straddled a rebuild") == 0);
+}
+
+/**
+ * Background I/O for the membership-change cases: writers append new
+ * blocks (up to kLiveCap) and one reader re-verifies every recorded block
+ * in a loop. Blocks are recorded only once acked and never rewritten here,
+ * so any mismatch the reader sees is a wrong read.
+ */
+class BackgroundIo {
+ public:
+  /**
+   * Start the I/O.
+   * @param a the array
+   * @param seed_base first pattern seed
+   * @param writers writer threads
+   */
+  BackgroundIo(Array &a, clio::run::u32 seed_base, int writers)
+      : a_(a), seed_(seed_base) {
+    for (int t = 0; t < writers; ++t) {
+      threads_.emplace_back([this] {
+        while (!stop_.load()) {
+          if (a_.Written() >= kLiveCap || !a_.WriteOne(seed_.fetch_add(1))) {
+            std::this_thread::sleep_for(5ms);
+          }
+        }
+      });
+    }
+    threads_.emplace_back([this] {
+      while (!stop_.load()) {
+        bad_reads_ += a_.VerifyAll("background reader");
+        std::this_thread::sleep_for(20ms);
+      }
+    });
+  }
+  BackgroundIo(const BackgroundIo &) = delete;
+  BackgroundIo &operator=(const BackgroundIo &) = delete;
+  ~BackgroundIo() { Stop(); }
+
+  /** Stop and join every thread. @return wrong reads the reader saw. */
+  size_t Stop() {
+    stop_.store(true);
+    for (auto &th : threads_) th.join();
+    threads_.clear();
+    return bad_reads_.load();
+  }
+
+ private:
+  Array &a_;
+  std::atomic<clio::run::u32> seed_;
+  std::atomic<bool> stop_{false};
+  std::atomic<size_t> bad_reads_{0};
+  std::vector<std::thread> threads_;
+};
+
+TEST_CASE("safe_bdev_stress_concurrent_add", "[safe_bdev][stress]") {
+  // #1537: AddDataMember picked its column (data_members_.size()) and used
+  // data_clients_.back() across the superblock co_awaits, so two AddBdevs
+  // at once could seat the same column index and stamp each other's disk.
+  // Add many data disks at once under I/O, then restart the array from its
+  // logs (members come back by column index) and verify everything.
+  EnsureInit();
+  REQUIRE(g_initialized);
+  Array a("sbs_cadd",
+          100000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+  Disk d0, p0;
+  REQUIRE(a.NewDisk(&d0));
+  REQUIRE(a.Create(d0, 1) == 0);
+  REQUIRE(a.NewDisk(&p0));
+  REQUIRE(a.Add(p0, true) == 0);
+  std::vector<Disk> fresh(6);
+  for (auto &d : fresh) REQUIRE(a.NewDisk(&d));
+  BackgroundIo io(a, 20000, 3);
+  std::atomic<size_t> add_fail{0};
+  std::vector<std::thread> adders;
+  for (const Disk &d : fresh) {
+    adders.emplace_back([&a, &add_fail, d] {
+      if (a.Add(d, false) != 0) ++add_fail;
+    });
+  }
+  for (auto &th : adders) th.join();
+  std::this_thread::sleep_for(300ms);
+  const size_t bad_reads = io.Stop();
+  REQUIRE(add_fail.load() == 0);
+  REQUIRE(bad_reads == 0);
+  REQUIRE(a.BuildParity() == 0);
+  REQUIRE(a.VerifyAll("after concurrent adds") == 0);
+  REQUIRE(a.Restart() == 0);
+  REQUIRE(a.VerifyAll("after concurrent adds + restart") == 0);
+}
+
+TEST_CASE("safe_bdev_stress_recover_during_io", "[safe_bdev][stress]") {
+  // #1537: RecoverBdev swapped the member's client with no lock while I/O
+  // tasks read it, and could interleave with another membership change.
+  // Rebuild members one after another while writers and a reader run, with
+  // a concurrent AddBdev racing each rebuild.
+  EnsureInit();
+  REQUIRE(g_initialized);
+  Array a("sbs_rio",
+          101000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+  Disk p0;
+  std::vector<Disk> data(3);
+  REQUIRE(a.NewDisk(&data[0]));
+  REQUIRE(a.Create(data[0], 1) == 0);
+  REQUIRE(a.NewDisk(&p0));
+  REQUIRE(a.Add(p0, true) == 0);
+  for (size_t i = 1; i < data.size(); ++i) {
+    REQUIRE(a.NewDisk(&data[i]));
+    REQUIRE(a.Add(data[i], false) == 0);
+  }
+  for (clio::run::u32 i = 0; i < 30; ++i) REQUIRE(a.WriteOne(30000u + i));
+  size_t bad_reads = 0;
+  for (int round = 0; round < 3; ++round) {
+    const size_t v = 1 + static_cast<size_t>(round) % (data.size() - 1);
+    REQUIRE(a.BuildParity() == 0);
+    REQUIRE(a.Unplug(data[v]) == 0);
+    Disk repl, extra;
+    REQUIRE(a.NewDisk(&repl));
+    REQUIRE(a.NewDisk(&extra));
+    BackgroundIo io(a, 40000u + static_cast<clio::run::u32>(round) * 1000u, 3);
+    std::atomic<clio::run::u32> add_rc{0};
+    std::thread adder([&a, &add_rc, extra] { add_rc = a.Add(extra, false); });
+    REQUIRE(a.Recover(data[v], repl) == 0);
+    adder.join();
+    bad_reads += io.Stop();
+    REQUIRE(add_rc.load() == 0);
+    data[v] = repl;
+    data.push_back(extra);
+  }
+  REQUIRE(bad_reads == 0);
+  REQUIRE(a.BuildParity() == 0);
+  REQUIRE(a.VerifyAll("after rebuilds during I/O") == 0);
+}
+
+TEST_CASE("safe_bdev_stress_parity_add_during_io", "[safe_bdev][stress]") {
+  // #1537: the parity AddBdev path pushed parity_members_ and raised
+  // parity_level_ with no lock while encoders on other workers walked them.
+  // Add the second parity row under I/O, then lose two data disks: every
+  // block must decode through both parity rows.
+  EnsureInit();
+  REQUIRE(g_initialized);
+  Array a("sbs_pio",
+          102000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+  Disk d[3], p0, p1;
+  REQUIRE(a.NewDisk(&d[0]));
+  REQUIRE(a.Create(d[0], 2) == 0);
+  for (int i = 1; i < 3; ++i) {
+    REQUIRE(a.NewDisk(&d[i]));
+    REQUIRE(a.Add(d[i], false) == 0);
+  }
+  REQUIRE(a.NewDisk(&p0));
+  REQUIRE(a.Add(p0, true) == 0);
+  REQUIRE(a.NewDisk(&p1));
+  for (clio::run::u32 i = 0; i < 30; ++i) REQUIRE(a.WriteOne(50000u + i));
+  size_t bad_reads = 0;
+  {
+    BackgroundIo io(a, 60000, 4);
+    std::this_thread::sleep_for(200ms);
+    REQUIRE(a.Add(p1, true) == 0);
+    std::this_thread::sleep_for(300ms);
+    bad_reads = io.Stop();
+  }
+  REQUIRE(bad_reads == 0);
+  REQUIRE(a.BuildParity() == 0);
+  REQUIRE(a.Unplug(d[1]) == 0);
+  REQUIRE(a.Unplug(d[2]) == 0);
+  REQUIRE(a.VerifyAll("two data disks lost after a parity add under I/O") ==
+          0);
 }
 
 SIMPLE_TEST_MAIN()

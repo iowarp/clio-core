@@ -239,11 +239,82 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume AddDataMember(clio::run::shared_ptr<AddBdevTask> &task);
 
+  /** A data member AddBdev found failing (low TTL) and marked faulty: it is
+   *  rebuilt onto the new member once membership_mu_ is released. */
+  struct MigratePlan {
+    bool pending_ = false;            /**< a migration was chosen */
+    clio::run::PoolId failed_pool_id_;  /**< the failing member's pool */
+    bool is_data_ = true;             /**< failing member is a data member */
+    int idx_ = -1;                    /**< its column / parity row */
+  };
+
+  /**
+   * AddBdev with membership_mu_ held: add the member, or -- when an existing
+   * member is failing -- mark it faulty and plan its migration.
+   * @param task the AddBdev task
+   * @param plan receives a migration to run after the lock is released
+   */
+  clio::run::TaskResume AddBdevLocked(clio::run::shared_ptr<AddBdevTask> &task,
+                                      MigratePlan &plan);
+
+  /**
+   * AddBdev's parity-member path (membership_mu_ held): size and seat the
+   * new parity row under alloc_mu_, re-dirty every written slot, stamp it.
+   * @param task the AddBdev task (pool, node, name of the new member)
+   */
+  clio::run::TaskResume AddParityMember(
+      clio::run::shared_ptr<AddBdevTask> &task);
+
+  /**
+   * Rebuild a failing member onto AddBdev's new member, through a
+   * RecoverBdev task (which takes membership_mu_ itself).
+   * @param task the AddBdev task (the new member)
+   * @param plan the migration AddBdevLocked chose
+   */
+  clio::run::TaskResume MigrateToNewMember(
+      clio::run::shared_ptr<AddBdevTask> &task, const MigratePlan &plan);
+
   /** Remove a member bdev (Method::kRemoveBdev). */
   clio::run::TaskResume RemoveBdev(clio::run::shared_ptr<RemoveBdevTask> &task);
 
   /** Recover a failed member bdev (Method::kRecoverBdev). */
   clio::run::TaskResume RecoverBdev(clio::run::shared_ptr<RecoverBdevTask> &task);
+
+  /**
+   * RecoverBdev with membership_mu_ held: seat the replacement and rebuild
+   * the member onto it.
+   * @param task the RecoverBdev task
+   */
+  clio::run::TaskResume RecoverBdevLocked(
+      clio::run::shared_ptr<RecoverBdevTask> &task);
+
+  /**
+   * Re-seat a member on its replacement disk (membership_mu_ held): mark it
+   * non-active and recovering, then swap its client, identity and capacity
+   * under alloc_mu_ (identity also under member_log_mu_).
+   * @param is_data true for a data member, false for a parity member
+   * @param idx its column / parity row
+   * @param task the RecoverBdev task (replacement pool, name, node)
+   * @param new_slots chunk slots the replacement holds
+   */
+  void ReseatOnReplacement(bool is_data, int idx, const RecoverBdevTask &task,
+                           clio::run::u64 new_slots);
+
+  /**
+   * Take membership_mu_, yielding the task (never blocking the worker)
+   * until it is free: membership changes hold it across co_awaits.
+   */
+  clio::run::TaskResume LockMembership();
+
+  /** Release membership_mu_. */
+  void UnlockMembership() { membership_mu_.Unlock(); }
+
+  /** Drop the client AddDataMember appended for a member it then refused
+   *  (membership_mu_ held, so it is still the last one). */
+  void DropUnseatedDataClient() {
+    std::lock_guard<std::mutex> g(alloc_mu_);
+    data_clients_.pop_back();
+  }
 
   /** Build/raise parity for dirty slots (Method::kBuildParity). */
   clio::run::TaskResume BuildParity(clio::run::shared_ptr<BuildParityTask> &task);
@@ -716,7 +787,9 @@ class Runtime : public clio::run::Container {
   static constexpr clio::run::u32 kNotHomeRc = 40;
   bool distributed_ = false;  // CreateParams::distributed_
   bool is_home_ = true;       // distributed: this node runs the array
-  clio::run::u32 parity_level_;           // Parity members added so far (m)
+  // Parity members added so far (m). Atomic: encoders on other workers read
+  // it while AddBdev raises it (after seating the row it exposes).
+  std::atomic<clio::run::u32> parity_level_;
   clio::run::u32 reattached_members_;     // Members recognized as ours at Create
 
   //==========================================================================
@@ -767,11 +840,21 @@ class Runtime : public clio::run::Container {
   // read data_alloc_ (StripeMembers, ForgetSlotIfEmpty) require the caller to
   // hold alloc_mu_ and must not re-acquire it.
   //
-  // The membership-change paths (AddBdev / RemoveBdev / RecoverBdev)
-  // push_back/pop_back on the member vectors across co_awaits without this
+  // The membership-change paths (AddBdev / RemoveBdev / RecoverBdev) make
+  // every change to the member, client and allocator vectors under this
   // lock; the vectors reserve kMaxMembers at Create, so those appends never
   // reallocate under a concurrent data-plane task.
   mutable std::mutex alloc_mu_;
+
+  // Serializes AddBdev / RemoveBdev / RecoverBdev against each other (#1537):
+  // they read the member vectors, co_await member I/O, then change them, and
+  // two interleaved would seat a column at the same index or pop each
+  // other's client. Held across co_awaits, so it is only ever taken with
+  // TryLock + yield (LockMembership), never by blocking the worker. Lock
+  // order: membership_mu_ -> alloc_mu_ -> slot_mu_.
+  clio::run::CoMutex membership_mu_;
+  /** LockMembership's poll interval while another change holds the lock. */
+  static constexpr double kMembershipPollUs = 1000.0;
 
   // Stripes held by an in-flight Write/encode (#1121), guarded by slot_mu_.
   // A writer takes ALL of its stripes at once or none (TryLockStripes), so
@@ -1021,6 +1104,18 @@ class Runtime : public clio::run::Container {
   static bool FaultSkipParity() {
     const char *e = std::getenv("CLIO_SAFE_BDEV_FAULT_SKIP_PARITY");
     return e != nullptr && e[0] == '1';
+  }
+
+  /**
+   * Test-only delay: while $CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS is set, a
+   * write sleeps this long after its intent is durable and before it takes
+   * its stripe locks -- stretching the window in which a rebuild can pass
+   * the write's stripes before the write lands on them.
+   * @return the delay in ms (0 when unset)
+   */
+  static double TestPreLockDelayMs() {
+    const char *e = std::getenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS");
+    return e != nullptr ? std::strtod(e, nullptr) : 0.0;
   }
 
   /**
