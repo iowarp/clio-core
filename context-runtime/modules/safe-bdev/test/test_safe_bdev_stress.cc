@@ -338,4 +338,73 @@ TEST_CASE("safe_bdev_stress_io_during_membership", "[safe_bdev][stress]") {
   REQUIRE(a.VerifyAll("after live churn") == 0);
 }
 
+/**
+ * One allocator-only client loop: allocate a single chunk or a packed
+ * sub-chunk piece and free it again at once, until told to stop.
+ * @param safe the array
+ * @param stop set when the loop should end
+ * @param rng_seed seed for the size choice
+ * @param allocs receives allocations that succeeded
+ * @param bad receives frees the array refused (a block it never handed out,
+ *        or on a member it no longer has)
+ */
+void AllocFreeLoop(sb::Client &safe, const std::atomic<bool> &stop,
+                   clio::run::u32 rng_seed, std::atomic<size_t> &allocs,
+                   std::atomic<size_t> &bad) {
+  clio::run::u32 x = rng_seed;
+  while (!stop.load()) {
+    x = x * 1103515245u + 12345u;
+    // Below a chunk: AllocatePacked; one chunk: the round-robin path. Both
+    // pick a slot with MemberAlloc::PickSpread.
+    const clio::run::u64 len = (x >> 16) % 2 == 0 ? 4096 : 65536;
+    auto a = safe.AsyncAllocateBlocks(clio::run::PoolQuery::Dynamic(), len);
+    a.Wait();
+    if (a->GetReturnCode() != 0 || a->blocks_.empty()) continue;
+    ++allocs;
+    auto f = safe.AsyncFreeBlocks(clio::run::PoolQuery::Dynamic(), a->blocks_);
+    f.Wait();
+    if (f->GetReturnCode() != 0) ++bad;
+  }
+}
+
+TEST_CASE("safe_bdev_stress_add_during_allocations", "[safe_bdev][stress]") {
+  // CI ASan (dev, 2026-12-11): SEGV in std::_Rb_tree_decrement under
+  // MemberAlloc::PickSpread, from AllocateBlocks, while
+  // safe_bdev_stress_io_during_membership added data disks under load.
+  // AddBdev seated the new column in data_members_ before its MemberAlloc
+  // existed in data_alloc_ (and outside alloc_mu_), so an allocation on
+  // another worker walked an unconstructed std::set. Allocate and free as
+  // fast as possible from several clients while data disks keep arriving.
+  EnsureInit();
+  REQUIRE(g_initialized);
+  Array a("sbs_addalloc",
+          92000u + static_cast<clio::run::u32>(ctp::SystemInfo::GetPid() & 0xFFF) * 64);
+  Disk d0, p0;
+  REQUIRE(a.NewDisk(&d0));
+  REQUIRE(a.Create(d0, 1) == 0);
+  REQUIRE(a.NewDisk(&p0));
+  REQUIRE(a.Add(p0, true) == 0);
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> allocs{0};
+  std::atomic<size_t> bad{0};
+  std::vector<std::thread> clients;
+  for (clio::run::u32 t = 0; t < 8; ++t) {
+    clients.emplace_back([&, t] {
+      AllocFreeLoop(a.safe(), stop, 77u + t, allocs, bad);
+    });
+  }
+  for (int k = 0; k < 24; ++k) {
+    Disk d;
+    REQUIRE(a.NewDisk(&d));
+    REQUIRE(a.Add(d, false) == 0);
+    std::this_thread::sleep_for(10ms);
+  }
+  stop.store(true);
+  for (auto &th : clients) th.join();
+  HLOG(kInfo, "safe_bdev stress add-during-allocations: {} allocations, {} "
+       "refused frees", allocs.load(), bad.load());
+  REQUIRE(allocs.load() > 0);
+  REQUIRE(bad.load() == 0);
+}
+
 SIMPLE_TEST_MAIN()

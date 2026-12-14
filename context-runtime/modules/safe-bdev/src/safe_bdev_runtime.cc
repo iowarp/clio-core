@@ -295,6 +295,18 @@ bool Runtime::IntentNeverLanded(clio::run::u64 key) {
 clio::run::TaskResume Runtime::WriteSuperblock(bool is_parity, size_t idx,
                                          bool &ok) {
   CLIO_TASK_BODY_BEGIN
+  CLIO_CO_AWAIT(WriteSuperblockVia(
+      is_parity ? parity_clients_[idx] : data_clients_[idx],
+      is_parity ? ParityQuery(idx) : DataQuery(idx),
+      is_parity ? parity_members_[idx] : data_members_[idx], idx, ok));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteSuperblockVia(
+    clio::run::bdev::Client client, clio::run::PoolQuery q, MemberSlot m,
+    size_t idx, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
   ok = false;
   auto *ipc = CLIO_IPC;
   ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(kSuperblockSize);
@@ -303,8 +315,6 @@ clio::run::TaskResume Runtime::WriteSuperblock(bool is_parity, size_t idx,
   }
   // Serialize the array identity into a zero-padded superblock buffer.
   std::memset(buf.ptr_, 0, kSuperblockSize);
-  const MemberSlot &m =
-      is_parity ? parity_members_[idx] : data_members_[idx];
   MemberSuperblock sb;
   sb.magic = kMemberSuperblockMagic;
   sb.format_version = kMemberSuperblockVersion;
@@ -321,9 +331,7 @@ clio::run::TaskResume Runtime::WriteSuperblock(bool is_parity, size_t idx,
   std::memcpy(buf.ptr_, &sb, sizeof(sb));
 
   // The superblock lives at absolute offset 0 on the member.
-  auto &client = is_parity ? parity_clients_[idx] : data_clients_[idx];
-  auto fut = client.AsyncWrite(is_parity ? ParityQuery(idx) : DataQuery(idx),
-                               MemberBlocks(0, kSuperblockSize),
+  auto fut = client.AsyncWrite(q, MemberBlocks(0, kSuperblockSize),
                                buf.shm_.template Cast<void>(), kSuperblockSize);
   CLIO_CO_AWAIT(fut);
   // No auto-fault here: every caller handles a failed stamp itself (refuses
@@ -338,6 +346,17 @@ clio::run::TaskResume Runtime::ReadSuperblock(bool is_parity, size_t idx,
                                         MemberSuperblock &sb, bool &present,
                                         bool &ok) {
   CLIO_TASK_BODY_BEGIN
+  CLIO_CO_AWAIT(ReadSuperblockVia(
+      is_parity ? parity_clients_[idx] : data_clients_[idx],
+      is_parity ? ParityQuery(idx) : DataQuery(idx), sb, present, ok));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReadSuperblockVia(
+    clio::run::bdev::Client client, clio::run::PoolQuery q,
+    MemberSuperblock &sb, bool &present, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
   ok = false;
   present = false;
   auto *ipc = CLIO_IPC;
@@ -346,8 +365,7 @@ clio::run::TaskResume Runtime::ReadSuperblock(bool is_parity, size_t idx,
     CLIO_CO_RETURN;
   }
   std::memset(buf.ptr_, 0, kSuperblockSize);
-  auto &client = is_parity ? parity_clients_[idx] : data_clients_[idx];
-  auto fut = client.AsyncRead(is_parity ? ParityQuery(idx) : DataQuery(idx), MemberBlocks(0, kSuperblockSize),
+  auto fut = client.AsyncRead(q, MemberBlocks(0, kSuperblockSize),
                               buf.shm_.template Cast<void>(), kSuperblockSize);
   CLIO_CO_AWAIT(fut);
   if (fut->return_code_ == 0 && fut->bytes_read_ == kSuperblockSize) {
@@ -2527,93 +2545,7 @@ clio::run::TaskResume Runtime::AddBdev(clio::run::shared_ptr<AddBdevTask> &task)
       CLIO_CO_RETURN;
     }
 
-    // Add a DATA member: append it empty (fresh slot allocator sized from its
-    // own capacity). NO data movement -- the round-robin cursor now includes it,
-    // so new writes land on it and dirty the slots they widen, which BuildParity
-    // re-parities. Existing data on other members is untouched.
-    data_clients_.emplace_back(task->member_pool_id_);
-    MemberSlot probe;
-    probe.node_id_ = task->node_id_;
-    clio::run::u64 cap_slots = 0;
-    bool qok = false;
-    CLIO_CO_AWAIT(QueryMemberSlots(data_clients_.back(), MemberQuery(probe),
-                                   cap_slots, qok));
-    if (!qok) {
-      HLOG(kError, "safe_bdev AddBdev: GetStats failed for data member '{}'",
-           task->pool_name_.str());
-      data_clients_.pop_back();
-      task->return_code_ = 1;
-      CLIO_CO_RETURN;
-    }
-    // A data slot needs its parity slot on every parity member.
-    cap_slots = std::min(cap_slots, MinParityCap());
-
-    const int new_col = static_cast<int>(data_members_.size());
-    MemberSlot slot;
-    slot.pool_id_ = task->member_pool_id_;
-    slot.pool_name_ = task->pool_name_.str();
-    slot.node_id_ = task->node_id_;
-    slot.role_ = ec::EcRole::kData;
-    slot.state_ = ec::EcState::kActive;
-    slot.index_ = new_col;
-    data_members_.push_back(slot);
-    MemberAlloc a;
-    a.cap_slots_ = cap_slots;
-    data_alloc_.push_back(std::move(a));
-
-    MemberSuperblock sb;
-    bool present = false;
-    bool sb_ok = false;
-    CLIO_CO_AWAIT(ReadSuperblock(/*is_parity=*/false,
-                                 static_cast<size_t>(new_col), sb,
-                                 present, sb_ok));
-    if (!sb_ok) {
-      HLOG(kError, "safe_bdev AddBdev: superblock read failed for member '{}'",
-           task->pool_name_.str());
-      data_members_.pop_back();
-      data_alloc_.pop_back();
-      data_clients_.pop_back();
-      task->return_code_ = 1;
-      CLIO_CO_RETURN;
-    }
-    if (present && (sb.array_major != static_cast<uint64_t>(pool_id_.major_) ||
-                    sb.array_minor != static_cast<uint64_t>(pool_id_.minor_))) {
-      HLOG(kError,
-           "safe_bdev AddBdev: REFUSING data member '{}' — owned by FOREIGN "
-           "array ({},{})",
-           task->pool_name_.str(), sb.array_major, sb.array_minor);
-      data_members_.pop_back();
-      data_alloc_.pop_back();
-      data_clients_.pop_back();
-      task->return_code_ = 2;
-      CLIO_CO_RETURN;
-    }
-    if (!present) {
-      bool wr_ok = false;
-      CLIO_CO_AWAIT(WriteSuperblock(/*is_parity=*/false,
-                                    static_cast<size_t>(new_col), wr_ok));
-      if (!wr_ok) {
-        // The member cannot be written: refuse it, as for the other
-        // unusable-member cases above, instead of seating a column whose
-        // every write would fail.
-        HLOG(kError,
-             "safe_bdev AddBdev: REFUSING data member '{}' -- its superblock "
-             "cannot be written",
-             task->pool_name_.str());
-        data_members_.pop_back();
-        data_alloc_.pop_back();
-        data_clients_.pop_back();
-        task->return_code_ = 3;
-        CLIO_CO_RETURN;
-      }
-    }
-
-    HLOG(kInfo,
-         "safe_bdev AddBdev(as_data): added data member {} '{}' ({} slots); no "
-         "data movement (round-robin now includes it)",
-         new_col, task->pool_name_.str(), cap_slots);
-    PersistMemberManifest();
-    task->return_code_ = 0;
+    CLIO_CO_AWAIT(AddDataMember(task));
     CLIO_CO_RETURN;
   }
 
@@ -2691,6 +2623,106 @@ clio::run::TaskResume Runtime::AddBdev(clio::run::shared_ptr<AddBdevTask> &task)
     }
   }
 
+  PersistMemberManifest();
+  task->return_code_ = 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::AddDataMember(
+    clio::run::shared_ptr<AddBdevTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  // Append a DATA member empty (fresh slot allocator sized from its own
+  // capacity). NO data movement -- the round-robin cursor now includes it,
+  // so new writes land on it and dirty the slots they widen, which
+  // BuildParity re-parities. Existing data on other members is untouched.
+  //
+  // The member is checked and stamped BEFORE it is seated: AllocateBlocks
+  // runs on other workers concurrently and indexes data_alloc_ by every
+  // column of data_members_. Seating the column first (as before) let it
+  // see a column whose MemberAlloc was not constructed yet -- or had been
+  // destroyed by the unwind of a refused member -- and walk a garbage
+  // std::set (SEGV in PickSpread under ASan), and could hand out slots on
+  // a member that was then popped. Both vectors are now appended together,
+  // allocator first, under alloc_mu_.
+  data_clients_.emplace_back(task->member_pool_id_);
+  MemberSlot probe;
+  probe.node_id_ = task->node_id_;
+  clio::run::u64 cap_slots = 0;
+  bool qok = false;
+  CLIO_CO_AWAIT(QueryMemberSlots(data_clients_.back(), MemberQuery(probe),
+                                 cap_slots, qok));
+  if (!qok) {
+    HLOG(kError, "safe_bdev AddBdev: GetStats failed for data member '{}'",
+         task->pool_name_.str());
+    data_clients_.pop_back();
+    task->return_code_ = 1;
+    CLIO_CO_RETURN;
+  }
+  // A data slot needs its parity slot on every parity member.
+  cap_slots = std::min(cap_slots, MinParityCap());
+
+  const int new_col = static_cast<int>(data_members_.size());
+  MemberSlot slot;
+  slot.pool_id_ = task->member_pool_id_;
+  slot.pool_name_ = task->pool_name_.str();
+  slot.node_id_ = task->node_id_;
+  slot.role_ = ec::EcRole::kData;
+  slot.state_ = ec::EcState::kActive;
+  slot.index_ = new_col;
+
+  MemberSuperblock sb;
+  bool present = false;
+  bool sb_ok = false;
+  CLIO_CO_AWAIT(ReadSuperblockVia(data_clients_.back(), MemberQuery(slot), sb,
+                                  present, sb_ok));
+  if (!sb_ok) {
+    HLOG(kError, "safe_bdev AddBdev: superblock read failed for member '{}'",
+         task->pool_name_.str());
+    data_clients_.pop_back();
+    task->return_code_ = 1;
+    CLIO_CO_RETURN;
+  }
+  if (present && (sb.array_major != static_cast<uint64_t>(pool_id_.major_) ||
+                  sb.array_minor != static_cast<uint64_t>(pool_id_.minor_))) {
+    HLOG(kError,
+         "safe_bdev AddBdev: REFUSING data member '{}' — owned by FOREIGN "
+         "array ({},{})",
+         task->pool_name_.str(), sb.array_major, sb.array_minor);
+    data_clients_.pop_back();
+    task->return_code_ = 2;
+    CLIO_CO_RETURN;
+  }
+  if (!present) {
+    bool wr_ok = false;
+    CLIO_CO_AWAIT(WriteSuperblockVia(data_clients_.back(), MemberQuery(slot),
+                                     slot, static_cast<size_t>(new_col),
+                                     wr_ok));
+    if (!wr_ok) {
+      // The member cannot be written: refuse it, as for the other
+      // unusable-member cases above, instead of seating a column whose
+      // every write would fail.
+      HLOG(kError,
+           "safe_bdev AddBdev: REFUSING data member '{}' -- its superblock "
+           "cannot be written",
+           task->pool_name_.str());
+      data_clients_.pop_back();
+      task->return_code_ = 3;
+      CLIO_CO_RETURN;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> g(alloc_mu_);
+    MemberAlloc a;
+    a.cap_slots_ = cap_slots;
+    data_alloc_.push_back(std::move(a));
+    data_members_.push_back(slot);
+  }
+
+  HLOG(kInfo,
+       "safe_bdev AddBdev(as_data): added data member {} '{}' ({} slots); no "
+       "data movement (round-robin now includes it)",
+       new_col, task->pool_name_.str(), cap_slots);
   PersistMemberManifest();
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -3025,9 +3057,13 @@ clio::run::TaskResume Runtime::RecoverBdev(clio::run::shared_ptr<RecoverBdevTask
     bool qok = false;
     CLIO_CO_AWAIT(QueryMemberSlots(clio::run::bdev::Client(task->new_pool_id_),
                                    MemberQuery(probe), new_slots, qok));
-    const clio::run::u64 need =
-        is_data ? data_alloc_[static_cast<size_t>(idx)].high_water_
-                : MaxDataHighWater();
+    clio::run::u64 need = 0;
+    {
+      // AllocateBlocks advances high water on other workers (alloc_mu_).
+      std::lock_guard<std::mutex> g(alloc_mu_);
+      need = is_data ? data_alloc_[static_cast<size_t>(idx)].high_water_
+                     : MaxDataHighWater();
+    }
     if (!qok || new_slots < need) {
       HLOG(kError, "safe_bdev RecoverBdev: replacement '{}' holds {} slots, "
            "the member needs {}; refused", task->pool_name_.str(), new_slots,
@@ -3247,8 +3283,11 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
       written = static_cast<clio::run::u32>(written_slots_.size());
     }
     clio::run::u64 total_slots = 0;
-    for (const auto &a : data_alloc_) {
-      total_slots += a.cap_slots_;
+    {
+      std::lock_guard<std::mutex> g(alloc_mu_);
+      for (const auto &a : data_alloc_) {
+        total_slots += a.cap_slots_;
+      }
     }
 
     const clio::run::u64 rec_total =
