@@ -231,6 +231,14 @@ class Runtime : public clio::run::Container {
   /** Add a member bdev (Method::kAddBdev). */
   clio::run::TaskResume AddBdev(clio::run::shared_ptr<AddBdevTask> &task);
 
+  /**
+   * AddBdev's data-member path: check and stamp the new member, then seat
+   * it (allocator and member slot together, under alloc_mu_) so concurrent
+   * allocations never see a column without its MemberAlloc.
+   * @param task the AddBdev task (pool, node, name of the new member)
+   */
+  clio::run::TaskResume AddDataMember(clio::run::shared_ptr<AddBdevTask> &task);
+
   /** Remove a member bdev (Method::kRemoveBdev). */
   clio::run::TaskResume RemoveBdev(clio::run::shared_ptr<RemoveBdevTask> &task);
 
@@ -1143,6 +1151,33 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume ReadSuperblock(bool is_parity, size_t idx,
                                  MemberSuperblock &sb,
                                  bool &present, bool &ok);
+
+  /**
+   * WriteSuperblock for a member that is not (yet) in the member vectors:
+   * AddBdev stamps a new data member before it becomes visible to the
+   * allocator and the I/O paths.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param m the member's slot (role and index are stamped)
+   * @param idx the member's position in its vector once seated
+   * @param ok receives true when the stamp landed whole
+   */
+  clio::run::TaskResume WriteSuperblockVia(clio::run::bdev::Client client,
+                                           clio::run::PoolQuery q,
+                                           MemberSlot m, size_t idx, bool &ok);
+
+  /**
+   * ReadSuperblock for a member that is not (yet) in the member vectors.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param sb receives the superblock read
+   * @param present receives whether it is a valid superblock
+   * @param ok receives true when the read succeeded
+   */
+  clio::run::TaskResume ReadSuperblockVia(clio::run::bdev::Client client,
+                                          clio::run::PoolQuery q,
+                                          MemberSuperblock &sb, bool &present,
+                                          bool &ok);
 
   //==========================================================================
   // Durable member manifest (membership + recovery state persistence).
