@@ -40,6 +40,7 @@
 #define CLIO_CTE_SINGLE_FS_FS_INTERNAL_H_
 
 #include <chrono>
+#include <ctime>
 #include <list>
 #include <mutex>
 #include <utility>
@@ -82,8 +83,24 @@ struct Fs::BlockEnt {
   u64 dirty_gen = 0;
 };
 
-/** @return wall-clock nanoseconds */
+/**
+ * Wall-clock nanoseconds for file timestamps, from the clock the kernel
+ * stamps inodes with (CLOCK_REALTIME_COARSE, as current_time() does). With
+ * the FUSE writeback cache the kernel sets mtime/ctime itself on a write and
+ * sends them back in a SETATTR when it closes the file, but only when its
+ * coarse time differs from the inode's. A fine-grained create time always
+ * differs, so every written file cost one more request; a coarse one
+ * matches within the same tick, as on a native filesystem.
+ * @return nanoseconds since the epoch
+ */
 inline u64 NowNs() {
+#ifdef CLOCK_REALTIME_COARSE
+  struct timespec t;
+  if (clock_gettime(CLOCK_REALTIME_COARSE, &t) == 0) {
+    return static_cast<u64>(t.tv_sec) * 1000000000ull +
+           static_cast<u64>(t.tv_nsec);
+  }
+#endif
   return static_cast<u64>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch())
