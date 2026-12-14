@@ -63,6 +63,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
 #include <clio_cte/single_fs/types.h>
 
@@ -374,7 +375,7 @@ class Fs {
 
   Options opt_;
   Store store_;
-  std::mutex mu_;  ///< the namespace: maps, records, LRU
+  NsMutex mu_;  ///< the namespace: maps, records, LRU
   std::unordered_map<u64, std::unique_ptr<InodeEnt>> inodes_;
   std::unordered_map<BlockKey, std::unique_ptr<BlockEnt>, BlockKeyHash> blocks_;
   std::list<LruKey> lru_;  ///< front = most recently used
@@ -411,7 +412,7 @@ class Fs {
   /** Frees whose record write-back has passed (seq <= W): no write-back in
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
-  std::condition_variable rcv_;  ///< with mu_: the reaper's wakeup
+  std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
   std::thread reaper_;
   bool reaper_stop_ = false;
   std::vector<PendingFree> pending_frees_;

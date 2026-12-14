@@ -99,7 +99,7 @@ int Fs::MintInoLocked(u64 *ino) {
 void Fs::ReserveInosAhead() {
   u64 want = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     // Less than half a block left: reserve the next block now, outside the
     // namespace lock, so no create waits for a superblock sync.
     if (ino_ceiling_ - std::min(next_ino_, ino_ceiling_) >= kIdBlock / 2) {
@@ -115,7 +115,7 @@ void Fs::ReserveInosAhead() {
     durable = s->next_ino;
   });
   if (rc != 0) return;  // MintInoLocked reserves synchronously instead
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   ino_ceiling_ = std::max(ino_ceiling_, durable);
 }
 
@@ -202,7 +202,7 @@ int Fs::Mount() {
 
 int Fs::Recover() {
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     for (const u64 o : committed_.orphans) orphans_.insert(o);
     // Frees whose deletion a crash may have cut short: delete them again
     // (and never load them meanwhile).
@@ -234,7 +234,7 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
   std::vector<u64> nos;
   int rc = store_.ListChunks(&nos);
   if (rc != 0) return rc;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   replaying_ = true;
   u64 expect = after_seq + 1;
   bool stop = false;
@@ -288,7 +288,7 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
 }
 
 void Fs::FreeOrphans() {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   const std::vector<u64> all(orphans_.begin(), orphans_.end());
   for (const u64 ino : all) {
     Rec r;
@@ -304,7 +304,7 @@ int Fs::FlushJournal() {
   u64 last = 0;
   u64 no = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     if (jbuf_.empty()) return 0;
     buf.swap(jbuf_);
     first = jbuf_first_;
@@ -319,7 +319,7 @@ int Fs::FlushJournal() {
   c.payload = std::move(buf);
   int rc = store_.PutChunk(c);
   if (rc == 0) rc = store_.SyncJournal();
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   if (rc != 0) {
     // Not durable: the records go back in front, and the next try rewrites
     // the same chunk number (a torn copy there must not end the journal
@@ -413,14 +413,14 @@ void Fs::ReapBatch(std::vector<PendingFree> *batch) {
     reaped_++;
     done.push_back(pf.ino);
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   for (const u64 ino : done) freeing_.erase(ino);
 }
 
 void Fs::ReapLoop() {
   // Frees taken per round: their pages and item slots go in few tasks.
   constexpr size_t kReapBatch = 256;
-  std::unique_lock<std::mutex> lk(mu_);
+  std::unique_lock<NsMutex> lk(mu_);
   for (;;) {
     rcv_.wait(lk, [this] { return reaper_stop_ || !reap_queue_.empty(); });
     if (reap_queue_.empty()) return;  // stopping, nothing left
@@ -463,7 +463,7 @@ int Fs::WriteBack() {
   std::vector<u64> frees;
   u64 s_seq = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     s_seq = jbuf_last_ != 0 ? jbuf_last_ : durable_seq_.load();
     // Frees at or before S not deleted yet: the superblock carries them,
     // since W passing S lets their records leave the journal.
@@ -498,7 +498,7 @@ int Fs::WriteBack() {
   if (rc != 0) return rc;  // items stay dirty; W does not move
   u64 first_chunk = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     first_chunk = next_chunk_;
     for (const auto &c : chunks_) {
       if (c.second > s_seq) {
@@ -516,7 +516,7 @@ int Fs::WriteBack() {
   if (rc != 0) return rc;
   std::vector<u64> covered;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     written_back_ = s_seq;
     for (const auto &sn : inodes) {
       auto it = inodes_.find(sn.key);
@@ -557,7 +557,7 @@ void Fs::LogStats() {
   size_t inodes = 0, blocks = 0, dirty = 0, orphans = 0, pending = 0,
          queued = 0, freeing = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     inodes = inodes_.size();
     blocks = blocks_.size();
     dirty = dirty_inodes_.size() + dirty_blocks_.size();
@@ -601,7 +601,7 @@ void Fs::Loop() {
       // so the budget holds even when nobody calls fsync.
       const u64 ops = data_ops_.load();
       if (ops > data_synced_.load()) (void)SyncAllData(ops, false);
-      std::lock_guard<std::mutex> g(mu_);
+      std::lock_guard<NsMutex> g(mu_);
       EvictLocked();
     }
     const auto now = std::chrono::steady_clock::now();
@@ -619,7 +619,7 @@ int Fs::Checkpoint() {
     std::lock_guard<std::mutex> dg(dmu_);
     rc = WriteBack();
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   EvictLocked();
   return rc;
 }
@@ -633,7 +633,7 @@ void Fs::Unmount() {
   std::lock_guard<std::mutex> dg(dmu_);
   int rc = WriteBack();  // queues every free for the reaper
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     reaper_stop_ = true;  // drains the queue, then exits
   }
   rcv_.notify_all();
@@ -642,7 +642,7 @@ void Fs::Unmount() {
   if (rc == 0) {
     bool all_clean = false;
     {
-      std::lock_guard<std::mutex> g(mu_);
+      std::lock_guard<NsMutex> g(mu_);
       all_clean = dirty_inodes_.empty() && dirty_blocks_.empty() &&
                   jbuf_.empty();
     }

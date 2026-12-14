@@ -51,7 +51,7 @@
 namespace clio::cte::single_fs {
 
 std::mutex *Fs::SizeMutex(u64 ino, int *rc) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   InodeEnt *e = InodeLocked(ino, rc);
   if (e == nullptr) return nullptr;
   if (e->rec.attr.type != kTypeFile) {
@@ -104,7 +104,7 @@ int Fs::SyncAllData(u64 need, bool force) {
     if (start > data_synced_.load()) data_synced_.store(start);
     return 0;
   }
-  std::lock_guard<std::mutex> lk(mu_);
+  std::lock_guard<NsMutex> lk(mu_);
   AttributeDataErrorLocked(rc);
   return rc;
 }
@@ -121,7 +121,7 @@ void Fs::AttributeDataErrorLocked(int rc) {
 }
 
 int Fs::MarkTrimmed(u64 ino, u64 size) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   Rec r;
   r.type = kRecTrim;
   r.ino = ino;
@@ -134,7 +134,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   u64 size = 0;
   u64 hw = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
@@ -151,7 +151,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
     if (rc == 0) rc = MarkTrimmed(ino, size);
     if (rc != 0) return rc;
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -168,7 +168,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
 void Fs::LowerHeld(u64 ino, u64 expect, u64 to) {
   u64 hw = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr || e->rec.attr.size != expect || to >= expect) return;
@@ -197,7 +197,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   u64 size = 0;
   u32 shrinks = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return -rc;
     size = e->rec.attr.size;
@@ -226,7 +226,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     LowerHeld(ino, end, done == 0 ? old_size : off + done);
     if (!have_lock) size_mu->unlock();
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   // Its own code: rc still holds why a put failed (ENOSPC on a full store),
   // which a failed write must report -- this lookup used to overwrite it
   // with 0, and the write then failed EIO (#1447).
@@ -270,7 +270,7 @@ std::int64_t Fs::Append(u64 ino, const char *buf, size_t n) {
   std::lock_guard<std::mutex> sl(*size_mu);  // appends on this file serialize
   u64 size = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return -rc;
     size = e->rec.attr.size;
@@ -296,7 +296,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   u64 cur = 0;
   u64 hw = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
     cur = e->rec.attr.size;
@@ -311,7 +311,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   {
     // A shrink is logged first (hw stays above the size: a pending trim),
     // then the bytes past it are cleaned and synced, then the trim logged.
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
     Rec r;
@@ -328,7 +328,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   if (rc == 0) rc = MarkTrimmed(ino, size);
   if (rc == 0 && size == 0) {
     // Emptied: the bytes a failed flush lost are gone from the file too.
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int lrc = 0;
     InodeEnt *e = InodeLocked(ino, &lrc);
     if (e != nullptr) e->data_err = 0;
@@ -339,7 +339,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
 std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
   u64 size = 0;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return -rc;
@@ -365,7 +365,7 @@ int Fs::Fsync(u64 ino) {
   u64 data_seq = 0;
   bool file = false;
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
@@ -375,7 +375,7 @@ int Fs::Fsync(u64 ino) {
   }
   if (file) {
     int rc = SyncAllData(data_seq, false);  // the pages put so far
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int lrc = 0;
     InodeEnt *e = InodeLocked(ino, &lrc);
     // A failed flush of this file's acknowledged writes, kept since: every
@@ -396,7 +396,7 @@ int Fs::Flush(u64 ino) {
     // file with unsynced data, this one included if it has any.
     (void)SyncAllData(data_ops_.load(), /*force=*/true);
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;

@@ -268,7 +268,7 @@ void Fs::DropFreedLocked(u64 ino, u64 seq) {
 }
 
 size_t Fs::CachedItems() {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   return inodes_.size() + blocks_.size();
 }
 
