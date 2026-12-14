@@ -329,12 +329,30 @@ int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
       core_.GetBlob(data_, name, off, n, dst, 0, nullptr, PoolQuery::Local());
   if (grc == 0) return 0;
   if (grc != 1) return EIO;
-  // rc 1 is a missing blob (a hole) or a refused read: ask which.
+  return GetPageClipped(name, off, n, dst);
+}
+
+int Store::GetPageClipped(const std::string &name, u64 off, u64 n,
+                          char *dst) {
+  // rc 1 is a missing blob (a hole) or a read the core refused. The core
+  // answers a blob that holds no bytes as absent (1) to GetBlob while
+  // GetBlobSize can still report it present with size 0 (the shm cache's
+  // view), and a crash can leave such a page behind; so read only what the
+  // page stores and zero the rest, never EIO for a page that merely ends.
   clio::run::u64 bsize = 0;
   const clio::run::u32 src =
       core_.GetBlobSize(data_, name, &bsize, PoolQuery::Local());
-  if (src != 1) return EIO;  // the page exists: its read failed
-  std::fill(dst, dst + n, 0);
+  if (src == 1) {  // a hole
+    std::fill(dst, dst + n, 0);
+    return 0;
+  }
+  if (src != 0) return EIO;
+  const u64 avail = bsize > off ? std::min<u64>(n, bsize - off) : 0;
+  if (avail > 0 && core_.GetBlob(data_, name, off, avail, dst, 0, nullptr,
+                                 PoolQuery::Local()) != 0) {
+    return EIO;
+  }
+  std::fill(dst + avail, dst + n, 0);
   return 0;
 }
 

@@ -286,6 +286,18 @@ class Store {
                 const std::string &bytes);
 
   /**
+   * The slow half of GetPage, after a GetBlob refused the range (rc 1): a
+   * hole reads as zeros; a stored page is read up to its stored end and
+   * zero-filled past it.
+   * @param name the page blob
+   * @param off offset in the page
+   * @param n byte count
+   * @param dst receives the bytes
+   * @return 0 or EIO
+   */
+  int GetPageClipped(const std::string &name, u64 off, u64 n, char *dst);
+
+  /**
    * Sync a tag.
    * @param tag the tag
    * @return 0 or an errno
