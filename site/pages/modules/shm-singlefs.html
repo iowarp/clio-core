@@ -96,6 +96,13 @@ cache container as tasks, after the data before them:</p>
   locator to turn ready instead of falling back.</li>
   <li>Otherwise ask the canonical core pool for the keys of the cache whose
   chain ends at it.</li>
+  <li>If neither found a cache, the pool may not be composed yet: the runtime
+  listens before it has composed its pools, so a mount right after a start
+  or restart can look before the cache's Create ran. The mount then waits
+  for the pool to answer a <code>GetCapacity</code> (same bound) and looks
+  again, logging <code>no cache locator at first look; pool ... answered
+  after N ms</code>. A pool that is not a cache answers at once, and the
+  mount goes on as plain single_fs.</li>
   <li><code>ConnectCache(keys)</code> succeeds only when the store's pool is
   the cache or its entry pool and the daemon is attached to that runtime's
   shared memory. Either way the daemon logs one line naming the data path it
@@ -106,7 +113,7 @@ cache container as tasks, after the data before them:</p>
 <dl class="notes">
   <dt>CLIO_FS_BACKEND=shm_single</dt><dd>Select this backend. Built when <code>CLIO_CTE_ENABLE_SHM_SINGLEFS</code> is on (it needs single_fs).</dd>
   <dt>CLIO_SINGLE_FS_CORE_POOL</dt><dd>Set it to the cache pool, 568.0.</dd>
-  <dt>CLIO_SHM_SINGLEFS_CACHE_WAIT_S</dt><dd>How long a mount waits for a cache still setting up its segment. Default 120.</dd>
+  <dt>CLIO_SHM_SINGLEFS_CACHE_WAIT_S</dt><dd>How long a mount waits for a cache still setting up its segment, or for its pool to be composed. Default 120.</dd>
 </dl>
 <p>Every <code>CLIO_SINGLE_FS_*</code> setting applies. The cache must run in
 data mode (<code>md_only: false</code>, the default configuration) for page

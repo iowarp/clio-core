@@ -136,7 +136,10 @@ kernel holds references, which with a one-hour entry timeout can be most of
 the working set. File pages are never cached by single_fs; the kernel's page
 cache holds them. A cache miss reads the item's blob while holding the
 namespace mutex, so it stalls other namespace operations for one CTE
-read.</p>
+read. Every FUSE request takes that mutex for a few microseconds; it tries
+the lock 64 times with CPU pauses between before it sleeps, since under many
+clients the wakeup of a sleeping waiter, not the work under the lock, was
+most of the wait.</p>
 
 <h2 id="cte">How it uses the CTE</h2>
 <p>Every call is synchronous and <code>PoolQuery::Local()</code> on the
@@ -149,9 +152,16 @@ used.</p>
 <ul>
   <li><strong>Data.</strong> A write is split per 1 MiB page; each piece is a
   <code>PutBlob</code> of <code>&lt;inode&gt;.&lt;page&gt;</code> at its offset in the data tag. A read is one
-  <code>GetBlob</code>: bytes past the blob read as zeros. Only when it
-  fails as not found does a <code>GetBlobSize</code> tell a missing page (a
-  hole, zeros) from a failed read (<code>EIO</code>).</li>
+  <code>GetBlob</code>: bytes past the blob read as zeros. Only when a read fails
+  as not found does a <code>GetBlobSize</code> tell a missing page (a hole,
+  zeros) from a stored one, which is then read up to its stored end and
+  zero-filled past it; any other failure is <code>EIO</code>.</li>
+  <li><strong>Timestamps.</strong> Times are taken from
+  <code>CLOCK_REALTIME_COARSE</code>, the clock the kernel stamps inodes
+  with. With the writeback cache the kernel sends mtime and ctime back at
+  close only when its own time differs from the inode's, so a
+  nanosecond-precision create time would cost a SETATTR for every written
+  file.</li>
   <li><strong>Size before bytes.</strong> An extending write first logs a
   Size record under the file's size lock. If the file may hold stray bytes
   past its size (after a crash), it first deletes the page blobs at or past
