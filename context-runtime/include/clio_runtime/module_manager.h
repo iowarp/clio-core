@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <functional>
 #include "clio_runtime/types.h"
 
@@ -72,6 +73,23 @@ struct ChiModInfo {
                  name_func(nullptr), destroy_func(nullptr) {}
 };
 
+class ContainerClient;
+typedef ContainerClient* (*alloc_chimod_client_t)();
+typedef void (*destroy_chimod_client_t)(ContainerClient* client);
+typedef const char* (*get_chimod_client_abi_t)(void);
+
+/**
+ * A module's client library, loaded into a client process (#1509). Its
+ * exports come from CLIO_CLIENT_CC in the module's client source.
+ */
+struct ClientModInfo {
+  std::string name;      ///< the module's library name
+  std::string lib_path;  ///< absolute path of the client library
+  ctp::SharedLibrary lib;
+  alloc_chimod_client_t alloc_func = nullptr;
+  destroy_chimod_client_t destroy_func = nullptr;
+};
+
 /**
  * Module Manager singleton for dynamic loading of ChiMods
  * 
@@ -90,6 +108,19 @@ class ModuleManager {
    * @return true if initialization successful, false otherwise
    */
   bool Init() { return ServerInit(); }
+
+  /**
+   * Load, in a client process, the client library of the module that
+   * implements a pool. The runtime names the library (Admin GetPoolModule),
+   * so the caller names only the pool, never the module. Each library is
+   * loaded once; later calls for any pool of that module reuse it.
+   * @param pool the pool's name, or "major.minor" for its id
+   * @param pool_id receives the pool's id (may be null)
+   * @return the loaded module, or null if the pool, its client library or
+   *         the library's CLIO_CLIENT_CC exports are missing
+   */
+  ClientModInfo* ClientLoadModule(const std::string& pool,
+                                  PoolId* pool_id = nullptr);
 
   /**
    * Initialize module manager (server/runtime only)
@@ -240,6 +271,10 @@ class ModuleManager {
   
   // Map ChiMod name to ChiModInfo
   std::map<std::string, std::unique_ptr<ChiModInfo>> chimods_;
+
+  /** Client libraries loaded by ClientLoadModule, by library path */
+  std::map<std::string, std::unique_ptr<ClientModInfo>> client_mods_;
+  std::mutex client_mods_mu_;
 };
 
 }  // namespace clio::run

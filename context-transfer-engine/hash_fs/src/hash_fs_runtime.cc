@@ -973,6 +973,19 @@ clio::run::TaskResume Runtime::FileSizeOp(clio::cte::core::TagId tag,
                                           clio::run::u64 *new_size,
                                           clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
+  if (op == clio::cte::stream::StreamSizeOp::kMax && stream_hold_) {
+    // A write's size: this container is the stream's home, so apply it in
+    // the co-located stream container directly instead of queueing a task
+    // behind the data path's own (#1518).
+    auto &stream = static_cast<clio::cte::stream::Runtime &>(*stream_hold_);
+    clio::run::u64 before = 0, after = 0;
+    if (stream.LocalSizeMax(tag, value, &before, &after)) {
+      *rc = 0;
+      if (old_size != nullptr) *old_size = before;
+      if (new_size != nullptr) *new_size = after;
+      CLIO_CO_RETURN;
+    }
+  }
   auto f = stream_.AsyncSizeOp(tag, container_id_, op, value);
   CLIO_CO_AWAIT(f);
   *rc = f->GetReturnCode();

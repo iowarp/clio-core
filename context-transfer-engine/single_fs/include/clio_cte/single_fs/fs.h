@@ -218,7 +218,7 @@ class Fs {
    * @param ino the file
    * @return 0 or the file's data errno
    */
-  int SyncDataSticky(u64 ino);
+  int SyncDataReport(u64 ino);
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);

@@ -184,6 +184,12 @@ class SystemInfo {
 
   CTP_DLL static int GetGid();
 
+  /**
+   * Whether open(2) flags ask for synchronous writes (O_SYNC / O_DSYNC).
+   * Always false where the platform has no such flags.
+   */
+  CTP_DLL static bool IsSyncOpenFlags(int flags);
+
   CTP_DLL static size_t GetRamCapacity();
 
   CTP_DLL static size_t GetRamAvailable();

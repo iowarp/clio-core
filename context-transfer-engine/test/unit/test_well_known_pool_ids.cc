@@ -41,8 +41,8 @@
  */
 
 #include <clio_cte/core/core_tasks.h>
-#ifdef CLIO_HAVE_FILESYSTEM
-#include <clio_cte/filesystem/filesystem_tasks.h>
+#ifdef CLIO_HAVE_HASH_FS
+#include <clio_cte/hash_fs/hash_fs_tasks.h>
 #endif
 #ifdef CLIO_HAVE_REPLICATION
 #include <clio_cte/replication/replication_tasks.h>

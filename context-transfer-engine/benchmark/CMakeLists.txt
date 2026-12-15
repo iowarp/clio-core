@@ -77,7 +77,7 @@ install(TARGETS clio_cte_semantic_bench
 # under a configurable percentage mix so the combined profile can be compared
 # against each operation in isolation.
 # NOT WIN32: this drives the descriptor layer (OpenFd/PreadFd/PwriteFd/
-# StatPath/ReaddirPath/RenamePath), which filesystem_client.h compiles out
+# StatPath/ReaddirPath/RenamePath), which hash_fs_client.h compiles out
 # behind `#if !defined(_WIN32)`. Building it on Windows fails with a wall of
 # C2039 "is not a member" and took out the Windows wheel and package jobs.
 if(NOT WIN32)
@@ -88,7 +88,7 @@ target_link_libraries(clio_cte_reliability_bench
   # Drives the descriptor layer (open/read/write/stat/readdir/rename) that a
   # real application reaches by interception, not raw task submission. It is a
   # filesystem benchmark, so it pays what a filesystem caller pays.
-  clio_cte_filesystem_client
+  clio_cte_hash_fs_client
   clio::cte::core_client
   clio::run::cxx
   ${CMAKE_THREAD_LIBS_INIT}

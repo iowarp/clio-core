@@ -50,6 +50,7 @@ namespace clio::run {
 // Forward declarations for ChiMod system
 // Container is always a class forward declaration (defined in container.h)
 class Container;
+class ContainerClient;
 class Task;
 struct RunContext;
 class TaskResume;
@@ -112,6 +113,46 @@ struct PoolInfo {
  */
 class PoolManager {
  public:
+  /**
+   * Client side (#1509): a new client of the pool, built by the client
+   * library of the module behind it (ModuleManager::ClientLoadModule) and
+   * registered under the pool's name and id. Defined in pool_client.h.
+   * @tparam ClientT the interface the caller needs, e.g. an abstract base
+   *         class the module's client derives from
+   * @param pool the pool's name, or "major.minor" for its id
+   * @return the client, or null if it cannot be loaded or is not a ClientT
+   */
+  template <typename ClientT>
+  ClientT* MakePoolClient(const std::string& pool);
+
+  /**
+   * Client side (#1509): the client registered for the pool, made by
+   * MakePoolClient on first use. Defined in pool_client.h.
+   * @param pool the pool's name, or "major.minor" for its id
+   * @return the client, or null if it cannot be loaded or is not a ClientT
+   */
+  template <typename ClientT>
+  ClientT* GetPoolClient(const std::string& pool);
+
+  /** GetPoolClient by pool id. Defined in pool_client.h. */
+  template <typename ClientT>
+  ClientT* GetPoolClient(PoolId pool_id);
+
+  /**
+   * Untyped MakePoolClient: load the pool's module, build its client, Init it
+   * with the pool's id, and register it.
+   * @param pool the pool's name, or "major.minor" for its id
+   * @return the client, or null
+   */
+  ContainerClient* MakePoolClientBase(const std::string& pool);
+
+  /**
+   * Untyped GetPoolClient: the registered client, else MakePoolClientBase.
+   * @param pool the pool's name, or "major.minor" for its id
+   * @return the client, or null
+   */
+  ContainerClient* GetPoolClientBase(const std::string& pool);
+
   /**
    * Initialize pool manager (server/runtime mode)  
    * Full initialization for pool management and creates admin chimod pool
@@ -653,6 +694,14 @@ class PoolManager {
 
   /** Maximum redirect hops followed by RedirectOf before giving up. */
   static constexpr size_t kMaxRedirectHops = 8;
+
+  /**
+   * Clients made by MakePoolClientBase, by pool name and by "major.minor".
+   * They live for the process: their code is in a dlopen'd library, and
+   * deleting them at exit would race that library's unload.
+   */
+  std::unordered_map<std::string, ContainerClient*> pool_clients_;
+  std::mutex pool_clients_mu_;
 
   // Pool ID counter for generating unique IDs (used as minor number)
   std::atomic<u32> next_pool_minor_{5}; // Start at 5 for safety, 1 reserved for admin

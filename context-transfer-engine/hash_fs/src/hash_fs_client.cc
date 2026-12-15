@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -25,6 +26,11 @@ namespace clio::cte::hash_fs {
 // is clio::cte::hash_fs::g_fs_client, matching the CLIO_HFS_CLIENT macro).
 CLIO_CTE_HFS_DEFINE_GLOBAL_PTR_VAR_CC(clio::cte::hash_fs::Client, g_fs_client);
 
+namespace {
+/** This process's client of the module is bound (INIT or Create). */
+std::atomic<bool> g_client_ready{false};
+}  // namespace
+
 /**
  * Find the filesystem pool this process should use, by name or id.
  * @param fs_client client to bind (pool_id_ is set on success)
@@ -32,11 +38,8 @@ CLIO_CTE_HFS_DEFINE_GLOBAL_PTR_VAR_CC(clio::cte::hash_fs::Client, g_fs_client);
  * @return true when the pool exists
  */
 static bool ResolveFsPool(Client *fs_client,
-                          const clio::run::PoolQuery &pool_query) {
-  std::string target = kCfsPoolName;
-  if (const char *env = std::getenv("CLIO_HFS_POOL")) {
-    if (*env != '\0') target = env;
-  }
+                          const clio::run::PoolQuery &pool_query,
+                          const std::string &target) {
   unsigned major = 0, minor = 0;
   char tail = 0;
   if (std::sscanf(target.c_str(), "%u.%u%c", &major, &minor, &tail) == 2) {
@@ -68,8 +71,7 @@ static bool ResolveFsPool(Client *fs_client,
  */
 bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
                           const clio::run::PoolQuery &pool_query) {
-  static bool s_initialized = false;
-  if (s_initialized) {
+  if (g_client_ready.load(std::memory_order_acquire)) {
     return true;
   }
   (void)config_path;  // configuration now flows through clio compose
@@ -80,7 +82,12 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
 
   // CLIO_HFS_CLIENT lazily allocates the global Client on first access.
   auto *fs_client = CLIO_HFS_CLIENT;
-  if (fs_client == nullptr || !ResolveFsPool(fs_client, pool_query)) {
+  std::string target = kCfsPoolName;
+  if (const char *env = std::getenv("CLIO_HFS_POOL")) {
+    if (*env != '\0') target = env;
+  }
+  if (fs_client == nullptr ||
+      !ResolveFsPool(fs_client, pool_query, target)) {
     return false;
   }
   if (!fs_client->BindPools()) {
@@ -91,7 +98,7 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
     return false;
   }
 
-  s_initialized = true;
+  g_client_ready.store(true, std::memory_order_release);
   return true;
 }
 
@@ -105,15 +112,43 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
  * loaded into programs that do no clio I/O at all.
  */
 bool Client::EnsureInit() {
-  static bool ready = false;
-  if (ready) {
+  if (connected_ || g_client_ready.load(std::memory_order_acquire)) {
     return true;
   }
-  ready = CLIO_CFS_CLIENT_INIT();
+  const bool ready = CLIO_CFS_CLIENT_INIT();
   if (!ready) {
     HLOG(kError, "clio-fs: failed to initialize the filesystem client");
   }
   return ready;
+}
+
+bool Client::Create(const std::string &pool_name) {
+  if (!ResolveFsPool(this, clio::run::PoolQuery::Dynamic(), pool_name)) {
+    return false;
+  }
+  if (!BindPools()) {
+    HLOG(kError,
+         "clio-fs Create: pool {}.{} did not report its data and stream pools",
+         pool_id_.major_, pool_id_.minor_);
+    return false;
+  }
+  // The module's static helpers reach the process's client through the
+  // singleton: this client is that one from now on.
+  connected_ = true;
+  // If another client already holds that role (code in this process that
+  // uses the module directly, e.g. the HDF5 VFD), it keeps it: this client
+  // still serves every call made on it.
+  Client *expected = nullptr;
+  if (g_fs_client.compare_exchange_strong(expected, this,
+                                          std::memory_order_acq_rel)) {
+    g_client_ready.store(true, std::memory_order_release);
+  } else if (expected != this) {
+    HLOG(kWarning,
+         "clio-fs Create: another client of this module (pool {}.{}) already "
+         "serves this process's module-wide helpers",
+         expected->pool_id_.major_, expected->pool_id_.minor_);
+  }
+  return true;
 }
 
 void Client::MakeParents(const std::string &path) {
@@ -716,6 +751,16 @@ int Client::RenamePath(const std::string &raw_src, const std::string &raw_dst) {
   return 0;
 }
 
+namespace {
+/** The last component of a listed path: ReaddirPath returns bare names. */
+std::string EntryName(const std::string &e) {
+  std::string n = e;
+  while (n.size() > 1 && n.back() == '/') n.pop_back();
+  const size_t slash = n.find_last_of('/');
+  return slash == std::string::npos ? n : n.substr(slash + 1);
+}
+}  // namespace
+
 int Client::ReaddirPath(const std::string &raw_path,
                         std::vector<std::string> *out) {
   if (!EnsureInit()) {
@@ -731,8 +776,319 @@ int Client::ReaddirPath(const std::string &raw_path,
   }
   out->clear();
   out->reserve(t->entries_.size());
-  for (const auto &e : t->entries_) out->emplace_back(e.str());
+  for (const auto &e : t->entries_) {
+    std::string n = EntryName(e.str());
+    if (!n.empty() && n != "." && n != "..") out->emplace_back(std::move(n));
+  }
   return 0;
+}
+
+int Client::ReaddirPlusPath(const std::string &raw_path,
+                            std::vector<clio::cte::fs::FsDirEntry> *out) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  const std::string path = StripClioPrefix(raw_path);
+  auto t = AsyncReaddir(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  const std::string dir =
+      (!path.empty() && path.back() == '/') ? path : path + "/";
+  out->clear();
+  out->reserve(t->entries_.size());
+  for (size_t i = 0; i < t->entries_.size(); ++i) {
+    clio::cte::fs::FsDirEntry e;
+    e.name = EntryName(t->entries_[i].str());
+    if (e.name.empty() || e.name == "." || e.name == "..") continue;
+    // The same inode number StatPathInfo reports for the entry.
+    const clio::run::u64 ino = i < t->inos_.size() ? t->inos_[i] : 0;
+    e.ino = ino != 0 ? ino : SyntheticInode(dir + e.name);
+    const clio::run::u32 type = i < t->types_.size() ? t->types_[i] : 0;
+    e.mode = type == kFsTypeDir       ? clio::cte::fs::kFsModeDir
+             : type == kFsTypeSymlink ? clio::cte::fs::kFsModeLnk
+             : type == kFsTypeFile    ? clio::cte::fs::kFsModeReg
+                                      : 0;
+    out->push_back(std::move(e));
+  }
+  return 0;
+}
+
+#define NS_TASK_ERRNO(rc) TaskErrno(rc)
+#define NS_STAT_FAST_PATH
+#define NS_FAST_PATH(call)
+// ---- Filesystem namespace operations (#1518) -----------------------------
+
+namespace {
+
+/** 0, or -1 with errno from a task's return code. */
+template <typename FutureT>
+int WaitNsTask(FutureT &t) {
+  t.Wait();
+  const clio::run::u32 rc = t->GetReturnCode();
+  if (rc == 0) return 0;
+  errno = NS_TASK_ERRNO(rc);
+  return -1;
+}
+
+/** S_IF* type plus permission bits of a Getattr reply. */
+template <typename TaskT>
+uint32_t GetattrMode(const TaskT &t) {
+  const uint32_t type = t.is_symlink_ ? clio::cte::fs::kFsModeLnk
+                        : (t.is_dir_ ? clio::cte::fs::kFsModeDir
+                                     : clio::cte::fs::kFsModeReg);
+  uint32_t perm = t.is_symlink_ ? 0777u : (t.is_dir_ ? 0755u : 0644u);
+  if (t.mode_ != 0xFFFFFFFFu) perm = t.mode_ & 07777u;
+  return type | perm;
+}
+
+}  // namespace
+
+int Client::StatPathInfo(const std::string &raw_path,
+                         clio::cte::fs::FsStat *out) {
+  *out = clio::cte::fs::FsStat();
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  const std::string path = StripClioPrefix(raw_path);
+  NS_STAT_FAST_PATH
+  auto t = AsyncGetattr(path);
+  if (WaitNsTask(t) != 0) return -1;
+  if (t->exists_ == 0) {
+    errno = ENOENT;
+    return -1;
+  }
+  out->st_dev = kClioStDev;
+  out->st_ino = t->ino_ != 0 ? t->ino_ : SyntheticInode(path);
+  out->st_mode = GetattrMode(*t);
+  out->st_nlink = t->nlink_ != 0 ? t->nlink_ : (t->is_dir_ ? 2 : 1);
+  out->st_uid = t->uid_ != 0xFFFFFFFFu ? t->uid_ : CTP_SYSTEM_INFO->uid_;
+  out->st_gid = t->gid_ != 0xFFFFFFFFu ? t->gid_ : CTP_SYSTEM_INFO->gid_;
+  out->st_size = static_cast<int64_t>(t->size_);
+  out->st_blksize = kCfsBlkSize;
+  out->st_blocks = static_cast<int64_t>((t->size_ + 511) / 512);
+  out->st_atime_ns = static_cast<int64_t>(t->atime_);
+  out->st_mtime_ns = static_cast<int64_t>(t->mtime_);
+  out->st_ctime_ns = static_cast<int64_t>(t->ctime_);
+  return 0;
+}
+
+int Client::MkdirPath(const std::string &path, uint32_t mode) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  NS_FAST_PATH(FsMkdir(path, mode))
+  auto t = AsyncMkdir(path);
+  if (WaitNsTask(t) != 0) return -1;
+  // The task creates with the default mode; apply the caller's.
+  if ((mode & 07777u) != 0755u) {
+    auto c = AsyncChmod(path, mode & 07777u);
+    return WaitNsTask(c);
+  }
+  return 0;
+}
+
+int Client::RmdirPath(const std::string &path) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  NS_FAST_PATH(FsRmdir(path))
+  auto t = AsyncRmdir(path);
+  return WaitNsTask(t);
+}
+
+int Client::SymlinkPath(const std::string &target, const std::string &path) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  NS_FAST_PATH(FsSymlink(target, path))
+  auto t = AsyncSymlink(target, path);
+  return WaitNsTask(t);
+}
+
+int Client::LinkPath(const std::string &target, const std::string &link) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncLink(target, link);
+  return WaitNsTask(t);
+}
+
+int Client::ReadlinkPath(const std::string &path, std::string *target) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  NS_FAST_PATH(FsReadlink(path, target))
+  auto t = AsyncReadlink(path);
+  if (WaitNsTask(t) != 0) return -1;
+  *target = t->target_.str();
+  return 0;
+}
+
+int Client::ChmodPath(const std::string &path, uint32_t mode) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  NS_FAST_PATH(FsChmod(path, mode & 07777u))
+  auto t = AsyncChmod(path, mode & 07777u);
+  return WaitNsTask(t);
+}
+
+int Client::UtimensPath(const std::string &path, int64_t atime_ns,
+                        int64_t mtime_ns) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  const bool set_a = atime_ns != clio::cte::fs::kFsTimeOmit;
+  const bool set_m = mtime_ns != clio::cte::fs::kFsTimeOmit;
+  if (!set_a && !set_m) return 0;
+  const clio::run::u64 a = set_a ? static_cast<clio::run::u64>(atime_ns) : 0;
+  const clio::run::u64 m = set_m ? static_cast<clio::run::u64>(mtime_ns) : 0;
+  NS_FAST_PATH(FsUtimens(path, a, m))
+  auto t = AsyncUtimens(path, a, m, (set_a ? 1u : 0u) | (set_m ? 2u : 0u));
+  return WaitNsTask(t);
+}
+
+#undef NS_TASK_ERRNO
+#undef NS_STAT_FAST_PATH
+#undef NS_FAST_PATH
+
+int Client::GetxattrPath(const std::string &path, const std::string &name,
+                         std::string *value) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncGetxattr(path, name);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  if (t->found_ != 1) {
+    errno = ENODATA;
+    return -1;
+  }
+  *value = t->value_.str();
+  return 0;
+}
+
+int Client::SetxattrPath(const std::string &path, const std::string &name,
+                         const std::string &value, int flags) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncSetxattr(path, name, value, static_cast<clio::run::u32>(flags));
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+int Client::ListxattrPath(const std::string &path,
+                          std::vector<std::string> *names) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncListxattr(path);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  names->clear();
+  const std::string all = t->names_.str();  // NUL-terminated names
+  for (size_t i = 0; i < all.size();) {
+    const size_t end = all.find('\0', i);
+    const size_t stop = end == std::string::npos ? all.size() : end;
+    if (stop > i) names->emplace_back(all.substr(i, stop - i));
+    i = stop + 1;
+  }
+  return 0;
+}
+
+int Client::RemovexattrPath(const std::string &path, const std::string &name) {
+  if (!EnsureInit()) {
+    errno = EIO;
+    return -1;
+  }
+  auto t = AsyncRemovexattr(path, name);
+  t.Wait();
+  if (t->GetReturnCode() != 0) {
+    errno = TaskErrno(t->GetReturnCode());
+    return -1;
+  }
+  return 0;
+}
+
+clio::cte::fs::FsCacheHints Client::CacheHints() {
+  clio::cte::fs::FsCacheHints h;
+  // 0: hard links. The mount gives each name its own kernel inode, so an
+  // unlink through one name cannot expire attributes cached under another
+  // (link count, ctime). Names, pages and writeback stay cached.
+  h.attr_timeout_s = 0.0;
+  h.entry_timeout_s = 1.0;
+  h.negative_timeout_s = 0.0;  // a create elsewhere must show up at once
+  h.keep_pages = true;
+  // How many containers share the namespace: with one, every change to a
+  // file reaches this node's container, so a size the kernel tracks itself
+  // (writeback) stays right for this mount's own writers.
+  auto *ipc = CLIO_CPU_IPC;
+  auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
+                                        clio::run::PoolQuery::Local(),
+                                        std::string("num_containers"));
+  auto fut = ipc->Send(task);
+  fut.Wait();
+  if (fut->GetReturnCode() == 0 && !fut->results_.empty()) {
+    h.writeback = std::strtoul(fut->results_.begin()->second.c_str(),
+                               nullptr, 10) == 1;
+  }
+  return h;
+}
+
+clio::cte::fs::FsSsize Client::ReadResidentFd(int fd, void *buf, size_t count,
+                                              clio::cte::fs::FsOff offset) {
+  if (count == 0 || offset < 0) return -1;
+  OpenFile of;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    auto it = fds_.find(fd);
+    if (it == fds_.end()) return -1;
+    of = it->second;
+  }
+  if (of.tag.IsNull()) return -1;
+  // Page by page from this node's shm cache segment; any page it does not
+  // hold whole refuses the read (no fill, no zeros).
+  char *dst = static_cast<char *>(buf);
+  clio::run::u64 cur = static_cast<clio::run::u64>(offset);
+  size_t done = 0;
+  while (done < count) {
+    const clio::run::u64 page_off = cur % kFsPageSize;
+    const clio::run::u64 len =
+        std::min<clio::run::u64>(kFsPageSize - page_off, count - done);
+    if (!data_cte_.TryGetCached(of.tag, PageName(cur), page_off, len,
+                                dst + done)) {
+      return -1;
+    }
+    done += len;
+    cur += len;
+  }
+  return static_cast<clio::cte::fs::FsSsize>(count);
 }
 
 int Client::CloseFd(int fd) {
@@ -753,3 +1109,7 @@ int Client::CloseFd(int fd) {
 }
 
 }  // namespace clio::cte::hash_fs
+
+// The module's client entry points (#1509): a client process that names
+// only a pool loads this library and builds its Client through them.
+CLIO_CLIENT_CC(clio::cte::hash_fs::Client)

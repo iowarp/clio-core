@@ -1,0 +1,214 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved. BSD 3-Clause license.
+ */
+
+/**
+ * @file single_fs_client.h
+ * Client of the single_fs chimod. Every call is an OpTask to the container
+ * that owns the namespace (container 0). Two APIs:
+ *   - inode operations (Lookup, GetAttr, ...), the shape FUSE's low-level
+ *     API uses, as async futures and blocking helpers;
+ *   - clio::cte::fs::Filesystem (paths and descriptors), so GenericFs and
+ *     the POSIX / STDIO / MPI-IO adapters reach it like any filesystem.
+ */
+
+#ifndef CLIO_CTE_SINGLE_FS_SINGLE_FS_CLIENT_H_
+#define CLIO_CTE_SINGLE_FS_SINGLE_FS_CLIENT_H_
+
+#include <clio_runtime/admin/admin_client.h>
+#include <clio_runtime/clio_runtime.h>
+#include <clio_cte/generic_fs/filesystem.h>
+#include <clio_cte/single_fs/single_fs_tasks.h>
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace clio::cte::single_fs {
+
+class Client : public clio::run::ContainerClient,
+               public clio::cte::fs::Filesystem {
+ public:
+  /** Descriptors this client issues start here (kept clear of real fds). */
+  static constexpr int kFdBase = 8192;
+  /** Largest read or write one task carries. */
+  static constexpr size_t kMaxIo = 4u << 20;
+
+  Client() = default;
+  explicit Client(const clio::run::PoolId &pool_id) { Init(pool_id); }
+  /** Movable (the generated runtime Init assigns a fresh client): the pool
+   *  binding and the descriptor table move. */
+  Client(Client &&o) noexcept { *this = std::move(o); }
+  Client &operator=(Client &&o) noexcept {
+    if (this == &o) return *this;
+    clio::run::ContainerClient::operator=(o);
+    std::scoped_lock l(fds_mu_, o.fds_mu_);
+    fds_ = std::move(o.fds_);
+    next_fd_.store(o.next_fd_.load());
+    return *this;
+  }
+
+  /** Create the pool, or look it up by name (a null custom id). */
+  clio::run::Future<CreateTask> AsyncCreate(
+      const clio::run::PoolQuery &pool_query, const std::string &pool_name,
+      const clio::run::PoolId &custom_pool_id, const SingleFsConfig &params) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto task = ipc->NewTask<CreateTask>(
+        clio::run::CreateTaskId(), clio::run::kAdminPoolId, pool_query,
+        SingleFsConfig::chimod_lib_name, pool_name, custom_pool_id, this,
+        params);
+    return ipc->Send(task);
+  }
+
+  /** A blank operation for this pool, routed to the namespace's owner. */
+  clio::run::shared_ptr<OpTask> NewOp(SingleFsOp op) {
+    return CLIO_CPU_IPC->NewTask<OpTask>(clio::run::CreateTaskId(), pool_id_,
+                                         clio::run::PoolQuery::DirectId(0),
+                                         op);
+  }
+
+  /** Send an operation. */
+  clio::run::Future<OpTask> AsyncOp(clio::run::shared_ptr<OpTask> task) {
+    return CLIO_CPU_IPC->Send(task);
+  }
+
+  // ---- inode API (blocking; each returns 0 or an errno) ----
+  int Lookup(clio::run::u64 parent, const std::string &name, OpAttr *out);
+  void Forget(clio::run::u64 ino, clio::run::u64 n);
+  int GetAttr(clio::run::u64 ino, OpAttr *out);
+  int CreateNode(clio::run::u64 parent, const std::string &name,
+                 clio::run::u32 type, clio::run::u32 mode, clio::run::u32 uid,
+                 clio::run::u32 gid, const std::string &target, bool excl,
+                 OpAttr *out, bool *created);
+  int Link(clio::run::u64 ino, clio::run::u64 parent, const std::string &name,
+           OpAttr *out);
+  int Unlink(clio::run::u64 parent, const std::string &name);
+  int Rmdir(clio::run::u64 parent, const std::string &name);
+  int Rename(clio::run::u64 parent, const std::string &name,
+             clio::run::u64 parent2, const std::string &name2,
+             clio::run::u32 flags);
+  int SetAttr(clio::run::u64 ino, clio::run::u32 mask, const OpAttr &in,
+              OpAttr *out);
+  int Readlink(clio::run::u64 ino, std::string *target);
+  int Readdir(clio::run::u64 dir, clio::run::u64 after, size_t max,
+              std::vector<OpDirItem> *out);
+  int SetXattr(clio::run::u64 ino, const std::string &name,
+               const std::string &value, int flags);
+  int GetXattr(clio::run::u64 ino, const std::string &name,
+               std::string *value);
+  int ListXattr(clio::run::u64 ino, std::string *names);
+  int RemoveXattr(clio::run::u64 ino, const std::string &name);
+  int Open(clio::run::u64 ino, int flags);
+  void Release(clio::run::u64 ino);
+  /** @return bytes read, or -errno */
+  clio::run::i64 Read(clio::run::u64 ino, clio::run::u64 off, size_t n,
+                      char *buf);
+  /** @return bytes written, or -errno */
+  clio::run::i64 Write(clio::run::u64 ino, clio::run::u64 off,
+                       const char *buf, size_t n);
+  /** @return bytes written, or -errno */
+  clio::run::i64 Append(clio::run::u64 ino, const char *buf, size_t n);
+  int Allocate(clio::run::u64 ino, clio::run::u64 end);
+  int Fsync(clio::run::u64 ino);
+  int Flush(clio::run::u64 ino);
+
+  // ---- clio::cte::fs::Filesystem ----
+  bool Create(const std::string &pool_name) override;
+  bool IsFdTracked(int fd) override;
+  int OpenFd(const std::string &path, int flags, int mode) override;
+  clio::cte::fs::FsSsize ReadFd(int fd, void *buf, size_t count) override;
+  clio::cte::fs::FsSsize WriteFd(int fd, const void *buf,
+                                 size_t count) override;
+  clio::cte::fs::FsSsize PreadFd(int fd, void *buf, size_t count,
+                                 clio::cte::fs::FsOff offset) override;
+  clio::cte::fs::FsSsize PwriteFd(int fd, const void *buf, size_t count,
+                                  clio::cte::fs::FsOff offset) override;
+  clio::cte::fs::FsOff SeekFd(int fd, clio::cte::fs::FsOff offset,
+                              int whence) override;
+  clio::cte::fs::FsOff TellFd(int fd) override;
+  clio::cte::fs::FsOff SizeFd(int fd) override;
+  int CloseFd(int fd) override;
+  int SyncFd(int fd) override;
+  int FtruncateFd(int fd, clio::cte::fs::FsOff length) override;
+  int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override;
+  int TruncatePath(const std::string &path,
+                   clio::cte::fs::FsOff length) override;
+  int RemovePath(const std::string &path) override;
+  int RenamePath(const std::string &src, const std::string &dst) override;
+  int MkdirPath(const std::string &path, uint32_t mode) override;
+  int RmdirPath(const std::string &path) override;
+  int SymlinkPath(const std::string &target, const std::string &path) override;
+  int LinkPath(const std::string &target, const std::string &link) override;
+  int ReaddirPlusPath(const std::string &path,
+                      std::vector<clio::cte::fs::FsDirEntry> *out) override;
+  int ReadlinkPath(const std::string &path, std::string *target) override;
+  int ChmodPath(const std::string &path, uint32_t mode) override;
+  int UtimensPath(const std::string &path, int64_t atime_ns,
+                  int64_t mtime_ns) override;
+  int GetxattrPath(const std::string &path, const std::string &name,
+                   std::string *value) override;
+  int SetxattrPath(const std::string &path, const std::string &name,
+                   const std::string &value, int flags) override;
+  /**
+   * single_fs serves one node, so a mount may cache like a local
+   * filesystem: attributes and names for a second, pages across opens while
+   * a file is unchanged, and the writeback cache.
+   */
+  clio::cte::fs::FsCacheHints CacheHints() override {
+    clio::cte::fs::FsCacheHints h;
+    // 0: hard links. The mount gives each name its own kernel inode, so an
+    // unlink through one name cannot expire attributes cached under another
+    // (link count, ctime). Names, pages and writeback stay cached.
+    h.attr_timeout_s = 0.0;
+    h.entry_timeout_s = 1.0;
+    h.keep_pages = true;
+    h.writeback = true;
+    return h;
+  }
+  int ListxattrPath(const std::string &path,
+                    std::vector<std::string> *names) override;
+  int RemovexattrPath(const std::string &path,
+                      const std::string &name) override;
+  int ReaddirPath(const std::string &path,
+                  std::vector<std::string> *out) override;
+  int StatPathInfo(const std::string &path,
+                   clio::cte::fs::FsStat *out) override;
+
+ private:
+  /** An open descriptor. */
+  struct OpenFile {
+    clio::run::u64 ino = 0;
+    clio::run::u64 pos = 0;
+    int flags = 0;
+  };
+
+  /** Send an operation and wait for it; read its outputs through the
+   *  returned future. */
+  clio::run::Future<OpTask> Go(clio::run::shared_ptr<OpTask> task) {
+    auto f = AsyncOp(task);
+    f.Wait();
+    return f;
+  }
+  /** Create a path's missing ancestor directories; @return 0 or an errno. */
+  int MakeParents(const std::string &path);
+  /** Walk a path to its inode; @return 0 or an errno. */
+  int Resolve(const std::string &path, clio::run::u64 *ino, OpAttr *attr);
+  /** Split a path into its parent's inode and its last name. */
+  int ResolveParent(const std::string &path, clio::run::u64 *parent,
+                    std::string *name);
+  /** The open file of a descriptor, or null (errno EBADF). */
+  bool GetFile(int fd, OpenFile *out);
+  /** Attributes as a stat; st_dev is a synthetic id of this pool. */
+  void ToStat(const OpAttr &a, clio::cte::fs::FsStat *out) const;
+
+  std::mutex fds_mu_;
+  std::unordered_map<int, OpenFile> fds_;
+  std::atomic<int> next_fd_{kFdBase};
+};
+
+}  // namespace clio::cte::single_fs
+
+#endif  // CLIO_CTE_SINGLE_FS_SINGLE_FS_CLIENT_H_

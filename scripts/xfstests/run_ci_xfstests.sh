@@ -38,6 +38,13 @@ QUARANTINE_FILE="${SCRIPT_DIR}/ci_flaky_quarantine.txt"
 RUNNER="${SCRIPT_DIR}/run_clio_xfstests.sh"
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
+# The gate checks POSIX semantics, so the mount runs without the kernel
+# writeback cache. Under writeback the kernel owns a regular file's mtime and
+# ctime and ignores the filesystem's, so e.g. unlinking one hard link does
+# not move the other name's ctime (generic/755). The filesystem chimods turn
+# writeback on for throughput; CLIO_FUSE_WRITEBACK=1 tests that mode here.
+export CLIO_FUSE_WRITEBACK="${CLIO_FUSE_WRITEBACK:-0}"
+
 [ -r "${BASELINE_FILE}" ] || { echo "ERROR: missing ${BASELINE_FILE}" >&2; exit 2; }
 [ -r "${RUNNER}" ]        || { echo "ERROR: missing ${RUNNER}" >&2; exit 2; }
 

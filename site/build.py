@@ -190,7 +190,6 @@ NAV = {
             ("modules/checkpoint.html", "Checkpoint"),
         ]),
         ("Files and streams", [
-            ("modules/filesystem.html", "Filesystem"),
             ("modules/hash-fs.html", "hash_fs"),
             ("modules/shm-hashfs.html", "shm_hashfs"),
             ("modules/single-fs.html", "single_fs"),

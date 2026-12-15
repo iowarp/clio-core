@@ -1,51 +1,18 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
- * POSIX-shaped types for the filesystem client's descriptor layer.
+ * Fixed-width types for the filesystem client's descriptor layer.
  *
- * The descriptor layer (OpenFd/ReadFd/PwriteFd/SeekFd/...) is a descriptor
- * table and a set of seek offsets over the chimod's task API. It makes no
- * system calls: what tied it to POSIX was its vocabulary -- ssize_t, off_t,
- * O_SYNC, blksize_t -- not its behaviour. This header supplies that vocabulary
- * everywhere, so the layer builds on Windows as well.
- *
- * Two of those need care rather than a typedef:
- *
- *   off_t    MSVC defines it, as a 32-bit long, and it cannot be redefined.
- *            Using it would cap every offset in the layer at 2 GiB. The API
- *            therefore names FsOff, which is 64-bit on every platform; POSIX
- *            callers pass off_t and it converts.
- *
- *   O_SYNC   MSVC has neither O_SYNC nor O_DSYNC, and no caller there can ask
- *            for them, so IsSyncFd() reports "not requested" rather than
- *            pretending a flag bit exists.
+ * The descriptor layer makes no system calls, so it needs no platform code:
+ * offsets and byte counts are 64-bit on every platform (FsOff, FsSsize; not
+ * off_t, which is 32-bit on MSVC), and what does differ by platform (user
+ * ids, the O_SYNC / O_DSYNC flags) comes from ctp::SystemInfo.
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 #ifndef CLIO_CTE_HASH_FS_POSIX_COMPAT_H_
 #define CLIO_CTE_HASH_FS_POSIX_COMPAT_H_
 
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 
 #include <cstdint>
-
-#if defined(_WIN32)
-#include <BaseTsd.h>
-
-/* MSVC has no ssize_t at all, so defining it is safe (unlike off_t). */
-#if !defined(_SSIZE_T_DEFINED)
-typedef SSIZE_T ssize_t;
-#define _SSIZE_T_DEFINED
-#endif
-
-/* Only ever used for the casts in the synthesized stat; MSVC's struct stat has
- * no st_blksize/st_blocks, and the code that fills them is a template that is
- * never instantiated there. */
-#if !defined(_BLKSIZE_T_DEFINED)
-typedef long blksize_t;
-typedef int64_t blkcnt_t;
-#define _BLKSIZE_T_DEFINED
-#endif
-#endif /* _WIN32 */
 
 namespace clio::cte::hash_fs {
 

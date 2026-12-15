@@ -11,11 +11,11 @@ facts: Written for | Anyone configuring or scripting CLIO Core ; Read time | 8 m
 <p>Both have names you choose, and both have numeric ids that the engine assigns. The Python and C++ APIs let you put and get blobs, list a tag's blobs, and query tags and blobs by regular expression.</p>
 
 <h2>Files are tags</h2>
-<p>The filesystem layer builds a POSIX namespace out of tags:</p>
+<p>The filesystem layer (by default the <a href="/modules/hash-fs.html">hash_fs</a> module) builds a POSIX namespace out of tags:</p>
 <ul>
-  <li>Every file, directory and symbolic link is a tag named by its path. The tag id doubles as the inode number.</li>
+  <li>Every file, directory and symbolic link is a tag. The tag id doubles as the inode number; hash_fs publishes the tag's name as the entry's leaf name and id, and its parent directory's blocks map its name to that id.</li>
   <li>A file's bytes are stored as <strong>page blobs</strong> of 1 MiB, named <code>"0"</code>, <code>"1"</code>, <code>"2"</code> and so on by offset.</li>
-  <li>Each of those tags also holds one small blob named <code>~i</code> with the entry's attributes (mode, size, times). Directories have only that blob.</li>
+  <li>Each of those tags also holds a small inode record, the tag attribute <code>~i</code>, with the entry's attributes (mode, owner, times). A directory's names are blobs of its own tag.</li>
 </ul>
 <p>That is why the Python search APIs return a tag id and a blob name: together they mean "this page of this file". The <a href="/design/filesystem.html">filesystem design page</a> explains the namespace, consistency and crash safety.</p>
 
@@ -54,7 +54,7 @@ facts: Written for | Anyone configuring or scripting CLIO Core ; Read time | 8 m
     <tr><td><code>565.0</code></td><td><code>clio_cte_stream</code></td><td>Byte streams: page layout, file sizes, appends</td></tr>
     <tr><td><code>567.0</code></td><td><code>clio_cte_core_persist_write_back</code></td><td>Write-back cache joining the volatile and persistent engines</td></tr>
     <tr><td><code>568.0</code></td><td><code>clio_cte_core_shm_cache_writethru</code></td><td>Metadata cache in shared memory that clients map; top of the default chain</td></tr>
-    <tr><td><code>560.0</code></td><td><code>clio_cte_filesystem</code></td><td>The filesystem namespace</td></tr>
+    <tr><td><code>560.0</code></td><td><code>clio_cte_hash_fs</code></td><td>The filesystem namespace (hash_fs, the default filesystem chimod)</td></tr>
   </tbody>
 </table></div>
 

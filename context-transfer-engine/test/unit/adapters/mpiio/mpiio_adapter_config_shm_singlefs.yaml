@@ -1,0 +1,37 @@
+# The descriptor-layer adapter tests against a single_fs pool (#1509):
+# the interceptors link only GenericFs, which loads the single_fs
+# chimod's client for CLIO_FS_POOL=clio_cte_single_fs. No other
+# filesystem pool is composed.
+compose:
+  - mod_name: clio_cte_core
+    pool_name: cte_mpiio_test
+    pool_query: local
+    pool_id: 512.0
+    targets:
+      neighborhood: 1
+    storage:
+      - path: "${CLIO_MPIIO_TEST_DIR}/mpiio_adapter_test.dat"
+        bdev_type: "file"
+        capacity_limit: "256MB"
+        score: 1.0
+    dpe:
+      dpe_type: "max_bw"
+
+  # The node's shm write-through cache over the core: the segment the
+  # shm_hashfs client puts pages into and reads them from.
+  - mod_name: clio_cte_core_shm_cache_writethru
+    pool_name: clio_cte_core_shm_cache_writethru
+    pool_query: local
+    pool_id: 568.0
+    next_pool_id: 512.0
+    md_only: false
+    capacity: "128M"
+
+  # The same tests against shm_singlefs (#1509):
+  # CLIO_FS_POOL=clio_cte_shm_singlefs. No other filesystem pool.
+  - mod_name: clio_cte_shm_singlefs
+    pool_name: clio_cte_shm_singlefs
+    pool_query: local
+    pool_id: 590.0
+    next_pool_id: 568.0
+    cache_mb: 64

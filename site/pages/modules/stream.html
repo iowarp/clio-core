@@ -15,16 +15,15 @@ one place per stream, and serializes the operations that depend on it.</p>
 needs the current end, which moves whenever any node appends. Instead of a
 round trip per append to learn it, the writer stages its bytes locally and
 the stream's home places every node's appends at the end in batches.</p>
-<p>The <a href="/modules/filesystem.html">filesystem module</a> is its main
-user: every Context FS file is a stream, and the FUSE daemon sends deferred
-appends here. Nothing in the module is filesystem-specific, so any client
+<p>The <a href="/modules/hash-fs.html">hash_fs module</a> is its main
+user: every Context FS file is a stream. Nothing in the module is filesystem-specific, so any client
 that manages page blobs in a tag can use it.</p>
 
 <h2>Where it sits</h2>
 <ul>
   <li><strong>Called by</strong>: the filesystem module (size reads, raises,
-  truncates, drops and fsync), the filesystem client's <code>fsync</code>, and
-  the FUSE daemon's deferred <code>O_APPEND</code> path.</li>
+  truncates, drops and fsync) and the filesystem client's
+  <code>fsync</code>.</li>
   <li><strong>Calls</strong>: the CTE pool at <code>next_pool_id</code> for
   the stream's page blobs, the pool at <code>staging_pool_id</code> for staged
   appends, and its own containers on other nodes to ship batches.</li>
@@ -35,12 +34,12 @@ that manages page blobs in a tag can use it.</p>
   the tag id. Size operations are sent to the home by
   <code>DirectId</code>; appends and flushes run on the caller's node.</li>
   <li><strong>Page writes are not its job.</strong> Ordinary writes go
-  straight to the CTE chain from the filesystem or the FUSE daemon. The stream
+  straight to the CTE chain from the filesystem. The stream
   module writes pages only when it merges appends.</li>
 </ul>
 <p>There is no fixed stream pool id. The filesystem names the pool in its
 <code>stream_pool_id</code>; if that is unset it creates a stream pool of its
-own, as described on the <a href="/modules/filesystem.html">filesystem
+own, as described on the <a href="/modules/hash-fs.html#cte">hash_fs
 page</a>.</p>
 
 <h2>Composing it</h2>
@@ -58,8 +57,8 @@ compose:
     staging_pool_id: "561.0"            # replication: durable, uncached
     # log_path: "/mnt/nvme/$USER/clio/cte_stream_log"
 
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     next_pool_id: "568.0"
@@ -138,12 +137,9 @@ operation values are refused with <code>EINVAL</code>.</p>
 </ol>
 <p>Appends to a stream that was dropped are discarded at the home along with
 their staged bytes.</p>
-<p>The FUSE daemon chooses between this pipeline and the alternatives with
-<code>CLIO_FUSE_APPEND</code>: <code>kernel</code> (the kernel's cached size,
-the single-node default), <code>reserve</code> (<code>kReserve</code> at the
-home through the filesystem's <code>AdvanceSize</code>, then a normal write)
-or <code>deferred</code> (this pipeline, the multi-node default). See the
-<a href="/docs/context-fs/api.html">Context FS API reference</a>.</p>
+<p>The FUSE mount does not use this pipeline: it passes
+<code>O_APPEND</code> writes to the filesystem, which places them at its own
+end of file.</p>
 
 <h2>Data layout</h2>
 <dl class="notes">
@@ -231,9 +227,7 @@ base offset, bytes and the range of appends from each origin).</p>
 <h2>Behaviors worth knowing</h2>
 <ul class="checks">
   <li>An append returns once its bytes are durably staged, before it has an
-  offset. A reader sees it after a <code>kFlush</code>; the FUSE daemon
-  flushes a file's pending appends before it stats, reads or truncates the
-  file and when it publishes the file on close.</li>
+  offset. A reader sees it after a <code>kFlush</code>.</li>
   <li>A flush waits only for appends accepted before it, so later writers
   cannot starve it.</li>
   <li>Order across nodes follows the origin nodes' wall clocks. Appends from

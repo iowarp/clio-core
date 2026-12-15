@@ -61,7 +61,7 @@
 #include <thread>
 
 #include <clio_runtime/clio_runtime.h>
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/hash_fs/hash_fs_client.h>
 
 namespace {
 
@@ -175,11 +175,11 @@ int WriteSharedFile() {
     return 2;
   }
   // The filesystem pool composed in clio_config.yaml, found by name.
-  if (!clio::cte::filesystem::CLIO_CFS_CLIENT_INIT()) {
+  if (!clio::cte::hash_fs::CLIO_CFS_CLIENT_INIT()) {
     Log(role, "FAIL: no filesystem pool");
     return 2;
   }
-  clio::cte::filesystem::Client &cfs = *CLIO_CFS_CLIENT;
+  clio::cte::hash_fs::Client &cfs = *CLIO_HFS_CLIENT;
   auto *ipc = CLIO_IPC;
 
   // The namespace has real directories: creating a file under a parent that
@@ -335,11 +335,11 @@ int ReadSharedFile() {
     return 3;
   }
   // The filesystem pool composed in clio_config.yaml, found by name.
-  if (!clio::cte::filesystem::CLIO_CFS_CLIENT_INIT()) {
+  if (!clio::cte::hash_fs::CLIO_CFS_CLIENT_INIT()) {
     Log(role, "FAIL: no filesystem pool");
     return 2;
   }
-  clio::cte::filesystem::Client &cfs = *CLIO_CFS_CLIENT;
+  clio::cte::hash_fs::Client &cfs = *CLIO_HFS_CLIENT;
   auto *ipc = CLIO_IPC;
 
   // Retry the cross-node open: the shared namespace should resolve the tag the

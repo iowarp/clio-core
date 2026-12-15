@@ -95,8 +95,9 @@ jobs:
       # The macOS adapters (HDF5 VOL + macFUSE) build and test inside the
       # macos-15 job instead of a separate runner (formerly ci-adapters.yml
       # macos-adapters, a second, smaller build of the same tree on the same
-      # image). Off on PRs, which only build, as before.
-      ADAPTERS: ${{ (matrix.os == 'macos-15' && github.event_name != 'pull_request') && 'ON' || 'OFF' }}
+      # image). On for PRs as well, so the macFUSE path of the portable FUSE
+      # front end is compiled, unit-tested and mounted before merge.
+      ADAPTERS: ${{ matrix.os == 'macos-15' && 'ON' || 'OFF' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -263,6 +264,15 @@ jobs:
             eval "$(conda shell.bash hook)"
           fi
           conda activate iowarp || true
+          # The FSKit backend only mounts once macFUSE's file-system extension
+          # is enabled (normally a click in System Settings). Enable it
+          # headlessly; print what pluginkit sees so a failure is diagnosable.
+          pluginkit -mAvvv -p com.apple.fskit.fsmodule 2>&1 | head -40 || true
+          for id in $(pluginkit -mA -p com.apple.fskit.fsmodule 2>/dev/null \
+                        | grep -io 'io\.macfuse[^ (]*' | sort -u); do
+            echo "enabling FSKit module $id"
+            pluginkit -e use -i "$id" || true
+          done
           sudo mkdir -p /Volumes/cte_fuse_smoke
           sudo chown "$(whoami)" /Volumes/cte_fuse_smoke
           chmod +x CI/fuse_mount_smoke.sh

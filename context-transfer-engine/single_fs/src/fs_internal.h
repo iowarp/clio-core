@@ -62,9 +62,9 @@ struct Fs::InodeEnt {
   size_t bytes = 0;        ///< what this entry is charged
   u64 dirty_gen = 0;       ///< bumped at each change (write-back commits it)
   /** A flush of this file's acknowledged writes failed (a full store): the
-   *  errno every later fsync and close reports, so the loss is never
-   *  silent -- the store hands its sticky error out only once (#1447).
-   *  Cleared when the file is truncated to empty. */
+   *  errno the next fsync or close reports, once, as Linux reports a
+   *  writeback error (#1447); also cleared when the file is truncated to
+   *  empty. */
   int data_err = 0;
   /** Pages [ul_first, ul_last] were put since the last close landed them
    *  (ul_any): a put into the shm cache returns before its flush lands. */
