@@ -324,6 +324,15 @@ class Array {
   size_t OverwriteAll(clio::run::u32 seed_base);
 
   /**
+   * Overwrite one recorded block in place with a new pattern, recording the
+   * new seed if the array took it.
+   * @param i index of the recorded block (in write order)
+   * @param seed the new pattern seed
+   * @return true if the write succeeded
+   */
+  bool OverwriteOne(size_t i, clio::run::u32 seed);
+
+  /**
    * Read back every recorded block.
    * @param what label for the log
    * @return blocks that failed to read or mismatched
@@ -433,6 +442,31 @@ inline size_t Array::OverwriteAll(clio::run::u32 seed_base) {
     CLIO_IPC->FreeBuffer(buf);
   }
   return refused;
+}
+
+inline bool Array::OverwriteOne(size_t i, clio::run::u32 seed) {
+  std::vector<bd::Block> blocks;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    if (i >= stored_.size()) return false;
+    blocks = stored_[i].blocks;
+  }
+  clio::run::priv::vector<bd::Block> wb(CTP_MALLOC);
+  for (const auto &b : blocks) wb.push_back(b);
+  const auto pat = Pattern(seed);
+  auto buf = CLIO_IPC->AllocateBuffer(kIoLen);
+  if (buf.IsNull()) return false;
+  memcpy(buf.ptr_, pat.data(), kIoLen);
+  auto w = safe_.AsyncWrite(clio::run::PoolQuery::Dynamic(), wb,
+                            buf.shm_.template Cast<void>(), kIoLen);
+  w.Wait();
+  const bool ok = w->GetReturnCode() == 0 && w->bytes_written_ == kIoLen;
+  CLIO_IPC->FreeBuffer(buf);
+  if (ok) {
+    std::lock_guard<std::mutex> g(mu_);
+    stored_[i].seed = seed;
+  }
+  return ok;
 }
 
 inline bool Array::ReadMatches(const Stored &s) {
