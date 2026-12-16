@@ -872,6 +872,9 @@ class Runtime : public clio::run::Container {
   /** Inodes being fetched here, with the newest push that arrived meanwhile
    *  (home_ == ~0u when none did). */
   std::unordered_map<clio::run::u64, InodeCacheEnt> iloading_;
+  /** Copies dropped at lease end while still in use (see RefetchLostCopy;
+   *  guarded by icache_mu_). */
+  std::unordered_set<clio::run::u64> copy_lapsed_;
 
   // ---- system records ----
   bool is_restart_ = false;           ///< set by Restart() before Create
@@ -2315,6 +2318,20 @@ class Runtime : public clio::run::Container {
    */
   bool CopyCovers(clio::run::u64 packed, clio::run::u64 end,
                   clio::run::u64 *size);
+  /**
+   * Whether a writer here should fetch the inode's copy again: the copy was
+   * dropped at its lease end while still in use (the home refuses a renewal
+   * while a push of the inode is in flight, and a dropped copy is never
+   * renewed again), this container holds no live copy and none is being
+   * fetched. Without a copy every later write pays the size round trip to
+   * the home: #1476 covers none of them. Consumes the lapse, so one write
+   * per lapse fetches.
+   * @param packed the inode
+   * @return true to fetch it (StatInode registers this container again)
+   */
+  bool RefetchLostCopy(clio::run::u64 packed);
+  /** Most lapsed copies remembered for RefetchLostCopy. */
+  static constexpr size_t kCopyLapsedMax = 4096;
   /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
