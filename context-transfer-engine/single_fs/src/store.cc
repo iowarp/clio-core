@@ -317,9 +317,10 @@ int Store::DeleteKeys(std::vector<core::MultiDelKey> *keys) {
   return rc;
 }
 
-int Store::PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src) {
+int Store::PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src,
+                   u32 flags) {
   return CoreErrno(core_.PutBlob(data_, PageName(ino, page), off, n, src,
-                                 -1.0f, nullptr, 0, PoolQuery::Local()));
+                                 -1.0f, nullptr, flags, PoolQuery::Local()));
 }
 
 int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {

@@ -211,14 +211,26 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     if (!have_lock) size_mu->unlock();
     if (rc != 0) return -rc;
   }
+  std::vector<u64> fresh;  // pages this write puts first (#1550)
+  {
+    std::unique_lock<NsMutex> g(mu_);
+    ClaimFreshPages(&g, ino, off, n, &fresh);
+  }
   size_t done = 0;
   while (done < n && rc == 0) {
     const u64 cur = off + done;
     const u64 po = cur % kPageSize;
     const size_t len = std::min<size_t>(kPageSize - po, n - done);
-    rc = store_.PutPage(ino, cur / kPageSize, po, len, buf + done);
+    const u64 page = cur / kPageSize;
+    const u32 flags =
+        std::binary_search(fresh.begin(), fresh.end(), page)
+            ? clio::cte::core::kCtePutNewBlob
+            : 0u;
+    rc = store_.PutPage(ino, page, po, len, buf + done, flags);
     if (rc == 0) done += len;
   }
+  // Before LowerHeld: an appender holding the size lock may be waiting.
+  ReleaseFreshPages(ino, &fresh);
   // The puts returned: a data sync that starts from here covers them.
   const u64 data_seq = done > 0 ? data_ops_.fetch_add(1) + 1 : 0;
   if (reserved && done < n) {
@@ -257,6 +269,42 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   }
   if (done == 0) return -(rc == 0 ? EIO : rc);
   return static_cast<std::int64_t>(done);
+}
+
+void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
+                         size_t n, std::vector<u64> *fresh) {
+  const u64 first = off / kPageSize;
+  const u64 last = (off + n - 1) / kPageSize;
+  auto busy = [&] {
+    for (u64 p = first; p <= last; ++p) {
+      if (fresh_inflight_.count({ino, p}) != 0) return true;
+    }
+    return false;
+  };
+  fresh_cv_.wait(*g, [&] { return !busy(); });
+  int rc = 0;
+  InodeEnt *e = InodeLocked(ino, &rc);
+  if (e == nullptr || !e->pages_known) return;
+  for (u64 p = first; p <= last; ++p) {
+    if (e->pages.insert(p).second) {
+      fresh->push_back(p);
+      fresh_inflight_.insert({ino, p});
+    }
+  }
+  if (e->pages.size() > kMaxKnownPages) {
+    e->pages_known = false;  // the claims above stay valid
+    e->pages.clear();
+  }
+}
+
+void Fs::ReleaseFreshPages(u64 ino, std::vector<u64> *fresh) {
+  if (fresh->empty()) return;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    for (u64 p : *fresh) fresh_inflight_.erase({ino, p});
+  }
+  fresh->clear();
+  fresh_cv_.notify_all();
 }
 
 std::int64_t Fs::Write(u64 ino, u64 off, const char *buf, size_t n) {

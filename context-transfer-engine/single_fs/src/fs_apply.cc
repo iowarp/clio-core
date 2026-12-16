@@ -145,7 +145,9 @@ int Fs::ApplyCreate(const Rec &r) {
     in.hw = (replaying_ && unclean_) ? kHwUnknown : 0;
     if (r.attr.type == kTypeSymlink) in.target = r.name2;
     in.seq = r.seq;
-    AddInodeLocked(std::move(in), 0, 1);
+    InodeEnt *ne = AddInodeLocked(std::move(in), 0, 1);
+    // A live create mints a fresh id: no page of it exists anywhere.
+    ne->pages_known = !replaying_ && r.attr.type == kTypeFile;
   }
   if (r.attr.type == kTypeDir) {
     rc = ENOENT;

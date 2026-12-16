@@ -215,6 +215,29 @@ class Fs {
   };
 
   /**
+   * Claim the pages a write of [off, off + n) puts first: pages of a file
+   * whose page set is kept (InodeEnt::pages_known) that no put has touched.
+   * Waits (on fresh_cv_) while another write's first put of one of these
+   * pages is in flight, so a claimed page's put is the first of that page
+   * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
+   * @param g the caller's hold of mu_ (released while waiting)
+   * @param ino the file
+   * @param off byte offset of the write
+   * @param n bytes written (> 0)
+   * @param fresh out: the claimed pages, ascending; each is in
+   *        fresh_inflight_ until ReleaseFreshPages
+   */
+  void ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
+                       size_t n, std::vector<u64> *fresh);
+
+  /**
+   * End the first puts claimed by ClaimFreshPages and wake their waiters.
+   * @param ino the file
+   * @param fresh the claimed pages (cleared)
+   */
+  void ReleaseFreshPages(u64 ino, std::vector<u64> *fresh);
+
+  /**
    * Make file data durable, group-committed: one data tag holds every
    * file's pages, so one sync covers every put and delete that completed
    * before it started. A caller whose operations a later-started sync
@@ -413,6 +436,10 @@ class Fs {
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
   std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
+  /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
+   *  put of that page may start until it returns (mu_). */
+  std::set<std::pair<u64, u64>> fresh_inflight_;
+  std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;
   std::vector<PendingFree> pending_frees_;

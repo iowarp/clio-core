@@ -189,9 +189,11 @@ class Store {
    * @param off offset in the page
    * @param n byte count (off + n <= kPageSize)
    * @param src the bytes
+   * @param flags put flags (kCtePutNewBlob: the page's first put)
    * @return 0 or an errno
    */
-  int PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src);
+  int PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src,
+              u32 flags = 0);
 
   /**
    * Read bytes of one page; missing bytes (a hole, or past the page's end)
