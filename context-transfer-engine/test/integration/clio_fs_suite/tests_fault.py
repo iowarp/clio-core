@@ -541,8 +541,10 @@ def t_fsync_after_owner_kill(ctx):
   ctx.check(v['ok'], f'file fsynced after the rejoin: {v}')
 
 
-def _create_storm(ctx, dirs, secs, tag):
+def _create_storm(ctx, dirs, secs, tag, fsync_every=0, synced=None):
   """Survivor nodes create empty files round-robin over `dirs` for `secs`.
+  With fsync_every > 0 every fsync_every-th create is fsynced, and the
+  acknowledged fsynced paths go into synced (a set).
   Returns ({writer: [path, ...]} of acknowledged creates, [hangs])."""
   stop_at = time.time() + secs
   hangs = []
@@ -551,16 +553,45 @@ def _create_storm(ctx, dirs, secs, tag):
     mine, k = [], 0
     while time.time() < stop_at:
       p = ctx.p(dirs[k % len(dirs)], f'{tag}{i}_{k}')
+      sync = fsync_every > 0 and k % fsync_every == fsync_every - 1
       r = ctx.a(i).call('write_file', timeout=OP_DEADLINE, path=p, size=0,
-                        seed=0)
+                        seed=0, fsync=sync)
       if r.get('hang') or r.get('agent_dead'):
         hangs.append((i, p))
         return mine
       if r['ok']:
         mine.append(p)
+        if sync and synced is not None:
+          synced.add(p)
       k += 1
     return mine
   return writer, hangs
+
+
+def _prefix_violations(acked, missing, synced):
+  """For a backend whose durability is the journal's (single_fs, single.md
+  7.2/7.4): what a crash may NOT have lost. Each writer's creates are
+  acknowledged in order, so the survivors must be a prefix of them (no
+  create missing while a later one of the same writer survived), and no
+  create at or before that writer's last fsynced one may be missing.
+  @param acked [[path, ...] per writer] in acknowledgement order
+  @param missing paths not listed after the crash
+  @param synced acknowledged paths whose create was fsynced
+  @return [(path, why), ...] the violations
+  """
+  miss = set(missing)
+  bad = []
+  for mine in acked:
+    first_miss = next((j for j, p in enumerate(mine) if p in miss), None)
+    if first_miss is None:
+      continue
+    bad += [(p, 'survived after a lost create')
+            for p in mine[first_miss:] if p not in miss]
+    last_sync = max((j for j, p in enumerate(mine) if p in synced),
+                    default=-1)
+    bad += [(p, 'lost at or before an fsynced create')
+            for p in mine[:last_sync + 1] if p in miss]
+  return bad
 
 
 def _missing_creates(ctx, reader, dirs, acked):
@@ -626,12 +657,21 @@ def t_create_storm_crash_all(ctx):
   """Every node creates files in shared directories; every daemon and FUSE
   client is SIGKILLed mid-storm. After the restart every create that was
   acknowledged must be listed on every node (#1488: directory blocks are
-  logged as layout tails, so replay rebuilds them from tail records)."""
+  logged as layout tails, so replay rebuilds them from tail records).
+
+  single_fs acknowledges a create before its journal record is durable
+  (single.md 7.2, 7.4): a kill may lose the newest unsynced creates. There
+  every 25th create is fsynced, and the check is the durable prefix: per
+  writer, the survivors are a prefix of its acknowledged creates and reach
+  at least its last fsynced one (#1549)."""
   n = len(ctx.hosts)
   dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
   for d in dirs:
     ctx.ok(0, 'makedirs', path=ctx.p(d))
-  w, _ = _create_storm(ctx, dirs, 20, 's')
+  prefix = ctx.cl.fs_backend in ('single_fs', 'shm_single')
+  synced = set()
+  w, _ = _create_storm(ctx, dirs, 20, 's', fsync_every=25 if prefix else 0,
+                       synced=synced)
 
   def killer(_):
     time.sleep(10)
@@ -647,11 +687,21 @@ def t_create_storm_crash_all(ctx):
     acked.append(o)
   ctx.metrics['acked_creates'] = sum(len(a) for a in acked)
   ctx.check(ctx.metrics['acked_creates'] > 0, 'no create was acknowledged')
+  if prefix:
+    ctx.metrics['fsynced_creates'] = len(synced)
+    ctx.check(synced, 'no fsynced create was acknowledged')
   restart_cluster(ctx, crash=True)
   for reader in range(n):
     miss = _missing_creates(ctx, reader, dirs, acked)
-    ctx.check(not miss, f'{len(miss)} acknowledged creates missing on node '
-                        f'{reader} after the crash, e.g. {miss[:3]}')
+    if not prefix:
+      ctx.check(not miss, f'{len(miss)} acknowledged creates missing on '
+                          f'node {reader} after the crash, e.g. {miss[:3]}')
+      continue
+    ctx.metrics[f'lost_unsynced_node{reader}'] = len(miss)
+    bad = _prefix_violations(acked, miss, synced)
+    ctx.check(not bad, f'{len(bad)} creates outside the durable prefix on '
+                       f'node {reader} after the crash ({len(miss)} lost), '
+                       f'e.g. {bad[:3]}')
 
 
 @test('fuse_client_crash', 'fault', min_nodes=1, redeploy_after=True,

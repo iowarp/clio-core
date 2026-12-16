@@ -63,7 +63,14 @@
 
 #include <fuse3/fuse_lowlevel.h>
 
+#include <fcntl.h>
+
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +95,91 @@ using sfs::u64;
 std::unique_ptr<sfs::Fs> g_fs;
 double g_timeout = 3600.0;
 bool g_writeback = true;
+struct fuse_session *g_se = nullptr;  ///< for page drops (DioDropper)
+
+/**
+ * Drops the kernel's pages of a range written with O_DIRECT, on its own
+ * thread (#1548, the #1028 fix of fuse_hash/fuse_cte). The kernel drops
+ * them after a synchronous direct write but not after an asynchronous one
+ * (io_submit: generic_file_direct_write skips the second invalidation), so
+ * pages a buffered reader brought in during the write would keep the old
+ * bytes (xfstests generic/451). Its own thread: a drop can wait on a page
+ * lock the kernel holds until this write's reply, so the write waits only
+ * a bounded time for it.
+ */
+class DioDropper {
+ public:
+  /** Start the thread. */
+  void Start() {
+    run_ = true;
+    thread_ = std::thread([this] { Loop(); });
+  }
+  /** Stop the thread (pending drops are skipped). */
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      run_ = false;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+  /**
+   * Drop the pages of [off, off + len) and wait for it, at most kWaitMs.
+   * @param ino the inode
+   * @param off first byte
+   * @param len bytes (0: to the end of the file)
+   */
+  void DropAndWait(fuse_ino_t ino, off_t off, off_t len) {
+    std::unique_lock<std::mutex> l(mu_);
+    if (!run_) return;
+    q_.push_back(Drop{ino, off, len});
+    const u64 seq = ++queued_;
+    cv_.notify_all();
+    done_cv_.wait_for(l, std::chrono::milliseconds(kWaitMs),
+                      [&] { return done_ >= seq || !run_; });
+  }
+
+ private:
+  /** One range to drop. */
+  struct Drop {
+    fuse_ino_t ino;
+    off_t off;
+    off_t len;
+  };
+  /** Longest a write waits for its drop (ms). */
+  static constexpr int kWaitMs = 50;
+
+  /** Apply queued drops until Stop. */
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    while (run_) {
+      if (q_.empty()) {
+        cv_.wait(l);
+        continue;
+      }
+      const Drop d = q_.front();
+      q_.pop_front();
+      l.unlock();
+      if (g_se != nullptr) {
+        fuse_lowlevel_notify_inval_inode(g_se, d.ino, d.off, d.len);
+      }
+      l.lock();
+      ++done_;
+      done_cv_.notify_all();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  std::deque<Drop> q_;
+  u64 queued_ = 0;
+  u64 done_ = 0;
+  bool run_ = false;
+  std::thread thread_;
+};
+
+DioDropper g_dio;
 
 /** An unsigned environment value, or `def`. */
 unsigned long EnvUl(const char *name, unsigned long def) {
@@ -408,6 +500,12 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size,
     fuse_reply_err(req, static_cast<int>(-n));
     return;
   }
+  // An O_DIRECT write (not the kernel's writeback of its own pages): drop
+  // the range's pages after the bytes are stored, before the reply, so a
+  // read that raced the write goes back to the store (#1548).
+  if (n > 0 && !fi->writepage && (fi->flags & O_DIRECT) != 0) {
+    g_dio.DropAndWait(ino, append ? 0 : off, append ? 0 : n);
+  }
   fuse_reply_write(req, static_cast<size_t>(n));
 }
 
@@ -711,6 +809,8 @@ int MainWithHook(int argc, char *argv[], unsigned max_threads,
   if (se != nullptr && fuse_set_signal_handlers(se) == 0) {
     if (fuse_session_mount(se, opts.mountpoint) == 0) {
       fuse_daemonize(opts.foreground);
+      g_se = se;
+      g_dio.Start();
       if (opts.singlethread) {
         rc = fuse_session_loop(se);
       } else {
@@ -720,6 +820,8 @@ int MainWithHook(int argc, char *argv[], unsigned max_threads,
         config.max_idle_threads = max_threads > 0 ? max_threads : 10;
         rc = fuse_session_loop_mt(se, &config);
       }
+      g_dio.Stop();
+      g_se = nullptr;
       fuse_session_unmount(se);
     }
     fuse_remove_signal_handlers(se);
