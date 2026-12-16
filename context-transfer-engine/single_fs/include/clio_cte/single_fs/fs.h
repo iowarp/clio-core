@@ -216,7 +216,7 @@ class Fs {
 
   /**
    * Claim the pages a write of [off, off + n) puts first: pages of a file
-   * whose page set is kept (InodeEnt::pages_known) that no put has touched.
+   * this mount created (ino >= fresh_floor_) that no put has touched.
    * Waits (on fresh_cv_) while another write's first put of one of these
    * pages is in flight, so a claimed page's put is the first of that page
    * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
@@ -439,6 +439,16 @@ class Fs {
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
    *  put of that page may start until it returns (mu_). */
   std::set<std::pair<u64, u64>> fresh_inflight_;
+  /** The first inode id this mount minted (set after recovery): ids are
+   *  never reused, not even after a crash, so no page of an inode at or
+   *  past it exists anywhere but where this mount put it (#1550). */
+  u64 fresh_floor_ = ~0ull;
+  /** Pages this mount put, per inode at or past fresh_floor_ (mu_). Kept
+   *  apart from InodeEnt, which the cache may evict mid-write. */
+  std::unordered_map<u64, std::unordered_set<u64>> put_pages_;
+  /** Inodes past fresh_floor_ whose page set outgrew kMaxTrackedPages: their
+   *  pages are no longer vouched for (mu_). */
+  std::unordered_set<u64> untracked_pages_;
   std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;

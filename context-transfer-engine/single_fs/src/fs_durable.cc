@@ -192,6 +192,12 @@ int Fs::Mount() {
     HLOG(kError, "single_fs {}: recovery failed: {}", opt_.name, rc);
     return rc;
   }
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    fresh_floor_ = next_ino_;  // every id from here on is this mount's
+    put_pages_.clear();
+    untracked_pages_.clear();
+  }
   stop_ = false;
   reaper_stop_ = false;
   thread_ = std::thread([this] { Loop(); });

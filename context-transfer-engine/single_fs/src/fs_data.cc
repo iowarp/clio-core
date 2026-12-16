@@ -271,6 +271,9 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   return static_cast<std::int64_t>(done);
 }
 
+/** A file's put pages stop being tracked past this many (64 GiB). */
+constexpr size_t kMaxTrackedPages = 1u << 16;
+
 void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
                          size_t n, std::vector<u64> *fresh) {
   const u64 first = off / kPageSize;
@@ -282,18 +285,17 @@ void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
     return false;
   };
   fresh_cv_.wait(*g, [&] { return !busy(); });
-  int rc = 0;
-  InodeEnt *e = InodeLocked(ino, &rc);
-  if (e == nullptr || !e->pages_known) return;
+  if (ino < fresh_floor_ || untracked_pages_.count(ino) != 0) return;
+  std::unordered_set<u64> &pages = put_pages_[ino];
   for (u64 p = first; p <= last; ++p) {
-    if (e->pages.insert(p).second) {
+    if (pages.insert(p).second) {
       fresh->push_back(p);
       fresh_inflight_.insert({ino, p});
     }
   }
-  if (e->pages.size() > kMaxKnownPages) {
-    e->pages_known = false;  // the claims above stay valid
-    e->pages.clear();
+  if (pages.size() > kMaxTrackedPages) {
+    untracked_pages_.insert(ino);  // the claims above stay valid
+    put_pages_.erase(ino);
   }
 }
 

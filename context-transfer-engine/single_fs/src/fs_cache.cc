@@ -262,6 +262,8 @@ void Fs::DropFreedLocked(u64 ino, u64 seq) {
     inodes_.erase(it);
   }
   dirty_inodes_.erase(ino);
+  put_pages_.erase(ino);
+  untracked_pages_.erase(ino);
   freeing_.insert(ino);
   orphans_.erase(ino);
   pending_frees_.push_back(std::move(pf));

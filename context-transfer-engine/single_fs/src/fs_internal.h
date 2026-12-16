@@ -43,7 +43,6 @@
 #include <ctime>
 #include <list>
 #include <mutex>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -71,14 +70,6 @@ struct Fs::InodeEnt {
   /** Fs::data_ops_ after this file's last write: its data is durable once
    *  a data sync that started at or after it succeeded (data_synced_). */
   u64 data_seq = 0;
-  /** Every page this file was ever given is in `pages`: the file was
-   *  created by this mount (inode ids are never reused, not even after a
-   *  crash), so a page not in the set exists nowhere and its first put may
-   *  tell the store so (kCtePutNewBlob, #1550). False for an inode loaded
-   *  or replayed from the store, and once the set outgrows kMaxKnownPages.
-   *  Guarded by mu_. */
-  bool pages_known = false;
-  std::unordered_set<u64> pages;  ///< pages put or being put (mu_)
 };
 
 /** A file's page set stops being kept past this many pages (64 GiB). */
