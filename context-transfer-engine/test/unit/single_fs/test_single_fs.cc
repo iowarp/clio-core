@@ -85,6 +85,13 @@ bool UseShmCache() {
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
+/**
+ * Bytes the kill phase may ledger across all of its rounds before it
+ * switches to small files. The rounds never delete what they keep and the
+ * runtime's tier is 512 MB: unbounded, a runner with cheap fsyncs filled it
+ * by the fourth round and fsync rightly answered ENOSPC (#1542).
+ */
+constexpr u64 kKillDataBudget = 128ull << 20;
 
 /** Deterministic bytes of file `seed`. */
 std::string Pattern(size_t n, int seed) {
@@ -481,9 +488,28 @@ void PhaseEvict() {
 // ---- phase: kill (the daemon dies mid-workload) ----
 
 /**
+ * Sum the sizes of every file the ledger recorded as fsynced (an upper bound
+ * on what the kill rounds keep in the store; renames and unlinks ignored).
+ * @param ledger path of the ledger
+ * @return bytes ledgered
+ */
+u64 LedgerBytes(const std::string &ledger) {
+  std::ifstream in(ledger);
+  std::string line;
+  u64 total = 0;
+  while (std::getline(in, line)) {
+    if (line.compare(0, 2, "w ") != 0) continue;
+    total += std::stoull(line.substr(line.rfind(' ') + 1));
+  }
+  return total;
+}
+
+/**
  * Loop forever: create files, write them, fsync, and append the name to the
  * ledger only after the fsync returned. Some files are renamed and unlinked
- * (also ledgered after an fsync of the directory).
+ * (also ledgered after an fsync of the directory). Past kKillDataBudget
+ * the files are small: the pace of creates, fsyncs, renames and unlinks
+ * stays, the data the store must hold stops growing.
  */
 void PhaseKillWork() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
@@ -499,15 +525,28 @@ void PhaseKillWork() {
   CHK(d != 0);
   // Names are unique per run (a later round must not collide).
   const std::string pre = "f" + std::to_string(getpid()) + "_";
+  u64 written = LedgerBytes(ledger);  // by this child and earlier rounds
   for (int i = 0;; ++i) {
     const std::string name = pre + std::to_string(i);
     const u64 ino = Make(f, d, name, sfs::kTypeFile);
     CHK(ino != 0);
-    const std::string v = Pattern(1000 + (i * 7919) % 300000, i);
+    const size_t spread = written < kKillDataBudget ? 300000 : 4000;
+    const std::string v = Pattern(1000 + (i * 7919) % spread, i);
     CHK(f.Open(ino, O_RDWR) == 0);
     CHK(f.Write(ino, 0, v.data(), v.size()) ==
         static_cast<std::int64_t>(v.size()));
-    CHK(f.Fsync(ino) == 0);
+    {
+      const int frc = f.Fsync(ino);
+      if (frc != 0) {
+        fprintf(stderr, "kill work: fsync of %s (%zu bytes, file %d, %llu "
+                "bytes ledgered so far) failed: %d (%s)\n",
+                name.c_str(), v.size(), i,
+                static_cast<unsigned long long>(written), frc,
+                strerror(frc));
+      }
+      CHK(frc == 0);
+    }
+    written += v.size();
     f.Release(ino);
     std::ofstream(ledger, std::ios::app)
         << "w " << name << " " << i << " " << v.size() << "\n"
