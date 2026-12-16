@@ -434,7 +434,7 @@ TEST_CASE("safe_bdev_stress_write_lands_during_rebuild",
   // Overwrite every block while the rebuild runs, each held back by the
   // test delay: whichever rebuild pass they straddle, they land on stripes
   // the rebuild already passed.
-  setenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS", "1500", 1);
+  ctp::SystemInfo::Setenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS", "1500", 1);
   std::atomic<size_t> refused{0};
   std::vector<std::thread> writers;
   for (size_t i = 0; i < 40; ++i) {
@@ -447,7 +447,7 @@ TEST_CASE("safe_bdev_stress_write_lands_during_rebuild",
   std::this_thread::sleep_for(100ms);  // every overwrite is in its delay
   const clio::run::u32 rc = a.Recover(d1, fresh);
   for (auto &th : writers) th.join();
-  unsetenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS");
+  ctp::SystemInfo::Unsetenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS");
   REQUIRE(rc == 0);
   REQUIRE(refused.load() == 0);
   REQUIRE(a.VerifyAll("after writes that straddled a rebuild") == 0);
