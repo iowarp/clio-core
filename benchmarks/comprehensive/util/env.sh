@@ -19,7 +19,12 @@ node_dir() { echo "/mnt/$1/$USER/$2"; }
 mpirun_hosts() {  # nodes(space list) ppn cmd...
   local hosts="$1" ppn=$2; shift 2
   local n; n=$(wc -w <<< "$hosts")
+  # PRRTE's session dirs default to /tmp on every node: keep them node-local
+  # on NVMe (Ares root partitions fill up; /tmp is off limits).
+  local pt=${PRTE_TMPDIR_BASE:-/mnt/nvme/$USER/prte} h
+  for h in $hosts; do ssh -n -o BatchMode=yes "$h" "mkdir -p $pt"; done
   "$MPI_HOME/bin/mpiexec" --prtemca prte_launch_agent "$PRTED" \
+    --prtemca prte_tmpdir_base "$pt" --prtemca prte_silence_shared_fs 1 \
     -n $((n * ppn)) --map-by "ppr:${ppn}:node" \
     --host "$(for h in $hosts; do printf '%s:%s,' "$h" "$ppn"; done | sed 's/,$//')" \
     --mca btl tcp,self --mca btl_tcp_if_include $DATA_IF --mca oob_tcp_if_include $MGMT_IF \
