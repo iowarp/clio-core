@@ -1022,8 +1022,15 @@ class IpcManager {
    *  already died. Wall clock, so values from different nodes compare.
    *  Readable from any thread. */
   u64 LastLivenessChangeNs() const {
-    return last_liveness_change_ns_.load(std::memory_order_acquire);
+    return std::max(last_liveness_change_ns_.load(std::memory_order_acquire),
+                    ended_heard_ns_.load(std::memory_order_acquire));
   }
+  /**
+   * LastLivenessChangeNs as an age on this node's clock, so a caller on
+   * another node can place it on its own (#1494).
+   * @return nanoseconds since then; ~0 when no peer was ever lost
+   */
+  u64 LivenessAgeNs() const;
 
   /**
    * Get the SWIM node state for a node
@@ -1955,7 +1962,22 @@ class IpcManager {
   std::atomic<u64> server_generation_{0};
   /** Last incarnation seen per peer node (NotePeerIncarnation). */
   std::mutex peer_inc_mu_;
-  std::unordered_map<u64, u64> peer_inc_;
+  /** A peer's runtime process, as its own messages identify it. */
+  struct PeerProcess {
+    u64 incarnation = 0;  ///< its server generation
+    u64 heard_ns = 0;     ///< wall ns of the last message IT stamped
+  };
+  std::unordered_map<u64, PeerProcess> peer_inc_;
+  /**
+   * The latest wall ns a peer process that has since been replaced by
+   * another was last heard from: it died, with what it held unsynced,
+   * whether or not it was ever declared dead (one that restarts inside the
+   * failure detector's silence window never is, and fsync reported its
+   * lost bytes durable, #1561). Raised under peer_inc_mu_, before the new
+   * incarnation is visible: whoever handles a message of the new process --
+   * the reply that completes an fsync's SyncTag included -- already sees it.
+   */
+  std::atomic<u64> ended_heard_ns_{0};
 
   // The worker task queues (multi-lane queue)
   ctp::ipc::FullPtr<TaskQueue> worker_queues_;
@@ -2286,7 +2308,8 @@ class IpcManager {
    * Settle a held death verdict when `node_id` turns out to have restarted
    * (#1440): a verdict about the incarnation that ended was a real death
    * and stays counted, at the time that process was last heard from; a
-   * verdict about the new process is left for its rejoin to settle.
+   * verdict about the new process is left for its rejoin to settle. (The
+   * death itself is counted by ended_heard_ns_, verdict or not.)
    * @param node_id the peer
    * @param incarnation the incarnation that ended
    */

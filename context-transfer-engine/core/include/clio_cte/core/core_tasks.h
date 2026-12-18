@@ -6487,6 +6487,13 @@ struct SyncTagTask : public clio::run::Task {
     if (replica->liveness_age_ns_ < liveness_age_ns_) {
       liveness_age_ns_ = replica->liveness_age_ns_;
     }
+    // This runtime may have learned only from this very reply that its
+    // sender restarted, after every container (the sender included, which
+    // knows nothing of its old process) had stamped its answer.
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc != nullptr) {
+      liveness_age_ns_ = std::min(liveness_age_ns_, ipc->LivenessAgeNs());
+    }
   }
 };
 
