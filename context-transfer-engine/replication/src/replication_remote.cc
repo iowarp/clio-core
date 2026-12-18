@@ -102,13 +102,20 @@ clio::run::TaskResume Runtime::InvalidateCachedEverywhere(TagId tag,
 }
 
 void Runtime::NoteHandoff(clio::run::u32 owner, const TagId &tag,
-                          const std::string &name, bool deleted) {
+                          const std::string &name, bool deleted, bool meta,
+                          clio::run::u64 end) {
   std::lock_guard<std::mutex> g(handoff_mu_);
   const std::string key = std::to_string(tag.major_) + "." +
                           std::to_string(tag.minor_) + "." + name;
-  handoff_[owner][key] = HandoffEntry{tag, name, deleted, ++handoff_seq_,
-                                      clio::cte::core::GetWallTimeNs()};
-  LogHandoff(kHandoffNote, owner, handoff_[owner][key]);
+  auto &entries = handoff_[owner];
+  auto it = entries.find(key);
+  // Bytes written here by earlier changes of the same absence count too.
+  if (it != entries.end() && !it->second.deleted_ && end != ~0ull) {
+    end = std::max(end, it->second.cover_);
+  }
+  entries[key] = HandoffEntry{tag, name, deleted, ++handoff_seq_,
+                              clio::cte::core::GetWallTimeNs(), meta, end};
+  LogHandoff(kHandoffNote, owner, entries[key]);
 }
 
 namespace {
@@ -447,7 +454,10 @@ clio::run::TaskResume Runtime::PutBlob(
     task->context_.op_flags_ |= Context::kShadowCopy;
     CLIO_CO_AWAIT(PutBlobLocal(task));
     if (failover && task->GetReturnCode() == 0) {
-      NoteHandoff(owner, tag, name, false);
+      clio::run::u64 lo = 0, end = 0;
+      clio::cte::core::BlobRequestRange(*task, &lo, &end);
+      NoteHandoff(owner, tag, name, false,
+                  (task->context_.op_flags_ & Context::kMetaBlob) != 0, end);
       CLIO_CO_AWAIT(InvalidateCachedEverywhere(tag, name));
     }
     CLIO_CO_RETURN;
@@ -455,6 +465,15 @@ clio::run::TaskResume Runtime::PutBlob(
   // This container owns the blob: after a restart, the stand-in's copy of
   // it lands first.
   CLIO_CO_AWAIT(AwaitHandback(task->context_));
+  if (OwedRound() &&
+      (task->context_.op_flags_ & Context::kHandoffPush) == 0) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwedPut(task, &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   const bool handoff_push =
       (task->context_.op_flags_ & Context::kHandoffPush) != 0;
   // A hand-back push older than a change this owner took itself since it
@@ -463,7 +482,9 @@ clio::run::TaskResume Runtime::PutBlob(
   const clio::run::u64 push_age = task->context_.generation_;
   const clio::run::u64 push_off = task->offset_;
   clio::run::u64 newer_by_ns = 0;
-  if (handoff_push && OwnerWroteAfter(tag, name, push_age, &newer_by_ns)) {
+  if (handoff_push &&
+      (OwnerWroteAfter(tag, name, push_age, &newer_by_ns) ||
+       HandbackSuperseded(tag, name, push_age))) {
     LogHandback(tag, name, push_off, push_age, true, newer_by_ns);
     task->SetReturnCode(kHandoffStaleRc);
     CLIO_CO_RETURN;
@@ -528,6 +549,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     (owner == container_id_ ? owned : foreign)++;
   }
   if (owned > 0 && foreign > 0) all_here = false;
+  // Some of this container's records may still be owed by a stand-in: one
+  // by one, so PutBlob holds just those (#1564).
+  if (owned > 0 && OwedRound()) all_here = false;
   if (!all_here) {
     task->num_ok_ = 0;
     task->first_rc_ = 0;
@@ -577,7 +601,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     const clio::run::u32 rec_owner = OwnerOf(desc.tag_id_, desc.blob_name_);
     if (rec_owner != container_id_) {
       // Standing in for a dead owner: always hand back (#1130).
-      NoteHandoff(rec_owner, desc.tag_id_, desc.blob_name_, false);
+      NoteHandoff(rec_owner, desc.tag_id_, desc.blob_name_, false,
+                  (task->context_.op_flags_ & Context::kMetaBlob) != 0,
+                  desc.offset_ + desc.size_);
       continue;
     }
     NoteOwnerWrite(desc.tag_id_, desc.blob_name_);
@@ -610,6 +636,7 @@ clio::run::TaskResume Runtime::DelBlob(
     CLIO_CO_RETURN;
   }
   NoteOwnerWrite(tag, name);
+  DropOwed(tag, name);
   if (config_.remote_copies_ <= 0) CLIO_CO_RETURN;
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
@@ -628,6 +655,18 @@ clio::run::TaskResume Runtime::TruncateBlob(
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
   const clio::run::u64 new_size = task->new_size_;
+  if (OwedRound() && OwnerOf(tag, name) == container_id_) {
+    if (new_size == 0) {
+      DropOwed(tag, name);
+    } else {
+      bool lost = false;
+      CLIO_CO_AWAIT(AwaitOwed(tag, name, OwedOp(), &lost));
+      if (lost) {
+        task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+        CLIO_CO_RETURN;
+      }
+    }
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
@@ -840,6 +879,12 @@ clio::run::TaskResume Runtime::AwaitHandback(const Context &ctx) {
 clio::run::TaskResume Runtime::HandoffPull(
     clio::run::shared_ptr<HandoffPullTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->list_only_ != 0) {
+    task->owed_ =
+        clio::run::priv::string(CTP_MALLOC, ListOwedTo(task->owner_));
+    task->return_code_ = 0;
+    CLIO_CO_RETURN;
+  }
   {
     // Test hook: answer a returning owner's pull this many ms late, so a
     // test can hold a live peer past the owner's bounded wait (#1285).
@@ -860,6 +905,7 @@ clio::run::TaskResume Runtime::HandoffPull(
   clio::run::u32 pushed = 0;
   CLIO_CO_AWAIT(PushHandoff(task->owner_, &pushed));
   task->pushed_ = pushed;
+  task->owed_ = clio::run::priv::string(CTP_MALLOC, ListOwedTo(task->owner_));
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -898,6 +944,11 @@ clio::run::TaskResume Runtime::HandoffSweep(
     clio::run::shared_ptr<HandoffSweepTask> &task) {
   CLIO_TASK_BODY_BEGIN
   SettlePendingPulls();
+  NoteStandIns();
+  if (OwedRound()) {
+    std::lock_guard<std::mutex> g(owed_mu_);
+    StepOwedLocked();
+  }
   std::vector<clio::run::u32> owners;
   {
     std::lock_guard<std::mutex> g(handoff_mu_);

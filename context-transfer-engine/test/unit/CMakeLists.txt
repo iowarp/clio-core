@@ -1110,6 +1110,24 @@ set_tests_properties(
         LABELS "unit;replicas;cte"
         ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
 )
+
+# What a returning owner waits for (#1564). Rules only, no runtime.
+add_executable(test_owed_blobs test_owed_blobs.cc)
+target_include_directories(test_owed_blobs PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_owed_blobs
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio_cte_core_client
+)
+add_test(NAME cte_owed_blobs COMMAND test_owed_blobs)
+set_tests_properties(cte_owed_blobs PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;replication;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+)
 endif()  # TARGET clio_cte_replication_client
 
 # Compressor interposition (issue #886). Gated on the module (build with
