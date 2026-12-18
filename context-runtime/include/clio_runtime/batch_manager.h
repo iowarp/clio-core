@@ -116,6 +116,21 @@ class BatchManager {
   /** Build the aggregate for a flushed group and submit it to run. */
   void BuildAndSubmit(Worker *worker, const GroupKey &key, Group &group);
 
+  /**
+   * Let the next batch for a group key flush.
+   * @param key the group key whose batch is over
+   */
+  void ReleaseClaim(const GroupKey &key);
+
+  /**
+   * Complete batched tasks whose pool has no container here with
+   * kUnknownPoolRc, so that none of their submitters waits forever.
+   * @param worker the worker to complete them on
+   * @param members the tasks; empty on return
+   */
+  void FailMembers(Worker *worker,
+                   std::vector<clio::run::shared_ptr<Task>> &members);
+
   IpcManager *ipc_;
   std::mutex mu_;
   std::unordered_map<GroupKey, Group, GroupKeyHash> groups_;
