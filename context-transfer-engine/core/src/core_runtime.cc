@@ -8308,13 +8308,7 @@ clio::run::TaskResume Runtime::SyncTag(
     SyncTagTask *t;
     ~LivenessAgeStamp() {
       auto *ipc = CLIO_IPC;
-      const clio::run::u64 change = ipc->LastLivenessChangeNs();
-      const clio::run::u64 now = static_cast<clio::run::u64>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::system_clock::now().time_since_epoch())
-              .count());
-      t->liveness_age_ns_ =
-          change == 0 ? ~0ull : (now > change ? now - change : 0);
+      t->liveness_age_ns_ = ipc->LivenessAgeNs();
     }
   } liveness_age_stamp{task.get()};
   if (config_.performance_.fsync_deferred_) {
