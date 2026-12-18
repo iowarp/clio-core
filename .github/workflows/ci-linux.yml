@@ -490,6 +490,7 @@ jobs:
       - name: Build and test with ${{ matrix.sanitizer }}
         env:
           CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
+          CDASH_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           chmod +x CI/ci-deps.sh CI/run_sanitizers.sh
           ./CI/ci-deps.sh
