@@ -2417,6 +2417,16 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutReplace = 0x1u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePrefetchHint = 0x80000000u;
 
 /**
+ * PutBlob hint, shm cache only: the caller guarantees that no copy of this
+ * blob exists anywhere -- not below the cache, not on another node -- and
+ * that no other put of it has started. The cache may then answer every read
+ * of the blob from its own bytes (zeros where nothing was written) instead
+ * of asking the chain (#1550). A put that takes the task path has the hint
+ * stripped first, so the core never sees it.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutNewBlob = 0x40000000u;
+
+/**
  * kCtePutDroppable: this blob's bytes are EXPENDABLE -- a cache copy of data
  * that is authoritative elsewhere, which the tier may discard at any time.
  *

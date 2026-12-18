@@ -70,7 +70,7 @@ constexpr u32 kRenameExchange = 2;
 int Fs::Lookup(u64 parent, const std::string &name, Attr *out) {
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *pe = InodeLocked(parent, &rc);
   if (pe == nullptr) return rc;
@@ -87,7 +87,7 @@ int Fs::Lookup(u64 parent, const std::string &name, Attr *out) {
 }
 
 void Fs::Forget(u64 ino, u64 n) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   auto it = inodes_.find(ino);
   if (it == inodes_.end()) return;
   InodeEnt *e = it->second.get();
@@ -101,7 +101,7 @@ void Fs::Forget(u64 ino, u64 n) {
 }
 
 int Fs::GetAttr(u64 ino, Attr *out) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -116,7 +116,7 @@ int Fs::Create(u64 parent, const std::string &name, u32 type, u32 mode,
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
   if (type == kTypeSymlink && target.size() > kMaxTarget) return ENAMETOOLONG;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *pe = InodeLocked(parent, &rc);
   if (pe == nullptr) return rc;
@@ -167,7 +167,7 @@ int Fs::Create(u64 parent, const std::string &name, u32 type, u32 mode,
 int Fs::Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -200,7 +200,7 @@ int Fs::Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
 int Fs::Unlink(u64 parent, const std::string &name) {
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   BlockEnt *b = BlockForLocked(parent, name, &rc);
   if (b == nullptr) return rc;
@@ -227,7 +227,7 @@ int Fs::Unlink(u64 parent, const std::string &name) {
 int Fs::Rmdir(u64 parent, const std::string &name) {
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   BlockEnt *b = BlockForLocked(parent, name, &rc);
   if (b == nullptr) return rc;
@@ -254,7 +254,7 @@ int Fs::Rename(u64 parent, const std::string &name, u64 parent2,
   if (rc == 0) rc = CheckName(name2);
   if (rc != 0) return rc;
   if ((flags & kRenameNoReplace) && (flags & kRenameExchange)) return EINVAL;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   InodeEnt *pd = InodeLocked(parent2, &rc);
   if (pd == nullptr) return rc;
   if (pd->rec.attr.type != kTypeDir) return ENOTDIR;
@@ -307,7 +307,7 @@ int Fs::SetAttr(u64 ino, u32 mask, const Attr &in, Attr *out) {
     const int trc = TruncateFile(ino, in.size);
     if (trc != 0) return trc;
   }
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -330,7 +330,7 @@ int Fs::SetAttr(u64 ino, u32 mask, const Attr &in, Attr *out) {
 }
 
 int Fs::Readlink(u64 ino, std::string *target) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -354,7 +354,7 @@ u64 BitReverse(u64 v) {
 }  // namespace
 
 int Fs::Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(dir, &rc);
   if (e == nullptr) return rc;
@@ -404,7 +404,7 @@ int Fs::SetXattr(u64 ino, const std::string &name, const std::string &value,
                  int flags) {
   if (name.empty() || name.size() > kMaxName) return ERANGE;
   if (value.size() > kMaxXattrValue) return E2BIG;
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -421,7 +421,7 @@ int Fs::SetXattr(u64 ino, const std::string &name, const std::string &value,
 }
 
 int Fs::GetXattr(u64 ino, const std::string &name, std::string *value) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -432,7 +432,7 @@ int Fs::GetXattr(u64 ino, const std::string &name, std::string *value) {
 }
 
 int Fs::ListXattr(u64 ino, std::string *names) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -445,7 +445,7 @@ int Fs::ListXattr(u64 ino, std::string *names) {
 }
 
 int Fs::RemoveXattr(u64 ino, const std::string &name) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
@@ -460,7 +460,7 @@ int Fs::RemoveXattr(u64 ino, const std::string &name) {
 
 int Fs::Open(u64 ino, int flags) {
   {
-    std::lock_guard<std::mutex> g(mu_);
+    std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
@@ -477,7 +477,7 @@ int Fs::Open(u64 ino, int flags) {
 }
 
 void Fs::Release(u64 ino) {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   auto it = inodes_.find(ino);
   if (it == inodes_.end()) return;
   InodeEnt *e = it->second.get();

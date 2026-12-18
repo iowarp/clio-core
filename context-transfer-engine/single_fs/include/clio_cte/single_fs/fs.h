@@ -63,6 +63,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
 #include <clio_cte/single_fs/types.h>
 
@@ -174,9 +175,10 @@ class Fs {
   /** fsync / fsyncdir: the inode's data and every record changing it. */
   int Fsync(u64 ino);
   /**
-   * close of a handle that may have written: wait until the pages written
-   * since the last close landed below the shm cache, and report any write
-   * that could not be stored. Not a durable sync (fsync is).
+   * close of a handle that may have written: report a write that could not
+   * be stored, as far as known now. It neither syncs (fsync does) nor waits
+   * for buffered pages to land below the shm cache: a flush failing later
+   * is reported by fsync, or by a later close of a file with unsynced data.
    * @param ino the inode
    * @return 0, or the errno of a failed flush (ENOSPC for a full store)
    */
@@ -213,12 +215,56 @@ class Fs {
   };
 
   /**
-   * Sync a file's data and keep a failure: the store reports a failed
-   * flush once, the file reports it to every fsync and close after.
+   * Claim the pages a write of [off, off + n) puts first: pages of a file
+   * this mount created (ino >= fresh_floor_) that no put has touched.
+   * Waits (on fresh_cv_) while another write's first put of one of these
+   * pages is in flight, so a claimed page's put is the first of that page
+   * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
+   * @param g the caller's hold of mu_ (released while waiting)
    * @param ino the file
-   * @return 0 or the file's data errno
+   * @param off byte offset of the write
+   * @param n bytes written (> 0)
+   * @param fresh out: the claimed pages, ascending; each is in
+   *        fresh_inflight_ until ReleaseFreshPages
    */
-  int SyncDataSticky(u64 ino);
+  void ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
+                       size_t n, std::vector<u64> *fresh);
+
+  /**
+   * End the first puts claimed by ClaimFreshPages and wake their waiters.
+   * @param ino the file
+   * @param fresh the claimed pages (cleared)
+   */
+  void ReleaseFreshPages(u64 ino, std::vector<u64> *fresh);
+
+  /**
+   * Make file data durable, group-committed: one data tag holds every
+   * file's pages, so one sync covers every put and delete that completed
+   * before it started. A caller whose operations a later-started sync
+   * already covered returns at once.
+   * @param need data_ops_ value the caller's operations reached
+   * @param force sync even when covered (to take a pending flush error)
+   * @return 0 or the sync's errno (also left on every file with unsynced
+   *         data: a failed sync cannot say whose bytes it lost)
+   */
+  int SyncAllData(u64 need, bool force);
+
+  /**
+   * A data sync failed: every cached file with data written since the last
+   * successful sync keeps the error for its next fsync and close.
+   * @param rc the errno
+   */
+  void AttributeDataErrorLocked(int rc);
+
+  /**
+   * One past the highest page of `ino` the data tag holds, from a scan of
+   * the tag made once per mount on first need (files whose stale extent a
+   * crash left unknown).
+   * @param ino the file
+   * @param end receives the page bound (0: no page)
+   * @return 0 or EIO
+   */
+  int StoredPagesEnd(u64 ino, u64 *end);
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
@@ -242,6 +288,13 @@ class Fs {
   void DropFreedLocked(u64 ino, u64 seq);
   /** Mint a new inode id (raising the durable reservation when needed). */
   int MintInoLocked(u64 *ino);
+  /**
+   * Raise the durable inode-id reservation by kIdBlock when less than half
+   * a block is left, committing the superblock outside mu_ (the durability
+   * loop calls it each round). Without it every kIdBlock-th create synced
+   * the superblock while holding mu_, stalling every operation ~0.1-1 s.
+   */
+  void ReserveInosAhead();
   bool EvictableLocked(const InodeEnt &e) const;
 
   // ---- records (fs_apply.cc) ----
@@ -283,8 +336,17 @@ class Fs {
    * stored (only if no one changed the size since).
    */
   void LowerHeld(u64 ino, u64 expect, u64 to);
-  /** Delete/zero stored bytes in [from, hw) (hw may be kHwUnknown). */
-  int CleanStale(u64 ino, u64 from, u64 hw);
+  /**
+   * Delete/zero stored bytes in [from, hw).
+   * @param ino the file
+   * @param from first byte to clean
+   * @param hw the stale-extent bound, or kHwUnknown (then every stored page
+   *        at or past `from`, by the data tag scan and `known_end`)
+   * @param known_end bytes this mount may have stored (the size before a
+   *        shrink); bounds the cleanup when hw is unknown
+   * @return 0 or an errno
+   */
+  int CleanStale(u64 ino, u64 from, u64 hw, u64 known_end);
   /** Truncate to `size` (grow or shrink), under the size lock. */
   int TruncateFile(u64 ino, u64 size);
   /** Log that no stored byte lies at or past `size` (kRecTrim). */
@@ -310,8 +372,24 @@ class Fs {
   std::atomic<u64> reap_errors_{0};  ///< data deletions the core refused
   /** The reaper thread: deletes queued frees, outside every lock. */
   void ReapLoop();
-  /** Delete one freed inode's data and blobs, then forget it. */
-  void ReapOne(const PendingFree &pf);
+  /**
+   * Delete freed inodes' data and blobs, then forget them. Many at once: the
+   * pages and item slots of the whole batch go in few core tasks.
+   * @param batch the frees (data-only jobs delete only the data)
+   */
+  void ReapBatch(std::vector<PendingFree> *batch);
+  /**
+   * The data pages a reap job deletes.
+   * @param pf the job
+   * @param out receives (ino, 0, end); nothing when it holds no data
+   */
+  void ReapPages(const PendingFree &pf, std::vector<PageRange> *out);
+  /**
+   * The directory blocks a recovered free left (read from the store).
+   * @param ino the inode
+   * @param blocks receives its block numbers (none for a file)
+   */
+  void WalkFreedBlocks(u64 ino, std::vector<u64> *blocks);
   /** Free every orphan (recovery and unmount: no kernel reference left). */
   void FreeOrphans();
   int WaitDurable(u64 seq);
@@ -320,7 +398,7 @@ class Fs {
 
   Options opt_;
   Store store_;
-  std::mutex mu_;  ///< the namespace: maps, records, LRU
+  NsMutex mu_;  ///< the namespace: maps, records, LRU
   std::unordered_map<u64, std::unique_ptr<InodeEnt>> inodes_;
   std::unordered_map<BlockKey, std::unique_ptr<BlockEnt>, BlockKeyHash> blocks_;
   std::list<LruKey> lru_;  ///< front = most recently used
@@ -347,11 +425,31 @@ class Fs {
      *  durable: no write-back ever puts a freed file's pages). */
     bool data_queued = false;
     bool data_only = false;  ///< a reaper job for the data alone
+    /** Its data: pages [0, pages) of the shared data tag (0 for a
+     *  directory or symlink). */
+    u64 pages = 0;
+    /** The extent is not known (written before a crash, or never
+     *  loaded): the data tag scan finds it. */
+    bool pages_unknown = false;
   };
   /** Frees whose record write-back has passed (seq <= W): no write-back in
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
-  std::condition_variable rcv_;  ///< with mu_: the reaper's wakeup
+  std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
+  /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
+   *  put of that page may start until it returns (mu_). */
+  std::set<std::pair<u64, u64>> fresh_inflight_;
+  /** The first inode id this mount minted (set after recovery): ids are
+   *  never reused, not even after a crash, so no page of an inode at or
+   *  past it exists anywhere but where this mount put it (#1550). */
+  u64 fresh_floor_ = ~0ull;
+  /** Pages this mount put, per inode at or past fresh_floor_ (mu_). Kept
+   *  apart from InodeEnt, which the cache may evict mid-write. */
+  std::unordered_map<u64, std::unordered_set<u64>> put_pages_;
+  /** Inodes past fresh_floor_ whose page set outgrew kMaxTrackedPages: their
+   *  pages are no longer vouched for (mu_). */
+  std::unordered_set<u64> untracked_pages_;
+  std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;
   std::vector<PendingFree> pending_frees_;
@@ -361,7 +459,7 @@ class Fs {
   /** Inode ids below this are reserved durably (in the superblock); minting
    *  past it first raises it by kIdBlock (single.md I6). */
   u64 ino_ceiling_ = 2;
-  static constexpr u64 kIdBlock = 4096;
+  static constexpr u64 kIdBlock = 65536;
 
   // durability thread
   std::mutex dmu_;  ///< serializes flush/write-back
@@ -384,6 +482,18 @@ class Fs {
   /** Set while Mount replays the journal: applies probe the store for
    *  items a record creates (live creates mint fresh ids, so never do). */
   bool replaying_ = false;
+
+  // file data durability (one shared data tag)
+  /** Data puts/deletes completed (bumped after each returns). */
+  std::atomic<u64> data_ops_{0};
+  /** data_ops_ when the last successful data sync started. */
+  std::atomic<u64> data_synced_{0};
+  std::mutex sync_mu_;  ///< one data sync at a time (group commit)
+  /** Per-page cleanup: ino -> one past its highest stored page, scanned
+   *  once per mount on first need (px_mu_). */
+  std::mutex px_mu_;
+  bool px_built_ = false;
+  std::unordered_map<u64, u64> px_ends_;
 };
 
 }  // namespace clio::cte::single_fs
