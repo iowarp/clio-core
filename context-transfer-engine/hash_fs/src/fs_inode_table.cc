@@ -2808,6 +2808,15 @@ void Runtime::CollectInodeRenewals(
         it->second.lease_until_ms_ <= now &&
         iloading_.count(it->first) == 0) {
       BumpDirGen(it->first);
+      // Still in use when it lapsed: a writer here fetches it again
+      // (RefetchLostCopy) instead of paying the home round trip on every
+      // write until the file is opened anew.
+      if (it->second.used_since_renew_) {
+        // A hint only: past the cap forget the older ones (their writers,
+        // if any, fall back to the size round trip, as before).
+        if (copy_lapsed_.size() >= kCopyLapsedMax) copy_lapsed_.clear();
+        copy_lapsed_.insert(it->first);
+      }
       it = icache_.erase(it);
     } else {
       ++it;

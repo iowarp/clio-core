@@ -1723,6 +1723,19 @@ bool Runtime::CopyCovers(clio::run::u64 packed, clio::run::u64 end,
   return it->second.attr_.size_ >= end;
 }
 
+bool Runtime::RefetchLostCopy(clio::run::u64 packed) {
+  if (InodeOwner(packed) == container_id_) return false;
+  std::lock_guard<std::mutex> g(icache_mu_);
+  if (copy_lapsed_.count(packed) == 0) return false;
+  auto it = icache_.find(packed);
+  if (it != icache_.end() && SteadyMs() < it->second.lease_until_ms_) {
+    return false;
+  }
+  if (iloading_.count(packed) != 0) return false;
+  copy_lapsed_.erase(packed);
+  return true;
+}
+
 clio::run::TaskResume Runtime::WriteLocal(
     clio::run::shared_ptr<WriteTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -1758,6 +1771,12 @@ clio::run::TaskResume Runtime::WriteLocal(
       rc = a->GetReturnCode() == ENOENT ? EBADF : EIO;
     }
     task->new_size_ = std::max(a->old_size_, end);
+    if (rc == 0 && RefetchLostCopy(task->tag_)) {
+      // The copy lapsed under a writer: fetch it again so the next writes
+      // are covered (a stat registers this container with the home).
+      FsResp sr;
+      CLIO_CO_AWAIT(StatInode(task->tag_, sr));
+    }
   }
   task->bytes_written_ = done;
   task->return_code_ = rc;
