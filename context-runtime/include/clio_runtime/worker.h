@@ -658,7 +658,22 @@ class Worker {
    */
   void EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched);
 
+  /**
+   * Complete a task whose pool is not on this node, so it has no container to
+   * account it to. Its submitter still gets the return code; EndTask would
+   * return without completing it.
+   * @param task_ptr the task, with its return code set
+   */
+  void EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr);
+
  private:
+  /**
+   * Signal a finished task's submitter on this node (or its external client)
+   * and drop the task's reference to itself.
+   * @param task_ptr the finished task
+   */
+  void SendLocalResponse(clio::run::shared_ptr<Task> &task_ptr);
+
   /**
    * Continue processing blocked tasks that are ready to resume
    * @param force If true, process both queues regardless of iteration count

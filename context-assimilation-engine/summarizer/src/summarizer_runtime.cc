@@ -56,7 +56,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   config_ = task->GetParams();
   // CoreInterposer forwards everything we don't handle to this pool.
   interposer_next_pool_ = config_.next_pool_id_;
-  next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
+  next_client_.Set(CorePoolId());
   // A misspelled protocol must fail loudly, not quietly fall back to Ollama
   // and turn every label into an HTTP 404 against a hosted endpoint.
   if (!ParseLabelApi(config_.label_api_, target_.api_)) {
@@ -113,14 +113,7 @@ clio::run::TaskResume Runtime::Monitor(
 // LCOV_EXCL_STOP
 
 clio::cte::core::Client *Runtime::GetNextClient() {
-  // LCOV_EXCL_START: Create() always constructs next_client_ before this
-  // container can be handed a task, so the lazy branch never runs. Kept as
-  // defensive belt-and-braces (the CAE core does the same for its client).
-  if (!next_client_) {
-    next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  // LCOV_EXCL_STOP
-  return next_client_.get();
+  return next_client_.Ensure(CorePoolId());
 }
 
 // ---------------------------------------------------------------------------

@@ -146,10 +146,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   CLIO_TASK_BODY_BEGIN
   config_ = task->GetParams();
   interposer_next_pool_ = config_.next_pool_id_;  // base forwarding target
-  if (!config_.next_pool_id_.IsNull()) {
-    next_client_ =
-        std::make_unique<clio::cte::core::Client>(config_.next_pool_id_);
-  }
+  next_client_.Set(CorePoolId());
   // Compile the module scope once. A bad regex disables scoping open
   // (index everything) rather than failing the pool — config is
   // best-effort, matching LoadConfig.
@@ -227,10 +224,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 }
 
 clio::cte::core::Client *Runtime::GetNextClient() {
-  if (!next_client_) {
-    next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return next_client_.get();
+  return next_client_.Ensure(CorePoolId());
 }
 
 // ---------------------------------------------------------------------------
