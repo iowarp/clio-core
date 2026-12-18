@@ -1125,6 +1125,17 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Before an attribute lease is taken again: if it had lapsed, its container
+ * dropped this daemon from the inode's holders, so a change made since then
+ * revoked nobody here and the kernel's pages of the file may predate it.
+ * The next open drops them (g_mu held).
+ * @param l the attribute lease
+ */
+void NotePagesIfLapsedLocked(LeaseState *l) {
+  if (l->until_ms <= NowMs()) l->pages_stale = true;
+}
+
+/**
  * Hold a lease, renewing it once less than half of it is left.
  * @param table g_attr or g_ent
  * @param kind LeaseKind
@@ -1150,6 +1161,7 @@ double HoldLease(std::unordered_map<fuse_ino_t, LeaseState> *table, u32 kind,
   std::lock_guard<std::mutex> g(g_mu);
   LeaseState &l = (*table)[ino];
   if (l.epoch != *epoch || ms == 0) return 0.0;  // revoked meanwhile
+  if (table == &g_attr) NotePagesIfLapsedLocked(&l);
   l.until_ms = now + ms;
   return static_cast<double>(ms) / 1000.0;
 }
@@ -1638,6 +1650,7 @@ double AdoptAttrLeaseLocked(fuse_ino_t ino, u32 ms, u64 t0, u64 seq,
   LeaseState &l = g_attr[ino];
   *epoch = l.epoch;
   if (ms == 0 || AttrRevokedSinceLocked(ino, seq)) return 0.0;
+  NotePagesIfLapsedLocked(&l);
   l.until_ms = std::max(l.until_ms, t0 + ms);
   l.grant_seq = std::max(l.grant_seq, seq);
   return LeftLocked(l);
