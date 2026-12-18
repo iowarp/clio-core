@@ -1795,6 +1795,37 @@ void Worker::EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched) {
     return;
   }
 
+  SendLocalResponse(task_ptr);
+}
+
+void Worker::EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr) {
+  num_tasks_processed_.fetch_add(1, std::memory_order_relaxed);
+  UnbookHold(task_ptr.get());
+  if (task_ptr->SchedReservedUs() != 0.0f) {
+    ReleaseTaskReservation(task_ptr.get());
+  }
+  const bool no_reply = task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET);
+  if (!no_reply && !task_ptr->IsRemote()) {
+    SendLocalResponse(task_ptr);
+    return;
+  }
+  if (no_reply) {
+    task_ptr->ClearFlags(TASK_DATA_OWNER);
+  } else {
+    CLIO_IPC->EnqueueNetTask(task_ptr->RunFuture(),
+                             NetQueuePriority::kSendOutLatency);
+  }
+  // See break_self_cycle in EndTask.
+  task_ptr->RunFuture().GetTaskPtr() =
+      clio::run::shared_ptr<Task>::WrapNonOwning(task_ptr.get());
+}
+
+void Worker::SendLocalResponse(clio::run::shared_ptr<Task> &task_ptr) {
+  // See break_self_cycle in EndTask.
+  auto break_self_cycle = [&]() {
+    task_ptr->RunFuture().GetTaskPtr() =
+        clio::run::shared_ptr<Task>::WrapNonOwning(task_ptr.get());
+  };
   // Copy variables from future_shm to stack BEFORE any SetComplete() call
   // This prevents use-after-free since client may free future_shm after
   // SetComplete()

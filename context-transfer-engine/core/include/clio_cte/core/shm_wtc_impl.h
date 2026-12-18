@@ -1072,6 +1072,8 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
   if (name_len > kMaxBlobName) {
     return Status::kTooLong;
   }
+  const bool new_blob = (put_flags & kPutNewBlobHint) != 0;
+  put_flags &= ~kPutNewBlobHint;
   if (MdOnly() || (put_flags & ~kPerBlobPutFlags) != 0 || TierFull() ||
       HomeDown(tag_major, tag_minor, name, name_len)) {
     root_->stats_.put_miss_.fetch_add(1, std::memory_order_relaxed);
@@ -1134,8 +1136,10 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
       return Status::kNoSpace;
     }
     // Lock order is always stripe -> tag; nothing takes them the other way.
-    if (inserted && TagCreated(tag_major, tag_minor)) {
-      e->flags_ |= kComplete;  // brand-new blob of a brand-new tag
+    // A brand-new blob: of a brand-new tag, or one the caller vouches for
+    // (kPutNewBlobHint). Per blob, so a shared tag keeps it (#1550).
+    if (inserted && (new_blob || TagCreated(tag_major, tag_minor))) {
+      e->flags_ |= kComplete;
     }
     KeepCompleteLocked(e, off);
     if (need > e->size_) {
@@ -1204,6 +1208,7 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
     const BlobEntry *src = nullptr;
     BlobEntry *e = nullptr;
     u64 seq = 0;
+    u64 have = 0;  // bytes of the range the buffer holds; the rest is zeros
     bool busy = false;
     JournalScope js(me, kJKRead, kJStripe, stripe);
     {
@@ -1214,9 +1219,13 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
         e = Slot(static_cast<u32>(s));
         why = !(e->flags_ & kResident) ? &root_->stats_.miss_nonres_
                                        : &root_->stats_.miss_range_;
-        const bool whole = (e->flags_ & kComplete) != 0 && off + size <= e->size_;
+        // A complete blob also answers past its end: those bytes read as
+        // zeros, as the core's short read returns them (#1550).
+        const bool whole = (e->flags_ & kComplete) != 0;
         const bool written = off >= e->valid_lo_ && off + size <= e->valid_hi_;
         if ((e->flags_ & kResident) != 0 && (whole || written)) {
+          have = written ? size
+                         : (off >= e->size_ ? 0 : std::min(size, e->size_ - off));
           // wbegin_ only moves under this lock, so seq is stable here.
           seq = e->wbegin_.load(std::memory_order_acquire);
           busy = e->wend_.load(std::memory_order_acquire) != seq;
@@ -1242,7 +1251,8 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
     if (src == nullptr) {
       break;
     }
-    CopyOut(src, off, dst, size);
+    CopyOut(src, off, dst, have);
+    if (have < size) std::memset(dst + have, 0, size - have);
     detail::CrashPointHit(detail::kCpGetCopy);
     std::atomic_thread_fence(std::memory_order_acquire);
     const bool torn = e->wbegin_.load(std::memory_order_relaxed) != seq;

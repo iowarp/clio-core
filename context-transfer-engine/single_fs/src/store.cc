@@ -36,11 +36,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <thread>
 
 namespace clio::cte::single_fs {
 
@@ -61,8 +59,34 @@ std::string BlockName(u64 dir, u64 block, u32 slot) {
          std::to_string(slot);
 }
 
-/** Blob name of a file page. */
-std::string PageName(u64 page) { return std::to_string(page); }
+/** Blob name of a file page in the shared data tag. */
+std::string PageName(u64 ino, u64 page) {
+  return std::to_string(ino) + "." + std::to_string(page);
+}
+
+/**
+ * Parse a page blob name.
+ * @param name "<ino>.<page>"
+ * @param ino receives the inode
+ * @param page receives the page number
+ * @return false for any other name
+ */
+bool ParsePageName(const std::string &name, u64 *ino, u64 *page) {
+  char *e = nullptr;
+  const unsigned long long i = std::strtoull(name.c_str(), &e, 10);
+  if (e == name.c_str() || *e != '.') return false;
+  const char *p = e + 1;
+  const unsigned long long pg = std::strtoull(p, &e, 10);
+  if (e == p || *e != '\0') return false;
+  *ino = i;
+  *page = pg;
+  return true;
+}
+
+/** Deletes at or below this many blobs go as parallel single deletes. */
+constexpr size_t kSmallDelete = 8;
+/** Blobs per MultiDelBlob task. */
+constexpr size_t kDeleteBatch = 1024;
 
 /**
  * Pick the current slot of a two-slot item: the valid one with the larger
@@ -98,7 +122,8 @@ int Store::CoreErrno(clio::run::u32 rc) {
 int Store::Open() {
   for (auto [suffix, tag] :
        {std::pair<const char *, core::TagId *>{"/meta", &meta_},
-        {"/journal", &journal_}}) {
+        {"/journal", &journal_},
+        {"/data", &data_}}) {
     auto f = core_.AsyncGetOrCreateTag(name_ + suffix, core::TagId::GetNull(),
                                        PoolQuery::Local());
     f.Wait();
@@ -182,15 +207,13 @@ int Store::WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot) {
 }
 
 void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
-  std::vector<std::string> names = {InodeName(ino, 0), InodeName(ino, 1)};
+  std::vector<core::MultiDelKey> keys = {{meta_, InodeName(ino, 0)},
+                                         {meta_, InodeName(ino, 1)}};
   for (const u64 b : dir_blocks) {
-    names.push_back(BlockName(ino, b, 0));
-    names.push_back(BlockName(ino, b, 1));
+    keys.push_back({meta_, BlockName(ino, b, 0)});
+    keys.push_back({meta_, BlockName(ino, b, 1)});
   }
-  for (const std::string &n : names) {
-    auto d = core_.AsyncDelBlob(meta_, n, PoolQuery::Local());
-    d.Wait();  // an absent slot is fine
-  }
+  (void)DeleteKeys(&keys);  // an absent slot is fine
 }
 
 int Store::SyncMeta() { return SyncTag(meta_); }
@@ -262,47 +285,72 @@ int Store::WriteSuper(const Super &s) {
   return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob);
 }
 
-int Store::DataTag(u64 ino, core::TagId *tag) {
-  {
-    std::lock_guard<std::mutex> g(tags_mu_);
-    auto it = data_tags_.find(ino);
-    if (it != data_tags_.end()) {
-      *tag = it->second;
-      return 0;
+int Store::DeleteKeys(std::vector<core::MultiDelKey> *keys) {
+  int rc = 0;
+  if (keys->size() <= kSmallDelete) {
+    std::vector<clio::run::Future<core::DelBlobTask>> futs;
+    futs.reserve(keys->size());
+    for (const auto &k : *keys) {
+      futs.push_back(core_.AsyncDelBlob(k.tag_id_, k.blob_name_,
+                                        PoolQuery::Local()));
+    }
+    for (auto &f : futs) {
+      f.Wait();
+      const clio::run::u32 drc = f->GetReturnCode();
+      if (drc != 0 && drc != 1 && rc == 0) rc = CoreErrno(drc);  // 1: absent
+    }
+    keys->clear();
+    return rc;
+  }
+  for (size_t at = 0; at < keys->size(); at += kDeleteBatch) {
+    const size_t n = std::min(kDeleteBatch, keys->size() - at);
+    std::vector<core::MultiDelKey> batch(keys->begin() + at,
+                                         keys->begin() + at + n);
+    auto f = core_.AsyncMultiDelBlob(batch, PoolQuery::Local());
+    f.Wait();
+    const int frc = f->first_rc_;
+    if (frc != 0 && frc != 1 && rc == 0) {
+      rc = CoreErrno(static_cast<clio::run::u32>(frc));
     }
   }
-  auto f = core_.AsyncGetOrCreateTag(name_ + "/d/" + std::to_string(ino),
-                                     core::TagId::GetNull(), PoolQuery::Local());
-  f.Wait();
-  if (f->GetReturnCode() != 0) return EIO;
-  std::lock_guard<std::mutex> g(tags_mu_);
-  if (data_tags_.size() >= kMaxCachedTags) data_tags_.clear();
-  data_tags_[ino] = f->tag_id_;
-  *tag = f->tag_id_;
-  return 0;
+  keys->clear();
+  return rc;
 }
 
-int Store::PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
-  return CoreErrno(core_.PutBlob(tag, PageName(page), off, n, src, -1.0f,
-                                 nullptr, 0, PoolQuery::Local()));
+int Store::PutPage(u64 ino, u64 page, u64 off, u64 n, const char *src,
+                   u32 flags) {
+  return CoreErrno(core_.PutBlob(data_, PageName(ino, page), off, n, src,
+                                 -1.0f, nullptr, flags, PoolQuery::Local()));
 }
 
 int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
+  const std::string name = PageName(ino, page);
+  // One call: the core (and the shm cache) return zeros past a blob's end.
+  const clio::run::u32 grc =
+      core_.GetBlob(data_, name, off, n, dst, 0, nullptr, PoolQuery::Local());
+  if (grc == 0) return 0;
+  if (grc != 1) return EIO;
+  return GetPageClipped(name, off, n, dst);
+}
+
+int Store::GetPageClipped(const std::string &name, u64 off, u64 n,
+                          char *dst) {
+  // rc 1 is a missing blob (a hole) or a read the core refused. The core
+  // answers a blob that holds no bytes as absent (1) to GetBlob while
+  // GetBlobSize can still report it present with size 0 (the shm cache's
+  // view), and a crash can leave such a page behind; so read only what the
+  // page stores and zero the rest, never EIO for a page that merely ends.
   clio::run::u64 bsize = 0;
   const clio::run::u32 src =
-      core_.GetBlobSize(tag, PageName(page), &bsize, PoolQuery::Local());
+      core_.GetBlobSize(data_, name, &bsize, PoolQuery::Local());
   if (src == 1) {  // a hole
     std::fill(dst, dst + n, 0);
     return 0;
   }
   if (src != 0) return EIO;
   const u64 avail = bsize > off ? std::min<u64>(n, bsize - off) : 0;
-  if (avail > 0 && core_.GetBlob(tag, PageName(page), off, avail, dst, 0,
-                                 nullptr, PoolQuery::Local()) != 0) {
+  if (avail > 0 && core_.GetBlob(data_, name, off, avail, dst, 0, nullptr,
+                                 PoolQuery::Local()) != 0) {
     return EIO;
   }
   std::fill(dst + avail, dst + n, 0);
@@ -310,100 +358,50 @@ int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
 }
 
 int Store::ZeroPageTail(u64 ino, u64 page, u64 off) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
+  const std::string name = PageName(ino, page);
   clio::run::u64 bsize = 0;
   const clio::run::u32 src =
-      core_.GetBlobSize(tag, PageName(page), &bsize, PoolQuery::Local());
+      core_.GetBlobSize(data_, name, &bsize, PoolQuery::Local());
   if (src == 1 || (src == 0 && bsize <= off)) return 0;
   if (src != 0) return EIO;
   const std::string zeros(bsize - off, '\0');
-  return CoreErrno(core_.PutBlob(tag, PageName(page), off, zeros.size(),
-                                 zeros.data(), -1.0f, nullptr, 0,
-                                 PoolQuery::Local()));
+  return CoreErrno(core_.PutBlob(data_, name, off, zeros.size(), zeros.data(),
+                                 -1.0f, nullptr, 0, PoolQuery::Local()));
 }
 
-void Store::DeletePages(u64 ino, u64 first, u64 last) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return;
-  for (u64 p = first; p < last; ++p) {
-    auto d = core_.AsyncDelBlob(tag, PageName(p), PoolQuery::Local());
-    d.Wait();  // a page never written has no blob: fine
-  }
+int Store::DeletePages(u64 ino, u64 first, u64 last) {
+  return DeletePageRanges({PageRange{ino, first, last}});
 }
 
-int Store::DeletePagesFrom(u64 ino, u64 first) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
-  auto f = core_.AsyncGetContainedBlobs(tag, PoolQuery::Local());
-  f.Wait();
-  if (f->GetReturnCode() != 0) return EIO;
-  for (const std::string &name : f->blob_names_) {
-    char *e = nullptr;
-    const unsigned long long p = std::strtoull(name.c_str(), &e, 10);
-    if (name.empty() || e == nullptr || *e != '\0' || p < first) continue;
-    auto d = core_.AsyncDelBlob(tag, name, PoolQuery::Local());
-    d.Wait();
-  }
-  return 0;
-}
-
-int Store::DeleteData(u64 ino) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
-  auto d = core_.AsyncDelTag(tag, PoolQuery::Local());
-  d.Wait();
-  const clio::run::u32 rc = d->GetReturnCode();
-  std::lock_guard<std::mutex> g(tags_mu_);
-  data_tags_.erase(ino);
-  return CoreErrno(rc);
-}
-
-int Store::SyncData(u64 ino) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
-  return SyncTag(tag);
-}
-
-int Store::LandPages(u64 ino, u64 first, u64 last) {
-  core::TagId tag;
-  if (DataTag(ino, &tag) != 0) return EIO;
-  // Fails only when landing stops making progress this long (a stuck
-  // flush), never because a large backlog is still draining.
-  constexpr auto kStall = std::chrono::seconds(30);
-  constexpr int kPollUs = 20;
-  constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
-  for (u64 pg = first; pg <= last; ++pg) {
-    const std::string name = PageName(pg);
-    auto t_progress = std::chrono::steady_clock::now();
-    clio::run::u32 seen = ~0u;
-    for (int polls = 0;; ++polls) {
-      const clio::run::u32 pending = core_.CachedPending(tag, name);
-      if (pending == 0) break;
-      if (pending < seen) {
-        seen = pending;
-        t_progress = std::chrono::steady_clock::now();
-      }
-      if (polls % kKickEveryPolls == 0) core_.KickCacheFlusher();
-      if (std::chrono::steady_clock::now() - t_progress >= kStall) return EIO;
-      std::this_thread::sleep_for(std::chrono::microseconds(kPollUs));
+int Store::DeletePageRanges(const std::vector<PageRange> &ranges) {
+  std::vector<core::MultiDelKey> keys;
+  for (const PageRange &r : ranges) {
+    for (u64 p = r.first; p < r.last; ++p) {
+      keys.push_back(core::MultiDelKey{data_, PageName(r.ino, p)});
     }
   }
-  const clio::run::u32 terr = core_.CachedTagError(tag);
-  return terr == 0 ? 0 : CoreErrno(terr);
+  return DeleteKeys(&keys);
 }
 
-int Store::ListDataInodes(std::vector<u64> *out) {
-  const std::string prefix = name_ + "/d/";
-  auto q = core_.AsyncTagQuery("^" + prefix + "[0-9]+$", 0, PoolQuery::Local());
-  q.Wait();
-  if (q->GetReturnCode() != 0) return EIO;
+int Store::ListPageEnds(std::unordered_map<u64, u64> *out) {
+  auto f = core_.AsyncGetContainedBlobs(data_, PoolQuery::Local());
+  f.Wait();
+  if (f->GetReturnCode() != 0) return EIO;
   out->clear();
-  for (const std::string &name : q->results_) {
-    if (name.compare(0, prefix.size(), prefix) != 0) continue;
-    out->push_back(std::stoull(name.substr(prefix.size())));
+  for (const std::string &name : f->blob_names_) {
+    u64 ino = 0, page = 0;
+    if (!ParsePageName(name, &ino, &page)) continue;
+    u64 &end = (*out)[ino];
+    end = std::max(end, page + 1);
   }
   return 0;
+}
+
+int Store::SyncData() { return SyncTag(data_); }
+
+int Store::PendingDataError() {
+  const clio::run::u32 rc = core_.CachedTagError(data_);
+  return rc == 0 ? 0 : CoreErrno(rc);
 }
 
 }  // namespace clio::cte::single_fs

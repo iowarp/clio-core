@@ -24,10 +24,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   HLOG(kInfo, "cache: md-only mode {} (no node-local blob data copies)",
        config_.md_only_ ? "ON" : "OFF");
   interposer_next_pool_ = config_.next_pool_id_;  // base forwarding target
-  if (!config_.next_pool_id_.IsNull()) {
-    next_client_ =
-        std::make_unique<clio::cte::core::Client>(config_.next_pool_id_);
-  }
+  next_client_.Set(CorePoolId());
+  local_client_.Set(clio::cte::core::kCtePoolId);
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -48,18 +46,11 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 }
 
 clio::cte::core::Client *Runtime::GetNextClient() {
-  if (!next_client_) {
-    next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return next_client_.get();
+  return next_client_.Ensure(CorePoolId());
 }
 
 clio::cte::core::Client *Runtime::GetLocalClient() {
-  if (!local_client_) {
-    local_client_ =
-        std::make_unique<clio::cte::core::Client>(clio::cte::core::kCtePoolId);
-  }
-  return local_client_.get();
+  return local_client_.Ensure(clio::cte::core::kCtePoolId);
 }
 
 clio::run::PoolQuery Runtime::ScheduleTask(

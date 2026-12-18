@@ -1128,6 +1128,36 @@ set_tests_properties(cte_owed_blobs PROPERTIES
     LABELS "unit;replication;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
 )
+
+# First tasks of a container arriving at once (one shared client), and tasks
+# for a pool this node does not have (failed, not dropped; force_net only: a
+# single node otherwise never reaches the send path).
+add_executable(test_first_client_race test_first_client_race.cc)
+target_include_directories(test_first_client_race PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_first_client_race
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+add_test(NAME cte_first_client_race
+    COMMAND test_first_client_race "[shared_client]")
+set_tests_properties(
+    cte_first_client_race
+    PROPERTIES
+        TIMEOUT 300
+        LABELS "unit;replicas;cte"
+        ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1"
+)
 endif()  # TARGET clio_cte_replication_client
 
 # Compressor interposition (issue #886). Gated on the module (build with
@@ -1755,6 +1785,8 @@ clio_add_force_net_test(NAME cte_bdev_leak_stress_force_net
 if(TARGET clio_cte_replication_client)
 clio_add_force_net_test(NAME cte_blob_replicas_force_net
     COMMAND test_blob_replicas ENVIRONMENT "${_cte_fn_env_data}" TIMEOUT 600)
+clio_add_force_net_test(NAME cte_first_client_race_force_net
+    COMMAND test_first_client_race ENVIRONMENT "${_cte_fn_env_data}")
 endif()
 
 # NOTE: the legacy GPU CTE tests cte_gpu_coroutine / cte_gpu_core_all /

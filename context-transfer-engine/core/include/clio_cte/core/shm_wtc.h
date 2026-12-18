@@ -94,6 +94,10 @@ inline const clio::run::PoolId kDefaultPoolId(568, 0);
  *  kCtePutDroppable). Replace/append depend on the chain's state, so a put
  *  with any other flag is refused (kMiss) and takes the task path. */
 static constexpr u32 kPerBlobPutFlags = 0x2u;
+/** Put hint (equals kCtePutNewBlob): the blob exists nowhere else and no
+ *  other put of it has started, so a put that inserts its entry marks it
+ *  kComplete. Not stored with the blob; TryPut strips it. */
+static constexpr u32 kPutNewBlobHint = 0x40000000u;
 
 /** Longest blob name the segment can hold; longer names take the task path. */
 static constexpr u32 kMaxBlobName = 200;
@@ -123,7 +127,7 @@ static constexpr u32 kFloorThreads = 16;
 static constexpr u64 kGranule = 4096;
 /** Longest gap before a put that a kComplete blob zeroes to stay complete;
  *  a longer gap drops kComplete instead (see KeepCompleteLocked). */
-static constexpr u64 kZeroGapMax = 64 * 1024;
+static constexpr u64 kZeroGapMax = 1024 * 1024;
 /** Root::data_mode_: where blob bytes live (0 = metadata only). */
 static constexpr u32 kDataBdev = 1;  /**< granules of a leased RAM bdev */
 static constexpr u32 kDataSelf = 2;  /**< granules carved from this segment */

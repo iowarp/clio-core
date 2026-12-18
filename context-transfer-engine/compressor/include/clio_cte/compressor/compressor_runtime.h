@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <thread>
 #include <vector>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/compressor/compressor_tasks.h>
 #include <clio_cte/compressor/compressor_client.h>
 #include <clio_cte/compressor/models/compression_features.h>
@@ -205,7 +206,7 @@ private:
                        char *dst, clio::run::u64 dst_cap,
                        clio::run::u64 *out_size);
 
-  std::unique_ptr<clio::cte::core::Client> core_client_;
+  clio::cte::core::SharedClient core_client_;
 
   /**
    * Create the container (Method::kCreate)

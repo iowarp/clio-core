@@ -104,6 +104,34 @@ bool OwnLocatorKeys(const clio::run::PoolId &pool, core::ShmCacheKeys *keys) {
   return true;
 }
 
+/**
+ * Wait until @p core's pool answers a task. A runtime that was just started
+ * (or restarted) listens before it has composed its pools, so a mount can
+ * look for the cache's locator before the cache's Create has run, find
+ * none, and stay on the task path for its whole life. A cache registers its
+ * locator at the start of its Create, so once the pool answers the locator
+ * is there to find. Bounded by SetupWaitSeconds(); a pool that does not
+ * answer leaves the caller on the task path, as before.
+ * @param core a client bound to the pool single_fs stores through
+ */
+void WaitPoolAnswers(core::Client *core) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(SetupWaitSeconds());
+  bool logged = false;
+  while (true) {
+    auto f = core->AsyncGetCapacity(clio::run::PoolQuery::Local());
+    f.Wait();
+    if (f->GetReturnCode() == 0) return;
+    if (std::chrono::steady_clock::now() >= deadline) return;
+    if (!logged) {
+      std::fprintf(stderr, "shm_singlefs: waiting for pool %s to be "
+                   "composed\n", core->pool_id_.ToString().c_str());
+      logged = true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+
 }  // namespace
 
 bool FindCacheKeys(core::Client *core, core::ShmCacheKeys *keys) {
@@ -115,7 +143,20 @@ bool FindCacheKeys(core::Client *core, core::ShmCacheKeys *keys) {
 bool ConnectDataCache(clio::cte::single_fs::Fs *fs) {
   core::Client *core = fs->GetStore()->Core();
   core::ShmCacheKeys keys;
-  const bool found = FindCacheKeys(core, &keys);
+  bool found = FindCacheKeys(core, &keys);
+  if (!found) {
+    // Maybe not composed yet: wait for the pool, then look again.
+    const auto t0 = std::chrono::steady_clock::now();
+    WaitPoolAnswers(core);
+    found = FindCacheKeys(core, &keys);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::fprintf(stderr, "shm_singlefs: no cache locator at first look; "
+                 "pool %s answered after %.1f ms, cache %s\n",
+                 core->pool_id_.ToString().c_str(), ms,
+                 found ? "found" : "still absent");
+  }
   const bool on = found && core->ConnectCache(keys);
   if (on) {
     std::fprintf(stderr, "shm_singlefs: data path through the shm cache "

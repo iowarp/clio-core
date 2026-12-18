@@ -36,6 +36,7 @@
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cae/core/core_tasks.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_task_stats.h>
 #include <clio_cae/core/factory/pagify.h>
 #include <clio_cae/core/factory/assimilation_ctx.h>
@@ -254,7 +255,7 @@ class Runtime : public clio::run::Container {
   clio::run::PoolId ResolveNextPoolId() const;
 
   Client client_;
-  std::shared_ptr<clio::cte::core::Client> cte_client_;
+  clio::cte::core::SharedClient cte_client_;
   /** pagify: per-tag page map, loaded once from the tag's "pagemap" blob.
    *  Keyed by tag so a pool serving several datasets keeps them apart. */
   std::map<clio::cte::core::TagId, clio::cae::core::Pagify> page_maps_;

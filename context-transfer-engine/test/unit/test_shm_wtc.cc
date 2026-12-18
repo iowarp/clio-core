@@ -1413,9 +1413,10 @@ TEST_CASE("ShmWtc - a put deep inside a new blob zeroes only short gaps",
   REQUIRE(view.TryGet(1, 1, a.data(), a.size(), 0, whole.size(), &whole[0]) ==
           wtc::Status::kOk);
   REQUIRE(whole == std::string(short_off, '\0') + x);
-  // Long gap (950000 bytes): the bytes before the put are a miss, not junk.
+  // Long gap (past kZeroGapMax): the bytes before the put are a miss, not
+  // junk.
   const std::string b = "B";
-  const clio::run::u64 long_off = 950000;
+  const clio::run::u64 long_off = wtc::kZeroGapMax + 65536;
   REQUIRE(view.TryPut(1, 1, b.data(), b.size(), long_off, x.size(), x.data(),
                       0, false) == wtc::Status::kOk);
   std::string head(4096, '\0');
@@ -1425,6 +1426,65 @@ TEST_CASE("ShmWtc - a put deep inside a new blob zeroes only short gaps",
   REQUIRE(view.TryGet(1, 1, b.data(), b.size(), long_off, back.size(),
                       &back[0]) == wtc::Status::kOk);
   REQUIRE(back == x);
+  REQUIRE(view.VerifyGranules());
+}
+
+/**
+ * #1550: a put with kPutNewBlobHint makes its blob complete even when the
+ * cache did not see the tag created (single_fs's one shared data tag), so
+ * every read of the blob -- the unwritten bytes before, between and past
+ * the puts -- is answered in-process with zeros there. Without the hint the
+ * same reads are misses.
+ */
+TEST_CASE("ShmWtc - a new-blob put is complete in a tag not created here",
+          "[cte][shm_wtc][1550]") {
+  wtc::View view;
+  FormatPrivateView(view, "newblob");
+  const std::string x = Payload(4096, 'x');
+  const std::string y = Payload(4096, 'y');
+  const std::string fresh = "fresh";
+  const clio::run::u64 off1 = 300000;  // deep in the blob, under kZeroGapMax
+  REQUIRE(view.TryPut(1, 1, fresh.data(), fresh.size(), off1, x.size(),
+                      x.data(), wtc::kPutNewBlobHint, false) ==
+          wtc::Status::kOk);
+  const clio::run::u64 off2 = 700000;  // a later put past the end
+  REQUIRE(view.TryPut(1, 1, fresh.data(), fresh.size(), off2, y.size(),
+                      y.data(), 0, false) == wtc::Status::kOk);
+  // Before the first put, between the puts, and past the end: zeros.
+  for (clio::run::u64 off : {clio::run::u64{0}, clio::run::u64{400000},
+                             off2 + 4096 - 100}) {
+    std::string got(4096, '\1');
+    REQUIRE(view.TryGet(1, 1, fresh.data(), fresh.size(), off, got.size(),
+                        &got[0]) == wtc::Status::kOk);
+    const clio::run::u64 end = off2 + y.size();
+    const size_t live = off < end ? std::min<size_t>(got.size(), end - off) : 0;
+    const std::string want =
+        (off >= off2 ? y.substr(off - off2, live) : std::string(live, '\0')) +
+        std::string(got.size() - live, '\0');
+    REQUIRE(got == want);
+  }
+  std::string back(x.size(), '\0');
+  REQUIRE(view.TryGet(1, 1, fresh.data(), fresh.size(), off1, back.size(),
+                      &back[0]) == wtc::Status::kOk);
+  REQUIRE(back == x);
+  // The hint is not stored with the blob: a plain put of it is no conflict.
+  REQUIRE(view.TryPut(1, 1, fresh.data(), fresh.size(), 0, x.size(), x.data(),
+                      0, false) == wtc::Status::kOk);
+  // No hint, tag not created here: the unwritten bytes are misses.
+  const std::string plain = "plain";
+  REQUIRE(view.TryPut(1, 1, plain.data(), plain.size(), off1, x.size(),
+                      x.data(), 0, false) == wtc::Status::kOk);
+  std::string head(4096, '\0');
+  REQUIRE(view.TryGet(1, 1, plain.data(), plain.size(), 0, head.size(),
+                      &head[0]) == wtc::Status::kMiss);
+  REQUIRE(view.TryGet(1, 1, plain.data(), plain.size(), off1 + 4096,
+                      head.size(), &head[0]) == wtc::Status::kMiss);
+  // The hint only counts when the put inserts the entry.
+  REQUIRE(view.TryPut(1, 1, plain.data(), plain.size(), off1 + 4096, x.size(),
+                      x.data(), wtc::kPutNewBlobHint, false) ==
+          wtc::Status::kOk);
+  REQUIRE(view.TryGet(1, 1, plain.data(), plain.size(), 0, head.size(),
+                      &head[0]) == wtc::Status::kMiss);
   REQUIRE(view.VerifyGranules());
 }
 

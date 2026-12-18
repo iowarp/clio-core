@@ -510,9 +510,9 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *buf, size_t size,
 }
 
 void Flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
-  // close flushes fully: a handle that may have written lands the file's
-  // data, so a write the store could not hold fails close (ENOSPC), not
-  // only a later fsync -- or nothing, if the program never calls one.
+  // close of a handle that may have written reports a write the store could
+  // not hold (ENOSPC) once it is known; it does not wait for the bytes to
+  // land, so a later failure surfaces at fsync or a later close.
   if (fi == nullptr || fi->fh != kWriterFh) {
     fuse_reply_err(req, 0);
     return;

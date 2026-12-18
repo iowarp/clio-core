@@ -12,6 +12,7 @@
 #include <string>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/cache/cache_client.h>
@@ -233,8 +234,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u32 NumCoreContainers();
 
   CacheConfig config_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
-  std::unique_ptr<clio::cte::core::Client> local_client_;
+  clio::cte::core::SharedClient next_client_;
+  clio::cte::core::SharedClient local_client_;
   std::mutex copy_busy_mu_;                  /**< guards copy_busy_ */
   std::unordered_set<std::string> copy_busy_; /**< blobs whose copy is locked */
 };

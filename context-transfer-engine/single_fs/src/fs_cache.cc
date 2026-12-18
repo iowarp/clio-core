@@ -37,6 +37,7 @@
  * memory budget (rule E: only items whose every record is written back).
  */
 
+#include <algorithm>
 #include <cerrno>
 
 #include "fs_internal.h"
@@ -175,7 +176,11 @@ void Fs::TouchLocked(BlockEnt *b, const BlockKey &k) {
 
 bool Fs::EvictableLocked(const InodeEnt &e) const {
   const u64 ino = e.rec.attr.ino;
+  // A file with unsynced data stays: a failed sync leaves its error on the
+  // cached files with unsynced data (one data tag: the sync cannot tell
+  // whose bytes it lost), and an evicted file would reload without it.
   return ino != kRootIno && e.lookups == 0 && e.opens == 0 &&
+         e.data_seq <= data_synced_.load() &&
          dirty_inodes_.count(ino) == 0 && orphans_.count(ino) == 0;
 }
 
@@ -217,8 +222,20 @@ void Fs::DropFreedLocked(u64 ino, u64 seq) {
   int lrc = 0;
   (void)InodeLocked(ino, &lrc);  // a directory's blocks are found from it
   auto it = inodes_.find(ino);
-  if (it != inodes_.end()) {
+  if (it == inodes_.end()) {
+    pf.pages_unknown = true;  // never loaded: the data tag scan finds it
+  } else {
     InodeEnt *e = it->second.get();
+    if (e->rec.attr.type == kTypeFile) {
+      // Every stored byte lies below max(size, hw) (single.md I4).
+      const InodeRec &in = e->rec;
+      if (in.hw == kHwUnknown) {
+        pf.pages_unknown = true;
+      } else {
+        const u64 end = std::max(in.hw, in.attr.size);
+        pf.pages = (end + kPageSize - 1) / kPageSize;
+      }
+    }
     if (e->rec.attr.type == kTypeDir) {
       // Its blocks: block 0 and every split descendant (all empty now).
       std::vector<std::pair<u64, u32>> todo = {{0, 0}};
@@ -245,13 +262,15 @@ void Fs::DropFreedLocked(u64 ino, u64 seq) {
     inodes_.erase(it);
   }
   dirty_inodes_.erase(ino);
+  put_pages_.erase(ino);
+  untracked_pages_.erase(ino);
   freeing_.insert(ino);
   orphans_.erase(ino);
   pending_frees_.push_back(std::move(pf));
 }
 
 size_t Fs::CachedItems() {
-  std::lock_guard<std::mutex> g(mu_);
+  std::lock_guard<NsMutex> g(mu_);
   return inodes_.size() + blocks_.size();
 }
 

@@ -60,6 +60,8 @@ namespace clio::cte::core {
 #if !CTP_IS_GPU_COMPILER
 static_assert(wtc::kPerBlobPutFlags == kCtePutDroppable,
               "the shm cache carries exactly the per-blob put flags");
+static_assert(wtc::kPutNewBlobHint == kCtePutNewBlob,
+              "the shm cache's new-blob hint is kCtePutNewBlob");
 #endif
 
 class Client : public clio::run::ContainerClient {
@@ -776,8 +778,10 @@ class Client : public clio::run::ContainerClient {
       return 0;
     }
     const Context none;
+    // The new-blob hint only means something to the cache segment.
     auto fut = AsyncPutBlob(tag_id, blob_name, offset, size, src, score,
-                            ctx != nullptr ? *ctx : none, flags, pool_query);
+                            ctx != nullptr ? *ctx : none,
+                            flags & ~kCtePutNewBlob, pool_query);
     if (fut.get() == nullptr) {
       return ENOMEM;
     }

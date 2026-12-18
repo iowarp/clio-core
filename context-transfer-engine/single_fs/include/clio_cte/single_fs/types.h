@@ -228,6 +228,12 @@ u64 NameHash(const std::string &name);
 u64 DirCookie(const std::string &name);
 
 /** The superblock: where recovery starts. */
+/** Super::layout of a filesystem with one data tag per file (before the
+ *  shared data tag): its pages are not where this version looks. */
+inline constexpr u32 kLayoutTagPerFile = 0;
+/** Super::layout: every file's pages in one shared data tag. */
+inline constexpr u32 kLayoutSharedData = 1;
+
 struct Super {
   u64 gen = 0;          ///< larger is newer
   u64 written_back = 0; ///< W: every record <= W is in its items' blobs
@@ -239,6 +245,9 @@ struct Super {
   /** Inodes freed at or before W whose blobs and data may not be deleted
    *  yet: recovery deletes them (the records freeing them may be gone). */
   std::vector<u64> frees;
+  /** Where file data lives (kLayout*); a superblock written before the
+   *  field existed decodes as kLayoutTagPerFile. */
+  u32 layout = kLayoutSharedData;
 };
 
 /**
