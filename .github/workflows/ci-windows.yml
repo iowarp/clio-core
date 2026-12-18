@@ -173,7 +173,7 @@ jobs:
             -DVCPKG_APPLOCAL_DEPS=OFF `
             -DCMAKE_BUILD_TYPE=Debug `
             -DSITE="${{ matrix.os }}" `
-            -DBUILDNAME="msvc/${{ matrix.arch }}/d" `
+            -DBUILDNAME="${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}msvc/${{ matrix.arch }}/d" `
             -DCLIO_CORE_ENABLE_RUNTIME=ON `
             -DCLIO_CORE_ENABLE_CTE=ON `
             -DCLIO_CORE_ENABLE_CAE=ON `
@@ -471,7 +471,7 @@ jobs:
             -DVCPKG_APPLOCAL_DEPS=OFF ^
             -DCMAKE_BUILD_TYPE=Debug ^
             -DSITE=${{ matrix.os }} ^
-            -DBUILDNAME=ninja/icx-2025.3 ^
+            -DBUILDNAME=${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}ninja/icx-2025.3 ^
             -DCLIO_CORE_ENABLE_RUNTIME=ON ^
             -DCLIO_CORE_ENABLE_CTE=ON ^
             -DCLIO_CORE_ENABLE_CAE=ON ^

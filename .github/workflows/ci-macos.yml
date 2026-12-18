@@ -155,7 +155,7 @@ jobs:
             -DCMAKE_AR="${AR_BIN}" \
             -DCMAKE_RANLIB="${RANLIB_BIN}" \
             -DSITE="${{ matrix.os }}" \
-            -DBUILDNAME="cnd/d" \
+            -DBUILDNAME="${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}cnd/d" \
             -DCLIO_CORE_ENABLE_COVERAGE=OFF \
             -DCLIO_CORE_ENABLE_CONDA=ON \
             -DCLIO_CORE_ENABLE_DOCKER_CI=OFF \

@@ -191,6 +191,7 @@ jobs:
           # filter, so the script excludes every other component). Unset phases
           # keep whole-build CDash coverage.
           PHASE_CDASH_KEEP: ${{ matrix.cdash_scope }}
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
           PKG_CONFIG_PATH: ${{ matrix.pkgconfig }}
         run: |
           ./CI/calculate_coverage.sh --build --run-ctest --clean --site ${{ matrix.site }}
@@ -487,6 +488,8 @@ jobs:
           bash CI/retry.sh sudo apt-get update
           bash CI/retry.sh sudo apt-get install -y clang llvm libhdf5-dev
       - name: Build and test with ${{ matrix.sanitizer }}
+        env:
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
         run: |
           chmod +x CI/ci-deps.sh CI/run_sanitizers.sh
           ./CI/ci-deps.sh
