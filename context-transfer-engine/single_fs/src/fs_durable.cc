@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <unordered_set>
 
 #ifndef _WIN32
@@ -147,8 +148,34 @@ int Fs::Format() {
   });
 }
 
+int Fs::TakeMountLock() {
+  const auto *config = CLIO_CONFIG_MANAGER;
+  // Not the pool: a cache pool and the core under it are one filesystem.
+  const std::string key =
+      std::to_string(config->GetPort()) + "." + opt_.name;
+  const int rc =
+      mount_lock_.Acquire(key, config->GetServerAddr(), kMountLockWaitMs);
+  if (rc == ENOTSUP) return 0;  // reads of holes then go to the store
+  if (rc != 0) {
+    HLOG(kError, "single_fs {}: not mounted: {}", opt_.name,
+         rc == EBUSY ? "another daemon on this node has this name mounted "
+                       "(CLIO_SINGLE_FS_NAME picks another)"
+         : rc == EREMOTE ? "the runtime is on another node"
+                         : std::strerror(rc));
+  }
+  return rc;
+}
+
 int Fs::Mount() {
   if (mounted_) return 0;
+  int rc = TakeMountLock();
+  if (rc != 0) return rc;
+  rc = MountHeld();
+  if (rc != 0) mount_lock_.Release();
+  return rc;
+}
+
+int Fs::MountHeld() {
   int rc = store_.Open();
   if (rc != 0) {
     HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
@@ -194,9 +221,7 @@ int Fs::Mount() {
   }
   {
     std::lock_guard<NsMutex> g(mu_);
-    fresh_floor_ = next_ino_;  // every id from here on is this mount's
-    put_pages_.clear();
-    untracked_pages_.clear();
+    written_.Reset(next_ino_);  // every id from here on is this mount's
   }
   stop_ = false;
   reaper_stop_ = false;
@@ -561,7 +586,7 @@ int Fs::WriteBack() {
 
 void Fs::LogStats() {
   size_t inodes = 0, blocks = 0, dirty = 0, orphans = 0, pending = 0,
-         queued = 0, freeing = 0;
+         queued = 0, freeing = 0, tracked = 0;
   {
     std::lock_guard<NsMutex> g(mu_);
     inodes = inodes_.size();
@@ -571,14 +596,15 @@ void Fs::LogStats() {
     pending = pending_frees_.size();
     queued = reap_queue_.size();
     freeing = freeing_.size();
+    tracked = written_.Pages();
   }
   HLOG(kWarning,
        "single_fs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
        "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
-       "(errors {}); W {} durable {}",
+       "(errors {}); W {} durable {}; unwritten reads {} pages tracked {}",
        opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
        pending, queued, freeing, reaped_.load(), reap_errors_.load(),
-       written_back_, durable_seq_.load());
+       written_back_, durable_seq_.load(), unwritten_reads_.load(), tracked);
 }
 
 void Fs::Loop() {
@@ -658,6 +684,7 @@ void Fs::Unmount() {
     }
   }
   mounted_ = false;
+  mount_lock_.Release();
 }
 
 }  // namespace clio::cte::single_fs
