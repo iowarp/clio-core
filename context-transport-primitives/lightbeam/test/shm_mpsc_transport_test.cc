@@ -24,9 +24,11 @@
 
 #if defined(__linux__)
 #include <signal.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <fstream>
 #include <functional>
 #endif
 
@@ -461,6 +463,19 @@ void RequireRingServesOthers(ShmMpscTransport* srv, const std::string& name,
   REQUIRE(srv->IsEmpty());
 }
 
+/** Fill and publish the claimed transfer `id` with a one-chunk message. */
+void PublishChunk(ShmMpscTransport* cli, ctp::u64 id,
+                  const std::vector<char>& msg) {
+  const size_t pos = (id % cli->num_slots_) * ctp::lbm::kShmMpscChunkSize;
+  std::memcpy(cli->ring_ + pos, msg.data(), msg.size());
+  auto& slot = cli->hdr_->xfers_[id % ctp::lbm::kShmMpscMaxXfers];
+  slot.conn_id_ = cli->conn_id_;
+  slot.xfer_off_ = static_cast<ctp::u32>(pos);
+  slot.xfer_size_ = slot.rem_size_ = static_cast<ctp::u32>(msg.size());
+  slot.rem_off_ = 0;
+  slot.ready_.store(true);
+}
+
 /** Use every slot of the ring once, from this process, which stays alive. */
 void UseEverySlot(ShmMpscTransport* srv, const std::string& name) {
   ShmMpscTransport cli;
@@ -559,14 +574,7 @@ TEST_CASE("ShmMpsc - a slow client's message is never skipped",
     if (!cli.ClientInit(name) || !cli.ClaimSlot(id)) return;
     usleep(1500000);  // longer than the 1 s after which it used to be skipped
     const std::vector<char> msg = MakePattern(100, 5);
-    const size_t pos = (id % cli.num_slots_) * ctp::lbm::kShmMpscChunkSize;
-    std::memcpy(cli.ring_ + pos, msg.data(), msg.size());
-    auto& slot = cli.hdr_->xfers_[id % ctp::lbm::kShmMpscMaxXfers];
-    slot.conn_id_ = cli.conn_id_;
-    slot.xfer_off_ = static_cast<ctp::u32>(pos);
-    slot.xfer_size_ = slot.rem_size_ = 100;
-    slot.rem_off_ = 0;
-    slot.ready_.store(true);
+    PublishChunk(&cli, id, msg);
   });
   while (srv.IsEmpty()) usleep(1000);
   std::vector<char> out;
@@ -609,7 +617,47 @@ TEST_CASE("SystemInfo - IsProcessGone", "[shm_mpsc][kill]") {
   REQUIRE(ctp::SystemInfo::IsProcessGone(getpid(), 1));
   Child c([] {});
   c.AwaitZombie();
-  REQUIRE(ctp::SystemInfo::IsProcessAlive(c.pid));  // why IsProcessAlive won't do
+  // Why IsProcessAlive is not enough:
+  REQUIRE(ctp::SystemInfo::IsProcessAlive(c.pid));
+  REQUIRE(ctp::SystemInfo::IsProcessGone(c.pid));
+}
+
+TEST_CASE("ShmMpsc - a client whose main thread ended still sends",
+          "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-main-exit";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  Child c([&] {
+    std::thread([name] {
+      ShmMpscTransport cli;
+      ctp::u64 id = 0;
+      if (!cli.ClientInit(name) || !cli.ClaimSlot(id)) _exit(1);
+      usleep(500000);  // the server looks at this claim several times
+      const std::vector<char> msg = MakePattern(100, 5);
+      PublishChunk(&cli, id, msg);
+      for (int i = 0; i < 3; ++i) cli.SendBytes(msg.data(), msg.size());
+      pause();
+    }).detach();
+    // What pthread_exit ends in, without unwinding into the test framework.
+    syscall(SYS_exit, 0);
+  });
+  while (srv.IsEmpty()) usleep(1000);
+  // /proc reports the main thread's state, a zombie's, for the whole process.
+  std::string stat;
+  for (int i = 0; i < 100 && stat.find(") Z ") == std::string::npos; ++i) {
+    usleep(1000);
+    std::getline(std::ifstream("/proc/" + std::to_string(c.pid) + "/stat"),
+                 stat);
+  }
+  REQUIRE(stat.find(") Z ") != std::string::npos);
+  REQUIRE(!ctp::SystemInfo::IsProcessGone(c.pid));
+  for (int i = 0; i < 4; ++i) {
+    std::vector<char> out;
+    REQUIRE(srv.RecvBytes(out, nullptr) == 0);
+    REQUIRE(CheckPattern(out, 100));
+  }
+  c.Kill();
+  c.AwaitZombie();
   REQUIRE(ctp::SystemInfo::IsProcessGone(c.pid));
 }
 #endif  // __linux__

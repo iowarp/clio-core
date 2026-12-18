@@ -364,7 +364,8 @@ class SystemInfo {
   /**
    * Will process `pid` never run again? Unlike !IsProcessAlive, true also for a
    * zombie (ended, but its parent has not waited for it) and, given
-   * `seen_ticks`, for a pid that now names a later process.
+   * `seen_ticks`, for a pid that now names a later process. False while any
+   * thread is left, even if the main one has ended.
    * @param pid the process
    * @param seen_ticks a GetBootTicks() value from when the process was known to
    * have existed; 0 = no such check

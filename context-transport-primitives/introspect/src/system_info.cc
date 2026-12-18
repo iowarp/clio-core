@@ -1162,17 +1162,25 @@ bool SystemInfo::IsProcessGone(int pid, unsigned long long seen_ticks) {
   if (n <= 0) return !IsProcessAlive(pid);
   buf[n] = '\0';
   // "<pid> (<name>) <state> ...": the name may hold spaces and parentheses, so
-  // count fields from its last ')'. The start time is the 20th from the state.
+  // count fields from its last ')'.
   const char *p = strrchr(buf, ')');
   if (p == nullptr || p[1] != ' ') return false;
-  p += 2;
-  if (*p == 'Z' || *p == 'X') return true;
-  for (int i = 0; i < 19 && p != nullptr; ++i) {
-    p = strchr(p, ' ');
-    if (p != nullptr) ++p;
+  const char state = p[2];
+  unsigned long long threads = 0, start_ticks = 0;
+  // 17 fields between the state and the thread count, then one more, then the
+  // start time.
+  if (sscanf(p + 3,
+             "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s "
+             "%llu %*s %llu",
+             &threads, &start_ticks) != 2) {
+    return false;
   }
-  if (seen_ticks == 0 || p == nullptr) return false;
-  return strtoull(p, nullptr, 10) > seen_ticks;
+  // The state is the main thread's. It is also 'Z' when only that thread has
+  // ended, or while a killed process still has a thread in the kernel; then the
+  // others are still counted. A thread leaves the count after it has let go of
+  // its memory, so a zombie with a count of 1 can't touch anything shared.
+  if ((state == 'Z' || state == 'X') && threads <= 1) return true;
+  return seen_ticks != 0 && start_ticks > seen_ticks;
 #else
   (void)seen_ticks;
   return false;

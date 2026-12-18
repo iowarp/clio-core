@@ -108,9 +108,11 @@ struct ShmTransportHeader {
   ctp::u64 abi_tag_;
 
   ctp::ipc::atomic<ctp::u64> connection_id_; // Next client connection id
-  ctp::ipc::atomic<ctp::u64> xfer_id_head_;  // Next xfer slot to consume
-  ctp::ipc::atomic<ctp::u64> xfer_id_tail_;  // Next xfer slot to reserve
-  int pid_;                                  // Server pid (liveness probe)
+  // The consumer writes the head and the producers the tail, so each has a
+  // cache line of its own.
+  alignas(64) ctp::ipc::atomic<ctp::u64> xfer_id_head_;  // Next to consume
+  alignas(64) ctp::ipc::atomic<ctp::u64> xfer_id_tail_;  // Next to reserve
+  alignas(64) int pid_;                      // Server pid (liveness probe)
   int tid_;                                  // Server tid (ServerInit caller)
   size_t max_capacity_;                      // Ring capacity (segment - header)
 
@@ -399,9 +401,9 @@ class ShmMpscTransport {
    * is full.
    *
    * The claim is one compare-and-swap of the slot's owner word, which holds the
-   * pid and the transfer id. Only then does xfer_id_tail_ move, and any producer
-   * that finds a claimed slot at the tail moves it, so a process killed at any
-   * point here leaves either nothing or a slot whose owner is known.
+   * pid and the transfer id. Only then does xfer_id_tail_ move, and any
+   * producer that finds a claimed slot at the tail moves it, so a process killed
+   * at any point here leaves either nothing or a slot whose owner is known.
    *
    * Public so a test can stop a process right after its claim.
    *
@@ -725,6 +727,9 @@ class ShmMpscTransport {
    * counts. A live one may be descheduled for arbitrarily long on a loaded
    * host, and skipping its chunk would lose the message and poison the
    * connection's reassembly (issue #774).
+   *
+   * A live process that is stopped (SIGSTOP, a debugger) after its claim holds
+   * up the messages behind it until it goes on; the consumer does not block.
    *
    * Limit: a pid that was already reused when this first looked at the transfer
    * reads as alive, and the transfer is then waited for until that other
