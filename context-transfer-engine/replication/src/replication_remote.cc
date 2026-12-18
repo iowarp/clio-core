@@ -140,8 +140,34 @@ void Runtime::NoteOwnerWrite(const TagId &tag, const std::string &name) {
   }
 }
 
+void Runtime::LogHandback(const TagId &tag, const std::string &name,
+                          clio::run::u64 off, clio::run::u64 age_plus_one,
+                          bool refused, clio::run::u64 newer_by_ns) {
+  // Every one of a short outage, then only doubling counts: a long outage
+  // hands back one blob per page written during it.
+  constexpr clio::run::u64 kLogFirst = 64;
+  std::atomic<clio::run::u64> &count =
+      refused ? handbacks_refused_ : handbacks_applied_;
+  const clio::run::u64 k = count.fetch_add(1) + 1;
+  if (k > kLogFirst && (k & (k - 1)) != 0) return;
+  // The change's version is its time: its age as the stand-in measured it.
+  const double age_ms =
+      age_plus_one == 0 ? -1.0 : static_cast<double>(age_plus_one - 1) / 1e6;
+  if (refused) {
+    HLOG(kWarning, "replication: REFUSED hand-back of {}.{}/{} at {}: the "
+         "stand-in changed it {} ms ago, this owner wrote it {} ms after "
+         "that ({} refused so far)", tag.major_, tag.minor_, name, off,
+         age_ms, static_cast<double>(newer_by_ns) / 1e6, k);
+  } else {
+    HLOG(kInfo, "replication: applied hand-back of {}.{}/{} at {}: changed "
+         "at the stand-in {} ms ago ({} applied so far)", tag.major_,
+         tag.minor_, name, off, age_ms, k);
+  }
+}
+
 bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
-                              clio::run::u64 age_plus_one) {
+                              clio::run::u64 age_plus_one,
+                              clio::run::u64 *newer_by_ns) {
   if (age_plus_one == 0) return false;  // unknown (replayed from the log)
   // When the stand-in's change happened, on THIS node's clock: now minus
   // its age as the stand-in measured it (PushOne). Skew-free; the push's
@@ -154,7 +180,9 @@ bool Runtime::OwnerWroteAfter(const TagId &tag, const std::string &name,
                           std::to_string(tag.minor_) + "." + name;
   std::lock_guard<std::mutex> g(owner_write_mu_);
   auto it = owner_write_ns_.find(key);
-  return it != owner_write_ns_.end() && it->second > ns;
+  if (it == owner_write_ns_.end() || it->second <= ns) return false;
+  *newer_by_ns = it->second - ns;
+  return true;
 }
 
 // ===========================================================================
@@ -432,7 +460,11 @@ clio::run::TaskResume Runtime::PutBlob(
   // A hand-back push older than a change this owner took itself since it
   // came back (a partition heals without a restart, so no hand-back gate
   // holds clients off) would roll the blob back: drop it (#1283).
-  if (handoff_push && OwnerWroteAfter(tag, name, task->context_.generation_)) {
+  const clio::run::u64 push_age = task->context_.generation_;
+  const clio::run::u64 push_off = task->offset_;
+  clio::run::u64 newer_by_ns = 0;
+  if (handoff_push && OwnerWroteAfter(tag, name, push_age, &newer_by_ns)) {
+    LogHandback(tag, name, push_off, push_age, true, newer_by_ns);
     task->SetReturnCode(kHandoffStaleRc);
     CLIO_CO_RETURN;
   }
@@ -442,6 +474,7 @@ clio::run::TaskResume Runtime::PutBlob(
   // mirroring it back would overwrite that copy with what the push read
   // before a still-running failover put finished (#1154).
   if (handoff_push) {
+    LogHandback(tag, name, push_off, push_age, false, 0);
     CLIO_CO_RETURN;
   }
   NoteOwnerWrite(tag, name);

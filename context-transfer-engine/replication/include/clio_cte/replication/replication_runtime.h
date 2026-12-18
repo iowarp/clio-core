@@ -422,6 +422,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Size of owner_write_ns_ at which the next prune pass runs
    *  (owner_write_mu_). Doubles past the live set after each pass. */
   size_t owner_write_prune_at_ = 65536;
+  /** Hand-back pushes applied / refused here (LogHandback). */
+  std::atomic<clio::run::u64> handbacks_applied_{0};
+  std::atomic<clio::run::u64> handbacks_refused_{0};
   /** Last HandoffEntry::seq_ handed out (handoff_mu_). */
   clio::run::u64 handoff_seq_ = 0;
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
@@ -539,11 +542,27 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * stand-in time): the push is then stale and is dropped.
    * @param tag blob's tag
    * @param name blob name
-   * @param ns the stand-in's change time (0 = unknown: never stale)
+   * @param age_plus_one the change's age at the stand-in, +1 (0 = unknown:
+   *        never stale)
+   * @param newer_by_ns set, when true, to how long after it this owner wrote
    * @return true if the owner's copy is newer
    */
   bool OwnerWroteAfter(const TagId &tag, const std::string &name,
-                       clio::run::u64 ns);
+                       clio::run::u64 age_plus_one,
+                       clio::run::u64 *newer_by_ns);
+  /**
+   * Log a hand-back push this owner applied or refused as stale. The
+   * stand-in counts both as handed back, so only this tells them apart.
+   * @param tag blob's tag
+   * @param name blob name
+   * @param off the pushed range's offset
+   * @param age_plus_one the change's age at the stand-in, +1 (0 = unknown)
+   * @param refused true: dropped, this owner's copy is newer
+   * @param newer_by_ns how much newer (refused only)
+   */
+  void LogHandback(const TagId &tag, const std::string &name,
+                   clio::run::u64 off, clio::run::u64 age_plus_one,
+                   bool refused, clio::run::u64 newer_by_ns);
   /**
    * Drop every node's cached copy of a blob this container just changed on
    * behalf of its dead owner: the owner tracks who holds copies, and this
