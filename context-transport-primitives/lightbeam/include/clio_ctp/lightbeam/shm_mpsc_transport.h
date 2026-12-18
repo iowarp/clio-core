@@ -37,7 +37,7 @@ namespace ctp::lbm {
 //
 // Sizing note (issue #768 deadlock): the ring holds
 // (segment / kShmMpscChunkSize) fixed slots, which bounds the number of
-// in-flight messages per direction. SendBytes()/WaitSlotFree() BLOCK when the
+// in-flight messages per direction. SendBytes()/ClaimSlot() BLOCK when the
 // ring is full (they only bail if the peer process dies). A client that issues
 // N async ops before waiting (e.g. cr_cli_cfs fires 16 AsyncAppend, cr_cli_cfs
 // rename fires 12 renames + 12 readdirs) needs the ring to hold ~N messages in
@@ -72,7 +72,12 @@ static constexpr size_t kShmMpscMaxXfers = 4096;
 // connection skipping on the consumer side).
 struct ShmXferHeader {
   ctp::u64 conn_id_;     // Producing connection's id
-  ctp::u64 producer_pid_;  // OS pid of the producing process (liveness check)
+  // Who claimed this slot, and for which transfer: pid in the low 32 bits, low
+  // 32 bits of (xfer id + 1) in the high ones; 0 = never claimed. Setting it IS
+  // the claim (ClaimSlot), so a claimed slot always has an owner whose death
+  // the consumer can see, and an owner left by the slot's previous use can't be
+  // taken for the current one (#1574).
+  ctp::ipc::atomic<ctp::u64> owner_;
   ctp::u32 xfer_off_;    // Absolute ring byte offset of this chunk's slot
   ctp::u32 xfer_size_;   // Number of bytes in this chunk
   ctp::u32 rem_off_;     // Offset of this chunk within the producer's message
@@ -80,8 +85,8 @@ struct ShmXferHeader {
   ctp::ipc::atomic<bool> ready_;  // Producer sets after memcpy; consumer clears
 
   CTP_CROSS_FUN ShmXferHeader()
-      : conn_id_(0), producer_pid_(0), xfer_off_(0), xfer_size_(0), rem_off_(0),
-        rem_size_(0) {
+      : conn_id_(0), xfer_off_(0), xfer_size_(0), rem_off_(0), rem_size_(0) {
+    owner_.store(0);
     ready_.store(false);
   }
 };
@@ -151,7 +156,7 @@ struct ShmTransportHeader {
  * revisions of this file refuse to talk instead of silently corrupting.
  */
 CTP_CROSS_FUN inline ctp::u64 ShmMpscAbiTag() {
-  constexpr ctp::u64 kMagic = 0x53484D5053433031ull;  // "SHMPSC01"
+  constexpr ctp::u64 kMagic = 0x53484D5053433032ull;  // "SHMPSC02"
   return kMagic ^ (static_cast<ctp::u64>(sizeof(ShmTransportHeader)) * 1000003ull) ^
          (static_cast<ctp::u64>(sizeof(ShmXferHeader)) * 31ull) ^
          (static_cast<ctp::u64>(kShmMpscChunkSize) << 7) ^
@@ -167,6 +172,7 @@ CTP_CROSS_FUN inline ctp::u64 ShmMpscAbiTag() {
 
 #include <cerrno>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -188,17 +194,22 @@ CTP_CROSS_FUN inline ctp::u64 ShmMpscAbiTag() {
 
 namespace ctp::lbm {
 
-// DONTWAIT: RecvBytes returns -EAGAIN immediately when nothing is in flight,
-// instead of blocking. (It still blocks once a transfer has been detected, to
-// finish receiving that message.)
+// DONTWAIT: RecvBytes returns -EAGAIN instead of blocking, both when nothing is
+// in flight and when what is in flight has not been published within
+// kShmMpscSpinUs. A worker drains the runtime's rings, so one slow or dead
+// client must not hold it (#1574).
 static constexpr ctp::u32 SHM_MPSC_DONTWAIT = 0x1;
 
-// How long the consumer waits on a not-yet-ready chunk before declaring the
-// producing connection dead and skipping it (microseconds).
-static constexpr double kShmMpscDeadXferUs = 1'000'000.0;  // 1 second
-// How long a producer waits for ring capacity / a free xfer slot before
-// re-checking that the server (consumer) process is still alive (microseconds).
+// How long a receive waits for a transfer already under way before it looks at
+// whether the sender still exists and, with DONTWAIT, returns (microseconds).
+// The copy of a chunk normally ends well within it.
+static constexpr double kShmMpscSpinUs = 20.0;
+// How often a waiting side checks that the process it waits for still exists
+// (microseconds).
 static constexpr double kShmMpscLivenessUs = 50'000.0;  // 50 ms
+// The first such check of a producer that finds the ring full comes sooner: it
+// may be a runtime worker answering a client that is gone.
+static constexpr double kShmMpscFirstLivenessUs = 1'000.0;  // 1 ms
 
 class ShmMpscTransport {
  public:
@@ -228,10 +239,24 @@ class ShmMpscTransport {
   // look-ahead lets multiple drain helpers touch it.
   struct RecvConn {
     std::vector<char> buf;
+    int pid = 0;               // the producing process
+    ctp::u64 seen_ticks = 0;   // when its first chunk was received
     ctp::u32 total = 0;
     ctp::u32 received = 0;
   };
   std::unordered_map<ctp::u64, RecvConn> recv_conns_;
+
+  // The transfer the consumer is waiting on, if any: when it was first seen
+  // unpublished, and when its owner was last found alive.
+  struct Stall {
+    bool active = false;
+    ctp::u64 xfer_id = 0;
+    ctp::u64 seen_ticks = 0;
+    ctp::Timepoint checked;
+  };
+  Stall stall_;
+  ctp::Timepoint conns_checked_;  // last DropDeadConns pass
+  ctp::u64 attach_ticks_ = 0;     // when this client attached
 
   ShmMpscTransport() = default;
   ~ShmMpscTransport() { Shutdown(); }
@@ -307,6 +332,7 @@ class ShmMpscTransport {
     ComputeSlots();
     ring_ = backend_.data_ + sizeof(ShmTransportHeader);
     conn_id_ = hdr_->connection_id_.fetch_add(1) + 1;  // 0 is reserved
+    attach_ticks_ = ctp::SystemInfo::GetBootTicks();
     is_server_ = false;
     inited_ = true;
     return true;
@@ -336,19 +362,11 @@ class ShmMpscTransport {
     ctp::u32 rem_off = 0;
     ctp::u32 rem_size = static_cast<ctp::u32>(size);
     while (rem_off < size) {
-      // 1. Reserve an xfer slot; the SAME id picks both the descriptor and the
-      //    fixed ring slot, so slot-id order == ring-offset order by
-      //    construction. Wait until the slot is inside the in-flight window
-      //    (which also means its ring slot has been drained and is free).
-      ctp::u64 xfer_id = hdr_->xfer_id_tail_.fetch_add(1);
-      if (!WaitSlotFree(xfer_id)) return -EPIPE;
-      // Stamp ownership the moment the slot is ours, BEFORE the payload copy:
-      // if this thread is descheduled mid-publish, the consumer's
-      // WaitChunkReady can verify we are alive and keep waiting instead of
-      // abandoning the chunk (issue #774 — a skipped live chunk permanently
-      // orphans this connection's message reassembly).
-      hdr_->xfers_[xfer_id % kShmMpscMaxXfers].producer_pid_ =
-          static_cast<ctp::u64>(ctp::SystemInfo::GetPid());
+      // 1. Claim the next xfer slot; the SAME id picks both the descriptor and
+      //    the fixed ring slot, so slot-id order == ring-offset order by
+      //    construction.
+      ctp::u64 xfer_id = 0;
+      if (!ClaimSlot(xfer_id)) return -EPIPE;
       // 2. Chunk size (each chunk fits wholly inside one kShmMpscChunkSize slot,
       //    so no ring wraparound is possible within a chunk).
       ctp::u32 xfer_size = static_cast<ctp::u32>(
@@ -374,6 +392,62 @@ class ShmMpscTransport {
     // is already awake.
     SignalConsumerIfParked();
     return 0;
+  }
+
+  /**
+   * Claim the next transfer slot for the calling process. Waits while the ring
+   * is full.
+   *
+   * The claim is one compare-and-swap of the slot's owner word, which holds the
+   * pid and the transfer id. Only then does xfer_id_tail_ move, and any producer
+   * that finds a claimed slot at the tail moves it, so a process killed at any
+   * point here leaves either nothing or a slot whose owner is known.
+   *
+   * Public so a test can stop a process right after its claim.
+   *
+   * @param xfer_id out: the claimed transfer id
+   * @return false when the consumer process is gone
+   */
+  bool ClaimSlot(ctp::u64 &xfer_id) {
+    const ctp::u64 pid = static_cast<ctp::u32>(ctp::SystemInfo::GetPid());
+    ctp::Timepoint start;
+    double wait_us = kShmMpscFirstLivenessUs;
+    bool waiting = false;
+    while (true) {
+      const ctp::u64 tail = hdr_->xfer_id_tail_.load();
+      if (tail - hdr_->xfer_id_head_.load() >= max_inflight_) {
+        // Full (or `tail` is already stale). Having room also means the slot's
+        // previous use was consumed, since max_inflight_ <= num_slots_.
+        if (!waiting) {
+          start.Now();
+          waiting = true;
+        } else if (Elapsed(start) >= wait_us) {
+          if (!ConsumerAlive()) return false;
+          start.Now();
+          wait_us = kShmMpscLivenessUs;
+        }
+        CTP_THREAD_MODEL->Yield();
+        continue;
+      }
+      ShmXferHeader &slot = hdr_->xfers_[tail % kShmMpscMaxXfers];
+      ctp::u64 owner = slot.owner_.load();
+      const ctp::u32 use = static_cast<ctp::u32>(tail + 1);
+      const ctp::i32 ahead =
+          static_cast<ctp::i32>(static_cast<ctp::u32>(owner >> 32) - use);
+      if (ahead == 0) {
+        AdvanceTail(tail);  // claimed by another producer: help it along
+        continue;
+      }
+      if (ahead > 0) continue;  // `tail` is stale: the slot is in a later use
+      // `owner` is from an earlier use. If someone claims this one first, the
+      // swap fails, since no owner value ever comes back.
+      if (slot.owner_.compare_exchange_strong(
+              owner, (static_cast<ctp::u64>(use) << 32) | pid)) {
+        AdvanceTail(tail);
+        xfer_id = tail;
+        return true;
+      }
+    }
   }
 
   // --- Park / signal rendezvous --------------------------------------------
@@ -402,7 +476,7 @@ class ShmMpscTransport {
 
   /** Consumer: true iff nothing is reserved and no message is half-received.
    *  Conservative in the safe direction — a producer reserves its slot
-   *  (xfer_id_tail_) BEFORE copying the payload, so this reports "not empty"
+   *  (ClaimSlot) BEFORE copying the payload, so this reports "not empty"
    *  from the instant a send begins, never after it. */
   bool IsEmpty() const {
     if (hdr_ == nullptr) return true;
@@ -446,32 +520,40 @@ class ShmMpscTransport {
   // --- Consumer ------------------------------------------------------------
   /**
    * Receive one complete message into `out` (resized to the message size), and
-   * report the producing connection id via *conn_out (if non-null).
-   * @return 0 on success; -EAGAIN if DONTWAIT and nothing is in flight.
+   * report the producing connection id via *conn_out (if non-null). Transfers
+   * and half-received messages of processes that are gone are dropped.
+   * @return 0 on success; -EAGAIN if DONTWAIT and no message is complete.
    */
   int RecvBytes(std::vector<char> &out, ctp::u64 *conn_out, ctp::u32 flags = 0) {
+    ctp::Timepoint spin;
+    bool spinning = false;
     while (true) {
       ctp::u64 id_head = hdr_->xfer_id_head_.load();
-      ctp::u64 id_tail = hdr_->xfer_id_tail_.load();
-      if (id_head == id_tail && recv_conns_.empty()) {
-        if (flags & SHM_MPSC_DONTWAIT) return -EAGAIN;
-        CTP_THREAD_MODEL->Yield();
-        continue;
-      }
-      if (id_head == id_tail) {
-        // Nothing reserved yet but a message is partially received -> spin.
-        CTP_THREAD_MODEL->Yield();
-        continue;
+      const bool none = id_head == hdr_->xfer_id_tail_.load();
+      if (none && recv_conns_.empty() && (flags & SHM_MPSC_DONTWAIT)) {
+        return -EAGAIN;
       }
       ShmXferHeader &slot = hdr_->xfers_[id_head % kShmMpscMaxXfers];
-      // Wait for the producer to publish this chunk; skip if it never arrives.
-      if (!WaitChunkReady(slot)) {
-        // Producer presumed dead: skip this slot. We cannot trust its size, so
-        // we do NOT advance head_ (small ring leak for a dead conn) — only the
-        // xfer-id cursor advances so the consumer makes progress.
-        hdr_->xfer_id_head_.fetch_add(1);
+      if (none || !slot.ready_.load()) {
+        if (!spinning) {
+          spin.Now();
+          spinning = true;
+        } else if (Elapsed(spin) >= kShmMpscSpinUs) {
+          spinning = false;
+          if (none) {
+            DropDeadConns();
+          } else if (OwnerGone(slot, id_head)) {
+            // Its size and connection can't be trusted; its process can.
+            DropConnsOf(OwnerPid(slot));
+            hdr_->xfer_id_head_.fetch_add(1);
+            continue;
+          }
+          if (flags & SHM_MPSC_DONTWAIT) return -EAGAIN;
+        }
+        CTP_THREAD_MODEL->Yield();
         continue;
       }
+      spinning = false;
       ctp::u64 conn = slot.conn_id_;
       ctp::u32 total = slot.rem_size_;
       ctp::u32 off = slot.rem_off_;
@@ -481,6 +563,8 @@ class ShmMpscTransport {
       RecvConn &st = recv_conns_[conn];
       if (st.total == 0) {
         st.total = total;
+        st.pid = OwnerPid(slot);
+        st.seen_ticks = total > xsize ? ctp::SystemInfo::GetBootTicks() : 0;
         st.buf.resize(total);
         st.received = 0;
       }
@@ -491,7 +575,7 @@ class ShmMpscTransport {
       st.received += xsize;
       slot.ready_.store(false);
       // Advancing the cursor frees the ring slot: the next producer to reuse
-      // this slot id (id + num_slots) waits on xfer_id_head_ via WaitSlotFree.
+      // this slot id (id + num_slots) waits on xfer_id_head_ in ClaimSlot.
       hdr_->xfer_id_head_.fetch_add(1);
       if (st.received >= st.total) {
         out = std::move(st.buf);
@@ -614,11 +698,87 @@ class ShmMpscTransport {
   // holds header + ring.
   static size_t kBackendHeaderSizeApprox() { return 64 * 1024; }
 
-  bool ServerAlive() const {
-#ifndef _WIN32
-    if (hdr_->pid_ > 0) return ctp::SystemInfo::IsProcessAlive(hdr_->pid_);
-#endif
-    return true;
+  /** Microseconds since `start`. */
+  static double Elapsed(const ctp::Timepoint &start) {
+    return start.GetUsecFromStart();
+  }
+
+  /** The process that claimed `slot`. */
+  static int OwnerPid(ShmXferHeader &slot) {
+    return static_cast<int>(slot.owner_.load() & 0xFFFFFFFFull);
+  }
+
+  /** Producer: does the process that drains this ring still exist? */
+  bool ConsumerAlive() const {
+    return hdr_->pid_ <= 0 ||
+           !ctp::SystemInfo::IsProcessGone(hdr_->pid_, attach_ticks_);
+  }
+
+  /** Producer: move the tail past transfer `id` unless someone already did. */
+  void AdvanceTail(ctp::u64 id) {
+    hdr_->xfer_id_tail_.compare_exchange_strong(id, id + 1);
+  }
+
+  /**
+   * Consumer: is the claimed but unpublished transfer `id` one that will never
+   * be published, because its owner is gone? Only a process that is really gone
+   * counts. A live one may be descheduled for arbitrarily long on a loaded
+   * host, and skipping its chunk would lose the message and poison the
+   * connection's reassembly (issue #774).
+   *
+   * Limit: a pid that was already reused when this first looked at the transfer
+   * reads as alive, and the transfer is then waited for until that other
+   * process ends.
+   * @param slot the transfer's descriptor
+   * @param id the transfer's id
+   * @return true when the transfer must be skipped
+   */
+  bool OwnerGone(ShmXferHeader &slot, ctp::u64 id) {
+    if (!stall_.active || stall_.xfer_id != id) {
+      stall_.active = true;
+      stall_.xfer_id = id;
+      stall_.seen_ticks = 0;
+      stall_.checked.Now();
+      return false;
+    }
+    if (stall_.seen_ticks == 0) {
+      stall_.seen_ticks = ctp::SystemInfo::GetBootTicks();
+    }
+    if (Elapsed(stall_.checked) < kShmMpscLivenessUs) return false;
+    stall_.checked.Now();
+    // It may have published just before it ended, so look once more.
+    return ctp::SystemInfo::IsProcessGone(OwnerPid(slot),
+                                          stall_.seen_ticks) &&
+           !slot.ready_.load();
+  }
+
+  /** Consumer: forget the half-received messages of process `pid`. */
+  void DropConnsOf(int pid) {
+    for (auto it = recv_conns_.begin(); it != recv_conns_.end();) {
+      it = it->second.pid == pid ? recv_conns_.erase(it) : std::next(it);
+    }
+  }
+
+  /**
+   * Consumer, with the ring empty: forget half-received messages whose process
+   * is gone, since the rest will never come. Checks at most once per
+   * kShmMpscLivenessUs.
+   */
+  void DropDeadConns() {
+    if (recv_conns_.empty() ||
+        Elapsed(conns_checked_) < kShmMpscLivenessUs) {
+      return;
+    }
+    conns_checked_.Now();
+    for (auto it = recv_conns_.begin(); it != recv_conns_.end();) {
+      const bool gone = ctp::SystemInfo::IsProcessGone(it->second.pid,
+                                                       it->second.seen_ticks);
+      // Its last chunks may have arrived since the ring was seen empty.
+      if (gone && hdr_->xfer_id_head_.load() != hdr_->xfer_id_tail_.load()) {
+        return;
+      }
+      it = gone ? recv_conns_.erase(it) : std::next(it);
+    }
   }
 
   // Derive the ring's fixed-slot geometry from cap_. The in-flight window is
@@ -631,53 +791,6 @@ class ShmMpscTransport {
         num_slots_ < kShmMpscMaxXfers ? num_slots_ : kShmMpscMaxXfers;
   }
 
-  // Producer: wait until this xfer slot is inside the bounded in-flight window.
-  // Because max_inflight_ <= num_slots_, returning here also guarantees the
-  // ring slot owned by this id (its prior occupant id-num_slots) was consumed.
-  bool WaitSlotFree(ctp::u64 xfer_id) {
-    ctp::Timepoint start;
-    start.Now();
-    while (xfer_id - hdr_->xfer_id_head_.load() >= max_inflight_) {
-      ctp::Timepoint now;
-      now.Now();
-      if (start.GetUsecFromStart(now) >= kShmMpscLivenessUs) {
-        if (!ServerAlive()) return false;
-        start.Now();
-      }
-      CTP_THREAD_MODEL->Yield();
-    }
-    return true;
-  }
-
-  // Consumer: wait for a chunk's ready flag; false => presumed-dead, skip it.
-  bool WaitChunkReady(ShmXferHeader &slot) {
-    ctp::Timepoint start;
-    start.Now();
-    while (!slot.ready_.load()) {
-      ctp::Timepoint now;
-      now.Now();
-      if (start.GetUsecFromStart(now) >= kShmMpscDeadXferUs) {
-        // Abandon the chunk ONLY if the producing process is actually gone.
-        // A live producer may be descheduled arbitrarily long on a loaded
-        // host; skipping its chunk loses the message and poisons this conn's
-        // reassembly state forever (issue #774: single-victim client hangs).
-        // producer_pid_ is stamped right after the slot is claimed; 0 means
-        // the claim itself has not landed yet — treat as alive and re-arm
-        // (the stamping window is nanoseconds; a dead pre-stamp producer is
-        // caught on the next expiry via the previous occupant's dead pid).
-        ctp::u64 pid = slot.producer_pid_;
-#ifndef _WIN32
-        if (pid != 0 &&
-            !ctp::SystemInfo::IsProcessAlive(static_cast<int>(pid))) {
-          return false;
-        }
-#endif
-        start.Now();  // producer alive (or unstamped): keep waiting
-      }
-      CTP_THREAD_MODEL->Yield();
-    }
-    return true;
-  }
 };
 
 }  // namespace ctp::lbm

@@ -11,13 +11,24 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "clio_ctp/lightbeam/shm_mpsc_transport.h"
+
+#if defined(__linux__)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <functional>
+#endif
 
 using ctp::lbm::ShmMpscTransport;
 
@@ -372,3 +383,233 @@ TEST_CASE("ShmMpsc - high-level Send/Recv (metadata + bulk)", "[shm_mpsc][meta]"
   REQUIRE(ok.load() == 1);
   srv.Shutdown();
 }
+
+#if defined(__linux__)
+// Processes that end at a chosen point of a transfer (#1574). The consumer used
+// to wait forever for a slot claimed by a process that died before it said who
+// it was, and a runtime worker did that waiting.
+namespace {
+
+/** A forked child; killed and reaped at the end of the scope. */
+struct Child {
+  pid_t pid;
+  /** Run `fn` in a child that never returns into the test framework. */
+  explicit Child(const std::function<void()>& fn) : pid(fork()) {
+    if (pid == 0) {
+      fn();
+      _exit(0);
+    }
+  }
+  ~Child() {
+    Kill();
+    waitpid(pid, nullptr, 0);
+  }
+  void Kill() const { kill(pid, SIGKILL); }
+  /** Wait until it has ended, leaving it a zombie as a busy parent would. */
+  void AwaitZombie() const {
+    siginfo_t si;
+    waitid(P_PID, static_cast<id_t>(pid), &si, WEXITED | WNOWAIT);
+  }
+};
+
+/** Milliseconds `fn` takes. */
+double MsOf(const std::function<void()>& fn) {
+  const auto t0 = std::chrono::steady_clock::now();
+  fn();
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
+/** Attach to `name`, retrying while the server is still creating it. */
+bool Attach(ShmMpscTransport* t, const std::string& name) {
+  for (int i = 0; i < 200; ++i) {
+    if (t->ClientInit(name)) return true;
+    usleep(10000);
+  }
+  return false;
+}
+
+/**
+ * After a client died in the ring: every non-blocking receive must return at
+ * once, and a message another client sends now must arrive promptly and whole.
+ */
+void RequireRingServesOthers(ShmMpscTransport* srv, const std::string& name,
+                             size_t size) {
+  std::atomic<int> ok{0};
+  std::thread prod(RunProducer, name, size, 9u, &ok);
+  std::vector<char> out;
+  double worst = 0;
+  int rc = -EAGAIN;
+  const double total = MsOf([&] {
+    for (int i = 0; i < 200000 && rc != 0; ++i) {
+      worst = std::max(worst, MsOf([&] {
+        rc = srv->RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT);
+      }));
+      usleep(50);
+    }
+  });
+  INFO("arrived after " << total << " ms, longest receive " << worst << " ms");
+  REQUIRE(rc == 0);
+  prod.join();
+  REQUIRE(ok.load() == 1);
+  REQUIRE(CheckPattern(out, size));
+  REQUIRE(total < 2000);
+  REQUIRE(worst < 500);
+  // Nothing of the dead client is left to keep the drainer awake.
+  REQUIRE(srv->RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) == -EAGAIN);
+  REQUIRE(srv->IsEmpty());
+}
+
+/** Use every slot of the ring once, from this process, which stays alive. */
+void UseEverySlot(ShmMpscTransport* srv, const std::string& name) {
+  ShmMpscTransport cli;
+  REQUIRE(cli.ClientInit(name));
+  const std::vector<char> msg = MakePattern(64, 1);
+  std::vector<char> out;
+  for (size_t i = 0; i < ctp::lbm::kShmMpscMaxXfers; ++i) {
+    REQUIRE(cli.SendBytes(msg.data(), msg.size()) == 0);
+    REQUIRE(srv->RecvBytes(out, nullptr) == 0);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("ShmMpsc - client killed right after its claim", "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-kill-claim";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  SECTION("in a slot nobody used before") {}
+  SECTION("in a slot last used by a live process") { UseEverySlot(&srv, name); }
+  Child c([&] {
+    ShmMpscTransport cli;
+    ctp::u64 id = 0;
+    if (cli.ClientInit(name) && cli.ClaimSlot(id)) raise(SIGKILL);
+  });
+  c.AwaitZombie();
+  REQUIRE(!srv.IsEmpty());
+  RequireRingServesOthers(&srv, name, 100);
+}
+
+TEST_CASE("ShmMpsc - client killed before its claim shows in the tail",
+          "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-kill-tail";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  Child c([&] {
+    ShmMpscTransport cli;
+    if (!cli.ClientInit(name)) return;
+    cli.hdr_->xfers_[0].owner_.store((1ull << 32) |
+                                     static_cast<ctp::u64>(getpid()));
+    raise(SIGKILL);
+  });
+  c.AwaitZombie();
+  RequireRingServesOthers(&srv, name, 100);
+}
+
+TEST_CASE("ShmMpsc - client killed after the copy", "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-kill-copy";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  Child c([&] {
+    ShmMpscTransport cli;
+    ctp::u64 id = 0;
+    if (!cli.ClientInit(name) || !cli.ClaimSlot(id)) return;
+    std::memset(cli.ring_, 1, 100);
+    raise(SIGKILL);
+  });
+  c.AwaitZombie();
+  RequireRingServesOthers(&srv, name, 100);
+}
+
+TEST_CASE("ShmMpsc - clients killed while waiting on a full ring",
+          "[shm_mpsc][kill]") {
+  // 4 MB through a 1 MB ring nobody drains: each child stops between two chunks
+  // of its message, waiting for room.
+  const std::string name = "clio-mpsc-utest-kill-full";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  auto send = [&] {
+    std::vector<char> big = MakePattern(4 << 20, 3);
+    ShmMpscTransport cli;
+    if (cli.ClientInit(name)) cli.SendBytes(big.data(), big.size());
+  };
+  Child a(send), b(send);
+  while (srv.hdr_->xfer_id_tail_.load() < srv.max_inflight_) usleep(1000);
+  usleep(100000);
+  a.Kill();
+  b.Kill();
+  a.AwaitZombie();
+  b.AwaitZombie();
+  SECTION("a short message next") { RequireRingServesOthers(&srv, name, 100); }
+  SECTION("a long one next") {
+    RequireRingServesOthers(&srv, name, 2 << 20);
+  }
+}
+
+TEST_CASE("ShmMpsc - a slow client's message is never skipped",
+          "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-slow";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  UseEverySlot(&srv, name);
+  Child c([&] {
+    ShmMpscTransport cli;
+    ctp::u64 id = 0;
+    if (!cli.ClientInit(name) || !cli.ClaimSlot(id)) return;
+    usleep(1500000);  // longer than the 1 s after which it used to be skipped
+    const std::vector<char> msg = MakePattern(100, 5);
+    const size_t pos = (id % cli.num_slots_) * ctp::lbm::kShmMpscChunkSize;
+    std::memcpy(cli.ring_ + pos, msg.data(), msg.size());
+    auto& slot = cli.hdr_->xfers_[id % ctp::lbm::kShmMpscMaxXfers];
+    slot.conn_id_ = cli.conn_id_;
+    slot.xfer_off_ = static_cast<ctp::u32>(pos);
+    slot.xfer_size_ = slot.rem_size_ = 100;
+    slot.rem_off_ = 0;
+    slot.ready_.store(true);
+  });
+  while (srv.IsEmpty()) usleep(1000);
+  std::vector<char> out;
+  double worst = 0;
+  int rc = -EAGAIN;
+  for (int i = 0; i < 100000 && rc != 0; ++i) {
+    worst = std::max(worst, MsOf([&] {
+      rc = srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT);
+    }));
+    usleep(50);
+  }
+  REQUIRE(rc == 0);
+  REQUIRE(CheckPattern(out, 100));
+  REQUIRE(worst < 500);  // it did not wait for the slow client
+}
+
+TEST_CASE("ShmMpsc - the consumer killed under a waiting producer",
+          "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-kill-consumer";
+  Child c([&] {
+    ShmMpscTransport srv;
+    if (srv.ServerInit(name)) pause();
+  });
+  ShmMpscTransport cli;
+  REQUIRE(Attach(&cli, name));
+  c.Kill();
+  c.AwaitZombie();
+  const std::vector<char> big = MakePattern(4 << 20, 3);
+  int rc = 0;
+  const double ms = MsOf([&] { rc = cli.SendBytes(big.data(), big.size()); });
+  REQUIRE(rc == -EPIPE);
+  REQUIRE(ms < 1000);
+}
+
+TEST_CASE("SystemInfo - IsProcessGone", "[shm_mpsc][kill]") {
+  REQUIRE(!ctp::SystemInfo::IsProcessGone(getpid()));
+  REQUIRE(!ctp::SystemInfo::IsProcessGone(getpid(),
+                                          ctp::SystemInfo::GetBootTicks()));
+  // This process started after tick 1, so whoever had the pid then is gone.
+  REQUIRE(ctp::SystemInfo::IsProcessGone(getpid(), 1));
+  Child c([] {});
+  c.AwaitZombie();
+  REQUIRE(ctp::SystemInfo::IsProcessAlive(c.pid));  // why IsProcessAlive won't do
+  REQUIRE(ctp::SystemInfo::IsProcessGone(c.pid));
+}
+#endif  // __linux__

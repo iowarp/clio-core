@@ -1138,6 +1138,47 @@ bool SystemInfo::IsProcessAlive(int pid) {
 #endif
 }
 
+unsigned long long SystemInfo::GetBootTicks() {
+#if defined(__linux__)
+  static const long hz = sysconf(_SC_CLK_TCK);
+  struct timespec ts;
+  if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return 0;
+  return static_cast<unsigned long long>(ts.tv_sec) * hz +
+         static_cast<unsigned long long>(ts.tv_nsec) / (1000000000L / hz);
+#else
+  return 0;
+#endif
+}
+
+bool SystemInfo::IsProcessGone(int pid, unsigned long long seen_ticks) {
+  if (!IsProcessAlive(pid)) return true;
+#if defined(__linux__)
+  char buf[1024];
+  const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return !IsProcessAlive(pid);
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return !IsProcessAlive(pid);
+  buf[n] = '\0';
+  // "<pid> (<name>) <state> ...": the name may hold spaces and parentheses, so
+  // count fields from its last ')'. The start time is the 20th from the state.
+  const char *p = strrchr(buf, ')');
+  if (p == nullptr || p[1] != ' ') return false;
+  p += 2;
+  if (*p == 'Z' || *p == 'X') return true;
+  for (int i = 0; i < 19 && p != nullptr; ++i) {
+    p = strchr(p, ' ');
+    if (p != nullptr) ++p;
+  }
+  if (seen_ticks == 0 || p == nullptr) return false;
+  return strtoull(p, nullptr, 10) > seen_ticks;
+#else
+  (void)seen_ticks;
+  return false;
+#endif
+}
+
 std::string SystemInfo::GetModuleDirectory() {
 #if CTP_ENABLE_PROCFS_SYSINFO
   Dl_info dl_info;
