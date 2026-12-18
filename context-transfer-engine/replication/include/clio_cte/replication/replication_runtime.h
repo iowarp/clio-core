@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
@@ -365,7 +366,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void EnqueueReplication(const TagId &tag_id, const std::string &blob_name);
 
   ReplicationConfig config_;
-  std::unique_ptr<clio::cte::core::Client> core_client_;
+  clio::cte::core::SharedClient core_client_;
 
   /** Async write-through state (issue #886): blobs whose primary is newer
    *  than their replicas, keyed "major.minor.blob" so rapid overwrites of
@@ -597,7 +598,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Client bound to THIS (replication) pool: mirrored ops run through the
    *  target node's replication container, so its local replicas apply. */
   clio::cte::core::Client *Self();
-  std::unique_ptr<clio::cte::core::Client> self_client_;
+  clio::cte::core::SharedClient self_client_;
   /** Open the handoff log; on a restart, replay it into handoff_. */
   void OpenHandoffLog();
   /**

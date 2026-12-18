@@ -9,6 +9,7 @@
 #include <string>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/checkpoint/checkpoint_tasks.h>
@@ -87,7 +88,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
       ctp::ipc::ShmPtr<> blob_data, const clio::cte::core::Context &context);
 
   CheckpointConfig config_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
+  clio::cte::core::SharedClient next_client_;
 };
 
 }  // namespace clio::cte::checkpoint

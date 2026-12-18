@@ -177,7 +177,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
 
   // Initialize the core client using next_pool_id from compose
   if (!config_.next_pool_id_.IsNull()) {
-    core_client_ = std::make_unique<clio::cte::core::Client>(config_.next_pool_id_);
+    core_client_.Set(config_.next_pool_id_);
   }
 
   // One GPU stream for every GPU codec this module hands out, created HERE --
@@ -824,7 +824,7 @@ clio::run::TaskResume Runtime::Compress(clio::run::shared_ptr<CompressTask> &tas
       clio::run::PoolId core_id = !config_.next_pool_id_.IsNull()
           ? config_.next_pool_id_ : task->core_pool_id_;
       if (!core_id.IsNull()) {
-        core_client_ = std::make_unique<clio::cte::core::Client>(core_id);
+        core_client_.Ensure(core_id);
       }
     }
 
@@ -1019,7 +1019,7 @@ clio::run::TaskResume Runtime::Decompress(clio::run::shared_ptr<DecompressTask> 
       clio::run::PoolId core_id = !config_.next_pool_id_.IsNull()
           ? config_.next_pool_id_ : task->core_pool_id_;
       if (!core_id.IsNull()) {
-        core_client_ = std::make_unique<clio::cte::core::Client>(core_id);
+        core_client_.Ensure(core_id);
       }
     }
 
@@ -3120,10 +3120,7 @@ clio::run::TaskResume Runtime::PutBlob(
     if (src_full.ptr_ != nullptr &&
         CompressIntoShm(ctx, src_full.ptr_, task->size_, &stored,
                         &stored_size)) {
-      if (!core_client_) {
-        core_client_ =
-            std::make_unique<clio::cte::core::Client>(CorePoolId());
-      }
+      core_client_.Ensure(CorePoolId());
       auto put = core_client_->AsyncPutBlob(
           task->tag_id_, task->GetBlobName(), 0, stored_size,
           stored.shm_.template Cast<void>(), task->score_, ctx, task->flags_,
@@ -3249,10 +3246,7 @@ clio::run::TaskResume Runtime::CompressPodPutBlob(
             static_cast<double>(sz) / static_cast<double>(csize + hdr_sz);
         ctx.transform_flags_ |= clio::cte::core::kBlobTransformed |
                                 clio::cte::core::kBlobTransformCompressed;
-        if (!core_client_) {
-          core_client_ =
-              std::make_unique<clio::cte::core::Client>(CorePoolId());
-        }
+        core_client_.Ensure(CorePoolId());
         auto put = core_client_->AsyncPutBlob(
             task->tag_id_, task->GetBlobName(), 0, csize + hdr_sz,
             ScratchShmPtr(scratch), task->score_, ctx, task->flags_,
@@ -3335,9 +3329,7 @@ clio::run::TaskResume Runtime::CompressPodPutBlob(
                                   task.template Cast<clio::run::Task>()));
       CLIO_CO_RETURN;
     }
-    if (!core_client_) {
-      core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-    }
+    core_client_.Ensure(CorePoolId());
     auto put = core_client_->AsyncPutBlob(
         task->tag_id_, task->GetBlobName(), 0, stored_size,
         stored.shm_.template Cast<void>(), task->score_, ctx, task->flags_,
@@ -3387,9 +3379,7 @@ clio::run::TaskResume Runtime::DecompressPodGetBlob(
                                   task.template Cast<clio::run::Task>()));
       CLIO_CO_RETURN;
     }
-    if (!core_client_) {
-      core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-    }
+    core_client_.Ensure(CorePoolId());
     clio::run::u64 stored_size = 0;
     {
       auto sz = core_client_->AsyncGetBlobSize(task->tag_id_,
@@ -3824,10 +3814,7 @@ clio::run::TaskResume Runtime::DecompressPodMultiGetBlob(
           if (sp_slab == nullptr) CLIO_CO_AWAIT(clio::run::yield(50.0));
         }
         if (sp_slab != nullptr) {
-          if (!core_client_) {
-            core_client_ =
-                std::make_unique<clio::cte::core::Client>(CorePoolId());
-          }
+          core_client_.Ensure(CorePoolId());
           using GetFutT = decltype(core_client_->AsyncGetBlob(
               task->tag_id_, std::string(), (clio::run::u64) 0,
               (clio::run::u64) 0, (clio::run::u32) 0,
@@ -3982,9 +3969,7 @@ clio::run::TaskResume Runtime::GetBlob(
     // blob, decompress ONCE, then slice every requested region out of the
     // original — which is what makes partial and VECTORED reads of
     // compressed blobs work through this interposer at all.
-    if (!core_client_) {
-      core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-    }
+    core_client_.Ensure(CorePoolId());
     clio::run::u64 stored_size = 0;
     {
       auto sz = core_client_->AsyncGetBlobSize(task->tag_id_,
@@ -4077,9 +4062,7 @@ clio::run::TaskResume Runtime::GetBlobSize(
   // that merely looks like a header can never be misreported.
   if (task->GetReturnCode() == 0 && task->replica_ == 0 &&
       task->size_ >= sizeof(CompressionHeader)) {
-    if (!core_client_) {
-      core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-    }
+    core_client_.Ensure(CorePoolId());
     auto hdr_buf = CLIO_IPC->AllocateBuffer(sizeof(CompressionHeader));
     if (!hdr_buf.IsNull()) {
       auto get = core_client_->AsyncGetBlob(

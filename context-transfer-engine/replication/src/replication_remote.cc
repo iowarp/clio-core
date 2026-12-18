@@ -79,10 +79,7 @@ bool Runtime::ContainerAlive(clio::run::u32 container) const {
 }
 
 clio::cte::core::Client *Runtime::Self() {
-  if (!self_client_) {
-    self_client_ = std::make_unique<clio::cte::core::Client>(pool_id_);
-  }
-  return self_client_.get();
+  return self_client_.Ensure(pool_id_);
 }
 
 clio::run::TaskResume Runtime::InvalidateCachedEverywhere(TagId tag,

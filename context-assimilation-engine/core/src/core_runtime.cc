@@ -108,7 +108,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   clio::run::PoolId cte_pool = !next_pool_id_.IsNull()
                             ? next_pool_id_
                             : clio::cte::core::kCtePoolId;
-  cte_client_ = std::make_shared<clio::cte::core::Client>(cte_pool);
+  cte_client_.Set(cte_pool);
 
   HLOG(kInfo,
        "Core container created and initialized for pool: {} (ID: {}), "
@@ -146,9 +146,7 @@ clio::run::PoolQuery Runtime::ScheduleTask(
 
 clio::run::TaskResume Runtime::PutBlob(clio::run::shared_ptr<PutBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (!cte_client_) {
-    cte_client_ = std::make_shared<clio::cte::core::Client>(ResolveNextPoolId());
-  }
+  cte_client_.Ensure(ResolveNextPoolId());
   // Pure forward. CO_AWAIT yields the worker while the downstream CTE task
   // runs — Wait() would block this worker and deadlock when only a single
   // worker is available (or when this and the downstream task happen to land
@@ -304,9 +302,9 @@ std::string Runtime::OnFaultId(const AssimilationCtx &ctx) {
 std::shared_ptr<Runtime::OnFault> Runtime::MakeOnFault(
     const AssimilationCtx &ctx) {
 #ifdef CLIO_ENABLE_S3_REST
-  AssimilatorFactory factory(cte_client_, &s3_conn_pool_);
+  AssimilatorFactory factory(cte_client_.Share(), &s3_conn_pool_);
 #else
-  AssimilatorFactory factory(cte_client_);
+  AssimilatorFactory factory(cte_client_.Share());
 #endif
   std::unique_ptr<BaseAssimilator> a = factory.Get(ctx.src);
   if (!a) return nullptr;
@@ -375,9 +373,7 @@ class RefIoPool {
 
 clio::run::TaskResume Runtime::GetBlob(clio::run::shared_ptr<GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (!cte_client_) {
-    cte_client_ = std::make_shared<clio::cte::core::Client>(ResolveNextPoolId());
-  }
+  cte_client_.Ensure(ResolveNextPoolId());
   // INGEST ON FAULT: CTE dispatched a miss on a tag assimilated with
   // on_fault. Have the source's assimilator ingest exactly this blob, store
   // it in the tag, and serve the read from it.
@@ -648,9 +644,7 @@ clio::run::TaskResume Runtime::GetBlob(clio::run::shared_ptr<GetBlobTask> &task)
 clio::run::TaskResume Runtime::GetOrCreateTag(
     clio::run::shared_ptr<GetOrCreateTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (!cte_client_) {
-    cte_client_ = std::make_shared<clio::cte::core::Client>(ResolveNextPoolId());
-  }
+  cte_client_.Ensure(ResolveNextPoolId());
   std::string tag_name = task->tag_name_.str();
   auto fwd = cte_client_->AsyncGetOrCreateTag(
       tag_name, task->tag_id_, clio::run::PoolQuery::Local());
@@ -664,9 +658,7 @@ clio::run::TaskResume Runtime::GetOrCreateTag(
 clio::run::TaskResume Runtime::SemanticSearch(
     clio::run::shared_ptr<SemanticSearchTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  if (!cte_client_) {
-    cte_client_ = std::make_shared<clio::cte::core::Client>(ResolveNextPoolId());
-  }
+  cte_client_.Ensure(ResolveNextPoolId());
   // Forward verbatim. CAE doesn't add any semantic-search logic on
   // top of CTE today — the only reason this handler exists is so a
   // CTE client pointed at the CAE entrypoint pool keeps working
@@ -727,9 +719,9 @@ clio::run::TaskResume Runtime::ParseOmni(clio::run::shared_ptr<ParseOmniTask> &t
   // Process each assimilation context
   clio::run::u32 tasks_scheduled = 0;
 #ifdef CLIO_ENABLE_S3_REST
-  AssimilatorFactory factory(cte_client_, &s3_conn_pool_);
+  AssimilatorFactory factory(cte_client_.Share(), &s3_conn_pool_);
 #else
-  AssimilatorFactory factory(cte_client_);
+  AssimilatorFactory factory(cte_client_.Share());
 #endif
 
   for (size_t i = 0; i < assimilation_contexts.size(); ++i) {

@@ -299,6 +299,22 @@ void IpcManagerRun2Run::SendInTransmitReplica(
 // SendIn
 // =============================================================================
 
+void IpcManagerRun2Run::FailUnsendable(
+    const clio::run::shared_ptr<clio::run::Task> &origin_task,
+    const char *why) {
+  HLOG(kError, "SendIn: failing task {} (pool {}, method {}): {}",
+       origin_task->task_id_, origin_task->pool_id_, origin_task->method_,
+       why);
+  origin_task->SetReturnCode(kUnknownPoolRc);
+  const size_t key = size_t(origin_task.get());
+  {
+    // RecvOutCompleteOriginTask completes only a registered origin.
+    std::lock_guard<std::mutex> lk(send_map_mutex_);
+    send_map_[key] = origin_task;
+  }
+  RecvOutCompleteOriginTask(key, origin_task);
+}
+
 void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_task) {
   clio::run::evlat::ScopedSpan ev_span(clio::run::evlat::kOriginSend,
                                        clio::run::evlat::kBusyNetSend);
@@ -313,8 +329,12 @@ void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_tas
   auto container =
       pool_manager->GetStaticContainer(origin_task->pool_id_).get();
   if (container == nullptr) {
-    HLOG(kError, "SendIn: container not found for pool_id {}",
-         origin_task->pool_id_);
+    // A pool this node does not have yet is retried by RouteTask when the
+    // task runs here; one bound for the network has only this check.
+    FailUnsendable(origin_task,
+                   pool_manager->WasDestroyed(origin_task->pool_id_)
+                       ? "its pool was destroyed on this node"
+                       : "its pool is not on this node");
     return;
   }
 
@@ -1556,7 +1576,10 @@ void IpcManagerRun2Run::RecvOutCompleteOriginTask(
     auto *scheduler = ipc_manager->GetScheduler();
     worker = scheduler ? scheduler->GetNetRecvWorker() : nullptr;
   }
-  if (worker) {
+  if (worker && origin_task->ExecContainer().get() == nullptr) {
+    // Its pool never appeared here, or was destroyed meanwhile.
+    worker->EndTaskWithoutContainer(origin_task);
+  } else if (worker) {
     worker->EndTask(origin_task, true);
   } else {
     HLOG(kError,
