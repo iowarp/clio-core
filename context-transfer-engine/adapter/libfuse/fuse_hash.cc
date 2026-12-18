@@ -198,6 +198,8 @@ struct Handle {
   bool multi_writer = false;
   /** Counted in g_wr_open (a write handle); uncounted when dropped. */
   bool counted = false;
+  /** PeerLossSeq of the file this handle has reported (or opened after). */
+  std::atomic<u64> loss_seen{0};
   std::mutex reopen_mu;    ///< one reopen at a time
 };
 
@@ -250,6 +252,48 @@ int DataErr(u64 id) {
 void ClearDataErr(u64 id) {
   std::lock_guard<std::mutex> g(g_derr_mu);
   g_derr.erase(id);
+}
+
+/**
+ * Files whose unsynced writes a dead node may have taken with it, and when
+ * (a process-wide sequence). Unlike a DataErr this does not stick: like the
+ * kernel's errseq, each handle open at the loss reports it once, from its
+ * next fsync or close, and an fsync of what was written since succeeds.
+ */
+std::mutex g_ploss_mu;
+std::unordered_map<u64, u64> g_ploss;
+u64 g_ploss_seq = 0;  ///< guarded by g_ploss_mu
+
+/** @param id the packed inode id that lost unsynced writes to a dead node */
+void NotePeerLoss(u64 id) {
+  std::lock_guard<std::mutex> g(g_ploss_mu);
+  g_ploss[id] = ++g_ploss_seq;
+}
+
+/** @param id the packed inode id of a forgotten inode (no open handles) */
+void ForgetPeerLoss(u64 id) {
+  std::lock_guard<std::mutex> g(g_ploss_mu);
+  g_ploss.erase(id);
+}
+
+/**
+ * @param id the packed inode id
+ * @return the sequence of its latest peer loss, 0 if none
+ */
+u64 PeerLossSeq(u64 id) {
+  std::lock_guard<std::mutex> g(g_ploss_mu);
+  auto it = g_ploss.find(id);
+  return it == g_ploss.end() ? 0 : it->second;
+}
+
+/**
+ * Take a handle's unreported peer loss.
+ * @param h the handle
+ * @return EIO the first time after a loss of its file, else 0
+ */
+int TakePeerLoss(Handle *h) {
+  const u64 seq = PeerLossSeq(h->id);
+  return h->loss_seen.exchange(seq) < seq ? EIO : 0;
 }
 /**
  * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
@@ -1347,6 +1391,7 @@ void ForgetMany(const std::vector<std::pair<fuse_ino_t, u64>> &items) {
       if (n->second.nlookup != 0 || it.first == FUSE_ROOT_ID) continue;
       const u64 id = ToId(it.first);
       ClearDataErr(id);
+      ForgetPeerLoss(id);  // no handle is open on it
       g_nodes.erase(n);
       g_kdents.erase(it.first);
       g_names.erase(it.first);  // their leases end on their own
@@ -2437,6 +2482,7 @@ int OpenPath(const std::string &path, int flags, u32 mode, Handle *h,
   }
   h->fh = t->handle_;
   h->id = t->tag_packed_;
+  h->loss_seen = PeerLossSeq(h->id);
   h->path = path;
   h->multi_writer = t->multi_writer_ != 0;
   *created = t->created_ != 0;
@@ -3166,7 +3212,7 @@ void WriteFailed(Handle *h, int err) {
  * flush as the tag's sticky error; it is read here without clearing it (the
  * next fsync still takes it) and kept as the file's sticky data error.
  * @param h the handle
- * @return 0, or the file's sticky data error
+ * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
   if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
@@ -3174,7 +3220,9 @@ int FlushWritten(Handle *h) {
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
-  return DataErr(h->id);
+  const int lost = TakePeerLoss(h);
+  const int err = DataErr(h->id);
+  return err != 0 ? err : lost;
 }
 
 /**
@@ -3319,10 +3367,19 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
       return;
     }
   }
-  int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path));
+  bool peer_lost = false;
+  int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path),
+                              &peer_lost);
   rc = rc < 0 ? -rc : rc;
   // A data loss stays reported: this sync consumed the cache's report of it.
-  if (rc == ENOSPC || rc == EIO) NoteDataErr(id, rc);
+  // Writes lost with a node are reported once per handle instead.
+  if (peer_lost) {
+    NotePeerLoss(id);
+  } else if (rc == ENOSPC || rc == EIO) {
+    NoteDataErr(id, rc);
+  }
+  const int lost = h != nullptr ? TakePeerLoss(h) : 0;
+  if (rc == 0) rc = lost;
   if (rc == 0) rc = DataErr(id);
   fuse_reply_err(req, rc);
 }

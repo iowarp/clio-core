@@ -505,21 +505,22 @@ def t_fsync_after_owner_kill(ctx):
   not fsync; the last node is SIGKILLed with its share of the pages only in
   its write-back cache. node0's fsync then reaches only the survivors: it
   must fail with EIO, and if it reports success instead, every byte must
-  read back once the node is back. A file written and fsynced after the
-  rejoin must sync cleanly and read back."""
+  read back once the node is back. The loss is reported once per open
+  handle (#1562): what is written through them after the rejoin, and a new
+  file, must sync cleanly and read back."""
   import errno
   n = len(ctx.hosts)
   vh = ctx.hosts[n - 1]
   size = 32 * MiB  # 1 MiB pages: every node owns some
   path = ctx.p('unsynced')
   h = ctx.ok(0, 'open', path=path, flags='wct')
+  h2 = ctx.ok(0, 'open', path=path, flags='w')
   ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=11, timeout=600)
   ctx.cl.kill_fuse(vh)
   ctx.cl.kill_runtime(vh)
   r = ctx.call(0, 'fsync', h=h, timeout=600)
   synced = bool(r.get('ok'))
   ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
-  ctx.call(0, 'close', h=h)
   ctx.cl.start_runtime(vh)
   ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
   time.sleep(3)
@@ -533,6 +534,17 @@ def t_fsync_after_owner_kill(ctx):
                timeout=600)
     ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
                        f'unsynced pages, and they are gone: {v}')
+  else:
+    r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
+    ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
+              f'told of the loss: {r2}')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=13, timeout=600)
+  for x in (h, h2):
+    ctx.ok(0, 'fsync', h=x, timeout=600)
+    ctx.ok(0, 'close', h=x)
+  v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=13,
+             timeout=600)
+  ctx.check(v['ok'], f'file rewritten and fsynced after the rejoin: {v}')
   after = ctx.p('after_rejoin')
   ctx.ok(0, 'write_file', path=after, size=size, seed=12, fsync=True,
          timeout=600)
