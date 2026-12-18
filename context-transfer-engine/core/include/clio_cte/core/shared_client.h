@@ -49,13 +49,14 @@ namespace clio::cte::core {
 /**
  * A core client that every worker of a container uses at once.
  *
- * A container is published to the workers before its Create runs, so a task
- * can need the client before Create has made it, and after a restart several
- * do at the same moment. `if (!client_) client_ = make_unique<...>()` let two
- * of them each make one: the second assignment freed the client the first was
- * still using, and its task went to whatever pool id the freed memory held.
+ * `if (!client_) client_ = make_unique<...>()` let two workers that both found
+ * no client each make one: the second assignment freed the client the first
+ * was still using, and its task went to whatever pool id the freed memory
+ * held. After a restart several tasks need the client at the same moment.
  *
- * Create should call Set(). Ensure() covers the tasks that get there first.
+ * Create should call Set(). Ensure() covers a task of this node that gets to
+ * the container before that; tasks from peers and clients are held until the
+ * pool's Create has finished.
  * A client, once handed out, lives as long as this object.
  */
 class SharedClient {

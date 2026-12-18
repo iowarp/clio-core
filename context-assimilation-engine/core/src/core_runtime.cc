@@ -118,9 +118,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   CLIO_TASK_BODY_END
 }
 
-// LCOV_EXCL_START: unreachable in practice. Create() always constructs
-// cte_client_ up front, so the `if (!cte_client_)` fallbacks in the forward
-// handlers never call ResolveNextPoolId(). Kept as defensive belt-and-braces.
+// LCOV_EXCL_START: the result is unused in practice. Create() sets cte_client_
+// up front, and Ensure() in the forward handlers ignores the pool passed to it
+// once there is a client. Kept as defensive belt-and-braces.
 clio::run::PoolId Runtime::ResolveNextPoolId() const {
   if (!next_pool_id_.IsNull()) return next_pool_id_;
   return clio::cte::core::kCtePoolId;
@@ -864,7 +864,7 @@ clio::run::TaskResume Runtime::ProcessHdf5Dataset(
   }
 
   // Create assimilator and process the dataset
-  clio::cae::core::Hdf5FileAssimilator assimilator(cte_client_);
+  clio::cae::core::Hdf5FileAssimilator assimilator(cte_client_.Share());
   int result = 0;
   CLIO_CO_AWAIT(assimilator.ProcessDataset(file_id, task->dataset_path_.str(),
                                       task->tag_prefix_.str(), result));
