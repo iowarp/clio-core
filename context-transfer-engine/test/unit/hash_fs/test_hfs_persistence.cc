@@ -544,7 +544,7 @@ void RunRestartCycle(bool graceful) {
                               log, 120) == 0);
       REQUIRE(WaitDaemonExit(&server, 120000));
     }
-    server.Stop();  // the crash case: kill it with everything in flight
+    server.Kill();  // the crash case: with everything in flight
   }
   {
     ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
@@ -651,7 +651,7 @@ void RunEvictCycle() {
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
     REQUIRE(RunPhase("evict_write", work) == 0);
-    server.Stop();  // killed: the block and inode blobs must hold the tree
+    server.Kill();  // the block and inode blobs must hold the tree
   }
   INFO("runtime log: " << (work / "runtime_first.log").string());
   {
