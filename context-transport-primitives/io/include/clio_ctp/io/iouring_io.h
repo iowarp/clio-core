@@ -38,6 +38,8 @@
 
 #include "async_io.h"
 #include <liburing.h>
+
+#include <cerrno>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -79,6 +81,7 @@ class IoUringAsyncIO : public AsyncIO {
     if (ret < 0) {
       close(regular_fd_); regular_fd_ = -1;
       if (direct_fd_ >= 0) { close(direct_fd_); direct_fd_ = -1; }
+      errno = -ret;  // liburing returns the error and leaves errno alone
       return false;
     }
     initialized_ = true;

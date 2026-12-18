@@ -138,23 +138,53 @@ class AsyncIoFactory {
     return true;
   }
 
+  /**
+   * Why io_uring cannot be used here, for a caller that reports a fallback.
+   * @return 0 if it works or is not compiled in, else the errno of the probe
+   */
+  static int IoUringError() {
+#if CTP_ENABLE_IO_URING
+    static const int error = [] {
+      struct io_uring ring;
+      const int ret = io_uring_queue_init(2, &ring, 0);
+      if (ret < 0) {
+        return -ret;
+      }
+      io_uring_queue_exit(&ring);
+      return 0;
+    }();
+    return error;
+#else
+    return 0;
+#endif
+  }
+
+  /**
+   * Name of a backend, for logs.
+   * @param backend the backend; kDefault names the one it resolves to
+   * @return a static string
+   */
+  static const char *BackendName(AsyncIoBackend backend) {
+    if (backend == AsyncIoBackend::kDefault) {
+      backend = GetDefaultBackend();
+    }
+    switch (backend) {
+      case AsyncIoBackend::kLinuxAio: return "libaio";
+      case AsyncIoBackend::kIoUring: return "io_uring";
+      case AsyncIoBackend::kPosixAio: return "POSIX AIO";
+      case AsyncIoBackend::kIocp: return "IOCP";
+      case AsyncIoBackend::kNixl: return "NIXL";
+      default: return "unknown";
+    }
+  }
+
  private:
 #if CTP_ENABLE_IO_URING
   /**
    * Probe io_uring once by creating and tearing down a minimal ring.
    * @return true if io_uring_queue_init succeeds in this process
    */
-  static bool IoUringUsable() {
-    static const bool usable = [] {
-      struct io_uring ring;
-      if (io_uring_queue_init(2, &ring, 0) < 0) {
-        return false;
-      }
-      io_uring_queue_exit(&ring);
-      return true;
-    }();
-    return usable;
-  }
+  static bool IoUringUsable() { return IoUringError() == 0; }
 #endif
 
   /**
