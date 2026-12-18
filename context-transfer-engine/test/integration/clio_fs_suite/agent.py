@@ -333,16 +333,20 @@ class Agent:
     return h.hexdigest()
 
   def op_append_records(self, path, writer, count, reclen=64, start=0,
-                        close=True, max_secs=0.0, fsync_every=0):
+                        close=True, max_secs=0.0, fsync_every=0,
+                        times=False):
     """O_APPEND `count` self-identifying records (W<writer>R<seq>, padded to
     reclen bytes incl. the newline) with one write(2) each. Stops early after
     max_secs (0 = never). Returns the acknowledged seqs as [first, last]
-    runs, the failed writes, and the close() result."""
+    runs, the failed writes, and the close() result; with times, also the
+    wall time each acknowledged write returned (by position, None if not
+    acknowledged)."""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     acked, fails, t0 = [], [], time.time()
     synced = []  # [last seq covered, wall time] per successful fsync
     fsync_fails = []  # [last seq covered, error] per failed fsync
     max_write_s = [-1, 0.0, 0.0]  # slowest write: [seq, seconds, start time]
+    done_at = []
     try:
       for k in range(start, start + count):
         if max_secs and time.time() - t0 > max_secs:
@@ -363,6 +367,9 @@ class Agent:
           if len(fails) > 200:
             break
         slow = time.time() - tw
+        if times:
+          ok = bool(acked) and acked[-1][1] == k
+          done_at.append(round(tw + slow, 4) if ok else None)
         if slow > max_write_s[1]:
           max_write_s[:] = [k, slow, tw]
         if fsync_every and (k + 1) % fsync_every == 0:
@@ -381,7 +388,7 @@ class Agent:
     return {'acked': acked, 'fails': fails[:20], 'nfail': len(fails),
             'close_err': close_err, 'synced': synced,
             'fsync_fails': fsync_fails[:50], 'max_write_s': max_write_s,
-            't0': t0, 't_end': time.time()}
+            't0': t0, 't_end': time.time(), 'done_at': done_at}
 
   def op_scan_records(self, path, reclen=64):
     """Parse a file of append_records records. Returns the byte size, each

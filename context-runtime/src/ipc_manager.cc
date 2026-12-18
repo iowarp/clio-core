@@ -2074,18 +2074,41 @@ void IpcManager::SetDead(u64 node_id) {
                                 : NsSinceHeardFrom(node_id) / 1e6);
 }
 
+namespace {
+/** @return wall-clock ns since the Unix epoch */
+u64 WallNowNs() {
+  return static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+}  // namespace
+
+u64 IpcManager::LivenessAgeNs() const {
+  const u64 change = LastLivenessChangeNs();
+  if (change == 0) return ~0ull;
+  const u64 now = WallNowNs();
+  return now > change ? now - change : 0;
+}
+
 bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
   if (incarnation == 0 || node_id == GetNodeId()) return false;
+  const u64 now = WallNowNs();
   u64 ended = 0;
   {
     std::lock_guard<std::mutex> g(peer_inc_mu_);
-    auto it = peer_inc_.find(node_id);
-    if (it == peer_inc_.end()) {
-      peer_inc_[node_id] = incarnation;
-    } else if (it->second != incarnation) {
-      ended = it->second;
-      it->second = incarnation;
+    PeerProcess &cur = peer_inc_[node_id];
+    if (cur.incarnation != 0 && cur.incarnation != incarnation) {
+      ended = cur.incarnation;
+      // Before the new incarnation is stored: another receive thread that
+      // finds it already noted must find the loss recorded too.
+      ended_heard_ns_.store(
+          std::max(ended_heard_ns_.load(std::memory_order_relaxed),
+                   cur.heard_ns),
+          std::memory_order_release);
     }
+    cur.incarnation = incarnation;
+    cur.heard_ns = now;
   }
   if (ended != 0) {
     NoteIncarnationEnded(node_id, ended);
@@ -2101,14 +2124,11 @@ bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
 u64 IpcManager::PeerIncarnation(u64 node_id) {
   std::lock_guard<std::mutex> g(peer_inc_mu_);
   auto it = peer_inc_.find(node_id);
-  return it == peer_inc_.end() ? 0 : it->second;
+  return it == peer_inc_.end() ? 0 : it->second.incarnation;
 }
 
 u64 IpcManager::WallLastHeardNs(u64 node_id) const {
-  const u64 now = static_cast<u64>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::system_clock::now().time_since_epoch())
-          .count());
+  const u64 now = WallNowNs();
   const u64 since = NsSinceHeardFrom(node_id);
   return (since == ~0ull || since > now) ? now : now - since;
 }
