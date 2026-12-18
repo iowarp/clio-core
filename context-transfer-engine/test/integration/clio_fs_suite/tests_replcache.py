@@ -16,9 +16,11 @@ newest acknowledged write. EIO past the tolerance is allowed; old bytes never
 are.
 """
 
+import re
 import time
 
-from cluster import parallel
+from agent import pattern
+from cluster import parallel, sh
 from placement import MiB, copy_holders, page_owner
 from suite import TestUnsupported, test
 from tests_fault import OP_DEADLINE, fs_dir_owner
@@ -80,8 +82,58 @@ def _verify(ctx, i, path, size, seed, deadline=OP_DEADLINE):
     return f'err {r.get("errno")}'
   if r['ret'].get('ok'):
     return 'ok'
-  ctx.metrics.setdefault('_first_wrong', (i, path, r['ret']))
+  if '_first_wrong' not in ctx.metrics:
+    ctx.metrics['_first_wrong'] = (i, path, r['ret'])
+    _layers_at_first_wrong(ctx, i, path, r['ret'], seed)
   return f'WRONG {r["ret"]}'
+
+
+def _layers_at_first_wrong(ctx, i, path, verdict, seed):
+  """Note which layer held which bytes at the first wrong read, at once: a
+  stale read after a partition heals is usually gone seconds later (#1564).
+
+  It must not change what it looks at. Only the raw stores are read -- 512,
+  under the replication layer, and 540, the write-back cache's copies --
+  never a cache pool, whose read fills or touches the copy; and only on the
+  page's owner and stand-in, and only where a lookup (no data, no
+  forwarding) shows a copy on that node.
+  @param i the node that read wrong bytes
+  @param path the file
+  @param verdict verify_file's result
+  @param seed the newest contents' seed
+  """
+  off = (verdict.get('mismatch') or {}).get('offset', 0)
+  page, n, cl = off // MiB, len(ctx.hosts), ctx.cl
+  ino = _ino(ctx, i, path)
+  tag = f'{ino >> 32}.{ino & 0xffffffff}'
+  o, hd = page_owner(ino, page, n), copy_holders(ino, page, n)[0]
+  new = pattern(seed, page * MiB, 8)
+  new = f'{int.from_bytes(new, "little"):x}'
+  ctx.note(f'first wrong read by node{i}: page {page}, owner node{o}, '
+           f'stand-in node{hd}; NEW bytes start {new}')
+  t0 = time.time()
+
+  def look(role):
+    out = []
+    for pool in ('512.0', '540.0'):
+      cmd = (f'{cl.env_prefix()} {cl.bin_dir}/cte_search {{}} {page} '
+             f'--blob-info --local --pool {pool} 2>&1 | grep -v INFO')
+      _, has = sh(ctx.hosts[role], cmd.format(f'{tag},{tag}') + ' | tail -1',
+                  timeout=30)
+      got = 'not looked at'
+      if re.search(r'\brc=0\b', has):
+        _, got = sh(ctx.hosts[role], cmd.format(tag) +
+                    ' | grep -oE "^replica 0.*" | grep -oE "words=.*"',
+                    timeout=30)
+      m = re.search(r'words=([0-9a-f]+)', got)
+      if m:
+        got = f'{"NEW" if m.group(1) == new else "NOT NEW"} {m.group(1)}'
+      out.append(f'node{role} {pool}: [{has.strip()[-45:]}] {got.strip()}')
+    return out
+  for lines in parallel(look, [o, hd]):
+    for ln in lines if isinstance(lines, list) else [repr(lines)]:
+      ctx.note(ln)
+  ctx.note(f'layers read in {time.time() - t0:.1f} s')
 
 
 def _diagnose_first_wrong(ctx):

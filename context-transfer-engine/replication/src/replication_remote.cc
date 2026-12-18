@@ -742,6 +742,30 @@ clio::run::TaskResume Runtime::PushOne(HandoffEntry e, clio::run::u32 owner,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::TestDelayPush(clio::run::u32 owner) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  static const double delay_ms = [] {
+    const char *e = std::getenv("CLIO_TEST_HANDOFF_PUSH_DELAY_MS");
+    return e != nullptr ? std::atof(e) : 0.0;
+  }();
+  if (delay_ms > 0) {
+    HLOG(kWarning, "replication: test hook delays the hand-back to container "
+         "{} by {} ms", owner, delay_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 <
+           std::chrono::duration<double, std::milli>(delay_ms)) {
+      CLIO_CO_AWAIT(clio::run::yield(50000.0));
+    }
+    HLOG(kWarning, "replication: test hook: handing back to container {} now",
+         owner);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
                                            clio::run::u32 *pushed) {
   CLIO_TASK_BODY_BEGIN
@@ -763,6 +787,7 @@ clio::run::TaskResume Runtime::PushHandoff(clio::run::u32 owner,
       for (auto &kv : it->second) work.push_back(kv);
     }
   }
+  if (!work.empty()) CLIO_CO_AWAIT(TestDelayPush(owner));
   for (const auto &w : work) {
     bool ok = false;
     CLIO_CO_AWAIT(PushOne(w.second, owner, &ok));

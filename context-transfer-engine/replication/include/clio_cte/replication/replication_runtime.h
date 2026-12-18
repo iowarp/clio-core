@@ -601,6 +601,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                     clio::run::u64 off, clio::run::u64 size,
                                     ctp::ipc::ShmPtr<> data, float score);
   /**
+   * Test hook: hold a hand-back for CLIO_TEST_HANDOFF_PUSH_DELAY_MS (unset:
+   * no delay), so a test can read at the owner after it rejoined and before
+   * the stand-in's copy lands (#1564).
+   * @param owner the owner the hand-back goes to
+   */
+  clio::run::TaskResume TestDelayPush(clio::run::u32 owner);
+  /**
    * Hand back every change recorded for `owner` to it.
    * @param owner the returned owner
    * @param pushed receives the number of blobs handed back

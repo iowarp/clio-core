@@ -951,6 +951,26 @@ clio::run::TaskResume CacheBase::Evict(std::string keep, clio::run::u32 n,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::TestDelayFill(TagId tag, std::string name) {
+  CLIO_TASK_BODY_BEGIN
+  static const double delay_ms = [] {
+    const char *e = std::getenv("CLIO_TEST_CACHE_FILL_DELAY_MS");
+    return e != nullptr ? std::atof(e) : 0.0;
+  }();
+  if (delay_ms > 0 && CLIO_IPC->HeldDeadSeq() != 0) {
+    HLOG(kWarning, "policy cache: test hook holds the fill of {}.{}/{} for "
+         "{} ms between its read and its insert", tag.major_, tag.minor_,
+         name, delay_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 <
+           std::chrono::duration<double, std::milli>(delay_ms)) {
+      CLIO_CO_AWAIT(clio::run::yield(50000.0));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::FillFromPersistent(TagId tag,
                                                     std::string name,
                                                     clio::run::u64 size,
@@ -969,6 +989,7 @@ clio::run::TaskResume CacheBase::FillFromPersistent(TagId tag,
                                          clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(get);
     *rc = get->GetReturnCode();
+    CLIO_CO_AWAIT(TestDelayFill(tag, name));
     if (*rc == 0) {
       CLIO_CO_AWAIT(PutVolatileRaw(tag, name, 0, size, buf.ptr_, rc));
     }

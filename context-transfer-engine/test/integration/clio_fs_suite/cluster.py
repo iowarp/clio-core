@@ -14,6 +14,7 @@ nodes clobber each other.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -241,6 +242,9 @@ class Cluster:
         # Test-only tag-name add delay (see arm_name_add_delay()).
         'CLIO_TEST_NAME_ADD_DELAY_FILE':
             f'{self.local_root}/test_name_add_delay',
+        # Delay hooks set for the whole run (CLIO_TEST_*_DELAY_MS).
+        **{v: x for v, x in os.environ.items()
+           if re.fullmatch(r'CLIO_TEST_\w+_DELAY_MS', v)},
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
