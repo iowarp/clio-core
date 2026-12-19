@@ -210,7 +210,7 @@ def snapshot_bins(src, dst):
   import shutil
   os.makedirs(dst, exist_ok=True)
   wanted = [n for n in os.listdir(src)
-            if n in ('clio_run', 'clio_cte_fuse', 'cte_search',
+            if n in ('clio_run', 'clio_cte_fuse', 'cte_search', 'cte_blob_op',
                      'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover') or
             (n.startswith('lib') and '.so' in n)]
   # A wanted symlink drags in its target: clio_run is a link to clio-run

@@ -16,9 +16,11 @@ newest acknowledged write. EIO past the tolerance is allowed; old bytes never
 are.
 """
 
+import re
 import time
 
-from cluster import parallel
+from agent import pattern
+from cluster import parallel, sh
 from placement import MiB, copy_holders, page_owner
 from suite import TestUnsupported, test
 from tests_fault import OP_DEADLINE, fs_dir_owner
@@ -35,6 +37,22 @@ def _path_owners(ctx, path):
   parts = [p for p in rel.split('/') if p]
   dirs = ['/'] + ['/' + '/'.join(parts[:k]) for k in range(1, len(parts))]
   return {fs_dir_owner(d, n) for d in dirs} | {fs_dir_owner(rel, n)}
+
+
+def _clear_paths(ctx, tag, stem, files):
+  """File paths under the test's directory that leave some node other than
+  node0 clear (_path_owners). A directory's name may itself hash to the last
+  such node -- with 3 nodes it often does -- so several names are tried.
+  Yields (k, path, [clear nodes, highest first]), one path per directory."""
+  for d in range(16):
+    root = ctx.p(f'{tag}{d or ""}')
+    for k in range(files):
+      path = f'{root}/{stem}{k}'
+      busy = _path_owners(ctx, path) | {0}
+      free = [i for i in range(len(ctx.hosts) - 1, 0, -1) if i not in busy]
+      if free:
+        yield k, path, free
+        break
 
 
 def _ino(ctx, i, path):
@@ -80,8 +98,58 @@ def _verify(ctx, i, path, size, seed, deadline=OP_DEADLINE):
     return f'err {r.get("errno")}'
   if r['ret'].get('ok'):
     return 'ok'
-  ctx.metrics.setdefault('_first_wrong', (i, path, r['ret']))
+  if '_first_wrong' not in ctx.metrics:
+    ctx.metrics['_first_wrong'] = (i, path, r['ret'])
+    _layers_at_first_wrong(ctx, i, path, r['ret'], seed)
   return f'WRONG {r["ret"]}'
+
+
+def _layers_at_first_wrong(ctx, i, path, verdict, seed):
+  """Note which layer held which bytes at the first wrong read, at once: a
+  stale read after a partition heals is usually gone seconds later (#1564).
+
+  It must not change what it looks at. Only the raw stores are read -- 512,
+  under the replication layer, and 540, the write-back cache's copies --
+  never a cache pool, whose read fills or touches the copy; and only on the
+  page's owner and stand-in, and only where a lookup (no data, no
+  forwarding) shows a copy on that node.
+  @param i the node that read wrong bytes
+  @param path the file
+  @param verdict verify_file's result
+  @param seed the newest contents' seed
+  """
+  off = (verdict.get('mismatch') or {}).get('offset', 0)
+  page, n, cl = off // MiB, len(ctx.hosts), ctx.cl
+  ino = _ino(ctx, i, path)
+  tag = f'{ino >> 32}.{ino & 0xffffffff}'
+  o, hd = page_owner(ino, page, n), copy_holders(ino, page, n)[0]
+  new = pattern(seed, page * MiB, 8)
+  new = f'{int.from_bytes(new, "little"):x}'
+  ctx.note(f'first wrong read by node{i}: page {page}, owner node{o}, '
+           f'stand-in node{hd}; NEW bytes start {new}')
+  t0 = time.time()
+
+  def look(role):
+    out = []
+    for pool in ('512.0', '540.0'):
+      cmd = (f'{cl.env_prefix()} {cl.bin_dir}/cte_search {{}} {page} '
+             f'--blob-info --local --pool {pool} 2>&1 | grep -v INFO')
+      _, has = sh(ctx.hosts[role], cmd.format(f'{tag},{tag}') + ' | tail -1',
+                  timeout=30)
+      got = 'not looked at'
+      if re.search(r'\brc=0\b', has):
+        _, got = sh(ctx.hosts[role], cmd.format(tag) +
+                    ' | grep -oE "^replica 0.*" | grep -oE "words=.*"',
+                    timeout=30)
+      m = re.search(r'words=([0-9a-f]+)', got)
+      if m:
+        got = f'{"NEW" if m.group(1) == new else "NOT NEW"} {m.group(1)}'
+      out.append(f'node{role} {pool}: [{has.strip()[-45:]}] {got.strip()}')
+    return out
+  for lines in parallel(look, [o, hd]):
+    for ln in lines if isinstance(lines, list) else [repr(lines)]:
+      ctx.note(ln)
+  ctx.note(f'layers read in {time.time() - t0:.1f} s')
 
 
 def _diagnose_first_wrong(ctx):
@@ -263,14 +331,8 @@ def _cache_setup(ctx, tag):
   none of its path, so the reader's cache holds copies of remote pages.
   Returns (path, reader, seed)."""
   n = len(ctx.hosts)
-  root = ctx.p(tag)
-  ctx.ok(0, 'mkdir', path=root)
-  for k in range(24):
-    p = f'{root}/c{k}'
-    busy = _path_owners(ctx, p) | {0}
-    readers = [i for i in range(n - 1, 0, -1) if i not in busy]
-    if not readers:
-      continue
+  for k, p, readers in _clear_paths(ctx, tag, 'c', 24):
+    ctx.ok(0, 'mkdir', path=p.rsplit('/', 1)[0])
     ctx.ok(0, 'write_file', path=p, size=SIZE, seed=50 + k, fsync=True,
            timeout=600)
     r = readers[0]
@@ -379,3 +441,153 @@ def t_cache_holder_partitioned(ctx):
   if st != 'ok':
     _diagnose_first_wrong(ctx)
   ctx.check(st == 'ok', f'node{reader} 30 s after the split healed: {st}')
+
+
+def _split(ctx, victim, peers=None):
+  """Cut `victim` off from `peers` (default: every other node), both ways."""
+  peers = [i for i in range(len(ctx.hosts)) if i != victim] \
+      if peers is None else peers
+  ctx.cl.partition(ctx.hosts[victim], peers)
+  for i in peers:
+    ctx.cl.partition(ctx.hosts[i], [victim])
+
+
+def _overwrite_during_split(ctx, path, size, seed):
+  """node0 overwrites `path` with fsync once the others have taken over for
+  the node that was cut off (writes to its pages fail until then)."""
+  time.sleep(15)
+  t0 = time.time()
+  w = ctx.call(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
+               timeout=600)
+  while not w.get('ok') and time.time() - t0 < 60:
+    time.sleep(5)
+    w = ctx.call(0, 'write_file', path=path, size=size, seed=seed,
+                 fsync=True, timeout=600)
+  ctx.metrics['overwrite_after_split_s'] = round(time.time() - t0, 1)
+  ctx.check(w.get('ok'), f'node0 overwrite during the split failed 75 s '
+                         f'after it began: {w.get("err")}')
+
+
+def _converge(ctx, nodes, path, size, seed, limit):
+  """Read the file on `nodes` until all have the newest bytes. EIO may come
+  first; old or foreign bytes never may. Returns the seconds it took."""
+  t0, left = time.time(), list(nodes)
+  while left:
+    st = parallel(lambda i: _verify(ctx, i, path, size, seed), left)
+    wrong = [f'node{i}: {s}' for i, s in zip(left, st)
+             if str(s).startswith('WRONG')]
+    ctx.check(not wrong, f'{round(time.time() - t0, 1)} s after the split '
+                         f'healed: {"; ".join(wrong)}')
+    left = [i for i, s in zip(left, st) if s != 'ok']
+    ctx.check(not left or time.time() - t0 < limit,
+              f'{limit} s after the split healed: {list(zip(left, st))}')
+    if left:
+      time.sleep(2)
+  return round(time.time() - t0, 1)
+
+
+@test('owed_blob_survives_failed_overwrite', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_owed_survives_failed_overwrite(ctx):
+  """A node is cut off while node0 overwrites a file with fsync; pages the
+  node owns are then newest on its stand-in. The split heals, and before the
+  hand-back arrives the owner is given a write of the whole page (its disk
+  fails it), a truncate to 0 and a delete (both made to fail), each held so
+  that the hand-back arrives while it runs. None of them happened, so the
+  stand-in's bytes must come back: reads may fail meanwhile, and must never
+  return the bytes from before the split. Run with
+  CLIO_TEST_HANDOFF_PUSH_DELAY_MS=8000: much less and the hand-back is over
+  before the operations start, much more and it comes after they ended
+  (metric pushes_put_off is then 0)."""
+  cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
+  _, path, free = next(_clear_paths(ctx, 'of', 'o', 48), (0, None, None))
+  if not free:
+    raise TestUnsupported('no file path left an owner clear of it')
+  ctx.ok(0, 'mkdir', path=path.rsplit('/', 1)[0])
+  v = free[0]
+  vh = ctx.hosts[v]
+  ctx.ok(0, 'write_file', path=path, size=size, seed=70, fsync=True,
+         timeout=600)
+  ino = _ino(ctx, 0, path)
+  mine = [p for p in range(size // MiB) if page_owner(ino, p, n) == v]
+  if len(mine) < 3:
+    raise TestUnsupported(f'node{v} owns only {len(mine)} pages')
+  ops = [(mine[0], f'put {MiB} 90'), (mine[1], 'truncate 0'),
+         (mine[2], 'delete')]
+  tag = f'{ino >> 32}.{ino & 0xffffffff}'
+  log = f'{cl.run_dir}/logs/{vh}.runtime.log'
+
+  def logged(pat):
+    return int(sh(vh, f'grep -c "{pat}" {log}')[1].strip() or 0)
+  rejoins = logged('REJOINED, marking alive')
+  _split(ctx, v)
+  try:
+    _overwrite_during_split(ctx, path, size, 79)
+    cl.arm_replace_hold(vh, 20000, ['truncate', 'delete'])
+    cl.fail_tier(vh)
+  finally:
+    parallel(cl.heal, cl.hosts)
+  t0 = time.time()
+  # Until it knows it was cut off, the owner takes these for new operations.
+  while logged('REJOINED, marking alive') == rejoins:
+    if time.time() - t0 > 60:
+      cl.revive_tier(vh)
+      ctx.check(False, f'node{v} did not rejoin within 60 s')
+    time.sleep(0.5)
+  ctx.metrics['rejoin_s'] = round(time.time() - t0, 1)
+  try:
+    out = parallel(lambda o: sh(
+        vh, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 561.0 {tag} {o[0]} '
+            f'{o[1]}', timeout=120)[1], ops)
+  finally:
+    cl.revive_tier(vh)
+    cl.disarm_replace_hold(vh)
+  for k, o in enumerate(out):
+    rc = re.search(r'^rc=.*$', o, re.M)
+    ctx.check(rc, f'cte_blob_op {ops[k][1]} printed no result: {o[-500:]}')
+    out[k] = rc.group(0)
+  ctx.metrics['op_rcs'] = dict(zip([o[1].split()[0] for o in ops], out))
+  ctx.metrics['ops_s'] = round(time.time() - t0, 1)
+  ctx.metrics['held'] = logged('test hook holds a')
+  ctx.metrics['pushes_put_off'] = logged('put off a hand-back of')  # at info
+  bad = [o for o in out if not re.fullmatch(r'rc=[1-9]\d*', str(o))]
+  ctx.check(not bad, f'the operations were meant to fail: {out}')
+  ctx.metrics['converge_s'] = _converge(ctx, range(n), path, size, 79, 120)
+  # The caches may have hidden it: ask the owner's store itself.
+  for p, _ in ops:
+    want = f'{int.from_bytes(pattern(79, p * MiB, 8), "little"):x}'
+    _, got = sh(vh, f'{cl.env_prefix()} {cl.bin_dir}/cte_search {tag} {p} '
+                    f'--blob-info --local --pool 512.0 2>&1 | '
+                    f'grep -oE "^replica 0.*"', timeout=60)
+    ctx.check(f'size={MiB}' in got and f'words={want}' in got,
+              f'page {p} at its owner node{v}: {got.strip()} (wanted '
+              f'size={MiB} words={want})')
+
+
+@test('partition_with_another_node_down', 'repl', min_nodes=4,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_partition_with_another_down(ctx):
+  """One node is down before another is cut off, and stays down while the
+  split heals: the returning node must not wait for a list from it (it can
+  have changed nothing), and must never serve the bytes from before the
+  split. The node that was down then comes back and reads the same. Four
+  nodes: the side that goes on must see half of them, or it is a minority
+  and refuses the overwrite."""
+  path, reader, seed = _cache_setup(ctx, 'pd')
+  n = len(ctx.hosts)
+  # The path may need the node that goes down: its directories and inode then
+  # fail over to one that is up.
+  down = next(i for i in range(1, n) if i != reader)
+  _stop_node(ctx, down)
+  time.sleep(15)
+  _split(ctx, reader, [i for i in range(n) if i not in (reader, down)])
+  try:
+    _overwrite_during_split(ctx, path, SIZE, seed + 9)
+  finally:
+    parallel(ctx.cl.heal, [h for i, h in enumerate(ctx.hosts) if i != down])
+  up = [i for i in range(n) if i != down]
+  ctx.metrics['converge_s'] = _converge(ctx, up, path, SIZE, seed + 9, 60)
+  ctx.cl.heal(ctx.hosts[down])
+  _start_node(ctx, down)
+  ctx.metrics['down_converge_s'] = _converge(ctx, range(n), path, SIZE,
+                                             seed + 9, 120)

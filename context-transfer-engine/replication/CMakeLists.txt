@@ -11,6 +11,8 @@ add_clio_module_runtime(
     src/replication_runtime.cc
     src/replication_remote.cc
     src/replication_handoff_log.cc
+    src/replication_owed.cc
+    src/owed_blobs.cc
     src/autogen/replication_lib_exec.cc
 )
 
