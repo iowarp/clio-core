@@ -86,6 +86,7 @@ bool UseShmCache() {
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
+constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
@@ -200,6 +201,7 @@ void DumpRuntime() {
 int RunPhase(const std::string &phase, const fs::path &work,
              int kill_after_ms = 0) {
   ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
+  ctp::SystemInfo::Setenv(kWorkEnv, work.string(), 1);
   const std::string log = (work / ("phase_" + phase + ".log")).string();
   const auto t0 = std::chrono::steady_clock::now();
   int rc = 0;
