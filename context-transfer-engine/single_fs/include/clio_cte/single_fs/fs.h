@@ -347,6 +347,23 @@ class Fs {
    * @return 0 or an errno
    */
   int CleanStale(u64 ino, u64 from, u64 hw, u64 known_end);
+  /**
+   * Remove a file's stored bytes past its logged size, and log that they are
+   * gone. The caller holds the file's size lock.
+   *
+   * The record that set the size must be device-synced (WaitDurable) first. If
+   * it is lost after the bytes are removed, the file comes back at its old size
+   * with zeros where fsynced data was (#1586). Having put the record is enough
+   * for a process kill but not for power loss: the core frees the pages' blocks
+   * at once and may give them to another file, so the old size would return
+   * over that file's data.
+   * @param size the file's size
+   * @param hw the stale-extent bound, as for CleanStale
+   * @param known_end end of the bytes this mount may have put
+   * @return 0 or an errno; after an error the trim is still pending (hw stays
+   *         above the size) and the next growth or shrink does it
+   */
+  int TrimHeld(u64 ino, u64 size, u64 hw, u64 known_end);
   /** Truncate to `size` (grow or shrink), under the size lock. */
   int TruncateFile(u64 ino, u64 size);
   /** Log that no stored byte lies at or past `size` (kRecTrim). */
@@ -356,7 +373,22 @@ class Fs {
 
   // ---- durability (fs_durable.cc) ----
   void Loop();
+  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
   int FlushJournal();
+  /**
+   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * CommitChunk returned) and mu_.
+   * @param c receives the chunk
+   * @return false when nothing is buffered
+   */
+  bool TakeJournalLocked(Chunk *c);
+  /**
+   * Put and sync a taken chunk; on failure its records go back in front of
+   * the buffer. Caller holds dmu_.
+   * @param c the chunk TakeJournalLocked filled
+   * @return 0 or an errno
+   */
+  int CommitChunk(const Chunk &c);
   int WriteBack();
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
@@ -394,6 +426,13 @@ class Fs {
   void FreeOrphans();
   int WaitDurable(u64 seq);
   int Recover();
+  /**
+   * Apply the journal's records after the superblock's written-back point.
+   * @param from_chunk the superblock's first chunk
+   * @param after_seq the last record the items already hold
+   * @return 0, or an errno; EIO when durable records are missing (nothing is
+   *         deleted then, and the namespace must not be mounted)
+   */
   int ReplayJournal(u64 from_chunk, u64 after_seq);
 
   Options opt_;

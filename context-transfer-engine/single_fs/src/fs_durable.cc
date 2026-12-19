@@ -243,24 +243,42 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
   std::lock_guard<NsMutex> g(mu_);
   replaying_ = true;
   u64 expect = after_seq + 1;
-  bool stop = false;
   next_chunk_ = from_chunk;
   for (const u64 no : nos) {
-    if (no < from_chunk || stop) {
-      store_.DeleteChunk(no);  // covered by W, or past the journal's end
+    if (no < from_chunk) {
+      store_.DeleteChunk(no);  // covered by W
       continue;
     }
     Chunk c;
     rc = store_.ReadChunk(no, &c);
-    if (rc == ENOENT || rc == EBADMSG || (rc == 0 && c.first_seq != expect)) {
-      // Torn (its put never synced) or not the continuation: the journal
-      // ends before it. Only the last chunk can be torn, since a chunk is
-      // synced before the next is put.
-      const bool covered = rc == 0 && c.last_seq < expect;
-      rc = 0;  // handled: not an error of the mount
-      store_.DeleteChunk(no);
-      if (!covered) stop = true;
+    if (rc == 0 && c.last_seq < expect) {
+      store_.DeleteChunk(no);  // covered by W, its delete was cut short
       continue;
+    }
+    const bool torn = rc == ENOENT || rc == EBADMSG;
+    if (torn && no == nos.back()) {
+      // The daemon died before this chunk was synced: no one was told that
+      // its records are durable. Only the last chunk can be torn, since a
+      // chunk is synced before the next is put.
+      rc = 0;  // not an error of the mount
+      store_.DeleteChunk(no);
+      break;
+    }
+    // The first chunk after W may begin at or before W: versions before
+    // #1589 took records logged after the snapshot into the same chunk.
+    const bool spans_w = rc == 0 && expect == after_seq + 1 &&
+                         c.first_seq <= expect;
+    if (torn || (rc == 0 && c.first_seq != expect && !spans_w)) {
+      // Durable records are missing, with others behind them. Going on would
+      // bring up a namespace that silently lost files: keep the chunks and
+      // refuse the mount.
+      HLOG(kError, "single_fs {}: the journal has a gap: record {} is next but "
+           "chunk {} (last is {}) {}; not mounting, the journal is kept",
+           opt_.name, expect, no, nos.back(),
+           torn ? std::string("is damaged")
+                : "starts at record " + std::to_string(c.first_seq));
+      rc = EIO;
+      break;
     }
     if (rc != 0) {
       HLOG(kError, "single_fs {}: journal chunk {} unreadable: {}", opt_.name, no,
@@ -304,25 +322,26 @@ void Fs::FreeOrphans() {
   }
 }
 
+bool Fs::TakeJournalLocked(Chunk *c) {
+  if (jbuf_.empty()) return false;
+  c->payload.swap(jbuf_);
+  c->first_seq = jbuf_first_;
+  c->last_seq = jbuf_last_;
+  jbuf_first_ = jbuf_last_ = 0;
+  c->no = next_chunk_++;
+  return true;
+}
+
 int Fs::FlushJournal() {
-  std::string buf;
-  u64 first = 0;
-  u64 last = 0;
-  u64 no = 0;
+  Chunk c;
   {
     std::lock_guard<NsMutex> g(mu_);
-    if (jbuf_.empty()) return 0;
-    buf.swap(jbuf_);
-    first = jbuf_first_;
-    last = jbuf_last_;
-    jbuf_first_ = jbuf_last_ = 0;
-    no = next_chunk_++;
+    if (!TakeJournalLocked(&c)) return 0;
   }
-  Chunk c;
-  c.no = no;
-  c.first_seq = first;
-  c.last_seq = last;
-  c.payload = std::move(buf);
+  return CommitChunk(c);
+}
+
+int Fs::CommitChunk(const Chunk &c) {
   int rc = store_.PutChunk(c);
   if (rc == 0) rc = store_.SyncJournal();
   std::lock_guard<NsMutex> g(mu_);
@@ -331,18 +350,18 @@ int Fs::FlushJournal() {
     // the same chunk number (a torn copy there must not end the journal
     // before a later chunk).
     jbuf_.insert(0, c.payload);
-    jbuf_first_ = first;
-    if (jbuf_last_ == 0) jbuf_last_ = last;
-    next_chunk_ = no;
+    jbuf_first_ = c.first_seq;
+    if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
+    next_chunk_ = c.no;  // no other take came between: dmu_ is held
     return rc;
   }
-  chunks_.emplace_back(no, last);
-  durable_seq_ = last;
+  chunks_.emplace_back(c.no, c.last_seq);
+  durable_seq_ = c.last_seq;
   // Freed files whose free record is now durable: their data can go now,
   // even when write-back is stuck (a full tier is exactly when it is).
   bool queued = false;
   for (auto &pf : pending_frees_) {
-    if (pf.seq <= last && !pf.data_queued) {
+    if (pf.seq <= c.last_seq && !pf.data_queued) {
       PendingFree job{pf.seq, pf.ino, {}};
       job.data_only = true;
       job.pages = pf.pages;
@@ -468,9 +487,12 @@ int Fs::WriteBack() {
   std::vector<u64> orphans;
   std::vector<u64> frees;
   u64 s_seq = 0;
+  Chunk chunk;
+  bool have_chunk = false;
   {
     std::lock_guard<NsMutex> g(mu_);
-    s_seq = jbuf_last_ != 0 ? jbuf_last_ : durable_seq_.load();
+    have_chunk = TakeJournalLocked(&chunk);
+    s_seq = have_chunk ? chunk.last_seq : durable_seq_.load();
     // Frees at or before S not deleted yet: the superblock carries them,
     // since W passing S lets their records leave the journal.
     std::unordered_set<u64> later;
@@ -491,7 +513,7 @@ int Fs::WriteBack() {
     }
     orphans.assign(orphans_.begin(), orphans_.end());
   }
-  int rc = FlushJournal();  // takes exactly the records the snaps hold
+  int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
   for (const auto &sn : inodes) {
     if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
