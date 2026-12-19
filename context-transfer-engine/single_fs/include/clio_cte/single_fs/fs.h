@@ -427,6 +427,25 @@ class Fs {
   int WaitDurable(u64 seq);
   int Recover();
   /**
+   * Decide about a journal with durable records missing before chunk `no`:
+   * fail, or, when the filesystem is recorded as written with deferred syncs,
+   * go on without the rest, which is moved aside.
+   * @param nos every chunk in the journal, ascending
+   * @param no the chunk that does not continue it
+   * @param expect the first record that is missing
+   * @param what what is wrong with the chunk
+   * @return 0 to end the replay here, EIO to refuse the mount
+   */
+  int JournalGap(const std::vector<u64> &nos, u64 no, u64 expect,
+                 const std::string &what);
+  /**
+   * Record in the superblock whether the journal's syncs are deferred from
+   * now on. Runs at the end of recovery, so the replay used what was recorded
+   * when the chunks were put, not today's setting.
+   * @return 0 or an errno
+   */
+  int RecordSyncMode();
+  /**
    * Apply the journal's records after the superblock's written-back point.
    * @param from_chunk the superblock's first chunk
    * @param after_seq the last record the items already hold

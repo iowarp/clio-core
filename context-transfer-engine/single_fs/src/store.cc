@@ -263,6 +263,26 @@ void Store::DeleteChunk(u64 no) {
   d.Wait();
 }
 
+int Store::SetAsideChunk(u64 no, u64 gen) {
+  const std::string name = fmt::ChunkName(no);
+  std::string blob;
+  int rc = ReadBlob(journal_, name, &blob);
+  if (rc == EIO) return rc;
+  if (rc == 0 && !blob.empty()) {
+    rc = WriteBlob(journal_, "lost." + std::to_string(gen) + "." + name, blob);
+    if (rc != 0) return rc;
+  }
+  DeleteChunk(no);
+  return 0;
+}
+
+int Store::SyncIsDeferred(u32 *deferred) {
+  auto f = core_.AsyncSyncTag(journal_, PoolQuery::Local());
+  f.Wait();
+  *deferred = f->deferred_ != 0 ? 1 : 0;
+  return CoreErrno(f->GetReturnCode());
+}
+
 int Store::SyncJournal() { return SyncTag(journal_); }
 
 int Store::ReadSupers(std::vector<Super> *out) {

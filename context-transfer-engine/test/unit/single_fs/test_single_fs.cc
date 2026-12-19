@@ -84,6 +84,7 @@ bool UseShmCache() {
   return ctp::SystemInfo::Getenv("SFS_TEST_SHM_CACHE") == "1";
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
+constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
@@ -113,6 +114,11 @@ unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
 
 /** Runtime config: one persistent core pool, plus the shm cache over it
  *  when SFS_TEST_SHM_CACHE=1. */
+/** @return whether the test runs the core with fsync_mode "deferred" */
+bool DeferredSyncs() {
+  return !ctp::SystemInfo::Getenv(kDeferredEnv).empty();
+}
+
 std::string WriteConfig(const fs::path &work) {
   auto p = [&work](const char *name) { return (work / name).generic_string(); };
   const std::string yaml = p("single_fs.yaml");
@@ -130,7 +136,9 @@ std::string WriteConfig(const fs::path &work) {
        "        score: 1.0\n"
        "        persistence_level: long_term\n"
        "    performance:\n"
-       "      metadata_log_path: \"" << p("core_meta") << "\"\n";
+       "      metadata_log_path: \"" << p("core_meta") << "\"\n"
+       "      fsync_mode: "
+    << (DeferredSyncs() ? "deferred" : "durable") << "\n";
   if (UseShmCache()) {
     f << "  - mod_name: clio_cte_core_shm_cache_writethru\n"
          "    pool_name: single_fs_shm_cache\n"
@@ -661,13 +669,29 @@ void PhaseGapWork() {
   _exit(0);
 }
 
-/** The mount is refused, every time, and the other chunks stay. */
+/**
+ * Durable syncs: the mount is refused, every time, and the other chunks stay.
+ * Deferred syncs: it comes up with what was before the gap, and the chunks
+ * after it have left the journal.
+ */
 void PhaseGapVerify() {
   for (int i = 0; i < 2; ++i) {
     sfs::Fs f(Opts());
-    CHK(f.Mount() == EIO);
     std::vector<u64> chunks;
-    CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 4);
+    if (!DeferredSyncs()) {
+      CHK(f.Mount() == EIO);
+      CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 4);
+      continue;
+    }
+    CHK(f.Mount() == 0);
+    for (int k = 0; k < 5; ++k) {
+      sfs::Attr a;
+      CHK(Resolve(f, "/g" + std::to_string(k), &a) == (k < 2 ? 0 : ENOENT));
+    }
+    const std::string name = "new" + std::to_string(i);
+    const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+    CHK(ino != 0 && f.Fsync(ino) == 0);
+    f.Unmount();
   }
 }
 
@@ -899,8 +923,8 @@ TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
-TEST_CASE("single_fs: a journal with a gap is not mounted",
-          "[single_fs][crash]") {
+/** Lose a chunk in the middle of the journal, then mount twice. */
+void RunGap() {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
@@ -910,6 +934,18 @@ TEST_CASE("single_fs: a journal with a gap is not mounted",
   REQUIRE(RunPhase("gap_verify", work) == 0);
   rt.Stop(work);
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a journal with a gap is not mounted",
+          "[single_fs][crash]") {
+  RunGap();
+}
+
+TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
+          "[single_fs][crash]") {
+  ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
+  RunGap();
+  ctp::SystemInfo::Unsetenv(kDeferredEnv);
 }
 
 /** Kill the daemon `rounds` times mid-workload; verify after each. */

@@ -222,7 +222,11 @@ used.</p>
   A torn last chunk is the normal trace of a kill: it was never synced, so it
   is deleted. A missing, damaged or out-of-sequence chunk with others behind it
   means durable records were lost: the mount fails with <code>EIO</code>, logs
-  which chunk, and keeps the journal.</li>
+  which chunk, and keeps the journal. If the superblock records that the journal
+  was written with <code>fsync_mode: deferred</code>, whose syncs promise
+  nothing, the mount comes up with the records before the gap instead, logs the
+  first lost record, and keeps the later chunks as <code>lost.*</code> blobs in
+  the journal tag.</li>
   <li>Free the orphans (no kernel reference survives a remount), sync the
   data tag (pages a dead mount put and never synced), then flush the
   journal.</li>
