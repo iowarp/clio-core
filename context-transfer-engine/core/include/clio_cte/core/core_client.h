@@ -716,6 +716,14 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Whether this client had a cache segment and may no longer use it, because
+   * the runtime that owned it is gone. What was buffered there may be lost:
+   * CachedPending and CachedTagError answer 0 from then on.
+   * @return true once the segment this client attached is unusable
+   */
+  bool CacheLost() const { return cache_ != nullptr && !HasCache(); }
+
+  /**
    * Writes of one blob still buffered in the shared-memory cache: logged by
    * a put and not yet landed at the blob's home (wbegin_ - retired_).
    * @param tag_id tag of the blob
