@@ -244,9 +244,12 @@ class Cluster:
             f'{self.local_root}/test_name_add_delay',
         # Test-only hold of an owner's replacing write (arm_replace_hold()).
         'CLIO_TEST_REPLACE_FILE': f'{self.local_root}/test_replace',
-        # Delay hooks set for the whole run (CLIO_TEST_*_DELAY_MS).
+        # Test-only late hand-backs (hold_pushes()).
+        'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
+        # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
+        # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
-           if re.fullmatch(r'CLIO_TEST_\w+_DELAY_MS', v)},
+           if re.fullmatch(r'CLIO_TEST_(\w+_DELAY_MS|PEER_LEASE)', v)},
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -658,7 +661,8 @@ compose:
              f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
              f'{self.local_root}/conf {self.local_root}/test_partition '
-             f'{self.local_root}/test_replace; '
+             f'{self.local_root}/test_replace '
+             f'{self.local_root}/test_late_push; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -812,6 +816,13 @@ compose:
     """Undo arm_replace_hold() on `host`."""
     sh(host, f'rm -rf {self.local_root}/test_replace '
              f'{self.local_root}/test_replace.*')
+
+  def hold_pushes(self, host, ops):
+    """Hold every hand-back of the kinds in `ops` ("write", "delete",
+    "truncate") that arrives at `host`, as if it were still on its way
+    (test hook CLIO_TEST_LATE_PUSH_FILE). [] releases them."""
+    f = f'{self.local_root}/test_late_push'
+    sh(host, f'echo "{" ".join(ops)}" > {f}' if ops else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""

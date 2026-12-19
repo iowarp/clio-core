@@ -47,21 +47,30 @@
 
 #include "simple_test.h"
 
+using clio::cte::replication::ChangeId;
+using clio::cte::replication::ChangeIds;
 using clio::cte::replication::OwedBlobs;
 using clio::cte::replication::OwedList;
+using clio::cte::replication::SteadyNow;
+using clio::cte::replication::SteadyNs;
+using Judgement = OwedBlobs::Judgement;
 using Verdict = OwedBlobs::Verdict;
 using u32 = clio::run::u32;
 using u64 = clio::run::u64;
 
 namespace {
-constexpr u64 kSec = 1000000000ull;
-constexpr u64 kNow = 1000 * kSec;
+constexpr SteadyNs kSec = 1000000000ll;
+/** Every time here is seconds after this, which the first round precedes. */
+const SteadyNs kNow = SteadyNow() + 3600 * kSec;
+
+/** @return the k-th change container 2 made */
+ChangeId Change(u64 k) { return ChangeId{(2ull << 48) | 77, k}; }
 
 /** A list of one blob changed `age_s` seconds ago, `cover` bytes long. */
 OwedList OneBlob(const std::string &key, u64 age_s, u64 cover,
-                 std::set<u32> stood_in) {
+                 std::set<u32> stood_in, ChangeId id = Change(1)) {
   OwedList l;
-  l.blobs_[key] = {cover, age_s * kSec + 1};
+  l.blobs_[key] = {cover, age_s * kSec + 1, id, false};
   l.stood_in_ = std::move(stood_in);
   return l;
 }
@@ -76,6 +85,16 @@ struct Round {
   bool ListsIn() {
     return owed.ListsIn([this](u32 c) { return Alive(c); }, &missing);
   }
+  /** `peer` answers at once, at kNow + at_s. */
+  void Answer(u32 peer, const OwedList &l, SteadyNs at_s = 0) {
+    owed.Answer(peer, l, kNow + at_s * kSec, kNow + at_s * kSec);
+  }
+  /** A push of change `id`, `age_s` old, arrives at kNow + at_s. */
+  Judgement Push(const std::string &key, ChangeId id, u64 age_s,
+                 SteadyNs at_s) {
+    SteadyNs lo = 0, hi = 0;
+    return owed.Judge(key, id, age_s * kSec + 1, kNow + at_s * kSec, &lo, &hi);
+  }
   Verdict Check(const std::string &key) {
     return owed.Check(key, ListsIn(), [this](u32 c) { return Alive(c); });
   }
@@ -84,29 +103,35 @@ struct Round {
 
 TEST_CASE("OwedList wire form", "[owed]") {
   OwedList a = OneBlob("3.7.12", 5, 1 << 20, {0, 2});
-  a.blobs_["4.1.x"] = {~0ull, 0};
+  a.blobs_["4.1.x"] = {~0ull, 0, Change(9), true};
   OwedList b;
   REQUIRE(OwedList::Decode(a.Encode(), &b));
   REQUIRE(b.stood_in_ == a.stood_in_);
   REQUIRE(b.blobs_.size() == 2);
   REQUIRE(b.blobs_["3.7.12"].cover_ == (1u << 20));
-  REQUIRE(b.blobs_["3.7.12"].age_plus_one_ == 5 * kSec + 1);
+  REQUIRE(b.blobs_["3.7.12"].age_plus_one_ == 5ull * kSec + 1);
+  REQUIRE(b.blobs_["3.7.12"].id_ == Change(1));
+  REQUIRE(!b.blobs_["3.7.12"].meta_);
+  REQUIRE(b.blobs_["4.1.x"].id_ == Change(9));
+  REQUIRE(b.blobs_["4.1.x"].meta_);
   const std::string s = a.Encode();
   REQUIRE(!OwedList::Decode(s.substr(0, s.size() - 1), &b));
   REQUIRE(!OwedList::Decode("", &b));
+  // What a node from before change ids sends when it owes nothing.
+  REQUIRE(!OwedList::Decode(std::string(4, '\0'), &b));
 }
 
 TEST_CASE("Only the owed blob is held, until it lands", "[owed]") {
   Round r;
   REQUIRE(r.Check("a") == Verdict::kWait);  // nobody answered yet
-  r.owed.Answer(0, OwedList(), kNow);
+  r.Answer(0, OwedList());
   REQUIRE(r.Check("a") == Verdict::kWait);  // 2 is alive: ask it too
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   REQUIRE(r.Check("a") == Verdict::kWait);
   REQUIRE(r.Check("b") == Verdict::kGo);
   REQUIRE(r.owed.MustAsk(2));
   REQUIRE(!r.owed.MustAsk(0));
-  r.owed.Answer(2, OwedList(), kNow);
+  r.Answer(2, OwedList());
   REQUIRE(r.Check("a") == Verdict::kGo);
   REQUIRE(r.owed.Pending() == 0);
 }
@@ -117,7 +142,7 @@ TEST_CASE("A peer that was down all along is not waited for", "[owed]") {
   REQUIRE(r.Check("a") == Verdict::kWait);
   OwedList none;
   none.stood_in_ = {0};
-  r.owed.Answer(0, none, kNow);
+  r.Answer(0, none);
   REQUIRE(r.Check("a") == Verdict::kGo);
 }
 
@@ -126,7 +151,7 @@ TEST_CASE("A dead stand-in that never listed is waited for", "[owed]") {
   r.live = {0};
   OwedList names2;
   names2.stood_in_ = {2};
-  r.owed.Answer(0, names2, kNow);
+  r.Answer(0, names2);
   REQUIRE(r.Check("a") == Verdict::kWait);
   REQUIRE(r.missing == std::vector<u32>{2});
   r.owed.GiveUp(2);  // the time limit
@@ -135,8 +160,8 @@ TEST_CASE("A dead stand-in that never listed is waited for", "[owed]") {
 
 TEST_CASE("EIO lasts only while the holder is down", "[owed]") {
   Round r;
-  r.owed.Answer(0, OwedList(), kNow);
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   r.live = {0};
   REQUIRE(r.Check("a") == Verdict::kLost);
   REQUIRE(r.Check("b") == Verdict::kGo);
@@ -148,62 +173,67 @@ TEST_CASE("EIO lasts only while the holder is down", "[owed]") {
 
 TEST_CASE("A write that replaces the blob ends the hold", "[owed]") {
   Round r;
-  r.owed.Answer(0, OwedList(), kNow);
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   REQUIRE(!r.owed.Replaces("a", 1, 200, 0));   // not from the start
   REQUIRE(!r.owed.Replaces("a", 0, 99, 0));    // the stand-in wrote further
   REQUIRE(!r.owed.Replaces("a", 0, 100, 150)); // the copy here is longer
   REQUIRE(r.owed.Replaces("a", 0, 100, 100));
-  r.owed.Supersede("a", kNow);
+  r.owed.Changed("a", kNow, 1);
   REQUIRE(r.Check("a") == Verdict::kGo);
-  // The old change stays refused, however late it comes ...
-  REQUIRE(r.owed.Superseded("a", 3605 * kSec + 1, kNow + 3600 * kSec));
-  r.owed.Answer(2, OneBlob("a", 65, 100, {2}), kNow + 60 * kSec);
+  // The old change stays refused, however late it comes and however young it
+  // then looks ...
+  REQUIRE(r.Push("a", Change(1), 1, 3600) == Judgement::kStale);
+  r.Answer(2, OneBlob("a", 65, 100, {2}), 60);
   REQUIRE(r.Check("a") == Verdict::kGo);
   // ... but a change from a later absence must land.
-  REQUIRE(!r.owed.Superseded("a", 5 * kSec + 1, kNow + 60 * kSec));
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow + 60 * kSec);
+  REQUIRE(r.Push("a", Change(2), 5, 61) == Judgement::kAsk);
+  r.Answer(2, OneBlob("a", 5, 100, {2}, Change(2)), 60);
   REQUIRE(r.Check("a") == Verdict::kWait);
+  REQUIRE(r.Push("a", Change(2), 5, 60) == Judgement::kLand);
 }
 
 TEST_CASE("A failed replacement keeps the blob owed", "[owed]") {
   Round r;
-  r.owed.Answer(0, OwedList(), kNow);
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   r.owed.BeginReplace("a");
   REQUIRE(r.owed.Replacing("a"));               // a push is put off
   REQUIRE(r.Check("a") == Verdict::kWait);      // others wait for the outcome
-  REQUIRE(!r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));
-  r.owed.EndReplace("a", false, kNow);
+  REQUIRE(r.Push("a", Change(1), 6, 1) == Judgement::kLand);
+  r.owed.EndReplace("a");
   REQUIRE(!r.owed.Replacing("a"));
   REQUIRE(r.Check("a") == Verdict::kWait);
-  REQUIRE(!r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));  // may land
+  REQUIRE(r.Push("a", Change(1), 6, 1) == Judgement::kLand);
   // Two at once: pushes are put off until both ended; one success is enough.
   r.owed.BeginReplace("a");
   r.owed.BeginReplace("a");
-  r.owed.EndReplace("a", true, kNow);
+  r.owed.Changed("a", kNow, 1);
+  r.owed.EndReplace("a");
   REQUIRE(r.owed.Replacing("a"));
   REQUIRE(r.Check("a") == Verdict::kGo);
-  r.owed.EndReplace("a", false, kNow);
+  r.owed.EndReplace("a");
   REQUIRE(!r.owed.Replacing("a"));
-  REQUIRE(r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));
+  REQUIRE(r.Push("a", Change(1), 6, 1) == Judgement::kStale);
 }
 
 TEST_CASE("A change listed while it is replaced stays owed", "[owed]") {
   Round r;
-  r.owed.Answer(0, OwedList(), kNow);
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   r.owed.BeginReplace("a");
-  r.owed.Answer(2, OneBlob("a", 1, 200, {2}), kNow + 3 * kSec);
-  r.owed.EndReplace("a", true, kNow);
+  r.Answer(2, OneBlob("a", 1, 200, {2}, Change(2)), 3);
+  r.owed.Changed("a", kNow, 1);
+  r.owed.EndReplace("a");
   REQUIRE(r.Check("a") == Verdict::kWait);
+  REQUIRE(r.Push("a", Change(2), 1, 3) == Judgement::kLand);
 }
 
 TEST_CASE("A blob is not replaced under a hand-back", "[owed]") {
   Round r;
   auto alive = [&r](u32 c) { return r.Alive(c); };
-  r.owed.Answer(0, OwedList(), kNow);
-  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));
   REQUIRE(r.owed.MayReplace("a", false, true, alive));
   r.owed.BeginLanding("a");
   REQUIRE(!r.owed.MayReplace("a", false, true, alive));
@@ -215,7 +245,7 @@ TEST_CASE("A blob is not replaced under a hand-back", "[owed]") {
   r.live = {0};  // its holder died half way: nothing more will come
   REQUIRE(r.owed.MayReplace("a", false, true, alive));
   r.live = {0, 2};
-  r.owed.Answer(2, OwedList(), kNow);  // handed back
+  r.Answer(2, OwedList());  // handed back
   REQUIRE(r.owed.MayReplace("a", false, true, alive));
   REQUIRE(r.Check("a") == Verdict::kGo);
 }
@@ -225,10 +255,10 @@ TEST_CASE("A hold ends with its operation", "[owed]") {
   using clio::cte::replication::OwedState;
   auto st = std::make_shared<OwedState>();
   st->blobs_.Begin(1, {0}, OwedBlobs::Clock::now(), true);
-  st->blobs_.Answer(0, OneBlob("a", 5, 100, {0}), kNow);
+  st->blobs_.Answer(0, OneBlob("a", 5, 100, {0}), kNow, kNow);
   {
-    OwedHold h;  // the operation is cancelled: never Succeed()
-    { std::lock_guard<std::mutex> g(st->mu_); h.ReplaceLocked(st, "a", kNow); }
+    OwedHold h;  // the operation is cancelled: never Changed()
+    { std::lock_guard<std::mutex> g(st->mu_); h.ChangeLocked(st, "a", true); }
     REQUIRE(st->blobs_.Replacing("a"));
     REQUIRE(h.Replacing());
   }
@@ -237,17 +267,149 @@ TEST_CASE("A hold ends with its operation", "[owed]") {
   std::weak_ptr<OwedState> gone = st;
   {
     OwedHold h;
-    { std::lock_guard<std::mutex> g(st->mu_); h.ReplaceLocked(st, "a", kNow); }
+    { std::lock_guard<std::mutex> g(st->mu_); h.ChangeLocked(st, "a", true); }
     st.reset();  // the container goes away first
-    h.Succeed();
+    h.End();
   }
   REQUIRE(gone.expired());
 }
 
 TEST_CASE("An unknown length is never replaced", "[owed]") {
   Round r;
-  r.owed.Answer(2, OneBlob("a", 5, ~0ull, {2}), kNow);
+  r.Answer(2, OneBlob("a", 5, ~0ull, {2}));
   REQUIRE(!r.owed.Replaces("a", 0, 1ull << 40, 0));
+}
+
+TEST_CASE("A stand-in's write after the owner's lands", "[changes]") {
+  // The owner is back and replaced the blob, but container 2 still holds it
+  // dead and takes a client's write 2 s later. Then it answers.
+  Round r;
+  REQUIRE(r.owed.Changed("a", kNow, 1).needed_);
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 3, 100, {2}), 5);
+  REQUIRE(r.Check("a") == Verdict::kWait);
+  REQUIRE(r.Push("a", Change(1), 3, 5) == Judgement::kLand);
+}
+
+TEST_CASE("A change made before the owner's is void", "[changes]") {
+  Round r;
+  REQUIRE(r.owed.Changed("a", kNow, 1).needed_);  // before any list is in
+  REQUIRE(r.owed.Changed("a", kNow, 1).needed_);  // and its newer time too
+  REQUIRE(!r.owed.Changed("a", kNow, 0).needed_);  // nothing can be owed
+  const auto voided = r.owed.Answer(2, OneBlob("a", 9, 100, {2}),
+                                    kNow + 5 * kSec, kNow + 6 * kSec);
+  REQUIRE(voided.size() == 1);
+  REQUIRE(voided[0].second == Change(1));
+  r.Answer(0, OwedList());
+  REQUIRE(r.Check("a") == Verdict::kGo);
+  REQUIRE(r.Push("a", Change(1), 0, 600) == Judgement::kStale);
+  // Forgotten once its maker no longer names it.
+  REQUIRE(r.owed.Unsettled());
+  const SteadyNs later = SteadyNow() + 7200 * kSec;
+  r.owed.Answer(2, OwedList(), later, later);
+  REQUIRE(!r.owed.Unsettled());
+}
+
+TEST_CASE("A peer that still holds the owner dead settles nothing",
+          "[changes]") {
+  OwedBlobs owed;
+  owed.Unsettle({2});
+  OwedList l;
+  l.holds_dead_ = true;
+  OwedList wire;
+  REQUIRE(OwedList::Decode(l.Encode(), &wire));
+  owed.Answer(2, wire, kNow, kNow);
+  REQUIRE(owed.Unsettled());  // it may take another change
+  owed.Answer(2, OwedList(), kNow + kSec, kNow + kSec);
+  REQUIRE(!owed.Unsettled());
+}
+
+TEST_CASE("A slow answer decides nothing, a quick one does", "[changes]") {
+  Round r;
+  r.owed.Changed("a", kNow, 1);
+  // Made 1 s after the owner's, but the answer took 4 s.
+  r.owed.Answer(2, OneBlob("a", 2, 100, {2}), kNow, kNow + 4 * kSec);
+  REQUIRE(r.Push("a", Change(1), 2, 4) == Judgement::kAsk);
+  r.owed.Answer(2, OneBlob("a", 4, 100, {2}), kNow + 5 * kSec,
+                kNow + 5 * kSec);
+  REQUIRE(r.Push("a", Change(1), 4, 5) == Judgement::kLand);
+  // An answer overtaken by that one changes nothing.
+  r.owed.Answer(2, OwedList(), kNow + kSec, kNow + 6 * kSec);
+  REQUIRE(r.Push("a", Change(1), 5, 6) == Judgement::kLand);
+}
+
+TEST_CASE("A push its maker has settled is refused", "[changes]") {
+  Round r;
+  r.owed.Changed("a", kNow, 1);
+  REQUIRE(r.Push("a", Change(1), 0, 5) == Judgement::kAsk);
+  r.Answer(2, OwedList(), 6);
+  REQUIRE(r.Push("a", Change(1), 0, 5) == Judgement::kStale);
+}
+
+TEST_CASE("A restart keeps marks and voided changes", "[changes]") {
+  OwedBlobs owed;  // a new process: no round
+  owed.Unsettle({0, 2});
+  owed.Restore("a", kNow - 10 * kSec, 1, {Change(1)});
+  owed.Restore("b", kNow - 10 * kSec, 1, {});
+  REQUIRE(owed.Unsettled());
+  REQUIRE(owed.WantAsk(0));
+  SteadyNs lo = 0, hi = 0;
+  REQUIRE(owed.Judge("a", Change(1), 1, kNow, &lo, &hi) == Judgement::kStale);
+  REQUIRE(owed.Judge("b", Change(3), 60 * kSec, kNow, &lo, &hi) ==
+          Judgement::kStale);
+  REQUIRE(owed.Judge("b", Change(4), 1, kNow, &lo, &hi) == Judgement::kAsk);
+  int logged = 0;
+  owed.ForEachLogged(1, [&logged](const std::string &, SteadyNs,
+                                  const std::vector<ChangeId> &) { ++logged; });
+  REQUIRE(logged == 3);  // two marks and one voided change
+  owed.Answer(2, OneBlob("b", 1, 100, {2}, Change(4)), kNow, kNow);
+  REQUIRE(owed.Judge("b", Change(4), 1 * kSec, kNow, &lo, &hi) ==
+          Judgement::kLand);
+}
+
+TEST_CASE("A change of unknown age never beats the owner's", "[changes]") {
+  Round r;
+  OwedList l = OneBlob("a", 0, 100, {2});
+  l.blobs_["a"].age_plus_one_ = 0;
+  r.Answer(2, l, 5);
+  SteadyNs lo = 0, hi = 0;
+  REQUIRE(r.owed.Judge("a", Change(1), 0, kNow, &lo, &hi) == Judgement::kLand);
+  r.owed.Changed("a", kNow, 1);
+  REQUIRE(r.owed.Judge("a", Change(1), 0, kNow + kSec, &lo, &hi) ==
+          Judgement::kAsk);
+}
+
+TEST_CASE("Marks go only once every peer was asked", "[changes]") {
+  OwedBlobs owed;
+  owed.SetPruneAt(2);
+  const SteadyNs old = SteadyNow() - 3600 * kSec;
+  for (const char *k : {"a", "b", "c", "d"}) owed.Changed(k, old, 0);
+  REQUIRE(owed.WantAsk(0));
+  owed.Answer(0, OwedList(), SteadyNow(), SteadyNow());
+  owed.Prune({0, 2});  // 2 is down: it may hold an older change of any
+  REQUIRE(owed.Marks() == 4);
+  REQUIRE(!owed.WantAsk(0));
+  REQUIRE(owed.WantAsk(2));
+  // It is back, with a change of "a" made after the owner's.
+  owed.Answer(2, OneBlob("a", 60, 100, {2}), SteadyNow(), SteadyNow());
+  owed.Prune({0, 2});
+  REQUIRE(owed.Marks() == 1);
+  REQUIRE(owed.ChangedAt("a") == old);
+}
+
+TEST_CASE("Change ids are never reused", "[changes]") {
+  ChangeIds a;
+  a.Start(3, 0, 1000);
+  const ChangeId first = a.Next();
+  REQUIRE(first.Container() == 3);
+  REQUIRE(!(first == a.Next()));
+  ChangeIds b;  // restarted in the same ms, or with the clock set back
+  b.Start(3, a.Boot(), 1000);
+  REQUIRE(b.Boot() > a.Boot());
+  ChangeIds c;
+  c.Start(3, b.Boot(), 5);
+  REQUIRE(c.Boot() > b.Boot());
+  REQUIRE(c.Next().Container() == 3);
 }
 
 SIMPLE_TEST_MAIN()

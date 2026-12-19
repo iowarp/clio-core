@@ -116,7 +116,9 @@ runtime:
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.
   # Failure-detection knobs (environment only):
   #   CLIO_PROBE_SILENCE_S     default 30 -- a peer silent this long is declared
-  #                            dead and the tasks waiting on it fail.
+  #                            dead and the tasks waiting on it fail. Use the
+  #                            same value on every node: each one relies on its
+  #                            peers not giving up on it sooner (#1592).
   #   CLIO_NET_RETRY_TIMEOUT_S default 30 -- how long a send to an unreachable
   #                            peer is retried before its task fails (network-
   #                            timeout RC). Lower both (e.g. 5) for a filesystem
@@ -708,7 +710,9 @@ compose:
     # Base path of the handoff log (one file per container, suffixed
     # ".<container>"): the changes a container made while covering for a dead
     # owner, so they are still handed back if THIS node restarts before the
-    # owner returns. Default: "" (kept in memory only).
+    # owner returns. A second file, suffixed ".<container>.owner", keeps what
+    # this node changed itself while a stand-in may still hold an older copy,
+    # so a restart can't let that copy land. Default: "" (memory only).
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
 
   # === Write-back cache ===

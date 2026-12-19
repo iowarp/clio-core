@@ -79,7 +79,8 @@ void Runtime::NoteStandIns() {
 
 std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   OwedList list;
-  const clio::run::u64 wall = clio::cte::core::GetWallTimeNs();
+  const SteadyNs now = SteadyNow();
+  list.holds_dead_ = !ContainerAlive(owner);
   std::lock_guard<std::mutex> g(handoff_mu_);
   auto si = stood_in_.find(owner);
   if (si != stood_in_.end()) list.stood_in_ = si->second;
@@ -87,59 +88,75 @@ std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   if (it != handoff_.end()) {
     if (!it->second.empty()) list.stood_in_.insert(container_id_);
     for (const auto &e : it->second) {
+      const SteadyNs age = std::max<SteadyNs>(0, now - e.second.at_);
       // The filesystem compares versions of its own metadata and asks the
       // stand-in itself; failing it would take whole subtrees down (#1289).
-      if (e.second.meta_) continue;
+      // Such entries are marked: the owner never holds operations for them.
       list.blobs_[e.first] = {
           e.second.cover_,
-          e.second.ns_ == 0 ? 0 : (wall > e.second.ns_ ? wall - e.second.ns_
-                                                       : 0) + 1};
+          e.second.timed_ ? static_cast<clio::run::u64>(age) + 1 : 0,
+          e.second.id_, e.second.meta_};
     }
   }
   return list.Encode();
 }
 
-void Runtime::StepOwedLocked() {
+void Runtime::AskPeersLocked(const std::vector<clio::run::u32> &peers,
+                             bool round) {
   const auto now = OwedBlobs::Clock::now();
-  const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
-  const clio::run::u32 n = NumContainers();
-  const auto alive = [this](clio::run::u32 c) { return ContainerAlive(c); };
-  if (owed_->blobs_.Seq() != seq) {
-    std::vector<clio::run::u32> peers;
-    for (clio::run::u32 c = 0; c < n; ++c) {
-      if (c != container_id_) peers.push_back(c);
-    }
-    owed_->blobs_.Begin(seq, peers, now,
-                owed_done_seq_.load(std::memory_order_acquire) ==
-                    owed_->blobs_.Seq());
-    owed_asks_.clear();  // an answer sent before this notice may be early
-  }
-  for (clio::run::u32 c = 0; c < n; ++c) {
-    if (c == container_id_) continue;
+  for (clio::run::u32 c : peers) {
     auto ask = owed_asks_.find(c);
     if (ask != owed_asks_.end() && ask->second.sent_) {
       if (!ask->second.fut_.IsComplete()) continue;
       OwedList list;
-      if (ask->second.fut_->GetReturnCode() == 0 &&
-          OwedList::Decode(ask->second.fut_->owed_.str(), &list)) {
-        ask->second.next_ = now + kOwedAskEvery + std::chrono::milliseconds(
-                                      list.blobs_.size() / kOwedPerMs);
-        owed_->blobs_.Answer(c, std::move(list),
-                             clio::cte::core::GetWallTimeNs());
-      } else {
-        ask->second.next_ = now + kOwedAskEvery;
+      ask->second.next_ = now + kOwedAskEvery;
+      if (TakeAnswer(c, *ask->second.fut_, &list)) {
+        ask->second.next_ +=
+            std::chrono::milliseconds(list.blobs_.size() / kOwedPerMs);
+        LogVoided(owed_->blobs_.Answer(c, list, ask->second.sent_at_,
+                                       SteadyNow()));
       }
       ask->second.sent_ = false;
     }
-    if (!owed_->blobs_.MustAsk(c) || !alive(c)) continue;
+    const bool wanted = (round && owed_->blobs_.MustAsk(c)) ||
+                        owed_->blobs_.WantAsk(c);
+    if (!wanted || !ContainerAlive(c)) continue;
     OwedAsk &a = owed_asks_[c];
     if (now < a.next_) continue;
     auto *ipc = CLIO_CPU_IPC;
+    a.sent_at_ = SteadyNow();
     a.fut_ = ipc->Send(ipc->NewTask<HandoffPullTask>(
         clio::run::CreateTaskId(), pool_id_,
         clio::run::PoolQuery::DirectId(c), container_id_, true));
     a.sent_ = true;
   }
+}
+
+void Runtime::StepOwedLocked() {
+  const auto now = OwedBlobs::Clock::now();
+  const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
+  const bool round = OwedRound();
+  std::vector<clio::run::u32> peers;
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    if (c != container_id_) peers.push_back(c);
+  }
+  if (round && owed_->blobs_.Seq() != seq) {
+    owed_->blobs_.Begin(seq, peers, now,
+                owed_done_seq_.load(std::memory_order_acquire) ==
+                    owed_->blobs_.Seq());
+    owed_asks_.clear();  // an answer sent before this notice may be early
+  }
+  NoteUnreachableLocked(peers);
+  AskPeersLocked(peers, round);
+  owed_->blobs_.Prune(peers);
+  if (round) SettleRoundLocked(seq, now);
+  unsettled_.store(owed_->blobs_.Unsettled(), std::memory_order_release);
+  TrimOwnerLogLocked();
+}
+
+void Runtime::SettleRoundLocked(clio::run::u64 seq,
+                                OwedBlobs::Clock::time_point now) {
+  const auto alive = [this](clio::run::u32 c) { return ContainerAlive(c); };
   std::vector<clio::run::u32> missing;
   owed_lists_in_ = owed_->blobs_.ListsIn(alive, &missing);
   if (!owed_lists_in_ && now - owed_->blobs_.Started() >= kOwedListWait) {
@@ -155,7 +172,7 @@ void Runtime::StepOwedLocked() {
     // Caches above may have filled from here before the notice. Drop first,
     // then open the fast path.
     CLIO_IPC->NoteHandbackLanded();
-    owed_->blobs_.ForgetLandings();
+    owed_->blobs_.EndRound();
     owed_done_seq_.store(seq, std::memory_order_release);
     HLOG(kInfo, "replication: nothing is owed to this node any more ({} ms "
          "after the rejoin notice)",
@@ -188,11 +205,11 @@ clio::run::TaskResume Runtime::AwaitOwed(TagId tag, std::string name,
            owed_->blobs_.Replaces(key, op.off_, op.size_, op.have_));
       if (replaces) {
         // The owed copy is given up only once this operation has succeeded
-        // (hold->Succeed()); until then pushes of it are put off.
+        // (OwnerChanged); until then pushes of it are put off.
         const bool may = owed_->blobs_.MayReplace(key, op.delete_,
                                                   owed_lists_in_, alive);
         if (may) {
-          hold->ReplaceLocked(owed_, key, clio::cte::core::GetWallTimeNs());
+          hold->ChangeLocked(owed_, key, true);
         }
         v = may ? OwedBlobs::Verdict::kGo : OwedBlobs::Verdict::kWait;
       }
@@ -267,25 +284,6 @@ clio::run::TaskResume Runtime::TestReplace(std::string op, bool *fail) {
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
-}
-
-Runtime::Handback Runtime::AdmitHandback(const TagId &tag,
-                                         const std::string &name,
-                                         clio::run::u64 age_plus_one,
-                                         OwedHold *hold) {
-  const std::string key = BlobKey(tag, name);
-  std::lock_guard<std::mutex> g(owed_->mu_);
-  if (owed_->blobs_.Superseded(key, age_plus_one,
-                               clio::cte::core::GetWallTimeNs())) {
-    return Handback::kStale;
-  }
-  if (owed_->blobs_.Replacing(key)) {
-    HLOG(kInfo, "replication: put off a hand-back of {}: an operation "
-         "replacing it is running", key);
-    return Handback::kBusy;
-  }
-  if (OwedRound()) hold->LandLocked(owed_, key);
-  return Handback::kApply;
 }
 
 }  // namespace clio::cte::replication

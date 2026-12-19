@@ -37,6 +37,11 @@
  * node and which layer the change reaches. Prints "rc=<return code>".
  *
  * cte_blob_op <pool M.m> <tag M.m> <blob> put <bytes> <fill byte>
+ * cte_blob_op <pool M.m> <tag M.m> <blob> puts <bytes> <fill byte> <ms>
+ *     puts until <ms> are over, four at any time; also prints how many
+ *     finished and how long the slowest one took
+ * cte_blob_op <pool M.m> <tag M.m> <blob> get <bytes> <offset>
+ *     prints them as "data=<hex>"
  * cte_blob_op <pool M.m> <tag M.m> <blob> truncate <bytes>
  * cte_blob_op <pool M.m> <tag M.m> <blob> delete
  */
@@ -44,14 +49,93 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_runtime/clio_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace {
+using Clock = std::chrono::steady_clock;
+
+/**
+ * Keep four overlapping puts of one blob running, so that at no moment none
+ * is, then wait for them.
+ * @param client client of the pool
+ * @param tag tag of the blob
+ * @param blob blob name
+ * @param buf what each writes at offset 0
+ * @param size bytes of it
+ * @param ms how long to go on
+ * @return the first return code that is not 0, or 0
+ */
+int PutsFor(clio::cte::core::Client &client, clio::cte::core::TagId tag,
+            const std::string &blob, const ctp::ipc::FullPtr<char> &buf,
+            clio::run::u64 size, int ms) {
+  constexpr size_t kAtOnce = 4;
+  const auto put = [&] {
+    return client.AsyncPutBlob(tag, blob, 0, size,
+                               buf.shm_.template Cast<void>(), -1.0f,
+                               clio::cte::core::Context(), 0u,
+                               clio::run::PoolQuery::Local());
+  };
+  const auto end = Clock::now() + std::chrono::milliseconds(ms);
+  std::deque<std::pair<Clock::time_point, decltype(put())>> running;
+  int rc = 0, finished = 0;
+  double slowest_ms = 0;
+  do {
+    while (running.size() < kAtOnce && Clock::now() < end) {
+      running.emplace_back(Clock::now(), put());
+    }
+    if (running.empty()) break;
+    auto &first = running.front();
+    first.second.Wait();
+    slowest_ms = std::max(slowest_ms,
+                          std::chrono::duration<double, std::milli>(
+                              Clock::now() - first.first).count());
+    const int r = static_cast<int>(first.second->GetReturnCode());
+    if (rc == 0) rc = r;
+    ++finished;
+    running.pop_front();
+  } while (true);
+  std::cout << "finished=" << finished << " slowest_ms=" << slowest_ms
+            << std::endl;
+  return rc;
+}
+
+/**
+ * Print a range of a blob as hex.
+ * @param client client of the pool
+ * @param tag tag of the blob
+ * @param blob blob name
+ * @param off first byte
+ * @param size bytes
+ * @return the return code of the read
+ */
+int Get(clio::cte::core::Client &client, clio::cte::core::TagId tag,
+        const std::string &blob, clio::run::u64 off, clio::run::u64 size) {
+  auto buf = CLIO_IPC->AllocateBuffer(size);
+  if (buf.IsNull()) return -1;
+  std::memset(buf.ptr_, 0, size);
+  auto t = client.AsyncGetBlob(tag, blob, off, size, 0u,
+                               buf.shm_.template Cast<void>(),
+                               clio::run::PoolQuery::Local());
+  t.Wait();
+  const int rc = static_cast<int>(t->GetReturnCode());
+  std::printf("data=");
+  for (clio::run::u64 i = 0; i < size; ++i) {
+    std::printf("%02x", static_cast<unsigned char>(buf.ptr_[i]));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+  CLIO_IPC->FreeBuffer(buf);
+  return rc;
+}
+
 /**
  * Run the operation.
  * @param argc main's
@@ -80,10 +164,17 @@ int RunOp(int argc, char **argv) {
     t.Wait();
     return static_cast<int>(t->GetReturnCode());
   }
-  if (op != "put" || argc < 7) return -1;
+  if (argc < 7) return -1;
+  if (op == "get") return Get(client, tag, blob, std::stoull(argv[6]), size);
+  if (op != "put" && (op != "puts" || argc < 8)) return -1;
   auto buf = CLIO_IPC->AllocateBuffer(size);
   if (buf.IsNull()) return -1;
   std::memset(buf.ptr_, std::stoi(argv[6]), size);
+  if (op == "puts") {
+    const int rc = PutsFor(client, tag, blob, buf, size, std::stoi(argv[7]));
+    CLIO_IPC->FreeBuffer(buf);
+    return rc;
+  }
   auto t = client.AsyncPutBlob(tag, blob, 0, size,
                                buf.shm_.template Cast<void>(), -1.0f,
                                clio::cte::core::Context(), 0u, here);
@@ -97,7 +188,7 @@ int RunOp(int argc, char **argv) {
 int main(int argc, char **argv) {
   if (argc < 5) {
     std::cerr << "usage: " << argv[0]
-              << " <pool> <tag> <blob> put|truncate|delete [bytes [fill]]\n";
+              << " <pool> <tag> <blob> put|puts|get|truncate|delete [args]\n";
     return 2;
   }
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) return 3;

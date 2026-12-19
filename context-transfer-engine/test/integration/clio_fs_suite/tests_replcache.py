@@ -17,6 +17,7 @@ are.
 """
 
 import re
+import threading
 import time
 
 from agent import pattern
@@ -562,6 +563,369 @@ def t_owed_survives_failed_overwrite(ctx):
     ctx.check(f'size={MiB}' in got and f'words={want}' in got,
               f'page {p} at its owner node{v}: {got.strip()} (wanted '
               f'size={MiB} words={want})')
+
+
+def _owned_pages(ctx, name, size, seed):
+  """A fsynced file with at least two pages owned by a node that holds
+  neither its names nor its inode. Returns (path, tag, node, pages)."""
+  n = len(ctx.hosts)
+  _, path, free = next(_clear_paths(ctx, name, 'o', 48), (0, None, None))
+  if not free:
+    raise TestUnsupported('no file path left an owner clear of it')
+  ctx.ok(0, 'mkdir', path=path.rsplit('/', 1)[0])
+  ctx.ok(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
+         timeout=600)
+  ino = _ino(ctx, 0, path)
+  mine = [p for p in range(size // MiB) if page_owner(ino, p, n) == free[0]]
+  if len(mine) < 2:
+    raise TestUnsupported(f'node{free[0]} owns only {len(mine)} pages')
+  return path, f'{ino >> 32}.{ino & 0xffffffff}', free[0], mine
+
+
+def _logged(ctx, host, pat):
+  """Count the lines of `host`'s runtime log that match `pat`."""
+  log = f'{ctx.cl.run_dir}/logs/{host}.runtime.log'
+  return int(sh(host, f'grep -cE "{pat}" {log}')[1].strip() or 0)
+
+
+def _restart(ctx, i):
+  """SIGKILL node i's runtime, start it again and mount."""
+  h = ctx.hosts[i]
+  ctx.cl.kill_fuse(h)
+  ctx.cl.kill_runtime(h)
+  ctx.cl.start_runtime(h)
+  ctx.check(ctx.cl.runtime_up(h), f'{h}: the runtime did not restart')
+  ctx.check(ctx.cl.mount(h), f'{h}: remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
+def _late_handback(ctx, name, restart=None, marks=None):
+  """Hand-backs overtaken by a newer write of their owner (#1592). A node is
+  cut off; node0 rewrites a file, cuts another short inside a page and
+  empties a third, so a write, a truncate and a delete of pages the node
+  owns wait on its stand-in. The split heals, but those hand-backs are held
+  on their way. Meanwhile node0 truncates and rewrites all three files with
+  fsync. Then the old hand-backs arrive, looking younger than they are by
+  the time they were held: none may land. `restart` names the node to kill
+  before they arrive: 'owner' or 'standin'. `marks` makes the owner forget
+  its own changes as early as it may, and fills that memory."""
+  cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, name, size, 70)
+  vh, page = ctx.hosts[v], mine[-1]
+  files = [path, path + '_cut', path + '_gone']
+  if marks is not None:
+    cl.extra_env['CLIO_TEST_OWNER_MARKS'] = str(marks)
+    try:
+      _restart(ctx, v)
+    finally:
+      del cl.extra_env['CLIO_TEST_OWNER_MARKS']
+    _converge(ctx, range(n), path, size, 70, 60)
+  pages = [mine]
+  for k in (1, 2):
+    for a in range(48):
+      f = f'{files[k]}{a}'
+      if v in _path_owners(ctx, f):
+        continue
+      ctx.ok(0, 'write_file', path=f, size=size, seed=70, fsync=True,
+             timeout=600)
+      ino = _ino(ctx, 0, f)
+      own = [p for p in range(size // MiB) if page_owner(ino, p, n) == v]
+      if own:
+        files[k] = f
+        pages.append(own)
+        break
+      ctx.ok(0, 'unlink', path=f)
+    ctx.check(len(pages) == k + 1, f'no file with a page on node{v}')
+  rejoins = _logged(ctx, vh, 'REJOINED, marking alive')
+  _split(ctx, v)
+  try:
+    _overwrite_during_split(ctx, files[0], size, 79)
+    ctx.ok(0, 'truncate', path=files[1], size=pages[1][-1] * MiB + 1000,
+           timeout=600)
+    ctx.ok(0, 'truncate', path=files[2], size=0, timeout=600)
+    cl.hold_pushes(vh, ['write', 'truncate', 'delete'])
+  finally:
+    parallel(cl.heal, cl.hosts)
+  t0 = time.time()
+  try:
+    while _logged(ctx, vh, 'REJOINED, marking alive') == rejoins:
+      ctx.check(time.time() - t0 < 60, f'node{v} did not rejoin within 60 s')
+      time.sleep(0.5)
+    for f in files:
+      ctx.ok(0, 'write_file', path=f, size=size, seed=88, fsync=True,
+             timeout=600)
+    if marks is not None:
+      ctx.ok(0, 'write_file', path=ctx.p('fill'), size=64 * MiB, seed=5,
+             fsync=True, timeout=600)
+    time.sleep(10)  # the longer, the younger the old changes look
+    ctx.metrics['held'] = _logged(ctx, vh, 'test hook holds back')
+    ctx.check(ctx.metrics['held'] > 0, 'no hand-back was held')
+    if restart is not None:
+      _restart(ctx, v if restart == 'owner' else (v + 1) % n)
+  finally:
+    cl.hold_pushes(vh, [])
+  time.sleep(5)
+  ctx.metrics['refused'] = _logged(ctx, vh, 'REFUSED hand-back')
+  ctx.metrics['voided'] = _logged(ctx, vh, 'and will not land')
+  for k, f in enumerate(files):
+    ctx.metrics[f'converge{k}_s'] = _converge(ctx, range(n), f, size, 88, 120)
+  want = f'{int.from_bytes(pattern(88, page * MiB, 8), "little"):x}'
+  _, got = sh(vh, f'{cl.env_prefix()} {cl.bin_dir}/cte_search {tag} {page} '
+                  f'--blob-info --local --pool 512.0 2>&1 | '
+                  f'grep -oE "^replica 0.*"', timeout=60)
+  ctx.check(f'size={MiB}' in got and f'words={want}' in got,
+            f'page {page} at its owner node{v}: {got.strip()} (wanted '
+            f'size={MiB} words={want})')
+
+
+@test('late_handback', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_late_handback(ctx):
+  """See _late_handback."""
+  _late_handback(ctx, 'lh')
+
+
+@test('late_handback_owner_restarts', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_late_handback_owner(ctx):
+  """The owner must still know what it changed after a restart."""
+  _late_handback(ctx, 'lo', restart='owner')
+
+
+@test('late_handback_standin_restarts', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_late_handback_standin(ctx):
+  """The stand-in must still know how old its changes are."""
+  _late_handback(ctx, 'ls', restart='standin')
+
+
+@test('late_handback_after_pruning', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_late_handback_pruned(ctx):
+  """An owner short of memory for its own changes keeps those that matter."""
+  _late_handback(ctx, 'lp', marks=4)
+
+
+def _owner_write_unnoticed(ctx, name, one_way):
+  """The start of a split isn't symmetric (#1592): the others declare a node
+  dead and its stand-in takes writes, while the node itself is 120 s slower
+  to declare anyone dead (test hook). It replaces its pages then, the newest
+  write of them, and is killed before it noticed. After its restart the
+  stand-in's older copies must not land over them. `one_way`: nothing the
+  node sends arrives, its pongs included, except its pings; everything sent
+  to it does, the answers to its pings included."""
+  cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, name, size, 70)
+  vh = ctx.hosts[v]
+  cl.extra_env['CLIO_TEST_DEATH_VERDICT_DELAY_MS'] = '120000'
+  if one_way:
+    cl.extra_env['CLIO_TEST_PARTITION_KEEP_PINGS'] = '1'
+  try:
+    _restart(ctx, v)
+  finally:
+    del cl.extra_env['CLIO_TEST_DEATH_VERDICT_DELAY_MS']
+    cl.extra_env.pop('CLIO_TEST_PARTITION_KEEP_PINGS', None)
+  _converge(ctx, range(n), path, size, 70, 60)
+  time.sleep(10)  # what the restart left open is settled
+  dead = _logged(ctx, vh, 'marked as DEAD')
+  if one_way:
+    cl.partition(vh, [i for i in range(n) if i != v])
+  else:
+    _split(ctx, v)
+  try:
+    _overwrite_during_split(ctx, path, size, 79)
+    time.sleep(1)
+    for p in mine:
+      out = sh(vh, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 561.0 {tag} '
+                   f'{p} put {MiB} 90', timeout=120)[1]
+      ctx.check(re.search(r'^rc=0', out, re.M),
+                f'the owner did not take the write of page {p}: {out[-300:]}')
+    ctx.check(_logged(ctx, vh, 'marked as DEAD') == dead,
+              f'node{v} noticed the split before it was killed')
+    cl.kill_fuse(vh)
+    cl.kill_runtime(vh)
+  finally:
+    parallel(cl.heal, cl.hosts)
+  cl.start_runtime(vh)
+  ctx.check(cl.runtime_up(vh), f'{vh}: the runtime did not restart')
+  ctx.check(cl.mount(vh), f'{vh}: remount failed')
+  cl.agents.pop(vh, None)
+  others = [p for p in range(size // MiB) if p not in mine]
+  time.sleep(20)  # the hand-backs come within a few seconds
+  bad = []
+  for p in range(size // MiB):
+    want = pattern(79, p * MiB, 4096) if p in others else b'\x5a' * 4096
+    got = ctx.ok(v, 'read_hex', path=path, off=p * MiB, length=4096)
+    if bytes.fromhex(got) != want:
+      bad.append(p)
+  ctx.metrics['refused'] = _logged(ctx, vh, 'REFUSED hand-back|will not land')
+  ctx.check(not bad, f'node{v} reads other bytes than the newest in pages '
+                     f'{bad} (it replaced {mine})')
+
+
+@test('owner_write_before_it_notices_split', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_owner_write_unnoticed(ctx):
+  """Nothing passes in either direction."""
+  _owner_write_unnoticed(ctx, 'ow', False)
+
+
+@test('owner_write_while_its_pongs_are_lost', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_owner_write_pongs_lost(ctx):
+  """Its peers answer every ping of the owner and still declare it dead."""
+  _owner_write_unnoticed(ctx, 'op', True)
+
+
+@test('owner_logs_only_when_needed', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_owner_logs_when_needed(ctx):
+  """A node logs its own changes (#1592) while its peers may have given it
+  up: not in a healthy cluster, always when its time limit differs from
+  theirs."""
+  cl, size = ctx.cl, 2 * SIZE
+  path, _, v, _ = _owned_pages(ctx, 'ln', size, 70)
+  vh = ctx.hosts[v]
+
+  def log_size(seed):
+    time.sleep(10)
+    ctx.ok(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
+           timeout=600)
+    _, out = sh(vh, f'cat {cl.local_root}/data/cte_handoff_log.*.owner '
+                    f'| wc -c')
+    return int(out.strip())
+  ctx.metrics['healthy_bytes'] = log_size(71)
+  cl.extra_env['CLIO_PROBE_SILENCE_S'] = '15'
+  try:
+    _restart(ctx, v)
+  finally:
+    del cl.extra_env['CLIO_PROBE_SILENCE_S']
+  ctx.metrics['other_limit_bytes'] = log_size(72)
+  ctx.check(ctx.metrics['healthy_bytes'] == 0, 'logged without need')
+  ctx.check(ctx.metrics['other_limit_bytes'] > 0,
+            'did not log although its peers may give it up sooner')
+
+
+def _puts(ctx, i, tag, page, ms, out):
+  """Overlapping 1000-byte writes (0x5a) to the start of a page, below the
+  caches of node i, for `ms`; what the tool printed goes to out['puts']."""
+  cl = ctx.cl
+  out['puts'] = sh(ctx.hosts[i], f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op '
+                   f'561.0 {tag} {page} puts 1000 90 {ms}',
+                   timeout=ms / 1000 + 120)[1]
+  out['done'] = time.time()
+
+
+def _page_head(ctx, i, tag, page):
+  """The first 4096 bytes of a page as its owner's store has them."""
+  cl = ctx.cl
+  out = sh(ctx.hosts[i], f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 512.0 '
+                         f'{tag} {page} get 4096 0', timeout=60)[1]
+  m = re.search(r'^data=([0-9a-f]+)$', out, re.M)
+  ctx.check(m, f'page {page} at its owner: {out[-300:]}')
+  return bytes.fromhex(m.group(1))
+
+
+@test('handback_under_constant_writes', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_handback_constant_writes(ctx):
+  """A running write of a blob holds back hand-backs of it (#1592). The owner
+  writes a part of one page all the time, four writes at once, from before
+  its stand-in changes the file until long after the split: what it is owed
+  must be settled while they go on, for that page as for the others."""
+  cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, 'hc', size, 70)
+  vh, out = ctx.hosts[v], {}
+  settled = 'nothing is owed to this node any more'
+  _split(ctx, v)
+  try:
+    t = threading.Thread(target=_puts,
+                         args=(ctx, v, tag, mine[0], 150000, out))
+    t.start()
+    _overwrite_during_split(ctx, path, size, 79)
+    before = _logged(ctx, vh, settled)
+  finally:
+    parallel(cl.heal, cl.hosts)
+  t0 = time.time()
+  while _logged(ctx, vh, settled) == before and time.time() - t0 < 60:
+    time.sleep(0.5)
+  ctx.metrics['settled_s'] = round(time.time() - t0, 1)
+  ctx.check('done' not in out, 'the writes ended too early')
+  ctx.check(_logged(ctx, vh, settled) > before,
+            f'node{v} is still owed blobs 60 s after the split healed')
+  t.join()
+  ctx.metrics['puts'] = out['puts'].strip().split('\n')[-2:]
+  ctx.check(re.search(r'^rc=0', out['puts'], re.M), f'{out["puts"][-300:]}')
+  for p in mine[1:]:
+    ctx.check(_page_head(ctx, v, tag, p) == pattern(79, p * MiB, 4096),
+              f'page {p} at its owner is not what the stand-in took')
+  ctx.check(_page_head(ctx, v, tag, mine[0])[:1000] == b'\x5a' * 1000,
+            f'page {mine[0]} at its owner lost its own last write')
+
+
+@test('partial_write_waits_for_handback', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_partial_write_waits(ctx):
+  """A write of a part of an owed page needs the rest of it first, and a
+  hand-back waits for the writes that run (#1592): neither may wait for the
+  other. The hand-backs are held on their way until the writes are there;
+  once released, all must be done soon, and the page has both."""
+  cl, size = ctx.cl, 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, 'pw', size, 70)
+  vh, out = ctx.hosts[v], {}
+  rejoins = _logged(ctx, vh, 'REJOINED, marking alive')
+  _split(ctx, v)
+  try:
+    _overwrite_during_split(ctx, path, size, 79)
+    cl.hold_pushes(vh, ['write'])
+  finally:
+    parallel(cl.heal, cl.hosts)
+  t0 = time.time()
+  while _logged(ctx, vh, 'REJOINED, marking alive') == rejoins:
+    ctx.check(time.time() - t0 < 60, f'node{v} did not rejoin within 60 s')
+    time.sleep(0.5)
+  t = threading.Thread(target=_puts, args=(ctx, v, tag, mine[0], 2000, out))
+  t.start()
+  time.sleep(6)
+  waited = 'done' not in out
+  cl.hold_pushes(vh, [])
+  t1 = time.time()
+  t.join(60)
+  ctx.check('done' in out, 'the writes still wait 60 s after the hand-backs '
+                           'were let go')
+  ctx.metrics['done_after_s'] = round(out['done'] - t1, 1)
+  ctx.metrics['puts'] = out['puts'].strip().split('\n')[-2:]
+  ctx.check(waited, 'the writes did not wait for the rest of the page')
+  ctx.check(re.search(r'^rc=0', out['puts'], re.M), f'{out["puts"][-300:]}')
+  want = b'\x5a' * 1000 + pattern(79, mine[0] * MiB, 4096)[1000:]
+  ctx.check(_page_head(ctx, v, tag, mine[0]) == want,
+            f'page {mine[0]} at its owner is not the write over what the '
+            f'stand-in took')
+
+
+@test('standin_write_after_owners', 'repl', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_standin_write_after_owners(ctx):
+  """Both sides of a split change a page (#1592): the owner replaces it, and
+  later node0 overwrites the file with fsync through the stand-in, which
+  still holds the owner dead. The later write was acknowledged: after the
+  split heals every node must read it."""
+  cl, size = ctx.cl, 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, 'sw', size, 70)
+  vh = ctx.hosts[v]
+  _split(ctx, v)
+  try:
+    time.sleep(15)
+    for p in mine:
+      out = sh(vh, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 561.0 {tag} '
+                   f'{p} put {MiB} 90', timeout=120)[1]
+      ctx.check(re.search(r'^rc=0', out, re.M),
+                f'the owner did not take the write of page {p}: {out[-300:]}')
+    _overwrite_during_split(ctx, path, size, 79)
+  finally:
+    parallel(cl.heal, cl.hosts)
+  ctx.metrics['converge_s'] = _converge(ctx, range(len(ctx.hosts)), path,
+                                        size, 79, 120)
 
 
 @test('partition_with_another_node_down', 'repl', min_nodes=4,
