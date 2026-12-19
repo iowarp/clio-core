@@ -423,14 +423,26 @@ clio::run::TaskResume Runtime::PutBlob(
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(AwaitHandback());
-  // A cache above flushes bytes it took earlier: they count from then.
+  // A cache above flushes bytes it took earlier. Which flush says so, and
+  // which counts as a write made now:
+  // - A flush of writes this owner's own cache buffered carries the time it
+  //   took the OLDEST of them (Context::written_at_ns_). The owner may have
+  //   been cut off in between, and then a stand-in took newer writes: the
+  //   older bytes must not land over them.
+  // - A range another node sends here to land counts from its arrival, as
+  //   does every direct write. Close-to-open promises others those bytes
+  //   only from that node's fsync, and the fsync is what sends them. Dated
+  //   back, a range could be dropped because of a neighbouring range of the
+  //   same blob that was fsynced in the meantime (no ranges yet, #1603).
+  // A dropped write was acknowledged, so the file's next fsync must fail.
   const SteadyNs written =
       static_cast<SteadyNs>(task->context_.written_at_ns_);
   if (written != 0) {
     bool newer = false;
     CLIO_CO_AWAIT(PutSuperseded(BlobKey(tag, name), written, &newer));
     if (newer) {
-      task->SetReturnCode(0);
+      NoteDropped(tag);
+      task->SetReturnCode(0);  // the flush is done with these bytes
       CLIO_CO_RETURN;
     }
   }

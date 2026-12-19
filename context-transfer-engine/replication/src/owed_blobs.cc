@@ -361,4 +361,28 @@ size_t OwedBlobs::Pending() const {
   return n;
 }
 
+void DroppedWrites::Note(const std::string &tag, clio::run::u32 container) {
+  // Distinct across nodes and restarts: clock, count and container, mixed
+  // (splitmix64).
+  clio::run::u64 x =
+      static_cast<clio::run::u64>(
+          std::chrono::system_clock::now().time_since_epoch().count()) +
+      ++made_ + (static_cast<clio::run::u64>(container) << 48);
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  x ^= x >> 31;
+  if (x == 0) x = 1;
+  if (latest_.size() >= limit_ && latest_.count(tag) == 0) {
+    latest_.clear();
+    all_ = x;
+    return;
+  }
+  latest_[tag] = x;
+}
+
+clio::run::u64 DroppedWrites::Latest(const std::string &tag) const {
+  auto it = latest_.find(tag);
+  return it == latest_.end() ? all_ : it->second;
+}
+
 }  // namespace clio::cte::replication

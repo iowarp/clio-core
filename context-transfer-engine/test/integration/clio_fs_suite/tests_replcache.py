@@ -701,27 +701,44 @@ def _late_handback(ctx, name, restart=None, marks=None):
             f'size={MiB} words={want})')
 
 
-def _put_page(ctx, i, tag, page, seed):
-  """Write page `page` into node i's write-back cache, as a put that was sent
-  to that node as the one serving the page."""
+def _put_page(ctx, i, tag, page, seed, size=MiB):
+  """Write the first `size` bytes of page `page` into node i's write-back
+  cache, as a put that was sent to that node as the one serving the page."""
   cl, h = ctx.cl, ctx.hosts[i]
   out = sh(h, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 567.0 {tag} '
-              f'{page} put {MiB} {seed}', timeout=120)[1]
+              f'{page} put {size} {seed}', timeout=120)[1]
   ctx.check(re.search(r'^rc=0', out, re.M),
             f'node{i} did not take the write of page {page}: {out[-300:]}')
 
 
-def _held_flush(ctx, name, holder):
+def _append_page(ctx, i, path):
+  """Append 1 MiB to the file on node i and close it, without an fsync."""
+  h = ctx.ok(i, 'open', path=path, flags='wa')
+  ctx.ok(i, 'fwrite', h=h, length=MiB, seed=90, timeout=600)
+  ctx.ok(i, 'close', h=h)
+
+
+def _held_flush(ctx, name, holder, append=False):
   """A write-back cache flushes an old write of a page late (#1592), after
   newer ones were fsynced. `holder` is the node whose flushes are held:
   'standin' took the old write for the page's owner, which was cut off, and
   the newer one is made once the owner is back; 'owner' took it just before
-  it was cut off, and the newer one is made on its stand-in."""
+  it was cut off, and the newer one is made on its stand-in. With `append`
+  the old write is an append that makes the page, through the mount."""
   cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
   path, tag, v, mine = _owned_pages(ctx, name, size, 70, False)
   late = (v + 1) % n if holder == 'standin' else v
   lh, page = ctx.hosts[late], mine[-1]
   writer = next(i for i in range(n) if i not in (v, late))
+  if append:
+    ctx.ok(0, 'truncate', path=path, size=page * MiB, timeout=600)
+    size = (page + 1) * MiB
+
+  def old_write():
+    if append:
+      _append_page(ctx, late, path)
+    else:
+      _put_page(ctx, late, tag, page, 90)
 
   def rewrite():
     ctx.ok(writer, 'write_file', path=path, size=size, seed=88, fsync=True,
@@ -729,7 +746,7 @@ def _held_flush(ctx, name, holder):
 
   if holder == 'owner':
     cl.hold_flushes(lh, True)
-    _put_page(ctx, late, tag, page, 90)
+    old_write()
   rejoins = _rejoins(ctx)
   _split(ctx, v)
   try:
@@ -737,7 +754,7 @@ def _held_flush(ctx, name, holder):
       time.sleep(15)
       if holder == 'standin':
         cl.hold_flushes(lh, True)
-        _put_page(ctx, late, tag, page, 90)
+        old_write()
       else:
         rewrite()
     finally:
@@ -769,12 +786,74 @@ def t_late_flush_of_standin(ctx):
   _held_flush(ctx, 'lfs', 'standin')
 
 
+@test('late_append_of_standin', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_late_append_of_standin(ctx):
+  """The same for an append a stand-in took."""
+  _held_flush(ctx, 'las', 'standin', append=True)
+
+
 @test('late_flush_of_owner', 'repl', min_nodes=3, redeploy_after=True,
       timeout=1800, needs_replication=True)
 def t_late_flush_of_owner(ctx):
   """An owner's buffered write from before a split never lands over what its
   stand-in took during it."""
   _held_flush(ctx, 'lfo', 'owner')
+
+
+@test('late_append_of_owner', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_late_append_of_owner(ctx):
+  """The same for an append the owner took."""
+  _held_flush(ctx, 'lao', 'owner', append=True)
+
+
+@test('fsync_after_dropped_write', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_fsync_after_dropped_write(ctx):
+  """An owner buffers a write to the first half of a page and is cut off. Its
+  stand-in takes and fsyncs the second half. Until changes carry ranges
+  (#1603) the owner drops its half when it is back, so the next fsync of every
+  handle that was open must fail, and only that one: the file stays usable."""
+  cl, n, size, half = ctx.cl, len(ctx.hosts), 2 * SIZE, MiB // 2
+  path, tag, v, mine = _owned_pages(ctx, 'fdw', size, 70, False)
+  vh, page = ctx.hosts[v], mine[-1]
+  writer = next(i for i in range(n) if i != v)
+  hs = [ctx.ok(v, 'open', path=path, flags='rw') for _ in range(2)]
+  w = ctx.ok(writer, 'open', path=path, flags='rw')
+  cl.hold_flushes(vh, True)
+  rejoins = _rejoins(ctx)
+  try:
+    _put_page(ctx, v, tag, page, 90, half)
+    _split(ctx, v)
+    try:
+      time.sleep(15)
+      ctx.ok(writer, 'fpwrite', h=w, off=page * MiB + half, length=half,
+             seed=88, timeout=600)
+      ctx.ok(writer, 'fsync', h=w, timeout=600)
+    finally:
+      parallel(cl.heal, cl.hosts)
+    _await_rejoin(ctx, v, rejoins)
+  finally:
+    cl.hold_flushes(vh, False)
+  got = []
+  for h in hs:
+    got.append([str(ctx.call(v, 'fsync', h=h, timeout=600).get('err'))
+                for _ in range(2)])
+  dropped = _logged(ctx, vh, 'the older write is dropped')
+  ctx.metrics.update(fsyncs=got, dropped=dropped)
+  ctx.check(dropped > 0, 'the buffered write was not dropped')
+  ctx.check(all('EIO' in g[0] for g in got),
+            f'a buffered write was dropped and an fsync returned 0: {got}')
+  ctx.check(all(g[1] == 'None' for g in got),
+            f'the loss was reported twice to one handle: {got}')
+  ctx.ok(v, 'fpwrite', h=hs[0], off=page * MiB, length=half, seed=88)
+  ctx.ok(v, 'fsync', h=hs[0], timeout=600)
+  for i in range(n):
+    ctx.call(i, 'drop_caches')
+    bad = ctx.ok(i, 'fpread_verify', h=ctx.ok(i, 'open', path=path),
+                 off=page * MiB, length=MiB, seed=88, timeout=600)
+    ctx.check(not bad, f'node{i}: page {page} after the rewrite: {bad}')
 
 
 @test('late_handback', 'repl', min_nodes=3, redeploy_after=True,

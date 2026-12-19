@@ -49,6 +49,7 @@
 
 using clio::cte::replication::ChangeId;
 using clio::cte::replication::ChangeIds;
+using clio::cte::replication::DroppedWrites;
 using clio::cte::replication::OwedBlobs;
 using clio::cte::replication::OwedList;
 using clio::cte::replication::SteadyNow;
@@ -159,6 +160,27 @@ TEST_CASE("A late flush loses against a newer change", "[owed]") {
   REQUIRE(r.owed.NewerThan("a", kNow - 6 * kSec));
   r.owed.Begin(3, {0, 2}, OwedBlobs::Clock::now(), true);
   REQUIRE(!r.owed.NewerThan("a", kNow - 6 * kSec));
+}
+
+TEST_CASE("A dropped write has an id until a newer drop", "[owed]") {
+  DroppedWrites d(2);
+  REQUIRE(d.Latest("a") == 0);
+  d.Note("a", 1);
+  const clio::run::u64 first = d.Latest("a");
+  REQUIRE(first != 0);
+  REQUIRE(d.Latest("a") == first);
+  REQUIRE(d.Latest("b") == 0);
+  d.Note("a", 1);
+  REQUIRE(d.Latest("a") != first);
+  DroppedWrites other;
+  other.Note("a", 2);
+  REQUIRE(other.Latest("a") != d.Latest("a"));
+  // Past the limit no drop is forgotten: every tag reports one.
+  d.Note("b", 1);
+  d.Note("c", 1);
+  REQUIRE(d.Latest("a") != 0);
+  REQUIRE(d.Latest("c") != 0);
+  REQUIRE(d.Latest("never") != 0);
 }
 
 TEST_CASE("Only the owed blob is held, until it lands", "[owed]") {

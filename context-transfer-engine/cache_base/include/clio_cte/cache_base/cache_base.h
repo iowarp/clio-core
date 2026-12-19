@@ -243,6 +243,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 containers_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
     clio::run::u64 liveness_age_ns_ = ~0ull;
+    std::vector<clio::run::u64> dropped_ids_;
   };
   /** One volatile copy this owner keeps (always the whole blob). */
   struct Entry {

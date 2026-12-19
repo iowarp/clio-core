@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -340,7 +341,8 @@ bool Client::FsyncDeferred() {
 }
 
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
-                           clio::run::u64 *liveness_change_ns) {
+                           clio::run::u64 *liveness_change_ns,
+                           std::vector<clio::run::u64> *dropped) {
   if (lost_node != nullptr) *lost_node = false;
   if (liveness_change_ns != nullptr) *liveness_change_ns = 0;
   if (FsyncDeferred()) return 0;
@@ -374,6 +376,10 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   }
   // rc != 0 here is the lost-node code: the live containers synced.
   if (lost_node != nullptr) *lost_node = rc != 0;
+  if (dropped != nullptr) {
+    dropped->insert(dropped->end(), fut->dropped_ids_.begin(),
+                    fut->dropped_ids_.end());
+  }
   if (liveness_change_ns != nullptr) {
     const clio::run::u64 age = fut->liveness_age_ns_;
     const clio::run::u64 now = SteadyNowNs();
@@ -450,6 +456,25 @@ bool UnsyncedTake(const clio::cte::core::TagId &tag,
   *opened_ns = it->second;
   Unsynced().erase(it);
   return true;
+}
+
+/**
+ * Take the drops of a file's acknowledged writes this process has not
+ * reported yet (SyncTagTask::dropped_ids_).
+ * @param tag the file's tag
+ * @param ids what the sync brought
+ * @return true if one of them is new
+ */
+bool DropsTake(const clio::cte::core::TagId &tag,
+               const std::vector<clio::run::u64> &ids) {
+  if (ids.empty()) return false;
+  static std::mutex mu;
+  static std::unordered_map<clio::run::u64, std::set<clio::run::u64>> known;
+  std::lock_guard<std::mutex> g(mu);
+  auto &seen = known[PackTag(tag)];
+  bool fresh = false;
+  for (const clio::run::u64 id : ids) fresh |= seen.insert(id).second;
+  return fresh;
 }
 }  // namespace
 
@@ -590,7 +615,8 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
   const bool unsynced = UnsyncedTake(tag, &opened_ns);
   bool lost_node = false;
   clio::run::u64 liveness_ns = 0;
-  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
+  std::vector<clio::run::u64> dropped;
+  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns, &dropped);
   if (rc != 0) return rc;
   if (unsynced && lost_node) {
     // The sync met a node that is down, but not WHEN it went down: a node
@@ -601,11 +627,13 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
     // the node) and judge the window by that time below.
     bool lost_again = false;
     clio::run::u64 again_ns = 0;
-    rc = SyncTagDurable(tag, &lost_again, &again_ns);
+    rc = SyncTagDurable(tag, &lost_again, &again_ns, &dropped);
     if (rc != 0) return rc;
     lost_node = lost_again;
     liveness_ns = std::max(liveness_ns, again_ns);
   }
+  // Whatever the window says: these bytes were acknowledged and are gone.
+  const bool newly_dropped = DropsTake(tag, dropped);
   // The live containers synced. A container whose node is down answers with
   // the lost-node code; once the cluster declares the node dead the sync
   // routes around it and succeeds. Either way, bytes written since the last
@@ -620,6 +648,13 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
          lost_node ? "is down" : "died", (now - opened_ns) / 1000000,
          liveness_ns == 0 ? -1.0
                           : static_cast<double>(now - liveness_ns) / 1e6);
+    if (peer_lost != nullptr) *peer_lost = true;
+    return -EIO;
+  }
+  if (newly_dropped) {
+    HLOG(kError, "clio-fs: fsync of tag {}.{}: a write buffered by a node that "
+         "was cut off was dropped for a newer one; reporting EIO (#1592)",
+         tag.major_, tag.minor_);
     if (peer_lost != nullptr) *peer_lost = true;
     return -EIO;
   }
@@ -647,7 +682,7 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   //   (ba1e2ce4a), inode records are xattrs replicated before the ack;
   // - the orphan list is written by a drain tick that SyncMeta never forced;
   //   it only bounds storage leaked by a crash.
-  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true));
+  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true), peer_lost);
 }
 
 int Client::SyncMetaDurable() {

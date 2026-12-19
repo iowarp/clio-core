@@ -276,6 +276,9 @@ clio::run::TaskResume Runtime::SyncTag(
   if (!SyncChangeLogs()) {
     task->SetReturnCode(clio::cte::core::kSyncIoRc);
   }
+  // The caches above flushed before this ran, so their drops are in.
+  const clio::run::u64 dropped = DroppedId(task->tag_id_);
+  if (dropped != 0) task->dropped_ids_.push_back(dropped);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

@@ -368,11 +368,42 @@ class OwedBlobs {
   SteadyNs round_at_ = 0;   ///< when its questions could first be sent
 };
 
+/**
+ * Files that lost an acknowledged write here: a cache had buffered it, and by
+ * its flush a stand-in had changed the blob (#1592). Every fsync asks, so a
+ * node whose client has not seen a file's latest drop yet fails that fsync.
+ * Holds no lock.
+ */
+class DroppedWrites {
+ public:
+  /** @param limit tags remembered one by one */
+  explicit DroppedWrites(size_t limit = 1 << 16) : limit_(limit) {}
+  /**
+   * A write was dropped.
+   * @param tag the blob's tag, as a key
+   * @param container this container: ids differ between nodes
+   */
+  void Note(const std::string &tag, clio::run::u32 container);
+  /**
+   * @param tag the tag, as a key
+   * @return the id of its latest drop, or 0. Past the limit every tag has
+   *         one: a false report is better than a missing one.
+   */
+  clio::run::u64 Latest(const std::string &tag) const;
+
+ private:
+  size_t limit_;
+  std::unordered_map<std::string, clio::run::u64> latest_;
+  clio::run::u64 all_ = 0;  ///< id for every tag not in latest_
+  clio::run::u64 made_ = 0;
+};
+
 /** OwedBlobs and its lock. Shared, so that an operation still running when
  *  its container goes away can end its hold (OwedHold). */
 struct OwedState {
   std::mutex mu_;
   OwedBlobs blobs_;  ///< mu_
+  DroppedWrites drops_;  ///< mu_
 };
 
 /**

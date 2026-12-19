@@ -547,6 +547,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @return false if it could not be logged: the operation must fail, since
    *         a restart could bring the older copy back
    */
+  bool OwnerChanged(const TagId &tag, const std::string &name, SteadyNs began,
+                    OwedHold *hold);
   /**
    * Whether a write a cache above took at `written` came too late: a stand-in
    * changed the blob after that. Waits for the peers' lists first.
@@ -556,8 +558,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   clio::run::TaskResume PutSuperseded(std::string key, SteadyNs written,
                                       bool *newer);
-  bool OwnerChanged(const TagId &tag, const std::string &name, SteadyNs began,
-                    OwedHold *hold);
+  /** An acknowledged write of this tag was dropped: its fsyncs must say so.
+   * @param tag the blob's tag */
+  void NoteDropped(const TagId &tag);
+  /** @param tag a tag
+   *  @return the id of the latest drop of one of its writes here, or 0 */
+  clio::run::u64 DroppedId(const TagId &tag);
   /**
    * An operation is about to change a blob: while a stand-in may hand it
    * back, pushes of it wait until the operation ended. Does nothing if the

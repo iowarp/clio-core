@@ -1041,11 +1041,13 @@ class Client : public clio::cte::core::Client {
    *        steady clock (SteadyNowNs), 0 if none: the reply's receive time
    *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
    *        enters it and transit can only make it later
+   * @param dropped out (optional): appended SyncTagTask::dropped_ids_
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
-                            clio::run::u64 *liveness_change_ns = nullptr);
+                            clio::run::u64 *liveness_change_ns = nullptr,
+                            std::vector<clio::run::u64> *dropped = nullptr);
 
   /**
    * fsync(2)'s size step: fsync the size log at the file's stream home.
@@ -1069,7 +1071,8 @@ class Client : public clio::cte::core::Client {
    * @param tag the file's tag (null: only the directory)
    * @param dir the directory whose entries must be durable
    * @param peer_lost if given, set when -EIO is the unsynced window's: a
-   *        node that may have held the bytes died. The window is closed by
+   *        node that may have held the bytes died, or dropped a write it had
+   *        buffered (#1592). The window is closed by
    *        this report, so what is written after it can be synced.
    * @return 0, -ENOSPC or -EIO
    */

@@ -262,6 +262,16 @@ clio::run::TaskResume Runtime::PutSuperseded(std::string key,
   CLIO_TASK_BODY_END
 }
 
+void Runtime::NoteDropped(const TagId &tag) {
+  std::lock_guard<std::mutex> g(owed_->mu_);
+  owed_->drops_.Note(BlobKey(tag, ""), container_id_);
+}
+
+clio::run::u64 Runtime::DroppedId(const TagId &tag) {
+  std::lock_guard<std::mutex> g(owed_->mu_);
+  return owed_->drops_.Latest(BlobKey(tag, ""));
+}
+
 // ===========================================================================
 // Taking in a hand-back
 // ===========================================================================

@@ -6415,6 +6415,10 @@ struct SyncTagTask : public clio::run::Task {
    *  time minus this, which can only make the change look later) instead
    *  of comparing another node's wall clock with its own (#1494). */
   OUT clio::run::u64 liveness_age_ns_;
+  /** One id per container that ever dropped an acknowledged write of this
+   *  tag, naming its latest such drop. An fsync that sees an id for the
+   *  first time must fail (#1592). Empty unless that happened. */
+  OUT std::vector<clio::run::u64> dropped_ids_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6464,7 +6468,7 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_);
+       liveness_age_ns_, dropped_ids_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6479,6 +6483,7 @@ struct SyncTagTask : public clio::run::Task {
     containers_ = other->containers_;
     liveness_change_ns_ = other->liveness_change_ns_;
     liveness_age_ns_ = other->liveness_age_ns_;
+    dropped_ids_ = other->dropped_ids_;
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
@@ -6496,6 +6501,8 @@ struct SyncTagTask : public clio::run::Task {
     if (replica->liveness_age_ns_ < liveness_age_ns_) {
       liveness_age_ns_ = replica->liveness_age_ns_;
     }
+    dropped_ids_.insert(dropped_ids_.end(), replica->dropped_ids_.begin(),
+                        replica->dropped_ids_.end());
     // This runtime may have learned only from this very reply that its
     // sender restarted, after every container (the sender included, which
     // knows nothing of its old process) had stamped its answer.
