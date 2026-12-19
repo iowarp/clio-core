@@ -728,6 +728,93 @@ void PhaseGapVerify() {
   }
 }
 
+// ---- phase: adopt (the runtime is replaced under a live daemon) ----
+
+constexpr const char *kAdoptReady = "adopt_ready";  ///< phase -> test
+constexpr const char *kAdoptUp = "adopt_up";        ///< test -> phase
+constexpr const char *kAdoptResult = "adopt_result";
+constexpr u64 kAdoptBytes = (3u << 20) + 77;
+constexpr int kAdoptDownMs = 3000;  ///< how long the runtime stays dead
+constexpr int kAdoptTries = 5;
+
+/** Create a file and write Pattern(kAdoptBytes, seed) into it. */
+u64 AdoptPut(sfs::Fs &f, const std::string &name, int seed) {
+  const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+  CHK(ino != 0 && f.Open(ino, O_RDWR) == 0);
+  const std::string v = Pattern(kAdoptBytes, seed);
+  CHK(f.Write(ino, 0, v.data(), v.size()) ==
+      static_cast<std::int64_t>(v.size()));
+  return ino;
+}
+
+/** Which runtime this process talks to, and whose cache segment it maps. */
+void PrintSegment(sfs::Fs &f, const char *when) {
+  auto *core = f.GetStore()->Core();
+  auto *ipc = CLIO_CPU_IPC;
+  fprintf(stderr, "%s: segment in use %d, of runtime %u; runtime now %d\n",
+          when, core->HasCache() ? 1 : 0, core->CacheKeys().runtime_pid_,
+          ipc->GetRuntimePid());
+}
+
+/**
+ * Keep writing and fsyncing while the test kills the runtime and starts a new
+ * one, then die. An fsync that returns 0 is a promise; the results go to a
+ * file for the next phase.
+ */
+void PhaseAdoptWork() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  const u64 before = AdoptPut(f, "before", 1);
+  CHK(f.Fsync(before) == 0);
+  const u64 unsynced = AdoptPut(f, "unsynced", 2);
+  PrintSegment(f, "before");
+  std::ofstream(work / kAdoptReady) << "ok\n";
+  while (!fs::exists(work / kAdoptUp)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::ofstream out(work / kAdoptResult);
+  bool ok = false;
+  for (int i = 0; i < kAdoptTries; ++i) {
+    const std::string name = "after" + std::to_string(i);
+    const int rc = f.Fsync(AdoptPut(f, name, 10 + i));
+    fprintf(stderr, "fsync of %s: %d\n", name.c_str(), rc);
+    out << name << " " << 10 + i << " " << rc << "\n";
+    ok = rc == 0;
+  }
+  CHK(ok);  // an error is reported once, not for good
+  PrintSegment(f, "after");
+  CHK(ReadAll(f, before) == Pattern(kAdoptBytes, 1));
+  const int urc = f.Fsync(unsynced);
+  fprintf(stderr, "fsync of unsynced: %d\n", urc);
+  out << "unsynced 2 " << urc << "\nbefore 1 0\n" << std::flush;
+  _exit(0);
+}
+
+/** Every file whose fsync returned 0 has all its bytes. */
+void PhaseAdoptVerify() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  std::ifstream in(work / kAdoptResult);
+  std::string name;
+  int seed = 0, rc = 0, files = 0;
+  bool ok = true;
+  while (in >> name >> seed >> rc) {
+    ++files;
+    sfs::Attr a;
+    const int found = Resolve(f, "/" + name, &a);
+    const std::string got = found == 0 ? ReadAll(f, a.ino) : "";
+    const bool same = got == Pattern(kAdoptBytes, seed);
+    fprintf(stderr, "%s: fsync %d, lookup %d, %zu bytes, %s\n", name.c_str(),
+            rc, found, got.size(), same ? "right" : "WRONG");
+    ok = ok && (rc != 0 || same);
+  }
+  CHK(files == kAdoptTries + 2);
+  CHK(ok);
+  f.Unmount();
+}
+
 // ---- phase: kill (the daemon dies mid-workload) ----
 
 /**
@@ -907,6 +994,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseGapWork();
   } else if (phase == "gap_verify") {
     PhaseGapVerify();
+  } else if (phase == "adopt_work") {
+    PhaseAdoptWork();
+  } else if (phase == "adopt_verify") {
+    PhaseAdoptVerify();
   } else if (phase == "kill_work") {
     PhaseKillWork();
   } else if (phase == "kill_verify") {
@@ -950,6 +1041,36 @@ TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
   ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
   RunPhases({"gap_work", "gap_verify"});
   ctp::SystemInfo::Unsetenv(kDeferredEnv);
+}
+
+TEST_CASE("single_fs: fsync keeps its promise when the runtime is replaced",
+          "[single_fs][crash]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  Runtime rt;
+  REQUIRE(rt.Start(work, false, "first"));
+  std::atomic<int> rc{-1};
+  std::thread phase([&work, &rc] { rc = RunPhase("adopt_work", work); });
+  const fs::path ready = work / kAdoptReady;
+  for (int i = 0; i < 1200 && !fs::exists(ready); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  const bool was_ready = fs::exists(ready);
+  rt.server.Kill();
+  // A client probes its runtime once a second; one back before the probe is
+  // taken for the old one and the client waits forever (#1583).
+  std::this_thread::sleep_for(std::chrono::milliseconds(kAdoptDownMs));
+  Runtime again;
+  const bool up = was_ready && again.Start(work, true, "again");
+  std::ofstream(work / kAdoptUp) << "up\n";
+  phase.join();
+  REQUIRE(was_ready);
+  REQUIRE(up);
+  REQUIRE(rc == 0);
+  REQUIRE(RunPhase("adopt_verify", work) == 0);
+  again.Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
 /** What happens to the runtime after the daemon is killed. */
