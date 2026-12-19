@@ -581,6 +581,11 @@ class Runtime : public clio::run::Container {
     std::map<clio::run::u32, clio::run::u64> holders_;
     std::vector<TableDelta> unpushed_;   ///< changes not yet pushed
     clio::run::u64 durable_version_ = 0;  ///< written + pushed up to here
+    /** Commits that failed, and the version and error of the last one: every
+     *  operation whose change was in it reports that error (#1588). */
+    clio::run::u64 failed_commits_ = 0;
+    clio::run::u64 failed_version_ = 0;
+    int failed_rc_ = 0;
     bool persist_dirty_ = false;       ///< durable image changed
     bool committing_ = false;          ///< a commit is writing/pushing
     bool splitting_ = false;           ///< a split is moving entries out

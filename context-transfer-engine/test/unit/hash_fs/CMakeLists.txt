@@ -109,4 +109,33 @@ if(UNIX)
       TIMEOUT 180
       ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
       LABELS "unit;cte;hash_fs")
+  # Operations that share a directory commit share its failure (#1588).
+  add_executable(test_hfs_commit_failure test_hfs_commit_failure.cc)
+  target_include_directories(test_hfs_commit_failure PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_compile_definitions(test_hfs_commit_failure PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+  target_link_libraries(test_hfs_commit_failure
+      clio_cte_hash_fs_client
+      clio_cte_core_client
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_dependencies(test_hfs_commit_failure
+      clio_run
+      clio_cte_core_runtime
+      clio_cte_hash_fs_runtime
+      clio_cte_stream_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
+  add_test(NAME hfs_commit_failure
+      COMMAND test_hfs_commit_failure
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+  set_tests_properties(hfs_commit_failure PROPERTIES
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 180
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+      LABELS "unit;cte;hash_fs")
 endif()
