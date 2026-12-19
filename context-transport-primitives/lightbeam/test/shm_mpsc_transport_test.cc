@@ -591,6 +591,110 @@ TEST_CASE("ShmMpsc - a slow client's message is never skipped",
   REQUIRE(worst < 500);  // it did not wait for the slow client
 }
 
+TEST_CASE("ShmMpsc - a client stopped after its claim", "[shm_mpsc][kill]") {
+  // A live client is never given up, however long it is stopped: its slot is
+  // not handed on, so it can't write into somebody else's when it goes on.
+  const std::string name = "clio-mpsc-utest-stopped";
+  bool in_tail = true;
+  SECTION("before the claim shows in the tail") { in_tail = false; }
+  SECTION("before it publishes") {}
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  Child c([&] {
+    ShmMpscTransport cli;
+    ctp::u64 id = 0;
+    if (!cli.ClientInit(name)) return;
+    if (in_tail) {
+      if (!cli.ClaimSlot(id)) return;
+    } else {
+      cli.hdr_->xfers_[0].owner_.store((1ull << 32) |
+                                       static_cast<ctp::u64>(getpid()));
+    }
+    raise(SIGSTOP);
+    if (!in_tail) {  // too late: the next client moved the tail for it
+      ctp::u64 tail = id;
+      cli.hdr_->xfer_id_tail_.compare_exchange_strong(tail, id + 1);
+    }
+    PublishChunk(&cli, id, MakePattern(100, 0));
+  });
+  int status = 0;
+  REQUIRE(waitpid(c.pid, &status, WUNTRACED) == c.pid);
+  REQUIRE(WIFSTOPPED(status));
+  std::atomic<int> ok{0};
+  for (uint32_t i = 1; i < 20; ++i) RunProducer(name, 100, i, &ok);
+  REQUIRE(ok.load() == 19);
+  std::vector<char> out;
+  const double waited = MsOf([&] {
+    for (int i = 0; i < 2500; ++i) {  // past two checks of its owner
+      REQUIRE(srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) ==
+              -EAGAIN);
+      usleep(1000);
+    }
+  });
+  REQUIRE(waited > 2500);
+  REQUIRE(srv.hdr_->xfer_id_head_.load() == 0);  // nothing was skipped
+  kill(c.pid, SIGCONT);
+  DrainAndVerify(&srv, 20, 100);
+  REQUIRE(srv.IsEmpty());
+}
+
+TEST_CASE("ShmMpsc - a client stopped again and again while it sends",
+          "[shm_mpsc][kill]") {
+  // Stops land anywhere in a send, also just before the claim, where the other
+  // client takes the slot meanwhile and the stopped one must notice.
+  const std::string name = "clio-mpsc-utest-stops";
+  constexpr uint32_t kMsgs = 20000;
+  const auto size_of = [](uint32_t i) { return 8 + (i * 7919u) % 40000u; };
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  const auto send_all = [&](uint32_t who) {
+    ShmMpscTransport cli;
+    if (!cli.ClientInit(name)) return;
+    for (uint32_t i = 0; i < kMsgs; ++i) {
+      const std::vector<char> msg = MakePattern(size_of(i), who * kMsgs + i);
+      if (cli.SendBytes(msg.data(), msg.size()) != 0) return;
+    }
+    pause();
+  };
+  Child stopped([&] { send_all(0); });
+  Child other([&] { send_all(1); });
+  std::atomic<bool> done{false};
+  std::atomic<int> stops{0};
+  std::thread stopper([&] {
+    for (int i = 0; !done.load(); ++i) {
+      kill(stopped.pid, SIGSTOP);
+      // Now and then for longer than the owner checks are apart.
+      usleep(i % 300 == 50 ? 1200000 : 200 + (i * 37) % 900);
+      kill(stopped.pid, SIGCONT);
+      usleep(100 + (i * 61) % 700);
+      ++stops;
+    }
+  });
+  uint32_t next[2] = {0, 0};
+  bool intact = true;
+  std::vector<char> out;
+  const auto t0 = std::chrono::steady_clock::now();
+  while (intact && next[0] + next[1] < 2 * kMsgs &&
+         std::chrono::steady_clock::now() - t0 < std::chrono::seconds(120)) {
+    if (srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) != 0) continue;
+    uint32_t idx = 0;
+    std::memcpy(&idx, out.data(), 4);
+    const uint32_t who = idx / kMsgs;
+    intact = who < 2 && idx % kMsgs == next[who] &&
+             CheckPattern(out, size_of(next[who]));
+    if (intact) ++next[who];
+  }
+  done.store(true);
+  stopper.join();
+  INFO("client 0: " << next[0] << ", client 1: " << next[1] << " messages, "
+                    << stops.load() << " stops");
+  REQUIRE(intact);
+  REQUIRE(next[0] == kMsgs);
+  REQUIRE(next[1] == kMsgs);
+  REQUIRE(stops.load() > 50);
+  REQUIRE(srv.IsEmpty());
+}
+
 TEST_CASE("ShmMpsc - the consumer killed under a waiting producer",
           "[shm_mpsc][kill]") {
   const std::string name = "clio-mpsc-utest-kill-consumer";
