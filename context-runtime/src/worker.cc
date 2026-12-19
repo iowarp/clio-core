@@ -1651,7 +1651,13 @@ void Worker::EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched) {
   // UpdateWork below touch it, and a migration must not swap it out mid-update.
   ContainerHold container = task_ptr->ExecContainer().get();
   if (container == nullptr) {
-    HLOG(kError, "EndTask: container is null");
+    HLOG(kError, "EndTask: task {} (pool {}, method {}) has no container",
+         task_ptr->task_id_, task_ptr->pool_id_, task_ptr->method_);
+    // It cannot have run, so it must not read as a success.
+    if (task_ptr->GetReturnCode() == 0) {
+      task_ptr->SetReturnCode(static_cast<u32>(kUnknownPoolRc));
+    }
+    EndTaskWithoutContainer(task_ptr);
     return;
   }
 
@@ -1804,7 +1810,16 @@ void Worker::EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr) {
   if (task_ptr->SchedReservedUs() != 0.0f) {
     ReleaseTaskReservation(task_ptr.get());
   }
-  const bool no_reply = task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET);
+  // A batched task has no submitter of its own: complete the tasks it is for.
+  const bool aggregate = task_ptr->task_flags_.Any(TASK_BATCH_AGGREGATE);
+  const bool merged = task_ptr->task_flags_.Any(TASK_BATCH_MERGED);
+  if (aggregate) {
+    CLIO_IPC->GetBatchManager()->OnAggregateComplete(this, task_ptr);
+  } else if (merged) {
+    CompleteBatchParents(task_ptr);
+  }
+  const bool no_reply = aggregate || merged ||
+                        task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET);
   if (!no_reply && !task_ptr->IsRemote()) {
     SendLocalResponse(task_ptr);
     return;
