@@ -269,6 +269,8 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
   } else if (task->op_ == kShardPurgeDrain) {
     CLIO_CO_AWAIT(ExpireAppendRanges());
     CLIO_CO_AWAIT(PurgeDrain());
+  } else if (task->op_ == kShardSysTags) {
+    CLIO_CO_AWAIT(StepSysTags());
   } else if (task->op_ == kTableBgImage) {
     // Periodic housekeeping, scheduled with an empty request like the ops
     // above: membership changes and the home cache's budget.
@@ -1022,8 +1024,9 @@ clio::run::TaskResume Runtime::PurgeDrain() {
       for (size_t j = i; j < end; ++j) dying_.erase(FsPack(work[j].id_));
     }
     for (size_t j = i; j < end; ++j) {
-      if (!work[j].xattr_ || xattr_tag_id_.IsNull()) continue;
-      auto x = cte_.AsyncDelBlob(xattr_tag_id_,
+      const clio::cte::core::TagId xtag = SysTagId(&xattr_tag_id_);
+      if (!work[j].xattr_ || xtag.IsNull()) continue;
+      auto x = cte_.AsyncDelBlob(xtag,
                                  std::to_string(FsPack(work[j].id_)),
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(x);
@@ -1326,29 +1329,6 @@ clio::run::TaskResume Runtime::FlushNames() {
   CLIO_TASK_BODY_END
 }
 
-// ===========================================================================
-// System records: id reservations and orphans (CTE blobs in sys_tag_id_)
-// ===========================================================================
-
-namespace {
-/** Xattr key (in the system tag) holding container `c`'s id reservation. */
-std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
-/** Blob that held the id reservation before it moved to IdsKey (read only,
- *  so a reservation stored by an earlier build is still honoured). */
-std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
-/** Blob holding container `c`'s orphan list. */
-std::string OrphansBlob(clio::run::u32 c) {
-  return "orphans." + std::to_string(c);
-}
-/** Context for a clio-fs system record (non-volatile tier when possible). */
-clio::cte::core::Context SysCtx(bool volatile_only) {
-  clio::cte::core::Context ctx;
-  ctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
-  ctx.min_persistence_level_ = volatile_only ? 0 : 1;
-  return ctx;
-}
-}  // namespace
-
 void Runtime::LogInode(const InodeState &fi) {
   // The inode's record lives in CTE (FlushInodes stores and pushes it before
   // the change is acknowledged). Orphans are also listed in this container's
@@ -1358,171 +1338,6 @@ void Runtime::LogInode(const InodeState &fi) {
     std::lock_guard<std::mutex> g(purge_mu_);
     orphans_dirty_ = true;
   }
-}
-
-clio::run::TaskResume Runtime::EnsureIdReserve(clio::run::u32 margin,
-                                               bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  ok = true;
-  for (;;) {
-    clio::run::u32 want = 0;
-    bool go = false;
-    {
-      std::lock_guard<std::mutex> g(meta_mu_);
-      if (minted_hi_ >= next_minor_ + margin) break;
-      if (!reserving_) {
-        reserving_ = go = true;
-        want = next_minor_ + margin + 4096;
-      }
-    }
-    if (!go) {
-      CLIO_CO_AWAIT(clio::run::yield(20.0));
-      continue;
-    }
-    // The reservation is a key of this container's system tag, on its own
-    // CTE container: an in-memory update made durable by the CTE WAL, like
-    // the inode records. It used to be a blob that had to land on a
-    // non-volatile tier; with none configured every store failed, the
-    // counter restarted at 1 after each restart, and new directories took
-    // the ids of live ones -- each showing the other's contents.
-    if (sys_tag_id_.IsNull()) {
-      ok = false;
-    } else {
-      std::string rec;
-      FsEnc(&rec).U32(want);
-      auto p = cte_.AsyncTagSetXattr(sys_tag_id_, IdsKey(container_id_), rec,
-                                     0, clio::run::PoolQuery::Local());
-      CLIO_CO_AWAIT(p);
-      ok = p->GetReturnCode() == 0;
-      if (!ok) {
-        HLOG(kError, "filesystem: storing the id reservation failed (rc {}); "
-             "no inode is created until it is stored, since an unrecorded "
-             "reservation lets ids repeat after a restart",
-             p->GetReturnCode());
-      }
-    }
-    {
-      std::lock_guard<std::mutex> g(meta_mu_);
-      reserving_ = false;
-      if (ok) minted_hi_ = std::max(minted_hi_, want);
-    }
-    break;
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::StoreOrphans() {
-  CLIO_TASK_BODY_BEGIN
-  {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    if (!orphans_dirty_ || sys_tag_id_.IsNull()) CLIO_CO_RETURN;
-    orphans_dirty_ = false;
-  }
-  std::string rec;
-  {
-    FsEnc e(&rec);
-    std::lock_guard<std::mutex> g(meta_mu_);
-    std::vector<clio::run::u64> ids;
-    for (const auto &kv : inodes_) {
-      if (kv.second->orphan_) ids.push_back(kv.first);
-    }
-    e.U32(static_cast<clio::run::u32>(ids.size()));
-    for (clio::run::u64 id : ids) e.U64(id);
-  }
-  auto p = cte_.AsyncPutBlob(sys_tag_id_, OrphansBlob(container_id_), 0,
-                             rec.size(), rec.data(), -1.0f,
-                             SysCtx(inode_volatile_only_), 0u,
-                             clio::run::PoolQuery::Dynamic());
-  CLIO_CO_AWAIT(p);
-  if (p->GetReturnCode() != 0) {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    orphans_dirty_ = true;  // retried by the next drain tick
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::LoadSysRecords() {
-  CLIO_TASK_BODY_BEGIN
-  if (sys_tag_id_.IsNull()) CLIO_CO_RETURN;
-  std::string rec;
-  {
-    auto x = cte_.AsyncTagGetXattr(sys_tag_id_, IdsKey(container_id_),
-                                   clio::run::PoolQuery::Local());
-    CLIO_CO_AWAIT(x);
-    clio::run::u32 hi = 0;
-    if (x->GetReturnCode() == 0 && x->found_) {
-      const std::string v = x->value_.str();
-      FsDec d(v.data(), v.size());
-      if (d.U32(&hi)) {
-        // Everything reserved before the restart may be in use: start past it.
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(hi, 1);
-        minted_hi_ = next_minor_;
-      }
-    }
-  }
-  {
-    // A reservation an earlier build stored as a blob.
-    auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, IdsBlob(container_id_));
-    CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
-      rec.assign(sz->size_, '\0');
-      auto g = cte_.AsyncGetBlob(sys_tag_id_, IdsBlob(container_id_), 0,
-                                 rec.size(), 0u, rec.data());
-      CLIO_CO_AWAIT(g);
-      clio::run::u32 hi = 0;
-      FsDec d(rec.data(), rec.size());
-      if (g->GetReturnCode() == 0 && d.U32(&hi)) {
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(next_minor_,
-                                               std::max<clio::run::u32>(hi, 1));
-        minted_hi_ = next_minor_;
-      }
-    }
-  }
-  std::vector<clio::run::u64> orphans;
-  {
-    auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, OrphansBlob(container_id_));
-    CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
-      rec.assign(sz->size_, '\0');
-      auto g = cte_.AsyncGetBlob(sys_tag_id_, OrphansBlob(container_id_), 0,
-                                 rec.size(), 0u, rec.data());
-      CLIO_CO_AWAIT(g);
-      FsDec d(rec.data(), rec.size());
-      clio::run::u32 n = 0;
-      clio::run::u64 id = 0;
-      if (g->GetReturnCode() == 0 && d.U32(&n)) {
-        for (clio::run::u32 i = 0; i < n && d.U64(&id); ++i) {
-          orphans.push_back(id);
-        }
-      }
-    }
-  }
-  // Handles do not survive a restart: an inode unlinked while open can go.
-  for (clio::run::u64 id : orphans) {
-    CLIO_CO_AWAIT(EnsureInode(id));
-    std::lock_guard<std::mutex> g(meta_mu_);
-    auto it = inodes_.find(id);
-    if (it == inodes_.end()) continue;
-    std::shared_ptr<InodeState> fi = it->second;
-    fi->open_count_ = 0;
-    fi->orphan_ = false;
-    // Recovered after a restart: its stream may not be restored yet, so its
-    // size is not trusted and its purge reaches every container.
-    DropInodeLocked(fi, /*size_trusted=*/false);
-  }
-  if (!orphans.empty()) {
-    {
-      std::lock_guard<std::mutex> g(purge_mu_);
-      orphans_dirty_ = true;
-    }
-    CLIO_CO_AWAIT(StoreOrphans());
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
 }
 
 }  // namespace clio::cte::hash_fs
