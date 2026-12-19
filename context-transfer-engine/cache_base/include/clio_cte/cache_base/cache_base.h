@@ -625,6 +625,15 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::u32 OwnerOf(const TagId &tag, const std::string &name);
   /**
+   * Whether this container has a blob only while its owner is down. Writes
+   * to it are never buffered here: buffered, they would land on the owner
+   * after its return as if made then, over what it took in since (#1592).
+   * Written through, they are handed back as changes of their own time.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   */
+  bool StandsIn(const TagId &tag, const std::string &name);
+  /**
    * Write a put through: into persistent here when this container owns the
    * blob, else to its owner.
    * @param task the put

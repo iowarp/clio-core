@@ -1481,6 +1481,12 @@ clio::run::u32 CacheBase::OwnerOf(const TagId &tag, const std::string &name) {
   return core::FailoverContainer(pool_id_, core::BlobHash(tag, name) % n);
 }
 
+bool CacheBase::StandsIn(const TagId &tag, const std::string &name) {
+  const clio::run::u32 n = core::PoolContainers(pool_id_);
+  return n > 1 && OwnerOf(tag, name) == container_id_ &&
+         core::BlobHash(tag, name) % n != container_id_;
+}
+
 clio::run::TaskResume CacheBase::PutAtOwner(
     clio::run::shared_ptr<core::PutBlobTask> task, clio::run::u32 owner) {
   CLIO_TASK_BODY_BEGIN
@@ -1734,7 +1740,8 @@ clio::run::TaskResume CacheBase::PutBlob(
     const bool here = owner == container_id_;
     if (here) CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
-    const bool special = IsSpecial(task->flags_, task->context_);
+    const bool special = IsSpecial(task->flags_, task->context_) ||
+                         (IsWriteBack() && StandsIn(task->tag_id_, name));
     if (!here && (!slot.Admitted() || AtOwner(task->flags_, task->context_))) {
       // Write-through, draining, a put persistent decides, or metadata: the
       // owner applies it, after any bytes of it buffered here have landed.
@@ -1874,7 +1881,8 @@ clio::run::TaskResume CacheBase::MultiPutAbsorbRecords(
       const bool here = owner == container_id_;
       CLIO_CO_AWAIT(Lock(key));
       clio::run::u32 rc = 0;
-      const bool special = IsSpecial(d.flags_, task->context_);
+      const bool special = IsSpecial(d.flags_, task->context_) ||
+                           StandsIn(d.tag_id_, d.blob_name_);
       bool bypass = false;
       if (!special) CLIO_CO_AWAIT(MakeRoom(key, d.size_, &bypass));
       if (bypass) {
@@ -2015,7 +2023,7 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
       const core::MultiPutDesc &d = batch.descs_[i];
       // The common case only: anything else takes the per-record path.
       if (!batch.RecordValid(i) || IsSpecial(d.flags_, task->context_) ||
-          KnownFull(d.size_)) {
+          StandsIn(d.tag_id_, d.blob_name_) || KnownFull(d.size_)) {
         CLIO_CO_RETURN;
       }
       keys[i] = Key(d.tag_id_, d.blob_name_);
