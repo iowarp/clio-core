@@ -172,17 +172,34 @@ class Fs {
   std::int64_t Append(u64 ino, const char *buf, size_t n);
   /** fallocate without KEEP_SIZE: raise the size to `end`. */
   int Allocate(u64 ino, u64 end);
-  /** fsync / fsyncdir: the inode's data and every record changing it. */
-  int Fsync(u64 ino);
+  /**
+   * The losses (InodeEnt::lost_seq) a handle opened now need not hear of:
+   * all of them, except a latest one no handle has reported yet.
+   * @param ino the inode
+   * @return the value to start the handle's `seen` counter with
+   */
+  u64 SampleLost(u64 ino);
+  /**
+   * fsync / fsyncdir: the inode's data and every record changing it.
+   * @param ino the inode
+   * @param seen the calling handle's loss counter (SampleLost), updated here;
+   *        nullptr: no handle, a loss is reported unless one already was
+   * @return 0 or an errno; EIO when a replaced runtime may have lost data
+   *         this handle had not synced
+   */
+  int Fsync(u64 ino, u64 *seen = nullptr);
   /**
    * close of a handle that may have written: report a write that could not
    * be stored, as far as known now. It neither syncs (fsync does) nor waits
    * for buffered pages to land below the shm cache: a flush failing later
    * is reported by fsync, or by a later close of a file with unsynced data.
+   * Unsynced data that went down with its runtime is reported here too.
    * @param ino the inode
-   * @return 0, or the errno of a failed flush (ENOSPC for a full store)
+   * @param seen the handle's loss counter, as in Fsync
+   * @return 0, or the errno of a failed flush (ENOSPC for a full store), or
+   *         EIO for data lost with the runtime
    */
-  int Flush(u64 ino);
+  int Flush(u64 ino, u64 *seen = nullptr);
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
@@ -370,6 +387,18 @@ class Fs {
   int MarkTrimmed(u64 ino, u64 size);
   /** The size lock of an open (so pinned) file. */
   std::mutex *SizeMutex(u64 ino, int *rc);
+  /**
+   * Notice a replaced runtime: every file with data put and not yet synced
+   * may have lost it, also when the next sync finds nothing to complain of.
+   */
+  void NoteRuntime();
+  /**
+   * Hand a handle the loss it has not heard of. Caller holds mu_.
+   * @param e the file
+   * @param seen the handle's counter, or nullptr (see Fsync)
+   * @return EIO, or 0 when there is nothing new
+   */
+  static int TakeLostLocked(InodeEnt *e, u64 *seen);
 
   // ---- durability (fs_durable.cc) ----
   void Loop();
@@ -546,9 +575,8 @@ class Fs {
   std::atomic<u64> data_ops_{0};
   /** data_ops_ when the last successful data sync started. */
   std::atomic<u64> data_synced_{0};
-  /** Runtime generation of the last data sync (under sync_mu_; see
-   *  Store::Generation). */
-  u64 data_generation_ = 0;
+  /** The runtime NoteRuntime last saw (Store::Generation). */
+  std::atomic<u64> data_generation_{0};
   std::mutex sync_mu_;  ///< one data sync at a time (group commit)
   /** Per-page cleanup: ino -> one past its highest stored page, scanned
    *  once per mount on first need (px_mu_). */

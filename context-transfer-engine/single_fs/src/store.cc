@@ -156,7 +156,15 @@ int Store::WriteBlob(const core::TagId &tag, const std::string &name,
   return CoreErrno(rc);
 }
 
-u64 Store::Generation() { return CLIO_CPU_IPC->GetConnectedGeneration(); }
+u64 Store::Generation() {
+  auto *ipc = CLIO_CPU_IPC;
+  return ipc->GetConnectedGeneration();
+}
+
+bool Store::RuntimeAlive() {
+  auto *ipc = CLIO_CPU_IPC;
+  return ctp::SystemInfo::IsProcessAlive(ipc->GetRuntimePid());
+}
 
 int Store::SyncTag(const core::TagId &tag) {
   auto f = core_.AsyncSyncTag(tag, PoolQuery::Local());

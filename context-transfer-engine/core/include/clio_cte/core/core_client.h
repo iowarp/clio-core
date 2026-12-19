@@ -699,17 +699,20 @@ class Client : public clio::run::ContainerClient {
 
   /**
    * Whether the cache segment may be used. A segment belongs to the runtime
-   * that created it. Once this process has reconnected to a restarted
-   * runtime, nothing drains the old segment and the new runtime never sees
-   * what is in it, so the client stays on the task path from then on
-   * (ConnectCache attaches the new segment).
+   * that created it: once that process is gone, nothing drains the segment
+   * and the next runtime never sees what is in it. The client then stays on
+   * the task path (ConnectCache attaches a new segment). Callers check before
+   * they touch the segment and again before they trust what it did.
    * @return true when connected to a ready segment of the current runtime
    */
   bool HasCache() const {
     if (cache_ == nullptr || !cache_->Ready()) return false;
     auto *ipc = CLIO_CPU_IPC;
-    return ipc != nullptr &&
-           ipc->GetConnectedGeneration() == cache_generation_;
+    if (ipc == nullptr || ipc->GetConnectedGeneration() != cache_generation_) {
+      cache_->Abandon();
+      return false;
+    }
+    return !cache_->OwnerGone();
   }
 
   /**
@@ -990,7 +993,8 @@ class Client : public clio::run::ContainerClient {
     clio::run::u64 cached = 0;
     if (HasCache() &&
         cache_->TryGetSize(tag_id.major_, tag_id.minor_, blob_name.data(),
-                           blob_name.size(), &cached) == wtc::Status::kOk) {
+                           blob_name.size(), &cached) == wtc::Status::kOk &&
+        HasCache()) {
       *size = cached;
       return 0;
     }
@@ -1021,7 +1025,7 @@ class Client : public clio::run::ContainerClient {
     if (HasCache() && !tag_name.empty() &&
         cache_->LookupTagByName(tag_name.data(), tag_name.size(), &maj,
                                 &min) &&
-        cache_->LookupTagAttrs(maj, min, &attrs)) {
+        cache_->LookupTagAttrs(maj, min, &attrs) && HasCache()) {
       *tag_id = TagId(maj, min);
       if (tag_size != nullptr) {
         *tag_size = attrs.size_;
@@ -2180,6 +2184,7 @@ class Client : public clio::run::ContainerClient {
     if (!view->Attach(name, keys.root_off_)) {
       return nullptr;
     }
+    view->SetOwner(static_cast<int>(keys.runtime_pid_));
     wtc::View *raw = view.get();
     views[name] = std::move(view);
     return raw;

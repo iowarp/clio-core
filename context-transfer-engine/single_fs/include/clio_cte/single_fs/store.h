@@ -91,6 +91,13 @@ class Store {
    */
   static u64 Generation();
 
+  /**
+   * Whether the runtime the store last talked to still runs. Costs no
+   * request.
+   * @return false once its process is gone
+   */
+  static bool RuntimeAlive();
+
   // ---- items: two slots each; the newest valid slot is current ----
 
   /**
