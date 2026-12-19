@@ -682,6 +682,75 @@ void PhaseSpanVerify() {
   f.Unmount();
 }
 
+// ---- phase: busy (fsyncs while a write-back runs) ----
+
+/** Create a file and fsync it; a failure ends the child process. */
+void MakeSynced(sfs::Fs &f, const std::string &name) {
+  const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+  CHK(ino != 0 && f.Fsync(ino) == 0);
+}
+
+/** Wait up to 20 s for `flag`. @return whether it came */
+bool Await(const std::atomic<bool> &flag) {
+  for (int i = 0; i < 4000 && !flag.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return flag.load();
+}
+
+/**
+ * An fsync returns while a write-back is still storing its items, and a chunk
+ * that is under way when the superblock is written is not skipped by replay.
+ * Then the daemon dies.
+ */
+void PhaseBusyWork() {
+  sfs::Fs *fp = nullptr;
+  std::atomic<bool> hold{false}, fsynced{false}, taken{false}, go_on{false};
+  std::thread during, late;
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  o.on_step = [&](sfs::Step step) {
+    if (!hold.load()) return;
+    if (step == sfs::Step::kWriteBackTaken) {
+      during = std::thread([&] {
+        MakeSynced(*fp, "during");
+        fsynced = true;
+      });
+      CHK(Await(fsynced));  // before this write-back stored anything
+      during.join();
+    } else if (step == sfs::Step::kWriteBackStored) {
+      late = std::thread([&] { MakeSynced(*fp, "late"); });
+      CHK(Await(taken));  // its chunk has a number, but is not stored
+    } else if (fsynced.load()) {
+      taken = true;
+      CHK(Await(go_on));
+    }
+  };
+  sfs::Fs f(o);
+  fp = &f;
+  CHK(MountFs(f) == 0);
+  MakeSynced(f, "before");
+  hold = true;
+  CHK(f.Checkpoint() == 0);
+  go_on = true;
+  late.join();
+  _exit(0);
+}
+
+/** Every file the busy phase fsynced is there. */
+void PhaseBusyVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  for (const char *name : {"before", "during", "late"}) {
+    sfs::Attr a;
+    if (Resolve(f, std::string("/") + name, &a) != 0) {
+      fprintf(stderr, "lost fsynced file %s\n", name);
+      CHK(false);
+    }
+  }
+  f.Unmount();
+}
+
 // ---- phase: gap (a chunk is missing with others behind it) ----
 
 /** Fsync files into several chunks, then lose a chunk in the middle. */
@@ -903,6 +972,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseSpanWork();
   } else if (phase == "span_verify") {
     PhaseSpanVerify();
+  } else if (phase == "busy_work") {
+    PhaseBusyWork();
+  } else if (phase == "busy_verify") {
+    PhaseBusyVerify();
   } else if (phase == "gap_work") {
     PhaseGapWork();
   } else if (phase == "gap_verify") {
@@ -938,6 +1011,11 @@ TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
   RunPhases({"span_work", "span_verify"});
+}
+
+TEST_CASE("single_fs: fsync does not wait for a write-back",
+          "[single_fs][crash]") {
+  RunPhases({"busy_work", "busy_verify"});
 }
 
 TEST_CASE("single_fs: a journal with a gap is not mounted",

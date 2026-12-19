@@ -53,6 +53,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <set>
@@ -69,6 +70,13 @@
 
 namespace clio::cte::single_fs {
 
+/** Where Options::on_step is called. */
+enum class Step {
+  kJournalTaken,     ///< records taken for a chunk that is not yet stored
+  kWriteBackTaken,   ///< a write-back captured its items, stored none yet
+  kWriteBackStored,  ///< its items are durable, the superblock is not yet
+};
+
 /** Mount options. */
 struct Options {
   clio::run::PoolId core;            ///< the CTE core pool
@@ -77,6 +85,8 @@ struct Options {
   u32 flush_ms = 100;                ///< journal flush and sync period
   u32 writeback_ms = 1000;           ///< item write-back period
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+  /** Called at each Step without mu_ held (tests order threads with it). */
+  std::function<void(Step)> on_step;
 };
 
 /** One readdir result. */
@@ -372,11 +382,23 @@ class Fs {
   std::mutex *SizeMutex(u64 ino, int *rc);
 
   // ---- durability (fs_durable.cc) ----
-  void Loop();
-  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
+  /** The journal thread: flushes the buffered records every flush_ms. */
+  void JournalLoop();
+  /** The write-back thread: stores changed items, evicts over the budget. */
+  void WriteBackLoop();
+  /**
+   * Sleep one flush period, or until the threads must stop.
+   * @return false when the caller must exit
+   */
+  bool WaitPeriod();
+  /** Call Options::on_step, when set. */
+  void AtStep(Step step) {
+    if (opt_.on_step) opt_.on_step(step);
+  }
+  /** Make the buffered records durable as one chunk. Caller holds jmu_. */
   int FlushJournal();
   /**
-   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * Take the buffered records for the next chunk. Caller holds jmu_ (until
    * CommitChunk returned) and mu_.
    * @param c receives the chunk
    * @return false when nothing is buffered
@@ -384,11 +406,17 @@ class Fs {
   bool TakeJournalLocked(Chunk *c);
   /**
    * Put and sync a taken chunk; on failure its records go back in front of
-   * the buffer. Caller holds dmu_.
+   * the buffer. Caller holds jmu_.
    * @param c the chunk TakeJournalLocked filled
    * @return 0 or an errno
    */
   int CommitChunk(const Chunk &c);
+  /**
+   * Store every changed item, advance W and delete the chunks it covers.
+   * Caller holds dmu_ and not jmu_, which is taken only while the items are
+   * captured and the records up to them become durable.
+   * @return 0 or an errno (the items stay dirty, W does not move)
+   */
   int WriteBack();
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
@@ -398,6 +426,13 @@ class Fs {
   int CommitSuper(F change);
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
+  /**
+   * Hand the frees at or before `s_seq` to the reaper: the write-back that
+   * covered them was the last that could hold their items (a later snapshot
+   * no longer has them). Caller holds mu_.
+   * @param s_seq the last record that write-back covered
+   */
+  void ReleaseFreesLocked(u64 s_seq);
   /** Log the cache and free-pipeline counters (Options::stats_s). */
   void LogStats();
   std::atomic<u64> reaped_{0};       ///< inodes the reaper deleted
@@ -519,20 +554,26 @@ class Fs {
   u64 ino_ceiling_ = 2;
   static constexpr u64 kIdBlock = 65536;
 
-  // durability thread
-  std::mutex dmu_;  ///< serializes flush/write-back
-  std::condition_variable dcv_;
+  // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
+  std::mutex dmu_;  ///< one write-back at a time
+  /** One journal flush at a time, so chunks become durable in order. Not held
+   *  while items are stored: an fsync needs only this one. */
+  std::mutex jmu_;
+  std::mutex stop_mu_;  ///< stop_cv_'s mutex
+  std::condition_variable stop_cv_;
   std::atomic<u64> durable_seq_{0};
-  std::atomic<bool> sync_asked_{false};
   std::atomic<bool> stop_{false};
-  std::thread thread_;
+  std::thread journal_thread_;
+  std::thread writeback_thread_;
+  std::atomic<u64> wb_items_{0};  ///< items the last write-back stored
+  std::atomic<u64> wb_ms_{0};     ///< how long it took
   bool mounted_ = false;
   /** Items whose memory version is newer than their blob. */
   std::unordered_set<u64> dirty_inodes_;
   std::unordered_set<BlockKey, BlockKeyHash> dirty_blocks_;
   /** Freed inodes whose blobs are not deleted yet (never reload them). */
   std::unordered_set<u64> freeing_;
-  /** The last durable superblock (under smu_; mu_ -> smu_, dmu_ -> smu_). */
+  /** The last durable superblock (under smu_). */
   std::mutex smu_;
   Super committed_;
   /** This mount followed an unclean stop (stray puts may exist). */
