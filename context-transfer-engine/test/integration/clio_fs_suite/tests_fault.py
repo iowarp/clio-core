@@ -1383,7 +1383,7 @@ def t_data_failover(ctx):
                        f'returned, e.g. {stale[:2]}')
 
 
-@test('handoff_survives_successor_restart', 'fault', min_nodes=3,
+@test('handoff_survives_successor_restart', 'fault', min_nodes=4,
       redeploy_after=True, timeout=1800,
       needs_replication=True)
 def t_handoff_successor_restart(ctx):
@@ -1414,7 +1414,7 @@ def t_handoff_successor_restart(ctx):
   # owner/successor pair clear of the path. A fixed name could leave none
   # (5 nodes) and the test then passed having tested nothing.
   root, pick = None, None
-  for k in range(64):
+  for k in range(4096):  # 4 nodes: about one name in 300 will do
     cand = ctx.p(f'hs{k}')
     pick = pick_for(cand)
     if pick is not None:
@@ -1492,7 +1492,7 @@ def t_restart_slow_handback_peers(ctx):
                  (v + 1) % n != 0), None)
 
   root, pick = None, None
-  for k in range(64):
+  for k in range(4096):  # 4 nodes: about one name in 300 will do
     cand = ctx.p(f'fz{k}')
     pick = pick_for(cand)
     if pick is not None:

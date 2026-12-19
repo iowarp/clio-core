@@ -14,6 +14,7 @@ nodes clobber each other.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -241,6 +242,11 @@ class Cluster:
         # Test-only tag-name add delay (see arm_name_add_delay()).
         'CLIO_TEST_NAME_ADD_DELAY_FILE':
             f'{self.local_root}/test_name_add_delay',
+        # Test-only hold of an owner's replacing write (arm_replace_hold()).
+        'CLIO_TEST_REPLACE_FILE': f'{self.local_root}/test_replace',
+        # Delay hooks set for the whole run (CLIO_TEST_*_DELAY_MS).
+        **{v: x for v, x in os.environ.items()
+           if re.fullmatch(r'CLIO_TEST_\w+_DELAY_MS', v)},
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -651,7 +657,8 @@ compose:
     sh(host, f'pkill -9 -u $USER -f "[c]lio_cte_fuse" ; '
              f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
-             f'{self.local_root}/conf {self.local_root}/test_partition; '
+             f'{self.local_root}/conf {self.local_root}/test_partition '
+             f'{self.local_root}/test_replace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -792,6 +799,30 @@ compose:
   def disarm_name_add_delay(self, host):
     """Undo arm_name_add_delay() on `host`."""
     sh(host, f'rm -f {self.local_root}/test_name_add_delay')
+
+  def arm_replace_hold(self, host, ms, fail=()):
+    """Make `host` hold the first put, the first truncate and the first delete
+    that replace a blob a stand-in still owes it for `ms` milliseconds, then
+    fail those whose kind is in `fail` (test hook CLIO_TEST_REPLACE_FILE)."""
+    self.disarm_replace_hold(host)
+    sh(host, f'echo "{int(ms)} {",".join(fail)}" > '
+             f'{self.local_root}/test_replace')
+
+  def disarm_replace_hold(self, host):
+    """Undo arm_replace_hold() on `host`."""
+    sh(host, f'rm -rf {self.local_root}/test_replace '
+             f'{self.local_root}/test_replace.*')
+
+  def fail_tier(self, host):
+    """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""
+    # CTE names the backing file after its node: <path>_node<k>.
+    return sh(host, f'for f in {self.local_root}/data/cte_disk_tier.dat_node'
+                    f'*[0-9]; do touch $f.fail; done')
+
+  def revive_tier(self, host):
+    """Undo fail_tier() on `host`."""
+    return sh(host, f'rm -f {self.local_root}/data/'
+                    f'cte_disk_tier.dat_node*.fail')
 
   def heal(self, host):
     """Undo partition() on `host`."""

@@ -38,7 +38,8 @@
  * what to hand back, and the owner came back serving its stale copies.
  *
  * Records (RecordLog framing): kHandoffNote / kHandoffDone, each
- * [u32 owner][u8 deleted][u32 tag major][u32 tag minor][blob name].
+ * [u32 owner][u8 flags][u32 tag major][u32 tag minor]([u64 time][u64 cover])
+ * [blob name]. The parenthesized part is there when kTimed is set.
  */
 
 #include <clio_cte/replication/replication_runtime.h>
@@ -75,22 +76,28 @@ bool Get(const std::string &p, size_t *off, T *v) {
   return true;
 }
 
+/** Record flags. */
+constexpr std::uint8_t kDeleted = 1;  ///< a delete, not a write/truncate
+constexpr std::uint8_t kMeta = 2;     ///< HandoffEntry::meta_
+constexpr std::uint8_t kTimed = 4;    ///< ns_ and cover_ follow the tag
+
 /**
  * Encode one handoff record.
  * @param owner owner container
- * @param deleted delete (true) or write/truncate (false)
- * @param tag blob's tag
- * @param name blob name
+ * @param e a HandoffEntry
  * @return payload
  */
-std::string Encode(clio::run::u32 owner, bool deleted, const TagId &tag,
-                   const std::string &name) {
+template <typename EntryT>
+std::string Encode(clio::run::u32 owner, const EntryT &e) {
   std::string p;
   Put<clio::run::u32>(&p, owner);
-  Put<std::uint8_t>(&p, deleted ? 1 : 0);
-  Put<clio::run::u32>(&p, tag.major_);
-  Put<clio::run::u32>(&p, tag.minor_);
-  p += name;
+  Put<std::uint8_t>(&p, (e.deleted_ ? kDeleted : 0) | (e.meta_ ? kMeta : 0) |
+                            kTimed);
+  Put<clio::run::u32>(&p, e.tag_.major_);
+  Put<clio::run::u32>(&p, e.tag_.minor_);
+  Put<clio::run::u64>(&p, e.ns_);
+  Put<clio::run::u64>(&p, e.cover_);
+  p += e.name_;
   return p;
 }
 
@@ -125,12 +132,20 @@ void Runtime::OpenHandoffLog() {
       [this](clio::run::u32 type, const std::string &p) {
         size_t off = 0;
         clio::run::u32 owner = 0, major = 0, minor = 0;
-        std::uint8_t deleted = 0;
-        if (!Get(p, &off, &owner) || !Get(p, &off, &deleted) ||
+        std::uint8_t flags = 0;
+        HandoffEntry e;
+        if (!Get(p, &off, &owner) || !Get(p, &off, &flags) ||
             !Get(p, &off, &major) || !Get(p, &off, &minor)) {
           return;
         }
-        HandoffEntry e{TagId(major, minor), p.substr(off), deleted != 0};
+        if ((flags & kTimed) != 0 &&
+            (!Get(p, &off, &e.ns_) || !Get(p, &off, &e.cover_))) {
+          return;
+        }
+        e.tag_ = TagId(major, minor);
+        e.name_ = p.substr(off);
+        e.deleted_ = (flags & kDeleted) != 0;
+        e.meta_ = (flags & kMeta) != 0;
         const std::string key = Key(e.tag_, e.name_);
         if (type == kHandoffNote) {
           handoff_[owner][key] = e;
@@ -154,7 +169,7 @@ void Runtime::OpenHandoffLog() {
 void Runtime::LogHandoff(clio::run::u32 type, clio::run::u32 owner,
                          const HandoffEntry &e) {
   if (!handoff_log_.IsOpen()) return;
-  handoff_log_.Append(type, Encode(owner, e.deleted_, e.tag_, e.name_));
+  handoff_log_.Append(type, Encode(owner, e));
 }
 
 void Runtime::CompactHandoffLogLocked() {
@@ -162,9 +177,7 @@ void Runtime::CompactHandoffLogLocked() {
   std::vector<std::pair<clio::run::u32, std::string>> recs;
   for (const auto &kv : handoff_) {
     for (const auto &ent : kv.second) {
-      recs.emplace_back(kHandoffNote, Encode(kv.first, ent.second.deleted_,
-                                             ent.second.tag_,
-                                             ent.second.name_));
+      recs.emplace_back(kHandoffNote, Encode(kv.first, ent.second));
     }
   }
   if (!handoff_log_.Rewrite(recs)) {
