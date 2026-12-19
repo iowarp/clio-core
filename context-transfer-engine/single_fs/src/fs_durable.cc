@@ -259,7 +259,11 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
     if (torn && no == nos.back()) {
       // The daemon died before this chunk was synced: no one was told that
       // its records are durable. Only the last chunk can be torn, since a
-      // chunk is synced before the next is put.
+      // chunk is synced before the next is put. Logged all the same: a synced
+      // chunk damaged later looks like this too.
+      HLOG(kWarning, "single_fs {}: dropping the last journal chunk {} (tag "
+           "{}/journal): it is incomplete, normal after a kill; records from "
+           "{} on were in it", opt_.name, no, opt_.name, expect);
       rc = 0;  // not an error of the mount
       store_.DeleteChunk(no);
       break;
@@ -272,9 +276,10 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
       // Durable records are missing, with others behind them. Going on would
       // bring up a namespace that silently lost files: keep the chunks and
       // refuse the mount.
-      HLOG(kError, "single_fs {}: the journal has a gap: record {} is next but "
-           "chunk {} (last is {}) {}; not mounting, the journal is kept",
-           opt_.name, expect, no, nos.back(),
+      HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: "
+           "record {} is next but chunk {} (last is {}) {}; not mounting, the "
+           "journal is kept",
+           opt_.name, opt_.name, expect, no, nos.back(),
            torn ? std::string("is damaged")
                 : "starts at record " + std::to_string(c.first_seq));
       rc = EIO;
