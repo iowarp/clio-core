@@ -263,13 +263,20 @@ struct Super {
  */
 void EncodeSuper(const Super &s, std::string *out);
 
+/** What DecodeSuper made of a superblock's bytes. */
+enum class SuperState {
+  kValid,
+  kDamaged,  ///< torn or altered: the checksum does not match
+  kNewer,    ///< whole, but with fields this version does not know
+};
+
 /**
  * Decode a superblock.
  * @param blob the bytes
- * @param s receives it
- * @return false when torn or malformed
+ * @param s receives it (kNewer: only its generation)
+ * @return what the bytes are
  */
-bool DecodeSuper(const std::string &blob, Super *s);
+SuperState DecodeSuper(const std::string &blob, Super *s);
 
 }  // namespace clio::cte::single_fs
 

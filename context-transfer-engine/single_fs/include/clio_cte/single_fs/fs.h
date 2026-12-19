@@ -396,6 +396,13 @@ class Fs {
    */
   template <typename F>
   int CommitSuper(F change);
+  /**
+   * Load the current superblock into committed_. A blank store is formatted;
+   * a store that holds anything but has no superblock this version can use is
+   * refused and left as it is.
+   * @return 0, EIO (no usable superblock) or EPROTO (another version's store)
+   */
+  int LoadSuper();
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
   /** Log the cache and free-pipeline counters (Options::stats_s). */

@@ -257,9 +257,13 @@ void EncodeSuper(const Super &s, std::string *out) {
   Frame(kSuperMagic, body, out);
 }
 
-bool DecodeSuper(const std::string &blob, Super *s) {
-  std::string body;
-  if (!Unframe(blob, kSuperMagic, &body)) return false;
+/**
+ * Decode a superblock's fields.
+ * @param body the unframed bytes
+ * @param s receives them
+ * @return false when the bytes are not exactly the known fields
+ */
+static bool DecodeSuperBody(const std::string &body, Super *s) {
   Reader r(body.data(), body.size());
   u32 n = 0;
   if (!r.U64(&s->gen) || !r.U64(&s->written_back) || !r.U64(&s->next_ino) ||
@@ -285,6 +289,17 @@ bool DecodeSuper(const std::string &blob, Super *s) {
   s->deferred = 0;  // absent: every journal sync was a real one
   if (r.Left() > 0 && !r.U32(&s->deferred)) return false;
   return r.Left() == 0;
+}
+
+SuperState DecodeSuper(const std::string &blob, Super *s) {
+  std::string body;
+  if (!Unframe(blob, kSuperMagic, &body)) return SuperState::kDamaged;
+  if (DecodeSuperBody(body, s)) return SuperState::kValid;
+  // The checksum matches, so these are the bytes a version wrote: one that
+  // has more to say than this one. Every version starts with the generation.
+  Reader r(body.data(), body.size());
+  *s = Super();
+  return r.U64(&s->gen) ? SuperState::kNewer : SuperState::kDamaged;
 }
 
 }  // namespace clio::cte::single_fs
