@@ -1764,7 +1764,8 @@ retry_attempt:
   }
 
   if (task->response_ == 0) {
-    client_generation_ = task->server_generation_;
+    client_generation_.store(task->server_generation_,
+                             std::memory_order_release);
     worker_queues_off_ = task->worker_queues_off_;
     worker_tids_.assign(task->worker_tids_,
                         task->worker_tids_ + task->num_worker_tids_);
@@ -1786,7 +1787,7 @@ retry_attempt:
     HLOG(kInfo,
          "Successfully connected to runtime (generation={}, server_pid={}, "
          "shm_in_shards={})",
-         client_generation_, runtime_pid_, shm_in_shards_);
+         client_generation_.load(), runtime_pid_, shm_in_shards_);
 
     // Client-side GPU queue init was for the cpu2gpu / gpu2gpu queues
     // of the GPU runtime. With the runtime gone, kernels submit
@@ -4431,7 +4432,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     server_alive_.store(true, std::memory_order_release);
     HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-         client_generation_);
+         client_generation_.load());
     return true;
   }
 
@@ -4489,7 +4490,7 @@ bool IpcManager::ReconnectToOriginalHost() {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-       client_generation_);
+       client_generation_.load());
   return true;
 }
 
@@ -4554,7 +4555,7 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToNewHost: Connected to {} (generation={})",
-       new_addr, client_generation_);
+       new_addr, client_generation_.load());
   return true;
 }
 

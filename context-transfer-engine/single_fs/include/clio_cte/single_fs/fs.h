@@ -527,6 +527,9 @@ class Fs {
   std::atomic<u64> data_ops_{0};
   /** data_ops_ when the last successful data sync started. */
   std::atomic<u64> data_synced_{0};
+  /** Runtime generation of the last data sync (under sync_mu_; see
+   *  Store::Generation). */
+  u64 data_generation_ = 0;
   std::mutex sync_mu_;  ///< one data sync at a time (group commit)
   /** Per-page cleanup: ino -> one past its highest stored page, scanned
    *  once per mount on first need (px_mu_). */

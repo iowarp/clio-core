@@ -71,8 +71,10 @@ int Fs::CommitSuper(F change) {
   Super s = committed_;
   change(&s);
   s.gen = committed_.gen + 1;
+  const u64 generation = Store::Generation();
   int rc = store_.WriteSuper(s);
   if (rc == 0) rc = store_.SyncMeta();
+  if (rc == 0 && Store::Generation() != generation) rc = EIO;  // may be lost
   if (rc == 0) committed_ = s;
   return rc;
 }
@@ -172,6 +174,7 @@ int Fs::Mount() {
          opt_.name, committed_.layout);
     return EPROTO;
   }
+  data_generation_ = Store::Generation();
   unclean_ = committed_.clean == 0;
   crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);
   written_back_ = committed_.written_back;
@@ -347,8 +350,14 @@ int Fs::FlushJournal() {
 }
 
 int Fs::CommitChunk(const Chunk &c) {
-  int rc = store_.PutChunk(c);
-  if (rc == 0) rc = store_.SyncJournal();
+  int rc = 0;
+  for (int tries = 0; tries < 2; ++tries) {
+    const u64 generation = Store::Generation();
+    rc = store_.PutChunk(c);
+    if (rc == 0) rc = store_.SyncJournal();
+    if (Store::Generation() == generation) break;
+    rc = rc != 0 ? rc : EIO;  // replaced in between: the put may be lost
+  }
   std::lock_guard<NsMutex> g(mu_);
   if (rc != 0) {
     // Not durable: the records go back in front, and the next try rewrites
@@ -520,6 +529,7 @@ int Fs::WriteBack() {
   }
   int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
+  const u64 generation = Store::Generation();
   for (const auto &sn : inodes) {
     if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
   }
@@ -528,6 +538,8 @@ int Fs::WriteBack() {
                                            sn.slot);
   }
   if (rc == 0) rc = store_.SyncMeta();
+  // A runtime replaced in between may have lost these puts.
+  if (rc == 0 && Store::Generation() != generation) rc = EIO;
   if (rc != 0) return rc;  // items stay dirty; W does not move
   u64 first_chunk = 0;
   {

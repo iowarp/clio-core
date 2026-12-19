@@ -46,6 +46,8 @@
 #include <algorithm>
 #include <cerrno>
 
+#include <clio_ctp/util/logging.h>
+
 #include "fs_internal.h"
 
 namespace clio::cte::single_fs {
@@ -99,7 +101,18 @@ int Fs::SyncAllData(u64 need, bool force) {
   std::lock_guard<std::mutex> g(sync_mu_);
   if (!force && need <= data_synced_.load()) return 0;  // a later sync did
   const u64 start = data_ops_.load();
-  const int rc = store_.SyncData();
+  int rc = store_.SyncData();
+  const u64 generation = Store::Generation();
+  if (generation != data_generation_) {
+    // The runtime was replaced since the last good sync. What was put before
+    // may have died with it, though this sync found nothing to complain of.
+    data_generation_ = generation;
+    if (rc == 0 && data_ops_.load() > data_synced_.load()) {
+      HLOG(kError, "single_fs {}: the runtime was restarted: data written and "
+           "not yet synced may be lost", opt_.name);
+      rc = EIO;
+    }
+  }
   if (rc == 0) {
     if (start > data_synced_.load()) data_synced_.store(start);
     return 0;
@@ -227,6 +240,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     std::unique_lock<NsMutex> g(mu_);
     ClaimFreshPages(&g, ino, off, n, &fresh);
   }
+  const u64 generation = Store::Generation();
   size_t done = 0;
   while (done < n && rc == 0) {
     const u64 cur = off + done;
@@ -263,6 +277,11 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   }
   if (e != nullptr && done > 0) {
     e->data_seq = std::max(e->data_seq, data_seq);
+    if (Store::Generation() != generation && e->data_err == 0) {
+      // The runtime was replaced while the pages were put. A data sync that
+      // ran meanwhile did not count them (SyncAllData), so say it here.
+      e->data_err = EIO;
+    }
     if (!reserved) {
       Rec r;  // mtime only: never moves the size
       r.type = kRecSize;

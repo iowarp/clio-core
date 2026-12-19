@@ -679,6 +679,17 @@ class IpcManager {
     return server_generation_.load(std::memory_order_acquire);
   }
 
+  /**
+   * Generation of the runtime this client is connected to. It changes when
+   * the client reconnects to a runtime that was restarted, so whatever was
+   * learned from the earlier one (a mapped segment, data it acknowledged but
+   * never synced) can be told apart.
+   * @return the generation, 0 before the first connect and in the runtime
+   */
+  u64 GetConnectedGeneration() const {
+    return client_generation_.load(std::memory_order_acquire);
+  }
+
   u64 GetWorkerQueuesOffset() const { return worker_queues_off_; }
 
   /**
@@ -2329,7 +2340,7 @@ class IpcManager {
 
   // Client-side retry configuration
   // Semantics: 0 = fail immediately, -1 = wait forever, >0 = timeout in seconds
-  u64 client_generation_ = 0;  // Cached server generation at connect time
+  std::atomic<u64> client_generation_{0};  // Cached server generation at connect time
   float client_retry_timeout_ =
       60.0f;                        // CLIO_CLIENT_RETRY_TIMEOUT (default 60s)
   int client_try_new_servers_ = 0;  // CLIO_CLIENT_TRY_NEW_SERVERS (default 0)
