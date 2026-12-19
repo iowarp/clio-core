@@ -444,10 +444,11 @@ class Runtime : public clio::run::Container {
   // Global store for per-file extended attributes. Each file's xattrs live in
   // ONE serialized blob under this tag, named by the file's packed tag id
   // (decimal string). Kept OUT of the file's own tag so xattrs never inflate
-  // GetTagSize (i.e. the reported st_size). Resolved once at Create.
+  // GetTagSize (i.e. the reported st_size). Null until found (read it
+  // through SysTagId).
   clio::cte::core::TagId xattr_tag_id_ = clio::cte::core::TagId::GetNull();
-  // clio-fs's own small records (per-container id reservations and the
-  // inodes unlinked while open), one blob each. Resolved once at Create.
+  // clio-fs's own small records (the inodes unlinked while open), one blob
+  // per container. Null until found (read it through SysTagId).
   clio::cte::core::TagId sys_tag_id_ = clio::cte::core::TagId::GetNull();
   // Every file is a stream (clio::cte::stream): the stream pool owns its
   // logical size and merges its deferred appends. A file's stream home is
@@ -881,6 +882,20 @@ class Runtime : public clio::run::Container {
   clio::run::u32 next_minor_ = 1;     ///< next id minor (guarded by meta_mu_)
   clio::run::u32 minted_hi_ = 0;      ///< durably reserved up to (meta_mu_)
   bool reserving_ = false;            ///< a reservation write is in flight
+  std::mutex sys_mu_;                 ///< guards sys_tag_id_, xattr_tag_id_
+  /** The earlier id reservation was read (or there is none): ids may be
+   *  minted. Until then every mint is refused. */
+  std::atomic<bool> ids_loaded_{false};
+  std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
+  /** The tag's id was compared with what the name's owner says. */
+  std::atomic<bool> sys_checked_{false};
+  std::atomic<bool> xattr_checked_{false};
+  std::atomic<bool> sys_resolving_{false};   ///< a ResolveSysTags runs
+  std::atomic<clio::run::u64> sys_retry_ms_{0};   ///< not before (SteadyMs)
+  std::atomic<clio::run::u64> sys_failures_{0};   ///< lookups failed so far
+  std::atomic<clio::run::u64> sys_logged_ms_{0};  ///< last failure logged
+  std::atomic<clio::run::u64> id_refusals_{0};    ///< mints refused so far
+  std::atomic<clio::run::u64> id_refusal_logged_ms_{0};
   clio::run::u32 num_containers_ = 0; ///< pool size, fetched lazily
 
   // ---- deferred data purge (unlinked files' pages + xattrs) ----
@@ -2106,14 +2121,83 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume SendPurgeRequests(const std::vector<FsReq> &reqs);
   /** Start the periodic purge drain once (call from a task body). */
   void EnsurePurgeDrain();
-  /** Rewrite this container's orphan record (inodes unlinked while open). */
+  /** Rewrite this container's orphan record (inodes unlinked while open).
+   *  Does nothing before the stored one was read. */
   clio::run::TaskResume StoreOrphans();
+
+  // ---- system records (fs_sys_records.cc) ----
   /**
-   * Restart: read this container's id reservation and orphan records,
-   * start minting past the reservation, and destroy the orphans (handles do
-   * not survive a restart).
+   * Start-up: read this container's id reservation, the ids of the system
+   * tags and the orphan list, and destroy the orphans (handles do not
+   * survive a restart). What needs a node that is down is left to
+   * StepSysTags.
    */
   clio::run::TaskResume LoadSysRecords();
+  /** Periodic (kShardSysTags): whatever LoadSysRecords could not finish. */
+  clio::run::TaskResume StepSysTags();
+  /**
+   * Read a system tag's id.
+   * @param tag &sys_tag_id_ or &xattr_tag_id_
+   * @return the id, null while it is not known
+   */
+  clio::cte::core::TagId SysTagId(const clio::cte::core::TagId *tag);
+  /** Start minting past a reservation made before the restart.
+   *  @param hi the reservation's end */
+  void RaiseReserved(clio::run::u32 hi);
+  /**
+   * Read one key this container's own CTE container holds for a tag.
+   * @param tag the tag
+   * @param key the key
+   * @param value OUT its value
+   * @param rc OUT 0, ENOENT (no such key) or EIO
+   */
+  clio::run::TaskResume ReadLocalKey(clio::cte::core::TagId tag,
+                                     std::string key, std::string *value,
+                                     int *rc);
+  /** Read the system tags' ids and the reservation from this node's log. */
+  clio::run::TaskResume LoadLocalSysTags();
+  /**
+   * Read the reservation builds before #1595 kept under the named tag.
+   * @param sys that tag
+   * @param ok OUT false when it could not be read (not: there is none)
+   */
+  clio::run::TaskResume LoadSharedReservation(clio::cte::core::TagId sys,
+                                              bool *ok);
+  /**
+   * Find a system tag by name and keep its id in this node's log.
+   * @param name the tag's name
+   * @param key the log's key for it
+   * @param tag IN/OUT &sys_tag_id_ or &xattr_tag_id_
+   * @param ok OUT true when the name's owner answered
+   */
+  clio::run::TaskResume LookUpSysTag(const char *name, const char *key,
+                                     clio::cte::core::TagId *tag, bool *ok);
+  /** Look up the system tags not checked yet, at most once per retry
+   *  period; a concurrent caller waits for the one running. */
+  clio::run::TaskResume ResolveSysTags();
+  /** Log a failed lookup (rate-limited) and set the time of the next one.
+   *  @param what what was looked up  @param rc why it failed */
+  void NoteSysFailure(const char *what, int rc);
+  /** Log that no inode id could be handed out (rate-limited).
+   *  @param why the reason */
+  void NoteIdRefusal(const char *why);
+  /**
+   * Make a reservation durable in this node's log.
+   * @param want the reservation's new end
+   * @param ok OUT whether it is stored
+   */
+  clio::run::TaskResume StoreReservation(clio::run::u32 want, bool *ok);
+  /**
+   * Read the stored orphan list.
+   * @param tag the system tag
+   * @param orphans OUT packed inode ids
+   * @param ok OUT false when it could not be read (not: there is none)
+   */
+  clio::run::TaskResume ReadOrphans(clio::cte::core::TagId tag,
+                                    std::vector<clio::run::u64> *orphans,
+                                    bool *ok);
+  /** Read the orphan list and destroy what it names. */
+  clio::run::TaskResume LoadOrphans();
 
   // ---- CTE tag names ----
   // Every file and directory is also a CTE tag, named "<leaf>/<inode>"
@@ -2906,6 +2990,7 @@ enum FsShardOp : clio::run::u32 {
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
+  kShardSysTags = 40,       ///< periodic: find system tags and records missed at start
 };
 
 /** Insert flags (FsReq::flags_ of kTableInsert). */

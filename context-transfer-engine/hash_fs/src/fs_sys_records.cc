@@ -1,0 +1,523 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * A container's system records: which inode ids it has reserved, and the
+ * inodes unlinked while open.
+ *
+ * The id reservation is a key of LocalSysTag(), a tag with a fixed id whose
+ * keys live on this container's own CTE container, so a restart needs no
+ * other node to hand out ids. The ids of the two named tags clio-fs uses
+ * (kSysTagName, kXattrTagName) are kept there as well: finding them by name
+ * needs the node the name hashes to, and it may be down (#1595).
+ */
+#include <algorithm>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <clio_cte/hash_fs/hash_fs_runtime.h>
+
+#include "clio_ctp/util/logging.h"
+
+namespace clio::cte::hash_fs {
+
+namespace {
+/** Named tag of clio-fs's own records (orphan lists; older id records). */
+constexpr const char *kSysTagName = "_clio_hfs_sys";
+/** Named tag of the files' extended attributes. */
+constexpr const char *kXattrTagName = "_clio_hfs_xattr_store";
+/** Keys of LocalSysTag() holding the two tags' ids. */
+constexpr const char *kSysTagKey = "~tag.sys";
+constexpr const char *kXattrTagKey = "~tag.xattr";
+/** A failed lookup is repeated no sooner than this (ms). */
+constexpr clio::run::u64 kSysRetryMs = 1000;
+/** Refusals and failures are logged at most this often (ms). */
+constexpr clio::run::u64 kSysLogMs = 5000;
+
+/**
+ * The tag whose keys hold this container's own records. Its id is one no
+ * container mints: a minter would need the highest container number.
+ * @return the tag id
+ */
+clio::cte::core::TagId LocalSysTag() {
+  return clio::cte::core::TagId(
+      kFsIdFlag | kFsIdMinterFlag | (kFsIdMinterMask << kFsIdMinterShift) |
+          kFsHomeMask,
+      0xFFFFFFFFu);
+}
+/** Key holding container `c`'s id reservation. */
+std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
+/** Blob that held the id reservation before it moved to IdsKey (read only,
+ *  so a reservation stored by an earlier build is still honoured). */
+std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
+/** Blob holding container `c`'s orphan list. */
+std::string OrphansBlob(clio::run::u32 c) {
+  return "orphans." + std::to_string(c);
+}
+/** Context for a clio-fs system record (non-volatile tier when possible). */
+clio::cte::core::Context SysCtx(bool volatile_only) {
+  clio::cte::core::Context ctx;
+  ctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
+  ctx.min_persistence_level_ = volatile_only ? 0 : 1;
+  return ctx;
+}
+
+/**
+ * Test hook: with CLIO_TEST_IGNORE_LOCAL_SYS_TAGS=1 the records in
+ * LocalSysTag() are not read, as on the first start after an upgrade.
+ * @return true to ignore them
+ */
+bool IgnoreLocalForTest() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_TEST_IGNORE_LOCAL_SYS_TAGS");
+    return e != nullptr && *e == '1';
+  }();
+  return v;
+}
+}  // namespace
+
+clio::cte::core::TagId Runtime::SysTagId(const clio::cte::core::TagId *tag) {
+  std::lock_guard<std::mutex> g(sys_mu_);
+  return *tag;
+}
+
+void Runtime::RaiseReserved(clio::run::u32 hi) {
+  // Everything reserved before the restart may be in use: start past it.
+  std::lock_guard<std::mutex> g(meta_mu_);
+  next_minor_ = std::max(next_minor_, std::max<clio::run::u32>(hi, 1));
+  minted_hi_ = std::max(minted_hi_, next_minor_);
+}
+
+clio::run::TaskResume Runtime::ReadLocalKey(clio::cte::core::TagId tag,
+                                            std::string key, std::string *value,
+                                            int *rc) {
+  CLIO_TASK_BODY_BEGIN
+  value->clear();
+  {
+    auto x = cte_.AsyncTagGetXattr(tag, key, clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(x);
+    if (x->GetReturnCode() != 0) {
+      HLOG(kError, "filesystem: reading the system record {} failed (rc {})",
+           key, x->GetReturnCode());
+      *rc = EIO;
+    } else if (x->found_) {
+      *value = x->value_.str();
+      *rc = 0;
+    } else {
+      *rc = ENOENT;
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadLocalSysTags() {
+  CLIO_TASK_BODY_BEGIN
+  if (IgnoreLocalForTest()) CLIO_CO_RETURN;
+  {
+    std::string rec;
+    int rc = 0;
+    clio::cte::core::TagId *const tags[] = {&sys_tag_id_, &xattr_tag_id_};
+    const char *const keys[] = {kSysTagKey, kXattrTagKey};
+    for (int i = 0; i < 2; ++i) {
+      CLIO_CO_AWAIT(ReadLocalKey(LocalSysTag(), keys[i], &rec, &rc));
+      FsDec d(rec.data(), rec.size());
+      clio::run::u64 id = 0;
+      if (rc != 0 || !d.U64(&id)) continue;
+      std::lock_guard<std::mutex> g(sys_mu_);
+      *tags[i] = FsUnpack(id);
+    }
+    // Both places: an older build that ran in between wrote only the second.
+    bool loaded = false, failed = false;
+    const clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+    for (int i = 0; i < 2; ++i) {
+      if (i == 1 && sys.IsNull()) break;
+      CLIO_CO_AWAIT(ReadLocalKey(i == 0 ? LocalSysTag() : sys,
+                                 IdsKey(container_id_), &rec, &rc));
+      FsDec d(rec.data(), rec.size());
+      clio::run::u32 hi = 0;
+      if (rc == 0 && d.U32(&hi)) {
+        RaiseReserved(hi);
+        loaded = loaded || i == 0;
+      } else if (rc != ENOENT) {
+        failed = true;
+      }
+    }
+    if (loaded && !failed) ids_loaded_.store(true);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadSharedReservation(
+    clio::cte::core::TagId sys, bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  {
+    std::string rec;
+    int rc = 0;
+    CLIO_CO_AWAIT(ReadLocalKey(sys, IdsKey(container_id_), &rec, &rc));
+    if (rc != 0 && rc != ENOENT) CLIO_CO_RETURN;
+    clio::run::u32 hi = 0;
+    FsDec d(rec.data(), rec.size());
+    if (rc == 0 && d.U32(&hi)) RaiseReserved(hi);
+    // A reservation an earlier build stored as a blob. Only "no such blob"
+    // means there is none: taking a lost node for that would repeat ids.
+    auto sz = cte_.AsyncGetBlobSize(sys, IdsBlob(container_id_));
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() != 0 &&
+        sz->GetReturnCode() != kCteBlobNotFoundRc) {
+      CLIO_CO_RETURN;
+    }
+    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
+      rec.assign(sz->size_, '\0');
+      auto g = cte_.AsyncGetBlob(sys, IdsBlob(container_id_), 0, rec.size(),
+                                 0u, rec.data());
+      CLIO_CO_AWAIT(g);
+      FsDec bd(rec.data(), rec.size());
+      if (g->GetReturnCode() != 0 || !bd.U32(&hi)) CLIO_CO_RETURN;
+      RaiseReserved(hi);
+    }
+    *ok = true;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LookUpSysTag(const char *name, const char *key,
+                                            clio::cte::core::TagId *tag,
+                                            bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  {
+    auto t = cte_.AsyncGetOrCreateTag(name, clio::cte::core::TagId::GetNull(),
+                                      clio::run::PoolQuery::Dynamic());
+    CLIO_CO_AWAIT(t);
+    if (t->GetReturnCode() != 0 || t->tag_id_.IsNull()) {
+      NoteSysFailure(name, static_cast<int>(t->GetReturnCode()));
+      CLIO_CO_RETURN;
+    }
+    const clio::cte::core::TagId had = SysTagId(tag);
+    if (!had.IsNull() && FsPack(had) != FsPack(t->tag_id_)) {
+      HLOG(kError, "filesystem: tag {} is {}.{}, but this node's log says "
+           "{}.{}; using the former from now on", name, t->tag_id_.major_,
+           t->tag_id_.minor_, had.major_, had.minor_);
+    }
+    if (tag == &sys_tag_id_ &&
+        (!ids_loaded_.load() || FsPack(had) != FsPack(t->tag_id_))) {
+      bool loaded = false;
+      CLIO_CO_AWAIT(LoadSharedReservation(t->tag_id_, &loaded));
+      if (!loaded) {
+        NoteSysFailure("the id reservation", EIO);
+        CLIO_CO_RETURN;
+      }
+      ids_loaded_.store(true);
+    }
+    {
+      std::lock_guard<std::mutex> g(sys_mu_);
+      *tag = t->tag_id_;
+    }
+    std::string rec;
+    FsEnc(&rec).U64(FsPack(t->tag_id_));
+    auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, rec, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(p);
+    if (p->GetReturnCode() != 0) {
+      HLOG(kWarning, "filesystem: could not keep the id of tag {} in this "
+           "node's log (rc {})", name, p->GetReturnCode());
+    }
+    *ok = true;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteSysFailure(const char *what, int rc) {
+  const clio::run::u64 n = sys_failures_.fetch_add(1) + 1;
+  const clio::run::u64 now = SteadyMs();
+  sys_retry_ms_.store(now + kSysRetryMs);
+  clio::run::u64 last = sys_logged_ms_.load();
+  if (n > 1 && now - last < kSysLogMs) return;
+  if (!sys_logged_ms_.compare_exchange_strong(last, now)) return;
+  HLOG(kError, "filesystem: could not look up {} (rc {}), {} failure(s) so "
+       "far; trying again every {} ms. Ids {}", what, rc, n, kSysRetryMs,
+       ids_loaded_.load() ? "can be handed out meanwhile"
+                          : "are not handed out until it is found: creates "
+                            "on this node fail with EIO");
+}
+
+clio::run::TaskResume Runtime::ResolveSysTags() {
+  CLIO_TASK_BODY_BEGIN
+  if (sys_resolving_.exchange(true)) {
+    // Someone is at it: wait for the outcome.
+    while (sys_resolving_.load()) {
+      CLIO_CO_AWAIT(clio::run::yield(1000.0));
+    }
+    CLIO_CO_RETURN;
+  }
+  if (SteadyMs() >= sys_retry_ms_.load()) {
+    bool ok = true;
+    if (!sys_checked_.load()) {
+      CLIO_CO_AWAIT(LookUpSysTag(kSysTagName, kSysTagKey, &sys_tag_id_, &ok));
+      sys_checked_.store(ok);
+    }
+    if (!xattr_checked_.load()) {
+      bool xok = false;
+      CLIO_CO_AWAIT(
+          LookUpSysTag(kXattrTagName, kXattrTagKey, &xattr_tag_id_, &xok));
+      xattr_checked_.store(xok);
+      ok = ok && xok;
+    }
+    if (ok && sys_failures_.load() != 0) {
+      HLOG(kWarning, "filesystem: found the system tags after {} failure(s); "
+           "this node creates files and serves xattrs again",
+           sys_failures_.exchange(0));
+    }
+  }
+  sys_resolving_.store(false);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StepSysTags() {
+  CLIO_TASK_BODY_BEGIN
+  if (!sys_checked_.load() || !xattr_checked_.load()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+  }
+  if (!orphans_loaded_.load()) CLIO_CO_AWAIT(LoadOrphans());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadSysRecords() {
+  CLIO_TASK_BODY_BEGIN
+  CLIO_CO_AWAIT(LoadLocalSysTags());
+  // With everything in this node's log the names are only compared, later
+  // (StepSysTags): asking now would wait for a name's owner that is down.
+  if (!ids_loaded_.load() || SysTagId(&sys_tag_id_).IsNull() ||
+      SysTagId(&xattr_tag_id_).IsNull()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+  }
+  CLIO_CO_AWAIT(LoadOrphans());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteIdRefusal(const char *why) {
+  const clio::run::u64 n = id_refusals_.fetch_add(1) + 1;
+  const clio::run::u64 now = SteadyMs();
+  clio::run::u64 last = id_refusal_logged_ms_.load();
+  if (n > 1 && now - last < kSysLogMs) return;
+  if (!id_refusal_logged_ms_.compare_exchange_strong(last, now)) return;
+  HLOG(kError, "filesystem: container {} gives out no inode id: {}; creates "
+       "on this node fail with EIO ({} refusal(s) so far)", container_id_, why,
+       n);
+}
+
+clio::run::TaskResume Runtime::StoreReservation(clio::run::u32 want,
+                                                bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  {
+    std::string rec;
+    FsEnc(&rec).U32(want);
+    auto p = cte_.AsyncTagSetXattr(LocalSysTag(), IdsKey(container_id_), rec,
+                                   0, clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(p);
+    if (p->GetReturnCode() != 0) {
+      HLOG(kError, "filesystem: storing the id reservation failed (rc {})",
+           p->GetReturnCode());
+      CLIO_CO_RETURN;
+    }
+    // Where earlier builds look for it, so going back to one is safe.
+    const clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+    if (!sys.IsNull()) {
+      auto o = cte_.AsyncTagSetXattr(sys, IdsKey(container_id_), rec, 0,
+                                     clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(o);
+      if (o->GetReturnCode() != 0) CLIO_CO_RETURN;
+    }
+    *ok = true;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::EnsureIdReserve(clio::run::u32 margin,
+                                               bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = true;
+  if (!ids_loaded_.load()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+    if (!ids_loaded_.load()) {
+      NoteIdRefusal("its earlier reservation could not be read");
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+  }
+  for (;;) {
+    clio::run::u32 want = 0;
+    bool go = false;
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (minted_hi_ >= next_minor_ + margin) break;
+      if (!reserving_) {
+        reserving_ = go = true;
+        want = next_minor_ + margin + 4096;
+      }
+    }
+    if (!go) {
+      CLIO_CO_AWAIT(clio::run::yield(20.0));
+      continue;
+    }
+    // An in-memory update made durable by the CTE WAL, like the inode
+    // records. It used to be a blob that had to land on a non-volatile tier;
+    // with none configured every store failed, the counter restarted at 1
+    // after each restart, and new directories took the ids of live ones.
+    CLIO_CO_AWAIT(StoreReservation(want, &ok));
+    if (!ok) NoteIdRefusal("the new reservation could not be stored");
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      reserving_ = false;
+      if (ok) minted_hi_ = std::max(minted_hi_, want);
+    }
+    break;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StoreOrphans() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::cte::core::TagId tag = SysTagId(&sys_tag_id_);
+  {
+    std::lock_guard<std::mutex> g(purge_mu_);
+    // Not before the stored list was read: this would overwrite it.
+    if (!orphans_dirty_ || tag.IsNull() || !orphans_loaded_) CLIO_CO_RETURN;
+    orphans_dirty_ = false;
+  }
+  std::string rec;
+  {
+    FsEnc e(&rec);
+    std::lock_guard<std::mutex> g(meta_mu_);
+    std::vector<clio::run::u64> ids;
+    for (const auto &kv : inodes_) {
+      if (kv.second->orphan_) ids.push_back(kv.first);
+    }
+    e.U32(static_cast<clio::run::u32>(ids.size()));
+    for (clio::run::u64 id : ids) e.U64(id);
+  }
+  auto p = cte_.AsyncPutBlob(tag, OrphansBlob(container_id_), 0,
+                             rec.size(), rec.data(), -1.0f,
+                             SysCtx(inode_volatile_only_), 0u,
+                             clio::run::PoolQuery::Dynamic());
+  CLIO_CO_AWAIT(p);
+  if (p->GetReturnCode() != 0) {
+    std::lock_guard<std::mutex> g(purge_mu_);
+    orphans_dirty_ = true;  // retried by the next drain tick
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReadOrphans(
+    clio::cte::core::TagId tag, std::vector<clio::run::u64> *orphans,
+    bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *ok = false;
+  {
+    auto sz = cte_.AsyncGetBlobSize(tag, OrphansBlob(container_id_));
+    CLIO_CO_AWAIT(sz);
+    if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
+        (sz->GetReturnCode() == 0 && sz->size_ < 4)) {
+      *ok = true;  // no list
+      CLIO_CO_RETURN;
+    }
+    if (sz->GetReturnCode() != 0) CLIO_CO_RETURN;
+    std::string rec(sz->size_, '\0');
+    auto g = cte_.AsyncGetBlob(tag, OrphansBlob(container_id_), 0, rec.size(),
+                               0u, rec.data());
+    CLIO_CO_AWAIT(g);
+    if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
+    FsDec d(rec.data(), rec.size());
+    clio::run::u32 n = 0;
+    clio::run::u64 id = 0;
+    if (d.U32(&n)) {
+      for (clio::run::u32 i = 0; i < n && d.U64(&id); ++i) {
+        orphans->push_back(id);
+      }
+    }
+    *ok = true;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadOrphans() {
+  CLIO_TASK_BODY_BEGIN
+  {
+    const clio::cte::core::TagId tag = SysTagId(&sys_tag_id_);
+    if (tag.IsNull()) CLIO_CO_RETURN;  // StepSysTags comes back
+    std::vector<clio::run::u64> orphans;
+    bool ok = false;
+    CLIO_CO_AWAIT(ReadOrphans(tag, &orphans, &ok));
+    if (!ok) CLIO_CO_RETURN;
+    // Handles do not survive a restart: an inode unlinked while open can go.
+    for (clio::run::u64 id : orphans) {
+      CLIO_CO_AWAIT(EnsureInode(id));
+      std::lock_guard<std::mutex> g(meta_mu_);
+      auto it = inodes_.find(id);
+      if (it == inodes_.end()) continue;
+      std::shared_ptr<InodeState> fi = it->second;
+      fi->open_count_ = 0;
+      fi->orphan_ = false;
+      // Recovered after a restart: its stream may not be restored yet, so
+      // its size is not trusted and its purge reaches every container.
+      DropInodeLocked(fi, /*size_trusted=*/false);
+    }
+    orphans_loaded_.store(true);
+    if (!orphans.empty()) {
+      {
+        std::lock_guard<std::mutex> g(purge_mu_);
+        orphans_dirty_ = true;
+      }
+      CLIO_CO_AWAIT(StoreOrphans());
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+}  // namespace clio::cte::hash_fs

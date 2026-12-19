@@ -1826,3 +1826,122 @@ def t_kill_between_free_and_wal(ctx):
               f'{os.path.basename(p)} wrong after A was unlinked, C written '
               'and the daemons restarted: a page of A was replayed onto '
               'blocks that were freed and given to another file')
+
+
+def _create_until_ok(ctx, i, path, secs):
+  """Create `path` (O_EXCL) through node i, retrying for `secs`.
+  @return (its inode number, seconds it took)"""
+  t0 = time.time()
+  while True:
+    r = ctx.call(i, 'write_file', path=path, size=64, seed=1, flags='wcx',
+                 fsync=False, timeout=OP_DEADLINE)
+    if r.get('ok'):
+      return ctx.ok(i, 'stat', path=path)['ino'], round(time.time() - t0, 1)
+    ctx.check(time.time() - t0 < secs,
+              f'node{i} created no file in {secs} s: {r.get("err")}')
+    time.sleep(1)
+
+
+def _restart_one(ctx, i):
+  """SIGKILL node i's daemon and FUSE client and start them again."""
+  cl, h = ctx.cl, ctx.hosts[i]
+  cl.kill_fuse(h)
+  cl.kill_runtime(h)
+  _start_one(ctx, i)
+
+
+def _start_one(ctx, i):
+  cl, h = ctx.cl, ctx.hosts[i]
+  cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, f'node{i} {h}: runtime did not start')
+  ctx.check(cl.mount(h) is True, f'node{i} {h}: mount failed')
+  cl.agents.pop(h, None)
+
+
+def _all_distinct(ctx, inos):
+  """Check that no two files of {path: inode} share an inode."""
+  seen = {}
+  for p, ino in inos.items():
+    ctx.check(ino not in seen, f'{p} and {seen.get(ino)} have the same inode '
+                               f'id {ino}')
+    seen[ino] = p
+
+
+@test('creates_after_restart_with_node_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3000, needs_replication=True)
+def t_creates_after_restart_with_node_down(ctx):
+  """A node is restarted while another one is down: every other node takes
+  its turn, so the owners of the system tags' names are among them. The node
+  must create files at once, not only when the other is back. It is then
+  restarted several times with creates in between, and no inode id may be
+  used twice (#1595)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  inos = {}
+  for k in range(3):
+    inos[f'{ctx.dir}/first{k}'], _ = _create_until_ok(
+        ctx, home, f'{ctx.dir}/first{k}', 10)
+  for down in (i for i in range(n) if i != home):
+    ctx.note(f'node{down} down while node{home} restarts')
+    via = next(i for i in range(n) if i not in (home, down))
+    cl.kill_fuse(ctx.hosts[home])
+    cl.kill_runtime(ctx.hosts[home])
+    cl.kill_fuse(ctx.hosts[down])
+    cl.kill_runtime(ctx.hosts[down])
+    _start_one(ctx, home)
+    for k in range(3):
+      p = f'{ctx.dir}/down{down}_{k}'
+      inos[p], took = _create_until_ok(ctx, home, p, 60)
+      ctx.metrics[f'node{down}_down_create{k}_s'] = took
+    _start_one(ctx, down)
+    p = f'{ctx.dir}/via{via}_{down}'
+    inos[p], _ = _create_until_ok(ctx, via, p, 60)
+  for r in range(4):
+    _restart_one(ctx, home)
+    for k in range(20):
+      p = f'{ctx.dir}/again{r}_{k}'
+      inos[p], _ = _create_until_ok(ctx, home, p, 60)
+  _all_distinct(ctx, inos)
+  for i in range(n):
+    got = {p: ctx.ok(i, 'stat', path=p)['ino'] for p in inos}
+    ctx.check(got == inos, f'node{i} sees other inodes than at creation')
+
+
+@test('creates_recover_when_lookup_failed', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3000, needs_replication=True)
+def t_creates_recover(ctx):
+  """As on the first start after an upgrade, the restarted node's log says
+  nothing about the system tags (test hook), and another node is down. If
+  that one owns a tag's name the node cannot know its earlier reservation:
+  it must refuse creates rather than reuse an id, and take them again by
+  itself once the other node is back (#1595)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  inos, refused = {}, 0
+  for k in range(3):
+    inos[f'{ctx.dir}/first{k}'], _ = _create_until_ok(
+        ctx, home, f'{ctx.dir}/first{k}', 10)
+  for down in (i for i in range(n) if i != home):
+    for i in (home, down):
+      cl.kill_fuse(ctx.hosts[i])
+      cl.kill_runtime(ctx.hosts[i])
+    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = '1'
+    try:
+      _start_one(ctx, home)
+    finally:
+      cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
+    time.sleep(20)  # until it knows that the other node is down
+    p = f'{ctx.dir}/early{down}'
+    r = ctx.call(home, 'write_file', path=p, size=64, seed=1, flags='wcx',
+                 timeout=OP_DEADLINE)
+    ctx.metrics[f'node{down}_down'] = 'created' if r.get('ok') else r['err']
+    if r.get('ok'):
+      inos[p] = ctx.ok(home, 'stat', path=p)['ino']
+    else:
+      refused += 1
+    _start_one(ctx, down)
+    p = f'{ctx.dir}/back{down}'
+    inos[p], took = _create_until_ok(ctx, home, p, 60)
+    ctx.metrics[f'node{down}_back_create_s'] = took
+  _all_distinct(ctx, inos)
+  ctx.metrics['refused'] = refused
+  ctx.check(refused > 0, 'no node that was down owned the tag\'s name: the '
+                         'test checked nothing')

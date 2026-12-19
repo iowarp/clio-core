@@ -259,29 +259,11 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            cfg.stream_pool_id_);
     }
   }
-  // Global xattr-store tag: each file's xattrs live in ONE blob here, named
-  // by the file's packed id.
-  {
-    auto xt = cte_.AsyncGetOrCreateTag("_clio_hfs_xattr_store",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(xt);
-    if (xt->GetReturnCode() == 0) xattr_tag_id_ = xt->tag_id_;
-  }
-  // clio-fs's own records (id reservations, orphans): one tag, one blob per
-  // container and record.
-  {
-    auto st = cte_.AsyncGetOrCreateTag("_clio_hfs_sys",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(st);
-    if (st->GetReturnCode() == 0) sys_tag_id_ = st->tag_id_;
-  }
   split_entries_ = std::max<clio::run::u32>(cfg.dir_split_entries_, 16);
   dir_log_compact_bytes_ = cfg.dir_log_compact_bytes_;
   case_insensitive_ = cfg.case_insensitive_;
-  // Inode records live in CTE blobs and load on demand; only this
-  // container's id reservation and orphan list are read up front.
+  // Inode records load on demand; only this container's id reservation, its
+  // orphan list and the ids of clio-fs's named tags are read up front.
   CLIO_CO_AWAIT(LoadSysRecords());
   if (is_restart_) CLIO_CO_AWAIT(ReconcileRestoredStreams());
   {
@@ -382,6 +364,9 @@ void Runtime::EnsurePurgeDrain() {
   // path. A periodic task never completes, so the future is dropped.
   self_.AsyncShardOp(kShardPurgeDrain, std::string(),
                      clio::run::PoolQuery::Local(), 20000.0);
+  // Periodic (1 s): system tags and records not found yet (StepSysTags).
+  self_.AsyncShardOp(kShardSysTags, std::string(),
+                     clio::run::PoolQuery::Local(), 1000000.0);
   // Periodic (100 ms): membership watch and the home cache's eviction sweep.
   self_.AsyncShardOp(kTableBgImage, std::string(),
                      clio::run::PoolQuery::Local(), 100000.0);
@@ -989,8 +974,9 @@ clio::run::TaskResume Runtime::SyncMeta(
   // make them durable with SyncTag on the tags involved. This container
   // syncs its own system records.
   task->return_code_ = 0;
-  if (!sys_tag_id_.IsNull()) {
-    auto st = cte_.AsyncSyncTag(sys_tag_id_, clio::run::PoolQuery::Local());
+  const clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+  if (!sys.IsNull()) {
+    auto st = cte_.AsyncSyncTag(sys, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() != 0) task->return_code_ = 5;  // EIO
   }
@@ -2731,6 +2717,15 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     resp.rc_ = ENOENT;
     CLIO_CO_RETURN;
   }
+  clio::cte::core::TagId xtag = SysTagId(&xattr_tag_id_);
+  if (xtag.IsNull()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+    xtag = SysTagId(&xattr_tag_id_);
+    if (xtag.IsNull()) {
+      resp.rc_ = EIO;  // ResolveSysTags logged why
+      CLIO_CO_RETURN;
+    }
+  }
   // Serialize this id's read-modify-write (cooperative wait, no lock held
   // across the awaits below).
   for (;;) {
@@ -2743,7 +2738,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
   const std::string key = XattrKey(req.id_);
   std::vector<std::pair<std::string, std::string>> xa;
   {
-    auto s = cte_.AsyncGetBlobSize(xattr_tag_id_, key,
+    auto s = cte_.AsyncGetBlobSize(xtag, key,
                                    clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(s);
     const clio::run::u64 len = s->GetReturnCode() == 0 ? s->size_ : 0;
@@ -2751,7 +2746,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
       auto *ipc = CLIO_IPC;
       ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(len);
       if (!buf.IsNull()) {
-        auto g = cte_.AsyncGetBlob(xattr_tag_id_, key, 0, len, 0u,
+        auto g = cte_.AsyncGetBlob(xtag, key, 0, len, 0u,
                                    buf.shm_.template Cast<void>(),
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
@@ -2802,7 +2797,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     const std::string payload = SerializeXattrs(xa);
     if (payload.empty()) {
       // No xattrs remain: delete the blob (a size-0 replace put fails).
-      auto d = cte_.AsyncDelBlob(xattr_tag_id_, key,
+      auto d = cte_.AsyncDelBlob(xtag, key,
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(d);
     } else {
@@ -2820,7 +2815,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
         // Decided once, before the await (see PutBlockCte).
         const bool asked_volatile = inode_volatile_only_;
         xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
-        auto p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+        auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                    buf.shm_.template Cast<void>(), -1.0f,
                                    xctx, clio::cte::core::kCtePutReplace,
                                    clio::run::PoolQuery::Dynamic());
@@ -2828,7 +2823,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
         if (p->GetReturnCode() != 0 && !asked_volatile) {
           // No non-volatile tier takes it: keep it in RAM rather than fail.
           xctx.min_persistence_level_ = 0;
-          p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+          p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                 buf.shm_.template Cast<void>(), -1.0f, xctx,
                                 clio::cte::core::kCtePutReplace,
                                 clio::run::PoolQuery::Dynamic());
