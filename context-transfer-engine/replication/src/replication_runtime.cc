@@ -759,6 +759,7 @@ clio::run::TaskResume Runtime::GetBlob(
                          container_id_) {
     bool lost = false;
     CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
                             &lost));
     if (lost) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
@@ -1148,6 +1149,7 @@ clio::run::TaskResume Runtime::GetBlobSize(
                          container_id_) {
     bool lost = false;
     CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
                             &lost));
     if (lost) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);

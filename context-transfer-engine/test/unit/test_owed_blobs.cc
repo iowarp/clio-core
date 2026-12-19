@@ -39,6 +39,8 @@
 
 #include <clio_cte/replication/owed_blobs.h>
 
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -162,6 +164,84 @@ TEST_CASE("A write that replaces the blob ends the hold", "[owed]") {
   REQUIRE(!r.owed.Superseded("a", 5 * kSec + 1, kNow + 60 * kSec));
   r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow + 60 * kSec);
   REQUIRE(r.Check("a") == Verdict::kWait);
+}
+
+TEST_CASE("A failed replacement keeps the blob owed", "[owed]") {
+  Round r;
+  r.owed.Answer(0, OwedList(), kNow);
+  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.owed.BeginReplace("a");
+  REQUIRE(r.owed.Replacing("a"));               // a push is put off
+  REQUIRE(r.Check("a") == Verdict::kWait);      // others wait for the outcome
+  REQUIRE(!r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));
+  r.owed.EndReplace("a", false, kNow);
+  REQUIRE(!r.owed.Replacing("a"));
+  REQUIRE(r.Check("a") == Verdict::kWait);
+  REQUIRE(!r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));  // may land
+  // Two at once: pushes are put off until both ended; one success is enough.
+  r.owed.BeginReplace("a");
+  r.owed.BeginReplace("a");
+  r.owed.EndReplace("a", true, kNow);
+  REQUIRE(r.owed.Replacing("a"));
+  REQUIRE(r.Check("a") == Verdict::kGo);
+  r.owed.EndReplace("a", false, kNow);
+  REQUIRE(!r.owed.Replacing("a"));
+  REQUIRE(r.owed.Superseded("a", 6 * kSec + 1, kNow + kSec));
+}
+
+TEST_CASE("A change listed while it is replaced stays owed", "[owed]") {
+  Round r;
+  r.owed.Answer(0, OwedList(), kNow);
+  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  r.owed.BeginReplace("a");
+  r.owed.Answer(2, OneBlob("a", 1, 200, {2}), kNow + 3 * kSec);
+  r.owed.EndReplace("a", true, kNow);
+  REQUIRE(r.Check("a") == Verdict::kWait);
+}
+
+TEST_CASE("A blob is not replaced under a hand-back", "[owed]") {
+  Round r;
+  auto alive = [&r](u32 c) { return r.Alive(c); };
+  r.owed.Answer(0, OwedList(), kNow);
+  r.owed.Answer(2, OneBlob("a", 5, 100, {2}), kNow);
+  REQUIRE(r.owed.MayReplace("a", false, true, alive));
+  r.owed.BeginLanding("a");
+  REQUIRE(!r.owed.MayReplace("a", false, true, alive));
+  REQUIRE(!r.owed.MayReplace("a", true, true, alive));
+  r.owed.EndLanding("a");
+  // Between two pushes the closing truncate is still to come.
+  REQUIRE(!r.owed.MayReplace("a", false, true, alive));
+  REQUIRE(r.owed.MayReplace("a", true, true, alive));
+  r.live = {0};  // its holder died half way: nothing more will come
+  REQUIRE(r.owed.MayReplace("a", false, true, alive));
+  r.live = {0, 2};
+  r.owed.Answer(2, OwedList(), kNow);  // handed back
+  REQUIRE(r.owed.MayReplace("a", false, true, alive));
+  REQUIRE(r.Check("a") == Verdict::kGo);
+}
+
+TEST_CASE("A hold ends with its operation", "[owed]") {
+  using clio::cte::replication::OwedHold;
+  using clio::cte::replication::OwedState;
+  auto st = std::make_shared<OwedState>();
+  st->blobs_.Begin(1, {0}, OwedBlobs::Clock::now(), true);
+  st->blobs_.Answer(0, OneBlob("a", 5, 100, {0}), kNow);
+  {
+    OwedHold h;  // the operation is cancelled: never Succeed()
+    { std::lock_guard<std::mutex> g(st->mu_); h.ReplaceLocked(st, "a", kNow); }
+    REQUIRE(st->blobs_.Replacing("a"));
+    REQUIRE(h.Replacing());
+  }
+  REQUIRE(!st->blobs_.Replacing("a"));
+  REQUIRE(st->blobs_.Pending() == 1);
+  std::weak_ptr<OwedState> gone = st;
+  {
+    OwedHold h;
+    { std::lock_guard<std::mutex> g(st->mu_); h.ReplaceLocked(st, "a", kNow); }
+    st.reset();  // the container goes away first
+    h.Succeed();
+  }
+  REQUIRE(gone.expired());
 }
 
 TEST_CASE("An unknown length is never replaced", "[owed]") {

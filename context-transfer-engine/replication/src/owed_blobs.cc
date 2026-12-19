@@ -109,7 +109,16 @@ void OwedBlobs::Answer(clio::run::u32 peer, OwedList list,
   Peer &p = peers_[peer];
   p.answered_ = true;
   stood_in_.insert(list.stood_in_.begin(), list.stood_in_.end());
+  for (auto it = landing_.begin(); it != landing_.end();) {
+    // This peer has finished handing the blob back.
+    const bool done = it->second == 0 &&
+                      p.list_.blobs_.count(it->first) != 0 &&
+                      list.blobs_.count(it->first) == 0;
+    it = done ? landing_.erase(it) : std::next(it);
+  }
   for (auto it = list.blobs_.begin(); it != list.blobs_.end();) {
+    const clio::run::u64 age = it->second.age_plus_one_;
+    if (age != 0) it->second.at_ns_ = wall_ns > age ? wall_ns - age + 1 : 1;
     it = Superseded(it->first, it->second.age_plus_one_, wall_ns)
              ? list.blobs_.erase(it)
              : std::next(it);
@@ -146,8 +155,64 @@ bool OwedBlobs::Superseded(const std::string &key,
 
 void OwedBlobs::Supersede(const std::string &key, clio::run::u64 wall_ns) {
   bool owed = false;
-  for (auto &p : peers_) owed = p.second.list_.blobs_.erase(key) != 0 || owed;
-  if (owed) superseded_[key] = wall_ns;
+  for (auto &p : peers_) {
+    auto it = p.second.list_.blobs_.find(key);
+    if (it == p.second.list_.blobs_.end() || it->second.at_ns_ > wall_ns) {
+      continue;
+    }
+    p.second.list_.blobs_.erase(it);
+    owed = true;
+  }
+  if (owed) superseded_[key] = std::max(superseded_[key], wall_ns);
+}
+
+void OwedBlobs::EndReplace(const std::string &key, bool ok,
+                           clio::run::u64 began_ns) {
+  auto it = replacing_.find(key);
+  if (it != replacing_.end() && --it->second == 0) replacing_.erase(it);
+  if (ok) Supersede(key, began_ns);
+}
+
+void OwedBlobs::BeginLanding(const std::string &key) { ++landing_[key]; }
+
+void OwedBlobs::EndLanding(const std::string &key) {
+  auto it = landing_.find(key);
+  if (it != landing_.end() && it->second != 0) --it->second;
+}
+
+void OwedBlobs::ForgetLandings() {
+  for (auto it = landing_.begin(); it != landing_.end();) {
+    it = it->second == 0 ? landing_.erase(it) : std::next(it);
+  }
+}
+
+void OwedHold::ReplaceLocked(const std::shared_ptr<OwedState> &state,
+                             const std::string &key, clio::run::u64 wall_ns) {
+  state->blobs_.BeginReplace(key);
+  state_ = state;
+  key_ = key;
+  began_ns_ = wall_ns;
+}
+
+void OwedHold::LandLocked(const std::shared_ptr<OwedState> &state,
+                          const std::string &key) {
+  state->blobs_.BeginLanding(key);
+  state_ = state;
+  key_ = key;
+  landing_ = true;
+}
+
+void OwedHold::End(bool ok) {
+  if (!state_) return;
+  {
+    std::lock_guard<std::mutex> g(state_->mu_);
+    if (landing_) {
+      state_->blobs_.EndLanding(key_);
+    } else {
+      state_->blobs_.EndReplace(key_, ok, began_ns_);
+    }
+  }
+  state_.reset();
 }
 
 size_t OwedBlobs::Pending() const {

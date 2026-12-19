@@ -577,6 +577,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** An operation that may have to wait for an owed blob. */
   struct OwedOp {
     bool replace_ = false;      ///< a write that may replace the blob whole
+    bool whole_ = false;        ///< replaces it whatever it holds
+    bool delete_ = false;       ///< a delete (whole_ too)
     clio::run::u64 off_ = 0;
     clio::run::u64 size_ = 0;
     clio::run::u64 have_ = 0;   ///< bytes of the blob here
@@ -587,10 +589,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::Future<HandoffPullTask> fut_;
     OwedBlobs::Clock::time_point next_{};
   };
-  std::mutex owed_mu_;
-  OwedBlobs owed_;                                      ///< owed_mu_
-  std::unordered_map<clio::run::u32, OwedAsk> owed_asks_;  ///< owed_mu_
-  bool owed_lists_in_ = true;                           ///< owed_mu_
+  std::shared_ptr<OwedState> owed_ = std::make_shared<OwedState>();
+  std::unordered_map<clio::run::u32, OwedAsk> owed_asks_;  ///< owed_->mu_
+  bool owed_lists_in_ = true;                           ///< owed_->mu_
   /** RejoinNoticeSeq() everything has been handed back for. */
   std::atomic<clio::run::u64> owed_done_seq_{0};
   /** Owners seen dead by the last sweep, and who stood in for each during
@@ -607,7 +608,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void NoteStandIns();
   /** @return OwedList::Encode of what this container owes `owner` */
   std::string ListOwedTo(clio::run::u32 owner);
-  /** Ask peers and take in answers, without waiting (owed_mu_ held). */
+  /** Ask peers and take in answers, without waiting (owed_->mu_ held). */
   void StepOwedLocked();
   /**
    * Hold an operation on a blob this container owns until its hand-back
@@ -615,24 +616,45 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param tag blob's tag
    * @param name blob name
    * @param op the operation
+   * @param hold armed if the operation goes ahead because it replaces the
+   *        blob: call Succeed() on it once it has. May be null if
+   *        !op.replace_ && !op.whole_.
    * @param lost set true when the newer copy cannot be had now: fail with
    *        EIO. Not remembered, so the next operation tries again.
    */
   clio::run::TaskResume AwaitOwed(TagId tag, std::string name, OwedOp op,
-                                  bool *lost);
+                                  OwedHold *hold, bool *lost);
   /**
    * AwaitOwed for a write, which need not wait if it replaces the blob.
    * @param task the write
+   * @param hold as AwaitOwed
    * @param lost as AwaitOwed
    */
   clio::run::TaskResume AwaitOwedPut(
-      clio::run::shared_ptr<clio::cte::core::PutBlobTask> task, bool *lost);
-  /** This owner deleted or emptied a blob: nothing owed for it may land. */
-  void DropOwed(const TagId &tag, const std::string &name);
-  /** @return whether a hand-back is of a change this owner has replaced
-   *  @param age_plus_one the push's age (Context::generation_) */
-  bool HandbackSuperseded(const TagId &tag, const std::string &name,
-                          clio::run::u64 age_plus_one);
+      clio::run::shared_ptr<clio::cte::core::PutBlobTask> task, OwedHold *hold,
+      bool *lost);
+  /**
+   * Test hook CLIO_TEST_REPLACE_FILE, "<ms> <ops to fail>": hold the first
+   * operation that replaces an owed blob for ms, so a push can arrive
+   * meanwhile, then fail it if it is listed. Call only for such operations.
+   * @param op "put", "truncate" or "delete"
+   * @param fail set true when the operation must fail
+   */
+  clio::run::TaskResume TestReplace(std::string op, bool *fail);
+  /** What the owner does with a hand-back push. */
+  enum class Handback {
+    kApply,
+    kStale,  ///< this owner has replaced the blob since: drop it
+    kBusy,   ///< an operation replacing it is running: send it again later
+  };
+  /**
+   * @param tag blob's tag
+   * @param name blob name
+   * @param age_plus_one the push's age (Context::generation_)
+   * @param hold armed on kApply, for as long as the push is being applied
+   */
+  Handback AdmitHandback(const TagId &tag, const std::string &name,
+                         clio::run::u64 age_plus_one, OwedHold *hold);
   /**
    * Drop every node's cached copy of a blob this container just changed on
    * behalf of its dead owner: the owner tracks who holds copies, and this

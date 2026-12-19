@@ -1129,6 +1129,10 @@ set_tests_properties(cte_owed_blobs PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
 )
 
+# One put, truncate or delete below the caches; used by clio_fs_suite.
+add_executable(cte_blob_op cte_blob_op.cc)
+target_link_libraries(cte_blob_op clio::cte::core_client clio::run::cxx)
+
 # First tasks of a container arriving at once (one shared client), and tasks
 # for a pool this node does not have (failed, not dropped; force_net only: a
 # single node otherwise never reaches the send path).
