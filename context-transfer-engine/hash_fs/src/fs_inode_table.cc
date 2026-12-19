@@ -57,6 +57,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <string>
 #include <unordered_set>
@@ -1178,6 +1179,24 @@ void Runtime::PushTargetsLocked(const TableBlockSlot &slot, bool resync,
 }
 
 namespace {
+/** How long a commit the test hook fails is held first (us). */
+constexpr double kCommitFailHoldUs = 300000.0;
+
+/**
+ * Test hook (#1588): while the file named by CLIO_TEST_COMMIT_FAIL_FILE
+ * exists, a block commit is held for kCommitFailHoldUs, so that later changes
+ * share the next one, and then fails with EIO, its blob not written. Unset:
+ * one cached getenv.
+ * @return true if armed
+ */
+bool CommitFailArmed() {
+  static const char *path = [] {
+    const char *e = std::getenv("CLIO_TEST_COMMIT_FAIL_FILE");
+    return (e != nullptr && *e != '\0') ? e : nullptr;
+  }();
+  return path != nullptr && std::ifstream(path).is_open();
+}
+
 /**
  * Log a block commit that took longer than kSlowBlockOpS.
  * @param dir packed directory id
@@ -1208,6 +1227,11 @@ clio::run::TaskResume Runtime::WriteCommitRecords(
   // The block's CTE blob is its only persistence: a commit is acknowledged
   // once its frame (or image) is in the blob. Redundancy is whatever the
   // chain below gives the blob (the replication chimod, when composed).
+  if (!blob.bytes_.empty() && CommitFailArmed()) {
+    CLIO_CO_AWAIT(clio::run::yield(kCommitFailHoldUs));
+    wrc = EIO;
+    CLIO_CO_RETURN;
+  }
   if (!blob.bytes_.empty()) {
     const unsigned long long ev_b0 = ev_timed ? ev::Now() : 0;
     CLIO_CO_AWAIT(WriteBlockBlob(dir, k, blob, wrc));
@@ -1341,6 +1365,8 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
   // finds its version made durable by another task's commit (group commit).
   const unsigned long long ev_w0 = ev != nullptr ? clio::run::CycleNow() : 0;
   bool ev_waiting = ev != nullptr;
+  bool begun = false;
+  clio::run::u64 failed_before = 0;  // commits that failed before this call
   for (;;) {
     std::vector<TableDelta> deltas;
     BlockBlobWrite blob;  // what the blob gets: an image or an appended frame
@@ -1352,6 +1378,13 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     {
       std::lock_guard<std::mutex> g(ns_mu_);
       if (slot->durable_version_ >= version) break;
+      if (!begun) failed_before = slot->failed_commits_;
+      begun = true;
+      if (slot->failed_commits_ != failed_before &&
+          slot->failed_version_ >= version) {
+        rc = slot->failed_rc_;  // the commit this change was in failed
+        break;
+      }
       if (!slot->committing_) {
         slot->committing_ = go = true;
         v = slot->blk_.version_;
@@ -1414,7 +1447,13 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
       DropGoneHolders(gone, reg, &slot->holders_, &slot->holder_lease_ms_);
       SettleOwedLocked(*slot, push, pushed);
       SettleBlobWriteLocked(*slot, blob, wrc);
-      slot->durable_version_ = v;
+      if (wrc == 0) {
+        slot->durable_version_ = v;
+      } else {
+        ++slot->failed_commits_;
+        slot->failed_version_ = v;
+        slot->failed_rc_ = wrc;
+      }
       slot->committing_ = false;
     }
     if (wrc != 0) {
