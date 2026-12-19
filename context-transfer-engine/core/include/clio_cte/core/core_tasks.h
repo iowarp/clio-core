@@ -2230,6 +2230,14 @@ struct Context {
    */
   clio::run::u64 generation_;
 
+  /**
+   * When these bytes were written (steady clock, ns), set by a write-back
+   * cache that flushes them later; 0: now. The replication layer needs it to
+   * order them against changes made on a stand-in meanwhile (#1592). Means
+   * nothing to another node, so it is not serialized.
+   */
+  clio::run::u64 written_at_ns_;
+
   int dynamic_compress_;  // kCompressSkip / kCompressStatic / kCompressDynamic
   int compress_lib_;      // The compression library to apply (0-10)
   int compress_preset_;   // Compression preset: 1=FAST, 2=BALANCED, 3=BEST
@@ -2270,6 +2278,7 @@ struct Context {
         op_flags_(0),
         fault_params_{},
         generation_(0),
+        written_at_ns_(0),
         dynamic_compress_(0),
         compress_lib_(0),
         compress_preset_(2),

@@ -264,6 +264,16 @@ class OwedBlobs {
   Judgement Judge(const std::string &key, const ChangeId &id,
                   clio::run::u64 age_plus_one, SteadyNs received, SteadyNs *lo,
                   SteadyNs *hi) const;
+  /** A stand-in's change, made no earlier than `at`, is being applied. */
+  void NoteLanded(const std::string &key, SteadyNs at) { landed_[key] = at; }
+  /**
+   * Whether a stand-in changed the blob after the owner did.
+   * @param key blob key
+   * @param written when the owner took the write it is about to apply
+   * @return true if a change still owed, or already handed back, is surely
+   *         newer
+   */
+  bool NewerThan(const std::string &key, SteadyNs written) const;
   /** @return when the owner last changed the blob, or 0 */
   SteadyNs ChangedAt(const std::string &key) const;
   /** Decide against a change that could not be placed in time. */
@@ -339,6 +349,10 @@ class OwedBlobs {
   std::set<clio::run::u32> stood_in_;
   std::unordered_map<std::string, Mark> marks_;
   std::unordered_map<ChangeId, Voided, ChangeIdHash> voided_;
+  /** Hand-backs applied since the round before this one began: when they were
+   *  made. A cache above may still flush an older write of the blob. */
+  std::unordered_map<std::string, SteadyNs> landed_;
+  std::unordered_map<std::string, SteadyNs> landed_before_;
   /** Voided changes per container that made them. */
   std::map<clio::run::u32, size_t> voided_by_;
   size_t prune_min_ = 65536;

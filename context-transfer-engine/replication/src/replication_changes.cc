@@ -42,7 +42,8 @@
  * may still hold older changes, logs both before it answers.
  *
  * Owner log (<handoff_log_path>.<container>.owner), RecordLog framing:
- * kOwnerChange = [u64 wall time][u32 n] n*([u64 boot][u64 seq]) [blob key].
+ * kOwnerChange = [u64 wall time][u32 n] n*([u64 boot][u64 seq])
+ * [written ranges, see PutRanges] [blob key].
  */
 
 #include <clio_cte/replication/replication_runtime.h>
@@ -52,6 +53,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 namespace clio::cte::replication {
 
@@ -60,6 +62,8 @@ namespace {
 constexpr int kJudgeAsks = 5;
 /** Between two of them (us). */
 constexpr double kJudgeWaitUs = 10000.0;
+/** Poll interval while peers' lists are awaited (us). */
+constexpr double kListPollUs = 2000.0;
 
 /** Body of a kOwnerChange record. */
 std::string EncodeOwnerChange(const std::string &key, SteadyNs at,
@@ -71,6 +75,7 @@ std::string EncodeOwnerChange(const std::string &key, SteadyNs at,
     PutInt<clio::run::u64>(&p, id.boot_);
     PutInt<clio::run::u64>(&p, id.seq_);
   }
+  PutRanges(&p, {});  // not recorded yet (#1603)
   return p + key;
 }
 }  // namespace
@@ -123,6 +128,8 @@ void Runtime::OpenOwnerLog() {
           }
           voided.push_back(id);
         }
+        std::vector<WrittenRange> ranges;
+        if (!GetRanges(p, &off, &ranges)) return;
         owed_->blobs_.Restore(p.substr(off), SteadyOf(wall), OwnerLogGen(),
                               voided);
       });
@@ -227,6 +234,34 @@ bool Runtime::OwnerChanged(const TagId &tag, const std::string &name,
   return ok;
 }
 
+clio::run::TaskResume Runtime::PutSuperseded(std::string key,
+                                             SteadyNs written, bool *newer) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  *newer = false;
+  while (true) {
+    {
+      std::lock_guard<std::mutex> g(owed_->mu_);
+      const bool round = OwedRound();
+      if (round) StepOwedLocked();
+      *newer = owed_->blobs_.NewerThan(key, written);
+      // Giving up on a missing list ends this too (SettleRoundLocked).
+      if (*newer || !round || owed_lists_in_) break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kListPollUs));
+  }
+  if (*newer) {
+    HLOG(kWarning, "replication: {} was written {} ms ago and a stand-in "
+         "changed it since: the older write is dropped, also where it touched "
+         "other bytes (#1603)", key,
+         static_cast<double>(SteadyNow() - written) / 1e6);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 // ===========================================================================
 // Taking in a hand-back
 // ===========================================================================
@@ -288,6 +323,9 @@ clio::run::TaskResume Runtime::AdmitHandback(std::string key, ChangeId id,
       }
       if (j == Judgement::kLand) {
         if (OwedRound()) hold->LandLocked(owed_, key);
+        // Without a list that names it, only the latest time is known.
+        const bool listed = lo != std::numeric_limits<SteadyNs>::min();
+        owed_->blobs_.NoteLanded(key, listed ? lo : hi);
         *out = Handback::kApply;
         CLIO_CO_RETURN;
       }
@@ -339,6 +377,13 @@ clio::run::TaskResume Runtime::TestLatePush(std::string op) {
 clio::run::TaskResume Runtime::HandoffPush(
     clio::run::shared_ptr<HandoffPushTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->format_ != HandoffPushTask::kFormat) {
+    HLOG(kError, "replication: refused a hand-back in format {}, this build "
+         "knows {}: every node needs the same build (#1592)", task->format_,
+         HandoffPushTask::kFormat);
+    task->SetReturnCode(kHandoffBusyRc);
+    CLIO_CO_RETURN;
+  }
   {
     static const char *const kOps[] = {"write", "delete", "truncate"};
     CLIO_CO_AWAIT(TestLatePush(kOps[std::min<clio::run::u32>(task->op_, 2)]));

@@ -423,6 +423,17 @@ clio::run::TaskResume Runtime::PutBlob(
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(AwaitHandback());
+  // A cache above flushes bytes it took earlier: they count from then.
+  const SteadyNs written =
+      static_cast<SteadyNs>(task->context_.written_at_ns_);
+  if (written != 0) {
+    bool newer = false;
+    CLIO_CO_AWAIT(PutSuperseded(BlobKey(tag, name), written, &newer));
+    if (newer) {
+      task->SetReturnCode(0);
+      CLIO_CO_RETURN;
+    }
+  }
   OwedHold hold;
   if (OwedRound()) {
     bool lost = false;
@@ -441,7 +452,7 @@ clio::run::TaskResume Runtime::PutBlob(
     }
   }
   HoldChange(tag, name, &hold);
-  const SteadyNs began = SteadyNow();
+  const SteadyNs began = written != 0 ? written : SteadyNow();
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
   if (!OwnerChanged(tag, name, began, &hold)) {

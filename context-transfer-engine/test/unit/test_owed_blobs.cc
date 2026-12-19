@@ -121,6 +121,46 @@ TEST_CASE("OwedList wire form", "[owed]") {
   REQUIRE(!OwedList::Decode(std::string(4, '\0'), &b));
 }
 
+TEST_CASE("Written ranges round trip", "[owed]") {
+  using clio::cte::replication::GetRanges;
+  using clio::cte::replication::PutRanges;
+  using clio::cte::replication::WrittenRange;
+  std::string s = "x";
+  PutRanges(&s, {});
+  PutRanges(&s, {{4096, 100, 7}, {1 << 20, 5, 9}});
+  size_t off = 1;
+  std::vector<WrittenRange> r;
+  REQUIRE(GetRanges(s, &off, &r));
+  REQUIRE(r.empty());
+  const size_t second = off;
+  REQUIRE(GetRanges(s, &off, &r));
+  REQUIRE(off == s.size());
+  REQUIRE(r.size() == 2);
+  REQUIRE(r[1].off_ == (1u << 20));
+  REQUIRE(r[0].size_ == 100);
+  REQUIRE(r[1].when_ == 9);
+  off = second;
+  REQUIRE(!GetRanges(s.substr(0, s.size() - 1), &off, &r));
+}
+
+TEST_CASE("A late flush loses against a newer change", "[owed]") {
+  Round r;
+  r.Answer(0, OwedList());
+  r.Answer(2, OneBlob("a", 5, 100, {2}));  // made at kNow - 5 s
+  REQUIRE(r.owed.NewerThan("a", kNow - 6 * kSec));
+  REQUIRE(!r.owed.NewerThan("a", kNow - 4 * kSec));
+  REQUIRE(!r.owed.NewerThan("b", kNow - 6 * kSec));
+  // Handed back and no longer listed: still newer, in the next round too.
+  r.owed.NoteLanded("a", kNow - 5 * kSec);
+  r.Answer(2, OwedList(), 1);
+  REQUIRE(r.owed.NewerThan("a", kNow - 6 * kSec));
+  r.owed.EndRound();
+  r.owed.Begin(2, {0, 2}, OwedBlobs::Clock::now(), true);
+  REQUIRE(r.owed.NewerThan("a", kNow - 6 * kSec));
+  r.owed.Begin(3, {0, 2}, OwedBlobs::Clock::now(), true);
+  REQUIRE(!r.owed.NewerThan("a", kNow - 6 * kSec));
+}
+
 TEST_CASE("Only the owed blob is held, until it lands", "[owed]") {
   Round r;
   REQUIRE(r.Check("a") == Verdict::kWait);  // nobody answered yet

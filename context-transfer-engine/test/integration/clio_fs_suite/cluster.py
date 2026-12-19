@@ -246,6 +246,7 @@ class Cluster:
         'CLIO_TEST_REPLACE_FILE': f'{self.local_root}/test_replace',
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
+        'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -662,7 +663,8 @@ compose:
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
              f'{self.local_root}/conf {self.local_root}/test_partition '
              f'{self.local_root}/test_replace '
-             f'{self.local_root}/test_late_push; '
+             f'{self.local_root}/test_late_push '
+             f'{self.local_root}/test_hold_flush; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -816,6 +818,12 @@ compose:
     """Undo arm_replace_hold() on `host`."""
     sh(host, f'rm -rf {self.local_root}/test_replace '
              f'{self.local_root}/test_replace.*')
+
+  def hold_flushes(self, host, hold):
+    """Hold `host`'s write-back cache flushes while `hold` (test hook
+    CLIO_TEST_HOLD_FLUSH_FILE)."""
+    sh(host, ('touch' if hold else 'rm -f') +
+       f' {self.local_root}/test_hold_flush', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",

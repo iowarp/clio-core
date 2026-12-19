@@ -39,9 +39,10 @@
  *
  * Records (RecordLog framing): kHandoffNote / kHandoffDone, each
  * [u32 owner][u8 flags][u32 tag major][u32 tag minor]([u64 wall time]
- * [u64 cover])([u64 boot][u64 seq])[blob name]. The first parenthesized part
- * is there when kTimed is set, the second (the ChangeId) when kNamed is:
- * records from before #1592 lack it and get an id here. kHandoffBoot: [u64
+ * [u64 cover])([u64 boot][u64 seq][written ranges])[blob name]. The first
+ * parenthesized part is there when kTimed is set, the second (the ChangeId,
+ * and PutRanges, empty so far) when kNamed is: records from before #1592 lack
+ * it and get an id here. kHandoffBoot: [u64
  * boot], the last one used.
  */
 
@@ -79,6 +80,7 @@ std::string Encode(clio::run::u32 owner, const EntryT &e) {
   PutInt<clio::run::u64>(&p, e.cover_);
   PutInt<clio::run::u64>(&p, e.id_.boot_);
   PutInt<clio::run::u64>(&p, e.id_.seq_);
+  PutRanges(&p, {});  // not recorded yet (#1603)
   p += e.name_;
   return p;
 }
@@ -128,6 +130,7 @@ void Runtime::ReplayHandoffLocked(clio::run::u32 type, const std::string &p) {
   clio::run::u32 owner = 0, major = 0, minor = 0;
   clio::run::u64 wall_ns = 0;
   std::uint8_t flags = 0;
+  std::vector<WrittenRange> ranges;
   HandoffEntry e;
   if (!GetInt(p, &off, &owner) || !GetInt(p, &off, &flags) ||
       !GetInt(p, &off, &major) || !GetInt(p, &off, &minor)) {
@@ -138,7 +141,8 @@ void Runtime::ReplayHandoffLocked(clio::run::u32 type, const std::string &p) {
     return;
   }
   if ((flags & kNamed) != 0 &&
-      (!GetInt(p, &off, &e.id_.boot_) || !GetInt(p, &off, &e.id_.seq_))) {
+      (!GetInt(p, &off, &e.id_.boot_) || !GetInt(p, &off, &e.id_.seq_) ||
+       !GetRanges(p, &off, &ranges))) {
     return;
   }
   e.timed_ = wall_ns != 0;

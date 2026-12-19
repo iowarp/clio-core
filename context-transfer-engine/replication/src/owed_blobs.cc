@@ -102,7 +102,11 @@ void OwedBlobs::Begin(clio::run::u64 seq,
   open_ = true;
   round_at_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
                   now.time_since_epoch()).count();
-  if (fresh) started_ = now;
+  if (fresh) {
+    started_ = now;
+    landed_before_ = std::move(landed_);
+    landed_.clear();
+  }
   stood_in_.clear();
   for (clio::run::u32 p : peers) {
     peers_[p].answered_ = false;
@@ -230,6 +234,21 @@ OwedBlobs::Judgement OwedBlobs::Judge(const std::string &key,
     }
   }
   return Compare(key, id, *lo, *hi);
+}
+
+bool OwedBlobs::NewerThan(const std::string &key, SteadyNs written) const {
+  for (const auto *m : {&landed_, &landed_before_}) {
+    auto it = m->find(key);
+    if (it != m->end() && it->second > written) return true;
+  }
+  for (const auto &s : seen_) {
+    auto it = s.second.blobs_.find(key);
+    if (it != s.second.blobs_.end() && it->second.lo_ > written &&
+        voided_.count(it->second.id_) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 SteadyNs OwedBlobs::ChangedAt(const std::string &key) const {

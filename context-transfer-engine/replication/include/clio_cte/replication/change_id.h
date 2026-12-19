@@ -42,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace clio::cte::replication {
 
@@ -154,6 +155,53 @@ bool GetInt(const std::string &s, size_t *off, T *v) {
   if (s.size() < *off || s.size() - *off < sizeof(T)) return false;
   std::memcpy(v, s.data() + *off, sizeof(T));
   *off += sizeof(T);
+  return true;
+}
+
+/** Bytes of a blob one change wrote. The formats carry a list of them, so
+ *  that changes of different parts of a blob can be merged (#1603); nothing
+ *  fills it in yet, and an empty list means: which bytes is not known. */
+struct WrittenRange {
+  clio::run::u64 off_ = 0;
+  clio::run::u64 size_ = 0;
+  clio::run::u64 when_ = 0;  ///< wall time (log) or age + 1 (message), ns
+};
+
+/**
+ * Append a list of ranges: [u32 n] n*([u64 offset][u64 size][u64 when]).
+ * @param out body being built
+ * @param ranges the list
+ */
+inline void PutRanges(std::string *out,
+                      const std::vector<WrittenRange> &ranges) {
+  PutInt<clio::run::u32>(out, static_cast<clio::run::u32>(ranges.size()));
+  for (const WrittenRange &r : ranges) {
+    PutInt(out, r.off_);
+    PutInt(out, r.size_);
+    PutInt(out, r.when_);
+  }
+}
+
+/**
+ * Read PutRanges()'s output.
+ * @param s body
+ * @param off read position, advanced
+ * @param ranges receives the list
+ * @return false if the body is too short
+ */
+inline bool GetRanges(const std::string &s, size_t *off,
+                      std::vector<WrittenRange> *ranges) {
+  clio::run::u32 n = 0;
+  ranges->clear();
+  if (!GetInt(s, off, &n)) return false;
+  for (clio::run::u32 i = 0; i < n; ++i) {
+    WrittenRange r;
+    if (!GetInt(s, off, &r.off_) || !GetInt(s, off, &r.size_) ||
+        !GetInt(s, off, &r.when_)) {
+      return false;
+    }
+    ranges->push_back(r);
+  }
   return true;
 }
 

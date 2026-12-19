@@ -701,6 +701,82 @@ def _late_handback(ctx, name, restart=None, marks=None):
             f'size={MiB} words={want})')
 
 
+def _put_page(ctx, i, tag, page, seed):
+  """Write page `page` into node i's write-back cache, as a put that was sent
+  to that node as the one serving the page."""
+  cl, h = ctx.cl, ctx.hosts[i]
+  out = sh(h, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 567.0 {tag} '
+              f'{page} put {MiB} {seed}', timeout=120)[1]
+  ctx.check(re.search(r'^rc=0', out, re.M),
+            f'node{i} did not take the write of page {page}: {out[-300:]}')
+
+
+def _held_flush(ctx, name, holder):
+  """A write-back cache flushes an old write of a page late (#1592), after
+  newer ones were fsynced. `holder` is the node whose flushes are held:
+  'standin' took the old write for the page's owner, which was cut off, and
+  the newer one is made once the owner is back; 'owner' took it just before
+  it was cut off, and the newer one is made on its stand-in."""
+  cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
+  path, tag, v, mine = _owned_pages(ctx, name, size, 70, False)
+  late = (v + 1) % n if holder == 'standin' else v
+  lh, page = ctx.hosts[late], mine[-1]
+  writer = next(i for i in range(n) if i not in (v, late))
+
+  def rewrite():
+    ctx.ok(writer, 'write_file', path=path, size=size, seed=88, fsync=True,
+           timeout=600)
+
+  if holder == 'owner':
+    cl.hold_flushes(lh, True)
+    _put_page(ctx, late, tag, page, 90)
+  rejoins = _rejoins(ctx)
+  _split(ctx, v)
+  try:
+    try:
+      time.sleep(15)
+      if holder == 'standin':
+        cl.hold_flushes(lh, True)
+        _put_page(ctx, late, tag, page, 90)
+      else:
+        rewrite()
+    finally:
+      parallel(cl.heal, cl.hosts)
+    if holder == 'standin':
+      _await_rejoin(ctx, v, rejoins)
+      w = threading.Thread(target=rewrite)
+      w.start()
+      time.sleep(8)  # its pages land; its fsync waits for the held flush
+      ctx.metrics['held'] = _logged(ctx, lh, 'test hook holds a flush')
+      cl.hold_flushes(lh, False)
+      w.join()
+    else:
+      time.sleep(15)  # the hand-back lands
+      ctx.metrics['held'] = _logged(ctx, lh, 'test hook holds a flush')
+  finally:
+    cl.hold_flushes(lh, False)
+  time.sleep(10)
+  for i in range(n):
+    ctx.call(i, 'drop_caches')
+  ctx.metrics['converge_s'] = _converge(ctx, range(n), path, size, 88, 60)
+  ctx.metrics['dropped'] = _logged(ctx, lh, 'the older write is dropped')
+
+
+@test('late_flush_of_standin', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_late_flush_of_standin(ctx):
+  """A stand-in's buffered write never lands over the owner's newer one."""
+  _held_flush(ctx, 'lfs', 'standin')
+
+
+@test('late_flush_of_owner', 'repl', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_late_flush_of_owner(ctx):
+  """An owner's buffered write from before a split never lands over what its
+  stand-in took during it."""
+  _held_flush(ctx, 'lfo', 'owner')
+
+
 @test('late_handback', 'repl', min_nodes=3, redeploy_after=True,
       timeout=1800, needs_replication=True)
 def t_late_handback(ctx):

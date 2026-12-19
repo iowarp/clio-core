@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
+#include <fstream>
 
 namespace clio::cte::cache_base {
 
@@ -492,8 +493,11 @@ void CacheBase::NoteWrite(const std::string &key, const TagId &tag,
   e.tag_ = tag;
   e.name_ = name;
   e.size_ = std::max(e.size_, end);
-  if (dirty) AddExtent(e.dirty_, off, end);
-  if (dirty) IndexDirty(key, e);
+  if (dirty) {
+    AddExtent(e.dirty_, off, end);
+    e.written_ns_ = NowNs();
+    IndexDirty(key, e);
+  }
   e.last_ns_ = NowNs();
   if (e.dirty_.empty()) NoteClean();
   if (dirty) {
@@ -712,7 +716,7 @@ clio::run::TaskResume CacheBase::Flush(std::string key, clio::run::u32 *rc) {
       } else if (*rc == 0) {
         auto put = pers_client_.AsyncPutBlob(
             e.tag_, e.name_, x.first, len, ctp::ipc::ShmPtr<>(buf.shm_), -1.0f,
-            Context(), 0, clio::run::PoolQuery::Local());
+            e.FlushCtx(), 0, clio::run::PoolQuery::Local());
         CLIO_CO_AWAIT(put);
         *rc = put->GetReturnCode();
       }
@@ -774,6 +778,22 @@ clio::run::TaskResume CacheBase::DropCleanIfHeldDead() {
     }
     if (!seen_held_dead_.compare_exchange_strong(seen, hd)) CLIO_CO_RETURN;
     rejoin_dropping_.store(true, std::memory_order_release);
+    // This node's own blobs written before it was cut off and not flushed
+    // yet: a stand-in may have changed them since. Persistent knows, and takes
+    // only what is newer (Context::written_at_ns_); then the copies here go
+    // like the clean ones (#1592).
+    std::vector<FlushKey> mine;
+    for (auto &d : DirtyKeysOf(nullptr)) {
+      FlushKey k{std::move(d.first)};
+      k.owner_ = KeyOwner(k.key_);
+      if (k.owner_ == container_id_) mine.push_back(std::move(k));
+    }
+    CLIO_CO_AWAIT(FlushWindow(&mine));
+    for (const FlushKey &k : mine) {
+      if (k.rc_ == 0) continue;
+      HLOG(kError, "policy cache: could not flush {} after a peer held this "
+           "node dead (rc {}); it stays buffered", k.key_, k.rc_);
+    }
     std::vector<std::pair<TagId, std::string>> clean;
     {
       std::lock_guard<std::mutex> g(mu_);
@@ -1114,6 +1134,7 @@ clio::run::TaskResume CacheBase::FlushOpenKey(std::vector<FlushKey> *keys,
           op.tag_ = it->second.tag_;
           op.name_ = it->second.name_;
           op.ext_ = x;
+          op.ctx_ = it->second.FlushCtx();
           queued->push_back(std::move(op));
           ++k.left_;
           k.bytes_ += x.second - x.first;
@@ -1152,8 +1173,21 @@ void CacheBase::FlushRangeDone(std::vector<FlushKey> *keys, size_t i,
   Unlock(k.key_);
 }
 
+clio::run::TaskResume CacheBase::TestHoldFlush() {
+  CLIO_TASK_BODY_BEGIN
+  static const char *const path = std::getenv("CLIO_TEST_HOLD_FLUSH_FILE");
+  if (path == nullptr) CLIO_CO_RETURN;
+  for (bool first = true; std::ifstream(path).is_open(); first = false) {
+    if (first) HLOG(kWarning, "policy cache: test hook holds a flush");
+    CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
   CLIO_TASK_BODY_BEGIN
+  if (!keys->empty()) CLIO_CO_AWAIT(TestHoldFlush());
   {
     // Blobs are locked in key order (the one global order) as the window
     // reaches them, and each is released as soon as its last range lands.
@@ -1207,7 +1241,7 @@ clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
         } else {
           op.put_ = pers_client_.AsyncPutBlob(
               op.tag_, op.name_, op.ext_.first, len,
-              ctp::ipc::ShmPtr<>(op.buf_.shm_), -1.0f, Context(), 0,
+              ctp::ipc::ShmPtr<>(op.buf_.shm_), -1.0f, op.ctx_, 0,
               clio::run::PoolQuery::Local());
         }
         putting.push_back(std::move(op));
@@ -1242,6 +1276,7 @@ void CacheBase::LandBatchDone(std::vector<FlushKey> *keys, LandBatch *b,
 
 clio::run::TaskResume CacheBase::FlushAway(std::vector<FlushKey> *keys) {
   CLIO_TASK_BODY_BEGIN
+  if (!keys->empty()) CLIO_CO_AWAIT(TestHoldFlush());
   {
     // Ranges are copied out of volatile into one buffer per owner and sent
     // as one batch per kLandBatchBytes. A blob holds its lock (only blobs
@@ -1742,7 +1777,12 @@ clio::run::TaskResume CacheBase::PutBlob(
     const std::string key = Key(task->tag_id_, name);
     const bool special = IsSpecial(task->flags_, task->context_) ||
                          (IsWriteBack() && StandsIn(task->tag_id_, name));
-    if (!here && (!slot.Admitted() || AtOwner(task->flags_, task->context_))) {
+    // Another node sent it to the blob's owner, which it takes to be down and
+    // this node to stand in for. Here the owner is up: buffering the put would
+    // tell the sender it was applied, and apply it any time later (#1592).
+    const bool sent = task->IsRemote() || task->pool_query_.IsDirectIdMode();
+    if (!here && (sent || !slot.Admitted() ||
+                  AtOwner(task->flags_, task->context_))) {
       // Write-through, draining, a put persistent decides, or metadata: the
       // owner applies it, after any bytes of it buffered here have landed.
       clio::run::u32 prc = 0;
@@ -1963,7 +2003,8 @@ clio::run::TaskResume CacheBase::MultiPutBlob(
     // record: each goes to its owner, as on write-through.
     const bool route =
         !IsWriteBack() ||
-        (!land && (!slot.Admitted() || AtOwner(0, task->context_)));
+        (!land && (task->IsRemote() || !slot.Admitted() ||
+                   AtOwner(0, task->context_)));
     for (size_t i = 0; HasPersistent() && attached && route &&
                        i < batch.size(); ++i) {
       all_here = all_here && OwnerOf(batch.descs_[i].tag_id_,

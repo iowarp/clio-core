@@ -278,6 +278,13 @@ struct HandoffPushTask : public clio::cte::core::PutBlobTask {
     kDelete = 1,    ///< the blob is gone
     kTruncate = 2,  ///< ends a hand-back: the blob is new_size_ long
   };
+  /** Version of this message. Read first: of a message of another version
+   *  nothing more is read, and it is refused. */
+  static constexpr clio::run::u32 kFormat = 1;
+  IN clio::run::u32 format_;
+  /** The byte ranges written on the stand-in and when (PutRanges, see
+   *  change_id.h); empty: unknown, the push counts for the whole blob. */
+  IN clio::run::priv::string ranges_;
   IN clio::run::u32 op_;
   IN clio::run::u64 new_size_;      ///< kTruncate
   IN clio::run::u64 change_boot_;   ///< ChangeId::boot_
@@ -285,7 +292,7 @@ struct HandoffPushTask : public clio::cte::core::PutBlobTask {
   IN clio::run::u64 age_plus_one_;  ///< as OwedList::Blob::age_plus_one_
 
   HandoffPushTask()
-      : PutBlobTask(), op_(kWrite), new_size_(0), change_boot_(0),
+      : PutBlobTask(), format_(kFormat), ranges_(CTP_MALLOC), op_(kWrite), new_size_(0), change_boot_(0),
         change_seq_(0), age_plus_one_(0) {}
   explicit HandoffPushTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
@@ -297,15 +304,18 @@ struct HandoffPushTask : public clio::cte::core::PutBlobTask {
       : PutBlobTask(task_id, pool_id, pool_query, tag, name,
                     op == kTruncate ? 0 : offset, op == kTruncate ? 0 : size,
                     data, score, Context(), 0u),
-        op_(op), new_size_(size), change_boot_(id.boot_),
+        format_(kFormat), ranges_(CTP_MALLOC), op_(op), new_size_(size),
+        change_boot_(id.boot_),
         change_seq_(id.seq_), age_plus_one_(age_plus_one) {
     method_ = Method::kHandoffPush;
   }
   ChangeId Id() const { return ChangeId{change_boot_, change_seq_}; }
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar);
+    ar(format_);
+    if (format_ != kFormat) return;
     ar(tag_id_, blob_name_, offset_, size_, blob_data_, score_, op_,
-       new_size_, change_boot_, change_seq_, age_plus_one_);
+       new_size_, change_boot_, change_seq_, age_plus_one_, ranges_);
     if (size_ != 0) ar.bulk(blob_data_, size_, BULK_XFER);
   }
   template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
@@ -315,6 +325,7 @@ struct HandoffPushTask : public clio::cte::core::PutBlobTask {
   }
   void Copy(const ctp::ipc::FullPtr<HandoffPushTask> &o) {
     PutBlobTask::Copy(o.template Cast<clio::cte::core::PutBlobTask>());
+    format_ = o->format_; ranges_ = o->ranges_;
     op_ = o->op_; new_size_ = o->new_size_; change_boot_ = o->change_boot_;
     change_seq_ = o->change_seq_; age_plus_one_ = o->age_plus_one_;
   }

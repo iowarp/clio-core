@@ -541,11 +541,21 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * record is logged before the operation is answered.
    * @param tag blob's tag
    * @param name blob name
-   * @param began SteadyNow() when the operation started
+   * @param began SteadyNow() when the operation started, or when a cache
+   *        above took the write it now flushes
    * @param hold the operation's hold, ended here; may be null
    * @return false if it could not be logged: the operation must fail, since
    *         a restart could bring the older copy back
    */
+  /**
+   * Whether a write a cache above took at `written` came too late: a stand-in
+   * changed the blob after that. Waits for the peers' lists first.
+   * @param key blob key
+   * @param written when the cache took the write
+   * @param newer OUT true: the write must not be applied
+   */
+  clio::run::TaskResume PutSuperseded(std::string key, SteadyNs written,
+                                      bool *newer);
   bool OwnerChanged(const TagId &tag, const std::string &name, SteadyNs began,
                     OwedHold *hold);
   /**
