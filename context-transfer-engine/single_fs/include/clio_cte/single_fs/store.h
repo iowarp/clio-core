@@ -161,6 +161,23 @@ class Store {
   /** Delete a chunk. @param no the chunk number */
   void DeleteChunk(u64 no);
 
+  /**
+   * Move a chunk out of the journal, to a blob "lost.<gen>.<chunk name>" of
+   * the same tag, which replay ignores. A chunk that cannot be read is moved
+   * as far as its bytes can be.
+   * @param no the chunk
+   * @param gen tells the moves of different mounts apart
+   * @return 0 or an errno (the chunk is then still in the journal)
+   */
+  int SetAsideChunk(u64 no, u64 gen);
+
+  /**
+   * Ask the core whether a sync means durable.
+   * @param deferred receives 1 when fsync_mode is "deferred", else 0
+   * @return 0 or an errno
+   */
+  int SyncIsDeferred(u32 *deferred);
+
   /** @return 0, or an errno when the journal tag did not sync */
   int SyncJournal();
 
