@@ -253,6 +253,7 @@ void EncodeSuper(const Super &s, std::string *out) {
   w.U32(static_cast<u32>(s.frees.size()));
   for (const u64 f : s.frees) w.U64(f);
   w.U32(s.layout);
+  if (s.deferred != 0) w.U32(s.deferred);
   Frame(kSuperMagic, body, out);
 }
 
@@ -281,6 +282,8 @@ bool DecodeSuper(const std::string &blob, Super *s) {
   }
   s->layout = kLayoutTagPerFile;  // older superblocks end here
   if (r.Left() > 0 && !r.U32(&s->layout)) return false;
+  s->deferred = 0;  // absent: every journal sync was a real one
+  if (r.Left() > 0 && !r.U32(&s->deferred)) return false;
   return r.Left() == 0;
 }
 

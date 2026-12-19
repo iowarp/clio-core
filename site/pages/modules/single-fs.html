@@ -166,9 +166,10 @@ used.</p>
   Size record under the file's size lock. If the file may hold stray bytes
   past its size (after a crash), it first deletes the page blobs at or past
   the size, syncs, and logs a Trim. A failed write lowers the size again only
-  if nobody changed it since. A truncate that shrinks logs the size, cuts the
-  pages, syncs, then logs the Trim. Old bytes past a truncate can therefore
-  never reappear.</li>
+  if nobody changed it since. A truncate that shrinks logs the size, waits
+  until that record is durable, cuts the pages, syncs, then logs the Trim. Old
+  bytes past a truncate can therefore never reappear, and a crash never leaves
+  the old size over pages that are already gone.</li>
 </ul>
 
 <h3>How a change becomes durable</h3>
@@ -182,7 +183,8 @@ used.</p>
   advance. On failure the records go back to the front of the buffer and the
   chunk number is reused.</li>
   <li><strong>Write-back, every 1 s or when over budget.</strong> Under the
-  mutex, snapshot the dirty items and the journal end S; flush the journal;
+  mutex, snapshot the dirty items and take the journal buffer, whose last
+  record is S; flush that chunk;
   write each item to its other slot; sync the meta tag; commit the
   superblock with W = S, the first live chunk, orphans and pending frees, to
   its other slot, and sync again. Only then delete the chunks whose records
@@ -217,8 +219,14 @@ used.</p>
   stop was not clean.</li>
   <li>Re-queue pending frees; load the orphan list.</li>
   <li>Replay chunks from the first live one, skipping records at or below W.
-  The journal ends at the first torn, missing or out-of-sequence chunk; that
-  chunk and everything after it are deleted.</li>
+  A torn last chunk is the normal trace of a kill: it was never synced, so it
+  is deleted. A missing, damaged or out-of-sequence chunk with others behind it
+  means durable records were lost: the mount fails with <code>EIO</code>, logs
+  which chunk, and keeps the journal. If the superblock records that the journal
+  was written with <code>fsync_mode: deferred</code>, whose syncs promise
+  nothing, the mount comes up with the records before the gap instead, logs the
+  first lost record, and keeps the later chunks as <code>lost.*</code> blobs in
+  the journal tag.</li>
   <li>Free the orphans (no kernel reference survives a remount), sync the
   data tag (pages a dead mount put and never synced), then flush the
   journal.</li>

@@ -129,6 +129,22 @@ int Fs::MarkTrimmed(u64 ino, u64 size) {
   return LogApplyLocked(&r);
 }
 
+int Fs::TrimHeld(u64 ino, u64 size, u64 hw, u64 known_end) {
+  u64 seq = 0;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    int rc = 0;
+    InodeEnt *e = InodeLocked(ino, &rc);
+    if (e == nullptr) return rc;
+    seq = e->rec.seq;
+  }
+  int rc = WaitDurable(seq);
+  if (rc == 0) rc = CleanStale(ino, size, hw, known_end);
+  if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
+  if (rc == 0) rc = MarkTrimmed(ino, size);
+  return rc;
+}
+
 int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   *reserved = false;
   u64 size = 0;
@@ -146,9 +162,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   if (hw == kHwUnknown || hw > size) {
     // Stale bytes may lie past the size: clean and sync them before the
     // growth is logged, so a size never covers them (single.md I4).
-    int rc = CleanStale(ino, size, hw, size);
-    if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
-    if (rc == 0) rc = MarkTrimmed(ino, size);
+    const int rc = TrimHeld(ino, size, hw, size);
     if (rc != 0) return rc;
   }
   std::lock_guard<NsMutex> g(mu_);
@@ -181,10 +195,7 @@ void Fs::LowerHeld(u64 ino, u64 expect, u64 to) {
     if (LogApplyLocked(&r) != 0) return;
     hw = e->rec.hw;  // stays above the size: the stray bytes are a trim
   }
-  if (CleanStale(ino, to, hw, expect) == 0 &&
-      SyncAllData(data_ops_.fetch_add(1) + 1, false) == 0) {
-    (void)MarkTrimmed(ino, to);
-  }
+  (void)TrimHeld(ino, to, hw, expect);  // failed: still a pending trim
 }
 
 std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
@@ -360,7 +371,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   }
   {
     // A shrink is logged first (hw stays above the size: a pending trim),
-    // then the bytes past it are cleaned and synced, then the trim logged.
+    // then TrimHeld removes the bytes past it.
     std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return rc;
@@ -373,9 +384,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     if (rc != 0) return rc;
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
-  rc = CleanStale(ino, size, hw, cur);
-  if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
-  if (rc == 0) rc = MarkTrimmed(ino, size);
+  rc = TrimHeld(ino, size, hw, cur);
   if (rc == 0 && size == 0) {
     // Emptied: the bytes a failed flush lost are gone from the file too.
     std::lock_guard<NsMutex> g(mu_);
