@@ -199,6 +199,7 @@ class AllocatorLog {
       enabled_ = false;
       return false;
     }
+    if (!exists) SyncDirOf(path_);  // the new file's name, for a power loss
     return true;
   }
 
@@ -513,6 +514,25 @@ class AllocatorLog {
     return static_cast<clio::run::u64>(fs::file_size(path_, ec));
   }
 
+  /**
+   * Make a file's creation or rename durable (fsync its directory).
+   * @param path the file
+   */
+  static void SyncDirOf(const std::string &path) {
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    const std::string dir = fs::path(path).parent_path().string();
+    const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
+                           O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+#else
+    (void)path;
+#endif
+  }
+
  private:
   std::string path_;
   std::vector<AllocLogRecord> buffer_;
@@ -632,22 +652,6 @@ class AllocatorLog {
     if (fd >= 0) ok = ::fsync(fd) == 0 && ok;
 #endif
     return std::fclose(f) == 0 && ok;
-  }
-
-  /** Make a rename in @p path's directory durable (fsync the directory). */
-  static void SyncDirOf(const std::string &path) {
-#ifndef _WIN32
-    namespace fs = std::filesystem;
-    const std::string dir = fs::path(path).parent_path().string();
-    const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
-                           O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-      (void)::fsync(dfd);
-      ::close(dfd);
-    }
-#else
-    (void)path;
-#endif
   }
 
   void AppendLocked() {

@@ -415,6 +415,8 @@ bool FsBdevTransport::OpenBackingFiles(clio::run::u64 *existing) {
       HLOG(kError, "Failed to get file size for: {}", paths[i]);
       return false;
     }
+    // Data syncs cover the file's bytes, not its name in the directory.
+    if (size == 0) AllocatorLog::SyncDirOf(paths[i]);
     if (min_size < 0 || size < min_size) min_size = size;
   }
   const auto smallest = static_cast<clio::run::u64>(min_size);

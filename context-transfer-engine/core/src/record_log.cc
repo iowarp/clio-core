@@ -205,7 +205,9 @@ bool RecordLog::Open(const std::string &path) {
   std::error_code ec;
   std::filesystem::path parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+  const bool is_new = !std::filesystem::exists(path, ec);
   fd_ = FileOpen(path, O_RDWR | O_CREAT | O_APPEND);
+  if (is_new && fd_ >= 0) SyncParentDir(path);  // the name, for a power loss
   since_compact_ = 0;
   return fd_ >= 0;
 }

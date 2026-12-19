@@ -403,7 +403,15 @@ class TransactionLog {
     if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
-    if (is_new && ofs_.is_open()) WriteMagic();
+    if (is_new && ofs_.is_open()) {
+      WriteMagic();
+      // Sync() covers the file's bytes, not its name in the directory.
+      if (!FsyncParentDir(file_path_)) {
+        HLOG(kError, "TransactionLog: cannot sync the directory of the new "
+             "file {} ({}); a power loss may lose the file", file_path_,
+             std::strerror(errno));
+      }
+    }
     // Nothing here is known to be durable yet: not a new file's magic and
     // name, nor the records of a runtime that was killed before its last sync.
     if (ofs_.is_open()) dirty_ = true;
