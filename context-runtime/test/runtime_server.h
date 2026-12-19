@@ -347,6 +347,49 @@ class RuntimeServer {
   }
 
   /**
+   * Kill the daemon with no chance to clean up, and reap it: what a crash
+   * test needs. Stop() sends SIGTERM first, which lets the daemon shut down
+   * in order (#1574).
+   */
+  void Kill() {
+    if (!started_) return;
+#ifndef _WIN32
+    if (IsRunning()) kill(proc_.pid, SIGKILL);
+#endif
+    Stop();  // reaps it (Windows: TerminateProcess)
+  }
+
+  /**
+   * What every thread of a live daemon is doing, for a failure message: gdb
+   * backtraces when gdb is there and may attach, and always each thread's
+   * state, CPU ticks and kernel wait point, twice one second apart (ticks
+   * that grow mean it is busy, not blocked).
+   * @return the report; empty when the daemon is not running or off Linux
+   */
+  std::string ThreadReport() {
+#ifdef __linux__
+    if (!IsRunning()) return "";
+    const std::string pid = std::to_string(last_pid_);
+    std::string out = ThreadStates(pid);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    out += ThreadStates(pid);
+    const std::string gdb = "/usr/bin/gdb";
+    if (!std::filesystem::exists(gdb)) return out + "(no gdb)\n";
+    const std::string log = ServerLogPath() + ".stacks";
+    ctp::SpawnedProcess proc = ctp::SystemInfo::SpawnProcess(
+        gdb, {"-p", pid, "-batch", "-nx", "-ex", "thread apply all bt 30"},
+        log);
+    int rc = 0;
+    if (proc.valid && !ctp::SystemInfo::WaitForChild(proc, 120000, &rc)) {
+      ctp::SystemInfo::TerminateChild(proc, 0);
+    }
+    return out + ReadTail(log, 1024 * 1024);
+#else
+    return "";
+#endif
+  }
+
+  /**
    * True while the daemon process is still alive.
    *
    * On POSIX the reap is done here rather than in SystemInfo::IsChildRunning
@@ -491,6 +534,35 @@ class RuntimeServer {
 #endif
 
  private:
+#ifdef __linux__
+  /**
+   * One line per thread of a process: name, state, user and system CPU ticks
+   * and kernel wait point.
+   * @param pid the process
+   * @return the lines
+   */
+  static std::string ThreadStates(const std::string &pid) {
+    std::string out = "---- threads of " + pid + " (state, ticks, wchan) ----\n";
+    std::error_code ec;
+    for (const auto &t : std::filesystem::directory_iterator(
+             "/proc/" + pid + "/task", ec)) {
+      std::string stat, wchan, skip, state, utime, stime;
+      std::getline(std::ifstream(t.path() / "stat"), stat);
+      std::getline(std::ifstream(t.path() / "wchan"), wchan);
+      // The name may hold spaces; the fields are counted from its ')'.
+      const size_t close = stat.rfind(')');
+      if (close == std::string::npos) continue;  // the thread ended
+      std::istringstream in(stat.substr(close + 1));
+      in >> state;
+      for (int i = 0; i < 10; ++i) in >> skip;
+      in >> utime >> stime;
+      out += stat.substr(0, close + 1) + " " + state + " " + utime + " " +
+             stime + " " + wchan + "\n";
+    }
+    return out;
+  }
+#endif
+
   /** Absolute path to the clio_run binary. CMake passes CLIO_RUN_EXE via
    *  $<TARGET_FILE:clio_run>; fall back to CLIO_REPO_PATH/clio_run otherwise. */
   static std::string RuntimeExe() {

@@ -55,6 +55,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -172,6 +173,25 @@ void DumpLog(const std::string &log) {
   while (std::getline(in, line)) INFO("  child| " << line);
 }
 
+/** The runtime the phases run against (set by Runtime::Start). */
+clio::run::test::RuntimeServer *g_server = nullptr;
+
+/**
+ * Say whether the runtime is still alive and print its threads, its sanitizer
+ * report and the end of its log. A phase that fails because the runtime died or
+ * hung says so nowhere else (#1574).
+ */
+void DumpRuntime() {
+  if (g_server == nullptr) return;
+  INFO("  runtime| " << (g_server->IsRunning() ? "alive"
+                                              : g_server->ExitDescription()));
+  std::istringstream in(g_server->ThreadReport() +
+                        g_server->SanitizerReports() +
+                        clio::run::test::RuntimeServer::LogTail(200));
+  std::string line;
+  while (std::getline(in, line)) INFO("  runtime| " << line);
+}
+
 /**
  * Run a phase in a child process.
  * @param kill_after_ms > 0: SIGKILL the child after this long
@@ -203,13 +223,22 @@ int RunPhase(const std::string &phase, const fs::path &work,
                    std::chrono::steady_clock::now() - t0)
                    .count()
             << " ms" << std::endl;
-  if (rc != 0) DumpLog(log);
+  if (rc != 0) {
+    DumpLog(log);
+    DumpRuntime();
+  }
   return rc;
 }
 
 /** Start a runtime over `work`; recover = reopen the existing storage. */
 struct Runtime {
   clio::run::test::RuntimeServer server;
+  Runtime() = default;
+  ~Runtime() {
+    if (g_server == &server) g_server = nullptr;
+  }
+  Runtime(const Runtime &) = delete;
+  Runtime &operator=(const Runtime &) = delete;
   bool Start(const fs::path &work, bool recover, const std::string &tag) {
     ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
     ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
@@ -217,8 +246,12 @@ struct Runtime {
     ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
     ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
                             (work / ("runtime_" + tag + ".log")).string(), 1);
+    ctp::SystemInfo::Setenv("CLIO_ALLOW_PTRACE", "1", 1);  // ThreadReport
     if (!server.Start(Port(), "127.0.0.1", false, false, recover)) return false;
-    return server.WaitForReady();
+    g_server = &server;
+    const bool ready = server.WaitForReady();
+    if (!ready) DumpRuntime();
+    return ready;
   }
   void Stop(const fs::path &work) {
     (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "5000"},
@@ -899,57 +932,35 @@ TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
 
 TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
           "[single_fs][crash]") {
-  const fs::path work = WorkDir();
-  fs::remove_all(work);
-  fs::create_directories(work);
-  Runtime rt;
-  REQUIRE(rt.Start(work, false, "first"));
-  REQUIRE(RunPhase("cut_work", work) == 0);
-  REQUIRE(RunPhase("cut_verify", work) == 0);
-  rt.Stop(work);
-  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+  RunPhases({"cut_work", "cut_verify"});
 }
 
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
-  const fs::path work = WorkDir();
-  fs::remove_all(work);
-  fs::create_directories(work);
-  Runtime rt;
-  REQUIRE(rt.Start(work, false, "first"));
-  REQUIRE(RunPhase("span_work", work) == 0);
-  REQUIRE(RunPhase("span_verify", work) == 0);
-  rt.Stop(work);
-  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
-}
-
-/** Lose a chunk in the middle of the journal, then mount twice. */
-void RunGap() {
-  const fs::path work = WorkDir();
-  fs::remove_all(work);
-  fs::create_directories(work);
-  Runtime rt;
-  REQUIRE(rt.Start(work, false, "first"));
-  REQUIRE(RunPhase("gap_work", work) == 0);
-  REQUIRE(RunPhase("gap_verify", work) == 0);
-  rt.Stop(work);
-  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+  RunPhases({"span_work", "span_verify"});
 }
 
 TEST_CASE("single_fs: a journal with a gap is not mounted",
           "[single_fs][crash]") {
-  RunGap();
+  RunPhases({"gap_work", "gap_verify"});
 }
 
 TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
           "[single_fs][crash]") {
   ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
-  RunGap();
+  RunPhases({"gap_work", "gap_verify"});
   ctp::SystemInfo::Unsetenv(kDeferredEnv);
 }
 
-/** Kill the daemon `rounds` times mid-workload; verify after each. */
-void RunDaemonKills(int rounds, bool kill_runtime) {
+/** What happens to the runtime after the daemon is killed. */
+enum class RuntimeFate { kLives, kKilled, kStopped };
+
+/**
+ * Kill the daemon `rounds` times mid-workload; verify after each.
+ * @param rounds how many times
+ * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order
+ */
+void RunDaemonKills(int rounds, RuntimeFate fate) {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
@@ -959,8 +970,12 @@ void RunDaemonKills(int rounds, bool kill_runtime) {
   for (int r = 0; r < rounds; ++r) {
     INFO("round " << r);
     REQUIRE(RunPhase("kill_work", work, 1500 + 700 * r) == 0);
-    if (kill_runtime) {
-      rt->server.Stop();  // SIGKILL with the daemon's puts in flight
+    if (fate != RuntimeFate::kLives) {
+      if (fate == RuntimeFate::kKilled) {
+        rt->server.Kill();  // with the daemon's puts in flight
+      } else {
+        rt->server.Stop();
+      }
       rt = std::make_unique<Runtime>();
       REQUIRE(rt->Start(work, true, "r" + std::to_string(r)));
     }
@@ -973,12 +988,17 @@ void RunDaemonKills(int rounds, bool kill_runtime) {
 
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
           "[single_fs][crash]") {
-  RunDaemonKills(4, false);
+  RunDaemonKills(4, RuntimeFate::kLives);
 }
 
 TEST_CASE("single_fs: daemon and runtime killed keep what was fsynced",
           "[single_fs][crash]") {
-  RunDaemonKills(3, true);
+  RunDaemonKills(3, RuntimeFate::kKilled);
+}
+
+TEST_CASE("single_fs: daemon killed and runtime stopped keep what was fsynced",
+          "[single_fs][crash]") {
+  RunDaemonKills(2, RuntimeFate::kStopped);
 }
 
 SIMPLE_TEST_MAIN()
