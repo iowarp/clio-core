@@ -691,7 +691,7 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
       // it were lost and writes went through stand-in homes meanwhile, so
       // nothing cached here can be trusted (clio_fs_suite
       // cache_holder_partitioned_misses_overwrite).
-      const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
+      const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
       if (hd != seen_held_dead_) {
         if (seen_held_dead_ != kNoHeldDeadSeq) {
           view_.InvalidateAll();

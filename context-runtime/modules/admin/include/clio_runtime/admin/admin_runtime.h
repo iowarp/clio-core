@@ -586,6 +586,9 @@ private:
    */
   void NoteProbeFailure(clio::run::u64 node_id);
   void ScanTaskProgress();
+  /** @return whether this node holds more than half the cluster dead: it
+   *  is then (probably) the side of a partition others failed over. */
+  bool InNodeMinority() const;
   /**
    * Step 1 of ScanTaskProgress: reap answered probes and act on silent ones,
    * in ONE compaction pass (the per-item vector::erase this replaced was

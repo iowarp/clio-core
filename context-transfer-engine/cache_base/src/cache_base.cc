@@ -135,7 +135,7 @@ void CacheBase::InitCache(const PolicyCacheParams &params,
                           const clio::run::PoolId &self_pool) {
   params_ = params;
   SetTargets(params.volatile_pool_, params.persistent_pool_);
-  seen_held_dead_.store(CLIO_IPC->HeldDeadSeq());
+  seen_held_dead_.store(CLIO_IPC->CacheDropSeq());
   vol_client_.Init(params.volatile_pool_);
   pers_client_.Init(CorePoolId());
   self_client_.Init(self_pool);
@@ -764,7 +764,7 @@ clio::run::TaskResume CacheBase::Drop(std::string key, bool flush,
 clio::run::TaskResume CacheBase::DropCleanIfHeldDead() {
   CLIO_TASK_BODY_BEGIN
   {
-    const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
+    const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
     clio::run::u64 seen = seen_held_dead_.load(std::memory_order_acquire);
     if (hd == seen) {
       while (rejoin_dropping_.load(std::memory_order_acquire)) {
@@ -951,6 +951,26 @@ clio::run::TaskResume CacheBase::Evict(std::string keep, clio::run::u32 n,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::TestDelayFill(TagId tag, std::string name) {
+  CLIO_TASK_BODY_BEGIN
+  static const double delay_ms = [] {
+    const char *e = std::getenv("CLIO_TEST_CACHE_FILL_DELAY_MS");
+    return e != nullptr ? std::atof(e) : 0.0;
+  }();
+  if (delay_ms > 0 && CLIO_IPC->HeldDeadSeq() != 0) {
+    HLOG(kWarning, "policy cache: test hook holds the fill of {}.{}/{} for "
+         "{} ms between its read and its insert", tag.major_, tag.minor_,
+         name, delay_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - t0 <
+           std::chrono::duration<double, std::milli>(delay_ms)) {
+      CLIO_CO_AWAIT(clio::run::yield(50000.0));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::FillFromPersistent(TagId tag,
                                                     std::string name,
                                                     clio::run::u64 size,
@@ -964,16 +984,27 @@ clio::run::TaskResume CacheBase::FillFromPersistent(TagId tag,
       *rc = 12;
       CLIO_CO_RETURN;
     }
+    const clio::run::u64 seq0 = CLIO_IPC->CacheDropSeq();
     auto get = pers_client_.AsyncGetBlob(tag, name.c_str(), 0, size, 0,
                                          ctp::ipc::ShmPtr<>(buf.shm_),
                                          clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(get);
     *rc = get->GetReturnCode();
+    CLIO_CO_AWAIT(TestDelayFill(tag, name));
     if (*rc == 0) {
       CLIO_CO_AWAIT(PutVolatileRaw(tag, name, 0, size, buf.ptr_, rc));
     }
     ipc->FreeBuffer(buf);
-    if (*rc == 0) NoteWrite(Key(tag, name), tag, name, 0, size, false);
+    if (*rc == 0) {
+      NoteWrite(Key(tag, name), tag, name, 0, size, false);
+      // A drop of every clean copy since the read below could not see this
+      // one, and what was read may predate a hand-back (#1564). Checked
+      // after NoteWrite: a drop from here on finds the entry.
+      if (CLIO_IPC->CacheDropSeq() != seq0) {
+        CLIO_CO_AWAIT(DropVolatile(tag, name));
+        *rc = 1;
+      }
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

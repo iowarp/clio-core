@@ -387,6 +387,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::TaskResume MakeRoom(std::string key, clio::run::u64 size,
                                  bool *bypass);
+  /**
+   * Test hook: once a peer has held this node dead, hold a fill for
+   * CLIO_TEST_CACHE_FILL_DELAY_MS (unset: no delay) between its read from
+   * persistent and its insert, so a hand-back can land in between (#1564).
+   * @param tag blob's tag
+   * @param name blob name
+   */
+  clio::run::TaskResume TestDelayFill(TagId tag, std::string name);
   /** Copy the whole persistent blob into volatile (lock held). */
   clio::run::TaskResume FillFromPersistent(TagId tag, std::string name,
                                            clio::run::u64 size,

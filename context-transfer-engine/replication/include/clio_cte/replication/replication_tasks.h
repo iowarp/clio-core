@@ -232,29 +232,36 @@ using MonitorTask = clio::run::admin::MonitorTask;
 /** A restarted owner asks a successor to hand back what it changed. */
 struct HandoffPullTask : public clio::run::Task {
   IN clio::run::u32 owner_;   ///< the returning owner container
+  IN clio::run::u32 list_only_;  ///< 1: only say what is owed, push nothing
   OUT clio::run::u32 pushed_; ///< blobs handed back
+  OUT clio::run::priv::string owed_;  ///< OwedList::Encode, still to push
 
-  HandoffPullTask() : clio::run::Task(), owner_(0), pushed_(0) {}
+  HandoffPullTask()
+      : clio::run::Task(), owner_(0), list_only_(0), pushed_(0),
+        owed_(CTP_MALLOC) {}
   explicit HandoffPullTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
                            const clio::run::PoolQuery &pool_query,
-                           clio::run::u32 owner)
+                           clio::run::u32 owner, bool list_only = false)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kHandoffPull),
-        owner_(owner), pushed_(0) {}
+        owner_(owner), list_only_(list_only ? 1 : 0), pushed_(0),
+        owed_(CTP_MALLOC) {}
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(owner_);
+    Task::SerializeIn(ar); ar(owner_, list_only_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
-    Task::SerializeOut(ar); ar(pushed_);
+    Task::SerializeOut(ar); ar(pushed_, owed_);
   }
   /** OUT fields only. */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &o) {
     Task::AggregateOut(o);
-    pushed_ = o.template Cast<HandoffPullTask>()->pushed_;
+    auto t = o.template Cast<HandoffPullTask>();
+    pushed_ = t->pushed_; owed_ = t->owed_;
   }
   void Copy(const ctp::ipc::FullPtr<HandoffPullTask> &o) {
     Task::Copy(o.template Cast<clio::run::Task>());
-    owner_ = o->owner_; pushed_ = o->pushed_;
+    owner_ = o->owner_; list_only_ = o->list_only_; pushed_ = o->pushed_;
+    owed_ = o->owed_;
   }
 };
 

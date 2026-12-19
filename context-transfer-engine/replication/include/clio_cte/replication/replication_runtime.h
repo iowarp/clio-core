@@ -8,6 +8,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <chrono>
 #include <unordered_map>
@@ -20,6 +21,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
+#include <clio_cte/replication/owed_blobs.h>
 #include <clio_cte/replication/replication_client.h>
 #include <clio_cte/replication/replication_tasks.h>
 
@@ -413,6 +415,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
      *  the handoff log). Carried by the push so the owner can tell it from
      *  a newer write it took itself after it came back. */
     clio::run::u64 ns_ = 0;
+    /** The filesystem's own metadata (Context::kMetaBlob). */
+    bool meta_ = false;
+    /** End of the furthest byte written here; ~0 when unknown. */
+    clio::run::u64 cover_ = ~0ull;
   };
   /** Wall time (ns) of the last client change this container applied as a
    *  blob's owner, per blob key (owner_write_mu_). A hand-back push older
@@ -423,6 +429,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Size of owner_write_ns_ at which the next prune pass runs
    *  (owner_write_mu_). Doubles past the live set after each pass. */
   size_t owner_write_prune_at_ = 65536;
+  /** Hand-back pushes applied / refused here (LogHandback). */
+  std::atomic<clio::run::u64> handbacks_applied_{0};
+  std::atomic<clio::run::u64> handbacks_refused_{0};
   /** Last HandoffEntry::seq_ handed out (handoff_mu_). */
   clio::run::u64 handoff_seq_ = 0;
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
@@ -525,9 +534,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param tag blob's tag
    * @param name blob name
    * @param deleted true for a delete, false for a write/truncate
+   * @param meta the blob is the filesystem's own metadata
+   * @param end end of the range written; ~0 when unknown
    */
   void NoteHandoff(clio::run::u32 owner, const TagId &tag,
-                   const std::string &name, bool deleted);
+                   const std::string &name, bool deleted, bool meta = false,
+                   clio::run::u64 end = ~0ull);
   /**
    * Record a client change applied here as the blob's owner (see
    * owner_write_ns_).
@@ -540,11 +552,109 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * stand-in time): the push is then stale and is dropped.
    * @param tag blob's tag
    * @param name blob name
-   * @param ns the stand-in's change time (0 = unknown: never stale)
+   * @param age_plus_one the change's age at the stand-in, +1 (0 = unknown:
+   *        never stale)
+   * @param newer_by_ns set, when true, to how long after it this owner wrote
    * @return true if the owner's copy is newer
    */
   bool OwnerWroteAfter(const TagId &tag, const std::string &name,
-                       clio::run::u64 ns);
+                       clio::run::u64 age_plus_one,
+                       clio::run::u64 *newer_by_ns);
+  /**
+   * Log a hand-back push this owner applied or refused as stale. The
+   * stand-in counts both as handed back, so only this tells them apart.
+   * @param tag blob's tag
+   * @param name blob name
+   * @param off the pushed range's offset
+   * @param age_plus_one the change's age at the stand-in, +1 (0 = unknown)
+   * @param refused true: dropped, this owner's copy is newer
+   * @param newer_by_ns how much newer (refused only)
+   */
+  void LogHandback(const TagId &tag, const std::string &name,
+                   clio::run::u64 off, clio::run::u64 age_plus_one,
+                   bool refused, clio::run::u64 newer_by_ns);
+  // ---- what stand-ins owe this node after a rejoin (replication_owed.cc)
+  /** An operation that may have to wait for an owed blob. */
+  struct OwedOp {
+    bool replace_ = false;      ///< a write that may replace the blob whole
+    bool whole_ = false;        ///< replaces it whatever it holds
+    bool delete_ = false;       ///< a delete (whole_ too)
+    clio::run::u64 off_ = 0;
+    clio::run::u64 size_ = 0;
+    clio::run::u64 have_ = 0;   ///< bytes of the blob here
+  };
+  /** The outstanding question to one peer. */
+  struct OwedAsk {
+    bool sent_ = false;
+    clio::run::Future<HandoffPullTask> fut_;
+    OwedBlobs::Clock::time_point next_{};
+  };
+  std::shared_ptr<OwedState> owed_ = std::make_shared<OwedState>();
+  std::unordered_map<clio::run::u32, OwedAsk> owed_asks_;  ///< owed_->mu_
+  bool owed_lists_in_ = true;                           ///< owed_->mu_
+  /** RejoinNoticeSeq() everything has been handed back for. */
+  std::atomic<clio::run::u64> owed_done_seq_{0};
+  /** Owners seen dead by the last sweep, and who stood in for each during
+   *  its last absence (handoff_mu_). */
+  std::unordered_set<clio::run::u32> absent_;
+  std::unordered_map<clio::run::u32, std::set<clio::run::u32>> stood_in_;
+  /** @return whether a rejoin is being settled. All an operation pays when
+   *  none is: two loads and a compare. */
+  bool OwedRound() const {
+    return CLIO_IPC->RejoinNoticeSeq() !=
+           owed_done_seq_.load(std::memory_order_acquire);
+  }
+  /** Record who stands in for each dead owner (every sweep). */
+  void NoteStandIns();
+  /** @return OwedList::Encode of what this container owes `owner` */
+  std::string ListOwedTo(clio::run::u32 owner);
+  /** Ask peers and take in answers, without waiting (owed_->mu_ held). */
+  void StepOwedLocked();
+  /**
+   * Hold an operation on a blob this container owns until its hand-back
+   * landed. Bounded; call only when OwedRound().
+   * @param tag blob's tag
+   * @param name blob name
+   * @param op the operation
+   * @param hold armed if the operation goes ahead because it replaces the
+   *        blob: call Succeed() on it once it has. May be null if
+   *        !op.replace_ && !op.whole_.
+   * @param lost set true when the newer copy cannot be had now: fail with
+   *        EIO. Not remembered, so the next operation tries again.
+   */
+  clio::run::TaskResume AwaitOwed(TagId tag, std::string name, OwedOp op,
+                                  OwedHold *hold, bool *lost);
+  /**
+   * AwaitOwed for a write, which need not wait if it replaces the blob.
+   * @param task the write
+   * @param hold as AwaitOwed
+   * @param lost as AwaitOwed
+   */
+  clio::run::TaskResume AwaitOwedPut(
+      clio::run::shared_ptr<clio::cte::core::PutBlobTask> task, OwedHold *hold,
+      bool *lost);
+  /**
+   * Test hook CLIO_TEST_REPLACE_FILE, "<ms> <ops to fail>": hold the first
+   * operation that replaces an owed blob for ms, so a push can arrive
+   * meanwhile, then fail it if it is listed. Call only for such operations.
+   * @param op "put", "truncate" or "delete"
+   * @param fail set true when the operation must fail
+   */
+  clio::run::TaskResume TestReplace(std::string op, bool *fail);
+  /** What the owner does with a hand-back push. */
+  enum class Handback {
+    kApply,
+    kStale,  ///< this owner has replaced the blob since: drop it
+    kBusy,   ///< an operation replacing it is running: send it again later
+  };
+  /**
+   * @param tag blob's tag
+   * @param name blob name
+   * @param age_plus_one the push's age (Context::generation_)
+   * @param hold armed on kApply, for as long as the push is being applied
+   */
+  Handback AdmitHandback(const TagId &tag, const std::string &name,
+                         clio::run::u64 age_plus_one, OwedHold *hold);
   /**
    * Drop every node's cached copy of a blob this container just changed on
    * behalf of its dead owner: the owner tracks who holds copies, and this
@@ -582,6 +692,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume MirrorRange(TagId tag, std::string name,
                                     clio::run::u64 off, clio::run::u64 size,
                                     ctp::ipc::ShmPtr<> data, float score);
+  /**
+   * Test hook: hold a hand-back for CLIO_TEST_HANDOFF_PUSH_DELAY_MS (unset:
+   * no delay), so a test can read at the owner after it rejoined and before
+   * the stand-in's copy lands (#1564).
+   * @param owner the owner the hand-back goes to
+   */
+  clio::run::TaskResume TestDelayPush(clio::run::u32 owner);
   /**
    * Hand back every change recorded for `owner` to it.
    * @param owner the returned owner

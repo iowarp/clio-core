@@ -755,6 +755,17 @@ clio::run::TaskResume Runtime::GetBlob(
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
   }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   {
     auto *cte = GetCoreClient();
     std::string blob_name = task->blob_name_.str();
@@ -1133,6 +1144,17 @@ clio::run::TaskResume Runtime::GetBlobSize(
     CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
+  }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
   }
   {
     // A size is what a copy of the blob is built from (#1164): after a
