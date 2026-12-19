@@ -191,6 +191,7 @@ int Fs::Mount() {
     return rc;
   }
   rc = Recover();
+  if (rc == 0) rc = RecordSyncMode();
   if (rc != 0) {
     HLOG(kError, "single_fs {}: recovery failed: {}", opt_.name, rc);
     return rc;
@@ -276,16 +277,9 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
     const bool spans_w = rc == 0 && expect == after_seq + 1 &&
                          c.first_seq <= expect;
     if (torn || (rc == 0 && c.first_seq != expect && !spans_w)) {
-      // Durable records are missing, with others behind them. Going on would
-      // bring up a namespace that silently lost files: keep the chunks and
-      // refuse the mount.
-      HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: "
-           "record {} is next but chunk {} (last is {}) {}; not mounting, the "
-           "journal is kept",
-           opt_.name, opt_.name, expect, no, nos.back(),
-           torn ? std::string("is damaged")
-                : "starts at record " + std::to_string(c.first_seq));
-      rc = EIO;
+      rc = JournalGap(nos, no, expect,
+                      torn ? "is damaged"
+                           : "starts at record " + std::to_string(c.first_seq));
       break;
     }
     if (rc != 0) {
@@ -317,6 +311,43 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
   next_seq_ = expect;
   durable_seq_ = expect - 1;
   return rc;
+}
+
+int Fs::JournalGap(const std::vector<u64> &nos, u64 no, u64 expect,
+                   const std::string &what) {
+  if (committed_.deferred == 0) {
+    // Going on would bring up a namespace that silently lost files: keep the
+    // chunks and refuse the mount.
+    HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: "
+         "record {} is next but chunk {} (last is {}) {}. Its syncs are not recorded "
+         "as deferred, so these records were durable: not mounting, the "
+         "journal is kept", opt_.name, opt_.name, expect, no, nos.back(), what);
+    return EIO;
+  }
+  HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: record "
+       "{} is next but chunk {} (last is {}) {}. It was written with fsync_mode "
+       "deferred: mounting without the records from {} on; their chunks are "
+       "kept as lost.{}.*", opt_.name, opt_.name, expect, no, nos.back(), what,
+       expect, crash_gen_);
+  for (const u64 n : nos) {
+    if (n < no) continue;
+    const int rc = store_.SetAsideChunk(n, crash_gen_);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+int Fs::RecordSyncMode() {
+  u32 deferred = 0;
+  int rc = store_.SyncIsDeferred(&deferred);
+  if (rc != 0 || deferred == committed_.deferred) return rc;
+  if (deferred == 0) {
+    // Durable from now on: first let no chunk of the deferred time be needed.
+    std::lock_guard<std::mutex> dg(dmu_);
+    rc = WriteBack();
+    if (rc != 0) return rc;
+  }
+  return CommitSuper([&](Super *s) { s->deferred = deferred; });
 }
 
 void Fs::FreeOrphans() {

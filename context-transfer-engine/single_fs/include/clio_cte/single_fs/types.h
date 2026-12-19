@@ -248,6 +248,12 @@ struct Super {
   /** Where file data lives (kLayout*); a superblock written before the
    *  field existed decodes as kLayoutTagPerFile. */
   u32 layout = kLayoutSharedData;
+  /** 1: the journal may hold chunks put while the core ran with
+   *  fsync_mode "deferred", whose syncs promise nothing. Losing some of them
+   *  with the runtime is then an accepted outcome. Encoded only when set:
+   *  older versions reject a superblock with bytes they do not know, and
+   *  would format the store again. */
+  u32 deferred = 0;
 };
 
 /**

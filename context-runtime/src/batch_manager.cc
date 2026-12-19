@@ -159,7 +159,25 @@ bool BatchManager::FlushDue(Worker *worker) {
   return !due.empty() || pending_remains;
 }
 
-void BatchManager::BuildAndSubmit(Worker * /*worker*/, const GroupKey &key,
+void BatchManager::ReleaseClaim(const GroupKey &key) {
+  std::lock_guard<std::mutex> lk(mu_);
+  in_flight_.erase(key);
+}
+
+void BatchManager::FailMembers(
+    Worker *worker, std::vector<clio::run::shared_ptr<Task>> &members) {
+  for (auto &member : members) {
+    member->SetReturnCode(static_cast<u32>(kUnknownPoolRc));
+    // Owning for the hand-off to the net queue (see OnAggregateComplete).
+    if (member->IsRemote()) {
+      member->RunFuture().GetTaskPtr() = member;
+    }
+    worker->EndTaskWithoutContainer(member);
+  }
+  members.clear();
+}
+
+void BatchManager::BuildAndSubmit(Worker *worker, const GroupKey &key,
                                   Group &group) {
   if (group.members.empty()) {
     return;
@@ -167,10 +185,10 @@ void BatchManager::BuildAndSubmit(Worker * /*worker*/, const GroupKey &key,
   auto *pool_manager = CLIO_POOL_MANAGER;
   auto container = pool_manager->GetStaticContainer(key.pool_id).get();
   if (container == nullptr) {
-    HLOG(kError, "BatchManager: no container for pool {} (dropping {} tasks)",
+    HLOG(kError, "BatchManager: no container for pool {} (failing {} tasks)",
          key.pool_id, group.members.size());
-    std::lock_guard<std::mutex> lk(mu_);
-    in_flight_.erase(key);  // release the claim so future batches can flush
+    ReleaseClaim(key);
+    FailMembers(worker, group.members);
     return;
   }
 
@@ -180,8 +198,8 @@ void BatchManager::BuildAndSubmit(Worker * /*worker*/, const GroupKey &key,
   if (agg.IsNull()) {
     HLOG(kError, "BatchManager: NewCopyTask failed for pool {} method {}",
          key.pool_id, key.method);
-    std::lock_guard<std::mutex> lk(mu_);
-    in_flight_.erase(key);
+    ReleaseClaim(key);
+    FailMembers(worker, group.members);
     return;
   }
   // Combine each remaining member's INPUTS into the aggregate (AggregateIn).
@@ -265,6 +283,7 @@ void BatchManager::OnAggregateComplete(Worker *worker,
   if (cont == nullptr) {
     HLOG(kError, "BatchManager: no container to broadcast aggregate for pool {}",
          agg->pool_id_);
+    FailMembers(worker, members);
     return;
   }
 
