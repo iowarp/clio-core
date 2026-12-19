@@ -967,6 +967,10 @@ class RunContext {
   //      and read at SendOut.
   ClientOrigin origin_;            /**< Origin transport mode (completion path) */
   u32 client_pid_;                 /**< Client PID for per-client routing */
+  /** Client side: generation of the runtime this task was last sent to. Once
+   *  the client is connected to a later one, no answer can come any more and
+   *  the task must be sent again (IpcManager::SentToEarlierRuntime). */
+  u64 sent_generation_ = 0;
   /** Admitted from a SHM client: this context holds one in-flight count on
    *  client_pid_ (released by the destructor). Runtime-side only. */
   bool counts_client_inflight_ = false;

@@ -720,12 +720,37 @@ class IpcManager {
    * Polls with 1-second intervals up to the lesser of client_retry_timeout_
    * and max_sec. Returns false if either timeout elapses (issue #1096).
    *
+   * One thread reconnects at a time. The others wait for it, and return as
+   * soon as the client is connected to a later runtime than theirs.
+   *
    * @param start Time point when the wait started (for overall timeout)
    * @param max_sec Maximum seconds to wait (from start), or <= 0 for no limit
+   * @param sent_generation the runtime the caller's task was sent to
+   *        (RunContext::sent_generation_)
    * @return true if reconnection succeeded within timeout
    */
   bool WaitForServerAndReconnect(std::chrono::steady_clock::time_point start,
-                                  float max_sec = 0.0f);
+                                 float max_sec, u64 sent_generation);
+
+  /**
+   * Whether a task was sent to a runtime that was replaced since, so that its
+   * answer can never come.
+   * @param ctx the task's context
+   * @return true when it has to be sent again
+   */
+  bool SentToEarlierRuntime(const RunContext &ctx) const {
+    return ctx.sent_generation_ != GetConnectedGeneration();
+  }
+
+  /**
+   * Wait while another thread swaps this process's mappings and response ring
+   * for a restarted runtime's. Returns at once otherwise.
+   */
+  void WaitReconnectDone() const {
+    while (shm_rebuilding_.load(std::memory_order_acquire)) {
+      ctp::SystemInfo::SleepForUs(100);
+    }
+  }
 
   /**
    * Reconnect the ZMQ transport to a different host.
@@ -2345,6 +2370,22 @@ class IpcManager {
       60.0f;                        // CLIO_CLIENT_RETRY_TIMEOUT (default 60s)
   int client_try_new_servers_ = 0;  // CLIO_CLIENT_TRY_NEW_SERVERS (default 0)
   std::atomic<bool> reconnecting_{false};  // Guards against recursive reconnect
+  /** Held by the one thread that reconnects. */
+  std::timed_mutex reconnect_mutex_;
+  /** Reconnects that succeeded: tells a waiting thread that one happened. */
+  std::atomic<u64> reconnects_{0};
+  /** Set while ReattachShm swaps mappings and the response ring. */
+  std::atomic<bool> shm_rebuilding_{false};
+
+  /** Body of WaitForServerAndReconnect, under reconnect_mutex_. */
+  bool ReconnectLocked(std::chrono::steady_clock::time_point start,
+                       float max_sec);
+  /**
+   * Swap the shared memory of a dead runtime for its successor's, with the
+   * response ring's consumer stopped meanwhile.
+   * @return true when attached
+   */
+  bool ReattachShm();
 
   // Persistent runtime-peer connection pool. Key format:
   // "ip_address:port[#lane][#sN]"; backoff is tracked per "ip_address:port".

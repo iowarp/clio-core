@@ -60,6 +60,9 @@ Future<TaskT> IpcCpu2Cpu::SendIn(IpcManager *ipc,
     return future;
   }
 
+  // A reconnect by another thread is replacing what is used below.
+  ipc->WaitReconnectDone();
+
   // #642: the task's virtual address is the response key the worker echoes back
   // so this client thread can match the result to the right Future.
   size_t net_key = reinterpret_cast<size_t>(task_ptr.get());
@@ -81,6 +84,7 @@ Future<TaskT> IpcCpu2Cpu::SendIn(IpcManager *ipc,
   Future<TaskT> future(task_ptr->pool_id_, task_ptr->method_, task_ptr);
   RunContext *future_shm = future.GetFutureShm().ptr_;
   future_shm->origin_ = ClientOrigin::kClientShm;
+  future_shm->sent_generation_ = ipc->GetConnectedGeneration();
   // Ensure this thread's MPSC receive server exists before the response lands.
   ipc->GetTls();
   // The waiter (this client thread) lives on the task's FutureInfo; the response
@@ -239,8 +243,13 @@ bool IpcCpu2Cpu::RecvOut(IpcManager *ipc,
     // to the ZMQ RecvOut, whose kClientShm-origin head implements the
     // reconnect/failover + resend path. Thread max_sec through so timed waits
     // respect the deadline.
-    if (!ipc->server_alive_.load(std::memory_order_acquire) &&
-        !ipc->reconnecting_.load()) {
+    // So does a task whose runtime was already replaced: another thread
+    // reconnected, perhaps between two looks of this one.
+    // An answer that did arrive is kept: the task must not run twice.
+    if (!task_ptr->IsComplete() &&
+        !ipc->reconnecting_.load(std::memory_order_acquire) &&
+        (!ipc->server_alive_.load(std::memory_order_acquire) ||
+         ipc->SentToEarlierRuntime(*future.GetFutureShm().ptr_))) {
       HLOG(kWarning,
            "Recv(SHM): server died mid-wait; handing off to reconnect path");
       return IpcCpu2CpuZmq::RecvOut(ipc, future, max_sec);

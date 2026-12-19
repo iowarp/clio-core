@@ -4382,6 +4382,45 @@ bool IpcManager::IsServerAlive() const {
   return zmq_transport_->IsServerAlive(ctx);
 }
 
+bool IpcManager::ReattachShm() {
+  shm_rebuilding_.store(true, std::memory_order_release);
+#if CTP_IS_HOST
+  // Nobody may read the response ring while ClientInitShm replaces it: the
+  // receive thread is joined, inline drainers are kept out by the lock.
+  if (shm_recv_running_.exchange(false)) {
+    shm_out_server_.SignalConsumerIfParked();
+    if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
+  }
+  std::unique_lock<std::mutex> drain(shm_out_drain_mutex_);
+#endif
+  // Detach old shared memory (don't destroy -- server owns it)
+  main_allocator_ = nullptr;
+  worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
+  main_backend_ = ctp::ipc::PosixShmMmap();
+  // issue #783: the metadata mapping points into the OLD server's segment;
+  // drop it so ClientInitShm re-attaches the restarted server's one instead
+  // of leaving a dangling pointer into an unmapped region.
+  metadata_allocator_ = nullptr;
+  metadata_backend_ = ctp::ipc::PosixShmMmap();
+
+  const bool ok = ClientInitShm() && ClientInitQueues();
+  if (ok) {
+    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
+    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+  }
+#if CTP_IS_HOST
+  drain.unlock();
+  if (shm_out_server_ok_) {  // also after a failure: the next try stops it
+    shm_recv_running_.store(true);
+    shm_recv_thread_ = std::thread([this]() { RecvShmClientThread(); });
+  }
+#endif
+  shm_rebuilding_.store(false, std::memory_order_release);
+  return ok;
+}
+
 bool IpcManager::ReconnectToOriginalHost() {
   HLOG(kInfo, "ReconnectToOriginalHost: Attempting to reconnect to restarted server");
 
@@ -4394,25 +4433,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     // a client whose runtime died hung instead of failing (#722).
     if (!WaitForLocalServer()) return false;
 
-    // Detach old shared memory (don't destroy — server owns it)
-    main_allocator_ = nullptr;
-    worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
-    main_backend_ = ctp::ipc::PosixShmMmap();
-    // issue #783: the metadata mapping points into the OLD server's segment;
-    // drop it so ClientInitShm re-attaches the restarted server's one instead
-    // of leaving a dangling pointer into an unmapped region.
-    metadata_allocator_ = nullptr;
-    metadata_backend_ = ctp::ipc::PosixShmMmap();
-
-    // Re-attach to new shared memory
-    if (!ClientInitShm()) return false;
-    if (!ClientInitQueues()) return false;
-
-    // Re-create SHM lightbeam transports
-    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
-    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+    if (!ReattachShm()) return false;
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4560,7 +4581,31 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 }
 
 bool IpcManager::WaitForServerAndReconnect(
-    std::chrono::steady_clock::time_point start, float max_sec) {
+    std::chrono::steady_clock::time_point start, float max_sec,
+    u64 sent_generation) {
+  const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
+  if (max_sec > 0) {
+    const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::duration<float>(max_sec));
+    if (!lk.try_lock_until(start + limit)) return false;
+  } else {
+    lk.lock();
+  }
+  // Another thread may have reconnected while this one waited, or before it
+  // came here. An alive flag alone proves nothing: the heartbeat raises it.
+  if (server_alive_.load(std::memory_order_acquire) &&
+      (GetConnectedGeneration() != sent_generation ||
+       reconnects_.load(std::memory_order_acquire) != reconnects)) {
+    return true;
+  }
+  if (!ReconnectLocked(start, max_sec)) return false;
+  reconnects_.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
 
