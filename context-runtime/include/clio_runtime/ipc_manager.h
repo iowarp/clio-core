@@ -1986,6 +1986,10 @@ class IpcManager {
   // PID of the runtime process (for tgkill)
   pid_t runtime_pid_ = 0;
 
+  // SystemInfo::GetBootTicks() when the client learned runtime_pid_, to tell
+  // that process from a later one with the same pid.
+  unsigned long long runtime_seen_ticks_ = 0;
+
   // issue #807: number of parallel inbound SHM rings. On the runtime this is
   // GetShmInShards(); on a client it is learned from ClientConnect and selects
   // which shard (clio-<pid>-shm-in-<k>) a request is sent to.

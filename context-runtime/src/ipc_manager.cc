@@ -1765,8 +1765,6 @@ retry_attempt:
   }
 
   if (task->response_ == 0) {
-    client_generation_.store(task->server_generation_,
-                             std::memory_order_release);
     worker_queues_off_ = task->worker_queues_off_;
     worker_tids_.assign(task->worker_tids_,
                         task->worker_tids_ + task->num_worker_tids_);
@@ -1779,8 +1777,12 @@ retry_attempt:
     // process that created the pool.
     metadata_dir_off_ = task->metadata_dir_off_;
     if (task->server_pid_ > 0) {
+      runtime_seen_ticks_ = ctp::SystemInfo::GetBootTicks();
       runtime_pid_ = static_cast<int>(task->server_pid_);
     }
+    // After the pid: HeartbeatThread relies on it.
+    client_generation_.store(task->server_generation_,
+                             std::memory_order_release);
     // issue #807: learn how many inbound SHM rings to shard requests across.
     if (task->shm_in_shards_ >= 1) {
       shm_in_shards_ = task->shm_in_shards_;
@@ -4343,6 +4345,12 @@ bool IpcManager::IsServerAlive() const {
   if (!zmq_transport_) return false;
   ctp::lbm::LbmContext ctx;
   if (ipc_mode_ == IpcMode::kShm) {
+    // A new runtime may answer on the port already; this client's shared
+    // memory is the old one's until it reconnects (#1583).
+    if (runtime_pid_ > 0 && ctp::SystemInfo::IsProcessGone(
+                                runtime_pid_, runtime_seen_ticks_)) {
+      return false;
+    }
     ctx.server_pid_ = static_cast<int>(runtime_pid_);
   }
   return zmq_transport_->IsServerAlive(ctx);
@@ -5313,8 +5321,12 @@ void IpcManager::StopShmServerSendThread() {
 
 void IpcManager::HeartbeatThread() {
   while (heartbeat_running_.load()) {
-    bool alive = IsServerAlive();
-    server_alive_.store(alive, std::memory_order_release);
+    const u64 generation = GetConnectedGeneration();
+    const bool alive = IsServerAlive();
+    // The answer is about the runtime of before; a reconnect overtook it.
+    if (generation == GetConnectedGeneration()) {
+      server_alive_.store(alive, std::memory_order_release);
+    }
     // ClientFinalize clears heartbeat_running_ and notifies, so the join that
     // follows returns at once instead of waiting out the probe interval.
     std::unique_lock<std::mutex> lk(g_heartbeat_mtx);
