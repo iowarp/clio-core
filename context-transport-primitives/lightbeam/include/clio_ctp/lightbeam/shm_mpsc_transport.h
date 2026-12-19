@@ -258,6 +258,7 @@ class ShmMpscTransport {
   };
   Stall stall_;
   ctp::Timepoint conns_checked_;  // last DropDeadConns pass
+  std::atomic<bool> stopped_{false};  // StopConsumer was called
   ctp::u64 attach_ticks_ = 0;     // when this client attached
 
   ShmMpscTransport() = default;
@@ -268,12 +269,17 @@ class ShmMpscTransport {
 
   /**
    * Server init: create the named segment and place the header at its start.
+   * Nothing of an earlier ring of this object is kept: connection ids start
+   * over, so a half-received message would swallow the next one of its id.
    * @param name      unique SHM name (e.g. "clio-<tid>")
    * @param xfer_space total transfer space (header + ring); default 128KB.
    */
   bool ServerInit(const std::string &name,
                   size_t xfer_space = kShmMpscDefaultSegmentSize) {
     name_ = name;
+    recv_conns_.clear();
+    stall_ = Stall();
+    stopped_.store(false);
     // The backend enforces a >=1MB minimum and reserves a 64KB header page; the
     // ring only uses the first sizeof(header)+max_capacity bytes of the data
     // region, so request enough and ignore the slack.
@@ -476,6 +482,17 @@ class ShmMpscTransport {
     hdr_->consumer_tid_.store(0);
   }
 
+  /**
+   * End every receive that waits for a producer, now and from here on, even in
+   * the middle of a message: it returns -EAGAIN. For taking the ring down when
+   * the producers may be gone or stuck. Any thread may call it; ServerInit
+   * undoes it.
+   */
+  void StopConsumer() {
+    stopped_.store(true);
+    SignalConsumerIfParked();
+  }
+
   /** Consumer: true iff nothing is reserved and no message is half-received.
    *  Conservative in the safe direction — a producer reserves its slot
    *  (ClaimSlot) BEFORE copying the payload, so this reports "not empty"
@@ -524,7 +541,8 @@ class ShmMpscTransport {
    * Receive one complete message into `out` (resized to the message size), and
    * report the producing connection id via *conn_out (if non-null). Transfers
    * and half-received messages of processes that are gone are dropped.
-   * @return 0 on success; -EAGAIN if DONTWAIT and no message is complete.
+   * @return 0 on success; -EAGAIN if DONTWAIT or after StopConsumer and no
+   *         message is complete.
    */
   int RecvBytes(std::vector<char> &out, ctp::u64 *conn_out, ctp::u32 flags = 0) {
     ctp::Timepoint spin;
@@ -537,6 +555,7 @@ class ShmMpscTransport {
       }
       ShmXferHeader &slot = hdr_->xfers_[id_head % kShmMpscMaxXfers];
       if (none || !slot.ready_.load()) {
+        if (stopped_.load()) return -EAGAIN;
         if (!spinning) {
           spin.Now();
           spinning = true;

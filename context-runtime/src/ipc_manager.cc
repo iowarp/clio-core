@@ -842,8 +842,9 @@ void IpcManager::ClientFinalize() {
 #if CTP_IS_HOST
   if (shm_recv_running_.load()) {
     shm_recv_running_.store(false);
-    // Wake it if parked so the join is prompt (see StopShmServerRecvThread).
-    shm_out_server_.SignalConsumerIfParked();
+    // Wake it if parked, and end a wait for the rest of an answer, so the
+    // join is prompt (see StopShmServerRecvThread).
+    shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) {
       shm_recv_thread_.join();
     }
@@ -4353,7 +4354,8 @@ bool IpcManager::ReattachShm() {
   // Nobody may read the response ring while ClientInitShm replaces it: the
   // receive thread is joined, inline drainers are kept out by the lock.
   if (shm_recv_running_.exchange(false)) {
-    shm_out_server_.SignalConsumerIfParked();
+    // The runtime may have died in the middle of an answer: don't wait for it.
+    shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
   }
   std::unique_lock<std::mutex> drain(shm_out_drain_mutex_);
