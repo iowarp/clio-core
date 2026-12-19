@@ -582,7 +582,9 @@ void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   Unsynced().emplace(PackTag(tag), SteadyNowNs());  // keeps an open window
 }
 
-int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
+int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
+                          bool *peer_lost) {
+  if (peer_lost != nullptr) *peer_lost = false;
   if (FsyncDeferred() || tag.IsNull()) return 0;
   clio::run::u64 opened_ns = 0;
   const bool unsynced = UnsyncedTake(tag, &opened_ns);
@@ -618,6 +620,7 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
          lost_node ? "is down" : "died", (now - opened_ns) / 1000000,
          liveness_ns == 0 ? -1.0
                           : static_cast<double>(now - liveness_ns) / 1e6);
+    if (peer_lost != nullptr) *peer_lost = true;
     return -EIO;
   }
   if (lost_node) {
@@ -628,8 +631,8 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
 }
 
 int Client::SyncDurable(const clio::cte::core::TagId &tag,
-                        const std::string &dir) {
-  int rc = SyncTagWindow(tag);
+                        const std::string &dir, bool *peer_lost) {
+  int rc = SyncTagWindow(tag, peer_lost);
   if (rc != 0) return rc;
   if (FsyncDeferred()) return 0;
   rc = SyncFileSize(tag);

@@ -157,6 +157,34 @@ TEST_CASE("collective_allreduce_manytoone_aggregates",
   }
 }
 
+// A batch whose pool is destroyed before its window closes has no container to
+// run on. Its members must fail, not wait forever.
+TEST_CASE("collective_manytoone_pool_destroyed_fails_members",
+          "[MOD_NAME][collective]") {
+  CollectiveFixture fixture;
+  constexpr int kMembers = 4;
+  std::vector<clio::run::Future<clio::run::MOD_NAME::AllReduceTask>> futures;
+  for (int i = 0; i < kMembers; ++i) {
+    auto q = clio::run::PoolQuery::ManyToOne(kHash, /*batch_key=*/5,
+                                             4 * kWindowNs);
+    futures.push_back(fixture.client().AsyncAllReduce(q, 1));
+  }
+  std::this_thread::sleep_for(200ms);
+  auto *admin = CLIO_ADMIN;
+  auto destroy = admin->AsyncDestroyPool(clio::run::PoolQuery::Local(),
+                                         fixture.client().pool_id_);
+  destroy.Wait();
+  REQUIRE(destroy->GetReturnCode() == 0);
+  for (auto &f : futures) {
+    const auto until = std::chrono::steady_clock::now() + 20s;
+    while (!f.IsComplete() && std::chrono::steady_clock::now() < until) {
+      std::this_thread::sleep_for(10ms);
+    }
+    REQUIRE(f.IsComplete());
+    REQUIRE(static_cast<int>(f->GetReturnCode()) == clio::run::kUnknownPoolRc);
+  }
+}
+
 // The barrier carries no payload, so batching it only has to not lose anyone:
 // every member of the batch must be completed by the single aggregate's
 // broadcast. A member dropped from the broadcast never completes and hangs.

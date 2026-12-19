@@ -893,9 +893,12 @@ class Client : public clio::cte::core::Client {
    * Make one tag durable (SyncTagDurable) and apply its unsynced-write
    * window (see UnsyncedNote).
    * @param tag the tag (null is a no-op)
+   * @param peer_lost if given, set when -EIO is the window's (see
+   *        SyncDurable), not a failed sync's
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
-  int SyncTagWindow(const clio::cte::core::TagId &tag);
+  int SyncTagWindow(const clio::cte::core::TagId &tag,
+                    bool *peer_lost = nullptr);
 
   /** Whether getattr reports a path exists, and its size (one task). */
   bool GetAttr(const std::string &path, bool *exists, clio::run::u64 *size) {
@@ -1065,9 +1068,13 @@ class Client : public clio::cte::core::Client {
    * and the name all survive power loss.
    * @param tag the file's tag (null: only the directory)
    * @param dir the directory whose entries must be durable
+   * @param peer_lost if given, set when -EIO is the unsynced window's: a
+   *        node that may have held the bytes died. The window is closed by
+   *        this report, so what is written after it can be synced.
    * @return 0, -ENOSPC or -EIO
    */
-  int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir);
+  int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir,
+                  bool *peer_lost = nullptr);
 
   /**
    * fsync every filesystem container's system records (SyncMeta,

@@ -75,6 +75,10 @@ static constexpr int kFederationSendFailedRc = -1003;
  *  flight, and on new federated tasks while it is held dead. */
 static constexpr int kFederationDeadRc = -1004;
 
+/** Return code set on a task bound for another node whose pool is not on the
+ *  node that was to send it. */
+static constexpr int kUnknownPoolRc = -1005;
+
 /**
  * Sentinel for "no target node resolved".  Node id 0 is a valid node (the
  * first host in the hostfile is node 0), so 0 cannot double as an error
@@ -773,6 +777,16 @@ class IpcManagerRun2Run {
                                    const clio::run::LoadTaskArchive &archive);
   mutable std::mutex deferred_recv_mutex_;  // mutable: HasRecvTask is const
   std::list<DeferredRecv> deferred_recv_;  // list: erase never moves an archive
+
+  /**
+   * Complete a task this node cannot send with kUnknownPoolRc. It is not held
+   * for the pool to appear: a sender may stop waiting and free the bytes a
+   * held put still points at.
+   * @param origin_task the task
+   * @param why the reason, for the log
+   */
+  void FailUnsendable(const clio::run::shared_ptr<clio::run::Task> &origin_task,
+                      const char *why);
 
   /** A client request held until its pool exists (see DeferClientRecv). */
   struct DeferredClientRecv {

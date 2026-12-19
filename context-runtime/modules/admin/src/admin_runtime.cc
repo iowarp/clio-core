@@ -1988,6 +1988,7 @@ clio::run::TaskResume Runtime::QueryTaskProgress(
     // alone made healthy majority nodes drop and reload home directory
     // blocks, and the reload lost recent entries (safe_partition_during_
     // writes). A sender-side majority check raced the heal.
+    CLIO_IPC->NoteRejoinNotice();
     const auto now = std::chrono::steady_clock::now();
     const clio::run::u64 sender = task->pool_query_.GetReturnNode();
     std::lock_guard<std::mutex> g(held_dead_mu_);
@@ -2147,6 +2148,16 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
   }
 }
 
+bool Runtime::InNodeMinority() const {
+  auto *ipc_manager = CLIO_IPC;
+  const std::vector<clio::run::u64> nodes = ipc_manager->GetNodeIds();
+  size_t alive = 0;
+  for (clio::run::u64 id : nodes) {
+    alive += ipc_manager->IsAlive(id) ? 1 : 0;
+  }
+  return alive * 2 < nodes.size();
+}
+
 void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
                                  bool judge) {
   auto *ipc_manager = CLIO_IPC;
@@ -2213,6 +2224,12 @@ void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
         // round trip). Discarding it left a restarted node's mount waiting
         // forever for answers; the retry queues deliver it now it is alive.
         (void)run2run;
+        if (InNodeMinority()) {
+          // This node was the cut-off one. Its peers' own notices may still
+          // be on the way, and it must not use what it owns as current
+          // before asking what stand-ins changed (#1564).
+          ipc_manager->NoteRejoinNotice();
+        }
         ipc_manager->SetAlive(pq.target_node_id);
         last_dead_reprobe_.erase(pq.target_node_id);
       }

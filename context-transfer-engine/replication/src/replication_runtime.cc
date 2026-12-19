@@ -32,10 +32,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   auto &fields = task.template Cast<clio::run::admin::CreatePoolFields>();
   config_ = fields->GetParamsAs<ReplicationConfig>();
   interposer_next_pool_ = config_.next_pool_id_;  // base forwarding target
-  if (!config_.next_pool_id_.IsNull()) {
-    core_client_ =
-        std::make_unique<clio::cte::core::Client>(config_.next_pool_id_);
-  }
+  // Tasks may already be running here (see SharedClient).
+  core_client_.Set(CorePoolId());
+  self_client_.Set(pool_id_);
   // Async write-through (issue #886): spawn the periodic sweep that brings
   // replicas up to date with acked primaries. Fire-and-forget like the
   // core's periodic StatTargets/FlushMetadata drivers.
@@ -146,10 +145,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 }
 
 clio::cte::core::Client *Runtime::GetCoreClient() {
-  if (!core_client_) {
-    core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return core_client_.get();
+  return core_client_.Ensure(CorePoolId());
 }
 
 void Runtime::EnqueueReplication(const TagId &tag_id,
@@ -759,6 +755,17 @@ clio::run::TaskResume Runtime::GetBlob(
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
   }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   {
     auto *cte = GetCoreClient();
     std::string blob_name = task->blob_name_.str();
@@ -1137,6 +1144,17 @@ clio::run::TaskResume Runtime::GetBlobSize(
     CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
+  }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
   }
   {
     // A size is what a copy of the blob is built from (#1164): after a

@@ -34,6 +34,24 @@ namespace clio::run::bdev {
 
 namespace {
 
+/**
+ * Log which I/O backend a new bdev file uses, and warn when it is not the one
+ * the build prefers (#1569): a fallback changes performance, not results, so
+ * nothing else would show it.
+ * @param file_path the backing file
+ * @param backend the backend that opened it
+ */
+void LogIoBackend(const std::string &file_path, ctp::AsyncIoBackend backend) {
+  HLOG(kInfo, "bdev {}: I/O through {}", file_path,
+       ctp::AsyncIoFactory::BackendName(backend));
+  const int uring_error = ctp::AsyncIoFactory::IoUringError();
+  if (uring_error != 0) {
+    HLOG(kWarning, "bdev {}: io_uring is unavailable here ({}); using {}",
+         file_path, std::strerror(uring_error),
+         ctp::AsyncIoFactory::BackendName(backend));
+  }
+}
+
 // Open `file_path` through the best AsyncIO backend that actually works at
 // runtime. AsyncIoFactory's kDefault selects the preferred backend at *compile*
 // time (NIXL > io_uring > libaio > POSIX), but a backend can be compiled in yet
@@ -96,18 +114,25 @@ std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
   if (use_posix) {
     auto pio = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
     if (pio && pio->Open(file_path, flags, 0644)) {
+      if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kPosixAio);
       return pio;
     }
   }
   auto io = ctp::AsyncIoFactory::Get(io_depth);
   if (io && io->Open(file_path, flags, 0644)) {
+    if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kDefault);
     return io;
   }
+  const int error = errno;
   // Preferred backend is unusable in this environment. IoUringAsyncIO::Open()
   // closes any fds it opened before returning false, so it is safe to discard
   // it and retry with POSIX AIO.
   io = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
   if (io && io->Open(file_path, flags, 0644)) {
+    HLOG(kWarning, "bdev {}: {} could not open it ({}); using POSIX AIO",
+         file_path,
+         ctp::AsyncIoFactory::BackendName(ctp::AsyncIoBackend::kDefault),
+         std::strerror(error));
     return io;
   }
   return nullptr;

@@ -88,7 +88,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   config_ = fields->GetParamsAs<WtcConfig>();
   OpenSharerLog();
   interposer_next_pool_ = config_.next_pool_id_;
-  next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
+  next_client_.Set(CorePoolId());
   PublishLocator();
   if (!config_.data_pool_.IsNull() && !config_.md_only_ &&
       config_.data_capacity_ > 0) {
@@ -295,10 +295,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 // ===========================================================================
 
 clio::cte::core::Client *Runtime::Next() {
-  if (!next_client_) {
-    next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return next_client_.get();
+  return next_client_.Ensure(CorePoolId());
 }
 
 clio::run::u32 Runtime::SelfNode() const {

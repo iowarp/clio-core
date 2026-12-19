@@ -48,6 +48,7 @@
 
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
@@ -695,7 +696,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::cte::core::wtc::Locator *locator_ = nullptr;
   /** Blocks leased from the data_pool RAM bdev (returned at Destroy). */
   std::vector<clio::run::bdev::Block> leased_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
+  clio::cte::core::SharedClient next_client_;
   /** Batches staged or in flight (the chain-read fence reads it as "a
    *  flush is landing"); incremented before a batch checks for readers. */
   std::atomic<int> flush_active_{0};
