@@ -361,6 +361,24 @@ class SystemInfo {
 
   CTP_DLL static bool IsProcessAlive(int pid);
 
+  /**
+   * Will process `pid` never run again? Unlike !IsProcessAlive, true also for a
+   * zombie (ended, but its parent has not waited for it) and, given
+   * `seen_ticks`, for a pid that now names a later process. False while any
+   * thread is left, even if the main one has ended.
+   * @param pid the process
+   * @param seen_ticks a GetBootTicks() value from when the process was known to
+   * have existed; 0 = no such check
+   * @return true when it is gone. Off Linux, only what IsProcessAlive can tell.
+   */
+  CTP_DLL static bool IsProcessGone(int pid, unsigned long long seen_ticks = 0);
+
+  /**
+   * Time since boot in the clock ticks /proc uses for process start times.
+   * @return the ticks; 0 off Linux
+   */
+  CTP_DLL static unsigned long long GetBootTicks();
+
   /** Local hostname (best-effort, empty on failure). */
   CTP_DLL static std::string GetHostname();
 
