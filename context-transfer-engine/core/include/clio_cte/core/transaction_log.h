@@ -403,10 +403,10 @@ class TransactionLog {
     if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
-    if (is_new && ofs_.is_open()) {
-      WriteMagic();
-      dirty_ = true;  // the new file's magic (and name) are not durable yet
-    }
+    if (is_new && ofs_.is_open()) WriteMagic();
+    // Nothing here is known to be durable yet: not a new file's magic and
+    // name, nor the records of a runtime that was killed before its last sync.
+    if (ofs_.is_open()) dirty_ = true;
   }
 
   /**
@@ -871,6 +871,12 @@ class TransactionLog {
     if (ok) return true;
     std::lock_guard<std::mutex> lk(mu_);
     return SyncFailedLocked(false);
+  }
+
+  /** @return true while some record may not be durable: Sync() will fsync. */
+  bool NeedsSync() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ofs_.is_open() && dirty_;
   }
 
   /** @return true once a write or fsync of this log has failed (sticky). */

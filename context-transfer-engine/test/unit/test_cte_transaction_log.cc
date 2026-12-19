@@ -794,4 +794,31 @@ TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
   TxnRemove(path);
 }
 
+TEST_CASE("TransactionLog - a reopened log is synced before it counts",
+          "[cte][txnlog]") {
+  // The records of a killed runtime may sit in the page cache only. The next
+  // one replays them, so its first Sync() must really sync: it used to find
+  // nothing new written and report them durable.
+  std::string path = TxnTempFile("txn_reopen_sync");
+  TxnRemove(path);
+  TxnCreateTag txn;
+  txn.tag_name_ = "t";
+  txn.tag_major_ = 1;
+  txn.tag_minor_ = 2;
+  {
+    TransactionLog killed;
+    killed.Open(path, 4096);
+    killed.Log(TxnType::kCreateTag, txn);
+    REQUIRE(killed.NeedsSync());
+  }
+  TransactionLog log;
+  log.Open(path, 4096);
+  REQUIRE(log.Load().size() == 1);
+  REQUIRE(log.NeedsSync());
+  REQUIRE(log.Sync());
+  REQUIRE_FALSE(log.NeedsSync());
+  log.Close();
+  TxnRemove(path);
+}
+
 SIMPLE_TEST_MAIN()
