@@ -565,21 +565,21 @@ def t_owed_survives_failed_overwrite(ctx):
               f'size={MiB} words={want})')
 
 
-def _owned_pages(ctx, name, size, seed):
+def _owned_pages(ctx, name, size, seed, first_page=True):
   """A fsynced file with at least two pages owned by a node that holds
-  neither its names nor its inode. Returns (path, tag, node, pages)."""
-  n = len(ctx.hosts)
-  _, path, free = next(_clear_paths(ctx, name, 'o', 48), (0, None, None))
-  if not free:
-    raise TestUnsupported('no file path left an owner clear of it')
-  ctx.ok(0, 'mkdir', path=path.rsplit('/', 1)[0])
-  ctx.ok(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
-         timeout=600)
-  ino = _ino(ctx, 0, path)
-  mine = [p for p in range(size // MiB) if page_owner(ino, p, n) == free[0]]
-  if len(mine) < 2:
-    raise TestUnsupported(f'node{free[0]} owns only {len(mine)} pages')
-  return path, f'{ino >> 32}.{ino & 0xffffffff}', free[0], mine
+  neither its names nor its inode; with `first_page` False, page 0 is not one
+  of them. Returns (path, tag, node, pages)."""
+  n, why = len(ctx.hosts), 'no file path left an owner clear of it'
+  for _, path, free in _clear_paths(ctx, name, 'o', 48):
+    ctx.ok(0, 'mkdir', path=path.rsplit('/', 1)[0])
+    ctx.ok(0, 'write_file', path=path, size=size, seed=seed, fsync=True,
+           timeout=600)
+    ino = _ino(ctx, 0, path)
+    mine = [p for p in range(size // MiB) if page_owner(ino, p, n) == free[0]]
+    if len(mine) >= 2 and (first_page or 0 not in mine):
+      return path, f'{ino >> 32}.{ino & 0xffffffff}', free[0], mine
+    why = f'node{free[0]} owns pages {mine}'
+  raise TestUnsupported(why)
 
 
 def _logged(ctx, host, pat):
@@ -588,13 +588,31 @@ def _logged(ctx, host, pat):
   return int(sh(host, f'grep -cE "{pat}" {log}')[1].strip() or 0)
 
 
-def _restart(ctx, i):
-  """SIGKILL node i's runtime, start it again and mount."""
+def _rejoins(ctx):
+  """How often each node marked another one alive again, by host."""
+  return {h: _logged(ctx, h, 'REJOINED, marking alive') for h in ctx.hosts}
+
+
+def _await_rejoin(ctx, v, before):
+  """Wait until every node took node v, cut off since `before` (_rejoins()),
+  back, and v one of them. A node that still holds v dead sends its writes to
+  the stand-in, and those are newer than what v has."""
+  t0 = time.time()
+  while any(k == before[h] for h, k in _rejoins(ctx).items()):
+    ctx.check(time.time() - t0 < 60, f'node{v} did not rejoin within 60 s')
+    time.sleep(0.5)
+
+
+def _restart(ctx, i, started=None):
+  """SIGKILL node i's runtime, start it again and mount. `started` is called
+  between the two."""
   h = ctx.hosts[i]
   ctx.cl.kill_fuse(h)
   ctx.cl.kill_runtime(h)
   ctx.cl.start_runtime(h)
   ctx.check(ctx.cl.runtime_up(h), f'{h}: the runtime did not restart')
+  if started is not None:
+    started()
   ctx.check(ctx.cl.mount(h), f'{h}: remount failed')
   ctx.cl.agents.pop(h, None)
 
@@ -606,11 +624,13 @@ def _late_handback(ctx, name, restart=None, marks=None):
   owns wait on its stand-in. The split heals, but those hand-backs are held
   on their way. Meanwhile node0 truncates and rewrites all three files with
   fsync. Then the old hand-backs arrive, looking younger than they are by
-  the time they were held: none may land. `restart` names the node to kill
-  before they arrive: 'owner' or 'standin'. `marks` makes the owner forget
-  its own changes as early as it may, and fills that memory."""
+  the time they were held: none may land. Page 0 is never among them: a
+  truncate reads its size, so it waits for that hand-back. `restart` names
+  the node to kill before they arrive: 'owner' or 'standin'. `marks` makes
+  the owner forget its own changes as early as it may, and fills that
+  memory."""
   cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
-  path, tag, v, mine = _owned_pages(ctx, name, size, 70)
+  path, tag, v, mine = _owned_pages(ctx, name, size, 70, False)
   vh, page = ctx.hosts[v], mine[-1]
   files = [path, path + '_cut', path + '_gone']
   if marks is not None:
@@ -630,13 +650,13 @@ def _late_handback(ctx, name, restart=None, marks=None):
              timeout=600)
       ino = _ino(ctx, 0, f)
       own = [p for p in range(size // MiB) if page_owner(ino, p, n) == v]
-      if own:
+      if own and 0 not in own:
         files[k] = f
         pages.append(own)
         break
       ctx.ok(0, 'unlink', path=f)
     ctx.check(len(pages) == k + 1, f'no file with a page on node{v}')
-  rejoins = _logged(ctx, vh, 'REJOINED, marking alive')
+  rejoins = _rejoins(ctx)
   _split(ctx, v)
   try:
     _overwrite_during_split(ctx, files[0], size, 79)
@@ -648,9 +668,10 @@ def _late_handback(ctx, name, restart=None, marks=None):
     parallel(cl.heal, cl.hosts)
   t0 = time.time()
   try:
-    while _logged(ctx, vh, 'REJOINED, marking alive') == rejoins:
-      ctx.check(time.time() - t0 < 60, f'node{v} did not rejoin within 60 s')
-      time.sleep(0.5)
+    _await_rejoin(ctx, v, rejoins)
+    # Grown first, the emptied file's pages are deleted again by the rewrite.
+    # Written to as they are, its parts of a page would wait for the delete.
+    ctx.ok(0, 'truncate', path=files[2], size=size, timeout=600)
     for f in files:
       ctx.ok(0, 'write_file', path=f, size=size, seed=88, fsync=True,
              timeout=600)
@@ -661,7 +682,9 @@ def _late_handback(ctx, name, restart=None, marks=None):
     ctx.metrics['held'] = _logged(ctx, vh, 'test hook holds back')
     ctx.check(ctx.metrics['held'] > 0, 'no hand-back was held')
     if restart is not None:
-      _restart(ctx, v if restart == 'owner' else (v + 1) % n)
+      # The filesystem may itself need a hand-back to come up: let them go.
+      _restart(ctx, v if restart == 'owner' else (v + 1) % n,
+               lambda: cl.hold_pushes(vh, []))
   finally:
     cl.hold_pushes(vh, [])
   time.sleep(5)
@@ -873,17 +896,14 @@ def t_partial_write_waits(ctx):
   cl, size = ctx.cl, 2 * SIZE
   path, tag, v, mine = _owned_pages(ctx, 'pw', size, 70)
   vh, out = ctx.hosts[v], {}
-  rejoins = _logged(ctx, vh, 'REJOINED, marking alive')
+  rejoins = _rejoins(ctx)
   _split(ctx, v)
   try:
     _overwrite_during_split(ctx, path, size, 79)
     cl.hold_pushes(vh, ['write'])
   finally:
     parallel(cl.heal, cl.hosts)
-  t0 = time.time()
-  while _logged(ctx, vh, 'REJOINED, marking alive') == rejoins:
-    ctx.check(time.time() - t0 < 60, f'node{v} did not rejoin within 60 s')
-    time.sleep(0.5)
+  _await_rejoin(ctx, v, rejoins)
   t = threading.Thread(target=_puts, args=(ctx, v, tag, mine[0], 2000, out))
   t.start()
   time.sleep(6)
