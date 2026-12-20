@@ -912,14 +912,20 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     // A corrupt record that slips past the bounds checks must not take the
     // daemon down silently before it binds its port (#725): report it and
     // start with whatever was restored.
+    // The snapshot and the WAL are restored separately: a snapshot that
+    // fails part-way must not keep any WAL record from replaying (#1616).
     try {
       RestoreMetadataFromLog();
-      ReplayTransactionLogs();
     } catch (const std::exception &e) {
       HLOG(kError,
-           "CTE restart: metadata restore under {} failed ({}); continuing "
-           "with the state restored so far. Move the metadata log aside to "
-           "start clean.",
+           "CTE restart: metadata snapshot under {} failed ({}); replaying "
+           "the WAL onto the state restored so far",
+           config_.performance_.metadata_log_path_, e.what());
+    }
+    try {
+      ReplayTransactionLogs();
+    } catch (const std::exception &e) {
+      HLOG(kError, "CTE restart: WAL replay under {} failed ({})",
            config_.performance_.metadata_log_path_, e.what());
     }
     BindRestoredNames();
@@ -8994,6 +9000,69 @@ void Runtime::LogRestoreLoss(const char *what) {
   restore_lost_bytes_ = 0;
 }
 
+/**
+ * Apply one WAL record during replay.
+ * @param rec the record
+ * @param max_minor highest tag minor seen so far (raised by tag records)
+ * @param tags_replayed count of tag records applied
+ * @param blobs_replayed count of blob records applied
+ */
+void Runtime::ApplyWalRecord(const WalRecord &rec, clio::run::u32 &max_minor,
+                             clio::run::u32 &tags_replayed,
+                             clio::run::u32 &blobs_replayed) {
+  switch (rec.type_) {
+    case TxnType::kCreateTag:
+      ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
+      break;
+    case TxnType::kDelTag:
+      ApplyWalDelTag(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kSetTagIdentity:
+      ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kBindName:
+    case TxnType::kUnbindName:
+      ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
+      ++tags_replayed;
+      break;
+    case TxnType::kNameVersion:
+      ApplyWalNameVersion(rec.payload_);
+      break;
+    case TxnType::kSetTagXattr:
+      ApplyWalTagXattr(rec.payload_, false);
+      break;
+    case TxnType::kDelTagXattr:
+      ApplyWalTagXattr(rec.payload_, true);
+      break;
+    case TxnType::kCreateNewBlob:
+      ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlob:
+      ApplyWalExtendBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlobTail:
+      ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendReplica:
+      ApplyWalExtendReplica(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kClearBlob:
+      ApplyWalClearBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobTransform:
+      ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobDroppable:
+      ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kDelBlob:
+      ApplyWalDelBlob(rec.payload_, blobs_replayed);
+      break;
+    default:
+      break;
+  }
+}
+
 void Runtime::ReplayTransactionLogs() {
   restore_lost_blobs_ = 0;
   restore_lost_bytes_ = 0;
@@ -9043,59 +9112,22 @@ void Runtime::ReplayTransactionLogs() {
   clio::run::u32 max_minor = next_tag_id_minor_.load();
   clio::run::u64 max_seq = 0;
 
+  clio::run::u64 bad_records = 0;
   for (const WalRecord &rec : all) {
     if (rec.seq_ > max_seq) max_seq = rec.seq_;
-    switch (rec.type_) {
-      case TxnType::kCreateTag:
-        ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
-        break;
-      case TxnType::kDelTag:
-        ApplyWalDelTag(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kSetTagIdentity:
-        ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kBindName:
-      case TxnType::kUnbindName:
-        ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
-        ++tags_replayed;
-        break;
-      case TxnType::kNameVersion:
-        ApplyWalNameVersion(rec.payload_);
-        break;
-      case TxnType::kSetTagXattr:
-        ApplyWalTagXattr(rec.payload_, false);
-        break;
-      case TxnType::kDelTagXattr:
-        ApplyWalTagXattr(rec.payload_, true);
-        break;
-      case TxnType::kCreateNewBlob:
-        ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendBlob:
-        ApplyWalExtendBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendBlobTail:
-        ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendReplica:
-        ApplyWalExtendReplica(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kClearBlob:
-        ApplyWalClearBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobTransform:
-        ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobDroppable:
-        ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kDelBlob:
-        ApplyWalDelBlob(rec.payload_, blobs_replayed);
-        break;
-      default:
-        break;
+    // Load already ends each shard at its first record that does not decode;
+    // a record that still fails here costs only itself (#1616).
+    try {
+      ApplyWalRecord(rec, max_minor, tags_replayed, blobs_replayed);
+    } catch (const std::exception &e) {
+      ++bad_records;
+      HLOG(kError, "CTE WAL replay: record seq {} type {} not applied ({})",
+           rec.seq_, static_cast<int>(rec.type_), e.what());
     }
+  }
+  if (bad_records != 0) {
+    HLOG(kError, "CTE WAL replay: {} of {} records not applied", bad_records,
+         all.size());
   }
 
   // Phase 3: Recompute tag total_size_ from surviving blob bytes.
