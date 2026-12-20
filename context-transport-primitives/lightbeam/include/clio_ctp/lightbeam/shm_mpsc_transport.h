@@ -213,6 +213,9 @@ static constexpr double kShmMpscLivenessUs = 50'000.0;  // 50 ms
 // may be a runtime worker answering a client that is gone.
 static constexpr double kShmMpscFirstLivenessUs = 1'000.0;  // 1 ms
 
+// A transfer that a live process has held for this long is reported, once.
+static constexpr double kShmMpscReportUs = 5'000'000.0;  // 5 s
+
 class ShmMpscTransport {
  public:
   ctp::ipc::PosixShmMmap backend_;
@@ -255,6 +258,8 @@ class ShmMpscTransport {
     ctp::u64 xfer_id = 0;
     ctp::u64 seen_ticks = 0;
     ctp::Timepoint checked;
+    ctp::Timepoint since;   // first seen unpublished
+    bool reported = false;  // ReportStall has logged it
   };
   Stall stall_;
   ctp::Timepoint conns_checked_;  // last DropDeadConns pass
@@ -763,6 +768,8 @@ class ShmMpscTransport {
       stall_.xfer_id = id;
       stall_.seen_ticks = 0;
       stall_.checked.Now();
+      stall_.since = stall_.checked;
+      stall_.reported = false;
       return false;
     }
     if (stall_.seen_ticks == 0) {
@@ -770,10 +777,27 @@ class ShmMpscTransport {
     }
     if (Elapsed(stall_.checked) < kShmMpscLivenessUs) return false;
     stall_.checked.Now();
+    if (!ctp::SystemInfo::IsProcessGone(OwnerPid(slot), stall_.seen_ticks)) {
+      ReportStall(OwnerPid(slot));
+      return false;
+    }
     // It may have published just before it ended, so look once more.
-    return ctp::SystemInfo::IsProcessGone(OwnerPid(slot),
-                                          stall_.seen_ticks) &&
-           !slot.ready_.load();
+    return !slot.ready_.load();
+  }
+
+  /**
+   * Consumer: name the live process that holds up the ring, once per transfer,
+   * so that it can be found and continued.
+   * @param pid the owner of the transfer at the head of the ring
+   */
+  void ReportStall(int pid) {
+    if (stall_.reported || Elapsed(stall_.since) < kShmMpscReportUs) return;
+    stall_.reported = true;
+    HLOG(kWarning,
+         "[ShmMpsc] process {} began a transfer in '{}' {} ms ago and has not "
+         "finished it. Is it stopped (SIGSTOP, a debugger)? Messages behind "
+         "it wait until it continues or ends.",
+         pid, name_, Elapsed(stall_.since) / 1000.0);
   }
 
   /** Consumer: forget the half-received messages of process `pid`. */
