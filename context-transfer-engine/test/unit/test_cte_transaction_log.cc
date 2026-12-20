@@ -763,4 +763,35 @@ TEST_CASE("TransactionLog - a record that does not decode ends the shard",
 }
 
 
+TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_cut_cap");
+  TxnRemove(path);
+  auto copies = [&path]() {
+    size_t n = 0;
+    const std::string prefix = fs::path(path).filename().string() + ".bad.";
+    for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+      if (e.path().filename().string().rfind(prefix, 0) == 0) ++n;
+    }
+    return n;
+  };
+  for (int round = 0; round < 6; ++round) {
+    {
+      TransactionLog log;
+      log.Open(path, 1 << 20);  // cuts the previous round's zeros
+      TxnLogTags(log, round, 1);
+      log.Close();
+    }
+    TxnAppendZeros(path, 100);
+  }
+  REQUIRE(copies() == 3);
+  for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+    if (e.path().string().rfind(path + ".bad.", 0) == 0) TxnRemove(e.path().string());
+  }
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  REQUIRE(reader.LoadChecked().records.size() == 6);
+  TxnRemove(path);
+}
+
 SIMPLE_TEST_MAIN()

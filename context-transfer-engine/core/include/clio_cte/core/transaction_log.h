@@ -304,6 +304,7 @@ struct WalRecord {
   TxnType type_;
   clio::run::u64 seq_;
   std::vector<char> payload_;
+  int shard_ = -1; /**< replay's index of the shard file it came from */
 };
 
 /**
@@ -426,6 +427,7 @@ class TransactionLog {
     std::error_code copy_ec, cut_ec;
     fs::copy_file(file_path_, kept, fs::copy_options::overwrite_existing,
                   copy_ec);
+    PruneBadCopies();
     fs::resize_file(file_path_, res.valid_end, cut_ec);
     if (cut_ec) {
       HLOG(kError,
@@ -437,6 +439,32 @@ class TransactionLog {
     FsyncPath(file_path_);
     HLOG(kError, "TransactionLog: cut {} to {} bytes; the file as it was is {}",
          file_path_, res.valid_end, copy_ec ? "not kept (copy failed)" : kept);
+  }
+
+  /** How many <shard>.bad.<offset> copies CutBadTail keeps per shard. */
+  static constexpr size_t kMaxBadCopies = 3;
+
+  /** Remove all but the newest kMaxBadCopies copies of this shard's cut
+   *  tails, so repeated cuts cannot fill the disk. */
+  void PruneBadCopies() const {
+    namespace fs = std::filesystem;
+    const fs::path shard(file_path_);
+    const std::string prefix = shard.filename().string() + ".bad.";
+    std::vector<std::pair<fs::file_time_type, fs::path>> copies;
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(shard.parent_path(), ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.compare(0, prefix.size(), prefix) != 0) continue;
+      std::error_code tec;
+      copies.emplace_back(fs::last_write_time(e.path(), tec), e.path());
+    }
+    if (copies.size() <= kMaxBadCopies) return;
+    std::sort(copies.begin(), copies.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (size_t i = kMaxBadCopies; i < copies.size(); ++i) {
+      std::error_code rec;
+      fs::remove(copies[i].second, rec);
+    }
   }
 
   /**

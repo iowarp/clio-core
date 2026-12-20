@@ -9086,21 +9086,30 @@ void Runtime::ReplayTransactionLogs() {
   // the merged list by seq recovers the actual order the records were
   // written in, independent of which shard each one landed in.
   std::vector<WalRecord> all;
+  std::vector<std::string> shard_paths;  // index = WalRecord::shard_
   for (size_t i = 0;; ++i) {
     std::string p = log_path + ".tag." + std::to_string(i);
     if (!std::filesystem::exists(p)) break;
     TransactionLog loader;
     loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
+    for (auto &rec : loader.Load()) {
+      rec.shard_ = static_cast<int>(shard_paths.size());
+      all.push_back(std::move(rec));
+    }
     loader.Close();
+    shard_paths.push_back(p);
   }
   for (size_t i = 0;; ++i) {
     std::string p = log_path + ".blob." + std::to_string(i);
     if (!std::filesystem::exists(p)) break;
     TransactionLog loader;
     loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
+    for (auto &rec : loader.Load()) {
+      rec.shard_ = static_cast<int>(shard_paths.size());
+      all.push_back(std::move(rec));
+    }
     loader.Close();
+    shard_paths.push_back(p);
   }
   std::stable_sort(all.begin(), all.end(),
                    [](const WalRecord &a, const WalRecord &b) {
@@ -9112,22 +9121,39 @@ void Runtime::ReplayTransactionLogs() {
   clio::run::u32 max_minor = next_tag_id_minor_.load();
   clio::run::u64 max_seq = 0;
 
-  clio::run::u64 bad_records = 0;
+  // Load ends each shard at its first record that does not decode. A record
+  // that decodes but fails to apply ends its shard the same way: applying the
+  // shard's later records without it could build a state that never existed
+  // (a delete without its create). Other shards replay on (#1616).
+  std::vector<clio::run::u64> skipped(shard_paths.size(), 0);
+  std::vector<bool> stopped(shard_paths.size(), false);
   for (const WalRecord &rec : all) {
     if (rec.seq_ > max_seq) max_seq = rec.seq_;
-    // Load already ends each shard at its first record that does not decode;
-    // a record that still fails here costs only itself (#1616).
+    const bool has_shard =
+        rec.shard_ >= 0 && static_cast<size_t>(rec.shard_) < stopped.size();
+    if (has_shard && stopped[rec.shard_]) {
+      ++skipped[rec.shard_];
+      continue;
+    }
     try {
       ApplyWalRecord(rec, max_minor, tags_replayed, blobs_replayed);
     } catch (const std::exception &e) {
-      ++bad_records;
-      HLOG(kError, "CTE WAL replay: record seq {} type {} not applied ({})",
-           rec.seq_, static_cast<int>(rec.type_), e.what());
+      HLOG(kError,
+           "CTE WAL replay: {}: record seq {} type {} failed to apply ({}); "
+           "this shard ends here",
+           has_shard ? shard_paths[rec.shard_] : std::string("?"), rec.seq_,
+           static_cast<int>(rec.type_), e.what());
+      if (has_shard) {
+        stopped[rec.shard_] = true;
+        ++skipped[rec.shard_];
+      }
     }
   }
-  if (bad_records != 0) {
-    HLOG(kError, "CTE WAL replay: {} of {} records not applied", bad_records,
-         all.size());
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (stopped[i]) {
+      HLOG(kError, "CTE WAL replay: {}: {} records from the failed one on "
+           "not applied", shard_paths[i], skipped[i]);
+    }
   }
 
   // Phase 3: Recompute tag total_size_ from surviving blob bytes.
