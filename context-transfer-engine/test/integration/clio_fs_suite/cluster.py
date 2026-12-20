@@ -654,8 +654,9 @@ compose:
   def wipe(self, host):
     """Remove all node-local state (storage, WAL, memfd links)."""
     self.force_unmount(host)
-    sh(host, f'pkill -9 -u $USER -f "[c]lio_cte_fuse" ; '
-             f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
+    self.signal_recorded(host, 'fuse', 'KILL')
+    self.signal_recorded(host, 'runtime', 'KILL')
+    sh(host, f'sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
              f'{self.local_root}/conf {self.local_root}/test_partition '
              f'{self.local_root}/test_replace; '
@@ -705,8 +706,8 @@ compose:
     # (nohup on the wrapper: SIGHUP stays ignored for clio_run, as before.)
     inner = (f'{self.env_prefix()} {self._gdb("runtime")}'
              f'{self.bin_dir}/clio_run {args} --no-viz </dev/null '
-             f'>>{log} 2>&1; echo "=== $(date) clio_run exited rc=$?" '
-             f'>>{log}')
+             f'>>{log} 2>&1 & echo $! > {self.pid_file("runtime")}; wait $!; '
+             f'echo "=== $(date) clio_run exited rc=$?" >>{log}')
     cmd = f'nohup sh -c {shlex.quote(inner)} </dev/null >/dev/null 2>&1 &'
     sh(host, f'echo "=== {time.ctime()} clio_run {args}" >> {log}; {cmd}')
 
@@ -735,11 +736,45 @@ compose:
       time.sleep(1)
     return False
 
+  # Daemons are signalled only by the PIDs this cluster recorded when it
+  # started them. Other agents and users run clio daemons as the same user on
+  # the same nodes; matching by process name killed theirs.
+  _PID_NEEDLE = {'runtime': 'clio_run', 'fuse': 'clio_cte_fuse'}
+
+  def pid_file(self, what):
+    """Node-local file holding the PID of this cluster's `what` daemon.
+    @param what 'runtime' or 'fuse'
+    @return its path under local_root"""
+    return f'{self.local_root}/{what}.pid'
+
+  def recorded_pids(self, host, what):
+    """The recorded PID of `what` on host, if that process is still ours.
+    The PID is checked against /proc/<pid>/cmdline (binary and, for FUSE,
+    this cluster's mount point) so a recycled PID is never signalled.
+    @param host node name
+    @param what 'runtime' or 'fuse'
+    @return [pid] or []"""
+    needle = self._PID_NEEDLE[what]
+    if what == 'fuse':
+      needle = self.mnt
+    rc, out = sh(host, f'p=$(cat {self.pid_file(what)} 2>/dev/null); '
+                       f'[ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline '
+                       f'2>/dev/null | grep -qF -- {shlex.quote(needle)} && '
+                       f'echo $p')
+    return [int(x) for x in out.split()] if rc == 0 and out.strip() else []
+
+  def signal_recorded(self, host, what, sig):
+    """Send `sig` to this cluster's `what` daemon on host, if it runs.
+    @param host node name
+    @param what 'runtime' or 'fuse'
+    @param sig signal name, e.g. 'KILL' or 'TERM'"""
+    for pid in self.recorded_pids(host, what):
+      sh(host, f'kill -{sig} {pid}')
+
   def runtime_pid(self, host):
     if self.runtime == 'embedded':
       return self.fuse_pid(host)
-    rc, out = sh(host, 'pgrep -u $USER -f "^[^ ]*[c]lio_run (start|restart)"')
-    return [int(x) for x in out.split()] if rc == 0 else []
+    return self.recorded_pids(host, 'runtime')
 
   def stop_runtime(self, host, timeout=60):
     """Graceful `clio_run stop`; falls back to SIGKILL after timeout."""
@@ -835,11 +870,11 @@ compose:
     ("Failed to initialize Clio runtime") while runtime_up() saw the dying
     process's socket and reported the node up (reliability6)."""
     if self.runtime == 'embedded':
-      sh(host, f'pkill -{sig} -u $USER -f "[c]lio_cte_fuse"')
+      self.signal_recorded(host, 'fuse', sig)
       if sig == 'KILL':
         self.force_unmount(host)
       return
-    sh(host, f'pkill -{sig} -u $USER -f "[c]lio_run (start|restart)"')
+    self.signal_recorded(host, 'runtime', sig)
     if sig != 'KILL':
       return
     t0 = time.time()
@@ -874,7 +909,7 @@ compose:
              f' {self.env_prefix()}{embed} nohup {self._gdb("fuse")}'
              f'{self.bin_dir}/clio_cte_fuse '
              f'{self.mnt} -f {os.environ.get("CLIO_SUITE_FUSE_ARGS", "")} '
-             f'</dev/null >>{log} 2>&1 &')
+             f'</dev/null >>{log} 2>&1 & echo $! > {self.pid_file("fuse")}')
 
   def _wait_mount(self, host, timeout):
     """Wait until host's mount answers stat."""
@@ -889,8 +924,7 @@ compose:
     return False
 
   def fuse_pid(self, host):
-    rc, out = sh(host, 'pgrep -u $USER -f "[c]lio_cte_fuse"')
-    return [int(x) for x in out.split()] if rc == 0 else []
+    return self.recorded_pids(host, 'fuse')
 
   def force_unmount(self, host):
     """Abort the FUSE connection (unsticks D-state callers), lazy-unmount."""
@@ -908,10 +942,10 @@ compose:
       time.sleep(0.5)
     if self.fuse_pid(host):
       self.force_unmount(host)
-      sh(host, 'pkill -9 -u $USER -f "[c]lio_cte_fuse"')
+      self.signal_recorded(host, 'fuse', 'KILL')
 
   def kill_fuse(self, host):
-    sh(host, 'pkill -9 -u $USER -f "[c]lio_cte_fuse"')
+    self.signal_recorded(host, 'fuse', 'KILL')
     self.force_unmount(host)
 
   # -- agents --------------------------------------------------------------
@@ -1017,7 +1051,7 @@ compose:
       parallel(self.stop_runtime, self.hosts)
     else:
       parallel(self.kill_runtime, self.hosts)
-    parallel(lambda h: sh(h, 'pkill -9 -u $USER -f "[c]lio_run"'), self.hosts)
+    parallel(lambda h: self.signal_recorded(h, 'runtime', 'KILL'), self.hosts)
 
   def health(self):
     """Return {host: problem} for nodes whose mount or daemon is not OK."""
