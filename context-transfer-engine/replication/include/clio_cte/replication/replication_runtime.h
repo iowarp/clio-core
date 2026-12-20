@@ -451,6 +451,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
                      std::pair<std::chrono::steady_clock::time_point,
                                clio::run::u64>>
       remirror_backoff_;
+  /**
+   * @param owner the blob's owner container
+   * @param tag   the blob's tag
+   * @param name  the blob's name
+   * @return whether this node changed the blob as `owner`'s stand-in and
+   *         has not handed that change back yet (takes handoff_mu_)
+   */
+  bool HoldsChangeFor(clio::run::u32 owner, const TagId &tag,
+                      const std::string &name);
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);

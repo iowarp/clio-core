@@ -255,6 +255,15 @@ void Runtime::NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
              std::chrono::milliseconds(bo.second);
 }
 
+bool Runtime::HoldsChangeFor(clio::run::u32 owner, const TagId &tag,
+                             const std::string &name) {
+  const std::string key = std::to_string(tag.major_) + "." +
+                          std::to_string(tag.minor_) + "." + name;
+  std::lock_guard<std::mutex> g(handoff_mu_);
+  auto it = handoff_.find(owner);
+  return it != handoff_.end() && it->second.count(key) != 0;
+}
+
 void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
                            const std::string &name) {
   std::lock_guard<std::mutex> g(remirror_mu_);
@@ -392,6 +401,13 @@ clio::run::TaskResume Runtime::PutBlob(
     // write routed here because the owner is down (failover).
     const bool failover =
         (task->context_.op_flags_ & Context::kShadowCopy) == 0;
+    if (!failover && HoldsChangeFor(owner, tag, name)) {
+      // The owner re-copies its blob, but this node changed it as the
+      // owner's stand-in and has not handed that back yet: the copy is the
+      // older bytes. Refused; the owner tries again next sweep (#1592).
+      task->SetReturnCode(kHandoffBusyRc);
+      CLIO_CO_RETURN;
+    }
     if (!failover) {
       // A remote copy is ONE copy on this holder: no local replicas of it
       // (num_replicas protects the owner's devices). Running the write-
@@ -1019,8 +1035,14 @@ clio::run::TaskResume Runtime::HandoffSweep(
   }
   {
     // Copy holders that missed mirrors while down, now back: re-copy those
-    // blobs from this owner's primary.
-    auto todo = TakeDueRemirrors();
+    // blobs from this owner's primary -- once every stand-in's change has
+    // been handed back. Earlier, the primary may still be older than the
+    // holder's copy of a change it made as stand-in (#1592).
+    std::vector<std::pair<clio::run::u32,
+                          std::vector<std::pair<TagId, std::string>>>> todo;
+    if (!OwedRound() && !unsettled_.load(std::memory_order_acquire)) {
+      todo = TakeDueRemirrors();
+    }
     for (auto &hb : todo) {
       clio::run::u32 done = 0;
       for (auto &b : hb.second) {
