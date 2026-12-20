@@ -625,13 +625,15 @@ TEST_CASE("ShmMpsc - a client stopped after its claim", "[shm_mpsc][kill]") {
   REQUIRE(ok.load() == 19);
   std::vector<char> out;
   const double waited = MsOf([&] {
-    for (int i = 0; i < 2500; ++i) {  // past two checks of its owner
+    // Past many checks of its owner, until it is reported.
+    for (int i = 0; i < 2500 || (!srv.stall_.reported && i < 20000); ++i) {
       REQUIRE(srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) ==
               -EAGAIN);
       usleep(1000);
     }
   });
-  REQUIRE(waited > 2500);
+  REQUIRE(waited > ctp::lbm::kShmMpscReportUs / 1000);
+  REQUIRE(srv.stall_.reported);
   REQUIRE(srv.hdr_->xfer_id_head_.load() == 0);  // nothing was skipped
   kill(c.pid, SIGCONT);
   DrainAndVerify(&srv, 20, 100);
