@@ -733,9 +733,12 @@ void PhaseGapVerify() {
 /** Raw access to a filesystem's metadata blobs, past the store. */
 class RawMeta {
  public:
-  explicit RawMeta(const std::string &fs_name)
+  /** @param fs_name filesystem name; @param part its tag ("/meta",
+   *  "/journal" or "/data"). */
+  explicit RawMeta(const std::string &fs_name,
+                   const std::string &part = "/meta")
       : core_(Opts().core) {
-    auto f = core_.AsyncGetOrCreateTag(fs_name + "/meta",
+    auto f = core_.AsyncGetOrCreateTag(fs_name + part,
                                        clio::cte::core::TagId::GetNull(),
                                        clio::run::PoolQuery::Local());
     f.Wait();
@@ -771,6 +774,15 @@ class RawMeta {
                                 clio::run::PoolQuery::Local());
     f.Wait();
     CHK(f->GetReturnCode() == 0);
+  }
+  /** Delete every blob of the tag whose name is not in `keep`. */
+  void DropAllBut(const std::set<std::string> &keep) {
+    for (const auto &[name, bytes] : All()) {
+      if (keep.count(name) != 0) continue;
+      auto f = core_.AsyncDelBlob(tag_, name, clio::run::PoolQuery::Local());
+      f.Wait();
+      CHK(f->GetReturnCode() == 0);
+    }
   }
   static std::string SuperName(u32 slot) {
     return "super." + std::to_string(slot);
@@ -884,11 +896,11 @@ void PhaseBlank() {
     CHK(MountFs(f) == 0);
     CHK(List(f, sfs::kRootIno).empty());
     f.Unmount();
-    RawMeta raw(o.name);
-    for (const auto &[name, bytes] : raw.All()) {
-      if (name == RawMeta::SuperName(0)) raw.DropSuper(0);
-      if (name == RawMeta::SuperName(1)) raw.DropSuper(1);
-    }
+    // Leave what a format cut short before its superblock leaves: the
+    // root's first inode and directory block copies, nothing else.
+    RawMeta(o.name).DropAllBut({"i1.0", "d1.0.0"});
+    RawMeta(o.name, "/journal").DropAllBut({});
+    RawMeta(o.name, "/data").DropAllBut({});
   }
 }
 
