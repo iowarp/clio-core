@@ -712,10 +712,12 @@ def _put_page(ctx, i, tag, page, seed, size=MiB):
 
 
 def _append_page(ctx, i, path):
-  """Append 1 MiB to the file on node i and close it, without an fsync."""
+  """Append 1 MiB to the file on node i, without an fsync. Returns the open
+  handle: under the write-back profile a close fsyncs, and that would wait
+  for the flush the test holds."""
   h = ctx.ok(i, 'open', path=path, flags='wa')
   ctx.ok(i, 'fwrite', h=h, length=MiB, seed=90, timeout=600)
-  ctx.ok(i, 'close', h=h)
+  return h
 
 
 def _held_flush(ctx, name, holder, append=False):
@@ -732,11 +734,17 @@ def _held_flush(ctx, name, holder, append=False):
   writer = next(i for i in range(n) if i not in (v, late))
   if append:
     ctx.ok(0, 'truncate', path=path, size=page * MiB, timeout=600)
+    # Durable before the outage: else the rewrite's fsync rightly says EIO.
+    h = ctx.ok(0, 'open', path=path, flags='rw')
+    ctx.ok(0, 'fsync', h=h, timeout=600)
+    ctx.ok(0, 'close', h=h, timeout=600)
     size = (page + 1) * MiB
+
+  opened = []
 
   def old_write():
     if append:
-      _append_page(ctx, late, path)
+      opened.append(_append_page(ctx, late, path))
     else:
       _put_page(ctx, late, tag, page, 90)
 
@@ -773,6 +781,9 @@ def _held_flush(ctx, name, holder, append=False):
   finally:
     cl.hold_flushes(lh, False)
   time.sleep(10)
+  for h in opened:  # its own fsync may report the dropped append
+    ctx.metrics['append_close'] = \
+        str(ctx.call(late, 'close', h=h, timeout=600).get('err'))
   for i in range(n):
     ctx.call(i, 'drop_caches')
   ctx.metrics['converge_s'] = _converge(ctx, range(n), path, size, 88, 60)
