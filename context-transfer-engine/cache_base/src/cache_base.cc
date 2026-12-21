@@ -436,10 +436,21 @@ clio::run::TaskResume CacheBase::Monitor(
 
 clio::run::TaskResume CacheBase::Lock(std::string key) {
   CLIO_TASK_BODY_BEGIN
+  bool waiting = false;
   while (true) {
     {
       std::lock_guard<std::mutex> g(mu_);
-      if (busy_.insert(key).second) break;
+      if (shared_.count(key) == 0 && busy_.insert(key).second) {
+        if (waiting) {
+          auto it = want_x_.find(key);
+          if (--it->second == 0) want_x_.erase(it);
+        }
+        break;
+      }
+      if (!waiting) {
+        ++want_x_[key];
+        waiting = true;
+      }
     }
     CLIO_CO_AWAIT(clio::run::yield(kLockPollUs));
   }
@@ -450,6 +461,43 @@ clio::run::TaskResume CacheBase::Lock(std::string key) {
 void CacheBase::Unlock(const std::string &key) {
   std::lock_guard<std::mutex> g(mu_);
   busy_.erase(key);
+}
+
+clio::run::TaskResume CacheBase::LockShared(std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  while (true) {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      if (busy_.count(key) == 0 && want_x_.count(key) == 0) {
+        ++shared_[key];
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kLockPollUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void CacheBase::UnlockShared(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  auto it = shared_.find(key);
+  if (it != shared_.end() && --it->second == 0) shared_.erase(it);
+}
+
+bool CacheBase::CachedForRead(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  return entries_.count(key) != 0 && filling_.count(key) == 0;
+}
+
+bool CacheBase::ClaimFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  return filling_.insert(key).second;
+}
+
+void CacheBase::ReleaseFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  filling_.erase(key);
 }
 
 bool CacheBase::Cached(const std::string &key, clio::run::u64 *size) {
@@ -897,7 +945,8 @@ void CacheBase::RefillVictims(const std::string &keep, bool clean_only) {
   std::lock_guard<std::mutex> g(mu_);
   for (const auto &e : entries_) {
     if (clean_only && !e.second.dirty_.empty()) continue;
-    if (e.first != keep && busy_.count(e.first) == 0) {
+    if (e.first != keep && busy_.count(e.first) == 0 &&
+        shared_.count(e.first) == 0) {
       lru.emplace_back(e.second.last_ns_, e.first);
     }
   }
@@ -917,7 +966,7 @@ bool CacheBase::TakeVictim(const std::string &keep, bool clean_only,
     // The list is a snapshot: the copy may be gone, rewritten or in use.
     if (it == entries_.end() || k == keep) continue;
     if (clean_only && !it->second.dirty_.empty()) continue;
-    if (!busy_.insert(k).second) continue;
+    if (shared_.count(k) != 0 || !busy_.insert(k).second) continue;
     *size = it->second.size_;
     *key = std::move(k);
     return true;
@@ -2140,6 +2189,119 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::ReadVolatile(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<core::BlobRegion> regions;
+    core::ForEachBlobRegion(*task, [&regions](const core::BlobRegion &r) {
+      regions.push_back(r);
+      return true;
+    });
+    *rc = 0;
+    for (size_t i = 0; i < regions.size() && *rc == 0; ++i) {
+      auto get = vol_client_.AsyncGetBlob(
+          task->tag_id_, name.c_str(), regions[i].blob_off_, regions[i].size_,
+          task->flags_, regions[i].data_, clio::run::PoolQuery::Local(),
+          task->context_);
+      CLIO_CO_AWAIT(get);
+      *rc = get->GetReturnCode();
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::FillAfterMiss(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    // No fill while volatile is full of dirty copies: it would re-read
+    // the blob from persistent only to have the copy refused.
+    const bool full = EvictCleanOnly() && KnownFull(task->size_) &&
+                      no_clean_.load(std::memory_order_relaxed);
+    if (task->GetReturnCode() == 0 && !full && ShouldFill(key)) {
+      auto sz = pers_client_.AsyncGetBlobSize(task->tag_id_, name,
+                                              clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(sz);
+      if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
+        clio::run::u32 frc = 0;
+        CLIO_CO_AWAIT(FillFromPersistent(task->tag_id_, name, sz->size_,
+                                         &frc));
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::GetBlobShared(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key, bool *served) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    *served = false;
+    CLIO_CO_AWAIT(LockShared(key));
+    // Every change to a blob's copies holds the blob exclusively (Lock), so
+    // while it is held shared the copy, if any, is whole and current, and
+    // without one persistent holds the newest bytes. A copy being filled
+    // is not used until its fill checked the drop sequence.
+    if (CachedForRead(key)) {
+      clio::run::u32 rc = 1;
+      CLIO_CO_AWAIT(ReadVolatile(task, name, &rc));
+      if (rc == 0) {
+        Touch(key);
+        task->SetReturnCode(0);
+        *served = true;
+      }
+      // A copy that failed to serve is dropped under the exclusive path.
+    } else {
+      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
+                                  task.template Cast<clio::run::Task>()));
+      *served = true;
+      // One reader fills; the others keep reading through meanwhile.
+      if (task->GetReturnCode() == 0 && ClaimFill(key)) {
+        CLIO_CO_AWAIT(FillAfterMiss(task, name, key));
+        ReleaseFill(key);
+      }
+    }
+    UnlockShared(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::GetBlobLocked(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    CLIO_CO_AWAIT(Lock(key));
+    clio::run::u32 rc = 1;
+    if (Cached(key)) {
+      CLIO_CO_AWAIT(ReadVolatile(task, name, &rc));
+      if (rc == 0) {
+        Touch(key);
+        task->SetReturnCode(0);
+      } else {
+        // The copy failed to serve: flush what it holds, then read through.
+        CLIO_CO_AWAIT(Drop(key, true, &rc));
+        rc = 1;
+      }
+    }
+    if (rc != 0) {
+      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
+                                  task.template Cast<clio::run::Task>()));
+      CLIO_CO_AWAIT(FillAfterMiss(task, name, key));
+    }
+    Unlock(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::GetBlob(
     clio::run::shared_ptr<core::GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -2157,51 +2319,9 @@ clio::run::TaskResume CacheBase::GetBlob(
     }
     CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
-    CLIO_CO_AWAIT(Lock(key));
-    clio::run::u32 rc = 1;
-    if (Cached(key)) {
-      std::vector<core::BlobRegion> regions;
-      core::ForEachBlobRegion(*task, [&regions](const core::BlobRegion &r) {
-        regions.push_back(r);
-        return true;
-      });
-      rc = 0;
-      for (size_t i = 0; i < regions.size() && rc == 0; ++i) {
-        auto get = vol_client_.AsyncGetBlob(
-            task->tag_id_, name.c_str(), regions[i].blob_off_,
-            regions[i].size_, task->flags_, regions[i].data_,
-            clio::run::PoolQuery::Local(), task->context_);
-        CLIO_CO_AWAIT(get);
-        rc = get->GetReturnCode();
-      }
-      if (rc == 0) {
-        Touch(key);
-        task->SetReturnCode(0);
-      } else {
-        // The copy failed to serve: flush what it holds, then read through.
-        CLIO_CO_AWAIT(Drop(key, true, &rc));
-        rc = 1;
-      }
-    }
-    if (rc != 0) {
-      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
-                                  task.template Cast<clio::run::Task>()));
-      // No fill while volatile is full of dirty copies: it would re-read
-      // the blob from persistent only to have the copy refused.
-      const bool full = EvictCleanOnly() && KnownFull(task->size_) &&
-                        no_clean_.load(std::memory_order_relaxed);
-      if (task->GetReturnCode() == 0 && !full && ShouldFill(key)) {
-        auto sz = pers_client_.AsyncGetBlobSize(task->tag_id_, name,
-                                                clio::run::PoolQuery::Local());
-        CLIO_CO_AWAIT(sz);
-        if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
-          clio::run::u32 frc = 0;
-          CLIO_CO_AWAIT(FillFromPersistent(task->tag_id_, name, sz->size_,
-                                           &frc));
-        }
-      }
-    }
-    Unlock(key);
+    bool served = false;
+    CLIO_CO_AWAIT(GetBlobShared(task, name, key, &served));
+    if (!served) CLIO_CO_AWAIT(GetBlobLocked(task, name, key));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

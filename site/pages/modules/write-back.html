@@ -90,7 +90,7 @@ compose:
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "561.0"            # replication -> persistent core;
                                         #   omit for a volatile-only cache
-    fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill: none                          # none (default) | on_read_miss | on_hit_count:N
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     flush_fill_pct: 80
@@ -116,11 +116,16 @@ malformed value is logged and leaves that key at its default.</p>
   core directly. Unset: volatile-only, as above.</dd>
   <dt><code>fill</code></dt>
   <dd>When a read miss copies the blob into the volatile core.
-  <code>on_hit_count:N</code> fills on a blob's Nth miss (default
-  <code>on_hit_count:2</code>, so one pass over data larger than the cache does
-  not displace the working set; N of 0 is treated as 1).
-  <code>on_read_miss</code> fills on every miss; <code>none</code> never fills,
-  so the volatile core holds only written data. Miss counts are kept for up to
+  <code>none</code> (default) never fills, so the volatile core holds only
+  written data and a miss is served from persistent.
+  <code>on_hit_count:N</code> fills on a blob's Nth miss (N of 0 is treated as
+  1), <code>on_read_miss</code> on every miss. A fill reads the whole blob from
+  persistent and writes it to the volatile core; one reader of a blob fills it
+  while the others keep reading from persistent. Filling is off by default
+  because a fill reads the whole blob to serve part of it, and many small
+  reads of one blob (ior-hard on 1 MiB pages) are faster from persistent than
+  waiting for that copy; re-reads are served by the page cache in front of the
+  persistent tier's file. Miss counts are kept for up to
   2<sup>20</sup> blobs, then reset.</dd>
   <dt><code>evict</code></dt>
   <dd><code>lru</code> (default) or <code>lfu</code>. The value is parsed and

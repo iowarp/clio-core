@@ -80,7 +80,9 @@ inline bool ParsePoolIdString(const std::string &s, clio::run::PoolId *out) {
  *
  *   next_volatile: "540.0"         # volatile core (required)
  *   next_persistent: "561.0"       # persistent chain (omit: volatile only)
- *   fill: on_hit_count:2           # | on_read_miss | none
+ *   fill: none                     # | on_read_miss | on_hit_count:N
+ *                                  #   (write-back default none,
+ *                                  #   write-through on_hit_count:2)
  *   evict: lru                     # | lfu
  *   flush_period_ms: 10000         # write-back only; 0 = no periodic flush
  *   flush_fill_pct: 80             # write-back only; flush when the volatile
@@ -97,9 +99,10 @@ inline bool ParsePoolIdString(const std::string &s, clio::run::PoolId *out) {
 struct PolicyCacheParams {
   clio::run::PoolId volatile_pool_;    ///< next_volatile
   clio::run::PoolId persistent_pool_;  ///< next_persistent (null = none)
-  /** Default on_hit_count:2: a blob is copied in on its second read miss, so
-   *  one pass over data larger than the cache never displaces the working
-   *  set (and a small read never pulls in a whole cold blob). */
+  /** on_hit_count:2 here; each module's PolicyCacheConfig sets its own
+   *  default (write-back: none, write-through: on_hit_count:2). With
+   *  on_hit_count:2 a blob is copied in on its second read miss, so one pass
+   *  over data larger than the cache never displaces the working set. */
   clio::run::u32 fill_mode_ = static_cast<clio::run::u32>(FillMode::kOnHitCount);
   clio::run::u32 fill_hits_ = 2;  ///< N of on_hit_count:N
   clio::run::u32 evict_mode_ = static_cast<clio::run::u32>(EvictMode::kLru);
@@ -233,14 +236,18 @@ struct PolicyCacheParams {
 
 /**
  * Per-module config type: the shared params plus the module's library name
- * (GetOrCreatePoolTask and CLIO_TASK_CC read chimod_lib_name).
- * @tparam Traits supplies `static constexpr const char *kLibName`
+ * (GetOrCreatePoolTask and CLIO_TASK_CC read chimod_lib_name) and its
+ * default fill mode (a compose `fill` key overrides it).
+ * @tparam Traits supplies `static constexpr const char *kLibName` and
+ *         `static constexpr FillMode kDefaultFill`
  */
 template <typename Traits>
 struct PolicyCacheConfig : public PolicyCacheParams {
   static constexpr const char *chimod_lib_name = Traits::kLibName;
 
-  PolicyCacheConfig() = default;
+  PolicyCacheConfig() {
+    fill_mode_ = static_cast<clio::run::u32>(Traits::kDefaultFill);
+  }
   PolicyCacheConfig(const clio::run::PoolId &pool_id,
                     const PolicyCacheConfig &other)
       : PolicyCacheParams(other) {

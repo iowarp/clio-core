@@ -307,9 +307,73 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   };
 
   static std::string Key(const TagId &tag, const std::string &name);
-  /** Serialize operations on one blob (yields while another holds it). */
+  /** Serialize operations on one blob (yields while another holds it, or
+   *  while readers hold it shared). A waiting writer keeps new readers out. */
   clio::run::TaskResume Lock(std::string key);
   void Unlock(const std::string &key);
+  /**
+   * Take a blob for reading: any number of readers hold it together, never
+   * with a writer (Lock). Yields while a writer holds or waits for it.
+   * @param key the blob's key
+   */
+  clio::run::TaskResume LockShared(std::string key);
+  /** Release a LockShared. @param key the blob's key */
+  void UnlockShared(const std::string &key);
+  /**
+   * Claim the fill of a blob, so concurrent readers do not fill it twice.
+   * @param key the blob's key
+   * @return true when this caller is the one to fill it
+   */
+  bool ClaimFill(const std::string &key);
+  /** Release a ClaimFill. @param key the blob's key */
+  void ReleaseFill(const std::string &key);
+  /**
+   * @param key the blob's key
+   * @return true when the blob has a volatile copy readers may use (not one
+   *         a fill is still installing)
+   */
+  bool CachedForRead(const std::string &key);
+  /**
+   * Read a GetBlob's regions from the volatile copy.
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param rc out: the first failing return code, or 0
+   */
+  clio::run::TaskResume ReadVolatile(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      clio::run::u32 *rc);
+  /**
+   * After a read through to persistent, copy the whole blob into volatile
+   * when the fill mode admits it (and volatile is not full of dirty copies).
+   * @param task the GetBlob that missed
+   * @param name the blob's name
+   * @param key the blob's key
+   */
+  clio::run::TaskResume FillAfterMiss(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key);
+  /**
+   * Serve a GetBlob holding the blob shared: from its copy, or through to
+   * persistent (one reader then fills). Readers of one blob run together.
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param key the blob's key
+   * @param served out: false when the copy failed to serve, so the caller
+   *        retries under GetBlobLocked (which drops it)
+   */
+  clio::run::TaskResume GetBlobShared(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key, bool *served);
+  /**
+   * Serve a GetBlob holding the blob exclusively (the path before shared
+   * reads; still taken when a copy fails to serve).
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param key the blob's key
+   */
+  clio::run::TaskResume GetBlobLocked(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key);
   bool Cached(const std::string &key, clio::run::u64 *size = nullptr);
   void Touch(const std::string &key);
   bool ShouldFill(const std::string &key);
@@ -778,6 +842,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** A DropOrphans pass is running. */
   std::atomic<bool> orphan_scan_{false};
   std::unordered_set<std::string> busy_;
+  /** Readers holding a blob shared (LockShared), by key. Guarded by mu_. */
+  std::unordered_map<std::string, clio::run::u32> shared_;
+  /** Blobs a writer waits for: new readers stay out. Guarded by mu_. */
+  std::unordered_map<std::string, clio::run::u32> want_x_;
+  /** Blobs being filled by a reader (ClaimFill). Guarded by mu_. */
+  std::unordered_set<std::string> filling_;
   /** (tag major, tag minor): the key the dirty index groups copies by. */
   using TagKey = std::pair<clio::run::u32, clio::run::u32>;
   /**

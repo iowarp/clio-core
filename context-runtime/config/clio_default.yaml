@@ -762,7 +762,11 @@ compose:
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "512.0"            # persistent core (561.0 with replication);
                                         #   omit for a volatile-only cache
-    fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    # Read misses: none (default) serves them from persistent and copies
+    # nothing in, so the volatile core holds written data only;
+    # on_hit_count:N copies a blob in on its Nth miss; on_read_miss on every
+    # miss. (Write-through's default is on_hit_count:2.)
+    fill: none                          # none | on_hit_count:N | on_read_miss
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     # Also flush as soon as the volatile core is this full (percent of its

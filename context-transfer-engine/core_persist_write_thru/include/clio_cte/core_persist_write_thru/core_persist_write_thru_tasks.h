@@ -48,6 +48,9 @@ static constexpr const char *kWriteThruCachePoolName = "clio_cte_core_persist_wr
 /** Library-name traits for this module's config type. */
 struct WriteThruTraits {
   static constexpr const char *kLibName = "clio_cte_core_persist_write_thru";
+  /** A blob is copied in on its second read miss (see PolicyCacheParams). */
+  static constexpr cache_base::FillMode kDefaultFill =
+      cache_base::FillMode::kOnHitCount;
 };
 
 /** Module config: the shared policy cache params (see cache_config.h). */

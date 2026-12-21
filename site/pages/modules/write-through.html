@@ -83,7 +83,7 @@ compose:
     pool_id: "566.0"
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "561.0"            # replication -> persistent core
-    fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill: on_hit_count:2                # on_hit_count:N (default N=2) | on_read_miss | none
 </pre>
 <p>Then point the <a href="/modules/shm-cache.html">shm cache</a>'s <code>next_pool_id</code> (or the compressor's,
 when composed) at <code>"566.0"</code>, and set the shm cache's
