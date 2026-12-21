@@ -1,0 +1,26 @@
+#!/bin/bash
+# One debug node: the charged later search (SSC_CHARGE_SEARCH) on the two searched phases at large
+# scale, 4 GB DRAM + flare: scan without the indexer, BM25 query with it, and with the cache in front.
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_search
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/search_smoke_$JOB; mkdir -p $O
+export SSC_DISK_DIR=$SSC_BASE/tier/search_$JOB; mkdir -p $SSC_DISK_DIR
+for p in dram-nocache-noidx-none dram-nocache-idx-none dram-cache-idx-none; do
+  SSC_CHARGE_SEARCH=1 SSC_SCALE=large SSC_DRAM_GB=4 SSC_DISK_GB=48 taskset -c 0-31 timeout 600 \
+    $PY e2e.py fixed:$p $O/$p.jsonl --schedule sk_gvcf:2,ep_map:2 --experience wf \
+    --grid $RES/grid/grid_a4gp.jsonl > $O/$p.log 2>&1
+  echo "$p rc=$?"; pkill -9 -f "clio_run start" 2>/dev/null; sleep 5
+  $PY -c "
+import json,sys
+for l in open('$O/$p.jsonl'):
+    r=json.loads(l); print(' ', r['phase'], round(r['wall_s'],1), r.get('search_mode'), round(r.get('search_s',-1),2), r.get('search_hits'))"
+done
+rm -rf $SSC_DISK_DIR $SSC_TMP
+echo SEARCH_SMOKE_DONE

@@ -1,0 +1,65 @@
+# multi-node: 64 nodes run schedule 302 at once on shared flare (4 GB DRAM; peak spill 1.9 GB/node, quota-safe); half Accio, half default
+scale64 a4gp 4 302 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 1 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 2 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 3 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 3 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 4 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 4 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 5 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 5 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 6 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 6 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 7 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 7 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 8 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 8 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 9 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 9 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 10 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 10 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 11 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 11 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 12 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 12 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 13 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 13 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 14 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 14 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 15 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 15 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 16 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 16 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 17 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 17 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 18 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 18 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 19 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 19 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 20 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 20 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 21 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 21 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 22 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 22 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 23 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 23 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 24 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 24 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 25 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 25 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 26 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 26 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 27 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 27 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 28 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 28 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 29 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 29 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 30 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 30 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 31 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 31 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale64 a4gp 4 302 32 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale64 a4gp 4 302 32 fixed-default fixed:dram-nocache-noidx-none --no-search-charge

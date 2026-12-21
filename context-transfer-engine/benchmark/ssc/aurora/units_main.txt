@@ -1,0 +1,22 @@
+# Accio and its ablations on the two Aurora grids (qwen3:4b first: the headline rows)
+a16gp v12d@qwen3:4b 101-110
+a4gp v12d@qwen3:4b 101-110
+a16gp tr_v12d@qwen3:4b 101-110
+a4gp tr_v12d@qwen3:4b 101-110
+a16gp tc_v12d@qwen3:4b 101-110
+a4gp tc_v12d@qwen3:4b 101-110
+a16gp none@qwen3:4b 101-110
+a4gp none@qwen3:4b 101-110
+a16gp v10x@qwen3:4b 101-110
+a4gp v10x@qwen3:4b 101-110
+a16gp ng_v12d@qwen3:4b 101-110
+a4gp ng_v12d@qwen3:4b 101-110
+# model sweep
+a16gp v12d@llama3.1:8b 101-110
+a4gp v12d@llama3.1:8b 101-110
+a16gp v12d@qwen3:1.7b 101-110
+a4gp v12d@qwen3:1.7b 101-110
+a16gp v12d@qwen3:8b 101-110
+a4gp v12d@qwen3:8b 101-110
+a16gp v12d@qwen3:14b 101-110
+a4gp v12d@qwen3:14b 101-110

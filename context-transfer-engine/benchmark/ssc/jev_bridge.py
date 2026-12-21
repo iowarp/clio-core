@@ -16,6 +16,9 @@ import uuid
 import urllib.request
 
 
+# queue poll interval; live runs whose queue is on flare (relayed to Sophia) use 0.2 s
+POLL_S = float(os.environ.get("JEV_POLL_S", 0.02))
+
 def submit(queue, request):
     """Queue a request without waiting; returns its id for poll()."""
     rid = uuid.uuid4().hex
@@ -47,7 +50,7 @@ def ask(queue, request, timeout_s=900):
         out = poll(queue, rid)
         if out is not None:
             return out
-        time.sleep(0.02)
+        time.sleep(POLL_S)
     raise TimeoutError("no AgentJev response; is `jev_bridge.py serve` running on the host?")
 
 
@@ -126,7 +129,7 @@ def serve(queue, url="http://127.0.0.1:8149/api/evaluate"):
             with open(tmp, "w") as f:
                 json.dump(out, f)
             os.replace(tmp, os.path.join(queue, f"resp_{rid}.json"))
-        time.sleep(0.02)
+        time.sleep(POLL_S)
 
 
 if __name__ == "__main__":

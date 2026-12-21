@@ -1,0 +1,5 @@
+# no hand-written rules: model + SSC + check, guards off
+a4gp tr_ng_v12d@qwen3:4b 101-110
+a16gp tr_ng_v12d@qwen3:4b 101-110
+a4gp tc_ng_v12d@qwen3:4b 101-110
+a16gp tc_ng_v12d@qwen3:4b 101-110

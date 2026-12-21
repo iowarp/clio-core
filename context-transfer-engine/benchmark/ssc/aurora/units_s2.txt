@@ -1,0 +1,17 @@
+# S1 vs S2 (frozen design, 2026-12-06): thinking on, with and without the SSC, one seed per unit; and the
+# frozen S1 (v12dg) again with token logging. Tokens per decision go to logs/off_<job>/tokens_*.jsonl.
+a4gp none@qwen3:4b+think 101
+a16gp none@qwen3:4b+think 101
+a4gp v12dg@qwen3:4b+think 101
+a16gp v12dg@qwen3:4b+think 101
+a4gp none@qwen3:4b+think 102
+a16gp none@qwen3:4b+think 102
+a4gp v12dg@qwen3:4b+think 102
+a16gp v12dg@qwen3:4b+think 102
+a4gp none@qwen3:4b+think 103
+a16gp none@qwen3:4b+think 103
+a4gp v12dg@qwen3:4b+think 103
+a16gp v12dg@qwen3:4b+think 103
+a4gp v12dg@qwen3:4b 101-110
+a16gp v12dg@qwen3:4b 101-110
+a4gp none@qwen3:4b 101-110

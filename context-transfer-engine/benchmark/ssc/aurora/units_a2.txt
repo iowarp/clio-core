@@ -1,0 +1,9 @@
+# Held-out 2 GB DRAM + flare setup, measured after v13 was frozen (2026-12-08)
+a2gp v13@qwen3:4b 101-110
+a2gp tr_v13@qwen3:4b 101-110
+a2gp none@qwen3:4b 101-110
+a2gp v12dg@qwen3:4b 101-110
+a2gp v13@qwen3:4b+think 101
+a2gp v13@qwen3:4b+think 102
+a2gp v13@qwen3:4b+think 103
+a2gp none@qwen3:4b+think 101

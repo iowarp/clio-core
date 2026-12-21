@@ -1,0 +1,25 @@
+#!/bin/bash
+# Verify the indexer drain-yield fix: stall probe at 4 threads (as the harness runs) on the chains that
+# stalled, then the indexer unit tests.
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:50:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_fix
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/fixcheck_$JOB; mkdir -p $O
+export SSC_DISK_DIR=$SSC_BASE/tier/fix_$JOB SSC_DRAM_GB=1 SSC_DISK_GB=2; mkdir -p $SSC_DISK_DIR
+for c in dram-cache-idx-none dram-nocache-idx-none; do
+  for m in same spawn; do
+    taskset -c 0-31 timeout 400 $PY stall_probe.py $c ep_map 20 $m $O/probe.jsonl > /dev/null 2>&1
+    echo "$c $m rc=$?"; cp $SSC_ROOT/runtime.log $O/runtime_${c}_$m.log
+  done
+done
+rm -rf $SSC_DISK_DIR $SSC_TMP
+cd $REPO/build && for t in cte_indexer_ops cte_indexer_restart; do
+  timeout 600 ctest -R "^$t" --output-on-failure 2>&1 | tail -4
+done
+echo FIX_DONE

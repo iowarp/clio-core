@@ -1,0 +1,37 @@
+#!/bin/bash
+# DAOS same-period grid (2026-12-19; new file): every phase, all 24 compositions, repeat 1 of all before
+# repeat 2 and 3, second tier on DAOS (IOWarp pool, accio_tier container through dfuse on every node).
+# Runs grid_st_task_daos.sh; resumable, resubmit until 792 runs exist.
+# 2026-12-19: 8 nodes (31 filled parts of the pool and most writes were refused); removes tier
+# directories that jobs no longer running left in the container.
+#   qsub -v TAG=d4gp,SSC_DRAM_GB=4 grid_st_daos.pbs     (results in results/grid/parts_<TAG>st)
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=8
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare:daos_user_fs
+#PBS -l daos=daos_user
+#PBS -N accio_gstd
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+module use /soft/modulefiles; module load daos
+POOL=${DAOS_POOL:-IOWarp}; CONT=${DAOS_CONT:-accio_tier}
+launch-dfuse.sh ${POOL}:${CONT}
+live=" $(qstat -u $USER 2>/dev/null | awk 'NR>5{split($1,a,"."); printf "%s ", a[1]}')"
+[ -n "${live// }" ] && for d in /tmp/$POOL/$CONT/*_*; do j=$(basename $d | grep -oE '_[0-9]{7}_' | tr -d _); [ -n "$j" ] && [[ $live != *" $j "* ]] && { echo "removing leftover $d"; rm -rf "$d"; }; done
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3420 ))
+LIST=/lus/flare/projects/IOWarp/raznaee/accio/results/grid/list_${TAG}st.txt
+[ -s $LIST ] || python3 - $LIST <<'PY'
+import random, sys
+C=[f"{p}-{c}-{i}-{z}" for p in ("dram","disk") for c in ("nocache","cache") for i in ("noidx","idx") for z in ("none","lz4","zstd")]
+rows=[]
+for ph in ("sk_realign","mt_project","cy_season","kg_vcf","sra_fastq","ep_fastq","ep_map","mt_fit","sg_decon","kg_indiv","sk_gvcf"):
+    for r in (1,2,3):
+        o=C[:]; random.Random(f"{ph}{r}").shuffle(o); rows += [f"{c} {ph} {r}" for c in o]
+open(sys.argv[1],"w").write("\n".join(rows)+"\n")
+PY
+mpiexec -n $NR --ppn 1 --env TAG=$TAG --env SSC_DRAM_GB=$SSC_DRAM_GB --env SSC_DISK_GB=${SSC_DISK_GB:-48} \
+  --env SSC_SCALE=large --env NR=$NR --env END=$END --env LIST=$LIST --env TIER_ROOT=/tmp/$POOL/$CONT \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/grid_st_task_daos.sh
+clean-dfuse.sh ${POOL}:${CONT}
+echo "runs done: $(ls /lus/flare/projects/IOWarp/raznaee/accio/results/grid/parts_${TAG}st/*.jsonl 2>/dev/null | wc -l) / 792"

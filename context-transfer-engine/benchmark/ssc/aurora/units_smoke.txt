@@ -1,0 +1,2 @@
+a16gp v12d@qwen3:4b 101
+a4gp v12d@qwen3:4b 101

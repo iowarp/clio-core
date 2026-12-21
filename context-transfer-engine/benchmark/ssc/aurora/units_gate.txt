@@ -1,0 +1,13 @@
+# Accio with the fit-state gate on its evidence (v12dg), with and without the hand-written guards
+a4gp v12dg@qwen3:4b 101-110
+a16gp v12dg@qwen3:4b 101-110
+a4gp tc_v12dg@qwen3:4b 101-110
+a16gp tc_v12dg@qwen3:4b 101-110
+a4gp tr_v12dg@qwen3:4b 101-110
+a16gp tr_v12dg@qwen3:4b 101-110
+a4gp ng_v12dg@qwen3:4b 101-110
+a16gp ng_v12dg@qwen3:4b 101-110
+a4gp tc_ng_v12dg@qwen3:4b 101-110
+a16gp tc_ng_v12dg@qwen3:4b 101-110
+a4gp tr_ng_v12dg@qwen3:4b 101-110
+a16gp tr_ng_v12dg@qwen3:4b 101-110

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Which client transport carries the 1 s op stalls? ep_map (512 KB blobs), cache+indexer, forced IPC modes.
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:45:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_ipc
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/ipc_$JOB; mkdir -p $O
+export SSC_DISK_DIR=$SSC_BASE/tier/ipc_$JOB SSC_DRAM_GB=1 SSC_DISK_GB=2; mkdir -p $SSC_DISK_DIR
+for m in shm ipc tcp; do
+  for c in dram-cache-idx-none dram-nocache-noidx-none; do
+    CLIO_IPC_MODE=$m taskset -c 0-31 timeout 500 $PY stall_probe.py $c ep_map 20 same $O/probe_$m.jsonl > $O/log_${m}_$c.txt 2>&1
+    echo "$m $c rc=$?"
+  done
+done
+rm -rf $SSC_DISK_DIR $SSC_TMP; echo IPC_DONE

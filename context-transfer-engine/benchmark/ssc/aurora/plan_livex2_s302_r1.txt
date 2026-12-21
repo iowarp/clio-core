@@ -1,0 +1,3 @@
+# 2026-12-19 paired live: experience-free Accio (gemma-4-31B, thinking off, Sophia via login relay) vs the default stack with the declared indexer
+livex2_a4 a4gp 4 302 1 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13
+livex2_a4 a4gp 4 302 1 default_decl declared

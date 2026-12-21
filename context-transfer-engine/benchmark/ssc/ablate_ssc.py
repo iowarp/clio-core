@@ -29,7 +29,6 @@ phase it describes with the measured grid: score 1 = the phase's best case, 0 = 
 import argparse
 import json
 import os
-import random
 import statistics
 import subprocess
 import time
@@ -39,7 +38,6 @@ from collections import defaultdict
 import e2e
 import jev_bridge
 import ssc_live
-import ssc_trial
 import ssc_v7
 import ssc_v8
 import workload
@@ -112,17 +110,24 @@ def make_request(variant, builder, obs, phase):
     variant = variant[:-1] if variant.endswith("q") else variant     # q: same SSC, fast LLM (s1_bridge.py)
     # v12 switches default to the frozen v10 behaviour for every other variant
     ssc_v8.SHOW_RATIO, ssc_v8.CAPACITY, e2e.CAPACITY_FRACTION = False, 0.8, 0.8
+    ssc_v8.FIT_GATE = variant == "v12dg"
+    ssc_v8.V13 = variant in ("v13", "v13x")   # v13 = v12's context + per-question evidence selection (ssc_v8.axis_neighbours)
+    cold = variant == "v13x"                  # v13x: the same context without the node experience (no grid needed)
+    variant = "v12d" if variant in ("v12dg", "v13", "v13x") else variant
     if variant in ("v12", "v12r", "v12f", "v12d"):
         # v12 (revised after error analysis, chosen on practice schedules): v12r = measured ratios
         # next to the cost words; v12f = where the window lands + physical capacity (no 80% margin);
-        # v12 = both; v12d = v12 + decisive evidence overrides the model (applied in main)
+        # v12 = both; v12d = v12 (the model's answers are used as given)
         ssc_v8.SHOW_RATIO = variant in ("v12", "v12r", "v12d")
         cap = 0.8 if variant == "v12r" else 1.0
         ssc_v8.CAPACITY, e2e.CAPACITY_FRACTION = cap, cap
         ssc_v8.SPEED_ONLY = True
         ssc_v8.FIT_AWARE = variant != "v12r"
         st = builder.state(obs["tiers"])
-        text, qs = ssc_v8.build_v9(obs["window"], obs["ratio"], DECLARED[phase], obs["tiers"], phase, CELLS)
+        # sensitivity runs only: SSC_K neighbours, SSC_SIM_MAX similarity bound (defaults: 3, 3.0)
+        ssc_v8.SIM_MAX = float(os.environ.get("SSC_SIM_MAX", 3.0))
+        text, qs = ssc_v8.build_v9(obs["window"], obs["ratio"], DECLARED[phase], obs["tiers"], phase, CELLS,
+                                   k=int(os.environ.get("SSC_K", 3)), experience=not cold)
         moved = len(builder.history) > 1 and builder.history[-2][0] != builder.history[-1][0]
         return to_agentjev({"state_text": text, "questions": qs}), {"st": st, "qs": qs, "moved": moved, "obs": obs}
     if variant in ("v9", "v10", "v11", "v10x", "v11x"):
@@ -203,16 +208,13 @@ def main():
     tiers = {"dram": {"remaining_gb": float(e2e.os.environ.get("SSC_DRAM_GB", 1)), "score": 1.0},
              "disk": {"remaining_gb": float(e2e.os.environ.get("SSC_DISK_GB", 2)), "score": 0.5}}
     out = open(a.out, "a")
-    reps = defaultdict(list)          # every measured repeat of a grid cell (the trial samples one per window)
-    for l in open(a.grid):
-        r = json.loads(l)
-        reps[(r["phase"], key(r["composition"]))].append(1e9 if r.get("failed_puts", 0) else r["wall_s"])
     for variant in a.variants.split(","):
-        # tr_<variant>: the variant's choice plus the SSC-guided online trial (ssc_trial.py), trial
-        # measurements kept across the schedules (a recurring campaign); tc_<variant>: kept per schedule
-        label, trial_on, trial_warm = variant, variant[:3] in ("tr_", "tc_"), variant.startswith("tr_")
-        variant = variant[3:] if trial_on else variant
-        trial = {}
+        label = variant
+        bare = variant.split("@")[0]
+        ssc_v8.FIT_GATE = bare.endswith("g") and bare not in ("v12", "v12r", "v12f", "v12d")
+        ssc_v8.V13 = bare.removeprefix("ng_") in ("v13", "v13x")
+        if "@" not in variant and ssc_v8.FIT_GATE:
+            variant = variant[:-1]
         guarded = not variant.startswith("ng_")
         e2e.CAPACITY_GATE = guarded
         e2e.SSC_VERSION = "v2" if variant == "v2" else "v3"
@@ -229,8 +231,6 @@ def main():
                         for ph in [item.split(":")[0]] * int(item.split(":")[1])]
             c = dict(e2e.compose.DEFAULT)
             builder = ssc_live.SSCBuilder(c)
-            if trial_on and not trial_warm:
-                trial = {}
             for i, phase in enumerate(schedule):
                 if guarded and DECLARED[phase]["searched_later"] == "yes":
                     c["indexer"] = True                     # declared-requirement gate
@@ -239,20 +239,7 @@ def main():
                 obs = {"window": w, "ratio": ratio, "tiers": tiers}
                 builder.current = dict(c)
                 builder.observe(w, ratio, DECLARED[phase])
-                sample = lambda rec: random.Random(seed * 100003 + i).choice(reps[(phase, key(rec))])
-                if trial_on and phase in trial:     # the phase's candidates are known: no new decision
-                    rec = trial[phase].next()
-                    trial[phase].observe(rec, sample(rec))
-                    score, violation = score_of(cell, best, worst, phase, rec)
-                    b = best[phase]
-                    out.write(json.dumps({"variant": label, "seed": seed, "step": i, "phase": phase,
-                                          "recommended": rec, "best": dict(zip(AXES, b[0])), "score": round(score, 3),
-                                          "axis_ok": {ax: rec[ax] == dict(zip(AXES, b[0]))[ax] for ax in AXES},
-                                          "answers": {}, "latency_s": 0.0, "violation": violation,
-                                          "trial": True, **MEMORY_TAG}) + "\n")
-                    c = rec
-                    continue
-                if variant in ("rules", "rulesh", "knn", "wknn", "wknn10", "wknn11", "const", "guards"):   # no model: heuristic2, or v8's nearest workload
+                if variant in ("rules", "rulesh", "const", "guards"):   # no model: expert rules or a fixed stack
                     if variant == "guards":
                         new = dict(e2e.compose.DEFAULT)
                     elif variant == "const":
@@ -261,12 +248,6 @@ def main():
                         new = {"placement": "dram", "cache": True, "indexer": False, "compression": "none"}
                         if w["bytes_put"] / (1 << 30) > 0.8 * sum(t["remaining_gb"] for t in tiers.values()):
                             new["compression"] = "lz4"
-                    elif variant in ("wknn", "wknn10", "wknn11"):
-                        ssc_v8.SPEED_ONLY = variant in ("wknn10", "wknn11")
-                        ssc_v8.FIT_AWARE = variant == "wknn11"
-                        new = ssc_v8.wknn_decide(w, ratio, DECLARED[phase], tiers, phase, cell)
-                    elif variant == "knn":
-                        new = ssc_v8.knn_decide(w, ratio, DECLARED[phase], tiers, phase, cell)
                     else:
                         new, _ = e2e.decide_heuristic2(dict(c), obs, DECLARED[phase])
                     info = {"answers": {}, "decision_latency_s": 0.0}
@@ -278,10 +259,6 @@ def main():
                                               "lz4" if need / max(ratio, 1.0) <= 0.8 * free else "zstd")
                     if DECLARED[phase]["searched_later"] == "yes":
                         rec["indexer"] = True
-                    if trial_on:
-                        trial[phase] = ssc_trial.Phase(ssc_trial.candidates(rec, w, ratio, DECLARED[phase], tiers, phase, cell))
-                        rec = trial[phase].next()
-                        trial[phase].observe(rec, sample(rec))
                     score, _ = score_of(cell, best, worst, phase, rec)
                     b = best[phase]
                     out.write(json.dumps({"variant": label, "seed": seed, "step": i, "phase": phase,
@@ -314,22 +291,17 @@ def main():
                     free = sum(t["remaining_gb"] for t in tiers.values())
                     rec["compression"] = ("none" if need <= 0.8 * free else
                                           "lz4" if need / max(ratio, 1.0) <= 0.8 * free else "zstd")
-                if base.startswith("v12d"):
-                    # decisive evidence overrides the model; near-ties stay with the model
-                    rec.update(ssc_v8.decisive(w, ratio, DECLARED[phase], tiers, phase, cell))
+                model_rec = dict(rec)             # the model's own choice, before the declared-indexer gate
                 if guarded and DECLARED[phase]["searched_later"] == "yes":
                     rec["indexer"] = True
-                if trial_on:
-                    trial[phase] = ssc_trial.Phase(ssc_trial.candidates(rec, w, ratio, DECLARED[phase], tiers, phase, cell))
-                    rec = trial[phase].next()
-                    trial[phase].observe(rec, sample(rec))
                 score, violation = score_of(cell, best, worst, phase, rec)
                 b = best[phase]
                 row = {"variant": label, "seed": seed, "step": i, "phase": phase,
                        "recommended": rec, "best": dict(zip(AXES, b[0])), "score": round(score, 3),
                        "axis_ok": {ax: rec[ax] == dict(zip(AXES, b[0]))[ax] for ax in AXES},
                        "answers": info["answers"], "latency_s": round(info["decision_latency_s"], 3),
-                       "violation": violation, **MEMORY_TAG}
+                       "violation": violation, "model_rec": model_rec,
+                       **MEMORY_TAG}
                 out.write(json.dumps(row) + "\n")
                 out.flush()
                 c = rec

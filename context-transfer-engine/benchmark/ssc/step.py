@@ -52,9 +52,30 @@ def main():
     except RuntimeError:
         ratio = 1.0
     tiers = ssc_live.tier_state(client)
+    if os.environ.get("SSC_SEARCH"):
+        res.update(search(client, phase, tag_name, seed, os.environ["SSC_SEARCH"]))
     workload.delete_phase(cte, client, phase, tag_name)
     print(json.dumps({"result": res, "window": trace.summary(), "core_telemetry": core, "ratio": ratio,
                       "tiers": ssc_live.tier_state(client), "tiers_before_drain": tiers}), flush=True)
+
+
+def search(client, phase, tag_name, seed, mode):
+    """The later search of a stream declared searchable: one keyword query over the window.
+    index: the indexer's BM25 query (it keeps the term index at put time, no blob reads).
+    scan: without an index the application reads every blob back and counts the keyword."""
+    import time
+    blob_bytes, n_blobs, _, kind = workload.PHASES[phase]
+    words = workload.payload(kind, blob_bytes, seed, 0).split()
+    term = words[len(words) // 2].decode(errors="ignore") if words else "x"
+    t0 = time.perf_counter()
+    if mode == "index":
+        hits = len(client.SemanticSearch(tag_name, ".*", term, 10, cte.PoolQuery.Local()))
+    else:
+        tag, hits = cte.Tag(tag_name), 0
+        for i in range(n_blobs):
+            b = tag.GetBlob(f"b{i}", blob_bytes)
+            hits += bool(b) and term.encode() in b
+    return {"search_s": time.perf_counter() - t0, "search_mode": mode, "search_hits": hits}
 
 
 if __name__ == "__main__":

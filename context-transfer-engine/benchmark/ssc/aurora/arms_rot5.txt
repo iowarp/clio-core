@@ -1,0 +1,7 @@
+# name policy [e2e args]; one arm per node
+accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+oracle oracle
+fixed-default fixed:dram-nocache-noidx-none
+fixed-best fixed-best
+guards guards
+heuristic2 heuristic2

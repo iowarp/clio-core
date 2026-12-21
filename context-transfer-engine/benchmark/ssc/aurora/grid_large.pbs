@@ -1,0 +1,18 @@
+#!/bin/bash
+# Held-out platform: the WfCommons grid at large scale on Aurora, DRAM in front of a 48 GB tier on
+# the flare Lustre file system. NR nodes share the 264 (composition, phase) tasks; resubmit until done.
+#   qsub -v TAG=a16gp,SSC_DRAM_GB=16 grid_large.pbs
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=32
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_grid
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --env TAG=$TAG --env SSC_DRAM_GB=$SSC_DRAM_GB --env SSC_DISK_GB=${SSC_DISK_GB:-48} \
+  --env SSC_SCALE=large --env NR=$NR --env END=$END \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/grid_task.sh
+P=/lus/flare/projects/IOWarp/raznaee/accio/results/grid/parts_$TAG
+echo "tasks done: $(ls $P/*.jsonl 2>/dev/null | wc -l) / 264"

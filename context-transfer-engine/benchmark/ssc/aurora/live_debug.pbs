@@ -1,0 +1,15 @@
+#!/bin/bash
+# Paired live runs in the debug queue (2026-12-19; new file): one line of PLAN per node, max 2 nodes, 1 h.
+# Runs live_plan_x.sh; SSC_EXPERIENCE=0 gives Accio the experience-free SSC.
+#   qsub -v PLAN=$PWD/plan_x.txt,SSC_EXPERIENCE=0 live_debug.pbs
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=2
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_livex
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env PLAN=$PLAN --env END=$END --env SSC_EXPERIENCE=${SSC_EXPERIENCE:-1} \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/live_plan_x.sh

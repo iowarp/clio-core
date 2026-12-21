@@ -1,0 +1,18 @@
+# 2026-12-10: Accio = v13 context + gpt-oss-120b (low reasoning) on the ALCF inference service (Sophia).
+# Same groups as plan_v13_r1/r2, so oracle/default/fixed/rules from those are comparable; a default arm
+# per schedule runs alongside (rep 3) to check Lustre drift against the earlier baseline runs.
+v13_a16 a16gp 16 301 1 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 302 1 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 303 1 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a4 a4gp 4 301 1 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a4 a4gp 4 302 1 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 301 2 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 302 2 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 303 2 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a4 a4gp 4 301 2 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a4 a4gp 4 302 2 accio120 s1:sophia:openai/gpt-oss-120b+low --ssc v12d --rules --v13
+v13_a16 a16gp 16 301 3 fixed-default fixed:dram-nocache-noidx-none
+v13_a16 a16gp 16 302 3 fixed-default fixed:dram-nocache-noidx-none
+v13_a16 a16gp 16 303 3 fixed-default fixed:dram-nocache-noidx-none
+v13_a4 a4gp 4 301 3 fixed-default fixed:dram-nocache-noidx-none
+v13_a4 a4gp 4 302 3 fixed-default fixed:dram-nocache-noidx-none

@@ -1,0 +1,32 @@
+# 2026-12-19 at scale on Lustre: 31 nodes run schedule 302 at once (16 GB DRAM, second tier on flare); 16 experience-free Accio (gemma-4-31B thinking off, Sophia via login relay), 15 default with the declared indexer
+scale31x a16gp 16 302 1 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 1 default_decl declared --no-search-charge
+scale31x a16gp 16 302 2 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 2 default_decl declared --no-search-charge
+scale31x a16gp 16 302 3 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 3 default_decl declared --no-search-charge
+scale31x a16gp 16 302 4 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 4 default_decl declared --no-search-charge
+scale31x a16gp 16 302 5 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 5 default_decl declared --no-search-charge
+scale31x a16gp 16 302 6 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 6 default_decl declared --no-search-charge
+scale31x a16gp 16 302 7 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 7 default_decl declared --no-search-charge
+scale31x a16gp 16 302 8 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 8 default_decl declared --no-search-charge
+scale31x a16gp 16 302 9 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 9 default_decl declared --no-search-charge
+scale31x a16gp 16 302 10 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 10 default_decl declared --no-search-charge
+scale31x a16gp 16 302 11 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 11 default_decl declared --no-search-charge
+scale31x a16gp 16 302 12 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 12 default_decl declared --no-search-charge
+scale31x a16gp 16 302 13 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 13 default_decl declared --no-search-charge
+scale31x a16gp 16 302 14 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 14 default_decl declared --no-search-charge
+scale31x a16gp 16 302 15 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale31x a16gp 16 302 15 default_decl declared --no-search-charge
+scale31x a16gp 16 302 16 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge

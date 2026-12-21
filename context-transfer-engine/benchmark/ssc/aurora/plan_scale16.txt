@@ -1,0 +1,17 @@
+# multi-node: 16 nodes run schedule 302 at once on shared flare (4 GB DRAM; peak spill 1.9 GB/node, quota-safe); half Accio, half default
+scale16 a4gp 4 302 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 1 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 2 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 3 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 3 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 4 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 4 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 5 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 5 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 6 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 6 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 7 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 7 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale16 a4gp 4 302 8 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale16 a4gp 4 302 8 fixed-default fixed:dram-nocache-noidx-none --no-search-charge

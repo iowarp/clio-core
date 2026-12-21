@@ -1,0 +1,3 @@
+# 2026-12-08: gpt-oss-120b speed check on CPU (one schedule, 4 GB): reasoning low vs high, v13 context
+a4gp v13@gpt-oss:120b+low 101
+a4gp v13@gpt-oss:120b+high 101

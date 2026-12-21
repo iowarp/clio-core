@@ -1,0 +1,7 @@
+# Thinking ON + v13 SSC (gemma4), a4gp, CPU, 16384-token thinking budget. Completes the 2x2:
+# off+SSC (units_s1s2_cpu.txt, units_gemma4_full.txt), on+no SSC (units_s1s2_cpu.txt).
+# debug queue, 2 nodes = 4 lanes: one unit per lane; 26b units will be cut at the walltime (partial .tmp kept).
+a4gp v13@gemma4:26b-a4b+think 101
+a4gp v13@gemma4:26b-a4b+think 102
+a4gp v13@gemma4:e4b+think 101-103
+a4gp v13@gemma4:26b-a4b+think 103

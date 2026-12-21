@@ -12,8 +12,6 @@ they see, ignore negation, are weak with numbers, and cannot learn machine costs
      never in its memory, so the context never contains the answer for the window it describes).
   5. Order: node experience first, the current window last; question-local evidence.
 
-Baseline for the same information without a model: knn_decide (nearest workload's fastest options,
-restricted to codecs that fit).
 """
 
 import math
@@ -65,11 +63,53 @@ def features(f):
     return base + (over(gb), over(gb / max(f["ratio"], 1.0)))
 
 
+FIT_GATE = False    # v12dg: evidence only from workloads in the current window's DRAM fit state
+FIT_GATE_MIN = 2    # ... when at least this many remembered workloads share it (chosen on Aurora, see paper)
+
+
+def spills(f):
+    """True if one raw window of these facts overflows this node's DRAM tier."""
+    return f["blob"] * f["n_put"] / GB > DRAM_GB
+
+
 def neighbours(cur, memory, k):
-    """The k most similar remembered workloads: (distance, phase, facts)."""
+    """The k most similar remembered workloads: (distance, phase, facts). With FIT_GATE, only
+    workloads whose windows are in the same DRAM fit state as the current one (fits / spills), since
+    what wins when data spills to the second tier says little about data that fits, and the reverse;
+    all workloads if fewer than FIT_GATE_MIN share the state (one workload is too little evidence)."""
+    if FIT_GATE:
+        same = {ph: f for ph, f in memory.items() if spills(f) == spills(cur)}
+        memory = same if len(same) >= FIT_GATE_MIN else memory
     fc = features(cur)
     d = sorted((math.dist(fc, features(f)), ph, f) for ph, f in memory.items())
     return d[:k]
+
+
+V13 = False         # v13: per question, experience only from similar workloads in the same fit state
+SIM_MAX = 3.0       # ... "similar" = not "low" in similarity() below (the existing boundary, not tuned)
+
+
+def comp_spills(f):
+    """True if one window of these facts, compressed at its ratio, still overflows DRAM."""
+    return f["blob"] * f["n_put"] / GB / max(f["ratio"], 1.0) > DRAM_GB
+
+
+def axis_neighbours(cur, memory, k, axis):
+    """The workloads whose measurements may speak to `axis` for the current window. Before v13: the
+    same k neighbours for every axis (neighbours()). v13: (1) only workloads in the current window's
+    fit state for that question -- for compression, whether the raw window spills out of DRAM and
+    whether the compressed one does, since a codec pays when it moves the window from spilling to
+    fitting and costs CPU otherwise; for the other axes, whether the raw window fits; and
+    (2) only similar ones (similarity not "low"). The result may be empty: then the node has no
+    relevant experience for that question (no fallback to
+    dissimilar workloads); the context then says so."""
+    if not V13:
+        return neighbours(cur, memory, k)
+    state = (lambda f: (spills(f), comp_spills(f))) if axis == "compression" else spills
+    same = {ph: f for ph, f in memory.items() if state(f) == state(cur)}
+    fc = features(cur)
+    d = sorted((math.dist(fc, features(f)), ph, f) for ph, f in same.items())
+    return [x for x in d[:k] if x[0] < SIM_MAX]
 
 
 def similarity(dist):
@@ -157,6 +197,12 @@ def build(w, ratio, declared, tiers, phase, cells, k=3, experience=True):
     cur = {"blob": w["mean_put"], "n_put": w["n_put"], "n_get": w["n_get"], "ratio": ratio}
     memory = {ph: phase_facts(ph) for ph in workload.remembered(phase)}
     nb = neighbours(cur, memory, k) if experience else []
+    if V13 and experience:
+        seen = {}
+        for axis in ("placement", "cache", "compression"):
+            for x in axis_neighbours(cur, memory, k, axis):
+                seen.setdefault(x[1], x)
+        nb = sorted(seen.values())
     idx = declared["searched_later"] == "yes"
     fit, need, free = fits(w, ratio, tiers)
 
@@ -186,7 +232,10 @@ def build(w, ratio, declared, tiers, phase, cells, k=3, experience=True):
         if axis == "indexer":
             ev.append(f"searched later: {declared['searched_later']}")
         else:
+            ax_nb = {x[1] for x in axis_neighbours(cur, memory, k, axis)} if V13 else None
             for i, (d, ph, f) in enumerate(nb):
+                if ax_nb is not None and ph not in ax_nb:
+                    continue
                 ot = option_times(cells, ph, axis, idx)
                 best = min(t for t in ot.values() if t is not None)
                 ev.append(f"workload {chr(65 + i)} measured: " + "; ".join(
@@ -232,10 +281,10 @@ def build_v9(w, ratio, declared, tiers, phase, cells, k=3, experience=True):
     text, qs = build(w, ratio, declared, tiers, phase, cells, k, experience=experience)
     cur = {"blob": w["mean_put"], "n_put": w["n_put"], "n_get": w["n_get"], "ratio": ratio}
     memory = {ph: phase_facts(ph) for ph in workload.remembered(phase)}
-    nb = neighbours(cur, memory, k)
     idx = declared["searched_later"] == "yes"
     fit, need, _ = fits(w, ratio, tiers)
     for axis in ("placement", "cache", "compression"):
+        nb = axis_neighbours(cur, memory, k, axis)
         rel = digest(nb, cells, axis, idx)
         best = min(rel.values())
         lines = []
@@ -247,8 +296,10 @@ def build_v9(w, ratio, declared, tiers, phase, cells, k=3, experience=True):
                 parts.append("fits in the free space" if fit[o] else "does not fit in the free space")
             elif axis == "placement" and FIT_AWARE and o == "dram":
                 parts.append("uncompressed window " + tier_fit(need, tiers))
-            if experience:
+            if experience and nb:
                 parts.append(f"on similar workloads on this node: {relative(rel[o] * 1.0, best)}")
+            elif experience and V13:
+                parts.append("no similar workload measured on this node")
             lines.append(f"{WORD[axis][o]}: " + ("; ".join(parts) if parts else "no measurements on this node yet"))
         qs[axis]["instructions"] = (PREAMBLE + QTEXT[axis] + "\nEvidence for each option:\n"
                                     + "\n".join(f"- {e}" for e in lines))
@@ -256,62 +307,3 @@ def build_v9(w, ratio, declared, tiers, phase, cells, k=3, experience=True):
                                      f"- enable: {'required: the data is searched later' if idx else 'adds work to every write'}\n"
                                      f"- disable: {'the data is not searchable later' if idx else 'no extra work'}")
     return text, qs
-
-
-def wknn_decide(w, ratio, declared, tiers, phase, cells, k=3):
-    """No model, v9's information: per axis the option with the lowest merged cost, codecs
-    restricted to those that fit."""
-    global DRAM_GB
-    DRAM_GB = tiers["dram"]["remaining_gb"]
-    cur = {"blob": w["mean_put"], "n_put": w["n_put"], "n_get": w["n_get"], "ratio": ratio}
-    memory = {ph: phase_facts(ph) for ph in workload.remembered(phase)}
-    nb = neighbours(cur, memory, k)
-    idx = declared["searched_later"] == "yes"
-    fit, _, _ = fits(w, ratio, tiers)
-    rec = {"indexer": idx}
-    for axis in ("placement", "cache", "compression"):
-        rel = digest(nb, cells, axis, idx)
-        cand = {o: r for o, r in rel.items() if axis != "compression" or fit[o]} or {"zstd": 0.0}
-        rec[axis] = min(cand, key=cand.get)
-    return rec
-
-
-def knn_decide(w, ratio, declared, tiers, phase, cells):
-    """No model: the nearest other workload's fastest option per axis, codecs restricted to those
-    that fit (the same information v8 gives the model)."""
-    cur = {"blob": w["mean_put"], "n_put": w["n_put"], "n_get": w["n_get"], "ratio": ratio}
-    memory = {ph: phase_facts(ph) for ph in workload.remembered(phase)}
-    _, ph, _ = neighbours(cur, memory, 1)[0]
-    idx = declared["searched_later"] == "yes"
-    fit, _, _ = fits(w, ratio, tiers)
-    rec = {"indexer": idx}
-    for axis in ("placement", "cache", "compression"):
-        ot = option_times(cells, ph, axis, idx)
-        cand = {o: t for o, t in ot.items() if t is not None and (axis != "compression" or fit[o])}
-        if axis == "compression" and not cand:
-            cand = {"zstd": 0.0}
-        rec[axis] = min(cand, key=cand.get)
-    return rec
-
-
-def decisive(w, ratio, declared, tiers, phase, cells, k=3):
-    """v12d: per axis, the option the node experience ranks best when the evidence is decisive, i.e.
-    every other option is outside the "fastest" bin (more than 1.15x slower); codecs restricted to
-    those that fit. Axes where the evidence is a near-tie are left to the model (absent)."""
-    global DRAM_GB
-    DRAM_GB = tiers["dram"]["remaining_gb"]
-    cur = {"blob": w["mean_put"], "n_put": w["n_put"], "n_get": w["n_get"], "ratio": ratio}
-    memory = {ph: phase_facts(ph) for ph in workload.remembered(phase)}
-    nb = neighbours(cur, memory, k)
-    idx = declared["searched_later"] == "yes"
-    fit, _, _ = fits(w, ratio, tiers)
-    out = {}
-    for axis in ("placement", "cache", "compression"):
-        rel = digest(nb, cells, axis, idx)
-        cand = {o: r for o, r in rel.items() if axis != "compression" or fit[o]}
-        if len(cand) < 2:
-            continue
-        best = min(cand, key=cand.get)
-        if all(r / cand[best] > 1.15 for o, r in cand.items() if o != best):
-            out[axis] = best
-    return out

@@ -1,0 +1,9 @@
+# Held-out 8 GB DRAM + flare setup, measured after the SSC builder was frozen (2026-12-06)
+a8gp v12dg@qwen3:4b 101-110
+a8gp tr_v12dg@qwen3:4b 101-110
+a8gp tc_v12dg@qwen3:4b 101-110
+a8gp none@qwen3:4b 101-110
+a8gp v12dg@qwen3:4b+think 101
+a8gp none@qwen3:4b+think 101
+a8gp v12dg@qwen3:4b+think 102
+a8gp none@qwen3:4b+think 102

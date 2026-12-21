@@ -1,0 +1,17 @@
+#!/bin/bash
+# At-scale live run on Lustre in debug-scaling (2026-12-19; new file): one line of PLAN per node, all at once,
+# second tier on flare. Runs live_plan_x.sh; SSC_EXPERIENCE=0 gives
+# Accio the experience-free SSC. Needs aurora/sophia_relay_x.sh running on a login node.
+#   qsub -v PLAN=$PWD/plan_scale31x.txt,SSC_EXPERIENCE=0 scale_ds.pbs
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=31
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_sc31
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3480 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env PLAN=$PLAN --env END=$END --env SSC_EXPERIENCE=${SSC_EXPERIENCE:-1} \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/live_plan_x.sh
+echo "runs done: $(ls /lus/flare/projects/IOWarp/raznaee/accio/results/live/scale31x/*.jsonl 2>/dev/null | wc -l) / 31"

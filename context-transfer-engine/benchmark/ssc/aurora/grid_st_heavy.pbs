@@ -1,0 +1,26 @@
+#!/bin/bash
+# Heavy-phase copy of grid_st.pbs: same-period re-measure of ep_fastq, sra_fastq, kg_vcf for one grid (runs grid_st_task.sh):
+#   qsub -v TAG=a4gp,SSC_DRAM_GB=4 grid_st_heavy.pbs (results in results/grid/parts_<TAG>st)
+#PBS -A IOWarp
+#PBS -q capacity
+#PBS -l select=4
+#PBS -l walltime=06:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_gsth
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 21540 ))
+LIST=/lus/flare/projects/IOWarp/raznaee/accio/results/grid/list_${TAG}sth.txt
+python3 - $LIST <<'PY'
+import random, sys
+C=[f"{p}-{c}-{i}-{z}" for p in ("dram","disk") for c in ("nocache","cache") for i in ("noidx","idx") for z in ("none","lz4","zstd")]
+rows=[]
+for ph in ("kg_vcf","sra_fastq","ep_fastq"):
+    for r in (1,2,3):
+        o=C[:]; random.Random(f"{ph}{r}").shuffle(o); rows += [f"{c} {ph} {r}" for c in o]
+open(sys.argv[1],"w").write("\n".join(rows)+"\n")
+PY
+mpiexec -n $NR --ppn 1 --env TAG=$TAG --env SSC_DRAM_GB=$SSC_DRAM_GB --env SSC_DISK_GB=${SSC_DISK_GB:-48} \
+  --env SSC_SCALE=large --env NR=$NR --env END=$END --env LIST=$LIST \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/grid_st_task.sh
+echo "heavy runs done: $(ls /lus/flare/projects/IOWarp/raznaee/accio/results/grid/parts_${TAG}st/ | grep -cE "__(ep_fastq|sra_fastq|kg_vcf)__") / 216"

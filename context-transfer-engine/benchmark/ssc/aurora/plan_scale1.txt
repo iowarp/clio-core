@@ -1,0 +1,3 @@
+# multi-node baseline: one node per arm, schedule 302, same setup (2 nodes)
+scale1 a4gp 4 302 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale1 a4gp 4 302 1 fixed-default fixed:dram-nocache-noidx-none --no-search-charge

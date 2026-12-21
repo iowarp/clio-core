@@ -1,0 +1,23 @@
+#!/bin/bash
+# Many-node live run in the production queue (2026-12-19; new file): one line of PLAN per node, all at once,
+# second tier on DAOS (the flare quota cannot hold 256 tiers). Runs live_plan_x.sh; SSC_EXPERIENCE=0 gives
+# Accio the experience-free SSC. Needs aurora/sophia_relay_x.sh running on a login node.
+#   qsub -v PLAN=$PWD/plan_scale256x.txt,SSC_EXPERIENCE=0 scale_prod.pbs
+#PBS -A IOWarp
+#PBS -q prod
+#PBS -l select=256
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare:daos_user_fs
+#PBS -l daos=daos_user
+#PBS -N accio_scale
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+module use /soft/modulefiles; module load daos
+POOL=${DAOS_POOL:-IOWarp}; CONT=${DAOS_CONT:-accio_tier}
+launch-dfuse.sh ${POOL}:${CONT}
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3480 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env PLAN=$PLAN --env END=$END --env SSC_EXPERIENCE=${SSC_EXPERIENCE:-1} \
+  --env TIER_ROOT=/tmp/$POOL/$CONT \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/live_plan_x.sh
+clean-dfuse.sh ${POOL}:${CONT}
+echo "runs done: $(ls /lus/flare/projects/IOWarp/raznaee/accio/results/live/scale256x/*.jsonl 2>/dev/null | wc -l) / 256"

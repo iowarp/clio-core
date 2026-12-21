@@ -1,0 +1,31 @@
+#!/bin/bash
+# Diagnose refused writes on the DAOS tier: pool free space, container usage, leftover tier directories.
+# Read-only unless CLEAN=1 (then removes tier directories of jobs that are no longer running).
+#   qsub [-v CLEAN=1] aurora/daos_diag.pbs
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:20:00
+#PBS -l filesystems=home:flare:daos_user_fs
+#PBS -l daos=daos_user
+#PBS -N accio_ddiag
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+module use /soft/modulefiles; module load daos
+POOL=${DAOS_POOL:-IOWarp}; CONT=${DAOS_CONT:-accio_tier}
+echo "== pool"; daos pool query $POOL
+echo "== container"; daos container query $POOL $CONT; daos container get-prop $POOL $CONT | head -40
+launch-dfuse.sh ${POOL}:${CONT}
+M=/tmp/$POOL/$CONT
+echo "== top-level entries"; ls -la $M | head -50
+echo "== usage per entry"; du -sh $M/* 2>/dev/null | sort -h | tail -40
+echo "== total"; du -sh $M; df -h $M
+if [ "${CLEAN:-0}" = 1 ]; then
+  running=$(qstat -u $USER 2>/dev/null | awk 'NR>5 && $10=="R"{split($1,a,"."); print a[1]}')
+  for d in $M/*; do
+    j=$(basename $d | grep -o '_[0-9]\{7\}_' | tr -d _)
+    [ -n "$j" ] && ! grep -qw "$j" <<< "$running" && { echo "removing $d"; rm -rf "$d"; }
+  done
+  du -sh $M; daos pool query $POOL | grep -i -A3 "free\|space"
+fi
+clean-dfuse.sh ${POOL}:${CONT}

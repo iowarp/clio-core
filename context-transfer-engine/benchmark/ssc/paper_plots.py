@@ -41,7 +41,6 @@ ARMS = {
     "v10@qwen3:4b+think": ("S2 + SSC (qwen3-4B think)", YELLOW, "s2ssc"),
     "rules": ("Expert rules", GRAY, "nomodel"),
     "rulesh": ("Expert rules + capacity codec", "#a8a7a2", "nomodel"),
-    "wknn10": ("SSC lookup, no model", GREEN, "nomodel"),
     "const": ("Fixed guess", "#b5b4ae", "nomodel"),
     "guards": ("Guards only", "#5f5e5a", "nomodel"),
     "v12d@qwen3:4b": ("S1 + SSC v12d (qwen3-4B)", BLUE, "s1ssc"),
@@ -55,7 +54,7 @@ ARMS = {
     "egreedy": ("epsilon-greedy exploration", "#b8860b", "explore"),
     "explore-warm": ("Exploration kept across runs", "#8b6508", "explore"),
 }
-MAIN = ["const", "guards", "rules", "wknn10", "none@qwen3:4b", "none@llama3.1:8b",
+MAIN = ["const", "guards", "rules", "none@qwen3:4b", "none@llama3.1:8b",
         "none@qwen3:4b+think", "none@qwen3:14b+think", "v10@qwen3:4b+think",
         "v10@llama3.1:8b", "v10@qwen3:4b"]
 NODES = {"05g": "0.5 GB DRAM", "1g": "1 GB DRAM", "4g": "4 GB DRAM",
@@ -260,7 +259,7 @@ def fig_pareto(off, figdir, node="1g", app="gs", metric="score"):
             continue
         s = summarize(d[v])
         label, color, fam = ARMS[v]
-        nm = ["const", "guards", "rulesh", "wknn10"]
+        nm = ["const", "guards", "rulesh"]
         x = max(s["lat_med"], lat_floor) * (1.12 ** (nm.index(v) - 1.5) if v in nm else 1.0)
         hollow = fam in ("s1", "s2")
         ax.errorbar(x, s[yk], yerr=[[s[yk] - s[lk]], [s[hk] - s[yk]]], fmt="none",
@@ -288,7 +287,7 @@ def fig_pareto(off, figdir, node="1g", app="gs", metric="score"):
 
 
 def fig_quality_by_node(off, figdir, app="gs", arms=None):
-    arms = arms or ["rulesh", "wknn10", "none@qwen3:4b", "none@qwen3:4b+think", "v10@qwen3:4b",
+    arms = arms or ["rulesh", "none@qwen3:4b", "none@qwen3:4b+think", "v10@qwen3:4b",
                     "v10@llama3.1:8b"]
     nodes = [n for n in NODES if (n, app) in off]
     if not nodes:
@@ -475,8 +474,7 @@ def fig_main(off, figdir):
     save(fig, figdir, "fig_main_accuracy_speed")
 
 
-def fig_learning_curve(res, figdir, arms=(("wknn10", "SSC lookup, no model", GREEN),
-                                          ("v12d@qwen3:4b", "S1 + SSC (qwen3-4B)", BLUE))):
+def fig_learning_curve(res, figdir, arms=(("v12d@qwen3:4b", "S1 + SSC (qwen3-4B)", BLUE),)):
     """Accuracy vs. how many Gray-Scott phases the node has measured (its experience); mean over
     random subsets with min-max band; top axis: one-time measurement minutes for that many phases."""
     lc = load_lc(res)

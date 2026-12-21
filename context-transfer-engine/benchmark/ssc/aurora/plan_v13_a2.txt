@@ -1,0 +1,11 @@
+# group tag dram sched rep name policy [args]; v13 live (search not charged)
+v13_a2 a2gp 2 301 1 oracle oracle
+v13_a2 a2gp 2 301 1 fixed-default fixed:dram-nocache-noidx-none
+v13_a2 a2gp 2 301 1 fixed-best fixed-best
+v13_a2 a2gp 2 301 1 guards guards
+v13_a2 a2gp 2 301 1 accio13 s1:qwen3:4b --ssc v12d --rules --v13
+v13_a2 a2gp 2 302 1 oracle oracle
+v13_a2 a2gp 2 302 1 fixed-default fixed:dram-nocache-noidx-none
+v13_a2 a2gp 2 302 1 fixed-best fixed-best
+v13_a2 a2gp 2 302 1 guards guards
+v13_a2 a2gp 2 302 1 accio13 s1:qwen3:4b --ssc v12d --rules --v13

@@ -93,8 +93,11 @@ def best_by_phase(grid_path):
 
 
 def run_window(c, phase, tag, seed):
+    env = lifecycle.env_for(c)
+    if os.environ.get("SSC_CHARGE_SEARCH") == "1" and DECLARED[phase]["searched_later"] == "yes":
+        env["SSC_SEARCH"] = "index" if c["indexer"] else "scan"
     r = subprocess.run([sys.executable, os.path.join(HERE, "step.py"), phase, tag, str(seed)],
-                       env=lifecycle.env_for(c), capture_output=True, text=True, timeout=900)
+                       env=env, capture_output=True, text=True, timeout=900)
     lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
     if r.returncode != 0 or not lines:
         raise RuntimeError(f"step failed rc={r.returncode}: {r.stderr[-1500:]}")

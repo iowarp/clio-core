@@ -1,0 +1,129 @@
+# multi-node: 128 nodes run schedule 302 at once on shared flare (4 GB DRAM; peak spill 1.9 GB/node, quota-safe); half Accio, half default
+scale128 a4gp 4 302 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 1 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 2 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 3 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 3 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 4 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 4 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 5 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 5 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 6 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 6 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 7 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 7 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 8 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 8 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 9 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 9 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 10 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 10 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 11 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 11 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 12 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 12 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 13 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 13 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 14 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 14 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 15 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 15 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 16 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 16 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 17 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 17 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 18 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 18 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 19 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 19 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 20 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 20 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 21 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 21 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 22 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 22 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 23 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 23 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 24 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 24 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 25 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 25 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 26 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 26 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 27 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 27 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 28 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 28 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 29 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 29 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 30 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 30 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 31 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 31 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 32 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 32 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 33 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 33 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 34 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 34 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 35 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 35 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 36 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 36 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 37 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 37 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 38 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 38 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 39 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 39 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 40 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 40 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 41 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 41 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 42 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 42 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 43 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 43 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 44 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 44 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 45 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 45 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 46 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 46 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 47 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 47 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 48 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 48 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 49 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 49 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 50 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 50 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 51 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 51 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 52 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 52 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 53 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 53 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 54 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 54 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 55 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 55 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 56 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 56 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 57 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 57 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 58 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 58 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 59 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 59 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 60 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 60 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 61 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 61 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 62 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 62 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 63 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 63 fixed-default fixed:dram-nocache-noidx-none --no-search-charge
+scale128 a4gp 4 302 64 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate --no-search-charge
+scale128 a4gp 4 302 64 fixed-default fixed:dram-nocache-noidx-none --no-search-charge

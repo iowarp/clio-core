@@ -133,7 +133,6 @@ ARMS_MAIN = [
     ("fixed-best", "Best fixed stack (hand-tuned, hindsight)"),
     "Automatic composition (this work)",
     ("v12d@qwen3:4b", "S1 + SSC (qwen3-4B)"), ("v12d@llama3.1:8b", "S1 + SSC (llama3.1-8B)"),
-    ("tr_v12d@qwen3:4b", "S1 + SSC + trial, recurring campaign"), ("tc_v12d@qwen3:4b", "S1 + SSC + trial, single run"),
     ("v10@qwen3:4b", "S1 + SSC, v10 (qwen3-4B)"), ("v10@llama3.1:8b", "S1 + SSC, v10 (llama3.1-8B)"),
     "Competitors: per-application tuners and learned online policies",
     ("stellar5@qwen3:14b", "STELLAR-style LLM tuner, 5 runs/workflow"),
@@ -146,7 +145,6 @@ ARMS_MAIN = [
     ("none@qwen3:4b", "S1, no SSC (qwen3-4B)"),
     ("v10x@qwen3:4b", "S1 + SSC, no node experience"),
     ("rules", "Expert rules"), ("rulesh", "Expert rules + capacity codec"),
-    ("wknn10", "SSC lookup, no model"), ("tr_wknn10", "SSC lookup + trial, recurring campaign"),
     ("explore-first", "Explore each stack, then exploit"), ("egreedy", "$\\epsilon$-greedy exploration"),
     ("explore-warm", "Exploration kept across 10 runs")]
 
@@ -224,7 +222,7 @@ def table_modules(off, paper, key, arms=("v10@qwen3:4b", "none@qwen3:4b+think", 
 def table_ablation(off, paper):
     rows = [("none@qwen3:4b", "No SSC (option list only)"), ("v10x@qwen3:4b", "SSC, no node experience"),
             ("v12d@qwen3:4b", "Full SSC"), ("ng_v12d@qwen3:4b", "Full SSC, guards off"),
-            ("guards", "Guards only (no model)"), ("wknn10", "SSC lookup, no model")]
+            ("guards", "Guards only (no model)")]
     cols = [k for k in [("1g", "wf"), ("05g", "wf"), ("05gp", "wf"), ("16g", "wf"), ("16gp", "wf"), ("L4gp", "wf")] if k in off]
     lines = ["\\begin{tabular}{l" + "rr" * len(cols) + "}", "\\toprule",
              " & " + " & ".join(f"\\multicolumn{{2}}{{c}}{{{APPS[a]}, {pp.NODES.get(n, n)}}}" for n, a in cols) + " \\\\",
@@ -288,37 +286,6 @@ def table_live(res, paper):
         write(os.path.join(paper, "tables", f"live_{node}.tex"), "\n".join(lines) + "\n")
 
 
-def table_agreement(off, paper, keys=(("1g", "wf"), ("05g", "wf"), ("05gp", "wf"), ("16g", "wf"), ("16gp", "wf"), ("L4gp", "wf")), v="v12d@qwen3:4b"):
-    """How often the model's choice per axis equals the model-free lookup's (the option the SSC
-    evidence ranks best), and who is right when they differ (both decisions scored on the grid)."""
-    ax = ("placement", "cache", "compression")
-    lines = ["\\begin{tabular}{lrrrrr}", "\\toprule",
-             "Scenario & place. & cache & codec & differ & model right / lookup right \\\\", "\\midrule"]
-    for k in keys:
-        d = off.get(k)
-        if not d or v not in d or "wknn10" not in d:
-            continue
-        look = {(r["seed"], r["step"]): r for r in d["wknn10"]}
-        per = {a: [] for a in ax}
-        dev = []
-        for r in d[v]:
-            l = look.get((r["seed"], r["step"]))
-            if not l or l["phase"] != r["phase"]:
-                continue
-            for a in ax:
-                per[a].append(r["recommended"][a] == l["recommended"][a])
-            if any(r["recommended"][a] != l["recommended"][a] for a in ax):
-                dev.append((r["slowdown"] <= pp.ACC_WITHIN, l["slowdown"] <= pp.ACC_WITHIN))
-        n = len(per["placement"])
-        if not n:
-            continue
-        lines.append(f"{APPS[k[1]]}, {pp.NODES.get(k[0], k[0])} & " + " & ".join(
-            f"{100 * statistics.mean(per[a]):.0f}\\%" for a in ax) +
-            f" & {100 * len(dev) / n:.0f}\\% & {sum(x for x, _ in dev)} / {sum(y for _, y in dev)} \\\\")
-    lines += ["\\bottomrule", "\\end{tabular}"]
-    write(os.path.join(paper, "tables", "agreement.tex"), "\n".join(lines) + "\n")
-
-
 def table_phases(paper):
     """The campaign's phases: trace source, blob size, blobs and reads per window, ratio, intent."""
     import workload
@@ -362,7 +329,6 @@ def main():
     table_ablation(off, paper)
     table_sweep(off, paper)
     table_live(res, paper)
-    table_agreement(off, paper)
     print("tables:", sorted(os.listdir(os.path.join(paper, "tables"))))
     print("figures:", sorted(f for f in os.listdir(os.path.join(paper, "figures")) if f.endswith(".pdf")))
 

@@ -1,0 +1,32 @@
+#!/bin/bash
+# Reproduce refused writes on the DAOS tier on one node and keep the runtime's log: sk_realign and
+# mt_project (4 MB blobs) with the second tier as primary, on DAOS and, for comparison, on flare.
+#   qsub aurora/daos_repro.pbs
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:30:00
+#PBS -l filesystems=home:flare:daos_user_fs
+#PBS -l daos=daos_user
+#PBS -N accio_drepro
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+module use /soft/modulefiles; module load daos
+POOL=${DAOS_POOL:-IOWarp}; CONT=${DAOS_CONT:-accio_tier}
+launch-dfuse.sh ${POOL}:${CONT}; mount | grep dfuse
+P=$RES/daos_repro_$JOB; mkdir -p $P; END=$(( $(date +%s) + 1600 )); cd $HERE
+for t in daos:/tmp/$POOL/$CONT/repro_$JOB flare:$SSC_BASE/tier/repro_$JOB; do
+  name=${t%%:*}; dir=${t#*:}; mkdir -p $dir
+  for ph in sk_realign mt_project; do
+    SSC_DISK_DIR=$dir SSC_DRAM_GB=4 SSC_DISK_GB=48 SSC_SCALE=large SSC_DEADLINE=$END SSC_SETUP_S=0 \
+      timeout 400 taskset -c 0-31 $PY run_grid.py $P/${name}_$ph.jsonl --phases $ph --repeat 1 \
+      --only disk-nocache-noidx-none > $P/${name}_$ph.out 2>&1
+    echo "$name $ph rc=$? $(python3 -c "import json;r=json.loads(open('$P/${name}_$ph.jsonl').readline());print('failed',r['failed_puts'],'of',r['n_puts'],r['used_bytes'])" 2>&1)"
+    cp $SSC_ROOT/runtime.log $P/${name}_${ph}_runtime.log 2>/dev/null
+    ls -la $dir; pkill -f chimaera 2>/dev/null; sleep 2
+  done
+  rm -rf "${dir:?}"
+done
+grep -h -i "error\|fail\|errno\|ENOSPC\|timeout" $P/*_runtime.log | sort | uniq -c | sort -rn | head -30
+clean-dfuse.sh ${POOL}:${CONT}

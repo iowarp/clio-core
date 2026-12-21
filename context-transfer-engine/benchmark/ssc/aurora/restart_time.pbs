@@ -1,0 +1,19 @@
+#!/bin/bash
+# Restart (placement change) vs live swap timing, 4 and 16 GB DRAM in front of 48 GB on flare (time_restart.py).
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_rst
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/restart_$JOB; mkdir -p $O
+export SSC_DISK_DIR=$SSC_BASE/tier/restart_$JOB; mkdir -p $SSC_DISK_DIR
+for g in 4 16; do
+  SSC_DRAM_GB=$g SSC_DISK_GB=48 SSC_SCALE=large ROUNDS=10 PHASE=mt_fit taskset -c 0-31 timeout 1500 \
+    $PY time_restart.py $O/restart.jsonl
+done
+rm -rf $SSC_DISK_DIR $SSC_TMP
+echo RESTART_DONE

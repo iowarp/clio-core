@@ -1,0 +1,16 @@
+# v13 on the three seen setups (not held out); S2 = same context with thinking, seeds 101-103
+a4gp v13@qwen3:4b 101-110
+a8gp v13@qwen3:4b 101-110
+a16gp v13@qwen3:4b 101-110
+a4gp tr_v13@qwen3:4b 101-110
+a8gp tr_v13@qwen3:4b 101-110
+a16gp tr_v13@qwen3:4b 101-110
+a4gp v13@qwen3:4b+think 101
+a4gp v13@qwen3:4b+think 102
+a4gp v13@qwen3:4b+think 103
+a8gp v13@qwen3:4b+think 101
+a8gp v13@qwen3:4b+think 102
+a8gp v13@qwen3:4b+think 103
+a16gp v13@qwen3:4b+think 101
+a16gp v13@qwen3:4b+think 102
+a16gp v13@qwen3:4b+think 103

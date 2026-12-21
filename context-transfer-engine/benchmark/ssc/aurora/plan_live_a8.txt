@@ -1,0 +1,16 @@
+# held-out 8 GB setup, live, search not charged (indexed search hangs, see search_probe)
+a8gp_u a8gp 8 301 1 fixed-default fixed:dram-nocache-noidx-none 
+a8gp_u a8gp 8 301 1 fixed-best fixed-best 
+a8gp_u a8gp 8 301 1 guards guards 
+a8gp_u a8gp 8 301 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a8gp_u a8gp 8 301 1 oracle oracle 
+a8gp_u a8gp 8 302 1 fixed-default fixed:dram-nocache-noidx-none 
+a8gp_u a8gp 8 302 1 fixed-best fixed-best 
+a8gp_u a8gp 8 302 1 guards guards 
+a8gp_u a8gp 8 302 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a8gp_u a8gp 8 302 1 oracle oracle 
+a8gp_u a8gp 8 303 1 fixed-default fixed:dram-nocache-noidx-none 
+a8gp_u a8gp 8 303 1 fixed-best fixed-best 
+a8gp_u a8gp 8 303 1 guards guards 
+a8gp_u a8gp 8 303 1 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a8gp_u a8gp 8 303 1 oracle oracle 

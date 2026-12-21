@@ -1,0 +1,15 @@
+#!/bin/bash
+# Live end-to-end runs on Aurora: one line of PLAN per node (see live_plan.sh).
+#   qsub -l select=<lines in PLAN> -v PLAN=$PWD/plan_x.txt live_packed.pbs
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=10
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_pack
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env PLAN=$PLAN \
+  --env END=$END \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/live_plan.sh

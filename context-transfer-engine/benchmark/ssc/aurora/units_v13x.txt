@@ -1,0 +1,17 @@
+# 2026-12-08: v13x = v13 context WITHOUT node experience (no grid needed), no override; S1 seeds 101-110, S2 101-103
+a2gp v13x@qwen3:4b 101-110
+a4gp v13x@qwen3:4b 101-110
+a8gp v13x@qwen3:4b 101-110
+a16gp v13x@qwen3:4b 101-110
+a2gp v13x@qwen3:4b+think 101
+a2gp v13x@qwen3:4b+think 102
+a2gp v13x@qwen3:4b+think 103
+a4gp v13x@qwen3:4b+think 101
+a4gp v13x@qwen3:4b+think 102
+a4gp v13x@qwen3:4b+think 103
+a8gp v13x@qwen3:4b+think 101
+a8gp v13x@qwen3:4b+think 102
+a8gp v13x@qwen3:4b+think 103
+a16gp v13x@qwen3:4b+think 101
+a16gp v13x@qwen3:4b+think 102
+a16gp v13x@qwen3:4b+think 103

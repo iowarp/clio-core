@@ -1,0 +1,25 @@
+#!/bin/bash
+# Locate the multi-second window stall: per-op latency, 3 client modes x 2 compositions, ep_map and
+# sk_gvcf (both fit in DRAM, so no Lustre involved), 1 GB DRAM + 2 GB tier on flare.
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_stall
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/stall_$JOB; mkdir -p $O
+export SSC_DISK_DIR=$SSC_BASE/tier/stall_$JOB SSC_DRAM_GB=1 SSC_DISK_GB=2; mkdir -p $SSC_DISK_DIR
+export CLIO_SHM_TRACE=1
+for c in dram-nocache-idx-none dram-cache-idx-none; do
+  for m in same spawn settle; do
+    for ph in ep_map sk_gvcf; do
+      taskset -c 0-31 timeout 600 $PY stall_probe.py $c $ph 15 $m $O/probe.jsonl > $O/log_${c}_${m}_$ph.txt 2>&1
+      echo "$c $m $ph rc=$?"
+    done
+  done
+done
+cp $SSC_ROOT/runtime.log $O/ 2>/dev/null
+rm -rf $SSC_DISK_DIR $SSC_TMP; echo STALL_DONE

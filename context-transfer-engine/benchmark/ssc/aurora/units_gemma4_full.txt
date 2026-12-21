@@ -1,0 +1,6 @@
+# gemma4:26b-a4b, thinking off, v13 SSC, every Aurora setup, seeds 101-110 (as gpt-oss-120b in Tables 2-3).
+# One setup per lane: 2 nodes x 2 sockets. ~250 s per 111 windows -> ~15 min per setup.
+a4gp v13@gemma4:26b-a4b 101-110
+a8gp v13@gemma4:26b-a4b 101-110
+a16gp v13@gemma4:26b-a4b 101-110
+a2gp v13@gemma4:26b-a4b 101-110

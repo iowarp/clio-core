@@ -1,0 +1,40 @@
+#!/bin/bash
+# Does Ollama answer on an Aurora compute node (CPU only), and with which threads / pinning?
+#   qsub ollama_probe.pbs
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:30:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_olprobe
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+B=/lus/flare/projects/IOWarp/raznaee/accio; LOG=$B/logs/olprobe_${PBS_JOBID%%.*}; mkdir -p $LOG
+lscpu | grep -E "^CPU\(s\)|Socket|Core|NUMA node[0-9]"
+ask() {  # ask <port> <num_thread>: one short thinking-off chat, as s1_bridge.py sends it
+  local t0=$(date +%s.%N)
+  local r=$(curl -s --noproxy '*' -m 120 http://127.0.0.1:$1/api/chat -d "{\"model\":\"qwen3:4b\",\"stream\":false,\"think\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Answer with one JSON object {\\\"cache\\\": \\\"enable\\\" or \\\"disable\\\"}.\"}],\"options\":{\"temperature\":0,\"num_predict\":200,\"num_ctx\":16384,\"num_thread\":$2}}")
+  echo "  $(echo "$(date +%s.%N) - $t0" | bc | cut -c1-6)s  $(echo "$r" | python3 -c 'import json,sys
+try:
+  d=json.load(sys.stdin); print(repr(d["message"]["content"][:80]), "prompt_eval", d.get("prompt_eval_count"), round(d.get("prompt_eval_duration",0)/1e9,2), "eval", d.get("eval_count"), round(d.get("eval_duration",0)/1e9,2))
+except Exception as e: print("FAIL", e)' 2>&1)"
+}
+serve() {  # serve <name> <port> <taskset cpus or ""> [env...]
+  local n=$1 p=$2 c=$3; shift 3
+  env CUDA_VISIBLE_DEVICES= OLLAMA_HOST=127.0.0.1:$p OLLAMA_MODELS=$B/models OLLAMA_KEEP_ALIVE=-1 \
+    OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=16384 "$@" \
+    ${c:+taskset -c $c} $B/ollama/bin/ollama serve > $LOG/$n.log 2>&1 &
+  SRV=$!
+  for _ in $(seq 60); do curl -s --noproxy '*' http://127.0.0.1:$p/api/version >/dev/null && return; sleep 1; done
+}
+run() {  # run <name> <taskset cpus> <num_thread> [env...]
+  local n=$1 c=$2 t=$3; shift 3
+  echo "== $n (cpus=${c:-all} num_thread=$t $*)"
+  serve $n 11700 "$c" "$@"; ask 11700 $t; ask 11700 $t; kill $SRV; wait $SRV 2>/dev/null; sleep 2
+}
+run pin52_t52   0-51 52
+run nopin_t52   ""   52
+run pin52_t26   0-51 26
+run nopin_t16   ""   16
+run noamx_t52   0-51 52 GGML_CPU_NO_AMX=1 OLLAMA_LLM_LIBRARY=cpu_avx2
+echo PROBE_DONE

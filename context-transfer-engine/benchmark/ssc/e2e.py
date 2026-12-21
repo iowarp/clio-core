@@ -10,6 +10,8 @@ policy
     heuristic        expert rules over the same window features, after each window, with the safety rules
     heuristic2       the same rules plus a capacity rule (zstd when the raw window would not fit):
                      the fair expert baseline, written before any run with it
+    guards           no model: the default stack, the indexer when declared, a codec when the raw
+                     window would not fit (the expert's hand-written rules), with the safety rules
     llm:<model>      System 2 baseline: a local reasoning LLM (Ollama) reads the same SSC and answers
                      the same questions, with the same derived action, gates and safety rules
 
@@ -187,7 +189,7 @@ def request(builder, obs):
             ssc_v8.SPEED_ONLY = True
             ssc_v8.FIT_AWARE = SSC_VERSION in ("v11", "v12d")
             # v12d (frozen on the Gray-Scott practice schedules): measured ratios next to the cost
-            # words, physical capacity; decisive evidence overrides the model in finish()
+            # words, physical capacity
             ssc_v8.SHOW_RATIO = SSC_VERSION == "v12d"
             ssc_v8.CAPACITY = 1.0 if SSC_VERSION == "v12d" else 0.8
             text, qs = ssc_v8.build_v9(obs["window"], obs["ratio"], DECLARED[obs["phase"]], obs["tiers"],
@@ -221,15 +223,8 @@ def finish(builder, ctx, raw, lat):
     # v2: low-confidence changes only after a shift from the dominant class. v3: also when the
     # class differs from the previous window (a return to the dominant class is a transition too)
     need = 0.0 if st["drift"]["shift"] or (SSC_VERSION != "v2" and moved) else MIN_CONF
-    forced = {}
-    if SSC_VERSION == "v12d":
-        # decisive evidence (every other option > 1.15x slower on similar workloads) decides that
-        # axis; near-ties stay with the model (as in ablate_ssc.py)
-        import ssc_v8
-        forced = ssc_v8.decisive(obs["window"], obs["ratio"], DECLARED[obs["phase"]], tiers, obs["phase"], CELLS)
-        rec.update(forced)
-    changed = [ax for ax in rec if rec[ax] != cur[ax] and (ax in forced or (
-               ans[ax].get("pred") is not None and (ans[ax].get("conf") or 0) >= need))]
+    changed = [ax for ax in rec if rec[ax] != cur[ax] and
+               ans[ax].get("pred") is not None and (ans[ax].get("conf") or 0) >= need]
     prop = dict(cur)
     for ax in changed:
         prop[ax] = rec[ax]
@@ -240,7 +235,7 @@ def finish(builder, ctx, raw, lat):
         codecs = {k: float(v) for k, v in dist.items() if k != "none"} or {"lz4": 1.0}
         prop["compression"] = max(codecs, key=codecs.get)
         gated = True
-    info = {"answers": {k: v.get("pred") for k, v in ans.items()}, "decisive": forced,
+    info = {"answers": {k: v.get("pred") for k, v in ans.items()},
             "conf": {k: v.get("conf") for k, v in ans.items()}, "drift": st["drift"],
             "changed_axes": changed, "gated": gated, "moved": moved, "decision_latency_s": lat}
     return (prop if prop != cur else None), info
@@ -293,6 +288,8 @@ def step(c, phase, tag, seed, start=0, watermark=None):
     env = lifecycle.env_for(c)
     if watermark:
         env["SSC_WATERMARK"] = str(watermark)
+    if os.environ.get("SSC_CHARGE_SEARCH") == "1" and DECLARED[phase]["searched_later"] == "yes":
+        env["SSC_SEARCH"] = "index" if c["indexer"] else "scan"
     r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "step.py"),
                         phase, tag, str(seed), str(start)], env=env, capture_output=True, text=True, timeout=900)
     lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
@@ -348,6 +345,11 @@ def main():
     ap.add_argument("--schedule", default=DEFAULT_SCHEDULE)
     ap.add_argument("--grid", default="/ssc-bench/live_results/grid_gs.jsonl")
     ap.add_argument("--ssc", choices=["v2", "v3", "v4", "v5", "v6", "v10", "v11", "v12d", "none"], default="v2")
+    ap.add_argument("--fit-gate", action="store_true",
+                    help="evidence only from workloads in the window's DRAM fit state (ssc_v8.FIT_GATE)")
+    ap.add_argument("--v13", action="store_true",
+                    help="v13 evidence selection (ssc_v8.V13): per question, only similar workloads in the "
+                         "same fit state; used with --ssc v12d (= v13 in ablate_ssc.py)")
     ap.add_argument("--rules", action="store_true",
                     help="agentjev/llm: declared-requirement gate + capacity-watermark overflow reflex")
     ap.add_argument("--async-decide", action="store_true",
@@ -381,6 +383,12 @@ def main():
     if a.policy.startswith("s1:"):
         # fast local model through s1_bridge.py (thinking off unless the model ends in +think)
         queue = os.environ.get("SSC_QUEUE_ROOT", "/ssc-bench") + "/live_queue_s1_" + a.policy[3:].replace(":", "_").replace(".", "_")
+    if a.fit_gate:
+        import ssc_v8
+        ssc_v8.FIT_GATE = True
+    if a.v13:
+        import ssc_v8
+        ssc_v8.V13, ssc_v8.FIT_GATE = True, False
     if a.ssc in ("v10", "v11", "v12d") and os.path.exists(a.grid):
         import statistics
         acc = {}
@@ -414,7 +422,7 @@ def main():
                 overflowed = False
                 c = dict(best[phase])
                 row.update(recompose_s=s, recompose_mode=mode)
-            rules = (model and a.rules) or a.policy.startswith("heuristic")
+            rules = (model and a.rules) or a.policy.startswith("heuristic") or a.policy == "guards"
             if rules and DECLARED[phase]["searched_later"] == "yes" and not c["indexer"]:
                 # declared requirement: the stream says it will be searched, so the indexer goes
                 # in before its first write (like the feasibility gate, never left to the model)
@@ -433,6 +441,9 @@ def main():
                 obs = run_window(c, phase, f"w{i}_{phase}", seed=i)
             obs["phase"] = phase           # v10/v11 leave the window's own workload out of the experience
             res = obs["result"]
+            if "search_s" in res:     # the later search is part of the stream's I/O
+                res["wall_s"] += res["search_s"]
+                row.update(search_s=res["search_s"], search_mode=res["search_mode"], search_hits=res["search_hits"])
             row.update(composition=dict(c), wall_s=res["wall_s"], mb_per_s=res["mb_per_s"],
                        failed_puts=res["failed_puts"],
                        search_miss=DECLARED[phase]["searched_later"] == "yes" and not c["indexer"],
@@ -467,6 +478,14 @@ def main():
             elif a.policy == "heuristic2":
                 new, info = decide_heuristic2(c, obs, DECLARED[phase])
                 row.update(info)
+            elif a.policy == "guards":
+                rec = dict(compose.DEFAULT, indexer=DECLARED[phase]["searched_later"] == "yes")
+                need = obs["window"]["bytes_put"] / (1 << 30)
+                free = sum(t["remaining_gb"] for t in obs["tiers"].values())
+                rec["compression"] = ("none" if need <= 0.8 * free else
+                                      "lz4" if need / max(obs["ratio"], 1.0) <= 0.8 * free else "zstd")
+                row["decided"] = dict(rec)
+                new = rec if rec != c else None
             if new is not None:
                 proc, s, mode = recompose(proc, c, new, overflowed)
                 overflowed = False

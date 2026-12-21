@@ -1,0 +1,42 @@
+#!/bin/bash
+# Probe: can the second tier live on DAOS (dfuse) or a striped flare directory? Lists the IOWarp DAOS
+# pools, creates a POSIX container, mounts it with dfuse, and measures one light and one heavy grid cell
+# (disk placement, so the tier is exercised) on flare stripe 1, flare stripe 8 and DAOS.
+#   qsub aurora/daos_probe.pbs
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=00:30:00
+#PBS -l filesystems=home:flare:daos_user_fs
+#PBS -l daos=daos_user
+#PBS -N accio_daos
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+module use /soft/modulefiles; module load daos
+set -x
+POOL=${DAOS_POOL:-IOWarp}; CONT=${DAOS_CONT:-accio_tier}
+daos pool list
+daos pool query $POOL || { echo "NO POOL $POOL"; exit 1; }
+daos container query $POOL $CONT >/dev/null 2>&1 || \
+  daos container create --type POSIX --chunk-size=2047152 --properties rd_fac:1 $POOL $CONT
+daos container list $POOL
+launch-dfuse.sh ${POOL}:${CONT}
+MNT=/tmp/$POOL/$CONT; mount | grep dfuse; df -h $MNT
+set +x
+P=$RES/daos_probe; mkdir -p $P; END=$(( $(date +%s) + 1500 ))
+STR8=$SSC_BASE/tier/probe_s8_$JOB; mkdir -p $STR8; lfs setstripe -c 8 -S 4M $STR8
+cd $HERE
+for t in flare1:$SSC_BASE/tier/probe_s1_$JOB flare8:$STR8 daos:$MNT/probe_$JOB; do
+  name=${t%%:*}; dir=${t#*:}; mkdir -p $dir; lfs getstripe -c $dir 2>/dev/null
+  for cell in "disk-nocache-noidx-none mt_fit" "disk-nocache-noidx-none kg_vcf"; do
+    set -- $cell
+    t0=$(date +%s)
+    SSC_DISK_DIR=$dir SSC_DRAM_GB=4 SSC_DISK_GB=48 SSC_SCALE=large SSC_DEADLINE=$END SSC_SETUP_S=0 \
+      timeout 600 taskset -c 0-31 $PY run_grid.py $P/${name}_${1}__$2.jsonl --phases $2 --repeat 1 --only $1 \
+      > $P/${name}_${1}__$2.log 2>&1
+    echo "$name $1 $2 rc=$? $(( $(date +%s) - t0 ))s $(tail -c 300 $P/${name}_${1}__$2.jsonl 2>/dev/null)"
+  done
+  rm -rf "${dir:?}"
+done
+clean-dfuse.sh ${POOL}:${CONT}

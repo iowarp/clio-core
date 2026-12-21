@@ -1,0 +1,15 @@
+#!/bin/bash
+# Live end-to-end runs on Aurora: one arm per node (arms file), all on the same schedule.
+#   qsub -v TAG=a4gp,SSC_DRAM_GB=4,SCHED=301,REP=1,ARMS=$PWD/arms_main.txt live.pbs
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=10
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_live
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env TAG=$TAG --env SSC_DRAM_GB=$SSC_DRAM_GB --env SCHED=$SCHED \
+  --env REP=${REP:-1} --env ARMS=$ARMS --env END=$END \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/live_arm.sh

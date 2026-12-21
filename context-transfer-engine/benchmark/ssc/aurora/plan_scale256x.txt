@@ -1,0 +1,257 @@
+# 2026-12-19 many nodes: 256 nodes run schedule 302 at once (4 GB DRAM, second tier on DAOS); half experience-free Accio (gemma-4-31B thinking off, Sophia via login relay), half default
+scale256x a4gp 4 302 1 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 1 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 2 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 2 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 3 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 3 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 4 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 4 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 5 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 5 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 6 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 6 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 7 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 7 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 8 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 8 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 9 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 9 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 10 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 10 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 11 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 11 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 12 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 12 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 13 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 13 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 14 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 14 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 15 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 15 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 16 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 16 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 17 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 17 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 18 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 18 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 19 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 19 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 20 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 20 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 21 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 21 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 22 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 22 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 23 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 23 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 24 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 24 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 25 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 25 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 26 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 26 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 27 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 27 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 28 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 28 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 29 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 29 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 30 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 30 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 31 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 31 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 32 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 32 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 33 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 33 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 34 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 34 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 35 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 35 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 36 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 36 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 37 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 37 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 38 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 38 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 39 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 39 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 40 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 40 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 41 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 41 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 42 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 42 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 43 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 43 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 44 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 44 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 45 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 45 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 46 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 46 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 47 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 47 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 48 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 48 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 49 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 49 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 50 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 50 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 51 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 51 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 52 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 52 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 53 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 53 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 54 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 54 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 55 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 55 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 56 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 56 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 57 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 57 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 58 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 58 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 59 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 59 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 60 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 60 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 61 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 61 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 62 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 62 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 63 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 63 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 64 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 64 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 65 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 65 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 66 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 66 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 67 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 67 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 68 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 68 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 69 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 69 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 70 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 70 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 71 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 71 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 72 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 72 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 73 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 73 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 74 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 74 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 75 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 75 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 76 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 76 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 77 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 77 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 78 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 78 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 79 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 79 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 80 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 80 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 81 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 81 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 82 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 82 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 83 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 83 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 84 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 84 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 85 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 85 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 86 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 86 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 87 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 87 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 88 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 88 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 89 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 89 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 90 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 90 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 91 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 91 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 92 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 92 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 93 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 93 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 94 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 94 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 95 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 95 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 96 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 96 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 97 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 97 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 98 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 98 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 99 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 99 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 100 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 100 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 101 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 101 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 102 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 102 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 103 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 103 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 104 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 104 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 105 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 105 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 106 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 106 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 107 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 107 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 108 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 108 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 109 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 109 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 110 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 110 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 111 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 111 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 112 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 112 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 113 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 113 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 114 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 114 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 115 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 115 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 116 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 116 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 117 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 117 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 118 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 118 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 119 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 119 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 120 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 120 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 121 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 121 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 122 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 122 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 123 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 123 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 124 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 124 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 125 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 125 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 126 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 126 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 127 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 127 default fixed:dram-nocache-noidx-none --no-search-charge
+scale256x a4gp 4 302 128 accio_x s1:sophia:google/gemma-4-31B-it --ssc v12d --rules --v13 --no-search-charge
+scale256x a4gp 4 302 128 default fixed:dram-nocache-noidx-none --no-search-charge

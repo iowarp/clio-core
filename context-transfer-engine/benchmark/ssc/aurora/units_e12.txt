@@ -1,0 +1,9 @@
+# E1/E2: which axes the model decides (v12d, instrumented) and the model alone on every axis (v12)
+a4gp v12d@qwen3:4b 101-110
+a4gp v12@qwen3:4b 101-110
+a16gp v12d@qwen3:4b 101-110
+a16gp v12@qwen3:4b 101-110
+a4gp v12d@qwen3:8b 101-110
+a4gp v12@qwen3:8b 101-110
+a16gp v12d@qwen3:8b 101-110
+a16gp v12@qwen3:8b 101-110

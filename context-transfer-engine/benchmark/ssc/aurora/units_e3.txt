@@ -1,0 +1,9 @@
+# E3: thinking on (S2) with the full SSC, one seed per unit (slow on the CPU); 4 GB first: the fact-evidence conflict (VCF)
+a4gp v12d@qwen3:4b+think 101
+a4gp v12d@qwen3:4b+think 102
+a4gp v12d@qwen3:4b+think 103
+a4gp v12d@qwen3:4b+think 104
+a4gp v12d@qwen3:4b+think 105
+a16gp v12d@qwen3:4b+think 101
+a16gp v12d@qwen3:4b+think 102
+a16gp v12d@qwen3:4b+think 103

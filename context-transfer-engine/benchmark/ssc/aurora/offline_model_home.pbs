@@ -1,0 +1,16 @@
+#!/bin/bash
+# Accio offline replay on the Aurora grids, model on the CPU (two lanes per node, one per socket).
+#   qsub -q debug -l select=1 -v UNITS=$HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/units_smoke.txt offline_model.pbs
+#   qsub -v UNITS=.../units_main.txt offline_model.pbs        (10 nodes = 20 lanes = all 20 units at once)
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=10
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_offh
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --cpu-bind none --env UNITS=$UNITS --env END=$END --env OSUF=${OSUF:-} \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/offline_model_home.sh
+ls /lus/flare/projects/IOWarp/raznaee/accio/results/offline/*_wf_*@*.jsonl 2>/dev/null; ls /lus/flare/projects/IOWarp/raznaee/accio/results/offline/

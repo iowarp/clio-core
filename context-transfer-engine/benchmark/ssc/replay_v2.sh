@@ -3,7 +3,7 @@
 cd "$(dirname "$0")"
 G=$1; export SSC_DRAM_GB=$2 SSC_DISK_GB=$3; O=$4
 rm -f $O
-python3 ablate_ssc.py $O --seeds 1-3 --grid $G --variants const,rulesh,wknn10,wknn11 > /dev/null 2>&1
+python3 ablate_ssc.py $O --seeds 1-3 --grid $G --variants const,rulesh > /dev/null 2>&1
 python3 ablate_ssc.py $O --seeds 1-3 --grid $G --variants "none@qwen3:4b,v10@qwen3:4b,v11@qwen3:4b" > /dev/null 2>&1
 python3 ablate_ssc.py --summary $O
 python3 - $G <<'PY'

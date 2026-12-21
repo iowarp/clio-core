@@ -1,0 +1,19 @@
+#!/bin/bash
+# The WfCommons grid with the second tier on a flare directory striped over STRIPE OSTs (default 8,
+# 4 MiB stripes) instead of the default stripe count 1. Otherwise as grid_large.pbs.
+#   qsub -v TAG=s4gp,SSC_DRAM_GB=4,STRIPE=8 aurora/grid_stripe.pbs
+#PBS -A IOWarp
+#PBS -q debug-scaling
+#PBS -l select=32
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_gstripe
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+TR=/lus/flare/projects/IOWarp/raznaee/accio/tier_stripe${STRIPE:-8}; mkdir -p $TR; lfs setstripe -c ${STRIPE:-8} -S 4M $TR
+NR=$(sort -u $PBS_NODEFILE | wc -l); END=$(( $(date +%s) + 3540 ))
+mpiexec -n $NR --ppn 1 --env TAG=$TAG --env SSC_DRAM_GB=$SSC_DRAM_GB --env SSC_DISK_GB=${SSC_DISK_GB:-48} \
+  --env SSC_SCALE=large --env NR=$NR --env END=$END --env TIER_ROOT=$TR \
+  $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/grid_task.sh
+P=/lus/flare/projects/IOWarp/raznaee/accio/results/grid/parts_$TAG
+echo "tasks done: $(ls $P/*.jsonl 2>/dev/null | wc -l) / 264"

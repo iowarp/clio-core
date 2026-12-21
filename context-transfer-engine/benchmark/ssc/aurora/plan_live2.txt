@@ -1,0 +1,31 @@
+# group tag dram sched rep name policy [args]; search not charged (indexed search hangs, see search_probe)
+a4gp_u a4gp 4 301 2 fixed-default fixed:dram-nocache-noidx-none 
+a4gp_u a4gp 4 301 2 fixed-best fixed-best 
+a4gp_u a4gp 4 301 2 guards guards 
+a4gp_u a4gp 4 301 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a4gp_u a4gp 4 301 2 oracle oracle 
+a4gp_u a4gp 4 302 2 fixed-default fixed:dram-nocache-noidx-none 
+a4gp_u a4gp 4 302 2 fixed-best fixed-best 
+a4gp_u a4gp 4 302 2 guards guards 
+a4gp_u a4gp 4 302 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a4gp_u a4gp 4 302 2 oracle oracle 
+a4gp_u a4gp 4 303 2 fixed-default fixed:dram-nocache-noidx-none 
+a4gp_u a4gp 4 303 2 fixed-best fixed-best 
+a4gp_u a4gp 4 303 2 guards guards 
+a4gp_u a4gp 4 303 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a4gp_u a4gp 4 303 2 oracle oracle 
+a16gp_u a16gp 16 301 2 fixed-default fixed:dram-nocache-noidx-none 
+a16gp_u a16gp 16 301 2 fixed-best fixed-best 
+a16gp_u a16gp 16 301 2 guards guards 
+a16gp_u a16gp 16 301 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a16gp_u a16gp 16 301 2 oracle oracle 
+a16gp_u a16gp 16 302 2 fixed-default fixed:dram-nocache-noidx-none 
+a16gp_u a16gp 16 302 2 fixed-best fixed-best 
+a16gp_u a16gp 16 302 2 guards guards 
+a16gp_u a16gp 16 302 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a16gp_u a16gp 16 302 2 oracle oracle 
+a16gp_u a16gp 16 303 2 fixed-default fixed:dram-nocache-noidx-none 
+a16gp_u a16gp 16 303 2 fixed-best fixed-best 
+a16gp_u a16gp 16 303 2 guards guards 
+a16gp_u a16gp 16 303 2 accio-g s1:qwen3:4b --ssc v12d --rules --fit-gate
+a16gp_u a16gp 16 303 2 oracle oracle 

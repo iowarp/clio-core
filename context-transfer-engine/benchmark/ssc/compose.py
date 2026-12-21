@@ -47,7 +47,7 @@ def render(c, root, dram_gb=None, disk_gb=None):
     y = f"""networking:
   port: {os.environ.get('SSC_PORT', '9413')}
 runtime:
-  num_threads: 4
+  num_threads: {os.environ.get('SSC_NUM_THREADS', '4')}
   queue_depth: 1024
 viz:
   enabled: {os.environ.get('SSC_VIZ', 'true')}

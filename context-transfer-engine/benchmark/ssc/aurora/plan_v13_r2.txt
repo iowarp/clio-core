@@ -1,0 +1,26 @@
+# group tag dram sched rep name policy [args]; v13 live (search not charged)
+v13_a4 a4gp 4 301 2 oracle oracle
+v13_a4 a4gp 4 301 2 fixed-default fixed:dram-nocache-noidx-none
+v13_a4 a4gp 4 301 2 fixed-best fixed-best
+v13_a4 a4gp 4 301 2 guards guards
+v13_a4 a4gp 4 301 2 accio13 s1:qwen3:4b --ssc v12d --rules --v13
+v13_a4 a4gp 4 302 2 oracle oracle
+v13_a4 a4gp 4 302 2 fixed-default fixed:dram-nocache-noidx-none
+v13_a4 a4gp 4 302 2 fixed-best fixed-best
+v13_a4 a4gp 4 302 2 guards guards
+v13_a4 a4gp 4 302 2 accio13 s1:qwen3:4b --ssc v12d --rules --v13
+v13_a16 a16gp 16 301 2 oracle oracle
+v13_a16 a16gp 16 301 2 fixed-default fixed:dram-nocache-noidx-none
+v13_a16 a16gp 16 301 2 fixed-best fixed-best
+v13_a16 a16gp 16 301 2 guards guards
+v13_a16 a16gp 16 301 2 accio13 s1:qwen3:4b --ssc v12d --rules --v13
+v13_a16 a16gp 16 302 2 oracle oracle
+v13_a16 a16gp 16 302 2 fixed-default fixed:dram-nocache-noidx-none
+v13_a16 a16gp 16 302 2 fixed-best fixed-best
+v13_a16 a16gp 16 302 2 guards guards
+v13_a16 a16gp 16 302 2 accio13 s1:qwen3:4b --ssc v12d --rules --v13
+v13_a16 a16gp 16 303 2 oracle oracle
+v13_a16 a16gp 16 303 2 fixed-default fixed:dram-nocache-noidx-none
+v13_a16 a16gp 16 303 2 fixed-best fixed-best
+v13_a16 a16gp 16 303 2 guards guards
+v13_a16 a16gp 16 303 2 accio13 s1:qwen3:4b --ssc v12d --rules --v13

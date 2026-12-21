@@ -1,0 +1,8 @@
+# Thinking OFF + v13 SSC on the node CPU, for the CPU-vs-GPU comparison with the Sophia 2x2
+# (offline_sophia/*_2x2). a4gp, seeds 101-103 one unit each; debug, 2 nodes = 4 lanes.
+a4gp v13@nemotron-3-super:120b 101
+a4gp v13@gemma4:31b 101
+a4gp v13@nemotron-3-super:120b 102
+a4gp v13@gemma4:31b 102
+a4gp v13@nemotron-3-super:120b 103
+a4gp v13@gemma4:31b 103

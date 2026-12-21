@@ -1,0 +1,26 @@
+#!/bin/bash
+# Copy of ab_indexer.pbs (2026-12-19): indexer drain re-measure after the yield(1.0) + search fix, plus the runtime's cache and indexer tests.
+# unpatched vs. fixed runtime: ep_map at large scale, 16 GB DRAM + 48 GB tier on flare, indexer on,
+# cache off/on; grid protocol (warm-up + 3 repeats) and 6 back-to-back windows (live-like).
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_ab2
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+cd $HERE; O=$RES/ab2_$JOB; mkdir -p $O
+export SSC_SCALE=large SSC_DRAM_GB=16 SSC_DISK_GB=48 SSC_DISK_DIR=$SSC_BASE/tier/ab2_$JOB; mkdir -p $SSC_DISK_DIR
+( cd $HOME/clio-core-ssc/build && timeout 900 ctest -R "cache|indexer" --output-on-failure > $O/ctest.log 2>&1; echo "ctest rc=$?"; tail -5 $O/ctest.log )
+for b in orig fixed; do
+  [ $b = orig ] && export CLIO_BIN=$HOME/clio-core-ssc-orig/build/bin || export CLIO_BIN=$HOME/clio-core-ssc/build/bin
+  for c in dram-nocache-idx-none dram-cache-idx-none; do
+    taskset -c 0-31 timeout 900 $PY run_grid.py $O/grid_$b.jsonl --phases ep_map --repeat 3 --only $c > $O/grid_${b}_$c.log 2>&1
+    echo "$b grid $c rc=$?"
+    taskset -c 0-31 timeout 600 $PY stall_probe.py $c ep_map 6 same $O/probe_$b.jsonl > /dev/null 2>&1
+    echo "$b probe $c rc=$? stalls=$(grep -c STALLED $SSC_ROOT/runtime.log)"; cp $SSC_ROOT/runtime.log $O/runtime_${b}_$c.log 2>/dev/null
+  done
+done
+rm -rf $SSC_DISK_DIR $SSC_TMP; echo AB_DONE
