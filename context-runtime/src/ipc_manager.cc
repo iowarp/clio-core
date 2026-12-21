@@ -4362,7 +4362,11 @@ bool IpcManager::ReattachShm() {
   // Nobody may read the response ring while ClientInitShm replaces it: the
   // receive thread is joined, inline drainers are kept out by the lock.
   if (shm_recv_running_.exchange(false)) {
-    // The runtime may have died in the middle of an answer: don't wait for it.
+    // Don't wait for the rest of an answer from the runtime being replaced.
+    // If that runtime is dead, the ring drops its half answer anyway (#1574).
+    // The stop is for an old runtime that still exists: one that closed its
+    // port and is still exiting, or is hung, while a new one answers. Its
+    // half answer would never finish, and the join below would wait forever.
     shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
   }
