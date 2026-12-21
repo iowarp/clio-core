@@ -54,6 +54,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -86,6 +87,7 @@ bool UseShmCache() {
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
+constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
@@ -200,6 +202,7 @@ void DumpRuntime() {
 int RunPhase(const std::string &phase, const fs::path &work,
              int kill_after_ms = 0) {
   ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
+  ctp::SystemInfo::Setenv(kWorkEnv, work.string(), 1);
   const std::string log = (work / ("phase_" + phase + ".log")).string();
   const auto t0 = std::chrono::steady_clock::now();
   int rc = 0;
@@ -728,6 +731,191 @@ void PhaseGapVerify() {
   }
 }
 
+// ---- phase: adopt (the runtime is replaced under a live daemon) ----
+
+constexpr const char *kAdoptReady = "adopt_ready";  ///< + round, phase -> test
+constexpr const char *kAdoptUp = "adopt_up";        ///< + round, test -> phase
+constexpr const char *kAdoptResult = "adopt_result";
+constexpr u64 kAdoptBytes = (3u << 20) + 77;
+constexpr int kAdoptDownMs = 3000;  ///< how long the runtime stays dead
+constexpr int kAdoptTries = 5;
+constexpr int kAdoptRounds = 2;  ///< restarts in a row
+
+/** What each first fsync of a file returned, for the next phase. */
+struct AdoptLog {
+  std::mutex mu;
+  std::ofstream out;
+  void Add(const std::string &name, int seed, int rc) {
+    std::lock_guard<std::mutex> g(mu);
+    fprintf(stderr, "fsync of %s: %d\n", name.c_str(), rc);
+    out << name << " " << seed << " " << rc << std::endl;
+  }
+};
+
+/**
+ * Create a file and write Pattern(kAdoptBytes, seed) into it.
+ * @param rc out: 0, or the errno of a failed write
+ * @return the inode (open)
+ */
+u64 AdoptPut(sfs::Fs &f, const std::string &name, int seed, int *rc) {
+  const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+  CHK(ino != 0 && f.Open(ino, O_RDWR) == 0);
+  const std::string v = Pattern(kAdoptBytes, seed);
+  const std::int64_t n = f.Write(ino, 0, v.data(), v.size());
+  const bool all = n == static_cast<std::int64_t>(v.size());
+  *rc = all ? 0 : static_cast<int>(n < 0 ? -n : EIO);
+  return ino;
+}
+
+/** Which runtime this process talks to, and whose cache segment it maps. */
+void PrintSegment(sfs::Fs &f, const char *when) {
+  auto *core = f.GetStore()->Core();
+  auto *ipc = CLIO_CPU_IPC;
+  fprintf(stderr, "%s: segment in use %d, of runtime %u; runtime now %d\n",
+          when, core->HasCache() ? 1 : 0, core->CacheKeys().runtime_pid_,
+          ipc->GetRuntimePid());
+}
+
+/** Two files with unsynced data, each with two open handles. */
+struct AdoptUnsynced {
+  static constexpr int kFiles = 2;
+  u64 ino[kFiles] = {};
+  u64 seen[kFiles][2] = {};  ///< the handles' loss counters
+  void Put(sfs::Fs &f, int round) {
+    for (int k = 0; k < kFiles; ++k) {
+      int rc = 0;
+      ino[k] = AdoptPut(f, "lost" + std::to_string(round) + std::to_string(k),
+                        1, &rc);
+      CHK(rc == 0);
+      for (u64 &s : seen[k]) s = f.SampleLost(ino[k]);
+    }
+  }
+  /** Every handle hears of the loss exactly once; a later one does not. */
+  void Check(sfs::Fs &f) {
+    for (int k = 0; k < kFiles; ++k) {
+      CHK(f.Flush(ino[k], &seen[k][0]) == EIO);
+      CHK(f.Flush(ino[k], &seen[k][0]) == 0);
+      CHK(f.Fsync(ino[k], &seen[k][0]) == 0);
+      CHK(f.Fsync(ino[k], &seen[k][1]) == EIO);
+      CHK(f.Fsync(ino[k], &seen[k][1]) == 0);
+      u64 late = f.SampleLost(ino[k]);
+      CHK(f.Fsync(ino[k], &late) == 0);
+    }
+  }
+};
+
+/**
+ * Keep writing and fsyncing while the test replaces the runtime, twice, then
+ * die. An fsync that returns 0 is a promise.
+ */
+void PhaseAdoptWork() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  AdoptLog log;
+  log.out.open(work / kAdoptResult);
+  int rc = 0;
+  const u64 before = AdoptPut(f, "before", 1, &rc);
+  CHK(rc == 0 && f.Fsync(before) == 0);
+  log.Add("before", 1, 0);
+  for (int round = 0; round < kAdoptRounds; ++round) {
+    const std::string r = std::to_string(round);
+    AdoptUnsynced lost;
+    lost.Put(f, round);
+    PrintSegment(f, "before");
+    std::ofstream(work / (kAdoptReady + r)) << "ok\n";
+    if (round == 0) {
+      while (!fs::exists(work / (kAdoptUp + r))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      // Another file's fsync meets the new runtime first.
+      bool ok = false;
+      for (int i = 0; i < kAdoptTries; ++i) {
+        const std::string name = "after" + std::to_string(i);
+        const u64 ino = AdoptPut(f, name, 10 + i, &rc);
+        if (rc == 0) rc = f.Fsync(ino);
+        log.Add(name, 10 + i, rc);
+        ok = rc == 0;
+      }
+      CHK(ok);  // a loss is reported, then syncs work again
+    } else {
+      // No request in between: the close itself must find the runtime dead.
+      while (sfs::Store::RuntimeAlive()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    lost.Check(f);
+    PrintSegment(f, "after");
+    CHK(ReadAll(f, before) == Pattern(kAdoptBytes, 1));
+  }
+  log.out.flush();
+  _exit(0);
+}
+
+/** Write and fsync files without a pause while the runtime is replaced. */
+void PhaseAdoptRace() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  AdoptLog log;
+  log.out.open(work / kAdoptResult);
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < 4; ++t) {
+    writers.emplace_back([&f, &log, &stop, t] {
+      for (int i = 0; !stop.load(); ++i) {
+        const int seed = t * 10000 + i;
+        const std::string name = "race" + std::to_string(seed);
+        int rc = 0;
+        const u64 ino = AdoptPut(f, name, seed, &rc);
+        if (rc == 0) rc = f.Fsync(ino);
+        log.Add(name, seed, rc);
+        f.Release(ino);
+        CHK(f.Unlink(sfs::kRootIno, "race" + std::to_string(seed - 8)) == 0 ||
+            i < 8);
+      }
+    });
+  }
+  for (int round = 0; round < kAdoptRounds; ++round) {
+    const std::string r = std::to_string(round);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::ofstream(work / (kAdoptReady + r)) << "ok\n";
+    while (!fs::exists(work / (kAdoptUp + r))) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  }
+  stop = true;
+  for (auto &w : writers) w.join();
+  _exit(0);
+}
+
+/** Every file whose fsync returned 0 has all its bytes. */
+void PhaseAdoptVerify() {
+  const fs::path work = ctp::SystemInfo::Getenv(kWorkEnv);
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  std::ifstream in(work / kAdoptResult);
+  std::string name;
+  int seed = 0, rc = 0, kept = 0;
+  bool ok = true;
+  while (in >> name >> seed >> rc) {
+    sfs::Attr a;
+    const int found = Resolve(f, "/" + name, &a);
+    // The race phase removes its older files as it goes.
+    if (found == ENOENT && name.rfind("race", 0) == 0) continue;
+    kept += rc == 0 ? 1 : 0;
+    const std::string got = found == 0 ? ReadAll(f, a.ino) : "";
+    const bool same = got == Pattern(kAdoptBytes, seed);
+    fprintf(stderr, "%s: fsync %d, lookup %d, %zu bytes, %s\n", name.c_str(),
+            rc, found, got.size(), same ? "right" : "WRONG");
+    ok = ok && (rc != 0 || same);
+  }
+  CHK(kept >= 2);
+  CHK(ok);
+  f.Unmount();
+}
+
 // ---- phase: super (what Mount does about an unusable superblock) ----
 
 /** Raw access to a filesystem's metadata blobs, past the store. */
@@ -1083,6 +1271,12 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseGapWork();
   } else if (phase == "gap_verify") {
     PhaseGapVerify();
+  } else if (phase == "adopt_work") {
+    PhaseAdoptWork();
+  } else if (phase == "adopt_race") {
+    PhaseAdoptRace();
+  } else if (phase == "adopt_verify") {
+    PhaseAdoptVerify();
   } else if (phase == "super") {
     PhaseSuper();
   } else if (phase == "blank") {
@@ -1130,6 +1324,55 @@ TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
   ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
   RunPhases({"gap_work", "gap_verify"});
   ctp::SystemInfo::Unsetenv(kDeferredEnv);
+}
+
+/**
+ * Replace the runtime kAdoptRounds times under a live phase, then mount
+ * again and compare the files whose fsync returned 0.
+ * @param phase_name the phase that keeps the filesystem mounted
+ */
+void RunRuntimeReplaced(const std::string &phase_name) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "first"));
+  std::atomic<int> rc{-1};
+  std::atomic<bool> done{false};
+  std::thread phase([&] {
+    rc = RunPhase(phase_name, work);
+    done = true;
+  });
+  bool ok = true;
+  for (int round = 0; round < kAdoptRounds && ok; ++round) {
+    const std::string r = std::to_string(round);
+    while (!fs::exists(work / (kAdoptReady + r)) && !done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    rt->server.Kill();
+    // A client probes its runtime once a second; one back before the probe is
+    // taken for the old one and the client waits forever (#1583).
+    std::this_thread::sleep_for(std::chrono::milliseconds(kAdoptDownMs));
+    rt = std::make_unique<Runtime>();
+    ok = rt->Start(work, true, "again" + r);
+    std::ofstream(work / (kAdoptUp + r)) << "up\n";
+  }
+  phase.join();
+  REQUIRE(ok);
+  REQUIRE(rc == 0);
+  REQUIRE(RunPhase("adopt_verify", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: fsync keeps its promise when the runtime is replaced",
+          "[single_fs][crash]") {
+  RunRuntimeReplaced("adopt_work");
+}
+
+TEST_CASE("single_fs: fsync keeps its promise for writes racing a restart",
+          "[single_fs][crash]") {
+  RunRuntimeReplaced("adopt_race");
 }
 
 TEST_CASE("single_fs: a store without a usable superblock is not formatted",

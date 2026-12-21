@@ -635,6 +635,10 @@ class Client : public clio::run::ContainerClient {
       return false;  // this client's tasks would bypass the cache
     }
     auto *ipc = CLIO_CPU_IPC;
+    // Read first: a reconnect while this runs leaves an older generation here,
+    // and the connection then counts as stale.
+    const clio::run::u64 generation =
+        ipc == nullptr ? 0 : ipc->GetConnectedGeneration();
     if (ipc == nullptr || ipc->GetMetadataAllocator() == nullptr ||
         static_cast<clio::run::u32>(ipc->GetRuntimePid()) !=
             keys.runtime_pid_) {
@@ -646,6 +650,7 @@ class Client : public clio::run::ContainerClient {
     }
     cache_ = view;
     cache_keys_ = keys;
+    cache_generation_ = generation;
     return true;
   }
 
@@ -692,8 +697,31 @@ class Client : public clio::run::ContainerClient {
     cache_keys_ = ShmCacheKeys();
   }
 
-  /** @return true when connected to a ready cache segment */
-  bool HasCache() const { return cache_ != nullptr && cache_->Ready(); }
+  /**
+   * Whether the cache segment may be used. A segment belongs to the runtime
+   * that created it: once that process is gone, nothing drains the segment
+   * and the next runtime never sees what is in it. The client then stays on
+   * the task path (ConnectCache attaches a new segment). Callers check before
+   * they touch the segment and again before they trust what it did.
+   * @return true when connected to a ready segment of the current runtime
+   */
+  bool HasCache() const {
+    if (cache_ == nullptr || !cache_->Ready()) return false;
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc == nullptr || ipc->GetConnectedGeneration() != cache_generation_) {
+      cache_->Abandon();
+      return false;
+    }
+    return !cache_->OwnerGone();
+  }
+
+  /**
+   * Whether this client had a cache segment and may no longer use it, because
+   * the runtime that owned it is gone. What was buffered there may be lost:
+   * CachedPending and CachedTagError answer 0 from then on.
+   * @return true once the segment this client attached is unusable
+   */
+  bool CacheLost() const { return cache_ != nullptr && !HasCache(); }
 
   /**
    * Writes of one blob still buffered in the shared-memory cache: logged by
@@ -847,7 +875,9 @@ class Client : public clio::run::ContainerClient {
                          blob_name.size(), offset, size, src, flags,
                          /*may_block=*/false);
       if (st == wtc::Status::kOk) {
-        return true;
+        // The runtime may have been replaced meanwhile: then no one drains
+        // what was just put, and the task path must carry it.
+        return HasCache();
       }
       if (st == wtc::Status::kNoSpace) {
         if (!waiting_room) {
@@ -870,7 +900,7 @@ class Client : public clio::run::ContainerClient {
                 tag_id.major_, tag_id.minor_, blob_name.data(),
                 blob_name.size(), offset, size, src, flags,
                 /*may_block=*/false);
-            if (st2 == wtc::Status::kOk) return true;
+            if (st2 == wtc::Status::kOk) return HasCache();
           }
           return false;
         }
@@ -951,7 +981,8 @@ class Client : public clio::run::ContainerClient {
            dst != nullptr &&
            cache_->TryGet(tag_id.major_, tag_id.minor_, blob_name.data(),
                           blob_name.size(), offset, size,
-                          dst) == wtc::Status::kOk;
+                          dst) == wtc::Status::kOk &&
+           HasCache();
   }
 
   /**
@@ -970,7 +1001,8 @@ class Client : public clio::run::ContainerClient {
     clio::run::u64 cached = 0;
     if (HasCache() &&
         cache_->TryGetSize(tag_id.major_, tag_id.minor_, blob_name.data(),
-                           blob_name.size(), &cached) == wtc::Status::kOk) {
+                           blob_name.size(), &cached) == wtc::Status::kOk &&
+        HasCache()) {
       *size = cached;
       return 0;
     }
@@ -1001,7 +1033,7 @@ class Client : public clio::run::ContainerClient {
     if (HasCache() && !tag_name.empty() &&
         cache_->LookupTagByName(tag_name.data(), tag_name.size(), &maj,
                                 &min) &&
-        cache_->LookupTagAttrs(maj, min, &attrs)) {
+        cache_->LookupTagAttrs(maj, min, &attrs) && HasCache()) {
       *tag_id = TagId(maj, min);
       if (tag_size != nullptr) {
         *tag_size = attrs.size_;
@@ -2121,6 +2153,8 @@ class Client : public clio::run::ContainerClient {
   wtc::View *cache_ = nullptr;
   /** Keys of the connected cache (zero when not connected). */
   ShmCacheKeys cache_keys_;
+  /** Generation of the runtime the segment belongs to (see HasCache). */
+  clio::run::u64 cache_generation_ = 0;
 
   /** Guards CacheViews(). A function-local static, not a member, so Client
    *  stays copyable (callers copy it; a mutex member would delete that).
@@ -2158,6 +2192,7 @@ class Client : public clio::run::ContainerClient {
     if (!view->Attach(name, keys.root_off_)) {
       return nullptr;
     }
+    view->SetOwner(static_cast<int>(keys.runtime_pid_));
     wtc::View *raw = view.get();
     views[name] = std::move(view);
     return raw;

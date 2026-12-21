@@ -424,14 +424,24 @@ void Readlink(fuse_req_t req, fuse_ino_t ino) {
   fuse_reply_readlink(req, t.c_str());
 }
 
-/** fh of a handle opened with write access: its close lands the data. */
-constexpr uint64_t kWriterFh = 1;
+/** What fh points to: flush and fsync requests carry no open flags. */
+struct Handle {
+  bool writer = false;  ///< opened with write access: its close lands the data
+  u64 lost_seen = 0;    ///< data losses it has reported (Fs::SampleLost)
+};
 
-/** Handle flags common to open and create. */
-void SetOpenFlags(struct fuse_file_info *fi) {
+/** @return the handle of a request, or nullptr */
+Handle *HandleOf(struct fuse_file_info *fi) {
+  return fi == nullptr ? nullptr : reinterpret_cast<Handle *>(fi->fh);
+}
+
+/** Handle state common to open and create. */
+void SetOpenFlags(struct fuse_file_info *fi, fuse_ino_t ino) {
   fi->keep_cache = 1;  // pages stay valid across opens
-  // Flush requests carry no open flags, only fh: mark writers here.
-  fi->fh = (fi->flags & O_ACCMODE) != O_RDONLY ? kWriterFh : 0;
+  auto *h = new Handle;
+  h->writer = (fi->flags & O_ACCMODE) != O_RDONLY;
+  h->lost_seen = g_fs->SampleLost(ino);
+  fi->fh = reinterpret_cast<uint64_t>(h);
 }
 
 void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
@@ -442,8 +452,11 @@ void Open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     fuse_reply_err(req, rc);
     return;
   }
-  SetOpenFlags(fi);
-  if (fuse_reply_open(req, fi) != 0) g_fs->Release(ino);
+  SetOpenFlags(fi, ino);
+  if (fuse_reply_open(req, fi) != 0) {
+    delete HandleOf(fi);
+    g_fs->Release(ino);
+  }
 }
 
 void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
@@ -464,7 +477,7 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
     fuse_reply_err(req, rc);
     return;
   }
-  SetOpenFlags(fi);
+  SetOpenFlags(fi, a.ino);
   struct fuse_entry_param e;
   std::memset(&e, 0, sizeof(e));
   e.ino = a.ino;
@@ -473,6 +486,7 @@ void Create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode,
   e.attr_timeout = g_timeout;
   e.entry_timeout = g_timeout;
   if (fuse_reply_create(req, &e, fi) != 0) {
+    delete HandleOf(fi);
     g_fs->Release(a.ino);
     g_fs->Forget(a.ino, 1);
   }
@@ -513,20 +527,23 @@ void Flush(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   // close of a handle that may have written reports a write the store could
   // not hold (ENOSPC) once it is known; it does not wait for the bytes to
   // land, so a later failure surfaces at fsync or a later close.
-  if (fi == nullptr || fi->fh != kWriterFh) {
+  Handle *h = HandleOf(fi);
+  if (h == nullptr || !h->writer) {
     fuse_reply_err(req, 0);
     return;
   }
-  fuse_reply_err(req, g_fs->Flush(ino));
+  fuse_reply_err(req, g_fs->Flush(ino, &h->lost_seen));
 }
 
-void Release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *) {
+void Release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
+  delete HandleOf(fi);
   g_fs->Release(ino);
   fuse_reply_err(req, 0);
 }
 
-void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *) {
-  fuse_reply_err(req, g_fs->Fsync(ino));
+void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
+  Handle *h = HandleOf(fi);
+  fuse_reply_err(req, g_fs->Fsync(ino, h == nullptr ? nullptr : &h->lost_seen));
 }
 
 void OpenDir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {

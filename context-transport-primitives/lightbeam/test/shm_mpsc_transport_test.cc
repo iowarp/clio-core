@@ -463,15 +463,19 @@ void RequireRingServesOthers(ShmMpscTransport* srv, const std::string& name,
   REQUIRE(srv->IsEmpty());
 }
 
-/** Fill and publish the claimed transfer `id` with a one-chunk message. */
+/**
+ * Fill and publish the claimed transfer `id` with `msg`, as the first chunk of
+ * a message of `total` bytes (0: the chunk is the whole message).
+ */
 void PublishChunk(ShmMpscTransport* cli, ctp::u64 id,
-                  const std::vector<char>& msg) {
+                  const std::vector<char>& msg, size_t total = 0) {
   const size_t pos = (id % cli->num_slots_) * ctp::lbm::kShmMpscChunkSize;
   std::memcpy(cli->ring_ + pos, msg.data(), msg.size());
   auto& slot = cli->hdr_->xfers_[id % ctp::lbm::kShmMpscMaxXfers];
   slot.conn_id_ = cli->conn_id_;
   slot.xfer_off_ = static_cast<ctp::u32>(pos);
-  slot.xfer_size_ = slot.rem_size_ = static_cast<ctp::u32>(msg.size());
+  slot.xfer_size_ = static_cast<ctp::u32>(msg.size());
+  slot.rem_size_ = static_cast<ctp::u32>(total == 0 ? msg.size() : total);
   slot.rem_off_ = 0;
   slot.ready_.store(true);
 }
@@ -486,6 +490,14 @@ void UseEverySlot(ShmMpscTransport* srv, const std::string& name) {
     REQUIRE(cli.SendBytes(msg.data(), msg.size()) == 0);
     REQUIRE(srv->RecvBytes(out, nullptr) == 0);
   }
+}
+
+/** Kill the stuck producer `c`; one whole message then frees the reader. */
+void FreeReader(const Child& c, const std::string& name) {
+  c.Kill();
+  c.AwaitZombie();
+  std::atomic<int> ok{0};
+  RunProducer(name, 100, 9u, &ok);
 }
 
 }  // namespace
@@ -695,6 +707,64 @@ TEST_CASE("ShmMpsc - a client stopped again and again while it sends",
   REQUIRE(next[1] == kMsgs);
   REQUIRE(stops.load() > 50);
   REQUIRE(srv.IsEmpty());
+}
+
+TEST_CASE("ShmMpsc - StopConsumer ends a receive in mid-message",
+          "[shm_mpsc][kill]") {
+  // The producer is alive but never finishes, so only the stop can end it.
+  const std::string name = "clio-mpsc-utest-stop";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  Child c([&] {
+    ShmMpscTransport cli;
+    ctp::u64 id = 0;
+    if (cli.ClientInit(name) && cli.ClaimSlot(id)) pause();
+  });
+  while (srv.IsEmpty()) usleep(1000);
+  std::atomic<int> rc{1};
+  std::vector<char> out;
+  std::thread reader([&] { rc = srv.RecvBytes(out, nullptr); });
+  usleep(100000);
+  REQUIRE(rc.load() == 1);  // it waits for the rest
+  srv.StopConsumer();
+  for (int i = 0; i < 1000 && rc.load() == 1; ++i) usleep(1000);
+  const bool stopped = rc.load() == -EAGAIN;
+  if (!stopped) {  // let the thread go, so that the failure is reported
+    FreeReader(c, name);
+  }
+  reader.join();
+  REQUIRE(stopped);
+}
+
+TEST_CASE("ShmMpsc - a new ring forgets the old one's half message",
+          "[shm_mpsc][kill]") {
+  const std::string name = "clio-mpsc-utest-reinit";
+  ShmMpscTransport srv;
+  REQUIRE(srv.ServerInit(name));
+  const std::vector<char> msg = MakePattern(100, 7);
+  std::vector<char> out;
+  {
+    Child c([&] {
+      ShmMpscTransport cli;
+      ctp::u64 id = 0;
+      if (!cli.ClientInit(name) || !cli.ClaimSlot(id)) return;
+      PublishChunk(&cli, id, msg, 200);
+      pause();
+    });
+    while (srv.IsEmpty()) usleep(1000);
+    while (srv.recv_conns_.empty()) {
+      REQUIRE(srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) ==
+              -EAGAIN);
+    }
+  }
+  srv.Shutdown();
+  REQUIRE(srv.ServerInit(name));
+  // The first connection id again, as the old producer had.
+  ShmMpscTransport cli;
+  REQUIRE(cli.ClientInit(name));
+  REQUIRE(cli.SendBytes(msg.data(), msg.size()) == 0);
+  REQUIRE(srv.RecvBytes(out, nullptr, ctp::lbm::SHM_MPSC_DONTWAIT) == 0);
+  REQUIRE(CheckPattern(out, 100));
 }
 
 TEST_CASE("ShmMpsc - the consumer killed under a waiting producer",

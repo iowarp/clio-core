@@ -1547,6 +1547,36 @@ if(CLIO_CORE_ENABLE_TESTS)
   )
 
   add_test(
+    NAME cr_client_retry_idle_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Idle While Runtime Replaced SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_idle_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_at_once_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Replaced At Once SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_at_once_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_mid_answer_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Killed In Mid-Answer SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_mid_answer_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
     NAME cr_client_retry_client_death_tcp
     COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Client Death TCP"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
