@@ -1063,15 +1063,44 @@ void PhaseSuper() {
     raw.PutSuper(i, s[i]);
   }
   const u32 newest = sup[0].gen > sup[1].gen ? 0 : 1;
-  sup[newest].layout = sfs::kLayoutSharedData + 1;
+  // A layout newer than this build knows is refused.
+  sup[newest].layout = sfs::kLayoutSharedDataWal4 + 1;
   std::string b;
   sfs::EncodeSuper(sup[newest], &b);
   raw.PutSuper(newest, b);
   CheckRefused(raw, EPROTO);
-  raw.PutSuper(newest, WithUnknownField(s[newest]));
-  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
-  raw.PutSuper(newest, s[newest]);
+  // Layout 1 (written before WAL4) still mounts: the mount upgrades it.
+  sup[newest].layout = sfs::kLayoutSharedData;
+  sfs::EncodeSuper(sup[newest], &b);
+  raw.PutSuper(newest, b);
   CheckMounts();
+  supers(s);
+  for (u32 i = 0; i < 2; ++i) {
+    CHK(sfs::DecodeSuper(s[i], &sup[i]) == sfs::SuperState::kValid);
+    CHK(sup[i].layout == sfs::kLayoutSharedDataWal4);
+  }
+  const u32 latest = sup[0].gen > sup[1].gen ? 0 : 1;
+  raw.PutSuper(latest, WithUnknownField(s[latest]));
+  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
+  raw.PutSuper(latest, s[latest]);
+  CheckMounts();
+}
+
+/** After a mount, both superblock copies say layout 2 (#1615). */
+void PhaseSuperLayout() {
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    f.Unmount();
+  }
+  RawMeta raw(Opts().name);
+  const auto all = raw.All();
+  for (u32 i = 0; i < 2; ++i) {
+    sfs::Super sup;
+    CHK(sfs::DecodeSuper(all.at(RawMeta::SuperName(i)), &sup) ==
+        sfs::SuperState::kValid);
+    CHK(sup.layout == sfs::kLayoutSharedDataWal4);
+  }
 }
 
 /** A blank store is formatted, and so is one whose first format was cut
@@ -1285,6 +1314,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseKillWork();
   } else if (phase == "kill_verify") {
     PhaseKillVerify();
+  } else if (phase == "super_layout") {
+    PhaseSuperLayout();
   } else {
     FAIL("unknown phase " << phase);
   }
@@ -1416,6 +1447,113 @@ void RunDaemonKills(int rounds, RuntimeFate fate) {
   rt->Stop(work);
   ctp::SystemInfo::Unsetenv(kLedgerEnv);
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+/**
+ * The format magic of every core WAL shard under `work`.
+ * @param work the test's storage root
+ * @return magic per shard file ("core_meta.tag.0" ...)
+ */
+std::map<std::string, uint32_t> WalMagics(const fs::path &work) {
+  std::map<std::string, uint32_t> out;
+  for (const auto &e : fs::directory_iterator(work)) {
+    const std::string n = e.path().filename().string();
+    const bool shard = n.rfind("core_meta.tag.", 0) == 0 ||
+                       n.rfind("core_meta.blob.", 0) == 0;
+    if (!shard || n.find(".bad.") != std::string::npos ||
+        n.find("tmp") != std::string::npos) {
+      continue;
+    }
+    std::ifstream in(e.path(), std::ios::binary);
+    uint32_t magic = 0;
+    in.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+    out[n] = magic;
+  }
+  return out;
+}
+
+constexpr uint32_t kWal3Magic = 0x57414C33u;  // "WAL3"
+constexpr uint32_t kWal4Magic = 0x57414C34u;  // "WAL4"
+
+/**
+ * Upgrade a store an older build wrote (WAL3 shards, layout 1) and kill
+ * everything at `point` of the upgrade (#1615). The next start, on this
+ * build, must mount it with every fsynced file, and a mount must finish the
+ * upgrade: layout 2 and only WAL4 shards.
+ * @param point CLIO_TEST_KILL_AT value, or empty for an upgrade not killed
+ * @param in_runtime the point is in the runtime (else in the daemon)
+ */
+void RunUpgradeKill(const std::string &point, bool in_runtime) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  // 1. The older build's store: fsynced files, then a kill of everything.
+  ctp::SystemInfo::Setenv("CLIO_TEST_OLD_FORMAT", "1", 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "old"));
+  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  rt->server.Kill();
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_OLD_FORMAT");
+  {
+    const auto magics = WalMagics(work);
+    REQUIRE_FALSE(magics.empty());
+    for (const auto &m : magics) {
+      INFO(m.first);
+      REQUIRE(m.second == kWal3Magic);
+    }
+  }
+  // 2. This build, killed at `point` of the upgrade: the mount at the start
+  // of kill_work writes layout 2 and has the core snapshot.
+  if (in_runtime) ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "upgrade"));
+  if (!in_runtime && !point.empty()) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+  }
+  // The daemon exits by itself at a daemon point; at a runtime point it
+  // fails or hangs once the runtime is gone. Either way what counts is what
+  // the store holds afterwards.
+  const int rc = RunPhase("kill_work", work, 4000);
+  INFO("upgrade phase rc " << rc);
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_KILL_AT");
+  if (in_runtime && !point.empty()) {
+    for (int i = 0; i < 100 && rt->server.IsRunning(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    REQUIRE_FALSE(rt->server.IsRunning());  // it reached the point
+  }
+  rt->server.Kill();
+  // 3. Restart and verify: every fsynced file, and the upgrade done.
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "after"));
+  REQUIRE(RunPhase("kill_verify", work) == 0);
+  REQUIRE(RunPhase("super_layout", work) == 0);
+  rt->Stop(work);
+  for (const auto &m : WalMagics(work)) {
+    INFO(m.first);
+    REQUIRE(m.second == kWal4Magic);
+  }
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: an older build's store is upgraded", "[single_fs][crash]") {
+  RunUpgradeKill("", false);
+}
+
+TEST_CASE("single_fs: an upgrade killed after the layout write",
+          "[single_fs][crash]") {
+  RunUpgradeKill("sfs_layout_written", false);
+}
+
+TEST_CASE("single_fs: an upgrade killed mid-snapshot", "[single_fs][crash]") {
+  RunUpgradeKill("core_snapshot_unpublished", true);
+}
+
+TEST_CASE("single_fs: an upgrade killed before the WAL3 shards are rewritten",
+          "[single_fs][crash]") {
+  RunUpgradeKill("core_snapshot_published", true);
 }
 
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",

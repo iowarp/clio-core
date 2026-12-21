@@ -2114,6 +2114,13 @@ class Runtime : public clio::run::Container {
   /** Rewrite this container's orphan record (inodes unlinked while open). */
   clio::run::TaskResume StoreOrphans();
   /**
+   * Read this container's volume version record; write the current one if
+   * there is none or an older one (#1615). A newer one is refused: that
+   * build's metadata may not be readable here.
+   * @param ok receives false if the container must not be served
+   */
+  clio::run::TaskResume CheckVolumeVersion(bool &ok);
+  /**
    * Restart: read this container's id reservation and orphan records,
    * start minting past the reservation, and destroy the orphans (handles do
    * not survive a restart).

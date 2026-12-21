@@ -228,6 +228,12 @@ void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
 
 int Store::SyncMeta() { return SyncTag(meta_); }
 
+int Store::SnapshotCore() {
+  auto f = core_.AsyncFlushMetadata(PoolQuery::Local(), 0);
+  f.Wait();
+  return CoreErrno(f->GetReturnCode());
+}
+
 int Store::PutChunk(const Chunk &c) {
   fmt::ChunkHeader h;
   h.chunk_no_ = c.no;

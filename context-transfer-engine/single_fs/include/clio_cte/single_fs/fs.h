@@ -432,6 +432,20 @@ class Fs {
    * @return 0, EIO (no usable superblock) or EPROTO (another version's store)
    */
   int LoadSuper();
+  /**
+   * Test hook: CLIO_TEST_OLD_FORMAT=1 makes this build format and mount like
+   * the builds before layout 2 (no layout bump, no core snapshot at mount).
+   * @return true if the hook is set
+   */
+  static bool OldFormatForced();
+
+  /**
+   * Test hook: CLIO_TEST_KILL_AT=<point> ends the process at `point`
+   * without any cleanup, as a SIGKILL there would.
+   * @param point name of this point
+   */
+  static void KillPoint(const char *point);
+
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
   /** Log the cache and free-pipeline counters (Options::stats_s). */

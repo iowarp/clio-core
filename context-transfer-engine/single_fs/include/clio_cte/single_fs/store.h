@@ -149,6 +149,14 @@ class Store {
   /** @return 0, or an errno when the metadata tag did not sync */
   int SyncMeta();
 
+  /**
+   * Have the core write a metadata snapshot now (one-shot FlushMetadata):
+   * everything this store put so far is then in the snapshot, which builds
+   * that cannot read the WAL's format still read.
+   * @return 0, or an errno
+   */
+  int SnapshotCore();
+
   // ---- journal ----
 
   /**
