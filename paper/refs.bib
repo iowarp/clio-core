@@ -78,119 +78,244 @@
   year   = {2024},
   note   = {arXiv:2406.18665}
 }
-@misc{h5tuner,
-  title = {{H5Tuner} (auto-tuning of parallel {HDF5} I/O)},
-  howpublished = {\url{https://www.osti.gov/biblio/1311633}},
-  note  = {TODO: verify authors/venue}
+@inproceedings{h5tuner,
+  author    = {Behzad, Babak and Luu, Huong Vu Thanh and Huchette, Joseph and Byna, Surendra and {Prabhat} and Aydt, Ruth and Koziol, Quincey and Snir, Marc},
+  title     = {Taming Parallel {I/O} Complexity with Auto-Tuning},
+  booktitle = {Proceedings of the International Conference on High Performance Computing, Networking, Storage and Analysis (SC'13)},
+  year      = {2013},
+  pages     = {1--12},
+  publisher = {ACM},
+  doi       = {10.1145/2503210.2503278}
 }
-@misc{sofai,
-  title = {{SOFAI}: Combining Fast and Slow Thinking for Human-Like and Efficient Decisions},
-  howpublished = {\url{https://arxiv.org/abs/2110.01834}},
-  note  = {TODO: verify title/authors/venue}
+@article{sofai,
+  author  = {Bergamaschi Ganapini, Marianna and Campbell, Murray and Fabiano, Francesco and Horesh, Lior and Lenchner, Jon and Loreggia, Andrea and Mattei, Nicholas and Rossi, Francesca and Srivastava, Biplav and Venable, Kristen Brent},
+  title   = {Fast, Slow, and Metacognitive Thinking in {AI}},
+  journal = {npj Artificial Intelligence},
+  volume  = {1},
+  number  = {1},
+  pages   = {27},
+  year    = {2025},
+  doi     = {10.1038/s44387-025-00027-5},
+  note    = {Earlier version: ``Thinking Fast and Slow in {AI}: the Role of Metacognition'', arXiv:2110.01834}
 }
-@misc{harmonia,
-  title = {Harmonia},
-  howpublished = {\url{https://arxiv.org/abs/2503.20507}},
-  note  = {TODO: verify authors/venue}
+@inproceedings{harmonia,
+  author    = {Nadig, Rakesh and Arulchelvan, Vamanan and Bera, Rahul and Shahroodi, Taha and Singh, Gagandeep and Kakolyris, Andreas Kosmas and Y{\"u}ksel, {\.I}smail Emir and Sadrosadati, Mohammad and Park, Jisung and Mutlu, Onur},
+  title     = {{Harmonia}: Enhancing Data Placement and Migration in Hybrid Storage Systems via Multi-Agent Reinforcement Learning},
+  booktitle = {Proceedings of the 40th ACM International Conference on Supercomputing (ICS'26)},
+  year      = {2026},
+  pages     = {251--271},
+  doi       = {10.1145/3797905.3800507}
 }
 @inproceedings{stellar,
   author    = {Egersdoerfer, Chris and Carns, Philip and Snyder, Shane and Ross, Robert and Dai, Dong},
   title     = {{STELLAR}: Storage Tuning Engine Leveraging {LLM} Autonomous Reasoning for High Performance Parallel File Systems},
   booktitle = {Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC'25)},
   year      = {2025},
-  doi       = {10.1145/3712285.3759887},
-  note      = {arXiv:2602.23220; TODO: verify pages}
+  pages     = {1252--1266},
+  doi       = {10.1145/3712285.3759887}
 }
 @misc{elmotune,
-  title = {{ELMo-Tune-V2}},
-  howpublished = {\url{https://arxiv.org/html/2502.17606v1}},
-  note  = {TODO: verify authors/venue}
+  author        = {Thakkar, Viraj and Lin, Qi and Prasetyo, Kenanya Keandra Adriel and Wisjnunandono, Raden Haryosatyo and Kistijantoro, Achmad Imam and Rachmadi, Reza Fuad and Cao, Zhichao},
+  title         = {{ELMo-Tune-V2}: {LLM}-Assisted Full-Cycle Auto-Tuning to Optimize {LSM}-Based Key-Value Stores},
+  year          = {2025},
+  eprint        = {2502.17606},
+  archivePrefix = {arXiv},
+  howpublished  = {arXiv preprint arXiv:2502.17606},
+  url           = {https://arxiv.org/abs/2502.17606}
 }
 @misc{storagextuner,
-  title = {{StorageXTuner}},
-  howpublished = {\url{https://arxiv.org/abs/2510.25017}},
-  note  = {TODO: verify authors/venue}
+  author        = {Lin, Qi and Zhang, Zhenyu and Thakkar, Viraj and Sun, Zhenjie and Zheng, Mai and Cao, Zhichao},
+  title         = {{StorageXTuner}: An {LLM} Agent-Driven Automatic Tuning Framework for Heterogeneous Storage Systems},
+  year          = {2025},
+  eprint        = {2510.25017},
+  archivePrefix = {arXiv},
+  howpublished  = {arXiv preprint arXiv:2510.25017},
+  url           = {https://arxiv.org/abs/2510.25017}
 }
-@misc{bayesio,
-  title = {{HPC} Storage Service Autotuning Using Variational-Autoencoder-Guided Asynchronous {Bayesian} Optimization},
-  howpublished = {\url{https://arxiv.org/abs/2210.00798}},
-  note  = {CLUSTER'22; TODO: verify title/authors}
+@inproceedings{bayesio,
+  author    = {Dorier, Matthieu and Egele, Romain and Balaprakash, Prasanna and Koo, Jaehoon and Madireddy, Sandeep and Ramesh, Srinivasan and Malony, Allen D. and Ross, Rob},
+  title     = {{HPC} Storage Service Autotuning Using Variational-Autoencoder-Guided Asynchronous {Bayesian} Optimization},
+  booktitle = {2022 IEEE International Conference on Cluster Computing (CLUSTER)},
+  year      = {2022},
+  pages     = {381--393},
+  doi       = {10.1109/CLUSTER51413.2022.00049}
 }
 @misc{hdf5vol,
-  title = {{HDF5} Virtual Object Layer},
-  howpublished = {\url{https://www.hdfgroup.org/wp-content/uploads/2020/10/Virtual-Object-Layer-VOL-Intro.pdf}}
+  author       = {{The HDF Group}},
+  title        = {{HDF5} Virtual Object Layer ({VOL}) Connectors},
+  year         = {2020},
+  howpublished = {\url{https://www.hdfgroup.org/wp-content/uploads/2020/10/Virtual-Object-Layer-VOL-Intro.pdf}},
+  note         = {HDF5 User Group meeting presentation, October 2020}
 }
 @misc{iowarp,
-  title = {{IOWarp}},
-  howpublished = {\url{https://grc.iit.edu/docs/iowarp/index}}
+  author       = {{Gnosis Research Center}},
+  title        = {{IOWarp}: Scientific {AI}, Context, and Data Systems},
+  year         = {2026},
+  howpublished = {\url{https://grc.iit.edu/research/projects/iowarp/}},
+  note         = {Illinois Institute of Technology. Accessed December 2026}
 }
-@misc{ioagent,
-  title = {{IOAgent}: Democratizing Trustworthy {HPC} {I/O} Performance Diagnosis Capability via {LLMs}},
-  howpublished = {\url{https://arxiv.org/abs/2602.22017}},
-  note  = {IPDPS'25 per NSF PAR record; TODO: verify authors/venue}
+@inproceedings{ioagent,
+  author    = {Egersdoerfer, Chris and Sareen, Arnav and Bez, Jean Luca and Byna, Suren and Xu, Dongkuan and Dai, Dong},
+  title     = {{IOAgent}: Democratizing Trustworthy {HPC} {I/O} Performance Diagnosis Capability via {LLMs}},
+  booktitle = {2025 IEEE International Parallel and Distributed Processing Symposium (IPDPS)},
+  year      = {2025},
+  pages     = {322--334},
+  doi       = {10.1109/IPDPS64566.2025.00036}
 }
-@misc{ion,
-  title = {{ION}: Navigating the {HPC} {I/O} Optimization Journey using Large Language Models},
-  howpublished = {\url{https://escholarship.org/content/qt4d4097dx/qt4d4097dx.pdf}},
-  note  = {TODO: verify title/authors/venue}
+@inproceedings{ion,
+  author    = {Egersdoerfer, Chris and Sareen, Arnav and Bez, Jean Luca and Byna, Suren and Dai, Dong},
+  title     = {{ION}: Navigating the {HPC} {I/O} Optimization Journey using Large Language Models},
+  booktitle = {Proceedings of the 16th ACM Workshop on Hot Topics in Storage and File Systems (HotStorage'24)},
+  year      = {2024},
+  pages     = {86--92},
+  doi       = {10.1145/3655038.3665950}
 }
-@misc{gptuner,
-  title = {{GPTuner}: A Manual-Reading Database Tuning System via {GPT}-Guided {Bayesian} Optimization},
-  howpublished = {\url{https://arxiv.org/abs/2311.03157}},
-  note  = {PVLDB 17 (2024); TODO: verify authors}
+@article{gptuner,
+  author  = {Lao, Jiale and Wang, Yibo and Li, Yufei and Wang, Jianping and Zhang, Yunjia and Cheng, Zhiyuan and Chen, Wanghu and Tang, Mingjie and Wang, Jianguo},
+  title   = {{GPTuner}: A Manual-Reading Database Tuning System via {GPT}-Guided {Bayesian} Optimization},
+  journal = {Proceedings of the VLDB Endowment},
+  volume  = {17},
+  number  = {8},
+  pages   = {1939--1952},
+  year    = {2024},
+  doi     = {10.14778/3659437.3659449}
 }
-@misc{lambdatune,
-  title = {$\lambda$-Tune: Harnessing Large Language Models for Automated Database System Tuning},
-  howpublished = {\url{https://arxiv.org/abs/2411.03500}},
-  note  = {TODO: verify authors/venue}
+@article{lambdatune,
+  author  = {Giannakouris, Victor and Trummer, Immanuel},
+  title   = {$\lambda$-Tune: Harnessing Large Language Models for Automated Database System Tuning},
+  journal = {Proceedings of the ACM on Management of Data (SIGMOD'25)},
+  volume  = {3},
+  number  = {1},
+  pages   = {1--26},
+  year    = {2025},
+  doi     = {10.1145/3709652}
 }
-@misc{llmtune,
-  title = {{LLMTune}: Accelerate Database Knob Tuning with Large Language Models},
-  howpublished = {\url{https://arxiv.org/abs/2404.11581}},
-  note  = {TODO: verify authors/venue}
+@article{llmtune,
+  author  = {Huang, Xinmei and Li, Haoyang and Zhang, Jing and Zhao, Xinxin and Yao, Zhiming and Li, Yiyan and Zhang, Tieying and Chen, Jianjun and Chen, Hong and Li, Cuiping},
+  title   = {{E2ETune}: End-to-End Knob Tuning via Fine-Tuned Generative Language Model},
+  journal = {Proceedings of the VLDB Endowment},
+  volume  = {18},
+  number  = {13},
+  pages   = {5540--5554},
+  year    = {2025},
+  doi     = {10.14778/3773731.3773732},
+  note    = {Earlier version: ``{LLMTune}: Accelerate Database Knob Tuning with Large Language Models'', arXiv:2404.11581v1}
 }
 @misc{sapphire,
-  title = {{Sapphire}: Automatic Configuration Recommendation for Distributed Storage Systems},
-  howpublished = {\url{https://arxiv.org/abs/2007.03220}},
-  note  = {TODO: verify authors/venue}
+  author        = {Lyu, Wenhao and Lu, Youyou and Shu, Jiwu and Zhao, Wei},
+  title         = {{Sapphire}: Automatic Configuration Recommendation for Distributed Storage Systems},
+  year          = {2020},
+  eprint        = {2007.03220},
+  archivePrefix = {arXiv},
+  howpublished  = {arXiv preprint arXiv:2007.03220},
+  url           = {https://arxiv.org/abs/2007.03220}
 }
-@misc{dial,
-  title = {{DIAL}: Decentralized {I/O} AutoTuning via Learned Client-side Local Metrics for Parallel File System},
-  howpublished = {\url{https://arxiv.org/abs/2602.22392}},
-  note  = {TODO: verify authors/venue}
+@inproceedings{dial,
+  author    = {Rashid, Md Hasanur and Li, Xinyi and He, Youbiao and Bao, Forrest Sheng and Dai, Dong},
+  title     = {{DIAL}: Decentralized {I/O} AutoTuning via Learned Client-side Local Metrics for Parallel File System},
+  booktitle = {2025 IEEE 25th International Symposium on Cluster, Cloud and Internet Computing (CCGrid)},
+  year      = {2025},
+  pages     = {01--04},
+  doi       = {10.1109/CCGRID64434.2025.00037}
 }
-@misc{carat,
-  title = {{CARAT}: Client-Side Adaptive {RPC} and Cache Co-Tuning for Parallel File Systems},
-  howpublished = {\url{https://arxiv.org/abs/2602.22423}},
-  note  = {TODO: verify authors/venue}
+@inproceedings{carat,
+  author    = {Rashid, Md Hasanur and Tallent, Nathan R. and Bao, Forrest Sheng and Dai, Dong},
+  title     = {{CARAT}: Client-Side Adaptive {RPC} and Cache Co-Tuning for Parallel File Systems},
+  booktitle = {2026 IEEE International Parallel and Distributed Processing Symposium (IPDPS)},
+  year      = {2026},
+  pages     = {1343--1357},
+  doi       = {10.1109/IPDPS65963.2026.00110}
 }
-@misc{sctuner,
-  title = {{SCTuner}: An Autotuner Addressing Dynamic {I/O} Needs on Supercomputer {I/O} Subsystems},
-  howpublished = {\url{https://www.osti.gov/servlets/purl/1890617}},
-  note  = {TODO: verify title/authors/venue}
+@inproceedings{sctuner,
+  author    = {Tang, Houjun and Xie, Bing and Byna, Suren and Carns, Philip and Koziol, Quincey and Kannan, Sudarsun and Lofstead, Jay and Oral, Sarp},
+  title     = {{SCTuner}: An Autotuner Addressing Dynamic {I/O} Needs on Supercomputer {I/O} Subsystems},
+  booktitle = {2021 IEEE/ACM Sixth International Parallel Data Systems Workshop (PDSW)},
+  year      = {2021},
+  pages     = {29--34},
+  doi       = {10.1109/PDSW54622.2021.00010}
 }
-@misc{behzadauto,
-  title = {Taming Parallel {I/O} Complexity with Auto-Tuning},
-  howpublished = {\url{https://sdm.lbl.gov/~sbyna/research/papers/201406-HPDC-Auto.pdf}},
-  note  = {Behzad et al., HPDC'14 per search result; TODO: verify title}
+@inproceedings{behzadauto,
+  author    = {Behzad, Babak and Byna, Surendra and Wild, Stefan M. and {Prabhat} and Snir, Marc},
+  title     = {Improving Parallel {I/O} Autotuning with Performance Modeling},
+  booktitle = {Proceedings of the 23rd International Symposium on High-Performance Parallel and Distributed Computing (HPDC'14)},
+  year      = {2014},
+  pages     = {253--256},
+  doi       = {10.1145/2600212.2600708}
 }
-@misc{asl,
-  title = {Adaptive Storage Learner: learned storage-tier placement for {HPC} workflows},
-  howpublished = {\url{https://rd.springer.com/chapter/10.1007/978-3-030-30709-7_23}},
-  note  = {TODO: verify exact title/authors/venue}
+@inproceedings{asl,
+  author    = {Cheng, Peng and Lu, Yutong and Du, Yunfei and Chen, Zhiguang and Liu, Yang},
+  title     = {Optimizing Data Placement on Hierarchical Storage Architecture via Machine Learning},
+  booktitle = {Network and Parallel Computing (NPC 2019)},
+  series    = {Lecture Notes in Computer Science},
+  publisher = {Springer},
+  year      = {2019},
+  pages     = {289--302},
+  doi       = {10.1007/978-3-030-30709-7_23}
 }
-@misc{hermes,
-  title = {Hermes: A Heterogeneous-Aware Multi-Tiered Distributed {I/O} Buffering System},
-  howpublished = {\url{https://zenodo.org/records/13314189}},
-  note  = {HPDC'18; TODO: verify authors/venue}
+@inproceedings{hermes,
+  author    = {Kougkas, Anthony and Devarajan, Hariharan and Sun, Xian-He},
+  title     = {Hermes: A Heterogeneous-Aware Multi-Tiered Distributed {I/O} Buffering System},
+  booktitle = {Proceedings of the 27th International Symposium on High-Performance Parallel and Distributed Computing (HPDC'18)},
+  year      = {2018},
+  pages     = {219--230},
+  doi       = {10.1145/3208040.3208059}
 }
-@misc{szzfp,
-  title = {Optimizing Lossy Compression Rate-Distortion from Automatic Online Selection between {SZ} and {ZFP}},
-  howpublished = {\url{https://arxiv.org/abs/1806.08901}},
-  note  = {IEEE TPDS; TODO: verify authors}
+@article{szzfp,
+  author  = {Tao, Dingwen and Di, Sheng and Liang, Xin and Chen, Zizhong and Cappello, Franck},
+  title   = {Optimizing Lossy Compression Rate-Distortion from Automatic Online Selection between {SZ} and {ZFP}},
+  journal = {IEEE Transactions on Parallel and Distributed Systems},
+  volume  = {30},
+  number  = {8},
+  pages   = {1857--1871},
+  year    = {2019},
+  doi     = {10.1109/TPDS.2019.2894404}
 }
-@misc{symbiotic,
-  title = {Symbiotic Agents: A Novel Paradigm for Trustworthy {AGI}-driven Networks},
-  howpublished = {\url{https://arxiv.org/abs/2507.17695}},
-  note  = {TODO: verify authors/venue}
+@article{symbiotic,
+  author  = {Chatzistefanidis, Ilias and Nikaein, Navid},
+  title   = {Symbiotic Agents: A Novel Paradigm for Trustworthy {AGI}-driven Networks},
+  journal = {Computer Networks},
+  volume  = {273},
+  pages   = {111749},
+  year    = {2025},
+  doi     = {10.1016/j.comnet.2025.111749}
+}
+@inproceedings{dynmochi,
+  author    = {Dorier, Matthieu and Carns, Philip and Ross, Robert and Snyder, Shane and Latham, Rob and Gueroudji, Amal and Amvrosiadis, George and Cranor, Chuck and Soumagne, Jerome},
+  title     = {Extending the {Mochi} Methodology to Enable Dynamic {HPC} Data Services},
+  booktitle = {Workshop on Extreme-Scale Storage and Analysis (ESSA)},
+  year      = {2024}
+}
+@inproceedings{hepnostuning,
+  author    = {Dorier, Matthieu and Egele, Romain and Balaprakash, Prasanna and Koo, Jaehoon and Madireddy, Sandeep and Ramesh, Srinivasan and Malony, Allen D. and Ross, Rob},
+  title     = {{HPC} Storage Service Autotuning Using Variational-Autoencoder-Guided Asynchronous {Bayesian} Optimization},
+  booktitle = {2022 IEEE International Conference on Cluster Computing (CLUSTER)},
+  year      = {2022}
+}
+@inproceedings{daos,
+  author    = {Liang, Zhen and Lombardi, Johann and Chaarawi, Mohamad and Hennecke, Michael},
+  title     = {{DAOS}: A Scale-Out High Performance Storage Stack for Storage Class Memory},
+  booktitle = {Supercomputing Frontiers (SCFA)},
+  series    = {Lecture Notes in Computer Science},
+  volume    = {12082},
+  pages     = {40--54},
+  publisher = {Springer},
+  year      = {2020}
+}
+@inproceedings{distract,
+  author    = {Shi, Freda and Chen, Xinyun and Misra, Kanishka and Scales, Nathan and Dohan, David and Chi, Ed H. and Sch{\"a}rli, Nathanael and Zhou, Denny},
+  title     = {Large Language Models Can Be Easily Distracted by Irrelevant Context},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2023}
+}
+@inproceedings{negation,
+  author    = {Kassner, Nora and Sch{\"u}tze, Hinrich},
+  title     = {Negated and Misprimed Probes for Pretrained Language Models: Birds Can Talk, But Cannot Fly},
+  booktitle = {Annual Meeting of the Association for Computational Linguistics (ACL)},
+  year      = {2020}
+}
+@inproceedings{numbers,
+  author    = {Razeghi, Yasaman and Logan IV, Robert L. and Gardner, Matt and Singh, Sameer},
+  title     = {Impact of Pretraining Term Frequencies on Few-Shot Numerical Reasoning},
+  booktitle = {Findings of the Association for Computational Linguistics: EMNLP},
+  year      = {2022}
 }

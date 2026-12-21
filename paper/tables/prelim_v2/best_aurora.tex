@@ -1,0 +1,17 @@
+\begin{tabular}{lrrrrr}
+\toprule
+Phase & 2 GB & 4 GB & 8 GB & 16 GB & worst/best\\
+\midrule
+Montage project & D & D/lz4 & D+c/lz4 & D+c & 3.0--11.0$\times$\\
+Montage fit & D & D & D & D & 6.2--16.6$\times$\\
+Epigen. reads & D+c & D+c & D & D & 2.6--17.7$\times$\\
+Epigen. align. & D+c/zstd & D & D & D & 18.7--217.3$\times$\\
+1000G VCF & D+c/lz4 & D/lz4 & D/lz4 & D/lz4 & 10.6--14.7$\times$\\
+1000G indiv. & D & D & D & D & 4.5--9.2$\times$\\
+Cycles season & D/lz4 & D/lz4 & D & D & 26.4--194.7$\times$\\
+SoyKB realign & D/lz4 & D+c/zstd & D+c & D & 3.3--13.7$\times$\\
+SoyKB gVCF & D & D & D & D & 3.9--4.5$\times$\\
+Seismic decon. & D & D & D & D & 6.6--17.9$\times$\\
+SRA reads & D & D & D+c & D+c & 2.7--9.2$\times$\\
+\bottomrule
+\end{tabular}

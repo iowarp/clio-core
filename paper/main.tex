@@ -1,711 +1,738 @@
-\documentclass[sigconf,review,anonymous]{acmart}
-% Accio / SSC paper draft for ICS. Tables in tables/*.tex and figures in figures/*.pdf are generated
-% from the Delta results by context-transfer-engine/benchmark/ssc/paper_tables.py; do not edit them
-% by hand. \pending{} marks numbers that are still being measured.
+\documentclass[sigconf,review]{acmart}
+% Accio / SSC paper draft for HPDC 2027 (11 pages excluding references, ACM sigconf, dual-anonymous;
+% the paper ID replaces the author names; title, abstract and introduction within the first two pages).
+% Aurora figures and numbers: context-transfer-engine/benchmark/ssc/aurora/paper_v13_data.py (numbers) and
+% paper_v13_plots.py (figures/fig_aurora_offline, fig_s1s2, fig_live16); do not edit them by hand.
 \usepackage{booktabs}
 \usepackage{xcolor}
 \usepackage{listings}
 \usepackage{tikz}
 \usetikzlibrary{positioning,fit}
 \newcommand{\pending}[1]{\textcolor{red}{[#1]}}
+% Figure drawn from the pre-re-measure grids: red frame until regenerated from the final grids.
+\newcommand{\prelimfig}[2]{\fcolorbox{red}{white}{\includegraphics[width=#1]{#2}}}
 \newcommand{\sys}{Accio}
 \lstset{basicstyle=\ttfamily\scriptsize,breaklines=true,columns=fullflexible,frame=single,framerule=0.3pt}
 \settopmatter{printacmref=false}
 \setcopyright{none}
+\acmConference[HPDC '27]{The 36th International Symposium on High-Performance Parallel and Distributed Computing}{June 7--10, 2027}{Atlanta, GA, USA}
 
 \begin{document}
 
 \title{\sys: Auto-Composable HPC I/O Stacks with Storage System Context}
+\subtitle{Paper Type: Regular}
+\author{Paper \#\pending{ID}}
+\affiliation{\institution{}\country{}}
+\renewcommand{\shortauthors}{Paper \#\pending{ID}}
 
 \begin{abstract}
-HPC applications run on fixed I/O stacks: the same layers (caching, indexing, compression, tier
-placement) for every workload, every phase and every node, configured once, usually left at the
-default. Composable storage systems now let a node assemble its I/O path from modules and change it
-while an application runs, but none of them decides the composition; every framework we surveyed
-runs a fixed stack, the default or whatever a person wrote for that workload and node. On our
-workloads the default stack is 1.56--2.35$\times$ slower than the best composition, depending on the
-node, and a better fixed
-stack requires an expert who measures the target workload on the target node, again for every new
-workload and node.
-
-We present \sys{}, automatic online I/O stack composition. Once per workload window, a small System~1
-model, which answers in one pass without reasoning, chooses the composition from a \emph{Storage System Context} (SSC)
-that \sys{} builds from measurements of \emph{other} workloads on the same node; the target workload is
-never measured in advance. Where a window resembles none of them, \sys{} checks its choice on the
-target's own windows, trying at most two runner-ups that the SSC does not rule out. We evaluate \sys{}
-on NCSA Delta with a campaign of seven WfCommons scientific workflows whose I/O phases are derived from
-real execution traces, on six node setups (0.5--16\,GB of DRAM in front of NVMe or a parallel file
-system), three of them at production sizes with windows of up to 23\,GB. At large scale no fixed stack
-suits every phase: on the 16\,GB node \sys{} is within 25\% of the best composition on 94\% of
-decisions (1.04$\times$ slowdown), 1.12$\times$ faster than the best fixed stack chosen with hindsight
-and 1.52$\times$ faster than the default stack. With DRAM in front of the parallel file system, its
-online check beats the hand-tuned stack by 1.17$\times$ at 0.5\,GB and by 1.06$\times$ at large scale
-(16\,GB), and on a held-out setup measured after its design was frozen (4\,GB DRAM in front of the
-parallel file system) it is 1.17$\times$ faster than the hand-tuned stack and 2.00$\times$ faster than the
-default.
-\sys{} decides in 1.0\,s, where a System~2 (reasoning) model needs 16\,s and is right on 17\% of decisions;
-without the SSC, the same small model is never within 25\%.
+The performance of an HPC application's I/O depends on how its storage stack is set up: where data
+lands and what is done to it on the way. Composable storage systems can now change that setup while an
+application runs, but choosing it is expert work that must be redone for every phase, workload and
+node. In practice runs keep one default setup, and on ALCF Aurora their I/O can take nearly twice as
+long as with the best setup for each phase. Existing tuners do not fit: they explore or rerun the
+target workload, while the setup must change within a run, at phase boundaries seconds apart. We
+present \sys{}, which sets up the storage stack online for workloads it has never seen. A fast
+language model chooses the setup for each window, a fixed slice of the application's I/O, by reading a
+\emph{Storage System Context} (SSC), which combines facts about that window with the node's measurements of other workloads and keeps only the
+evidence that applies to each decision. In replays of workflow schedules over I/O times measured on
+Aurora nodes with 4--16\,GB of DRAM for buffering, \sys{} is \pending{1.4--1.6}$\times$ faster than the
+default. The context is what makes the difference: without it, open models of 31 to about 500 billion
+parameters choose setups up to \pending{3}$\times$ slower than the best, and longer reasoning does not
+close the gap. With it, a model running on the node's own CPU decides as well as on a GPU, in a few
+seconds.
+\pending{One sentence: DAOS, striped Lustre, live (paired) and many nodes.}
 \end{abstract}
 
 \maketitle
 
 \section{Introduction}
-An HPC application's I/O passes through a stack of layers that decide where data goes and what is done
-to it on the way: which tier it lands in, whether it is cached, indexed or compressed. Today that stack
-is fixed. It is configured once, by a site or a user, usually left at the default, and applied to every
-workload, every phase of a run and every node alike. Yet the right stack is not universal: data that
-is re-read wants a cache, data that will be searched wants an index, data that would overflow the fast
-tier wants compression, and data that fits wants none of these.
+Composable storage systems let an HPC application's I/O path be assembled from modules and, in some
+systems, changed while the application runs~\cite{mochi,adios2,hdf5vol,hermes,iowarp}. But someone has
+to decide how to use this flexibility: which tier data goes to, and whether it is cached, indexed or
+compressed. These decisions affect each other, and they have to be made again for every phase, workload
+and node.
 
-Storage is becoming composable, which makes a per-workload stack possible. Mochi/Bedrock~\cite{mochi},
-ADIOS2 operators~\cite{adios2}, HDF5 VOL connectors~\cite{hdf5vol}, Hermes~\cite{hermes} and
-IOWarp~\cite{iowarp} assemble the I/O path from modules, and several of them can change that path
-while an application runs.
+The right setup can make a phase's I/O several times faster, and the wrong one several times slower
+(\S\ref{sec:motivation}). The phases of one workflow can have very
+different data needs~\cite{mochi}, and the best configuration for one step is not necessarily the best
+for the next~\cite{dynmochi,hepnostuning}. The right choice also depends on the node: compression that
+saves a slow trip to the file system on one node is wasted work on a node with enough memory.
+Choosing by hand for every phase, workload and node is impractical.
 
-\textbf{The mechanism exists; the chooser does not.} None of these systems composes the stack
-automatically. A run uses one fixed stack: the default, or a configuration a person wrote for that
-workload on that node. The default is wrong in ways that matter: on our workloads it is
-1.56--2.35$\times$ slower than the best composition, depending on the node, loses writes when a window outgrows the fast
-tier, and leaves data that is searched later unindexed (\S\ref{sec:motivation}). A better fixed
-stack exists, but someone has to find it: an expert who measures the 24 compositions on this
-workload and this node, and repeats that for every new workload and node. An HPC center runs
-many workloads on several node types, and the expertise does not scale: the cost of manual I/O
-tuning is what motivates automatic tuners such as STELLAR~\cite{stellar}.
+In practice, a site or user picks one setup and keeps it for the whole run, much as sites recommend one
+file-system configuration for all applications~\cite{stellar}. One setup is simple and safe, but it
+cannot suit every phase, and it leaves the flexibility of composable storage unused.
 
-\textbf{Where one stack is not enough.} On a small node whose windows fit in DRAM or spill cheaply to
-local NVMe, one well-chosen stack (the default with an index for data declared searchable) is within a
-few percent of the best composition for every phase. At production sizes and with slow tiers it is not:
-on a 16\,GB node with windows of up to 23\,GB, the Epigenomics alignments are 4.4$\times$ slower without a
-cache in front of their index, while the same cache makes three other phases up to 1.49$\times$ slower,
-and with DRAM in front of a parallel file system the 1000Genome VCF windows that overflow DRAM want
-compression that the other phases do not. No fixed stack, however carefully chosen, can follow a run
-whose phases want different compositions, and the expert who would pick per phase would have to do so
-for every workload and node.
+Automatic tuning has shown great potential. Classical autotuners search for good settings over hundreds
+to thousands of runs~\cite{behzadauto,capes,bayesio,sapphire}, and recent LLM-based tuners need only a
+handful~\cite{stellar,elmotune}. However, most of them learn by running the target application, and most
+settle on one configuration for the whole run. STELLAR, the closest to our goal, reruns the application
+up to five times and then keeps one Lustre configuration. A composable stack instead needs a new
+decision for each phase \emph{within} a run, for a workload that may never have been measured, and the
+decision must arrive quickly enough that waiting for it costs less than it saves.
 
-\textbf{Existing tuners do not fill the gap.} Autotuners for HPC I/O~\cite{behzadauto,capes,bayesio,sapphire}
-search a fixed stack's parameters over hundreds to thousands of runs. LLM-based tuners cut that
-to a handful: STELLAR~\cite{stellar} reproduces an I/O expert's workflow with a large model,
-retrieval over manuals and trace analysis, and reaches near-optimal Lustre settings in at most five
-reruns of the application; database tuners~\cite{gptuner,lambdatune,llmtune} and
-ELMo-Tune~\cite{elmotune} do the same for knobs of one system. All of them tune \emph{between} runs:
-they need the target application's trace and trial runs of it, and they produce one static
-configuration. A composition has to change \emph{within} a run, at phase changes a few seconds
-apart, for a workload that has not been measured in advance.
+We draw inspiration from how a human expert would make this decision. The expert first looks at the I/O
+itself: how much data is written, how often it is read and how well it compresses. Next, they check
+whether it fits in the node's fast tier, and ask what the application will do with it later. Finally,
+they recall how similar workloads behaved on the same system~\cite{stellar}. With these facts, an expert
+can make a good first choice without trying every setup.
 
-\textbf{A fast model is fast enough, but not good enough on its own.} We call a model that answers
-in one pass, with thinking off, a \emph{System~1} (S1) fast model, and one that reasons before it answers
-a \emph{System~2} (S2) model, after the dual-process view of fast and slow thinking~\cite{sofai,fastslow}.
-A 4B System~1 model answers in about a second, but given only the options it enables every module on every window,
-4.37$\times$ slower than the best composition. The same model with thinking on needs 13--48\,s per
-decision (10th--90th percentile; median 16\,s), longer than the windows it controls, and is still wrong where general storage knowledge
-is wrong on this node.
+This skill is rare, and no expert can sit beside a running application and decide at every phase. Large
+language models can combine such varied facts, but general knowledge alone is not enough. Without facts
+about the node and the workload, we find that recent open models of 31 to about 500 billion parameters choose
+setups far slower than the best, and thinking longer does not close the gap (\S\ref{sec:models}).
 
-\paragraph{Insight.} What the fast model lacks is not reasoning but \emph{node-specific evidence}.
-General knowledge (``compress compressible data'') is often wrong on a particular node: on our 1\,GB
-Delta node the 21$\times$-compressible VCF data of 1000Genome is fastest \emph{uncompressed}, because the part that overflows DRAM spills to local NVMe at less cost than compressing it. Such facts can be measured once per node on any workloads and transferred to new ones
-by similarity. Given a compact context that states, for each option, whether the window fits and how
-that option performed on the most similar measured workloads, a small model chooses a composition per
-window in about a second. The context carries the accuracy; the model is a fast, general consumer of it
-that needs no hand-written rule for each new kind of evidence, and it settles the near-ties the evidence
-leaves open. Evidence from other workloads has a limit, though: a window unlike any measured one (the same
-VCF data when it overflows DRAM onto a parallel file system, where it wants lz4) can get misleading
-evidence. \sys{} therefore uses the context to narrow the 24 compositions to at most three, and measures
-those on the target's own windows. HPC workflows recur (campaigns, parameter sweeps, ensembles), so a
-node pays for that check once per workflow. The result is a stack that matches the hand-tuned one where
-a single stack suffices and beats it where none does.
+Turning this into a working system raises three challenges. \textbf{First, the model must know the
+node.} General knowledge about storage does not say how this node's memory and file system will handle
+this phase's data. \textbf{Second, the workload has not been seen.} Trial runs of the target are not
+possible, so evidence must come from other workloads, and evidence from workloads that behave
+differently can mislead. \textbf{Third, the decision must be fast.} It is made inside the run, at every
+phase boundary, so waiting for it must cost less than it saves.
+
+In this study we present \sys{}, which sets up a composable storage stack while the application runs and
+addresses each challenge in turn. \sys{} decides once per \emph{window}, a fixed slice of the
+application's I/O, so a phase spans one or more windows. First, for each window, \sys{} gathers the facts
+an expert would look for about the window and the node into a \emph{Storage System Context} (SSC). Second, it adds
+measurements of similar workloads from the same kind of node, keeping only the evidence that applies to
+each decision. Third, a fast language model reads the SSC and chooses the setup in seconds, without long
+reasoning or trial runs of the target application.
+
+On Aurora, \sys{} is \pending{X}$\times$ faster than the default, also on a DRAM size measured only
+after the SSC was frozen. Without the SSC, neither a
+larger model nor longer reasoning comes close. Each decision takes under a second on a GPU and 1--4\,s on
+the node's own CPU, and in live runs, where the time spent waiting for decisions is counted, \sys{} is
+\pending{Z}$\times$ faster than the default.
 
 \paragraph{Contributions.}
 \begin{itemize}
-\item \textbf{\sys{}}, automatic online I/O stack composition: a decision loop that asks a fast model
-  (thinking off) typed questions per workload window and recomposes the live stack, with two
-  deterministic guards, an asynchronous mode that hides decision time behind I/O, and an online check
-  that tries at most two runner-ups named by the SSC on the target's own windows (\S\ref{sec:design}).
-\item The \textbf{Storage System Context (SSC)}, built automatically from measurements of
-  \emph{other} workloads on the same node (leave-workload-out), with feasibility stated as typed facts
-  and no hand-written module descriptions (\S\ref{sec:ssc}).
-\item An evaluation against fixed I/O stacks (the default and a stack hand-tuned with hindsight) on seven WfCommons workflows, six node setups (three at large scale) and five models, with live runs on a composable runtime,
-  offline replays on measured ground truth, the cost of building the SSC (a learning curve over how
-  much the node has measured), and ablations that justify each design choice: a reasoning model
-  instead of a fast one, expert rules, a model-free lookup of the same evidence, and every SSC
-  component (\S\ref{sec:eval}). At large scale \sys{} is 1.06--1.17$\times$ faster than the best fixed
-  stack chosen with hindsight and 1.5--2.0$\times$ faster than the default, including a held-out setup
-  measured after its design was frozen.
+\item The \textbf{Storage System Context}: typed evidence for each storage decision, built from facts
+  about the current window and measurements of \emph{other} workloads on the same node. It keeps only
+  measurements from workloads that fit in memory the same way and behave alike (\S\ref{sec:ssc}).
+\item \textbf{Live recomposition with a fast model}: \sys{} feeds the SSC to a fast (System~1)
+  language model that recomposes the storage stack for each window while the application runs. On a GPU each decision takes under a second;
+  on the node's own CPU the same models choose nearly the same setups, with the same result, in
+  1--4\,s, so live recomposition does not need a GPU (\S\ref{sec:design}, \S\ref{sec:models}).
+\item An \textbf{evaluation on Aurora} with workloads whose phases need conflicting setups: checkpoints
+  that do or do not overflow memory, logs searched often or rarely, and urgent streams beside bulk data,
+  measured under every setup on different days (\S\ref{sec:motivation}, \S\ref{sec:eval}). Without the
+  SSC, the same fast models choose setups far slower than the best, even when they think; with it,
+  \sys{} is \pending{X}$\times$ faster than the default, also on workloads and a DRAM size it had
+  not seen.
 \end{itemize}
+
+\paragraph{Experimental methodology and artifact availability.} We implement \sys{} on a composable
+storage runtime (\S\ref{sec:impl}) and evaluate it on ALCF Aurora nodes, with workloads that reproduce
+the I/O patterns of checkpoints, training data, searched logs and latency-critical streams, and with I/O
+phases derived from WfCommons execution traces. We measure every setup of every workload on the node,
+repeated on different days, and run \sys{} live, with the time it waits for each decision counted. The
+main model, gemma-4-31B with thinking off, and a second model family, nemotron-3-super-120b, run on the
+ALCF inference service and, unchanged, on the compute node's CPU through Ollama; the largest open model
+available to us, nemotron-3-ultra, runs on the inference service without the SSC. The code, workload generators, measurements, frozen SSC snapshots and
+scripts will be made available upon acceptance. \pending{Update once the evaluation is final.}
+
+\paragraph{Limitations.} The SSC transfers evidence between workloads, so a phase unlike any measured
+one is decided from its own facts alone. Measurements of other workloads have to be taken once per node
+setup, and a shared file system can drift away from them. A decision takes
+seconds, so it pays off only when the I/O it improves is long enough to cover it. Each node sets up its
+own stack, without coordinating with other nodes that share the file system. The workloads reproduce
+the I/O of real codes rather than run the codes themselves (\S\ref{sec:limits}).
+
+\paragraph{Relevance to the HPDC community.} Every node of an HPC allocation runs an I/O stack, and its
+setup matters most where node memory spills to a shared file system. \sys{} chooses that setup per node
+and per phase, from measurements of other workloads on the same kind of node, without tuning runs of the
+application. The approach is meant for any runtime that can insert and remove I/O modules while it runs,
+such as those built on Mochi, ADIOS2 operators or HDF5 VOL.
+
+\begin{figure*}[t]
+\centering
+\prelimfig{0.97\textwidth}{figures/prelim_v2/fig_motivation_aurora.pdf}
+\caption{Aurora, DRAM in front of Lustre: time of each composition relative to the best one (dot) for
+each WfCommons phase at 2, 4, 8 and 16\,GB of DRAM (median of 3 runs; log scale, capped at 10$\times$).
+Rows: placement (D = DRAM first, L = Lustre first), +c = cache, codec; the indexer is on for the phases
+searched later (*) and off otherwise. Hatched = writes lost.}
+\label{fig:motivation}
+\end{figure*}
 
 \section{Background and Motivation}\label{sec:motivation}
 \paragraph{Composable I/O stacks.} We use the composable runtime of the IOWarp
 project~\cite{iowarp} as the platform; any runtime that can insert and remove I/O modules at run
 time fits the same model. Its transfer engine stores blobs in tags on tiered targets, and interceptor
 modules form an ordered chain in front of the core:
-cache $\rightarrow$ indexer $\rightarrow$ compressor $\rightarrow$ core. A composition decision has
-four parts: placement (DRAM-first or SSD-first), cache (on/off), indexer (on/off) and compression
+cache $\rightarrow$ indexer $\rightarrow$ compressor $\rightarrow$ core. The cache keeps DRAM copies of
+blobs that are read back; the indexer tokenizes stored blobs in the background so that they can be
+searched later, at the cost of re-reading them; the compressor (lz4 or zstd) trades CPU time for
+capacity and bandwidth. A composition decision has four parts: placement (DRAM first, or the second
+tier first: an SSD or a parallel file system), cache (on/off), indexer (on/off) and compression
 (none, lz4, zstd): $2\times2\times2\times3=24$ compositions. Cache, indexer and compressor are
 separate pools that are added to or removed from a running runtime; a placement change restarts it.
+In our live runs, swapping modules took 0.05\,s (median of 1,716 swaps; 90th percentile 0.10\,s),
+small next to windows that take seconds to minutes; a restart, which a placement change needs, takes 1.6\,s (median of 20; at most 2.3\,s).
+
+\paragraph{Composition is common, its policy is manual.} Current HPC I/O software already composes
+stacks from modules. ADIOS2~\cite{adios2} selects engines and attaches operators such as compression to
+variables through a run-time configuration; HDF5 stacks pass-through VOL connectors~\cite{hdf5vol};
+Mochi~\cite{mochi} assembles data services from components and can reconfigure them while they
+run~\cite{dynmochi}; Hermes~\cite{hermes} buffers across tiers; and DAOS~\cite{daos} offers object,
+POSIX and HDF5 interfaces on the same storage. In each, which modules are in the path is set by a
+person in a configuration file. The decision we study applies to all of them; we use one runtime in
+which every module can be added and removed live.
 
 \paragraph{No single composition wins.} We measured every workload phase under every composition on
-the evaluation node (median of 3 repeats from empty tiers; \S\ref{sec:setup}). Figure~\ref{fig:motivation}
-and Table~\ref{tab:best} show the phases of the WfCommons workflows.
+Aurora, with DRAM in front of the Lustre file system (median of 3 repeats from empty tiers;
+\S\ref{sec:setup}; Figure~\ref{fig:motivation}, Table~\ref{tab:best}).
 \begin{enumerate}
-\item \emph{The composition matters a lot.} For every phase the worst valid composition is
-  2.9--35$\times$ slower than the best (Epigenomics alignments: 35$\times$).
-\item \emph{The right composition depends on the phase.} The alignments, which are searched later,
-  want the cache in front of the indexer; the other phases of the first three workflows want plain
-  DRAM, except the SoyKB realigned BAMs, which are fastest with lz4 on the 1\,GB node.
-\item \emph{It depends on the node.} With half the DRAM, the Montage images and the 1000Genome
-  individuals move from no compression to lz4 (Table~\ref{tab:best}), while the alignments drop the
-  cache, the SoyKB BAMs drop lz4 and the SRAsearch reads gain the cache; on fast local NVMe the remaining differences stay small, because spilling is cheap.
-  When the second tier is the parallel file system, spilling is expensive: the worst valid composition
-  is 3.5--74$\times$ slower than the best, the 1000Genome VCF wants the cache and lz4 (12.4$\times$
-  between worst and best) and the Epigenomics FASTQ the cache.
-\item \emph{At production sizes, phases conflict.} With the phases at the sizes of the largest WfInstances
-  instances on a 16\,GB node, the Epigenomics alignments are 4.4$\times$ slower without the cache in front
-  of the indexer, but the cache makes the Montage fits, the 1000Genome individuals and the Seismology
-  traces 1.36--1.49$\times$ slower. Any single stack loses on one side: the best one chosen with hindsight
-  is 1.16$\times$ slower than the best composition per phase.
+\item \emph{The composition matters a lot.} For every phase the worst composition is
+  \pending{N--M}$\times$ slower than the best.
+\item \emph{The right composition depends on the phase.} Data that is searched later needs the
+  indexer, and compression helps only where a window overflows DRAM raw but fits compressed: lz4 makes
+  the 1000Genome VCF windows (23\,GB, 19$\times$ compressible) \pending{a--b}$\times$ faster, and
+  makes the Epigenomics alignments, which fit, \pending{c}$\times$ slower.
+\item \emph{It depends on the node.} The best composition of \pending{k} of the 11 phases changes
+  between 2, 4, 8 and 16\,GB of DRAM.
 \end{enumerate}
-A workflow moves through such phases in seconds, so the composition must follow the workload while
-it runs, and the mapping must be relearned for each node.
+A workflow moves from one phase to the next within minutes, so the composition must follow the
+workload while it runs, and the mapping must be relearned for each node.
 
-\paragraph{What runs today: a fixed stack.} Composable runtimes have no automatic
-composition. A run uses the default stack (here DRAM first, no cache, no indexer, no compression) or
-a composition someone wrote into the configuration for that workload and node, and keeps it for the
-whole run.
-Table~\ref{tab:main} quantifies the three options a user has. The default as shipped leaves data
-that is searched later without its index, and misses the cache where data is re-read and compression
-where a window outgrows the fast tier: on the 1\,GB node it is 1.61$\times$ slower than the best
-composition, almost entirely because of the two searched phases (the Epigenomics alignments at
-35$\times$ and the SoyKB gVCFs at 2.9$\times$). Turning on the indexer where the user has declared a
-stream searchable fixes the first problem (1.03$\times$ on the 1\,GB node and 1.02$\times$ at 0.5\,GB, where the
-windows fit in DRAM or spill cheaply to NVMe) but not the others: with DRAM in front of the parallel
-file system it stays at 1.29$\times$, because the spilling 1000Genome VCF windows are 7.6$\times$
-slower than with the cache and lz4; at large scale (16\,GB) it stays at 1.18$\times$, because the
-Epigenomics alignments, which are searched later, are 4.4$\times$ slower without the cache in front of the
-indexer. The best single stack for the campaign, chosen with the measured grid of that very
-workload, is what an expert with unlimited measurement time would write, and it is our upper bound for
-any static configuration (1.03$\times$, 1.02$\times$, 1.29$\times$ and 1.16$\times$ on the 1\,GB, 0.5\,GB, DRAM+PFS and
-16\,GB setups). Nobody in production has those measurements for a new
-workflow, and no fixed stack can follow a campaign whose phases want different stacks.
+\paragraph{What runs today: a fixed stack.} Composable runtimes have no automatic composition. A run
+uses the default stack (here DRAM first, no cache, no indexer, no compression) or a composition someone
+wrote into the configuration, and keeps it for the whole run. On Aurora the default takes
+\pending{1.7--3.0}$\times$ as long as the best composition per phase (Figure~\ref{fig:offline}). Even
+the best single stack for the campaign, chosen with hindsight from the measurements it is scored on,
+takes \pending{1.3--1.7}$\times$: a codec that pays off on the large spilling windows costs time on the
+many small ones.
 
-\paragraph{Why not rules?} Rules are manual configuration moved one level up. A generic rule set
-written once encodes general storage knowledge, and on a given node that knowledge is often wrong: our
-expert rules (DRAM first; cache for re-read data; indexer when declared searchable; lz4 for
-compressible data unless latency-critical; zstd when a window would not fit) compress compressible data
-even where it fits in DRAM and compression only costs time, and are within 25\% on 27\%, 37\% and
-49\% of decisions on the 1\,GB, 0.5\,GB and DRAM+PFS setups. Making them right takes node-specific
-facts: compressing \emph{only} when a window does not fit raises them to 90\%, 87\% and 81\%, but
-someone had to find that this is the fact that matters on this node. Every new node, module or class of
-workload needs that rediscovery, which is the expert effort that motivates automatic tuning in the first
-place~\cite{stellar}. \sys{} obtains such facts from the node's own measurements, with no person in the
-loop.
+\paragraph{Why not an expert's configuration?} An I/O expert who knows the node and the workload can
+write a good configuration, as STELLAR's comparison with human experts shows~\cite{stellar}. But the
+configuration is still one stack per workload, fixed for the whole run, and every new node, module or
+class of workload needs the expert again.
 
-\paragraph{Why not a reasoning model?} A 4B model with thinking on makes reasonable choices without
-any context, but spends 13--48\,s per decision (median 16\,s), depending on how long it thinks; a window lasts
-1--5\,s. The decision arrives many
-windows late, or stalls the application for its duration.
+\paragraph{Why not a large or reasoning model?} Given the window's trace and the options but no
+facts about the node, open models of 31 to about 500 billion parameters turn the indexer on for
+nearly every window, the textbook answer for durable data, and are within 25\% of the best on only
+\pending{14--29}\% of decisions. Thinking longer makes them worse: with thinking on they take
+\pending{1.6--3.1}$\times$ the time of the best setups, \pending{up to twice the default}
+(\S\ref{sec:models}). General knowledge and reasoning do not substitute for facts about the node.
 
-\begin{figure*}[t]
-\centering
-\includegraphics[width=\textwidth]{figures/fig_motivation.pdf}
-\caption{Time of each valid composition relative to the best one for each WfCommons phase (median
-of 3 runs). Columns: placement (D = DRAM-first, S = SSD-first), +c = cache, codec; the indexer is
-set as each phase requires. ``lost'' = writes refused because the window did not fit.}
-\label{fig:motivation}
-\end{figure*}
+\paragraph{Why not search online?} An online tuner can learn the right composition by trying them on
+the running workload. With 24 compositions per phase and phases that last 3--5 windows, it spends most
+of a schedule exploring: a per-phase UCB bandit and Bayesian optimization take
+\pending{2.4--6.2}$\times$ as long as per-phase composition over a schedule, and Bayesian optimization
+that keeps learning across ten schedules needs \pending{150--200} windows before it is competitive
+(\S\ref{sec:tuners}).
+
 
 \begin{table}[t]
-\caption{Best composition per WfCommons phase (placement/cache/codec) and how much slower the worst
-valid composition is.}
+\caption{Aurora: best composition per WfCommons phase at each DRAM size, and how much slower the
+worst composition is.}
 \label{tab:best}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/best_wf.tex}{\input{tables/best_wf.tex}}{\pending{best-stack table}}}
+\small\color{red}\resizebox{\columnwidth}{!}{\input{tables/prelim_v2/best_aurora.tex}}
 \end{table}
 
-\section{The Storage System Context}\label{sec:ssc}
-The SSC is the text the model reads before each decision. Its design follows five rules, fixed
-before any evaluation run and motivated by known failure modes of small models (they copy what
-they see, ignore negation, and are weak with raw numbers):
-\begin{enumerate}
-\item \textbf{No module prose.} Options appear only as answer choices; nothing describes what a
-  module ``usually'' costs. Prose encodes general knowledge, which is what is wrong on a given node.
-\item \textbf{Positive, typed facts.} Feasibility is a fact per option (``lz4: fits in the free
-  space''), never a negation or advice.
-\item \textbf{Digested numbers.} Measured costs are turned into words: \emph{fastest}, \emph{a
-  little slower}, \emph{about $N\times$ slower}.
-\item \textbf{Experience from this node only.} For each option, the evidence is a
-  similarity-weighted summary over the $k=3$ most similar \emph{other} workloads measured on this
-  node. The current workload is never in its own memory, so the context cannot contain the answer.
-  Similarity uses block size, writes and reads per window, and compressibility.
-\item \textbf{Speed and feasibility are separate.} A neighbour on which an option lost writes
-  (because it did not fit) is left out of that option's speed estimate; feasibility for the current
-  window is stated separately.
-\end{enumerate}
-
-Figure~\ref{fig:ssc} shows the SSC for one Epigenomics alignment window, generated from the
-measured grid of the evaluation node. The window declares that it is searched later, so the
-indexer question states that it is required. The three most similar other workloads measured on
-the node say that DRAM is fastest (SSD about 5$\times$ slower), that the cache helps (about
-2$\times$), and that no compression is fastest. The best measured composition for this phase is
-exactly DRAM, cache, indexer, no compression.
-
-The same evidence protects against general knowledge. For a 1000Genome VCF window (compressibility
-21$\times$), the compression question states that all three options fit and that, on similar
-workloads on this node, no compression is fastest and lz4 about 2$\times$ slower. Without the SSC,
-the model compresses it (\S\ref{sec:modules}).
-
-\begin{figure}[t]
-\begin{lstlisting}
-## NODE EXPERIENCE (other workloads measured on this node, most similar first)
-workload A (similarity: medium): 1600 blobs of 304 KB; 640 reads; 4.4x
-workload B (similarity: low): 1000 blobs of 80 KB; 10 reads per blob; 1.0x
-workload C (similarity: low): 2000 blobs of 43 KB; 2 reads per blob; 6.8x
-## CURRENT WINDOW
-writes: 660 blobs of 512 KB; 660 reads (1 per blob); 2.0x
-data written per window: 0.32 GB; free: DRAM 1.0 GB, SSD 2.0 GB
-searched later: yes; latency critical: no
-
-Which storage tier should the data be placed on?
-- dram: fits in DRAM (0.32 GB); on similar workloads
-        on this node: fastest (1.0x)
-- ssd:  on similar workloads on this node: about 2x slower (1.7x)
-Should the cache be in the chain?
-- enable:  on similar workloads on this node: fastest (1.1x)
-- disable: on similar workloads on this node: fastest (1.0x)
-Which compression setting should the chain use?
-- none: fits in DRAM (0.32 GB); ...: fastest (1.0x)
-- lz4:  fits in DRAM (0.16 GB); ...: a little slower (1.2x)
-- zstd: fits in DRAM (0.16 GB); ...: about 2x slower (1.6x)
-Should the indexer track the window?
-- enable:  required: the data is searched later
-- disable: the data is not searchable later
-\end{lstlisting}
-\caption{The SSC for an Epigenomics alignment window on the 1\,GB node (abridged; generated from the
-measured grid, with the Epigenomics workflow left out). Workloads A--C are the Cycles season output and
-the SoyKB realigned BAMs and gVCFs. Placement and codec are decisive (DRAM, no compression); the cache is
-a near-tie that the model decides (it enables it); the indexer is required. The result is the measured
-best composition.}
-\label{fig:ssc}
-\end{figure}
-
-\section{\sys{} Design}\label{sec:design}
-\paragraph{Default chain.} No module is on by default. A chain starts as the core alone (DRAM-first,
-no cache, no indexer, no compression); modules are added only when a decision asks for them.
+\section{Design}\label{sec:design}
+\sys{} has three parts (Figure~\ref{fig:overview}): the Storage System Context, the evidence for each
+decision (\S\ref{sec:ssc}); a fast (System~1) model that reads it and chooses the setup
+(\S\ref{sec:decide}); and the loop that applies the choice to the running stack, window by window
+(\S\ref{sec:loop}).
 
 \begin{figure*}[t]
 \centering
 \resizebox{0.95\textwidth}{!}{\input{figures/overview.tex}}
 \caption{\sys{} overview. Once per workload window, the client trace and the node's measured
-experience become the SSC; a fast model answers four typed questions; two deterministic guards
+experience become the SSC; a System~1 model answers four typed questions; two deterministic guards
 check the answer; the new chain is applied to the live runtime at the next window boundary.}
 \label{fig:overview}
 \end{figure*}
 
-\paragraph{The decision loop.} \sys{} runs while the workload runs, once per window
-(Figure~\ref{fig:overview}):
+\subsection{The Storage System Context}\label{sec:ssc}
+The SSC is the text the model acts on before each decision: a context block (the current window, its fit in each tier, the
+declared intents and the node's experience) and one typed question per module of the stack, with one
+evidence line per option (Figure~\ref{fig:ssc}). Its design follows six
+rules, motivated by known failure modes of language models (they are distracted by irrelevant
+context~\cite{distract}, miss negation~\cite{negation}, and are weak with raw numbers~\cite{numbers}) and, for the last one, by the failure of our first frozen design
+(\S\ref{sec:ablation}):
+\begin{enumerate}
+\item \textbf{No module prose.} Options appear only as answer choices; apart from one fixed line
+  for the indexer (it adds work to every write), nothing describes what a module ``usually'' costs.
+  Prose encodes general knowledge, which is what is wrong on a given node.
+\item \textbf{Positive, typed facts.} Feasibility is a fact per option (``lz4: fits in DRAM
+  (1.24\,GB)''), never a negation or advice. The \emph{fit} facts state where the window lands, raw and
+  compressed, in each tier.
+\item \textbf{Digested numbers.} Measured costs are turned into words with the ratio:
+  \emph{fastest (1.0x)}, \emph{a little slower (1.5x)}, \emph{about 4x slower (4.2x)}.
+\item \textbf{Experience from this node only.} For each option, the evidence is a similarity-weighted
+  summary over the $k=3$ most similar \emph{other} workloads measured on this node; the decided
+  workflow is never in its own memory, so the context cannot contain the answer. Similarity is the
+  distance between log-scaled window features (block size, writes, reads per write, compressibility,
+  and how far the window overflows DRAM raw and compressed); closer workloads weigh more.
+\item \textbf{Speed and feasibility are separate.} A neighbour on which an option lost writes (because
+  it did not fit) is left out of that option's speed estimate; feasibility for the current window is
+  stated separately.
+\item \textbf{Evidence must apply to the question.} Each question sees only workloads for which its
+  answer is comparable: the compression question only workloads whose windows spill out of DRAM, or fit,
+  the same way \emph{both} raw and compressed, since a codec pays when it turns a spilling window into
+  one that fits and otherwise costs CPU time; the placement and cache questions only workloads whose raw
+  windows fit DRAM the same way. Dissimilar workloads (similarity ``low'') are never shown. When no
+  workload is left, every option says ``no similar workload measured on this node'' and the facts of
+  the window decide.
+\end{enumerate}
+The settings of these rules ($k=3$, the similarity bounds, the thresholds of the cost words and the
+0.6 confidence threshold in \S\ref{sec:decide}) were fixed before the evaluation and never tuned on the
+evaluated workloads.
+
+\paragraph{Declared intent.} Two facts cannot be measured from a window: whether its data will be
+searched later and whether it is latency critical. The application declares them for each data stream;
+in our runs, once per workflow phase. Data declared as searched later is told that the indexer is
+required; the indexer question has no measured evidence.
+
+Figure~\ref{fig:ssc} shows the SSC for a SoyKB realigned-BAM window on an Aurora node with 16\,GB of
+DRAM in front of Lustre. Two other workloads pass rule~6: the Montage reprojected images (similarity
+high: the same 4\,MB blobs read 10 times) and the Epigenomics FASTQ. Their measurements say DRAM is
+fastest (the Lustre tier \pending{4.2}$\times$ slower), no compression is fastest (lz4
+\pending{1.5}$\times$ slower), and the cache is a near-tie. The best measured composition for this
+phase is \pending{DRAM with the cache and no codec (37\,s per window, against 55\,s for the default)}.
+
+\begin{figure}[t]
+\begin{lstlisting}
+## NODE EXPERIENCE (other workloads measured on this node)
+workload A (similarity: high):   1500 blobs of 4 MB;
+           15600 reads (10 per blob); compressibility 1.2x
+workload B (similarity: medium): 1700 blobs of 6 MB;
+           1700 reads (1 per blob); compressibility 2.0x
+## CURRENT WINDOW
+writes: 1500 blobs of 4 MB; reads: 15000 (10 per blob);
+compressibility: 1.0x; data per window: 5.86 GB
+free space: DRAM 16.0 GB, SSD 48.0 GB
+searched later: no; latency critical: no
+
+Which storage tier should the data be placed on?
+- dram: uncompressed window fits in DRAM (5.86 GB);
+        on similar workloads on this node: fastest (1.0x)
+- ssd:  on similar workloads ...: about 4x slower (4.2x)
+Should the cache be in the chain?
+- enable:  on similar workloads ...: fastest (1.0x)
+- disable: on similar workloads ...: fastest (1.0x)
+Which compression setting should the chain use?
+- none: fits in DRAM (5.86 GB); ...: fastest (1.0x)
+- lz4:  fits in DRAM (5.85 GB); ...: a little slower (1.5x)
+- zstd: fits in DRAM (5.85 GB); ...: about 2x slower (2.2x)
+Should the indexer track the window?
+- enable: adds work to every write
+- disable: no extra work
+\end{lstlisting}
+\caption{The SSC for a SoyKB realigned-BAM window, Aurora, 16\,GB DRAM + Lustre (abridged; generated
+by the frozen builder from the measured grid with SoyKB left out; the builder calls the second tier
+``ssd'', here Lustre). \pending{Regenerate from the final grid.} Placement and codec are clear
+(DRAM, no compression); the cache is a near-tie left to the reader; the indexer is not required.}
+\label{fig:ssc}
+\end{figure}
+
+\paragraph{Where the experience comes from.} The per-option evidence comes from a measured grid: every workload
+phase in the node's memory under every composition (24 compositions $\times$ 11 phases $\times$ 3
+repeats). On Aurora, with windows of up to 23\,GB, this takes about 50 node-hours per node setup with
+the second tier on Lustre and \pending{X} on DAOS, spread over 32 nodes. It is measured once per node
+setup, before the workload runs, on workloads other than the target; everything else happens online.
+The SSC is useful without it: the experience-free SSC (window, fit and intent modules only) needs no
+grid, and we evaluate it as an ablation (\S\ref{sec:ablation}).
+
+\subsection{Deciding with a System~1 model}\label{sec:decide}
+\paragraph{Why a System~1 model.} The SSC states, for each option, what was measured on this node and
+whether the window fits; choosing from it is reading, not reasoning. A model with thinking off answers
+in one pass: under a second on a GPU and 1--4\,s on the node's own CPU, fast enough to decide between
+windows without a GPU, and thinking longer does not improve its choices (\S\ref{sec:models}).
+
+\paragraph{The answer.} The model answers the four typed questions (placement, cache, indexer,
+compression) in one JSON object, with an option and a confidence per question (temperature 0).
+A drift detector classifies each window's trace. While the class matches both the previous window
+and the dominant one so far, an answer below 0.6 confidence keeps the current setting; after a
+change of class every answer is applied. \sys{} uses gemma-4-31B with thinking off
+(\emph{System~1}), served by the site's inference service or on the node's CPU; any model that
+returns the JSON object can be used, and we evaluate other model families, with thinking off and on
+(\emph{System~2}), on the GPU and the CPU in \S\ref{sec:models}. Apart from this rule and the guards below, the
+model's answer is used as given.
+
+\paragraph{Why a model and not a fixed picker.} A fixed rule could read the SSC and take the option
+marked fastest. It would still need a policy for what the SSC leaves open: a question with no similar
+measured workload, where only the window's facts remain; a fit fact and a speed estimate that point
+different ways; near-ties between options; and questions about modules added later. Each such policy
+is hand-written and specific to a node and a set of modules, which is the configuration work \sys{}
+removes. The model reads all of these cases from the same text, and adding a module adds a question,
+not code.
+
+\paragraph{Guards.} Two deterministic guards wrap the reader: a \emph{declared-requirement gate}
+(data declared as searched later always gets the indexer) and a \emph{capacity reflex} (a window
+larger than the free space of all tiers is compressed; during a window, once free space
+falls below 40\% of what it was at the window's start, the strongest codec is added live). Every controller in the evaluation runs with the same guards.
+
+\subsection{Live recomposition}\label{sec:loop}
+\paragraph{Default chain.} No module is on by default. A chain starts as the core alone (DRAM-first,
+no cache, no indexer, no compression); modules are added only when a decision asks for them.
+
+\paragraph{The loop.} \sys{} runs while the workload runs, once per window:
 \begin{enumerate}
 \item \textbf{Observe.} When a window ends, summarize its client trace (writes and reads, block
   size, reads per write), sample the compressibility of one blob, and read the tier fill levels.
-\item \textbf{Build the SSC.} Find the three most similar other workloads in the node's experience
-  and write one evidence line per option (Figure~\ref{fig:ssc}). Building the SSC takes milliseconds.
-\item \textbf{Ask.} Send four typed questions (placement, cache, indexer, compression) to the fast
-  model with thinking off; it returns one JSON object with one option per question (constrained
-  decoding, temperature 0).
-\item \textbf{Guard.} Two deterministic guards wrap the model: a \emph{declared-requirement gate}
-  (data declared as searched later always gets the indexer) and a \emph{capacity reflex} (a window
-  that would not fit uncompressed is compressed; during a window, a watermark at 40\% free space
-  adds the strongest codec live). Every controller in the evaluation, including the rules, runs
-  with the same guards.
+\item \textbf{Build the SSC} for the window (\S\ref{sec:ssc}); this takes milliseconds.
+\item \textbf{Decide} with the model and the guards (\S\ref{sec:decide}).
 \item \textbf{Apply.} The new chain takes effect at the next window boundary. Module changes add or
-  remove pools on the running runtime (median 0.2\,s); a
-  placement change restarts it. A canary put/get verifies every new chain.
+remove pools on the running runtime (median 0.05\,s); a
+placement change restarts it (1.6\,s median). A canary put/get verifies every new chain.
 \end{enumerate}
 
 \paragraph{Asynchronous decisions.} In blocking mode the workload waits for the answer. In
 asynchronous mode the workload keeps running and the answer is applied at the first window
-boundary after it arrives. A 1\,s answer is then hidden behind the next window's I/O; a 45\,s answer
-from a reasoning model arrives many windows late and acts on stale context.
-
-\paragraph{Node experience.} The per-option evidence comes from a measured grid: every workload
-phase in the node's memory under every composition. On the evaluation node this took 1--2 hours per
-node setup (24 compositions $\times$ 7 phases $\times$ 3 repeats, more when the second tier is slow). It is measured once per node,
-before the workload runs; everything else happens online. \S\ref{sec:ablation} measures what a node
-with no experience (a cold start) loses.
-
-\paragraph{Checking the choice online (trial).} The SSC's evidence comes from \emph{other} workloads,
-so a window unlike any of them (the 21$\times$-compressible VCF data, or alignments whose index
-benefits from the cache) can get misleading evidence. \sys{} therefore checks its choice on the
-target's own windows. Per phase, the SSC names at most two runner-ups: per decision, the best other
-option, if its evidence is within 10$\times$ of the best. \sys{} deploys its choice, then the runner-ups,
-on successive windows of the phase, measures each window, and keeps the fastest. Measurement hiccups
-only slow a window, so each composition keeps its best observation; \sys{}'s own choice is measured
-twice, and a runner-up replaces it only if it is more than 15\% faster. Unlike an explorer that
-tries the 24 compositions, \sys{} tries at most three, the ones the SSC does not rule out. The
-measurements stay in the node's memory, so a workflow that recurs pays the trial once. Recurrence is
-the common case in HPC: a campaign runs the same workflow over many inputs, parameter sweeps and
-ensembles rerun one code many times, and production pipelines run daily. A workflow that runs once
-pays the trial windows without amortizing them; \S\ref{sec:trial} measures that cost.
+boundary after it arrives. A System~1 answer (under a second on a GPU, 1--4\,s on the CPU) is then hidden behind the next
+window's I/O; a reasoning model's answer (7--22\,s on a GPU, minutes on the CPU) can arrive windows
+late and act on stale context.
 
 \section{Implementation}\label{sec:impl}
-\sys{} runs on the IOWarp composable runtime~\cite{iowarp}. Two changes made single-node
-composition meaningful there.
+\sys{} is about 2,100 lines of Python outside the runtime, in five parts. The \emph{observer} wraps
+the runtime's client: it counts the window's writes and reads with their sizes, reads the tier fill
+levels, and estimates compressibility by compressing the first megabyte of one blob of the window
+(zlib level~1). The \emph{drift detector} labels each window with a class from these features. The
+\emph{SSC builder} turns the window, the declared intents and the node's measured grid into the SSC.
+The \emph{model bridge} sends the SSC as one chat request (temperature~0) to an OpenAI-compatible
+endpoint, the site's inference service or Ollama on the node's CPU, and parses the JSON answer. The
+\emph{actuator} applies the new chain with the runtime's \texttt{compose} command, which starts or
+removes interceptor pools; for a placement change it restarts the runtime, and it checks every new
+chain with a canary put and get. \sys{} runs on the IOWarp composable runtime~\cite{iowarp}; two
+changes to the runtime made single-node composition meaningful.
+
 \paragraph{Cache.} The runtime's cache is a cross-node read cache: the node that owns a blob keeps no copy.
 On one node every blob is owner-local, so the cache was a pass-through and its on/off decision was
 noise. We added an opt-in single-node mode (populate on read miss, delete on write; coherent because
-a single node has no foreign writers) and mark the SSD tier durable so cache copies stay in DRAM.
+a single node has no foreign writers) and mark the second tier durable so cache copies stay in DRAM.
 
-\paragraph{Replication.} Same-node replicas were placed by score only, so with two equal disks the
-copy landed on the same disk as the original. We added device anti-affinity: devices that already
-hold a copy are tried last.
-
-Both changes pass the runtime's own cache, replication, indexer and compressor test suites (17 of 17 tests).
+\paragraph{Indexer.} The indexer re-reads and tokenizes each written blob in the background. Its sweep
+did not yield its worker, so operations queued behind it waited, at random, for the scheduler's 1\,s
+stall detector. The sweep now yields after 2\,ms of work, and searches count document frequencies only
+for the query's terms. Both changes pass the runtime's cache and indexer tests, and every measurement
+with the indexer in this paper uses the fixed runtime.
 
 \section{Evaluation}\label{sec:eval}
-\subsection{Setup}\label{sec:setup}
-\paragraph{Platform.} One NCSA Delta node (AMD EPYC 7763, 64 cores, 256 GB RAM, local NVMe, 4
-NVIDIA A100-40GB), allocated exclusively so no other job shares it. The storage runtime and the
-workload run on cores 0--31; each model runs in its own Ollama server on one A100, pinned to cores
-32--63. Three node setups: \emph{1\,GB}: 1\,GB DRAM tier + 2\,GB NVMe tier; \emph{0.5\,GB}: 0.5\,GB
-DRAM + 1.5\,GB NVMe; \emph{DRAM+PFS}: 0.5\,GB DRAM + a 2\,GB tier on the Lustre parallel file system. Three large-scale setups run the phases at the sizes of the largest WfInstances instances (windows of
-0.04--23\,GB), so that windows outgrow DRAM as in production runs: \emph{16\,GB}: 16\,GB DRAM + 48\,GB
-NVMe; \emph{16\,GB+PFS}: 16\,GB DRAM + a 48\,GB tier on Lustre; and \emph{4\,GB+PFS}: 4\,GB DRAM + a
-48\,GB tier on Lustre, where most windows outgrow DRAM. The DRAM+PFS and large-scale setups
-are measured on an exclusively allocated Delta CPU
-node with the same processor type (2$\times$ AMD EPYC 7763, 745\,GB local NVMe), with the runtime and
-workload on cores 0--31 as above; each setup's grid comes entirely from one node type. The offline
-decisions of the large-scale setups ran the model on CPU cores of such a node (Ollama, thinking off,
-temperature 0), at a median of 1.7--1.8\,s per decision; decision times reported elsewhere are on the A100.
+\subsection{Setup and research questions}\label{sec:setup}
+The evaluation answers six questions. \textbf{RQ1:} Does \sys{} choose good setups for workloads
+and node setups it has not measured (\S\ref{sec:main})? \textbf{RQ2:} Is it the context or the model:
+do larger models or longer reasoning do as well without the SSC (\S\ref{sec:models})? \textbf{RQ3:}
+Can a System~2 expert or online search replace the context (\S\ref{sec:tuners})? \textbf{RQ4:} Which parts of the SSC
+matter, and how sensitive is it to its settings (\S\ref{sec:ablation})? \textbf{RQ5:} Is it practical
+live: end-to-end time, decision time on a GPU and a CPU, and switching cost (\S\ref{sec:live})?
+\textbf{RQ6:} Does it hold at scale, with many nodes deciding at once (\S\ref{sec:multinode})?
+
+\paragraph{Platform.} ALCF Aurora compute nodes (2$\times$ Intel Xeon Max 9470C, 104 cores), each
+running the storage runtime and the workload on cores 0--31. Node setups differ in the DRAM tier and in
+the second tier: 2, 4, 8 or 16\,GB of DRAM in front of a 48\,GB tier on the shared Lustre file system
+(flare, default stripe count 1); \pending{4 and 16\,GB in
+front of DAOS (a POSIX container mounted with dfuse)}. The phases run at the sizes of the largest
+WfInstances instances (windows of 0.04--23\,GB), so that windows outgrow DRAM as in production runs.
+\sys{}'s reader, gemma-4-31B with thinking off, runs on the ALCF inference service (vLLM on A100 nodes,
+OpenAI-compatible API); the compute node sends one request per decision. The same models also run in an
+Ollama server on the compute node's CPU (26 threads per socket).
 
 \paragraph{Workload: a WfCommons campaign.} Seven scientific workflows from the WfInstances
 traces~\cite{wfcommons} (Pegasus on Chameleon) share the node, as on an allocation that runs a
-campaign of workflows. Each contributes its dominant I/O stages as phases (Table~\ref{tab:phases}):
-Montage reprojected images (4\,MB, 10.4 readers per file) and plane fits (1\,KB); Epigenomics split
-FASTQ (6\,MB) and alignments (512\,KB, searched later); 1000Genome chromosome VCF (2\,GB per window,
-21$\times$ compressible) and per-individual results (28\,KB, already compressed); Cycles crop-season
-outputs (304\,KB, rarely re-read); SoyKB realigned BAMs (80\,KB, 10 readers per file) and per-sample
-gVCFs (43\,KB, searched later); Seismology receiver functions (4.6\,KB SAC files); and SRAsearch
-downloaded reads (1.5\,GB per window). File sizes and reuse are the traces'; counts are scaled so a
-window is a meaningful amount of I/O; contents are synthesized in each format (FITS, FASTQ, alignment
-text, VCF, Cycles tables, SAC, compressed BAM), since the traces record sizes only. A schedule is a
-random sequence of 9 blocks of 3--5 windows, each block one phase; the phases want different stacks
-(\S\ref{sec:motivation}), so no fixed stack fits a schedule.
+campaign of workflows. Each contributes its dominant I/O stages as phases: Montage reprojected images
+(4\,MB, 10.4 readers per file) and plane fits; Epigenomics split FASTQ and alignments (512\,KB,
+searched later); 1000Genome chromosome VCF (23\,GB per window, 19$\times$ compressible) and
+per-individual results (already compressed); Cycles crop-season outputs; SoyKB realigned BAMs (4\,MB,
+10 readers per file) and per-sample gVCFs (searched later); and SRAsearch reads (23\,GB per window).
+File sizes and reuse are the traces'; contents are synthesized in each format, since the traces record
+sizes only. A schedule is a random sequence of 9 blocks of 3--5 windows, each block one phase.
 
 \paragraph{Leave-one-workflow-out experience.} The SSC's node experience is the measured grid of the
-\emph{other} workflows: when \sys{} decides for a phase of SoyKB, no SoyKB phase is in its experience.
-Every workflow is therefore new to the SSC when it runs, while the hand-tuned fixed stack is chosen
-with the measured grid of the very windows it is scored on.
+\emph{other} workflows on the same node setup: when \sys{} decides for a phase of SoyKB, no SoyKB phase
+is in its experience. The best fixed stack, in contrast, is chosen with the measured grid of the very
+windows it is scored on.
 
-\paragraph{Controllers.} \emph{Fixed stacks (what runs today):} the default stack as shipped;
-the default with the indexer on for streams the user declared searchable; and the best single stack
-for the scenario, chosen with the measured grid of the very windows it is scored on (an expert who
-hand-tuned the configuration with hindsight). \emph{\sys{}:} S1 + SSC with qwen3-4B and llama3.1-8B,
-thinking off. \emph{Alternative deciders} (design justification): S2, qwen3-4B with thinking on and no
-SSC; the same fast models without the SSC (only the option list) and with an SSC without node
-experience; hand-written expert rules (written once, before any run) and a variant that picks the
-codec by capacity; a model-free lookup that takes the option with the best SSC evidence; online
-exploration (no model, no SSC): explore-first (try each valid stack once per phase, then keep the
-fastest), UCB1, and $\epsilon$-greedy from the default stack, fresh per run, and explore-first that
-keeps what it learned across the 10 test schedules (a site that has run the campaign before). The
-explorers observe one measured repeat per window (real measurement noise), are told the phase identity
-for free, and have the same guards. For live runs, an oracle knows each window's best stack in
-advance. Model sizes 1.7B--14B appear in the size sweep.
+\paragraph{Controllers.} \emph{Fixed stacks:} the default stack and the best single stack chosen with hindsight. \emph{Online tuners}, which know the phase but have no prior measurements and
+learn from each window's measured time: a per-phase UCB1 bandit over the compositions and per-phase
+Bayesian optimization (a Gaussian process over the one-hot composition, expected improvement), both
+starting from the default stack, either fresh per schedule or keeping what they learned over ten
+schedules in a row. \emph{Language models without the SSC:} given the window's trace summary and the
+options. \emph{\sys{}:} gemma-4-31B, thinking off, reading the SSC. Every controller runs with the same guards.
+For live runs, an oracle runs each window's best grid composition.
 
-\paragraph{Metrics.} \emph{Accuracy}: the share of decisions whose composition is within 25\% of
-the best measured one for that window (the median repeat-to-repeat spread of the grid is 4--10\%).
-\emph{Slowdown}: geometric mean over windows of the chosen composition's time over the best one's.
-Lost writes or a broken declared requirement count as the worst valid composition. \emph{Decision
-time}: model latency per window. \emph{End-to-end time} (live): I/O + recomposition + blocking
-decision time. Confidence intervals resample whole schedules (seeds), since windows of one schedule
-are not independent.
+\paragraph{Metrics.} \emph{Time-weighted slowdown}: the total time of the chosen compositions over the
+total time of the best composition per window, the end-to-end cost a user pays; this is our main
+metric. \emph{Accuracy}: the share of decisions within 25\% of the best (the grid's median
+repeat-to-repeat spread is 4--10\%); because most windows are small, a controller can be accurate on
+most decisions and still slow overall. \emph{Decision time} and \emph{output tokens} per decision.
 
-\paragraph{Protocol.} The SSC design (v12, \S\ref{sec:ssc}) was fixed on practice schedules of
-synthetic simulation-output phases, which are not part of the evaluation, before any run of the
-WfCommons campaign; no constant was tuned on the campaign. Offline replays use 10 schedules per node
-setup (seeds 101--110, 36--41 windows each); live runs use schedule 301. Every grid cell is the
-median of 3 repeats, each starting from empty tiers, on an exclusively allocated node. The trial step
-(\S\ref{sec:design}) was added after the evaluation on the first setups showed windows with no similar
-workload; its constants were set on the grids of the 1\,GB, 0.5\,GB, DRAM+PFS, 16\,GB and (partial)
-16\,GB+PFS setups and frozen before the 4\,GB+PFS setup was measured, which is its held-out test. In the
-offline replay a trial window's measured time is one randomly drawn repeat of its grid cell, so the
-trial sees measurement noise.
+\paragraph{Protocol: held-out setups.} The SSC's rules 1--5 were developed on an NCSA Delta node with
+DRAM in front of node-local NVMe, where the default stack was close to the best for every phase and
+there was little for any composer to win; rule~6 and the evaluation use Aurora. The SSC was developed
+on the 4, 8 and 16\,GB Aurora grids. Its last version (v13) was frozen before the 2\,GB grid was measured; \pending{the DAOS grids
+were measured after the freeze}. The SSC was not changed after any held-out setup
+was measured, and the choice of gemma-4-31B as reader was made after the freeze without changing the
+SSC. Offline replays use 10 schedules per setup (seeds 101--110, 364 windows); readers that think on the
+CPU, which take 13\,s per decision, use seeds 101--103 (111 windows). Every grid cell is the median of 3
+repeats from empty tiers on an exclusively allocated node.
 
-\subsection{Main result: automatic composition vs.\ fixed stacks}\label{sec:main}
-Figure~\ref{fig:main} and Table~\ref{tab:main} compare \sys{} with fixed I/O stacks and with the
-alternative deciders on the WfCommons campaign.
+\subsection{Unseen workloads and node setups}\label{sec:main}
+\begin{figure*}[t]
+\centering
+\prelimfig{0.97\textwidth}{figures/fig_offline_v14.pdf}
+\caption{Offline replay on Aurora, 10 schedules (364 windows) per setup: time-weighted slowdown vs.\
+the best composition per window (values past 4 drawn at the edge). Online tuners start each schedule
+without measurements. Bold: setup measured after the SSC was frozen.}
+\label{fig:offline}
+\end{figure*}
+
+Figure~\ref{fig:offline} compares the controllers on each setup.
+
+\textbf{Fixed stacks.} The default takes 1.73--1.96$\times$ as long as per-phase composition at
+4--16\,GB and 2.98$\times$ at 2\,GB, although it is within 25\% of the best on 78--88\% of decisions at
+4--16\,GB: most windows are small and fit DRAM, and the default loses on the few large windows that
+dominate total time. The best fixed stack chosen with hindsight
+takes 1.31--1.70$\times$: it keeps zstd on everywhere (with the cache and indexer at 4\,GB), which pays on
+the large spilling windows and costs on the many small ones (within 25\% on only 16--38\% of decisions).
+
+\textbf{\sys{}.} \pending{Re-score with gemma-4-31B on the corrected grids; numbers below are gpt-oss-120b on the old grids.} With the SSC, gpt-oss-120b takes 1.17, 1.39 and 1.17$\times$ at 4, 8 and 16\,GB:
+1.4--1.6$\times$ faster than the default and faster than the best fixed stack chosen with hindsight at
+4 and 16\,GB (1.31 and 1.48$\times$), while within 25\% on 73--87\% of decisions. It compresses the
+1000Genome VCF windows, whose raw windows spill to Lustre and whose compressed ones fit DRAM, and
+leaves the small windows in plain DRAM. At 8\,GB it trails the hindsight stack slightly (1.39 against
+1.33$\times$). On the held-out 2\,GB setup it takes 1.83$\times$, 1.63$\times$ faster than the default
+but behind the hindsight stack (1.70$\times$): with 2\,GB of DRAM, seven phases spill, and the choice
+between the cache, the second tier and the codec for them depends on interactions that no other
+workload shows.
+
+\textbf{The same model without the SSC} takes 3.4--8.7$\times$, worse than every fixed stack: it puts
+nearly every window on the second tier with the indexer, which on Lustre costs up to 27$\times$ for the
+windows that fit DRAM.
+
+\paragraph{Another back end: DAOS.}\label{sec:daos} \pending{The same SSC (frozen) and reader with the second tier on DAOS at 4 and 16\,GB of DRAM:
+slowdown against the best composition per window, the default and the best fixed stack.}
+
+\subsection{The context or the model?}\label{sec:models}
+\begin{figure}[t]
+\centering
+\prelimfig{0.95\columnwidth}{figures/prelim_v2/fig_context.pdf}
+\caption{Context, reasoning and model size on the 4\,GB setup (seeds 101--103, 111 decisions):
+time-weighted slowdown against the best setup per window. Filled: with the SSC; hollow: without;
+hatched: thinking on. Dashed: the default stack. All readers run on the ALCF inference service.}
+\label{fig:models}
+\end{figure}
+
+
+\begin{table}[t]
+\caption{Output tokens and decision time per decision on the inference service, 4\,GB setup (medians).
+The SSC adds about 200 prompt tokens (690 to 890).}
+\label{tab:tokens}
+\small\begin{tabular}{llrrr}
+\toprule
+ & & & \multicolumn{2}{c}{thinking on} \\
+Reader & SSC & tokens, off & tokens & time (s) \\
+\midrule
+gemma-4-31B & yes & 26 & 923 & 10.5 \\
+gemma-4-31B & no & 44 & 1910 & 21.9 \\
+nemotron-3-super & yes & 35 & 840 & 12.9 \\
+nemotron-3-super & no & 43 & 422 & 6.9 \\
+nemotron-3-ultra & no & 43 & 1169 & 9.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We vary the reader over two open model families that can switch thinking off and
+on: gemma-4-31B (dense) and nemotron-3-super (120B parameters, 12B active per token). Each reads the
+same 111 windows with and without the SSC, with thinking off and on. nemotron-3-ultra (about 500B),
+the largest open model available to us, reads them without the SSC (Figure~\ref{fig:models}).
+
+\emph{The context matters more than the model.} With the SSC and thinking off, both families come
+within \pending{11--14}\% of the best (\pending{1.11 and 1.14}$\times$, within 25\% on \pending{83 and 69}\% of decisions), against
+\pending{1.53}$\times$ for the default. Without it, gemma-4-31B takes \pending{2.56}$\times$ and nemotron-3-super
+\pending{1.44}$\times$, within 25\% on only \pending{25--29}\% of decisions, and a model four times larger does no
+better: nemotron-3-ultra also takes \pending{1.44}$\times$. Without facts about the node, the models turn the
+indexer on for \pending{77--111} of 111 windows, the textbook answer for durable data.
+
+\emph{Thinking does not replace the context.} Without the SSC, thinking makes every model worse:
+gemma-4-31B goes from \pending{2.56 to 3.08}$\times$, nemotron-3-super from \pending{1.44 to 1.84}$\times$ and
+nemotron-3-ultra from \pending{1.44 to 1.60}$\times$, slower than the default, while each decision takes
+420--1{,}900 output tokens and 7--22\,s (Table~\ref{tab:tokens}). With thinking on,
+nemotron-3-ultra chooses the same setup (DRAM, cache, indexer, lz4) for all 111 windows. With the
+SSC, thinking adds nothing: gemma-4-31B makes the same choice in \pending{103} of 111 windows (\pending{1.11}$\times$
+either way) but takes 10.5\,s instead of 0.4\,s, and nemotron-3-super gets worse (\pending{1.14 to
+1.42}$\times$). A fast single pass over facts that apply is what the decision needs.
+
+\subsection{Can a System~2 expert or online search replace the context?}\label{sec:tuners}
+\paragraph{A System~2 expert.}\label{sec:stellar} Current LLM tuners such as STELLAR~\cite{stellar} work
+like an expert: a large reasoning model reads the trace and the documentation, tries configurations on
+trial runs of the application, and keeps the best one for the whole run. We apply that approach to our
+decision (\emph{STELLAR-style}; STELLAR itself tunes Lustre parameters): per workflow, nemotron-3-super
+with thinking on reads the workflow's I/O summary, the node's description and the modules'
+documentation, and proposes one fixed stack, for up to five trial runs; the best measured stack is kept
+(Figure~\ref{fig:offline}). \pending{It takes N$\times$ against \sys{}'s M$\times$, after five trial
+runs of every workflow on every setup and T tokens and S\,s of model time per workflow, against one
+pass of 30--50 tokens per window for \sys{}.}
 
 \begin{figure*}[t]
 \centering
-\IfFileExists{figures/fig_main_accuracy_speed.pdf}{\includegraphics[width=0.95\textwidth]{figures/fig_main_accuracy_speed.pdf}}{\pending{fig main accuracy speed}}
-\caption{Left: slowdown of each controller's compositions vs.\ the best measured composition per
-window (geometric mean over 10 schedules; 95\% CI over schedules). Gray: fixed stacks, from the
-default as shipped to the best stack chosen with hindsight; blue: \sys{}; orange: a reasoning model
-without the SSC. Right: decision time per window (median, IQR).}
-\label{fig:main}
+\prelimfig{0.97\textwidth}{figures/fig_learning.pdf}
+\caption{Ten schedules in a row (seeds 101--110): slowdown per window, rolling mean over 36 windows
+(one schedule), log scale. The online tuners keep what they learned across schedules; \sys{} decides
+each window from the SSC and does not learn online.}
+\label{fig:learning}
 \end{figure*}
 
-\begin{table*}[t]
-\caption{Offline replay of the WfCommons campaign, 10 schedules per node setup: accuracy (\% of
-decisions within 25\% of the best) and slowdown vs.\ the best composition (geometric mean).
-$^\dagger$ fewer than 10 schedules.}
-\label{tab:main}
-\small\resizebox{\textwidth}{!}{\input{tables/main.tex}}
-\end{table*}
+\paragraph{Online search.} An online tuner needs no grid: it learns on the target. Started fresh on each schedule, the UCB bandit
+takes 2.9--6.2$\times$ and Bayesian optimization 2.4--4.0$\times$, slower than the default on every
+flare setup: with 24 compositions and phases of 3--5 windows, a schedule ends before exploration pays.
+Figure~\ref{fig:learning} lets both keep learning over ten schedules (364 windows). Bayesian
+optimization then reaches 1.49--2.03$\times$ overall, and over the last three schedules
+1.09--1.57$\times$ at 4--16\,GB, better than \sys{} at 8\,GB (1.09 against 1.39$\times$); the
+bandit stays above 2$\times$. The price is the first 150--200 windows, during which Bayesian
+optimization runs at rolling slowdowns of 3--20$\times$ while it tries the second tier and the
+codecs on windows that fit DRAM. \sys{} is within its final range from the first window, because its
+evidence was measured on other workloads before the target ran. The two are complementary: an online
+tuner could start from the SSC's choice instead of the default, which we leave to future work.
 
-\textbf{\sys{} vs.\ fixed stacks.} On the 1\,GB node, \sys{} with qwen3-4B places all of its
-decisions within 25\% of the best composition, at a 1.03$\times$ slowdown; llama3.1-8B gives the same.
-The default stack as shipped is at 83\% and 1.61$\times$: 1.56$\times$ slower than \sys{}. Its loss is
-concentrated in the two phases declared searchable, where it has no index (35$\times$ on the
-Epigenomics alignments, 2.9$\times$ on the SoyKB gVCFs), and the SoyKB BAMs (1.21$\times$); on the other
-eight phases it is within 1\% of the best. With the declared indexer turned on, the default is as good
-as the best fixed stack chosen with hindsight (both 100\%, 1.03$\times$): on this node every window fits
-in DRAM or spills cheaply to the local NVMe, so one stack is near-best for all phases. \sys{} matches the hand-tuned stack here without the
-measurements it was chosen with; nobody had to measure the campaign's workflows on this node.
-With half the DRAM the picture is the same: the default is at 83\% and 1.56$\times$
-(1.53$\times$ slower than \sys{}), and the default with the declared indexer, the hand-tuned stack and
-\sys{} are all at 100\% and 1.02$\times$. With DRAM in front of the parallel file system a single stack
-is no longer near-best (hand-tuned: 87\%, 1.29$\times$) and the default falls to 70\% and
-2.35$\times$; \sys{} is at 72\% and 1.39$\times$, 1.69$\times$ faster than the default but 8\% slower
-than the hand-tuned stack (see \emph{Where \sys{} loses}).
-
-\textbf{At large scale, no fixed stack suits every phase.} On the 16\,GB node with windows of up to
-23\,GB, the Epigenomics alignments are 4.4$\times$ slower without the cache in front of the indexer,
-while the cache makes the Montage fits, the 1000Genome individuals and the Seismology traces
-1.36--1.49$\times$ slower. The best fixed stack chosen with hindsight therefore compromises: it keeps the
-cache everywhere and is within 25\% on only 63\% of decisions (1.16$\times$); the default with the
-declared indexer leaves it out everywhere (89\%, 1.18$\times$), and the default as shipped is at
-1.58$\times$. \sys{} composes per phase: the cache in front of the indexer for the alignments, and no cache for
-the small-blob phases it hurts. It is within 25\% on 94\% of decisions at 1.04$\times$, 1.12$\times$ faster than the hand-tuned stack and
-1.52$\times$ faster than the default, without measuring the target workflow.
-
-\textbf{Offline tuners, STELLAR included, are bounded by the hand-tuned stack.} An offline tuner
-such as STELLAR~\cite{stellar} profiles the target application, tries configurations in reruns of it,
-and outputs one configuration for the next run. However well it searches, its result is a fixed stack,
-and the best fixed stack for a campaign is the hand-tuned stack we report, chosen with the measured
-grid of the very windows it is scored on, i.e.\ with more information than any tuner gets from a
-profiling run and five trials. Its slowdown is therefore a lower bound on what any offline tuner can
-reach on this campaign, at a cost of at least one profiling run and several full reruns of the target,
-which \sys{} does not need; where the campaign's phases want different stacks, \sys{} can beat the bound
-because it changes the stack within the run. On the 1\,GB node the bound is tight, and \sys{} reaches
-it (1.03$\times$); so it is at 0.5\,GB (1.02$\times$). With DRAM in front of the parallel file system
-the bound is loose (1.29$\times$) and \sys{} does not reach it (1.39$\times$); its online check
-does (1.10$\times$, \S\ref{sec:trial}). On the 16\,GB node \sys{} beats the bound, 1.04$\times$ against
-1.16$\times$, because it changes the stack between phases. We do not
-reimplement STELLAR itself: it tunes Lustre parameters, not stack composition, and its design (a
-frontier model with retrieval over manuals, Darshan analysis and trial runs) would have to be
-reinterpreted to choose modules; the bound holds for any such reinterpretation.
-
-\textbf{Where \sys{} loses.} On the 1\,GB node \sys{} is never worse than the hand-tuned stack,
-but two phases stay away from the best. The SoyKB BAMs are 1.21$\times$ slower than with lz4: no other
-workflow has small, compressible, heavily re-read blobs for which compression wins in DRAM, so the
-evidence favors no codec, as every fixed stack does. The SoyKB gVCFs are 1.13$\times$ slower than with
-the cache in front of the indexer, which the Epigenomics alignments, the only other searched phase, do
-not show clearly. Both are within 25\%. At 0.5\,GB every \sys{} decision is within 25\%. With DRAM
-in front of the parallel file system it loses on three phases. On the Epigenomics FASTQ it compresses
-with lz4 (1.53$\times$; uncompressed is best): the evidence is a near-tie, the lookup picks correctly,
-and the model does not. On the SRAsearch reads it adds the cache and lz4 (1.85$\times$), as the lookup
-does. On the 1000Genome VCF it stores the windows raw, as every fixed stack and the lookup do, and is
-7.6$\times$ slower than with the cache and lz4: the other workflows' evidence favors no codec, and the
-capacity guard does not fire because the raw window fits the free space of the two tiers combined, even
-though the part that spills goes to the slow tier. On the 16\,GB node \sys{} also adds the cache for the
-SoyKB gVCFs and BAMs, where it costs 1.36$\times$ and 1.11$\times$.
-
-\textbf{Why a fast model with the SSC, and not a reasoning model or rules.} On the 1\,GB node, the
-same fast model without the SSC is never within 25\% (4.37$\times$): given only the options, it picks the
-SSD tier with cache, lz4 and the indexer for every phase. With thinking on and no SSC, it is right on
-17\% of decisions (2.47$\times$) and needs a median of 16\,s per decision (90th percentile 48\,s), while
-\sys{} needs 1.0\,s (90th percentile 1.25\,s). At large scale (16\,GB), where the windows are larger
-and the choice matters more, the reasoning model is right on 62\% (1.30$\times$, 3 schedules) at a median
-of 49\,s per decision; \sys{} is at 94\% (1.04$\times$). The expert rules reach 27\% (2.11$\times$), and the
-capacity variant 90\% (1.04$\times$). The model-free lookup of the same SSC evidence reaches 100\%
-(1.03$\times$), as \sys{} does.
-
-\textbf{Why not learn the stack online?} On the 1\,GB node, explore-first and UCB1 are within 25\%
-on 36\% of decisions (2.10$\times$): they spend most of each phase trying stacks. $\epsilon$-greedy
-from the default stack is the best explorer, at 86\% and 1.20$\times$, and explore-first that keeps
-what it learned across the 10 schedules reaches 63\% (1.66$\times$). \sys{} is at 100\% from the first
-window of every workflow. With 24 stacks per phase and phases of 3--5 windows, an
-explorer that starts fresh cannot finish exploring before a phase ends; one that keeps what it learned
-across runs of the same campaign eventually measures the target directly, which the SSC never does.
-The two are complementary: the SSC gives a new workflow a good stack from its first window, and
-recording each observed window as experience would let \sys{} converge like the learner on recurring
-campaigns (\S\ref{sec:limits}). Exploration cost grows with the number of compositions, the SSC's
-per-option evidence does not (\S\ref{sec:bigger}).
-
-\textbf{What the model adds.} The accuracy comes from the SSC, not from the model: a lookup that takes
-the best-evidenced option is as good where the evidence is decisive. The model earns its place where
-the evidence ranking misleads. On the 1\,GB node, where the evidence is decisive, the two always
-agree on placement and codec and differ on the cache in 45\% of decisions, all of which are within
-25\% for both. With less experience the model is ahead: on the 0.5\,GB node with 6 measured phases,
-\sys{} is within 25\% on 100\% of decisions and the lookup on 91\% (\S\ref{sec:lc}). With the full
-0.5\,GB experience the two differ on 24\% of decisions; there the model is right on 89 and the lookup
-on 45, and \sys{} is at 100\% where the lookup is at 87\%. With DRAM in front of the parallel file
-system the reverse holds: they differ on 10\% of decisions, and there the lookup is right on 36 and the
-model on none (the Epigenomics FASTQ, above). At large scale the model is clearly ahead: on the
-16\,GB node the two differ on 55\% of decisions, all on the cache, where the evidence is a
-near-tie; there the model is right on 202 and the lookup on 162, and \sys{} is at 94\% (1.04$\times$)
-where the lookup is at 83\% (1.21$\times$). \sys{} v12 therefore lets decisive
-evidence decide and asks the model only on near-ties. It also combines typed facts of different kinds
-(fit, declared intent, measured cost, whether the window moved) without hand-written combination
-rules, which the lookup needs for each new fact, and it makes a new module or question a matter of
-adding evidence lines, not code. A small model with thinking off is enough for this role; a larger or
-reasoning model is not better (Table~\ref{tab:sweep}).
-
-\subsection{Checking the choice online}\label{sec:trial}
-The online check (\S\ref{sec:design}) tries at most two runner-ups per phase on the target's own
-windows and keeps what it measures fastest. Where the other workflows' evidence misleads, it recovers
-what the SSC alone misses: with DRAM in front of the parallel file system, \sys{} with the check is within
-25\% on 90\% of decisions at 1.10$\times$, against 72\% and 1.39$\times$ without it and 87\% and
-1.29$\times$ for the hand-tuned stack, 1.17$\times$ faster than the best fixed stack. It finds lz4 for
-the spilling 1000Genome VCF windows that no other workflow resembles. Where the SSC is already right, the
-check costs the windows it spends on runner-ups: 1.06$\times$, 1.05$\times$ and 1.05$\times$ on the 1\,GB,
-0.5\,GB and 16\,GB nodes, against 1.03$\times$, 1.02$\times$ and 1.04$\times$. These numbers assume a
-recurring campaign: the measurements stay in the node's memory across the 10 schedules. Within a single
-schedule the phases recur only a few times, the trial windows are a large share of them, and the check
-costs more than it gains (1.17--1.37$\times$). Blind exploration, which tries every composition, does
-much worse with the same memory (63\%, 1.66$\times$ on the 1\,GB node): the SSC is what keeps the
-check to two runner-ups. At large scale with DRAM in front of the parallel file system (16\,GB+PFS), the
-SSC alone matches the hand-tuned stack (76\%, 1.20$\times$ against 71\%, 1.19$\times$); with the check
-\sys{} reaches 85\% at 1.12$\times$, 1.06$\times$ faster than the hand-tuned stack and 1.71$\times$ faster than
-the default (1.91$\times$). It finds lz4 for the 23\,GB VCF windows that overflow DRAM (2.65$\times$ to
-1.10$\times$) and keeps the cache for the SRAsearch reads; it does not find the cache for the Epigenomics
-alignments (1.45$\times$), because the SSC's evidence does not name the cache as a runner-up there.
-
-\textbf{Held-out setup.} The check's constants were frozen before the 4\,GB+PFS setup was measured.
-There most large windows outgrow DRAM: the default is at 60\% and 2.20$\times$, the hand-tuned stack at
-78\% and 1.29$\times$, and the SSC alone matches it (78\%, 1.33$\times$). With the check \sys{} reaches
-86\% at 1.10$\times$, 1.17$\times$ faster than the hand-tuned stack and 2.00$\times$ faster than the
-default; it finds lz4 for the spilling VCF windows (5.85$\times$ to 1.13$\times$).
-
-\subsection{Live end-to-end runs}\label{sec:live}
+\subsection{What in the SSC matters, and its settings}\label{sec:ablation}
 \begin{table}[t]
-\caption{Live runs of the WfCommons campaign, 1\,GB node: schedule 301.}
-\label{tab:live}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/live_1g_wf.tex}{\input{tables/live_1g_wf.tex}}{\pending{live table}}}
+\caption{SSC ablation: time-weighted slowdown | \% within 25\%, 10 schedules per setup.}
+\label{tab:ablation}
+\small\resizebox{\columnwidth}{!}{\begin{tabular}{llrrrrrrrr}
+\toprule
+ & & \multicolumn{2}{c}{4\,GB} & \multicolumn{2}{c}{8\,GB} & \multicolumn{2}{c}{16\,GB} & \multicolumn{2}{c}{2\,GB (held out)} \\
+Reader & Context & time & acc. & time & acc. & time & acc. & time & acc. \\
+\midrule
+gpt-oss-120b & full SSC (\sys{}) & \textbf{1.17} & 73 & 1.39 & 77 & \textbf{1.17} & 87 & \textbf{1.83} & 47 \\
+ & no experience & 1.46 & 57 & 1.59 & 75 & 1.49 & 55 & 2.13 & 47 \\
+ & no SSC & 3.81 & 7 & 7.00 & 11 & 8.70 & 6 & 3.40 & 3 \\
+gpt-oss-20b & full SSC & 1.41 & 58 & 1.46 & 68 & 1.48 & 76 & 1.97 & 36 \\
+ & no experience & 1.71 & 38 & 1.83 & 39 & 2.36 & 39 & 2.09 & 26 \\
+ & no SSC & 1.39 & 29 & 1.60 & 36 & 1.85 & 28 & 1.97 & 19 \\
+qwen3-4B (CPU) & full SSC & 1.73 & 78 & 2.05 & 78 & 1.60 & 85 & 2.65 & 42 \\
+ & no experience & 1.62 & 82 & \textbf{1.37} & 93 & 1.26 & 84 & 1.98 & 64 \\
+ & no SSC & 1.33 & 30 & 1.33 & 38 & 1.48 & 29 & 1.95 & 20 \\
+\bottomrule
+\end{tabular}}
 \end{table}
 
-Table~\ref{tab:live} and Figure~\ref{fig:live} show live runs, in which each controller drives the
-storage runtime through a schedule of the campaign. \pending{end-to-end time of the default stack,
-the hand-tuned stack, \sys{} blocking and asynchronous, the rules, S1 without the SSC, the oracle,
-and S2 blocking and asynchronous; decision and recomposition time.}
+\pending{Rewrite this paragraph for gemma-4-31B; numbers below are gpt-oss and qwen3-4B on the old grids.}
+Table~\ref{tab:ablation} removes parts of the SSC. \emph{Node experience} (the measured grid) is what
+makes the large models good: without it, gpt-oss-120b loses 0.2--0.3$\times$ on every setup and
+gpt-oss-20b 0.1--0.9$\times$. The small model is the exception: it does better \emph{without} the
+experience. The difference is again the VCF windows, for which the compression question has no
+similar workload and every option reads ``no similar workload measured on this node'': next to the
+other questions' evidence lines, the 4B model leaves them uncompressed (44 of 44 windows at 4\,GB, 31
+of 44 at 16\,GB); with no experience anywhere in the context it follows the fit facts and compresses
+them (25 and 44 of 44). The experience-free SSC needs no grid, and with gpt-oss-120b or qwen3-4B it
+beats the default on every setup, so a node with no measurements can start from it and add experience
+as it accumulates.
 
+\emph{Evidence selection.} The frozen SSC uses the $k=3$ most similar workloads below a similarity
+distance of 3.0 (the boundary of ``low'' similarity). Table~\ref{tab:sens} varies either \emph{after} the
+freeze, as a sensitivity test only; we report the frozen setting throughout. \pending{Result sentence
+with gemma-4-31B. With gpt-oss-120b on the old grids, fewer and closer workloads helped ($k=1$, bound
+2.0), $k=5$ changed nothing, and less similar workloads (bound 4.0) hurt: evidence that applies beats
+more evidence.}
+\emph{Rule~6 came from a held-out failure.} The first frozen SSC (v12) used one set of
+neighbours for all questions. On the then held-out 8\,GB setup it never compressed the 1000Genome VCF
+windows, because their nearest workloads spilled even when compressed; per-question evidence
+(rule~6) removes that cause.
+
+\begin{table}[t]
+\caption{Sensitivity of \sys{} (gemma-4-31B, thinking off) to the number of
+neighbours $k$ and the similarity bound (frozen: $k=3$, bound 3.0): time-weighted slowdown | \% within
+25\%, seeds 101--103.}
+\label{tab:sens}
+\small\begin{tabular}{lrrrr}
+\toprule
+Setting & 2\,GB & 4\,GB & 8\,GB & 16\,GB\\
+\midrule
+$k=1$ & \pending{} & \pending{} & \pending{} & \pending{}\\
+$k=3$, bound 3.0 (frozen) & \pending{} & \pending{} & \pending{} & \pending{}\\
+$k=5$ & \pending{} & \pending{} & \pending{} & \pending{}\\
+bound 2.0 (closer only) & \pending{} & \pending{} & \pending{} & \pending{}\\
+bound 4.0 (less similar too) & \pending{} & \pending{} & \pending{} & \pending{}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Is it practical live?}\label{sec:live}
 \begin{figure}[t]
 \centering
-\IfFileExists{figures/fig_live_1g_wf.pdf}{\includegraphics[width=\columnwidth]{figures/fig_live_1g_wf.pdf}}{\pending{live figure}}
-\caption{Live runs of the WfCommons campaign, 1\,GB node: time per schedule split into I/O,
-recomposition and blocking decision time.}
+\prelimfig{0.95\columnwidth}{figures/fig_live16.pdf}
+\caption{Live runs on Aurora, 16\,GB DRAM + Lustre: end-to-end time per schedule, mean of two runs on
+different nodes (whiskers: both runs). The oracle runs the best grid composition per window.}
 \label{fig:live}
 \end{figure}
 
-\subsection{Which modules are used, and why}\label{sec:modules}
-Table~\ref{tab:modules} lists, per phase, the measured best chain and the chain each controller
-chose most often (with its accuracy in that phase). On the 1\,GB node, \sys{} always places data in DRAM and never compresses: every window fits in the free space, and
-the evidence from the other workflows says uncompressed DRAM is fastest, even for the 21$\times$-
-compressible VCF data. It turns the indexer on exactly for the two phases declared searchable, and
-puts the cache in front for the Epigenomics alignments, as the best composition does. It also adds the
-cache for the Montage images, the Epigenomics FASTQ, the 1000Genome VCF and the SRAsearch reads,
-where the cache costs at most 3\%. At 0.5\,GB, lz4 becomes best for the Montage images and the 1000Genome
-individuals, by less than 25\%; \sys{} keeps no codec there and stays within 25\%. With DRAM in front of
-the parallel file system, the 1000Genome VCF needs the cache and lz4, which \sys{} misses (above). Without the SSC, the same model enables every module for every phase.
+In live runs each controller drives the runtime through a schedule on its own node, with the second
+tier on the shared Lustre file system (Figure~\ref{fig:live}). \pending{Live runs with gemma-4-31B on
+the inference service: 16\,GB schedules 301--303, 4\,GB, 2\,GB, DAOS.} The schedules differ mostly in
+schedule 303, which contains the VCF windows: an arm that compresses them saves about 800\,s; the
+default does not (2087--2159\,s). Two runs of one arm differ by up to 28\% at 16\,GB and by
+more than 40\% at 4\,GB, so we rank controllers live only where the gap exceeds that spread. The search
+of indexed data that a later phase would perform is not charged in any live run.
 
-\begin{table}[t]
-\caption{Per phase: measured best chain and the most frequent chain each controller chose (share of
-its decisions within 25\% of the best), 1\,GB node.}
-\label{tab:modules}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/modules_1g_wf.tex}{\input{tables/modules_1g_wf.tex}}{\pending{modules table}}}
-\end{table}
-
-\subsection{What each part contributes}\label{sec:ablation}
-Table~\ref{tab:ablation} removes one part at a time, on six node setups. With the option list only, the
-model is never within 25\% (4.37$\times$). An SSC without node experience, as on a node that has
-measured nothing, is no better (0\%, 3.50$\times$): the typed facts alone do not tell the model that
-compression and the SSD tier cost time here. The full SSC reaches 100\% (1.03$\times$). The guards alone,
-applied to the default stack (indexer where declared, no raw window that does not fit), also reach
-100\% here, because every window fits in DRAM or spills cheaply to NVMe. At 0.5\,GB the guards alone and the lookup drop to 87\%
-(1.07$\times$) while the full SSC stays at 100\% (1.02$\times$). With DRAM in front of the parallel file
-system the guards alone (87\%, 1.29$\times$) are better than the full SSC (72\%, 1.39$\times$). Without
-node experience the SSC is at 0\% on all three small setups. At large scale (16\,GB) the parts separate most
-clearly: without the SSC the model is never within 25\% (4.65$\times$), without node experience neither
-(2.92$\times$), the guards alone and the lookup reach 89\% and 83\% (1.18$\times$, 1.21$\times$), and
-the full SSC with the model 94\% (1.04$\times$). With the parallel file system behind DRAM at large
-scale, the full SSC and the guards alone are level (16\,GB: 76\% and 71\%, 1.20$\times$ and
-1.19$\times$; 4\,GB: 78\%, 1.33$\times$ and 1.29$\times$), and neither the option list nor an SSC without
-node experience is ever within 25\% (4.46--8.76$\times$); there the online check is what moves past the
-fixed stacks (\S\ref{sec:trial}). \pending{Full SSC with the guards off.}
-
-\begin{table}[t]
-\caption{What each part of the context contributes: accuracy and slowdown.}
-\label{tab:ablation}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/ablation.tex}{\input{tables/ablation.tex}}{\pending{ablation table}}}
-\end{table}
-
-\subsection{Model size}
-\begin{table}[t]
-\caption{Model size, WfCommons campaign, 1\,GB node (thinking off).}
-\label{tab:sweep}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/sweep_wf.tex}{\input{tables/sweep_wf.tex}}{\pending{sweep table}}}
-\end{table}
-Without the SSC, no model size is useful: qwen3-1.7B is within 25\% on 6\% of decisions, and 4B,
-8B and 14B on none (3.5--4.4$\times$). With the SSC, 4B, 8B, 14B and llama3.1-8B all reach 100\% at
-1.03$\times$, and only 1.7B falls short (80\%, 1.25$\times$). A larger model is not better and not
-faster (0.9--1.2\,s per decision); the smallest model that reads the SSC reliably is enough.
-
-\subsection{What the SSC costs: how much must a node measure?}\label{sec:lc}
-The SSC's evidence comes from a grid measured once per node setup: every composition on each measured
-phase, 3 repeats. Figure~\ref{fig:lc} asks how much of it is needed: we restrict the node experience
-to random subsets of $N$ of the 11 phases ($N=2,4,6,8$; the same subsets for every node setup), keep
-leaving the decided workflow out, and score the decisions on the full grid. On the 1\,GB node, the lookup is at 100\% from $N=2$, and
-\sys{} reaches 77\% at $N=2$, 97\% at $N=4$ and 100\% at $N=6$. On the 0.5\,GB node the evidence is
-less clear-cut and the model is ahead: \sys{} reaches 78\%, 95\% and 100\% at $N=2,4,6$, the lookup 84\%,
-86\% and 91\%. Measuring all 11 phases under every composition takes 48 minutes of measured I/O on the
-1\,GB node (3 repeats), plus a runtime restart per cell. With $N=8$ (one subset), \sys{} is at 100\% on
-both nodes and the lookup at 100\% and 91\%; three subsets at $N=6$ give the same 100\% for \sys{}.
-
-\begin{figure*}[t]
+\begin{figure}[t]
 \centering
-\IfFileExists{figures/fig_learning_curve.pdf}{\includegraphics[width=\textwidth]{figures/fig_learning_curve.pdf}}{\pending{fig learning curve}}
-\caption{Accuracy vs.\ the number of phases the node has measured (its experience; the decided
-workflow is always left out); line: mean over random subsets, band: min--max.}
-\label{fig:lc}
-\end{figure*}
+\prelimfig{0.95\columnwidth}{figures/prelim_v2/fig_cpu_gpu.pdf}
+\caption{Decision time against slowdown for readers of the SSC on the 4\,GB setup: on the inference
+service (filled) and on the compute node's CPU through Ollama (hollow). Marker: median decision
+time; line: to the 90th percentile.}
+\label{fig:cost}
+\end{figure}
 
-\subsection{Portability across node setups}\label{sec:portability}
-For each node setup, the experience is re-measured and the same SSC code rebuilds the context; the
-expert rules stay as written. When DRAM halves, five phases change their best stack: the Montage
-images and the 1000Genome individuals move to lz4, the alignments drop the cache, the SoyKB BAMs drop
-lz4 and the SRAsearch reads gain the cache (Table~\ref{tab:best}). \sys{} follows: 100\% at 1.02$\times$, where the expert rules are at 37\% (2.21$\times$), the rules
-with the capacity codec at 87\% (1.09$\times$) and the lookup at 87\% (1.07$\times$). With DRAM in front
-of the parallel file system spilling is expensive (the default is at 2.35$\times$), and nothing we test
-follows completely: the hand-tuned stack reaches 87\% (1.29$\times$), the lookup 82\% (1.34$\times$),
-the rules with the capacity codec 81\% (1.36$\times$), \sys{} 72\% (1.39$\times$) and the expert rules
-49\% (1.78$\times$); \sys{} with its online check reaches 90\% (1.10$\times$). At large scale (16\,GB) the
-phases at production sizes change the picture again: the alignments need the cache and three small-blob
-phases are hurt by it, so the expert rules fall to 37\% (2.11$\times$), the rules with the capacity codec
-reach 83\% (1.22$\times$), the lookup 83\% (1.21$\times$), and \sys{} 94\% (1.04$\times$). With the
-second tier on the parallel file system at the same scale, the default falls to 1.91$\times$ and the rules
-with the capacity codec to 1.26$\times$; \sys{} matches the hand-tuned stack (1.20$\times$ against
-1.19$\times$) and beats it with its online check (1.12$\times$).
+\emph{No GPU is required.} The same models on the compute node's CPU (Ollama, 26 threads per
+socket) decide as well as on the inference service (Figure~\ref{fig:cost}). gemma-4-31B takes
+\pending{1.11}$\times$ on both and chooses the same setup in \pending{102} of 111 windows; nemotron-3-super takes
+\pending{1.15}$\times$ against \pending{1.14}$\times$ (\pending{96} of 111 the same). On the CPU a decision takes 2.4--3.6\,s
+(median), against 0.4--0.8\,s on the GPU, with a 90th percentile of 14--15\,s. A model with 4B
+active parameters, gemma-4-26B-A4B, decides on the CPU in 1.1\,s at \pending{1.12}$\times$.
 
-\subsection{Sensitivity}
-\paragraph{Measurement noise.} Rescoring with each single repeat of the grid in place of the median
-(1\,GB node) changes the absolute numbers (\sys{}: 84\%, 89\% and 100\%), but not the order: on every
-repeat \sys{} and the hand-tuned stack are equal within 1\%, and both are ahead of $\epsilon$-greedy
-exploration (72--86\%) and the default stack (73--83\%).
-\paragraph{Accuracy threshold.} Within 10\% of the best, \sys{} and the hand-tuned stack are at
-84\%, below the capacity rules (90\%), because the cache \sys{} adds on four phases costs a few percent;
-at 25\%, 50\% and 2$\times$, \sys{} and the hand-tuned stack are at 100\%, ahead of $\epsilon$-greedy
-(85--90\%) and the default stack (83\%). The model without the SSC stays at 0--12\% at every threshold
-(1\,GB node).
-\paragraph{What is fixed by design.} The SSC has a small number of constants, all set before any
-evaluation run: the word bins of the evidence (fastest up to 1.15$\times$, a little slower up to
-1.6$\times$), the decisive-evidence threshold (every other option more than 1.15$\times$ slower), and
-$k=3$ similar workloads.
+\emph{Cost of the node experience.} The measured grid takes about 50 node-hours per node setup on
+Aurora (\S\ref{sec:ssc}). It is measured once, on workloads other than the target, and serves every
+later workload on every node of that setup. On our campaign, \sys{} saves \pending{S} node-seconds of
+I/O per schedule over the default, so the grid pays for itself after \pending{N} schedules on one
+setup; a machine with thousands of identical nodes amortizes it over all of them. The STELLAR-style
+tuner instead needs five trial runs of every workflow on every setup (\S\ref{sec:tuners}).
 
-\begin{table}[t]
-\caption{The WfCommons campaign's phases: source trace stage, blob size, blobs and reads per window,
-compressibility, and declared intent.}
-\label{tab:phases}
-\small\resizebox{\columnwidth}{!}{\IfFileExists{tables/phases_wf.tex}{\input{tables/phases_wf.tex}}{\pending{phases table}}}
-\end{table}
+\subsection{Results at scale}\label{sec:multinode}
+\pending{At scale with gemma-4-31B on the shared inference service: decision latency and throughput
+with 256 nodes at once (128 \sys{}, 128 default), end-to-end time vs.\ the default.} \sys{} decides per node, from that
+node's measurements, so it needs no coordination between nodes; the shared resources are the parallel
+file system and the inference service.
 
-\section{Discussion: Bigger Stacks}\label{sec:bigger}
-Our stacks have four decisions and 24 compositions. The runtime we use already offers more: ten
+\section{Related Work}
+\paragraph{LLM-based storage and system tuning.} STELLAR~\cite{stellar} reproduces an I/O expert's
+tuning workflow for Lustre with a large model, retrieval over manuals, Darshan analysis and a growing
+rule set, and reaches near-optimal settings within five reruns of the application.
+ELMo-Tune-V2~\cite{elmotune} and StorageXTuner~\cite{storagextuner} tune key-value and storage
+engines, and GPTuner~\cite{gptuner}, E2ETune~\cite{llmtune} and $\lambda$-Tune~\cite{lambdatune}
+tune database knobs. All tune parameters of a fixed system \emph{between} runs, with the target
+workload's trace and trial runs, and produce one static configuration. \sys{} changes the composition
+of the stack \emph{within} a run, per window, for a workload it has not measured, with one model call
+per decision. A STELLAR-style tuner could also choose compositions, by trying a few of them on trial
+runs of each workload and keeping the best for the whole run. It needs runs of the target that
+\sys{} avoids, and it does not change the composition between phases; we compare with such a tuner in
+\S\ref{sec:tuners}. STELLAR-style tuning of each module's parameters is complementary to choosing the modules. IOAgent~\cite{ioagent} and
+ION~\cite{ion} use LLMs to diagnose I/O behavior from traces rather than to act on it.
+\paragraph{Classical I/O autotuning.} Model-based and search-based autotuners for HDF5, MPI-IO and
+parallel file systems~\cite{behzadauto,h5tuner}, reinforcement learning (CAPES~\cite{capes}) and
+Bayesian optimization~\cite{bayesio,sapphire,hepnostuning} tune numeric knobs of a fixed stack over hundreds to
+thousands of runs. Online tuners adjust parameters that can change at run time, such as Lustre client
+RPC and cache settings (DIAL~\cite{dial}, CARAT~\cite{carat}) or I/O library settings
+(SCTuner~\cite{sctuner}); they tune knobs of one layer, not which layers are in the path, and
+must explore on the running workload; our online baselines show that cost for composition
+(\S\ref{sec:tuners}).
+\paragraph{Learned placement and compression.} Sibyl~\cite{sibyl}, Harmonia~\cite{harmonia} and
+Cheng et al.~\cite{asl} learn data placement across tiers; HCompress~\cite{hcompress} and
+online SZ/ZFP selection~\cite{szzfp} choose a compressor. Each makes one kind of decision; \sys{}
+decides placement, cache, indexer and codec together, and from evidence measured on other workloads
+rather than from training on the target.
+\paragraph{Composable storage.} Mochi~\cite{mochi}, ADIOS2~\cite{adios2}, HDF5 VOL~\cite{hdf5vol},
+Hermes~\cite{hermes}, IOFlow~\cite{ioflow} and Crystal~\cite{crystal} provide composition and
+policy mechanisms whose policies are written by people; \sys{} is a chooser for such mechanisms.
+\paragraph{Fast and slow models.} Dual-process systems~\cite{sofai,fastslow}, model
+cascades~\cite{frugalgpt,routellm} and two-time-scale controllers~\cite{symbiotic} keep slow models
+out of the fast loop; NetLLM~\cite{netllm} shows single-pass models meet control-loop latency. \sys{}
+moves the knowledge into the context, so one fast pass of a model suffices, and the choice of model
+becomes a cost--quality trade-off rather than the source of accuracy.
+
+\section{Discussion and Limitations}\label{sec:limits}
+\emph{Bigger stacks.} Our stacks have four decisions and 24 compositions. The runtime we use already offers more: ten
 codecs including the error-bounded lossy SZ3 and ZFP, replication, write-back and write-through
 persistence, a shared-memory write-through cache, and a third tier (DRAM, NVMe and the parallel file
 system). With three placements, cache, indexer, eight codecs, replication and two persistence modes,
@@ -718,69 +745,37 @@ of the others, so the measurement grows with the sum of the option counts (19) r
 product. Lossy codecs add a decision only the application can bound (the error tolerance), which fits
 the SSC's declared-intent facts. We leave the larger stacks to future work.
 
-\section{Related Work}
-\paragraph{LLM-based storage and system tuning.} STELLAR~\cite{stellar} reproduces an I/O expert's
-tuning workflow for Lustre with a large model, retrieval over manuals, Darshan analysis and a growing
-rule set, and reaches near-optimal settings within five reruns of the application.
-ELMo-Tune-V2~\cite{elmotune} and StorageXTuner~\cite{storagextuner} tune key-value and storage
-engines, and GPTuner~\cite{gptuner}, LLMTune~\cite{llmtune} and $\lambda$-Tune~\cite{lambdatune}
-tune database knobs. All tune parameters of a fixed system \emph{between} runs, with the target
-workload's trace and trial runs, and produce one static configuration. \sys{} changes the composition
-of the stack \emph{within} a run, per window, for a workload it has not measured, with a small local
-model. Any such tuner's output is a fixed stack, so the hand-tuned stack chosen with hindsight in
-\S\ref{sec:main} bounds what it can reach on our campaign. We share STELLAR's premise that expert I/O configuration does not scale to the
-number of workloads and systems a center runs; \sys{} applies it to the composition of the stack, online,
-and replaces trial runs of the target with evidence from other workloads on the same node.
-STELLAR-style tuning of each module's parameters is complementary to choosing the modules. IOAgent~\cite{ioagent} and
-ION~\cite{ion} use LLMs to diagnose I/O behavior from traces rather than to act on it.
-\paragraph{Classical I/O autotuning.} Model-based and search-based autotuners for HDF5, MPI-IO and
-parallel file systems~\cite{behzadauto,h5tuner}, reinforcement learning (CAPES~\cite{capes}) and
-Bayesian optimization~\cite{bayesio,sapphire} tune numeric knobs of a fixed stack over hundreds to
-thousands of runs. Online tuners adjust parameters that can change at run time, such as Lustre client
-RPC and cache settings (DIAL~\cite{dial}, CARAT~\cite{carat}) or I/O library settings
-(SCTuner~\cite{sctuner}); they tune knobs of one layer, not which layers are in the path.
-\paragraph{Learned placement and compression.} Sibyl~\cite{sibyl}, Harmonia~\cite{harmonia} and the
-Adaptive Storage Learner~\cite{asl} learn data placement across tiers; HCompress~\cite{hcompress} and
-online SZ/ZFP selection~\cite{szzfp} choose a compressor. Each makes one kind of decision; \sys{}
-decides placement, cache, indexer and codec together, and from evidence measured on other workloads
-rather than from training on the target.
-\paragraph{Composable storage.} Mochi~\cite{mochi}, ADIOS2~\cite{adios2}, HDF5 VOL~\cite{hdf5vol},
-Hermes~\cite{hermes}, IOFlow~\cite{ioflow} and Crystal~\cite{crystal} provide composition and
-policy mechanisms whose policies are written by people; \sys{} is a chooser for such mechanisms.
-\paragraph{Fast and slow models.} Dual-process systems~\cite{sofai,fastslow}, model
-cascades~\cite{frugalgpt,routellm} and two-time-scale controllers~\cite{symbiotic} keep slow models
-out of the fast loop; NetLLM~\cite{netllm} shows single-pass models meet control-loop latency. \sys{}
-shows that with grounded context the fast model alone is accurate enough.
-\paragraph{Workflow benchmarks.} WfCommons~\cite{wfcommons} provides execution traces and
-generators of scientific workflows; we use its traces to derive realistic I/O phases.
-
-\section{Limitations}\label{sec:limits}
-\emph{Transfer needs similar evidence.} The SSC can only state what a measured workload shows; when
-no other workflow behaves like the decided one on some decision, the evidence for that decision is
-misleading (on the 1\,GB node, the SoyKB BAMs, which want lz4 although no other workflow shows
-compression paying off in DRAM). Measuring a more diverse set of workflows per node, or recording each
-observed window as new experience, would close such gaps. \emph{Scope.} One node type and single-node
-composition; four decisions (replication and prefetching are not yet decisions); the workflow file
-contents are synthesized in the real formats, since the traces record sizes only. \emph{Cold start.} The
-SSC needs a measured grid per node setup (48 minutes of measured I/O for the 11 phases on the 1\,GB
-node, plus runtime restarts; \S\ref{sec:lc}); on a node with no measurements the SSC is no better than no
-context (0\% within 25\% at 3.50$\times$, vs.\ 0\% at 4.37$\times$).
-\emph{Declared intent.} Part of the gain over the default stack comes from indexing streams the user
-declared searchable, which a configuration could also do; we report the default with and without it.
+\emph{Transfer needs applicable evidence.} The SSC can only state what a measured workload shows. With
+rule~6, a phase unlike any measured one gets no experience and is decided by its facts, which is right
+for the codec of a spilling window but not for interactions no other workload shows
+(\pending{example from the final grids}). Measuring a more diverse set of workloads per node, or recording each observed window
+as experience, would close such gaps. \emph{Design on seen data.} Rule~6 was designed after error
+analysis on the 4, 8 and 16\,GB grids; the 2\,GB \pending{and DAOS} setups are held out from
+it. \pending{State where the best fixed stack chosen with hindsight is still faster than \sys{}.} \emph{The
+measured grid.} The node experience comes from an exhaustive grid (about 50 node-hours per setup
+on Lustre; \S\ref{sec:live}); the experience-free SSC needs none but is \pending{0.2--0.3}$\times$
+slower. Accumulating experience from the windows a node runs, instead of a grid, is
+future work. \emph{The model.} \sys{}'s reader runs on a shared inference service or on the node's
+CPU; on the CPU a dense 31B model decides in seconds rather than under one (\S\ref{sec:models}). \emph{Scope.} One machine for the
+evaluation; single-node composition (decisions are not coordinated across nodes that share the file
+system); four decisions; the I/O of real workflows replayed from traces, without their computation and
+with synthesized file contents; and no charge for the later search of indexed data. \sys{}'s choice of
+a language model over a fixed rule that reads the same SSC is argued (\S\ref{sec:decide}), not
+measured. Live runs on Lustre vary by up to 40\% between runs, so we
+rank controllers live only where the gap exceeds that spread.
 
 \section{Conclusion}
 HPC applications still run on fixed I/O stacks, even where composable storage could give every
-workload its own. \sys{} composes the stack automatically and online: a System~1
-fast model, given a context built from the node's own measurements of other workloads, chooses
-a composition per window in about a second. On the 1\,GB node it is 1.56$\times$ faster than the
-default stack and as fast as a stack hand-tuned with hindsight, without measuring the target workflow; at 0.5\,GB it is 1.53$\times$ faster than the default and again
-as fast as the hand-tuned stack. With DRAM in front of the parallel file system it is 1.69$\times$ faster
-than the default; with its online check it beats the hand-tuned stack by 1.17$\times$. At large scale
-(16\,GB), where no fixed stack suits every phase, \sys{} is 1.12$\times$ faster than the hand-tuned stack and
-1.52$\times$ faster than the default; in front of the parallel file system at the same scale, its online
-check is 1.06$\times$ faster than the hand-tuned stack and 1.71$\times$ faster than the default.
-A reasoning model is too slow to act at phase granularity, and without node evidence it is not more
-accurate; a few measured workloads per node are enough to give a small model that evidence.
+workload its own. \sys{} composes the stack online from a Storage System Context: typed facts about the
+window and evidence from other workloads measured on the same node, selected per question so that it
+applies. A fast System~1 model reading it, gemma-4-31B with thinking off, takes \pending{X}$\times$ the
+time of the best composition per phase on Aurora, against \pending{D}$\times$ for the default, also on
+a DRAM size \pending{and a back end} measured after the SSC was frozen. It decides in under a second on
+a GPU and in 1--4\,s on the node's own CPU, from the first window. Without the context, neither a model
+of 500 billion parameters, nor thinking longer, nor a System~2 expert with trial runs, nor online
+search comes close. \pending{Live and scale.} The first version of the context failed its held-out test,
+and the lesson generalizes: an automatic composer needs evidence that applies to the decision at hand
+more than it needs a model that reasons about evidence that does not.
 
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{refs}
