@@ -1456,6 +1456,29 @@ private:
   bool HoldsFrees(const clio::run::PoolId &target_id);
 
   /**
+   * Whether a replace put of this blob must write fresh extents (#1619): the
+   * core keeps a WAL and some block is on a target whose bytes survive a
+   * restart, so a durable record may still name the old bytes.
+   * @param blob_info the blob, write token held
+   * @return true if any block is on a non-volatile (or unknown) target
+   */
+  bool CowReplaceApplies(const BlobInfo &blob_info);
+
+  /**
+   * Start a copy-on-write replace: drain readers, then move the blob's
+   * layout aside into cow_old_blocks_, leaving it empty for fresh extents.
+   * @param blob_info the blob, write token held
+   */
+  clio::run::TaskResume BeginCowReplace(BlobInfo &blob_info);
+
+  /**
+   * Finish a copy-on-write replace once the new layout is logged: free the
+   * old extents (held until the WAL that names their successor is synced).
+   * @param blob_info the blob, write token held
+   */
+  clio::run::TaskResume ReleaseCowOld(BlobInfo &blob_info);
+
+  /**
    * Give dropped blocks of one target back: held (HoldsFrees), else freed at
    * once. The WAL record that drops them must be logged already. Passing
    * held_free_limit starts a WAL sync, which is not awaited.
