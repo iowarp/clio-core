@@ -393,7 +393,42 @@ pool its <code>next_pool_id</code> names.</p>
   <dt>Startup</dt>
   <dd>A put that arrives before targets are registered waits up to two
   minutes instead of failing.</dd>
+  <dt>Power loss</dt>
+  <dd>An fsync (<code>FlushData</code>, <code>SyncTag</code>) is a commit
+  round: it notes how far the WAL has been written, syncs every
+  non-volatile device, then appends a commit marker to each WAL shard and
+  syncs the WAL. Every WAL record ends with a CRC32C. A restart on the same
+  boot (a process was killed) replays every record, as before. A restart
+  after a reboot (the boot id in <code>&lt;metadata_log_path&gt;.boot</code>
+  differs) replays only the records a marker covers, so the WAL never names
+  data the devices did not keep. Records only the periodic flush synced are
+  dropped then: nothing promised them.</dd>
 </dl>
+
+<h2 id="wal4">Upgrading to the WAL4 format</h2>
+<p>The WAL format changed from WAL3 to WAL4 (per-record checksums and
+commit markers). No release up to v2.5.2 contains it, nor single_fs or
+hash_fs; only stores written by dev or main builds are affected.</p>
+<ul>
+  <li><b>Upgrade</b> (older build's store, this build): works with no
+  action. The store's WAL3 shards are replayed and kept in WAL3, which the
+  older build can still read, until this build's first metadata snapshot
+  covers them; that snapshot rewrites them as WAL4. single_fs forces that
+  snapshot at every mount, hash_fs leaves it to the periodic one.</li>
+  <li><b>Downgrade</b> (this build's store, an older build): an older build
+  ignores WAL4 shards with a warning and starts from the last snapshot, so
+  everything since that snapshot is missing. It cannot be made to refuse
+  the store. single_fs stores are protected: the mount writes superblock
+  layout 2 into a snapshot before the first WAL4 record, and older
+  single_fs builds refuse layout 2. hash_fs stores are not: older hash_fs
+  builds do not read its new volume version record. Do not run an older
+  build on a hash_fs store a WAL4 build has written; copy the files out
+  with the newer build first.</li>
+  <li>A build refuses WAL shards of a newer format (pool creation fails with
+  return code 40) instead of ignoring them.</li>
+  <li><code>benchmarks/wal4_compat/compat.py</code> checks both directions
+  on one node for single_fs and hash_fs.</li>
+</ul>
 
 <h2 id="limits">Current limits</h2>
 <ul>
