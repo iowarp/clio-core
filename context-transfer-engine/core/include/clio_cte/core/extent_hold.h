@@ -148,6 +148,13 @@ class ExtentHold {
   std::atomic<clio::run::u64> bytes_{0};   ///< held_ plus what is taken
 };
 
+/** Matches an ExtentHold::Take() with its Done(), however the scope ends
+ *  (a coroutine's early CLIO_CO_RETURN included). */
+struct ReleaseGuard {
+  ExtentHold &hold_;  ///< the hold whose Take() this matches
+  ~ReleaseGuard() { hold_.Done(); }
+};
+
 }  // namespace clio::cte::core
 
 #endif  // CLIO_CTE_CORE_EXTENT_HOLD_H_

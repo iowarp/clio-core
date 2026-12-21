@@ -47,6 +47,11 @@
  *    The blobs are intact.
  *  - churn: far more than the tier's capacity is written and deleted from
  *    concurrent puts. Only allocations that find no space sync the WAL.
+ *  - commit cut (#1615): blobs put after the last commit round, then a power
+ *    loss that kept their WAL records but not their data. After the reboot
+ *    no blob may read bytes other than its own: the records no commit marker
+ *    covers are cut. The controls (no cut, and the WAL3 format, which has no
+ *    markers) must show the foreign bytes, so the check can see the bug.
  */
 
 #include <chrono>
@@ -381,6 +386,49 @@ void PhaseShardCheck() {
   REQUIRE(back == 0);
 }
 
+/** Name of one of the blobs put after the last commit round. */
+std::string FreshName(int i) { return "fresh_" + std::to_string(i); }
+
+/** Child: put blobs of 0x33, commit them, delete them and commit again, so
+ *  that the tier holds their bytes in space that is free. */
+void PhaseScratch() {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    REQUIRE(io.Put("scratch_" + std::to_string(i), 0x33) == 0);
+  }
+  auto s1 = cte->AsyncSyncTag(io.Id());
+  s1.Wait();
+  REQUIRE(s1->GetReturnCode() == 0);
+  for (int i = 0; i < kOldBlobs; ++i) io.Del("scratch_" + std::to_string(i));
+  auto s2 = cte->AsyncSyncTag(io.Id());
+  s2.Wait();
+  REQUIRE(s2->GetReturnCode() == 0);
+}
+
+/** Child: put blobs of 0x22 after the last commit round; nothing syncs. */
+void PhaseFresh() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Put(FreshName(i), 0x22) == 0);
+}
+
+/** Child: after the power loss, every fresh blob the core still knows must
+ *  read as its own bytes. Prints how many came back and how many did not
+ *  read as their own (FOREIGN). */
+void PhaseFreshCheck() {
+  BlobIo io;
+  int present = 0;
+  int foreign = 0;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    if (!io.Exists(FreshName(i))) continue;
+    ++present;
+    if (!io.Holds(FreshName(i), 0x22)) ++foreign;
+  }
+  std::printf("COMMIT-CUT present=%d foreign=%d of %d\n", present, foreign,
+              kOldBlobs);
+  REQUIRE(foreign == 0);
+}
+
 /**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
@@ -480,6 +528,18 @@ fs::path AllocLog(const fs::path &work) {
   return fs::path();
 }
 
+/** @return the tier's data file (its name carries the node's number) */
+fs::path TierFile(const fs::path &work) {
+  for (const auto &e : fs::directory_iterator(work)) {
+    const std::string name = e.path().filename().string();
+    if (name.rfind("tier.dat", 0) == 0 && e.path().extension() != ".alloc_log") {
+      return e.path();
+    }
+  }
+  FAIL("no tier file in " << work.string());
+  return fs::path();
+}
+
 /** Start a daemon on the work directory's storage. */
 void StartDaemon(clio::run::test::RuntimeServer *server, const fs::path &work,
                  bool recover) {
@@ -560,6 +620,53 @@ void RunLostAllocation() {
   fs::remove_all(work);
 }
 
+/**
+ * Blobs put after the last commit round; a power loss keeps their WAL records
+ * (the OS may write back any unsynced page) but not their data: the tier file
+ * goes back to what the last commit round made durable. The daemon restarts
+ * as after a reboot (a new boot id).
+ * @param env extra daemon environment for both runs (a control), or empty
+ * @return the check phase's exit code (0: no blob read foreign bytes)
+ */
+int RunCommitCut(const std::string &env) {
+  const fs::path work = Prepare();
+  if (!env.empty()) ctp::SystemInfo::Setenv(env.c_str(), "1", 1);
+  const fs::path durable = work / "tier.durable";
+  fs::path tier;
+  ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "before-power-loss", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("scratch", work) == 0);
+    tier = TierFile(work);
+    // The commit round synced the tier: this is what is on the device.
+    fs::copy_file(tier, durable, fs::copy_options::overwrite_existing);
+    REQUIRE(RunPhase("fresh", work) == 0);
+    server.Kill();
+  }
+  // The power loss: the fresh blobs' data never reached the device.
+  fs::copy_file(durable, tier, fs::copy_options::overwrite_existing);
+  ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "after-power-loss", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("fresh_check", work);
+    server.Kill();
+  }
+  std::ifstream in(work / "phase_fresh_check.log");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("COMMIT-CUT", 0) == 0) {
+      std::printf("%s (%s)\n", line.c_str(), env.empty() ? "WAL4" : env.c_str());
+    }
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  if (!env.empty()) ctp::SystemInfo::Unsetenv(env.c_str());
+  fs::remove_all(work);
+  return rc;
+}
+
 }  // namespace
 
 TEST_CASE("extent hold: phase body (runs in a child process)",
@@ -580,6 +687,9 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "shard_delete") PhaseShardDelete();
   if (phase == "shard_check") PhaseShardCheck();
   if (phase == "rate") PhaseRate();
+  if (phase == "scratch") PhaseScratch();
+  if (phase == "fresh") PhaseFresh();
+  if (phase == "fresh_check") PhaseFreshCheck();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -600,6 +710,21 @@ TEST_CASE("extent hold: blobs whose allocation record was lost are kept",
 TEST_CASE("extent hold: space freed before a crash is usable after it",
           "[extent_hold]") {
   RunDeleteAndCrash("delete", /*lose=*/false);
+}
+
+TEST_CASE("extent hold: after a reboot no blob reads bytes it never had",
+          "[extent_hold]") {
+  // #1615: records no commit marker covers are cut after a reboot.
+  REQUIRE(RunCommitCut("") == 0);
+}
+
+TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
+          "[extent_hold]") {
+  // The controls. Without the cut, and in the WAL3 format (no markers, as
+  // before #1615), the records outlive their data and the blobs read the
+  // deleted blobs' bytes: the check above must be able to see that.
+  REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
+  REQUIRE(RunCommitCut("CLIO_TEST_OLD_FORMAT") != 0);
 }
 
 TEST_CASE("extent hold: allocations release held space on demand",

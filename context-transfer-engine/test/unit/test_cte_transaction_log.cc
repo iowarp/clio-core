@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -53,8 +54,8 @@ TEST_CASE("TransactionLog - Open Log Sync Size", "[cte][txnlog]") {
   // File: 4 byte format magic, then one record of
   // 1 byte type + 8 byte seq + 4 byte payload-size + payload: tag major,
   // tag minor, name length, name, score, and the write's wall-clock stamp
-  // (8 bytes, #796).
-  REQUIRE(log.Size() == 4 + 1 + 8 + 4 + (4 + 4 + 4 + 6 + 4 + 8));
+  // (8 bytes, #796), then the record's 4-byte CRC32C (WAL4, #1615).
+  REQUIRE(log.Size() == 4 + 1 + 8 + 4 + (4 + 4 + 4 + 6 + 4 + 8) + 4);
 
   log.Close();
   TxnRemove(path);
@@ -639,14 +640,15 @@ TEST_CASE("TransactionLog - WAL2 shard is read and migrated to WAL3",
     REQUIRE(out.wall_ns_ == 123);
   };
 
-  // Open migrates the shard to WAL3; the old record still reads back.
+  // Open migrates the shard to WAL3, which the build before WAL4 still
+  // reads; the old record still reads back.
   TransactionLog log;
   log.Open(path, 4096);
   {
     std::ifstream in(path, std::ios::binary);
     uint32_t magic = 0;
     in.read(reinterpret_cast<char *>(&magic), 4);
-    REQUIRE(magic == TransactionLog::kWalMagic);
+    REQUIRE(magic == TransactionLog::kWalMagicV3);
   }
   TxnCreateNewBlob nb;
   nb.tag_major_ = 1;
@@ -818,6 +820,273 @@ TEST_CASE("TransactionLog - a reopened log is synced before it counts",
   REQUIRE(log.Sync());
   REQUIRE_FALSE(log.NeedsSync());
   log.Close();
+  TxnRemove(path);
+}
+
+/** Read a whole file. */
+static std::string TxnSlurp(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/** Overwrite a file with `bytes`. */
+static void TxnWriteAll(const std::string &path, const std::string &bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+TEST_CASE("TransactionLog - CRC32C matches the Castagnoli check value",
+          "[cte][txnlog]") {
+  // The standard check value of CRC-32C over "123456789".
+  REQUIRE(TransactionLog::Crc32c(0, "123456789", 9) == 0xE3069283u);
+  // Continuing a CRC equals computing it in one pass.
+  uint32_t part = TransactionLog::Crc32c(0, "1234", 4);
+  REQUIRE(TransactionLog::Crc32c(part, "56789", 5) == 0xE3069283u);
+}
+
+TEST_CASE("TransactionLog - a record whose bytes changed fails its checksum",
+          "[cte][txnlog]") {
+  // A torn write can leave a record of the right length holding old or
+  // foreign bytes that still decode; only its checksum catches it.
+  std::string path = TxnTempFile("txn_crc_flip");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 3);
+    log.Close();
+  }
+  std::string bytes = TxnSlurp(path);
+  // The last record's tag name is "t2", near the end before its 4-byte CRC:
+  // make it "t9", which decodes just as well.
+  const size_t pos = bytes.rfind("t2");
+  REQUIRE(pos != std::string::npos);
+  bytes[pos + 1] = '9';
+  TxnWriteAll(path, bytes);
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  auto res = reader.LoadChecked();
+  REQUIRE(res.records.size() == 2);
+  REQUIRE(res.why.find("checksum") != std::string::npos);
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a WAL3 shard stays WAL3 until a snapshot",
+          "[cte][txnlog]") {
+  // WAL3 records are WAL4 records without the trailing CRC. A shard an
+  // older build wrote must replay, and records appended after it too. It
+  // keeps WAL3 framing (the older build can still read it) until a
+  // snapshot's TruncateThrough rewrites it as WAL4.
+  // Sequence numbers, as the core gives them: TruncateThrough keeps the
+  // records above a seq.
+  std::atomic<clio::run::u64> counter{0};
+  std::string path = TxnTempFile("txn_wal3_compat");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&counter);
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 2);
+    log.Close();
+  }
+  // Rewrite as WAL3: the old magic, and each record without its CRC.
+  {
+    TransactionLog reader;
+    reader.Configure(path, 1 << 20);
+    auto recs = reader.LoadChecked().records;
+    REQUIRE(recs.size() == 2);
+    std::string out;
+    uint32_t magic = TransactionLog::kWalMagicV3;
+    out.append(reinterpret_cast<const char *>(&magic), 4);
+    for (const auto &r : recs) {
+      uint8_t t = static_cast<uint8_t>(r.type_);
+      uint32_t n = static_cast<uint32_t>(r.payload_.size());
+      out.append(reinterpret_cast<const char *>(&t), 1);
+      out.append(reinterpret_cast<const char *>(&r.seq_), 8);
+      out.append(reinterpret_cast<const char *>(&n), 4);
+      out.append(r.payload_.data(), r.payload_.size());
+    }
+    TxnWriteAll(path, out);
+  }
+  {
+    TransactionLog reader;
+    reader.Configure(path, 1 << 20);
+    REQUIRE(reader.LoadChecked().records.size() == 2);
+  }
+  TransactionLog log;
+  log.SetSeqCounter(&counter);
+  log.Open(path, 1 << 20);
+  REQUIRE(TransactionLog::FileMagic(path) == TransactionLog::kWalMagicV3);
+  REQUIRE_FALSE(log.IsWal4());
+  TxnLogTags(log, 2, 1);
+  auto recs = log.Load();
+  REQUIRE(recs.size() == 3);
+  REQUIRE(TransactionLog::DeserializeCreateTag(recs[2].payload_).tag_name_ ==
+          "t2");
+  // A snapshot covering the first record: the rewrite keeps the other two,
+  // as WAL4, and later records are WAL4 too.
+  log.TruncateThrough(recs[0].seq_);
+  REQUIRE(TransactionLog::FileMagic(path) == TransactionLog::kWalMagic);
+  REQUIRE(log.IsWal4());
+  TxnLogTags(log, 3, 1);
+  {
+    TransactionLog reader;
+    reader.Configure(path, 1 << 20);
+    auto res = reader.LoadChecked();
+    REQUIRE(res.why.empty());
+    REQUIRE(res.records.size() == 3);
+  }
+  log.Close();
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a new file follows the store's framing",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_new_wal3");
+  TxnRemove(path);
+  TransactionLog log;
+  log.SetNewFileWal4(false);
+  log.Open(path, 1 << 20);
+  REQUIRE(TransactionLog::FileMagic(path) == TransactionLog::kWalMagicV3);
+  TxnLogTags(log, 0, 2);
+  REQUIRE(log.Load().size() == 2);
+  log.Close();
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a newer build's shard is refused, never appended",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_newer");
+  TxnRemove(path);
+  std::string bytes;
+  uint32_t magic = 0x57414C35u;  // "WAL5"
+  bytes.append(reinterpret_cast<const char *>(&magic), 4);
+  bytes.append(64, 'x');
+  TxnWriteAll(path, bytes);
+  REQUIRE(TransactionLog::IsNewerMagic(TransactionLog::FileMagic(path)));
+  REQUIRE_FALSE(TransactionLog::IsNewerMagic(TransactionLog::kWalMagic));
+  REQUIRE_FALSE(TransactionLog::IsNewerMagic(TransactionLog::kWalMagicV3));
+  REQUIRE_FALSE(TransactionLog::IsNewerMagic(0));
+  {
+    TransactionLog reader;
+    reader.Configure(path, 1 << 20);
+    auto res = reader.LoadChecked();
+    REQUIRE(res.newer);
+    REQUIRE(res.records.empty());
+  }
+  TransactionLog log;
+  log.Open(path, 1 << 20);
+  REQUIRE(log.Refused());
+  TxnLogTags(log, 0, 1);
+  log.Close();
+  // Untouched: not cut, not migrated, nothing appended.
+  REQUIRE(TxnSlurp(path) == bytes);
+  TxnRemove(path);
+}
+
+/** A commit marker record for `cut` with the given seq. */
+static WalRecord TxnMarker(clio::run::u64 seq, clio::run::u64 cut) {
+  WalRecord r{TxnType::kCommit, seq, std::vector<char>(8), -1};
+  std::memcpy(r.payload_.data(), &cut, 8);
+  return r;
+}
+
+/** A plain record with the given seq. */
+static WalRecord TxnPlain(clio::run::u64 seq) {
+  return WalRecord{TxnType::kCreateTag, seq, {}, -1};
+}
+
+TEST_CASE("TransactionLog - commit markers cover the records below the cut",
+          "[cte][txnlog]") {
+  std::string pa = TxnTempFile("txn_commit_a");
+  std::string pb = TxnTempFile("txn_commit_b");
+  TxnRemove(pa);
+  TxnRemove(pb);
+  std::atomic<clio::run::u64> counter{0};
+  TransactionLog a, b;
+  a.SetSeqCounter(&counter);
+  b.SetSeqCounter(&counter);
+  a.Open(pa, 1 << 20);
+  b.Open(pb, 1 << 20);
+  TxnLogTags(a, 0, 1);  // seq 1
+  TxnLogTags(b, 1, 1);  // seq 2
+  clio::run::u64 cut = 0;
+  {
+    auto la = a.HoldAppends();
+    auto lb = b.HoldAppends();
+    cut = counter.load() + 1;
+  }
+  TxnLogTags(a, 2, 1);  // seq 3: after the cut, before the marker
+  a.AppendCommit(cut);
+  b.AppendCommit(cut);
+  TxnLogTags(b, 3, 1);  // after the marker
+  auto ra = a.Load();
+  auto rb = b.Load();
+  REQUIRE(ra.back().type_ == TxnType::kCommit);
+  REQUIRE(TransactionLog::CommittedSeq({&ra, &rb}) == cut);
+  REQUIRE(cut == 3);
+  // The next round covers seq 3, which was logged after the first cut:
+  // shard a needs a marker again although nothing followed its last one.
+  clio::run::u64 cut2 = 0;
+  {
+    auto la = a.HoldAppends();
+    auto lb = b.HoldAppends();
+    cut2 = counter.load() + 1;
+  }
+  a.AppendCommit(cut2);
+  b.AppendCommit(cut2);
+  ra = a.Load();
+  rb = b.Load();
+  REQUIRE(TransactionLog::CommittedSeq({&ra, &rb}) == cut2);
+  // An idle shard gets no marker.
+  const size_t before = a.Load().size();
+  a.AppendCommit(cut2 + 10);
+  REQUIRE(a.Load().size() == before);
+  a.Close();
+  b.Close();
+  TxnRemove(pa);
+  TxnRemove(pb);
+}
+
+TEST_CASE("TransactionLog - a lost marker holds back the commit point",
+          "[cte][txnlog]") {
+  // Shard a: marker for cut 5, then records 7 and 9 whose round's marker
+  // (cut 10) did not survive. Shard b has that round's marker.
+  std::vector<WalRecord> a = {TxnPlain(1), TxnMarker(6, 5), TxnPlain(7),
+                              TxnPlain(9)};
+  std::vector<WalRecord> b = {TxnPlain(2), TxnPlain(8), TxnMarker(11, 10)};
+  REQUIRE(TransactionLog::CommittedSeq({&a, &b}) == 7);
+  // With a's marker too, everything below 10 is committed.
+  a.push_back(TxnMarker(12, 10));
+  REQUIRE(TransactionLog::CommittedSeq({&a, &b}) == 10);
+  // No marker anywhere: nothing after the snapshot is committed.
+  std::vector<WalRecord> c = {TxnPlain(3)};
+  REQUIRE(TransactionLog::CommittedSeq({&c}) == 0);
+}
+
+TEST_CASE("TransactionLog - KeepBelow drops uncommitted records only",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_keep_below");
+  TxnRemove(path);
+  std::atomic<clio::run::u64> counter{0};
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&counter);
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 2);  // seq 1, 2
+    log.AppendCommit(3);    // seq 3
+    TxnLogTags(log, 2, 2);  // seq 4, 5
+    log.Close();
+  }
+  TransactionLog shard;
+  shard.Configure(path, 0);
+  shard.KeepBelow(3);
+  auto recs = shard.Load();
+  REQUIRE(recs.size() == 3);
+  REQUIRE(recs[2].type_ == TxnType::kCommit);
+  std::vector<WalRecord> v = recs;
+  // Idempotent: the commit point is unchanged after the rewrite.
+  REQUIRE(TransactionLog::CommittedSeq({&v}) == 3);
   TxnRemove(path);
 }
 

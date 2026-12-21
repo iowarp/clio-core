@@ -2488,6 +2488,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kCteInvalidDurabilityRc = 15;
 /** RegisterTarget / SetDurability return code: a volatile bdev cannot back a
  *  persistent core (the registration or the mode change is refused). */
 GLOBAL_CROSS_CONST clio::run::u32 kCteVolatileTargetRc = 16;
+/** Create return code: a restart found metadata (a WAL shard) written by a
+ *  newer build in a format this one cannot read; the pool is not created
+ *  rather than started without that metadata. */
+GLOBAL_CROSS_CONST clio::run::u32 kCteNewerFormatRc = 40;
 
 /**
  * GetOrCreateTag task - Get or create a tag for blob grouping

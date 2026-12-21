@@ -59,12 +59,6 @@ struct FlagGuard {
   ~FlagGuard() { flag_.store(false, std::memory_order_release); }
 };
 
-/** Matches an ExtentHold::Take() with its Done(), however the scope ends. */
-struct ReleaseGuard {
-  ExtentHold &hold_;  ///< the hold whose Take() this matches
-  ~ReleaseGuard() { hold_.Done(); }
-};
-
 /** Test hook (CLIO_TEST_RECLAIM_RACE): widen the window in which an
  *  allocation fails while another one's reclaim frees the space.
  *  @return whether it is on */
@@ -136,45 +130,29 @@ clio::run::TaskResume Runtime::DropBlocks(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::SyncLogsReleaseHeld(bool offload, bool &ok) {
+clio::run::TaskResume Runtime::ReleaseHeldPlan(const ExtentHold::Plan &plan) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  {
-    // Taken before the sync: the records that drop these are in the WAL files
-    // now, so this sync covers them. Later ones wait for the next.
-    const ExtentHold::Plan plan = extent_hold_.Take();
-    ReleaseGuard release_guard{extent_hold_};
-    extent_hold_.sync_requested_.store(false);
-    if (offload) {
-      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, ok));
-    } else {
-      ok = SyncLogs();
-    }
-    if (!ok) {
-      extent_hold_.PutBack(plan);
-      CLIO_CO_RETURN;
-    }
-    for (const auto &entry : plan) {
-      clio::run::bdev::Client bdev(entry.first);
-      const std::vector<Block> &all = entry.second.second;
-      for (size_t i = 0; i < all.size(); i += kReleaseBatch) {
-        const std::vector<Block> batch(
-            all.begin() + i,
-            all.begin() + std::min(all.size(), i + kReleaseBatch));
-        clio::run::u64 bytes = 0;
-        for (const Block &b : batch) bytes += b.size_;
-        auto f = bdev.AsyncFreeBlocks(entry.second.first, batch,
-                                      FreeMode::kRelease, pool_id_.ToU64(),
-                                      container_id_);
-        CLIO_CO_AWAIT(f);
-        if (f->GetReturnCode() != 0) {
-          HLOG(kWarning, "SyncLogsReleaseHeld: bdev {} did not free {} held "
-               "bytes (rc {})", entry.first.major_, bytes, f->GetReturnCode());
-        }
-        extent_hold_.Settled(bytes);
+  for (const auto &entry : plan) {
+    clio::run::bdev::Client bdev(entry.first);
+    const std::vector<Block> &all = entry.second.second;
+    for (size_t i = 0; i < all.size(); i += kReleaseBatch) {
+      const std::vector<Block> batch(
+          all.begin() + i,
+          all.begin() + std::min(all.size(), i + kReleaseBatch));
+      clio::run::u64 bytes = 0;
+      for (const Block &b : batch) bytes += b.size_;
+      auto f = bdev.AsyncFreeBlocks(entry.second.first, batch,
+                                    FreeMode::kRelease, pool_id_.ToU64(),
+                                    container_id_);
+      CLIO_CO_AWAIT(f);
+      if (f->GetReturnCode() != 0) {
+        HLOG(kWarning, "ReleaseHeldPlan: bdev {} did not free {} held "
+             "bytes (rc {})", entry.first.major_, bytes, f->GetReturnCode());
       }
+      extent_hold_.Settled(bytes);
     }
   }
   CLIO_CO_RETURN;
@@ -196,8 +174,8 @@ clio::run::TaskResume Runtime::ReclaimHeld() {
     FlagGuard guard{extent_hold_.reclaiming_};
     // One that began after this call did has taken what was held then.
     if (extent_hold_.reclaims_.load() != seen) CLIO_CO_RETURN;
-    // A release another path started (a commit round, FlushMetadata) may be
-    // freeing the space now: wait for it rather than take an empty plan.
+    // A release another path started (a commit round) may be freeing the
+    // space now: wait for it rather than take an empty plan.
     while (extent_hold_.releasing_.load() > 0) {
       CLIO_CO_AWAIT(clio::run::yield(kReclaimPollUs));
     }
@@ -206,12 +184,10 @@ clio::run::TaskResume Runtime::ReclaimHeld() {
     if (ReclaimRaceHook()) {
       CLIO_CO_AWAIT(clio::run::yield(kReclaimRaceStallUs));
     }
-    // Allocations before the WAL that names them (#1466).
-    clio::run::u32 alloc_rc = 0;
-    CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
-    if (alloc_rc != 0) CLIO_CO_RETURN;
-    bool ok = false;
-    CLIO_CO_AWAIT(SyncLogsReleaseHeld(/*offload=*/true, ok));
+    // Only a commit round frees held extents (see CommitRound).
+    clio::run::u64 devs = 0;
+    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(CommitRound(devs, rc));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
