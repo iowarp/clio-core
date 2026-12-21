@@ -787,6 +787,11 @@ void Runtime::EnqueuePending(const TagId &tag_id,
 
 clio::run::TaskResume Runtime::DrainPendingIndex() {
   CLIO_TASK_BODY_BEGIN
+  // Longest a drain runs between yields to its worker (us); far below the
+  // scheduler's 1 s stall threshold, far above one small blob's reindex.
+  constexpr double kDrainSliceUs = 2000.0;
+  ctp::Timepoint drain_slice;
+  drain_slice.Now();
   for (;;) {
     bool have = false;
     bool have_backfill = false;
@@ -833,8 +838,22 @@ clio::run::TaskResume Runtime::DrainPendingIndex() {
     }
     if (have) {
       CLIO_CO_AWAIT(ReindexBlob(tag_id, blob_name));
-      std::lock_guard<std::mutex> lock(index_mutex_);
-      --draining_;
+      {
+        std::lock_guard<std::mutex> lock(index_mutex_);
+        --draining_;
+      }
+      // One drain can hold hundreds of dirty blobs (660 x 512 KB in one
+      // window = 330 MB to re-read and tokenize). Without a yield the
+      // whole drain runs inside one ExecTask: every put/get/del queued on
+      // this worker's lane waits until the scheduler's 1 s stall detector
+      // rescues the lane, i.e. ~1 s per stranded op. Yield once the drain
+      // has run kDrainSliceUs since its last yield so the lane is served.
+      if (drain_slice.GetUsecFromStart() >= kDrainSliceUs) {
+        // A positive delay is required: yield() with 0 waits for an event that
+        // never comes, which left the drain (and every search) suspended.
+        CLIO_CO_AWAIT(clio::run::yield(1.0));
+        drain_slice.Now();
+      }
       continue;
     }
     if (wait) {
@@ -1109,18 +1128,22 @@ clio::run::TaskResume Runtime::SemanticSearch(
       if (!matched.empty()) {
         constexpr double kK1 = 1.5;
         constexpr double kB = 0.75;
+        // Document frequency is needed for the query's terms only: counting
+        // every term of every matched doc made a query cost as much as the
+        // whole index, under index_mutex_.
+        auto qtokens = SemSearchTokenize(query_text.data(), query_text.size());
+        std::unordered_set<std::string> uniq_q(qtokens.begin(), qtokens.end());
         std::unordered_map<std::string, int> df;
         double total_len = 0.0;
         for (const auto &m : matched) {
           total_len += static_cast<double>(m.doc->length_);
-          for (const auto &kv2 : m.doc->tf_) df[kv2.first]++;
+          for (const auto &q : uniq_q) {
+            if (m.doc->tf_.count(q) != 0) df[q]++;
+          }
         }
         double avgdl = total_len / static_cast<double>(matched.size());
         if (avgdl <= 0.0) avgdl = 1.0;
         const size_t N = matched.size();
-
-        auto qtokens = SemSearchTokenize(query_text.data(), query_text.size());
-        std::unordered_set<std::string> uniq_q(qtokens.begin(), qtokens.end());
 
         std::vector<clio::cte::core::SemanticSearchResult> scored;
         scored.reserve(matched.size());

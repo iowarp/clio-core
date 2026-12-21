@@ -1068,7 +1068,7 @@ NB_MODULE(clio_cte_core_ext, m) {
            "Releases GIL during blocking RPC.")
       .def("PutBlob",
            [](clio::cte::core::Tag &self, const std::string &blob_name,
-              nb::bytes data, size_t off) {
+              nb::bytes data, size_t off, float score) {
              // Use nb::bytes to accept arbitrary binary from Python. The bytes'
              // buffer IS private memory, so this writes straight from it via the
              // private-memory path (issue #830): no manual SHM allocate/copy/
@@ -1076,13 +1076,14 @@ NB_MODULE(clio_cte_core_ext, m) {
              // Tag::PutBlob(const char*) blocks and throws on a non-zero rc.
              {
                nb::gil_scoped_release release;
-               self.PutBlob(blob_name, data.c_str(), data.size(), off);
+               self.PutBlob(blob_name, data.c_str(), data.size(), off, score);
              }
            },
-           "blob_name"_a, "data"_a, "off"_a = 0,
+           "blob_name"_a, "data"_a, "off"_a = 0, "score"_a = -1.0f,
            "Put blob data from a private buffer (issue #830): no manual shared "
            "memory management, and a zero-copy write in runtime mode. "
-           "Args: blob_name (str), data (bytes), off (int, optional). "
+           "Args: blob_name (str), data (bytes), off (int, optional), score "
+           "(float, optional: 0.0-1.0 selects the tier, -1 = automatic). "
            "Releases GIL during blocking RPC.")
       .def("GetBlob",
            [](clio::cte::core::Tag &self, const std::string &blob_name,
