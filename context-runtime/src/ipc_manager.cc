@@ -842,8 +842,9 @@ void IpcManager::ClientFinalize() {
 #if CTP_IS_HOST
   if (shm_recv_running_.load()) {
     shm_recv_running_.store(false);
-    // Wake it if parked so the join is prompt (see StopShmServerRecvThread).
-    shm_out_server_.SignalConsumerIfParked();
+    // Wake it if parked, and end a wait for the rest of an answer, so the
+    // join is prompt (see StopShmServerRecvThread).
+    shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) {
       shm_recv_thread_.join();
     }
@@ -1764,7 +1765,6 @@ retry_attempt:
   }
 
   if (task->response_ == 0) {
-    client_generation_ = task->server_generation_;
     worker_queues_off_ = task->worker_queues_off_;
     worker_tids_.assign(task->worker_tids_,
                         task->worker_tids_ + task->num_worker_tids_);
@@ -1777,8 +1777,12 @@ retry_attempt:
     // process that created the pool.
     metadata_dir_off_ = task->metadata_dir_off_;
     if (task->server_pid_ > 0) {
+      runtime_seen_ticks_ = ctp::SystemInfo::GetBootTicks();
       runtime_pid_ = static_cast<int>(task->server_pid_);
     }
+    // After the pid: HeartbeatThread relies on it.
+    client_generation_.store(task->server_generation_,
+                             std::memory_order_release);
     // issue #807: learn how many inbound SHM rings to shard requests across.
     if (task->shm_in_shards_ >= 1) {
       shm_in_shards_ = task->shm_in_shards_;
@@ -1786,7 +1790,7 @@ retry_attempt:
     HLOG(kInfo,
          "Successfully connected to runtime (generation={}, server_pid={}, "
          "shm_in_shards={})",
-         client_generation_, runtime_pid_, shm_in_shards_);
+         client_generation_.load(), runtime_pid_, shm_in_shards_);
 
     // Client-side GPU queue init was for the cpu2gpu / gpu2gpu queues
     // of the GPU runtime. With the runtime gone, kernels submit
@@ -4400,9 +4404,59 @@ bool IpcManager::IsServerAlive() const {
   if (!zmq_transport_) return false;
   ctp::lbm::LbmContext ctx;
   if (ipc_mode_ == IpcMode::kShm) {
+    // A new runtime may answer on the port already; this client's shared
+    // memory is the old one's until it reconnects (#1583).
+    if (runtime_pid_ > 0 && ctp::SystemInfo::IsProcessGone(
+                                runtime_pid_, runtime_seen_ticks_)) {
+      return false;
+    }
     ctx.server_pid_ = static_cast<int>(runtime_pid_);
   }
   return zmq_transport_->IsServerAlive(ctx);
+}
+
+bool IpcManager::ReattachShm() {
+  shm_rebuilding_.store(true, std::memory_order_release);
+#if CTP_IS_HOST
+  // Nobody may read the response ring while ClientInitShm replaces it: the
+  // receive thread is joined, inline drainers are kept out by the lock.
+  if (shm_recv_running_.exchange(false)) {
+    // Don't wait for the rest of an answer from the runtime being replaced.
+    // If that runtime is dead, the ring drops its half answer anyway (#1574).
+    // The stop is for an old runtime that still exists: one that closed its
+    // port and is still exiting, or is hung, while a new one answers. Its
+    // half answer would never finish, and the join below would wait forever.
+    shm_out_server_.StopConsumer();
+    if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
+  }
+  std::unique_lock<std::mutex> drain(shm_out_drain_mutex_);
+#endif
+  // Detach old shared memory (don't destroy -- server owns it)
+  main_allocator_ = nullptr;
+  worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
+  main_backend_ = ctp::ipc::PosixShmMmap();
+  // issue #783: the metadata mapping points into the OLD server's segment;
+  // drop it so ClientInitShm re-attaches the restarted server's one instead
+  // of leaving a dangling pointer into an unmapped region.
+  metadata_allocator_ = nullptr;
+  metadata_backend_ = ctp::ipc::PosixShmMmap();
+
+  const bool ok = ClientInitShm() && ClientInitQueues();
+  if (ok) {
+    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
+    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+  }
+#if CTP_IS_HOST
+  drain.unlock();
+  if (shm_out_server_ok_) {  // also after a failure: the next try stops it
+    shm_recv_running_.store(true);
+    shm_recv_thread_ = std::thread([this]() { RecvShmClientThread(); });
+  }
+#endif
+  shm_rebuilding_.store(false, std::memory_order_release);
+  return ok;
 }
 
 bool IpcManager::ReconnectToOriginalHost() {
@@ -4417,25 +4471,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     // a client whose runtime died hung instead of failing (#722).
     if (!WaitForLocalServer()) return false;
 
-    // Detach old shared memory (don't destroy — server owns it)
-    main_allocator_ = nullptr;
-    worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
-    main_backend_ = ctp::ipc::PosixShmMmap();
-    // issue #783: the metadata mapping points into the OLD server's segment;
-    // drop it so ClientInitShm re-attaches the restarted server's one instead
-    // of leaving a dangling pointer into an unmapped region.
-    metadata_allocator_ = nullptr;
-    metadata_backend_ = ctp::ipc::PosixShmMmap();
-
-    // Re-attach to new shared memory
-    if (!ClientInitShm()) return false;
-    if (!ClientInitQueues()) return false;
-
-    // Re-create SHM lightbeam transports
-    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
-    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+    if (!ReattachShm()) return false;
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4455,7 +4491,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     server_alive_.store(true, std::memory_order_release);
     HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-         client_generation_);
+         client_generation_.load());
     return true;
   }
 
@@ -4513,7 +4549,7 @@ bool IpcManager::ReconnectToOriginalHost() {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-       client_generation_);
+       client_generation_.load());
   return true;
 }
 
@@ -4578,12 +4614,36 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToNewHost: Connected to {} (generation={})",
-       new_addr, client_generation_);
+       new_addr, client_generation_.load());
   return true;
 }
 
 bool IpcManager::WaitForServerAndReconnect(
-    std::chrono::steady_clock::time_point start, float max_sec) {
+    std::chrono::steady_clock::time_point start, float max_sec,
+    u64 sent_generation) {
+  const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
+  if (max_sec > 0) {
+    const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::duration<float>(max_sec));
+    if (!lk.try_lock_until(start + limit)) return false;
+  } else {
+    lk.lock();
+  }
+  // Another thread may have reconnected while this one waited, or before it
+  // came here. An alive flag alone proves nothing: the heartbeat raises it.
+  if (server_alive_.load(std::memory_order_acquire) &&
+      (GetConnectedGeneration() != sent_generation ||
+       reconnects_.load(std::memory_order_acquire) != reconnects)) {
+    return true;
+  }
+  if (!ReconnectLocked(start, max_sec)) return false;
+  reconnects_.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
 
@@ -5324,8 +5384,12 @@ void IpcManager::StopShmServerSendThread() {
 
 void IpcManager::HeartbeatThread() {
   while (heartbeat_running_.load()) {
-    bool alive = IsServerAlive();
-    server_alive_.store(alive, std::memory_order_release);
+    const u64 generation = GetConnectedGeneration();
+    const bool alive = IsServerAlive();
+    // The answer is about the runtime of before; a reconnect overtook it.
+    if (generation == GetConnectedGeneration()) {
+      server_alive_.store(alive, std::memory_order_release);
+    }
     // ClientFinalize clears heartbeat_running_ and notifies, so the join that
     // follows returns at once instead of waiting out the probe interval.
     std::unique_lock<std::mutex> lk(g_heartbeat_mtx);

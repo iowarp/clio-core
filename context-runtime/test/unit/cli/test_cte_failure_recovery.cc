@@ -276,7 +276,10 @@ TEST_CASE("CorruptRestore - corrupt snapshot and WAL do not kill the daemon",
   const std::string log = Slurp((work_dir / "daemon.log").string());
   INFO("daemon log tail: " << clio::run::test::RuntimeServer::LogTail());
   REQUIRE(log.find("is corrupt") != std::string::npos);
-  REQUIRE(log.find("metadata restore") != std::string::npos);
+  // The WAL record that cannot decode ends its shard at load (#1616): it is
+  // reported and cut, and the records before it are kept.
+  REQUIRE(log.find("a record does not decode") != std::string::npos);
+  REQUIRE(log.find("CutBadTail") != std::string::npos);
 
   REQUIRE(RunCliTimed({"stop", "--grace-period", "2000"}, 90) == 0);
   WaitForExit(server2);

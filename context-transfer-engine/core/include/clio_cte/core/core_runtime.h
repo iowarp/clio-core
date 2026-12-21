@@ -1720,6 +1720,17 @@ private:
    */
   void ReplayTransactionLogs();
 
+  /**
+   * Apply one WAL record during replay (dispatch on its type).
+   * @param rec the record
+   * @param max_minor highest tag minor seen so far
+   * @param tags_replayed count of tag records applied
+   * @param blobs_replayed count of blob records applied
+   */
+  void ApplyWalRecord(const WalRecord &rec, clio::run::u32 &max_minor,
+                      clio::run::u32 &tags_replayed,
+                      clio::run::u32 &blobs_replayed);
+
   /** Apply one replayed kCreateTag record; bumps max_minor/tags_replayed. */
   void ApplyWalCreateTag(const std::vector<char> &payload,
                          clio::run::u32 &max_minor,

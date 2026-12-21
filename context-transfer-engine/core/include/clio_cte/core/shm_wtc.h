@@ -73,6 +73,7 @@
 #include <vector>
 
 #include <clio_ctp/data_structures/ipc/ring_buffer.h>
+#include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/memory/backend/posix_shm_mmap.h>
 #include <clio_ctp/thread/lock/mutex.h>
 #include <clio_ctp/thread/lock/timed_mutex.h>
@@ -589,6 +590,53 @@ class View {
     return root_ != nullptr && root_->ready_.load(std::memory_order_acquire) == 1;
   }
 
+  /** How long a look at the owner stays good (ms): shorter than any runtime
+   *  needs to start, so a client leaves a dead runtime's segment before its
+   *  successor answers a request. */
+  static constexpr u64 kOwnerCheckMs = 10;
+
+  /**
+   * Name the runtime process this mapping depends on (client side).
+   * @param pid its process id
+   */
+  void SetOwner(int pid) { owner_pid_ = pid; }
+
+  /**
+   * Stop using this mapping for good: the runtime that drained the segment
+   * was replaced. Logged once.
+   */
+  void Abandon() {
+    if (owner_gone_.exchange(true, std::memory_order_acq_rel)) return;
+    HLOG(kWarning, "shm cache: the runtime (pid {}) of the mapped segment is "
+         "gone; this process goes on without the cache, through the runtime's "
+         "queues, until it connects again (remount)", owner_pid_);
+  }
+
+  /**
+   * Whether the segment lost the runtime that drains it (client side). The
+   * mapping itself outlives the runtime and looks healthy, so its owner is
+   * looked at every kOwnerCheckMs. Once gone, it stays gone.
+   * @return true when the segment must not be used any more
+   */
+  bool OwnerGone() {
+    if (owner_gone_.load(std::memory_order_acquire)) return true;
+    if (owner_pid_ <= 0) return false;
+    const u64 now = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const u64 last = owner_checked_ms_.load(std::memory_order_relaxed);
+    if (now - last < kOwnerCheckMs) return false;
+    if (!ctp::SystemInfo::IsProcessAlive(owner_pid_)) {
+      Abandon();
+      return true;
+    }
+    // After the look, not before: another thread must not trust a look that
+    // has not been taken.
+    owner_checked_ms_.store(now, std::memory_order_relaxed);
+    return false;
+  }
+
   /** Offset of the root (published in the Locator). */
   u64 RootOff() const { return root_off_; }
   /** Segment size. */
@@ -956,6 +1004,13 @@ class View {
   void InvalidateAll();
 
  private:
+  /** Client side: the runtime the segment belongs to (0: not named). */
+  int owner_pid_ = 0;
+  /** Client side: latched when that runtime is gone (Abandon). */
+  std::atomic<bool> owner_gone_{false};
+  /** Client side: when it was last seen alive (steady clock, ms). */
+  std::atomic<u64> owner_checked_ms_{0};
+
   /** Entry pointer by global slot index. */
   BlobEntry *Slot(u32 slot) const { return blobs_ + slot; }
   /** Stripe of a key hash. */

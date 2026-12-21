@@ -83,6 +83,21 @@ class Store {
    */
   int Open();
 
+  /**
+   * Which runtime the store talks to. A put that was acknowledged but not yet
+   * synced may be lost with its runtime, and the next runtime reports a clean
+   * sync. So a sync only covers puts made under the same generation.
+   * @return the runtime's generation; it changes when the runtime is replaced
+   */
+  static u64 Generation();
+
+  /**
+   * Whether the runtime the store last talked to still runs. Costs no
+   * request.
+   * @return false once its process is gone
+   */
+  static bool RuntimeAlive();
+
   // ---- items: two slots each; the newest valid slot is current ----
 
   /**

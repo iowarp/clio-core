@@ -46,6 +46,8 @@
 #include <algorithm>
 #include <cerrno>
 
+#include <clio_ctp/util/logging.h>
+
 #include "fs_internal.h"
 
 namespace clio::cte::single_fs {
@@ -95,11 +97,60 @@ int Fs::CleanStale(u64 ino, u64 from, u64 hw, u64 known_end) {
   return 0;
 }
 
+void Fs::NoteRuntime() {
+  if (Store::Generation() == data_generation_.load()) return;
+  size_t files = 0;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    const u64 generation = Store::Generation();
+    if (generation == data_generation_.load()) return;
+    const u64 synced = data_synced_.load();
+    for (auto &[ino, e] : inodes_) {
+      (void)ino;
+      if (e->rec.attr.type != kTypeFile || e->data_seq <= synced) continue;
+      e->lost_seq++;
+      e->lost_reported = false;
+      files++;
+    }
+    data_generation_.store(generation);
+  }
+  HLOG(kWarning, "single_fs {}: the runtime was restarted; unsynced data of {} "
+       "file(s) may be lost, their next fsync or close fails", opt_.name,
+       files);
+}
+
+int Fs::TakeLostLocked(InodeEnt *e, u64 *seen) {
+  if (seen == nullptr ? e->lost_seq == 0 || e->lost_reported
+                      : *seen >= e->lost_seq) {
+    return 0;
+  }
+  if (seen != nullptr) *seen = e->lost_seq;
+  e->lost_reported = true;
+  return EIO;
+}
+
+u64 Fs::SampleLost(u64 ino) {
+  std::lock_guard<NsMutex> g(mu_);
+  int rc = 0;
+  InodeEnt *e = InodeLocked(ino, &rc);
+  if (e == nullptr || e->lost_seq == 0) return 0;
+  return e->lost_reported ? e->lost_seq : e->lost_seq - 1;
+}
+
 int Fs::SyncAllData(u64 need, bool force) {
   std::lock_guard<std::mutex> g(sync_mu_);
   if (!force && need <= data_synced_.load()) return 0;  // a later sync did
-  const u64 start = data_ops_.load();
-  const int rc = store_.SyncData();
+  u64 start = 0;
+  int rc = 0;
+  for (;;) {
+    const u64 generation = Store::Generation();
+    start = data_ops_.load();
+    rc = store_.SyncData();
+    // Before data_synced_ moves: what a lost runtime held stays unsynced.
+    NoteRuntime();
+    // Replaced under the sync: what was put since may not be covered.
+    if (rc != 0 || Store::Generation() == generation) break;
+  }
   if (rc == 0) {
     if (start > data_synced_.load()) data_synced_.store(start);
     return 0;
@@ -139,8 +190,13 @@ int Fs::TrimHeld(u64 ino, u64 size, u64 hw, u64 known_end) {
     seq = e->rec.seq;
   }
   int rc = WaitDurable(seq);
-  if (rc == 0) rc = CleanStale(ino, size, hw, known_end);
-  if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
+  while (rc == 0) {
+    const u64 generation = Store::Generation();
+    rc = CleanStale(ino, size, hw, known_end);
+    if (rc == 0) rc = SyncAllData(data_ops_.fetch_add(1) + 1, false);
+    // A runtime replaced in between may have lost the deletes: again.
+    if (Store::Generation() == generation) break;
+  }
   if (rc == 0) rc = MarkTrimmed(ino, size);
   return rc;
 }
@@ -227,6 +283,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     std::unique_lock<NsMutex> g(mu_);
     ClaimFreshPages(&g, ino, off, n, &fresh);
   }
+  const u64 generation = Store::Generation();
   size_t done = 0;
   while (done < n && rc == 0) {
     const u64 cur = off + done;
@@ -263,6 +320,12 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   }
   if (e != nullptr && done > 0) {
     e->data_seq = std::max(e->data_seq, data_seq);
+    if (Store::Generation() != generation) {
+      // The runtime was replaced while the pages were put. NoteRuntime may
+      // have run before they were counted above, so say it here.
+      e->lost_seq++;
+      e->lost_reported = false;
+    }
     if (!reserved) {
       Rec r;  // mtime only: never moves the size
       r.type = kRecSize;
@@ -390,7 +453,10 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     std::lock_guard<NsMutex> g(mu_);
     int lrc = 0;
     InodeEnt *e = InodeLocked(ino, &lrc);
-    if (e != nullptr) e->data_err = 0;
+    if (e != nullptr) {
+      e->data_err = 0;
+      e->lost_reported = true;  // handles opened from here on start clean
+    }
   }
   return rc;
 }
@@ -419,7 +485,7 @@ std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
   return static_cast<std::int64_t>(done);
 }
 
-int Fs::Fsync(u64 ino) {
+int Fs::Fsync(u64 ino, u64 *seen) {
   u64 seq = 0;
   u64 data_seq = 0;
   bool file = false;
@@ -440,26 +506,41 @@ int Fs::Fsync(u64 ino) {
     // A failed flush of this file's acknowledged writes, kept since: every
     // later fsync and close reports it (#1447).
     if (e != nullptr && e->data_err != 0) rc = e->data_err;
+    // Taken last, so that another error does not use it up.
+    if (rc == 0 && e != nullptr) rc = TakeLostLocked(e, seen);
     if (rc != 0) return rc;
   }
   return WaitDurable(seq);  // every record that changed the inode
 }
 
-int Fs::Flush(u64 ino) {
+int Fs::Flush(u64 ino, u64 *seen) {
   // Not a sync, and no wait for the runtime to take buffered pages: a
   // killed daemon leaves them in the runtime's segment, which flushes them.
   // A flush that failed since (a full store) is reported here once the
   // cache has seen it, else at fsync or a later close.
-  if (store_.PendingDataError() != 0) {
-    // The data tag is shared: a sync takes the error and leaves it on every
-    // file with unsynced data, this one included if it has any.
+  bool unsynced = false;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    int rc = 0;
+    InodeEnt *e = InodeLocked(ino, &rc);
+    if (e == nullptr) return rc;
+    if (e->rec.attr.type != kTypeFile) return 0;
+    unsynced = e->data_seq > data_synced_.load();
+  }
+  // A dead runtime took unsynced data with it, and a put into its segment
+  // needed no answer, so this process may not know yet: the sync waits for
+  // the next runtime and finds out. Otherwise, the data tag is shared: a sync
+  // takes its error and leaves it on every file with unsynced data, this one
+  // included if it has any.
+  if ((unsynced && !Store::RuntimeAlive()) || store_.PendingDataError() != 0) {
     (void)SyncAllData(data_ops_.load(), /*force=*/true);
   }
+  NoteRuntime();
   std::lock_guard<NsMutex> g(mu_);
   int rc = 0;
   InodeEnt *e = InodeLocked(ino, &rc);
   if (e == nullptr) return rc;
-  return e->rec.attr.type == kTypeFile ? e->data_err : 0;
+  return e->data_err != 0 ? e->data_err : TakeLostLocked(e, seen);
 }
 
 }  // namespace clio::cte::single_fs
