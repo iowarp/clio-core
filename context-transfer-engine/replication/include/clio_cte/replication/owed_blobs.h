@@ -376,8 +376,11 @@ class OwedBlobs {
  */
 class DroppedWrites {
  public:
+  /** Tags remembered one by one unless the caller says otherwise. */
+  static constexpr size_t kDefaultLimit = 65536;
+
   /** @param limit tags remembered one by one */
-  explicit DroppedWrites(size_t limit = 1 << 16) : limit_(limit) {}
+  explicit DroppedWrites(size_t limit = kDefaultLimit) : limit_(limit) {}
   /**
    * A write was dropped.
    * @param tag the blob's tag, as a key
