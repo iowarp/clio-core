@@ -1,0 +1,24 @@
+#!/bin/bash
+# 1-node check of the extension options (2026-12-21): new codecs and replication, from benchmark/ssc_x.
+# Each composition runs sk_gvcf (small) then kg_vcf (compressible, large) once at 4 GB DRAM, Lustre behind.
+#PBS -A IOWarp
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home:flare
+#PBS -N accio_chkx
+#PBS -j oe
+#PBS -o /lus/flare/projects/IOWarp/raznaee/accio/logs/
+source $HOME/clio-core-ssc/context-transfer-engine/benchmark/ssc/aurora/env.sh
+export HERE=$REPO/context-transfer-engine/benchmark/ssc_x
+JOB=${PBS_JOBID%%.*}; OUT=$RES/ext_check_$JOB; mkdir -p $OUT
+export SSC_DRAM_GB=4 SSC_DISK_GB=48 SSC_SCALE=large SSC_DISK_DIR=$SSC_BASE/tier/chkx_$JOB; mkdir -p $SSC_DISK_DIR
+cd $HERE
+for c in dram-nocache-noidx-none dram-nocache-noidx-lz4 dram-nocache-noidx-zlib dram-nocache-noidx-brotli \
+         dram-nocache-noidx-lzma dram-nocache-noidx-bzip2 dram-nocache-noidx-none-repasync dram-nocache-noidx-none-repsync \
+         dram-nocache-noidx-lz4-repasync; do
+  t0=$(date +%s)
+  timeout 600 taskset -c 0-31 $PY run_grid.py $OUT/$c.jsonl --phases sk_gvcf,kg_vcf --repeat 1 --only $c > $OUT/$c.log 2>&1
+  echo "$c rc=$? rows=$(grep -c . $OUT/$c.jsonl 2>/dev/null) $(( $(date +%s) - t0 ))s errors=$(grep -ciE 'error|not a codec|fail' $OUT/$c.log)"
+done
+du -sh $SSC_DISK_DIR; rm -rf "${SSC_DISK_DIR:?}"
