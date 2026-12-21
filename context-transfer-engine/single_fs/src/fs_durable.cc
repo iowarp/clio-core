@@ -149,6 +149,56 @@ int Fs::Format() {
   });
 }
 
+int Fs::LoadSuper() {
+  std::vector<Super> supers;
+  Store::BadSupers bad;
+  int rc = store_.ReadSupers(&supers, &bad);
+  if (rc != 0) {
+    HLOG(kError, "single_fs {}: superblock read failed: {}", opt_.name, rc);
+    return rc;
+  }
+  if (bad.newer > 0 &&
+      (supers.empty() || bad.newer_gen > supers.front().gen)) {
+    HLOG(kError, "single_fs {}: not mounting: the superblock was written by a "
+         "newer version of clio. Mount it with that version. Nothing was "
+         "changed", opt_.name);
+    return EPROTO;
+  }
+  if (supers.empty()) {
+    bool blank = false;
+    if (bad.damaged == 0) rc = store_.IsBlank(&blank);
+    if (rc == 0 && blank) return Format();
+    HLOG(kError, "single_fs {}: not mounting: {}. Formatting would destroy "
+         "the files in this store. Nothing was changed", opt_.name,
+         rc != 0 ? "the store could not be listed"
+         : bad.damaged > 0
+             ? "no superblock copy is intact (" + std::to_string(bad.damaged) +
+                   " damaged)"
+             : std::string("the store holds data but no superblock"));
+    return EIO;
+  }
+  if (bad.damaged > 0) {
+    HLOG(kWarning, "single_fs {}: one superblock copy is damaged; using the "
+         "other (generation {})", opt_.name, supers.front().gen);
+  }
+  committed_ = supers.front();
+  if (committed_.layout > kLayoutSharedData) {
+    HLOG(kError, "single_fs {}: not mounting: this store has layout {}, newer "
+         "than this version knows ({}). Mount it with the version that wrote "
+         "it. Nothing was changed", opt_.name, committed_.layout,
+         kLayoutSharedData);
+    return EPROTO;
+  }
+  if (committed_.layout != kLayoutSharedData) {
+    HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
+         "with one data tag per file (layout {}); this version keeps file data "
+         "in one shared tag and cannot read it. Copy the files out with the "
+         "older version. Nothing was changed", opt_.name, committed_.layout);
+    return EPROTO;
+  }
+  return 0;
+}
+
 int Fs::Mount() {
   if (mounted_) return 0;
   int rc = store_.Open();
@@ -156,24 +206,8 @@ int Fs::Mount() {
     HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
     return rc;
   }
-  std::vector<Super> supers;
-  rc = store_.ReadSupers(&supers);
-  if (rc != 0) {
-    HLOG(kError, "single_fs {}: superblock read failed: {}", opt_.name, rc);
-    return rc;
-  }
-  if (supers.empty()) {
-    rc = Format();
-    if (rc != 0) return rc;
-  } else {
-    committed_ = supers.front();
-  }
-  if (committed_.layout != kLayoutSharedData) {
-    HLOG(kError, "single_fs {}: formatted with one data tag per file (layout "
-         "{}); this version keeps file data in one shared tag: reformat",
-         opt_.name, committed_.layout);
-    return EPROTO;
-  }
+  rc = LoadSuper();
+  if (rc != 0) return rc;
   data_generation_ = Store::Generation();
   unclean_ = committed_.clean == 0;
   crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);

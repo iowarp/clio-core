@@ -295,17 +295,47 @@ int Store::SyncIsDeferred(u32 *deferred) {
 
 int Store::SyncJournal() { return SyncTag(journal_); }
 
-int Store::ReadSupers(std::vector<Super> *out) {
+int Store::ReadSupers(std::vector<Super> *out, BadSupers *bad) {
   out->clear();
+  BadSupers found;
   for (u32 s = 0; s < 2; ++s) {
     std::string blob;
     const int rc = ReadBlob(meta_, "super." + std::to_string(s), &blob);
     if (rc == EIO) return EIO;
     Super sb;
-    if (rc == 0 && DecodeSuper(blob, &sb)) out->push_back(sb);
+    if (rc != 0) continue;  // no such copy
+    switch (DecodeSuper(blob, &sb)) {
+      case SuperState::kValid:
+        out->push_back(sb);
+        break;
+      case SuperState::kDamaged:
+        found.damaged++;
+        break;
+      case SuperState::kNewer:
+        found.newer++;
+        found.newer_gen = std::max(found.newer_gen, sb.gen);
+        break;
+    }
   }
+  if (bad != nullptr) *bad = found;
   std::sort(out->begin(), out->end(),
             [](const Super &a, const Super &b) { return a.gen > b.gen; });
+  return 0;
+}
+
+int Store::IsBlank(bool *blank) {
+  *blank = false;
+  for (const core::TagId &tag : {meta_, journal_, data_}) {
+    auto f = core_.AsyncGetContainedBlobs(tag, PoolQuery::Local());
+    f.Wait();
+    if (f->GetReturnCode() != 0) return EIO;
+    for (const std::string &name : f->blob_names_) {
+      const bool root = tag == meta_ && (name == InodeName(kRootIno, 0) ||
+                                         name == BlockName(kRootIno, 0, 0));
+      if (!root) return 0;
+    }
+  }
+  *blank = true;
   return 0;
 }
 
