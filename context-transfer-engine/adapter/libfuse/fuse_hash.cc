@@ -3845,6 +3845,29 @@ int RunLoopMt(int clone_fd, unsigned max_threads) {
   return fuse_session_loop_mt(g_se, &config);
 }
 
+/**
+ * Give the kernel the root's attributes before the mount is used (#1625).
+ * A fresh mount's root carries only its type (mode 040000, no permission
+ * bits) until a getattr reply is applied, and the kernel drops a getattr
+ * reply when an invalidation of the same inode lands while it is in flight:
+ * a revoke on the lease poll thread can do exactly that. Under
+ * default_permissions the first path walk through such a root then fails
+ * EACCES, once, without the kernel asking again. Every later drop keeps the
+ * attributes already applied, so once access() through the root succeeds
+ * the race is harmless. Runs on its own thread while the loop serves.
+ * @param mnt the mountpoint
+ */
+void PrimeRootAttrs(std::string mnt) {
+  constexpr int kTries = 3000;  // 10 ms apart: 30 s
+  for (int i = 0; i < kTries; ++i) {
+    if (access(mnt.c_str(), X_OK) == 0) return;
+    if (errno != EACCES) break;  // unmounted or dead: nothing to prime
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::fprintf(stderr, "clio_cte_fuse: the root's attributes did not reach "
+               "the kernel: %s\n", std::strerror(errno));
+}
+
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions) {
   return MainWithHooks(argc, argv, max_threads, default_permissions,
@@ -3879,6 +3902,9 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   if (g_se != nullptr && fuse_set_signal_handlers(g_se) == 0) {
     if (fuse_session_mount(g_se, opts.mountpoint) == 0) {
       fuse_daemonize(opts.foreground);
+      if (default_permissions) {
+        std::thread(PrimeRootAttrs, std::string(opts.mountpoint)).detach();
+      }
       rc = opts.singlethread ? fuse_session_loop(g_se)
                              : RunLoopMt(opts.clone_fd, max_threads);
       fuse_session_unmount(g_se);
