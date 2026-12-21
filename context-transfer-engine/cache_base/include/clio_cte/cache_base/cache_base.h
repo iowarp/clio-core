@@ -243,6 +243,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 containers_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
     clio::run::u64 liveness_age_ns_ = ~0ull;
+    std::vector<clio::run::u64> dropped_ids_;
   };
   /** One volatile copy this owner keeps (always the whole blob). */
   struct Entry {
@@ -251,6 +252,13 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 size_ = 0;      ///< logical size of the copy
     std::vector<Extent> dirty_;    ///< ranges newer than persistent
     clio::run::u64 last_ns_ = 0;   ///< LRU
+    clio::run::u64 written_ns_ = 0;  ///< last write to dirty_ (steady clock)
+    /** @return the context to write dirty_ to persistent with */
+    core::Context FlushCtx() const {
+      core::Context ctx;
+      ctx.written_at_ns_ = written_ns_;
+      return ctx;
+    }
   };
 
   /**
@@ -440,6 +448,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     TagId tag_;
     std::string name_;
     Extent ext_;
+    core::Context ctx_;  ///< when it was written (Entry::FlushCtx)
     ctp::ipc::FullPtr<char> buf_;
     clio::run::u32 owner_ = 0;  ///< the blob's owner (where it lands)
     clio::run::Future<core::GetBlobTask> get_;
@@ -578,6 +587,9 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *         draining state, dirty and cached totals and every counter
    */
   std::string PackStats();
+  /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
+   *  so a flush comes later than changes made elsewhere. */
+  clio::run::TaskResume TestHoldFlush();
   /**
    * Flush blobs through a window of ranges in flight (see FlushAll). Blobs
    * another container owns (FlushKey::foreign_) land on their owner; the
@@ -624,6 +636,15 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * -- and are sent on to the owner, which holds the blob's only copy.
    */
   clio::run::u32 OwnerOf(const TagId &tag, const std::string &name);
+  /**
+   * Whether this container has a blob only while its owner is down. Writes
+   * to it are never buffered here: buffered, they would land on the owner
+   * after its return as if made then, over what it took in since (#1592).
+   * Written through, they are handed back as changes of their own time.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   */
+  bool StandsIn(const TagId &tag, const std::string &name);
   /**
    * Write a put through: into persistent here when this container owns the
    * blob, else to its owner.

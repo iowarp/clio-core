@@ -2230,6 +2230,14 @@ struct Context {
    */
   clio::run::u64 generation_;
 
+  /**
+   * When these bytes were written (steady clock, ns), set by a write-back
+   * cache that flushes them later; 0: now. The replication layer needs it to
+   * order them against changes made on a stand-in meanwhile (#1592). Means
+   * nothing to another node, so it is not serialized.
+   */
+  clio::run::u64 written_at_ns_;
+
   int dynamic_compress_;  // kCompressSkip / kCompressStatic / kCompressDynamic
   int compress_lib_;      // The compression library to apply (0-10)
   int compress_preset_;   // Compression preset: 1=FAST, 2=BALANCED, 3=BEST
@@ -2270,6 +2278,7 @@ struct Context {
         op_flags_(0),
         fault_params_{},
         generation_(0),
+        written_at_ns_(0),
         dynamic_compress_(0),
         compress_lib_(0),
         compress_preset_(2),
@@ -6406,6 +6415,10 @@ struct SyncTagTask : public clio::run::Task {
    *  time minus this, which can only make the change look later) instead
    *  of comparing another node's wall clock with its own (#1494). */
   OUT clio::run::u64 liveness_age_ns_;
+  /** One id per container that ever dropped an acknowledged write of this
+   *  tag, naming its latest such drop. An fsync that sees an id for the
+   *  first time must fail (#1592). Empty unless that happened. */
+  OUT std::vector<clio::run::u64> dropped_ids_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6455,7 +6468,7 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_);
+       liveness_age_ns_, dropped_ids_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6470,6 +6483,7 @@ struct SyncTagTask : public clio::run::Task {
     containers_ = other->containers_;
     liveness_change_ns_ = other->liveness_change_ns_;
     liveness_age_ns_ = other->liveness_age_ns_;
+    dropped_ids_ = other->dropped_ids_;
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
@@ -6487,6 +6501,8 @@ struct SyncTagTask : public clio::run::Task {
     if (replica->liveness_age_ns_ < liveness_age_ns_) {
       liveness_age_ns_ = replica->liveness_age_ns_;
     }
+    dropped_ids_.insert(dropped_ids_.end(), replica->dropped_ids_.begin(),
+                        replica->dropped_ids_.end());
     // This runtime may have learned only from this very reply that its
     // sender restarted, after every container (the sender included, which
     // knows nothing of its old process) had stamped its answer.

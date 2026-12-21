@@ -54,6 +54,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // stand-in holds the only copy of what was written during an outage.
   if (NumContainers() > 1) {
     OpenHandoffLog();
+    OpenOwnerLog();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -271,6 +272,13 @@ clio::run::TaskResume Runtime::SyncTag(
   }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kSyncTag,
                               task.template Cast<clio::run::Task>()));
+  // What a restart must not undo is as durable as the bytes (#1592).
+  if (!SyncChangeLogs()) {
+    task->SetReturnCode(clio::cte::core::kSyncIoRc);
+  }
+  // The caches above flushed before this ran, so their drops are in.
+  const clio::run::u64 dropped = DroppedId(task->tag_id_);
+  if (dropped != 0) task->dropped_ids_.push_back(dropped);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

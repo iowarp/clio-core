@@ -34,6 +34,7 @@
 #ifndef CLIO_CTE_REPLICATION_OWED_BLOBS_H_
 #define CLIO_CTE_REPLICATION_OWED_BLOBS_H_
 
+#include <clio_cte/replication/change_id.h>
 #include <clio_runtime/types.h>
 
 #include <chrono>
@@ -57,12 +58,14 @@ struct OwedList {
     /** Age of the change (ns) on the stand-in's clock, +1; 0 unknown. An
      *  age, not a time: node clocks differ by seconds. */
     clio::run::u64 age_plus_one_ = 0;
-    /** When the change was made, on the reader's clock (Answer; not sent). */
-    clio::run::u64 at_ns_ = 0;
+    ChangeId id_;        ///< which change it is
+    bool meta_ = false;  ///< the filesystem's own metadata: never held for
   };
   std::unordered_map<std::string, Blob> blobs_;
   /** Containers seen standing in for the owner during its last absence. */
   std::set<clio::run::u32> stood_in_;
+  /** The sender holds the owner dead now, so it may still take changes. */
+  bool holds_dead_ = false;
 
   /** @return the wire form (HandoffPullTask::owed_) */
   std::string Encode() const;
@@ -70,15 +73,21 @@ struct OwedList {
    * Parse Encode()'s output.
    * @param s wire form
    * @param out receives the list
-   * @return false if s is malformed
+   * @return false if s is malformed, or from a node running another version
    */
   static bool Decode(const std::string &s, OwedList *out);
 };
 
 /**
  * The owner's side of a rejoin (#1564): which peers have said what they
- * changed in its absence, and which blobs have still not come back. Holds no
- * lock and sends nothing, so its rules can be tested alone.
+ * changed in its absence, which blobs have still not come back, and which
+ * changes must not land any more because the owner has changed the blob since
+ * (#1592). Holds no lock and sends nothing, so its rules can be tested alone.
+ *
+ * A stand-in's change is placed in time without comparing clocks. It reports
+ * the change's age, and the owner knows when it asked and when the answer
+ * came, so the change was made between (asked - age) and (answered - age).
+ * Once the owner has decided against a change it remembers the change's id.
  */
 class OwedBlobs {
  public:
@@ -103,15 +112,37 @@ class OwedBlobs {
   void Begin(clio::run::u64 seq, const std::vector<clio::run::u32> &peers,
              Clock::time_point now, bool fresh);
   /**
-   * Record a peer's answer.
+   * Record a peer's answer. Changes surely older than the owner's own are
+   * void: they are dropped from what is owed. An answer to a question from
+   * before this round only helps to judge changes.
    * @param peer the container that answered
    * @param list what it still owes
-   * @param wall_ns this node's wall clock
+   * @param asked when the question was sent
+   * @param answered when the answer was seen
+   * @return the changes this voided, to be logged
    */
-  void Answer(clio::run::u32 peer, OwedList list, clio::run::u64 wall_ns);
+  std::vector<std::pair<std::string, ChangeId>> Answer(
+      clio::run::u32 peer, const OwedList &list, SteadyNs asked,
+      SteadyNs answered);
   /** @return true if `peer` should be asked: it has not answered this
    *  round, or still owed something when it last did */
   bool MustAsk(clio::run::u32 peer) const;
+  /** @return true if `peer` should be asked although no round needs it: it
+   *  may owe something from an earlier absence, or marks can be pruned */
+  bool WantAsk(clio::run::u32 peer) const;
+  /** These peers may still owe something: the owner has just restarted, a
+   *  round ended without their answer, or they are out of reach and may hold
+   *  this owner dead. Until each has said it owes nothing, the owner logs its
+   *  changes. */
+  void Unsettle(const std::vector<clio::run::u32> &peers) {
+    unsettled_.insert(peers.begin(), peers.end());
+  }
+  /** @return whether `peer` may still owe something */
+  bool Unsettled(clio::run::u32 peer) const {
+    return unsettled_.count(peer) != 0;
+  }
+  /** @return whether any peer may still owe something */
+  bool Unsettled() const { return !unsettled_.empty() || !voided_.empty(); }
   /**
    * Whether every list that matters is in. A peer that is down counts only
    * if another peer saw it stand in: one that was already down when this
@@ -133,7 +164,10 @@ class OwedBlobs {
     return missing->empty();
   }
   /** Stop waiting for a peer's list in this round. */
-  void GiveUp(clio::run::u32 peer) { peers_[peer].given_up_ = true; }
+  void GiveUp(clio::run::u32 peer) {
+    peers_[peer].given_up_ = true;
+    unsettled_.insert(peer);
+  }
   /**
    * @param key blob key
    * @param lists_in ListsIn()'s answer
@@ -157,28 +191,30 @@ class OwedBlobs {
    */
   bool Replaces(const std::string &key, clio::run::u64 off,
                 clio::run::u64 size, clio::run::u64 have) const;
+  /** What the owner must log about one of its changes. */
+  struct Logged {
+    bool needed_ = false;
+    std::vector<ChangeId> voided_;
+  };
   /**
-   * The owner replaced or deleted the blob: it is no longer owed, and a
-   * hand-back of that change must not land however late it comes. Only for
-   * an operation that succeeded: until then the stand-in's copy may be the
-   * only one left (see BeginReplace).
+   * The owner changed the blob. Every stand-in's change of it known to be
+   * older is void: no longer owed, and refused however late it comes. Only
+   * for an operation that succeeded: until then the stand-in's copy may be
+   * the only one left (see BeginReplace).
    * @param key blob key
-   * @param wall_ns this node's wall clock when the operation was let through;
-   *        a change listed since then stays owed
+   * @param began when the operation started: a stand-in's change made while
+   *        it ran stays owed
+   * @param gen log generation (every change is logged); 0: no log needed
+   * @return what to log, if anything can still be owed
    */
-  void Supersede(const std::string &key, clio::run::u64 wall_ns);
+  Logged Changed(const std::string &key, SteadyNs began, clio::run::u64 gen);
   /**
    * An operation of the owner that replaces the blob whole starts. The blob
    * stays owed, and pushes of it are put off, until EndReplace.
    */
   void BeginReplace(const std::string &key) { ++replacing_[key]; }
-  /**
-   * @param key blob key
-   * @param ok the operation succeeded: Supersede. Otherwise the blob is
-   *        still owed and the next push may land.
-   * @param began_ns wall clock at BeginReplace
-   */
-  void EndReplace(const std::string &key, bool ok, clio::run::u64 began_ns);
+  /** The operation ended. If it succeeded, Changed() came first. */
+  void EndReplace(const std::string &key);
   /** @return whether an operation replacing the blob is running */
   bool Replacing(const std::string &key) const {
     return replacing_.count(key) != 0;
@@ -209,17 +245,70 @@ class OwedBlobs {
     }
     return lists_in;
   }
-  /** Nothing is owed any more: forget hand-backs that finished. */
-  void ForgetLandings();
+  /** Nothing is owed any more: the round is over. */
+  void EndRound();
+  /** Whether a stand-in's change may land here. */
+  enum class Judgement {
+    kLand,   ///< the owner has not changed the blob since
+    kStale,  ///< the owner's copy is newer, or the change is already settled
+    kAsk,    ///< cannot tell yet: ask its maker for a fresh list
+  };
   /**
    * @param key blob key
-   * @param age_plus_one the stand-in's change, as in OwedList::Blob. A
-   *        change after the owner's (a later absence) is not superseded.
-   * @param wall_ns this node's wall clock
-   * @return true if a hand-back of that change must be refused
+   * @param id the change
+   * @param age_plus_one its age when it was sent, as in OwedList::Blob
+   * @param received when it arrived here
+   * @param lo receives the earliest it can have been made
+   * @param hi receives the latest it can have been made
    */
-  bool Superseded(const std::string &key, clio::run::u64 age_plus_one,
-                  clio::run::u64 wall_ns) const;
+  Judgement Judge(const std::string &key, const ChangeId &id,
+                  clio::run::u64 age_plus_one, SteadyNs received, SteadyNs *lo,
+                  SteadyNs *hi) const;
+  /** A stand-in's change, made no earlier than `at`, is being applied. */
+  void NoteLanded(const std::string &key, SteadyNs at) { landed_[key] = at; }
+  /**
+   * Whether a stand-in changed the blob after the owner did.
+   * @param key blob key
+   * @param written when the owner took the write it is about to apply
+   * @return true if a change still owed, or already handed back, is surely
+   *         newer
+   */
+  bool NewerThan(const std::string &key, SteadyNs written) const;
+  /** @return when the owner last changed the blob, or 0 */
+  SteadyNs ChangedAt(const std::string &key) const;
+  /** Decide against a change that could not be placed in time. */
+  void Void(const std::string &key, const ChangeId &id);
+  /**
+   * Forget changes of the owner that no peer's list names. Possible once
+   * every peer has answered a question sent after PruneFrom() was set.
+   * @param peers every other container
+   */
+  void Prune(const std::vector<clio::run::u32> &peers);
+  /** Set the number of marks above which pruning starts (tests). */
+  void SetPruneAt(size_t n) { prune_min_ = prune_at_ = n; }
+  size_t Marks() const { return marks_.size(); }
+
+  /** Take back a logged change of the owner after a restart. */
+  void Restore(const std::string &key, SteadyNs at, clio::run::u64 gen,
+               const std::vector<ChangeId> &voided);
+  /**
+   * Visit everything the log must hold: each mark logged in generation
+   * `gen`, then the voided changes.
+   * @param gen log generation
+   * @param fn called with (key, time of the owner's change, voided ids)
+   */
+  template <typename FnT>
+  void ForEachLogged(clio::run::u64 gen, const FnT &fn) const {
+    for (const auto &m : marks_) {
+      if (m.second.gen_ == gen) {
+        fn(m.first, m.second.at_, std::vector<ChangeId>());
+      }
+    }
+    for (const auto &v : voided_) {
+      fn(v.second.key_, ChangedAt(v.second.key_),
+         std::vector<ChangeId>{v.first});
+    }
+  }
   /** @return blobs still owed */
   size_t Pending() const;
   clio::run::u64 Seq() const { return seq_; }
@@ -231,16 +320,85 @@ class OwedBlobs {
     bool given_up_ = false;
     OwedList list_;
   };
+  /** One change in a peer's last list, and when it was made. */
+  struct Seen {
+    ChangeId id_;
+    SteadyNs lo_ = 0;  ///< not before
+    SteadyNs hi_ = 0;  ///< not after
+  };
+  struct SeenList {
+    SteadyNs asked_ = 0;
+    std::unordered_map<std::string, Seen> blobs_;
+  };
+  /** The owner's last change of a blob. */
+  struct Mark {
+    SteadyNs at_ = 0;         ///< when that operation started
+    clio::run::u64 gen_ = 0;  ///< log generation it is logged in; 0: none
+  };
+  struct Voided {
+    std::string key_;
+    SteadyNs made_ = 0;  ///< when it was voided
+  };
+  /** @return the owner's change against a stand-in's of [lo, hi] */
+  Judgement Compare(const std::string &key, const ChangeId &id, SteadyNs lo,
+                    SteadyNs hi) const;
+
   std::map<clio::run::u32, Peer> peers_;
+  std::map<clio::run::u32, SeenList> seen_;  ///< kept between rounds
+  std::set<clio::run::u32> unsettled_;
   std::set<clio::run::u32> stood_in_;
-  /** Blob key -> wall time (ns) the owner replaced or deleted it. */
-  std::unordered_map<std::string, clio::run::u64> superseded_;
+  std::unordered_map<std::string, Mark> marks_;
+  std::unordered_map<ChangeId, Voided, ChangeIdHash> voided_;
+  /** Hand-backs applied since the round before this one began: when they were
+   *  made. A cache above may still flush an older write of the blob. */
+  std::unordered_map<std::string, SteadyNs> landed_;
+  std::unordered_map<std::string, SteadyNs> landed_before_;
+  /** Voided changes per container that made them. */
+  std::map<clio::run::u32, size_t> voided_by_;
+  size_t prune_min_ = 65536;
+  size_t prune_at_ = 65536;
+  SteadyNs prune_from_ = 0;  ///< marks older than this may go; 0: none
   /** Blob key -> operations replacing it now. */
   std::unordered_map<std::string, clio::run::u32> replacing_;
   /** Blob key -> pushes being applied now; 0 between two of them. */
   std::unordered_map<std::string, clio::run::u32> landing_;
   clio::run::u64 seq_ = 0;
   Clock::time_point started_{};
+  bool open_ = false;       ///< a round is running
+  SteadyNs round_at_ = 0;   ///< when its questions could first be sent
+};
+
+/**
+ * Files that lost an acknowledged write here: a cache had buffered it, and by
+ * its flush a stand-in had changed the blob (#1592). Every fsync asks, so a
+ * node whose client has not seen a file's latest drop yet fails that fsync.
+ * Holds no lock.
+ */
+class DroppedWrites {
+ public:
+  /** Tags remembered one by one unless the caller says otherwise. */
+  static constexpr size_t kDefaultLimit = 65536;
+
+  /** @param limit tags remembered one by one */
+  explicit DroppedWrites(size_t limit = kDefaultLimit) : limit_(limit) {}
+  /**
+   * A write was dropped.
+   * @param tag the blob's tag, as a key
+   * @param container this container: ids differ between nodes
+   */
+  void Note(const std::string &tag, clio::run::u32 container);
+  /**
+   * @param tag the tag, as a key
+   * @return the id of its latest drop, or 0. Past the limit every tag has
+   *         one: a false report is better than a missing one.
+   */
+  clio::run::u64 Latest(const std::string &tag) const;
+
+ private:
+  size_t limit_;
+  std::unordered_map<std::string, clio::run::u64> latest_;
+  clio::run::u64 all_ = 0;  ///< id for every tag not in latest_
+  clio::run::u64 made_ = 0;
 };
 
 /** OwedBlobs and its lock. Shared, so that an operation still running when
@@ -248,41 +406,42 @@ class OwedBlobs {
 struct OwedState {
   std::mutex mu_;
   OwedBlobs blobs_;  ///< mu_
+  DroppedWrites drops_;  ///< mu_
 };
 
 /**
- * One running operation's mark on an owed blob. Lives in the operation's
- * frame: however that ends -- an error, a cancelled task -- the mark goes,
- * and the blob counts as replaced only if Succeed() was reached.
+ * One running operation's hold on a blob. Lives in the operation's frame:
+ * however that ends -- an error, a cancelled task -- the hold goes, and the
+ * blob counts as changed only if OwedBlobs::Changed() was reached.
  */
 class OwedHold {
  public:
   OwedHold() = default;
   OwedHold(const OwedHold &) = delete;
   OwedHold &operator=(const OwedHold &) = delete;
-  ~OwedHold() { End(false); }
+  ~OwedHold() { End(); }
   /**
-   * The operation replaces the blob whole (state->mu_ held).
+   * The operation changes the blob (state->mu_ held): pushes of it wait.
    * @param state the container's state
    * @param key blob key
-   * @param wall_ns this node's wall clock
+   * @param whole it replaces the blob whole, so nothing has to land first
    */
-  void ReplaceLocked(const std::shared_ptr<OwedState> &state,
-                     const std::string &key, clio::run::u64 wall_ns);
+  void ChangeLocked(const std::shared_ptr<OwedState> &state,
+                    const std::string &key, bool whole);
   /** The operation applies a hand-back push (state->mu_ held). */
   void LandLocked(const std::shared_ptr<OwedState> &state,
                   const std::string &key);
   /** @return whether the operation is replacing an owed blob */
-  bool Replacing() const { return state_ != nullptr && !landing_; }
-  /** The operation succeeded. Without a mark, does nothing. */
-  void Succeed() { End(true); }
+  bool Replacing() const { return state_ != nullptr && whole_; }
+  bool Armed() const { return state_ != nullptr; }
+  /** End the hold. Without one, does nothing. */
+  void End();
 
  private:
-  void End(bool ok);
-  std::shared_ptr<OwedState> state_;  ///< null: no mark
+  std::shared_ptr<OwedState> state_;  ///< null: no hold
   std::string key_;
-  clio::run::u64 began_ns_ = 0;
   bool landing_ = false;
+  bool whole_ = false;
 };
 
 }  // namespace clio::cte::replication

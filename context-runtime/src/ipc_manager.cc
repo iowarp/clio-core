@@ -2237,6 +2237,43 @@ u64 IpcManager::NsSincePong(u64 node_id) const {
   return now > last ? now - last : 0;
 }
 
+double IpcManager::ProbeSilenceSec() {
+  static const double v = [] {
+    const char *e = std::getenv("CLIO_PROBE_SILENCE_S");
+    const double d = e != nullptr ? std::strtod(e, nullptr) : 0.0;
+    return d > 0.0 ? d : 30.0;
+  }();
+  return v;
+}
+
+/** Controls of the #1592 tests, CLIO_TEST_PEER_LEASE: "off": assume no peer
+ *  ever gives this node up; "pings": an answered ping alone proves it. */
+static std::string TestPeerLease() {
+  const char *e = std::getenv("CLIO_TEST_PEER_LEASE");
+  return e != nullptr ? e : "";
+}
+
+void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  u64 v[3] = {0, PeerLease::kUnknown, 0};
+  for (u64 &x : v) {
+    char *end = nullptr;
+    const u64 n = std::strtoull(text, &end, 10);
+    if (end == text) break;
+    x = n;
+    text = end;
+  }
+  static const std::string test = TestPeerLease();
+  if (test == "off") return;
+  if (test == "pings") v[1] = 0;
+  if (!peer_lease_.Renew(peer, v[0], v[1], v[2])) {
+    HLOG_EVERY_N(kError, 120, "control channel: node {} declares a silent "
+         "peer dead after {} ms, this node after {} ms (0: an older build). "
+         "CLIO_PROBE_SILENCE_S must be the same on every node", node,
+         v[2] / 1e6, ProbeSilenceSec() * 1e3);
+  }
+}
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2250,7 +2287,9 @@ void IpcManager::StopControlChannel() {
 
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
-  // traffic. Frames: ping = "P<node_id>", pong = "Q<node_id>".
+  // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
+  // <that time> <ns since the sender had a pong from the receiver> <its
+  // silence limit in ns>".
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2272,6 +2311,9 @@ void IpcManager::ControlChannelLoop() {
   }
   const u64 self = GetNodeId();
   std::vector<std::pair<u64, void *>> dealers;
+  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
+  static const bool keep_pings =  // test hook: the partition hook spares them
+      std::getenv("CLIO_TEST_PARTITION_KEEP_PINGS") != nullptr;
   auto now_ns = [] {
     return static_cast<u64>(
         std::chrono::steady_clock::now().time_since_epoch().count());
@@ -2295,13 +2337,20 @@ void IpcManager::ControlChannelLoop() {
         zmq_connect(d, p.second.c_str());
         dealers.emplace_back(p.first, d);
       }
+      if (!GetNodeIds().empty()) {
+        peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers.size(),
+                          silence);
+      }
     }
     const u64 t = now_ns();
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
-      const std::string ping = "P" + std::to_string(self);
+      const std::string ping =
+          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
       for (auto &d : dealers) {
-        if (Run2RunTestPartitioned(static_cast<u32>(d.first))) continue;
+        if (!keep_pings && Run2RunTestPartitioned(static_cast<u32>(d.first))) {
+          continue;
+        }
         zmq_send(d.second, ping.data(), ping.size(), ZMQ_DONTWAIT);
       }
     }
@@ -2321,21 +2370,31 @@ void IpcManager::ControlChannelLoop() {
         int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
         if (n <= 1 || buf[0] != 'P') continue;
         buf[n] = '\0';
-        const u64 from = std::strtoull(buf + 1, nullptr, 10);
+        char *sent = nullptr;
+        const u64 from = std::strtoull(buf + 1, &sent, 10);
         if (Run2RunTestPartitioned(static_cast<u32>(from))) continue;
-        const std::string pong = "Q" + std::to_string(self);
+        const u64 silent =
+            IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
+        const std::string pong = "Q" + std::to_string(self) + sent + " " +
+                                 std::to_string(silent) + " " +
+                                 std::to_string(silence);
         zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
         zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
       }
     }
     for (size_t i = 0; i < dealers.size(); ++i) {
       if (!(items[i + 1].revents & ZMQ_POLLIN)) continue;
-      char buf[64];
-      while (zmq_recv(dealers[i].second, buf, sizeof(buf), ZMQ_DONTWAIT) >
-             0) {
+      char buf[128];
+      int n = 0;
+      while ((n = zmq_recv(dealers[i].second, buf, sizeof(buf) - 1,
+                           ZMQ_DONTWAIT)) > 0) {
+        buf[std::min<int>(n, sizeof(buf) - 1)] = '\0';
         if (buf[0] == 'Q' && dealers[i].first < kHeardSlots) {
           last_pong_ns_[dealers[i].first].store(now_ns(),
                                                 std::memory_order_relaxed);
+          char *rest = nullptr;
+          std::strtoull(buf + 1, &rest, 10);
+          TakePong(dealers[i].first, i, rest);
         }
       }
     }

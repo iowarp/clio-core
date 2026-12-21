@@ -496,6 +496,7 @@ clio::run::TaskResume Runtime::SyncTag(
   CLIO_TASK_BODY_BEGIN
   clio::run::u32 sticky = 0;
   std::set<clio::run::u32> homes;
+  std::vector<clio::run::u64> dropped;  // seen by the homes' syncs
   if (view_.Ready()) {
     const clio::run::u64 target = BarrierTarget();
     while (!view_.FlushedThrough(target)) {
@@ -535,10 +536,16 @@ clio::run::TaskResume Runtime::SyncTag(
       CLIO_CO_AWAIT(f);
       clio::run::u32 rc = f.get() == nullptr ? 1 : f->GetReturnCode();
       if (rc != 0 && sticky == 0) sticky = rc;
+      if (f.get() != nullptr) {
+        dropped.insert(dropped.end(), f->dropped_ids_.begin(),
+                       f->dropped_ids_.end());
+      }
     }
   }
   CLIO_CO_AWAIT(ForwardToCore(Method::kSyncTag,
                               task.template Cast<clio::run::Task>()));
+  task->dropped_ids_.insert(task->dropped_ids_.end(), dropped.begin(),
+                            dropped.end());
   if (sticky != 0 && task->GetReturnCode() == 0) {
     task->SetReturnCode(sticky);  // an earlier buffered write failed
   }

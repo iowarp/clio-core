@@ -125,6 +125,12 @@ set(WORKER_RESERVATION_TEST_SOURCES
   test_worker_reservation.cc
 )
 
+# Peer lease test executable (issue #1592; needs no runtime)
+set(PEER_LEASE_TEST_TARGET clio_run_peer_lease_tests)
+set(PEER_LEASE_TEST_SOURCES
+  test_peer_lease.cc
+)
+
 # Bdev AllocPolicy test executable (pure host: no server, no IPC, no GPU)
 set(BDEV_ALLOC_POLICY_TEST_TARGET clio_run_bdev_alloc_policy_tests)
 set(BDEV_ALLOC_POLICY_TEST_SOURCES
@@ -803,6 +809,25 @@ set_target_properties(${WORKER_RESERVATION_TEST_TARGET} PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
+add_executable(${PEER_LEASE_TEST_TARGET} ${PEER_LEASE_TEST_SOURCES})
+
+target_include_directories(${PEER_LEASE_TEST_TARGET} PRIVATE
+  ${CLIO_RUN_ROOT}/include
+  ${CLIO_RUN_ROOT}/test  # For simple_test.h
+)
+
+target_link_libraries(${PEER_LEASE_TEST_TARGET}
+  clio_run_cxx                # Main CLIO Runtime library
+  ctp::cxx                    # ClioCtp library
+  ${CMAKE_THREAD_LIBS_INIT}   # Threading support
+)
+
+set_target_properties(${PEER_LEASE_TEST_TARGET} PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+
 # Create Bdev AllocPolicy test executable.
 # Exercises CreateParams (serialization + YAML `alloc:` parsing) and drives
 # MemBdevTransport directly, so it needs no runtime server and no GPU.
@@ -1384,6 +1409,16 @@ if(CLIO_CORE_ENABLE_TESTS)
     TIMEOUT 60
   )
 
+  add_test(
+    NAME cr_peer_lease_tests
+    COMMAND ${PEER_LEASE_TEST_TARGET}
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_peer_lease_tests PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 60
+  )
+
   # Bdev AllocPolicy Tests (no server, no GPU — safe to run anywhere)
   add_test(
     NAME cr_bdev_alloc_policy_tests
@@ -1758,6 +1793,7 @@ set(_install_test_targets
   ${RUNTIME_CLEANUP_TEST_TARGET}
   ${IPC_ERRORS_TEST_TARGET}
   ${WORKER_RESERVATION_TEST_TARGET}
+  ${PEER_LEASE_TEST_TARGET}
 )
 if(NOT WIN32)
   list(APPEND _install_test_targets

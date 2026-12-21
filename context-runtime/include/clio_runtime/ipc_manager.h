@@ -59,6 +59,7 @@
 #include "clio_runtime/scheduler/scheduler.h"
 #include "clio_runtime/task.h"
 #include "clio_runtime/task_archives.h"
+#include "clio_runtime/peer_lease.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
 #include "clio_runtime/ipc/ipc_cpu2self.h"
@@ -1039,6 +1040,26 @@ class IpcManager {
    * missed the silence window and healthy nodes were declared dead).
    */
   u64 NsSincePong(u64 node_id) const;
+  /**
+   * How long a node may be silent before its peers declare it dead (s).
+   * Default 30; CLIO_PROBE_SILENCE_S overrides it, and must be the same on
+   * every node (see PeersHoldUsAlive).
+   */
+  static double ProbeSilenceSec();
+  /**
+   * Whether no peer can have declared this node dead yet (see PeerLease).
+   * This node knows by its own clock, before its own failure detector
+   * notices anything. With SWIM on there is no such bound: always false.
+   * Ask after the operation the answer is needed for, not before it.
+   * @param lapses the count of LeaseLapses() the caller has dealt with
+   */
+  bool PeersHoldUsAlive(u64 lapses) const {
+    return peer_lease_.Holds(PeerLease::Now(), lapses);
+  }
+  /** @return times a peer may have held this node dead since it started */
+  u64 LeaseLapses() const {
+    return peer_lease_.Lapses();
+  }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
   void StopControlChannel();
@@ -2298,6 +2319,15 @@ class IpcManager {
   /** Last pong steady-clock ns per node id (control channel). */
   std::unique_ptr<std::atomic<u64>[]> last_pong_ns_{
       new std::atomic<u64>[kHeardSlots]()};
+  PeerLease peer_lease_;  ///< renewed by the control thread
+  /**
+   * Read a pong's text after the sender's id: "<ping time> <ns without a pong
+   * from us> <its silence limit in ns>" (control thread only).
+   * @param node the peer that answered
+   * @param peer its index in peer_lease_
+   * @param text the rest of the frame; empty from an older build
+   */
+  void TakePong(u64 node, size_t peer, const char *text);
   std::thread control_thread_;
   std::atomic<bool> control_stop_{false};
   void ControlChannelLoop();
