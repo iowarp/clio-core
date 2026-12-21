@@ -728,6 +728,182 @@ void PhaseGapVerify() {
   }
 }
 
+// ---- phase: super (what Mount does about an unusable superblock) ----
+
+/** Raw access to a filesystem's metadata blobs, past the store. */
+class RawMeta {
+ public:
+  /** @param fs_name filesystem name; @param part its tag ("/meta",
+   *  "/journal" or "/data"). */
+  explicit RawMeta(const std::string &fs_name,
+                   const std::string &part = "/meta")
+      : core_(Opts().core) {
+    auto f = core_.AsyncGetOrCreateTag(fs_name + part,
+                                       clio::cte::core::TagId::GetNull(),
+                                       clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    tag_ = f->tag_id_;
+  }
+  /** Every blob of the tag: name -> bytes. */
+  std::map<std::string, std::string> All() {
+    auto f = core_.AsyncGetContainedBlobs(tag_, clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    std::map<std::string, std::string> out;
+    for (const std::string &name : f->blob_names_) {
+      u64 size = 0;
+      CHK(core_.GetBlobSize(tag_, name, &size,
+                            clio::run::PoolQuery::Local()) == 0);
+      std::string b(size, '\0');
+      CHK(core_.GetBlob(tag_, name, 0, size, b.data(), 0, nullptr,
+                        clio::run::PoolQuery::Local()) == 0);
+      out[name] = b;
+    }
+    return out;
+  }
+  /** Replace superblock copy `slot`. */
+  void PutSuper(u32 slot, const std::string &b) {
+    CHK(core_.PutBlob(tag_, SuperName(slot), 0, b.size(), b.data(), -1.0f,
+                      nullptr, clio::cte::core::kCtePutReplace,
+                      clio::run::PoolQuery::Local()) == 0);
+  }
+  /** Delete superblock copy `slot`. */
+  void DropSuper(u32 slot) {
+    auto f = core_.AsyncDelBlob(tag_, SuperName(slot),
+                                clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+  }
+  /** Delete every blob of the tag whose name is not in `keep`. */
+  void DropAllBut(const std::set<std::string> &keep) {
+    for (const auto &[name, bytes] : All()) {
+      if (keep.count(name) != 0) continue;
+      auto f = core_.AsyncDelBlob(tag_, name, clio::run::PoolQuery::Local());
+      f.Wait();
+      CHK(f->GetReturnCode() == 0);
+    }
+  }
+  static std::string SuperName(u32 slot) {
+    return "super." + std::to_string(slot);
+  }
+
+ private:
+  clio::cte::core::Client core_;
+  clio::cte::core::TagId tag_;
+};
+
+/** The superblock `b` as a version with one more field would write it. */
+std::string WithUnknownField(const std::string &b) {
+  namespace fmt = sfs::format;
+  fmt::Reader r(b.data(), b.size());
+  u32 magic = 0, n = 0;
+  const char *p = nullptr;
+  CHK(r.U32(&magic) && r.U32(&n) && r.Bytes(n, &p));
+  const std::string body = std::string(p, n) + std::string(12, '\7');
+  std::string out;
+  fmt::Writer w(&out);
+  w.U32(magic);
+  w.U32(static_cast<u32>(body.size()));
+  w.Bytes(body.data(), body.size());
+  w.U64(fmt::Checksum(body.data(), body.size()));
+  return out;
+}
+
+/** Mount refuses with `want`, twice, and changes no metadata blob. */
+void CheckRefused(RawMeta &raw, int want) {
+  const auto before = raw.All();
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == want);
+  }
+  CHK(raw.All() == before);
+}
+
+/** Mount works and the file made first is whole. */
+void CheckMounts() {
+  sfs::Fs f(Opts());
+  sfs::Attr a;
+  CHK(MountFs(f) == 0);
+  CHK(Resolve(f, "/kept", &a) == 0);
+  CHK(ReadAll(f, a.ino) == Pattern(300000, 5));
+  f.Unmount();
+}
+
+/** Write one file into a new filesystem. */
+void MakeKept() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  const u64 ino = Make(f, sfs::kRootIno, "kept", sfs::kTypeFile);
+  const std::string v = Pattern(300000, 5);
+  CHK(ino != 0 && f.Write(ino, 0, v.data(), v.size()) ==
+                      static_cast<std::int64_t>(v.size()));
+  CHK(f.Fsync(ino) == 0);
+  f.Unmount();
+}
+
+/** Only a blank store is formatted; any other without a usable superblock is
+ *  refused and left as it is (#1609). */
+void PhaseSuper() {
+  MakeKept();
+  RawMeta raw(Opts().name);
+  const auto supers = [&raw](std::string *s) {
+    auto all = raw.All();
+    for (u32 i = 0; i < 2; ++i) s[i] = all.at(RawMeta::SuperName(i));
+  };
+  const auto damaged = [](std::string b) {
+    b[b.size() / 2] ^= 0x40;
+    return b;
+  };
+  std::string s[2];
+  for (u32 slot = 0; slot < 2; ++slot) {  // one damaged: the other serves
+    supers(s);
+    raw.PutSuper(slot, damaged(s[slot]));
+    CheckMounts();
+  }
+  supers(s);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, damaged(s[i]));
+  CheckRefused(raw, EIO);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, WithUnknownField(s[i]));
+  CheckRefused(raw, EPROTO);
+  for (u32 i = 0; i < 2; ++i) raw.DropSuper(i);
+  CheckRefused(raw, EIO);
+
+  sfs::Super sup[2];
+  for (u32 i = 0; i < 2; ++i) {
+    CHK(sfs::DecodeSuper(s[i], &sup[i]) == sfs::SuperState::kValid);
+    raw.PutSuper(i, s[i]);
+  }
+  const u32 newest = sup[0].gen > sup[1].gen ? 0 : 1;
+  sup[newest].layout = sfs::kLayoutSharedData + 1;
+  std::string b;
+  sfs::EncodeSuper(sup[newest], &b);
+  raw.PutSuper(newest, b);
+  CheckRefused(raw, EPROTO);
+  raw.PutSuper(newest, WithUnknownField(s[newest]));
+  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
+  raw.PutSuper(newest, s[newest]);
+  CheckMounts();
+}
+
+/** A blank store is formatted, and so is one whose first format was cut
+ *  short before the superblock. */
+void PhaseBlank() {
+  sfs::Options o = Opts();
+  o.name = "single_fs_blank";
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(o);
+    CHK(MountFs(f) == 0);
+    CHK(List(f, sfs::kRootIno).empty());
+    f.Unmount();
+    // Leave what a format cut short before its superblock leaves: the
+    // root's first inode and directory block copies, nothing else.
+    RawMeta(o.name).DropAllBut({"i1.0", "d1.0.0"});
+    RawMeta(o.name, "/journal").DropAllBut({});
+    RawMeta(o.name, "/data").DropAllBut({});
+  }
+}
+
 // ---- phase: kill (the daemon dies mid-workload) ----
 
 /**
@@ -907,6 +1083,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseGapWork();
   } else if (phase == "gap_verify") {
     PhaseGapVerify();
+  } else if (phase == "super") {
+    PhaseSuper();
+  } else if (phase == "blank") {
+    PhaseBlank();
   } else if (phase == "kill_work") {
     PhaseKillWork();
   } else if (phase == "kill_verify") {
@@ -950,6 +1130,15 @@ TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
   ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
   RunPhases({"gap_work", "gap_verify"});
   ctp::SystemInfo::Unsetenv(kDeferredEnv);
+}
+
+TEST_CASE("single_fs: a store without a usable superblock is not formatted",
+          "[single_fs][crash]") {
+  RunPhases({"super"});
+}
+
+TEST_CASE("single_fs: a blank store is formatted", "[single_fs]") {
+  RunPhases({"blank"});
 }
 
 /** What happens to the runtime after the daemon is killed. */

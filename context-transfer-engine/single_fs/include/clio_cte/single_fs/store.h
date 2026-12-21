@@ -183,12 +183,29 @@ class Store {
 
   // ---- superblock: two slots, the larger valid generation is current ----
 
+  /** The superblock copies that are there but not usable. */
+  struct BadSupers {
+    u32 damaged = 0;    ///< copies whose checksum does not match
+    u32 newer = 0;      ///< copies a newer version wrote
+    u64 newer_gen = 0;  ///< the largest generation among those
+  };
+
   /**
    * Read both superblock copies.
    * @param out receives the valid ones (0, 1 or 2)
+   * @param bad receives what the other copies that exist are (or nullptr)
    * @return 0 or EIO
    */
-  int ReadSupers(std::vector<Super> *out);
+  int ReadSupers(std::vector<Super> *out, BadSupers *bad = nullptr);
+
+  /**
+   * Whether this store never held a filesystem: no metadata, no journal and
+   * no file data. What a first format leaves when it dies before its
+   * superblock (the empty root) counts as never.
+   * @param blank receives the answer
+   * @return 0 or EIO
+   */
+  int IsBlank(bool *blank);
 
   /**
    * Write a superblock into slot gen % 2 (not durable until SyncMeta).
