@@ -663,4 +663,135 @@ TEST_CASE("TransactionLog - WAL2 shard is read and migrated to WAL3",
   TxnRemove(path);
 }
 
+/** Log `n` CreateTag records named t0..t(n-1) to an open log. */
+static void TxnLogTags(TransactionLog &log, int first, int n) {
+  for (int i = first; i < first + n; ++i) {
+    TxnCreateTag txn;
+    txn.tag_name_ = "t" + std::to_string(i);
+    txn.tag_major_ = 1;
+    txn.tag_minor_ = static_cast<clio::run::u32>(i);
+    log.Log(TxnType::kCreateTag, txn);
+  }
+  log.Sync();
+}
+
+/** Append `n` zero bytes to a file, as a power loss can leave a tail. */
+static void TxnAppendZeros(const std::string &path, size_t n) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::app);
+  std::vector<char> z(n, 0);
+  ofs.write(z.data(), static_cast<std::streamsize>(z.size()));
+}
+
+TEST_CASE("TransactionLog - a zeroed tail ends the shard, earlier records kept",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_zero_tail");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 3);
+    log.Close();
+  }
+  TxnAppendZeros(path, 4096);
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  auto res = reader.LoadChecked();
+  REQUIRE(res.records.size() == 3);
+  REQUIRE(res.valid_end + 4096 == res.file_size);
+  REQUIRE_FALSE(res.why.empty());
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_cut_tail");
+  TxnRemove(path);
+  clio::run::u64 good_size = 0;
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 3);
+    log.Close();
+    good_size = fs::file_size(path);
+  }
+  TxnAppendZeros(path, 1000);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);  // cuts the zeros, keeps a copy
+    REQUIRE(fs::file_size(path) == good_size);
+    REQUIRE(fs::exists(path + ".bad." + std::to_string(good_size)));
+    TxnLogTags(log, 3, 2);
+    log.Close();
+  }
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  auto entries = reader.Load();
+  REQUIRE(entries.size() == 5);
+  TxnCreateTag last = TransactionLog::DeserializeCreateTag(entries[4].payload_);
+  REQUIRE(last.tag_name_ == "t4");
+  TxnRemove(path + ".bad." + std::to_string(good_size));
+  TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a record that does not decode ends the shard",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_bad_record");
+  TxnRemove(path);
+  {
+    TransactionLog log;
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 2);
+    log.Close();
+  }
+  {
+    // A whole record whose 2-byte payload is too short for a CreateNewBlob.
+    std::ofstream ofs(path, std::ios::binary | std::ios::app);
+    uint8_t type = static_cast<uint8_t>(TxnType::kCreateNewBlob);
+    uint64_t seq = 99;
+    uint32_t size = 2;
+    ofs.write(reinterpret_cast<const char *>(&type), 1);
+    ofs.write(reinterpret_cast<const char *>(&seq), 8);
+    ofs.write(reinterpret_cast<const char *>(&size), 4);
+    ofs.write("ab", 2);
+  }
+  {
+    TransactionLog log;
+    log.Configure(path, 1 << 20);
+    REQUIRE(log.LoadChecked().records.size() == 2);
+  }
+  TxnRemove(path);
+}
+
+
+TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
+          "[cte][txnlog]") {
+  std::string path = TxnTempFile("txn_cut_cap");
+  TxnRemove(path);
+  auto copies = [&path]() {
+    size_t n = 0;
+    const std::string prefix = fs::path(path).filename().string() + ".bad.";
+    for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+      if (e.path().filename().string().rfind(prefix, 0) == 0) ++n;
+    }
+    return n;
+  };
+  for (int round = 0; round < 6; ++round) {
+    {
+      TransactionLog log;
+      log.Open(path, 1 << 20);  // cuts the previous round's zeros
+      TxnLogTags(log, round, 1);
+      log.Close();
+    }
+    TxnAppendZeros(path, 100);
+  }
+  REQUIRE(copies() == 3);
+  for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
+    if (e.path().string().rfind(path + ".bad.", 0) == 0) TxnRemove(e.path().string());
+  }
+  TransactionLog reader;
+  reader.Configure(path, 1 << 20);
+  REQUIRE(reader.LoadChecked().records.size() == 6);
+  TxnRemove(path);
+}
+
 SIMPLE_TEST_MAIN()

@@ -304,6 +304,7 @@ struct WalRecord {
   TxnType type_;
   clio::run::u64 seq_;
   std::vector<char> payload_;
+  int shard_ = -1; /**< replay's index of the shard file it came from */
 };
 
 /**
@@ -399,11 +400,70 @@ class TransactionLog {
     if (!is_new && ReadFileMagic(file_path_) == kWalMagicV2) {
       MigrateLegacyFile();
     }
+    if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
       dirty_ = true;  // the new file's magic (and name) are not durable yet
+    }
+  }
+
+  /**
+   * Cut the shard back to its last good record before anything is appended
+   * (#1616). Records appended after a zeroed or torn tail would sit behind a
+   * record no load gets past, and the next restart would drop them all. The
+   * file as it was is copied to <shard>.bad.<offset> first, so nothing is
+   * destroyed, and the cut is reported at error level.
+   */
+  void CutBadTail() {
+    namespace fs = std::filesystem;
+    if (ReadFileMagic(file_path_) != kWalMagic) return;
+    LoadResult res = LoadChecked();
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    ReportDropped(res);
+    const std::string kept =
+        file_path_ + ".bad." + std::to_string(res.valid_end);
+    std::error_code copy_ec, cut_ec;
+    fs::copy_file(file_path_, kept, fs::copy_options::overwrite_existing,
+                  copy_ec);
+    PruneBadCopies();
+    fs::resize_file(file_path_, res.valid_end, cut_ec);
+    if (cut_ec) {
+      HLOG(kError,
+           "TransactionLog: could not cut {} to {} bytes ({}); records "
+           "appended now are lost at the next restart",
+           file_path_, res.valid_end, cut_ec.message());
+      return;
+    }
+    FsyncPath(file_path_);
+    HLOG(kError, "TransactionLog: cut {} to {} bytes; the file as it was is {}",
+         file_path_, res.valid_end, copy_ec ? "not kept (copy failed)" : kept);
+  }
+
+  /** How many <shard>.bad.<offset> copies CutBadTail keeps per shard. */
+  static constexpr size_t kMaxBadCopies = 3;
+
+  /** Remove all but the newest kMaxBadCopies copies of this shard's cut
+   *  tails, so repeated cuts cannot fill the disk. */
+  void PruneBadCopies() const {
+    namespace fs = std::filesystem;
+    const fs::path shard(file_path_);
+    const std::string prefix = shard.filename().string() + ".bad.";
+    std::vector<std::pair<fs::file_time_type, fs::path>> copies;
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(shard.parent_path(), ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.compare(0, prefix.size(), prefix) != 0) continue;
+      std::error_code tec;
+      copies.emplace_back(fs::last_write_time(e.path(), tec), e.path());
+    }
+    if (copies.size() <= kMaxBadCopies) return;
+    std::sort(copies.begin(), copies.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (size_t i = kMaxBadCopies; i < copies.size(); ++i) {
+      std::error_code rec;
+      fs::remove(copies[i].second, rec);
     }
   }
 
@@ -888,28 +948,51 @@ class TransactionLog {
     return ec ? 0 : static_cast<clio::run::u64>(sz);
   }
 
+  /** One shard as read from disk: its good records and where they end. */
+  struct LoadResult {
+    std::vector<WalRecord> records;  /**< every record before the first bad one */
+    clio::run::u64 valid_end = 0;    /**< file offset just past the last good record */
+    clio::run::u64 file_size = 0;    /**< bytes considered (file size, or the limit) */
+    bool foreign = false;            /**< the file does not open with a known magic */
+    std::string why;                 /**< why reading stopped before file_size */
+  };
+
   /**
    * Load every record from the WAL file on disk, each carrying the GLOBAL
    * seq it was written with (see SetSeqCounter). A file that does not open
    * with kWalMagic predates the sequence-numbered format (or is corrupt);
-   * it is not parseable as this format, so it is rejected wholesale with a
-   * log line rather than guessed at record-by-record -- this branch is new,
-   * so no deployed WAL is expected to be in the old, magic-less format.
+   * it is rejected wholesale with a log line. Reading ends at the first
+   * record that is cut short or does not decode; the bytes from there on
+   * are reported at error level, never dropped silently (#1616).
    * @param limit read only the records within the file's first `limit`
    *        bytes (a record boundary; default: the whole file)
+   * @return the records before the first bad one
    */
   std::vector<WalRecord> Load(clio::run::u64 limit = ~clio::run::u64(0)) const {
-    std::vector<WalRecord> entries;
+    LoadResult res = LoadChecked(limit);
+    ReportDropped(res);
+    return std::move(res.records);
+  }
+
+  /**
+   * Read the shard like Load, without logging.
+   * @param limit read only within the file's first `limit` bytes
+   * @return the good records, where they end, and why reading stopped
+   */
+  LoadResult LoadChecked(clio::run::u64 limit = ~clio::run::u64(0)) const {
+    LoadResult res;
+    std::vector<WalRecord> &entries = res.records;
     namespace fs = std::filesystem;
-    if (!fs::exists(file_path_)) return entries;
+    if (!fs::exists(file_path_)) return res;
 
     std::ifstream ifs(file_path_, std::ios::binary);
-    if (!ifs.is_open()) return entries;
+    if (!ifs.is_open()) return res;
     std::error_code size_ec;
     const clio::run::u64 file_size = std::min<clio::run::u64>(
         static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec)),
         limit);
-    if (size_ec) return entries;
+    if (size_ec) return res;
+    res.file_size = file_size;
 
     uint32_t magic = 0;
     ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
@@ -921,8 +1004,10 @@ class TransactionLog {
            "WALs from before this change are not replayable; wipe the "
            "metadata_log_path to start a fresh log.",
            file_path_);
-      return entries;
+      res.foreign = true;
+      return res;
     }
+    res.valid_end = sizeof(magic);
 
     while (ifs.peek() != EOF &&
            static_cast<clio::run::u64>(ifs.tellg()) < file_size) {
@@ -943,11 +1028,7 @@ class TransactionLog {
       const std::streamoff pos = ifs.tellg();
       if (pos < 0 || static_cast<clio::run::u64>(pos) + payload_size >
                          file_size) {
-        HLOG(kError,
-             "TransactionLog::Load: {} has a record at offset {} claiming {} "
-             "bytes but only {} remain; ignoring it and everything after",
-             file_path_, static_cast<long long>(pos), payload_size,
-             file_size - static_cast<clio::run::u64>(pos < 0 ? 0 : pos));
+        res.why = "a record claims more bytes than the file holds";
         break;
       }
       std::vector<char> payload(payload_size);
@@ -957,10 +1038,71 @@ class TransactionLog {
       if (legacy) {
         payload = UpgradeLegacyPayload(static_cast<TxnType>(type_byte), payload);
       }
+      // A zeroed or garbage tail (a power loss can leave the file's size
+      // without its bytes) parses as records that do not decode. The shard
+      // ends at the first one: nothing after it can be trusted (#1616).
+      if (!Decodes(static_cast<TxnType>(type_byte), payload)) {
+        res.why = "a record does not decode (type " +
+                  std::to_string(type_byte) + ", seq " + std::to_string(seq) +
+                  ", " + std::to_string(payload_size) + " bytes)";
+        break;
+      }
       entries.push_back(
           WalRecord{static_cast<TxnType>(type_byte), seq, std::move(payload)});
+      res.valid_end = static_cast<clio::run::u64>(ifs.tellg());
     }
-    return entries;
+    if (res.valid_end < file_size && res.why.empty()) {
+      res.why = "a record header is cut short";
+    }
+    return res;
+  }
+
+  /**
+   * Log, at error level, the part of a shard a load could not use.
+   * @param res the result of LoadChecked on this shard
+   */
+  void ReportDropped(const LoadResult &res) const {
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    HLOG(kError,
+         "TransactionLog: {}: {} at offset {}; kept {} records, dropped the "
+         "last {} bytes",
+         file_path_, res.why, res.valid_end, res.records.size(),
+         res.file_size - res.valid_end);
+  }
+
+  /**
+   * Whether a record's payload decodes as its type. Types this build does
+   * not know are accepted (replay skips them), so a newer build's record
+   * types do not end an older build's shard.
+   * @param type the record's type byte
+   * @param p the record's payload
+   * @return false if the payload is too short or inconsistent for the type
+   */
+  static bool Decodes(TxnType type, const std::vector<char> &p) {
+    try {
+      switch (type) {
+        case TxnType::kCreateNewBlob: DeserializeCreateNewBlob(p); break;
+        case TxnType::kExtendBlob: DeserializeExtendBlob(p); break;
+        case TxnType::kClearBlob: DeserializeClearBlob(p); break;
+        case TxnType::kDelBlob: DeserializeDelBlob(p); break;
+        case TxnType::kCreateTag:
+        case TxnType::kBindName:
+        case TxnType::kUnbindName: DeserializeCreateTag(p); break;
+        case TxnType::kDelTag: DeserializeDelTag(p); break;
+        case TxnType::kSetBlobTransform: DeserializeSetBlobTransform(p); break;
+        case TxnType::kExtendReplica: DeserializeExtendReplica(p); break;
+        case TxnType::kSetBlobDroppable: DeserializeSetBlobDroppable(p); break;
+        case TxnType::kSetTagIdentity: DeserializeSetTagIdentity(p); break;
+        case TxnType::kSetTagXattr:
+        case TxnType::kDelTagXattr: DeserializeTagXattr(p); break;
+        case TxnType::kExtendBlobTail: DeserializeExtendBlobTail(p); break;
+        case TxnType::kNameVersion: DeserializeNameVersion(p); break;
+        default: break;
+      }
+    } catch (const std::exception &) {
+      return false;
+    }
+    return true;
   }
 
   /** Truncate the WAL file (called after a full snapshot compaction). The
