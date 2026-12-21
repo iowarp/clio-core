@@ -1,0 +1,534 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * A freed extent is reused only once the WAL record that drops its old owner
+ * is durable (#1605). One persistent core with a small file tier and no
+ * periodic WAL sync, run as a separate daemon so that it can be killed. Each
+ * phase runs in a child of this binary (the [hold_child] case).
+ *
+ *  - lost record: delete a synced blob, kill the daemon, cut the WAL back to
+ *    what had been synced (what a power loss may leave), restart, fill the
+ *    tier. The blob is back, and intact.
+ *  - kept record: the same without cutting the WAL. The blob is gone and its
+ *    space can be used.
+ *  - lost allocation: put and sync blobs, kill, cut the allocator log back to
+ *    before the puts (its sync may lag the WAL's), restart, fill the tier.
+ *    The blobs are intact.
+ *  - churn: far more than the tier's capacity is written and deleted from
+ *    concurrent puts. Only allocations that find no space sync the WAL.
+ */
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "clio_cte/core/core_client.h"
+#include "clio_ctp/introspect/system_info.h"
+#include "clio_runtime/clio_runtime.h"
+#include "runtime_server.h"
+#include "simple_test.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+/** Own port (RESOURCE_LOCK keeps other daemon tests off it). */
+constexpr unsigned kPort = 10641;
+constexpr clio::run::u64 kMiB = 1024 * 1024;
+/** Tier capacity, the size of every blob, and how many the first phase puts. */
+constexpr clio::run::u64 kTierBytes = 64 * kMiB;
+constexpr clio::run::u64 kBlobBytes = kMiB;
+constexpr int kOldBlobs = 16;
+/** Env var naming the phase a child runs. */
+constexpr const char *kPhaseEnv = "CLIO_HOLD_PHASE";
+constexpr const char *kTag = "extent_hold";
+
+/** The test's working directory (config, device, logs). */
+fs::path WorkDir() {
+  std::string user = ctp::SystemInfo::Getenv("USER");
+  if (user.empty()) user = "user";
+  return fs::temp_directory_path() / ("clio_extent_hold_" + user);
+}
+
+/**
+ * Write the runtime config.
+ * @param work working directory
+ * @return the config path
+ */
+std::string WriteConfig(const fs::path &work) {
+  const std::string yaml = (work / "hold.yaml").generic_string();
+  std::ofstream f(yaml);
+  f << "compose:\n"
+       "  - mod_name: clio_cte_core\n"
+       "    pool_name: cte_main\n"
+       "    pool_query: local\n"
+       "    pool_id: \"512.0\"\n"
+       "    durability: persistent\n"
+       "    storage:\n"
+       "      - path: \"" << (work / "tier.dat").generic_string() << "\"\n"
+       "        bdev_type: file\n"
+       "        capacity_limit: 64mb\n"
+       "        score: 1.0\n"
+       "        persistence_level: long_term\n"
+       "    performance:\n"
+       "      metadata_log_path: \"" << (work / "wal").generic_string()
+    << "\"\n"
+       // Only an explicit sync, or an allocation without space, syncs it.
+       "      flush_metadata_period_ms: 0\n";
+  return yaml;
+}
+
+/** Names and puts/gets blobs whose bytes depend on their name and round. */
+class BlobIo {
+ public:
+  BlobIo() : tag_(kTag), buf_(CLIO_IPC->AllocateBuffer(kBlobBytes)) {
+    REQUIRE(!buf_.IsNull());
+  }
+  ~BlobIo() { CLIO_IPC->FreeBuffer(buf_); }
+
+  /** @return the tag's id */
+  clio::cte::core::TagId Id() { return tag_.GetTagId(); }
+
+  /** Put one blob filled with a byte; @return the put's return code */
+  clio::run::u32 Put(const std::string &name, int fill) {
+    std::memset(buf_.ptr_, fill, kBlobBytes);
+    auto f = tag_.AsyncPutBlob(name, buf_.shm_.template Cast<void>(),
+                               kBlobBytes, 0, 1.0f);
+    f.Wait();
+    return f->GetReturnCode();
+  }
+
+  /** @return whether the blob exists and every byte of it is `fill` */
+  bool Holds(const std::string &name, int fill) {
+    auto *cte = CLIO_CTE_CLIENT;
+    std::memset(buf_.ptr_, 0x7F, kBlobBytes);
+    auto f = cte->AsyncGetBlob(Id(), name, 0, kBlobBytes, 0,
+                               buf_.shm_.template Cast<void>());
+    f.Wait();
+    if (f->GetReturnCode() != 0) return false;
+    for (size_t i = 0; i < kBlobBytes; ++i) {
+      if (buf_.ptr_[i] != static_cast<char>(fill)) return false;
+    }
+    return true;
+  }
+
+  /** Delete a blob; it must exist. */
+  void Del(const std::string &name) {
+    auto *cte = CLIO_CTE_CLIENT;
+    auto f = cte->AsyncDelBlob(Id(), name);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+
+  /** @return whether the core still knows the blob */
+  bool Exists(const std::string &name) {
+    auto *cte = CLIO_CTE_CLIENT;
+    auto f = cte->AsyncGetBlobSize(Id(), name);
+    f.Wait();
+    return f->GetReturnCode() == 0 && f->size_ == kBlobBytes;
+  }
+
+ private:
+  clio::cte::core::Tag tag_;
+  ctp::ipc::FullPtr<char> buf_;
+};
+
+/** @return free bytes as the core reports them */
+clio::run::u64 FreeBytes() {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto f = cte->AsyncGetCapacity();
+  f.Wait();
+  return f->remaining_capacity_;
+}
+
+/** Name of one of the blobs the first phase puts. */
+std::string OldName(int i) { return "old_" + std::to_string(i); }
+
+/** Put blobs until the tier is full; @return how many fitted */
+int Fill(BlobIo *io) {
+  int n = 0;
+  while (n < 2 * static_cast<int>(kTierBytes / kBlobBytes) &&
+         io->Put("new_" + std::to_string(n), 0x22) == 0) {
+    ++n;
+  }
+  return n;
+}
+
+/** Child: put the old blobs and make them durable. */
+void PhaseWrite() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Put(OldName(i), 0x11) == 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Child: delete the old blobs. Nothing syncs the WAL; the space reads as
+ *  free all the same. */
+void PhaseDelete() {
+  BlobIo io;
+  const clio::run::u64 before = FreeBytes();
+  for (int i = 0; i < kOldBlobs; ++i) io.Del(OldName(i));
+  REQUIRE(FreeBytes() >= before + kOldBlobs * kBlobBytes);
+}
+
+/** Child: delete the old blobs, then put as many new ones as fit beside
+ *  them. Nothing syncs the WAL: none of them may take the old blobs' space. */
+void PhaseReuse() {
+  PhaseDelete();
+  BlobIo io;
+  const int n = static_cast<int>(kTierBytes / kBlobBytes) - kOldBlobs - 8;
+  for (int i = 0; i < n; ++i) {
+    REQUIRE(io.Put("new_" + std::to_string(i), 0x22) == 0);
+  }
+}
+
+/**
+ * Child: the deletes were lost. Fill the tier; the old blobs are intact.
+ * @param check_room also require that only the old blobs' space is missing.
+ *        Not after puts whose blob records were lost with the deletes: their
+ *        allocations may have reached the device, and no blob uses them now.
+ */
+void PhaseLost(bool check_room) {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Holds(OldName(i), 0x11));
+  const int fitted = Fill(&io);
+  INFO("blobs put: " << fitted);
+  if (check_room) {
+    REQUIRE(fitted >=
+            static_cast<int>(kTierBytes / kBlobBytes) - kOldBlobs - 4);
+  }
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Holds(OldName(i), 0x11));
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+}
+
+/** Child: the deletes were kept. Their space is usable again. */
+void PhaseKept() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE_FALSE(io.Exists(OldName(i)));
+  const int fitted = Fill(&io);
+  INFO("blobs put: " << fitted);
+  REQUIRE(fitted >= static_cast<int>(kTierBytes / kBlobBytes) - 4);
+}
+
+/** Child: write and delete many times the tier's capacity, several puts in
+ *  flight, with no WAL sync but those the allocations ask for. */
+void PhaseChurn() {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  clio::cte::core::Tag tag(kTag);
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x33, kBlobBytes);
+  constexpr int kInFlight = 8;
+  const int rounds = 8 * static_cast<int>(kTierBytes / kBlobBytes) / kInFlight;
+  for (int r = 0; r < rounds; ++r) {
+    std::vector<clio::run::Future<clio::cte::core::PutBlobTask>> puts;
+    for (int i = 0; i < kInFlight; ++i) {
+      puts.push_back(tag.AsyncPutBlob("churn_" + std::to_string(i),
+                                      buf.shm_.template Cast<void>(),
+                                      kBlobBytes, 0, 1.0f));
+    }
+    for (auto &p : puts) {
+      p.Wait();
+      INFO("round " << r << " of " << rounds);
+      REQUIRE(p->GetReturnCode() == 0);
+    }
+    for (int i = 0; i < kInFlight; ++i) {
+      auto d = cte->AsyncDelBlob(tag.GetTagId(), "churn_" + std::to_string(i));
+      d.Wait();
+      REQUIRE(d->GetReturnCode() == 0);
+    }
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/**
+ * Run `n` operations with 32 in flight and print their rate.
+ * @param what label
+ * @param n operations
+ * @param issue starts operation i and returns its future
+ */
+template <typename IssueT>
+void TimeOps(const char *what, int n, IssueT issue) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::deque<decltype(issue(0))> flight;
+  for (int i = 0; i < n || !flight.empty();) {
+    if (i < n && flight.size() < 32) {
+      flight.push_back(issue(i++));
+      continue;
+    }
+    flight.front().Wait();
+    REQUIRE(flight.front()->GetReturnCode() == 0);
+    flight.pop_front();
+  }
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+  std::printf("RATE %s ops=%d ms=%.1f ops_per_ms=%.2f\n", what, n, ms, n / ms);
+}
+
+/** Child: rates of put, overwrite and delete, for small and large blobs. */
+void PhaseRate() {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  clio::cte::core::Tag tag(kTag);
+  const clio::cte::core::TagId id = tag.GetTagId();
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x44, kBlobBytes);
+  for (const clio::run::u64 size : {clio::run::u64(4096), kBlobBytes}) {
+    const bool small = size == 4096;
+    const int n = small ? 8000 : 32;
+    const std::string kind = small ? "4K" : "1M";
+    auto put = [&](int i) {
+      return tag.AsyncPutBlob("rate_" + std::to_string(i),
+                              buf.shm_.template Cast<void>(), size, 0, 1.0f);
+    };
+    auto del = [&](int i) {
+      return cte->AsyncDelBlob(id, "rate_" + std::to_string(i));
+    };
+    for (int round = 0; round < (small ? 3 : 20); ++round) {
+      TimeOps((kind + " put").c_str(), n, put);
+      TimeOps((kind + " overwrite").c_str(), n, put);
+      TimeOps((kind + " delete").c_str(), n, del);
+    }
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/**
+ * Run one phase in a child process of this binary.
+ * @param phase its name
+ * @param work working directory (for the child's log)
+ * @return the child's exit code (0: every check passed)
+ */
+int RunPhase(const std::string &phase, const fs::path &work) {
+  ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
+  const std::string log = (work / ("phase_" + phase + ".log")).string();
+  ctp::SpawnedProcess proc = ctp::SystemInfo::SpawnProcess(
+      EXTENT_HOLD_TEST_EXE, {"[hold_child]"}, log);
+  int rc = -1;
+  if (proc.valid && !ctp::SystemInfo::WaitForChild(proc, 180 * 1000, &rc)) {
+    ctp::SystemInfo::TerminateChild(proc);
+    rc = -3;
+  }
+  ctp::SystemInfo::Unsetenv(kPhaseEnv);
+  if (rc != 0) {
+    std::ifstream in(log);
+    std::string line;
+    while (std::getline(in, line)) INFO("  child| " << line);
+  }
+  return rc;
+}
+
+/** @return the size of every WAL file of the core */
+std::map<fs::path, std::uintmax_t> WalSizes(const fs::path &work) {
+  std::map<fs::path, std::uintmax_t> out;
+  for (const auto &e : fs::directory_iterator(work)) {
+    const std::string name = e.path().filename().string();
+    if (name.rfind("wal.blob.", 0) == 0 || name.rfind("wal.tag.", 0) == 0) {
+      out[e.path()] = fs::file_size(e.path());
+    }
+  }
+  return out;
+}
+
+/** @return the tier's allocator log (its name carries the node's number) */
+fs::path AllocLog(const fs::path &work) {
+  for (const auto &e : fs::directory_iterator(work)) {
+    if (e.path().extension() == ".alloc_log") return e.path();
+  }
+  FAIL("no allocator log in " << work.string());
+  return fs::path();
+}
+
+/** Start a daemon on the work directory's storage. */
+void StartDaemon(clio::run::test::RuntimeServer *server, const fs::path &work,
+                 bool recover) {
+  ctp::SystemInfo::Setenv(
+      "CLIO_TEST_SERVER_LOG",
+      (work / (recover ? "recovered.log" : "first.log")).string(), 1);
+  REQUIRE(server->Start(kPort, "127.0.0.1", false, false, recover));
+  REQUIRE(server->WaitForReady());
+}
+
+/** Create an empty work directory and point the daemon's environment at it. */
+fs::path Prepare() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  return work;
+}
+
+/**
+ * Delete synced blobs, kill the daemon, restart it and check.
+ * @param phase the child phase that deletes ("delete" or "reuse")
+ * @param lose cut the WAL back to what was synced before the deletes
+ */
+void RunDeleteAndCrash(const std::string &phase, bool lose) {
+  const fs::path work = Prepare();
+  std::map<fs::path, std::uintmax_t> synced;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    synced = WalSizes(work);
+    REQUIRE_FALSE(synced.empty());
+    REQUIRE(RunPhase(phase, work) == 0);
+    server.Kill();
+  }
+  std::uintmax_t cut = 0;
+  for (const auto &f : WalSizes(work)) {
+    cut += f.second - synced[f.first];
+    if (lose) fs::resize_file(f.first, synced[f.first]);
+  }
+  REQUIRE(cut > 0);  // the deletes were in the WAL, past the last sync
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    const std::string lost = phase == "reuse" ? "lost_reuse" : "lost";
+    REQUIRE(RunPhase(lose ? lost : "kept", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+/** Put synced blobs, kill the daemon, lose their allocation records, restart
+ *  it and fill the tier. */
+void RunLostAllocation() {
+  const fs::path work = Prepare();
+  fs::path alloc_log;
+  std::uintmax_t before = 0;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    alloc_log = AllocLog(work);
+    before = fs::file_size(alloc_log);
+    REQUIRE(RunPhase("write", work) == 0);
+    server.Kill();
+  }
+  REQUIRE(fs::file_size(alloc_log) > before);
+  fs::resize_file(alloc_log, before);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    REQUIRE(RunPhase("lost", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+}  // namespace
+
+TEST_CASE("extent hold: phase body (runs in a child process)",
+          "[hold_child]") {
+  const std::string phase = ctp::SystemInfo::Getenv(kPhaseEnv);
+  if (phase.empty()) return;  // only meaningful when spawned by a driver
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
+  if (phase == "write") PhaseWrite();
+  if (phase == "delete") PhaseDelete();
+  if (phase == "reuse") PhaseReuse();
+  if (phase == "lost") PhaseLost(true);
+  if (phase == "lost_reuse") PhaseLost(false);
+  if (phase == "kept") PhaseKept();
+  if (phase == "churn") PhaseChurn();
+  if (phase == "rate") PhaseRate();
+}
+
+TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
+          "[extent_hold]") {
+  RunDeleteAndCrash("delete", /*lose=*/true);
+}
+
+TEST_CASE("extent hold: space of a lost delete is not reused before the crash",
+          "[extent_hold]") {
+  RunDeleteAndCrash("reuse", /*lose=*/true);
+}
+
+TEST_CASE("extent hold: blobs whose allocation record was lost are kept",
+          "[extent_hold]") {
+  RunLostAllocation();
+}
+
+TEST_CASE("extent hold: space freed before a crash is usable after it",
+          "[extent_hold]") {
+  RunDeleteAndCrash("delete", /*lose=*/false);
+}
+
+TEST_CASE("extent hold: allocations release held space on demand",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("churn", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+// Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the
+// environment gives the numbers without the hold).
+TEST_CASE("extent hold: put, overwrite and delete rates", "[hold_rate]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("rate", work) == 0);
+    server.Kill();
+  }
+  std::ifstream in(work / "phase_rate.log");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("RATE", 0) == 0) std::printf("%s\n", line.c_str());
+  }
+  fs::remove_all(work);
+}
+
+SIMPLE_TEST_MAIN()

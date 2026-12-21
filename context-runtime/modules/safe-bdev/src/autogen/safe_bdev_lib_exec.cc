@@ -80,6 +80,11 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
       CLIO_CO_AWAIT(Sync(typed_task));
       break;
     }
+    case Method::kListHeld: {
+      auto& typed_task = task_ptr.template Cast<ListHeldTask>();
+      CLIO_CO_AWAIT(ListHeld(typed_task));
+      break;
+    }
     case Method::kAddBdev: {
       auto& typed_task = task_ptr.template Cast<AddBdevTask>();
       CLIO_CO_AWAIT(AddBdev(typed_task));
@@ -162,6 +167,11 @@ void Runtime::SaveTask(clio::run::u32 method, clio::run::SaveTaskArchive &archiv
       archive << *typed_task;
       break;
     }
+    case Method::kListHeld: {
+      auto& typed_task = task_ptr.template Cast<ListHeldTask>();
+      archive << *typed_task;
+      break;
+    }
     case Method::kAddBdev: {
       auto& typed_task = task_ptr.template Cast<AddBdevTask>();
       archive << *typed_task;
@@ -238,6 +248,11 @@ void Runtime::LoadTask(clio::run::u32 method, clio::run::LoadTaskArchive &archiv
     }
     case Method::kSync: {
       auto& typed_task = task_ptr.template Cast<SyncTask>();
+      archive >> *typed_task;
+      break;
+    }
+    case Method::kListHeld: {
+      auto& typed_task = task_ptr.template Cast<ListHeldTask>();
       archive >> *typed_task;
       break;
     }
@@ -329,6 +344,11 @@ void Runtime::LocalLoadTask(clio::run::u32 method, clio::run::DefaultLoadArchive
       archive >> *typed_task;
       break;
     }
+    case Method::kListHeld: {
+      auto& typed_task = task_ptr.template Cast<ListHeldTask>();
+      archive >> *typed_task;
+      break;
+    }
     case Method::kAddBdev: {
       auto& typed_task = task_ptr.template Cast<AddBdevTask>();
       archive >> *typed_task;
@@ -414,6 +434,11 @@ void Runtime::LocalSaveTask(clio::run::u32 method, clio::run::DefaultSaveArchive
     }
     case Method::kSync: {
       auto& typed_task = task_ptr.template Cast<SyncTask>();
+      archive << *typed_task;
+      break;
+    }
+    case Method::kListHeld: {
+      auto& typed_task = task_ptr.template Cast<ListHeldTask>();
       archive << *typed_task;
       break;
     }
@@ -537,6 +562,15 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewCopyTask(
       }
       break;
     }
+    case Method::kListHeld: {
+      auto new_task_ptr = ipc_manager->NewTask<ListHeldTask>();
+      if (!new_task_ptr.IsNull()) {
+        auto& task_typed = orig_task_ptr.template Cast<ListHeldTask>();
+        new_task_ptr->Copy(ctp::ipc::FullPtr<ListHeldTask>(task_typed.get()));
+        return new_task_ptr.template Cast<clio::run::Task>();
+      }
+      break;
+    }
     case Method::kAddBdev: {
       auto new_task_ptr = ipc_manager->NewTask<AddBdevTask>();
       if (!new_task_ptr.IsNull()) {
@@ -639,6 +673,10 @@ clio::run::shared_ptr<clio::run::Task> Runtime::NewTask(clio::run::u32 method) {
       auto new_task_ptr = ipc_manager->NewTask<SyncTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
     }
+    case Method::kListHeld: {
+      auto new_task_ptr = ipc_manager->NewTask<ListHeldTask>();
+      return new_task_ptr.template Cast<clio::run::Task>();
+    }
     case Method::kAddBdev: {
       auto new_task_ptr = ipc_manager->NewTask<AddBdevTask>();
       return new_task_ptr.template Cast<clio::run::Task>();
@@ -710,6 +748,11 @@ void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::ru
     }
     case Method::kSync: {
       auto& typed_task = orig_task.template Cast<SyncTask>();
+      typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
+      break;
+    }
+    case Method::kListHeld: {
+      auto& typed_task = orig_task.template Cast<ListHeldTask>();
       typed_task->AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(replica_task.get()));
       break;
     }

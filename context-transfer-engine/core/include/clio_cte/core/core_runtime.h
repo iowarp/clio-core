@@ -56,6 +56,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
+#include <clio_cte/core/extent_hold.h>
 #include <clio_cte/core/core_tasks.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
@@ -1317,6 +1318,11 @@ private:
       TargetInfo &target_info, clio::run::u64 size,
       std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
 
+  /** AllocateFromTarget without its retry after ReclaimHeld. */
+  clio::run::TaskResume TryAllocateFromTarget(
+      TargetInfo &target_info, clio::run::u64 size,
+      std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
+
   /**
    * Free all blocks from a blob back to their respective targets
    * @param blob_info BlobInfo containing blocks to free
@@ -1326,9 +1332,7 @@ private:
   clio::run::TaskResume FreeAllBlobBlocks(BlobInfo &blob_info, clio::run::u32 &error_code);
 
   /** Blocks to free, grouped by bdev pool (with the pool's target query). */
-  using PoolBlocks = std::unordered_map<
-      clio::run::PoolId,
-      std::pair<clio::run::PoolQuery, std::vector<clio::run::bdev::Block>>>;
+  using PoolBlocks = ExtentHold::Plan;
 
   /**
    * Add every block of a blob to a per-pool free plan.
@@ -1343,6 +1347,59 @@ private:
    * @param plan blocks grouped by pool
    */
   clio::run::TaskResume FreeBlocksByPool(const PoolBlocks &plan);
+
+  /**
+   * Whether freed blocks of a target must be held until the WAL is durable
+   * (#1605): the WAL is written and the target outlives a restart.
+   * @param target_id bdev pool the blocks belong to
+   * @return true to hold them
+   */
+  bool HoldsFrees(const clio::run::PoolId &target_id);
+
+  /**
+   * Give dropped blocks of one target back: held (HoldsFrees), else freed at
+   * once. The WAL record that drops them must be logged already. Passing
+   * held_free_limit starts a WAL sync, which is not awaited.
+   * @param target_id bdev pool the blocks belong to
+   * @param target_query how to reach it
+   * @param blocks the dropped blocks
+   * @param rc set to the bdev's return code
+   */
+  clio::run::TaskResume DropBlocks(
+      const clio::run::PoolId &target_id, const clio::run::PoolQuery &target_query,
+      const std::vector<clio::run::bdev::Block> &blocks, clio::run::u32 &rc);
+
+  /**
+   * SyncLogs, then free the blocks that were held before it began: the
+   * records that drop them are durable now. After a failed sync they stay
+   * held.
+   * @param offload whether to run the fsyncs off this worker
+   * @param ok set to SyncLogs' result
+   */
+  clio::run::TaskResume SyncLogsReleaseHeld(bool offload, bool &ok);
+
+  /**
+   * Make held blocks allocatable now, for an allocation that found no space.
+   * Callers that arrive while one sync runs share the next one.
+   */
+  clio::run::TaskResume ReclaimHeld();
+
+  /**
+   * Restart, before this core allocates anything: tell every persistent
+   * target which of its blocks recovered blobs use, so that they count as
+   * allocated whatever its allocator log kept (a lost allocation record, or a
+   * pending free whose WAL record was lost). The blocks this container still
+   * holds after that are freed by the next WAL sync.
+   */
+  clio::run::TaskResume AdoptExtentsAfterRestart();
+
+  /**
+   * The blocks of one target that blobs and replicas use.
+   * @param target_id bdev pool
+   * @return the blocks, at their physical size
+   */
+  std::vector<clio::run::bdev::Block> BlocksInUse(
+      const clio::run::PoolId &target_id);
 
   /**
    * Unpublish a deleted blob: tag size, maps, mirror and the WAL record --
@@ -1827,6 +1884,9 @@ private:
    *         now or earlier (TransactionLog::Sync is sticky, #1443)
    */
   bool SyncLogs();
+
+  /** Freed blocks that wait for a WAL sync (#1605). */
+  ExtentHold extent_hold_;
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;

@@ -445,6 +445,12 @@ void StandardBlockAllocator::InitFromLive(
   }
 }
 
+void StandardBlockAllocator::RebuildFromLive(
+    const std::vector<std::pair<clio::run::u64, clio::run::u64>>& live) {
+  global_block_map_.Init(/*num_workers=*/0);  // forgets every free extent
+  InitFromLive(live);
+}
+
 void StandardBlockAllocator::FreeBlocks(int worker_id, const std::vector<Block>& blocks) {
   if (CheckEnabled()) CheckFreed(blocks);
   clio::run::u64 freed_bytes = 0;

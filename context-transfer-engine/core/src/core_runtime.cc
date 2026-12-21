@@ -980,6 +980,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     HLOG(kInfo, "WAL: {} blob and {} tag transaction logs ({})", num_workers,
          num_workers, IsVolatileCore() ? "closed while volatile" : "open");
   }
+  CLIO_CO_AWAIT(AdoptExtentsAfterRestart());
 
   // Start periodic StatTargets task to keep target stats updated
   clio::run::u32 stat_period_ms = config_.performance_.stat_targets_period_ms_;
@@ -7752,7 +7753,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     {
       // The fsyncs block: off this worker (its lane keeps running).
       bool synced = false;
-      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      CLIO_CO_AWAIT(SyncLogsReleaseHeld(/*offload=*/true, synced));
       if (!synced) wal_rc = kSyncIoRc;
     }
     clio::run::u64 wal_bytes = 0;
@@ -8082,7 +8083,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // WAL: sync and compact transaction logs after snapshot
     if (!blob_txn_logs_.empty()) {
       bool synced = false;
-      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      CLIO_CO_AWAIT(SyncLogsReleaseHeld(/*offload=*/true, synced));
       if (!synced) wal_rc = kSyncIoRc;  // #1443
       clio::run::u64 total_wal_size = 0;
       for (auto &log : blob_txn_logs_) {
@@ -8171,7 +8172,9 @@ clio::run::TaskResume Runtime::FlushData(clio::run::shared_ptr<FlushDataTask> &t
         task->return_code_ = kSyncIoRc;
       }
     }
-    if (!SyncLogs()) task->return_code_ = kSyncIoRc;  // #1443
+    bool logs_ok = false;
+    CLIO_CO_AWAIT(SyncLogsReleaseHeld(/*offload=*/false, logs_ok));
+    if (!logs_ok) task->return_code_ = kSyncIoRc;  // #1443
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8347,7 +8350,9 @@ clio::run::TaskResume Runtime::SyncTag(
       CLIO_CO_RETURN;
     }
   }
-  if (!SyncLogs()) {
+  bool logs_ok = false;
+  CLIO_CO_AWAIT(SyncLogsReleaseHeld(/*offload=*/false, logs_ok));
+  if (!logs_ok) {
     // The bytes are on media but the records locating them may not be:
     // the fsync is not durable (#1443).
     task->return_code_ = kSyncIoRc;
@@ -11062,7 +11067,6 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
     for (const auto &block : blocks) {
       bytes_freed += block.size_;
     }
-    clio::run::bdev::Client bdev_client(pool_id);
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -11073,9 +11077,9 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       HLOG(kWarning, "[extent-free] resize blob={} to={} blocks=[{}]",
            blob_info.blob_name_.str(), new_size, layout);
     }
-    auto free_task = bdev_client.AsyncFreeBlocks(target_query, blocks);
-    CLIO_CO_AWAIT(free_task);
-    if (free_task->GetReturnCode() == 0) {
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (free_result == 0) {
       clio::run::ScopedCoRwReadLock read_lock(target_lock_);
       TargetInfo *target_info = registered_targets_.find(pool_id);
       if (target_info != nullptr) {
@@ -11509,7 +11513,7 @@ clio::run::TaskResume Runtime::ReadData(const clio::run::priv::vector<BlobBlock>
 
 // Block management helper functions
 
-clio::run::TaskResume Runtime::AllocateFromTarget(
+clio::run::TaskResume Runtime::TryAllocateFromTarget(
     TargetInfo &target_info, clio::run::u64 size,
     std::vector<clio::run::bdev::Block> &out_blocks, bool &success) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -11689,8 +11693,6 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
       bytes_freed += block.size_;
     }
 
-    // Get bdev client for this pool from first blob block
-    clio::run::bdev::Client bdev_client(pool_id);
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -11701,9 +11703,8 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
       HLOG(kWarning, "[extent-free] all blob={} blocks=[{}]",
            "(plan)", layout);
     }
-    auto free_task = bdev_client.AsyncFreeBlocks(target_query, blocks);
-    CLIO_CO_AWAIT(free_task);
-    clio::run::u32 free_result = free_task->GetReturnCode();
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
     if (free_result != 0) {
       HLOG(kWarning, "Failed to free blocks from pool {}", pool_id.major_);
     } else {

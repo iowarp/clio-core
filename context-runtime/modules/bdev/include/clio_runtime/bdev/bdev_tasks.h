@@ -592,12 +592,27 @@ struct AllocateBlocksTask : public clio::run::Task {
   }
 };
 
+/** What a FreeBlocksTask does with its blocks (#1605). */
+enum class FreeMode : clio::run::u32 {
+  kNow = 0,      /**< Free them: they can be allocated again at once */
+  kHold = 1,     /**< Mark them dropped; they stay allocated, across a restart
+                      too, until kRelease or kInUse */
+  kRelease = 2,  /**< Free blocks marked by kHold */
+  kInUse = 3     /**< Restart, before anything is allocated: a recovered blob
+                      uses them, so they are allocated and not held, whatever
+                      the allocator log kept */
+};
+
 /**
- * FreeBlocksTask - Free allocated blocks
+ * FreeBlocksTask - Free allocated blocks, or hold them until the metadata log
+ * that stops referencing them is durable (see FreeMode)
  */
 struct FreeBlocksTask : public clio::run::Task {
   // Task-specific data
   IN clio::run::priv::vector<Block> blocks_;  // Blocks to free
+  IN clio::run::u32 mode_ = 0;                // FreeMode
+  IN clio::run::u32 owner_container_ = 0;     // kHold: container holding them
+  IN clio::run::u64 owner_pool_ = 0;          // kHold: pool id of that container
 
   /** SHM default constructor */
   CTP_CROSS_FUN FreeBlocksTask() : clio::run::Task(), blocks_(CLIO_PRIV_ALLOC) {}
@@ -634,7 +649,7 @@ struct FreeBlocksTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(blocks_);
+    ar(blocks_, mode_, owner_container_, owner_pool_);
   }
 
   /** Serialize OUT and INOUT parameters */
@@ -653,6 +668,9 @@ struct FreeBlocksTask : public clio::run::Task {
     Task::Copy(other.template Cast<Task>());
     // Copy FreeBlocksTask-specific fields
     blocks_ = other->blocks_;
+    mode_ = other->mode_;
+    owner_container_ = other->owner_container_;
+    owner_pool_ = other->owner_pool_;
   }
 
   /** AggregateOut replica results into this task */
@@ -1077,6 +1095,62 @@ struct SyncTask : public clio::run::Task {
   /** AggregateOut replica results into this task (no OUT fields). */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
     Task::AggregateOut(other_base);
+  }
+};
+
+/**
+ * ListHeldTask - The blocks a container holds (FreeMode::kHold). Asked at a
+ * restart, to free those that no recovered blob uses.
+ */
+struct ListHeldTask : public clio::run::Task {
+  IN clio::run::u32 owner_container_;  ///< container asking
+  IN clio::run::u64 owner_pool_;       ///< its pool id (PoolId::ToU64)
+  OUT clio::run::priv::vector<Block> blocks_;  ///< its held blocks
+
+  /** SHM default constructor */
+  CTP_CROSS_FUN ListHeldTask()
+      : clio::run::Task(), owner_container_(0), owner_pool_(0),
+        blocks_(CLIO_PRIV_ALLOC) {}
+
+  /** Emplace constructor */
+  CTP_CROSS_FUN explicit ListHeldTask(const clio::run::TaskId &task_node,
+                                      const clio::run::PoolId &pool_id,
+                                      const clio::run::PoolQuery &pool_query,
+                                      clio::run::u64 owner_pool,
+                                      clio::run::u32 owner_container)
+      : clio::run::Task(task_node, pool_id, pool_query, Method::kListHeld),
+        owner_container_(owner_container), owner_pool_(owner_pool),
+        blocks_(CLIO_PRIV_ALLOC) {}
+
+  /** Serialize IN and INOUT parameters */
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeIn(Archive &ar) {
+    Task::SerializeIn(ar);
+    ar(owner_container_, owner_pool_);
+  }
+
+  /** Serialize OUT and INOUT parameters */
+  template <typename Archive>
+  CTP_CROSS_FUN void SerializeOut(Archive &ar) {
+    Task::SerializeOut(ar);
+    ar(blocks_);
+  }
+
+  /** Copy from another ListHeldTask */
+  void Copy(const ctp::ipc::FullPtr<ListHeldTask> &other) {
+    Task::Copy(other.template Cast<Task>());
+    owner_container_ = other->owner_container_;
+    owner_pool_ = other->owner_pool_;
+    blocks_ = other->blocks_;
+  }
+
+  /** AggregateOut: the union of the replicas' blocks (OUT fields only). */
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
+    Task::AggregateOut(other_base);
+    auto replica = other_base.template Cast<ListHeldTask>();
+    for (size_t i = 0; i < replica->blocks_.size(); ++i) {
+      blocks_.push_back(replica->blocks_[i]);
+    }
   }
 };
 

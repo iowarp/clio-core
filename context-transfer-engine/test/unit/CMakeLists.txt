@@ -2557,6 +2557,39 @@ set_tests_properties(cfs_persistence PROPERTIES
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
     LABELS "unit;cte;cfs;persist;msan_skip")
 
+# Freed extents wait for the WAL that drops them (#1605). Daemon and children
+# are spawned like cfs_persistence's.
+add_executable(test_extent_hold
+    test_extent_hold.cc
+)
+target_include_directories(test_extent_hold PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+)
+target_compile_definitions(test_extent_hold PRIVATE
+    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+    EXTENT_HOLD_TEST_EXE="$<TARGET_FILE:test_extent_hold>")
+target_link_libraries(test_extent_hold
+    clio_cte_core_client
+    clio_cte_core_runtime
+    clio::run::admin_client
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+add_dependencies(test_extent_hold
+    clio_run
+    clio_cte_core_runtime
+    clio_bdev_runtime
+    clio_admin_runtime)
+add_test(NAME cte_extent_hold
+    COMMAND test_extent_hold "[extent_hold]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_tests_properties(cte_extent_hold PROPERTIES
+    RESOURCE_LOCK "clio_runtime"
+    TIMEOUT 600
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+    LABELS "unit;cte;persist;msan_skip")
+
 #------------------------------------------------------------------------------
 # core_shm_cache_writethru: client SHM path + chimod flusher (DESIGN.md)
 #------------------------------------------------------------------------------

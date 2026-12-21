@@ -72,6 +72,7 @@ using clio::run::bdev::WriteTask;
 using clio::run::bdev::ReadTask;
 using clio::run::bdev::GetStatsTask;
 using clio::run::bdev::SetLifespanTask;  // Method ID 16 (optional in safe_bdev)
+using clio::run::bdev::ListHeldTask;     // Method ID 19 (same as bdev)
 using clio::run::bdev::SyncTask;         // Method ID 18 (same as bdev)
 
 using MonitorTask = clio::run::admin::MonitorTask;
