@@ -85,6 +85,7 @@ bool UseShmCache() {
   return ctp::SystemInfo::Getenv("SFS_TEST_SHM_CACHE") == "1";
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
+constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
@@ -114,6 +115,11 @@ unsigned Port() { return 14000u + static_cast<unsigned>(getpid() % 4000); }
 
 /** Runtime config: one persistent core pool, plus the shm cache over it
  *  when SFS_TEST_SHM_CACHE=1. */
+/** @return whether the test runs the core with fsync_mode "deferred" */
+bool DeferredSyncs() {
+  return !ctp::SystemInfo::Getenv(kDeferredEnv).empty();
+}
+
 std::string WriteConfig(const fs::path &work) {
   auto p = [&work](const char *name) { return (work / name).generic_string(); };
   const std::string yaml = p("single_fs.yaml");
@@ -131,7 +137,9 @@ std::string WriteConfig(const fs::path &work) {
        "        score: 1.0\n"
        "        persistence_level: long_term\n"
        "    performance:\n"
-       "      metadata_log_path: \"" << p("core_meta") << "\"\n";
+       "      metadata_log_path: \"" << p("core_meta") << "\"\n"
+       "      fsync_mode: "
+    << (DeferredSyncs() ? "deferred" : "durable") << "\n";
   if (UseShmCache()) {
     f << "  - mod_name: clio_cte_core_shm_cache_writethru\n"
          "    pool_name: single_fs_shm_cache\n"
@@ -518,6 +526,384 @@ void PhaseEvict() {
   f.Unmount();
 }
 
+// ---- phase: cut (the daemon dies right after it cut fsynced files) ----
+
+/** One file the cut phase fsyncs and then cuts. */
+struct CutCase {
+  const char *name;
+  u64 size;     ///< bytes written and fsynced
+  u64 cut;      ///< size it is cut to
+  u64 regrow;   ///< size it is then extended to, or 0
+  bool rewrite; ///< new bytes are then written from the start
+};
+
+constexpr u64 kCutPage = 1u << 20;
+constexpr CutCase kCutCases[] = {
+    {"to_zero", 3 * kCutPage + 5, 0, 0, false},
+    {"mid_page", 3 * kCutPage + 5, kCutPage + 4321, 0, false},
+    {"page_boundary", 3 * kCutPage + 5, 2 * kCutPage, 0, false},
+    {"same_page", 70000, 600, 0, false},
+    {"cut_regrow", 2 * kCutPage, kCutPage / 2, 3 * kCutPage, false},
+    {"cut_rewrite", 2 * kCutPage + 9, 0, 0, true},
+};
+constexpr u64 kRewriteBytes = kCutPage + 77;
+
+/**
+ * Fsync files, cut them and die at once. The background thread flushes the
+ * journal only after an hour here, so every record that nothing waited for
+ * dies with the process.
+ */
+void PhaseCutWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  std::vector<u64> inos;
+  for (const CutCase &c : kCutCases) {
+    const u64 ino = Make(f, sfs::kRootIno, c.name, sfs::kTypeFile);
+    CHK(ino != 0 && f.Open(ino, O_RDWR) == 0);
+    const std::string v = Pattern(c.size, static_cast<int>(inos.size()));
+    CHK(f.Write(ino, 0, v.data(), v.size()) ==
+        static_cast<std::int64_t>(v.size()));
+    CHK(f.Fsync(ino) == 0);
+    inos.push_back(ino);
+  }
+  for (size_t i = 0; i < inos.size(); ++i) {
+    const CutCase &c = kCutCases[i];
+    sfs::Attr in, out;
+    in.size = c.cut;
+    CHK(f.SetAttr(inos[i], sfs::kSetSize, in, &out) == 0);
+    if (c.regrow != 0) {
+      in.size = c.regrow;
+      CHK(f.SetAttr(inos[i], sfs::kSetSize, in, &out) == 0);
+    }
+    if (c.rewrite) {
+      const std::string v = Pattern(kRewriteBytes, 99);
+      CHK(f.Write(inos[i], 0, v.data(), v.size()) ==
+          static_cast<std::int64_t>(v.size()));
+    }
+  }
+  _exit(0);  // no unmount, no flush: as a SIGKILL leaves it
+}
+
+/**
+ * Whether a file is one a kill may leave: all its fsynced bytes, or cut,
+ * with zeros (or the rewrite's bytes) after the cut.
+ * @param c the case
+ * @param old the bytes that were fsynced
+ * @param got the bytes the file has now
+ * @return true when it is
+ */
+bool CutOutcomeOk(const CutCase &c, const std::string &old,
+                  const std::string &got) {
+  if (got == old) return true;
+  const std::string next = c.rewrite ? Pattern(kRewriteBytes, 99) : "";
+  const u64 end = std::max({c.cut, c.regrow, static_cast<u64>(next.size())});
+  if (got.size() < c.cut || got.size() > end) return false;
+  if (got.compare(0, c.cut, old, 0, c.cut) != 0) return false;
+  for (size_t i = c.cut; i < got.size(); ++i) {
+    if (got[i] != 0 && (i >= next.size() || got[i] != next[i])) return false;
+  }
+  return true;
+}
+
+/** Check every cut file, then that bytes past a cut never come back. */
+void PhaseCutVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  int seed = 0;
+  bool ok = true;
+  for (const CutCase &c : kCutCases) {
+    sfs::Attr a, in, out;
+    CHK(Resolve(f, std::string("/") + c.name, &a) == 0);
+    const std::string old = Pattern(c.size, seed++);
+    std::string got = ReadAll(f, a.ino);
+    if (!CutOutcomeOk(c, old, got)) {
+      fprintf(stderr, "%s: %zu bytes, neither the old nor the cut file\n",
+              c.name, got.size());
+      ok = false;
+      continue;
+    }
+    in.size = got.size() + 2 * kCutPage;
+    CHK(f.SetAttr(a.ino, sfs::kSetSize, in, &out) == 0);
+    got.resize(in.size, '\0');
+    CHK(ReadAll(f, a.ino) == got);
+  }
+  CHK(ok);
+  f.Unmount();
+}
+
+// ---- phase: span (the first journal chunk begins before the superblock's
+// written-back point) ----
+
+constexpr int kSpanFiles = 20;
+
+/**
+ * Leave a store as a kill leaves it when a record was logged between a
+ * write-back's snapshot and its journal flush: written_back lies inside a
+ * chunk, with a later chunk behind it (#1589). The record before that point
+ * only sets the root's mode, so skipping it loses nothing.
+ */
+void PhaseSpanWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  std::vector<sfs::Super> supers;
+  sfs::Attr in, out;
+  in.mode = 0755;
+  CHK(f.SetAttr(sfs::kRootIno, sfs::kSetMode, in, &out) == 0);
+  for (int i = 0; i < kSpanFiles; ++i) {  // each fsync flushes one chunk
+    const u64 ino =
+        Make(f, sfs::kRootIno, "s" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino != 0);
+    const std::string v = Pattern(1000 + i, i);
+    CHK(f.Write(ino, 0, v.data(), v.size()) ==
+        static_cast<std::int64_t>(v.size()));
+    CHK(f.Fsync(ino) == 0);
+  }
+  CHK(f.GetStore()->ReadSupers(&supers) == 0 && !supers.empty());
+  sfs::Super s = supers.front();
+  s.gen += 1;
+  s.written_back += 1;
+  CHK(f.GetStore()->WriteSuper(s) == 0 && f.GetStore()->SyncMeta() == 0);
+  _exit(0);
+}
+
+/** Every file the span phase fsynced is there. */
+void PhaseSpanVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < kSpanFiles; ++i) {
+    sfs::Attr a;
+    CHK(Resolve(f, "/s" + std::to_string(i), &a) == 0);
+    CHK(ReadAll(f, a.ino) == Pattern(1000 + i, i));
+  }
+  f.Unmount();
+}
+
+// ---- phase: gap (a chunk is missing with others behind it) ----
+
+/** Fsync files into several chunks, then lose a chunk in the middle. */
+void PhaseGapWork() {
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < 5; ++i) {
+    const u64 ino =
+        Make(f, sfs::kRootIno, "g" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino != 0 && f.Fsync(ino) == 0);
+  }
+  std::vector<u64> chunks;
+  CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 5);
+  f.GetStore()->DeleteChunk(chunks[2]);
+  CHK(f.GetStore()->SyncJournal() == 0);
+  _exit(0);
+}
+
+/**
+ * Durable syncs: the mount is refused, every time, and the other chunks stay.
+ * Deferred syncs: it comes up with what was before the gap, and the chunks
+ * after it have left the journal.
+ */
+void PhaseGapVerify() {
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(Opts());
+    std::vector<u64> chunks;
+    if (!DeferredSyncs()) {
+      CHK(f.Mount() == EIO);
+      CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 4);
+      continue;
+    }
+    CHK(f.Mount() == 0);
+    for (int k = 0; k < 5; ++k) {
+      sfs::Attr a;
+      CHK(Resolve(f, "/g" + std::to_string(k), &a) == (k < 2 ? 0 : ENOENT));
+    }
+    const std::string name = "new" + std::to_string(i);
+    const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+    CHK(ino != 0 && f.Fsync(ino) == 0);
+    f.Unmount();
+  }
+}
+
+// ---- phase: super (what Mount does about an unusable superblock) ----
+
+/** Raw access to a filesystem's metadata blobs, past the store. */
+class RawMeta {
+ public:
+  /** @param fs_name filesystem name; @param part its tag ("/meta",
+   *  "/journal" or "/data"). */
+  explicit RawMeta(const std::string &fs_name,
+                   const std::string &part = "/meta")
+      : core_(Opts().core) {
+    auto f = core_.AsyncGetOrCreateTag(fs_name + part,
+                                       clio::cte::core::TagId::GetNull(),
+                                       clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    tag_ = f->tag_id_;
+  }
+  /** Every blob of the tag: name -> bytes. */
+  std::map<std::string, std::string> All() {
+    auto f = core_.AsyncGetContainedBlobs(tag_, clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+    std::map<std::string, std::string> out;
+    for (const std::string &name : f->blob_names_) {
+      u64 size = 0;
+      CHK(core_.GetBlobSize(tag_, name, &size,
+                            clio::run::PoolQuery::Local()) == 0);
+      std::string b(size, '\0');
+      CHK(core_.GetBlob(tag_, name, 0, size, b.data(), 0, nullptr,
+                        clio::run::PoolQuery::Local()) == 0);
+      out[name] = b;
+    }
+    return out;
+  }
+  /** Replace superblock copy `slot`. */
+  void PutSuper(u32 slot, const std::string &b) {
+    CHK(core_.PutBlob(tag_, SuperName(slot), 0, b.size(), b.data(), -1.0f,
+                      nullptr, clio::cte::core::kCtePutReplace,
+                      clio::run::PoolQuery::Local()) == 0);
+  }
+  /** Delete superblock copy `slot`. */
+  void DropSuper(u32 slot) {
+    auto f = core_.AsyncDelBlob(tag_, SuperName(slot),
+                                clio::run::PoolQuery::Local());
+    f.Wait();
+    CHK(f->GetReturnCode() == 0);
+  }
+  /** Delete every blob of the tag whose name is not in `keep`. */
+  void DropAllBut(const std::set<std::string> &keep) {
+    for (const auto &[name, bytes] : All()) {
+      if (keep.count(name) != 0) continue;
+      auto f = core_.AsyncDelBlob(tag_, name, clio::run::PoolQuery::Local());
+      f.Wait();
+      CHK(f->GetReturnCode() == 0);
+    }
+  }
+  static std::string SuperName(u32 slot) {
+    return "super." + std::to_string(slot);
+  }
+
+ private:
+  clio::cte::core::Client core_;
+  clio::cte::core::TagId tag_;
+};
+
+/** The superblock `b` as a version with one more field would write it. */
+std::string WithUnknownField(const std::string &b) {
+  namespace fmt = sfs::format;
+  fmt::Reader r(b.data(), b.size());
+  u32 magic = 0, n = 0;
+  const char *p = nullptr;
+  CHK(r.U32(&magic) && r.U32(&n) && r.Bytes(n, &p));
+  const std::string body = std::string(p, n) + std::string(12, '\7');
+  std::string out;
+  fmt::Writer w(&out);
+  w.U32(magic);
+  w.U32(static_cast<u32>(body.size()));
+  w.Bytes(body.data(), body.size());
+  w.U64(fmt::Checksum(body.data(), body.size()));
+  return out;
+}
+
+/** Mount refuses with `want`, twice, and changes no metadata blob. */
+void CheckRefused(RawMeta &raw, int want) {
+  const auto before = raw.All();
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == want);
+  }
+  CHK(raw.All() == before);
+}
+
+/** Mount works and the file made first is whole. */
+void CheckMounts() {
+  sfs::Fs f(Opts());
+  sfs::Attr a;
+  CHK(MountFs(f) == 0);
+  CHK(Resolve(f, "/kept", &a) == 0);
+  CHK(ReadAll(f, a.ino) == Pattern(300000, 5));
+  f.Unmount();
+}
+
+/** Write one file into a new filesystem. */
+void MakeKept() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  const u64 ino = Make(f, sfs::kRootIno, "kept", sfs::kTypeFile);
+  const std::string v = Pattern(300000, 5);
+  CHK(ino != 0 && f.Write(ino, 0, v.data(), v.size()) ==
+                      static_cast<std::int64_t>(v.size()));
+  CHK(f.Fsync(ino) == 0);
+  f.Unmount();
+}
+
+/** Only a blank store is formatted; any other without a usable superblock is
+ *  refused and left as it is (#1609). */
+void PhaseSuper() {
+  MakeKept();
+  RawMeta raw(Opts().name);
+  const auto supers = [&raw](std::string *s) {
+    auto all = raw.All();
+    for (u32 i = 0; i < 2; ++i) s[i] = all.at(RawMeta::SuperName(i));
+  };
+  const auto damaged = [](std::string b) {
+    b[b.size() / 2] ^= 0x40;
+    return b;
+  };
+  std::string s[2];
+  for (u32 slot = 0; slot < 2; ++slot) {  // one damaged: the other serves
+    supers(s);
+    raw.PutSuper(slot, damaged(s[slot]));
+    CheckMounts();
+  }
+  supers(s);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, damaged(s[i]));
+  CheckRefused(raw, EIO);
+  for (u32 i = 0; i < 2; ++i) raw.PutSuper(i, WithUnknownField(s[i]));
+  CheckRefused(raw, EPROTO);
+  for (u32 i = 0; i < 2; ++i) raw.DropSuper(i);
+  CheckRefused(raw, EIO);
+
+  sfs::Super sup[2];
+  for (u32 i = 0; i < 2; ++i) {
+    CHK(sfs::DecodeSuper(s[i], &sup[i]) == sfs::SuperState::kValid);
+    raw.PutSuper(i, s[i]);
+  }
+  const u32 newest = sup[0].gen > sup[1].gen ? 0 : 1;
+  sup[newest].layout = sfs::kLayoutSharedData + 1;
+  std::string b;
+  sfs::EncodeSuper(sup[newest], &b);
+  raw.PutSuper(newest, b);
+  CheckRefused(raw, EPROTO);
+  raw.PutSuper(newest, WithUnknownField(s[newest]));
+  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
+  raw.PutSuper(newest, s[newest]);
+  CheckMounts();
+}
+
+/** A blank store is formatted, and so is one whose first format was cut
+ *  short before the superblock. */
+void PhaseBlank() {
+  sfs::Options o = Opts();
+  o.name = "single_fs_blank";
+  for (int i = 0; i < 2; ++i) {
+    sfs::Fs f(o);
+    CHK(MountFs(f) == 0);
+    CHK(List(f, sfs::kRootIno).empty());
+    f.Unmount();
+    // Leave what a format cut short before its superblock leaves: the
+    // root's first inode and directory block copies, nothing else.
+    RawMeta(o.name).DropAllBut({"i1.0", "d1.0.0"});
+    RawMeta(o.name, "/journal").DropAllBut({});
+    RawMeta(o.name, "/data").DropAllBut({});
+  }
+}
+
 // ---- phase: kill (the daemon dies mid-workload) ----
 
 /**
@@ -685,6 +1071,22 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseDir();
   } else if (phase == "evict") {
     PhaseEvict();
+  } else if (phase == "cut_work") {
+    PhaseCutWork();
+  } else if (phase == "cut_verify") {
+    PhaseCutVerify();
+  } else if (phase == "span_work") {
+    PhaseSpanWork();
+  } else if (phase == "span_verify") {
+    PhaseSpanVerify();
+  } else if (phase == "gap_work") {
+    PhaseGapWork();
+  } else if (phase == "gap_verify") {
+    PhaseGapVerify();
+  } else if (phase == "super") {
+    PhaseSuper();
+  } else if (phase == "blank") {
+    PhaseBlank();
   } else if (phase == "kill_work") {
     PhaseKillWork();
   } else if (phase == "kill_verify") {
@@ -706,6 +1108,37 @@ TEST_CASE("single_fs: a directory across block splits", "[single_fs]") {
 
 TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
   RunPhases({"evict"});
+}
+
+TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
+          "[single_fs][crash]") {
+  RunPhases({"cut_work", "cut_verify"});
+}
+
+TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
+          "[single_fs][crash]") {
+  RunPhases({"span_work", "span_verify"});
+}
+
+TEST_CASE("single_fs: a journal with a gap is not mounted",
+          "[single_fs][crash]") {
+  RunPhases({"gap_work", "gap_verify"});
+}
+
+TEST_CASE("single_fs: a gap left by deferred syncs is mounted up to it",
+          "[single_fs][crash]") {
+  ctp::SystemInfo::Setenv(kDeferredEnv, "1", 1);
+  RunPhases({"gap_work", "gap_verify"});
+  ctp::SystemInfo::Unsetenv(kDeferredEnv);
+}
+
+TEST_CASE("single_fs: a store without a usable superblock is not formatted",
+          "[single_fs][crash]") {
+  RunPhases({"super"});
+}
+
+TEST_CASE("single_fs: a blank store is formatted", "[single_fs]") {
+  RunPhases({"blank"});
 }
 
 /** What happens to the runtime after the daemon is killed. */

@@ -248,6 +248,12 @@ struct Super {
   /** Where file data lives (kLayout*); a superblock written before the
    *  field existed decodes as kLayoutTagPerFile. */
   u32 layout = kLayoutSharedData;
+  /** 1: the journal may hold chunks put while the core ran with
+   *  fsync_mode "deferred", whose syncs promise nothing. Losing some of them
+   *  with the runtime is then an accepted outcome. Encoded only when set:
+   *  older versions reject a superblock with bytes they do not know, and
+   *  would format the store again. */
+  u32 deferred = 0;
 };
 
 /**
@@ -257,13 +263,20 @@ struct Super {
  */
 void EncodeSuper(const Super &s, std::string *out);
 
+/** What DecodeSuper made of a superblock's bytes. */
+enum class SuperState {
+  kValid,
+  kDamaged,  ///< torn or altered: the checksum does not match
+  kNewer,    ///< whole, but with fields this version does not know
+};
+
 /**
  * Decode a superblock.
  * @param blob the bytes
- * @param s receives it
- * @return false when torn or malformed
+ * @param s receives it (kNewer: only its generation)
+ * @return what the bytes are
  */
-bool DecodeSuper(const std::string &blob, Super *s);
+SuperState DecodeSuper(const std::string &blob, Super *s);
 
 }  // namespace clio::cte::single_fs
 

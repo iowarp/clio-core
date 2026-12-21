@@ -161,17 +161,51 @@ class Store {
   /** Delete a chunk. @param no the chunk number */
   void DeleteChunk(u64 no);
 
+  /**
+   * Move a chunk out of the journal, to a blob "lost.<gen>.<chunk name>" of
+   * the same tag, which replay ignores. A chunk that cannot be read is moved
+   * as far as its bytes can be.
+   * @param no the chunk
+   * @param gen tells the moves of different mounts apart
+   * @return 0 or an errno (the chunk is then still in the journal)
+   */
+  int SetAsideChunk(u64 no, u64 gen);
+
+  /**
+   * Ask the core whether a sync means durable.
+   * @param deferred receives 1 when fsync_mode is "deferred", else 0
+   * @return 0 or an errno
+   */
+  int SyncIsDeferred(u32 *deferred);
+
   /** @return 0, or an errno when the journal tag did not sync */
   int SyncJournal();
 
   // ---- superblock: two slots, the larger valid generation is current ----
 
+  /** The superblock copies that are there but not usable. */
+  struct BadSupers {
+    u32 damaged = 0;    ///< copies whose checksum does not match
+    u32 newer = 0;      ///< copies a newer version wrote
+    u64 newer_gen = 0;  ///< the largest generation among those
+  };
+
   /**
    * Read both superblock copies.
    * @param out receives the valid ones (0, 1 or 2)
+   * @param bad receives what the other copies that exist are (or nullptr)
    * @return 0 or EIO
    */
-  int ReadSupers(std::vector<Super> *out);
+  int ReadSupers(std::vector<Super> *out, BadSupers *bad = nullptr);
+
+  /**
+   * Whether this store never held a filesystem: no metadata, no journal and
+   * no file data. What a first format leaves when it dies before its
+   * superblock (the empty root) counts as never.
+   * @param blank receives the answer
+   * @return 0 or EIO
+   */
+  int IsBlank(bool *blank);
 
   /**
    * Write a superblock into slot gen % 2 (not durable until SyncMeta).
