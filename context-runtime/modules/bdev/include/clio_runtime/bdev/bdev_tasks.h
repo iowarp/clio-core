@@ -599,7 +599,7 @@ enum class FreeMode : clio::run::u32 {
                       too, until kRelease or kInUse */
   kRelease = 2,  /**< Free blocks marked by kHold */
   kInUse = 3     /**< Restart, before anything is allocated: a recovered blob
-                      uses them, so they are allocated and not held, whatever
+                      uses them, so they are allocated, not held, whatever
                       the allocator log kept */
 };
 
