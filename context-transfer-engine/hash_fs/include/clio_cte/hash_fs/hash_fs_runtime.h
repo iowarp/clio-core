@@ -2963,6 +2963,12 @@ static constexpr int kFsRedirect = 0x10000;
  *  step (it does not own the new id): nothing was stored or inserted; the
  *  sender uses the two-step create. */
 static constexpr int kFsNoCombine = 0x10001;
+/** An inode op reached a container that does not own the inode in its own
+ *  view of membership: the caller already sees it as the stand-in for a
+ *  dead home, and this node has not declared that death yet (each node
+ *  declares it on its own, ~0.5 s apart). CallShard reports it as a lost
+ *  node, so callers that retry on one ask again; never ENOENT. */
+static constexpr int kFsNotOwnerYet = 0x10002;
 
 /**
  * Add one finished task to the per-method timing totals that

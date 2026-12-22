@@ -215,6 +215,12 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   if (node_lost != nullptr) *node_lost = false;
   if (target == container_id_) {
     CLIO_CO_AWAIT(ExecShardOp(op, req, resp));
+    if (resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+      // Membership moved the inode away between the caller's choice and now.
+      if (node_lost != nullptr) *node_lost = true;
+      resp = FsResp();
+      resp.rc_ = EIO;
+    }
     CLIO_CO_RETURN;
   }
   std::string enc;
@@ -226,7 +232,15 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
           static_cast<clio::run::ContainerId>(target)));
   CLIO_CO_AWAIT(t);
   resp = FsResp();
-  if (t->GetReturnCode() != 0 || !DecResp(t->resp_.str(), &resp)) {
+  const bool answered =
+      t->GetReturnCode() == 0 && DecResp(t->resp_.str(), &resp);
+  if (answered && resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+    // The target does not own it yet (it has not declared the home dead):
+    // as unreachable as the home, for this call.
+    if (node_lost != nullptr) *node_lost = true;
+    resp = FsResp();
+    resp.rc_ = EIO;
+  } else if (!answered) {
     // The owner is unreachable (dead node, network timeout): the state it
     // owns is unavailable, which POSIX can only express as an I/O error.
     if (node_lost != nullptr &&
@@ -394,6 +408,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   rc = 0;
   int load_err = 0;
   CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
+  if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
+    // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
+    // this container owns, so "no such inode" here would be a guess.
+    rc = kFsNotOwnerYet;
+    CLIO_CO_RETURN;
+  }
   if (load_err != 0 && FindInode(req.id_) == nullptr) {
     // The record is unreadable (its owner down with no copy here, #1166):
     // nothing below may answer "no such inode" for it.
