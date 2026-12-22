@@ -54,6 +54,12 @@ namespace clio::cte::hash_fs {
 /** Volume flag (root record): names are compared case-insensitively. */
 GLOBAL_CROSS_CONST clio::run::u32 kVolumeCaseInsensitive = 1u;
 
+/** Volume version a container records in its system tag (#1615).
+ *  1: the CTE core's metadata WAL may be WAL4. Builds before the record
+ *  existed do not read it; a later build refuses a volume whose version is
+ *  newer than the one it knows. */
+GLOBAL_CROSS_CONST clio::run::u32 kHfsVolumeVersion = 1u;
+
 /** The persisted attributes of one inode. */
 struct Inode {
   clio::cte::core::TagId tag_id_;          ///< the inode's id (its tag)

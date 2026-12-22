@@ -1063,15 +1063,44 @@ void PhaseSuper() {
     raw.PutSuper(i, s[i]);
   }
   const u32 newest = sup[0].gen > sup[1].gen ? 0 : 1;
-  sup[newest].layout = sfs::kLayoutSharedData + 1;
+  // A layout newer than this build knows is refused.
+  sup[newest].layout = sfs::kLayoutSharedDataWal4 + 1;
   std::string b;
   sfs::EncodeSuper(sup[newest], &b);
   raw.PutSuper(newest, b);
   CheckRefused(raw, EPROTO);
-  raw.PutSuper(newest, WithUnknownField(s[newest]));
-  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
-  raw.PutSuper(newest, s[newest]);
+  // Layout 1 (written before WAL4) still mounts: the mount upgrades it.
+  sup[newest].layout = sfs::kLayoutSharedData;
+  sfs::EncodeSuper(sup[newest], &b);
+  raw.PutSuper(newest, b);
   CheckMounts();
+  supers(s);
+  for (u32 i = 0; i < 2; ++i) {
+    CHK(sfs::DecodeSuper(s[i], &sup[i]) == sfs::SuperState::kValid);
+    CHK(sup[i].layout == sfs::kLayoutSharedDataWal4);
+  }
+  const u32 latest = sup[0].gen > sup[1].gen ? 0 : 1;
+  raw.PutSuper(latest, WithUnknownField(s[latest]));
+  CheckRefused(raw, EPROTO);  // the older copy must not be used instead
+  raw.PutSuper(latest, s[latest]);
+  CheckMounts();
+}
+
+/** After a mount, both superblock copies say layout 2 (#1615). */
+void PhaseSuperLayout() {
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    f.Unmount();
+  }
+  RawMeta raw(Opts().name);
+  const auto all = raw.All();
+  for (u32 i = 0; i < 2; ++i) {
+    sfs::Super sup;
+    CHK(sfs::DecodeSuper(all.at(RawMeta::SuperName(i)), &sup) ==
+        sfs::SuperState::kValid);
+    CHK(sup.layout == sfs::kLayoutSharedDataWal4);
+  }
 }
 
 /** A blank store is formatted, and so is one whose first format was cut
@@ -1178,7 +1207,11 @@ void PhaseKillWork() {
 void PhaseKillVerify() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
   std::map<std::string, std::pair<int, size_t>> want;  // name -> seed, size
-  std::string pend_prev, pend_gone;  // an intent with no completion yet
+  // An intent with no completion yet, per writer ("f<pid>"): two work
+  // phases with no verify between them each leave one, and the second
+  // writer's must not hide the first's.
+  std::map<std::string, std::pair<std::string, std::string>> pend;
+  auto writer = [](const std::string &n) { return n.substr(0, n.find('_')); };
   std::ifstream in(ledger);
   std::string op, name;
   while (in >> op >> name) {
@@ -1188,18 +1221,17 @@ void PhaseKillVerify() {
       in >> seed >> size;
       want[name] = {seed, size};
     } else if (op == "p") {
-      pend_prev = name;
-      in >> pend_gone;
+      std::string gone;
+      in >> gone;
+      pend[writer(name)] = {name, gone};
     } else if (op == "r") {
       want[name + "r"] = want[name];
       want.erase(name);
     } else if (op == "u") {
       want.erase(name);
-      pend_prev.clear();
-      pend_gone.clear();
+      pend.erase(writer(name));
     } else if (op == "c") {  // an intent a verify found had not happened
-      pend_prev.clear();
-      pend_gone.clear();
+      pend.erase(writer(name));
     }
   }
   fprintf(stderr, "kill verify: %zu ledgered files\n", want.size());
@@ -1209,9 +1241,12 @@ void PhaseKillVerify() {
   for (const auto &[n, sv] : want) {
     sfs::Attr a;
     int rc = Resolve(f, "/k/" + n, &a);
-    if (rc == ENOENT && n == pend_gone) continue;  // its unlink went through
-    if (rc == ENOENT && n == pend_prev) {
-      rc = Resolve(f, "/k/" + n + "r", &a);  // its rename went through
+    auto p = pend.find(writer(n));
+    if (p != pend.end()) {
+      if (rc == ENOENT && n == p->second.second) continue;  // unlinked
+      if (rc == ENOENT && n == p->second.first) {
+        rc = Resolve(f, "/k/" + n + "r", &a);  // its rename went through
+      }
     }
     if (rc != 0) {
       fprintf(stderr, "missing %s: %d\n", n.c_str(), rc);
@@ -1222,16 +1257,17 @@ void PhaseKillVerify() {
   }
   // An intent the kill cut short: record the outcome this mount found, so
   // later rounds expect exactly it (it is durable from here on).
-  if (!pend_prev.empty()) {
+  for (const auto &[w, intent] : pend) {
+    (void)w;
     sfs::Attr a;
     std::ofstream led(ledger, std::ios::app);
-    if (Resolve(f, "/k/" + pend_prev, &a) == ENOENT) {
-      led << "r " << pend_prev << "\n";
+    if (Resolve(f, "/k/" + intent.first, &a) == ENOENT) {
+      led << "r " << intent.first << "\n";
     }
-    if (Resolve(f, "/k/" + pend_gone, &a) == ENOENT) {
-      led << "u " << pend_gone << "\n";
+    if (Resolve(f, "/k/" + intent.second, &a) == ENOENT) {
+      led << "u " << intent.second << "\n";
     } else {
-      led << "c " << pend_gone << "\n";
+      led << "c " << intent.second << "\n";
     }
     led << std::flush;
   }
@@ -1243,6 +1279,49 @@ void PhaseKillVerify() {
     CHK(f.GetAttr(ino, &a) == 0);
     CHK(n[0] == 'f');
   }
+  f.Unmount();
+}
+
+/**
+ * The checker's control: unlink, durably, the oldest ledgered file that no
+ * intent names, so kill_verify must report it missing.
+ */
+void PhaseDropOne() {
+  const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
+  std::vector<std::string> written;
+  std::set<std::string> named;  // by a p, r, u or c line
+  std::ifstream in(ledger);
+  std::string op, name;
+  while (in >> op >> name) {
+    if (op == "w") {
+      int seed = 0;
+      size_t size = 0;
+      in >> seed >> size;
+      written.push_back(name);
+    } else {
+      named.insert(name);
+      if (op == "p") {
+        std::string gone;
+        in >> gone;
+        named.insert(gone);
+      }
+    }
+  }
+  std::string victim;
+  for (const auto &n : written) {
+    if (named.count(n) == 0) {
+      victim = n;
+      break;
+    }
+  }
+  CHK(!victim.empty());
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  sfs::Attr kd;
+  CHK(Resolve(f, "/k", &kd) == 0);
+  CHK(f.Unlink(kd.ino, victim) == 0);
+  CHK(f.Fsync(kd.ino) == 0);
+  fprintf(stderr, "drop one: unlinked %s\n", victim.c_str());
   f.Unmount();
 }
 
@@ -1285,6 +1364,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseKillWork();
   } else if (phase == "kill_verify") {
     PhaseKillVerify();
+  } else if (phase == "drop_one") {
+    PhaseDropOne();
+  } else if (phase == "super_layout") {
+    PhaseSuperLayout();
   } else {
     FAIL("unknown phase " << phase);
   }
@@ -1416,6 +1499,155 @@ void RunDaemonKills(int rounds, RuntimeFate fate) {
   rt->Stop(work);
   ctp::SystemInfo::Unsetenv(kLedgerEnv);
   if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+/**
+ * The format magic of every core WAL shard under `work`.
+ * @param work the test's storage root
+ * @return magic per shard file ("core_meta.tag.0" ...)
+ */
+std::map<std::string, uint32_t> WalMagics(const fs::path &work) {
+  std::map<std::string, uint32_t> out;
+  for (const auto &e : fs::directory_iterator(work)) {
+    const std::string n = e.path().filename().string();
+    const bool shard = n.rfind("core_meta.tag.", 0) == 0 ||
+                       n.rfind("core_meta.blob.", 0) == 0;
+    if (!shard || n.find(".bad.") != std::string::npos ||
+        n.find("tmp") != std::string::npos) {
+      continue;
+    }
+    std::ifstream in(e.path(), std::ios::binary);
+    uint32_t magic = 0;
+    in.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+    out[n] = magic;
+  }
+  return out;
+}
+
+constexpr uint32_t kWal3Magic = 0x57414C33u;  // "WAL3"
+constexpr uint32_t kWal4Magic = 0x57414C34u;  // "WAL4"
+
+/**
+ * Upgrade a store an older build wrote (WAL3 shards, layout 1) and kill
+ * everything at `point` of the upgrade (#1615). The next start, on this
+ * build, must mount it with every fsynced file, and a mount must finish the
+ * upgrade: layout 2 and only WAL4 shards.
+ * @param point CLIO_TEST_KILL_AT value, or empty for an upgrade not killed
+ * @param in_runtime the point is in the runtime (else in the daemon)
+ */
+void RunUpgradeKill(const std::string &point, bool in_runtime) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  // 1. The older build's store: fsynced files, then a kill of everything.
+  ctp::SystemInfo::Setenv("CLIO_TEST_OLD_FORMAT", "1", 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "old"));
+  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  rt->server.Kill();
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_OLD_FORMAT");
+  {
+    const auto magics = WalMagics(work);
+    REQUIRE_FALSE(magics.empty());
+    for (const auto &m : magics) {
+      INFO(m.first);
+      REQUIRE(m.second == kWal3Magic);
+    }
+  }
+  // 2. This build, killed at `point` of the upgrade: the mount at the start
+  // of kill_work writes layout 2 and has the core snapshot.
+  if (in_runtime) ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "upgrade"));
+  if (!in_runtime && !point.empty()) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+  }
+  // The daemon exits by itself at a daemon point; at a runtime point it
+  // fails or hangs once the runtime is gone. Either way what counts is what
+  // the store holds afterwards.
+  const int rc = RunPhase("kill_work", work, 4000);
+  INFO("upgrade phase rc " << rc);
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_KILL_AT");
+  if (in_runtime && !point.empty()) {
+    for (int i = 0; i < 100 && rt->server.IsRunning(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    REQUIRE_FALSE(rt->server.IsRunning());  // it reached the point
+  }
+  rt->server.Kill();
+  // 3. Restart and verify: every fsynced file, and the upgrade done.
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "after"));
+  REQUIRE(RunPhase("kill_verify", work) == 0);
+  REQUIRE(RunPhase("super_layout", work) == 0);
+  rt->Stop(work);
+  for (const auto &m : WalMagics(work)) {
+    INFO(m.first);
+    REQUIRE(m.second == kWal4Magic);
+  }
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: an older build's store is upgraded", "[single_fs][crash]") {
+  RunUpgradeKill("", false);
+}
+
+TEST_CASE("single_fs: an upgrade killed after the layout write",
+          "[single_fs][crash]") {
+  RunUpgradeKill("sfs_layout_written", false);
+}
+
+TEST_CASE("single_fs: an upgrade killed mid-snapshot", "[single_fs][crash]") {
+  RunUpgradeKill("core_snapshot_unpublished", true);
+}
+
+TEST_CASE("single_fs: an upgrade killed before the WAL3 shards are rewritten",
+          "[single_fs][crash]") {
+  RunUpgradeKill("core_snapshot_published", true);
+}
+
+/**
+ * Two work phases, each ended by killing the daemon and runtime, with no
+ * verify between them: the first writer's last intent is still open when
+ * the second writes its own. kill_verify must track both.
+ * @param drop unlink a ledgered file first (the checker's control)
+ * @return kill_verify's exit code
+ */
+int RunTwoWorkPhases(bool drop) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "one"));
+  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "two"));
+  REQUIRE(RunPhase("kill_work", work, 4000) == 0);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "verify"));
+  if (drop) REQUIRE(RunPhase("drop_one", work) == 0);
+  const int rc = RunPhase("kill_verify", work);
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("single_fs: two killed work phases keep what was fsynced",
+          "[single_fs][crash]") {
+  REQUIRE(RunTwoWorkPhases(false) == 0);
+}
+
+TEST_CASE("single_fs: the kill checker sees a file lost across two phases",
+          "[single_fs][crash]") {
+  // The control: a ledgered file removed on purpose must be reported, so
+  // tracking each writer's open intent does not hide a real loss.
+  REQUIRE(RunTwoWorkPhases(true) != 0);
 }
 
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",

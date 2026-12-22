@@ -48,6 +48,9 @@
  */
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cerrno>
 #include <unordered_set>
 
@@ -146,7 +149,21 @@ int Fs::Format() {
     s->next_ino = 2;
     s->first_chunk = 0;
     s->clean = 1;  // nothing was ever put: no stray bytes anywhere
+    s->layout = OldFormatForced() ? kLayoutSharedData : kLayoutSharedDataWal4;
   });
+}
+
+bool Fs::OldFormatForced() {
+  const char *v = std::getenv("CLIO_TEST_OLD_FORMAT");
+  return v != nullptr && v[0] == '1';
+}
+
+void Fs::KillPoint(const char *point) {
+  const char *at = std::getenv("CLIO_TEST_KILL_AT");
+  if (at == nullptr || std::strcmp(at, point) != 0) return;
+  std::fprintf(stderr, "CLIO_TEST_KILL_AT: exiting at %s\n", point);
+  std::fflush(stderr);
+  std::_Exit(137);
 }
 
 int Fs::LoadSuper() {
@@ -182,14 +199,14 @@ int Fs::LoadSuper() {
          "other (generation {})", opt_.name, supers.front().gen);
   }
   committed_ = supers.front();
-  if (committed_.layout > kLayoutSharedData) {
+  if (committed_.layout > kLayoutSharedDataWal4) {
     HLOG(kError, "single_fs {}: not mounting: this store has layout {}, newer "
          "than this version knows ({}). Mount it with the version that wrote "
          "it. Nothing was changed", opt_.name, committed_.layout,
-         kLayoutSharedData);
+         kLayoutSharedDataWal4);
     return EPROTO;
   }
-  if (committed_.layout != kLayoutSharedData) {
+  if (committed_.layout < kLayoutSharedData) {
     HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
          "with one data tag per file (layout {}); this version keeps file data "
          "in one shared tag and cannot read it. Copy the files out with the "
@@ -214,15 +231,35 @@ int Fs::Mount() {
   written_back_ = committed_.written_back;
   next_ino_ = ino_ceiling_ = committed_.next_ino;
   next_seq_ = written_back_ + 1;
-  // Unclean from here until Unmount says otherwise.
+  // Unclean from here until Unmount says otherwise. The layout says the
+  // core's WAL may be WAL4 from now on, so builds before it refuse the store.
+  const bool old_format = OldFormatForced();
   rc = CommitSuper([&](Super *s) {
     s->clean = 0;
     s->crash_gen = crash_gen_;
+    s->layout = old_format ? kLayoutSharedData : kLayoutSharedDataWal4;
   });
   if (rc != 0) {
     HLOG(kError, "single_fs {}: superblock commit failed at mount: {}", opt_.name,
          rc);
     return rc;
+  }
+  KillPoint("sfs_layout_written");
+  // Put that superblock in a core snapshot before anything else of this
+  // mount reaches the WAL (#1615). The core restored and replayed its WAL --
+  // an older build's WAL3 shards included -- when it was created, before
+  // this mount, so the snapshot holds every record they held; the core
+  // rewrites them as WAL4 only after it. A build that cannot read WAL4 reads
+  // the snapshot, finds this layout and refuses the store. On every mount,
+  // not only the first: a mount killed before its snapshot leaves layout 2
+  // behind with no snapshot naming it.
+  if (!old_format) {
+    rc = store_.SnapshotCore();
+    if (rc != 0) {
+      HLOG(kError, "single_fs {}: core snapshot failed at mount: {}",
+           opt_.name, rc);
+      return rc;
+    }
   }
   rc = Recover();
   if (rc == 0) rc = RecordSyncMode();

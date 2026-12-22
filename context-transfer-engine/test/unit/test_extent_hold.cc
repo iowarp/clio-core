@@ -47,6 +47,11 @@
  *    The blobs are intact.
  *  - churn: far more than the tier's capacity is written and deleted from
  *    concurrent puts. Only allocations that find no space sync the WAL.
+ *  - commit cut (#1615): blobs put after the last commit round, then a power
+ *    loss that kept their WAL records but not their data. After the reboot
+ *    no blob may read bytes other than its own: the records no commit record
+ *    covers are cut. The controls (no cut, and the WAL3 format, which has no
+ *    commit file) must show the foreign bytes, so the check can see the bug.
  */
 
 #include <chrono>
@@ -60,6 +65,7 @@
 #include <thread>
 #include <vector>
 
+#include "clio_cte/core/commit_log.h"
 #include "clio_cte/core/core_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -91,9 +97,10 @@ fs::path WorkDir() {
 /**
  * Write the runtime config.
  * @param work working directory
+ * @param wal give the core a WAL (metadata_log_path)
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool wal = true) {
   const std::string yaml = (work / "hold.yaml").generic_string();
   std::ofstream f(yaml);
   f << "compose:\n"
@@ -108,9 +115,12 @@ std::string WriteConfig(const fs::path &work) {
        "        capacity_limit: 64mb\n"
        "        score: 1.0\n"
        "        persistence_level: long_term\n"
-       "    performance:\n"
-       "      metadata_log_path: \"" << (work / "wal").generic_string()
-    << "\"\n"
+       "    performance:\n";
+  if (wal) {
+    f << "      metadata_log_path: \"" << (work / "wal").generic_string()
+      << "\"\n";
+  }
+  f <<
        // Only an explicit sync, or an allocation without space, syncs it.
        "      flush_metadata_period_ms: 0\n";
   return yaml;
@@ -381,6 +391,121 @@ void PhaseShardCheck() {
   REQUIRE(back == 0);
 }
 
+/** Name of one of the blobs put after the last commit round. */
+std::string FreshName(int i) { return "fresh_" + std::to_string(i); }
+
+/** Child: put blobs of 0x33, commit them, delete them and commit again, so
+ *  that the tier holds their bytes in space that is free. */
+void PhaseScratch() {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    REQUIRE(io.Put("scratch_" + std::to_string(i), 0x33) == 0);
+  }
+  auto s1 = cte->AsyncSyncTag(io.Id());
+  s1.Wait();
+  REQUIRE(s1->GetReturnCode() == 0);
+  for (int i = 0; i < kOldBlobs; ++i) io.Del("scratch_" + std::to_string(i));
+  auto s2 = cte->AsyncSyncTag(io.Id());
+  s2.Wait();
+  REQUIRE(s2->GetReturnCode() == 0);
+}
+
+/** Child: put blobs of 0x22 after the last commit round; nothing syncs. */
+void PhaseFresh() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Put(FreshName(i), 0x22) == 0);
+}
+
+/** Child: after the power loss, every fresh blob the core still knows must
+ *  read as its own bytes. Prints how many came back and how many did not
+ *  read as their own (FOREIGN). */
+void PhaseFreshCheck() {
+  BlobIo io;
+  int present = 0;
+  int foreign = 0;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    if (!io.Exists(FreshName(i))) continue;
+    ++present;
+    if (!io.Holds(FreshName(i), 0x22)) ++foreign;
+  }
+  std::printf("COMMIT-CUT present=%d foreign=%d of %d\n", present, foreign,
+              kOldBlobs);
+  REQUIRE(foreign == 0);
+}
+
+/** Child: concurrent fsyncs while every device sync fails (the daemon's
+ *  CLIO_TEST_FAIL_DEVICE_SYNC flag file exists), then one after it is gone.
+ *  Every fsync a failed round covered must fail; none may report success. */
+void PhaseSyncFail() {
+  BlobIo io;
+  REQUIRE(io.Put(FreshName(0), 0x22) == 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  const std::string flag = ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  REQUIRE(!flag.empty());
+  // The commit file (#1615) must gain no record from a round whose device
+  // sync failed: a commit record is written only after the data is durable.
+  const std::string commit_file =
+      (fs::path(flag).parent_path() / "wal.commit").string();
+  clio::run::u64 cut_before = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_before);
+  { std::ofstream(flag) << "1"; }
+  // Rounds run one at a time and each failing one takes 300 ms: most of
+  // these wait behind another's round, and share one.
+  std::vector<clio::run::Future<clio::cte::core::SyncTagTask>> syncs;
+  for (int i = 0; i < 6; ++i) syncs.push_back(cte->AsyncSyncTag(io.Id()));
+  int failed = 0;
+  for (auto &s : syncs) {
+    s.Wait();
+    if (s->GetReturnCode() != 0) ++failed;
+  }
+  clio::run::u64 cut_failed = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_failed);
+  std::printf("SYNC-FAIL failed=%d of 6 commit_cut before=%llu after=%llu\n",
+              failed, static_cast<unsigned long long>(cut_before),
+              static_cast<unsigned long long>(cut_failed));
+  REQUIRE(failed == 6);
+  REQUIRE(cut_failed == cut_before);
+  fs::remove(flag);
+  // The next fsync starts a fresh round, and it succeeds and commits.
+  auto ok = cte->AsyncSyncTag(io.Id());
+  ok.Wait();
+  REQUIRE(ok->GetReturnCode() == 0);
+  clio::run::u64 cut_after = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_after);
+  REQUIRE(cut_after > cut_before);
+}
+
+/**
+ * A core with no WAL (#1639): a commit round still syncs the devices, and
+ * a failed device sync still fails the fsync. Only the commit record is
+ * skipped, since there is no WAL record for it to cover. Frees are not
+ * held with no WAL (HoldsFrees), so the round has no extents to release.
+ */
+void PhaseSyncFailNoWal() {
+  BlobIo io;
+  REQUIRE(io.Put(FreshName(0), 0x23) == 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  const std::string flag = ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  REQUIRE(!flag.empty());
+  const fs::path dir = fs::path(flag).parent_path();
+  // Without a WAL an fsync is a device sync and nothing else: it succeeds.
+  auto first = cte->AsyncSyncTag(io.Id());
+  first.Wait();
+  REQUIRE(first->GetReturnCode() == 0);
+  // The round still runs the device sync: when it fails, the fsync fails.
+  { std::ofstream(flag) << "1"; }
+  auto bad = cte->AsyncSyncTag(io.Id());
+  bad.Wait();
+  std::printf("SYNC-FAIL-NOWAL rc=%u\n", bad->GetReturnCode());
+  REQUIRE(bad->GetReturnCode() != 0);
+  fs::remove(flag);
+  auto ok = cte->AsyncSyncTag(io.Id());
+  ok.Wait();
+  REQUIRE(ok->GetReturnCode() == 0);
+  REQUIRE(!fs::exists(dir / "wal.commit"));
+}
+
 /**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
@@ -480,6 +605,18 @@ fs::path AllocLog(const fs::path &work) {
   return fs::path();
 }
 
+/** @return the tier's data file (its name carries the node's number) */
+fs::path TierFile(const fs::path &work) {
+  for (const auto &e : fs::directory_iterator(work)) {
+    const std::string name = e.path().filename().string();
+    if (name.rfind("tier.dat", 0) == 0 && e.path().extension() != ".alloc_log") {
+      return e.path();
+    }
+  }
+  FAIL("no tier file in " << work.string());
+  return fs::path();
+}
+
 /** Start a daemon on the work directory's storage. */
 void StartDaemon(clio::run::test::RuntimeServer *server, const fs::path &work,
                  bool recover) {
@@ -490,12 +627,16 @@ void StartDaemon(clio::run::test::RuntimeServer *server, const fs::path &work,
   REQUIRE(server->WaitForReady());
 }
 
-/** Create an empty work directory and point the daemon's environment at it. */
-fs::path Prepare() {
+/**
+ * Create an empty work directory and point the daemon's environment at it.
+ * @param wal give the core a WAL
+ * @return the work directory
+ */
+fs::path Prepare(bool wal = true) {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
-  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work, wal), 1);
   ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
@@ -560,6 +701,53 @@ void RunLostAllocation() {
   fs::remove_all(work);
 }
 
+/**
+ * Blobs put after the last commit round; a power loss keeps their WAL records
+ * (the OS may write back any unsynced page) but not their data: the tier file
+ * goes back to what the last commit round made durable. The daemon restarts
+ * as after a reboot (a new boot id).
+ * @param env extra daemon environment for both runs (a control), or empty
+ * @return the check phase's exit code (0: no blob read foreign bytes)
+ */
+int RunCommitCut(const std::string &env) {
+  const fs::path work = Prepare();
+  if (!env.empty()) ctp::SystemInfo::Setenv(env.c_str(), "1", 1);
+  const fs::path durable = work / "tier.durable";
+  fs::path tier;
+  ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "before-power-loss", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("scratch", work) == 0);
+    tier = TierFile(work);
+    // The commit round synced the tier: this is what is on the device.
+    fs::copy_file(tier, durable, fs::copy_options::overwrite_existing);
+    REQUIRE(RunPhase("fresh", work) == 0);
+    server.Kill();
+  }
+  // The power loss: the fresh blobs' data never reached the device.
+  fs::copy_file(durable, tier, fs::copy_options::overwrite_existing);
+  ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "after-power-loss", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("fresh_check", work);
+    server.Kill();
+  }
+  std::ifstream in(work / "phase_fresh_check.log");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("COMMIT-CUT", 0) == 0) {
+      std::printf("%s (%s)\n", line.c_str(), env.empty() ? "WAL4" : env.c_str());
+    }
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  if (!env.empty()) ctp::SystemInfo::Unsetenv(env.c_str());
+  fs::remove_all(work);
+  return rc;
+}
+
 }  // namespace
 
 TEST_CASE("extent hold: phase body (runs in a child process)",
@@ -580,6 +768,11 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "shard_delete") PhaseShardDelete();
   if (phase == "shard_check") PhaseShardCheck();
   if (phase == "rate") PhaseRate();
+  if (phase == "scratch") PhaseScratch();
+  if (phase == "fresh") PhaseFresh();
+  if (phase == "fresh_check") PhaseFreshCheck();
+  if (phase == "sync_fail") PhaseSyncFail();
+  if (phase == "sync_fail_nowal") PhaseSyncFailNoWal();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -600,6 +793,51 @@ TEST_CASE("extent hold: blobs whose allocation record was lost are kept",
 TEST_CASE("extent hold: space freed before a crash is usable after it",
           "[extent_hold]") {
   RunDeleteAndCrash("delete", /*lose=*/false);
+}
+
+TEST_CASE("extent hold: after a reboot no blob reads bytes it never had",
+          "[extent_hold]") {
+  // #1615: records no commit record covers are cut after a reboot.
+  REQUIRE(RunCommitCut("") == 0);
+}
+
+TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
+          "[extent_hold]") {
+  // The controls. Without the cut, and in the WAL3 format (no commit file, as
+  // before #1615), the records outlive their data and the blobs read the
+  // deleted blobs' bytes: the check above must be able to see that.
+  REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
+  REQUIRE(RunCommitCut("CLIO_TEST_OLD_FORMAT") != 0);
+}
+
+TEST_CASE("extent hold: fsyncs that share a failed commit round all fail",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  ctp::SystemInfo::Setenv("CLIO_TEST_FAIL_DEVICE_SYNC",
+                          (work / "fail_sync").string().c_str(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("sync_fail", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: with no WAL an fsync still syncs the devices",
+          "[extent_hold]") {
+  const fs::path work = Prepare(/*wal=*/false);
+  ctp::SystemInfo::Setenv("CLIO_TEST_FAIL_DEVICE_SYNC",
+                          (work / "fail_sync").string().c_str(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("sync_fail_nowal", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  fs::remove_all(work);
 }
 
 TEST_CASE("extent hold: allocations release held space on demand",
@@ -653,16 +891,15 @@ TEST_CASE("extent hold: the reclaim race check fails without the retry",
  * shard (deletes, a snapshot that truncates), then the default. A shard
  * the second run did not open must not replay its records over the
  * snapshot.
- * @param control the hook that opens only the worker count, as before, or
- *        nullptr
+ * @param hooks test hooks to set for all three runs
  * @return the check phase's exit code
  */
-int RunShardCount(const char *control) {
+int RunShardCount(const std::vector<const char *> &hooks) {
   const fs::path work = Prepare();
   // Tiny, so the snapshot truncates the shards whatever they hold.
   std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
       << "      transaction_log_capacity: 64b\n";
-  if (control != nullptr) ctp::SystemInfo::Setenv(control, "1", 1);
+  for (const char *h : hooks) ctp::SystemInfo::Setenv(h, "1", 1);
   int rc = -1;
   {
     clio::run::test::RuntimeServer server;
@@ -704,22 +941,30 @@ int RunShardCount(const char *control) {
     rc = RunPhase("shard_check", work);
     server.Kill();
   }
-  if (control != nullptr) ctp::SystemInfo::Unsetenv(control);
+  for (const char *h : hooks) ctp::SystemInfo::Unsetenv(h);
   if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
   return rc;
 }
 
 TEST_CASE("extent hold: a WAL shard a later run did not open stays covered",
           "[extent_hold]") {
-  REQUIRE(RunShardCount(nullptr) == 0);
+  REQUIRE(RunShardCount({}) == 0);
 }
 
 TEST_CASE("extent hold: the shard-count check fails when shards are dropped",
           "[extent_hold]") {
   // The control: opening only as many shards as workers, as before, leaves
   // the first run's records in shards the snapshot never truncates, and
-  // the deleted blobs come back.
-  REQUIRE(RunShardCount("CLIO_TEST_WAL_WORKER_SHARDS_ONLY") != 0);
+  // without the snapshot's covered seq the deleted blobs come back.
+  REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY",
+                         "CLIO_TEST_NO_COVERED_SEQ"}) != 0);
+}
+
+TEST_CASE("extent hold: replay skips what the snapshot covers on a shard "
+          "left unopened", "[extent_hold]") {
+  // A shard goes unopened (the old count), but the snapshot records the seq
+  // it covers and replay skips the shard's older records (#1646).
+  REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY"}) == 0);
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

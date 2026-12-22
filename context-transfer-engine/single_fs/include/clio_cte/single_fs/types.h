@@ -233,6 +233,10 @@ u64 DirCookie(const std::string &name);
 inline constexpr u32 kLayoutTagPerFile = 0;
 /** Super::layout: every file's pages in one shared data tag. */
 inline constexpr u32 kLayoutSharedData = 1;
+/** Super::layout: kLayoutSharedData, on a core whose metadata WAL may be
+ *  WAL4 (#1615), which builds before it cannot read: they ignore its
+ *  records and would mount a stale store. They refuse this value instead. */
+inline constexpr u32 kLayoutSharedDataWal4 = 2;
 
 struct Super {
   u64 gen = 0;          ///< larger is newer
@@ -247,7 +251,7 @@ struct Super {
   std::vector<u64> frees;
   /** Where file data lives (kLayout*); a superblock written before the
    *  field existed decodes as kLayoutTagPerFile. */
-  u32 layout = kLayoutSharedData;
+  u32 layout = kLayoutSharedDataWal4;
   /** 1: the journal may hold chunks put while the core ran with
    *  fsync_mode "deferred", whose syncs promise nothing. Losing some of them
    *  with the runtime is then an accepted outcome. Encoded only when set:

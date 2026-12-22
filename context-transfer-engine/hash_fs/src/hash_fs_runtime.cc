@@ -281,6 +281,15 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() == 0) sys_tag_id_ = st->tag_id_;
   }
+  {
+    // The volume version first, before this container writes anything else.
+    bool version_ok = true;
+    CLIO_CO_AWAIT(CheckVolumeVersion(version_ok));
+    if (!version_ok) {
+      fields->return_code_ = EPROTO;
+      CLIO_CO_RETURN;
+    }
+  }
   split_entries_ = std::max<clio::run::u32>(cfg.dir_split_entries_, 16);
   dir_log_compact_bytes_ = cfg.dir_log_compact_bytes_;
   case_insensitive_ = cfg.case_insensitive_;

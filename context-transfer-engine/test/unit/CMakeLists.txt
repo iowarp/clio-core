@@ -2631,6 +2631,20 @@ set_tests_properties(cte_extent_hold PROPERTIES
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
     LABELS "unit;cte;persist;msan_skip")
 
+# Concurrent fsyncs share commit rounds (#1615): the bookkeeping alone.
+add_executable(test_group_commit test_group_commit.cc)
+target_include_directories(test_group_commit PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
+)
+target_link_libraries(test_group_commit ctp::cxx ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_group_commit
+    COMMAND test_group_commit "[group_commit]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_tests_properties(cte_group_commit PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;cte")
+
 #------------------------------------------------------------------------------
 # core_shm_cache_writethru: client SHM path + chimod flusher (DESIGN.md)
 #------------------------------------------------------------------------------

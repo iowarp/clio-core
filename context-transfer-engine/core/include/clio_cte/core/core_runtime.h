@@ -57,6 +57,9 @@
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/extent_hold.h>
+#include <clio_cte/core/commit_log.h>
+#include <clio_cte/core/group_commit.h>
+#include <clio_cte/core/sync_pool.h>
 #include <clio_cte/core/core_tasks.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
@@ -379,17 +382,57 @@ public:
       clio::run::shared_ptr<ListLocalBlobsTask> &task);
 
   /**
-   * Sync every non-volatile device holding a block of the named blobs
-   * (primaries and durable replicas), all in parallel.
-   * @param prefix "major.minor." key prefix of the tag
-   * @param names blob names in the tag
-   * @param synced OUT devices synced
-   * @param rc OUT 0, or 1 if any device failed to sync
+   * Sync every non-volatile device of this core.
+   * @param synced receives how many devices were synced
+   * @param rc receives 0, or 1 if any sync failed
    */
-  clio::run::TaskResume SyncTagDevices(const std::string &prefix,
-                                       const std::vector<std::string> &names,
-                                       clio::run::u64 &synced,
+  clio::run::TaskResume SyncAllDevices(clio::run::u64 &synced,
                                        clio::run::u32 &rc);
+
+  /**
+   * The seq every record below which is already written: read with every
+   * WAL shard's appends held.
+   * @param shards if not null, receives each WAL4 shard whose newest record
+   *        is not yet known durable, with that record's seq
+   * @return the cut
+   */
+  clio::run::u64 TakeCommitCut(std::vector<CommitShardSeq> *shards = nullptr);
+
+  /**
+   * A commit round (#1615): take the cut, sync every device, flush the
+   * allocation logs, then fsync the WAL shards and write and fsync a commit
+   * record naming the cut, all in parallel and off the worker. After a power loss replay keeps exactly the records such a
+   * round covered. Group commit: concurrent callers share rounds. A caller is
+   * covered by the first round that starts after it arrives (a round
+   * already running may have taken its cut before the caller's records),
+   * so at most one round runs at a time and one round serves every caller
+   * that arrived while the previous one ran.
+   * @param synced receives how many devices were synced
+   * @param rc receives 0 or kSyncIoRc
+   */
+  clio::run::TaskResume CommitRound(clio::run::u64 &synced,
+                                    clio::run::u32 &rc);
+
+  /**
+   * Run one commit round as described at CommitRound, for every caller the
+   * group commit gathered (called by the round's leader only).
+   * @param synced receives how many devices were synced
+   * @param rc receives 0 or kSyncIoRc
+   */
+  clio::run::TaskResume RunCommitRound(clio::run::u64 &synced,
+                                       clio::run::u32 &rc);
+
+  /**
+   * A commit round's last step, on sync_pool_ while the task yields: fsync
+   * every WAL shard and append the commit record (naming `tails`) and fsync
+   * it, all in parallel. A shard with nothing new returns at once, after
+   * any fsync already running on it.
+   * @param cut every WAL record below it is written and its data durable
+   * @param tails the shards whose newest record was not known durable
+   * @param ok OUT true when the shards and the commit record are durable
+   */
+  clio::run::TaskResume SyncLogsAndCommit(
+      clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok);
 
   /**
    * Make the allocator log of every non-volatile plain-bdev target durable
@@ -1139,6 +1182,12 @@ private:
   static constexpr uint8_t kSnapNameBindEntry = 8;
   /** Snapshot entry: one name version (#1519), [name][u64 version]. */
   static constexpr uint8_t kSnapNameVersionEntry = 9;
+  /** Snapshot entry, the last one (#1646): [u64 seq]. Every WAL record
+   *  below the seq is in the snapshot, so replay skips it on any shard.
+   *  Written only when the snapshot holds every such record (no blob was
+   *  skipped mid-write). An older build stops reading at it, having read
+   *  everything before it. */
+  static constexpr uint8_t kSnapCoveredSeqEntry = 10;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1329,6 +1378,56 @@ private:
    * @param error_code Output: 0 on success, non-zero on error
    * Returns TaskResume for coroutine-based async operations
    */
+  /**
+   * The first WAL shard under metadata_log_path written by a newer build
+   * (a format this build cannot read), if any.
+   * @return its path, or empty
+   */
+  std::string WalShardOfNewerBuild() const;
+
+  /**
+   * Whether any WAL shard under metadata_log_path was written by an older
+   * build (WAL2 or WAL3) and not yet rewritten by a snapshot of this one.
+   * @return true if one is
+   */
+  bool WalStoreHasWal3Shard() const;
+
+  /** @return true if an open WAL shard still uses WAL3 framing */
+  bool HasOpenWal3Shard();
+
+  /** @return this boot's id (CLIO_TEST_BOOT_ID overrides it in tests) */
+  static std::string CurrentBootId();
+
+  /** @return the file holding the boot id of the run that last wrote the WAL */
+  std::string BootFilePath() const;
+
+  /** @return the WAL's commit file (CommitLog) */
+  std::string CommitFilePath() const;
+
+  /** Durably record this boot's id, before this run logs anything. */
+  void RecordBootId();
+
+  /**
+   * After a reboot, drop every WAL4 record at or past the commit point,
+   * from the replay and from the shard files (#1615). On the same boot
+   * nothing is dropped.
+   * @param all every shard's records, to be replayed
+   * @param shard_wal4 per shard index (WalRecord::shard_): is it WAL4
+   * @param shard_paths every shard file
+   * @param committed the cut of the last valid commit record (0: none)
+   */
+  void CutUncommittedAfterReboot(std::vector<WalRecord> &all,
+                                 const std::vector<bool> &shard_wal4,
+                                 const std::vector<std::string> &shard_paths,
+                                 clio::run::u64 committed);
+
+  /**
+   * The first WAL shard under metadata_log_path whose format magic matches.
+   * @param match predicate on a shard's magic
+   * @return its path, or empty
+   */
+  std::string FindWalShard(const std::function<bool(uint32_t)> &match) const;
+
   clio::run::TaskResume FreeAllBlobBlocks(BlobInfo &blob_info, clio::run::u32 &error_code);
 
   /** Blocks to free, grouped by bdev pool (with the pool's target query). */
@@ -1370,13 +1469,11 @@ private:
       const std::vector<clio::run::bdev::Block> &blocks, clio::run::u32 &rc);
 
   /**
-   * SyncLogs, then free the blocks that were held before it began: the
-   * records that drop them are durable now. After a failed sync they stay
-   * held.
-   * @param offload whether to run the fsyncs off this worker
-   * @param ok set to SyncLogs' result
+   * Free held blocks for reuse. Called by CommitRound only, once a commit
+   * record covers the records that drop them (#1605, #1615).
+   * @param plan the held blocks CommitRound took before its cut
    */
-  clio::run::TaskResume SyncLogsReleaseHeld(bool offload, bool &ok);
+  clio::run::TaskResume ReleaseHeldPlan(const ExtentHold::Plan &plan);
 
   /**
    * Make held blocks allocatable now, for an allocation that found no space.
@@ -1887,6 +1984,23 @@ private:
 
   /** Freed blocks that wait for a WAL sync (#1605). */
   ExtentHold extent_hold_;
+
+  /** Concurrent fsyncs share commit rounds (CommitRound). */
+  GroupCommit group_commit_;
+
+  /** The WAL's commit points (#1615); open while the WAL is. */
+  CommitLog commit_log_;
+  /** The highest cut whose device sync and allocation flush completed: a
+   *  commit record is written only for a cut at or below it. */
+  std::atomic<clio::run::u64> devices_synced_cut_{0};
+  /** The commit point the restart's replay settled on (CommitLog::Open). */
+  clio::run::u64 open_commit_cut_ = 0;
+  /** The seq the restored snapshot covers (kSnapCoveredSeqEntry), or 0. */
+  clio::run::u64 snapshot_covered_seq_ = 0;
+
+  /** Threads for a commit round's WAL and commit-file fsyncs. */
+  SyncPool sync_pool_{kSyncPoolThreads};
+  static constexpr size_t kSyncPoolThreads = 8;
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;
