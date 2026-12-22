@@ -16,6 +16,7 @@ extern "C" void ctp_copy_kernel_launch(char *dst, const char *src, size_t n,
 #include <clio_runtime/bdev/blocking_offload.h>
 #include <clio_ctp/util/config_parse.h>
 #include <clio_ctp/util/gpu_api.h>
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <cstdlib>
@@ -438,7 +439,15 @@ void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
     if (populated_bytes_.compare_exchange_weak(cur, target,
                                                std::memory_order_acq_rel,
                                                std::memory_order_acquire)) {
-      SubmitPopulate(cur, target - cur);
+      // In parallel pieces: one thread populates a memfd at ~0.55 GB/s on
+      // ares (4 KiB shmem pages, no THP), four at ~1.4 GB/s.
+      const clio::run::u64 piece =
+          std::max<clio::run::u64>(kPopulatePieceMin,
+                                   (target - cur + kPopulatePieces - 1) /
+                                       kPopulatePieces);
+      for (clio::run::u64 off = cur; off < target; off += piece) {
+        SubmitPopulate(off, std::min(piece, target - off));
+      }
       return;
     }
   }

@@ -227,6 +227,10 @@ class MemBdevTransport : public BdevTransport {
   // never allocated is (bar the look-ahead unit) never touched.
   clio::run::u64 populate_unit_ = 64ULL << 20;
   std::atomic<clio::run::u64> populated_bytes_{0};
+  /** A claimed span is populated by this many background jobs at once. */
+  static constexpr clio::run::u64 kPopulatePieces = 4;
+  /** No population job covers less than this (bytes). */
+  static constexpr clio::run::u64 kPopulatePieceMin = 4ULL << 20;
   /** Background population running now (Destroy waits for them). */
   std::atomic<int> populate_inflight_{0};
   /** Claim and populate, off the worker, [populated_bytes_, round_up(end +
