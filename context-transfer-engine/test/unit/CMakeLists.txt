@@ -128,6 +128,12 @@ add_executable(test_concurrent_same_blob
     test_concurrent_same_blob.cc
 )
 
+# Write-back cache reads (blobs held shared) racing writes, flushes,
+# evictions and fills.
+add_executable(test_cache_shared_reads
+    test_cache_shared_reads.cc
+)
+
 # Torn-read regression (RELIABILITY.md defects 8 and 11): readers of a blob
 # being overwritten in place must see one whole version, on the runtime path
 # (reader drain) and on the zero-IPC fast path (content seqlock).
@@ -593,6 +599,19 @@ target_link_libraries(bench_same_blob_batching
 target_include_directories(test_concurrent_same_blob PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test
 )
+target_link_libraries(test_cache_shared_reads
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+target_include_directories(test_cache_shared_reads PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+)
 
 # Link test_cte_parallel_overlap_stress - same deps (embedded runtime + CTE
 # core + bdev + threads).
@@ -995,6 +1014,28 @@ set_tests_properties(
 if(CLIO_CTE_ENABLE_POLICY_CACHES)
   add_dependencies(test_concurrent_same_blob clio_cte_core_persist_write_back_runtime)
 endif()
+if(CLIO_CTE_ENABLE_POLICY_CACHES)
+  add_dependencies(test_cache_shared_reads clio_cte_core_persist_write_back_runtime)
+endif()
+# One run per fill mode: with no fill (the write-back default) reads only
+# race writes, flushes and evictions; with fills they also race the copies
+# readers install while holding the blob shared.
+foreach(_csr_name nofill hitfill missfill)
+  if(_csr_name STREQUAL "hitfill")
+    set(_csr_env "CSR_FILL=on_hit_count:2")
+  elseif(_csr_name STREQUAL "missfill")
+    set(_csr_env "CSR_FILL=on_read_miss")
+  else()
+    set(_csr_env "CSR_FILL=none")
+  endif()
+  add_test(NAME cte_cache_shared_reads_${_csr_name}
+      COMMAND test_cache_shared_reads)
+  set_tests_properties(cte_cache_shared_reads_${_csr_name} PROPERTIES
+      TIMEOUT 300
+      LABELS "regression;concurrent;cte"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;${_csr_env}")
+endforeach()
+
 add_test(NAME cte_concurrent_same_blob_flush
     COMMAND test_concurrent_same_blob)
 

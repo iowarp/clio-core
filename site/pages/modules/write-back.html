@@ -91,6 +91,7 @@ compose:
     next_persistent: "561.0"            # replication -> persistent core;
                                         #   omit for a volatile-only cache
     fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill_max_size: 64K                  # larger blobs are never filled; 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     flush_fill_pct: 80
@@ -120,8 +121,18 @@ malformed value is logged and leaves that key at its default.</p>
   <code>on_hit_count:2</code>, so one pass over data larger than the cache does
   not displace the working set; N of 0 is treated as 1).
   <code>on_read_miss</code> fills on every miss; <code>none</code> never fills,
-  so the volatile core holds only written data. Miss counts are kept for up to
-  2<sup>20</sup> blobs, then reset.</dd>
+  so the volatile core holds only written data. A fill reads the whole blob
+  from persistent and writes it to the volatile core; one reader of a blob
+  fills it while the others keep reading from persistent. Miss counts are
+  kept for up to 2<sup>20</sup> blobs, then reset.</dd>
+  <dt><code>fill_max_size</code></dt>
+  <dd>Blobs larger than this are never filled (default <code>64K</code>;
+  <code>0</code> = no limit). Small blobs, such as small files, are kept in
+  the volatile core for their re-reads. A large blob read in small pieces by
+  many readers, such as a 1 MiB file page under ior-hard, is read from
+  persistent instead: a fill would re-read the whole page to serve one piece,
+  and its re-reads are served by the page cache in front of the persistent
+  tier's file.</dd>
   <dt><code>evict</code></dt>
   <dd><code>lru</code> (default) or <code>lfu</code>. The value is parsed and
   stored, but the eviction code orders victims by last access time only, so

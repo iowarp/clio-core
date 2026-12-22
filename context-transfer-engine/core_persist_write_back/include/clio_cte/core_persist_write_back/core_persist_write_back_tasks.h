@@ -48,6 +48,11 @@ static constexpr const char *kWriteBackCachePoolName = "clio_cte_core_persist_wr
 /** Library-name traits for this module's config type. */
 struct WriteBackTraits {
   static constexpr const char *kLibName = "clio_cte_core_persist_write_back";
+  /** Only small blobs (small files) are copied in on a read miss. A 1 MiB
+   *  file page is read by many readers in small pieces (ior-hard); copying
+   *  it whole re-read bytes nobody asked for, and its re-reads are served
+   *  by the page cache of the persistent tier's file anyway. */
+  static constexpr clio::run::u64 kDefaultFillMaxSize = 64ull << 10;
 };
 
 /** Module config: the shared policy cache params (see cache_config.h). */

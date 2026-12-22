@@ -48,6 +48,8 @@ static constexpr const char *kWriteThruCachePoolName = "clio_cte_core_persist_wr
 /** Library-name traits for this module's config type. */
 struct WriteThruTraits {
   static constexpr const char *kLibName = "clio_cte_core_persist_write_thru";
+  /** Any blob may be copied in (see PolicyCacheParams::fill_max_size_). */
+  static constexpr clio::run::u64 kDefaultFillMaxSize = 0;
 };
 
 /** Module config: the shared policy cache params (see cache_config.h). */
