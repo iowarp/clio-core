@@ -1207,7 +1207,11 @@ void PhaseKillWork() {
 void PhaseKillVerify() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
   std::map<std::string, std::pair<int, size_t>> want;  // name -> seed, size
-  std::string pend_prev, pend_gone;  // an intent with no completion yet
+  // An intent with no completion yet, per writer ("f<pid>"): two work
+  // phases with no verify between them each leave one, and the second
+  // writer's must not hide the first's.
+  std::map<std::string, std::pair<std::string, std::string>> pend;
+  auto writer = [](const std::string &n) { return n.substr(0, n.find('_')); };
   std::ifstream in(ledger);
   std::string op, name;
   while (in >> op >> name) {
@@ -1217,18 +1221,17 @@ void PhaseKillVerify() {
       in >> seed >> size;
       want[name] = {seed, size};
     } else if (op == "p") {
-      pend_prev = name;
-      in >> pend_gone;
+      std::string gone;
+      in >> gone;
+      pend[writer(name)] = {name, gone};
     } else if (op == "r") {
       want[name + "r"] = want[name];
       want.erase(name);
     } else if (op == "u") {
       want.erase(name);
-      pend_prev.clear();
-      pend_gone.clear();
+      pend.erase(writer(name));
     } else if (op == "c") {  // an intent a verify found had not happened
-      pend_prev.clear();
-      pend_gone.clear();
+      pend.erase(writer(name));
     }
   }
   fprintf(stderr, "kill verify: %zu ledgered files\n", want.size());
@@ -1238,9 +1241,12 @@ void PhaseKillVerify() {
   for (const auto &[n, sv] : want) {
     sfs::Attr a;
     int rc = Resolve(f, "/k/" + n, &a);
-    if (rc == ENOENT && n == pend_gone) continue;  // its unlink went through
-    if (rc == ENOENT && n == pend_prev) {
-      rc = Resolve(f, "/k/" + n + "r", &a);  // its rename went through
+    auto p = pend.find(writer(n));
+    if (p != pend.end()) {
+      if (rc == ENOENT && n == p->second.second) continue;  // unlinked
+      if (rc == ENOENT && n == p->second.first) {
+        rc = Resolve(f, "/k/" + n + "r", &a);  // its rename went through
+      }
     }
     if (rc != 0) {
       fprintf(stderr, "missing %s: %d\n", n.c_str(), rc);
@@ -1251,16 +1257,17 @@ void PhaseKillVerify() {
   }
   // An intent the kill cut short: record the outcome this mount found, so
   // later rounds expect exactly it (it is durable from here on).
-  if (!pend_prev.empty()) {
+  for (const auto &[w, intent] : pend) {
+    (void)w;
     sfs::Attr a;
     std::ofstream led(ledger, std::ios::app);
-    if (Resolve(f, "/k/" + pend_prev, &a) == ENOENT) {
-      led << "r " << pend_prev << "\n";
+    if (Resolve(f, "/k/" + intent.first, &a) == ENOENT) {
+      led << "r " << intent.first << "\n";
     }
-    if (Resolve(f, "/k/" + pend_gone, &a) == ENOENT) {
-      led << "u " << pend_gone << "\n";
+    if (Resolve(f, "/k/" + intent.second, &a) == ENOENT) {
+      led << "u " << intent.second << "\n";
     } else {
-      led << "c " << pend_gone << "\n";
+      led << "c " << intent.second << "\n";
     }
     led << std::flush;
   }
@@ -1272,6 +1279,49 @@ void PhaseKillVerify() {
     CHK(f.GetAttr(ino, &a) == 0);
     CHK(n[0] == 'f');
   }
+  f.Unmount();
+}
+
+/**
+ * The checker's control: unlink, durably, the oldest ledgered file that no
+ * intent names, so kill_verify must report it missing.
+ */
+void PhaseDropOne() {
+  const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
+  std::vector<std::string> written;
+  std::set<std::string> named;  // by a p, r, u or c line
+  std::ifstream in(ledger);
+  std::string op, name;
+  while (in >> op >> name) {
+    if (op == "w") {
+      int seed = 0;
+      size_t size = 0;
+      in >> seed >> size;
+      written.push_back(name);
+    } else {
+      named.insert(name);
+      if (op == "p") {
+        std::string gone;
+        in >> gone;
+        named.insert(gone);
+      }
+    }
+  }
+  std::string victim;
+  for (const auto &n : written) {
+    if (named.count(n) == 0) {
+      victim = n;
+      break;
+    }
+  }
+  CHK(!victim.empty());
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  sfs::Attr kd;
+  CHK(Resolve(f, "/k", &kd) == 0);
+  CHK(f.Unlink(kd.ino, victim) == 0);
+  CHK(f.Fsync(kd.ino) == 0);
+  fprintf(stderr, "drop one: unlinked %s\n", victim.c_str());
   f.Unmount();
 }
 
@@ -1314,6 +1364,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseKillWork();
   } else if (phase == "kill_verify") {
     PhaseKillVerify();
+  } else if (phase == "drop_one") {
+    PhaseDropOne();
   } else if (phase == "super_layout") {
     PhaseSuperLayout();
   } else {
@@ -1554,6 +1606,48 @@ TEST_CASE("single_fs: an upgrade killed mid-snapshot", "[single_fs][crash]") {
 TEST_CASE("single_fs: an upgrade killed before the WAL3 shards are rewritten",
           "[single_fs][crash]") {
   RunUpgradeKill("core_snapshot_published", true);
+}
+
+/**
+ * Two work phases, each ended by killing the daemon and runtime, with no
+ * verify between them: the first writer's last intent is still open when
+ * the second writes its own. kill_verify must track both.
+ * @param drop unlink a ledgered file first (the checker's control)
+ * @return kill_verify's exit code
+ */
+int RunTwoWorkPhases(bool drop) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "one"));
+  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "two"));
+  REQUIRE(RunPhase("kill_work", work, 4000) == 0);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "verify"));
+  if (drop) REQUIRE(RunPhase("drop_one", work) == 0);
+  const int rc = RunPhase("kill_verify", work);
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("single_fs: two killed work phases keep what was fsynced",
+          "[single_fs][crash]") {
+  REQUIRE(RunTwoWorkPhases(false) == 0);
+}
+
+TEST_CASE("single_fs: the kill checker sees a file lost across two phases",
+          "[single_fs][crash]") {
+  // The control: a ledgered file removed on purpose must be reported, so
+  // tracking each writer's open intent does not hide a real loss.
+  REQUIRE(RunTwoWorkPhases(true) != 0);
 }
 
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
