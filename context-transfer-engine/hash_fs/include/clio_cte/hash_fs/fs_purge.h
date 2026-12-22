@@ -61,17 +61,56 @@ namespace clio::cte::hash_fs {
 struct GoneName {
   clio::run::u64 dir_ = 0;  ///< packed id of the directory
   std::string leaf_;        ///< the entry's name
+  /** When it was removed (the inode home's steady ms). Not persisted: 0
+   *  after a restart, which reads as "long ago", so every death counts. */
+  clio::run::u64 at_ms_ = 0;
 };
+
+/**
+ * Note a removed name, once: the same name removed again keeps the later
+ * time. Past a bound the oldest is dropped (a file renamed for ever).
+ * @param names the inode's removed names
+ * @param gone the name
+ */
+inline void NoteGoneName(std::vector<GoneName> *names, GoneName gone) {
+  constexpr size_t kMaxGoneNames = 64;
+  names->erase(std::remove_if(names->begin(), names->end(),
+                              [&gone](const GoneName &n) {
+                                return n.dir_ == gone.dir_ &&
+                                       n.leaf_ == gone.leaf_;
+                              }),
+               names->end());
+  names->push_back(std::move(gone));
+  if (names->size() > kMaxGoneNames) names->erase(names->begin());
+}
+
+/**
+ * Since when an inode's names have been gone, as far as a node loss is
+ * concerned: the EARLIEST removal. An unlinked file may stay open, or keep
+ * another link, long after a removal was lost with its node.
+ * @param names the removed names (not empty)
+ */
+inline clio::run::u64 EarliestGone(const std::vector<GoneName> &names) {
+  clio::run::u64 t = ~0ull;
+  for (const GoneName &n : names) t = std::min(t, n.at_ms_);
+  return t;
+}
 
 /** Held inodes at which the first "keeps growing" line is logged; the next
  *  one comes at twice the size. */
 constexpr size_t kHeldPurgeReport = 1024;
 /** Most inodes held (or waiting for a commit). More are leaked, not purged. */
 constexpr size_t kHeldPurgeMax = 1u << 17;
-/** A peer is dated dead to when it was last heard from, which may be some
- *  probe rounds before its real end. A removal known this long or less
- *  before that date may still have been lost with it. */
-constexpr clio::run::u64 kPurgeDeathMarginMs = 60000;
+/**
+ * A peer is dated dead to when it was last heard from, which may be some
+ * probe rounds before its real end: a removal made this long or less after
+ * that date may still have been lost with it. An idle node probes one peer
+ * every 2 s, so a pair may go 2 s per node without contact; twice that.
+ * @param nodes cluster size
+ */
+inline constexpr clio::run::u64 PurgeDeathMarginMs(clio::run::u32 nodes) {
+  return std::max<clio::run::u64>(60000, 4000ull * nodes);
+}
 
 /** What a commit round over the metadata containers answered. */
 struct PurgeCommit {
@@ -104,18 +143,21 @@ inline bool PurgeCommitFailed(const PurgeCommit &c) {
 /**
  * Decide about one inode after a commit round.
  * @param c the round, sent after the names were known to be gone
- * @param checked_ms when they were last known to be gone (steady ms)
+ * @param checked_ms when they were removed, or a probe last found them gone
+ *        (steady ms)
  * @param confirm true when that was before a restart, so proves nothing
  * @param now_ms when the round's reply was received (steady ms)
+ * @param margin_ms PurgeDeathMarginMs
  */
 inline PurgeVerdict JudgePurge(const PurgeCommit &c, clio::run::u64 checked_ms,
-                               bool confirm, clio::run::u64 now_ms) {
+                               bool confirm, clio::run::u64 now_ms,
+                               clio::run::u64 margin_ms) {
   if (PurgeCommitFailed(c)) return PurgeVerdict::kRetry;
   if (confirm || c.rc_ != 0) return PurgeVerdict::kProbe;
   if (c.liveness_age_ns_ == ~0ull) return PurgeVerdict::kPurge;
   // Subtraction-free: the death may predate this node's steady epoch.
   const clio::run::u64 age_ms = c.liveness_age_ns_ / 1000000;
-  return now_ms + kPurgeDeathMarginMs >= checked_ms + age_ms
+  return now_ms + margin_ms >= checked_ms + age_ms
              ? PurgeVerdict::kProbe
              : PurgeVerdict::kPurge;
 }

@@ -908,12 +908,15 @@ class Runtime : public clio::run::Container {
     /** The removed names (InodeState::gone_names_): the purge runs only
      *  once their removal is known to be durable (#1657). */
     std::vector<GoneName> names_;
-    /** SteadyMs() at which the names were last known to be removed: when
-     *  the item was queued, then when a probe confirmed it. */
+    /** SteadyMs() at which the names were last known to be removed: their
+     *  earliest removal, then when a probe confirmed it. */
     clio::run::u64 checked_ms_ = 0;
     /** Never purge on checked_ms_ alone: probe the names first. Set for an
      *  orphan recovered after a restart. */
     bool confirm_ = false;
+    /** Unlinked while open: its record says so, and a restart must find it
+     *  in the orphan record until it is purged. */
+    bool orphan_ = false;
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
@@ -2089,16 +2092,21 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume CommitNameRemovals(const std::vector<PurgeItem> &work,
                                            PurgeCommit &out);
   /**
-   * Ask the home of each removed name whether it still names the inode.
+   * Ask the home of each removed name whether it names the inode again.
    * @param item the inode
    * @param silent directories whose home did not answer in this pass: not
    *        asked again, and extended
+   * @param gone receives the names that are gone
    * @param back receives how many of its names are back
    * @param known false when a home could not answer for all of them
    */
   clio::run::TaskResume ProbeGoneNames(const PurgeItem &item,
                                        std::set<clio::run::u64> &silent,
+                                       std::vector<GoneName> &gone,
                                        clio::run::u32 &back, bool &known);
+  /** @return a number that changes when a peer is lost, rejoins or restarts;
+   *  0 while any node of the pool is down */
+  clio::run::u64 AllNodesUpEpoch();
   /**
    * Commit, then sort unlinked inodes into those that may be purged and
    * those that must wait (put back in purge_pending_ or purge_held_).
@@ -2118,13 +2126,25 @@ class Runtime : public clio::run::Container {
    *  exists. */
   static bool PurgeStopped();
   /**
-   * Keep an inode whose removal a crash undid: it can be loaded again, with
-   * as many links as names that are back.
+   * Keep an inode whose removal a crash undid: it can be loaded again.
    * @param item the inode
-   * @param names how many of its names are back
+   * @param links its link count: the names that are back or unknown
+   * @param gone names still gone: that is not committed, so they stay listed
+   * @param ok false when its record could not be loaded: hold the item
    */
   clio::run::TaskResume KeepRevivedInode(const PurgeItem &item,
-                                         clio::run::u32 names);
+                                         clio::run::u32 links,
+                                         const std::vector<GoneName> &gone,
+                                         bool &ok);
+  /**
+   * An inode lost its last link, but none of its removed names is known (an
+   * orphan of an earlier build, or one missing from the orphan record): a
+   * name may still point at it, so it is kept, as a file with one link
+   * (meta_mu_ held).
+   * @param fi the inode
+   * @return true when it was kept, false when it may be dropped
+   */
+  bool KeepNamelessLocked(InodeState &fi);
   /** Periodic: probe the held items, purge those whose names are durably
    *  gone and keep those whose names are back. */
   clio::run::TaskResume HeldPurgeTick();
@@ -3029,9 +3049,14 @@ enum : clio::run::u32 {
   kRmNoTagName = 32u,    ///< do not publish the removal (rename publishes once)
   /** Change nothing: rc 0 iff the row is live (and names req.id_ when it
    *  is set). An authoritative read at the block's home. With kRmFailBusy,
-   *  EBUSY when req.id_'s row is in the middle of a change. */
+   *  EBUSY when req.id_'s row is in the middle of a change, and EAGAIN
+   *  (kNoTableBlock) when there is no block: that is not "no such name". */
   kRmProbe = 64u,
 };
+
+/** Answer of a careful probe (kRmProbe | kRmFailBusy) that found no block: the
+ *  directory is gone, or a stand-in cannot see the lost node's copy. */
+constexpr int kNoTableBlock = EAGAIN;
 
 /** Attribute-change flags (FsReq::flags_ of kShardInodeSetAttr). */
 enum : clio::run::u32 {

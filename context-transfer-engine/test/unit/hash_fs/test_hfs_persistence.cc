@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/hash_fs/fs_inode.h"
 #include "clio_cte/hash_fs/fs_purge.h"
 #include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
@@ -648,6 +649,41 @@ void OrphanVerifyPhase(clio::cte::hash_fs::Client *cfs) {
   REQUIRE(st->nlink_ == 1);
 }
 
+/** Child: give a file that has its name the record of an unlinked open file,
+ *  listed nowhere: a power loss undid the unlink, and the orphan record missed
+ *  it (an earlier build's has no names; a full held list drops some). */
+void NamelessWritePhase(clio::cte::hash_fs::Client *cfs) {
+  MkdirTask(cfs, "/pw");
+  WriteFile(cfs, "clio::/pw/keep", Pattern(kSmallBytes, 60), true);
+  auto file = cfs->AsyncGetattr("/pw/keep");
+  file.Wait();
+  REQUIRE(file->ino_ != 0);
+  clio::cte::hash_fs::Inode ino;
+  ino.tag_id_ = clio::cte::hash_fs::FsUnpack(file->ino_);
+  ino.nlink_ = 0;
+  ino.orphan_ = true;
+  ino.atime_ = ino.mtime_ = ino.ctime_ = file->mtime_;
+  clio::cte::core::Client chain(clio::run::PoolId(568, 0));
+  auto set = chain.AsyncTagSetXattr(
+      ino.tag_id_, "~i",
+      clio::cte::hash_fs::EncodeInodeRecord(ino, kSmallBytes, 0, false), 0,
+      clio::run::PoolQuery::Local());
+  set.Wait();
+  REQUIRE(set->GetReturnCode() == 0);
+  auto sync = chain.AsyncSyncTag(ino.tag_id_,
+                                 clio::run::PoolQuery::Broadcast());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Child: opening and closing that file does not destroy it. */
+void NamelessVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  int fd = cfs->OpenFd("clio::/pw/keep", O_RDONLY, 0);
+  REQUIRE(fd >= 0);
+  REQUIRE(cfs->CloseFd(fd) == 0);  // the last close drops an orphan
+  OrphanVerifyPhase(cfs);
+}
+
 /** The phases a power-loss cycle runs before and after the kill. */
 struct PowerPhases {
   const char *write_ = "power_write";
@@ -775,6 +811,10 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
     OrphanWritePhase(cfs);
   } else if (phase == "orphan_verify") {
     OrphanVerifyPhase(cfs);
+  } else if (phase == "nameless_write") {
+    NamelessWritePhase(cfs);
+  } else if (phase == "nameless_verify") {
+    NamelessVerifyPhase(cfs);
   } else if (phase == "evict_verify") {
     CheckEvictTree(cfs);
   } else {
@@ -910,6 +950,15 @@ TEST_CASE("hash_fs power loss: a listed orphan that has a name is kept",
   REQUIRE(RunPowerCycle(/*separate_meta=*/true, "", &log, orphan) == 0);
   // The control purges what the record lists without asking.
   REQUIRE(RunPowerCycle(/*separate_meta=*/true, "2", &log, orphan) != 0);
+}
+
+TEST_CASE("hash_fs power loss: an orphan with no known names is kept",
+          "[cfs][persist][power]") {
+  const PowerPhases nameless{"nameless_write", "nameless_verify"};
+  std::string log;
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "", &log, nameless) == 0);
+  // The control drops it at its next close.
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "2", &log, nameless) != 0);
 }
 
 TEST_CASE("hash_fs power loss: the check fails when purges do not wait",

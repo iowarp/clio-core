@@ -242,9 +242,23 @@ def t_unlink_node_power_loss(ctx):
   """#1657: files are unlinked, then one node loses power before it committed
   the change of its directory blocks, so their names come back with it. Their
   data must not have been purged meanwhile: every file is gone or intact.
+  (UNSUP when no name comes back, as with replication: nothing was tested.)"""
+  _unlink_node_power_loss(ctx, held_open=False)
 
-  A stop file holds the purges until the node is back (they run within 20 ms
-  otherwise), and a new CLIO_TEST_BOOT_ID makes its restart a reboot."""
+
+@test('unlink_open_then_node_power_loss', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_unlink_open_node_power_loss(ctx):
+  """#1657: the same, but the files are open when they are unlinked and are
+  closed long after the node came back: the purge must consider every node
+  lost since the unlink, not since the close."""
+  _unlink_node_power_loss(ctx, held_open=True)
+
+
+def _unlink_node_power_loss(ctx, held_open):
+  """Body of the two tests above. A stop file holds the purges until the node
+  is back (they run within 20 ms otherwise; held_open: the open files do), and
+  a new CLIO_TEST_BOOT_ID makes its restart a reboot."""
   cl, n = ctx.cl, len(ctx.hosts)
   stop = f'{cl.local_root}/purge_stop'
   boot, hold = ('CLIO_SUITE_PASS_CLIO_TEST_BOOT_ID',
@@ -272,18 +286,28 @@ def t_unlink_node_power_loss(ctx):
     files = [(p, seed) for _, p, seed in files]
     # One more fsync commits the renames on every node.
     ctx.ok(0, 'write_file', path=f'{root}/last', size=4096, seed=1, fsync=True)
-    parallel(lambda h: sh(h, f'touch {stop}'), cl.hosts)
-    time.sleep(1)
+    handles = []
+    if held_open:
+      handles = [ctx.ok(0, 'open', path=p) for p, _ in files]
+    else:
+      parallel(lambda h: sh(h, f'touch {stop}'), cl.hosts)
+      time.sleep(1)
     for p, _ in files:
       ctx.ok(0, 'unlink', path=p)
     victim = cl.hosts[-1]
-    cl.close_agents()
+    if not held_open:
+      cl.close_agents()
     cl.kill_fuse(victim)
     cl.kill_runtime(victim)
     os.environ[boot] = 'second'
     cl.start_runtime(victim)
     ctx.check(cl.runtime_up(victim) is True, 'the victim did not restart')
     time.sleep(15)  # the survivors notice, the stand-in hands back
+    if held_open:
+      time.sleep(75)  # past PurgeDeathMarginMs (fs_purge.h)
+      for h in handles:
+        ctx.call(0, 'close', h=h)  # EIO for one the lost node served
+      cl.close_agents()
     parallel(lambda h: sh(h, f'rm -f {stop}'), cl.hosts)
     time.sleep(15)  # held purges are decided
     ctx.check(cl.mount(victim) is True, 'the victim did not remount')
@@ -298,9 +322,11 @@ def t_unlink_node_power_loss(ctx):
       r = ctx.call(n - 1, 'verify_file', path=p, size=8192, seed=seed)
       if not r.get('ok') or not r['ret']['ok']:
         bad.append(p)
-    ctx.metrics['names_back'] = back  # 0: this run did not test the hold
+    ctx.metrics['names_back'] = back
     ctx.check(not bad, f'{len(bad)} of {back} names came back on a purged '
               f'file, e.g. {bad[:4]}')
+    if back == 0:
+      raise TestUnsupported('no name came back, so the hold was not tested')
   finally:
     parallel(lambda h: sh(h, f'rm -f {stop}'), cl.hosts)
     for k, v in saved.items():
