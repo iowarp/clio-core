@@ -1352,43 +1352,64 @@ def t_trunc_fence_probe_failure(ctx):
   """Issue #1662: a size raise published after another node's truncate is
   checked against the pages that survived it. When those pages cannot be
   probed (here a test hook), the raise must fail with EIO and leave the
-  size alone -- not report success with the written bytes cut off -- and
-  the next fsync must send it again and succeed."""
+  size alone -- not report success with the written bytes cut off. While it
+  fails, every fsync reports it; once it can work, the next fsync succeeds.
+  A close that fails reports it too, and the writer's node then publishes
+  the size by itself: the other node sees the bytes with no further call."""
   import hashlib
   from agent import pattern
+  from suite import TestUnsupported
+  if ctx.cl.fs_backend != 'shm_hash':
+    raise TestUnsupported('only shm_hash publishes sizes after the write')
   a, b = 0, 1
-  p = ctx.p('tpf')
   keep = MiB + MiB // 2 + 123
   off = 5 * MiB
-  h = ctx.ok(b, 'open', path=p, flags='wc')
-  ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=21, timeout=300)
-  ctx.ok(a, 'truncate', path=p, size=keep)
-  for host in ctx.hosts:
-    ctx.cl.fail_probe(host, True)
-  fenced = ctx.cl.fs_backend == 'shm_hash'  # the others raise per write
-  try:
-    ctx.ok(b, 'fpwrite', h=h, off=off, length=1000, seed=22)
-    r = ctx.call(b, 'fsync', h=h, timeout=180)
-    if fenced:
-      ctx.check(not r['ok'] and 'Errno 5' in str(r),
-                f'fsync while no page could be probed: want EIO, got {r}')
-      st = ctx.ok(a, 'stat', path=p)
-      ctx.check(st['size'] == keep,
-                f'the failed raise changed the size to {st["size"]}, '
-                f'want {keep}')
-    else:
-      ctx.check(r['ok'], f'fsync: {r}')
-  finally:
-    for host in ctx.hosts:
-      ctx.cl.fail_probe(host, False)
-  ctx.ok(b, 'fsync', h=h, timeout=180)
   want = pattern(21, 0, keep) + bytes(off - keep) + pattern(22, off, 1000)
   wsha = hashlib.sha256(want).hexdigest()
-  for i in (a, b):
+
+  def arm(on):
+    for host in ctx.hosts:
+      ctx.cl.fail_probe(host, on)
+
+  def expect_eio(op, h, p, what):
+    r = ctx.call(b, op, h=h, timeout=180)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'{what} while no page could be probed: want EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == keep, f'{what} failed but changed the size to '
+              f'{st["size"]}, want {keep}')
+
+  def expect_bytes(i, p, what):
     def f():
       r = ctx.ok(i, 'sha256', path=p, timeout=300)
       return r['sha256'] == wsha, r['size']
-    done, size, _ = ctx.eventually(f, timeout=VIS_TIMEOUT)
-    ctx.check(done, f'after the retried fsync node{i} reads size {size} '
-              f'(want {len(want)}) or wrong bytes')
-  ctx.ok(b, 'close', h=h)
+    done, size, _ = ctx.eventually(f, timeout=2 * VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads size {size} (want {len(want)}) '
+              f'or wrong bytes')
+
+  for closing in (False, True):
+    p = ctx.p(f'tpf{int(closing)}')
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=21, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    arm(True)
+    try:
+      ctx.ok(b, 'fpwrite', h=h, off=off, length=1000, seed=22)
+      if closing:
+        expect_eio('close', h, p, 'close')
+      else:
+        expect_eio('fsync', h, p, 'the first fsync')
+        expect_eio('fsync', h, p, 'the second fsync')
+    finally:
+      arm(False)
+    if not closing:
+      ctx.ok(b, 'fsync', h=h, timeout=180)
+      st = ctx.ok(a, 'stat', path=p)
+      ctx.check(st['size'] == len(want), f'fsync succeeded but node{a} sees '
+                f'size {st["size"]}, want {len(want)}')
+    # After the failed close: node a first, with nothing done on node b.
+    for i in (a, b):
+      expect_bytes(i, p, 'after the failed close' if closing
+                   else 'after the retried fsync')
+    if not closing:
+      ctx.ok(b, 'close', h=h)

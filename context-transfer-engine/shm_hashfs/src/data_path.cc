@@ -41,9 +41,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace clio::cte::shm_hashfs {
 
@@ -170,7 +172,54 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   return rc == 0 ? 0 : EIO;
 }
 
+DataPath::~DataPath() {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    stop_ = true;
+  }
+  retry_cv_.notify_all();
+  if (retry_thread_.joinable()) retry_thread_.join();
+}
+
 int DataPath::Publish(u64 id) {
+  const int rc = PublishOnce(id);
+  if (rc != 0) RetryLater(id);
+  return rc;
+}
+
+void DataPath::RetryLater(u64 id) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (stop_ || pending_.count(id) == 0) return;
+  if (!retry_.insert(id).second) return;
+  HLOG(kWarning, "shm_hashfs: publishing the size of file {} failed; "
+       "retrying until it succeeds", id);
+  if (!retry_thread_.joinable()) {
+    retry_thread_ = std::thread([this] { RetryLoop(); });
+  }
+  retry_cv_.notify_all();
+}
+
+void DataPath::RetryLoop() {
+  std::unique_lock<std::mutex> lk(mu_);
+  while (!stop_) {
+    if (retry_.empty()) {
+      retry_cv_.wait(lk);
+      continue;
+    }
+    retry_cv_.wait_for(lk, std::chrono::milliseconds(kRetryPeriodMs),
+                       [this] { return stop_; });
+    const std::vector<u64> ids(retry_.begin(), retry_.end());
+    for (u64 id : ids) {
+      if (stop_) break;
+      lk.unlock();
+      const int rc = PublishOnce(id);
+      lk.lock();
+      if (rc == 0) retry_.erase(id);
+    }
+  }
+}
+
+int DataPath::PublishOnce(u64 id) {
   Pending p;
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -189,8 +238,8 @@ int DataPath::Publish(u64 id) {
   {
     std::lock_guard<std::mutex> g(mu_);
     auto it = pending_.find(id);
-    // A failed raise stays pending: the next fsync or close must send it
-    // again, not report success with the size still short.
+    // A failed raise stays pending: it must be sent again, not reported as
+    // a success later with the size still short.
     if ((arc == 0 || arc == ENOENT) && it != pending_.end() &&
         it->second.gen == p.gen) {
       pending_.erase(it);

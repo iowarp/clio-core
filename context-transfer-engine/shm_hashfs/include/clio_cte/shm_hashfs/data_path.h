@@ -57,9 +57,12 @@
 #ifndef CLIO_CTE_SHM_HASHFS_DATA_PATH_H_
 #define CLIO_CTE_SHM_HASHFS_DATA_PATH_H_
 
+#include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <clio_cte/hash_fs/hash_fs_client.h>
 
@@ -71,6 +74,12 @@ using clio::run::u64;
 /** File data I/O for a hash_fs volume through the shm write-through cache. */
 class DataPath {
  public:
+  DataPath() = default;
+  DataPath(const DataPath &) = delete;
+  DataPath &operator=(const DataPath &) = delete;
+  /** Stops the background retries (RetryLoop). */
+  ~DataPath();
+
   /**
    * Bind to a hash_fs client whose pools are bound (Client::BindPools).
    * @param cfs the client (outlives this object)
@@ -103,7 +112,9 @@ class DataPath {
   /**
    * Land the file's buffered pages at their owners, then raise its size and
    * mtime at its home to what this process wrote. No-op when nothing is
-   * unpublished.
+   * unpublished. On failure the writes stay unpublished: the next Publish
+   * sends them again, and so does a background thread until one succeeds
+   * (the caller may have been the file's last close).
    * @param id the file's packed id
    * @return 0 or an errno (EIO when pages did not land)
    */
@@ -139,6 +150,26 @@ class DataPath {
   /** known_gen_ is cleared past this many files (it only saves probes). */
   static constexpr size_t kMaxKnownGens = 1 << 16;
 
+  /** Pause between background retries of failed publishes (ms). */
+  static constexpr int kRetryPeriodMs = 1000;
+
+  /**
+   * One attempt of Publish.
+   * @param id the file's packed id
+   * @return 0 or an errno
+   */
+  int PublishOnce(u64 id);
+
+  /**
+   * Have the background thread publish a file until it succeeds; starts the
+   * thread on first use.
+   * @param id the file's packed id
+   */
+  void RetryLater(u64 id);
+
+  /** Background thread: publish the files of retry_ every kRetryPeriodMs. */
+  void RetryLoop();
+
   /**
    * Read through the hash_fs Read task (which routes to a dead owner's
    * stand-in), after publishing what this process wrote.
@@ -169,6 +200,10 @@ class DataPath {
   std::unordered_map<u64, Pending> pending_;
   /** Nonzero shrink generations the files' homes last reported (mu_). */
   std::unordered_map<u64, u64> known_gen_;
+  std::unordered_set<u64> retry_;    ///< files whose publish failed (mu_)
+  std::condition_variable retry_cv_;  ///< wakes RetryLoop (mu_)
+  bool stop_ = false;                 ///< RetryLoop must end (mu_)
+  std::thread retry_thread_;          ///< runs RetryLoop once needed (mu_)
 };
 
 }  // namespace clio::cte::shm_hashfs

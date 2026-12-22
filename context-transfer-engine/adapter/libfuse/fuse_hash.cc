@@ -3218,16 +3218,19 @@ void WriteFailed(Handle *h, int err) {
  * flush as the tag's sticky error; it is read here without clearing it (the
  * next fsync still takes it) and kept as the file's sticky data error.
  * @param h the handle
- * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
+ * @return 0, the file's sticky data error, a failed publish, or a peer loss
+ *         (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
-  if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
+  // Not sticky: a failed publish stays pending, and the next one retries it.
+  const int perr = g_data.publish ? g_data.publish(h->id) : 0;
   const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
   const int lost = TakePeerLoss(h);
-  const int err = DataErr(h->id);
+  int err = DataErr(h->id);
+  if (err == 0) err = perr;
   return err != 0 ? err : lost;
 }
 
@@ -3370,8 +3373,7 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   if (g_data.publish) {
     const int prc = g_data.publish(id);
     if (prc != 0) {
-      NoteDataErr(id, prc);
-      fuse_reply_err(req, prc);
+      fuse_reply_err(req, prc);  // still pending: the next fsync retries
       return;
     }
   }
