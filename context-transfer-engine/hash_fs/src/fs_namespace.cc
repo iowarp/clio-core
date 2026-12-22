@@ -410,7 +410,9 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
   if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
     // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
-    // this container owns, so "no such inode" here would be a guess.
+    // this container owns, so "no such inode" here would be a guess. The
+    // sender holds the owner dead: have this node look too (#1642).
+    SuspectHome(InodeOwner(req.id_));
     rc = kFsNotOwnerYet;
     CLIO_CO_RETURN;
   }
