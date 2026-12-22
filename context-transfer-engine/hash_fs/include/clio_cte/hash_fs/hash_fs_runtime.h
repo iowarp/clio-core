@@ -2594,9 +2594,33 @@ class Runtime : public clio::run::Container {
    * @param packed inode id
    * @param resp receives attr_ and str_ (symlink target); rc_ ENOENT if the
    *        inode does not exist
+   * @param lease if set, lowered to when a cached copy may be used until
+   *
+   * A home lost with the fetch in flight is not an EIO yet: the stat asks
+   * again as soon as the death is declared (InodeOwner then names the
+   * stand-in), or every kStatLostRecallMs, for up to kStatLostRetryMs
+   * (plus the last call). The death is declared ~10-20 s after a kill.
    */
   clio::run::TaskResume StatInode(clio::run::u64 packed, FsResp &resp,
                                   clio::run::u64 *lease = nullptr);
+  /**
+   * One attempt of StatInode.
+   * @param packed inode id
+   * @param resp as for StatInode
+   * @param lease as for StatInode
+   * @param lost set when the home was lost with the fetch in flight
+   */
+  clio::run::TaskResume StatInodeOnce(clio::run::u64 packed, FsResp &resp,
+                                      clio::run::u64 *lease, bool *lost);
+  /** How long StatInode keeps asking after its home is lost (ms). Kept
+   *  well under the 120 s a FUSE caller (the suite agent) waits for an op;
+   *  the FUSE daemon and kernel set no request timeout of their own. */
+  static constexpr clio::run::u64 kStatLostRetryMs = 45000;
+  /** StatInode asks a lost home again after this long (ms) if no stand-in
+   *  has been named, in case it was only slow. */
+  static constexpr clio::run::u64 kStatLostRecallMs = 1000;
+  /** How often StatInode checks whether a stand-in was named (us). */
+  static constexpr double kStatLostPollUs = 10000.0;
   /**
    * Copy an inode's attributes into a Getattr reply.
    * @param a the attributes (StatRow / StatInode)
@@ -2948,6 +2972,12 @@ static constexpr int kFsRedirect = 0x10000;
  *  step (it does not own the new id): nothing was stored or inserted; the
  *  sender uses the two-step create. */
 static constexpr int kFsNoCombine = 0x10001;
+/** An inode op reached a container that does not own the inode in its own
+ *  view of membership: the caller already sees it as the stand-in for a
+ *  dead home, and this node has not declared that death yet (each node
+ *  declares it on its own, ~0.5 s apart). CallShard reports it as a lost
+ *  node, so callers that retry on one ask again; never ENOENT. */
+static constexpr int kFsNotOwnerYet = 0x10002;
 
 /**
  * Add one finished task to the per-method timing totals that
