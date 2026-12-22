@@ -891,16 +891,15 @@ TEST_CASE("extent hold: the reclaim race check fails without the retry",
  * shard (deletes, a snapshot that truncates), then the default. A shard
  * the second run did not open must not replay its records over the
  * snapshot.
- * @param control the hook that opens only the worker count, as before, or
- *        nullptr
+ * @param hooks test hooks to set for all three runs
  * @return the check phase's exit code
  */
-int RunShardCount(const char *control) {
+int RunShardCount(const std::vector<const char *> &hooks) {
   const fs::path work = Prepare();
   // Tiny, so the snapshot truncates the shards whatever they hold.
   std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
       << "      transaction_log_capacity: 64b\n";
-  if (control != nullptr) ctp::SystemInfo::Setenv(control, "1", 1);
+  for (const char *h : hooks) ctp::SystemInfo::Setenv(h, "1", 1);
   int rc = -1;
   {
     clio::run::test::RuntimeServer server;
@@ -942,22 +941,30 @@ int RunShardCount(const char *control) {
     rc = RunPhase("shard_check", work);
     server.Kill();
   }
-  if (control != nullptr) ctp::SystemInfo::Unsetenv(control);
+  for (const char *h : hooks) ctp::SystemInfo::Unsetenv(h);
   if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
   return rc;
 }
 
 TEST_CASE("extent hold: a WAL shard a later run did not open stays covered",
           "[extent_hold]") {
-  REQUIRE(RunShardCount(nullptr) == 0);
+  REQUIRE(RunShardCount({}) == 0);
 }
 
 TEST_CASE("extent hold: the shard-count check fails when shards are dropped",
           "[extent_hold]") {
   // The control: opening only as many shards as workers, as before, leaves
   // the first run's records in shards the snapshot never truncates, and
-  // the deleted blobs come back.
-  REQUIRE(RunShardCount("CLIO_TEST_WAL_WORKER_SHARDS_ONLY") != 0);
+  // without the snapshot's covered seq the deleted blobs come back.
+  REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY",
+                         "CLIO_TEST_NO_COVERED_SEQ"}) != 0);
+}
+
+TEST_CASE("extent hold: replay skips what the snapshot covers on a shard "
+          "left unopened", "[extent_hold]") {
+  // A shard goes unopened (the old count), but the snapshot records the seq
+  // it covers and replay skips the shard's older records (#1646).
+  REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY"}) == 0);
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

@@ -1182,6 +1182,12 @@ private:
   static constexpr uint8_t kSnapNameBindEntry = 8;
   /** Snapshot entry: one name version (#1519), [name][u64 version]. */
   static constexpr uint8_t kSnapNameVersionEntry = 9;
+  /** Snapshot entry, the last one (#1646): [u64 seq]. Every WAL record
+   *  below the seq is in the snapshot, so replay skips it on any shard.
+   *  Written only when the snapshot holds every such record (no blob was
+   *  skipped mid-write). An older build stops reading at it, having read
+   *  everything before it. */
+  static constexpr uint8_t kSnapCoveredSeqEntry = 10;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1989,6 +1995,8 @@ private:
   std::atomic<clio::run::u64> devices_synced_cut_{0};
   /** The commit point the restart's replay settled on (CommitLog::Open). */
   clio::run::u64 open_commit_cut_ = 0;
+  /** The seq the restored snapshot covers (kSnapCoveredSeqEntry), or 0. */
+  clio::run::u64 snapshot_covered_seq_ = 0;
 
   /** Threads for a commit round's WAL and commit-file fsyncs. */
   SyncPool sync_pool_{kSyncPoolThreads};

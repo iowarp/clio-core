@@ -8154,6 +8154,14 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
            "flush wait; their layouts were snapshotted without it",
            stuck_blobs);
     }
+    // Last: the seq it covers (#1646), unless a blob's write token was not
+    // taken: its layout may be mid-staging, and a record below the seq may
+    // hold what the snapshot lacks.
+    if (stuck_blobs == 0) {
+      ofs.write(reinterpret_cast<const char *>(&kSnapCoveredSeqEntry), 1);
+      ofs.write(reinterpret_cast<const char *>(&snapshot_seq),
+                sizeof(snapshot_seq));
+    }
     // The snapshot names blocks too: their data and allocations must be
     // durable before it is (#1466, #1615). A commit round does both, and
     // its cut is past snapshot_seq, so the records the snapshot replaces
@@ -9208,6 +9216,12 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       RestoreNameVersion(name, ver);
 
+    } else if (entry_type == kSnapCoveredSeqEntry) {
+      clio::run::u64 covered = 0;
+      read_raw(reinterpret_cast<char *>(&covered), sizeof(covered));
+      if (!ifs.good()) break;
+      snapshot_covered_seq_ = covered;
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -9388,8 +9402,19 @@ void Runtime::ReplayTransactionLogs() {
   // (a delete without its create). Other shards replay on (#1616).
   std::vector<clio::run::u64> skipped(shard_paths.size(), 0);
   std::vector<bool> stopped(shard_paths.size(), false);
+  // Records the snapshot already holds are skipped on every shard, open or
+  // not (#1646): one a later run never truncated must not undo it. Test
+  // hook, the control: CLIO_TEST_NO_COVERED_SEQ applies them, as before.
+  if (!ctp::SystemInfo::Getenv("CLIO_TEST_NO_COVERED_SEQ").empty()) {
+    snapshot_covered_seq_ = 0;
+  }
+  size_t covered = 0;
   for (const WalRecord &rec : all) {
     if (rec.seq_ > max_seq) max_seq = rec.seq_;
+    if (rec.seq_ < snapshot_covered_seq_) {
+      ++covered;
+      continue;
+    }
     const bool has_shard =
         rec.shard_ >= 0 && static_cast<size_t>(rec.shard_) < stopped.size();
     if (has_shard && stopped[rec.shard_]) {
@@ -9482,6 +9507,15 @@ void Runtime::ReplayTransactionLogs() {
   clio::run::u64 next_seq = next_wal_seq_.load();
   if (max_seq + 1 > next_seq) {
     next_wal_seq_.store(max_seq + 1);
+  }
+  // Nor below what the snapshot covers: a new record under it would be
+  // skipped by the next replay.
+  if (snapshot_covered_seq_ > next_wal_seq_.load()) {
+    next_wal_seq_.store(snapshot_covered_seq_);
+  }
+  if (covered > 0) {
+    HLOG(kDebug, "ReplayTransactionLogs: skipped {} record(s) the snapshot "
+         "already holds (seq < {})", covered, snapshot_covered_seq_);
   }
 
 
