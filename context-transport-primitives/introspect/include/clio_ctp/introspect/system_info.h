@@ -174,6 +174,14 @@ class SystemInfo {
 
   CTP_DLL static int GetCpuCount();
 
+  /**
+   * CPUs this process may run on: the affinity mask on Linux (so taskset,
+   * cpusets and container cpu pins count), the active logical CPUs on macOS,
+   * and GetCpuCount() elsewhere.
+   * @return the usable CPU count, at least 1
+   */
+  CTP_DLL static int GetUsableCpuCount();
+
   CTP_DLL static int GetPageSize();
 
   CTP_DLL static int GetTid();
