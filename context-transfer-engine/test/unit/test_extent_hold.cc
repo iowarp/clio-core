@@ -735,11 +735,15 @@ int RunCommitCut(const std::string &env) {
     rc = RunPhase("fresh_check", work);
     server.Kill();
   }
-  std::ifstream in(work / "phase_fresh_check.log");
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.rfind("COMMIT-CUT", 0) == 0) {
-      std::printf("%s (%s)\n", line.c_str(), env.empty() ? "WAL4" : env.c_str());
+  {
+    // Closed before the remove below: Windows does not delete an open file.
+    std::ifstream in(work / "phase_fresh_check.log");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("COMMIT-CUT", 0) == 0) {
+        std::printf("%s (%s)\n", line.c_str(),
+                    env.empty() ? "WAL4" : env.c_str());
+      }
     }
   }
   ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
@@ -977,10 +981,13 @@ TEST_CASE("extent hold: put, overwrite and delete rates", "[hold_rate]") {
     REQUIRE(RunPhase("rate", work) == 0);
     server.Kill();
   }
-  std::ifstream in(work / "phase_rate.log");
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.rfind("RATE", 0) == 0) std::printf("%s\n", line.c_str());
+  {
+    // Closed before the remove below: Windows does not delete an open file.
+    std::ifstream in(work / "phase_rate.log");
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.rfind("RATE", 0) == 0) std::printf("%s\n", line.c_str());
+    }
   }
   fs::remove_all(work);
 }
