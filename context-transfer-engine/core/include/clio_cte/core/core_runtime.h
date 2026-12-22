@@ -57,7 +57,9 @@
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/extent_hold.h>
+#include <clio_cte/core/commit_log.h>
 #include <clio_cte/core/group_commit.h>
+#include <clio_cte/core/sync_pool.h>
 #include <clio_cte/core/core_tasks.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
@@ -390,15 +392,17 @@ public:
   /**
    * The seq every record below which is already written: read with every
    * WAL shard's appends held.
+   * @param shards if not null, receives each WAL4 shard whose newest record
+   *        is not yet known durable, with that record's seq
    * @return the cut
    */
-  clio::run::u64 TakeCommitCut();
+  clio::run::u64 TakeCommitCut(std::vector<CommitShardSeq> *shards = nullptr);
 
   /**
    * A commit round (#1615): take the cut, sync every device, flush the
-   * allocation logs, append a commit marker to each shard and sync the WAL.
-   * After a power loss replay keeps exactly the records such a round
-   * covered. Group commit: concurrent callers share rounds. A caller is
+   * allocation logs, then fsync the WAL shards and write and fsync a commit
+   * record naming the cut, all in parallel and off the worker. After a power loss replay keeps exactly the records such a
+   * round covered. Group commit: concurrent callers share rounds. A caller is
    * covered by the first round that starts after it arrives (a round
    * already running may have taken its cut before the caller's records),
    * so at most one round runs at a time and one round serves every caller
@@ -417,6 +421,18 @@ public:
    */
   clio::run::TaskResume RunCommitRound(clio::run::u64 &synced,
                                        clio::run::u32 &rc);
+
+  /**
+   * A commit round's last step, on sync_pool_ while the task yields: fsync
+   * every WAL shard and append the commit record (naming `tails`) and fsync
+   * it, all in parallel. A shard with nothing new returns at once, after
+   * any fsync already running on it.
+   * @param cut every WAL record below it is written and its data durable
+   * @param tails the shards whose newest record was not known durable
+   * @param ok OUT true when the shards and the commit record are durable
+   */
+  clio::run::TaskResume SyncLogsAndCommit(
+      clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok);
 
   /**
    * Make the allocator log of every non-volatile plain-bdev target durable
@@ -1379,21 +1395,25 @@ private:
   /** @return the file holding the boot id of the run that last wrote the WAL */
   std::string BootFilePath() const;
 
+  /** @return the WAL's commit file (CommitLog) */
+  std::string CommitFilePath() const;
+
   /** Durably record this boot's id, before this run logs anything. */
   void RecordBootId();
 
   /**
-   * After a reboot, drop every WAL record no commit marker covers, from the
-   * replay and from the shard files (#1615). On the same boot nothing is
-   * dropped. Commit markers themselves are never applied.
+   * After a reboot, drop every WAL4 record at or past the commit point,
+   * from the replay and from the shard files (#1615). On the same boot
+   * nothing is dropped.
    * @param all every shard's records, to be replayed
-   * @param wal4_shards each WAL4 shard's records in file order
+   * @param shard_wal4 per shard index (WalRecord::shard_): is it WAL4
    * @param shard_paths every shard file
+   * @param committed the cut of the last valid commit record (0: none)
    */
-  void CutUncommittedAfterReboot(
-      std::vector<WalRecord> &all,
-      const std::vector<std::vector<WalRecord>> &wal4_shards,
-      const std::vector<std::string> &shard_paths);
+  void CutUncommittedAfterReboot(std::vector<WalRecord> &all,
+                                 const std::vector<bool> &shard_wal4,
+                                 const std::vector<std::string> &shard_paths,
+                                 clio::run::u64 committed);
 
   /**
    * The first WAL shard under metadata_log_path whose format magic matches.
@@ -1444,7 +1464,7 @@ private:
 
   /**
    * Free held blocks for reuse. Called by CommitRound only, once a commit
-   * marker covers the records that drop them (#1605, #1615).
+   * record covers the records that drop them (#1605, #1615).
    * @param plan the held blocks CommitRound took before its cut
    */
   clio::run::TaskResume ReleaseHeldPlan(const ExtentHold::Plan &plan);
@@ -1961,6 +1981,18 @@ private:
 
   /** Concurrent fsyncs share commit rounds (CommitRound). */
   GroupCommit group_commit_;
+
+  /** The WAL's commit points (#1615); open while the WAL is. */
+  CommitLog commit_log_;
+  /** The highest cut whose device sync and allocation flush completed: a
+   *  commit record is written only for a cut at or below it. */
+  std::atomic<clio::run::u64> devices_synced_cut_{0};
+  /** The commit point the restart's replay settled on (CommitLog::Open). */
+  clio::run::u64 open_commit_cut_ = 0;
+
+  /** Threads for a commit round's WAL and commit-file fsyncs. */
+  SyncPool sync_pool_{kSyncPoolThreads};
+  static constexpr size_t kSyncPoolThreads = 8;
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;

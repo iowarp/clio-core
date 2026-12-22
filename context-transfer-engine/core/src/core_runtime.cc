@@ -1041,6 +1041,19 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       tag_txn_logs_[i]->SetSeqCounter(&next_wal_seq_);
       tag_txn_logs_[i]->SetNewFileWal4(!wal3_store);
     }
+    // The commit file (#1615). Opening drops a torn tail, so every record
+    // appended from now on is visible to a replay.
+    if (!commit_log_.Open(CommitFilePath(), open_commit_cut_)) {
+      HLOG(kError, "WAL: cannot open the commit file {}; every fsync fails "
+           "until it can be written", CommitFilePath());
+    }
+    // Seqs continue past the last cut: the records below it may be gone (a
+    // snapshot truncated them, a reboot cut what followed), and a new record
+    // with a seq below it would count as committed before a round covered
+    // it.
+    if (commit_log_.LastCut() > next_wal_seq_.load()) {
+      next_wal_seq_.store(commit_log_.LastCut());
+    }
     // The shards exist for the container's whole life (writers index them
     // without a lock); only whether they write changes with the class.
     if (!IsVolatileCore()) ActivateWal();
@@ -1335,6 +1348,7 @@ Runtime::~Runtime() {
     auto *manager = CLIO_RUNTIME_MANAGER;
     if (manager != nullptr) manager->RemoveStopHook(stop_hook_id_);
   }
+  sync_pool_.Stop();  // its calls name the shards closed below
   SyncAndCloseLogs();
 
   registered_targets_.clear();
@@ -8195,6 +8209,10 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
         bool truncated = false;
         CLIO_CO_AWAIT(RunOffWorker(
             [this, snapshot_seq] {
+              // The commit file first (#1615): it keeps its newest complete
+              // commit point, which names no shard, so no record is left
+              // that names a seq the truncation removes.
+              commit_log_.Compact();
               for (auto &log : blob_txn_logs_) {
                 if (log) log->TruncateThrough(snapshot_seq);
               }
@@ -8397,10 +8415,10 @@ clio::run::TaskResume Runtime::SyncTag(
     CLIO_CO_RETURN;
   }
   const TagId tag = task->tag_id_;
-  // A commit round: every non-volatile device, then the WAL with a commit
-  // marker (#1615). Only the tag's own devices used to be synced, but the
-  // marker vouches for every record below its cut, whichever tag it names;
-  // after a power loss replay keeps only records a marker covers.
+  // A commit round: every non-volatile device, then the WAL and a commit
+  // record (#1615). Only the tag's own devices used to be synced, but the
+  // commit record vouches for every record below its cut, whichever tag it
+  // names; after a power loss replay keeps only records a commit covers.
   clio::run::u64 synced = 0;
   clio::run::u32 rc = 0;
   CLIO_CO_AWAIT(CommitRound(synced, rc));
@@ -8545,17 +8563,23 @@ clio::run::TaskResume Runtime::SyncAllDevices(clio::run::u64 &synced,
   CLIO_TASK_BODY_END
 }
 
-clio::run::u64 Runtime::TakeCommitCut() {
+clio::run::u64 Runtime::TakeCommitCut(std::vector<CommitShardSeq> *shards) {
   // With every shard's appends held, every seq handed out so far belongs to
   // a record already written (seq assignment and write share the lock).
   std::vector<std::unique_lock<std::mutex>> held;
   held.reserve(blob_txn_logs_.size() + tag_txn_logs_.size());
-  for (auto &log : blob_txn_logs_) {
-    if (log) held.push_back(log->HoldAppends());
-  }
-  for (auto &log : tag_txn_logs_) {
-    if (log) held.push_back(log->HoldAppends());
-  }
+  auto hold = [&](auto &logs, uint32_t odd) {
+    for (size_t i = 0; i < logs.size(); ++i) {
+      if (!logs[i]) continue;
+      held.push_back(logs[i]->HoldAppends());
+      const clio::run::u64 tail = logs[i]->UnsyncedSeqLocked();
+      if (shards != nullptr && tail != 0) {
+        shards->push_back({static_cast<uint32_t>(2 * i) + odd, tail});
+      }
+    }
+  };
+  hold(blob_txn_logs_, 0);
+  hold(tag_txn_logs_, 1);
   return next_wal_seq_.load() + 1;
 }
 
@@ -8605,19 +8629,20 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
   synced = 0;
   {
     // 1. The cut: every record below it is written. 2. The devices: the data
-    // those records name is durable. 3. Allocations (#1466). 4. A marker per
-    // shard, made durable with the records by the WAL sync.
+    // those records name is durable. 3. Allocations (#1466). 4. The WAL
+    // shards, then the cut in the commit file.
     //
     // Held extents (#1605) are released here and nowhere else. A record that
-    // drops an extent is final only once a marker covers it: after a reboot
-    // the records past the commit point are cut, and the layout they replaced
-    // comes back naming that extent. So a periodic WAL sync must not release
-    // them; the round's marker does. The plan is taken before the cut: the
+    // drops an extent is final only once a commit record covers it: after a
+    // reboot the records past the commit point are cut, and the layout they
+    // replaced comes back naming that extent. So a periodic WAL sync must not
+    // release them; the round's commit record does. The plan is taken before the cut: the
     // records dropping its extents are written, so they are below it.
     const ExtentHold::Plan plan = extent_hold_.Take();
     ReleaseGuard release_guard{extent_hold_};
     extent_hold_.sync_requested_.store(false);
-    const clio::run::u64 cut = TakeCommitCut();
+    std::vector<CommitShardSeq> tails;
+    const clio::run::u64 cut = TakeCommitCut(&tails);
     clio::run::u32 dev_rc = 0;
     CLIO_CO_AWAIT(SyncAllDevices(synced, dev_rc));
     clio::run::u32 alloc_rc = 0;
@@ -8625,23 +8650,80 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
       CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
     }
     if (dev_rc != 0 || alloc_rc != 0) {
-      // No marker: the data may not be durable.
+      // No commit record: the data may not be durable.
       rc = kSyncIoRc;
       extent_hold_.PutBack(plan);
       CLIO_CO_RETURN;
     }
-    for (auto &log : blob_txn_logs_) {
-      if (log) log->AppendCommit(cut);
-    }
-    for (auto &log : tag_txn_logs_) {
-      if (log) log->AppendCommit(cut);
-    }
-    if (!SyncLogs()) {
+    // The data and allocations below the cut are durable now. Only after
+    // this may a commit record for the cut be written (#1615): it may
+    // overlap the WAL shard fsyncs, never the device sync.
+    devices_synced_cut_.store(cut);
+    bool committed = false;
+    CLIO_CO_AWAIT(SyncLogsAndCommit(cut, tails, committed));
+    if (!committed) {
       rc = kSyncIoRc;  // #1443
       extent_hold_.PutBack(plan);
       CLIO_CO_RETURN;
     }
     CLIO_CO_AWAIT(ReleaseHeldPlan(plan));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SyncLogsAndCommit(
+    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Shared with the pool's calls, which outlive this coroutine if it is
+    // destroyed while waiting.
+    struct State {
+      std::atomic<size_t> left{0};
+      std::atomic<bool> ok{true};
+    };
+    auto st = std::make_shared<State>();
+    if (devices_synced_cut_.load() < cut) {
+      // Never write a commit record whose data sync has not completed.
+      HLOG(kError, "commit round: devices not synced through cut {}; no "
+           "commit record written", cut);
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+    std::vector<TransactionLog *> logs;
+    for (auto &log : blob_txn_logs_) {
+      if (log) logs.push_back(log.get());
+    }
+    for (auto &log : tag_txn_logs_) {
+      if (log) logs.push_back(log.get());
+    }
+    // All at once: every shard's fsync (one with nothing new returns once
+    // an fsync already running on it has finished) and the commit record,
+    // which names the shard tails it relies on, so a replay rejects it if
+    // a shard lost them.
+    st->left.store(logs.size() + 1);
+    for (TransactionLog *log : logs) {
+      sync_pool_.Submit([log, st] {
+        if (!log->Sync()) st->ok.store(false);
+        st->left.fetch_sub(1);
+      });
+    }
+    CommitLog *commit_log = &commit_log_;
+    sync_pool_.Submit([commit_log, cut, tails, st] {
+      if (!commit_log->Append(cut, tails)) st->ok.store(false);
+      st->left.fetch_sub(1);
+    });
+    while (st->left.load() != 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
+    }
+    ok = st->ok.load();
+    if (ok) {
+      TestKillPoint("commit_logs_synced");
+      commit_log_.MarkComplete(cut);
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -9242,9 +9324,10 @@ void Runtime::ReplayTransactionLogs() {
   // written in, independent of which shard each one landed in.
   std::vector<WalRecord> all;
   std::vector<std::string> shard_paths;  // index = WalRecord::shard_
-  // Each WAL4 shard's records in file order: their commit markers say what
-  // survives a power loss (#1615).
-  std::vector<std::vector<WalRecord>> wal4_shards;
+  // Which shards are WAL4: only their records are cut after a reboot
+  // (#1615).
+  std::vector<bool> shard_wal4;
+  std::unordered_map<uint32_t, clio::run::u64> shard_max;
   for (const char *kind : {".tag.", ".blob."}) {
     for (size_t i = 0;; ++i) {
       std::string p = log_path + kind + std::to_string(i);
@@ -9256,12 +9339,36 @@ void Runtime::ReplayTransactionLogs() {
       std::vector<WalRecord> recs = loader.Load();
       loader.Close();
       for (auto &rec : recs) rec.shard_ = static_cast<int>(shard_paths.size());
-      if (wal4) wal4_shards.push_back(recs);
+      // The commit file names shards as blob i: 2i, tag i: 2i + 1.
+      const uint32_t id = static_cast<uint32_t>(2 * i) +
+                          (std::strcmp(kind, ".tag.") == 0 ? 1u : 0u);
+      for (const auto &rec : recs) {
+        shard_max[id] = std::max(shard_max[id], rec.seq_);
+      }
+      shard_wal4.push_back(wal4);
       for (auto &rec : recs) all.push_back(std::move(rec));
       shard_paths.push_back(p);
     }
   }
-  CutUncommittedAfterReboot(all, wal4_shards, shard_paths);
+  // The commit point: the last commit record whose shards still hold the
+  // seqs it names (#1615).
+  std::vector<CommitRecord> commits;
+  CommitLog::ReadAll(CommitFilePath(), commits);
+  const clio::run::u64 committed =
+      CommitLog::Committed(commits, [&shard_max](uint32_t id) {
+        auto it = shard_max.find(id);
+        return it == shard_max.end() ? clio::run::u64(0) : it->second;
+      });
+  CutUncommittedAfterReboot(all, shard_wal4, shard_paths, committed);
+  // The commit file is rewritten to this point naming no shard
+  // (CommitLog::Open): make the shards it relies on durable first. A
+  // killed run's records may be in the page cache only.
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (shard_wal4[i] && !TransactionLog::FsyncPath(shard_paths[i])) {
+      HLOG(kError, "WAL: cannot sync {} at restart", shard_paths[i]);
+    }
+  }
+  open_commit_cut_ = committed;
   std::stable_sort(all.begin(), all.end(),
                    [](const WalRecord &a, const WalRecord &b) {
                      return a.seq_ < b.seq_;
@@ -9374,6 +9481,7 @@ void Runtime::ReplayTransactionLogs() {
     next_wal_seq_.store(max_seq + 1);
   }
 
+
   HLOG(kInfo, "ReplayTransactionLogs: Replayed {} tag ops and {} blob ops",
        tags_replayed, blobs_replayed);
   LogRestoreLoss("WAL replay");
@@ -9395,7 +9503,9 @@ void Runtime::DiscardPersistentMetadata() {
   size_t removed = 0;
   for (const auto &ent : fs::directory_iterator(dir, ec)) {
     const std::string name = ent.path().filename().string();
-    const bool snapshot = name == base || name == base + ".tmp";
+    const bool snapshot = name == base || name == base + ".tmp" ||
+                          name == base + ".commit" ||
+                          name == base + ".commit.tmp";
     const bool shard = name.rfind(base + ".blob.", 0) == 0 ||
                        name.rfind(base + ".tag.", 0) == 0;
     if ((snapshot || shard) && fs::remove(ent.path(), ec)) ++removed;
@@ -11890,6 +12000,10 @@ std::string Runtime::BootFilePath() const {
   return config_.performance_.metadata_log_path_ + ".boot";
 }
 
+std::string Runtime::CommitFilePath() const {
+  return config_.performance_.metadata_log_path_ + ".commit";
+}
+
 void Runtime::RecordBootId() {
   const std::string &log_path = config_.performance_.metadata_log_path_;
   if (log_path.empty()) return;
@@ -11912,47 +12026,45 @@ void Runtime::RecordBootId() {
 }
 
 void Runtime::CutUncommittedAfterReboot(
-    std::vector<WalRecord> &all,
-    const std::vector<std::vector<WalRecord>> &wal4_shards,
-    const std::vector<std::string> &shard_paths) {
+    std::vector<WalRecord> &all, const std::vector<bool> &shard_wal4,
+    const std::vector<std::string> &shard_paths, clio::run::u64 committed) {
   // Same boot (a process kill): the page cache survived, every record is
-  // as good as its data, and all of them replay -- as before markers.
+  // as good as its data, and all of them replay.
   std::string prev;
   {
     std::ifstream in(BootFilePath());
     std::getline(in, prev);
   }
   // CLIO_TEST_NO_COMMIT_CUT=1 replays everything after a reboot too: the
-  // power-loss tests' control, which shows what the markers prevent.
+  // power-loss tests' control, which shows what the cut prevents.
   const char *no_cut = std::getenv("CLIO_TEST_NO_COMMIT_CUT");
-  const bool rebooted = !wal4_shards.empty() && prev != CurrentBootId() &&
+  const bool any_wal4 =
+      std::find(shard_wal4.begin(), shard_wal4.end(), true) != shard_wal4.end();
+  const bool rebooted = any_wal4 && prev != CurrentBootId() &&
                         !(no_cut != nullptr && no_cut[0] == '1');
-  clio::run::u64 committed = ~clio::run::u64(0);
-  if (rebooted) {
-    std::vector<const std::vector<WalRecord> *> shards;
-    for (const auto &recs : wal4_shards) shards.push_back(&recs);
-    committed = TransactionLog::CommittedSeq(shards);
-  }
+  if (!rebooted) return;
   size_t dropped = 0;
   all.erase(std::remove_if(all.begin(), all.end(),
                            [&](const WalRecord &rec) {
-                             if (rec.type_ == TxnType::kCommit) return true;
+                             const size_t sh = static_cast<size_t>(rec.shard_);
+                             if (sh >= shard_wal4.size() || !shard_wal4[sh]) {
+                               return false;
+                             }
                              if (rec.seq_ < committed) return false;
                              ++dropped;
                              return true;
                            }),
             all.end());
-  if (!rebooted) return;
   HLOG(kWarning, "CTE restart after a reboot: kept the WAL records below seq "
-       "{} that commit markers cover, dropped {} that none does", committed,
-       dropped);
+       "{} that the commit file covers, dropped {} that it does not",
+       committed, dropped);
   if (dropped == 0) return;
   // Drop them from the files too: a later restart on this boot replays
   // every record, and must not bring them back.
-  for (const auto &p : shard_paths) {
-    if (TransactionLog::FileMagic(p) != TransactionLog::kWalMagic) continue;
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (i >= shard_wal4.size() || !shard_wal4[i]) continue;
     TransactionLog shard;
-    shard.Configure(p, 0);
+    shard.Configure(shard_paths[i], 0);
     shard.KeepBelow(committed);
   }
 }

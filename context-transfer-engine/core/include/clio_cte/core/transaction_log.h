@@ -162,13 +162,6 @@ enum class TxnType : uint8_t {
    * there as before the crash. An older runtime skips this type.
    */
   kNameVersion = 15,
-  /**
-   * Commit marker (WAL4 only, #1615): u64 cut. Every record with a seq below
-   * `cut` was written before the device sync that preceded this marker, so
-   * the data it names is durable. After a reboot (power loss) replay keeps
-   * only committed records; see TransactionLog::CommittedSeq.
-   */
-  kCommit = 16,
 };
 
 /** A single block entry within TxnExtendBlob */
@@ -495,9 +488,6 @@ class TransactionLog {
     // snapshot from that build. A WAL2 shard becomes WAL3 (issue #270).
     if (magic == kWalMagicV2) MigrateLegacyFile();
     crc_ = is_new ? new_wal4_ && !ForcedWal3() : magic == kWalMagic;
-    // Records a killed run left (same boot: replayed in full) get this run's
-    // first marker, once its device sync has covered their data too.
-    uncommitted_ = !is_new;
     if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
@@ -527,6 +517,11 @@ class TransactionLog {
     const uint32_t magic = ReadFileMagic(file_path_);
     if (magic != kWalMagic && magic != kWalMagicV3) return;
     LoadResult res = LoadChecked();
+    // Records a killed run left are in the page cache, not known durable:
+    // the next commit round names them (UnsyncedSeqLocked).
+    for (const auto &rec : res.records) {
+      max_logged_seq_ = std::max(max_logged_seq_, rec.seq_);
+    }
     if (res.foreign || res.valid_end >= res.file_size) return;
     ReportDropped(res);
     const std::string kept =
@@ -703,8 +698,7 @@ class TransactionLog {
     uint32_t magic = wal4 ? kWalMagic : kWalMagicV3;
     out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
     for (const auto &rec : Load(end)) {
-      // A WAL3 file cannot hold a commit marker (no older build reads it).
-      if (rec.seq_ > seq && (wal4 || rec.type_ != TxnType::kCommit)) {
+      if (rec.seq_ > seq) {
         WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_, wal4);
       }
     }
@@ -961,6 +955,7 @@ class TransactionLog {
     // for the whole fsync, hundreds of ms with a busy WAL.
     std::lock_guard<std::mutex> sl(sync_mu_);
     int fd = -1;
+    clio::run::u64 target = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (sync_failed_) return false;
@@ -969,6 +964,7 @@ class TransactionLog {
       if (ofs_.fail()) return SyncFailedLocked(true);
       dirty_ = false;  // a record logged from here on sets it again
       fd = sync_fd_;
+      target = max_logged_seq_;
     }
     errno = 0;
 #ifndef _WIN32
@@ -977,9 +973,21 @@ class TransactionLog {
     (void)fd;
     const bool ok = FsyncPath(file_path_);
 #endif
-    if (ok) return true;
     std::lock_guard<std::mutex> lk(mu_);
-    return SyncFailedLocked(false);
+    if (!ok) return SyncFailedLocked(false);
+    synced_seq_ = std::max(synced_seq_, target);
+    return true;
+  }
+
+  /**
+   * The newest record of this shard not yet known durable, for a commit
+   * record (#1615). Call with HoldAppends held. WAL3 shards are never cut,
+   * so they report none.
+   * @return its seq, or 0 if every record is durable (or not WAL4)
+   */
+  clio::run::u64 UnsyncedSeqLocked() const {
+    if (!crc_ || max_logged_seq_ <= synced_seq_) return 0;
+    return max_logged_seq_;
   }
 
   /** @return true while some record may not be durable: Sync() will fsync. */
@@ -1013,56 +1021,6 @@ class TransactionLog {
    */
   std::unique_lock<std::mutex> HoldAppends() {
     return std::unique_lock<std::mutex>(mu_);
-  }
-
-  /**
-   * Append a commit marker for `cut` if this shard holds a record the last
-   * marker does not cover. Called after the devices were synced; the WAL
-   * sync that follows makes it durable. WAL3 shards get none (an older
-   * build could not read the record type).
-   * @param cut the seq counter value read under HoldAppends of every shard
-   *        before the device sync
-   */
-  void AppendCommit(clio::run::u64 cut) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!ofs_.is_open() || !crc_ || !uncommitted_) return;
-    std::vector<char> payload;
-    WriteU64(payload, cut);
-    WriteRecordTo(ofs_, TxnType::kCommit, NextSeq(), payload, true);
-    ofs_.flush();
-    dirty_ = true;
-    // A record logged after `cut` was taken (seq >= cut) still needs the
-    // next round's marker.
-    uncommitted_ = max_logged_seq_ >= cut;
-  }
-
-  /**
-   * What the commit markers of a set of shards guarantee after a power loss.
-   * Each shard is read in file order. A record after its shard's last
-   * marker may have been in flight when that shard's next marker was lost,
-   * so the result is below the first such record of every shard, and below
-   * the newest marker of any shard.
-   * @param shards each WAL4 shard's records, in file order
-   * @return every record with a seq below this is committed
-   */
-  static clio::run::u64 CommittedSeq(
-      const std::vector<const std::vector<WalRecord> *> &shards) {
-    clio::run::u64 newest = 0;
-    clio::run::u64 limit = ~clio::run::u64(0);
-    for (const auto *recs : shards) {
-      clio::run::u64 trailing_min = ~clio::run::u64(0);
-      for (const auto &rec : *recs) {
-        if (rec.type_ == TxnType::kCommit) {
-          size_t off = 0;
-          newest = std::max(newest, ReadU64(rec.payload_, off));
-          trailing_min = ~clio::run::u64(0);
-        } else {
-          trailing_min = std::min(trailing_min, rec.seq_);
-        }
-      }
-      limit = std::min(limit, trailing_min);
-    }
-    return std::min(newest, limit);
   }
 
   /** @return true if the shard's file is a newer build's format, which
@@ -1315,9 +1273,6 @@ class TransactionLog {
         case TxnType::kDelTagXattr: DeserializeTagXattr(p); break;
         case TxnType::kExtendBlobTail: DeserializeExtendBlobTail(p); break;
         case TxnType::kNameVersion: DeserializeNameVersion(p); break;
-        case TxnType::kCommit:
-          if (p.size() != sizeof(clio::run::u64)) return false;
-          break;
         default: break;
       }
     } catch (const std::exception &) {
@@ -1384,9 +1339,9 @@ class TransactionLog {
   }
 
   /**
-   * Rewrite the shard keeping only records below `cut` and its commit
-   * markers: after a reboot, the records no marker covers are dropped from
-   * the file, so a later restart on the same boot cannot replay them. The
+   * Rewrite the shard keeping only records below `cut`: after a reboot,
+   * the records no commit record (CommitLog) covers are dropped from the
+   * file, so a later restart on the same boot cannot replay them. The
    * shard must not be open.
    * @param cut first seq to drop
    */
@@ -1398,7 +1353,7 @@ class TransactionLog {
       uint32_t magic = kWalMagic;
       out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
       for (const auto &rec : Load()) {
-        if (rec.seq_ < cut || rec.type_ == TxnType::kCommit) {
+        if (rec.seq_ < cut) {
           WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
         }
       }
@@ -1613,10 +1568,11 @@ class TransactionLog {
   /** Framing a new (empty) file gets: false while the store still has WAL3
    *  shards that no snapshot of this build has rewritten. */
   bool new_wal4_ = true;
-  /** A record no commit marker of this shard covers may exist. */
-  bool uncommitted_ = false;
-  /** Highest seq this process logged to the shard. */
+  /** Highest seq written to the shard (by this process, or found in it at
+   *  open). */
   clio::run::u64 max_logged_seq_ = 0;
+  /** Every record up to this seq is durable (a Sync() covered it). */
+  clio::run::u64 synced_seq_ = 0;
   /** A write or fsync of this log failed; Sync() fails from then on
    *  (guarded by mu_). */
   bool sync_failed_ = false;
@@ -1683,7 +1639,6 @@ class TransactionLog {
     ofs_.flush();
     dirty_ = true;
     max_logged_seq_ = std::max(max_logged_seq_, seq);
-    uncommitted_ = true;
   }
 
   /** Serialize one WAL4 record [u8 type][u64 seq][u32 size][payload]

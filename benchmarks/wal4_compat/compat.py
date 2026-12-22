@@ -122,7 +122,9 @@ def hard_stop(cl, host):
 
 
 def start(cl, host):
-  """Start the runtime and mount; return True if the mount is up."""
+  """Start the runtime (not fresh: the store stays) and mount; return True
+  if the mount is up."""
+  cl.write_config()
   cl.start_runtime(host)
   return cl.runtime_up(host) and cl.mount(host)
 

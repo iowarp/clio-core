@@ -278,10 +278,11 @@ suffixes from <code>k</code> to <code>p</code> (powers of 1024).</p>
   <li><code>flush_metadata_period_ms</code> (5000): how often the metadata
   WAL is synced.</li>
   <li><code>held_free_limit</code> (1 GB): on a persistent core, space
-  freed on a non-volatile target is not reused until a commit marker in the
-  WAL covers the record of the free, so a power loss cannot bring back a blob
+  freed on a non-volatile target is not reused until a commit record (in
+  <code>&lt;metadata_log_path&gt;.commit</code>) covers the WAL record of
+  the free, so a power loss cannot bring back a blob
   whose blocks hold another one's bytes. A periodic WAL sync is not enough:
-  after a reboot the records past the last marker are cut, which can bring
+  after a reboot the records past the last commit are cut, which can bring
   the freed layout back. Held space counts as free
   (<code>reclaimable_bytes</code> in the bdev's stats). A commit round runs
   early when more than this much is held, or when an allocation needs the
@@ -396,11 +397,18 @@ pool its <code>next_pool_id</code> names.</p>
   <dt>Power loss</dt>
   <dd>An fsync (<code>FlushData</code>, <code>SyncTag</code>) is a commit
   round: it notes how far the WAL has been written, syncs every
-  non-volatile device, then appends a commit marker to each WAL shard and
-  syncs the WAL. Every WAL record ends with a CRC32C. A restart on the same
+  non-volatile device, then, all in parallel, fsyncs the WAL shards and
+  appends a commit record to <code>&lt;metadata_log_path&gt;.commit</code>
+  and fsyncs it. The record holds the round's cut, a WAL sequence number,
+  and for each shard whose newest record was not yet durable, that
+  record's sequence number. A commit record counts only if every shard it
+  names still holds that record; otherwise, like a torn commit record
+  (every record ends with a CRC32C), it falls back to the one before. The
+  commit file is cut back to its newest complete record at each
+  snapshot. A restart on the same
   boot (a process was killed) replays every record, as before. A restart
   after a reboot (the boot id in <code>&lt;metadata_log_path&gt;.boot</code>
-  differs) replays only the records a marker covers, so the WAL never names
+  differs) replays only the WAL records below the last commit, so the WAL never names
   data the devices did not keep. Records only the periodic flush synced are
   dropped then: nothing promised them. Concurrent fsyncs share rounds
   (group commit): one round runs at a time, and an fsync is answered by the
@@ -410,8 +418,8 @@ pool its <code>next_pool_id</code> names.</p>
 </dl>
 
 <h2 id="wal4">Upgrading to the WAL4 format</h2>
-<p>The WAL format changed from WAL3 to WAL4 (per-record checksums and
-commit markers). No release up to v2.5.2 contains it, nor single_fs or
+<p>The WAL format changed from WAL3 to WAL4 (per-record checksums, and a
+commit file next to the WAL). No release up to v2.5.2 contains it, nor single_fs or
 hash_fs; only stores written by dev or main builds are affected.</p>
 <ul>
   <li><b>Upgrade</b> (older build's store, this build): works with no
@@ -427,7 +435,11 @@ hash_fs; only stores written by dev or main builds are affected.</p>
   single_fs builds refuse layout 2. hash_fs stores are not: older hash_fs
   builds do not read its new volume version record. Do not run an older
   build on a hash_fs store a WAL4 build has written; copy the files out
-  with the newer build first.</li>
+  with the newer build first. Until the first periodic snapshot rewrites
+  its shards as WAL4, an upgraded hash_fs store still holds only WAL3
+  shards, and an older build then reads it in full (compat.py's step D
+  reports this): that is expected, not a sign the store is safe to
+  downgrade later.</li>
   <li>A build refuses WAL shards of a newer format (pool creation fails with
   return code 40) instead of ignoring them.</li>
   <li><code>benchmarks/wal4_compat/compat.py</code> checks both directions

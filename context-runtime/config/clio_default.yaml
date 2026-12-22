@@ -598,7 +598,7 @@ compose:
     # write-back cache's flush_period_ms.
     #   transaction_log_capacity: "32MB" # Write-ahead log capacity
     #   held_free_limit: "1GB"           # Freed space is reused only once a
-    #                                    # commit marker in the write-ahead log
+    #                                    # commit record (<log>.commit) of the WAL
     #                                    # covers the record of the free (a
     #                                    # periodic log sync is not enough), so
     #                                    # that a power loss cannot bring back a

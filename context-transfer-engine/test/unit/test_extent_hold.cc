@@ -49,9 +49,9 @@
  *    concurrent puts. Only allocations that find no space sync the WAL.
  *  - commit cut (#1615): blobs put after the last commit round, then a power
  *    loss that kept their WAL records but not their data. After the reboot
- *    no blob may read bytes other than its own: the records no commit marker
+ *    no blob may read bytes other than its own: the records no commit record
  *    covers are cut. The controls (no cut, and the WAL3 format, which has no
- *    markers) must show the foreign bytes, so the check can see the bug.
+ *    commit file) must show the foreign bytes, so the check can see the bug.
  */
 
 #include <chrono>
@@ -65,6 +65,7 @@
 #include <thread>
 #include <vector>
 
+#include "clio_cte/core/commit_log.h"
 #include "clio_cte/core/core_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -438,6 +439,12 @@ void PhaseSyncFail() {
   auto *cte = CLIO_CTE_CLIENT;
   const std::string flag = ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
   REQUIRE(!flag.empty());
+  // The commit file (#1615) must gain no record from a round whose device
+  // sync failed: a commit record is written only after the data is durable.
+  const std::string commit_file =
+      (fs::path(flag).parent_path() / "wal.commit").string();
+  clio::run::u64 cut_before = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_before);
   { std::ofstream(flag) << "1"; }
   // Rounds run one at a time and each failing one takes 300 ms: most of
   // these wait behind another's round, and share one.
@@ -448,13 +455,21 @@ void PhaseSyncFail() {
     s.Wait();
     if (s->GetReturnCode() != 0) ++failed;
   }
-  std::printf("SYNC-FAIL failed=%d of 6\n", failed);
+  clio::run::u64 cut_failed = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_failed);
+  std::printf("SYNC-FAIL failed=%d of 6 commit_cut before=%llu after=%llu\n",
+              failed, static_cast<unsigned long long>(cut_before),
+              static_cast<unsigned long long>(cut_failed));
   REQUIRE(failed == 6);
+  REQUIRE(cut_failed == cut_before);
   fs::remove(flag);
-  // The next fsync starts a fresh round, and it succeeds.
+  // The next fsync starts a fresh round, and it succeeds and commits.
   auto ok = cte->AsyncSyncTag(io.Id());
   ok.Wait();
   REQUIRE(ok->GetReturnCode() == 0);
+  clio::run::u64 cut_after = 0;
+  clio::cte::core::CommitLog::ReadLast(commit_file, cut_after);
+  REQUIRE(cut_after > cut_before);
 }
 
 /**
@@ -743,13 +758,13 @@ TEST_CASE("extent hold: space freed before a crash is usable after it",
 
 TEST_CASE("extent hold: after a reboot no blob reads bytes it never had",
           "[extent_hold]") {
-  // #1615: records no commit marker covers are cut after a reboot.
+  // #1615: records no commit record covers are cut after a reboot.
   REQUIRE(RunCommitCut("") == 0);
 }
 
 TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
           "[extent_hold]") {
-  // The controls. Without the cut, and in the WAL3 format (no markers, as
+  // The controls. Without the cut, and in the WAL3 format (no commit file, as
   // before #1615), the records outlive their data and the blobs read the
   // deleted blobs' bytes: the check above must be able to see that.
   REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
