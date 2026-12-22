@@ -1262,6 +1262,11 @@ struct RegisterReplicaContainerTask : public clio::run::Task {
 struct BlobInfo {
   clio::run::priv::string blob_name_;
   clio::run::priv::vector<BlobBlock> blocks_;
+  // The layout a copy-on-write replace put moved aside (#1619): its extents
+  // are freed only after the record naming the new ones is logged, and are
+  // put back if the put fails. Empty outside such a put; never copied or
+  // persisted.
+  clio::run::priv::vector<BlobBlock> cow_old_blocks_;
   // Replicas of this blob's data (issue #886). Empty unless the replication
   // module (or a caller using Context::replica_) created some — the common
   // no-replica blob pays only an empty vector. Replica block lifecycles are
@@ -1492,6 +1497,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo()
       : blob_name_(CLIO_PRIV_ALLOC),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(0.0f),
@@ -1515,6 +1521,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const clio::run::priv::string &blob_name, float score)
       : blob_name_(blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1539,6 +1546,7 @@ struct BlobInfo {
   BlobInfo(const std::string &blob_name, float score)
       : blob_name_(CLIO_PRIV_ALLOC, blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1563,6 +1571,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const BlobInfo &other)
       : blob_name_(other.blob_name_),
         blocks_(other.blocks_),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),  // never copied (#1619)
         replicas_(other.replicas_),
         replica_nodes_(other.replica_nodes_),
         score_(other.score_),
