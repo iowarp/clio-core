@@ -512,7 +512,7 @@ clio::run::TaskResume Runtime::LandOnly(
     while (held() || !view_.FlushedThrough(target)) {
       if (WallMs() - t0 > kLandBarrierMaxMs) {
         HLOG(kWarning, "shm cache {}: buffered writes did not land within "
-             "{} ms (tag {}.{}); the truncate waiting on them goes ahead",
+             "{} ms (tag {}.{}); the truncate waiting on them fails",
              container_id_, kLandBarrierMaxMs, task->tag_id_.major_,
              task->tag_id_.minor_);
         task->SetReturnCode(ETIMEDOUT);

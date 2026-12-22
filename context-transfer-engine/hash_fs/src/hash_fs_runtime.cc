@@ -1219,9 +1219,10 @@ clio::run::TaskResume Runtime::LandBufferedEverywhere(
 clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
                                             clio::run::u64 floor,
                                             clio::run::u64 end,
-                                            clio::run::u64 *out) {
+                                            clio::run::u64 *out, int *rc) {
   CLIO_TASK_BODY_BEGIN
   *out = floor;
+  *rc = 0;
   // Top down, a batch of pages at a time: the first page holding data is
   // the end (a post-truncate append usually finds it in the first batch).
   constexpr clio::run::u64 kBatch = 16;
@@ -1246,7 +1247,28 @@ clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
     }
     for (size_t i = 0; i < futs.size(); ++i) {
       CLIO_CO_AWAIT(futs[i]);
-      if (found || futs[i]->GetReturnCode() != 0) continue;
+      if (found || *rc != 0) continue;  // decided: only drain the batch
+      // The page's owner died with the probe in flight: ask its stand-in,
+      // as ReadPages does.
+      for (int attempt = 0;
+           attempt < kPageReadRetries &&
+           clio::cte::core::IsNodeLostRc(futs[i]->GetReturnCode());
+           ++attempt) {
+        CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
+        const std::string name = std::to_string(pages[i]);
+        futs[i] = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
+        CLIO_CO_AWAIT(futs[i]);
+      }
+      const clio::run::u32 prc = futs[i]->GetReturnCode();
+      if (prc == kCteBlobNotFoundRc) continue;  // a hole
+      if (prc != 0) {
+        // Unknown is not absent: capping here would drop written bytes.
+        HLOG(kWarning, "hash_fs: page {} of tag {}.{} could not be probed "
+             "for a fenced raise (rc={})", pages[i], tag.major_, tag.minor_,
+             prc);
+        *rc = EIO;
+        continue;
+      }
       const clio::run::u64 base = pages[i] * kFsPageSize;
       const clio::run::u64 e = base + futs[i]->size_;
       // floor's own page holds the kept bytes (a shrink cut it back to
@@ -1257,7 +1279,7 @@ clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
         found = true;
       }
     }
-    if (pages.back() == stop) break;
+    if (*rc != 0 || pages.back() == stop) break;
     hi = pages.back() - 1;
   }
   CLIO_CO_RETURN;
@@ -1266,8 +1288,9 @@ clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
 
 clio::run::TaskResume Runtime::FenceAdvance(
     clio::run::shared_ptr<AdvanceSizeTask> &task,
-    std::shared_ptr<InodeState> fi) {
+    std::shared_ptr<InodeState> fi, int *rc) {
   CLIO_TASK_BODY_BEGIN
+  *rc = 0;
   // A raise must not slip between a truncate's generation bump and its cut:
   // pages it reports could still be cut after it raised the size.
   clio::run::u64 gen = 0;
@@ -1287,11 +1310,12 @@ clio::run::TaskResume Runtime::FenceAdvance(
   const clio::run::u64 cur = FileSize(*fi);
   if (task->size_ <= cur) CLIO_CO_RETURN;
   clio::run::u64 surv = cur;
-  CLIO_CO_AWAIT(SurvivingEnd(fi->tag_id_, cur, task->size_, &surv));
+  CLIO_CO_AWAIT(SurvivingEnd(fi->tag_id_, cur, task->size_, &surv, rc));
+  if (*rc != 0) CLIO_CO_RETURN;
   if (surv < task->size_) {
-    HLOG(kDebug, "hash_fs: inode {} raise to {} fenced at {} (a truncate "
-         "came after the writer's generation)", task->tag_packed_,
-         task->size_, surv);
+    HLOG(kInfo, "hash_fs: inode {} raise to {} fenced at {} (home size {}, "
+         "writer generation {}, truncate generation {})", task->tag_packed_,
+         task->size_, surv, cur, task->fence_gen_, gen);
     task->size_ = surv;
   }
   CLIO_CO_RETURN;
@@ -1330,8 +1354,13 @@ clio::run::TaskResume Runtime::AdvanceSize(
   };
   AdvanceMark amark{this, fi};
   if (task->reserve_ == 0 && task->fence_gen_ != kNoSizeFence) {
-    CLIO_CO_AWAIT(FenceAdvance(task, fi));
+    int frc = 0;
+    CLIO_CO_AWAIT(FenceAdvance(task, fi, &frc));
     amark.on = true;
+    if (frc != 0) {
+      task->return_code_ = static_cast<clio::run::u32>(frc);
+      CLIO_CO_RETURN;
+    }
   }
   // A size push means the file was WRITTEN (the adapter only sends one for a
   // handle that wrote): it is the file's new mtime. The size itself lives in

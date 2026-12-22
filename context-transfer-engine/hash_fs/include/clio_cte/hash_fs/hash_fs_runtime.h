@@ -2281,9 +2281,11 @@ class Runtime : public clio::run::Container {
    * raise is applied).
    * @param task the raise (size_ lowered when fenced)
    * @param fi the inode
+   * @param rc out: 0, or EIO when a page could not be probed (the raise must
+   *        fail: capping it would drop written bytes)
    */
   clio::run::TaskResume FenceAdvance(clio::run::shared_ptr<AdvanceSizeTask> &task,
-                                     std::shared_ptr<InodeState> fi);
+                                     std::shared_ptr<InodeState> fi, int *rc);
   /**
    * End of the data stored past `floor`, searched from `end` down (page
    * blob sizes at their owners).
@@ -2293,10 +2295,12 @@ class Runtime : public clio::run::Container {
    *        blob reaches past it)
    * @param end the highest end worth looking for
    * @param out receives the end found (floor when none)
+   * @param rc out: 0, or EIO when a page's owner could not answer
    */
   clio::run::TaskResume SurvivingEnd(clio::cte::core::TagId tag,
                                      clio::run::u64 floor,
-                                     clio::run::u64 end, clio::run::u64 *out);
+                                     clio::run::u64 end, clio::run::u64 *out,
+                                     int *rc);
   /** Random base of this container's shrink generations. */
   const clio::run::u64 shrink_gen_base_ = MakeShrinkGenBase();
   /** Shrink generations handed out (NextShrinkGen). */
