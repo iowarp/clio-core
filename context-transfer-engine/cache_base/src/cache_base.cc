@@ -2630,16 +2630,47 @@ clio::run::TaskResume CacheBase::DropTagCopies(
       task->SetReturnCode(frc);
       CLIO_CO_RETURN;
     }
-    std::vector<std::string> keys = KeysOf(tag.IsNull() ? nullptr : &tag);
     clio::run::u32 first = 0;
+    CLIO_CO_AWAIT(DropCopiesOf(tag, mode == kCopiesFlushDrop, &first));
+    task->SetReturnCode(first);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::DropCopiesOf(TagId tag, bool flush,
+                                              clio::run::u32 *first) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<std::string> keys = KeysOf(tag.IsNull() ? nullptr : &tag);
     for (size_t i = 0; i < keys.size(); ++i) {
       CLIO_CO_AWAIT(Lock(keys[i]));
       clio::run::u32 rc = 0;
-      CLIO_CO_AWAIT(Drop(keys[i], mode == kCopiesFlushDrop, &rc));
+      CLIO_CO_AWAIT(Drop(keys[i], flush, &rc));
       Unlock(keys[i]);
-      if (rc != 0 && first == 0) first = rc;
+      if (rc != 0 && *first == 0) *first = rc;
     }
-    task->SetReturnCode(first);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::MultiDelTag(
+    clio::run::shared_ptr<core::MultiDelTagTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Copies first: a dirty copy discarded here can no longer be flushed
+    // into persistent after the share below is gone (an orphan under the
+    // dead tag), and a clean one stops holding volatile space.
+    const std::vector<TagId> tags = core::DecodeMultiDelTags(task->tags_);
+    clio::run::u32 first = 0;
+    for (const TagId &tag : tags) {
+      if (tag.IsNull()) continue;  // never "every copy" from a tag list
+      CLIO_CO_AWAIT(DropCopiesOf(tag, false, &first));
+    }
+    (void)first;  // a discard has nothing to fail on but a missing copy
+    CLIO_CO_AWAIT(ForwardToCore(Method::kMultiDelTag,
+                                task.template Cast<clio::run::Task>()));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
