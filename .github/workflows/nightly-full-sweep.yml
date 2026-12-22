@@ -31,7 +31,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nightly-full-sweep
+  group: nightly-full-sweep-${{ github.ref }}  # DIAG (#1652)
   cancel-in-progress: false
 
 jobs:
