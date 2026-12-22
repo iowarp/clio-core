@@ -597,6 +597,16 @@ compose:
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.
     #   transaction_log_capacity: "32MB" # Write-ahead log capacity
+    #   held_free_limit: "1GB"           # Freed space is reused only once the
+    #                                    # write-ahead log that records the free
+    #                                    # is on the device, so that a power loss
+    #                                    # cannot bring back a blob whose blocks
+    #                                    # hold another one's bytes. Until then
+    #                                    # it is held: it counts as free
+    #                                    # (reclaimable_bytes in the bdev's
+    #                                    # stats), and the log is synced early
+    #                                    # when more than this much is held or
+    #                                    # an allocation needs the space.
 
   # === Data reorganizer (tier re-placement) =============================
   # Periodic tier re-placement is not part of the core: it is this separate

@@ -64,6 +64,13 @@ class FsBdevTransport : public BdevTransport {
   void FinishAllocate(bool backed_ok, int worker_id,
                       std::vector<Block>& blocks) override;
   void FreeBlocks(int worker_id, const std::vector<Block>& blocks) override;
+  /** See BdevTransport: the mark goes to the allocator log. */
+  void HoldBlocks(const std::vector<Block>& blocks,
+                  const HoldOwner& owner) override;
+  /** See BdevTransport: repairs the allocator log and the allocator. */
+  void AdoptBlocks(const std::vector<Block>& blocks) override;
+  /** See BdevTransport: read from the allocator log. */
+  std::vector<Block> HeldBlocks(const HoldOwner& owner) override;
 
   clio::run::TaskResume WriteBlocks(ctp::ipc::FullPtr<WriteTask> task) override;
   clio::run::TaskResume ReadBlocks(ctp::ipc::FullPtr<ReadTask> task) override;

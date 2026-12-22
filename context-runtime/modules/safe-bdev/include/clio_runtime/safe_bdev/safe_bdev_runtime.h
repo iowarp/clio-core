@@ -332,6 +332,12 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
 
+  /**
+   * List the blocks a container holds (Method::kListHeld).
+   * @param task names the container; receives its blocks
+   */
+  clio::run::TaskResume ListHeld(clio::run::shared_ptr<ListHeldTask> &task);
+
   /** Monitor container state (Method::kMonitor). */
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);
 
@@ -639,6 +645,31 @@ class Runtime : public clio::run::Container {
   // Empty path => disabled (every API is a no-op).
   static constexpr clio::run::u32 kAllocGroup = 0;
   clio::run::bdev::AllocatorLog alloc_log_;
+  /** Bytes held (FreeMode::kHold); kept here so it works without a log. */
+  std::atomic<clio::run::u64> held_bytes_{0};
+
+  /**
+   * Mark blocks as dropped but not reusable yet (#1605).
+   * @param blocks allocated blocks
+   * @param owner whose metadata log must be durable before they are freed
+   */
+  void HoldBlocks(const clio::run::priv::vector<Block> &blocks,
+                  const clio::run::bdev::HoldOwner &owner);
+
+  /**
+   * Restart: recovered blobs use these blocks. Drop their hold, and allocate
+   * those whose allocation record was lost.
+   * @param blocks blocks in use
+   */
+  void AdoptBlocks(const clio::run::priv::vector<Block> &blocks);
+
+  /**
+   * Enter a block in its member's slot tables as live.
+   * @param offset logical (banded) offset
+   * @param size block size
+   * @return false if no such member exists
+   */
+  bool SeatLiveBlock(clio::run::u64 offset, clio::run::u64 size);
 
   //==========================================================================
   // Crash Consistency Intent Logging (issue #1121). Intent records track

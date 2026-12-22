@@ -26,6 +26,7 @@ kGetStats: 14           # Get performance statistics
 # IDs 15, 16, 17 are left unused to match bdev's kSetLifespan=16, kFlushAllocLog=17
 # (safe_bdev aliases these, but doesn't override them with distinct methods)
 # ID 18 is kSync, aliased from bdev
+kListHeld: 19           # List the blocks a container holds (same ID as bdev)
 
 # safe_bdev-specific methods (erasure-coding management)
 # Renumbered to start at 21 to avoid collisions with bdev (issue #1120)

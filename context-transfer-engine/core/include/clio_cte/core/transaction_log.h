@@ -405,8 +405,16 @@ class TransactionLog {
     OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
-      dirty_ = true;  // the new file's magic (and name) are not durable yet
+      // Sync() covers the file's bytes, not its name in the directory.
+      if (!FsyncParentDir(file_path_)) {
+        HLOG(kError, "TransactionLog: cannot sync the directory of the new "
+             "file {} ({}); a power loss may lose the file", file_path_,
+             std::strerror(errno));
+      }
     }
+    // Nothing here is known to be durable yet: not a new file's magic and
+    // name, nor the records of a runtime that was killed before its last sync.
+    if (ofs_.is_open()) dirty_ = true;
   }
 
   /**
@@ -871,6 +879,12 @@ class TransactionLog {
     if (ok) return true;
     std::lock_guard<std::mutex> lk(mu_);
     return SyncFailedLocked(false);
+  }
+
+  /** @return true while some record may not be durable: Sync() will fsync. */
+  bool NeedsSync() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ofs_.is_open() && dirty_;
   }
 
   /** @return true once a write or fsync of this log has failed (sticky). */

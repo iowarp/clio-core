@@ -25,6 +25,7 @@ GLOBAL_CROSS_CONST clio::run::u32 kWrite = 12;
 GLOBAL_CROSS_CONST clio::run::u32 kRead = 13;
 GLOBAL_CROSS_CONST clio::run::u32 kGetStats = 14;
 GLOBAL_CROSS_CONST clio::run::u32 kSync = 18;  // Same as bdev
+GLOBAL_CROSS_CONST clio::run::u32 kListHeld = 19;
 
 // safe_bdev-specific methods (erasure-coding management, renumbered to start at 21)
 GLOBAL_CROSS_CONST clio::run::u32 kAddBdev = 21;
@@ -47,6 +48,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[13] = "Read";
     v[14] = "GetStats";
     v[18] = "Sync";
+    v[19] = "ListHeld";
     v[21] = "AddBdev";
     v[22] = "RemoveBdev";
     v[23] = "RecoverBdev";

@@ -37,6 +37,7 @@
 #include <clio_runtime/clio_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -59,7 +60,16 @@
  *
  * On-disk format is a stream of fixed-size 40-byte packed POD records in
  * host byte order. The minimal record set that reproduces the current live
- * state is: one kGroupOpen per live group, then one kAlloc per live block.
+ * state is: one kGroupOpen per live group, then one kAlloc per live block,
+ * followed by one kPendingFree for each of those that is only held.
+ *
+ * Versions. A log without a kLogVersion record is version 1 (types 1-4); it
+ * carries no checksums. The first kPendingFree is preceded by a kLogVersion
+ * record. A reader refuses a log whose version it does not know, and a log
+ * with an unknown type that valid records follow; unknown types at the very
+ * end are a torn tail and are cut off. Builds older than version 2 have no
+ * such check: they skip both new types and so keep a held block allocated,
+ * which leaks it and never hands it out.
  */
 
 namespace clio::run::bdev {
@@ -69,7 +79,26 @@ enum class AllocLogType : clio::run::u32 {
   kAlloc = 1,       /**< A block was allocated */
   kFree = 2,        /**< A block was freed */
   kGroupOpen = 3,   /**< A group/stripe was opened */
-  kGroupFreeze = 4  /**< A group/stripe was frozen (final row count) */
+  kGroupFreeze = 4, /**< A group/stripe was frozen (final row count) */
+  kPendingFree = 5, /**< Its owner dropped a block: allocated until kFree */
+  kLogVersion = 6   /**< Format version, in `offset` */
+};
+
+/** Newest log format this build reads and writes. */
+inline constexpr clio::run::u64 kAllocLogVersion = 2;
+
+/**
+ * Who asked for a block to be held: one container of the pool whose metadata
+ * log must be durable before the block may be reused (#1605).
+ */
+struct HoldOwner {
+  clio::run::u64 pool_ = 0;       /**< Pool id, major << 32 | minor */
+  clio::run::u32 container_ = 0;  /**< Container id within that pool */
+
+  /** @return whether both name the same container */
+  bool operator==(const HoldOwner &o) const {
+    return pool_ == o.pool_ && container_ == o.container_;
+  }
 };
 
 /**
@@ -80,15 +109,19 @@ enum class AllocLogType : clio::run::u32 {
  *  - kGroupOpen:       group_id, block_type = k, offset = logical_base,
  *                      size = num_rows, row = first_row.
  *  - kGroupFreeze:     group_id, size = num_rows.
+ *  - kPendingFree:     as kFree, plus the owner: row = pool, reserved =
+ *                      container.
+ *  - kLogVersion:      offset = version.
  */
 struct AllocLogRecord {
   clio::run::u32 type;        /**< AllocLogType */
   clio::run::u32 group_id;    /**< Allocator/group namespace (0 = plain bdev) */
   clio::run::u32 block_type;  /**< Block size category, or k for kGroupOpen */
-  clio::run::u32 reserved;    /**< Padding / reserved for future use */
+  clio::run::u32 reserved;    /**< Owner container of kPendingFree, else 0 */
   clio::run::u64 offset;      /**< Block offset, or logical_base for kGroupOpen */
   clio::run::u64 size;        /**< Block size, or num_rows for group records */
-  clio::run::u64 row;         /**< first_row for kGroupOpen */
+  clio::run::u64 row;         /**< first_row for kGroupOpen, owner pool of
+                                   kPendingFree */
 };
 static_assert(sizeof(AllocLogRecord) == 40,
               "AllocLogRecord must be exactly 40 bytes");
@@ -98,6 +131,8 @@ struct LiveBlock {
   clio::run::u64 offset;
   clio::run::u64 size;
   clio::run::u32 block_type;
+  bool held = false;  /**< kPendingFree seen: waits for its owner's log */
+  HoldOwner owner;    /**< who holds it (held only) */
 };
 
 /** A recovered group record. */
@@ -130,7 +165,8 @@ class AllocatorLog {
    * @param path Path to the log file. Empty => logging disabled (no-op).
    * @param recover If true and the file exists, replay it into recovered
    *                state (accessible via groups() / live()).
-   * @return true on success (including the disabled/empty-path case).
+   * @return true on success (including the disabled/empty-path case); false
+   *         if the file cannot be opened or a newer build wrote it
    */
   bool Open(const std::string &path, bool recover) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -140,6 +176,9 @@ class AllocatorLog {
     live_.clear();
     groups_.clear();
     live_cache_valid_ = false;
+    held_bytes_ = 0;
+    version_ = 1;
+    refused_ = false;
     if (!enabled_) {
       return true;  // Disabled: success, but nothing on disk.
     }
@@ -147,6 +186,11 @@ class AllocatorLog {
     bool exists = fs::exists(path_);
     if (recover && exists) {
       ReplayFileLocked();
+      if (refused_) {
+        enabled_ = false;  // the file is left exactly as it is
+        errno = ENOTSUP;
+        return false;
+      }
     }
     // Ensure the file exists so a later Flush()/append always has a target.
     CloseFileLocked();
@@ -155,6 +199,7 @@ class AllocatorLog {
       enabled_ = false;
       return false;
     }
+    if (!exists) SyncDirOf(path_);  // the new file's name, for a power loss
     return true;
   }
 
@@ -184,6 +229,81 @@ class AllocatorLog {
     rec.offset = offset;
     rec.size = size;
     buffer_.push_back(rec);
+  }
+
+  /**
+   * Append a pending-free record: the block's owner dropped it, but it stays
+   * allocated -- also across a restart -- until LogFree, or until a LogAlloc
+   * of the same block cancels the mark.
+   * @param group_id allocator namespace of the block
+   * @param offset block offset
+   * @param size block size
+   * @param block_type block size category
+   * @param owner whose metadata log must be durable first
+   */
+  void LogPendingFree(clio::run::u32 group_id, clio::run::u64 offset,
+                      clio::run::u64 size, clio::run::u32 block_type,
+                      const HoldOwner &owner) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) return;
+    if (version_ < kAllocLogVersion) {
+      buffer_.push_back(VersionRecord());
+      version_ = kAllocLogVersion;
+    }
+    LiveBlock b{offset, size, block_type, true, owner};
+    buffer_.push_back(PendingRecord(group_id, b));
+  }
+
+  /**
+   * Make sure a block its owner still uses is allocated (restart): cancel a
+   * pending free of it, and add it when its allocation record was lost.
+   * @param group_id allocator namespace of the block
+   * @param offset block offset
+   * @param size block size
+   * @param block_type block size category
+   * @return true if it was not allocated, so the caller's allocator must be
+   *         told too
+   */
+  bool LogInUse(clio::run::u32 group_id, clio::run::u64 offset,
+                clio::run::u64 size, clio::run::u32 block_type) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!enabled_) return false;
+    AppendLocked();
+    auto &blocks = live_[group_id];
+    auto it = blocks.find(offset);
+    const bool known = it != blocks.end() && it->second.size >= size;
+    if (known && !it->second.held) return false;
+    AllocLogRecord rec{};
+    rec.type = static_cast<clio::run::u32>(AllocLogType::kAlloc);
+    rec.group_id = group_id;
+    rec.block_type = known ? it->second.block_type : block_type;
+    rec.offset = offset;
+    rec.size = known ? it->second.size : size;
+    buffer_.push_back(rec);
+    return !known;
+  }
+
+  /**
+   * Blocks one owner holds (see LogPendingFree).
+   * @param group_id allocator namespace
+   * @param owner the owner asking
+   * @return its held blocks
+   */
+  std::vector<LiveBlock> held(clio::run::u32 group_id, const HoldOwner &owner) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<LiveBlock> out;
+    auto git = live_.find(group_id);
+    if (git == live_.end()) return out;
+    for (const auto &kv : git->second) {
+      if (kv.second.held && kv.second.owner == owner) out.push_back(kv.second);
+    }
+    return out;
+  }
+
+  /** Bytes held across all groups and owners (appended records). */
+  clio::run::u64 held_bytes() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return held_bytes_;
   }
 
   /** Append a group-open record (used by safe-bdev). */
@@ -295,7 +415,7 @@ class AllocatorLog {
    * Recompute the current state by replaying the WHOLE log (file + buffer)
    * in memory, then rewrite the file as the minimal record set that
    * reproduces it: one kGroupOpen per live group, then one kAlloc per live
-   * block (no frees). Written to a temp file and atomically renamed over the
+   * block (no frees), plus the marks of held blocks. Written to a temp file and atomically renamed over the
    * original. Bounds the file size to ~live-block count.
    */
   void Compact() {
@@ -394,6 +514,25 @@ class AllocatorLog {
     return static_cast<clio::run::u64>(fs::file_size(path_, ec));
   }
 
+  /**
+   * Make a file's creation or rename durable (fsync its directory).
+   * @param path the file
+   */
+  static void SyncDirOf(const std::string &path) {
+#ifndef _WIN32
+    namespace fs = std::filesystem;
+    const std::string dir = fs::path(path).parent_path().string();
+    const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
+                           O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+      (void)::fsync(dfd);
+      ::close(dfd);
+    }
+#else
+    (void)path;
+#endif
+  }
+
  private:
   std::string path_;
   std::vector<AllocLogRecord> buffer_;
@@ -403,6 +542,9 @@ class AllocatorLog {
   clio::run::u64 append_seq_ = 0;   /**< Bumped by every AppendLocked write */
   clio::run::u64 durable_seq_ = 0;  /**< append_seq_ covered by a completed sync */
   clio::run::u64 records_on_disk_ = 0;
+  clio::run::u64 held_bytes_ = 0;  /**< Bytes of the held blocks in live_ */
+  clio::run::u64 version_ = 1;     /**< Version the file declares */
+  bool refused_ = false;           /**< Replay met a format it cannot read */
   std::mutex mu_;
   /** A Compact() is writing its snapshot outside the lock. */
   bool compacting_ = false;
@@ -433,6 +575,7 @@ class AllocatorLog {
     std::lock_guard<std::mutex> lock(mu_);
     if (!enabled_ || compacting_) return false;
     AppendLocked();
+    if (version_ > 1) snap->push_back(VersionRecord());
     for (const auto &kv : groups_) {
       const GroupRec &g = kv.second;
       AllocLogRecord rec{};
@@ -454,11 +597,39 @@ class AllocatorLog {
         rec.offset = b.offset;
         rec.size = b.size;
         snap->push_back(rec);
+        if (b.held) snap->push_back(PendingRecord(gkv.first, b));
       }
     }
     compacting_ = true;
     tail_.clear();
     return true;
+  }
+
+  /** @return the record that declares this build's log format. */
+  static AllocLogRecord VersionRecord() {
+    AllocLogRecord rec{};
+    rec.type = static_cast<clio::run::u32>(AllocLogType::kLogVersion);
+    rec.offset = kAllocLogVersion;
+    return rec;
+  }
+
+  /**
+   * Render a held block as its kPendingFree record.
+   * @param group_id allocator namespace of the block
+   * @param b the held block
+   * @return the record
+   */
+  static AllocLogRecord PendingRecord(clio::run::u32 group_id,
+                                      const LiveBlock &b) {
+    AllocLogRecord rec{};
+    rec.type = static_cast<clio::run::u32>(AllocLogType::kPendingFree);
+    rec.group_id = group_id;
+    rec.block_type = b.block_type;
+    rec.reserved = b.owner.container_;
+    rec.offset = b.offset;
+    rec.size = b.size;
+    rec.row = b.owner.pool_;
+    return rec;
   }
 
   /**
@@ -483,22 +654,6 @@ class AllocatorLog {
     return std::fclose(f) == 0 && ok;
   }
 
-  /** Make a rename in @p path's directory durable (fsync the directory). */
-  static void SyncDirOf(const std::string &path) {
-#ifndef _WIN32
-    namespace fs = std::filesystem;
-    const std::string dir = fs::path(path).parent_path().string();
-    const int dfd = ::open(dir.empty() ? "." : dir.c_str(),
-                           O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-      (void)::fsync(dfd);
-      ::close(dfd);
-    }
-#else
-    (void)path;
-#endif
-  }
-
   void AppendLocked() {
     if (!enabled_ || buffer_.empty() || file_ == nullptr) return;
     std::fwrite(buffer_.data(), sizeof(AllocLogRecord), buffer_.size(), file_);
@@ -521,17 +676,42 @@ class AllocatorLog {
     }
   }
 
+  /**
+   * Forget a block's held mark before its entry is replaced or erased.
+   * @param blocks blocks of one group
+   * @param offset the block
+   */
+  void UnholdLocked(const std::map<clio::run::u64, LiveBlock> &blocks,
+                    clio::run::u64 offset) {
+    auto it = blocks.find(offset);
+    if (it != blocks.end() && it->second.held) held_bytes_ -= it->second.size;
+  }
+
   /** Apply a single record to the in-memory recovered model. */
   void ApplyRecordLocked(const AllocLogRecord &rec) {
     switch (static_cast<AllocLogType>(rec.type)) {
       case AllocLogType::kAlloc: {
         LiveBlock b{rec.offset, rec.size, rec.block_type};
-        live_[rec.group_id][rec.offset] = b;
+        auto &blocks = live_[rec.group_id];
+        UnholdLocked(blocks, rec.offset);
+        blocks[rec.offset] = b;
+        break;
+      }
+      case AllocLogType::kPendingFree: {
+        // Only of a block that is allocated: never creates one.
+        auto git = live_.find(rec.group_id);
+        if (git == live_.end()) break;
+        auto it = git->second.find(rec.offset);
+        if (it == git->second.end()) break;
+        if (!it->second.held) held_bytes_ += it->second.size;
+        it->second.held = true;
+        it->second.owner = HoldOwner{rec.row, rec.reserved};
         break;
       }
       case AllocLogType::kFree: {
         auto git = live_.find(rec.group_id);
         if (git != live_.end()) {
+          UnholdLocked(git->second, rec.offset);
           git->second.erase(rec.offset);
         }
         break;
@@ -558,24 +738,83 @@ class AllocatorLog {
         }
         break;
       }
+      case AllocLogType::kLogVersion:
+        version_ = std::max(version_, rec.offset);
+        break;
       default:
         break;
     }
     live_cache_valid_ = false;
   }
 
-  /** Replay the on-disk file into the recovered model. */
+  /** @return whether this build knows the record type. */
+  static bool KnownType(clio::run::u32 type) {
+    return type >= static_cast<clio::run::u32>(AllocLogType::kAlloc) &&
+           type <= static_cast<clio::run::u32>(AllocLogType::kLogVersion);
+  }
+
+  /**
+   * Replay the on-disk file into the recovered model. Sets refused_ when a
+   * newer build wrote it; cuts a torn or garbage tail off, so that records
+   * appended later stay aligned and are not taken for a newer format.
+   */
   void ReplayFileLocked() {
     std::FILE *f = std::fopen(path_.c_str(), "rb");
     if (f == nullptr) return;
     AllocLogRecord rec{};
-    clio::run::u64 count = 0;
-    while (std::fread(&rec, sizeof(rec), 1, f) == 1) {
-      ApplyRecordLocked(rec);
+    clio::run::u64 count = 0;      // whole records read
+    clio::run::u64 good = 0;       // records up to the last known one
+    clio::run::u32 unknown = 0;    // first unknown type (0: none)
+    while (!refused_ && std::fread(&rec, sizeof(rec), 1, f) == 1) {
       ++count;
+      if (!KnownType(rec.type)) {  // zeroes are a hole a crash left
+        if (unknown == 0) unknown = rec.type;
+        continue;
+      }
+      good = count;
+      const bool newer =
+          rec.type == static_cast<clio::run::u32>(AllocLogType::kLogVersion) &&
+          rec.offset > kAllocLogVersion;
+      if (unknown != 0 || newer) {
+        RefuseLocked(newer ? rec.offset : 0, unknown);
+        break;
+      }
+      ApplyRecordLocked(rec);
     }
     std::fclose(f);
-    records_on_disk_ = count;
+    if (refused_) return;
+    records_on_disk_ = good;
+    CutTailLocked(good * sizeof(AllocLogRecord));
+  }
+
+  /**
+   * Note that this build cannot read the log.
+   * @param version version the log declares (0: undeclared)
+   * @param type unknown record type met (0: none)
+   */
+  void RefuseLocked(clio::run::u64 version, clio::run::u32 type) {
+    refused_ = true;
+    live_.clear();
+    groups_.clear();
+    held_bytes_ = 0;
+    HLOG(kError, "Allocator log {} was written by a newer build (version {}, "
+         "unknown record type {}; this build reads up to version {}). It is "
+         "left untouched: start the build that wrote it.", path_, version,
+         type, kAllocLogVersion);
+  }
+
+  /**
+   * Cut the file after its last readable record.
+   * @param bytes length to keep
+   */
+  void CutTailLocked(clio::run::u64 bytes) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const clio::run::u64 size = fs::file_size(path_, ec);
+    if (ec || size <= bytes) return;
+    HLOG(kWarning, "Allocator log {}: cut {} unreadable byte(s) off its end "
+         "(torn by a crash)", path_, size - bytes);
+    fs::resize_file(path_, bytes, ec);
   }
 
   void RebuildLiveCacheLocked() {

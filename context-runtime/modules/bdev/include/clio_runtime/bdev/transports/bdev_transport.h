@@ -35,7 +35,9 @@
 #define CLIO_BDEV_TRANSPORT_H_
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_runtime/bdev/bdev_alloc_log.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <string>
@@ -114,6 +116,53 @@ class BdevTransport {
   virtual void FreeBlocks(int worker_id, const std::vector<Block>& blocks) = 0;
 
   /**
+   * Mark blocks as dropped by their owner but not reusable yet (#1605). A
+   * transport with an allocator log records the mark, so that a restart still
+   * finds them; without one only the byte count is kept.
+   * @param blocks allocated blocks
+   * @param owner whose metadata log must be durable before they are freed
+   */
+  virtual void HoldBlocks(const std::vector<Block>& blocks,
+                          const HoldOwner& owner) {
+    (void)owner;
+    held_bytes_.fetch_add(SumBytes(blocks), std::memory_order_relaxed);
+  }
+
+  /**
+   * Restart, before anything is allocated: recovered blobs use these blocks.
+   * A transport with an allocator log drops their hold, and allocates those
+   * whose allocation record a power loss took while the metadata log kept
+   * the blob. Nothing to do without one.
+   * @param blocks blocks in use
+   */
+  virtual void AdoptBlocks(const std::vector<Block>& blocks) { (void)blocks; }
+
+  /**
+   * Free blocks that HoldBlocks marked.
+   * @param worker_id ID of the requesting worker
+   * @param blocks held blocks
+   */
+  void ReleaseHeld(int worker_id, const std::vector<Block>& blocks) {
+    FreeBlocks(worker_id, blocks);
+    held_bytes_.fetch_sub(SumBytes(blocks), std::memory_order_relaxed);
+  }
+
+  /**
+   * Blocks an owner held when the bdev restarted.
+   * @param owner the owner asking
+   * @return its held blocks; empty without an allocator log
+   */
+  virtual std::vector<Block> HeldBlocks(const HoldOwner& owner) {
+    (void)owner;
+    return {};
+  }
+
+  /** @return bytes held: allocated, free once their owner's log is durable */
+  clio::run::u64 HeldBytes() const {
+    return held_bytes_.load(std::memory_order_relaxed);
+  }
+
+  /**
    * Write data to the storage blocks
    * @param task The write task containing data and target blocks
    * @param rctx The coroutine context
@@ -151,6 +200,16 @@ class BdevTransport {
    * @return false if the device could not be synced
    */
   virtual bool Sync() { return true; }
+
+ protected:
+  /** @return total size of some blocks */
+  static clio::run::u64 SumBytes(const std::vector<Block>& blocks) {
+    clio::run::u64 n = 0;
+    for (const Block& b : blocks) n += b.size_;
+    return n;
+  }
+
+  std::atomic<clio::run::u64> held_bytes_{0};  ///< see HeldBytes()
 };
 
 /**

@@ -277,6 +277,13 @@ suffixes from <code>k</code> to <code>p</code> (powers of 1024).</p>
   full snapshot is rebuilt when the WAL exceeds it.</li>
   <li><code>flush_metadata_period_ms</code> (5000): how often the metadata
   WAL is synced.</li>
+  <li><code>held_free_limit</code> (1 GB): on a persistent core, space
+  freed on a non-volatile target is not reused until the WAL that records
+  the free is on the device, so a power loss cannot bring back a blob whose
+  blocks hold another one's bytes. Held space counts as free
+  (<code>reclaimable_bytes</code> in the bdev's stats). The WAL is synced
+  early when more than this much is held, or when an allocation needs the
+  space.</li>
   <li>The core no longer flushes data. <code>flush_data_period_ms</code> and
   <code>flush_data_min_persistence</code> are ignored with a warning; set
   <code>flush_period_ms</code> on the write-back cache instead.</li>
