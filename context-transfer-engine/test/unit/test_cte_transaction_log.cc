@@ -11,9 +11,14 @@
 
 #include "simple_test.h"
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 #include <clio_cte/core/commit_log.h>
 #include <clio_cte/core/transaction_log.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
@@ -104,6 +109,85 @@ TEST_CASE("TransactionLog - a failed sync is reported and sticky",
   REQUIRE_FALSE(log.Sync());
   log.Close();
 }
+
+#ifndef _WIN32
+/** Limits the size of files this process writes, while it lives: a write
+ *  past the limit fails, as on a full volume. */
+class FileSizeLimit {
+ public:
+  /** @param bytes the limit */
+  explicit FileSizeLimit(clio::run::u64 bytes) {
+    old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &old_);
+    struct rlimit lim = old_;
+    lim.rlim_cur = bytes;
+    setrlimit(RLIMIT_FSIZE, &lim);
+  }
+  ~FileSizeLimit() {
+    setrlimit(RLIMIT_FSIZE, &old_);
+    std::signal(SIGXFSZ, old_handler_);
+  }
+
+ private:
+  struct rlimit old_;
+  void (*old_handler_)(int);
+};
+
+/** Log `n` tag deletes to a log. */
+static void LogDeletes(TransactionLog *log, int n) {
+  TxnDelTag txn;
+  txn.tag_major_ = 3;
+  for (int i = 0; i < n; ++i) {
+    txn.tag_minor_ = static_cast<clio::run::u32>(i);
+    log->Log(TxnType::kDelTag, txn);
+  }
+}
+
+/** #1673: compacting a shard on a full volume must not replace it with the
+ *  part of it that fitted. */
+TEST_CASE("TransactionLog - a rewrite that does not fit keeps the log whole",
+          "[cte][txnlog]") {
+  const std::string path = TxnTempFile("txn_short_rewrite");
+  TxnRemove(path);
+  std::atomic<clio::run::u64> seq{1};
+  TransactionLog log;
+  log.SetSeqCounter(&seq);
+  log.Open(path, 4096);
+  constexpr int kRecords = 500;
+  LogDeletes(&log, kRecords);
+  REQUIRE(log.Sync());
+  {
+    FileSizeLimit limit(1000);
+    log.TruncateThrough(0);  // keeps every record: the copy is as large
+  }
+  log.Close();
+  REQUIRE(log.Load().size() == static_cast<size_t>(kRecords));
+  TxnRemove(path);
+}
+
+/** #1443: a record that did not reach the file stays known after the shard
+ *  is rewritten and reopened. */
+TEST_CASE("TransactionLog - a rewrite does not hide a failed write",
+          "[cte][txnlog]") {
+  const std::string path = TxnTempFile("txn_failed_then_rewrite");
+  TxnRemove(path);
+  std::atomic<clio::run::u64> seq{1};
+  TransactionLog log;
+  log.SetSeqCounter(&seq);
+  log.Open(path, 4096);
+  LogDeletes(&log, 100);
+  REQUIRE(log.Sync());
+  const clio::run::u64 covered = seq.load();
+  {
+    FileSizeLimit limit(log.Size());
+    LogDeletes(&log, 1);  // lost
+  }
+  log.TruncateThrough(covered - 1);
+  REQUIRE_FALSE(log.Sync());
+  log.Close();
+  TxnRemove(path);
+}
+#endif
 
 TEST_CASE("TransactionLog - CreateNewBlob roundtrip", "[cte][txnlog]") {
   std::string path = TxnTempFile("txn_create_blob");

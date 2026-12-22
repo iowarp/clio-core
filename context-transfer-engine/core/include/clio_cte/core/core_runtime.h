@@ -1247,6 +1247,26 @@ private:
    */
   clio::run::TaskResume WriteTagSnapshot(std::ofstream &ofs, size_t &count);
   /**
+   * Write every blob's entries of a FlushMetadata snapshot, each blob under
+   * its write token.
+   * @param ofs the snapshot being written
+   * @param count number of entries written is added to it
+   * @param complete OUT false if some blob stayed busy: what was written
+   *        must not be published (#1673)
+   */
+  clio::run::TaskResume WriteBlobSnapshot(std::ofstream &ofs,
+                                          clio::run::u64 &count,
+                                          bool &complete);
+  /**
+   * Log which blobs kept a snapshot from completing, and who holds them.
+   * @param busy the blobs, by composite key
+   */
+  void ReportBusyBlobs(
+      const std::vector<std::pair<std::string, std::shared_ptr<BlobInfo>>>
+          &busy);
+  /** @return bytes in all of this container's WAL shards */
+  clio::run::u64 WalBytes() const;
+  /**
    * Install one tag's section read back from a snapshot, replacing any
    * section already held for it.
    * @param tag_id the tag
@@ -1289,6 +1309,9 @@ private:
   std::atomic<clio::run::u64> last_snapshot_ms_{0};
   /** SteadyNowMs() of the last snapshot that was swapped in (#1312). */
   std::atomic<clio::run::u64> last_snapshot_done_ms_{0};
+  /** Snapshots published, and given up because a blob stayed busy (#1673). */
+  std::atomic<clio::run::u64> snapshots_done_{0};
+  std::atomic<clio::run::u64> snapshots_abandoned_{0};
   /** Rate limit for the WAL-over-capacity error (FlushMetadata only). */
   clio::run::u64 last_wal_overflow_log_ms_ = 0;
 
