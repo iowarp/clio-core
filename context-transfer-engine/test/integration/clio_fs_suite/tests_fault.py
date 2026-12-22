@@ -258,10 +258,20 @@ def t_unlink_node_power_loss(ctx):
     files = []
     for d in range(16):  # enough directories to have blocks on every node
       ctx.ok(0, 'makedirs', path=f'{root}/d{d}')
+      ctx.ok(0, 'makedirs', path=f'{root}/e{d}')
       for f in range(4):
-        p = f'{root}/d{d}/f{f}'
-        ctx.ok(0, 'write_file', path=p, size=8192, seed=d * 4 + f, fsync=True)
-        files.append((p, d * 4 + f))
+        # Created in one directory and moved to another: an inode is created
+        # on its name's node, and only a name on another node than its inode
+        # can come back without it.
+        p = f'{root}/e{(d + f) % 16}/f{d}.{f}'
+        ctx.ok(0, 'write_file', path=f'{root}/d{d}/f{f}', size=8192,
+               seed=d * 4 + f, fsync=True)
+        files.append((f'{root}/d{d}/f{f}', p, d * 4 + f))
+    for src, p, _ in files:
+      ctx.ok(0, 'rename', src=src, dst=p)
+    files = [(p, seed) for _, p, seed in files]
+    # One more fsync commits the renames on every node.
+    ctx.ok(0, 'write_file', path=f'{root}/last', size=4096, seed=1, fsync=True)
     parallel(lambda h: sh(h, f'touch {stop}'), cl.hosts)
     time.sleep(1)
     for p, _ in files:
@@ -277,9 +287,12 @@ def t_unlink_node_power_loss(ctx):
     parallel(lambda h: sh(h, f'rm -f {stop}'), cl.hosts)
     time.sleep(15)  # held purges are decided
     ctx.check(cl.mount(victim) is True, 'the victim did not remount')
+    # From the listings: a name whose inode is gone does not stat.
+    listed = {f'{root}/e{d}/{name}' for d in range(16)
+              for name in ctx.ok(n - 1, 'listdir', path=f'{root}/e{d}')}
     back, bad = 0, []
     for p, seed in files:
-      if not ctx.ok(n - 1, 'exists', path=p):
+      if p not in listed:
         continue
       back += 1
       r = ctx.call(n - 1, 'verify_file', path=p, size=8192, seed=seed)
