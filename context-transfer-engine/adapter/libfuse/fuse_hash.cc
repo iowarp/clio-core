@@ -3027,12 +3027,14 @@ bool Reopen(Handle *h, u32 rc) {
  * @param size bytes wanted
  * @param buf destination buffer
  * @param got receives the bytes read
+ * @param done cleared if the task was not seen to complete (buf is then
+ *        not safe to reuse)
  * @return the task's return code
  */
 u32 ReadOnce(u64 fh, u64 tag, u64 off, size_t size,
-             const ctp::ipc::FullPtr<char> &buf, u64 *got) {
+             const ctp::ipc::FullPtr<char> &buf, u64 *got, bool *done) {
   auto t = g_cfs->AsyncRead(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
-  t.Wait();
+  if (!t.Wait()) *done = false;
   *got = t->bytes_read_;
   return t->GetReturnCode();
 }
@@ -3046,12 +3048,14 @@ u32 ReadOnce(u64 fh, u64 tag, u64 off, size_t size,
  * @param buf staged bytes
  * @param size byte count
  * @param n receives the bytes written
+ * @param done cleared if the task was not seen to complete (buf is then
+ *        not safe to reuse)
  * @return the task's return code
  */
 u32 WriteOnce(u64 fh, u64 tag, u64 off, const ctp::ipc::FullPtr<char> &buf,
-              size_t size, u64 *n) {
+              size_t size, u64 *n, bool *done) {
   auto t = g_cfs->AsyncWrite(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
-  t.Wait();
+  if (!t.Wait()) *done = false;
   *n = t->bytes_written_;
   return t->GetReturnCode();
 }
@@ -3146,23 +3150,25 @@ void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
     return;
   }
   auto *ipc = CLIO_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) {
     fuse_reply_err(req, ENOMEM);
     return;
   }
   u64 got = 0;
+  bool done = true;
   u32 rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf,
-                    &got);
+                    &got, &done);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf, &got);
+    rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf, &got,
+                  &done);
   }
   if (rc != 0) {
     fuse_reply_err(req, Errno(rc));
   } else {
     fuse_reply_buf(req, buf.ptr_, static_cast<size_t>(got));
   }
-  ipc->FreeBuffer(buf);
+  ipc->ReleaseScratchBuffer(buf, done);
 }
 
 /**
@@ -3284,7 +3290,7 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
     return;
   }
   auto *ipc = CLIO_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) {
     fuse_reply_err(req, ENOMEM);
     return;
@@ -3292,12 +3298,14 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
   std::memcpy(buf.ptr_, data, size);
   const auto w_t0 = std::chrono::steady_clock::now();
   u64 n = 0;
+  bool done = true;
   u32 rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size,
-                     &n);
+                     &n, &done);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size, &n);
+    rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size, &n,
+                   &done);
   }
-  ipc->FreeBuffer(buf);
+  ipc->ReleaseScratchBuffer(buf, done);
   if (rc != 0) {
     const int err = rc == ENOSPC ? ENOSPC : EIO;
     static std::atomic<u64> logged{0};

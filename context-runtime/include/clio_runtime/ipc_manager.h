@@ -509,6 +509,34 @@ class IpcManager {
     FreeBuffer(full_ptr);
   }
 
+  /** Largest buffer AcquireScratchBuffer keeps per thread (1 MiB). */
+  static constexpr size_t kMaxScratchBuffer = size_t(1) << 20;
+
+#if !CTP_IS_DEVICE_PASS
+  /**
+   * A shared-memory buffer for one task's data, reused by this thread.
+   *
+   * Each client alloc/free goes through the allocator's cross-process lock,
+   * which costs FUSE reads and writes hundreds of microseconds per op when
+   * a node's threads contend for it. A thread instead keeps one buffer and
+   * reuses it for its next op. Requests larger than kMaxScratchBuffer, and a
+   * request made while the thread's buffer is out, get AllocateBuffer.
+   * Pair every call with ReleaseScratchBuffer.
+   * @param size bytes needed
+   * @return the buffer (null if allocation failed)
+   */
+  FullPtr<char> AcquireScratchBuffer(size_t size);
+
+  /**
+   * Return a buffer from AcquireScratchBuffer.
+   * @param buf the buffer
+   * @param done true only if every task given the buffer has completed;
+   *        false (a wait that timed out or was abandoned: the runtime may
+   *        still write into it) retires it, never to be reused or freed
+   */
+  void ReleaseScratchBuffer(FullPtr<char> buf, bool done);
+#endif
+
   /**
    * Allocate and construct an object using placement new
    * Combines AllocateBuffer and placement new construction

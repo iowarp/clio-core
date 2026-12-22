@@ -153,15 +153,15 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   const int prc = Publish(id);
   if (prc != 0) return prc;
   auto *ipc = CLIO_CPU_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) return ENOMEM;
   auto t = cfs_->AsyncRead(0, off, size, ctp::ipc::ShmPtr<>(buf.shm_), id);
-  t.Wait();
+  const bool done = t.Wait();
   const u32 rc = t->GetReturnCode();
   const u64 got = std::min<u64>(t->bytes_read_, size);
   std::memset(dst, 0, size);
   if (rc == 0) std::memcpy(dst, buf.ptr_, got);
-  ipc->FreeBuffer(buf);
+  ipc->ReleaseScratchBuffer(buf, done);
   return rc == 0 ? 0 : EIO;
 }
 
