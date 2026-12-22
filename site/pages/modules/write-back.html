@@ -141,11 +141,14 @@ malformed value is logged and leaves that key at its default.</p>
   <dd>Period of the background flush of every dirty copy on the container.
   Default 10000. 0 turns the periodic flush off.</dd>
   <dt><code>flush_fill_pct</code></dt>
-  <dd>Start a flush as soon as the volatile core is at least this full
-  (percent of its capacity) and holds unflushed data, without waiting for the
-  period. Flushed copies are clean, and clean copies are what a full cache can
-  drop. Default 80; 0 disables it; values above 100 are clamped to 100. The
-  fill level is asked for at most once every 10 ms.</dd>
+  <dd>Start a flush as soon as dirty copies fill at least this much of the
+  volatile core (percent of its capacity), without waiting for the period.
+  Flushed copies are clean, and clean copies are what a full cache can drop.
+  Clean copies do not count toward the level: a flush cannot free them, and a
+  core full of clean copies (after a large write, or reads) would otherwise
+  start a flush every check. A put that finds the core full with nothing clean
+  to drop starts one regardless. Default 80; 0 disables it; values above 100
+  are clamped to 100. The level is checked at most once every 10 ms.</dd>
   <dt><code>flush_dirty_mb</code></dt>
   <dd>Continuous flushing: start a flush whenever this many MiB of new dirty
   data were written since the last one started, so flushing keeps pace with
@@ -244,8 +247,9 @@ ranges, never whole blobs.</p>
   FlushData task on each container flushes all its dirty copies.</li>
   <li><strong>Continuous</strong>: after <code>flush_dirty_mb</code> MiB of
   new dirty data.</li>
-  <li><strong>Fill level</strong>: when the volatile core is
-  <code>flush_fill_pct</code> percent full and something is unflushed. At most
+  <li><strong>Fill level</strong>: when dirty copies fill
+  <code>flush_fill_pct</code> percent of the volatile core, or a put finds it
+  full with nothing clean to drop. At most
   one continuous or fill-level flush is pending at a time.</li>
   <li><strong>fsync</strong>: SyncTag, below.</li>
   <li><strong>Eviction</strong>: a dirty copy is flushed before it is

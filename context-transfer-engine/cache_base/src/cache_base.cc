@@ -354,6 +354,19 @@ void CacheBase::DirtyTotals(clio::run::u64 *blobs, clio::run::u64 *bytes) {
   }
 }
 
+clio::run::u64 CacheBase::DirtyBytes() {
+  std::lock_guard<std::mutex> g(mu_);
+  clio::run::u64 bytes = 0;
+  for (const auto &t : dirty_tags_) {
+    for (const std::string &key : t.second) {
+      auto it = entries_.find(key);
+      if (it == entries_.end()) continue;
+      for (const Extent &x : it->second.dirty_) bytes += x.second - x.first;
+    }
+  }
+  return bytes;
+}
+
 void CacheBase::TallyFlush(const std::vector<FlushKey> &keys,
                            FlushStats *stats) {
   for (const FlushKey &k : keys) {
@@ -591,7 +604,15 @@ clio::run::TaskResume CacheBase::CheckFill() {
       if (cap->GetReturnCode() == 0 && total != 0) {
         const clio::run::u64 used = total - cap->remaining_capacity_;
         // total / 100 first: total * pct could overflow.
-        if (used >= total / 100 * params_.flush_fill_pct_ &&
+        const clio::run::u64 mark = total / 100 * params_.flush_fill_pct_;
+        // Only dirty bytes count: a flush cannot free a clean copy (eviction
+        // drops those), and a volatile core full of clean copies would
+        // otherwise start a flush every check, each flushing the few pages
+        // being written right then and holding their locks while it lands.
+        // A put that found volatile full with nothing clean to drop
+        // (no_clean_) flushes regardless, so dirty copies cannot wedge it.
+        const bool wedged = no_clean_.load(std::memory_order_relaxed);
+        if ((wedged || (used >= mark && DirtyBytes() >= mark)) &&
             !fill_flush_pending_.exchange(true)) {
           // One-shot, not awaited: this put returns; FlushData clears the
           // pending mark when it is done.
