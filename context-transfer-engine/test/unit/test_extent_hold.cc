@@ -331,6 +331,56 @@ void PhaseReclaimRace() {
   REQUIRE(failed == 0);
 }
 
+/** Blobs the shard-count phases put, then delete. */
+constexpr int kShardBlobs = 16;
+
+/** Child: put blobs from many requests at once, so several workers -- and
+ *  so several WAL shards -- log them, and sync them. */
+void PhaseShardPut() {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  clio::cte::core::Tag tag(kTag);
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x31, kBlobBytes);
+  std::vector<clio::run::Future<clio::cte::core::PutBlobTask>> puts;
+  for (int i = 0; i < kShardBlobs; ++i) {
+    puts.push_back(tag.AsyncPutBlob("shard_" + std::to_string(i),
+                                    buf.shm_.template Cast<void>(),
+                                    kBlobBytes, 0, 1.0f));
+  }
+  for (auto &p : puts) {
+    p.Wait();
+    REQUIRE(p->GetReturnCode() == 0);
+  }
+  auto sync = cte->AsyncSyncTag(tag.GetTagId());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+  ipc->FreeBuffer(buf);
+}
+
+/** Child: delete the blobs, then snapshot, which truncates every shard the
+ *  core has open. */
+void PhaseShardDelete() {
+  BlobIo io;
+  for (int i = 0; i < kShardBlobs; ++i) io.Del("shard_" + std::to_string(i));
+  auto *cte = CLIO_CTE_CLIENT;
+  auto flush = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  flush.Wait();
+  REQUIRE(flush->GetReturnCode() == 0);
+}
+
+/** Child: no deleted blob came back. */
+void PhaseShardCheck() {
+  BlobIo io;
+  int back = 0;
+  for (int i = 0; i < kShardBlobs; ++i) {
+    if (io.Exists("shard_" + std::to_string(i))) ++back;
+  }
+  std::printf("SHARD-CHECK deleted blobs back: %d of %d\n", back, kShardBlobs);
+  REQUIRE(back == 0);
+}
+
 /**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
@@ -526,6 +576,9 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "kept") PhaseKept();
   if (phase == "churn") PhaseChurn();
   if (phase == "reclaim_race") PhaseReclaimRace();
+  if (phase == "shard_put") PhaseShardPut();
+  if (phase == "shard_delete") PhaseShardDelete();
+  if (phase == "shard_check") PhaseShardCheck();
   if (phase == "rate") PhaseRate();
 }
 
@@ -593,6 +646,80 @@ TEST_CASE("extent hold: the reclaim race check fails without the retry",
   // The control: retrying only while bytes are held (as before) leaves the
   // puts that failed inside the reclaim with no space.
   REQUIRE(RunReclaimRace("CLIO_TEST_NO_ALLOC_RETRY") != 0);
+}
+
+/**
+ * Three daemons on one store: 8 WAL shards (records in several), then 1
+ * shard (deletes, a snapshot that truncates), then the default. A shard
+ * the second run did not open must not replay its records over the
+ * snapshot.
+ * @param control the hook that opens only the worker count, as before, or
+ *        nullptr
+ * @return the check phase's exit code
+ */
+int RunShardCount(const char *control) {
+  const fs::path work = Prepare();
+  // Tiny, so the snapshot truncates the shards whatever they hold.
+  std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+      << "      transaction_log_capacity: 64b\n";
+  if (control != nullptr) ctp::SystemInfo::Setenv(control, "1", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    ctp::SystemInfo::Setenv("CLIO_TEST_WAL_SHARDS", "8", 1);
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("shard_put", work) == 0);
+    server.Kill();
+  }
+  // Records past shard 0, or the check proves nothing. Which worker logs a
+  // put is up to the scheduler; if only shard 0 got any, swap it with shard
+  // 1 -- the same store, had the workers been numbered the other way.
+  {
+    const fs::path s0 = work / "wal.blob.0", s1 = work / "wal.blob.1";
+    const fs::path tmp = work / "wal.blob.swap";
+    if (fs::file_size(s1) <= 64 && fs::file_size(s0) > 64) {
+      fs::rename(s0, tmp);
+      fs::rename(s1, s0);
+      fs::rename(tmp, s1);
+    }
+  }
+  int later = 0;
+  for (int i = 1; i < 8; ++i) {
+    const fs::path p = work / ("wal.blob." + std::to_string(i));
+    if (fs::exists(p) && fs::file_size(p) > 64) ++later;
+  }
+  INFO("blob shards past 0 holding records: " << later);
+  REQUIRE(later > 0);
+  {
+    clio::run::test::RuntimeServer server;
+    ctp::SystemInfo::Setenv("CLIO_TEST_WAL_SHARDS", "1", 1);
+    StartDaemon(&server, work, /*recover=*/true);
+    REQUIRE(RunPhase("shard_delete", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_WAL_SHARDS");
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("shard_check", work);
+    server.Kill();
+  }
+  if (control != nullptr) ctp::SystemInfo::Unsetenv(control);
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("extent hold: a WAL shard a later run did not open stays covered",
+          "[extent_hold]") {
+  REQUIRE(RunShardCount(nullptr) == 0);
+}
+
+TEST_CASE("extent hold: the shard-count check fails when shards are dropped",
+          "[extent_hold]") {
+  // The control: opening only as many shards as workers, as before, leaves
+  // the first run's records in shards the snapshot never truncates, and
+  // the deleted blobs come back.
+  REQUIRE(RunShardCount("CLIO_TEST_WAL_WORKER_SHARDS_ONLY") != 0);
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

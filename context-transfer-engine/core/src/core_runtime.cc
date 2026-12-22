@@ -672,6 +672,35 @@ int CteLocateTrampoline(void *ctx, const void *tag_id_p, const char *name,
   *stored_size = bi->blocks_[0].size_;
   return 0;
 }
+
+/**
+ * How many WAL shards of each kind (blob, tag) to open. One per worker, and
+ * never fewer than the store already has: the worker count changes from
+ * run to run (an elastic worker spawned before Create), and a shard left
+ * unopened is never truncated, so its records -- older than every later
+ * snapshot -- would be replayed on top of it at each restart, bringing
+ * back deleted blobs and stale layouts.
+ * @param log_path the core's metadata_log_path
+ * @param workers the runtime's worker count
+ * @return the shard count
+ */
+clio::run::u32 WalShardCount(const std::string &log_path,
+                             clio::run::u32 workers) {
+  // Test hooks: force the worker-derived count, and (the control) open only
+  // that many, as before.
+  const std::string forced = ctp::SystemInfo::Getenv("CLIO_TEST_WAL_SHARDS");
+  if (!forced.empty()) workers = static_cast<clio::run::u32>(std::stoul(forced));
+  clio::run::u32 n = std::max(workers, static_cast<clio::run::u32>(1));
+  if (!ctp::SystemInfo::Getenv("CLIO_TEST_WAL_WORKER_SHARDS_ONLY").empty()) {
+    return n;
+  }
+  for (const char *kind : {".blob.", ".tag."}) {
+    clio::run::u32 i = n;
+    while (std::filesystem::exists(log_path + kind + std::to_string(i))) ++i;
+    n = i;
+  }
+  return n;
+}
 }  // namespace
 
 std::shared_ptr<BlobInfo> Runtime::LocateBlobShared(const std::string &key) {
@@ -951,8 +980,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
 
   // Open WAL files if metadata_log_path is configured
   if (!config_.performance_.metadata_log_path_.empty()) {
-    clio::run::u32 num_workers =
-        std::max(CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount(), (clio::run::u32)1);
+    const clio::run::u32 num_workers =
+        WalShardCount(config_.performance_.metadata_log_path_,
+                      CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount());
     clio::run::u64 per_worker_capacity = std::max(
         config_.performance_.transaction_log_capacity_bytes_ / num_workers,
         (clio::run::u64)4096);
