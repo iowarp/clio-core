@@ -500,11 +500,31 @@ void PhaseDir() {
 
 constexpr int kEvictFiles = 4000;
 
+/**
+ * Progress line for the evict phase (#1652): which loop, how far, how long,
+ * and the cache's size, so a stall and a slow run look different in a log.
+ * @param f the mounted filesystem
+ * @param what the loop's name
+ * @param i iterations done
+ * @param t0 when the phase started
+ */
+void EvictProgress(sfs::Fs &f, const char *what, int i,
+                   std::chrono::steady_clock::time_point t0) {
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  fprintf(stderr, "evict: %s %d/%d at %lld ms (cached %zu bytes, %zu items)\n",
+          what, i, kEvictFiles, static_cast<long long>(ms), f.CachedBytes(),
+          f.CachedItems());
+}
+
 void PhaseEvict() {
+  const auto t0 = std::chrono::steady_clock::now();
   sfs::Fs f(Opts(256u << 10));  // 256 KiB of items
   CHK(MountFs(f) == 0);
   const u64 d = Make(f, sfs::kRootIno, "e", sfs::kTypeDir);
   for (int i = 0; i < kEvictFiles; ++i) {
+    if (i % 250 == 0) EvictProgress(f, "create", i, t0);
     const u64 ino = Make(f, d, "x" + std::to_string(i), sfs::kTypeFile);
     CHK(ino != 0);
     if (i % 100 == 0) {
@@ -520,6 +540,7 @@ void PhaseEvict() {
           f.CachedItems());
   CHK(f.CachedBytes() <= (256u << 10));
   for (int i = 0; i < kEvictFiles; ++i) {
+    if (i % 250 == 0) EvictProgress(f, "reload", i, t0);
     sfs::Attr a;
     CHK(Resolve(f, "/e/x" + std::to_string(i), &a) == 0);
     if (i % 100 == 0) CHK(ReadAll(f, a.ino) == Pattern(100 + i, i));

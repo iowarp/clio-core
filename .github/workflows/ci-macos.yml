@@ -194,9 +194,30 @@ jobs:
           # "query" is not excluded: the cte_query_* tests pass here, and they
           # only ever ran because a set_tests_properties wiped their labels
           # (#1174). Excluding them now would silently drop that coverage.
-          ctest -T Test --output-on-failure --timeout 120 --repeat until-pass:3 \
-            -LE "integration|restart|functional|stress|docker|flaky" \
-            -E "cr_bdev_|cr_mpi_|cr_per_process_shm_stress|cte_tag_large|cte_tiered_storage_all|cte_tiered_dram_default_all|cte_reorganize_all|hdf5_vol|fuse"
+          # DIAG BRANCH (#1652), never merged: only the tiny-cache evict test,
+          # shm path, with thread samples of the runtime and the test while it runs.
+          cd bin
+          sysctl -n hw.ncpu hw.physicalcpu machdep.cpu.brand_string || true
+          diag() {  # diag <label> [env...]
+            local lab=$1; shift
+            ( sleep 180; for k in 1 2 3; do
+                for p in $(pgrep -x clio-run) $(pgrep -f test_single_fs); do
+                  echo "=== $lab sample $k pid $p $(ps -o comm=,pcpu=,time= -p $p)"
+                  ps -M -p $p | head -40
+                  sample $p 3 2>/dev/null | head -400
+                done; sleep 120; done ) > ../diag_$lab.txt 2>&1 &
+            local s=$!
+            local t0=$(date +%s)
+            env "$@" SFS_TEST_SHM_CACHE=1 CLIO_REPO_PATH=$PWD CLIO_BIND_ADDR=127.0.0.1 \
+              timeout 1500 ./test_single_fs "single_fs: a tiny cache budget evicts and reloads" 2>&1 \
+              | grep -vE "DEBUG" | grep -E "evict:|timing|PASS|FAIL|REQUIRE|ERROR|WARN" | head -400
+            echo "=== $lab rc=${PIPESTATUS[0]} wall=$(( $(date +%s) - t0 )) s"
+            kill $s 2>/dev/null; wait $s 2>/dev/null
+            cat ../diag_$lab.txt | head -3000
+          }
+          diag default
+          diag nospin CLIO_FIRST_BUSY_WAIT_US=0
+          exit 0
 
       # Adapter tests, exactly as the former macos-adapters job ran them. They
       # run even if the main suite failed, so one job reports both verdicts.
