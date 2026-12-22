@@ -532,6 +532,20 @@ class Runtime : public clio::run::Container {
      *  loaded here: ctime is then a published name version (#1519), and a
      *  batch create's client creation time may no longer replace it. */
     bool name_stamped_ = false;
+    /** Truncate fence (#1662): bumped by every truncate here; 0 = none
+     *  since this home created it, UnknownShrinkGen() when loaded from a
+     *  record. Not persisted (a reload only costs a fenced raise a probe). */
+    clio::run::u64 shrink_gen_ = 0;
+    /** Truncates of it in progress here: a fenced raise waits for them. */
+    clio::run::u32 truncating_ = 0;
+    /** Fenced raises of it past their check here: a truncate waits for
+     *  them before it sets the size (the check and the raise are one step
+     *  as far as a truncate can tell). */
+    clio::run::u32 advancing_ = 0;
+    /** End of the zeros the last shrink wrote into its boundary page
+     *  (InodeTruncate): that page's blob reaches at least this far with no
+     *  data written after the truncate. */
+    clio::run::u64 trunc_zero_end_ = 0;
   };
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
@@ -2041,6 +2055,14 @@ class Runtime : public clio::run::Container {
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
   /** Set an inode's logical size and trim its pages. */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /**
+   * A truncate's fence (#1662), after it bumped the inode's shrink
+   * generation and counted itself in truncating_: wait for fenced raises
+   * past their check, then land the page writes the file's writer nodes
+   * buffered (LandBufferedEverywhere).
+   * @param fi the inode
+   */
+  clio::run::TaskResume FenceTruncate(std::shared_ptr<InodeState> fi);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**
@@ -2228,6 +2250,61 @@ class Runtime : public clio::run::Container {
    */
   bool StreamCovers(const InodeState &fi, clio::run::u64 end,
                     clio::run::u64 *size);
+
+  // ---- truncate fence (#1662) ----
+  /** @return a new shrink generation (never 0 or kNoSizeFence) */
+  clio::run::u64 NextShrinkGen();
+  /** @return the shrink generation of an inode loaded with an unknown
+   *  history (a raise fenced by any other generation is checked) */
+  clio::run::u64 UnknownShrinkGen() const { return shrink_gen_base_; }
+  /** @return a random base for this container's shrink generations */
+  static clio::run::u64 MakeShrinkGenBase();
+  /** @return true when the next pool is the shm write-through cache, whose
+   *  node segments may buffer page writes not yet landed */
+  bool NextIsShmCache();
+  /**
+   * Before a truncate cuts pages: the shm cache of every live node with a
+   * write handle open on the file lands the writes it buffered
+   * (core::kSyncLandOnly), so a page written before the truncate cannot
+   * land after the cut and survive it. A closed handle's pages landed at
+   * its close; a dead node's died with it. Each node bounds its own wait.
+   * @param tag the file's tag
+   * @param nodes containers with write handles open (InodeState::write_nodes_)
+   */
+  clio::run::TaskResume LandBufferedEverywhere(
+      clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes);
+  /**
+   * The truncate fence of a size raise at the inode's home: when a truncate
+   * came after the generation the writer saw, raise only as far as the
+   * pages that survived the truncate reach (they landed after its cut, so
+   * they were written after it). Waits for truncates in progress, then
+   * counts itself in InodeState::advancing_ (the caller drops it once the
+   * raise is applied).
+   * @param task the raise (size_ lowered when fenced)
+   * @param fi the inode
+   */
+  clio::run::TaskResume FenceAdvance(clio::run::shared_ptr<AdvanceSizeTask> &task,
+                                     std::shared_ptr<InodeState> fi);
+  /**
+   * End of the data stored past `floor`, searched from `end` down (page
+   * blob sizes at their owners).
+   * @param tag the file's tag
+   * @param floor the file's size (nothing below it is searched)
+   * @param zero_end the zeros a shrink wrote in floor's page reach here
+   *        (that page counts only if its blob reaches past them)
+   * @param end the highest end worth looking for
+   * @param out receives the end found (floor when none)
+   */
+  clio::run::TaskResume SurvivingEnd(clio::cte::core::TagId tag,
+                                     clio::run::u64 floor,
+                                     clio::run::u64 zero_end,
+                                     clio::run::u64 end, clio::run::u64 *out);
+  /** Random base of this container's shrink generations. */
+  const clio::run::u64 shrink_gen_base_ = MakeShrinkGenBase();
+  /** Shrink generations handed out (NextShrinkGen). */
+  std::atomic<clio::run::u64> shrink_gen_ctr_{0};
+  /** NextIsShmCache's answer: -1 unknown, else 0/1. */
+  std::atomic<int> next_is_shm_cache_{-1};
   /**
    * Where a file page's blob operations go: the container of the core
    * owner of that page (its live stand-in while the owner's node is down),

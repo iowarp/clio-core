@@ -476,6 +476,10 @@ struct MultiCreateTask : public clio::run::Task {
   }
 };
 
+/** AdvanceSizeTask::fence_gen_ of a writer whose size raise follows its
+ *  writes at once (no truncate can fall between them): never fenced. */
+GLOBAL_CROSS_CONST clio::run::u64 kNoSizeFence = ~0ull;
+
 /**
  * AdvanceSize: raise a file's logical size, keyed by TAG rather than path or
  * handle. This is the rename-proof size push for sieve-minted files: a
@@ -509,12 +513,23 @@ struct AdvanceSizeTask : public clio::run::Task {
    * replies (one round trip instead of two).
    */
   IN clio::run::u32 from_;
+  /**
+   * Truncate fence (#1662) for a raise published after its writes (shm_hash
+   * publishes at close/fsync): the inode's shrink generation as the writer
+   * last saw it (shrink_gen_ of its previous raise; 0: none seen), or
+   * kNoSizeFence. When a truncate came between, the home raises the size
+   * only as far as the file's pages that survived the truncate reach.
+   */
+  IN clio::run::u64 fence_gen_;
   OUT clio::run::u64 old_size_;
+  /** The inode's shrink generation at its home after this was applied. */
+  OUT clio::run::u64 shrink_gen_;
   /** The inode push for from_'s own copy (EncInodePush), or empty. */
   OUT clio::run::priv::string self_push_;
   AdvanceSizeTask()
       : clio::run::Task(), tag_packed_(0), size_(0), reserve_(0),
-        mtime_ns_(0), from_(~0u), old_size_(0), self_push_(CTP_MALLOC) {}
+        mtime_ns_(0), from_(~0u), fence_gen_(kNoSizeFence), old_size_(0),
+        shrink_gen_(0), self_push_(CTP_MALLOC) {}
   explicit AdvanceSizeTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
                            const clio::run::PoolQuery &pool_query,
@@ -523,21 +538,23 @@ struct AdvanceSizeTask : public clio::run::Task {
                            clio::run::u64 mtime_ns = 0)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kAdvanceSize),
         tag_packed_(tag_packed), size_(size), reserve_(reserve),
-        mtime_ns_(mtime_ns), from_(~0u), old_size_(0),
-        self_push_(CTP_MALLOC) {}
+        mtime_ns_(mtime_ns), from_(~0u), fence_gen_(kNoSizeFence),
+        old_size_(0), shrink_gen_(0), self_push_(CTP_MALLOC) {}
   void Copy(const ctp::ipc::FullPtr<AdvanceSizeTask> &o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
     tag_packed_ = o->tag_packed_; size_ = o->size_; reserve_ = o->reserve_;
-    mtime_ns_ = o->mtime_ns_; from_ = o->from_; old_size_ = o->old_size_;
+    mtime_ns_ = o->mtime_ns_; from_ = o->from_; fence_gen_ = o->fence_gen_;
+    old_size_ = o->old_size_; shrink_gen_ = o->shrink_gen_;
     self_push_ = o->self_push_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(tag_packed_, size_, reserve_, mtime_ns_, from_);
+    Task::SerializeIn(ar);
+    ar(tag_packed_, size_, reserve_, mtime_ns_, from_, fence_gen_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
-    Task::SerializeOut(ar); ar(old_size_, self_push_);
+    Task::SerializeOut(ar); ar(old_size_, shrink_gen_, self_push_);
   }
 };
 

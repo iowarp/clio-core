@@ -64,7 +64,12 @@ bool DataPath::Bind(hfs::Client *cfs) {
 
 void DataPath::NoteWritten(u64 id, u64 end) {
   std::lock_guard<std::mutex> g(mu_);
-  Pending &p = pending_[id];
+  auto ins = pending_.try_emplace(id);
+  Pending &p = ins.first->second;
+  if (ins.second) {
+    auto k = known_gen_.find(id);
+    p.fence = k == known_gen_.end() ? 0 : k->second;
+  }
   p.end = std::max(p.end, end);
   p.mtime = core::GetWallTimeNs();
   ++p.gen;
@@ -176,13 +181,21 @@ int DataPath::Publish(u64 id) {
   const core::TagId tag = hfs::FsUnpack(id);
   // Pages first: the size never reaches the home ahead of its bytes.
   if (cfs_->WaitPagesLanded(tag) != 0) return EIO;
-  auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
+  // Fenced: a truncate another node made after the generation these
+  // writes started under caps the raise at the pages that survived it.
+  auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime, p.fence);
   a.Wait();
   const u32 arc = a->GetReturnCode();
   {
     std::lock_guard<std::mutex> g(mu_);
     auto it = pending_.find(id);
     if (it != pending_.end() && it->second.gen == p.gen) pending_.erase(it);
+    if (arc == 0 && a->shrink_gen_ != 0) {
+      if (known_gen_.size() >= kMaxKnownGens) known_gen_.clear();
+      known_gen_[id] = a->shrink_gen_;
+    } else if (arc == 0) {
+      known_gen_.erase(id);
+    }
   }
   if (arc == 0 || arc == ENOENT) return 0;  // ENOENT: the file is gone
   return EIO;

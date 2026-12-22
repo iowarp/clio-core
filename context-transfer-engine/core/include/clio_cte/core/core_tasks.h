@@ -6396,6 +6396,14 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncReplicasCurrent = 0x1;
  *  then flushes only its own instead of asking every container again (one
  *  fsync was otherwise a broadcast of broadcasts). */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncFannedOut = 0x2;
+/** SyncTagTask::sync_flags_: land, do not sync. Only the shared-memory
+ *  write-through cache handles it (it never forwards one): the container
+ *  waits until every write buffered on its node before the task arrived has
+ *  landed at its blob's owner, then returns. Nothing is made durable. A
+ *  truncate sends it to every node before it cuts pages, so a page written
+ *  before the truncate cannot land after the cut (#1662). Send it only to a
+ *  pool of that module. */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncLandOnly = 0x4;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable

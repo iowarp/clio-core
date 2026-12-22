@@ -1196,6 +1196,9 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     CLIO_CO_RETURN;
   }
   fi->tag_id_ = tag;
+  // Truncates before this load are not known here: a fenced raise from a
+  // writer of the record's era is checked against the stored pages.
+  fi->shrink_gen_ = fresh ? 0 : UnknownShrinkGen();
   CLIO_CO_AWAIT(ReconcileLoadedInode(packed, fi, rec, size, writer, fresh));
   std::lock_guard<std::mutex> lk(meta_mu_);
   // Dropped while the record was being read: it stays gone (#1150).

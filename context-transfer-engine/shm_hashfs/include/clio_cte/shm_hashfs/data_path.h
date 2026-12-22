@@ -131,7 +131,13 @@ class DataPath {
     u64 end = 0;     ///< highest byte offset written + 1
     u64 mtime = 0;   ///< wall-clock ns of the last write
     u64 gen = 0;     ///< bumped per write (a publish erases only its own)
+    /** The file's shrink generation as this process knew it at the first
+     *  of these writes (the truncate fence of their publish; #1662). */
+    u64 fence = 0;
   };
+
+  /** known_gen_ is cleared past this many files (it only saves probes). */
+  static constexpr size_t kMaxKnownGens = 1 << 16;
 
   /**
    * Read through the hash_fs Read task (which routes to a dead owner's
@@ -161,6 +167,8 @@ class DataPath {
   bool fill_reads_ = false;  ///< segment misses fill whole pages here
   std::mutex mu_;
   std::unordered_map<u64, Pending> pending_;
+  /** Nonzero shrink generations the files' homes last reported (mu_). */
+  std::unordered_map<u64, u64> known_gen_;
 };
 
 }  // namespace clio::cte::shm_hashfs

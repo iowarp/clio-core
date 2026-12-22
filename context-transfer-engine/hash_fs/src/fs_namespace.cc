@@ -70,6 +70,9 @@ namespace ev = clio::run::evlat;
 
 namespace {
 
+/** Poll interval of a truncate waiting out fenced size raises (us). */
+constexpr double kTruncateWaitUs = 1000.0;
+
 /** Wall-clock nanoseconds (the timestamps stat reports). */
 inline clio::run::u64 NowNs() { return clio::cte::core::GetWallTimeNs(); }
 
@@ -704,6 +707,27 @@ static clio::cte::core::Context ModuleWriteContext() {
   return ctx;
 }
 
+clio::run::TaskResume Runtime::FenceTruncate(std::shared_ptr<InodeState> fi) {
+  CLIO_TASK_BODY_BEGIN
+  // Fenced raises already past their check finish first.
+  std::vector<clio::run::u32> writers;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (fi->advancing_ == 0) {
+        for (const auto &kv : fi->write_nodes_) writers.push_back(kv.first);
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kTruncateWaitUs));
+  }
+  // The nodes writing it land the page writes they buffered, so none
+  // written before this truncate lands after the cut (and survives it).
+  CLIO_CO_AWAIT(LandBufferedEverywhere(fi->tag_id_, writers));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   resp.rc_ = 0;
@@ -715,6 +739,25 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  // Truncate fence (#1662): a size raise published later by a writer that
+  // has not seen this truncate is checked against the pages that survive
+  // it, and none waits less than the cut below (TruncateMark).
+  struct TruncateMark {
+    Runtime *rt;
+    std::shared_ptr<InodeState> fi;
+    ~TruncateMark() {
+      std::lock_guard<std::mutex> g(rt->meta_mu_);
+      --fi->truncating_;
+    }
+  };
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    ++fi->truncating_;
+    fi->shrink_gen_ = NextShrinkGen();
+    fi->trunc_zero_end_ = 0;  // set below if this shrink writes zeros
+  }
+  TruncateMark mark{this, fi};
+  CLIO_CO_AWAIT(FenceTruncate(fi));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSet,
@@ -767,6 +810,10 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   // inside what is now a hole), then drop whole pages beyond it.
   const clio::run::u64 page_tail_end =
       std::min(kFsPageSize, old_size - boundary_page * kFsPageSize);
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    fi->trunc_zero_end_ = boundary_page * kFsPageSize + page_tail_end;
+  }
   constexpr clio::run::u64 kZChunk = 64 * 1024;
   auto *ipc = CLIO_IPC;
   for (clio::run::u64 zoff = boundary_off; zoff < page_tail_end;) {

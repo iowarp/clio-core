@@ -68,6 +68,8 @@ struct OpenEvlat {
  *  between them (us) while the cluster marks the node dead. */
 constexpr int kAdvanceRetries = 10;
 constexpr double kAdvanceRetryUs = 1000000.0;
+/** Poll interval of a fenced size raise waiting out a truncate (us). */
+constexpr double kFenceWaitUs = 1000.0;
 /** Page reads and writes resent after their owner was lost (ReadPages,
  *  WritePages), and the pause before each: the stand-in serves once the
  *  owner is declared dead. */
@@ -1114,10 +1116,11 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
         clio::run::PoolQuery::DirectId(
             static_cast<clio::run::ContainerId>(owner)),
         task->tag_packed_, task->size_, task->reserve_, task->mtime_ns_,
-        container_id_);
+        container_id_, task->fence_gen_);
     CLIO_CO_AWAIT(f);
     ev::Span(ev::kFsSzTotal, ev_t0, ev::Now());
     task->old_size_ = f->old_size_;
+    task->shrink_gen_ = f->shrink_gen_;
     task->return_code_ = f->GetReturnCode();
     if (f->GetReturnCode() == 0 && !f->self_push_.str().empty()) {
       // This container's copy takes the new size before the write is
@@ -1139,6 +1142,157 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
   CLIO_TASK_BODY_END
 }
 
+clio::run::u64 Runtime::MakeShrinkGenBase() {
+  // Random, so a writer's generation from before a restart never matches a
+  // new one; the top bit keeps it nonzero, and the counter added to it
+  // never reaches kNoSizeFence.
+  std::random_device rd;
+  const clio::run::u64 r =
+      (static_cast<clio::run::u64>(rd()) << 32) ^ static_cast<clio::run::u64>(rd());
+  return (r & 0x3fffffffffffffffull) | 0x4000000000000000ull;
+}
+
+clio::run::u64 Runtime::NextShrinkGen() {
+  return shrink_gen_base_ +
+         shrink_gen_ctr_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+bool Runtime::NextIsShmCache() {
+  int v = next_is_shm_cache_.load(std::memory_order_acquire);
+  if (v < 0) {
+    auto *pm = CLIO_POOL_MANAGER;
+    const clio::run::PoolInfo *info = pm->GetPoolInfo(next_pool_id_);
+    v = info != nullptr &&
+                info->chimod_name_.find("shm_cache_writethru") !=
+                    std::string::npos
+            ? 1
+            : 0;
+    next_is_shm_cache_.store(v, std::memory_order_release);
+  }
+  return v == 1;
+}
+
+clio::run::TaskResume Runtime::LandBufferedEverywhere(
+    clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes) {
+  CLIO_TASK_BODY_BEGIN
+  if (!nodes.empty() && NextIsShmCache()) {
+    namespace core = clio::cte::core;
+    auto *ipc = CLIO_IPC;
+    const clio::run::u32 n =
+        std::max<clio::run::u32>(1, core::PoolContainers(next_pool_id_));
+    std::vector<clio::run::Future<core::SyncTagTask>> futs;
+    for (clio::run::u32 c : nodes) {
+      // A dead node's buffered writes died with it: nothing to land.
+      if (c >= n || (n > 1 && !core::ContainerNodeAlive(next_pool_id_, c))) {
+        continue;
+      }
+      auto t = ipc->NewTask<core::SyncTagTask>(
+          clio::run::CreateTaskId(), next_pool_id_,
+          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c)),
+          tag);
+      t->sync_flags_ |= core::kSyncLandOnly;
+      futs.push_back(ipc->Send(t));
+    }
+    for (auto &f : futs) {
+      CLIO_CO_AWAIT(f);
+      const clio::run::u32 rc = f->GetReturnCode();
+      if (rc != 0 && !core::IsNodeLostRc(rc)) {
+        HLOG(kWarning, "hash_fs: truncate of tag {}.{}: a node's buffered "
+             "writes did not land (rc={}); cutting anyway", tag.major_,
+             tag.minor_, rc);
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
+                                            clio::run::u64 floor,
+                                            clio::run::u64 zero_end,
+                                            clio::run::u64 end,
+                                            clio::run::u64 *out) {
+  CLIO_TASK_BODY_BEGIN
+  *out = floor;
+  // Top down, a batch of pages at a time: the first page holding data is
+  // the end (a post-truncate append usually finds it in the first batch).
+  constexpr clio::run::u64 kBatch = 16;
+  constexpr clio::run::u64 kMaxPages = 1ull << 16;  // 64 GiB of pages
+  const clio::run::u64 lo = floor / kFsPageSize;
+  clio::run::u64 hi = end == 0 ? 0 : (end - 1) / kFsPageSize;
+  if (hi - lo >= kMaxPages) {
+    HLOG(kWarning, "hash_fs: fenced raise of tag {}.{} to {} searches only "
+         "the {} pages above {}", tag.major_, tag.minor_, end, kMaxPages,
+         floor);
+  }
+  const clio::run::u64 stop = hi - lo >= kMaxPages ? hi - kMaxPages + 1 : lo;
+  bool found = false;
+  while (!found) {
+    std::vector<clio::run::u64> pages;
+    std::vector<clio::run::Future<clio::cte::core::GetBlobSizeTask>> futs;
+    for (clio::run::u64 pg = hi; pages.size() < kBatch; --pg) {
+      const std::string name = std::to_string(pg);
+      pages.push_back(pg);
+      futs.push_back(cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name)));
+      if (pg == stop) break;
+    }
+    for (size_t i = 0; i < futs.size(); ++i) {
+      CLIO_CO_AWAIT(futs[i]);
+      if (found || futs[i]->GetReturnCode() != 0) continue;
+      const clio::run::u64 base = pages[i] * kFsPageSize;
+      const clio::run::u64 e = base + futs[i]->size_;
+      // floor's own page holds the kept bytes and the shrink's zeros: only
+      // a blob reaching past both was written after the truncate.
+      const clio::run::u64 need =
+          pages[i] == lo ? std::max(floor, zero_end) : base;
+      if (futs[i]->size_ != 0 && e > need) {
+        *out = std::min(std::max(e, floor), end);
+        found = true;
+      }
+    }
+    if (pages.back() == stop) break;
+    hi = pages.back() - 1;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FenceAdvance(
+    clio::run::shared_ptr<AdvanceSizeTask> &task,
+    std::shared_ptr<InodeState> fi) {
+  CLIO_TASK_BODY_BEGIN
+  // A raise must not slip between a truncate's generation bump and its cut:
+  // pages it reports could still be cut after it raised the size.
+  clio::run::u64 gen = 0;
+  clio::run::u64 zero_end = 0;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (fi->truncating_ == 0) {
+        ++fi->advancing_;  // a truncate now waits for this raise
+        gen = fi->shrink_gen_;
+        zero_end = fi->trunc_zero_end_;
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kFenceWaitUs));
+  }
+  task->shrink_gen_ = gen;
+  if (gen == 0 || gen == task->fence_gen_) CLIO_CO_RETURN;
+  const clio::run::u64 cur = FileSize(*fi);
+  if (task->size_ <= cur) CLIO_CO_RETURN;
+  clio::run::u64 surv = cur;
+  CLIO_CO_AWAIT(SurvivingEnd(fi->tag_id_, cur, zero_end, task->size_, &surv));
+  if (surv < task->size_) {
+    HLOG(kDebug, "hash_fs: inode {} raise to {} fenced at {} (a truncate "
+         "came after the writer's generation)", task->tag_packed_,
+         task->size_, surv);
+    task->size_ = surv;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AdvanceSize(
     clio::run::shared_ptr<AdvanceSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -1157,6 +1311,22 @@ clio::run::TaskResume Runtime::AdvanceSize(
   if (fi == nullptr) {
     task->return_code_ = ENOENT;
     CLIO_CO_RETURN;
+  }
+  // Truncate fence (#1662). Held to the end of the raise (AdvanceMark).
+  struct AdvanceMark {
+    Runtime *rt;
+    std::shared_ptr<InodeState> fi;
+    bool on = false;
+    ~AdvanceMark() {
+      if (!on) return;
+      std::lock_guard<std::mutex> g(rt->meta_mu_);
+      --fi->advancing_;
+    }
+  };
+  AdvanceMark amark{this, fi};
+  if (task->reserve_ == 0 && task->fence_gen_ != kNoSizeFence) {
+    CLIO_CO_AWAIT(FenceAdvance(task, fi));
+    amark.on = true;
   }
   // A size push means the file was WRITTEN (the adapter only sends one for a
   // handle that wrote): it is the file's new mtime. The size itself lives in

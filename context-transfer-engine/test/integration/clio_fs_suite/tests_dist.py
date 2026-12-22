@@ -1214,3 +1214,72 @@ def t_job_shared_write(ctx):
     if r['nbad']:
       wrong.append((reader, as_node, r['nbad'], r['bad']))
   ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
+@test('xnode_truncate_fences_unpublished_end', 'dist', min_nodes=2)
+def t_trunc_fences_unpublished_end(ctx):
+  """Issue #1662. Node B writes a file and keeps it open (its end not yet
+  published at the home); node A truncates it; then B closes. A write whose
+  pwrite(2) returned before the truncate is ordered before it: the file must
+  keep the truncated size, with nothing past the cut (and a later extension
+  must read zeros there, not B's old bytes). A write B makes AFTER the
+  truncate -- sparse, past a hole -- must keep its growth and its data."""
+  import hashlib
+  from agent import pattern
+  a, b = 0, 1
+  big = 8 * MiB
+
+  def expect(i, p, want, what):
+    wsha = hashlib.sha256(want).hexdigest()
+
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      if r['sha256'] == wsha:
+        return True, None
+      return False, f'size {r["size"]} (want {len(want)})'
+    done, info, _ = ctx.eventually(f, timeout=VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads {info} or wrong bytes')
+
+  # Rounds 0/1: every byte of B's write predates the truncate (round 0
+  # lets B's pages land first; round 1 truncates while they may still be
+  # buffered on B). The cut is inside a page.
+  for rnd, settle in enumerate((2.0, 0.0)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=big, seed=3 + rnd, timeout=300)
+    time.sleep(settle)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'close', h=h)
+    want = pattern(3 + rnd, 0, keep)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == keep,
+                f'round {rnd}: node{i} sees size {st["size"]} after the '
+                f'truncate to {keep} and node{b}\'s close (regrown)')
+      expect(i, p, want, f'round {rnd} after close')
+    # Extend from A: the cut must read as zeros, not B's old bytes.
+    ext = 3 * MiB
+    h2 = ctx.ok(a, 'open', path=p, flags='w')
+    ctx.ok(a, 'fpwrite', h=h2, off=ext, length=1000, seed=9)
+    ctx.ok(a, 'close', h=h2)
+    want2 = want + bytes(ext - keep) + pattern(9, ext, 1000)
+    for i in (a, b):
+      expect(i, p, want2, f'round {rnd} after extending past the cut')
+
+  # Round 2: B writes after the truncate, sparse (a hole, then data at
+  # 10 MiB): its growth and bytes stay.
+  p = ctx.p('tf2')
+  h = ctx.ok(b, 'open', path=p, flags='wc')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=5, timeout=300)
+  ctx.ok(a, 'truncate', path=p, size=1000)
+  far = 10 * MiB
+  ctx.ok(b, 'fpwrite', h=h, off=far, length=1000, seed=6)
+  ctx.ok(b, 'close', h=h)
+  want = pattern(5, 0, 1000) + bytes(far - 1000) + pattern(6, far, 1000)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == far + 1000,
+              f'round 2: node{i} sees size {st["size"]}, want {far + 1000} '
+              f'(a write after the truncate lost its growth)')
+    expect(i, p, want, 'round 2')
