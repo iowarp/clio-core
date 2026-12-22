@@ -653,6 +653,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   void DirtyTotals(clio::run::u64 *blobs, clio::run::u64 *bytes);
   /**
+   * Sum the dirty bytes held here, reading only the dirty index (not every
+   * copy), so it is cheap while little is dirty.
+   * @return the dirty bytes of every copy with dirty ranges
+   */
+  clio::run::u64 DirtyBytes();
+  /**
    * @return the "stats" Monitor answer: a msgpack map of the policy, the
    *         draining state, dirty and cached totals and every counter
    */

@@ -86,8 +86,10 @@ inline bool ParsePoolIdString(const std::string &s, clio::run::PoolId *out) {
  *                                  #   default 64K, write-through 0)
  *   evict: lru                     # | lfu
  *   flush_period_ms: 10000         # write-back only; 0 = no periodic flush
- *   flush_fill_pct: 80             # write-back only; flush when the volatile
- *                                  #   core is this full; 0 = timer only
+ *   flush_fill_pct: 80             # write-back only; flush when dirty copies
+ *                                  #   fill this much of the volatile core
+ *                                  #   (or a put finds nothing clean to
+ *                                  #   drop); 0 = timer only
  *   flush_dirty_mb: 256            # write-back only; flush continuously:
  *                                  #   start a flush whenever this much new
  *                                  #   dirty data arrived since the last one
@@ -113,9 +115,10 @@ struct PolicyCacheParams {
   clio::run::u64 fill_max_size_ = 0;
   clio::run::u32 evict_mode_ = static_cast<clio::run::u32>(EvictMode::kLru);
   clio::run::u32 flush_period_ms_ = 10000;
-  /** Write-back: start a flush of the dirty copies as soon as the volatile
-   *  core is at least this full (percent of its capacity), without waiting
-   *  for the period. 0 = off. */
+  /** Write-back: start a flush of the dirty copies as soon as they fill at
+   *  least this much of the volatile core (percent of its capacity), or a put
+   *  finds the core full with nothing clean to drop, without waiting for the
+   *  period. Clean copies do not count: eviction frees those. 0 = off. */
   clio::run::u32 flush_fill_pct_ = 80;
   /** Write-back: continuous flushing. A flush starts whenever this many MiB
    *  of new dirty data arrived since the last flush started, so flushing

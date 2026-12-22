@@ -771,10 +771,12 @@ compose:
     fill_max_size: 64K                  # 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
-    # Also flush as soon as the volatile core is this full (percent of its
-    # capacity) and holds unflushed data, without waiting for the period:
-    # flushed copies are clean, and clean copies are what a full cache can
-    # drop to keep absorbing writes. 0 = timer only.
+    # Also flush as soon as dirty copies fill this much of the volatile core
+    # (percent of its capacity), without waiting for the period: flushed
+    # copies are clean, and clean copies are what a full cache can drop to
+    # keep absorbing writes. Clean copies do not count toward it (a flush
+    # cannot free them); a put that finds the core full with nothing clean
+    # to drop flushes regardless. 0 = timer only.
     flush_fill_pct: 80
     # Continuous flushing: start a flush whenever this many MiB of new dirty
     # data were written since the last one started, so flushing keeps pace
