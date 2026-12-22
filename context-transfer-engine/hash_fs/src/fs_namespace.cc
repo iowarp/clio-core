@@ -600,6 +600,7 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
   item.id_ = fi->tag_id_;
   item.data_ = true;  // pages and the inode record (symlinks have one too)
   item.xattr_ = fi->has_xattr_;
+  item.dirs_ = fi->unlinked_from_;
   RecordPurgeExtent(*fi, size_trusted, &item);
   QueuePurge(item);
 }
@@ -630,6 +631,11 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
     return 0;
+  }
+  if (delta < 0 && req.dir_id_ != 0 &&
+      std::find(fi->unlinked_from_.begin(), fi->unlinked_from_.end(),
+                req.dir_id_) == fi->unlinked_from_.end()) {
+    fi->unlinked_from_.push_back(req.dir_id_);  // its purge waits (#1657)
   }
   const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
   fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
@@ -1012,6 +1018,21 @@ clio::run::TaskResume Runtime::PurgeDrain() {
     std::lock_guard<std::mutex> g(purge_mu_);
     work.swap(purge_pending_);
   }
+  // CLIO_TEST_NO_PURGE_COMMIT=1: purge without waiting (the #1657 control).
+  static const bool no_purge_commit = [] {
+    const char *e = std::getenv("CLIO_TEST_NO_PURGE_COMMIT");
+    return e != nullptr && e[0] == '1';
+  }();
+  if (!work.empty() && !no_purge_commit) {
+    // The changes that removed these names first (#1657).
+    bool committed = true;
+    CLIO_CO_AWAIT(CommitNameRemovals(work, committed));
+    if (!committed) {
+      std::lock_guard<std::mutex> g(purge_mu_);
+      purge_pending_.insert(purge_pending_.begin(), work.begin(), work.end());
+      CLIO_CO_RETURN;  // the next tick retries
+    }
+  }
   // Pages are hash-spread over the containers. Each container gets ONE
   // request per batch of dead ids, listing only the ids whose pages it may
   // hold (see PurgeOwners), and deletes its own pages locally.
@@ -1050,6 +1071,35 @@ clio::run::TaskResume Runtime::PurgeDrain() {
     }
   }
   CLIO_CO_AWAIT(StoreOrphans());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CommitNameRemovals(
+    const std::vector<PurgeItem> &work, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = true;
+  std::vector<clio::run::u64> dirs;
+  for (const PurgeItem &item : work) {
+    for (clio::run::u64 d : item.dirs_) {
+      if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
+        dirs.push_back(d);
+      }
+    }
+  }
+  // Directory blocks go straight to the cores when the metadata pool is
+  // separate: one commit round on each covers every block change made so
+  // far. Through the data chain, each directory's tag is synced, so a cache
+  // above the cores writes its blocks down first.
+  if (meta_separate_ && dirs.size() > 1) dirs.resize(1);
+  for (size_t i = 0; i < dirs.size() && ok; ++i) {
+    auto st = meta_.AsyncSyncTag(FsUnpack(dirs[i]),
+                                 clio::run::PoolQuery::Broadcast());
+    CLIO_CO_AWAIT(st);
+    const clio::run::u32 rc = st->GetReturnCode();
+    // A lost node holds no change this container can still commit.
+    ok = rc == 0 || clio::cte::core::IsNodeLostRc(rc);
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

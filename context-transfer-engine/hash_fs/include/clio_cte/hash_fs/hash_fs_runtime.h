@@ -507,6 +507,11 @@ class Runtime : public clio::run::Container {
     /** Write handles from two containers met while it was open: every write
      *  open until the last write handle closes is reported multi-writer. */
     bool shared_writes_ = false;
+    /** Directories whose block changes removed this inode's names since it
+     *  was loaded (deduplicated). Its purge waits until those changes are
+     *  committed: a purge committed ahead of the name's removal leaves the
+     *  name, after a reboot, on an emptied inode (#1657). Not persisted. */
+    std::vector<clio::run::u64> unlinked_from_;
     /** The last write session (write handles open, from the first to the
      *  last close) had writers on two containers at once. Kept after the
      *  close so a read open can be told the file is a shared-file output
@@ -900,6 +905,9 @@ class Runtime : public clio::run::Container {
      *  and the purge can go to the owning containers only. False means
      *  "unknown": the purge goes to every container. */
     bool extent_known_ = false;
+    /** Directories whose block changes removed the inode's names: the
+     *  purge runs only once those changes are committed (#1657). */
+    std::vector<clio::run::u64> dirs_;
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
@@ -2057,6 +2065,17 @@ class Runtime : public clio::run::Container {
   /** Drain queued purges (periodic ShardOp body). */
   clio::run::TaskResume PurgeDrain();
   /**
+   * Commit the directory block changes that removed the names of the inodes
+   * in `work` (#1657): a SyncTag of each such directory, through the
+   * metadata chain, on every core container. A reboot keeps only committed
+   * records, so a purge must never be committed ahead of the change that
+   * removed the name.
+   * @param work the purge batch
+   * @param ok false when a sync failed: the batch must wait
+   */
+  clio::run::TaskResume CommitNameRemovals(const std::vector<PurgeItem> &work,
+                                           bool &ok);
+  /**
    * Merge a file's staged appends (origin): seal its generation, reserve
    * its range at the owner (IdentifyRange), write the bytes into the file's
    * pages, commit, and drop the staging blob.
@@ -2745,10 +2764,14 @@ class Runtime : public clio::run::Container {
    *        it); empty for a link that had no name of its own
    * @param ver when not null, receives the name version of the change
    *        (NameVersionOf the owner's reply)
+   * @param dir packed id of the directory whose block change removed the
+   *        name (0: none). The inode's purge waits for that change to be
+   *        committed (#1657).
    */
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
                                     const std::string &name,
-                                    clio::run::u64 *ver = nullptr);
+                                    clio::run::u64 *ver = nullptr,
+                                    clio::run::u64 dir = 0);
 
   /** One reserved append range of a file this container owns. */
   struct AppendRange {

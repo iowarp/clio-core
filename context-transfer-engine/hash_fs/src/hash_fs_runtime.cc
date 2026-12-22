@@ -452,10 +452,12 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
                                            const std::string &name,
-                                           clio::run::u64 *ver) {
+                                           clio::run::u64 *ver,
+                                           clio::run::u64 dir) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
   r.id_ = packed;
+  r.dir_id_ = dir;
   r.str_ = name;
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
@@ -2079,7 +2081,7 @@ clio::run::TaskResume Runtime::UnlinkName(
   // at its last close if still open).
   const unsigned long long ev_n0 = ev::Now();
   clio::run::u64 ver = 0;
-  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver));
+  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver, parent));
   const unsigned long long ev_n1 = ev::Now();
   // The owner's link change orders this removal after every earlier change
   // of the name, whichever container sent that (#1519).
@@ -2182,7 +2184,7 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
   //    name under the version the owner's link change gives (#1519).
   if (rc == 0) {
     clio::run::u64 ver = 0;
-    CLIO_CO_AWAIT(UnlinkInode(dir, std::string(), &ver));
+    CLIO_CO_AWAIT(UnlinkInode(dir, std::string(), &ver, parent));
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(dir),
                 FsTagName(fr.str_, dir), std::string(), ver);
     KickNameFlush();
@@ -2261,7 +2263,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
   clio::run::u64 victim_ver = 0;
   if (!same && ir.old_id_ != 0) {
     // The replaced destination.
-    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver));
+    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver, dp));
   }
   if (!same) {
     // ONE name change for the whole move (the per-home steps publish none),
@@ -2343,7 +2345,7 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
     clio::run::u64 victim_ver = 0;
     if (victim != 0) {
       CLIO_CO_AWAIT(DropTable(victim));
-      CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver));
+      CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver, dp));
     }
     if (victim != 0) {
       PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
