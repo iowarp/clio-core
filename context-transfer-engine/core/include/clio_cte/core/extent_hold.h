@@ -83,10 +83,11 @@ class ExtentHold {
 
   /**
    * Take every block held so far, to free it after a sync that starts now.
-   * They still count in Bytes().
+   * They still count in Bytes(). Every Take() is matched by one Done().
    * @return the blocks
    */
   Plan Take() {
+    releasing_.fetch_add(1);
     std::lock_guard<std::mutex> lk(mu_);
     Plan out;
     out.swap(held_);
@@ -112,6 +113,15 @@ class ExtentHold {
     bytes_.fetch_sub(bytes, std::memory_order_relaxed);
   }
 
+  /**
+   * Note that what a Take() returned is freed, or was put back. An
+   * allocation that failed before this may succeed now.
+   */
+  void Done() {
+    released_.fetch_add(1);
+    releasing_.fetch_sub(1);
+  }
+
   /** @return bytes held, including those a running sync has taken */
   clio::run::u64 Bytes() const {
     return bytes_.load(std::memory_order_relaxed);
@@ -120,6 +130,8 @@ class ExtentHold {
   std::atomic<bool> sync_requested_{false};  ///< the limit started a sync
   std::atomic<bool> reclaiming_{false};      ///< a ReclaimHeld runs
   std::atomic<clio::run::u64> reclaims_{0};  ///< ReclaimHeld syncs begun
+  std::atomic<clio::run::u64> released_{0};  ///< Done() calls so far
+  std::atomic<int> releasing_{0};            ///< Take() calls not Done()
 
  private:
   /** Append blocks to their pool's list (mu_ held). */

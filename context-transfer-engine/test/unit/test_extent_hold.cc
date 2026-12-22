@@ -285,6 +285,53 @@ void PhaseChurn() {
 }
 
 /**
+ * Child: fill the tier, delete it all (held), then put 8 blobs at once.
+ * The daemon runs with CLIO_TEST_RECLAIM_RACE: the first put to find no
+ * space reclaims slowly, and the others fail inside that reclaim and look
+ * again only once it has freed everything, when nothing is held. Each must
+ * still retry and succeed.
+ */
+void PhaseReclaimRace() {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  clio::cte::core::Tag tag(kTag);
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x44, kBlobBytes);
+  auto put = [&](const std::string &name) {
+    return tag.AsyncPutBlob(name, buf.shm_.template Cast<void>(), kBlobBytes,
+                            0, 1.0f);
+  };
+  int filled = 0;
+  while (filled < 2 * static_cast<int>(kTierBytes / kBlobBytes)) {
+    auto p = put("fill_" + std::to_string(filled));
+    p.Wait();
+    if (p->GetReturnCode() != 0) break;
+    ++filled;
+  }
+  constexpr int kInFlight = 8;
+  REQUIRE(filled >= kInFlight);
+  for (int i = 0; i < filled; ++i) {
+    auto d = cte->AsyncDelBlob(tag.GetTagId(), "fill_" + std::to_string(i));
+    d.Wait();
+    REQUIRE(d->GetReturnCode() == 0);
+  }
+  std::vector<clio::run::Future<clio::cte::core::PutBlobTask>> puts;
+  for (int i = 0; i < kInFlight; ++i) {
+    puts.push_back(put("race_" + std::to_string(i)));
+  }
+  int failed = 0;
+  for (auto &p : puts) {
+    p.Wait();
+    if (p->GetReturnCode() != 0) ++failed;
+  }
+  std::printf("RECLAIM-RACE filled=%d failed=%d of %d\n", filled, failed,
+              kInFlight);
+  ipc->FreeBuffer(buf);
+  REQUIRE(failed == 0);
+}
+
+/**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
  * @param n operations
@@ -478,6 +525,7 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "lost_reuse") PhaseLost(false);
   if (phase == "kept") PhaseKept();
   if (phase == "churn") PhaseChurn();
+  if (phase == "reclaim_race") PhaseReclaimRace();
   if (phase == "rate") PhaseRate();
 }
 
@@ -511,6 +559,40 @@ TEST_CASE("extent hold: allocations release held space on demand",
     server.Kill();
   }
   fs::remove_all(work);
+}
+
+/**
+ * Run the reclaim race phase on a fresh daemon.
+ * @param control the hook that restores the old retry rule, or empty
+ * @return the phase's exit code
+ */
+int RunReclaimRace(const char *control) {
+  const fs::path work = Prepare();
+  ctp::SystemInfo::Setenv("CLIO_TEST_RECLAIM_RACE", "1", 1);
+  if (control != nullptr) ctp::SystemInfo::Setenv(control, "1", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    rc = RunPhase("reclaim_race", work);
+    server.Kill();
+  }
+  if (control != nullptr) ctp::SystemInfo::Unsetenv(control);
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_RECLAIM_RACE");
+  fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("extent hold: an allocation that failed during a reclaim retries",
+          "[extent_hold]") {
+  REQUIRE(RunReclaimRace(nullptr) == 0);
+}
+
+TEST_CASE("extent hold: the reclaim race check fails without the retry",
+          "[extent_hold]") {
+  // The control: retrying only while bytes are held (as before) leaves the
+  // puts that failed inside the reclaim with no space.
+  REQUIRE(RunReclaimRace("CLIO_TEST_NO_ALLOC_RETRY") != 0);
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

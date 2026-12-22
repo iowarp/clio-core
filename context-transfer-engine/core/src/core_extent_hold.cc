@@ -59,6 +59,33 @@ struct FlagGuard {
   ~FlagGuard() { flag_.store(false, std::memory_order_release); }
 };
 
+/** Matches an ExtentHold::Take() with its Done(), however the scope ends. */
+struct ReleaseGuard {
+  ExtentHold &hold_;  ///< the hold whose Take() this matches
+  ~ReleaseGuard() { hold_.Done(); }
+};
+
+/** Test hook (CLIO_TEST_RECLAIM_RACE): widen the window in which an
+ *  allocation fails while another one's reclaim frees the space.
+ *  @return whether it is on */
+bool ReclaimRaceHook() {
+  static const bool on =
+      !ctp::SystemInfo::Getenv("CLIO_TEST_RECLAIM_RACE").empty();
+  return on;
+}
+
+/** Test hook, the control of the reclaim race test (CLIO_TEST_NO_ALLOC_RETRY):
+ *  a failed allocation retries only if bytes are still held, as before.
+ *  @return whether it is on */
+bool NoAllocRetryHook() {
+  static const bool on =
+      !ctp::SystemInfo::Getenv("CLIO_TEST_NO_ALLOC_RETRY").empty();
+  return on;
+}
+
+/** How long the reclaim race hook stalls a reclaim, in microseconds. */
+constexpr double kReclaimRaceStallUs = 200000.0;
+
 /** Test hook, the control of the crash tests: CLIO_TEST_NO_EXTENT_HOLD frees
  *  at once and takes the allocator log as it is after a restart, as before
  *  #1605. @return whether the hold is on */
@@ -118,6 +145,7 @@ clio::run::TaskResume Runtime::SyncLogsReleaseHeld(bool offload, bool &ok) {
     // Taken before the sync: the records that drop these are in the WAL files
     // now, so this sync covers them. Later ones wait for the next.
     const ExtentHold::Plan plan = extent_hold_.Take();
+    ReleaseGuard release_guard{extent_hold_};
     extent_hold_.sync_requested_.store(false);
     if (offload) {
       CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, ok));
@@ -161,13 +189,23 @@ clio::run::TaskResume Runtime::ReclaimHeld() {
   if (extent_hold_.Bytes() == 0) CLIO_CO_RETURN;
   {
     const clio::run::u64 seen = extent_hold_.reclaims_.load();
+    const clio::run::u64 released = extent_hold_.released_.load();
     while (extent_hold_.reclaiming_.exchange(true)) {
       CLIO_CO_AWAIT(clio::run::yield(kReclaimPollUs));
     }
     FlagGuard guard{extent_hold_.reclaiming_};
     // One that began after this call did has taken what was held then.
     if (extent_hold_.reclaims_.load() != seen) CLIO_CO_RETURN;
+    // A release another path started (a commit round, FlushMetadata) may be
+    // freeing the space now: wait for it rather than take an empty plan.
+    while (extent_hold_.releasing_.load() > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kReclaimPollUs));
+    }
+    if (extent_hold_.released_.load() != released) CLIO_CO_RETURN;
     extent_hold_.reclaims_.fetch_add(1);
+    if (ReclaimRaceHook()) {
+      CLIO_CO_AWAIT(clio::run::yield(kReclaimRaceStallUs));
+    }
     // Allocations before the WAL that names them (#1466).
     clio::run::u32 alloc_rc = 0;
     CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
@@ -186,8 +224,20 @@ clio::run::TaskResume Runtime::AllocateFromTarget(
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
+  // A release that completes after this try began may have freed the space
+  // even if nothing is held any more by the time the try fails: retry then
+  // too, not only while bytes are held.
+  const clio::run::u64 released = extent_hold_.released_.load();
   CLIO_CO_AWAIT(TryAllocateFromTarget(target_info, size, out_blocks, success));
-  if (!success && extent_hold_.Bytes() > 0) {
+  if (!success && ReclaimRaceHook()) {
+    // Fail inside another's reclaim and look only after it has settled.
+    while (extent_hold_.reclaiming_.load()) {
+      CLIO_CO_AWAIT(clio::run::yield(kReclaimPollUs));
+    }
+  }
+  const bool freed_since = !NoAllocRetryHook() &&
+                           extent_hold_.released_.load() != released;
+  if (!success && (extent_hold_.Bytes() > 0 || freed_since)) {
     CLIO_CO_AWAIT(ReclaimHeld());
     out_blocks.clear();
     CLIO_CO_AWAIT(
