@@ -166,9 +166,47 @@ bool ConfigManager::ClientInit() {
     conf_dir_ = ctp::SystemInfo::GetMemfdDir();
   }
   ApplyEnvOverrides();
+  ResolveIdleSpin();
 
   is_initialized_ = true;
   return true;
+}
+
+void ConfigManager::ResolveIdleSpin() {
+  std::string mode = idle_spin_mode_;
+  if (const char *env = clio::run::env::GetCompat("IDLE_SPIN")) {
+    if (*env != '\0') mode = env;
+  }
+  if (mode == "on" || mode == "1") {
+    idle_spin_ = IdleSpinMode::kOn;
+  } else if (mode == "off" || mode == "0") {
+    idle_spin_ = IdleSpinMode::kOff;
+  } else {
+    idle_spin_ = IdleSpinMode::kAuto;
+  }
+  usable_cpus_ = static_cast<u32>(ctp::SystemInfo::GetUsableCpuCount());
+  if (!IdleSpin(num_threads_)) {
+    HLOG(kInfo, "Idle workers park instead of spinning ({} workers, {} "
+         "usable CPUs, idle_spin {})", num_threads_, usable_cpus_, mode);
+  }
+}
+
+bool ConfigManager::IdleSpin(size_t workers) const {
+  switch (idle_spin_) {
+    case IdleSpinMode::kOn:
+      return true;
+    case IdleSpinMode::kOff:
+      return false;
+    case IdleSpinMode::kAuto:
+    default:
+      // A polling worker yields its core, but a yield does not hand the core
+      // to a thread that is about to wake (a client's reply, a worker whose
+      // task just completed), so workers that outnumber the cores make every
+      // round trip wait out the scheduler's slices: 3.5x slower on 2 CPUs,
+      // 80x on one (#1652). Spin only when each worker has a core and one is
+      // left for clients.
+      return usable_cpus_ > workers;
+  }
 }
 
 void ConfigManager::ApplyEnvOverrides() {
@@ -485,6 +523,7 @@ void ConfigManager::LoadDefault() {
   // 50 ms -> 226; the wait for a worker fell from 119 us to 29 us). An
   // idle daemon still parks 50 ms after its last task.
   first_busy_wait_ = 50000;            // 50000us busy wait
+  idle_spin_mode_ = "auto";            // spin only with spare cores (#1652)
   max_sleep_ = 50000;                  // 50000us (50ms) maximum sleep
 
   // Set default task load prediction model learning rate
@@ -528,6 +567,9 @@ void ConfigManager::ParseYAML(YAML::Node &yaml_conf) {
     }
     if (runtime["first_busy_wait"]) {
       first_busy_wait_ = runtime["first_busy_wait"].as<u32>();
+    }
+    if (runtime["idle_spin"]) {
+      idle_spin_mode_ = runtime["idle_spin"].as<std::string>();
     }
     // Longest a parked worker sleeps before re-polling its lanes (us): the
     // bound on a missed wakeup (see Worker::SuspendMe).
