@@ -99,6 +99,8 @@ constexpr double kSlowBlockOpS = 10.0;
 constexpr int kHomeFailoverWaitS = 15;
 /** Pause between those attempts (us). */
 constexpr double kHomeFailoverPollUs = 250000.0;
+/** Poll interval while a block's home answers kFsRedirect (us). */
+constexpr double kRedirectPollUs = 50000.0;
 
 /** Encode a list of block indices. */
 std::string EncIndices(const std::vector<clio::run::u32> &v) {
@@ -405,6 +407,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
   rc = 0;
   out.reset();
   auto wait_t0 = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point redirect_t0{};  // first kFsRedirect
   double next_report_s = kSlowBlockOpS;
   if (NumContainers() > 1) {
     const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
@@ -530,10 +533,20 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       }
     }
     InstallLoadedBlock(key, slot, lrc, &out);
-    if (lrc == kFsRedirect && attempt < 50) {
-      // The home and this node disagree about membership for a moment.
-      CLIO_CO_AWAIT(clio::run::yield(1000.0));
-      continue;
+    if (lrc == kFsRedirect) {
+      // The home and this node disagree about membership. Usually for a
+      // moment; but a stand-in that has not declared the home dead yet
+      // answers this until it does (it probes the home when asked, see
+      // SuspectHome), so wait for that as for a failover (#1642).
+      const auto now = std::chrono::steady_clock::now();
+      if (redirect_t0 == std::chrono::steady_clock::time_point()) {
+        redirect_t0 = now;
+      }
+      if (now - redirect_t0 < std::chrono::seconds(kHomeFailoverWaitS)) {
+        CLIO_CO_AWAIT(clio::run::yield(attempt < 50 ? 1000.0
+                                                    : kRedirectPollUs));
+        continue;
+      }
     }
     if (!mine && lrc == EIO && BlockHome(dir, k) != home && attempt < 3) {
       // The home died while it was asked, and failover has since moved the
@@ -836,6 +849,7 @@ clio::run::TaskResume Runtime::ServeBlockFetch(const FsReq &req,
                                                FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   if (BlockHome(req.dir_id_, req.block_) != container_id_) {
+    SuspectHome(BlockHome(req.dir_id_, req.block_));
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
@@ -866,6 +880,19 @@ clio::run::TaskResume Runtime::ServeBlockFetch(const FsReq &req,
   resp.str_ = EncodeTableBlock(slot->blk_, false);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::SuspectHome(clio::run::u32 home) {
+  if (home == container_id_ || NumContainers() <= 1) return;
+  auto *pm = CLIO_POOL_MANAGER;
+  const clio::run::u32 node = pm->GetContainerNodeId(pool_id_, home);
+  // A peer sent this container work that `home` serves in this node's view:
+  // the peer holds `home` dead and this container as its stand-in. Nothing
+  // else may make this node look: if `home` sent nothing here since this
+  // node started, the idle probes skip it, and this container would answer
+  // kFsRedirect for as long as it stays down (#1642). Report it unreachable
+  // so the next idle-probe pass probes it; a live home just answers.
+  CLIO_IPC->NoteSendFailure(node);
 }
 
 void Runtime::WatchMembership() {
@@ -1672,6 +1699,7 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
                                            const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   if (BlockHome(req.dir_id_, req.block_) != container_id_) {
+    SuspectHome(BlockHome(req.dir_id_, req.block_));
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
@@ -1887,6 +1915,7 @@ clio::run::TaskResume Runtime::InstallBlock(const FsReq &req, FsResp &resp) {
     CLIO_CO_RETURN;
   }
   if (BlockHome(slot->blk_.dir_, slot->blk_.index_) != container_id_) {
+    SuspectHome(BlockHome(slot->blk_.dir_, slot->blk_.index_));
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
@@ -1912,6 +1941,7 @@ clio::run::TaskResume Runtime::InstallBlock(const FsReq &req, FsResp &resp) {
 clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   if (BlockHome(req.dir_id_, 0) != container_id_) {
+    SuspectHome(BlockHome(req.dir_id_, 0));
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
@@ -1948,6 +1978,7 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
 clio::run::TaskResume Runtime::SealBlock(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   if (BlockHome(req.dir_id_, req.block_) != container_id_) {
+    SuspectHome(BlockHome(req.dir_id_, req.block_));
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
