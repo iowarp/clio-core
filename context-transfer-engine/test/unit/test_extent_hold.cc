@@ -429,6 +429,34 @@ void PhaseFreshCheck() {
   REQUIRE(foreign == 0);
 }
 
+/** Child: concurrent fsyncs while every device sync fails (the daemon's
+ *  CLIO_TEST_FAIL_DEVICE_SYNC flag file exists), then one after it is gone.
+ *  Every fsync a failed round covered must fail; none may report success. */
+void PhaseSyncFail() {
+  BlobIo io;
+  REQUIRE(io.Put(FreshName(0), 0x22) == 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  const std::string flag = ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  REQUIRE(!flag.empty());
+  { std::ofstream(flag) << "1"; }
+  // Rounds run one at a time and each failing one takes 300 ms: most of
+  // these wait behind another's round, and share one.
+  std::vector<clio::run::Future<clio::cte::core::SyncTagTask>> syncs;
+  for (int i = 0; i < 6; ++i) syncs.push_back(cte->AsyncSyncTag(io.Id()));
+  int failed = 0;
+  for (auto &s : syncs) {
+    s.Wait();
+    if (s->GetReturnCode() != 0) ++failed;
+  }
+  std::printf("SYNC-FAIL failed=%d of 6\n", failed);
+  REQUIRE(failed == 6);
+  fs::remove(flag);
+  // The next fsync starts a fresh round, and it succeeds.
+  auto ok = cte->AsyncSyncTag(io.Id());
+  ok.Wait();
+  REQUIRE(ok->GetReturnCode() == 0);
+}
+
 /**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
@@ -690,6 +718,7 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
+  if (phase == "sync_fail") PhaseSyncFail();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -725,6 +754,21 @@ TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
   // deleted blobs' bytes: the check above must be able to see that.
   REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
   REQUIRE(RunCommitCut("CLIO_TEST_OLD_FORMAT") != 0);
+}
+
+TEST_CASE("extent hold: fsyncs that share a failed commit round all fail",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  ctp::SystemInfo::Setenv("CLIO_TEST_FAIL_DEVICE_SYNC",
+                          (work / "fail_sync").string().c_str(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("sync_fail", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  fs::remove_all(work);
 }
 
 TEST_CASE("extent hold: allocations release held space on demand",

@@ -57,6 +57,7 @@
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/extent_hold.h>
+#include <clio_cte/core/group_commit.h>
 #include <clio_cte/core/core_tasks.h>
 #include <clio_cte/core/shm_metadata_cache.h>
 #include <clio_cte/core/transaction_log.h>
@@ -397,12 +398,25 @@ public:
    * A commit round (#1615): take the cut, sync every device, flush the
    * allocation logs, append a commit marker to each shard and sync the WAL.
    * After a power loss replay keeps exactly the records such a round
-   * covered.
+   * covered. Group commit: concurrent callers share rounds. A caller is
+   * covered by the first round that starts after it arrives (a round
+   * already running may have taken its cut before the caller's records),
+   * so at most one round runs at a time and one round serves every caller
+   * that arrived while the previous one ran.
    * @param synced receives how many devices were synced
    * @param rc receives 0 or kSyncIoRc
    */
   clio::run::TaskResume CommitRound(clio::run::u64 &synced,
                                     clio::run::u32 &rc);
+
+  /**
+   * Run one commit round as described at CommitRound, for every caller the
+   * group commit gathered (called by the round's leader only).
+   * @param synced receives how many devices were synced
+   * @param rc receives 0 or kSyncIoRc
+   */
+  clio::run::TaskResume RunCommitRound(clio::run::u64 &synced,
+                                       clio::run::u32 &rc);
 
   /**
    * Make the allocator log of every non-volatile plain-bdev target durable
@@ -1944,6 +1958,9 @@ private:
 
   /** Freed blocks that wait for a WAL sync (#1605). */
   ExtentHold extent_hold_;
+
+  /** Concurrent fsyncs share commit rounds (CommitRound). */
+  GroupCommit group_commit_;
 
   /** RuntimeManager stop-hook id (0 = none registered). */
   clio::run::u64 stop_hook_id_ = 0;

@@ -187,6 +187,8 @@ void TestKillPoint(const char *point) {
 }
 /** Poll period (us) of a task waiting for RunOffWorker's helper thread. */
 constexpr double kOffWorkerPollUs = 1000.0;
+/** How often a caller waiting for a group commit round checks it (us). */
+constexpr double kCommitWaitPollUs = 50.0;
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -8528,6 +8530,17 @@ clio::run::TaskResume Runtime::SyncAllDevices(clio::run::u64 &synced,
     if (f->GetReturnCode() != 0) rc = 1;
     ++synced;
   }
+  {
+    // Test hook: while the file CLIO_TEST_FAIL_DEVICE_SYNC names exists,
+    // every device sync fails, slowly (300 ms), so that concurrent fsyncs
+    // pile up behind a failing round.
+    static const std::string fail_flag =
+        ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+    if (!fail_flag.empty() && std::filesystem::exists(fail_flag)) {
+      CLIO_CO_AWAIT(clio::run::yield(300000.0));
+      rc = 1;
+    }
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -8548,6 +8561,42 @@ clio::run::u64 Runtime::TakeCommitCut() {
 
 clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
                                            clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // The first round to start after this call covers it (GroupCommit).
+    const clio::run::u64 need = group_commit_.Arrive();
+    while (true) {
+      const GroupCommit::Step step = group_commit_.Poll(need, rc, synced);
+      if (step == GroupCommit::Step::kDone) break;
+      if (step == GroupCommit::Step::kWait) {
+        CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
+        continue;
+      }
+      // Leading. If this coroutine is destroyed mid-round, the guard gives
+      // the round up so that the waiters lead a new one.
+      struct LeadGuard {
+        GroupCommit *gc;
+        bool finished = false;
+        ~LeadGuard() {
+          if (!finished) gc->Abandon();
+        }
+      } guard{&group_commit_};
+      clio::run::u64 round_synced = 0;
+      clio::run::u32 round_rc = 0;
+      CLIO_CO_AWAIT(RunCommitRound(round_synced, round_rc));
+      guard.finished = true;
+      group_commit_.Finish(round_rc, round_synced);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
+                                              clio::run::u32 &rc) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif

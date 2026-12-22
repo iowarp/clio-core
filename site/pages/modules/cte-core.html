@@ -402,7 +402,11 @@ pool its <code>next_pool_id</code> names.</p>
   after a reboot (the boot id in <code>&lt;metadata_log_path&gt;.boot</code>
   differs) replays only the records a marker covers, so the WAL never names
   data the devices did not keep. Records only the periodic flush synced are
-  dropped then: nothing promised them.</dd>
+  dropped then: nothing promised them. Concurrent fsyncs share rounds
+  (group commit): one round runs at a time, and an fsync is answered by the
+  first round that starts after it arrives. When a round's device sync
+  fails, every fsync it answers fails too, even if a later round
+  succeeds.</dd>
 </dl>
 
 <h2 id="wal4">Upgrading to the WAL4 format</h2>
