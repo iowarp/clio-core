@@ -247,6 +247,12 @@ class CommitLog {
     return RewriteLocked();
   }
 
+  /** @return whether Open() was called (the core writes a WAL) */
+  bool IsOpen() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !path_.empty();
+  }
+
   /** @return the cut of the last durable commit record (0 if none) */
   uint64_t LastCut() {
     std::lock_guard<std::mutex> lk(mu_);

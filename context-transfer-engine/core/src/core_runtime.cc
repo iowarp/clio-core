@@ -1041,18 +1041,12 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       tag_txn_logs_[i]->SetSeqCounter(&next_wal_seq_);
       tag_txn_logs_[i]->SetNewFileWal4(!wal3_store);
     }
-    // The commit file (#1615). Opening drops a torn tail, so every record
-    // appended from now on is visible to a replay.
-    if (!commit_log_.Open(CommitFilePath(), open_commit_cut_)) {
-      HLOG(kError, "WAL: cannot open the commit file {}; every fsync fails "
-           "until it can be written", CommitFilePath());
-    }
     // Seqs continue past the last cut: the records below it may be gone (a
     // snapshot truncated them, a reboot cut what followed), and a new record
     // with a seq below it would count as committed before a round covered
     // it.
-    if (commit_log_.LastCut() > next_wal_seq_.load()) {
-      next_wal_seq_.store(commit_log_.LastCut());
+    if (open_commit_cut_ > next_wal_seq_.load()) {
+      next_wal_seq_.store(open_commit_cut_);
     }
     // The shards exist for the container's whole life (writers index them
     // without a lock); only whether they write changes with the class.
@@ -1227,6 +1221,15 @@ void Runtime::ActivateWal() {
   // Before any record of this run: a power loss from here on is seen by
   // the next start as a reboot.
   RecordBootId();
+  // The commit file (#1615), like the boot id, only once the core writes a
+  // WAL: a volatile core creates nothing at metadata_log_path. Opened once;
+  // opening drops a torn tail, so every record appended from now on is
+  // visible to a replay.
+  if (!commit_log_.IsOpen() &&
+      !commit_log_.Open(CommitFilePath(), open_commit_cut_)) {
+    HLOG(kError, "WAL: cannot open the commit file {}; every fsync fails "
+         "until it can be written", CommitFilePath());
+  }
   for (auto &log : blob_txn_logs_) {
     if (log) log->Activate();
   }
