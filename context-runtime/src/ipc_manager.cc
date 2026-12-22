@@ -3135,6 +3135,70 @@ FullPtr<char> IpcManager::AllocateBuffer(size_t size) {
 #endif  // CTP_IS_HOST
 }
 
+namespace {
+
+/** The buffer one thread reuses (AcquireScratchBuffer). */
+struct ThreadScratch {
+  FullPtr<char> buf_ = FullPtr<char>::GetNull();  ///< kept buffer, or null
+  size_t cap_ = 0;     ///< its size
+  u64 gen_ = 0;        ///< runtime generation it was allocated under
+  bool out_ = false;   ///< handed out and not yet released
+  /** Free the kept buffer when the thread ends, if it is safe to. */
+  ~ThreadScratch() {
+    auto *ipc = CLIO_IPC;
+    if (buf_.IsNull() || out_ || ipc == nullptr) return;
+    if (ipc->GetConnectedGeneration() == gen_) ipc->FreeBuffer(buf_);
+  }
+};
+thread_local ThreadScratch t_scratch;
+
+}  // namespace
+
+FullPtr<char> IpcManager::AcquireScratchBuffer(size_t size) {
+#if CTP_IS_HOST
+  ThreadScratch &s = t_scratch;
+  if (size == 0 || size > kMaxScratchBuffer || s.out_) {
+    return AllocateBuffer(size);
+  }
+  const u64 gen = GetConnectedGeneration();
+  if (!s.buf_.IsNull() && s.gen_ != gen) {
+    // Allocated before the runtime was replaced: never reused, and not freed
+    // either (its allocator may no longer be this client's). One leaked
+    // buffer per thread per restart.
+    s.buf_ = FullPtr<char>::GetNull();
+  }
+  if (!s.buf_.IsNull() && s.cap_ < size) {
+    FreeBuffer(s.buf_);
+    s.buf_ = FullPtr<char>::GetNull();
+  }
+  if (s.buf_.IsNull()) {
+    size_t cap = 64 * 1024;
+    while (cap < size) cap <<= 1;
+    s.buf_ = AllocateBuffer(cap);
+    if (s.buf_.IsNull()) return AllocateBuffer(size);
+    s.cap_ = cap;
+    s.gen_ = gen;
+  }
+  s.out_ = true;
+  return s.buf_;
+#else
+  return AllocateBuffer(size);
+#endif
+}
+
+void IpcManager::ReleaseScratchBuffer(FullPtr<char> buf, bool done) {
+#if CTP_IS_HOST
+  if (buf.IsNull()) return;
+  ThreadScratch &s = t_scratch;
+  if (s.out_ && buf.ptr_ == s.buf_.ptr_) {
+    s.out_ = false;
+    if (!done) s.buf_ = FullPtr<char>::GetNull();  // retired: never reused
+    return;
+  }
+  if (done) FreeBuffer(buf);
+#endif
+}
+
 void IpcManager::FreeBuffer(FullPtr<char> buffer_ptr) {
 #if CTP_IS_HOST
   // HOST PATH: Check various allocators

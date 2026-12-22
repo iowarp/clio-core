@@ -806,6 +806,22 @@ class Client : public clio::run::ContainerClient {
       return 0;
     }
     const Context none;
+    if (UseScratch(size)) {
+      // A client stages through its thread's reused buffer rather than a
+      // fresh allocation per put (see IpcManager::AcquireScratchBuffer).
+      auto *ipc = CLIO_CPU_IPC;
+      ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
+      if (buf.IsNull()) return ENOMEM;
+      std::memcpy(buf.ptr_, src, size);
+      auto f = AsyncPutBlob(tag_id, blob_name, offset, size,
+                            ctp::ipc::ShmPtr<>(buf.shm_), score,
+                            ctx != nullptr ? *ctx : none,
+                            flags & ~kCtePutNewBlob, pool_query);
+      const bool done = f.Wait();
+      const clio::run::u32 rc = f->GetReturnCode();
+      ipc->ReleaseScratchBuffer(buf, done);
+      return rc;
+    }
     // The new-blob hint only means something to the cache segment.
     auto fut = AsyncPutBlob(tag_id, blob_name, offset, size, src, score,
                             ctx != nullptr ? *ctx : none,
@@ -815,6 +831,18 @@ class Client : public clio::run::ContainerClient {
     }
     fut.Wait();
     return fut->GetReturnCode();
+  }
+
+  /**
+   * Whether a synchronous put or get stages through the thread's scratch
+   * buffer: a client (not the runtime, which passes private memory) and a
+   * size the buffer is kept for.
+   * @param size bytes moved
+   * @return true to use AcquireScratchBuffer
+   */
+  static bool UseScratch(clio::run::u64 size) {
+    return !CLIO_RUNTIME_MANAGER->IsRuntime() &&
+           size <= clio::run::IpcManager::kMaxScratchBuffer;
   }
 
   /** Client retries of a put refused with kBusy before the task path. */
@@ -952,6 +980,21 @@ class Client : public clio::run::ContainerClient {
       return 0;
     }
     const Context none;
+    if (UseScratch(size)) {
+      // A client stages through its thread's reused buffer rather than a
+      // fresh allocation per get (see IpcManager::AcquireScratchBuffer).
+      auto *ipc = CLIO_CPU_IPC;
+      ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
+      if (buf.IsNull()) return ENOMEM;
+      auto f = AsyncGetBlob(tag_id, blob_name, offset, size, flags,
+                            ctp::ipc::ShmPtr<>(buf.shm_), pool_query,
+                            ctx != nullptr ? *ctx : none);
+      const bool done = f.Wait();
+      const clio::run::u32 rc = f->GetReturnCode();
+      if (rc == 0) std::memcpy(dst, buf.ptr_, size);
+      ipc->ReleaseScratchBuffer(buf, done);
+      return rc;
+    }
     auto fut = AsyncGetBlob(tag_id, blob_name, offset, size, flags, dst,
                             pool_query, ctx != nullptr ? *ctx : none);
     if (fut.get() == nullptr) {
