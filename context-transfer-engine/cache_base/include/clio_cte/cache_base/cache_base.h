@@ -208,6 +208,16 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
       clio::run::shared_ptr<clio::cte::core::DelBlobTask> &task);
   clio::run::TaskResume DelTag(
       clio::run::shared_ptr<clio::cte::core::DelTagTask> &task);
+  /**
+   * MultiDelTag (a filesystem's purge of deleted files, sent to each
+   * container): this container's copies of every listed tag are discarded
+   * first (dirty bytes die with the file, no later flush lands them), then
+   * the tags' shares are deleted on the persistent chain.
+   * @param task the task; tags_ lists the tags
+   * @return the coroutine resume handle
+   */
+  clio::run::TaskResume MultiDelTag(
+      clio::run::shared_ptr<clio::cte::core::MultiDelTagTask> &task);
   clio::run::TaskResume TruncateBlob(
       clio::run::shared_ptr<clio::cte::core::TruncateBlobTask> &task);
   clio::run::TaskResume MultiPutBlob(
@@ -220,6 +230,17 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *  (null tag: every copy), per the mode in posix_unlink_. */
   clio::run::TaskResume DropTagCopies(
       clio::run::shared_ptr<clio::cte::core::DelTagTask> &task);
+  /**
+   * Flush and/or drop this container's copies of one tag (null tag: every
+   * copy).
+   * @param tag the tag
+   * @param flush true: flush dirty copies before dropping them; false:
+   *        discard them
+   * @param first set to the first nonzero drop result (left 0 otherwise)
+   * @return the coroutine resume handle
+   */
+  clio::run::TaskResume DropCopiesOf(TagId tag, bool flush,
+                                     clio::run::u32 *first);
   /**
    * Every other core verb: flush the dirty data it must observe (the blob,
    * or the tag), drop copies a device-side write would make stale, then

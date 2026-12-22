@@ -46,6 +46,8 @@
  * the bytes are.
  */
 
+#include <iostream>
+
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_config.h>
@@ -935,6 +937,47 @@ TEST_CASE("Write-back fill trigger: a core full of dirty copies is flushed",
     const std::string name = "w" + std::to_string(i);
     REQUIRE(Get(kPersistentPool, tag, name, 0, kBlob) == vals[i]);
   }
+}
+
+TEST_CASE("Write-back: MultiDelTag drops the tag's cached copies",
+          "[cte][policy_cache][unlink]") {
+  // hash_fs deletes a file's pages with MultiDelTag(Local) on every node's
+  // cache container. Its copies must go with them: a clean one would hold
+  // volatile space, a dirty one would be flushed later under the dead tag.
+  Fixture();
+  const TagId tag = MakeTag("pc_unlink");
+  const std::string clean = Payload(64 * 1024, 'c');
+  const std::string dirty = Payload(64 * 1024, 'd');
+  REQUIRE(Put(kBackPool, tag, "clean", 0, clean) == 0);
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Put(kBackPool, tag, "dirty", 0, dirty) == 0);
+  REQUIRE(SizeOn(kVolatilePool, tag, "clean") == 64 * 1024);
+  REQUIRE(SizeOn(kVolatilePool, tag, "dirty") == 64 * 1024);
+  REQUIRE(SizeOn(kPersistentPool, tag, "dirty") == -1);
+  {
+    clio::cte::core::Client c(kBackPool);
+    auto f = c.AsyncMultiDelTag({tag}, clio::run::PoolQuery::Local());
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const long long vol_clean = SizeOn(kVolatilePool, tag, "clean");
+  const long long vol_dirty = SizeOn(kVolatilePool, tag, "dirty");
+  const clio::run::u32 frc = FlushCache(kBackPool);
+  const long long pers_dirty = SizeOn(kPersistentPool, tag, "dirty");
+  const long long pers_clean = SizeOn(kPersistentPool, tag, "clean");
+  const clio::run::u32 frc2 = FlushCache(kBackPool);
+  const long long vol_dirty2 = SizeOn(kVolatilePool, tag, "dirty");
+  std::cout << "unlink: after MultiDelTag volatile clean=" << vol_clean
+            << " dirty=" << vol_dirty << "; flush rc=" << frc
+            << " persistent dirty=" << pers_dirty << " clean=" << pers_clean
+            << "; second flush rc=" << frc2 << " volatile dirty=" << vol_dirty2
+            << std::endl;
+  REQUIRE(vol_clean == -1);   // clean copy dropped
+  REQUIRE(vol_dirty == -1);   // dirty copy dropped, not kept
+  REQUIRE(frc == 0);          // nothing left that fails to flush
+  REQUIRE(pers_dirty == -1);  // no orphan landed under the dead tag
+  REQUIRE(pers_clean == -1);
+  REQUIRE(frc2 == 0);
 }
 
 SIMPLE_TEST_MAIN()
