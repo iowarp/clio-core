@@ -908,6 +908,10 @@ TEST_CASE("extent hold: allocations release held space on demand",
  */
 int RunSnapRace(bool control) {
   const fs::path work = Prepare();
+  // Tiny, so each snapshot compacts the WAL: a blob only a lost snapshot
+  // recorded is then gone for good.
+  std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+      << "      transaction_log_capacity: 64b\n";
   ctp::SystemInfo::Setenv("CLIO_TEST_SNAPSHOT_PAUSE_MS", "3000", 1);
   if (control) ctp::SystemInfo::Setenv("CLIO_TEST_NO_SNAPSHOT_GUARD", "1", 1);
   int rc = -1;
