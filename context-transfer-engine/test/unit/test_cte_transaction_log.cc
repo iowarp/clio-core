@@ -1213,6 +1213,9 @@ TEST_CASE("TransactionLog - a writer mid-append holds the cut back",
   TxnRemove(pb);
 }
 
+/** Records each writer of the cut-gap test logs at most. */
+constexpr int kTxnCutWriterRecords = 20000;
+
 TEST_CASE("TransactionLog - every seq below a cut is in some shard",
           "[cte][txnlog][commit]") {
   // Writers log to two shards while rounds take cuts. After each cut, the
@@ -1233,8 +1236,14 @@ TEST_CASE("TransactionLog - every seq below a cut is in some shard",
   for (int w = 0; w < 4; ++w) {
     writers.emplace_back([&, w] {
       TransactionLog &log = (w % 2 == 0) ? a : b;
-      int i = 0;
-      while (!stop.load()) TxnLogTags(log, w * 1000000 + i++, 1);
+      // Bounded, and yielding between appends: a cut must not depend on the
+      // mutex being fair. macOS's is not: two writers re-taking a shard's
+      // lock in a tight loop starved the cut, which held the other shard's
+      // lock meanwhile, until the ctest timeout.
+      for (int i = 0; i < kTxnCutWriterRecords && !stop.load(); ++i) {
+        TxnLogTags(log, w * 1000000 + i, 1);
+        std::this_thread::yield();
+      }
     });
   }
   int checked = 0;
