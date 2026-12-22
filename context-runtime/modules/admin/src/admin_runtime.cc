@@ -2079,6 +2079,22 @@ void Runtime::ScanTaskProgress() {
   CLIO_IPC->GetRun2Run()->ReportOldRecvTasks();
 }
 
+/**
+ * Mark a federation dead and fail the tasks in flight to it.
+ * @param run2run The runtime's run-to-run IPC layer.
+ * @param fed_id The federation that stopped answering.
+ * @param silent_s How long it has been silent (s), for the log.
+ */
+static void DeclareFederationDead(clio::run::IpcManagerRun2Run *run2run,
+                                  clio::run::FederationId fed_id,
+                                  double silent_s) {
+  HLOG(kError,
+       "[Federation] federation {} has not answered a liveness probe for {} s",
+       fed_id, static_cast<clio::run::u32>(silent_s));
+  run2run->SetFederationDead(fed_id, true);
+  run2run->FailFederationInFlight(fed_id, clio::run::kFederationDeadRc);
+}
+
 void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
                               bool judge) {
   auto *ipc_manager = CLIO_IPC;
@@ -2095,6 +2111,17 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       // probes again.
       if (pp.future->GetReturnCode() == 0) {
         run2run->SetFederationDead(pp.fed_id, false);
+      } else if (judge && !run2run->IsFederationDead(pp.fed_id)) {
+        // A transport that reports a refused connection (plain sockets)
+        // fails each probe at once instead of leaving it pending, so no
+        // probe ever ages past the silence bound. The silence since the
+        // federation was last heard from is the verdict then (one never
+        // heard from is still coming up, not dead).
+        const clio::run::u64 heard_ns =
+            run2run->NsSinceFederationHeard(pp.fed_id);
+        if (heard_ns != ~clio::run::u64(0) && heard_ns / 1e9 >= silence_s) {
+          DeclareFederationDead(run2run, pp.fed_id, heard_ns / 1e9);
+        }
       }
       continue;
     }
@@ -2106,15 +2133,9 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       const double heard_s =
           run2run->NsSinceFederationHeard(pp.fed_id) / 1e9;
       if (silent_s >= silence_s && heard_s >= silence_s) {
-        HLOG(kError,
-             "[Federation] federation {} has not answered a liveness probe "
-             "for {} s",
-             pp.fed_id, static_cast<clio::run::u32>(silent_s));
-        run2run->SetFederationDead(pp.fed_id, true);
         // Also completes this probe (and any earlier one stuck in a queue
         // to the dead peer), so the next round can probe again.
-        run2run->FailFederationInFlight(pp.fed_id,
-                                        clio::run::kFederationDeadRc);
+        DeclareFederationDead(run2run, pp.fed_id, silent_s);
       }
     }
     if (keep != i) pending_fed_probes_[keep] = std::move(pp);

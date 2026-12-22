@@ -253,6 +253,16 @@ int PollRead(socket_t fd, int timeout_ms) {
   return WSAPoll(&pfd, 1, timeout_ms);
 }
 
+bool PeerClosed(socket_t fd) {
+  // Peer sockets are non-blocking, so a peek with no data pending returns
+  // WSAEWOULDBLOCK instead of waiting.
+  char c;
+  int n = ::recv(fd, &c, 1, MSG_PEEK);
+  if (n == 0) return true;
+  if (n == SOCKET_ERROR) return ::WSAGetLastError() != WSAEWOULDBLOCK;
+  return false;
+}
+
 int PollReadMulti(const socket_t* fds, int count, int timeout_ms) {
   WSAPOLLFD pfds[128];
   int n = count < 128 ? count : 128;
