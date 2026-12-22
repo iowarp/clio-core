@@ -546,6 +546,8 @@ def main():
     done = finished_tests(os.path.join(args.out, 'results.jsonl'))
     sel = [t for t in sel if t['name'] not in done]
   t_leg = time.time()
+  cfg = run_config(args)
+  log(f'START {len(hosts)} node(s) {cfg}')
 
   bin_dir = snapshot_bins(os.path.abspath(args.bin),
                           os.path.join(os.path.abspath(args.out), 'bin'))
@@ -593,7 +595,8 @@ def main():
               if stalls1[h] > stalls0.get(h, 0)}
       if grew:
         rec.setdefault('notes', []).append(f'worker stall warnings: {grew}')
-      log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) '
+      rec['config'] = cfg
+      log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) [{cfg}] '
           f'{rec.get("error", "")[:400]}')
       for n in rec['notes']:
         log(f'      note: {n}')
@@ -617,13 +620,30 @@ def main():
   return 0 if all(r['status'] in ('PASS', 'UNSUP') for r in results) else 1
 
 
+def run_config(args):
+  """Describe what a run exercises, for every result line and the summary.
+
+  A run's backend and peer transport are not visible in its results
+  otherwise, and a default-backend run was once read as hash_fs evidence.
+  @param args the parsed command line
+  @return e.g. 'backend=hash transport=zmq shm_cache=on'
+  """
+  transport = (os.environ.get('CLIO_SUITE_PASS_CLIO_PEER_TRANSPORT') or
+               os.environ.get('CLIO_PEER_TRANSPORT') or 'zmq')
+  shm = 'off' if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') == '0' \
+      else 'on'
+  return (f'backend={args.fs_backend} transport={transport} '
+          f'shm_cache={shm} replication={args.replication}')
+
+
 def write_summary(out, results, hosts, args):
   counts = {}
   for r in results:
     counts[r['status']] = counts.get(r['status'], 0) + 1
   with open(os.path.join(out, 'summary.md'), 'w') as f:
     f.write(f'# clio-fs suite: {len(hosts)} node(s), profile '
-            f'{args.profile}, attr_cache={args.attr_cache}\n\n')
+            f'{args.profile}, attr_cache={args.attr_cache}, '
+            f'{run_config(args)}\n\n')
     f.write(' '.join(f'**{k}** {v}' for k, v in sorted(counts.items())))
     f.write('\n\n| status | group | test | nodes | secs | detail |\n'
             '|---|---|---|---|---|---|\n')
