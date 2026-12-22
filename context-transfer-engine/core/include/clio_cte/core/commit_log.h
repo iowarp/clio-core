@@ -196,7 +196,9 @@ class CommitLog {
    */
   bool Append(uint64_t cut, const std::vector<CommitShardSeq> &shards) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (failed_ || path_.empty()) return false;
+    if (failed_) return false;
+    // Never opened: the core has no WAL, so there is nothing to commit.
+    if (path_.empty()) return true;
     if (cut <= last_cut_) return true;
     CommitRecord rec;
     rec.cut_ = cut;

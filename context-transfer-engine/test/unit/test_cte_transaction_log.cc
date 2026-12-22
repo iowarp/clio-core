@@ -1163,6 +1163,16 @@ static clio::run::u64 TxnTakeCut(std::vector<TransactionLog *> shards,
   return counter.load() + 1;
 }
 
+TEST_CASE("CommitLog - a core with no WAL commits every round",
+          "[cte][txnlog][commit]") {
+  // No metadata_log_path: the commit file is never opened. A round has no
+  // record to protect, so it must succeed, not fail every fsync with EIO.
+  CommitLog log;
+  REQUIRE(log.Append(5, {}));
+  REQUIRE(log.Append(9, {{0, 8}}));
+  REQUIRE(log.LastCut() == 0);
+}
+
 TEST_CASE("TransactionLog - a writer mid-append holds the cut back",
           "[cte][txnlog][commit]") {
   // A seq is allocated and its record appended under the shard's lock. A
