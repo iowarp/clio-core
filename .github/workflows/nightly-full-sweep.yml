@@ -36,6 +36,7 @@ concurrency:
 
 jobs:
   quarantined-tests:
+    if: false  # VERIFY BRANCH (#1652): macOS Intel only
     name: quarantined tests (flaky label)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -141,6 +142,7 @@ jobs:
         run: bash CI/report_flaky_tests.sh build/Testing/Temporary/LastTest.log "nightly quarantined"
 
   environment-drift:
+    if: false  # VERIFY BRANCH (#1652): macOS Intel only
     name: environment drift probe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -177,4 +179,4 @@ jobs:
     uses: ./.github/workflows/ci-macos.yml
     with:
       os: '["macos-15-intel"]'
-      ref: dev
+      ref: rt-oversub-spin-intel
