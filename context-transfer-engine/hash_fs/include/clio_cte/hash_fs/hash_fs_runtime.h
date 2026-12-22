@@ -2328,9 +2328,18 @@ class Runtime : public clio::run::Container {
    * @param fi the inode
    */
   void LogInode(const InodeState &fi);
-  /** Set once a non-volatile placement of an inode record failed but a RAM
-   *  one succeeded: the deployment has no persistent tier to put them on. */
+  /** Set once a non-volatile placement of metadata failed but a RAM one
+   *  succeeded, on a volume configured volatile (persistent_volume_ false):
+   *  later metadata puts ask for RAM first. Never set on a persistent volume,
+   *  where such a fallback would acknowledge metadata that a restart loses
+   *  (#1622). */
   bool inode_volatile_only_ = false;
+  /** The volume is configured to survive a restart: it has a namespace log
+   *  (metadata_log_path) or a separate metadata pool. Decided once, when the
+   *  container is created. On it, metadata no non-volatile tier accepts fails
+   *  the operation (ENOSPC on a full store, as on ext4) instead of going to
+   *  RAM behind a successful reply that no fsync could make durable. */
+  bool persistent_volume_ = false;
   /**
    * Store one inode record in its CTE tag (non-volatile tier first, RAM if
    * no tier accepts it).
