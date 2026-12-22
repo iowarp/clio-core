@@ -816,9 +816,9 @@ clio::run::TaskResume Runtime::SizeDrain() {
       // removed file the size has nowhere to go.
       const bool not_yet = rc == ENOENT && ns_view_.Ready() &&
                            ns_view_.HasInode(pending[j].key);
-      if (rc == 0 || (rc == ENOENT && !not_yet)) {
-        root->sizes_.Retire(pending[j].key, pending[j].end);
-      } else if (!not_yet) {
+      const bool reached = rc == 0 || (rc == ENOENT && !not_yet);
+      root->sizes_.Drained(pending[j].key, pending[j].end, reached);
+      if (!reached && !not_yet) {
         HLOG(kWarning, "filesystem: size drain of inode {} to {} failed "
              "(rc={}); retrying next period", pending[j].key, pending[j].end,
              rc);
