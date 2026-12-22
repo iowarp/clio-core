@@ -440,6 +440,13 @@ hash_fs; only stores written by dev or main builds are affected.</p>
   shards, and an older build then reads it in full (compat.py's step D
   reports this): that is expected, not a sign the store is safe to
   downgrade later.</li>
+  <li><b>Main builds.</b> main is behind dev: besides lacking WAL4, it
+  still has the journal rollback #1590 fixed on dev (a single_fs journal
+  with a gap is cut at the gap, silently losing every later fsynced
+  change). A main build is an "older build" in the sense above. Do not
+  move a store between dev and main builds in either direction until main
+  has caught up; a main build on a hash_fs store a dev build wrote is not
+  refused.</li>
   <li>A build refuses WAL shards of a newer format (pool creation fails with
   return code 40) instead of ignoring them.</li>
   <li><code>benchmarks/wal4_compat/compat.py</code> checks both directions
