@@ -1173,14 +1173,16 @@ bool Runtime::NextIsShmCache() {
 }
 
 clio::run::TaskResume Runtime::LandBufferedEverywhere(
-    clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes) {
+    clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes, int *rc) {
   CLIO_TASK_BODY_BEGIN
+  *rc = 0;
   if (!nodes.empty() && NextIsShmCache()) {
     namespace core = clio::cte::core;
     auto *ipc = CLIO_IPC;
     const clio::run::u32 n =
         std::max<clio::run::u32>(1, core::PoolContainers(next_pool_id_));
     std::vector<clio::run::Future<core::SyncTagTask>> futs;
+    std::vector<clio::run::u32> sent;
     for (clio::run::u32 c : nodes) {
       // A dead node's buffered writes died with it: nothing to land.
       if (c >= n || (n > 1 && !core::ContainerNodeAlive(next_pool_id_, c))) {
@@ -1192,15 +1194,22 @@ clio::run::TaskResume Runtime::LandBufferedEverywhere(
           tag);
       t->sync_flags_ |= core::kSyncLandOnly;
       futs.push_back(ipc->Send(t));
+      sent.push_back(c);
     }
-    for (auto &f : futs) {
-      CLIO_CO_AWAIT(f);
-      const clio::run::u32 rc = f->GetReturnCode();
-      if (rc != 0 && !core::IsNodeLostRc(rc)) {
-        HLOG(kWarning, "hash_fs: truncate of tag {}.{}: a node's buffered "
-             "writes did not land (rc={}); cutting anyway", tag.major_,
-             tag.minor_, rc);
+    for (size_t i = 0; i < futs.size(); ++i) {
+      CLIO_CO_AWAIT(futs[i]);
+      const clio::run::u32 frc = futs[i]->GetReturnCode();
+      if (frc == 0) continue;
+      // Lost with its node: its buffered writes are gone too. Still alive:
+      // a page written before the truncate may land after the cut.
+      if (core::IsNodeLostRc(frc) ||
+          !core::ContainerNodeAlive(next_pool_id_, sent[i])) {
+        continue;
       }
+      HLOG(kWarning, "hash_fs: truncate of tag {}.{}: node container {} "
+           "could not land its buffered writes (rc={}); the truncate fails",
+           tag.major_, tag.minor_, sent[i], frc);
+      *rc = EIO;
     }
   }
   CLIO_CO_RETURN;
@@ -1209,7 +1218,6 @@ clio::run::TaskResume Runtime::LandBufferedEverywhere(
 
 clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
                                             clio::run::u64 floor,
-                                            clio::run::u64 zero_end,
                                             clio::run::u64 end,
                                             clio::run::u64 *out) {
   CLIO_TASK_BODY_BEGIN
@@ -1241,10 +1249,9 @@ clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
       if (found || futs[i]->GetReturnCode() != 0) continue;
       const clio::run::u64 base = pages[i] * kFsPageSize;
       const clio::run::u64 e = base + futs[i]->size_;
-      // floor's own page holds the kept bytes and the shrink's zeros: only
-      // a blob reaching past both was written after the truncate.
-      const clio::run::u64 need =
-          pages[i] == lo ? std::max(floor, zero_end) : base;
+      // floor's own page holds the kept bytes (a shrink cut it back to
+      // them): only a blob reaching past them was written after it.
+      const clio::run::u64 need = pages[i] == lo ? floor : base;
       if (futs[i]->size_ != 0 && e > need) {
         *out = std::min(std::max(e, floor), end);
         found = true;
@@ -1264,14 +1271,12 @@ clio::run::TaskResume Runtime::FenceAdvance(
   // A raise must not slip between a truncate's generation bump and its cut:
   // pages it reports could still be cut after it raised the size.
   clio::run::u64 gen = 0;
-  clio::run::u64 zero_end = 0;
   for (;;) {
     {
       std::lock_guard<std::mutex> g(meta_mu_);
       if (fi->truncating_ == 0) {
         ++fi->advancing_;  // a truncate now waits for this raise
         gen = fi->shrink_gen_;
-        zero_end = fi->trunc_zero_end_;
         break;
       }
     }
@@ -1282,7 +1287,7 @@ clio::run::TaskResume Runtime::FenceAdvance(
   const clio::run::u64 cur = FileSize(*fi);
   if (task->size_ <= cur) CLIO_CO_RETURN;
   clio::run::u64 surv = cur;
-  CLIO_CO_AWAIT(SurvivingEnd(fi->tag_id_, cur, zero_end, task->size_, &surv));
+  CLIO_CO_AWAIT(SurvivingEnd(fi->tag_id_, cur, task->size_, &surv));
   if (surv < task->size_) {
     HLOG(kDebug, "hash_fs: inode {} raise to {} fenced at {} (a truncate "
          "came after the writer's generation)", task->tag_packed_,

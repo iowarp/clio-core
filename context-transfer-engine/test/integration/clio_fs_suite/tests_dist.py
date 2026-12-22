@@ -1267,6 +1267,32 @@ def t_trunc_fences_unpublished_end(ctx):
     for i in (a, b):
       expect(i, p, want2, f'round {rnd} after extending past the cut')
 
+  # Rounds 3/4: A cuts inside a page; then B writes a few bytes past the
+  # cut in that same page, and publishes them with fsync (3) or close (4).
+  # They were written after the truncate: they and the size stay.
+  for rnd, sync in ((3, True), (4, False)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    off = keep + 77
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=7, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'fpwrite', h=h, off=off, length=100, seed=8)
+    if sync:
+      ctx.ok(b, 'fsync', h=h)
+    else:
+      ctx.ok(b, 'close', h=h)
+    want = pattern(7, 0, keep) + bytes(off - keep) + pattern(8, off, 100)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == off + 100,
+                f'round {rnd}: node{i} sees size {st["size"]}, want '
+                f'{off + 100} (bytes written after the truncate, inside its '
+                f'page, were dropped)')
+      expect(i, p, want, f'round {rnd}')
+    if sync:
+      ctx.ok(b, 'close', h=h)
+
   # Round 2: B writes after the truncate, sparse (a hole, then data at
   # 10 MiB): its growth and bytes stay.
   p = ctx.p('tf2')
@@ -1283,3 +1309,39 @@ def t_trunc_fences_unpublished_end(ctx):
               f'round 2: node{i} sees size {st["size"]}, want {far + 1000} '
               f'(a write after the truncate lost its growth)')
     expect(i, p, want, 'round 2')
+
+
+@test('truncate_fails_when_writer_cannot_land', 'dist', min_nodes=2)
+def t_trunc_fails_when_writer_cannot_land(ctx):
+  """Issue #1662: before it cuts, a truncate has each node with a write
+  handle open on the file land the writes it buffered. A live node that
+  cannot (here held by a test hook) fails the truncate with EIO and leaves
+  the file as it was, since a page it lands later would survive the cut.
+  Once it can, the truncate succeeds."""
+  a, b = 0, 1
+  p = ctx.p('tfl')
+  size = 4 * MiB
+  ctx.ok(a, 'write_file', path=p, size=size, seed=11, fsync=True)
+  h = ctx.ok(b, 'open', path=p, flags='w')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=MiB, seed=12)
+  bh = ctx.hosts[b]
+  ctx.cl.hold_land(bh, True)
+  try:
+    t0 = time.time()
+    r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+    dt = time.time() - t0
+    ctx.metrics['failed_truncate_s'] = round(dt, 1)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'truncate while node{b} could not land its writes: want '
+              f'EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == size,
+              f'the failed truncate changed the size to {st["size"]}')
+  finally:
+    ctx.cl.hold_land(bh, False)
+  r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+  ctx.check(r['ok'], f'truncate after the hold was released: {r}')
+  ctx.ok(b, 'close', h=h)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == 1000, f'node{i} sees size {st["size"]}, want 1000')

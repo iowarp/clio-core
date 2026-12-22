@@ -542,10 +542,6 @@ class Runtime : public clio::run::Container {
      *  them before it sets the size (the check and the raise are one step
      *  as far as a truncate can tell). */
     clio::run::u32 advancing_ = 0;
-    /** End of the zeros the last shrink wrote into its boundary page
-     *  (InodeTruncate): that page's blob reaches at least this far with no
-     *  data written after the truncate. */
-    clio::run::u64 trunc_zero_end_ = 0;
   };
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
@@ -2061,8 +2057,9 @@ class Runtime : public clio::run::Container {
    * past their check, then land the page writes the file's writer nodes
    * buffered (LandBufferedEverywhere).
    * @param fi the inode
+   * @param rc out: 0, or EIO when a live writer node could not land them
    */
-  clio::run::TaskResume FenceTruncate(std::shared_ptr<InodeState> fi);
+  clio::run::TaskResume FenceTruncate(std::shared_ptr<InodeState> fi, int *rc);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**
@@ -2270,9 +2267,11 @@ class Runtime : public clio::run::Container {
    * its close; a dead node's died with it. Each node bounds its own wait.
    * @param tag the file's tag
    * @param nodes containers with write handles open (InodeState::write_nodes_)
+   * @param rc out: 0, or EIO when a node still alive could not land them
+   *        (the truncate must not cut: its late pages would survive)
    */
   clio::run::TaskResume LandBufferedEverywhere(
-      clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes);
+      clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes, int *rc);
   /**
    * The truncate fence of a size raise at the inode's home: when a truncate
    * came after the generation the writer saw, raise only as far as the
@@ -2289,15 +2288,14 @@ class Runtime : public clio::run::Container {
    * End of the data stored past `floor`, searched from `end` down (page
    * blob sizes at their owners).
    * @param tag the file's tag
-   * @param floor the file's size (nothing below it is searched)
-   * @param zero_end the zeros a shrink wrote in floor's page reach here
-   *        (that page counts only if its blob reaches past them)
+   * @param floor the file's size (nothing below it is searched; a shrink
+   *        cut floor's page back to it, so that page counts only if its
+   *        blob reaches past it)
    * @param end the highest end worth looking for
    * @param out receives the end found (floor when none)
    */
   clio::run::TaskResume SurvivingEnd(clio::cte::core::TagId tag,
                                      clio::run::u64 floor,
-                                     clio::run::u64 zero_end,
                                      clio::run::u64 end, clio::run::u64 *out);
   /** Random base of this container's shrink generations. */
   const clio::run::u64 shrink_gen_base_ = MakeShrinkGenBase();

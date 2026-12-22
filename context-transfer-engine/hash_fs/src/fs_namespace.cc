@@ -446,8 +446,14 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
         FsReq tr;
         tr.id_ = req.id_;
         tr.a_ = 0;
-        FsResp ignored;
-        CLIO_CO_AWAIT(InodeTruncate(tr, ignored));
+        FsResp tresp;
+        CLIO_CO_AWAIT(InodeTruncate(tr, tresp));
+        if (tresp.rc_ == EIO) {
+          // The truncate failed (e.g. a writer node could not land its
+          // writes, FenceTruncate): the open must not report it done.
+          rc = EIO;
+          break;
+        }
       }
       rc = InodeOpenLocal(req, resp);
       break;
@@ -707,7 +713,8 @@ static clio::cte::core::Context ModuleWriteContext() {
   return ctx;
 }
 
-clio::run::TaskResume Runtime::FenceTruncate(std::shared_ptr<InodeState> fi) {
+clio::run::TaskResume Runtime::FenceTruncate(std::shared_ptr<InodeState> fi,
+                                             int *rc) {
   CLIO_TASK_BODY_BEGIN
   // Fenced raises already past their check finish first.
   std::vector<clio::run::u32> writers;
@@ -723,7 +730,7 @@ clio::run::TaskResume Runtime::FenceTruncate(std::shared_ptr<InodeState> fi) {
   }
   // The nodes writing it land the page writes they buffered, so none
   // written before this truncate lands after the cut (and survives it).
-  CLIO_CO_AWAIT(LandBufferedEverywhere(fi->tag_id_, writers));
+  CLIO_CO_AWAIT(LandBufferedEverywhere(fi->tag_id_, writers, rc));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -754,10 +761,16 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     std::lock_guard<std::mutex> g(meta_mu_);
     ++fi->truncating_;
     fi->shrink_gen_ = NextShrinkGen();
-    fi->trunc_zero_end_ = 0;  // set below if this shrink writes zeros
   }
   TruncateMark mark{this, fi};
-  CLIO_CO_AWAIT(FenceTruncate(fi));
+  {
+    int frc = 0;
+    CLIO_CO_AWAIT(FenceTruncate(fi, &frc));
+    if (frc != 0) {
+      resp.rc_ = frc;  // nothing changed yet
+      CLIO_CO_RETURN;
+    }
+  }
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSet,
@@ -807,13 +820,10 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   if (new_size >= old_size) CLIO_CO_RETURN;
   // Shrink: physically ZERO the boundary page's surviving tail (a later
   // write past EOF re-extends over it; the old bytes must not reappear
-  // inside what is now a hole), then drop whole pages beyond it.
+  // inside what is now a hole), cut the page back to the new end, then drop
+  // whole pages beyond it.
   const clio::run::u64 page_tail_end =
       std::min(kFsPageSize, old_size - boundary_page * kFsPageSize);
-  {
-    std::lock_guard<std::mutex> g(meta_mu_);
-    fi->trunc_zero_end_ = boundary_page * kFsPageSize + page_tail_end;
-  }
   constexpr clio::run::u64 kZChunk = 64 * 1024;
   auto *ipc = CLIO_IPC;
   for (clio::run::u64 zoff = boundary_off; zoff < page_tail_end;) {
@@ -839,6 +849,22 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       CLIO_CO_RETURN;
     }
     zoff += zlen;
+  }
+  if (page_tail_end > boundary_off) {
+    // The zeros stay in the page's storage; its length goes back to the
+    // cut, so a blob that reaches past it holds bytes written after this
+    // truncate (FenceAdvance reads that from its size).
+    const std::string bname = std::to_string(boundary_page);
+    auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
+                                     PageQuery(tag, bname));
+    CLIO_CO_AWAIT(tb);
+    if (tb->GetReturnCode() != 0) {
+      HLOG(kWarning, "filesystem: cutting page {} of {} back to {} failed "
+           "rc={}", boundary_page, req.id_, boundary_off,
+           tb->GetReturnCode());
+      resp.rc_ = EIO;
+      CLIO_CO_RETURN;
+    }
   }
   // Pages up to the recorded end, then on while they exist (the recorded
   // end may trail stored pages; see above). Bounded probe past the end.

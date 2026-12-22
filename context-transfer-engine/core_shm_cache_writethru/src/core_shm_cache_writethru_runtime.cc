@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <sys/stat.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -498,10 +499,17 @@ clio::run::TaskResume Runtime::LandOnly(
     clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->SetReturnCode(0);
+  // Test hook: while the file CLIO_TEST_HOLD_LAND_FILE names exists, this
+  // node's buffered writes count as not landed.
+  static const char *const hold = std::getenv("CLIO_TEST_HOLD_LAND_FILE");
+  auto held = [] {
+    struct stat st;
+    return hold != nullptr && hold[0] != '\0' && ::stat(hold, &st) == 0;
+  };
   if (view_.Ready()) {
     const clio::run::u64 target = BarrierTarget();
     const double t0 = WallMs();
-    while (!view_.FlushedThrough(target)) {
+    while (held() || !view_.FlushedThrough(target)) {
       if (WallMs() - t0 > kLandBarrierMaxMs) {
         HLOG(kWarning, "shm cache {}: buffered writes did not land within "
              "{} ms (tag {}.{}); the truncate waiting on them goes ahead",
