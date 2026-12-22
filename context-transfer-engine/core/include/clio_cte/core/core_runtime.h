@@ -1274,6 +1274,9 @@ private:
    * is durable through the WAL, which every flush syncs.
    */
   std::atomic<bool> snapshot_dirty_{false};
+  /** A FlushMetadata holds this while it builds, publishes and compacts
+   *  against a snapshot: only one may at a time (#1666). */
+  std::atomic<bool> snapshot_busy_{false};
 
   /**
    * On a fresh start, delete this container's metadata snapshot and WAL

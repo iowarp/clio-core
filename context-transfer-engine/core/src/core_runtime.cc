@@ -185,6 +185,40 @@ void TestKillPoint(const char *point) {
   std::fflush(stderr);
   std::_Exit(137);
 }
+/**
+ * Test hook (#1666): CLIO_TEST_SNAPSHOT_PAUSE_MS=<ms> holds the first
+ * snapshot of this process for that long, just before its file is closed,
+ * so a second flush can run in the window.
+ * @return the pause in ms for this call (0: none)
+ */
+clio::run::u64 TestSnapshotPauseMs() {
+  static std::atomic<bool> used{false};
+  const char *e = std::getenv("CLIO_TEST_SNAPSHOT_PAUSE_MS");
+  if (e == nullptr || used.exchange(true)) return 0;
+  return std::strtoull(e, nullptr, 10);
+}
+/**
+ * Test hook (#1666): CLIO_TEST_NO_SNAPSHOT_GUARD=1 lets snapshots overlap,
+ * as before the guard (the control).
+ * @return true when the guard is off
+ */
+bool TestNoSnapshotGuard() {
+  static const bool off = [] {
+    const char *e = std::getenv("CLIO_TEST_NO_SNAPSHOT_GUARD");
+    return e != nullptr && e[0] == '1';
+  }();
+  return off;
+}
+/** How often a flush waiting for another's snapshot checks it (us). */
+constexpr double kSnapshotTurnPollUs = 1000.0;
+
+/** Releases the snapshot turn (#1666) on every way out of FlushMetadata. */
+struct SnapshotTurn {
+  std::atomic<bool> *busy = nullptr;
+  ~SnapshotTurn() {
+    if (busy != nullptr) busy->store(false, std::memory_order_release);
+  }
+};
 /** Poll period (us) of a task waiting for RunOffWorker's helper thread. */
 constexpr double kOffWorkerPollUs = 1000.0;
 /** How often a caller waiting for a group commit round checks it (us). */
@@ -7848,6 +7882,8 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
 
   // A failed WAL sync fails this flush, also when it ends early (#1443).
   clio::run::u32 wal_rc = 0;
+  // Held from taking the snapshot turn to the end of this flush (#1666).
+  SnapshotTurn turn;
   {
     // The WAL is what makes each change durable: sync it every period. The
     // full snapshot below is compaction -- it costs a pass over every blob,
@@ -7908,6 +7944,23 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     if (have_wal && task->IsPeriodic() && !must_compact && !unlogged_due) {
       task->return_code_ = wal_rc;
       CLIO_CO_RETURN;
+    }
+    // One snapshot at a time (#1666): every snapshot is built in the same
+    // temp file, and one that truncates it under another can let that other
+    // publish a mix of both and compact the WAL against it. The periodic
+    // flush skips its turn (the next period retries); a flush someone asked
+    // for waits, and reports its own snapshot's outcome.
+    if (!TestNoSnapshotGuard()) {
+      if (snapshot_busy_.exchange(true, std::memory_order_acq_rel)) {
+        if (task->IsPeriodic()) {
+          task->return_code_ = wal_rc;
+          CLIO_CO_RETURN;
+        }
+        while (snapshot_busy_.exchange(true, std::memory_order_acq_rel)) {
+          CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
+        }
+      }
+      turn.busy = &snapshot_busy_;
     }
     snapshot_dirty_.store(false);  // changes after this point set it again
     last_snapshot_ms_.store(now_ms);
@@ -8194,6 +8247,12 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
              "publishing snapshot {}", commit_rc, log_path);
         task->return_code_ = commit_rc;
         CLIO_CO_RETURN;
+      }
+    }
+    if (const clio::run::u64 pause_ms = TestSnapshotPauseMs()) {
+      const clio::run::u64 until = SteadyNowMs() + pause_ms;
+      while (SteadyNowMs() < until) {
+        CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
       }
     }
     ofs.close();

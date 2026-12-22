@@ -455,6 +455,49 @@ void PhaseShardCheck() {
   REQUIRE(back == 0);
 }
 
+/** Blobs each of the snapshot-race phases puts before each snapshot. */
+constexpr int kSnapRaceBlobs = 8;
+
+/** Child: start a snapshot that the daemon holds open (its first one,
+ *  CLIO_TEST_SNAPSHOT_PAUSE_MS), put more blobs, and snapshot again while
+ *  the first is still writing (#1666). */
+void PhaseSnapRace() {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    REQUIRE(io.Put("snap_a_" + std::to_string(i), 0x41) == 0);
+  }
+  auto first = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    REQUIRE(io.Put("snap_b_" + std::to_string(i), 0x42) == 0);
+  }
+  auto second = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  second.Wait();
+  first.Wait();
+  const clio::run::u32 rc1 = first->GetReturnCode();
+  const clio::run::u32 rc2 = second->GetReturnCode();
+  std::printf("SNAP-RACE first rc=%u second rc=%u\n", rc1, rc2);
+  REQUIRE(rc2 == 0);
+  // With the guard the second waits for the first, so both succeed.
+  if (ctp::SystemInfo::Getenv("CLIO_TEST_NO_SNAPSHOT_GUARD").empty()) {
+    REQUIRE(rc1 == 0);
+  }
+}
+
+/** Child: every blob the race phase put is back, with its bytes. */
+void PhaseSnapCheck() {
+  BlobIo io;
+  int missing = 0;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    if (!io.Holds("snap_a_" + std::to_string(i), 0x41)) ++missing;
+    if (!io.Holds("snap_b_" + std::to_string(i), 0x42)) ++missing;
+  }
+  std::printf("SNAP-CHECK missing blobs: %d of %d\n", missing,
+              2 * kSnapRaceBlobs);
+  REQUIRE(missing == 0);
+}
+
 /** Name of one of the blobs put after the last commit round. */
 std::string FreshName(int i) { return "fresh_" + std::to_string(i); }
 
@@ -846,6 +889,8 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "fresh_check") PhaseFreshCheck();
   if (phase == "sync_fail") PhaseSyncFail();
   if (phase == "sync_fail_nowal") PhaseSyncFailNoWal();
+  if (phase == "snap_race") PhaseSnapRace();
+  if (phase == "snap_check") PhaseSnapCheck();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -941,6 +986,52 @@ TEST_CASE("extent hold: allocations release held space on demand",
     server.Kill();
   }
   fs::remove_all(work);
+}
+
+/**
+ * Two snapshots at once, then a SIGKILL and a restart (#1666).
+ * @param control let the snapshots overlap, as before the guard
+ * @return the check phase's exit code
+ */
+int RunSnapRace(bool control) {
+  const fs::path work = Prepare();
+  // Tiny, so each snapshot compacts the WAL: a blob only a lost snapshot
+  // recorded is then gone for good.
+  std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+      << "      transaction_log_capacity: 64b\n";
+  ctp::SystemInfo::Setenv("CLIO_TEST_SNAPSHOT_PAUSE_MS", "3000", 1);
+  if (control) ctp::SystemInfo::Setenv("CLIO_TEST_NO_SNAPSHOT_GUARD", "1", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("snap_race", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SNAPSHOT_PAUSE_MS");
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("snap_check", work);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_SNAPSHOT_GUARD");
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("extent hold: snapshots taken at once both land, none lost",
+          "[extent_hold]") {
+  REQUIRE(RunSnapRace(false) == 0);
+}
+
+TEST_CASE("extent hold: overlapping snapshots lose blobs without the guard",
+          "[extent_hold]") {
+  // The control: both snapshots build in the same temp file; the second
+  // truncates it under the first, the first's close writes its bytes over
+  // the second's published snapshot, and the WAL the second compacted no
+  // longer holds the blobs that only the second recorded.
+  REQUIRE(RunSnapRace(true) != 0);
 }
 
 /**
