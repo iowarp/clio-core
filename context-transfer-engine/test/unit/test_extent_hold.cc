@@ -97,9 +97,10 @@ fs::path WorkDir() {
 /**
  * Write the runtime config.
  * @param work working directory
+ * @param wal give the core a WAL (metadata_log_path)
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool wal = true) {
   const std::string yaml = (work / "hold.yaml").generic_string();
   std::ofstream f(yaml);
   f << "compose:\n"
@@ -114,9 +115,12 @@ std::string WriteConfig(const fs::path &work) {
        "        capacity_limit: 64mb\n"
        "        score: 1.0\n"
        "        persistence_level: long_term\n"
-       "    performance:\n"
-       "      metadata_log_path: \"" << (work / "wal").generic_string()
-    << "\"\n"
+       "    performance:\n";
+  if (wal) {
+    f << "      metadata_log_path: \"" << (work / "wal").generic_string()
+      << "\"\n";
+  }
+  f <<
        // Only an explicit sync, or an allocation without space, syncs it.
        "      flush_metadata_period_ms: 0\n";
   return yaml;
@@ -473,6 +477,36 @@ void PhaseSyncFail() {
 }
 
 /**
+ * A core with no WAL (#1639): a commit round still syncs the devices, and
+ * a failed device sync still fails the fsync. Only the commit record is
+ * skipped, since there is no WAL record for it to cover. Frees are not
+ * held with no WAL (HoldsFrees), so the round has no extents to release.
+ */
+void PhaseSyncFailNoWal() {
+  BlobIo io;
+  REQUIRE(io.Put(FreshName(0), 0x23) == 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  const std::string flag = ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  REQUIRE(!flag.empty());
+  const fs::path dir = fs::path(flag).parent_path();
+  // Without a WAL an fsync is a device sync and nothing else: it succeeds.
+  auto first = cte->AsyncSyncTag(io.Id());
+  first.Wait();
+  REQUIRE(first->GetReturnCode() == 0);
+  // The round still runs the device sync: when it fails, the fsync fails.
+  { std::ofstream(flag) << "1"; }
+  auto bad = cte->AsyncSyncTag(io.Id());
+  bad.Wait();
+  std::printf("SYNC-FAIL-NOWAL rc=%u\n", bad->GetReturnCode());
+  REQUIRE(bad->GetReturnCode() != 0);
+  fs::remove(flag);
+  auto ok = cte->AsyncSyncTag(io.Id());
+  ok.Wait();
+  REQUIRE(ok->GetReturnCode() == 0);
+  REQUIRE(!fs::exists(dir / "wal.commit"));
+}
+
+/**
  * Run `n` operations with 32 in flight and print their rate.
  * @param what label
  * @param n operations
@@ -593,12 +627,16 @@ void StartDaemon(clio::run::test::RuntimeServer *server, const fs::path &work,
   REQUIRE(server->WaitForReady());
 }
 
-/** Create an empty work directory and point the daemon's environment at it. */
-fs::path Prepare() {
+/**
+ * Create an empty work directory and point the daemon's environment at it.
+ * @param wal give the core a WAL
+ * @return the work directory
+ */
+fs::path Prepare(bool wal = true) {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
-  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work, wal), 1);
   ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
@@ -734,6 +772,7 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
   if (phase == "sync_fail") PhaseSyncFail();
+  if (phase == "sync_fail_nowal") PhaseSyncFailNoWal();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -780,6 +819,21 @@ TEST_CASE("extent hold: fsyncs that share a failed commit round all fail",
     clio::run::test::RuntimeServer server;
     StartDaemon(&server, work, /*recover=*/false);
     REQUIRE(RunPhase("sync_fail", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: with no WAL an fsync still syncs the devices",
+          "[extent_hold]") {
+  const fs::path work = Prepare(/*wal=*/false);
+  ctp::SystemInfo::Setenv("CLIO_TEST_FAIL_DEVICE_SYNC",
+                          (work / "fail_sync").string().c_str(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("sync_fail_nowal", work) == 0);
     server.Kill();
   }
   ctp::SystemInfo::Unsetenv("CLIO_TEST_FAIL_DEVICE_SYNC");
