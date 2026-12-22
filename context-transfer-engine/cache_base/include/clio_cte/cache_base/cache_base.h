@@ -378,6 +378,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   void Touch(const std::string &key);
   bool ShouldFill(const std::string &key);
   /**
+   * Mark a blob larger than fill_max_size: ShouldFill says no to it until
+   * the miss counts are reset (they are bounded at kMaxMissCounts).
+   * @param key the blob's key
+   */
+  void NoteTooBigToFill(const std::string &key);
+  /**
    * Make room for a write by dropping clean copies only: with write-around
    * on, a put that still finds no room is written through itself rather
    * than flushing other blobs' dirty bytes inline (a full cache would

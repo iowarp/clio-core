@@ -85,6 +85,9 @@ constexpr clio::run::u64 kFillCheckNs = 10ull * 1000 * 1000;
 constexpr double kRoundPollUs = 50.0;
 /** Read-miss counts kept for on_hit_count admission (then reset). */
 constexpr size_t kMaxMissCounts = 1u << 20;
+/** A miss count that marks a blob larger than fill_max_size: never filled,
+ *  so its misses don't ask its size again (until the counts are reset). */
+constexpr clio::run::u32 kTooBigToFill = ~0u;
 /** Wait between checks for buffered puts to finish during a drain (us). */
 constexpr double kDrainPollUs = 10.0;
 /** Flush rounds a write-back Destroy runs before it gives up on dirty data. */
@@ -516,21 +519,29 @@ void CacheBase::Touch(const std::string &key) {
 
 bool CacheBase::ShouldFill(const std::string &key) {
   switch (params_.Fill()) {
-    case FillMode::kOnReadMiss:
-      return true;
     case FillMode::kNone:
       return false;
+    case FillMode::kOnReadMiss:
     case FillMode::kOnHitCount: {
       std::lock_guard<std::mutex> g(mu_);
       // Bounded: a long one-pass read leaves one count per blob behind.
       if (miss_counts_.size() > kMaxMissCounts) miss_counts_.clear();
       clio::run::u32 &n = miss_counts_[key];
-      if (++n < params_.fill_hits_) return false;
+      if (n == kTooBigToFill) return false;
+      const clio::run::u32 need =
+          params_.Fill() == FillMode::kOnReadMiss ? 1 : params_.fill_hits_;
+      if (++n < need) return false;
       miss_counts_.erase(key);
       return true;
     }
   }
   return false;
+}
+
+void CacheBase::NoteTooBigToFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (miss_counts_.size() > kMaxMissCounts) miss_counts_.clear();
+  miss_counts_[key] = kTooBigToFill;
 }
 
 void CacheBase::NoteWrite(const std::string &key, const TagId &tag,
@@ -2226,7 +2237,10 @@ clio::run::TaskResume CacheBase::FillAfterMiss(
       auto sz = pers_client_.AsyncGetBlobSize(task->tag_id_, name,
                                               clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(sz);
-      if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
+      const clio::run::u64 max = params_.fill_max_size_;
+      if (sz->GetReturnCode() == 0 && max != 0 && sz->size_ > max) {
+        NoteTooBigToFill(key);
+      } else if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
         clio::run::u32 frc = 0;
         CLIO_CO_AWAIT(FillFromPersistent(task->tag_id_, name, sz->size_,
                                          &frc));

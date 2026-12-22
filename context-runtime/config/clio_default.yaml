@@ -762,11 +762,13 @@ compose:
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "512.0"            # persistent core (561.0 with replication);
                                         #   omit for a volatile-only cache
-    # Read misses: none (default) serves them from persistent and copies
-    # nothing in, so the volatile core holds written data only;
-    # on_hit_count:N copies a blob in on its Nth miss; on_read_miss on every
-    # miss. (Write-through's default is on_hit_count:2.)
-    fill: none                          # none | on_hit_count:N | on_read_miss
+    # Read misses: on_hit_count:N copies a blob into the volatile core on
+    # its Nth miss, on_read_miss on every miss, none never. fill_max_size:
+    # blobs larger than this are never copied in (write-back default 64K,
+    # so small files are kept and 1 MiB file pages are read from persistent;
+    # write-through default 0 = no limit).
+    fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill_max_size: 64K                  # 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     # Also flush as soon as the volatile core is this full (percent of its

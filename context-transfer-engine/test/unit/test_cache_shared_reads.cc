@@ -47,7 +47,8 @@
  * wrong byte.
  *
  * Env knobs: CSR_FILL (the cache's `fill`: none, on_read_miss,
- * on_hit_count:N; unset = the write-back default) selects whether reads
+ * on_hit_count:N, with no fill_max_size; unset = the write-back defaults,
+ * under which these 1 MiB pages are never filled) selects whether reads
  * fill copies in, so fills race writes too; CSR_SECONDS (8) sets the run
  * length.
  */
@@ -87,7 +88,9 @@ char Pattern(int p, clio::run::u64 s, clio::run::u32 v, clio::run::u64 j) {
 std::string FillLine() {
   const char *fill = std::getenv("CSR_FILL");
   if (fill == nullptr || *fill == '\0') return "";
-  return std::string("    fill: ") + fill + "\n";
+  // No size limit: the pages here (1 MiB) are larger than write-back's
+  // default fill_max_size, and the fills must race the writes.
+  return std::string("    fill: ") + fill + "\n    fill_max_size: \"0\"\n";
 }
 
 /**

@@ -48,13 +48,11 @@ static constexpr const char *kWriteBackCachePoolName = "clio_cte_core_persist_wr
 /** Library-name traits for this module's config type. */
 struct WriteBackTraits {
   static constexpr const char *kLibName = "clio_cte_core_persist_write_back";
-  /** A read miss is served from persistent and copies nothing in: the
-   *  volatile core holds written data only. Copying a whole blob in on a
-   *  miss serialized every reader of that blob behind the copy (ior-hard
-   *  read: one 1 MiB fill in flight per node, -33% against no fill), and a
-   *  re-read is served by the page cache above (FUSE) and below (the
-   *  persistent tier's file) anyway. */
-  static constexpr cache_base::FillMode kDefaultFill = cache_base::FillMode::kNone;
+  /** Only small blobs (small files) are copied in on a read miss. A 1 MiB
+   *  file page is read by many readers in small pieces (ior-hard); copying
+   *  it whole re-read bytes nobody asked for, and its re-reads are served
+   *  by the page cache of the persistent tier's file anyway. */
+  static constexpr clio::run::u64 kDefaultFillMaxSize = 64ull << 10;
 };
 
 /** Module config: the shared policy cache params (see cache_config.h). */

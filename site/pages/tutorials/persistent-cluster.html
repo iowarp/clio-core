@@ -157,7 +157,8 @@ compose:
     pool_id: "567.0"
     next_volatile: "540.0"
     next_persistent: "561.0"
-    fill: none
+    fill: on_hit_count:2
+    fill_max_size: 64K
     evict: lru
     flush_period_ms: ${CLIO_FLUSH_MS:-10000}
     flush_fill_pct: 80
