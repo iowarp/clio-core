@@ -86,7 +86,7 @@ jobs:
     name: build-test (${{ matrix.os }})
     needs: matrix-tier
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 300  # VERIFY (#1652): let the full suite finish
     strategy:
       fail-fast: false
       matrix:
@@ -194,11 +194,14 @@ jobs:
           # "query" is not excluded: the cte_query_* tests pass here, and they
           # only ever ran because a set_tests_properties wiped their labels
           # (#1174). Excluding them now would silently drop that coverage.
-          # VERIFY BRANCH (#1652), never merged: the single_fs tests as CI runs
-          # them (900 s ctest timeout, no retries), with the fix in the tree.
-          sysctl -n hw.ncpu hw.activecpu machdep.cpu.brand_string || true
-          ctest -T Test --output-on-failure -R "^cte_(shm_)?single_fs$" -V 2>&1 \
-            | grep -E "timing|evict:|park instead|Test #|Passed|Failed|REQUIRE|tests passed"
+          # VERIFY (#1652), never merged: sample the busiest processes every 30 s.
+          sysctl -n hw.ncpu hw.activecpu || true
+          ( while true; do echo "--- $(date +%T)"; ps -axo pid,ppid,pcpu,etime,comm -r | head -8; sleep 30; done ) > ../psmon.txt 2>&1 &
+          ctest -T Test --output-on-failure --timeout 120 --repeat until-pass:3 \
+            -LE "integration|restart|functional|stress|docker|flaky" \
+            -E "cr_bdev_|cr_mpi_|cr_per_process_shm_stress|cte_tag_large|cte_tiered_storage_all|cte_tiered_dram_default_all|cte_reorganize_all|hdf5_vol|fuse" || true
+          echo "=== psmon: lines with a process over 30% CPU that is not ctest's current test"
+          awk '/^---/{t=$2} $3+0>30{print t, $0}' ../psmon.txt | head -1500
 
       # Adapter tests, exactly as the former macos-adapters job ran them. They
       # run even if the main suite failed, so one job reports both verdicts.
