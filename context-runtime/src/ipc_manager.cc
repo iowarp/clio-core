@@ -62,6 +62,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -4123,6 +4124,34 @@ size_t IpcManager::WreapAllIpcs() {
   return reaped_count;
 }
 
+namespace {
+
+/**
+ * The pid a per-process memfd-dir entry is named for, if it has such a name.
+ *
+ * Segments a process creates for itself carry its pid in the name: data
+ * segments "clio_<pid>_<idx>", and response rings and per-thread receive
+ * segments "clio-<pid>-...". This is the same naming UnlinkOwnPidEntries
+ * relies on.
+ * @param name the entry's file name, without the directory
+ * @return the pid in the name, or 0 if the name has neither form
+ */
+int PidFromSegmentName(const std::string &name) {
+  for (const char *prefix : {"clio_", "clio-"}) {
+    if (name.rfind(prefix, 0) != 0) continue;
+    const char sep = prefix[4];
+    const char *digits = name.c_str() + 5;
+    char *end = nullptr;
+    const long pid = std::strtol(digits, &end, 10);
+    if (end != digits && *end == sep && pid > 0 && pid <= INT32_MAX) {
+      return static_cast<int>(pid);
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 size_t IpcManager::ClearUserIpcs() {
   size_t removed_count = 0;
   std::string memfd_dir = ctp::SystemInfo::GetMemfdDir();
@@ -4182,6 +4211,20 @@ size_t IpcManager::ClearUserIpcs() {
                owner_pid);
           continue;
         }
+      }
+    } else {
+      // Not a symlink: a plain file, which is how macOS and BSD back every
+      // segment. A segment a client made for itself names its pid instead.
+      // Keep it while that client lives -- a runtime restarted under a live
+      // client must find the client's data segments when the client
+      // reconnects; deleting them failed every write the client sent after
+      // the restart (bdev "Bad address", reported to the app as EIO).
+      const int owner_pid = PidFromSegmentName(name);
+      if (owner_pid > 0 && owner_pid != current_pid &&
+          ctp::SystemInfo::IsProcessAlive(owner_pid)) {
+        HLOG(kDebug, "ClearUserIpcs: keeping {} (named for live pid {})",
+             name, owner_pid);
+        continue;
       }
     }
 
