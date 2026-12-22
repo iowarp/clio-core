@@ -13,6 +13,7 @@ extern "C" void ctp_copy_kernel_launch(char *dst, const char *src, size_t n,
 #include <clio_runtime/worker.h>
 #include <clio_runtime/work_orchestrator.h>
 #include <clio_runtime/bdev/bdev_runtime.h>
+#include <clio_runtime/bdev/blocking_offload.h>
 #include <clio_ctp/util/config_parse.h>
 #include <clio_ctp/util/gpu_api.h>
 #include <chrono>
@@ -339,6 +340,9 @@ void MemBdevTransport::PreallocateRamPages() {
 }
 
 void MemBdevTransport::Destroy() {
+  // A background population still touching the mapping must finish before
+  // the mapping (and any span it pins) goes away.
+  WaitPopulated();
 #if CTP_ENABLE_GPU
   {
     // Unpin before the mapping goes away; a registered range must not
@@ -413,9 +417,12 @@ void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
     return;
   }
   clio::run::u64 cur = populated_bytes_.load(std::memory_order_acquire);
-  while (end > cur) {
+  // One unit of look-ahead: the span the NEXT allocations land in is being
+  // populated while this one's bytes are copied in.
+  const clio::run::u64 want = end + populate_unit_;
+  while (want > cur) {
     clio::run::u64 target =
-        ((end + populate_unit_ - 1) / populate_unit_) * populate_unit_;
+        ((want + populate_unit_ - 1) / populate_unit_) * populate_unit_;
     if (target > shm_usable_) {
       target = shm_usable_;
     }
@@ -424,31 +431,52 @@ void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
     }
     // Claim [cur, target) by CAS, then populate it. Claiming FIRST is what
     // makes this lock-free-safe: population is advisory, so a thread that
-    // sees the advanced watermark before our BulkFault completes simply
+    // sees the advanced watermark before the population completes simply
     // demand-faults those pages as it always did. Losers re-read `cur` and
     // either find their range covered or claim the next disjoint span, so
     // concurrent claims never overlap and never double-populate.
     if (populated_bytes_.compare_exchange_weak(cur, target,
                                                std::memory_order_acq_rel,
                                                std::memory_order_acquire)) {
-      ctp::SystemInfo::BulkFault(shm_base_ + cur, target - cur);
-#if CTP_ENABLE_GPU
-      // Pin the span we just committed. Unpinned SHM turns every
-      // MemcpyAsync against this tier into a driver-staged SYNCHRONOUS
-      // copy (~2.4 GB/s measured against ~12 GB/s pinned), which was the
-      // whole flush-bench gap vs a raw cudaMemcpy. Spans are disjoint by
-      // the CAS claim above, so no range registers twice. Best-effort: a
-      // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning
-      // holds the committed pages in RAM).
-      static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
-      if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
-          ctp::GpuApi::TryRegisterHostMemory(shm_base_ + cur, target - cur)) {
-        std::lock_guard<std::mutex> lock(pinned_spans_mu_);
-        pinned_spans_.emplace_back(shm_base_ + cur, target - cur);
-      }
-#endif
+      SubmitPopulate(cur, target - cur);
       return;
     }
+  }
+}
+
+void MemBdevTransport::SubmitPopulate(clio::run::u64 off, clio::run::u64 len) {
+  // Off the worker: populating 64 MiB of a memfd mapping took ~130 ms here,
+  // and on the worker that stalled every task queued behind the allocation
+  // that crossed the watermark (one 130 ms op per 64 MiB of new data).
+  populate_inflight_.fetch_add(1, std::memory_order_acq_rel);
+  char *base = shm_base_;
+  BlockingOffload::Get().Submit(
+      [this, base, off, len] {
+        ctp::SystemInfo::BulkFault(base + off, len);
+#if CTP_ENABLE_GPU
+        // Pin the span just committed. Unpinned SHM turns every
+        // MemcpyAsync against this tier into a driver-staged SYNCHRONOUS
+        // copy (~2.4 GB/s measured against ~12 GB/s pinned), which was the
+        // whole flush-bench gap vs a raw cudaMemcpy. Spans are disjoint by
+        // the CAS claim, so no range registers twice. Best-effort: a
+        // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning
+        // holds the committed pages in RAM).
+        static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
+        if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
+            ctp::GpuApi::TryRegisterHostMemory(base + off, len)) {
+          std::lock_guard<std::mutex> lock(pinned_spans_mu_);
+          pinned_spans_.emplace_back(base + off, len);
+        }
+#endif
+        populate_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        return 0;
+      },
+      "ram populate");
+}
+
+void MemBdevTransport::WaitPopulated() {
+  while (populate_inflight_.load(std::memory_order_acquire) != 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
 

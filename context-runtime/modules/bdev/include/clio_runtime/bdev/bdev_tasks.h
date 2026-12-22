@@ -217,11 +217,12 @@ struct CreateParams {
   clio::run::u64 growth_unit_ = clio::run::u64(1) << 30;  // 1 GiB default
 
   // Incremental population unit for the RAM bdev's sparse SHM mapping: when
-  // an allocation crosses the populated watermark, the next this-many bytes
-  // are bulk-faulted (SystemInfo::BulkFault) so data memcpys stop paying one
-  // demand fault per 4KB. 0 disables population (pure lazy faulting).
+  // an allocation comes within one unit of the populated watermark, the
+  // span up to one unit past it is bulk-faulted (SystemInfo::BulkFault) on a
+  // background thread, so data memcpys stop paying one demand fault per 4KB
+  // and no worker waits for it. 0 disables population (pure lazy faulting).
   // Committed memory stays bounded by the allocation high-water mark plus
-  // one unit. YAML key: populate_unit (size string).
+  // two units. YAML key: populate_unit (size string).
   clio::run::u64 populate_unit_ = clio::run::u64(64) << 20;  // 64 MiB default
 
   // Settings that only one bdev type understands, as the YAML text of the

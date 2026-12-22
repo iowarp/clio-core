@@ -218,16 +218,29 @@ class MemBdevTransport : public BdevTransport {
   // Incremental population of the sparse SHM mapping (SystemInfo::BulkFault).
   // First-touch demand faulting made cold placement ~20x slower than warm on
   // WSL2 (one #PF per 4KB of memcpy), so when an allocation crosses this
-  // watermark the NEXT populate-unit of pages is bulk-faulted in. The
-  // watermark advances by CAS — no lock — because population is ADVISORY: a
-  // thread that observes an advanced watermark before the winner's BulkFault
-  // finishes just demand-faults those pages exactly as before. Committed
-  // memory stays <= round_up(allocation high-water mark, unit): capacity that
-  // is never allocated is never touched.
+  // watermark the NEXT populate-unit of pages is bulk-faulted in, on a
+  // BlockingOffload thread and one unit ahead. The watermark advances by
+  // CAS — no lock — because population is ADVISORY: a thread that observes
+  // an advanced watermark before the BulkFault finishes just demand-faults
+  // those pages exactly as before. Committed memory stays <=
+  // round_up(allocation high-water mark, unit) + unit: capacity that is
+  // never allocated is (bar the look-ahead unit) never touched.
   clio::run::u64 populate_unit_ = 64ULL << 20;
   std::atomic<clio::run::u64> populated_bytes_{0};
-  /** Bulk-fault [populated_bytes_, round_up(end, unit)) if end crosses it. */
+  /** Background population running now (Destroy waits for them). */
+  std::atomic<int> populate_inflight_{0};
+  /** Claim and populate, off the worker, [populated_bytes_, round_up(end +
+   *  unit, unit)) if end + unit crosses it: one unit of look-ahead. */
   void EnsurePopulated(clio::run::u64 end);
+  /**
+   * Bulk-fault (and, with a GPU, pin) [off, off + len) of the mapping on a
+   * BlockingOffload thread.
+   * @param off offset of the span in the mapping
+   * @param len length of the span in bytes
+   */
+  void SubmitPopulate(clio::run::u64 off, clio::run::u64 len);
+  /** Block until no background population is running. */
+  void WaitPopulated();
   /** SHM spans EnsurePopulated pinned for async GPU DMA; unpinned in
    *  Destroy() before the mapping is torn down. */
   std::mutex pinned_spans_mu_;
