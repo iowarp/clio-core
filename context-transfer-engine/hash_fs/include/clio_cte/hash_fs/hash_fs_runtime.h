@@ -2587,10 +2587,10 @@ class Runtime : public clio::run::Container {
    *        inode does not exist
    * @param lease if set, lowered to when a cached copy may be used until
    *
-   * A home lost with the fetch in flight is asked again once its death is
-   * declared (InodeOwner then names its stand-in), for up to
-   * kStatLostRetryMs, rather than failing the stat in the ~10-20 s before
-   * the death is declared.
+   * A home lost with the fetch in flight is not an EIO yet: the stat asks
+   * again as soon as the death is declared (InodeOwner then names the
+   * stand-in), or every kStatLostRecallMs, for up to kStatLostRetryMs
+   * (plus the last call). The death is declared ~10-20 s after a kill.
    */
   clio::run::TaskResume StatInode(clio::run::u64 packed, FsResp &resp,
                                   clio::run::u64 *lease = nullptr);
@@ -2603,8 +2603,15 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume StatInodeOnce(clio::run::u64 packed, FsResp &resp,
                                       clio::run::u64 *lease, bool *lost);
-  /** How long StatInode keeps asking after its home is lost (ms). */
-  static constexpr clio::run::u64 kStatLostRetryMs = 60000;
+  /** How long StatInode keeps asking after its home is lost (ms). Kept
+   *  well under the 120 s a FUSE caller (the suite agent) waits for an op;
+   *  the FUSE daemon and kernel set no request timeout of their own. */
+  static constexpr clio::run::u64 kStatLostRetryMs = 45000;
+  /** StatInode asks a lost home again after this long (ms) if no stand-in
+   *  has been named, in case it was only slow. */
+  static constexpr clio::run::u64 kStatLostRecallMs = 1000;
+  /** How often StatInode checks whether a stand-in was named (us). */
+  static constexpr double kStatLostPollUs = 10000.0;
   /**
    * Copy an inode's attributes into a Getattr reply.
    * @param a the attributes (StatRow / StatInode)

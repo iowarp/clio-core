@@ -749,11 +749,9 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   CLIO_TASK_BODY_BEGIN
   const clio::run::u64 t0 = SteadyMs();
   for (int attempt = 0;; ++attempt) {
+    const clio::run::u32 asked = InodeOwner(packed);
     bool lost = false;
     CLIO_CO_AWAIT(StatInodeOnce(packed, resp, lease, &lost));
-    // The home died with the fetch in flight: once its death is declared
-    // InodeOwner names the stand-in, which loads the inode from its
-    // replicated CTE record (as BlockHome does for table blocks, #1263).
     if (!lost) {
       if (attempt > 0) {
         HLOG(kWarning, "filesystem: stat of inode {}: its home was lost; "
@@ -762,9 +760,18 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
       }
       break;
     }
+    // The home died with the fetch in flight. Once its death is declared
+    // InodeOwner names the stand-in, which loads the inode from its
+    // replicated CTE record (as BlockHome does for table blocks, #1263):
+    // ask again as soon as it is named, or after kStatLostRecallMs in case
+    // the home was only slow and answers now.
+    const clio::run::u64 w0 = SteadyMs();
+    while (InodeOwner(packed) == asked &&
+           SteadyMs() - w0 < kStatLostRecallMs &&
+           SteadyMs() - t0 < kStatLostRetryMs) {
+      CLIO_CO_AWAIT(clio::run::yield(kStatLostPollUs));
+    }
     if (SteadyMs() - t0 >= kStatLostRetryMs) break;
-    CLIO_CO_AWAIT(
-        clio::run::yield(std::min(500000.0, 50000.0 * (attempt + 1))));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
