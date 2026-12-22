@@ -250,6 +250,8 @@ class Cluster:
         # Test-only: the shm cache's buffered writes count as not landed
         # (hold_land()).
         'CLIO_TEST_HOLD_LAND_FILE': f'{self.local_root}/test_hold_land',
+        # Test-only: a fenced size raise cannot probe pages (fail_probe()).
+        'CLIO_TEST_PROBE_FAIL_FILE': f'{self.local_root}/test_probe_fail',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -668,7 +670,8 @@ compose:
              f'{self.local_root}/test_replace '
              f'{self.local_root}/test_late_push '
              f'{self.local_root}/test_hold_flush '
-             f'{self.local_root}/test_hold_land; '
+             f'{self.local_root}/test_hold_land '
+             f'{self.local_root}/test_probe_fail; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -835,6 +838,12 @@ compose:
     CLIO_TEST_HOLD_LAND_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_land', timeout=30)
+
+  def fail_probe(self, host, fail):
+    """Make every page probe of a fenced size raise on `host` fail while
+    `fail` (test hook CLIO_TEST_PROBE_FAIL_FILE)."""
+    sh(host, ('touch' if fail else 'rm -f') +
+       f' {self.local_root}/test_probe_fail', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",

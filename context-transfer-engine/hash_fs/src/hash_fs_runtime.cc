@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <string>
@@ -75,6 +76,16 @@ constexpr double kFenceWaitUs = 1000.0;
  *  owner is declared dead. */
 constexpr int kPageReadRetries = 10;
 constexpr double kPageReadRetryUs = 500000.0;
+/**
+ * Test hook (#1662): while the file named by CLIO_TEST_PROBE_FAIL_FILE
+ * exists, a fenced size raise cannot probe the file's pages. Unset: one
+ * cached getenv.
+ * @return true if armed
+ */
+bool ProbeFailArmed() {
+  static const char *const path = std::getenv("CLIO_TEST_PROBE_FAIL_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
 /** UTC wallclock nanoseconds (system_clock) — the primary append order key. */
 inline clio::run::u64 NowUtcNs() {
   return static_cast<clio::run::u64>(
@@ -1259,7 +1270,8 @@ clio::run::TaskResume Runtime::SurvivingEnd(clio::cte::core::TagId tag,
         futs[i] = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
         CLIO_CO_AWAIT(futs[i]);
       }
-      const clio::run::u32 prc = futs[i]->GetReturnCode();
+      const clio::run::u32 prc =
+          ProbeFailArmed() ? EIO : futs[i]->GetReturnCode();
       if (prc == kCteBlobNotFoundRc) continue;  // a hole
       if (prc != 0) {
         // Unknown is not absent: capping here would drop written bytes.

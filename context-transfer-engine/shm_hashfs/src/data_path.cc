@@ -189,7 +189,12 @@ int DataPath::Publish(u64 id) {
   {
     std::lock_guard<std::mutex> g(mu_);
     auto it = pending_.find(id);
-    if (it != pending_.end() && it->second.gen == p.gen) pending_.erase(it);
+    // A failed raise stays pending: the next fsync or close must send it
+    // again, not report success with the size still short.
+    if ((arc == 0 || arc == ENOENT) && it != pending_.end() &&
+        it->second.gen == p.gen) {
+      pending_.erase(it);
+    }
     if (arc == 0 && a->shrink_gen_ != 0) {
       if (known_gen_.size() >= kMaxKnownGens) known_gen_.clear();
       known_gen_[id] = a->shrink_gen_;

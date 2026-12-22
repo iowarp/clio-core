@@ -1345,3 +1345,50 @@ def t_trunc_fails_when_writer_cannot_land(ctx):
   for i in (a, b):
     st = ctx.ok(i, 'stat', path=p)
     ctx.check(st['size'] == 1000, f'node{i} sees size {st["size"]}, want 1000')
+
+
+@test('truncate_fence_probe_failure', 'dist', min_nodes=2)
+def t_trunc_fence_probe_failure(ctx):
+  """Issue #1662: a size raise published after another node's truncate is
+  checked against the pages that survived it. When those pages cannot be
+  probed (here a test hook), the raise must fail with EIO and leave the
+  size alone -- not report success with the written bytes cut off -- and
+  the next fsync must send it again and succeed."""
+  import hashlib
+  from agent import pattern
+  a, b = 0, 1
+  p = ctx.p('tpf')
+  keep = MiB + MiB // 2 + 123
+  off = 5 * MiB
+  h = ctx.ok(b, 'open', path=p, flags='wc')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=21, timeout=300)
+  ctx.ok(a, 'truncate', path=p, size=keep)
+  for host in ctx.hosts:
+    ctx.cl.fail_probe(host, True)
+  fenced = ctx.cl.fs_backend == 'shm_hash'  # the others raise per write
+  try:
+    ctx.ok(b, 'fpwrite', h=h, off=off, length=1000, seed=22)
+    r = ctx.call(b, 'fsync', h=h, timeout=180)
+    if fenced:
+      ctx.check(not r['ok'] and 'Errno 5' in str(r),
+                f'fsync while no page could be probed: want EIO, got {r}')
+      st = ctx.ok(a, 'stat', path=p)
+      ctx.check(st['size'] == keep,
+                f'the failed raise changed the size to {st["size"]}, '
+                f'want {keep}')
+    else:
+      ctx.check(r['ok'], f'fsync: {r}')
+  finally:
+    for host in ctx.hosts:
+      ctx.cl.fail_probe(host, False)
+  ctx.ok(b, 'fsync', h=h, timeout=180)
+  want = pattern(21, 0, keep) + bytes(off - keep) + pattern(22, off, 1000)
+  wsha = hashlib.sha256(want).hexdigest()
+  for i in (a, b):
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      return r['sha256'] == wsha, r['size']
+    done, size, _ = ctx.eventually(f, timeout=VIS_TIMEOUT)
+    ctx.check(done, f'after the retried fsync node{i} reads size {size} '
+              f'(want {len(want)}) or wrong bytes')
+  ctx.ok(b, 'close', h=h)
