@@ -206,6 +206,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
                     cfg.meta_pool_id_.minor_ != next_pool_id_.minor_);
   meta_ = clio::cte::core::Client(meta_separate_ ? cfg.meta_pool_id_
                                                  : next_pool_id_);
+  // Persistent or volatile is decided here, once, from the configuration:
+  // a fallback must never turn a persistent volume volatile (#1622).
+  persistent_volume_ = !cfg.metadata_log_path_.empty() || meta_separate_;
+  inode_volatile_only_ = false;
   if (meta_separate_) {
     HLOG(kInfo, "filesystem: directory blocks are stored through pool {} "
          "(below the data chain's caches)", cfg.meta_pool_id_.ToString());
@@ -2749,8 +2753,12 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    xctx, clio::cte::core::kCtePutReplace,
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
-        if (p->GetReturnCode() != 0 && !asked_volatile) {
-          // No non-volatile tier takes it: keep it in RAM rather than fail.
+        if (p->GetReturnCode() != 0 && !asked_volatile &&
+            !persistent_volume_) {
+          // A volume configured volatile: RAM is where its metadata lives.
+          // On a persistent one the setxattr fails below instead: an xattr
+          // acknowledged from RAM is lost on restart, and no fsync covers
+          // it (#1622).
           xctx.min_persistence_level_ = 0;
           p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
                                 buf.shm_.template Cast<void>(), -1.0f, xctx,
@@ -2758,7 +2766,13 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                 clio::run::PoolQuery::Dynamic());
           CLIO_CO_AWAIT(p);
         }
-        if (p->GetReturnCode() != 0) resp.rc_ = EIO;
+        if (p->GetReturnCode() != 0) {
+          const clio::run::u32 prc = p->GetReturnCode();
+          resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+          HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
+               "(rc {}); the setxattr fails {}", req.id_, prc,
+               resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
+        }
         ipc->FreeBuffer(buf);
       }
     }

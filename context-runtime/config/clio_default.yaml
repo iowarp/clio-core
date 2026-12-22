@@ -1047,6 +1047,12 @@ compose:
     # meta_pool_id: "512.0"
     # metadata_log_path names where the stream log lives:
     #   <path>.stream           -- the stream log (file sizes, appends)
+    # It (or meta_pool_id) also makes the volume PERSISTENT, decided once at
+    # mount: metadata (directory blocks, inode records, xattrs) that no
+    # non-volatile tier accepts fails the operation -- ENOSPC on a full
+    # store, as on ext4 -- instead of being kept in RAM behind a success a
+    # restart would lose (#1622). Without either, the volume is volatile and
+    # metadata may live in RAM.
     metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"
     # Rows a table block holds before it splits (default 1024).
     # dir_split_entries: 1024
