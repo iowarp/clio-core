@@ -236,6 +236,67 @@ def t_double_crash(ctx):
   audit_all(ctx, root2, exp2, 'generation 2 after crash')
 
 
+@test('unlink_then_node_power_loss', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_unlink_node_power_loss(ctx):
+  """#1657: files are unlinked, then one node loses power before it committed
+  the change of its directory blocks, so their names come back with it. Their
+  data must not have been purged meanwhile: every file is gone or intact.
+
+  A stop file holds the purges until the node is back (they run within 20 ms
+  otherwise), and a new CLIO_TEST_BOOT_ID makes its restart a reboot."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  stop = f'{cl.local_root}/purge_stop'
+  boot, hold = ('CLIO_SUITE_PASS_CLIO_TEST_BOOT_ID',
+                'CLIO_SUITE_PASS_CLIO_TEST_PURGE_STOP_FILE')
+  saved = {k: os.environ.get(k) for k in (boot, hold)}
+  os.environ[boot], os.environ[hold] = 'first', stop
+  try:
+    restart_cluster(ctx, crash=False)  # with the hooks
+    root = f'{cl.mnt}/plu'
+    ctx.ok(0, 'makedirs', path=root)
+    files = []
+    for d in range(16):  # enough directories to have blocks on every node
+      ctx.ok(0, 'makedirs', path=f'{root}/d{d}')
+      for f in range(4):
+        p = f'{root}/d{d}/f{f}'
+        ctx.ok(0, 'write_file', path=p, size=8192, seed=d * 4 + f, fsync=True)
+        files.append((p, d * 4 + f))
+    parallel(lambda h: sh(h, f'touch {stop}'), cl.hosts)
+    time.sleep(1)
+    for p, _ in files:
+      ctx.ok(0, 'unlink', path=p)
+    victim = cl.hosts[-1]
+    cl.close_agents()
+    cl.kill_fuse(victim)
+    cl.kill_runtime(victim)
+    os.environ[boot] = 'second'
+    cl.start_runtime(victim)
+    ctx.check(cl.runtime_up(victim) is True, 'the victim did not restart')
+    time.sleep(15)  # the survivors notice, the stand-in hands back
+    parallel(lambda h: sh(h, f'rm -f {stop}'), cl.hosts)
+    time.sleep(15)  # held purges are decided
+    ctx.check(cl.mount(victim) is True, 'the victim did not remount')
+    back, bad = 0, []
+    for p, seed in files:
+      if not ctx.ok(n - 1, 'exists', path=p):
+        continue
+      back += 1
+      r = ctx.call(n - 1, 'verify_file', path=p, size=8192, seed=seed)
+      if not r.get('ok') or not r['ret']['ok']:
+        bad.append(p)
+    ctx.metrics['names_back'] = back  # 0: this run did not test the hold
+    ctx.check(not bad, f'{len(bad)} of {back} names came back on a purged '
+              f'file, e.g. {bad[:4]}')
+  finally:
+    parallel(lambda h: sh(h, f'rm -f {stop}'), cl.hosts)
+    for k, v in saved.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+
+
 def _fill_for_crash(ctx, root, cycle):
   """One crash cycle's data from every node: a shared directory of empty
   files (a create storm), and per node fsynced files plus files written

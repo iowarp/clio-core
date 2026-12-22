@@ -15,6 +15,7 @@ add_clio_module_runtime(
     src/fs_inode_table.cc
     src/fs_block_persist.cc
     src/fs_home_cache.cc
+    src/fs_purge.cc
     src/fs_lease.cc
     src/autogen/hash_fs_lib_exec.cc
 )

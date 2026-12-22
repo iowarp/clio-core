@@ -6407,6 +6407,10 @@ struct SyncTagTask : public clio::run::Task {
   /** Core containers that handled the sync (summed). 0 means a module in
    *  front of the core dropped it -- nothing was made durable. */
   OUT clio::run::u32 containers_;
+  /** Containers that ran the sync and failed. A broadcast keeps only one
+   *  return code, so a lost node's (IsNodeLostRc) can hide a live node's
+   *  failure: a caller that accepts a lost node must look here (#1657). */
+  OUT clio::run::u32 failed_;
   /** Wall-clock ns at which the latest peer the answering runtimes have
    *  declared dead was last heard from (the max over containers). Later
    *  than the start of a file's unsynced window means that node may have
@@ -6434,6 +6438,7 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
+        failed_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull) {}
 
@@ -6451,6 +6456,7 @@ struct SyncTagTask : public clio::run::Task {
         blobs_moved_(0),
         bdevs_synced_(0),
         containers_(0),
+        failed_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull) {
     task_id_ = task_id;
@@ -6471,8 +6477,8 @@ struct SyncTagTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
-    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_, dropped_ids_);
+    ar(deferred_, blobs_moved_, bdevs_synced_, containers_, failed_,
+       liveness_change_ns_, liveness_age_ns_, dropped_ids_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6485,6 +6491,7 @@ struct SyncTagTask : public clio::run::Task {
     blobs_moved_ = other->blobs_moved_;
     bdevs_synced_ = other->bdevs_synced_;
     containers_ = other->containers_;
+    failed_ = other->failed_;
     liveness_change_ns_ = other->liveness_change_ns_;
     liveness_age_ns_ = other->liveness_age_ns_;
     dropped_ids_ = other->dropped_ids_;
@@ -6499,6 +6506,12 @@ struct SyncTagTask : public clio::run::Task {
     blobs_moved_ += replica->blobs_moved_;
     bdevs_synced_ += replica->bdevs_synced_;
     containers_ += replica->containers_;
+    failed_ += replica->failed_;
+    // One that counted its own replicas' failures is not counted twice.
+    if (replica->failed_ == 0 && replica->GetReturnCode() != 0 &&
+        !IsNodeLostRc(replica->GetReturnCode())) {
+      ++failed_;
+    }
     if (replica->liveness_change_ns_ > liveness_change_ns_) {
       liveness_change_ns_ = replica->liveness_change_ns_;
     }

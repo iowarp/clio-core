@@ -1580,6 +1580,7 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   InodeRow &e = it->second;
   const bool mine = req.id_ != 0 && e.id_ == req.id_;
   if ((f & kRmProbe) != 0) {
+    if ((f & kRmFailBusy) != 0 && mine && e.state_ != kRowLive) return EBUSY;
     return (e.state_ == kRowLive && (req.id_ == 0 || mine)) ? 0 : ENOENT;
   }
   TableDelta dl;

@@ -2523,6 +2523,7 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->blobs_moved_ = out.blobs_moved_;
       task->bdevs_synced_ = out.bdevs_synced_;
       task->containers_ = out.containers_;
+      task->failed_ = out.failed_;
       task->liveness_change_ns_ = out.liveness_change_ns_;
       task->liveness_age_ns_ = out.liveness_age_ns_;
       task->dropped_ids_ = out.dropped_ids_;
@@ -2556,6 +2557,7 @@ clio::run::TaskResume CacheBase::SyncTag(
     out.blobs_moved_ = task->blobs_moved_;
     out.bdevs_synced_ = task->bdevs_synced_;
     out.containers_ = task->containers_;
+    out.failed_ = task->failed_;
     out.liveness_change_ns_ = task->liveness_change_ns_;
     out.liveness_age_ns_ = task->liveness_age_ns_;
     out.dropped_ids_ = task->dropped_ids_;

@@ -1,0 +1,374 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * Purges wait for durable name removals (#1657; the rule is in fs_purge.h).
+ *
+ * PurgeDrain commits every metadata container before it purges a batch. A
+ * live container that fails to commit makes the whole batch wait. After a
+ * node loss a commit proves nothing: the lost node may have taken the
+ * removal with it and bring the name back. Those inodes are held, and
+ * HeldPurgeTick asks the names' homes (the stand-in, or the restarted node)
+ * before anything is destroyed: a name that is back keeps its file.
+ */
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <clio_cte/core/blob_placement.h>
+#include <clio_cte/hash_fs/hash_fs_runtime.h>
+
+namespace clio::cte::hash_fs {
+
+namespace {
+/** Inodes probed per tick. */
+constexpr size_t kHeldPurgePass = 4096;
+
+/** The #1657 controls, for tests that must fail without the wait. */
+enum PurgeControl {
+  kFullWait = 0,
+  kNoCommit = 1,  ///< CLIO_TEST_NO_PURGE_COMMIT=1: purge at once
+  kNoProbe = 2,   ///< CLIO_TEST_NO_PURGE_COMMIT=2: commit, but never probe
+};
+
+/** @return the control CLIO_TEST_NO_PURGE_COMMIT asks for */
+PurgeControl Control() {
+  static const PurgeControl v = [] {
+    const char *e = std::getenv("CLIO_TEST_NO_PURGE_COMMIT");
+    if (e == nullptr) return kFullWait;
+    return e[0] == '1' ? kNoCommit : e[0] == '2' ? kNoProbe : kFullWait;
+  }();
+  return v;
+}
+}  // namespace
+
+bool Runtime::PurgeStopped() {
+  static const std::string path = [] {
+    const char *e = std::getenv("CLIO_TEST_PURGE_STOP_FILE");
+    return std::string(e != nullptr ? e : "");
+  }();
+  return !path.empty() && std::ifstream(path).good();
+}
+
+clio::run::TaskResume Runtime::CommitNameRemovals(
+    const std::vector<PurgeItem> &work, PurgeCommit &out) {
+  CLIO_TASK_BODY_BEGIN
+  // Directory blocks go straight to the cores when the metadata pool is
+  // separate: one commit round on each covers every block change made so
+  // far, whichever tag it names. Through the data chain each directory's
+  // tag is synced, so a cache above the cores writes its blocks down first.
+  std::set<clio::run::u64> dirs;
+  if (!meta_separate_) {
+    for (const PurgeItem &item : work) {
+      for (const GoneName &n : item.names_) dirs.insert(n.dir_);
+    }
+  }
+  // Always at least one round: names removed before this process loaded
+  // the inode are not listed.
+  if (dirs.empty()) dirs.insert(FsPack(FsRootId()));
+  // (fsync_mode "deferred" makes a round a no-op: durability is given up
+  // there by configuration, for names as for data.)
+  for (auto it = dirs.begin(); it != dirs.end(); ++it) {
+    auto st = meta_.AsyncSyncTag(FsUnpack(*it),
+                                 clio::run::PoolQuery::Broadcast());
+    CLIO_CO_AWAIT(st);
+    PurgeCommit one;
+    one.ran_ = true;
+    one.rc_ = st->GetReturnCode();
+    one.containers_ = st->containers_;
+    one.failed_ = st->failed_;
+    one.liveness_age_ns_ = st->liveness_age_ns_;
+    if (out.ran_) {
+      if (one.rc_ == 0) one.rc_ = out.rc_;
+      one.failed_ += out.failed_;
+      one.liveness_age_ns_ =
+          std::min(one.liveness_age_ns_, out.liveness_age_ns_);
+    }
+    out = one;
+    if (PurgeCommitFailed(out)) break;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SelectDurableRemovals(
+    std::vector<PurgeItem> &work, bool held, std::vector<PurgeItem> &ready) {
+  CLIO_TASK_BODY_BEGIN
+  if (work.empty()) CLIO_CO_RETURN;
+  if (Control() == kNoCommit) {
+    ready.swap(work);
+    CLIO_CO_RETURN;
+  }
+  PurgeCommit commit;
+  CLIO_CO_AWAIT(CommitNameRemovals(work, commit));
+  const clio::run::u64 now = SteadyMs();
+  std::vector<PurgeItem> hold, retry;
+  for (PurgeItem &item : work) {
+    PurgeVerdict v = JudgePurge(commit, item.checked_ms_, item.confirm_, now);
+    if (v == PurgeVerdict::kProbe && Control() == kNoProbe) {
+      v = PurgeVerdict::kPurge;
+    }
+    switch (v) {
+      case PurgeVerdict::kPurge:
+        ready.push_back(std::move(item));
+        break;
+      case PurgeVerdict::kRetry:
+        (held ? hold : retry).push_back(std::move(item));
+        break;
+      case PurgeVerdict::kProbe:
+        hold.push_back(std::move(item));
+        break;
+    }
+  }
+  if (!held) {
+    if (!PurgeCommitFailed(commit)) {
+      if (purge_retry_.Succeed()) {
+        HLOG(kInfo, "filesystem: commits work again; purging the unlinked "
+             "files that waited");
+      }
+    } else if (purge_retry_.Fail(SteadyMs())) {
+      HLOG(kWarning, "filesystem: a commit failed (rc {}, {} container(s)); "
+           "{} unlinked file(s) keep their space until one succeeds",
+           commit.rc_, commit.failed_, retry.size());
+    }
+  }
+  std::lock_guard<std::mutex> g(purge_mu_);
+  if (!hold.empty()) HoldPurgesLocked(std::move(hold));
+  if (purge_pending_.size() + retry.size() > kHeldPurgeMax) {
+    HLOG(kError, "filesystem: {} unlinked files wait for a commit; the space "
+         "of {} of them is leaked", purge_pending_.size() + retry.size(),
+         retry.size());
+    CLIO_CO_RETURN;
+  }
+  purge_pending_.insert(purge_pending_.begin(), retry.begin(), retry.end());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::HoldPurgesLocked(std::vector<PurgeItem> items) {
+  size_t leaked = 0;
+  for (PurgeItem &item : items) {
+    if (purge_held_.size() >= kHeldPurgeMax) {
+      ++leaked;
+      continue;
+    }
+    item.confirm_ = true;
+    purge_held_.push_back(std::move(item));
+  }
+  orphans_dirty_ = true;  // a restart must not forget them
+  if (leaked != 0) {
+    HLOG(kError, "filesystem: {} unlinked files already wait for a lost "
+         "node's directory; the space of {} more is leaked",
+         purge_held_.size(), leaked);
+  }
+  if (purge_held_.size() >= held_report_) {
+    HLOG(kWarning, "filesystem: {} unlinked files keep their space until "
+         "the homes of their names confirm the removal (a node was lost)",
+         purge_held_.size());
+    held_report_ = purge_held_.size() * 2;
+  }
+}
+
+clio::run::TaskResume Runtime::ProbeGoneNames(const PurgeItem &item,
+                                              std::set<clio::run::u64> &silent,
+                                              clio::run::u32 &back,
+                                              bool &known) {
+  CLIO_TASK_BODY_BEGIN
+  back = 0;
+  known = false;
+  for (size_t i = 0; i < item.names_.size(); ++i) {
+    const GoneName &n = item.names_[i];
+    if (silent.count(n.dir_) != 0) CLIO_CO_RETURN;
+    // The block first: a stand-in that cannot see the lost node's copy finds
+    // no block, which says nothing about the name. With every node up, a
+    // missing block means the directory itself is gone.
+    std::shared_ptr<TableBlockSlot> slot;
+    int rc = 0;
+    CLIO_CO_AWAIT(WalkToBlock(n.dir_, KeyOf(n.leaf_), slot, rc));
+    if (rc == ENOENT) {
+      bool all_up = true;
+      for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+        all_up = all_up && clio::cte::core::ContainerNodeAlive(pool_id_, c);
+      }
+      if (all_up) continue;
+    }
+    if (rc == 0) {
+      // The authoritative answer, from the block's home.
+      FsReq probe;
+      probe.dir_id_ = n.dir_;
+      probe.leaf_ = n.leaf_;
+      probe.id_ = FsPack(item.id_);
+      probe.flags_ = kRmProbe | kRmFailBusy;
+      FsResp pr;
+      CLIO_CO_AWAIT(TableOp(kTableRemove, probe, pr));
+      rc = static_cast<int>(pr.rc_);
+      if (rc == ENOENT) continue;  // no such name, or another file's
+      if (rc == 0) {
+        ++back;
+        continue;
+      }
+    }
+    silent.insert(n.dir_);
+    CLIO_CO_RETURN;
+  }
+  known = true;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::KeepRevivedInode(const PurgeItem &item,
+                                                clio::run::u32 names) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 packed = FsPack(item.id_);
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    dying_.erase(packed);  // EnsureInode may load it again
+  }
+  int err = 0;
+  CLIO_CO_AWAIT(EnsureInode(packed, &err));
+  std::shared_ptr<InodeState> fi = FindInode(packed);
+  if (fi == nullptr) {
+    HLOG(kError, "filesystem: inode {} has a name again after a node loss, "
+         "but its record cannot be loaded (rc {})", packed, err);
+    CLIO_CO_RETURN;
+  }
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    fi->nlink_ = names;
+    fi->orphan_ = false;
+    fi->gone_names_.clear();
+    LogInode(*fi);
+  }
+  CLIO_CO_AWAIT(FlushInodes());
+  HLOG(kWarning, "filesystem: inode {} was unlinked, but a node loss or a "
+       "restart undid it: {} name(s) are back and the file is kept", packed,
+       names);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::HeldPurgeTick() {
+  CLIO_TASK_BODY_BEGIN
+  if (!held_retry_.Due(SteadyMs()) || PurgeStopped()) CLIO_CO_RETURN;
+  std::vector<PurgeItem> work;
+  {
+    std::lock_guard<std::mutex> g(purge_mu_);
+    // The previous pass still runs (it may wait out a failover).
+    if (!purge_checking_.empty() || purge_held_.empty()) CLIO_CO_RETURN;
+    const size_t n = std::min(purge_held_.size(), kHeldPurgePass);
+    work.assign(purge_held_.begin(), purge_held_.begin() + n);
+    purge_held_.erase(purge_held_.begin(), purge_held_.begin() + n);
+    purge_checking_ = work;  // still in the orphan record
+  }
+  std::vector<PurgeItem> gone, unknown;
+  std::set<clio::run::u64> silent;  // directories whose home did not answer
+  size_t kept = 0;
+  for (size_t i = 0; i < work.size(); ++i) {
+    // From before the probe: a death after this voids its answer.
+    const clio::run::u64 asked = SteadyMs();
+    clio::run::u32 back = 0;
+    bool known = false;
+    if (Control() == kFullWait) {
+      CLIO_CO_AWAIT(ProbeGoneNames(work[i], silent, back, known));
+    } else {
+      known = true;
+    }
+    if (back != 0) {
+      // One name is enough to keep the file. Any not heard about yet can
+      // only be back too: count it, an extra link leaks and loses nothing.
+      if (!known) back = static_cast<clio::run::u32>(work[i].names_.size());
+      CLIO_CO_AWAIT(KeepRevivedInode(work[i], back));
+      ++kept;
+    } else if (!known) {
+      unknown.push_back(work[i]);
+    } else {
+      gone.push_back(work[i]);
+      gone.back().checked_ms_ = asked;
+      gone.back().confirm_ = false;
+    }
+  }
+  std::vector<PurgeItem> ready;
+  CLIO_CO_AWAIT(SelectDurableRemovals(gone, /*held=*/true, ready));
+  CLIO_CO_AWAIT(PurgeItems(ready));
+  {
+    std::lock_guard<std::mutex> g(purge_mu_);
+    purge_checking_.clear();
+    if (!unknown.empty()) HoldPurgesLocked(std::move(unknown));
+    if (purge_held_.empty()) held_report_ = kHeldPurgeReport;
+    orphans_dirty_ = true;  // the next drain tick rewrites the record
+  }
+  if (kept != 0 || !ready.empty()) {
+    held_retry_.Succeed();
+  } else {
+    held_retry_.Fail(SteadyMs());
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::HoldRecoveredOrphans(const std::vector<OrphanNames> &orphans) {
+  std::vector<PurgeItem> items;
+  size_t nameless = 0;
+  for (const OrphanNames &o : orphans) {
+    if (o.names_.empty()) {
+      ++nameless;
+      continue;
+    }
+    PurgeItem item;
+    item.id_ = FsUnpack(o.id_);
+    item.data_ = true;
+    item.xattr_ = true;  // unknown: deleting none is harmless
+    item.names_ = o.names_;
+    items.push_back(std::move(item));
+  }
+  if (nameless != 0) {
+    HLOG(kWarning, "filesystem: the orphan record of an earlier build lists "
+         "{} file(s) without their names; they are kept, since a name may "
+         "still point at them", nameless);
+  }
+  {
+    // Not loadable until decided: an open in between would find a record
+    // that says no links.
+    std::lock_guard<std::mutex> g(meta_mu_);
+    for (const PurgeItem &item : items) dying_.insert(FsPack(item.id_));
+  }
+  std::lock_guard<std::mutex> g(purge_mu_);
+  if (!items.empty()) HoldPurgesLocked(std::move(items));
+}
+
+}  // namespace clio::cte::hash_fs

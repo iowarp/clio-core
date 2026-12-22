@@ -54,6 +54,7 @@
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/stream/stream_runtime.h>
 #include <clio_cte/hash_fs/fs_block_log.h>
+#include <clio_cte/hash_fs/fs_purge.h>
 #include <clio_cte/hash_fs/fs_shard.h>
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
@@ -507,11 +508,10 @@ class Runtime : public clio::run::Container {
     /** Write handles from two containers met while it was open: every write
      *  open until the last write handle closes is reported multi-writer. */
     bool shared_writes_ = false;
-    /** Directories whose block changes removed this inode's names since it
-     *  was loaded (deduplicated). Its purge waits until those changes are
-     *  committed: a purge committed ahead of the name's removal leaves the
-     *  name, after a reboot, on an emptied inode (#1657). Not persisted. */
-    std::vector<clio::run::u64> unlinked_from_;
+    /** Names removed from this inode since it was loaded: its purge waits
+     *  until their removal is known to be durable (#1657, fs_purge.cc).
+     *  Kept in the orphan record while the inode is open. */
+    std::vector<GoneName> gone_names_;
     /** The last write session (write handles open, from the first to the
      *  last close) had writers on two containers at once. Kept after the
      *  close so a read open can be told the file is a shared-file output
@@ -905,12 +905,27 @@ class Runtime : public clio::run::Container {
      *  and the purge can go to the owning containers only. False means
      *  "unknown": the purge goes to every container. */
     bool extent_known_ = false;
-    /** Directories whose block changes removed the inode's names: the
-     *  purge runs only once those changes are committed (#1657). */
-    std::vector<clio::run::u64> dirs_;
+    /** The removed names (InodeState::gone_names_): the purge runs only
+     *  once their removal is known to be durable (#1657). */
+    std::vector<GoneName> names_;
+    /** SteadyMs() at which the names were last known to be removed: when
+     *  the item was queued, then when a probe confirmed it. */
+    clio::run::u64 checked_ms_ = 0;
+    /** Never purge on checked_ms_ alone: probe the names first. Set for an
+     *  orphan recovered after a restart. */
+    bool confirm_ = false;
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
+  /** Items whose names a node loss or a restart may have brought back: each
+   *  is probed before it is purged (HeldPurgeTick; purge_mu_). They are
+   *  listed in the orphan record, so a restart does not forget them. */
+  std::vector<PurgeItem> purge_held_;
+  /** Held items being probed right now, still part of the record. */
+  std::vector<PurgeItem> purge_checking_;
+  PurgeBackoff purge_retry_;  ///< after failed commits (PurgeDrain only)
+  PurgeBackoff held_retry_;   ///< after a fruitless pass (HeldPurgeTick only)
+  size_t held_report_ = kHeldPurgeReport;  ///< next size to log (purge_mu_)
   bool purge_started_ = false;
   bool orphans_dirty_ = false;  ///< orphan record must be rewritten (purge_mu_)
   // Serializes xattr read-modify-write per inode (ids in flight).
@@ -2064,17 +2079,67 @@ class Runtime : public clio::run::Container {
   void QueuePurge(const PurgeItem &item);
   /** Drain queued purges (periodic ShardOp body). */
   clio::run::TaskResume PurgeDrain();
+  // ---- purges wait for durable name removals (fs_purge.cc, #1657) ----
   /**
    * Commit the directory block changes that removed the names of the inodes
-   * in `work` (#1657): a SyncTag of each such directory, through the
-   * metadata chain, on every core container. A reboot keeps only committed
-   * records, so a purge must never be committed ahead of the change that
-   * removed the name.
+   * in `work`, on every core container, and say what is known afterwards.
    * @param work the purge batch
-   * @param ok false when a sync failed: the batch must wait
+   * @param out what the commit round answered (see JudgePurge)
    */
   clio::run::TaskResume CommitNameRemovals(const std::vector<PurgeItem> &work,
-                                           bool &ok);
+                                           PurgeCommit &out);
+  /**
+   * Ask the home of each removed name whether it still names the inode.
+   * @param item the inode
+   * @param silent directories whose home did not answer in this pass: not
+   *        asked again, and extended
+   * @param back receives how many of its names are back
+   * @param known false when a home could not answer for all of them
+   */
+  clio::run::TaskResume ProbeGoneNames(const PurgeItem &item,
+                                       std::set<clio::run::u64> &silent,
+                                       clio::run::u32 &back, bool &known);
+  /**
+   * Commit, then sort unlinked inodes into those that may be purged and
+   * those that must wait (put back in purge_pending_ or purge_held_).
+   * @param work the inodes (consumed)
+   * @param held they come from purge_held_ and return there
+   * @param ready receives those whose names are durably removed
+   */
+  clio::run::TaskResume SelectDurableRemovals(std::vector<PurgeItem> &work,
+                                              bool held,
+                                              std::vector<PurgeItem> &ready);
+  /**
+   * Hold the orphans a restart found: their names may be back.
+   * @param orphans the decoded orphan record
+   */
+  void HoldRecoveredOrphans(const std::vector<OrphanNames> &orphans);
+  /** Test hook: purges stop while the file CLIO_TEST_PURGE_STOP_FILE names
+   *  exists. */
+  static bool PurgeStopped();
+  /**
+   * Keep an inode whose removal a crash undid: it can be loaded again, with
+   * as many links as names that are back.
+   * @param item the inode
+   * @param names how many of its names are back
+   */
+  clio::run::TaskResume KeepRevivedInode(const PurgeItem &item,
+                                         clio::run::u32 names);
+  /** Periodic: probe the held items, purge those whose names are durably
+   *  gone and keep those whose names are back. */
+  clio::run::TaskResume HeldPurgeTick();
+  /**
+   * Destroy inodes: their streams, pages, records and xattrs.
+   * @param work inodes whose names are durably removed
+   */
+  clio::run::TaskResume PurgeItems(const std::vector<PurgeItem> &work);
+  /**
+   * Hold items for HeldPurgeTick (purge_mu_ held). Past kHeldPurgeMax the
+   * item is dropped with an error: its space leaks, which is never worse
+   * than purging a file that may still have a name.
+   * @param items items to hold
+   */
+  void HoldPurgesLocked(std::vector<PurgeItem> items);
   /**
    * Merge a file's staged appends (origin): seal its generation, reserve
    * its range at the owner (IdentifyRange), write the bytes into the file's
@@ -2764,14 +2829,16 @@ class Runtime : public clio::run::Container {
    *        it); empty for a link that had no name of its own
    * @param ver when not null, receives the name version of the change
    *        (NameVersionOf the owner's reply)
-   * @param dir packed id of the directory whose block change removed the
-   *        name (0: none). The inode's purge waits for that change to be
-   *        committed (#1657).
+   * @param dir packed id of the directory the name was removed from (0:
+   *        none). The inode's purge waits until that removal is durable
+   *        (#1657).
+   * @param leaf the entry's name in `dir`
    */
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
                                     const std::string &name,
                                     clio::run::u64 *ver = nullptr,
-                                    clio::run::u64 dir = 0);
+                                    clio::run::u64 dir = 0,
+                                    const std::string &leaf = std::string());
 
   /** One reserved append range of a file this container owns. */
   struct AppendRange {
@@ -2932,6 +2999,7 @@ enum FsShardOp : clio::run::u32 {
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
+  kShardPurgeHeld = 32,     ///< periodic: probe and purge held inodes (#1657)
 };
 
 /** Insert flags (FsReq::flags_ of kTableInsert). */
@@ -2960,7 +3028,8 @@ enum : clio::run::u32 {
   kRmFailBusy = 16u,     ///< EBUSY instead of waiting on a busy name
   kRmNoTagName = 32u,    ///< do not publish the removal (rename publishes once)
   /** Change nothing: rc 0 iff the row is live (and names req.id_ when it
-   *  is set). An authoritative read at the block's home. */
+   *  is set). An authoritative read at the block's home. With kRmFailBusy,
+   *  EBUSY when req.id_'s row is in the middle of a change. */
   kRmProbe = 64u,
 };
 

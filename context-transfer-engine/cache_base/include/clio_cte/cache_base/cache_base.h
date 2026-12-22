@@ -262,6 +262,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 blobs_moved_ = 0;
     clio::run::u64 bdevs_synced_ = 0;
     clio::run::u32 containers_ = 0;
+    clio::run::u32 failed_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
     clio::run::u64 liveness_age_ns_ = ~0ull;
     std::vector<clio::run::u64> dropped_ids_;
