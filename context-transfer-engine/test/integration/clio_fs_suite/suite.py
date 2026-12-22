@@ -76,6 +76,17 @@ class Ctx:
     self.dir = f'{cluster.mnt}/t_{name}'
     self.hang_hosts = set()
 
+  def require_cap(self, cap):
+    """Stop the test as UNSUP if the backend lacks a capability.
+
+    Call it where a test reaches a check of that behavior, so the checks
+    before it still run (and can fail) on every backend.
+    @param cap a key of BACKEND_CAPS
+    """
+    why = missing_cap(self.cl.fs_backend, (cap,))
+    if why is not None:
+      raise TestUnsupported(why)
+
   def a(self, i):
     """Agent for the i-th node of this test."""
     return self.cl.agent(self.hosts[i % len(self.hosts)])
@@ -372,6 +383,32 @@ def finished_tests(path):
   except OSError:
     pass
   return {n for n, st in last.items() if st != 'NOTRUN'}
+
+
+# Behaviors only some --fs-backend values implement: capability -> (the
+# backends that have it, why a test of it is UNSUP elsewhere). A test calls
+# ctx.require_cap(...) where it reaches a check of one.
+BACKEND_CAPS = {
+    'per_handle_peer_loss': (
+        ('hash', 'shm_hash'),
+        'fsync tells every handle open at a peer loss (#1562); only hash_fs '
+        'implements it, so on this backend a second handle\'s fsync '
+        'succeeds after a dead node took unsynced writes (#1643)'),
+}
+
+
+def missing_cap(backend, needs):
+  """Return the reason a backend cannot run a test, or None.
+
+  @param backend the --fs-backend value
+  @param needs the capabilities the test checks (keys of BACKEND_CAPS)
+  @return the UNSUP reason for the first missing capability, else None
+  """
+  for cap in needs:
+    backends, why = BACKEND_CAPS[cap]
+    if backend not in backends:
+      return why
+  return None
 
 
 # Tests that cannot pass on the single_fs backend, with the reason (one line).

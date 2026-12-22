@@ -536,6 +536,9 @@ def t_fsync_after_owner_kill(ctx):
     ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
                        f'unsynced pages, and they are gone: {v}')
   else:
+    # The durability checks above hold on every backend; the per-handle
+    # report below only where it is implemented (UNSUP elsewhere).
+    ctx.require_cap('per_handle_peer_loss')
     r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
     ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
               f'told of the loss: {r2}')
@@ -604,6 +607,9 @@ def t_fsync_after_owner_restart(ctx):
     ctx.check(got['ok'], f'fsync succeeded though node{v} restarted holding '
                          f'unsynced pages, and they are gone: {got}')
   else:
+    # The durability checks above hold on every backend; the per-handle
+    # report below only where it is implemented (UNSUP elsewhere).
+    ctx.require_cap('per_handle_peer_loss')
     r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
     ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
               f'told of the loss: {r2}')
