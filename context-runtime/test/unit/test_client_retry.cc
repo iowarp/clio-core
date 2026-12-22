@@ -313,9 +313,9 @@ TEST_CASE("ClientRetry - Server Restart TCP", "[client_retry][tcp]") {
 }
 
 TEST_CASE("ClientRetry - Server Restart IPC", "[client_retry][ipc]") {
-  // IPC (Unix domain socket) transport does not auto-reconnect after server
-  // death. ReconnectToOriginalHost needs socket transport reconnection support.
-  INFO("SKIPPED: IPC socket transport reconnection not yet implemented");
+  // The unix socket does not reconnect by itself: ReconnectToOriginalHost
+  // connects a new one (RebuildControlTransport).
+  TestServerRestart("IPC");
 }
 
 TEST_CASE("ClientRetry - Server Restart SHM", "[client_retry][shm]") {
