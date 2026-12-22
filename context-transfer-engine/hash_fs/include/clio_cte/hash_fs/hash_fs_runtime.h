@@ -1075,6 +1075,14 @@ class Runtime : public clio::run::Container {
    * outlives a move of the homes it was fetched from.
    */
   void WatchMembership();
+  /**
+   * Have this node probe a container's node soon: a peer sent work here
+   * that, in this node's view, that container serves (the peer holds it
+   * dead). Without this a stand-in that never heard from the home since it
+   * started would not look, and answer kFsRedirect while the home is down.
+   * @param home the container this node still sees as the home
+   */
+  void SuspectHome(clio::run::u32 home);
 
   /**
    * A change to directory (or inode) `dir`'s attributes is applied here:
