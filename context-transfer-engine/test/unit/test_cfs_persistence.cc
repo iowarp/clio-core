@@ -52,7 +52,10 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -296,7 +299,15 @@ void CheckFile(clio::cte::filesystem::Client *cfs, const std::string &path,
                const std::vector<char> &want) {
   INFO("checking " << path);
   bool exists = false;
-  REQUIRE(SizeOf(cfs, path, &exists) == want.size());
+  const clio::run::u64 got = SizeOf(cfs, path, &exists);
+  if (got != want.size()) {
+    // #1658: say which size won (the write's, the truncate's, or another).
+    fprintf(stderr, "%s: size %llu, want %zu (exists %d)\n", path.c_str(),
+            static_cast<unsigned long long>(got), want.size(),
+            exists ? 1 : 0);
+  }
+  INFO("size read " << got << ", want " << want.size());
+  REQUIRE(got == want.size());
   REQUIRE(exists);
   int fd = cfs->OpenFd(path, O_RDONLY, 0);
   REQUIRE(fd >= 0);
@@ -378,12 +389,86 @@ void VerifyPhase(clio::cte::filesystem::Client *cfs) {
   }
 }
 
+/** Files the truncate stress writes (env CFS_TRUNC_STRESS_N, default 32:
+ *  the test tiers hold 256 MB). */
+int TruncStressFiles() {
+  const std::string n = ctp::SystemInfo::Getenv("CFS_TRUNC_STRESS_N");
+  return n.empty() ? 32 : std::max(1, std::atoi(n.c_str()));
+}
+
+/** @param i file index @return the truncate stress's i-th path */
+std::string TruncStressPath(int i) {
+  return "clio::/trunc_stress_" + std::to_string(i) + ".bin";
+}
+
+/**
+ * Count the stress files whose size is not the truncated length.
+ * @param cfs filesystem client
+ * @param when label for the printed mismatches
+ * @return files at the wrong size
+ */
+int TruncStressMismatches(clio::cte::filesystem::Client *cfs,
+                          const char *when) {
+  int bad = 0;
+  for (int i = 0; i < TruncStressFiles(); ++i) {
+    bool exists = false;
+    const clio::run::u64 got = SizeOf(cfs, TruncStressPath(i), &exists);
+    if (got != kTruncLength) {
+      ++bad;
+      fprintf(stderr, "trunc_stress %s: %s size %llu, want %zu\n", when,
+              TruncStressPath(i).c_str(),
+              static_cast<unsigned long long>(got), kTruncLength);
+    }
+  }
+  return bad;
+}
+
+/**
+ * Child (#1658 stress): write 2 MiB, ftruncate to 1.5 MiB, fsync and close,
+ * over many files; then check each size at once and again after the
+ * background size drains had time to land.
+ */
+void TruncStressWritePhase(clio::cte::filesystem::Client *cfs) {
+  // As WritePhase: binds the CTE shm cache the page path writes through.
+  REQUIRE(cfs->Cte()->CacheStats() != nullptr);
+  const std::vector<char> t = Pattern(kTruncWritten, 2);
+  for (int i = 0; i < TruncStressFiles(); ++i) {
+    const std::string path = TruncStressPath(i);
+    int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(cfs->WriteFd(fd, t.data(), t.size()) ==
+            static_cast<FsSsize>(t.size()));
+    REQUIRE(cfs->FtruncateFd(fd, kTruncLength) == 0);
+    INFO("file " << i);
+    REQUIRE(cfs->SyncFd(fd) == 0);
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+  const int now = TruncStressMismatches(cfs, "at once");
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  const int later = TruncStressMismatches(cfs, "after 3 s");
+  fprintf(stderr, "trunc_stress write: %d files, %d wrong at once, %d wrong "
+          "after 3 s\n", TruncStressFiles(), now, later);
+  REQUIRE(now == 0);
+  REQUIRE(later == 0);
+}
+
+/** Child (#1658 stress): after the restart every file is 1.5 MiB. */
+void TruncStressVerifyPhase(clio::cte::filesystem::Client *cfs) {
+  const int bad = TruncStressMismatches(cfs, "after restart");
+  fprintf(stderr, "trunc_stress verify: %d files, %d wrong\n",
+          TruncStressFiles(), bad);
+  REQUIRE(bad == 0);
+}
+
 /**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
  * @param graceful true: `clio_run stop`; false: kill the runtime
+ * @param write_phase the child phase that writes
+ * @param verify_phase the child phase that checks after the restart
  */
-void RunRestartCycle(bool graceful) {
+void RunRestartCycle(bool graceful, const std::string &write_phase = "write",
+                     const std::string &verify_phase = "verify") {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
@@ -401,7 +486,7 @@ void RunRestartCycle(bool graceful) {
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
-    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase(write_phase, work) == 0);
     if (graceful) {
       const std::string log = (work / "stop.log").string();
       REQUIRE(RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "10000"},
@@ -416,7 +501,7 @@ void RunRestartCycle(bool graceful) {
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
     REQUIRE(server.WaitForReady());
-    REQUIRE(RunPhase("verify", work) == 0);
+    REQUIRE(RunPhase(verify_phase, work) == 0);
     const std::string log = (work / "stop2.log").string();
     (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
                           log, 120);
@@ -440,6 +525,10 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "trunc_write") {
+    TruncStressWritePhase(cfs);
+  } else if (phase == "trunc_verify") {
+    TruncStressVerifyPhase(cfs);
   } else {
     VerifyPhase(cfs);
   }
@@ -448,6 +537,18 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
 TEST_CASE("cfs persistent config: files survive a graceful stop",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/true);
+}
+
+// #1658 stress, not in ctest: write -> ftruncate -> fsync over many files,
+// graceful stop, verify; CFS_TRUNC_STRESS_ROUNDS rounds (default 1).
+TEST_CASE("cfs persistent config: truncated files keep their size (stress)",
+          "[cfs][trunc_stress]") {
+  const std::string r = ctp::SystemInfo::Getenv("CFS_TRUNC_STRESS_ROUNDS");
+  const int rounds = r.empty() ? 1 : std::max(1, std::atoi(r.c_str()));
+  for (int i = 0; i < rounds; ++i) {
+    fprintf(stderr, "trunc_stress round %d/%d\n", i + 1, rounds);
+    RunRestartCycle(/*graceful=*/true, "trunc_write", "trunc_verify");
+  }
 }
 
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
