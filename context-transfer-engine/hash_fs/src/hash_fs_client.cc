@@ -601,6 +601,12 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
   return 0;
 }
 
+/** How long fsync keeps re-syncing while a node is lost but not yet declared
+ * dead (ms); as long as a stat of a lost home waits (kStatLostRetryMs). */
+static constexpr clio::run::u64 kSyncLostRetryMs = 45000;
+/** Pause between those re-syncs (ms). */
+static constexpr int kSyncLostPollMs = 250;
+
 void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return;
   std::lock_guard<std::mutex> g(UnsyncedMu());
@@ -625,12 +631,24 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
     // code comes back once the cluster has declared the node dead, which
     // records when it was last heard from; sync again (it now routes around
     // the node) and judge the window by that time below.
-    bool lost_again = false;
-    clio::run::u64 again_ns = 0;
-    rc = SyncTagDurable(tag, &lost_again, &again_ns, &dropped);
-    if (rc != 0) return rc;
-    lost_node = lost_again;
-    liveness_ns = std::max(liveness_ns, again_ns);
+    // A transport that fails a send outright (the socket transport on a
+    // refused connection) can return the lost-node code BEFORE the cluster
+    // has declared the node dead; the sync then meets the same node again.
+    // Keep syncing until it routes around the node or the node answers,
+    // bounded like a stat of a lost home.
+    const clio::run::u64 t0 = SteadyNowNs();
+    for (;;) {
+      bool lost_again = false;
+      clio::run::u64 again_ns = 0;
+      rc = SyncTagDurable(tag, &lost_again, &again_ns, &dropped);
+      if (rc != 0) return rc;
+      lost_node = lost_again;
+      liveness_ns = std::max(liveness_ns, again_ns);
+      if (!lost_node || SteadyNowNs() - t0 >= kSyncLostRetryMs * 1000000ull) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(kSyncLostPollMs));
+    }
   }
   // Whatever the window says: these bytes were acknowledged and are gone.
   const bool newly_dropped = DropsTake(tag, dropped);
