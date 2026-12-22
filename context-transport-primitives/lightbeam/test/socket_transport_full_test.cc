@@ -732,21 +732,32 @@ void TestAbandonedSendDoesNotDesync() {
   auto client = std::make_unique<SocketTransport>(
       TransportMode::kClient, addr, "tcp", port);
 
-  // Nobody reads, so a message far larger than the socket buffers cannot be
-  // written in full; the send gives up part way through.
+  // Nobody reads, so messages far larger than the socket buffers cannot all
+  // be written in full; a send gives up part way through. Not always the
+  // first one: Winsock takes a whole buffer in one non-blocking send while
+  // the socket has any room, and only refuses the next.
+  constexpr int kBigId = 10;
+  constexpr int kNextId = 11;
   std::vector<char> big(256u << 20, 'x');
-  TestMeta meta;
-  meta.request_id = 10;
-  meta.operation = "big";
-  meta.send.push_back(client->Expose(ctp::ipc::FullPtr<char>(big.data()),
-                                     big.size(), BULK_XFER));
-  meta.send_bulks = 1;
-  assert(client->Send(meta) != 0);
+  int big_rc = 0;
+  for (int i = 0; i < 4 && big_rc == 0; ++i) {
+    TestMeta meta;
+    meta.request_id = kBigId;
+    meta.operation = "big";
+    meta.send.push_back(client->Expose(ctp::ipc::FullPtr<char>(big.data()),
+                                       big.size(), BULK_XFER));
+    meta.send_bulks = 1;
+    big_rc = client->Send(meta);
+  }
+  assert(big_rc != 0);
 
   // The next message goes out on a fresh connection, and the receiver gets
-  // it whole: never the tail of the abandoned one read as a new frame.
-  assert(SendSmall(client.get(), 11, "next") == 0);
-  assert(RecvNextId(server.get()) == 11);
+  // it whole: never the tail of the abandoned one read as a new frame. Big
+  // messages that were taken whole may arrive before it.
+  assert(SendSmall(client.get(), kNextId, "next") == 0);
+  int id = RecvNextId(server.get());
+  while (id == kBigId) id = RecvNextId(server.get());
+  assert(id == kNextId);
   std::cout << "[Socket abandoned send does not desync] Test passed!\n";
 }
 
