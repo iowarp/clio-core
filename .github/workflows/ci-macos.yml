@@ -196,6 +196,7 @@ jobs:
           # (#1174). Excluding them now would silently drop that coverage.
           # DIAG BRANCH (#1652), never merged: only the tiny-cache evict test,
           # shm path, with thread samples of the runtime and the test while it runs.
+          set +e
           cd bin
           sysctl -n hw.ncpu hw.physicalcpu machdep.cpu.brand_string || true
           diag() {  # diag <label> [env...]
@@ -208,11 +209,12 @@ jobs:
                 done; sleep 120; done ) > ../diag_$lab.txt 2>&1 &
             local s=$!
             local t0=$(date +%s)
+            ( sleep 1500; pkill -f test_single_fs; pkill -x clio-run ) & local w=$!
             env "$@" SFS_TEST_SHM_CACHE=1 CLIO_REPO_PATH=$PWD CLIO_BIND_ADDR=127.0.0.1 \
-              timeout 1500 ./test_single_fs "single_fs: a tiny cache budget evicts and reloads" 2>&1 \
+              ./test_single_fs "single_fs: a tiny cache budget evicts and reloads" 2>&1 \
               | grep -vE "DEBUG" | grep -E "evict:|timing|PASS|FAIL|REQUIRE|ERROR|WARN" | head -400
             echo "=== $lab rc=${PIPESTATUS[0]} wall=$(( $(date +%s) - t0 )) s"
-            kill $s 2>/dev/null; wait $s 2>/dev/null
+            kill $s $w 2>/dev/null || true; wait $s $w 2>/dev/null || true
             cat ../diag_$lab.txt | head -3000
           }
           diag default
