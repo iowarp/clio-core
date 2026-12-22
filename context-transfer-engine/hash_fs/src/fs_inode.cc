@@ -747,6 +747,35 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
 clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
                                          FsResp &resp, clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 t0 = SteadyMs();
+  for (int attempt = 0;; ++attempt) {
+    bool lost = false;
+    CLIO_CO_AWAIT(StatInodeOnce(packed, resp, lease, &lost));
+    // The home died with the fetch in flight: once its death is declared
+    // InodeOwner names the stand-in, which loads the inode from its
+    // replicated CTE record (as BlockHome does for table blocks, #1263).
+    if (!lost) {
+      if (attempt > 0) {
+        HLOG(kWarning, "filesystem: stat of inode {}: its home was lost; "
+             "answered by container {} after {} ms (rc {})", packed,
+             InodeOwner(packed), SteadyMs() - t0, resp.rc_);
+      }
+      break;
+    }
+    if (SteadyMs() - t0 >= kStatLostRetryMs) break;
+    CLIO_CO_AWAIT(
+        clio::run::yield(std::min(500000.0, 50000.0 * (attempt + 1))));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StatInodeOnce(clio::run::u64 packed,
+                                             FsResp &resp,
+                                             clio::run::u64 *lease,
+                                             bool *lost) {
+  CLIO_TASK_BODY_BEGIN
+  *lost = false;
   resp = FsResp();
   const clio::run::u32 home = InodeOwner(packed);
   if (home == container_id_) {
@@ -812,7 +841,7 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   r.a_ = container_id_;
   r.b_ = fetch ? 1u : 0u;  // register for pushes only when we will cache it
   const clio::run::u64 asked_ms = SteadyMs();
-  CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp));
+  CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp, lost));
   // Fetched now (registered with the lease from asked_ms) or not cached at
   // all: a client may keep it no longer than that lease, and not at all
   // when this node did not register.

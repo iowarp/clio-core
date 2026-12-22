@@ -2585,9 +2585,26 @@ class Runtime : public clio::run::Container {
    * @param packed inode id
    * @param resp receives attr_ and str_ (symlink target); rc_ ENOENT if the
    *        inode does not exist
+   * @param lease if set, lowered to when a cached copy may be used until
+   *
+   * A home lost with the fetch in flight is asked again once its death is
+   * declared (InodeOwner then names its stand-in), for up to
+   * kStatLostRetryMs, rather than failing the stat in the ~10-20 s before
+   * the death is declared.
    */
   clio::run::TaskResume StatInode(clio::run::u64 packed, FsResp &resp,
                                   clio::run::u64 *lease = nullptr);
+  /**
+   * One attempt of StatInode.
+   * @param packed inode id
+   * @param resp as for StatInode
+   * @param lease as for StatInode
+   * @param lost set when the home was lost with the fetch in flight
+   */
+  clio::run::TaskResume StatInodeOnce(clio::run::u64 packed, FsResp &resp,
+                                      clio::run::u64 *lease, bool *lost);
+  /** How long StatInode keeps asking after its home is lost (ms). */
+  static constexpr clio::run::u64 kStatLostRetryMs = 60000;
   /**
    * Copy an inode's attributes into a Getattr reply.
    * @param a the attributes (StatRow / StatInode)
