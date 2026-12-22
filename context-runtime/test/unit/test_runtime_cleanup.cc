@@ -41,6 +41,8 @@
 #include "../simple_test.h"
 
 #ifndef _WIN32
+#include <signal.h>
+#include <cstdio>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -199,6 +201,66 @@ TEST_CASE("Cleanup - ClearUserIpcs", "[cleanup][ipc][shm]") {
   // Should return 0 since we already cleared during init
   // (or may return count of segments it found)
 }
+
+#ifndef _WIN32
+/**
+ * Create an empty plain file in the per-user memfd dir.
+ * @param name file name, without the directory
+ * @return the file's full path
+ */
+static std::string TouchMemfdEntry(const std::string &name) {
+  ctp::SystemInfo::EnsureMemfdDir();
+  const std::string path = ctp::SystemInfo::GetMemfdPath(name);
+  FILE *f = std::fopen(path.c_str(), "w");
+  if (f != nullptr) std::fclose(f);
+  return path;
+}
+
+/** @return true if a file exists at path */
+static bool PathExists(const std::string &path) {
+  return access(path.c_str(), F_OK) == 0;
+}
+
+// macOS and BSD back segments with plain files, so a restarted runtime's
+// sweep can tell a client's segment from a leftover only by the pid in its
+// name. It used to delete a live client's data segment, which failed every
+// write the client sent after the restart.
+TEST_CASE("Cleanup - ClearUserIpcs keeps live clients' plain-file segments",
+          "[cleanup][ipc][shm]") {
+  REQUIRE(InitializeRuntime());
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+
+  pid_t live = fork();
+  REQUIRE(live >= 0);
+  if (live == 0) {
+    pause();
+    _exit(0);
+  }
+  pid_t dead = fork();
+  REQUIRE(dead >= 0);
+  if (dead == 0) _exit(0);
+  REQUIRE(waitpid(dead, nullptr, 0) == dead);
+
+  const std::string l = std::to_string(live), d = std::to_string(dead);
+  const std::string live_seg = TouchMemfdEntry("clio_" + l + "_77");
+  const std::string live_ring = TouchMemfdEntry("clio-" + l + "-shm-out");
+  const std::string dead_seg = TouchMemfdEntry("clio_" + d + "_77");
+  const std::string dead_ring = TouchMemfdEntry("clio-" + d + "-shm-out");
+  ipc->ClearUserIpcs();
+  const bool kept_seg = PathExists(live_seg), kept_ring = PathExists(live_ring);
+  const bool gone_seg = !PathExists(dead_seg), gone_ring = !PathExists(dead_ring);
+
+  kill(live, SIGKILL);
+  waitpid(live, nullptr, 0);
+  std::remove(live_seg.c_str());
+  std::remove(live_ring.c_str());
+  REQUIRE(kept_seg);
+  REQUIRE(kept_ring);
+  REQUIRE(gone_seg);
+  REQUIRE(gone_ring);
+}
+#endif
 
 TEST_CASE("Cleanup - WreapDeadIpcs", "[cleanup][ipc][shm]") {
   REQUIRE(InitializeRuntime());

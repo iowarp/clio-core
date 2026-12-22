@@ -1825,8 +1825,10 @@ class IpcManager {
    * Clear all memfd symlinks from the per-user clio directory.
    *
    * Called during RuntimeInit to clean up leftover memfd symlinks
-   * from previous runs or crashed processes. Since the directory is
-   * per-user, all entries are cleaned up.
+   * from previous runs or crashed processes. Entries a live process still
+   * owns are kept: a /proc symlink to a live pid, a plain-file segment named
+   * for a live pid ("clio_<pid>_<idx>", "clio-<pid>-..."; how macOS and BSD
+   * back segments), and files of a live runtime on another port.
    *
    * @return Number of memfd symlinks successfully removed
    */
