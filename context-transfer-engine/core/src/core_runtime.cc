@@ -212,6 +212,51 @@ bool TestNoSnapshotGuard() {
 /** How often a flush waiting for another's snapshot checks it (us). */
 constexpr double kSnapshotTurnPollUs = 1000.0;
 
+/**
+ * Stream buffer that passes every byte on to a file's buffer and keeps a
+ * CRC32C and a count of them: FlushMetadata writes the snapshot through
+ * it, so the trailer can say what the file must hold (#1666).
+ */
+class SnapshotCrcBuf : public std::streambuf {
+ public:
+  /** @param dst the buffer bytes go to (the snapshot file's) */
+  explicit SnapshotCrcBuf(std::streambuf *dst) : dst_(dst) {}
+  /** @return CRC32C of every byte written so far */
+  uint32_t Crc() const { return crc_; }
+  /** @return how many bytes were written so far */
+  clio::run::u64 Bytes() const { return bytes_; }
+
+ protected:
+  /** Pass a run of bytes on, adding them to the CRC. */
+  std::streamsize xsputn(const char *s, std::streamsize n) override {
+    const std::streamsize put = dst_->sputn(s, n);
+    if (put > 0) Add(s, static_cast<size_t>(put));
+    return put;
+  }
+  /** Pass one byte on, adding it to the CRC. */
+  int_type overflow(int_type ch) override {
+    if (traits_type::eq_int_type(ch, traits_type::eof())) return 0;
+    const char c = traits_type::to_char_type(ch);
+    if (traits_type::eq_int_type(dst_->sputc(c), traits_type::eof())) {
+      return traits_type::eof();
+    }
+    Add(&c, 1);
+    return ch;
+  }
+  /** Flush the file's buffer. */
+  int sync() override { return dst_->pubsync(); }
+
+ private:
+  /** Add bytes to the CRC and the count. */
+  void Add(const char *s, size_t n) {
+    crc_ = TransactionLog::Crc32c(crc_, s, n);
+    bytes_ += n;
+  }
+  std::streambuf *dst_;
+  uint32_t crc_ = 0;
+  clio::run::u64 bytes_ = 0;
+};
+
 /** Releases the snapshot turn (#1666) on every way out of FlushMetadata. */
 struct SnapshotTurn {
   std::atomic<bool> *busy = nullptr;
@@ -7989,6 +8034,9 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       task->return_code_ = 1;
       CLIO_CO_RETURN;
     }
+    // Every byte goes through the CRC buffer, for the trailer (#1666).
+    SnapshotCrcBuf crc_buf(ofs.rdbuf());
+    ofs.std::ios::rdbuf(&crc_buf);
 
     // TagInfo entries (entry_type 5: name + total_size + aliases; see
     // RestoreMetadataFromLog -- carrying aliases_ here is what lets a hard
@@ -8230,6 +8278,16 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
         CLIO_CO_RETURN;
       }
     }
+    // The trailer, last (#1666): what the body must be.
+    {
+      const clio::run::u64 body = crc_buf.Bytes();
+      const uint32_t crc = crc_buf.Crc();
+      const clio::run::u64 entries = task->entries_flushed_;
+      ofs.write(reinterpret_cast<const char *>(&kSnapEndEntry), 1);
+      ofs.write(reinterpret_cast<const char *>(&body), sizeof(body));
+      ofs.write(reinterpret_cast<const char *>(&entries), sizeof(entries));
+      ofs.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
+    }
     if (const clio::run::u64 pause_ms = TestSnapshotPauseMs()) {
       const clio::run::u64 until = SteadyNowMs() + pause_ms;
       while (SteadyNowMs() < until) {
@@ -8239,12 +8297,22 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     ofs.close();
     TestKillPoint("core_snapshot_unpublished");
     bool replaced = false;
+    std::string bad_why;
     if (!ofs.fail()) {
+      // The file must hold exactly what this flush wrote: one that changed
+      // under it is never published, nor the WAL compacted against it.
       CLIO_CO_AWAIT(RunOffWorker(
-          [&tmp_path, &log_path] {
+          [&tmp_path, &log_path, &bad_why] {
+            if (CheckSnapshotTrailer(tmp_path, bad_why) != SnapTrailer::kOk) {
+              return false;
+            }
             return TransactionLog::DurableReplace(tmp_path, log_path);
           },
           replaced));
+    }
+    if (!bad_why.empty()) {
+      HLOG(kError, "FlushMetadata: snapshot {} does not match what was "
+           "written ({}); not publishing it", tmp_path, bad_why);
     }
     if (!replaced) {
       HLOG(kError, "FlushMetadata: could not write snapshot {}; the previous "
@@ -8861,6 +8929,60 @@ clio::run::TaskResume Runtime::FlushTargetAllocLogs(clio::run::u32 &rc) {
   CLIO_TASK_BODY_END
 }
 
+Runtime::SnapTrailer Runtime::CheckSnapshotTrailer(const std::string &path,
+                                                   std::string &why) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    why = "cannot open it";
+    return SnapTrailer::kMismatch;
+  }
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size < static_cast<std::streamoff>(kSnapEndBytes)) {
+    why = "no trailer";
+    return SnapTrailer::kNone;
+  }
+  const clio::run::u64 body_len = static_cast<clio::run::u64>(size) -
+                                  kSnapEndBytes;
+  char tail[kSnapEndBytes];
+  in.seekg(static_cast<std::streamoff>(body_len));
+  in.read(tail, sizeof(tail));
+  CTP_MSAN_UNPOISON(tail, sizeof(tail));
+  if (!in.good()) {
+    why = "cannot read its end";
+    return SnapTrailer::kMismatch;
+  }
+  clio::run::u64 body = 0;
+  uint32_t want = 0;
+  std::memcpy(&body, tail + 1, sizeof(body));
+  std::memcpy(&want, tail + 1 + 8 + 8, sizeof(want));
+  if (static_cast<uint8_t>(tail[0]) != kSnapEndEntry || body != body_len) {
+    why = "no trailer";
+    return SnapTrailer::kNone;
+  }
+  in.seekg(0);
+  std::vector<char> buf(1 << 20);
+  uint32_t crc = 0;
+  clio::run::u64 left = body_len;
+  while (left > 0) {
+    const size_t n = static_cast<size_t>(
+        std::min<clio::run::u64>(left, buf.size()));
+    in.read(buf.data(), static_cast<std::streamsize>(n));
+    CTP_MSAN_UNPOISON(buf.data(), n);
+    if (static_cast<size_t>(in.gcount()) != n) {
+      why = "cannot read its body";
+      return SnapTrailer::kMismatch;
+    }
+    crc = TransactionLog::Crc32c(crc, buf.data(), n);
+    left -= n;
+  }
+  if (crc != want) {
+    why = "its body does not match the trailer's checksum";
+    return SnapTrailer::kMismatch;
+  }
+  return SnapTrailer::kOk;
+}
+
 void Runtime::RestoreMetadataFromLog() {
   restore_lost_blobs_ = 0;
   restore_lost_bytes_ = 0;
@@ -8939,6 +9061,28 @@ void Runtime::RestoreMetadataFromLog() {
       2 * sizeof(clio::run::u32) + sizeof(clio::run::PoolQuery) +
       2 * sizeof(clio::run::u64);
   bool stop = false;
+  // A snapshot this build wrote ends in a trailer (#1666). One that does not
+  // match it is restored as far as it parses -- nothing better is left --
+  // but said loudly: what it held past the damage is lost.
+  bool snapshot_bad = false;
+  {
+    std::string why;
+    switch (CheckSnapshotTrailer(log_path, why)) {
+      case SnapTrailer::kOk:
+        break;
+      case SnapTrailer::kNone:
+        HLOG(kInfo, "RestoreMetadataFromLog: {} has no trailer (written by "
+             "an older build); restoring it unchecked", log_path);
+        break;
+      case SnapTrailer::kMismatch:
+        HLOG(kError,
+             "RestoreMetadataFromLog: snapshot {} fails its check ({}); "
+             "restoring what parses, but metadata it recorded may be lost",
+             log_path, why);
+        snapshot_bad = true;
+        break;
+    }
+  }
 
   while (!stop && ifs.peek() != EOF) {
     uint8_t entry_type;
@@ -9281,6 +9425,9 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       snapshot_covered_seq_ = covered;
 
+    } else if (entry_type == kSnapEndEntry) {
+      break;  // the trailer: checked above
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -9288,6 +9435,9 @@ void Runtime::RestoreMetadataFromLog() {
   }
 
   ifs.close();
+  // A damaged snapshot's covered seq may not be its own: replay every WAL
+  // record left rather than skip ones it may not hold.
+  if (snapshot_bad) snapshot_covered_seq_ = 0;
 
   // Update next_tag_id_minor_ to be past any restored tag IDs
   clio::run::u32 current_minor = next_tag_id_minor_.load();

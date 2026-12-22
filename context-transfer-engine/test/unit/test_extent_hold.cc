@@ -60,6 +60,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <thread>
@@ -75,6 +76,11 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+/** What restore logs for a snapshot that fails its trailer check. */
+constexpr const char *kSnapBadMsg = "fails its check";
+/** Bytes of a snapshot's trailer (Runtime::kSnapEndBytes). */
+constexpr std::uintmax_t kSnapTrailerBytes = 1 + 8 + 8 + 4;
 
 /** Own port (RESOURCE_LOCK keeps other daemon tests off it). */
 constexpr unsigned kPort = 10641;
@@ -92,6 +98,16 @@ fs::path WorkDir() {
   std::string user = ctp::SystemInfo::Getenv("USER");
   if (user.empty()) user = "user";
   return fs::temp_directory_path() / ("clio_extent_hold_" + user);
+}
+
+/**
+ * @param path a file
+ * @return its contents ("" when it cannot be read)
+ */
+std::string ReadFile(const fs::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
 }
 
 /**
@@ -431,6 +447,30 @@ void PhaseSnapCheck() {
   }
   std::printf("SNAP-CHECK missing blobs: %d of %d\n", missing,
               2 * kSnapRaceBlobs);
+  REQUIRE(missing == 0);
+}
+
+/** Child: put the first set of snapshot-race blobs and snapshot them. */
+void PhaseSnapPut() {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    REQUIRE(io.Put("snap_a_" + std::to_string(i), 0x41) == 0);
+  }
+  auto flush = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  flush.Wait();
+  REQUIRE(flush->GetReturnCode() == 0);
+}
+
+/** Child: every blob PhaseSnapPut put is back, with its bytes. */
+void PhaseSnapCheckA() {
+  BlobIo io;
+  int missing = 0;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    if (!io.Holds("snap_a_" + std::to_string(i), 0x41)) ++missing;
+  }
+  std::printf("SNAP-CHECK-A missing blobs: %d of %d\n", missing,
+              kSnapRaceBlobs);
   REQUIRE(missing == 0);
 }
 
@@ -822,6 +862,8 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "sync_fail_nowal") PhaseSyncFailNoWal();
   if (phase == "snap_race") PhaseSnapRace();
   if (phase == "snap_check") PhaseSnapCheck();
+  if (phase == "snap_put") PhaseSnapPut();
+  if (phase == "snap_check_a") PhaseSnapCheckA();
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -929,8 +971,71 @@ int RunSnapRace(bool control) {
     server.Kill();
   }
   ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_SNAPSHOT_GUARD");
+  // Without the guard the published snapshot is a mix of both; restore
+  // must say so (#1666) rather than quietly keep what parses.
+  if (control) {
+    const std::string log = ReadFile(work / "recovered.log");
+    INFO("recovered.log says the snapshot failed its check: "
+         << (log.find(kSnapBadMsg) != std::string::npos));
+    REQUIRE(log.find(kSnapBadMsg) != std::string::npos);
+  }
   if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
   return rc;
+}
+
+/**
+ * Snapshot, SIGKILL, change the snapshot file, restart (#1666).
+ * @param legacy cut the trailer off (a snapshot an older build wrote);
+ *        otherwise flip one byte in the middle of the body
+ * @param log set to the restarted daemon's log
+ * @return the check phase's exit code
+ */
+int RunSnapTamper(bool legacy, std::string *log) {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("snap_put", work) == 0);
+    server.Kill();
+  }
+  const fs::path snap = work / "wal";
+  const std::uintmax_t size = fs::file_size(snap);
+  REQUIRE(size > 64);
+  if (legacy) {
+    fs::resize_file(snap, size - kSnapTrailerBytes);
+  } else {
+    std::fstream f(snap, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(size / 2));
+    char c = 0;
+    f.read(&c, 1);
+    c = static_cast<char>(c ^ 0x5A);
+    f.seekp(static_cast<std::streamoff>(size / 2));
+    f.write(&c, 1);
+  }
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("snap_check_a", work);
+    server.Kill();
+  }
+  *log = ReadFile(work / "recovered.log");
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("extent hold: a damaged snapshot is reported at restore",
+          "[extent_hold]") {
+  std::string log;
+  RunSnapTamper(/*legacy=*/false, &log);
+  REQUIRE(log.find(kSnapBadMsg) != std::string::npos);
+}
+
+TEST_CASE("extent hold: a snapshot with no trailer (older build) restores",
+          "[extent_hold]") {
+  std::string log;
+  REQUIRE(RunSnapTamper(/*legacy=*/true, &log) == 0);
+  REQUIRE(log.find(kSnapBadMsg) == std::string::npos);
 }
 
 TEST_CASE("extent hold: snapshots taken at once both land, none lost",

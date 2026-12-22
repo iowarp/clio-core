@@ -1188,6 +1188,28 @@ private:
    *  skipped mid-write). An older build stops reading at it, having read
    *  everything before it. */
   static constexpr uint8_t kSnapCoveredSeqEntry = 10;
+  /** Snapshot trailer, after everything else (#1666): [u64 body bytes]
+   *  [u64 entries][u32 crc32c of the body]. FlushMetadata checks the file
+   *  against it before publishing, and restore checks it before trusting
+   *  the snapshot. A snapshot without one was written by an older build.
+   *  An older build stops reading at it, having read the whole body. */
+  static constexpr uint8_t kSnapEndEntry = 11;
+  /** Bytes of the trailer, its type byte included. */
+  static constexpr size_t kSnapEndBytes = 1 + 8 + 8 + 4;
+  /** What CheckSnapshotTrailer found. */
+  enum class SnapTrailer {
+    kOk,         /**< a trailer, and the body matches it */
+    kNone,       /**< no trailer: written by an older build */
+    kMismatch,   /**< a trailer the body does not match, or unreadable */
+  };
+  /**
+   * Check a snapshot file against its trailer.
+   * @param path the snapshot
+   * @param why set to what is wrong unless it returns kOk
+   * @return what was found
+   */
+  static SnapTrailer CheckSnapshotTrailer(const std::string &path,
+                                          std::string &why);
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
