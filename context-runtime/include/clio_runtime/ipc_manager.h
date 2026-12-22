@@ -2217,6 +2217,9 @@ class IpcManager {
   // Client-side: DEALER transport for sending tasks and receiving responses
   ctp::lbm::TransportPtr zmq_transport_;
   std::mutex zmq_client_send_mutex_;
+  // Held by the heartbeat's probe through zmq_transport_ and by
+  // RebuildControlTransport while it swaps zmq_transport_.
+  mutable std::mutex zmq_transport_swap_mutex_;
 
   // Server-side: ROUTER transport for receiving client tasks and sending
   // responses
@@ -2443,6 +2446,14 @@ class IpcManager {
    * @return true when attached
    */
   bool ReattachShm();
+  /**
+   * Replace the client's control transport (zmq_transport_) with a new
+   * connection to the local runtime, restarting the receive thread on it.
+   * Futures pending on the old one are dropped: the caller resends.
+   * @param port the runtime port to connect to
+   * @return true when connected
+   */
+  bool RebuildControlTransport(u32 port);
 
   // Persistent runtime-peer connection pool. Key format:
   // "ip_address:port[#lane][#sN]"; backoff is tracked per "ip_address:port".
