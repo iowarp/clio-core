@@ -10042,7 +10042,7 @@ void Runtime::ReserveRestoredBlockSpace() {
     // freed: this permanently reserves the prefix so no later PutBlob can
     // land on a restored blob's bytes. It costs capacity (freed gaps inside
     // the prefix are not reclaimed), never correctness.
-    bool ok = c->InlineOp(clio::run::bdev::Method::kAllocateBlocks,
+    bool ok = c->InlineOp(clio::run::bdev::kInlineAllocateBlocksBlocking,
                          &alloc_size, &out_blocks);
     HLOG(kInfo,
          "ReserveRestoredBlockSpace: bdev target {}.{} reserved {} bytes "

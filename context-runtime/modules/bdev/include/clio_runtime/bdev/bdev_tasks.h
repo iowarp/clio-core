@@ -58,6 +58,15 @@ namespace clio::run::bdev {
 using MonitorTask = clio::run::admin::MonitorTask;
 
 /**
+ * Container::InlineOp id (not a task method): Method::kAllocateBlocks, but a
+ * blocking backing step (growing a file, populating a RAM mapping) is done in
+ * place instead of the call declining to the task path. Only for a caller
+ * that cannot fall back to the task path, e.g. a synchronous step inside
+ * Create(); it blocks the calling worker for the duration.
+ */
+inline constexpr clio::run::u32 kInlineAllocateBlocksBlocking = 0x80000000u;
+
+/**
  * Default RAM-tier sizing policy.
  *
  * When a RAM bdev is configured with a capacity of 0 (e.g. "0g"), it is
@@ -217,12 +226,12 @@ struct CreateParams {
   clio::run::u64 growth_unit_ = clio::run::u64(1) << 30;  // 1 GiB default
 
   // Incremental population unit for the RAM bdev's sparse SHM mapping: when
-  // an allocation comes within one unit of the populated watermark, the
-  // span up to one unit past it is bulk-faulted (SystemInfo::BulkFault) on a
-  // background thread, so data memcpys stop paying one demand fault per 4KB
-  // and no worker waits for it. 0 disables population (pure lazy faulting).
+  // an allocation crosses the populated watermark, the next this-many bytes
+  // are bulk-faulted (SystemInfo::BulkFault, off the worker while the
+  // allocating task yields) so data memcpys stop paying one demand fault per
+  // 4KB. 0 disables population (pure lazy faulting).
   // Committed memory stays bounded by the allocation high-water mark plus
-  // two units. YAML key: populate_unit (size string).
+  // two units (one populated ahead). YAML key: populate_unit (size string).
   clio::run::u64 populate_unit_ = clio::run::u64(64) << 20;  // 64 MiB default
 
   // Settings that only one bdev type understands, as the YAML text of the

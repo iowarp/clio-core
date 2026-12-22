@@ -397,90 +397,146 @@ void MemBdevTransport::FreeRamPage(RamPage &page) {
   page.pinned = false;
 }
 
+/** @return the end offset of the furthest block in `blocks` (0 if none). */
+static clio::run::u64 BlocksEnd(const std::vector<Block> &blocks) {
+  clio::run::u64 end = 0;
+  for (const Block &b : blocks) {
+    clio::run::u64 e = b.offset_ + b.size_;
+    if (e > end) end = e;
+  }
+  return end;
+}
+
 bool MemBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
   if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
     return false;
   }
   // Bulk-fault any not-yet-populated pages these blocks cover, so the
   // upcoming data memcpy does not take one demand fault per 4KB. Recycled and
-  // below-watermark blocks skip this with a single atomic load.
-  clio::run::u64 end = 0;
-  for (const Block &b : blocks) {
-    clio::run::u64 e = b.offset_ + b.size_;
-    if (e > end) end = e;
-  }
-  EnsurePopulated(end);
+  // below-watermark blocks skip this with a single atomic load. Blocking:
+  // the task path (AllocateBlocksDeferred) does it off the worker instead.
+  PopulateTo(BlocksEnd(blocks));
   return true;
 }
 
-void MemBdevTransport::EnsurePopulated(clio::run::u64 end) {
-  if (!shm_backed_ || shm_base_ == nullptr || populate_unit_ == 0) {
-    return;
+bool MemBdevTransport::AllocateBlocksDeferred(size_t size, int worker_id,
+                                              std::vector<Block>& blocks,
+                                              clio::run::u64* need) {
+  *need = 0;
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+    return false;
   }
-  clio::run::u64 cur = populated_bytes_.load(std::memory_order_acquire);
-  // One unit of look-ahead: the span the NEXT allocations land in is being
-  // populated while this one's bytes are copied in.
-  const clio::run::u64 want = end + populate_unit_;
-  while (want > cur) {
-    clio::run::u64 target =
-        ((want + populate_unit_ - 1) / populate_unit_) * populate_unit_;
-    if (target > shm_usable_) {
-      target = shm_usable_;
+  const clio::run::u64 end = BlocksEnd(blocks);
+  if (NeedsPopulate(end)) {
+    *need = end;  // the caller populates off the worker, then finishes
+  }
+  return true;
+}
+
+bool MemBdevTransport::EnsureBacked(clio::run::u64 end) {
+  PopulateTo(end);
+  // One unit ahead in the background, so the next allocations rarely wait.
+  // They cannot touch it before it is in: past the watermark they come here
+  // and wait for populate_mu_.
+  if (populate_unit_ != 0) {
+    const clio::run::u64 ahead =
+        ((end + populate_unit_ - 1) / populate_unit_) * populate_unit_ +
+        populate_unit_;
+    if (NeedsPopulate(ahead)) {
+      populate_inflight_.fetch_add(1, std::memory_order_acq_rel);
+      BlockingOffload::Get().Submit(
+          [this, ahead] {
+            PopulateTo(ahead);
+            populate_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+            return 0;
+          },
+          "ram populate ahead");
     }
-    if (target <= cur) {
-      return;  // range already covered (or mapping exhausted)
-    }
-    // Claim [cur, target) by CAS, then populate it. Claiming FIRST is what
-    // makes this lock-free-safe: population is advisory, so a thread that
-    // sees the advanced watermark before the population completes simply
-    // demand-faults those pages as it always did. Losers re-read `cur` and
-    // either find their range covered or claim the next disjoint span, so
-    // concurrent claims never overlap and never double-populate.
-    if (populated_bytes_.compare_exchange_weak(cur, target,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
-      // In parallel pieces: one thread populates a memfd at ~0.55 GB/s on
-      // ares (4 KiB shmem pages, no THP), four at ~1.4 GB/s.
-      const clio::run::u64 piece =
-          std::max<clio::run::u64>(kPopulatePieceMin,
-                                   (target - cur + kPopulatePieces - 1) /
-                                       kPopulatePieces);
-      for (clio::run::u64 off = cur; off < target; off += piece) {
-        SubmitPopulate(off, std::min(piece, target - off));
-      }
-      return;
-    }
+  }
+  return true;  // population is advisory: unpopulated pages demand-fault
+}
+
+void MemBdevTransport::FinishAllocate(bool backed_ok, int worker_id,
+                                      std::vector<Block>& blocks) {
+  if (!backed_ok) {
+    allocator_.FreeBlocks(worker_id, blocks);
+    blocks.clear();
   }
 }
 
-void MemBdevTransport::SubmitPopulate(clio::run::u64 off, clio::run::u64 len) {
-  // Off the worker: populating 64 MiB of a memfd mapping took ~130 ms here,
-  // and on the worker that stalled every task queued behind the allocation
-  // that crossed the watermark (one 130 ms op per 64 MiB of new data).
+bool MemBdevTransport::NeedsPopulate(clio::run::u64 end) const {
+  return shm_backed_ && shm_base_ != nullptr && populate_unit_ != 0 &&
+         end > populated_bytes_.load(std::memory_order_acquire) &&
+         populated_bytes_.load(std::memory_order_acquire) < shm_usable_;
+}
+
+void MemBdevTransport::PopulateTo(clio::run::u64 end) {
+  if (!NeedsPopulate(end)) {
+    return;
+  }
+  // One populator at a time, and the watermark advances only AFTER the
+  // pages are in: an allocation below it never touches a page someone else
+  // is still faulting. (Claiming the span first and populating it in the
+  // background let the allocation's own memcpy demand-fault the same shmem
+  // pages the populator was faulting -- 8% off IO500 ior-easy-write.)
   populate_inflight_.fetch_add(1, std::memory_order_acq_rel);
-  char *base = shm_base_;
-  BlockingOffload::Get().Submit(
-      [this, base, off, len] {
-        ctp::SystemInfo::BulkFault(base + off, len);
+  {
+    std::lock_guard<std::mutex> lock(populate_mu_);
+    const clio::run::u64 cur = populated_bytes_.load(std::memory_order_acquire);
+    clio::run::u64 target =
+        ((end + populate_unit_ - 1) / populate_unit_) * populate_unit_;
+    if (target > shm_usable_) {
+      target = shm_usable_;
+    }
+    if (target > cur) {
+      BulkFaultParallel(shm_base_ + cur, target - cur);
+      PinSpan(shm_base_ + cur, target - cur);
+      populated_bytes_.store(target, std::memory_order_release);
+    }
+  }
+  populate_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void MemBdevTransport::BulkFaultParallel(char *base, clio::run::u64 len) {
+  // One thread populates a memfd at ~0.55 GB/s on ares (4 KiB shmem pages,
+  // no THP), four at ~1.4 GB/s. Plain threads, not BlockingOffload: the
+  // caller may itself be an offload job, and waiting on jobs queued behind
+  // other waiters could deadlock the pool.
+  const clio::run::u64 piece = std::max<clio::run::u64>(
+      kPopulatePieceMin, (len + kPopulatePieces - 1) / kPopulatePieces);
+  std::vector<std::thread> helpers;
+  for (clio::run::u64 off = piece; off < len; off += piece) {
+    const clio::run::u64 n = std::min(piece, len - off);
+    helpers.emplace_back([base, off, n] {
+      ctp::SystemInfo::BulkFault(base + off, static_cast<size_t>(n));
+    });
+  }
+  ctp::SystemInfo::BulkFault(base, static_cast<size_t>(std::min(piece, len)));
+  for (std::thread &t : helpers) {
+    t.join();
+  }
+}
+
+void MemBdevTransport::PinSpan(char *base, clio::run::u64 len) {
 #if CTP_ENABLE_GPU
-        // Pin the span just committed. Unpinned SHM turns every
-        // MemcpyAsync against this tier into a driver-staged SYNCHRONOUS
-        // copy (~2.4 GB/s measured against ~12 GB/s pinned), which was the
-        // whole flush-bench gap vs a raw cudaMemcpy. Spans are disjoint by
-        // the CAS claim, so no range registers twice. Best-effort: a
-        // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning
-        // holds the committed pages in RAM).
-        static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
-        if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
-            ctp::GpuApi::TryRegisterHostMemory(base + off, len)) {
-          std::lock_guard<std::mutex> lock(pinned_spans_mu_);
-          pinned_spans_.emplace_back(base + off, len);
-        }
+  // Pin the span just committed, as ONE registration (copies are split at
+  // populate_unit_ boundaries, and a copy must lie inside one registration).
+  // Unpinned SHM turns every MemcpyAsync against this tier into a
+  // driver-staged SYNCHRONOUS copy (~2.4 GB/s measured against ~12 GB/s
+  // pinned), which was the whole flush-bench gap vs a raw cudaMemcpy. Spans
+  // are disjoint (populate_mu_), so no range registers twice. Best-effort: a
+  // GPU-less host just skips it. CLIO_BDEV_NO_PIN=1 opts out (pinning holds
+  // the committed pages in RAM).
+  static const bool no_pin = std::getenv("CLIO_BDEV_NO_PIN") != nullptr;
+  if (!no_pin && ctp::GpuApi::GetDeviceCount() > 0 &&
+      ctp::GpuApi::TryRegisterHostMemory(base, len)) {
+    std::lock_guard<std::mutex> lock(pinned_spans_mu_);
+    pinned_spans_.emplace_back(base, len);
+  }
+#else
+  (void)base;
+  (void)len;
 #endif
-        populate_inflight_.fetch_sub(1, std::memory_order_acq_rel);
-        return 0;
-      },
-      "ram populate");
 }
 
 void MemBdevTransport::WaitPopulated() {

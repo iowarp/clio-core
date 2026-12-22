@@ -28,6 +28,17 @@ class MemBdevTransport : public BdevTransport {
   void Destroy() override;
 
   bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) override;
+  /** Pick blocks; report in `need` how far the mapping must be populated
+   *  first (0: already populated). See BdevTransport. */
+  bool AllocateBlocksDeferred(size_t size, int worker_id,
+                              std::vector<Block>& blocks,
+                              clio::run::u64* need) override;
+  /** Populate the mapping up to `end` (blocks; run off the worker), and
+   *  one unit beyond it in the background. */
+  bool EnsureBacked(clio::run::u64 end) override;
+  /** Free the blocks if !backed_ok; population never fails an allocation. */
+  void FinishAllocate(bool backed_ok, int worker_id,
+                      std::vector<Block>& blocks) override;
   void FreeBlocks(int worker_id, const std::vector<Block>& blocks) override;
 
   clio::run::TaskResume WriteBlocks(ctp::ipc::FullPtr<WriteTask> task) override;
@@ -217,35 +228,49 @@ class MemBdevTransport : public BdevTransport {
 
   // Incremental population of the sparse SHM mapping (SystemInfo::BulkFault).
   // First-touch demand faulting made cold placement ~20x slower than warm on
-  // WSL2 (one #PF per 4KB of memcpy), so when an allocation crosses this
-  // watermark the NEXT populate-unit of pages is bulk-faulted in, on a
-  // BlockingOffload thread and one unit ahead. The watermark advances by
-  // CAS — no lock — because population is ADVISORY: a thread that observes
-  // an advanced watermark before the BulkFault finishes just demand-faults
-  // those pages exactly as before. Committed memory stays <=
-  // round_up(allocation high-water mark, unit) + unit: capacity that is
-  // never allocated is (bar the look-ahead unit) never touched.
+  // WSL2 (one #PF per 4KB of memcpy), so an allocation that reaches past this
+  // watermark first bulk-faults the mapping up to round_up(its end, unit).
+  // The task path does that on a BlockingOffload thread while the task
+  // yields (synchronous on the worker it stalled every task queued behind it,
+  // ~130 ms per 64 MiB on ares), then starts the next unit in the
+  // background; the inline path hands such allocations to the task path.
+  // The watermark advances only once the pages are in, under populate_mu_,
+  // so no allocation writes pages still being faulted. Committed memory
+  // stays <= round_up(allocation high-water mark, unit) + unit.
   clio::run::u64 populate_unit_ = 64ULL << 20;
+  /** Bytes [0, populated_bytes_) of the mapping are populated. */
   std::atomic<clio::run::u64> populated_bytes_{0};
-  /** A claimed span is populated by this many background jobs at once. */
+  /** One populator at a time. */
+  std::mutex populate_mu_;
+  /** A span is populated by this many threads at once. */
   static constexpr clio::run::u64 kPopulatePieces = 4;
-  /** No population job covers less than this (bytes). */
+  /** No population thread covers less than this (bytes). */
   static constexpr clio::run::u64 kPopulatePieceMin = 4ULL << 20;
-  /** Background population running now (Destroy waits for them). */
+  /** Population running now (Destroy waits for it). */
   std::atomic<int> populate_inflight_{0};
-  /** Claim and populate, off the worker, [populated_bytes_, round_up(end +
-   *  unit, unit)) if end + unit crosses it: one unit of look-ahead. */
-  void EnsurePopulated(clio::run::u64 end);
   /**
-   * Bulk-fault (and, with a GPU, pin) [off, off + len) of the mapping on a
-   * BlockingOffload thread.
-   * @param off offset of the span in the mapping
+   * @param end end offset an allocation reaches
+   * @return true if [0, end) is not fully populated yet
+   */
+  bool NeedsPopulate(clio::run::u64 end) const;
+  /** Populate (and, with a GPU, pin) the mapping up to round_up(end, unit).
+   *  Blocks for the duration; thread-safe. */
+  void PopulateTo(clio::run::u64 end);
+  /**
+   * Bulk-fault [base, base + len) with kPopulatePieces threads.
+   * @param base start of the span
    * @param len length of the span in bytes
    */
-  void SubmitPopulate(clio::run::u64 off, clio::run::u64 len);
-  /** Block until no background population is running. */
+  void BulkFaultParallel(char *base, clio::run::u64 len);
+  /**
+   * Register [base, base + len) for async GPU DMA (no-op without a GPU).
+   * @param base start of the span
+   * @param len length of the span in bytes
+   */
+  void PinSpan(char *base, clio::run::u64 len);
+  /** Block until no population is running. */
   void WaitPopulated();
-  /** SHM spans EnsurePopulated pinned for async GPU DMA; unpinned in
+  /** SHM spans PopulateTo pinned for async GPU DMA; unpinned in
    *  Destroy() before the mapping is torn down. */
   std::mutex pinned_spans_mu_;
   std::vector<std::pair<char *, size_t>> pinned_spans_;

@@ -64,6 +64,11 @@ class Runtime : public clio::run::Container {
    * (ENOSPC) — the caller then falls back to the task path, which fails the
    * same way but keeps a single error-reporting surface. kNoop bdevs report
    * success with no blocks, matching the task handler.
+   *
+   * An allocation that needs a blocking backing step first (a file to grow,
+   * a RAM mapping to populate) also returns false, so the task path does
+   * that step off the worker while the task yields. kInlineAllocateBlocksBlocking
+   * does it in place instead, for callers that cannot fall back.
    */
   bool InlineOp(clio::run::u32 method, void *in, void *out) override;
 

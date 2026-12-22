@@ -453,7 +453,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
 bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
   // See the header comment: kAllocateBlocks only, pure in-memory, safe from
   // any worker thread. Everything else falls back to the task path.
-  if (method != Method::kAllocateBlocks || in == nullptr || out == nullptr) {
+  const bool blocking = method == kInlineAllocateBlocksBlocking;
+  if ((method != Method::kAllocateBlocks && !blocking) || in == nullptr ||
+      out == nullptr) {
     return false;
   }
   auto *blocks = static_cast<std::vector<Block> *>(out);
@@ -468,9 +470,23 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
     return false;  // destroyed: the task path reports the error
   }
   std::vector<Block> local_blocks;
-  if (!transport->AllocateBlocks(static_cast<size_t>(size), worker_id,
-                                 local_blocks)) {
+  clio::run::u64 need = 0;
+  if (!transport->AllocateBlocksDeferred(static_cast<size_t>(size), worker_id,
+                                         local_blocks, &need)) {
     return false;  // ENOSPC etc. — task-path fallback owns error reporting
+  }
+  if (need != 0 && blocking) {
+    transport->FinishAllocate(transport->EnsureBacked(need), worker_id,
+                              local_blocks);
+    if (local_blocks.empty()) {
+      return false;
+    }
+  } else if (need != 0) {
+    // Growing a file or populating a RAM mapping blocks for tens of ms to
+    // seconds: give the blocks back and let the task path do it off the
+    // worker while the task yields.
+    transport->FinishAllocate(false, worker_id, local_blocks);
+    return false;
   }
   for (const auto &b : local_blocks) {
     blocks->push_back(b);
