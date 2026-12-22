@@ -82,11 +82,12 @@ PurgeCommit Fold(const std::vector<Answer> &answers,
 }
 
 constexpr clio::run::u64 kNow = 1000000;  ///< steady ms
+constexpr clio::run::u64 kMargin = PurgeDeathMarginMs(4);
 
 }  // namespace
 
 TEST_CASE("purge rule: every container committed", "[purge_rule]") {
-  REQUIRE(JudgePurge(Fold({{0}, {0}, {0}}), kNow, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{0}, {0}, {0}}), kNow, false, kNow, kMargin) ==
           PurgeVerdict::kPurge);
 }
 
@@ -101,7 +102,7 @@ TEST_CASE("purge rule: a live node's failed commit blocks the batch",
            {{io}, {0}, {kLostRc, 0}}}) {
     const PurgeCommit c = Fold(answers);
     REQUIRE(c.failed_ == 1);
-    REQUIRE(JudgePurge(c, kNow, false, kNow) == PurgeVerdict::kRetry);
+    REQUIRE(JudgePurge(c, kNow, false, kNow, kMargin) == PurgeVerdict::kRetry);
   }
   // The rule that looked at the return code only let this one through.
   const PurgeCommit masked = Fold({{io}, {kLostRc, 0}});
@@ -109,30 +110,63 @@ TEST_CASE("purge rule: a live node's failed commit blocks the batch",
 }
 
 TEST_CASE("purge rule: a round nobody ran proves nothing", "[purge_rule]") {
-  REQUIRE(JudgePurge(PurgeCommit(), kNow, false, kNow) ==
+  REQUIRE(JudgePurge(PurgeCommit(), kNow, false, kNow, kMargin) ==
           PurgeVerdict::kRetry);
-  REQUIRE(JudgePurge(Fold({{kLostRc, 0}}), kNow, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{kLostRc, 0}}), kNow, false, kNow, kMargin) ==
           PurgeVerdict::kRetry);
 }
 
 TEST_CASE("purge rule: a lost node means asking first", "[purge_rule]") {
   const clio::run::u64 ms = 1000000;  // ns
-  REQUIRE(JudgePurge(Fold({{0}, {kLostRc, 0}}), kNow, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{0}, {kLostRc, 0}}), kNow, false, kNow, kMargin) ==
           PurgeVerdict::kProbe);
   // Known dead already: the round answers 0, only the age tells.
-  REQUIRE(JudgePurge(Fold({{0}}, 5 * ms), kNow - 100, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{0}}, 5 * ms), kNow - 100, false, kNow, kMargin) ==
           PurgeVerdict::kProbe);
   // Dated a little before the removal: last heard from is not its end.
-  REQUIRE(JudgePurge(Fold({{0}}, 1000 * ms), kNow - 100, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{0}}, 1000 * ms), kNow - 100, false, kNow, kMargin) ==
           PurgeVerdict::kProbe);
   // Long before it: the removal went to the stand-in.
-  REQUIRE(JudgePurge(Fold({{0}}, (kPurgeDeathMarginMs + 1000) * ms),
-                     kNow - 100, false, kNow) == PurgeVerdict::kPurge);
+  REQUIRE(JudgePurge(Fold({{0}}, (kMargin + 1000) * ms),
+                     kNow - 100, false, kNow, kMargin) == PurgeVerdict::kPurge);
   // Before this node booted.
-  REQUIRE(JudgePurge(Fold({{0}}, 9 * kNow * ms), kNow, false, kNow) ==
+  REQUIRE(JudgePurge(Fold({{0}}, 9 * kNow * ms), kNow, false, kNow, kMargin) ==
           PurgeVerdict::kPurge);
   // Recovered after a restart: nothing is known.
-  REQUIRE(JudgePurge(Fold({{0}}), kNow, true, kNow) == PurgeVerdict::kProbe);
+  REQUIRE(JudgePurge(Fold({{0}}), kNow, true, kNow, kMargin) == PurgeVerdict::kProbe);
+}
+
+TEST_CASE("purge rule: the earliest removal counts, not the last close",
+          "[purge_rule]") {
+  // Unlinked at 5 min, its directory's node died a little later, closed now.
+  const clio::run::u64 unlinked = kNow - 300000;
+  const std::vector<GoneName> names = {{1, "b", kNow - 1000},
+                                       {1, "a", unlinked}};
+  REQUIRE(EarliestGone(names) == unlinked);
+  const PurgeCommit c = Fold({{0}}, 290000ull * 1000000);
+  REQUIRE(JudgePurge(c, EarliestGone(names), false, kNow, kMargin) ==
+          PurgeVerdict::kProbe);
+  // Dating the names to the close would have purged it.
+  REQUIRE(JudgePurge(c, kNow, false, kNow, kMargin) == PurgeVerdict::kPurge);
+}
+
+TEST_CASE("purge rule: the margin grows with the cluster", "[purge_rule]") {
+  REQUIRE(PurgeDeathMarginMs(2) == 60000);
+  REQUIRE(PurgeDeathMarginMs(100) == 400000);
+}
+
+TEST_CASE("purge rule: a name is noted once", "[purge_rule]") {
+  std::vector<GoneName> v;  // mv a b; mv b a; rm a
+  NoteGoneName(&v, {1, "a", 10});
+  NoteGoneName(&v, {1, "b", 20});
+  NoteGoneName(&v, {1, "a", 30});
+  REQUIRE(v.size() == 2);
+  REQUIRE(v[0].leaf_ == "b");
+  REQUIRE(v[1].leaf_ == "a");
+  REQUIRE(v[1].at_ms_ == 30);
+  for (int i = 0; i < 100; ++i) NoteGoneName(&v, {2, std::to_string(i), 40});
+  REQUIRE(v.size() == 64);
+  REQUIRE(v.back().leaf_ == "99");
 }
 
 TEST_CASE("purge rule: retries back off and log once", "[purge_rule]") {

@@ -589,11 +589,8 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
     LogInode(*fi);
     return;
   }
+  if (KeepNamelessLocked(*fi)) return;
   const clio::run::u64 packed = FsPack(fi->tag_id_);
-  if (fi->orphan_) {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    orphans_dirty_ = true;  // it leaves the orphan record
-  }
   inodes_.erase(packed);
   evicted_inodes_.erase(packed);
   reconciled_recs_.erase(packed);
@@ -605,6 +602,7 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
   item.data_ = true;  // pages and the inode record (symlinks have one too)
   item.xattr_ = fi->has_xattr_;
   item.names_ = fi->gone_names_;
+  item.orphan_ = fi->orphan_;
   RecordPurgeExtent(*fi, size_trusted, &item);
   QueuePurge(item);
 }
@@ -637,13 +635,8 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     return 0;
   }
   if (delta < 0 && req.dir_id_ != 0) {
-    fi->gone_names_.push_back({req.dir_id_, req.leaf_});  // (#1657)
-    // A file renamed for ever keeps only its latest: older removals are
-    // long committed.
-    constexpr size_t kMaxGoneNames = 64;
-    if (fi->gone_names_.size() > kMaxGoneNames) {
-      fi->gone_names_.erase(fi->gone_names_.begin());
-    }
+    NoteGoneName(&fi->gone_names_,
+                 {req.dir_id_, req.leaf_, SteadyMs()});  // (#1657)
   }
   const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
   fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
@@ -826,7 +819,9 @@ void Runtime::QueuePurge(const PurgeItem &item) {
   if (!item.data_ && !item.xattr_) return;
   std::lock_guard<std::mutex> g(purge_mu_);
   purge_pending_.push_back(item);
-  purge_pending_.back().checked_ms_ = SteadyMs();
+  // Since the removals, not since now: a node may have died in between.
+  purge_pending_.back().checked_ms_ =
+      item.names_.empty() ? SteadyMs() : EarliestGone(item.names_);
 }
 
 // ===========================================================================
@@ -1030,6 +1025,12 @@ clio::run::TaskResume Runtime::PurgeDrain() {
   std::vector<PurgeItem> ready;
   CLIO_CO_AWAIT(SelectDurableRemovals(work, /*held=*/false, ready));
   CLIO_CO_AWAIT(PurgeItems(ready));
+  for (const PurgeItem &item : ready) {
+    if (!item.orphan_) continue;
+    std::lock_guard<std::mutex> g(purge_mu_);
+    orphans_dirty_ = true;  // it leaves the orphan record
+    break;
+  }
   CLIO_CO_AWAIT(StoreOrphans());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1474,7 +1475,8 @@ clio::run::TaskResume Runtime::StoreOrphans() {
     for (const auto &kv : inodes_) {
       if (kv.second->orphan_) ids.push_back(kv.first);
     }
-    // The held and recovered ones too: a restart must not forget them.
+    // Those being decided too, until they are purged: a restart must not
+    // forget them.
     std::vector<OrphanNames> names;
     for (clio::run::u64 id : ids) {
       names.push_back({id, inodes_[id]->gone_names_});
@@ -1485,6 +1487,9 @@ clio::run::TaskResume Runtime::StoreOrphans() {
         for (const PurgeItem &item : *list) {
           names.push_back({FsPack(item.id_), item.names_});
         }
+      }
+      for (const PurgeItem &item : purge_pending_) {
+        if (item.orphan_) names.push_back({FsPack(item.id_), item.names_});
       }
     }
     EncodeOrphans(names, &rec);

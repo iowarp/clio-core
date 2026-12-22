@@ -137,9 +137,11 @@ clio::run::TaskResume Runtime::SelectDurableRemovals(
   PurgeCommit commit;
   CLIO_CO_AWAIT(CommitNameRemovals(work, commit));
   const clio::run::u64 now = SteadyMs();
+  const clio::run::u64 margin = PurgeDeathMarginMs(NumContainers());
   std::vector<PurgeItem> hold, retry;
   for (PurgeItem &item : work) {
-    PurgeVerdict v = JudgePurge(commit, item.checked_ms_, item.confirm_, now);
+    PurgeVerdict v =
+        JudgePurge(commit, item.checked_ms_, item.confirm_, now, margin);
     if (v == PurgeVerdict::kProbe && Control() == kNoProbe) {
       v = PurgeVerdict::kPurge;
     }
@@ -204,56 +206,72 @@ void Runtime::HoldPurgesLocked(std::vector<PurgeItem> items) {
   }
 }
 
+clio::run::u64 Runtime::AllNodesUpEpoch() {
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) return 0;
+  }
+  auto *ipc = CLIO_IPC;
+  return 1 + ipc->LastLivenessChangeNs() + ipc->HeldDeadSeq();
+}
+
 clio::run::TaskResume Runtime::ProbeGoneNames(const PurgeItem &item,
                                               std::set<clio::run::u64> &silent,
+                                              std::vector<GoneName> &gone,
                                               clio::run::u32 &back,
                                               bool &known) {
   CLIO_TASK_BODY_BEGIN
   back = 0;
-  known = false;
+  known = true;
   for (size_t i = 0; i < item.names_.size(); ++i) {
     const GoneName &n = item.names_[i];
-    if (silent.count(n.dir_) != 0) CLIO_CO_RETURN;
-    // The block first: a stand-in that cannot see the lost node's copy finds
-    // no block, which says nothing about the name. With every node up, a
-    // missing block means the directory itself is gone.
-    std::shared_ptr<TableBlockSlot> slot;
-    int rc = 0;
-    CLIO_CO_AWAIT(WalkToBlock(n.dir_, KeyOf(n.leaf_), slot, rc));
-    if (rc == ENOENT) {
-      bool all_up = true;
-      for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
-        all_up = all_up && clio::cte::core::ContainerNodeAlive(pool_id_, c);
-      }
-      if (all_up) continue;
+    if (silent.count(n.dir_) != 0) {
+      known = false;
+      continue;
     }
+    const clio::run::u64 epoch = AllNodesUpEpoch();
+    // The authoritative answer, from the block's home.
+    FsReq probe;
+    probe.dir_id_ = n.dir_;
+    probe.leaf_ = n.leaf_;
+    probe.id_ = FsPack(item.id_);
+    probe.flags_ = kRmProbe | kRmFailBusy;
+    FsResp pr;
+    CLIO_CO_AWAIT(TableOp(kTableRemove, probe, pr));
+    const int rc = static_cast<int>(pr.rc_);
     if (rc == 0) {
-      // The authoritative answer, from the block's home.
-      FsReq probe;
-      probe.dir_id_ = n.dir_;
-      probe.leaf_ = n.leaf_;
-      probe.id_ = FsPack(item.id_);
-      probe.flags_ = kRmProbe | kRmFailBusy;
-      FsResp pr;
-      CLIO_CO_AWAIT(TableOp(kTableRemove, probe, pr));
-      rc = static_cast<int>(pr.rc_);
-      if (rc == ENOENT) continue;  // no such name, or another file's
-      if (rc == 0) {
-        ++back;
-        continue;
-      }
+      ++back;
+    } else if (rc == ENOENT) {
+      gone.push_back(n);  // no such name, or another file's
+    } else if (rc == kNoTableBlock && epoch != 0 &&
+               epoch == AllNodesUpEpoch()) {
+      // No block. A stand-in that cannot see the lost node's copy says the
+      // same, but every node was up all along: the directory is gone.
+      gone.push_back(n);
+    } else {
+      silent.insert(n.dir_);
+      known = false;
     }
-    silent.insert(n.dir_);
-    CLIO_CO_RETURN;
   }
-  known = true;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::KeepRevivedInode(const PurgeItem &item,
-                                                clio::run::u32 names) {
+bool Runtime::KeepNamelessLocked(InodeState &fi) {
+  if (!fi.gone_names_.empty() || Control() != kFullWait) return false;
+  fi.nlink_ = 1;
+  fi.orphan_ = false;
+  LogInode(fi);
+  HLOG(kWarning, "filesystem: inode {} has no links, but which names it had "
+       "is not known; it is kept, since one may still point at it",
+       FsPack(fi.tag_id_));
+  return true;
+}
+
+clio::run::TaskResume Runtime::KeepRevivedInode(
+    const PurgeItem &item, clio::run::u32 links,
+    const std::vector<GoneName> &gone, bool &ok) {
   CLIO_TASK_BODY_BEGIN
+  ok = false;
   const clio::run::u64 packed = FsPack(item.id_);
   {
     std::lock_guard<std::mutex> g(meta_mu_);
@@ -262,22 +280,27 @@ clio::run::TaskResume Runtime::KeepRevivedInode(const PurgeItem &item,
   int err = 0;
   CLIO_CO_AWAIT(EnsureInode(packed, &err));
   std::shared_ptr<InodeState> fi = FindInode(packed);
-  if (fi == nullptr) {
-    HLOG(kError, "filesystem: inode {} has a name again after a node loss, "
-         "but its record cannot be loaded (rc {})", packed, err);
-    CLIO_CO_RETURN;
-  }
   {
     std::lock_guard<std::mutex> g(meta_mu_);
-    fi->nlink_ = names;
-    fi->orphan_ = false;
-    fi->gone_names_.clear();
-    LogInode(*fi);
+    if (fi == nullptr) {
+      dying_.insert(packed);
+    } else {
+      fi->nlink_ = links;
+      fi->orphan_ = false;
+      fi->gone_names_ = gone;
+      LogInode(*fi);
+      ok = true;
+    }
+  }
+  if (!ok) {
+    HLOG(kError, "filesystem: inode {} has a name again after a node loss, "
+         "but its record cannot be loaded (rc {}); it will be retried",
+         packed, err);
+    CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(FlushInodes());
   HLOG(kWarning, "filesystem: inode {} was unlinked, but a node loss or a "
-       "restart undid it: {} name(s) are back and the file is kept", packed,
-       names);
+       "restart undid it: the file is kept with {} link(s)", packed, links);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -302,17 +325,24 @@ clio::run::TaskResume Runtime::HeldPurgeTick() {
     // From before the probe: a death after this voids its answer.
     const clio::run::u64 asked = SteadyMs();
     clio::run::u32 back = 0;
-    bool known = false;
+    bool known = true;
+    std::vector<GoneName> still_gone;
     if (Control() == kFullWait) {
-      CLIO_CO_AWAIT(ProbeGoneNames(work[i], silent, back, known));
-    } else {
-      known = true;
+      CLIO_CO_AWAIT(
+          ProbeGoneNames(work[i], silent, still_gone, back, known));
     }
     if (back != 0) {
-      // One name is enough to keep the file. Any not heard about yet can
-      // only be back too: count it, an extra link leaks and loses nothing.
-      if (!known) back = static_cast<clio::run::u32>(work[i].names_.size());
-      CLIO_CO_AWAIT(KeepRevivedInode(work[i], back));
+      // One name is enough to keep the file. Those not heard about may be
+      // back too and count as links: too many leaks the file once it is
+      // unlinked, too few would empty it.
+      const auto links = static_cast<clio::run::u32>(work[i].names_.size() -
+                                                     still_gone.size());
+      bool ok = false;
+      CLIO_CO_AWAIT(KeepRevivedInode(work[i], links, still_gone, ok));
+      if (!ok) {
+        unknown.push_back(work[i]);
+        continue;
+      }
       ++kept;
     } else if (!known) {
       unknown.push_back(work[i]);
@@ -354,6 +384,7 @@ void Runtime::HoldRecoveredOrphans(const std::vector<OrphanNames> &orphans) {
     item.data_ = true;
     item.xattr_ = true;  // unknown: deleting none is harmless
     item.names_ = o.names_;
+    item.orphan_ = true;
     items.push_back(std::move(item));
   }
   if (nameless != 0) {
