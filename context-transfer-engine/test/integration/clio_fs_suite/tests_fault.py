@@ -16,7 +16,7 @@ import random
 import re
 import time
 
-from cluster import parallel, sh
+from cluster import REMOTE_COPIES, parallel, sh
 from placement import page_owner
 from suite import TestUnsupported, test
 from tests_dist import _tags_match, check_records, runs_to_set
@@ -1693,6 +1693,272 @@ def t_truncate_during_failover(ctx):
              size=1 * MiB, seed=5)
   ctx.check(not v['mismatch'], f'kept prefix damaged: {v["mismatch"]}')
 
+
+
+def _take_down(ctx, i):
+  """SIGKILL node i's daemons."""
+  ctx.cl.kill_fuse(ctx.hosts[i])
+  ctx.cl.kill_runtime(ctx.hosts[i])
+
+
+def _bring_back(ctx, i):
+  """Restart node i on its own state and mount it."""
+  h = ctx.hosts[i]
+  ctx.cl.start_runtime(h)
+  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
+def _sh_until(ctx, i, cmd, what, secs=90):
+  """Run a shell command on node i until it succeeds (a failover is under
+  way), or fail the test."""
+  t0 = time.time()
+  r = None
+  while time.time() - t0 < secs:
+    r = ctx.call(i, 'sh', cmd=f'timeout 60 {cmd}')
+    if r.get('ok') and r['ret']['rc'] == 0:
+      return r['ret']['out'].strip()
+    time.sleep(2)
+  ctx.check(False, f'{what} did not succeed within {secs} s: {r}')
+
+
+def _check_link(ctx, i, path, size, seed, links, what):
+  """The file under `path` is whole and has `links` names, seen from node i."""
+  got = _sh_until(ctx, i, f'stat -c "%h %s" {path}', f'stat {path} {what}')
+  ctx.note(f'{what}: node{i} sees "{got}" (links, size)')
+  v = ctx.ok(i, 'verify_file', path=path, size=size, seed=seed)
+  if v['mismatch']:  # the first one; how much of the file is gone?
+    r = ctx.ok(i, 'sh', cmd=f"""python3 -c '
+f = open("{path}", "rb")
+print([k for k, b in enumerate(iter(lambda: f.read(1 << 20), b""))
+       if not any(b)])'""")
+    ctx.note(f'{what}: MiB that read as zeros: {r["out"]} {r["err"][-200:]}')
+  ctx.check(got == f'{links} {size}' and not v['mismatch'],
+            f'{path} {what}: links and size "{got}", want "{links} {size}"; '
+            f'content mismatch: {v["mismatch"]}')
+
+
+@test('link_survives_second_outage', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_link_survives_second_outage(ctx):
+  """A file's home goes down twice. During the first outage its stand-in
+  serves the file with one name. The home returns and the file gets a second
+  name there. In the second outage the first name is removed: the stand-in
+  must count from the home's record, not from what it still had in memory,
+  or it takes that name for the last one and empties the file."""
+  n = len(ctx.hosts)
+  size = 8 * MiB  # pages on every node: some have no copy at the home
+  a, b = ctx.p('two_a'), ctx.p('two_b')
+  ctx.ok(0, 'write_file', path=a, size=size, seed=11, fsync=True)
+  home = inode_home(ctx, 0, a)
+  ctx.check(home is not None and home < n, f'no home for {a}: {home}')
+  s = (home + 1) % n
+  ctx.note(f'home node{home}, stand-in node{s}')
+  _take_down(ctx, home)
+  _sh_until(ctx, s, f'chmod 640 {a}', 'chmod in the first outage')
+  _bring_back(ctx, home)
+  _sh_until(ctx, home, f'ln {a} {b}', 'link at the returned home')
+  _check_link(ctx, home, b, size, 11, 2, 'between the outages')
+  time.sleep(5)  # past any background work of the return
+  _take_down(ctx, home)
+  _sh_until(ctx, s, f'chmod 600 {b}', 'chmod in the second outage')
+  _sh_until(ctx, s, f'rm {a}', 'removing the first name')
+  time.sleep(5)  # the purge of a file taken for nameless
+  r = ctx.ok(s, 'sh', cmd=f'timeout 60 stat -c "%h %s" {b}')
+  ctx.note(f'in the second outage: node{s} sees "{r["out"].strip()}" '
+           f'{r["err"].strip()}')
+  _bring_back(ctx, home)
+  for i in range(n):
+    _check_link(ctx, i, b, size, 11, 1, 'after the home returned')
+
+
+@test('names_survive_second_outage', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_names_survive_second_outage(ctx):
+  """A node goes down twice. Its stand-in serves the directories homed there
+  and keeps them in memory; between the outages names are added and removed
+  at the returned home. In the second outage the stand-in must list the
+  directories as the home left them, and add to them, not to its old copy."""
+  n = len(ctx.hosts)
+  home, s = n - 1, 0
+  dirs = [ctx.p(f'names_{k}') for k in range(8 * n)]  # some homed on `home`
+  each = ' '.join(dirs)
+
+  def sh_all(i, body, what):
+    _sh_until(ctx, i, f"bash -c 'for d in {each}; do {body} || exit 1; done'",
+              what)
+
+  sh_all(0, 'mkdir -p $d && echo 0 > $d/base', 'creating the directories')
+  _take_down(ctx, home)
+  sh_all(s, 'echo 1 > $d/first', 'creating in the first outage')
+  _bring_back(ctx, home)
+  sh_all(home, 'echo 2 > $d/between && rm -f $d/first', 'between the outages')
+  time.sleep(5)  # past any background work of the return
+  _take_down(ctx, home)
+
+  def check(i, want, what):
+    bad = {}
+    for d in dirs:
+      got = _sh_until(ctx, i, f'ls {d}', f'ls {what}').split()
+      if sorted(got) != sorted(want):
+        bad[os.path.basename(d)] = got
+    ctx.check(not bad, f'{what}, node{i}: {len(bad)} of {len(dirs)} '
+                       f'directories do not hold {want}: {str(bad)[:300]}')
+
+  check(s, ['base', 'between'], 'in the second outage')
+  sh_all(s, 'echo 3 > $d/second', 'creating in the second outage')
+  _bring_back(ctx, home)
+  for i in range(n):
+    check(i, ['base', 'between', 'second'], 'after the home returned')
+
+
+@test('metadata_stalls_in_outage', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_metadata_stalls_in_outage(ctx):
+  """One node is killed and comes back while every other node keeps doing
+  metadata operations: how long they stall, and which fail. The numbers are
+  the notes; an operation must not take OP_DEADLINE."""
+  n = len(ctx.hosts)
+  victim = n - 1
+  dirs = [ctx.p(f'st_{k}') for k in range(16 * n)]  # homed on every node
+  _sh_until(ctx, 0, "bash -c 'for d in " + ' '.join(dirs) +
+            "; do mkdir -p $d && echo 1 > $d/old || exit 1; done'", 'setup')
+  t0, marks = time.time(), {}
+
+  def killer(_):
+    time.sleep(10)
+    marks['killed'] = time.time()
+    _take_down(ctx, victim)
+    time.sleep(60)
+    marks['returned'] = time.time()
+    _bring_back(ctx, victim)
+
+  probe = lambda i: ctx.ok(i, 'op_stalls', dirs=dirs, tag=f'n{i}', secs=130,
+                           timeout=400)
+  outs = parallel(lambda f: f[0](f[1]),
+                  [(probe, i) for i in range(n - 1)] + [(killer, 0)])
+  for o in outs:
+    if isinstance(o, Exception):
+      raise o
+  worst = 0.0
+  for kind in outs[0]:
+    slow = [x for o in outs[:-1] for x in o[kind]['slow']]
+    count = sum(o[kind]['n'] for o in outs[:-1])
+    for name, lo, hi in (('before', t0, marks['killed']),
+                         ('outage', marks['killed'], marks['returned']),
+                         ('after return', marks['returned'], 1e12)):
+      s = [x for x in slow if lo <= x[0] < hi]
+      errs = sorted({x[2] for x in s if x[2]})
+      longest = max((x[1] for x in s), default=0.0)
+      worst = max(worst, longest)
+      ctx.note(f'{kind}, {name}: {len(s)} slow or failed (of {count} in '
+               f'all), longest {longest:.0f} ms, over 1 s: '
+               f'{sum(x[1] >= 1000 for x in s)}, failed: '
+               f'{sum(bool(x[2]) for x in s)} {errs}')
+  ctx.check(worst < OP_DEADLINE * 1000, f'an operation took {worst:.0f} ms')
+
+
+@test('link_home_cannot_ask_peers', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_link_home_cannot_ask_peers(ctx):
+  """A stand-in gives a file a second name. The home returns, but the nodes
+  that are up do not answer when it asks for a newer record: it must fail
+  the removal of the first name, not carry it out on its own older count,
+  which would empty the file. Once they answer, everything works."""
+  n = len(ctx.hosts)
+  size = 256 * 1024
+  a, b = ctx.p('ask_a'), ctx.p('ask_b')
+  ctx.ok(0, 'write_file', path=a, size=size, seed=13, fsync=True)
+  home = inode_home(ctx, 0, a)
+  ctx.check(home is not None and home < n, f'no home for {a}: {home}')
+  s = (home + 1) % n
+  ctx.note(f'home node{home}, stand-in node{s}')
+  _take_down(ctx, home)
+  _sh_until(ctx, s, f'ln {a} {b}', 'link at the stand-in')
+  ctx.cl.silence_peers(ctx.hosts[home], True)
+  _bring_back(ctx, home)
+  t0 = time.time()
+  r = ctx.ok(home, 'sh', cmd=f'timeout 100 stat -c %h {a}', timeout=120)
+  ctx.metrics['stat_unanswered_s'] = round(time.time() - t0, 1)
+  ctx.check(r['rc'] not in (0, 124), f'stat with no peer answering: {r}, '
+                                     f'want an I/O error in bounded time')
+  ctx.cl.silence_peers(ctx.hosts[home], False)
+  _check_link(ctx, home, b, size, 13, 2, 'once the peers answer')
+  _sh_until(ctx, home, f'rm {a}', 'removing the first name')
+  time.sleep(5)  # the purge of a file taken for nameless
+  for i in range(n):
+    _check_link(ctx, i, b, size, 13, 1, 'after the first name was removed')
+
+
+def _file_two_down(ctx, dirs, size):
+  """Take down a file's home and then the node standing in for it, such that
+  the next node can still serve the file.
+  Return (path, home), or None if no pair of nodes allows it."""
+  n = len(ctx.hosts)
+  homes = {}
+  for d in dirs:
+    ctx.ok(0, 'mkdir', path=d)
+    for k in range(3 * n):
+      p = f'{d}/a{k}'
+      ctx.ok(0, 'write_file', path=p, size=size, seed=12, fsync=True)
+      homes.setdefault((d, inode_home(ctx, 0, p)), p)
+  for home in range(n):
+    s1, s2 = (home + 1) % n, (home + 2) % n
+    mine = [homes[(d, home)] for d in dirs if (d, home) in homes]
+    _take_down(ctx, home)
+    # Stored by the first stand-in, so the second one has a copy to serve.
+    kept = []
+    for p in mine:
+      r = ctx.call(s1, 'sh', cmd=f'timeout 60 chmod 640 {p}')
+      if not (r.get('ok') and r['ret']['rc'] == 0):
+        time.sleep(20)  # the failover
+        r = ctx.call(s1, 'sh', cmd=f'timeout 60 chmod 640 {p}')
+      if r.get('ok') and r['ret']['rc'] == 0:
+        kept.append(p)
+    _take_down(ctx, s1)
+    time.sleep(30)  # the second failover
+    for p in kept:
+      r = ctx.call(s2, 'sh', cmd=f'timeout 60 stat {p}')
+      if r.get('ok') and r['ret']['rc'] == 0:
+        return p, home
+    ctx.note(f'nodes {home},{s1} down: none of {len(kept)} files reachable')
+    _bring_back(ctx, s1)
+    _bring_back(ctx, home)
+  return None
+
+
+@test('link_made_by_second_standin', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_link_made_by_second_standin(ctx):
+  """A file's home goes down, then the node standing in for it. The second
+  stand-in gives the file another name. When both are back, the first live
+  node after the home is not the one with the latest record: the home must
+  find it all the same, or removing one name empties the file."""
+  if REMOTE_COPIES < 2:
+    raise TestUnsupported('two nodes are down: CLIO_SUITE_REMOTE_COPIES=2')
+  n = len(ctx.hosts)
+  size = 8 * MiB
+  top = os.path.dirname(ctx.dir)
+  dirs = [f'{top}/far_{os.getpid()}_{k}' for k in range(8)]
+  got = _file_two_down(ctx, dirs, size)
+  if got is None:
+    raise TestUnsupported('every pair of nodes holds metadata of the path')
+  a, home = got
+  b = os.path.dirname(a) + '/linked'
+  s1, s2 = (home + 1) % n, (home + 2) % n
+  ctx.note(f'{a}: home node{home}, stand-ins node{s1} then node{s2}')
+  _sh_until(ctx, s2, f'ln {a} {b}', 'link at the second stand-in')
+  _bring_back(ctx, s1)
+  _bring_back(ctx, home)
+  time.sleep(5)
+  _sh_until(ctx, home, f'stat {b}', 'the second name at the returned home')
+  _sh_until(ctx, home, f'rm {a}', 'removing the first name')
+  time.sleep(5)  # the purge of a file taken for nameless
+  for i in range(n):
+    _check_link(ctx, i, b, size, 12, 1, 'after the first name was removed')
+  ctx.ok(0, 'sh', cmd=f'rm -rf {top}/far_{os.getpid()}_*', timeout=120)
 
 
 @test('open_handle_survives_home_loss', 'fault', min_nodes=2,

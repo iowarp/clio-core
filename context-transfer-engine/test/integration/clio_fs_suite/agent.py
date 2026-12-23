@@ -1416,6 +1416,53 @@ print(json.dumps({'bad': bad}))
             'out': p.stdout.decode(errors='replace')[-6000:],
             'err': p.stderr.decode(errors='replace')[-6000:]}
 
+  def op_op_stalls(self, dirs, tag, secs, slow_ms=200.0, threads=3):
+    """What a user sees while a node fails: for `secs`, `threads` threads per
+    kind of metadata operation repeat it over `dirs` (each holds a file
+    'old'). Returns, per kind, the count, and [start (wall time), ms, errno
+    name or ''] of every operation that took slow_ms or failed."""
+    kinds = {
+        'stat': lambda d, x: os.stat(f'{d}/old'),
+        'list': lambda d, x: os.listdir(d),
+        'chmod': lambda d, x: os.chmod(f'{d}/old', 0o600 + x % 8),
+        'create': lambda d, x: os.close(os.open(
+            f'{d}/{tag}_{x}', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)),
+        'unlink': lambda d, x: os.unlink(f'{d}/{tag}_{x}'),
+    }
+    out = {k: {'n': 0, 'slow': []} for k in kinds}
+    lock, stop_at = threading.Lock(), time.time() + secs
+
+    def one(kind, d, x):
+      t0, err = time.time(), ''
+      try:
+        kinds[kind](d, x)
+      except OSError as e:
+        err = errno_mod.errorcode.get(e.errno, str(e.errno))
+      ms = (time.time() - t0) * 1000.0
+      with lock:
+        out[kind]['n'] += 1
+        if ms >= slow_ms or err:
+          out[kind]['slow'].append([t0, round(ms, 1), err])
+      return not err
+
+    def run(todo, t):
+      x = t
+      while time.time() < stop_at:
+        ok = True
+        for kind in todo:  # an unlink only follows a create that worked
+          ok = ok and one(kind, dirs[x % len(dirs)], x)
+        x += threads
+        time.sleep(0.01)
+
+    ths = [threading.Thread(target=run, args=(todo, t), daemon=True)
+           for todo in (['stat'], ['list'], ['chmod'], ['create', 'unlink'])
+           for t in range(threads)]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return out
+
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.
 

@@ -407,16 +407,19 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   int load_err = 0;
-  CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
+  // Lazily loaded after a restart.
+  CLIO_CO_AWAIT(EnsureInode(
+      req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen));
   if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
     // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
     // this container owns, so "no such inode" here would be a guess.
     rc = kFsNotOwnerYet;
     CLIO_CO_RETURN;
   }
-  if (load_err != 0 && FindInode(req.id_) == nullptr) {
+  if (load_err != 0) {
     // The record is unreadable (its owner down with no copy here, #1166):
-    // nothing below may answer "no such inode" for it.
+    // nothing below may answer "no such inode" for it, or change a copy of
+    // it from an earlier outage.
     rc = load_err;
     CLIO_CO_RETURN;
   }

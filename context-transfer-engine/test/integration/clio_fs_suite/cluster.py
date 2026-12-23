@@ -130,6 +130,11 @@ SAFE_POOL_ID = '7100.0'
 SAFE_MEMBER_POOL_MAJOR = 7101  # members are 7101.0 .. 7106.0
 
 
+# Copies the replication pool keeps of each blob and inode record on the nodes
+# after its owner. Two node losses at once need 2.
+REMOTE_COPIES = int(os.environ.get('CLIO_SUITE_REMOTE_COPIES', '1'))
+
+
 class Cluster:
   """Owns the daemons, mounts and agents of an N-node clio-fs deployment."""
 
@@ -247,6 +252,10 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only: no peer says whether it holds a newer inode record
+        # (silence_peers()).
+        'CLIO_TEST_PEER_RECORD_FAIL_FILE':
+            f'{self.local_root}/test_peer_record',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -512,7 +521,7 @@ class Cluster:
                f'    replicate_period_ms: {self.replicate_period_ms}\n'
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
-               '    remote_copies: 1\n'
+               f'    remote_copies: {REMOTE_COPIES}\n'
                f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
       fs_next = '561.0'
     targets = (f'    targets:\n'
@@ -664,7 +673,8 @@ compose:
              f'{self.local_root}/conf {self.local_root}/test_partition '
              f'{self.local_root}/test_replace '
              f'{self.local_root}/test_late_push '
-             f'{self.local_root}/test_hold_flush; '
+             f'{self.local_root}/test_hold_flush '
+             f'{self.local_root}/test_peer_record; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -831,6 +841,12 @@ compose:
     (test hook CLIO_TEST_LATE_PUSH_FILE). [] releases them."""
     f = f'{self.local_root}/test_late_push'
     sh(host, f'echo "{" ".join(ops)}" > {f}' if ops else f'rm -f {f}')
+
+  def silence_peers(self, host, on):
+    """While on, `host` gets no answer when it asks the other nodes for a
+    newer inode record (test hook CLIO_TEST_PEER_RECORD_FAIL_FILE)."""
+    f = f'{self.local_root}/test_peer_record'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""

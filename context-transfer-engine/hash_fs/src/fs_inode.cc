@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
@@ -61,6 +62,30 @@ constexpr const char *kInodeKey = "~i";
 constexpr clio::run::u32 kOldInodeRecMagic = 0x31494643u;
 /** Wait between checks while another task stores the same inode (us). */
 constexpr double kStoreBusyPollUs = 20.0;
+/** kPeerAnswerWaitMs for a read of "/", which is then served as recorded
+ *  here. */
+constexpr clio::run::u64 kRootRecordWaitMs = 1000;
+/** The same before "/" is created: a new volume, or a home that lost its
+ *  store while another node still has the record. Allows for a node that is
+ *  slow to start. */
+constexpr clio::run::u64 kRootCreateWaitMs = 300000;
+/** A container that has been silent for longer than that gets this long to
+ *  answer each further question (ms), so that not every inode waits. */
+constexpr clio::run::u64 kSilentPeerTryMs = 50;
+/** A silence not confirmed for this long is forgotten (ms). */
+constexpr clio::run::u64 kSilenceForgetMs = 60000;
+
+/**
+ * Test hook: while the file named by CLIO_TEST_PEER_RECORD_FAIL_FILE exists,
+ * no other container answers this one's question for a newer inode record.
+ * Unset: one cached getenv.
+ * @return true if armed
+ */
+bool PeerRecordFailArmed() {
+  static const char *const path =
+      std::getenv("CLIO_TEST_PEER_RECORD_FAIL_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
 
 /**
  * Test hook (#1514): how long FlushInodes holds inode `packed` at the two
@@ -203,6 +228,7 @@ clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
     // Homed here: resident at once. The record is stored, nothing is dirty.
     std::lock_guard<std::mutex> g(meta_mu_);
     fi->last_use_ms_ = SteadyMs();
+    fi->member_epoch_ = CLIO_IPC->GetMembershipEpoch();
     if (inodes_.count(packed) == 0) inodes_[packed] = fi;
   }
   CLIO_CO_RETURN;
@@ -796,7 +822,7 @@ clio::run::TaskResume Runtime::StatInodeOnce(clio::run::u64 packed,
            InodeHome(packed), SteadyMs() - ei_t0, load_err);
     }
     std::shared_ptr<InodeState> fi = FindInode(packed);
-    if (fi == nullptr) {
+    if (fi == nullptr || load_err != 0) {
       // A record that could not be read is not a missing inode (#1166).
       resp.rc_ = load_err != 0 ? static_cast<clio::run::u32>(load_err) : ENOENT;
       CLIO_CO_RETURN;
@@ -1012,71 +1038,296 @@ bool Runtime::RecordNewer(const std::string &a, const std::string &b) {
   return ta > tb;
 }
 
-clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
-                                                  std::string *rec,
-                                                  clio::run::u32 *from) {
+clio::run::u64 Runtime::PeerDeadlineMs(clio::run::u32 c,
+                                       clio::run::u64 limit_ms) {
+  const clio::run::u64 now = SteadyMs();
+  std::lock_guard<std::mutex> g(meta_mu_);
+  auto it = silent_peers_.find(c);
+  if (it != silent_peers_.end() &&
+      now - it->second.last_ms_ > kSilenceForgetMs) {
+    silent_peers_.erase(it);
+    it = silent_peers_.end();
+  }
+  const clio::run::u64 since =
+      it != silent_peers_.end() ? it->second.since_ms_ : now;
+  return std::max(now + kSilentPeerTryMs, since + limit_ms);
+}
+
+void Runtime::NotePeerAnswer(clio::run::u32 c, clio::run::u64 asked_ms,
+                             bool answered) {
+  std::lock_guard<std::mutex> g(meta_mu_);
+  if (answered) {
+    silent_peers_.erase(c);
+    return;
+  }
+  auto it = silent_peers_.emplace(c, PeerSilence{asked_ms, asked_ms}).first;
+  it->second.last_ms_ = SteadyMs();
+}
+
+void Runtime::ParkAsk(clio::run::Future<clio::cte::core::TagXattrTask> &&f) {
+  using Ask = clio::run::Future<clio::cte::core::TagXattrTask>;
+  std::lock_guard<std::mutex> g(parked_mu_);
+  auto &v = parked_asks_;
+  v.erase(std::remove_if(v.begin(), v.end(),
+                         [](const Ask &p) { return p.IsComplete(); }),
+          v.end());
+  v.push_back(std::move(f));
+}
+
+clio::run::TaskResume Runtime::AwaitPeer(std::function<bool()> done,
+                                         clio::run::u32 c,
+                                         clio::run::u64 until_ms) {
   CLIO_TASK_BODY_BEGIN
-  rec->clear();
-  const clio::run::u32 n = NumContainers();
-  // The stand-in is the first live container after the home (the CTE's
-  // FailoverContainer rule). One failure at a time is the guarantee, so the
-  // first live successor is the one that served it.
-  for (clio::run::u32 i = 1; i < n; ++i) {
-    const clio::run::u32 c = (container_id_ + i) % n;
-    if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) continue;
-    std::string theirs;
-    bool found = false;
-    int lrc = 0;
-    CLIO_CO_AWAIT(RecLoadAt(
-        packed,
-        clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c)),
-        &theirs, &found, lrc));
-    if (lrc == 0 && found) {
-      *rec = theirs;
-      *from = c;
-    }
-    break;
+  // As in PushToHolders: poll at an eighth of the time waited so far.
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!done() && SteadyMs() < until_ms &&
+         clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+    const double waited_us = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t0).count();
+    CLIO_CO_AWAIT(clio::run::yield(
+        std::clamp(waited_us / 8.0, 25.0, 20000.0)));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
-                                                  std::string *rec,
-                                                  bool *found, bool &ok) {
+std::vector<clio::run::u32> Runtime::OtherContainers() {
+  std::vector<clio::run::u32> out;
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    if (c != container_id_) out.push_back(c);
+  }
+  return out;
+}
+
+void Runtime::DropDeadContainers(std::vector<clio::run::u32> *peers) {
+  peers->erase(std::remove_if(peers->begin(), peers->end(),
+                              [this](clio::run::u32 c) {
+                                return !clio::cte::core::ContainerNodeAlive(
+                                    pool_id_, c);
+                              }),
+               peers->end());
+}
+
+bool Runtime::MayAskAgain(const std::vector<clio::run::u32> &silent,
+                          clio::run::u64 limit_ms) {
+  clio::run::u64 until = 0;
+  for (clio::run::u32 c : silent) {
+    until = std::max(until, PeerDeadlineMs(c, limit_ms));
+  }
+  return until > SteadyMs() + kSilentPeerTryMs;
+}
+
+clio::run::TaskResume Runtime::AskPeerRecords(
+    clio::run::u64 packed, clio::run::u64 limit_ms,
+    std::vector<clio::run::u32> *peers, std::string *rec,
+    clio::run::u32 *from) {
+  CLIO_TASK_BODY_BEGIN
+  // All asked before any reply is awaited: one round trip, not one each.
+  const clio::run::u64 t0 = SteadyMs();
+  std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
+  std::vector<clio::run::u64> until;
+  for (clio::run::u32 c : *peers) {
+    until.push_back(PeerDeadlineMs(c, limit_ms));
+    asked.push_back(cte_.AsyncTagGetXattr(
+        FsUnpack(packed), kInodeKey,
+        clio::run::PoolQuery::DirectId(
+            static_cast<clio::run::ContainerId>(c))));
+  }
+  const bool fail = PeerRecordFailArmed();
+  std::vector<clio::run::u32> silent;
+  for (size_t i = 0; i < asked.size(); ++i) {
+    const clio::run::u32 c = (*peers)[i];
+    CLIO_CO_AWAIT(AwaitPeer([&asked, i] { return asked[i].IsComplete(); }, c,
+                            until[i]));
+    if (!asked[i].IsComplete()) {
+      ParkAsk(std::move(asked[i]));
+      NotePeerAnswer(c, t0, false);
+      silent.push_back(c);
+      continue;
+    }
+    CLIO_CO_AWAIT(asked[i]);
+    const bool answered = !fail && asked[i]->GetReturnCode() == 0;
+    NotePeerAnswer(c, t0, answered);
+    if (!answered) {
+      silent.push_back(c);
+      continue;
+    }
+    if (!asked[i]->found_) continue;
+    const std::string theirs = asked[i]->value_.str();
+    if (rec->empty() || RecordNewer(theirs, *rec)) {
+      *rec = theirs;
+      *from = c;
+    }
+  }
+  peers->swap(silent);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FetchPeerRecord(clio::run::u64 packed,
+                                               clio::run::u64 limit_ms,
+                                               std::string *rec,
+                                               clio::run::u32 *from,
+                                               bool &ok) {
   CLIO_TASK_BODY_BEGIN
   ok = true;
-  if (InodeHome(packed) == container_id_ && NumContainers() > 1 &&
-      !OrdinaryInodeReload(packed)) {
-    // (An inode this home evicted cleanly in this membership epoch skips
-    // this: no stand-in served it since.)
-    // While this node was down (or cut off) its successor served the inode
-    // and stored every record it wrote -- creates included -- in ITS core:
-    // replication copies tag xattrs but never hands them back. Left
-    // there, a file created during the outage vanishes once this home is
-    // back, and a change made there is undone. Take the stand-in's record
-    // when it is newer and keep it here.
+  rec->clear();
+  std::vector<clio::run::u32> peers = OtherContainers();
+  const clio::run::u64 t0 = SteadyMs();
+  for (;;) {
+    // One declared dead is not waited for: what it stored is on its
+    // successor too, which is asked as well.
+    DropDeadContainers(&peers);
+    if (peers.empty()) break;
+    CLIO_CO_AWAIT(AskPeerRecords(packed, limit_ms, &peers, rec, from));
+    DropDeadContainers(&peers);
+    if (peers.empty()) break;
+    if (!MayAskAgain(peers, limit_ms)) {
+      ok = false;
+      break;
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kPeerAskAgainUs));
+  }
+  const clio::run::u64 waited = SteadyMs() - t0;
+  if (!ok) {
+    HLOG(kError, "filesystem: inode {}: container {} ({} in all) is up but "
+         "does not say whether it holds a newer record (waited {} ms)",
+         packed, peers.front(), peers.size(), waited);
+  } else if (waited >= 1000) {
+    HLOG(kWarning, "filesystem: inode {}: waited {} ms for the other "
+         "containers' records", packed, waited);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
+                                                bool change, std::string *rec,
+                                                bool *found, bool *verified,
+                                                int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  *verified = true;
+  CLIO_CO_AWAIT(
+      RecLoadAt(packed, clio::run::PoolQuery::Local(), rec, found, rc));
+  if (rc != 0) {
+    rc = EIO;
+    CLIO_CO_RETURN;
+  }
+  // An inode this container evicted cleanly in this membership epoch: no
+  // other container served it since.
+  if (NumContainers() <= 1 || OrdinaryInodeReload(packed)) CLIO_CO_RETURN;
+  // While this node was down (or cut off) another served the inode and
+  // stored every record it wrote -- creates included -- in ITS core:
+  // replication copies tag xattrs to successors but never hands them back.
+  // Left there, a file created during the outage vanishes once this
+  // container serves again, and a change made there is undone; a link made
+  // there is lost from the count, and removing the other name then empties
+  // the file. Which container it was is not known here (with two nodes down
+  // it is not the first one after the home), so all of them are asked.
+  {
     std::string theirs;
     clio::run::u32 from = 0;
-    CLIO_CO_AWAIT(FetchStandInRecord(packed, &theirs, &from));
+    bool ok = true;
+    // "/" is read from what this container has when others are silent: a
+    // mount must not depend on every node having started. Only until they
+    // answer (kUnverifiedEpoch), and never as the base of a change.
+    // Nor is "/" created anew before all of them said they have none.
+    const bool root = packed == FsPack(FsRootId());
+    const bool root_read = root && !change && *found;
+    const clio::run::u64 limit_ms =
+        root_read ? kRootRecordWaitMs
+                  : (root && !*found) ? kRootCreateWaitMs : kPeerAnswerWaitMs;
+    CLIO_CO_AWAIT(FetchPeerRecord(packed, limit_ms, &theirs, &from, ok));
+    if (!ok && root_read) {
+      *verified = false;
+    } else if (!ok) {
+      rc = EIO;
+      CLIO_CO_RETURN;
+    }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec))) {
-      int src = 0;
-      CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, src));
-      if (src != 0) {
+      CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, rc));
+      if (rc != 0) {
         // Not kept here: serve nothing rather than the older record.
-        ok = false;
+        rc = EIO;
         CLIO_CO_RETURN;
       }
-      HLOG(kWarning, "filesystem: inode {} took the record container {} "
-           "stored while it served this home", packed, from);
+      HLOG(kWarning, "filesystem: inode {} took the newer record that "
+           "container {} holds", packed, from);
       *rec = theirs;
       *found = true;
     }
-    // The successor's copy stays: the replication chimod's copy for the
+    // The other copy stays: it is the replication chimod's copy for the
     // next outage.
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+bool Runtime::StaleStandInLocked(clio::run::u64 packed,
+                                 const InodeState &fi) {
+  if (fi.member_epoch_ == kUnverifiedEpoch) return true;
+  auto *ipc = CLIO_IPC;
+  return InodeHome(packed) != container_id_ &&
+         fi.member_epoch_ != ipc->GetMembershipEpoch();
+}
+
+clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
+                                                   bool change, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  const clio::run::u64 epoch = CLIO_IPC->GetMembershipEpoch();
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
+      CLIO_CO_RETURN;
+    }
+    const InodeState &fi = *it->second;
+    if (it->second.use_count() == 1 && fi.open_count_ == 0 && !fi.dirty_ &&
+        inode_dirty_.count(packed) == 0 && inode_storing_.count(packed) == 0) {
+      inodes_.erase(it);  // the caller loads it again
+      CLIO_CO_RETURN;
+    }
+  }
+  // Open here (a handle of the earlier outage) or in use: it stays, and
+  // takes over what the home changed since.
+  std::string rec;
+  bool found = false, verified = true;
+  CLIO_CO_AWAIT(LoadNewestRecord(packed, change, &rec, &found, &verified, rc));
+  if (rc != 0) CLIO_CO_RETURN;
+  {
+    Inode now;
+    clio::run::u64 size = 0;
+    clio::run::u32 writer = kNoRecWriter;
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
+      CLIO_CO_RETURN;  // another task did it
+    }
+    InodeState &fi = *it->second;
+    if (found && DecodeInodeRecord(rec, &now, &size, &writer, nullptr) &&
+        now.ctime_ > fi.ctime_) {
+      TakeNewerAttrsLocked(now, &fi);
+    }
+    fi.member_epoch_ = verified ? epoch : kUnverifiedEpoch;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
+  fi->nlink_ = now.nlink_;
+  fi->mode_ = now.mode_;
+  fi->uid_ = now.uid_;
+  fi->gid_ = now.gid_;
+  fi->atime_ = std::max(fi->atime_, now.atime_);
+  fi->mtime_ = std::max(fi->mtime_, now.mtime_);
+  fi->ctime_ = now.ctime_;
+  fi->orphan_ = now.orphan_;
+  fi->has_xattr_ = fi->has_xattr_ || now.has_xattr_;
+  fi->push_seq_ = std::max(fi->push_seq_, now.push_seq_);
+  // Copies registered with the home meanwhile: the next change tells all.
+  fi->holders_unknown_ = true;
 }
 
 clio::run::TaskResume Runtime::ReconcileLoadedInode(
@@ -1129,12 +1380,29 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
+clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
+                                           bool change) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
-  if (packed == 0 || InodeOwner(packed) != container_id_ ||
-      FindInode(packed) != nullptr || IsDying(packed)) {
+  if (packed == 0 || InodeOwner(packed) != container_id_ || IsDying(packed)) {
     CLIO_CO_RETURN;
+  }
+  bool stale = false;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it != inodes_.end()) {
+      stale = StaleStandInLocked(packed, *it->second);
+      it->second->last_use_ms_ = SteadyMs();  // the home cache's LRU
+      if (!stale) CLIO_CO_RETURN;
+    }
+  }
+  if (stale) {
+    // Served here in an earlier outage: its home may have changed it since.
+    int rrc = 0;
+    CLIO_CO_AWAIT(RefreshStandInInode(packed, change, rrc));
+    if (rrc != 0 && err != nullptr) *err = rrc;
+    if (rrc != 0 || FindInode(packed) != nullptr) CLIO_CO_RETURN;
   }
   {
     bool ready = false;
@@ -1142,22 +1410,16 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     if (!ready) CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(packed);
+  // From before the read: a change of membership during it makes it stale.
+  const clio::run::u64 epoch = CLIO_IPC->GetMembershipEpoch();
   std::string rec;
-  bool found = false;
+  bool found = false, verified = true;
   {
     int lrc = 0;
     CLIO_CO_AWAIT(
-        RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found, lrc));
+        LoadNewestRecord(packed, change, &rec, &found, &verified, lrc));
     if (lrc != 0) {
-      if (err != nullptr) *err = EIO;
-      CLIO_CO_RETURN;
-    }
-  }
-  {
-    bool ok = true;
-    CLIO_CO_AWAIT(AdoptStandInRecord(packed, &rec, &found, ok));
-    if (!ok) {
-      if (err != nullptr) *err = EIO;
+      if (err != nullptr) *err = lrc;
       CLIO_CO_RETURN;
     }
   }
@@ -1202,6 +1464,7 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   if (dying_.count(packed) != 0) CLIO_CO_RETURN;
   ApplyInodeMarkLocked(packed, fi.get());
   fi->last_use_ms_ = SteadyMs();
+  fi->member_epoch_ = verified ? epoch : kUnverifiedEpoch;
   inodes_.emplace(packed, fi);  // a racing loader may have won: keep it
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
