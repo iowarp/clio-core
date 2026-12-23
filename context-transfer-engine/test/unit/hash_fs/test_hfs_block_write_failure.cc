@@ -50,6 +50,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <set>
@@ -208,14 +209,22 @@ std::set<std::string> ListNames(clio::cte::hash_fs::Client *cfs,
  */
 class FailWrites {
  public:
-  /** @param kind the CommitKind to fail */
-  explicit FailWrites(const std::string &kind)
+  /**
+   * @param kind the CommitKind to fail
+   * @param once fail one write only (the undo's write then succeeds)
+   */
+  explicit FailWrites(const std::string &kind, bool once = false)
       : path_(ctp::SystemInfo::Getenv(kFailEnv)) {
     const std::string tmp = path_ + ".tmp";
-    std::ofstream(tmp) << kind << "\n";
+    std::ofstream(tmp) << kind << (once ? " once" : "") << "\n";
     fs::rename(tmp, path_);
   }
-  ~FailWrites() { fs::remove(path_); }
+  ~FailWrites() {
+    std::error_code ec;  // a write failed once removes it itself
+    fs::remove(path_, ec);
+  }
+  /** @return whether the next such write still fails */
+  bool Armed() const { return fs::exists(path_); }
 
  private:
   std::string path_;
@@ -251,6 +260,215 @@ std::vector<std::string> HalfNames(bool odd, size_t n,
     }
   }
   return out;
+}
+
+/**
+ * Link count of an entry.
+ * @param cfs filesystem client
+ * @param path path without the clio:: prefix
+ * @return its st_nlink (0 when absent)
+ */
+clio::run::u32 LinksOf(clio::cte::hash_fs::Client *cfs,
+                       const std::string &path) {
+  auto t = cfs->AsyncGetattr(path);
+  t.Wait();
+  return t->exists_ != 0 ? t->nlink_ : 0;
+}
+
+/** An operation that must fail and change nothing. */
+struct FailedOp {
+  const char *name_;  ///< shown on failure
+  const char *kind_;  ///< the write to fail, once
+  std::function<int(clio::cte::hash_fs::Client *)> run_;  ///< 0 on success
+};
+
+/** Return code of a namespace task. */
+template <typename FutureT>
+int RcOf(FutureT t) {
+  t.Wait();
+  return static_cast<int>(t->GetReturnCode());
+}
+
+/** Every operation that writes a directory block, and each write it makes. */
+std::vector<FailedOp> FailedOps() {
+  using C = clio::cte::hash_fs::Client;
+  auto mkdir = [](C *c) { return RcOf(c->AsyncMkdir("/ops/new")); };
+  auto rmdir = [](C *c) { return RcOf(c->AsyncRmdir("/ops/dir")); };
+  auto move = [](C *c) { return RcOf(c->AsyncRename("/ops/f", "/ops/new")); };
+  auto over = [](C *c) { return RcOf(c->AsyncRename("/ops/f", "/ops/g")); };
+  auto movedir = [](C *c) {
+    return RcOf(c->AsyncRename("/ops/full", "/ops/new"));
+  };
+  auto overdir = [](C *c) {
+    return RcOf(c->AsyncRename("/ops/full", "/ops/dir"));
+  };
+  return {
+      {"create", "insert",
+       [](C *c) {
+         const int fd = c->OpenFd("clio::/ops/new", O_CREAT | O_RDWR, 0644);
+         if (fd < 0) return 1;
+         c->CloseFd(fd);
+         return 0;
+       }},
+      {"symlink", "insert",
+       [](C *c) { return RcOf(c->AsyncSymlink("/ops/f", "/ops/new")); }},
+      {"link", "insert",
+       [](C *c) { return RcOf(c->AsyncLink("/ops/f", "/ops/new")); }},
+      {"unlink", "remove",
+       [](C *c) { return RcOf(c->AsyncUnlink("/ops/f")); }},
+      {"mkdir, the reservation", "mark", mkdir},
+      {"mkdir, the name", "insert", mkdir},
+      {"rmdir, the mark", "mark", rmdir},
+      {"rmdir, the name", "remove", rmdir},
+      {"rename, the mark", "mark", move},
+      {"rename, the new name", "insert", move},
+      {"rename, the old name", "remove", move},
+      {"rename over a file, the new name", "insert", over},
+      {"rename over a file, the old name", "remove", over},
+      {"rename a directory, the new name", "insert", movedir},
+      {"rename a directory, the old name", "remove", movedir},
+      {"rename over a directory, the new name", "insert", overdir},
+      {"rename over a directory, the old name", "remove", overdir},
+  };
+}
+
+/** The entries of the operations scenario are what they were made as. */
+bool OpsIntact(clio::cte::hash_fs::Client *cfs) {
+  const std::set<std::string> want = {"f", "g", "dir", "full"};
+  bool ok = ListNames(cfs, "clio::/ops") == want &&
+            ListNames(cfs, "clio::/ops/dir").empty() &&
+            ListNames(cfs, "clio::/ops/full") == std::set<std::string>{"in"} &&
+            LinksOf(cfs, "/ops/f") == 1 && LinksOf(cfs, "/ops/g") == 1;
+  if (ok) {
+    CheckFile(cfs, "clio::/ops/f", Pattern(kBytes, 11));
+    CheckFile(cfs, "clio::/ops/g", Pattern(kBytes, 12));
+    CheckFile(cfs, "clio::/ops/full/in", Pattern(kBytes, 13));
+  }
+  return ok;
+}
+
+/** Child: each operation with each of its block writes failing once. */
+void ChangeOps(clio::cte::hash_fs::Client *cfs) {
+  Mkdir(cfs, "/ops");
+  Mkdir(cfs, "/ops/dir");
+  Mkdir(cfs, "/ops/full");
+  WriteFile(cfs, "clio::/ops/f", Pattern(kBytes, 11), true);
+  WriteFile(cfs, "clio::/ops/g", Pattern(kBytes, 12), true);
+  WriteFile(cfs, "clio::/ops/full/in", Pattern(kBytes, 13), true);
+  int bad = 0;
+  for (const FailedOp &op : FailedOps()) {
+    int rc = 0;
+    bool fired = false;
+    {
+      FailWrites f(op.kind_, /*once=*/true);
+      rc = op.run_(cfs);
+      fired = !f.Armed();
+    }
+    const bool intact = OpsIntact(cfs);
+    // An empty directory that a failed rmdir gives back takes files again.
+    WriteFile(cfs, "clio::/ops/dir/x", Pattern(kBytes, 14), true);
+    REQUIRE(cfs->RemovePath("clio::/ops/dir/x") == 0);
+    std::cout << op.name_ << ": rc " << rc << " write failed " << fired
+              << " state kept " << intact << std::endl;
+    bad += rc == 0 || !fired || !intact;
+    if (!intact) break;  // the rest would report the same damage
+  }
+  REQUIRE(bad == 0);
+}
+
+/** Child, after the restart: nothing changed, and every operation works. */
+void VerifyOps(clio::cte::hash_fs::Client *cfs) {
+  REQUIRE(OpsIntact(cfs));
+  Mkdir(cfs, "/ops/new");
+  REQUIRE(RcOf(cfs->AsyncRmdir("/ops/new")) == 0);
+  REQUIRE(RcOf(cfs->AsyncRename("/ops/full", "/ops/dir")) == 0);
+  REQUIRE(RcOf(cfs->AsyncRename("/ops/f", "/ops/g")) == 0);
+  CheckFile(cfs, "clio::/ops/g", Pattern(kBytes, 11));
+  CheckFile(cfs, "clio::/ops/dir/in", Pattern(kBytes, 13));
+  REQUIRE(cfs->RemovePath("clio::/ops/g") == 0);
+  REQUIRE(ListNames(cfs, "clio::/ops") == std::set<std::string>{"dir"});
+}
+
+/** Where the full-store scenario keeps the names that must exist. */
+std::string ModelPath() {
+  return ctp::SystemInfo::Getenv(kFailEnv) + ".model";
+}
+
+/** Long names, so that directory blocks fill the store and not inodes. */
+std::string LongName(const std::string &stem, int i) {
+  return stem + std::to_string(i) + "_" + std::string(200, 'n');
+}
+
+/**
+ * Child: fill a small store with names until it refuses them, then rename,
+ * link and remove files in it. An operation that reports an error must have
+ * changed nothing, so the names are known exactly.
+ */
+void ChangeFull(clio::cte::hash_fs::Client *cfs) {
+  constexpr int kMaxFiles = 60000, kRefused = 40, kChanges = 150;
+  Mkdir(cfs, "/full");
+  const std::string d = "clio::/full/";
+  std::set<std::string> model;
+  std::vector<std::string> made;
+  int refused = 0;
+  for (int i = 0; i < kMaxFiles && refused < kRefused; ++i) {
+    const std::string n = LongName("f", i);
+    const int fd = cfs->OpenFd(d + n, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+      ++refused;
+      continue;
+    }
+    model.insert(n);
+    made.push_back(n);
+    if (i % 50 == 0) (void)cfs->SyncFd(fd);
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+  std::cout << made.size() << " files made, then " << refused
+            << " creates refused" << std::endl;
+  REQUIRE(refused == kRefused);
+  int failed = 0;
+  for (int i = 0; i < kChanges; ++i) {
+    const std::string &from = made[static_cast<size_t>(i) * 3];
+    const std::string to = LongName(i % 2 == 0 ? "renamed" : "linked", i);
+    const int rc = i % 2 == 0
+                       ? RcOf(cfs->AsyncRename("/full/" + from, "/full/" + to))
+                       : RcOf(cfs->AsyncLink("/full/" + from, "/full/" + to));
+    failed += rc != 0;
+    if (rc == 0) model.insert(to);
+    if (rc == 0 && i % 2 == 0) model.erase(from);
+  }
+  int removed = 0;
+  for (int i = 0; i < kChanges; ++i) {
+    const std::string &n = made[static_cast<size_t>(i) * 3 + 1];
+    if (RcOf(cfs->AsyncUnlink("/full/" + n)) != 0) continue;
+    model.erase(n);
+    ++removed;
+  }
+  std::cout << failed << " of " << kChanges << " renames and links refused; "
+            << removed << " of " << kChanges << " files removed" << std::endl;
+  const std::set<std::string> live = ListNames(cfs, "clio::/full");
+  std::ofstream out(ModelPath());
+  for (const std::string &n : model) out << n << "\n";
+  out.close();
+  REQUIRE(live == model);
+}
+
+/** Child, after the restart: exactly the names that must exist. */
+void VerifyFull(clio::cte::hash_fs::Client *cfs) {
+  std::ifstream in(ModelPath());
+  const std::set<std::string> want((std::istream_iterator<std::string>(in)),
+                                   std::istream_iterator<std::string>());
+  REQUIRE(!want.empty());
+  const std::set<std::string> got = ListNames(cfs, "clio::/full");
+  size_t lost = 0, extra = 0, dead = 0;
+  for (const std::string &n : want) {
+    lost += got.count(n) == 0;
+    dead += got.count(n) != 0 && !Exists(cfs, "clio::/full/" + n);
+  }
+  for (const std::string &n : got) extra += want.count(n) == 0;
+  std::cout << want.size() << " names expected: " << lost << " lost, " << extra
+            << " extra, " << dead << " without a file" << std::endl;
+  REQUIRE(lost + extra + dead == 0);
 }
 
 /** The files of the split scenario. */
@@ -384,6 +602,14 @@ void RunBody(clio::cte::hash_fs::Client *cfs, const std::string &phase) {
     ChangeVictim(cfs);
   } else if (phase == "change_split") {
     ChangeSplit(cfs);
+  } else if (phase == "change_ops") {
+    ChangeOps(cfs);
+  } else if (phase == "change_full") {
+    ChangeFull(cfs);
+  } else if (phase == "full") {
+    VerifyFull(cfs);
+  } else if (phase == "ops") {
+    VerifyOps(cfs);
   } else if (phase == "src") {
     VerifyRename(cfs, "clio::/src_fail", 1);
   } else if (phase == "dst") {
@@ -416,8 +642,13 @@ int RunPhase(const std::string &phase, const fs::path &work) {
   return rc;
 }
 
-/** Write the runtime config: a persistent core and hash_fs over it. */
-std::string WriteConfig(const fs::path &work) {
+/**
+ * Write the runtime config: a persistent core and hash_fs over it.
+ * @param work directory for its files
+ * @param capacity size of the store
+ * @return the config's path
+ */
+std::string WriteConfig(const fs::path &work, const std::string &capacity) {
   auto p = [&work](const char *name) { return (work / name).generic_string(); };
   const std::string yaml = p("block_fail.yaml");
   std::ofstream(yaml)
@@ -430,7 +661,7 @@ std::string WriteConfig(const fs::path &work) {
          "    storage:\n"
          "      - path: \"" << p("tier.dat") << "\"\n"
          "        bdev_type: file\n"
-         "        capacity_limit: 128mb\n"
+         "        capacity_limit: " << capacity << "\n"
          "        score: 0.2\n"
          "        persistence_level: long_term\n"
          "    performance:\n"
@@ -465,15 +696,27 @@ TEST_CASE("failed block writes: phase body (runs in a child process)",
   RunBody(cfs, phase);
 }
 
-TEST_CASE("a failed directory-block write in a rename or a split loses no file",
-          "[block_fail]") {
+namespace {
+/**
+ * Make changes in one runtime, kill it, and check them in a second one.
+ * @param name distinguishes the work directory
+ * @param capacity size of the store
+ * @param change phases to run in the first runtime
+ * @param verify phases to run in the second
+ * @param logged texts the first runtime must have logged
+ * @return how many phases or texts failed
+ */
+int RunCrashScenario(const std::string &name, const std::string &capacity,
+                     const std::vector<const char *> &change,
+                     const std::vector<const char *> &verify,
+                     const std::vector<std::string> &logged) {
   std::string user = ctp::SystemInfo::Getenv("USER");
   if (user.empty()) user = "user";
   const fs::path work =
-      fs::temp_directory_path() / ("clio_hfs_block_fail_" + user);
+      fs::temp_directory_path() / ("clio_hfs_" + name + "_" + user);
   fs::remove_all(work);
   fs::create_directories(work);
-  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work, capacity), 1);
   ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
@@ -485,24 +728,19 @@ TEST_CASE("a failed directory-block write in a rename or a split loses no file",
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
-    for (const char *phase :
-         {"change_src", "change_dst", "change_victim", "change_split"}) {
-      bad += RunPhase(phase, work) != 0;
-    }
+    for (const char *phase : change) bad += RunPhase(phase, work) != 0;
     server.Kill();
   }
   {
-    // Every kind really was failed: a scenario whose hook never matched
-    // would pass having tested nothing.
+    // What each scenario is about really happened: one whose write never
+    // failed would pass having tested nothing.
     std::ifstream in((work / "runtime_first.log").string());
     const std::string log((std::istreambuf_iterator<char>(in)),
                           std::istreambuf_iterator<char>());
-    for (const char *kind : {"remove", "insert", "split"}) {
-      const bool fired =
-          log.find(std::string("the ") + kind + " write of") !=
-          std::string::npos;
-      std::cout << "hook fired for " << kind << ": " << fired << std::endl;
-      bad += !fired;
+    for (const std::string &text : logged) {
+      const bool found = log.find(text) != std::string::npos;
+      std::cout << "logged \"" << text << "\": " << found << std::endl;
+      bad += !found;
     }
   }
   {
@@ -511,17 +749,39 @@ TEST_CASE("a failed directory-block write in a rename or a split loses no file",
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
     REQUIRE(server.WaitForReady());
-    for (const char *phase : {"src", "dst", "victim", "split"}) {
-      bad += RunPhase(phase, work) != 0;
-    }
+    for (const char *phase : verify) bad += RunPhase(phase, work) != 0;
     (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
                           (work / "stop.log").string(), 120);
     (void)WaitDaemonExit(&server, 60000);
     server.Stop();
   }
   ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
-  REQUIRE(bad == 0);
-  fs::remove_all(work);
+  if (bad == 0) fs::remove_all(work);
+  return bad;
+}
+}  // namespace
+
+TEST_CASE("a failed directory-block write in a rename or a split loses no file",
+          "[block_fail]") {
+  REQUIRE(RunCrashScenario(
+              "block_fail", "128mb",
+              {"change_src", "change_dst", "change_victim", "change_split"},
+              {"src", "dst", "victim", "split"},
+              {"the remove write of", "the insert write of",
+               "the split write of"}) == 0);
+}
+
+TEST_CASE("an operation whose directory-block write fails changes nothing",
+          "[block_ops]") {
+  REQUIRE(RunCrashScenario("block_ops", "128mb", {"change_ops"}, {"ops"},
+                           {"the remove write of", "the insert write of",
+                            "the mark write of"}) == 0);
+}
+
+TEST_CASE("a full store keeps every name it accepted and no other",
+          "[block_full]") {
+  REQUIRE(RunCrashScenario("block_full", "8mb", {"change_full"}, {"full"},
+                           {"writing inode-table block"}) == 0);
 }
 
 SIMPLE_TEST_MAIN()

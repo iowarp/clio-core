@@ -160,12 +160,14 @@ if(UNIX)
       clio_cte_stream_runtime
       clio_bdev_runtime
       clio_admin_runtime)
-  add_test(NAME hfs_block_write_failure
-      COMMAND test_hfs_block_write_failure "[block_fail]"
-      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-  set_tests_properties(hfs_block_write_failure PROPERTIES
-      RESOURCE_LOCK "clio_runtime"
-      TIMEOUT 300
-      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
-      LABELS "unit;cte;hash_fs")
+  foreach(scenario fail ops full)
+    add_test(NAME hfs_block_write_failure_${scenario}
+        COMMAND test_hfs_block_write_failure "[block_${scenario}]"
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    set_tests_properties(hfs_block_write_failure_${scenario} PROPERTIES
+        RESOURCE_LOCK "clio_runtime"
+        TIMEOUT 300
+        ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+        LABELS "unit;cte;hash_fs")
+  endforeach()
 endif()

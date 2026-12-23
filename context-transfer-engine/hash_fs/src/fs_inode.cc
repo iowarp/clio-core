@@ -283,7 +283,9 @@ clio::run::TaskResume Runtime::InodeDiscard(const FsReq &req) {
       handles_.erase(it);
     }
   }
-  CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  if ((req.flags_ & kDiscardKeepRecord) == 0) {
+    CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
