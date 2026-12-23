@@ -228,7 +228,7 @@ clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
     // Homed here: resident at once. The record is stored, nothing is dirty.
     std::lock_guard<std::mutex> g(meta_mu_);
     fi->last_use_ms_ = SteadyMs();
-    fi->member_epoch_ = CLIO_IPC->GetMembershipEpoch();
+    fi->peer_loss_ = PeerLossStamp();
     if (inodes_.count(packed) == 0) inodes_[packed] = fi;
   }
   CLIO_CO_RETURN;
@@ -1230,7 +1230,7 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     bool ok = true;
     // "/" is read from what this container has when others are silent: a
     // mount must not depend on every node having started. Only until they
-    // answer (kUnverifiedEpoch), and never as the base of a change.
+    // answer (kUnverified), and never as the base of a change.
     // Nor is "/" created anew before all of them said they have none.
     const bool root = packed == FsPack(FsRootId());
     const bool root_read = root && !change && *found;
@@ -1265,17 +1265,16 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
 
 bool Runtime::StaleStandInLocked(clio::run::u64 packed,
                                  const InodeState &fi) {
-  if (fi.member_epoch_ == kUnverifiedEpoch) return true;
-  auto *ipc = CLIO_IPC;
+  if (fi.peer_loss_ == kUnverified) return true;
   return InodeHome(packed) != container_id_ &&
-         fi.member_epoch_ != ipc->GetMembershipEpoch();
+         fi.peer_loss_ != PeerLossStamp();
 }
 
 clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
                                                    bool change, int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
-  const clio::run::u64 epoch = CLIO_IPC->GetMembershipEpoch();
+  const clio::run::u64 loss = PeerLossStamp();
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     auto it = inodes_.find(packed);
@@ -1285,6 +1284,7 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
     const InodeState &fi = *it->second;
     if (it->second.use_count() == 1 && fi.open_count_ == 0 && !fi.dirty_ &&
         inode_dirty_.count(packed) == 0 && inode_storing_.count(packed) == 0) {
+      KeepLeases(&left_inode_leases_, packed, fi.holder_lease_ms_);
       inodes_.erase(it);  // the caller loads it again
       CLIO_CO_RETURN;
     }
@@ -1309,7 +1309,7 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
         now.ctime_ > fi.ctime_) {
       TakeNewerAttrsLocked(now, &fi);
     }
-    fi.member_epoch_ = verified ? epoch : kUnverifiedEpoch;
+    fi.peer_loss_ = verified ? loss : kUnverified;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1410,8 +1410,8 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
     if (!ready) CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(packed);
-  // From before the read: a change of membership during it makes it stale.
-  const clio::run::u64 epoch = CLIO_IPC->GetMembershipEpoch();
+  // From before the read: a peer lost during it makes the copy stale.
+  const clio::run::u64 loss = PeerLossStamp();
   std::string rec;
   bool found = false, verified = true;
   {
@@ -1464,7 +1464,8 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
   if (dying_.count(packed) != 0) CLIO_CO_RETURN;
   ApplyInodeMarkLocked(packed, fi.get());
   fi->last_use_ms_ = SteadyMs();
-  fi->member_epoch_ = verified ? epoch : kUnverifiedEpoch;
+  fi->peer_loss_ = verified ? loss : kUnverified;
+  TakeLeases(&left_inode_leases_, packed, &fi->holder_lease_ms_);
   inodes_.emplace(packed, fi);  // a racing loader may have won: keep it
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

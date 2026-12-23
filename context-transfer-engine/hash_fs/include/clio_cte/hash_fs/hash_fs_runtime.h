@@ -496,9 +496,20 @@ class Runtime : public clio::run::Container {
   clio::run::u64 started_ms_ = 0;
 
   // ---- inodes this container is home for ----
-  /** InodeState::member_epoch_ of a record that a live container may have a
+  /** InodeState::peer_loss_ of a record that a live container may have a
    *  newer version of ("/" only): checked again at every access. */
-  static constexpr clio::run::u64 kUnverifiedEpoch = ~0ull;
+  static constexpr clio::run::u64 kUnverified = ~0ull;
+  /**
+   * What changes whenever a peer is declared dead that this node heard from
+   * since the last time: a stand-in's copy loaded under another value may
+   * have been changed by its home in between. (Not the membership epoch,
+   * which moves every few seconds while a node stays dead.)
+   * @return the value now
+   */
+  static clio::run::u64 PeerLossStamp() {
+    auto *ipc = CLIO_IPC;
+    return ipc->LastLivenessChangeNs();
+  }
   /**
    * An inode resident on its home: its persisted attributes (the Inode
    * base, what its record holds) plus state that lives only in memory.
@@ -532,9 +543,9 @@ class Runtime : public clio::run::Container {
     /** Steady ms of its last use (FindInode, a load). The memory budget
      *  evicts the least recently used clean inodes first. */
     clio::run::u64 last_use_ms_ = 0;
-    /** Membership epoch it was loaded in. A stand-in's copy is good for that
-     *  epoch only: see StaleStandInLocked. */
-    clio::run::u64 member_epoch_ = 0;  ///< or kUnverifiedEpoch
+    /** PeerLossStamp it was loaded under, or kUnverified. A stand-in's copy
+     *  is good for that one only: see StaleStandInLocked. */
+    clio::run::u64 peer_loss_ = 0;
     /** A link change or name stamp moved its ctime since it was created or
      *  loaded here: ctime is then a published name version (#1519), and a
      *  batch create's client creation time may no longer replace it. */
@@ -580,8 +591,8 @@ class Runtime : public clio::run::Container {
   struct TableBlockSlot {
     InodeTableBlock blk_;
     bool home_ = false;                ///< this container is the home
-    /** Home: membership epoch it was loaded in (StaleStandInBlockLocked). */
-    clio::run::u64 member_epoch_ = 0;
+    /** Home: PeerLossStamp it was loaded under (StaleStandInBlockLocked). */
+    clio::run::u64 peer_loss_ = 0;
     clio::run::u32 home_id_ = 0;       ///< the home (cached copies)
     // ---- home only (ns_mu_) ----
     /** Containers caching a copy -> their registration number (a failed
@@ -687,6 +698,58 @@ class Runtime : public clio::run::Container {
    *  home, kept after the real home returns so it can fetch the newest copy. */
   std::unordered_map<TableBlockKey, std::pair<std::string, clio::run::u64>,
                      TableBlockKeyHash> handback_;
+
+  // ---- leases that outlive a home copy ----
+  /** Steady ms each container's lease ends. */
+  using LeaseMap = std::map<clio::run::u32, clio::run::u64>;
+  /** Leases on home blocks dropped here to be loaded again (ns_mu_): their
+   *  holders still trust their copies, so the next load must tell them. */
+  std::unordered_map<TableBlockKey, LeaseMap, TableBlockKeyHash>
+      left_block_leases_;
+  /** The same for inodes (meta_mu_). */
+  std::unordered_map<clio::run::u64, LeaseMap> left_inode_leases_;
+  /**
+   * Remember the running leases of a home copy that is being dropped.
+   * @param left left_block_leases_ or left_inode_leases_ (its lock held)
+   * @param key the block or inode
+   * @param leases the copy's leases
+   */
+  template <typename MapT>
+  static void KeepLeases(MapT *left, const typename MapT::key_type &key,
+                         const LeaseMap &leases) {
+    const clio::run::u64 now = SteadyMs();
+    for (auto it = left->begin(); it != left->end();) {
+      it = AllEnded(it->second, now) ? left->erase(it) : std::next(it);
+    }
+    if (AllEnded(leases, now)) return;
+    LeaseMap &kept = (*left)[key];
+    for (const auto &kv : leases) {
+      kept[kv.first] = std::max(kept[kv.first], kv.second);
+    }
+  }
+  /**
+   * Hand the leases KeepLeases remembered to the copy loaded instead.
+   * @param left as for KeepLeases
+   * @param key the block or inode
+   * @param leases the new copy's leases
+   */
+  template <typename MapT>
+  static void TakeLeases(MapT *left, const typename MapT::key_type &key,
+                         LeaseMap *leases) {
+    auto it = left->find(key);
+    if (it == left->end()) return;
+    for (const auto &kv : it->second) {
+      (*leases)[kv.first] = std::max((*leases)[kv.first], kv.second);
+    }
+    left->erase(it);
+  }
+  /** @return whether every lease in the map has run out
+   *  @param leases the leases
+   *  @param now steady ms */
+  static bool AllEnded(const LeaseMap &leases, clio::run::u64 now) {
+    return std::all_of(leases.begin(), leases.end(),
+                       [now](const auto &kv) { return kv.second <= now; });
+  }
 
   // ---- bounded home cache (fs_home_cache.cc) ----
   /**
@@ -1404,7 +1467,7 @@ class Runtime : public clio::run::Container {
   static bool BlockIdleLocked(const TableBlockSlot &s);
   /**
    * @return whether a home block here was loaded as a stand-in in an earlier
-   *         membership epoch: its home may have changed it since, so it must
+   *         outage (PeerLossStamp): its home may have changed it, so it must
    *         be loaded again. One with unwritten changes stays until they are
    *         written (ns_mu_ held).
    * @param key the block
@@ -2625,7 +2688,7 @@ class Runtime : public clio::run::Container {
                                          std::string *rec, bool *found,
                                          bool *verified, int &rc);
   /** @return whether a resident inode of another home was loaded in an
-   *  earlier membership epoch (the home may have served it since), or a
+   *  earlier outage (the home may have served it since), or a
    *  record was not verified (meta_mu_ held).
    *  @param packed inode id
    *  @param fi the resident inode */

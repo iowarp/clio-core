@@ -1814,6 +1814,116 @@ def t_names_survive_second_outage(ctx):
     check(i, ['base', 'between', 'second'], 'after the home returned')
 
 
+@test('root_survives_lost_store', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_root_survives_lost_store(ctx):
+  """Each node in turn (one of them homes "/") loses its store and starts
+  empty: with the others up, and then with the whole cluster starting and
+  the others not answering at first. "/" must keep its mode and its entries:
+  a node that finds no record of it must not create a new one."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  names = [f'{cl.mnt}/root_{k}' for k in range(24)]
+
+  def setup():
+    # A new cluster each time: only one store at a time is ever lost.
+    cl.down(graceful=False)
+    ok, msg = cl.up()
+    ctx.check(ok, f'redeploy: {msg}')
+    _sh_until(ctx, 0, f'mkdir -p {" ".join(names)} && chmod 750 {cl.mnt} && '
+                      f'sync', 'setting up "/"')
+
+  def check(what):
+    for i in range(n):
+      got = _sh_until(ctx, i, f"bash -c 'stat -c %a {cl.mnt} && ls {cl.mnt} "
+                              f"| grep -c root_'", f'"/" {what}')
+      ctx.check(got.split() == ['750', str(len(names))],
+                f'"/" {what}, node{i}: mode and entries {got.split()}, '
+                f'want 750 and {len(names)}')
+
+  try:
+    for v in range(n):
+      vh = ctx.hosts[v]
+      setup()
+      _take_down(ctx, v)
+      time.sleep(25)  # the failover
+      t0 = time.time()
+      cl.start_runtime(vh, fresh=True)
+      ctx.check(cl.runtime_up(vh), f'{vh} did not start empty')
+      time.sleep(3)
+      ctx.check(cl.mount(vh), f'{vh} did not mount after starting empty')
+      cl.agents.pop(vh, None)
+      ctx.note(f'node{v} lost its store: mounted {time.time() - t0:.0f} s '
+               f'after its start')
+      check(f'after node{v} lost its store')
+    for v in range(n):
+      vh = ctx.hosts[v]
+      setup()
+      cl.close_agents()
+      parallel(cl.kill_fuse, cl.hosts)
+      parallel(cl.kill_runtime, cl.hosts)
+      cl.silence_peers(vh, True)
+      parallel(lambda h, vh=vh: cl.start_runtime(h, fresh=h == vh), cl.hosts)
+      time.sleep(60)
+      cl.silence_peers(vh, False)
+      ups = parallel(cl.runtime_up, cl.hosts)
+      ctx.check(all(u is True for u in ups), f'cluster start: {ups}')
+      ms = parallel(cl.mount, cl.hosts)
+      ctx.check(all(x is True for x in ms), f'cluster mount: {ms}')
+      check(f'after a cluster start with node{v} empty')
+  finally:
+    for h in ctx.hosts:
+      cl.silence_peers(h, False)
+    ctx.call(0, 'makedirs', path=ctx.dir)
+
+
+@test('rejoined_home_tells_lease_holders', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_rejoined_home_tells_lease_holders(ctx):
+  """A node that homes directories and half of its peers cannot reach each
+  other, hold each other dead, then meet again. The home never stopped; told
+  that it was held dead, it drops its blocks and loads them again. The one
+  node that could always reach it saw nothing of this and trusts its
+  cached copies: it must still be told of every change."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  dirs = [ctx.p(f'rej_{k}') for k in range(8 * n)]
+  _sh_until(ctx, 0, f'mkdir -p {" ".join(dirs)}', 'setup')
+  h, reader = 0, 1
+  cuts = list(range(2, 2 + n // 2))  # half of the peers: they fail it over
+  mark = _log_size(ctx, ctx.hosts[h])
+  logs = {c: _log_size(ctx, ctx.hosts[c]) for c in cuts}
+  late, k = [], 0
+  cl.partition(ctx.hosts[h], cuts)
+  for c in cuts:
+    cl.partition(ctx.hosts[c], [h])
+  try:
+    for c in cuts:
+      ctx.check(_await_log(ctx, ctx.hosts[c],
+                           rf'Node {h} \(.*marked as DEAD', logs[c], 120),
+                f'node{c} never held node{h} dead')
+  finally:
+    cl.heal(ctx.hosts[h])
+    for c in cuts:
+      cl.heal(ctx.hosts[c])
+  t0 = time.time()
+  while time.time() - t0 < 60:
+    for d in dirs:
+      ctx.ok(h, 'sh', cmd=f'mkdir {d}/x{k}')
+    t1 = time.time()
+    todo = set(dirs)
+    while todo and time.time() - t1 < 20:
+      todo -= {d for d in todo
+               if f'x{k}' in ctx.ok(reader, 'listdir', path=d)}
+    waited = time.time() - t1
+    if waited > 3:
+      late.append((k, round(waited, 1), len(todo)))
+    k += 1
+  ctx.metrics['rounds'] = k
+  ctx.check(_await_log(ctx, ctx.hosts[h], 'rejoin notice', mark, 1),
+            f'node{h} was never told that it had been held dead')
+  ctx.check(not late, f'node{reader} saw new names late (round, seconds, '
+                      f'directories never seen): {late[:5]}')
+
+
 @test('metadata_stalls_in_outage', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1500, needs_replication=True)
 def t_metadata_stalls_in_outage(ctx):
@@ -1857,6 +1967,16 @@ def t_metadata_stalls_in_outage(ctx):
                f'all), longest {longest:.0f} ms, over 1 s: '
                f'{sum(x[1] >= 1000 for x in s)}, failed: '
                f'{sum(bool(x[2]) for x in s)} {errs}')
+      bad = sorted({x[3] for x in s if x[2]})
+      if bad:
+        ctx.note(f'{kind}, {name}: failed in {len(bad)} directories {bad}, '
+                 f'from {min(x[0] for x in s if x[2]) - marks["killed"]:.1f} '
+                 f'to {max(x[0] for x in s if x[2]) - marks["killed"]:.1f} s '
+                 f'after the kill')
+  wrong = sorted({x[2] for o in outs[:-1] for k in ('create', 'unlink')
+                  for x in o[k]['slow'] if x[2] in ('EEXIST', 'ENOENT')})
+  ctx.check(not wrong, f'{wrong} for names that only this thread uses: a '
+                       f'create or its unlink did not see the current names')
   ctx.check(worst < OP_DEADLINE * 1000, f'an operation took {worst:.0f} ms')
 
 

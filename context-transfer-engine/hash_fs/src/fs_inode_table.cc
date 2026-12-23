@@ -323,11 +323,10 @@ bool Runtime::BlockIdleLocked(const TableBlockSlot &s) {
 
 bool Runtime::StaleStandInBlockLocked(const TableBlockKey &key,
                                       TableBlockSlot *s) {
-  auto *ipc = CLIO_IPC;
-  const clio::run::u64 epoch = ipc->GetMembershipEpoch();
-  if (s->member_epoch_ == epoch) return false;
+  const clio::run::u64 loss = PeerLossStamp();
+  if (s->peer_loss_ == loss) return false;
   if (NaturalBlockOwner(key.dir_, key.index_) == container_id_) {
-    s->member_epoch_ = epoch;  // its own: only a rejoin notice voids it
+    s->peer_loss_ = loss;  // its own: only a rejoin notice voids it
     return false;
   }
   return BlockIdleLocked(*s);
@@ -562,6 +561,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
             // We stood in for the home that is back now: keep our newer
             // image until it fetches it (#1322).
             handback_[key] = {EncodeTableBlock(s.blk_, false), SteadyMs()};
+            KeepLeases(&left_block_leases_, key, s.holder_lease_ms_);
           }
           blocks_.erase(it);
           BumpDirGenGlobal();
@@ -668,6 +668,7 @@ void Runtime::DropHomeBlocksAfterFailover() {
         ++it;
         continue;
       }
+      KeepLeases(&left_block_leases_, it->first, s.holder_lease_ms_);
       it = blocks_.erase(it);
       BumpDirGenGlobal();
       ++dropped;
@@ -690,6 +691,7 @@ void Runtime::DropHomeBlocksAfterFailover() {
         ++it;
         continue;
       }
+      KeepLeases(&left_inode_leases_, it->first, fi.holder_lease_ms_);
       it = inodes_.erase(it);
       ++ino_dropped;
     }
@@ -713,6 +715,7 @@ bool Runtime::FindCachedBlock(const TableBlockKey &key, clio::run::u32 home,
     // The caller loads it again. Not while an operation holds it: a change
     // made to a slot that is no longer listed would be lost.
     if (it->second.use_count() == 1) {
+      KeepLeases(&left_block_leases_, key, s.holder_lease_ms_);
       blocks_.erase(it);
       BumpDirGenGlobal();
     }
@@ -769,7 +772,10 @@ void Runtime::InstallLoadedBlock(const TableBlockKey &key,
     slot->last_use_ms_ = SteadyMs();
     blocks_[key] = slot;
     *out = slot;
-    if (slot->home_) evicted_blocks_.erase(key);
+    if (slot->home_) {
+      evicted_blocks_.erase(key);
+      TakeLeases(&left_block_leases_, key, &slot->holder_lease_ms_);
+    }
   }
   if (ev != early_.end()) early_.erase(ev);
 }
@@ -793,8 +799,8 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   const TableBlockKey key{dir, k};
   SetLoadStage(key, "home load: reading the block blob (GetBlobSize/GetBlob)");
   BlockLogInfo log;
-  // From before the read: a change of membership during it makes it stale.
-  slot->member_epoch_ = CLIO_IPC->GetMembershipEpoch();
+  // From before the read: a peer lost during it makes the copy stale.
+  slot->peer_loss_ = PeerLossStamp();
   const clio::run::u64 hl_t0 = SteadyMs();
   CLIO_CO_AWAIT(ReadBlockBlob(dir, k, &slot->blk_, lrc, &log));
   if (SteadyMs() - hl_t0 >= 2000) {
