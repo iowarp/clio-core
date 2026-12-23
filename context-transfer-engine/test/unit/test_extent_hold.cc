@@ -479,11 +479,18 @@ void PhaseSnapRace() {
   const clio::run::u32 rc1 = first->GetReturnCode();
   const clio::run::u32 rc2 = second->GetReturnCode();
   std::printf("SNAP-RACE first rc=%u second rc=%u\n", rc1, rc2);
+  const bool guarded =
+      ctp::SystemInfo::Getenv("CLIO_TEST_NO_SNAPSHOT_GUARD").empty();
+#ifdef _WIN32
+  if (!guarded) {
+    // The control: Windows does not rename a file another snapshot has open.
+    REQUIRE(rc2 != 0);
+    return;
+  }
+#endif
   REQUIRE(rc2 == 0);
   // With the guard the second waits for the first, so both succeed.
-  if (ctp::SystemInfo::Getenv("CLIO_TEST_NO_SNAPSHOT_GUARD").empty()) {
-    REQUIRE(rc1 == 0);
-  }
+  if (guarded) REQUIRE(rc1 == 0);
 }
 
 /** The blob whose replica is held mid-write, and its two copies' bytes. */
@@ -1149,6 +1156,25 @@ TEST_CASE("extent hold: allocations release held space on demand",
 }
 
 /**
+ * Count (and print) the daemon's log lines that report a snapshot it could
+ * not put in place.
+ * @param log the daemon's log
+ * @return how many there are
+ */
+int CountUnplacedSnapshots(const fs::path &log) {
+  std::ifstream in(log);
+  std::string line;
+  int n = 0;
+  while (std::getline(in, line)) {
+    if (line.find("could not write snapshot") == std::string::npos) continue;
+    std::printf("SNAP-RACE daemon: %s\n", line.c_str());
+    ++n;
+  }
+  std::fflush(stdout);
+  return n;
+}
+
+/**
  * Two snapshots at once, then a SIGKILL and a restart (#1666).
  * @param control let the snapshots overlap, as before the guard
  * @return the check phase's exit code
@@ -1168,6 +1194,9 @@ int RunSnapRace(bool control) {
     REQUIRE(RunPhase("snap_race", work) == 0);
     server.Kill();
   }
+  // Overlapping, one of the two finds its file gone (POSIX) or cannot rename
+  // it (Windows); with the guard neither does.
+  REQUIRE((CountUnplacedSnapshots(work / "first.log") > 0) == control);
   ctp::SystemInfo::Unsetenv("CLIO_TEST_SNAPSHOT_PAUSE_MS");
   {
     clio::run::test::RuntimeServer server;
@@ -1271,7 +1300,14 @@ TEST_CASE("extent hold: overlapping snapshots lose blobs without the guard",
   // truncates it under the first, the first's close writes its bytes over
   // the second's published snapshot, and the WAL the second compacted no
   // longer holds the blobs that only the second recorded.
-  REQUIRE(RunSnapRace(true) != 0);
+  const int rc = RunSnapRace(true);
+#ifdef _WIN32
+  // Windows refuses the second's rename, and RunSnapRace checked that it
+  // did: that snapshot is lost, but it need not cost a blob.
+  std::printf("SNAP-RACE control: check phase rc=%d\n", rc);
+#else
+  REQUIRE(rc != 0);
+#endif
 }
 
 /**
