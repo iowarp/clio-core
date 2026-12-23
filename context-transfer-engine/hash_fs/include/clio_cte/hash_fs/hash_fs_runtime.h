@@ -1415,13 +1415,15 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param blob the planned blob write
+   * @param deltas the changes it holds (read by the test hook only)
    * @param wrc receives 0 or the error (ENOSPC or EIO)
    * @param ev_timed true to record the blob write on the CLIO_EVLAT
    *        channel fs_row_blob
    */
   clio::run::TaskResume WriteCommitRecords(clio::run::u64 dir, clio::run::u32 k,
-                                           BlockBlobWrite &blob, int &wrc,
-                                           bool ev_timed = false);
+                                           BlockBlobWrite &blob,
+                                           const std::vector<TableDelta> &deltas,
+                                           int &wrc, bool ev_timed = false);
   /**
    * Home side of a fetch: register the caller as a holder and return the
    * block (req.dir_id_, req.block_; req.a_ = the caller's container).

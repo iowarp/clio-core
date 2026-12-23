@@ -1185,18 +1185,44 @@ namespace {
 constexpr double kCommitFailHoldUs = 300000.0;
 
 /**
- * Test hook (#1588): while the file named by CLIO_TEST_COMMIT_FAIL_FILE
- * exists, a block commit is held for kCommitFailHoldUs, so that later changes
- * share the next one, and then fails with EIO, its blob not written. Unset:
- * one cached getenv.
- * @return true if armed
+ * What a commit writes, for the test hook below.
+ * @param deltas the commit's changes
+ * @return "split" (rows moved to a new block), "remove", "insert" (a live
+ *         row added or replaced) or "mark" (anything else); of several kinds
+ *         the first in that order
  */
-bool CommitFailArmed() {
+const char *CommitKind(const std::vector<TableDelta> &deltas) {
+  bool remove = false, insert = false;
+  for (const TableDelta &d : deltas) {
+    for (const TableDeltaOp &op : d.ops_) {
+      if (!op.present_ && op.row_.id_ == 0) return "split";  // see SplitBlock
+      remove = remove || !op.present_;
+      insert = insert || (op.present_ && op.row_.state_ == kRowLive);
+    }
+  }
+  return remove ? "remove" : insert ? "insert" : "mark";
+}
+
+/**
+ * Test hook (#1588, #1671): while the file named by CLIO_TEST_COMMIT_FAIL_FILE
+ * exists, a block commit is held for kCommitFailHoldUs, so that later changes
+ * share the next one, and then fails with EIO, its blob not written. A word in
+ * the file limits this to one kind of commit (CommitKind). Unset: one cached
+ * getenv.
+ * @param deltas the commit's changes
+ * @return true if this commit must fail
+ */
+bool CommitFailArmed(const std::vector<TableDelta> &deltas) {
   static const char *path = [] {
     const char *e = std::getenv("CLIO_TEST_COMMIT_FAIL_FILE");
     return (e != nullptr && *e != '\0') ? e : nullptr;
   }();
-  return path != nullptr && std::ifstream(path).is_open();
+  if (path == nullptr) return false;
+  std::ifstream in(path);
+  if (!in.is_open()) return false;
+  std::string kind;
+  in >> kind;
+  return kind.empty() || kind == CommitKind(deltas);
 }
 
 /**
@@ -1222,14 +1248,16 @@ void WarnIfSlowCommit(clio::run::u64 dir, clio::run::u32 k,
 }  // namespace
 
 clio::run::TaskResume Runtime::WriteCommitRecords(
-    clio::run::u64 dir, clio::run::u32 k, BlockBlobWrite &blob, int &wrc,
-    bool ev_timed) {
+    clio::run::u64 dir, clio::run::u32 k, BlockBlobWrite &blob,
+    const std::vector<TableDelta> &deltas, int &wrc, bool ev_timed) {
   CLIO_TASK_BODY_BEGIN
   wrc = 0;
   // The block's CTE blob is its only persistence: a commit is acknowledged
   // once its frame (or image) is in the blob. Redundancy is whatever the
   // chain below gives the blob (the replication chimod, when composed).
-  if (!blob.bytes_.empty() && CommitFailArmed()) {
+  if (!blob.bytes_.empty() && CommitFailArmed(deltas)) {
+    HLOG(kWarning, "filesystem: test hook: the {} write of inode-table block "
+         "{}/{} fails", CommitKind(deltas), dir, k);
     CLIO_CO_AWAIT(clio::run::yield(kCommitFailHoldUs));
     wrc = EIO;
     CLIO_CO_RETURN;
@@ -1419,7 +1447,7 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     }
     int wrc = 0;
     const auto commit_t0 = std::chrono::steady_clock::now();
-    CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, wrc, ev != nullptr));
+    CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, deltas, wrc, ev != nullptr));
     if (TraceDirBlock()) {
       HLOG(kWarning, "[DIRBLOCK] commit {}/{} wrote {} of {} bytes (rc {})",
            dir, k,
