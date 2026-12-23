@@ -416,6 +416,10 @@ void ChangeFull(clio::cte::hash_fs::Client *cfs) {
     const int fd = cfs->OpenFd(d + n, O_CREAT | O_RDWR, 0644);
     if (fd < 0) {
       ++refused;
+      if (Exists(cfs, d + n)) {
+        std::cout << "create " << i << " failed but its name is there"
+                  << std::endl;
+      }
       continue;
     }
     model.insert(n);
@@ -434,13 +438,24 @@ void ChangeFull(clio::cte::hash_fs::Client *cfs) {
                        ? RcOf(cfs->AsyncRename("/full/" + from, "/full/" + to))
                        : RcOf(cfs->AsyncLink("/full/" + from, "/full/" + to));
     failed += rc != 0;
+    if (rc != 0 && Exists(cfs, "clio::/full/" + to)) {
+      std::cout << (i % 2 == 0 ? "rename " : "link ") << i << " failed (rc "
+                << rc << ") but its new name is there; old name there "
+                << Exists(cfs, "clio::/full/" + from) << ", links "
+                << LinksOf(cfs, "/full/" + from) << std::endl;
+    }
     if (rc == 0) model.insert(to);
     if (rc == 0 && i % 2 == 0) model.erase(from);
   }
   int removed = 0;
   for (int i = 0; i < kChanges; ++i) {
     const std::string &n = made[static_cast<size_t>(i) * 3 + 1];
-    if (RcOf(cfs->AsyncUnlink("/full/" + n)) != 0) continue;
+    const int rc = RcOf(cfs->AsyncUnlink("/full/" + n));
+    if (rc != 0) {
+      std::cout << "unlink " << i << " refused, rc " << rc << ", name there "
+                << Exists(cfs, "clio::/full/" + n) << std::endl;
+      continue;
+    }
     model.erase(n);
     ++removed;
   }

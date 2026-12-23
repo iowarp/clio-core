@@ -1635,6 +1635,14 @@ class Runtime : public clio::run::Container {
    */
   void BeginCommitLocked(TableBlockSlot &slot, BlockCommit *c);
   /**
+   * After a commit's append found no space: write the block as one image over
+   * its log instead, which needs no space unless the block has grown.
+   * @param slot the home block
+   * @param c the commit; takes in the changes queued since it began
+   */
+  clio::run::TaskResume CommitAsImage(std::shared_ptr<TableBlockSlot> slot,
+                                      BlockCommit &c);
+  /**
    * After a commit's write failed (c.rc_): take its changes back, and write
    * the block as it was unless the failed write cannot have changed it.
    * @param slot the home block

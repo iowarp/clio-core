@@ -1473,6 +1473,30 @@ void Runtime::BeginCommitLocked(TableBlockSlot &slot, BlockCommit *c) {
   }
 }
 
+clio::run::TaskResume Runtime::CommitAsImage(
+    std::shared_ptr<TableBlockSlot> slot, BlockCommit &c) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    // The image holds the block as it is now, so what was queued since this
+    // commit began is part of it.
+    if (!slot->unpushed_.empty()) {
+      c.deltas_.insert(c.deltas_.end(), slot->unpushed_.begin(),
+                       slot->unpushed_.end());
+      slot->unpushed_.clear();
+      c.from_ = MergeBatchSource(false, c.from_, slot->batch_from_);
+      slot->batch_from_ = kBatchLocal;
+      if (c.resync_) c.deltas_.assign(1, SnapshotDelta(slot->blk_));
+    }
+    c.version_ = slot->blk_.version_;
+    c.blob_ = MakeImageWrite(slot->blk_);
+  }
+  CLIO_CO_AWAIT(WriteCommitRecords(c.dir_, c.index_, c.blob_, c.deltas_,
+                                   c.rc_));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::UndoCommit(std::shared_ptr<TableBlockSlot> slot,
                                           BlockCommit &c) {
   CLIO_TASK_BODY_BEGIN
@@ -1590,6 +1614,11 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     const auto commit_t0 = std::chrono::steady_clock::now();
     CLIO_CO_AWAIT(WriteCommitRecords(c.dir_, c.index_, c.blob_, c.deltas_,
                                      c.rc_, ev != nullptr));
+    // No room to append: the whole block may still fit where its log is. A
+    // removal always does, so a full store lets go of names (#1671).
+    if (c.rc_ != 0 && c.blob_.refused_ && c.blob_.append_) {
+      CLIO_CO_AWAIT(CommitAsImage(slot, c));
+    }
     if (TraceDirBlock()) {
       HLOG(kWarning, "[DIRBLOCK] commit {}/{} wrote {} of {} bytes (rc {})",
            c.dir_, c.index_,
