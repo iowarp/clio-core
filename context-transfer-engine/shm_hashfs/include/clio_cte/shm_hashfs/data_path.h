@@ -110,7 +110,9 @@ class DataPath {
    * it cannot be undone by one of them (#1658). Publishes started later are
    * not waited for: a thread publishing in a loop cannot starve it.
    * @param id the file's packed id
-   * @return 0 or an errno (EIO when pages did not land)
+   * @return 0; an errno when pages did not land; a negative errno when they
+   *         did and only the size could not be recorded: nothing is lost, it
+   *         stays pending and goes out with the next publish
    */
   int Publish(u64 id);
 

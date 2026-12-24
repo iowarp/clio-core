@@ -1134,15 +1134,92 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
     }
     HLOG(kWarning, "filesystem: the home of inode {} was lost with a size "
          "{} in flight; resending (attempt {})", task->tag_packed_,
-         task->reserve_ ? "reservation" : "update", attempt + 1);
+         task->reserve_ == AdvanceSizeTask::kSync ? "sync"
+         : task->reserve_                         ? "reservation"
+                                                  : "update",
+         attempt + 1);
     CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
   }
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StoreDeferredRecord(clio::run::u64 packed,
+                                                   int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  clio::run::u64 since = 0;
+  clio::cte::core::TagId tag;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it == inodes_.end()) CLIO_CO_RETURN;  // the caller looks why
+    InodeState &fi = *it->second;
+    tag = fi.tag_id_;
+    if (fi.dirty_) {
+      fi.dirty_ = false;
+      LogInode(fi);
+    }
+    // Everything pending on this inode counts, not only what was marked
+    // just now: another fsync's store under way is waited for, not repeated.
+    auto sit = inode_dirty_seq_.find(packed);
+    if (sit != inode_dirty_seq_.end()) since = sit->second;
+  }
+  if (since != 0) {
+    CLIO_CO_AWAIT(FlushInodes(&rc, since - 1, packed));
+  }
+  if (rc == 0) {
+    clio::run::u32 src = 0;
+    CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSync, 0,
+                             nullptr, nullptr, &src));
+    if (src != 0) rc = EIO;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::InodeIsGone(clio::run::u64 packed) {
+  return IsDying(packed) ||
+         (FindInode(packed) == nullptr && InodeOwner(packed) == container_id_);
+}
+
+clio::run::TaskResume Runtime::SyncInodeSize(
+    clio::run::shared_ptr<AdvanceSizeTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 packed = task->tag_packed_;
+  for (int attempt = 0; attempt <= kAdvanceRetries; ++attempt) {
+    bool at_home = false;
+    CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+    if (!at_home) CLIO_CO_RETURN;  // answered by the serving container
+    int rc = 0;
+    CLIO_CO_AWAIT(EnsureInode(packed, &rc));
+    const bool loaded = FindInode(packed) != nullptr;
+    if (rc == 0 && !loaded && InodeIsGone(packed)) {
+      task->return_code_ = 0;  // removed: there is nothing to keep
+      CLIO_CO_RETURN;
+    }
+    if (rc == 0 && loaded) {
+      CLIO_CO_AWAIT(StoreDeferredRecord(packed, rc));
+    }
+    if (InodeOwner(packed) == container_id_ && (rc != 0 || loaded)) {
+      task->return_code_ = static_cast<clio::run::u32>(rc);
+      CLIO_CO_RETURN;
+    }
+    HLOG(kWarning, "filesystem: inode {} is served elsewhere since its fsync "
+         "began; asking there (attempt {})", packed, attempt + 1);
+    CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
+  }
+  task->return_code_ = EIO;
+  CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::AdvanceSize(
     clio::run::shared_ptr<AdvanceSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->reserve_ == AdvanceSizeTask::kSync) {
+    CLIO_CO_AWAIT(SyncInodeSize(task));
+    CLIO_CO_RETURN;
+  }
   {
     bool at_home = false;
     CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
@@ -1184,7 +1261,10 @@ clio::run::TaskResume Runtime::AdvanceSize(
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
-    if (task->reserve_ == 0 && !fi->holders_unknown_) {
+    // A stand-in stores the record at once: its stream log stays here when
+    // the home returns, which takes the size from the record.
+    const bool stand_in = InodeHome(task->tag_packed_) != container_id_;
+    if (task->reserve_ == 0 && !fi->holders_unknown_ && !stand_in) {
       // A size raise: durable in the stream already, so the record (mtime)
       // is stored at close or by the next flush. The copies only need the
       // new size before the ack, and only if one may report less (#1452).
@@ -1301,10 +1381,10 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
   }
   // Sieve-written files advance their logical size at close: the handle's
   // InodeState tracks the file across renames.
+  clio::run::u32 size_rc = 0;
   if (task->advance_size_ != 0) {
-    clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_, clio::cte::stream::StreamSizeOp::kMax,
-                             task->advance_size_, nullptr, nullptr, &rc));
+                             task->advance_size_, nullptr, nullptr, &size_rc));
   }
   t_size = SteadyMs();
   {
@@ -1328,6 +1408,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
            t_end - t_start, t_size - t_start, t_end - t_size, ferr);
     }
   }
+  if (ferr == 0 && size_rc != 0) ferr = EIO;
   task->return_code_ = static_cast<clio::run::u32>(ferr);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1706,7 +1787,9 @@ clio::run::TaskResume Runtime::WriteLocal(
                                     clio::cte::core::GetWallTimeNs());
     CLIO_CO_AWAIT(a);
     if (a->GetReturnCode() != 0 && rc == 0) {
-      rc = a->GetReturnCode() == ENOENT ? EBADF : EIO;
+      rc = a->GetReturnCode() == ENOENT   ? EBADF
+           : a->GetReturnCode() == ENOSPC ? ENOSPC
+                                          : EIO;
     }
     task->new_size_ = std::max(a->old_size_, end);
     if (rc == 0 && RefetchLostCopy(task->tag_)) {
@@ -1776,7 +1859,9 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
-    if (done != 0 && NeedSizePushLocked(*fi, end)) {
+    // A stand-in stores it before the ack as well (see AdvanceSize).
+    const bool stand_in = InodeHome(FsPack(tag_id)) != container_id_;
+    if (done != 0 && (stand_in || NeedSizePushLocked(*fi, end))) {
       LogInode(*fi);
       push = true;
       g_wstats.pushed.fetch_add(1);
@@ -1788,6 +1873,10 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   if (push) {
     int ferr = 0;
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    // The new size is not where a returning home looks: not a success.
+    if (ferr != 0 && task->GetReturnCode() == 0) {
+      task->return_code_ = static_cast<clio::run::u32>(ferr);
+    }
   }
   g_wstats.n.fetch_add(1);
   g_wstats.bytes.fetch_add(done);

@@ -388,25 +388,32 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   return 0;
 }
 
+/**
+ * Test hook (#1690): CLIO_TEST_FSYNC_GAP_MS holds every fsync that long
+ * between its two steps, the size and the data, so that a power loss can be
+ * made to fall there. Unset: one cached getenv.
+ */
+static void TestFsyncGap() {
+  static const int ms = [] {
+    const char *e = std::getenv("CLIO_TEST_FSYNC_GAP_MS");
+    return e == nullptr ? 0 : std::atoi(e);
+  }();
+  if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 int Client::SyncFileSize(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   const clio::run::u64 packed = FsPack(tag);
   if (!FsIdHasHome(packed)) return 0;
-  auto f = CLIO_HFS_CLIENT->Stream()->AsyncSizeOp(
-      tag, FsIdHome(packed), clio::cte::stream::StreamSizeOp::kSync);
+  // Retried at the inode's successor if its home dies meanwhile; a node that
+  // stays unreachable is a failure: nobody can say the size is stored.
+  auto f = CLIO_HFS_CLIENT->AsyncSyncSize(packed);
   f.Wait();
   const clio::run::u32 rc = f->GetReturnCode();
   if (rc == 0) return 0;
-  if (clio::cte::core::IsNodeLostRc(rc)) {
-    // The home died: a size it logged is in its log (replayed when it
-    // restarts); sizes set since then are logged by its successor.
-    HLOG(kWarning, "fsync of the size of {}.{}: its home is down",
-         tag.major_, tag.minor_);
-    return 0;
-  }
   HLOG(kError, "fsync of the size of {}.{} failed (rc {})", tag.major_,
        tag.minor_, rc);
-  return -EIO;
+  return rc == ENOSPC ? -ENOSPC : -EIO;
 }
 
 clio::cte::core::TagId Client::TagOfPath(const std::string &path,
@@ -667,11 +674,20 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
 
 int Client::SyncDurable(const clio::cte::core::TagId &tag,
                         const std::string &dir, bool *peer_lost) {
+  // The size first. If its home dies before the record is stored, the
+  // successor answers from an older record; the sync of the data after it
+  // then finds a node that died since the write and reports that.
+  if (!FsyncDeferred()) {
+    const int src = SyncFileSize(tag);
+    if (src != 0) {
+      if (peer_lost != nullptr) *peer_lost = true;  // not lost: tried again
+      return src;
+    }
+    TestFsyncGap();
+  }
   int rc = SyncTagWindow(tag, peer_lost);
   if (rc != 0) return rc;
   if (FsyncDeferred()) return 0;
-  rc = SyncFileSize(tag);
-  if (rc != 0) return rc;
   // No SyncMeta broadcast (it was SyncTag of each container's system tag).
   // What it covered is already durable here:
   // - the id reservation is a tag xattr: its WAL record reaches the kernel

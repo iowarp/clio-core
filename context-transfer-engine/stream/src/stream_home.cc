@@ -92,19 +92,23 @@ std::vector<clio::cte::core::TagId> Runtime::UnverifiedStreams() {
 }
 
 void Runtime::ReconcileRestored(const clio::cte::core::TagId &tag,
-                                StreamSizeOp op, clio::run::u64 value) {
+                                StreamSizeOp op, clio::run::u64 value,
+                                bool in_wal) {
   std::vector<AppendEntry> dropped;
   {
     std::lock_guard<std::mutex> g(mu_);
+    if (in_wal && op == StreamSizeOp::kMax && suspect_.count(tag) != 0) {
+      op = StreamSizeOp::kSet;
+    }
     clio::run::u64 old_size = 0;
     ApplySizeOpLocked(tag, op, value, &old_size);
     unverified_.erase(tag);
     if (op == StreamSizeOp::kSet) {
-      // The file was served elsewhere while this node was down, so merge
-      // plans it had in flight belong to a size that no longer exists:
-      // replaying them would write their bytes at pre-crash offsets (past
-      // a truncate, or over newer appends). They hold only appends no fsync
-      // had waited for yet, which a crash may lose.
+      // The file was served elsewhere while this node was down, or its size
+      // is from before a reboot, so merge plans it had in flight belong to a
+      // size that no longer exists: replaying them would write their bytes at
+      // pre-crash offsets (past a truncate, or over newer appends). They hold
+      // only appends no fsync had waited for yet, which a crash may lose.
       for (auto it = open_plans_.begin(); it != open_plans_.end();) {
         if (it->second.tag_ == tag) {
           dropped.insert(dropped.end(), it->second.entries_.begin(),
@@ -151,6 +155,7 @@ clio::run::u64 Runtime::ApplySizeOpLocked(const clio::cte::core::TagId &tag,
   *old_size = it == streams_.end() ? 0 : it->second.size_;
   if (op == StreamSizeOp::kGet) return *old_size;
 
+  const bool suspect = suspect_.erase(tag) != 0;  // from here on it is live
   if (op == StreamSizeOp::kDrop) {
     if (it != streams_.end()) streams_.erase(it);
     dropped_[tag] = clio::cte::core::GetWallTimeNs();
@@ -167,7 +172,10 @@ clio::run::u64 Runtime::ApplySizeOpLocked(const clio::cte::core::TagId &tag,
   } else if (op == StreamSizeOp::kSet) {
     st.size_ = value;
   }
-  if (st.size_ != before || it == streams_.end()) LogSizeLocked(tag, st.size_);
+  // A cleared suspicion is logged too: a replay must not suspect it again.
+  if (st.size_ != before || it == streams_.end() || suspect) {
+    LogSizeLocked(tag, st.size_);
+  }
   if (log_.BytesSinceCompact() > kCompactBytes) CompactLocked();
   return st.size_;
 }
