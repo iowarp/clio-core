@@ -1875,8 +1875,9 @@ private:
   /**
    * Shrink replica `idx` (0-based slot) of a blob to at most `new_size`
    * bytes, freeing the dropped extents and logging the new layout, so a
-   * truncated blob never re-serves (or refills its primary with) bytes past
-   * its new end from a longer replica.
+   * truncated or replaced blob never re-serves (or refills its primary with)
+   * bytes past its new end from a longer replica. The caller holds the write
+   * token and has drained the blob's readers (BeginDrainReaders).
    * @param tag_id blob's tag
    * @param blob_name blob name
    * @param blob_info the blob

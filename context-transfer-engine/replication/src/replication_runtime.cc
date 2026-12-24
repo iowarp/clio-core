@@ -340,8 +340,11 @@ clio::run::TaskResume Runtime::ReplicateOne(
     Context put_ctx = context;
     put_ctx.replica_ = replica_idx;
     put_ctx.transform_flags_ = get_task->context_.transform_flags_;
+    // The last piece ends the copy: a longer one loses its old end (#1736).
+    const clio::run::u32 flags =
+        off + len == total ? clio::cte::core::kCtePutReplace : 0u;
     auto put_task = cte->AsyncPutBlob(tag_id, blob_name, off, len, buf_ptr,
-                                      put_score, put_ctx, 0u,
+                                      put_score, put_ctx, flags,
                                       clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(put_task);
     CLIO_IPC->FreeBuffer(buf);
