@@ -1351,6 +1351,28 @@ struct Ballast {
     }
   }
 
+  /**
+   * Fill until a pass finds no more room for two seconds: the core gives back
+   * blocks of earlier replaces only with its next metadata flush.
+   */
+  void FillForGood() {
+    size_t before = 0;
+    do {
+      before = names.size();
+      Fill();
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      Fill();
+    } while (names.size() != before);
+  }
+
+  /** @return free bytes of the core's tiers, as it counts them right now */
+  u64 Free() {
+    auto c = core.AsyncGetCapacity(clio::run::PoolQuery::Local());
+    c.Wait();
+    CHK(c->GetReturnCode() == 0);
+    return c->remaining_capacity_;
+  }
+
   /** Delete all of them. */
   void Drop() {
     for (const std::string &name : names) {
@@ -1375,10 +1397,24 @@ void PhaseTruncFull() {
   sfs::Fs f(Opts());
   CHK(f.Mount() == 0);
   u64 ino[kFiles];
-  auto cut = [&f](u64 file, u64 size) {
-    sfs::Attr in, out;
-    in.size = size;
-    return f.SetAttr(file, sfs::kSetSize, in, &out);
+  Ballast ballast;
+  // Prints what a wrong answer needs to be explained: a truncate may only
+  // succeed on the full store if space came free (free bytes before/after).
+  auto cut = [&](int i) {
+    sfs::Attr in, out, now;
+    in.size = to[i];
+    const u64 before = ballast.Free();
+    const int rc = f.SetAttr(ino[i], sfs::kSetSize, in, &out);
+    const u64 after = ballast.Free();
+    const int arc = f.GetAttr(ino[i], &now);
+    fprintf(stderr,
+            "truncate file %d to %llu: returned %d (%s), free bytes %llu -> "
+            "%llu, size now %llu (getattr %d)\n",
+            i, static_cast<unsigned long long>(to[i]), rc, strerror(rc),
+            static_cast<unsigned long long>(before),
+            static_cast<unsigned long long>(after),
+            static_cast<unsigned long long>(now.size), arc);
+    return rc;
   };
   auto intact = [&](sfs::Fs &x, int i) {
     sfs::Attr a;
@@ -1398,18 +1434,17 @@ void PhaseTruncFull() {
     CHK(f.Fsync(ino[i]) == 0);
   }
   CHK(f.Checkpoint() == 0);
-  Ballast ballast;
-  ballast.Fill();
+  ballast.FillForGood();
   for (int i = 0; i < kFiles; ++i) {
-    INFO("truncate file " << i << " to " << to[i]);
-    CHK(cut(ino[i], to[i]) == ENOSPC);
+    ballast.Fill();  // what the truncate before gave back
+    CHK(cut(i) == ENOSPC);
     CHK(intact(f, i));
   }
   ballast.Drop();
   CHK(f.Checkpoint() == 0);
   for (int i = 0; i < kFiles; ++i) CHK(intact(f, i));
   // With room again it works.
-  CHK(cut(ino[1], to[1]) == 0);
+  CHK(cut(1) == 0);
   f.Unmount();
   sfs::Fs g(Opts());
   CHK(g.Mount() == 0);

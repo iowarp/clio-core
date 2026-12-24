@@ -11,11 +11,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -1304,6 +1307,18 @@ bool Client::FsyncDeferred() {
   return g_fsync_deferred.load(std::memory_order_relaxed) == 1;
 }
 
+/**
+ * Test hook: while the file CLIO_TEST_FSYNC_NOSPACE_FILE names exists, a sync
+ * is answered as by a cache that finds the store full. Unset: one cached
+ * getenv.
+ * @return true while the file exists
+ */
+static bool TestFsyncNoSpace() {
+  static const char *const path = std::getenv("CLIO_TEST_FSYNC_NOSPACE_FILE");
+  std::error_code ec;
+  return path != nullptr && std::filesystem::exists(path, ec);
+}
+
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
                            clio::run::u64 *liveness_change_ns) {
   if (lost_node != nullptr) *lost_node = false;
@@ -1313,28 +1328,33 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   // its dirty copies of the tag before the cores sync.
   auto *cte_c = CLIO_CFS_CLIENT->Cte();
   if (cte_c->pool_id_.IsNull() || tag.IsNull()) return 0;
+  if (TestFsyncNoSpace()) return -ENOSPC;
   auto fut = cte_c->AsyncSyncTag(tag);
   fut.Wait();
   const bool deferred = fut->deferred_ != 0;
   g_fsync_deferred.store(deferred ? 1 : 0, std::memory_order_relaxed);
   if (deferred) return 0;
-  if (fut->containers_ == 0) {
-    // A module in front of the core dropped the sync: nothing was made
-    // durable, so fsync must not claim it was.
-    static std::once_flag warned;
-    std::call_once(warned, [&] {
-      HLOG(kError, "fsync reached no CTE core container through pool {}.{}; "
-           "fsync fails with EIO", cte_c->pool_id_.major_,
-           cte_c->pool_id_.minor_);
-    });
-    return -EIO;
-  }
+  // A failed sync says why before anything else: a cache whose flush
+  // found no room answers the no-space code without forwarding to the
+  // cores, so it reached none of them -- that is ENOSPC, not a dropped
+  // sync (#1661).
   const clio::run::u32 rc = fut->GetReturnCode();
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
   if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
     HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
          tag.major_, tag.minor_,
          static_cast<long long>(static_cast<clio::run::i32>(rc)));
+    return -EIO;
+  }
+  if (fut->containers_ == 0) {
+    // A module in front of the core dropped a sync that reported success:
+    // nothing was made durable, so fsync must not claim it was.
+    static std::once_flag warned;
+    std::call_once(warned, [&] {
+      HLOG(kError, "fsync reached no CTE core container through pool {}.{}; "
+           "fsync fails with EIO", cte_c->pool_id_.major_,
+           cte_c->pool_id_.minor_);
+    });
     return -EIO;
   }
   // rc != 0 here is the lost-node code: the live containers synced.
@@ -1417,6 +1437,20 @@ bool UnsyncedTake(const clio::cte::core::TagId &tag,
   *opened_ns = it->second;
   Unsynced().erase(it);
   return true;
+}
+
+/**
+ * Reopen a window a sync that failed for lack of space had taken: its bytes
+ * are still unsynced, and a node that died with some of them is reported by a
+ * later fsync only if the window is still there.
+ * @param tag the file's tag
+ * @param opened_ns when the window opened; an even earlier one is kept
+ */
+void UnsyncedPutBack(const clio::cte::core::TagId &tag,
+                     clio::run::u64 opened_ns) {
+  std::lock_guard<std::mutex> g(UnsyncedMu());
+  auto it = Unsynced().emplace(PackTag(tag), opened_ns).first;
+  it->second = std::min(it->second, opened_ns);
 }
 }  // namespace
 
@@ -1529,6 +1563,7 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
   bool lost_node = false;
   clio::run::u64 liveness_ns = 0;
   int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
+  if (rc == -ENOSPC && unsynced) UnsyncedPutBack(tag, opened_ns);
   if (rc != 0) return rc;
   if (unsynced && lost_node) {
     // The sync met a node that is down, but not WHEN it went down: a node
@@ -1540,6 +1575,7 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag) {
     bool lost_again = false;
     clio::run::u64 again_ns = 0;
     rc = SyncTagDurable(tag, &lost_again, &again_ns);
+    if (rc == -ENOSPC) UnsyncedPutBack(tag, opened_ns);
     if (rc != 0) return rc;
     lost_node = lost_again;
     liveness_ns = std::max(liveness_ns, again_ns);

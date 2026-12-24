@@ -53,6 +53,7 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -523,6 +524,69 @@ void RunPrivateStreamCycle() {
 }
 
 /**
+ * Child: the first thing a fresh client does is open, write and fsync
+ * (#1660, a duplicate of #1661: the full-tier EIO). Nothing else touches
+ * the filesystem or CTE clients first, as an application that opens and
+ * fsyncs at once.
+ */
+void FirstFsyncPhase(clio::cte::filesystem::Client *cfs) {
+  const std::string path =
+      "clio::/first_fsync_" + ctp::SystemInfo::Getenv("CFS_FIRST_FSYNC_N") +
+      ".bin";
+  // Odd clients truncate between the write and the fsync, as the #1658
+  // stress phase did when its first fsync failed.
+  const bool trunc =
+      std::atoi(ctp::SystemInfo::Getenv("CFS_FIRST_FSYNC_N").c_str()) % 2 == 1;
+  const std::vector<char> data = Pattern(kTruncWritten, 6);
+  int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  REQUIRE(fd >= 0);
+  REQUIRE(cfs->WriteFd(fd, data.data(), data.size()) ==
+          static_cast<FsSsize>(data.size()));
+  if (trunc) REQUIRE(cfs->FtruncateFd(fd, kTruncLength) == 0);
+  const int rc = cfs->SyncFd(fd);
+  INFO("first fsync rc " << rc << " errno " << errno);
+  REQUIRE(rc == 0);
+  REQUIRE(cfs->CloseFd(fd) == 0);
+}
+
+/**
+ * Child: fill the persistent tier with fsynced 2 MiB files until an fsync
+ * fails; it must say the store is full (ENOSPC), not EIO (#1661). The
+ * write-back cache answers a flush that found no room without reaching the
+ * cores, and the client used to read that as a dropped sync.
+ */
+void FullTierPhase(clio::cte::filesystem::Client *cfs) {
+  // The durable tier holds 256 MB; twice that is certain to fill it.
+  constexpr int kMaxFiles = 256;
+  int failed_at = -1;
+  int err = 0;
+  for (int i = 0; i < kMaxFiles && failed_at < 0; ++i) {
+    const std::string path = "clio::/full_" + std::to_string(i) + ".bin";
+    const std::vector<char> data = Pattern(kTruncWritten, 10 + i);
+    int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+      failed_at = i;
+      err = errno;
+      break;
+    }
+    const FsSsize n = cfs->WriteFd(fd, data.data(), data.size());
+    if (n != static_cast<FsSsize>(data.size())) {
+      failed_at = i;
+      err = errno;
+    } else if (cfs->SyncFd(fd) != 0) {
+      failed_at = i;
+      err = errno;
+    }
+    (void)cfs->CloseFd(fd);
+  }
+  fprintf(stderr, "full_tier: first failure at file %d, errno %d\n",
+          failed_at, err);
+  INFO("first failure at file " << failed_at << ", errno " << err);
+  REQUIRE(failed_at > 0);  // the tier took some files first
+  REQUIRE(err == ENOSPC);
+}
+
+/**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
  * @param graceful true: `clio_run stop`; false: kill the runtime
@@ -595,6 +659,10 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
     TruncStressWritePhase(cfs);
   } else if (phase == "trunc_verify") {
     TruncStressVerifyPhase(cfs);
+  } else if (phase == "first_fsync") {
+    FirstFsyncPhase(cfs);
+  } else if (phase == "full_tier") {
+    FullTierPhase(cfs);
   } else {
     VerifyPhase(cfs);
   }
@@ -625,6 +693,66 @@ TEST_CASE("cfs persistent config: truncated files keep their size (stress)",
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/false);
+}
+
+TEST_CASE("cfs persistent config: a fresh client's first fsync succeeds",
+          "[cfs][persist]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_first_fsync.log").string(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    // Each child is a fresh client; the first starts as soon as the runtime
+    // answers, as an application launched with it would.
+    for (int i = 0; i < 4; ++i) {
+      INFO("client " << i);
+      ctp::SystemInfo::Setenv("CFS_FIRST_FSYNC_N", std::to_string(i), 1);
+      REQUIRE(RunPhase("first_fsync", work) == 0);
+    }
+    const std::string log = (work / "stop.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
+
+TEST_CASE("cfs persistent config: fsync on a full tier fails with ENOSPC",
+          "[cfs][persist]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_full_tier.log").string(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("full_tier", work) == 0);
+    const std::string log = (work / "stop.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
 }
 
 SIMPLE_TEST_MAIN()
