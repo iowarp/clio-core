@@ -1481,6 +1481,39 @@ TEST_CASE("extent hold: replay skips what the snapshot covers on a shard "
   REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY"}) == 0);
 }
 
+TEST_CASE("sync result: a lost node does not hide a failed write (#1722)",
+          "[sync_rc]") {
+  using clio::cte::core::kSyncIoRc;
+  using clio::cte::core::kSyncNoSpaceRc;
+  using clio::cte::core::SyncTagTask;
+  const auto lost =
+      static_cast<clio::run::u32>(clio::run::kRun2RunNetworkTimeoutRC);
+  // A broadcast's result, merged from its nodes' answers in this order.
+  const auto merged = [](const std::vector<clio::run::u32> &answers) {
+    SyncTagTask origin;
+    for (const clio::run::u32 rc : answers) {
+      SyncTagTask replica;
+      replica.SetReturnCode(rc);
+      origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+          static_cast<clio::run::Task *>(&replica)));
+    }
+    return origin.ResultRc();
+  };
+  REQUIRE(merged({0, 0}) == 0);
+  REQUIRE(merged({0, lost}) == lost);
+  REQUIRE(merged({kSyncIoRc, lost}) == kSyncIoRc);
+  REQUIRE(merged({lost, kSyncIoRc}) == kSyncIoRc);
+  REQUIRE(merged({kSyncNoSpaceRc, lost}) == kSyncNoSpaceRc);
+  REQUIRE(merged({kSyncIoRc, kSyncNoSpaceRc}) == kSyncIoRc);
+  // A node found dead later writes its code over the merged one.
+  SyncTagTask origin, failed;
+  failed.SetReturnCode(kSyncIoRc);
+  origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+      static_cast<clio::run::Task *>(&failed)));
+  origin.SetReturnCode(lost);
+  REQUIRE(origin.ResultRc() == kSyncIoRc);
+}
+
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the
 // environment gives the numbers without the hold).
 TEST_CASE("extent hold: put, overwrite and delete rates", "[hold_rate]") {
