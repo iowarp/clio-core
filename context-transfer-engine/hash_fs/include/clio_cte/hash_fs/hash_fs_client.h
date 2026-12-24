@@ -1084,7 +1084,9 @@ class Client : public clio::cte::core::Client {
    * @param peer_lost if given, set when -EIO is the unsynced window's: a
    *        node that may have held the bytes died, or dropped a write it had
    *        buffered (#1592). The window is closed by
-   *        this report, so what is written after it can be synced.
+   *        this report, so what is written after it can be synced. Also set
+   *        when only the size could not be stored: it stays pending, and the
+   *        next fsync stores it (#1690).
    * @return 0, -ENOSPC or -EIO
    */
   int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir,

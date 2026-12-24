@@ -151,7 +151,7 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   // The task reads up to the size the home knows: publish ours first (it
   // also lands the pages this process buffered).
   const int prc = Publish(id);
-  if (prc != 0) return prc;
+  if (prc != 0) return std::abs(prc);
   auto *ipc = CLIO_CPU_IPC;
   ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) return ENOMEM;
@@ -180,6 +180,7 @@ int DataPath::Publish(u64 id) {
     }
   }
   u32 arc = 0;
+  bool sent = false;
   bool recorded = false;
   if (have) {
     const core::TagId tag = hfs::FsUnpack(id);
@@ -190,6 +191,7 @@ int DataPath::Publish(u64 id) {
       auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
       a.Wait();
       arc = a->GetReturnCode();
+      sent = true;
       // Not recorded: it stays pending, or the next fsync finds nothing to
       // publish and reports success for a size nobody has (#1690).
       recorded = arc == 0 || arc == ENOENT;
@@ -220,7 +222,8 @@ int DataPath::Publish(u64 id) {
     return pit == publishing_.end() || *pit->second.begin() >= fence;
   });
   if (!have || arc == 0 || arc == ENOENT) return 0;  // ENOENT: file is gone
-  return arc == ENOSPC ? ENOSPC : EIO;
+  const int err = arc == ENOSPC ? ENOSPC : EIO;
+  return sent ? -err : err;
 }
 
 bool DataPath::HasPending(u64 id) {

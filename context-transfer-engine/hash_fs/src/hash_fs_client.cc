@@ -679,7 +679,10 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   // then finds a node that died since the write and reports that.
   if (!FsyncDeferred()) {
     const int src = SyncFileSize(tag);
-    if (src != 0) return src;
+    if (src != 0) {
+      if (peer_lost != nullptr) *peer_lost = true;  // not lost: tried again
+      return src;
+    }
     TestFsyncGap();
   }
   int rc = SyncTagWindow(tag, peer_lost);
