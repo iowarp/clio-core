@@ -607,6 +607,44 @@ def t_fsync_nospace_then_owner_lost(ctx):
   ctx.check(v['ok'], f'file rewritten and fsynced after the rejoin: {v}')
 
 
+@test('fsync_size_not_stored', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=1800)
+def t_fsync_size_not_stored(ctx):
+  """#1690: as long as a file's size can't be stored, every fsync of it
+  fails, also after a rewrite and on a handle that was told already. Once it
+  can be stored, another open handle is still told once, and a rewrite then
+  syncs cleanly on both and reads back."""
+  import errno
+  ctx.require_cap('per_handle_peer_loss')
+  size = 8 * MiB
+  path = ctx.p('nosize')
+  h = ctx.ok(0, 'open', path=path, flags='wct')
+  h2 = ctx.ok(0, 'open', path=path, flags='w')
+
+  def fails(x, what):
+    r = ctx.call(0, 'fsync', h=x, timeout=600)
+    ctx.check(r.get('errno') == errno.EIO, f'{what}: {r}; expected EIO')
+
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=31, timeout=600)
+  ctx.cl.fail_size_syncs(ctx.hosts[0], True)
+  try:
+    fails(h, 'fsync while the size cannot be stored')
+    fails(h, 'the same fsync again')
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=2 * size, seed=32, timeout=600)
+    fails(h, 'fsync after a rewrite, the size still not stored')
+  finally:
+    ctx.cl.fail_size_syncs(ctx.hosts[0], False)
+  fails(h2, 'first fsync of the other handle, size storable again')
+  ctx.ok(0, 'fsync', h=h2, timeout=600)
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=2 * size, seed=33, timeout=600)
+  for x in (h, h2):
+    ctx.ok(0, 'fsync', h=x, timeout=600)
+    ctx.ok(0, 'close', h=x)
+  v = ctx.ok(len(ctx.hosts) - 1, 'verify_file', path=path, size=2 * size,
+             seed=33, timeout=600)
+  ctx.check(v['ok'], f'file rewritten and fsynced: {v}')
+
+
 @test('fsync_after_page_owner_restarted', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1800)
 def t_fsync_after_owner_restart(ctx):

@@ -428,10 +428,23 @@ static void TestFsyncGap() {
   if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+/**
+ * Test hook (#1690): while the file CLIO_TEST_FSYNC_SIZE_FAIL_FILE names
+ * exists, no size can be stored. Unset: one cached getenv.
+ * @return true while the file exists
+ */
+static bool TestFsyncSizeFails() {
+  static const char *const path =
+      std::getenv("CLIO_TEST_FSYNC_SIZE_FAIL_FILE");
+  std::error_code ec;
+  return path != nullptr && std::filesystem::exists(path, ec);
+}
+
 int Client::SyncFileSize(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   const clio::run::u64 packed = FsPack(tag);
   if (!FsIdHasHome(packed)) return 0;
+  if (TestFsyncSizeFails()) return -EIO;
   // Retried at the inode's successor if its home dies meanwhile; a node that
   // stays unreachable is a failure: nobody can say the size is stored.
   auto f = CLIO_HFS_CLIENT->AsyncSyncSize(packed);

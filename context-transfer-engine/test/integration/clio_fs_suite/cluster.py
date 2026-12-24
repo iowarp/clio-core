@@ -247,6 +247,8 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
+            f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
             f'{self.local_root}/test_fsync_nospace',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
@@ -833,6 +835,12 @@ compose:
     `on` (test hook CLIO_TEST_FSYNC_NOSPACE_FILE)."""
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_fsync_nospace', timeout=30)
+
+  def fail_size_syncs(self, host, on):
+    """Let no fsync on `host`'s mount store a file's size while `on` (test
+    hook CLIO_TEST_FSYNC_SIZE_FAIL_FILE; hash_fs only)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_fsync_size_fail', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",
