@@ -2107,6 +2107,11 @@ void Worker::ProcessEventQueue() {
   // Completions whose parent another worker still has in hand: looked at again
   // in the next pass.
   std::vector<Future<Task, CLIO_QUEUE_ALLOC_T>> early;
+  bool held = false;
+  auto put_back = [&early](EventQueue *eq) {
+    for (auto &event : early) eq->Emplace(std::move(event));
+    early.clear();
+  };
   for (EventQueue *eq : queues) {
   while (eq->Pop(future)) {
     HLOG(kDebug, "Worker {}: ProcessEventQueue popped subtask future",
@@ -2167,6 +2172,7 @@ void Worker::ProcessEventQueue() {
     // now would leave it asleep for good. Decide once it is parked.
     if (parent->IsOnWorker()) {
       early.push_back(std::move(future));
+      held = true;
       continue;
     }
 
@@ -2212,12 +2218,15 @@ void Worker::ProcessEventQueue() {
     // co_await
     parent->SetNotified(false);
 
-    // Execute the task
+    // Execute the task. It may stall this worker, whose queues then go to
+    // another one: what is held back here must be in them by then.
+    put_back(eq);
     ExecTask(parent, true);
   }
-  for (auto &event : early) eq->Emplace(std::move(event));
-  early.clear();
+  put_back(eq);
   }
+  // This worker polls until the parents are parked. Let them have the core.
+  if (held) CTP_THREAD_MODEL->Yield();
 }
 
 void Worker::ContinueBlockedTasks(bool force) {
