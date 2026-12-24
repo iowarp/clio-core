@@ -520,7 +520,9 @@ def t_fsync_after_owner_kill(ctx):
   ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=11, timeout=600)
   ctx.cl.kill_fuse(vh)
   ctx.cl.kill_runtime(vh)
+  t0 = time.time()
   r = ctx.call(0, 'fsync', h=h, timeout=600)
+  ctx.metrics['fsync_ms'] = round((time.time() - t0) * 1000)
   synced = bool(r.get('ok'))
   ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
   ctx.cl.start_runtime(vh)
@@ -540,7 +542,9 @@ def t_fsync_after_owner_kill(ctx):
     # The durability checks above hold on every backend; the per-handle
     # report below only where it is implemented (UNSUP elsewhere).
     ctx.require_cap('per_handle_peer_loss')
+    t0 = time.time()
     r2 = ctx.call(0, 'fsync', h=h2, timeout=600)
+    ctx.metrics['fsync2_ms'] = round((time.time() - t0) * 1000)
     ctx.check(r2.get('errno') == errno.EIO, f'the other open handle was not '
               f'told of the loss: {r2}')
   ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=13, timeout=600)
