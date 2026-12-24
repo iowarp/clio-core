@@ -2487,6 +2487,19 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutDroppable = 0x2u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePutAppend = 0x4u;
 
 /**
+ * kCtePutInPlace, only with kCtePutReplace: overwrite the blob's old bytes
+ * where they are, instead of writing fresh extents and freeing the old ones
+ * after the new layout is logged (#1619).
+ *
+ * A crash during the put, or one that loses its record, can leave the blob
+ * unreadable. Only a writer that never needs the old bytes again may set it:
+ * one that keeps another complete copy and syncs this one before using it, or
+ * that has not told anyone about this blob yet. In return a replace that does
+ * not grow the blob needs no free space, so it works on a full store.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutInPlace = 0x8u;
+
+/**
  * PutBlob refused: the blob is an expendable cache copy (kCtePutDroppable) and
  * this put would take ownership of bytes the tier may discard.
  */

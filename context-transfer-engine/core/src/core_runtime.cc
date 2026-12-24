@@ -2776,9 +2776,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // the old ones in place left a durable record describing bytes no longer
     // there whenever the new record was lost (power loss) or not yet logged
     // (a kill mid-write). The put then runs as a plain write into the empty
-    // blob: no shrink record, no zero fill.
+    // blob: no shrink record, no zero fill. Not with kCtePutInPlace: that
+    // writer does not need the old bytes.
     const bool cow_replace = !task->context_.emulate_ &&
                              (task->flags_ & kCtePutReplace) != 0 &&
+                             (task->flags_ & kCtePutInPlace) == 0 &&
                              offset == 0 && size > 0 &&
                              CowReplaceApplies(*blob_info_ptr);
     if (cow_replace) {
