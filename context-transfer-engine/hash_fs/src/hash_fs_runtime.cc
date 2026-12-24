@@ -972,10 +972,14 @@ clio::run::TaskResume Runtime::SyncMeta(
   CLIO_TASK_BODY_BEGIN
   // Inode records and directory blocks live in CTE blobs; fsync/fsyncdir
   // make them durable with SyncTag on the tags involved. This container
-  // syncs its own system records.
+  // syncs its own system records: LocalSysTag's keys, which are only in the
+  // CTE's log, and the orphan list, a blob of the named tag. One sync does
+  // for both: whatever the tag, the core syncs its whole log (SyncLogs), and
+  // the named tag, when known, adds the devices its blobs are on.
   task->return_code_ = 0;
-  const clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
-  if (!sys.IsNull()) {
+  clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+  if (sys.IsNull()) sys = LocalSysTag();
+  {
     auto st = cte_.AsyncSyncTag(sys, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() != 0) task->return_code_ = 5;  // EIO

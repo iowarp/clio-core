@@ -891,6 +891,11 @@ class Runtime : public clio::run::Container {
   /** The earlier id reservation was read (or there is none): ids may be
    *  minted. Until then every mint is refused. */
   std::atomic<bool> ids_loaded_{false};
+  /** This node's log answered for every system record in it, be it with
+   *  "none". Until then nothing is looked up by name. */
+  std::atomic<bool> local_read_{false};
+  /** This node's log had an id reservation when it was read. */
+  std::atomic<bool> local_ids_found_{false};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The tag's id was compared with what the name's owner says. */
   std::atomic<bool> sys_checked_{false};
@@ -2159,8 +2164,19 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume ReadLocalKey(clio::cte::core::TagId tag,
                                      std::string key, std::string *value,
                                      int *rc);
-  /** Read the system tags' ids and the reservation from this node's log. */
+  /** @return the tag whose keys hold this container's own records, all on
+   *  this container's CTE container. Its id is one no container mints. */
+  static clio::cte::core::TagId LocalSysTag();
+  /** Read the system tags' ids and the reservation from this node's log.
+   *  Sets local_read_ unless a read failed. */
   clio::run::TaskResume LoadLocalSysTags();
+  /**
+   * This node's log has no id reservation. If another node holds a copy of
+   * one, this node was part of the volume and lost its store: start past the
+   * reservation and warn that copies are missing (#1606). Nodes that are down
+   * are not waited for.
+   */
+  clio::run::TaskResume CheckEmptied();
   /**
    * Read the reservation builds before #1595 kept under the named tag.
    * @param sys that tag
@@ -2169,9 +2185,24 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume LoadSharedReservation(clio::cte::core::TagId sys,
                                               bool *ok);
   /**
+   * Ask the other nodes' logs for a system tag's id. A null id is final only
+   * when every node said it has none, or the name's owner knows the name: a
+   * node that does not answer may have it, and a new tag would hide all that
+   * is stored under the old one.
+   * @param name the tag's name
+   * @param key the log's key for it
+   * @param id OUT the id, null when no node that answered has one
+   * @param ok OUT whether the name may be looked up, with this id, creating
+   *     its tag
+   */
+  clio::run::TaskResume LearnTagId(const char *name, const char *key,
+                                   clio::cte::core::TagId *id, bool *ok);
+  /**
    * Find a system tag by name and keep its id in this node's log.
    * @param name the tag's name
    * @param key the log's key for it
+   * A known id never changes; the name is bound to it again if the name's
+   * owner has lost the binding.
    * @param tag IN/OUT &sys_tag_id_ or &xattr_tag_id_
    * @param ok OUT true when the name's owner answered
    */
@@ -2183,6 +2214,9 @@ class Runtime : public clio::run::Container {
   /** Log a failed lookup (rate-limited) and set the time of the next one.
    *  @param what what was looked up  @param rc why it failed */
   void NoteSysFailure(const char *what, int rc);
+  /** Log which id this node uses for a system tag.
+   *  @param name the tag's name  @param id its id */
+  void NoteSysTagId(const char *name, const clio::cte::core::TagId &id) const;
   /** Log that no inode id could be handed out (rate-limited).
    *  @param why the reason */
   void NoteIdRefusal(const char *why);
