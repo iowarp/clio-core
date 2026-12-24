@@ -2354,3 +2354,61 @@ def t_kill_between_free_and_wal(ctx):
               f'{os.path.basename(p)} wrong after A was unlinked, C written '
               'and the daemons restarted: a page of A was replayed onto '
               'blocks that were freed and given to another file')
+
+
+@test('synced_size_at_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_synced_size_at_return(ctx):
+  """Files grow, and are fsynced, while the node that homes them is down.
+  When it is back their size and content must be complete on every node: for
+  files still open, for closed ones, and for files the home had in memory
+  before it went down (#1683)."""
+  n = len(ctx.hosts)
+  victim = n - 1
+  small, big = 64 * 1024, 320 * 1024
+  files = []
+  for k in range(64):  # an inode is homed where its directory is
+    ctx.ok(victim, 'sh', cmd=f"mkdir {ctx.p(f'sz_{k}')}")
+    p = ctx.p(f'sz_{k}/f')
+    ctx.ok(victim, 'write_file', path=p, size=small, seed=k, fsync=True)
+    if inode_home(ctx, victim, p) == victim:
+      files.append((k, p))
+  ctx.check(len(files) >= 8, f'only {len(files)} files homed on the victim')
+  log = _log_size(ctx, ctx.hosts[0])
+  _take_down(ctx, victim)
+  ctx.check(_await_log(ctx, ctx.hosts[0],
+                       rf'Node {victim} \(.*marked as DEAD', log, 120),
+            'the victim was never held dead')
+  time.sleep(10)
+  held = []
+  for x, (k, p) in enumerate(files):
+    i = x % victim
+    h = ctx.ok(i, 'open', path=p, flags='rw')
+    for off in range(small, big, small):  # the first alone would be stored
+      ctx.ok(i, 'fpwrite', h=h, off=off, length=small, seed=k)
+      ctx.ok(i, 'fsync', h=h)
+    if x % 4 < 2:
+      ctx.ok(i, 'close', h=h)
+    else:
+      held.append((i, h))
+  _bring_back(ctx, victim)
+  short = {}
+  for when in ('at once', '45 s later', 'after the last close'):
+    for i in range(n):
+      for x, (k, p) in enumerate(files):
+        r = ctx.ok(i, 'verify_file', path=p, size=big, seed=k)
+        if not r['ok']:
+          kind = 'closed' if x % 4 < 2 else 'open'
+          short.setdefault((when, kind), set()).add((k, r['size']))
+    if when == 'at once':
+      time.sleep(45)
+    elif when == '45 s later':
+      for i, h in held:
+        ctx.ok(i, 'close', h=h)
+      time.sleep(3)
+  for (when, kind), ks in sorted(short.items()):
+    ctx.note(f'{when}, {kind} files: {len(ks)} wrong, e.g. {sorted(ks)[:3]}')
+  ctx.metrics.update({'files': len(files), 'wrong': len(
+      {k for ks in short.values() for k, _ in ks})})
+  ctx.check(not short, f'fsynced sizes or contents are wrong: '
+                       f'{ {w: len(v) for w, v in short.items()} }')
