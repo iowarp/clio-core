@@ -1351,6 +1351,20 @@ struct Ballast {
     }
   }
 
+  /**
+   * Fill until a pass finds no more room for two seconds: the core gives back
+   * blocks of earlier replaces only with its next metadata flush.
+   */
+  void FillForGood() {
+    size_t before = 0;
+    do {
+      before = names.size();
+      Fill();
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      Fill();
+    } while (names.size() != before);
+  }
+
   /** Delete all of them. */
   void Drop() {
     for (const std::string &name : names) {
@@ -1399,10 +1413,13 @@ void PhaseTruncFull() {
   }
   CHK(f.Checkpoint() == 0);
   Ballast ballast;
-  ballast.Fill();
+  ballast.FillForGood();
   for (int i = 0; i < kFiles; ++i) {
     INFO("truncate file " << i << " to " << to[i]);
-    CHK(cut(ino[i], to[i]) == ENOSPC);
+    ballast.Fill();  // what the truncate before gave back
+    const int rc = cut(ino[i], to[i]);
+    if (rc != ENOSPC) fprintf(stderr, "truncate %d returned %d\n", i, rc);
+    CHK(rc == ENOSPC);
     CHK(intact(f, i));
   }
   ballast.Drop();
