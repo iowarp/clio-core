@@ -620,6 +620,31 @@ set_target_properties(test_address_table_wal PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
+# Client thread churn: per-thread IPC state is freed at thread exit (#1663).
+# POSIX only: it starts an out-of-process runtime via RuntimeServer (see the
+# transport modes test below for why that helper is not built on Windows).
+if(NOT WIN32)
+add_executable(clio_run_thread_churn_fds_tests test_thread_churn_fds.cc)
+target_include_directories(clio_run_thread_churn_fds_tests PRIVATE
+  ${CLIO_RUN_ROOT}/include
+  ${CLIO_RUN_ROOT}/test  # For simple_test.h
+)
+target_compile_definitions(clio_run_thread_churn_fds_tests PRIVATE
+  CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+target_link_libraries(clio_run_thread_churn_fds_tests
+  clio_run_cxx
+  clio_admin_client
+  ctp::cxx
+  ${CMAKE_THREAD_LIBS_INIT}
+)
+add_dependencies(clio_run_thread_churn_fds_tests clio_run clio_admin_runtime)
+set_target_properties(clio_run_thread_churn_fds_tests PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+endif()
+
 # Create IPC Errors test executable
 add_executable(${IPC_ERRORS_TEST_TARGET} ${IPC_ERRORS_TEST_SOURCES})
 
@@ -1440,6 +1465,24 @@ if(CLIO_CORE_ENABLE_TESTS)
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
     TIMEOUT 120
   )
+
+  # Client thread churn keeps the descriptor count flat (#1663), per transport
+  if(NOT WIN32)
+  foreach(_churn_x TCP SHM)
+    string(TOLOWER ${_churn_x} _churn_lc)
+    add_test(
+      NAME cr_thread_churn_fds_${_churn_lc}
+      COMMAND clio_run_thread_churn_fds_tests
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    set_tests_properties(cr_thread_churn_fds_${_churn_lc} PROPERTIES
+      ENVIRONMENT "CLIO_X=${_churn_x};CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 300
+      LABELS "unit;runtime"
+    )
+  endforeach()
+  endif()
 
   # IPC Transport Mode Tests (POSIX fork-based — Linux/macOS only)
   # NOTE: Each test case must run in its own process because CLIO_INIT has

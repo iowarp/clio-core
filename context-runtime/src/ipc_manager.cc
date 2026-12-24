@@ -75,6 +75,8 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <utility>
+#include <vector>
 
 #include "clio_runtime/admin.h"
 #include "clio_runtime/admin/admin_client.h"
@@ -1051,6 +1053,49 @@ void IpcManager::AwakenWorker(TaskLane *lane, bool force) {
   }
 }
 
+namespace {
+
+/**
+ * Frees the IpcManagerTls values a thread created when the thread exits
+ * (#1663). Each holds an EventManager with an epoll fd and a signalfd on
+ * Linux; the TLS key has no destructor (SystemInfo::CreateTls takes none,
+ * and Windows TlsAlloc has no callback), so a client that started and
+ * retired threads -- libfuse retires idle workers -- leaked two fds per
+ * thread until EMFILE. A C++ thread_local destructor runs at thread exit on
+ * every platform.
+ */
+struct IpcTlsReaper {
+  /** The (key, value) pairs this thread created. */
+  std::vector<std::pair<ctp::ThreadLocalKey *, IpcManagerTls *>> owned_;
+
+  ~IpcTlsReaper();
+};
+
+/** Set once this thread's reaper ran: later values are not registered. */
+thread_local bool g_ipc_tls_reaped = false;
+
+/**
+ * This thread's reaper.
+ * @return the reaper, or nullptr once it has been destroyed
+ */
+IpcTlsReaper *ThisThreadReaper() {
+  if (g_ipc_tls_reaped) return nullptr;
+  thread_local IpcTlsReaper reaper;
+  return &reaper;
+}
+
+IpcTlsReaper::~IpcTlsReaper() {
+  g_ipc_tls_reaped = true;
+  for (auto &kv : owned_) {
+    // Clear the slot first: anything that asks for this thread's state
+    // later in its teardown gets a fresh one, never a freed pointer.
+    CTP_THREAD_MODEL->SetTls<IpcManagerTls>(*kv.first, nullptr);
+    delete kv.second;
+  }
+}
+
+}  // namespace
+
 IpcManagerTls *IpcManager::GetTls() {
   // One-time key registration (double-checked under the mutex). The key is
   // process-wide; the per-thread value below is what differs per thread.
@@ -1067,6 +1112,9 @@ IpcManagerTls *IpcManager::GetTls() {
   if (tls == nullptr) {
     tls = new IpcManagerTls();
     CTP_THREAD_MODEL->SetTls(ipc_tls_key_, tls);
+    if (IpcTlsReaper *reaper = ThisThreadReaper()) {
+      reaper->owned_.emplace_back(&ipc_tls_key_, tls);
+    }
   }
   return tls;
 }

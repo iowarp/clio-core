@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <set>
@@ -548,8 +549,23 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::TestHoldLand() {
+  CLIO_TASK_BODY_BEGIN
+  // A copy: getenv's pointer dies when the variable is set again, as every
+  // test fixture does (Windows frees the old value).
+  static const std::string path =
+      ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
+  if (path.empty()) CLIO_CO_RETURN;
+  while (std::ifstream(path).is_open()) {
+    CLIO_CO_AWAIT(clio::run::yield(5000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LandOldest() {
   CLIO_TASK_BODY_BEGIN
+  CLIO_CO_AWAIT(TestHoldLand());
   {
     InflightBatch b = std::move(inflight_.front());
     inflight_.pop_front();

@@ -194,7 +194,7 @@ clio::run::TaskResume Runtime::ReclaimHeld() {
 }
 
 clio::run::TaskResume Runtime::AllocateFromTarget(
-    TargetInfo &target_info, clio::run::u64 size,
+    TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
     std::vector<Block> &out_blocks, bool &success) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
@@ -204,7 +204,8 @@ clio::run::TaskResume Runtime::AllocateFromTarget(
   // even if nothing is held any more by the time the try fails: retry then
   // too, not only while bytes are held.
   const clio::run::u64 released = extent_hold_.released_.load();
-  CLIO_CO_AWAIT(TryAllocateFromTarget(target_info, size, out_blocks, success));
+  CLIO_CO_AWAIT(TryAllocateFromTarget(target_info, size, leave_free,
+                                      out_blocks, success));
   if (!success && ReclaimRaceHook()) {
     // Fail inside another's reclaim and look only after it has settled.
     while (extent_hold_.reclaiming_.load()) {
@@ -217,7 +218,8 @@ clio::run::TaskResume Runtime::AllocateFromTarget(
     CLIO_CO_AWAIT(ReclaimHeld());
     out_blocks.clear();
     CLIO_CO_AWAIT(
-        TryAllocateFromTarget(target_info, size, out_blocks, success));
+        TryAllocateFromTarget(target_info, size, leave_free, out_blocks,
+                              success));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

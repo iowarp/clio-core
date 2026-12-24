@@ -138,6 +138,38 @@ if(UNIX)
       TIMEOUT 180
       ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
       LABELS "unit;cte;hash_fs")
+  # A directory-block write that fails in a rename or a split (#1671).
+  add_executable(test_hfs_block_write_failure test_hfs_block_write_failure.cc)
+  target_include_directories(test_hfs_block_write_failure PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-runtime/test)
+  target_compile_definitions(test_hfs_block_write_failure PRIVATE
+      CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+      HFS_BLOCK_FAIL_TEST_EXE="$<TARGET_FILE:test_hfs_block_write_failure>")
+  target_link_libraries(test_hfs_block_write_failure
+      clio_cte_hash_fs_client
+      clio_cte_core_client
+      clio_cte_core_runtime
+      clio::run::admin_client
+      clio::run::bdev_client
+      ctp::cxx
+      ${CMAKE_THREAD_LIBS_INIT})
+  add_dependencies(test_hfs_block_write_failure
+      clio_run
+      clio_cte_core_runtime
+      clio_cte_hash_fs_runtime
+      clio_cte_stream_runtime
+      clio_bdev_runtime
+      clio_admin_runtime)
+  foreach(scenario fail ops seen full)
+    add_test(NAME hfs_block_write_failure_${scenario}
+        COMMAND test_hfs_block_write_failure "[block_${scenario}]"
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    set_tests_properties(hfs_block_write_failure_${scenario} PROPERTIES
+        RESOURCE_LOCK "clio_runtime"
+        TIMEOUT 300
+        ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+        LABELS "unit;cte;hash_fs")
+  endforeach()
   # shm_hashfs: a publish racing a truncate must not regrow the file (#1658).
   if(CLIO_CTE_ENABLE_SHM_HASHFS)
     add_executable(test_shm_hashfs_publish test_shm_hashfs_publish.cc)
