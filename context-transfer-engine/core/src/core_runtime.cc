@@ -3569,15 +3569,14 @@ clio::run::TaskResume Runtime::WriteReplicaData(
     }
   }
 
-  if (!dropped.blocks_.empty()) {
-    clio::run::u32 free_result = 0;
-    CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, free_result));
-  }
-
   // The replica layout changed: bump the placement generation so a read
   // that snapshotted the old layout notices. Runs under the blob's write
   // token like the primary's.
   blob_info.BumpPlacementGen();
+  if (!dropped.blocks_.empty()) {
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, free_result));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
