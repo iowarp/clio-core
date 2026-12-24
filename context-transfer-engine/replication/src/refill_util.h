@@ -126,6 +126,35 @@ inline clio::run::u32 XattrHome(clio::run::u64 packed, clio::run::u32 n) {
   return static_cast<clio::run::u32>(Mix(packed)) % n;
 }
 
+/** Whether keys of a tag can be a container's own: never on a file's tag. */
+inline bool HasContainerKeys(clio::run::u64 packed) {
+  return (packed >> 62) == 0;  // no kFsIdFlag, -ClientIdFlag
+}
+
+/**
+ * The container that owns one key of a tag. The file systems keep a record
+ * per container in their system tag, "~ids.<c>" and "~volume.<c>": each
+ * container stores its own itself, and has the copy on the ones after it,
+ * wherever the tag's home is.
+ * @param packed the packed tag id
+ * @param key the key
+ * @param n containers in the pool
+ */
+inline clio::run::u32 KeyOwner(clio::run::u64 packed, const std::string &key,
+                               clio::run::u32 n) {
+  if (HasContainerKeys(packed)) {
+    for (const std::string prefix : {"~ids.", "~volume."}) {
+      if (key.compare(0, prefix.size(), prefix) != 0) continue;
+      const std::string num = key.substr(prefix.size());
+      if (!num.empty() && num.size() < 9 &&
+          num.find_first_not_of("0123456789") == std::string::npos) {
+        return static_cast<clio::run::u32>(std::stoul(num)) % n;
+      }
+    }
+  }
+  return XattrHome(packed, n);
+}
+
 }  // namespace clio::cte::replication
 
 #endif  // CLIO_CTE_REPLICATION_SRC_REFILL_UTIL_H_

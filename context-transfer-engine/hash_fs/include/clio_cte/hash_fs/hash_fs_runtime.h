@@ -944,6 +944,8 @@ class Runtime : public clio::run::Container {
   bool is_restart_ = false;           ///< set by Restart() before Create
   clio::run::u32 next_minor_ = 1;     ///< next id minor (guarded by meta_mu_)
   clio::run::u32 minted_hi_ = 0;      ///< durably reserved up to (meta_mu_)
+  /** The reservation could not be read yet (LoadIdReserve). */
+  std::atomic<bool> ids_unread_{false};
   bool reserving_ = false;            ///< a reservation write is in flight
   clio::run::u32 num_containers_ = 0; ///< pool size, fetched lazily
 
@@ -2077,6 +2079,12 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume RepublishHomeNames();
 
   // ---- inodes (fs_namespace.cc) ----
+  /**
+   * Read this container's id reservation and continue past it.
+   * @param ok OUT false when it cannot be known now; EnsureIdReserve asks
+   *        again before the first id is handed out
+   */
+  clio::run::TaskResume LoadIdReserve(bool &ok);
   /**
    * Make sure at least `margin` ids are durably reserved beyond the next
    * one (writes the reservation record when not).

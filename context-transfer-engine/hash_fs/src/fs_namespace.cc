@@ -1491,10 +1491,52 @@ void Runtime::LogInode(const InodeState &fi) {
   }
 }
 
+clio::run::TaskResume Runtime::LoadIdReserve(bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  auto x = cte_.AsyncTagGetXattr(sys_tag_id_, IdsKey(container_id_),
+                                 clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(x);
+  ok = x->GetReturnCode() == 0;
+  clio::run::u32 hi = 0, old = 0;
+  if (ok && x->found_) {
+    const std::string v = x->value_.str();
+    FsDec d(v.data(), v.size());
+    if (!d.U32(&hi)) hi = 0;
+  }
+  // A reservation an earlier build stored as a blob.
+  auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, IdsBlob(container_id_));
+  CLIO_CO_AWAIT(sz);
+  ok = ok && sz->GetReturnCode() != clio::cte::core::kDataAwayRc;
+  if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
+    std::string rec(sz->size_, '\0');
+    auto g = cte_.AsyncGetBlob(sys_tag_id_, IdsBlob(container_id_), 0,
+                               rec.size(), 0u, rec.data());
+    CLIO_CO_AWAIT(g);
+    FsDec d(rec.data(), rec.size());
+    if (g->GetReturnCode() != 0 || !d.U32(&old)) old = 0;
+  }
+  std::lock_guard<std::mutex> lk(meta_mu_);
+  ids_unread_ = !ok;
+  hi = std::max(hi, old);
+  if (hi != 0) {
+    // Everything reserved before the restart may be in use: start past it.
+    next_minor_ = std::max(next_minor_, hi);
+    minted_hi_ = std::max(minted_hi_, next_minor_);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::EnsureIdReserve(clio::run::u32 margin,
                                                bool &ok) {
   CLIO_TASK_BODY_BEGIN
   ok = true;
+  if (ids_unread_ && !sys_tag_id_.IsNull()) {
+    // Not known at the start (a new disk, and the node with the copy down):
+    // the ids this container handed out before must not be used again.
+    CLIO_CO_AWAIT(LoadIdReserve(ok));
+    if (!ok) CLIO_CO_RETURN;
+  }
   for (;;) {
     clio::run::u32 want = 0;
     bool go = false;
@@ -1583,6 +1625,11 @@ clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
     auto x = cte_.AsyncTagGetXattr(sys_tag_id_, VolumeKey(container_id_),
                                    clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(x);
+    if (x->GetReturnCode() == clio::cte::core::kDataAwayRc) {
+      // A new disk, and the node with the copies is down: it brings the
+      // record back (#1606). Meanwhile this container serves what it can.
+      CLIO_CO_RETURN;
+    }
     if (x->GetReturnCode() == 0 && x->found_) {
       const std::string v = x->value_.str();
       FsDec d(v.data(), v.size());
@@ -1621,38 +1668,11 @@ clio::run::TaskResume Runtime::LoadSysRecords() {
   if (sys_tag_id_.IsNull()) CLIO_CO_RETURN;
   std::string rec;
   {
-    auto x = cte_.AsyncTagGetXattr(sys_tag_id_, IdsKey(container_id_),
-                                   clio::run::PoolQuery::Local());
-    CLIO_CO_AWAIT(x);
-    clio::run::u32 hi = 0;
-    if (x->GetReturnCode() == 0 && x->found_) {
-      const std::string v = x->value_.str();
-      FsDec d(v.data(), v.size());
-      if (d.U32(&hi)) {
-        // Everything reserved before the restart may be in use: start past it.
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(hi, 1);
-        minted_hi_ = next_minor_;
-      }
-    }
-  }
-  {
-    // A reservation an earlier build stored as a blob.
-    auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, IdsBlob(container_id_));
-    CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
-      rec.assign(sz->size_, '\0');
-      auto g = cte_.AsyncGetBlob(sys_tag_id_, IdsBlob(container_id_), 0,
-                                 rec.size(), 0u, rec.data());
-      CLIO_CO_AWAIT(g);
-      clio::run::u32 hi = 0;
-      FsDec d(rec.data(), rec.size());
-      if (g->GetReturnCode() == 0 && d.U32(&hi)) {
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(next_minor_,
-                                               std::max<clio::run::u32>(hi, 1));
-        minted_hi_ = next_minor_;
-      }
+    bool read = false;
+    CLIO_CO_AWAIT(LoadIdReserve(read));
+    if (!read) {
+      HLOG(kWarning, "filesystem: container {} cannot read its id reservation "
+           "yet; it creates nothing before it can", container_id_);
     }
   }
   std::vector<clio::run::u64> orphans;

@@ -467,8 +467,8 @@ clio::run::TaskResume Runtime::BeforeOwnerXattr(TagId tag, std::string key,
   ok = true;
   const clio::run::u32 n = NumContainers();
   if (!Restoring() || tag.major_ == kLocalMajor || n == 0 ||
-      XattrHome((static_cast<clio::run::u64>(tag.major_) << 32) | tag.minor_,
-                n) != container_id_) {
+      KeyOwner((static_cast<clio::run::u64>(tag.major_) << 32) | tag.minor_,
+               key, n) != container_id_) {
     CLIO_CO_RETURN;
   }
   std::vector<std::string> tokens{XattrToken(tag)};

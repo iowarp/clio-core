@@ -87,7 +87,8 @@ clio::run::TaskResume Runtime::ListHere(clio::run::u32 owner,
                     static_cast<clio::run::u32>(packed));
     if (tag.major_ == kLocalMajor) continue;
     if (keys && (Mix(packed) % kListKeyParts != part - kBlobParts ||
-                 XattrHome(packed, n) != owner)) {
+                 (XattrHome(packed, n) != owner &&
+                  !HasContainerKeys(packed)))) {
       continue;
     }
     auto b = keys ? cte->AsyncTagListXattr(tag, std::string(), 0, here)
@@ -95,7 +96,9 @@ clio::run::TaskResume Runtime::ListHere(clio::run::u32 owner,
     CLIO_CO_AWAIT(b);
     if (b->GetReturnCode() != 0) CLIO_CO_RETURN;
     for (const std::string &name : b->keys_) {
-      if (keys || OwnerOf(tag, name) == owner) out.push_back({tag, name, keys});
+      const clio::run::u32 o =
+          keys ? KeyOwner(packed, name, n) : OwnerOf(tag, name);
+      if (o == owner) out.push_back({tag, name, keys});
     }
   }
   ok = true;
