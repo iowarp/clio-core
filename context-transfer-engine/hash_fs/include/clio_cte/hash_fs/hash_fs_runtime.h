@@ -2275,7 +2275,9 @@ class Runtime : public clio::run::Container {
    * then has done that much of them, and their creators send them again.
    * Unset: one cached getenv.
    * @param at "stored" (the inode is stored and opened, not named) or
-   *        "named" (its row is stored too, nothing is answered)
+   *        "named" (its row is stored too, nothing is answered); also
+   *        "resized", for truncates (#1742): the size log has the new size,
+   *        the inode doesn't yet
    * @return true while creates are held there
    */
   static bool CreateHeld(const char *at);

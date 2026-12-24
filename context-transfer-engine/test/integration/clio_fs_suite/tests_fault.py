@@ -2309,11 +2309,86 @@ def t_fsync_while_inodes_reload(ctx):
     got = _sh_until(ctx, victim, f"bash -c 'stat -c %s {p} && head -c "
                     f"{k * blk} {p} | sha256sum'", 'read back').split()
     if int(got[0]) < k * blk or got[1] != want.hexdigest():
-      short.append([os.path.basename(p), int(got[0]), k * blk])
+      short.append([os.path.basename(os.path.dirname(p)), int(got[0]), k * blk])
   ctx.check(not errs, f'{len(errs)} operations failed or saw too little: '
                       f'{errs[:5]}')
   ctx.check(not short, f'{len(short)} of {len(synced)} files lost fsynced '
                        f'bytes (name, size, fsynced): {short[:5]}')
+
+
+@test('truncate_over_false_death', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_truncate_over_false_death(ctx):
+  """#1742: a truncate (by path, no open handle) is under way at the file's
+  home while that node is held dead by another, though it runs, and returns.
+  The home then reloads what it holds. The truncate, and an fsync after it,
+  succeed; so when the home really goes down, its stand-in must show the new
+  size, not the one before the truncate."""
+  n, old = len(ctx.hosts), 3 * MiB
+  v = n - 1
+  peer = 0 if n == 3 else 1  # holds v dead; not the only one v can reach
+  vh, ph = ctx.hosts[v], ctx.hosts[peer]
+  files = [p for _, p in _files_homed_on(ctx, v, want=2)][:2]
+  want = dict(zip(files, (4096, 5 * MiB)))  # one shrinks, one grows
+  for p in files:
+    ctx.ok(v, 'write_file', path=p, size=old, seed=7, fsync=True)
+  time.sleep(3)  # their handles are closed at the home
+  done = f'{ctx.cl.local_root}/truncated'
+  ctx.ok(v, 'sh', cmd=f'rm -f {done}.*')
+  marks = {h: _log_size(ctx, h) for h in (vh, ph)}
+  ctx.cl.hold_creates(vh, 'resized')
+  try:
+    for k, (p, size) in enumerate(want.items()):
+      # truncate(2): the command of that name opens the file, and a home
+      # doesn't drop an inode that is open.
+      py = f'import os; os.truncate("{p}", {size})'
+      ctx.ok(v, 'sh', cmd=f"setsid nohup bash -c \"python3 -c '"
+                          + py.replace('"', '\\"') +
+                          f"'; echo \\$? > {done}.{k}\" > /dev/null 2>&1 "
+                          f"< /dev/null &")
+    time.sleep(3)
+    early = ctx.ok(v, 'sh', cmd=f'ls {done}.*')
+    ctx.check(early['rc'] != 0, f'a truncate was not held: {early}')
+    ctx.cl.partition(ph, [v])
+    ctx.cl.partition(vh, [peer])
+    dead = _await_log(ctx, ph, rf'Node {v} \(.*marked as DEAD', marks[ph],
+                      120)
+    ctx.cl.heal(ph)
+    ctx.cl.heal(vh)
+    ctx.check(dead, f'node{peer} never declared node{v} dead in 120 s')
+    # The home looks for the notice when it next loads a directory block.
+    told, t0 = False, time.time()
+    while not told and time.time() - t0 < 120:
+      ctx.call(v, 'sh', cmd=f'mkdir -p {ctx.p("tr")}_{int(time.time())}')
+      told = _await_log(ctx, vh, r'a peer held this node dead \(rejoin '
+                                 r'notice\)', marks[vh], 2)
+    ctx.check(told, f'node{v} was not told that it had been held dead')
+    with open(ctx.cl.log_path(vh, 'runtime'), 'rb') as f:
+      f.seek(marks[vh])
+      ctx.note(re.search(r'dropped \d+ home [^\x1b\n]*', f.read().decode(
+          errors='replace'))[0])
+  finally:
+    ctx.cl.heal(ph)
+    ctx.cl.heal(vh)
+    ctx.cl.hold_creates(vh, None)
+  for k, p in enumerate(files):
+    rc = _sh_until(ctx, v, f'cat {done}.{k}', f'truncate of {p}')
+    ctx.check(rc == '0', f'truncate of {p} failed: {rc}')
+    ctx.check(ctx.ok(v, 'sh', cmd=f'sync {p}')['rc'] == 0, f'fsync of {p}')
+  home = {p: ctx.ok(v, 'stat', path=p)['size'] for p in files}
+  _take_down(ctx, v)
+  time.sleep(45)  # declared dead; its stand-in serves these files
+  got = {p: int(_sh_until(ctx, peer, f'stat -c %s {p}', 'stat')) for p in files}
+  sizes = [(old, want[p], home[p], got[p]) for p in files]
+  ctx.note(f'sizes (before, truncated to, at the home, at its stand-in): '
+           f'{sizes}')
+  _bring_back(ctx, v)
+  back = [int(_sh_until(ctx, v, f'stat -c %s {p}', 'stat')) for p in files]
+  ctx.note(f'sizes once the home is back: {back}')
+  ctx.check(home == want and got == want,
+            f'truncates lost after an fsync (before, truncated to, at the '
+            f'home, at its stand-in): {sizes}')
+  ctx.check(back == list(want.values()), f'sizes after the return: {back}')
 
 
 @test('second_node_dies_in_outage', 'fault', min_nodes=4,

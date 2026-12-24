@@ -1494,7 +1494,7 @@ print(json.dumps({'bad': bad}))
 
     def note(t0, what, path, detail):
       with lock:
-        errs.append([t0, what, os.path.basename(path), detail])
+        errs.append([t0, what, '/'.join(path.split('/')[-2:]), detail])
 
     def grow(path):
       fd = os.open(path, os.O_WRONLY)

@@ -851,7 +851,8 @@ compose:
 
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode
-    is 'stored' or its name is too ('named'); None lets them go (test hook
+    is 'stored' or its name is too ('named'); or every truncate, once its
+    new size is in the size log only ('resized'). None lets them go (test hook
     CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',

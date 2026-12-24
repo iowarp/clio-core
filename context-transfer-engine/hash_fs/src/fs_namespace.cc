@@ -820,6 +820,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
       CLIO_CO_RETURN;
     }
   }
+  while (CreateHeld("resized")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
   old_size = std::max<clio::run::u64>(old_size, req.b_);
   const clio::run::u64 since = DirtySeq();
   {
