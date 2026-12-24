@@ -67,7 +67,7 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   future_shm->origin_ = (mode == IpcMode::kTcp)
                             ? ClientOrigin::kClientTcp
                             : ClientOrigin::kClientIpc;
-  future_shm->sent_generation_ = ipc->GetConnectedGeneration();
+  ipc->StampRequest(*future_shm, archive, /*resent=*/false);
   // Register this client thread as the waiter so the async recv thread can wake
   // it via EventManager::Signal when the response lands, instead of the client
   // busy-polling. GetTls creates this thread's EventManager (its named (pid,tid)
@@ -143,9 +143,12 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
     HLOG(kWarning, "Recv(SHM): Server dead, attempting reconnect...");
     auto start = std::chrono::steady_clock::now();
     // Thread max_sec through WaitForServerAndReconnect (issue #1096)
-    if (!ipc->WaitForServerAndReconnect(start, max_sec,
-                                        future_shm->sent_generation_)) {
+    if (!ipc->WaitForServerAndReconnect(start, max_sec, *future_shm.ptr_)) {
       return false;
+    }
+    if (!ipc->SentToEarlierRuntime(*future_shm.ptr_)) {
+      // The same runtime was only paused: see IpcCpu2Cpu::RecvOut.
+      return IpcCpu2Cpu::RecvOut(ipc, future, max_sec);
     }
     ResendTask(ipc, future);
     future_shm = future.GetFutureShm();
@@ -184,7 +187,8 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
     // An answer that did arrive is kept: the task must not run twice.
     if (!task_ptr->IsComplete() && !ipc->reconnecting_.load() &&
         (!ipc->server_alive_.load() ||
-         ipc->SentToEarlierRuntime(*future_shm.ptr_))) {
+         ipc->SentToEarlierRuntime(*future_shm.ptr_) ||
+         ipc->ConnectionLostSince(*future_shm.ptr_))) {
       if (ipc->client_retry_timeout_ == 0 &&
           ipc->client_try_new_servers_ <= 0) {
         HLOG(kError, "Recv: Server dead, no failover configured, failing");
@@ -192,8 +196,7 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
       }
       HLOG(kWarning, "Recv: Server unreachable, reconnecting...");
       // Thread max_sec through WaitForServerAndReconnect (issue #1096)
-      if (!ipc->WaitForServerAndReconnect(start, max_sec,
-                                          future_shm->sent_generation_)) {
+      if (!ipc->WaitForServerAndReconnect(start, max_sec, *future_shm.ptr_)) {
         return false;
       }
       ResendTask(ipc, future);
@@ -288,7 +291,7 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
   future_shm->origin_ = (ipc->ipc_mode_ == IpcMode::kIpc)
                             ? ClientOrigin::kClientIpc
                             : ClientOrigin::kClientTcp;
-  future_shm->sent_generation_ = ipc->GetConnectedGeneration();
+  ipc->StampRequest(*future_shm, archive, /*resent=*/true);
 
   {
     std::lock_guard<std::mutex> lock(ipc->pending_futures_mutex_);
