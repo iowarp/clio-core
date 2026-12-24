@@ -975,10 +975,25 @@ class Runtime : public clio::run::Container {
    * @param node_lost if non-null, set true when the call failed because the
    *        target's node was lost with it in flight (the caller may resolve
    *        the target again: failover names the stand-in once it is dead)
+   * @param not_owner if non-null, set true when the target does not own the
+   *        inode in its own view: nothing was done (node_lost is set too)
    */
   clio::run::TaskResume CallShard(clio::run::u32 target, clio::run::u32 op,
                                   const FsReq &req, FsResp &resp,
-                                  bool *node_lost = nullptr);
+                                  bool *node_lost = nullptr,
+                                  bool *not_owner = nullptr);
+  /** CallInodeOwner: how long, and how often, to ask for the owner. */
+  static constexpr clio::run::u64 kOwnerMovedWaitMs = 15000;
+  static constexpr double kOwnerMovedPollUs = 20000.0;
+  /**
+   * CallShard on the owner of inode req.id_. While nodes disagree about who
+   * that is (nothing was done), it asks again, for a limited time.
+   * @param op FsShardOp code
+   * @param req request
+   * @param resp filled with the response (EIO when it stays undecided)
+   */
+  clio::run::TaskResume CallInodeOwner(clio::run::u32 op, const FsReq &req,
+                                       FsResp &resp);
   /**
    * Send ShardOp `op` to container `target` without waiting (fan-out).
    * @param target container (may be this one)
