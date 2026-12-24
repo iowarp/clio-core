@@ -57,14 +57,18 @@ else:
   for i in range(int(count)):
     p = '%s/f%d' % (d, i)
     try:
-      got = open(p, 'rb').read()
-      v = 'ok' if got == want(p) else 'WRONG'
+      got, w = open(p, 'rb').read(), want(p)
+      v = 'ok' if got == w else 'WRONG'
+      # Nothing but zeros where data is missing: lost, not another file's.
+      if v == 'WRONG' and len(got) <= len(w) and all(
+          got[k:k + KB] in (w[k:k + KB], bytes(len(got[k:k + KB])))
+          for k in range(0, len(got), KB)): v = 'lost'
     except FileNotFoundError: v = 'absent'
     except OSError as e: v = 'errno %d' % e.errno
     if v == 'WRONG' and len(first) < 2:
-      w = want(p)
       at = next((k for k in range(min(len(got), len(w))) if got[k] != w[k]), -1)
-      first.append([p, os.stat(p).st_ino, len(got), len(w), at])
+      first.append([p, os.stat(p).st_ino, len(got), len(w), at,
+                    got[max(at, 0):][:16].hex()])
     n[v] = n.get(v, 0) + 1
   print(json.dumps([n, first]))
 """
@@ -96,6 +100,8 @@ def _check_all(ctx, node, sets):
   for d, count, kind in sets:
     n, bad = _files(ctx, node, 'check', d, count, kind)
     for v, k in n.items():
+      if v == 'lost' and d.startswith('unsynced'):
+        v = 'lost, not synced'
       total[v] = total.get(v, 0) + k
     first += bad
   return total, first[:4]
@@ -145,6 +151,8 @@ def _no_id_twice(ctx, before, lose):
       ctx.metrics[f'{what}_on_node{i}'] = verdicts
       if 'WRONG' in verdicts:
         wrong.append((what, i, verdicts['WRONG'], first))
+      if 'lost' in verdicts:
+        wrong.append((what, i, verdicts['lost'], 'lost'))
   ctx.metrics.update({'old_ids': len(ids), 'new_ids': len(seen),
                       'ids_of_lost_files': gone, 'ids_twice': len(twice)})
   failed = ctx.metrics.get('failed_ops', 0)
