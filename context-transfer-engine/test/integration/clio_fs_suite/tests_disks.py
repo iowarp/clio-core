@@ -684,3 +684,51 @@ def t_replace_disks_busy(ctx):
         wrong[f'busy{i} on node {node}'] = res['wrong'][:4]
   ctx.check(not wrong, json.dumps(wrong)[:900])
   _stores_equal(ctx, 'stores_at_the_end')
+
+
+_XATTRS = r"""
+import errno, json, os, sys
+root, op = sys.argv[1:3]
+wrong = []
+for i in range(60):
+  p = f'{root}/x{i}'
+  if op == 'make':
+    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)
+    for k in 'abc': os.setxattr(p, 'user.' + k, (k * 300).encode())
+    os.fsync(fd)
+    # Now less than before: one removed, and on odd files one shorter.
+    os.removexattr(p, 'user.c')
+    if i % 2: os.setxattr(p, 'user.b', b'short')
+    os.fsync(fd); os.close(fd)
+    continue
+  want = {'user.a': b'a' * 300, 'user.b': b'short' if i % 2 else b'b' * 300}
+  try:
+    got = {k: os.getxattr(p, k) for k in os.listxattr(p)}
+    if got != want:
+      wrong.append([p, {k: len(v) for k, v in got.items()}])
+  except OSError as e: wrong.append([p, errno.errorcode.get(e.errno)])
+print(json.dumps({'wrong': wrong}))
+"""
+
+
+@test('removed_xattr_stays_removed', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200)
+def t_removed_xattr(ctx):
+  """An extended attribute is removed, another gets a shorter value. With any
+  one node down, the copy that serves must say the same: it is replaced as a
+  whole, and keeps nothing of the longer one before (#1606)."""
+  root, wrong = ctx.p('xattrs'), {}
+  ctx.ok(0, 'mkdir', path=root)
+  _run_py(ctx, 0, _XATTRS, root, 'make')
+  for i in range(len(ctx.hosts)):
+    _stop_node(ctx, i)
+    time.sleep(30)
+    for node in range(len(ctx.hosts)):
+      if node != i:
+        res = _run_py(ctx, node, _XATTRS, root, 'check')['wrong']
+        ctx.metrics[f'node{i}_down_on_node{node}'] = len(res)
+        if res:
+          wrong[f'node {i} down, on node {node}'] = [len(res), res[:3]]
+    _start_node(ctx, i)
+    time.sleep(20)
+  ctx.check(not wrong, json.dumps(wrong)[:900])
