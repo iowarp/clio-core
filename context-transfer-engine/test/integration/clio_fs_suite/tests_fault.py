@@ -1941,6 +1941,70 @@ def t_rejoined_home_tells_lease_holders(ctx):
                       f'directories never seen): {late[:5]}')
 
 
+@test('names_made_at_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3000, needs_replication=True)
+def t_names_made_at_return(ctx):
+  """A killed node comes back while the others create files as fast as they
+  can and remove half of them again, several times over. Every file whose
+  create (and fsync) succeeded must be there with its content: soon after,
+  and again 30 s later, which tells a name that is lost from one that is only
+  late (#1683)."""
+  n = len(ctx.hosts)
+  dirs = [ctx.p(f'ret_{k}') for k in range(16 * n)]
+  _sh_until(ctx, 0, f'mkdir -p {" ".join(dirs)}', 'setup')
+  rounds = int(os.environ.get('CLIO_SUITE_RETURN_ROUNDS', '4'))
+  lost, failed, total = [], [], 0
+  for r in range(rounds):
+    victim = n - 1 - r % 2
+    others = [i for i in range(n) if i != victim]
+    logs = {i: _log_size(ctx, ctx.hosts[i]) for i in others}
+    _take_down(ctx, victim)
+    for i in others:
+      ctx.check(_await_log(ctx, ctx.hosts[i],
+                           rf'Node {victim} \(.*marked as DEAD', logs[i], 120),
+                f'node{i} never held node{victim} dead')
+    marks = {}
+
+    def back(_, victim=victim, marks=marks):
+      time.sleep(3)
+      _bring_back(ctx, victim)
+      marks['mounted'] = time.time()
+
+    make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
+                                 secs=45, timeout=400)
+    outs = parallel(lambda f: f[0](f[1]),
+                    [(make, i) for i in others] + [(back, 0)])
+    for o in outs:
+      if isinstance(o, Exception):
+        raise o
+    total += sum(o[0] for o in outs[:-1])
+    failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
+               for o in outs[:-1] for e in o[1]]
+    for when in ('at once', '30 s later'):
+      bad = parallel(lambda i: ctx.ok(i, 'check_names', dirs=dirs,
+                                      timeout=600), others)
+      for i, b in zip(others, bad):
+        if isinstance(b, Exception):
+          raise b
+        for x in b[1]:
+          x[1] = round(x[1] - marks['mounted'], 2)
+          ctx.note(f'round {r}, {when}, node{i}: unlink said ENOENT: {x}')
+        for x in b[0]:
+          x[2] = round(x[2] - marks['mounted'], 2)  # s after the mount
+          ctx.note(f'round {r}, {when}, node{i}: {x}')
+          if when != 'at once':
+            lost.append(x)
+      if when == 'at once':
+        time.sleep(30)
+  ctx.metrics.update({'made': total, 'failed': len(failed),
+                      'lost': len(lost), 'lost_fsynced':
+                      sum(bool(x[4]) for x in lost)})
+  for e in failed[:20]:
+    ctx.note(f'failed: round {e[0]}, {e[1]} s after the mount, {e[2:]}')
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+
+
 @test('metadata_stalls_in_outage', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1500, needs_replication=True)
 def t_metadata_stalls_in_outage(ctx):
