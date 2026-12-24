@@ -606,9 +606,13 @@ compose:
     #                                    # the file's dirty copies and the devices
     #                                    # holding its bytes are synced, along with
     #                                    # the WAL and namespace log. "deferred":
-    #                                    # returns at once; the cache's periodic
-    #                                    # flush makes the data durable (a crash
-    #                                    # can lose up to its flush_period_ms).
+    #                                    # returns at once and makes nothing
+    #                                    # durable. A process kill can lose what
+    #                                    # the cache had not flushed yet (up to
+    #                                    # its flush_period_ms). A power loss can
+    #                                    # lose EVERYTHING written since the last
+    #                                    # commit round, however long ago that
+    #                                    # was: no commit round runs on a timer.
     # The core no longer flushes data itself: flush_data_period_ms and
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.
