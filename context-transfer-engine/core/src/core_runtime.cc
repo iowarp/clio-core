@@ -8170,6 +8170,49 @@ clio::run::u64 Runtime::WalBytes() const {
   return bytes;
 }
 
+/**
+ * Test hook: CLIO_TEST_PERIODIC_SYNC_FILE names a file that gets one line per
+ * periodic metadata flush: "sync" when it synced the logs, else "skip".
+ * @param what the line
+ */
+static void TestNotePeriodicSync(const char *what) {
+  static const char *path = std::getenv("CLIO_TEST_PERIODIC_SYNC_FILE");
+  if (path == nullptr || path[0] == '\0') return;
+  std::ofstream(path, std::ios::app) << what << "\n";
+}
+
+clio::run::TaskResume Runtime::SyncWalForFlush(bool periodic,
+                                               clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  if (extent_hold_.sync_requested_.load()) {
+    // Held extents over their limit (#1605) need a commit round to be freed:
+    // a plain WAL sync does not release them. The round syncs the allocation
+    // logs before the WAL itself.
+    clio::run::u64 devs = 0;
+    clio::run::u32 commit_rc = 0;
+    CLIO_CO_AWAIT(CommitRound(devs, commit_rc));
+    if (commit_rc != 0) rc = kSyncIoRc;
+    CLIO_CO_RETURN;
+  }
+  // Asked on every run: a snapshot rewrites older shards as WAL4.
+  if (periodic && !HasOpenWal3Shard()) {
+    TestNotePeriodicSync("skip");
+    CLIO_CO_RETURN;
+  }
+  if (periodic) TestNotePeriodicSync("sync");
+  // Allocations before the WAL that names them (#1466).
+  CLIO_CO_AWAIT(FlushTargetAllocLogs(rc));
+  // The fsyncs block: off this worker (its lane keeps running).
+  bool synced = false;
+  CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+  if (!synced) rc = kSyncIoRc;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadataTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->entries_flushed_ = 0;
@@ -8185,28 +8228,11 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
   // Held from taking the snapshot turn to the end of this flush (#1666).
   SnapshotTurn turn;
   {
-    // The WAL is what makes each change durable: sync it every period. The
-    // full snapshot below is compaction -- it costs a pass over every blob,
-    // taking each one's write token -- so rebuild it only when the WAL must
-    // be truncated, or when a change the WAL does not record is pending and
-    // the last snapshot is old enough.
-    // Allocations before the WAL that names them (#1466).
-    CLIO_CO_AWAIT(FlushTargetAllocLogs(wal_rc));
-    {
-      // The fsyncs block: off this worker (its lane keeps running). Held
-      // extents over their limit (#1605) need a commit round to be freed:
-      // a plain WAL sync does not release them.
-      bool synced = false;
-      if (extent_hold_.sync_requested_.load()) {
-        clio::run::u64 devs = 0;
-        clio::run::u32 commit_rc = 0;
-        CLIO_CO_AWAIT(CommitRound(devs, commit_rc));
-        synced = commit_rc == 0;
-      } else {
-        CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
-      }
-      if (!synced) wal_rc = kSyncIoRc;
-    }
+    CLIO_CO_AWAIT(SyncWalForFlush(task->IsPeriodic(), wal_rc));
+    // The full snapshot below is compaction -- it costs a pass over every
+    // blob, taking each one's write token -- so rebuild it only when the WAL
+    // must be truncated, or when a change the WAL does not record is pending
+    // and the last snapshot is old enough.
     const clio::run::u64 wal_bytes = WalBytes();
     const clio::run::u64 now_ms = SteadyNowMs();
     const clio::run::u64 last_ms = last_snapshot_ms_.load();

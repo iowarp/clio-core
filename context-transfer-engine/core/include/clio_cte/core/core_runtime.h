@@ -1421,6 +1421,19 @@ private:
   /** @return true if an open WAL shard still uses WAL3 framing */
   bool HasOpenWal3Shard();
 
+  /**
+   * The log sync a FlushMetadata starts with. A periodic flush of a WAL4
+   * store syncs nothing: a process kill loses no logged record (each one is
+   * handed to the kernel as it is logged), and a reboot drops every record no
+   * commit record covers, synced or not (CutUncommittedAfterReboot). Commit
+   * rounds sync what they cover. WAL3 records are never cut, so while a shard
+   * still has them the periodic sync is what makes them durable.
+   * Held extents over their limit always get a commit round.
+   * @param periodic the flush is the periodic one, not an explicit call
+   * @param rc set to kSyncIoRc when a sync failed, else left alone
+   */
+  clio::run::TaskResume SyncWalForFlush(bool periodic, clio::run::u32 &rc);
+
   /** @return this boot's id (CLIO_TEST_BOOT_ID overrides it in tests) */
   static std::string CurrentBootId();
 

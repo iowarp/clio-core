@@ -99,9 +99,12 @@ fs::path WorkDir() {
  * Write the runtime config.
  * @param work working directory
  * @param wal give the core a WAL (metadata_log_path)
+ * @param period_ms the periodic metadata flush; 0: none, so that only an
+ *        explicit sync, or an allocation without space, syncs the WAL
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work, bool wal = true) {
+std::string WriteConfig(const fs::path &work, bool wal = true,
+                        int period_ms = 0) {
   const std::string yaml = (work / "hold.yaml").generic_string();
   std::ofstream f(yaml);
   f << "compose:\n"
@@ -121,9 +124,7 @@ std::string WriteConfig(const fs::path &work, bool wal = true) {
     f << "      metadata_log_path: \"" << (work / "wal").generic_string()
       << "\"\n";
   }
-  f <<
-       // Only an explicit sync, or an allocation without space, syncs it.
-       "      flush_metadata_period_ms: 0\n";
+  f << "      flush_metadata_period_ms: " << period_ms << "\n";
   return yaml;
 }
 
@@ -1167,6 +1168,51 @@ TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
   // deleted blobs' bytes: the check above must be able to see that.
   REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
   REQUIRE(RunCommitCut("CLIO_TEST_OLD_FORMAT") != 0);
+}
+
+/**
+ * Run a daemon with a 100 ms metadata flush for a while and count what its
+ * periodic flushes did, from CLIO_TEST_PERIODIC_SYNC_FILE.
+ * @param old_format write the WAL as an older build did (WAL3)
+ * @param synced receives how many synced the logs
+ * @param skipped receives how many did not
+ */
+static void CountPeriodicSyncs(bool old_format, int *synced, int *skipped) {
+  const fs::path work = Prepare();
+  WriteConfig(work, /*wal=*/true, /*period_ms=*/100);
+  const std::string notes = (work / "periodic").generic_string();
+  ctp::SystemInfo::Setenv("CLIO_TEST_PERIODIC_SYNC_FILE", notes.c_str(), 1);
+  if (old_format) ctp::SystemInfo::Setenv("CLIO_TEST_OLD_FORMAT", "1", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("fresh", work) == 0);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    server.Kill();
+  }
+  if (old_format) ctp::SystemInfo::Unsetenv("CLIO_TEST_OLD_FORMAT");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_PERIODIC_SYNC_FILE");
+  *synced = *skipped = 0;
+  {
+    std::ifstream in(notes);
+    std::string line;
+    while (std::getline(in, line)) ++*(line == "sync" ? synced : skipped);
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: the periodic flush syncs only an older build's WAL",
+          "[extent_hold]") {
+  int synced = 0;
+  int skipped = 0;
+  CountPeriodicSyncs(/*old_format=*/false, &synced, &skipped);
+  INFO("WAL4: synced " << synced << " skipped " << skipped);
+  REQUIRE(synced == 0);
+  REQUIRE(skipped > 0);
+  CountPeriodicSyncs(/*old_format=*/true, &synced, &skipped);
+  INFO("WAL3: synced " << synced << " skipped " << skipped);
+  REQUIRE(synced > 0);
+  REQUIRE(skipped == 0);
 }
 
 TEST_CASE("extent hold: fsyncs that share a failed commit round all fail",
