@@ -177,6 +177,15 @@ def t_ids_power_loss(ctx):
   _no_id_twice(ctx, new_range, lose_power)
 
 
+_CLASH = 'a new file was given id'
+_SAME = 'was sent again: its'
+
+
+def _count(ctx, pat):
+  """Lines with `pat` in all runtime logs, which go on from test to test."""
+  return sum(_logged(ctx, h, pat) for h in ctx.hosts)
+
+
 def _resent_creates(ctx, kill_creator, declared_dead):
   """Creates are held at their home, node 1, with the inode stored but no name
   and no answer; then node 1 (or the creator, node 2) is killed. A create sent
@@ -184,6 +193,7 @@ def _resent_creates(ctx, kill_creator, declared_dead):
   bytes and inode."""
   cl, home, creator, dirs, per = ctx.cl, 1, 2, 24, 4
   victim = creator if kill_creator else home
+  same, clash = _count(ctx, _SAME), _count(ctx, _CLASH)
   for k in range(dirs):
     ctx.ok(0, 'sh', cmd=f'mkdir {ctx.p(f"d{k}")}')
   made = {}
@@ -226,8 +236,7 @@ def _resent_creates(ctx, kill_creator, declared_dead):
         wrong.append((i, x))
       if inos.setdefault(name, ino) != ino:
         wrong.append((i, x, inos[name]))
-  same = sum(_logged(ctx, h, 'was sent again: its') for h in ctx.hosts)
-  clash = sum(_logged(ctx, h, 'a new file was given id') for h in ctx.hosts)
+  same, clash = _count(ctx, _SAME) - same, _count(ctx, _CLASH) - clash
   ctx.metrics.update({'dirs_failed': len(failed), 'taken_for_same': same,
                       'taken_for_clash': clash})
   ctx.check(not failed and not wrong and not clash and
