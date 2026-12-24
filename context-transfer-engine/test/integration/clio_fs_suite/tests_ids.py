@@ -191,37 +191,37 @@ def _resent_creates(ctx, kill_creator, declared_dead):
   and no answer; then node 1 (or the creator, node 2) is killed. A create sent
   again must be taken for the same one: every file exists once, with its own
   bytes and inode."""
-  cl, home, creator, dirs, per = ctx.cl, 1, 2, 24, 4
+  cl, home, creator, dirs, per = ctx.cl, 1, 2, 24, 8
   victim = creator if kill_creator else home
   same, clash = _count(ctx, _SAME), _count(ctx, _CLASH)
-  for k in range(dirs):
-    ctx.ok(0, 'sh', cmd=f'mkdir {ctx.p(f"d{k}")}')
+  ctx.ok(0, 'sh', cmd=(f'cd {ctx.p("")} && '
+                       f'mkdir $(seq -f d%g 0 {dirs - 1})'))
   made = {}
 
-  def make(k):
-    made[k] = ctx.a(creator).call('sh', timeout=300, cmd=(
-        f'cd {ctx.p(f"d{k}")} && for i in $(seq {per}); do '
-        f'echo {k}.$i > f$i || echo FAILED; done; true'))
+  def make():
+    # One process per file: all creates of node 1's directories are held.
+    made['reply'] = ctx.a(creator).call('sh', timeout=500, cmd=(
+        f'cd {ctx.p("")} && for k in $(seq 0 {dirs - 1}); do '
+        f'for i in $(seq {per}); do '
+        f'(echo $k.$i > d$k/f$i || echo FAILED d$k/f$i) & done; done; wait'))
 
   cl.hold_creates(ctx.hosts[home], True)
-  ts = [threading.Thread(target=make, args=(k,)) for k in range(dirs)]
-  for t in ts:
-    t.start()
-  time.sleep(5)
+  t = threading.Thread(target=make)
+  t.start()
+  time.sleep(8)
   _stop_node(ctx, victim)
   cl.hold_creates(ctx.hosts[home], False)
   if declared_dead:
     time.sleep(30)
   _start_node(ctx, victim)
-  for t in ts:
-    t.join()
+  t.join()
   time.sleep(20)
   if kill_creator:
     # Its programs died with it: start over, some files exist by now.
-    for k in range(dirs):
-      make(k)
-  failed = [k for k, r in made.items() if not r.get('ok') or
-            'FAILED' in r['ret']['out'] + r['ret']['err']]
+    make()
+  r = made['reply']
+  failed = ([x for x in (r['ret']['out'] + r['ret']['err']).split('\n') if x]
+            if r.get('ok') else [str(r)[:300]])
   inos, wrong = {}, []
   for i in range(len(ctx.hosts)):
     r = ctx.ok(i, 'sh', timeout=300, cmd=(
@@ -237,13 +237,14 @@ def _resent_creates(ctx, kill_creator, declared_dead):
       if inos.setdefault(name, ino) != ino:
         wrong.append((i, x, inos[name]))
   same, clash = _count(ctx, _SAME) - same, _count(ctx, _CLASH) - clash
-  ctx.metrics.update({'dirs_failed': len(failed), 'taken_for_same': same,
+  ctx.metrics.update({'failed': len(failed), 'taken_for_same': same,
                       'taken_for_clash': clash})
   ctx.check(not failed and not wrong and not clash and
             len(set(inos.values())) == len(inos) == dirs * per,
-            f'failed dirs {failed[:5]}, wrong {wrong[:5]}, {len(inos)} names, '
+            f'failed {failed[:5]}, wrong {wrong[:5]}, {len(inos)} names, '
             f'{len(set(inos.values()))} inodes, {clash} taken for clashes')
-  ctx.check(kill_creator or same > 0, 'no create was sent again')
+  ctx.check(kill_creator or same >= 20,
+            f'only {same} creates were caught half done and sent again')
 
 
 @test('resent_create_home_restarts', 'fault', min_nodes=3,
