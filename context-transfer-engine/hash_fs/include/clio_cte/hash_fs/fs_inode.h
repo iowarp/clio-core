@@ -93,6 +93,10 @@ struct Inode {
   /** Home: the push sequence pushed_size_ came with (a later completed
    *  push replaces it, an earlier one finishing late does not). */
   clio::run::u64 pushed_seq_ = 0;
+  /** When its creator made it up (ns, the creator's clock). Tells the same
+   *  create sent twice from two files under one id (#1727); 0 in records of
+   *  earlier builds. */
+  clio::run::u64 birth_ = 0;
 };
 
 /** Record format tag ("CFI2"). Records of the earlier format ("CFI1") are
@@ -139,7 +143,9 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   e.Str(ino.parent_key_);
   e.U32(ino.volume_flags_);
   e.U32(ino.fold_version_);
-  e.U64(ino.push_seq_);  // optional on decode: older records end before it
+  // Optional on decode: older records end before one of these.
+  e.U64(ino.push_seq_);
+  e.U64(ino.birth_);
   return p;
 }
 
@@ -168,6 +174,8 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
   }
   ino->push_seq_ = 0;
   if (!d.Done() && !d.U64(&ino->push_seq_)) return false;
+  ino->birth_ = 0;
+  if (!d.Done() && !d.U64(&ino->birth_)) return false;
   ino->orphan_ = (flags & kInodeRecOrphan) != 0;
   ino->has_xattr_ = (flags & kInodeRecXattr) != 0;
   if (fresh != nullptr) *fresh = (flags & kInodeRecFresh) != 0;

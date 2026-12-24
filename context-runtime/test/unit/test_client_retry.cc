@@ -41,17 +41,22 @@
 #include "../simple_test.h"
 #include "../runtime_server.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "clio_runtime/clio_runtime.h"
 #include "clio_runtime/ipc_manager.h"
@@ -320,6 +325,190 @@ TEST_CASE("ClientRetry - Server Restart IPC", "[client_retry][ipc]") {
 
 TEST_CASE("ClientRetry - Server Restart SHM", "[client_retry][shm]") {
   TestServerRestart("SHM");
+}
+
+// ============================================================================
+// Paused runtime tests (#1706)
+// ============================================================================
+
+/** Threads that allocate one block after another from a RAM device. */
+struct Allocators {
+  static constexpr clio::run::u64 kBlock = 4096;
+  clio::run::PoolId pool{8300, 0};
+  std::atomic<bool> stop{false};
+  std::atomic<int> running{0};
+  std::atomic<clio::run::u64> done{0};
+  std::atomic<clio::run::u64> failed{0};
+
+  /**
+   * Start the threads. They keep `self` alive: a hung one is left behind.
+   * @param self this object
+   * @param threads how many
+   */
+  static void Start(const std::shared_ptr<Allocators> &self, int threads) {
+    self->running = threads;
+    for (int i = 0; i < threads; ++i) {
+      std::thread([self] {
+        clio::run::bdev::Client client(self->pool);
+        while (!self->stop.load()) {
+          auto task = client.AsyncAllocateBlocks(
+              clio::run::PoolQuery::Local(), kBlock);
+          task.Wait();
+          ++(task->GetReturnCode() == 0 ? self->done : self->failed);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        --self->running;
+      }).detach();
+    }
+  }
+};
+
+/** Connections nobody accepts, so that a paused runtime's port is full. */
+class PortFlood {
+ public:
+  /** @param port the port on this host to fill */
+  explicit PortFlood(int port) {
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<uint16_t>(port));
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int i = 0; i < 400; ++i) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      if (fd < 0) break;
+      fcntl(fd, F_SETFL, O_NONBLOCK);
+      (void)connect(fd, reinterpret_cast<sockaddr *>(&to), sizeof(to));
+      fds_.push_back(fd);
+    }
+  }
+  ~PortFlood() {
+    for (int fd : fds_) close(fd);
+  }
+
+ private:
+  std::vector<int> fds_;
+};
+
+/**
+ * Pause the runtime until this client takes it for dead, and resume it. Every
+ * waiting request must be answered, and each must have run once: the space
+ * the device handed out is what the clients were given.
+ * @param mode the client's transport
+ */
+void TestRuntimePaused(const std::string &mode) {
+  setenv("CLIO_CLIENT_RETRY_TIMEOUT", "120", 1);
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start());
+  REQUIRE(server.WaitForReady());
+  setenv("CLIO_IPC_MODE", mode.c_str(), 1);
+  setenv("CLIO_WITH_RUNTIME", "0", 1);
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  auto load = std::make_shared<Allocators>();
+  clio::run::bdev::Client client(load->pool);
+  auto create = client.AsyncCreate(
+      clio::run::PoolQuery::Dynamic(), "paused_" + mode, load->pool,
+      clio::run::bdev::BdevType::kRam, 1024ull * 1024 * 1024);
+  create.Wait();
+  REQUIRE(create->GetReturnCode() == 0);
+  auto before = client.AsyncGetStats();
+  before.Wait();
+
+  Allocators::Start(load, 8);
+  for (int pause = 0; pause < 3; ++pause) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    REQUIRE(kill(server.Pid(), SIGSTOP) == 0);
+    bool noticed = false;
+    {
+      PortFlood tcp(10500), control(10503);
+      for (int i = 0; i < 100 && !noticed; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        noticed = !CLIO_IPC->IsServerAliveCache();
+      }
+      // Long enough for the waits to look, and to start to reconnect.
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+    std::cout << "pause " << pause << " noticed=" << noticed << std::endl;
+    REQUIRE(kill(server.Pid(), SIGCONT) == 0);
+    const clio::run::u64 at_resume = load->done;
+    for (int i = 0; i < 600 && load->done < at_resume + 100; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    REQUIRE(load->done >= at_resume + 100);
+  }
+  load->stop = true;
+  for (int i = 0; i < 600 && load->running > 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  REQUIRE(load->running == 0);  // no request waits for good
+  REQUIRE(load->failed == 0);
+  auto after = client.AsyncGetStats();
+  after.Wait();
+  const clio::run::u64 used = before->remaining_size_ - after->remaining_size_;
+  std::cout << "answered " << load->done << ", ran "
+            << used / Allocators::kBlock << std::endl;
+  REQUIRE(used == load->done * Allocators::kBlock);
+}
+
+TEST_CASE("ClientRetry - Runtime Paused SHM", "[client_retry][shm]") {
+  TestRuntimePaused("SHM");
+}
+
+TEST_CASE("ClientRetry - Runtime Paused TCP", "[client_retry][tcp]") {
+  TestRuntimePaused("TCP");
+}
+
+TEST_CASE("ClientRetry - Runtime Paused IPC", "[client_retry][ipc]") {
+  TestRuntimePaused("IPC");
+}
+
+TEST_CASE("ClientRetry - Request Log", "[client_retry][log]") {
+  using Verdict = clio::run::ClientRequestLog::Verdict;
+  clio::run::ClientRequestLog log;
+  auto answer = [] {
+    return std::make_shared<clio::run::SaveTaskArchive>(
+        clio::run::MsgType::kSerializeOut);
+  };
+  clio::run::ClientRequestLog::Route first, second, out;
+  first.fd = 1;
+  second.fd = 2;
+
+  // A repeat of a running request is dropped, and moves its answer.
+  REQUIRE(log.Admit(7, 1, false, first) == Verdict::kRun);
+  REQUIRE(log.Admit(7, 1, true, second) == Verdict::kDrop);
+  REQUIRE(log.Admit(8, 1, false, first) == Verdict::kRun);  // another client
+  log.Answered(7, 1, answer(), &out);
+  REQUIRE(out.fd == 2);
+  REQUIRE(log.TakeResends().empty());
+
+  // A repeat of an answered one gets the answer again, once per repeat.
+  REQUIRE(log.Admit(7, 1, true, first) == Verdict::kDrop);
+  auto resends = log.TakeResends();
+  REQUIRE(resends.size() == 1);
+  REQUIRE(resends[0].route.fd == 1);
+  REQUIRE(log.TakeResends().empty());
+
+  // The first copy may come after the repeat, and is dropped.
+  REQUIRE(log.Admit(7, 2, true, second) == Verdict::kRun);
+  REQUIRE(log.Admit(7, 2, false, first) == Verdict::kDrop);
+  log.Answered(7, 2, answer(), &out);
+  REQUIRE(out.fd == 2);
+  REQUIRE(log.Admit(7, 2, false, first) == Verdict::kDrop);
+  REQUIRE(log.TakeResends().empty());
+
+  // An answer with data is not kept: the read runs again.
+  REQUIRE(log.Admit(7, 3, false, first) == Verdict::kRun);
+  auto data = answer();
+  data->send.push_back(ctp::lbm::Bulk());
+  log.Answered(7, 3, data, &out);
+  REQUIRE(log.Admit(7, 3, true, first) == Verdict::kRun);
+
+  // Past the limit the oldest are forgotten, and their repeats must fail.
+  for (clio::run::u64 i = 0; i < clio::run::ClientRequestLog::kMaxAnswers;
+       ++i) {
+    REQUIRE(log.Admit(7, 10 + i, false, first) == Verdict::kRun);
+    log.Answered(7, 10 + i, answer(), &out);
+  }
+  REQUIRE(log.Admit(7, 1, true, first) == Verdict::kForgotten);
+  REQUIRE(log.Admit(8, 1, true, first) == Verdict::kDrop);  // still running
 }
 
 // ============================================================================

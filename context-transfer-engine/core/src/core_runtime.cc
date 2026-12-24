@@ -7772,6 +7772,13 @@ std::vector<std::string> Runtime::BlobIndexNames(const TagId &tag) {
   return std::vector<std::string>(it->second.begin(), it->second.end());
 }
 
+bool Runtime::BlobIndexHas(const TagId &tag) {
+  auto &st = blob_index_[std::hash<TagId>()(tag) % kBlobIndexStripes];
+  std::lock_guard<std::mutex> g(st.mu_);
+  auto it = st.tags_.find(tag);
+  return it != st.tags_.end() && !it->second.empty();
+}
+
 void Runtime::BlobIndexClear() {
   for (auto &st : blob_index_) {
     std::lock_guard<std::mutex> g(st.mu_);

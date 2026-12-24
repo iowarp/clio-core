@@ -34,7 +34,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -97,10 +100,10 @@ class SocketTransport : public Transport {
       if (em_) em_->RemoveEvent(fd_);
       sock::Close(fd_);
     } else {
-      for (auto fd : client_fds_) {
-        if (em_) em_->RemoveEvent(fd);
-        sock::Close(fd);
+      if (em_) {
+        for (const auto &conn : conns_) em_->RemoveEvent(conn->fd_);
       }
+      conns_.clear();
       if (em_) em_->RemoveEvent(listen_fd_);
       sock::Close(listen_fd_);
       if (protocol_ == "ipc") {
@@ -154,8 +157,8 @@ class SocketTransport : public Transport {
       // listen_fd_: no action — just wakes epoll for new connections
       em.AddEvent(listen_fd_, kDefaultReadEvent, nullptr);
       // client fds: action populates fired_events_ for recv
-      for (auto fd : client_fds_) {
-        em.AddEvent(fd, kDefaultReadEvent, &fired_action_);
+      for (const auto &conn : conns_) {
+        em.AddEvent(conn->fd_, kDefaultReadEvent, &fired_action_);
       }
     }
   }
@@ -172,6 +175,7 @@ class SocketTransport : public Transport {
   int Send(MetaT& meta, const LbmContext& ctx = LbmContext()) {
     // Determine which fd to send on
     sock::socket_t send_fd;
+    std::shared_ptr<Conn> conn;  // keeps send_fd open during the send
     if (IsClient()) {
       send_fd = fd_;
     } else {
@@ -181,6 +185,8 @@ class SocketTransport : public Transport {
         HLOG(kError, "SocketTransport::Send(server) - no client_info_.fd_ set");
         return -1;
       }
+      conn = FindConn(send_fd);
+      if (conn == nullptr) return ENOTCONN;  // that client is gone
     }
 
     // 1. Serialize metadata via GlobalSerialize directly into the buffer
@@ -267,16 +273,7 @@ class SocketTransport : public Transport {
           continue;
         }
         if (info.rc != 0) {
-          // Drop epoll registration BEFORE close so the kernel can't
-          // recycle the fd number and leave a stale entry in
-          // EventManager::fd_to_reg_ (which would later trip MOD->ENOENT
-          // when a fresh accept() picked the same number).
-          em_->RemoveEvent(fd);
-          sock::Close(fd);
-          client_fds_.erase(
-              std::remove(client_fds_.begin(), client_fds_.end(), fd),
-              client_fds_.end());
-          it = fired_events_.erase(it);
+          DropConn(fd);
           return info;
         }
         return info;
@@ -286,15 +283,13 @@ class SocketTransport : public Transport {
     }
 
     // Poll all client fds directly
-    for (size_t i = 0; i < client_fds_.size(); ++i) {
-      sock::socket_t fd = client_fds_[i];
+    for (size_t i = 0; i < conns_.size(); ++i) {
+      sock::socket_t fd = conns_[i]->fd_;
       info.rc = RecvAll(fd, meta, ctx);
       info.fd_ = fd;
       if (info.rc == EAGAIN) continue;
       if (info.rc != 0) {
-        if (em_) em_->RemoveEvent(fd);
-        sock::Close(fd);
-        client_fds_.erase(client_fds_.begin() + i);
+        DropConn(fd);
         return info;
       }
       return info;
@@ -407,6 +402,49 @@ class SocketTransport : public Transport {
     return 0;
   }
 
+  /** Server mode: an accepted connection. Its socket closes with the last
+   *  owner, so the descriptor's number can't go to another socket while an
+   *  answer is being written to it. */
+  struct Conn {
+    explicit Conn(sock::socket_t fd) : fd_(fd) {}
+    ~Conn() { sock::Close(fd_); }
+    Conn(const Conn &) = delete;
+    Conn &operator=(const Conn &) = delete;
+    const sock::socket_t fd_;
+  };
+
+  /**
+   * Server mode: look up an accepted connection. Any thread.
+   * @param fd its descriptor
+   * @return the connection, null when it was dropped
+   */
+  std::shared_ptr<Conn> FindConn(sock::socket_t fd) {
+    std::lock_guard<std::mutex> lock(conns_mu_);
+    for (const auto &conn : conns_) {
+      if (conn->fd_ == fd) return conn;
+    }
+    return nullptr;
+  }
+
+  /**
+   * Server mode: drop a connection and every trace of its descriptor. The
+   * number goes to the next socket this process opens, often one of ZeroMQ's:
+   * an event left behind would read from that one, and close it (#1706).
+   * @param fd its descriptor
+   */
+  void DropConn(sock::socket_t fd) {
+    if (em_) em_->RemoveEvent(fd);  // before the close
+    RemoveFiredEvent(fd);
+    std::shared_ptr<Conn> last;  // closes outside the lock
+    std::lock_guard<std::mutex> lock(conns_mu_);
+    for (auto it = conns_.begin(); it != conns_.end(); ++it) {
+      if ((*it)->fd_ != fd) continue;
+      last = std::move(*it);
+      conns_.erase(it);
+      break;
+    }
+  }
+
   /** Accept a single pending connection (non-blocking, no loop) */
   void AcceptNewClient() {
     if (IsClient()) return;
@@ -417,14 +455,17 @@ class SocketTransport : public Transport {
     }
     sock::SetRecvBuf(fd, 4 * 1024 * 1024);
     sock::SetNonBlocking(fd, true);
-    client_fds_.push_back(fd);
+    {
+      std::lock_guard<std::mutex> lock(conns_mu_);
+      conns_.push_back(std::make_shared<Conn>(fd));
+    }
     if (em_) {
       em_->AddEvent(fd, kDefaultReadEvent, &fired_action_);
     }
   }
 
   /** Remove all fired events for a given fd */
-  void RemoveFiredEvent(int fd) {
+  void RemoveFiredEvent(sock::socket_t fd) {
     fired_events_.erase(
         std::remove_if(fired_events_.begin(), fired_events_.end(),
             [fd](const EventInfo &e) { return e.trigger_.fd_ == fd; }),
@@ -436,7 +477,10 @@ class SocketTransport : public Transport {
   int port_;
   sock::socket_t fd_;           // Client mode: connected socket
   sock::socket_t listen_fd_;    // Server mode: listening socket
-  std::vector<sock::socket_t> client_fds_;  // Server mode: accepted client fds
+  std::vector<std::shared_ptr<Conn>> conns_;  // Server mode: accepted clients.
+                                              // The receiving thread's; others
+                                              // read it under conns_mu_
+  std::mutex conns_mu_;
   EventManager *em_;
   std::vector<EventInfo> fired_events_;  // Events fired by EventManager
   SocketFiredAction fired_action_;       // Action that populates fired_events_
