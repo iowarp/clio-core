@@ -169,10 +169,10 @@ clio::run::TaskResume Runtime::TagXattr(
   {
     // The copies take the change unconditionally (upsert / absent-is-fine):
     // the create/replace/must-exist checks were the primary's (but see
-    // copy_flags). What a dead
-    // holder misses it gets when it is back (ReMirrorXattrs): standing in
-    // for this owner with an older inode record, it would serve an old size,
-    // and store it as the newest one with the next change (#1690).
+    // copy_flags). What a dead holder misses it gets when it is back
+    // (ReMirrorXattrs): standing in for this owner with an older inode
+    // record, it would serve an old size, and store it as the newest one with
+    // the next change (#1690).
     const clio::run::u32 n = NumContainers();
     for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
          ++i) {

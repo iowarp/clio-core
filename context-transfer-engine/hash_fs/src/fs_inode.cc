@@ -222,7 +222,12 @@ clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
     rc = 0;
     HLOG(kWarning, "filesystem: the create of inode {} was sent again: its "
          "record is kept", packed);
-    if (!here) CLIO_CO_AWAIT(StoreInodeRec(packed, *rec, rc));
+    // Once more, for its copies: the home may have died before they were
+    // made. Not when it is resident: then it may be newer than what was read.
+    if (!here ||
+        (InodeOwner(packed) == container_id_ && FindInode(packed) == nullptr)) {
+      CLIO_CO_AWAIT(StoreInodeRec(packed, *rec, rc));
+    }
     CLIO_CO_RETURN;
   }
   HLOG(kError, "filesystem: a new file was given id {}, which {} here: not "
