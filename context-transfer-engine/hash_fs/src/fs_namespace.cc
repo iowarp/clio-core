@@ -741,7 +741,7 @@ clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
   // Mostly for the push: every copy has the shrunk size by now. If the store
   // fails again the record stays dirty and is retried.
   int ignored = 0;
-  CLIO_CO_AWAIT(FlushInodes(&ignored, since));
+  CLIO_CO_AWAIT(FlushInodes(&ignored, since, id));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -809,7 +809,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     // the hole a later extension opens. And no page is cut until the size is
     // stored: if that fails the file stays as it was (#1693).
     int ferr = 0;
-    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since, req.id_));
     if (ferr != 0) {
       CLIO_CO_AWAIT(UndoShrink(fi, req.id_, old_size, resp));
       resp.rc_ = static_cast<clio::run::u32>(ferr);
