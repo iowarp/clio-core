@@ -442,3 +442,238 @@ def t_new_disk_no_copy_node(ctx):
   ctx.check('wrong' not in res and list(res['read']) == ['ok'],
             f'not what was written: {res}')
   _stores_equal(ctx, 'stores_at_the_end')
+
+
+# Files, hard links, symlinks and directories; some deleted in two steps.
+_DELETED = r"""
+import json, os, sys
+root, op = sys.argv[1:3]
+D, F, L, S = 8, 10, 5, 4
+def data(k, i): return bytes([1 + k * F + i]) * 65536
+def sync(p):
+  fd = os.open(p, os.O_RDONLY); os.fsync(fd); os.close(fd)
+out = {'wrong': []}
+def bad(*what): out['wrong'].append(what)
+def gone(step):  # what the first `step` deletes took, per directory
+  g = []
+  for j in range(step): g += ['f%d' % (5 + j), 'l%d' % j, 'y%d' % j, 's%d' % j]
+  return g
+for k in range(D):
+  d = f'{root}/d{k}'
+  if op == 'make':
+    os.makedirs(d)
+    for i in range(F):
+      with open(f'{d}/f{i}', 'wb') as f:
+        f.write(data(k, i)); f.flush(); os.fsync(f.fileno())
+    for i in range(L): os.link(f'{d}/f{i}', f'{d}/l{i}')
+    for i in range(L): os.symlink(f'f{i}', f'{d}/y{i}')
+    for i in range(S): os.mkdir(f'{d}/s{i}')
+    sync(d)
+  elif op == 'delete':
+    j = int(sys.argv[3])
+    for n in ('f%d' % (5 + j), 's%d' % j):
+      out.setdefault('deleted', []).append(os.lstat(f'{d}/{n}').st_ino)
+    os.unlink(f'{d}/f{5 + j}'); os.unlink(f'{d}/l{j}'); os.unlink(f'{d}/y{j}')
+    os.rmdir(f'{d}/s{j}')
+    sync(d)
+  elif op == 'check':
+    dead = gone(int(sys.argv[3]))
+    want = {'f%d' % i for i in range(F)} | {'l%d' % i for i in range(L)} \
+        | {'y%d' % i for i in range(L)} | {'s%d' % i for i in range(S)}
+    want -= set(dead)
+    have = set(os.listdir(d))
+    if have != want: bad(d, 'extra', sorted(have - want), 'missing',
+                         sorted(want - have))
+    for n in dead:
+      if os.path.lexists(f'{d}/{n}'): bad(d, n, 'can be looked up')
+    for i in range(F):
+      n = f'f{i}'
+      if n in dead: continue
+      st = os.stat(f'{d}/{n}')
+      out.setdefault('alive', []).append(st.st_ino)
+      links = 2 if i < L and f'l{i}' not in dead else 1
+      if st.st_nlink != links: bad(d, n, 'links', st.st_nlink, links)
+      if open(f'{d}/{n}', 'rb').read() != data(k, i): bad(d, n, 'content')
+print(json.dumps(out))
+"""
+
+# New files with holes: a hole shows what an older file left there.
+_HOLES = r"""
+import json, os, sys
+root, op, tag, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+SZ, AT = 262144, 131072
+out = {'wrong': [], 'inodes': []}
+for i in range(n):
+  p = f'{root}/new_{tag}_{i}'
+  if op == 'make':
+    fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644)
+    os.ftruncate(fd, SZ); os.pwrite(fd, b'\xcc' * 4096, AT); os.fsync(fd)
+    os.close(fd)
+  st, b = os.stat(p), open(p, 'rb').read()
+  out['inodes'].append(st.st_ino)
+  if b != bytes(AT) + b'\xcc' * 4096 + bytes(SZ - AT - 4096):
+    out['wrong'].append([p, len(b), sorted(set(b))[:6]])
+  if st.st_nlink != 1: out['wrong'].append([p, 'links', st.st_nlink])
+print(json.dumps(out))
+"""
+
+
+def _run_py(ctx, node, code, *args):
+  """Run a script of this file on a node. @return what it printed, as JSON"""
+  r = ctx.ok(node, 'sh', timeout=1800, cmd=(
+      f'python3 -c {shlex.quote(code)} {" ".join(map(str, args))}'))
+  ctx.check(r['rc'] == 0, f'{args} on node{node}: {r["err"][-400:]}')
+  return json.loads(r['out'])
+
+
+def _tag_of(ino):
+  """The core's tag of an inode, as list_stores names it."""
+  return f'{ino >> 32}.{ino & 0xFFFFFFFF}'
+
+
+@test('deleted_stays_deleted', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3600)
+def t_deleted_stays_deleted(ctx):
+  """Files, links and directories are deleted, some while the node with the
+  copies is down. Then the disk is replaced, and a node with a new disk takes
+  back what the copies have. Nothing deleted may come back: no name, no inode
+  record, no link count, and no old bytes in new files (#1606)."""
+  root = ctx.p('deleted')
+  _run_py(ctx, 0, _DELETED, root, 'make')
+  took, st = ctx.cl.wait_copies(ctx.hosts[0], 120)
+  ctx.check(took is not None, f'copies not complete: {st}')
+  dead = _run_py(ctx, 0, _DELETED, root, 'delete', 0)['deleted']
+  for i in range(len(ctx.hosts)):  # each node: the copies of another are away
+    if i:
+      _stop_node(ctx, i)
+      time.sleep(30)
+      dead += _run_py(ctx, 0, _DELETED, root, 'delete', i)['deleted']
+      _start_node(ctx, i)
+      took, st = ctx.cl.wait_copies(ctx.hosts[0], 600)
+      ctx.check(took is not None, f'node {i} back, not complete: {st}')
+  wrong, inodes = {}, set()
+  for i in range(len(ctx.hosts)):
+    _replace_disk(ctx, i)
+    took, st = ctx.cl.wait_copies(ctx.hosts[i], 600)
+    ctx.check(took is not None, f'not complete after disk {i}: {st}')
+    ctx.metrics[f'left_over_after_disk{i}'] = sum(
+        h['left_over'] for s in st.values() for h in s['copies'])
+    for node in range(len(ctx.hosts)):
+      made = _run_py(ctx, node, _HOLES, root, 'make', f'{i}_{node}', 60)
+      again = inodes.intersection(made['inodes'])
+      again |= set(dead).intersection(made['inodes'])
+      inodes.update(made['inodes'])
+      if made['wrong'] or again:
+        wrong[f'new files, disk {i}, node {node}'] = [made['wrong'][:3],
+                                                      sorted(again)[:3]]
+      res = _run_py(ctx, (node + 1) % len(ctx.hosts), _HOLES, root, 'check',
+                    f'{i}_{node}', 60)
+      if res['wrong']:
+        wrong[f'read elsewhere, disk {i}, node {node}'] = res['wrong'][:3]
+      res = _run_py(ctx, node, _DELETED, root, 'check', len(ctx.hosts))
+      if res['wrong']:
+        wrong[f'after disk {i}, on node {node}'] = res['wrong'][:4]
+  records = {tag for store in ctx.cl.list_stores()
+             for kind, tag, name in store if kind == 'key' and name == '~i'}
+  alive = [_tag_of(n) for n in res['alive']]
+  ctx.check(all(t in records for t in alive), 'no records of files that exist: '
+            f'{alive[:2]} not among {sorted(records)[:2]}')
+  back = [_tag_of(n) for n in dead if _tag_of(n) in records]
+  if back:
+    wrong['inode records of deleted ones'] = [len(back), back[:4]]
+  ctx.metrics['deleted'], ctx.metrics['new_files'] = len(dead), len(inodes)
+  ctx.check(not wrong, json.dumps(wrong)[:900])
+
+
+# Create, change and delete files until told to stop; keep the books.
+_CHURN = r"""
+import json, os, sys, time
+root, log, stop = sys.argv[1:4]
+os.makedirs(root, exist_ok=True)
+state, errors, n, t0 = {}, {}, 0, time.time()
+def sync(p):
+  fd = os.open(p, os.O_RDONLY)
+  try: os.fsync(fd)
+  finally: os.close(fd)
+def attempt(name, after, f):
+  state[name] = None  # unknown, should this fail in the middle
+  try: f(); state[name] = after
+  except OSError as e: errors[e.errno] = errors.get(e.errno, 0) + 1
+while not os.path.exists(stop) and time.time() - t0 < 1500:
+  name, b = f'c{n}', 1 + n % 250
+  def make():
+    fd = os.open(f'{root}/{name}', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try: os.write(fd, bytes([b]) * 20000); os.fsync(fd)
+    finally: os.close(fd)
+    sync(root)
+  attempt(name, b, make)
+  old = f'c{n - 7}'
+  if n % 3 and state.get(old):
+    def drop(): os.unlink(f'{root}/{old}'); sync(root)
+    attempt(old, 0, drop)
+  n += 1
+  time.sleep(0.01)
+json.dump({'state': state, 'errors': errors}, open(log, 'w'))
+"""
+
+_CHURN_CHECK = r"""
+import json, os, sys
+root, log = sys.argv[1:3]
+state = json.load(open(log))['state']
+have, wrong = set(os.listdir(root)), []
+for name, b in state.items():
+  if b is None: continue
+  if (name in have) != bool(b): wrong.append([name, b, name in have])
+  elif b and open(f'{root}/{name}', 'rb').read() != bytes([b]) * 20000:
+    wrong.append([name, 'content'])
+print(json.dumps({'wrong': wrong, 'known': sum(b is not None for b in
+                  state.values()), 'files': len(have)}))
+"""
+
+
+@test('replace_all_disks_while_busy', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3600)
+def t_replace_disks_busy(ctx):
+  """replace_all_disks_in_turn while another node creates and deletes files,
+  also during the refill: "complete" must be reached, and nothing that was
+  fsynced may be lost, or come back once deleted (#1606)."""
+  size, books = (24, 10, 1), {}
+  _, bad, first = _tree(ctx, 0, 'make', size)
+  ctx.check(not bad, f'making the files: {bad} {first}')
+  for i, h in enumerate(ctx.hosts):
+    busy = (i + 1) % len(ctx.hosts)
+    local = f'{ctx.cl.local_root}/churn{i}'
+    root, log, stop = ctx.p(f'busy{i}'), local + '.json', local + '.stop'
+    books[i] = (busy, root, log)
+    r = ctx.ok(busy, 'sh', cmd=(
+        f'nohup python3 -c {shlex.quote(_CHURN)} {root} {log} {stop} '
+        f'> {local}.out 2>&1 < /dev/null &'))
+    ctx.check(r['rc'] == 0, f'starting the load: {r["err"][-300:]}')
+    time.sleep(5)
+    _replace_disk(ctx, i)
+    took, st = ctx.cl.wait_copies(ctx.hosts[busy], 600)
+    ctx.check(took is not None, f'not complete after disk {i}: {st}')
+    ctx.metrics[f'copies_complete_after_disk{i}_s'] = took
+    r = ctx.ok(busy, 'sh', timeout=300, cmd=(
+        f'touch {stop}; for k in $(seq 1 2400); do [ -s {log} ] && break; '
+        f'sleep 0.1; done; cat {log} | wc -c; cat {local}.out'))
+    ctx.metrics[f'load{i}'] = r['out'][-200:]
+    # The next disk that goes may be that node's: keep its books elsewhere.
+    r = ctx.ok(busy, 'sh', cmd=f'cp {log} {ctx.p(f"books{i}.json")}; '
+                               f'sync {ctx.p(f"books{i}.json")}')
+    ctx.check(r['rc'] == 0, f'keeping the books: {r["err"][-300:]}')
+    took, st = ctx.cl.wait_copies(ctx.hosts[busy], 600)
+    ctx.check(took is not None, f'not complete after the load: {st}')
+  wrong = {}
+  for node in range(len(ctx.hosts)):
+    _, bad, first = _tree(ctx, node, 'check', size)
+    if bad:
+      wrong[f'tree on node {node}'] = [bad, first[:2]]
+    for i, (_, root, _) in books.items():
+      res = _run_py(ctx, node, _CHURN_CHECK, root, ctx.p(f'books{i}.json'))
+      ctx.metrics[f'busy{i}_on_node{node}'] = [res['known'], res['files'],
+                                               len(res['wrong'])]
+      if res['wrong']:
+        wrong[f'busy{i} on node {node}'] = res['wrong'][:4]
+  ctx.check(not wrong, json.dumps(wrong)[:900])
+  _stores_equal(ctx, 'stores_at_the_end')
