@@ -337,21 +337,32 @@ int Client::WaitSizeDrained(const clio::cte::core::TagId &tag) {
     }
   } unurge{seg};
   const auto t0 = std::chrono::steady_clock::now();
+  double published_ms = -1.0;  // when this waiter last published the size
   for (;;) {
+    // The entry stays while a drain of it is in flight (#1658), so this
+    // returns only once no advance of the old size can still land.
     const clio::run::u64 end = PendingSize(tag);
     if (end == 0) return 0;
     const double waited_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - t0)
                                  .count();
-    if (waited_ms >= kSizeDrainWaitMs) {
-      // The drain did not come: publish it here (a max, so a drain landing
-      // the same size later is harmless).
+    if (waited_ms >= kSizeDrainGiveUpMs) {
+      HLOG(kError, "filesystem: size {} of tag {}.{} still draining after "
+           "{} ms", end, tag.major_, tag.minor_, waited_ms);
+      return EIO;
+    }
+    const double since_ms =
+        published_ms < 0 ? waited_ms : waited_ms - published_ms;
+    if (since_ms >= kSizeDrainWaitMs) {
+      // The drain did not come: publish it here (a max). Retire only takes
+      // the entry when no drain of it is in flight; otherwise keep waiting
+      // for that drain, which then removes it.
       auto t = AsyncAdvanceSize(PackTag(tag), end);
       t.Wait();
       const clio::run::u32 rc = t->GetReturnCode();
       if (rc != 0 && rc != ENOENT) return rc < 4096 ? static_cast<int>(rc) : EIO;
-      shm_fs_root_->sizes_.Retire(PackTag(tag), end);
-      return 0;
+      if (shm_fs_root_->sizes_.Retire(PackTag(tag), end)) return 0;
+      published_ms = waited_ms;
     }
     std::this_thread::sleep_for(std::chrono::microseconds(kSizeDrainPollUs));
   }

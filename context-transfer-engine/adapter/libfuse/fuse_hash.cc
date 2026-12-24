@@ -3620,8 +3620,16 @@ void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
     return;
   }
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  // Land what this process buffered first: the home's size is stale while
+  // an end is unpublished, and a "growth" below it would cut acknowledged
+  // bytes (#1658).
+  int rc = g_data.publish ? g_data.publish(h->id) : 0;
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
   Attr a;
-  int rc = StatIno(ino, &a);
+  rc = StatIno(ino, &a);
   const u64 end = static_cast<u64>(off + len);
   if (rc == 0 && end > a.size) rc = Truncate(h->path, h->id, end);
   fuse_reply_err(req, rc);
