@@ -162,14 +162,18 @@ clio::run::TaskResume Runtime::TagXattr(
   }
   {
     // The copies take the change unconditionally (upsert / absent-is-fine):
-    // the create/replace/must-exist checks were the primary's. A dead
-    // holder misses it, which costs availability in the next outage, not
-    // correctness: the returning owner keeps the newer record.
+    // the create/replace/must-exist checks were the primary's. What a dead
+    // holder misses it gets when it is back (ReMirrorXattrs): standing in
+    // for this owner with an older inode record, it would serve an old size,
+    // and store it as the newest one with the next change (#1690).
     const clio::run::u32 n = NumContainers();
     for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
          ++i) {
       const clio::run::u32 c = (container_id_ + i) % n;
-      if (!ContainerAlive(c)) continue;
+      if (!ContainerAlive(c)) {
+        NoteXattrRemirror(c, tag, key);
+        continue;
+      }
       const auto where =
           clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
       auto f = op == clio::cte::core::kTagXattrSet
@@ -181,6 +185,7 @@ clio::run::TaskResume Runtime::TagXattr(
       if (crc == 0) continue;
       HLOG(kWarning, "replication: copy of xattr {} of {}.{} on container {} "
            "failed (rc {})", key, tag.major_, tag.minor_, c, crc);
+      NoteXattrRemirror(c, tag, key);
       // A holder lost meanwhile is a dead one (above). One that is alive and
       // has no copy is not what the caller was promised.
       if (!clio::cte::core::IsNodeLostRc(crc)) task->SetReturnCode(crc);
@@ -275,6 +280,103 @@ void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
                            const std::string &name) {
   std::lock_guard<std::mutex> g(remirror_mu_);
   remirror_[holder][BlobKey(tag, name)] = std::make_pair(tag, name);
+}
+
+void Runtime::NoteXattrRemirror(clio::run::u32 holder, const TagId &tag,
+                                const std::string &key) {
+  const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  // The oldest sequence stays: see OwedXattr::rejoin_seq_.
+  xattr_remirror_[holder].try_emplace(BlobKey(tag, key),
+                                      OwedXattr{tag, key, seq});
+}
+
+std::vector<std::pair<clio::run::u32, std::vector<Runtime::OwedXattr>>>
+Runtime::TakeDueXattrRemirrors() {
+  std::vector<std::pair<clio::run::u32, std::vector<OwedXattr>>> todo;
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  for (auto it = xattr_remirror_.begin(); it != xattr_remirror_.end();) {
+    if (!ContainerAlive(it->first)) {
+      ++it;
+      continue;
+    }
+    std::vector<OwedXattr> xs;
+    for (auto &kv : it->second) xs.push_back(kv.second);
+    todo.emplace_back(it->first, std::move(xs));
+    it = xattr_remirror_.erase(it);
+  }
+  return todo;
+}
+
+clio::run::TaskResume Runtime::ReMirrorXattr(const OwedXattr &x,
+                                             clio::run::u32 holder, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = false;
+  auto *cte = GetCoreClient();
+  const auto where = clio::run::PoolQuery::DirectId(
+      static_cast<clio::run::ContainerId>(holder));
+  std::string sent;
+  bool sent_found = false;
+  // A change made here meanwhile is mirrored by itself (TagXattr) and may
+  // reach the holder before the older value read here: send again until what
+  // was sent is still what this owner has.
+  for (int round = 0; round < 16; ++round) {
+    auto g = cte->AsyncTagGetXattr(x.tag_, x.key_,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(g);
+    if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
+    const bool found = g->found_ != 0;
+    const std::string value = found ? g->value_.str() : std::string();
+    if (round > 0 && found == sent_found && value == sent) {
+      ok = true;
+      CLIO_CO_RETURN;
+    }
+    auto f = found ? cte->AsyncTagSetXattr(x.tag_, x.key_, value, 0, where)
+                   : cte->AsyncTagDelXattr(x.tag_, x.key_, 0, where);
+    CLIO_CO_AWAIT(f);
+    if (f->GetReturnCode() != 0) CLIO_CO_RETURN;
+    sent = value;
+    sent_found = found;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReMirrorXattrs() {
+  CLIO_TASK_BODY_BEGIN
+  {
+    auto todo = TakeDueXattrRemirrors();
+    for (auto &hb : todo) {
+      size_t done = 0, dropped = 0;
+      bool reachable = true;
+      for (const OwedXattr &x : hb.second) {
+        if (reachable && x.rejoin_seq_ != CLIO_IPC->RejoinNoticeSeq()) {
+          ++dropped;
+          continue;
+        }
+        bool ok = false;
+        if (reachable && !Exposed()) {
+          CLIO_CO_AWAIT(ReMirrorXattr(x, hb.first, ok));
+          reachable = ok;  // else the rest waits for the next sweep
+        }
+        if (ok) {
+          ++done;
+          continue;
+        }
+        std::lock_guard<std::mutex> g(remirror_mu_);
+        xattr_remirror_[hb.first].try_emplace(BlobKey(x.tag_, x.key_), x);
+      }
+      HLOG(kInfo, "replication: re-copied {} of {} tag xattr(s) to container "
+           "{} that missed them while down", done, hb.second.size(), hb.first);
+      if (dropped != 0) {
+        HLOG(kWarning, "replication: {} tag xattr(s) container {} missed are "
+             "not re-copied: this node was itself held dead since, and a "
+             "stand-in may have newer ones", dropped, hb.first);
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::ReMirror(TagId tag, std::string name,
@@ -1064,6 +1166,9 @@ clio::run::TaskResume Runtime::HandoffSweep(
       NoteRemirrorPass(hb.first, done, hb.second.size());
       HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "
            "that missed them while down", done, hb.second.size(), hb.first);
+    }
+    if (!Exposed()) {
+      CLIO_CO_AWAIT(ReMirrorXattrs());
     }
   }
   task->return_code_ = 0;
