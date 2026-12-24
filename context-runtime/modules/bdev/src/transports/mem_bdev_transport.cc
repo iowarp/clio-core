@@ -392,8 +392,9 @@ void MemBdevTransport::FreeRamPage(RamPage &page) {
   page.pinned = false;
 }
 
-bool MemBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+bool MemBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+    clio::run::u64 leave_free) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   // Bulk-fault any not-yet-populated pages these blocks cover, so the

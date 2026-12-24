@@ -308,9 +308,20 @@ void StandardBlockAllocator::CheckFreed(const std::vector<Block> &blocks) {
   }
 }
 
-bool StandardBlockAllocator::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
+bool StandardBlockAllocator::AllocateBlocks(size_t size, int worker_id,
+                                            std::vector<Block>& blocks,
+                                            clio::run::u64 leave_free) {
   const size_t first_new = blocks.size();
-  const bool ok = AllocateBlocksImpl(size, worker_id, blocks);
+  // Announced before the check and withdrawn only once allocated_bytes_ has
+  // it, so two requests cannot both pass on the same free bytes.
+  const clio::run::u64 guarded = leave_free != 0 ? AlignSize(size) : 0;
+  bool ok = true;
+  if (guarded != 0) {
+    const clio::run::u64 running = guarded_bytes_.fetch_add(guarded) + guarded;
+    ok = allocated_bytes_.load() + running + leave_free <= capacity_;
+  }
+  ok = ok && AllocateBlocksImpl(size, worker_id, blocks);
+  if (guarded != 0) guarded_bytes_.fetch_sub(guarded);
   if (ok && CheckEnabled() && blocks.size() > first_new) {
     CheckAllocated(std::vector<Block>(blocks.begin() + first_new, blocks.end()));
   }

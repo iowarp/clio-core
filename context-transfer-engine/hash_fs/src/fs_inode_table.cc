@@ -348,8 +348,11 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
   // gain a small extent per write. That padding is gone: frames must be
   // contiguous, and the compaction threshold (dir_log_compact_bytes) now
   // bounds how many extents a log accumulates between images.
-  const clio::run::u32 flags = blob.append_ ? clio::cte::core::kCtePutAppend
-                                            : clio::cte::core::kCtePutReplace;
+  clio::run::u32 flags = blob.append_ ? clio::cte::core::kCtePutAppend
+                                      : clio::cte::core::kCtePutReplace;
+  // A delete must work on a full store (#1684). Its image can be larger than
+  // the old one: creates that failed left rows in memory.
+  if (!blob.append_) flags |= blob.reserve_flags_;
   // The level THIS put asked for decides whether it retries. Reading
   // inode_volatile_only_ again after the await let another task's
   // successful fallback (which sets it) cancel this task's retry: its
@@ -1462,6 +1465,27 @@ void Runtime::RegisterResyncedLocked(TableBlockSlot &slot,
   }
 }
 
+namespace {
+/**
+ * How much of a full store's reserve a commit may use. One that removes at
+ * least as many rows as it writes gets all of it: such commits cannot make the
+ * table grow. One with fewer removals (creates that share a commit with an
+ * unlink) gets all but the last quarter, so that however many creates come,
+ * the deletes after them still find space. One without removals gets none.
+ * @param deltas the changes of the commit
+ * @return put flags
+ */
+clio::run::u32 ReserveFlags(const std::vector<TableDelta> &deltas) {
+  size_t removed = 0, written = 0;
+  for (const TableDelta &d : deltas) {
+    for (const TableDeltaOp &op : d.ops_) ++(op.present_ ? written : removed);
+  }
+  if (removed == 0) return 0;
+  return clio::cte::core::kCtePutReserve |
+         (removed >= written ? clio::cte::core::kCtePutReserveLast : 0u);
+}
+}  // namespace
+
 Runtime::RowUndo Runtime::UndoOf(const InodeTableBlock &b,
                                  const std::string &key) {
   RowUndo u;
@@ -1542,6 +1566,7 @@ void Runtime::BeginCommitLocked(TableBlockSlot &slot, BlockCommit *c) {
   c->from_ = slot.batch_from_;
   slot.batch_from_ = kBatchLocal;
   TakePersistLocked(slot, c->deltas_, &c->blob_);
+  c->blob_.reserve_flags_ = ReserveFlags(c->deltas_);
   if (slot.holders_unknown_) {
     c->resync_ = true;
     slot.holders_unknown_ = false;
@@ -1556,9 +1581,11 @@ clio::run::TaskResume Runtime::CommitAsImage(
     std::lock_guard<std::mutex> g(ns_mu_);
     // The image holds the block as it is now, so what was queued since this
     // commit began is part of it.
+    clio::run::u32 reserve_flags = c.blob_.reserve_flags_;
     if (!slot->unpushed_.empty()) {
       c.deltas_.insert(c.deltas_.end(), slot->unpushed_.begin(),
                        slot->unpushed_.end());
+      if (!c.resync_) reserve_flags = ReserveFlags(c.deltas_);
       slot->unpushed_.clear();
       c.from_ = MergeBatchSource(false, c.from_, slot->batch_from_);
       slot->batch_from_ = kBatchLocal;
@@ -1566,6 +1593,7 @@ clio::run::TaskResume Runtime::CommitAsImage(
     }
     c.version_ = slot->blk_.version_;
     c.blob_ = MakeImageWrite(slot->blk_);
+    c.blob_.reserve_flags_ = reserve_flags;
   }
   CLIO_CO_AWAIT(WriteCommitRecords(c.dir_, c.index_, c.blob_, c.deltas_,
                                    c.rc_));
@@ -1596,6 +1624,9 @@ clio::run::TaskResume Runtime::UndoCommit(std::shared_ptr<TableBlockSlot> slot,
     if (!c.blob_.refused_) {
       slot->persist_dirty_ = false;
       image = MakeImageWrite(slot->blk_);
+      // The block as it was before: it does not make the table grow.
+      image.reserve_flags_ = clio::cte::core::kCtePutReserve |
+                             clio::cte::core::kCtePutReserveLast;
     }
   }
   if (!c.blob_.refused_) {

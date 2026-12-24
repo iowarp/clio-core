@@ -18,6 +18,9 @@ methods. Submission and waiting release the Python GIL.
 bytes. Total capacity is the sum of configured capacities of the selected
 node's registered targets. Remaining capacity is the native remaining value,
 including reclaimable cache copies. It is not the host filesystem's free space.
+A target that survives a restart keeps a reserve of 1/64 of its capacity, at
+most 64 MiB, for the writes that free space. The reserve is not reported as
+remaining, so an empty target shows slightly less than its total.
 `PoolQuery.Broadcast()` sums capacity across reachable selected containers using
 the existing native aggregation behavior.
 
@@ -40,7 +43,7 @@ to answer. It does not establish target health or placement eligibility.
 `TargetInfo` contains only the fields supplied by the native task:
 
 - `target_score`: floating-point target performance score.
-- `remaining_space`: remaining target space in bytes.
+- `remaining_space`: remaining target space in bytes, without the reserve.
 - `bytes_read`, `bytes_written`: byte counters.
 - `ops_read`, `ops_written`: operation counters.
 

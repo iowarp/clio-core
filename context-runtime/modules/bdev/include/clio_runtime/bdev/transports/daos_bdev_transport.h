@@ -117,7 +117,8 @@ class DaosBdevTransport : public BdevTransport {
    * @return false if the device has no room
    */
   bool AllocateBlocks(size_t size, int worker_id,
-                      std::vector<Block> &blocks) override;
+                      std::vector<Block> &blocks,
+                      clio::run::u64 leave_free) override;
 
   /**
    * Record the frees in the allocator log, then return the blocks. The

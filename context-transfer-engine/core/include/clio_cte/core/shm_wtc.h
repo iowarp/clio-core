@@ -109,8 +109,10 @@ static constexpr u32 kMaxProbe = 64;
 /** Reader attempts while a writer is mid-copy before falling back to the
  *  task path. */
 static constexpr u32 kTornRetries = 256;
-/** Most blob-table slots one eviction attempt examines. */
+/** Most cached blobs one eviction attempt examines. */
 static constexpr u32 kEvictScanMax = 4096;
+/** Data granules whose owners one victim search looks at (256 MiB of data). */
+static constexpr u64 kEvictScanGranules = 65536;
 /** Eviction rounds a granule allocation makes before the caller writes
  *  around the cache. */
 static constexpr u32 kAllocRounds = 32;
@@ -784,6 +786,14 @@ class View {
   /** True when the flusher has completed at least `target` ranges. */
   bool FlushedThrough(u64 target) const {
     return root_->flushed_.load(std::memory_order_acquire) >= target;
+  }
+  /**
+   * Ranges the flusher completed so far. A put refused for room waits for this
+   * to move before it tries again: nothing else turns buffered bytes into
+   * evictable ones.
+   */
+  u64 FlushedNow() const {
+    return root_->flushed_.load(std::memory_order_acquire);
   }
   /**
    * Ranges published so far by every thread. A COUNT: FlushedThrough of it
