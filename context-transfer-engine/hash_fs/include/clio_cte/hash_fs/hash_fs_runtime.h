@@ -938,8 +938,11 @@ class Runtime : public clio::run::Container {
   std::atomic<bool> local_read_{false};
   /** This node's log had an id reservation when it was read. */
   std::atomic<bool> local_ids_found_{false};
-  /** This node lost its store (CheckEmptied). */
+  /** This node lost its store once (CheckEmptied); kept in its log. */
   std::atomic<bool> came_back_empty_{false};
+  /** Every other node answered the last time they were asked. */
+  std::atomic<bool> peers_answered_{false};
+  std::atomic<clio::run::u64> elsewhere_logged_ms_{0};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
@@ -2284,8 +2287,10 @@ class Runtime : public clio::run::Container {
    * Refuse a configuration that disagrees with the volume (the root's
    * record), on the root's home. Logs why.
    * @param ok OUT false when the volume was created with other flags
+   * @param later OUT whether the root's record may be on a node that is
+   *     down: nothing is known yet, ask again
    */
-  clio::run::TaskResume CheckVolumeFlags(bool &ok);
+  clio::run::TaskResume CheckVolumeFlags(bool &ok, bool &later);
   /** @return the inode `packed` (nullptr if not homed here). */
   std::shared_ptr<InodeState> FindInode(clio::run::u64 packed);
   /** Fill `attr` from an inode (meta_mu_ held). */
@@ -2475,6 +2480,15 @@ class Runtime : public clio::run::Container {
    */
   int MissingErrno() const;
   /**
+   * The error for a directory block or inode this container's store does not
+   * have. Ask before looking and again after: a node may come back or go in
+   * between.
+   * @param before what this returned before looking (0: this is that call)
+   * @return EHOSTDOWN if either call found that a node that is down may have
+   *     it (MissingErrno, MayBeElsewhere), else ENOENT
+   */
+  int MissingRecordErrno(int before);
+  /**
    * Hold back what must not run before the volume's version is known.
    * @param method the task's method
    * @param task the task
@@ -2543,9 +2557,14 @@ class Runtime : public clio::run::Container {
    * @param had OUT whether another node had a copy
    */
   clio::run::TaskResume CheckEmptied(bool *had);
-  /** @return whether a block missing here may still exist on a node that is
-   *  down: this node lost its store and not every other node is up. */
+  /** @return whether something missing here may still be on a node that is
+   *  down: this node lost its store, and not every other node has answered
+   *  since it was last up. */
   bool MayBeElsewhere();
+  /** @return the nodes that are down, as "2 (host), 3 (host)", or "none". */
+  std::string DownNodes();
+  /** Log that something missing here is not called missing (rate-limited). */
+  void NoteMayBeElsewhere();
   /**
    * Read the reservation builds before #1595 kept under the named tag.
    * @param sys that tag

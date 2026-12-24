@@ -63,6 +63,8 @@ constexpr const char *kXattrTagName = "_clio_hfs_xattr_store";
 /** Keys of LocalSysTag() holding the two tags' ids. */
 constexpr const char *kSysTagKey = "~tag.sys";
 constexpr const char *kXattrTagKey = "~tag.xattr";
+/** Under LocalSysTag: this node lost its store once (CheckEmptied). */
+constexpr const char *kEmptiedKey = "~emptied";
 /** A failed lookup is repeated no sooner than this (ms). */
 constexpr clio::run::u64 kSysRetryMs = 1000;
 /** Refusals and failures are logged at most this often (ms). */
@@ -166,6 +168,9 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
       std::lock_guard<std::mutex> g(sys_mu_);
       *tags[i] = FsUnpack(id);
     }
+    CLIO_CO_AWAIT(ReadLocalKey(LocalSysTag(), kEmptiedKey, &rec, &rc));
+    if (rc != 0 && rc != ENOENT) CLIO_CO_RETURN;
+    if (rc == 0) came_back_empty_.store(true);
     CLIO_CO_AWAIT(
         ReadLocalKey(LocalSysTag(), IdsKey(container_id_), &rec, &rc));
     FsDec d(rec.data(), rec.size());
@@ -222,6 +227,14 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
     *had = emptied;
     if (emptied) {
       came_back_empty_.store(true);
+      const std::string mark = "1";
+      auto p = cte_.AsyncTagSetXattr(LocalSysTag(), kEmptiedKey, mark, 0,
+                                     clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(p);
+      if (p->GetReturnCode() != 0) {
+        NoteSysFailure("a place for the note that this node lost its store",
+                       static_cast<int>(p->GetReturnCode()));
+      }
       HLOG(kError, "filesystem: container {} came back with an empty store, "
            "but was part of this volume before. The copies it held of other "
            "nodes' data are gone and are only made again as that data is "
@@ -234,15 +247,6 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
-}
-
-bool Runtime::MayBeElsewhere() {
-  if (!came_back_empty_.load()) return false;
-  const clio::run::u32 n = NumContainers();
-  for (clio::run::u32 c = 0; c < n; ++c) {
-    if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) return true;
-  }
-  return false;
 }
 
 clio::run::TaskResume Runtime::LoadSharedReservation(

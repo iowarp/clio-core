@@ -80,9 +80,9 @@ int Client::AwaitRoot() {
     std::this_thread::sleep_for(kPause);
   }
   HLOG(kError, "clio-fs: cannot read the root directory (rc {}){}", rc,
-       rc == EHOSTDOWN ? ": a node does not know the volume's version yet and "
-                         "needs one that is down. Its log names the node; try "
-                         "again when that is back"
+       rc == EHOSTDOWN ? ": the volume is new or a node lost its store, and a "
+                         "node that is needed is down. The runtime's log "
+                         "names it; start it and mount again"
        : rc == EPROTO  ? ": the volume was written by a newer build"
                        : "");
   return rc;

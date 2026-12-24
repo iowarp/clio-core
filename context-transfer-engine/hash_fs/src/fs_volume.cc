@@ -128,6 +128,56 @@ int Runtime::MissingErrno() const {
   return volume_ok_.load(std::memory_order_acquire) ? ENOENT : EHOSTDOWN;
 }
 
+int Runtime::MissingRecordErrno(int before) {
+  if (!volume_ok_.load(std::memory_order_acquire)) return EHOSTDOWN;
+  if (before != EHOSTDOWN && !MayBeElsewhere()) return ENOENT;
+  if (before != 0) NoteMayBeElsewhere();
+  return EHOSTDOWN;
+}
+
+bool Runtime::MayBeElsewhere() {
+  if (!came_back_empty_.load()) return false;
+  // A node counts as up before its store can be read.
+  if (!peers_answered_.load()) return true;
+  const clio::run::u32 n = NumContainers();
+  for (clio::run::u32 c = 0; c < n; ++c) {
+    if (clio::cte::core::ContainerNodeAlive(pool_id_, c)) continue;
+    peers_answered_.store(false);  // it has to answer again once it is back
+    return true;
+  }
+  return false;
+}
+
+std::string Runtime::DownNodes() {
+  std::string down;
+  auto *ipc = CLIO_IPC;
+  const clio::run::u32 n = NumContainers();
+  for (clio::run::u32 c = 0; c < n; ++c) {
+    if (c == container_id_ ||
+        clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+      continue;
+    }
+    // A container has its node's id.
+    const clio::run::Host *host = ipc->GetHost(c);
+    down += (down.empty() ? "" : ", ") + std::to_string(c);
+    if (host != nullptr) down += " (" + host->ip_address + ")";
+  }
+  return down.empty() ? "none" : down;
+}
+
+void Runtime::NoteMayBeElsewhere() {
+  const clio::run::u64 now = SteadyMs();
+  clio::run::u64 last = elsewhere_logged_ms_.load();
+  if (last != 0 && now - last < kRefusalLogMs) return;
+  if (!elsewhere_logged_ms_.compare_exchange_strong(last, now)) return;
+  HLOG(kError, "filesystem: container {} lost its store and does not have a "
+       "directory or file it was asked for. A node that is down may have it, "
+       "so the answer is an error (Host is down), not that it does not exist. "
+       "Nodes that are down: {}. Start them again, it then goes on by itself; "
+       "one whose data is lost too can be started with an empty store",
+       container_id_, DownNodes());
+}
+
 void Runtime::RefuseVolume(clio::run::u32 container, clio::run::u32 version) {
   if (volume_refused_.exchange(true)) return;
   volume_ok_.store(false);
@@ -213,8 +263,10 @@ clio::run::TaskResume Runtime::ComparePeerVersions() {
           clio::run::PoolQuery::DirectId(
               static_cast<clio::run::ContainerId>(c))));
     }
+    bool all = asked.size() + 1 >= n;
     for (size_t i = 0; i < asked.size(); ++i) {
       CLIO_CO_AWAIT(asked[i]);
+      all = all && asked[i]->GetReturnCode() == 0;
       if (asked[i]->GetReturnCode() != 0 || !asked[i]->found_ ||
           IgnorePeerSysForTest()) {
         continue;
@@ -222,6 +274,7 @@ clio::run::TaskResume Runtime::ComparePeerVersions() {
       const clio::run::u32 v = DecodeVersion(asked[i]->value_.str());
       if (v > BuildVersion()) RefuseVolume(who[i], v);
     }
+    peers_answered_.store(all);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -268,7 +321,9 @@ clio::run::TaskResume Runtime::FinishStart(bool &ok) {
   // The root's home holds the volume's flags (created with the volume): a
   // configuration that disagrees would key names differently.
   ok = true;
-  CLIO_CO_AWAIT(CheckVolumeFlags(ok));
+  bool later = false;
+  CLIO_CO_AWAIT(CheckVolumeFlags(ok, later));
+  if (later) CLIO_CO_RETURN;  // StepVolume tries again
   // On a restart, name every link this container homes in the CTE again:
   // idempotent, and it names the files of a volume written before links
   // had flat CTE tag names (the core drops those old names itself).
@@ -293,8 +348,10 @@ clio::run::TaskResume Runtime::StepVolume() {
              "(see the error before)", container_id_);
         CLIO_CO_RETURN;
       }
-      HLOG(kWarning, "filesystem: container {} knows the volume's version "
-           "now, and takes changes", container_id_);
+      if (start_finished_) {
+        HLOG(kWarning, "filesystem: container {} knows the volume's version "
+             "now, and takes changes", container_id_);
+      }
     }
     if (volume_ok_.load()) CLIO_CO_AWAIT(ComparePeerVersions());
   }
@@ -421,19 +478,10 @@ void Runtime::NoteVolumeRefusal(int err) {
          "is not served by this build ({} so far)", container_id_, n);
     return;
   }
-  std::string down;
-  const clio::run::u32 count = NumContainers();
-  for (clio::run::u32 c = 0; c < count; ++c) {
-    if (c == container_id_ ||
-        clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
-      continue;
-    }
-    down += (down.empty() ? "" : ", ") + std::to_string(c);
-  }
   HLOG(kError, "filesystem: container {} refused a change (Host is down): it "
        "has no record of the volume's version and found none yet. It asks "
-       "again every second. Containers that are down: {} ({} refusal(s) so "
-       "far)", container_id_, down.empty() ? "none" : down, n);
+       "again every second and goes on by itself. Nodes that are down: {}. "
+       "Start them ({} refusal(s) so far)", container_id_, DownNodes(), n);
 }
 
 void Runtime::FailTask(clio::run::u32 method,

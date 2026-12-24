@@ -293,7 +293,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   } else {
     HLOG(kError, "filesystem: container {} has no record of the volume's "
          "version and could not ask every node that may. It serves what it "
-         "has, refuses changes, and tries again every second", container_id_);
+         "has, refuses changes, and tries again every second. Nodes that are "
+         "down: {}. Start them", container_id_, DownNodes());
   }
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
