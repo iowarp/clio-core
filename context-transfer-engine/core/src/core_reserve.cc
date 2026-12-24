@@ -141,6 +141,7 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
     }
     std::vector<Block> got;
     TargetInfo from;
+    std::unique_ptr<SpaceOp> op;  // on the target that is asked
     bool ok = need == 0;
     clio::run::u64 seen = extent_hold_.settled_.load();
     const auto start = std::chrono::steady_clock::now();
@@ -157,12 +158,14 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
         // The allocator knows what is free; the count here lags it.
         t.remaining_space_ = std::numeric_limits<clio::run::u64>::max();
         got.clear();
+        op = std::make_unique<SpaceOp>(this, t.bdev_client_.pool_id_);
         CLIO_CO_AWAIT(AllocateFromTarget(
             t, need, share == ReserveShare::kMost ? ReserveOf(t) / 4 : 0, got, ok));
         if (ok) {
           from = t;
           break;
         }
+        op.reset();
       }
       if (ok) break;
       const clio::run::u64 now = extent_hold_.settled_.load();
@@ -193,7 +196,7 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
     blob_info.BumpPlacementGen();
     blob_info.total_size_cache_ = new_size;
     error_code = 0;
-    if (!got.empty()) DebitTarget(from.bdev_client_.pool_id_, got);
+    if (!got.empty()) op->Debit(got);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -238,8 +241,41 @@ void Runtime::DebitTarget(const clio::run::PoolId &target_id,
   while (!rs.compare_exchange_weak(cur, cur > bytes ? cur - bytes : 0,
                                    std::memory_order_relaxed)) {
   }
-  ctp::ipc::atomic_ref<clio::run::u64>(ti->space_epoch_)
+}
+
+void Runtime::CreditTarget(const clio::run::PoolId &target_id,
+                           const std::vector<Block> &blocks) {
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  TargetInfo *ti = registered_targets_.find(target_id);
+  if (ti == nullptr) return;
+  ctp::ipc::atomic_ref<clio::run::u64>(ti->remaining_space_)
+      .fetch_add(Footprint(*ti, blocks), std::memory_order_relaxed);
+}
+
+void Runtime::OpenSpaceOp(const clio::run::PoolId &target_id) {
+  // The read lock orders this against the refresh, which checks under the
+  // write lock.
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  TargetInfo *ti = registered_targets_.find(target_id);
+  if (ti == nullptr) return;
+  ctp::ipc::atomic_ref<clio::run::u64>(ti->space_open_)
       .fetch_add(1, std::memory_order_relaxed);
+}
+
+void Runtime::CloseSpaceOp(const clio::run::PoolId &target_id, bool changed) {
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  TargetInfo *ti = registered_targets_.find(target_id);
+  if (ti == nullptr) return;
+  if (changed) {
+    ctp::ipc::atomic_ref<clio::run::u64>(ti->space_epoch_)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
+  // Not below 0: the target may have been registered anew meanwhile.
+  ctp::ipc::atomic_ref<clio::run::u64> open(ti->space_open_);
+  clio::run::u64 cur = open.load(std::memory_order_relaxed);
+  while (cur != 0 && !open.compare_exchange_weak(cur, cur - 1,
+                                                 std::memory_order_relaxed)) {
+  }
 }
 
 }  // namespace clio::cte::core
