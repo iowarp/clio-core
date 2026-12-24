@@ -537,8 +537,11 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
 
 clio::run::TaskResume Runtime::TestHoldLand() {
   CLIO_TASK_BODY_BEGIN
-  static const char *const path = std::getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
-  if (path == nullptr) CLIO_CO_RETURN;
+  // A copy: getenv's pointer dies when the variable is set again, as every
+  // test fixture does (Windows frees the old value).
+  static const std::string path =
+      ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
+  if (path.empty()) CLIO_CO_RETURN;
   while (std::ifstream(path).is_open()) {
     CLIO_CO_AWAIT(clio::run::yield(5000.0));
   }
