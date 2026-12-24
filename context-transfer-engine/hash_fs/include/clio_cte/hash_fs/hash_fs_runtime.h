@@ -515,6 +515,7 @@ class Runtime : public clio::run::Container {
     bool shared_history_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
+    bool truncating_ = false;  ///< a truncate runs; the next one waits
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
     /** Loaded from its record: who caches it is unknown (the home restarted
@@ -2052,14 +2053,22 @@ class Runtime : public clio::run::Container {
    * has been cut then, so the file is as it was.
    * @param fi the inode
    * @param id its id (for the log)
-   * @param size the size recorded before
+   * @param size the size before, as the home or the caller knew it
    * @param resp gets the attributes
    */
   clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
                                    clio::run::u64 id, clio::run::u64 size,
                                    FsResp &resp);
-  /** Set an inode's logical size and trim its pages. */
+  /**
+   * Set an inode's logical size and trim its pages. One at a time per inode:
+   * undoing one that failed must not touch the size another one set.
+   * @param req id_ the inode, a_ the new size, b_ the caller's own extent
+   * @param resp gets the return code and the attributes
+   */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /** InodeTruncate's work. The caller has set fi->truncating_. */
+  clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
+                                     const FsReq &req, FsResp &resp);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**

@@ -181,6 +181,13 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   if ((flags & O_TRUNC) != 0 && t->created_ == 0) {
     auto tr = AsyncTruncate(path, 0, t->tag_packed_);
     tr.Wait();
+    if (tr->GetReturnCode() != 0) {
+      // The file still has its old bytes: this open did not empty it.
+      auto c = AsyncClose(t->handle_);
+      c.Wait();
+      errno = TaskErrno(tr->GetReturnCode());
+      return -1;
+    }
     size = 0;
   }
   std::lock_guard<std::mutex> g(fd_mu_);

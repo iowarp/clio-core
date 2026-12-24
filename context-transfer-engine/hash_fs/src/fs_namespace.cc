@@ -445,8 +445,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
         FsReq tr;
         tr.id_ = req.id_;
         tr.a_ = 0;
-        FsResp ignored;
-        CLIO_CO_AWAIT(InodeTruncate(tr, ignored));
+        FsResp tresp;
+        CLIO_CO_AWAIT(InodeTruncate(tr, tresp));
+        if (tresp.rc_ != 0) {
+          rc = static_cast<int>(tresp.rc_);  // the file still has its bytes
+          break;
+        }
       }
       rc = InodeOpenLocal(req, resp);
       break;
@@ -712,10 +716,22 @@ clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
   CLIO_TASK_BODY_BEGIN
   HLOG(kWarning, "filesystem: the new size of inode {} could not be stored; "
        "its truncate is undone, the size stays {}", id, size);
+  constexpr int kTries = 5;
+  constexpr double kRetryUs = 1000.0;
   clio::run::u32 rc = 0;
-  // kMax: a write that landed meanwhile may have moved the end further.
-  CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_, clio::cte::stream::StreamSizeOp::kMax,
-                           size, nullptr, nullptr, &rc));
+  for (int i = 0; i < kTries; ++i) {
+    // kMax: a write that landed meanwhile may have moved the end further.
+    CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_,
+                             clio::cte::stream::StreamSizeOp::kMax, size,
+                             nullptr, nullptr, &rc));
+    if (rc == 0) break;
+    CLIO_CO_AWAIT(clio::run::yield(kRetryUs));
+  }
+  if (rc != 0) {
+    HLOG(kError, "filesystem: inode {} keeps the short size of a truncate "
+         "that failed: its size log does not answer (rc={}); its data up to "
+         "{} is still stored", id, rc, size);
+  }
   const clio::run::u64 since = DirtySeq();
   {
     std::lock_guard<std::mutex> g(meta_mu_);
@@ -732,12 +748,37 @@ clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
 
 clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
+  constexpr double kTurnPollUs = 50.0;
   resp.rc_ = 0;
-  std::shared_ptr<InodeState> fi = FindInode(req.id_);
-  if (fi == nullptr) {
-    resp.rc_ = ENOENT;
-    CLIO_CO_RETURN;
+  std::shared_ptr<InodeState> fi;
+  for (;;) {
+    fi = FindInode(req.id_);
+    if (fi == nullptr) {
+      resp.rc_ = ENOENT;
+      CLIO_CO_RETURN;
+    }
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (!fi->truncating_) {
+        fi->truncating_ = true;
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kTurnPollUs));
   }
+  // Released on every way out, the coroutine's destruction included.
+  std::shared_ptr<InodeState> turn(fi.get(), [this, fi](InodeState *s) {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    s->truncating_ = false;
+  });
+  CLIO_CO_AWAIT(TruncateHeld(fi, req, resp));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
+                                            const FsReq &req, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
@@ -750,7 +791,6 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       CLIO_CO_RETURN;
     }
   }
-  const clio::run::u64 recorded_size = old_size;
   old_size = std::max<clio::run::u64>(old_size, req.b_);
   const clio::run::u64 since = DirtySeq();
   {
@@ -771,7 +811,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     int ferr = 0;
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
     if (ferr != 0) {
-      CLIO_CO_AWAIT(UndoShrink(fi, req.id_, recorded_size, resp));
+      CLIO_CO_AWAIT(UndoShrink(fi, req.id_, old_size, resp));
       resp.rc_ = static_cast<clio::run::u32>(ferr);
       CLIO_CO_RETURN;
     }
@@ -787,7 +827,9 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     const std::string bname = std::to_string(boundary_page);
     auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
     CLIO_CO_AWAIT(bs);
-    cut = bs->GetReturnCode() == 0 && bs->size_ <= boundary_off;
+    constexpr clio::run::u32 kNoSuchBlob = 1;  // a hole; not "owner lost"
+    cut = bs->GetReturnCode() == kNoSuchBlob ||
+          (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
       auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
                                        PageQuery(tag, bname));
@@ -808,6 +850,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     const clio::run::u64 zlen = std::min(kZChunk, page_tail_end - zoff);
     ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
     if (zbuf.IsNull()) {
+      if (cut) break;  // as for a failed put below
       resp.rc_ = EIO;
       CLIO_CO_RETURN;
     }
