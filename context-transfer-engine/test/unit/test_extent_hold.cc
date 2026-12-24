@@ -468,7 +468,17 @@ void PhaseSmallCount() {
     f.Wait();
     REQUIRE(f->GetReturnCode() == 0);
   }
-  const clio::run::u64 after = FreeBytes();
+  // The periodic refresh takes the device's own count, in which a deleted
+  // extent is in use until a commit: one that ran between the deletes shows
+  // less for as long as it takes to the next refresh.
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+  clio::run::u64 after = FreeBytes();
+  for (int i = 0; i < 300 && after != before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    after = FreeBytes();
+  }
   std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
               static_cast<unsigned long long>(before), kSmall,
               static_cast<unsigned long long>(full),
