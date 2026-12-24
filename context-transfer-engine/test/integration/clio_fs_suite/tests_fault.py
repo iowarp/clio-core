@@ -2194,6 +2194,55 @@ def t_synced_size_home_dies(ctx):
   _report_sizes(ctx, files, wrong)
 
 
+@test('failed_flush_then_node_lost', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=1800)
+def t_failed_flush_then_node_lost(ctx):
+  """#1722: a buffered write failed when it was flushed, and the fsync that
+  should say so also meets a node that has just died. The failed write must
+  not be forgotten over the dead node: it is reported until the file is
+  emptied, not once like a peer loss."""
+  import errno
+  ctx.require_cap('per_handle_peer_loss')
+  victim = len(ctx.hosts) - 1
+  size = 8 * MiB
+  # Homed on node 0: the size step must not wait for the dead node.
+  k, path = _files_homed_on(ctx, 0, want=1)[0]
+  h = ctx.ok(0, 'open', path=path, flags='w')
+  ctx.cl.fail_flushes(ctx.hosts[0], True)
+  try:
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=41, timeout=600)
+    ctx.ok(0, 'push_dirty', h=h, timeout=600)
+    time.sleep(3)  # flushed, retried and given up
+  finally:
+    ctx.cl.fail_flushes(ctx.hosts[0], False)
+  ctx.cl.kill_fuse(ctx.hosts[victim])
+  ctx.cl.kill_runtime(ctx.hosts[victim])
+  got = []
+  for _ in range(3):
+    t0 = time.time()
+    r = ctx.call(0, 'fsync', h=h, timeout=600)
+    got.append('ok' if r.get('ok') else errno.errorcode.get(r.get('errno')))
+    ctx.note(f'fsync {len(got)}: {got[-1]}, '
+             f'{(time.time() - t0) * 1000:.0f} ms')
+  ctx.metrics['fsyncs'] = got
+  ctx.check(got == ['EIO'] * 3, f'a write of the file failed for good; three '
+            f'fsyncs of it returned {got}; expected EIO each time')
+  ctx.cl.start_runtime(ctx.hosts[victim])
+  ctx.check(ctx.cl.runtime_up(ctx.hosts[victim]), 'runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(ctx.hosts[victim]), 'remount failed')
+  ctx.cl.agents.pop(ctx.hosts[victim], None)
+  time.sleep(2)
+  # Emptied and written again, the file is clean.
+  ctx.ok(0, 'ftruncate', h=h, size=0)
+  ctx.call(0, 'fsync', h=h, timeout=600)  # may report the node once
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=42, timeout=600)
+  ctx.ok(0, 'fsync', h=h, timeout=600)
+  ctx.ok(0, 'close', h=h)
+  v = ctx.ok(0, 'verify_file', path=path, size=size, seed=42, timeout=600)
+  ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
+
+
 @test('synced_size_standin_dies', 'fault', min_nodes=4, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_synced_size_standin_dies(ctx):

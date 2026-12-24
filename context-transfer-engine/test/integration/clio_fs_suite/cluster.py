@@ -247,6 +247,7 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
             f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
@@ -829,6 +830,12 @@ compose:
     CLIO_TEST_HOLD_FLUSH_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def fail_flushes(self, host, on):
+    """Fail the writes `host`'s shared-memory cache has buffered when they are
+    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_flush_fail', timeout=30)
 
   def fail_syncs_nospace(self, host, on):
     """Answer the syncs of `host`'s mount as if the store were full while
