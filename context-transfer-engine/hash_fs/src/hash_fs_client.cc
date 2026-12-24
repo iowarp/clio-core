@@ -723,6 +723,11 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   if (!FsyncDeferred()) {
     const int src = SyncFileSize(tag);
     if (src != 0) {
+      // The data is synced all the same: the node that kept the size from
+      // being stored may have taken unsynced bytes with it, and a loss found
+      // only by the next fsync would be reported as a second one.
+      const int drc = SyncTagWindow(tag, peer_lost);
+      if (drc != 0) return drc;
       if (peer_lost != nullptr) *peer_lost = true;  // not lost: tried again
       return src;
     }
