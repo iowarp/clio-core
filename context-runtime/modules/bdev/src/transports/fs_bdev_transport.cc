@@ -371,8 +371,42 @@ bool FsBdevTransport::Init(const CreateParams& params,
   clio::run::WorkOrchestrator *work_orchestrator = CLIO_WORK_ORCHESTRATOR;
   size_t num_workers = work_orchestrator ? work_orchestrator->GetWorkerCount() : 16;
   allocator_.Init(num_workers, file_size, params.alignment_);
+  std::error_code ec;
+  if (!std::filesystem::is_block_file(file_path_, ec)) {
+    allocator_.SetSpare(params.spare_when_full_);
+  }
+  if (!OpenAllocLog(params)) return false;
+  spare_max_ = params.spare_when_full_;
+  if (existing > file_size) {
+    // Extended by an earlier run: that part of the file is there already, and
+    // blocks may lie in it.
+    file_backed_bytes_.store(std::min(existing, file_size + spare_max_),
+                             std::memory_order_relaxed);
+  }
+  if (allocator_.GetSpare() != 0) {
+    HLOG(kWarning, "bdev {}: found full ({} of {} bytes allocated); it may use "
+         "{} bytes more until as much is freed", file_path_,
+         allocator_.GetAllocatedBytes(), file_size, allocator_.GetSpare());
+  }
+  return true;
+}
 
-  return OpenAllocLog(params);
+void FsBdevTransport::ReturnExtension() {
+  const clio::run::u64 capacity = allocator_.GetCapacity();
+  const clio::run::u64 backed = file_backed_bytes_.load();
+  // Only once the core has named the blocks of its blobs: one whose
+  // allocation record was lost may lie past the capacity.
+  if (!adopted_.load() || capacity == 0 || backed <= capacity ||
+      allocator_.GetHeapCursor() > capacity) {
+    return;
+  }
+  std::vector<std::pair<std::string, clio::run::u64>> cut;
+  for (const std::string &path : BackingPaths()) {
+    cut.emplace_back(path, stripe_.PerFileBytes(capacity));
+  }
+  UndoStripeGrowth(cut);
+  HLOG(kInfo, "bdev {}: cut back from {} to its capacity of {} bytes",
+       file_path_, backed, capacity);
 }
 
 std::vector<std::string> FsBdevTransport::BackingPaths() const {
@@ -780,6 +814,7 @@ void FsBdevTransport::HoldBlocks(const std::vector<Block>& blocks,
 
 void FsBdevTransport::AdoptBlocks(const std::vector<Block>& blocks) {
   if (!has_alloc_log_) return;
+  adopted_.store(true);
   clio::run::u64 lost = 0;
   for (const Block& b : blocks) {
     if (alloc_log_.LogInUse(/*group_id=*/0, b.offset_, b.size_,
@@ -831,6 +866,7 @@ void FsBdevTransport::Destroy() {
   StopAllocLogSync();
   if (has_alloc_log_) {
     alloc_log_.Close();
+    ReturnExtension();
   }
   std::lock_guard<std::mutex> lock(staging_mu_);
   for (Staging &st : staging_pool_) FreeStaging(st);
@@ -946,10 +982,10 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   if (growth_unit_ > 0) {
     target = ((end_offset + growth_unit_ - 1) / growth_unit_) * growth_unit_;
   }
-  clio::run::u64 capacity = allocator_.GetCapacity();
-  if (capacity > 0 && target > capacity) {
-    target = capacity;
-  }
+  // At most to the capacity, or as far as an extended device needs.
+  const clio::run::u64 limit =
+      std::max(allocator_.GetCapacity(), end_offset);
+  if (allocator_.GetCapacity() > 0 && target > limit) target = limit;
   const clio::run::u64 now_ns = static_cast<clio::run::u64>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1040,8 +1076,7 @@ clio::run::u64 FsBdevTransport::HostFreeBytes() const {
 
 clio::run::u64 FsBdevTransport::GetRemainingSize() const {
   const clio::run::u64 alloc_free = allocator_.GetRemainingSize();
-  const clio::run::u64 cap = allocator_.GetCapacity();
-  const clio::run::u64 used = cap > alloc_free ? cap - alloc_free : 0;
+  const clio::run::u64 used = allocator_.GetAllocatedBytes();
   const clio::run::u64 backed =
       file_backed_bytes_.load(std::memory_order_relaxed);
   // Free room inside the already-reserved prefix, then whatever the disk
@@ -1409,7 +1444,7 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
     // Reads split only at stripe boundaries; short reads are zero-filled per
     // piece (ZeroFillUnbacked), which keeps the block-level answer unchanged.
     const bool in_capacity =
-        block.offset_ + block_read_size <= allocator_.GetCapacity();
+        block.offset_ + block_read_size <= allocator_.GetAddressEnd();
     clio::run::u64 seg_read = 0;
     while (seg_read < block_read_size) {
       const clio::run::u64 fo = block.offset_ + seg_read;

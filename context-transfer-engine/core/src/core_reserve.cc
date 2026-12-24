@@ -77,19 +77,23 @@ clio::run::u64 AllocSize(clio::run::u64 size) {
 }  // namespace
 
 clio::run::u64 Runtime::ReserveOf(const TargetInfo &target) {
+  return ReserveBytes(target.max_capacity_, target.persistence_level_);
+}
+
+clio::run::u64 Runtime::ReserveBytes(
+    clio::run::u64 capacity, clio::run::bdev::PersistenceLevel level) {
   // Test hook, the control of the full-store tests.
   static const bool off =
       !ctp::SystemInfo::Getenv("CLIO_TEST_NO_RESERVE").empty();
   if (off || IsVolatileCore() ||
-      target.persistence_level_ ==
-          clio::run::bdev::PersistenceLevel::kVolatile) {
+      level == clio::run::bdev::PersistenceLevel::kVolatile) {
     return 0;
   }
   // Test hook: a reserve small enough to run out.
   static const std::string fixed =
       ctp::SystemInfo::Getenv("CLIO_TEST_RESERVE_BYTES");
   if (!fixed.empty()) return std::stoull(fixed) / kAllocUnit * kAllocUnit;
-  return std::min(target.max_capacity_ / kReserveFraction, kReserveMax) /
+  return std::min(capacity / kReserveFraction, kReserveMax) /
          kAllocUnit * kAllocUnit;
 }
 
