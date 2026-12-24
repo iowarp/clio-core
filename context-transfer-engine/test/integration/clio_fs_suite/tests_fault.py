@@ -14,6 +14,7 @@ Each test leaves the cluster redeployed from scratch (redeploy_after).
 import os
 import random
 import re
+import threading
 import time
 
 from cluster import parallel, sh
@@ -1911,10 +1912,16 @@ def _take_down(ctx, i):
   ctx.cl.kill_runtime(ctx.hosts[i])
 
 
-def _bring_back(ctx, i):
-  """Restart node i on its own state and mount it."""
+def _bring_back(ctx, i, reboot=False):
+  """Restart node i on its own state and mount it. `reboot`: as after a
+  reboot, where the node keeps only what a commit covers."""
   h = ctx.hosts[i]
-  ctx.cl.start_runtime(h)
+  if reboot:
+    ctx.cl.extra_env['CLIO_TEST_BOOT_ID'] = f'reboot-{time.time()}'
+  try:
+    ctx.cl.start_runtime(h)
+  finally:
+    ctx.cl.extra_env.pop('CLIO_TEST_BOOT_ID', None)
   ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
   time.sleep(3)
   ctx.check(ctx.cl.mount(h), f'{h} remount failed')
@@ -2103,8 +2110,9 @@ def t_synced_size_standin_dies(ctx):
   that acknowledged the sizes is killed too, before the home returns. With
   one remote copy, what the files held before the outage is then on no live
   node: EIO is allowed, an old size is not. Once the home is back, with the
-  stand-in still down, every file must be whole: the home has the older part,
-  the copy that survived has the sizes (#1690)."""
+  stand-in still down, every size must be right: the copy that survived has
+  it. The pages the home owns are read only when the stand-in is back, which
+  alone has their newer data (#1566, #1695) (#1690)."""
   n = len(ctx.hosts)
   victim, standin = n - 2, n - 1  # the first live container after the home
   files, held, wrong = [], [], {}
@@ -2120,7 +2128,14 @@ def t_synced_size_standin_dies(ctx):
   _check_sizes_or_eio(ctx, 'both down', files, live, wrong,
                       victim, inos)
   _bring_back(ctx, victim)
-  _check_sizes(ctx, 'home back, stand-in down', files, live + [victim], wrong)
+  when = 'home back, stand-in down'
+  for i in live + [victim]:
+    for kind, k, p in files:
+      size = ctx.ok(i, 'stat', path=p)['size']
+      if size != _SZ_STEPS * _SZ_STEP:
+        wrong.setdefault((when, kind), set()).add((k, size))
+  _check_sizes(ctx, when, [f for f in files if page_owner(
+      inos[f[2]], 0, n) != victim], live + [victim], wrong)
   _return_and_check(ctx, standin, files, held, wrong)
   _report_sizes(ctx, files, wrong)
 
@@ -2149,6 +2164,125 @@ def t_synced_size_copy_was_down(ctx):
   _check_sizes(ctx, 'home down', files, [i for i in every if i != home], wrong)
   _return_and_check(ctx, home, files, held, wrong)
   _report_sizes(ctx, files, wrong)
+
+
+@test('rebooted_home_has_current_sizes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_rebooted_home_has_current_sizes(ctx):
+  """The home of some files reboots. Every fsynced size must be right after
+  it: of files nobody touched meanwhile, of files a stand-in grew, and of
+  files it cut below the size the home remembers (#1690, #1692)."""
+  victim = len(ctx.hosts) - 1
+  homed = _files_homed_on(ctx, victim, want=9)
+  kinds = ('untouched', 'grown', 'cut')
+  before = {'untouched': _SZ_STEPS, 'grown': 3, 'cut': _SZ_STEPS + 3}
+  files, wrong = [], {}
+  for x, (k, p) in enumerate(homed):
+    kind = kinds[x % 3]
+    h = _grow_synced(ctx, x % victim, p, k, range(1, before[kind]))
+    ctx.ok(x % victim, 'close', h=h)
+    files.append((kind, k, p))
+  _down_and_dead(ctx, victim)
+  for x, (kind, k, p) in enumerate(files):
+    if kind == 'untouched':
+      continue
+    if kind == 'cut':
+      ctx.ok(x % victim, 'truncate', path=p, size=_SZ_STEP)
+    h = _grow_synced(ctx, x % victim, p, k,
+                     range(1 if kind == 'cut' else 3, _SZ_STEPS))
+    ctx.ok(x % victim, 'close', h=h)
+  _bring_back(ctx, victim, reboot=True)
+  every = range(len(ctx.hosts))
+  _check_sizes(ctx, 'at once', files, every, wrong)
+  time.sleep(45)
+  _check_sizes(ctx, '45 s later', files, every, wrong)
+  _report_sizes(ctx, files, wrong)
+
+
+def _bytes_in_hole(ctx, i, path, hole, size):
+  """Read `path` on node i. Returns None if its size is not `size`, else the
+  offsets in hole=(begin, end) that hold something other than zeros."""
+  if ctx.ok(i, 'stat', path=path)['size'] != size:
+    return None
+  step = 256 * 1024
+  return [o for o in range(hole[0], hole[1], step)
+          if int(ctx.ok(i, 'read_hex', path=path, off=o, length=64) or '0',
+                 16) != 0]
+
+
+def _cut_while_killed(ctx, victim, files, keep, tail):
+  """Cut every (seed, path) in `files` to `keep` bytes and write `keep` bytes
+  at `tail`, no fsync, while node `victim` is killed. Returns the files both
+  steps succeeded for."""
+  killer = threading.Thread(target=ctx.cl.kill_runtime,
+                            args=(ctx.hosts[victim],))
+  killer.start()
+  done = []
+  for k, p in files:
+    r = ctx.call(0, 'open', path=p, flags='rw')
+    if not r.get('ok'):
+      continue
+    h = r['ret']
+    ok = ctx.call(0, 'ftruncate', h=h, size=keep).get('ok')
+    ok = ctx.call(0, 'fpwrite', h=h, off=tail, length=keep, seed=k).get(
+        'ok') and ok
+    if ctx.call(0, 'close', h=h).get('ok') and ok:
+      done.append((k, p))
+  killer.join()
+  _take_down(ctx, victim)
+  return done
+
+
+@test('rebooted_node_shows_no_cut_bytes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_rebooted_node_shows_no_cut_bytes(ctx):
+  """Synced files are cut and grown past a hole, without an fsync, while one
+  node, the home of some and the page owner of others, dies. It returns as
+  after a reboot, without what no commit covers. A file with the new size must
+  not show what was cut (#1692). Fails if the node had nothing to forget."""
+  victim = len(ctx.hosts) - 1
+  old, keep, tail = 3 * MiB, 64 * 1024, 2 * MiB + 512 * 1024
+  stale, undone, dropped, checked = {}, set(), 0, 0
+  for rnd in range(3):
+    files, role = [], {}
+    for k in range(rnd * 100 + 1, rnd * 100 + 33):
+      ctx.ok(0, 'sh', cmd=f"mkdir {ctx.p(f'cut_{k}')}")
+      p = ctx.p(f'cut_{k}/f')
+      ctx.ok(0, 'write_file', path=p, size=old, seed=k, fsync=True)
+      ino = ctx.ok(0, 'stat', path=p)['ino']
+      owns = victim in [page_owner(ino, g, len(ctx.hosts)) for g in range(3)]
+      role[k] = ('home' if inode_home(ctx, 0, p) == victim else 'not home') + (
+          ', owner' if owns else ', not owner')
+      files.append((k, p))
+    seen_by = _log_size(ctx, ctx.hosts[0])
+    done = _cut_while_killed(ctx, victim, files, keep, tail)
+    ctx.check(_await_log(ctx, ctx.hosts[0],
+                         rf'Node {victim} \(.*marked as DEAD', seen_by, 120),
+              f'node {victim} was never held dead')
+    log = _log_size(ctx, ctx.hosts[victim])
+    _bring_back(ctx, victim, reboot=True)
+    forgot = _await_log(ctx, ctx.hosts[victim],
+                        r'dropped [1-9][0-9]* that it does not', log, 5)
+    dropped += 1 if forgot else 0
+    checked += len(done)
+    ctx.note(f'round {rnd}: {len(done)} of {len(files)} files cut and grown, '
+             f'the node {"forgot changes" if forgot else "forgot nothing"}')
+    for when in ('at once', '45 s later'):
+      for i in range(len(ctx.hosts)):
+        for k, p in done:
+          bad = _bytes_in_hole(ctx, i, p, (keep, tail), tail + keep)
+          if bad is None:
+            undone.add(k)
+          elif bad:
+            stale.setdefault((when, role[k]), set()).add(k)
+      time.sleep(45 if when == 'at once' else 0)
+  ctx.note(f'{len(undone)} files do not have the new size (allowed)')
+  ctx.metrics.update({'files': checked, 'stale': len(
+      set().union(*stale.values()) if stale else ())})
+  ctx.check(not stale, 'cut bytes are back: '
+                       f'{ {w: len(v) for w, v in stale.items()} }')
+  ctx.check(dropped > 0, 'the node never had an uncommitted change to forget: '
+                         'nothing was tested')
 
 
 @test('failed_size_store_is_reported', 'fault', min_nodes=3,
