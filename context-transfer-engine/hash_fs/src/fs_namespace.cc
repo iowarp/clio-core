@@ -445,8 +445,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
         FsReq tr;
         tr.id_ = req.id_;
         tr.a_ = 0;
-        FsResp ignored;
-        CLIO_CO_AWAIT(InodeTruncate(tr, ignored));
+        FsResp tresp;
+        CLIO_CO_AWAIT(InodeTruncate(tr, tresp));
+        if (tresp.rc_ != 0) {
+          rc = static_cast<int>(tresp.rc_);  // the file still has its bytes
+          break;
+        }
       }
       rc = InodeOpenLocal(req, resp);
       break;
@@ -706,14 +710,75 @@ static clio::cte::core::Context ModuleWriteContext() {
   return ctx;
 }
 
+clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
+                                          clio::run::u64 id,
+                                          clio::run::u64 size, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  HLOG(kWarning, "filesystem: the new size of inode {} could not be stored; "
+       "its truncate is undone, the size stays {}", id, size);
+  constexpr int kTries = 5;
+  constexpr double kRetryUs = 1000.0;
+  clio::run::u32 rc = 0;
+  for (int i = 0; i < kTries; ++i) {
+    // kMax: a write that landed meanwhile may have moved the end further.
+    CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_,
+                             clio::cte::stream::StreamSizeOp::kMax, size,
+                             nullptr, nullptr, &rc));
+    if (rc == 0) break;
+    CLIO_CO_AWAIT(clio::run::yield(kRetryUs));
+  }
+  if (rc != 0) {
+    HLOG(kError, "filesystem: inode {} keeps the short size of a truncate "
+         "that failed: its size log does not answer (rc={}); its data up to "
+         "{} is still stored", id, rc, size);
+  }
+  const clio::run::u64 since = DirtySeq();
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    LogInode(*fi);
+    InodeAttrLocked(*fi, &resp.attr_);
+  }
+  // Mostly for the push: every copy has the shrunk size by now. If the store
+  // fails again the record stays dirty and is retried.
+  int ignored = 0;
+  CLIO_CO_AWAIT(FlushInodes(&ignored, since, id));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
+  constexpr double kTurnPollUs = 50.0;
   resp.rc_ = 0;
-  std::shared_ptr<InodeState> fi = FindInode(req.id_);
-  if (fi == nullptr) {
-    resp.rc_ = ENOENT;
-    CLIO_CO_RETURN;
+  std::shared_ptr<InodeState> fi;
+  for (;;) {
+    fi = FindInode(req.id_);
+    if (fi == nullptr) {
+      resp.rc_ = ENOENT;
+      CLIO_CO_RETURN;
+    }
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (!fi->truncating_) {
+        fi->truncating_ = true;
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kTurnPollUs));
   }
+  // Released on every way out, the coroutine's destruction included.
+  std::shared_ptr<InodeState> turn(fi.get(), [this, fi](InodeState *s) {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    s->truncating_ = false;
+  });
+  CLIO_CO_AWAIT(TruncateHeld(fi, req, resp));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
+                                            const FsReq &req, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
@@ -741,10 +806,15 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     // writer whose pages land inside its copy's size acks without a size
     // update (CopyCovers); pages landing after the cut below must find the
     // copy already shrunk, or they would sit past the end and reappear in
-    // the hole a later extension opens. The push goes out even if the store
-    // fails; the record then stays dirty and the op's own flush reports it.
+    // the hole a later extension opens. And no page is cut until the size is
+    // stored: if that fails the file stays as it was (#1693).
     int ferr = 0;
-    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since, req.id_));
+    if (ferr != 0) {
+      CLIO_CO_AWAIT(UndoShrink(fi, req.id_, old_size, resp));
+      resp.rc_ = static_cast<clio::run::u32>(ferr);
+      CLIO_CO_RETURN;
+    }
   }
   // The pages are the truth, not the size: a client pushes a file's size
   // lazily (at close), so the recorded size can trail bytes already stored.
@@ -752,14 +822,19 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   // walk below go past the recorded end while pages exist.
   const clio::run::u64 boundary_page = new_size / kFsPageSize;
   const clio::run::u64 boundary_off = new_size % kFsPageSize;
+  bool cut = false;  // the boundary page holds nothing past the new end
   {
     const std::string bname = std::to_string(boundary_page);
     auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
     CLIO_CO_AWAIT(bs);
+    constexpr clio::run::u32 kNoSuchBlob = 1;  // a hole; not "owner lost"
+    cut = bs->GetReturnCode() == kNoSuchBlob ||
+          (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
       auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
                                        PageQuery(tag, bname));
       CLIO_CO_AWAIT(tb);
+      cut = tb->GetReturnCode() == 0;
       old_size = std::max(old_size, boundary_page * kFsPageSize + bs->size_);
     }
   }
@@ -775,6 +850,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     const clio::run::u64 zlen = std::min(kZChunk, page_tail_end - zoff);
     ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
     if (zbuf.IsNull()) {
+      if (cut) break;  // as for a failed put below
       resp.rc_ = EIO;
       CLIO_CO_RETURN;
     }
@@ -786,6 +862,12 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
                                 PageQuery(tag, std::to_string(boundary_page)));
     CLIO_CO_AWAIT(zp);
     ipc->FreeBuffer(zbuf);
+    if (zp->GetReturnCode() != 0 && cut) {
+      // The old bytes are gone, and the core zeroes the gap when a later write
+      // lands past the blob's end. The size is stored, so the truncate has
+      // happened: a full store must not make it report a failure (#1693).
+      break;
+    }
     if (zp->GetReturnCode() != 0) {
       HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
            "[{}, +{}) failed rc={}", req.id_, boundary_page, zoff, zlen,
