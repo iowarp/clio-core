@@ -499,6 +499,15 @@ class Runtime : public clio::run::Container {
   /** InodeState::peer_loss_ of a record that a live container may have a
    *  newer version of ("/" only): checked again at every access. */
   static constexpr clio::run::u64 kUnverified = ~0ull;
+  /** The test hook below moves the stamp at every third look. */
+  static constexpr clio::run::u64 kTestPeerLossEvery = 3;
+  /**
+   * Test hook: while the file named by CLIO_TEST_PEER_LOSS_FILE exists, the
+   * stamp keeps moving as if peers died all the time (looked for every
+   * 100 ms). Unset: one cached getenv.
+   * @return what to add to the stamp
+   */
+  static clio::run::u64 TestPeerLossShift();
   /**
    * What changes whenever a peer is declared dead that this node heard from
    * since the last time: a stand-in's copy loaded under another value may
@@ -508,7 +517,7 @@ class Runtime : public clio::run::Container {
    */
   static clio::run::u64 PeerLossStamp() {
     auto *ipc = CLIO_IPC;
-    return ipc->LastLivenessChangeNs();
+    return ipc->LastLivenessChangeNs() + TestPeerLossShift();
   }
   /**
    * An inode resident on its home: its persisted attributes (the Inode

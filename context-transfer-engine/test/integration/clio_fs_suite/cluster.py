@@ -256,6 +256,9 @@ class Cluster:
         # (silence_peers()).
         'CLIO_TEST_PEER_RECORD_FAIL_FILE':
             f'{self.local_root}/test_peer_record',
+        # Test-only: copies a stand-in holds go stale all the time
+        # (keep_losing_peers()).
+        'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -846,6 +849,13 @@ compose:
     """While on, `host` gets no answer when it asks the other nodes for a
     newer inode record (test hook CLIO_TEST_PEER_RECORD_FAIL_FILE)."""
     f = f'{self.local_root}/test_peer_record'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def keep_losing_peers(self, host, on):
+    """While on, `host` behaves as if peers were declared dead all the time:
+    what it serves as a stand-in goes stale between any two uses (test hook
+    CLIO_TEST_PEER_LOSS_FILE)."""
+    f = f'{self.local_root}/test_peer_loss'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def fail_tier(self, host):

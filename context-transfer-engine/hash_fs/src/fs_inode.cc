@@ -1263,6 +1263,23 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+clio::run::u64 Runtime::TestPeerLossShift() {
+  static const char *const path = std::getenv("CLIO_TEST_PEER_LOSS_FILE");
+  if (path == nullptr || *path == '\0') return 0;
+  static std::atomic<clio::run::u64> looks{0}, checked_ms{0};
+  static std::atomic<bool> armed{false};
+  const clio::run::u64 now = SteadyMs();
+  if (now - checked_ms.load(std::memory_order_relaxed) > 100) {
+    checked_ms.store(now, std::memory_order_relaxed);
+    armed.store(std::ifstream(path).is_open(), std::memory_order_relaxed);
+  }
+  // What was added stays when the hook is disarmed: a stamp never goes back.
+  if (armed.load(std::memory_order_relaxed)) {
+    looks.fetch_add(1, std::memory_order_relaxed);
+  }
+  return looks.load(std::memory_order_relaxed) / kTestPeerLossEvery;
+}
+
 bool Runtime::StaleStandInLocked(clio::run::u64 packed,
                                  const InodeState &fi) {
   if (fi.peer_loss_ == kUnverified) return true;

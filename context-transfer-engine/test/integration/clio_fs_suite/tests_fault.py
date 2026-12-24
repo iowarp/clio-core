@@ -2014,6 +2014,42 @@ def t_metadata_stalls_in_outage(ctx):
   ctx.check(worst < OP_DEADLINE * 1000, f'an operation took {worst:.0f} ms')
 
 
+@test('standin_reloads_in_use', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_standin_reloads_in_use(ctx):
+  """While one node is down, the others behave as if peers were declared dead
+  all the time (test hook), so what they serve for it goes stale between any
+  two uses, also within one operation. Every operation must finish: one that
+  waited for a directory block it held itself never did (#1678)."""
+  n = len(ctx.hosts)
+  victim = n - 1
+  dirs = [ctx.p(f'sr_{k}') for k in range(16 * n)]  # homed on every node
+  _sh_until(ctx, 0, "bash -c 'for d in " + ' '.join(dirs) +
+            "; do mkdir -p $d && echo 1 > $d/old || exit 1; done'", 'setup')
+  _take_down(ctx, victim)
+  time.sleep(45)  # declared dead; stand-ins serve its directories
+  try:
+    for h in ctx.hosts[:victim]:
+      ctx.cl.keep_losing_peers(h, True)
+    outs = parallel(
+        lambda i: ctx.ok(i, 'op_stalls', dirs=dirs, tag=f'n{i}', secs=30,
+                         timeout=240), list(range(victim)))
+  finally:
+    for h in ctx.hosts[:victim]:
+      ctx.cl.keep_losing_peers(h, False)
+  for o in outs:
+    if isinstance(o, Exception):
+      raise o
+  for kind in outs[0]:
+    slow = [x for o in outs for x in o[kind]['slow']]
+    bad = [x for x in slow if x[2]]
+    ctx.note(f'{kind}: {sum(o[kind]["n"] for o in outs)} in all, longest '
+             f'{max((x[1] for x in slow), default=0.0):.0f} ms, '
+             f'failed: {len(bad)}')
+    ctx.check(not bad, f'{kind} failed: {bad[:5]}')
+  _bring_back(ctx, victim)
+
+
 @test('link_home_cannot_ask_peers', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1200, needs_replication=True)
 def t_link_home_cannot_ask_peers(ctx):
