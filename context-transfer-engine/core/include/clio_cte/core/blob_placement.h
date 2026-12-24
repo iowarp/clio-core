@@ -111,13 +111,6 @@ inline bool TargetNodeAlive(const TargetInfo &t) {
 }
 
 /**
- * The container serving the owner's blobs now: the owner while its node is
- * alive, else the first container after it whose node is.
- * @param pool_id pool
- * @param owner owner container
- * @return serving container
- */
-/**
  * Whether the other nodes agree that a container's node is down.
  * @param pool_id pool
  * @param container container whose node this one holds dead
@@ -148,6 +141,13 @@ inline bool InMinority(clio::run::PoolId pool_id) {
   return alive * 2 < n;
 }
 
+/**
+ * The container serving the owner's blobs now: the owner while its node is
+ * alive, else the first container after it whose node is.
+ * @param pool_id pool
+ * @param owner owner container
+ * @return serving container
+ */
 inline clio::run::u32 FailoverContainer(clio::run::PoolId pool_id,
                                         clio::run::u32 owner) {
   const clio::run::u32 n = PoolContainers(pool_id);
@@ -175,12 +175,27 @@ inline clio::run::u32 FailoverContainer(clio::run::PoolId pool_id,
 /**
  * Whether a container's node is held dead here and nobody stands in for it:
  * waiting for a stand-in to be named is pointless, its state is out of reach.
+ * While a node that has just started may still give the vote that is missing,
+ * waiting is not pointless yet; the caller has its own limit.
  * @param pool_id pool
  * @param owner the container
  */
 inline bool Unreachable(clio::run::PoolId pool_id, clio::run::u32 owner) {
-  return PoolContainers(pool_id) > 1 && !ContainerNodeAlive(pool_id, owner) &&
-         FailoverContainer(pool_id, owner) == owner;
+  const clio::run::u32 n = PoolContainers(pool_id);
+  if (n <= 1 || ContainerNodeAlive(pool_id, owner) ||
+      FailoverContainer(pool_id, owner) != owner) {
+    return false;
+  }
+  if (InMinority(pool_id)) return true;
+  auto *pm = CLIO_POOL_MANAGER;
+  auto *ipc = CLIO_IPC;
+  // What refused was the first one FailoverContainer may not pass over.
+  for (clio::run::u32 i = 0; i < n; ++i) {
+    const clio::run::u32 c = (owner + i) % n;
+    if (MayStandInFor(pool_id, c)) continue;
+    return !ipc->StandInUndecided(pm->GetContainerNodeId(pool_id, c));
+  }
+  return true;
 }
 
 }  // namespace clio::cte::core

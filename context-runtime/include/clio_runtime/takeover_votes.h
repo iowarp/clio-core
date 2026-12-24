@@ -65,12 +65,28 @@ class TakeoverVotes {
   /** What one node knows about another. */
   enum class View { kHears, kSilent, kUnknown };
 
+  /** Whether this node may stand in for another one it holds dead. */
+  enum class Right : u32 {
+    kNoVotes = 0,  ///< nobody votes about that node: the verdict is enough
+    kRefused,      ///< too many may still hear it
+    kUndecided,    ///< not yet, but votes still unknown could allow it
+    kAllowed,      ///< enough nodes miss it
+    kAnnounced,    ///< it announced its shutdown
+  };
+
+  /** @return whether `r` lets this node stand in */
+  static bool Allows(Right r) {
+    return r != Right::kRefused && r != Right::kUndecided;
+  }
+
   /** The votes about one node, for the decision and for the log. */
   struct Tally {
     size_t silent = 0;                ///< nodes that miss it, with this one
     std::vector<size_t> hearing;      ///< nodes that still hear it
     std::vector<size_t> unknown;      ///< nodes that cannot say yet
     bool self_silent = false;         ///< this node misses it
+    bool settled = false;  ///< and has for so long that the others' votes
+                           ///< have had time to follow
   };
 
   /**
@@ -78,11 +94,14 @@ class TakeoverVotes {
    * @param nodes number of nodes
    * @param self index of this node
    * @param silence_ns time without a pong after which a node counts as silent
+   * @param grace_ns longest time the others' votes take to follow
    * @param now current time
    */
-  void Reset(size_t nodes, size_t self, u64 silence_ns, u64 now) {
+  void Reset(size_t nodes, size_t self, u64 silence_ns, u64 grace_ns,
+             u64 now) {
     self_ = self;
     silence_ns_ = silence_ns;
+    grace_ns_ = grace_ns;
     started_ = now;
     heard_.assign(nodes, 0);
     reports_.assign(nodes, {});
@@ -97,8 +116,7 @@ class TakeoverVotes {
    * @return what this node itself knows about it
    */
   View Own(size_t node, u64 now) const {
-    const u64 since = heard_[node] != 0 ? heard_[node] : started_;
-    if (now - since >= silence_ns_) return View::kSilent;
+    if (SilentFor(node, now) >= silence_ns_) return View::kSilent;
     return heard_[node] != 0 ? View::kHears : View::kUnknown;
   }
 
@@ -152,6 +170,7 @@ class TakeoverVotes {
   Tally Count(size_t node, u64 now) const {
     Tally t;
     t.self_silent = Own(node, now) == View::kSilent;
+    t.settled = SilentFor(node, now) >= silence_ns_ + grace_ns_;
     t.silent = t.self_silent ? 1 : 0;
     for (size_t i = 0; i < heard_.size(); ++i) {
       if (i == self_ || i == node || Own(i, now) != View::kHears) continue;
@@ -163,6 +182,30 @@ class TakeoverVotes {
       }
     }
     return t;
+  }
+
+  /**
+   * @param t the votes about a node this one holds dead
+   * @param had the right this node had so far
+   * @return the right it has from now on
+   */
+  Right Decide(const Tally &t, Right had) const {
+    // A node that said it goes away falls silent for one node after the
+    // other. The last reports of those that heard it a moment longer do not
+    // mean that it is still serving.
+    if (had == Right::kAnnounced && !t.settled) return had;
+    if (MayStandIn(t, Allows(had))) return Right::kAllowed;
+    const size_t n = heard_.size();
+    const size_t most = t.silent + t.unknown.size();
+    const bool open = t.self_silent && !t.unknown.empty() &&
+                      (most * 2 > n || (most * 2 == n && t.hearing.empty()));
+    return open ? Right::kUndecided : Right::kRefused;
+  }
+
+ private:
+  /** @return ns since the last pong from `node`, or since the start */
+  u64 SilentFor(size_t node, u64 now) const {
+    return now - (heard_[node] != 0 ? heard_[node] : started_);
   }
 
   /**
@@ -185,9 +228,9 @@ class TakeoverVotes {
     return t.silent * 2 == n && t.hearing.empty() && t.unknown.empty();
   }
 
- private:
   size_t self_ = 0;
   u64 silence_ns_ = 0;
+  u64 grace_ns_ = 0;
   u64 started_ = 0;
   std::vector<u64> heard_;                  ///< last pong; 0: never
   std::vector<std::vector<View>> reports_;  ///< [from][about]; empty: none

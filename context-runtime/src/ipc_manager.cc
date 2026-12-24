@@ -2323,10 +2323,16 @@ void IpcManager::InitVotes(VoteState *st, u64 now) {
   auto self = st->index_of.find(GetNodeId());
   if (self == st->index_of.end()) return;
   st->votes.Reset(st->ids.size(), self->second,
-                  static_cast<u64>(ProbeSilenceSec() * 1e9), now);
+                  static_cast<u64>(ProbeSilenceSec() * 1e9),
+                  static_cast<u64>(kVotesGraceSec * 1e9), now);
   // SWIM asks other nodes itself (its indirect probes).
-  if (!CLIO_CONFIG_MANAGER->GetSwimEnabled()) {
-    votes_running_.store(true, std::memory_order_release);
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  for (u64 node : st->ids) {
+    if (node >= kHeardSlots) continue;
+    // Not a plain store: the node may have announced its shutdown already.
+    auto none = TakeoverVotes::Right::kNoVotes;
+    may_stand_in_[node].compare_exchange_strong(
+        none, TakeoverVotes::Right::kRefused);
   }
 }
 
@@ -2363,23 +2369,27 @@ void IpcManager::WarnUnreachable(VoteState *st, u64 node_id,
 }
 
 void IpcManager::CountVotes(VoteState *st, u64 now) {
-  if (!votes_running_.load(std::memory_order_relaxed)) return;
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  using Right = TakeoverVotes::Right;
   const u64 self = GetNodeId();
   for (size_t i = 0; i < st->ids.size(); ++i) {
     const u64 node = st->ids[i];
     if (node == self || node >= kHeardSlots) continue;
-    u32 had = may_stand_in_[node].load(std::memory_order_acquire);
+    Right had = may_stand_in_[node].load(std::memory_order_acquire);
     const bool alive = IsAlive(node);
     const bool heard = st->votes.Own(i, now) == TakeoverVotes::View::kHears;
-    if (heard && had == 0 && st->warned_ns.count(node) == 0) continue;
+    if (heard && had == Right::kRefused && st->warned_ns.count(node) == 0) {
+      continue;
+    }
     const TakeoverVotes::Tally tally = st->votes.Count(i, now);
     // A returning node is heard before its rejoin settles: until then the
     // stand-in goes on, as the rejoin expects.
-    const bool may =
-        !(alive && heard) && st->votes.MayStandIn(tally, had != 0);
+    const Right now_has = alive && heard ? Right::kRefused
+                                         : st->votes.Decide(tally, had);
+    const bool may = TakeoverVotes::Allows(now_has);
     // Not a plain store: AllowStandIn may have come in between.
-    const bool changes = may != (had != 0);
-    if (may_stand_in_[node].compare_exchange_strong(had, may ? 1 : 0) &&
+    const bool changes = may != TakeoverVotes::Allows(had);
+    if (may_stand_in_[node].compare_exchange_strong(had, now_has) &&
         changes && !alive) {
       // Votes that came after the verdict move what the node owned, like the
       // verdict itself: whoever watches the epoch must look again.

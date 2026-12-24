@@ -46,16 +46,18 @@
 
 using clio::run::TakeoverVotes;
 using clio::run::u64;
+using Right = TakeoverVotes::Right;
 
 namespace {
 
 constexpr u64 kSilence = 30000;
+constexpr u64 kGrace = 3000;
 constexpr u64 kStep = 500;
 
 /** Nodes, links and what each node decided about each other one. */
 class Cluster {
  public:
-  explicit Cluster(size_t n) : up_(n, true), votes_(n), ok_(n) {
+  explicit Cluster(size_t n) : up_(n, true), votes_(n), right_(n) {
     for (size_t i = 0; i < n; ++i) {
       ids_.push_back(i + 10);  // ids are not indices
       index_[i + 10] = i;
@@ -66,8 +68,8 @@ class Cluster {
   /** (Re)start node i: it forgets everything. */
   void Start(size_t i) {
     up_[i] = true;
-    votes_[i].Reset(up_.size(), i, kSilence, now_);
-    ok_[i].assign(up_.size(), false);
+    votes_[i].Reset(up_.size(), i, kSilence, kGrace, now_);
+    right_[i].assign(up_.size(), Right::kRefused);
   }
   void Kill(size_t i) { up_[i] = false; }
   void Cut(size_t a, size_t b) { cut_.insert(std::minmax(a, b)); }
@@ -89,23 +91,37 @@ class Cluster {
     }
   }
   /** Whether `node` may stand in for `home`. */
-  bool May(size_t node, size_t home) const { return ok_[node][home]; }
+  bool May(size_t node, size_t home) const {
+    return TakeoverVotes::Allows(right_[node][home]);
+  }
+  /** Whether a vote still missing could let `node` stand in for `home`. */
+  bool Undecided(size_t node, size_t home) const {
+    return right_[node][home] == Right::kUndecided;
+  }
+  /** `node` learns that `home` announced its shutdown: it holds it dead from
+   *  now on, however long it still answers. */
+  void Announce(size_t home, size_t node) {
+    right_[node][home] = Right::kAnnounced;
+    left_.insert({node, home});
+  }
 
  private:
   void Decide(size_t i) {
     for (size_t j = 0; up_[i] && j < up_.size(); ++j) {
       if (j == i) continue;
-      if (votes_[i].Own(j, now_) == TakeoverVotes::View::kHears) {
-        ok_[i][j] = false;  // alive again, as after a rejoin
+      if (votes_[i].Own(j, now_) == TakeoverVotes::View::kHears &&
+          left_.count({i, j}) == 0) {
+        right_[i][j] = Right::kRefused;  // alive again, as after a rejoin
         continue;
       }
-      ok_[i][j] = votes_[i].MayStandIn(votes_[i].Count(j, now_), ok_[i][j]);
+      right_[i][j] = votes_[i].Decide(votes_[i].Count(j, now_), right_[i][j]);
     }
   }
   u64 now_ = 1000;
   std::vector<bool> up_;
   std::vector<TakeoverVotes> votes_;
-  std::vector<std::vector<bool>> ok_;
+  std::vector<std::vector<Right>> right_;
+  std::set<std::pair<size_t, size_t>> left_;  ///< (who knows, who leaves)
   std::vector<u64> ids_;
   std::unordered_map<u64, size_t> index_;
   std::set<std::pair<size_t, size_t>> cut_;
@@ -220,6 +236,53 @@ TEST_CASE("TakeoverVotes - the stand-in stops when others hear the home",
   c.Heal(0, 2);  // node 1 still does not hear it
   c.Run(1500);
   REQUIRE(!c.May(1, 0));
+}
+
+TEST_CASE("TakeoverVotes - an announced shutdown is never taken back",
+          "[votes]") {
+  for (size_t n : {3, 4, 5}) {
+    Cluster c(n);
+    for (size_t i = 1; i < n; ++i) c.Announce(0, i);
+    c.Run(5000);  // it drains, and still answers
+    REQUIRE(c.May(1, 0));
+    // Node 1 hears it last 1 s before the others do.
+    c.Cut(0, 1);
+    c.Run(1000);
+    c.Kill(0);
+    for (u64 ms = 0; ms < 2 * kSilence; ms += kStep) {
+      c.Run(kStep);
+      REQUIRE(c.May(1, 0));
+    }
+  }
+}
+
+TEST_CASE("TakeoverVotes - a node that left and came back for others only",
+          "[votes]") {
+  Cluster c(4);
+  for (size_t i = 1; i < 4; ++i) c.Announce(0, i);
+  c.Cut(0, 1);  // it restarts at once, and node 1 cannot reach it
+  c.Start(0);
+  c.Run(kSilence + kGrace + 1000);
+  REQUIRE(!c.May(1, 0));
+}
+
+TEST_CASE("TakeoverVotes - undecided while a restarted node may still say it",
+          "[votes]") {
+  Cluster c(3);
+  c.Kill(0);
+  c.Run(kSilence / 2);
+  c.Start(2);
+  c.Run(kSilence / 2 + 1000);
+  REQUIRE(!c.May(1, 0));
+  REQUIRE(c.Undecided(1, 0));
+  c.Run(kSilence / 2 + 1000);
+  REQUIRE(c.May(1, 0));
+
+  Cluster four(4);  // one broken link: no vote is missing, none will come
+  four.Cut(0, 1);
+  four.Run(2 * kSilence);
+  REQUIRE(!four.May(1, 0));
+  REQUIRE(!four.Undecided(1, 0));
 }
 
 SIMPLE_TEST_MAIN()

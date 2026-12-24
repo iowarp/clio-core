@@ -1092,15 +1092,26 @@ class IpcManager {
   /**
    * Whether this node may stand in for one it holds dead, that is, whether
    * enough nodes miss it too (see TakeoverVotes). One node's own silence may
-   * be nothing but a broken link. With SWIM on, and without a control
-   * channel, there are no votes and the verdict alone decides, as before.
+   * be nothing but a broken link. The verdict alone decides, as before, where
+   * there are no votes: with SWIM on, without a control channel, and about a
+   * node added while this one runs (the control channel does not ping it).
    * @param node_id a node that IsAlive() says is down
    * @return false while it may still be serving others
    */
   bool MayStandInFor(u64 node_id) const {
     return node_id >= kHeardSlots ||
-           !votes_running_.load(std::memory_order_acquire) ||
-           may_stand_in_[node_id].load(std::memory_order_acquire) != 0;
+           TakeoverVotes::Allows(
+               may_stand_in_[node_id].load(std::memory_order_acquire));
+  }
+  /**
+   * Whether this node may not stand in for a dead one yet, but might once
+   * nodes that have just started can say whether they hear it.
+   * @param node_id a node that IsAlive() says is down
+   */
+  bool StandInUndecided(u64 node_id) const {
+    return node_id < kHeardSlots &&
+           may_stand_in_[node_id].load(std::memory_order_acquire) ==
+               TakeoverVotes::Right::kUndecided;
   }
   /**
    * Whether waiting longer for the votes about a silent node is pointless:
@@ -1118,7 +1129,8 @@ class IpcManager {
    * @param node_id the node, already marked dead
    */
   void AllowStandIn(u64 node_id) {
-    if (node_id < kHeardSlots) may_stand_in_[node_id].store(1);
+    if (node_id >= kHeardSlots) return;
+    may_stand_in_[node_id].store(TakeoverVotes::Right::kAnnounced);
   }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
@@ -2407,10 +2419,10 @@ class IpcManager {
   static constexpr double kVotesGraceSec = 3.0;
   /** How often a node that is only unreachable from here is logged. */
   static constexpr u64 kUnreachableWarnNs = 60ull * 1000000000ull;
-  std::atomic<bool> votes_running_{false};
-  /** 1: this node may stand in for that one (see MayStandInFor). */
-  std::unique_ptr<std::atomic<u32>[]> may_stand_in_{
-      new std::atomic<u32>[kHeardSlots]()};
+  /** Whether this node may stand in for that one (see MayStandInFor). Zero is
+   *  kNoVotes; InitVotes changes it for the nodes there are votes about. */
+  std::unique_ptr<std::atomic<TakeoverVotes::Right>[]> may_stand_in_{
+      new std::atomic<TakeoverVotes::Right>[kHeardSlots]()};
   /**
    * Set up the votes for the nodes of the hostfile.
    * @param st receives the state
