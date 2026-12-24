@@ -388,6 +388,19 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   return 0;
 }
 
+/**
+ * Test hook (#1690): CLIO_TEST_FSYNC_GAP_MS holds every fsync that long
+ * between its two steps, the size and the data, so that a power loss can be
+ * made to fall there. Unset: one cached getenv.
+ */
+static void TestFsyncGap() {
+  static const int ms = [] {
+    const char *e = std::getenv("CLIO_TEST_FSYNC_GAP_MS");
+    return e == nullptr ? 0 : std::atoi(e);
+  }();
+  if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 int Client::SyncFileSize(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   const clio::run::u64 packed = FsPack(tag);
@@ -667,6 +680,7 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   if (!FsyncDeferred()) {
     const int src = SyncFileSize(tag);
     if (src != 0) return src;
+    TestFsyncGap();
   }
   int rc = SyncTagWindow(tag, peer_lost);
   if (rc != 0) return rc;
