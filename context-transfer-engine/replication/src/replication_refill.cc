@@ -43,15 +43,18 @@
  * all here" and, for each holder, "the store with this id has all my
  * copies". A new store has a new id and no notes, so an owner sees at once
  * that a holder's copies are gone, also when it was down itself meanwhile.
- * A store written before there were ids is treated like a new one: it is
- * gone through once.
+ * A store written before there were ids is gone through once.
+ *
+ * While the store of a node is new, "not here" does not mean "there is none":
+ * each operation asks a holder first, and fails when none answers.
  */
 
 #include <clio_cte/replication/replication_runtime.h>
 
-#include <cstring>
 #include <random>
 #include <sstream>
+
+#include "refill_util.h"
 
 namespace clio::cte::replication {
 
@@ -59,8 +62,6 @@ namespace {
 /** The tag the notes are kept with, on every container its own: no file
  *  system or client makes up such an id. */
 const clio::cte::core::TagId kNoteTag(0x5FFFFFFFu, 2u);
-/** Ids of that major are bookkeeping of one container, never copied. */
-constexpr clio::run::u32 kLocalMajor = 0x5FFFFFFFu;
 const std::string kStoreKey = "store";
 const std::string kOriginalsKey = "originals";
 /** Followed by the holder's container id. */
@@ -71,83 +72,14 @@ const char kHasKey[] = "has.";
 const char kWholeKey[] = "whole.";
 /** Followed by a holder's id: this store saw kHasKey there. */
 const char kFromKey[] = "from.";
-/** Monitor queries between the containers. */
-const char kStoreQuery[] = "refill_store ";
-const char kSumsQuery[] = "refill_sums ";
-/** Things gone through between two looks at whether to go on. */
-constexpr size_t kPassBatch = 32;
-/** Read and sent in one piece. */
-constexpr clio::run::u64 kChunkBytes = 1 << 20;
-/** What one item costs a pass at least (Pace). */
-constexpr clio::run::u64 kItemBytes = 16 << 10;
-
-/** One step of a 64-bit hash (FsMix64). */
-clio::run::u64 Mix(clio::run::u64 x) {
-  x += 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-  return x ^ (x >> 31);
-}
-
-/** Continue a hash over bytes. @param h the hash so far */
-clio::run::u64 HashBytes(clio::run::u64 h, const char *p, size_t n) {
-  for (; n >= 8; p += 8, n -= 8) {
-    clio::run::u64 w = 0;
-    std::memcpy(&w, p, 8);
-    h = Mix(h ^ w);
-  }
-  clio::run::u64 w = 0;
-  if (n != 0) std::memcpy(&w, p, n);
-  return Mix(h ^ w ^ (static_cast<clio::run::u64>(n) << 56));
-}
-
-/** A list of blobs and xattrs as the text of a query. */
-std::string EncodeList(const std::vector<MissedList::Blob> &list) {
-  std::string out;
-  for (const MissedList::Blob &b : list) {
-    const clio::run::u32 head[4] = {b.tag_.major_, b.tag_.minor_,
-                                    b.xattr_ ? 1u : 0u,
-                                    static_cast<clio::run::u32>(
-                                        b.name_.size())};
-    out.append(reinterpret_cast<const char *>(head), sizeof(head));
-    out += b.name_;
-  }
-  return out;
-}
-
-/** The reverse of EncodeList. @param at where the list starts */
-std::vector<MissedList::Blob> DecodeList(const std::string &in, size_t at) {
-  std::vector<MissedList::Blob> list;
-  clio::run::u32 head[4];
-  while (at + sizeof(head) <= in.size()) {
-    std::memcpy(head, in.data() + at, sizeof(head));
-    at += sizeof(head);
-    if (head[3] > in.size() - at) break;
-    list.push_back({clio::cte::core::TagId(head[0], head[1]),
-                    in.substr(at, head[3]), head[2] != 0});
-    at += head[3];
-  }
-  return list;
-}
-
-/**
- * The container that owns a tag's xattrs: the rule of the file systems, whose
- * ids name their home, and of the core for all other tags.
- * @param packed the packed tag id
- * @param n containers in the pool
- */
-clio::run::u32 XattrHome(clio::run::u64 packed, clio::run::u32 n) {
-  constexpr clio::run::u32 kHasHome = 0xC0000000u;  // kFsIdFlag, -ClientIdFlag
-  constexpr clio::run::u32 kHomeMask = 0xFFFFu;     // kFsHomeMask
-  constexpr clio::run::u64 kRoot = (0x3FFFFFFFull << 32) | 1;  // FsRootId
-  const auto major = static_cast<clio::run::u32>(packed >> 32);
-  if ((major & kHasHome) != 0) return (major & kHomeMask) % n;
-  if (packed != kRoot) {
-    return static_cast<clio::run::u32>(std::hash<clio::run::u64>{}(packed)) %
-           n;
-  }
-  return static_cast<clio::run::u32>(Mix(packed)) % n;
-}
+/** Set while a store that began empty lacks what this node had. */
+const std::string kNewKey = "new";
+/** How long an operation waits for a node with the copies (ms). */
+constexpr clio::run::u64 kFetchWaitMs = 30000;
+/** Between two tries (us). */
+constexpr double kFetchRetryUs = 200000;
+/** Passes over a holder until one finds no difference. */
+constexpr int kMaxPasses = 3;
 
 /** @return a new store's id */
 std::string NewStoreId() {
@@ -159,8 +91,8 @@ std::string NewStoreId() {
 }
 }  // namespace
 
-clio::run::TaskResume Runtime::GetNote(const std::string &key, std::string &value,
-                                       bool &ok) {
+clio::run::TaskResume Runtime::GetNote(const std::string &key,
+                                       std::string &value, bool &ok) {
   CLIO_TASK_BODY_BEGIN
   value.clear();
   auto g = GetCoreClient()->AsyncTagGetXattr(kNoteTag, key,
@@ -232,6 +164,40 @@ clio::run::TaskResume Runtime::AnswerStore(const std::string &owner,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::LookAtStore() {
+  CLIO_TASK_BODY_BEGIN
+  if (!is_restart_ || config_.remote_copies_ <= 0) CLIO_CO_RETURN;
+  std::string store, is_new;
+  bool ok = false;
+  CLIO_CO_AWAIT(GetNote(kStoreKey, store, ok));
+  if (ok) CLIO_CO_AWAIT(GetNote(kNewKey, is_new, ok));
+  bool empty = true;
+  const TagId notes = kNoteTag;
+  for (clio::run::u32 part = 0; ok && store.empty() && empty &&
+                                part <= clio::cte::core::kTagListBlobParts;
+       ++part) {
+    auto l = GetCoreClient()->AsyncListTags(part,
+                                            clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(l);
+    ok = l->GetReturnCode() == 0 && l->found_ != 0;
+    const std::string tags = l->value_.str();
+    for (size_t at = 0; at + 8 <= tags.size(); at += 8) {
+      clio::run::u64 packed = 0;
+      std::memcpy(&packed, tags.data() + at, sizeof(packed));
+      empty = empty && packed == ((static_cast<clio::run::u64>(notes.major_)
+                                   << 32) | notes.minor_);
+    }
+  }
+  // Not readable: ask the holders, that is never wrong.
+  refill_.new_ = !ok || !is_new.empty() || (store.empty() && empty);
+  if (refill_.new_) {
+    HLOG(kWarning, "replication: this node's store is new. What the node had "
+         "before, if anything, comes from the copies");
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LoadRefillState(bool &ok) {
   CLIO_TASK_BODY_BEGIN
   ok = !refill_.store_.empty();
@@ -244,6 +210,9 @@ clio::run::TaskResume Runtime::LoadRefillState(bool &ok) {
   if (ok) CLIO_CO_AWAIT(GetNote(whole_key, whole, ok));
   if (ok && store.empty()) {
     store = NewStoreId();
+    const std::string yes = "1";
+    if (refill_.new_) CLIO_CO_AWAIT(PutNote(kNewKey, yes, container_id_, ok));
+    if (!ok) CLIO_CO_RETURN;
     CLIO_CO_AWAIT(PutNote(kStoreKey, store, container_id_, ok));
     HLOG(kInfo, "replication: this store has id {} from now on", store);
   }
@@ -274,45 +243,8 @@ clio::run::TaskResume Runtime::LoadRefillState(bool &ok) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::ListOwned(clio::run::PoolQuery where,
-                                         clio::run::u32 part,
-                                         std::vector<MissedList::Blob> &out,
+clio::run::TaskResume Runtime::BeginPass(bool pull, clio::run::u32 holder,
                                          bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  ok = false;
-  out.clear();
-  auto *cte = GetCoreClient();
-  auto l = cte->AsyncListTags(part, where);
-  CLIO_CO_AWAIT(l);
-  // An empty list is an answer only if the container says that it is one.
-  if (l->GetReturnCode() != 0 || l->found_ == 0) CLIO_CO_RETURN;
-  const std::string tags = l->value_.str();
-  const bool keys = part + 1 == kOwnedParts;
-  const clio::run::u32 n = NumContainers();
-  for (size_t at = 0; at + 8 <= tags.size(); at += 8) {
-    clio::run::u64 packed = 0;
-    std::memcpy(&packed, tags.data() + at, sizeof(packed));
-    const TagId tag(static_cast<clio::run::u32>(packed >> 32),
-                    static_cast<clio::run::u32>(packed));
-    if (tag.major_ == kLocalMajor) continue;
-    if (keys && XattrHome(packed, n) != container_id_) continue;
-    auto b = keys ? cte->AsyncTagListXattr(tag, std::string(), 0, where)
-                  : cte->AsyncListTagBlobs(tag, where);
-    CLIO_CO_AWAIT(b);
-    if (b->GetReturnCode() != 0) CLIO_CO_RETURN;
-    for (const std::string &name : b->keys_) {
-      if (keys || OwnerOf(tag, name) == container_id_) {
-        out.push_back({tag, name, keys});
-      }
-    }
-  }
-  ok = true;
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::BeginPass(clio::run::PoolQuery where, bool pull,
-                                         clio::run::u32 holder, bool &ok) {
   CLIO_TASK_BODY_BEGIN
   {
     std::lock_guard<std::mutex> g(refill_.mu_);
@@ -326,7 +258,11 @@ clio::run::TaskResume Runtime::BeginPass(clio::run::PoolQuery where, bool pull,
   ok = true;
   for (clio::run::u32 part = 0; part < kOwnedParts && ok; ++part) {
     std::vector<MissedList::Blob> list;
-    CLIO_CO_AWAIT(ListOwned(where, part, list, ok));
+    if (pull) {
+      CLIO_CO_AWAIT(ListThere(holder, part, list, ok));
+    } else {
+      CLIO_CO_AWAIT(ListHere(container_id_, part, list, ok));
+    }
     total += list.size();
   }
   std::lock_guard<std::mutex> g(refill_.mu_);
@@ -364,94 +300,9 @@ clio::run::TaskResume Runtime::Pace(clio::run::u64 bytes) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::SumHere(
-    const std::vector<MissedList::Blob> &list,
-    std::vector<clio::run::u64> &out) {
-  CLIO_TASK_BODY_BEGIN
-  auto *cte = GetCoreClient();
-  const auto here = clio::run::PoolQuery::Local();
-  out.assign(list.size() * 2, kNoSum);
-  for (size_t i = 0; i < list.size(); ++i) {
-    const MissedList::Blob &b = list[i];
-    clio::run::u64 h = 0;
-    if (b.xattr_) {
-      auto g = cte->AsyncTagGetXattr(b.tag_, b.name_, here);
-      CLIO_CO_AWAIT(g);
-      if (g->GetReturnCode() != 0 || g->found_ == 0) continue;
-      const std::string v = g->value_.str();
-      out[2 * i] = v.size();
-      out[2 * i + 1] = HashBytes(h, v.data(), v.size());
-      continue;
-    }
-    auto st = cte->AsyncGetBlobSize(b.tag_, b.name_, here, 0);
-    CLIO_CO_AWAIT(st);
-    if (st->GetReturnCode() != 0 || st->lost_bytes_ != 0) continue;
-    const clio::run::u64 size = st->size_;
-    bool ok = true;
-    for (clio::run::u64 off = 0; ok && off < size;
-         off += kChunkBytes) {
-      const clio::run::u64 len = std::min(kChunkBytes, size - off);
-      auto buf = CLIO_IPC->AllocateBuffer(len);
-      ok = !buf.IsNull();
-      if (!ok) break;
-      auto g = cte->AsyncGetBlob(b.tag_, b.name_, off, len, 0u,
-                                 buf.shm_.template Cast<void>(), here);
-      CLIO_CO_AWAIT(g);
-      ok = g->GetReturnCode() == 0;
-      if (ok) h = HashBytes(h, buf.ptr_, len);
-      CLIO_IPC->FreeBuffer(buf);
-    }
-    if (!ok) continue;
-    out[2 * i] = size;
-    out[2 * i + 1] = h;
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::DropEqual(clio::run::u32 holder,
-                                         std::vector<MissedList::Blob> &list,
-                                         bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  auto f = Self()->AsyncMonitor(clio::run::PoolQuery::DirectId(holder),
-                                kSumsQuery + EncodeList(list));
-  CLIO_CO_AWAIT(f);
-  std::string theirs;
-  for (const auto &kv : f->results_) theirs = kv.second;
-  ok = f->GetReturnCode() == 0 &&
-       theirs.size() == list.size() * 2 * sizeof(clio::run::u64);
-  if (!ok) CLIO_CO_RETURN;
-  std::vector<clio::run::u64> there(list.size() * 2), here;
-  std::memcpy(there.data(), theirs.data(), theirs.size());
-  // Read here only what the holder has.
-  std::vector<MissedList::Blob> send, both;
-  std::vector<clio::run::u64> want;
-  for (size_t i = 0; i < list.size(); ++i) {
-    if (there[2 * i] == kNoSum) {
-      send.push_back(list[i]);
-      continue;
-    }
-    both.push_back(list[i]);
-    want.push_back(there[2 * i]);
-    want.push_back(there[2 * i + 1]);
-  }
-  CLIO_CO_AWAIT(SumHere(both, here));
-  clio::run::u64 bytes = kItemBytes * list.size();
-  for (size_t i = 0; i < both.size(); ++i) {
-    if (here[2 * i] != kNoSum) bytes += here[2 * i];
-    if (here[2 * i] == kNoSum || here[2 * i] != want[2 * i] ||
-        here[2 * i + 1] != want[2 * i + 1]) {
-      send.push_back(both[i]);
-    }
-  }
-  list.swap(send);
-  CLIO_CO_AWAIT(Pace(bytes));
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::PullBlob(TagId tag, std::string name,
-                                        clio::run::u32 holder, bool &ok) {
+                                        clio::run::u32 holder, bool &ok,
+                                        clio::run::u64 *copied) {
   CLIO_TASK_BODY_BEGIN
   ok = true;
   // A copy that missed a change is not what this owner had.
@@ -501,8 +352,7 @@ clio::run::TaskResume Runtime::PullBlob(TagId tag, std::string name,
     ++refill_.sent_;
   }
   UnlockBlobs(keys);
-  const clio::run::u64 copied = have < size ? size : 0;
-  CLIO_CO_AWAIT(Pace(copied));
+  if (copied != nullptr) *copied = have < size ? size : 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -531,22 +381,92 @@ clio::run::TaskResume Runtime::PullXattr(TagId tag, std::string key,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag,
-                                                 std::string name) {
+bool Runtime::GiveUpFetch() {
+  std::lock_guard<std::mutex> g(refill_.mu_);
+  const auto now = std::chrono::steady_clock::now();
+  if (!refill_.no_answer_) {
+    refill_.no_answer_ = true;
+    refill_.no_answer_since_ = now;
+  }
+  // Counted from the first that got no answer, or many operations in a row
+  // would each wait that long.
+  if (now - refill_.no_answer_since_ <
+      std::chrono::milliseconds(kFetchWaitMs)) {
+    return false;
+  }
+  if (now >= refill_.next_refusal_log_) {
+    refill_.next_refusal_log_ = now + std::chrono::seconds(10);
+    HLOG(kError, "replication: this node's store is new and lacks what the "
+         "node had. The node with the copies, container {}, does not answer, "
+         "so operations on what may be missing fail until it is back",
+         (container_id_ + 1) % NumContainers());
+  }
+  return true;
+}
+
+clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
+                                                 bool &ok) {
   CLIO_TASK_BODY_BEGIN
-  if (OriginalsMissing()) {
-    bool healed = false;
-    CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
+  ok = true;
+  if (!OriginalsMissing() || tag.major_ == kLocalMajor ||
+      OwnerOf(tag, name) != container_id_) {
+    CLIO_CO_RETURN;
+  }
+  const clio::run::u32 n = NumContainers();
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(reconcile_mu_);
+      if (reconciled_.count(BlobKey(tag, name)) != 0) CLIO_CO_RETURN;
+    }
+    bool answered = false;
+    for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
+         ++i) {
+      const clio::run::u32 c = (container_id_ + i) % n;
+      if (!ContainerAlive(c)) continue;
+      bool got = false;
+      CLIO_CO_AWAIT(PullBlob(tag, name, c, got));
+      answered = answered || got;
+    }
+    if (answered) {
+      FetchAnswered();
+      std::lock_guard<std::mutex> g(reconcile_mu_);
+      reconciled_.insert(BlobKey(tag, name));
+      CLIO_CO_RETURN;
+    }
+    ok = !GiveUpFetch();
+    if (!ok) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(clio::run::yield(kFetchRetryUs));
+    if (!OriginalsMissing()) CLIO_CO_RETURN;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::FetchXattrs(TagId tag, std::string key,
+                                           clio::run::u32 holder, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = true;
+  std::vector<std::string> keys{key};
+  if (key.empty()) {
+    auto l = GetCoreClient()->AsyncTagListXattr(
+        tag, std::string(), 0, clio::run::PoolQuery::DirectId(holder));
+    CLIO_CO_AWAIT(l);
+    ok = l->GetReturnCode() == 0;
+    keys = l->keys_;
+  }
+  for (size_t k = 0; k < keys.size() && ok; ++k) {
+    CLIO_CO_AWAIT(PullXattr(tag, keys[k], holder, ok));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::BeforeOwnerXattr(TagId tag, std::string key,
-                                                HeldTokens &held) {
+                                                HeldTokens &held, bool &ok) {
   CLIO_TASK_BODY_BEGIN
+  ok = true;
   const clio::run::u32 n = NumContainers();
-  if (!OriginalsMissing() || tag.major_ == kLocalMajor || n == 0 ||
+  if (!Restoring() || tag.major_ == kLocalMajor || n == 0 ||
       XattrHome((static_cast<clio::run::u64>(tag.major_) << 32) | tag.minor_,
                 n) != container_id_) {
     CLIO_CO_RETURN;
@@ -555,21 +475,42 @@ clio::run::TaskResume Runtime::BeforeOwnerXattr(TagId tag, std::string key,
   CLIO_CO_AWAIT(LockBlobs(tokens));
   held.rt_ = this;
   held.keys_ = tokens;
-  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
-       ++i) {
-    const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
-    std::vector<std::string> keys{key};
-    if (key.empty()) {
-      auto l = GetCoreClient()->AsyncTagListXattr(
-          tag, std::string(), 0, clio::run::PoolQuery::DirectId(c));
-      CLIO_CO_AWAIT(l);
-      keys = l->keys_;
+  while (OriginalsMissing()) {
+    bool answered = false;
+    for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
+         ++i) {
+      const clio::run::u32 c = (container_id_ + i) % n;
+      if (!ContainerAlive(c)) continue;
+      bool got = false;
+      CLIO_CO_AWAIT(FetchXattrs(tag, key, c, got));
+      answered = answered || got;
     }
-    for (size_t k = 0; k < keys.size(); ++k) {
-      bool ok = false;
-      CLIO_CO_AWAIT(PullXattr(tag, keys[k], c, ok));
+    if (answered) {
+      FetchAnswered();
+      CLIO_CO_RETURN;
     }
+    ok = !GiveUpFetch();
+    if (!ok) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(clio::run::yield(kFetchRetryUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::PullItem(MissedList::Blob item,
+                                        clio::run::u32 holder, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  if (item.xattr_) {
+    HeldTokens held;
+    std::vector<std::string> keys{XattrToken(item.tag_)};
+    CLIO_CO_AWAIT(LockBlobs(keys));
+    held.rt_ = this;
+    held.keys_ = keys;
+    CLIO_CO_AWAIT(PullXattr(item.tag_, item.name_, holder, ok));
+  } else {
+    clio::run::u64 copied = 0;
+    CLIO_CO_AWAIT(PullBlob(item.tag_, item.name_, holder, ok, &copied));
+    CLIO_CO_AWAIT(Pace(copied));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -578,31 +519,41 @@ clio::run::TaskResume Runtime::BeforeOwnerXattr(TagId tag, std::string key,
 clio::run::TaskResume Runtime::PullOriginals(clio::run::u32 holder,
                                              bool &ok) {
   CLIO_TASK_BODY_BEGIN
-  const auto there = clio::run::PoolQuery::DirectId(holder);
-  CLIO_CO_AWAIT(BeginPass(there, /*pull=*/true, holder, ok));
+  CLIO_CO_AWAIT(BeginPass(/*pull=*/true, holder, ok));
   for (clio::run::u32 part = 0; part < kOwnedParts && ok; ++part) {
     std::vector<MissedList::Blob> list;
-    CLIO_CO_AWAIT(ListOwned(there, part, list, ok));
+    CLIO_CO_AWAIT(ListThere(holder, part, list, ok));
     for (size_t i = 0; i < list.size() && ok; ++i) {
       if (i % kPassBatch == 0 && !ContainerAlive(holder)) {
         ok = false;
         break;
       }
-      if (list[i].xattr_) {
-        HeldTokens held;
-        std::vector<std::string> keys{XattrToken(list[i].tag_)};
-        CLIO_CO_AWAIT(LockBlobs(keys));
-        held.rt_ = this;
-        held.keys_ = keys;
-        CLIO_CO_AWAIT(PullXattr(list[i].tag_, list[i].name_, holder, ok));
-      } else {
-        CLIO_CO_AWAIT(PullBlob(list[i].tag_, list[i].name_, holder, ok));
-      }
+      CLIO_CO_AWAIT(PullItem(list[i], holder, ok));
       std::lock_guard<std::mutex> g(refill_.mu_);
       if (ok) ++refill_.done_;
     }
   }
   EndPass(ok);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CompareUntilEqual(clio::run::u32 holder,
+                                                 bool pull, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  PassResult res;
+  ok = true;
+  res.differ_ = 1;
+  for (int i = 0; i < kMaxPasses && ok && res.differ_ != 0; ++i) {
+    res.patient_ = i != 0;
+    CLIO_CO_AWAIT(ComparePass(holder, pull, res, ok));
+  }
+  if (ok && res.differ_ != 0) {
+    ok = false;
+    HLOG(kError, "replication: {} blob(s) and record(s) still differ from "
+         "their copies on container {}; the copies are not complete",
+         res.differ_, holder);
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -639,9 +590,11 @@ clio::run::TaskResume Runtime::RestoreOriginals() {
       seen = before.id_;
       CLIO_CO_AWAIT(PutNote(key, seen, container_id_, ok));
     }
-    if (ok) CLIO_CO_AWAIT(PullOriginals(c, ok));
+    if (ok && refill_.new_) CLIO_CO_AWAIT(PullOriginals(c, ok));
+    if (ok) CLIO_CO_AWAIT(CompareUntilEqual(c, /*pull=*/true, ok));
     if (ok) CLIO_CO_AWAIT(AskStore(c, after));
     ok = ok && after.id_ == before.id_;  // else its disk was replaced too
+    if (ok) refill_.equal_[c] = before.id_;
     covered = covered || (ok && seen == before.id_);
     pulled = pulled && ok;
   }
@@ -655,8 +608,11 @@ clio::run::TaskResume Runtime::RestoreOriginals() {
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(PutNote(kOriginalsKey, refill_.store_, container_id_, ok));
-  if (ok) refill_.lost_ = false;
-  refill_.originals_ = ok;
+  const std::string none;
+  if (ok) CLIO_CO_AWAIT(PutNote(kNewKey, none, container_id_, ok));
+  if (!ok) CLIO_CO_RETURN;
+  refill_.lost_ = false;
+  refill_.originals_ = true;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -678,34 +634,6 @@ clio::run::TaskResume Runtime::TurnToCheck(bool &go) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::PushCopies(clio::run::u32 holder, bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  const auto here = clio::run::PoolQuery::Local();
-  CLIO_CO_AWAIT(BeginPass(here, /*pull=*/false, holder, ok));
-  for (clio::run::u32 part = 0; part < kOwnedParts && ok; ++part) {
-    std::vector<MissedList::Blob> list;
-    CLIO_CO_AWAIT(ListOwned(here, part, list, ok));
-    for (size_t at = 0; at < list.size() && ok; at += kPassBatch) {
-      const size_t end = std::min(at + kPassBatch, list.size());
-      MissedList::Work work;
-      work.holder_ = holder;
-      work.blobs_.assign(list.begin() + at, list.begin() + end);
-      CLIO_CO_AWAIT(DropEqual(holder, work.blobs_, ok));
-      if (ok && !work.blobs_.empty()) {
-        // What fails is listed as missed, and tried again from there.
-        CLIO_CO_AWAIT(CatchUpHolder(work));
-        ok = ContainerAlive(holder);
-      }
-      std::lock_guard<std::mutex> g(refill_.mu_);
-      refill_.done_ += end - at;
-      refill_.sent_ += work.blobs_.size();
-    }
-  }
-  EndPass(ok);
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::RestoreCopies(clio::run::u32 holder) {
   CLIO_TASK_BODY_BEGIN
   const std::string has = kHasKey + std::to_string(container_id_);
@@ -713,10 +641,9 @@ clio::run::TaskResume Runtime::RestoreCopies(clio::run::u32 holder) {
   CLIO_CO_AWAIT(AskStore(holder, before));
   bool ok = !before.id_.empty();
   if (ok && refill_.complete_[holder] != before.id_) {
-    if (!refill_.whole_once_) CLIO_CO_AWAIT(TurnToCheck(ok));
-    if (!ok) CLIO_CO_RETURN;
-    CLIO_CO_AWAIT(PushCopies(holder, ok));
-    refill_.checking_ = false;
+    if (refill_.equal_[holder] != before.id_) {
+      CLIO_CO_AWAIT(CompareUntilEqual(holder, /*pull=*/false, ok));
+    }
     // Its disk may have been replaced once more meanwhile.
     if (ok) CLIO_CO_AWAIT(AskStore(holder, after));
     ok = ok && after.id_ == before.id_;
@@ -789,7 +716,12 @@ clio::run::TaskResume Runtime::Refill(
   CLIO_CO_AWAIT(LoadRefillState(ok));
   if (!ok) CLIO_CO_RETURN;
   if (!refill_.originals_ && !refill_.lost_) {
-    CLIO_CO_AWAIT(RestoreOriginals());
+    // A store from before this version: its node lost nothing it knows of.
+    // It is gone through once, slower, and not on all nodes at a time.
+    bool go = true;
+    if (!refill_.new_) CLIO_CO_AWAIT(TurnToCheck(go));
+    if (go) CLIO_CO_AWAIT(RestoreOriginals());
+    refill_.checking_ = false;
     if (!refill_.originals_ && !refill_.lost_) CLIO_CO_RETURN;
   }
   const clio::run::u32 n = NumContainers();
@@ -800,6 +732,21 @@ clio::run::TaskResume Runtime::Refill(
   CLIO_CO_AWAIT(TellWhole());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+std::string Runtime::ComparedJson(const PassResult &res) {
+  std::ostringstream out;
+  out << ",\"different\":" << res.differ_ << ",\"changing\":" << res.changing_
+      << ",\"left_over\":" << res.left_over_ << ",\"compared\":{";
+  const char *sep = "";
+  for (const auto &k : res.kinds_) {
+    out << sep << "\"" << k.first << "\":{\"count\":" << k.second.count_
+        << ",\"bytes\":" << k.second.bytes_ << ",\"sum\":\"" << std::hex
+        << k.second.sum_ << std::dec << "\"}";
+    sep = ",";
+  }
+  out << "}";
+  return out.str();
 }
 
 clio::run::TaskResume Runtime::CopiesStatus(std::string &out) {
@@ -827,7 +774,8 @@ clio::run::TaskResume Runtime::CopiesStatus(std::string &out) {
     holders << (i == 0 ? "" : ",") << "{\"node\":" << c << ",\"state\":\""
             << (!alive ? "down" : whole ? "complete"
                 : busy ? "copying" : missed != 0 ? "catching up" : "waiting")
-            << "\",\"left\":" << missed + (busy ? left : 0) << "}";
+            << "\",\"left\":" << missed + (busy ? left : 0)
+            << ComparedJson(refill_.last_[c]) << "}";
   }
   res << "{\"complete\":" << (all ? "true" : "false") << ",\"originals\":\""
       << (refill_.originals_ ? "complete" : refill_.lost_ ? "data lost"
@@ -847,6 +795,9 @@ clio::run::TaskResume Runtime::MonitorRefill(std::string query,
   } else if (query.rfind(kStoreQuery, 0) == 0) {
     const std::string owner = query.substr(sizeof(kStoreQuery) - 1);
     CLIO_CO_AWAIT(AnswerStore(owner, answer));
+  } else if (query.rfind(kListQuery, 0) == 0) {
+    const std::string what = query.substr(sizeof(kListQuery) - 1);
+    CLIO_CO_AWAIT(AnswerList(what, answer));
   } else if (query.rfind(kSumsQuery, 0) == 0) {
     const std::vector<MissedList::Blob> list =
         DecodeList(query, sizeof(kSumsQuery) - 1);

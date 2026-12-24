@@ -77,6 +77,58 @@ def _tree(ctx, node, op, size):
   return json.loads(r['out'])
 
 
+_OWN_TAGS = str(0x5FFFFFFF) + '.'  # each store's own notes, never copied
+
+
+def _kind(item):
+  """What an item of list_stores is: data, directory, or the key's kind."""
+  kind, _, name = item
+  if kind == 'blob':
+    return 'directory' if name.startswith('d.') else 'data'
+  return name.split('.')[0] if name.startswith('~') else 'xattr'
+
+
+def _compare_stores(ctx, before=None):
+  """Compare what the nodes hold, from outside: with one remote copy each blob
+  and record is on two nodes, with the same bytes.
+  @param before a result of this function: all it lists must still be there
+  @return ({item: bytes and checksum}, {what is wrong: examples})"""
+  held = {}
+  for store in ctx.cl.list_stores():
+    for item, what in store.items():
+      if not item[1].startswith(_OWN_TAGS):
+        held.setdefault(item, []).append(what)
+  wrong = {}
+  for item, got in held.items():
+    if len(got) < 2:
+      wrong.setdefault(f'{_kind(item)} on one node only', []).append(item)
+    elif len(set(got)) != 1:
+      wrong.setdefault(f'{_kind(item)} not the same', []).append(item + (got,))
+  for item in before or {}:
+    if item not in held:
+      wrong.setdefault(f'{_kind(item)} gone', []).append(item)
+  return {k: v[0] for k, v in held.items()}, wrong
+
+
+def _stores_equal(ctx, name, before=None, wait_s=20):
+  """Check _compare_stores; changes still on their way get some seconds.
+  @param name of the metric with the numbers per kind
+  @return the items"""
+  t0 = time.time()
+  while True:
+    held, wrong = _compare_stores(ctx, before)
+    if not wrong or time.time() - t0 > wait_s:
+      break
+    time.sleep(2)
+  count = {}
+  for item in held:
+    count[_kind(item)] = count.get(_kind(item), 0) + 1
+  ctx.metrics[name] = count
+  short = {k: [len(v), v[:3]] for k, v in wrong.items()}
+  ctx.check(not wrong, f'{name}: {json.dumps(short)[:900]}')
+  return held
+
+
 @test('replace_all_disks_in_turn', 'fault', min_nodes=3, redeploy_after=True,
       timeout=3600)
 def t_replace_all_disks(ctx):
@@ -84,12 +136,14 @@ def t_replace_all_disks(ctx):
   for a while before the next: nothing fsynced may be lost (#1606). Nothing is
   read before the last one is back (reading a file may repair it), unless
   CLIO_SUITE_REPLACE_READ is set. Before the next disk the test waits for
-  `clio_run monitor` to say that all copies are complete; with
+  `clio_run monitor` to say that all copies are complete, and compares what
+  the nodes hold from outside; with
   CLIO_SUITE_REPLACE_WAIT_S just that long, and files may be lost."""
   size, wait = (24, 10, 1), os.environ.get('CLIO_SUITE_REPLACE_WAIT_S')
   _, bad, first = _tree(ctx, 0, 'make', size)
   ctx.check(not bad, f'making the files: {bad} {first}')
   lost = {}
+  before = None if wait is not None else _stores_equal(ctx, 'stores_before')
   for i, h in enumerate(ctx.hosts):
     _stop_node(ctx, i)
     ctx.cl.wipe(h)
@@ -102,6 +156,8 @@ def t_replace_all_disks(ctx):
       took, st = ctx.cl.wait_copies(h, 600)
       ctx.check(took is not None, f'copies not complete after disk {i}: {st}')
       ctx.metrics[f'copies_complete_after_disk{i}_s'] = took
+      # It says "complete": so it must be, seen from outside, right now.
+      _stores_equal(ctx, f'stores_after_disk{i}', before, wait_s=0)
     if i + 1 < len(ctx.hosts) and not os.environ.get('CLIO_SUITE_REPLACE_READ'):
       continue
     for node in range(len(ctx.hosts)):
@@ -312,3 +368,77 @@ def t_refill_second_disk(ctx):
   ctx.check(seen and seen[-1] == 'data lost', f'node 1 says {seen}')
   n, bad, first = _tree(ctx, 0, 'check', size)
   ctx.metrics['gone'] = bad
+
+
+_REFUSE = r"""
+import errno, json, os, sys, time
+root, op = sys.argv[1:3]
+res = {}
+def do(what, f):
+  t0 = time.time()
+  try: f(); r = 'ok'
+  except OSError as e: r = errno.errorcode[e.errno]
+  res.setdefault(what, {}).setdefault(r, []).append(round(time.time() - t0, 1))
+def change(p, new):
+  fd = os.open(p, os.O_WRONLY | (os.O_CREAT | os.O_EXCL if new else 0), 0o644)
+  try: os.pwrite(fd, b'\xee' * 4096, 8192); os.fsync(fd)
+  finally: os.close(fd)
+for i in range(12):
+  p = f'{root}/f{i}'
+  if op == 'make':
+    def make():
+      with open(p, 'wb') as f: f.write(b'\x11' * 65536); os.fsync(f.fileno())
+    do('make', make)
+  elif op == 'change':
+    do('change', lambda: change(p, False))
+    do('create', lambda: change(f'{root}/{sys.argv[3]}{i}', True))
+  else:
+    want = b'\x11' * 8192 + b'\xee' * 4096 + b'\x11' * 53248
+    def check():
+      b = open(p, 'rb').read()
+      if b != want: res.setdefault('wrong', []).append([i, len(b)])
+    do('read', check)
+print(json.dumps(res))
+"""
+
+
+@test('new_disk_and_no_copy_node', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3600)
+def t_new_disk_no_copy_node(ctx):
+  """Node 1's disk is replaced while node 2, which has the copies, is down:
+  changes and creates that may need them fail with EIO after a bounded wait
+  instead of taking "not here" for "there is none", and work again by
+  themselves once node 2 is back (#1606)."""
+  root = ctx.p('refuse')
+  ctx.ok(0, 'mkdir', path=root)
+  def run(op, name=''):
+    r = ctx.ok(0, 'sh', timeout=1800, cmd=(
+        f'python3 -c {shlex.quote(_REFUSE)} {root} {op} {name}'))
+    ctx.check(r['rc'] == 0, f'{op}: {r["err"][-400:]}')
+    return json.loads(r['out'])
+  ctx.metrics['make'] = made = run('make')
+  ctx.check(list(made['make']) == ['ok'], f'making the files: {made}')
+  took, st = ctx.cl.wait_copies(ctx.hosts[0], 120)
+  ctx.check(took is not None, f'copies not complete: {st}')
+  _stop_node(ctx, 1)
+  ctx.cl.wipe(ctx.hosts[1])
+  _stop_node(ctx, 2)
+  time.sleep(30)
+  _start_node(ctx, 1)
+  ctx.metrics['no_copy_node'] = res = run('change', 'a')
+  st = ctx.cl.copies_status(ctx.hosts[0])
+  ctx.check(not _all_complete(ctx, st), f'complete without node 2: {st}')
+  for what, how in res.items():
+    ctx.check(set(how) <= {'ok', 'EIO'}, f'{what} ended with {how}')
+  ctx.check('EIO' in res['change'] or 'EIO' in res['create'],
+            f'nothing was refused: {res}')
+  _start_node(ctx, 2)
+  took, st = ctx.cl.wait_copies(ctx.hosts[0], 600)
+  ctx.check(took is not None, f'never complete again: {st}')
+  ctx.metrics['back'] = res = run('change', 'b')
+  ctx.check(all(list(how) == ['ok'] for how in res.values()),
+            f'with node 2 back: {res}')
+  ctx.metrics['read'] = res = run('check')
+  ctx.check('wrong' not in res and list(res['read']) == ['ok'],
+            f'not what was written: {res}')
+  _stores_equal(ctx, 'stores_at_the_end')

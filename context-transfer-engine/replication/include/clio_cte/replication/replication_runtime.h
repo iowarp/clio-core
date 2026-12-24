@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -442,6 +443,19 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  down or the operation failed). HandoffSweep brings the holder up to date
    *  once it is alive; until then its copy is not used. */
   MissedList missed_;
+  /** Equal items of one kind: how many, their bytes, a checksum of all. */
+  struct KindSum {
+    clio::run::u64 count_ = 0, bytes_ = 0, sum_ = 0;
+  };
+  /** What a comparison with a holder found. */
+  struct PassResult {
+    std::map<std::string, KindSum> kinds_;  ///< equal ones
+    clio::run::u64 differ_ = 0;     ///< repaired, to be compared again
+    clio::run::u64 changing_ = 0;   ///< written all the time; sent once more
+    clio::run::u64 left_over_ = 0;  ///< copies of what was deleted (#1725)
+    /** Look again at what one side has not: it may be on its way. */
+    bool patient_ = false;
+  };
   /**
    * Refilling stores that came back empty (replication_refill.cc, #1606).
    * Every store has a random id, made once. What its originals and copies
@@ -459,6 +473,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
     bool lost_ = false;
     /** Copies: per holder, the store that got all of this owner's. */
     std::unordered_map<clio::run::u32, std::string> complete_;
+    /** Per holder: the store found equal to this one, in this run. */
+    std::unordered_map<clio::run::u32, std::string> equal_;
+    /** This store began empty and not everything is known to be back: what
+     *  is not here may still exist. */
+    std::atomic<bool> new_{false};
+    /** Per holder: what the last comparison found. */
+    std::unordered_map<clio::run::u32, PassResult> last_;
+    /** No holder answers an operation that needs one, since when. */
+    bool no_answer_ = false;
+    std::chrono::steady_clock::time_point no_answer_since_, next_refusal_log_;
     /** A pass that is running: which holder, listed and done so far. */
     clio::run::u32 with_ = 0;
     std::atomic<bool> pulling_{false}, pushing_{false};
@@ -507,44 +531,92 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume PutNote(const std::string &key,
                                 const std::string &value,
                                 clio::run::u32 c, bool &ok);
-  /** List what this container owns, as a container holds it.
-   *  @param where the container asked
-   *  @param part which part of its list, below kOwnedParts
+  /** Before anything is served: is this store a new one (refill_.new_)? */
+  clio::run::TaskResume LookAtStore();
+  /** Parts that lists of keys are split into. */
+  static constexpr clio::run::u32 kListKeyParts = 16;
+  /** Parts of all lists: the core's, then the keys'. */
+  static constexpr clio::run::u32 kOwnedParts =
+      clio::cte::core::kTagListBlobParts + kListKeyParts;
+  /** List what this store holds of an owner.
+   *  @param owner the owner's container
+   *  @param part which part of the list, below kOwnedParts
    *  @param out OUT the blobs and tag xattrs
    *  @param ok OUT false when the part is not whole */
-  clio::run::TaskResume ListOwned(clio::run::PoolQuery where,
-                                  clio::run::u32 part,
+  clio::run::TaskResume ListHere(clio::run::u32 owner, clio::run::u32 part,
+                                 std::vector<MissedList::Blob> &out, bool &ok);
+  /** ListHere of a holder, for this owner; its own count must fit. */
+  clio::run::TaskResume ListThere(clio::run::u32 holder, clio::run::u32 part,
                                   std::vector<MissedList::Blob> &out,
                                   bool &ok);
-  /** Parts of a ListOwned: the core's, those with keys last. */
-  static constexpr clio::run::u32 kOwnedParts =
-      clio::cte::core::kTagListBlobParts + 1;
+  /** Answer ListThere. @param query "<owner> <part>" */
+  clio::run::TaskResume AnswerList(const std::string &query,
+                                   std::string &answer);
+  /** What either side has of this owner's part, each item once. */
+  clio::run::TaskResume ListBoth(clio::run::u32 holder, clio::run::u32 part,
+                                 std::vector<MissedList::Blob> &out, bool &ok);
   /** Start a pass (refill_): count what it has to go through.
-   *  @param where the container whose list it follows
-   *  @param pull PullOriginals, else PushCopies
+   *  @param pull bring originals back, else complete the copies
    *  @param holder the other container
    *  @param ok OUT false when the list is not whole */
-  clio::run::TaskResume BeginPass(clio::run::PoolQuery where, bool pull,
-                                  clio::run::u32 holder, bool &ok);
+  clio::run::TaskResume BeginPass(bool pull, clio::run::u32 holder, bool &ok);
   /** End the pass, and log it. @param ok how it went */
   void EndPass(bool ok);
   /** Keep a pass below refill_mb_per_s (a quarter of it while checking).
    *  @param bytes read since the last call; an item counts at least 16 KiB */
   clio::run::TaskResume Pace(clio::run::u64 bytes);
-  /** Sums of blobs and tag xattrs in this store, for a comparison.
+  static constexpr clio::run::u64 kNoSum = ~0ULL;
+  /** Instead of the hash, with length kNoSum: it is here but not readable. */
+  static constexpr clio::run::u64 kSumDamaged = 1;
+  /** Length and hash of an item in one store. */
+  struct Sum {
+    clio::run::u64 size_ = kNoSum, hash_ = kNoSum;
+    bool Readable() const { return size_ != kNoSum; }
+    bool Absent() const { return size_ == kNoSum && hash_ != kSumDamaged; }
+    bool operator==(const Sum &o) const {
+      return size_ == o.size_ && hash_ == o.hash_;
+    }
+  };
+  /** An item of a comparison. */
+  struct Compared {
+    MissedList::Blob item_;
+    Sum here_, there_;
+    bool changing_ = false;  ///< it changed here between two looks
+  };
+  /** Sums of blobs and tag xattrs in this store.
    *  @param list what is asked for
-   *  @param out OUT two u64 each: the length (kNoSum: it is not here, or not
-   *         readable) and a hash of the bytes */
+   *  @param out OUT two u64 each: Sum's */
   clio::run::TaskResume SumHere(const std::vector<MissedList::Blob> &list,
                                 std::vector<clio::run::u64> &out);
-  static constexpr clio::run::u64 kNoSum = ~0ULL;
-  /** Leave out of a list what a holder already has, byte for byte.
-   *  @param holder the container
-   *  @param list INOUT the blobs and tag xattrs
+  /** SumHere of one blob. @param out INOUT two u64, kNoSum before */
+  clio::run::TaskResume SumBlob(const MissedList::Blob &b,
+                                clio::run::u64 *out);
+  /** SumHere of a holder. @param ok OUT false when it did not answer */
+  clio::run::TaskResume SumThere(clio::run::u32 holder,
+                                 const std::vector<MissedList::Blob> &list,
+                                 std::vector<clio::run::u64> &out, bool &ok);
+  /** Leave in a list what differs, also when looked at again.
+   *  @param holder the container compared with
+   *  @param list INOUT the items
+   *  @param res INOUT the equal ones are added
    *  @param ok OUT false when the holder did not answer */
-  clio::run::TaskResume DropEqual(clio::run::u32 holder,
-                                  std::vector<MissedList::Blob> &list,
-                                  bool &ok);
+  clio::run::TaskResume FindDifferent(clio::run::u32 holder,
+                                      std::vector<Compared> &list,
+                                      PassResult &res, bool &ok);
+  /** Compare some items with a holder's copies and repair what differs.
+   *  @param pull what is missing here was lost, not deleted */
+  clio::run::TaskResume CompareBatch(clio::run::u32 holder, bool pull,
+                                     const std::vector<MissedList::Blob> &batch,
+                                     PassResult &res, bool &ok);
+  /** Compare everything this owner has, or a holder has of it. */
+  clio::run::TaskResume ComparePass(clio::run::u32 holder, bool pull,
+                                    PassResult &res, bool &ok);
+  /** ComparePass until one finds no difference.
+   *  @param ok OUT whether one did: both sides are the same */
+  clio::run::TaskResume CompareUntilEqual(clio::run::u32 holder, bool pull,
+                                          bool &ok);
+  /** Part of "copies" of Monitor: a comparison's result. */
+  static std::string ComparedJson(const PassResult &res);
   /** Wait for this container's turn to check: a quarter of all at once.
    *  @param go OUT false: not now */
   clio::run::TaskResume TurnToCheck(bool &go);
@@ -557,13 +629,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume PullOriginals(clio::run::u32 holder, bool &ok);
   /** Bring back one blob, unless it is here (see PullOriginals). */
   clio::run::TaskResume PullBlob(TagId tag, std::string name,
-                                 clio::run::u32 holder, bool &ok);
+                                 clio::run::u32 holder, bool &ok,
+                                 clio::run::u64 *copied = nullptr);
+  /** PullBlob or, with the tag's token taken, PullXattr. */
+  clio::run::TaskResume PullItem(MissedList::Blob item, clio::run::u32 holder,
+                                 bool &ok);
   /** Bring one holder's copies up to date, and note it when they are. */
   clio::run::TaskResume RestoreCopies(clio::run::u32 holder);
-  /** Send a holder what it lacks of this owner's copies.
-   *  @param holder the container
-   *  @param ok OUT whether all were sent, or listed as missed */
-  clio::run::TaskResume PushCopies(clio::run::u32 holder, bool &ok);
   /** Tell all containers that this owner was whole: should its store and a
    *  holder's be lost later, they know that something is gone. */
   clio::run::TaskResume TellWhole();
@@ -574,11 +646,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** "copies" of Monitor: whether every copy is complete, as JSON. Asks the
    *  holders which store they have now. */
   clio::run::TaskResume CopiesStatus(std::string &out);
-  /** @return whether this store may lack something this owner had */
-  bool OriginalsMissing() const {
+  /** @return whether RestoreOriginals is not through: it must not bring back
+   *  what is being deleted */
+  bool Restoring() const {
     return is_restart_ && config_.remote_copies_ > 0 &&
            !refill_.originals_.load(std::memory_order_acquire);
   }
+  /** @return whether this store may lack something this owner had */
+  bool OriginalsMissing() const { return refill_.new_ && Restoring(); }
   /** Tokens of LockBlobs, given back at the end of the scope. */
   struct HeldTokens {
     Runtime *rt_ = nullptr;
@@ -587,14 +662,27 @@ class Runtime : public clio::cte::core::CoreInterposer {
       if (rt_ != nullptr) rt_->UnlockBlobs(keys_);
     }
   };
-  /** Before this owner overwrites or cuts part of a blob its store may have
-   *  lost: bring the blob back, or the rest of it would read as zeros. */
-  clio::run::TaskResume BeforeOwnerChange(TagId tag, std::string name);
-  /** Before an operation on a tag's xattrs whose store may have lost them:
-   *  bring them back, and keep PullXattr off the tag until `held` ends.
-   *  @param key the key, empty for all */
+  /** Before an operation on a blob this owner's store may have lost: bring
+   *  it back. "Not here" would be taken for "there is none".
+   *  @param ok OUT false when no holder answered: the operation must fail */
+  clio::run::TaskResume BeforeOwnerChange(TagId tag, std::string name,
+                                          bool &ok);
+  /** The same for a tag's xattrs; also keeps PullXattr off the tag until
+   *  `held` ends.
+   *  @param key the key, empty for all
+   *  @param ok OUT false when no holder answered: the operation must fail */
   clio::run::TaskResume BeforeOwnerXattr(TagId tag, std::string key,
-                                         HeldTokens &held);
+                                         HeldTokens &held, bool &ok);
+  /** Bring back one key of a tag, or all if it is empty. */
+  clio::run::TaskResume FetchXattrs(TagId tag, std::string key,
+                                    clio::run::u32 holder, bool &ok);
+  /** No holder answered an operation. @return whether it has to fail */
+  bool GiveUpFetch();
+  /** A holder answered. */
+  void FetchAnswered() {
+    std::lock_guard<std::mutex> g(refill_.mu_);
+    refill_.no_answer_ = false;
+  }
   /** The token that guards a tag's xattrs (LockBlobs). */
   static std::string XattrToken(const TagId &tag) {
     return "xattr/" + BlobKey(tag, std::string());
@@ -603,14 +691,6 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  the tag's XattrToken. */
   clio::run::TaskResume PullXattr(TagId tag, std::string key,
                                   clio::run::u32 holder, bool &ok);
-  /** Send a holder all of this owner's copies: its store is a new one.
-   *  @param holder the container
-   *  @param store the store's id
-   *  @param ok OUT whether all were sent, or listed as missed */
-  clio::run::TaskResume PushCopies(clio::run::u32 holder, std::string store,
-                                   bool &ok);
-  /** @return "copies" of Monitor: whether every copy is complete, as JSON */
-  std::string CopiesStatus();
   /** Missed blobs brought up to date per commit at the holder. */
   static constexpr size_t kCatchUpBatch = 1024;
   /** The core's DelBlob answer for a blob it does not have. */

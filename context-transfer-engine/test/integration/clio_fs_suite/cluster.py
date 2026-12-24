@@ -794,6 +794,31 @@ compose:
       time.sleep(1)
     return None, st
 
+  def list_stores(self):
+    """What the core of every node holds, asked from outside (cte_list_store).
+    @return [{(kind, tag, name): (bytes, checksum)} per node]"""
+    stores = []
+    for h in self.hosts:
+      # Too long for a reply of sh(): it goes through a file on the node.
+      path = f'{self.local_root}/list_store'
+      rc, out = sh(h, f'{self.env_prefix()} timeout 300 '
+                      f'{self.bin_dir}/cte_list_store > {path} 2> {path}.err; '
+                      f'rc=$?; tail -c 300 {path}.err; exit $rc', timeout=330)
+      if rc != 0:
+        raise RuntimeError(f'cte_list_store on {h}: rc {rc} {out[-300:]}')
+      text = sh(h, f'cat {path}; rm -f {path} {path}.err')[1]
+      lines = text.splitlines()
+      if not lines or lines[-1] != f'end {len(lines) - 1}':
+        raise RuntimeError(f'cte_list_store on {h}: {len(lines)} line(s), '
+                           f'the last one {lines[-1:]}')
+      store = {}
+      for line in lines[:-1]:
+        kind, tag, rest = line.split(' ', 2)
+        name, size, total = rest.rsplit(' ', 2)
+        store[(kind, tag, name)] = (int(size), total)
+      stores.append(store)
+    return stores
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""

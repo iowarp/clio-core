@@ -159,7 +159,12 @@ clio::run::TaskResume Runtime::TagXattr(
   // A list's key is a cursor: it needs them all.
   std::string needed;
   if (op != clio::cte::core::kTagXattrList) needed = key;
-  CLIO_CO_AWAIT(BeforeOwnerXattr(tag, needed, held));
+  bool here = true;
+  CLIO_CO_AWAIT(BeforeOwnerXattr(tag, needed, held, here));
+  if (!here) {
+    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    CLIO_CO_RETURN;
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                               task.template Cast<clio::run::Task>()));
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
@@ -611,7 +616,12 @@ clio::run::TaskResume Runtime::PutBlob(
       CLIO_CO_RETURN;
     }
   }
-  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name));
+  bool here = true;
+  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));
+  if (!here) {
+    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    CLIO_CO_RETURN;
+  }
   HoldChange(tag, name, &hold);
   const SteadyNs began = written != 0 ? written : SteadyNow();
   CLIO_CO_AWAIT(PutBlobLocal(task));
@@ -799,7 +809,7 @@ clio::run::TaskResume Runtime::DelBlob(
   }
   HeldTokens held;  // PullBlob must not bring it back meanwhile
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
-      OriginalsMissing() && OwnerOf(tag, name) == container_id_) {
+      Restoring() && OwnerOf(tag, name) == container_id_) {
     std::vector<std::string> keys{BlobKey(tag, name)};
     CLIO_CO_AWAIT(LockBlobs(keys));
     held.rt_ = this;
@@ -879,7 +889,12 @@ clio::run::TaskResume Runtime::TruncateBlob(
       CLIO_CO_RETURN;
     }
   }
-  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name));  // no-op unless owned here
+  bool here = true;
+  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));  // unless owned here: no-op
+  if (!here) {
+    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    CLIO_CO_RETURN;
+  }
   HoldChange(tag, name, &hold);
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,

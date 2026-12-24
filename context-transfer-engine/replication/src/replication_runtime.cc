@@ -56,6 +56,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     OpenHandoffLog();
     OpenOwnerLog();
     OpenMissedLog();
+    CLIO_CO_AWAIT(LookAtStore());
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -790,6 +791,16 @@ clio::run::TaskResume Runtime::GetBlob(
     }
   }
   {
+    // A new store does not know what it lacks: ask first (#1606).
+    bool here = true;
+    CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, task->blob_name_.str(),
+                                    here));
+    if (!here) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  {
     auto *cte = GetCoreClient();
     std::string blob_name = task->blob_name_.str();
     // The range a copy must COVER to serve this read: the scalar range, or
@@ -1181,6 +1192,16 @@ clio::run::TaskResume Runtime::GetBlobSize(
                             nullptr,
                             &lost));
     if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  {
+    // A new store does not know what it lacks: ask first (#1606).
+    bool here = true;
+    CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, task->blob_name_.str(),
+                                    here));
+    if (!here) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
       CLIO_CO_RETURN;
     }
