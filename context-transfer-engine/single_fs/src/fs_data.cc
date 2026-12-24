@@ -260,6 +260,30 @@ void Fs::LowerHeld(u64 ino, u64 expect, u64 to) {
   (void)TrimHeld(ino, to, hw, expect);  // failed: still a pending trim
 }
 
+namespace {
+/** @return the space `bytes` of a page occupy on the device */
+u64 DeviceBytes(u64 bytes) {
+  constexpr u64 kUnit = 4096;
+  return (bytes + kUnit - 1) / kUnit * kUnit;
+}
+
+/**
+ * New space a put of one page needs. A hole filled in a file from before the
+ * mount is not seen: it counts as an overwrite.
+ * @param page the page
+ * @param end where the put ends in it
+ * @param size the file's size before the write
+ * @param fresh whether nothing of the page is stored yet
+ * @return bytes
+ */
+u64 NewSpace(u64 page, u64 end, u64 size, bool fresh) {
+  const u64 start = page * kPageSize;
+  const u64 had = size > start ? std::min(size - start, kPageSize) : 0;
+  if (fresh) return DeviceBytes(end);
+  return DeviceBytes(std::max(end, had)) - DeviceBytes(had);
+}
+}  // namespace
+
 std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
                            bool have_lock) {
   int rc = 0;
@@ -296,10 +320,12 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     const u64 po = cur % kPageSize;
     const size_t len = std::min<size_t>(kPageSize - po, n - done);
     const u64 page = cur / kPageSize;
-    const u32 flags =
-        std::binary_search(fresh.begin(), fresh.end(), page)
-            ? clio::cte::core::kCtePutNewBlob
-            : 0u;
+    const bool is_new = std::binary_search(fresh.begin(), fresh.end(), page);
+    const u32 flags = is_new ? clio::cte::core::kCtePutNewBlob : 0u;
+    if (!have_lock) {
+      rc = AdmitData(NewSpace(page, po + len, old_size, is_new));
+      if (rc != 0) break;
+    }
     rc = store_.PutPage(ino, page, po, len, buf + done, flags);
     if (rc == ENOSPC && !have_lock) {
       store_.SetFull();
@@ -403,8 +429,18 @@ std::int64_t Fs::Append(u64 ino, const char *buf, size_t n) {
   int rc = 0;
   std::mutex *size_mu = SizeMutex(ino, &rc);
   if (size_mu == nullptr) return -rc;
-  std::lock_guard<std::mutex> sl(*size_mu);  // appends on this file serialize
   u64 size = 0;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    InodeEnt *e = InodeLocked(ino, &rc);
+    if (e == nullptr) return -rc;
+    size = e->rec.attr.size;
+  }
+  // Before the size lock, which making room must not wait under. Another
+  // append may move the end meanwhile; what is needed stays about the same.
+  rc = AdmitData(DeviceBytes(size + n) - DeviceBytes(size));
+  if (rc != 0) return -rc;
+  std::lock_guard<std::mutex> sl(*size_mu);  // appends on this file serialize
   {
     std::lock_guard<NsMutex> g(mu_);
     InodeEnt *e = InodeLocked(ino, &rc);

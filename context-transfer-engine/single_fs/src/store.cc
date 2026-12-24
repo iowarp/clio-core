@@ -212,12 +212,12 @@ int Store::ReadInode(u64 ino, InodeRec *in, u32 *slot) {
   return 0;
 }
 
-int Store::WriteInode(const InodeRec &in, u32 slot) {
+int Store::WriteInode(const InodeRec &in, u32 slot, bool current) {
   std::string blob;
   EncodeInode(in, &blob);
   // In place: the other slot stays valid until a superblock synced after this
   // one moves W past it.
-  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob, true);
+  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob, !current);
 }
 
 int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
@@ -236,10 +236,11 @@ int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
   return 0;
 }
 
-int Store::WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot) {
+int Store::WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot,
+                         bool current) {
   std::string blob;
   EncodeDirBlock(b, &blob);
-  return WriteBlob(meta_, BlockName(dir, block, slot), blob, true);  // as above
+  return WriteBlob(meta_, BlockName(dir, block, slot), blob, !current);
 }
 
 void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {

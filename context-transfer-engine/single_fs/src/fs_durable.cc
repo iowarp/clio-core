@@ -40,8 +40,9 @@
  *   - WriteBack: at one instant under mu_, the buffered records are taken
  *     for a chunk and the dirty items snapshotted, so every snapshot holds
  *     exactly the records up to the chunk's last seq S. Chunk synced, items
- *     written to their other slot and synced, then the superblock's W = S
- *     synced; only then are chunks <= S deleted;
+ *     written to their other slot (on a full store in place of the current
+ *     one, copy on write: see ItemWriter) and synced, then the superblock's
+ *     W = S synced; only then are chunks <= S deleted;
  *   - Mount: the newest valid superblock, then the journal's records after
  *     W, in sequence order, applied to the items (an item's seq makes the
  *     apply skip records its blob already has).
@@ -658,13 +659,33 @@ void Fs::ReapLoop() {
   }
 }
 
-bool Fs::MakeRoom() {
+int Fs::AdmitData(u64 bytes) {
+  constexpr int kTries = 3;  // others may take the room just made
+  for (int i = 0; bytes != 0 && !store_.Admit(bytes); ++i) {
+    if (i == kTries || !MakeRoom(bytes)) return ENOSPC;
+  }
+  if (store_.RoomLow()) {
+    std::lock_guard<NsMutex> g(mu_);
+    sync_asked_ = true;
+    dcv_.notify_one();
+  }
+  return 0;
+}
+
+bool Fs::MakeRoom(u64 need) {
   // With nothing deleted since a try that found no room, another one can only
   // help if somebody else uses the core: ask now and then, not for every call.
   constexpr auto kRetry = std::chrono::seconds(1);
   constexpr auto kReapWait = std::chrono::seconds(10);
+  constexpr auto kPoll = std::chrono::milliseconds(1);
   std::lock_guard<std::mutex> rg(room_mu_);
-  if (store_.Admit(kCreateRoom)) return true;  // another caller made room
+  // A write-back under way renews the budget as it goes: no need to wait for
+  // the end of a long one.
+  while (writing_back_.load() && !store_.Full()) {
+    if (store_.HasRoom(need)) return true;
+    std::this_thread::sleep_for(kPoll);
+  }
+  if (store_.HasRoom(need)) return true;  // another caller made room
   const u64 frees = frees_seen_.load();
   const auto now = std::chrono::steady_clock::now();
   if (store_.Full() && frees == room_frees_ && now - room_time_ < kRetry) {
@@ -688,6 +709,13 @@ bool Fs::MakeRoom() {
   room_time_ = std::chrono::steady_clock::now();
   if (rc == 0 && store_.CheckRoom(admitted_written_.load())) return true;
   store_.SetFull();
+  std::lock_guard<NsMutex> g(mu_);
+  HLOG(kWarning, "single_fs {}: the store is full and nothing could be freed "
+       "(write-back: {}); {} dirty inodes, {} dirty blocks, frees {} waiting "
+       "for a commit and {} queued, journal {} bytes in {} chunks",
+       opt_.name, rc, dirty_inodes_.size(), dirty_blocks_.size(),
+       pending_frees_.size(), reap_queue_.size(), jbuf_.size(),
+       chunks_.size());
   return false;
 }
 
@@ -705,14 +733,71 @@ template <typename K, typename R>
 struct Snap {
   K key;
   R rec;
-  u32 slot;   ///< the slot to write (the other one)
-  u64 gen;    ///< its dirty_gen when captured
+  u32 slot;     ///< the slot to write (the other one, see PickTarget)
+  u64 gen;      ///< its dirty_gen when captured
+  bool stored;  ///< the slot not to write holds a version of it
+};
+
+/**
+ * Writes the items of one write-back. Each goes to its other slot. On a full
+ * store that slot may not exist yet and there is no space for it, so an item
+ * that has a stored version replaces that one, copy on write. A sync every few
+ * replaces gives their old space back, so any number of items gets by with a
+ * small part of the core's reserve (#1686).
+ */
+class ItemWriter {
+ public:
+  explicit ItemWriter(Store *store) : store_(store) {}
+
+  /** Write an inode. @param s the item; its slot is changed if need be
+   *  @return 0 or an errno */
+  int Put(Snap<u64, InodeRec> *s) {
+    const bool current = PickTarget(s->stored, &s->slot);
+    const int rc = store_->WriteInode(s->rec, s->slot, current);
+    return rc != 0 ? rc : Done(current);
+  }
+
+  /** Write a directory block. @param s the item, as above
+   *  @return 0 or an errno */
+  template <typename K>
+  int Put(Snap<K, DirBlockRec> *s) {
+    const bool current = PickTarget(s->stored, &s->slot);
+    const int rc = store_->WriteDirBlock(s->key.dir, s->key.block, s->rec,
+                                         s->slot, current);
+    return rc != 0 ? rc : Done(current);
+  }
+
+ private:
+  /** Choose the slot. @return whether it is the one with the current version */
+  bool PickTarget(bool stored, u32 *slot) const {
+    if (!stored || !store_->Full()) return false;
+    *slot = 1u - *slot;
+    return true;
+  }
+
+  /** Count a replace. @return 0 or the errno of the sync that was due */
+  int Done(bool current) {
+    constexpr u32 kBatch = 256;  // 1 MiB of inodes
+    if (!current || ++replaced_ % kBatch != 0) return 0;
+    return store_->SyncMeta();
+  }
+
+  Store *store_;
+  u32 replaced_ = 0;
 };
 
 }  // namespace
 
 int Fs::WriteBack() {
+  writing_back_ = true;
+  const int rc = WriteBackHeld();
+  writing_back_ = false;
+  return rc;
+}
+
+int Fs::WriteBackHeld() {
   // Caller holds dmu_. Capture the chunk and the dirty items atomically.
+  constexpr size_t kRecount = 16384;  // inodes between two CheckRoom calls
   std::vector<Snap<u64, InodeRec>> inodes;
   std::vector<Snap<BlockKey, DirBlockRec>> blocks;
   std::vector<u64> orphans;
@@ -737,24 +822,32 @@ int Fs::WriteBack() {
     }
     for (const u64 ino : dirty_inodes_) {
       InodeEnt *e = inodes_.at(ino).get();
-      inodes.push_back({ino, e->rec, 1u - e->slot, e->dirty_gen});
+      inodes.push_back({ino, e->rec, 1u - e->slot, e->dirty_gen,
+                        e->stored_seq != 0});
       inodes.back().rec.crash_gen = crash_gen_;
     }
     for (const BlockKey &k : dirty_blocks_) {
       BlockEnt *b = blocks_.at(k).get();
-      blocks.push_back({k, b->rec, 1u - b->slot, b->dirty_gen});
+      blocks.push_back({k, b->rec, 1u - b->slot, b->dirty_gen,
+                        b->stored_seq != 0});
     }
     orphans.assign(orphans_.begin(), orphans_.end());
   }
   int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
   const u64 generation = Store::Generation();
-  for (const auto &sn : inodes) {
-    if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
+  ItemWriter writer(&store_);
+  for (size_t i = 0; i < inodes.size() && rc == 0; ++i) {
+    rc = writer.Put(&inodes[i]);
+    // Creates can outrun this loop: renew their budget on the way. The rest
+    // of the items still counts as not written.
+    if (rc == 0 && (i + 1) % kRecount == 0) {
+      const u64 left = (inodes.size() - i - 1) * kCreateRoom;
+      (void)store_.CheckRoom(admitted - std::min(admitted, left));
+    }
   }
-  for (const auto &sn : blocks) {
-    if (rc == 0) rc = store_.WriteDirBlock(sn.key.dir, sn.key.block, sn.rec,
-                                           sn.slot);
+  for (auto &sn : blocks) {
+    if (rc == 0) rc = writer.Put(&sn);
   }
   if (rc == 0) rc = store_.SyncMeta();
   // A runtime replaced in between may have lost these puts.

@@ -102,9 +102,10 @@ class Store {
     return !low_told_.exchange(true, std::memory_order_relaxed);
   }
   /**
-   * Take room for a change that makes the namespace larger. The change is only
-   * written back later, so it is counted here when it is made.
-   * @param bytes an upper bound of what its items will occupy
+   * Take room for a change that makes the store grow. A change of the
+   * namespace is only written back later, so it is counted here when it is
+   * made; data is counted too, or it would take the space of those changes.
+   * @param bytes an upper bound of what it will occupy
    * @return false if CheckRoom must look at the store first
    */
   bool Admit(clio::run::u64 bytes) {
@@ -114,6 +115,11 @@ class Store {
     if (end <= admit_limit_.load(std::memory_order_relaxed)) return true;
     admitted_.fetch_sub(bytes, std::memory_order_relaxed);
     return false;
+  }
+  /** @return whether Admit(bytes) would succeed now; takes nothing */
+  bool HasRoom(clio::run::u64 bytes) const {
+    return !Full() &&
+           Admitted() + bytes <= admit_limit_.load(std::memory_order_relaxed);
   }
 
   /**
@@ -161,9 +167,11 @@ class Store {
    * version). Not durable until SyncMeta.
    * @param in the inode
    * @param slot the slot (0 or 1)
+   * @param current the slot does hold the current version: replace it copy on
+   *        write, so that a crash leaves one of the two whole
    * @return 0 or an errno
    */
-  int WriteInode(const InodeRec &in, u32 slot);
+  int WriteInode(const InodeRec &in, u32 slot, bool current = false);
 
   /**
    * Read a directory block's current version.
@@ -181,9 +189,11 @@ class Store {
    * @param block the block number
    * @param b the block
    * @param slot the slot
+   * @param current as for WriteInode
    * @return 0 or an errno
    */
-  int WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot);
+  int WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot,
+                    bool current = false);
 
   /**
    * Delete both slots of an inode and of every block of a directory.

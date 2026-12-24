@@ -134,7 +134,9 @@ int Fs::TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
     *out = e->rec.attr;
     return 0;
   }
-  if (!AdmitLocked(kCreateRoom + name.size() + target.size())) return kNoRoom;
+  const u64 room = kCreateRoom + NameRoom(name) + 2 * target.size() +
+                   (type == kTypeDir ? kDirRoom : 0);
+  if (!AdmitLocked(room)) return kNoRoom;
   u64 ino = 0;
   rc = MintInoLocked(&ino);
   if (rc != 0) return rc;
@@ -179,7 +181,7 @@ int Fs::TryLink(u64 ino, u64 parent, const std::string &name, Attr *out) {
   BlockEnt *b = BlockForLocked(parent, name, &rc);
   if (b == nullptr) return rc;
   if (b->rec.entries.count(name) != 0) return EEXIST;
-  if (!AdmitLocked(kCreateRoom + name.size())) return kNoRoom;
+  if (!AdmitLocked(kCreateRoom + NameRoom(name))) return kNoRoom;
   Rec r;
   r.type = kRecLink;
   r.ino = ino;

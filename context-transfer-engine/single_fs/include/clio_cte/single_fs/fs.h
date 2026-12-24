@@ -425,14 +425,29 @@ class Fs {
    * Free what deletes and truncates left behind on a full store: commit their
    * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
    * caller holds neither.
+   * @param need bytes the caller wants to admit
    * @return true if new files and data fit again
    */
-  bool MakeRoom();
+  bool MakeRoom(u64 need = kCreateRoom);
+  /**
+   * Take room for data that needs new space, making some if there is none:
+   * names admitted but not written yet have a claim to what is free, and
+   * without their items on the device nothing deleted is freed (#1686). The
+   * caller holds no size lock, dmu_ or mu_.
+   * @param bytes what the data will occupy
+   * @return 0 or ENOSPC
+   */
+  int AdmitData(u64 bytes);
   /** What an operation returns instead of growing a full namespace. */
   static constexpr int kNoRoom = -1;
-  /** Space a new name may take on the device: its inode's two slots, and its
-   *  share of a directory block and of the journal, in 4 KiB units. */
-  static constexpr u64 kCreateRoom = 16 * 1024;
+  /** Space a new name may take on the device: its inode's two slots of 4 KiB,
+   *  and 1 KiB for its share of a directory block and of the journal. Longer
+   *  names are added by NameRoom. */
+  static constexpr u64 kCreateRoom = 9 * 1024;
+  /** The two slots of a new directory's first block. */
+  static constexpr u64 kDirRoom = 8 * 1024;
+  /** @return bytes a name takes in both slots of a half-full block */
+  static u64 NameRoom(const std::string &name) { return 4 * name.size(); }
   /**
    * Take room for a change that makes the namespace larger, and start a
    * write-back in the background when little is left. Caller holds mu_.
@@ -488,7 +503,9 @@ class Fs {
    * @return 0 or an errno, having changed nothing in memory
    */
   int CommitPiece(const Chunk &c, bool frees);
+  /** Write the buffered records and every dirty item. Caller holds dmu_. */
   int WriteBack();
+  int WriteBackHeld();  ///< WriteBack's work
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
    * generation, in the other slot. Takes smu_.
@@ -617,6 +634,7 @@ class Fs {
   bool reaping_ = false;             ///< a batch is being deleted (mu_)
   std::condition_variable_any reap_idle_cv_;  ///< with mu_: nothing to reap
   std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
+  std::atomic<bool> writing_back_{false};  ///< WriteBack runs
   std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
   std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
                                           ///< last write-back
