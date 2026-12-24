@@ -1924,17 +1924,48 @@ def _bring_back(ctx, i, reboot=False):
     ctx.cl.extra_env.pop('CLIO_TEST_BOOT_ID', None)
 def _cut_bytes_seen(ctx, nodes, files, hole, size):
   """Read the hole of every (seed, path) in `files` on each of `nodes`.
-  Returns {seed: nodes that see something other than zeros, or a size other
-  than `size`}."""
-  bad = {}
+  Returns (wrong, refused), both {seed: {node: what}}: `wrong` has a size
+  other than `size` or bytes that are not zeros, `refused` a failed call."""
+  wrong, refused = {}, {}
   for i in nodes:
     for k, p in files:
-      ok = ctx.ok(i, 'stat', path=p)['size'] == size and not any(
-          int(ctx.ok(i, 'read_hex', path=p, off=o, length=64) or '0', 16)
-          for o in range(hole[0], hole[1], 256 * 1024))
-      if not ok:
-        bad.setdefault(k, []).append(i)
-  return bad
+      r = ctx.call(i, 'stat', path=p, timeout=120)
+      if not r.get('ok'):
+        refused.setdefault(k, {})[i] = f'stat: {r.get("err", "HANG")}'
+        continue
+      if r['ret']['size'] != size:
+        wrong.setdefault(k, {})[i] = f'size {r["ret"]["size"]}'
+      for o in range(hole[0], hole[1], 256 * 1024):
+        r = ctx.call(i, 'read_hex', path=p, off=o, length=64, timeout=120)
+        if not r.get('ok'):
+          refused.setdefault(k, {})[i] = f'read at {o}: {r.get("err", "HANG")}'
+          break
+        if int(r['ret'] or '0', 16):
+          wrong.setdefault(k, {})[i] = f'bytes at {o}'
+          break
+  return wrong, refused
+
+
+def _check_hole_owner_down(ctx, owner, files, hole, size):
+  """Kill node `owner`, read the holes of `files` on the others, bring it
+  back and read them on every node. While it is down its stand-in cannot tell
+  a hole from a page it was never sent, so EIO is a right answer then (rc 63);
+  other bytes than zeros never are."""
+  n = len(ctx.hosts)
+  ctx.cl.kill_runtime(ctx.hosts[owner])
+  wrong, refused = _cut_bytes_seen(ctx, [i for i in range(n) if i != owner],
+                                   files, hole, size)
+  ctx.metrics['files_refused_owner_down'] = len(refused)
+  if refused:
+    ctx.note(f'owner down, refused: {list(refused.items())[:2]}')
+  ctx.check(not wrong, f'owner down, not a hole any more: {wrong}')
+  odd = {k: v for k, v in refused.items()
+         if any('EIO' not in w for w in v.values())}
+  ctx.check(not odd, f'owner down, refused with something but EIO: {odd}')
+  _restart_node(ctx, owner)
+  wrong, refused = _cut_bytes_seen(ctx, range(n), files, hole, size)
+  ctx.check(not wrong and not refused,
+            f'owner back: wrong {wrong}, refused {refused}')
 
 
 def _restart_node(ctx, i):
@@ -2293,15 +2324,32 @@ def _cut_with_holder_down(ctx, restart_owner):
     _restart_node(ctx, owner)
   _restart_node(ctx, holder)
   hole, size = (keep, tail), tail + keep
-  bad = _cut_bytes_seen(ctx, range(n), files, hole, size)
+  wrong, refused = _cut_bytes_seen(ctx, range(n), files, hole, size)
   ctx.note(f'{len(mine)} of {len(files)} files have the page at node {owner}')
-  ctx.check(not bad, f'cut bytes are back, seed: nodes {bad}')
+  ctx.check(not wrong and not refused,
+            f'cut bytes are back: wrong {wrong}, refused {refused}')
   time.sleep(30)  # the owner brings the stale copies up to date meanwhile
-  ctx.cl.kill_runtime(ctx.hosts[owner])
-  bad = _cut_bytes_seen(ctx, [i for i in range(n) if i != owner], mine, hole,
-                        size)
-  ctx.check(not bad, 'cut bytes are back from the stand-in, seed: nodes '
-                     f'{bad}')
+  _check_hole_owner_down(ctx, owner, mine, hole, size)
+
+
+@test('hole_owner_down', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_hole_owner_down(ctx):
+  """A hole that never had bytes, read while its page's owner is down."""
+  n, keep, tail = len(ctx.hosts), 64 * 1024, 2 * MiB + 512 * 1024
+  files = []
+  for k in range(1, 41):
+    p = ctx.p(f'hole_{k}')
+    h = ctx.ok(0, 'open', path=p, flags='wc')
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=keep, seed=k)
+    ctx.ok(0, 'fpwrite', h=h, off=tail, length=keep, seed=k)
+    ctx.ok(0, 'fsync', h=h)
+    ctx.ok(0, 'close', h=h)
+    if page_owner(ctx.ok(0, 'stat', path=p)['ino'], 1, n) == n - 2:
+      files.append((k, p))
+  ctx.check(files, 'no hole is owned by the node before the last one')
+  time.sleep(10)
+  _check_hole_owner_down(ctx, n - 2, files, (keep, tail), tail + keep)
 
 
 @test('cut_page_stays_cut', 'fault', min_nodes=3, redeploy_after=True,
