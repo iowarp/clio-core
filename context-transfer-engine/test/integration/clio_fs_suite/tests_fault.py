@@ -558,6 +558,51 @@ def t_fsync_after_owner_kill(ctx):
   ctx.check(v['ok'], f'file fsynced after the rejoin: {v}')
 
 
+@test('fsync_nospace_then_owner_lost', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1800)
+def t_fsync_nospace_then_owner_lost(ctx):
+  """#1717: a node dies with bytes node0 has not synced, and node0's next
+  fsync fails with ENOSPC. That one does not say the bytes are gone, so the
+  fsync after it, with room again, must: EIO, or every byte reads back."""
+  import errno
+  n = len(ctx.hosts)
+  vh = ctx.hosts[n - 1]
+  size = 32 * MiB  # 1 MiB pages: every node owns some
+  path = ctx.p('nospace')
+  h = ctx.ok(0, 'open', path=path, flags='wct')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=21, timeout=600)
+  ctx.ok(0, 'push_dirty', h=h, timeout=600)
+  ctx.cl.kill_fuse(vh)
+  ctx.cl.kill_runtime(vh)
+  ctx.cl.fail_syncs_nospace(ctx.hosts[0], True)
+  full = ctx.call(0, 'fsync', h=h, timeout=600)
+  ctx.cl.fail_syncs_nospace(ctx.hosts[0], False)
+  r = ctx.call(0, 'fsync', h=h, timeout=600)
+  synced = bool(r.get('ok'))
+  ctx.metrics['fsync'] = 'ok' if synced else r.get('err')
+  ctx.cl.start_runtime(vh)
+  ctx.check(ctx.cl.runtime_up(vh), f'{vh} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
+  ctx.cl.agents.pop(vh, None)
+  time.sleep(2)
+  ctx.check(full.get('errno') == errno.ENOSPC,
+            f'fsync on a full store: {full}; expected ENOSPC')
+  ctx.check(synced or r.get('errno') == errno.EIO,
+            f'fsync after node{n - 1} died: {r.get("err")}; expected EIO')
+  if synced:
+    v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=21,
+               timeout=600)
+    ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
+                       f'unsynced pages, and they are gone: {v}')
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=23, timeout=600)
+  ctx.ok(0, 'fsync', h=h, timeout=600)
+  ctx.ok(0, 'close', h=h)
+  v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=23,
+             timeout=600)
+  ctx.check(v['ok'], f'file rewritten and fsynced after the rejoin: {v}')
+
+
 @test('fsync_after_page_owner_restarted', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1800)
 def t_fsync_after_owner_restart(ctx):
