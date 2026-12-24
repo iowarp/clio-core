@@ -93,6 +93,7 @@ void Runtime::SettleBlobWriteLocked(TableBlockSlot &slot,
     // next commit writes a full image, which covers them.
     slot.blob_image_due_ = true;
     slot.persist_dirty_ = true;  // the next commit retries
+    flush_owed_.insert(TableBlockKey{slot.blk_.dir_, slot.blk_.index_});
     return;
   }
   if (blob.bytes_.empty()) return;  // nothing was planned
