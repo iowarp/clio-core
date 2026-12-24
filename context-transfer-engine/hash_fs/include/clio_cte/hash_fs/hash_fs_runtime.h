@@ -2047,6 +2047,17 @@ class Runtime : public clio::run::Container {
    * @param attr the attributes the home returned
    */
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
+  /**
+   * Give a file its size back after a shrink that could not be stored. No page
+   * has been cut then, so the file is as it was.
+   * @param fi the inode
+   * @param id its id (for the log)
+   * @param size the size recorded before
+   * @param resp gets the attributes
+   */
+  clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
+                                   clio::run::u64 id, clio::run::u64 size,
+                                   FsResp &resp);
   /** Set an inode's logical size and trim its pages. */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
