@@ -720,9 +720,11 @@ void Runtime::DropHomeBlocksAfterFailover() {
     for (auto it = inodes_.begin(); it != inodes_.end();) {
       const InodeState &fi = *it->second;
       if (it->first == root || fi.open_count_ != 0 || fi.dirty_ ||
-          inode_dirty_.count(it->first) != 0) {
-        // Stays (a handle or a change needs it), but takes over what the
-        // stand-in changed before it is used again (RefreshStandInInode).
+          it->second.use_count() != 1 || inode_dirty_.count(it->first) != 0) {
+        // Stays (a handle, a change or an operation under way needs it: what
+        // is changed in an inode no longer listed is lost), but takes over
+        // what the stand-in changed before it is used again
+        // (RefreshStandInInode).
         it->second->peer_loss_ = kUnverified;
         ++ino_kept;
         ++it;

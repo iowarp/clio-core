@@ -544,6 +544,10 @@ class Runtime : public clio::run::Container {
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
     bool truncating_ = false;  ///< a truncate runs; the next one waits
+    /** Size changes under way that the inode does not show yet (HoldSize). */
+    clio::run::u32 size_changes_ = 0;
+    /** Its size is being replaced by another container's; changes wait. */
+    bool size_replacing_ = false;
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
     /** Loaded from its record: who caches it is unknown (the home restarted
@@ -2371,6 +2375,18 @@ class Runtime : public clio::run::Container {
    * @param resp gets the return code and the attributes
    */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /**
+   * Announce a change of a file's size, before the stream is changed. A
+   * refresh from another container's record waits for its end, which must
+   * come once the change shows in the inode (dirty_, times): setting the size
+   * in between would undo a change that is then acknowledged. Waits itself
+   * while a refresh is setting the size.
+   * @param fi the inode
+   * @param hold receives the announcement, which ends when it is released
+   *        (meta_mu_ not held)
+   */
+  clio::run::TaskResume HoldSize(std::shared_ptr<InodeState> fi,
+                                 std::shared_ptr<InodeState> *hold);
   /** InodeTruncate's work. The caller has set fi->truncating_. */
   clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
                                      const FsReq &req, FsResp &resp);
@@ -2922,28 +2938,38 @@ class Runtime : public clio::run::Container {
    * @param change whether the caller may change the inode: that of "/" is
    *        otherwise served although a live container did not say whether it
    *        holds a newer record (LoadNewestRecord)
+   * @param held if not null, receives the inode, or null if there is none. It
+   *        stays resident while the caller keeps this pointer: looked up
+   *        again without it, another task may have dropped it meanwhile to
+   *        load it anew, which looks like "no such inode". Only a removal of
+   *        the inode takes it out then.
    */
-  clio::run::TaskResume EnsureInode(clio::run::u64 packed, int *err = nullptr,
-                                    bool change = false);
+  clio::run::TaskResume EnsureInode(
+      clio::run::u64 packed, int *err = nullptr, bool change = false,
+      std::shared_ptr<InodeState> *held = nullptr);
   /**
    * EnsureInode: wait until no other task loads or refreshes this inode.
    * @param packed inode id
    * @param turn receives the caller's turn, which it must end (erase it from
    *        inode_turns_ and store its result); null if there is nothing left
    *        to do: the inode is resident and current, or \a rc is set
+   * @param held receives the inode if it is resident and current
    * @param rc receives 0, or the error of the load waited for
    */
   clio::run::TaskResume TakeInodeTurn(clio::run::u64 packed,
                                       std::shared_ptr<std::atomic<int>> *turn,
+                                      std::shared_ptr<InodeState> *held,
                                       int &rc);
   /**
    * EnsureInode, in the caller's turn: load the inode, or refresh a stale one.
    * @param packed inode id
    * @param err see EnsureInode
    * @param change see EnsureInode
+   * @param held see EnsureInode; not null
    */
   clio::run::TaskResume LoadOrRefreshInode(clio::run::u64 packed, int *err,
-                                           bool change);
+                                           bool change,
+                                           std::shared_ptr<InodeState> *held);
   /**
    * EnsureInode: the newest record of an inode this container serves. Unless
    * the inode was evicted here cleanly in this membership epoch, every live

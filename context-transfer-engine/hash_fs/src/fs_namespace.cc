@@ -417,10 +417,13 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   int load_err = 0;
-  // Lazily loaded after a restart.
+  // Lazily loaded after a restart. Held until the operation ends, so that
+  // what looks it up below finds it.
+  std::shared_ptr<InodeState> held;
   CLIO_CO_AWAIT(EnsureInode(
-      req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen));
-  if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
+      req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen,
+      &held));
+  if (held == nullptr && InodeOwner(req.id_) != container_id_) {
     // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
     // this container owns, so "no such inode" here would be a guess. The
     // sender holds the owner dead: have this node look too (#1642).
@@ -795,6 +798,8 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSet,
@@ -814,6 +819,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
   }
+  size_hold.reset();
   if (new_size < old_size) {
     // A shrink reaches every copy of the inode before any page is cut. A
     // writer whose pages land inside its copy's size acks without a size

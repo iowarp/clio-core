@@ -857,14 +857,14 @@ clio::run::TaskResume Runtime::StatInodeOnce(clio::run::u64 packed,
   if (home == container_id_) {
     int load_err = 0;
     const clio::run::u64 ei_t0 = SteadyMs();
-    CLIO_CO_AWAIT(EnsureInode(packed, &load_err));
+    std::shared_ptr<InodeState> fi;
+    CLIO_CO_AWAIT(EnsureInode(packed, &load_err, /*change=*/false, &fi));
     if (SteadyMs() - ei_t0 >= 2000) {
       HLOG(kWarning, "filesystem: loading inode {} here (its {} home {}) took "
            "{} ms (rc {})", packed,
            InodeHome(packed) == container_id_ ? "natural" : "stand-in for",
            InodeHome(packed), SteadyMs() - ei_t0, load_err);
     }
-    std::shared_ptr<InodeState> fi = FindInode(packed);
     if (fi == nullptr || load_err != 0) {
       // A record that could not be read is not a missing inode (#1166).
       resp.rc_ = load_err != 0 ? static_cast<clio::run::u32>(load_err) : ENOENT;
@@ -1371,17 +1371,25 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
   clio::run::u64 size = 0;
   clio::run::u32 writer = kNoRecWriter;
   bool fresh = false, unwritten = false;
+  std::shared_ptr<InodeState> held;
   bool newer = found && DecodeInodeRecord(rec, &now, &size, &writer, &fresh);
   now.tag_id_ = FsUnpack(packed);  // not in the record
-  {
-    std::lock_guard<std::mutex> g(meta_mu_);
-    auto it = inodes_.find(packed);
-    if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
-      CLIO_CO_RETURN;  // another task did it
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      auto it = inodes_.find(packed);
+      if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
+        CLIO_CO_RETURN;  // another task did it
+      }
+      held = it->second;
+      if (held->size_changes_ == 0) {
+        newer = newer && now.ctime_ > held->ctime_;
+        unwritten = held->dirty_ || inode_dirty_.count(packed) != 0;
+        held->size_replacing_ = newer;
+        break;
+      }
     }
-    const InodeState &fi = *it->second;
-    newer = newer && now.ctime_ > fi.ctime_;
-    unwritten = fi.dirty_ || inode_dirty_.count(packed) != 0;
+    CLIO_CO_AWAIT(clio::run::yield(kInodeTurnPollUs));  // see HoldSize
   }
   if (newer) {
     // Before the attributes: until then the inode still counts as stale, so
@@ -1390,6 +1398,10 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
     const bool foreign = IsForeignRecord(packed, rec, writer);
     CLIO_CO_AWAIT(
         ReconcileStreamSize(now, size, foreign && !unwritten, fresh, rc));
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      held->size_replacing_ = false;
+    }
     if (rc != 0) CLIO_CO_RETURN;  // still stale: the next use tries again
     if (foreign) NoteReconciled(packed, rec);
   }
@@ -1403,6 +1415,28 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
     if (newer && now.ctime_ > fi.ctime_) TakeNewerAttrsLocked(now, &fi);
     fi.peer_loss_ = verified ? loss : kUnverified;
   }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::HoldSize(std::shared_ptr<InodeState> fi,
+                                        std::shared_ptr<InodeState> *hold) {
+  CLIO_TASK_BODY_BEGIN
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (!fi->size_replacing_) {
+        fi->size_changes_++;
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kInodeTurnPollUs));
+  }
+  // Released on every way out, the coroutine's destruction included.
+  hold->reset(fi.get(), [this, fi](InodeState *s) {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    s->size_changes_--;
+  });
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1496,10 +1530,15 @@ clio::run::TaskResume Runtime::ReconcileStreamSize(const Inode &ino,
 }
 
 clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
-                                           bool change) {
+                                           bool change,
+                                           std::shared_ptr<InodeState> *held) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
+  std::shared_ptr<InodeState> unused;
+  if (held == nullptr) held = &unused;
+  held->reset();
   if (packed == 0 || InodeOwner(packed) != container_id_ || IsDying(packed)) {
+    *held = FindInode(packed);  // not loaded, but it may still be here
     CLIO_CO_RETURN;
   }
   bool stale = false;
@@ -1509,7 +1548,10 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
     if (it != inodes_.end()) {
       stale = StaleStandInLocked(packed, *it->second);
       it->second->last_use_ms_ = SteadyMs();  // the home cache's LRU
-      if (!stale) CLIO_CO_RETURN;
+      if (!stale) {
+        *held = it->second;
+        CLIO_CO_RETURN;
+      }
     }
   }
   // One task at a time refreshes or loads an inode. A second one could count
@@ -1520,13 +1562,13 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
   int lrc = 0;
   std::shared_ptr<std::atomic<int>> turn;
   if (packed != FsPack(FsRootId())) {
-    CLIO_CO_AWAIT(TakeInodeTurn(packed, &turn, lrc));
+    CLIO_CO_AWAIT(TakeInodeTurn(packed, &turn, held, lrc));
     if (turn == nullptr) {
       if (err != nullptr) *err = lrc;
       CLIO_CO_RETURN;
     }
   }
-  CLIO_CO_AWAIT(LoadOrRefreshInode(packed, &lrc, change));
+  CLIO_CO_AWAIT(LoadOrRefreshInode(packed, &lrc, change, held));
   if (turn != nullptr) {
     std::lock_guard<std::mutex> g(meta_mu_);
     inode_turns_.erase(packed);
@@ -1538,7 +1580,8 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
 }
 
 clio::run::TaskResume Runtime::TakeInodeTurn(
-    clio::run::u64 packed, std::shared_ptr<std::atomic<int>> *turn, int &rc) {
+    clio::run::u64 packed, std::shared_ptr<std::atomic<int>> *turn,
+    std::shared_ptr<InodeState> *held, int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   while (true) {
@@ -1547,6 +1590,7 @@ clio::run::TaskResume Runtime::TakeInodeTurn(
       std::lock_guard<std::mutex> g(meta_mu_);
       auto it = inodes_.find(packed);
       if (it != inodes_.end() && !StaleStandInLocked(packed, *it->second)) {
+        *held = it->second;
         CLIO_CO_RETURN;  // another task loaded it meanwhile
       }
       auto [tit, mine] = inode_turns_.try_emplace(packed);
@@ -1568,8 +1612,9 @@ clio::run::TaskResume Runtime::TakeInodeTurn(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
-                                                  int *err, bool change) {
+clio::run::TaskResume Runtime::LoadOrRefreshInode(
+    clio::run::u64 packed, int *err, bool change,
+    std::shared_ptr<InodeState> *held) {
   CLIO_TASK_BODY_BEGIN
   bool stale = false;
   {
@@ -1578,7 +1623,10 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
     auto it = inodes_.find(packed);
     if (it != inodes_.end()) {
       stale = StaleStandInLocked(packed, *it->second);
-      if (!stale) CLIO_CO_RETURN;
+      if (!stale) {
+        *held = it->second;
+        CLIO_CO_RETURN;
+      }
     }
   }
   if (stale) {
@@ -1586,7 +1634,9 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
     int rrc = 0;
     CLIO_CO_AWAIT(RefreshStandInInode(packed, change, rrc));
     if (rrc != 0 && err != nullptr) *err = rrc;
-    if (rrc != 0 || FindInode(packed) != nullptr) CLIO_CO_RETURN;
+    if (rrc != 0) CLIO_CO_RETURN;
+    *held = FindInode(packed);
+    if (*held != nullptr) CLIO_CO_RETURN;
   }
   {
     bool ready = false;
@@ -1617,6 +1667,7 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
       int mrc = 0;
       CLIO_CO_AWAIT(MaterializeRoot(mrc));
       if (mrc != 0 && err != nullptr) *err = mrc;
+      if (mrc == 0) *held = FindInode(packed);
       CLIO_CO_RETURN;
     }
     // Serving a dead home's inode: its record is in that node's CTE, not
@@ -1661,7 +1712,8 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
   fi->last_use_ms_ = SteadyMs();
   fi->peer_loss_ = verified ? loss : kUnverified;
   TakeLeases(&left_inode_leases_, packed, &fi->holder_lease_ms_);
-  inodes_.emplace(packed, fi);  // a racing loader may have won: keep it
+  // A racing loader may have won: keep its copy.
+  *held = inodes_.emplace(packed, fi).first->second;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1688,8 +1740,8 @@ clio::run::TaskResume Runtime::CheckVolumeFlags(bool &ok) {
   const clio::run::u64 root = FsPack(FsRootId());
   if (InodeHome(root) != container_id_) CLIO_CO_RETURN;
   int err = 0;
-  CLIO_CO_AWAIT(EnsureInode(root, &err));
-  std::shared_ptr<InodeState> fi = FindInode(root);
+  std::shared_ptr<InodeState> fi;
+  CLIO_CO_AWAIT(EnsureInode(root, &err, /*change=*/false, &fi));
   if (fi == nullptr) {
     // Unreadable (it says why): a volume that cannot be checked is not
     // served, since its names may be keyed differently.

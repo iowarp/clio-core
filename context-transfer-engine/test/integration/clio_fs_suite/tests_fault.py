@@ -11,6 +11,7 @@ What a persistent, reliable deployment must guarantee (and what is checked):
 Each test leaves the cluster redeployed from scratch (redeploy_after).
 """
 
+import hashlib
 import os
 import random
 import re
@@ -2266,6 +2267,53 @@ def t_standin_reloads_in_use(ctx):
              f'failed: {len(bad)}')
     ctx.check(not bad, f'{kind} failed: {bad[:5]}')
   _bring_back(ctx, victim)
+
+
+@test('fsync_while_inodes_reload', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_fsync_while_inodes_reload(ctx):
+  """As standin_reloads_in_use, for file sizes: while the stand-in reloads
+  the inodes it serves between any two uses, every node appends to files of
+  its own and fsyncs. No operation may fail, no stat may miss what was
+  fsynced, and all of it must be there once the home has returned: a size
+  change or fsync that met a reload was lost (#1678)."""
+  blk, n = 4096, len(ctx.hosts)
+  victim = n - 1
+  files = [p for _, p in _files_homed_on(ctx, victim, want=4 * victim)]
+  files = files[:4 * victim]
+  _take_down(ctx, victim)
+  time.sleep(45)  # declared dead; its stand-in serves these files
+  try:
+    for h in ctx.hosts[:victim]:
+      ctx.cl.keep_losing_peers(h, True)
+    outs = parallel(
+        lambda i: ctx.ok(i, 'grow_and_fsync', own=files[4 * i:4 * i + 4],
+                         others=files, secs=40, blk=blk, timeout=240),
+        list(range(victim)))
+  finally:
+    for h in ctx.hosts[:victim]:
+      ctx.cl.keep_losing_peers(h, False)
+  for o in outs:
+    if isinstance(o, Exception):
+      raise o
+  synced = {p: k for o in outs for p, k in o['synced'].items()}
+  errs = sorted(e for o in outs for e in o['errs'])
+  ctx.note(f'{sum(synced.values())} fsyncs, {sum(o["stats"] for o in outs)} '
+           f'stats, {len(errs)} errors')
+  _bring_back(ctx, victim)
+  short = []
+  for p, k in synced.items():
+    want = hashlib.sha256()
+    for b in range(k):
+      want.update(bytes([b % 251 + 1]) * blk)
+    got = _sh_until(ctx, victim, f"bash -c 'stat -c %s {p} && head -c "
+                    f"{k * blk} {p} | sha256sum'", 'read back').split()
+    if int(got[0]) < k * blk or got[1] != want.hexdigest():
+      short.append([os.path.basename(p), int(got[0]), k * blk])
+  ctx.check(not errs, f'{len(errs)} operations failed or saw too little: '
+                      f'{errs[:5]}')
+  ctx.check(not short, f'{len(short)} of {len(synced)} files lost fsynced '
+                       f'bytes (name, size, fsynced): {short[:5]}')
 
 
 @test('second_node_dies_in_outage', 'fault', min_nodes=4,

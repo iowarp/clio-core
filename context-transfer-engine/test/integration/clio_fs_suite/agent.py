@@ -1482,6 +1482,57 @@ print(json.dumps({'bad': bad}))
       th.join()
     return out
 
+  def op_grow_and_fsync(self, own, others, secs, blk=4096):
+    """For `secs`: one thread per path in `own` appends a block and fsyncs,
+    over and over, while other threads stat `own` and `others`. Block k is
+    filled with byte k % 251 + 1. Returns the blocks each own file had at its
+    last fsync, the number of stats, and every error or stat below what this
+    node had fsynced before: [wall time, what, path, detail]."""
+    synced, errs = {p: 0 for p in own}, []
+    lock, stop_at = threading.Lock(), time.time() + secs
+    stats = [0]
+
+    def note(t0, what, path, detail):
+      with lock:
+        errs.append([t0, what, os.path.basename(path), detail])
+
+    def grow(path):
+      fd = os.open(path, os.O_WRONLY)
+      try:
+        k = 0
+        while time.time() < stop_at:
+          t0 = time.time()
+          os.pwrite(fd, bytes([k % 251 + 1]) * blk, k * blk)
+          os.fsync(fd)
+          k += 1
+          synced[path] = k
+      except OSError as e:
+        note(t0, 'write or fsync', path, str(e))
+      finally:
+        os.close(fd)
+
+    def look(paths):
+      while time.time() < stop_at:
+        for p in paths:
+          t0, least = time.time(), synced.get(p, 0) * blk
+          try:
+            size = os.stat(p).st_size
+            if size < least:
+              note(t0, 'stat', p, f'{size} bytes, {least} fsynced')
+          except OSError as e:
+            note(t0, 'stat', p, str(e))
+          stats[0] += 1
+        time.sleep(0.001)
+
+    ths = [threading.Thread(target=grow, args=(p,), daemon=True) for p in own]
+    ths += [threading.Thread(target=look, args=(ps,), daemon=True)
+            for ps in (own, own, others)]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return {'synced': synced, 'stats': stats[0], 'errs': errs}
+
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.
 
