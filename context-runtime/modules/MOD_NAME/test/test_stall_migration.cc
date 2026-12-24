@@ -357,6 +357,44 @@ TEST_CASE("stall_after_park_does_not_strand_completion", "[stall][event]") {
 }
 
 //==============================================================================
+// An await right after a rescue must not lose its wakeup
+//
+// The rescue gives a worker's event queue to another one while the worker may
+// still run a task. That task then awaits a subtask on one thread while the
+// completion is handled on another: between the task's check that the subtask
+// is not done and its note of what it waits for, the completion found nobody
+// waiting and the task slept for good (a restarted node never finished
+// creating its filesystem pool).
+//==============================================================================
+
+TEST_CASE("await_after_queue_handover_wakes", "[stall][handover]") {
+  StallFixture fixture;
+  clio::run::PoolId pool_id;
+  REQUIRE(fixture.createContainer(kStallPoolId, pool_id));
+  clio::run::MOD_NAME::Client client(pool_id);
+
+  constexpr int kTasks = 2;
+  constexpr clio::run::u32 kRounds = 200;
+  std::vector<clio::run::Future<clio::run::MOD_NAME::CustomTask>> tasks;
+  for (int i = 0; i < kTasks; ++i) {
+    tasks.push_back(client.AsyncCustom(clio::run::PoolQuery::Local(),
+                                       "handover", kRounds, 0));
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t asleep = WaitAllBounded(tasks, 2 * kDropDeadlineMs);
+  INFO("tasks that never woke: " + std::to_string(asleep) + " of " +
+       std::to_string(kTasks) + " after " +
+       std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count()) +
+       " ms");
+  REQUIRE(asleep == 0);
+  int hits = 0;
+  for (auto &task : tasks) hits += std::stoi(task->data_.str());
+  INFO("completions handled in the gap: " + std::to_string(hits));
+  REQUIRE(hits > 0);  // otherwise this run proves nothing
+}
+
+//==============================================================================
 // TEST 3 — a BLOCKING stall must be rescued too, not just a spinning one
 //
 // #781's premise was a blocking syscall inside a coroutine that never yields,
