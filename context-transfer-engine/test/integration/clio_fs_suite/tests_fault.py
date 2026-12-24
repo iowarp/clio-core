@@ -2279,8 +2279,13 @@ def t_emptied_before_it_knows(ctx):
     finally:
       cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
     ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
-    said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/{h}.runtime.log '
-                 f'| grep -c "has no record of the volume"')[1].strip()
+    # It says so only once the node that is down counts as dead.
+    said, t0 = '0', time.time()
+    while said == '0' and time.time() - t0 < 40:
+      time.sleep(1)
+      said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/'
+                   f'{h}.runtime.log '
+                   f'| grep -c "has no record of the volume"')[1].strip()
     if said != '0':
       unchecked += 1
       errs = [str(r.get('err')) for r in (
