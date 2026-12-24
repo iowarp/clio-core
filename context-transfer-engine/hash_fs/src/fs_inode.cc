@@ -656,7 +656,8 @@ void Runtime::FinishInodeWorkLocked(const FsInodeWork &w, int src,
   }
 }
 
-clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
+clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since,
+                                           clio::run::u64 only) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
   std::unordered_set<clio::run::u64> failed;  // tried this call; stay dirty
@@ -679,12 +680,16 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       if (first_scan) {
         upto = dirty_seq_;
         CaptureStoringLocked(since, upto, &owed);  // before this takes any
+        if (only != 0) {
+          std::erase_if(owed,
+                        [only](const auto &o) { return o.first != only; });
+        }
         first_scan = false;
       }
       for (auto it = inode_dirty_.begin(); it != inode_dirty_.end();) {
         const clio::run::u64 packed = *it;
-        if (failed.count(packed) != 0) {
-          ++it;  // a later flush retries it
+        if (failed.count(packed) != 0 || (only != 0 && packed != only)) {
+          ++it;  // a later flush stores it
           continue;
         }
         if (since != 0 && !DirtiedAfterLocked(packed, since)) {
@@ -1145,7 +1150,10 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   {
     bool ready = false;
     CLIO_CO_AWAIT(AwaitCteReady(ready));
-    if (!ready) CLIO_CO_RETURN;
+    if (!ready) {
+      if (err != nullptr) *err = EIO;  // not looked for: not "no such inode"
+      CLIO_CO_RETURN;
+    }
   }
   const clio::cte::core::TagId tag = FsUnpack(packed);
   std::string rec;

@@ -1151,7 +1151,7 @@ clio::run::TaskResume Runtime::StoreDeferredRecord(clio::run::u64 packed,
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     auto it = inodes_.find(packed);
-    if (it == inodes_.end()) CLIO_CO_RETURN;  // removed: nothing to keep
+    if (it == inodes_.end()) CLIO_CO_RETURN;  // the caller looks why
     InodeState &fi = *it->second;
     tag = fi.tag_id_;
     if (fi.dirty_) {
@@ -1164,7 +1164,7 @@ clio::run::TaskResume Runtime::StoreDeferredRecord(clio::run::u64 packed,
     if (sit != inode_dirty_seq_.end()) since = sit->second;
   }
   if (since != 0) {
-    CLIO_CO_AWAIT(FlushInodes(&rc, since - 1));
+    CLIO_CO_AWAIT(FlushInodes(&rc, since - 1, packed));
   }
   if (rc == 0) {
     clio::run::u32 src = 0;
@@ -1176,9 +1176,49 @@ clio::run::TaskResume Runtime::StoreDeferredRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::InodeIsGone(clio::run::u64 packed) {
+  return IsDying(packed) ||
+         (FindInode(packed) == nullptr && InodeOwner(packed) == container_id_);
+}
+
+clio::run::TaskResume Runtime::SyncInodeSize(
+    clio::run::shared_ptr<AdvanceSizeTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 packed = task->tag_packed_;
+  for (int attempt = 0; attempt <= kAdvanceRetries; ++attempt) {
+    bool at_home = false;
+    CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+    if (!at_home) CLIO_CO_RETURN;  // answered by the serving container
+    int rc = 0;
+    CLIO_CO_AWAIT(EnsureInode(packed, &rc));
+    const bool loaded = FindInode(packed) != nullptr;
+    if (rc == 0 && !loaded && InodeIsGone(packed)) {
+      task->return_code_ = 0;  // removed: there is nothing to keep
+      CLIO_CO_RETURN;
+    }
+    if (rc == 0 && loaded) {
+      CLIO_CO_AWAIT(StoreDeferredRecord(packed, rc));
+    }
+    if (InodeOwner(packed) == container_id_ && (rc != 0 || loaded)) {
+      task->return_code_ = static_cast<clio::run::u32>(rc);
+      CLIO_CO_RETURN;
+    }
+    HLOG(kWarning, "filesystem: inode {} is served elsewhere since its fsync "
+         "began; asking there (attempt {})", packed, attempt + 1);
+    CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
+  }
+  task->return_code_ = EIO;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AdvanceSize(
     clio::run::shared_ptr<AdvanceSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->reserve_ == AdvanceSizeTask::kSync) {
+    CLIO_CO_AWAIT(SyncInodeSize(task));
+    CLIO_CO_RETURN;
+  }
   {
     bool at_home = false;
     CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
@@ -1187,16 +1227,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
   const clio::run::u64 adv_t0 = AdvNowUs();
-  int load_err = 0;
-  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_, &load_err));
-  if (task->reserve_ == AdvanceSizeTask::kSync) {
-    int src = load_err;
-    if (src == 0) {
-      CLIO_CO_AWAIT(StoreDeferredRecord(task->tag_packed_, src));
-    }
-    task->return_code_ = static_cast<clio::run::u32>(src);
-    CLIO_CO_RETURN;
-  }
+  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
   // Only a record this update dirties can fail it (see FlushInodes).
   const clio::run::u64 since = DirtySeq();
   std::shared_ptr<InodeState> fi = FindInode(task->tag_packed_);

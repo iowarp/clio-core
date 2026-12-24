@@ -2326,6 +2326,21 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume StoreDeferredRecord(clio::run::u64 packed, int &rc);
   /**
+   * Whether this container just looked for an inode and it is gone: being
+   * removed, or without a record while this container serves it. False when
+   * another container serves it by now.
+   * @param packed the inode; EnsureInode returned no error for it
+   */
+  bool InodeIsGone(clio::run::u64 packed);
+  /**
+   * The size step of an fsync (AdvanceSizeTask::kSync): StoreDeferredRecord
+   * at the container that serves the inode, asked again if that changes
+   * meanwhile, since what a container stores after that is not looked at.
+   * @param task the task; its return code is set
+   */
+  clio::run::TaskResume SyncInodeSize(
+      clio::run::shared_ptr<AdvanceSizeTask> &task);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
@@ -2425,9 +2440,12 @@ class Runtime : public clio::run::Container {
    *        record is another operation's change (one record stuck on a full
    *        store failed every unlink on its container, #1151, and one slow
    *        store made every Close queue behind it, #1149)
+   * @param only when not 0, the one inode to store, wait on and report: an
+   *        fsync must not fail for another file's record
    */
   clio::run::TaskResume FlushInodes(int *err = nullptr,
-                                    clio::run::u64 since = 0);
+                                    clio::run::u64 since = 0,
+                                    clio::run::u64 only = 0);
   /**
    * The current inode-dirty sequence number: every MarkInodeDirtyLocked
    * after this call stamps its inode with a larger one.
