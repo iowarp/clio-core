@@ -931,6 +931,11 @@ class Runtime : public clio::run::Container {
   /** This node's log had an id reservation when it was read. */
   std::atomic<bool> local_ids_found_{false};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
+  /** What a container's own log says about the volume's version. */
+  struct PeerVersion {
+    bool known_ = false;           ///< it answered with one this build knows
+    clio::run::u64 retry_ms_ = 0;  ///< not asked again before (SteadyMs)
+  };
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
   std::atomic<bool> volume_refused_{false};  ///< it may not
@@ -2366,11 +2371,6 @@ class Runtime : public clio::run::Container {
     kKnown,   ///< one this build knows
     kNewer,   ///< a newer one: the volume is refused
     kFailed,  ///< not read
-  };
-  /** What a container's own log says about the volume's version. */
-  struct PeerVersion {
-    bool known_ = false;           ///< it answered with one this build knows
-    clio::run::u64 retry_ms_ = 0;  ///< not asked again before (SteadyMs)
   };
   /** Test hook: with CLIO_TEST_IGNORE_LOCAL_SYS_TAGS set this node's records
    *  in LocalSysTag() are not read, as on the first start after an upgrade.
