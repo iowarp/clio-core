@@ -221,7 +221,8 @@ clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
   if (!found && InodeOwner(packed) == container_id_) {
     // The copy refused it: this home has no record, its successor does.
     clio::run::u32 from = 0;
-    CLIO_CO_AWAIT(FetchStandInRecord(packed, rec, &from));
+    bool changed = false;
+    CLIO_CO_AWAIT(FetchStandInRecord(packed, rec, &from, &changed));
     found = !rec->empty();
   }
   Inode old;
