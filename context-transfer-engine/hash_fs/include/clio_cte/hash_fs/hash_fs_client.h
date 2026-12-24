@@ -371,6 +371,16 @@ class Client : public clio::cte::core::Client {
   }
 
   /**
+   * fsync of a file's inode record: whoever serves the inode stores what it
+   * deferred, and its copies, before this completes.
+   * @param tag_packed the file's packed TagId
+   */
+  clio::run::Future<AdvanceSizeTask> AsyncSyncSize(clio::run::u64 tag_packed) {
+    return AsyncAdvanceSizeAt(clio::run::PoolQuery::Local(), tag_packed, 0,
+                              AdvanceSizeTask::kSync);
+  }
+
+  /**
    * Fire-and-forget mtime stamp (TASK_FIRE_AND_FORGET; see
    * AsyncCloseDetached): a size raise to 0, which never changes the size, so
    * only the write time reaches the inode's home. Sent for a write whose end
@@ -1050,9 +1060,10 @@ class Client : public clio::cte::core::Client {
                             std::vector<clio::run::u64> *dropped = nullptr);
 
   /**
-   * fsync(2)'s size step: fsync the size log at the file's stream home.
+   * fsync(2)'s size step: whoever serves the inode stores its record, with
+   * its copies, and syncs the size log.
    * @param tag the file's tag (null, or an id without a home: nothing to do)
-   * @return 0 or -EIO
+   * @return 0, -ENOSPC or -EIO
    */
   static int SyncFileSize(const clio::cte::core::TagId &tag);
 

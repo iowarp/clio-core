@@ -2318,6 +2318,14 @@ class Runtime : public clio::run::Container {
   /** Most lapsed copies remembered for RefetchLostCopy. */
   static constexpr size_t kCopyLapsedMax = 4096;
   /**
+   * fsync of an inode this container serves: store its record, with every
+   * copy the replication chimod keeps, if a size raise or a write time was
+   * acknowledged without it, and sync the size log (#1690).
+   * @param packed the inode
+   * @param rc 0, or the errno of the store that failed
+   */
+  clio::run::TaskResume StoreDeferredRecord(clio::run::u64 packed, int &rc);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
