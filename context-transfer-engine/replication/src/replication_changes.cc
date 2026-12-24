@@ -209,6 +209,7 @@ bool Runtime::SyncChangeLogs() {
 
 void Runtime::HoldChange(const TagId &tag, const std::string &name,
                          OwedHold *hold) {
+  NoteReconcileChange(tag, name);
   // Always: a hand-back may come before a slow operation ends, though nobody
   // held this owner dead when it began.
   if (hold->Armed() || OwnerOf(tag, name) != container_id_) return;

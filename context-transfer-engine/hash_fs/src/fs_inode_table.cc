@@ -755,6 +755,12 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
     // use (its inode record is materialized by its own home, EnsureInode).
+    // Not while its entries may be on a node that is down: an empty table
+    // would replace them for good (#1602).
+    if (MayBeElsewhere()) {
+      lrc = EHOSTDOWN;
+      CLIO_CO_RETURN;
+    }
     slot->blk_.dir_ = dir;
     slot->blk_.version_ = 1;
     slot->blk_.mtime_ = NowNs();

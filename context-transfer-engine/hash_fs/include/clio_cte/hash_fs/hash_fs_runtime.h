@@ -938,6 +938,8 @@ class Runtime : public clio::run::Container {
   std::atomic<bool> local_read_{false};
   /** This node's log had an id reservation when it was read. */
   std::atomic<bool> local_ids_found_{false};
+  /** This node lost its store (CheckEmptied). */
+  std::atomic<bool> came_back_empty_{false};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
@@ -2541,6 +2543,9 @@ class Runtime : public clio::run::Container {
    * @param had OUT whether another node had a copy
    */
   clio::run::TaskResume CheckEmptied(bool *had);
+  /** @return whether a block missing here may still exist on a node that is
+   *  down: this node lost its store and not every other node is up. */
+  bool MayBeElsewhere();
   /**
    * Read the reservation builds before #1595 kept under the named tag.
    * @param sys that tag

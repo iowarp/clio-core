@@ -758,6 +758,10 @@ clio::run::TaskResume Runtime::MultiPutBlob(
 void Runtime::HoldBatch(const clio::cte::core::MultiPutBatchView &batch,
                         std::unique_ptr<OwedHold[]> *holds) {
   *holds = std::make_unique<OwedHold[]>(batch.size());
+  for (size_t d = 0; d < batch.size(); ++d) {
+    if (!batch.RecordValid(d)) continue;
+    NoteReconcileChange(batch.descs_[d].tag_id_, batch.descs_[d].blob_name_);
+  }
   std::lock_guard<std::mutex> g(owed_->mu_);
   for (size_t d = 0; d < batch.size(); ++d) {
     if (!batch.RecordValid(d)) continue;

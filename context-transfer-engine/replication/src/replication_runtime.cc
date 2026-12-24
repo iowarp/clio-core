@@ -10,6 +10,11 @@
 
 namespace clio::cte::replication {
 
+namespace {
+/** The core's answer for a blob it does not have (GetBlobSize). */
+constexpr clio::run::u32 kBlobNotFoundRc = 1;
+}  // namespace
+
 /**
  * Chunk size for primary → replica copies. Bounds the bounce buffer for
  * arbitrarily large blobs; each chunk is one GetBlob + one replica-targeted
@@ -1110,10 +1115,17 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   }
   {
     std::lock_guard<std::mutex> lk(reconcile_mu_);
-    if (!reconciled_.insert(BlobKey(tag_id, blob_name)).second) {
+    auto it = reconciled_.emplace(BlobKey(tag_id, blob_name),
+                                  Reconcile::kOpen).first;
+    if (it->second == Reconcile::kDone || it->second == Reconcile::kAsking) {
       CLIO_CO_RETURN;  // already compared since the restart
     }
+    // A changed one is asked for this once: an older copy that comes back
+    // later must not replace what was written or deleted here.
+    it->second = it->second == Reconcile::kChanged ? Reconcile::kDone
+                                                   : Reconcile::kAsking;
   }
+  bool answered = true;
   auto *cte = GetCoreClient();
   clio::run::u64 have = 0;
   {
@@ -1126,11 +1138,17 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    if (!ContainerAlive(c)) {
+      answered = false;
+      continue;
+    }
     auto rs = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
-    if (rs->GetReturnCode() != 0) continue;
+    if (rs->GetReturnCode() != 0) {
+      if (rs->GetReturnCode() != kBlobNotFoundRc) answered = false;
+      continue;
+    }
     const clio::run::u64 theirs = rs->size_ - rs->lost_bytes_;
     if (theirs <= have) continue;
     HLOG(kWarning, "replication: {}.{}/{} holds {} byte(s) after the restart "
@@ -1140,8 +1158,30 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
     CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs));
     healed = true;
   }
+  EndReconcile(BlobKey(tag_id, blob_name), answered || healed);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::EndReconcile(const std::string &key, bool answered) {
+  std::lock_guard<std::mutex> lk(reconcile_mu_);
+  Reconcile &state = reconciled_[key];
+  if (state != Reconcile::kAsking) return;  // changed here meanwhile
+  state = answered ? Reconcile::kDone : Reconcile::kOpen;
+}
+
+void Runtime::NoteReconcileChange(const TagId &tag_id,
+                                  const std::string &blob_name) {
+  if (!is_restart_ || config_.remote_copies_ <= 0 ||
+      OwnerOf(tag_id, blob_name) != container_id_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(reconcile_mu_);
+  auto ins = reconciled_.emplace(BlobKey(tag_id, blob_name),
+                                 Reconcile::kChanged);
+  if (!ins.second && ins.first->second != Reconcile::kChanged) {
+    ins.first->second = Reconcile::kDone;
+  }
 }
 
 clio::run::TaskResume Runtime::GetBlobSize(

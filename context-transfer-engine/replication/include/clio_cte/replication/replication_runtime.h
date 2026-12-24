@@ -292,7 +292,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * persisted layout can lag its remote copy after a SIGKILL -- the copy is
    * written through before a put is acked, the WAL may not have reached the
    * disk -- so until reconciled the primary looks complete at an old size
-   * and anyone sizing a copy from it builds a short one. Once per blob.
+   * and anyone sizing a copy from it builds a short one. Once per blob, and
+   * again as long as a node that may hold a copy has not answered (#1602),
+   * unless the blob was changed here in between (NoteReconcileChange).
    * @param tag_id the blob's tag
    * @param blob_name the blob's name
    * @param healed set true when the primary was re-cached from a copy
@@ -300,6 +302,21 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume ReconcilePrimaryWithRemote(const TagId &tag_id,
                                                    const std::string &blob_name,
                                                    bool &healed);
+
+  /**
+   * A blob this container owns is about to change: from now on a copy that
+   * could not be asked yet may be older, and must not be fetched back.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   */
+  void NoteReconcileChange(const TagId &tag_id, const std::string &blob_name);
+
+  /**
+   * End a comparison (ReconcilePrimaryWithRemote).
+   * @param key the blob's BlobKey
+   * @param answered whether every node that may hold a copy answered
+   */
+  void EndReconcile(const std::string &key, bool answered);
 
   /**
    * Before a primary write that starts at `write_off`: if the primary holds
@@ -931,10 +948,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
-  /** Blobs already reconciled with their remote copy since this restart
-   *  (ReconcilePrimaryWithRemote); keys from BlobKey. */
+  /** How far a blob is with its comparison after a restart. */
+  enum class Reconcile : clio::run::u8 {
+    kAsking,   ///< being compared
+    kOpen,     ///< a node that may hold a copy has not answered: ask again
+    kChanged,  ///< changed here before it was compared: ask once at most
+    kDone,     ///< compared, or changed since a node did not answer
+  };
+  /** Blobs read or changed since this restart, for
+   *  ReconcilePrimaryWithRemote; keys from BlobKey. */
   std::mutex reconcile_mu_;
-  std::unordered_set<std::string> reconciled_;
+  std::unordered_map<std::string, Reconcile> reconciled_;
 };
 
 }  // namespace clio::cte::replication

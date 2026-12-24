@@ -221,6 +221,7 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
     }
     *had = emptied;
     if (emptied) {
+      came_back_empty_.store(true);
       HLOG(kError, "filesystem: container {} came back with an empty store, "
            "but was part of this volume before. The copies it held of other "
            "nodes' data are gone and are only made again as that data is "
@@ -233,6 +234,15 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+bool Runtime::MayBeElsewhere() {
+  if (!came_back_empty_.load()) return false;
+  const clio::run::u32 n = NumContainers();
+  for (clio::run::u32 c = 0; c < n; ++c) {
+    if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) return true;
+  }
+  return false;
 }
 
 clio::run::TaskResume Runtime::LoadSharedReservation(
