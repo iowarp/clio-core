@@ -1420,7 +1420,9 @@ print(json.dumps({'bad': bad}))
     """What a user sees while a node fails: for `secs`, `threads` threads per
     kind of metadata operation repeat it over `dirs` (each holds a file
     'old'). Returns, per kind, the count, and [start (wall time), ms, errno
-    name or '', directory] of every operation that took slow_ms or failed."""
+    name or '', directory, applied] of every operation that took slow_ms or
+    failed. applied, for a failed create or chmod: whether the file is there
+    after all, or the mode it asked for (other threads change it too)."""
     kinds = {
         'stat': lambda d, x: os.stat(f'{d}/old'),
         'list': lambda d, x: os.listdir(d),
@@ -1439,11 +1441,20 @@ print(json.dumps({'bad': bad}))
       except OSError as e:
         err = errno_mod.errorcode.get(e.errno, str(e.errno))
       ms = (time.time() - t0) * 1000.0
+      applied = ''
+      if err and kind == 'create':
+        applied = 'there' if os.path.lexists(f'{d}/{tag}_{x}') else 'not there'
+      elif err and kind == 'chmod':
+        try:
+          now = os.stat(f'{d}/old').st_mode & 0o777
+          applied = 'mode set' if now == 0o600 + x % 8 else 'mode not set'
+        except OSError:
+          applied = 'unknown'
       with lock:
         out[kind]['n'] += 1
         if ms >= slow_ms or err:
           out[kind]['slow'].append([t0, round(ms, 1), err,
-                                    os.path.basename(d)])
+                                    os.path.basename(d), applied])
       return not err
 
     def run(todo, t):

@@ -2050,6 +2050,57 @@ def t_standin_reloads_in_use(ctx):
   _bring_back(ctx, victim)
 
 
+@test('second_node_dies_in_outage', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_second_node_dies_in_outage(ctx):
+  """While one node is down and the others work in the directories it homes,
+  a second node dies that is neither its stand-in nor next to it. What the
+  stand-ins hold may be stale from then on, also within a running operation.
+  Every operation must end, and once the second death is known all of them
+  must work: each record still has a live copy (#1678)."""
+  n = len(ctx.hosts)
+  first, second = n - 1, 1  # stand-ins: node 0 and node 2
+  dirs = [ctx.p(f'sn_{k}') for k in range(16 * n)]  # homed on every node
+  _sh_until(ctx, 0, "bash -c 'for d in " + ' '.join(dirs) +
+            "; do mkdir -p $d && echo 1 > $d/old || exit 1; done'", 'setup')
+  time.sleep(10)  # copied to the stand-ins
+  _take_down(ctx, first)
+  time.sleep(45)  # declared dead; its stand-in serves its directories
+  users = [i for i in range(n) if i not in (first, second)]
+  killed = {}
+
+  def kill_second(_):
+    time.sleep(15)
+    _take_down(ctx, second)
+    killed['at'] = time.time()
+
+  outs = parallel(
+      lambda f: f[0](f[1]),
+      [(lambda i: ctx.ok(i, 'op_stalls', dirs=dirs, tag=f'n{i}', secs=120,
+                         timeout=300), i) for i in users] + [(kill_second, 0)])
+  for o in outs:
+    if isinstance(o, Exception):
+      raise o
+  known = killed['at'] + 45  # the second death is declared well before this
+  late_bad = []
+  for kind in outs[0]:
+    slow = [x for o in outs[:-1] for x in o[kind]['slow']]
+    bad = [x for x in slow if x[2]]
+    late = [x for x in slow if x[0] > known and (x[2] or x[1] > 5000)]
+    late_bad += [[kind] + x for x in late]
+    ctx.note(f'{kind}: {sum(o[kind]["n"] for o in outs[:-1])} in all, longest '
+             f'{max((x[1] for x in slow), default=0.0):.0f} ms, failed: '
+             f'{len(bad)}, of them after the second death was known: '
+             f'{sum(1 for x in late if x[2])}')
+    for x in bad[:10]:
+      ctx.note(f'{kind} failed: {x[2]} after {x[1]:.0f} ms, started '
+               f'{x[0] - killed["at"]:.1f} s after the kill, {x[4]}')
+  ctx.check(not late_bad, f'{len(late_bad)} operations failed or took over 5 s '
+                          f'after the second death was known: {late_bad[:5]}')
+  _bring_back(ctx, second)
+  _bring_back(ctx, first)
+
+
 @test('link_home_cannot_ask_peers', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1200, needs_replication=True)
 def t_link_home_cannot_ask_peers(ctx):
