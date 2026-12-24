@@ -107,6 +107,11 @@ struct ShmTransportHeader {
   // really just a stale test binary.)
   ctp::u64 abi_tag_;
 
+  // Drawn at random by ServerInit. A process that creates its ring again does
+  // so under the same name; the id tells a producer that is attached to the
+  // earlier one, which nobody reads any more (#1706).
+  ctp::u64 ring_id_;
+
   ctp::ipc::atomic<ctp::u64> connection_id_; // Next client connection id
   // The consumer writes the head and the producers the tail, so each has a
   // cache line of its own.
@@ -141,7 +146,7 @@ struct ShmTransportHeader {
   // position, slot-id order and ring-offset order can never diverge — which is
   // what lets the consumer free a slot simply by advancing xfer_id_head_.
   CTP_CROSS_FUN ShmTransportHeader()
-      : abi_tag_(0), pid_(0), tid_(0), max_capacity_(0) {
+      : abi_tag_(0), ring_id_(0), pid_(0), tid_(0), max_capacity_(0) {
     connection_id_.store(0);
     xfer_id_head_.store(0);
     xfer_id_tail_.store(0);
@@ -173,6 +178,7 @@ CTP_CROSS_FUN inline ctp::u64 ShmMpscAbiTag() {
 #if CTP_IS_HOST
 
 #include <cerrno>
+#include <random>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -297,6 +303,8 @@ class ShmMpscTransport {
     }
     hdr_ = new (backend_.data_) ShmTransportHeader();
     hdr_->abi_tag_ = ShmMpscAbiTag();
+    std::random_device rng;
+    hdr_->ring_id_ = (static_cast<ctp::u64>(rng()) << 32 | rng()) | 1;
     hdr_->pid_ = ctp::SystemInfo::GetPid();
     hdr_->tid_ = ctp::SystemInfo::GetTid();
     if (xfer_space <= sizeof(ShmTransportHeader)) {
@@ -350,6 +358,9 @@ class ShmMpscTransport {
     inited_ = true;
     return true;
   }
+
+  /** @return the id of the ring this end is attached to, 0 when none */
+  ctp::u64 GetRingId() const { return hdr_ == nullptr ? 0 : hdr_->ring_id_; }
 
   void Shutdown() {
     if (!inited_) return;

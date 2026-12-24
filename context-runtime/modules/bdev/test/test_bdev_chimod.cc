@@ -2708,6 +2708,18 @@ TEST_CASE("bdev_alloc_log_held_blocks", "[bdev][alloc_log][hold]") {
     REQUIRE(log.live(0).size() == 3);
     REQUIRE(log.live(0).back().size == 8192);
   }
+  // A small block takes, and gives back, a whole unit.
+  {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/false));
+    log.LogAlloc(0, 0, 112, 0);
+    log.LogPendingFree(0, 0, 112, 0, owner);
+    log.Append();
+    REQUIRE(log.held_bytes() == 4096);
+    log.LogFree(0, 0, 112, 0);
+    log.Append();
+    REQUIRE(log.held_bytes() == 0);
+  }
   ctp::SystemInfo::RemoveFile(path);
 }
 

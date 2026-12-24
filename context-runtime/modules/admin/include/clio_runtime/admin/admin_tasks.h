@@ -1027,6 +1027,11 @@ static constexpr int kMaxGpuDevices = 8;
  * the server's GPU queues for SendToGpu() and kernel submission.
  */
 struct ClientConnectTask : public clio::run::Task {
+  // Who connects, and the id of the response ring it reads now (#1706), so
+  // that the runtime stops writing to an earlier one. 0 = it has no ring.
+  IN clio::run::u32 client_pid_;
+  IN clio::run::u64 shm_ring_id_;
+
   // Connect response
   OUT int32_t response_;            ///< 0 = success, non-zero = error
   OUT clio::run::u64 server_generation_;  ///< Server's generation counter for restart
@@ -1069,6 +1074,8 @@ struct ClientConnectTask : public clio::run::Task {
   /** SHM default constructor */
   ClientConnectTask()
       : clio::run::Task(),
+        client_pid_(0),
+        shm_ring_id_(0),
         response_(-1),
         server_generation_(0),
         server_pid_(0),
@@ -1091,6 +1098,8 @@ struct ClientConnectTask : public clio::run::Task {
                              const clio::run::PoolId &pool_id,
                              const clio::run::PoolQuery &pool_query)
       : clio::run::Task(task_node, pool_id, pool_query, Method::kClientConnect),
+        client_pid_(0),
+        shm_ring_id_(0),
         response_(-1),
         server_generation_(0),
         server_pid_(0),
@@ -1116,6 +1125,7 @@ struct ClientConnectTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
+    ar(client_pid_, shm_ring_id_);
   }
 
   template <typename Archive>
@@ -1143,6 +1153,8 @@ struct ClientConnectTask : public clio::run::Task {
 
   void Copy(const ctp::ipc::FullPtr<ClientConnectTask> &other) {
     Task::Copy(other.template Cast<Task>());
+    client_pid_ = other->client_pid_;
+    shm_ring_id_ = other->shm_ring_id_;
     response_ = other->response_;
     server_generation_ = other->server_generation_;
     server_pid_ = other->server_pid_;

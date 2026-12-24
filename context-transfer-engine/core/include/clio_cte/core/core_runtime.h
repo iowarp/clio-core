@@ -981,6 +981,11 @@ private:
    */
   std::vector<std::string> BlobIndexNames(const TagId &tag);
   /**
+   * @param tag the tag
+   * @return true when this container holds a blob of the tag
+   */
+  bool BlobIndexHas(const TagId &tag);
+  /**
    * Tags whose absolute name matches `tag_regex` (#1336): the matcher shared
    * by TagQuery and BlobQuery. Anchored literals resolve by hash; other
    * patterns go through tag_search_.

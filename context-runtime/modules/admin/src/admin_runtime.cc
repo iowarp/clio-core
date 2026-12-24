@@ -811,6 +811,10 @@ clio::run::TaskResume Runtime::ClientConnect(clio::run::shared_ptr<ClientConnect
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
   task->response_ = 0;
   task->server_generation_ = CLIO_IPC->GetServerGeneration();
+  if (task->shm_ring_id_ != 0) {
+    clio::run::IpcManager *ipc = CLIO_IPC;
+    ipc->ForgetStaleClientRing(task->client_pid_, task->shm_ring_id_);
+  }
   task->server_pid_ = static_cast<int32_t>(getpid());
   task->worker_queues_off_ = CLIO_IPC->GetWorkerQueuesOffset();
   // issue #807: tell the client how many inbound SHM rings to shard across.

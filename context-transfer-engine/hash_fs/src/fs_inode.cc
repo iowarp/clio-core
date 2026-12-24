@@ -186,11 +186,12 @@ clio::run::PoolQuery Runtime::InodeRecQuery(clio::run::u64 packed) {
 
 clio::run::TaskResume Runtime::RecStoreAt(clio::run::u64 packed,
                                           const std::string &rec,
-                                          clio::run::PoolQuery where,
-                                          int &rc) {
+                                          clio::run::PoolQuery where, int &rc,
+                                          clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
-  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where);
+  auto p =
+      cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, flags, where);
   CLIO_CO_AWAIT(p);
   rc = static_cast<int>(p->GetReturnCode());
   CLIO_CO_RETURN;
@@ -225,9 +226,67 @@ clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
+bool Runtime::CreateHeld(const char *at) {
+  static const char *path = std::getenv("CLIO_TEST_CREATE_HOLD_FILE");
+  if (path == nullptr || *path == '\0') return false;
+  std::ifstream in(path);
+  std::string point;
+  return (in >> point) && point == at;
+}
+
+clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
+                                               std::string *rec, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 packed = FsPack(ino.tag_id_);
+  rc = kFsIdTaken;
+  bool found = false;
+  int lrc = 0;
+  CLIO_CO_AWAIT(RecLoadAt(packed, InodeRecQuery(packed), rec, &found, lrc));
+  if (lrc != 0) {
+    rc = EIO;
+    CLIO_CO_RETURN;
+  }
+  bool here = found;
+  if (!found && InodeOwner(packed) == container_id_) {
+    // A copy refused it: this home has no record, another container does.
+    clio::run::u32 from = 0;
+    bool ok = true;
+    CLIO_CO_AWAIT(FetchPeerRecord(packed, kPeerAnswerWaitMs, rec, &from, ok));
+    if (!ok) {
+      rc = EIO;  // not known whose it is
+      CLIO_CO_RETURN;
+    }
+    found = !rec->empty();
+  }
+  Inode old;
+  clio::run::u64 size = 0;
+  clio::run::u32 writer = kNoRecWriter;
+  if (found && ino.birth_ != 0 &&
+      DecodeInodeRecord(*rec, &old, &size, &writer, nullptr) &&
+      old.birth_ == ino.birth_) {
+    rc = 0;
+    HLOG(kWarning, "filesystem: the create of inode {} was sent again: its "
+         "record is kept", packed);
+    // Once more, for its copies: the home may have died before they were
+    // made. Not when it is resident: then it may be newer than what was read.
+    if (!here ||
+        (InodeOwner(packed) == container_id_ && FindInode(packed) == nullptr)) {
+      CLIO_CO_AWAIT(StoreInodeRec(packed, *rec, rc));
+    }
+    CLIO_CO_RETURN;
+  }
+  HLOG(kError, "filesystem: a new file was given id {}, which {} here: not "
+       "created under it; its creator takes another", packed,
+       found ? "a living file has" : "still has data");
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc,
+                                                 bool *kept) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  if (kept != nullptr) *kept = false;
   auto fi = std::make_shared<InodeState>();
   static_cast<Inode &>(*fi) = ino;
   if (fi->mode_ != 0xFFFFFFFFu) fi->mode_ &= 07777u;
@@ -237,7 +296,23 @@ clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
   const std::string rec =
       EncodeInodeRecord(*fi, 0, container_id_, /*fresh=*/true);
   const clio::run::u64 packed = FsPack(fi->tag_id_);
-  CLIO_CO_AWAIT(StoreInodeRec(packed, rec, rc));
+  // No birth: "/" (its home stores the record when it finds none) or an id
+  // a client made up, which may have been written to already.
+  CLIO_CO_AWAIT(StoreInodeRec(
+      packed, rec, rc,
+      ino.birth_ == 0 ? 0 : clio::cte::core::kTagXattrNewTag));
+  if (rc == static_cast<int>(clio::cte::core::kTagXattrExistsRc)) {
+    std::string old;
+    CLIO_CO_AWAIT(CheckSameCreate(ino, &old, rc));
+    if (rc == 0 && kept != nullptr) *kept = true;
+    if (rc == 0 && InodeOwner(packed) == container_id_) {
+      // Resident as it is stored, not as this attempt would have it.
+      int err = 0;
+      CLIO_CO_AWAIT(EnsureInode(packed, &err));
+      rc = err;
+    }
+    CLIO_CO_RETURN;
+  }
   if (rc != 0) {
     rc = clio::cte::core::PutRcIsNoSpace(static_cast<clio::run::u32>(rc))
              ? ENOSPC
@@ -278,9 +353,11 @@ bool Runtime::CombinedCreateOk(clio::run::u64 packed) {
 }
 
 clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
-                                               int &rc) {
+                                               int &rc, bool *kept) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  bool again = false;
+  if (kept != nullptr) *kept = false;
   if (req.id_ == 0 || InodeOwner(req.id_) != container_id_) {
     // The sender's view of who serves this id differs from ours (a node
     // just died or rejoined): a record stored here would not stay resident
@@ -295,21 +372,25 @@ clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
   ino.tag_id_ = FsUnpack(req.id_);
   ino.type_ = kFsTypeFile;
   ino.mode_ = req.mode_;
+  ino.birth_ = req.birth_;
   // Stored here (and copied to the successor by the replication chimod,
   // when one is configured) before anything is answered; this container
   // owns the id, so the inode is resident afterwards.
-  CLIO_CO_AWAIT(CreateInodeRecord(ino, rc));
+  CLIO_CO_AWAIT(CreateInodeRecord(ino, rc, &again));
+  if (kept != nullptr) *kept = again;
   if (rc != 0) CLIO_CO_RETURN;
   FsReq o;
   o.id_ = req.id_;
   o.writer_ = req.writer_;
+  while (CreateHeld("stored")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
   rc = InodeOpenLocal(o, resp);
   if (rc != 0) {
     // Not resident after all (ownership moved while the record was being
     // stored): take the record back, so "nothing was stored" holds, and
-    // let the sender use the two-step form.
+    // let the sender use the two-step form. Not one that was there already:
+    // it may have its name.
     resp = FsResp();
-    CLIO_CO_AWAIT(DiscardInodeRecord(ino.tag_id_));
+    if (!again) CLIO_CO_AWAIT(DiscardInodeRecord(ino.tag_id_));
     rc = kFsRedirect;
   }
   CLIO_CO_RETURN;
@@ -419,7 +500,8 @@ static bool InodeStoreFailArmed() {
 
 clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
                                                     const std::string &rec,
-                                                    int &rc) {
+                                                    int &rc,
+                                                    clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   TraceInodeRec("store", packed, rec, container_id_);
   if (InodeStoreFailArmed()) {
@@ -440,19 +522,19 @@ clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
   // a create's name inserter is usually not the inode's home -- is sent
   // there; stored Local it was invisible to the home (a dead home's records
   // are on its own node, #1263).
-  CLIO_CO_AWAIT(RecStoreAt(packed, rec, InodeRecQuery(packed), rc));
+  CLIO_CO_AWAIT(RecStoreAt(packed, rec, InodeRecQuery(packed), rc, flags));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::StoreInodeRec(clio::run::u64 packed,
-                                             const std::string &rec,
-                                             int &rc) {
+                                             const std::string &rec, int &rc,
+                                             clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   const unsigned long long ev_s0 = ev::Now();
   // A copy for failover, when one is configured, is the replication
   // chimod's job (it mirrors tag xattrs to the owner's successors).
-  CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, rc));
+  CLIO_CO_AWAIT(StoreInodeRecPrimary(packed, rec, rc, flags));
   ev::Span(ev::kFsInoStore, ev_s0, ev::Now());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
