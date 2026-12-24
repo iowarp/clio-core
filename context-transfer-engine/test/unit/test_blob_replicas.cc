@@ -684,6 +684,47 @@ TEST_CASE("BlobReplicas - transparent interposition on the core Put/Get",
   }
 }
 
+TEST_CASE("BlobReplicas - a shorter replacement leaves no old tail",
+          "[cte][replicas][replication][1736]") {
+  auto *client = CLIO_CTE_CLIENT;
+  REQUIRE(client != nullptr);
+  const clio::run::PoolId pool(5617, 0);
+  clio::cte::replication::Client repl(pool, clio::cte::core::kCtePoolId);
+  clio::cte::replication::ReplicationConfig params;
+  params.next_pool_id_ = clio::cte::core::kCtePoolId;
+  params.num_replicas_ = 1;
+  params.replicate_period_ms_ = 0;  // the put itself writes the replica
+  auto create = repl.AsyncCreateReplication(
+      clio::run::PoolQuery::Local(), "replace_tail_replication", pool, params);
+  create.Wait();
+  REQUIRE(create->GetReturnCode() == 0);
+
+  clio::cte::core::Client io(pool);
+  clio::cte::core::Tag tag("replace_tail_tag");
+  const clio::cte::core::TagId tag_id = tag.GetTagId();
+  PutTo(&io, tag_id, "blob", std::string(kValSize, 'o'), 0);
+  constexpr clio::run::u64 kShort = 100;
+  auto buf = CLIO_IPC->AllocateBuffer(kShort);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 'n', kShort);
+  auto put = io.AsyncPutBlob(tag_id, "blob", 0, kShort,
+                             buf.shm_.template Cast<void>(), -1.0f,
+                             clio::cte::core::Context(),
+                             clio::cte::core::kCtePutReplace,
+                             clio::run::PoolQuery::Local());
+  put.Wait();
+  CLIO_IPC->FreeBuffer(buf);
+  REQUIRE(put->GetReturnCode() == 0);
+  for (int replica = 0; replica <= 1; ++replica) {
+    auto size = client->AsyncGetBlobSize(tag_id, "blob",
+                                         clio::run::PoolQuery::Dynamic(),
+                                         replica);
+    size.Wait();
+    REQUIRE(size->GetReturnCode() == 0);
+    REQUIRE(size->size_ == kShort);
+  }
+}
+
 TEST_CASE("BlobReplicas - RegisterReplicaContainer coherence smoke",
           "[cte][replicas][coherence][886]") {
   auto *client = CLIO_CTE_CLIENT;
