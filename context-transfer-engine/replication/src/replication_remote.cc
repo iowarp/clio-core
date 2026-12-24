@@ -232,7 +232,10 @@ Runtime::TakeDueRemirrors() {
       continue;
     }
     std::vector<std::pair<TagId, std::string>> blobs;
-    for (auto &kv : it->second) blobs.push_back(kv.second);
+    for (auto &kv : it->second) {
+      blobs.push_back(kv.second);
+      remirroring_[it->first].insert(kv.first);  // still behind until done
+    }
     todo.emplace_back(it->first, std::move(blobs));
     it = remirror_.erase(it);
   }
@@ -270,6 +273,39 @@ void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
   remirror_[holder][BlobKey(tag, name)] = std::make_pair(tag, name);
 }
 
+void Runtime::EndRemirror(clio::run::u32 holder, const TagId &tag,
+                          const std::string &name, bool ok) {
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  const std::string key = BlobKey(tag, name);
+  if (!ok) remirror_[holder][key] = std::make_pair(tag, name);  // next sweep
+  auto it = remirroring_.find(holder);
+  if (it == remirroring_.end()) return;
+  it->second.erase(key);
+  if (it->second.empty()) remirroring_.erase(it);
+}
+
+bool Runtime::CopyIsBehind(clio::run::u32 holder, const TagId &tag,
+                           const std::string &name) {
+  std::lock_guard<std::mutex> g(remirror_mu_);
+  auto due = remirror_.find(holder);
+  auto now = remirroring_.find(holder);
+  if (due == remirror_.end() && now == remirroring_.end()) return false;
+  const std::string key = BlobKey(tag, name);
+  return (due != remirror_.end() && due->second.count(key) != 0) ||
+         (now != remirroring_.end() && now->second.count(key) != 0);
+}
+
+clio::run::TaskResume Runtime::DeleteCopy(TagId tag, std::string name,
+                                          clio::run::u32 holder, bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  auto d = Self()->AsyncDelBlob(tag, name,
+                                clio::run::PoolQuery::DirectId(holder));
+  CLIO_CO_AWAIT(d);
+  ok = d->GetReturnCode() == 0 || d->GetReturnCode() == kNoSuchBlobRc;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::ReMirror(TagId tag, std::string name,
                                         clio::run::u32 holder, bool &ok) {
   CLIO_TASK_BODY_BEGIN
@@ -287,11 +323,18 @@ clio::run::TaskResume Runtime::ReMirror(TagId tag, std::string name,
                                       0);
       CLIO_CO_AWAIT(st);
       if (st->GetReturnCode() != 0) {
+        // Deleted since: so must the copy be, or a read of the missing page
+        // restores it from there (#1697).
+        CLIO_CO_AWAIT(DeleteCopy(tag, name, holder, ok));
         UnlockBlobs(keys);
-        ok = true;  // gone (deleted since): nothing to copy
         CLIO_CO_RETURN;
       }
       size = st->size_ - st->lost_bytes_;
+      if (st->size_ == 0) {  // cut to nothing: no chunk would replace it
+        CLIO_CO_AWAIT(DeleteCopy(tag, name, holder, ok));
+        UnlockBlobs(keys);
+        CLIO_CO_RETURN;
+      }
     }
     bool good = true;
     for (clio::run::u64 off = 0; off < size && good;
@@ -323,6 +366,15 @@ clio::run::TaskResume Runtime::ReMirror(TagId tag, std::string name,
       CLIO_IPC->FreeBuffer(buf);
       good = p->GetReturnCode() == 0;
     }
+    if (good) {
+      // A delete or a cut does not take the write token: one that ran while
+      // the copy was on its way may have reached the holder before it. Then
+      // this copy is behind again.
+      auto now = cte->AsyncGetBlobSize(tag, name, clio::run::PoolQuery::Local(),
+                                       0);
+      CLIO_CO_AWAIT(now);
+      good = now->GetReturnCode() == 0 && now->size_ - now->lost_bytes_ >= size;
+    }
     UnlockBlobs(keys);
     ok = good;
   }
@@ -341,7 +393,9 @@ clio::run::TaskResume Runtime::ReadRemoteCopy(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !served; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    // A copy that missed a change is older than the primary: a page deleted
+    // since would come back from it (#1697).
+    if (!ContainerAlive(c) || CopyIsBehind(c, tag, name)) continue;
     const clio::run::PoolQuery at = clio::run::PoolQuery::DirectId(c);
     // One scalar read per region: the task's own range, or each segment of
     // a vectored read into that segment's buffer.
@@ -701,9 +755,11 @@ clio::run::TaskResume Runtime::MirrorDelete(TagId tag, std::string name,
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (c == except || !ContainerAlive(c)) continue;
-    auto d = Self()->AsyncDelBlob(tag, name, clio::run::PoolQuery::DirectId(c));
-    CLIO_CO_AWAIT(d);  // "not found" is fine: the copy may never have existed
+    if (c == except) continue;
+    // "Not found" is fine: the copy may never have existed.
+    bool ok = false;
+    if (ContainerAlive(c)) CLIO_CO_AWAIT(DeleteCopy(tag, name, c, ok));
+    if (!ok) NoteRemirror(c, tag, name);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -755,10 +811,14 @@ clio::run::TaskResume Runtime::TruncateBlob(
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    if (!ContainerAlive(c)) {
+      NoteRemirror(c, tag, name);
+      continue;
+    }
     auto t = Self()->AsyncTruncateBlob(tag, name, new_size,
                                        clio::run::PoolQuery::DirectId(c));
     CLIO_CO_AWAIT(t);
+    if (t->GetReturnCode() != 0) NoteRemirror(c, tag, name);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1048,11 +1108,8 @@ clio::run::TaskResume Runtime::HandoffSweep(
       for (auto &b : hb.second) {
         bool ok = false;
         CLIO_CO_AWAIT(ReMirror(b.first, b.second, hb.first, ok));
-        if (ok) {
-          ++done;
-        } else {
-          NoteRemirror(hb.first, b.first, b.second);  // next sweep
-        }
+        if (ok) ++done;
+        EndRemirror(hb.first, b.first, b.second, ok);
       }
       NoteRemirrorPass(hb.first, done, hb.second.size());
       HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "

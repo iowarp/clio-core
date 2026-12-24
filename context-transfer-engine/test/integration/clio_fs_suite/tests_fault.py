@@ -1897,3 +1897,65 @@ def t_kill_between_free_and_wal(ctx):
               f'{os.path.basename(p)} wrong after A was unlinked, C written '
               'and the daemons restarted: a page of A was replayed onto '
               'blocks that were freed and given to another file')
+
+
+def _cut_bytes_seen(ctx, nodes, files, hole, size):
+  """Read the hole of every (seed, path) in `files` on each of `nodes`.
+  Returns {seed: nodes that see something other than zeros, or a size other
+  than `size`}."""
+  bad = {}
+  for i in nodes:
+    for k, p in files:
+      ok = ctx.ok(i, 'stat', path=p)['size'] == size and not any(
+          int(ctx.ok(i, 'read_hex', path=p, off=o, length=64) or '0', 16)
+          for o in range(hole[0], hole[1], 256 * 1024))
+      if not ok:
+        bad.setdefault(k, []).append(i)
+  return bad
+
+
+@test('cut_page_stays_cut', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_cut_page_stays_cut(ctx):
+  """Files are cut and grown past a hole while the node that holds the copy
+  of a cut page is down. Once it is back, its stale copy must not restore the
+  page (#1697): neither when the owner reads the hole, nor when that node
+  stands in for the owner later."""
+  n = len(ctx.hosts)
+  holder, owner = n - 1, n - 2
+  old, keep, tail = 3 * MiB, 64 * 1024, 2 * MiB + 512 * 1024
+  files = []
+  for k in range(1, 41):
+    p = ctx.p(f'cut_{k}')
+    ctx.ok(0, 'write_file', path=p, size=old, seed=k, fsync=True)
+    files.append((k, p))
+  mine = [(k, p) for k, p in files
+          if page_owner(ctx.ok(0, 'stat', path=p)['ino'], 1, n) == owner]
+  ctx.check(mine, 'no cut page is owned by the node before the last one')
+  seen = _log_size(ctx, ctx.hosts[0])
+  ctx.cl.kill_runtime(ctx.hosts[holder])
+  ctx.check(_await_log(ctx, ctx.hosts[0],
+                       rf'Node {holder} \(.*marked as DEAD', seen, 120),
+            f'node {holder} was never held dead')
+  for k, p in files:
+    h = ctx.ok(0, 'open', path=p, flags='rw')
+    ctx.ok(0, 'ftruncate', h=h, size=keep)
+    ctx.ok(0, 'fpwrite', h=h, off=tail, length=keep, seed=k)
+    ctx.ok(0, 'fsync', h=h)
+    ctx.ok(0, 'close', h=h)
+  ctx.cl.kill_fuse(ctx.hosts[holder])
+  ctx.cl.start_runtime(ctx.hosts[holder])
+  ctx.check(ctx.cl.runtime_up(ctx.hosts[holder]), 'runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(ctx.hosts[holder]), 'remount failed')
+  ctx.cl.agents.pop(ctx.hosts[holder], None)
+  hole, size = (keep, tail), tail + keep
+  bad = _cut_bytes_seen(ctx, range(n), files, hole, size)
+  ctx.note(f'{len(mine)} of {len(files)} files have the page at node {owner}')
+  ctx.check(not bad, f'cut bytes are back, seed: nodes {bad}')
+  time.sleep(30)  # the owner brings the stale copies up to date meanwhile
+  ctx.cl.kill_runtime(ctx.hosts[owner])
+  bad = _cut_bytes_seen(ctx, [i for i in range(n) if i != owner], mine, hole,
+                        size)
+  ctx.check(not bad, 'cut bytes are back from the stand-in, seed: nodes '
+                     f'{bad}')

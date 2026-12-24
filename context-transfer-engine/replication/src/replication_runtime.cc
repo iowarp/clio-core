@@ -1126,7 +1126,7 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    if (!ContainerAlive(c) || CopyIsBehind(c, tag_id, blob_name)) continue;
     auto rs = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);

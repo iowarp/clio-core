@@ -441,6 +441,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
                      std::unordered_map<std::string,
                                         std::pair<TagId, std::string>>>
       remirror_;
+  /** The ones of them the running sweep is re-copying (BlobKey), by holder:
+   *  behind until that is done (remirror_mu_). */
+  std::unordered_map<clio::run::u32, std::unordered_set<std::string>>
+      remirroring_;
+  /** The core's DelBlob answer for a blob it does not have. */
+  static constexpr clio::run::u32 kNoSuchBlobRc = 1;
   /** Per holder: when its re-copies may next be tried, and the current
    *  backoff (ms). A holder that copied nothing in a whole pass (e.g. its
    *  disk tier is full) is retried with exponential backoff instead of every
@@ -463,6 +469,27 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);
+  /** End the re-copy of (tag, name) to `holder`.
+   *  @param holder the container re-copied to
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param ok false: the copy is still behind, try again next sweep */
+  void EndRemirror(clio::run::u32 holder, const TagId &tag,
+                   const std::string &name, bool ok);
+  /** @param holder the container that holds the copy
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @return whether that copy missed a change of the blob (#1697). Known
+   *          only since this container started: the list is in memory. */
+  bool CopyIsBehind(clio::run::u32 holder, const TagId &tag,
+                    const std::string &name);
+  /** Delete `holder`'s copy of a blob this owner no longer has.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param holder the container that holds the copy
+   *  @param ok set to whether the copy is gone (or never was there) */
+  clio::run::TaskResume DeleteCopy(TagId tag, std::string name,
+                                   clio::run::u32 holder, bool &ok);
   /** Take the stale-copy lists of live holders whose backoff has passed.
    *  @return (holder, blobs) to re-copy now */
   std::vector<std::pair<clio::run::u32,
@@ -476,7 +503,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
                         size_t total);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
-   *  @param ok true when copied (or the blob is gone) */
+   *  @param ok true when the copy matches (gone, if the blob is gone) */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,
                                  clio::run::u32 holder, bool &ok);
   /** False on a restarted container until its hand-back pull finished:
