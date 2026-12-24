@@ -6,7 +6,7 @@ import time
 from cluster import sh
 from suite import test
 from tests_fault import _log_size, inode_home
-from tests_replcache import _start_node
+from tests_replcache import _start_node, _stop_node
 
 _KB64 = 64 * 1024
 
@@ -216,6 +216,65 @@ def t_takeover_time(ctx):
     ctx.check(ctx.cl.mount(vh), f'{vh} remount failed')
     ctx.cl.agents.pop(vh, None)
     time.sleep(20)
+
+
+@test('graceful_stop_under_load', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_graceful_stop(ctx):
+  """A planned departure: one node is stopped with `clio_run stop` while the
+  others write. Every file is readable with its bytes on the others while it
+  is away and on all of them once it is back; from 30 s after the stop no
+  write fails."""
+  n, victim = len(ctx.hosts), len(ctx.hosts) - 1
+  for k in range(4 * n):
+    ctx.ok(0, 'mkdir', path=ctx.p(f'gs_{k}'))
+  synced, failed, stop = [], [], threading.Event()
+
+  def load(i):
+    k = 0
+    while not stop.is_set():
+      path, seed = ctx.p(f'gs_{k % (4 * n)}/n{i}_{k}'), 1000 * i + k
+      t = time.time()
+      r = ctx.call(i, 'write_file', path=path, size=_KB64, seed=seed,
+                   fsync=True, timeout=110)
+      if r.get('ok'):
+        synced.append((path, seed))
+      else:
+        failed.append((t, path, r.get('errno') or 'no answer'))
+      k += 1
+
+  def unreadable(nodes):
+    return [(i, path, r) for i in nodes for path, seed in list(synced)
+            for r in [ctx.call(i, 'verify_file', path=path, size=_KB64,
+                               seed=seed, timeout=110)]
+            if not (r.get('ok') and r['ret']['ok'])]
+
+  ts = [threading.Thread(target=load, args=(i,)) for i in range(victim)]
+  for t in ts:
+    t.start()
+  time.sleep(10)
+  before, t0 = len(synced), time.time()
+  _stop_node(ctx, victim, crash=False)
+  took = time.time() - t0
+  time.sleep(60)
+  stop.set()
+  for t in ts:
+    t.join()
+  late = [x for x in failed if x[0] > t0 + took + 30]
+  ctx.metrics.update({'stop_s': round(took, 1), 'synced_before': before,
+                      'synced': len(synced), 'failed_writes': len(failed),
+                      'failed_late': len(late)})
+  ctx.check(before > 0 and len(synced) > before, 'no load before or after')
+  bad = unreadable(range(victim))
+  ctx.check(not bad, f'{len(bad)} reads fail while node{victim} is away: '
+            f'{bad[:3]}')
+  ctx.check(not late, f'{len(late)} writes failed long after the stop: '
+            f'{late[:3]}')
+  _start_node(ctx, victim)
+  time.sleep(20)
+  bad = unreadable(range(n))
+  ctx.check(not bad, f'{len(bad)} reads fail with node{victim} back: '
+            f'{bad[:3]}')
 
 
 _KB16 = 16 * 1024
