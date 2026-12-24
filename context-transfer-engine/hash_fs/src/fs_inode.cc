@@ -767,11 +767,14 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     // the home was only slow and answers now.
     const clio::run::u64 w0 = SteadyMs();
     while (InodeOwner(packed) == asked &&
+           !clio::cte::core::Unreachable(pool_id_, asked) &&
            SteadyMs() - w0 < kStatLostRecallMs &&
            SteadyMs() - t0 < kStatLostRetryMs) {
       CLIO_CO_AWAIT(clio::run::yield(kStatLostPollUs));
     }
     if (SteadyMs() - t0 >= kStatLostRetryMs) break;
+    // Nobody will be named: only this node cannot reach the home.
+    if (clio::cte::core::Unreachable(pool_id_, asked)) break;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

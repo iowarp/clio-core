@@ -2206,7 +2206,7 @@ std::vector<u64> IpcManager::GetNodeIds() const {
   return ids;
 }
 
-bool Run2RunTestPartitioned(u32 node_id);  // ipc/ipc_run2run.cc
+bool Run2RunTestPartitioned(u32 node_id, bool incoming);  // ipc_run2run.cc
 
 u64 IpcManager::NsSincePong(u64 node_id) const {
   if (node_id >= kHeardSlots) return ~0ull;
@@ -2254,6 +2254,9 @@ void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
   }
 }
 
+/** Room for a pong that names every node of a large cluster. */
+static constexpr size_t kMaxPongBytes = 1 << 20;
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2265,11 +2268,157 @@ void IpcManager::StopControlChannel() {
   if (control_thread_.joinable()) control_thread_.join();
 }
 
+void IpcManager::InitVotes(VoteState *st, u64 now) {
+  st->ids = GetNodeIds();
+  st->index_of.clear();
+  for (size_t i = 0; i < st->ids.size(); ++i) st->index_of[st->ids[i]] = i;
+  auto self = st->index_of.find(GetNodeId());
+  if (self == st->index_of.end()) return;
+  st->votes.Reset(st->ids.size(), self->second,
+                  static_cast<u64>(ProbeSilenceSec() * 1e9), now);
+  // SWIM asks other nodes itself (its indirect probes).
+  if (!CLIO_CONFIG_MANAGER->GetSwimEnabled()) {
+    votes_running_.store(true, std::memory_order_release);
+  }
+}
+
+void IpcManager::WarnUnreachable(VoteState *st, u64 node_id,
+                                 const TakeoverVotes::Tally &tally,
+                                 bool unreachable, u64 now) {
+  auto it = st->warned_ns.find(node_id);
+  if (!unreachable) {
+    if (it == st->warned_ns.end()) return;
+    st->warned_ns.erase(it);
+    HLOG(kWarning, "node {} is no longer unreachable from this node ({}) "
+         "alone: {}", node_id, GetNodeId(),
+         tally.self_silent ? "the others miss it too, it is taken over"
+                           : "it answers again");
+    return;
+  }
+  if (it != st->warned_ns.end() && now - it->second < kUnreachableWarnNs) {
+    return;
+  }
+  st->warned_ns[node_id] = now;
+  auto list = [st](const std::vector<size_t> &nodes) {
+    std::string s;
+    for (size_t i : nodes) s += " " + std::to_string(st->ids[i]);
+    return s.empty() ? std::string(" none") : s;
+  };
+  HLOG(kError, "node {} has not answered this node ({}) for {} s, but {} of "
+       "{} nodes missing it are too few to take over. Nodes that still hear "
+       "it:{}; that cannot say yet:{}. This node does not stand in for it, "
+       "and what it owns gives I/O errors here. Check the network between "
+       "nodes {} and {}", node_id, GetNodeId(),
+       NsSincePong(node_id) == ~0ull ? 0 : NsSincePong(node_id) / 1000000000,
+       tally.silent, st->ids.size(), list(tally.hearing), list(tally.unknown),
+       GetNodeId(), node_id);
+}
+
+void IpcManager::CountVotes(VoteState *st, u64 now) {
+  if (!votes_running_.load(std::memory_order_relaxed)) return;
+  const u64 self = GetNodeId();
+  for (size_t i = 0; i < st->ids.size(); ++i) {
+    const u64 node = st->ids[i];
+    if (node == self || node >= kHeardSlots) continue;
+    u32 had = may_stand_in_[node].load(std::memory_order_acquire);
+    const bool alive = IsAlive(node);
+    const bool heard = st->votes.Own(i, now) == TakeoverVotes::View::kHears;
+    if (heard && had == 0 && st->warned_ns.count(node) == 0) continue;
+    const TakeoverVotes::Tally tally = st->votes.Count(i, now);
+    // A returning node is heard before its rejoin settles: until then the
+    // stand-in goes on, as the rejoin expects.
+    const bool may =
+        !(alive && heard) && st->votes.MayStandIn(tally, had != 0);
+    // Not a plain store: AllowStandIn may have come in between.
+    const bool changes = may != (had != 0);
+    if (may_stand_in_[node].compare_exchange_strong(had, may ? 1 : 0) &&
+        changes && !alive) {
+      // Votes that came after the verdict move what the node owned, like the
+      // verdict itself: whoever watches the epoch must look again.
+      membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    WarnUnreachable(st, node, tally, !alive && !heard && !may, now);
+  }
+}
+
+/** @return steady-clock time in ns, the clock of last_pong_ns_ */
+static u64 SteadyNs() {
+  return static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+void IpcManager::ConnectControlPeers(
+    void *ctx, std::vector<std::pair<u64, void *>> *dealers, VoteState *vote) {
+  const u64 self = GetNodeId();
+  ConfigManager *config = CLIO_CONFIG_MANAGER;
+  const u32 base = config->GetPort();
+  int zero = 0, hwm = 64;
+  for (u64 n : GetNodeIds()) {
+    if (n == self) continue;
+    const Host *h = GetHost(n);
+    if (h == nullptr) continue;
+    const std::string addr = "tcp://" + h->ip_address + ":" +
+                             std::to_string(h->PortOr(base) + 2);
+    void *d = zmq_socket(ctx, ZMQ_DEALER);
+    zmq_setsockopt(d, ZMQ_LINGER, &zero, sizeof(zero));
+    zmq_setsockopt(d, ZMQ_SNDHWM, &hwm, sizeof(hwm));
+    zmq_connect(d, addr.c_str());
+    dealers->emplace_back(n, d);
+  }
+  // The hostfile may not be loaded yet when the thread starts.
+  if (GetNodeIds().empty()) return;
+  peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers->size(),
+                    static_cast<u64>(ProbeSilenceSec() * 1e9));
+  InitVotes(vote, SteadyNs());
+}
+
+void IpcManager::AnswerPings(void *router, VoteState *vote) {
+  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
+  char id[256], buf[64];
+  while (true) {
+    int idn = zmq_recv(router, id, sizeof(id), ZMQ_DONTWAIT);
+    if (idn < 0) break;
+    int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
+    if (n <= 1 || buf[0] != 'P') continue;
+    buf[n] = '\0';
+    char *sent = nullptr;
+    const u64 from = std::strtoull(buf + 1, &sent, 10);
+    if (Run2RunTestPartitioned(static_cast<u32>(from), true)) continue;
+    const u64 silent = IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
+    std::string pong = "Q" + std::to_string(GetNodeId()) + sent + " " +
+                       std::to_string(silent) + " " + std::to_string(silence);
+    if (!vote->ids.empty()) {  // else: not set up, no say yet
+      pong += "|" + vote->votes.Encode(vote->ids, SteadyNs());
+    }
+    zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
+    zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
+  }
+}
+
+void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
+                           std::vector<char> *frame, VoteState *vote) {
+  char *buf = frame->data();
+  int n = 0;
+  while ((n = zmq_recv(dealer, buf, frame->size() - 1, ZMQ_DONTWAIT)) > 0) {
+    buf[std::min<int>(n, static_cast<int>(frame->size()) - 1)] = '\0';
+    if (buf[0] != 'Q' || node_id >= kHeardSlots) continue;
+    last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
+    char *rest = nullptr;
+    std::strtoull(buf + 1, &rest, 10);
+    TakePong(node_id, lease_index, rest);
+    const char *missing = std::strchr(rest, '|');
+    auto from = vote->index_of.find(node_id);
+    if (missing == nullptr || from == vote->index_of.end()) continue;
+    vote->votes.Report(from->second, missing + 1, vote->index_of);
+    vote->votes.Heard(from->second, SteadyNs());
+  }
+}
+
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
   // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
   // <that time> <ns since the sender had a pong from the receiver> <its
-  // silence limit in ns>".
+  // silence limit in ns>|<the nodes it misses, see TakeoverVotes::Encode>".
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2291,44 +2440,22 @@ void IpcManager::ControlChannelLoop() {
   }
   const u64 self = GetNodeId();
   std::vector<std::pair<u64, void *>> dealers;
-  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
   static const bool keep_pings =  // test hook: the partition hook spares them
       std::getenv("CLIO_TEST_PARTITION_KEEP_PINGS") != nullptr;
-  auto now_ns = [] {
-    return static_cast<u64>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-  };
   u64 last_ping = 0;
+  VoteState vote;
+  std::vector<char> frame(kMaxPongBytes);
   while (!control_stop_.load(std::memory_order_relaxed)) {
-    if (dealers.empty()) {
-      // The hostfile may not be loaded yet when the thread starts.
-      std::vector<std::pair<u64, std::string>> peers;
-      for (u64 n : GetNodeIds()) {
-        if (n == self) continue;
-        const Host *h = GetHost(n);
-        if (h == nullptr) continue;
-        peers.emplace_back(n, "tcp://" + h->ip_address + ":" +
-                                  std::to_string(h->PortOr(base) + 2));
-      }
-      for (auto &p : peers) {
-        void *d = zmq_socket(ctx, ZMQ_DEALER);
-        zmq_setsockopt(d, ZMQ_LINGER, &zero, sizeof(zero));
-        zmq_setsockopt(d, ZMQ_SNDHWM, &hwm, sizeof(hwm));
-        zmq_connect(d, p.second.c_str());
-        dealers.emplace_back(p.first, d);
-      }
-      if (!GetNodeIds().empty()) {
-        peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers.size(),
-                          silence);
-      }
-    }
-    const u64 t = now_ns();
+    if (dealers.empty()) ConnectControlPeers(ctx, &dealers, &vote);
+    const u64 t = SteadyNs();
+    CountVotes(&vote, t);
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
       const std::string ping =
           "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
       for (auto &d : dealers) {
-        if (!keep_pings && Run2RunTestPartitioned(static_cast<u32>(d.first))) {
+        if (!keep_pings &&
+            Run2RunTestPartitioned(static_cast<u32>(d.first), false)) {
           continue;
         }
         zmq_send(d.second, ping.data(), ping.size(), ZMQ_DONTWAIT);
@@ -2342,41 +2469,10 @@ void IpcManager::ControlChannelLoop() {
     if (zmq_poll(items.data(), static_cast<int>(items.size()), 100) <= 0) {
       continue;
     }
-    if (items[0].revents & ZMQ_POLLIN) {
-      char id[256], buf[64];
-      while (true) {
-        int idn = zmq_recv(router, id, sizeof(id), ZMQ_DONTWAIT);
-        if (idn < 0) break;
-        int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
-        if (n <= 1 || buf[0] != 'P') continue;
-        buf[n] = '\0';
-        char *sent = nullptr;
-        const u64 from = std::strtoull(buf + 1, &sent, 10);
-        if (Run2RunTestPartitioned(static_cast<u32>(from))) continue;
-        const u64 silent =
-            IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
-        const std::string pong = "Q" + std::to_string(self) + sent + " " +
-                                 std::to_string(silent) + " " +
-                                 std::to_string(silence);
-        zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
-        zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
-      }
-    }
+    if (items[0].revents & ZMQ_POLLIN) AnswerPings(router, &vote);
     for (size_t i = 0; i < dealers.size(); ++i) {
       if (!(items[i + 1].revents & ZMQ_POLLIN)) continue;
-      char buf[128];
-      int n = 0;
-      while ((n = zmq_recv(dealers[i].second, buf, sizeof(buf) - 1,
-                           ZMQ_DONTWAIT)) > 0) {
-        buf[std::min<int>(n, sizeof(buf) - 1)] = '\0';
-        if (buf[0] == 'Q' && dealers[i].first < kHeardSlots) {
-          last_pong_ns_[dealers[i].first].store(now_ns(),
-                                                std::memory_order_relaxed);
-          char *rest = nullptr;
-          std::strtoull(buf + 1, &rest, 10);
-          TakePong(dealers[i].first, i, rest);
-        }
-      }
+      TakePongs(dealers[i].second, dealers[i].first, i, &frame, &vote);
     }
   }
   for (auto &d : dealers) zmq_close(d.second);

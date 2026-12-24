@@ -118,6 +118,19 @@ inline bool TargetNodeAlive(const TargetInfo &t) {
  * @return serving container
  */
 /**
+ * Whether the other nodes agree that a container's node is down.
+ * @param pool_id pool
+ * @param container container whose node this one holds dead
+ * @return false while it may still be serving others
+ */
+inline bool MayStandInFor(clio::run::PoolId pool_id,
+                          clio::run::u32 container) {
+  auto *pm = CLIO_POOL_MANAGER;
+  auto *ipc = CLIO_IPC;
+  return ipc->MayStandInFor(pm->GetContainerNodeId(pool_id, container));
+}
+
+/**
  * Whether this node sees fewer than half of the pool's containers alive:
  * it is (probably) the cut-off side of a partition, and must neither stand
  * in for dead owners nor answer authoritatively for what it owns while the
@@ -146,11 +159,28 @@ inline clio::run::u32 FailoverContainer(clio::run::PoolId pool_id,
   // minority keeps what it owns and fails the rest (EIO). alive*2 >= n, not
   // a strict majority, so a 2-node cluster still survives losing one node.
   if (InMinority(pool_id)) return owner;
+  // Being alone in missing it is no reason either: with one broken link the
+  // owner still serves the others. Its data is unreachable from here then.
+  // The same goes for a successor: passing over one that may be standing in
+  // already would make a second stand-in.
+  if (!MayStandInFor(pool_id, owner)) return owner;
   for (clio::run::u32 i = 1; i < n; ++i) {
     const clio::run::u32 c = (owner + i) % n;
     if (ContainerNodeAlive(pool_id, c)) return c;
+    if (!MayStandInFor(pool_id, c)) return owner;
   }
   return owner;
+}
+
+/**
+ * Whether a container's node is held dead here and nobody stands in for it:
+ * waiting for a stand-in to be named is pointless, its state is out of reach.
+ * @param pool_id pool
+ * @param owner the container
+ */
+inline bool Unreachable(clio::run::PoolId pool_id, clio::run::u32 owner) {
+  return PoolContainers(pool_id) > 1 && !ContainerNodeAlive(pool_id, owner) &&
+         FailoverContainer(pool_id, owner) == owner;
 }
 
 }  // namespace clio::cte::core
