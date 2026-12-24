@@ -279,7 +279,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
-    rc = ENOENT;
+    rc = MissingErrno();
     CLIO_CO_RETURN;
   }
   std::string bytes(sz->size_, '\0');
@@ -292,7 +292,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_AWAIT(again);
     if (again->GetReturnCode() == kCteBlobNotFoundRc ||
         (again->GetReturnCode() == 0 && again->size_ == 0)) {
-      rc = ENOENT;
+      rc = MissingErrno();
       CLIO_CO_RETURN;
     }
   }

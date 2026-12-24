@@ -2069,56 +2069,187 @@ def t_creates_after_restart_with_node_down(ctx):
     ctx.check(got == inos, f'node{i} sees other inodes than at creation')
 
 
+def _missing_or_down(ctx, i, path):
+  """What a stat of `path`, which does not exist, says through node i."""
+  r = ctx.call(i, 'stat', path=path, timeout=OP_DEADLINE)
+  ctx.check(not r.get('ok'), f'{path} exists')
+  return 'down' if 'EHOSTDOWN' in str(r['err']) or \
+      'Host is down' in str(r['err']) else str(r['err'])
+
+
+def _reads_while_unchecked(ctx, home, dirs):
+  """Node `home` does not know the volume's version yet: what exists is
+  served, and what it does not have is "Host is down", not "no such file".
+  @return how many directories said so"""
+  down = 0
+  for d in dirs:
+    ctx.ok(home, 'verify_file', path=f'{d}/f', size=64, seed=1)
+    says = _missing_or_down(ctx, home, f'{d}/none')
+    ctx.check(says == 'down' or 'ENOENT' in says, f'{d}/none: {says}')
+    down += says == 'down'
+  return down
+
+
 @test('creates_recover_when_lookup_failed', 'fault', min_nodes=3,
       redeploy_after=True, timeout=3000, needs_replication=True)
 def t_creates_recover(ctx):
-  """As on the first start after an upgrade, the restarted node's log says
-  nothing about the system tags (test hook), and another node is down. If
-  that one owns a tag's name the node cannot know its earlier reservation:
-  it must refuse creates rather than reuse an id, and take them again by
-  itself once the other node is back (#1595)."""
+  """The restarted node's log says nothing about the volume (test hook), and
+  another node is down. First as on the first start after an upgrade, when no
+  node's log does: if the one that is down owns the system tag's name, the
+  node can know neither the volume's version nor its earlier reservation. It
+  must serve reads, refuse changes, and take them again by itself once the
+  other node is back. Then with the other nodes' logs: any of them can
+  answer, and nothing may be refused (#1595, #1602)."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  inos, refused = {}, 0
-  for k in range(3):
-    inos[f'{ctx.dir}/first{k}'], _ = _create_until_ok(
-        ctx, home, f'{ctx.dir}/first{k}', 10)
-  for down in (i for i in range(n) if i != home):
+  inos, refused, says_down = {}, {'1': 0, '2': 0}, 0
+  dirs = [f'{ctx.dir}/d{k}' for k in range(12)]
+  for d in dirs:
+    ctx.ok(home, 'makedirs', path=d)
+    ctx.ok(home, 'write_file', path=f'{d}/f', size=64, seed=1, fsync=True)
+    inos[f'{d}/f'] = ctx.ok(home, 'stat', path=f'{d}/f')['ino']
+  for hook, down in [(k, i) for k in '12' for i in range(n) if i != home]:
     for i in (home, down):
       cl.kill_fuse(ctx.hosts[i])
       cl.kill_runtime(ctx.hosts[i])
-    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = '1'
+    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = hook
     try:
       _start_one(ctx, home)
     finally:
       cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
     time.sleep(20)  # until it knows that the other node is down
-    p = f'{ctx.dir}/early{down}'
+    p = f'{ctx.dir}/early{hook}{down}'
     r = ctx.call(home, 'write_file', path=p, size=64, seed=1, flags='wcx',
                  timeout=OP_DEADLINE)
-    ctx.metrics[f'node{down}_down'] = 'created' if r.get('ok') else r['err']
+    ctx.metrics[f'hook{hook}_node{down}_down'] = \
+        'created' if r.get('ok') else r['err']
     if r.get('ok'):
       inos[p] = ctx.ok(home, 'stat', path=p)['ino']
     else:
-      refused += 1
+      refused[hook] += 1
+      says_down += _reads_while_unchecked(ctx, home, dirs)
     _start_one(ctx, down)
-    p = f'{ctx.dir}/back{down}'
+    p = f'{ctx.dir}/back{hook}{down}'
     inos[p], took = _create_until_ok(ctx, home, p, 60)
-    ctx.metrics[f'node{down}_back_create_s'] = took
-  # The node cannot read its own log at first (test hook): it reads it again.
-  # Each number of failures stops the reading at another record.
-  for fails in (1, 3, 6):
-    cl.extra_env['CLIO_TEST_FAIL_LOCAL_SYS_READS'] = str(fails)
-    try:
-      _restart_one(ctx, home)
-    finally:
-      cl.extra_env.pop('CLIO_TEST_FAIL_LOCAL_SYS_READS')
-    p = f'{ctx.dir}/failed{fails}'
-    inos[p], took = _create_until_ok(ctx, home, p, 60)
-    ctx.metrics[f'{fails}_reads_failed_create_s'] = took
+    ctx.metrics[f'hook{hook}_node{down}_back_create_s'] = took
+    for d in dirs:
+      ctx.check('ENOENT' in _missing_or_down(ctx, home, f'{d}/none'),
+                f'{d}/none is still unknown')
   _all_distinct(ctx, inos)
-  ctx.metrics['refused'] = refused
-  ctx.check(refused > 0, 'no node that was down owned the tag\'s name: the '
-                         'test checked nothing')
+  ctx.metrics.update(refused=str(refused), says_down=says_down)
+  ctx.check(refused['1'] > 0, 'no node that was down owned the tag\'s name: '
+                              'the test checked nothing')
+  ctx.check(says_down > 0, 'the node said "no such file" throughout, without '
+                           'knowing')
+  ctx.check(refused['2'] == 0, 'changes refused although a live node knows '
+                               'the volume')
+
+
+@test('newer_node_stops_the_others', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_newer_node_stops_the_others(ctx):
+  """One node is restarted with a build of a newer volume format (test
+  hook). The others could misread what it writes: they must stop serving,
+  reads as well, and say why (#1602)."""
+  cl, n, new = ctx.cl, len(ctx.hosts), 1
+  ctx.ok(0, 'write_file', path=ctx.p('f'), size=4096, seed=1, fsync=True)
+  sizes = _runtime_log_sizes(ctx)
+  cl.extra_env['CLIO_TEST_VOLUME_VERSION'] = '99'
+  try:
+    _restart_one(ctx, new)
+  finally:
+    cl.extra_env.pop('CLIO_TEST_VOLUME_VERSION')
+  t0 = time.time()
+  for i in (i for i in range(n) if i != new):
+    for op, kw in (('stat', {}), ('verify_file', dict(size=4096, seed=1)),
+                   ('listdir', {}),
+                   ('write_file', dict(size=64, seed=2, flags='wcx'))):
+      p = {'listdir': ctx.dir, 'write_file': ctx.p(f'new{i}')}.get(
+          op, ctx.p('f'))
+      while ctx.call(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
+        ctx.check(op != 'write_file' and time.time() - t0 < 60,
+                  f'node{i} still serves {op}')
+        time.sleep(1)
+    h = ctx.hosts[i]
+    said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/{h}.runtime.log '
+                 f'| grep -c "written by a newer build"')[1].strip()
+    ctx.check(said != '0', f'node{i} does not say why')
+  ctx.metrics['stopped_after_s'] = round(time.time() - t0, 1)
+
+
+@test('nodes_started_a_minute_apart', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_nodes_started_a_minute_apart(ctx):
+  """Every node is stopped, and they are started a minute apart: first with
+  their stores, then as a new volume. Each must come up, find every file and
+  create new ones, and no inode id may be used twice (#1602)."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  for wipe in (False, True):
+    inos = {}
+    if not wipe:
+      _create_everywhere(ctx, 'before', inos)
+    parallel(cl.kill_fuse, ctx.hosts)
+    parallel(cl.kill_runtime, ctx.hosts)
+    if wipe:
+      parallel(cl.wipe, ctx.hosts)
+    for i, h in enumerate(ctx.hosts):
+      time.sleep(60 if i else 0)
+      cl.start_runtime(h)
+    ctx.check(all(parallel(cl.runtime_up, ctx.hosts)), 'a runtime did not '
+                                                       'start')
+    ctx.check(all(m is True for m in parallel(cl.mount, ctx.hosts)),
+              'mount failed')
+    cl.agents.clear()
+    t0 = time.time()
+    if wipe:
+      ctx.ok(0, 'makedirs', path=ctx.dir)
+    for i in range(n):
+      got = {p: ctx.ok(i, 'stat', path=p)['ino'] for p in inos}
+      ctx.check(got == inos, f'node{i} sees other inodes than before')
+    _create_everywhere(ctx, 'after', inos)
+    _all_distinct(ctx, inos)
+    ctx.metrics[f'{"new" if wipe else "old"}_volume_s'] = \
+        round(time.time() - t0, 1)
+
+
+@test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_emptied_while_node_down(ctx):
+  """A node comes back with an empty store while another one is down. For
+  every file that existed it may say what is wrong, but not that there is no
+  such file: a program would then create it again (#1602, #1606)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  gone = {}
+  for down in (i for i in range(n) if i != home):
+    files = []
+    for k in range(24):
+      d = f'{ctx.dir}/e{down}_{k}'
+      ctx.ok(k % n, 'makedirs', path=d)
+      ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
+      files.append(f'{d}/f')
+    for i in (home, down):
+      cl.kill_fuse(ctx.hosts[i])
+      cl.kill_runtime(ctx.hosts[i])
+    cl.wipe(ctx.hosts[home])
+    cl.start_runtime(ctx.hosts[home])
+    ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
+    via = next(i for i in range(n) if i not in (home, down))
+    for when in ('at once', '30 s later'):
+      said = [str(r.get('err')) for r in (
+          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
+              if not r.get('ok')]
+      ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
+               f'readable, {sorted(set(said))}')
+      gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
+      time.sleep(30 if when == 'at once' else 0)
+    cl.start_runtime(ctx.hosts[down])
+    ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
+    time.sleep(5)
+    ctx.check(all(m is True for m in parallel(
+        cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
+    for i in (home, down):
+      cl.agents.pop(ctx.hosts[i], None)
+  ctx.metrics['no_such_file'] = str(gone)
+  ctx.check(not any(gone.values()), f'existing files called missing: {gone}')
 
 
 # Size tests (#1690): files homed on one node grow in steps, an fsync after

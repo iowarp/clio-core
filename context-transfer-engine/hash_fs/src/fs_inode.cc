@@ -1190,6 +1190,11 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     }
   }
   if (!found) {
+    if (!volume_ok_.load()) {
+      // This store may have been lost: neither "no such inode" nor a new "/".
+      if (err != nullptr) *err = MissingErrno();
+      CLIO_CO_RETURN;
+    }
     if (packed == FsPack(FsRootId()) && InodeHome(packed) == container_id_) {
       // "/" exists by definition: its home creates its record on first use,
       // and with it the volume's flags.

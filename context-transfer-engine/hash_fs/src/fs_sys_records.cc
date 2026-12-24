@@ -73,10 +73,6 @@ std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
 /** Blob that held the id reservation before it moved to IdsKey (read only,
  *  so a reservation stored by an earlier build is still honoured). */
 std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
-/** Key holding container `c`'s volume version. */
-std::string VolumeKey(clio::run::u32 c) {
-  return "~volume." + std::to_string(c);
-}
 /** Blob holding container `c`'s orphan list. */
 std::string OrphansBlob(clio::run::u32 c) {
   return "orphans." + std::to_string(c);
@@ -87,19 +83,6 @@ clio::cte::core::Context SysCtx(bool volatile_only) {
   ctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
   ctx.min_persistence_level_ = volatile_only ? 0 : 1;
   return ctx;
-}
-
-/**
- * Test hook: with CLIO_TEST_IGNORE_LOCAL_SYS_TAGS=1 the records in
- * LocalSysTag() are not read, as on the first start after an upgrade.
- * @return true to ignore them
- */
-bool IgnoreLocalForTest() {
-  static const bool v = [] {
-    const char *e = std::getenv("CLIO_TEST_IGNORE_LOCAL_SYS_TAGS");
-    return e != nullptr && *e == '1';
-  }();
-  return v;
 }
 
 /**
@@ -160,7 +143,7 @@ clio::run::TaskResume Runtime::ReadLocalKey(clio::cte::core::TagId tag,
 
 clio::run::TaskResume Runtime::LoadLocalSysTags() {
   CLIO_TASK_BODY_BEGIN
-  if (IgnoreLocalForTest()) {
+  if (IgnoreLocalSysForTest()) {
     local_read_.store(true);
     CLIO_CO_RETURN;
   }
@@ -209,8 +192,9 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckEmptied() {
+clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
   CLIO_TASK_BODY_BEGIN
+  *had = false;
   {
     std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
     const clio::run::u32 n = NumContainers();
@@ -235,6 +219,7 @@ clio::run::TaskResume Runtime::CheckEmptied() {
       RaiseReserved(hi);
       emptied = true;
     }
+    *had = emptied;
     if (emptied) {
       HLOG(kError, "filesystem: container {} came back with an empty store, "
            "but was part of this volume before. The copies it held of other "
@@ -254,7 +239,8 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
     clio::cte::core::TagId sys, bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = false;
-  if (!local_ids_found_.load()) CLIO_CO_AWAIT(CheckEmptied());
+  bool found = false;
+  if (!local_ids_found_.load()) CLIO_CO_AWAIT(CheckEmptied(&found));
   {
     std::string rec;
     int rc = 0;
@@ -265,6 +251,11 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
     if (rc == 0) {
       if (!d.U32(&hi)) CLIO_CO_RETURN;
       RaiseReserved(hi);
+      found = true;
+    }
+    if (found) {
+      *ok = true;  // newer than any blob: no need for the blob's owner
+      CLIO_CO_RETURN;
     }
     // A reservation an earlier build stored as a blob. Only "no such blob"
     // means there is none: taking a lost node for that would repeat ids.
@@ -320,7 +311,7 @@ clio::run::TaskResume Runtime::LearnTagId(const char *name,
       const std::string rec = x->value_.str();
       FsDec d(rec.data(), rec.size());
       clio::run::u64 packed = 0;
-      if (!x->found_) continue;
+      if (!x->found_ || IgnorePeerSysForTest()) continue;
       if (!d.U64(&packed)) {
         all = false;
       } else if (id->IsNull()) {
@@ -366,11 +357,13 @@ clio::run::TaskResume Runtime::LookUpSysTag(const char *name, const char *key,
     auto t = cte_.AsyncGetOrCreateTag(name, id,
                                       clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(t);
-    if (t->GetReturnCode() != 0 || t->tag_id_.IsNull()) {
+    const bool answered = t->GetReturnCode() == 0 && !t->tag_id_.IsNull();
+    if (!answered) {
       NoteSysFailure(name, static_cast<int>(t->GetReturnCode()));
-      CLIO_CO_RETURN;
-    }
-    if (id.IsNull()) {
+      // An id from a log is as good without the name's owner, which is only
+      // told the binding again later.
+      if (id.IsNull()) CLIO_CO_RETURN;
+    } else if (id.IsNull()) {
       id = t->tag_id_;
     } else if (FsPack(id) != FsPack(t->tag_id_)) {
       // The id in the nodes' logs wins: what they stored is under it, and
@@ -403,7 +396,7 @@ clio::run::TaskResume Runtime::LookUpSysTag(const char *name, const char *key,
       *tag = id;
     }
     if (tag == &sys_tag_id_) ids_loaded_.store(true);
-    *ok = true;
+    *ok = answered;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -467,53 +460,12 @@ clio::run::TaskResume Runtime::ResolveSysTags() {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  ok = true;
-  // Its own log, and the named tag, where builds before #1595 kept it. That
-  // tag is not known on the first start after an upgrade: those builds wrote
-  // no version this one does not know.
-  const clio::cte::core::TagId tags[] = {LocalSysTag(),
-                                         SysTagId(&sys_tag_id_)};
-  for (const clio::cte::core::TagId &tag : tags) {
-    if (tag.IsNull()) continue;
-    std::string rec;
-    int rc = 0;
-    clio::run::u32 found = 0;
-    CLIO_CO_AWAIT(ReadLocalKey(tag, VolumeKey(container_id_), &rec, &rc));
-    FsDec d(rec.data(), rec.size());
-    if (rc != ENOENT && (rc != 0 || !d.U32(&found))) found = ~0u;
-    if (found > kHfsVolumeVersion) {
-      HLOG(kError, "filesystem: container {} was written by a newer build "
-           "(volume version {}, this build knows up to {}); not serving it. "
-           "Nothing was changed", container_id_, found, kHfsVolumeVersion);
-      ok = false;
-      CLIO_CO_RETURN;
-    }
-  }
-  // Now, before this container writes anything else.
-  std::string rec;
-  FsEnc(&rec).U32(kHfsVolumeVersion);
-  for (const clio::cte::core::TagId &tag : tags) {
-    if (tag.IsNull()) continue;
-    auto p = cte_.AsyncTagSetXattr(tag, VolumeKey(container_id_), rec, 0,
-                                   clio::run::PoolQuery::Local());
-    CLIO_CO_AWAIT(p);
-    if (p->GetReturnCode() != 0) {
-      HLOG(kError, "filesystem: storing the volume version failed (rc {})",
-           p->GetReturnCode());
-      ok = false;
-    }
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
 clio::run::TaskResume Runtime::StepSysTags() {
   CLIO_TASK_BODY_BEGIN
   if (!sys_checked_.load() || !xattr_checked_.load()) {
     CLIO_CO_AWAIT(ResolveSysTags());
   }
+  CLIO_CO_AWAIT(StepVolume());
   if (!orphans_loaded_.load()) CLIO_CO_AWAIT(LoadOrphans());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -686,7 +638,9 @@ clio::run::TaskResume Runtime::LoadOrphans() {
   CLIO_TASK_BODY_BEGIN
   {
     const clio::cte::core::TagId tag = SysTagId(&sys_tag_id_);
-    if (tag.IsNull()) CLIO_CO_RETURN;  // StepSysTags comes back
+    // Destroying orphans changes the volume: not before its version is known.
+    if (tag.IsNull() || !volume_ok_.load()) CLIO_CO_RETURN;  // StepSysTags
+                                                             // comes back
     std::vector<clio::run::u64> orphans;
     bool ok = false;
     CLIO_CO_AWAIT(ReadOrphans(tag, &orphans, &ok));

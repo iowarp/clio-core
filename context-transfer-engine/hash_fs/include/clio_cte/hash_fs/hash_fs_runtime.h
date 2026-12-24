@@ -931,6 +931,14 @@ class Runtime : public clio::run::Container {
   /** This node's log had an id reservation when it was read. */
   std::atomic<bool> local_ids_found_{false};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
+  /** The volume's version is known and this build may serve it. */
+  std::atomic<bool> volume_ok_{false};
+  std::atomic<bool> volume_refused_{false};  ///< it may not
+  std::atomic<bool> create_done_{false};     ///< Create returned
+  bool start_finished_ = false;       ///< FinishStart ran (Create, StepVolume)
+  std::vector<PeerVersion> peers_;    ///< by container (Create, StepVolume)
+  std::atomic<clio::run::u64> volume_refusals_{0};   ///< operations refused
+  std::atomic<clio::run::u64> volume_logged_ms_{0};  ///< last one logged
   /** The tag's id was compared with what the name's owner says. */
   std::atomic<bool> sys_checked_{false};
   std::atomic<bool> xattr_checked_{false};
@@ -2351,13 +2359,92 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume StoreOrphans();
 
   // ---- system records (fs_sys_records.cc) ----
+  // ---- whether this build may serve the volume (fs_volume.cc) ----
+  /** What reading a version record gave. */
+  enum class VersionRead {
+    kNone,    ///< there is none
+    kKnown,   ///< one this build knows
+    kNewer,   ///< a newer one: the volume is refused
+    kFailed,  ///< not read
+  };
+  /** What a container's own log says about the volume's version. */
+  struct PeerVersion {
+    bool known_ = false;           ///< it answered with one this build knows
+    clio::run::u64 retry_ms_ = 0;  ///< not asked again before (SteadyMs)
+  };
+  /** Test hook: with CLIO_TEST_IGNORE_LOCAL_SYS_TAGS set this node's records
+   *  in LocalSysTag() are not read, as on the first start after an upgrade.
+   *  @return true to ignore them */
+  static bool IgnoreLocalSysForTest();
+  /** Test hook: with that variable 1 the other nodes' records are ignored
+   *  too (with 2 only this node's own).
+   *  @return true to ignore them */
+  static bool IgnorePeerSysForTest();
   /**
-   * Read this container's volume version record; write the current one if
-   * there is none or an older one (#1615). A newer one is refused: that
-   * build's metadata may not be readable here.
-   * @param ok receives false if the container must not be served
+   * Find out whether this build may serve the volume; on success store its
+   * version and set volume_ok_. When that needs a node that is down
+   * nothing is set, and StepVolume tries again.
+   * @param ok OUT false when the volume is refused
    */
   clio::run::TaskResume CheckVolumeVersion(bool &ok);
+  /**
+   * Read this container's own version record; refuse a newer one.
+   * @param tag the tag it is a key of (null: there is none)
+   * @param out OUT what was found
+   */
+  clio::run::TaskResume ReadOwnVersion(clio::cte::core::TagId tag,
+                                       VersionRead *out);
+  /** Store this build's version as this container's record.
+   *  @param ok OUT whether it is stored */
+  clio::run::TaskResume WriteOwnVersion(bool *ok);
+  /** Ask every live container not heard yet for its version, and refuse the
+   *  volume if one is newer. One that was down is asked again. */
+  clio::run::TaskResume ComparePeerVersions();
+  /** Stop serving: a container was written by a newer build.
+   *  @param container that container  @param version its version */
+  void RefuseVolume(clio::run::u32 container, clio::run::u32 version);
+  /**
+   * The part of the start that may change the volume: its flags and root, the
+   * names of its links. Runs once the version is known.
+   * @param ok OUT false when the volume must not be served
+   */
+  clio::run::TaskResume FinishStart(bool &ok);
+  /** Periodic (StepSysTags): finish a check Create could not finish, and
+   *  compare with the other containers. */
+  clio::run::TaskResume StepVolume();
+  /**
+   * The error for something this container's store does not have.
+   * @return ENOENT; EHOSTDOWN while the volume's version is unknown, since
+   *     the store may have been lost and the thing still exist
+   */
+  int MissingErrno() const;
+  /**
+   * Hold back what must not run before the volume's version is known.
+   * @param method the task's method
+   * @param task the task
+   * @param err OUT 0: run it. Else it fails with this errno
+   */
+  clio::run::TaskResume AwaitVolume(
+      clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> &task,
+      int &err);
+  /** Whether a task runs whatever is known of the volume.
+   *  @param method its method  @param task the task */
+  static bool RunsUnchecked(clio::run::u32 method,
+                            clio::run::shared_ptr<clio::run::Task> &task);
+  /** Whether a task changes the volume.
+   *  @param method its method  @param task the task */
+  static bool TaskChanges(clio::run::u32 method,
+                          clio::run::shared_ptr<clio::run::Task> &task);
+  /** Whether a shard op changes the volume.
+   *  @param op its FsShardOp  @param enc its encoded request */
+  static bool ShardOpChanges(clio::run::u32 op, const std::string &enc);
+  /** Fail a task without running it.
+   *  @param method its method  @param task the task  @param err the errno */
+  static void FailTask(clio::run::u32 method,
+                       clio::run::shared_ptr<clio::run::Task> &task, int err);
+  /** Log that an operation was refused (rate-limited).
+   *  @param err the errno it got */
+  void NoteVolumeRefusal(int err);
   /**
    * Start-up, after LoadLocalSysTags: find the system tags this node's log
    * does not name, read the orphan list and destroy the orphans (handles do not
@@ -2397,8 +2484,9 @@ class Runtime : public clio::run::Container {
    * one, this node was part of the volume and lost its store: start past the
    * reservation and warn that copies are missing (#1606). Nodes that are down
    * are not waited for.
+   * @param had OUT whether another node had a copy
    */
-  clio::run::TaskResume CheckEmptied();
+  clio::run::TaskResume CheckEmptied(bool *had);
   /**
    * Read the reservation builds before #1595 kept under the named tag.
    * @param sys that tag

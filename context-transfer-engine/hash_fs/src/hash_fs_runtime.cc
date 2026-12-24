@@ -281,23 +281,24 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // orphan list and the ids of clio-fs's named tags are read up front.
   CLIO_CO_AWAIT(LoadSysRecords());
   if (is_restart_) CLIO_CO_AWAIT(ReconcileRestoredStreams());
-  {
-    // The root's home holds the volume's flags (created with the volume):
-    // a configuration that disagrees would key names differently.
+  if (volume_ok_.load()) {
     bool flags_ok = true;
-    CLIO_CO_AWAIT(CheckVolumeFlags(flags_ok));
+    CLIO_CO_AWAIT(FinishStart(flags_ok));
     if (!flags_ok) {
+      volume_refused_.store(true);
+      volume_ok_.store(false);
       fields->return_code_ = EINVAL;
       CLIO_CO_RETURN;
     }
+  } else {
+    HLOG(kError, "filesystem: container {} has no record of the volume's "
+         "version and could not ask every node that may. It serves what it "
+         "has, refuses changes, and tries again every second", container_id_);
   }
-  // On a restart, name every link this container homes in the CTE again:
-  // idempotent, and it names the files of a volume written before links
-  // had flat CTE tag names (the core drops those old names itself).
-  if (is_restart_) CLIO_CO_AWAIT(RepublishHomeNames());
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
        next_pool_id_.ToString(), NumContainers());
+  create_done_.store(true);
   EnsurePurgeDrain();  // also publishes the queued tag names
   fields->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -2910,7 +2911,13 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     auto s = cte_.AsyncGetBlobSize(xtag, key,
                                    clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(s);
-    const clio::run::u64 len = s->GetReturnCode() == 0 ? s->size_ : 0;
+    const clio::run::u32 src = s->GetReturnCode();
+    const clio::run::u64 len = src == 0 ? s->size_ : 0;
+    if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
+      resp.rc_ = MissingErrno();  // it may have some
+    } else if (src != 0 && src != kCteBlobNotFoundRc) {
+      resp.rc_ = EIO;  // not "none": a set would then drop the others
+    }
     if (len > 0) {
       auto *ipc = CLIO_IPC;
       ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(len);
@@ -2919,10 +2926,21 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    buf.shm_.template Cast<void>(),
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
-        if (g->GetReturnCode() == 0) xa = DeserializeXattrs(buf.ptr_, len);
+        if (g->GetReturnCode() == 0) {
+          xa = DeserializeXattrs(buf.ptr_, len);
+        } else {
+          resp.rc_ = EIO;
+        }
         ipc->FreeBuffer(buf);
+      } else {
+        resp.rc_ = ENOMEM;
       }
     }
+  }
+  if (resp.rc_ != 0) {
+    std::lock_guard<std::mutex> g(xattr_mu_);
+    xattr_busy_.erase(req.id_);
+    CLIO_CO_RETURN;
   }
   bool store = false;
   const clio::run::u32 xflags = req.flags_ & 0xFFu;
