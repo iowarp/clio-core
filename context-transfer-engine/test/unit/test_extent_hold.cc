@@ -1398,9 +1398,11 @@ TEST_CASE("extent hold: a tier found full is extended until it has room",
     REQUIRE(RunPhase("grown_check", work) == 0);
     server.Stop();
   }
+#ifndef _WIN32  // there Stop() ends the process at once, like Kill()
   const std::uintmax_t after = fs::file_size(TierFile(work));
   INFO("file size after a clean stop: " << after);
   REQUIRE(after == kTierBytes);
+#endif
   fs::remove_all(work);
 }
 
