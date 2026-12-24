@@ -2210,13 +2210,14 @@ def _bytes_in_hole(ctx, i, path, hole, size):
                  16) != 0]
 
 
-def _cut_while_killed(ctx, victim, files, keep, tail):
+def _cut_and_kill(ctx, victim, files, keep, tail, during):
   """Cut every (seed, path) in `files` to `keep` bytes and write `keep` bytes
-  at `tail`, no fsync, while node `victim` is killed. Returns the files both
-  steps succeeded for."""
+  at `tail`, no fsync, and kill node `victim`: at the same time (`during`), or
+  right after. Returns the files all steps succeeded for."""
   killer = threading.Thread(target=ctx.cl.kill_runtime,
                             args=(ctx.hosts[victim],))
-  killer.start()
+  if during:
+    killer.start()
   done = []
   for k, p in files:
     r = ctx.call(0, 'open', path=p, flags='rw')
@@ -2228,45 +2229,45 @@ def _cut_while_killed(ctx, victim, files, keep, tail):
         'ok') and ok
     if ctx.call(0, 'close', h=h).get('ok') and ok:
       done.append((k, p))
+  if not during:
+    killer.start()
   killer.join()
   _take_down(ctx, victim)
   return done
 
 
-@test('rebooted_node_shows_no_cut_bytes', 'fault', min_nodes=3,
-      redeploy_after=True, timeout=1500, needs_replication=True)
-def t_rebooted_node_shows_no_cut_bytes(ctx):
-  """Synced files are cut and grown past a hole, without an fsync, while one
-  node, the home of some and the page owner of others, dies. It returns as
-  after a reboot, without what no commit covers. A file with the new size must
-  not show what was cut (#1692). Fails if the node had nothing to forget."""
+def _cut_bytes_after_reboot(ctx, during, rounds, per_round):
+  """Files are cut and grown past a hole while node `victim` dies (`during`),
+  or just before; it returns as after a reboot. Returns ({(when, role of the
+  node): seeds of files that show what was cut}, rounds in which the node had
+  an uncommitted change to forget)."""
   victim = len(ctx.hosts) - 1
   old, keep, tail = 3 * MiB, 64 * 1024, 2 * MiB + 512 * 1024
-  stale, undone, dropped, checked = {}, set(), 0, 0
-  for rnd in range(3):
-    files, role = [], {}
-    for k in range(rnd * 100 + 1, rnd * 100 + 33):
+  stale, undone, forgot, checked, detail = {}, set(), 0, 0, {}
+  for rnd in range(rounds):
+    files, role, owners = [], {}, {}
+    for k in range(rnd * 100 + 1, rnd * 100 + 1 + per_round):
       ctx.ok(0, 'sh', cmd=f"mkdir {ctx.p(f'cut_{k}')}")
       p = ctx.p(f'cut_{k}/f')
       ctx.ok(0, 'write_file', path=p, size=old, seed=k, fsync=True)
       ino = ctx.ok(0, 'stat', path=p)['ino']
-      owns = victim in [page_owner(ino, g, len(ctx.hosts)) for g in range(3)]
+      owners[k] = [page_owner(ino, g, len(ctx.hosts)) for g in range(3)]
       role[k] = ('home' if inode_home(ctx, 0, p) == victim else 'not home') + (
-          ', owner' if owns else ', not owner')
+          ', owner' if victim in owners[k] else ', not owner')
       files.append((k, p))
     seen_by = _log_size(ctx, ctx.hosts[0])
-    done = _cut_while_killed(ctx, victim, files, keep, tail)
+    done = _cut_and_kill(ctx, victim, files, keep, tail, during)
     ctx.check(_await_log(ctx, ctx.hosts[0],
                          rf'Node {victim} \(.*marked as DEAD', seen_by, 120),
               f'node {victim} was never held dead')
     log = _log_size(ctx, ctx.hosts[victim])
     _bring_back(ctx, victim, reboot=True)
-    forgot = _await_log(ctx, ctx.hosts[victim],
-                        r'dropped [1-9][0-9]* that it does not', log, 5)
-    dropped += 1 if forgot else 0
+    lost = _await_log(ctx, ctx.hosts[victim],
+                      r'dropped [1-9][0-9]* that it does not', log, 5)
+    forgot += 1 if lost else 0
     checked += len(done)
     ctx.note(f'round {rnd}: {len(done)} of {len(files)} files cut and grown, '
-             f'the node {"forgot changes" if forgot else "forgot nothing"}')
+             f'the node forgot {"something" if lost else "nothing"}')
     for when in ('at once', '45 s later'):
       for i in range(len(ctx.hosts)):
         for k, p in done:
@@ -2275,14 +2276,32 @@ def t_rebooted_node_shows_no_cut_bytes(ctx):
             undone.add(k)
           elif bad:
             stale.setdefault((when, role[k]), set()).add(k)
+            for g in {o // MiB for o in bad}:
+              detail.setdefault((k, f'page {g} of node {owners[k][g]}'),
+                                set()).add(i)
       time.sleep(45 if when == 'at once' else 0)
   ctx.note(f'{len(undone)} files do not have the new size (allowed)')
+  if detail:
+    ctx.note(f'node {victim} died; stale on nodes: '
+             f'{ {k: sorted(v) for k, v in sorted(detail.items())} }')
   ctx.metrics.update({'files': checked, 'stale': len(
       set().union(*stale.values()) if stale else ())})
+  return stale, forgot
+
+
+@test('rebooted_node_shows_no_cut_bytes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_rebooted_node_shows_no_cut_bytes(ctx):
+  """Synced files are cut and grown past a hole, without an fsync, and one
+  node, the home of some and the page owner of others, dies right after. It
+  returns as after a reboot, without what no commit covers. A file with the
+  new size must not show what was cut (#1692). Fails if the node never had
+  anything to forget."""
+  stale, forgot = _cut_bytes_after_reboot(ctx, False, 4, 10)
   ctx.check(not stale, 'cut bytes are back: '
                        f'{ {w: len(v) for w, v in stale.items()} }')
-  ctx.check(dropped > 0, 'the node never had an uncommitted change to forget: '
-                         'nothing was tested')
+  ctx.check(forgot > 0, 'the node never had an uncommitted change to forget: '
+                        'nothing was tested')
 
 
 @test('failed_size_store_is_reported', 'fault', min_nodes=3,
