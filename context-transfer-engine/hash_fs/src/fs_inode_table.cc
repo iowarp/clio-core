@@ -351,7 +351,7 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
                                       : clio::cte::core::kCtePutReplace;
   // A delete must work on a full store (#1684). Its image can be larger than
   // the old one: creates that failed left rows in memory.
-  if (!blob.append_ && blob.removes_) flags |= clio::cte::core::kCtePutReserve;
+  if (!blob.append_) flags |= blob.reserve_flags_;
   // The level THIS put asked for decides whether it retries. Reading
   // inode_volatile_only_ again after the await let another task's
   // successful fallback (which sets it) cancel this task's retry: its
@@ -1284,9 +1284,9 @@ clio::run::TaskResume Runtime::WriteImageInstead(
     k = slot->blk_.index_;
     // It may hold changes made since this commit began. Those are written
     // again by their own commit, and a load skips what the image has.
-    const bool removes = blob.removes_;
+    const clio::run::u32 reserve_flags = blob.reserve_flags_;
     blob = MakeImageWrite(slot->blk_);
-    blob.removes_ = removes;
+    blob.reserve_flags_ = reserve_flags;
   }
   CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, wrc));
   CLIO_CO_RETURN;
@@ -1409,14 +1409,23 @@ void Runtime::RegisterResyncedLocked(TableBlockSlot &slot,
 }
 
 namespace {
-/** @return whether one of the changes removes a row */
-bool RemovesRows(const std::vector<TableDelta> &deltas) {
+/**
+ * How much of a full store's reserve a commit may use. One that removes at
+ * least as many rows as it writes gets all of it: such commits cannot make the
+ * table grow. One with fewer removals (creates that share a commit with an
+ * unlink) gets all but the last quarter, so that however many creates come,
+ * the deletes after them still find space. One without removals gets none.
+ * @param deltas the changes of the commit
+ * @return put flags
+ */
+clio::run::u32 ReserveFlags(const std::vector<TableDelta> &deltas) {
+  size_t removed = 0, written = 0;
   for (const TableDelta &d : deltas) {
-    for (const TableDeltaOp &op : d.ops_) {
-      if (!op.present_) return true;
-    }
+    for (const TableDeltaOp &op : d.ops_) ++(op.present_ ? written : removed);
   }
-  return false;
+  if (removed == 0) return 0;
+  return clio::cte::core::kCtePutReserve |
+         (removed >= written ? clio::cte::core::kCtePutReserveLast : 0u);
 }
 }  // namespace
 
@@ -1462,7 +1471,7 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
         }
         deltas.swap(slot->unpushed_);
         TakePersistLocked(*slot, deltas, &blob);
-        blob.removes_ = RemovesRows(deltas);
+        blob.reserve_flags_ = ReserveFlags(deltas);
         reg = slot->holders_;
         if (slot->holders_unknown_) {
           resync = true;

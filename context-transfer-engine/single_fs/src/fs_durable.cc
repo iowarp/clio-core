@@ -274,6 +274,7 @@ int Fs::Mount() {
     put_pages_.clear();
     untracked_pages_.clear();
   }
+  (void)store_.CheckRoom();  // what the first creates may use
   stop_ = false;
   reaper_stop_ = false;
   thread_ = std::thread([this] { Loop(); });
@@ -452,26 +453,103 @@ int Fs::FlushJournal() {
   return CommitChunk(c);
 }
 
+namespace {
+/** Payload of a journal chunk on a full store. */
+constexpr size_t kFullPiece = 256 * 1024;
+
+/** A chunk cut out of a longer one. */
+struct Piece {
+  Chunk c;
+  bool frees = false;  ///< a record in it frees an inode, or cuts one
+};
+
+/** @return whether writing this record down lets space go */
+bool RecFrees(const Rec &r) {
+  return r.type == kRecUnlink || r.type == kRecRelease ||
+         r.type == kRecRmXattr || r.type == kRecTrim ||
+         (r.type == kRecRename && (r.flags & kRecFlagFreed) != 0);
+}
+
+/**
+ * Cut a chunk into pieces of whole records, numbered from its number on.
+ * @param c the chunk
+ * @param limit payload bytes per piece (a longer record gets its own)
+ * @param out receives at least one piece
+ * @return false if the payload does not decode
+ */
+bool CutChunk(const Chunk &c, size_t limit, std::vector<Piece> *out) {
+  Reader rd(c.payload.data(), c.payload.size());
+  size_t begin = 0;
+  u64 first = c.first_seq;
+  Piece p;
+  while (rd.Left() > 0) {
+    const size_t at = c.payload.size() - rd.Left();
+    Rec r;
+    if (!DecodeRec(&rd, &r)) return false;
+    const size_t end = c.payload.size() - rd.Left();
+    if (at > begin && end - begin > limit) {
+      p.c.payload = c.payload.substr(begin, at - begin);
+      out->push_back(std::move(p));
+      p = Piece{};
+      begin = at;
+      first = r.seq;
+    }
+    p.c.no = c.no + out->size();
+    p.c.first_seq = first;
+    p.c.last_seq = r.seq;
+    p.frees = p.frees || RecFrees(r);
+  }
+  p.c.last_seq = c.last_seq;
+  p.c.payload = c.payload.substr(begin);
+  out->push_back(std::move(p));
+  return true;
+}
+}  // namespace
+
 int Fs::CommitChunk(const Chunk &c) {
+  std::vector<Piece> pieces;
+  int rc = 0;
+  size_t done = 0;
+  if (!store_.Full()) {
+    // The plain put; it tells the store full when it finds no space.
+    rc = CommitPiece(c, false);
+    if (rc == 0) return 0;
+  }
+  if (!CutChunk(c, kFullPiece, &pieces)) return EIO;  // our own encoding
+  if (rc == 0 || rc == ENOSPC) {
+    for (rc = 0; done < pieces.size(); ++done) {
+      rc = CommitPiece(pieces[done].c, pieces[done].frees);
+      if (rc != 0) break;
+    }
+  }
+  std::lock_guard<NsMutex> g(mu_);
+  if (rc == 0) {
+    next_chunk_ = c.no + pieces.size();
+    return 0;
+  }
+  // Not durable: these records go back in front, and the next try rewrites
+  // the same chunk number (a torn copy there must not end the journal before
+  // a later chunk). No other take came between: dmu_ is held.
+  std::string rest;
+  for (size_t i = done; i < pieces.size(); ++i) rest += pieces[i].c.payload;
+  jbuf_.insert(0, rest);
+  jbuf_first_ = pieces[done].c.first_seq;
+  if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
+  next_chunk_ = pieces[done].c.no;
+  return rc;
+}
+
+int Fs::CommitPiece(const Chunk &c, bool frees) {
   int rc = 0;
   for (int tries = 0; tries < 2; ++tries) {
     const u64 generation = Store::Generation();
-    rc = store_.PutChunk(c);
+    rc = store_.PutChunk(c, frees);
     if (rc == 0) rc = store_.SyncJournal();
     if (Store::Generation() == generation) break;
     rc = rc != 0 ? rc : EIO;  // replaced in between: the put may be lost
   }
+  if (rc != 0) return rc;
   std::lock_guard<NsMutex> g(mu_);
-  if (rc != 0) {
-    // Not durable: the records go back in front, and the next try rewrites
-    // the same chunk number (a torn copy there must not end the journal
-    // before a later chunk).
-    jbuf_.insert(0, c.payload);
-    jbuf_first_ = c.first_seq;
-    if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
-    next_chunk_ = c.no;  // no other take came between: dmu_ is held
-    return rc;
-  }
   chunks_.emplace_back(c.no, c.last_seq);
   durable_seq_ = c.last_seq;
   // Freed files whose free record is now durable: their data can go now,
@@ -586,17 +664,21 @@ bool Fs::MakeRoom() {
   constexpr auto kRetry = std::chrono::seconds(1);
   constexpr auto kReapWait = std::chrono::seconds(10);
   std::lock_guard<std::mutex> rg(room_mu_);
-  if (!store_.Full() || store_.CheckRoom()) return true;
+  if (store_.Admit(kCreateRoom)) return true;  // another caller made room
   const u64 frees = frees_seen_.load();
   const auto now = std::chrono::steady_clock::now();
-  if (frees == room_frees_ && now - room_time_ < kRetry) return false;
-  {
-    // Its journal commit queues the data of deleted files for the reaper even
-    // if the items after it do not fit; so the result does not matter here.
-    std::lock_guard<std::mutex> dg(dmu_);
-    (void)WriteBack();
+  if (store_.Full() && frees == room_frees_ && now - room_time_ < kRetry) {
+    return false;
   }
-  {
+  // Everything admitted so far must be written before the free space counts.
+  // The first round's journal commit queues the data of deleted files for the
+  // reaper even if the items after it do not fit; the second finds that room.
+  int rc = ENOSPC;
+  for (int round = 0; round < 2 && rc == ENOSPC; ++round) {
+    {
+      std::lock_guard<std::mutex> dg(dmu_);
+      rc = WriteBack();
+    }
     std::unique_lock<NsMutex> lk(mu_);
     (void)reap_idle_cv_.wait_for(lk, kReapWait, [this] {
       return reap_queue_.empty() && !reaping_;
@@ -604,7 +686,9 @@ bool Fs::MakeRoom() {
   }
   room_frees_ = frees;
   room_time_ = std::chrono::steady_clock::now();
-  return store_.CheckRoom();
+  if (rc == 0 && store_.CheckRoom()) return true;
+  store_.SetFull();
+  return false;
 }
 
 int Fs::WaitDurable(u64 seq) {

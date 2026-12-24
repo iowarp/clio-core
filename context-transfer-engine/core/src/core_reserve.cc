@@ -65,6 +65,10 @@ constexpr clio::run::u64 kAllocUnit = 4096;  ///< the bdev's block unit
 /** A put keeps asking for the reserve while others return what they took from
  *  it, and gives up once nothing was freed for this long. */
 constexpr std::chrono::milliseconds kReserveIdle(1000);
+/** The same once a put has waited in vain and nothing was freed since: a
+ *  store without a reserve must not take a second to refuse each delete. Still
+ *  long enough for a commit round under way to return what it holds. */
+constexpr std::chrono::milliseconds kReserveIdleDry(50);
 constexpr double kReservePollUs = 1000.0;
 
 clio::run::u64 AllocSize(clio::run::u64 size) {
@@ -81,6 +85,10 @@ clio::run::u64 Runtime::ReserveOf(const TargetInfo &target) {
           clio::run::bdev::PersistenceLevel::kVolatile) {
     return 0;
   }
+  // Test hook: a reserve small enough to run out.
+  static const std::string fixed =
+      ctp::SystemInfo::Getenv("CLIO_TEST_RESERVE_BYTES");
+  if (!fixed.empty()) return std::stoull(fixed) / kAllocUnit * kAllocUnit;
   return std::min(target.max_capacity_ / kReserveFraction, kReserveMax) /
          kAllocUnit * kAllocUnit;
 }
@@ -135,9 +143,12 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
     TargetInfo from;
     bool ok = need == 0;
     clio::run::u64 seen = extent_hold_.settled_.load();
-    auto freed_at = std::chrono::steady_clock::now();
-    while (!ok &&
-           std::chrono::steady_clock::now() - freed_at < kReserveIdle) {
+    const auto start = std::chrono::steady_clock::now();
+    auto freed_at = start;
+    bool waited = false;
+    while (!ok && std::chrono::steady_clock::now() - freed_at <
+                      (reserve_dry_.load() == seen ? kReserveIdleDry
+                                                   : kReserveIdle)) {
       for (TargetInfo &t : targets) {
         if (ReserveOf(t) == 0 || !TargetNodeAlive(t) ||
             static_cast<int>(t.persistence_level_) < min_persistence_level) {
@@ -157,9 +168,16 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
       const clio::run::u64 now = extent_hold_.settled_.load();
       if (now != seen) freed_at = std::chrono::steady_clock::now();
       seen = now;
+      waited = true;
       CLIO_CO_AWAIT(clio::run::yield(kReservePollUs));
     }
+    if (waited) {
+      NoteReserveWait(ok, std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start)
+                              .count());
+    }
     if (!ok) {
+      reserve_dry_.store(extent_hold_.settled_.load());
       error_code = 3;
       CLIO_CO_RETURN;
     }
@@ -181,6 +199,23 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteReserveWait(bool got_space, double waited_ms) {
+  const clio::run::u64 waits = reserve_waits_.fetch_add(1) + 1;
+  if (!got_space) reserve_refusals_.fetch_add(1);
+  const clio::run::u64 now_s =
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+  clio::run::u64 last = reserve_logged_s_.load();
+  if (now_s == last || !reserve_logged_s_.compare_exchange_strong(last, now_s)) {
+    return;
+  }
+  HLOG(kWarning,
+       "The store is full and its reserve was empty: {} write(s) waited for "
+       "space so far, {} of them were refused; the last waited {} ms",
+       waits, reserve_refusals_.load(), waited_ms);
 }
 
 void Runtime::DebitTarget(const clio::run::PoolId &target_id,

@@ -75,12 +75,28 @@ class Store {
    *  written now comes out of the core's reserve. */
   bool Full() const { return full_.load(std::memory_order_relaxed); }
   /** Note that the store is full. */
-  void SetFull() { full_.store(true, std::memory_order_relaxed); }
+  void SetFull() {
+    full_.store(true, std::memory_order_relaxed);
+    admit_.store(0, std::memory_order_relaxed);
+  }
   /**
    * Ask the core for its free space, and end Full() if there is some again.
+   * What Admit() hands out from here on is bounded by it, so the caller first
+   * writes back everything admitted before: the core does not know of it.
    * @return true if the store is not full (any more)
    */
   bool CheckRoom();
+  /**
+   * Take room for a change that makes the namespace larger. The change is only
+   * written back later, so it is counted here when it is made.
+   * @param bytes an upper bound of what its items will occupy
+   * @return false if CheckRoom must look at the store first
+   */
+  bool Admit(clio::run::u64 bytes) {
+    if (Full()) return false;
+    const auto n = static_cast<clio::run::i64>(bytes);
+    return admit_.fetch_sub(n, std::memory_order_relaxed) >= n;
+  }
 
   /**
    * @param core the CTE core pool holding the filesystem
@@ -174,9 +190,11 @@ class Store {
   /**
    * Write journal chunk `no` (not durable until SyncJournal).
    * @param c the chunk (payload = encoded records)
+   * @param frees a record in it frees space: on a full store it may use all of
+   *        the core's reserve, others leave the last quarter
    * @return 0 or an errno
    */
-  int PutChunk(const Chunk &c);
+  int PutChunk(const Chunk &c, bool frees);
 
   /**
    * The chunk numbers on the core, ascending.
@@ -363,6 +381,7 @@ class Store {
                 const std::string &bytes, bool in_place, bool commit = false);
 
   std::atomic<bool> full_{false};  ///< see Full()
+  std::atomic<clio::run::i64> admit_{0};  ///< bytes Admit() may still give out
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a

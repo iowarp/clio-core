@@ -1442,6 +1442,17 @@ private:
                                           int min_persistence_level,
                                           ReserveShare share,
                                           clio::run::u32 &error_code);
+  /** extent_hold_.settled_ when a put last waited for the reserve in vain. */
+  std::atomic<clio::run::u64> reserve_dry_{~0ull};
+  std::atomic<clio::run::u64> reserve_waits_{0};     ///< puts that waited for it
+  std::atomic<clio::run::u64> reserve_refusals_{0};  ///< of these, in vain
+  std::atomic<clio::run::u64> reserve_logged_s_{0};  ///< second of the last log
+  /**
+   * Count a put that found the reserve empty; logs at most once a second.
+   * @param got_space whether it got its space in the end
+   * @param waited_ms how long it waited
+   */
+  void NoteReserveWait(bool got_space, double waited_ms);
   /** Take `bytes` off a target's count of free bytes. */
   void DebitTarget(const clio::run::PoolId &target_id, clio::run::u64 bytes);
 

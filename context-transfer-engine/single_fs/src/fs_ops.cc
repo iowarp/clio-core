@@ -134,7 +134,7 @@ int Fs::TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
     *out = e->rec.attr;
     return 0;
   }
-  if (store_.Full()) return kNoRoom;
+  if (!store_.Admit(kCreateRoom + name.size() + target.size())) return kNoRoom;
   u64 ino = 0;
   rc = MintInoLocked(&ino);
   if (rc != 0) return rc;
@@ -179,7 +179,7 @@ int Fs::TryLink(u64 ino, u64 parent, const std::string &name, Attr *out) {
   BlockEnt *b = BlockForLocked(parent, name, &rc);
   if (b == nullptr) return rc;
   if (b->rec.entries.count(name) != 0) return EEXIST;
-  if (store_.Full()) return kNoRoom;
+  if (!store_.Admit(kCreateRoom + name.size())) return kNoRoom;
   Rec r;
   r.type = kRecLink;
   r.ino = ino;
@@ -250,8 +250,8 @@ int Fs::Rmdir(u64 parent, const std::string &name) {
   return LogApplyLocked(&r);
 }
 
-int Fs::TryRename(u64 parent, const std::string &name, u64 parent2,
-                  const std::string &name2, u32 flags) {
+int Fs::Rename(u64 parent, const std::string &name, u64 parent2,
+               const std::string &name2, u32 flags) {
   int rc = CheckName(name);
   if (rc == 0) rc = CheckName(name2);
   if (rc != 0) return rc;
@@ -271,7 +271,6 @@ int Fs::TryRename(u64 parent, const std::string &name, u64 parent2,
   const bool dst_exists = dit != db->rec.entries.end();
   if ((flags & kRenameNoReplace) && dst_exists) return EEXIST;
   if ((flags & kRenameExchange) && !dst_exists) return ENOENT;
-  if (!dst_exists && store_.Full()) return kNoRoom;
   Rec r;
   r.type = kRecRename;
   r.ino = src.ino;
@@ -414,7 +413,7 @@ int Fs::TrySetXattr(u64 ino, const std::string &name,
   const bool exists = e->rec.xattrs.count(name) != 0;
   if (exists && (flags & 1)) return EEXIST;    // XATTR_CREATE
   if (!exists && (flags & 2)) return ENODATA;  // XATTR_REPLACE
-  if (store_.Full()) return kNoRoom;
+  if (!store_.Admit(kCreateRoom + 2 * value.size())) return kNoRoom;
   Rec r;
   r.type = kRecSetXattr;
   r.ino = ino;

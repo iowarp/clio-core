@@ -112,7 +112,8 @@ struct BlockBlobWrite {
   bool append_ = false;            ///< append the frame; else replace the blob
   std::string bytes_;              ///< the frame to write (empty: no write)
   clio::run::u64 expect_end_ = 0;  ///< append: the blob length it must land at
-  bool removes_ = false;           ///< drops entries: an image may use the reserve
+  /// Put flags for an image that finds no space (kCtePutReserve...), or 0.
+  clio::run::u32 reserve_flags_ = 0;
 };
 
 /**

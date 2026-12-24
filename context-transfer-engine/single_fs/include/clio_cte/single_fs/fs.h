@@ -151,10 +151,7 @@ class Fs {
   int Rmdir(u64 parent, const std::string &name);
   /** rename (flags: RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2). */
   int Rename(u64 parent, const std::string &name, u64 parent2,
-             const std::string &name2, u32 flags) {
-    return WithRoom(
-        [&] { return TryRename(parent, name, parent2, name2, flags); });
-  }
+             const std::string &name2, u32 flags);
   /** setattr of the fields in `mask` (kSet*); returns the new attributes. */
   int SetAttr(u64 ino, u32 mask, const Attr &in, Attr *out);
   /** readlink. */
@@ -419,8 +416,6 @@ class Fs {
                 u32 uid, u32 gid, const std::string &target, bool excl,
                 Attr *out, bool *created);
   int TryLink(u64 ino, u64 parent, const std::string &name, Attr *out);
-  int TryRename(u64 parent, const std::string &name, u64 parent2,
-                const std::string &name2, u32 flags);
   int TrySetXattr(u64 ino, const std::string &name, const std::string &value,
                   int flags);
 
@@ -435,6 +430,9 @@ class Fs {
   bool MakeRoom();
   /** What an operation returns instead of growing a full namespace. */
   static constexpr int kNoRoom = -1;
+  /** Space a new name may take on the device: its inode's two slots, and its
+   *  share of a directory block and of the journal, in 4 KiB units. */
+  static constexpr u64 kCreateRoom = 16 * 1024;
   /**
    * Run an operation that makes the namespace larger; if the store is full,
    * make room and run it once more. A full store must not take new names:
@@ -461,11 +459,21 @@ class Fs {
   bool TakeJournalLocked(Chunk *c);
   /**
    * Put and sync a taken chunk; on failure its records go back in front of
-   * the buffer. Caller holds dmu_.
+   * the buffer. On a full store it goes in small pieces, each its own chunk:
+   * the space of the files the first ones delete makes room for the next, and
+   * a long run of deletes never needs more than one piece of the core's
+   * reserve at a time (#1686). Caller holds dmu_.
    * @param c the chunk TakeJournalLocked filled
    * @return 0 or an errno
    */
   int CommitChunk(const Chunk &c);
+  /**
+   * Put and sync one chunk, and queue the data its records freed.
+   * @param c the chunk
+   * @param frees whether a record in it frees something
+   * @return 0 or an errno, having changed nothing in memory
+   */
+  int CommitPiece(const Chunk &c, bool frees);
   int WriteBack();
   /**
    * Make a superblock durable: committed_ with `change` applied, the next

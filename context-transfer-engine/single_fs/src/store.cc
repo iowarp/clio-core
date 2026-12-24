@@ -171,6 +171,8 @@ bool Store::CheckRoom() {
   auto f = core_.AsyncGetCapacity(PoolQuery::Local());
   f.Wait();
   if (f->GetReturnCode() == 0 && f->remaining_capacity_ >= kRoom) {
+    admit_.store(static_cast<clio::run::i64>(f->remaining_capacity_ / 2),
+                 std::memory_order_relaxed);
     full_.store(false, std::memory_order_relaxed);
   }
   return !Full();
@@ -256,7 +258,7 @@ int Store::SnapshotCore() {
   return CoreErrno(f->GetReturnCode());
 }
 
-int Store::PutChunk(const Chunk &c) {
+int Store::PutChunk(const Chunk &c, bool frees) {
   fmt::ChunkHeader h;
   h.chunk_no_ = c.no;
   h.first_seq_ = c.first_seq;
@@ -265,7 +267,7 @@ int Store::PutChunk(const Chunk &c) {
   fmt::EncodeChunk(h, c.payload, &blob);
   // In place: a chunk number is written again only if its commit failed, so
   // nobody was told that its records are durable.
-  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true, true);
+  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true, frees);
 }
 
 int Store::ListChunks(std::vector<u64> *out) {
