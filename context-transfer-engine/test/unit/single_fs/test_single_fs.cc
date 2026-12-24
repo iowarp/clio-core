@@ -1351,6 +1351,28 @@ struct Ballast {
     }
   }
 
+  /**
+   * Fill until a pass finds no more room for two seconds: the core gives back
+   * blocks of earlier replaces only with its next metadata flush.
+   */
+  void FillForGood() {
+    size_t before = 0;
+    do {
+      before = names.size();
+      Fill();
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      Fill();
+    } while (names.size() != before);
+  }
+
+  /** @return free bytes of the core's tiers, as it counts them right now */
+  u64 Free() {
+    auto c = core.AsyncGetCapacity(clio::run::PoolQuery::Local());
+    c.Wait();
+    CHK(c->GetReturnCode() == 0);
+    return c->remaining_capacity_;
+  }
+
   /** Delete all of them. */
   void Drop() {
     for (const std::string &name : names) {
@@ -1375,10 +1397,24 @@ void PhaseTruncFull() {
   sfs::Fs f(Opts());
   CHK(f.Mount() == 0);
   u64 ino[kFiles];
-  auto cut = [&f](u64 file, u64 size) {
-    sfs::Attr in, out;
-    in.size = size;
-    return f.SetAttr(file, sfs::kSetSize, in, &out);
+  Ballast ballast;
+  // Prints what a wrong answer needs to be explained: a truncate may only
+  // succeed on the full store if space came free (free bytes before/after).
+  auto cut = [&](int i) {
+    sfs::Attr in, out, now;
+    in.size = to[i];
+    const u64 before = ballast.Free();
+    const int rc = f.SetAttr(ino[i], sfs::kSetSize, in, &out);
+    const u64 after = ballast.Free();
+    const int arc = f.GetAttr(ino[i], &now);
+    fprintf(stderr,
+            "truncate file %d to %llu: returned %d (%s), free bytes %llu -> "
+            "%llu, size now %llu (getattr %d)\n",
+            i, static_cast<unsigned long long>(to[i]), rc, strerror(rc),
+            static_cast<unsigned long long>(before),
+            static_cast<unsigned long long>(after),
+            static_cast<unsigned long long>(now.size), arc);
+    return rc;
   };
   auto intact = [&](sfs::Fs &x, int i) {
     sfs::Attr a;
@@ -1398,18 +1434,17 @@ void PhaseTruncFull() {
     CHK(f.Fsync(ino[i]) == 0);
   }
   CHK(f.Checkpoint() == 0);
-  Ballast ballast;
-  ballast.Fill();
+  ballast.FillForGood();
   for (int i = 0; i < kFiles; ++i) {
-    INFO("truncate file " << i << " to " << to[i]);
-    CHK(cut(ino[i], to[i]) == ENOSPC);
+    ballast.Fill();  // what the truncate before gave back
+    CHK(cut(i) == ENOSPC);
     CHK(intact(f, i));
   }
   ballast.Drop();
   CHK(f.Checkpoint() == 0);
   for (int i = 0; i < kFiles; ++i) CHK(intact(f, i));
   // With room again it works.
-  CHK(cut(ino[1], to[1]) == 0);
+  CHK(cut(1) == 0);
   f.Unmount();
   sfs::Fs g(Opts());
   CHK(g.Mount() == 0);
@@ -1421,6 +1456,93 @@ void PhaseTruncFull() {
   CHK(g.GetAttr(ino[1], &a) == 0);
   CHK(a.size == to[1]);
   g.Unmount();
+}
+
+/** Delete files x0.. and check that their space can be used again. */
+void EmptyAndReuse(sfs::Fs &f, int files) {
+  for (int i = 0; i < files; ++i) {
+    CHK(f.Unlink(sfs::kRootIno, "x" + std::to_string(i)) == 0);
+  }
+  CHK(f.Checkpoint() == 0);
+  const u64 ino = Make(f, sfs::kRootIno, "again", sfs::kTypeFile);
+  CHK(ino != 0);
+  const std::string bytes = Pattern(1u << 20, 7);
+  CHK(f.Write(ino, 0, bytes.data(), bytes.size()) ==
+      static_cast<std::int64_t>(bytes.size()));
+  CHK(f.Fsync(ino) == 0);
+}
+
+/**
+ * Attributes of many files change on a store without a free block (#1686).
+ * Each of their inodes would go to a slot that does not exist yet, which is
+ * eight times the reserve: the write-back failed for good, and with it every
+ * later commit, also those of deletes.
+ */
+void PhaseFullAttrs() {
+  constexpr int kFiles = 2000;
+  sfs::Fs f(Opts());
+  CHK(f.Mount() == 0);
+  std::vector<u64> inos;
+  const std::string bytes = Pattern(4096, 1);
+  for (int i = 0; i < kFiles; ++i) {
+    inos.push_back(Make(f, sfs::kRootIno, "x" + std::to_string(i),
+                        sfs::kTypeFile));
+    CHK(inos.back() != 0);
+    CHK(f.Write(inos.back(), 0, bytes.data(), bytes.size()) == 4096);
+  }
+  CHK(f.Checkpoint() == 0);
+  Ballast ballast;
+  ballast.Fill();
+  for (const u32 mode : {0600u, 0640u}) {
+    for (const u64 ino : inos) {
+      sfs::Attr in, out;
+      in.mode = mode;
+      CHK(f.SetAttr(ino, sfs::kSetMode, in, &out) == 0);
+    }
+    CHK(f.Checkpoint() == 0);
+  }
+  f.Unmount();
+  sfs::Fs g(Opts());
+  CHK(g.Mount() == 0);
+  for (const u64 ino : inos) {
+    sfs::Attr a;
+    CHK(g.GetAttr(ino, &a) == 0);
+    CHK((a.mode & 0777) == 0640);
+    std::string got(4096, '\0');
+    CHK(g.Read(ino, 0, 4096, got.data()) == 4096);
+    CHK(got == bytes);
+  }
+  EmptyAndReuse(g, kFiles);
+  g.Unmount();
+}
+
+/**
+ * Data must leave room for the names made before it (#1686): they reach the
+ * device only with the next write-back. File data that took their space made
+ * that write-back fail for good.
+ */
+void PhaseFullNames() {
+  constexpr int kFiles = 2000;
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;  // only when somebody asks for it
+  sfs::Fs f(o);
+  CHK(f.Mount() == 0);
+  const u64 big = Make(f, sfs::kRootIno, "big", sfs::kTypeFile);
+  CHK(big != 0);
+  for (int i = 0; i < kFiles; ++i) {
+    CHK(Make(f, sfs::kRootIno, "x" + std::to_string(i), sfs::kTypeFile) != 0);
+  }
+  const std::string bytes = Pattern(1u << 20, 2);
+  std::int64_t rc = 0;
+  u64 at = 0;
+  while ((rc = f.Write(big, at, bytes.data(), bytes.size())) > 0) {
+    at += static_cast<u64>(rc);
+  }
+  CHK(rc == -ENOSPC);
+  CHK(at > (256u << 20));  // it did fill the store
+  CHK(f.Checkpoint() == 0);
+  EmptyAndReuse(f, kFiles);
+  f.Unmount();
 }
 
 }  // namespace
@@ -1466,6 +1588,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseDropOne();
   } else if (phase == "trunc_full") {
     PhaseTruncFull();
+  } else if (phase == "full_attrs") {
+    PhaseFullAttrs();
+  } else if (phase == "full_names") {
+    PhaseFullNames();
   } else if (phase == "super_layout") {
     PhaseSuperLayout();
   } else {
@@ -1498,6 +1624,23 @@ TEST_CASE("single_fs: a truncate that fails on a full store changes nothing",
   ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
   RunPhases({"trunc_full"});
   ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
+}
+
+/** Run phases on a store whose reserve is 1 MiB, as on a 64 MiB one. */
+void RunWithSmallReserve(const std::vector<std::string> &phases) {
+  ctp::SystemInfo::Setenv("CLIO_TEST_RESERVE_BYTES", "1048576", 1);
+  RunPhases(phases);
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_RESERVE_BYTES");
+}
+
+TEST_CASE("single_fs: attribute changes on a full store can be written back",
+          "[single_fs]") {
+  RunWithSmallReserve({"full_attrs"});
+}
+
+TEST_CASE("single_fs: file data leaves room for the names made before it",
+          "[single_fs]") {
+  RunWithSmallReserve({"full_names"});
 }
 
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",

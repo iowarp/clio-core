@@ -460,7 +460,7 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
   if (bdev_type_ == BdevType::kNoop) {
     return true;  // matches the handler: rc=0, no blocks
   }
-  const clio::run::u64 size = *static_cast<clio::run::u64 *>(in);
+  const AllocateRequest req = *static_cast<AllocateRequest *>(in);
   clio::run::Worker *worker = CLIO_CUR_WORKER;
   const int worker_id = (worker != nullptr) ? static_cast<int>(worker->GetId()) : 0;
   const std::shared_ptr<BdevTransport> transport = Transport();
@@ -468,8 +468,8 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
     return false;  // destroyed: the task path reports the error
   }
   std::vector<Block> local_blocks;
-  if (!transport->AllocateBlocks(static_cast<size_t>(size), worker_id,
-                                 local_blocks)) {
+  if (!transport->AllocateBlocks(static_cast<size_t>(req.size_), worker_id,
+                                 local_blocks, req.leave_free_)) {
     return false;  // ENOSPC etc. — task-path fallback owns error reporting
   }
   for (const auto &b : local_blocks) {
@@ -499,7 +499,7 @@ clio::run::TaskResume Runtime::AllocateBlocks(clio::run::shared_ptr<AllocateBloc
   clio::run::u64 need = 0;
   if (!transport ||
       !transport->AllocateBlocksDeferred(task->size_, worker_id, local_blocks,
-                                         &need)) {
+                                         task->leave_free_, &need)) {
     task->blocks_.clear();
     task->return_code_ = 1;
     CLIO_CO_RETURN;

@@ -51,6 +51,8 @@
 #define CLIO_CTE_SINGLE_FS_FS_H_
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -133,9 +135,16 @@ class Fs {
    */
   int Create(u64 parent, const std::string &name, u32 type, u32 mode, u32 uid,
              u32 gid, const std::string &target, bool excl, Attr *out,
-             bool *created);
+             bool *created) {
+    return WithRoom([&] {
+      return TryCreate(parent, name, type, mode, uid, gid, target, excl, out,
+                       created);
+    });
+  }
   /** link: a new name for `ino`; counts a kernel reference. */
-  int Link(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
+    return WithRoom([&] { return TryLink(ino, parent, name, out); });
+  }
   /** unlink a non-directory. */
   int Unlink(u64 parent, const std::string &name);
   /** rmdir an empty directory. */
@@ -153,7 +162,9 @@ class Fs {
   int Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out);
   /** Extended attributes. */
   int SetXattr(u64 ino, const std::string &name, const std::string &value,
-               int flags);
+               int flags) {
+    return WithRoom([&] { return TrySetXattr(ino, name, value, flags); });
+  }
   int GetXattr(u64 ino, const std::string &name, std::string *value);
   int ListXattr(u64 ino, std::string *names);
   int RemoveXattr(u64 ino, const std::string &name);
@@ -400,8 +411,72 @@ class Fs {
    */
   static int TakeLostLocked(InodeEnt *e, u64 *seen);
 
+  // ---- one try of an operation that may need room (see WithRoom) ----
+  int TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
+                u32 uid, u32 gid, const std::string &target, bool excl,
+                Attr *out, bool *created);
+  int TryLink(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int TrySetXattr(u64 ino, const std::string &name, const std::string &value,
+                  int flags);
+
   // ---- durability (fs_durable.cc) ----
   void Loop();
+  /**
+   * Free what deletes and truncates left behind on a full store: commit their
+   * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
+   * caller holds neither.
+   * @param need bytes the caller wants to admit
+   * @return true if new files and data fit again
+   */
+  bool MakeRoom(u64 need = kCreateRoom);
+  /**
+   * Take room for data that needs new space, making some if there is none:
+   * names admitted but not written yet have a claim to what is free, and
+   * without their items on the device nothing deleted is freed (#1686). The
+   * caller holds no size lock, dmu_ or mu_.
+   * @param bytes what the data will occupy
+   * @return 0 or ENOSPC
+   */
+  int AdmitData(u64 bytes);
+  /** What an operation returns instead of growing a full namespace. */
+  static constexpr int kNoRoom = -1;
+  /** Space a new name may take on the device: its inode's two slots of 4 KiB,
+   *  and 1 KiB for its share of a directory block and of the journal. Longer
+   *  names are added by NameRoom. */
+  static constexpr u64 kCreateRoom = 9 * 1024;
+  /** The two slots of a new directory's first block. */
+  static constexpr u64 kDirRoom = 8 * 1024;
+  /** @return bytes a name takes in both slots of a half-full block */
+  static u64 NameRoom(const std::string &name) { return 4 * name.size(); }
+  /**
+   * Take room for a change that makes the namespace larger, and start a
+   * write-back in the background when little is left. Caller holds mu_.
+   * @param bytes an upper bound of what its items will occupy
+   * @return false if there is none left: return kNoRoom
+   */
+  bool AdmitLocked(u64 bytes) {
+    if (!store_.Admit(bytes)) return false;
+    if (store_.RoomLow()) {
+      sync_asked_ = true;
+      dcv_.notify_one();
+    }
+    return true;
+  }
+  /**
+   * Run an operation that makes the namespace larger; if the store is full,
+   * make room and run it once more. A full store must not take new names:
+   * they would use up the reserve its deletes need (#1686).
+   * @param op returns 0, an errno, or kNoRoom having changed nothing
+   * @return 0 or an errno (ENOSPC if there is no room)
+   */
+  template <typename F>
+  int WithRoom(F op) {
+    int rc = op();
+    if (rc != kNoRoom) return rc;
+    if (!MakeRoom()) return ENOSPC;
+    rc = op();
+    return rc == kNoRoom ? ENOSPC : rc;
+  }
   /** Make the buffered records durable as one chunk. Caller holds dmu_. */
   int FlushJournal();
   /**
@@ -413,12 +488,24 @@ class Fs {
   bool TakeJournalLocked(Chunk *c);
   /**
    * Put and sync a taken chunk; on failure its records go back in front of
-   * the buffer. Caller holds dmu_.
+   * the buffer. On a full store it goes in small pieces, each its own chunk:
+   * the space of the files the first ones delete makes room for the next, and
+   * a long run of deletes never needs more than one piece of the core's
+   * reserve at a time (#1686). Caller holds dmu_.
    * @param c the chunk TakeJournalLocked filled
    * @return 0 or an errno
    */
   int CommitChunk(const Chunk &c);
+  /**
+   * Put and sync one chunk, and queue the data its records freed.
+   * @param c the chunk
+   * @param frees whether a record in it frees something
+   * @return 0 or an errno, having changed nothing in memory
+   */
+  int CommitPiece(const Chunk &c, bool frees);
+  /** Write the buffered records and every dirty item. Caller holds dmu_. */
   int WriteBack();
+  int WriteBackHeld();  ///< WriteBack's work
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
    * generation, in the other slot. Takes smu_.
@@ -544,6 +631,15 @@ class Fs {
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
   std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
+  bool reaping_ = false;             ///< a batch is being deleted (mu_)
+  std::condition_variable_any reap_idle_cv_;  ///< with mu_: nothing to reap
+  std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
+  std::atomic<bool> writing_back_{false};  ///< WriteBack runs
+  std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
+  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
+                                          ///< last write-back
+  u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
+  std::chrono::steady_clock::time_point room_time_;  ///< of the last try
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
    *  put of that page may start until it returns (mu_). */
   std::set<std::pair<u64, u64>> fresh_inflight_;

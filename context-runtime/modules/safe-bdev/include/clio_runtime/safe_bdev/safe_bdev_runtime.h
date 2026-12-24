@@ -1007,6 +1007,9 @@ class Runtime : public clio::run::Container {
    * @param remaining receives free usable bytes
    */
   void ArrayCapacity(clio::run::u64 *total, clio::run::u64 *remaining);
+  /** ArrayCapacity for callers that hold alloc_mu_. */
+  void ArrayCapacityLocked(clio::run::u64 *total,
+                           clio::run::u64 *remaining) const;
 
   /** StripeHasDownMember for callers that do not hold alloc_mu_. */
   bool StripeHasDownMemberLocked(clio::run::u64 s) const {

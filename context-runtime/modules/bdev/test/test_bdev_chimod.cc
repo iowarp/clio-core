@@ -751,6 +751,57 @@ TEST_CASE("bdev_file_growth_near_full_disk", "[bdev][file][growth][enospc]") {
  * tests use 1 MiB blobs, which are already 4096-aligned, so for them
  * AlignSize(size) - size == 0 and they cannot observe this class of bug.
  */
+TEST_CASE("bdev_allocate_leave_free", "[bdev][allocate][leave_free]") {
+  // An allocation can ask for bytes to stay free; the check holds when many
+  // ask at once, and what is freed can be asked for again.
+  BdevChimodFixture fixture;
+  REQUIRE(g_initialized);
+  REQUIRE(fixture.createTestFile(kDefaultFileSize));
+  clio::run::PoolId custom_pool_id(111, 0);
+  clio::run::bdev::Client client(custom_pool_id);
+  REQUIRE(BdevChimodFixture::CreateBdevAsync(
+      client, clio::run::PoolQuery::Dynamic(), fixture.getTestFile(),
+      custom_pool_id, clio::run::bdev::BdevType::kFile));
+  auto pool_query = clio::run::PoolQuery::DirectHash(0);
+
+  constexpr clio::run::u64 kBlock = 65536;
+  constexpr clio::run::u64 kRoom = 8;  // blocks above what must stay free
+  clio::run::u64 before = 0;
+  BdevChimodFixture::GetStatsAsync(client, before);
+  REQUIRE(before > 4 * kRoom * kBlock);
+  const clio::run::u64 leave = before - kRoom * kBlock;
+
+  std::vector<clio::run::Future<clio::run::bdev::AllocateBlocksTask>> asks;
+  for (clio::run::u64 i = 0; i < 4 * kRoom; ++i) {
+    asks.push_back(client.AsyncAllocateBlocks(pool_query, kBlock, leave));
+  }
+  std::vector<clio::run::bdev::Block> got;
+  clio::run::u64 granted = 0;
+  for (auto &a : asks) {
+    a.Wait();
+    if (a->return_code_ != 0) continue;
+    ++granted;
+    got.insert(got.end(), a->blocks_.begin(), a->blocks_.end());
+  }
+  REQUIRE(granted == kRoom);
+  clio::run::u64 after = 0;
+  BdevChimodFixture::GetStatsAsync(client, after);
+  REQUIRE(after >= leave);
+
+  // Without the condition the same bytes are there.
+  auto plain = client.AsyncAllocateBlocks(pool_query, kBlock);
+  plain.Wait();
+  REQUIRE(plain->return_code_ == 0);
+  got.insert(got.end(), plain->blocks_.begin(), plain->blocks_.end());
+
+  auto freed = client.AsyncFreeBlocks(pool_query, got);
+  freed.Wait();
+  REQUIRE(freed->return_code_ == 0);
+  auto again = client.AsyncAllocateBlocks(pool_query, kBlock, leave);
+  again.Wait();
+  REQUIRE(again->return_code_ == 0);
+}
+
 TEST_CASE("bdev_unaligned_alloc_free_accounting", "[bdev][allocate][align]") {
   BdevChimodFixture fixture;
 

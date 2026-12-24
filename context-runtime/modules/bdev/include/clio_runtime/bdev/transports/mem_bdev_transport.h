@@ -27,7 +27,8 @@ class MemBdevTransport : public BdevTransport {
             Runtime* runtime) override;
   void Destroy() override;
 
-  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) override;
+  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+                      clio::run::u64 leave_free) override;
   void FreeBlocks(int worker_id, const std::vector<Block>& blocks) override;
 
   clio::run::TaskResume WriteBlocks(ctp::ipc::FullPtr<WriteTask> task) override;

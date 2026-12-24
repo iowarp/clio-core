@@ -692,42 +692,52 @@ inline bool View::ReclaimSlotLocked(u32 stripe) {
 }
 
 inline long View::PickVictim(u64 want_bytes) {
-  u32 n = NumSlots();
-  u32 want = root_->evict_sample_;
-  u64 now = NowNs();
-  const u32 scan = n < kEvictScanMax ? n : kEvictScanMax;
+  const u64 n = root_->granules_;
+  if (n == 0) return -1;
+  const u32 want = root_->evict_sample_;
+  const u64 now = NowNs();
+  const u64 scan = std::min<u64>(n, kEvictScanGranules);
   // Advance by the whole window, so a stretch with nothing clean is not
   // re-walked by the next attempts.
-  u64 cursor = root_->evict_cursor_.fetch_add(scan) % n;
+  const u64 cursor = root_->evict_cursor_.fetch_add(scan) % n;
   long best = -1;
   double best_f = 0.0;
   long fit = -1;  // best candidate whose buffer alone can hold want_bytes
   double fit_f = 0.0;
   u32 seen = 0;
-  // Approximate frecency: sample clean resident entries from a rotating
-  // cursor (reads here are unlocked hints, re-verified under the lock).
-  // Bounded: with few clean entries an unbounded walk visits every slot of
-  // a large table on each allocation attempt (holding a stripe lock).
+  u32 owners = 0;
+  u32 last = 0;  // owners are slot + 1; 0 = free
+  // Approximate frecency: sample clean entries from a rotating cursor (reads
+  // here are unlocked hints, re-verified under the lock). The walk is over
+  // the data granules' owners, not the entry table: every owner holds bytes,
+  // while most of a large table's slots hold none, and touching those cost a
+  // cache miss each. Bounded: with few clean entries an unbounded walk visits
+  // every owner on each allocation attempt (holding a stripe lock).
   // When the sample holds no buffer that alone fits the request, keep
   // walking (same bound) for one: evicting it frees room at once, where a
   // small victim needs a window eviction and a merge, which can fail.
-  for (u32 k = 0; k < scan && (seen < want || fit < 0); ++k) {
-    u32 slot = static_cast<u32>((cursor + k) % n);
-    BlobEntry *e = Slot(slot);
+  for (u64 k = 0;
+       k < scan && owners < kEvictScanMax && (seen < want || fit < 0); ++k) {
+    const u32 o = gran_owner_[(cursor + k) % n].load(std::memory_order_relaxed);
+    if (o == 0 || o == last || o > NumSlots()) continue;
+    last = o;
+    ++owners;
+    const long slot = static_cast<long>(o) - 1;
+    BlobEntry *e = Slot(o - 1);
     if (e->state_ != kSlotLive || !(e->flags_ & kResident) ||
         PendingOf(e) != 0 || Pinned(e)) {
       continue;
     }
-    double f = Frecency(e, now);
+    const double f = Frecency(e, now);
     if (seen < want) {
       ++seen;
       if (best < 0 || f < best_f) {
-        best = static_cast<long>(slot);
+        best = slot;
         best_f = f;
       }
     }
     if (e->cap_ >= want_bytes && (fit < 0 || f < fit_f)) {
-      fit = static_cast<long>(slot);
+      fit = slot;
       fit_f = f;
     }
   }

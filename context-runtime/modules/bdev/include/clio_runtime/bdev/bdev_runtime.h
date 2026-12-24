@@ -57,7 +57,8 @@ class Runtime : public clio::run::Container {
    * per-op cost of fresh-blob small writes.
    *
    *   method: Method::kAllocateBlocks
-   *   in:     clio::run::u64*                     (bytes to allocate)
+   *   in:     clio::run::bdev::AllocateRequest*   (bytes to allocate, and
+   *           how many must stay free)
    *   out:    std::vector<clio::run::bdev::Block>* (blocks; appended)
    *
    * Returns false for every other method, and ALSO on allocation failure
