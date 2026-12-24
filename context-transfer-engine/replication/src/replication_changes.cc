@@ -137,6 +137,21 @@ void Runtime::OpenOwnerLog() {
        "older copies for", n);
 }
 
+void Runtime::OpenMissedLog() {
+  if (config_.handoff_log_path_.empty()) return;
+  const std::string path = config_.handoff_log_path_ + "." +
+                           std::to_string(container_id_) + ".missed";
+  if (!missed_.Open(path, is_restart_)) {
+    HLOG(kError, "replication: cannot use {}; after a restart of this node "
+         "deleted data may come back from a copy that missed the delete",
+         path);
+  }
+  if (is_restart_) {
+    HLOG(kInfo, "replication: {} blob(s) have copies that missed a change",
+         missed_.Size());
+  }
+}
+
 bool Runtime::LogOwnerChange(const std::string &key, SteadyNs at,
                              const std::vector<ChangeId> &voided) {
   if (owner_log_.Append(kOwnerChange, EncodeOwnerChange(key, at, voided))) {
@@ -203,6 +218,7 @@ bool Runtime::SyncChangeLogs() {
   bool ok = true;
   if (owner_log_.Unsynced()) ok = owner_log_.Sync();
   if (handoff_log_.Unsynced()) ok = handoff_log_.Sync() && ok;
+  ok = missed_.Sync() && ok;
   if (!ok) HLOG(kError, "replication: cannot sync the hand-back logs");
   return ok;
 }

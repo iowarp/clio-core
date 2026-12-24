@@ -1922,6 +1922,27 @@ def _bring_back(ctx, i, reboot=False):
     ctx.cl.start_runtime(h)
   finally:
     ctx.cl.extra_env.pop('CLIO_TEST_BOOT_ID', None)
+def _cut_bytes_seen(ctx, nodes, files, hole, size):
+  """Read the hole of every (seed, path) in `files` on each of `nodes`.
+  Returns {seed: nodes that see something other than zeros, or a size other
+  than `size`}."""
+  bad = {}
+  for i in nodes:
+    for k, p in files:
+      ok = ctx.ok(i, 'stat', path=p)['size'] == size and not any(
+          int(ctx.ok(i, 'read_hex', path=p, off=o, length=64) or '0', 16)
+          for o in range(hole[0], hole[1], 256 * 1024))
+      if not ok:
+        bad.setdefault(k, []).append(i)
+  return bad
+
+
+def _restart_node(ctx, i):
+  """Restart node i's daemons on its own state and mount it."""
+  h = ctx.hosts[i]
+  ctx.cl.kill_fuse(h)
+  ctx.cl.kill_runtime(h)
+  ctx.cl.start_runtime(h)
   ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
   time.sleep(3)
   ctx.check(ctx.cl.mount(h), f'{h} remount failed')
@@ -2241,3 +2262,58 @@ def t_failed_size_store_is_reported(ctx):
   _check_sizes(ctx, 'home back', files, range(len(ctx.hosts)), wrong)
   ctx.check(not silent, f'success reported for a size not stored: {silent}')
   _report_sizes(ctx, files, wrong)
+def _cut_with_holder_down(ctx, restart_owner):
+  """Cut files and grow them past a hole while the node that holds the copy
+  of a cut page is down; restart the page's owner too, if asked; bring the
+  holder back. Its stale copy must not restore the page: neither when the
+  owner reads the hole, nor when that node stands in for the owner later."""
+  n = len(ctx.hosts)
+  holder, owner = n - 1, n - 2
+  old, keep, tail = 3 * MiB, 64 * 1024, 2 * MiB + 512 * 1024
+  files = []
+  for k in range(1, 41):
+    p = ctx.p(f'cut_{k}')
+    ctx.ok(0, 'write_file', path=p, size=old, seed=k, fsync=True)
+    files.append((k, p))
+  mine = [(k, p) for k, p in files
+          if page_owner(ctx.ok(0, 'stat', path=p)['ino'], 1, n) == owner]
+  ctx.check(mine, 'no cut page is owned by the node before the last one')
+  seen = _log_size(ctx, ctx.hosts[0])
+  ctx.cl.kill_runtime(ctx.hosts[holder])
+  ctx.check(_await_log(ctx, ctx.hosts[0],
+                       rf'Node {holder} \(.*marked as DEAD', seen, 120),
+            f'node {holder} was never held dead')
+  for k, p in files:
+    h = ctx.ok(0, 'open', path=p, flags='rw')
+    ctx.ok(0, 'ftruncate', h=h, size=keep)
+    ctx.ok(0, 'fpwrite', h=h, off=tail, length=keep, seed=k)
+    ctx.ok(0, 'fsync', h=h)
+    ctx.ok(0, 'close', h=h)
+  if restart_owner:
+    _restart_node(ctx, owner)
+  _restart_node(ctx, holder)
+  hole, size = (keep, tail), tail + keep
+  bad = _cut_bytes_seen(ctx, range(n), files, hole, size)
+  ctx.note(f'{len(mine)} of {len(files)} files have the page at node {owner}')
+  ctx.check(not bad, f'cut bytes are back, seed: nodes {bad}')
+  time.sleep(30)  # the owner brings the stale copies up to date meanwhile
+  ctx.cl.kill_runtime(ctx.hosts[owner])
+  bad = _cut_bytes_seen(ctx, [i for i in range(n) if i != owner], mine, hole,
+                        size)
+  ctx.check(not bad, 'cut bytes are back from the stand-in, seed: nodes '
+                     f'{bad}')
+
+
+@test('cut_page_stays_cut', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_cut_page_stays_cut(ctx):
+  """A copy that missed a cut must not restore the page (#1697)."""
+  _cut_with_holder_down(ctx, False)
+
+
+@test('cut_page_stays_cut_owner_restarts', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_cut_page_stays_cut_owner_restarts(ctx):
+  """As cut_page_stays_cut, but the owner restarts before the holder is back:
+  it must still know which copies missed the cut (#1697)."""
+  _cut_with_holder_down(ctx, True)

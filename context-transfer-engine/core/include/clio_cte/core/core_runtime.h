@@ -1201,6 +1201,56 @@ private:
    */
   clio::run::u32 RunTagXattr(TagXattrTask &t);
   /**
+   * Whether this container changed a key in place of its owner
+   * (kTagXattrStandIn) and the owner has not replaced it since. Caller holds
+   * tag_xattr_mu_, as for the *Locked functions below.
+   * @param tag_id the tag
+   * @param key the key (empty = any key of the tag)
+   */
+  bool StandInMarkedLocked(const TagId &tag_id, const std::string &key) const;
+  /**
+   * Store one key in memory and in the WAL.
+   * @param tag_id the tag
+   * @param key the key
+   * @param value the value
+   */
+  void PutTagXattrLocked(const TagId &tag_id, const std::string &key,
+                         const std::string &value);
+  /**
+   * Remove one key from memory and log that.
+   * @param tag_id the tag
+   * @param key the key (empty = every key, marks included)
+   * @return whether there was anything to remove
+   */
+  bool DropTagXattrLocked(const TagId &tag_id, const std::string &key);
+  /**
+   * kTagXattrSet.
+   * @param tag_id the tag
+   * @param key the key
+   * @param value the value
+   * @param flags kTagXattrCreate / Replace / StandIn / Copy
+   * @return 0 or a kTagXattr*Rc
+   */
+  clio::run::u32 SetTagXattrLocked(const TagId &tag_id, const std::string &key,
+                                   const std::string &value,
+                                   clio::run::u32 flags);
+  /**
+   * kTagXattrDel.
+   * @param tag_id the tag
+   * @param key the key (empty = every key)
+   * @param flags kTagXattrMustExist / StandIn / Copy
+   * @return 0 or a kTagXattr*Rc
+   */
+  clio::run::u32 DelTagXattrLocked(const TagId &tag_id, const std::string &key,
+                                   clio::run::u32 flags);
+  /**
+   * kTagXattrCatchUp.
+   * @param t the task
+   * @param key its key (empty, with kTagXattrAbsent = every key)
+   * @return 0, or kTagXattrChangedHereRc with nothing changed
+   */
+  clio::run::u32 CatchUpTagXattrLocked(TagXattrTask &t, const std::string &key);
+  /**
    * Append one xattr change to this worker's tag WAL shard (no-op without a
    * WAL).
    * @param type kSetTagXattr or kDelTagXattr

@@ -1037,8 +1037,10 @@ clio::run::TaskResume Runtime::PurgeDrain() {
     for (size_t j = i; j < end; ++j) {
       // The inode record: a key on this home's CTE container, which the
       // per-node page purge above does not reach when no page lives here.
-      auto r = cte_.AsyncTagDelXattr(work[j].id_, std::string(), 0,
-                                     clio::run::PoolQuery::Local());
+      const auto here = clio::run::PoolQuery::Local();
+      auto r = cte_.AsyncTagDelXattr(
+          work[j].id_, std::string(),
+          InodeRecFlags(FsPack(work[j].id_), here), here);
       CLIO_CO_AWAIT(r);
     }
     {

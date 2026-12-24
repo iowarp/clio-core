@@ -21,6 +21,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
+#include <clio_cte/replication/missed_list.h>
 #include <clio_cte/replication/owed_blobs.h>
 #include <clio_cte/replication/replication_client.h>
 #include <clio_cte/replication/replication_tasks.h>
@@ -433,28 +434,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
    *  owner's pull must not push the same blobs at once. */
   std::unordered_set<clio::run::u32> pushing_;
-  /** Blobs whose remote copy on a holder container missed a mirror (the
-   *  holder was down or the put failed), by holder: BlobKey -> (tag, name).
-   *  The HandoffSweep re-copies them once the holder is alive. */
+  /** Blobs whose copy on a holder container missed a change (the holder was
+   *  down or the operation failed). HandoffSweep brings the holder up to date
+   *  once it is alive; until then its copy is not used. */
+  MissedList missed_;
+  /** Missed blobs brought up to date per commit at the holder. */
+  static constexpr size_t kCatchUpBatch = 1024;
+  /** The core's DelBlob answer for a blob it does not have. */
+  static constexpr clio::run::u32 kNoSuchBlobRc = 1;
   std::mutex remirror_mu_;
-  std::unordered_map<clio::run::u32,
-                     std::unordered_map<std::string,
-                                        std::pair<TagId, std::string>>>
-      remirror_;
-  /** A tag xattr change a copy holder missed. */
-  struct OwedXattr {
-    TagId tag_;
-    std::string key_;
-    /** RejoinNoticeSeq() when it was missed. Once that has moved on, this
-     *  node was held dead: a stand-in may have a newer value, on that very
-     *  holder even, which must not be overwritten with this owner's. */
-    clio::run::u64 rejoin_seq_ = 0;
-  };
-  /** Tag xattrs a holder missed, by holder: BlobKey(tag, key) -> what.
-   *  Guarded by remirror_mu_. */
-  std::unordered_map<clio::run::u32,
-                     std::unordered_map<std::string, OwedXattr>>
-      xattr_remirror_;
   /** Per holder: when its re-copies may next be tried, and the current
    *  backoff (ms). A holder that copied nothing in a whole pass (e.g. its
    *  disk tier is full) is retried with exponential backoff instead of every
@@ -474,14 +462,20 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   bool HoldsChangeFor(clio::run::u32 owner, const TagId &tag,
                       const std::string &name);
-  /** Remember that `holder`'s copy of (tag, name) is stale. */
-  void NoteRemirror(clio::run::u32 holder, const TagId &tag,
-                    const std::string &name);
-  /** Take the stale-copy lists of live holders whose backoff has passed.
-   *  @return (holder, blobs) to re-copy now */
-  std::vector<std::pair<clio::run::u32,
-                        std::vector<std::pair<TagId, std::string>>>>
-  TakeDueRemirrors();
+  /** Delete `holder`'s copy of a blob this owner no longer has.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param holder the container that holds the copy
+   *  @param ok set to whether the copy is gone (or never was there) */
+  clio::run::TaskResume DeleteCopy(TagId tag, std::string name,
+                                   clio::run::u32 holder, bool &ok);
+  /** @param holder a container that missed changes
+   *  @return whether it is alive and its backoff has passed */
+  bool CatchUpDue(clio::run::u32 holder);
+  /** Bring one holder up to date with the blobs it missed, and commit them
+   *  there: only then may the entries go.
+   *  @param work the holder and its blobs (MissedList::Take) */
+  clio::run::TaskResume CatchUpHolder(const MissedList::Work &work);
   /** Record a holder's re-copy pass: reset its backoff after any success,
    *  double it (1 s .. 60 s) after a pass that copied nothing.
    *  @param holder the container re-copied to
@@ -489,26 +483,31 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param total blobs tried */
   void NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
                         size_t total);
-  /** Remember that `holder` missed a change of a tag xattr.
-   *  @param holder the container
-   *  @param tag the tag
-   *  @param key the xattr's key */
-  void NoteXattrRemirror(clio::run::u32 holder, const TagId &tag,
-                         const std::string &key);
-  /** @return the missed xattrs of every holder that is alive, removed from
-   *  the list */
-  std::vector<std::pair<clio::run::u32, std::vector<OwedXattr>>>
-  TakeDueXattrRemirrors();
-  /** Bring one tag xattr of `holder` up to this owner's value.
-   *  @param x the xattr
-   *  @param holder the container
-   *  @param ok true when the holder has it (or its removal) */
-  clio::run::TaskResume ReMirrorXattr(const OwedXattr &x,
-                                      clio::run::u32 holder, bool &ok);
-  /** Send every returned holder the xattrs it missed (HandoffSweep). */
-  clio::run::TaskResume ReMirrorXattrs();
+  /** What came of sending a holder one tag xattr it missed. */
+  enum class XattrSent { kDone, kFailed, kKept };
+  /**
+   * Send `holder` this owner's value of one tag xattr, or its absence.
+   * @param tag the tag
+   * @param key the xattr's key
+   * @param holder the container
+   * @param out kDone: the holder has it. kKept: the holder changed it itself
+   *        while it stood in for this node and keeps that; nothing was
+   *        overwritten
+   */
+  clio::run::TaskResume SendXattr(TagId tag, std::string key,
+                                  clio::run::u32 holder, XattrSent &out);
+  /**
+   * Send `holder` a tag xattr it missed; an empty key means that every xattr
+   * of the tag was removed.
+   * @param tag the tag
+   * @param key the xattr's key, or empty
+   * @param holder the container
+   * @param out see SendXattr
+   */
+  clio::run::TaskResume ReMirrorXattr(TagId tag, std::string key,
+                                      clio::run::u32 holder, XattrSent &out);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
-   *  @param ok true when copied (or the blob is gone) */
+   *  @param ok true when the copy matches (gone, if the blob is gone) */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,
                                  clio::run::u32 holder, bool &ok);
   /** False on a restarted container until its hand-back pull finished:
@@ -638,6 +637,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   }
   /** Open the owner log; on a restart, replay it. */
   void OpenOwnerLog();
+  /** Open the list of changes copy holders missed (missed_). A restarted
+   *  container takes it over, a fresh one discards it. */
+  void OpenMissedLog();
   /** Peers that may hold this owner dead, or did, can have taken changes:
    *  keep logging until each has said it owes nothing (owed_->mu_ held). */
   void NoteUnreachableLocked(const std::vector<clio::run::u32> &peers);

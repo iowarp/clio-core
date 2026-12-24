@@ -732,7 +732,9 @@ compose:
     # owner, so they are still handed back if THIS node restarts before the
     # owner returns. A second file, suffixed ".<container>.owner", keeps what
     # this node changed itself while a stand-in may still hold an older copy,
-    # so a restart can't let that copy land. Default: "" (memory only).
+    # so a restart can't let that copy land. A third, ".<container>.missed",
+    # lists the blobs whose copy on another node missed a change, so that copy
+    # is not used until it is up to date. Default: "" (memory only).
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
 
   # === Write-back cache ===

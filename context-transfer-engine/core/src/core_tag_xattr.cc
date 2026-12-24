@@ -56,6 +56,16 @@ namespace {
 clio::run::u64 PackTag(const TagId &id) {
   return (static_cast<clio::run::u64>(id.major_) << 32) | id.minor_;
 }
+
+/** Keys starting with this mark a change made with kTagXattrStandIn: this
+ *  prefix and the key that was changed. Being a key of the same tag, a mark
+ *  is logged, kept and lost together with the change. */
+const std::string kStandInMark = "\x01standin.";
+
+/** @return whether `key` is a mark and not a caller's key */
+bool IsStandInMark(const std::string &key) {
+  return key.compare(0, kStandInMark.size(), kStandInMark) == 0;
+}
 }  // namespace
 
 clio::run::PoolQuery Runtime::TagXattrOwner(const TagId &tag_id) {
@@ -78,55 +88,38 @@ clio::run::TaskResume Runtime::TagXattr(
 
 clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
   const std::string key = t.key_.str();
-  const clio::run::u64 packed = PackTag(t.tag_id_);
   t.found_ = 0;
-  if (t.op_ != kTagXattrList && key.size() > kTagXattrMaxKey) {
+  if (t.op_ != kTagXattrList &&
+      (key.size() > kTagXattrMaxKey || t.value_.size() > kTagXattrMaxValue)) {
     return kTagXattrTooBigRc;
   }
+  if (IsStandInMark(key)) return kTagXattrBadOpRc;
   std::lock_guard<std::mutex> g(tag_xattr_mu_);
-  auto it = tag_xattrs_.find(packed);
   switch (t.op_) {
-    case kTagXattrSet: {
-      if (key.empty()) return kTagXattrBadOpRc;
-      const std::string value = t.value_.str();
-      if (value.size() > kTagXattrMaxValue) return kTagXattrTooBigRc;
-      const bool exists =
-          it != tag_xattrs_.end() && it->second.count(key) != 0;
-      if ((t.flags_ & kTagXattrCreate) && exists) return kTagXattrExistsRc;
-      if ((t.flags_ & kTagXattrReplace) && !exists) return kTagXattrMissingRc;
-      tag_xattrs_[packed][key] = value;
-      LogTagXattr(TxnType::kSetTagXattr, t.tag_id_, key, value);
-      return 0;
-    }
+    case kTagXattrSet:
+      return SetTagXattrLocked(t.tag_id_, key, t.value_.str(), t.flags_);
+    case kTagXattrDel:
+      return DelTagXattrLocked(t.tag_id_, key, t.flags_);
+    case kTagXattrCatchUp:
+      return CatchUpTagXattrLocked(t, key);
     case kTagXattrGet: {
+      auto it = tag_xattrs_.find(PackTag(t.tag_id_));
+      t.keys_.clear();
       if (it == tag_xattrs_.end()) return 0;
+      if (StandInMarkedLocked(t.tag_id_, key)) t.keys_.push_back(key);
       auto kit = it->second.find(key);
       if (kit == it->second.end()) return 0;
       t.value_ = clio::run::priv::string(CLIO_PRIV_ALLOC, kit->second);
       t.found_ = 1;
       return 0;
     }
-    case kTagXattrDel: {
-      const bool exists =
-          it != tag_xattrs_.end() &&
-          (key.empty() ? !it->second.empty() : it->second.count(key) != 0);
-      if (!exists) {
-        return (t.flags_ & kTagXattrMustExist) ? kTagXattrMissingRc : 0;
-      }
-      if (key.empty()) {
-        tag_xattrs_.erase(it);
-      } else {
-        it->second.erase(key);
-        if (it->second.empty()) tag_xattrs_.erase(it);
-      }
-      LogTagXattr(TxnType::kDelTagXattr, t.tag_id_, key, std::string());
-      return 0;
-    }
     case kTagXattrList: {
+      auto it = tag_xattrs_.find(PackTag(t.tag_id_));
       t.keys_.clear();
       if (it == tag_xattrs_.end()) return 0;
       auto kit = key.empty() ? it->second.begin() : it->second.upper_bound(key);
       for (; kit != it->second.end(); ++kit) {
+        if (IsStandInMark(kit->first)) continue;
         if (t.max_keys_ != 0 && t.keys_.size() >= t.max_keys_) {
           t.found_ = 1;  // more remain
           break;
@@ -138,6 +131,95 @@ clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
     default:
       return kTagXattrBadOpRc;
   }
+}
+
+bool Runtime::StandInMarkedLocked(const TagId &tag_id,
+                                  const std::string &key) const {
+  auto it = tag_xattrs_.find(PackTag(tag_id));
+  if (it == tag_xattrs_.end()) return false;
+  // Every key counts: this one's mark, or that of "all were removed".
+  if (!key.empty()) {
+    return it->second.count(kStandInMark + key) != 0 ||
+           it->second.count(kStandInMark) != 0;
+  }
+  auto kit = it->second.lower_bound(kStandInMark);
+  return kit != it->second.end() && IsStandInMark(kit->first);
+}
+
+void Runtime::PutTagXattrLocked(const TagId &tag_id, const std::string &key,
+                                const std::string &value) {
+  tag_xattrs_[PackTag(tag_id)][key] = value;
+  LogTagXattr(TxnType::kSetTagXattr, tag_id, key, value);
+}
+
+bool Runtime::DropTagXattrLocked(const TagId &tag_id, const std::string &key) {
+  auto it = tag_xattrs_.find(PackTag(tag_id));
+  if (it == tag_xattrs_.end()) return false;
+  if (key.empty()) {
+    tag_xattrs_.erase(it);
+  } else {
+    if (it->second.erase(key) == 0) return false;
+    if (it->second.empty()) tag_xattrs_.erase(it);
+  }
+  LogTagXattr(TxnType::kDelTagXattr, tag_id, key, std::string());
+  return true;
+}
+
+clio::run::u32 Runtime::SetTagXattrLocked(const TagId &tag_id,
+                                          const std::string &key,
+                                          const std::string &value,
+                                          clio::run::u32 flags) {
+  if (key.empty()) return kTagXattrBadOpRc;
+  auto it = tag_xattrs_.find(PackTag(tag_id));
+  const bool exists = it != tag_xattrs_.end() && it->second.count(key) != 0;
+  if ((flags & kTagXattrCreate) && exists) return kTagXattrExistsRc;
+  if ((flags & kTagXattrReplace) && !exists) return kTagXattrMissingRc;
+  // The mark first: a log cut between the two then has a mark too many, not
+  // a change nobody knows of.
+  if (flags & kTagXattrStandIn) {
+    PutTagXattrLocked(tag_id, kStandInMark + key, std::string());
+  }
+  if ((flags & kTagXattrCopy) && StandInMarkedLocked(tag_id, key)) {
+    // The owner normally sends back what it took over from here. Anything
+    // else replaces a change that was made here.
+    if (!exists || it->second[key] != value) {
+      HLOG(kWarning, "xattr {} of tag {}.{}: the owner's value replaces the "
+           "one this container {} while it stood in for it", key,
+           tag_id.major_, tag_id.minor_, exists ? "stored" : "removed");
+    }
+    PutTagXattrLocked(tag_id, key, value);
+    DropTagXattrLocked(tag_id, kStandInMark + key);
+    DropTagXattrLocked(tag_id, kStandInMark);
+    return 0;
+  }
+  PutTagXattrLocked(tag_id, key, value);
+  return 0;
+}
+
+clio::run::u32 Runtime::DelTagXattrLocked(const TagId &tag_id,
+                                          const std::string &key,
+                                          clio::run::u32 flags) {
+  const bool dropped = DropTagXattrLocked(tag_id, key);
+  if (!dropped && (flags & kTagXattrMustExist)) return kTagXattrMissingRc;
+  if (flags & kTagXattrStandIn) {
+    PutTagXattrLocked(tag_id, kStandInMark + key, std::string());
+  } else if ((flags & kTagXattrCopy) && !key.empty()) {
+    DropTagXattrLocked(tag_id, kStandInMark + key);
+  }
+  return 0;
+}
+
+clio::run::u32 Runtime::CatchUpTagXattrLocked(TagXattrTask &t,
+                                              const std::string &key) {
+  const bool absent = (t.flags_ & kTagXattrAbsent) != 0;
+  if (key.empty() && !absent) return kTagXattrBadOpRc;
+  if (StandInMarkedLocked(t.tag_id_, key)) return kTagXattrChangedHereRc;
+  if (absent) {
+    DropTagXattrLocked(t.tag_id_, key);
+  } else {
+    PutTagXattrLocked(t.tag_id_, key, t.value_.str());
+  }
+  return 0;
 }
 
 void Runtime::LogTagXattr(TxnType type, const TagId &tag_id,

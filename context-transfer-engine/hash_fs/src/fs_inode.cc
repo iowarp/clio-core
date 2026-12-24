@@ -132,6 +132,16 @@ double ArmedOwedDelayUs(const OwedT &owed, clio::run::u64 *armed) {
 }
 }  // namespace
 
+clio::run::u32 Runtime::InodeRecFlags(clio::run::u64 packed,
+                                      const clio::run::PoolQuery &where) {
+  // From where the record goes, not from who is alive: that may have changed
+  // since the caller looked.
+  const clio::run::u32 at =
+      where.IsLocalMode() ? container_id_
+                          : static_cast<clio::run::u32>(where.GetContainerId());
+  return at == InodeHome(packed) ? 0u : clio::cte::core::kTagXattrStandIn;
+}
+
 clio::run::PoolQuery Runtime::InodeRecQuery(clio::run::u64 packed) {
   const clio::run::u32 owner = InodeOwner(packed);
   return owner == container_id_
@@ -146,7 +156,8 @@ clio::run::TaskResume Runtime::RecStoreAt(clio::run::u64 packed,
                                           int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
-  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec, 0, where);
+  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), kInodeKey, rec,
+                                 InodeRecFlags(packed, where), where);
   CLIO_CO_AWAIT(p);
   rc = static_cast<int>(p->GetReturnCode());
   CLIO_CO_RETURN;
@@ -156,7 +167,7 @@ clio::run::TaskResume Runtime::RecStoreAt(clio::run::u64 packed,
 clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
                                          clio::run::PoolQuery where,
                                          std::string *rec, bool *found,
-                                         int &rc) {
+                                         int &rc, bool *standin) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   rec->clear();
@@ -164,6 +175,7 @@ clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
   auto g = cte_.AsyncTagGetXattr(FsUnpack(packed), kInodeKey, where);
   CLIO_CO_AWAIT(g);
   rc = static_cast<int>(g->GetReturnCode());
+  if (standin != nullptr) *standin = rc == 0 && !g->keys_.empty();
   if (rc == 0 && g->found_) {
     *rec = g->value_.str();
     *found = true;
@@ -175,7 +187,8 @@ clio::run::TaskResume Runtime::RecLoadAt(clio::run::u64 packed,
 clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
                                         clio::run::PoolQuery where) {
   CLIO_TASK_BODY_BEGIN
-  auto d = cte_.AsyncTagDelXattr(FsUnpack(packed), kInodeKey, 0, where);
+  auto d = cte_.AsyncTagDelXattr(FsUnpack(packed), kInodeKey,
+                                 InodeRecFlags(packed, where), where);
   CLIO_CO_AWAIT(d);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1024,7 +1037,8 @@ bool Runtime::RecordNewer(const std::string &a, const std::string &b) {
 
 clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
                                                   std::string *rec,
-                                                  clio::run::u32 *from) {
+                                                  clio::run::u32 *from,
+                                                  bool *changed) {
   CLIO_TASK_BODY_BEGIN
   rec->clear();
   const clio::run::u32 n = NumContainers();
@@ -1040,7 +1054,7 @@ clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
     CLIO_CO_AWAIT(RecLoadAt(
         packed,
         clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c)),
-        &theirs, &found, lrc));
+        &theirs, &found, lrc, changed));
     if (lrc == 0 && found) {
       *rec = theirs;
       *from = c;
@@ -1068,7 +1082,25 @@ clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
     // when it is newer and keep it here.
     std::string theirs;
     clio::run::u32 from = 0;
-    CLIO_CO_AWAIT(FetchStandInRecord(packed, &theirs, &from));
+    bool changed = false;
+    CLIO_CO_AWAIT(FetchStandInRecord(packed, &theirs, &from, &changed));
+    if (!theirs.empty() && *found && changed && !RecordNewer(theirs, *rec)) {
+      // Either this home has the change already and the successor does not
+      // know, or both changed the inode, which takes a second home (#1704);
+      // the older change is then lost. Storing this record again puts it in
+      // place there too.
+      if (theirs != *rec) {
+        HLOG(kWarning, "filesystem: inode {}: this home's record is later "
+             "than the one container {} stored while it stood in, and "
+             "replaces it", packed, from);
+      }
+      int src = 0;
+      CLIO_CO_AWAIT(StoreInodeRec(packed, *rec, src));
+      if (src != 0) {
+        ok = false;
+        CLIO_CO_RETURN;
+      }
+    }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec))) {
       int src = 0;
       CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, src));

@@ -401,11 +401,15 @@ class Runtime : public clio::run::Container {
    * @param rec receives the record (empty when absent)
    * @param found set when a record exists
    * @param rc receives 0, or nonzero when the store could not answer
+   * @param standin receives whether that container changed (or removed) it in
+   *        place of the inode's home, which has not replaced it since; may be
+   *        nullptr
    * @return the coroutine
    */
   clio::run::TaskResume RecLoadAt(clio::run::u64 packed,
                                   clio::run::PoolQuery where, std::string *rec,
-                                  bool *found, int &rc);
+                                  bool *found, int &rc,
+                                  bool *standin = nullptr);
   /**
    * Remove an inode record at a container (best effort; see RecStoreAt).
    * @param packed the inode
@@ -2398,6 +2402,14 @@ class Runtime : public clio::run::Container {
    * @param packed the inode's packed id
    */
   clio::run::PoolQuery InodeRecQuery(clio::run::u64 packed);
+  /**
+   * The flags of a change of an inode's record: kTagXattrStandIn when it goes
+   * to another container than the inode's home, which is away then.
+   * @param packed the inode's packed id
+   * @param where the container (DirectId) or Local
+   */
+  clio::run::u32 InodeRecFlags(clio::run::u64 packed,
+                               const clio::run::PoolQuery &where);
   clio::run::TaskResume StoreInodeRec(clio::run::u64 packed,
                                       const std::string &rec, int &rc);
   /**
@@ -2629,10 +2641,13 @@ class Runtime : public clio::run::Container {
    * @param packed inode
    * @param rec receives the record (empty: none)
    * @param from receives the container holding it
+   * @param changed receives whether the successor changed it itself; false:
+   *        it is a copy this home sent there earlier
    */
   clio::run::TaskResume FetchStandInRecord(clio::run::u64 packed,
                                            std::string *rec,
-                                           clio::run::u32 *from);
+                                           clio::run::u32 *from,
+                                           bool *changed);
   /** Whether inode record a was written after b (ctime/mtime; an
    *  unreadable b loses). */
   static bool RecordNewer(const std::string &a, const std::string &b);
