@@ -1466,6 +1466,14 @@ clio::run::TaskResume Runtime::AllocateBlocks(
   // be executing this container concurrently. No co_await below, so a plain
   // mutex is safe here.
   std::lock_guard<std::mutex> alloc_g(alloc_mu_);
+  if (task->leave_free_ != 0) {
+    clio::run::u64 total = 0, free_bytes = 0;
+    ArrayCapacityLocked(&total, &free_bytes);
+    if (free_bytes < size + task->leave_free_) {
+      task->return_code_ = 1;  // it would use the caller's reserve
+      CLIO_CO_RETURN;
+    }
+  }
   clio::run::u64 remaining = size;
   while (remaining > 0) {
     // A request with a chunk for every live member takes a whole stripe
@@ -2509,10 +2517,15 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
 
 void Runtime::ArrayCapacity(clio::run::u64 *total,
                             clio::run::u64 *remaining) {
-  *total = 0;
-  *remaining = 0;
   // data_alloc_ is mutated by concurrent AllocateBlocks/FreeBlocks.
   std::lock_guard<std::mutex> alloc_g(alloc_mu_);
+  ArrayCapacityLocked(total, remaining);
+}
+
+void Runtime::ArrayCapacityLocked(clio::run::u64 *total,
+                                  clio::run::u64 *remaining) const {
+  *total = 0;
+  *remaining = 0;
   for (size_t d = 0; d < data_alloc_.size(); ++d) {
     if (data_members_[d].state_ == ec::EcState::kActive) {
       *remaining += data_alloc_[d].RemainingSlots() * kChunkLen;

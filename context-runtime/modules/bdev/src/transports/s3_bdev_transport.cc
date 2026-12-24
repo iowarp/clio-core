@@ -208,8 +208,9 @@ s3::S3Connection *S3BdevTransport::GetWorkerConnection(size_t worker_id) {
 }
 #endif
 
-bool S3BdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
-  return allocator_.AllocateBlocks(size, worker_id, blocks);
+bool S3BdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+    clio::run::u64 leave_free) {
+  return allocator_.AllocateBlocks(size, worker_id, blocks, leave_free);
 }
 
 void S3BdevTransport::FreeBlocks(int worker_id, const std::vector<Block>& blocks) {

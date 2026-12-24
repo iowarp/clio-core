@@ -324,8 +324,9 @@ void DaosBdevTransport::Destroy() {
 }
 
 bool DaosBdevTransport::AllocateBlocks(size_t size, int worker_id,
-                                       std::vector<Block> &blocks) {
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+                                       std::vector<Block> &blocks,
+    clio::run::u64 leave_free) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   // Logged BEFORE the caller can write into or reference the blocks. Nothing

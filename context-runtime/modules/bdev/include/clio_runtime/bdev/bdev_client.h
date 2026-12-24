@@ -105,11 +105,11 @@ class Client : public clio::run::ContainerClient {
    */
   clio::run::Future<AllocateBlocksTask> AsyncAllocateBlocks(
       const clio::run::PoolQuery& pool_query,
-      clio::run::u64 size) {
+      clio::run::u64 size, clio::run::u64 leave_free = 0) {
     auto* ipc_manager = CLIO_CPU_IPC;
 
     auto task = ipc_manager->NewTask<AllocateBlocksTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, size);
+        clio::run::CreateTaskId(), pool_id_, pool_query, size, leave_free);
 
     // issue #862: see AsyncWrite.
     return CLIO_RUN_INLINE(task);

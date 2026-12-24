@@ -8,6 +8,7 @@ add_clio_module_runtime(
     src/core_viz.cc
     src/core_tag_xattr.cc
     src/core_extent_hold.cc
+    src/core_reserve.cc
     # Data placement engine: one source file per placement policy
     src/dpe/dpe.cc
     src/dpe/random_dpe.cc

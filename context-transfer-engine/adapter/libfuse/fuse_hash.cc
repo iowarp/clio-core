@@ -3387,14 +3387,10 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
     return;
   }
   const u64 id = h != nullptr ? h->id : ToId(ino);
-  if (g_data.publish) {
-    const int prc = NotePublish(id, g_data.publish(id));
-    if (prc != 0) {
-      if (h != nullptr) TakePeerLoss(h);  // reported here
-      fuse_reply_err(req, prc);
-      return;
-    }
-  }
+  // A failed publish does not end the fsync: what the sync below finds about
+  // the same dead node is then part of this report, not of a later one.
+  int prc = 0;
+  if (g_data.publish) prc = NotePublish(id, g_data.publish(id));
   bool peer_lost = false;
   int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path),
                               &peer_lost);
@@ -3409,7 +3405,7 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   const int lost = h != nullptr ? TakePeerLoss(h) : 0;
   if (rc == 0) rc = lost;
   if (rc == 0) rc = DataErr(id);
-  fuse_reply_err(req, rc);
+  fuse_reply_err(req, prc != 0 ? prc : rc);
 }
 
 /** A directory listing, fetched at opendir (and again on a rewind). */

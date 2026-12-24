@@ -40,8 +40,9 @@
  *   - WriteBack: at one instant under mu_, the buffered records are taken
  *     for a chunk and the dirty items snapshotted, so every snapshot holds
  *     exactly the records up to the chunk's last seq S. Chunk synced, items
- *     written to their other slot and synced, then the superblock's W = S
- *     synced; only then are chunks <= S deleted;
+ *     written to their other slot (on a full store in place of the current
+ *     one, copy on write: see ItemWriter) and synced, then the superblock's
+ *     W = S synced; only then are chunks <= S deleted;
  *   - Mount: the newest valid superblock, then the journal's records after
  *     W, in sequence order, applied to the items (an item's seq makes the
  *     apply skip records its blob already has).
@@ -274,6 +275,7 @@ int Fs::Mount() {
     put_pages_.clear();
     untracked_pages_.clear();
   }
+  (void)store_.CheckRoom(store_.Admitted());  // for the first creates
   stop_ = false;
   reaper_stop_ = false;
   thread_ = std::thread([this] { Loop(); });
@@ -452,26 +454,103 @@ int Fs::FlushJournal() {
   return CommitChunk(c);
 }
 
+namespace {
+/** Payload of a journal chunk on a full store. */
+constexpr size_t kFullPiece = 256 * 1024;
+
+/** A chunk cut out of a longer one. */
+struct Piece {
+  Chunk c;
+  bool frees = false;  ///< a record in it frees an inode, or cuts one
+};
+
+/** @return whether writing this record down lets space go */
+bool RecFrees(const Rec &r) {
+  return r.type == kRecUnlink || r.type == kRecRelease ||
+         r.type == kRecRmXattr || r.type == kRecTrim ||
+         (r.type == kRecRename && (r.flags & kRecFlagFreed) != 0);
+}
+
+/**
+ * Cut a chunk into pieces of whole records, numbered from its number on.
+ * @param c the chunk
+ * @param limit payload bytes per piece (a longer record gets its own)
+ * @param out receives at least one piece
+ * @return false if the payload does not decode
+ */
+bool CutChunk(const Chunk &c, size_t limit, std::vector<Piece> *out) {
+  Reader rd(c.payload.data(), c.payload.size());
+  size_t begin = 0;
+  u64 first = c.first_seq;
+  Piece p;
+  while (rd.Left() > 0) {
+    const size_t at = c.payload.size() - rd.Left();
+    Rec r;
+    if (!DecodeRec(&rd, &r)) return false;
+    const size_t end = c.payload.size() - rd.Left();
+    if (at > begin && end - begin > limit) {
+      p.c.payload = c.payload.substr(begin, at - begin);
+      out->push_back(std::move(p));
+      p = Piece{};
+      begin = at;
+      first = r.seq;
+    }
+    p.c.no = c.no + out->size();
+    p.c.first_seq = first;
+    p.c.last_seq = r.seq;
+    p.frees = p.frees || RecFrees(r);
+  }
+  p.c.last_seq = c.last_seq;
+  p.c.payload = c.payload.substr(begin);
+  out->push_back(std::move(p));
+  return true;
+}
+}  // namespace
+
 int Fs::CommitChunk(const Chunk &c) {
+  std::vector<Piece> pieces;
+  int rc = 0;
+  size_t done = 0;
+  if (!store_.Full()) {
+    // The plain put; it tells the store full when it finds no space.
+    rc = CommitPiece(c, false);
+    if (rc == 0) return 0;
+  }
+  if (!CutChunk(c, kFullPiece, &pieces)) return EIO;  // our own encoding
+  if (rc == 0 || rc == ENOSPC) {
+    for (rc = 0; done < pieces.size(); ++done) {
+      rc = CommitPiece(pieces[done].c, pieces[done].frees);
+      if (rc != 0) break;
+    }
+  }
+  std::lock_guard<NsMutex> g(mu_);
+  if (rc == 0) {
+    next_chunk_ = c.no + pieces.size();
+    return 0;
+  }
+  // Not durable: these records go back in front, and the next try rewrites
+  // the same chunk number (a torn copy there must not end the journal before
+  // a later chunk). No other take came between: dmu_ is held.
+  std::string rest;
+  for (size_t i = done; i < pieces.size(); ++i) rest += pieces[i].c.payload;
+  jbuf_.insert(0, rest);
+  jbuf_first_ = pieces[done].c.first_seq;
+  if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
+  next_chunk_ = pieces[done].c.no;
+  return rc;
+}
+
+int Fs::CommitPiece(const Chunk &c, bool frees) {
   int rc = 0;
   for (int tries = 0; tries < 2; ++tries) {
     const u64 generation = Store::Generation();
-    rc = store_.PutChunk(c);
+    rc = store_.PutChunk(c, frees);
     if (rc == 0) rc = store_.SyncJournal();
     if (Store::Generation() == generation) break;
     rc = rc != 0 ? rc : EIO;  // replaced in between: the put may be lost
   }
+  if (rc != 0) return rc;
   std::lock_guard<NsMutex> g(mu_);
-  if (rc != 0) {
-    // Not durable: the records go back in front, and the next try rewrites
-    // the same chunk number (a torn copy there must not end the journal
-    // before a later chunk).
-    jbuf_.insert(0, c.payload);
-    jbuf_first_ = c.first_seq;
-    if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
-    next_chunk_ = c.no;  // no other take came between: dmu_ is held
-    return rc;
-  }
   chunks_.emplace_back(c.no, c.last_seq);
   durable_seq_ = c.last_seq;
   // Freed files whose free record is now durable: their data can go now,
@@ -571,10 +650,73 @@ void Fs::ReapLoop() {
       batch.push_back(std::move(reap_queue_.front()));
       reap_queue_.pop_front();
     }
+    reaping_ = true;
     lk.unlock();
     ReapBatch(&batch);
     lk.lock();
+    reaping_ = false;
+    if (reap_queue_.empty()) reap_idle_cv_.notify_all();
   }
+}
+
+int Fs::AdmitData(u64 bytes) {
+  constexpr int kTries = 3;  // others may take the room just made
+  for (int i = 0; bytes != 0 && !store_.Admit(bytes); ++i) {
+    if (i == kTries || !MakeRoom(bytes)) return ENOSPC;
+  }
+  if (store_.RoomLow()) {
+    std::lock_guard<NsMutex> g(mu_);
+    sync_asked_ = true;
+    dcv_.notify_one();
+  }
+  return 0;
+}
+
+bool Fs::MakeRoom(u64 need) {
+  // With nothing deleted since a try that found no room, another one can only
+  // help if somebody else uses the core: ask now and then, not for every call.
+  constexpr auto kRetry = std::chrono::seconds(1);
+  constexpr auto kReapWait = std::chrono::seconds(10);
+  constexpr auto kPoll = std::chrono::milliseconds(1);
+  std::lock_guard<std::mutex> rg(room_mu_);
+  // A write-back under way renews the budget as it goes: no need to wait for
+  // the end of a long one.
+  while (writing_back_.load() && !store_.Full()) {
+    if (store_.HasRoom(need)) return true;
+    std::this_thread::sleep_for(kPoll);
+  }
+  if (store_.HasRoom(need)) return true;  // another caller made room
+  const u64 frees = frees_seen_.load();
+  const auto now = std::chrono::steady_clock::now();
+  if (store_.Full() && frees == room_frees_ && now - room_time_ < kRetry) {
+    return false;
+  }
+  // Everything admitted so far must be written before the free space counts.
+  // The first round's journal commit queues the data of deleted files for the
+  // reaper even if the items after it do not fit; the second finds that room.
+  int rc = ENOSPC;
+  for (int round = 0; round < 2 && rc == ENOSPC; ++round) {
+    {
+      std::lock_guard<std::mutex> dg(dmu_);
+      rc = WriteBack();
+    }
+    std::unique_lock<NsMutex> lk(mu_);
+    (void)reap_idle_cv_.wait_for(lk, kReapWait, [this] {
+      return reap_queue_.empty() && !reaping_;
+    });
+  }
+  room_frees_ = frees;
+  room_time_ = std::chrono::steady_clock::now();
+  if (rc == 0 && store_.CheckRoom(admitted_written_.load())) return true;
+  store_.SetFull();
+  std::lock_guard<NsMutex> g(mu_);
+  HLOG(kWarning, "single_fs {}: the store is full and nothing could be freed "
+       "(write-back: {}); {} dirty inodes, {} dirty blocks, frees {} waiting "
+       "for a commit and {} queued, journal {} bytes in {} chunks",
+       opt_.name, rc, dirty_inodes_.size(), dirty_blocks_.size(),
+       pending_frees_.size(), reap_queue_.size(), jbuf_.size(),
+       chunks_.size());
+  return false;
 }
 
 int Fs::WaitDurable(u64 seq) {
@@ -591,14 +733,71 @@ template <typename K, typename R>
 struct Snap {
   K key;
   R rec;
-  u32 slot;   ///< the slot to write (the other one)
-  u64 gen;    ///< its dirty_gen when captured
+  u32 slot;     ///< the slot to write (the other one, see PickTarget)
+  u64 gen;      ///< its dirty_gen when captured
+  bool stored;  ///< the slot not to write holds a version of it
+};
+
+/**
+ * Writes the items of one write-back. Each goes to its other slot. On a full
+ * store that slot may not exist yet and there is no space for it, so an item
+ * that has a stored version replaces that one, copy on write. A sync every few
+ * replaces gives their old space back, so any number of items gets by with a
+ * small part of the core's reserve (#1686).
+ */
+class ItemWriter {
+ public:
+  explicit ItemWriter(Store *store) : store_(store) {}
+
+  /** Write an inode. @param s the item; its slot is changed if need be
+   *  @return 0 or an errno */
+  int Put(Snap<u64, InodeRec> *s) {
+    const bool current = PickTarget(s->stored, &s->slot);
+    const int rc = store_->WriteInode(s->rec, s->slot, current);
+    return rc != 0 ? rc : Done(current);
+  }
+
+  /** Write a directory block. @param s the item, as above
+   *  @return 0 or an errno */
+  template <typename K>
+  int Put(Snap<K, DirBlockRec> *s) {
+    const bool current = PickTarget(s->stored, &s->slot);
+    const int rc = store_->WriteDirBlock(s->key.dir, s->key.block, s->rec,
+                                         s->slot, current);
+    return rc != 0 ? rc : Done(current);
+  }
+
+ private:
+  /** Choose the slot. @return whether it is the one with the current version */
+  bool PickTarget(bool stored, u32 *slot) const {
+    if (!stored || !store_->Full()) return false;
+    *slot = 1u - *slot;
+    return true;
+  }
+
+  /** Count a replace. @return 0 or the errno of the sync that was due */
+  int Done(bool current) {
+    constexpr u32 kBatch = 256;  // 1 MiB of inodes
+    if (!current || ++replaced_ % kBatch != 0) return 0;
+    return store_->SyncMeta();
+  }
+
+  Store *store_;
+  u32 replaced_ = 0;
 };
 
 }  // namespace
 
 int Fs::WriteBack() {
+  writing_back_ = true;
+  const int rc = WriteBackHeld();
+  writing_back_ = false;
+  return rc;
+}
+
+int Fs::WriteBackHeld() {
   // Caller holds dmu_. Capture the chunk and the dirty items atomically.
+  constexpr size_t kRecount = 16384;  // inodes between two CheckRoom calls
   std::vector<Snap<u64, InodeRec>> inodes;
   std::vector<Snap<BlockKey, DirBlockRec>> blocks;
   std::vector<u64> orphans;
@@ -606,8 +805,10 @@ int Fs::WriteBack() {
   u64 s_seq = 0;
   Chunk chunk;
   bool have_chunk = false;
+  u64 admitted = 0;
   {
     std::lock_guard<NsMutex> g(mu_);
+    admitted = store_.Admitted();  // under mu_, so all of it is applied
     have_chunk = TakeJournalLocked(&chunk);
     s_seq = have_chunk ? chunk.last_seq : durable_seq_.load();
     // Frees at or before S not deleted yet: the superblock carries them,
@@ -621,24 +822,32 @@ int Fs::WriteBack() {
     }
     for (const u64 ino : dirty_inodes_) {
       InodeEnt *e = inodes_.at(ino).get();
-      inodes.push_back({ino, e->rec, 1u - e->slot, e->dirty_gen});
+      inodes.push_back({ino, e->rec, 1u - e->slot, e->dirty_gen,
+                        e->stored_seq != 0});
       inodes.back().rec.crash_gen = crash_gen_;
     }
     for (const BlockKey &k : dirty_blocks_) {
       BlockEnt *b = blocks_.at(k).get();
-      blocks.push_back({k, b->rec, 1u - b->slot, b->dirty_gen});
+      blocks.push_back({k, b->rec, 1u - b->slot, b->dirty_gen,
+                        b->stored_seq != 0});
     }
     orphans.assign(orphans_.begin(), orphans_.end());
   }
   int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
   const u64 generation = Store::Generation();
-  for (const auto &sn : inodes) {
-    if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
+  ItemWriter writer(&store_);
+  for (size_t i = 0; i < inodes.size() && rc == 0; ++i) {
+    rc = writer.Put(&inodes[i]);
+    // Creates can outrun this loop: renew their budget on the way. The rest
+    // of the items still counts as not written.
+    if (rc == 0 && (i + 1) % kRecount == 0) {
+      const u64 left = (inodes.size() - i - 1) * kCreateRoom;
+      (void)store_.CheckRoom(admitted - std::min(admitted, left));
+    }
   }
-  for (const auto &sn : blocks) {
-    if (rc == 0) rc = store_.WriteDirBlock(sn.key.dir, sn.key.block, sn.rec,
-                                           sn.slot);
+  for (auto &sn : blocks) {
+    if (rc == 0) rc = writer.Put(&sn);
   }
   if (rc == 0) rc = store_.SyncMeta();
   // A runtime replaced in between may have lost these puts.
@@ -662,6 +871,7 @@ int Fs::WriteBack() {
     s->frees = frees;
   });
   if (rc != 0) return rc;
+  admitted_written_.store(admitted);
   std::vector<u64> covered;
   {
     std::lock_guard<NsMutex> g(mu_);
@@ -739,7 +949,8 @@ void Fs::Loop() {
           now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
         sync_asked_ = false;
         last_wb = now;
-        (void)WriteBack();
+        // A new count while creates go on: MakeRoom would make them wait.
+        if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
       } else {
         (void)FlushJournal();
       }
