@@ -1188,6 +1188,14 @@ private:
    *  skipped mid-write). An older build stops reading at it, having read
    *  everything before it. */
   static constexpr uint8_t kSnapCoveredSeqEntry = 10;
+  /** Snapshot entry that states the format's version, [u32 version][u32
+   *  ~version]. A build that changes the snapshot (a new entry type too) must
+   *  write it first, with a version above kSnapVersion. This build reads it
+   *  and does not write it: older builds stop at an entry they do not know,
+   *  and could then read nothing of a snapshot that begins with it. */
+  static constexpr uint8_t kSnapVersionEntry = 11;
+  /** Snapshot version this build reads and writes. */
+  static constexpr clio::run::u32 kSnapVersion = 1;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1480,6 +1488,13 @@ private:
    * @return its path, or empty
    */
   std::string WalShardOfNewerBuild() const;
+
+  /**
+   * Whether a newer build wrote the metadata snapshot (kSnapVersionEntry
+   * with a higher version). A damaged entry does not count.
+   * @return its path, or empty
+   */
+  std::string SnapshotOfNewerBuild() const;
 
   /**
    * Whether any WAL shard under metadata_log_path was written by an older

@@ -203,6 +203,12 @@ class AllocatorLog {
     return true;
   }
 
+  /** @return true if the last Open refused a newer build's log. */
+  bool Newer() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return refused_;
+  }
+
   /** Append an allocation record to the in-memory buffer. */
   void LogAlloc(clio::run::u32 group_id, clio::run::u64 offset, clio::run::u64 size,
                 clio::run::u32 block_type) {
