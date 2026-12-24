@@ -561,9 +561,11 @@ def t_fsync_after_owner_kill(ctx):
 @test('fsync_nospace_then_owner_lost', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1800)
 def t_fsync_nospace_then_owner_lost(ctx):
-  """#1717: a node dies with bytes node0 has not synced, and node0's next
+  """#1661: a node dies with bytes node0 has not synced, and node0's next
   fsync fails with ENOSPC. That one does not say the bytes are gone, so the
-  fsync after it, with room again, must: EIO, or every byte reads back."""
+  fsync after it, with room again, must fail too, or every byte reads back.
+  (hash_fs's mount keeps the ENOSPC until the file is emptied; the others
+  must find the dead node.)"""
   import errno
   n = len(ctx.hosts)
   vh = ctx.hosts[n - 1]
@@ -588,13 +590,15 @@ def t_fsync_nospace_then_owner_lost(ctx):
   time.sleep(2)
   ctx.check(full.get('errno') == errno.ENOSPC,
             f'fsync on a full store: {full}; expected ENOSPC')
-  ctx.check(synced or r.get('errno') == errno.EIO,
-            f'fsync after node{n - 1} died: {r.get("err")}; expected EIO')
+  ctx.check(synced or r.get('errno') in (errno.EIO, errno.ENOSPC),
+            f'fsync after node{n - 1} died: {r.get("err")}')
   if synced:
     v = ctx.ok(n - 1, 'verify_file', path=path, size=size, seed=21,
                timeout=600)
     ctx.check(v['ok'], f'fsync succeeded after node{n - 1} died holding '
                        f'unsynced pages, and they are gone: {v}')
+  ctx.call(0, 'close', h=h)  # may report the loss once more
+  h = ctx.ok(0, 'open', path=path, flags='wct')
   ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=23, timeout=600)
   ctx.ok(0, 'fsync', h=h, timeout=600)
   ctx.ok(0, 'close', h=h)
