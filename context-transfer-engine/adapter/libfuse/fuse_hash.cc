@@ -3731,6 +3731,42 @@ bool MonitorQuery(const std::string &key, std::string *out) {
 }
 
 /**
+ * Say why the root directory cannot be read. A node whose disk was replaced
+ * needs the node with its copies (#1606): name the ones that are down.
+ * @param rc errno of the stat, 0 when it is no directory
+ */
+void PrintRootError(int rc) {
+  std::string down;
+  if (rc == EHOSTDOWN) {
+    auto *ipc = CLIO_CPU_IPC;
+    auto fut = ipc->Send(ipc->NewTask<hfs::MonitorTask>(
+        clio::run::CreateTaskId(), clio::run::PoolId(561, 0),  // replication
+        clio::run::PoolQuery::Broadcast(), std::string("copies")));
+    fut.Wait();
+    const std::string node = "{\"node\":", state = ",\"state\":\"down\"";
+    for (const auto &kv : fut->results_) {
+      for (size_t at = 0; (at = kv.second.find(node, at)) != std::string::npos;
+           ++at) {
+        const size_t from = at + node.size();
+        const size_t end = kv.second.find(state, from);
+        if (end == std::string::npos || end != kv.second.find(',', from)) {
+          continue;
+        }
+        const std::string id = kv.second.substr(from, end - from);
+        down += (down.empty() ? "" : ", ") + id;
+      }
+    }
+  }
+  std::fprintf(stderr, "clio_cte_fuse: cannot read the root directory: %s\n",
+               rc != 0 ? std::strerror(rc) : "it is no directory");
+  if (rc != EHOSTDOWN) return;
+  std::fprintf(stderr, "clio_cte_fuse: a node's disk was replaced, and the "
+               "node with the copies of what it held is down (node %s). Mount "
+               "again once it is back.\n",
+               down.empty() ? "unknown, see the runtime's log" : down.c_str());
+}
+
+/**
  * Bind the hash_fs pool (by CLIO_HFS_POOL, default its pool name) and the
  * pools it stores through.
  * @return true on success
@@ -3799,8 +3835,8 @@ bool MountFs() {
                  (g_direct_io || g_job_direct_io) ? "on" : "off");
   }
   Attr root;
-  if (Stat("/", &root) != 0 || !root.is_dir) {
-    std::fprintf(stderr, "clio_cte_fuse: hash_fs has no root directory\n");
+  if (const int rc = Stat("/", &root); rc != 0 || !root.is_dir) {
+    PrintRootError(rc);
     return false;
   }
   g_root_id = root.id;

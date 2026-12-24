@@ -275,7 +275,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
   // empty directory: a create would then write a fresh block over the real
   // one.
   if (sz->GetReturnCode() != 0 && sz->GetReturnCode() != kCteBlobNotFoundRc) {
-    rc = EIO;
+    rc = ReadErrno(sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
@@ -308,7 +308,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     } else {
       HLOG(kError, "filesystem: inode-table block {}/{} unreadable", dir, k);
     }
-    rc = EIO;
+    rc = ReadErrno(g->GetReturnCode());
   } else if (log != nullptr) {
     *log = scan;
   }
@@ -452,6 +452,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
         CLIO_CO_RETURN;
       }
       if (rc != kFsRedirect) {
+        if (rc == EHOSTDOWN) CLIO_CO_RETURN;  // it answered: no stand-in
         // Unreachable: never serve the old copy. But a home that just died
         // is not yet declared dead (~10 s); wait for failover to name its
         // stand-in, which serves the block from its replicated CTE copy

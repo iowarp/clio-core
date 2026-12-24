@@ -1122,6 +1122,13 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  * a reader may act on (a directory block that is not there, a hole).
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
+/**
+ * The owner's store is new (its disk was replaced) and the node with the
+ * copies of what it held does not answer, so whether the blob or xattr
+ * exists, and what it is, cannot be known (#1606). The owner itself is up:
+ * nobody stands in for it, and waiting for that is of no use.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 64;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,

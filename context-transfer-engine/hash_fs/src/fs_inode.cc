@@ -1327,7 +1327,7 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     CLIO_CO_AWAIT(RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found,
                             lrc, &own_term));
     if (lrc != 0) {
-      if (err != nullptr) *err = EIO;
+      if (err != nullptr) *err = ReadErrno(static_cast<clio::run::u32>(lrc));
       CLIO_CO_RETURN;
     }
   }

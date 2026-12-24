@@ -406,9 +406,10 @@ print(json.dumps(res))
       timeout=3600)
 def t_new_disk_no_copy_node(ctx):
   """Node 1's disk is replaced while node 2, which has the copies, is down:
-  changes and creates that may need them fail with EIO after a bounded wait
-  instead of taking "not here" for "there is none", and work again by
-  themselves once node 2 is back (#1606)."""
+  changes and creates that may need them fail with "Host is down", the first
+  after a bounded wait and the others at once, instead of taking "not here"
+  for "there is none". They work again by themselves once node 2 is back
+  (#1606)."""
   root = ctx.p('refuse')
   ctx.ok(0, 'mkdir', path=root)
   def run(op, name=''):
@@ -434,9 +435,12 @@ def t_new_disk_no_copy_node(ctx):
   st = ctx.cl.copies_status(ctx.hosts[0])
   ctx.check(not _all_complete(ctx, st), f'complete without node 2: {st}')
   for what, how in res.items():
-    ctx.check(set(how) <= {'ok', 'EIO'}, f'{what} ended with {how}')
-  ctx.check('EIO' in res['change'] or 'EIO' in res['create'],
+    ctx.check(set(how) <= {'ok', 'EIO', 'EHOSTDOWN'}, f'{what} ended {how}')
+  ctx.check('EHOSTDOWN' in res['change'] or 'EHOSTDOWN' in res['create'],
             f'nothing was refused: {res}')
+  # Only the first may wait, for a node that is just starting.
+  took = sorted(t for how in res.values() for ts in how.values() for t in ts)
+  ctx.check(took[-2] < 3, f'refused, but only after a long wait: {took}')
   _start_node(ctx, 2)
   # Everything is on two nodes again. But node 1 may have changed something
   # while node 2 was down, which only its old disk knew: not "complete".

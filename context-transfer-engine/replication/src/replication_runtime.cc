@@ -799,7 +799,7 @@ clio::run::TaskResume Runtime::GetBlob(
     CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, task->blob_name_.str(),
                                     here));
     if (!here) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
       CLIO_CO_RETURN;
     }
   }
@@ -1205,7 +1205,7 @@ clio::run::TaskResume Runtime::GetBlobSize(
     CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, task->blob_name_.str(),
                                     here));
     if (!here) {
-      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
       CLIO_CO_RETURN;
     }
   }

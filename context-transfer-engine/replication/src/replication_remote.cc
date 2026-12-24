@@ -214,7 +214,7 @@ clio::run::TaskResume Runtime::TagXattr(
   bool here = true;
   CLIO_CO_AWAIT(BeforeOwnerXattr(tag, needed, held, here));
   if (!here) {
-    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    task->SetReturnCode(clio::cte::core::kDataAwayRc);
     CLIO_CO_RETURN;
   }
   if (new_tag && config_.remote_copies_ > 0) {
@@ -676,7 +676,7 @@ clio::run::TaskResume Runtime::PutBlob(
   bool here = true;
   CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));
   if (!here) {
-    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    task->SetReturnCode(clio::cte::core::kDataAwayRc);
     CLIO_CO_RETURN;
   }
   HoldChange(tag, name, &hold);
@@ -952,7 +952,7 @@ clio::run::TaskResume Runtime::TruncateBlob(
   bool here = true;
   CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));  // unless owned here: no-op
   if (!here) {
-    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    task->SetReturnCode(clio::cte::core::kDataAwayRc);
     CLIO_CO_RETURN;
   }
   HoldChange(tag, name, &hold);

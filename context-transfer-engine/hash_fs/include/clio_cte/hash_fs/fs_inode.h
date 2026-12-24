@@ -48,8 +48,21 @@
 #include <string>
 
 #include <clio_cte/hash_fs/fs_shard.h>
+#include <clio_cte/hash_fs/posix_compat.h>
 
 namespace clio::cte::hash_fs {
+
+/**
+ * The errno of a failed read of an inode record or a directory block.
+ * EHOSTDOWN is an answer: the home is up, but what it had is only on a node
+ * that is down (#1606). Whoever asked must not wait for a stand-in, as it
+ * does for EIO.
+ * @param rc the core's return code, not 0
+ * @return EHOSTDOWN or EIO
+ */
+inline int ReadErrno(clio::run::u32 rc) {
+  return rc == clio::cte::core::kDataAwayRc ? EHOSTDOWN : EIO;
+}
 
 /** Volume flag (root record): names are compared case-insensitively. */
 GLOBAL_CROSS_CONST clio::run::u32 kVolumeCaseInsensitive = 1u;
