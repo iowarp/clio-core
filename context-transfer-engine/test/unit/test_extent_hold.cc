@@ -370,6 +370,125 @@ void PhaseReplaceFullInPlace() {
   ipc->FreeBuffer(buf);
 }
 
+/**
+ * Child: fill the tier until not even 4 KiB fits, then replace all the old
+ * blobs at once, several times over: 16 times the reserve per round. Each
+ * replace gives back as much as it takes, so every one must succeed (#1684).
+ * What would grow the store is still refused, and the reserve is not reported
+ * as free.
+ * @param expect_reserve false for the control: the first replace is refused
+ */
+void PhaseReserve(bool expect_reserve) {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  auto put = [&](const std::string &name, clio::run::u64 size,
+                 clio::run::u32 flags) {
+    return cte->AsyncPutBlob(io.Id(), name.c_str(), 0, size,
+                             buf.shm_.template Cast<void>(), 1.0f,
+                             clio::cte::core::Context(), flags);
+  };
+  auto rc_of = [](auto f) {
+    f.Wait();
+    return f->GetReturnCode();
+  };
+  constexpr clio::run::u32 kReplace = clio::cte::core::kCtePutReplace;
+  std::memset(buf.ptr_, 0x22, kBlobBytes);
+  // One small blob first: the 1 MiB blobs would fill the tier exactly, and
+  // the 4 KiB ones below need a gap (and a blob that can try to grow).
+  REQUIRE(rc_of(put("small_0", 4096, 0)) == 0);
+  const int fitted = Fill(&io);
+  int small = 1;
+  while (small < 64 * 1024 &&
+         rc_of(put("small_" + std::to_string(small), 4096, 0)) == 0) {
+    ++small;
+  }
+  REQUIRE(small > 1);
+  REQUIRE(FreeBytes() < 4096);
+  if (!expect_reserve) {
+    REQUIRE(rc_of(put(OldName(0), kBlobBytes, kReplace)) != 0);
+    REQUIRE(io.Holds(OldName(0), 0x11));
+    ipc->FreeBuffer(buf);
+    return;
+  }
+  int fill = 0x11;
+  for (int round = 0; round < 4; ++round) {
+    fill = 0x31 + round;
+    std::memset(buf.ptr_, fill, kBlobBytes);
+    std::vector<clio::run::Future<clio::cte::core::PutBlobTask>> puts;
+    int failed = 0;
+    for (int i = 0; i < kOldBlobs; ++i) {
+      puts.push_back(put(OldName(i), kBlobBytes, kReplace));
+    }
+    for (int i = 0; i < kOldBlobs; ++i) {
+      const clio::run::u32 rc = rc_of(std::move(puts[i]));
+      if (rc != 0) std::printf("RESERVE round %d blob %d rc %u\n", round, i, rc);
+      failed += rc != 0;
+    }
+    REQUIRE(failed == 0);
+    // Nothing that grows the store gets in, whatever the replaces freed.
+    REQUIRE(rc_of(put("small_0", 8192, kReplace)) != 0);
+    REQUIRE(rc_of(put("one_more", 4096, 0)) != 0);
+    REQUIRE(FreeBytes() < 4096);
+  }
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Holds(OldName(i), fill));
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  std::printf("RESERVE fitted=%d small=%d\n", fitted, small);
+  ipc->FreeBuffer(buf);
+}
+
+/**
+ * Child: the free space the core reports falls by what small blobs occupy on
+ * the device, whole 4 KiB units, and comes back when they are deleted. Counted
+ * by their 112 bytes, a store full of them still showed room for 97% more.
+ */
+void PhaseSmallCount() {
+  constexpr int kSmall = 256;
+  constexpr clio::run::u64 kUnit = 4096;
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kUnit);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x22, kUnit);
+  const clio::run::u64 before = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncPutBlob(io.Id(), ("tiny_" + std::to_string(i)).c_str(),
+                               0, 112, buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(), 0);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const clio::run::u64 full = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncDelBlob(io.Id(), "tiny_" + std::to_string(i));
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  // The periodic refresh takes the device's own count, in which a deleted
+  // extent is in use until a commit: one that ran between the deletes shows
+  // less for as long as it takes to the next refresh.
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+  clio::run::u64 after = FreeBytes();
+  for (int i = 0; i < 300 && after != before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    after = FreeBytes();
+  }
+  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
+              static_cast<unsigned long long>(before), kSmall,
+              static_cast<unsigned long long>(full),
+              static_cast<unsigned long long>(after));
+  REQUIRE(before - full == kSmall * kUnit);
+  REQUIRE(after == before);
+  ipc->FreeBuffer(buf);
+}
+
 /** Child: write and delete many times the tier's capacity, several puts in
  *  flight, with no WAL sync but those the allocations ask for. */
 void PhaseChurn() {
@@ -1091,6 +1210,9 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "replace_lost") PhaseReplaceLost();
   if (phase == "replace_full") PhaseReplaceFull();
   if (phase == "replace_full_in_place") PhaseReplaceFullInPlace();
+  if (phase == "reserve") PhaseReserve(true);
+  if (phase == "no_reserve") PhaseReserve(false);
+  if (phase == "small_count") PhaseSmallCount();
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
@@ -1137,9 +1259,52 @@ TEST_CASE("extent hold: a replace on a full tier fails cleanly or succeeds",
   fs::remove_all(work);
 }
 
+TEST_CASE("extent hold: free space counts the device units of small blobs",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("small_count", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: replaces that do not grow work on a full tier",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("reserve", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: without the reserve a full tier refuses replaces",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("no_reserve", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
+  fs::remove_all(work);
+}
+
 TEST_CASE("extent hold: an in-place replace works on a full tier",
           "[extent_hold]") {
   const fs::path work = Prepare();
+  // No reserve: a put that lost the in-place flag on its way must fail.
+  ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
   {
     clio::run::test::RuntimeServer server;
     StartDaemon(&server, work, /*recover=*/false);
@@ -1147,6 +1312,7 @@ TEST_CASE("extent hold: an in-place replace works on a full tier",
     REQUIRE(RunPhase("replace_full_in_place", work) == 0);
     server.Kill();
   }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
   fs::remove_all(work);
 }
 

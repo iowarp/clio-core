@@ -1385,18 +1385,88 @@ private:
    * Allocate space from a target for new blob data
    * @param target_info Target to allocate from
    * @param size Size to allocate
-   * @param allocated_offset Output parameter for allocated offset
+   * @param leave_free Bytes that must stay free on the target (ReserveOf, or
+   *        0 for a put that may use the reserve)
+   * @param out_blocks Output parameter: the allocated blocks
    * @param success Output parameter: true if allocation succeeded, false otherwise
    * Returns TaskResume for coroutine-based async operations
    */
   clio::run::TaskResume AllocateFromTarget(
-      TargetInfo &target_info, clio::run::u64 size,
+      TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
       std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
 
   /** AllocateFromTarget without its retry after ReclaimHeld. */
   clio::run::TaskResume TryAllocateFromTarget(
-      TargetInfo &target_info, clio::run::u64 size,
+      TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
       std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
+
+  /** The reserve of a target: this part of its capacity, up to a limit. */
+  static constexpr clio::run::u64 kReserveFraction = 64;
+  static constexpr clio::run::u64 kReserveMax = 64ull << 20;
+  /**
+   * Bytes of a target kept for writes that free space (core_reserve.cc).
+   * @param target the target
+   * @return its reserve; 0 on a volatile target or core
+   */
+  clio::run::u64 ReserveOf(const TargetInfo &target);
+  /**
+   * What ordinary puts may still take from a target.
+   * @param target the target
+   * @return its free bytes without the reserve
+   */
+  clio::run::u64 UsableSpace(const TargetInfo &target);
+  /** How much of the reserve a put may use. */
+  enum class ReserveShare { kNone, kMost, kAll };
+  /**
+   * Whether a put that found no space may use the reserve. All of it: a
+   * replace that gives back what it takes, and kCtePutReserveLast. All but
+   * the last quarter: kCtePutReserve.
+   * @param blob_info the blob, write token held; a copy-on-write replace has
+   *        its old layout in cow_old_blocks_
+   * @param flags the put's flags
+   * @param size bytes the put writes
+   */
+  ReserveShare MayUseReserve(const BlobInfo &blob_info, clio::run::u32 flags,
+                             clio::run::u64 size);
+  /**
+   * Grow a blob from the reserve, after ExtendBlob found no space. Waits for
+   * commit rounds while others hold it.
+   * @param blob_info the blob, write token held
+   * @param new_size its size afterwards
+   * @param min_persistence_level lowest level the blob may be placed on
+   * @param share how much of the reserve it may use (not kNone)
+   * @param error_code out: 0, or 3 (no space) with the blob unchanged
+   */
+  clio::run::TaskResume ExtendFromReserve(BlobInfo &blob_info,
+                                          clio::run::u64 new_size,
+                                          int min_persistence_level,
+                                          ReserveShare share,
+                                          clio::run::u32 &error_code);
+  /** extent_hold_.settled_ when a put last waited for the reserve in vain. */
+  std::atomic<clio::run::u64> reserve_dry_{~0ull};
+  std::atomic<clio::run::u64> reserve_waits_{0};     ///< puts that waited for it
+  std::atomic<clio::run::u64> reserve_refusals_{0};  ///< of these, in vain
+  std::atomic<clio::run::u64> reserve_logged_s_{0};  ///< second of the last log
+  /**
+   * Count a put that found the reserve empty; logs at most once a second.
+   * @param got_space whether it got its space in the end
+   * @param waited_ms how long it waited
+   */
+  void NoteReserveWait(bool got_space, double waited_ms);
+  /** Take `bytes` off a target's count of free bytes. */
+  void DebitTarget(const clio::run::PoolId &target_id,
+                   const std::vector<clio::run::bdev::Block> &blocks);
+  /**
+   * Bytes of the device that blocks occupy. A file-backed bdev gives out whole
+   * 4 KiB units: counting the 112 bytes of a small blob instead showed free
+   * space on a full store.
+   * @param target the target the blocks are on
+   * @param blocks the blocks
+   * @return their size on the device
+   */
+  static clio::run::u64 Footprint(
+      const TargetInfo &target,
+      const std::vector<clio::run::bdev::Block> &blocks);
 
   /**
    * Free all blocks from a blob back to their respective targets

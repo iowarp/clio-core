@@ -218,6 +218,7 @@ void Fs::EvictLocked() {
 }
 
 void Fs::DropFreedLocked(u64 ino, u64 seq) {
+  frees_seen_++;
   PendingFree pf{seq, ino, {}};
   int lrc = 0;
   (void)InodeLocked(ino, &lrc);  // a directory's blocks are found from it
