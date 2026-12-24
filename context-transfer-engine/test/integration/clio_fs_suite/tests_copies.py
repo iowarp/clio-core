@@ -201,26 +201,30 @@ def t_standin_change_survives(ctx):
       timeout=1500, needs_replication=True)
 def t_changed_on_both_sides(ctx):
   """The link between a home and its successor is down. Both change the same
-  files, if the build lets the successor stand in (#1704). One of two changes
-  must then win on every node, the later one, and the logs must say so."""
+  files, if the build lets the successor stand in (#1704). The change of the
+  one that stood in must then win on every node, whatever the clocks say, and
+  the log must name each file where a change of the home was lost."""
   cl, home, other = ctx.cl, 1, 2
   files = _files_of(ctx, home, 12)
   for i in range(len(ctx.hosts)):
     ctx.ok(i, 'drop_caches')
-  want, refused = {}, 0
+  want, refused, both = {}, 0, 0
   try:
     _break_links(ctx, [(home, other)])
     time.sleep(30)
     for k, p in enumerate(files):
-      # Even files: the home is later. Odd ones: the successor is.
+      # Even files: the home changes it last. Odd ones: the successor.
       turns = [(other, 0o600), (0, 0o640)]
+      done = {}
       for i, mode in turns if k % 2 == 0 else turns[::-1]:
-        r = ctx.call(i, 'chmod', path=p, mode=mode, timeout=110)
-        if r.get('ok'):
-          want[p] = oct(mode)
+        if ctx.call(i, 'chmod', path=p, mode=mode, timeout=110).get('ok'):
+          done[i] = oct(mode)
         else:
           refused += 1
         time.sleep(1)
+      if done:
+        want[p] = done.get(other) or done[0]
+      both += len(done) == 2
   finally:
     for h in ctx.hosts:
       cl.heal(h)
@@ -230,11 +234,132 @@ def t_changed_on_both_sides(ctx):
   wrong = [(p.rsplit('/', 2)[1], want[p], v) for p, v in got.items()
            if p in want and v != [want[p]]]
   said = 0
-  for i in (home, other):
-    with open(cl.log_path(ctx.hosts[i], 'runtime'), errors='replace') as f:
-      said += sum('while it stood in' in x or 'stored while it served' in x
-                  for x in f)
-  ctx.metrics.update({'refused': refused, 'nodes_disagree': len(split),
-                      'not_the_later_one': len(wrong), 'log_lines': said})
+  for h in ctx.hosts:
+    with open(cl.log_path(h, 'runtime'), errors='replace') as f:
+      said += sum('was changed here as well' in x and 'kept' in x for x in f)
+  ctx.metrics.update({'refused': refused, 'changed_on_both': both,
+                      'nodes_disagree': len(split), 'wrong': len(wrong),
+                      'log_lines': said})
   ctx.check(not split, f'the nodes disagree: {split[:4]}')
-  ctx.check(not wrong, f'an older change won: {wrong[:4]}')
+  ctx.check(not wrong, f'the wrong change won: {wrong[:4]}')
+
+
+@test('names_survive_home_loss', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_names_survive_home_loss(ctx):
+  """The home of directories dies right after files in them were created and
+  fsynced, and loses its disk: are the names there, on the stand-in and once
+  the home is back, empty?"""
+  home, dirs, names = 1, 24, 8
+  for d in range(dirs):
+    ctx.ok(home, 'mkdir', path=ctx.p(f'nm_{d}'))
+  made = []
+  for k in range(names):
+    for d in range(dirs):
+      p = ctx.p(f'nm_{d}/f{k}')
+      ctx.ok(0, 'write_file', path=p, size=4096, seed=len(made), fsync=True)
+      made.append(p)
+  t0 = time.time()
+  ctx.cl.kill_runtime(ctx.hosts[home])
+  ctx.metrics['killed_ms_after_fsync'] = round((time.time() - t0) * 1000)
+  _stop_node(ctx, home)
+  ctx.cl.wipe(ctx.hosts[home])
+  time.sleep(45)
+
+  def missing(i):
+    """@return the files node i can't read whole"""
+    out = []
+    for k, p in enumerate(made):
+      r = ctx.call(i, 'verify_file', path=p, size=4096, seed=k, timeout=110)
+      if not r.get('ok') or not (r.get('ret') or {}).get('ok', True):
+        out.append((p.rsplit('/', 2)[1:], str(r.get('err') or r.get('ret'))))
+    return out
+
+  gone = missing(3)
+  _start_node(ctx, home)
+  time.sleep(30)
+  back = missing(home)
+  homed = sum(inode_home(ctx, 0, p) == home for p in made)
+  ctx.metrics.update({'files': len(made), 'homed_there': homed,
+                      'missing_with_standin': len(gone),
+                      'missing_home_replaced': len(back)})
+  ctx.check(not gone and not back, f'with the stand-in: {gone[:3]}; with the '
+            f'replaced home: {back[:3]}')
+
+
+@test('catch_up_cost', 'copycost', min_nodes=4, redeploy_after=True,
+      timeout=3600, needs_replication=True)
+def t_catch_up_cost(ctx):
+  """Diagnostic: what the list of missed changes costs. A node is away while
+  the others write 1 MiB pages and create small files, then returns: size of
+  the lists on disk, and the time until everything is re-copied."""
+  holder, mib, small = 2, 4096, 6000
+  n = len(ctx.hosts)
+  _stop_node(ctx, holder)
+  time.sleep(15)
+  t0 = time.time()
+  for k in range(mib // 256):
+    ctx.ok(0, 'write_file', path=ctx.p(f'big_{k}'), size=256 * MiB, seed=k,
+           fsync=True, timeout=600)
+  t1 = time.time()
+  ctx.ok(0, 'mkdir', path=ctx.p('small'))
+  for k in range(small // 1000):
+    ctx.ok(0, 'create_many', dirpath=ctx.p('small'), prefix=f'{k}_',
+           count=1000, size=4096, timeout=900)
+  t2 = time.time()
+  size = 0
+  for i in range(n):
+    if i != holder:
+      r = ctx.ok(i, 'sh', cmd=f'cat {ctx.cl.local_root}/data/*.missed | wc -c')
+      size += int(r['out'].split()[0])
+  _start_node(ctx, holder)
+  t3 = time.time()
+
+  def left():
+    """@return bytes the lists still have"""
+    total = 0
+    for i in range(n):
+      if i != holder:
+        r = ctx.ok(i, 'sh',
+                   cmd=f'cat {ctx.cl.local_root}/data/*.missed | wc -c')
+        total += int(r['out'].split()[0])
+    return total
+
+  while left() and time.time() - t3 < 1800:
+    time.sleep(1)
+  ctx.metrics.update({'pages_mib': mib, 'small_files': small,
+                      'write_ms': round((t1 - t0) * 1000),
+                      'create_ms': round((t2 - t1) * 1000),
+                      'list_bytes': size,
+                      'recopy_ms': round((time.time() - t3) * 1000),
+                      'list_bytes_after': left()})
+
+
+@test('space_of_deleted_small_files', 'copycost', min_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_space_of_deleted(ctx):
+  """Diagnostic: bytes left behind per deleted 4 KiB file, all nodes up."""
+  count = 4000
+
+  def used():
+    """@return bytes in use by the file system"""
+    st = ctx.ok(0, 'statvfs', path=ctx.cl.mnt)
+    return (st['blocks'] - st['bfree']) * st['bsize']
+
+  base = ctx.p('del')
+  ctx.ok(0, 'mkdir', path=base)
+  time.sleep(5)
+  seen = [used()]
+  for _ in range(3):
+    ctx.ok(0, 'create_many', dirpath=base, prefix='f', count=count, size=4096,
+           timeout=900)
+    time.sleep(5)
+    full = used()
+    ctx.ok(0, 'unlink_many', dirpath=base, prefix='f', count=count,
+           timeout=900)
+    time.sleep(20)
+    seen.append(used())
+  ctx.metrics.update({
+      'bytes_per_file_while_there': round((full - seen[-2]) / count),
+      'bytes_left_per_deleted_file': round((seen[-1] - seen[0]) / 3 / count),
+      'used_after_each_round_mib': [round(x / MiB, 1) for x in seen]})
