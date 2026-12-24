@@ -76,6 +76,7 @@ int Fs::CommitSuper(F change) {
   s.gen = committed_.gen + 1;
   const u64 generation = Store::Generation();
   int rc = store_.WriteSuper(s);
+  KillPoint("sfs_super_put");
   if (rc == 0) rc = store_.SyncMeta();
   if (rc == 0 && Store::Generation() != generation) rc = EIO;  // may be lost
   if (rc == 0) committed_ = s;
