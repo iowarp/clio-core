@@ -191,7 +191,7 @@ def _resent_creates(ctx, kill_creator, declared_dead):
   and no answer; then node 1 (or the creator, node 2) is killed. A create sent
   again must be taken for the same one: every file exists once, with its own
   bytes and inode."""
-  cl, home, creator, dirs, per = ctx.cl, 1, 2, 24, 8
+  cl, home, creator, dirs, per = ctx.cl, 1, 2, 160, 2
   victim = creator if kill_creator else home
   same, clash = _count(ctx, _SAME), _count(ctx, _CLASH)
   ctx.ok(0, 'sh', cmd=(f'cd {ctx.p("")} && '
@@ -199,7 +199,8 @@ def _resent_creates(ctx, kill_creator, declared_dead):
   made = {}
 
   def make():
-    # One process per file: all creates of node 1's directories are held.
+    # One process per file: the first create in each of node 1's directories
+    # is held (the kernel sends a directory's creates one at a time).
     made['reply'] = ctx.a(creator).call('sh', timeout=500, cmd=(
         f'cd {ctx.p("")} && for k in $(seq 0 {dirs - 1}); do '
         f'for i in $(seq {per}); do '
