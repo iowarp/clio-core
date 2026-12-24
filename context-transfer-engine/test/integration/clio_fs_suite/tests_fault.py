@@ -677,10 +677,18 @@ def _prefix_violations(acked, missing, synced):
 def _missing_creates(ctx, reader, dirs, acked):
   """Acknowledged creates a listing from node `reader` does not show."""
   have = set()
+  unreadable = []
   for d in dirs:
     r = ctx.call(reader, 'listdir', path=ctx.p(d))
     if r['ok']:
       have.update(os.path.join(ctx.p(d), x) for x in r['ret'])
+    else:
+      unreadable.append((d, r.get('err')))
+  if unreadable:
+    # A listing that failed is not the same finding as names missing from
+    # one that worked: record which, and why.
+    ctx.note(f'node{reader}: {len(unreadable)} director(ies) unreadable, '
+             f'e.g. {unreadable[:3]}')
   return [p for ps in acked for p in ps if p not in have]
 
 
@@ -729,6 +737,63 @@ def t_create_storm_home_loss(ctx):
     miss = _missing_creates(ctx, reader, dirs, acked)
     ctx.check(not miss, f'{len(miss)} acknowledged creates missing on node '
                         f'{reader} after both restarts, e.g. {miss[:3]}')
+
+
+@test('standin_restarted_then_home_dies', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_standin_restarted_then_home_dies(ctx):
+  """#1642, without the storm's timing: the successor (stand-in) of a node
+  is killed, held dead by the others, and restarted; that node is killed
+  right after, before the restarted stand-in has heard from it. The other nodes fail its directory blocks
+  over to the stand-in, which must notice the death and serve them: every
+  directory lists, with every acknowledged create in it. A second listing,
+  well after every node has declared the death, tells "unreadable" from
+  "lost" if the first one fails."""
+  n = len(ctx.hosts)
+  standin, home = n - 1, n - 2  # standin is the successor of home
+  dirs = [f'd{j}' for j in range(4 * n)]  # blocks on every home
+  for d in dirs:
+    ctx.ok(0, 'makedirs', path=ctx.p(d))
+  acked = [[]]
+  for k in range(8 * len(dirs)):  # 8 creates per directory, from node0
+    p = ctx.p(dirs[k % len(dirs)], f'f{k}')
+    ctx.ok(0, 'write_file', path=p, size=0, seed=0, fsync=False)
+    acked[0].append(p)
+  sh, hh = ctx.hosts[standin], ctx.hosts[home]
+  ctx.cl.kill_fuse(sh)
+  ctx.cl.kill_runtime(sh)
+  # Long enough for every node to declare the stand-in dead: the home then
+  # sends it nothing until a slow re-probe, so once restarted the stand-in
+  # has not heard from the home (the window #1642 needs). Creates go on
+  # meanwhile.
+  t_dead = time.time() + 2 * float(ctx.cl.env_for_runtime_probe_silence()) + 5
+  k = len(acked[0])
+  while time.time() < t_dead:
+    p = ctx.p(dirs[k % len(dirs)], f'f{k}')
+    ctx.ok(0, 'write_file', path=p, size=0, seed=0, fsync=False)
+    acked[0].append(p)
+    k += 1
+  ctx.cl.start_runtime(sh)
+  ctx.check(ctx.cl.runtime_up(sh), f'{sh} restart')
+  ctx.check(ctx.cl.mount(sh), f'{sh} remount')
+  ctx.cl.agents.pop(sh, None)
+  # At once: the restarted stand-in has not heard from the home yet.
+  ctx.cl.kill_fuse(hh)
+  ctx.cl.kill_runtime(hh)
+  t0 = time.time()
+  miss = _missing_creates(ctx, 0, dirs, acked)
+  ctx.metrics['first_listing_s'] = round(time.time() - t0, 1)
+  ctx.metrics['missing_first'] = len(miss)
+  if miss:
+    time.sleep(45)  # every node has long declared the home dead
+    later = _missing_creates(ctx, 0, dirs, acked)
+    ctx.metrics['missing_after_45s'] = len(later)
+    ctx.check(not later, f'{len(later)} acknowledged creates gone while '
+                         f'{hh} is down, even 45 s on, e.g. {later[:3]}')
+  ctx.check(not miss, f'{len(miss)} acknowledged creates not listed while '
+                      f'{hh} is down (they are after a wait: the stand-in '
+                      f'{sh} did not serve the home\'s blocks in time), '
+                      f'e.g. {miss[:3]}')
 
 
 @test('create_storm_crash_all', 'fault', min_nodes=1, redeploy_after=True,
