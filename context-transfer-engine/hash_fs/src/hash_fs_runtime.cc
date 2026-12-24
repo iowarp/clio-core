@@ -1183,7 +1183,10 @@ clio::run::TaskResume Runtime::AdvanceSize(
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
-    if (task->reserve_ == 0 && !fi->holders_unknown_) {
+    // A stand-in stores the record at once: its stream log stays here when
+    // the home returns, which takes the size from the record.
+    const bool stand_in = InodeHome(task->tag_packed_) != container_id_;
+    if (task->reserve_ == 0 && !fi->holders_unknown_ && !stand_in) {
       // A size raise: durable in the stream already, so the record (mtime)
       // is stored at close or by the next flush. The copies only need the
       // new size before the ack, and only if one may report less (#1452).
