@@ -250,9 +250,14 @@ class Runtime : public clio::run::Container {
    * @param tag stream tag
    * @param op kSet (the size was changed elsewhere) or kMax (a floor)
    * @param value the size
+   * @param in_wal `value` is logged by the CTE core and no older than any
+   *        fsynced size. After a reboot it then replaces a larger logged size
+   *        (kMax acts as kSet): the core drops what no commit covers, this
+   *        log does not, and a size newer than the data shows what a lost
+   *        truncate had cut (#1690)
    */
   void ReconcileRestored(const clio::cte::core::TagId &tag, StreamSizeOp op,
-                         clio::run::u64 value);
+                         clio::run::u64 value, bool in_wal = false);
   /** Release every restored stream still waiting (nothing to reconcile). */
   void ReleaseRestored();
 
@@ -336,6 +341,7 @@ class Runtime : public clio::run::Container {
     kRecPlan = 3,  ///< plan id, tag, base, entries
     kRecDone = 4,  ///< plan id
     kRecNames = 5,  ///< recently merged staged names (compaction snapshot)
+    kRecBoot = 6,  ///< id of the boot the records after it were written in
   };
   /** Open the log; replay it on restart, discard it on a fresh start. */
   void OpenLog();
@@ -343,6 +349,16 @@ class Runtime : public clio::run::Container {
   void ReplayRecord(clio::run::u32 type, const std::string &payload);
   /** Rewrite the log as a snapshot of the live state (mu_ held). */
   void CompactLocked();
+  /**
+   * Take the boot of the records that follow (mu_ held). A change makes every
+   * size known so far suspect.
+   * @param boot the boot id
+   */
+  void NoteLogBoot(const std::string &boot);
+  /** Append a boot record to `recs` (mu_ held). */
+  static void AddBootRecord(
+      const std::string &boot,
+      std::vector<std::pair<clio::run::u32, std::string>> *recs);
   /** Append a size record (mu_ held). */
   void LogSizeLocked(const clio::cte::core::TagId &tag, clio::run::u64 size);
   /** Append a plan record (mu_ held). */
@@ -434,6 +450,11 @@ class Runtime : public clio::run::Container {
   // home side, guarded by mu_
   std::mutex mu_;
   std::unordered_map<clio::cte::core::TagId, StreamState> streams_;
+  /** Boot the log's latest records belong to; empty: an older build's log. */
+  std::string log_boot_;
+  /** Streams whose size was logged before a reboot and not reconciled since:
+   *  it may be newer than the data (see ReconcileRestored). */
+  std::unordered_set<clio::cte::core::TagId> suspect_;
   /** Merge plans interrupted by a restart wait to be finished (mu_). */
   bool plans_pending_ = false;
   /** How long restored streams wait for reconciliation at most (s). */

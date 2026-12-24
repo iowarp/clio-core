@@ -1362,6 +1362,67 @@ struct Ballast {
   }
 };
 
+/**
+ * A truncate that fails on a full store leaves the file as it was: at once,
+ * after space is freed and everything is written back, and after a remount
+ * (#1693). It used to stay in the journal's buffer, and the next commit that
+ * found space made it durable.
+ */
+void PhaseTruncFull() {
+  constexpr int kFiles = 4;
+  constexpr size_t kSize = (1u << 20) + 5000;
+  const u64 to[kFiles] = {0, 100, 1u << 20, kSize - 1};
+  sfs::Fs f(Opts());
+  CHK(f.Mount() == 0);
+  u64 ino[kFiles];
+  auto cut = [&f](u64 file, u64 size) {
+    sfs::Attr in, out;
+    in.size = size;
+    return f.SetAttr(file, sfs::kSetSize, in, &out);
+  };
+  auto intact = [&](sfs::Fs &x, int i) {
+    sfs::Attr a;
+    std::string got(kSize, '\0');
+    return x.GetAttr(ino[i], &a) == 0 && a.size == kSize &&
+           x.Read(ino[i], 0, kSize, got.data()) ==
+               static_cast<std::int64_t>(kSize) &&
+           got == Pattern(kSize, i);
+  };
+  for (int i = 0; i < kFiles; ++i) {
+    ino[i] = Make(f, sfs::kRootIno, "t" + std::to_string(i), sfs::kTypeFile);
+    CHK(ino[i] != 0);
+    CHK(f.Open(ino[i], O_RDWR) == 0);  // keeps it across the checks
+    const std::string bytes = Pattern(kSize, i);
+    CHK(f.Write(ino[i], 0, bytes.data(), kSize) ==
+            static_cast<std::int64_t>(kSize));
+    CHK(f.Fsync(ino[i]) == 0);
+  }
+  CHK(f.Checkpoint() == 0);
+  Ballast ballast;
+  ballast.Fill();
+  for (int i = 0; i < kFiles; ++i) {
+    INFO("truncate file " << i << " to " << to[i]);
+    CHK(cut(ino[i], to[i]) == ENOSPC);
+    CHK(intact(f, i));
+  }
+  ballast.Drop();
+  CHK(f.Checkpoint() == 0);
+  for (int i = 0; i < kFiles; ++i) CHK(intact(f, i));
+  // With room again it works.
+  CHK(cut(ino[1], to[1]) == 0);
+  f.Unmount();
+  sfs::Fs g(Opts());
+  CHK(g.Mount() == 0);
+  for (int i = 0; i < kFiles; ++i) {
+    INFO("after a remount, file " << i);
+    if (i != 1) CHK(intact(g, i));
+  }
+  sfs::Attr a;
+  CHK(g.GetAttr(ino[1], &a) == 0);
+  CHK(a.size == to[1]);
+  g.Unmount();
+}
+
 /** Delete files x0.. and check that their space can be used again. */
 void EmptyAndReuse(sfs::Fs &f, int files) {
   for (int i = 0; i < files; ++i) {
@@ -1490,6 +1551,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseKillVerify();
   } else if (phase == "drop_one") {
     PhaseDropOne();
+  } else if (phase == "trunc_full") {
+    PhaseTruncFull();
   } else if (phase == "full_attrs") {
     PhaseFullAttrs();
   } else if (phase == "full_names") {
@@ -1518,6 +1581,14 @@ TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
 TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
           "[single_fs][crash]") {
   RunPhases({"cut_work", "cut_verify"});
+}
+
+TEST_CASE("single_fs: a truncate that fails on a full store changes nothing",
+          "[single_fs]") {
+  // The core would let the truncate use its reserve for full stores.
+  ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
+  RunPhases({"trunc_full"});
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
 }
 
 /** Run phases on a store whose reserve is 1 MiB, as on a 64 MiB one. */

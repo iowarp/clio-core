@@ -480,6 +480,10 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     rc = ReserveHeld(ino, size, &old_size, &reserved);
     if (rc != 0 || reserved || size == cur) return rc;
   }
+  u64 seq = 0;
+  Rec undo;
+  undo.type = kRecSize;
+  undo.ino = ino;
   {
     // A shrink is logged first (hw stays above the size: a pending trim),
     // then TrimHeld removes the bytes past it.
@@ -491,13 +495,35 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     r.ino = ino;
     r.attr.size = size;
     r.attr.mtime = r.attr.ctime = NowNs();
+    undo.attr.size = cur;
+    undo.attr.mtime = e->rec.attr.mtime;
+    undo.attr.ctime = e->rec.attr.ctime;
     rc = LogApplyLocked(&r);
     if (rc != 0) return rc;
+    seq = r.seq;
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
-  rc = TrimHeld(ino, size, hw, cur);
+  {
+    std::lock_guard<std::mutex> dg(dmu_);
+    rc = durable_seq_.load() >= seq ? 0 : FlushJournal();
+    if (rc != 0) {
+      // Not stored, and nothing is cut yet: the file stays as it was. The
+      // truncate's record is back in the journal's buffer. The undo joins it
+      // before dmu_ lets anyone commit, so the next chunk holds both.
+      std::lock_guard<NsMutex> g(mu_);
+      (void)LogApplyLocked(&undo);
+      return rc;
+    }
+  }
+  const int trc = TrimHeld(ino, size, hw, cur);
   frees_seen_++;
-  if (rc == 0 && size == 0) {
+  if (trc != 0) {
+    // The truncate is durable. What is left past the end is a pending trim,
+    // done before the file can grow over it (ReserveHeld).
+    HLOG(kWarning, "single_fs {}: cutting the pages of inode {} past {} "
+         "failed: {}; done again before it grows", opt_.name, ino, size, trc);
+  }
+  if (trc == 0 && size == 0) {
     // Emptied: the bytes a failed flush lost are gone from the file too.
     std::lock_guard<NsMutex> g(mu_);
     int lrc = 0;

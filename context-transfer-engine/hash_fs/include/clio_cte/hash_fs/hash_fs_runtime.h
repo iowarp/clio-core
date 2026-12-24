@@ -368,6 +368,10 @@ class Runtime : public clio::run::Container {
     /** kShardInodeOpen of a write handle: 1 when another container already
      *  holds the inode open for writing (InodeState::write_nodes_). */
     clio::run::u32 multi_writer_ = 0;
+    /** Row mutations that failed, or were sent again after their home was
+     *  lost: 1 when the change may be on disk all the same (#1671). 0 with an
+     *  error: the block is as it was, in memory and on disk. */
+    clio::run::u32 unsure_ = 0;
   };
   /** Encode a shard response (as ShardOp replies carry it). */
   static std::string EncodeResp(const FsResp &r);
@@ -515,6 +519,7 @@ class Runtime : public clio::run::Container {
     bool shared_history_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
+    bool truncating_ = false;  ///< a truncate runs; the next one waits
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
     /** Loaded from its record: who caches it is unknown (the home restarted
@@ -570,6 +575,22 @@ class Runtime : public clio::run::Container {
    * container is the block's home, otherwise a cached copy kept current by
    * the home's pushes.
    */
+  /** How to take back one row change that no commit has written yet. */
+  struct RowUndo {
+    clio::run::u64 version_ = 0;  ///< the block version the change made
+    std::string key_;             ///< the row's canonical name
+    bool had_ = false;            ///< the row existed before
+    InodeRow prev_;               ///< the row before (had_)
+    clio::run::u64 mtime_ = 0;    ///< the block's mtime before
+    bool seal_ = false;           ///< not a row: the block was sealed
+  };
+  /** Changes a failed commit took back: versions from_ to to_ (#1671). */
+  struct FailedChanges {
+    clio::run::u64 from_ = 0;
+    clio::run::u64 to_ = 0;
+    int rc_ = 0;           ///< what each of them reports
+    bool unsure_ = false;  ///< they may be on disk (FsResp::unsure_)
+  };
   struct TableBlockSlot {
     InodeTableBlock blk_;
     bool home_ = false;                ///< this container is the home
@@ -580,11 +601,15 @@ class Runtime : public clio::run::Container {
     std::map<clio::run::u32, clio::run::u64> holders_;
     std::vector<TableDelta> unpushed_;   ///< changes not yet pushed
     clio::run::u64 durable_version_ = 0;  ///< written + pushed up to here
-    /** Commits that failed, and the version and error of the last one: every
-     *  operation whose change was in it reports that error (#1588). */
-    clio::run::u64 failed_commits_ = 0;
-    clio::run::u64 failed_version_ = 0;
-    int failed_rc_ = 0;
+    /** What failed commits took back, oldest first: every operation whose
+     *  change is in one of the ranges reports its error (#1588, #1671). */
+    std::vector<FailedChanges> failed_;
+    /** How to take back each change after durable_version_, oldest first. A
+     *  change that must stay whatever its write does (the abort of a
+     *  reservation, the restore of a leaving row) has no entry. */
+    std::vector<RowUndo> undo_;
+    /** No split before this time (steady ms): the last one failed. */
+    clio::run::u64 split_retry_ms_ = 0;
     bool persist_dirty_ = false;       ///< durable image changed
     bool committing_ = false;          ///< a commit is writing/pushing
     bool splitting_ = false;           ///< a split is moving entries out
@@ -641,6 +666,9 @@ class Runtime : public clio::run::Container {
   };
   std::mutex ns_mu_;  ///< guards blocks_, loading_, early_ and every slot
   std::unordered_map<TableBlockKey, std::shared_ptr<TableBlockSlot>, TableBlockKeyHash> blocks_;
+  /** Home blocks whose last blob write failed (ns_mu_; FlushOwedBlocks). */
+  std::unordered_set<TableBlockKey, TableBlockKeyHash> flush_owed_;
+  clio::run::u64 flush_pause_ms_ = 0;  ///< not before this (steady ms; ns_mu_)
   /** IpcManager::HeldDeadSeq() when home blocks were last trusted. A change
    *  is a rejoin notice: a peer held this node dead and may have failed its
    *  homes over, so clean home blocks are dropped and reloaded. */
@@ -1410,7 +1438,7 @@ class Runtime : public clio::run::Container {
   /**
    * Record the outcome of a commit's writes (ns_mu_ held): a successful blob
    * write advances the slot's log bookkeeping; a failed one makes the next
-   * commit write a full image.
+   * commit write a full image, and queues the block for FlushOwedBlocks.
    * @param slot the block (home)
    * @param blob the write the commit planned
    * @param wrc 0, or the error the commit's write returned
@@ -1423,24 +1451,15 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param blob the planned blob write
+   * @param deltas the changes it holds (read by the test hook only)
    * @param wrc receives 0 or the error (ENOSPC or EIO)
    * @param ev_timed true to record the blob write on the CLIO_EVLAT
    *        channel fs_row_blob
    */
   clio::run::TaskResume WriteCommitRecords(clio::run::u64 dir, clio::run::u32 k,
-                                           BlockBlobWrite &blob, int &wrc,
-                                           bool ev_timed = false);
-  /**
-   * The full-store way out of a commit whose frame found no space: write the
-   * whole block instead. After a delete that is no larger than what the blob
-   * holds now, so it may use the core's reserve (#1684); a frame grows the
-   * blob and may not.
-   * @param slot the block; this task is its running commit
-   * @param blob in: the frame that failed; out: the image written
-   * @param wrc receives 0 or the error (ENOSPC or EIO)
-   */
-  clio::run::TaskResume WriteImageInstead(std::shared_ptr<TableBlockSlot> slot,
-                                          BlockBlobWrite &blob, int &wrc);
+                                           BlockBlobWrite &blob,
+                                           const std::vector<TableDelta> &deltas,
+                                           int &wrc, bool ev_timed = false);
   /**
    * Home side of a fetch: register the caller as a holder and return the
    * block (req.dir_id_, req.block_; req.a_ = the caller's container).
@@ -1547,6 +1566,11 @@ class Runtime : public clio::run::Container {
     unsigned long long wait_cyc_ = 0;
   };
   /**
+   * Make client caches of what a change touches go stale (ns_mu_ held).
+   * @param delta the change (dir_ and ops_ are read)
+   */
+  void BumpForChange(const TableDelta &delta);
+  /**
    * Record a change to a home block (ns_mu_ held): bumps its version and
    * queues the delta for the next push.
    * @param slot the home block
@@ -1556,19 +1580,123 @@ class Runtime : public clio::run::Container {
    */
   clio::run::u64 RecordChangeLocked(TableBlockSlot &slot, TableDelta delta,
                                     bool persisted);
+  /** What CommitBlock pushes for one commit, and to whom. */
+  struct CommitPush {
+    std::vector<clio::run::u32> holders_;  ///< containers to push to
+    std::vector<clio::run::u64> leases_;   ///< their lease ends, parallel
+    /** Holders owed earlier changes too: holder -> its own payload. */
+    std::map<clio::run::u32, std::string> own_;
+  };
+  /** One commit of a home block, from its start to its settling. */
+  struct BlockCommit {
+    clio::run::u64 dir_ = 0;
+    clio::run::u32 index_ = 0;
+    clio::run::u64 version_ = 0;      ///< the version it writes
+    std::vector<TableDelta> deltas_;  ///< the changes it pushes
+    clio::run::u32 from_ = 0;         ///< their source (batch_from_)
+    BlockBlobWrite blob_;             ///< what the blob gets
+    bool resync_ = false;             ///< push a snapshot to every container
+    int rc_ = 0;                      ///< the error of its write
+    clio::run::u64 failed_to_ = 0;    ///< rc_ != 0: the last change undone
+    bool undone_ = false;             ///< rc_ != 0: the undo is on disk
+    bool unsure_ = false;             ///< rc_ != 0: see FsResp::unsure_
+    CommitPush push_;                 ///< who is pushed, and what
+    bool pushed_ = false;             ///< the push was sent
+    /** The holders' registrations when the push was planned. */
+    std::map<clio::run::u32, clio::run::u64> reg_;
+  };
+  /**
+   * What is needed to take back a change to one row (ns_mu_ held). Call
+   * before the change; KeepUndoLocked keeps it.
+   * @param b the block
+   * @param key the row's canonical name
+   * @return the row and the block's mtime as they are now
+   */
+  static RowUndo UndoOf(const InodeTableBlock &b, const std::string &key);
+  /**
+   * Keep a change's undo entry until the change is durable (ns_mu_ held).
+   * @param slot the home block
+   * @param version the version the change made (RecordChangeLocked)
+   * @param undo the entry
+   */
+  static void KeepUndoLocked(TableBlockSlot &slot, clio::run::u64 version,
+                             RowUndo undo);
+  /**
+   * Take back every change that is not durable yet, the newest first, and
+   * record that as one more change (ns_mu_ held). Changes made after the
+   * failed commit began go too: they build on the ones it held.
+   * @param slot the home block
+   */
+  void UndoChangesLocked(TableBlockSlot &slot);
+  /**
+   * Whether the change that made a version was taken back (ns_mu_ held).
+   * @param slot the home block
+   * @param version the version the change made
+   * @return the range it is in, or nullptr
+   */
+  static const FailedChanges *FailedLocked(const TableBlockSlot &slot,
+                                           clio::run::u64 version);
+  /**
+   * Start a commit of everything a block has queued (ns_mu_ held; sets
+   * committing_).
+   * @param slot the home block
+   * @param c receives the commit
+   */
+  void BeginCommitLocked(TableBlockSlot &slot, BlockCommit *c);
+  /**
+   * After a commit's append found no space: write the block as one image over
+   * its log instead, which needs no space unless the block has grown.
+   * @param slot the home block
+   * @param c the commit; takes in the changes queued since it began
+   */
+  clio::run::TaskResume CommitAsImage(std::shared_ptr<TableBlockSlot> slot,
+                                      BlockCommit &c);
+  /**
+   * After a commit's write failed (c.rc_): take its changes back, and write
+   * the block as it was unless the failed write cannot have changed it.
+   * @param slot the home block
+   * @param c the commit; from now on it carries the undo to the holders
+   */
+  clio::run::TaskResume UndoCommit(std::shared_ptr<TableBlockSlot> slot,
+                                   BlockCommit &c);
+  /**
+   * After a commit's write: decide what is pushed and to whom.
+   * @param slot the home block
+   * @param c the commit, written or undone (push_, reg_, pushed_ are set)
+   * @param req receives the push
+   * @return whether there is anything to push
+   */
+  bool StartCommitPush(TableBlockSlot &slot, BlockCommit *c, FsReq *req);
+  /**
+   * End a commit after its push: record what is durable, or which changes
+   * failed (clears committing_).
+   * @param slot the home block
+   * @param c the commit
+   * @param gone holders the push found gone
+   */
+  void SettleCommit(TableBlockSlot &slot, const BlockCommit &c,
+                    const std::vector<clio::run::u32> &gone);
+  /**
+   * Periodic: write the blocks whose last write failed (flush_owed_), so
+   * the disk does not wait for their next change.
+   */
+  clio::run::TaskResume FlushOwedBlocks();
   /**
    * Make version `version` of a home block durable and pushed to every
-   * holder, batching whatever else changed meanwhile (group commit).
+   * holder, batching whatever else changed meanwhile (group commit). When
+   * the write fails, every change that is not durable is taken back.
    * @param slot home block
    * @param version version the caller needs committed
-   * @param rc 0 or EIO (the blob write failed)
+   * @param rc 0, ENOSPC or EIO (the blob write failed)
    * @param ev CLIO_EVLAT timing of the row mutation this commit is for, or
    *        null (untimed): the wait before this task's commit starts is
    *        added to it, and the commit's stages are recorded (fs_row_*)
+   * @param unsure if non-null and rc != 0: whether the change may be on disk
    */
   clio::run::TaskResume CommitBlock(std::shared_ptr<TableBlockSlot> slot,
                                     clio::run::u64 version, int &rc,
-                                    RowEvlat *ev = nullptr);
+                                    RowEvlat *ev = nullptr,
+                                    bool *unsure = nullptr);
   /**
    * Send a push (shard op `op`, request `req`) to every holder of a cached
    * block or inode in parallel and wait for them. Holders that no longer
@@ -1589,25 +1717,20 @@ class Runtime : public clio::run::Container {
       const std::vector<clio::run::u64> &leases,
       std::vector<clio::run::u32> *gone,
       const std::map<clio::run::u32, std::string> *own = nullptr);
-  /** What CommitBlock pushes for one commit, and to whom. */
-  struct CommitPush {
-    std::vector<clio::run::u32> holders_;  ///< containers to push to
-    std::vector<clio::run::u64> leases_;   ///< their lease ends, parallel
-    /** Holders owed earlier changes too: holder -> its own payload. */
-    std::map<clio::run::u32, std::string> own_;
-  };
   /**
    * Decide who a commit pushes to (ns_mu_ held). A commit whose changes all
    * came from one container's row mutations hands them to that container in
    * the replies (they are added to its owed_) and leaves it out of the
    * push; every other holder is pushed, with what it is still owed in
-   * front. Resets the slot's batch_from_.
+   * front.
    * @param slot the home block
    * @param resync true if the commit pushes a snapshot to every container
+   * @param from the source of its changes (batch_from_ when it began)
    * @param deltas what the commit pushes
    * @param push out: the push targets and per-holder payloads
    */
   void PlanCommitPushLocked(TableBlockSlot &slot, bool resync,
+                            clio::run::u32 from,
                             const std::vector<TableDelta> &deltas,
                             CommitPush *push);
   /**
@@ -1687,8 +1810,32 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume RowMutationBody(clio::run::u32 op, const FsReq &req,
                                         FsResp &resp);
-  /** Split a home block that outgrew split_entries_. */
+  /**
+   * Whether a home block should split now (ns_mu_ held).
+   * @param slot the block
+   * @return true if it outgrew split_entries_ and nothing forbids it
+   */
+  bool SplitDueLocked(const TableBlockSlot &slot);
+  /**
+   * Work out a split without changing the block (ns_mu_ held).
+   * @param slot the block, all of it durable
+   * @param child receives the new block
+   * @param c receives the old block's commit: its image and its change
+   * @return false if an operation in flight on a moving row must end first
+   */
+  static bool PlanSplitLocked(const TableBlockSlot &slot,
+                              InodeTableBlock *child, BlockCommit *c);
+  /**
+   * Split a home block that outgrew split_entries_. The new block is written
+   * first, then the old one's new image; only then does the old block let
+   * the rows go, so a write that fails leaves it whole.
+   */
   clio::run::TaskResume SplitBlock(std::shared_ptr<TableBlockSlot> slot);
+  /**
+   * Drop a new block whose first write failed: nothing names it yet.
+   * @param slot the block
+   */
+  void ForgetNewBlock(const std::shared_ptr<TableBlockSlot> &slot);
   /** Install a block handed over by a split (this container is its home). */
   clio::run::TaskResume InstallBlock(const FsReq &req, FsResp &resp);
   /** Create a new directory's table block 0 (mkdir stage two; repair too). */
@@ -2058,8 +2205,27 @@ class Runtime : public clio::run::Container {
    * @param attr the attributes the home returned
    */
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
-  /** Set an inode's logical size and trim its pages. */
+  /**
+   * Give a file its size back after a shrink that could not be stored. No page
+   * has been cut then, so the file is as it was.
+   * @param fi the inode
+   * @param id its id (for the log)
+   * @param size the size before, as the home or the caller knew it
+   * @param resp gets the attributes
+   */
+  clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
+                                   clio::run::u64 id, clio::run::u64 size,
+                                   FsResp &resp);
+  /**
+   * Set an inode's logical size and trim its pages. One at a time per inode:
+   * undoing one that failed must not touch the size another one set.
+   * @param req id_ the inode, a_ the new size, b_ the caller's own extent
+   * @param resp gets the return code and the attributes
+   */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /** InodeTruncate's work. The caller has set fi->truncating_. */
+  clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
+                                     const FsReq &req, FsResp &resp);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**
@@ -2084,10 +2250,17 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume MergeAppends(clio::run::u64 id);
   /** Publish reservations whose origin never committed as holes. */
   clio::run::TaskResume ExpireAppendRanges();
-  /** Raise a file's size at this (its home) container after appends. */
+  /**
+   * Raise a file's size at this (its home) container after appends.
+   * @param tag_packed the file's packed id
+   * @param size the new size (a max)
+   * @param mtime_ns time of the append
+   * @param rc receives the size update's return code, if not null
+   */
   clio::run::TaskResume PublishAppendSize(clio::run::u64 tag_packed,
                                           clio::run::u64 size,
-                                          clio::run::u64 mtime_ns);
+                                          clio::run::u64 mtime_ns,
+                                          clio::run::u32 *rc = nullptr);
   /**
    * Delete, on THIS container only, the pages of every id in `req.str_`
    * (packed u64s). One such request per container replaces a cluster-wide
@@ -2322,6 +2495,29 @@ class Runtime : public clio::run::Container {
   /** Most lapsed copies remembered for RefetchLostCopy. */
   static constexpr size_t kCopyLapsedMax = 4096;
   /**
+   * fsync of an inode this container serves: store its record, with every
+   * copy the replication chimod keeps, if a size raise or a write time was
+   * acknowledged without it, and sync the size log (#1690).
+   * @param packed the inode
+   * @param rc 0, or the errno of the store that failed
+   */
+  clio::run::TaskResume StoreDeferredRecord(clio::run::u64 packed, int &rc);
+  /**
+   * Whether this container just looked for an inode and it is gone: being
+   * removed, or without a record while this container serves it. False when
+   * another container serves it by now.
+   * @param packed the inode; EnsureInode returned no error for it
+   */
+  bool InodeIsGone(clio::run::u64 packed);
+  /**
+   * The size step of an fsync (AdvanceSizeTask::kSync): StoreDeferredRecord
+   * at the container that serves the inode, asked again if that changes
+   * meanwhile, since what a container stores after that is not looked at.
+   * @param task the task; its return code is set
+   */
+  clio::run::TaskResume SyncInodeSize(
+      clio::run::shared_ptr<AdvanceSizeTask> &task);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
@@ -2421,9 +2617,12 @@ class Runtime : public clio::run::Container {
    *        record is another operation's change (one record stuck on a full
    *        store failed every unlink on its container, #1151, and one slow
    *        store made every Close queue behind it, #1149)
+   * @param only when not 0, the one inode to store, wait on and report: an
+   *        fsync must not fail for another file's record
    */
   clio::run::TaskResume FlushInodes(int *err = nullptr,
-                                    clio::run::u64 since = 0);
+                                    clio::run::u64 since = 0,
+                                    clio::run::u64 only = 0);
   /**
    * The current inode-dirty sequence number: every MarkInodeDirtyLocked
    * after this call stamps its inode with a larger one.
@@ -2708,6 +2907,54 @@ class Runtime : public clio::run::Container {
                                 const std::string &name, const InodeRow &e,
                                 FsResp &resp);
   /**
+   * Count one more link on an inode, ahead of a new name.
+   * @param id the inode
+   * @param name the name, for the log
+   * @param nr receives the owner's answer; rc_ != 0: the caller must not
+   *        add the name
+   */
+  clio::run::TaskResume AddLink(clio::run::u64 id, const std::string &name,
+                                FsResp &nr);
+  /**
+   * Take back a rename's destination row because its source row could not
+   * be removed: give the replaced name back, or remove the row.
+   * @param dp packed id of the destination's directory
+   * @param leaf the destination's name
+   * @param id the inode being renamed
+   * @param ir the reply of the destination's insert
+   * @param back receives the outcome; rc_ 0: the destination is as it was
+   */
+  clio::run::TaskResume MoveBackDest(clio::run::u64 dp,
+                                     const std::string &leaf,
+                                     clio::run::u64 id, const FsResp &ir,
+                                     FsResp &back);
+  /**
+   * Record in a directory's inode the name it is reached by.
+   * @param id the directory
+   * @param parent its parent directory
+   * @param leaf its name there
+   */
+  clio::run::TaskResume SetDirParent(clio::run::u64 id, clio::run::u64 parent,
+                                     const std::string &leaf);
+  /**
+   * The two row changes of a directory rename: insert the new name, remove
+   * the old one; if the second fails, take the first back.
+   * @param src source path
+   * @param dst destination path
+   * @param sp packed id of the source's directory
+   * @param dp packed id of the destination's directory
+   * @param id the directory being renamed (its source row is leaving)
+   * @param victim the empty, sealed directory at the destination, or 0
+   * @param replaced OUT whether the victim lost its name for good
+   * @param ir OUT the reply of the destination's insert
+   * @param rc OUT 0 or an errno
+   */
+  clio::run::TaskResume MoveDirRow(const std::string &src,
+                                   const std::string &dst, clio::run::u64 sp,
+                                   clio::run::u64 dp, clio::run::u64 id,
+                                   clio::run::u64 victim, bool &replaced,
+                                   FsResp &ir, int &rc);
+  /**
    * Rename a non-directory (row move + nlink bookkeeping).
    * @param src source path
    * @param dst destination path
@@ -2928,6 +3175,8 @@ enum FsShardOp : clio::run::u32 {
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
+  // 32 is taken by the purge of held inodes (#1670).
+  kTableBgFlush = 33,       ///< periodic: write the blocks whose last write failed
 };
 
 /** Insert flags (FsReq::flags_ of kTableInsert). */
@@ -2945,6 +3194,15 @@ enum : clio::run::u32 {
    *  create whose inode lives with its name. The open goes back in
    *  FsResp::opened_; on any failure the home takes the inode back. */
   kInsCreateOpen = 256u,
+  /** Only when the row names inode req.a_ (else ENOENT): a rename that
+   *  cannot finish gives the replaced name back. */
+  kInsSwap = 512u,
+};
+
+/** Discard flags (FsReq::flags_ of kShardInodeDiscard). */
+enum : clio::run::u32 {
+  /** Close the handle only: the inode's name may be on disk (#1671). */
+  kDiscardKeepRecord = 1u,
 };
 
 /** Remove flags (FsReq::flags_ of kTableRemove). */

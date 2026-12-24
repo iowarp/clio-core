@@ -61,6 +61,7 @@ extern "C" void clio_cte_locate_register(
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/core_task_stats.h>
 #include <clio_cte/core/core_runtime.h>
+#include <clio_cte/core/record_log.h>
 #include <clio_ctp/serialize/msgpack_wrapper.h>
 #include <clio_ctp/io/io_error.h>
 
@@ -12189,12 +12190,7 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
 }
 
 std::string Runtime::CurrentBootId() {
-  const char *forced = std::getenv("CLIO_TEST_BOOT_ID");
-  if (forced != nullptr && forced[0] != '\0') return forced;
-  std::ifstream in("/proc/sys/kernel/random/boot_id");
-  std::string id;
-  std::getline(in, id);
-  return id;
+  return clio::cte::core::CurrentBootId();
 }
 
 std::string Runtime::BootFilePath() const {

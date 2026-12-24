@@ -56,6 +56,9 @@
 
 namespace clio::cte::core {
 
+/** @return this boot's id (CLIO_TEST_BOOT_ID overrides it in tests) */
+std::string CurrentBootId();
+
 /** One container's append-only record log (thread-safe). */
 class RecordLog {
  public:

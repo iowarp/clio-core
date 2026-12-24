@@ -15,6 +15,11 @@ lede: CLIO Core's default durability contract follows ext4. An acknowledged writ
 </table>
 <p>Data on a volatile tier (RAM, HBM, pinned memory) reaches only the first
 level until a flush moves it to a persistent tier.</p>
+<p>On a clio-fs mount, <code>fsync</code> and <code>fdatasync</code> make a
+file's data and size durable. <code>sync</code> and <code>syncfs</code> do
+not: Linux writes out its own dirty pages for them but does not pass the call
+on to a FUSE filesystem. Call <code>fsync</code> on each file that must
+survive power loss.</p>
 
 <h2 id="state">What is persisted, and where</h2>
 <p>Persistent state lives under a single storage root
@@ -92,7 +97,10 @@ when one of these holds:</p>
   allocation log. Gaps below the highest live byte become free space, and
   the heap resumes after the last live byte.</li>
   <li><strong>The core restores metadata</strong> from the snapshot, then
-  replays the merged log.</li>
+  replays the merged log. If the machine rebooted since, records that no
+  sync covered are dropped, because their data may not have reached the
+  device. File sizes follow the same rule: the size is then the one in the
+  file's inode record, not a newer one in the stream size log.</li>
   <li><strong>Volatile data is accounted as lost, not as zeros.</strong>
   Blocks that lived on RAM, HBM or pinned memory are dropped. A blob keeps
   the prefix before its first lost block, and the rest is marked lost.

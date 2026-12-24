@@ -155,13 +155,16 @@ void Runtime::OpenLog() {
     return;
   }
   std::lock_guard<std::mutex> g(mu_);
+  const std::string boot = clio::cte::core::CurrentBootId();
   if (!is_restart_) {
-    log_.Rewrite({});  // a fresh start discards the previous run's state
+    log_boot_ = boot;
+    CompactLocked();  // a fresh start discards the previous run's state
     return;
   }
   size_t n = log_.Replay([this](clio::run::u32 t, const std::string &p) {
     ReplayRecord(t, p);
   });
+  NoteLogBoot(boot);
   CompactLocked();
   // Every restored size may be stale (its file was served elsewhere while
   // this node was down): hold them until the owner reconciles them.
@@ -180,12 +183,14 @@ void Runtime::ReplayRecord(clio::run::u32 type, const std::string &payload) {
     case kRecSize:
       if (d.Tag(&tag) && d.U64(&v)) {
         streams_[tag].size_ = v;
+        suspect_.erase(tag);
         dropped_.erase(tag);
       }
       break;
     case kRecDrop:
       if (d.Tag(&tag) && d.U64(&v)) {
         streams_.erase(tag);
+        suspect_.erase(tag);
         dropped_[tag] = v;
       }
       break;
@@ -212,22 +217,52 @@ void Runtime::ReplayRecord(clio::run::u32 type, const std::string &payload) {
       }
       break;
     }
+    case kRecBoot: {
+      std::string boot;
+      if (d.Str(&boot)) NoteLogBoot(boot);
+      break;
+    }
     default:
       break;
   }
+}
+
+void Runtime::NoteLogBoot(const std::string &boot) {
+  if (!log_boot_.empty() && boot != log_boot_) {
+    for (const auto &kv : streams_) suspect_.insert(kv.first);
+  }
+  log_boot_ = boot;
+}
+
+void Runtime::AddBootRecord(
+    const std::string &boot,
+    std::vector<std::pair<clio::run::u32, std::string>> *recs) {
+  std::string p;
+  Enc(&p).Str(boot);
+  recs->emplace_back(kRecBoot, std::move(p));
 }
 
 void Runtime::CompactLocked() {
   if (!log_.IsOpen()) return;
   const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
   std::vector<std::pair<clio::run::u32, std::string>> recs;
-  for (const auto &kv : streams_) {
-    std::string p;
-    Enc e(&p);
-    e.Tag(kv.first);
-    e.U64(kv.second.size_);
-    recs.emplace_back(kRecSize, std::move(p));
+  const auto add_sizes = [&](bool suspect) {
+    for (const auto &kv : streams_) {
+      if ((suspect_.count(kv.first) != 0) != suspect) continue;
+      std::string p;
+      Enc e(&p);
+      e.Tag(kv.first);
+      e.U64(kv.second.size_);
+      recs.emplace_back(kRecSize, std::move(p));
+    }
+  };
+  if (!suspect_.empty()) {
+    // Before the change of boot, so that a replay suspects them again.
+    AddBootRecord("before " + log_boot_, &recs);
+    add_sizes(true);
   }
+  if (!log_boot_.empty()) AddBootRecord(log_boot_, &recs);
+  add_sizes(false);
   for (const auto &kv : dropped_) {
     if (now - kv.second > kTombstoneTtlNs) continue;
     std::string p;
