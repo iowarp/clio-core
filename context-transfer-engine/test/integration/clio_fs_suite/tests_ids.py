@@ -239,10 +239,12 @@ def _resent_creates(ctx, kill_creator, declared_dead):
             if r.get('ok') else [str(r)[:300]])
   inos, wrong = {}, []
   for i in range(len(ctx.hosts)):
-    r = ctx.ok(i, 'sh', timeout=300, cmd=(
-        f'cd {ctx.p("")} && for d in d*; do for f in $d/*; do '
-        f'echo $f $(stat -c %i $f) $(cat $f); done; done'))
-    lines = r['out'].split('\n')
+    lines = []
+    for lo in range(0, dirs, 20):  # an agent's reply is short
+      r = ctx.ok(i, 'sh', timeout=300, cmd=(
+          f'cd {ctx.p("")} && for k in $(seq {lo} {lo + 19}); do '
+          'for f in d$k/*; do echo $f $(stat -c %i $f) $(cat $f); done; done'))
+      lines += r['out'].split('\n')
     if i == 0:
       ctx.metrics['files'] = len([x for x in lines if x])
     for x in filter(None, lines):
