@@ -131,3 +131,73 @@ def t_replaced_blob(ctx):
   look(v, 'owner back')
   ctx.metrics['blobs'], ctx.metrics['wrong'] = len(mine), wrong
   ctx.check(not wrong, json.dumps(wrong)[:900])
+
+
+# Files cut short, links set to a shorter target, a directory that loses most
+# of its entries. Each was longer, and synced, before.
+_SHORTER = r"""
+import json, os, sys
+root, op = sys.argv[1:3]
+wrong = []
+def sync(p):
+  fd = os.open(p, os.O_RDONLY); os.fsync(fd); os.close(fd)
+if op == 'make':
+  os.mkdir(f'{root}/dir')
+  for i in range(400): open(f'{root}/dir/long-name-{i:050}', 'w').close()
+  sync(f'{root}/dir')
+  for i in range(400):
+    if i % 100: os.unlink(f'{root}/dir/long-name-{i:050}')
+  sync(f'{root}/dir')
+for i in range(16):
+  f, l = f'{root}/cut{i}', f'{root}/link{i}'
+  size = 100 + i * 70000
+  if op == 'make':
+    fd = os.open(f, os.O_CREAT | os.O_RDWR, 0o644)
+    os.write(fd, b'o' * 3000000); os.fsync(fd)
+    os.ftruncate(fd, size); os.fsync(fd); os.close(fd)
+    os.symlink('o' * 900, l); sync(root)
+    os.symlink('n' * 9, l + 'x'); os.rename(l + 'x', l); sync(root)
+  else:
+    data = open(f, 'rb').read()
+    if data != b'o' * size: wrong.append([f'cut{i}', len(data), size])
+    to = os.readlink(l)
+    if to != 'n' * 9: wrong.append([f'link{i}', len(to), to[:20]])
+if op == 'check':
+  left = sorted(os.listdir(f'{root}/dir'))
+  if left != sorted(f'long-name-{i:050}' for i in range(0, 400, 100)):
+    wrong.append(['dir', len(left)])
+print(json.dumps(wrong))
+"""
+
+
+@test('replaced_data_after_restart', 'restart', min_nodes=1,
+      redeploy_after=True, timeout=1200)
+def t_replaced_after_restart(ctx):
+  """What became shorter stays so after a clean restart and after a kill, once
+  the periodic copy has run. With --replication local that copy is on the
+  node itself; without one nothing is copied at all."""
+  root, wrong = ctx.p('shorter'), {}
+  ctx.ok(0, 'mkdir', path=root)
+
+  def run(op):
+    r = ctx.ok(0, 'sh', timeout=600, cmd=(
+        f'python3 -c {shlex.quote(_SHORTER)} {root} {op}'))
+    ctx.check(r['rc'] == 0, f'{op}: {r["err"][-400:]}')
+    return json.loads(r['out'])
+
+  def look(when):
+    bad = [['xattrs'] + w for w in _xattrs(ctx, 0, root, 'check')]
+    wrong[when] = bad + run('check')
+
+  _xattrs(ctx, 0, root, 'make')
+  run('make')
+  time.sleep(10)
+  look('before')
+  for crash in (False, True):
+    _stop_node(ctx, 0, crash=crash)
+    _start_node(ctx, 0)
+    time.sleep(10)
+    look('after a kill' if crash else 'after a clean restart')
+  ctx.metrics['wrong'] = {k: len(v) for k, v in wrong.items()}
+  short = {k: [len(v), v[:3]] for k, v in wrong.items() if v}
+  ctx.check(not short, json.dumps(short)[:900])

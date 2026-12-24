@@ -428,10 +428,11 @@ def main():
                        "daemon runs the runtime in-process "
                        "(CLIO_WITH_RUNTIME=1); always starts fresh.")
   ap.add_argument('--replication', default='remote',
-                  choices=['remote', 'none'],
+                  choices=['remote', 'none', 'local'],
                   help="'remote' (default): replication chimod with a local "
                        "replica and one remote copy (node-loss tests need "
-                       "it); 'none': one copy of every byte, as DAOS "
+                       "it); 'local': only a replica on the node itself; "
+                       "'none': one copy of every byte, as DAOS "
                        "oclass SX rd_fac:0, for benchmark comparisons")
   ap.add_argument('--fs-backend', default='filesystem',
                   choices=['filesystem', 'single_fs', 'shm_single', 'hash',

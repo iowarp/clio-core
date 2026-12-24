@@ -3358,6 +3358,36 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Cut a block list at `new_size` bytes. The block across the cut is kept,
+ * and stays allocated whole, as in ResizeBlob.
+ * @param blocks INOUT the list
+ * @param new_size bytes to keep
+ * @param dropped OUT gets the blocks past the cut, to be freed
+ * @return whether the list was longer
+ */
+static bool CutBlocks(clio::run::priv::vector<BlobBlock> *blocks,
+                      clio::run::u64 new_size, BlobInfo *dropped) {
+  std::vector<BlobBlock> keep;
+  clio::run::u64 start = 0;
+  for (const auto &b : *blocks) {
+    BlobBlock blk = b;
+    const clio::run::u64 end = start + blk.size_;
+    if (start >= new_size) {
+      dropped->blocks_.push_back(blk);
+    } else {
+      if (end > new_size) blk.size_ = new_size - start;
+      keep.push_back(blk);
+    }
+    start = end;
+  }
+  if (start <= new_size) return false;
+  blocks->clear();
+  for (const auto &blk : keep) blocks->push_back(blk);
+  dropped->RecomputeTotalSize();
+  return true;
+}
+
 template <typename TaskT>
 clio::run::TaskResume Runtime::WriteReplicaData(
     clio::run::shared_ptr<TaskT> &task, BlobInfo &blob_info,
@@ -3492,6 +3522,15 @@ clio::run::TaskResume Runtime::WriteReplicaData(
     // No WAL either — nothing was written, replaying the layout would
     // resurrect garbage (same rule as the primary path).
   }
+  // A write that replaces the blob leaves no old end behind (#1736). Cut
+  // before the layout is logged, once: a kill between two records would leave
+  // the new bytes with the old end. Freed only after the record (#1513).
+  BlobInfo dropped;
+  if (error_code == 0 && (task->flags_ & kCtePutReplace) != 0 &&
+      !task->context_.emulate_ &&
+      CutBlocks(&staging.blocks_, offset + size, &dropped)) {
+    staging.total_size_cache_ = offset + size;
+  }
   {
     // Publish the layout back to the replica — on failure too: blocks a
     // failed attempt allocated belong to the replica now and must not leak.
@@ -3530,12 +3569,9 @@ clio::run::TaskResume Runtime::WriteReplicaData(
     }
   }
 
-  // A write that replaces the blob leaves no old end behind (#1736).
-  if (error_code == 0 && (task->flags_ & kCtePutReplace) != 0 &&
-      !task->context_.emulate_) {
-    CLIO_CO_AWAIT(ShrinkReplica(tag_id, blob_name, blob_info,
-                                static_cast<size_t>(replica_idx - 1),
-                                offset + size));
+  if (!dropped.blocks_.empty()) {
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, free_result));
   }
 
   // The replica layout changed: bump the placement generation so a read
@@ -11386,30 +11422,13 @@ clio::run::TaskResume Runtime::ShrinkReplica(const TagId &tag_id,
   BlobInfo dropped;
   {
     Replica &rep = blob_info.replicas_[idx];
-    std::vector<BlobBlock> keep;
-    clio::run::u64 start = 0;
-    for (const auto &b : rep.blocks_) {
-      BlobBlock blk = b;
-      const clio::run::u64 end = start + blk.size_;
-      if (start >= new_size) {
-        dropped.blocks_.push_back(blk);
-      } else {
-        // The block across the cut stays allocated whole, as in ResizeBlob.
-        if (end > new_size) blk.size_ = new_size - start;
-        keep.push_back(blk);
-      }
-      start = end;
-    }
-    if (start <= new_size) CLIO_CO_RETURN;
-    rep.blocks_.clear();
-    for (const auto &blk : keep) rep.blocks_.push_back(blk);
+    if (!CutBlocks(&rep.blocks_, new_size, &dropped)) CLIO_CO_RETURN;
     rep.total_size_cache_ = new_size;
     blob_info.BumpPlacementGen();
     // Before the free, which is durable at once (#1513).
     LogReplicaLayout(tag_id, blob_name, static_cast<clio::run::u32>(idx + 1),
                      rep);
   }
-  dropped.RecomputeTotalSize();
   clio::run::u32 err = 0;
   CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, err));
   if (err != 0) {
