@@ -832,10 +832,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param size size of the range
    * @param data the bytes
    * @param score blob score
+   * @param flags kCtePutReplace: the range is the whole blob, and a longer
+   *        copy loses its tail; else 0
    */
   clio::run::TaskResume MirrorRange(TagId tag, std::string name,
                                     clio::run::u64 off, clio::run::u64 size,
-                                    ctp::ipc::ShmPtr<> data, float score);
+                                    ctp::ipc::ShmPtr<> data, float score,
+                                    clio::run::u32 flags = 0);
   /**
    * Test hook: hold a hand-back for CLIO_TEST_HANDOFF_PUSH_DELAY_MS (unset:
    * no delay), so a test can read at the owner after it rejoined and before
