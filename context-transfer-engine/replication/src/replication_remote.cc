@@ -145,6 +145,56 @@ void Runtime::LogHandback(const TagId &tag, const std::string &name,
 // Writes
 // ===========================================================================
 
+clio::run::TaskResume Runtime::TagXattrNewTag(
+    clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task, TagId tag,
+    std::string key, std::string value) {
+  CLIO_TASK_BODY_BEGIN
+  std::vector<clio::run::u32> stored, missed;
+  clio::run::u32 rc = 0;
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1;
+       i <= config_.remote_copies_ && i < static_cast<int>(n) && rc == 0;
+       ++i) {
+    const clio::run::u32 c = (container_id_ + i) % n;
+    if (!ContainerAlive(c)) {
+      missed.push_back(c);
+      continue;
+    }
+    auto f = GetCoreClient()->AsyncTagSetXattr(
+        tag, key, value, clio::cte::core::kTagXattrNewTag,
+        clio::run::PoolQuery::DirectId(
+            static_cast<clio::run::ContainerId>(c)));
+    CLIO_CO_AWAIT(f);
+    const clio::run::u32 crc = f->GetReturnCode();
+    if (crc == 0) {
+      stored.push_back(c);
+    } else if (clio::cte::core::IsNodeLostRc(crc)) {
+      missed.push_back(c);
+    } else {
+      rc = crc;
+    }
+  }
+  if (rc == 0) {
+    CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
+                                task.template Cast<clio::run::Task>()));
+    if (task->GetReturnCode() == 0) {
+      for (const clio::run::u32 c : missed) NoteXattrRemirror(c, tag, key);
+      CLIO_CO_RETURN;
+    }
+  } else {
+    task->SetReturnCode(rc);
+  }
+  // Refused: the copies that took it get back what this owner has, if any.
+  const OwedXattr x{tag, key, CLIO_IPC->RejoinNoticeSeq()};
+  for (const clio::run::u32 c : stored) {
+    bool ok = false;
+    CLIO_CO_AWAIT(ReMirrorXattr(x, c, ok));
+    if (!ok) NoteXattrRemirror(c, tag, key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::TagXattr(
     clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -155,12 +205,11 @@ clio::run::TaskResume Runtime::TagXattr(
   const TagId tag = task->tag_id_;
   const std::string key = task->key_.str();
   const std::string value = copied ? task->value_.str() : std::string();
-  // A new tag's first record is new on the copies as well (#1727): a home
-  // that lost its disk has nothing of a tag that is in use, its copy has.
-  const clio::run::u32 copy_flags =
-      op == clio::cte::core::kTagXattrSet
-          ? task->flags_ & clio::cte::core::kTagXattrNewTag
-          : 0;
+  if (op == clio::cte::core::kTagXattrSet && config_.remote_copies_ > 0 &&
+      (task->flags_ & clio::cte::core::kTagXattrNewTag) != 0) {
+    CLIO_CO_AWAIT(TagXattrNewTag(task, tag, key, value));
+    CLIO_CO_RETURN;
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                               task.template Cast<clio::run::Task>()));
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
@@ -168,11 +217,10 @@ clio::run::TaskResume Runtime::TagXattr(
   }
   {
     // The copies take the change unconditionally (upsert / absent-is-fine):
-    // the create/replace/must-exist checks were the primary's (but see
-    // copy_flags). What a dead holder misses it gets when it is back
-    // (ReMirrorXattrs): standing in for this owner with an older inode
-    // record, it would serve an old size, and store it as the newest one with
-    // the next change (#1690).
+    // the create/replace/must-exist checks were the primary's. What a dead
+    // holder misses it gets when it is back (ReMirrorXattrs): standing in
+    // for this owner with an older inode record, it would serve an old size,
+    // and store it as the newest one with the next change (#1690).
     const clio::run::u32 n = NumContainers();
     for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
          ++i) {
@@ -184,22 +232,12 @@ clio::run::TaskResume Runtime::TagXattr(
       const auto where =
           clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
       auto f = op == clio::cte::core::kTagXattrSet
-                   ? GetCoreClient()->AsyncTagSetXattr(tag, key, value,
-                                                       copy_flags, where)
+                   ? GetCoreClient()->AsyncTagSetXattr(tag, key, value, 0,
+                                                       where)
                    : GetCoreClient()->AsyncTagDelXattr(tag, key, 0, where);
       CLIO_CO_AWAIT(f);
       const clio::run::u32 crc = f->GetReturnCode();
       if (crc == 0) continue;
-      if (copy_flags != 0 && crc == clio::cte::core::kTagXattrExistsRc) {
-        // In use there: refused as a whole, so take back what was stored.
-        auto undo = GetCoreClient()->AsyncTagDelXattr(
-            tag, key, 0,
-            clio::run::PoolQuery::DirectId(
-                static_cast<clio::run::ContainerId>(container_id_)));
-        CLIO_CO_AWAIT(undo);
-        task->SetReturnCode(crc);
-        CLIO_CO_RETURN;
-      }
       HLOG(kWarning, "replication: copy of xattr {} of {}.{} on container {} "
            "failed (rc {})", key, tag.major_, tag.minor_, c, crc);
       NoteXattrRemirror(c, tag, key);

@@ -495,6 +495,18 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param key the xattr's key */
   void NoteXattrRemirror(clio::run::u32 holder, const TagId &tag,
                          const std::string &key);
+  /** TagXattr of a new tag's first record (kTagXattrNewTag, #1727). The
+   *  copies are asked before this owner stores it: one that lost its disk
+   *  has nothing of a tag in use, and must not hold the new record under it,
+   *  not even until the copy says no.
+   *  @param task the request; its return code is kTagXattrExistsRc, with
+   *         nothing changed, when the tag is in use here or on a copy
+   *  @param tag its tag
+   *  @param key its key
+   *  @param value its value */
+  clio::run::TaskResume TagXattrNewTag(
+      clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task, TagId tag,
+      std::string key, std::string value);
   /** @return the missed xattrs of every holder that is alive, removed from
    *  the list */
   std::vector<std::pair<clio::run::u32, std::vector<OwedXattr>>>

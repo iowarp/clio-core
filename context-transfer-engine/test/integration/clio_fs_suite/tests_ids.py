@@ -200,11 +200,11 @@ def _count(ctx, pat):
   return sum(_logged(ctx, h, pat) for h in ctx.hosts)
 
 
-def _resent_creates(ctx, kill_creator, declared_dead):
+def _resent_creates(ctx, kill_creator, declared_dead, at='stored'):
   """Creates are held at their home, node 1, with the inode stored but no name
-  and no answer; then node 1 (or the creator, node 2) is killed. A create sent
-  again must be taken for the same one: every file exists once, with its own
-  bytes and inode."""
+  and no answer (or also named: `at`), half of them exclusive; then node 1 (or
+  the creator, node 2) is killed. A create sent again must be taken for the
+  same one: every file exists once, with its own bytes and inode."""
   cl, home, creator, dirs, per = ctx.cl, 1, 2, 160, 2
   victim = creator if kill_creator else home
   same, clash = _count(ctx, _SAME), _count(ctx, _CLASH)
@@ -212,20 +212,21 @@ def _resent_creates(ctx, kill_creator, declared_dead):
                        f'mkdir $(seq -f d%g 0 {dirs - 1})'))
   made = {}
 
-  def make():
+  def make(excl='-C'):
     # One process per file: the first create in each of node 1's directories
     # is held (the kernel sends a directory's creates one at a time).
     made['reply'] = ctx.a(creator).call('sh', timeout=500, cmd=(
         f'cd {ctx.p("")} && for k in $(seq 0 {dirs - 1}); do '
+        f'[ $((k % 2)) = 0 ] && set +C || set {excl}; '
         f'for i in $(seq {per}); do '
         f'(echo $k.$i > d$k/f$i || echo FAILED d$k/f$i) & done; done; wait'))
 
-  cl.hold_creates(ctx.hosts[home], True)
+  cl.hold_creates(ctx.hosts[home], at)
   t = threading.Thread(target=make)
   t.start()
   time.sleep(8)
   _stop_node(ctx, victim)
-  cl.hold_creates(ctx.hosts[home], False)
+  cl.hold_creates(ctx.hosts[home], None)
   if declared_dead:
     time.sleep(30)
   _start_node(ctx, victim)
@@ -233,7 +234,7 @@ def _resent_creates(ctx, kill_creator, declared_dead):
   time.sleep(20)
   if kill_creator:
     # Its programs died with it: start over, some files exist by now.
-    make()
+    make('+C')
   r = made['reply']
   failed = ([x for x in (r['ret']['out'] + r['ret']['err']).split('\n') if x]
             if r.get('ok') else [str(r)[:300]])
@@ -277,6 +278,21 @@ def t_resent_home_restarts(ctx):
 def t_resent_home_dead(ctx):
   """The home stays away: the creates go to its stand-in."""
   _resent_creates(ctx, kill_creator=False, declared_dead=True)
+
+
+@test('resent_create_named_home_restarts', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900)
+def t_resent_named_home_restarts(ctx):
+  """The home had named the files already: they are found by name, and must
+  keep their inodes."""
+  _resent_creates(ctx, kill_creator=False, declared_dead=False, at='named')
+
+
+@test('resent_create_named_home_dead', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900)
+def t_resent_named_home_dead(ctx):
+  """The same at the home's stand-in."""
+  _resent_creates(ctx, kill_creator=False, declared_dead=True, at='named')
 
 
 @test('resent_create_creator_restarts', 'fault', min_nodes=3,

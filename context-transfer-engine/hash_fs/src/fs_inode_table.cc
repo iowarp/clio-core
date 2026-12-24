@@ -1857,6 +1857,12 @@ int Runtime::InsertRowLocked(TableBlockSlot &slot, const FsReq &req,
     if (e.state_ != kRowLive) return (f & kInsFailBusy) ? EBUSY : kFsRetry;
     resp.id_ = e.id_;
     resp.type_ = e.type_;
+    if ((f & kInsNewInode) != 0 && e.id_ == req.id_) {
+      // This very create, sent again: it made the row before its home died.
+      resp.created_ = 1;
+      resp.attr_.id_ = b.dir_;
+      return 0;
+    }
     if ((f & kInsExcl) != 0) return EEXIST;
     if ((f & (kInsReplace | kInsReplaceDir)) == 0) return 0;  // open existing
     if (e.id_ == req.id_) {  // rename onto another link of itself
@@ -2020,6 +2026,7 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
   // create). Only this container's own ids: anything else is the sender's
   // to do in two steps, with nothing stored here.
   FsResp opened;
+  bool kept = false;  // the record is an earlier attempt's
   const bool create_open =
       op == kTableInsert && (req.flags_ & kInsCreateOpen) != 0;
   if (create_open) {
@@ -2034,25 +2041,30 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
     c.writer_ = req.writer_;  // the creator's handle, when it writes
     c.birth_ = req.birth_;
     int orc = 0;
-    CLIO_CO_AWAIT(InodeCreateOpen(c, opened, orc));
+    CLIO_CO_AWAIT(InodeCreateOpen(c, opened, orc, &kept));
     if (orc != 0) {
+      resp.unsure_ = kept ? 1 : 0;  // that attempt may have named it
       resp.rc_ = static_cast<clio::run::u32>(
           orc == kFsRedirect ? kFsNoCombine : orc);
       CLIO_CO_RETURN;
     }
   }
   CLIO_CO_AWAIT(RowMutationBody(op, req, resp));
+  while (create_open && CreateHeld("named")) {
+    CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  }
   if (create_open) {
     if (resp.rc_ == 0 && resp.created_ != 0 && resp.id_ == req.id_) {
       RegisterCreatorCopy(req, &opened);
       resp.opened_ = EncodeResp(opened);
     } else {
       // The name went elsewhere (or the insert failed): the inode was never
-      // published; take it back so the sender's retry starts clean.
+      // published; take it back so the sender's retry starts clean. An
+      // earlier attempt's stays, as its name may be on disk: a leak at worst.
       FsReq d;
       d.id_ = req.id_;
       d.a_ = opened.handle_;
-      if (resp.unsure_ != 0) d.flags_ = kDiscardKeepRecord;
+      if (resp.unsure_ != 0 || kept) d.flags_ = kDiscardKeepRecord;
       CLIO_CO_AWAIT(InodeDiscard(d));
     }
   }

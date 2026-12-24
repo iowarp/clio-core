@@ -104,18 +104,6 @@ double InodeFlushDelayUs(clio::run::u64 packed) {
   return armed_ino == packed ? armed_us : 0.0;
 }
 
-/**
- * Test hook (#1727): a create whose inode is stored and opened, but not named
- * or answered yet, waits while the file named by CLIO_TEST_CREATE_HOLD_FILE
- * exists: a home killed then has the record, and its creator sends the create
- * again. Unset: one cached getenv.
- * @return true while creates are held
- */
-bool CreateHeld() {
-  static const char *path = std::getenv("CLIO_TEST_CREATE_HOLD_FILE");
-  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
-}
-
 /** @return the inode an owed-set entry names */
 inline clio::run::u64 OwedInode(clio::run::u64 packed) { return packed; }
 /** @return the inode an owed-map entry names */
@@ -194,6 +182,14 @@ clio::run::TaskResume Runtime::RecDelAt(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::CreateHeld(const char *at) {
+  static const char *path = std::getenv("CLIO_TEST_CREATE_HOLD_FILE");
+  if (path == nullptr || *path == '\0') return false;
+  std::ifstream in(path);
+  std::string point;
+  return (in >> point) && point == at;
+}
+
 clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
                                                std::string *rec, int &rc) {
   CLIO_TASK_BODY_BEGIN
@@ -237,9 +233,11 @@ clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
+clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc,
+                                                 bool *kept) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  if (kept != nullptr) *kept = false;
   auto fi = std::make_shared<InodeState>();
   static_cast<Inode &>(*fi) = ino;
   if (fi->mode_ != 0xFFFFFFFFu) fi->mode_ &= 07777u;
@@ -257,6 +255,7 @@ clio::run::TaskResume Runtime::CreateInodeRecord(Inode ino, int &rc) {
   if (rc == static_cast<int>(clio::cte::core::kTagXattrExistsRc)) {
     std::string old;
     CLIO_CO_AWAIT(CheckSameCreate(ino, &old, rc));
+    if (rc == 0 && kept != nullptr) *kept = true;
     if (rc == 0 && InodeOwner(packed) == container_id_) {
       // Resident as it is stored, not as this attempt would have it.
       int err = 0;
@@ -304,9 +303,11 @@ bool Runtime::CombinedCreateOk(clio::run::u64 packed) {
 }
 
 clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
-                                               int &rc) {
+                                               int &rc, bool *kept) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  bool again = false;
+  if (kept != nullptr) *kept = false;
   if (req.id_ == 0 || InodeOwner(req.id_) != container_id_) {
     // The sender's view of who serves this id differs from ours (a node
     // just died or rejoined): a record stored here would not stay resident
@@ -325,19 +326,21 @@ clio::run::TaskResume Runtime::InodeCreateOpen(const FsReq &req, FsResp &resp,
   // Stored here (and copied to the successor by the replication chimod,
   // when one is configured) before anything is answered; this container
   // owns the id, so the inode is resident afterwards.
-  CLIO_CO_AWAIT(CreateInodeRecord(ino, rc));
+  CLIO_CO_AWAIT(CreateInodeRecord(ino, rc, &again));
+  if (kept != nullptr) *kept = again;
   if (rc != 0) CLIO_CO_RETURN;
   FsReq o;
   o.id_ = req.id_;
   o.writer_ = req.writer_;
-  while (CreateHeld()) CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  while (CreateHeld("stored")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
   rc = InodeOpenLocal(o, resp);
   if (rc != 0) {
     // Not resident after all (ownership moved while the record was being
     // stored): take the record back, so "nothing was stored" holds, and
-    // let the sender use the two-step form.
+    // let the sender use the two-step form. Not one that was there already:
+    // it may have its name.
     resp = FsResp();
-    CLIO_CO_AWAIT(DiscardInodeRecord(ino.tag_id_));
+    if (!again) CLIO_CO_AWAIT(DiscardInodeRecord(ino.tag_id_));
     rc = kFsRedirect;
   }
   CLIO_CO_RETURN;

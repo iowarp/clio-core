@@ -805,6 +805,7 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
   if (minted_here) ino.birth_ = clio::cte::core::GetWallTimeNs();
   r.birth_ = ino.birth_;
   tried = FsPack(id);
+  bool maybe_named = false;  // by a combined create whose home was lost
   if (type == kFsTypeDir) {
     ino.parent_ = r.dir_id_;
     ino.parent_key_ = KeyOf(r.leaf_);
@@ -839,6 +840,7 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
       CLIO_CO_RETURN;
     }
     if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
+    maybe_named = er.unsure_ != 0;
     er = FsResp();  // fall back to the two-step create, same id
   }
   int crc = 0;
@@ -851,7 +853,8 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
       CombinedCreateOk(FsPack(id))) {
     opened_at = InodeOwner(FsPack(id));
     CLIO_CO_AWAIT(CreateOpenAtOwner(opened_at, FsPack(id), mode, path,
-                                    r.birth_, *opened, crc, stored));
+                                    r.birth_, maybe_named, *opened, crc,
+                                    stored));
   }
   if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, crc));
   ev::Span(ev::kFsCrInode, ev_i0, ev::Now());
@@ -867,6 +870,7 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
   const unsigned long long ev_r0 = ev_file ? ev::Now() : 0;
   CLIO_CO_AWAIT(TableOp(kTableInsert, r, er));
   ev::Span(ev::kFsCrRow, ev_r0, ev::Now());
+  if (maybe_named) er.unsure_ = 1;
   // A row that may be on disk, or was found there when the insert was sent
   // again, keeps its inode: a leak at worst, never a name without a file.
   const bool named = er.unsure_ != 0 && (er.rc_ != 0 || er.id_ == r.id_);
@@ -893,6 +897,7 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
                                                  clio::run::u32 mode,
                                                  const std::string &path,
                                                  clio::run::u64 birth,
+                                                 bool maybe_named,
                                                  FsResp &opened, int &rc,
                                                  bool &stored) {
   CLIO_TASK_BODY_BEGIN
@@ -918,7 +923,8 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
   if (opened.handle_ != 0) {
     // Stored and opened, but the request failed after that (its closing
     // flush): take both back rather than leave a handle nobody holds.
-    CLIO_CO_AWAIT(DiscardAtOwner(owner, FsUnpack(packed), opened.handle_));
+    CLIO_CO_AWAIT(DiscardAtOwner(owner, FsUnpack(packed), opened.handle_,
+                                 maybe_named));
   }
   opened = FsResp();
   CLIO_CO_RETURN;

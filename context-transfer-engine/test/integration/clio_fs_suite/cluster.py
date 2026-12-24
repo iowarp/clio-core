@@ -832,12 +832,13 @@ compose:
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
 
-  def hold_creates(self, host, hold):
-    """Hold every create `host` is the home of once the new inode is stored,
-    before it has a name or an answer, while `hold` (test hook
+  def hold_creates(self, host, at):
+    """Hold every create `host` is the home of, unanswered, once the new inode
+    is 'stored' or its name is too ('named'); None lets them go (test hook
     CLIO_TEST_CREATE_HOLD_FILE)."""
-    sh(host, ('touch' if hold else 'rm -f') +
-       f' {self.local_root}/test_create_hold', timeout=30)
+    f = f'{self.local_root}/test_create_hold'
+    sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
+       timeout=30)
 
   def fail_syncs_nospace(self, host, on):
     """Answer the syncs of `host`'s mount as if the store were full while

@@ -2093,8 +2093,11 @@ class Runtime : public clio::run::Container {
    * this is the same create sent again (same birth_), which changes nothing.
    * @param rc OUT 0, ENOSPC / EIO when the record could not be stored, or
    *        kFsIdTaken (nothing stored)
+   * @param kept OUT, optional: true when the record of the same create, sent
+   *        before, was kept. It may have a name by now: never discard it.
    */
-  clio::run::TaskResume CreateInodeRecord(Inode ino, int &rc);
+  clio::run::TaskResume CreateInodeRecord(Inode ino, int &rc,
+                                          bool *kept = nullptr);
   /**
    * CreateInodeRecord was refused: the id has a record or pages. Find out
    * whether they are of this very create, sent before.
@@ -2133,9 +2136,20 @@ class Runtime : public clio::run::Container {
    * @param rc OUT 0; kFsRedirect when this container does not own the id
    *        (nothing was stored: the creator uses the two-step form);
    *        ENOSPC / EIO when the record could not be stored
+   * @param kept OUT, optional: see CreateInodeRecord
    */
   clio::run::TaskResume InodeCreateOpen(const FsReq &req, FsResp &resp,
-                                        int &rc);
+                                        int &rc, bool *kept = nullptr);
+  /**
+   * Test hook (#1727): whether creates are held at this point: while the
+   * file named by CLIO_TEST_CREATE_HOLD_FILE holds its name. A home killed
+   * then has done that much of them, and their creators send them again.
+   * Unset: one cached getenv.
+   * @param at "stored" (the inode is stored and opened, not named) or
+   *        "named" (its row is stored too, nothing is answered)
+   * @return true while creates are held there
+   */
+  static bool CreateHeld(const char *at);
   /**
    * kShardInodeDiscard, on the container that ran kShardInodeCreate: close
    * the handle that create opened and discard the inode and its record
@@ -2194,6 +2208,8 @@ class Runtime : public clio::run::Container {
    * @param mode permission bits
    * @param path the path it is created under
    * @param birth the new inode's Inode::birth_
+   * @param maybe_named a combined create may have named it: on a failure its
+   *        record stays
    * @param opened OUT the owner's reply (handle_, attr_) when stored
    * @param rc OUT 0, or the errno the create fails with (nothing is left
    *        open on the owner)
@@ -2207,7 +2223,8 @@ class Runtime : public clio::run::Container {
                                           clio::run::u32 mode,
                                           const std::string &path,
                                           clio::run::u64 birth,
-                                          FsResp &opened, int &rc,
+                                          bool maybe_named, FsResp &opened,
+                                          int &rc,
                                           bool &stored);
   /**
    * Take back what CreateOpenAtOwner left on the owner: close the handle
