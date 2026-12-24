@@ -170,7 +170,7 @@ print(json.dumps(wrong))
 """
 
 
-@test('replaced_data_after_restart', 'restart', min_nodes=1,
+@test('replaced_data_after_restart', 'fault', min_nodes=1,
       redeploy_after=True, timeout=1200)
 def t_replaced_after_restart(ctx):
   """What became shorter stays so after a clean restart and after a kill, once
