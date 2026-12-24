@@ -42,11 +42,13 @@
  * needs the node the name hashes to, and it may be down (#1595).
  */
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/hash_fs/hash_fs_runtime.h>
 
 #include "clio_ctp/util/logging.h"
@@ -66,17 +68,6 @@ constexpr clio::run::u64 kSysRetryMs = 1000;
 /** Refusals and failures are logged at most this often (ms). */
 constexpr clio::run::u64 kSysLogMs = 5000;
 
-/**
- * The tag whose keys hold this container's own records. Its id is one no
- * container mints: a minter would need the highest container number.
- * @return the tag id
- */
-clio::cte::core::TagId LocalSysTag() {
-  return clio::cte::core::TagId(
-      kFsIdFlag | kFsIdMinterFlag | (kFsIdMinterMask << kFsIdMinterShift) |
-          kFsHomeMask,
-      0xFFFFFFFFu);
-}
 /** Key holding container `c`'s id reservation. */
 std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
 /** Blob that held the id reservation before it moved to IdsKey (read only,
@@ -110,7 +101,27 @@ bool IgnoreLocalForTest() {
   }();
   return v;
 }
+
+/**
+ * Test hook: the first CLIO_TEST_FAIL_LOCAL_SYS_READS reads of a key of this
+ * container's records fail, as with an I/O error.
+ * @return true when this read is to fail
+ */
+bool FailLocalReadForTest() {
+  static std::atomic<int> left{[] {
+    const char *e = std::getenv("CLIO_TEST_FAIL_LOCAL_SYS_READS");
+    return e != nullptr ? std::atoi(e) : 0;
+  }()};
+  return left.load() > 0 && left.fetch_sub(1) > 0;
+}
 }  // namespace
+
+clio::cte::core::TagId Runtime::LocalSysTag() {
+  return clio::cte::core::TagId(
+      kFsIdFlag | kFsIdMinterFlag | (kFsIdMinterMask << kFsIdMinterShift) |
+          kFsHomeMask,
+      0xFFFFFFFFu);
+}
 
 clio::cte::core::TagId Runtime::SysTagId(const clio::cte::core::TagId *tag) {
   std::lock_guard<std::mutex> g(sys_mu_);
@@ -132,7 +143,7 @@ clio::run::TaskResume Runtime::ReadLocalKey(clio::cte::core::TagId tag,
   {
     auto x = cte_.AsyncTagGetXattr(tag, key, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(x);
-    if (x->GetReturnCode() != 0) {
+    if (x->GetReturnCode() != 0 || FailLocalReadForTest()) {
       HLOG(kError, "filesystem: reading the system record {} failed (rc {})",
            key, x->GetReturnCode());
       *rc = EIO;
@@ -149,37 +160,91 @@ clio::run::TaskResume Runtime::ReadLocalKey(clio::cte::core::TagId tag,
 
 clio::run::TaskResume Runtime::LoadLocalSysTags() {
   CLIO_TASK_BODY_BEGIN
-  if (IgnoreLocalForTest()) CLIO_CO_RETURN;
+  if (IgnoreLocalForTest()) {
+    local_read_.store(true);
+    CLIO_CO_RETURN;
+  }
   {
     std::string rec;
     int rc = 0;
     clio::cte::core::TagId *const tags[] = {&sys_tag_id_, &xattr_tag_id_};
     const char *const keys[] = {kSysTagKey, kXattrTagKey};
+    const char *const names[] = {kSysTagName, kXattrTagName};
+    // Anything but a value or "no such key" leaves local_read_ false, and
+    // ResolveSysTags reads again: going on without the record could repeat
+    // ids or replace a tag's id.
     for (int i = 0; i < 2; ++i) {
       CLIO_CO_AWAIT(ReadLocalKey(LocalSysTag(), keys[i], &rec, &rc));
       FsDec d(rec.data(), rec.size());
       clio::run::u64 id = 0;
-      if (rc != 0 || !d.U64(&id)) continue;
+      if (rc == ENOENT) continue;
+      if (rc != 0 || !d.U64(&id)) CLIO_CO_RETURN;
+      NoteSysTagId(names[i], FsUnpack(id));
       std::lock_guard<std::mutex> g(sys_mu_);
       *tags[i] = FsUnpack(id);
     }
-    // Both places: an older build that ran in between wrote only the second.
-    bool loaded = false, failed = false;
+    CLIO_CO_AWAIT(
+        ReadLocalKey(LocalSysTag(), IdsKey(container_id_), &rec, &rc));
+    FsDec d(rec.data(), rec.size());
+    clio::run::u32 hi = 0;
+    const bool found = rc != ENOENT;
+    if (found && (rc != 0 || !d.U32(&hi))) CLIO_CO_RETURN;
+    if (found) RaiseReserved(hi);
+    local_ids_found_.store(found);
+    local_read_.store(true);
+    // Under the named tag too: an older build that ran in between wrote only
+    // there. Without that tag's id LookUpSysTag has to find it first.
     const clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
-    for (int i = 0; i < 2; ++i) {
-      if (i == 1 && sys.IsNull()) break;
-      CLIO_CO_AWAIT(ReadLocalKey(i == 0 ? LocalSysTag() : sys,
-                                 IdsKey(container_id_), &rec, &rc));
+    if (!found || sys.IsNull()) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(ReadLocalKey(sys, IdsKey(container_id_), &rec, &rc));
+    FsDec sd(rec.data(), rec.size());
+    if (rc == ENOENT) {
+      ids_loaded_.store(true);
+    } else if (rc == 0 && sd.U32(&hi)) {
+      RaiseReserved(hi);
+      ids_loaded_.store(true);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CheckEmptied() {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
+    const clio::run::u32 n = NumContainers();
+    for (clio::run::u32 c = 0; c < n; ++c) {
+      if (c == container_id_ ||
+          !clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+        continue;
+      }
+      asked.push_back(cte_.AsyncTagGetXattr(
+          LocalSysTag(), IdsKey(container_id_),
+          clio::run::PoolQuery::DirectId(
+              static_cast<clio::run::ContainerId>(c))));
+    }
+    bool emptied = false;
+    for (auto &x : asked) {
+      CLIO_CO_AWAIT(x);
+      if (x->GetReturnCode() != 0 || !x->found_) continue;
+      const std::string rec = x->value_.str();
       FsDec d(rec.data(), rec.size());
       clio::run::u32 hi = 0;
-      if (rc == 0 && d.U32(&hi)) {
-        RaiseReserved(hi);
-        loaded = loaded || i == 0;
-      } else if (rc != ENOENT) {
-        failed = true;
-      }
+      if (!d.U32(&hi)) continue;
+      RaiseReserved(hi);
+      emptied = true;
     }
-    if (loaded && !failed) ids_loaded_.store(true);
+    if (emptied) {
+      HLOG(kError, "filesystem: container {} came back with an empty store, "
+           "but was part of this volume before. The copies it held of other "
+           "nodes' data are gone and are only made again as that data is "
+           "written: until then, losing another node can lose data (#1606){}",
+           container_id_,
+           is_restart_ ? "" : ". It was started with --fresh, so its own "
+                              "data is not fetched back from its copies "
+                              "either; start it without --fresh");
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -189,6 +254,7 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
     clio::cte::core::TagId sys, bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = false;
+  if (!local_ids_found_.load()) CLIO_CO_AWAIT(CheckEmptied());
   {
     std::string rec;
     int rc = 0;
@@ -196,7 +262,10 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
     if (rc != 0 && rc != ENOENT) CLIO_CO_RETURN;
     clio::run::u32 hi = 0;
     FsDec d(rec.data(), rec.size());
-    if (rc == 0 && d.U32(&hi)) RaiseReserved(hi);
+    if (rc == 0) {
+      if (!d.U32(&hi)) CLIO_CO_RETURN;
+      RaiseReserved(hi);
+    }
     // A reservation an earlier build stored as a blob. Only "no such blob"
     // means there is none: taking a lost node for that would repeat ids.
     auto sz = cte_.AsyncGetBlobSize(sys, IdsBlob(container_id_));
@@ -220,52 +289,130 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::LearnTagId(const char *name,
+                                          const char *key,
+                                          clio::cte::core::TagId *id,
+                                          bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  *id = clio::cte::core::TagId::GetNull();
+  *ok = false;
+  {
+    bool all = true;
+    const clio::run::u32 n = NumContainers();
+    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
+    for (clio::run::u32 c = 0; c < n; ++c) {
+      if (c == container_id_) continue;
+      if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+        all = false;  // it may have one
+        continue;
+      }
+      asked.push_back(cte_.AsyncTagGetXattr(
+          LocalSysTag(), key,
+          clio::run::PoolQuery::DirectId(
+              static_cast<clio::run::ContainerId>(c))));
+    }
+    for (auto &x : asked) {
+      CLIO_CO_AWAIT(x);
+      if (x->GetReturnCode() != 0) {
+        all = false;
+        continue;
+      }
+      const std::string rec = x->value_.str();
+      FsDec d(rec.data(), rec.size());
+      clio::run::u64 packed = 0;
+      if (!x->found_) continue;
+      if (!d.U64(&packed)) {
+        all = false;
+      } else if (id->IsNull()) {
+        *id = FsUnpack(packed);
+      }
+    }
+    *ok = !id->IsNull() || all;
+    if (!*ok) {
+      // Not everyone answered. An owner that still has the name is as good:
+      // its tag is the one in use.
+      auto q = cte_.AsyncTagQuery(
+          std::string("^") + name + "$", 1,
+          clio::run::PoolQuery::DirectHash(clio::cte::core::NameHash(name)));
+      CLIO_CO_AWAIT(q);
+      *ok = q->GetReturnCode() == 0 && !q->results_.empty();
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LookUpSysTag(const char *name, const char *key,
                                             clio::cte::core::TagId *tag,
                                             bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = false;
   {
-    auto t = cte_.AsyncGetOrCreateTag(name, clio::cte::core::TagId::GetNull(),
+    const clio::cte::core::TagId had = SysTagId(tag);
+    clio::cte::core::TagId id = had;
+    if (id.IsNull()) {
+      // This node may be the name's owner with an emptied store: asking for
+      // the name alone would then make a new tag, and hide all that is
+      // stored under the old one.
+      bool asked = false;
+      CLIO_CO_AWAIT(LearnTagId(name, key, &id, &asked));
+      if (!asked) {
+        NoteSysFailure(name, EIO);
+        CLIO_CO_RETURN;
+      }
+    }
+    // The core gives a name it does not know the id passed here, so an owner
+    // that lost its store gets the name back with its old id.
+    auto t = cte_.AsyncGetOrCreateTag(name, id,
                                       clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(t);
     if (t->GetReturnCode() != 0 || t->tag_id_.IsNull()) {
       NoteSysFailure(name, static_cast<int>(t->GetReturnCode()));
       CLIO_CO_RETURN;
     }
-    const clio::cte::core::TagId had = SysTagId(tag);
-    if (!had.IsNull() && FsPack(had) != FsPack(t->tag_id_)) {
-      HLOG(kError, "filesystem: tag {} is {}.{}, but this node's log says "
-           "{}.{}; using the former from now on", name, t->tag_id_.major_,
-           t->tag_id_.minor_, had.major_, had.minor_);
+    if (id.IsNull()) {
+      id = t->tag_id_;
+    } else if (FsPack(id) != FsPack(t->tag_id_)) {
+      // The id in the nodes' logs wins: what they stored is under it, and
+      // reads and writes of an xattr use only the id, never the name.
+      HLOG(kError, "filesystem: the name {} now belongs to tag {}.{}, but the "
+           "nodes' logs say {}.{}; staying with the latter", name,
+           t->tag_id_.major_, t->tag_id_.minor_, id.major_, id.minor_);
     }
-    if (tag == &sys_tag_id_ &&
-        (!ids_loaded_.load() || FsPack(had) != FsPack(t->tag_id_))) {
+    if (tag == &sys_tag_id_ && !ids_loaded_.load()) {
       bool loaded = false;
-      CLIO_CO_AWAIT(LoadSharedReservation(t->tag_id_, &loaded));
+      CLIO_CO_AWAIT(LoadSharedReservation(id, &loaded));
       if (!loaded) {
         NoteSysFailure("the id reservation", EIO);
         CLIO_CO_RETURN;
       }
-      ids_loaded_.store(true);
     }
-    {
+    if (had.IsNull()) {
+      std::string rec;
+      FsEnc(&rec).U64(FsPack(id));
+      auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, rec, 0,
+                                     clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(p);
+      if (p->GetReturnCode() != 0) {
+        NoteSysFailure("a place for the tag's id in this node's log",
+                       static_cast<int>(p->GetReturnCode()));
+        CLIO_CO_RETURN;
+      }
+      NoteSysTagId(name, id);
       std::lock_guard<std::mutex> g(sys_mu_);
-      *tag = t->tag_id_;
+      *tag = id;
     }
-    std::string rec;
-    FsEnc(&rec).U64(FsPack(t->tag_id_));
-    auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, rec, 0,
-                                   clio::run::PoolQuery::Local());
-    CLIO_CO_AWAIT(p);
-    if (p->GetReturnCode() != 0) {
-      HLOG(kWarning, "filesystem: could not keep the id of tag {} in this "
-           "node's log (rc {})", name, p->GetReturnCode());
-    }
+    if (tag == &sys_tag_id_) ids_loaded_.store(true);
     *ok = true;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteSysTagId(const char *name,
+                           const clio::cte::core::TagId &id) const {
+  HLOG(kInfo, "filesystem: container {} uses tag {}.{} for {}", container_id_,
+       id.major_, id.minor_, name);
 }
 
 void Runtime::NoteSysFailure(const char *what, int rc) {
@@ -293,11 +440,16 @@ clio::run::TaskResume Runtime::ResolveSysTags() {
   }
   if (SteadyMs() >= sys_retry_ms_.load()) {
     bool ok = true;
-    if (!sys_checked_.load()) {
+    if (!local_read_.load()) {
+      CLIO_CO_AWAIT(LoadLocalSysTags());
+      ok = local_read_.load();
+      if (!ok) NoteSysFailure("this node's own system records", EIO);
+    }
+    if (ok && !sys_checked_.load()) {
       CLIO_CO_AWAIT(LookUpSysTag(kSysTagName, kSysTagKey, &sys_tag_id_, &ok));
       sys_checked_.store(ok);
     }
-    if (!xattr_checked_.load()) {
+    if (local_read_.load() && !xattr_checked_.load()) {
       bool xok = false;
       CLIO_CO_AWAIT(
           LookUpSysTag(kXattrTagName, kXattrTagKey, &xattr_tag_id_, &xok));
@@ -546,7 +698,12 @@ clio::run::TaskResume Runtime::LoadOrphans() {
       auto it = inodes_.find(id);
       if (it == inodes_.end()) continue;
       std::shared_ptr<InodeState> fi = it->second;
-      fi->open_count_ = 0;
+      if (fi->open_count_ > 0) {
+        // Opened again since this container started (this can run long after
+        // the start): it stays an orphan until that handle closes.
+        fi->orphan_ = true;
+        continue;
+      }
       fi->orphan_ = false;
       // Recovered after a restart: its stream may not be restored yet, so
       // its size is not trusted and its purge reaches every container.

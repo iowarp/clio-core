@@ -2104,6 +2104,17 @@ def t_creates_recover(ctx):
     p = f'{ctx.dir}/back{down}'
     inos[p], took = _create_until_ok(ctx, home, p, 60)
     ctx.metrics[f'node{down}_back_create_s'] = took
+  # The node cannot read its own log at first (test hook): it reads it again.
+  # Each number of failures stops the reading at another record.
+  for fails in (1, 3, 6):
+    cl.extra_env['CLIO_TEST_FAIL_LOCAL_SYS_READS'] = str(fails)
+    try:
+      _restart_one(ctx, home)
+    finally:
+      cl.extra_env.pop('CLIO_TEST_FAIL_LOCAL_SYS_READS')
+    p = f'{ctx.dir}/failed{fails}'
+    inos[p], took = _create_until_ok(ctx, home, p, 60)
+    ctx.metrics[f'{fails}_reads_failed_create_s'] = took
   _all_distinct(ctx, inos)
   ctx.metrics['refused'] = refused
   ctx.check(refused > 0, 'no node that was down owned the tag\'s name: the '
@@ -2451,3 +2462,165 @@ def t_failed_size_store_is_reported(ctx):
   _check_sizes(ctx, 'home back', files, range(len(ctx.hosts)), wrong)
   ctx.check(not silent, f'success reported for a size not stored: {silent}')
   _report_sizes(ctx, files, wrong)
+
+def _check_xattrs(ctx, files, via, when):
+  """Check every file's xattrs ({path: value}) through node `via`."""
+  bad = []
+  for p, v in files.items():
+    r = ctx.call(via, 'getxattr', path=p, name='user.k', timeout=OP_DEADLINE)
+    if not r.get('ok') or r['ret'] != v:
+      bad.append((os.path.basename(p), r.get('ret', r.get('err'))))
+  ctx.check(not bad, f'{when}: node{via} reads {len(bad)} of {len(files)} '
+                     f'xattrs wrong, e.g. {bad[:3]}')
+
+
+def _sys_tag_ids(ctx, start):
+  """Wait until every node's log, from its size `start[host]` on, or an
+  earlier call, says which ids it uses for the two system tags; all nodes
+  must use the same two."""
+  t0 = time.time()
+  while True:
+    for h in ctx.hosts:
+      out = sh(h, f'tail -c +{start[h] + 1} {ctx.cl.run_dir}/logs/'
+                  f'{h}.runtime.log | grep -oE "uses tag [0-9.]+ for [a-z_]+"'
+               )[1]
+      for tag, name in re.findall(r'uses tag ([0-9.]+) for (\w+)', out):
+        ctx.sys_ids.setdefault(name, {})[h] = tag
+    if len(ctx.sys_ids) == 2 and \
+        all(len(v) == len(ctx.hosts) for v in ctx.sys_ids.values()):
+      break
+    ctx.check(time.time() - t0 < 90, f'some node found no id for a system '
+                                     f'tag in 90 s: {ctx.sys_ids}')
+    time.sleep(1)
+  for name, ids in ctx.sys_ids.items():
+    ctx.check(len(set(ids.values())) == 1, f'{name} has several ids: {ids}')
+
+
+def _runtime_log_sizes(ctx):
+  """Bytes in every node's runtime log now."""
+  return {h: int(sh(h, f'stat -c %s {ctx.cl.run_dir}/logs/{h}.runtime.log')[1]
+                 .strip() or 0) for h in ctx.hosts}
+
+
+def _empty_start(ctx, lost, alone, discard=False):
+  """Node `lost` (None: every node) is killed and starts with an emptied
+  store. `alone`: the others are killed too, and stay down until it has run
+  without them for 20 s; it must not have settled for an id by then.
+  `discard`: the emptied nodes are started with --fresh."""
+  cl = ctx.cl
+  down = ctx.hosts if alone or lost is None else [ctx.hosts[lost]]
+  fresh = ctx.hosts if lost is None else [ctx.hosts[lost]]
+  for h in down:
+    cl.kill_fuse(h)
+  parallel(cl.kill_runtime, down)
+  size = _runtime_log_sizes(ctx)
+  for h in fresh:
+    for ids in ctx.sys_ids.values():
+      ids.pop(h, None)
+  # As after a drive was replaced: a plain start, unless `discard`: --fresh
+  # also keeps the node from fetching its blobs from their remote copies.
+  parallel(cl.wipe, fresh)
+  parallel(lambda h: cl.start_runtime(h, fresh=discard), fresh)
+  ctx.check(all(parallel(cl.runtime_up, fresh)), 'a runtime did not start')
+  late = [h for h in down if h not in fresh]
+  if late:
+    time.sleep(20)
+    out = sh(fresh[0], f'tail -c +{size[fresh[0]] + 1} {cl.run_dir}/logs/'
+                       f'{fresh[0]}.runtime.log | grep -c "uses tag"')[1]
+    ctx.check(out.strip() == '0', f'{fresh[0]} chose the id of a system tag '
+                                  'while it could ask no one')
+    parallel(cl.start_runtime, late)
+    ctx.check(all(parallel(cl.runtime_up, late)), 'a runtime did not start')
+  time.sleep(5)
+  ctx.check(all(m is True for m in parallel(cl.mount, down)), 'mount failed')
+  for h in down:
+    cl.agents.pop(h, None)
+  _sys_tag_ids(ctx, size)
+  warned = [h for h in ctx.hosts if int(sh(
+      h, f'tail -c +{size[h] + 1} {cl.run_dir}/logs/{h}.runtime.log | '
+         f'grep -c "came back with an empty store"')[1].strip() or 0)]
+  want = [] if lost is None else fresh
+  ctx.check(warned == want, f'{warned} say they came back with an empty '
+                            f'store, {want} did')
+
+
+def _xattrs_survive_emptied_node(ctx):
+  """Body of xattrs_survive_emptied_node."""
+  n = len(ctx.hosts)
+  for lost, alone in [(i, a) for a in (False, True) for i in range(n)]:
+    # A new volume each time: the copies an emptied node held for the others
+    # are only made again as their blobs are written, so a second node lost
+    # on the same volume would take data with it.
+    ctx.sys_ids.clear()
+    _empty_start(ctx, None, False)
+    ctx.ok(0, 'makedirs', path=ctx.dir)  # gone with the old store
+    files = {}
+    for k in range(24):
+      p = f'{ctx.dir}/x{k}'
+      ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+      files[p] = f'{k:04x}'
+      ctx.ok(k % n, 'setxattr', path=p, name='user.k', value_hex=files[p])
+    what = f'node{lost} emptied' + (', all restarted' if alone else '')
+    _empty_start(ctx, lost, alone)
+    for i in range(n):
+      _check_xattrs(ctx, files, i, what)
+    # A setxattr reads the file's other xattrs and writes them all.
+    for p in files:
+      ctx.ok(lost, 'setxattr', path=p, name='user.more', value_hex='01')
+    for i in range(n):
+      _check_xattrs(ctx, files, i, what + ', after a setxattr')
+
+
+@test('xattrs_survive_emptied_node', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3600, needs_replication=True)
+def t_xattrs_survive_emptied_node(ctx):
+  """First all nodes start empty at the same moment: exactly one id may come
+  out for each system tag. Then each node in turn loses its whole store and
+  starts again, with the others up and with the others down, so the node
+  owning the tags' names is among them. The names must keep their ids: with
+  a new one every file's xattrs are gone (#1595)."""
+  ctx.sys_ids = {}
+  ctx.cl.extra_env['CTP_LOG_LEVEL'] = 'info'  # _sys_tag_ids reads the logs
+  try:
+    _xattrs_survive_emptied_node(ctx)
+  finally:
+    ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
+
+
+def _create_everywhere(ctx, what, inos):
+  """Create 40 files on every node, in a directory of its own, and add their
+  inode numbers to `inos` ({path: number})."""
+  for i in range(len(ctx.hosts)):
+    d = f'{ctx.dir}/{what}{i}'
+    ctx.ok(i, 'makedirs', path=d)
+    made = ctx.ok(i, 'create_many', dirpath=d, prefix='f', count=40,
+                  timeout=600)
+    ctx.check(not made['fails'], f'{what}: node{i}: {made["fails"][:3]}')
+    for k in range(40):
+      inos[f'{d}/f{k}'] = ctx.ok(i, 'stat', path=f'{d}/f{k}')['ino']
+
+
+@test('ids_not_repeated_after_emptied_node', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3600, needs_replication=True)
+def t_ids_not_repeated_after_emptied_node(ctx):
+  """A node that comes back with an empty store has lost its own record of
+  the inode numbers it gave out. It must take over its reservation from the
+  others' copies: no file it creates may get the number of an earlier file,
+  whether that still exists or was deleted. With a plain start and with
+  --fresh, each on every node of a new volume (#1595)."""
+  n, ctx.sys_ids = len(ctx.hosts), {}
+  ctx.cl.extra_env['CTP_LOG_LEVEL'] = 'info'  # _sys_tag_ids reads the logs
+  try:
+    for lost, discard in [(i, d) for d in (False, True) for i in range(n)]:
+      ctx.sys_ids.clear()
+      _empty_start(ctx, None, False)
+      ctx.ok(0, 'makedirs', path=ctx.dir)  # gone with the old store
+      inos = {}
+      _create_everywhere(ctx, 'before', inos)
+      for p in list(inos)[::2]:
+        ctx.ok(0, 'unlink', path=p)
+      _empty_start(ctx, lost, False, discard)
+      _create_everywhere(ctx, 'after', inos)
+      _all_distinct(ctx, inos)
+  finally:
+    ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
