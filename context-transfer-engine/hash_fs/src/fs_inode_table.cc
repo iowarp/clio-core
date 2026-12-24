@@ -2001,6 +2001,7 @@ clio::run::TaskResume Runtime::RowMutation(clio::run::u32 op,
     c.mode_ = req.mode_;
     c.dir_ = FsJoin(req.dir_, req.leaf_);
     c.writer_ = req.writer_;  // the creator's handle, when it writes
+    c.birth_ = req.birth_;
     int orc = 0;
     CLIO_CO_AWAIT(InodeCreateOpen(c, opened, orc));
     if (orc != 0) {

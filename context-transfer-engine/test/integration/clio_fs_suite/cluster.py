@@ -247,6 +247,8 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only hold of creates half done at the home (hold_creates()).
+        'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -824,6 +826,13 @@ compose:
     CLIO_TEST_HOLD_FLUSH_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def hold_creates(self, host, hold):
+    """Hold every create `host` is the home of once the new inode is stored,
+    before it has a name or an answer, while `hold` (test hook
+    CLIO_TEST_CREATE_HOLD_FILE)."""
+    sh(host, ('touch' if hold else 'rm -f') +
+       f' {self.local_root}/test_create_hold', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",

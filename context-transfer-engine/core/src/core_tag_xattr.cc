@@ -94,6 +94,11 @@ clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
           it != tag_xattrs_.end() && it->second.count(key) != 0;
       if ((t.flags_ & kTagXattrCreate) && exists) return kTagXattrExistsRc;
       if ((t.flags_ & kTagXattrReplace) && !exists) return kTagXattrMissingRc;
+      if ((t.flags_ & kTagXattrNewTag) &&
+          ((it != tag_xattrs_.end() && !it->second.empty()) ||
+           BlobIndexHas(t.tag_id_))) {
+        return kTagXattrExistsRc;
+      }
       tag_xattrs_[packed][key] = value;
       LogTagXattr(TxnType::kSetTagXattr, t.tag_id_, key, value);
       return 0;

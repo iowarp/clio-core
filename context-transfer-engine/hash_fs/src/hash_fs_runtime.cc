@@ -724,6 +724,30 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
                                            clio::run::u32 flags, FsResp &er,
                                            FsResp *opened) {
   CLIO_TASK_BODY_BEGIN
+  // 4096 ids are skipped at first, twice as many each time.
+  constexpr int kIdAttempts = 16;
+  for (int attempt = 0; attempt < kIdAttempts; ++attempt) {
+    clio::run::u64 tried = 0;
+    CLIO_CO_AWAIT(
+        CreateEntryOnce(r, type, mode, symlink, flags, er, opened, tried));
+    if (er.rc_ != static_cast<clio::run::u32>(kFsIdTaken)) CLIO_CO_RETURN;
+    // A client's own id is the client's to change.
+    if (r.id_ != 0 || !SkipTakenIds(tried, attempt)) break;
+  }
+  HLOG(kError, "filesystem: no free id found for {}: not created",
+       FsJoin(r.dir_, r.leaf_));
+  er = FsResp();
+  er.rc_ = EIO;
+  if (opened != nullptr) *opened = FsResp();
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CreateEntryOnce(
+    FsReq r, clio::run::u32 type, clio::run::u32 mode,
+    const std::string &symlink, clio::run::u32 flags, FsResp &er,
+    FsResp *opened, clio::run::u64 &tried) {
+  CLIO_TASK_BODY_BEGIN
   er = FsResp();
   if (opened != nullptr) *opened = FsResp();
   // CLIO_EVLAT fs_cr_mint / fs_cr_inode / fs_cr_row: file creates only.
@@ -778,6 +802,9 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   ino.type_ = type;
   ino.mode_ = mode;
   ino.symlink_ = symlink;
+  if (minted_here) ino.birth_ = clio::cte::core::GetWallTimeNs();
+  r.birth_ = ino.birth_;
+  tried = FsPack(id);
   if (type == kFsTypeDir) {
     ino.parent_ = r.dir_id_;
     ino.parent_key_ = KeyOf(r.leaf_);
@@ -824,7 +851,7 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
       CombinedCreateOk(FsPack(id))) {
     opened_at = InodeOwner(FsPack(id));
     CLIO_CO_AWAIT(CreateOpenAtOwner(opened_at, FsPack(id), mode, path,
-                                    *opened, crc, stored));
+                                    r.birth_, *opened, crc, stored));
   }
   if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, crc));
   ev::Span(ev::kFsCrInode, ev_i0, ev::Now());
@@ -865,6 +892,7 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
                                                  clio::run::u64 packed,
                                                  clio::run::u32 mode,
                                                  const std::string &path,
+                                                 clio::run::u64 birth,
                                                  FsResp &opened, int &rc,
                                                  bool &stored) {
   CLIO_TASK_BODY_BEGIN
@@ -874,6 +902,7 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
   c.id_ = packed;
   c.mode_ = mode;
   c.dir_ = path;
+  c.birth_ = birth;
   CLIO_CO_AWAIT(CallShard(owner, kShardInodeCreate, c, opened));
   if (opened.rc_ == 0 && opened.handle_ != 0) {
     stored = true;
