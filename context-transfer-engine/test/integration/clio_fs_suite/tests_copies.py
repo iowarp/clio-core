@@ -2,6 +2,7 @@
 while that one changes, then the other one is lost (#1691)."""
 import time
 
+from cluster import sh
 from placement import MiB, page_owner
 from suite import test
 from tests_fault import inode_home
@@ -235,13 +236,17 @@ def t_changed_on_both_sides(ctx):
            if p in want and v != [want[p]]]
   said = 0
   for h in ctx.hosts:
-    with open(cl.log_path(h, 'runtime'), errors='replace') as f:
-      said += sum('was changed here as well' in x and 'kept' in x for x in f)
+    # On the node that writes it: over NFS its last lines show up late here.
+    _, n = sh(h, "grep -ac 'was changed here as well.*is kept under' "
+              f"{cl.log_path(h, 'runtime')}")
+    said += int(n) if n.strip().isdigit() else 0
   ctx.metrics.update({'refused': refused, 'changed_on_both': both,
                       'nodes_disagree': len(split), 'wrong': len(wrong),
                       'log_lines': said})
   ctx.check(not split, f'the nodes disagree: {split[:4]}')
   ctx.check(not wrong, f'the wrong change won: {wrong[:4]}')
+  ctx.check(said >= both, f'{both} files were changed on both sides, but only '
+            f'{said} log lines say so')
 
 
 @test('names_survive_home_loss', 'fault', min_nodes=4, redeploy_after=True,
