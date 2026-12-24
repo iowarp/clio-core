@@ -26,9 +26,14 @@ def want(path):
   if kind == 'sparse': return bytes(128 * KB)
   return bytes(32 * KB) + data(path, 4 * KB)
 if op == 'make':
-  os.mkdir(d)
-  out, failed = [os.stat(d).st_ino], []
-  for i in range(int(count)):
+  out, failed = [], []
+  try:
+    # Without a second copy the test's directory may have gone with the disk.
+    os.makedirs(os.path.dirname(d), exist_ok=True)
+    os.mkdir(d)
+    out.append(os.stat(d).st_ino)
+  except OSError as e: failed.append([d[-16:], 'mkdir', e.errno])
+  for i in range(int(count) if out else 0):
     p = '%s/f%d' % (d, i)
     fd, step = -1, 'create'
     try:
