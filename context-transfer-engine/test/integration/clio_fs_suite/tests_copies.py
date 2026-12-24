@@ -1,5 +1,6 @@
 """Copies that missed changes: the node that keeps another one's copies is away
 while that one changes, then the other one is lost (#1691)."""
+import shlex
 import time
 
 from cluster import sh
@@ -340,31 +341,68 @@ def t_catch_up_cost(ctx):
                       'list_bytes_after': left()})
 
 
+# Replays a disk tier's allocation log (bdev_alloc_log.h: 40-byte records of
+# type, group, block type, owner, offset, size, row) and prints the bytes in
+# use and, of those, the bytes freed but still held.
+_LIVE_BYTES = """
+import glob, struct, sys
+live, held = {}, set()
+for name in glob.glob(sys.argv[1] + '/*.alloc_log'):
+  data = open(name, 'rb').read()
+  for at in range(0, len(data) - 39, 40):
+    kind, group, _, _, off, size, _ = struct.unpack_from('<4I3Q', data, at)
+    key = (name, group, off)
+    if kind == 1:
+      live[key] = size
+      held.discard(key)
+    elif kind == 2:
+      live.pop(key, None)
+      held.discard(key)
+    elif kind == 5:
+      held.add(key)
+print(sum(live.values()), sum(live.get(k, 0) for k in held))
+"""
+
+
 @test('space_of_deleted_small_files', 'copycost', min_nodes=4,
       redeploy_after=True, timeout=1500, needs_replication=True)
 def t_space_of_deleted(ctx):
-  """Diagnostic: bytes left behind per deleted 4 KiB file, all nodes up."""
+  """Diagnostic: disk space left per deleted 4 KiB file, all nodes up."""
   count = 4000
 
   def used():
-    """@return bytes in use by the file system"""
-    st = ctx.ok(0, 'statvfs', path=ctx.cl.mnt)
-    return (st['blocks'] - st['bfree']) * st['bsize']
+    """@return (bytes in use, of those freed but held) on all nodes' disks"""
+    total = [0, 0]
+    for h in ctx.cl.hosts:
+      rc, out = sh(h, f'python3 -c {shlex.quote(_LIVE_BYTES)} '
+                      f'{ctx.cl.local_root}/data')
+      ctx.check(rc == 0, f'no allocation log on {h}: {out}')
+      total = [a + int(b) for a, b in zip(total, out.split()[-2:])]
+    return total
 
   base = ctx.p('del')
   ctx.ok(0, 'mkdir', path=base)
-  time.sleep(5)
-  seen = [used()]
+  time.sleep(20)
+  before = used()[0]
+  there, left = [], []
   for _ in range(3):
     ctx.ok(0, 'create_many', dirpath=base, prefix='f', count=count, size=4096,
            timeout=900)
-    time.sleep(5)
-    full = used()
-    ctx.ok(0, 'unlink_many', dirpath=base, prefix='f', count=count,
+    # `sync FILE...` is an fsync of each file
+    ctx.ok(0, 'sh', cmd=f"find {base} -name 'f*' | xargs -n 500 sync",
            timeout=900)
     time.sleep(20)
-    seen.append(used())
+    there.append(used()[0])
+    ctx.ok(0, 'unlink_many', dirpath=base, prefix='f', count=count,
+           timeout=900)
+    time.sleep(40)
+    left.append(used())
+  per_file = (there[0] - before) / count
   ctx.metrics.update({
-      'bytes_per_file_while_there': round((full - seen[-2]) / count),
-      'bytes_left_per_deleted_file': round((seen[-1] - seen[0]) / 3 / count),
-      'used_after_each_round_mib': [round(x / MiB, 1) for x in seen]})
+      'bytes_per_file_while_there': round(per_file),
+      'bytes_left_per_deleted_file':
+          round((left[-1][0] - left[-1][1] - before) / 3 / count),
+      'in_use_after_each_round_mib': [round(x[0] / MiB, 1) for x in left],
+      'of_that_held_mib': [round(x[1] / MiB, 1) for x in left]})
+  ctx.check(per_file >= 4096, 'the files never reached the disk tiers, so '
+                              'this run says nothing')
