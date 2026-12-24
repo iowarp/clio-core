@@ -371,6 +371,16 @@ class Client : public clio::cte::core::Client {
   }
 
   /**
+   * fsync of a file's inode record: whoever serves the inode stores what it
+   * deferred, and its copies, before this completes.
+   * @param tag_packed the file's packed TagId
+   */
+  clio::run::Future<AdvanceSizeTask> AsyncSyncSize(clio::run::u64 tag_packed) {
+    return AsyncAdvanceSizeAt(clio::run::PoolQuery::Local(), tag_packed, 0,
+                              AdvanceSizeTask::kSync);
+  }
+
+  /**
    * Fire-and-forget mtime stamp (TASK_FIRE_AND_FORGET; see
    * AsyncCloseDetached): a size raise to 0, which never changes the size, so
    * only the write time reaches the inode's home. Sent for a write whose end
@@ -1041,16 +1051,19 @@ class Client : public clio::cte::core::Client {
    *        steady clock (SteadyNowNs), 0 if none: the reply's receive time
    *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
    *        enters it and transit can only make it later
+   * @param dropped out (optional): appended SyncTagTask::dropped_ids_
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
-                            clio::run::u64 *liveness_change_ns = nullptr);
+                            clio::run::u64 *liveness_change_ns = nullptr,
+                            std::vector<clio::run::u64> *dropped = nullptr);
 
   /**
-   * fsync(2)'s size step: fsync the size log at the file's stream home.
+   * fsync(2)'s size step: whoever serves the inode stores its record, with
+   * its copies, and syncs the size log.
    * @param tag the file's tag (null, or an id without a home: nothing to do)
-   * @return 0 or -EIO
+   * @return 0, -ENOSPC or -EIO
    */
   static int SyncFileSize(const clio::cte::core::TagId &tag);
 
@@ -1069,8 +1082,11 @@ class Client : public clio::cte::core::Client {
    * @param tag the file's tag (null: only the directory)
    * @param dir the directory whose entries must be durable
    * @param peer_lost if given, set when -EIO is the unsynced window's: a
-   *        node that may have held the bytes died. The window is closed by
-   *        this report, so what is written after it can be synced.
+   *        node that may have held the bytes died, or dropped a write it had
+   *        buffered (#1592). The window is closed by
+   *        this report, so what is written after it can be synced. Also set
+   *        when only the size could not be stored: it stays pending, and the
+   *        next fsync stores it (#1690).
    * @return 0, -ENOSPC or -EIO
    */
   int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir,

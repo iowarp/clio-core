@@ -128,6 +128,12 @@ add_executable(test_concurrent_same_blob
     test_concurrent_same_blob.cc
 )
 
+# Write-back cache reads (blobs held shared) racing writes, flushes,
+# evictions and fills.
+add_executable(test_cache_shared_reads
+    test_cache_shared_reads.cc
+)
+
 # Torn-read regression (RELIABILITY.md defects 8 and 11): readers of a blob
 # being overwritten in place must see one whole version, on the runtime path
 # (reader drain) and on the zero-IPC fast path (content seqlock).
@@ -593,6 +599,19 @@ target_link_libraries(bench_same_blob_batching
 target_include_directories(test_concurrent_same_blob PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test
 )
+target_link_libraries(test_cache_shared_reads
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+target_include_directories(test_cache_shared_reads PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+)
 
 # Link test_cte_parallel_overlap_stress - same deps (embedded runtime + CTE
 # core + bdev + threads).
@@ -995,6 +1014,28 @@ set_tests_properties(
 if(CLIO_CTE_ENABLE_POLICY_CACHES)
   add_dependencies(test_concurrent_same_blob clio_cte_core_persist_write_back_runtime)
 endif()
+if(CLIO_CTE_ENABLE_POLICY_CACHES)
+  add_dependencies(test_cache_shared_reads clio_cte_core_persist_write_back_runtime)
+endif()
+# One run per fill mode: with no fill (the write-back default) reads only
+# race writes, flushes and evictions; with fills they also race the copies
+# readers install while holding the blob shared.
+foreach(_csr_name nofill hitfill missfill)
+  if(_csr_name STREQUAL "hitfill")
+    set(_csr_env "CSR_FILL=on_hit_count:2")
+  elseif(_csr_name STREQUAL "missfill")
+    set(_csr_env "CSR_FILL=on_read_miss")
+  else()
+    set(_csr_env "CSR_FILL=none")
+  endif()
+  add_test(NAME cte_cache_shared_reads_${_csr_name}
+      COMMAND test_cache_shared_reads)
+  set_tests_properties(cte_cache_shared_reads_${_csr_name} PROPERTIES
+      TIMEOUT 300
+      LABELS "regression;concurrent;cte"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;${_csr_env}")
+endforeach()
+
 add_test(NAME cte_concurrent_same_blob_flush
     COMMAND test_concurrent_same_blob)
 
@@ -2556,6 +2597,53 @@ set_tests_properties(cfs_persistence PROPERTIES
     TIMEOUT 600
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
     LABELS "unit;cte;cfs;persist;msan_skip")
+
+# Freed extents wait for the WAL that drops them (#1605). Daemon and children
+# are spawned like cfs_persistence's.
+add_executable(test_extent_hold
+    test_extent_hold.cc
+)
+target_include_directories(test_extent_hold PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+)
+target_compile_definitions(test_extent_hold PRIVATE
+    CLIO_RUN_EXE="$<TARGET_FILE:clio_run>"
+    EXTENT_HOLD_TEST_EXE="$<TARGET_FILE:test_extent_hold>")
+target_link_libraries(test_extent_hold
+    clio_cte_core_client
+    clio_cte_core_runtime
+    clio::run::admin_client
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+add_dependencies(test_extent_hold
+    clio_run
+    clio_cte_core_runtime
+    clio_bdev_runtime
+    clio_admin_runtime)
+add_test(NAME cte_extent_hold
+    COMMAND test_extent_hold "[extent_hold]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_tests_properties(cte_extent_hold PROPERTIES
+    RESOURCE_LOCK "clio_runtime"
+    TIMEOUT 600
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+    LABELS "unit;cte;persist;msan_skip")
+
+# Concurrent fsyncs share commit rounds (#1615): the bookkeeping alone.
+add_executable(test_group_commit test_group_commit.cc)
+target_include_directories(test_group_commit PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include
+)
+target_link_libraries(test_group_commit ctp::cxx ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_group_commit
+    COMMAND test_group_commit "[group_commit]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set_tests_properties(cte_group_commit PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;cte")
 
 #------------------------------------------------------------------------------
 # core_shm_cache_writethru: client SHM path + chimod flusher (DESIGN.md)

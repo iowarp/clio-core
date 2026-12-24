@@ -44,8 +44,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -304,6 +306,7 @@ struct WalRecord {
   TxnType type_;
   clio::run::u64 seq_;
   std::vector<char> payload_;
+  int shard_ = -1; /**< replay's index of the shard file it came from */
 };
 
 /**
@@ -325,7 +328,29 @@ class TransactionLog {
  public:
   /** Format marker written as the first 4 bytes of every WAL shard file
    *  created by this (sequence-numbered) record format. */
-  static constexpr uint32_t kWalMagic = 0x57414C33;  // "WAL3"
+  static constexpr uint32_t kWalMagic = 0x57414C34;  // "WAL4"
+
+  /** Magic of the format before WAL4: the same records without the CRC32C
+   *  that now ends each one. Load() reads it; an existing WAL3 shard is
+   *  rewritten as WAL4 before anything is appended to it. */
+  static constexpr uint32_t kWalMagicV3 = 0x57414C33;  // "WAL3"
+
+  /** "WAL" followed by a version digit newer than this build's: refused
+   *  (a newer build wrote it), never read as foreign or appended to. */
+  /**
+   * The format magic a shard file opens with.
+   * @param path shard file
+   * @return the magic, or 0 if the file is missing or shorter than 4 bytes
+   */
+  static uint32_t FileMagic(const std::string &path) {
+    return ReadFileMagic(path);
+  }
+
+  static bool IsNewerMagic(uint32_t magic) {
+    const uint32_t digit = magic & 0xFFu;
+    return (magic >> 8) == (kWalMagic >> 8) && digit > (kWalMagic & 0xFFu) &&
+           digit <= '9';
+  }
 
   /** Magic of the previous format: identical records, except that the raw
    *  PoolQuery in kExtendBlob / kExtendReplica blocks is
@@ -333,6 +358,56 @@ class TransactionLog {
    *  issue #270). Load() reads it and upgrades those payloads; an existing
    *  WAL2 shard is migrated to WAL3 before anything is appended to it. */
   static constexpr uint32_t kWalMagicV2 = 0x57414C32;  // "WAL2"
+
+  /**
+   * Test hook: CLIO_TEST_OLD_FORMAT=1 makes this build write WAL3 like the
+   * builds before WAL4 (new files and snapshot rewrites alike), so a test
+   * can build an older build's store and then upgrade it.
+   * @return true if the hook is set
+   */
+  static bool ForcedWal3() {
+    const char *v = std::getenv("CLIO_TEST_OLD_FORMAT");
+    return v != nullptr && v[0] == '1';
+  }
+
+  /**
+   * CRC32C (Castagnoli) of a buffer, continuing from `crc`.
+   * @param crc the CRC so far (0 to start)
+   * @param data bytes to add
+   * @param n how many
+   * @return the updated CRC
+   */
+  static uint32_t Crc32c(uint32_t crc, const void *data, size_t n) {
+    static const std::array<uint32_t, 256> table = [] {
+      std::array<uint32_t, 256> t{};
+      for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1) ? (c >> 1) ^ 0x82F63B78u : c >> 1;
+        t[i] = c;
+      }
+      return t;
+    }();
+    const auto *p = static_cast<const unsigned char *>(data);
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+  }
+
+  /**
+   * The CRC32C a WAL4 record ends with: over its type, seq, size and payload.
+   * @param type_byte record type
+   * @param seq record sequence number
+   * @param payload record payload
+   * @return the checksum
+   */
+  static uint32_t RecordCrc(uint8_t type_byte, clio::run::u64 seq,
+                            const std::vector<char> &payload) {
+    const uint32_t size = static_cast<uint32_t>(payload.size());
+    uint32_t crc = Crc32c(0, &type_byte, sizeof(type_byte));
+    crc = Crc32c(crc, &seq, sizeof(seq));
+    crc = Crc32c(crc, &size, sizeof(size));
+    return Crc32c(crc, payload.data(), payload.size());
+  }
 
   TransactionLog() = default;
   ~TransactionLog() { Close(); }
@@ -396,14 +471,101 @@ class TransactionLog {
     std::error_code ec;
     const auto sz = fs::file_size(file_path_, ec);
     const bool is_new = ec || sz == 0;
-    if (!is_new && ReadFileMagic(file_path_) == kWalMagicV2) {
-      MigrateLegacyFile();
+    const uint32_t magic = is_new ? 0 : ReadFileMagic(file_path_);
+    if (IsNewerMagic(magic)) {
+      // Written by a newer build: appending in this format would corrupt it
+      // and replaying it is impossible. The shard stays closed and the core
+      // refuses to start (Refused()).
+      refused_ = true;
+      HLOG(kError, "TransactionLog: {} was written by a newer build (format "
+           "WAL{}); this build reads up to WAL{} and refuses it", file_path_,
+           static_cast<char>(magic & 0xFFu), static_cast<char>(kWalMagic & 0xFFu));
+      return;
     }
+    // An older build's shard stays WAL3, which that build can still read,
+    // until a snapshot covers its records and TruncateThrough rewrites it as
+    // WAL4: converting it here would hide every record since the last
+    // snapshot from that build. A WAL2 shard becomes WAL3 (issue #270).
+    if (magic == kWalMagicV2) MigrateLegacyFile();
+    crc_ = is_new ? new_wal4_ && !ForcedWal3() : magic == kWalMagic;
+    if (!is_new) CutBadTail();
     ofs_.open(file_path_, std::ios::binary | std::ios::app);
     OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
-      dirty_ = true;  // the new file's magic (and name) are not durable yet
+      // Sync() covers the file's bytes, not its name in the directory.
+      if (!FsyncParentDir(file_path_)) {
+        HLOG(kError, "TransactionLog: cannot sync the directory of the new "
+             "file {} ({}); a power loss may lose the file", file_path_,
+             std::strerror(errno));
+      }
+    }
+    // Nothing here is known to be durable yet: not a new file's magic and
+    // name, nor the records of a runtime that was killed before its last sync.
+    if (ofs_.is_open()) dirty_ = true;
+  }
+
+  /**
+   * Cut the shard back to its last good record before anything is appended
+   * (#1616). Records appended after a zeroed or torn tail would sit behind a
+   * record no load gets past, and the next restart would drop them all. The
+   * file as it was is copied to <shard>.bad.<offset> first, so nothing is
+   * destroyed, and the cut is reported at error level.
+   */
+  void CutBadTail() {
+    namespace fs = std::filesystem;
+    const uint32_t magic = ReadFileMagic(file_path_);
+    if (magic != kWalMagic && magic != kWalMagicV3) return;
+    LoadResult res = LoadChecked();
+    // Records a killed run left are in the page cache, not known durable:
+    // the next commit round names them (UnsyncedSeqLocked).
+    for (const auto &rec : res.records) {
+      max_logged_seq_ = std::max(max_logged_seq_, rec.seq_);
+    }
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    ReportDropped(res);
+    const std::string kept =
+        file_path_ + ".bad." + std::to_string(res.valid_end);
+    std::error_code copy_ec, cut_ec;
+    fs::copy_file(file_path_, kept, fs::copy_options::overwrite_existing,
+                  copy_ec);
+    PruneBadCopies();
+    fs::resize_file(file_path_, res.valid_end, cut_ec);
+    if (cut_ec) {
+      HLOG(kError,
+           "TransactionLog: could not cut {} to {} bytes ({}); records "
+           "appended now are lost at the next restart",
+           file_path_, res.valid_end, cut_ec.message());
+      return;
+    }
+    FsyncPath(file_path_);
+    HLOG(kError, "TransactionLog: cut {} to {} bytes; the file as it was is {}",
+         file_path_, res.valid_end, copy_ec ? "not kept (copy failed)" : kept);
+  }
+
+  /** How many <shard>.bad.<offset> copies CutBadTail keeps per shard. */
+  static constexpr size_t kMaxBadCopies = 3;
+
+  /** Remove all but the newest kMaxBadCopies copies of this shard's cut
+   *  tails, so repeated cuts cannot fill the disk. */
+  void PruneBadCopies() const {
+    namespace fs = std::filesystem;
+    const fs::path shard(file_path_);
+    const std::string prefix = shard.filename().string() + ".bad.";
+    std::vector<std::pair<fs::file_time_type, fs::path>> copies;
+    std::error_code ec;
+    for (const auto &e : fs::directory_iterator(shard.parent_path(), ec)) {
+      const std::string name = e.path().filename().string();
+      if (name.compare(0, prefix.size(), prefix) != 0) continue;
+      std::error_code tec;
+      copies.emplace_back(fs::last_write_time(e.path(), tec), e.path());
+    }
+    if (copies.size() <= kMaxBadCopies) return;
+    std::sort(copies.begin(), copies.end(),
+              [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (size_t i = kMaxBadCopies; i < copies.size(); ++i) {
+      std::error_code rec;
+      fs::remove(copies[i].second, rec);
     }
   }
 
@@ -423,18 +585,18 @@ class TransactionLog {
   /**
    * Rewrite a WAL2 shard as WAL3 (issue #270), so records appended after it
    * share one format. Load() already upgrades every record it returns; they
-   * are written to a temp file under the current magic and durably renamed
-   * over the shard. On failure the shard is left as it was (and appending
-   * would then mix formats, so the error is loud).
+   * are written to a temp file under the WAL3 magic and durably renamed over
+   * the shard. On failure the shard is left as it was (and appending would
+   * then mix formats, so the error is loud).
    */
   void MigrateLegacyFile() {
     const std::string tmp = file_path_ + ".v3tmp";
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-      uint32_t magic = kWalMagic;
+      uint32_t magic = kWalMagicV3;
       out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
       for (const auto &rec : Load()) {
-        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_, false);
       }
     }
     if (!DurableReplace(tmp, file_path_)) {
@@ -528,17 +690,21 @@ class TransactionLog {
    * @param tmp the file to write
    * @param seq highest seq the snapshot covers
    * @param end bytes of this shard to read (a record boundary)
+   * @param wal4 write WAL4 (else WAL3)
+   * @return false if a write failed (a full volume): the copy is short
    */
-  void WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
-                        clio::run::u64 end) const {
+  bool WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
+                        clio::run::u64 end, bool wal4 = true) const {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    uint32_t magic = kWalMagic;
+    uint32_t magic = wal4 ? kWalMagic : kWalMagicV3;
     out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
     for (const auto &rec : Load(end)) {
       if (rec.seq_ > seq) {
-        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+        WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_, wal4);
       }
     }
+    out.flush();
+    return !out.fail();
   }
 
   /**
@@ -792,6 +958,7 @@ class TransactionLog {
     // for the whole fsync, hundreds of ms with a busy WAL.
     std::lock_guard<std::mutex> sl(sync_mu_);
     int fd = -1;
+    clio::run::u64 target = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (sync_failed_) return false;
@@ -800,6 +967,7 @@ class TransactionLog {
       if (ofs_.fail()) return SyncFailedLocked(true);
       dirty_ = false;  // a record logged from here on sets it again
       fd = sync_fd_;
+      target = max_logged_seq_;
     }
     errno = 0;
 #ifndef _WIN32
@@ -808,10 +976,59 @@ class TransactionLog {
     (void)fd;
     const bool ok = FsyncPath(file_path_);
 #endif
-    if (ok) return true;
     std::lock_guard<std::mutex> lk(mu_);
-    return SyncFailedLocked(false);
+    if (!ok) return SyncFailedLocked(false);
+    synced_seq_ = std::max(synced_seq_, target);
+    return true;
   }
+
+  /**
+   * The newest record of this shard not yet known durable, for a commit
+   * record (#1615). Call with HoldAppends held. WAL3 shards are never cut,
+   * so they report none.
+   * @return its seq, or 0 if every record is durable (or not WAL4)
+   */
+  clio::run::u64 UnsyncedSeqLocked() const {
+    if (!crc_ || max_logged_seq_ <= synced_seq_) return 0;
+    return max_logged_seq_;
+  }
+
+  /** @return true while some record may not be durable: Sync() will fsync. */
+  bool NeedsSync() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ofs_.is_open() && dirty_;
+  }
+
+  /**
+   * Choose the framing a new (empty) shard file gets. The core passes false
+   * while the store still has a shard an older build wrote, so no WAL4 file
+   * appears before a snapshot of this build covers those records.
+   * @param wal4 true for WAL4, false for WAL3
+   */
+  void SetNewFileWal4(bool wal4) {
+    std::lock_guard<std::mutex> lk(mu_);
+    new_wal4_ = wal4;
+  }
+
+  /** @return true if the open file uses WAL4 framing */
+  bool IsWal4() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return crc_;
+  }
+
+  /**
+   * Block appends to this shard (seq assignment and write happen under the
+   * same lock). The core holds every shard's lock while it reads the seq
+   * counter, so every record below the value read is already written.
+   * @return the held lock
+   */
+  std::unique_lock<std::mutex> HoldAppends() {
+    return std::unique_lock<std::mutex>(mu_);
+  }
+
+  /** @return true if the shard's file is a newer build's format, which
+   *  this build neither replays nor appends to */
+  bool Refused() const { return refused_; }
 
   /** @return true once a write or fsync of this log has failed (sticky). */
   bool SyncFailed() {
@@ -888,41 +1105,74 @@ class TransactionLog {
     return ec ? 0 : static_cast<clio::run::u64>(sz);
   }
 
+  /** One shard as read from disk: its good records and where they end. */
+  struct LoadResult {
+    std::vector<WalRecord> records;  /**< every record before the first bad one */
+    clio::run::u64 valid_end = 0;    /**< file offset just past the last good record */
+    clio::run::u64 file_size = 0;    /**< bytes considered (file size, or the limit) */
+    bool foreign = false;            /**< the file does not open with a known magic */
+    bool newer = false;              /**< written by a newer build: refused */
+    std::string why;                 /**< why reading stopped before file_size */
+  };
+
   /**
    * Load every record from the WAL file on disk, each carrying the GLOBAL
    * seq it was written with (see SetSeqCounter). A file that does not open
    * with kWalMagic predates the sequence-numbered format (or is corrupt);
-   * it is not parseable as this format, so it is rejected wholesale with a
-   * log line rather than guessed at record-by-record -- this branch is new,
-   * so no deployed WAL is expected to be in the old, magic-less format.
+   * it is rejected wholesale with a log line. Reading ends at the first
+   * record that is cut short or does not decode; the bytes from there on
+   * are reported at error level, never dropped silently (#1616).
    * @param limit read only the records within the file's first `limit`
    *        bytes (a record boundary; default: the whole file)
+   * @return the records before the first bad one
    */
   std::vector<WalRecord> Load(clio::run::u64 limit = ~clio::run::u64(0)) const {
-    std::vector<WalRecord> entries;
+    LoadResult res = LoadChecked(limit);
+    ReportDropped(res);
+    return std::move(res.records);
+  }
+
+  /**
+   * Read the shard like Load, without logging.
+   * @param limit read only within the file's first `limit` bytes
+   * @return the good records, where they end, and why reading stopped
+   */
+  LoadResult LoadChecked(clio::run::u64 limit = ~clio::run::u64(0)) const {
+    LoadResult res;
+    std::vector<WalRecord> &entries = res.records;
     namespace fs = std::filesystem;
-    if (!fs::exists(file_path_)) return entries;
+    if (!fs::exists(file_path_)) return res;
 
     std::ifstream ifs(file_path_, std::ios::binary);
-    if (!ifs.is_open()) return entries;
+    if (!ifs.is_open()) return res;
     std::error_code size_ec;
     const clio::run::u64 file_size = std::min<clio::run::u64>(
         static_cast<clio::run::u64>(fs::file_size(file_path_, size_ec)),
         limit);
-    if (size_ec) return entries;
+    if (size_ec) return res;
+    res.file_size = file_size;
 
     uint32_t magic = 0;
     ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
     const bool legacy = ifs.good() && magic == kWalMagicV2;
-    if (!ifs.good() || (magic != kWalMagic && !legacy)) {
+    // WAL4 ends every record with a CRC32C; WAL2/WAL3 records carry none.
+    const bool checked = ifs.good() && magic == kWalMagic;
+    if (ifs.good() && IsNewerMagic(magic)) {
+      res.newer = true;
+      res.why = "written by a newer build";
+      return res;
+    }
+    if (!ifs.good() || (!checked && !legacy && magic != kWalMagicV3)) {
       HLOG(kWarning,
            "TransactionLog::Load: '{}' is not a sequence-numbered WAL file "
            "(missing/mismatched format magic) -- ignoring it. Old-format "
            "WALs from before this change are not replayable; wipe the "
            "metadata_log_path to start a fresh log.",
            file_path_);
-      return entries;
+      res.foreign = true;
+      return res;
     }
+    res.valid_end = sizeof(magic);
 
     while (ifs.peek() != EOF &&
            static_cast<clio::run::u64>(ifs.tellg()) < file_size) {
@@ -943,24 +1193,95 @@ class TransactionLog {
       const std::streamoff pos = ifs.tellg();
       if (pos < 0 || static_cast<clio::run::u64>(pos) + payload_size >
                          file_size) {
-        HLOG(kError,
-             "TransactionLog::Load: {} has a record at offset {} claiming {} "
-             "bytes but only {} remain; ignoring it and everything after",
-             file_path_, static_cast<long long>(pos), payload_size,
-             file_size - static_cast<clio::run::u64>(pos < 0 ? 0 : pos));
+        res.why = "a record claims more bytes than the file holds";
         break;
       }
       std::vector<char> payload(payload_size);
       ifs.read(payload.data(), payload_size);
       if (static_cast<uint32_t>(ifs.gcount()) != payload_size) break;
+      if (checked) {
+        uint32_t crc = 0;
+        ifs.read(reinterpret_cast<char *>(&crc), sizeof(crc));
+        if (!ifs.good() || static_cast<clio::run::u64>(ifs.tellg()) >
+                               file_size) {
+          break;  // cut short: reported below
+        }
+        if (crc != RecordCrc(type_byte, seq, payload)) {
+          res.why = "a record fails its checksum (type " +
+                    std::to_string(type_byte) + ", seq " +
+                    std::to_string(seq) + ")";
+          break;
+        }
+      }
 
       if (legacy) {
         payload = UpgradeLegacyPayload(static_cast<TxnType>(type_byte), payload);
       }
+      // A zeroed or garbage tail (a power loss can leave the file's size
+      // without its bytes) parses as records that do not decode. The shard
+      // ends at the first one: nothing after it can be trusted (#1616).
+      if (!Decodes(static_cast<TxnType>(type_byte), payload)) {
+        res.why = "a record does not decode (type " +
+                  std::to_string(type_byte) + ", seq " + std::to_string(seq) +
+                  ", " + std::to_string(payload_size) + " bytes)";
+        break;
+      }
       entries.push_back(
           WalRecord{static_cast<TxnType>(type_byte), seq, std::move(payload)});
+      res.valid_end = static_cast<clio::run::u64>(ifs.tellg());
     }
-    return entries;
+    if (res.valid_end < file_size && res.why.empty()) {
+      res.why = "a record header is cut short";
+    }
+    return res;
+  }
+
+  /**
+   * Log, at error level, the part of a shard a load could not use.
+   * @param res the result of LoadChecked on this shard
+   */
+  void ReportDropped(const LoadResult &res) const {
+    if (res.foreign || res.valid_end >= res.file_size) return;
+    HLOG(kError,
+         "TransactionLog: {}: {} at offset {}; kept {} records, dropped the "
+         "last {} bytes",
+         file_path_, res.why, res.valid_end, res.records.size(),
+         res.file_size - res.valid_end);
+  }
+
+  /**
+   * Whether a record's payload decodes as its type. Types this build does
+   * not know are accepted (replay skips them), so a newer build's record
+   * types do not end an older build's shard.
+   * @param type the record's type byte
+   * @param p the record's payload
+   * @return false if the payload is too short or inconsistent for the type
+   */
+  static bool Decodes(TxnType type, const std::vector<char> &p) {
+    try {
+      switch (type) {
+        case TxnType::kCreateNewBlob: DeserializeCreateNewBlob(p); break;
+        case TxnType::kExtendBlob: DeserializeExtendBlob(p); break;
+        case TxnType::kClearBlob: DeserializeClearBlob(p); break;
+        case TxnType::kDelBlob: DeserializeDelBlob(p); break;
+        case TxnType::kCreateTag:
+        case TxnType::kBindName:
+        case TxnType::kUnbindName: DeserializeCreateTag(p); break;
+        case TxnType::kDelTag: DeserializeDelTag(p); break;
+        case TxnType::kSetBlobTransform: DeserializeSetBlobTransform(p); break;
+        case TxnType::kExtendReplica: DeserializeExtendReplica(p); break;
+        case TxnType::kSetBlobDroppable: DeserializeSetBlobDroppable(p); break;
+        case TxnType::kSetTagIdentity: DeserializeSetTagIdentity(p); break;
+        case TxnType::kSetTagXattr:
+        case TxnType::kDelTagXattr: DeserializeTagXattr(p); break;
+        case TxnType::kExtendBlobTail: DeserializeExtendBlobTail(p); break;
+        case TxnType::kNameVersion: DeserializeNameVersion(p); break;
+        default: break;
+      }
+    } catch (const std::exception &) {
+      return false;
+    }
+    return true;
   }
 
   /** Truncate the WAL file (called after a full snapshot compaction). The
@@ -993,21 +1314,65 @@ class TransactionLog {
       end = Size();
     }
     const std::string tmp = file_path_ + ".tmp";
-    WriteKeptRecords(tmp, seq, end);
+    bool kept_ok = WriteKeptRecords(tmp, seq, end);
     std::lock_guard<std::mutex> lk(mu_);
     const bool was_open = ofs_.is_open();
     if (was_open) ofs_.flush();
-    const bool tail_ok = CopyTail(tmp, end);
+    // A record that did not reach the file is lost, and the reopen below
+    // clears the stream's error: note it, or a later Sync() would succeed.
+    if (was_open && ofs_.fail()) SyncFailedLocked(true);
+    // The rewrite is WAL4. Bytes appended to a WAL3 shard since the first
+    // phase are WAL3 records and cannot be copied raw: filter the whole
+    // shard again here instead (once per shard, at its first snapshot).
+    const bool to_wal4 = !ForcedWal3();
+    const bool legacy = ReadFileMagic(file_path_) != kWalMagic;
+    if (legacy || !to_wal4) {
+      kept_ok = WriteKeptRecords(tmp, seq, Size(), to_wal4);
+    }
+    const bool tail_ok =
+        kept_ok && (legacy || !to_wal4 || CopyTail(tmp, end));
     if (was_open) ofs_.close();
     CloseSyncFd();
     if (!tail_ok || !DurableReplace(tmp, file_path_)) {
       HLOG(kError, "TransactionLog: could not rewrite {}; keeping it whole",
            file_path_);
+    } else if (to_wal4) {
+      crc_ = true;
+      new_wal4_ = true;
     }
     // A deactivated shard (volatile core) stays closed.
     if (was_open) {
       ofs_.open(file_path_, std::ios::binary | std::ios::app);
       OpenSyncFd();
+    }
+  }
+
+  /**
+   * Rewrite the shard keeping only records below `cut`: after a reboot,
+   * the records no commit record (CommitLog) covers are dropped from the
+   * file, so a later restart on the same boot cannot replay them. The
+   * shard must not be open.
+   * @param cut first seq to drop
+   */
+  void KeepBelow(clio::run::u64 cut) {
+    std::lock_guard<std::mutex> sl(sync_mu_);
+    const std::string tmp = file_path_ + ".tmp";
+    bool written = false;
+    {
+      std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+      uint32_t magic = kWalMagic;
+      out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+      for (const auto &rec : Load()) {
+        if (rec.seq_ < cut) {
+          WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
+        }
+      }
+      out.flush();
+      written = !out.fail();
+    }
+    if (!written || !DurableReplace(tmp, file_path_)) {
+      HLOG(kError, "TransactionLog: could not drop the uncommitted records "
+           "of {}", file_path_);
     }
   }
 
@@ -1207,6 +1572,19 @@ class TransactionLog {
   /** Records were written since the last successful Sync() (guarded by
    *  mu_). Set conservatively: a failed or skipped durable rewrite keeps it. */
   bool dirty_ = false;
+  bool refused_ = false;  /**< the file is a newer build's format */
+  /** Framing of the open file: true = WAL4 (records end with a CRC32C),
+   *  false = WAL3, kept for a store an older build wrote until a snapshot
+   *  rewrites the shard (see SetNewFileWal4). */
+  bool crc_ = true;
+  /** Framing a new (empty) file gets: false while the store still has WAL3
+   *  shards that no snapshot of this build has rewritten. */
+  bool new_wal4_ = true;
+  /** Highest seq written to the shard (by this process, or found in it at
+   *  open). */
+  clio::run::u64 max_logged_seq_ = 0;
+  /** Every record up to this seq is durable (a Sync() covered it). */
+  clio::run::u64 synced_seq_ = 0;
   /** A write or fsync of this log failed; Sync() fails from then on
    *  (guarded by mu_). */
   bool sync_failed_ = false;
@@ -1243,8 +1621,11 @@ class TransactionLog {
 
   /** Write the format magic as the first bytes of the (empty) file. */
   void WriteMagic() {
-    uint32_t magic = kWalMagic;
+    uint32_t magic = crc_ ? kWalMagic : kWalMagicV3;
     ofs_.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    // Out of the stream buffer at once: the store's framing is read from
+    // the files' magics (FileMagic), also before any record is logged.
+    ofs_.flush();
   }
 
   /**
@@ -1265,23 +1646,31 @@ class TransactionLog {
    */
   void WriteRecord(TxnType type, const std::vector<char> &payload) {
     if (!ofs_.is_open()) return;
-    WriteRecordTo(ofs_, type, NextSeq(), payload);
+    const clio::run::u64 seq = NextSeq();
+    WriteRecordTo(ofs_, type, seq, payload, crc_);
     ofs_.flush();
     dirty_ = true;
+    max_logged_seq_ = std::max(max_logged_seq_, seq);
   }
 
-  /** Serialize one record [u8 type][u64 seq][u32 size][payload] to `out`. */
+  /** Serialize one WAL4 record [u8 type][u64 seq][u32 size][payload]
+   *  [u32 crc32c of everything before it] to `out`. */
   static void WriteRecordTo(std::ofstream &out, TxnType type,
                             clio::run::u64 seq,
-                            const std::vector<char> &payload) {
+                            const std::vector<char> &payload,
+                            bool crc = true) {
     uint8_t type_byte = static_cast<uint8_t>(type);
     uint32_t payload_size = static_cast<uint32_t>(payload.size());
+    const bool with_crc = crc;
+    const uint32_t crc32 = with_crc ? RecordCrc(type_byte, seq, payload) : 0;
     out.write(reinterpret_cast<const char *>(&type_byte), sizeof(type_byte));
     out.write(reinterpret_cast<const char *>(&seq), sizeof(seq));
     out.write(reinterpret_cast<const char *>(&payload_size),
               sizeof(payload_size));
     out.write(payload.data(), payload_size);
+    if (with_crc) out.write(reinterpret_cast<const char *>(&crc32), sizeof(crc32));
   }
+
 
   // ---- Serialization primitives ----
   static void WriteU32(std::vector<char> &buf, clio::run::u32 val) {

@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -180,6 +181,13 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   if ((flags & O_TRUNC) != 0 && t->created_ == 0) {
     auto tr = AsyncTruncate(path, 0, t->tag_packed_);
     tr.Wait();
+    if (tr->GetReturnCode() != 0) {
+      // The file still has its old bytes: this open did not empty it.
+      auto c = AsyncClose(t->handle_);
+      c.Wait();
+      errno = TaskErrno(tr->GetReturnCode());
+      return -1;
+    }
     size = 0;
   }
   std::lock_guard<std::mutex> g(fd_mu_);
@@ -340,7 +348,8 @@ bool Client::FsyncDeferred() {
 }
 
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
-                           clio::run::u64 *liveness_change_ns) {
+                           clio::run::u64 *liveness_change_ns,
+                           std::vector<clio::run::u64> *dropped) {
   if (lost_node != nullptr) *lost_node = false;
   if (liveness_change_ns != nullptr) *liveness_change_ns = 0;
   if (FsyncDeferred()) return 0;
@@ -374,6 +383,10 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   }
   // rc != 0 here is the lost-node code: the live containers synced.
   if (lost_node != nullptr) *lost_node = rc != 0;
+  if (dropped != nullptr) {
+    dropped->insert(dropped->end(), fut->dropped_ids_.begin(),
+                    fut->dropped_ids_.end());
+  }
   if (liveness_change_ns != nullptr) {
     const clio::run::u64 age = fut->liveness_age_ns_;
     const clio::run::u64 now = SteadyNowNs();
@@ -382,25 +395,32 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   return 0;
 }
 
+/**
+ * Test hook (#1690): CLIO_TEST_FSYNC_GAP_MS holds every fsync that long
+ * between its two steps, the size and the data, so that a power loss can be
+ * made to fall there. Unset: one cached getenv.
+ */
+static void TestFsyncGap() {
+  static const int ms = [] {
+    const char *e = std::getenv("CLIO_TEST_FSYNC_GAP_MS");
+    return e == nullptr ? 0 : std::atoi(e);
+  }();
+  if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 int Client::SyncFileSize(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   const clio::run::u64 packed = FsPack(tag);
   if (!FsIdHasHome(packed)) return 0;
-  auto f = CLIO_HFS_CLIENT->Stream()->AsyncSizeOp(
-      tag, FsIdHome(packed), clio::cte::stream::StreamSizeOp::kSync);
+  // Retried at the inode's successor if its home dies meanwhile; a node that
+  // stays unreachable is a failure: nobody can say the size is stored.
+  auto f = CLIO_HFS_CLIENT->AsyncSyncSize(packed);
   f.Wait();
   const clio::run::u32 rc = f->GetReturnCode();
   if (rc == 0) return 0;
-  if (clio::cte::core::IsNodeLostRc(rc)) {
-    // The home died: a size it logged is in its log (replayed when it
-    // restarts); sizes set since then are logged by its successor.
-    HLOG(kWarning, "fsync of the size of {}.{}: its home is down",
-         tag.major_, tag.minor_);
-    return 0;
-  }
   HLOG(kError, "fsync of the size of {}.{} failed (rc {})", tag.major_,
        tag.minor_, rc);
-  return -EIO;
+  return rc == ENOSPC ? -ENOSPC : -EIO;
 }
 
 clio::cte::core::TagId Client::TagOfPath(const std::string &path,
@@ -450,6 +470,25 @@ bool UnsyncedTake(const clio::cte::core::TagId &tag,
   *opened_ns = it->second;
   Unsynced().erase(it);
   return true;
+}
+
+/**
+ * Take the drops of a file's acknowledged writes this process has not
+ * reported yet (SyncTagTask::dropped_ids_).
+ * @param tag the file's tag
+ * @param ids what the sync brought
+ * @return true if one of them is new
+ */
+bool DropsTake(const clio::cte::core::TagId &tag,
+               const std::vector<clio::run::u64> &ids) {
+  if (ids.empty()) return false;
+  static std::mutex mu;
+  static std::unordered_map<clio::run::u64, std::set<clio::run::u64>> known;
+  std::lock_guard<std::mutex> g(mu);
+  auto &seen = known[PackTag(tag)];
+  bool fresh = false;
+  for (const clio::run::u64 id : ids) fresh |= seen.insert(id).second;
+  return fresh;
 }
 }  // namespace
 
@@ -590,7 +629,8 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
   const bool unsynced = UnsyncedTake(tag, &opened_ns);
   bool lost_node = false;
   clio::run::u64 liveness_ns = 0;
-  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns);
+  std::vector<clio::run::u64> dropped;
+  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns, &dropped);
   if (rc != 0) return rc;
   if (unsynced && lost_node) {
     // The sync met a node that is down, but not WHEN it went down: a node
@@ -601,11 +641,13 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
     // the node) and judge the window by that time below.
     bool lost_again = false;
     clio::run::u64 again_ns = 0;
-    rc = SyncTagDurable(tag, &lost_again, &again_ns);
+    rc = SyncTagDurable(tag, &lost_again, &again_ns, &dropped);
     if (rc != 0) return rc;
     lost_node = lost_again;
     liveness_ns = std::max(liveness_ns, again_ns);
   }
+  // Whatever the window says: these bytes were acknowledged and are gone.
+  const bool newly_dropped = DropsTake(tag, dropped);
   // The live containers synced. A container whose node is down answers with
   // the lost-node code; once the cluster declares the node dead the sync
   // routes around it and succeeds. Either way, bytes written since the last
@@ -623,6 +665,13 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
     if (peer_lost != nullptr) *peer_lost = true;
     return -EIO;
   }
+  if (newly_dropped) {
+    HLOG(kError, "clio-fs: fsync of tag {}.{}: a write buffered by a node that "
+         "was cut off was dropped for a newer one; reporting EIO (#1592)",
+         tag.major_, tag.minor_);
+    if (peer_lost != nullptr) *peer_lost = true;
+    return -EIO;
+  }
   if (lost_node) {
     HLOG(kWarning, "clio-fs: fsync of tag {}.{}: a container's node is down; "
          "the file had no unsynced writes", tag.major_, tag.minor_);
@@ -632,11 +681,20 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
 
 int Client::SyncDurable(const clio::cte::core::TagId &tag,
                         const std::string &dir, bool *peer_lost) {
+  // The size first. If its home dies before the record is stored, the
+  // successor answers from an older record; the sync of the data after it
+  // then finds a node that died since the write and reports that.
+  if (!FsyncDeferred()) {
+    const int src = SyncFileSize(tag);
+    if (src != 0) {
+      if (peer_lost != nullptr) *peer_lost = true;  // not lost: tried again
+      return src;
+    }
+    TestFsyncGap();
+  }
   int rc = SyncTagWindow(tag, peer_lost);
   if (rc != 0) return rc;
   if (FsyncDeferred()) return 0;
-  rc = SyncFileSize(tag);
-  if (rc != 0) return rc;
   // No SyncMeta broadcast (it was SyncTag of each container's system tag).
   // What it covered is already durable here:
   // - the id reservation is a tag xattr: its WAL record reaches the kernel
@@ -647,7 +705,7 @@ int Client::SyncDurable(const clio::cte::core::TagId &tag,
   //   (ba1e2ce4a), inode records are xattrs replicated before the ack;
   // - the orphan list is written by a drain tick that SyncMeta never forced;
   //   it only bounds storage leaked by a crash.
-  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true));
+  return SyncTagWindow(TagOfPath(dir, /*want_dir=*/true), peer_lost);
 }
 
 int Client::SyncMetaDurable() {

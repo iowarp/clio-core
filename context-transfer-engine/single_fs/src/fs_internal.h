@@ -70,6 +70,11 @@ struct Fs::InodeEnt {
   /** Fs::data_ops_ after this file's last write: its data is durable once
    *  a data sync that started at or after it succeeded (data_synced_). */
   u64 data_seq = 0;
+  /** How often a replaced runtime may have taken unsynced data of this file
+   *  with it (#1598). Each open handle hears of each loss once, at its next
+   *  fsync or close, as with the kernel's own writeback errors. */
+  u64 lost_seq = 0;
+  bool lost_reported = false;  ///< some handle heard of the latest loss
 };
 
 /** A file's page set stops being kept past this many pages (64 GiB). */

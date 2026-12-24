@@ -336,5 +336,47 @@ TEST_CASE("CLIO_IPC AllocateBuffer documentation examples",
   }
 }
 
+TEST_CASE("CLIO_IPC AcquireScratchBuffer reuse rules",
+          "[ipc][allocate_buffer][scratch]") {
+  REQUIRE(initialize_clio());
+  auto* ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+
+  // A released buffer comes back to the same thread, and it is big enough
+  // for a larger request up to the cap (it is re-allocated if not).
+  ctp::ipc::FullPtr<char> a = ipc->AcquireScratchBuffer(47008);
+  REQUIRE_FALSE(a.IsNull());
+  memset(a.ptr_, 0x5A, 47008);
+  ipc->ReleaseScratchBuffer(a, true);
+  ctp::ipc::FullPtr<char> b = ipc->AcquireScratchBuffer(1000);
+  REQUIRE(b.ptr_ == a.ptr_);
+
+  // A second request while the buffer is out gets its own allocation.
+  ctp::ipc::FullPtr<char> c = ipc->AcquireScratchBuffer(1000);
+  REQUIRE_FALSE(c.IsNull());
+  REQUIRE(c.ptr_ != b.ptr_);
+  ipc->ReleaseScratchBuffer(c, true);
+  ipc->ReleaseScratchBuffer(b, true);
+
+  // A buffer whose task was not seen to complete is never handed out again.
+  ctp::ipc::FullPtr<char> d = ipc->AcquireScratchBuffer(1000);
+  REQUIRE(d.ptr_ == a.ptr_);
+  ipc->ReleaseScratchBuffer(d, false);
+  ctp::ipc::FullPtr<char> e = ipc->AcquireScratchBuffer(1000);
+  REQUIRE_FALSE(e.IsNull());
+  REQUIRE(e.ptr_ != a.ptr_);
+  ipc->ReleaseScratchBuffer(e, true);
+
+  // Past the cap: a plain allocation, freed on release.
+  const size_t big = clio::run::IpcManager::kMaxScratchBuffer + 1;
+  ctp::ipc::FullPtr<char> f = ipc->AcquireScratchBuffer(big);
+  REQUIRE_FALSE(f.IsNull());
+  memset(f.ptr_, 0x11, big);
+  ipc->ReleaseScratchBuffer(f, true);
+  ctp::ipc::FullPtr<char> g = ipc->AcquireScratchBuffer(1000);
+  REQUIRE(g.ptr_ == e.ptr_);
+  ipc->ReleaseScratchBuffer(g, true);
+}
+
 // Main function to run all tests
 SIMPLE_TEST_MAIN()

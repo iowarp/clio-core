@@ -91,6 +91,7 @@ compose:
     next_persistent: "561.0"            # replication -> persistent core;
                                         #   omit for a volatile-only cache
     fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill_max_size: 64K                  # larger blobs are never filled; 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
     flush_fill_pct: 80
@@ -120,8 +121,18 @@ malformed value is logged and leaves that key at its default.</p>
   <code>on_hit_count:2</code>, so one pass over data larger than the cache does
   not displace the working set; N of 0 is treated as 1).
   <code>on_read_miss</code> fills on every miss; <code>none</code> never fills,
-  so the volatile core holds only written data. Miss counts are kept for up to
-  2<sup>20</sup> blobs, then reset.</dd>
+  so the volatile core holds only written data. A fill reads the whole blob
+  from persistent and writes it to the volatile core; one reader of a blob
+  fills it while the others keep reading from persistent. Miss counts are
+  kept for up to 2<sup>20</sup> blobs, then reset.</dd>
+  <dt><code>fill_max_size</code></dt>
+  <dd>Blobs larger than this are never filled (default <code>64K</code>;
+  <code>0</code> = no limit). Small blobs, such as small files, are kept in
+  the volatile core for their re-reads. A large blob read in small pieces by
+  many readers, such as a 1 MiB file page under ior-hard, is read from
+  persistent instead: a fill would re-read the whole page to serve one piece,
+  and its re-reads are served by the page cache in front of the persistent
+  tier's file.</dd>
   <dt><code>evict</code></dt>
   <dd><code>lru</code> (default) or <code>lfu</code>. The value is parsed and
   stored, but the eviction code orders victims by last access time only, so
@@ -130,11 +141,14 @@ malformed value is logged and leaves that key at its default.</p>
   <dd>Period of the background flush of every dirty copy on the container.
   Default 10000. 0 turns the periodic flush off.</dd>
   <dt><code>flush_fill_pct</code></dt>
-  <dd>Start a flush as soon as the volatile core is at least this full
-  (percent of its capacity) and holds unflushed data, without waiting for the
-  period. Flushed copies are clean, and clean copies are what a full cache can
-  drop. Default 80; 0 disables it; values above 100 are clamped to 100. The
-  fill level is asked for at most once every 10 ms.</dd>
+  <dd>Start a flush as soon as dirty copies fill at least this much of the
+  volatile core (percent of its capacity), without waiting for the period.
+  Flushed copies are clean, and clean copies are what a full cache can drop.
+  Clean copies do not count toward the level: a flush cannot free them, and a
+  core full of clean copies (after a large write, or reads) would otherwise
+  start a flush every check. A put that finds the core full with nothing clean
+  to drop starts one regardless. Default 80; 0 disables it; values above 100
+  are clamped to 100. The level is checked at most once every 10 ms.</dd>
   <dt><code>flush_dirty_mb</code></dt>
   <dd>Continuous flushing: start a flush whenever this many MiB of new dirty
   data were written since the last one started, so flushing keeps pace with
@@ -233,8 +247,9 @@ ranges, never whole blobs.</p>
   FlushData task on each container flushes all its dirty copies.</li>
   <li><strong>Continuous</strong>: after <code>flush_dirty_mb</code> MiB of
   new dirty data.</li>
-  <li><strong>Fill level</strong>: when the volatile core is
-  <code>flush_fill_pct</code> percent full and something is unflushed. At most
+  <li><strong>Fill level</strong>: when dirty copies fill
+  <code>flush_fill_pct</code> percent of the volatile core, or a put finds it
+  full with nothing clean to drop. At most
   one continuous or fill-level flush is pending at a time.</li>
   <li><strong>fsync</strong>: SyncTag, below.</li>
   <li><strong>Eviction</strong>: a dirty copy is flushed before it is

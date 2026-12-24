@@ -430,8 +430,11 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
                              MetaCtx(asked_volatile), flags,
                              clio::run::PoolQuery::Dynamic());
   CLIO_CO_AWAIT(p);
-  if (p->GetReturnCode() != 0 && !asked_volatile) {
-    // No non-volatile tier accepts it: keep it in RAM (lost on restart).
+  if (p->GetReturnCode() != 0 && !asked_volatile && !persistent_volume_) {
+    // A volume configured volatile: keep it in RAM (lost on restart, as the
+    // whole namespace is). Not on a persistent volume: a block acknowledged
+    // from RAM is lost on restart and no fsync covers it, so the change
+    // fails ENOSPC there, as on ext4 (#1622).
     p = cte_.AsyncPutBlob(tag, TableBlockName(k), 0, blob.bytes_.size(),
                           blob.bytes_.data(), -1.0f, MetaCtx(true), flags,
                           clio::run::PoolQuery::Dynamic());

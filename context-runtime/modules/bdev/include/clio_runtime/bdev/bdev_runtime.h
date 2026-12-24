@@ -91,6 +91,12 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
 
+  /**
+   * List the blocks a container holds (Method::kListHeld).
+   * @param task names the container; receives its blocks
+   */
+  clio::run::TaskResume ListHeld(clio::run::shared_ptr<ListHeldTask> &task);
+
   clio::run::TaskResume Update(clio::run::shared_ptr<UpdateTask> &task);
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);
   clio::run::TaskResume Destroy(clio::run::shared_ptr<DestroyTask> &task);

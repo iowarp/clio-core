@@ -62,6 +62,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -74,6 +75,8 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <utility>
+#include <vector>
 
 #include "clio_runtime/admin.h"
 #include "clio_runtime/admin/admin_client.h"
@@ -204,6 +207,16 @@ inline bool UseLocalZmqIpc() {
 inline std::string LocalZmqIpcPath(u32 port) {
   return ctp::SystemInfo::GetMemfdPath(
       "clio_zmq_" + std::to_string(port + 3) + ".ipc");
+}
+
+/**
+ * Whether a client's control path to its local runtime is the unix
+ * SocketTransport (as ClientInit builds it) rather than a ZMQ DEALER.
+ * @param mode the client's IPC mode
+ * @return true for IPC mode, and for every local mode where UseLocalZmqIpc
+ */
+inline bool ControlUsesSocket(IpcMode mode) {
+  return mode == IpcMode::kIpc || UseLocalZmqIpc();
 }
 
 }  // namespace
@@ -842,8 +855,9 @@ void IpcManager::ClientFinalize() {
 #if CTP_IS_HOST
   if (shm_recv_running_.load()) {
     shm_recv_running_.store(false);
-    // Wake it if parked so the join is prompt (see StopShmServerRecvThread).
-    shm_out_server_.SignalConsumerIfParked();
+    // Wake it if parked, and end a wait for the rest of an answer, so the
+    // join is prompt (see StopShmServerRecvThread).
+    shm_out_server_.StopConsumer();
     if (shm_recv_thread_.joinable()) {
       shm_recv_thread_.join();
     }
@@ -1039,6 +1053,49 @@ void IpcManager::AwakenWorker(TaskLane *lane, bool force) {
   }
 }
 
+namespace {
+
+/**
+ * Frees the IpcManagerTls values a thread created when the thread exits
+ * (#1663). Each holds an EventManager with an epoll fd and a signalfd on
+ * Linux; the TLS key has no destructor (SystemInfo::CreateTls takes none,
+ * and Windows TlsAlloc has no callback), so a client that started and
+ * retired threads -- libfuse retires idle workers -- leaked two fds per
+ * thread until EMFILE. A C++ thread_local destructor runs at thread exit on
+ * every platform.
+ */
+struct IpcTlsReaper {
+  /** The (key, value) pairs this thread created. */
+  std::vector<std::pair<ctp::ThreadLocalKey *, IpcManagerTls *>> owned_;
+
+  ~IpcTlsReaper();
+};
+
+/** Set once this thread's reaper ran: later values are not registered. */
+thread_local bool g_ipc_tls_reaped = false;
+
+/**
+ * This thread's reaper.
+ * @return the reaper, or nullptr once it has been destroyed
+ */
+IpcTlsReaper *ThisThreadReaper() {
+  if (g_ipc_tls_reaped) return nullptr;
+  thread_local IpcTlsReaper reaper;
+  return &reaper;
+}
+
+IpcTlsReaper::~IpcTlsReaper() {
+  g_ipc_tls_reaped = true;
+  for (auto &kv : owned_) {
+    // Clear the slot first: anything that asks for this thread's state
+    // later in its teardown gets a fresh one, never a freed pointer.
+    CTP_THREAD_MODEL->SetTls<IpcManagerTls>(*kv.first, nullptr);
+    delete kv.second;
+  }
+}
+
+}  // namespace
+
 IpcManagerTls *IpcManager::GetTls() {
   // One-time key registration (double-checked under the mutex). The key is
   // process-wide; the per-thread value below is what differs per thread.
@@ -1055,6 +1112,9 @@ IpcManagerTls *IpcManager::GetTls() {
   if (tls == nullptr) {
     tls = new IpcManagerTls();
     CTP_THREAD_MODEL->SetTls(ipc_tls_key_, tls);
+    if (IpcTlsReaper *reaper = ThisThreadReaper()) {
+      reaper->owned_.emplace_back(&ipc_tls_key_, tls);
+    }
   }
   return tls;
 }
@@ -1723,48 +1783,16 @@ retry_attempt:
     }
     HLOG(kWarning, "Attempt {} timed out after {}s; recreating DEALER",
          attempt_idx, per_attempt);
-    if (ipc_mode_ == IpcMode::kTcp) {
-      auto *config = CLIO_CONFIG_MANAGER;
+    // A unix SocketTransport, unlike a ZMQ DEALER, never reconnects by
+    // itself: one to a runtime that went away fails every send (EPIPE).
+    if (ipc_mode_ == IpcMode::kTcp || ControlUsesSocket(ipc_mode_)) {
       // Effective port: a fallback client recreates its DEALER to the MAIN port.
-      u32 port = GetEffectivePort();
-      if (zmq_recv_running_.load()) {
-        zmq_recv_running_.store(false);
-        if (zmq_recv_thread_.joinable()) zmq_recv_thread_.join();
-      }
-      zmq_transport_.reset();
-      {
-        std::lock_guard<std::mutex> lock(pending_futures_mutex_);
-        pending_zmq_futures_.clear();
-        pending_response_archives_.clear();
-      }
-      try {
-        if (UseLocalZmqIpc()) {
-          // Mirror ClientInit: on macOS the local control path uses the unix
-          // SocketTransport (not ZMQ), so recreate it the same way (issue #482).
-          ctp::SystemInfo::EnsureMemfdDir();
-          std::string ipc_path = ctp::SystemInfo::GetMemfdPath(
-              "clio_" + std::to_string(port) + ".ipc");
-          zmq_transport_ = ctp::lbm::TransportFactory::Get(
-              ipc_path, ctp::lbm::TransportType::kSocket,
-              ctp::lbm::TransportMode::kClient, "ipc", 0);
-        } else {
-          zmq_transport_ = ctp::lbm::TransportFactory::Get(
-              config->GetServerAddr(), ctp::lbm::TransportType::kZeroMq,
-              ctp::lbm::TransportMode::kClient, "tcp", port + 3);
-        }
-      } catch (const std::exception &e) {
-        HLOG(kError, "WaitForLocalServer: DEALER recreate failed: {}",
-             e.what());
-        return false;
-      }
-      zmq_recv_running_.store(true);
-      zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
+      if (!RebuildControlTransport(GetEffectivePort())) return false;
     }
     goto retry_attempt;
   }
 
   if (task->response_ == 0) {
-    client_generation_ = task->server_generation_;
     worker_queues_off_ = task->worker_queues_off_;
     worker_tids_.assign(task->worker_tids_,
                         task->worker_tids_ + task->num_worker_tids_);
@@ -1777,8 +1805,12 @@ retry_attempt:
     // process that created the pool.
     metadata_dir_off_ = task->metadata_dir_off_;
     if (task->server_pid_ > 0) {
+      runtime_seen_ticks_ = ctp::SystemInfo::GetBootTicks();
       runtime_pid_ = static_cast<int>(task->server_pid_);
     }
+    // After the pid: HeartbeatThread relies on it.
+    client_generation_.store(task->server_generation_,
+                             std::memory_order_release);
     // issue #807: learn how many inbound SHM rings to shard requests across.
     if (task->shm_in_shards_ >= 1) {
       shm_in_shards_ = task->shm_in_shards_;
@@ -1786,7 +1818,7 @@ retry_attempt:
     HLOG(kInfo,
          "Successfully connected to runtime (generation={}, server_pid={}, "
          "shm_in_shards={})",
-         client_generation_, runtime_pid_, shm_in_shards_);
+         client_generation_.load(), runtime_pid_, shm_in_shards_);
 
     // Client-side GPU queue init was for the cpu2gpu / gpu2gpu queues
     // of the GPU runtime. With the runtime gone, kernels submit
@@ -2233,6 +2265,43 @@ u64 IpcManager::NsSincePong(u64 node_id) const {
   return now > last ? now - last : 0;
 }
 
+double IpcManager::ProbeSilenceSec() {
+  static const double v = [] {
+    const char *e = std::getenv("CLIO_PROBE_SILENCE_S");
+    const double d = e != nullptr ? std::strtod(e, nullptr) : 0.0;
+    return d > 0.0 ? d : 30.0;
+  }();
+  return v;
+}
+
+/** Controls of the #1592 tests, CLIO_TEST_PEER_LEASE: "off": assume no peer
+ *  ever gives this node up; "pings": an answered ping alone proves it. */
+static std::string TestPeerLease() {
+  const char *e = std::getenv("CLIO_TEST_PEER_LEASE");
+  return e != nullptr ? e : "";
+}
+
+void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  u64 v[3] = {0, PeerLease::kUnknown, 0};
+  for (u64 &x : v) {
+    char *end = nullptr;
+    const u64 n = std::strtoull(text, &end, 10);
+    if (end == text) break;
+    x = n;
+    text = end;
+  }
+  static const std::string test = TestPeerLease();
+  if (test == "off") return;
+  if (test == "pings") v[1] = 0;
+  if (!peer_lease_.Renew(peer, v[0], v[1], v[2])) {
+    HLOG_EVERY_N(kError, 120, "control channel: node {} declares a silent "
+         "peer dead after {} ms, this node after {} ms (0: an older build). "
+         "CLIO_PROBE_SILENCE_S must be the same on every node", node,
+         v[2] / 1e6, ProbeSilenceSec() * 1e3);
+  }
+}
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2246,7 +2315,9 @@ void IpcManager::StopControlChannel() {
 
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
-  // traffic. Frames: ping = "P<node_id>", pong = "Q<node_id>".
+  // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
+  // <that time> <ns since the sender had a pong from the receiver> <its
+  // silence limit in ns>".
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2268,6 +2339,9 @@ void IpcManager::ControlChannelLoop() {
   }
   const u64 self = GetNodeId();
   std::vector<std::pair<u64, void *>> dealers;
+  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
+  static const bool keep_pings =  // test hook: the partition hook spares them
+      std::getenv("CLIO_TEST_PARTITION_KEEP_PINGS") != nullptr;
   auto now_ns = [] {
     return static_cast<u64>(
         std::chrono::steady_clock::now().time_since_epoch().count());
@@ -2291,13 +2365,20 @@ void IpcManager::ControlChannelLoop() {
         zmq_connect(d, p.second.c_str());
         dealers.emplace_back(p.first, d);
       }
+      if (!GetNodeIds().empty()) {
+        peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers.size(),
+                          silence);
+      }
     }
     const u64 t = now_ns();
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
-      const std::string ping = "P" + std::to_string(self);
+      const std::string ping =
+          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
       for (auto &d : dealers) {
-        if (Run2RunTestPartitioned(static_cast<u32>(d.first))) continue;
+        if (!keep_pings && Run2RunTestPartitioned(static_cast<u32>(d.first))) {
+          continue;
+        }
         zmq_send(d.second, ping.data(), ping.size(), ZMQ_DONTWAIT);
       }
     }
@@ -2317,21 +2398,31 @@ void IpcManager::ControlChannelLoop() {
         int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
         if (n <= 1 || buf[0] != 'P') continue;
         buf[n] = '\0';
-        const u64 from = std::strtoull(buf + 1, nullptr, 10);
+        char *sent = nullptr;
+        const u64 from = std::strtoull(buf + 1, &sent, 10);
         if (Run2RunTestPartitioned(static_cast<u32>(from))) continue;
-        const std::string pong = "Q" + std::to_string(self);
+        const u64 silent =
+            IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
+        const std::string pong = "Q" + std::to_string(self) + sent + " " +
+                                 std::to_string(silent) + " " +
+                                 std::to_string(silence);
         zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
         zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
       }
     }
     for (size_t i = 0; i < dealers.size(); ++i) {
       if (!(items[i + 1].revents & ZMQ_POLLIN)) continue;
-      char buf[64];
-      while (zmq_recv(dealers[i].second, buf, sizeof(buf), ZMQ_DONTWAIT) >
-             0) {
+      char buf[128];
+      int n = 0;
+      while ((n = zmq_recv(dealers[i].second, buf, sizeof(buf) - 1,
+                           ZMQ_DONTWAIT)) > 0) {
+        buf[std::min<int>(n, sizeof(buf) - 1)] = '\0';
         if (buf[0] == 'Q' && dealers[i].first < kHeardSlots) {
           last_pong_ns_[dealers[i].first].store(now_ns(),
                                                 std::memory_order_relaxed);
+          char *rest = nullptr;
+          std::strtoull(buf + 1, &rest, 10);
+          TakePong(dealers[i].first, i, rest);
         }
       }
     }
@@ -3092,6 +3183,70 @@ FullPtr<char> IpcManager::AllocateBuffer(size_t size) {
 #endif  // CTP_IS_HOST
 }
 
+namespace {
+
+/** The buffer one thread reuses (AcquireScratchBuffer). */
+struct ThreadScratch {
+  FullPtr<char> buf_ = FullPtr<char>::GetNull();  ///< kept buffer, or null
+  size_t cap_ = 0;     ///< its size
+  u64 gen_ = 0;        ///< runtime generation it was allocated under
+  bool out_ = false;   ///< handed out and not yet released
+  /** Free the kept buffer when the thread ends, if it is safe to. */
+  ~ThreadScratch() {
+    auto *ipc = CLIO_IPC;
+    if (buf_.IsNull() || out_ || ipc == nullptr) return;
+    if (ipc->GetConnectedGeneration() == gen_) ipc->FreeBuffer(buf_);
+  }
+};
+thread_local ThreadScratch t_scratch;
+
+}  // namespace
+
+FullPtr<char> IpcManager::AcquireScratchBuffer(size_t size) {
+#if CTP_IS_HOST
+  ThreadScratch &s = t_scratch;
+  if (size == 0 || size > kMaxScratchBuffer || s.out_) {
+    return AllocateBuffer(size);
+  }
+  const u64 gen = GetConnectedGeneration();
+  if (!s.buf_.IsNull() && s.gen_ != gen) {
+    // Allocated before the runtime was replaced: never reused, and not freed
+    // either (its allocator may no longer be this client's). One leaked
+    // buffer per thread per restart.
+    s.buf_ = FullPtr<char>::GetNull();
+  }
+  if (!s.buf_.IsNull() && s.cap_ < size) {
+    FreeBuffer(s.buf_);
+    s.buf_ = FullPtr<char>::GetNull();
+  }
+  if (s.buf_.IsNull()) {
+    size_t cap = 64 * 1024;
+    while (cap < size) cap <<= 1;
+    s.buf_ = AllocateBuffer(cap);
+    if (s.buf_.IsNull()) return AllocateBuffer(size);
+    s.cap_ = cap;
+    s.gen_ = gen;
+  }
+  s.out_ = true;
+  return s.buf_;
+#else
+  return AllocateBuffer(size);
+#endif
+}
+
+void IpcManager::ReleaseScratchBuffer(FullPtr<char> buf, bool done) {
+#if CTP_IS_HOST
+  if (buf.IsNull()) return;
+  ThreadScratch &s = t_scratch;
+  if (s.out_ && buf.ptr_ == s.buf_.ptr_) {
+    s.out_ = false;
+    if (!done) s.buf_ = FullPtr<char>::GetNull();  // retired: never reused
+    return;
+  }
+  if (done) FreeBuffer(buf);
+#endif
+}
+
 void IpcManager::FreeBuffer(FullPtr<char> buffer_ptr) {
 #if CTP_IS_HOST
   // HOST PATH: Check various allocators
@@ -3816,41 +3971,6 @@ ClientShmInfo IpcManager::GetClientShmInfo(u32 index) const {
 }
 
 namespace {
-/**
- * Is the client process that owns a segment gone for reaping purposes?
- * kill(pid, 0) alone is not enough: a zombie (exited, parent has not
- * waited) still answers, yet it has released every fd, so its memfd
- * segments are kept alive only by our mapping and are reclaimable. On
- * Linux the state letter in /proc/<pid>/stat tells the two apart.
- * @param pid the owning process id
- * @return true when the process is dead or a zombie
- */
-bool ClientProcessGone(int pid) {
-  if (!ctp::SystemInfo::IsProcessAlive(pid)) return true;
-#if defined(__linux__)
-  std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
-  std::string line;
-  // The stream state and the line are both written by uninstrumented
-  // libstdc++.so, so MSan must be told they are initialized before we test
-  // them.
-  CTP_MSAN_UNPOISON_OBJ(st);
-  if (st) {
-    std::getline(st, line);
-    CTP_MSAN_UNPOISON_OBJ(st);
-    CTP_MSAN_UNPOISON_STRING(line);
-  }
-  if (st) {
-    // "<pid> (<comm>) <state> ..." -- comm may contain spaces/parens, so
-    // take the state from after the LAST ')'.
-    auto rp = line.rfind(')');
-    if (rp != std::string::npos && rp + 2 < line.size()) {
-      return line[rp + 2] == 'Z';
-    }
-  }
-#endif
-  return false;
-}
-
 /** Steady-clock nanoseconds (the reaper's grace bookkeeping). */
 u64 SteadyNowNs() {
   return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3955,7 +4075,7 @@ size_t IpcManager::WreapDeadIpcs() {
 
     // Reap only a client that is gone (dead or a zombie) and none of whose
     // tasks can still be reading its segments (#1192).
-    if (ClientProcessGone(owner_pid) &&
+    if (ctp::SystemInfo::IsProcessGone(owner_pid) &&
         ClientReapable(static_cast<u32>(owner_pid), grace_ns)) {
       // Process is dead - mark for removal
       HLOG(kInfo,
@@ -4116,6 +4236,34 @@ size_t IpcManager::WreapAllIpcs() {
   return reaped_count;
 }
 
+namespace {
+
+/**
+ * The pid a per-process memfd-dir entry is named for, if it has such a name.
+ *
+ * Segments a process creates for itself carry its pid in the name: data
+ * segments "clio_<pid>_<idx>", and response rings and per-thread receive
+ * segments "clio-<pid>-...". This is the same naming UnlinkOwnPidEntries
+ * relies on.
+ * @param name the entry's file name, without the directory
+ * @return the pid in the name, or 0 if the name has neither form
+ */
+int PidFromSegmentName(const std::string &name) {
+  for (const char *prefix : {"clio_", "clio-"}) {
+    if (name.rfind(prefix, 0) != 0) continue;
+    const char sep = prefix[4];
+    const char *digits = name.c_str() + 5;
+    char *end = nullptr;
+    const long pid = std::strtol(digits, &end, 10);
+    if (end != digits && *end == sep && pid > 0 && pid <= INT32_MAX) {
+      return static_cast<int>(pid);
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 size_t IpcManager::ClearUserIpcs() {
   size_t removed_count = 0;
   std::string memfd_dir = ctp::SystemInfo::GetMemfdDir();
@@ -4175,6 +4323,20 @@ size_t IpcManager::ClearUserIpcs() {
                owner_pid);
           continue;
         }
+      }
+    } else {
+      // Not a symlink: a plain file, which is how macOS and BSD back every
+      // segment. A segment a client made for itself names its pid instead.
+      // Keep it while that client lives -- a runtime restarted under a live
+      // client must find the client's data segments when the client
+      // reconnects; deleting them failed every write the client sent after
+      // the restart (bdev "Bad address", reported to the app as EIO).
+      const int owner_pid = PidFromSegmentName(name);
+      if (owner_pid > 0 && owner_pid != current_pid &&
+          ctp::SystemInfo::IsProcessAlive(owner_pid)) {
+        HLOG(kDebug, "ClearUserIpcs: keeping {} (named for live pid {})",
+             name, owner_pid);
+        continue;
       }
     }
 
@@ -4373,12 +4535,109 @@ bool IpcManager::GetIsClientThread() const {
 //==============================================================================
 
 bool IpcManager::IsServerAlive() const {
+  std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
   if (!zmq_transport_) return false;
   ctp::lbm::LbmContext ctx;
   if (ipc_mode_ == IpcMode::kShm) {
+    // A new runtime may answer on the port already; this client's shared
+    // memory is the old one's until it reconnects (#1583).
+    if (runtime_pid_ > 0 && ctp::SystemInfo::IsProcessGone(
+                                runtime_pid_, runtime_seen_ticks_)) {
+      return false;
+    }
     ctx.server_pid_ = static_cast<int>(runtime_pid_);
   }
   return zmq_transport_->IsServerAlive(ctx);
+}
+
+bool IpcManager::ReattachShm() {
+  shm_rebuilding_.store(true, std::memory_order_release);
+#if CTP_IS_HOST
+  // Nobody may read the response ring while ClientInitShm replaces it: the
+  // receive thread is joined, inline drainers are kept out by the lock.
+  if (shm_recv_running_.exchange(false)) {
+    // Don't wait for the rest of an answer from the runtime being replaced.
+    // If that runtime is dead, the ring drops its half answer anyway (#1574).
+    // The stop is for an old runtime that still exists: one that closed its
+    // port and is still exiting, or is hung, while a new one answers. Its
+    // half answer would never finish, and the join below would wait forever.
+    shm_out_server_.StopConsumer();
+    if (shm_recv_thread_.joinable()) shm_recv_thread_.join();
+  }
+  std::unique_lock<std::mutex> drain(shm_out_drain_mutex_);
+#endif
+  // Detach old shared memory (don't destroy -- server owns it)
+  main_allocator_ = nullptr;
+  worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
+  main_backend_ = ctp::ipc::PosixShmMmap();
+  // issue #783: the metadata mapping points into the OLD server's segment;
+  // drop it so ClientInitShm re-attaches the restarted server's one instead
+  // of leaving a dangling pointer into an unmapped region.
+  metadata_allocator_ = nullptr;
+  metadata_backend_ = ctp::ipc::PosixShmMmap();
+
+  const bool ok = ClientInitShm() && ClientInitQueues();
+  if (ok) {
+    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
+    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
+        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+  }
+#if CTP_IS_HOST
+  drain.unlock();
+  if (shm_out_server_ok_) {  // also after a failure: the next try stops it
+    shm_recv_running_.store(true);
+    shm_recv_thread_ = std::thread([this]() { RecvShmClientThread(); });
+  }
+#endif
+  shm_rebuilding_.store(false, std::memory_order_release);
+  return ok;
+}
+
+bool IpcManager::RebuildControlTransport(u32 port) {
+  if (zmq_recv_running_.load()) {
+    zmq_recv_running_.store(false);
+    if (zmq_recv_thread_.joinable()) zmq_recv_thread_.join();
+  }
+  {
+    std::lock_guard<std::mutex> send_lock(zmq_client_send_mutex_);
+    std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
+    zmq_transport_.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lock(pending_futures_mutex_);
+    pending_zmq_futures_.clear();
+    pending_response_archives_.clear();
+  }
+  ctp::lbm::TransportPtr fresh;
+  try {
+    if (ControlUsesSocket(ipc_mode_)) {
+      // Mirror ClientInit: the unix SocketTransport (issue #482 on macOS).
+      ctp::SystemInfo::EnsureMemfdDir();
+      std::string ipc_path = ctp::SystemInfo::GetMemfdPath(
+          "clio_" + std::to_string(port) + ".ipc");
+      fresh = ctp::lbm::TransportFactory::Get(
+          ipc_path, ctp::lbm::TransportType::kSocket,
+          ctp::lbm::TransportMode::kClient, "ipc", 0);
+    } else {
+      fresh = ctp::lbm::TransportFactory::Get(
+          CLIO_CONFIG_MANAGER->GetServerAddr(),
+          ctp::lbm::TransportType::kZeroMq, ctp::lbm::TransportMode::kClient,
+          "tcp", port + 3);
+    }
+  } catch (const std::exception &e) {
+    HLOG(kError, "RebuildControlTransport: connect to port {} failed: {}",
+         port, e.what());
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> send_lock(zmq_client_send_mutex_);
+    std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
+    zmq_transport_ = std::move(fresh);
+  }
+  zmq_recv_running_.store(true);
+  zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
+  return true;
 }
 
 bool IpcManager::ReconnectToOriginalHost() {
@@ -4391,27 +4650,15 @@ bool IpcManager::ReconnectToOriginalHost() {
     // files), so ClientInitShm would happily attach a dead runtime's
     // segments and the RegisterMemory round trip below would wait forever --
     // a client whose runtime died hung instead of failing (#722).
+    // On macOS the control path is a unix socket to the runtime that went
+    // away (#482): every send on it fails with EPIPE, so connect anew.
+    if (ControlUsesSocket(ipc_mode_) &&
+        !RebuildControlTransport(GetEffectivePort())) {
+      return false;
+    }
     if (!WaitForLocalServer()) return false;
 
-    // Detach old shared memory (don't destroy — server owns it)
-    main_allocator_ = nullptr;
-    worker_queues_ = ctp::ipc::FullPtr<TaskQueue>();
-    main_backend_ = ctp::ipc::PosixShmMmap();
-    // issue #783: the metadata mapping points into the OLD server's segment;
-    // drop it so ClientInitShm re-attaches the restarted server's one instead
-    // of leaving a dangling pointer into an unmapped region.
-    metadata_allocator_ = nullptr;
-    metadata_backend_ = ctp::ipc::PosixShmMmap();
-
-    // Re-attach to new shared memory
-    if (!ClientInitShm()) return false;
-    if (!ClientInitQueues()) return false;
-
-    // Re-create SHM lightbeam transports
-    shm_send_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
-    shm_recv_transport_ = ctp::lbm::TransportFactory::Get(
-        "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kServer);
+    if (!ReattachShm()) return false;
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4431,7 +4678,7 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     server_alive_.store(true, std::memory_order_release);
     HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-         client_generation_);
+         client_generation_.load());
     return true;
   }
 
@@ -4440,48 +4687,11 @@ bool IpcManager::ReconnectToOriginalHost() {
   // half-open state that ZMQ's auto-reconnect can't recover from — the
   // ROUTER already saw an EPIPE on this identity and HANDSHAKE keeps
   // failing on every retry. Tear the DEALER fully down and rebuild it
-  // so the next WaitForLocalServer goes through a fresh socket.
-  if (ipc_mode_ == IpcMode::kTcp) {
-    auto *config = CLIO_CONFIG_MANAGER;
-    u32 port = config->GetPort();
-
-    if (zmq_recv_running_.load()) {
-      zmq_recv_running_.store(false);
-      if (zmq_recv_thread_.joinable()) {
-        zmq_recv_thread_.join();
-      }
-    }
-    zmq_transport_.reset();
-    {
-      std::lock_guard<std::mutex> lock(pending_futures_mutex_);
-      pending_zmq_futures_.clear();
-      pending_response_archives_.clear();
-    }
-    try {
-      if (UseLocalZmqIpc()) {
-        // macOS (issue #482): the original control transport was the unix
-        // SocketTransport (ClientInit / WaitForLocalServer do the same). A ZMQ
-        // DEALER here cannot receive the restarted server's ROUTER reply on
-        // macOS 14+, so the reconnect would time out forever. Recreate the
-        // SocketTransport against the restarted daemon's IPC endpoint.
-        ctp::SystemInfo::EnsureMemfdDir();
-        std::string ipc_path = ctp::SystemInfo::GetMemfdPath(
-            "clio_" + std::to_string(port) + ".ipc");
-        zmq_transport_ = ctp::lbm::TransportFactory::Get(
-            ipc_path, ctp::lbm::TransportType::kSocket,
-            ctp::lbm::TransportMode::kClient, "ipc", 0);
-      } else {
-        zmq_transport_ = ctp::lbm::TransportFactory::Get(
-            config->GetServerAddr(), ctp::lbm::TransportType::kZeroMq,
-            ctp::lbm::TransportMode::kClient, "tcp", port + 3);
-      }
-    } catch (const std::exception &e) {
-      HLOG(kError, "ReconnectToOriginalHost: TCP transport recreate failed: {}",
-           e.what());
-      return false;
-    }
-    zmq_recv_running_.store(true);
-    zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
+  // so the next WaitForLocalServer goes through a fresh socket. A unix
+  // SocketTransport (IPC mode, and every local mode on macOS) is rebuilt
+  // too: it is a connection to the runtime that went away.
+  if (ipc_mode_ == IpcMode::kTcp || ControlUsesSocket(ipc_mode_)) {
+    if (!RebuildControlTransport(CLIO_CONFIG_MANAGER->GetPort())) return false;
   }
 
   // Re-verify server via ClientConnectTask (updates client_generation_)
@@ -4489,7 +4699,7 @@ bool IpcManager::ReconnectToOriginalHost() {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToOriginalHost: Reconnected, new generation={}",
-       client_generation_);
+       client_generation_.load());
   return true;
 }
 
@@ -4554,12 +4764,36 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
   server_alive_.store(true, std::memory_order_release);
   HLOG(kInfo, "ReconnectToNewHost: Connected to {} (generation={})",
-       new_addr, client_generation_);
+       new_addr, client_generation_.load());
   return true;
 }
 
 bool IpcManager::WaitForServerAndReconnect(
-    std::chrono::steady_clock::time_point start, float max_sec) {
+    std::chrono::steady_clock::time_point start, float max_sec,
+    u64 sent_generation) {
+  const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
+  if (max_sec > 0) {
+    const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::duration<float>(max_sec));
+    if (!lk.try_lock_until(start + limit)) return false;
+  } else {
+    lk.lock();
+  }
+  // Another thread may have reconnected while this one waited, or before it
+  // came here. An alive flag alone proves nothing: the heartbeat raises it.
+  if (server_alive_.load(std::memory_order_acquire) &&
+      (GetConnectedGeneration() != sent_generation ||
+       reconnects_.load(std::memory_order_acquire) != reconnects)) {
+    return true;
+  }
+  if (!ReconnectLocked(start, max_sec)) return false;
+  reconnects_.fetch_add(1, std::memory_order_acq_rel);
+  return true;
+}
+
+bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
 
@@ -5300,8 +5534,12 @@ void IpcManager::StopShmServerSendThread() {
 
 void IpcManager::HeartbeatThread() {
   while (heartbeat_running_.load()) {
-    bool alive = IsServerAlive();
-    server_alive_.store(alive, std::memory_order_release);
+    const u64 generation = GetConnectedGeneration();
+    const bool alive = IsServerAlive();
+    // The answer is about the runtime of before; a reconnect overtook it.
+    if (generation == GetConnectedGeneration()) {
+      server_alive_.store(alive, std::memory_order_release);
+    }
     // ClientFinalize clears heartbeat_running_ and notifies, so the join that
     // follows returns at once instead of waiting out the probe interval.
     std::unique_lock<std::mutex> lk(g_heartbeat_mtx);

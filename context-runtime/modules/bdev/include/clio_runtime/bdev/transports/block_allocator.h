@@ -207,6 +207,14 @@ class StandardBlockAllocator {
    */
   void InitFromLive(
       const std::vector<std::pair<clio::run::u64, clio::run::u64>>& live);
+
+  /**
+   * Like InitFromLive, for an allocator that already holds recovered state:
+   * forget it first. Nothing may be allocating meanwhile.
+   * @param live Live extents as (offset, size) pairs
+   */
+  void RebuildFromLive(
+      const std::vector<std::pair<clio::run::u64, clio::run::u64>>& live);
   void FreeBlocks(int worker_id, const std::vector<Block>& blocks);
 
   clio::run::u64 GetRemainingSize() const;

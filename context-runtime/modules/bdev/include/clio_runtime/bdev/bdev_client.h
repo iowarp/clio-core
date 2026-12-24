@@ -131,6 +131,45 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Hold blocks, or settle blocks held earlier (see FreeMode, #1605)
+   * @param pool_query Pool query for routing
+   * @param blocks Blocks to act on
+   * @param mode What to do with them
+   * @param owner_pool Pool id (ToU64) of the container holding them
+   * @param owner_container Its container id
+   * @return Future of the free task
+   */
+  clio::run::Future<clio::run::bdev::FreeBlocksTask> AsyncFreeBlocks(
+      const clio::run::PoolQuery& pool_query,
+      const std::vector<Block>& blocks, FreeMode mode,
+      clio::run::u64 owner_pool, clio::run::u32 owner_container) {
+    auto* ipc_manager = CLIO_CPU_IPC;
+    auto task = ipc_manager->NewTask<clio::run::bdev::FreeBlocksTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, blocks);
+    task->mode_ = static_cast<clio::run::u32>(mode);
+    task->owner_pool_ = owner_pool;
+    task->owner_container_ = owner_container;
+    return CLIO_RUN_INLINE(task);
+  }
+
+  /**
+   * List the blocks a container holds - asynchronous
+   * @param pool_query Pool query for routing
+   * @param owner_pool Pool id (ToU64) of the container
+   * @param owner_container Its container id
+   * @return Future of the list task
+   */
+  clio::run::Future<ListHeldTask> AsyncListHeld(
+      const clio::run::PoolQuery& pool_query, clio::run::u64 owner_pool,
+      clio::run::u32 owner_container) {
+    auto* ipc_manager = CLIO_CPU_IPC;
+    auto task = ipc_manager->NewTask<ListHeldTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, owner_pool,
+        owner_container);
+    return ipc_manager->Send(task);
+  }
+
+  /**
    * Free multiple blocks - asynchronous (priv::vector)
    */
   clio::run::Future<clio::run::bdev::FreeBlocksTask> AsyncFreeBlocks(

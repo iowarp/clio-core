@@ -125,6 +125,12 @@ set(WORKER_RESERVATION_TEST_SOURCES
   test_worker_reservation.cc
 )
 
+# Peer lease test executable (issue #1592; needs no runtime)
+set(PEER_LEASE_TEST_TARGET clio_run_peer_lease_tests)
+set(PEER_LEASE_TEST_SOURCES
+  test_peer_lease.cc
+)
+
 # Bdev AllocPolicy test executable (pure host: no server, no IPC, no GPU)
 set(BDEV_ALLOC_POLICY_TEST_TARGET clio_run_bdev_alloc_policy_tests)
 set(BDEV_ALLOC_POLICY_TEST_SOURCES
@@ -614,6 +620,31 @@ set_target_properties(test_address_table_wal PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
 
+# Client thread churn: per-thread IPC state is freed at thread exit (#1663).
+# POSIX only: it starts an out-of-process runtime via RuntimeServer (see the
+# transport modes test below for why that helper is not built on Windows).
+if(NOT WIN32)
+add_executable(clio_run_thread_churn_fds_tests test_thread_churn_fds.cc)
+target_include_directories(clio_run_thread_churn_fds_tests PRIVATE
+  ${CLIO_RUN_ROOT}/include
+  ${CLIO_RUN_ROOT}/test  # For simple_test.h
+)
+target_compile_definitions(clio_run_thread_churn_fds_tests PRIVATE
+  CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+target_link_libraries(clio_run_thread_churn_fds_tests
+  clio_run_cxx
+  clio_admin_client
+  ctp::cxx
+  ${CMAKE_THREAD_LIBS_INIT}
+)
+add_dependencies(clio_run_thread_churn_fds_tests clio_run clio_admin_runtime)
+set_target_properties(clio_run_thread_churn_fds_tests PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+endif()
+
 # Create IPC Errors test executable
 add_executable(${IPC_ERRORS_TEST_TARGET} ${IPC_ERRORS_TEST_SOURCES})
 
@@ -798,6 +829,25 @@ target_link_libraries(${WORKER_RESERVATION_TEST_TARGET}
 )
 
 set_target_properties(${WORKER_RESERVATION_TEST_TARGET} PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+
+add_executable(${PEER_LEASE_TEST_TARGET} ${PEER_LEASE_TEST_SOURCES})
+
+target_include_directories(${PEER_LEASE_TEST_TARGET} PRIVATE
+  ${CLIO_RUN_ROOT}/include
+  ${CLIO_RUN_ROOT}/test  # For simple_test.h
+)
+
+target_link_libraries(${PEER_LEASE_TEST_TARGET}
+  clio_run_cxx                # Main CLIO Runtime library
+  ctp::cxx                    # ClioCtp library
+  ${CMAKE_THREAD_LIBS_INIT}   # Threading support
+)
+
+set_target_properties(${PEER_LEASE_TEST_TARGET} PROPERTIES
   CXX_STANDARD 20
   CXX_STANDARD_REQUIRED ON
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
@@ -1384,6 +1434,16 @@ if(CLIO_CORE_ENABLE_TESTS)
     TIMEOUT 60
   )
 
+  add_test(
+    NAME cr_peer_lease_tests
+    COMMAND ${PEER_LEASE_TEST_TARGET}
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_peer_lease_tests PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 60
+  )
+
   # Bdev AllocPolicy Tests (no server, no GPU — safe to run anywhere)
   add_test(
     NAME cr_bdev_alloc_policy_tests
@@ -1405,6 +1465,24 @@ if(CLIO_CORE_ENABLE_TESTS)
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
     TIMEOUT 120
   )
+
+  # Client thread churn keeps the descriptor count flat (#1663), per transport
+  if(NOT WIN32)
+  foreach(_churn_x TCP SHM)
+    string(TOLOWER ${_churn_x} _churn_lc)
+    add_test(
+      NAME cr_thread_churn_fds_${_churn_lc}
+      COMMAND clio_run_thread_churn_fds_tests
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    set_tests_properties(cr_thread_churn_fds_${_churn_lc} PROPERTIES
+      ENVIRONMENT "CLIO_X=${_churn_x};CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+      RESOURCE_LOCK "clio_runtime"
+      TIMEOUT 300
+      LABELS "unit;runtime"
+    )
+  endforeach()
+  endif()
 
   # IPC Transport Mode Tests (POSIX fork-based — Linux/macOS only)
   # NOTE: Each test case must run in its own process because CLIO_INIT has
@@ -1542,6 +1620,36 @@ if(CLIO_CORE_ENABLE_TESTS)
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
   set_tests_properties(cr_client_retry_server_restart_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_idle_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Idle While Runtime Replaced SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_idle_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_at_once_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Replaced At Once SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_at_once_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_mid_answer_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Killed In Mid-Answer SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_mid_answer_shm PROPERTIES
     ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
     TIMEOUT 300
   )
@@ -1728,6 +1836,7 @@ set(_install_test_targets
   ${RUNTIME_CLEANUP_TEST_TARGET}
   ${IPC_ERRORS_TEST_TARGET}
   ${WORKER_RESERVATION_TEST_TARGET}
+  ${PEER_LEASE_TEST_TARGET}
 )
 if(NOT WIN32)
   list(APPEND _install_test_targets

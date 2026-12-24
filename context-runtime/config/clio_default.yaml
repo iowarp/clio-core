@@ -103,6 +103,15 @@ runtime:
                                        # and reply that reaches a parked worker. A worker
                                        # with a task awaiting a reply never parks.
                                        # Env override: CLIO_FIRST_BUSY_WAIT_US.
+  idle_spin: auto                      # auto | on | off. Whether idle workers poll at
+                                       # all (first_busy_wait, and while a task awaits a
+                                       # reply). auto spins only when the CPUs this process
+                                       # may use (its affinity mask) outnumber the workers
+                                       # (num_threads, which includes the network worker,
+                                       # plus any elastic ones); otherwise workers park at once,
+                                       # since spinning pollers delay the thread that has
+                                       # the work (a 2-CPU box: 3.5x slower round trips).
+                                       # Env override: CLIO_IDLE_SPIN (#1652).
   # max_sleep: 50000                   # Longest a parked worker sleeps before
   #                                    # re-polling its lanes (us, default 50 ms):
   #                                    # the bound on a missed wakeup.
@@ -116,7 +125,9 @@ runtime:
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.
   # Failure-detection knobs (environment only):
   #   CLIO_PROBE_SILENCE_S     default 30 -- a peer silent this long is declared
-  #                            dead and the tasks waiting on it fail.
+  #                            dead and the tasks waiting on it fail. Use the
+  #                            same value on every node: each one relies on its
+  #                            peers not giving up on it sooner (#1592).
   #   CLIO_NET_RETRY_TIMEOUT_S default 30 -- how long a send to an unreachable
   #                            peer is retried before its task fails (network-
   #                            timeout RC). Lower both (e.g. 5) for a filesystem
@@ -595,6 +606,17 @@ compose:
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.
     #   transaction_log_capacity: "32MB" # Write-ahead log capacity
+    #   held_free_limit: "1GB"           # Freed space is reused only once a
+    #                                    # commit record (<log>.commit) of the WAL
+    #                                    # covers the record of the free (a
+    #                                    # periodic log sync is not enough), so
+    #                                    # that a power loss cannot bring back a
+    #                                    # blob whose blocks hold another one's
+    #                                    # bytes. Until then it is held: it
+    #                                    # counts as free (reclaimable_bytes in
+    #                                    # the bdev's stats), and a commit round
+    #                                    # runs early when more than this much
+    #                                    # is held or an allocation needs it.
 
   # === Data reorganizer (tier re-placement) =============================
   # Periodic tier re-placement is not part of the core: it is this separate
@@ -708,7 +730,9 @@ compose:
     # Base path of the handoff log (one file per container, suffixed
     # ".<container>"): the changes a container made while covering for a dead
     # owner, so they are still handed back if THIS node restarts before the
-    # owner returns. Default: "" (kept in memory only).
+    # owner returns. A second file, suffixed ".<container>.owner", keeps what
+    # this node changed itself while a stand-in may still hold an older copy,
+    # so a restart can't let that copy land. Default: "" (memory only).
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
 
   # === Write-back cache ===
@@ -758,13 +782,21 @@ compose:
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "512.0"            # persistent core (561.0 with replication);
                                         #   omit for a volatile-only cache
+    # Read misses: on_hit_count:N copies a blob into the volatile core on
+    # its Nth miss, on_read_miss on every miss, none never. fill_max_size:
+    # blobs larger than this are never copied in (write-back default 64K,
+    # so small files are kept and 1 MiB file pages are read from persistent;
+    # write-through default 0 = no limit).
     fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill_max_size: 64K                  # 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
-    # Also flush as soon as the volatile core is this full (percent of its
-    # capacity) and holds unflushed data, without waiting for the period:
-    # flushed copies are clean, and clean copies are what a full cache can
-    # drop to keep absorbing writes. 0 = timer only.
+    # Also flush as soon as dirty copies fill this much of the volatile core
+    # (percent of its capacity), without waiting for the period: flushed
+    # copies are clean, and clean copies are what a full cache can drop to
+    # keep absorbing writes. Clean copies do not count toward it (a flush
+    # cannot free them); a put that finds the core full with nothing clean
+    # to drop flushes regardless. 0 = timer only.
     flush_fill_pct: 80
     # Continuous flushing: start a flush whenever this many MiB of new dirty
     # data were written since the last one started, so flushing keeps pace
@@ -1025,6 +1057,12 @@ compose:
     # meta_pool_id: "512.0"
     # metadata_log_path names where the stream log lives:
     #   <path>.stream           -- the stream log (file sizes, appends)
+    # It (or meta_pool_id) also makes the volume PERSISTENT, decided once at
+    # mount: metadata (directory blocks, inode records, xattrs) that no
+    # non-volatile tier accepts fails the operation -- ENOSPC on a full
+    # store, as on ext4 -- instead of being kept in RAM behind a success a
+    # restart would lose (#1622). Without either, the volume is volatile and
+    # metadata may live in RAM.
     metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"
     # Rows a table block holds before it splits (default 1024).
     # dir_split_entries: 1024

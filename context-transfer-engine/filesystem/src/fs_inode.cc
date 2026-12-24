@@ -304,8 +304,10 @@ void Runtime::SendInodeMirror(
   // serve (stat, truncate, fsync an open file) what it has a record of.
   // Tag xattrs are not blobs, so the replication chimod never copies them.
   // Skipped when the successor is where it was just stored (it is the
-  // stand-in now). Best effort: a missed mirror costs availability during
-  // the next outage, never correctness (EnsureInode takes the newer).
+  // stand-in now). Best effort, and not harmless when missed: a successor
+  // that was down keeps the older record and, standing in for this home in
+  // the next outage, serves an older size and stores it as the newest record
+  // with the next change (#1690, found in hash_fs). Nothing sends it again.
   const clio::run::u32 succ = (InodeHome(packed) + 1) % n;
   if (succ == InodeOwner(packed) ||
       !clio::cte::core::ContainerNodeAlive(pool_id_, succ)) {

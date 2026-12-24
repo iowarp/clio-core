@@ -46,8 +46,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -201,23 +203,123 @@ void TestClientDeath(const std::string &mode) {
 }
 
 // ============================================================================
+// Helper: the runtime dies while it writes an answer
+// ============================================================================
+
+/**
+ * A claimed but never written slot in this client's answer ring, as a runtime
+ * killed in the middle of an answer leaves it. The claim belongs to a child
+ * that stays until the end of the scope, so the ring's reader can't find out
+ * by itself that the rest will never come.
+ */
+class HalfAnswer {
+ public:
+  HalfAnswer() {
+    const std::string ring = "clio-" + std::to_string(getpid()) + "-shm-out";
+    child_ = fork();
+    if (child_ == 0) {
+      ctp::lbm::ShmMpscTransport t;
+      ctp::u64 id = 0;
+      if (t.ClientInit(ring) && t.ClaimSlot(id)) raise(SIGSTOP);
+      _exit(1);
+    }
+    int status = 0;
+    waitpid(child_, &status, WUNTRACED);
+    claimed_ = WIFSTOPPED(status);
+  }
+  ~HalfAnswer() {
+    if (!claimed_) return;
+    kill(child_, SIGKILL);
+    waitpid(child_, nullptr, 0);
+  }
+  /** @return true when the slot is claimed */
+  bool Claimed() const { return claimed_; }
+
+ private:
+  pid_t child_ = -1;
+  bool claimed_ = false;
+};
+
+/**
+ * Create a RAM pool, giving up after a minute.
+ * @param major the pool's id
+ * @return true when the pool was created in time
+ */
+bool CreatePoolInTime(clio::run::u32 major) {
+  auto rc = std::make_shared<std::atomic<int>>(-1);
+  std::thread([rc, major] {
+    const clio::run::PoolId id(major, 0);
+    clio::run::bdev::Client client(id);
+    auto task = client.AsyncCreate(
+        clio::run::PoolQuery::Dynamic(), "mid_answer_" + std::to_string(major),
+        id, clio::run::bdev::BdevType::kRam, 4 * 1024 * 1024);
+    task.Wait();
+    *rc = static_cast<int>(task->GetReturnCode());
+  }).detach();
+  for (int i = 0; i < 600 && rc->load() == -1; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return rc->load() == 0;
+}
+
+// ============================================================================
 // Server Restart Tests
 // ============================================================================
+
+/**
+ * Replace the runtime while this client has nothing in flight, then use it.
+ * @param half_answer the runtime dies while it writes an answer
+ * @param down_ms how long no runtime is there
+ */
+void TestRuntimeReplaced(bool half_answer, int down_ms) {
+  setenv("CLIO_CLIENT_RETRY_TIMEOUT", "30", 1);
+  clio::run::test::RuntimeServer first;
+  REQUIRE(first.Start());
+  REQUIRE(first.WaitForReady());
+  setenv("CLIO_IPC_MODE", "SHM", 1);
+  setenv("CLIO_WITH_RUNTIME", "0", 1);
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  REQUIRE(CreatePoolInTime(8200));
+  std::unique_ptr<HalfAnswer> half;
+  if (half_answer) {
+    half = std::make_unique<HalfAnswer>();
+    REQUIRE(half->Claimed());
+  }
+  first.Kill();
+  std::this_thread::sleep_for(std::chrono::milliseconds(down_ms));
+  clio::run::test::RuntimeServer second;
+  REQUIRE(second.Start());
+  REQUIRE(second.WaitForReady());
+  REQUIRE(CreatePoolInTime(8201));
+}
+
+TEST_CASE("ClientRetry - Idle While Runtime Replaced SHM",
+          "[client_retry][shm]") {
+  TestRuntimeReplaced(false, 3000);
+}
+
+TEST_CASE("ClientRetry - Runtime Replaced At Once SHM",
+          "[client_retry][shm]") {
+  TestRuntimeReplaced(false, 0);
+}
+
+TEST_CASE("ClientRetry - Runtime Killed In Mid-Answer SHM",
+          "[client_retry][shm]") {
+  TestRuntimeReplaced(true, 3000);
+}
 
 TEST_CASE("ClientRetry - Server Restart TCP", "[client_retry][tcp]") {
   TestServerRestart("TCP");
 }
 
 TEST_CASE("ClientRetry - Server Restart IPC", "[client_retry][ipc]") {
-  // IPC (Unix domain socket) transport does not auto-reconnect after server
-  // death. ReconnectToOriginalHost needs socket transport reconnection support.
-  INFO("SKIPPED: IPC socket transport reconnection not yet implemented");
+  // The unix socket does not reconnect by itself: ReconnectToOriginalHost
+  // connects a new one (RebuildControlTransport).
+  TestServerRestart("IPC");
 }
 
 TEST_CASE("ClientRetry - Server Restart SHM", "[client_retry][shm]") {
-  // SHM mode reconnection re-attaches shared memory but per-process SHM
-  // re-registration with the new server hangs during task completion.
-  INFO("SKIPPED: SHM mode server restart reconnection not yet fully working");
+  TestServerRestart("SHM");
 }
 
 // ============================================================================

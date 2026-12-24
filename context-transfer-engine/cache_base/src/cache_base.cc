@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
+#include <fstream>
 
 namespace clio::cte::cache_base {
 
@@ -84,6 +85,9 @@ constexpr clio::run::u64 kFillCheckNs = 10ull * 1000 * 1000;
 constexpr double kRoundPollUs = 50.0;
 /** Read-miss counts kept for on_hit_count admission (then reset). */
 constexpr size_t kMaxMissCounts = 1u << 20;
+/** A miss count that marks a blob larger than fill_max_size: never filled,
+ *  so its misses don't ask its size again (until the counts are reset). */
+constexpr clio::run::u32 kTooBigToFill = ~0u;
 /** Wait between checks for buffered puts to finish during a drain (us). */
 constexpr double kDrainPollUs = 10.0;
 /** Flush rounds a write-back Destroy runs before it gives up on dirty data. */
@@ -350,6 +354,19 @@ void CacheBase::DirtyTotals(clio::run::u64 *blobs, clio::run::u64 *bytes) {
   }
 }
 
+clio::run::u64 CacheBase::DirtyBytes() {
+  std::lock_guard<std::mutex> g(mu_);
+  clio::run::u64 bytes = 0;
+  for (const auto &t : dirty_tags_) {
+    for (const std::string &key : t.second) {
+      auto it = entries_.find(key);
+      if (it == entries_.end()) continue;
+      for (const Extent &x : it->second.dirty_) bytes += x.second - x.first;
+    }
+  }
+  return bytes;
+}
+
 void CacheBase::TallyFlush(const std::vector<FlushKey> &keys,
                            FlushStats *stats) {
   for (const FlushKey &k : keys) {
@@ -435,10 +452,21 @@ clio::run::TaskResume CacheBase::Monitor(
 
 clio::run::TaskResume CacheBase::Lock(std::string key) {
   CLIO_TASK_BODY_BEGIN
+  bool waiting = false;
   while (true) {
     {
       std::lock_guard<std::mutex> g(mu_);
-      if (busy_.insert(key).second) break;
+      if (shared_.count(key) == 0 && busy_.insert(key).second) {
+        if (waiting) {
+          auto it = want_x_.find(key);
+          if (--it->second == 0) want_x_.erase(it);
+        }
+        break;
+      }
+      if (!waiting) {
+        ++want_x_[key];
+        waiting = true;
+      }
     }
     CLIO_CO_AWAIT(clio::run::yield(kLockPollUs));
   }
@@ -449,6 +477,43 @@ clio::run::TaskResume CacheBase::Lock(std::string key) {
 void CacheBase::Unlock(const std::string &key) {
   std::lock_guard<std::mutex> g(mu_);
   busy_.erase(key);
+}
+
+clio::run::TaskResume CacheBase::LockShared(std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  while (true) {
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      if (busy_.count(key) == 0 && want_x_.count(key) == 0) {
+        ++shared_[key];
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kLockPollUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void CacheBase::UnlockShared(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  auto it = shared_.find(key);
+  if (it != shared_.end() && --it->second == 0) shared_.erase(it);
+}
+
+bool CacheBase::CachedForRead(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  return entries_.count(key) != 0 && filling_.count(key) == 0;
+}
+
+bool CacheBase::ClaimFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  return filling_.insert(key).second;
+}
+
+void CacheBase::ReleaseFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  filling_.erase(key);
 }
 
 bool CacheBase::Cached(const std::string &key, clio::run::u64 *size) {
@@ -467,21 +532,29 @@ void CacheBase::Touch(const std::string &key) {
 
 bool CacheBase::ShouldFill(const std::string &key) {
   switch (params_.Fill()) {
-    case FillMode::kOnReadMiss:
-      return true;
     case FillMode::kNone:
       return false;
+    case FillMode::kOnReadMiss:
     case FillMode::kOnHitCount: {
       std::lock_guard<std::mutex> g(mu_);
       // Bounded: a long one-pass read leaves one count per blob behind.
       if (miss_counts_.size() > kMaxMissCounts) miss_counts_.clear();
       clio::run::u32 &n = miss_counts_[key];
-      if (++n < params_.fill_hits_) return false;
+      if (n == kTooBigToFill) return false;
+      const clio::run::u32 need =
+          params_.Fill() == FillMode::kOnReadMiss ? 1 : params_.fill_hits_;
+      if (++n < need) return false;
       miss_counts_.erase(key);
       return true;
     }
   }
   return false;
+}
+
+void CacheBase::NoteTooBigToFill(const std::string &key) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (miss_counts_.size() > kMaxMissCounts) miss_counts_.clear();
+  miss_counts_[key] = kTooBigToFill;
 }
 
 void CacheBase::NoteWrite(const std::string &key, const TagId &tag,
@@ -492,8 +565,11 @@ void CacheBase::NoteWrite(const std::string &key, const TagId &tag,
   e.tag_ = tag;
   e.name_ = name;
   e.size_ = std::max(e.size_, end);
-  if (dirty) AddExtent(e.dirty_, off, end);
-  if (dirty) IndexDirty(key, e);
+  if (dirty) {
+    AddExtent(e.dirty_, off, end);
+    e.written_ns_ = NowNs();
+    IndexDirty(key, e);
+  }
   e.last_ns_ = NowNs();
   if (e.dirty_.empty()) NoteClean();
   if (dirty) {
@@ -528,7 +604,15 @@ clio::run::TaskResume CacheBase::CheckFill() {
       if (cap->GetReturnCode() == 0 && total != 0) {
         const clio::run::u64 used = total - cap->remaining_capacity_;
         // total / 100 first: total * pct could overflow.
-        if (used >= total / 100 * params_.flush_fill_pct_ &&
+        const clio::run::u64 mark = total / 100 * params_.flush_fill_pct_;
+        // Only dirty bytes count: a flush cannot free a clean copy (eviction
+        // drops those), and a volatile core full of clean copies would
+        // otherwise start a flush every check, each flushing the few pages
+        // being written right then and holding their locks while it lands.
+        // A put that found volatile full with nothing clean to drop
+        // (no_clean_) flushes regardless, so dirty copies cannot wedge it.
+        const bool wedged = no_clean_.load(std::memory_order_relaxed);
+        if ((wedged || (used >= mark && DirtyBytes() >= mark)) &&
             !fill_flush_pending_.exchange(true)) {
           // One-shot, not awaited: this put returns; FlushData clears the
           // pending mark when it is done.
@@ -712,7 +796,7 @@ clio::run::TaskResume CacheBase::Flush(std::string key, clio::run::u32 *rc) {
       } else if (*rc == 0) {
         auto put = pers_client_.AsyncPutBlob(
             e.tag_, e.name_, x.first, len, ctp::ipc::ShmPtr<>(buf.shm_), -1.0f,
-            Context(), 0, clio::run::PoolQuery::Local());
+            e.FlushCtx(), 0, clio::run::PoolQuery::Local());
         CLIO_CO_AWAIT(put);
         *rc = put->GetReturnCode();
       }
@@ -774,6 +858,22 @@ clio::run::TaskResume CacheBase::DropCleanIfHeldDead() {
     }
     if (!seen_held_dead_.compare_exchange_strong(seen, hd)) CLIO_CO_RETURN;
     rejoin_dropping_.store(true, std::memory_order_release);
+    // This node's own blobs written before it was cut off and not flushed
+    // yet: a stand-in may have changed them since. Persistent knows, and takes
+    // only what is newer (Context::written_at_ns_); then the copies here go
+    // like the clean ones (#1592).
+    std::vector<FlushKey> mine;
+    for (auto &d : DirtyKeysOf(nullptr)) {
+      FlushKey k{std::move(d.first)};
+      k.owner_ = KeyOwner(k.key_);
+      if (k.owner_ == container_id_) mine.push_back(std::move(k));
+    }
+    CLIO_CO_AWAIT(FlushWindow(&mine));
+    for (const FlushKey &k : mine) {
+      if (k.rc_ == 0) continue;
+      HLOG(kError, "policy cache: could not flush {} after a peer held this "
+           "node dead (rc {}); it stays buffered", k.key_, k.rc_);
+    }
     std::vector<std::pair<TagId, std::string>> clean;
     {
       std::lock_guard<std::mutex> g(mu_);
@@ -877,7 +977,8 @@ void CacheBase::RefillVictims(const std::string &keep, bool clean_only) {
   std::lock_guard<std::mutex> g(mu_);
   for (const auto &e : entries_) {
     if (clean_only && !e.second.dirty_.empty()) continue;
-    if (e.first != keep && busy_.count(e.first) == 0) {
+    if (e.first != keep && busy_.count(e.first) == 0 &&
+        shared_.count(e.first) == 0) {
       lru.emplace_back(e.second.last_ns_, e.first);
     }
   }
@@ -897,7 +998,7 @@ bool CacheBase::TakeVictim(const std::string &keep, bool clean_only,
     // The list is a snapshot: the copy may be gone, rewritten or in use.
     if (it == entries_.end() || k == keep) continue;
     if (clean_only && !it->second.dirty_.empty()) continue;
-    if (!busy_.insert(k).second) continue;
+    if (shared_.count(k) != 0 || !busy_.insert(k).second) continue;
     *size = it->second.size_;
     *key = std::move(k);
     return true;
@@ -1114,6 +1215,7 @@ clio::run::TaskResume CacheBase::FlushOpenKey(std::vector<FlushKey> *keys,
           op.tag_ = it->second.tag_;
           op.name_ = it->second.name_;
           op.ext_ = x;
+          op.ctx_ = it->second.FlushCtx();
           queued->push_back(std::move(op));
           ++k.left_;
           k.bytes_ += x.second - x.first;
@@ -1152,8 +1254,21 @@ void CacheBase::FlushRangeDone(std::vector<FlushKey> *keys, size_t i,
   Unlock(k.key_);
 }
 
+clio::run::TaskResume CacheBase::TestHoldFlush() {
+  CLIO_TASK_BODY_BEGIN
+  static const char *const path = std::getenv("CLIO_TEST_HOLD_FLUSH_FILE");
+  if (path == nullptr) CLIO_CO_RETURN;
+  for (bool first = true; std::ifstream(path).is_open(); first = false) {
+    if (first) HLOG(kWarning, "policy cache: test hook holds a flush");
+    CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
   CLIO_TASK_BODY_BEGIN
+  if (!keys->empty()) CLIO_CO_AWAIT(TestHoldFlush());
   {
     // Blobs are locked in key order (the one global order) as the window
     // reaches them, and each is released as soon as its last range lands.
@@ -1207,7 +1322,7 @@ clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
         } else {
           op.put_ = pers_client_.AsyncPutBlob(
               op.tag_, op.name_, op.ext_.first, len,
-              ctp::ipc::ShmPtr<>(op.buf_.shm_), -1.0f, Context(), 0,
+              ctp::ipc::ShmPtr<>(op.buf_.shm_), -1.0f, op.ctx_, 0,
               clio::run::PoolQuery::Local());
         }
         putting.push_back(std::move(op));
@@ -1242,6 +1357,7 @@ void CacheBase::LandBatchDone(std::vector<FlushKey> *keys, LandBatch *b,
 
 clio::run::TaskResume CacheBase::FlushAway(std::vector<FlushKey> *keys) {
   CLIO_TASK_BODY_BEGIN
+  if (!keys->empty()) CLIO_CO_AWAIT(TestHoldFlush());
   {
     // Ranges are copied out of volatile into one buffer per owner and sent
     // as one batch per kLandBatchBytes. A blob holds its lock (only blobs
@@ -1479,6 +1595,12 @@ clio::run::u32 CacheBase::OwnerOf(const TagId &tag, const std::string &name) {
   const clio::run::u32 n = core::PoolContainers(pool_id_);
   if (n <= 1) return container_id_;
   return core::FailoverContainer(pool_id_, core::BlobHash(tag, name) % n);
+}
+
+bool CacheBase::StandsIn(const TagId &tag, const std::string &name) {
+  const clio::run::u32 n = core::PoolContainers(pool_id_);
+  return n > 1 && OwnerOf(tag, name) == container_id_ &&
+         core::BlobHash(tag, name) % n != container_id_;
 }
 
 clio::run::TaskResume CacheBase::PutAtOwner(
@@ -1734,8 +1856,14 @@ clio::run::TaskResume CacheBase::PutBlob(
     const bool here = owner == container_id_;
     if (here) CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
-    const bool special = IsSpecial(task->flags_, task->context_);
-    if (!here && (!slot.Admitted() || AtOwner(task->flags_, task->context_))) {
+    const bool special = IsSpecial(task->flags_, task->context_) ||
+                         (IsWriteBack() && StandsIn(task->tag_id_, name));
+    // Another node sent it to the blob's owner, which it takes to be down and
+    // this node to stand in for. Here the owner is up: buffering the put would
+    // tell the sender it was applied, and apply it any time later (#1592).
+    const bool sent = task->IsRemote() || task->pool_query_.IsDirectIdMode();
+    if (!here && (sent || !slot.Admitted() ||
+                  AtOwner(task->flags_, task->context_))) {
       // Write-through, draining, a put persistent decides, or metadata: the
       // owner applies it, after any bytes of it buffered here have landed.
       clio::run::u32 prc = 0;
@@ -1874,7 +2002,8 @@ clio::run::TaskResume CacheBase::MultiPutAbsorbRecords(
       const bool here = owner == container_id_;
       CLIO_CO_AWAIT(Lock(key));
       clio::run::u32 rc = 0;
-      const bool special = IsSpecial(d.flags_, task->context_);
+      const bool special = IsSpecial(d.flags_, task->context_) ||
+                           StandsIn(d.tag_id_, d.blob_name_);
       bool bypass = false;
       if (!special) CLIO_CO_AWAIT(MakeRoom(key, d.size_, &bypass));
       if (bypass) {
@@ -1955,7 +2084,8 @@ clio::run::TaskResume CacheBase::MultiPutBlob(
     // record: each goes to its owner, as on write-through.
     const bool route =
         !IsWriteBack() ||
-        (!land && (!slot.Admitted() || AtOwner(0, task->context_)));
+        (!land && (task->IsRemote() || !slot.Admitted() ||
+                   AtOwner(0, task->context_)));
     for (size_t i = 0; HasPersistent() && attached && route &&
                        i < batch.size(); ++i) {
       all_here = all_here && OwnerOf(batch.descs_[i].tag_id_,
@@ -2015,7 +2145,7 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
       const core::MultiPutDesc &d = batch.descs_[i];
       // The common case only: anything else takes the per-record path.
       if (!batch.RecordValid(i) || IsSpecial(d.flags_, task->context_) ||
-          KnownFull(d.size_)) {
+          StandsIn(d.tag_id_, d.blob_name_) || KnownFull(d.size_)) {
         CLIO_CO_RETURN;
       }
       keys[i] = Key(d.tag_id_, d.blob_name_);
@@ -2091,6 +2221,122 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::ReadVolatile(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<core::BlobRegion> regions;
+    core::ForEachBlobRegion(*task, [&regions](const core::BlobRegion &r) {
+      regions.push_back(r);
+      return true;
+    });
+    *rc = 0;
+    for (size_t i = 0; i < regions.size() && *rc == 0; ++i) {
+      auto get = vol_client_.AsyncGetBlob(
+          task->tag_id_, name.c_str(), regions[i].blob_off_, regions[i].size_,
+          task->flags_, regions[i].data_, clio::run::PoolQuery::Local(),
+          task->context_);
+      CLIO_CO_AWAIT(get);
+      *rc = get->GetReturnCode();
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::FillAfterMiss(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    // No fill while volatile is full of dirty copies: it would re-read
+    // the blob from persistent only to have the copy refused.
+    const bool full = EvictCleanOnly() && KnownFull(task->size_) &&
+                      no_clean_.load(std::memory_order_relaxed);
+    if (task->GetReturnCode() == 0 && !full && ShouldFill(key)) {
+      auto sz = pers_client_.AsyncGetBlobSize(task->tag_id_, name,
+                                              clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(sz);
+      const clio::run::u64 max = params_.fill_max_size_;
+      if (sz->GetReturnCode() == 0 && max != 0 && sz->size_ > max) {
+        NoteTooBigToFill(key);
+      } else if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
+        clio::run::u32 frc = 0;
+        CLIO_CO_AWAIT(FillFromPersistent(task->tag_id_, name, sz->size_,
+                                         &frc));
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::GetBlobShared(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key, bool *served) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    *served = false;
+    CLIO_CO_AWAIT(LockShared(key));
+    // Every change to a blob's copies holds the blob exclusively (Lock), so
+    // while it is held shared the copy, if any, is whole and current, and
+    // without one persistent holds the newest bytes. A copy being filled
+    // is not used until its fill checked the drop sequence.
+    if (CachedForRead(key)) {
+      clio::run::u32 rc = 1;
+      CLIO_CO_AWAIT(ReadVolatile(task, name, &rc));
+      if (rc == 0) {
+        Touch(key);
+        task->SetReturnCode(0);
+        *served = true;
+      }
+      // A copy that failed to serve is dropped under the exclusive path.
+    } else {
+      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
+                                  task.template Cast<clio::run::Task>()));
+      *served = true;
+      // One reader fills; the others keep reading through meanwhile.
+      if (task->GetReturnCode() == 0 && ClaimFill(key)) {
+        CLIO_CO_AWAIT(FillAfterMiss(task, name, key));
+        ReleaseFill(key);
+      }
+    }
+    UnlockShared(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::GetBlobLocked(
+    clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
+    std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    CLIO_CO_AWAIT(Lock(key));
+    clio::run::u32 rc = 1;
+    if (Cached(key)) {
+      CLIO_CO_AWAIT(ReadVolatile(task, name, &rc));
+      if (rc == 0) {
+        Touch(key);
+        task->SetReturnCode(0);
+      } else {
+        // The copy failed to serve: flush what it holds, then read through.
+        CLIO_CO_AWAIT(Drop(key, true, &rc));
+        rc = 1;
+      }
+    }
+    if (rc != 0) {
+      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
+                                  task.template Cast<clio::run::Task>()));
+      CLIO_CO_AWAIT(FillAfterMiss(task, name, key));
+    }
+    Unlock(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::GetBlob(
     clio::run::shared_ptr<core::GetBlobTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -2108,51 +2354,9 @@ clio::run::TaskResume CacheBase::GetBlob(
     }
     CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
-    CLIO_CO_AWAIT(Lock(key));
-    clio::run::u32 rc = 1;
-    if (Cached(key)) {
-      std::vector<core::BlobRegion> regions;
-      core::ForEachBlobRegion(*task, [&regions](const core::BlobRegion &r) {
-        regions.push_back(r);
-        return true;
-      });
-      rc = 0;
-      for (size_t i = 0; i < regions.size() && rc == 0; ++i) {
-        auto get = vol_client_.AsyncGetBlob(
-            task->tag_id_, name.c_str(), regions[i].blob_off_,
-            regions[i].size_, task->flags_, regions[i].data_,
-            clio::run::PoolQuery::Local(), task->context_);
-        CLIO_CO_AWAIT(get);
-        rc = get->GetReturnCode();
-      }
-      if (rc == 0) {
-        Touch(key);
-        task->SetReturnCode(0);
-      } else {
-        // The copy failed to serve: flush what it holds, then read through.
-        CLIO_CO_AWAIT(Drop(key, true, &rc));
-        rc = 1;
-      }
-    }
-    if (rc != 0) {
-      CLIO_CO_AWAIT(ForwardToCore(Method::kGetBlob,
-                                  task.template Cast<clio::run::Task>()));
-      // No fill while volatile is full of dirty copies: it would re-read
-      // the blob from persistent only to have the copy refused.
-      const bool full = EvictCleanOnly() && KnownFull(task->size_) &&
-                        no_clean_.load(std::memory_order_relaxed);
-      if (task->GetReturnCode() == 0 && !full && ShouldFill(key)) {
-        auto sz = pers_client_.AsyncGetBlobSize(task->tag_id_, name,
-                                                clio::run::PoolQuery::Local());
-        CLIO_CO_AWAIT(sz);
-        if (sz->GetReturnCode() == 0 && sz->size_ > 0) {
-          clio::run::u32 frc = 0;
-          CLIO_CO_AWAIT(FillFromPersistent(task->tag_id_, name, sz->size_,
-                                           &frc));
-        }
-      }
-    }
-    Unlock(key);
+    bool served = false;
+    CLIO_CO_AWAIT(GetBlobShared(task, name, key, &served));
+    if (!served) CLIO_CO_AWAIT(GetBlobLocked(task, name, key));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2321,6 +2525,7 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->containers_ = out.containers_;
       task->liveness_change_ns_ = out.liveness_change_ns_;
       task->liveness_age_ns_ = out.liveness_age_ns_;
+      task->dropped_ids_ = out.dropped_ids_;
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
@@ -2353,6 +2558,7 @@ clio::run::TaskResume CacheBase::SyncTag(
     out.containers_ = task->containers_;
     out.liveness_change_ns_ = task->liveness_change_ns_;
     out.liveness_age_ns_ = task->liveness_age_ns_;
+    out.dropped_ids_ = task->dropped_ids_;
     LeaveRound(id, task->GetReturnCode(), &out);
   }
   CLIO_CO_RETURN;
@@ -2424,16 +2630,47 @@ clio::run::TaskResume CacheBase::DropTagCopies(
       task->SetReturnCode(frc);
       CLIO_CO_RETURN;
     }
-    std::vector<std::string> keys = KeysOf(tag.IsNull() ? nullptr : &tag);
     clio::run::u32 first = 0;
+    CLIO_CO_AWAIT(DropCopiesOf(tag, mode == kCopiesFlushDrop, &first));
+    task->SetReturnCode(first);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::DropCopiesOf(TagId tag, bool flush,
+                                              clio::run::u32 *first) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<std::string> keys = KeysOf(tag.IsNull() ? nullptr : &tag);
     for (size_t i = 0; i < keys.size(); ++i) {
       CLIO_CO_AWAIT(Lock(keys[i]));
       clio::run::u32 rc = 0;
-      CLIO_CO_AWAIT(Drop(keys[i], mode == kCopiesFlushDrop, &rc));
+      CLIO_CO_AWAIT(Drop(keys[i], flush, &rc));
       Unlock(keys[i]);
-      if (rc != 0 && first == 0) first = rc;
+      if (rc != 0 && *first == 0) *first = rc;
     }
-    task->SetReturnCode(first);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::MultiDelTag(
+    clio::run::shared_ptr<core::MultiDelTagTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Copies first: a dirty copy discarded here can no longer be flushed
+    // into persistent after the share below is gone (an orphan under the
+    // dead tag), and a clean one stops holding volatile space.
+    const std::vector<TagId> tags = core::DecodeMultiDelTags(task->tags_);
+    clio::run::u32 first = 0;
+    for (const TagId &tag : tags) {
+      if (tag.IsNull()) continue;  // never "every copy" from a tag list
+      CLIO_CO_AWAIT(DropCopiesOf(tag, false, &first));
+    }
+    (void)first;  // a discard has nothing to fail on but a missing copy
+    CLIO_CO_AWAIT(ForwardToCore(Method::kMultiDelTag,
+                                task.template Cast<clio::run::Task>()));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

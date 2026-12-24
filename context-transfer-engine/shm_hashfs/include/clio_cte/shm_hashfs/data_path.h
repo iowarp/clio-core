@@ -57,8 +57,10 @@
 #ifndef CLIO_CTE_SHM_HASHFS_DATA_PATH_H_
 #define CLIO_CTE_SHM_HASHFS_DATA_PATH_H_
 
+#include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 #include <clio_cte/hash_fs/hash_fs_client.h>
@@ -103,9 +105,14 @@ class DataPath {
   /**
    * Land the file's buffered pages at their owners, then raise its size and
    * mtime at its home to what this process wrote. No-op when nothing is
-   * unpublished.
+   * unpublished. Returns only once every publish of the file that started
+   * before this one finished sending has finished too, so a truncate after
+   * it cannot be undone by one of them (#1658). Publishes started later are
+   * not waited for: a thread publishing in a loop cannot starve it.
    * @param id the file's packed id
-   * @return 0 or an errno (EIO when pages did not land)
+   * @return 0; an errno when pages did not land; a negative errno when they
+   *         did and only the size could not be recorded: nothing is lost, it
+   *         stays pending and goes out with the next publish
    */
   int Publish(u64 id);
 
@@ -161,6 +168,11 @@ class DataPath {
   bool fill_reads_ = false;  ///< segment misses fill whole pages here
   std::mutex mu_;
   std::unordered_map<u64, Pending> pending_;
+  /** Ticket of the next Publish (all files; monotonic, under mu_). */
+  u64 next_ticket_ = 0;
+  /** Per file, tickets of publishes whose size advance is on its way. */
+  std::unordered_map<u64, std::set<u64>> publishing_;
+  std::condition_variable published_cv_;  ///< a publish finished (mu_)
 };
 
 }  // namespace clio::cte::shm_hashfs

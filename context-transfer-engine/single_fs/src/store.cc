@@ -148,12 +148,24 @@ int Store::ReadBlob(const core::TagId &tag, const std::string &name,
 }
 
 int Store::WriteBlob(const core::TagId &tag, const std::string &name,
-                     const std::string &bytes) {
+                     const std::string &bytes, bool in_place) {
   // Replace: the blob is exactly the new bytes (no old tail survives).
+  const clio::run::u32 flags =
+      core::kCtePutReplace | (in_place ? core::kCtePutInPlace : 0u);
   const clio::run::u32 rc =
       core_.PutBlob(tag, name, 0, bytes.size(), bytes.data(), -1.0f, nullptr,
-                    core::kCtePutReplace, PoolQuery::Local());
+                    flags, PoolQuery::Local());
   return CoreErrno(rc);
+}
+
+u64 Store::Generation() {
+  auto *ipc = CLIO_CPU_IPC;
+  return ipc->GetConnectedGeneration();
+}
+
+bool Store::RuntimeAlive() {
+  auto *ipc = CLIO_CPU_IPC;
+  return ctp::SystemInfo::IsProcessAlive(ipc->GetRuntimePid());
 }
 
 int Store::SyncTag(const core::TagId &tag) {
@@ -181,7 +193,9 @@ int Store::ReadInode(u64 ino, InodeRec *in, u32 *slot) {
 int Store::WriteInode(const InodeRec &in, u32 slot) {
   std::string blob;
   EncodeInode(in, &blob);
-  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob);
+  // In place: the other slot stays valid until a superblock synced after this
+  // one moves W past it.
+  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob, true);
 }
 
 int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
@@ -203,7 +217,7 @@ int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
 int Store::WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot) {
   std::string blob;
   EncodeDirBlock(b, &blob);
-  return WriteBlob(meta_, BlockName(dir, block, slot), blob);
+  return WriteBlob(meta_, BlockName(dir, block, slot), blob, true);  // as above
 }
 
 void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
@@ -218,6 +232,12 @@ void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
 
 int Store::SyncMeta() { return SyncTag(meta_); }
 
+int Store::SnapshotCore() {
+  auto f = core_.AsyncFlushMetadata(PoolQuery::Local(), 0);
+  f.Wait();
+  return CoreErrno(f->GetReturnCode());
+}
+
 int Store::PutChunk(const Chunk &c) {
   fmt::ChunkHeader h;
   h.chunk_no_ = c.no;
@@ -225,7 +245,9 @@ int Store::PutChunk(const Chunk &c) {
   h.last_seq_ = c.last_seq;
   std::string blob;
   fmt::EncodeChunk(h, c.payload, &blob);
-  return WriteBlob(journal_, fmt::ChunkName(c.no), blob);
+  // In place: a chunk number is written again only if its commit failed, so
+  // nobody was told that its records are durable.
+  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true);
 }
 
 int Store::ListChunks(std::vector<u64> *out) {
@@ -263,26 +285,79 @@ void Store::DeleteChunk(u64 no) {
   d.Wait();
 }
 
+int Store::SetAsideChunk(u64 no, u64 gen) {
+  const std::string name = fmt::ChunkName(no);
+  std::string blob;
+  int rc = ReadBlob(journal_, name, &blob);
+  if (rc == EIO) return rc;
+  if (rc == 0 && !blob.empty()) {
+    rc = WriteBlob(journal_, "lost." + std::to_string(gen) + "." + name, blob,
+                   /*in_place=*/false);
+    if (rc != 0) return rc;
+  }
+  DeleteChunk(no);
+  return 0;
+}
+
+int Store::SyncIsDeferred(u32 *deferred) {
+  auto f = core_.AsyncSyncTag(journal_, PoolQuery::Local());
+  f.Wait();
+  *deferred = f->deferred_ != 0 ? 1 : 0;
+  return CoreErrno(f->GetReturnCode());
+}
+
 int Store::SyncJournal() { return SyncTag(journal_); }
 
-int Store::ReadSupers(std::vector<Super> *out) {
+int Store::ReadSupers(std::vector<Super> *out, BadSupers *bad) {
   out->clear();
+  BadSupers found;
   for (u32 s = 0; s < 2; ++s) {
     std::string blob;
     const int rc = ReadBlob(meta_, "super." + std::to_string(s), &blob);
     if (rc == EIO) return EIO;
     Super sb;
-    if (rc == 0 && DecodeSuper(blob, &sb)) out->push_back(sb);
+    if (rc != 0) continue;  // no such copy
+    switch (DecodeSuper(blob, &sb)) {
+      case SuperState::kValid:
+        out->push_back(sb);
+        break;
+      case SuperState::kDamaged:
+        found.damaged++;
+        break;
+      case SuperState::kNewer:
+        found.newer++;
+        found.newer_gen = std::max(found.newer_gen, sb.gen);
+        break;
+    }
   }
+  if (bad != nullptr) *bad = found;
   std::sort(out->begin(), out->end(),
             [](const Super &a, const Super &b) { return a.gen > b.gen; });
+  return 0;
+}
+
+int Store::IsBlank(bool *blank) {
+  *blank = false;
+  for (const core::TagId &tag : {meta_, journal_, data_}) {
+    auto f = core_.AsyncGetContainedBlobs(tag, PoolQuery::Local());
+    f.Wait();
+    if (f->GetReturnCode() != 0) return EIO;
+    for (const std::string &name : f->blob_names_) {
+      const bool root = tag == meta_ && (name == InodeName(kRootIno, 0) ||
+                                         name == BlockName(kRootIno, 0, 0));
+      if (!root) return 0;
+    }
+  }
+  *blank = true;
   return 0;
 }
 
 int Store::WriteSuper(const Super &s) {
   std::string blob;
   EncodeSuper(s, &blob);
-  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob);
+  // In place: this is the older of the two copies, and the other stays the
+  // one in use until this one is synced (Fs::CommitSuper).
+  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob, true);
 }
 
 int Store::DeleteKeys(std::vector<core::MultiDelKey> *keys) {

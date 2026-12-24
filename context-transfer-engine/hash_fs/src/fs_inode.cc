@@ -71,8 +71,9 @@ constexpr double kStoreBusyPollUs = 20.0;
  * CLIO_TEST_INODE_FLUSH_DELAY_FILE exists; its first line is
  * "<packed inode> <microseconds>". The file is read at most every 500 ms,
  * so an armed hook takes effect within that. Unset: one cached getenv.
+ * A negative number makes every store of the record fail instead (#1690).
  * @param packed the inode
- * @return the delay in microseconds (0 = none)
+ * @return the delay in microseconds (0 = none, < 0 = fail the store)
  */
 double InodeFlushDelayUs(clio::run::u64 packed) {
   static const char *path = [] {
@@ -95,7 +96,7 @@ double InodeFlushDelayUs(clio::run::u64 packed) {
     std::ifstream in(path);
     unsigned long long ino = 0;
     double us = 0.0;
-    if (in.is_open() && (in >> ino >> us) && us > 0.0) {
+    if (in.is_open() && (in >> ino >> us) && us != 0.0) {
       armed_ino = static_cast<clio::run::u64>(ino);
       armed_us = us;
     }
@@ -283,7 +284,9 @@ clio::run::TaskResume Runtime::InodeDiscard(const FsReq &req) {
       handles_.erase(it);
     }
   }
-  CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  if ((req.flags_ & kDiscardKeepRecord) == 0) {
+    CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -361,11 +364,23 @@ static void TraceInodeRec(const char *what, clio::run::u64 packed,
        ok ? "" : " (undecodable)");
 }
 
+/** Test hook (#1693): while the file named by CLIO_TEST_INODE_STORE_FAIL_FILE
+ *  exists, no inode record is stored. Unset: one cached getenv.
+ *  @return true if armed */
+static bool InodeStoreFailArmed() {
+  static const char *path = std::getenv("CLIO_TEST_INODE_STORE_FAIL_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
+
 clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
                                                     const std::string &rec,
                                                     int &rc) {
   CLIO_TASK_BODY_BEGIN
   TraceInodeRec("store", packed, rec, container_id_);
+  if (InodeStoreFailArmed()) {
+    rc = EIO;
+    CLIO_CO_RETURN;
+  }
   {
     bool ready = false;
     CLIO_CO_AWAIT(AwaitCteReady(ready));
@@ -655,7 +670,8 @@ void Runtime::FinishInodeWorkLocked(const FsInodeWork &w, int src,
   }
 }
 
-clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
+clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since,
+                                           clio::run::u64 only) {
   CLIO_TASK_BODY_BEGIN
   if (err != nullptr) *err = 0;
   std::unordered_set<clio::run::u64> failed;  // tried this call; stay dirty
@@ -678,12 +694,16 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       if (first_scan) {
         upto = dirty_seq_;
         CaptureStoringLocked(since, upto, &owed);  // before this takes any
+        if (only != 0) {
+          std::erase_if(owed,
+                        [only](const auto &o) { return o.first != only; });
+        }
         first_scan = false;
       }
       for (auto it = inode_dirty_.begin(); it != inode_dirty_.end();) {
         const clio::run::u64 packed = *it;
-        if (failed.count(packed) != 0) {
-          ++it;  // a later flush retries it
+        if (failed.count(packed) != 0 || (only != 0 && packed != only)) {
+          ++it;  // a later flush stores it
           continue;
         }
         if (since != 0 && !DirtiedAfterLocked(packed, since)) {
@@ -714,8 +734,12 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       if (store_delay_us > 0.0) {
         CLIO_CO_AWAIT(clio::run::yield(store_delay_us));  // test hook
       }
-      CLIO_CO_AWAIT(StoreAndPushInode(w.packed, w.rec, w.push, w.holders,
-                                      w.leases, src, &gone));
+      if (store_delay_us < 0.0) {
+        src = EIO;  // test hook
+      } else {
+        CLIO_CO_AWAIT(StoreAndPushInode(w.packed, w.rec, w.push, w.holders,
+                                        w.leases, src, &gone));
+      }
       std::lock_guard<std::mutex> g(meta_mu_);
       FinishInodeWorkLocked(w, src, gone, since, err, &failed);
     }
@@ -747,6 +771,42 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
 clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
                                          FsResp &resp, clio::run::u64 *lease) {
   CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 t0 = SteadyMs();
+  for (int attempt = 0;; ++attempt) {
+    const clio::run::u32 asked = InodeOwner(packed);
+    bool lost = false;
+    CLIO_CO_AWAIT(StatInodeOnce(packed, resp, lease, &lost));
+    if (!lost) {
+      if (attempt > 0) {
+        HLOG(kWarning, "filesystem: stat of inode {}: its home was lost; "
+             "answered by container {} after {} ms (rc {})", packed,
+             InodeOwner(packed), SteadyMs() - t0, resp.rc_);
+      }
+      break;
+    }
+    // The home died with the fetch in flight. Once its death is declared
+    // InodeOwner names the stand-in, which loads the inode from its
+    // replicated CTE record (as BlockHome does for table blocks, #1263):
+    // ask again as soon as it is named, or after kStatLostRecallMs in case
+    // the home was only slow and answers now.
+    const clio::run::u64 w0 = SteadyMs();
+    while (InodeOwner(packed) == asked &&
+           SteadyMs() - w0 < kStatLostRecallMs &&
+           SteadyMs() - t0 < kStatLostRetryMs) {
+      CLIO_CO_AWAIT(clio::run::yield(kStatLostPollUs));
+    }
+    if (SteadyMs() - t0 >= kStatLostRetryMs) break;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StatInodeOnce(clio::run::u64 packed,
+                                             FsResp &resp,
+                                             clio::run::u64 *lease,
+                                             bool *lost) {
+  CLIO_TASK_BODY_BEGIN
+  *lost = false;
   resp = FsResp();
   const clio::run::u32 home = InodeOwner(packed);
   if (home == container_id_) {
@@ -812,7 +872,7 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
   r.a_ = container_id_;
   r.b_ = fetch ? 1u : 0u;  // register for pushes only when we will cache it
   const clio::run::u64 asked_ms = SteadyMs();
-  CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp));
+  CLIO_CO_AWAIT(CallShard(home, kShardInodeStat, r, resp, lost));
   // Fetched now (registered with the lease from asked_ms) or not cached at
   // all: a client may keep it no longer than that lease, and not at all
   // when this node did not register.
@@ -1071,11 +1131,12 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
     // Another container stored the latest record: it served the inode while
     // this one was away (a failover), so this container's stream state is
     // older than the record -- a truncate there must not be undone by the
-    // larger size this stream still remembers. The record is never behind an
-    // acknowledged size (AdvanceSize and truncate store it before replying),
-    // so it is the size. Otherwise the record is a floor: this container's
-    // stream may hold appends merged after the record was written (kMax never
-    // lowers a size the stream already has).
+    // larger size this stream still remembers. The record is never behind a
+    // size a stand-in acknowledged or an fsync covered, so it is the size.
+    // Otherwise the record is a floor: this container's stream may hold sizes
+    // from after the record was written (kMax never lowers a size the stream
+    // already has) -- unless the node rebooted since: then those may be newer
+    // than the data, and the record is the size again (#1690).
     const auto op = served_elsewhere ? clio::cte::stream::StreamSizeOp::kSet
                                      : clio::cte::stream::StreamSizeOp::kMax;
     if (stream_hold_) {
@@ -1083,7 +1144,7 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
       // homes the stream too). Reconciling in-process also releases the
       // stream if it was restored and held since the restart.
       auto &stream = static_cast<clio::cte::stream::Runtime &>(*stream_hold_);
-      stream.ReconcileRestored(tag, op, size);
+      stream.ReconcileRestored(tag, op, size, /*in_wal=*/true);
     } else if (size != 0 || served_elsewhere) {
       clio::run::u32 src = 0;
       CLIO_CO_AWAIT(FileSizeOp(tag, op, size, nullptr, nullptr, &src));
@@ -1103,7 +1164,10 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   {
     bool ready = false;
     CLIO_CO_AWAIT(AwaitCteReady(ready));
-    if (!ready) CLIO_CO_RETURN;
+    if (!ready) {
+      if (err != nullptr) *err = EIO;  // not looked for: not "no such inode"
+      CLIO_CO_RETURN;
+    }
   }
   const clio::cte::core::TagId tag = FsUnpack(packed);
   std::string rec;

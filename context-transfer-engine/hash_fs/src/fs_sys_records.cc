@@ -82,6 +82,10 @@ std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
 /** Blob that held the id reservation before it moved to IdsKey (read only,
  *  so a reservation stored by an earlier build is still honoured). */
 std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
+/** Key holding container `c`'s volume version. */
+std::string VolumeKey(clio::run::u32 c) {
+  return "~volume." + std::to_string(c);
+}
 /** Blob holding container `c`'s orphan list. */
 std::string OrphansBlob(clio::run::u32 c) {
   return "orphans." + std::to_string(c);
@@ -311,6 +315,48 @@ clio::run::TaskResume Runtime::ResolveSysTags() {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
+  CLIO_TASK_BODY_BEGIN
+  ok = true;
+  // Its own log, and the named tag, where builds before #1595 kept it. That
+  // tag is not known on the first start after an upgrade: those builds wrote
+  // no version this one does not know.
+  const clio::cte::core::TagId tags[] = {LocalSysTag(),
+                                         SysTagId(&sys_tag_id_)};
+  for (const clio::cte::core::TagId &tag : tags) {
+    if (tag.IsNull()) continue;
+    std::string rec;
+    int rc = 0;
+    clio::run::u32 found = 0;
+    CLIO_CO_AWAIT(ReadLocalKey(tag, VolumeKey(container_id_), &rec, &rc));
+    FsDec d(rec.data(), rec.size());
+    if (rc != ENOENT && (rc != 0 || !d.U32(&found))) found = ~0u;
+    if (found > kHfsVolumeVersion) {
+      HLOG(kError, "filesystem: container {} was written by a newer build "
+           "(volume version {}, this build knows up to {}); not serving it. "
+           "Nothing was changed", container_id_, found, kHfsVolumeVersion);
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+  }
+  // Now, before this container writes anything else.
+  std::string rec;
+  FsEnc(&rec).U32(kHfsVolumeVersion);
+  for (const clio::cte::core::TagId &tag : tags) {
+    if (tag.IsNull()) continue;
+    auto p = cte_.AsyncTagSetXattr(tag, VolumeKey(container_id_), rec, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(p);
+    if (p->GetReturnCode() != 0) {
+      HLOG(kError, "filesystem: storing the volume version failed (rc {})",
+           p->GetReturnCode());
+      ok = false;
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::StepSysTags() {
   CLIO_TASK_BODY_BEGIN
   if (!sys_checked_.load() || !xattr_checked_.load()) {
@@ -323,7 +369,6 @@ clio::run::TaskResume Runtime::StepSysTags() {
 
 clio::run::TaskResume Runtime::LoadSysRecords() {
   CLIO_TASK_BODY_BEGIN
-  CLIO_CO_AWAIT(LoadLocalSysTags());
   // With everything in this node's log the names are only compared, later
   // (StepSysTags): asking now would wait for a name's owner that is down.
   if (!ids_loaded_.load() || SysTagId(&sys_tag_id_).IsNull() ||

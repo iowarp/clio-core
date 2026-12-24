@@ -1208,6 +1208,9 @@ class Client : public clio::cte::core::Client {
 
   /** Longest wait for the background size drain before publishing here. */
   static constexpr double kSizeDrainWaitMs = 1000.0;
+  /** WaitSizeDrained gives up (EIO) when a drain in flight has not come
+   *  back in this long: the runtime is not answering (#1658). */
+  static constexpr double kSizeDrainGiveUpMs = 60000.0;
 
   /**
    * stat(2)-shaped query: existence and logical size.

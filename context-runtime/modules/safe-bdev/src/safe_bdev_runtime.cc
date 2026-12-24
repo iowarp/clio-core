@@ -94,6 +94,9 @@ clio::run::TaskStat Runtime::GetTaskStats(const clio::run::Task *task) const {
     case Method::kFreeBlocks:
       // Slot bookkeeping under alloc_mu_ — small and bounded.
       return cost::Fixed(6, 10.0F);
+    case Method::kListHeld:
+      // Restart only: copies the held blocks out of the log's model.
+      return cost::Fixed(50, 100.0F);
     case Method::kBuildParity:
       // Reed-Solomon encode over dirty stripes: the CPU-heaviest periodic.
       return cost::Fixed(500, 600.0F);
@@ -1138,6 +1141,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     }
   }
 
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
   if (recovered) {
     // Rebuild every data member's slot allocator from the recovered live set:
     // decode each live banded offset -> (member d, slot s) -> live_. Then set
@@ -1146,30 +1150,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     // was persisted on the parity members before restart).
     const std::vector<clio::run::bdev::LiveBlock> &live =
         alloc_log_.live(kAllocGroup);
-    for (const auto &b : live) {
-      clio::run::u32 d = 0;
-      clio::run::u64 s = 0, within = 0;
-      Unband(b.offset, d, s, within);
-      if (d < data_alloc_.size()) {
-        MemberAlloc &ma = data_alloc_[d];
-        ma.live_.insert(s);
-        if (within != 0 || ma.packed_.count(s) != 0) {
-          // A packed slot (#1343): rebuild its unit mask from every live
-          // block in it. A block at offset 0 recorded first as a short
-          // whole-slot block folds into the mask too.
-          auto pl = ma.part_len_.find(s);
-          if (pl != ma.part_len_.end()) {
-            ma.TakeUnits(s, 0, static_cast<clio::run::u32>(
-                                   (pl->second + kSubUnit - 1) / kSubUnit));
-          }
-          ma.TakeUnits(s, static_cast<clio::run::u32>(within / kSubUnit),
-                       static_cast<clio::run::u32>(
-                           (b.size + kSubUnit - 1) / kSubUnit));
-        } else if (b.size < kChunkLen) {
-          ma.part_len_[s] = b.size;
-        }
-      }
-    }
+    for (const auto &b : live) (void)SeatLiveBlock(b.offset, b.size);
     clio::run::u64 total_live = 0;
     for (auto &a : data_alloc_) {
       clio::run::u64 maxs = 0;
@@ -1549,6 +1530,19 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
     task->return_code_ = kNotHomeRc;
     CLIO_CO_RETURN;
   }
+  const auto mode = static_cast<clio::run::bdev::FreeMode>(task->mode_);
+  if (mode == clio::run::bdev::FreeMode::kHold) {
+    HoldBlocks(task->blocks_,
+               clio::run::bdev::HoldOwner{task->owner_pool_,
+                                          task->owner_container_});
+    task->return_code_ = 0;
+    CLIO_CO_RETURN;
+  }
+  if (mode == clio::run::bdev::FreeMode::kInUse) {
+    AdoptBlocks(task->blocks_);
+    task->return_code_ = 0;
+    CLIO_CO_RETURN;
+  }
   FaultMembersOnDeadNodes();
   // Decode each block to (member d, slot s) and release the slot on that
   // member. Parity is untouched (#1126): it covers the column's physical
@@ -1582,6 +1576,97 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
     alloc_log_.LogFree(kAllocGroup, b.offset_, b.size_, 0);
   }
   alloc_log_.Append();  // survives a process crash, as AllocateBlocks
+  if (mode == clio::run::bdev::FreeMode::kRelease) {
+    for (size_t i = 0; i < task->blocks_.size(); ++i) {
+      held_bytes_.fetch_sub(task->blocks_[i].size_, std::memory_order_relaxed);
+    }
+  }
+  task->return_code_ = 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::HoldBlocks(const clio::run::priv::vector<Block> &blocks,
+                         const clio::run::bdev::HoldOwner &owner) {
+  clio::run::u64 bytes = 0;
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const Block &b = blocks[i];
+    bytes += b.size_;
+    alloc_log_.LogPendingFree(kAllocGroup, b.offset_, b.size_, 0, owner);
+  }
+  alloc_log_.Append();
+  held_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+bool Runtime::SeatLiveBlock(clio::run::u64 offset, clio::run::u64 size) {
+  clio::run::u32 d = 0;
+  clio::run::u64 s = 0, within = 0;
+  Unband(offset, d, s, within);
+  if (d >= data_alloc_.size()) return false;
+  MemberAlloc &ma = data_alloc_[d];
+  ma.live_.insert(s);
+  if (within != 0 || ma.packed_.count(s) != 0) {
+    // A packed slot (#1343): rebuild its unit mask from every live block in
+    // it. A block at offset 0 recorded first as a short whole-slot block
+    // folds into the mask too.
+    auto pl = ma.part_len_.find(s);
+    if (pl != ma.part_len_.end()) {
+      ma.TakeUnits(s, 0, static_cast<clio::run::u32>(
+                             (pl->second + kSubUnit - 1) / kSubUnit));
+    }
+    ma.TakeUnits(
+        s, static_cast<clio::run::u32>(within / kSubUnit),
+        static_cast<clio::run::u32>((size + kSubUnit - 1) / kSubUnit));
+  } else if (size < kChunkLen) {
+    ma.part_len_[s] = size;
+  }
+  return true;
+}
+
+void Runtime::AdoptBlocks(const clio::run::priv::vector<Block> &blocks) {
+  std::lock_guard<std::mutex> alloc_g(alloc_mu_);
+  clio::run::u64 lost = 0;
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const Block &b = blocks[i];
+    if (!alloc_log_.LogInUse(kAllocGroup, b.offset_, b.size_, 0)) continue;
+    clio::run::u32 d = 0;
+    clio::run::u64 s = 0, within = 0;
+    Unband(b.offset_, d, s, within);
+    if (!SeatLiveBlock(b.offset_, b.size_)) continue;
+    ++lost;
+    MemberAlloc &ma = data_alloc_[d];
+    ma.free_.erase(s);
+    for (; ma.high_water_ <= s; ++ma.high_water_) {
+      if (ma.live_.count(ma.high_water_) == 0) ma.free_.insert(ma.high_water_);
+    }
+    if (s >= array_high_water_) {
+      array_high_water_ = s + 1;
+      alloc_log_.LogGroupOpen(kHighWaterGroup, 0, array_high_water_, 0, 0);
+    }
+    // Its stripe's parity may predate the data: encode it again.
+    std::lock_guard<std::mutex> g(slot_mu_);
+    written_slots_.insert(s);
+    dirty_slots_.insert(s);
+    ++slot_gen_[s];
+  }
+  alloc_log_.Append();
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
+  if (lost != 0) {
+    HLOG(kWarning, "safe_bdev: {} block(s) of recovered blobs had lost their "
+         "allocation record; allocated again", lost);
+  }
+}
+
+clio::run::TaskResume Runtime::ListHeld(
+    clio::run::shared_ptr<ListHeldTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  if (IsHome()) {
+    const clio::run::bdev::HoldOwner owner{task->owner_pool_,
+                                           task->owner_container_};
+    for (const auto &b : alloc_log_.held(kAllocGroup, owner)) {
+      task->blocks_.push_back(Block(b.offset, b.size, b.block_type));
+    }
+  }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2453,6 +2538,8 @@ clio::run::TaskResume Runtime::GetStats(clio::run::shared_ptr<GetStatsTask> &tas
   if (IsHome()) {
     FaultMembersOnDeadNodes();
     ArrayCapacity(&total, &remaining);
+    // Held blocks count as free: the CTE frees them on demand (#1605).
+    remaining += held_bytes_.load(std::memory_order_relaxed);
   }
   task->remaining_size_ = remaining;
   task->total_size_ = total;
@@ -3415,6 +3502,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     // members roster -- found by the dashboard's member-table test (#990).
     clio::run::u64 cap_total = 0, cap_remaining = 0;
     if (IsHome()) ArrayCapacity(&cap_total, &cap_remaining);
+    cap_remaining += held_bytes_.load(std::memory_order_relaxed);
     pk.pack_map(18);
     pk.pack("pool_name");     pk.pack(pool_name_);
     pk.pack("max_failures");  pk.pack(max_failures_);

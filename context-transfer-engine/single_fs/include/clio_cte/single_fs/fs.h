@@ -172,17 +172,34 @@ class Fs {
   std::int64_t Append(u64 ino, const char *buf, size_t n);
   /** fallocate without KEEP_SIZE: raise the size to `end`. */
   int Allocate(u64 ino, u64 end);
-  /** fsync / fsyncdir: the inode's data and every record changing it. */
-  int Fsync(u64 ino);
+  /**
+   * The losses (InodeEnt::lost_seq) a handle opened now need not hear of:
+   * all of them, except a latest one no handle has reported yet.
+   * @param ino the inode
+   * @return the value to start the handle's `seen` counter with
+   */
+  u64 SampleLost(u64 ino);
+  /**
+   * fsync / fsyncdir: the inode's data and every record changing it.
+   * @param ino the inode
+   * @param seen the calling handle's loss counter (SampleLost), updated here;
+   *        nullptr: no handle, a loss is reported unless one already was
+   * @return 0 or an errno; EIO when a replaced runtime may have lost data
+   *         this handle had not synced
+   */
+  int Fsync(u64 ino, u64 *seen = nullptr);
   /**
    * close of a handle that may have written: report a write that could not
    * be stored, as far as known now. It neither syncs (fsync does) nor waits
    * for buffered pages to land below the shm cache: a flush failing later
    * is reported by fsync, or by a later close of a file with unsynced data.
+   * Unsynced data that went down with its runtime is reported here too.
    * @param ino the inode
-   * @return 0, or the errno of a failed flush (ENOSPC for a full store)
+   * @param seen the handle's loss counter, as in Fsync
+   * @return 0, or the errno of a failed flush (ENOSPC for a full store), or
+   *         EIO for data lost with the runtime
    */
-  int Flush(u64 ino);
+  int Flush(u64 ino, u64 *seen = nullptr);
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
@@ -347,16 +364,60 @@ class Fs {
    * @return 0 or an errno
    */
   int CleanStale(u64 ino, u64 from, u64 hw, u64 known_end);
+  /**
+   * Remove a file's stored bytes past its logged size, and log that they are
+   * gone. The caller holds the file's size lock.
+   *
+   * The record that set the size must be device-synced (WaitDurable) first. If
+   * it is lost after the bytes are removed, the file comes back at its old size
+   * with zeros where fsynced data was (#1586). Having put the record is enough
+   * for a process kill but not for power loss: the core frees the pages' blocks
+   * at once and may give them to another file, so the old size would return
+   * over that file's data.
+   * @param size the file's size
+   * @param hw the stale-extent bound, as for CleanStale
+   * @param known_end end of the bytes this mount may have put
+   * @return 0 or an errno; after an error the trim is still pending (hw stays
+   *         above the size) and the next growth or shrink does it
+   */
+  int TrimHeld(u64 ino, u64 size, u64 hw, u64 known_end);
   /** Truncate to `size` (grow or shrink), under the size lock. */
   int TruncateFile(u64 ino, u64 size);
   /** Log that no stored byte lies at or past `size` (kRecTrim). */
   int MarkTrimmed(u64 ino, u64 size);
   /** The size lock of an open (so pinned) file. */
   std::mutex *SizeMutex(u64 ino, int *rc);
+  /**
+   * Notice a replaced runtime: every file with data put and not yet synced
+   * may have lost it, also when the next sync finds nothing to complain of.
+   */
+  void NoteRuntime();
+  /**
+   * Hand a handle the loss it has not heard of. Caller holds mu_.
+   * @param e the file
+   * @param seen the handle's counter, or nullptr (see Fsync)
+   * @return EIO, or 0 when there is nothing new
+   */
+  static int TakeLostLocked(InodeEnt *e, u64 *seen);
 
   // ---- durability (fs_durable.cc) ----
   void Loop();
+  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
   int FlushJournal();
+  /**
+   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * CommitChunk returned) and mu_.
+   * @param c receives the chunk
+   * @return false when nothing is buffered
+   */
+  bool TakeJournalLocked(Chunk *c);
+  /**
+   * Put and sync a taken chunk; on failure its records go back in front of
+   * the buffer. Caller holds dmu_.
+   * @param c the chunk TakeJournalLocked filled
+   * @return 0 or an errno
+   */
+  int CommitChunk(const Chunk &c);
   int WriteBack();
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
@@ -364,6 +425,27 @@ class Fs {
    */
   template <typename F>
   int CommitSuper(F change);
+  /**
+   * Load the current superblock into committed_. A blank store is formatted;
+   * a store that holds anything but has no superblock this version can use is
+   * refused and left as it is.
+   * @return 0, EIO (no usable superblock) or EPROTO (another version's store)
+   */
+  int LoadSuper();
+  /**
+   * Test hook: CLIO_TEST_OLD_FORMAT=1 makes this build format and mount like
+   * the builds before layout 2 (no layout bump, no core snapshot at mount).
+   * @return true if the hook is set
+   */
+  static bool OldFormatForced();
+
+  /**
+   * Test hook: CLIO_TEST_KILL_AT=<point> ends the process at `point`
+   * without any cleanup, as a SIGKILL there would.
+   * @param point name of this point
+   */
+  static void KillPoint(const char *point);
+
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
   /** Log the cache and free-pipeline counters (Options::stats_s). */
@@ -394,6 +476,32 @@ class Fs {
   void FreeOrphans();
   int WaitDurable(u64 seq);
   int Recover();
+  /**
+   * Decide about a journal with durable records missing before chunk `no`:
+   * fail, or, when the filesystem is recorded as written with deferred syncs,
+   * go on without the rest, which is moved aside.
+   * @param nos every chunk in the journal, ascending
+   * @param no the chunk that does not continue it
+   * @param expect the first record that is missing
+   * @param what what is wrong with the chunk
+   * @return 0 to end the replay here, EIO to refuse the mount
+   */
+  int JournalGap(const std::vector<u64> &nos, u64 no, u64 expect,
+                 const std::string &what);
+  /**
+   * Record in the superblock whether the journal's syncs are deferred from
+   * now on. Runs at the end of recovery, so the replay used what was recorded
+   * when the chunks were put, not today's setting.
+   * @return 0 or an errno
+   */
+  int RecordSyncMode();
+  /**
+   * Apply the journal's records after the superblock's written-back point.
+   * @param from_chunk the superblock's first chunk
+   * @param after_seq the last record the items already hold
+   * @return 0, or an errno; EIO when durable records are missing (nothing is
+   *         deleted then, and the namespace must not be mounted)
+   */
   int ReplayJournal(u64 from_chunk, u64 after_seq);
 
   Options opt_;
@@ -488,6 +596,8 @@ class Fs {
   std::atomic<u64> data_ops_{0};
   /** data_ops_ when the last successful data sync started. */
   std::atomic<u64> data_synced_{0};
+  /** The runtime NoteRuntime last saw (Store::Generation). */
+  std::atomic<u64> data_generation_{0};
   std::mutex sync_mu_;  ///< one data sync at a time (group commit)
   /** Per-page cleanup: ino -> one past its highest stored page, scanned
    *  once per mount on first need (px_mu_). */

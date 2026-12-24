@@ -61,6 +61,7 @@ extern "C" void clio_cte_locate_register(
 #include <clio_cte/core/dpe/dpe.h>
 #include <clio_cte/core/core_task_stats.h>
 #include <clio_cte/core/core_runtime.h>
+#include <clio_cte/core/record_log.h>
 #include <clio_ctp/serialize/msgpack_wrapper.h>
 #include <clio_ctp/io/io_error.h>
 
@@ -172,8 +173,98 @@ constexpr double kSlowSnapshotMs = 1000.0;
 // Unlogged metadata changes (blob scores) wait at most this long for a full
 // snapshot (milliseconds).
 constexpr clio::run::u64 kSnapshotMaxAgeMs = 60000;
+
+/**
+ * Test hook: CLIO_TEST_KILL_AT=<point> ends the runtime at once, without any
+ * cleanup, when it reaches `point` -- as a SIGKILL there would.
+ * @param point name of this point
+ */
+void TestKillPoint(const char *point) {
+  const char *at = std::getenv("CLIO_TEST_KILL_AT");
+  if (at == nullptr || std::strcmp(at, point) != 0) return;
+  std::fprintf(stderr, "CLIO_TEST_KILL_AT: exiting at %s\n", point);
+  std::fflush(stderr);
+  std::_Exit(137);
+}
+/**
+ * Test hook (#1666): CLIO_TEST_SNAPSHOT_PAUSE_MS=<ms> holds the first
+ * snapshot of this process for that long, just before its file is closed,
+ * so a second flush can run in the window.
+ * @return the pause in ms for this call (0: none)
+ */
+clio::run::u64 TestSnapshotPauseMs() {
+  static std::atomic<bool> used{false};
+  const char *e = std::getenv("CLIO_TEST_SNAPSHOT_PAUSE_MS");
+  if (e == nullptr || used.exchange(true)) return 0;
+  return std::strtoull(e, nullptr, 10);
+}
+/**
+ * Test hook (#1666): CLIO_TEST_NO_SNAPSHOT_GUARD=1 lets snapshots overlap,
+ * as before the guard (the control).
+ * @return true when the guard is off
+ */
+bool TestNoSnapshotGuard() {
+  static const bool off = [] {
+    const char *e = std::getenv("CLIO_TEST_NO_SNAPSHOT_GUARD");
+    return e != nullptr && e[0] == '1';
+  }();
+  return off;
+}
+/**
+ * Test hook (#1673): CLIO_TEST_SNAPSHOT_TAKES_BUSY=1 writes a blob whose
+ * token cannot be had as it stands, and publishes, as before (the control).
+ * @return true when busy blobs are taken
+ */
+bool TestSnapshotTakesBusy() {
+  static const bool on = [] {
+    const char *e = std::getenv("CLIO_TEST_SNAPSHOT_TAKES_BUSY");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+/**
+ * Test hook (#1673): CLIO_TEST_REPLICA_WRITE_PAUSE=<blob>:<ms> holds each
+ * replica write of that blob that long while its old layout is moved out.
+ * @param blob_name the blob being written
+ * @return the pause in ms (0: none)
+ */
+clio::run::u64 TestReplicaWritePauseMs(const std::string &blob_name) {
+  const char *e = std::getenv("CLIO_TEST_REPLICA_WRITE_PAUSE");
+  if (e == nullptr) return 0;
+  const std::string spec(e);
+  const size_t colon = spec.rfind(':');
+  if (colon == std::string::npos || spec.substr(0, colon) != blob_name) {
+    return 0;
+  }
+  return std::strtoull(spec.c_str() + colon + 1, nullptr, 10);
+}
+/**
+ * How long a metadata snapshot goes on without getting any further blob's
+ * write token before it is abandoned (#1673). Live holders under load were
+ * seen to take 4 s; the snapshot holds nothing while it waits.
+ * @return ms (CLIO_TEST_SNAPSHOT_TOKEN_WAIT_MS overrides)
+ */
+clio::run::u64 SnapshotTokenWaitMs() {
+  constexpr clio::run::u64 kDefaultMs = 10000;
+  const char *e = std::getenv("CLIO_TEST_SNAPSHOT_TOKEN_WAIT_MS");
+  return e != nullptr ? std::strtoull(e, nullptr, 10) : kDefaultMs;
+}
+/** FlushMetadata return code: a blob stayed busy, no snapshot was written. */
+constexpr clio::run::u32 kSnapshotBusyRc = 16;  // EBUSY
+/** How often a flush waiting for another's snapshot checks it (us). */
+constexpr double kSnapshotTurnPollUs = 1000.0;
+
+/** Releases the snapshot turn (#1666) on every way out of FlushMetadata. */
+struct SnapshotTurn {
+  std::atomic<bool> *busy = nullptr;
+  ~SnapshotTurn() {
+    if (busy != nullptr) busy->store(false, std::memory_order_release);
+  }
+};
 /** Poll period (us) of a task waiting for RunOffWorker's helper thread. */
 constexpr double kOffWorkerPollUs = 1000.0;
+/** How often a caller waiting for a group commit round checks it (us). */
+constexpr double kCommitWaitPollUs = 50.0;
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -672,6 +763,35 @@ int CteLocateTrampoline(void *ctx, const void *tag_id_p, const char *name,
   *stored_size = bi->blocks_[0].size_;
   return 0;
 }
+
+/**
+ * How many WAL shards of each kind (blob, tag) to open. One per worker, and
+ * never fewer than the store already has: the worker count changes from
+ * run to run (an elastic worker spawned before Create), and a shard left
+ * unopened is never truncated, so its records -- older than every later
+ * snapshot -- would be replayed on top of it at each restart, bringing
+ * back deleted blobs and stale layouts.
+ * @param log_path the core's metadata_log_path
+ * @param workers the runtime's worker count
+ * @return the shard count
+ */
+clio::run::u32 WalShardCount(const std::string &log_path,
+                             clio::run::u32 workers) {
+  // Test hooks: force the worker-derived count, and (the control) open only
+  // that many, as before.
+  const std::string forced = ctp::SystemInfo::Getenv("CLIO_TEST_WAL_SHARDS");
+  if (!forced.empty()) workers = static_cast<clio::run::u32>(std::stoul(forced));
+  clio::run::u32 n = std::max(workers, static_cast<clio::run::u32>(1));
+  if (!ctp::SystemInfo::Getenv("CLIO_TEST_WAL_WORKER_SHARDS_ONLY").empty()) {
+    return n;
+  }
+  for (const char *kind : {".blob.", ".tag."}) {
+    clio::run::u32 i = n;
+    while (std::filesystem::exists(log_path + kind + std::to_string(i))) ++i;
+    n = i;
+  }
+  return n;
+}
 }  // namespace
 
 std::shared_ptr<BlobInfo> Runtime::LocateBlobShared(const std::string &key) {
@@ -907,19 +1027,37 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
        config_.targets_.neighborhood_, config_.targets_.poll_period_ms_,
        config_.performance_.stat_targets_period_ms_);
 
+  // A WAL from a newer build cannot be replayed or appended to: refuse the
+  // restart rather than start without the metadata it holds.
+  if (is_restart_) {
+    const std::string newer = WalShardOfNewerBuild();
+    if (!newer.empty()) {
+      HLOG(kError, "CTE restart: {} was written by a newer build; this build "
+           "cannot read it, so pool {} is not started", newer, pool_name_);
+      task->return_code_ = kCteNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
+  }
+
   // If this is a restart, restore metadata from the persistent log
   if (is_restart_) {
     // A corrupt record that slips past the bounds checks must not take the
     // daemon down silently before it binds its port (#725): report it and
     // start with whatever was restored.
+    // The snapshot and the WAL are restored separately: a snapshot that
+    // fails part-way must not keep any WAL record from replaying (#1616).
     try {
       RestoreMetadataFromLog();
-      ReplayTransactionLogs();
     } catch (const std::exception &e) {
       HLOG(kError,
-           "CTE restart: metadata restore under {} failed ({}); continuing "
-           "with the state restored so far. Move the metadata log aside to "
-           "start clean.",
+           "CTE restart: metadata snapshot under {} failed ({}); replaying "
+           "the WAL onto the state restored so far",
+           config_.performance_.metadata_log_path_, e.what());
+    }
+    try {
+      ReplayTransactionLogs();
+    } catch (const std::exception &e) {
+      HLOG(kError, "CTE restart: WAL replay under {} failed ({})",
            config_.performance_.metadata_log_path_, e.what());
     }
     BindRestoredNames();
@@ -945,13 +1083,22 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
 
   // Open WAL files if metadata_log_path is configured
   if (!config_.performance_.metadata_log_path_.empty()) {
-    clio::run::u32 num_workers =
-        std::max(CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount(), (clio::run::u32)1);
+    const clio::run::u32 num_workers =
+        WalShardCount(config_.performance_.metadata_log_path_,
+                      CLIO_WORK_ORCHESTRATOR->GetTotalWorkerCount());
     clio::run::u64 per_worker_capacity = std::max(
         config_.performance_.transaction_log_capacity_bytes_ / num_workers,
         (clio::run::u64)4096);
     blob_txn_logs_.resize(num_workers);
     tag_txn_logs_.resize(num_workers);
+    // A store an older build wrote keeps WAL3 framing, which that build can
+    // still read, until this build's first snapshot covers its records (by
+    // now restored and replayed above) and rewrites the shards as WAL4.
+    const bool wal3_store = WalStoreHasWal3Shard();
+    if (wal3_store) {
+      HLOG(kInfo, "WAL: {} holds shards an older build wrote; they stay WAL3 "
+           "until the first snapshot", config_.performance_.metadata_log_path_);
+    }
     for (clio::run::u32 i = 0; i < num_workers; ++i) {
       blob_txn_logs_[i] = std::make_unique<TransactionLog>();
       blob_txn_logs_[i]->Configure(config_.performance_.metadata_log_path_ +
@@ -962,11 +1109,20 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       // back into true write order regardless of which worker's shard a
       // record landed in (see TransactionLog::SetSeqCounter docstring).
       blob_txn_logs_[i]->SetSeqCounter(&next_wal_seq_);
+      blob_txn_logs_[i]->SetNewFileWal4(!wal3_store);
       tag_txn_logs_[i] = std::make_unique<TransactionLog>();
       tag_txn_logs_[i]->Configure(
           config_.performance_.metadata_log_path_ + ".tag." + std::to_string(i),
           per_worker_capacity);
       tag_txn_logs_[i]->SetSeqCounter(&next_wal_seq_);
+      tag_txn_logs_[i]->SetNewFileWal4(!wal3_store);
+    }
+    // Seqs continue past the last cut: the records below it may be gone (a
+    // snapshot truncated them, a reboot cut what followed), and a new record
+    // with a seq below it would count as committed before a round covered
+    // it.
+    if (open_commit_cut_ > next_wal_seq_.load()) {
+      next_wal_seq_.store(open_commit_cut_);
     }
     // The shards exist for the container's whole life (writers index them
     // without a lock); only whether they write changes with the class.
@@ -974,6 +1130,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     HLOG(kInfo, "WAL: {} blob and {} tag transaction logs ({})", num_workers,
          num_workers, IsVolatileCore() ? "closed while volatile" : "open");
   }
+  CLIO_CO_AWAIT(AdoptExtentsAfterRestart());
 
   // Start periodic StatTargets task to keep target stats updated
   clio::run::u32 stat_period_ms = config_.performance_.stat_targets_period_ms_;
@@ -1137,6 +1294,18 @@ bool Runtime::HasVolatileTarget() {
 }
 
 void Runtime::ActivateWal() {
+  // Before any record of this run: a power loss from here on is seen by
+  // the next start as a reboot.
+  RecordBootId();
+  // The commit file (#1615), like the boot id, only once the core writes a
+  // WAL: a volatile core creates nothing at metadata_log_path. Opened once;
+  // opening drops a torn tail, so every record appended from now on is
+  // visible to a replay.
+  if (!commit_log_.IsOpen() &&
+      !commit_log_.Open(CommitFilePath(), open_commit_cut_)) {
+    HLOG(kError, "WAL: cannot open the commit file {}; every fsync fails "
+         "until it can be written", CommitFilePath());
+  }
   for (auto &log : blob_txn_logs_) {
     if (log) log->Activate();
   }
@@ -1258,6 +1427,7 @@ Runtime::~Runtime() {
     auto *manager = CLIO_RUNTIME_MANAGER;
     if (manager != nullptr) manager->RemoveStopHook(stop_hook_id_);
   }
+  sync_pool_.Stop();  // its calls name the shards closed below
   SyncAndCloseLogs();
 
   registered_targets_.clear();
@@ -2678,7 +2848,23 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // Emulated puts write no data and log no layout (#747), so their
     // replace-shrink logs none either.
     const BlobWalKey put_wal_key{tag_id, &blob_name};
-    CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, task->flags_, offset, size,
+    // #1619: a replace of persistent bytes writes fresh extents. Writing over
+    // the old ones in place left a durable record describing bytes no longer
+    // there whenever the new record was lost (power loss) or not yet logged
+    // (a kill mid-write). The put then runs as a plain write into the empty
+    // blob: no shrink record, no zero fill. Not with kCtePutInPlace: that
+    // writer does not need the old bytes.
+    const bool cow_replace = !task->context_.emulate_ &&
+                             (task->flags_ & kCtePutReplace) != 0 &&
+                             (task->flags_ & kCtePutInPlace) == 0 &&
+                             offset == 0 && size > 0 &&
+                             CowReplaceApplies(*blob_info_ptr);
+    if (cow_replace) {
+      CLIO_CO_AWAIT(BeginCowReplace(*blob_info_ptr));
+    }
+    const clio::run::u32 place_flags =
+        cow_replace ? (task->flags_ & ~kCtePutReplace) : task->flags_;
+    CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, place_flags, offset, size,
                                  blob_score,
                                  task->context_.min_persistence_level_,
                                  task->context_.preallocate_, alloc_result,
@@ -2906,6 +3092,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
              tag_id.major_, tag_id.minor_, blob_name, offset, size,
              BlockLayout(blob_info_ptr->blocks_));
       }
+    }
+    // The new layout is logged: the old extents may go (#1619). The hold
+    // keeps them from reuse until the WAL naming their successor is synced.
+    if (!blob_info_ptr->cow_old_blocks_.empty()) {
+      CLIO_CO_AWAIT(ReleaseCowOld(*blob_info_ptr));
     }
 
     // Under the write token, with the blocks placed and the size current:
@@ -3216,6 +3407,13 @@ clio::run::TaskResume Runtime::WriteReplicaData(
     rep->blocks_.clear();
     rep->total_size_cache_ = 0;
     staging.RecomputeTotalSize();
+  }
+  if (staging.GetTotalSize() > 0) {
+    const clio::run::u64 until =
+        SteadyNowMs() + TestReplicaWritePauseMs(blob_name);
+    while (SteadyNowMs() < until) {
+      CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
+    }
   }
   {
     clio::run::u64 old_size = staging.GetTotalSize();
@@ -7723,6 +7921,255 @@ static void WriteBlobTimesEntry(std::ofstream &ofs, const std::string &key,
   ofs.write(reinterpret_cast<const char *>(times), sizeof(times));
 }
 
+/**
+ * Write one blob's record to a metadata snapshot. The caller holds the blob's
+ * write token: every change of a layout is made, and logged, under it.
+ * @param ofs the snapshot being written
+ * @param key the blob's composite key
+ * @param blob_info the blob
+ */
+static void WriteBlobEntry(std::ofstream &ofs, const std::string &key,
+                           const BlobInfo &blob_info) {
+  // Entry type 2 == blob record carrying transform_flags_ (issue #818);
+  // type 3 additionally carries droppable_. A NEW type each time rather
+  // than an extra field on the previous one, because this log has no
+  // version header: an old reader given an appended field would parse it
+  // as block data and silently reconstruct garbage placement, whereas an
+  // unknown entry type stops the restore loudly.
+  //
+  // droppable_ belongs here as well as in the WAL, which is truncated once
+  // folded into this snapshot.
+  uint8_t entry_type = 3;
+  uint32_t key_len = static_cast<uint32_t>(key.size());
+  uint32_t blob_name_len =
+      static_cast<uint32_t>(blob_info.blob_name_.size());
+  float score = blob_info.score_;
+  uint32_t transform_flags = blob_info.transform_flags_;
+  uint32_t droppable = blob_info.droppable_;
+  int32_t compress_lib = blob_info.compress_lib_;
+  int32_t compress_preset = blob_info.compress_preset_;
+  clio::run::u64 trace_key = blob_info.trace_key_;
+  uint32_t num_blocks = static_cast<uint32_t>(blob_info.blocks_.size());
+
+  ofs.write(reinterpret_cast<const char *>(&entry_type),
+            sizeof(entry_type));
+  ofs.write(reinterpret_cast<const char *>(&key_len), sizeof(key_len));
+  ofs.write(key.data(), key_len);
+  ofs.write(reinterpret_cast<const char *>(&blob_name_len),
+            sizeof(blob_name_len));
+  ofs.write(blob_info.blob_name_.data(), blob_name_len);
+  ofs.write(reinterpret_cast<const char *>(&score), sizeof(score));
+  ofs.write(reinterpret_cast<const char *>(&transform_flags),
+            sizeof(transform_flags));
+  ofs.write(reinterpret_cast<const char *>(&droppable), sizeof(droppable));
+  ofs.write(reinterpret_cast<const char *>(&compress_lib),
+            sizeof(compress_lib));
+  ofs.write(reinterpret_cast<const char *>(&compress_preset),
+            sizeof(compress_preset));
+  ofs.write(reinterpret_cast<const char *>(&trace_key), sizeof(trace_key));
+  ofs.write(reinterpret_cast<const char *>(&num_blocks),
+            sizeof(num_blocks));
+
+  // Write per-block data
+  for (const auto &block : blob_info.blocks_) {
+    clio::run::u32 bdev_major = block.bdev_client_.pool_id_.major_;
+    clio::run::u32 bdev_minor = block.bdev_client_.pool_id_.minor_;
+    ofs.write(reinterpret_cast<const char *>(&bdev_major),
+              sizeof(bdev_major));
+    ofs.write(reinterpret_cast<const char *>(&bdev_minor),
+              sizeof(bdev_minor));
+
+    // Write target_query as raw bytes (POD-like struct)
+    ofs.write(reinterpret_cast<const char *>(&block.target_query_),
+              sizeof(clio::run::PoolQuery));
+
+    clio::run::u64 offset = block.target_offset_;
+    clio::run::u64 size = block.size_;
+    ofs.write(reinterpret_cast<const char *>(&offset), sizeof(offset));
+    ofs.write(reinterpret_cast<const char *>(&size), sizeof(size));
+  }
+  WriteBlobTimesEntry(ofs, key, blob_info);
+}
+
+/**
+ * Entry type 4 == one replica's layout (issue #886), written right
+ * after its blob's record so restore can attach it to the
+ * just-inserted BlobInfo. A NEW type for the same no-version-header
+ * reason as type 2: an old reader stops loudly instead of parsing
+ * replica blocks as the next entry.
+ *
+ * It MUST NOT be 3, which is what it was until this fix: 3 is already
+ * the tag of the BLOB record written just above (droppable_ layout), and
+ * the reader's blob branch accepts 1|2|3. Every replica record was
+ * therefore parsed as a blob record, which desynchronised the whole
+ * stream: the reader went on to interpret string bytes as binary fields
+ * and produced garbage bdev pool ids (observed: 1936876912 == "pers",
+ * 1650422899 == "st_b"). Those ids matched no registered target, so the
+ * volatile-block filter -- which keeps a block when the target is
+ * unknown -- failed OPEN and the DRAM primary survived a reboot, which
+ * is exactly what cte_replication_persist_integration asserts against.
+ * The replica branch in the reader was dead code for the same reason.
+ * The snapshot MUST carry replicas —
+ * FlushMetadata may truncate the WAL below, and the kExtendReplica
+ * records being truncated are the only other place these layouts live.
+ * Empty replicas are skipped; they hold nothing to restore and are
+ * recreated lazily by the next replica write.
+ * @param ofs the snapshot being written
+ * @param key the blob's composite key
+ * @param blob_info the blob, held under its write token
+ * @return number of entries written
+ */
+static size_t WriteReplicaEntries(std::ofstream &ofs, const std::string &key,
+                                  const BlobInfo &blob_info) {
+  size_t entries = 0;
+  const uint32_t key_len = static_cast<uint32_t>(key.size());
+  for (size_t rep_i = 0; rep_i < blob_info.replicas_.size(); ++rep_i) {
+    const Replica &rep = blob_info.replicas_[rep_i];
+    if (rep.blocks_.empty()) {
+      continue;
+    }
+    uint8_t rep_entry_type = 4;
+    uint32_t rep_idx = static_cast<uint32_t>(rep_i + 1);
+    uint32_t rep_name_len = static_cast<uint32_t>(rep.name_.size());
+    float rep_score = rep.score_;
+    uint32_t rep_flags = rep.flags_;
+    uint32_t rep_num_blocks = static_cast<uint32_t>(rep.blocks_.size());
+    ofs.write(reinterpret_cast<const char *>(&rep_entry_type),
+              sizeof(rep_entry_type));
+    ofs.write(reinterpret_cast<const char *>(&key_len), sizeof(key_len));
+    ofs.write(key.data(), key_len);
+    ofs.write(reinterpret_cast<const char *>(&rep_idx), sizeof(rep_idx));
+    ofs.write(reinterpret_cast<const char *>(&rep_name_len),
+              sizeof(rep_name_len));
+    ofs.write(rep.name_.data(), rep_name_len);
+    ofs.write(reinterpret_cast<const char *>(&rep_score),
+              sizeof(rep_score));
+    ofs.write(reinterpret_cast<const char *>(&rep_flags),
+              sizeof(rep_flags));
+    uint32_t rep_transform = rep.transform_flags_;
+    float rep_min_score = rep.min_score_;
+    ofs.write(reinterpret_cast<const char *>(&rep_transform),
+              sizeof(rep_transform));
+    ofs.write(reinterpret_cast<const char *>(&rep_min_score),
+              sizeof(rep_min_score));
+    ofs.write(reinterpret_cast<const char *>(&rep_num_blocks),
+              sizeof(rep_num_blocks));
+    for (const auto &block : rep.blocks_) {
+      clio::run::u32 bdev_major = block.bdev_client_.pool_id_.major_;
+      clio::run::u32 bdev_minor = block.bdev_client_.pool_id_.minor_;
+      ofs.write(reinterpret_cast<const char *>(&bdev_major),
+                sizeof(bdev_major));
+      ofs.write(reinterpret_cast<const char *>(&bdev_minor),
+                sizeof(bdev_minor));
+      ofs.write(reinterpret_cast<const char *>(&block.target_query_),
+                sizeof(clio::run::PoolQuery));
+      clio::run::u64 offset = block.target_offset_;
+      clio::run::u64 size = block.size_;
+      ofs.write(reinterpret_cast<const char *>(&offset), sizeof(offset));
+      ofs.write(reinterpret_cast<const char *>(&size), sizeof(size));
+    }
+    ++entries;
+  }
+  return entries;
+}
+
+clio::run::TaskResume Runtime::WriteBlobSnapshot(std::ofstream &ofs,
+                                                 clio::run::u64 &count,
+                                                 bool &complete) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  complete = true;
+  {
+    // Collect the blobs under a shared scan (shared_ptr keeps each alive),
+    // then leave the map lock before awaiting anything -- holding a map lock
+    // across a co_await is what deadlocks the single worker.
+    using Entry = std::pair<std::string, std::shared_ptr<BlobInfo>>;
+    std::vector<Entry> todo;
+    tag_blob_name_to_info_.for_each(
+        [&](const std::string &k, const std::shared_ptr<BlobInfo> &v) {
+          if (v != nullptr) todo.emplace_back(k, v);
+        },
+        ctp::priv::ForEachLock::kShared);
+
+    // A busy blob is passed over and tried again after the others, so one
+    // wait covers all of them: a DelTag holds many tokens at once for
+    // seconds. The time limit counts from the last blob written, so only a
+    // blob that stays busy that long ends the snapshot.
+    const clio::run::u64 wait_ms = SnapshotTokenWaitMs();
+    clio::run::u64 progress_ms = SteadyNowMs();
+    size_t since_yield = 0;
+    while (!todo.empty()) {
+      std::vector<Entry> busy;
+      for (Entry &kv : todo) {
+        // Give the worker back every kSnapshotYieldEvery blobs: a snapshot of
+        // ~12k blobs ran 1-3 s straight on one worker every period, and the
+        // requests queued behind it (a filesystem home's Closes) waited for
+        // minutes (#1149).
+        if (++since_yield >= kSnapshotYieldEvery) {
+          since_yield = 0;
+          // A delay > 0: yield(0) parks the task until a Future wakes it, and
+          // nothing does -- the snapshot never finished.
+          CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+        }
+        BlobInfo &blob_info = *kv.second;
+        // Own the token, do not just see it free: a put parked on it holds
+        // nothing, and would empty the layout while it is written here.
+        const clio::run::u64 tok = reinterpret_cast<clio::run::u64>(&kv);
+        if (!blob_info.TryLockWrite(tok, "FlushMetadata", GetCurrentTimeNs())) {
+          busy.push_back(std::move(kv));
+          continue;
+        }
+        BlobWriteLockGuard guard(&blob_info, tok);
+        WriteBlobEntry(ofs, kv.first, blob_info);
+        count += 1 + WriteReplicaEntries(ofs, kv.first, blob_info);
+        progress_ms = SteadyNowMs();
+      }
+      todo.swap(busy);
+      if (todo.empty()) break;
+      if (SteadyNowMs() - progress_ms >= wait_ms) {
+        ReportBusyBlobs(todo);
+        complete = false;
+        if (!TestSnapshotTakesBusy()) break;
+        for (Entry &kv : todo) {  // the control: as before #1673
+          WriteBlobEntry(ofs, kv.first, *kv.second);
+          count += 1 + WriteReplicaEntries(ofs, kv.first, *kv.second);
+        }
+        break;
+      }
+      CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::ReportBusyBlobs(
+    const std::vector<std::pair<std::string, std::shared_ptr<BlobInfo>>>
+        &busy) {
+  constexpr size_t kMaxNamed = 8;
+  for (size_t i = 0; i < busy.size() && i < kMaxNamed; ++i) {
+    const BlobInfo &info = *busy[i].second;
+    const char *site = info.write_site_;
+    HLOG(kError, "FlushMetadata: blob '{}' stayed busy (held by {} for {} ms); "
+         "its layout may be mid-change ({} such blobs)", busy[i].first,
+         site != nullptr ? site : "?",
+         (GetCurrentTimeNs() - info.write_since_ns_) / 1e6, busy.size());
+  }
+}
+
+clio::run::u64 Runtime::WalBytes() const {
+  clio::run::u64 bytes = 0;
+  for (const auto &log : blob_txn_logs_) {
+    if (log) bytes += log->Size();
+  }
+  for (const auto &log : tag_txn_logs_) {
+    if (log) bytes += log->Size();
+  }
+  return bytes;
+}
+
 clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadataTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->entries_flushed_ = 0;
@@ -7735,6 +8182,8 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
 
   // A failed WAL sync fails this flush, also when it ends early (#1443).
   clio::run::u32 wal_rc = 0;
+  // Held from taking the snapshot turn to the end of this flush (#1666).
+  SnapshotTurn turn;
   {
     // The WAL is what makes each change durable: sync it every period. The
     // full snapshot below is compaction -- it costs a pass over every blob,
@@ -7744,18 +8193,21 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     // Allocations before the WAL that names them (#1466).
     CLIO_CO_AWAIT(FlushTargetAllocLogs(wal_rc));
     {
-      // The fsyncs block: off this worker (its lane keeps running).
+      // The fsyncs block: off this worker (its lane keeps running). Held
+      // extents over their limit (#1605) need a commit round to be freed:
+      // a plain WAL sync does not release them.
       bool synced = false;
-      CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      if (extent_hold_.sync_requested_.load()) {
+        clio::run::u64 devs = 0;
+        clio::run::u32 commit_rc = 0;
+        CLIO_CO_AWAIT(CommitRound(devs, commit_rc));
+        synced = commit_rc == 0;
+      } else {
+        CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
+      }
       if (!synced) wal_rc = kSyncIoRc;
     }
-    clio::run::u64 wal_bytes = 0;
-    for (auto &log : blob_txn_logs_) {
-      if (log) wal_bytes += log->Size();
-    }
-    for (auto &log : tag_txn_logs_) {
-      if (log) wal_bytes += log->Size();
-    }
+    const clio::run::u64 wal_bytes = WalBytes();
     const clio::run::u64 now_ms = SteadyNowMs();
     const clio::run::u64 last_ms = last_snapshot_ms_.load();
     const bool must_compact =
@@ -7787,6 +8239,23 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       task->return_code_ = wal_rc;
       CLIO_CO_RETURN;
     }
+    // One snapshot at a time (#1666): every snapshot is built in the same
+    // temp file, and one that truncates it under another can let that other
+    // publish a mix of both and compact the WAL against it. The periodic
+    // flush skips its turn (the next period retries); a flush someone asked
+    // for waits, and reports its own snapshot's outcome.
+    if (!TestNoSnapshotGuard()) {
+      if (snapshot_busy_.exchange(true, std::memory_order_acq_rel)) {
+        if (task->IsPeriodic()) {
+          task->return_code_ = wal_rc;
+          CLIO_CO_RETURN;
+        }
+        while (snapshot_busy_.exchange(true, std::memory_order_acq_rel)) {
+          CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
+        }
+      }
+      turn.busy = &snapshot_busy_;
+    }
     snapshot_dirty_.store(false);  // changes after this point set it again
     last_snapshot_ms_.store(now_ms);
   }
@@ -7795,27 +8264,8 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     namespace fs = std::filesystem;
     fs::create_directories(fs::path(log_path).parent_path());
 
-    // Cap on the per-blob write-token acquire below, in WALL-CLOCK time
-    // (#1312). It used to be 200000 spins of yield(poll_us), meant as ~2 s;
-    // but a yield can take far longer than poll_us on a loaded worker, and a
-    // write whose I/O never completes ([AIO-STUCK]) holds its token forever.
-    // With many such blobs the snapshot never finished, so the WAL was never
-    // truncated and grew to GBs. 2 s for the first stuck blob; once one has
-    // timed out, others are most likely stuck behind the same I/O, so later
-    // waits are short and the whole snapshot stays bounded.
-    constexpr clio::run::u64 kFlushTokenWaitMs = 2000;
-    constexpr clio::run::u64 kFlushTokenWaitAfterStuckMs = 50;
-    // A holder past kFlushTokenStuckMs is wedged I/O ([AIO-STUCK]), not a live
-    // write. Only those may shorten later waits or let the WAL be truncated:
-    // a snapshot that skipped a LIVE write's token can miss that write's
-    // layout, and truncating the WAL would then drop the record that restores
-    // it (safe_disk_swapped_while_down saw CORRUPT blocks after a crash
-    // restart when every wait after the first timeout was 50 ms).
-    constexpr clio::run::u64 kFlushTokenStuckMs = 30000;
-    clio::run::u64 token_wait_ms = kFlushTokenWaitMs;
-    size_t stuck_blobs = 0;
-    size_t live_skipped = 0;
-
+    bool snapshot_complete = false;  // false past the blobs: test only
+    const clio::run::u64 now_snapshot_ms = SteadyNowMs();
     // Every WAL record up to here has already been applied in memory, so the
     // snapshot below contains it; records logged while the snapshot is being
     // built (it yields on write tokens) might not be, and must survive the
@@ -7846,218 +8296,62 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       task->entries_flushed_ += n;
     }
 
-    // Write BlobInfo entries (entry_type 2; see below)
-    // Serialize each blob while HOLDING its write token.
-    //
-    // Draining the tokens before the scan was not enough: a PutBlobImpl that
-    // has already resolved its BlobInfo and is PARKED waiting for the token
-    // holds nothing, so the drain sees write_owner_ == 0, proceeds, and that
-    // task then takes the token and empties the replica mid-scan. Observing
-    // that the token is free is not the same as owning it.
-    //
-    // Collect the blobs under a shared scan (shared_ptr keeps each alive),
-    // then leave the map lock before awaiting anything -- holding a map lock
-    // across a co_await is what deadlocks the single worker.
-    std::vector<std::pair<std::string, std::shared_ptr<BlobInfo>>> blob_snap;
-    tag_blob_name_to_info_.for_each(
-        [&](const std::string &k, const std::shared_ptr<BlobInfo> &v) {
-          if (v != nullptr) blob_snap.emplace_back(k, v);
-        },
-        ctp::priv::ForEachLock::kShared);
-
-    size_t snap_since_yield = 0;
-    for (auto &kv : blob_snap) {
-      // Give the worker back every kSnapshotYieldEvery blobs: a snapshot of
-      // ~12k blobs ran 1-3 s straight on one worker every period, and the
-      // requests queued behind it (a filesystem home's Closes) waited for
-      // minutes (#1149). Yielding between blobs is safe: the loop already
-      // does whenever a blob's token is busy.
-      if (++snap_since_yield >= kSnapshotYieldEvery) {
-        snap_since_yield = 0;
-        // A delay > 0: yield(0) parks the task until a Future wakes it, and
-        // nothing does -- the snapshot never finished.
-        CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
-      }
-      const std::string &key = kv.first;
-      BlobInfo &blob_info = *kv.second;
-      // Same acquire pattern PutBlobImpl uses; reentrant and lost-wakeup-proof.
-      clio::run::u64 flush_tok = reinterpret_cast<clio::run::u64>(&kv);
-      clio::run::u64 spins = 0;
-      bool have_tok = true;
-      const clio::run::u64 wait_t0_ms = SteadyNowMs();
-      while (!blob_info.TryLockWrite(flush_tok, "FlushMetadata",
-                                     GetCurrentTimeNs())) {
-        if (SteadyNowMs() - wait_t0_ms >= token_wait_ms) {
-          have_tok = false;
-          break;
-        }
-        ++spins;
-        CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
-      }
-      BlobWriteLockGuard flush_guard(&blob_info, have_tok ? flush_tok : 0);
-      if (!have_tok) {
-        const clio::run::u64 held_ms =
-            (GetCurrentTimeNs() - blob_info.write_since_ns_) / 1000000;
-        if (held_ms >= kFlushTokenStuckMs) {
-          token_wait_ms = kFlushTokenWaitAfterStuckMs;
-        } else {
-          ++live_skipped;
-        }
-        if (++stuck_blobs <= 8) {
-          const char *site = blob_info.write_site_;
-          HLOG(kError,
-               "FlushMetadata: could not take the write token for blob '{}' "
-               "after {} spins (held by {} for {} ms); its layout may be "
-               "captured mid-staging", key, spins,
-               site != nullptr ? site : "?",
-               (GetCurrentTimeNs() - blob_info.write_since_ns_) / 1e6);
-        }
-      }
-      // Entry type 2 == blob record carrying transform_flags_ (issue #818);
-      // type 3 additionally carries droppable_. A NEW type each time rather
-      // than an extra field on the previous one, because this log has no
-      // version header: an old reader given an appended field would parse it
-      // as block data and silently reconstruct garbage placement, whereas an
-      // unknown entry type stops the restore loudly.
-      //
-      // droppable_ belongs here as well as in the WAL, which is truncated once
-      // folded into this snapshot.
-      uint8_t entry_type = 3;
-      uint32_t key_len = static_cast<uint32_t>(key.size());
-      uint32_t blob_name_len =
-          static_cast<uint32_t>(blob_info.blob_name_.size());
-      float score = blob_info.score_;
-      uint32_t transform_flags = blob_info.transform_flags_;
-      uint32_t droppable = blob_info.droppable_;
-      int32_t compress_lib = blob_info.compress_lib_;
-      int32_t compress_preset = blob_info.compress_preset_;
-      clio::run::u64 trace_key = blob_info.trace_key_;
-      uint32_t num_blocks = static_cast<uint32_t>(blob_info.blocks_.size());
-
-      ofs.write(reinterpret_cast<const char *>(&entry_type),
-                sizeof(entry_type));
-      ofs.write(reinterpret_cast<const char *>(&key_len), sizeof(key_len));
-      ofs.write(key.data(), key_len);
-      ofs.write(reinterpret_cast<const char *>(&blob_name_len),
-                sizeof(blob_name_len));
-      ofs.write(blob_info.blob_name_.data(), blob_name_len);
-      ofs.write(reinterpret_cast<const char *>(&score), sizeof(score));
-      ofs.write(reinterpret_cast<const char *>(&transform_flags),
-                sizeof(transform_flags));
-      ofs.write(reinterpret_cast<const char *>(&droppable), sizeof(droppable));
-      ofs.write(reinterpret_cast<const char *>(&compress_lib),
-                sizeof(compress_lib));
-      ofs.write(reinterpret_cast<const char *>(&compress_preset),
-                sizeof(compress_preset));
-      ofs.write(reinterpret_cast<const char *>(&trace_key), sizeof(trace_key));
-      ofs.write(reinterpret_cast<const char *>(&num_blocks),
-                sizeof(num_blocks));
-
-      // Write per-block data
-      for (const auto &block : blob_info.blocks_) {
-        clio::run::u32 bdev_major = block.bdev_client_.pool_id_.major_;
-        clio::run::u32 bdev_minor = block.bdev_client_.pool_id_.minor_;
-        ofs.write(reinterpret_cast<const char *>(&bdev_major),
-                  sizeof(bdev_major));
-        ofs.write(reinterpret_cast<const char *>(&bdev_minor),
-                  sizeof(bdev_minor));
-
-        // Write target_query as raw bytes (POD-like struct)
-        ofs.write(reinterpret_cast<const char *>(&block.target_query_),
-                  sizeof(clio::run::PoolQuery));
-
-        clio::run::u64 offset = block.target_offset_;
-        clio::run::u64 size = block.size_;
-        ofs.write(reinterpret_cast<const char *>(&offset), sizeof(offset));
-        ofs.write(reinterpret_cast<const char *>(&size), sizeof(size));
-      }
-      task->entries_flushed_++;
-      WriteBlobTimesEntry(ofs, key, blob_info);
-
-      // Entry type 4 == one replica's layout (issue #886), written right
-      // after its blob's record so restore can attach it to the
-      // just-inserted BlobInfo. A NEW type for the same no-version-header
-      // reason as type 2: an old reader stops loudly instead of parsing
-      // replica blocks as the next entry.
-      //
-      // It MUST NOT be 3, which is what it was until this fix: 3 is already
-      // the tag of the BLOB record written just above (droppable_ layout), and
-      // the reader's blob branch accepts 1|2|3. Every replica record was
-      // therefore parsed as a blob record, which desynchronised the whole
-      // stream: the reader went on to interpret string bytes as binary fields
-      // and produced garbage bdev pool ids (observed: 1936876912 == "pers",
-      // 1650422899 == "st_b"). Those ids matched no registered target, so the
-      // volatile-block filter -- which keeps a block when the target is
-      // unknown -- failed OPEN and the DRAM primary survived a reboot, which
-      // is exactly what cte_replication_persist_integration asserts against.
-      // The replica branch in the reader was dead code for the same reason.
-      // The snapshot MUST carry replicas —
-      // FlushMetadata may truncate the WAL below, and the kExtendReplica
-      // records being truncated are the only other place these layouts live.
-      // Empty replicas are skipped; they hold nothing to restore and are
-      // recreated lazily by the next replica write.
-      for (size_t rep_i = 0; rep_i < blob_info.replicas_.size(); ++rep_i) {
-        const Replica &rep = blob_info.replicas_[rep_i];
-        if (rep.blocks_.empty()) {
-          continue;
-        }
-        uint8_t rep_entry_type = 4;
-        uint32_t rep_idx = static_cast<uint32_t>(rep_i + 1);
-        uint32_t rep_name_len = static_cast<uint32_t>(rep.name_.size());
-        float rep_score = rep.score_;
-        uint32_t rep_flags = rep.flags_;
-        uint32_t rep_num_blocks = static_cast<uint32_t>(rep.blocks_.size());
-        ofs.write(reinterpret_cast<const char *>(&rep_entry_type),
-                  sizeof(rep_entry_type));
-        ofs.write(reinterpret_cast<const char *>(&key_len), sizeof(key_len));
-        ofs.write(key.data(), key_len);
-        ofs.write(reinterpret_cast<const char *>(&rep_idx), sizeof(rep_idx));
-        ofs.write(reinterpret_cast<const char *>(&rep_name_len),
-                  sizeof(rep_name_len));
-        ofs.write(rep.name_.data(), rep_name_len);
-        ofs.write(reinterpret_cast<const char *>(&rep_score),
-                  sizeof(rep_score));
-        ofs.write(reinterpret_cast<const char *>(&rep_flags),
-                  sizeof(rep_flags));
-        uint32_t rep_transform = rep.transform_flags_;
-        float rep_min_score = rep.min_score_;
-        ofs.write(reinterpret_cast<const char *>(&rep_transform),
-                  sizeof(rep_transform));
-        ofs.write(reinterpret_cast<const char *>(&rep_min_score),
-                  sizeof(rep_min_score));
-        ofs.write(reinterpret_cast<const char *>(&rep_num_blocks),
-                  sizeof(rep_num_blocks));
-        for (const auto &block : rep.blocks_) {
-          clio::run::u32 bdev_major = block.bdev_client_.pool_id_.major_;
-          clio::run::u32 bdev_minor = block.bdev_client_.pool_id_.minor_;
-          ofs.write(reinterpret_cast<const char *>(&bdev_major),
-                    sizeof(bdev_major));
-          ofs.write(reinterpret_cast<const char *>(&bdev_minor),
-                    sizeof(bdev_minor));
-          ofs.write(reinterpret_cast<const char *>(&block.target_query_),
-                    sizeof(clio::run::PoolQuery));
-          clio::run::u64 offset = block.target_offset_;
-          clio::run::u64 size = block.size_;
-          ofs.write(reinterpret_cast<const char *>(&offset), sizeof(offset));
-          ofs.write(reinterpret_cast<const char *>(&size), sizeof(size));
-        }
-        task->entries_flushed_++;
-      }
-    }
-
-    if (stuck_blobs > 0) {
-      HLOG(kError,
-           "FlushMetadata: {} blob(s) had a write token held past the "
-           "flush wait; their layouts were snapshotted without it",
-           stuck_blobs);
-    }
-    // The snapshot names blocks too: their allocations first (#1466).
+    // Every blob, each under its write token. A blob whose token cannot be
+    // had may be mid-change: a put moves a replica's layout out while it
+    // writes, a delete merges the replicas into the primary. Its last logged
+    // layout may be only in the snapshot this one would replace, so then
+    // this one is abandoned (#1673): the old snapshot and the whole WAL stay
+    // authoritative, whoever holds the token and however long. A wedged
+    // holder thus keeps the WAL growing, which the errors here say.
     {
-      clio::run::u32 alloc_rc = 0;
-      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
-      if (alloc_rc != 0) wal_rc = alloc_rc;
+      bool complete = false;
+      CLIO_CO_AWAIT(WriteBlobSnapshot(ofs, task->entries_flushed_, complete));
+      snapshot_complete = complete;
+      if (!complete && !TestSnapshotTakesBusy()) {
+        ofs.close();
+        std::error_code ec;
+        fs::remove(tmp_path, ec);
+        // Retry at the next period, not after kSnapshotMaxAgeMs.
+        snapshot_dirty_.store(true);
+        last_snapshot_ms_.store(0);
+        HLOG(kError, "FlushMetadata: snapshot abandoned after {} ms; the "
+             "previous one and the WAL ({} bytes) stay authoritative "
+             "(abandoned {}, completed {} since the start)",
+             SteadyNowMs() - now_snapshot_ms, WalBytes(),
+             snapshots_abandoned_.fetch_add(1) + 1, snapshots_done_.load());
+        task->return_code_ = kSnapshotBusyRc;
+        CLIO_CO_RETURN;
+      }
+    }
+    // Last: the seq it covers (#1646).
+    if (snapshot_complete) {
+      ofs.write(reinterpret_cast<const char *>(&kSnapCoveredSeqEntry), 1);
+      ofs.write(reinterpret_cast<const char *>(&snapshot_seq),
+                sizeof(snapshot_seq));
+    }
+    // The snapshot names blocks too: their data and allocations must be
+    // durable before it is (#1466, #1615). A commit round does both, and
+    // its cut is past snapshot_seq, so the records the snapshot replaces
+    // are committed too.
+    {
+      clio::run::u64 synced_devs = 0;
+      clio::run::u32 commit_rc = 0;
+      CLIO_CO_AWAIT(CommitRound(synced_devs, commit_rc));
+      if (commit_rc != 0) {
+        HLOG(kError, "FlushMetadata: commit round failed (rc {}); not "
+             "publishing snapshot {}", commit_rc, log_path);
+        task->return_code_ = commit_rc;
+        CLIO_CO_RETURN;
+      }
+    }
+    if (const clio::run::u64 pause_ms = TestSnapshotPauseMs()) {
+      const clio::run::u64 until = SteadyNowMs() + pause_ms;
+      while (SteadyNowMs() < until) {
+        CLIO_CO_AWAIT(clio::run::yield(kSnapshotTurnPollUs));
+      }
     }
     ofs.close();
+    TestKillPoint("core_snapshot_unpublished");
     bool replaced = false;
     if (!ofs.fail()) {
       CLIO_CO_AWAIT(RunOffWorker(
@@ -8073,27 +8367,27 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
       CLIO_CO_RETURN;
     }
 
+    TestKillPoint("core_snapshot_published");
     // WAL: sync and compact transaction logs after snapshot
     if (!blob_txn_logs_.empty()) {
+      // The snapshot's commit round above released what was held.
       bool synced = false;
       CLIO_CO_AWAIT(RunOffWorker([this] { return SyncLogs(); }, synced));
       if (!synced) wal_rc = kSyncIoRc;  // #1443
-      clio::run::u64 total_wal_size = 0;
-      for (auto &log : blob_txn_logs_) {
-        if (log) total_wal_size += log->Size();
-      }
-      for (auto &log : tag_txn_logs_) {
-        if (log) total_wal_size += log->Size();
-      }
-      if (live_skipped > 0) {
-        HLOG(kWarning, "FlushMetadata: {} blob(s) were mid-write without "
-             "their token; keeping the WAL untruncated this cycle",
-             live_skipped);
-      } else if (total_wal_size >
-          config_.performance_.transaction_log_capacity_bytes_) {
+      const clio::run::u64 total_wal_size = WalBytes();
+      if (snapshot_complete &&
+          (total_wal_size >
+               config_.performance_.transaction_log_capacity_bytes_ ||
+           HasOpenWal3Shard())) {
+        // A shard an older build wrote is rewritten as WAL4 now that a
+        // snapshot covers its records, whatever the WAL's size.
         bool truncated = false;
         CLIO_CO_AWAIT(RunOffWorker(
             [this, snapshot_seq] {
+              // The commit file first (#1615): it keeps its newest complete
+              // commit point, which names no shard, so no record is left
+              // that names a seq the truncation removes.
+              commit_log_.Compact();
               for (auto &log : blob_txn_logs_) {
                 if (log) log->TruncateThrough(snapshot_seq);
               }
@@ -8110,6 +8404,7 @@ clio::run::TaskResume Runtime::FlushMetadata(clio::run::shared_ptr<FlushMetadata
     }
 
     last_snapshot_done_ms_.store(SteadyNowMs());
+    snapshots_done_.fetch_add(1);
     task->return_code_ = wal_rc;
     const double snapshot_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - snapshot_t0).count();
@@ -8142,30 +8437,10 @@ clio::run::TaskResume Runtime::FlushData(clio::run::shared_ptr<FlushDataTask> &t
   task->blobs_flushed_ = 0;
   task->return_code_ = 0;
   {
-    std::vector<std::pair<clio::run::PoolId, clio::run::PoolQuery>> devices;
-    {
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      for (const auto &t : target_list_) {
-        if (t.persistence_level_ ==
-            clio::run::bdev::PersistenceLevel::kVolatile) {
-          continue;
-        }
-        devices.emplace_back(t.bdev_client_.pool_id_, t.target_query_);
-      }
-    }
-    std::vector<clio::run::Future<clio::run::bdev::SyncTask>> futs;
-    futs.reserve(devices.size());
-    for (const auto &d : devices) {
-      clio::run::bdev::Client bdev(d.first);
-      futs.push_back(bdev.AsyncSync(d.second));
-    }
-    for (auto &f : futs) {
-      CLIO_CO_AWAIT(f);
-      if (f->GetReturnCode() != 0) {
-        task->return_code_ = kSyncIoRc;
-      }
-    }
-    if (!SyncLogs()) task->return_code_ = kSyncIoRc;  // #1443
+    clio::run::u64 synced = 0;
+    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(CommitRound(synced, rc));
+    task->return_code_ = rc;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8316,39 +8591,20 @@ clio::run::TaskResume Runtime::SyncTag(
     CLIO_CO_RETURN;
   }
   const TagId tag = task->tag_id_;
-  const std::vector<std::string> names = BlobIndexNames(tag);
-  const std::string prefix =
-      std::to_string(tag.major_) + "." + std::to_string(tag.minor_) + ".";
-  // A core is uniform in durability, so there is nothing to move to a
-  // persistent tier first: the write-back cache flushed any dirty volatile
-  // copies before forwarding this verb.
-  // 1. The devices holding the tag's bytes, then 2. the WAL locating them.
-  clio::run::u32 dev_rc = 0;
+  // A commit round: every non-volatile device, then the WAL and a commit
+  // record (#1615). Only the tag's own devices used to be synced, but the
+  // commit record vouches for every record below its cut, whichever tag it
+  // names; after a power loss replay keeps only records a commit covers.
   clio::run::u64 synced = 0;
-  CLIO_CO_AWAIT(SyncTagDevices(prefix, names, synced, dev_rc));
+  clio::run::u32 rc = 0;
+  CLIO_CO_AWAIT(CommitRound(synced, rc));
   task->bdevs_synced_ = synced;
-  if (dev_rc != 0) {
+  if (rc != 0) {
     task->return_code_ = kSyncIoRc;
     CLIO_CO_RETURN;
   }
-  // Every target's allocations, then the WAL (#1466): the WAL sync covers
-  // records of other tags too, on devices SyncTagDevices did not touch.
-  {
-    clio::run::u32 alloc_rc = 0;
-    CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
-    if (alloc_rc != 0) {
-      task->return_code_ = kSyncIoRc;
-      CLIO_CO_RETURN;
-    }
-  }
-  if (!SyncLogs()) {
-    // The bytes are on media but the records locating them may not be:
-    // the fsync is not durable (#1443).
-    task->return_code_ = kSyncIoRc;
-    CLIO_CO_RETURN;
-  }
-  HLOG(kDebug, "SyncTag {}.{}: {} blob(s) indexed, {} device(s) synced",
-       tag.major_, tag.minor_, names.size(), task->bdevs_synced_);
+  HLOG(kDebug, "SyncTag {}.{}: {} device(s) synced",
+       tag.major_, tag.minor_, task->bdevs_synced_);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -8438,37 +8694,23 @@ clio::run::TaskResume Runtime::ListBlobStats(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::SyncTagDevices(
-    const std::string &prefix, const std::vector<std::string> &names,
-    clio::run::u64 &synced, clio::run::u32 &rc) {
+clio::run::TaskResume Runtime::SyncAllDevices(clio::run::u64 &synced,
+                                              clio::run::u32 &rc) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   synced = 0;
-  // Every non-volatile device holding a block of the tag's primaries or
-  // durable replicas (REPLICA_CACHE copies are expendable by design).
-  std::unordered_map<clio::run::PoolId, clio::run::PoolQuery> devices;
+  std::vector<std::pair<clio::run::PoolId, clio::run::PoolQuery>> devices;
   {
     clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-    auto add = [&](const clio::run::priv::vector<BlobBlock> &blocks) {
-      for (const auto &b : blocks) {
-        TargetInfo *t = registered_targets_.find(b.bdev_client_.pool_id_);
-        if (t == nullptr || t->persistence_level_ ==
-                                clio::run::bdev::PersistenceLevel::kVolatile) {
-          continue;
-        }
-        devices.emplace(b.bdev_client_.pool_id_, b.target_query_);
+    for (const auto &t : target_list_) {
+      if (t.persistence_level_ ==
+          clio::run::bdev::PersistenceLevel::kVolatile) {
+        continue;
       }
-    };
-    for (const auto &name : names) {
-      std::shared_ptr<BlobInfo> info = tag_blob_name_to_info_.get(prefix + name);
-      if (!info) continue;
-      add(info->blocks_);
-      for (const auto &rep : info->replicas_) {
-        if (!(rep.flags_ & REPLICA_CACHE)) add(rep.blocks_);
-      }
+      devices.emplace_back(t.bdev_client_.pool_id_, t.target_query_);
     }
   }
   std::vector<clio::run::Future<clio::run::bdev::SyncTask>> futs;
@@ -8481,6 +8723,183 @@ clio::run::TaskResume Runtime::SyncTagDevices(
     CLIO_CO_AWAIT(f);
     if (f->GetReturnCode() != 0) rc = 1;
     ++synced;
+  }
+  {
+    // Test hook: while the file CLIO_TEST_FAIL_DEVICE_SYNC names exists,
+    // every device sync fails, slowly (300 ms), so that concurrent fsyncs
+    // pile up behind a failing round.
+    static const std::string fail_flag =
+        ctp::SystemInfo::Getenv("CLIO_TEST_FAIL_DEVICE_SYNC");
+    if (!fail_flag.empty() && std::filesystem::exists(fail_flag)) {
+      CLIO_CO_AWAIT(clio::run::yield(300000.0));
+      rc = 1;
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::u64 Runtime::TakeCommitCut(std::vector<CommitShardSeq> *shards) {
+  // With every shard's appends held, every seq handed out so far belongs to
+  // a record already written (seq assignment and write share the lock).
+  std::vector<std::unique_lock<std::mutex>> held;
+  held.reserve(blob_txn_logs_.size() + tag_txn_logs_.size());
+  auto hold = [&](auto &logs, uint32_t odd) {
+    for (size_t i = 0; i < logs.size(); ++i) {
+      if (!logs[i]) continue;
+      held.push_back(logs[i]->HoldAppends());
+      const clio::run::u64 tail = logs[i]->UnsyncedSeqLocked();
+      if (shards != nullptr && tail != 0) {
+        shards->push_back({static_cast<uint32_t>(2 * i) + odd, tail});
+      }
+    }
+  };
+  hold(blob_txn_logs_, 0);
+  hold(tag_txn_logs_, 1);
+  return next_wal_seq_.load() + 1;
+}
+
+clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
+                                           clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // The first round to start after this call covers it (GroupCommit).
+    const clio::run::u64 need = group_commit_.Arrive();
+    while (true) {
+      const GroupCommit::Step step = group_commit_.Poll(need, rc, synced);
+      if (step == GroupCommit::Step::kDone) break;
+      if (step == GroupCommit::Step::kWait) {
+        CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
+        continue;
+      }
+      // Leading. If this coroutine is destroyed mid-round, the guard gives
+      // the round up so that the waiters lead a new one.
+      struct LeadGuard {
+        GroupCommit *gc;
+        bool finished = false;
+        ~LeadGuard() {
+          if (!finished) gc->Abandon();
+        }
+      } guard{&group_commit_};
+      clio::run::u64 round_synced = 0;
+      clio::run::u32 round_rc = 0;
+      CLIO_CO_AWAIT(RunCommitRound(round_synced, round_rc));
+      guard.finished = true;
+      group_commit_.Finish(round_rc, round_synced);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
+                                              clio::run::u32 &rc) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  synced = 0;
+  {
+    // 1. The cut: every record below it is written. 2. The devices: the data
+    // those records name is durable. 3. Allocations (#1466). 4. The WAL
+    // shards, then the cut in the commit file.
+    //
+    // Held extents (#1605) are released here and nowhere else. A record that
+    // drops an extent is final only once a commit record covers it: after a
+    // reboot the records past the commit point are cut, and the layout they
+    // replaced comes back naming that extent. So a periodic WAL sync must not
+    // release them; the round's commit record does. The plan is taken before the cut: the
+    // records dropping its extents are written, so they are below it.
+    const ExtentHold::Plan plan = extent_hold_.Take();
+    ReleaseGuard release_guard{extent_hold_};
+    extent_hold_.sync_requested_.store(false);
+    std::vector<CommitShardSeq> tails;
+    const clio::run::u64 cut = TakeCommitCut(&tails);
+    clio::run::u32 dev_rc = 0;
+    CLIO_CO_AWAIT(SyncAllDevices(synced, dev_rc));
+    clio::run::u32 alloc_rc = 0;
+    if (dev_rc == 0) {
+      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
+    }
+    if (dev_rc != 0 || alloc_rc != 0) {
+      // No commit record: the data may not be durable.
+      rc = kSyncIoRc;
+      extent_hold_.PutBack(plan);
+      CLIO_CO_RETURN;
+    }
+    // The data and allocations below the cut are durable now. Only after
+    // this may a commit record for the cut be written (#1615): it may
+    // overlap the WAL shard fsyncs, never the device sync.
+    devices_synced_cut_.store(cut);
+    bool committed = false;
+    CLIO_CO_AWAIT(SyncLogsAndCommit(cut, tails, committed));
+    if (!committed) {
+      rc = kSyncIoRc;  // #1443
+      extent_hold_.PutBack(plan);
+      CLIO_CO_RETURN;
+    }
+    CLIO_CO_AWAIT(ReleaseHeldPlan(plan));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SyncLogsAndCommit(
+    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Shared with the pool's calls, which outlive this coroutine if it is
+    // destroyed while waiting.
+    struct State {
+      std::atomic<size_t> left{0};
+      std::atomic<bool> ok{true};
+    };
+    auto st = std::make_shared<State>();
+    if (devices_synced_cut_.load() < cut) {
+      // Never write a commit record whose data sync has not completed.
+      HLOG(kError, "commit round: devices not synced through cut {}; no "
+           "commit record written", cut);
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+    std::vector<TransactionLog *> logs;
+    for (auto &log : blob_txn_logs_) {
+      if (log) logs.push_back(log.get());
+    }
+    for (auto &log : tag_txn_logs_) {
+      if (log) logs.push_back(log.get());
+    }
+    // All at once: every shard's fsync (one with nothing new returns once
+    // an fsync already running on it has finished) and the commit record,
+    // which names the shard tails it relies on, so a replay rejects it if
+    // a shard lost them.
+    st->left.store(logs.size() + 1);
+    for (TransactionLog *log : logs) {
+      sync_pool_.Submit([log, st] {
+        if (!log->Sync()) st->ok.store(false);
+        st->left.fetch_sub(1);
+      });
+    }
+    CommitLog *commit_log = &commit_log_;
+    sync_pool_.Submit([commit_log, cut, tails, st] {
+      if (!commit_log->Append(cut, tails)) st->ok.store(false);
+      st->left.fetch_sub(1);
+    });
+    while (st->left.load() != 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
+    }
+    ok = st->ok.load();
+    if (ok) {
+      TestKillPoint("commit_logs_synced");
+      commit_log_.MarkComplete(cut);
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -8962,6 +9381,12 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       RestoreNameVersion(name, ver);
 
+    } else if (entry_type == kSnapCoveredSeqEntry) {
+      clio::run::u64 covered = 0;
+      read_raw(reinterpret_cast<char *>(&covered), sizeof(covered));
+      if (!ifs.good()) break;
+      snapshot_covered_seq_ = covered;
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -8994,6 +9419,69 @@ void Runtime::LogRestoreLoss(const char *what) {
   restore_lost_bytes_ = 0;
 }
 
+/**
+ * Apply one WAL record during replay.
+ * @param rec the record
+ * @param max_minor highest tag minor seen so far (raised by tag records)
+ * @param tags_replayed count of tag records applied
+ * @param blobs_replayed count of blob records applied
+ */
+void Runtime::ApplyWalRecord(const WalRecord &rec, clio::run::u32 &max_minor,
+                             clio::run::u32 &tags_replayed,
+                             clio::run::u32 &blobs_replayed) {
+  switch (rec.type_) {
+    case TxnType::kCreateTag:
+      ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
+      break;
+    case TxnType::kDelTag:
+      ApplyWalDelTag(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kSetTagIdentity:
+      ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
+      break;
+    case TxnType::kBindName:
+    case TxnType::kUnbindName:
+      ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
+      ++tags_replayed;
+      break;
+    case TxnType::kNameVersion:
+      ApplyWalNameVersion(rec.payload_);
+      break;
+    case TxnType::kSetTagXattr:
+      ApplyWalTagXattr(rec.payload_, false);
+      break;
+    case TxnType::kDelTagXattr:
+      ApplyWalTagXattr(rec.payload_, true);
+      break;
+    case TxnType::kCreateNewBlob:
+      ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlob:
+      ApplyWalExtendBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendBlobTail:
+      ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kExtendReplica:
+      ApplyWalExtendReplica(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kClearBlob:
+      ApplyWalClearBlob(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobTransform:
+      ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kSetBlobDroppable:
+      ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
+      break;
+    case TxnType::kDelBlob:
+      ApplyWalDelBlob(rec.payload_, blobs_replayed);
+      break;
+    default:
+      break;
+  }
+}
+
 void Runtime::ReplayTransactionLogs() {
   restore_lost_blobs_ = 0;
   restore_lost_bytes_ = 0;
@@ -9017,22 +9505,52 @@ void Runtime::ReplayTransactionLogs() {
   // the merged list by seq recovers the actual order the records were
   // written in, independent of which shard each one landed in.
   std::vector<WalRecord> all;
-  for (size_t i = 0;; ++i) {
-    std::string p = log_path + ".tag." + std::to_string(i);
-    if (!std::filesystem::exists(p)) break;
-    TransactionLog loader;
-    loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
-    loader.Close();
+  std::vector<std::string> shard_paths;  // index = WalRecord::shard_
+  // Which shards are WAL4: only their records are cut after a reboot
+  // (#1615).
+  std::vector<bool> shard_wal4;
+  std::unordered_map<uint32_t, clio::run::u64> shard_max;
+  for (const char *kind : {".tag.", ".blob."}) {
+    for (size_t i = 0;; ++i) {
+      std::string p = log_path + kind + std::to_string(i);
+      if (!std::filesystem::exists(p)) break;
+      const bool wal4 =
+          TransactionLog::FileMagic(p) == TransactionLog::kWalMagic;
+      TransactionLog loader;
+      loader.Open(p, 0);
+      std::vector<WalRecord> recs = loader.Load();
+      loader.Close();
+      for (auto &rec : recs) rec.shard_ = static_cast<int>(shard_paths.size());
+      // The commit file names shards as blob i: 2i, tag i: 2i + 1.
+      const uint32_t id = static_cast<uint32_t>(2 * i) +
+                          (std::strcmp(kind, ".tag.") == 0 ? 1u : 0u);
+      for (const auto &rec : recs) {
+        shard_max[id] = std::max(shard_max[id], rec.seq_);
+      }
+      shard_wal4.push_back(wal4);
+      for (auto &rec : recs) all.push_back(std::move(rec));
+      shard_paths.push_back(p);
+    }
   }
-  for (size_t i = 0;; ++i) {
-    std::string p = log_path + ".blob." + std::to_string(i);
-    if (!std::filesystem::exists(p)) break;
-    TransactionLog loader;
-    loader.Open(p, 0);
-    for (auto &rec : loader.Load()) all.push_back(std::move(rec));
-    loader.Close();
+  // The commit point: the last commit record whose shards still hold the
+  // seqs it names (#1615).
+  std::vector<CommitRecord> commits;
+  CommitLog::ReadAll(CommitFilePath(), commits);
+  const clio::run::u64 committed =
+      CommitLog::Committed(commits, [&shard_max](uint32_t id) {
+        auto it = shard_max.find(id);
+        return it == shard_max.end() ? clio::run::u64(0) : it->second;
+      });
+  CutUncommittedAfterReboot(all, shard_wal4, shard_paths, committed);
+  // The commit file is rewritten to this point naming no shard
+  // (CommitLog::Open): make the shards it relies on durable first. A
+  // killed run's records may be in the page cache only.
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (shard_wal4[i] && !TransactionLog::FsyncPath(shard_paths[i])) {
+      HLOG(kError, "WAL: cannot sync {} at restart", shard_paths[i]);
+    }
   }
+  open_commit_cut_ = committed;
   std::stable_sort(all.begin(), all.end(),
                    [](const WalRecord &a, const WalRecord &b) {
                      return a.seq_ < b.seq_;
@@ -9043,58 +9561,49 @@ void Runtime::ReplayTransactionLogs() {
   clio::run::u32 max_minor = next_tag_id_minor_.load();
   clio::run::u64 max_seq = 0;
 
+  // Load ends each shard at its first record that does not decode. A record
+  // that decodes but fails to apply ends its shard the same way: applying the
+  // shard's later records without it could build a state that never existed
+  // (a delete without its create). Other shards replay on (#1616).
+  std::vector<clio::run::u64> skipped(shard_paths.size(), 0);
+  std::vector<bool> stopped(shard_paths.size(), false);
+  // Records the snapshot already holds are skipped on every shard, open or
+  // not (#1646): one a later run never truncated must not undo it. Test
+  // hook, the control: CLIO_TEST_NO_COVERED_SEQ applies them, as before.
+  if (!ctp::SystemInfo::Getenv("CLIO_TEST_NO_COVERED_SEQ").empty()) {
+    snapshot_covered_seq_ = 0;
+  }
+  size_t covered = 0;
   for (const WalRecord &rec : all) {
     if (rec.seq_ > max_seq) max_seq = rec.seq_;
-    switch (rec.type_) {
-      case TxnType::kCreateTag:
-        ApplyWalCreateTag(rec.payload_, max_minor, tags_replayed);
-        break;
-      case TxnType::kDelTag:
-        ApplyWalDelTag(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kSetTagIdentity:
-        ApplyWalSetTagIdentity(rec.payload_, tags_replayed);
-        break;
-      case TxnType::kBindName:
-      case TxnType::kUnbindName:
-        ApplyWalBindName(rec.payload_, rec.type_ == TxnType::kUnbindName);
-        ++tags_replayed;
-        break;
-      case TxnType::kNameVersion:
-        ApplyWalNameVersion(rec.payload_);
-        break;
-      case TxnType::kSetTagXattr:
-        ApplyWalTagXattr(rec.payload_, false);
-        break;
-      case TxnType::kDelTagXattr:
-        ApplyWalTagXattr(rec.payload_, true);
-        break;
-      case TxnType::kCreateNewBlob:
-        ApplyWalCreateNewBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendBlob:
-        ApplyWalExtendBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendBlobTail:
-        ApplyWalExtendBlobTail(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kExtendReplica:
-        ApplyWalExtendReplica(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kClearBlob:
-        ApplyWalClearBlob(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobTransform:
-        ApplyWalSetBlobTransform(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kSetBlobDroppable:
-        ApplyWalSetBlobDroppable(rec.payload_, blobs_replayed);
-        break;
-      case TxnType::kDelBlob:
-        ApplyWalDelBlob(rec.payload_, blobs_replayed);
-        break;
-      default:
-        break;
+    if (rec.seq_ < snapshot_covered_seq_) {
+      ++covered;
+      continue;
+    }
+    const bool has_shard =
+        rec.shard_ >= 0 && static_cast<size_t>(rec.shard_) < stopped.size();
+    if (has_shard && stopped[rec.shard_]) {
+      ++skipped[rec.shard_];
+      continue;
+    }
+    try {
+      ApplyWalRecord(rec, max_minor, tags_replayed, blobs_replayed);
+    } catch (const std::exception &e) {
+      HLOG(kError,
+           "CTE WAL replay: {}: record seq {} type {} failed to apply ({}); "
+           "this shard ends here",
+           has_shard ? shard_paths[rec.shard_] : std::string("?"), rec.seq_,
+           static_cast<int>(rec.type_), e.what());
+      if (has_shard) {
+        stopped[rec.shard_] = true;
+        ++skipped[rec.shard_];
+      }
+    }
+  }
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (stopped[i]) {
+      HLOG(kError, "CTE WAL replay: {}: {} records from the failed one on "
+           "not applied", shard_paths[i], skipped[i]);
     }
   }
 
@@ -9164,6 +9673,16 @@ void Runtime::ReplayTransactionLogs() {
   if (max_seq + 1 > next_seq) {
     next_wal_seq_.store(max_seq + 1);
   }
+  // Nor below what the snapshot covers: a new record under it would be
+  // skipped by the next replay.
+  if (snapshot_covered_seq_ > next_wal_seq_.load()) {
+    next_wal_seq_.store(snapshot_covered_seq_);
+  }
+  if (covered > 0) {
+    HLOG(kDebug, "ReplayTransactionLogs: skipped {} record(s) the snapshot "
+         "already holds (seq < {})", covered, snapshot_covered_seq_);
+  }
+
 
   HLOG(kInfo, "ReplayTransactionLogs: Replayed {} tag ops and {} blob ops",
        tags_replayed, blobs_replayed);
@@ -9186,7 +9705,9 @@ void Runtime::DiscardPersistentMetadata() {
   size_t removed = 0;
   for (const auto &ent : fs::directory_iterator(dir, ec)) {
     const std::string name = ent.path().filename().string();
-    const bool snapshot = name == base || name == base + ".tmp";
+    const bool snapshot = name == base || name == base + ".tmp" ||
+                          name == base + ".commit" ||
+                          name == base + ".commit.tmp";
     const bool shard = name.rfind(base + ".blob.", 0) == 0 ||
                        name.rfind(base + ".tag.", 0) == 0;
     if ((snapshot || shard) && fs::remove(ent.path(), ec)) ++removed;
@@ -10668,6 +11189,17 @@ clio::run::TaskResume Runtime::RollbackFailedPut(BlobInfo &blob_info,
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
+  // A failed copy-on-write replace (#1619): drop the fresh extents (nothing
+  // logged names them) and put the old layout back, bytes untouched.
+  if (!blob_info.cow_old_blocks_.empty()) {
+    clio::run::u32 free_rc = 0;
+    CLIO_CO_AWAIT(FreeAllBlobBlocks(blob_info, free_rc));
+    blob_info.blocks_ = std::move(blob_info.cow_old_blocks_);
+    blob_info.cow_old_blocks_.clear();
+    blob_info.RecomputeTotalSize();
+    blob_info.BumpPlacementGen();
+    CLIO_CO_RETURN;
+  }
   // Only a put that GREW the blob can be undone: the bytes past old_size were
   // never acknowledged, so dropping them restores exactly the last committed
   // state. A failed overwrite of [0, old_size) cannot be rolled back -- those
@@ -11004,7 +11536,6 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
     for (const auto &block : blocks) {
       bytes_freed += block.size_;
     }
-    clio::run::bdev::Client bdev_client(pool_id);
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -11015,9 +11546,9 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       HLOG(kWarning, "[extent-free] resize blob={} to={} blocks=[{}]",
            blob_info.blob_name_.str(), new_size, layout);
     }
-    auto free_task = bdev_client.AsyncFreeBlocks(target_query, blocks);
-    CLIO_CO_AWAIT(free_task);
-    if (free_task->GetReturnCode() == 0) {
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (free_result == 0) {
       clio::run::ScopedCoRwReadLock read_lock(target_lock_);
       TargetInfo *target_info = registered_targets_.find(pool_id);
       if (target_info != nullptr) {
@@ -11451,7 +11982,7 @@ clio::run::TaskResume Runtime::ReadData(const clio::run::priv::vector<BlobBlock>
 
 // Block management helper functions
 
-clio::run::TaskResume Runtime::AllocateFromTarget(
+clio::run::TaskResume Runtime::TryAllocateFromTarget(
     TargetInfo &target_info, clio::run::u64 size,
     std::vector<clio::run::bdev::Block> &out_blocks, bool &success) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -11631,8 +12162,6 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
       bytes_freed += block.size_;
     }
 
-    // Get bdev client for this pool from first blob block
-    clio::run::bdev::Client bdev_client(pool_id);
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -11643,9 +12172,8 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
       HLOG(kWarning, "[extent-free] all blob={} blocks=[{}]",
            "(plan)", layout);
     }
-    auto free_task = bdev_client.AsyncFreeBlocks(target_query, blocks);
-    CLIO_CO_AWAIT(free_task);
-    clio::run::u32 free_result = free_task->GetReturnCode();
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
     if (free_result != 0) {
       HLOG(kWarning, "Failed to free blocks from pool {}", pool_id.major_);
     } else {
@@ -11668,6 +12196,183 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
     }
   }
 
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+std::string Runtime::CurrentBootId() {
+  return clio::cte::core::CurrentBootId();
+}
+
+std::string Runtime::BootFilePath() const {
+  return config_.performance_.metadata_log_path_ + ".boot";
+}
+
+std::string Runtime::CommitFilePath() const {
+  return config_.performance_.metadata_log_path_ + ".commit";
+}
+
+void Runtime::RecordBootId() {
+  const std::string &log_path = config_.performance_.metadata_log_path_;
+  if (log_path.empty()) return;
+  const std::string cur = CurrentBootId();
+  std::string prev;
+  {
+    std::ifstream in(BootFilePath());
+    std::getline(in, prev);
+  }
+  if (prev == cur) return;
+  const std::string tmp = BootFilePath() + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << cur << "\n";
+  }
+  if (!TransactionLog::DurableReplace(tmp, BootFilePath())) {
+    HLOG(kError, "WAL: could not record the boot id in {}; a restart after "
+         "a reboot would replay records no commit covers", BootFilePath());
+  }
+}
+
+void Runtime::CutUncommittedAfterReboot(
+    std::vector<WalRecord> &all, const std::vector<bool> &shard_wal4,
+    const std::vector<std::string> &shard_paths, clio::run::u64 committed) {
+  // Same boot (a process kill): the page cache survived, every record is
+  // as good as its data, and all of them replay.
+  std::string prev;
+  {
+    std::ifstream in(BootFilePath());
+    std::getline(in, prev);
+  }
+  // CLIO_TEST_NO_COMMIT_CUT=1 replays everything after a reboot too: the
+  // power-loss tests' control, which shows what the cut prevents.
+  const char *no_cut = std::getenv("CLIO_TEST_NO_COMMIT_CUT");
+  const bool any_wal4 =
+      std::find(shard_wal4.begin(), shard_wal4.end(), true) != shard_wal4.end();
+  const bool rebooted = any_wal4 && prev != CurrentBootId() &&
+                        !(no_cut != nullptr && no_cut[0] == '1');
+  if (!rebooted) return;
+  size_t dropped = 0;
+  all.erase(std::remove_if(all.begin(), all.end(),
+                           [&](const WalRecord &rec) {
+                             const size_t sh = static_cast<size_t>(rec.shard_);
+                             if (sh >= shard_wal4.size() || !shard_wal4[sh]) {
+                               return false;
+                             }
+                             if (rec.seq_ < committed) return false;
+                             ++dropped;
+                             return true;
+                           }),
+            all.end());
+  HLOG(kWarning, "CTE restart after a reboot: kept the WAL records below seq "
+       "{} that the commit file covers, dropped {} that it does not",
+       committed, dropped);
+  if (dropped == 0) return;
+  // Drop them from the files too: a later restart on this boot replays
+  // every record, and must not bring them back.
+  for (size_t i = 0; i < shard_paths.size(); ++i) {
+    if (i >= shard_wal4.size() || !shard_wal4[i]) continue;
+    TransactionLog shard;
+    shard.Configure(shard_paths[i], 0);
+    shard.KeepBelow(committed);
+  }
+}
+
+std::string Runtime::FindWalShard(
+    const std::function<bool(uint32_t)> &match) const {
+  const std::string &log_path = config_.performance_.metadata_log_path_;
+  if (log_path.empty()) return std::string();
+  for (const char *kind : {".tag.", ".blob."}) {
+    for (size_t i = 0;; ++i) {
+      const std::string p = log_path + kind + std::to_string(i);
+      if (!std::filesystem::exists(p)) break;
+      if (match(TransactionLog::FileMagic(p))) return p;
+    }
+  }
+  return std::string();
+}
+
+std::string Runtime::WalShardOfNewerBuild() const {
+  return FindWalShard(
+      [](uint32_t magic) { return TransactionLog::IsNewerMagic(magic); });
+}
+
+bool Runtime::HasOpenWal3Shard() {
+  for (auto &log : blob_txn_logs_) {
+    if (log && !log->IsWal4()) return true;
+  }
+  for (auto &log : tag_txn_logs_) {
+    if (log && !log->IsWal4()) return true;
+  }
+  return false;
+}
+
+bool Runtime::WalStoreHasWal3Shard() const {
+  return !FindWalShard([](uint32_t magic) {
+            return magic == TransactionLog::kWalMagicV3 ||
+                   magic == TransactionLog::kWalMagicV2;
+          }).empty();
+}
+
+bool Runtime::CowReplaceApplies(const BlobInfo &blob_info) {
+  // Test hook, the control of the crash tests: CLIO_TEST_NO_COW_REPLACE
+  // replaces in place, as before #1619.
+  static const bool cow_on =
+      ctp::SystemInfo::Getenv("CLIO_TEST_NO_COW_REPLACE").empty();
+  if (!cow_on) return false;
+  // Nothing durable describes this blob's bytes: in place is safe.
+  if (blob_info.blocks_.empty() || blob_txn_logs_.empty() || IsVolatileCore()) {
+    return false;
+  }
+  // Any block that survives a restart takes the copy-on-write path, even in
+  // a blob that also has blocks on a volatile tier: those are freed at once
+  // by DropBlocks, the durable ones through the hold.
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  for (const auto &blk : blob_info.blocks_) {
+    const TargetInfo *target =
+        registered_targets_.find(blk.bdev_client_.pool_id_);
+    if (target == nullptr || target->persistence_level_ !=
+                                 clio::run::bdev::PersistenceLevel::kVolatile) {
+      return true;
+    }
+  }
+  return false;
+}
+
+clio::run::TaskResume Runtime::BeginCowReplace(BlobInfo &blob_info) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Readers snapshot blocks_ under a pin: none may hold one while the
+    // layout is swapped out from under it.
+    blob_info.BeginDrainReaders();
+    BlobReaderDrainGuard reader_drain_guard(&blob_info);
+    while (blob_info.HasReadPins()) {
+      CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    blob_info.cow_old_blocks_ = std::move(blob_info.blocks_);
+    blob_info.blocks_.clear();
+    blob_info.total_size_cache_ = 0;
+    blob_info.BumpPlacementGen();  // #817: copies of the old layout are stale
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReleaseCowOld(BlobInfo &blob_info) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    BlobInfo old;
+    old.blocks_ = std::move(blob_info.cow_old_blocks_);
+    blob_info.cow_old_blocks_.clear();
+    PoolBlocks plan;
+    CollectBlobBlocks(old, &plan);
+    CLIO_CO_AWAIT(FreeBlocksByPool(plan));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

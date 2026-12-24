@@ -295,6 +295,24 @@ int TakePeerLoss(Handle *h) {
   const u64 seq = PeerLossSeq(h->id);
   return h->loss_seen.exchange(seq) < seq ? EIO : 0;
 }
+
+/**
+ * Note what a publish of the file's writes returned: pages that did not land
+ * are lost and stay reported; a size that was not recorded is sent again, so
+ * it is reported once per handle, like a peer loss (#1690).
+ * @param id the packed inode id
+ * @param rc DataPath::Publish's result
+ * @return 0 or a positive errno
+ */
+int NotePublish(u64 id, int rc) {
+  if (rc >= 0) {
+    NoteDataErr(id, rc);
+    return rc;
+  }
+  NotePeerLoss(id);
+  return -rc;
+}
+
 /**
  * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
  * in this process): one FUSE request per write, no page cache, and no
@@ -3027,12 +3045,14 @@ bool Reopen(Handle *h, u32 rc) {
  * @param size bytes wanted
  * @param buf destination buffer
  * @param got receives the bytes read
+ * @param done cleared if the task was not seen to complete (buf is then
+ *        not safe to reuse)
  * @return the task's return code
  */
 u32 ReadOnce(u64 fh, u64 tag, u64 off, size_t size,
-             const ctp::ipc::FullPtr<char> &buf, u64 *got) {
+             const ctp::ipc::FullPtr<char> &buf, u64 *got, bool *done) {
   auto t = g_cfs->AsyncRead(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
-  t.Wait();
+  if (!t.Wait()) *done = false;
   *got = t->bytes_read_;
   return t->GetReturnCode();
 }
@@ -3046,12 +3066,14 @@ u32 ReadOnce(u64 fh, u64 tag, u64 off, size_t size,
  * @param buf staged bytes
  * @param size byte count
  * @param n receives the bytes written
+ * @param done cleared if the task was not seen to complete (buf is then
+ *        not safe to reuse)
  * @return the task's return code
  */
 u32 WriteOnce(u64 fh, u64 tag, u64 off, const ctp::ipc::FullPtr<char> &buf,
-              size_t size, u64 *n) {
+              size_t size, u64 *n, bool *done) {
   auto t = g_cfs->AsyncWrite(fh, off, size, ctp::ipc::ShmPtr<>(buf.shm_), tag);
-  t.Wait();
+  if (!t.Wait()) *done = false;
   *n = t->bytes_written_;
   return t->GetReturnCode();
 }
@@ -3146,23 +3168,25 @@ void Read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
     return;
   }
   auto *ipc = CLIO_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) {
     fuse_reply_err(req, ENOMEM);
     return;
   }
   u64 got = 0;
+  bool done = true;
   u32 rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf,
-                    &got);
+                    &got, &done);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf, &got);
+    rc = ReadOnce(h->fh.load(), h->id, static_cast<u64>(off), size, buf, &got,
+                  &done);
   }
   if (rc != 0) {
     fuse_reply_err(req, Errno(rc));
   } else {
     fuse_reply_buf(req, buf.ptr_, static_cast<size_t>(got));
   }
-  ipc->FreeBuffer(buf);
+  ipc->ReleaseScratchBuffer(buf, done);
 }
 
 /**
@@ -3215,14 +3239,16 @@ void WriteFailed(Handle *h, int err) {
  * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
-  if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
+  int prc = 0;
+  if (g_data.publish) prc = NotePublish(h->id, g_data.publish(h->id));
   const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
   const int lost = TakePeerLoss(h);
   const int err = DataErr(h->id);
-  return err != 0 ? err : lost;
+  if (err != 0) return err;
+  return prc != 0 ? prc : lost;
 }
 
 /**
@@ -3284,7 +3310,7 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
     return;
   }
   auto *ipc = CLIO_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) {
     fuse_reply_err(req, ENOMEM);
     return;
@@ -3292,12 +3318,14 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
   std::memcpy(buf.ptr_, data, size);
   const auto w_t0 = std::chrono::steady_clock::now();
   u64 n = 0;
+  bool done = true;
   u32 rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size,
-                     &n);
+                     &n, &done);
   if (Retriable(rc) && Reopen(h, rc)) {
-    rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size, &n);
+    rc = WriteOnce(h->fh.load(), h->id, static_cast<u64>(off), buf, size, &n,
+                   &done);
   }
-  ipc->FreeBuffer(buf);
+  ipc->ReleaseScratchBuffer(buf, done);
   if (rc != 0) {
     const int err = rc == ENOSPC ? ENOSPC : EIO;
     static std::atomic<u64> logged{0};
@@ -3360,9 +3388,9 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   }
   const u64 id = h != nullptr ? h->id : ToId(ino);
   if (g_data.publish) {
-    const int prc = g_data.publish(id);
+    const int prc = NotePublish(id, g_data.publish(id));
     if (prc != 0) {
-      NoteDataErr(id, prc);
+      if (h != nullptr) TakePeerLoss(h);  // reported here
       fuse_reply_err(req, prc);
       return;
     }
@@ -3612,8 +3640,16 @@ void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
     return;
   }
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  // Land what this process buffered first: the home's size is stale while
+  // an end is unpublished, and a "growth" below it would cut acknowledged
+  // bytes (#1658).
+  int rc = g_data.publish ? g_data.publish(h->id) : 0;
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
   Attr a;
-  int rc = StatIno(ino, &a);
+  rc = StatIno(ino, &a);
   const u64 end = static_cast<u64>(off + len);
   if (rc == 0 && end > a.size) rc = Truncate(h->path, h->id, end);
   fuse_reply_err(req, rc);
@@ -3845,6 +3881,29 @@ int RunLoopMt(int clone_fd, unsigned max_threads) {
   return fuse_session_loop_mt(g_se, &config);
 }
 
+/**
+ * Give the kernel the root's attributes before the mount is used (#1625).
+ * A fresh mount's root carries only its type (mode 040000, no permission
+ * bits) until a getattr reply is applied, and the kernel drops a getattr
+ * reply when an invalidation of the same inode lands while it is in flight:
+ * a revoke on the lease poll thread can do exactly that. Under
+ * default_permissions the first path walk through such a root then fails
+ * EACCES, once, without the kernel asking again. Every later drop keeps the
+ * attributes already applied, so once access() through the root succeeds
+ * the race is harmless. Runs on its own thread while the loop serves.
+ * @param mnt the mountpoint
+ */
+void PrimeRootAttrs(std::string mnt) {
+  constexpr int kTries = 3000;  // 10 ms apart: 30 s
+  for (int i = 0; i < kTries; ++i) {
+    if (access(mnt.c_str(), X_OK) == 0) return;
+    if (errno != EACCES) break;  // unmounted or dead: nothing to prime
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::fprintf(stderr, "clio_cte_fuse: the root's attributes did not reach "
+               "the kernel: %s\n", std::strerror(errno));
+}
+
 int Main(int argc, char *argv[], unsigned max_threads,
          bool default_permissions) {
   return MainWithHooks(argc, argv, max_threads, default_permissions,
@@ -3879,6 +3938,9 @@ int MainWithHooks(int argc, char *argv[], unsigned max_threads,
   if (g_se != nullptr && fuse_set_signal_handlers(g_se) == 0) {
     if (fuse_session_mount(g_se, opts.mountpoint) == 0) {
       fuse_daemonize(opts.foreground);
+      if (default_permissions) {
+        std::thread(PrimeRootAttrs, std::string(opts.mountpoint)).detach();
+      }
       rc = opts.singlethread ? fuse_session_loop(g_se)
                              : RunLoopMt(opts.clone_fd, max_threads);
       fuse_session_unmount(g_se);

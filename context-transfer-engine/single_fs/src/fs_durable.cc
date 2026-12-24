@@ -48,6 +48,9 @@
  */
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cerrno>
 #include <unordered_set>
 
@@ -71,8 +74,11 @@ int Fs::CommitSuper(F change) {
   Super s = committed_;
   change(&s);
   s.gen = committed_.gen + 1;
+  const u64 generation = Store::Generation();
   int rc = store_.WriteSuper(s);
+  KillPoint("sfs_super_put");
   if (rc == 0) rc = store_.SyncMeta();
+  if (rc == 0 && Store::Generation() != generation) rc = EIO;  // may be lost
   if (rc == 0) committed_ = s;
   return rc;
 }
@@ -144,7 +150,71 @@ int Fs::Format() {
     s->next_ino = 2;
     s->first_chunk = 0;
     s->clean = 1;  // nothing was ever put: no stray bytes anywhere
+    s->layout = OldFormatForced() ? kLayoutSharedData : kLayoutSharedDataWal4;
   });
+}
+
+bool Fs::OldFormatForced() {
+  const char *v = std::getenv("CLIO_TEST_OLD_FORMAT");
+  return v != nullptr && v[0] == '1';
+}
+
+void Fs::KillPoint(const char *point) {
+  const char *at = std::getenv("CLIO_TEST_KILL_AT");
+  if (at == nullptr || std::strcmp(at, point) != 0) return;
+  std::fprintf(stderr, "CLIO_TEST_KILL_AT: exiting at %s\n", point);
+  std::fflush(stderr);
+  std::_Exit(137);
+}
+
+int Fs::LoadSuper() {
+  std::vector<Super> supers;
+  Store::BadSupers bad;
+  int rc = store_.ReadSupers(&supers, &bad);
+  if (rc != 0) {
+    HLOG(kError, "single_fs {}: superblock read failed: {}", opt_.name, rc);
+    return rc;
+  }
+  if (bad.newer > 0 &&
+      (supers.empty() || bad.newer_gen > supers.front().gen)) {
+    HLOG(kError, "single_fs {}: not mounting: the superblock was written by a "
+         "newer version of clio. Mount it with that version. Nothing was "
+         "changed", opt_.name);
+    return EPROTO;
+  }
+  if (supers.empty()) {
+    bool blank = false;
+    if (bad.damaged == 0) rc = store_.IsBlank(&blank);
+    if (rc == 0 && blank) return Format();
+    HLOG(kError, "single_fs {}: not mounting: {}. Formatting would destroy "
+         "the files in this store. Nothing was changed", opt_.name,
+         rc != 0 ? "the store could not be listed"
+         : bad.damaged > 0
+             ? "no superblock copy is intact (" + std::to_string(bad.damaged) +
+                   " damaged)"
+             : std::string("the store holds data but no superblock"));
+    return EIO;
+  }
+  if (bad.damaged > 0) {
+    HLOG(kWarning, "single_fs {}: one superblock copy is damaged; using the "
+         "other (generation {})", opt_.name, supers.front().gen);
+  }
+  committed_ = supers.front();
+  if (committed_.layout > kLayoutSharedDataWal4) {
+    HLOG(kError, "single_fs {}: not mounting: this store has layout {}, newer "
+         "than this version knows ({}). Mount it with the version that wrote "
+         "it. Nothing was changed", opt_.name, committed_.layout,
+         kLayoutSharedDataWal4);
+    return EPROTO;
+  }
+  if (committed_.layout < kLayoutSharedData) {
+    HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
+         "with one data tag per file (layout {}); this version keeps file data "
+         "in one shared tag and cannot read it. Copy the files out with the "
+         "older version. Nothing was changed", opt_.name, committed_.layout);
+    return EPROTO;
+  }
+  return 0;
 }
 
 int Fs::Mount() {
@@ -154,40 +224,46 @@ int Fs::Mount() {
     HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
     return rc;
   }
-  std::vector<Super> supers;
-  rc = store_.ReadSupers(&supers);
-  if (rc != 0) {
-    HLOG(kError, "single_fs {}: superblock read failed: {}", opt_.name, rc);
-    return rc;
-  }
-  if (supers.empty()) {
-    rc = Format();
-    if (rc != 0) return rc;
-  } else {
-    committed_ = supers.front();
-  }
-  if (committed_.layout != kLayoutSharedData) {
-    HLOG(kError, "single_fs {}: formatted with one data tag per file (layout "
-         "{}); this version keeps file data in one shared tag: reformat",
-         opt_.name, committed_.layout);
-    return EPROTO;
-  }
+  rc = LoadSuper();
+  if (rc != 0) return rc;
+  data_generation_ = Store::Generation();
   unclean_ = committed_.clean == 0;
   crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);
   written_back_ = committed_.written_back;
   next_ino_ = ino_ceiling_ = committed_.next_ino;
   next_seq_ = written_back_ + 1;
-  // Unclean from here until Unmount says otherwise.
+  // Unclean from here until Unmount says otherwise. The layout says the
+  // core's WAL may be WAL4 from now on, so builds before it refuse the store.
+  const bool old_format = OldFormatForced();
   rc = CommitSuper([&](Super *s) {
     s->clean = 0;
     s->crash_gen = crash_gen_;
+    s->layout = old_format ? kLayoutSharedData : kLayoutSharedDataWal4;
   });
   if (rc != 0) {
     HLOG(kError, "single_fs {}: superblock commit failed at mount: {}", opt_.name,
          rc);
     return rc;
   }
+  KillPoint("sfs_layout_written");
+  // Put that superblock in a core snapshot before anything else of this
+  // mount reaches the WAL (#1615). The core restored and replayed its WAL --
+  // an older build's WAL3 shards included -- when it was created, before
+  // this mount, so the snapshot holds every record they held; the core
+  // rewrites them as WAL4 only after it. A build that cannot read WAL4 reads
+  // the snapshot, finds this layout and refuses the store. On every mount,
+  // not only the first: a mount killed before its snapshot leaves layout 2
+  // behind with no snapshot naming it.
+  if (!old_format) {
+    rc = store_.SnapshotCore();
+    if (rc != 0) {
+      HLOG(kError, "single_fs {}: core snapshot failed at mount: {}",
+           opt_.name, rc);
+      return rc;
+    }
+  }
   rc = Recover();
+  if (rc == 0) rc = RecordSyncMode();
   if (rc != 0) {
     HLOG(kError, "single_fs {}: recovery failed: {}", opt_.name, rc);
     return rc;
@@ -243,24 +319,40 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
   std::lock_guard<NsMutex> g(mu_);
   replaying_ = true;
   u64 expect = after_seq + 1;
-  bool stop = false;
   next_chunk_ = from_chunk;
   for (const u64 no : nos) {
-    if (no < from_chunk || stop) {
-      store_.DeleteChunk(no);  // covered by W, or past the journal's end
+    if (no < from_chunk) {
+      store_.DeleteChunk(no);  // covered by W
       continue;
     }
     Chunk c;
     rc = store_.ReadChunk(no, &c);
-    if (rc == ENOENT || rc == EBADMSG || (rc == 0 && c.first_seq != expect)) {
-      // Torn (its put never synced) or not the continuation: the journal
-      // ends before it. Only the last chunk can be torn, since a chunk is
-      // synced before the next is put.
-      const bool covered = rc == 0 && c.last_seq < expect;
-      rc = 0;  // handled: not an error of the mount
-      store_.DeleteChunk(no);
-      if (!covered) stop = true;
+    if (rc == 0 && c.last_seq < expect) {
+      store_.DeleteChunk(no);  // covered by W, its delete was cut short
       continue;
+    }
+    const bool torn = rc == ENOENT || rc == EBADMSG;
+    if (torn && no == nos.back()) {
+      // The daemon died before this chunk was synced: no one was told that
+      // its records are durable. Only the last chunk can be torn, since a
+      // chunk is synced before the next is put. Logged all the same: a synced
+      // chunk damaged later looks like this too.
+      HLOG(kWarning, "single_fs {}: dropping the last journal chunk {} (tag "
+           "{}/journal): it is incomplete, normal after a kill; records from "
+           "{} on were in it", opt_.name, no, opt_.name, expect);
+      rc = 0;  // not an error of the mount
+      store_.DeleteChunk(no);
+      break;
+    }
+    // The first chunk after W may begin at or before W: versions before
+    // #1589 took records logged after the snapshot into the same chunk.
+    const bool spans_w = rc == 0 && expect == after_seq + 1 &&
+                         c.first_seq <= expect;
+    if (torn || (rc == 0 && c.first_seq != expect && !spans_w)) {
+      rc = JournalGap(nos, no, expect,
+                      torn ? "is damaged"
+                           : "starts at record " + std::to_string(c.first_seq));
+      break;
     }
     if (rc != 0) {
       HLOG(kError, "single_fs {}: journal chunk {} unreadable: {}", opt_.name, no,
@@ -293,6 +385,43 @@ int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
   return rc;
 }
 
+int Fs::JournalGap(const std::vector<u64> &nos, u64 no, u64 expect,
+                   const std::string &what) {
+  if (committed_.deferred == 0) {
+    // Going on would bring up a namespace that silently lost files: keep the
+    // chunks and refuse the mount.
+    HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: "
+         "record {} is next but chunk {} (last is {}) {}. Its syncs are not recorded "
+         "as deferred, so these records were durable: not mounting, the "
+         "journal is kept", opt_.name, opt_.name, expect, no, nos.back(), what);
+    return EIO;
+  }
+  HLOG(kError, "single_fs {}: the journal (tag {}/journal) has a gap: record "
+       "{} is next but chunk {} (last is {}) {}. It was written with fsync_mode "
+       "deferred: mounting without the records from {} on; their chunks are "
+       "kept as lost.{}.*", opt_.name, opt_.name, expect, no, nos.back(), what,
+       expect, crash_gen_);
+  for (const u64 n : nos) {
+    if (n < no) continue;
+    const int rc = store_.SetAsideChunk(n, crash_gen_);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+int Fs::RecordSyncMode() {
+  u32 deferred = 0;
+  int rc = store_.SyncIsDeferred(&deferred);
+  if (rc != 0 || deferred == committed_.deferred) return rc;
+  if (deferred == 0) {
+    // Durable from now on: first let no chunk of the deferred time be needed.
+    std::lock_guard<std::mutex> dg(dmu_);
+    rc = WriteBack();
+    if (rc != 0) return rc;
+  }
+  return CommitSuper([&](Super *s) { s->deferred = deferred; });
+}
+
 void Fs::FreeOrphans() {
   std::lock_guard<NsMutex> g(mu_);
   const std::vector<u64> all(orphans_.begin(), orphans_.end());
@@ -304,45 +433,52 @@ void Fs::FreeOrphans() {
   }
 }
 
+bool Fs::TakeJournalLocked(Chunk *c) {
+  if (jbuf_.empty()) return false;
+  c->payload.swap(jbuf_);
+  c->first_seq = jbuf_first_;
+  c->last_seq = jbuf_last_;
+  jbuf_first_ = jbuf_last_ = 0;
+  c->no = next_chunk_++;
+  return true;
+}
+
 int Fs::FlushJournal() {
-  std::string buf;
-  u64 first = 0;
-  u64 last = 0;
-  u64 no = 0;
+  Chunk c;
   {
     std::lock_guard<NsMutex> g(mu_);
-    if (jbuf_.empty()) return 0;
-    buf.swap(jbuf_);
-    first = jbuf_first_;
-    last = jbuf_last_;
-    jbuf_first_ = jbuf_last_ = 0;
-    no = next_chunk_++;
+    if (!TakeJournalLocked(&c)) return 0;
   }
-  Chunk c;
-  c.no = no;
-  c.first_seq = first;
-  c.last_seq = last;
-  c.payload = std::move(buf);
-  int rc = store_.PutChunk(c);
-  if (rc == 0) rc = store_.SyncJournal();
+  return CommitChunk(c);
+}
+
+int Fs::CommitChunk(const Chunk &c) {
+  int rc = 0;
+  for (int tries = 0; tries < 2; ++tries) {
+    const u64 generation = Store::Generation();
+    rc = store_.PutChunk(c);
+    if (rc == 0) rc = store_.SyncJournal();
+    if (Store::Generation() == generation) break;
+    rc = rc != 0 ? rc : EIO;  // replaced in between: the put may be lost
+  }
   std::lock_guard<NsMutex> g(mu_);
   if (rc != 0) {
     // Not durable: the records go back in front, and the next try rewrites
     // the same chunk number (a torn copy there must not end the journal
     // before a later chunk).
     jbuf_.insert(0, c.payload);
-    jbuf_first_ = first;
-    if (jbuf_last_ == 0) jbuf_last_ = last;
-    next_chunk_ = no;
+    jbuf_first_ = c.first_seq;
+    if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
+    next_chunk_ = c.no;  // no other take came between: dmu_ is held
     return rc;
   }
-  chunks_.emplace_back(no, last);
-  durable_seq_ = last;
+  chunks_.emplace_back(c.no, c.last_seq);
+  durable_seq_ = c.last_seq;
   // Freed files whose free record is now durable: their data can go now,
   // even when write-back is stuck (a full tier is exactly when it is).
   bool queued = false;
   for (auto &pf : pending_frees_) {
-    if (pf.seq <= last && !pf.data_queued) {
+    if (pf.seq <= c.last_seq && !pf.data_queued) {
       PendingFree job{pf.seq, pf.ino, {}};
       job.data_only = true;
       job.pages = pf.pages;
@@ -468,9 +604,12 @@ int Fs::WriteBack() {
   std::vector<u64> orphans;
   std::vector<u64> frees;
   u64 s_seq = 0;
+  Chunk chunk;
+  bool have_chunk = false;
   {
     std::lock_guard<NsMutex> g(mu_);
-    s_seq = jbuf_last_ != 0 ? jbuf_last_ : durable_seq_.load();
+    have_chunk = TakeJournalLocked(&chunk);
+    s_seq = have_chunk ? chunk.last_seq : durable_seq_.load();
     // Frees at or before S not deleted yet: the superblock carries them,
     // since W passing S lets their records leave the journal.
     std::unordered_set<u64> later;
@@ -491,8 +630,9 @@ int Fs::WriteBack() {
     }
     orphans.assign(orphans_.begin(), orphans_.end());
   }
-  int rc = FlushJournal();  // takes exactly the records the snaps hold
+  int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
+  const u64 generation = Store::Generation();
   for (const auto &sn : inodes) {
     if (rc == 0) rc = store_.WriteInode(sn.rec, sn.slot);
   }
@@ -501,6 +641,8 @@ int Fs::WriteBack() {
                                            sn.slot);
   }
   if (rc == 0) rc = store_.SyncMeta();
+  // A runtime replaced in between may have lost these puts.
+  if (rc == 0 && Store::Generation() != generation) rc = EIO;
   if (rc != 0) return rc;  // items stay dirty; W does not move
   u64 first_chunk = 0;
   {
