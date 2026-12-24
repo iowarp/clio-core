@@ -338,6 +338,16 @@ class ConfigManager : public ctp::BaseConfig {
    */
   u32 GetFirstBusyWait() const { return first_busy_wait_; }
 
+  /**
+   * Whether idle workers may poll (first_busy_wait, and while tasks await a
+   * reply) before parking. runtime.idle_spin (auto|on|off, env
+   * CLIO_IDLE_SPIN): auto polls only while the CPUs this process may use
+   * outnumber the workers (#1652).
+   * @param workers the runtime's current worker count, elastic ones included
+   * @return true when idle workers may spin
+   */
+  bool IdleSpin(size_t workers) const;
+
   /** Seconds a client must be dead, idle and without in-flight tasks before
    *  its shared-memory segments are reaped (0 = never reap while running;
    *  ClearUserIpcs still cleans up at the next start). #1192. */
@@ -512,6 +522,12 @@ class ConfigManager : public ctp::BaseConfig {
    */
   void ApplyEnvOverrides();
 
+  /**
+   * Decide idle_spin_ from runtime.idle_spin / CLIO_IDLE_SPIN and, for
+   * "auto", from the worker count against the CPUs this process may use.
+   */
+  void ResolveIdleSpin();
+
  private:
   bool is_initialized_ = false;
   std::string config_file_path_;
@@ -587,6 +603,11 @@ class ConfigManager : public ctp::BaseConfig {
 
   // Worker sleep configuration (in microseconds)
   u32 first_busy_wait_ = 10000;              // Default: 10000us (10ms) busy wait
+  std::string idle_spin_mode_ = "auto";      // runtime.idle_spin (#1652)
+  /** runtime.idle_spin, resolved by ResolveIdleSpin. */
+  enum class IdleSpinMode { kAuto, kOn, kOff };
+  IdleSpinMode idle_spin_ = IdleSpinMode::kAuto;
+  u32 usable_cpus_ = 1;                      // CPUs this process may use
   u32 client_reap_grace_s_ = 30;             // #1192: dead-client reap grace
   // #628 task-progress probe (0 = disabled). ON by default (issue #774): this
   // probe is the ONLY recovery for a cross-node task whose response was lost

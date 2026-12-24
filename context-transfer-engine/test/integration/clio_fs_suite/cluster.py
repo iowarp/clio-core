@@ -259,6 +259,10 @@ class Cluster:
         # Test-only: copies a stand-in holds go stale all the time
         # (keep_losing_peers()).
         'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
+            f'{self.local_root}/test_fsync_size_fail',
+        'CLIO_TEST_FSYNC_NOSPACE_FILE':
+            f'{self.local_root}/test_fsync_nospace',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -677,7 +681,8 @@ compose:
              f'{self.local_root}/test_replace '
              f'{self.local_root}/test_late_push '
              f'{self.local_root}/test_hold_flush '
-             f'{self.local_root}/test_peer_record; '
+             f'{self.local_root}/test_peer_record '
+             f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -837,6 +842,18 @@ compose:
     CLIO_TEST_HOLD_FLUSH_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def fail_syncs_nospace(self, host, on):
+    """Answer the syncs of `host`'s mount as if the store were full while
+    `on` (test hook CLIO_TEST_FSYNC_NOSPACE_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_fsync_nospace', timeout=30)
+
+  def fail_size_syncs(self, host, on):
+    """Let no fsync on `host`'s mount store a file's size while `on` (test
+    hook CLIO_TEST_FSYNC_SIZE_FAIL_FILE; hash_fs only)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_fsync_size_fail', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",

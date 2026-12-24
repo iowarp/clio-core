@@ -1262,6 +1262,11 @@ struct RegisterReplicaContainerTask : public clio::run::Task {
 struct BlobInfo {
   clio::run::priv::string blob_name_;
   clio::run::priv::vector<BlobBlock> blocks_;
+  // The layout a copy-on-write replace put moved aside (#1619): its extents
+  // are freed only after the record naming the new ones is logged, and are
+  // put back if the put fails. Empty outside such a put; never copied or
+  // persisted.
+  clio::run::priv::vector<BlobBlock> cow_old_blocks_;
   // Replicas of this blob's data (issue #886). Empty unless the replication
   // module (or a caller using Context::replica_) created some — the common
   // no-replica blob pays only an empty vector. Replica block lifecycles are
@@ -1492,6 +1497,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo()
       : blob_name_(CLIO_PRIV_ALLOC),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(0.0f),
@@ -1515,6 +1521,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const clio::run::priv::string &blob_name, float score)
       : blob_name_(blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1539,6 +1546,7 @@ struct BlobInfo {
   BlobInfo(const std::string &blob_name, float score)
       : blob_name_(CLIO_PRIV_ALLOC, blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1563,6 +1571,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const BlobInfo &other)
       : blob_name_(other.blob_name_),
         blocks_(other.blocks_),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),  // never copied (#1619)
         replicas_(other.replicas_),
         replica_nodes_(other.replica_nodes_),
         score_(other.score_),
@@ -2476,6 +2485,34 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutDroppable = 0x2u;
  *  - on a vectored put (non-empty segments_).
  */
 GLOBAL_CROSS_CONST clio::run::u32 kCtePutAppend = 0x4u;
+
+/**
+ * kCtePutInPlace, only with kCtePutReplace: overwrite the blob's old bytes
+ * where they are, instead of writing fresh extents and freeing the old ones
+ * after the new layout is logged (#1619).
+ *
+ * A crash during the put, or one that loses its record, can leave the blob
+ * unreadable. Only a writer that never needs the old bytes again may set it:
+ * one that keeps another complete copy and syncs this one before using it, or
+ * that has not told anyone about this blob yet. In return a replace that does
+ * not grow the blob needs no free space, so it works on a full store.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutInPlace = 0x8u;
+
+/**
+ * kCtePutReserve: when no space is left, this put may use the reserve that a
+ * full store keeps (core_reserve.cc). Only for a write that lets its caller
+ * free at least as much soon after: nothing else refills the reserve.
+ * The last quarter of it stays out of reach without kCtePutReserveLast.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserve = 0x10u;
+
+/**
+ * kCtePutReserveLast, with kCtePutReserve: the put may use all of the reserve.
+ * For the write that has to succeed before anything can be freed (a log's
+ * commit record), so that the writer's other puts cannot take its space.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserveLast = 0x20u;
 
 /**
  * PutBlob refused: the blob is an expendable cache copy (kCtePutDroppable) and

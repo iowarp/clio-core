@@ -856,6 +856,10 @@ class Client : public clio::run::ContainerClient {
   static constexpr clio::run::u64 kCacheRoomPollUs = 50;
   /** Polls between flusher kicks while a put waits for room (~1 ms). */
   static constexpr int kCacheRoomKickEveryPolls = 20;
+  /** Longest a put refused for room goes without trying again while the
+   *  flusher completes nothing (~1 ms, in polls): room can also come from an
+   *  invalidation or a victim the last search did not reach. */
+  static constexpr int kCacheRoomRetryPolls = 20;
   /** How long a put refused for room waits for the flusher to land what
    *  was buffered before it (ms), matching the task path's
    *  nospace_wait_ms default, before it writes around the cache. */
@@ -898,6 +902,7 @@ class Client : public clio::run::ContainerClient {
     clio::run::u64 room_target = 0;
     std::chrono::steady_clock::time_point room_t0;
     for (;;) {
+      const clio::run::u64 flushed = cache_->FlushedNow();
       const wtc::Status st =
           cache_->TryPut(tag_id.major_, tag_id.minor_, blob_name.data(),
                          blob_name.size(), offset, size, src, flags,
@@ -932,9 +937,14 @@ class Client : public clio::run::ContainerClient {
           }
           return false;
         }
-        if (room_polls++ % kCacheRoomKickEveryPolls == 0) KickCacheFlusher();
-        // Not sleep_for: on Windows that rounds up to the timer tick.
-        ctp::SystemInfo::SleepForUs(kCacheRoomPollUs);
+        // Try again once the flusher completed something: a refused try
+        // searches the segment for a victim, too much to repeat every poll.
+        for (int k = 0; k < kCacheRoomRetryPolls; ++k) {
+          if (room_polls++ % kCacheRoomKickEveryPolls == 0) KickCacheFlusher();
+          // Not sleep_for: on Windows that rounds up to the timer tick.
+          ctp::SystemInfo::SleepForUs(kCacheRoomPollUs);
+          if (cache_->FlushedNow() != flushed) break;
+        }
         continue;
       }
       if (st != wtc::Status::kBusy || busy_tries >= kCacheBusyRetries) {

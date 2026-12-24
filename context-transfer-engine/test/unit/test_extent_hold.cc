@@ -61,6 +61,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -98,9 +99,12 @@ fs::path WorkDir() {
  * Write the runtime config.
  * @param work working directory
  * @param wal give the core a WAL (metadata_log_path)
+ * @param period_ms the periodic metadata flush; 0: none, so that only an
+ *        explicit sync, or an allocation without space, syncs the WAL
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work, bool wal = true) {
+std::string WriteConfig(const fs::path &work, bool wal = true,
+                        int period_ms = 0) {
   const std::string yaml = (work / "hold.yaml").generic_string();
   std::ofstream f(yaml);
   f << "compose:\n"
@@ -120,9 +124,7 @@ std::string WriteConfig(const fs::path &work, bool wal = true) {
     f << "      metadata_log_path: \"" << (work / "wal").generic_string()
       << "\"\n";
   }
-  f <<
-       // Only an explicit sync, or an allocation without space, syncs it.
-       "      flush_metadata_period_ms: 0\n";
+  f << "      flush_metadata_period_ms: " << period_ms << "\n";
   return yaml;
 }
 
@@ -262,6 +264,231 @@ void PhaseKept() {
   REQUIRE(fitted >= static_cast<int>(kTierBytes / kBlobBytes) - 4);
 }
 
+/** Child: replace each old blob with half as many bytes of 0x55
+ *  (kCtePutReplace, the way hash_fs rewrites an inode-table block). Nothing
+ *  syncs the WAL. */
+void PhaseReplace() {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes / 2);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x55, kBlobBytes / 2);
+  for (int i = 0; i < kOldBlobs; ++i) {
+    auto f = cte->AsyncPutBlob(io.Id(), OldName(i).c_str(), 0, kBlobBytes / 2,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(),
+                               clio::cte::core::kCtePutReplace);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/** Child: the replaces' records were lost, their data kept. Each old blob
+ *  must still read as its synced bytes, all 0x11, not the new bytes under
+ *  the old layout (#1619). */
+void PhaseReplaceLost() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    INFO("blob " << OldName(i));
+    REQUIRE(io.Holds(OldName(i), 0x11));
+  }
+}
+
+/** Child: fill the tier, then replace each old blob with a full blob of
+ *  0x66. A copy-on-write replace needs room for the new bytes: with none it
+ *  must fail cleanly and leave the old bytes, never corrupt them. */
+void PhaseReplaceFull() {
+  BlobIo io;
+  const int fitted = Fill(&io);
+  INFO("blobs put: " << fitted);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  int ok = 0;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    std::memset(buf.ptr_, 0x66, kBlobBytes);
+    auto f = cte->AsyncPutBlob(io.Id(), OldName(i).c_str(), 0, kBlobBytes,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(),
+                               clio::cte::core::kCtePutReplace);
+    f.Wait();
+    INFO("blob " << OldName(i) << " rc " << f->GetReturnCode());
+    const bool replaced = f->GetReturnCode() == 0;
+    ok += replaced ? 1 : 0;
+    REQUIRE(io.Holds(OldName(i), replaced ? 0x66 : 0x11));
+  }
+  std::printf("REPLACE-FULL replaced=%d of %d fitted=%d\n", ok, kOldBlobs,
+              fitted);
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/** Child: fill the tier until not even 4 KiB fits, then replace each old blob
+ *  with as many bytes of 0x77 in place (kCtePutInPlace, as single_fs does).
+ *  That needs no free space, so every replace must succeed, and no other
+ *  blob may change. A put that lost the flag on its way is refused here. */
+void PhaseReplaceFullInPlace() {
+  BlobIo io;
+  const int fitted = Fill(&io);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x77, kBlobBytes);
+  auto put = [&](const std::string &name, clio::run::u64 size,
+                 clio::run::u32 flags) {
+    auto f = cte->AsyncPutBlob(io.Id(), name.c_str(), 0, size,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(), flags);
+    f.Wait();
+    return f->GetReturnCode();
+  };
+  int small = 0;
+  while (small < kOldBlobs * 1024 &&
+         put("small_" + std::to_string(small), 4096, 0) == 0) {
+    ++small;
+  }
+  // The control: without the flag there is no room for the new bytes.
+  REQUIRE(put(OldName(0), kBlobBytes, clio::cte::core::kCtePutReplace) != 0);
+  REQUIRE(io.Holds(OldName(0), 0x11));
+  for (int i = 0; i < kOldBlobs; ++i) {
+    INFO("blob " << OldName(i));
+    REQUIRE(put(OldName(i), kBlobBytes,
+                clio::cte::core::kCtePutReplace |
+                    clio::cte::core::kCtePutInPlace) == 0);
+    REQUIRE(io.Holds(OldName(i), 0x77));
+  }
+  std::printf("REPLACE-FULL-IN-PLACE fitted=%d small=%d\n", fitted, small);
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/**
+ * Child: fill the tier until not even 4 KiB fits, then replace all the old
+ * blobs at once, several times over: 16 times the reserve per round. Each
+ * replace gives back as much as it takes, so every one must succeed (#1684).
+ * What would grow the store is still refused, and the reserve is not reported
+ * as free.
+ * @param expect_reserve false for the control: the first replace is refused
+ */
+void PhaseReserve(bool expect_reserve) {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  auto put = [&](const std::string &name, clio::run::u64 size,
+                 clio::run::u32 flags) {
+    return cte->AsyncPutBlob(io.Id(), name.c_str(), 0, size,
+                             buf.shm_.template Cast<void>(), 1.0f,
+                             clio::cte::core::Context(), flags);
+  };
+  auto rc_of = [](auto f) {
+    f.Wait();
+    return f->GetReturnCode();
+  };
+  constexpr clio::run::u32 kReplace = clio::cte::core::kCtePutReplace;
+  std::memset(buf.ptr_, 0x22, kBlobBytes);
+  // One small blob first: the 1 MiB blobs would fill the tier exactly, and
+  // the 4 KiB ones below need a gap (and a blob that can try to grow).
+  REQUIRE(rc_of(put("small_0", 4096, 0)) == 0);
+  const int fitted = Fill(&io);
+  int small = 1;
+  while (small < 64 * 1024 &&
+         rc_of(put("small_" + std::to_string(small), 4096, 0)) == 0) {
+    ++small;
+  }
+  REQUIRE(small > 1);
+  REQUIRE(FreeBytes() < 4096);
+  if (!expect_reserve) {
+    REQUIRE(rc_of(put(OldName(0), kBlobBytes, kReplace)) != 0);
+    REQUIRE(io.Holds(OldName(0), 0x11));
+    ipc->FreeBuffer(buf);
+    return;
+  }
+  int fill = 0x11;
+  for (int round = 0; round < 4; ++round) {
+    fill = 0x31 + round;
+    std::memset(buf.ptr_, fill, kBlobBytes);
+    std::vector<clio::run::Future<clio::cte::core::PutBlobTask>> puts;
+    int failed = 0;
+    for (int i = 0; i < kOldBlobs; ++i) {
+      puts.push_back(put(OldName(i), kBlobBytes, kReplace));
+    }
+    for (int i = 0; i < kOldBlobs; ++i) {
+      const clio::run::u32 rc = rc_of(std::move(puts[i]));
+      if (rc != 0) std::printf("RESERVE round %d blob %d rc %u\n", round, i, rc);
+      failed += rc != 0;
+    }
+    REQUIRE(failed == 0);
+    // Nothing that grows the store gets in, whatever the replaces freed.
+    REQUIRE(rc_of(put("small_0", 8192, kReplace)) != 0);
+    REQUIRE(rc_of(put("one_more", 4096, 0)) != 0);
+    REQUIRE(FreeBytes() < 4096);
+  }
+  for (int i = 0; i < kOldBlobs; ++i) REQUIRE(io.Holds(OldName(i), fill));
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  std::printf("RESERVE fitted=%d small=%d\n", fitted, small);
+  ipc->FreeBuffer(buf);
+}
+
+/**
+ * Child: the free space the core reports falls by what small blobs occupy on
+ * the device, whole 4 KiB units, and comes back when they are deleted. Counted
+ * by their 112 bytes, a store full of them still showed room for 97% more.
+ */
+void PhaseSmallCount() {
+  constexpr int kSmall = 256;
+  constexpr clio::run::u64 kUnit = 4096;
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kUnit);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x22, kUnit);
+  const clio::run::u64 before = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncPutBlob(io.Id(), ("tiny_" + std::to_string(i)).c_str(),
+                               0, 112, buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(), 0);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const clio::run::u64 full = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncDelBlob(io.Id(), "tiny_" + std::to_string(i));
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  // The periodic refresh takes the device's own count, in which a deleted
+  // extent is in use until a commit: one that ran between the deletes shows
+  // less for as long as it takes to the next refresh.
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+  clio::run::u64 after = FreeBytes();
+  for (int i = 0; i < 300 && after != before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    after = FreeBytes();
+  }
+  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
+              static_cast<unsigned long long>(before), kSmall,
+              static_cast<unsigned long long>(full),
+              static_cast<unsigned long long>(after));
+  REQUIRE(before - full == kSmall * kUnit);
+  REQUIRE(after == before);
+  ipc->FreeBuffer(buf);
+}
+
 /** Child: write and delete many times the tier's capacity, several puts in
  *  flight, with no WAL sync but those the allocations ask for. */
 void PhaseChurn() {
@@ -389,6 +616,211 @@ void PhaseShardCheck() {
   }
   std::printf("SHARD-CHECK deleted blobs back: %d of %d\n", back, kShardBlobs);
   REQUIRE(back == 0);
+}
+
+/** Blobs each of the snapshot-race phases puts before each snapshot. */
+constexpr int kSnapRaceBlobs = 8;
+
+/** Child: start a snapshot that the daemon holds open (its first one,
+ *  CLIO_TEST_SNAPSHOT_PAUSE_MS), put more blobs, and snapshot again while
+ *  the first is still writing (#1666). */
+void PhaseSnapRace() {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    REQUIRE(io.Put("snap_a_" + std::to_string(i), 0x41) == 0);
+  }
+  auto first = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    REQUIRE(io.Put("snap_b_" + std::to_string(i), 0x42) == 0);
+  }
+  auto second = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  second.Wait();
+  first.Wait();
+  const clio::run::u32 rc1 = first->GetReturnCode();
+  const clio::run::u32 rc2 = second->GetReturnCode();
+  std::printf("SNAP-RACE first rc=%u second rc=%u\n", rc1, rc2);
+  const bool guarded =
+      ctp::SystemInfo::Getenv("CLIO_TEST_NO_SNAPSHOT_GUARD").empty();
+#ifdef _WIN32
+  if (!guarded) {
+    // The control: Windows does not rename a file another snapshot has open.
+    REQUIRE(rc2 != 0);
+    return;
+  }
+#endif
+  REQUIRE(rc2 == 0);
+  // With the guard the second waits for the first, so both succeed.
+  if (guarded) REQUIRE(rc1 == 0);
+}
+
+/** The blob whose replica is held mid-write, and its two copies' bytes. */
+constexpr const char *kBusyBlob = "busy";
+constexpr int kBusyPrimary = 0x51;
+constexpr int kBusyReplica = 0x52;
+
+/** @return a context that addresses replica 1 */
+clio::cte::core::Context ReplicaOne() {
+  clio::cte::core::Context ctx;
+  ctx.replica_ = 1;
+  return ctx;
+}
+
+/**
+ * Child: a blob's replica is recorded only in a published snapshot; then,
+ * while the daemon holds a new write of that replica
+ * (CLIO_TEST_REPLICA_WRITE_PAUSE), ask for another snapshot (#1673).
+ */
+void PhaseSnapBusy() {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  REQUIRE(io.Put(kBusyBlob, kBusyPrimary) == 0);
+  auto buf = CLIO_IPC->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, kBusyReplica, kBlobBytes);
+  auto write_replica = [&] {
+    return cte->AsyncPutBlob(io.Id(), kBusyBlob, 0, kBlobBytes,
+                             buf.shm_.template Cast<void>(), 1.0f,
+                             ReplicaOne());
+  };
+  auto first = write_replica();
+  first.Wait();
+  REQUIRE(first->GetReturnCode() == 0);
+  auto good = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  good.Wait();
+  REQUIRE(good->GetReturnCode() == 0);
+
+  auto held = write_replica();
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  auto snap = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  snap.Wait();
+  const clio::run::u32 rc = snap->GetReturnCode();
+  std::printf("SNAP-BUSY flush rc=%u write done=%d\n", rc,
+              static_cast<int>(held.IsComplete()));
+  std::fflush(stdout);
+  REQUIRE_FALSE(held.IsComplete());
+  const bool control =
+      !ctp::SystemInfo::Getenv("CLIO_TEST_SNAPSHOT_TAKES_BUSY").empty();
+  REQUIRE((rc == 0) == control);
+  std::_Exit(0);  // the held write is never waited for
+}
+
+/** Child: both copies of that blob are back. */
+void PhaseSnapBusyCheck() {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  REQUIRE(io.Holds(kBusyBlob, kBusyPrimary));
+  auto buf = CLIO_IPC->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x7F, kBlobBytes);
+  auto get = cte->AsyncGetBlob(io.Id(), kBusyBlob, 0, kBlobBytes, 0,
+                               buf.shm_.template Cast<void>(),
+                               clio::run::PoolQuery::Dynamic(), ReplicaOne());
+  get.Wait();
+  size_t bad = 0;
+  for (size_t i = 0; i < kBlobBytes; ++i) {
+    if (buf.ptr_[i] != static_cast<char>(kBusyReplica)) ++bad;
+  }
+  std::printf("SNAP-BUSY-CHECK replica rc=%u bad bytes=%zu\n",
+              get->GetReturnCode(), bad);
+  REQUIRE(get->GetReturnCode() == 0);
+  REQUIRE(bad == 0);
+}
+
+/** Where the WAL of the full-volume test lives: a small file system. */
+constexpr const char *kSmallWalEnv = "HOLD_TEST_SMALL_WAL";
+
+/** Name of the i-th blob of the full-volume test. */
+std::string FullName(int i) { return "full_" + std::to_string(i); }
+
+/** Fill what is left of a file system; @return the file that does */
+fs::path WriteBallast(const fs::path &dir) {
+  const fs::path path = dir / "ballast";
+  std::ofstream out(path, std::ios::binary);
+  const std::string page(4096, 'b');
+  while (out.write(page.data(), page.size()) && out.flush()) {
+  }
+  return path;
+}
+
+/**
+ * Child: put and sync blobs, fill the WAL's volume, go on until a sync
+ * fails, and check that none succeeds afterwards, even with room again.
+ * Keeps the number of blobs a successful sync covered in <work>/acked.
+ * @param work the test's directory
+ */
+void PhaseWalFull(const fs::path &work) {
+  auto *cte = CLIO_CTE_CLIENT;
+  BlobIo io;
+  auto sync = [&] {
+    auto f = cte->AsyncSyncTag(io.Id());
+    f.Wait();
+    return f->GetReturnCode();
+  };
+  constexpr int kBefore = 8;
+  constexpr int kMost = 40;
+  int n = 0;
+  for (; n < kBefore; ++n) {
+    REQUIRE(io.Put(FullName(n), 0x60 + n) == 0);
+    REQUIRE(sync() == 0);
+  }
+  const fs::path ballast =
+      WriteBallast(ctp::SystemInfo::Getenv(kSmallWalEnv));
+  int acked = n;
+  clio::run::u32 rc = 0;
+  // The files' last pages still take some records, so rewrite blobs until
+  // one does not fit.
+  for (int round = 0; round < 2000 && rc == 0; ++round) {
+    if (n < kMost) {
+      REQUIRE(io.Put(FullName(n), 0x60 + n) == 0);
+      ++n;
+    } else {
+      const std::string name = "churn_" + std::to_string(round);
+      REQUIRE(io.Put(name, 0x11) == 0);
+      io.Del(name);
+    }
+    rc = sync();
+    if (rc == 0) acked = n;
+  }
+  std::printf("WAL-FULL acked=%d put=%d sync rc=%u\n", acked, n, rc);
+  std::ofstream(work / "acked") << acked << " " << n;
+  REQUIRE(rc != 0);
+  auto snap = cte->AsyncFlushMetadata(clio::run::PoolQuery::Local(), 0);
+  snap.Wait();
+  REQUIRE(snap->GetReturnCode() != 0);
+  fs::remove(ballast);
+  REQUIRE(io.Put("late", 0x12) == 0);
+  REQUIRE(sync() != 0);  // earlier records are lost: no sync may succeed
+}
+
+/** Child: every blob a successful sync covered is intact; the others are
+ *  intact or gone. @param work the test's directory */
+void PhaseWalFullCheck(const fs::path &work) {
+  BlobIo io;
+  int acked = 0, n = 0;
+  std::ifstream(work / "acked") >> acked >> n;
+  REQUIRE(acked > 0);
+  for (int i = 0; i < n; ++i) {
+    INFO("blob " << i << " of " << acked << " acknowledged, " << n << " put");
+    if (i < acked || io.Exists(FullName(i))) {
+      REQUIRE(io.Holds(FullName(i), 0x60 + i));
+    }
+  }
+  REQUIRE(io.Put("after", 0x13) == 0);
+}
+
+/** Child: every blob the race phase put is back, with its bytes. */
+void PhaseSnapCheck() {
+  BlobIo io;
+  int missing = 0;
+  for (int i = 0; i < kSnapRaceBlobs; ++i) {
+    if (!io.Holds("snap_a_" + std::to_string(i), 0x41)) ++missing;
+    if (!io.Holds("snap_b_" + std::to_string(i), 0x42)) ++missing;
+  }
+  std::printf("SNAP-CHECK missing blobs: %d of %d\n", missing,
+              2 * kSnapRaceBlobs);
+  REQUIRE(missing == 0);
 }
 
 /** Name of one of the blobs put after the last commit round. */
@@ -669,7 +1101,9 @@ void RunDeleteAndCrash(const std::string &phase, bool lose) {
   {
     clio::run::test::RuntimeServer server;
     StartDaemon(&server, work, /*recover=*/true);
-    const std::string lost = phase == "reuse" ? "lost_reuse" : "lost";
+    const std::string lost = phase == "reuse"     ? "lost_reuse"
+                             : phase == "replace" ? "replace_lost"
+                                                  : "lost";
     REQUIRE(RunPhase(lose ? lost : "kept", work) == 0);
     server.Kill();
   }
@@ -772,11 +1206,24 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "shard_delete") PhaseShardDelete();
   if (phase == "shard_check") PhaseShardCheck();
   if (phase == "rate") PhaseRate();
+  if (phase == "replace") PhaseReplace();
+  if (phase == "replace_lost") PhaseReplaceLost();
+  if (phase == "replace_full") PhaseReplaceFull();
+  if (phase == "replace_full_in_place") PhaseReplaceFullInPlace();
+  if (phase == "reserve") PhaseReserve(true);
+  if (phase == "no_reserve") PhaseReserve(false);
+  if (phase == "small_count") PhaseSmallCount();
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
   if (phase == "sync_fail") PhaseSyncFail();
   if (phase == "sync_fail_nowal") PhaseSyncFailNoWal();
+  if (phase == "snap_race") PhaseSnapRace();
+  if (phase == "snap_check") PhaseSnapCheck();
+  if (phase == "snap_busy") PhaseSnapBusy();
+  if (phase == "snap_busy_check") PhaseSnapBusyCheck();
+  if (phase == "wal_full") PhaseWalFull(WorkDir());
+  if (phase == "wal_full_check") PhaseWalFullCheck(WorkDir());
 }
 
 TEST_CASE("extent hold: a blob whose delete was lost is not overwritten",
@@ -792,6 +1239,81 @@ TEST_CASE("extent hold: space of a lost delete is not reused before the crash",
 TEST_CASE("extent hold: blobs whose allocation record was lost are kept",
           "[extent_hold]") {
   RunLostAllocation();
+}
+
+TEST_CASE("extent hold: a replace whose record was lost leaves the old bytes",
+          "[extent_hold]") {
+  RunDeleteAndCrash("replace", /*lose=*/true);
+}
+
+TEST_CASE("extent hold: a replace on a full tier fails cleanly or succeeds",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("replace_full", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: free space counts the device units of small blobs",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("small_count", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: replaces that do not grow work on a full tier",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("reserve", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: without the reserve a full tier refuses replaces",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("no_reserve", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: an in-place replace works on a full tier",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  // No reserve: a put that lost the in-place flag on its way must fail.
+  ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("replace_full_in_place", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
+  fs::remove_all(work);
 }
 
 TEST_CASE("extent hold: space freed before a crash is usable after it",
@@ -812,6 +1334,51 @@ TEST_CASE("extent hold: the commit-cut check sees foreign bytes without it",
   // deleted blobs' bytes: the check above must be able to see that.
   REQUIRE(RunCommitCut("CLIO_TEST_NO_COMMIT_CUT") != 0);
   REQUIRE(RunCommitCut("CLIO_TEST_OLD_FORMAT") != 0);
+}
+
+/**
+ * Run a daemon with a 100 ms metadata flush for a while and count what its
+ * periodic flushes did, from CLIO_TEST_PERIODIC_SYNC_FILE.
+ * @param old_format write the WAL as an older build did (WAL3)
+ * @param synced receives how many synced the logs
+ * @param skipped receives how many did not
+ */
+static void CountPeriodicSyncs(bool old_format, int *synced, int *skipped) {
+  const fs::path work = Prepare();
+  WriteConfig(work, /*wal=*/true, /*period_ms=*/100);
+  const std::string notes = (work / "periodic").generic_string();
+  ctp::SystemInfo::Setenv("CLIO_TEST_PERIODIC_SYNC_FILE", notes.c_str(), 1);
+  if (old_format) ctp::SystemInfo::Setenv("CLIO_TEST_OLD_FORMAT", "1", 1);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("fresh", work) == 0);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    server.Kill();
+  }
+  if (old_format) ctp::SystemInfo::Unsetenv("CLIO_TEST_OLD_FORMAT");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_PERIODIC_SYNC_FILE");
+  *synced = *skipped = 0;
+  {
+    std::ifstream in(notes);
+    std::string line;
+    while (std::getline(in, line)) ++*(line == "sync" ? synced : skipped);
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: the periodic flush syncs only an older build's WAL",
+          "[extent_hold]") {
+  int synced = 0;
+  int skipped = 0;
+  CountPeriodicSyncs(/*old_format=*/false, &synced, &skipped);
+  INFO("WAL4: synced " << synced << " skipped " << skipped);
+  REQUIRE(synced == 0);
+  REQUIRE(skipped > 0);
+  CountPeriodicSyncs(/*old_format=*/true, &synced, &skipped);
+  INFO("WAL3: synced " << synced << " skipped " << skipped);
+  REQUIRE(synced > 0);
+  REQUIRE(skipped == 0);
 }
 
 TEST_CASE("extent hold: fsyncs that share a failed commit round all fail",
@@ -854,6 +1421,161 @@ TEST_CASE("extent hold: allocations release held space on demand",
     server.Kill();
   }
   fs::remove_all(work);
+}
+
+/**
+ * Count (and print) the daemon's log lines that report a snapshot it could
+ * not put in place.
+ * @param log the daemon's log
+ * @return how many there are
+ */
+int CountUnplacedSnapshots(const fs::path &log) {
+  std::ifstream in(log);
+  std::string line;
+  int n = 0;
+  while (std::getline(in, line)) {
+    if (line.find("could not write snapshot") == std::string::npos) continue;
+    std::printf("SNAP-RACE daemon: %s\n", line.c_str());
+    ++n;
+  }
+  std::fflush(stdout);
+  return n;
+}
+
+/**
+ * Two snapshots at once, then a SIGKILL and a restart (#1666).
+ * @param control let the snapshots overlap, as before the guard
+ * @return the check phase's exit code
+ */
+int RunSnapRace(bool control) {
+  const fs::path work = Prepare();
+  // Tiny, so each snapshot compacts the WAL: a blob only a lost snapshot
+  // recorded is then gone for good.
+  std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+      << "      transaction_log_capacity: 64b\n";
+  ctp::SystemInfo::Setenv("CLIO_TEST_SNAPSHOT_PAUSE_MS", "3000", 1);
+  if (control) ctp::SystemInfo::Setenv("CLIO_TEST_NO_SNAPSHOT_GUARD", "1", 1);
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("snap_race", work) == 0);
+    server.Kill();
+  }
+  // Overlapping, one of the two finds its file gone (POSIX) or cannot rename
+  // it (Windows); with the guard neither does.
+  REQUIRE((CountUnplacedSnapshots(work / "first.log") > 0) == control);
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SNAPSHOT_PAUSE_MS");
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("snap_check", work);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_SNAPSHOT_GUARD");
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+/**
+ * A snapshot during a held replica write, then a SIGKILL before that write
+ * is logged, and a restart (#1673).
+ * @param control publish the snapshot although the blob is busy, as before
+ * @return the check phase's exit code
+ */
+int RunSnapBusy(bool control) {
+  const fs::path work = Prepare();
+  // Tiny, so the first snapshot compacts the WAL: then only that snapshot
+  // records the replica.
+  std::ofstream(ctp::SystemInfo::Getenv("CLIO_SERVER_CONF"), std::ios::app)
+      << "      transaction_log_capacity: 64b\n";
+  ctp::SystemInfo::Setenv("CLIO_TEST_REPLICA_WRITE_PAUSE",
+                          std::string(kBusyBlob) + ":30000", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SNAPSHOT_TOKEN_WAIT_MS", "2000", 1);
+  if (control) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SNAPSHOT_TAKES_BUSY", "1", 1);
+  }
+  int rc = -1;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("snap_busy", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_REPLICA_WRITE_PAUSE");
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    rc = RunPhase("snap_busy_check", work);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SNAPSHOT_TOKEN_WAIT_MS");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SNAPSHOT_TAKES_BUSY");
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+  return rc;
+}
+
+TEST_CASE("extent hold: a snapshot never records a layout in mid-change",
+          "[extent_hold]") {
+  REQUIRE(RunSnapBusy(false) == 0);
+}
+
+TEST_CASE("extent hold: a snapshot of a busy blob loses its replica",
+          "[extent_hold]") {
+  REQUIRE(RunSnapBusy(true) != 0);  // the control
+}
+
+/**
+ * The WAL's volume fills up. Not in ctest: it needs a small file system, e.g.
+ *   unshare -rm sh -c 'mount -t tmpfs -o size=1m none $D &&
+ *     HOLD_TEST_SMALL_WAL=$D test_extent_hold "[wal_full]"'
+ */
+TEST_CASE("extent hold: a full WAL volume fails syncs and loses nothing",
+          "[wal_full]") {
+  const std::string small = ctp::SystemInfo::Getenv(kSmallWalEnv);
+  if (small.empty()) return;
+  const fs::path work = Prepare();
+  const std::string conf = ctp::SystemInfo::Getenv("CLIO_SERVER_CONF");
+  std::stringstream text;
+  text << std::ifstream(conf).rdbuf();
+  std::string yaml = text.str();
+  const std::string from = (work / "wal").generic_string();
+  yaml.replace(yaml.find(from), from.size(), small + "/wal");
+  std::ofstream(conf, std::ios::trunc) << yaml;
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("wal_full", work) == 0);
+    server.Kill();
+  }
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    REQUIRE(RunPhase("wal_full_check", work) == 0);
+    server.Kill();
+  }
+  if (ctp::SystemInfo::Getenv("HOLD_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: snapshots taken at once both land, none lost",
+          "[extent_hold]") {
+  REQUIRE(RunSnapRace(false) == 0);
+}
+
+TEST_CASE("extent hold: overlapping snapshots lose blobs without the guard",
+          "[extent_hold]") {
+  // The control: both snapshots build in the same temp file; the second
+  // truncates it under the first, the first's close writes its bytes over
+  // the second's published snapshot, and the WAL the second compacted no
+  // longer holds the blobs that only the second recorded.
+  const int rc = RunSnapRace(true);
+#ifdef _WIN32
+  // Windows refuses the second's rename, and RunSnapRace checked that it
+  // did: that snapshot is lost, but it need not cost a blob.
+  std::printf("SNAP-RACE control: check phase rc=%d\n", rc);
+#else
+  REQUIRE(rc != 0);
+#endif
 }
 
 /**

@@ -52,7 +52,11 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -122,9 +126,11 @@ fs::path WorkDir() {
 /**
  * Write the runtime config: the persistent-filesystem chain.
  * @param work working directory
+ * @param stream_pool list a stream pool for the filesystem to use; false: the
+ *        filesystem creates its own
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
   };
@@ -181,15 +187,17 @@ std::string WriteConfig(const fs::path &work) {
        "    next_pool_id: \"567.0\"\n"
        "    md_only: false\n"
        "    invalidate_on_flush: true\n"
-       "    capacity: \"64M\"\n"
-       "  - mod_name: clio_cte_stream\n"
-       "    pool_name: clio_cte_stream\n"
-       "    pool_query: local\n"
-       "    pool_id: \"565.0\"\n"
-       "    next_pool_id: \"568.0\"\n"
-       "    staging_pool_id: \"561.0\"\n"
-       "    log_path: \"" << p("cte_stream_log") << "\"\n"
-       "  - mod_name: clio_cte_filesystem\n"
+       "    capacity: \"64M\"\n";
+  if (stream_pool) {
+    f << "  - mod_name: clio_cte_stream\n"
+         "    pool_name: clio_cte_stream\n"
+         "    pool_query: local\n"
+         "    pool_id: \"565.0\"\n"
+         "    next_pool_id: \"568.0\"\n"
+         "    staging_pool_id: \"561.0\"\n"
+         "    log_path: \"" << p("cte_stream_log") << "\"\n";
+  }
+  f << "  - mod_name: clio_cte_filesystem\n"
        "    pool_name: clio_cte_filesystem\n"
        "    pool_query: local\n"
        "    pool_id: \"560.0\"\n"
@@ -296,7 +304,15 @@ void CheckFile(clio::cte::filesystem::Client *cfs, const std::string &path,
                const std::vector<char> &want) {
   INFO("checking " << path);
   bool exists = false;
-  REQUIRE(SizeOf(cfs, path, &exists) == want.size());
+  const clio::run::u64 got = SizeOf(cfs, path, &exists);
+  if (got != want.size()) {
+    // #1658: say which size won (the write's, the truncate's, or another).
+    fprintf(stderr, "%s: size %llu, want %zu (exists %d)\n", path.c_str(),
+            static_cast<unsigned long long>(got), want.size(),
+            exists ? 1 : 0);
+  }
+  INFO("size read " << got << ", want " << want.size());
+  REQUIRE(got == want.size());
   REQUIRE(exists);
   int fd = cfs->OpenFd(path, O_RDONLY, 0);
   REQUIRE(fd >= 0);
@@ -378,12 +394,207 @@ void VerifyPhase(clio::cte::filesystem::Client *cfs) {
   }
 }
 
+/** Files the truncate stress writes (env CFS_TRUNC_STRESS_N, default 32:
+ *  the test tiers hold 256 MB). */
+int TruncStressFiles() {
+  const std::string n = ctp::SystemInfo::Getenv("CFS_TRUNC_STRESS_N");
+  return n.empty() ? 32 : std::max(1, std::atoi(n.c_str()));
+}
+
+/** @param i file index @return the truncate stress's i-th path */
+std::string TruncStressPath(int i) {
+  return "clio::/trunc_stress_" + std::to_string(i) + ".bin";
+}
+
+/**
+ * Count the stress files whose size is not the truncated length.
+ * @param cfs filesystem client
+ * @param when label for the printed mismatches
+ * @return files at the wrong size
+ */
+int TruncStressMismatches(clio::cte::filesystem::Client *cfs,
+                          const char *when) {
+  int bad = 0;
+  for (int i = 0; i < TruncStressFiles(); ++i) {
+    bool exists = false;
+    const clio::run::u64 got = SizeOf(cfs, TruncStressPath(i), &exists);
+    if (got != kTruncLength) {
+      ++bad;
+      fprintf(stderr, "trunc_stress %s: %s size %llu, want %zu\n", when,
+              TruncStressPath(i).c_str(),
+              static_cast<unsigned long long>(got), kTruncLength);
+    }
+  }
+  return bad;
+}
+
+/**
+ * Child (#1658 stress): write 2 MiB, ftruncate to 1.5 MiB, fsync and close,
+ * over many files; then check each size at once and again after the
+ * background size drains had time to land.
+ */
+void TruncStressWritePhase(clio::cte::filesystem::Client *cfs) {
+  // As WritePhase: binds the CTE shm cache the page path writes through.
+  REQUIRE(cfs->Cte()->CacheStats() != nullptr);
+  const std::vector<char> t = Pattern(kTruncWritten, 2);
+  for (int i = 0; i < TruncStressFiles(); ++i) {
+    const std::string path = TruncStressPath(i);
+    int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(cfs->WriteFd(fd, t.data(), t.size()) ==
+            static_cast<FsSsize>(t.size()));
+    REQUIRE(cfs->FtruncateFd(fd, kTruncLength) == 0);
+    INFO("file " << i);
+    REQUIRE(cfs->SyncFd(fd) == 0);
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+  const int now = TruncStressMismatches(cfs, "at once");
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  const int later = TruncStressMismatches(cfs, "after 3 s");
+  fprintf(stderr, "trunc_stress write: %d files, %d wrong at once, %d wrong "
+          "after 3 s\n", TruncStressFiles(), now, later);
+  REQUIRE(now == 0);
+  REQUIRE(later == 0);
+}
+
+/** Child (#1658 stress): after the restart every file is 1.5 MiB. */
+void TruncStressVerifyPhase(clio::cte::filesystem::Client *cfs) {
+  const int bad = TruncStressMismatches(cfs, "after restart");
+  fprintf(stderr, "trunc_stress verify: %d files, %d wrong\n",
+          TruncStressFiles(), bad);
+  REQUIRE(bad == 0);
+}
+
+/** Files of the private stream pool cycle, and their size. */
+constexpr int kSyncedFiles = 4;
+constexpr size_t kPrivateBytes = 256 * 1024;
+
+/**
+ * Child: write (or check) files that are fsynced one by one, so no later
+ * commit covers the last one's inode record.
+ * @param cfs the bound client
+ * @param verify check them instead of writing them
+ */
+void SyncedPhase(clio::cte::filesystem::Client *cfs, bool verify) {
+  // As WritePhase: binds the CTE shm cache the page path writes through.
+  REQUIRE(cfs->Cte()->CacheStats() != nullptr);
+  for (int i = 0; i < kSyncedFiles; ++i) {
+    const std::string path =
+        "clio::/persist_synced_" + std::to_string(i) + ".bin";
+    if (verify) {
+      CheckFile(cfs, path, Pattern(kPrivateBytes, 30 + i));
+    } else {
+      WriteFile(cfs, path, Pattern(kPrivateBytes, 30 + i), true);
+    }
+  }
+}
+
+/**
+ * Driver: this config names no stream pool, so the filesystem creates its
+ * own. Its size log must come back with the filesystem (#1698): fsync files,
+ * kill the runtime and start it as after a reboot (a new boot id), when the
+ * core drops what no commit covers and the log is the only record of a size.
+ */
+void RunPrivateStreamCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF",
+                          WriteConfig(work, /*stream_pool=*/false), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  for (const bool verify : {false, true}) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", verify ? "boot-2" : "boot-1",
+                            1);
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / (verify ? "runtime_2.log" : "runtime_1.log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE((verify ? server.Start(kPort, "127.0.0.1", false, false,
+                                   /*recover=*/true)
+                    : server.Start(kPort)));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(verify ? "synced_verify" : "synced_write", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  fs::remove_all(work);
+}
+
+/**
+ * Child: the first thing a fresh client does is open, write and fsync
+ * (#1660, a duplicate of #1661: the full-tier EIO). Nothing else touches
+ * the filesystem or CTE clients first, as an application that opens and
+ * fsyncs at once.
+ */
+void FirstFsyncPhase(clio::cte::filesystem::Client *cfs) {
+  const std::string path =
+      "clio::/first_fsync_" + ctp::SystemInfo::Getenv("CFS_FIRST_FSYNC_N") +
+      ".bin";
+  // Odd clients truncate between the write and the fsync, as the #1658
+  // stress phase did when its first fsync failed.
+  const bool trunc =
+      std::atoi(ctp::SystemInfo::Getenv("CFS_FIRST_FSYNC_N").c_str()) % 2 == 1;
+  const std::vector<char> data = Pattern(kTruncWritten, 6);
+  int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  REQUIRE(fd >= 0);
+  REQUIRE(cfs->WriteFd(fd, data.data(), data.size()) ==
+          static_cast<FsSsize>(data.size()));
+  if (trunc) REQUIRE(cfs->FtruncateFd(fd, kTruncLength) == 0);
+  const int rc = cfs->SyncFd(fd);
+  INFO("first fsync rc " << rc << " errno " << errno);
+  REQUIRE(rc == 0);
+  REQUIRE(cfs->CloseFd(fd) == 0);
+}
+
+/**
+ * Child: fill the persistent tier with fsynced 2 MiB files until an fsync
+ * fails; it must say the store is full (ENOSPC), not EIO (#1661). The
+ * write-back cache answers a flush that found no room without reaching the
+ * cores, and the client used to read that as a dropped sync.
+ */
+void FullTierPhase(clio::cte::filesystem::Client *cfs) {
+  // The durable tier holds 256 MB; twice that is certain to fill it.
+  constexpr int kMaxFiles = 256;
+  int failed_at = -1;
+  int err = 0;
+  for (int i = 0; i < kMaxFiles && failed_at < 0; ++i) {
+    const std::string path = "clio::/full_" + std::to_string(i) + ".bin";
+    const std::vector<char> data = Pattern(kTruncWritten, 10 + i);
+    int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+      failed_at = i;
+      err = errno;
+      break;
+    }
+    const FsSsize n = cfs->WriteFd(fd, data.data(), data.size());
+    if (n != static_cast<FsSsize>(data.size())) {
+      failed_at = i;
+      err = errno;
+    } else if (cfs->SyncFd(fd) != 0) {
+      failed_at = i;
+      err = errno;
+    }
+    (void)cfs->CloseFd(fd);
+  }
+  fprintf(stderr, "full_tier: first failure at file %d, errno %d\n",
+          failed_at, err);
+  INFO("first failure at file " << failed_at << ", errno " << err);
+  REQUIRE(failed_at > 0);  // the tier took some files first
+  REQUIRE(err == ENOSPC);
+}
+
 /**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
  * @param graceful true: `clio_run stop`; false: kill the runtime
+ * @param write_phase the child phase that writes
+ * @param verify_phase the child phase that checks after the restart
  */
-void RunRestartCycle(bool graceful) {
+void RunRestartCycle(bool graceful, const std::string &write_phase = "write",
+                     const std::string &verify_phase = "verify") {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
@@ -401,7 +612,7 @@ void RunRestartCycle(bool graceful) {
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
-    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase(write_phase, work) == 0);
     if (graceful) {
       const std::string log = (work / "stop.log").string();
       REQUIRE(RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "10000"},
@@ -416,7 +627,7 @@ void RunRestartCycle(bool graceful) {
     clio::run::test::RuntimeServer server;
     REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
     REQUIRE(server.WaitForReady());
-    REQUIRE(RunPhase("verify", work) == 0);
+    REQUIRE(RunPhase(verify_phase, work) == 0);
     const std::string log = (work / "stop2.log").string();
     (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
                           log, 120);
@@ -440,9 +651,26 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "synced_write") {
+    SyncedPhase(cfs, false);
+  } else if (phase == "synced_verify") {
+    SyncedPhase(cfs, true);
+  } else if (phase == "trunc_write") {
+    TruncStressWritePhase(cfs);
+  } else if (phase == "trunc_verify") {
+    TruncStressVerifyPhase(cfs);
+  } else if (phase == "first_fsync") {
+    FirstFsyncPhase(cfs);
+  } else if (phase == "full_tier") {
+    FullTierPhase(cfs);
   } else {
     VerifyPhase(cfs);
   }
+}
+
+TEST_CASE("cfs persistent config: a private stream pool keeps its size log",
+          "[cfs][persist][private]") {
+  RunPrivateStreamCycle();
 }
 
 TEST_CASE("cfs persistent config: files survive a graceful stop",
@@ -450,9 +678,81 @@ TEST_CASE("cfs persistent config: files survive a graceful stop",
   RunRestartCycle(/*graceful=*/true);
 }
 
+// #1658 stress, not in ctest: write -> ftruncate -> fsync over many files,
+// graceful stop, verify; CFS_TRUNC_STRESS_ROUNDS rounds (default 1).
+TEST_CASE("cfs persistent config: truncated files keep their size (stress)",
+          "[cfs][trunc_stress]") {
+  const std::string r = ctp::SystemInfo::Getenv("CFS_TRUNC_STRESS_ROUNDS");
+  const int rounds = r.empty() ? 1 : std::max(1, std::atoi(r.c_str()));
+  for (int i = 0; i < rounds; ++i) {
+    fprintf(stderr, "trunc_stress round %d/%d\n", i + 1, rounds);
+    RunRestartCycle(/*graceful=*/true, "trunc_write", "trunc_verify");
+  }
+}
+
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/false);
+}
+
+TEST_CASE("cfs persistent config: a fresh client's first fsync succeeds",
+          "[cfs][persist]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_first_fsync.log").string(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    // Each child is a fresh client; the first starts as soon as the runtime
+    // answers, as an application launched with it would.
+    for (int i = 0; i < 4; ++i) {
+      INFO("client " << i);
+      ctp::SystemInfo::Setenv("CFS_FIRST_FSYNC_N", std::to_string(i), 1);
+      REQUIRE(RunPhase("first_fsync", work) == 0);
+    }
+    const std::string log = (work / "stop.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
+
+TEST_CASE("cfs persistent config: fsync on a full tier fails with ENOSPC",
+          "[cfs][persist]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                          (work / "runtime_full_tier.log").string(), 1);
+  {
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("full_tier", work) == 0);
+    const std::string log = (work / "stop.log").string();
+    (void)RunToCompletion(CLIO_RUN_EXE, {"stop", "--grace-period", "2000"},
+                          log, 120);
+    (void)WaitDaemonExit(&server, 60000);
+    server.Stop();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
 }
 
 SIMPLE_TEST_MAIN()

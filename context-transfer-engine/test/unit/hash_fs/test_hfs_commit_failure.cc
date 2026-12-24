@@ -136,6 +136,56 @@ int RunTogether(clio::cte::hash_fs::Client *cfs, const std::string &stem,
   return ok;
 }
 
+/**
+ * A truncate whose new size cannot be stored fails and changes nothing: not
+ * the size, not a byte (#1693). It used to cut the pages all the same.
+ * @param cfs the client
+ * @param fail while this file exists, no inode record is stored
+ */
+void CheckFailedTruncate(clio::cte::hash_fs::Client *cfs,
+                         const std::string &fail) {
+  constexpr size_t kSize = (2u << 20) + 5000;  // three pages, the last partial
+  const std::string path = "/cut";
+  std::string want(kSize, '\0');
+  for (size_t i = 0; i < kSize; ++i) {
+    want[i] = static_cast<char>('a' + i / 4096 % 23);
+  }
+  auto o = cfs->AsyncOpen(path, O_CREAT | O_EXCL | O_RDWR);
+  o.Wait();
+  REQUIRE(o->GetReturnCode() == 0);
+  const clio::run::u64 h = o->handle_;
+  REQUIRE(static_cast<size_t>(cfs->Write(h, path, 0, want.data(), kSize)) ==
+          kSize);
+  auto size = [&] {
+    auto g = cfs->AsyncGetattr(path);
+    g.Wait();
+    REQUIRE(g->GetReturnCode() == 0);
+    return static_cast<size_t>(g->size_);
+  };
+  auto truncate = [&](size_t to) {
+    auto t = cfs->AsyncTruncate(path, to);
+    t.Wait();
+    return t->GetReturnCode();
+  };
+  REQUIRE(size() == kSize);
+  for (const size_t to : {kSize - 1, size_t{100}, size_t{0}}) {
+    std::ofstream(fail) << "\n";
+    const clio::run::u32 rc = truncate(to);
+    fs::remove(fail);
+    INFO("truncate to " << to << " with no record stored: rc " << rc
+         << ", size after it " << size());
+    REQUIRE(rc != 0);
+    REQUIRE(size() == kSize);
+    std::string got(kSize, '\0');
+    REQUIRE(static_cast<size_t>(cfs->Read(h, path, 0, got.data(), kSize)) ==
+            kSize);
+    REQUIRE(got == want);
+  }
+  REQUIRE(truncate(100) == 0);
+  REQUIRE(size() == 100);
+  cfs->AsyncClose(h).Wait();
+}
+
 }  // namespace
 
 TEST_CASE("Every operation in a failed directory commit fails",
@@ -156,6 +206,8 @@ TEST_CASE("Every operation in a failed directory commit fails",
   ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "15", 1);
   ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
   ctp::SystemInfo::Setenv("CLIO_TEST_COMMIT_FAIL_FILE", fail, 1);
+  const std::string fail_store = (work / "fail_inode_store").string();
+  ctp::SystemInfo::Setenv("CLIO_TEST_INODE_STORE_FAIL_FILE", fail_store, 1);
 
   clio::run::test::RuntimeServer server;
   REQUIRE(server.Start(kPort));
@@ -178,6 +230,8 @@ TEST_CASE("Every operation in a failed directory commit fails",
 
   // The next commit writes the block whole again.
   REQUIRE(RunTogether(cfs, "/after", "/none") == kCreates);
+
+  CheckFailedTruncate(cfs, fail_store);
 
   REQUIRE(RunCli({"stop", "--grace-period", "2000"}, 90) == 0);
   for (int i = 0; i < 600 && server.IsRunning(); ++i) {

@@ -295,6 +295,24 @@ int TakePeerLoss(Handle *h) {
   const u64 seq = PeerLossSeq(h->id);
   return h->loss_seen.exchange(seq) < seq ? EIO : 0;
 }
+
+/**
+ * Note what a publish of the file's writes returned: pages that did not land
+ * are lost and stay reported; a size that was not recorded is sent again, so
+ * it is reported once per handle, like a peer loss (#1690).
+ * @param id the packed inode id
+ * @param rc DataPath::Publish's result
+ * @return 0 or a positive errno
+ */
+int NotePublish(u64 id, int rc) {
+  if (rc >= 0) {
+    NoteDataErr(id, rc);
+    return rc;
+  }
+  NotePeerLoss(id);
+  return -rc;
+}
+
 /**
  * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
  * in this process): one FUSE request per write, no page cache, and no
@@ -3221,14 +3239,16 @@ void WriteFailed(Handle *h, int err) {
  * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
-  if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
+  int prc = 0;
+  if (g_data.publish) prc = NotePublish(h->id, g_data.publish(h->id));
   const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
   const int lost = TakePeerLoss(h);
   const int err = DataErr(h->id);
-  return err != 0 ? err : lost;
+  if (err != 0) return err;
+  return prc != 0 ? prc : lost;
 }
 
 /**
@@ -3367,14 +3387,10 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
     return;
   }
   const u64 id = h != nullptr ? h->id : ToId(ino);
-  if (g_data.publish) {
-    const int prc = g_data.publish(id);
-    if (prc != 0) {
-      NoteDataErr(id, prc);
-      fuse_reply_err(req, prc);
-      return;
-    }
-  }
+  // A failed publish does not end the fsync: what the sync below finds about
+  // the same dead node is then part of this report, not of a later one.
+  int prc = 0;
+  if (g_data.publish) prc = NotePublish(id, g_data.publish(id));
   bool peer_lost = false;
   int rc = g_cfs->SyncDurable(hfs::FsUnpack(id), hfs::FsParentDir(path),
                               &peer_lost);
@@ -3389,7 +3405,7 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   const int lost = h != nullptr ? TakePeerLoss(h) : 0;
   if (rc == 0) rc = lost;
   if (rc == 0) rc = DataErr(id);
-  fuse_reply_err(req, rc);
+  fuse_reply_err(req, prc != 0 ? prc : rc);
 }
 
 /** A directory listing, fetched at opendir (and again on a rewind). */
@@ -3620,8 +3636,16 @@ void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
     return;
   }
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  // Land what this process buffered first: the home's size is stale while
+  // an end is unpublished, and a "growth" below it would cut acknowledged
+  // bytes (#1658).
+  int rc = g_data.publish ? g_data.publish(h->id) : 0;
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
   Attr a;
-  int rc = StatIno(ino, &a);
+  rc = StatIno(ino, &a);
   const u64 end = static_cast<u64>(off + len);
   if (rc == 0 && end > a.size) rc = Truncate(h->path, h->id, end);
   fuse_reply_err(req, rc);

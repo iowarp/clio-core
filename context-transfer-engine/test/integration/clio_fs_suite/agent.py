@@ -431,10 +431,17 @@ class Agent:
   def op_write_open_files(self, paths, size, seed, chunk=1 << 20):
     """Write `size` bytes to each path WITHOUT fsync and keep every fd open
     (for op_finish_open_files). A write that fails stops that file; its
-    acknowledged bytes are recorded."""
+    acknowledged bytes are recorded. A file that cannot be created is listed
+    with `open_failed` and holds no fd."""
     files = []
     for k, p in enumerate(paths):
-      fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      except OSError as e:
+        # A full store may refuse the new file itself: nothing to hold.
+        files.append({'path': p, 'acked': 0, 'write_err': _err(e)['err'],
+                      'open_failed': True})
+        continue
       acked, werr = 0, None
       while acked < size:
         n = min(chunk, size - acked)

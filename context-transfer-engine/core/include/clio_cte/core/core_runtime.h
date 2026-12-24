@@ -1247,6 +1247,26 @@ private:
    */
   clio::run::TaskResume WriteTagSnapshot(std::ofstream &ofs, size_t &count);
   /**
+   * Write every blob's entries of a FlushMetadata snapshot, each blob under
+   * its write token.
+   * @param ofs the snapshot being written
+   * @param count number of entries written is added to it
+   * @param complete OUT false if some blob stayed busy: what was written
+   *        must not be published (#1673)
+   */
+  clio::run::TaskResume WriteBlobSnapshot(std::ofstream &ofs,
+                                          clio::run::u64 &count,
+                                          bool &complete);
+  /**
+   * Log which blobs kept a snapshot from completing, and who holds them.
+   * @param busy the blobs, by composite key
+   */
+  void ReportBusyBlobs(
+      const std::vector<std::pair<std::string, std::shared_ptr<BlobInfo>>>
+          &busy);
+  /** @return bytes in all of this container's WAL shards */
+  clio::run::u64 WalBytes() const;
+  /**
    * Install one tag's section read back from a snapshot, replacing any
    * section already held for it.
    * @param tag_id the tag
@@ -1274,6 +1294,9 @@ private:
    * is durable through the WAL, which every flush syncs.
    */
   std::atomic<bool> snapshot_dirty_{false};
+  /** A FlushMetadata holds this while it builds, publishes and compacts
+   *  against a snapshot: only one may at a time (#1666). */
+  std::atomic<bool> snapshot_busy_{false};
 
   /**
    * On a fresh start, delete this container's metadata snapshot and WAL
@@ -1286,6 +1309,9 @@ private:
   std::atomic<clio::run::u64> last_snapshot_ms_{0};
   /** SteadyNowMs() of the last snapshot that was swapped in (#1312). */
   std::atomic<clio::run::u64> last_snapshot_done_ms_{0};
+  /** Snapshots published, and given up because a blob stayed busy (#1673). */
+  std::atomic<clio::run::u64> snapshots_done_{0};
+  std::atomic<clio::run::u64> snapshots_abandoned_{0};
   /** Rate limit for the WAL-over-capacity error (FlushMetadata only). */
   clio::run::u64 last_wal_overflow_log_ms_ = 0;
 
@@ -1359,18 +1385,88 @@ private:
    * Allocate space from a target for new blob data
    * @param target_info Target to allocate from
    * @param size Size to allocate
-   * @param allocated_offset Output parameter for allocated offset
+   * @param leave_free Bytes that must stay free on the target (ReserveOf, or
+   *        0 for a put that may use the reserve)
+   * @param out_blocks Output parameter: the allocated blocks
    * @param success Output parameter: true if allocation succeeded, false otherwise
    * Returns TaskResume for coroutine-based async operations
    */
   clio::run::TaskResume AllocateFromTarget(
-      TargetInfo &target_info, clio::run::u64 size,
+      TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
       std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
 
   /** AllocateFromTarget without its retry after ReclaimHeld. */
   clio::run::TaskResume TryAllocateFromTarget(
-      TargetInfo &target_info, clio::run::u64 size,
+      TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
       std::vector<clio::run::bdev::Block> &out_blocks, bool &success);
+
+  /** The reserve of a target: this part of its capacity, up to a limit. */
+  static constexpr clio::run::u64 kReserveFraction = 64;
+  static constexpr clio::run::u64 kReserveMax = 64ull << 20;
+  /**
+   * Bytes of a target kept for writes that free space (core_reserve.cc).
+   * @param target the target
+   * @return its reserve; 0 on a volatile target or core
+   */
+  clio::run::u64 ReserveOf(const TargetInfo &target);
+  /**
+   * What ordinary puts may still take from a target.
+   * @param target the target
+   * @return its free bytes without the reserve
+   */
+  clio::run::u64 UsableSpace(const TargetInfo &target);
+  /** How much of the reserve a put may use. */
+  enum class ReserveShare { kNone, kMost, kAll };
+  /**
+   * Whether a put that found no space may use the reserve. All of it: a
+   * replace that gives back what it takes, and kCtePutReserveLast. All but
+   * the last quarter: kCtePutReserve.
+   * @param blob_info the blob, write token held; a copy-on-write replace has
+   *        its old layout in cow_old_blocks_
+   * @param flags the put's flags
+   * @param size bytes the put writes
+   */
+  ReserveShare MayUseReserve(const BlobInfo &blob_info, clio::run::u32 flags,
+                             clio::run::u64 size);
+  /**
+   * Grow a blob from the reserve, after ExtendBlob found no space. Waits for
+   * commit rounds while others hold it.
+   * @param blob_info the blob, write token held
+   * @param new_size its size afterwards
+   * @param min_persistence_level lowest level the blob may be placed on
+   * @param share how much of the reserve it may use (not kNone)
+   * @param error_code out: 0, or 3 (no space) with the blob unchanged
+   */
+  clio::run::TaskResume ExtendFromReserve(BlobInfo &blob_info,
+                                          clio::run::u64 new_size,
+                                          int min_persistence_level,
+                                          ReserveShare share,
+                                          clio::run::u32 &error_code);
+  /** extent_hold_.settled_ when a put last waited for the reserve in vain. */
+  std::atomic<clio::run::u64> reserve_dry_{~0ull};
+  std::atomic<clio::run::u64> reserve_waits_{0};     ///< puts that waited for it
+  std::atomic<clio::run::u64> reserve_refusals_{0};  ///< of these, in vain
+  std::atomic<clio::run::u64> reserve_logged_s_{0};  ///< second of the last log
+  /**
+   * Count a put that found the reserve empty; logs at most once a second.
+   * @param got_space whether it got its space in the end
+   * @param waited_ms how long it waited
+   */
+  void NoteReserveWait(bool got_space, double waited_ms);
+  /** Take `bytes` off a target's count of free bytes. */
+  void DebitTarget(const clio::run::PoolId &target_id,
+                   const std::vector<clio::run::bdev::Block> &blocks);
+  /**
+   * Bytes of the device that blocks occupy. A file-backed bdev gives out whole
+   * 4 KiB units: counting the 112 bytes of a small blob instead showed free
+   * space on a full store.
+   * @param target the target the blocks are on
+   * @param blocks the blocks
+   * @return their size on the device
+   */
+  static clio::run::u64 Footprint(
+      const TargetInfo &target,
+      const std::vector<clio::run::bdev::Block> &blocks);
 
   /**
    * Free all blocks from a blob back to their respective targets
@@ -1394,6 +1490,19 @@ private:
 
   /** @return true if an open WAL shard still uses WAL3 framing */
   bool HasOpenWal3Shard();
+
+  /**
+   * The log sync a FlushMetadata starts with. A periodic flush of a WAL4
+   * store syncs nothing: a process kill loses no logged record (each one is
+   * handed to the kernel as it is logged), and a reboot drops every record no
+   * commit record covers, synced or not (CutUncommittedAfterReboot). Commit
+   * rounds sync what they cover. WAL3 records are never cut, so while a shard
+   * still has them the periodic sync is what makes them durable.
+   * Held extents over their limit always get a commit round.
+   * @param periodic the flush is the periodic one, not an explicit call
+   * @param rc set to kSyncIoRc when a sync failed, else left alone
+   */
+  clio::run::TaskResume SyncWalForFlush(bool periodic, clio::run::u32 &rc);
 
   /** @return this boot's id (CLIO_TEST_BOOT_ID overrides it in tests) */
   static std::string CurrentBootId();
@@ -1454,6 +1563,29 @@ private:
    * @return true to hold them
    */
   bool HoldsFrees(const clio::run::PoolId &target_id);
+
+  /**
+   * Whether a replace put of this blob must write fresh extents (#1619): the
+   * core keeps a WAL and some block is on a target whose bytes survive a
+   * restart, so a durable record may still name the old bytes.
+   * @param blob_info the blob, write token held
+   * @return true if any block is on a non-volatile (or unknown) target
+   */
+  bool CowReplaceApplies(const BlobInfo &blob_info);
+
+  /**
+   * Start a copy-on-write replace: drain readers, then move the blob's
+   * layout aside into cow_old_blocks_, leaving it empty for fresh extents.
+   * @param blob_info the blob, write token held
+   */
+  clio::run::TaskResume BeginCowReplace(BlobInfo &blob_info);
+
+  /**
+   * Finish a copy-on-write replace once the new layout is logged: free the
+   * old extents (held until the WAL that names their successor is synced).
+   * @param blob_info the blob, write token held
+   */
+  clio::run::TaskResume ReleaseCowOld(BlobInfo &blob_info);
 
   /**
    * Give dropped blocks of one target back: held (HoldsFrees), else freed at

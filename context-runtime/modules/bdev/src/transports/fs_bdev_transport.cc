@@ -838,8 +838,9 @@ void FsBdevTransport::Destroy() {
   staging_pinned_ = 0;
 }
 
-bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+    clio::run::u64 leave_free) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   // #858: back every returned block with real file before the caller can
@@ -867,9 +868,10 @@ bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Blo
 
 bool FsBdevTransport::AllocateBlocksDeferred(size_t size, int worker_id,
                                              std::vector<Block>& blocks,
+                                             clio::run::u64 leave_free,
                                              clio::run::u64* need) {
   *need = 0;
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   clio::run::u64 end = 0;
