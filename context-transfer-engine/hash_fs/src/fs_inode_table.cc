@@ -606,31 +606,57 @@ void Runtime::DropHomeBlocksAfterFailover() {
       ++dropped;
     }
   }
-  // Inode attributes likewise: a stand-in served the inodes homed here and
-  // stored their records (a chmod during a partition), while this copy
-  // kept the old mode forever (clio_fs_suite partitioned_cache_not_stale on
-  // 3 nodes). Drop every clean, unopened one; the next use reloads its
-  // record, which LoadInode already reconciles with a stand-in's writes.
-  size_t ino_dropped = 0, ino_kept = 0;
-  {
-    const clio::run::u64 root = FsPack(FsRootId());
-    std::lock_guard<std::mutex> g(meta_mu_);
-    for (auto it = inodes_.begin(); it != inodes_.end();) {
-      const InodeState &fi = *it->second;
-      if (it->first == root || fi.open_count_ != 0 || fi.dirty_ ||
-          inode_dirty_.count(it->first) != 0) {
-        ++ino_kept;
-        ++it;
-        continue;
-      }
-      it = inodes_.erase(it);
-      ++ino_dropped;
-    }
-  }
+  size_t ino_kept = 0;
+  const size_t ino_dropped = DropCleanInodes(&ino_kept);
   HLOG(kWarning, "filesystem: a peer held this node dead (rejoin notice); "
        "dropped {} home directory block(s) and {} inode(s) to reload them, "
        "kept {} block(s) and {} inode(s) with changes in flight or open",
        dropped, ino_dropped, kept, ino_kept);
+}
+
+size_t Runtime::DropCleanInodes(size_t *kept) {
+  // A stand-in served the inodes homed here and stored their records (a
+  // chmod during a partition), while this copy kept the old mode forever
+  // (clio_fs_suite partitioned_cache_not_stale on 3 nodes). The next use
+  // reloads the record and takes a stand-in's newer one (EnsureInode).
+  const clio::run::u64 root = FsPack(FsRootId());
+  size_t dropped = 0;
+  std::lock_guard<std::mutex> g(meta_mu_);
+  for (auto it = inodes_.begin(); it != inodes_.end();) {
+    const InodeState &fi = *it->second;
+    if (it->first == root || fi.open_count_ != 0 || fi.dirty_ ||
+        inode_dirty_.count(it->first) != 0) {
+      ++*kept;
+      ++it;
+      continue;
+    }
+    it = inodes_.erase(it);
+    ++dropped;
+  }
+  return dropped;
+}
+
+void Runtime::WatchRejoinNotices(bool members_changed) {
+  if (NumContainers() <= 1) return;
+  const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
+  const bool notice = seq != seen_rejoin_seq_;
+  seen_rejoin_seq_ = seq;
+  // Any one peer is enough here, unlike for directory blocks: a reload takes
+  // a stand-in's record only when that one changed it. The peer may still
+  // count as dead on this side, and would not be asked: once more when that
+  // changes.
+  if (!notice && !(rejoin_recheck_ && members_changed)) return;
+  rejoin_recheck_ = false;
+  for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+    rejoin_recheck_ = rejoin_recheck_ ||
+                      !clio::cte::core::ContainerNodeAlive(pool_id_, c);
+  }
+  DistrustEvictMarks();
+  size_t kept = 0;
+  const size_t dropped = DropCleanInodes(&kept);
+  BumpDirGenGlobal();
+  HLOG(kInfo, "filesystem: a peer held this node dead; {} inode(s) are "
+       "loaded again when used, {} are open or being stored", dropped, kept);
 }
 
 bool Runtime::FindCachedBlock(const TableBlockKey &key, clio::run::u32 home,
@@ -897,6 +923,7 @@ void Runtime::SuspectHome(clio::run::u32 home) {
 
 void Runtime::WatchMembership() {
   const clio::run::u64 e = CLIO_IPC->GetMembershipEpoch();
+  WatchRejoinNotices(e != seen_member_epoch_);
   if (e == seen_member_epoch_) return;
   seen_member_epoch_ = e;
   // A node died or came back: homes moved, so copies fetched from a

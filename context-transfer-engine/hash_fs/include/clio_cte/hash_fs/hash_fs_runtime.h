@@ -651,6 +651,23 @@ class Runtime : public clio::run::Container {
   std::atomic<clio::run::u64> seen_held_dead_seq_{0};
   /** Drop every clean home block (reload on next use); see above. */
   void DropHomeBlocksAfterFailover();
+  /**
+   * Drop every inode of this home that is not open and has nothing unstored.
+   * @param kept receives how many stay
+   * @return how many were dropped
+   */
+  size_t DropCleanInodes(size_t *kept);
+  /** IpcManager::RejoinNoticeSeq() when it was last looked at. Used, like
+   *  rejoin_recheck_, by the housekeeping task only (WatchMembership). */
+  clio::run::u64 seen_rejoin_seq_ = 0;
+  /** At the last notice some node still counted as dead here. */
+  bool rejoin_recheck_ = false;
+  /**
+   * Reload this home's inodes after a peer had held this node dead, since it
+   * may have changed them as a stand-in.
+   * @param members_changed a node died or came back since the last call
+   */
+  void WatchRejoinNotices(bool members_changed);
   /** issue #1322: until this steady-ms deadline (set by a rejoin notice) a
    *  home that loads its own block also asks its stand-in for a newer copy.
    *  Outside it there is no stand-in to ask: on a full-cluster restart every
