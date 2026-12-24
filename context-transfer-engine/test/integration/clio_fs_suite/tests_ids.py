@@ -124,12 +124,18 @@ def _no_id_twice(ctx, before, lose):
   ctx.check('failed_ops' not in ctx.metrics,
             f'before the loss: {ctx.metrics.get("failed_first")}')
   ctx.metrics['old_after_restart'], _ = _check_all(ctx, 0, old)
+  # Without a second copy, or an fsync, some are gone: their ids do no harm.
+  there = {d for d, _, _ in old if ctx.ok(0, 'sh', cmd=(
+      f'test -d {ctx.p(d)}'))['rc'] == 0}
+  gone = 0
   new, twice, seen = [], [], set()
   for k in range(12):
     kind = ('small', 'sparse', 'part')[k % 3]
     for ino in _make(ctx, home, f'new{k}', per, kind):
-      if ino in ids or ino in seen:
+      if ino in seen or ids.get(ino) in there:
         twice.append((ino, ids.get(ino, 'new')))
+      elif ino in ids:
+        gone += 1
       seen.add(ino)
     new.append((f'new{k}', per, kind))
   wrong = []
@@ -140,7 +146,7 @@ def _no_id_twice(ctx, before, lose):
       if 'WRONG' in verdicts:
         wrong.append((what, i, verdicts['WRONG'], first))
   ctx.metrics.update({'old_ids': len(ids), 'new_ids': len(seen),
-                      'ids_twice': len(twice)})
+                      'ids_of_lost_files': gone, 'ids_twice': len(twice)})
   failed = ctx.metrics.get('failed_ops', 0)
   ctx.check(not twice and not wrong and not failed,
             f'{failed} operations failed on new files '
