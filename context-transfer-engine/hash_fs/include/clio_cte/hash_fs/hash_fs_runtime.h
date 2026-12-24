@@ -1431,6 +1431,17 @@ class Runtime : public clio::run::Container {
                                            BlockBlobWrite &blob, int &wrc,
                                            bool ev_timed = false);
   /**
+   * The full-store way out of a commit whose frame found no space: write the
+   * whole block instead. After a delete that is no larger than what the blob
+   * holds now, so it may use the core's reserve (#1684); a frame grows the
+   * blob and may not.
+   * @param slot the block; this task is its running commit
+   * @param blob in: the frame that failed; out: the image written
+   * @param wrc receives 0 or the error (ENOSPC or EIO)
+   */
+  clio::run::TaskResume WriteImageInstead(std::shared_ptr<TableBlockSlot> slot,
+                                          BlockBlobWrite &blob, int &wrc);
+  /**
    * Home side of a fetch: register the caller as a holder and return the
    * block (req.dir_id_, req.block_; req.a_ = the caller's container).
    */

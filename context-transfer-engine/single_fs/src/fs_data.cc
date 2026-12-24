@@ -142,12 +142,18 @@ int Fs::SyncAllData(u64 need, bool force) {
   if (!force && need <= data_synced_.load()) return 0;  // a later sync did
   u64 start = 0;
   int rc = 0;
-  for (;;) {
+  for (bool retried = false;;) {
     const u64 generation = Store::Generation();
     start = data_ops_.load();
     rc = store_.SyncData();
     // Before data_synced_ moves: what a lost runtime held stays unsynced.
     NoteRuntime();
+    if (rc == ENOSPC && !retried) {
+      // The space of files deleted just now may not be free yet.
+      retried = true;
+      store_.SetFull();
+      if (MakeRoom()) continue;
+    }
     // Replaced under the sync: what was put since may not be covered.
     if (rc != 0 || Store::Generation() == generation) break;
   }
@@ -295,6 +301,12 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
             ? clio::cte::core::kCtePutNewBlob
             : 0u;
     rc = store_.PutPage(ino, page, po, len, buf + done, flags);
+    if (rc == ENOSPC && !have_lock) {
+      store_.SetFull();
+      if (MakeRoom()) {
+        rc = store_.PutPage(ino, page, po, len, buf + done, flags);
+      }
+    }
     if (rc == 0) done += len;
   }
   // Before LowerHeld: an appender holding the size lock may be waiting.
@@ -448,6 +460,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
   rc = TrimHeld(ino, size, hw, cur);
+  frees_seen_++;
   if (rc == 0 && size == 0) {
     // Emptied: the bytes a failed flush lost are gone from the file too.
     std::lock_guard<NsMutex> g(mu_);

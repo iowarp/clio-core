@@ -111,6 +111,7 @@ class ExtentHold {
    */
   void Settled(clio::run::u64 bytes) {
     bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    settled_.fetch_add(bytes, std::memory_order_relaxed);
   }
 
   /**
@@ -132,6 +133,7 @@ class ExtentHold {
   std::atomic<clio::run::u64> reclaims_{0};  ///< ReclaimHeld syncs begun
   std::atomic<clio::run::u64> released_{0};  ///< Done() calls so far
   std::atomic<int> releasing_{0};            ///< Take() calls not Done()
+  std::atomic<clio::run::u64> settled_{0};   ///< bytes freed so far
 
  private:
   /** Append blocks to their pool's list (mu_ held). */

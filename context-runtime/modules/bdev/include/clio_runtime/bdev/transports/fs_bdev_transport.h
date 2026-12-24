@@ -56,9 +56,11 @@ class FsBdevTransport : public BdevTransport {
             Runtime* runtime) override;
   void Destroy() override;
 
-  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) override;
+  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+                      clio::run::u64 leave_free) override;
   bool AllocateBlocksDeferred(size_t size, int worker_id,
                               std::vector<Block>& blocks,
+                              clio::run::u64 leave_free,
                               clio::run::u64* need) override;
   bool EnsureBacked(clio::run::u64 end) override { return EnsureFileBacked(end); }
   void FinishAllocate(bool backed_ok, int worker_id,

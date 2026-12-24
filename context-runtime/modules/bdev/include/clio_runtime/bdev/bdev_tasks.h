@@ -530,29 +530,40 @@ struct CreateParams {
  */
 using CreateTask = clio::run::admin::GetOrCreatePoolTask<CreateParams>;
 
+/** Input of the inline kAllocateBlocks (Container::InlineOp). */
+struct AllocateRequest {
+  clio::run::u64 size_ = 0;       /**< Bytes to allocate */
+  clio::run::u64 leave_free_ = 0; /**< See AllocateBlocksTask::leave_free_ */
+};
+
 /**
  * AllocateBlocksTask - Allocate multiple blocks with specified total size
  */
 struct AllocateBlocksTask : public clio::run::Task {
   // Task-specific data
   IN clio::run::u64 size_;  // Requested total size
+  /** Fail unless this many bytes stay free afterwards (0: no condition). A
+   *  caller that keeps a reserve passes its size, except in the requests
+   *  that may use it (#1684). */
+  IN clio::run::u64 leave_free_;
   OUT clio::run::priv::vector<Block> blocks_;  // Allocated blocks information
 
   /** SHM default constructor */
-  CTP_CROSS_FUN AllocateBlocksTask() : clio::run::Task(), size_(0), blocks_(CLIO_PRIV_ALLOC) {}
+  CTP_CROSS_FUN AllocateBlocksTask() : clio::run::Task(), size_(0), leave_free_(0), blocks_(CLIO_PRIV_ALLOC) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit AllocateBlocksTask(const clio::run::TaskId &task_node,
                               const clio::run::PoolId &pool_id,
-                              const clio::run::PoolQuery &pool_query, clio::run::u64 size)
-      : clio::run::Task(task_node, pool_id, pool_query, Method::kAllocateBlocks), size_(size), blocks_(CLIO_PRIV_ALLOC) {
+                              const clio::run::PoolQuery &pool_query, clio::run::u64 size,
+                              clio::run::u64 leave_free = 0)
+      : clio::run::Task(task_node, pool_id, pool_query, Method::kAllocateBlocks), size_(size), leave_free_(leave_free), blocks_(CLIO_PRIV_ALLOC) {
   }
 
   /** Serialize IN and INOUT parameters */
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(size_);
+    ar(size_, leave_free_);
   }
 
   /** Serialize OUT and INOUT parameters */
@@ -572,6 +583,7 @@ struct AllocateBlocksTask : public clio::run::Task {
     Task::Copy(other.template Cast<Task>());
     // Copy AllocateBlocksTask-specific fields
     size_ = other->size_;
+    leave_free_ = other->leave_free_;
     blocks_ = other->blocks_;
   }
 

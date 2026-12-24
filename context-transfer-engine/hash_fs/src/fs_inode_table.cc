@@ -347,8 +347,11 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
   // gain a small extent per write. That padding is gone: frames must be
   // contiguous, and the compaction threshold (dir_log_compact_bytes) now
   // bounds how many extents a log accumulates between images.
-  const clio::run::u32 flags = blob.append_ ? clio::cte::core::kCtePutAppend
-                                            : clio::cte::core::kCtePutReplace;
+  clio::run::u32 flags = blob.append_ ? clio::cte::core::kCtePutAppend
+                                      : clio::cte::core::kCtePutReplace;
+  // A delete must work on a full store (#1684). Its image can be larger than
+  // the old one: creates that failed left rows in memory.
+  if (!blob.append_ && blob.removes_) flags |= clio::cte::core::kCtePutReserve;
   // The level THIS put asked for decides whether it retries. Reading
   // inode_volatile_only_ again after the await let another task's
   // successful fallback (which sets it) cancel this task's retry: its
@@ -1270,6 +1273,26 @@ clio::run::TaskResume Runtime::WriteCommitRecords(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::WriteImageInstead(
+    std::shared_ptr<TableBlockSlot> slot, BlockBlobWrite &blob, int &wrc) {
+  CLIO_TASK_BODY_BEGIN
+  clio::run::u64 dir = 0;
+  clio::run::u32 k = 0;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    dir = slot->blk_.dir_;
+    k = slot->blk_.index_;
+    // It may hold changes made since this commit began. Those are written
+    // again by their own commit, and a load skips what the image has.
+    const bool removes = blob.removes_;
+    blob = MakeImageWrite(slot->blk_);
+    blob.removes_ = removes;
+  }
+  CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, wrc));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 void Runtime::PlanCommitPushLocked(TableBlockSlot &slot, bool resync,
                                    const std::vector<TableDelta> &deltas,
                                    CommitPush *push) {
@@ -1385,6 +1408,18 @@ void Runtime::RegisterResyncedLocked(TableBlockSlot &slot,
   }
 }
 
+namespace {
+/** @return whether one of the changes removes a row */
+bool RemovesRows(const std::vector<TableDelta> &deltas) {
+  for (const TableDelta &d : deltas) {
+    for (const TableDeltaOp &op : d.ops_) {
+      if (!op.present_) return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
 clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
                                            clio::run::u64 version, int &rc,
                                            RowEvlat *ev) {
@@ -1427,6 +1462,7 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
         }
         deltas.swap(slot->unpushed_);
         TakePersistLocked(*slot, deltas, &blob);
+        blob.removes_ = RemovesRows(deltas);
         reg = slot->holders_;
         if (slot->holders_unknown_) {
           resync = true;
@@ -1447,6 +1483,9 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     int wrc = 0;
     const auto commit_t0 = std::chrono::steady_clock::now();
     CLIO_CO_AWAIT(WriteCommitRecords(dir, k, blob, wrc, ev != nullptr));
+    if (wrc == ENOSPC && blob.append_) {
+      CLIO_CO_AWAIT(WriteImageInstead(slot, blob, wrc));
+    }
     if (TraceDirBlock()) {
       HLOG(kWarning, "[DIRBLOCK] commit {}/{} wrote {} of {} bytes (rc {})",
            dir, k,

@@ -44,6 +44,7 @@
 #ifndef CLIO_CTE_SINGLE_FS_STORE_H_
 #define CLIO_CTE_SINGLE_FS_STORE_H_
 
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -70,6 +71,17 @@ struct PageRange {
 
 class Store {
  public:
+  /** A put or data sync found no space, and none has been seen since: what is
+   *  written now comes out of the core's reserve. */
+  bool Full() const { return full_.load(std::memory_order_relaxed); }
+  /** Note that the store is full. */
+  void SetFull() { full_.store(true, std::memory_order_relaxed); }
+  /**
+   * Ask the core for its free space, and end Full() if there is some again.
+   * @return true if the store is not full (any more)
+   */
+  bool CheckRoom();
+
   /**
    * @param core the CTE core pool holding the filesystem
    * @param fs_name the filesystem's name (prefixes every tag)
@@ -342,10 +354,15 @@ class Store {
    * @param in_place overwrite the old bytes where they are (kCtePutInPlace),
    *        which works on a full store. Only for a blob whose old bytes no
    *        reader needs after a crash; each caller says why.
+   * @param commit the blob is part of a commit (journal, superblock), which
+   *        has to succeed before a full store can free anything: it may use
+   *        all of the core's reserve, other items only most of it (#1686)
    * @return 0 or an errno
    */
   int WriteBlob(const clio::cte::core::TagId &tag, const std::string &name,
-                const std::string &bytes, bool in_place);
+                const std::string &bytes, bool in_place, bool commit = false);
+
+  std::atomic<bool> full_{false};  ///< see Full()
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a

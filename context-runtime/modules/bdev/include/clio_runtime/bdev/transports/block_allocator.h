@@ -185,7 +185,18 @@ class StandardBlockAllocator {
     heap_.Init(capacity, alignment);
   }
 
-  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks);
+  /**
+   * Allocate blocks holding `size` bytes in total, all or nothing.
+   * @param size bytes wanted (rounded up to the alignment)
+   * @param worker_id the requesting worker
+   * @param blocks out: the blocks, appended
+   * @param leave_free fail unless this many bytes stay free afterwards. Holds
+   *        against concurrent requests that pass it too; near the limit one
+   *        of those may fail although it alone would have fitted.
+   * @return whether it was allocated
+   */
+  bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+                      clio::run::u64 leave_free = 0);
 
   /**
    * Start every block of at least `align` bytes on a multiple of `align`.
@@ -266,6 +277,8 @@ class StandardBlockAllocator {
   /** Blocks >= this start on a multiple of it; 0 = off. */
   clio::run::u64 large_align_ = 0;
   std::atomic<clio::run::u64> allocated_bytes_{0};
+  /** Bytes of the running requests that passed a leave_free. */
+  std::atomic<clio::run::u64> guarded_bytes_{0};
 
   clio::run::u64 AlignSize(clio::run::u64 size) {
     if (alignment_ == 0) alignment_ = 4096;

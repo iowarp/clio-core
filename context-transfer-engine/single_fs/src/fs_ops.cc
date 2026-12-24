@@ -109,9 +109,9 @@ int Fs::GetAttr(u64 ino, Attr *out) {
   return 0;
 }
 
-int Fs::Create(u64 parent, const std::string &name, u32 type, u32 mode,
-               u32 uid, u32 gid, const std::string &target, bool excl,
-               Attr *out, bool *created) {
+int Fs::TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
+                  u32 uid, u32 gid, const std::string &target, bool excl,
+                  Attr *out, bool *created) {
   *created = false;
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
@@ -134,6 +134,7 @@ int Fs::Create(u64 parent, const std::string &name, u32 type, u32 mode,
     *out = e->rec.attr;
     return 0;
   }
+  if (store_.Full()) return kNoRoom;
   u64 ino = 0;
   rc = MintInoLocked(&ino);
   if (rc != 0) return rc;
@@ -164,7 +165,7 @@ int Fs::Create(u64 parent, const std::string &name, u32 type, u32 mode,
   return 0;
 }
 
-int Fs::Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
+int Fs::TryLink(u64 ino, u64 parent, const std::string &name, Attr *out) {
   const int nrc = CheckName(name);
   if (nrc != 0) return nrc;
   std::lock_guard<NsMutex> g(mu_);
@@ -178,6 +179,7 @@ int Fs::Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
   BlockEnt *b = BlockForLocked(parent, name, &rc);
   if (b == nullptr) return rc;
   if (b->rec.entries.count(name) != 0) return EEXIST;
+  if (store_.Full()) return kNoRoom;
   Rec r;
   r.type = kRecLink;
   r.ino = ino;
@@ -248,8 +250,8 @@ int Fs::Rmdir(u64 parent, const std::string &name) {
   return LogApplyLocked(&r);
 }
 
-int Fs::Rename(u64 parent, const std::string &name, u64 parent2,
-               const std::string &name2, u32 flags) {
+int Fs::TryRename(u64 parent, const std::string &name, u64 parent2,
+                  const std::string &name2, u32 flags) {
   int rc = CheckName(name);
   if (rc == 0) rc = CheckName(name2);
   if (rc != 0) return rc;
@@ -269,6 +271,7 @@ int Fs::Rename(u64 parent, const std::string &name, u64 parent2,
   const bool dst_exists = dit != db->rec.entries.end();
   if ((flags & kRenameNoReplace) && dst_exists) return EEXIST;
   if ((flags & kRenameExchange) && !dst_exists) return ENOENT;
+  if (!dst_exists && store_.Full()) return kNoRoom;
   Rec r;
   r.type = kRecRename;
   r.ino = src.ino;
@@ -400,8 +403,8 @@ int Fs::Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out) {
   return 0;
 }
 
-int Fs::SetXattr(u64 ino, const std::string &name, const std::string &value,
-                 int flags) {
+int Fs::TrySetXattr(u64 ino, const std::string &name,
+                    const std::string &value, int flags) {
   if (name.empty() || name.size() > kMaxName) return ERANGE;
   if (value.size() > kMaxXattrValue) return E2BIG;
   std::lock_guard<NsMutex> g(mu_);
@@ -411,6 +414,7 @@ int Fs::SetXattr(u64 ino, const std::string &name, const std::string &value,
   const bool exists = e->rec.xattrs.count(name) != 0;
   if (exists && (flags & 1)) return EEXIST;    // XATTR_CREATE
   if (!exists && (flags & 2)) return ENODATA;  // XATTR_REPLACE
+  if (store_.Full()) return kNoRoom;
   Rec r;
   r.type = kRecSetXattr;
   r.ino = ino;

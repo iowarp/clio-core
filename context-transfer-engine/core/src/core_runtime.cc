@@ -2869,6 +2869,15 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
                                  task->context_.preallocate_, alloc_result,
                                  task->context_.emulate_ ? nullptr
                                                          : &put_wal_key));
+    const ReserveShare share =
+        CteAllocIsCapacityFailure(alloc_result) && !task->context_.emulate_
+            ? MayUseReserve(*blob_info_ptr, task->flags_, size)
+            : ReserveShare::kNone;
+    if (share != ReserveShare::kNone) {
+      CLIO_CO_AWAIT(ExtendFromReserve(*blob_info_ptr, offset + size,
+                                      task->context_.min_persistence_level_,
+                                      share, alloc_result));
+    }
     clio::run::evlat::Span(clio::run::evlat::kPbAlloc, ev_al0,
                            clio::run::evlat::Now());
     const auto pi_ext1 = std::chrono::steady_clock::now();
@@ -6834,14 +6843,14 @@ clio::run::TaskResume Runtime::GetCapacity(
     // answer, so counting all of them multiplied the capacity.
     const clio::run::u32 me = container_id_;
     registered_targets_.for_each(
-        [&total, &remaining, me](const clio::run::PoolId & /*key*/,
+        [this, &total, &remaining, me](const clio::run::PoolId & /*key*/,
                                  const TargetInfo &t) {
           if (t.target_query_.IsDirectHashMode() &&
               t.target_query_.GetHash() != me) {
             return;
           }
           total += t.max_capacity_;
-          remaining += t.remaining_space_;
+          remaining += UsableSpace(t);  // the reserve is not free space
         });
   }
   // Evictable cache copies are reclaimed before a put fails: count their
@@ -10200,14 +10209,14 @@ void Runtime::ReserveRestoredBlockSpace() {
            bdev_pool_id.major_, bdev_pool_id.minor_, reserve_bytes);
       continue;
     }
-    clio::run::u64 alloc_size = reserve_bytes;
+    clio::run::bdev::AllocateRequest alloc_req{reserve_bytes, 0};
     std::vector<clio::run::bdev::Block> out_blocks;
     // One-shot allocation covering [0, reserve_bytes). Deliberately never
     // freed: this permanently reserves the prefix so no later PutBlob can
     // land on a restored blob's bytes. It costs capacity (freed gaps inside
     // the prefix are not reclaimed), never correctness.
     bool ok = c->InlineOp(clio::run::bdev::Method::kAllocateBlocks,
-                         &alloc_size, &out_blocks);
+                         &alloc_req, &out_blocks);
     HLOG(kInfo,
          "ReserveRestoredBlockSpace: bdev target {}.{} reserved {} bytes "
          "for restored blobs (ok={})",
@@ -10786,6 +10795,7 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
             ctp::ipc::atomic_ref<clio::run::u64>(canonical->remaining_space_)
                 .load(std::memory_order_relaxed);
       }
+      t.remaining_space_ = UsableSpace(t);
     }
   };
   { const auto t0 = pext_now(); snapshot_targets(); pext.snap += pext_us(t0, pext_now()); }
@@ -10948,6 +10958,7 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
       TargetInfo *target_info = registered_targets_.find(selected_target_id);
       if (target_info != nullptr) {
         target_info_copy = *target_info;
+        target_info_copy.remaining_space_ = UsableSpace(*target_info);
         found = true;
       }
     }
@@ -10981,8 +10992,9 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     bool alloc_success = false;
     const auto pext_a0 = pext_now();
     pext.copy += pext_us(pext_c0, pext_a0);
-    CLIO_CO_AWAIT(AllocateFromTarget(target_info_copy, req, out_blocks,
-                                alloc_success));
+    CLIO_CO_AWAIT(AllocateFromTarget(target_info_copy, req,
+                                     ReserveOf(target_info_copy), out_blocks,
+                                     alloc_success));
     pext.alloc += pext_us(pext_a0, pext_now());
     if (!alloc_success || out_blocks.empty()) {
       // NAMED, NOT SWALLOWED. This `continue` used to be the only trace a
@@ -11026,20 +11038,7 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     // Debit the CANONICAL target's remaining_space_ by the physical bytes taken
     // (mirror of FreeAllBlobBlocks' capacity_ credit).
     const auto pext_d0 = pext_now();
-    {
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      TargetInfo *ti = registered_targets_.find(selected_target_id);
-      if (ti != nullptr) {
-        ctp::ipc::atomic_ref<clio::run::u64> rs(ti->remaining_space_);
-        clio::run::u64 cur = rs.load(std::memory_order_relaxed);
-        while (!rs.compare_exchange_weak(
-            cur, (cur > physical_sum) ? cur - physical_sum : 0,
-            std::memory_order_relaxed)) {
-        }
-        ctp::ipc::atomic_ref<clio::run::u64>(ti->space_epoch_)
-            .fetch_add(1, std::memory_order_relaxed);
-      }
-    }
+    DebitTarget(selected_target_id, physical_sum);
     pext.debit += pext_us(pext_d0, pext_now());
   }
 
@@ -11982,7 +11981,7 @@ clio::run::TaskResume Runtime::ReadData(const clio::run::priv::vector<BlobBlock>
 // Block management helper functions
 
 clio::run::TaskResume Runtime::TryAllocateFromTarget(
-    TargetInfo &target_info, clio::run::u64 size,
+    TargetInfo &target_info, clio::run::u64 size, clio::run::u64 leave_free,
     std::vector<clio::run::bdev::Block> &out_blocks, bool &success) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
@@ -12038,9 +12037,9 @@ clio::run::TaskResume Runtime::TryAllocateFromTarget(
                   target_info.bdev_client_.pool_id_);
     auto inline_c = inline_dc.get();  // ContainerHold keeps the container pinned
     if (inline_c) {
-      clio::run::u64 inline_size = size;
-      if (inline_c->InlineOp(clio::run::bdev::Method::kAllocateBlocks,
-                             &inline_size, &out_blocks)) {
+      clio::run::bdev::AllocateRequest req{size, leave_free};
+      if (inline_c->InlineOp(clio::run::bdev::Method::kAllocateBlocks, &req,
+                             &out_blocks)) {
         success = true;
         CLIO_CO_RETURN;
       }
@@ -12056,7 +12055,7 @@ clio::run::TaskResume Runtime::TryAllocateFromTarget(
 
     // Use bdev client AsyncAllocateBlocks method to get actual offset
     auto alloc_task = target_info.bdev_client_.AsyncAllocateBlocks(
-        target_info.target_query_, size);
+        target_info.target_query_, size, leave_free);
 
     HLOG(kDebug,
          "AllocateFromTarget: AsyncAllocateBlocks returned, IsComplete()={}, "

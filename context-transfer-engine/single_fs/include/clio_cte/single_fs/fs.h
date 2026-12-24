@@ -51,6 +51,8 @@
 #define CLIO_CTE_SINGLE_FS_FS_H_
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -133,16 +135,26 @@ class Fs {
    */
   int Create(u64 parent, const std::string &name, u32 type, u32 mode, u32 uid,
              u32 gid, const std::string &target, bool excl, Attr *out,
-             bool *created);
+             bool *created) {
+    return WithRoom([&] {
+      return TryCreate(parent, name, type, mode, uid, gid, target, excl, out,
+                       created);
+    });
+  }
   /** link: a new name for `ino`; counts a kernel reference. */
-  int Link(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
+    return WithRoom([&] { return TryLink(ino, parent, name, out); });
+  }
   /** unlink a non-directory. */
   int Unlink(u64 parent, const std::string &name);
   /** rmdir an empty directory. */
   int Rmdir(u64 parent, const std::string &name);
   /** rename (flags: RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2). */
   int Rename(u64 parent, const std::string &name, u64 parent2,
-             const std::string &name2, u32 flags);
+             const std::string &name2, u32 flags) {
+    return WithRoom(
+        [&] { return TryRename(parent, name, parent2, name2, flags); });
+  }
   /** setattr of the fields in `mask` (kSet*); returns the new attributes. */
   int SetAttr(u64 ino, u32 mask, const Attr &in, Attr *out);
   /** readlink. */
@@ -153,7 +165,9 @@ class Fs {
   int Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out);
   /** Extended attributes. */
   int SetXattr(u64 ino, const std::string &name, const std::string &value,
-               int flags);
+               int flags) {
+    return WithRoom([&] { return TrySetXattr(ino, name, value, flags); });
+  }
   int GetXattr(u64 ino, const std::string &name, std::string *value);
   int ListXattr(u64 ino, std::string *names);
   int RemoveXattr(u64 ino, const std::string &name);
@@ -400,8 +414,42 @@ class Fs {
    */
   static int TakeLostLocked(InodeEnt *e, u64 *seen);
 
+  // ---- one try of an operation that may need room (see WithRoom) ----
+  int TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
+                u32 uid, u32 gid, const std::string &target, bool excl,
+                Attr *out, bool *created);
+  int TryLink(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int TryRename(u64 parent, const std::string &name, u64 parent2,
+                const std::string &name2, u32 flags);
+  int TrySetXattr(u64 ino, const std::string &name, const std::string &value,
+                  int flags);
+
   // ---- durability (fs_durable.cc) ----
   void Loop();
+  /**
+   * Free what deletes and truncates left behind on a full store: commit their
+   * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
+   * caller holds neither.
+   * @return true if new files and data fit again
+   */
+  bool MakeRoom();
+  /** What an operation returns instead of growing a full namespace. */
+  static constexpr int kNoRoom = -1;
+  /**
+   * Run an operation that makes the namespace larger; if the store is full,
+   * make room and run it once more. A full store must not take new names:
+   * they would use up the reserve its deletes need (#1686).
+   * @param op returns 0, an errno, or kNoRoom having changed nothing
+   * @return 0 or an errno (ENOSPC if there is no room)
+   */
+  template <typename F>
+  int WithRoom(F op) {
+    int rc = op();
+    if (rc != kNoRoom) return rc;
+    if (!MakeRoom()) return ENOSPC;
+    rc = op();
+    return rc == kNoRoom ? ENOSPC : rc;
+  }
   /** Make the buffered records durable as one chunk. Caller holds dmu_. */
   int FlushJournal();
   /**
@@ -544,6 +592,12 @@ class Fs {
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
   std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
+  bool reaping_ = false;             ///< a batch is being deleted (mu_)
+  std::condition_variable_any reap_idle_cv_;  ///< with mu_: nothing to reap
+  std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
+  std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
+  u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
+  std::chrono::steady_clock::time_point room_time_;  ///< of the last try
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
    *  put of that page may start until it returns (mu_). */
   std::set<std::pair<u64, u64>> fresh_inflight_;

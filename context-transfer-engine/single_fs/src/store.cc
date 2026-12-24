@@ -148,14 +148,32 @@ int Store::ReadBlob(const core::TagId &tag, const std::string &name,
 }
 
 int Store::WriteBlob(const core::TagId &tag, const std::string &name,
-                     const std::string &bytes, bool in_place) {
+                     const std::string &bytes, bool in_place, bool commit) {
   // Replace: the blob is exactly the new bytes (no old tail survives).
   const clio::run::u32 flags =
       core::kCtePutReplace | (in_place ? core::kCtePutInPlace : 0u);
-  const clio::run::u32 rc =
-      core_.PutBlob(tag, name, 0, bytes.size(), bytes.data(), -1.0f, nullptr,
-                    flags, PoolQuery::Local());
-  return CoreErrno(rc);
+  int rc = CoreErrno(core_.PutBlob(tag, name, 0, bytes.size(), bytes.data(),
+                                   -1.0f, nullptr, flags, PoolQuery::Local()));
+  if (rc != ENOSPC) return rc;
+  // Deleting frees space only once its records are written, so these may use
+  // the reserve; what makes the store grow is refused from here on (Full).
+  SetFull();
+  const clio::run::u32 more =
+      core::kCtePutReserve | (commit ? core::kCtePutReserveLast : 0u);
+  return CoreErrno(core_.PutBlob(tag, name, 0, bytes.size(), bytes.data(),
+                                 -1.0f, nullptr, flags | more,
+                                 PoolQuery::Local()));
+}
+
+bool Store::CheckRoom() {
+  // Room for a data page and the items of a few new files.
+  constexpr clio::run::u64 kRoom = 2 * kPageSize;
+  auto f = core_.AsyncGetCapacity(PoolQuery::Local());
+  f.Wait();
+  if (f->GetReturnCode() == 0 && f->remaining_capacity_ >= kRoom) {
+    full_.store(false, std::memory_order_relaxed);
+  }
+  return !Full();
 }
 
 u64 Store::Generation() {
@@ -247,7 +265,7 @@ int Store::PutChunk(const Chunk &c) {
   fmt::EncodeChunk(h, c.payload, &blob);
   // In place: a chunk number is written again only if its commit failed, so
   // nobody was told that its records are durable.
-  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true);
+  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true, true);
 }
 
 int Store::ListChunks(std::vector<u64> *out) {
@@ -357,7 +375,8 @@ int Store::WriteSuper(const Super &s) {
   EncodeSuper(s, &blob);
   // In place: this is the older of the two copies, and the other stays the
   // one in use until this one is synced (Fs::CommitSuper).
-  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob, true);
+  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob, true,
+                   true);
 }
 
 int Store::DeleteKeys(std::vector<core::MultiDelKey> *keys) {

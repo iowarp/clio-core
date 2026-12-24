@@ -571,10 +571,40 @@ void Fs::ReapLoop() {
       batch.push_back(std::move(reap_queue_.front()));
       reap_queue_.pop_front();
     }
+    reaping_ = true;
     lk.unlock();
     ReapBatch(&batch);
     lk.lock();
+    reaping_ = false;
+    if (reap_queue_.empty()) reap_idle_cv_.notify_all();
   }
+}
+
+bool Fs::MakeRoom() {
+  // With nothing deleted since a try that found no room, another one can only
+  // help if somebody else uses the core: ask now and then, not for every call.
+  constexpr auto kRetry = std::chrono::seconds(1);
+  constexpr auto kReapWait = std::chrono::seconds(10);
+  std::lock_guard<std::mutex> rg(room_mu_);
+  if (!store_.Full() || store_.CheckRoom()) return true;
+  const u64 frees = frees_seen_.load();
+  const auto now = std::chrono::steady_clock::now();
+  if (frees == room_frees_ && now - room_time_ < kRetry) return false;
+  {
+    // Its journal commit queues the data of deleted files for the reaper even
+    // if the items after it do not fit; so the result does not matter here.
+    std::lock_guard<std::mutex> dg(dmu_);
+    (void)WriteBack();
+  }
+  {
+    std::unique_lock<NsMutex> lk(mu_);
+    (void)reap_idle_cv_.wait_for(lk, kReapWait, [this] {
+      return reap_queue_.empty() && !reaping_;
+    });
+  }
+  room_frees_ = frees;
+  room_time_ = std::chrono::steady_clock::now();
+  return store_.CheckRoom();
 }
 
 int Fs::WaitDurable(u64 seq) {
