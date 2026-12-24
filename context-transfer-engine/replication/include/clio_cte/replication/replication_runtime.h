@@ -453,6 +453,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::u64 differ_ = 0;     ///< repaired, to be compared again
     clio::run::u64 changing_ = 0;   ///< written all the time; sent once more
     clio::run::u64 left_over_ = 0;  ///< copies of what was deleted (#1725)
+    std::string example_;           ///< one that is not equal, for the log
     /** Look again at what one side has not: it may be on its way. */
     bool patient_ = false;
   };

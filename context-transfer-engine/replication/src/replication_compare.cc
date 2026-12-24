@@ -305,6 +305,15 @@ clio::run::TaskResume Runtime::CompareBatch(
   clio::run::u64 pulled = 0;
   for (size_t i = 0; i < list.size() && ok; ++i) {
     const Compared &c = list[i];
+    if (res.example_.empty()) {
+      std::ostringstream what;
+      what << (c.item_.xattr_ ? "record " : "blob ") << c.item_.tag_.major_
+           << "." << c.item_.tag_.minor_ << "/" << c.item_.name_ << ", here "
+           << c.here_.size_ << " bytes (" << std::hex << c.here_.hash_
+           << "), there " << std::dec << c.there_.size_ << " bytes ("
+           << std::hex << c.there_.hash_ << ")";
+      res.example_ = what.str();
+    }
     // What this owner lacks it takes from the copy if its store may have lost
     // it. Otherwise it deleted it, and the copy was left behind (#1725).
     const bool damaged = !c.here_.Readable() && !c.here_.Absent();

@@ -551,8 +551,8 @@ clio::run::TaskResume Runtime::CompareUntilEqual(clio::run::u32 holder,
   if (ok && res.differ_ != 0) {
     ok = false;
     HLOG(kError, "replication: {} blob(s) and record(s) still differ from "
-         "their copies on container {}; the copies are not complete",
-         res.differ_, holder);
+         "their copies on container {}; the copies are not complete. One is {}",
+         res.differ_, holder, res.example_);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
