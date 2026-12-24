@@ -1112,11 +1112,12 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
     // Another container stored the latest record: it served the inode while
     // this one was away (a failover), so this container's stream state is
     // older than the record -- a truncate there must not be undone by the
-    // larger size this stream still remembers. The record is never behind an
-    // acknowledged size (AdvanceSize and truncate store it before replying),
-    // so it is the size. Otherwise the record is a floor: this container's
-    // stream may hold appends merged after the record was written (kMax never
-    // lowers a size the stream already has).
+    // larger size this stream still remembers. The record is never behind a
+    // size a stand-in acknowledged or an fsync covered, so it is the size.
+    // Otherwise the record is a floor: this container's stream may hold sizes
+    // from after the record was written (kMax never lowers a size the stream
+    // already has) -- unless the node rebooted since: then those may be newer
+    // than the data, and the record is the size again (#1690).
     const auto op = served_elsewhere ? clio::cte::stream::StreamSizeOp::kSet
                                      : clio::cte::stream::StreamSizeOp::kMax;
     if (stream_hold_) {
@@ -1124,7 +1125,7 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
       // homes the stream too). Reconciling in-process also releases the
       // stream if it was restored and held since the restart.
       auto &stream = static_cast<clio::cte::stream::Runtime &>(*stream_hold_);
-      stream.ReconcileRestored(tag, op, size);
+      stream.ReconcileRestored(tag, op, size, /*in_wal=*/true);
     } else if (size != 0 || served_elsewhere) {
       clio::run::u32 src = 0;
       CLIO_CO_AWAIT(FileSizeOp(tag, op, size, nullptr, nullptr, &src));
