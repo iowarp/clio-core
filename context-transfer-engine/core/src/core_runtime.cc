@@ -2334,7 +2334,8 @@ clio::run::TaskResume Runtime::GetTargetInfo(clio::run::shared_ptr<GetTargetInfo
 
     // Copy target information to task output
     task->target_score_ = target_ptr->target_score_;
-    task->remaining_space_ = target_ptr->remaining_space_;
+    // As GetCapacity: the reserve is not free space.
+    task->remaining_space_ = UsableSpace(*target_ptr);
     task->bytes_read_ = target_ptr->bytes_read_;
     task->bytes_written_ = target_ptr->bytes_written_;
     task->ops_read_ = target_ptr->ops_read_;
