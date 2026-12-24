@@ -424,7 +424,12 @@ def t_new_disk_no_copy_node(ctx):
   ctx.cl.wipe(ctx.hosts[1])
   _stop_node(ctx, 2)
   time.sleep(30)
-  _start_node(ctx, 1)
+  # Its mount may not answer before node 2 is back: even the root directory
+  # may be among what is missing. It has to work later without a new start.
+  h1 = ctx.hosts[1]
+  ctx.cl.start_runtime(h1)
+  ctx.check(ctx.cl.runtime_up(h1) is True, 'node 1: runtime did not start')
+  ctx.metrics['node1_mount_answers'] = ctx.cl.mount(h1, timeout=5)
   ctx.metrics['no_copy_node'] = res = run('change', 'a')
   st = ctx.cl.copies_status(ctx.hosts[0])
   ctx.check(not _all_complete(ctx, st), f'complete without node 2: {st}')
@@ -435,6 +440,8 @@ def t_new_disk_no_copy_node(ctx):
   _start_node(ctx, 2)
   took, st = ctx.cl.wait_copies(ctx.hosts[0], 600)
   ctx.check(took is not None, f'never complete again: {st}')
+  ctx.check(ctx.cl._wait_mount(h1, 60), 'node 1: the mount did not recover')
+  ctx.cl.agents.pop(h1, None)
   ctx.metrics['back'] = res = run('change', 'b')
   ctx.check(all(list(how) == ['ok'] for how in res.values()),
             f'with node 2 back: {res}')
