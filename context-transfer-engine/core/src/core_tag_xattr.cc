@@ -97,7 +97,8 @@ clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
   if (t.op_ == kTagXattrListTags) {
     t.value_ = clio::run::priv::string(CLIO_PRIV_ALLOC,
                                        PackedTagsHere(t.max_keys_));
-    t.found_ = t.max_keys_ < kTagListBlobParts ? 1 : 0;
+    // Of a remote answer, AggregateOut keeps the value only if this is set.
+    t.found_ = 1;
     return 0;
   }
   if (t.op_ == kTagXattrListBlobs) {

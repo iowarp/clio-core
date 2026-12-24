@@ -450,37 +450,63 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   struct RefillState {
     std::mutex mu_;
-    std::string store_;       ///< this store's id; empty: not known yet
+    std::string store_;  ///< this store's id; empty: not known yet
     /** Every blob and record owned here is here. */
     std::atomic<bool> originals_{false};
-    /** Copies: per holder, the store that has all of this owner's. */
+    /** Every copy was complete once, on some store of this container. */
+    bool whole_once_ = false;
+    /** It was, and now no holder has all of them: something is gone. */
+    bool lost_ = false;
+    /** Copies: per holder, the store that got all of this owner's. */
     std::unordered_map<clio::run::u32, std::string> complete_;
-    /** Per holder: the store it has now, as last asked. */
-    std::unordered_map<clio::run::u32, std::string> now_;
     /** A pass that is running: which holder, listed and done so far. */
     clio::run::u32 with_ = 0;
     std::atomic<bool> pulling_{false}, pushing_{false};
-    clio::run::u64 total_ = 0, done_ = 0, bytes_ = 0;
-    std::chrono::steady_clock::time_point next_ask_;
+    /** A pass that likely finds nothing to send: the first one after an
+     *  update. Slower, and only on some nodes at once. */
+    std::atomic<bool> checking_{false};
+    clio::run::u64 total_ = 0, done_ = 0, sent_ = 0;
+    /** Pace(): when the next bytes may be read. */
+    std::chrono::steady_clock::time_point next_read_;
+    std::chrono::steady_clock::time_point next_ask_, next_tell_;
   };
   RefillState refill_;
   /** How often holders are asked which store they have (ms). */
   static constexpr clio::run::u64 kAskStoreMs = 3000;
+  /** How often all other containers are told that this one was whole (ms). */
+  static constexpr clio::run::u64 kTellWholeMs = 30000;
+  /** What another container says of its store and of this owner. */
+  struct StoreInfo {
+    std::string id_;         ///< its store's id; empty: no answer (yet)
+    bool has_ = false;       ///< it has every copy of this owner
+    bool whole_ = false;     ///< this owner was whole once
+    bool checking_ = false;  ///< it runs a checking pass
+  };
+  /** Ask a container about its store (AnswerStore).
+   *  @param c the container
+   *  @param out OUT the answer; id_ is empty when there was none */
+  clio::run::TaskResume AskStore(clio::run::u32 c, StoreInfo &out);
+  /** Answer AskStore. @param owner the container that asks */
+  clio::run::TaskResume AnswerStore(const std::string &owner,
+                                    std::string &answer);
   /** Read or make this store's id, and read what is complete for it.
    *  @param ok false when the core cannot answer yet */
   clio::run::TaskResume LoadRefillState(bool &ok);
-  /** Read a note kept in a container's store.
+  /** Read a note of this store.
    *  @param key which one
-   *  @param where the container
    *  @param value OUT the note, empty when there is none
    *  @param ok OUT false when it could not be read */
-  clio::run::TaskResume GetNote(std::string key, clio::run::PoolQuery where,
-                                std::string &value, bool &ok);
-  /** Write a note to this store and make it durable.
+  clio::run::TaskResume GetNote(const std::string &key, std::string &value,
+                                bool &ok);
+  /** Write a note to a store and commit that store: what it took before the
+   *  note is durable with it.
    *  @param key which one
-   *  @param value the note
+   *  @param value the note; empty removes it
+   *  @param c the container
    *  @param ok OUT whether it is durable */
-  clio::run::TaskResume PutNote(std::string key, std::string value, bool &ok);
+  clio::run::TaskResume PutNote(const std::string &key,
+                                const std::string &value,
+                                clio::run::u32 c, bool &ok);
   /** List what this container owns, as a container holds it.
    *  @param where the container asked
    *  @param part which part of its list, below kOwnedParts
@@ -502,13 +528,52 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                   clio::run::u32 holder, bool &ok);
   /** End the pass, and log it. @param ok how it went */
   void EndPass(bool ok);
-  /** Bring back what this owner lost with its store.
+  /** Keep a pass below refill_mb_per_s (a quarter of it while checking).
+   *  @param bytes read since the last call; an item counts at least 16 KiB */
+  clio::run::TaskResume Pace(clio::run::u64 bytes);
+  /** Sums of blobs and tag xattrs in this store, for a comparison.
+   *  @param list what is asked for
+   *  @param out OUT two u64 each: the length (kNoSum: it is not here, or not
+   *         readable) and a hash of the bytes */
+  clio::run::TaskResume SumHere(const std::vector<MissedList::Blob> &list,
+                                std::vector<clio::run::u64> &out);
+  static constexpr clio::run::u64 kNoSum = ~0ULL;
+  /** Leave out of a list what a holder already has, byte for byte.
+   *  @param holder the container
+   *  @param list INOUT the blobs and tag xattrs
+   *  @param ok OUT false when the holder did not answer */
+  clio::run::TaskResume DropEqual(clio::run::u32 holder,
+                                  std::vector<MissedList::Blob> &list,
+                                  bool &ok);
+  /** Wait for this container's turn to check: a quarter of all at once.
+   *  @param go OUT false: not now */
+  clio::run::TaskResume TurnToCheck(bool &go);
+  /** Bring back what this owner lost with its store, from all holders, and
+   *  decide whether everything is here (refill_.originals_, lost_). */
+  clio::run::TaskResume RestoreOriginals();
+  /** Bring back what one holder has.
    *  @param holder the container with the copies
-   *  @param ok OUT whether everything it has is here now, durable */
+   *  @param ok OUT whether everything it has is here now */
   clio::run::TaskResume PullOriginals(clio::run::u32 holder, bool &ok);
   /** Bring back one blob, unless it is here (see PullOriginals). */
   clio::run::TaskResume PullBlob(TagId tag, std::string name,
                                  clio::run::u32 holder, bool &ok);
+  /** Bring one holder's copies up to date, and note it when they are. */
+  clio::run::TaskResume RestoreCopies(clio::run::u32 holder);
+  /** Send a holder what it lacks of this owner's copies.
+   *  @param holder the container
+   *  @param ok OUT whether all were sent, or listed as missed */
+  clio::run::TaskResume PushCopies(clio::run::u32 holder, bool &ok);
+  /** Tell all containers that this owner was whole: should its store and a
+   *  holder's be lost later, they know that something is gone. */
+  clio::run::TaskResume TellWhole();
+  /** Answer a Monitor query of this file.
+   *  @param query the query
+   *  @param answer OUT the answer; empty when it is another query */
+  clio::run::TaskResume MonitorRefill(std::string query, std::string &answer);
+  /** "copies" of Monitor: whether every copy is complete, as JSON. Asks the
+   *  holders which store they have now. */
+  clio::run::TaskResume CopiesStatus(std::string &out);
   /** @return whether this store may lack something this owner had */
   bool OriginalsMissing() const {
     return is_restart_ && config_.remote_copies_ > 0 &&

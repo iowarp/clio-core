@@ -76,6 +76,10 @@ struct ReplicationConfig {
    *  ".<container>"): the changes this container made for a dead owner,
    *  so a restart here still hands them back. Empty = in memory only. */
   std::string handoff_log_path_;
+  /** How much per second a node reads at most to complete copies in the
+   *  background after a disk was replaced (MB; 0 = no limit). The first pass
+   *  after an update, which mostly compares, takes a quarter of it. */
+  int refill_mb_per_s_ = 200;
 
   ReplicationConfig() : next_pool_id_(clio::run::PoolId::GetNull()) {}
   ReplicationConfig(const clio::run::PoolId &pool_id,
@@ -87,7 +91,8 @@ struct ReplicationConfig {
         replica_score_(other.replica_score_),
         replicate_period_ms_(other.replicate_period_ms_),
         remote_copies_(other.remote_copies_),
-        handoff_log_path_(other.handoff_log_path_) {
+        handoff_log_path_(other.handoff_log_path_),
+        refill_mb_per_s_(other.refill_mb_per_s_) {
     (void)pool_id;
   }
 
@@ -95,12 +100,13 @@ struct ReplicationConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, replication_factor_, num_replicas_, cache_score_,
        replica_score_, replicate_period_ms_, remote_copies_,
-       handoff_log_path_);
+       handoff_log_path_, refill_mb_per_s_);
   }
 
   /** Load configuration from compose YAML (next_pool_id: "major.minor",
    *  replication_factor: int; advanced: num_replicas, remote_copies,
-   *  cache_score, replica_score, replicate_period_ms, handoff_log_path). */
+   *  cache_score, replica_score, replicate_period_ms, handoff_log_path,
+   *  refill_mb_per_s). */
   void LoadConfig(const clio::run::PoolConfig &pool_config) {
     if (!pool_config.config_.empty()) {
       try {
@@ -142,6 +148,9 @@ struct ReplicationConfig {
         }
         if (node["handoff_log_path"]) {
           handoff_log_path_ = node["handoff_log_path"].as<std::string>();
+        }
+        if (node["refill_mb_per_s"]) {
+          refill_mb_per_s_ = node["refill_mb_per_s"].as<int>();
         }
       } catch (...) {
         // Config parsing is best-effort

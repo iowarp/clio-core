@@ -149,8 +149,11 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
   }
   // "copies": may this node, or its neighbour, lose its disk now (#1606)?
-  if (task->query_ == "copies") {
-    task->results_[container_id_] = CopiesStatus();
+  // And what the containers ask each other about it.
+  if (config_.remote_copies_ > 0) {
+    std::string answer;
+    CLIO_CO_AWAIT(MonitorRefill(task->query_, answer));
+    if (!answer.empty()) task->results_[container_id_] = answer;
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;

@@ -759,6 +759,12 @@ compose:
     # lists the blobs whose copy on another node missed a change, so that copy
     # is not used until it is up to date. Default: "" (memory only).
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
+    # MB per second a node reads at most to complete copies in the background
+    # after a disk was replaced (0 = no limit). Lower: less in the way of
+    # normal work, but longer with one copy only. The first pass after an
+    # update compares instead of sending, at a quarter of this rate, on at
+    # most a quarter of the nodes at once (one, with fewer than eight).
+    # refill_mb_per_s: 200
 
   # === Write-back cache ===
   # Sits over the two disconnected cores and owns every durability

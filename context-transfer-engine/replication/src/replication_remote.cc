@@ -156,8 +156,10 @@ clio::run::TaskResume Runtime::TagXattr(
   const std::string key = task->key_.str();
   const std::string value = copied ? task->value_.str() : std::string();
   HeldTokens held;
-  CLIO_CO_AWAIT(BeforeOwnerXattr(
-      tag, op == clio::cte::core::kTagXattrList ? std::string() : key, held));
+  // A list's key is a cursor: it needs them all.
+  std::string needed;
+  if (op != clio::cte::core::kTagXattrList) needed = key;
+  CLIO_CO_AWAIT(BeforeOwnerXattr(tag, needed, held));
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                               task.template Cast<clio::run::Task>()));
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {

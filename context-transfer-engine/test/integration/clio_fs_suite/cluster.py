@@ -209,6 +209,8 @@ class Cluster:
     # Interpreter the per-node agent runs under. agent.py needs Python 3.7+;
     # where the system python3 is older (3.6 on Aurora's compute image) point
     # CLIO_SUITE_PYTHON at a newer one that every node can reach.
+    # Speed limit of refilling a replaced disk (None: the module's own).
+    self.refill_mb_per_s = os.environ.get('CLIO_SUITE_REFILL_MB_PER_S')
     self.python = os.environ.get('CLIO_SUITE_PYTHON', '/usr/bin/python3')
     self.agent_py = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  'agent.py')
@@ -518,6 +520,8 @@ class Cluster:
                '    replica_score: 0.2\n'
                '    remote_copies: 1\n'
                f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
+      if self.refill_mb_per_s is not None:
+        chain += f'    refill_mb_per_s: {self.refill_mb_per_s}\n'
       fs_next = '561.0'
     targets = (f'    targets:\n'
                f'      neighborhood: {self.neighborhood}\n'
@@ -773,7 +777,7 @@ compose:
     @return {container: answer}, empty when nobody answered"""
     out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
                    'monitor --once --query pool_stats://561.0:broadcast:copies',
-             timeout=45).stdout
+             timeout=45)[1]
     return {int(c): json.loads(a) for c, a in
             re.findall(r'container (\d+): (\{.*\})', out)}
 
