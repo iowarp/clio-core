@@ -1340,12 +1340,19 @@ void Runtime::PlanCommitPushLocked(TableBlockSlot &slot, bool resync,
                                    const std::vector<TableDelta> &deltas,
                                    CommitPush *push) {
   PushTargetsLocked(slot, resync, &push->holders_, &push->leases_);
+  if (deltas.empty()) return;  // nothing is pushed: owed changes stay owed
+  // Changes queued since this commit began are not in it, not even in a
+  // snapshot: whoever's fetch left those out stays behind.
+  const auto catch_up = [&slot, reached = deltas.back().new_version_]() {
+    for (auto it = slot.behind_.begin(); it != slot.behind_.end();) {
+      it = it->second <= reached ? slot.behind_.erase(it) : ++it;
+    }
+  };
   if (resync) {
     slot.owed_.clear();  // the snapshot is the whole block
-    slot.behind_.clear();
+    catch_up();
     return;
   }
-  if (deltas.empty()) return;  // nothing is pushed: owed changes stay owed
   const clio::run::u64 now = SteadyMs();
   for (size_t i = 0; i < push->holders_.size();) {
     const clio::run::u32 h = push->holders_[i];
@@ -1369,10 +1376,7 @@ void Runtime::PlanCommitPushLocked(TableBlockSlot &slot, bool resync,
     }
     ++i;
   }
-  const clio::run::u64 reached = deltas.back().new_version_;
-  for (auto it = slot.behind_.begin(); it != slot.behind_.end();) {
-    it = it->second <= reached ? slot.behind_.erase(it) : ++it;
-  }
+  catch_up();
 }
 
 void Runtime::SettleOwedLocked(TableBlockSlot &slot, const CommitPush &push,
