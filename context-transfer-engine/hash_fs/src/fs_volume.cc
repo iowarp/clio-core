@@ -322,9 +322,9 @@ bool Runtime::ShardOpChanges(clio::run::u32 op, const std::string &enc) {
     case kShardInodeDiscard:
       return true;
     case kShardInodeOpen:
-      return !DecReq(enc, &req) || OpensForChange(req.flags_);
+      return !DecodeReq(enc, &req) || OpensForChange(req.flags_);
     case kShardInodeXattr:
-      return !DecReq(enc, &req) ||
+      return !DecodeReq(enc, &req) ||
              (req.type_ != kXattrGet && req.type_ != kXattrList);
     default:
       return false;
@@ -448,8 +448,7 @@ void Runtime::FailTask(clio::run::u32 method,
   // A shard op's error is in its reply (ReadShardResp).
   FsResp resp;
   resp.rc_ = err;
-  std::string enc;
-  EncResp(resp, &enc);
+  const std::string enc = EncodeResp(resp);
   auto &op = task.template Cast<ShardOpTask>();
   op->resp_ = clio::run::priv::string(CTP_MALLOC, enc);
   op->return_code_ = 0;

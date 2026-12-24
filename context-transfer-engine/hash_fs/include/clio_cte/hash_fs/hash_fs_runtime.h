@@ -375,6 +375,10 @@ class Runtime : public clio::run::Container {
   };
   /** Encode a shard response (as ShardOp replies carry it). */
   static std::string EncodeResp(const FsResp &r);
+  /** Decode a shard op's request (ShardOpTask::req_).
+   *  @param s the encoded request  @param r OUT the request
+   *  @return false if malformed */
+  static bool DecodeReq(const std::string &s, FsReq *r);
   /** Decode what EncodeResp wrote. @return false if malformed */
   static bool DecodeResp(const std::string &s, FsResp *r);
 

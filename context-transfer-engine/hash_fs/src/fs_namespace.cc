@@ -140,6 +140,10 @@ bool DecResp(const std::string &s, Runtime::FsResp *r) {
 
 }  // namespace
 
+bool Runtime::DecodeReq(const std::string &s, FsReq *r) {
+  return DecReq(s, r);
+}
+
 std::string Runtime::EncodeResp(const FsResp &r) {
   std::string out;
   EncResp(r, &out);
