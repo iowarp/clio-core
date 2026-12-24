@@ -1334,25 +1334,27 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   const bool deferred = fut->deferred_ != 0;
   g_fsync_deferred.store(deferred ? 1 : 0, std::memory_order_relaxed);
   if (deferred) return 0;
+  // A failed sync says why before anything else: a cache whose flush
+  // found no room answers the no-space code without forwarding to the
+  // cores, so it reached none of them -- that is ENOSPC, not a dropped
+  // sync (#1661).
   const clio::run::u32 rc = fut->GetReturnCode();
-  // Asked first: a cache whose flush finds the store full does not pass the
-  // sync on to the core, and that is ENOSPC.
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
+  if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
+    HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
+         tag.major_, tag.minor_,
+         static_cast<long long>(static_cast<clio::run::i32>(rc)));
+    return -EIO;
+  }
   if (fut->containers_ == 0) {
-    // A module in front of the core dropped the sync: nothing was made
-    // durable, so fsync must not claim it was.
+    // A module in front of the core dropped a sync that reported success:
+    // nothing was made durable, so fsync must not claim it was.
     static std::once_flag warned;
     std::call_once(warned, [&] {
       HLOG(kError, "fsync reached no CTE core container through pool {}.{}; "
            "fsync fails with EIO", cte_c->pool_id_.major_,
            cte_c->pool_id_.minor_);
     });
-    return -EIO;
-  }
-  if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
-    HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
-         tag.major_, tag.minor_,
-         static_cast<long long>(static_cast<clio::run::i32>(rc)));
     return -EIO;
   }
   // rc != 0 here is the lost-node code: the live containers synced.
