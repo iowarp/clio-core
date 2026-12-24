@@ -759,6 +759,18 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   clio::run::TaskResume ReMirrorXattr(TagId tag, std::string key,
                                       clio::run::u32 holder, XattrSent &out);
+  /** TagXattr of a new tag's first record (kTagXattrNewTag, #1727). The
+   *  copies are asked before this owner stores it: one that lost its disk
+   *  has nothing of a tag in use, and must not hold the new record under it,
+   *  not even until the copy says no.
+   *  @param task the request; its return code is kTagXattrExistsRc, with
+   *         nothing changed, when the tag is in use here or on a copy
+   *  @param tag its tag
+   *  @param key its key
+   *  @param value its value */
+  clio::run::TaskResume TagXattrNewTag(
+      clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task, TagId tag,
+      std::string key, std::string value);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
    *  @param ok true when the copy matches (gone, if the blob is gone) */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,

@@ -6326,14 +6326,19 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
 /** TagXattrTask::flags_ for kTagXattrSet/Del: this container makes the change
  *  in place of an owner that is away. The key is marked, in the same log as
  *  the change, until the owner replaces it (kTagXattrCopy). */
-GLOBAL_CROSS_CONST clio::run::u32 kTagXattrStandIn = 0x8;
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrStandIn = 0x40;
 /** TagXattrTask::flags_ for kTagXattrSet/Del: the owner's change, sent to a
  *  replica as it is made. Ends a mark of kTagXattrStandIn. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCopy = 0x10;
 /** TagXattrTask::flags_ for kTagXattrCatchUp: the owner has no such key. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrAbsent = 0x20;
+/** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
+ *  anything of the tag, a key or a blob. For the first record of a tag id
+ *  that was just made up: an id in use is never taken over (#1727). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
 
-/** TagXattr return code: kTagXattrCreate and the key exists. */
+/** TagXattr return code: kTagXattrCreate and the key exists, or
+ *  kTagXattrNewTag and the tag is in use. */
 static constexpr clio::run::u32 kTagXattrExistsRc = 17;   // EEXIST
 /** TagXattr return code: kTagXattrReplace / kTagXattrMustExist and the key
  *  is absent. */

@@ -826,6 +826,7 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   a.push_seq_ = 7;
   a.term_ = 2;
   a.term_seq_ = 5;
+  a.birth_ = 1234567;
   const std::string rec = EncodeInodeRecord(a, 0, 3, true);
   Inode b;
   clio::run::u64 size = 99;
@@ -847,13 +848,19 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   REQUIRE(writer == 3);
   REQUIRE(fresh);
   REQUIRE(b.push_seq_ == 7);
+  REQUIRE(b.birth_ == 1234567);
   REQUIRE(b.term_ == 2);
   REQUIRE(b.term_seq_ == 5);
-  // A record from before the terms ends after push_seq_: term 0.
+  // A record from before the terms ends after birth_: term 0.
   REQUIRE(DecodeInodeRecord(rec.substr(0, rec.size() - 16), &b, &size, &writer,
                             &fresh));
-  REQUIRE(b.push_seq_ == 7);
+  REQUIRE(b.birth_ == 1234567);
   REQUIRE(b.term_ == 0);
+  // And one from before birth_ after push_seq_.
+  REQUIRE(DecodeInodeRecord(rec.substr(0, rec.size() - 24), &b, &size, &writer,
+                            &fresh));
+  REQUIRE(b.push_seq_ == 7);
+  REQUIRE(b.birth_ == 0);
   // A record of the earlier format ("CFI1") is refused.
   std::string old = rec;
   std::string magic_old;
