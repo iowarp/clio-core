@@ -691,8 +691,9 @@ class TransactionLog {
    * @param seq highest seq the snapshot covers
    * @param end bytes of this shard to read (a record boundary)
    * @param wal4 write WAL4 (else WAL3)
+   * @return false if a write failed (a full volume): the copy is short
    */
-  void WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
+  bool WriteKeptRecords(const std::string &tmp, clio::run::u64 seq,
                         clio::run::u64 end, bool wal4 = true) const {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     uint32_t magic = wal4 ? kWalMagic : kWalMagicV3;
@@ -702,6 +703,8 @@ class TransactionLog {
         WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_, wal4);
       }
     }
+    out.flush();
+    return !out.fail();
   }
 
   /**
@@ -1311,17 +1314,23 @@ class TransactionLog {
       end = Size();
     }
     const std::string tmp = file_path_ + ".tmp";
-    WriteKeptRecords(tmp, seq, end);
+    bool kept_ok = WriteKeptRecords(tmp, seq, end);
     std::lock_guard<std::mutex> lk(mu_);
     const bool was_open = ofs_.is_open();
     if (was_open) ofs_.flush();
+    // A record that did not reach the file is lost, and the reopen below
+    // clears the stream's error: note it, or a later Sync() would succeed.
+    if (was_open && ofs_.fail()) SyncFailedLocked(true);
     // The rewrite is WAL4. Bytes appended to a WAL3 shard since the first
     // phase are WAL3 records and cannot be copied raw: filter the whole
     // shard again here instead (once per shard, at its first snapshot).
     const bool to_wal4 = !ForcedWal3();
     const bool legacy = ReadFileMagic(file_path_) != kWalMagic;
-    if (legacy || !to_wal4) WriteKeptRecords(tmp, seq, Size(), to_wal4);
-    const bool tail_ok = legacy || !to_wal4 || CopyTail(tmp, end);
+    if (legacy || !to_wal4) {
+      kept_ok = WriteKeptRecords(tmp, seq, Size(), to_wal4);
+    }
+    const bool tail_ok =
+        kept_ok && (legacy || !to_wal4 || CopyTail(tmp, end));
     if (was_open) ofs_.close();
     CloseSyncFd();
     if (!tail_ok || !DurableReplace(tmp, file_path_)) {
@@ -1348,6 +1357,7 @@ class TransactionLog {
   void KeepBelow(clio::run::u64 cut) {
     std::lock_guard<std::mutex> sl(sync_mu_);
     const std::string tmp = file_path_ + ".tmp";
+    bool written = false;
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       uint32_t magic = kWalMagic;
@@ -1357,8 +1367,10 @@ class TransactionLog {
           WriteRecordTo(out, rec.type_, rec.seq_, rec.payload_);
         }
       }
+      out.flush();
+      written = !out.fail();
     }
-    if (!DurableReplace(tmp, file_path_)) {
+    if (!written || !DurableReplace(tmp, file_path_)) {
       HLOG(kError, "TransactionLog: could not drop the uncommitted records "
            "of {}", file_path_);
     }

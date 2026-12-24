@@ -295,6 +295,24 @@ int TakePeerLoss(Handle *h) {
   const u64 seq = PeerLossSeq(h->id);
   return h->loss_seen.exchange(seq) < seq ? EIO : 0;
 }
+
+/**
+ * Note what a publish of the file's writes returned: pages that did not land
+ * are lost and stay reported; a size that was not recorded is sent again, so
+ * it is reported once per handle, like a peer loss (#1690).
+ * @param id the packed inode id
+ * @param rc DataPath::Publish's result
+ * @return 0 or a positive errno
+ */
+int NotePublish(u64 id, int rc) {
+  if (rc >= 0) {
+    NoteDataErr(id, rc);
+    return rc;
+  }
+  NotePeerLoss(id);
+  return -rc;
+}
+
 /**
  * Direct I/O on regular files (CLIO_HFS_DIRECT_IO=1, only with a data path
  * in this process): one FUSE request per write, no page cache, and no
@@ -3221,14 +3239,16 @@ void WriteFailed(Handle *h, int err) {
  * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
-  if (g_data.publish) NoteDataErr(h->id, g_data.publish(h->id));
+  int prc = 0;
+  if (g_data.publish) prc = NotePublish(h->id, g_data.publish(h->id));
   const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
   const int lost = TakePeerLoss(h);
   const int err = DataErr(h->id);
-  return err != 0 ? err : lost;
+  if (err != 0) return err;
+  return prc != 0 ? prc : lost;
 }
 
 /**
@@ -3368,9 +3388,9 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   }
   const u64 id = h != nullptr ? h->id : ToId(ino);
   if (g_data.publish) {
-    const int prc = g_data.publish(id);
+    const int prc = NotePublish(id, g_data.publish(id));
     if (prc != 0) {
-      NoteDataErr(id, prc);
+      if (h != nullptr) TakePeerLoss(h);  // reported here
       fuse_reply_err(req, prc);
       return;
     }
@@ -3620,8 +3640,16 @@ void Fallocate(fuse_req_t req, fuse_ino_t ino, int mode, off_t off, off_t len,
     return;
   }
   auto *h = reinterpret_cast<Handle *>(fi->fh);
+  // Land what this process buffered first: the home's size is stale while
+  // an end is unpublished, and a "growth" below it would cut acknowledged
+  // bytes (#1658).
+  int rc = g_data.publish ? g_data.publish(h->id) : 0;
+  if (rc != 0) {
+    fuse_reply_err(req, rc);
+    return;
+  }
   Attr a;
-  int rc = StatIno(ino, &a);
+  rc = StatIno(ino, &a);
   const u64 end = static_cast<u64>(off + len);
   if (rc == 0 && end > a.size) rc = Truncate(h->path, h->id, end);
   fuse_reply_err(req, rc);

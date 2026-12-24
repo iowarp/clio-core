@@ -492,7 +492,9 @@ jobs:
       - name: Build and test with ${{ matrix.sanitizer }}
         run: |
           chmod +x CI/ci-deps.sh CI/run_sanitizers.sh
-          ./CI/ci-deps.sh
+          # Dependencies only. Without the flag this also builds the whole
+          # release package, about 40 minutes, which no sanitizer run uses.
+          ./CI/ci-deps.sh --only-deps
           if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
             source "$HOME/miniconda3/etc/profile.d/conda.sh"
           elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then

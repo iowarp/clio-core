@@ -93,6 +93,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #if __linux__
+#include <sched.h>
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #else
@@ -283,6 +284,24 @@ int SystemInfo::GetCpuCount() {
   return sys_info.dwNumberOfProcessors;
 
 #endif
+}
+
+int SystemInfo::GetUsableCpuCount() {
+  int count = 0;
+#if __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+    count = CPU_COUNT(&set);
+  }
+#elif __APPLE__
+  size_t len = sizeof(count);
+  if (sysctlbyname("hw.activecpu", &count, &len, nullptr, 0) != 0) {
+    count = 0;
+  }
+#endif
+  if (count <= 0) count = GetCpuCount();
+  return count > 0 ? count : 1;
 }
 
 int SystemInfo::GetPageSize() {

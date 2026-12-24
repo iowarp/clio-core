@@ -120,6 +120,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       CLIO_CO_AWAIT(clio::run::yield(kStagingTagRetryUs));
     }
   }
+  if (config_.restore_) is_restart_ = true;
   OpenLog();
   if (is_restart_) {
     std::lock_guard<std::mutex> g(mu_);

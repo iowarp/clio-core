@@ -339,10 +339,13 @@ class Store {
    * @param tag the tag
    * @param name the blob
    * @param bytes the new contents
+   * @param in_place overwrite the old bytes where they are (kCtePutInPlace),
+   *        which works on a full store. Only for a blob whose old bytes no
+   *        reader needs after a crash; each caller says why.
    * @return 0 or an errno
    */
   int WriteBlob(const clio::cte::core::TagId &tag, const std::string &name,
-                const std::string &bytes);
+                const std::string &bytes, bool in_place);
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a

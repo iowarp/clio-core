@@ -1179,6 +1179,17 @@ clio::run::u64 SteadyNowNs() {
 }
 
 /**
+ * Whether idle workers may poll right now: runtime.idle_spin against the
+ * current worker count, elastic workers included (#1652).
+ * @return true when spinning is allowed
+ */
+bool IdleSpinNow() {
+  auto *orch = CLIO_WORK_ORCHESTRATOR;
+  auto *config = CLIO_CONFIG_MANAGER;
+  return config->IdleSpin(orch->GetWorkerCount());
+}
+
+/**
  * Whether workers keep polling while they have tasks awaiting a future
  * (CLIO_SPIN_WHILE_AWAITING, default on; 0 lets them park after the busy
  * wait regardless).
@@ -1200,7 +1211,7 @@ bool Worker::KeepPollingForAwaits() const {
   // front of every remote reply. Bounded by kAwaitSpinMaxNs since the last
   // await activity, so a count that leaked (a task destroyed while
   // suspended) costs at most that much spinning.
-  return SpinWhileAwaiting() &&
+  return SpinWhileAwaiting() && IdleSpinNow() &&
          awaiting_.load(std::memory_order_acquire) != 0 &&
          SteadyNowNs() - await_activity_ns_.load(std::memory_order_relaxed) <
              kAwaitSpinMaxNs;
@@ -1238,7 +1249,9 @@ void Worker::SuspendMe() {
 
   // Get configuration parameters
   auto *config = CLIO_CONFIG_MANAGER;
-  u32 first_busy_wait = config->GetFirstBusyWait();
+  // #1652: with more polling workers than cores, spinning only delays the
+  // thread that would do the work; park at once.
+  u32 first_busy_wait = IdleSpinNow() ? config->GetFirstBusyWait() : 0;
   u32 max_sleep = config->GetMaxSleep();
 
   // Calculate actual elapsed idle time

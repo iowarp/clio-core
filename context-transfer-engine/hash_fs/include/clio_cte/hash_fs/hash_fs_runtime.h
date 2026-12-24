@@ -519,6 +519,7 @@ class Runtime : public clio::run::Container {
     bool shared_history_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
+    bool truncating_ = false;  ///< a truncate runs; the next one waits
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
     /** Loaded from its record: who caches it is unknown (the home restarted
@@ -1102,6 +1103,14 @@ class Runtime : public clio::run::Container {
    * outlives a move of the homes it was fetched from.
    */
   void WatchMembership();
+  /**
+   * Have this node probe a container's node soon: a peer sent work here
+   * that, in this node's view, that container serves (the peer holds it
+   * dead). Without this a stand-in that never heard from the home since it
+   * started would not look, and answer kFsRedirect while the home is down.
+   * @param home the container this node still sees as the home
+   */
+  void SuspectHome(clio::run::u32 home);
 
   /**
    * A change to directory (or inode) `dir`'s attributes is applied here:
@@ -2196,8 +2205,27 @@ class Runtime : public clio::run::Container {
    * @param attr the attributes the home returned
    */
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
-  /** Set an inode's logical size and trim its pages. */
+  /**
+   * Give a file its size back after a shrink that could not be stored. No page
+   * has been cut then, so the file is as it was.
+   * @param fi the inode
+   * @param id its id (for the log)
+   * @param size the size before, as the home or the caller knew it
+   * @param resp gets the attributes
+   */
+  clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
+                                   clio::run::u64 id, clio::run::u64 size,
+                                   FsResp &resp);
+  /**
+   * Set an inode's logical size and trim its pages. One at a time per inode:
+   * undoing one that failed must not touch the size another one set.
+   * @param req id_ the inode, a_ the new size, b_ the caller's own extent
+   * @param resp gets the return code and the attributes
+   */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /** InodeTruncate's work. The caller has set fi->truncating_. */
+  clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
+                                     const FsReq &req, FsResp &resp);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**
@@ -2222,10 +2250,17 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume MergeAppends(clio::run::u64 id);
   /** Publish reservations whose origin never committed as holes. */
   clio::run::TaskResume ExpireAppendRanges();
-  /** Raise a file's size at this (its home) container after appends. */
+  /**
+   * Raise a file's size at this (its home) container after appends.
+   * @param tag_packed the file's packed id
+   * @param size the new size (a max)
+   * @param mtime_ns time of the append
+   * @param rc receives the size update's return code, if not null
+   */
   clio::run::TaskResume PublishAppendSize(clio::run::u64 tag_packed,
                                           clio::run::u64 size,
-                                          clio::run::u64 mtime_ns);
+                                          clio::run::u64 mtime_ns,
+                                          clio::run::u32 *rc = nullptr);
   /**
    * Delete, on THIS container only, the pages of every id in `req.str_`
    * (packed u64s). One such request per container replaces a cluster-wide
@@ -2460,6 +2495,29 @@ class Runtime : public clio::run::Container {
   /** Most lapsed copies remembered for RefetchLostCopy. */
   static constexpr size_t kCopyLapsedMax = 4096;
   /**
+   * fsync of an inode this container serves: store its record, with every
+   * copy the replication chimod keeps, if a size raise or a write time was
+   * acknowledged without it, and sync the size log (#1690).
+   * @param packed the inode
+   * @param rc 0, or the errno of the store that failed
+   */
+  clio::run::TaskResume StoreDeferredRecord(clio::run::u64 packed, int &rc);
+  /**
+   * Whether this container just looked for an inode and it is gone: being
+   * removed, or without a record while this container serves it. False when
+   * another container serves it by now.
+   * @param packed the inode; EnsureInode returned no error for it
+   */
+  bool InodeIsGone(clio::run::u64 packed);
+  /**
+   * The size step of an fsync (AdvanceSizeTask::kSync): StoreDeferredRecord
+   * at the container that serves the inode, asked again if that changes
+   * meanwhile, since what a container stores after that is not looked at.
+   * @param task the task; its return code is set
+   */
+  clio::run::TaskResume SyncInodeSize(
+      clio::run::shared_ptr<AdvanceSizeTask> &task);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
@@ -2559,9 +2617,12 @@ class Runtime : public clio::run::Container {
    *        record is another operation's change (one record stuck on a full
    *        store failed every unlink on its container, #1151, and one slow
    *        store made every Close queue behind it, #1149)
+   * @param only when not 0, the one inode to store, wait on and report: an
+   *        fsync must not fail for another file's record
    */
   clio::run::TaskResume FlushInodes(int *err = nullptr,
-                                    clio::run::u64 since = 0);
+                                    clio::run::u64 since = 0,
+                                    clio::run::u64 only = 0);
   /**
    * The current inode-dirty sequence number: every MarkInodeDirtyLocked
    * after this call stamps its inode with a larger one.

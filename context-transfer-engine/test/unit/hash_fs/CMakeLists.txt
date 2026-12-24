@@ -170,4 +170,37 @@ if(UNIX)
         ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
         LABELS "unit;cte;hash_fs")
   endforeach()
+  # shm_hashfs: a publish racing a truncate must not regrow the file (#1658).
+  if(CLIO_CTE_ENABLE_SHM_HASHFS)
+    add_executable(test_shm_hashfs_publish test_shm_hashfs_publish.cc)
+    target_include_directories(test_shm_hashfs_publish PRIVATE
+        ${CMAKE_SOURCE_DIR}/context-runtime/test)
+    target_compile_definitions(test_shm_hashfs_publish PRIVATE
+        CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
+    target_link_libraries(test_shm_hashfs_publish
+        clio_cte_shm_hashfs
+        clio_cte_hash_fs_client
+        clio_cte_core_client
+        clio_cte_core_runtime
+        clio::run::admin_client
+        clio::run::bdev_client
+        ctp::cxx
+        ${CMAKE_THREAD_LIBS_INIT})
+    add_dependencies(test_shm_hashfs_publish
+        clio_run
+        clio_cte_core_runtime
+        clio_cte_hash_fs_runtime
+        clio_cte_stream_runtime
+        clio_cte_core_shm_cache_writethru_runtime
+        clio_bdev_runtime
+        clio_admin_runtime)
+    add_test(NAME shm_hashfs_publish_race
+        COMMAND test_shm_hashfs_publish
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    set_tests_properties(shm_hashfs_publish_race PROPERTIES
+        RESOURCE_LOCK "clio_runtime"
+        TIMEOUT 300
+        ENVIRONMENT "CLIO_SHM_HFS_PUBLISH_ROUNDS=40;CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
+        LABELS "unit;cte;hash_fs")
+  endif()
 endif()

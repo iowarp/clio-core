@@ -139,7 +139,10 @@ struct ShmSizeSlot {
   clio::run::u64 key_;    ///< packed tag id; 0 = empty, kTomb = deleted
   clio::run::u64 end_;    ///< highest byte written + 1
   clio::run::u64 wtime_;  ///< wall ns of the last write (the new mtime)
-  clio::run::u64 pad_;
+  /** Drains holding this entry: each sent its end to the home and has not
+   *  heard back. The entry stays until none is left, so a waiter never
+   *  passes an advance still on its way (#1658). */
+  clio::run::u64 inflight_;
 };
 
 /** One lock stripe of the size table. */
@@ -250,7 +253,8 @@ class ShmSizeTable {
   }
 
   /**
-   * Copy every pending entry out (the drain's view).
+   * Copy every pending entry out (the drain's view) and mark each in
+   * flight; the drain must call Drained() for every entry it got.
    * @param out receives the entries
    */
   void Snapshot(std::vector<Entry> *out) {
@@ -262,6 +266,7 @@ class ShmSizeTable {
       for (clio::run::u32 i = 0; i < slots_per_stripe_; ++i) {
         if (base[i].key_ != 0 && base[i].key_ != kTomb) {
           out->push_back(Entry{base[i].key_, base[i].end_, base[i].wtime_});
+          ++base[i].inflight_;  // released by Drained()
         }
       }
       Unlock(s);
@@ -269,24 +274,46 @@ class ShmSizeTable {
   }
 
   /**
-   * Remove an entry the home now covers -- only if no write raised it since
-   * the drain read it (a raise stays for the next drain).
+   * A drain heard back for an entry Snapshot gave it. The entry goes once
+   * the home holds its size and no other drain of it is in flight: an
+   * advance still on its way could land after a later truncate and grow
+   * the file back (#1658).
    * @param key packed tag id
-   * @param end the size the home reached
+   * @param end the size the drain sent
+   * @param reached the home now holds at least `end`
    */
-  void Retire(clio::run::u64 key, clio::run::u64 end) {
+  void Drained(clio::run::u64 key, clio::run::u64 end, bool reached) {
     if (!Valid()) return;
     const clio::run::u32 s = StripeOf(key);
     Lock(s);
     ShmSizeSlot *slot = FindLocked(s, key, /*insert=*/false);
-    if (slot != nullptr && slot->end_ <= end) {
-      slot->key_ = kTomb;
-      slot->end_ = 0;
-      slot->wtime_ = 0;
-      stripes_[s].dirty_.fetch_sub(1, std::memory_order_acq_rel);
-      retire_seq_.fetch_add(1, std::memory_order_acq_rel);
+    if (slot != nullptr) {
+      if (slot->inflight_ > 0) --slot->inflight_;
+      if (reached && slot->end_ <= end && slot->inflight_ == 0) TombLocked(s, slot);
     }
     Unlock(s);
+  }
+
+  /**
+   * Remove an entry the home now covers (a waiter that published it
+   * itself) -- only if no write raised it since and no drain of it is in
+   * flight.
+   * @param key packed tag id
+   * @param end the size the home reached
+   * @return true when the entry is gone (or was not there)
+   */
+  bool Retire(clio::run::u64 key, clio::run::u64 end) {
+    if (!Valid()) return true;
+    const clio::run::u32 s = StripeOf(key);
+    Lock(s);
+    ShmSizeSlot *slot = FindLocked(s, key, /*insert=*/false);
+    bool gone = slot == nullptr;
+    if (slot != nullptr && slot->end_ <= end && slot->inflight_ == 0) {
+      TombLocked(s, slot);
+      gone = true;
+    }
+    Unlock(s);
+    return gone;
   }
 
  private:
@@ -352,6 +379,20 @@ class ShmSizeTable {
    * @param insert insert when absent
    * @return the slot, or nullptr (absent, or stripe full on insert)
    */
+  /**
+   * Delete a slot (stripe `s` locked).
+   * @param s its stripe
+   * @param slot the slot
+   */
+  void TombLocked(clio::run::u32 s, ShmSizeSlot *slot) {
+    slot->key_ = kTomb;
+    slot->end_ = 0;
+    slot->wtime_ = 0;
+    slot->inflight_ = 0;
+    stripes_[s].dirty_.fetch_sub(1, std::memory_order_acq_rel);
+    retire_seq_.fetch_add(1, std::memory_order_acq_rel);
+  }
+
   ShmSizeSlot *FindLocked(clio::run::u32 s, clio::run::u64 key, bool insert) {
     ShmSizeSlot *base = Slots() + s * slots_per_stripe_;
     const clio::run::u32 start = static_cast<clio::run::u32>(
@@ -374,6 +415,7 @@ class ShmSizeTable {
     tomb->key_ = key;
     tomb->end_ = 0;
     tomb->wtime_ = 0;
+    tomb->inflight_ = 0;
     stripes_[s].dirty_.fetch_add(1, std::memory_order_acq_rel);
     return tomb;
   }
