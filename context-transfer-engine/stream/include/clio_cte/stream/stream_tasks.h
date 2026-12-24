@@ -109,20 +109,24 @@ struct StreamConfig {
    *  bytes are written once and read at most once (after a restart), so a
    *  deployment points this below any cache layer. */
   clio::run::PoolId staging_pool_id_;
+  /** Replay the log instead of discarding it: set by a filesystem that is
+   *  itself being restarted and creates this pool again (#1698). A composed
+   *  pool is restarted by the runtime and does not need it. */
+  bool restore_ = false;
 
   StreamConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
         staging_pool_id_(clio::run::PoolId::GetNull()) {}
   StreamConfig(const clio::run::PoolId &pool_id, const StreamConfig &other)
       : next_pool_id_(other.next_pool_id_), log_path_(other.log_path_),
-        staging_pool_id_(other.staging_pool_id_) {
+        staging_pool_id_(other.staging_pool_id_), restore_(other.restore_) {
     (void)pool_id;
   }
 
   /** Serialize every field. */
   template <class Archive>
   void serialize(Archive &ar) {
-    ar(next_pool_id_, log_path_, staging_pool_id_);
+    ar(next_pool_id_, log_path_, staging_pool_id_, restore_);
   }
 
   /**
