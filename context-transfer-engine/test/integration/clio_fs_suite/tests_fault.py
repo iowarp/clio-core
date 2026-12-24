@@ -1915,6 +1915,84 @@ def t_link_survives_second_outage(ctx):
     _check_link(ctx, i, b, size, 11, 1, 'after the home returned')
 
 
+def _append_while_taken_over(ctx, server, files, size, what):
+  """Node `server` is about to take over the size of `files` from a record
+  another node wrote, and is slow at it (test hook). Two nodes use the files
+  meanwhile: one asks for the size, one appends 4 KiB a second later. The
+  appends must survive. Returns the new size."""
+  hold = 6
+  live = [i for i in range(len(ctx.hosts))
+          if i == server or ctx.cl.runtime_up(ctx.hosts[i], timeout=5)]
+  users = [i for i in live if i != server][:1] + [server]
+  every = ' '.join(files)
+  ask = f"bash -c 'for f in {every}; do stat -c %s $f & done; wait'"
+  add = (f"bash -c 'sleep 1; for f in {every}; do "
+         f"(head -c 4096 /dev/zero >> $f || echo failed) & done; wait'")
+
+  def run(i, cmd):
+    t0 = time.time()
+    r = ctx.ok(i, 'sh', cmd=f'timeout 100 {cmd}', timeout=120)
+    ctx.check(r['rc'] == 0 and 'failed' not in r['out'],
+              f'{what}, node{i}: {r}')
+    return time.time() - t0
+
+  took = parallel(lambda a: run(*a), [(users[0], ask), (users[1], add)])
+  for t in took:
+    if isinstance(t, Exception):
+      raise t
+  ctx.note(f'{what}: asking took {took[0]:.1f} s, appending {took[1]:.1f} s')
+  ctx.check(max(took) >= hold - 1, f'{what}: nothing waited for the test hook')
+  time.sleep(hold + 2)  # a size set late has been set by now
+  want = size + 4096
+  bad = {}
+  for i in live:
+    got = _sh_until(ctx, i, f'stat -c %s {every}', f'stat {what}').split()
+    if got != [str(want)] * len(files):
+      bad[f'node{i}'] = got
+  ctx.check(not bad, f'{what}: sizes {bad}, want {want}: an acknowledged '
+                     f'append was cut off')
+  return want
+
+
+@test('append_while_size_taken_over', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_append_while_size_taken_over(ctx):
+  """A node takes a file's size over from a record another node wrote, while
+  a second operation extends the file: first the home when it returns, then,
+  in a second outage, its stand-in, which still has the files open since the
+  first one. The second operation must wait: if it does not, its extension
+  is acknowledged and then cut off (#1678)."""
+  home = len(ctx.hosts) - 1
+  s = 0  # the next node: the stand-in
+  files = [p for _, p in _files_homed_on(ctx, home, want=4)][:4]
+  every = ' '.join(files)
+  _down_and_dead(ctx, home)
+  held = [ctx.ok(s, 'open', path=p, flags='rw', timeout=120) for p in files]
+  _sh_until(ctx, s, f'truncate -s 16384 {every}', 'truncate in the outage')
+  _sh_until(ctx, s, f'sync {every}', 'sync in the outage')
+  try:
+    ctx.cl.delay_reconcile(ctx.hosts[home], 6000)
+    _bring_back(ctx, home)
+    size = _append_while_taken_over(ctx, home, files, 16384, 'at the home')
+    ctx.cl.delay_reconcile(ctx.hosts[home], 0)
+    _sh_until(ctx, home, f'truncate -s 8192 {every}', 'truncate at the home')
+    _sh_until(ctx, home, f'sync {every}', 'sync at the home')
+    time.sleep(5)  # copied to the stand-in
+    ctx.cl.delay_reconcile(ctx.hosts[s], 6000)
+    _down_and_dead(ctx, home)
+    size = _append_while_taken_over(ctx, s, files, 8192, 'at the stand-in')
+  finally:
+    for i in (home, s):
+      ctx.cl.delay_reconcile(ctx.hosts[i], 0)
+  for h in held:
+    ctx.ok(s, 'close', h=h)
+  _bring_back(ctx, home)
+  for i in range(len(ctx.hosts)):
+    got = _sh_until(ctx, i, f'stat -c %s {every}', 'stat at the end').split()
+    ctx.check(got == [str(size)] * len(files),
+              f'after the home returned, node{i}: sizes {got}, want {size}')
+
+
 @test('names_survive_second_outage', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1500, needs_replication=True)
 def t_names_survive_second_outage(ctx):

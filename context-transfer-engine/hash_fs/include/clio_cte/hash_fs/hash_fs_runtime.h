@@ -571,6 +571,9 @@ class Runtime : public clio::run::Container {
   /** Stand-in records already reconciled with this container's stream, by
    *  inode (a hash of the record): reloading one only floors the size. */
   std::unordered_map<clio::run::u64, clio::run::u64> reconciled_recs_;  ///< meta_mu_
+  /** Inodes being loaded or refreshed, each by one task (TakeInodeTurn). */
+  std::unordered_map<clio::run::u64, std::shared_ptr<std::atomic<int>>>
+      inode_turns_;  ///< meta_mu_
   std::atomic<clio::run::u64> next_handle_{1};
   /** Write handles: handle -> requesting container + 1 (meta_mu_). */
   std::unordered_map<clio::run::u64, clio::run::u32> handle_writer_;
@@ -2923,6 +2926,25 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume EnsureInode(clio::run::u64 packed, int *err = nullptr,
                                     bool change = false);
   /**
+   * EnsureInode: wait until no other task loads or refreshes this inode.
+   * @param packed inode id
+   * @param turn receives the caller's turn, which it must end (erase it from
+   *        inode_turns_ and store its result); null if there is nothing left
+   *        to do: the inode is resident and current, or \a rc is set
+   * @param rc receives 0, or the error of the load waited for
+   */
+  clio::run::TaskResume TakeInodeTurn(clio::run::u64 packed,
+                                      std::shared_ptr<std::atomic<int>> *turn,
+                                      int &rc);
+  /**
+   * EnsureInode, in the caller's turn: load the inode, or refresh a stale one.
+   * @param packed inode id
+   * @param err see EnsureInode
+   * @param change see EnsureInode
+   */
+  clio::run::TaskResume LoadOrRefreshInode(clio::run::u64 packed, int *err,
+                                           bool change);
+  /**
    * EnsureInode: the newest record of an inode this container serves. Unless
    * the inode was evicted here cleanly in this membership epoch, every live
    * container is asked for its copy (one round trip, all at once); a newer
@@ -2968,19 +2990,25 @@ class Runtime : public clio::run::Container {
    * @param rec the record bytes
    * @param writer the container that wrote it
    */
-  bool TakeForeignRecord(clio::run::u64 packed, const std::string &rec,
-                         clio::run::u32 writer);
+  bool IsForeignRecord(clio::run::u64 packed, const std::string &rec,
+                       clio::run::u32 writer);
+  /** Note that a record's size was applied here (see IsForeignRecord).
+   *  @param packed inode id
+   *  @param rec the record bytes */
+  void NoteReconciled(clio::run::u64 packed, const std::string &rec);
   /**
    * Bring this container's stream of a file up to the size its record holds.
    * @param ino the decoded inode (tag_id_ set)
    * @param size the size the record holds
-   * @param served_elsewhere see TakeForeignRecord; if false the size is only
+   * @param served_elsewhere see IsForeignRecord; if false the size is only
    *        a floor
    * @param fresh true if the record was written at create
+   * @param rc receives 0, or EIO: the size could not be applied
    */
   clio::run::TaskResume ReconcileStreamSize(const Inode &ino,
                                             clio::run::u64 size,
-                                            bool served_elsewhere, bool fresh);
+                                            bool served_elsewhere, bool fresh,
+                                            int &rc);
   /**
    * EnsureInode, after decoding a record: note who may cache it, and
    * reconcile a file's size with this container's stream.
@@ -2990,12 +3018,14 @@ class Runtime : public clio::run::Container {
    * @param size the size the record holds
    * @param writer the container that wrote the record
    * @param fresh true if written at create (never cached anywhere)
+   * @param rc receives 0, or EIO: the size could not be applied
    */
   clio::run::TaskResume ReconcileLoadedInode(clio::run::u64 packed,
                                              std::shared_ptr<InodeState> fi,
                                              const std::string &rec,
                                              clio::run::u64 size,
-                                             clio::run::u32 writer, bool fresh);
+                                             clio::run::u32 writer, bool fresh,
+                                             int &rc);
   /**
    * The newest record of an inode that any other live container holds. One
    * declared dead is skipped; one that is up but silent is waited for.

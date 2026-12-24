@@ -259,6 +259,10 @@ class Cluster:
         # Test-only: copies a stand-in holds go stale all the time
         # (keep_losing_peers()).
         'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        # Test-only: a size taken over from another node's record is applied
+        # late (delay_reconcile()).
+        'CLIO_TEST_RECONCILE_DELAY_FILE':
+            f'{self.local_root}/test_reconcile_delay',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
             f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
@@ -874,6 +878,13 @@ compose:
     CLIO_TEST_PEER_LOSS_FILE)."""
     f = f'{self.local_root}/test_peer_loss'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def delay_reconcile(self, host, ms):
+    """Make `host` wait `ms` milliseconds before it sets a file's size from a
+    record another node wrote; 0 ends it (test hook
+    CLIO_TEST_RECONCILE_DELAY_FILE)."""
+    f = f'{self.local_root}/test_reconcile_delay'
+    sh(host, f'echo {int(ms) * 1000} > {f}' if ms else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""

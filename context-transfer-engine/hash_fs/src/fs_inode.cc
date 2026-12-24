@@ -62,6 +62,10 @@ constexpr const char *kInodeKey = "~i";
 constexpr clio::run::u32 kOldInodeRecMagic = 0x31494643u;
 /** Wait between checks while another task stores the same inode (us). */
 constexpr double kStoreBusyPollUs = 20.0;
+/** How often a task looks whether another one's load of an inode ended. */
+constexpr double kInodeTurnPollUs = 20.0;
+/** An inode load that has not ended yet (otherwise: its result). */
+constexpr int kInodeTurnBusy = -1;
 /** kPeerAnswerWaitMs for a read of "/", which is then served as recorded
  *  here. */
 constexpr clio::run::u64 kRootRecordWaitMs = 1000;
@@ -127,6 +131,21 @@ double InodeFlushDelayUs(clio::run::u64 packed) {
     }
   }
   return armed_ino == packed ? armed_us : 0.0;
+}
+
+/**
+ * Test hook (#1678): while the file named by CLIO_TEST_RECONCILE_DELAY_FILE
+ * exists, a task about to set a file's size from another container's record
+ * waits that many microseconds first (the file's content).
+ * Unset: one cached getenv.
+ * @return the delay in microseconds (0 = none)
+ */
+double ReconcileDelayUs() {
+  static const char *const path = std::getenv("CLIO_TEST_RECONCILE_DELAY_FILE");
+  if (path == nullptr || *path == '\0') return 0.0;
+  double us = 0.0;
+  std::ifstream in(path);
+  return in.is_open() && (in >> us) ? us : 0.0;
 }
 
 /** @return the inode an owed-set entry names */
@@ -1368,9 +1387,11 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
     // Before the attributes: until then the inode still counts as stale, so
     // nobody is answered with the old size. Changes made here that no record
     // holds yet may have made the file longer: never cut those off.
-    CLIO_CO_AWAIT(ReconcileStreamSize(
-        now, size, !unwritten && TakeForeignRecord(packed, rec, writer),
-        fresh));
+    const bool foreign = IsForeignRecord(packed, rec, writer);
+    CLIO_CO_AWAIT(
+        ReconcileStreamSize(now, size, foreign && !unwritten, fresh, rc));
+    if (rc != 0) CLIO_CO_RETURN;  // still stale: the next use tries again
+    if (foreign) NoteReconciled(packed, rec);
   }
   {
     std::lock_guard<std::mutex> g(meta_mu_);
@@ -1404,42 +1425,47 @@ void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
 clio::run::TaskResume Runtime::ReconcileLoadedInode(
     clio::run::u64 packed, std::shared_ptr<InodeState> fi,
     const std::string &rec, clio::run::u64 size, clio::run::u32 writer,
-    bool fresh) {
+    bool fresh, int &rc) {
   CLIO_TASK_BODY_BEGIN
   // Containers caching its attrs registered with an earlier incarnation of
   // this home: the next change goes to every container. A record written at
   // create (fresh) was never cached anywhere and has no stream to reconcile.
   fi->holders_unknown_ = NumContainers() > 1 && !fresh;
-  CLIO_CO_AWAIT(ReconcileStreamSize(
-      *fi, size, TakeForeignRecord(packed, rec, writer), fresh));
+  const bool foreign = IsForeignRecord(packed, rec, writer);
+  CLIO_CO_AWAIT(ReconcileStreamSize(*fi, size, foreign, fresh, rc));
+  if (rc == 0 && foreign) NoteReconciled(packed, rec);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-bool Runtime::TakeForeignRecord(clio::run::u64 packed, const std::string &rec,
-                                clio::run::u32 writer) {
+bool Runtime::IsForeignRecord(clio::run::u64 packed, const std::string &rec,
+                              clio::run::u32 writer) {
   // A record another container wrote is reconciled with this container's
   // stream ONCE (kSet). A later reload of the same record (a rejoin notice
   // drops clean inodes) must not set the size again: appends merged here
   // since then would be cut off (clio_fs_suite truncate_during_failover).
-  const clio::run::u64 rec_hash = std::hash<std::string>{}(rec);
-  bool served_elsewhere = writer != kNoRecWriter && writer != container_id_;
-  if (served_elsewhere) {
-    std::lock_guard<std::mutex> lk(meta_mu_);
-    auto [it, inserted] = reconciled_recs_.emplace(packed, rec_hash);
-    if (!inserted) {
-      if (it->second == rec_hash) served_elsewhere = false;  // done before
-      it->second = rec_hash;
-    }
-  }
-  return served_elsewhere;
+  if (writer == kNoRecWriter || writer == container_id_) return false;
+  std::lock_guard<std::mutex> lk(meta_mu_);
+  auto it = reconciled_recs_.find(packed);
+  return it == reconciled_recs_.end() ||
+         it->second != std::hash<std::string>{}(rec);
+}
+
+void Runtime::NoteReconciled(clio::run::u64 packed, const std::string &rec) {
+  std::lock_guard<std::mutex> lk(meta_mu_);
+  reconciled_recs_[packed] = std::hash<std::string>{}(rec);
 }
 
 clio::run::TaskResume Runtime::ReconcileStreamSize(const Inode &ino,
                                                    clio::run::u64 size,
                                                    bool served_elsewhere,
-                                                   bool fresh) {
+                                                   bool fresh, int &rc) {
   CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  if (served_elsewhere) {
+    const double hold_us = ReconcileDelayUs();
+    if (hold_us > 0.0) CLIO_CO_AWAIT(clio::run::yield(hold_us));
+  }
   const clio::cte::core::TagId tag = ino.tag_id_;
   if (ino.type_ == kFsTypeFile && !fresh) {
     // Another container stored the latest record: it served the inode while
@@ -1462,6 +1488,7 @@ clio::run::TaskResume Runtime::ReconcileStreamSize(const Inode &ino,
     } else if (size != 0 || served_elsewhere) {
       clio::run::u32 src = 0;
       CLIO_CO_AWAIT(FileSizeOp(tag, op, size, nullptr, nullptr, &src));
+      if (src != 0) rc = EIO;
     }
   }
   CLIO_CO_RETURN;
@@ -1482,6 +1509,75 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
     if (it != inodes_.end()) {
       stale = StaleStandInLocked(packed, *it->second);
       it->second->last_use_ms_ = SteadyMs();  // the home cache's LRU
+      if (!stale) CLIO_CO_RETURN;
+    }
+  }
+  // One task at a time refreshes or loads an inode. A second one could count
+  // the record's size as taken over while the first has yet to apply it, and
+  // have a write acknowledged that the first then cuts off again. Not for
+  // "/": it has no size, and a read of it must not wait behind a change that
+  // waits for silent nodes.
+  int lrc = 0;
+  std::shared_ptr<std::atomic<int>> turn;
+  if (packed != FsPack(FsRootId())) {
+    CLIO_CO_AWAIT(TakeInodeTurn(packed, &turn, lrc));
+    if (turn == nullptr) {
+      if (err != nullptr) *err = lrc;
+      CLIO_CO_RETURN;
+    }
+  }
+  CLIO_CO_AWAIT(LoadOrRefreshInode(packed, &lrc, change));
+  if (turn != nullptr) {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    inode_turns_.erase(packed);
+    turn->store(lrc);
+  }
+  if (err != nullptr) *err = lrc;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::TakeInodeTurn(
+    clio::run::u64 packed, std::shared_ptr<std::atomic<int>> *turn, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  while (true) {
+    std::shared_ptr<std::atomic<int>> other;
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      auto it = inodes_.find(packed);
+      if (it != inodes_.end() && !StaleStandInLocked(packed, *it->second)) {
+        CLIO_CO_RETURN;  // another task loaded it meanwhile
+      }
+      auto [tit, mine] = inode_turns_.try_emplace(packed);
+      if (mine) {
+        tit->second = std::make_shared<std::atomic<int>>(kInodeTurnBusy);
+        *turn = tit->second;
+        CLIO_CO_RETURN;
+      }
+      other = tit->second;
+    }
+    while (other->load() == kInodeTurnBusy) {
+      CLIO_CO_AWAIT(clio::run::yield(kInodeTurnPollUs));
+    }
+    // It failed: so would this one, after waiting for the same nodes again.
+    rc = other->load();
+    if (rc != 0) CLIO_CO_RETURN;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::LoadOrRefreshInode(clio::run::u64 packed,
+                                                  int *err, bool change) {
+  CLIO_TASK_BODY_BEGIN
+  bool stale = false;
+  {
+    // Again, now that no other task is loading it.
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it != inodes_.end()) {
+      stale = StaleStandInLocked(packed, *it->second);
       if (!stale) CLIO_CO_RETURN;
     }
   }
@@ -1549,7 +1645,15 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err,
     CLIO_CO_RETURN;
   }
   fi->tag_id_ = tag;
-  CLIO_CO_AWAIT(ReconcileLoadedInode(packed, fi, rec, size, writer, fresh));
+  {
+    int src = 0;
+    CLIO_CO_AWAIT(
+        ReconcileLoadedInode(packed, fi, rec, size, writer, fresh, src));
+    if (src != 0) {
+      if (err != nullptr) *err = src;  // not with a size that may be wrong
+      CLIO_CO_RETURN;
+    }
+  }
   std::lock_guard<std::mutex> lk(meta_mu_);
   // Dropped while the record was being read: it stays gone (#1150).
   if (dying_.count(packed) != 0) CLIO_CO_RETURN;
