@@ -292,8 +292,8 @@ Runtime::HomeMovedWait::~HomeMovedWait() {
   if (since_ms_ == 0) return;
   const clio::run::u64 ms = SteadyMs() - since_ms_;
   if (ms < kHomeMovedLogMs) return;
-  HLOG(kWarning, "filesystem: nodes disagreed about the home of {} {} for {} "
-       "ms{}", what_, id_, ms,
+  HLOG(kWarning, "filesystem: an operation on {} {} looked for the node that "
+       "serves it for {} ms{}", what_, id_, ms,
        ms >= kHomeMovedWaitMs ? "; the operation fails" : "");
 }
 
@@ -485,8 +485,10 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
         FsReq tr;
         tr.id_ = req.id_;
         tr.a_ = 0;
-        FsResp ignored;
-        CLIO_CO_AWAIT(InodeTruncate(tr, ignored));
+        FsResp trunc;
+        CLIO_CO_AWAIT(InodeTruncate(tr, trunc));
+        rc = static_cast<int>(trunc.rc_);
+        if (rc != 0) break;  // not truncated: the open must not succeed
       }
       rc = InodeOpenLocal(req, resp);
       break;
@@ -766,6 +768,7 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       CLIO_CO_RETURN;
     }
   }
+  CLIO_CO_AWAIT(TestHoldStandIn("size", InodeHome(req.id_)));
   if (InodeOwner(req.id_) != container_id_) {
     resp.rc_ = kFsNotOwnerYet;  // the home is back: it does the whole of it
     CLIO_CO_RETURN;

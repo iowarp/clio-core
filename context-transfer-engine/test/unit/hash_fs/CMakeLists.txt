@@ -82,6 +82,13 @@ if(UNIX)
       TIMEOUT 180
       ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1"
       LABELS "unit;cte;hash_fs")
+  # open(O_TRUNC) at the local runtime, not through a mount (which truncates
+  # again after its open); used by clio_fs_suite.
+  add_executable(hfs_open_trunc hfs_open_trunc.cc)
+  target_link_libraries(hfs_open_trunc
+      clio_cte_hash_fs_client
+      clio_cte_core_client
+      clio::run::cxx)
   # Daemon leases: grant, revoke before ack, expiry (filesystem/hash.md §8.2).
   add_executable(test_hfs_lease test_hfs_lease.cc)
   target_include_directories(test_hfs_lease PRIVATE

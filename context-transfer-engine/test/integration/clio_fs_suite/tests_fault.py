@@ -1954,23 +1954,26 @@ def _names_at_return(ctx, rounds, hold=False):
       marks['mounted'] = time.time()
 
     for i in others if hold else []:
-      ctx.cl.hold_rows(ctx.hosts[i], True)
+      ctx.cl.hold_standin(ctx.hosts[i], 'row')
     make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
                                  secs=45, timeout=400)
     outs = parallel(lambda f: f[0](f[1]),
                     [(make, i) for i in others] + [(back, 0)])
     for i in others if hold else []:
-      ctx.cl.hold_rows(ctx.hosts[i], False)
+      ctx.cl.hold_standin(ctx.hosts[i], None)
     for o in outs:
       if isinstance(o, Exception):
         raise o
     total += sum(o[0] for o in outs[:-1])
     failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
                for o in outs[:-1] for e in o[1]]
+    # The node that came back checks what the first of the others did.
+    state = ctx.ok(others[0], 'names_state', timeout=120)
+    checks = [(i, None) for i in others] + [(victim, state)]
     for when in ('at once', '30 s later'):
-      bad = parallel(lambda i: ctx.ok(i, 'check_names', dirs=dirs,
-                                      timeout=600), others)
-      for i, b in zip(others, bad):
+      bad = parallel(lambda c: ctx.ok(c[0], 'check_names', dirs=dirs,
+                                      state=c[1], timeout=600), checks)
+      for (i, _), b in zip(checks, bad):
         if isinstance(b, Exception):
           raise b
         for x in b[1]:
@@ -2019,3 +2022,195 @@ def t_create_waits_for_returning_home(ctx):
                       f'wrong: {lost[:5]}')
   ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
                         f'{failed[:5]}')
+
+
+def _standin_race(ctx, point, setup, held, at_home, more, check):
+  """One operation of a stand-in is held at `point` (cl.hold_standin) while
+  the node it stands in for comes back and works; then it goes on.
+  setup(): makes what the test needs, all nodes up; returns its argument.
+  held(arg): the operation, run while node n-1 is down. at_home(arg): changes
+  made once it is back; the operation still waits. more(arg): changes after
+  it went on. check(arg, when): run at the end, and again after another
+  restart of that node, which then reads what is stored."""
+  victim = len(ctx.hosts) - 1
+  arg = setup()
+  log = [_log_size(ctx, h) for h in ctx.hosts]
+  _take_down(ctx, victim)
+  for i in range(victim):
+    ctx.check(_await_log(ctx, ctx.hosts[i],
+                         rf'Node {victim} \(.*marked as DEAD', log[i], 120),
+              f'node{i} never held node{victim} dead')
+  time.sleep(5)
+  for h in ctx.hosts[:victim]:
+    ctx.cl.hold_standin(h, point)
+  t_end = {}
+
+  def run_held(_):
+    r = held(arg)
+    t_end['held'] = time.time()
+    return r
+
+  def rest(_):
+    time.sleep(5)
+    _bring_back(ctx, victim)
+    time.sleep(12)  # every node has noticed
+    at_home(arg)
+    t_end['released'] = time.time()
+    for h in ctx.hosts[:victim]:
+      ctx.cl.hold_standin(h, None)
+
+  try:
+    outs = parallel(lambda f: f(None), [run_held, rest])
+  finally:
+    for h in ctx.hosts[:victim]:
+      ctx.cl.hold_standin(h, None)
+  for o in outs:
+    if isinstance(o, Exception):
+      raise o
+  ctx.check(t_end['held'] > t_end['released'],
+            f'the operation was not held at {point!r}: nothing was tested')
+  time.sleep(3)
+  more(arg)
+  check(arg, 'after the return')
+  _take_down(ctx, victim)
+  time.sleep(3)
+  _bring_back(ctx, victim)
+  time.sleep(12)
+  check(arg, 'after one more restart')
+
+
+def _dirs_homed_on(ctx, node, want, prefix):
+  """Make directories until `want` of them have their first block on `node`
+  (as their files' inodes do); returns those."""
+  found = []
+  for k in range(40 * want):
+    d = ctx.p(f'{prefix}_{k}')
+    ctx.ok(0, 'sh', cmd=f'mkdir {d} && touch {d}/probe')
+    if inode_home(ctx, 0, f'{d}/probe') == node:
+      found.append(d)
+      if len(found) == want:
+        return found
+  return ctx.check(False, f'no {want} directories homed on node{node}')
+
+
+def _touch_many(ctx, i, want, d, tag, count):
+  """Create d/<tag>_1 .. _<count> on node i and add them to want[d]."""
+  r = ctx.ok(i, 'sh', cmd=f'touch {d}/{tag}_{{1..{count}}}', timeout=120)
+  ctx.check(r['rc'] == 0, f'node{i}: creating {tag}_* failed: {r["err"]}')
+  want[d] |= {f'{tag}_{x}' for x in range(1, count + 1)}
+
+
+def _check_listed(ctx, want, when):
+  """Every node lists exactly want[d] in each directory d."""
+  for i in range(len(ctx.hosts)):
+    for d, names in want.items():
+      have = set(ctx.ok(i, 'listdir', path=d))
+      ctx.check(have == names,
+                f'{when}, node{i}: {d} misses {sorted(names - have)[:5]} '
+                f'({len(names - have)}) and has {len(have - names)} extra')
+
+
+@test('split_waits_for_returning_home', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_split_waits_for_returning_home(ctx):
+  """A stand-in splits a full directory block; its home comes back before the
+  split is written, and takes new names. The stand-in must not write its
+  older block over them (#1683)."""
+  victim, want = len(ctx.hosts) - 1, {}
+
+  def setup():
+    d = _dirs_homed_on(ctx, victim, 1, 'sp')[0]
+    want[d] = {'probe'}
+    # One more splits it (dir_split_entries 1024).
+    _touch_many(ctx, 0, want, d, 'old', 1023)
+    return d
+
+  def held(d):
+    _touch_many(ctx, 1, want, d, 'splits', 1)
+
+  _standin_race(ctx, 'split', setup, held,
+                lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
+                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
+                lambda d, when: _check_listed(ctx, want, when))
+
+
+@test('repair_waits_for_returning_home', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_repair_waits_for_returning_home(ctx):
+  """A directory whose table is gone (an rmdir that stopped halfway) is used
+  while its home is down: the stand-in makes an empty table. The home comes
+  back first, repairs it itself and takes new names; the stand-in's empty
+  table must not replace them (#1683)."""
+  victim, want = len(ctx.hosts) - 1, {}
+
+  def setup():
+    d = _dirs_homed_on(ctx, victim, 1, 'rp')[0]
+    ctx.ok(0, 'sh', cmd=f'rm {d}/probe')
+    for h in ctx.hosts:
+      ctx.cl.hold_standin(h, 'rmdir')
+    r = ctx.ok(0, 'sh', cmd=f'rmdir {d}')
+    for h in ctx.hosts:
+      ctx.cl.hold_standin(h, None)
+    ctx.check(r['rc'] != 0, 'the rmdir was to stop halfway')
+    want[d] = set()
+    return d
+
+  _standin_race(ctx, 'repair', setup,
+                lambda d: ctx.ok(1, 'sh', cmd=f'ls {d}', timeout=120),
+                lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
+                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
+                lambda d, when: _check_listed(ctx, want, when))
+
+
+@test('truncate_waits_for_returning_home', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_truncate_waits_for_returning_home(ctx):
+  """A stand-in truncates files; their home comes back, and loads them,
+  before the new size is recorded. Every truncate that succeeded must hold on
+  every node (#1683)."""
+  victim, size, cut = len(ctx.hosts) - 1, 200000, 1000
+
+  def setup():
+    dirs = _dirs_homed_on(ctx, victim, 4, 'tr')
+    files = [f'{d}/f{x}' for d in dirs for x in range(4)]
+    for p in files:
+      ctx.ok(0, 'write_file', path=p, size=size, seed=5, fsync=True)
+    return files
+
+  def open_trunc(files):  # not through the mount, which truncates again
+    names = [p[len(ctx.cl.mnt):] for p in files]
+    rc, out = sh(ctx.hosts[1], f'{ctx.cl.env_prefix()} {ctx.cl.bin_dir}/'
+                 f'hfs_open_trunc 560.0 {" ".join(names)}', timeout=200)
+    done = re.findall(r'^rc=(-?\d+) (\S+)', out, re.M)
+    ctx.check(rc == 0 and len(done) == len(files),
+              f'hfs_open_trunc: {out[-500:]}')
+    return [d for d in done if d[0] != '0']
+
+  def held(files):
+    many = lambda i, paths, trunc: ctx.ok(
+        i, 'truncate_many', paths=paths, size=cut, trunc=trunc, timeout=200)
+    outs = parallel(lambda f: f(), [lambda: many(0, files[::2], False),
+                                    lambda: many(1, files[1::4], True),
+                                    lambda: open_trunc(files[3::4])])
+    for o in outs:
+      if isinstance(o, Exception):
+        raise o
+    ctx.check(not any(outs), f'truncates failed: {outs}')
+
+  def look(files):
+    for i in (2, victim):
+      for p in files:
+        ctx.ok(i, 'stat', path=p)
+
+  def check(files, when):
+    for i in range(len(ctx.hosts)):
+      wrong = []
+      for x, p in enumerate(files):
+        r = ctx.ok(i, 'verify_file', path=p, size=cut if x % 2 == 0 else 0,
+                   seed=5)
+        if not r['ok']:
+          wrong.append((p, r['size']))
+      ctx.check(not wrong, f'{when}, node{i}: {len(wrong)} truncated files '
+                           f'have the wrong size or content: {wrong[:4]}')
+
+  _standin_race(ctx, 'size', setup, held, look, lambda _: None, check)

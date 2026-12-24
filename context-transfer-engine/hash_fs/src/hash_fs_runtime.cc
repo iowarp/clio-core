@@ -2178,6 +2178,8 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
   int src = 0;
   CLIO_CO_AWAIT(SealTable(dir, true, src));
   if (src == 0) CLIO_CO_AWAIT(DropTable(dir));
+  // Test hook: stop halfway, as a crash here would.
+  if (src == 0 && TestPoint("rmdir")) src = EIO;
   // 3. Remove the row, or restore it.
   r.id_ = dir;
   r.flags_ = src == 0 ? kRmNoTagName : kRmRestore;

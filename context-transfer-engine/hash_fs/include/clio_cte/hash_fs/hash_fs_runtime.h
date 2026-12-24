@@ -1712,14 +1712,19 @@ class Runtime : public clio::run::Container {
    */
   bool ServedHereLocked(const TableBlockSlot &slot);
   /**
-   * Test hook: while the file named by CLIO_TEST_HOLD_ROW_FILE exists, a row
-   * mutation on a stand-in waits before it loads the block, until the block's
-   * home is back. Unset: one cached getenv.
-   * @param dir packed directory id
-   * @param k block index
+   * Test hook: whether the file named by CLIO_TEST_STANDIN_FILE names this
+   * point. Unset: one cached getenv.
+   * @param point "row", "split", "repair", "size" or "rmdir"
    */
-  clio::run::TaskResume TestHoldRowMutation(clio::run::u64 dir,
-                                            clio::run::u32 k);
+  static bool TestPoint(const char *point);
+  /**
+   * Test hook: a stand-in waits here while TestPoint(point), at most 90 s;
+   * at "row" only until the home is back.
+   * @param point where this is
+   * @param natural container that serves this when every node is up
+   */
+  clio::run::TaskResume TestHoldStandIn(const char *point,
+                                        clio::run::u32 natural);
   /**
    * CallShard on a block's home. While nodes disagree about who that is
    * (kFsRedirect: nothing was done), it asks again, for a limited time.

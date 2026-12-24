@@ -1424,7 +1424,7 @@ print(json.dumps({'bad': bad}))
     [wall time, ms, errno name, name, 'create' or 'unlink'] per failure]. The
     names that should exist are kept for op_check_names, and so are those
     whose unlink said ENOENT: is the file gone, or was this node's view old?"""
-    made, errs, self.odd_names = {}, [], []
+    made, errs, self.odd_names, self.gone_names = {}, [], [], {}
     lock, stop_at = threading.Lock(), time.time() + secs
 
     def run(t):
@@ -1467,7 +1467,7 @@ print(json.dumps({'bad': bad}))
       with lock:
         if err != 'ENOENT':
           if not err:
-            made.pop(path)
+            self.gone_names[path] = [t0] + made.pop(path)[1:]
         else:
           self.odd_names.append([path, t0] + made.pop(path)[2:])
         if err:
@@ -1496,15 +1496,29 @@ print(json.dumps({'bad': bad}))
     self.made_names = made
     return [len(made), errs]
 
-  def op_check_names(self, dirs):
-    """Which names of the last op_make_names are missing or do not hold their
-    own name. Returns [path, what, wall time made, ms, fsynced] for each, and
-    the names whose unlink said ENOENT: [path, wall time, fsynced, listed]."""
+  def op_names_state(self):
+    """What op_check_names compares with, for a check on another node."""
+    return [self.made_names, self.odd_names, self.gone_names]
+
+  def op_check_names(self, dirs, state=None):
+    """Which names of the last op_make_names (or of `state`, the
+    op_names_state of another node) are missing or do not hold their own name,
+    or are still there although their unlink succeeded. Returns [path, what,
+    wall time made or removed, ms, fsynced] for each, and the names whose
+    unlink said ENOENT: [path, wall time, fsynced, listed]."""
+    made, odd_names, gone = state or self.op_names_state()
     have = {}
     for d in dirs:
       have[d] = set(os.listdir(d))
     bad = []
-    for path, (t0, ms, sync) in self.made_names.items():
+    for path, (t0, ms, sync) in gone.items():
+      d, name = os.path.split(path)
+      what = 'removed but listed' if name in have[d] else ''
+      if os.path.exists(path):
+        what += ' removed but can be opened'
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    for path, (t0, ms, sync) in made.items():
       d, name = os.path.split(path)
       what = '' if name in have[d] else 'not listed'
       try:
@@ -1516,8 +1530,29 @@ print(json.dumps({'bad': bad}))
       if what:
         bad.append([path, what.strip(), t0, ms, sync])
     odd = [o + [os.path.basename(o[0]) in have[os.path.dirname(o[0])]]
-           for o in self.odd_names]
+           for o in odd_names]
     return [bad, odd]
+
+  def op_truncate_many(self, paths, size, trunc):
+    """Truncate every path at once, one thread each: with open(O_TRUNC) if
+    trunc, else to `size`. Returns [path, errno name] per failure."""
+    errs = []
+
+    def one(p):
+      try:
+        if trunc:
+          os.close(os.open(p, os.O_WRONLY | os.O_TRUNC))
+        else:
+          os.truncate(p, size)
+      except OSError as e:
+        errs.append([p, errno_mod.errorcode.get(e.errno, str(e.errno))])
+
+    ths = [threading.Thread(target=one, args=(p,), daemon=True) for p in paths]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return errs
 
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.

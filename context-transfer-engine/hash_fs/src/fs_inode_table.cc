@@ -1772,17 +1772,25 @@ bool Runtime::ServedHereLocked(const TableBlockSlot &slot) {
          BlockHome(key.dir_, key.index_) == container_id_;
 }
 
-clio::run::TaskResume Runtime::TestHoldRowMutation(clio::run::u64 dir,
-                                                   clio::run::u32 k) {
+bool Runtime::TestPoint(const char *point) {
+  static const char *const path = std::getenv("CLIO_TEST_STANDIN_FILE");
+  if (path == nullptr || *path == '\0') return false;
+  std::ifstream in(path);
+  std::string named;
+  return in >> named && named == point;
+}
+
+clio::run::TaskResume Runtime::TestHoldStandIn(const char *point,
+                                               clio::run::u32 natural) {
   CLIO_TASK_BODY_BEGIN
-  static const char *const path = std::getenv("CLIO_TEST_HOLD_ROW_FILE");
-  if (path != nullptr && *path != '\0' &&
-      NaturalBlockOwner(dir, k) != container_id_) {
-    // Bounded, in case the file is forgotten.
+  if (natural != container_id_) {
     const clio::run::u64 t0 = SteadyMs();
-    while (SteadyMs() - t0 < 60000 && std::ifstream(path).is_open() &&
-           BlockHome(dir, k) == container_id_) {
-      CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
+    const bool until_home = std::string(point) == "row";
+    // Bounded, in case the file is forgotten.
+    while (SteadyMs() - t0 < 90000 && TestPoint(point) &&
+           !(until_home &&
+             clio::cte::core::ContainerNodeAlive(pool_id_, natural))) {
+      CLIO_CO_AWAIT(clio::run::yield(20000.0));
     }
   }
   CLIO_CO_RETURN;
@@ -1817,7 +1825,8 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
   RowEvlat *const evp = ev::On() ? &row_ev : nullptr;
   std::shared_ptr<TableBlockSlot> slot;
   int rc = 0;
-  CLIO_CO_AWAIT(TestHoldRowMutation(req.dir_id_, req.block_));
+  CLIO_CO_AWAIT(TestHoldStandIn(
+      "row", NaturalBlockOwner(req.dir_id_, req.block_)));
   const unsigned long long ev_l0 = ev::Now();
   CLIO_CO_AWAIT(LoadBlock(req.dir_id_, req.block_, slot, rc));
   ev::Span(ev::kFsRowLoad, ev_l0, ev::Now());
@@ -1932,9 +1941,16 @@ clio::run::TaskResume Runtime::SplitBlock(std::shared_ptr<TableBlockSlot> slot) 
   FsResp irr;
   CLIO_CO_AWAIT(CallShard(BlockHome(child.dir_, child.index_),
                           kTableInstall, ir, irr));
+  CLIO_CO_AWAIT(TestHoldStandIn(
+      "split", NaturalBlockOwner(child.dir_, child.index_ - (1u << d))));
   clio::run::u64 v = 0;
   {
     std::lock_guard<std::mutex> g(ns_mu_);
+    if (irr.rc_ == 0 && !ServedHereLocked(*slot)) {
+      // The home came back during the install and may have changed the block:
+      // written from here, our image would undo that (#1683).
+      irr.rc_ = kFsRedirect;
+    }
     if (irr.rc_ == 0) {
       InodeTableBlock &b = slot->blk_;
       TableDelta dl;
@@ -2008,6 +2024,7 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
       resp.rc_ = static_cast<clio::run::u32>(lrc);
       CLIO_CO_RETURN;
     }
+    CLIO_CO_AWAIT(TestHoldStandIn("repair", NaturalBlockOwner(req.dir_id_, 0)));
   }
   auto slot = std::make_shared<TableBlockSlot>();
   InodeTableBlock &b = slot->blk_;
@@ -2019,6 +2036,12 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
   slot->blob_image_due_ = true;
   {
     std::lock_guard<std::mutex> g(ns_mu_);
+    if (BlockHome(b.dir_, 0) != container_id_) {
+      // The home came back during the load and may have made the table, with
+      // names in it: an empty one from here would replace it (#1683).
+      resp.rc_ = kFsRedirect;
+      CLIO_CO_RETURN;
+    }
     blocks_[TableBlockKey{b.dir_, 0}] = slot;
   }
   int rc = 0;
