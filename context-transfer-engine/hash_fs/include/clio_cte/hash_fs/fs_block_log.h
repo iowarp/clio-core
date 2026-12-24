@@ -112,6 +112,10 @@ struct BlockBlobWrite {
   bool append_ = false;            ///< append the frame; else replace the blob
   std::string bytes_;              ///< the frame to write (empty: no write)
   clio::run::u64 expect_end_ = 0;  ///< append: the blob length it must land at
+  /** Set by a failed write that found no space for its bytes: nothing was
+   *  written, so the blob still holds what it held before. After any other
+   *  failure the blob may hold the old state or the new one. */
+  bool refused_ = false;
 };
 
 /**

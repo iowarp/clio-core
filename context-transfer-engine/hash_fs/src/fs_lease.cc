@@ -320,7 +320,8 @@ bool Runtime::AcksAfterRevokes(clio::run::u32 method,
     case Method::kShardOp: {
       const clio::run::u32 op = task.template Cast<ShardOpTask>()->op_;
       return op != kTableFetch && op != kShardInodeStat &&
-             op != kTableBgImage && op != kShardRenew &&
+             op != kTableBgImage && op != kTableBgFlush &&
+             op != kShardRenew &&
              op != kShardRenewTick && op != kShardPurgeDrain;
     }
     default:
