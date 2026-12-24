@@ -1634,10 +1634,9 @@ class TransactionLog {
    *
    * Without this, a record sits in the ofstream's userspace buffer (libstdc++
    * default ~a few KB) until it fills, something else calls Sync(), or the
-   * file is closed -- none of which a SIGKILL waits for. The periodic
-   * FlushMetadata task only Sync()s every flush_metadata_period_ms_ (default
-   * 5000 ms), so a crash between periods could lose every WAL record written
-   * since the last one, however long ago that data was actually acked to the
+   * file is closed -- none of which a SIGKILL waits for. Nothing syncs a WAL4
+   * shard periodically (Runtime::SyncWalForFlush), so a crash could lose
+   * every WAL record written since the last commit round, however long ago that data was actually acked to the
    * client via fsync(). flush() pushes the buffer out via write(2); the
    * bytes then survive THIS process dying (they are in the kernel page
    * cache), which is the durability contract callers of fsync()/close() are
