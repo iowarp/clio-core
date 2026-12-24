@@ -55,6 +55,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (NumContainers() > 1) {
     OpenHandoffLog();
     OpenOwnerLog();
+    OpenMissedLog();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -1126,7 +1127,7 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c) || CopyIsBehind(c, tag_id, blob_name)) continue;
+    if (!ContainerAlive(c) || missed_.Has(c, tag_id, blob_name)) continue;
     auto rs = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
