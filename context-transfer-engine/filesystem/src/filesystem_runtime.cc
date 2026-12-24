@@ -222,6 +222,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   {
     clio::cte::stream::StreamConfig sc;
     sc.next_pool_id_ = next_pool_id_;
+    sc.restore_ = is_restart_;  // else a private pool drops its log (#1698)
     if (!cfg.metadata_log_path_.empty()) {
       sc.log_path_ =
           ctp::ConfigParse::ExpandPath(cfg.metadata_log_path_) + ".stream";
