@@ -71,8 +71,9 @@ constexpr double kStoreBusyPollUs = 20.0;
  * CLIO_TEST_INODE_FLUSH_DELAY_FILE exists; its first line is
  * "<packed inode> <microseconds>". The file is read at most every 500 ms,
  * so an armed hook takes effect within that. Unset: one cached getenv.
+ * A negative number makes every store of the record fail instead (#1690).
  * @param packed the inode
- * @return the delay in microseconds (0 = none)
+ * @return the delay in microseconds (0 = none, < 0 = fail the store)
  */
 double InodeFlushDelayUs(clio::run::u64 packed) {
   static const char *path = [] {
@@ -95,7 +96,7 @@ double InodeFlushDelayUs(clio::run::u64 packed) {
     std::ifstream in(path);
     unsigned long long ino = 0;
     double us = 0.0;
-    if (in.is_open() && (in >> ino >> us) && us > 0.0) {
+    if (in.is_open() && (in >> ino >> us) && us != 0.0) {
       armed_ino = static_cast<clio::run::u64>(ino);
       armed_us = us;
     }
@@ -714,8 +715,12 @@ clio::run::TaskResume Runtime::FlushInodes(int *err, clio::run::u64 since) {
       if (store_delay_us > 0.0) {
         CLIO_CO_AWAIT(clio::run::yield(store_delay_us));  // test hook
       }
-      CLIO_CO_AWAIT(StoreAndPushInode(w.packed, w.rec, w.push, w.holders,
-                                      w.leases, src, &gone));
+      if (store_delay_us < 0.0) {
+        src = EIO;  // test hook
+      } else {
+        CLIO_CO_AWAIT(StoreAndPushInode(w.packed, w.rec, w.push, w.holders,
+                                        w.leases, src, &gone));
+      }
       std::lock_guard<std::mutex> g(meta_mu_);
       FinishInodeWorkLocked(w, src, gone, since, err, &failed);
     }

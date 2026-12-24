@@ -177,6 +177,13 @@ clio::run::TaskResume Runtime::TagXattr(
                                                        where)
                    : GetCoreClient()->AsyncTagDelXattr(tag, key, 0, where);
       CLIO_CO_AWAIT(f);
+      const clio::run::u32 crc = f->GetReturnCode();
+      if (crc == 0) continue;
+      HLOG(kWarning, "replication: copy of xattr {} of {}.{} on container {} "
+           "failed (rc {})", key, tag.major_, tag.minor_, c, crc);
+      // A holder lost meanwhile is a dead one (above). One that is alive and
+      // has no copy is not what the caller was promised.
+      if (!clio::cte::core::IsNodeLostRc(crc)) task->SetReturnCode(crc);
     }
   }
   CLIO_CO_RETURN;

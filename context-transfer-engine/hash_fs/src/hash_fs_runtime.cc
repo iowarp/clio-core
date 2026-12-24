@@ -1303,10 +1303,10 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
   }
   // Sieve-written files advance their logical size at close: the handle's
   // InodeState tracks the file across renames.
+  clio::run::u32 size_rc = 0;
   if (task->advance_size_ != 0) {
-    clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_, clio::cte::stream::StreamSizeOp::kMax,
-                             task->advance_size_, nullptr, nullptr, &rc));
+                             task->advance_size_, nullptr, nullptr, &size_rc));
   }
   t_size = SteadyMs();
   {
@@ -1330,6 +1330,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
            t_end - t_start, t_size - t_start, t_end - t_size, ferr);
     }
   }
+  if (ferr == 0 && size_rc != 0) ferr = EIO;
   task->return_code_ = static_cast<clio::run::u32>(ferr);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1708,7 +1709,9 @@ clio::run::TaskResume Runtime::WriteLocal(
                                     clio::cte::core::GetWallTimeNs());
     CLIO_CO_AWAIT(a);
     if (a->GetReturnCode() != 0 && rc == 0) {
-      rc = a->GetReturnCode() == ENOENT ? EBADF : EIO;
+      rc = a->GetReturnCode() == ENOENT   ? EBADF
+           : a->GetReturnCode() == ENOSPC ? ENOSPC
+                                          : EIO;
     }
     task->new_size_ = std::max(a->old_size_, end);
     if (rc == 0 && RefetchLostCopy(task->tag_)) {
@@ -1790,6 +1793,10 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   if (push) {
     int ferr = 0;
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    // The new size is not where a returning home looks: not a success.
+    if (ferr != 0 && task->GetReturnCode() == 0) {
+      task->return_code_ = static_cast<clio::run::u32>(ferr);
+    }
   }
   g_wstats.n.fetch_add(1);
   g_wstats.bytes.fetch_add(done);

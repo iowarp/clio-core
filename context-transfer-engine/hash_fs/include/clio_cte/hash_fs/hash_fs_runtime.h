@@ -2073,10 +2073,17 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume MergeAppends(clio::run::u64 id);
   /** Publish reservations whose origin never committed as holes. */
   clio::run::TaskResume ExpireAppendRanges();
-  /** Raise a file's size at this (its home) container after appends. */
+  /**
+   * Raise a file's size at this (its home) container after appends.
+   * @param tag_packed the file's packed id
+   * @param size the new size (a max)
+   * @param mtime_ns time of the append
+   * @param rc receives the size update's return code, if not null
+   */
   clio::run::TaskResume PublishAppendSize(clio::run::u64 tag_packed,
                                           clio::run::u64 size,
-                                          clio::run::u64 mtime_ns);
+                                          clio::run::u64 mtime_ns,
+                                          clio::run::u32 *rc = nullptr);
   /**
    * Delete, on THIS container only, the pages of every id in `req.str_`
    * (packed u64s). One such request per container replaces a cluster-wide

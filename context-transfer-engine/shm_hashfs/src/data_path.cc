@@ -180,7 +180,7 @@ int DataPath::Publish(u64 id) {
     }
   }
   u32 arc = 0;
-  bool sent = false;
+  bool recorded = false;
   if (have) {
     const core::TagId tag = hfs::FsUnpack(id);
     // Pages first: the size never reaches the home ahead of its bytes.
@@ -190,13 +190,15 @@ int DataPath::Publish(u64 id) {
       auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
       a.Wait();
       arc = a->GetReturnCode();
-      sent = true;
+      // Not recorded: it stays pending, or the next fsync finds nothing to
+      // publish and reports success for a size nobody has (#1690).
+      recorded = arc == 0 || arc == ENOENT;
     }
   }
   std::unique_lock<std::mutex> g(mu_);
   if (have) {
     auto it = pending_.find(id);
-    if (sent && it != pending_.end() && it->second.gen == p.gen) {
+    if (recorded && it != pending_.end() && it->second.gen == p.gen) {
       pending_.erase(it);
     }
     auto pit = publishing_.find(id);
@@ -218,7 +220,7 @@ int DataPath::Publish(u64 id) {
     return pit == publishing_.end() || *pit->second.begin() >= fence;
   });
   if (!have || arc == 0 || arc == ENOENT) return 0;  // ENOENT: file is gone
-  return EIO;
+  return arc == ENOSPC ? ENOSPC : EIO;
 }
 
 bool DataPath::HasPending(u64 id) {

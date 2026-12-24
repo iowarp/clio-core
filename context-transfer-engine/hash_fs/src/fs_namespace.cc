@@ -858,7 +858,8 @@ bool Runtime::AdvanceAppendFrontierLocked(AppendRanges &r,
 
 clio::run::TaskResume Runtime::PublishAppendSize(clio::run::u64 tag_packed,
                                                  clio::run::u64 size,
-                                                 clio::run::u64 mtime_ns) {
+                                                 clio::run::u64 mtime_ns,
+                                                 clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   {
     // This container is the file's home: the ordinary size advance there
@@ -872,6 +873,7 @@ clio::run::TaskResume Runtime::PublishAppendSize(clio::run::u64 tag_packed,
       HLOG(kWarning, "filesystem: publishing appended size {} of inode {} "
            "failed (rc={})", size, tag_packed, f->GetReturnCode());
     }
+    if (rc != nullptr) *rc = f->GetReturnCode();
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -969,11 +971,12 @@ clio::run::TaskResume Runtime::CommitRange(
             AdvanceAppendFrontierLocked(it->second, SteadyMs(), &frontier);
       }
     }
+    clio::run::u32 rc = 0;
     if (advanced) {
-      CLIO_CO_AWAIT(
-          PublishAppendSize(task->tag_packed_, frontier, task->mtime_ns_));
+      CLIO_CO_AWAIT(PublishAppendSize(task->tag_packed_, frontier,
+                                      task->mtime_ns_, &rc));
     }
-    task->return_code_ = 0;
+    task->return_code_ = rc;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
