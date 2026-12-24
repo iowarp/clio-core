@@ -278,16 +278,35 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::HomeMovedWait::AskAgain(const char *what, clio::run::u64 id) {
+  const clio::run::u64 now = SteadyMs();
+  if (since_ms_ == 0) {
+    since_ms_ = now;
+    what_ = what;
+    id_ = id;
+  }
+  return now - since_ms_ < kHomeMovedWaitMs;
+}
+
+Runtime::HomeMovedWait::~HomeMovedWait() {
+  if (since_ms_ == 0) return;
+  const clio::run::u64 ms = SteadyMs() - since_ms_;
+  if (ms < kHomeMovedLogMs) return;
+  HLOG(kWarning, "filesystem: nodes disagreed about the home of {} {} for {} "
+       "ms{}", what_, id_, ms,
+       ms >= kHomeMovedWaitMs ? "; the operation fails" : "");
+}
+
 clio::run::TaskResume Runtime::CallInodeOwner(clio::run::u32 op,
                                               const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  const clio::run::u64 t0 = SteadyMs();
+  HomeMovedWait moved;
   for (;;) {
     bool not_owner = false;
     CLIO_CO_AWAIT(CallShard(InodeOwner(req.id_), op, req, resp, nullptr,
                             &not_owner));
-    if (!not_owner || SteadyMs() - t0 >= kOwnerMovedWaitMs) break;
-    CLIO_CO_AWAIT(clio::run::yield(kOwnerMovedPollUs));
+    if (!not_owner || !moved.AskAgain("inode", req.id_)) break;
+    CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

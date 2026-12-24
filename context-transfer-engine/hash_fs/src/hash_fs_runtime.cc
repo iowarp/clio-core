@@ -2828,7 +2828,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     _xq.str_ = (namev);                                                       \
     _xq.str2_ = (valuev);                                                     \
     _xq.flags_ = (flagsv) & 0xFFu;                                            \
-    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeXattr, _xq, xr)); \
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeXattr, _xq, xr));                 \
   } while (0)
 
 clio::run::TaskResume Runtime::Setxattr(clio::run::shared_ptr<SetxattrTask> &task) {

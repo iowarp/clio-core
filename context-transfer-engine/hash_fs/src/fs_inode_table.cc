@@ -99,9 +99,6 @@ constexpr double kSlowBlockOpS = 10.0;
 constexpr int kHomeFailoverWaitS = 15;
 /** Pause between those attempts (us). */
 constexpr double kHomeFailoverPollUs = 250000.0;
-/** How often to look again for a home that moved, while nodes disagree about
- *  who it is (for at most kHomeFailoverWaitS). */
-constexpr double kHomeMovedPollUs = 20000.0;
 
 /** Encode a list of block indices. */
 std::string EncIndices(const std::vector<clio::run::u32> &v) {
@@ -408,6 +405,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
   rc = 0;
   out.reset();
   auto wait_t0 = std::chrono::steady_clock::now();
+  HomeMovedWait moved;
   double next_report_s = kSlowBlockOpS;
   if (NumContainers() > 1) {
     const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
@@ -534,9 +532,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       }
     }
     InstallLoadedBlock(key, slot, lrc, &out);
-    if (lrc == kFsRedirect &&
-        std::chrono::steady_clock::now() - wait_t0 <
-            std::chrono::seconds(kHomeFailoverWaitS)) {
+    if (lrc == kFsRedirect && moved.AskAgain("directory", dir)) {
       // The home and this node disagree about membership: each node notices
       // a returned one by its own probe, seconds apart (#1683).
       CLIO_CO_AWAIT(clio::run::yield(attempt < 50 ? 1000.0
@@ -1798,11 +1794,11 @@ clio::run::TaskResume Runtime::CallBlockHome(clio::run::u64 dir,
                                              clio::run::u32 op,
                                              const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  const clio::run::u64 t0 = SteadyMs();
+  HomeMovedWait moved;
   for (;;) {
     CLIO_CO_AWAIT(CallShard(BlockHome(dir, k), op, req, resp));
     if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) CLIO_CO_RETURN;
-    if (SteadyMs() - t0 >= kHomeFailoverWaitS * 1000) break;
+    if (!moved.AskAgain("directory", dir)) break;
     CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }
   resp.rc_ = EIO;
@@ -1839,6 +1835,9 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
         // The home came back during a wait above: this is a cached copy, or
         // a block no longer served here. A change made to it would be
         // acknowledged and never reach the home (#1683).
+        HLOG(kWarning, "filesystem: directory {} block {} moved to its home "
+             "{} while a change waited here; the change goes there",
+             req.dir_id_, req.block_, BlockHome(req.dir_id_, req.block_));
         rc = kFsRedirect;
       } else if (!BlockOwnsKey(slot->blk_, h)) {
         rc = kFsRedirect;  // it split: the caller re-walks
@@ -2639,11 +2638,8 @@ clio::run::TaskResume Runtime::ResolvePath(const std::string &path,
 clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
                                        FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  const clio::run::u64 t0 = SteadyMs();
-  // Both limits passed: nodes may disagree about a home for seconds.
-  for (int attempt = 0;
-       attempt < 200 || SteadyMs() - t0 < kHomeFailoverWaitS * 1000;
-       ++attempt) {
+  HomeMovedWait moved;
+  for (int attempt = 0, lost_calls = 0; lost_calls < 200; ++attempt) {
     std::shared_ptr<TableBlockSlot> slot;
     int rc = 0;
     CLIO_CO_AWAIT(WalkToBlock(req.dir_id_, KeyOf(req.leaf_), slot, rc));
@@ -2676,10 +2672,12 @@ clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
     // replicated CTE copy (#1263). Walk again rather than fail the lookup
     // in the ~10 s before the death is declared; bounded by this loop.
     if (lost) {
+      ++lost_calls;
       CLIO_CO_AWAIT(clio::run::yield(std::min(500000.0, 50000.0 * (attempt + 1))));
       continue;
     }
     if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) CLIO_CO_RETURN;
+    if (!moved.AskAgain("directory", req.dir_id_)) break;
     {
       // Our copy said the name was here and the home says it is not: drop
       // the copy (a push may still be on its way) and walk again.

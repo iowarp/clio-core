@@ -982,9 +982,31 @@ class Runtime : public clio::run::Container {
                                   const FsReq &req, FsResp &resp,
                                   bool *node_lost = nullptr,
                                   bool *not_owner = nullptr);
-  /** CallInodeOwner: how long, and how often, to ask for the owner. */
-  static constexpr clio::run::u64 kOwnerMovedWaitMs = 15000;
-  static constexpr double kOwnerMovedPollUs = 20000.0;
+  /** How long to ask again while nodes disagree about who a home is, and how
+   *  often. They agree once each has noticed, by its own probe, that a node
+   *  died or came back. Counted from the first "not me", so the wait for a
+   *  slow home does not use it up. */
+  static constexpr clio::run::u64 kHomeMovedWaitMs = 30000;
+  static constexpr double kHomeMovedPollUs = 20000.0;
+  static constexpr clio::run::u64 kHomeMovedLogMs = 500;  ///< log if longer
+  /** One operation's search for a home that moved. Logs a long one when it
+   *  ends. */
+  struct HomeMovedWait {
+    /**
+     * Called for every "not me".
+     * @param what "inode" or "directory", for the log
+     * @param id its packed id
+     * @return whether to ask again
+     */
+    bool AskAgain(const char *what, clio::run::u64 id);
+    HomeMovedWait() = default;
+    HomeMovedWait(const HomeMovedWait &) = delete;
+    HomeMovedWait &operator=(const HomeMovedWait &) = delete;
+    ~HomeMovedWait();
+    clio::run::u64 since_ms_ = 0;  ///< first "not me" (steady ms; 0: none)
+    const char *what_ = "";
+    clio::run::u64 id_ = 0;
+  };
   /**
    * CallShard on the owner of inode req.id_. While nodes disagree about who
    * that is (nothing was done), it asks again, for a limited time.
