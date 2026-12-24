@@ -284,7 +284,9 @@ clio::run::TaskResume Runtime::InodeDiscard(const FsReq &req) {
       handles_.erase(it);
     }
   }
-  CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  if ((req.flags_ & kDiscardKeepRecord) == 0) {
+    CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(req.id_)));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -362,11 +364,23 @@ static void TraceInodeRec(const char *what, clio::run::u64 packed,
        ok ? "" : " (undecodable)");
 }
 
+/** Test hook (#1693): while the file named by CLIO_TEST_INODE_STORE_FAIL_FILE
+ *  exists, no inode record is stored. Unset: one cached getenv.
+ *  @return true if armed */
+static bool InodeStoreFailArmed() {
+  static const char *path = std::getenv("CLIO_TEST_INODE_STORE_FAIL_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
+
 clio::run::TaskResume Runtime::StoreInodeRecPrimary(clio::run::u64 packed,
                                                     const std::string &rec,
                                                     int &rc) {
   CLIO_TASK_BODY_BEGIN
   TraceInodeRec("store", packed, rec, container_id_);
+  if (InodeStoreFailArmed()) {
+    rc = EIO;
+    CLIO_CO_RETURN;
+  }
   {
     bool ready = false;
     CLIO_CO_AWAIT(AwaitCteReady(ready));
