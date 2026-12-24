@@ -604,7 +604,8 @@ class Runtime : public clio::run::Container {
     /** What failed commits took back, oldest first: every operation whose
      *  change is in one of the ranges reports its error (#1588, #1671). */
     std::vector<FailedChanges> failed_;
-    /** How to take back each change after durable_version_, oldest first. A
+    /** How to take back each change that is not written yet, oldest first.
+     *  Readers do not get to see those (LookupRow, ServeBlockFetch). A
      *  change that must stay whatever its write does (the abort of a
      *  reservation, the restore of a leaving row) has no entry. */
     std::vector<RowUndo> undo_;
@@ -642,6 +643,11 @@ class Runtime : public clio::run::Container {
      *  later reply to it, until a push delivers them, the holder reports a
      *  version past them (FsReq::have_) or it fetches the block again. */
     std::map<clio::run::u32, std::vector<TableDelta>> owed_;
+    /** Home: holders whose last fetch left out changes that were not written
+     *  yet -> the newest version it left out. Until a commit reaches it they
+     *  are pushed their own changes too: the replies to those are for the
+     *  copy they had before that fetch (reg_). */
+    std::map<clio::run::u32, clio::run::u64> behind_;
     /** Home: who the changes in unpushed_ came from (kBatchLocal,
      *  kBatchMixed or a requesting container + 1; see MergeBatchSource). */
     clio::run::u32 batch_from_ = kBatchLocal;
@@ -1462,7 +1468,8 @@ class Runtime : public clio::run::Container {
                                            int &wrc, bool ev_timed = false);
   /**
    * Home side of a fetch: register the caller as a holder and return the
-   * block (req.dir_id_, req.block_; req.a_ = the caller's container).
+   * block as it is written (req.dir_id_, req.block_; req.a_ = the caller's
+   * container; req.b_ = the version it has, or 0).
    */
   clio::run::TaskResume ServeBlockFetch(const FsReq &req, FsResp &resp);
   /**
@@ -1621,6 +1628,18 @@ class Runtime : public clio::run::Container {
    */
   static void KeepUndoLocked(TableBlockSlot &slot, clio::run::u64 version,
                              RowUndo undo);
+  /**
+   * Forget how to take back the changes that are written now (ns_mu_ held).
+   * @param slot the home block
+   * @param version the newest version written
+   */
+  static void DropUndoLocked(TableBlockSlot &slot, clio::run::u64 version);
+  /**
+   * Take one change back in a block; its version stays.
+   * @param u the change's undo entry
+   * @param b the block, as the change left it
+   */
+  static void ApplyUndo(const RowUndo &u, InodeTableBlock *b);
   /**
    * Take back every change that is not durable yet, the newest first, and
    * record that as one more change (ns_mu_ held). Changes made after the
@@ -1988,7 +2007,9 @@ class Runtime : public clio::run::Container {
                                     std::shared_ptr<TableBlockSlot> &slot, int &rc,
                                     clio::run::u64 *lease = nullptr);
   /**
-   * Look up a name of `dir` through the cache.
+   * Look up a name of `dir` through the cache. At the block's home this
+   * waits until a change of the name is written, so that nobody acts on one
+   * that is taken back.
    * @param dir packed directory id
    * @param name the name, as spelled (any spelling of it is found)
    * @param out receives the row
@@ -2158,10 +2179,12 @@ class Runtime : public clio::run::Container {
    * @param owner the container CreateOpenAtOwner asked
    * @param id the inode
    * @param handle the handle it returned
+   * @param keep_record close the handle only: the inode may have a name
    */
   clio::run::TaskResume DiscardAtOwner(clio::run::u32 owner,
                                        clio::cte::core::TagId id,
-                                       clio::run::u64 handle);
+                                       clio::run::u64 handle,
+                                       bool keep_record = false);
   /**
    * The root directory's record, created by its home the first time the
    * volume is used: it carries the volume's flags (kVolume*) from then on.
