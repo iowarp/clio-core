@@ -501,6 +501,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * first N popped ranges have landed" (the SyncTag barrier depends on it).
    */
   clio::run::TaskResume LandOldest();
+  /** Test hook: wait while the file CLIO_TEST_HOLD_SHM_LAND_FILE names exists,
+   *  as if the drive had stopped answering with batches in flight. */
+  clio::run::TaskResume TestHoldLand();
   /** True when a record of `recs` names a slot an in-flight batch carries. */
   bool ConflictsInflight(const std::vector<FlushRecord> &recs) const;
   /** Descriptors of one home group. */

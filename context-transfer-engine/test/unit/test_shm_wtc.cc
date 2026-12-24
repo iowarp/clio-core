@@ -83,6 +83,18 @@ static std::string DataDir() {
   return (d && *d) ? d : ".";
 }
 
+/** While this file exists no flush of the cache lands (a stalled drive). */
+static std::string HoldFile() { return DataDir() + "/shm_wtc_hold_land"; }
+
+/** Stalls the drive below the cache for as long as it lives. */
+class StalledDrive {
+ public:
+  StalledDrive() { std::ofstream(HoldFile()) << "1"; }
+  ~StalledDrive() { Resume(); }
+  /** Let the held flushes land. */
+  void Resume() { fs::remove(HoldFile()); }
+};
+
 /** Brings up a runtime with a RAM core pool and the cache over it. */
 class WtcFixture {
  public:
@@ -97,6 +109,8 @@ class WtcFixture {
     WriteConfig();
     ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", config_path_.c_str(), 1);
     ctp::SystemInfo::Setenv("CLIO_RESTART_LOG", restart_log_path_.c_str(), 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_HOLD_SHM_LAND_FILE",
+                            HoldFile().c_str(), 1);
     bool ok = clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true);
     REQUIRE(ok);
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -196,7 +210,8 @@ static void CreateCache(const clio::run::PoolId &id, const std::string &name,
                         const clio::run::PoolId &next =
                             clio::cte::core::kCtePoolId,
                         clio::run::u64 flush_batch_bytes = 0,
-                        clio::run::u32 max_blobs = 4096) {
+                        clio::run::u32 max_blobs = 4096,
+                        clio::run::u32 nospace_wait_ms = kTestNoSpaceWaitMs) {
   clio::cte::shm_wtc::Client admin;
   clio::cte::shm_wtc::WtcConfig params;
   params.md_only_ = md_only;
@@ -208,7 +223,7 @@ static void CreateCache(const clio::run::PoolId &id, const std::string &name,
   params.capacity_ = capacity;
   params.max_blobs_ = max_blobs;
   params.log_depth_ = 4096;
-  params.nospace_wait_ms_ = kTestNoSpaceWaitMs;
+  params.nospace_wait_ms_ = nospace_wait_ms;
   if (flush_period_us > 0) params.flush_period_us_ = flush_period_us;
   if (flush_batch_bytes > 0) params.flush_batch_bytes_ = flush_batch_bytes;
   auto create = admin.AsyncCreate(clio::run::PoolQuery::Local(), name, id,
@@ -1038,6 +1053,93 @@ TEST_CASE("ShmWtc - a full cache of clean blobs in a large table takes a put "
   REQUIRE(st->put_full_buf_.load() == refused0);
   for (int i = 0; i < 32; ++i) {
     REQUIRE(CoreRead(tag, "n" + std::to_string(i), 0, v.size()) == v);
+  }
+}
+
+/**
+ * Put 1 MiB blobs named `prefix`0.. one after the other.
+ * @param io     client connected to the cache
+ * @param tag    tag of the blobs
+ * @param prefix name prefix, also the payload's seed
+ * @param n      how many
+ * @param done   counts the puts that returned success
+ */
+static void PutMany(clio::cte::core::Client &io, const TagId &tag, char prefix,
+                    int n, std::atomic<int> *done) {
+  for (int i = 0; i < n; ++i) {
+    const std::string v = Payload(1 << 20, static_cast<char>(prefix + i));
+    if (io.PutBlob(tag, prefix + std::to_string(i), 0, v.size(), v.data()) ==
+        0) {
+      done->fetch_add(1);
+    }
+  }
+}
+
+TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
+          "[cte][shm_wtc][evict][stall]") {
+  // 24 MiB of puts into 16 MiB of data while nothing the flusher sends lands:
+  // every cached byte stays dirty, so later puts find no room.
+  WtcFixture fx;
+  constexpr int kPuts = 24;
+  const auto now = []() { return std::chrono::steady_clock::now(); };
+  const auto secs = [&now](std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(now() - t0).count();
+  };
+
+  SECTION("the drive never comes back: refused puts write around in time") {
+    const clio::run::PoolId pool(589, 0);
+    CreateCache(pool, "shm_wtc_stall", 128ull << 20, false, 16ull << 20, 0,
+                clio::cte::core::kCtePoolId, 0, 4096, 250);
+    clio::cte::core::Client io(pool);
+    Connect(io, pool);
+    TagId tag = MakeTag(io, "wtc_stall");
+    std::atomic<int> done{0};
+    StalledDrive stall;
+    const auto t0 = now();
+    std::thread w([&]() { PutMany(io, tag, 'a', kPuts, &done); });
+    while (done.load() < kPuts && secs(t0) < 60) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const int in_time = done.load();
+    const double took = secs(t0);
+    stall.Resume();
+    w.join();
+    INFO(in_time << " puts returned in " << took << " s");
+    REQUIRE(in_time == kPuts);
+    REQUIRE(WaitFlushed(io));
+    for (int i = 0; i < kPuts; ++i) {
+      REQUIRE(CoreRead(tag, "a" + std::to_string(i), 0, 1 << 20) ==
+              Payload(1 << 20, static_cast<char>('a' + i)));
+    }
+  }
+
+  SECTION("the drive comes back: waiting puts are taken at once") {
+    // This cache waits up to kTestNoSpaceWaitMs (60 s) for room, so a wake-up
+    // missed after the flush lands shows as a long wait.
+    const clio::run::PoolId pool(590, 0);
+    CreateCache(pool, "shm_wtc_unstall", 128ull << 20, false, 16ull << 20);
+    clio::cte::core::Client io(pool);
+    Connect(io, pool);
+    TagId tag = MakeTag(io, "wtc_unstall");
+    std::atomic<int> done{0};
+    StalledDrive stall;
+    std::thread w([&]() { PutMany(io, tag, 'A', kPuts, &done); });
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const int held = done.load();
+    stall.Resume();
+    const auto t1 = now();
+    w.join();
+    const double took = secs(t1);
+    INFO(held << " puts returned while stalled; the rest took " << took
+         << " s after it");
+    REQUIRE(held < kPuts);
+    REQUIRE(done.load() == kPuts);
+    REQUIRE(took < 20);
+    REQUIRE(WaitFlushed(io));
+    for (int i = 0; i < kPuts; ++i) {
+      REQUIRE(CoreRead(tag, "A" + std::to_string(i), 0, 1 << 20) ==
+              Payload(1 << 20, static_cast<char>('A' + i)));
+    }
   }
 }
 
