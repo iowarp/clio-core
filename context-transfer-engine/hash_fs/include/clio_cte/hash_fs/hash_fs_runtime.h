@@ -2073,10 +2073,17 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume MergeAppends(clio::run::u64 id);
   /** Publish reservations whose origin never committed as holes. */
   clio::run::TaskResume ExpireAppendRanges();
-  /** Raise a file's size at this (its home) container after appends. */
+  /**
+   * Raise a file's size at this (its home) container after appends.
+   * @param tag_packed the file's packed id
+   * @param size the new size (a max)
+   * @param mtime_ns time of the append
+   * @param rc receives the size update's return code, if not null
+   */
   clio::run::TaskResume PublishAppendSize(clio::run::u64 tag_packed,
                                           clio::run::u64 size,
-                                          clio::run::u64 mtime_ns);
+                                          clio::run::u64 mtime_ns,
+                                          clio::run::u32 *rc = nullptr);
   /**
    * Delete, on THIS container only, the pages of every id in `req.str_`
    * (packed u64s). One such request per container replaces a cluster-wide
@@ -2311,6 +2318,29 @@ class Runtime : public clio::run::Container {
   /** Most lapsed copies remembered for RefetchLostCopy. */
   static constexpr size_t kCopyLapsedMax = 4096;
   /**
+   * fsync of an inode this container serves: store its record, with every
+   * copy the replication chimod keeps, if a size raise or a write time was
+   * acknowledged without it, and sync the size log (#1690).
+   * @param packed the inode
+   * @param rc 0, or the errno of the store that failed
+   */
+  clio::run::TaskResume StoreDeferredRecord(clio::run::u64 packed, int &rc);
+  /**
+   * Whether this container just looked for an inode and it is gone: being
+   * removed, or without a record while this container serves it. False when
+   * another container serves it by now.
+   * @param packed the inode; EnsureInode returned no error for it
+   */
+  bool InodeIsGone(clio::run::u64 packed);
+  /**
+   * The size step of an fsync (AdvanceSizeTask::kSync): StoreDeferredRecord
+   * at the container that serves the inode, asked again if that changes
+   * meanwhile, since what a container stores after that is not looked at.
+   * @param task the task; its return code is set
+   */
+  clio::run::TaskResume SyncInodeSize(
+      clio::run::shared_ptr<AdvanceSizeTask> &task);
+  /**
    * Change a file's size at its stream (this container is its home).
    * @param tag file tag
    * @param op size operation
@@ -2410,9 +2440,12 @@ class Runtime : public clio::run::Container {
    *        record is another operation's change (one record stuck on a full
    *        store failed every unlink on its container, #1151, and one slow
    *        store made every Close queue behind it, #1149)
+   * @param only when not 0, the one inode to store, wait on and report: an
+   *        fsync must not fail for another file's record
    */
   clio::run::TaskResume FlushInodes(int *err = nullptr,
-                                    clio::run::u64 since = 0);
+                                    clio::run::u64 since = 0,
+                                    clio::run::u64 only = 0);
   /**
    * The current inode-dirty sequence number: every MarkInodeDirtyLocked
    * after this call stamps its inode with a larger one.

@@ -47,7 +47,8 @@
  *
  * Covered: file pages (several 1 MiB pages, through the shm cache), logical
  * size (a partial last page and a shrinking truncate), the namespace (a
- * rename), and a file never fsynced, which only a graceful stop must keep.
+ * rename), a file never fsynced, which only a graceful stop must keep, and a
+ * file cut and grown past a hole just before a kill or a power loss (#1692).
  */
 
 #include <fcntl.h>
@@ -93,6 +94,15 @@ constexpr const char *kRenameDst = "clio::/persist_renamed.bin";
 constexpr const char *kUnsynced = "clio::/persist_unsynced.bin";
 constexpr const char *kVisible = "clio::/persist_visible.bin";
 
+/** Cut files: fsynced at kCutWritten bytes, then cut to kCutKept and grown by
+ *  a write of kCutKept bytes at kCutTail, without an fsync. */
+constexpr int kCutFiles = 4;
+constexpr size_t kCutWritten = 256 * 1024;
+constexpr size_t kCutKept = 16 * 1024;
+constexpr size_t kCutTail = 320 * 1024;
+/** Env var: "1" when the cut files come back after a reboot, not a kill. */
+constexpr const char *kRebootEnv = "CLIO_PERSIST_REBOOT";
+
 /** Eviction cycle: directories and files per directory. */
 constexpr int kEvictDirs = 3;
 constexpr int kEvictFiles = 60;
@@ -132,9 +142,11 @@ fs::path WorkDir() {
 /**
  * Write the runtime config: the persistent-filesystem chain.
  * @param work working directory
+ * @param stream_pool list a stream pool for the filesystem to use; false: the
+ *        filesystem creates its own
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
   };
@@ -191,21 +203,23 @@ std::string WriteConfig(const fs::path &work) {
        "    next_pool_id: \"567.0\"\n"
        "    md_only: false\n"
        "    invalidate_on_flush: true\n"
-       "    capacity: \"64M\"\n"
-       "  - mod_name: clio_cte_stream\n"
-       "    pool_name: clio_cte_stream\n"
-       "    pool_query: local\n"
-       "    pool_id: \"565.0\"\n"
-       "    next_pool_id: \"568.0\"\n"
-       "    staging_pool_id: \"561.0\"\n"
-       "    log_path: \"" << p("cte_stream_log") << "\"\n"
-       ;
+       "    capacity: \"64M\"\n";
+  if (stream_pool) {
+    f << "  - mod_name: clio_cte_stream\n"
+         "    pool_name: clio_cte_stream\n"
+         "    pool_query: local\n"
+         "    pool_id: \"565.0\"\n"
+         "    next_pool_id: \"568.0\"\n"
+         "    staging_pool_id: \"561.0\"\n"
+         "    log_path: \"" << p("cte_stream_log") << "\"\n";
+  }
   f << "  - mod_name: clio_cte_hash_fs\n"
        "    pool_name: clio_cte_hash_fs\n"
        "    pool_query: local\n"
        "    pool_id: \"560.0\"\n"
        "    next_pool_id: \"568.0\"\n"
-       "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
+    << (stream_pool ? "    stream_pool_id: \"565.0\"\n" : "")
+    << "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
   return yaml;
 }
 
@@ -514,6 +528,83 @@ void VerifyPhase(clio::cte::hash_fs::Client *cfs) {
   }
 }
 
+/** Files of the private stream pool cycle, and their size. */
+constexpr int kSyncedFiles = 4;
+constexpr size_t kPrivateBytes = 256 * 1024;
+
+/**
+ * Child: write (or check) files that are fsynced one by one, so no later
+ * commit covers the last one's inode record.
+ * @param cfs the bound client
+ * @param verify check them instead of writing them
+ */
+void SyncedPhase(clio::cte::hash_fs::Client *cfs, bool verify) {
+  for (int i = 0; i < kSyncedFiles; ++i) {
+    const std::string path =
+        "clio::/persist_synced_" + std::to_string(i) + ".bin";
+    if (verify) {
+      CheckFile(cfs, path, Pattern(kPrivateBytes, 30 + i));
+    } else {
+      WriteFile(cfs, path, Pattern(kPrivateBytes, 30 + i), true);
+    }
+  }
+}
+
+/**
+ * Path of one cut file.
+ * @param i file number
+ * @return clio:: path
+ */
+std::string CutPath(int i) {
+  return "clio::/persist_cut_" + std::to_string(i) + ".bin";
+}
+
+/** Child: write and fsync every file, then cut and grow every file. */
+void CutPhase(clio::cte::hash_fs::Client *cfs) {
+  for (int i = 0; i < kCutFiles; ++i) {
+    WriteFile(cfs, CutPath(i), Pattern(kCutWritten, 10 + i), true);
+  }
+  for (int i = 0; i < kCutFiles; ++i) {
+    const int fd = cfs->OpenFd(CutPath(i), O_RDWR, 0);
+    REQUIRE(fd >= 0);
+    REQUIRE(cfs->FtruncateFd(fd, kCutKept) == 0);
+    const std::vector<char> tail = Pattern(kCutKept, 20 + i);
+    REQUIRE(cfs->PwriteFd(fd, tail.data(), tail.size(), kCutTail) ==
+            static_cast<FsSsize>(tail.size()));
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+}
+
+/**
+ * Child: no file shows what was cut. After a kill every size is the last one;
+ * after a reboot a file may also be back at its fsynced state, whole.
+ */
+void CutVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  const bool reboot = ctp::SystemInfo::Getenv(kRebootEnv) == "1";
+  int undone = 0;
+  for (int i = 0; i < kCutFiles; ++i) {
+    bool exists = false;
+    const clio::run::u64 size = SizeOf(cfs, CutPath(i), &exists);
+    std::cout << "  cut file " << i << ": " << size << " bytes" << std::endl;
+    REQUIRE(exists);
+    if (reboot && size == kCutWritten) {
+      CheckFile(cfs, CutPath(i), Pattern(kCutWritten, 10 + i));
+      ++undone;
+      continue;
+    }
+    REQUIRE(size == kCutTail + kCutKept);
+    const int fd = cfs->OpenFd(CutPath(i), O_RDONLY, 0);
+    REQUIRE(fd >= 0);
+    std::vector<char> hole(kCutTail - kCutKept, 1);
+    REQUIRE(cfs->PreadFd(fd, hole.data(), hole.size(), kCutKept) ==
+            static_cast<FsSsize>(hole.size()));
+    REQUIRE(std::all_of(hole.begin(), hole.end(),
+                        [](char c) { return c == 0; }));
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+  std::cout << "  " << undone << " cut(s) undone" << std::endl;
+}
+
 /**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
@@ -576,6 +667,14 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "synced_write") {
+    SyncedPhase(cfs, false);
+  } else if (phase == "synced_verify") {
+    SyncedPhase(cfs, true);
+  } else if (phase == "cut") {
+    CutPhase(cfs);
+  } else if (phase == "cut_verify") {
+    CutVerifyPhase(cfs);
   } else if (phase == "evict_write") {
     EvictWritePhase(cfs);
   } else if (phase == "evict_verify") {
@@ -684,6 +783,88 @@ void RunEvictCycle() {
   fs::remove_all(work);
 }
 
+/**
+ * Driver: this config names no stream pool, so the filesystem creates its
+ * own. Its size log must come back with the filesystem (#1698): fsync files,
+ * kill the runtime and start it as after a reboot (a new boot id), when the
+ * core drops what no commit covers and the log is the only record of a size.
+ */
+void RunPrivateStreamCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF",
+                          WriteConfig(work, /*stream_pool=*/false), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  for (const bool verify : {false, true}) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", verify ? "boot-2" : "boot-1",
+                            1);
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / (verify ? "runtime_2.log" : "runtime_1.log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE((verify ? server.Start(kPort, "127.0.0.1", false, false,
+                                   /*recover=*/true)
+                    : server.Start(kPort)));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(verify ? "synced_verify" : "synced_write", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  fs::remove_all(work);
+}
+
+TEST_CASE("cfs persistent config: a private stream pool keeps its size log",
+          "[cfs][persist][private]") {
+  RunPrivateStreamCycle();
+}
+
+/**
+ * Driver: files are cut and grown past a hole without an fsync, the runtime
+ * is killed and restarted, twice in a row.
+ * @param reboot restart as after a reboot (a new boot id): the core then
+ *        drops what no commit covers
+ */
+void RunCutCycle(bool reboot) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kRebootEnv, reboot ? "1" : "0", 1);
+  // Starts 1 and 2 verify; 2 is on the same boot as 1, whose choice of the
+  // sizes must have been logged.
+  for (int start = 0; start < 3; ++start) {
+    if (start < 2) {
+      ctp::SystemInfo::Setenv(
+          "CLIO_TEST_BOOT_ID", reboot && start == 1 ? "boot-2" : "boot-1", 1);
+    }
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / ("runtime_" + std::to_string(start) + ".log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    if (start == 0) {
+      REQUIRE(server.Start(kPort));
+    } else {
+      REQUIRE(server.Start(kPort, "127.0.0.1", false, false,
+                           /*recover=*/true));
+    }
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(start == 0 ? "cut" : "cut_verify", work) == 0);
+    server.Kill();
+  }
+  for (const char *v :
+       {"CLIO_TEST_SERVER_LOG", "CLIO_TEST_BOOT_ID", kRebootEnv}) {
+    ctp::SystemInfo::Unsetenv(v);
+  }
+  fs::remove_all(work);
+}
+
 TEST_CASE("cfs persistent config: files survive a graceful stop",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/true);
@@ -692,6 +873,16 @@ TEST_CASE("cfs persistent config: files survive a graceful stop",
 TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/false);
+}
+
+TEST_CASE("cfs persistent config: a cut and grown file after a runtime crash",
+          "[cfs][persist][cut]") {
+  RunCutCycle(/*reboot=*/false);
+}
+
+TEST_CASE("cfs persistent config: a cut and grown file after a reboot",
+          "[cfs][persist][cut]") {
+  RunCutCycle(/*reboot=*/true);
 }
 
 TEST_CASE("hash_fs home cache: evicted blocks and inodes reload and survive a crash",
