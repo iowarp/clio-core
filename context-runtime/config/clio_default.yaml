@@ -103,6 +103,15 @@ runtime:
                                        # and reply that reaches a parked worker. A worker
                                        # with a task awaiting a reply never parks.
                                        # Env override: CLIO_FIRST_BUSY_WAIT_US.
+  idle_spin: auto                      # auto | on | off. Whether idle workers poll at
+                                       # all (first_busy_wait, and while a task awaits a
+                                       # reply). auto spins only when the CPUs this process
+                                       # may use (its affinity mask) outnumber the workers
+                                       # (num_threads, which includes the network worker,
+                                       # plus any elastic ones); otherwise workers park at once,
+                                       # since spinning pollers delay the thread that has
+                                       # the work (a 2-CPU box: 3.5x slower round trips).
+                                       # Env override: CLIO_IDLE_SPIN (#1652).
   # max_sleep: 50000                   # Longest a parked worker sleeps before
   #                                    # re-polling its lanes (us, default 50 ms):
   #                                    # the bound on a missed wakeup.
