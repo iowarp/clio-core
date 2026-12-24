@@ -7,7 +7,7 @@ from cluster import sh
 from placement import MiB, page_owner
 from suite import test
 from tests_fault import _log_size, inode_home
-from tests_replcache import _ino, _start_node
+from tests_replcache import _ino, _start_node, _stop_node
 
 _KB64 = 64 * 1024
 
@@ -479,15 +479,39 @@ def _page_reads(ctx, i, path, size, seed):
   return out
 
 
-@test('one_link_second_copy', 'fault', min_nodes=4, redeploy_after=True,
-      timeout=1200, needs_replication=True)
-def t_link_second_copy(ctx):
-  """While the link between a node and the one that keeps its copies is down, a
-  healthy node writes and fsyncs files. A minute after the link is back the
-  first of the two is killed: is everything still there? Files written before
-  the break are the control."""
-  cl, n, owner, holder, size = ctx.cl, len(ctx.hosts), 1, 2, 4 * MiB
-  files, refused = [], {}
+def _tally(ctx, i, files, where, size, owner):
+  """Node i reads all `files`, none of which it has opened before.
+  @param files [(when written, path, seed)]
+  @param where {path: (inode number, its home)}
+  @return ({'<when>, <home or page on the owner?>': 'bad/all pages'}, first
+  bad ones)"""
+  n, tally, bad = len(ctx.hosts), {}, []
+  for when, path, seed in files:
+    ino, home = where[path]
+    got = _page_reads(ctx, i, path, size, seed)
+    for p in range(size // MiB):
+      what = got if isinstance(got, str) else got[p]
+      kind = ('homed on it' if home == owner else
+              'its page' if page_owner(ino, p, n) == owner else 'other')
+      t = tally.setdefault(f'{when}, {kind}', [0, 0])
+      t[1] += 1
+      if what != 'ok':
+        t[0] += 1
+        bad.append((when, path.rsplit('/', 2)[1], f'page{p}', kind, what[:40]))
+  return {k: f'{a}/{b}' for k, (a, b) in tally.items()}, bad
+
+
+def _second_copy(ctx, link, empty=False, restart=False):
+  """The node that keeps another one's copies is out of its reach (link), or
+  down, while a healthy node writes and fsyncs files. A minute after it is back
+  the first of the two is killed: is everything still there? And once that one
+  is back too? Files written before the outage are the control.
+
+  @param link cut the link between the two; False kills the copies' node
+  @param empty the killed node comes back with an empty disk
+  @param restart the owner restarts while the copies' node is away"""
+  cl, owner, holder, size = ctx.cl, 1, 2, 4 * MiB
+  oh, files, refused = ctx.hosts[owner], [], {}
 
   def write(when, count):
     """Node 0 creates, writes and fsyncs `count` files."""
@@ -504,39 +528,66 @@ def t_link_second_copy(ctx):
 
   write('before', 16)
   time.sleep(10)
-  cl.partition(ctx.hosts[owner], [holder])
-  cl.partition(ctx.hosts[holder], [owner])
   t0 = time.time()
   try:
+    if link:
+      _break_links(ctx, [(owner, holder)])
+    else:
+      _stop_node(ctx, holder)
     write('early', 16)
-    ctx.metrics['early_done_s'] = round(time.time() - t0, 1)
     time.sleep(max(0, t0 + 20 - time.time()))
     write('late', 16)
-    ctx.metrics['link_down_s'] = round(time.time() - t0, 1)
+    if restart:
+      _stop_node(ctx, owner)
+      _start_node(ctx, owner)
+      time.sleep(10)
+    ctx.metrics['outage_s'] = round(time.time() - t0, 1)
   finally:
     for h in ctx.hosts:
       cl.heal(h)
+  if not link:
+    _start_node(ctx, holder)
   time.sleep(60)
   where = {p: (_ino(ctx, 0, p), inode_home(ctx, 0, p)) for _, p, _ in files}
-  cl.kill_fuse(ctx.hosts[owner])
-  cl.kill_runtime(ctx.hosts[owner])
+  _stop_node(ctx, owner)
+  if empty:
+    cl.wipe(oh)
   time.sleep(45)
-  tally, bad = {}, []
-  for when, path, seed in files:
-    ino, home = where[path]
-    got = _page_reads(ctx, 3, path, size, seed)  # never opened there before
-    for p in range(size // MiB):
-      what = got if isinstance(got, str) else got[p]
-      own = page_owner(ino, p, n) == owner
-      key = f'{when}, {"its" if own else "other"} pages'
-      t = tally.setdefault(key, [0, 0])
-      t[1] += 1
-      if what != 'ok':
-        t[0] += 1
-        bad.append((when, path.rsplit('/', 2)[1], f'page{p}', f'home{home}',
-                    f'owner{page_owner(ino, p, n)}', what))
-  ctx.metrics['refused'] = refused
-  ctx.metrics['lost_of'] = {k: f'{a}/{b}' for k, (a, b) in tally.items()}
-  ctx.metrics['first_bad'] = bad[:6]
-  ctx.check(not bad, f'{len(bad)} fsynced pages gone after the owner died: '
-                     f'{bad[:4]}')
+  gone, bad = _tally(ctx, 3, files, where, size, owner)
+  _start_node(ctx, owner)
+  time.sleep(30)
+  back, bad2 = _tally(ctx, owner, files, where, size, owner)
+  ctx.metrics.update({'refused': refused, 'bad_while_owner_down': gone,
+                      'bad_with_owner_back': back})
+  ctx.check(not bad and not bad2,
+            f'{len(bad)} fsynced pages missing while the owner was down '
+            f'{bad[:3]}, {len(bad2)} once it was back {bad2[:3]}')
+
+
+@test('one_link_second_copy', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_link_second_copy(ctx):
+  """The link to the copies' node was down; later the owner dies."""
+  _second_copy(ctx, link=True)
+
+
+@test('holder_down_second_copy', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_holder_down_second_copy(ctx):
+  """The copies' node was down; later the owner dies."""
+  _second_copy(ctx, link=False)
+
+
+@test('holder_down_owner_replaced', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_holder_down_owner_replaced(ctx):
+  """The copies' node was down; later the owner dies and loses its disk."""
+  _second_copy(ctx, link=False, empty=True)
+
+
+@test('holder_down_owner_restarts', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_holder_down_owner_restarts(ctx):
+  """The copies' node was down and the owner restarted meanwhile; later the
+  owner dies."""
+  _second_copy(ctx, link=False, restart=True)
