@@ -125,6 +125,7 @@ void EncResp(const Runtime::FsResp &r, std::string *out) {
   e.Str(r.deltas_);
   e.Str(r.opened_);
   e.U32(r.multi_writer_);
+  e.U32(r.unsure_);
 }
 
 /** Decode a response. @return false on a malformed buffer */
@@ -134,7 +135,7 @@ bool DecResp(const std::string &s, Runtime::FsResp *r) {
          d.U64(&r->old_id_) && d.U32(&r->old_type_) && d.U32(&r->created_) &&
          d.U64(&r->handle_) && Runtime::DecodeAttr(d, &r->attr_) && d.Str(&r->str_) &&
          d.U64(&r->reg_) && d.Str(&r->deltas_) && d.Str(&r->opened_) &&
-         d.U32(&r->multi_writer_);
+         d.U32(&r->multi_writer_) && d.U32(&r->unsure_);
 }
 
 }  // namespace
@@ -250,6 +251,7 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
     }
     resp = FsResp();
     resp.rc_ = EIO;
+    resp.unsure_ = 1;
   }
   {
     // A shard call that took seconds, and where it went (#1169: a stat
@@ -288,6 +290,8 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
     // above: membership changes and the home cache's budget.
     WatchMembership();
     EvictHomeItems();  // the home cache's budget (at most once a second)
+  } else if (task->op_ == kTableBgFlush) {
+    CLIO_CO_AWAIT(FlushOwedBlocks());
   } else if (!DecReq(task->req_.str(), &req)) {
     resp.rc_ = EINVAL;
   } else {
@@ -395,7 +399,10 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
     ev::Span(ev::kFsOpFlush, ev_f0, ev::Now());
     // The change could not be made durable (a full store): say so rather
     // than acknowledge it.
-    if (rc == 0 && ferr != 0) rc = ferr;
+    if (rc == 0 && ferr != 0) {
+      rc = ferr;
+      resp.unsure_ = 1;  // the operation itself was done
+    }
   }
   resp.rc_ = static_cast<clio::run::u32>(rc);
   CLIO_CO_RETURN;
