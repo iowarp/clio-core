@@ -81,7 +81,9 @@ def _tree(ctx, node, op, size):
       timeout=3600)
 def t_replace_all_disks(ctx):
   """Every node's disk is replaced, one node at a time, each back and running
-  for a while before the next: nothing fsynced may be lost (#1606)."""
+  for a while before the next: nothing fsynced may be lost (#1606). Nothing is
+  read before the last one is back (reading a file may repair it), unless
+  CLIO_SUITE_REPLACE_READ is set."""
   size, wait = (24, 10, 1), int(os.environ.get('CLIO_SUITE_REPLACE_WAIT_S', 30))
   _, bad, first = _tree(ctx, 0, 'make', size)
   ctx.check(not bad, f'making the files: {bad} {first}')
@@ -92,6 +94,8 @@ def t_replace_all_disks(ctx):
     time.sleep(30)
     _start_node(ctx, i)
     time.sleep(wait)
+    if i + 1 < len(ctx.hosts) and not os.environ.get('CLIO_SUITE_REPLACE_READ'):
+      continue
     for node in range(len(ctx.hosts)):
       n, bad, first = _tree(ctx, node, 'check', size)
       ctx.metrics[f'after_disk{i}_on_node{node}'] = bad or 'all ok'
