@@ -1668,6 +1668,34 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume RowMutation(clio::run::u32 op, const FsReq &req,
                                     FsResp &resp);
   /**
+   * Whether changes may be made to a block here: it is a home block, still
+   * the one in memory for its key, and this container is still its home. To
+   * be asked under the same lock as the change, after every wait (#1683).
+   * @param slot the block (ns_mu_ held)
+   */
+  bool ServedHereLocked(const TableBlockSlot &slot);
+  /**
+   * Test hook: while the file named by CLIO_TEST_HOLD_ROW_FILE exists, a row
+   * mutation on a stand-in waits before it loads the block, until the block's
+   * home is back. Unset: one cached getenv.
+   * @param dir packed directory id
+   * @param k block index
+   */
+  clio::run::TaskResume TestHoldRowMutation(clio::run::u64 dir,
+                                            clio::run::u32 k);
+  /**
+   * CallShard on a block's home. While nodes disagree about who that is
+   * (kFsRedirect: nothing was done), it asks again, for a limited time.
+   * @param dir packed directory id
+   * @param k block index
+   * @param op FsShardOp code
+   * @param req request
+   * @param resp filled with the response (EIO when it stays undecided)
+   */
+  clio::run::TaskResume CallBlockHome(clio::run::u64 dir, clio::run::u32 k,
+                                      clio::run::u32 op, const FsReq &req,
+                                      FsResp &resp);
+  /**
    * The row change of RowMutation (this container is the block's home),
    * without kInsCreateOpen's inode step.
    * @param op kTableInsert, kTableRemove or kTableRespell

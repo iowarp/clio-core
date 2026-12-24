@@ -443,7 +443,7 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
     r.dir_id_ = e.id_;
     r.flags_ = kCreateRepair;
     FsResp cr;
-    CLIO_CO_AWAIT(CallShard(BlockHome(e.id_, 0), kTableCreate, r, cr));
+    CLIO_CO_AWAIT(CallBlockHome(e.id_, 0, kTableCreate, r, cr));
     CLIO_CO_AWAIT(StatDir(e.id_, resp));
   }
   CLIO_CO_RETURN;
@@ -2125,7 +2125,7 @@ clio::run::TaskResume Runtime::Mkdir(clio::run::shared_ptr<MkdirTask> &task) {
   FsReq c;
   c.dir_id_ = rr.id_;
   FsResp cr;
-  CLIO_CO_AWAIT(CallShard(BlockHome(rr.id_, 0), kTableCreate, c, cr));
+  CLIO_CO_AWAIT(CallBlockHome(rr.id_, 0, kTableCreate, c, cr));
   // 3. Publish (or roll back) the reservation.
   r.id_ = rr.id_;
   r.type_ = kFsTypeDir;
