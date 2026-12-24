@@ -2772,7 +2772,23 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     // Emulated puts write no data and log no layout (#747), so their
     // replace-shrink logs none either.
     const BlobWalKey put_wal_key{tag_id, &blob_name};
-    CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, task->flags_, offset, size,
+    // #1619: a replace of persistent bytes writes fresh extents. Writing over
+    // the old ones in place left a durable record describing bytes no longer
+    // there whenever the new record was lost (power loss) or not yet logged
+    // (a kill mid-write). The put then runs as a plain write into the empty
+    // blob: no shrink record, no zero fill. Not with kCtePutInPlace: that
+    // writer does not need the old bytes.
+    const bool cow_replace = !task->context_.emulate_ &&
+                             (task->flags_ & kCtePutReplace) != 0 &&
+                             (task->flags_ & kCtePutInPlace) == 0 &&
+                             offset == 0 && size > 0 &&
+                             CowReplaceApplies(*blob_info_ptr);
+    if (cow_replace) {
+      CLIO_CO_AWAIT(BeginCowReplace(*blob_info_ptr));
+    }
+    const clio::run::u32 place_flags =
+        cow_replace ? (task->flags_ & ~kCtePutReplace) : task->flags_;
+    CLIO_CO_AWAIT(PlaceBlobBytes(*blob_info_ptr, place_flags, offset, size,
                                  blob_score,
                                  task->context_.min_persistence_level_,
                                  task->context_.preallocate_, alloc_result,
@@ -3000,6 +3016,11 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
              tag_id.major_, tag_id.minor_, blob_name, offset, size,
              BlockLayout(blob_info_ptr->blocks_));
       }
+    }
+    // The new layout is logged: the old extents may go (#1619). The hold
+    // keeps them from reuse until the WAL naming their successor is synced.
+    if (!blob_info_ptr->cow_old_blocks_.empty()) {
+      CLIO_CO_AWAIT(ReleaseCowOld(*blob_info_ptr));
     }
 
     // Under the write token, with the blocks placed and the size current:
@@ -11024,6 +11045,17 @@ clio::run::TaskResume Runtime::RollbackFailedPut(BlobInfo &blob_info,
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
+  // A failed copy-on-write replace (#1619): drop the fresh extents (nothing
+  // logged names them) and put the old layout back, bytes untouched.
+  if (!blob_info.cow_old_blocks_.empty()) {
+    clio::run::u32 free_rc = 0;
+    CLIO_CO_AWAIT(FreeAllBlobBlocks(blob_info, free_rc));
+    blob_info.blocks_ = std::move(blob_info.cow_old_blocks_);
+    blob_info.cow_old_blocks_.clear();
+    blob_info.RecomputeTotalSize();
+    blob_info.BumpPlacementGen();
+    CLIO_CO_RETURN;
+  }
   // Only a put that GREW the blob can be undone: the bytes past old_size were
   // never acknowledged, so dropping them restores exactly the last committed
   // state. A failed overwrite of [0, old_size) cannot be rolled back -- those
@@ -12140,6 +12172,70 @@ bool Runtime::WalStoreHasWal3Shard() const {
             return magic == TransactionLog::kWalMagicV3 ||
                    magic == TransactionLog::kWalMagicV2;
           }).empty();
+}
+
+bool Runtime::CowReplaceApplies(const BlobInfo &blob_info) {
+  // Test hook, the control of the crash tests: CLIO_TEST_NO_COW_REPLACE
+  // replaces in place, as before #1619.
+  static const bool cow_on =
+      ctp::SystemInfo::Getenv("CLIO_TEST_NO_COW_REPLACE").empty();
+  if (!cow_on) return false;
+  // Nothing durable describes this blob's bytes: in place is safe.
+  if (blob_info.blocks_.empty() || blob_txn_logs_.empty() || IsVolatileCore()) {
+    return false;
+  }
+  // Any block that survives a restart takes the copy-on-write path, even in
+  // a blob that also has blocks on a volatile tier: those are freed at once
+  // by DropBlocks, the durable ones through the hold.
+  clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+  for (const auto &blk : blob_info.blocks_) {
+    const TargetInfo *target =
+        registered_targets_.find(blk.bdev_client_.pool_id_);
+    if (target == nullptr || target->persistence_level_ !=
+                                 clio::run::bdev::PersistenceLevel::kVolatile) {
+      return true;
+    }
+  }
+  return false;
+}
+
+clio::run::TaskResume Runtime::BeginCowReplace(BlobInfo &blob_info) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    // Readers snapshot blocks_ under a pin: none may hold one while the
+    // layout is swapped out from under it.
+    blob_info.BeginDrainReaders();
+    BlobReaderDrainGuard reader_drain_guard(&blob_info);
+    while (blob_info.HasReadPins()) {
+      CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+    }
+    blob_info.cow_old_blocks_ = std::move(blob_info.blocks_);
+    blob_info.blocks_.clear();
+    blob_info.total_size_cache_ = 0;
+    blob_info.BumpPlacementGen();  // #817: copies of the old layout are stale
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ReleaseCowOld(BlobInfo &blob_info) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    BlobInfo old;
+    old.blocks_ = std::move(blob_info.cow_old_blocks_);
+    blob_info.cow_old_blocks_.clear();
+    PoolBlocks plan;
+    CollectBlobBlocks(old, &plan);
+    CLIO_CO_AWAIT(FreeBlocksByPool(plan));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::FreeAllBlobBlocks(BlobInfo &blob_info,

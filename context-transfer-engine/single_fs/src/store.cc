@@ -148,11 +148,13 @@ int Store::ReadBlob(const core::TagId &tag, const std::string &name,
 }
 
 int Store::WriteBlob(const core::TagId &tag, const std::string &name,
-                     const std::string &bytes) {
+                     const std::string &bytes, bool in_place) {
   // Replace: the blob is exactly the new bytes (no old tail survives).
+  const clio::run::u32 flags =
+      core::kCtePutReplace | (in_place ? core::kCtePutInPlace : 0u);
   const clio::run::u32 rc =
       core_.PutBlob(tag, name, 0, bytes.size(), bytes.data(), -1.0f, nullptr,
-                    core::kCtePutReplace, PoolQuery::Local());
+                    flags, PoolQuery::Local());
   return CoreErrno(rc);
 }
 
@@ -191,7 +193,9 @@ int Store::ReadInode(u64 ino, InodeRec *in, u32 *slot) {
 int Store::WriteInode(const InodeRec &in, u32 slot) {
   std::string blob;
   EncodeInode(in, &blob);
-  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob);
+  // In place: the other slot stays valid until a superblock synced after this
+  // one moves W past it.
+  return WriteBlob(meta_, InodeName(in.attr.ino, slot), blob, true);
 }
 
 int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
@@ -213,7 +217,7 @@ int Store::ReadDirBlock(u64 dir, u64 block, DirBlockRec *b, u32 *slot) {
 int Store::WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot) {
   std::string blob;
   EncodeDirBlock(b, &blob);
-  return WriteBlob(meta_, BlockName(dir, block, slot), blob);
+  return WriteBlob(meta_, BlockName(dir, block, slot), blob, true);  // as above
 }
 
 void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
@@ -241,7 +245,9 @@ int Store::PutChunk(const Chunk &c) {
   h.last_seq_ = c.last_seq;
   std::string blob;
   fmt::EncodeChunk(h, c.payload, &blob);
-  return WriteBlob(journal_, fmt::ChunkName(c.no), blob);
+  // In place: a chunk number is written again only if its commit failed, so
+  // nobody was told that its records are durable.
+  return WriteBlob(journal_, fmt::ChunkName(c.no), blob, true);
 }
 
 int Store::ListChunks(std::vector<u64> *out) {
@@ -285,7 +291,8 @@ int Store::SetAsideChunk(u64 no, u64 gen) {
   int rc = ReadBlob(journal_, name, &blob);
   if (rc == EIO) return rc;
   if (rc == 0 && !blob.empty()) {
-    rc = WriteBlob(journal_, "lost." + std::to_string(gen) + "." + name, blob);
+    rc = WriteBlob(journal_, "lost." + std::to_string(gen) + "." + name, blob,
+                   /*in_place=*/false);
     if (rc != 0) return rc;
   }
   DeleteChunk(no);
@@ -348,7 +355,9 @@ int Store::IsBlank(bool *blank) {
 int Store::WriteSuper(const Super &s) {
   std::string blob;
   EncodeSuper(s, &blob);
-  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob);
+  // In place: this is the older of the two copies, and the other stays the
+  // one in use until this one is synced (Fs::CommitSuper).
+  return WriteBlob(meta_, "super." + std::to_string(s.gen % 2), blob, true);
 }
 
 int Store::DeleteKeys(std::vector<core::MultiDelKey> *keys) {

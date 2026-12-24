@@ -262,6 +262,112 @@ void PhaseKept() {
   REQUIRE(fitted >= static_cast<int>(kTierBytes / kBlobBytes) - 4);
 }
 
+/** Child: replace each old blob with half as many bytes of 0x55
+ *  (kCtePutReplace, the way hash_fs rewrites an inode-table block). Nothing
+ *  syncs the WAL. */
+void PhaseReplace() {
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes / 2);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x55, kBlobBytes / 2);
+  for (int i = 0; i < kOldBlobs; ++i) {
+    auto f = cte->AsyncPutBlob(io.Id(), OldName(i).c_str(), 0, kBlobBytes / 2,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(),
+                               clio::cte::core::kCtePutReplace);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/** Child: the replaces' records were lost, their data kept. Each old blob
+ *  must still read as its synced bytes, all 0x11, not the new bytes under
+ *  the old layout (#1619). */
+void PhaseReplaceLost() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    INFO("blob " << OldName(i));
+    REQUIRE(io.Holds(OldName(i), 0x11));
+  }
+}
+
+/** Child: fill the tier, then replace each old blob with a full blob of
+ *  0x66. A copy-on-write replace needs room for the new bytes: with none it
+ *  must fail cleanly and leave the old bytes, never corrupt them. */
+void PhaseReplaceFull() {
+  BlobIo io;
+  const int fitted = Fill(&io);
+  INFO("blobs put: " << fitted);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  int ok = 0;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    std::memset(buf.ptr_, 0x66, kBlobBytes);
+    auto f = cte->AsyncPutBlob(io.Id(), OldName(i).c_str(), 0, kBlobBytes,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(),
+                               clio::cte::core::kCtePutReplace);
+    f.Wait();
+    INFO("blob " << OldName(i) << " rc " << f->GetReturnCode());
+    const bool replaced = f->GetReturnCode() == 0;
+    ok += replaced ? 1 : 0;
+    REQUIRE(io.Holds(OldName(i), replaced ? 0x66 : 0x11));
+  }
+  std::printf("REPLACE-FULL replaced=%d of %d fitted=%d\n", ok, kOldBlobs,
+              fitted);
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  ipc->FreeBuffer(buf);
+}
+
+/** Child: fill the tier until not even 4 KiB fits, then replace each old blob
+ *  with as many bytes of 0x77 in place (kCtePutInPlace, as single_fs does).
+ *  That needs no free space, so every replace must succeed, and no other
+ *  blob may change. A put that lost the flag on its way is refused here. */
+void PhaseReplaceFullInPlace() {
+  BlobIo io;
+  const int fitted = Fill(&io);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kBlobBytes);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x77, kBlobBytes);
+  auto put = [&](const std::string &name, clio::run::u64 size,
+                 clio::run::u32 flags) {
+    auto f = cte->AsyncPutBlob(io.Id(), name.c_str(), 0, size,
+                               buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(), flags);
+    f.Wait();
+    return f->GetReturnCode();
+  };
+  int small = 0;
+  while (small < kOldBlobs * 1024 &&
+         put("small_" + std::to_string(small), 4096, 0) == 0) {
+    ++small;
+  }
+  // The control: without the flag there is no room for the new bytes.
+  REQUIRE(put(OldName(0), kBlobBytes, clio::cte::core::kCtePutReplace) != 0);
+  REQUIRE(io.Holds(OldName(0), 0x11));
+  for (int i = 0; i < kOldBlobs; ++i) {
+    INFO("blob " << OldName(i));
+    REQUIRE(put(OldName(i), kBlobBytes,
+                clio::cte::core::kCtePutReplace |
+                    clio::cte::core::kCtePutInPlace) == 0);
+    REQUIRE(io.Holds(OldName(i), 0x77));
+  }
+  std::printf("REPLACE-FULL-IN-PLACE fitted=%d small=%d\n", fitted, small);
+  for (int i = 0; i < fitted; ++i) {
+    REQUIRE(io.Holds("new_" + std::to_string(i), 0x22));
+  }
+  ipc->FreeBuffer(buf);
+}
+
 /** Child: write and delete many times the tier's capacity, several puts in
  *  flight, with no WAL sync but those the allocations ask for. */
 void PhaseChurn() {
@@ -669,7 +775,9 @@ void RunDeleteAndCrash(const std::string &phase, bool lose) {
   {
     clio::run::test::RuntimeServer server;
     StartDaemon(&server, work, /*recover=*/true);
-    const std::string lost = phase == "reuse" ? "lost_reuse" : "lost";
+    const std::string lost = phase == "reuse"     ? "lost_reuse"
+                             : phase == "replace" ? "replace_lost"
+                                                  : "lost";
     REQUIRE(RunPhase(lose ? lost : "kept", work) == 0);
     server.Kill();
   }
@@ -772,6 +880,10 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "shard_delete") PhaseShardDelete();
   if (phase == "shard_check") PhaseShardCheck();
   if (phase == "rate") PhaseRate();
+  if (phase == "replace") PhaseReplace();
+  if (phase == "replace_lost") PhaseReplaceLost();
+  if (phase == "replace_full") PhaseReplaceFull();
+  if (phase == "replace_full_in_place") PhaseReplaceFullInPlace();
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
@@ -792,6 +904,37 @@ TEST_CASE("extent hold: space of a lost delete is not reused before the crash",
 TEST_CASE("extent hold: blobs whose allocation record was lost are kept",
           "[extent_hold]") {
   RunLostAllocation();
+}
+
+TEST_CASE("extent hold: a replace whose record was lost leaves the old bytes",
+          "[extent_hold]") {
+  RunDeleteAndCrash("replace", /*lose=*/true);
+}
+
+TEST_CASE("extent hold: a replace on a full tier fails cleanly or succeeds",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("replace_full", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: an in-place replace works on a full tier",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("replace_full_in_place", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
 }
 
 TEST_CASE("extent hold: space freed before a crash is usable after it",
