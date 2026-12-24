@@ -128,10 +128,10 @@ void MissedList::Note(clio::run::u32 holder, const TagId &tag,
 }
 
 bool MissedList::Has(clio::run::u32 holder, const TagId &tag,
-                     const std::string &name) const {
+                     const std::string &name, bool xattr) const {
   std::lock_guard<std::mutex> g(mu_);
   if (due_.empty() && busy_.empty()) return false;
-  const std::string key = Key(tag, name, false);
+  const std::string key = Key(tag, name, xattr);
   return In(due_, holder, key) || In(busy_, holder, key);
 }
 
@@ -166,9 +166,14 @@ void MissedList::End(clio::run::u32 holder, const std::vector<Blob> &blobs,
   std::lock_guard<std::mutex> g(mu_);
   for (const Blob &b : blobs) {
     const std::string key = Key(b.tag_, b.name_, b.xattr_);
+    const bool listed = In(busy_, holder, key);
     Erase(&busy_, holder, key);
     if (!ok) {
-      due_[holder].try_emplace(key, b);
+      const bool added = due_[holder].try_emplace(key, b).second;
+      // From a refill (#1606): it was on no list before.
+      if (added && !listed) {
+        LogLocked(b.xattr_ ? kMissedXattr : kMissed, holder, b);
+      }
     } else if (!In(due_, holder, key)) {
       LogLocked(b.xattr_ ? kCaughtUpXattr : kCaughtUp, holder, b);
     }
@@ -215,6 +220,16 @@ bool MissedList::Sync() {
     if (broken_) return false;
   }
   return !log_.Unsynced() || log_.Sync();
+}
+
+size_t MissedList::Count(clio::run::u32 holder) const {
+  std::lock_guard<std::mutex> g(mu_);
+  auto d = due_.find(holder);
+  size_t n = d == due_.end() ? 0 : d->second.size();
+  auto b = busy_.find(holder);
+  if (b == busy_.end()) return n;
+  for (const auto &kv : b->second) n += In(due_, holder, kv.first) ? 0 : 1;
+  return n;
 }
 
 size_t MissedList::Size() const {

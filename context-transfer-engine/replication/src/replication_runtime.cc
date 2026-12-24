@@ -62,6 +62,13 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     sweep->SetPeriod(500.0, clio::run::kMilli);
     sweep->SetFlags(TASK_PERIODIC);
     ipc->Send(sweep);
+    if (config_.remote_copies_ > 0) {
+      auto refill = ipc->NewTask<RefillTask>(
+          clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
+      refill->SetPeriod(500.0, clio::run::kMilli);
+      refill->SetFlags(TASK_PERIODIC);
+      ipc->Send(refill);
+    }
     if (is_restart_) {
       // Pull what the successors changed while this node was down before
       // serving: otherwise it would answer with its stale copies.
@@ -140,6 +147,10 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   // NeedsReplicationFlushBarrier().
   if (task->query_ == "replicate_period_ms") {
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
+  }
+  // "copies": may this node, or its neighbour, lose its disk now (#1606)?
+  if (task->query_ == "copies") {
+    task->results_[container_id_] = CopiesStatus();
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -1111,7 +1122,7 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   }
   {
     std::lock_guard<std::mutex> lk(reconcile_mu_);
-    if (!reconciled_.insert(BlobKey(tag_id, blob_name)).second) {
+    if (reconciled_.count(BlobKey(tag_id, blob_name)) != 0) {
       CLIO_CO_RETURN;  // already compared since the restart
     }
   }
@@ -1140,6 +1151,12 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
          theirs);
     CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs));
     healed = true;
+  }
+  {
+    // Only now: a write that finds it here goes ahead, and on top of a blob
+    // that is not back yet it would leave a hole.
+    std::lock_guard<std::mutex> lk(reconcile_mu_);
+    reconciled_.insert(BlobKey(tag_id, blob_name));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

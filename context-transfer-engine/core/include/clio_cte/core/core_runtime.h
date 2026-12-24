@@ -961,7 +961,7 @@ private:
     std::mutex mu_;
     std::unordered_map<TagId, std::unordered_set<std::string>> tags_;
   };
-  static constexpr size_t kBlobIndexStripes = 64;
+  static constexpr size_t kBlobIndexStripes = kTagListBlobParts;
   std::array<BlobIndexStripe, kBlobIndexStripes> blob_index_;
 
   /**
@@ -1200,6 +1200,12 @@ private:
    * @return 0 or a kTagXattr*Rc
    */
   clio::run::u32 RunTagXattr(TagXattrTask &t);
+  /**
+   * One part of the list of tags this container holds (kTagXattrListTags).
+   * @param part up to kTagListBlobParts - 1: tags with blobs; then: with keys
+   * @return their packed ids, 8 bytes each
+   */
+  std::string PackedTagsHere(clio::run::u32 part);
   /**
    * Whether this container changed a key in place of its owner
    * (kTagXattrStandIn) and the owner has not replaced it since. Caller holds

@@ -94,6 +94,16 @@ clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
     return kTagXattrTooBigRc;
   }
   if (IsStandInMark(key)) return kTagXattrBadOpRc;
+  if (t.op_ == kTagXattrListTags) {
+    t.value_ = clio::run::priv::string(CLIO_PRIV_ALLOC,
+                                       PackedTagsHere(t.max_keys_));
+    t.found_ = t.max_keys_ < kTagListBlobParts ? 1 : 0;
+    return 0;
+  }
+  if (t.op_ == kTagXattrListBlobs) {
+    t.keys_ = BlobIndexNames(t.tag_id_);
+    return 0;
+  }
   std::lock_guard<std::mutex> g(tag_xattr_mu_);
   switch (t.op_) {
     case kTagXattrSet:
@@ -131,6 +141,24 @@ clio::run::u32 Runtime::RunTagXattr(TagXattrTask &t) {
     default:
       return kTagXattrBadOpRc;
   }
+}
+
+std::string Runtime::PackedTagsHere(clio::run::u32 part) {
+  std::string out;
+  auto add = [&out](clio::run::u64 packed) {
+    out.append(reinterpret_cast<const char *>(&packed), sizeof(packed));
+  };
+  if (part < kTagListBlobParts) {
+    auto &st = blob_index_[part];
+    std::lock_guard<std::mutex> g(st.mu_);
+    out.reserve(st.tags_.size() * sizeof(clio::run::u64));
+    for (const auto &kv : st.tags_) add(PackTag(kv.first));
+  } else if (part == kTagListBlobParts) {
+    std::lock_guard<std::mutex> g(tag_xattr_mu_);
+    out.reserve(tag_xattrs_.size() * sizeof(clio::run::u64));
+    for (const auto &kv : tag_xattrs_) add(kv.first);
+  }
+  return out;
 }
 
 bool Runtime::StandInMarkedLocked(const TagId &tag_id,

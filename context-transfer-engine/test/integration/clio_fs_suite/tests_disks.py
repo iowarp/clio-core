@@ -83,8 +83,10 @@ def t_replace_all_disks(ctx):
   """Every node's disk is replaced, one node at a time, each back and running
   for a while before the next: nothing fsynced may be lost (#1606). Nothing is
   read before the last one is back (reading a file may repair it), unless
-  CLIO_SUITE_REPLACE_READ is set."""
-  size, wait = (24, 10, 1), int(os.environ.get('CLIO_SUITE_REPLACE_WAIT_S', 30))
+  CLIO_SUITE_REPLACE_READ is set. Before the next disk the test waits for
+  `clio_run monitor` to say that all copies are complete; with
+  CLIO_SUITE_REPLACE_WAIT_S just that long, and files may be lost."""
+  size, wait = (24, 10, 1), os.environ.get('CLIO_SUITE_REPLACE_WAIT_S')
   _, bad, first = _tree(ctx, 0, 'make', size)
   ctx.check(not bad, f'making the files: {bad} {first}')
   lost = {}
@@ -93,7 +95,13 @@ def t_replace_all_disks(ctx):
     ctx.cl.wipe(h)
     time.sleep(30)
     _start_node(ctx, i)
-    time.sleep(wait)
+    if wait is not None:
+      time.sleep(float(wait))
+      ctx.metrics[f'status_after_disk{i}'] = ctx.cl.copies_status(h)
+    else:
+      took, st = ctx.cl.wait_copies(h, 600)
+      ctx.check(took is not None, f'copies not complete after disk {i}: {st}')
+      ctx.metrics[f'copies_complete_after_disk{i}_s'] = took
     if i + 1 < len(ctx.hosts) and not os.environ.get('CLIO_SUITE_REPLACE_READ'):
       continue
     for node in range(len(ctx.hosts)):

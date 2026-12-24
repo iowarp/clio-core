@@ -713,6 +713,14 @@ compose:
   #     meanwhile are handed back when it returns.
   # Every other core op is forwarded to next_pool_id untouched.
   #
+  # After a disk was replaced, the node gets its own blobs and the copies it
+  # kept for others back from its neighbours, in the background. Until that
+  # is done, losing another disk loses data. Ask, from any node:
+  #   clio_run monitor --once --query pool_stats://561.0:broadcast:copies
+  # and replace the next disk only when every container answers and says
+  # "complete":true. originals_left and left count what is still to be copied
+  # in the pass that is running; "waiting": its turn has not come yet.
+  #
   # NOT in the default compose: on one machine replication_factor 1 keeps no
   # extra copy, so the layer only adds per-write bookkeeping. Enable it for a
   # multi-node deployment: uncomment this entry and point the write-back

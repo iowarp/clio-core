@@ -45,6 +45,7 @@ GLOBAL_CROSS_CONST clio::run::u32 kReplicateSweep = 102;
 GLOBAL_CROSS_CONST clio::run::u32 kHandoffPull = 103;
 GLOBAL_CROSS_CONST clio::run::u32 kHandoffSweep = 104;
 GLOBAL_CROSS_CONST clio::run::u32 kHandoffPush = 105;
+GLOBAL_CROSS_CONST clio::run::u32 kRefill = 106;
 // Interposed core verbs mirrored to the remote copies.
 GLOBAL_CROSS_CONST clio::run::u32 kDelBlob = clio::cte::core::Method::kDelBlob;
 GLOBAL_CROSS_CONST clio::run::u32 kTruncateBlob =
@@ -54,7 +55,7 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncTag = clio::cte::core::Method::kSyncTag;
 // Tag xattr sets/deletes are copied to the remote copies' holders.
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattr = clio::cte::core::Method::kTagXattr;
 
-GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 106;
+GLOBAL_CROSS_CONST clio::run::u32 kMaxMethodId = 107;
 
 inline const std::vector<std::string>& GetMethodNames() {
   static const std::vector<std::string> names = [] {
@@ -72,6 +73,7 @@ inline const std::vector<std::string>& GetMethodNames() {
     v[kHandoffPull] = "HandoffPull";
     v[kHandoffSweep] = "HandoffSweep";
     v[kHandoffPush] = "HandoffPush";
+    v[kRefill] = "Refill";
     v[kDelBlob] = "DelBlob";
     v[kTruncateBlob] = "TruncateBlob";
     v[kSyncTag] = "SyncTag";

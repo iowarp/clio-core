@@ -12,6 +12,7 @@ add_clio_module_runtime(
     src/replication_remote.cc
     src/replication_handoff_log.cc
     src/replication_owed.cc
+    src/replication_refill.cc
     src/replication_changes.cc
     src/owed_blobs.cc
     src/missed_list.cc

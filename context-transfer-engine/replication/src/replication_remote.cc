@@ -155,6 +155,9 @@ clio::run::TaskResume Runtime::TagXattr(
   const TagId tag = task->tag_id_;
   const std::string key = task->key_.str();
   const std::string value = copied ? task->value_.str() : std::string();
+  HeldTokens held;
+  CLIO_CO_AWAIT(BeforeOwnerXattr(
+      tag, op == clio::cte::core::kTagXattrList ? std::string() : key, held));
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                               task.template Cast<clio::run::Task>()));
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
@@ -269,8 +272,10 @@ clio::run::TaskResume Runtime::CatchUpHolder(const MissedList::Work &work) {
     if (stored) done += static_cast<clio::run::u32>(good.size());
   }
   NoteRemirrorPass(holder, done, total);
-  HLOG(kInfo, "replication: re-copied {} of {} blob(s) and tag xattr(s) to "
-       "container {} that missed them while down", done, total, holder);
+  if (!refill_.pushing_) {  // that one logs its own sum
+    HLOG(kInfo, "replication: re-copied {} of {} blob(s) and tag xattr(s) to "
+         "container {} that missed them while down", done, total, holder);
+  }
   if (kept != 0) {
     // They stay listed. The owner takes the holder's record over, or puts
     // its own in place, when it next uses it; that change is mirrored.
@@ -604,6 +609,7 @@ clio::run::TaskResume Runtime::PutBlob(
       CLIO_CO_RETURN;
     }
   }
+  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name));
   HoldChange(tag, name, &hold);
   const SteadyNs began = written != 0 ? written : SteadyNow();
   CLIO_CO_AWAIT(PutBlobLocal(task));
@@ -665,6 +671,8 @@ clio::run::TaskResume Runtime::MultiPutBlob(
   // Some of this container's records may still be owed by a stand-in: one
   // by one, so PutBlob holds just those (#1564).
   if (owned > 0 && OwedRound()) all_here = false;
+  // Or be lost here, and to be brought back before a write (#1606).
+  if (owned > 0 && OriginalsMissing()) all_here = false;
   if (!all_here) {
     task->num_ok_ = 0;
     task->first_rc_ = 0;
@@ -787,6 +795,14 @@ clio::run::TaskResume Runtime::DelBlob(
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0) {
     HoldChange(tag, name, &hold);
   }
+  HeldTokens held;  // PullBlob must not bring it back meanwhile
+  if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
+      OriginalsMissing() && OwnerOf(tag, name) == container_id_) {
+    std::vector<std::string> keys{BlobKey(tag, name)};
+    CLIO_CO_AWAIT(LockBlobs(keys));
+    held.rt_ = this;
+    held.keys_ = keys;
+  }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kDelBlob,
                               task.template Cast<clio::run::Task>()));
@@ -861,6 +877,7 @@ clio::run::TaskResume Runtime::TruncateBlob(
       CLIO_CO_RETURN;
     }
   }
+  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name));  // no-op unless owned here
   HoldChange(tag, name, &hold);
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,

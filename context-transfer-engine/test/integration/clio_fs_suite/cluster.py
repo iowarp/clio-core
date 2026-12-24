@@ -767,6 +767,29 @@ compose:
       return False
     return True
 
+  def copies_status(self, host):
+    """What each container says about its copies (#1606).
+    @param host the node asked
+    @return {container: answer}, empty when nobody answered"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query pool_stats://561.0:broadcast:copies',
+             timeout=45).stdout
+    return {int(c): json.loads(a) for c, a in
+            re.findall(r'container (\d+): (\{.*\})', out)}
+
+  def wait_copies(self, host, timeout):
+    """Wait until every container says that its copies are complete.
+    @param host the node asked
+    @param timeout seconds
+    @return (seconds it took, or None; the last answer)"""
+    t0, st = time.time(), {}
+    while time.time() - t0 < timeout:
+      st = self.copies_status(host)
+      if len(st) == len(self.hosts) and all(s['complete'] for s in st.values()):
+        return round(time.time() - t0, 1), st
+      time.sleep(1)
+    return None, st
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""

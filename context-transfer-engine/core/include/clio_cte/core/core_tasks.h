@@ -6307,6 +6307,15 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrList = 3;
  *  value of key_ (kTagXattrAbsent: the owner has none). Refused, with
  *  kTagXattrChangedHereRc, for a key changed here with kTagXattrStandIn. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCatchUp = 4;
+/** TagXattrTask::op_: the tags this container holds something of, in parts.
+ *  max_keys_ is the part asked for: up to kTagListBlobParts - 1 those with
+ *  blobs, then those with keys. value_ is their packed ids (8 bytes each, in
+ *  this machine's byte order); found_ says whether there are more parts. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrListTags = 6;
+/** TagXattrTask::op_: keys_ = the names of the tag's blobs held here. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrListBlobs = 7;
+/** kTagXattrListTags: parts with the tags that have blobs. */
+static constexpr clio::run::u32 kTagListBlobParts = 64;
 
 /** TagXattrTask::flags_ for kTagXattrSet: fail if the key exists. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
@@ -6355,7 +6364,8 @@ struct TagXattrTask : public clio::run::Task {
   IN clio::run::u32 flags_;           ///< kTagXattrCreate/Replace/...
   IN clio::run::priv::string key_;    ///< Key; for List, the cursor
   INOUT clio::run::priv::string value_;  ///< Set: the value; Get: result
-  IN clio::run::u32 max_keys_;        ///< List: page size (0 = all)
+  IN clio::run::u32 max_keys_;        ///< List: page size (0 = all);
+                                      ///< ListTags: the part
   OUT std::vector<std::string> keys_; ///< List: keys after the cursor. Get:
                                       ///< the key, if kTagXattrStandIn
                                       ///< changed it here

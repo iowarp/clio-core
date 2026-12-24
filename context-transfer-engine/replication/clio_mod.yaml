@@ -30,3 +30,4 @@ kTagXattr: 58         # tag xattr set/del copied to the remote copies' holders
 kHandoffPull: 103     # a restarted owner pulls what its successors changed
 kHandoffSweep: 104    # periodic: push changes back to owners that returned
 kHandoffPush: 105     # one change handed back, with its id (#1592)
+kRefill: 106          # periodic: refill a store that came back empty (#1606)

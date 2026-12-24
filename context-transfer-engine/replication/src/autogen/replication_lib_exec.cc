@@ -38,7 +38,8 @@ namespace clio::cte::replication {
   X(kTagXattr, clio::cte::core::TagXattrTask, TagXattr) \
   X(kHandoffPull, HandoffPullTask, HandoffPull) \
   X(kHandoffSweep, HandoffSweepTask, HandoffSweep) \
-  X(kHandoffPush, HandoffPushTask, HandoffPush)
+  X(kHandoffPush, HandoffPushTask, HandoffPush) \
+  X(kRefill, RefillTask, Refill)
 
 void Runtime::Init(const clio::run::PoolId &pool_id, const std::string &pool_name,
                    clio::run::u32 container_id) {

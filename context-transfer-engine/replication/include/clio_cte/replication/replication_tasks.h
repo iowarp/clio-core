@@ -349,6 +349,25 @@ struct HandoffSweepTask : public clio::run::Task {
   }
 };
 
+/** Periodic: bring this container's originals back after its store was lost,
+ *  and its copies back to holders that lost theirs (#1606). */
+struct RefillTask : public clio::run::Task {
+  RefillTask() : clio::run::Task() {}
+  explicit RefillTask(const clio::run::TaskId &task_id,
+                      const clio::run::PoolId &pool_id,
+                      const clio::run::PoolQuery &pool_query)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kRefill) {}
+  template <typename Ar> void SerializeIn(Ar &ar) { Task::SerializeIn(ar); }
+  template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
+  /** No OUT fields beyond the base. */
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &o) {
+    Task::AggregateOut(o);
+  }
+  void Copy(const ctp::ipc::FullPtr<RefillTask> &o) {
+    Task::Copy(o.template Cast<clio::run::Task>());
+  }
+};
+
 /**
  * ReplicateBlobTask — bring replica `replica_` of one blob up to date with
  * the primary (full-blob copy through GetBlob → PutBlob with

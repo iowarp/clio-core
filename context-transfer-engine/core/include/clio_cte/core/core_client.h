@@ -2159,6 +2159,31 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * List the tags a container holds something of - asynchronous.
+   * @param part the part of the list (see kTagXattrListTags)
+   * @param pool_query the container asked
+   * @return future for the TagXattrTask (value_, found_)
+   */
+  clio::run::Future<TagXattrTask> AsyncListTags(
+      clio::run::u32 part, const clio::run::PoolQuery &pool_query) {
+    return AsyncTagXattr(TagId::GetNull(), kTagXattrListTags, 0,
+                         std::string(), std::string(), part, pool_query);
+  }
+
+  /**
+   * List the blobs of a tag that a container holds - asynchronous. Unlike
+   * AsyncGetContainedBlobs, of a tag it does not know by name as well.
+   * @param tag_id the tag
+   * @param pool_query the container asked
+   * @return future for the TagXattrTask (keys_)
+   */
+  clio::run::Future<TagXattrTask> AsyncListTagBlobs(
+      const TagId &tag_id, const clio::run::PoolQuery &pool_query) {
+    return AsyncTagXattr(tag_id, kTagXattrListBlobs, 0, std::string(),
+                         std::string(), 0, pool_query);
+  }
+
+  /**
    * List the keys of a tag's xattr section in order - asynchronous.
    * @param tag_id the tag
    * @param cursor return keys strictly after this one (empty = from start)

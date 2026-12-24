@@ -91,11 +91,12 @@ class MissedList {
   /**
    * @param holder the container that holds the copy
    * @param tag the blob's tag
-   * @param name the blob's name
+   * @param name the blob's name, or the xattr's key
+   * @param xattr it is a key
    * @return whether that copy missed a change and may still lack it
    */
   bool Has(clio::run::u32 holder, const clio::cte::core::TagId &tag,
-           const std::string &name) const;
+           const std::string &name, bool xattr = false) const;
   /**
    * Take the entries to work on. They stay listed until End().
    * @param due says whether a holder can be worked on now (called with the
@@ -118,6 +119,9 @@ class MissedList {
   bool Sync();
   /** @return the number of entries, those being worked on included */
   size_t Size() const;
+  /** @param holder a container
+   *  @return its entries, those being worked on included */
+  size_t Count(clio::run::u32 holder) const;
 
  private:
   /** By holder, by Key(). */
