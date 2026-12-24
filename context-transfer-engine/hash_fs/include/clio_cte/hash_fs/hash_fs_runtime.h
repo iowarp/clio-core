@@ -935,17 +935,13 @@ class Runtime : public clio::run::Container {
   /** This node's log had an id reservation when it was read. */
   std::atomic<bool> local_ids_found_{false};
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
-  /** What a container's own log says about the volume's version. */
-  struct PeerVersion {
-    bool known_ = false;           ///< it answered with one this build knows
-    clio::run::u64 retry_ms_ = 0;  ///< not asked again before (SteadyMs)
-  };
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
   std::atomic<bool> volume_refused_{false};  ///< it may not
   std::atomic<bool> create_done_{false};     ///< Create returned
   bool start_finished_ = false;       ///< FinishStart ran (Create, StepVolume)
-  std::vector<PeerVersion> peers_;    ///< by container (Create, StepVolume)
+  /** When to ask the others for their version next (SteadyMs). */
+  clio::run::u64 peers_ask_ms_ = 0;
   std::atomic<clio::run::u64> volume_refusals_{0};   ///< operations refused
   std::atomic<clio::run::u64> volume_logged_ms_{0};  ///< last one logged
   /** The tag's id was compared with what the name's owner says. */
@@ -2401,8 +2397,8 @@ class Runtime : public clio::run::Container {
   /** Store this build's version as this container's record.
    *  @param ok OUT whether it is stored */
   clio::run::TaskResume WriteOwnVersion(bool *ok);
-  /** Ask every live container not heard yet for its version, and refuse the
-   *  volume if one is newer. One that was down is asked again. */
+  /** Ask every live container for its version, and refuse the volume if one
+   *  is newer. Does nothing within kPeerAskMs of the last time. */
   clio::run::TaskResume ComparePeerVersions();
   /** Stop serving: a container was written by a newer build.
    *  @param container that container  @param version its version */

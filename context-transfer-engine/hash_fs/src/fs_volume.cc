@@ -60,8 +60,9 @@
 namespace clio::cte::hash_fs {
 
 namespace {
-/** A container without a version record is asked again after this (ms). */
-constexpr clio::run::u64 kPeerRetryMs = 5000;
+/** The other containers are asked for their version this often (ms): one can
+ *  be restarted with another build before anybody saw it dead. */
+constexpr clio::run::u64 kPeerAskMs = 5000;
 /** Refused operations are logged at most this often (ms). */
 constexpr clio::run::u64 kRefusalLogMs = 5000;
 
@@ -194,18 +195,17 @@ clio::run::TaskResume Runtime::WriteOwnVersion(bool *ok) {
 
 clio::run::TaskResume Runtime::ComparePeerVersions() {
   CLIO_TASK_BODY_BEGIN
+  if (SteadyMs() < peers_ask_ms_) CLIO_CO_RETURN;
+  peers_ask_ms_ = SteadyMs() + kPeerAskMs;
   {
     const clio::run::u32 n = NumContainers();
-    peers_.resize(n);
     std::vector<clio::run::u32> who;
     std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
     for (clio::run::u32 c = 0; c < n; ++c) {
-      if (c == container_id_) continue;
-      if (!clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
-        peers_[c] = PeerVersion();  // may come back with another build
+      if (c == container_id_ ||
+          !clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
         continue;
       }
-      if (peers_[c].known_ || SteadyMs() < peers_[c].retry_ms_) continue;
       const std::string key = VolumeKey(c);
       who.push_back(c);
       asked.push_back(cte_.AsyncTagGetXattr(
@@ -215,14 +215,11 @@ clio::run::TaskResume Runtime::ComparePeerVersions() {
     }
     for (size_t i = 0; i < asked.size(); ++i) {
       CLIO_CO_AWAIT(asked[i]);
-      PeerVersion &peer = peers_[who[i]];
       if (asked[i]->GetReturnCode() != 0 || !asked[i]->found_ ||
           IgnorePeerSysForTest()) {
-        peer.retry_ms_ = SteadyMs() + kPeerRetryMs;
         continue;
       }
       const clio::run::u32 v = DecodeVersion(asked[i]->value_.str());
-      peer.known_ = true;
       if (v > BuildVersion()) RefuseVolume(who[i], v);
     }
   }
@@ -241,6 +238,7 @@ clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
     }
     if (own == VersionRead::kNone) {
       // Before anything is looked up by name, which may create a tag.
+      peers_ask_ms_ = 0;  // now: an answer of a while ago won't do
       CLIO_CO_AWAIT(ComparePeerVersions());
       if (!volume_refused_.load() && SysTagId(&sys_tag_id_).IsNull()) {
         CLIO_CO_AWAIT(ResolveSysTags());

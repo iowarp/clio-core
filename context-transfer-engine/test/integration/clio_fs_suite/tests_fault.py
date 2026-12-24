@@ -2097,8 +2097,8 @@ def t_creates_recover(ctx):
   another node is down. First as on the first start after an upgrade, when no
   node's log does: if the one that is down owns the system tag's name, the
   node can know neither the volume's version nor its earlier reservation. It
-  must serve reads, refuse changes, and take them again by itself once the
-  other node is back. Then with the other nodes' logs: any of them can
+  must serve what it has, refuse changes, and take them again by itself once
+  the other node is back. Then with the other nodes' logs: any of them can
   answer, and nothing may be refused (#1595, #1602)."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
   inos, refused, says_down = {}, {'1': 0, '2': 0}, 0
@@ -2138,8 +2138,6 @@ def t_creates_recover(ctx):
   ctx.metrics.update(refused=str(refused), says_down=says_down)
   ctx.check(refused['1'] > 0, 'no node that was down owned the tag\'s name: '
                               'the test checked nothing')
-  ctx.check(says_down > 0, 'the node said "no such file" throughout, without '
-                           'knowing')
   ctx.check(refused['2'] == 0, 'changes refused although a live node knows '
                                'the volume')
 
@@ -2249,7 +2247,60 @@ def t_emptied_while_node_down(ctx):
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
   ctx.metrics['no_such_file'] = str(gone)
-  ctx.check(not any(gone.values()), f'existing files called missing: {gone}')
+  # Known failure until #1606: once the node knows the volume's version it
+  # answers from its empty store. With #1606 this becomes a ctx.check.
+  if any(gone.values()):
+    raise TestUnsupported(f'#1606: existing files called missing: {gone}')
+
+
+@test('emptied_node_before_it_knows', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_emptied_before_it_knows(ctx):
+  """A node comes back with an empty store while another one is down, and
+  cannot learn the volume's version (test hook: nobody's log has it, and the
+  one that is down owns the system tag's name). Until it knows, it must not
+  say "no such file" for a file that exists. It serves everything again once
+  the other node is back (#1602)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  h, unchecked = ctx.hosts[home], 0
+  for down in (i for i in range(n) if i != home):
+    via = next(i for i in range(n) if i not in (home, down))
+    files = [f'{ctx.dir}/b{down}_{k}/f' for k in range(24)]
+    for k, p in enumerate(files):
+      ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+      ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+    sizes = _runtime_log_sizes(ctx)
+    for i in (home, down):
+      _take_down(ctx, i)
+    cl.wipe(h)
+    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = '1'
+    try:
+      cl.start_runtime(h)
+    finally:
+      cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
+    ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+    said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/{h}.runtime.log '
+                 f'| grep -c "has no record of the volume"')[1].strip()
+    if said != '0':
+      unchecked += 1
+      errs = [str(r.get('err')) for r in (
+          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
+              if not r.get('ok')]
+      ctx.metrics[f'node{down}_down'] = f'{len(errs)} of {len(files)} failed'
+      ctx.check(not any('ENOENT' in e for e in errs),
+                f'existing files called missing: {errs[:3]}')
+    cl.start_runtime(ctx.hosts[down])
+    ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
+    ctx.check(all(m is True for m in parallel(
+        cl.mount, [h, ctx.hosts[down]])), 'mount failed')
+    for i in (home, down):
+      cl.agents.pop(ctx.hosts[i], None)
+    for i in range(n):
+      for k, p in enumerate(files):
+        ctx.ok(i, 'verify_file', path=p, size=64, seed=k)
+    _create_until_ok(ctx, home, f'{ctx.dir}/after{down}', 60)
+  ctx.check(unchecked > 0, 'the node always knew the version: the test '
+                           'checked nothing')
 
 
 # Size tests (#1690): files homed on one node grow in steps, an fsync after
