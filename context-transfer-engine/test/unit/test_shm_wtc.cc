@@ -86,13 +86,29 @@ static std::string DataDir() {
 /** While this file exists no flush of the cache lands (a stalled drive). */
 static std::string HoldFile() { return DataDir() + "/shm_wtc_hold_land"; }
 
+/**
+ * Remove the hold file. Windows refuses while any process has it open (a
+ * scanner, say), so retry; a file left behind would stall every later run.
+ * @return whether it is gone
+ */
+static bool RemoveHoldFile() {
+  std::error_code ec;
+  for (int i = 0; i < 1000; ++i) {
+    fs::remove(HoldFile(), ec);
+    if (!ec) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
 /** Stalls the drive below the cache for as long as it lives. */
 class StalledDrive {
  public:
   StalledDrive() { std::ofstream(HoldFile()) << "1"; }
-  ~StalledDrive() { Resume(); }
-  /** Let the held flushes land. */
-  void Resume() { fs::remove(HoldFile()); }
+  ~StalledDrive() { (void)Resume(); }
+  /** Let the held flushes land. Never throws: a writer may be running.
+   *  @return whether they were let go */
+  bool Resume() { return RemoveHoldFile(); }
 };
 
 /** Brings up a runtime with a RAM core pool and the cache over it. */
@@ -105,6 +121,7 @@ class WtcFixture {
     config_path_ = DataDir() + "/shm_wtc_config.yaml";
     restart_log_path_ = DataDir() + "/shm_wtc_restart.bin";
     Cleanup();
+    REQUIRE(RemoveHoldFile());  // of a run that died with the drive stalled
     CleanupDeviceFilesOnce();
     WriteConfig();
     ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", config_path_.c_str(), 1);
@@ -1102,8 +1119,9 @@ TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
     }
     const int in_time = done.load();
     const double took = secs(t0);
-    stall.Resume();
+    const bool resumed = stall.Resume();
     w.join();
+    REQUIRE(resumed);
     INFO(in_time << " puts returned in " << took << " s");
     REQUIRE(in_time == kPuts);
     REQUIRE(WaitFlushed(io));
@@ -1126,10 +1144,11 @@ TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
     std::thread w([&]() { PutMany(io, tag, 'A', kPuts, &done); });
     std::this_thread::sleep_for(std::chrono::seconds(2));
     const int held = done.load();
-    stall.Resume();
+    const bool resumed = stall.Resume();
     const auto t1 = now();
     w.join();
     const double took = secs(t1);
+    REQUIRE(resumed);
     INFO(held << " puts returned while stalled; the rest took " << took
          << " s after it");
     REQUIRE(held < kPuts);

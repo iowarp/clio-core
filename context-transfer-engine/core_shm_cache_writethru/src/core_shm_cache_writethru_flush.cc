@@ -47,11 +47,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -542,7 +543,9 @@ clio::run::TaskResume Runtime::TestHoldLand() {
   static const std::string path =
       ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
   if (path.empty()) CLIO_CO_RETURN;
-  while (std::ifstream(path).is_open()) {
+  // Never open the file: on Windows the test could not remove it meanwhile.
+  std::error_code ec;
+  while (std::filesystem::exists(path, ec)) {
     CLIO_CO_AWAIT(clio::run::yield(5000.0));
   }
   CLIO_CO_RETURN;
