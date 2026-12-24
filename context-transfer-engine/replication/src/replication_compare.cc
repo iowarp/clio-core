@@ -163,8 +163,13 @@ clio::run::TaskResume Runtime::SumBlob(const MissedList::Blob &b,
   // One cut to nothing is as good as none.
   if (st->GetReturnCode() != 0 || st->size_ == 0) CLIO_CO_RETURN;
   out[1] = kSumDamaged;
-  if (st->lost_bytes_ != 0) CLIO_CO_RETURN;
   const clio::run::u64 size = st->size_;
+  if (st->lost_bytes_ != 0) {
+    HLOG(kWarning, "replication: blob {}.{}/{} lost {} of {} byte(s) at a "
+         "restart", b.tag_.major_, b.tag_.minor_, b.name_, st->lost_bytes_,
+         size);
+    CLIO_CO_RETURN;
+  }
   clio::run::u64 h = 0;
   bool ok = true;
   for (clio::run::u64 off = 0; ok && off < size; off += kChunkBytes) {
@@ -176,7 +181,13 @@ clio::run::TaskResume Runtime::SumBlob(const MissedList::Blob &b,
                                buf.shm_.template Cast<void>(), here);
     CLIO_CO_AWAIT(g);
     ok = g->GetReturnCode() == 0;
-    if (ok) h = HashBytes(h, buf.ptr_, len);
+    if (ok) {
+      h = HashBytes(h, buf.ptr_, len);
+    } else {
+      HLOG(kWarning, "replication: blob {}.{}/{} of {} byte(s) is not "
+           "readable here (rc {})", b.tag_.major_, b.tag_.minor_, b.name_,
+           size, g->GetReturnCode());
+    }
     CLIO_IPC->FreeBuffer(buf);
   }
   if (!ok) CLIO_CO_RETURN;
