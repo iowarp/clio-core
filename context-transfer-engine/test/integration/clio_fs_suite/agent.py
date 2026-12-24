@@ -1416,6 +1416,109 @@ print(json.dumps({'bad': bad}))
             'out': p.stdout.decode(errors='replace')[-6000:],
             'err': p.stderr.decode(errors='replace')[-6000:]}
 
+  def op_make_names(self, dirs, tag, secs, threads=8):
+    """For `secs`, create files with names never used before, spread over
+    `dirs`; each holds its own name, and every second one is fsynced, and its
+    directory too. Of every four, two are removed again at once. Three more
+    threads stat, list and chmod in the same directories. Returns [count made,
+    [wall time, ms, errno name, name, 'create' or 'unlink'] per failure]. The
+    names that should exist are kept for op_check_names, and so are those
+    whose unlink said ENOENT: is the file gone, or was this node's view old?"""
+    made, errs, self.odd_names = {}, [], []
+    lock, stop_at = threading.Lock(), time.time() + secs
+
+    def run(t):
+      x = t
+      while time.time() < stop_at:
+        d, name = dirs[x % len(dirs)], f'{tag}_{x}'
+        sync, t0 = (x // threads) % 2 == 1, time.time()
+        try:
+          fd = os.open(f'{d}/{name}', os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                       0o644)
+          try:
+            os.write(fd, name.encode())
+            if sync:
+              os.fsync(fd)
+          finally:
+            os.close(fd)
+          if sync:  # the name too: fsync the directory
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+              os.fsync(dfd)
+            finally:
+              os.close(dfd)
+          with lock:
+            made[f'{d}/{name}'] = [t0, round((time.time() - t0) * 1e3), sync]
+          if (x // threads) % 4 < 2:
+            unlink(f'{d}/{name}')
+        except OSError as e:
+          with lock:
+            errs.append([t0, round((time.time() - t0) * 1e3),
+                         errno_mod.errorcode.get(e.errno, str(e.errno)),
+                         f'{d}/{name}', 'create'])
+        x += threads
+
+    def unlink(path):
+      t0, err = time.time(), ''
+      try:
+        os.unlink(path)
+      except OSError as e:
+        err = errno_mod.errorcode.get(e.errno, str(e.errno))
+      with lock:
+        if err != 'ENOENT':
+          if not err:
+            made.pop(path)
+        else:
+          self.odd_names.append([path, t0] + made.pop(path)[2:])
+        if err:
+          errs.append([t0, round((time.time() - t0) * 1e3), err, path,
+                       'unlink'])
+
+    def others(op):
+      x = 0
+      while time.time() < stop_at:
+        try:
+          op(dirs[x % len(dirs)], x)
+        except OSError:
+          pass
+        x += 1
+        time.sleep(0.005)
+
+    ths = [threading.Thread(target=run, args=(t,), daemon=True)
+           for t in range(threads)]
+    ths += [threading.Thread(target=others, args=(op,), daemon=True) for op in
+            (lambda d, x: os.stat(d), lambda d, x: os.listdir(d),
+             lambda d, x: os.chmod(d, 0o755 - x % 2))]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    self.made_names = made
+    return [len(made), errs]
+
+  def op_check_names(self, dirs):
+    """Which names of the last op_make_names are missing or do not hold their
+    own name. Returns [path, what, wall time made, ms, fsynced] for each, and
+    the names whose unlink said ENOENT: [path, wall time, fsynced, listed]."""
+    have = {}
+    for d in dirs:
+      have[d] = set(os.listdir(d))
+    bad = []
+    for path, (t0, ms, sync) in self.made_names.items():
+      d, name = os.path.split(path)
+      what = '' if name in have[d] else 'not listed'
+      try:
+        with open(path, encoding='utf-8') as f:
+          if f.read() != name:
+            what += ' wrong content'
+      except OSError as e:
+        what += ' open: ' + errno_mod.errorcode.get(e.errno, str(e.errno))
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    odd = [o + [os.path.basename(o[0]) in have[os.path.dirname(o[0])]]
+           for o in self.odd_names]
+    return [bad, odd]
+
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.
 

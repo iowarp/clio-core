@@ -247,6 +247,8 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only: row changes on a stand-in wait for the home (hold_rows())
+        'CLIO_TEST_HOLD_ROW_FILE': f'{self.local_root}/test_hold_row',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -831,6 +833,12 @@ compose:
     (test hook CLIO_TEST_LATE_PUSH_FILE). [] releases them."""
     f = f'{self.local_root}/test_late_push'
     sh(host, f'echo "{" ".join(ops)}" > {f}' if ops else f'rm -f {f}')
+
+  def hold_rows(self, host, on):
+    """While on, a change of a directory block that `host` serves for a dead
+    node waits until that node is back (test hook CLIO_TEST_HOLD_ROW_FILE)."""
+    f = f'{self.local_root}/test_hold_row'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""

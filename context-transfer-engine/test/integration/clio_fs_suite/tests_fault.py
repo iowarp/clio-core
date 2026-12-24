@@ -1897,3 +1897,125 @@ def t_kill_between_free_and_wal(ctx):
               f'{os.path.basename(p)} wrong after A was unlinked, C written '
               'and the daemons restarted: a page of A was replayed onto '
               'blocks that were freed and given to another file')
+
+
+def _take_down(ctx, i):
+  """SIGKILL node i's daemons."""
+  ctx.cl.kill_fuse(ctx.hosts[i])
+  ctx.cl.kill_runtime(ctx.hosts[i])
+
+
+def _bring_back(ctx, i):
+  """Restart node i on its own state and mount it."""
+  h = ctx.hosts[i]
+  ctx.cl.start_runtime(h)
+  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
+def _sh_until(ctx, i, cmd, what, secs=90):
+  """Run a shell command on node i until it succeeds (a failover is under
+  way), or fail the test."""
+  t0 = time.time()
+  r = None
+  while time.time() - t0 < secs:
+    r = ctx.call(i, 'sh', cmd=f'timeout 60 {cmd}')
+    if r.get('ok') and r['ret']['rc'] == 0:
+      return r['ret']['out'].strip()
+    time.sleep(2)
+  ctx.check(False, f'{what} did not succeed within {secs} s: {r}')
+
+
+def _names_at_return(ctx, rounds, hold=False):
+  """Kill a node, bring it back while the others make names (op_make_names),
+  and look for the names. Leaves counts in the metrics.
+  hold: changes that a stand-in is about to make wait until the node is back
+  (test hook). Returns the files that are gone 30 s later, and the failures."""
+  n = len(ctx.hosts)
+  dirs = [ctx.p(f'ret_{k}') for k in range(16 * n)]
+  _sh_until(ctx, 0, f'mkdir -p {" ".join(dirs)}', 'setup')
+  lost, failed, total = [], [], 0
+  for r in range(rounds):
+    victim = n - 1 - r % 2
+    others = [i for i in range(n) if i != victim]
+    logs = {i: _log_size(ctx, ctx.hosts[i]) for i in others}
+    _take_down(ctx, victim)
+    for i in others:
+      ctx.check(_await_log(ctx, ctx.hosts[i],
+                           rf'Node {victim} \(.*marked as DEAD', logs[i], 120),
+                f'node{i} never held node{victim} dead')
+    marks = {}
+
+    def back(_, victim=victim, marks=marks):
+      time.sleep(8 if hold else 3)
+      _bring_back(ctx, victim)
+      marks['mounted'] = time.time()
+
+    for i in others if hold else []:
+      ctx.cl.hold_rows(ctx.hosts[i], True)
+    make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
+                                 secs=45, timeout=400)
+    outs = parallel(lambda f: f[0](f[1]),
+                    [(make, i) for i in others] + [(back, 0)])
+    for i in others if hold else []:
+      ctx.cl.hold_rows(ctx.hosts[i], False)
+    for o in outs:
+      if isinstance(o, Exception):
+        raise o
+    total += sum(o[0] for o in outs[:-1])
+    failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
+               for o in outs[:-1] for e in o[1]]
+    for when in ('at once', '30 s later'):
+      bad = parallel(lambda i: ctx.ok(i, 'check_names', dirs=dirs,
+                                      timeout=600), others)
+      for i, b in zip(others, bad):
+        if isinstance(b, Exception):
+          raise b
+        for x in b[1]:
+          x[1] = round(x[1] - marks['mounted'], 2)
+          ctx.note(f'round {r}, {when}, node{i}: unlink said ENOENT: {x}')
+        for x in b[0]:
+          x[2] = round(x[2] - marks['mounted'], 2)  # s after the mount
+          ctx.note(f'round {r}, {when}, node{i}: {x}')
+          if when != 'at once':
+            lost.append(x)
+      if when == 'at once':
+        time.sleep(30)
+  ctx.metrics.update({'returns': rounds, 'made': total,
+                      'failed': len(failed),
+                      'eio': sum(e[3] == 'EIO' for e in failed),
+                      'lost': len(lost), 'lost_fsynced':
+                      sum(bool(x[4]) for x in lost)})
+  for e in failed[:20]:
+    ctx.note(f'failed: round {e[0]}, {e[1]} s after the mount, {e[2:]}')
+  return lost, failed
+
+
+@test('names_made_at_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3000, needs_replication=True)
+def t_names_made_at_return(ctx):
+  """A killed node comes back while the others create files as fast as they
+  can and remove half of them again, several times over. Every file whose
+  create (and fsync) succeeded must be there with its content: soon after,
+  and again 30 s later, which tells a name that is lost from one that is only
+  late (#1683)."""
+  rounds = int(os.environ.get('CLIO_SUITE_RETURN_ROUNDS', '4'))
+  lost, _ = _names_at_return(ctx, rounds)
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+
+
+@test('create_waits_for_returning_home', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_create_waits_for_returning_home(ctx):
+  """A stand-in is about to add a name to a directory when the directory's
+  home comes back. The name must go to the home: made in the stand-in's
+  cached copy, the create succeeds and the file is gone (#1683). Every
+  operation must succeed, not only fail cleanly."""
+  lost, failed = _names_at_return(ctx, 2, hold=True)
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
