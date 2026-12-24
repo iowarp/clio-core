@@ -851,6 +851,11 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     } else {
       CLIO_CO_AWAIT(DiscardInodeRecord(id));
     }
+  } else if (stored && er.rc_ != 0) {
+    // In doubt: the inode stays for its name, but the caller gets an error
+    // and no handle, so nobody would close this one.
+    CLIO_CO_AWAIT(DiscardAtOwner(opened_at, id, opened->handle_, true));
+    *opened = FsResp();
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -893,14 +898,16 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
 
 clio::run::TaskResume Runtime::DiscardAtOwner(clio::run::u32 owner,
                                               clio::cte::core::TagId id,
-                                              clio::run::u64 handle) {
+                                              clio::run::u64 handle,
+                                              bool keep_record) {
   CLIO_TASK_BODY_BEGIN
   FsReq d;
   d.id_ = FsPack(id);
   d.a_ = handle;
+  if (keep_record) d.flags_ = kDiscardKeepRecord;
   FsResp dr;
   CLIO_CO_AWAIT(CallShard(owner, kShardInodeDiscard, d, dr));
-  if (dr.rc_ != 0) {
+  if (dr.rc_ != 0 && !keep_record) {
     // Unreachable: its handle went with it. Best effort on the record
     // (and its mirror) from here, as for a record this container stored.
     CLIO_CO_AWAIT(DiscardInodeRecord(id));

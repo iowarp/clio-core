@@ -42,11 +42,13 @@
  *   - a file that was fsynced and never unlinked is still there, intact;
  *   - it is under a name the user could expect (the old or the new one);
  *   - removing one of two names leaves the file under the other;
- *   - a removed name does not come back on an emptied file.
+ *   - a removed name does not come back on an emptied file;
+ *   - what others did under a new name before its write failed is kept.
  */
 
 #include <fcntl.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -230,6 +232,11 @@ class FailWrites {
   std::string path_;
 };
 
+/** Where a scenario keeps the names that must exist. */
+std::string ModelPath() {
+  return ctp::SystemInfo::Getenv(kFailEnv) + ".model";
+}
+
 /** @return whether `path` (clio::) names a file */
 bool Exists(clio::cte::hash_fs::Client *cfs, const std::string &path) {
   bool exists = false;
@@ -376,6 +383,76 @@ void ChangeOps(clio::cte::hash_fs::Client *cfs) {
   REQUIRE(bad == 0);
 }
 
+/**
+ * Child: while the write of a new name is held and then fails, others try to
+ * use that name. Whatever they are told worked must last (#1671).
+ */
+void ChangeSeen(clio::cte::hash_fs::Client *cfs) {
+  Mkdir(cfs, "/seen");
+  Mkdir(cfs, "/links");  // a block of its own: a failed commit undoes its own
+  const std::string model = ModelPath();
+  std::ofstream(model).close();
+  // A file created and fsynced in the new directory.
+  auto in_dir = [cfs] {
+    const int fd = cfs->OpenFd("clio::/seen/dir/f", O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return false;
+    const bool ok = cfs->SyncFd(fd) == 0;
+    cfs->CloseFd(fd);
+    return ok;
+  };
+  // A second name for the new file.
+  auto link = [cfs] {
+    return RcOf(cfs->AsyncLink("/seen/file", "/links/file")) == 0;
+  };
+  auto mkdir = [cfs] { return RcOf(cfs->AsyncMkdir("/seen/dir")) == 0; };
+  auto create = [cfs] {
+    const int fd = cfs->OpenFd("clio::/seen/file", O_CREAT | O_RDWR, 0644);
+    if (fd >= 0) cfs->CloseFd(fd);
+    return fd >= 0;
+  };
+  auto race = [&model](const std::function<bool()> &make,
+                       const std::function<bool()> &use, const char *made) {
+    std::atomic<bool> done{false};
+    bool made_ok = true;
+    int used = 0, tries = 0;
+    {
+      FailWrites f("insert", /*once=*/true);
+      std::thread maker([&] {
+        made_ok = make();
+        done = true;
+      });
+      // Not before the failing write is held: ours must not be the one.
+      while (f.Armed() && !done) std::this_thread::yield();
+      while (!done) {
+        used += use();
+        ++tries;
+      }
+      maker.join();
+    }
+    std::cout << made << ": made " << made_ok << ", used " << used << " of "
+              << tries << " tries" << std::endl;
+    REQUIRE(!made_ok);  // its write failed
+    REQUIRE(tries > 0);
+    if (used > 0) std::ofstream(model, std::ios::app) << made << "\n";
+  };
+  race(mkdir, in_dir, "/seen/dir/f");
+  race(create, link, "/links/file");
+}
+
+/** Child, after the restart: every name that worked leads to a file. */
+void VerifySeen(clio::cte::hash_fs::Client *cfs) {
+  std::ifstream in(ModelPath());
+  std::string path;
+  int bad = 0;
+  while (std::getline(in, path)) {
+    const int fd = cfs->OpenFd("clio::" + path, O_RDWR, 0644);
+    std::cout << path << ": opens " << (fd >= 0) << std::endl;
+    if (fd >= 0) cfs->CloseFd(fd);
+    bad += fd < 0;
+  }
+  REQUIRE(bad == 0);
+}
+
 /** Child, after the restart: nothing changed, and every operation works. */
 void VerifyOps(clio::cte::hash_fs::Client *cfs) {
   REQUIRE(OpsIntact(cfs));
@@ -387,11 +464,6 @@ void VerifyOps(clio::cte::hash_fs::Client *cfs) {
   CheckFile(cfs, "clio::/ops/dir/in", Pattern(kBytes, 13));
   REQUIRE(cfs->RemovePath("clio::/ops/g") == 0);
   REQUIRE(ListNames(cfs, "clio::/ops") == std::set<std::string>{"dir"});
-}
-
-/** Where the full-store scenario keeps the names that must exist. */
-std::string ModelPath() {
-  return ctp::SystemInfo::Getenv(kFailEnv) + ".model";
 }
 
 /** Long names, so that directory blocks fill the store and not inodes. */
@@ -619,6 +691,10 @@ void RunBody(clio::cte::hash_fs::Client *cfs, const std::string &phase) {
     ChangeSplit(cfs);
   } else if (phase == "change_ops") {
     ChangeOps(cfs);
+  } else if (phase == "change_seen") {
+    ChangeSeen(cfs);
+  } else if (phase == "seen") {
+    VerifySeen(cfs);
   } else if (phase == "change_full") {
     ChangeFull(cfs);
   } else if (phase == "full") {
@@ -791,6 +867,12 @@ TEST_CASE("an operation whose directory-block write fails changes nothing",
   REQUIRE(RunCrashScenario("block_ops", "128mb", {"change_ops"}, {"ops"},
                            {"the remove write of", "the insert write of",
                             "the mark write of"}) == 0);
+}
+
+TEST_CASE("a name whose write fails is not used by others before that",
+          "[block_seen]") {
+  REQUIRE(RunCrashScenario("block_seen", "128mb", {"change_seen"}, {"seen"},
+                           {"the insert write of"}) == 0);
 }
 
 TEST_CASE("a full store keeps every name it accepted and no other",

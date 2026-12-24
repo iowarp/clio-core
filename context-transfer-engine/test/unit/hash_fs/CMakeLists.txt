@@ -160,7 +160,7 @@ if(UNIX)
       clio_cte_stream_runtime
       clio_bdev_runtime
       clio_admin_runtime)
-  foreach(scenario fail ops full)
+  foreach(scenario fail ops seen full)
     add_test(NAME hfs_block_write_failure_${scenario}
         COMMAND test_hfs_block_write_failure "[block_${scenario}]"
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
