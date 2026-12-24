@@ -75,9 +75,12 @@ class BdevTransport {
    * @param size Total size to allocate
    * @param worker_id ID of the requesting worker
    * @param blocks Output vector to populate with allocated blocks
+   * @param leave_free fail unless this many bytes stay free afterwards
    * @return true if successful
    */
-  virtual bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) = 0;
+  virtual bool AllocateBlocks(size_t size, int worker_id,
+                              std::vector<Block>& blocks,
+                              clio::run::u64 leave_free) = 0;
 
   /**
    * AllocateBlocks without its blocking part. Picks the blocks (fast,
@@ -90,9 +93,10 @@ class BdevTransport {
    */
   virtual bool AllocateBlocksDeferred(size_t size, int worker_id,
                                       std::vector<Block>& blocks,
+                                      clio::run::u64 leave_free,
                                       clio::run::u64* need) {
     *need = 0;
-    return AllocateBlocks(size, worker_id, blocks);
+    return AllocateBlocks(size, worker_id, blocks, leave_free);
   }
   /** Back the device up to end (may block; thread-safe). */
   virtual bool EnsureBacked(clio::run::u64 end) {

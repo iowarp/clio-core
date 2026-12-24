@@ -524,6 +524,10 @@ compose:
     #   file tier costs one unit of memory up front; use e.g. "64MB" there.
     # Bdev pool ids are <core major + device index>.<1 + node>, so two cores
     # on one runtime never share a device; give each device its own path.
+    # Of a target that survives a restart (persistence_level other than
+    # "volatile"), 1/64 of capacity_limit, at most 64MB, is kept back for the
+    # writes that free space, so that a full store can still delete files. It
+    # is not reported as free space and has no option.
     storage:
       - path: "${CLIO_STORAGE_ROOT}/cte_disk_tier.dat"
         bdev_type: "file"
@@ -587,8 +591,15 @@ compose:
     #   max_concurrent_operations: 64    # Max concurrent I/O operations
     #   score_threshold: 0.7             # Score above which blobs are reorganized
     #   score_difference_threshold: 0.05 # Min score delta to trigger reorganization
-    #   flush_metadata_period_ms: 5000   # Metadata flush interval (ms): syncs
-    #                                    # the metadata WAL each period. The full
+    #   flush_metadata_period_ms: 5000   # Metadata flush interval (ms). Each
+    #                                    # period frees held space over
+    #                                    # held_free_limit and checks the WAL's
+    #                                    # size. It does not sync the WAL: only
+    #                                    # a commit round (an fsync, a snapshot,
+    #                                    # held space) makes changes survive a
+    #                                    # power loss. A WAL an older build
+    #                                    # wrote is synced each period until a
+    #                                    # snapshot rewrites it. The full
     #                                    # snapshot (a pass over every blob) is
     #                                    # rebuilt only when the WAL exceeds
     #                                    # transaction_log_capacity, or at most
@@ -599,9 +610,13 @@ compose:
     #                                    # the file's dirty copies and the devices
     #                                    # holding its bytes are synced, along with
     #                                    # the WAL and namespace log. "deferred":
-    #                                    # returns at once; the cache's periodic
-    #                                    # flush makes the data durable (a crash
-    #                                    # can lose up to its flush_period_ms).
+    #                                    # returns at once and makes nothing
+    #                                    # durable. A process kill can lose what
+    #                                    # the cache had not flushed yet (up to
+    #                                    # its flush_period_ms). A power loss can
+    #                                    # lose EVERYTHING written since the last
+    #                                    # commit round, however long ago that
+    #                                    # was: no commit round runs on a timer.
     # The core no longer flushes data itself: flush_data_period_ms and
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.

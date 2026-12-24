@@ -44,6 +44,7 @@
 #ifndef CLIO_CTE_SINGLE_FS_STORE_H_
 #define CLIO_CTE_SINGLE_FS_STORE_H_
 
+#include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -70,6 +71,57 @@ struct PageRange {
 
 class Store {
  public:
+  /** A put or data sync found no space, and none has been seen since: what is
+   *  written now comes out of the core's reserve. */
+  bool Full() const { return full_.load(std::memory_order_relaxed); }
+  /** Note that the store is full. */
+  void SetFull() {
+    full_.store(true, std::memory_order_relaxed);
+    admit_limit_.store(0, std::memory_order_relaxed);
+  }
+  /**
+   * Ask the core for its free space, and end Full() if there is some again.
+   * What is admitted but not yet written is not in the core's count, so it is
+   * taken off here.
+   * @param written Admitted() when everything admitted until then had been
+   *        applied and was about to be written back; it is written now
+   * @return true if the store is not full (any more)
+   */
+  bool CheckRoom(clio::run::u64 written);
+  /** @return bytes admitted since the store was opened */
+  clio::run::u64 Admitted() const {
+    return admitted_.load(std::memory_order_relaxed);
+  }
+  /**
+   * Whether half of what the last CheckRoom allowed is used up, so that a
+   * write-back should make a new count before the rest is gone too.
+   * @return true once per CheckRoom
+   */
+  bool RoomLow() {
+    if (Admitted() < admit_low_.load(std::memory_order_relaxed)) return false;
+    return !low_told_.exchange(true, std::memory_order_relaxed);
+  }
+  /**
+   * Take room for a change that makes the store grow. A change of the
+   * namespace is only written back later, so it is counted here when it is
+   * made; data is counted too, or it would take the space of those changes.
+   * @param bytes an upper bound of what it will occupy
+   * @return false if CheckRoom must look at the store first
+   */
+  bool Admit(clio::run::u64 bytes) {
+    if (Full()) return false;
+    const clio::run::u64 end =
+        admitted_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    if (end <= admit_limit_.load(std::memory_order_relaxed)) return true;
+    admitted_.fetch_sub(bytes, std::memory_order_relaxed);
+    return false;
+  }
+  /** @return whether Admit(bytes) would succeed now; takes nothing */
+  bool HasRoom(clio::run::u64 bytes) const {
+    return !Full() &&
+           Admitted() + bytes <= admit_limit_.load(std::memory_order_relaxed);
+  }
+
   /**
    * @param core the CTE core pool holding the filesystem
    * @param fs_name the filesystem's name (prefixes every tag)
@@ -115,9 +167,11 @@ class Store {
    * version). Not durable until SyncMeta.
    * @param in the inode
    * @param slot the slot (0 or 1)
+   * @param current the slot does hold the current version: replace it copy on
+   *        write, so that a crash leaves one of the two whole
    * @return 0 or an errno
    */
-  int WriteInode(const InodeRec &in, u32 slot);
+  int WriteInode(const InodeRec &in, u32 slot, bool current = false);
 
   /**
    * Read a directory block's current version.
@@ -135,9 +189,11 @@ class Store {
    * @param block the block number
    * @param b the block
    * @param slot the slot
+   * @param current as for WriteInode
    * @return 0 or an errno
    */
-  int WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot);
+  int WriteDirBlock(u64 dir, u64 block, const DirBlockRec &b, u32 slot,
+                    bool current = false);
 
   /**
    * Delete both slots of an inode and of every block of a directory.
@@ -162,9 +218,11 @@ class Store {
   /**
    * Write journal chunk `no` (not durable until SyncJournal).
    * @param c the chunk (payload = encoded records)
+   * @param frees a record in it frees space: on a full store it may use all of
+   *        the core's reserve, others leave the last quarter
    * @return 0 or an errno
    */
-  int PutChunk(const Chunk &c);
+  int PutChunk(const Chunk &c, bool frees);
 
   /**
    * The chunk numbers on the core, ascending.
@@ -342,10 +400,19 @@ class Store {
    * @param in_place overwrite the old bytes where they are (kCtePutInPlace),
    *        which works on a full store. Only for a blob whose old bytes no
    *        reader needs after a crash; each caller says why.
+   * @param commit the blob is part of a commit (journal, superblock), which
+   *        has to succeed before a full store can free anything: it may use
+   *        all of the core's reserve, other items only most of it (#1686)
    * @return 0 or an errno
    */
   int WriteBlob(const clio::cte::core::TagId &tag, const std::string &name,
-                const std::string &bytes, bool in_place);
+                const std::string &bytes, bool in_place, bool commit = false);
+
+  std::atomic<bool> full_{false};  ///< see Full()
+  std::atomic<clio::run::u64> admitted_{0};     ///< see Admitted()
+  std::atomic<clio::run::u64> admit_limit_{0};  ///< admitted_ may reach this
+  std::atomic<clio::run::u64> admit_low_{0};    ///< RoomLow() from here on
+  std::atomic<bool> low_told_{false};           ///< RoomLow() said so already
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a

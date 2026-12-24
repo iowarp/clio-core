@@ -29,6 +29,9 @@ from typing import Any, BinaryIO
 import uuid
 
 MIB = 1 << 20
+# A persistent target keeps 1/64 of its capacity (at most 64 MiB) for the writes
+# that free space; it is not reported as free.
+RESERVE_FRACTION = 64
 READY_MARK = "CTE Core container created and initialized"
 
 
@@ -277,7 +280,7 @@ def diagnostic_checks(cte: Any, client: Any, root: Path, tag_id: Any) -> dict[st
     capacity = client.AsyncGetCapacity().result(max_sec=10.0)
     assert isinstance(capacity, cte.CapacityInfo)
     assert capacity.total_capacity == 8 * MIB
-    assert capacity.remaining_capacity == 8 * MIB
+    assert capacity.remaining_capacity == 8 * MIB - 8 * MIB // RESERVE_FRACTION
     assert_readonly(capacity, "total_capacity")
     names = client.AsyncListTargets().result(max_sec=10.0)
     target_name = (root / "store" / "storage.bin").as_posix() + "_node0"

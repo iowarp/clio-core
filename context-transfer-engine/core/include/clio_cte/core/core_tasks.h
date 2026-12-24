@@ -2500,6 +2500,21 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutAppend = 0x4u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePutInPlace = 0x8u;
 
 /**
+ * kCtePutReserve: when no space is left, this put may use the reserve that a
+ * full store keeps (core_reserve.cc). Only for a write that lets its caller
+ * free at least as much soon after: nothing else refills the reserve.
+ * The last quarter of it stays out of reach without kCtePutReserveLast.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserve = 0x10u;
+
+/**
+ * kCtePutReserveLast, with kCtePutReserve: the put may use all of the reserve.
+ * For the write that has to succeed before anything can be freed (a log's
+ * commit record), so that the writer's other puts cannot take its space.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserveLast = 0x20u;
+
+/**
  * PutBlob refused: the blob is an expendable cache copy (kCtePutDroppable) and
  * this put would take ownership of bytes the tier may discard.
  */

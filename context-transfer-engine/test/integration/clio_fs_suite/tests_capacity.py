@@ -191,6 +191,12 @@ def t_close_reports_lost_writes(ctx):
   ctx.metrics['held_files'] = len(wrote)
   ctx.metrics['held_write_errors'] = sum(1 for f in wrote if f['write_err'])
   ctx.metrics['acked_gib'] = round(sum(f['acked'] for f in wrote) / 2**30, 1)
+  refused = [f for f in wrote if f.get('open_failed')]
+  ctx.metrics['creates_refused'] = len(refused)
+  ctx.check(len(refused) < len(wrote), 'no file could be created at all')
+  bad = [f['write_err'] for f in refused
+         if not f['write_err'].startswith('ENOSPC')]
+  ctx.check(not bad, f'creates failed with other than ENOSPC: {bad[:4]}')
   # Make room, and land one write so a latched full state is cleared.
   for p in spare:
     ctx.call(0, 'unlink', path=p, timeout=300)
