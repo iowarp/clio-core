@@ -1433,9 +1433,13 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume ReadBlockCte(clio::run::u64 dir, clio::run::u32 k,
                                      InodeTableBlock *out, int &rc,
                                      BlockLogInfo *log = nullptr);
-  /** issue #1322: answer kTableStandInFetch from the home slot or the
-   *  image kept when the home returned (handback_). */
-  int ServeStandInFetch(const FsReq &req, FsResp &resp);
+  /**
+   * issue #1322: answer kTableStandInFetch from the home slot, the image
+   * kept when the home returned (handback_), or this container's CTE copy.
+   * @param req names the block (dir_id_, block_)
+   * @param resp receives the encoded block, or rc_ ENOENT (none here) or EIO
+   */
+  clio::run::TaskResume ServeStandInFetch(const FsReq &req, FsResp &resp);
   /**
    * issue #1322: the newest copy of a block that any other live container
    * holds: one of them stood in for its home. That copy is newer than this
@@ -1460,16 +1464,14 @@ class Runtime : public clio::run::Container {
                                        std::vector<clio::run::u32> *peers,
                                        InodeTableBlock *out, int &rc);
   /**
-   * The copy of a block in the CTE of one container.
+   * The copy of a block in this container's own CTE, for a home that asks.
    * @param dir packed directory id
    * @param k block index
-   * @param c the container
-   * @param out receives the block when rc == 0
-   * @param rc 0, ENOENT (none there) or EIO (no answer)
+   * @param image receives the encoded block when rc == 0
+   * @param rc 0, ENOENT (none here, or unreadable) or EIO (cannot say)
    */
-  clio::run::TaskResume ReadBlockCopyAt(clio::run::u64 dir, clio::run::u32 k,
-                                        clio::run::u32 c, InodeTableBlock *out,
-                                        int &rc);
+  clio::run::TaskResume ReadOwnBlockCopy(clio::run::u64 dir, clio::run::u32 k,
+                                         std::string *image, int &rc);
   /** @return whether a home block has nothing unwritten or in flight, so that
    *          it can be dropped and loaded again (ns_mu_ held).
    *  @param s the block */
@@ -2719,6 +2721,26 @@ class Runtime : public clio::run::Container {
    */
   static void TakeNewerAttrsLocked(const Inode &now, InodeState *fi);
   /**
+   * Whether a record's size replaces what this container's stream holds:
+   * another container stored it, and it was not taken over here before.
+   * @param packed inode id
+   * @param rec the record bytes
+   * @param writer the container that wrote it
+   */
+  bool TakeForeignRecord(clio::run::u64 packed, const std::string &rec,
+                         clio::run::u32 writer);
+  /**
+   * Bring this container's stream of a file up to the size its record holds.
+   * @param ino the decoded inode (tag_id_ set)
+   * @param size the size the record holds
+   * @param served_elsewhere see TakeForeignRecord; if false the size is only
+   *        a floor
+   * @param fresh true if the record was written at create
+   */
+  clio::run::TaskResume ReconcileStreamSize(const Inode &ino,
+                                            clio::run::u64 size,
+                                            bool served_elsewhere, bool fresh);
+  /**
    * EnsureInode, after decoding a record: note who may cache it, and
    * reconcile a file's size with this container's stream.
    * @param packed inode id
@@ -2804,8 +2826,13 @@ class Runtime : public clio::run::Container {
   };
   std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
   /** Whether inode record a was written after b (ctime/mtime; an
-   *  unreadable b loses). */
-  static bool RecordNewer(const std::string &a, const std::string &b);
+   *  unreadable b loses).
+   *  @param a a record
+   *  @param b another record of the same inode
+   *  @param root it is the inode of "/": one as first created loses to one
+   *         that was changed since */
+  static bool RecordNewer(const std::string &a, const std::string &b,
+                          bool root);
   /**
    * Stat an inode: the home's own copy, else this container's cached copy,
    * else a fetch from the home (which registers this container for pushes).

@@ -188,23 +188,23 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::ReadBlockCopyAt(clio::run::u64 dir,
-                                               clio::run::u32 k,
-                                               clio::run::u32 c,
-                                               InodeTableBlock *out,
-                                               int &rc) {
+clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
+                                                clio::run::u32 k,
+                                                std::string *image, int &rc) {
   CLIO_TASK_BODY_BEGIN
   rc = EIO;
+  bool ready = false;
+  CLIO_CO_AWAIT(AwaitCteReady(ready));
+  if (!ready) CLIO_CO_RETURN;
   {
     const auto q = clio::run::PoolQuery::DirectId(
-        static_cast<clio::run::ContainerId>(c));
+        static_cast<clio::run::ContainerId>(container_id_));
     const clio::cte::core::TagId tag = FsUnpack(dir);
     auto sz = meta_.AsyncGetBlobSize(tag, TableBlockName(k), q);
     CLIO_CO_AWAIT(sz);
     if (TraceDirBlock()) {
-      HLOG(kWarning, "[DIRBLOCK] stand-in probe {}/{} on container {} -> {}: "
-           "size rc {} size {}", dir, k, container_id_, c,
-           sz->GetReturnCode(), sz->size_);
+      HLOG(kWarning, "[DIRBLOCK] own copy {}/{} on container {}: size rc {} "
+           "size {}", dir, k, container_id_, sz->GetReturnCode(), sz->size_);
     }
     // "Its owner is down" is what a container without a copy answers then.
     if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
@@ -219,11 +219,18 @@ clio::run::TaskResume Runtime::ReadBlockCopyAt(clio::run::u64 dir,
                                 bytes.data(), q);
     CLIO_CO_AWAIT(g);
     if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
-    // An unusable copy is no copy: another container has a whole one.
-    rc = DecodeBlockLog(bytes.data(), bytes.size(), out, nullptr) &&
-                 out->dir_ == dir && out->index_ == k
-             ? 0
-             : ENOENT;
+    InodeTableBlock blk;
+    if (DecodeBlockLog(bytes.data(), bytes.size(), &blk, nullptr) &&
+        blk.dir_ == dir && blk.index_ == k) {
+      *image = EncodeTableBlock(blk, false);
+      rc = 0;
+    } else {
+      // An unusable copy is no copy: another container has a whole one.
+      HLOG(kError, "filesystem: inode-table block {}/{}: the copy on "
+           "container {} is unreadable ({} bytes); it is left out of the "
+           "search for the newest one", dir, k, container_id_, bytes.size());
+      rc = ENOENT;
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -259,12 +266,13 @@ clio::run::TaskResume Runtime::AskBlockCopies(
     auto copy = std::make_shared<InodeTableBlock>();
     int crc = EIO;
     if (ReadShardResp(asked[i], &resp)) {
-      if (resp.rc_ == 0 &&
-          DecodeTableBlock(resp.str_.data(), resp.str_.size(), copy.get()) &&
-          copy->dir_ == dir && copy->index_ == k) {
+      if (resp.rc_ == ENOENT) {
+        crc = ENOENT;
+      } else if (resp.rc_ == 0 &&
+                 DecodeTableBlock(resp.str_.data(), resp.str_.size(),
+                                  copy.get()) &&
+                 copy->dir_ == dir && copy->index_ == k) {
         crc = 0;
-      } else {
-        CLIO_CO_AWAIT(ReadBlockCopyAt(dir, k, c, copy.get(), crc));
       }
     }
     if (TraceDirBlock()) {
@@ -508,7 +516,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       CLIO_CO_RETURN;
     }
     bool busy = false;
-    bool busy_commit = false;
+    bool busy_commit = false, busy_stale = false;
     const char *busy_stage = "";
     std::shared_ptr<TableBlockSlot> expired;  // a copy whose lease ran out
     if (FindCachedBlock(key, home, &out, &expired)) CLIO_CO_RETURN;
@@ -556,6 +564,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
         // Its home moved (failover or return): this copy is not current.
         if (s.committing_ || stale) {
           busy = busy_commit = true;  // (stale: in use, see FindCachedBlock)
+          busy_stale = stale;
         } else {
           if (s.home_ && !mine) {
             // We stood in for the home that is back now: keep our newer
@@ -590,6 +599,10 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
                          : "another task is loading it, at: ",
              busy_commit ? "" : busy_stage);
         next_report_s += kSlowBlockOpS;
+      }
+      if (busy_stale && waited * 1000.0 > kPeerAnswerWaitMs) {
+        rc = EIO;  // whoever holds it does not let go: fail, do not hang
+        CLIO_CO_RETURN;
       }
       CLIO_CO_AWAIT(clio::run::yield(kLoadPollUs));
       continue;
@@ -687,6 +700,9 @@ void Runtime::DropHomeBlocksAfterFailover() {
       const InodeState &fi = *it->second;
       if (it->first == root || fi.open_count_ != 0 || fi.dirty_ ||
           inode_dirty_.count(it->first) != 0) {
+        // Stays (a handle or a change needs it), but takes over what the
+        // stand-in changed before it is used again (RefreshStandInInode).
+        it->second->peer_loss_ = kUnverified;
         ++ino_kept;
         ++it;
         continue;
@@ -974,7 +990,9 @@ void Runtime::WatchMembership() {
   BumpDirGenGlobal();
 }
 
-int Runtime::ServeStandInFetch(const FsReq &req, FsResp &resp) {
+clio::run::TaskResume Runtime::ServeStandInFetch(const FsReq &req,
+                                                 FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
   // issue #1322: a returning home asks the container that served its block
   // while it was away. The newest copy is that container's in-memory home
   // slot (or the image it kept when the home returned); its CTE copy may
@@ -996,13 +1014,16 @@ int Runtime::ServeStandInFetch(const FsReq &req, FsResp &resp) {
       img = EncodeTableBlock(it->second->blk_, false);
     }
   }
+  int rc = 0;
   if (img.empty()) {
-    resp.rc_ = ENOENT;
-    return ENOENT;
+    // Read here, not by the asker: one answer covers memory and CTE, and
+    // the asker's time limit covers both.
+    CLIO_CO_AWAIT(ReadOwnBlockCopy(req.dir_id_, req.block_, &img, rc));
   }
-  resp.str_ = std::move(img);
-  resp.rc_ = 0;
-  return 0;
+  if (rc == 0) resp.str_ = std::move(img);
+  resp.rc_ = static_cast<clio::run::u32>(rc);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 int Runtime::ApplyTablePush(const FsReq &req) {
@@ -2431,6 +2452,7 @@ clio::run::TaskResume Runtime::CollectDirRange(
     std::lock_guard<std::mutex> g(ns_mu_);
     root_depth = root->blk_.depth_;
   }
+  root.reset();  // CollectDir loads it again (see LoadBlock)
   const bool small = (1ULL << root_depth) * split_entries_ <= kScanTaskEntries;
   if (!small) {
     CLIO_CO_AWAIT(
@@ -2670,6 +2692,9 @@ clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
       req.have_ = copy ? slot->blk_.version_ : 0;
       req.reg_ = copy ? slot->reg_ : 0;
     }
+    // Not held across the call: when this node is the home, the call loads
+    // the block again, and a stale one is replaced only once nobody holds it.
+    slot.reset();
     bool lost = false;
     CLIO_CO_AWAIT(CallShard(home, op, req, resp, &lost));
     // Our own change is in our copy before our caller hears of it.

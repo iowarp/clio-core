@@ -349,7 +349,10 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
       break;
     case kTablePush: rc = ApplyTablePush(req); break;
     case kShardRenew: ServeRenew(req, resp); break;
-    case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
+    case kTableStandInFetch:
+      CLIO_CO_AWAIT(ServeStandInFetch(req, resp));
+      rc = static_cast<int>(resp.rc_);
+      break;
     case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));

@@ -1027,12 +1027,17 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   return 0;
 }
 
-bool Runtime::RecordNewer(const std::string &a, const std::string &b) {
+bool Runtime::RecordNewer(const std::string &a, const std::string &b,
+                          bool root) {
   Inode ia, ib;
   clio::run::u64 sa = 0, sb = 0;
   clio::run::u32 wa = 0, wb = 0;
-  if (!DecodeInodeRecord(a, &ia, &sa, &wa, nullptr)) return false;
-  if (!DecodeInodeRecord(b, &ib, &sb, &wb, nullptr)) return true;
+  bool fa = false, fb = false;
+  if (!DecodeInodeRecord(a, &ia, &sa, &wa, &fa)) return false;
+  if (!DecodeInodeRecord(b, &ib, &sb, &wb, &fb)) return true;
+  // "/" made anew while the nodes with its real record were down is not
+  // newer than that record, whatever its time says.
+  if (root && fa != fb) return fb;
   const clio::run::u64 ta = std::max(ia.ctime_, ia.mtime_);
   const clio::run::u64 tb = std::max(ib.ctime_, ib.mtime_);
   return ta > tb;
@@ -1100,10 +1105,16 @@ std::vector<clio::run::u32> Runtime::OtherContainers() {
 }
 
 void Runtime::DropDeadContainers(std::vector<clio::run::u32> *peers) {
+  std::lock_guard<std::mutex> g(meta_mu_);
   peers->erase(std::remove_if(peers->begin(), peers->end(),
                               [this](clio::run::u32 c) {
-                                return !clio::cte::core::ContainerNodeAlive(
-                                    pool_id_, c);
+                                if (clio::cte::core::ContainerNodeAlive(
+                                        pool_id_, c)) {
+                                  return false;
+                                }
+                                // Back later, it gets the full wait again.
+                                silent_peers_.erase(c);
+                                return true;
                               }),
                peers->end());
 }
@@ -1154,7 +1165,8 @@ clio::run::TaskResume Runtime::AskPeerRecords(
     }
     if (!asked[i]->found_) continue;
     const std::string theirs = asked[i]->value_.str();
-    if (rec->empty() || RecordNewer(theirs, *rec)) {
+    if (rec->empty() ||
+        RecordNewer(theirs, *rec, packed == FsPack(FsRootId()))) {
       *rec = theirs;
       *from = c;
     }
@@ -1244,7 +1256,7 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
       rc = EIO;
       CLIO_CO_RETURN;
     }
-    if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec))) {
+    if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec, root))) {
       CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, rc));
       if (rc != 0) {
         // Not kept here: serve nothing rather than the older record.
@@ -1312,20 +1324,38 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
   bool found = false, verified = true;
   CLIO_CO_AWAIT(LoadNewestRecord(packed, change, &rec, &found, &verified, rc));
   if (rc != 0) CLIO_CO_RETURN;
+  Inode now;
+  clio::run::u64 size = 0;
+  clio::run::u32 writer = kNoRecWriter;
+  bool fresh = false, unwritten = false;
+  bool newer = found && DecodeInodeRecord(rec, &now, &size, &writer, &fresh);
+  now.tag_id_ = FsUnpack(packed);  // not in the record
   {
-    Inode now;
-    clio::run::u64 size = 0;
-    clio::run::u32 writer = kNoRecWriter;
     std::lock_guard<std::mutex> g(meta_mu_);
     auto it = inodes_.find(packed);
     if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
       CLIO_CO_RETURN;  // another task did it
     }
-    InodeState &fi = *it->second;
-    if (found && DecodeInodeRecord(rec, &now, &size, &writer, nullptr) &&
-        now.ctime_ > fi.ctime_) {
-      TakeNewerAttrsLocked(now, &fi);
+    const InodeState &fi = *it->second;
+    newer = newer && now.ctime_ > fi.ctime_;
+    unwritten = fi.dirty_ || inode_dirty_.count(packed) != 0;
+  }
+  if (newer) {
+    // Before the attributes: until then the inode still counts as stale, so
+    // nobody is answered with the old size. Changes made here that no record
+    // holds yet may have made the file longer: never cut those off.
+    CLIO_CO_AWAIT(ReconcileStreamSize(
+        now, size, !unwritten && TakeForeignRecord(packed, rec, writer),
+        fresh));
+  }
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it == inodes_.end() || !StaleStandInLocked(packed, *it->second)) {
+      CLIO_CO_RETURN;
     }
+    InodeState &fi = *it->second;
+    if (newer && now.ctime_ > fi.ctime_) TakeNewerAttrsLocked(now, &fi);
     fi.peer_loss_ = verified ? loss : kUnverified;
   }
   CLIO_CO_RETURN;
@@ -1352,11 +1382,18 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
     const std::string &rec, clio::run::u64 size, clio::run::u32 writer,
     bool fresh) {
   CLIO_TASK_BODY_BEGIN
-  const clio::cte::core::TagId tag = fi->tag_id_;
   // Containers caching its attrs registered with an earlier incarnation of
   // this home: the next change goes to every container. A record written at
   // create (fresh) was never cached anywhere and has no stream to reconcile.
   fi->holders_unknown_ = NumContainers() > 1 && !fresh;
+  CLIO_CO_AWAIT(ReconcileStreamSize(
+      *fi, size, TakeForeignRecord(packed, rec, writer), fresh));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::TakeForeignRecord(clio::run::u64 packed, const std::string &rec,
+                                clio::run::u32 writer) {
   // A record another container wrote is reconciled with this container's
   // stream ONCE (kSet). A later reload of the same record (a rejoin notice
   // drops clean inodes) must not set the size again: appends merged here
@@ -1371,7 +1408,16 @@ clio::run::TaskResume Runtime::ReconcileLoadedInode(
       it->second = rec_hash;
     }
   }
-  if (fi->type_ == kFsTypeFile && !fresh) {
+  return served_elsewhere;
+}
+
+clio::run::TaskResume Runtime::ReconcileStreamSize(const Inode &ino,
+                                                   clio::run::u64 size,
+                                                   bool served_elsewhere,
+                                                   bool fresh) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::cte::core::TagId tag = ino.tag_id_;
+  if (ino.type_ == kFsTypeFile && !fresh) {
     // Another container stored the latest record: it served the inode while
     // this one was away (a failover), so this container's stream state is
     // older than the record -- a truncate there must not be undone by the

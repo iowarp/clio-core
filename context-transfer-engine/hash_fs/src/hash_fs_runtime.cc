@@ -1150,7 +1150,14 @@ clio::run::TaskResume Runtime::AdvanceSize(
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
   const clio::run::u64 adv_t0 = AdvNowUs();
-  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
+  int load_err = 0;
+  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_, &load_err, /*change=*/true));
+  if (load_err != 0) {
+    // A copy of an earlier outage may still be here: a change of it would
+    // store its old attributes as the newest record.
+    task->return_code_ = load_err;
+    CLIO_CO_RETURN;
+  }
   // Only a record this update dirties can fail it (see FlushInodes).
   const clio::run::u64 since = DirtySeq();
   std::shared_ptr<InodeState> fi = FindInode(task->tag_packed_);
