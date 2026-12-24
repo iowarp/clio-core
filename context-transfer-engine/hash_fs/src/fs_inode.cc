@@ -56,6 +56,9 @@ namespace ev = clio::run::evlat;
 namespace {
 /** Xattr key of an inode's record in the file's tag section. */
 constexpr const char *kInodeKey = "~i";
+/** Key of a record that lost to a stand-in's: this and the lost record's
+ *  term and change count (KeepLostRecord). */
+constexpr const char *kLostInodeKey = "~i.lost.";
 /** Format tag of inode records written before directories had records
  *  ("CFI1"): recognized only to say why such a volume is refused. */
 constexpr clio::run::u32 kOldInodeRecMagic = 0x31494643u;
@@ -1030,9 +1033,19 @@ bool Runtime::RecordNewer(const std::string &a, const std::string &b) {
   clio::run::u32 wa = 0, wb = 0;
   if (!DecodeInodeRecord(a, &ia, &sa, &wa, nullptr)) return false;
   if (!DecodeInodeRecord(b, &ib, &sb, &wb, nullptr)) return true;
-  const clio::run::u64 ta = std::max(ia.ctime_, ia.mtime_);
-  const clio::run::u64 tb = std::max(ib.ctime_, ib.mtime_);
-  return ta > tb;
+  // Within one term one container at a time stores the record, and counts.
+  if (ia.term_ != ib.term_) return ia.term_ > ib.term_;
+  return ia.push_seq_ > ib.push_seq_;
+}
+
+bool Runtime::ChangedOnBothSides(const std::string &own,
+                                 const std::string &standin) {
+  Inode io, is;
+  clio::run::u64 so = 0, ss = 0;
+  clio::run::u32 wo = 0, ws = 0;
+  return DecodeInodeRecord(own, &io, &so, &wo, nullptr) &&
+         DecodeInodeRecord(standin, &is, &ss, &ws, nullptr) &&
+         is.term_ == io.term_ + 1 && io.push_seq_ > is.term_seq_;
 }
 
 clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
@@ -1065,6 +1078,35 @@ clio::run::TaskResume Runtime::FetchStandInRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::KeepLostRecord(clio::run::u64 packed,
+                                              const std::string &own,
+                                              const std::string &standin,
+                                              clio::run::u32 from, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  Inode io, is;
+  clio::run::u64 own_size = 0, size = 0;
+  clio::run::u32 w = 0;
+  if (!DecodeInodeRecord(own, &io, &own_size, &w, nullptr) ||
+      !DecodeInodeRecord(standin, &is, &size, &w, nullptr)) {
+    CLIO_CO_RETURN;
+  }
+  const std::string key = kLostInodeKey + std::to_string(io.term_) + "." +
+                          std::to_string(io.push_seq_);
+  auto p = cte_.AsyncTagSetXattr(FsUnpack(packed), key, own, 0,
+                                 clio::run::PoolQuery::Local());
+  CLIO_CO_AWAIT(p);
+  rc = static_cast<int>(p->GetReturnCode());
+  if (rc != 0) CLIO_CO_RETURN;
+  HLOG(kError, "filesystem: inode {} was changed here as well, unknown to "
+       "container {} which then stood in and whose record is used: size {} "
+       "instead of {}, mode {:o} instead of {:o}. This home's record is kept "
+       "under the key {} of tag {}", packed, from, size, own_size,
+       is.mode_, io.mode_, key, packed);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
                                                   std::string *rec,
                                                   bool *found, bool &ok) {
@@ -1085,15 +1127,8 @@ clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
     bool changed = false;
     CLIO_CO_AWAIT(FetchStandInRecord(packed, &theirs, &from, &changed));
     if (!theirs.empty() && *found && changed && !RecordNewer(theirs, *rec)) {
-      // Either this home has the change already and the successor does not
-      // know, or both changed the inode, which takes a second home (#1704);
-      // the older change is then lost. Storing this record again puts it in
-      // place there too.
-      if (theirs != *rec) {
-        HLOG(kWarning, "filesystem: inode {}: this home's record is later "
-             "than the one container {} stored while it stood in, and "
-             "replaces it", packed, from);
-      }
+      // This home took the change over already and the successor does not
+      // know. Storing the record again puts it in place there too.
       int src = 0;
       CLIO_CO_AWAIT(StoreInodeRec(packed, *rec, src));
       if (src != 0) {
@@ -1103,7 +1138,12 @@ clio::run::TaskResume Runtime::AdoptStandInRecord(clio::run::u64 packed,
     }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec))) {
       int src = 0;
-      CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, src));
+      if (*found && ChangedOnBothSides(*rec, theirs)) {
+        // The successor lacked this home's last changes: it had been away
+        // (#1691), or this home went on alone behind a broken link (#1704).
+        CLIO_CO_AWAIT(KeepLostRecord(packed, *rec, theirs, from, src));
+      }
+      if (src == 0) CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, src));
       if (src != 0) {
         // Not kept here: serve nothing rather than the older record.
         ok = false;
@@ -1190,10 +1230,11 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   const clio::cte::core::TagId tag = FsUnpack(packed);
   std::string rec;
   bool found = false;
+  bool own_term = false;  // standing in, and this node changed it before
   {
     int lrc = 0;
-    CLIO_CO_AWAIT(
-        RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found, lrc));
+    CLIO_CO_AWAIT(RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found,
+                            lrc, &own_term));
     if (lrc != 0) {
       if (err != nullptr) *err = EIO;
       CLIO_CO_RETURN;
@@ -1242,6 +1283,11 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     CLIO_CO_RETURN;
   }
   fi->tag_id_ = tag;
+  if (InodeHome(packed) != container_id_ && !own_term) {
+    // Standing in: whatever is changed here is newer than all the home has.
+    ++fi->term_;
+    fi->term_seq_ = fi->push_seq_;
+  }
   CLIO_CO_AWAIT(ReconcileLoadedInode(packed, fi, rec, size, writer, fresh));
   std::lock_guard<std::mutex> lk(meta_mu_);
   // Dropped while the record was being read: it stays gone (#1150).

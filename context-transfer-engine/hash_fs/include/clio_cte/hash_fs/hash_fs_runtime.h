@@ -2648,9 +2648,34 @@ class Runtime : public clio::run::Container {
                                            std::string *rec,
                                            clio::run::u32 *from,
                                            bool *changed);
-  /** Whether inode record a was written after b (ctime/mtime; an
-   *  unreadable b loses). */
+  /**
+   * Whether inode record a is newer than b: by term, then by the number of
+   * changes. Never by time, since the two may come from nodes whose clocks
+   * differ. An unreadable b loses.
+   */
   static bool RecordNewer(const std::string &a, const std::string &b);
+  /**
+   * Whether the home changed an inode after the state its stand-in began
+   * with, so that both changed it.
+   * @param own the home's record
+   * @param standin the stand-in's record
+   */
+  static bool ChangedOnBothSides(const std::string &own,
+                                 const std::string &standin);
+  /**
+   * Keep the home's record of an inode that both changed under a key of its
+   * own before the stand-in's replaces it, and say so in the log. The key
+   * goes with the inode. The pages past the new size are not freed.
+   * @param packed the inode
+   * @param own the home's record
+   * @param standin the stand-in's record
+   * @param from the container that stood in
+   * @param rc receives 0, or the error that kept it from being stored
+   */
+  clio::run::TaskResume KeepLostRecord(clio::run::u64 packed,
+                                       const std::string &own,
+                                       const std::string &standin,
+                                       clio::run::u32 from, int &rc);
   /**
    * Stat an inode: the home's own copy, else this container's cached copy,
    * else a fetch from the home (which registers this container for pushes).

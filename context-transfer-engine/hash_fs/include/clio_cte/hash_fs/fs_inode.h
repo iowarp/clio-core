@@ -85,6 +85,12 @@ struct Inode {
    *  home restart look older than the copies its holders kept, and they
    *  ignored it (dirs_cache_after_home_restart). */
   clio::run::u64 push_seq_ = 0;
+  /** How often the inode passed to a container standing in for its home: such
+   *  a container adds one before its first change. Orders the records of the
+   *  two without comparing their clocks (RecordNewer). */
+  clio::run::u64 term_ = 0;
+  /** push_seq_ of the record the present term began with. */
+  clio::run::u64 term_seq_ = 0;
   /** Home: the largest size a completed push delivered to every holder.
    *  A write ending at or below it needs no push before its ack (#1452:
    *  every copy already reports at least that size). In memory only; 0
@@ -139,7 +145,11 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   e.Str(ino.parent_key_);
   e.U32(ino.volume_flags_);
   e.U32(ino.fold_version_);
-  e.U64(ino.push_seq_);  // optional on decode: older records end before it
+  // Optional on decode: records of older builds end before push_seq_ or
+  // before term_, and those builds ignore what follows.
+  e.U64(ino.push_seq_);
+  e.U64(ino.term_);
+  e.U64(ino.term_seq_);
   return p;
 }
 
@@ -168,6 +178,10 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
   }
   ino->push_seq_ = 0;
   if (!d.Done() && !d.U64(&ino->push_seq_)) return false;
+  ino->term_ = ino->term_seq_ = 0;
+  if (!d.Done() && (!d.U64(&ino->term_) || !d.U64(&ino->term_seq_))) {
+    return false;
+  }
   ino->orphan_ = (flags & kInodeRecOrphan) != 0;
   ino->has_xattr_ = (flags & kInodeRecXattr) != 0;
   if (fresh != nullptr) *fresh = (flags & kInodeRecFresh) != 0;
