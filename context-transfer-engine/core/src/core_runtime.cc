@@ -238,6 +238,7 @@ clio::run::u64 TestReplicaWritePauseMs(const std::string &blob_name) {
   }
   return std::strtoull(spec.c_str() + colon + 1, nullptr, 10);
 }
+constexpr double kSpaceHoldPollUs = 200.0;  ///< poll while SpaceHeld()
 /**
  * Test hook (#1741): CLIO_TEST_SPACE_PAUSE_MS holds every allocation and free
  * that long after the bdev did it and before the target's count includes it.
@@ -2084,13 +2085,11 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           // while GetStats was in flight, so remaining_size predates it.
           // Writing it back erased an eviction's freed bytes and failed the
           // put that evicted for room (cte_evict_trigger under ubsan). Keep
-          // the incremental figure; the next period resyncs.
+          // the incremental figure; the next period resyncs, at the latest
+          // SyncOverdueSpace.
           // The same while one is open (#1741): the bdev may have done it
           // already, and it would then be booked a second time.
-          if (target_info->space_epoch_ == epoch_before &&
-              target_info->space_open_ == 0) {
-            target_info->remaining_space_ = remaining_size;
-          }
+          StoreSpace(*target_info, epoch_before, remaining_size);
           // The device's capacity can change (a safe_bdev member added,
           // lost or replaced); df and the dashboard follow within a period.
           if (total_size != 0) target_info->max_capacity_ = total_size;
@@ -2126,6 +2125,8 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           }
         }
       }
+
+      CLIO_CO_AWAIT(SyncOverdueSpace(target_id));
 
       // Evacuation Check (Cordon & Drain)
       // Per policy:
@@ -11035,6 +11036,9 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     bool alloc_success = false;
     const auto pext_a0 = pext_now();
     pext.copy += pext_us(pext_c0, pext_a0);
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
     SpaceOp space_op(this, selected_target_id);
     CLIO_CO_AWAIT(AllocateFromTarget(target_info_copy, req,
                                      ReserveOf(target_info_copy), out_blocks,
@@ -11586,6 +11590,9 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
            blob_info.blob_name_.str(), new_size, layout);
     }
     clio::run::u32 free_result = 0;
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
     SpaceOp space_op(this, pool_id);
     CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
     if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
@@ -12201,6 +12208,9 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
            "(plan)", layout);
     }
     clio::run::u32 free_result = 0;
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
     SpaceOp space_op(this, pool_id);
     CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
     if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {

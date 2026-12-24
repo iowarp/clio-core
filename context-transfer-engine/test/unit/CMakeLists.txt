@@ -1379,11 +1379,13 @@ target_link_libraries(test_cte_space_count
     clio::run::bdev_client
     ctp::cxx
     ${CMAKE_THREAD_LIBS_INIT})
-add_test(NAME cte_space_count COMMAND test_cte_space_count)
-set_tests_properties(cte_space_count PROPERTIES
-    TIMEOUT 300
-    LABELS "unit;cte"
-    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
+foreach(_phase booking release load)
+  add_test(NAME cte_space_count_${_phase} COMMAND test_cte_space_count)
+  set_tests_properties(cte_space_count_${_phase} PROPERTIES
+      TIMEOUT 300
+      LABELS "unit;cte"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;CLIO_SPACE_PHASE=${_phase}")
+endforeach()
 
 add_executable(test_fs_inode_table test_fs_inode_table.cc)
 target_include_directories(test_fs_inode_table PRIVATE

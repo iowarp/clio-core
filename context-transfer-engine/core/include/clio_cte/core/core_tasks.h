@@ -314,6 +314,10 @@ struct TargetInfo {
   // one is open, or when one finished since it asked.
   clio::run::u64 space_epoch_;
   clio::run::u64 space_open_;
+  // When (steady ms) the refresh last set remaining_space_, and when it last
+  // held bookings back to get there (Runtime::SyncOverdueSpace).
+  clio::run::u64 space_synced_ms_;
+  clio::run::u64 space_held_ms_;
   clio::run::u64 max_capacity_;     // Total (max) capacity in bytes, fixed at register
   clio::run::bdev::PerfMetrics perf_metrics_;  // Performance metrics from bdev
   clio::run::u32 expected_ttl_days_; // Predictive device TTL (defaults to 999999)
@@ -334,6 +338,8 @@ struct TargetInfo {
         remaining_space_(0),
         space_epoch_(0),
         space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile),
@@ -351,6 +357,8 @@ struct TargetInfo {
         remaining_space_(0),
         space_epoch_(0),
         space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile) {}
@@ -369,6 +377,8 @@ struct TargetInfo {
         remaining_space_(other.remaining_space_),
         space_epoch_(other.space_epoch_),
         space_open_(other.space_open_),
+        space_synced_ms_(other.space_synced_ms_),
+        space_held_ms_(other.space_held_ms_),
         max_capacity_(other.max_capacity_),
         perf_metrics_(other.perf_metrics_),
         expected_ttl_days_(other.expected_ttl_days_),
@@ -389,6 +399,8 @@ struct TargetInfo {
       remaining_space_ = other.remaining_space_;
       space_epoch_ = other.space_epoch_;
       space_open_ = other.space_open_;
+      space_synced_ms_ = other.space_synced_ms_;
+      space_held_ms_ = other.space_held_ms_;
       max_capacity_ = other.max_capacity_;
       perf_metrics_ = other.perf_metrics_;
       expected_ttl_days_ = other.expected_ttl_days_;

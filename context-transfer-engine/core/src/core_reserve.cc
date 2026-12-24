@@ -49,8 +49,11 @@
  * reserve free (AllocateBlocksTask::leave_free_).
  */
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include <clio_cte/core/core_runtime.h>
@@ -70,6 +73,38 @@ constexpr std::chrono::milliseconds kReserveIdle(1000);
  *  long enough for a commit round under way to return what it holds. */
 constexpr std::chrono::milliseconds kReserveIdleDry(50);
 constexpr double kReservePollUs = 1000.0;
+constexpr double kSpaceHoldPollUs = 200.0;
+
+/** Longest time a target's count goes unchecked before new allocations and
+ *  frees are held back for the check, and for how long at most. */
+constexpr clio::run::u64 kSpaceSyncMaxAgeMs = 30000;
+constexpr clio::run::u64 kSpaceHoldMs = 100;
+
+/** @return a steady clock in ms */
+clio::run::u64 NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+/** @return kSpaceSyncMaxAgeMs, or CLIO_TEST_SPACE_SYNC_AGE_MS (test hook) */
+clio::run::u64 SpaceSyncMaxAgeMs() {
+  static const clio::run::u64 ms = [] {
+    const std::string e =
+        ctp::SystemInfo::Getenv("CLIO_TEST_SPACE_SYNC_AGE_MS");
+    return e.empty() ? kSpaceSyncMaxAgeMs : std::stoull(e);
+  }();
+  return ms;
+}
+
+/** Test hook: the first debit books this much too much, a count gone wrong. */
+clio::run::u64 TakeTestDrift() {
+  static std::atomic<clio::run::u64> drift{[] {
+    const std::string e = ctp::SystemInfo::Getenv("CLIO_TEST_SPACE_DRIFT");
+    return e.empty() ? 0ull : std::stoull(e);
+  }()};
+  return drift.load(std::memory_order_relaxed) == 0 ? 0 : drift.exchange(0);
+}
 
 clio::run::u64 AllocSize(clio::run::u64 size) {
   return (size + kAllocUnit - 1) / kAllocUnit * kAllocUnit;
@@ -158,6 +193,9 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
         // The allocator knows what is free; the count here lags it.
         t.remaining_space_ = std::numeric_limits<clio::run::u64>::max();
         got.clear();
+        while (SpaceHeld()) {
+          CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+        }
         op = std::make_unique<SpaceOp>(this, t.bdev_client_.pool_id_);
         CLIO_CO_AWAIT(AllocateFromTarget(
             t, need, share == ReserveShare::kMost ? ReserveOf(t) / 4 : 0, got, ok));
@@ -235,7 +273,7 @@ void Runtime::DebitTarget(const clio::run::PoolId &target_id,
   clio::run::ScopedCoRwReadLock read_lock(target_lock_);
   TargetInfo *ti = registered_targets_.find(target_id);
   if (ti == nullptr) return;
-  const clio::run::u64 bytes = Footprint(*ti, blocks);
+  const clio::run::u64 bytes = Footprint(*ti, blocks) + TakeTestDrift();
   ctp::ipc::atomic_ref<clio::run::u64> rs(ti->remaining_space_);
   clio::run::u64 cur = rs.load(std::memory_order_relaxed);
   while (!rs.compare_exchange_weak(cur, cur > bytes ? cur - bytes : 0,
@@ -250,6 +288,83 @@ void Runtime::CreditTarget(const clio::run::PoolId &target_id,
   if (ti == nullptr) return;
   ctp::ipc::atomic_ref<clio::run::u64>(ti->remaining_space_)
       .fetch_add(Footprint(*ti, blocks), std::memory_order_relaxed);
+}
+
+bool Runtime::SpaceHeld() const {
+  const clio::run::u64 until =
+      space_hold_until_ms_.load(std::memory_order_relaxed);
+  return until != 0 && NowMs() < until;
+}
+
+bool Runtime::StoreSpace(TargetInfo &target, clio::run::u64 epoch_before,
+                         clio::run::u64 remaining) {
+  if (target.space_epoch_ != epoch_before || target.space_open_ != 0) {
+    return false;
+  }
+  target.remaining_space_ = remaining;
+  target.space_synced_ms_ = NowMs();
+  return true;
+}
+
+clio::run::TaskResume Runtime::SyncOverdueSpace(
+    const clio::run::PoolId &target_id) {
+#ifdef CLIO_ENABLE_BOOST_COROUTINES
+  clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
+#endif
+  CLIO_TASK_BODY_BEGIN
+  {
+    clio::run::bdev::Client bdev;
+    clio::run::PoolQuery query;
+    clio::run::u64 synced = 0;
+    const clio::run::u64 now = NowMs();
+    {
+      clio::run::ScopedCoRwWriteLock write_lock(target_lock_);
+      TargetInfo *ti = registered_targets_.find(target_id);
+      if (ti == nullptr) CLIO_CO_RETURN;
+      if (ti->space_synced_ms_ == 0) ti->space_synced_ms_ = now;
+      synced = ti->space_synced_ms_;
+      // Also that long between two attempts: each may cost kSpaceHoldMs.
+      if (now - std::max(synced, ti->space_held_ms_) < SpaceSyncMaxAgeMs()) {
+        CLIO_CO_RETURN;
+      }
+      ti->space_held_ms_ = now;
+      bdev = ti->bdev_client_;
+      query = ti->target_query_;
+    }
+    const clio::run::u64 until = now + kSpaceHoldMs;
+    space_hold_until_ms_.store(until);
+    clio::run::u64 open = 1;
+    clio::run::u64 epoch = 0;
+    while (true) {
+      {
+        clio::run::ScopedCoRwReadLock read_lock(target_lock_);
+        TargetInfo *ti = registered_targets_.find(target_id);
+        if (ti == nullptr) break;
+        open = ctp::ipc::atomic_ref<clio::run::u64>(ti->space_open_).load();
+        epoch = ctp::ipc::atomic_ref<clio::run::u64>(ti->space_epoch_).load();
+      }
+      if (open == 0 || NowMs() >= until) break;
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
+    bool stored = false;
+    if (open == 0) {
+      auto stats = bdev.AsyncGetStats(query);
+      CLIO_CO_AWAIT(stats);
+      if (stats->GetReturnCode() == 0) {
+        clio::run::ScopedCoRwWriteLock write_lock(target_lock_);
+        TargetInfo *ti = registered_targets_.find(target_id);
+        stored = ti != nullptr && StoreSpace(*ti, epoch, stats->remaining_size_);
+      }
+    }
+    space_hold_until_ms_.store(0);
+    if (!stored) {
+      HLOG(kWarning, "CTE target {}.{}: free space not checked against the "
+           "device for {} ms ({} allocations or frees under way)",
+           target_id.major_, target_id.minor_, NowMs() - synced, open);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::OpenSpaceOp(const clio::run::PoolId &target_id) {

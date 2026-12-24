@@ -1458,7 +1458,8 @@ private:
    * the target's count includes it. Every AsyncAllocateBlocks and
    * AsyncFreeBlocks of a running core belongs inside one: the stats refresh
    * leaves the count alone meanwhile, as it cannot tell whether the bdev's
-   * answer already includes the change (#1741).
+   * answer already includes the change (#1741). Closed by its destructor, so
+   * on every way out. Before opening one, wait while SpaceHeld().
    */
   class SpaceOp {
    public:
@@ -1491,6 +1492,28 @@ private:
     clio::run::PoolId target_id_;
     bool changed_ = false;
   };
+  /** @return whether new SpaceOps must wait (at most kSpaceHoldMs). */
+  bool SpaceHeld() const;
+  /**
+   * Store the bdev's figure as a target's free space, unless a SpaceOp is
+   * open or one ended since the bdev was asked. Caller holds target_lock_
+   * for writing.
+   * @param target the target
+   * @param epoch_before its space_epoch_ before the bdev was asked
+   * @param remaining the bdev's figure
+   * @return whether it was stored
+   */
+  static bool StoreSpace(TargetInfo &target, clio::run::u64 epoch_before,
+                         clio::run::u64 remaining);
+  /**
+   * Under constant load some SpaceOp is always open, and the periodic refresh
+   * would never correct the count. If that has gone on for kSpaceSyncMaxAgeMs,
+   * hold new SpaceOps back for a moment, and refresh once none is open.
+   * @param target_id the target
+   */
+  clio::run::TaskResume SyncOverdueSpace(const clio::run::PoolId &target_id);
+  /** Steady time (ms) until which new SpaceOps wait; 0: they don't. */
+  std::atomic<clio::run::u64> space_hold_until_ms_{0};
   /** Count an open SpaceOp on a target. */
   void OpenSpaceOp(const clio::run::PoolId &target_id);
   /** End one; `changed`: a refresh that asked before now is out of date. */
