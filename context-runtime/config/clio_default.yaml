@@ -524,6 +524,10 @@ compose:
     #   file tier costs one unit of memory up front; use e.g. "64MB" there.
     # Bdev pool ids are <core major + device index>.<1 + node>, so two cores
     # on one runtime never share a device; give each device its own path.
+    # Of a target that survives a restart (persistence_level other than
+    # "volatile"), 1/64 of capacity_limit, at most 64MB, is kept back for the
+    # writes that free space, so that a full store can still delete files. It
+    # is not reported as free space and has no option.
     storage:
       - path: "${CLIO_STORAGE_ROOT}/cte_disk_tier.dat"
         bdev_type: "file"

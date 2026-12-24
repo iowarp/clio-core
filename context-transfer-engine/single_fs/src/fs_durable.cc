@@ -274,7 +274,7 @@ int Fs::Mount() {
     put_pages_.clear();
     untracked_pages_.clear();
   }
-  (void)store_.CheckRoom();  // what the first creates may use
+  (void)store_.CheckRoom(store_.Admitted());  // for the first creates
   stop_ = false;
   reaper_stop_ = false;
   thread_ = std::thread([this] { Loop(); });
@@ -686,7 +686,7 @@ bool Fs::MakeRoom() {
   }
   room_frees_ = frees;
   room_time_ = std::chrono::steady_clock::now();
-  if (rc == 0 && store_.CheckRoom()) return true;
+  if (rc == 0 && store_.CheckRoom(admitted_written_.load())) return true;
   store_.SetFull();
   return false;
 }
@@ -720,8 +720,10 @@ int Fs::WriteBack() {
   u64 s_seq = 0;
   Chunk chunk;
   bool have_chunk = false;
+  u64 admitted = 0;
   {
     std::lock_guard<NsMutex> g(mu_);
+    admitted = store_.Admitted();  // under mu_, so all of it is applied
     have_chunk = TakeJournalLocked(&chunk);
     s_seq = have_chunk ? chunk.last_seq : durable_seq_.load();
     // Frees at or before S not deleted yet: the superblock carries them,
@@ -776,6 +778,7 @@ int Fs::WriteBack() {
     s->frees = frees;
   });
   if (rc != 0) return rc;
+  admitted_written_.store(admitted);
   std::vector<u64> covered;
   {
     std::lock_guard<NsMutex> g(mu_);
@@ -853,7 +856,8 @@ void Fs::Loop() {
           now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
         sync_asked_ = false;
         last_wb = now;
-        (void)WriteBack();
+        // A new count while creates go on: MakeRoom would make them wait.
+        if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
       } else {
         (void)FlushJournal();
       }

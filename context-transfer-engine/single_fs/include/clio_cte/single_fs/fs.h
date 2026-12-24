@@ -434,6 +434,20 @@ class Fs {
    *  share of a directory block and of the journal, in 4 KiB units. */
   static constexpr u64 kCreateRoom = 16 * 1024;
   /**
+   * Take room for a change that makes the namespace larger, and start a
+   * write-back in the background when little is left. Caller holds mu_.
+   * @param bytes an upper bound of what its items will occupy
+   * @return false if there is none left: return kNoRoom
+   */
+  bool AdmitLocked(u64 bytes) {
+    if (!store_.Admit(bytes)) return false;
+    if (store_.RoomLow()) {
+      sync_asked_ = true;
+      dcv_.notify_one();
+    }
+    return true;
+  }
+  /**
    * Run an operation that makes the namespace larger; if the store is full,
    * make room and run it once more. A full store must not take new names:
    * they would use up the reserve its deletes need (#1686).
@@ -604,6 +618,8 @@ class Fs {
   std::condition_variable_any reap_idle_cv_;  ///< with mu_: nothing to reap
   std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
   std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
+  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
+                                          ///< last write-back
   u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
   std::chrono::steady_clock::time_point room_time_;  ///< of the last try
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other

@@ -165,14 +165,16 @@ int Store::WriteBlob(const core::TagId &tag, const std::string &name,
                                  PoolQuery::Local()));
 }
 
-bool Store::CheckRoom() {
+bool Store::CheckRoom(u64 written) {
   // Room for a data page and the items of a few new files.
   constexpr clio::run::u64 kRoom = 2 * kPageSize;
   auto f = core_.AsyncGetCapacity(PoolQuery::Local());
   f.Wait();
   if (f->GetReturnCode() == 0 && f->remaining_capacity_ >= kRoom) {
-    admit_.store(static_cast<clio::run::i64>(f->remaining_capacity_ / 2),
-                 std::memory_order_relaxed);
+    const u64 grant = f->remaining_capacity_ / 2;
+    admit_low_.store(written + grant / 2, std::memory_order_relaxed);
+    low_told_.store(false, std::memory_order_relaxed);
+    admit_limit_.store(written + grant, std::memory_order_relaxed);
     full_.store(false, std::memory_order_relaxed);
   }
   return !Full();

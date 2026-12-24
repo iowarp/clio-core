@@ -77,15 +77,30 @@ class Store {
   /** Note that the store is full. */
   void SetFull() {
     full_.store(true, std::memory_order_relaxed);
-    admit_.store(0, std::memory_order_relaxed);
+    admit_limit_.store(0, std::memory_order_relaxed);
   }
   /**
    * Ask the core for its free space, and end Full() if there is some again.
-   * What Admit() hands out from here on is bounded by it, so the caller first
-   * writes back everything admitted before: the core does not know of it.
+   * What is admitted but not yet written is not in the core's count, so it is
+   * taken off here.
+   * @param written Admitted() when everything admitted until then had been
+   *        applied and was about to be written back; it is written now
    * @return true if the store is not full (any more)
    */
-  bool CheckRoom();
+  bool CheckRoom(clio::run::u64 written);
+  /** @return bytes admitted since the store was opened */
+  clio::run::u64 Admitted() const {
+    return admitted_.load(std::memory_order_relaxed);
+  }
+  /**
+   * Whether half of what the last CheckRoom allowed is used up, so that a
+   * write-back should make a new count before the rest is gone too.
+   * @return true once per CheckRoom
+   */
+  bool RoomLow() {
+    if (Admitted() < admit_low_.load(std::memory_order_relaxed)) return false;
+    return !low_told_.exchange(true, std::memory_order_relaxed);
+  }
   /**
    * Take room for a change that makes the namespace larger. The change is only
    * written back later, so it is counted here when it is made.
@@ -94,8 +109,11 @@ class Store {
    */
   bool Admit(clio::run::u64 bytes) {
     if (Full()) return false;
-    const auto n = static_cast<clio::run::i64>(bytes);
-    return admit_.fetch_sub(n, std::memory_order_relaxed) >= n;
+    const clio::run::u64 end =
+        admitted_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    if (end <= admit_limit_.load(std::memory_order_relaxed)) return true;
+    admitted_.fetch_sub(bytes, std::memory_order_relaxed);
+    return false;
   }
 
   /**
@@ -381,7 +399,10 @@ class Store {
                 const std::string &bytes, bool in_place, bool commit = false);
 
   std::atomic<bool> full_{false};  ///< see Full()
-  std::atomic<clio::run::i64> admit_{0};  ///< bytes Admit() may still give out
+  std::atomic<clio::run::u64> admitted_{0};     ///< see Admitted()
+  std::atomic<clio::run::u64> admit_limit_{0};  ///< admitted_ may reach this
+  std::atomic<clio::run::u64> admit_low_{0};    ///< RoomLow() from here on
+  std::atomic<bool> low_told_{false};           ///< RoomLow() said so already
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a
