@@ -102,6 +102,17 @@ public:
   int client_port_ = 0;
 
   /**
+   * On a client's request over a socket (kSerializeIn): who sent it, and
+   * which of its requests it is (#1706). client_inc_ is one random number per
+   * client process, request_seq_ counts that process's requests from 1, and
+   * resent_ says that the client sent this one before and got no answer. The
+   * runtime recognises repeats by them (ClientRequestLog). 0 = unset.
+   */
+  u64 client_inc_ = 0;
+  u64 request_seq_ = 0;
+  bool resent_ = false;
+
+  /**
    * Sending runtime's node id and incarnation (its server generation, set
    * at startup), stamped on every runtime-to-runtime message (#1148). A
    * receiver that sees a node's incarnation change knows that node
@@ -149,6 +160,9 @@ public:
         task_infos_(std::move(other.task_infos_)),
         msg_type_(other.msg_type_),
         client_port_(other.client_port_),
+        client_inc_(other.client_inc_),
+        request_seq_(other.request_seq_),
+        resent_(other.resent_),
         sender_node_(other.sender_node_),
         sender_inc_(other.sender_inc_),
         federated_(other.federated_),
@@ -163,6 +177,9 @@ public:
       task_infos_ = std::move(other.task_infos_);
       msg_type_ = other.msg_type_;
       client_port_ = other.client_port_;
+      client_inc_ = other.client_inc_;
+      request_seq_ = other.request_seq_;
+      resent_ = other.resent_;
       sender_node_ = other.sender_node_;
       sender_inc_ = other.sender_inc_;
       federated_ = other.federated_;
@@ -307,7 +324,7 @@ public:
   void serialize(Ar &ar) {
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_);
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
     serializer_.Finalize();
     ar(buffer_);
   }
@@ -472,7 +489,7 @@ public:
   void serialize(Ar &ar) {
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_);
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
     ar(data_);
     // Reinitialize deserializer with new data
     new (&deserializer_)

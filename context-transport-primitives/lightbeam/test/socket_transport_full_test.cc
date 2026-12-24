@@ -669,6 +669,54 @@ void TestAcceptNewClient() {
   std::cout << "[Socket AcceptNewClient] Test passed!\n";
 }
 
+/**
+ * A client that disconnects is dropped once, however often its descriptor was
+ * reported ready. The number goes to the next socket the process opens, which
+ * a left-over event must not close (#1706).
+ */
+void TestDroppedClientLeavesNothing() {
+  std::cout << "\n==== Testing Socket Dropped Client ====\n";
+  EventManager em;
+  SocketTransport server(TransportMode::kServer, "127.0.0.1", "tcp", 9112);
+  server.RegisterEventManager(em);
+  auto client = std::make_unique<SocketTransport>(TransportMode::kClient,
+                                                  "127.0.0.1", "tcp", 9112);
+  TestMeta hello;
+  hello.request_id = 1;
+  int rc = client->Send(hello);
+  assert(rc == 0);
+  TestMeta got;
+  auto info = RecvWithRetry(&server, got);
+  assert(info.rc == 0);
+
+  // The end of the stream stays readable: every wait reports it once more.
+  client.reset();
+  for (int i = 0; i < 3; ++i) em.Wait(100000);
+  auto end = RecvWithRetry(&server, got);
+  assert(end.rc != 0 && end.rc != EAGAIN);
+  assert(end.fd_ == info.fd_);
+
+  // An answer to it has nowhere to go.
+  TestMeta late;
+  late.client_info_.fd_ = info.fd_;
+  rc = server.Send(late);
+  assert(rc != 0);
+
+  // The next sockets take the number, and must survive the server's receive.
+  SocketTransport other(TransportMode::kServer, "127.0.0.1", "tcp", 9113);
+  SocketTransport peer(TransportMode::kClient, "127.0.0.1", "tcp", 9113);
+  for (int i = 0; i < 5; ++i) {
+    auto idle = server.Recv(got);
+    assert(idle.rc == EAGAIN);
+  }
+  hello.request_id = 2;
+  rc = peer.Send(hello);
+  assert(rc == 0);
+  info = RecvWithRetry(&other, got);
+  assert(info.rc == 0 && got.request_id == 2);
+  std::cout << "[Socket Dropped Client] Test passed!\n";
+}
+
 int main() {
   TestTcpBasic();
   TestMultipleBulks();
@@ -685,6 +733,7 @@ int main() {
   TestBidirectional();
   TestMultiClient();
   TestMultiClientWithEM();
+  TestDroppedClientLeavesNothing();
   TestFactoryTcp();
 #ifndef _WIN32
   TestFactoryIpc();

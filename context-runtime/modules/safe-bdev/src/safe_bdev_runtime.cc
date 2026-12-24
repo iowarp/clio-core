@@ -1668,7 +1668,8 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
   alloc_log_.Append();  // survives a process crash, as AllocateBlocks
   if (mode == clio::run::bdev::FreeMode::kRelease) {
     for (size_t i = 0; i < task->blocks_.size(); ++i) {
-      held_bytes_.fetch_sub(task->blocks_[i].size_, std::memory_order_relaxed);
+      held_bytes_.fetch_sub(clio::run::bdev::HeldSpace(task->blocks_[i].size_),
+                            std::memory_order_relaxed);
     }
   }
   task->return_code_ = 0;
@@ -1681,7 +1682,7 @@ void Runtime::HoldBlocks(const clio::run::priv::vector<Block> &blocks,
   clio::run::u64 bytes = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
     const Block &b = blocks[i];
-    bytes += b.size_;
+    bytes += clio::run::bdev::HeldSpace(b.size_);
     alloc_log_.LogPendingFree(kAllocGroup, b.offset_, b.size_, 0, owner);
   }
   alloc_log_.Append();

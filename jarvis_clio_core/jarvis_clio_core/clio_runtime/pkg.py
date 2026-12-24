@@ -105,7 +105,7 @@ class ClioRuntime(Service):
                         'does not match the future waiting at its net_key, '
                         'instead of only logging it (#968).'),
                 'type': bool,
-                'default': False
+                'default': True
             },
             {
                 'name': 'queue_depth',

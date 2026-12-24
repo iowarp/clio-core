@@ -88,6 +88,17 @@ enum class AllocLogType : clio::run::u32 {
 inline constexpr clio::run::u64 kAllocLogVersion = 2;
 
 /**
+ * Device space a block takes: allocators give out whole 4 KiB units. A held
+ * block counts as free (GetStats), so it must count for what comes back.
+ * @param size the block's size
+ * @return its size in whole units
+ */
+inline constexpr clio::run::u64 HeldSpace(clio::run::u64 size) {
+  constexpr clio::run::u64 kUnit = 4096;
+  return (size + kUnit - 1) / kUnit * kUnit;
+}
+
+/**
  * Who asked for a block to be held: one container of the pool whose metadata
  * log must be durable before the block may be reused (#1605).
  */
@@ -306,7 +317,8 @@ class AllocatorLog {
     return out;
   }
 
-  /** Bytes held across all groups and owners (appended records). */
+  /** Space held across all groups and owners (appended records), in whole
+   *  units (HeldSpace). */
   clio::run::u64 held_bytes() {
     std::lock_guard<std::mutex> lock(mu_);
     return held_bytes_;
@@ -548,7 +560,7 @@ class AllocatorLog {
   clio::run::u64 append_seq_ = 0;   /**< Bumped by every AppendLocked write */
   clio::run::u64 durable_seq_ = 0;  /**< append_seq_ covered by a completed sync */
   clio::run::u64 records_on_disk_ = 0;
-  clio::run::u64 held_bytes_ = 0;  /**< Bytes of the held blocks in live_ */
+  clio::run::u64 held_bytes_ = 0;  /**< HeldSpace of the held blocks in live_ */
   clio::run::u64 version_ = 1;     /**< Version the file declares */
   bool refused_ = false;           /**< Replay met a format it cannot read */
   std::mutex mu_;
@@ -690,7 +702,9 @@ class AllocatorLog {
   void UnholdLocked(const std::map<clio::run::u64, LiveBlock> &blocks,
                     clio::run::u64 offset) {
     auto it = blocks.find(offset);
-    if (it != blocks.end() && it->second.held) held_bytes_ -= it->second.size;
+    if (it != blocks.end() && it->second.held) {
+      held_bytes_ -= HeldSpace(it->second.size);
+    }
   }
 
   /** Apply a single record to the in-memory recovered model. */
@@ -709,7 +723,7 @@ class AllocatorLog {
         if (git == live_.end()) break;
         auto it = git->second.find(rec.offset);
         if (it == git->second.end()) break;
-        if (!it->second.held) held_bytes_ += it->second.size;
+        if (!it->second.held) held_bytes_ += HeldSpace(it->second.size);
         it->second.held = true;
         it->second.owner = HoldOwner{rec.row, rec.reserved};
         break;
