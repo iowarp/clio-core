@@ -365,7 +365,7 @@ def t_refill_second_disk(ctx):
     time.sleep(1)
   ctx.metrics['node1_said'] = seen
   ctx.metrics['at_the_end'] = st
-  ctx.check(seen and seen[-1] == 'data lost', f'node 1 says {seen}')
+  ctx.check(seen and seen[-1] == 'unconfirmed', f'node 1 says {seen}')
   n, bad, first = _tree(ctx, 0, 'check', size)
   ctx.metrics['gone'] = bad
 
@@ -438,9 +438,14 @@ def t_new_disk_no_copy_node(ctx):
   ctx.check('EIO' in res['change'] or 'EIO' in res['create'],
             f'nothing was refused: {res}')
   _start_node(ctx, 2)
-  took, st = ctx.cl.wait_copies(ctx.hosts[0], 600)
-  ctx.check(took is not None, f'never complete again: {st}')
-  ctx.check(ctx.cl._wait_mount(h1, 60), 'node 1: the mount did not recover')
+  # Everything is on two nodes again. But node 1 may have changed something
+  # while node 2 was down, which only its old disk knew: not "complete".
+  st = _wait_state(ctx, 0, lambda st: len(st) == len(ctx.hosts) and all(
+      s['complete'] or (c == 1 and s['originals'] == 'unconfirmed' and
+                        s['copies'][0]['state'] == 'complete')
+      for c, s in st.items()), 'copies back', 300)
+  ctx.metrics['node1_says'] = st[1]['originals']
+  ctx.check(ctx.cl.mount(h1), 'node 1: no mount with node 2 back')
   ctx.cl.agents.pop(h1, None)
   ctx.metrics['back'] = res = run('change', 'b')
   ctx.check(all(list(how) == ['ok'] for how in res.values()),

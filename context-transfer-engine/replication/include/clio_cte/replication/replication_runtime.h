@@ -469,7 +469,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
     std::atomic<bool> originals_{false};
     /** Every copy was complete once, on some store of this container. */
     bool whole_once_ = false;
-    /** It was, and now no holder has all of them: something is gone. */
+    /** It was, and no holder can confirm that it had everything when this
+     *  store was replaced: something may be gone. */
     bool lost_ = false;
     /** Copies: per holder, the store that got all of this owner's. */
     std::unordered_map<clio::run::u32, std::string> complete_;

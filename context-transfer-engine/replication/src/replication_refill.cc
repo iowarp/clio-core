@@ -395,7 +395,7 @@ bool Runtime::GiveUpFetch() {
     return false;
   }
   if (now >= refill_.next_refusal_log_) {
-    refill_.next_refusal_log_ = now + std::chrono::seconds(10);
+    refill_.next_refusal_log_ = now + std::chrono::seconds(60);
     HLOG(kError, "replication: this node's store is new and lacks what the "
          "node had. The node with the copies, container {}, does not answer, "
          "so operations on what may be missing fail until it is back",
@@ -601,10 +601,16 @@ clio::run::TaskResume Runtime::RestoreOriginals() {
   if (!pulled || (!whole_once && !all_answered)) CLIO_CO_RETURN;
   if (whole_once && !covered) {
     if (!refill_.lost_) {
-      HLOG(kError, "replication: this node's store was replaced, and no other "
-           "node has a complete copy of what it held: some data is lost");
+      HLOG(kError, "replication: this node's store was replaced. All that the "
+           "nodes with its copies hold is back, but no node can confirm that "
+           "they had everything: what changed here while one of them was down, "
+           "or had a new store too, may be lost");
     }
     refill_.lost_ = true;
+    // What there is has been fetched: operations need not ask any more.
+    const std::string gone;
+    CLIO_CO_AWAIT(PutNote(kNewKey, gone, container_id_, ok));
+    if (ok) refill_.new_ = false;
     CLIO_CO_RETURN;
   }
   CLIO_CO_AWAIT(PutNote(kOriginalsKey, refill_.store_, container_id_, ok));
@@ -767,7 +773,8 @@ clio::run::TaskResume Runtime::CopiesStatus(std::string &out) {
     const clio::run::u32 c = (container_id_ + 1 + i) % n;
     const size_t missed = missed_.Count(c);
     const bool alive = ContainerAlive(c);
-    const bool whole = alive && now[i].has_ && missed == 0 &&
+    // has_ is never set for a store that is not confirmed itself.
+    const bool whole = alive && (now[i].has_ || refill_.lost_) && missed == 0 &&
                        refill_.complete_[c] == now[i].id_;
     const bool busy = refill_.pushing_ && refill_.with_ == c;
     all = all && whole;
@@ -778,7 +785,7 @@ clio::run::TaskResume Runtime::CopiesStatus(std::string &out) {
             << ComparedJson(refill_.last_[c]) << "}";
   }
   res << "{\"complete\":" << (all ? "true" : "false") << ",\"originals\":\""
-      << (refill_.originals_ ? "complete" : refill_.lost_ ? "data lost"
+      << (refill_.originals_ ? "complete" : refill_.lost_ ? "unconfirmed"
           : refill_.pulling_ ? "copying" : "waiting")
       << "\",\"originals_left\":" << (refill_.pulling_ ? left : 0)
       << ",\"copies\":[" << holders.str() << "]}";
