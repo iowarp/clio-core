@@ -195,7 +195,8 @@ static void CreateCache(const clio::run::PoolId &id, const std::string &name,
                         double flush_period_us = 0,
                         const clio::run::PoolId &next =
                             clio::cte::core::kCtePoolId,
-                        clio::run::u64 flush_batch_bytes = 0) {
+                        clio::run::u64 flush_batch_bytes = 0,
+                        clio::run::u32 max_blobs = 4096) {
   clio::cte::shm_wtc::Client admin;
   clio::cte::shm_wtc::WtcConfig params;
   params.md_only_ = md_only;
@@ -205,7 +206,7 @@ static void CreateCache(const clio::run::PoolId &id, const std::string &name,
   }
   params.next_pool_id_ = next;
   params.capacity_ = capacity;
-  params.max_blobs_ = 4096;
+  params.max_blobs_ = max_blobs;
   params.log_depth_ = 4096;
   params.nospace_wait_ms_ = kTestNoSpaceWaitMs;
   if (flush_period_us > 0) params.flush_period_us_ = flush_period_us;
@@ -1001,6 +1002,42 @@ TEST_CASE("ShmWtc - a put refused for room waits for the flush that makes it",
   for (int i = 0; i < kPuts; ++i) {
     REQUIRE(CoreRead(tag, "W" + std::to_string(i), 0, vals[i].size()) ==
             vals[i]);
+  }
+}
+
+TEST_CASE("ShmWtc - a full cache of clean blobs in a large table takes a put "
+          "at once",
+          "[cte][shm_wtc][evict][sparse]") {
+  // 16 clean 1 MiB blobs fill the data; the table has 64 Ki slots. A victim
+  // search that walks the slots mostly sees empty ones and refuses the put
+  // although every byte cached is evictable.
+  WtcFixture fx;
+  const clio::run::PoolId pool(588, 0);
+  CreateCache(pool, "shm_wtc_sparse", 128ull << 20, false, 16ull << 20, 0,
+              clio::cte::core::kCtePoolId, 0, 65536);
+  clio::cte::core::Client io(pool);
+  Connect(io, pool);
+  const wtc::Stats *st = io.CacheStats();
+  TagId tag = MakeTag(io, "wtc_sparse");
+  const std::string v = Payload(1 << 20, 'p');
+  for (int i = 0; i < 16; ++i) {
+    REQUIRE(io.PutBlob(tag, "f" + std::to_string(i), 0, v.size(), v.data()) ==
+            0);
+  }
+  REQUIRE(WaitFlushed(io));
+  const clio::run::u64 refused0 = st->put_full_buf_.load();
+  const clio::run::u64 puts0 = st->puts_.load();
+  for (int i = 0; i < 32; ++i) {
+    REQUIRE(io.PutBlob(tag, "n" + std::to_string(i), 0, v.size(), v.data()) ==
+            0);
+    REQUIRE(WaitFlushed(io));  // everything is clean again before the next
+  }
+  INFO("refused " << st->put_full_buf_.load() - refused0 << "; "
+       << RefusalCounters(st));
+  REQUIRE(st->puts_.load() - puts0 == 32);
+  REQUIRE(st->put_full_buf_.load() == refused0);
+  for (int i = 0; i < 32; ++i) {
+    REQUIRE(CoreRead(tag, "n" + std::to_string(i), 0, v.size()) == v);
   }
 }
 
