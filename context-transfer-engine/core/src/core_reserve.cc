@@ -183,19 +183,17 @@ clio::run::TaskResume Runtime::ExtendFromReserve(BlobInfo &blob_info,
     }
     // One step without an await: no reader sees half of it.
     if (fill != 0) blob_info.blocks_.back().size_ += fill;
-    clio::run::u64 taken = 0;
     for (const Block &b : got) {
       const clio::run::u64 bytes = std::min(b.size_, need);
       blob_info.blocks_.push_back(BlobBlock(from.bdev_client_,
                                             from.target_query_, b.offset_,
                                             bytes, b.size_));
       need -= bytes;
-      taken += b.size_;
     }
     blob_info.BumpPlacementGen();
     blob_info.total_size_cache_ = new_size;
     error_code = 0;
-    if (taken != 0) DebitTarget(from.bdev_client_.pool_id_, taken);
+    if (!got.empty()) DebitTarget(from.bdev_client_.pool_id_, got);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -218,11 +216,23 @@ void Runtime::NoteReserveWait(bool got_space, double waited_ms) {
        waits, reserve_refusals_.load(), waited_ms);
 }
 
+clio::run::u64 Runtime::Footprint(const TargetInfo &target,
+                                  const std::vector<Block> &blocks) {
+  const bool whole_units = target.persistence_level_ !=
+                           clio::run::bdev::PersistenceLevel::kVolatile;
+  clio::run::u64 bytes = 0;
+  for (const Block &b : blocks) {
+    bytes += whole_units ? AllocSize(b.size_) : b.size_;
+  }
+  return bytes;
+}
+
 void Runtime::DebitTarget(const clio::run::PoolId &target_id,
-                          clio::run::u64 bytes) {
+                          const std::vector<Block> &blocks) {
   clio::run::ScopedCoRwReadLock read_lock(target_lock_);
   TargetInfo *ti = registered_targets_.find(target_id);
   if (ti == nullptr) return;
+  const clio::run::u64 bytes = Footprint(*ti, blocks);
   ctp::ipc::atomic_ref<clio::run::u64> rs(ti->remaining_space_);
   clio::run::u64 cur = rs.load(std::memory_order_relaxed);
   while (!rs.compare_exchange_weak(cur, cur > bytes ? cur - bytes : 0,

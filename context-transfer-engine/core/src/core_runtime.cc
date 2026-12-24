@@ -11020,7 +11020,6 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     // spare-capacity fast path above then consumes it on later appends with no
     // new allocation. No co_await in this loop, so total_size_cache_ advances
     // atomically with blocks_ wrt other tasks on this worker.
-    clio::run::u64 physical_sum = 0;
     clio::run::u64 need = logical_need;
     for (const auto &b : out_blocks) {
       const clio::run::u64 physical = b.size_;  // footprint
@@ -11029,7 +11028,6 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
                           target_info_copy.target_query_, b.offset_, logical,
                           physical);
       staged.push_back(new_block);
-      physical_sum += physical;
       need -= logical;
     }
     remaining_to_allocate -= (logical_need - need);  // logical actually placed
@@ -11038,7 +11036,7 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     // Debit the CANONICAL target's remaining_space_ by the physical bytes taken
     // (mirror of FreeAllBlobBlocks' capacity_ credit).
     const auto pext_d0 = pext_now();
-    DebitTarget(selected_target_id, physical_sum);
+    DebitTarget(selected_target_id, out_blocks);
     pext.debit += pext_us(pext_d0, pext_now());
   }
 
@@ -11530,10 +11528,6 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
     const clio::run::PoolId &pool_id = pool_entry.first;
     const clio::run::PoolQuery &target_query = pool_entry.second.first;
     const std::vector<clio::run::bdev::Block> &blocks = pool_entry.second.second;
-    clio::run::u64 bytes_freed = 0;
-    for (const auto &block : blocks) {
-      bytes_freed += block.size_;
-    }
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -11551,7 +11545,8 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
       TargetInfo *target_info = registered_targets_.find(pool_id);
       if (target_info != nullptr) {
         ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
-            .fetch_add(bytes_freed, std::memory_order_relaxed);
+            .fetch_add(Footprint(*target_info, blocks),
+                       std::memory_order_relaxed);
         ctp::ipc::atomic_ref<clio::run::u64>(target_info->space_epoch_)
             .fetch_add(1, std::memory_order_relaxed);
       }
@@ -12154,12 +12149,6 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
     const clio::run::PoolQuery &target_query = pool_entry.second.first;
     const std::vector<clio::run::bdev::Block> &blocks = pool_entry.second.second;
 
-    // Calculate total bytes to be freed for this pool
-    clio::run::u64 bytes_freed = 0;
-    for (const auto &block : blocks) {
-      bytes_freed += block.size_;
-    }
-
     if (TraceCopyReadsEnv() >= 3) {
       std::string layout;
       for (const auto &b : blocks) {
@@ -12182,6 +12171,7 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
       clio::run::ScopedCoRwReadLock read_lock(target_lock_);
       TargetInfo *target_info = registered_targets_.find(pool_id);
       if (target_info != nullptr) {
+        const clio::run::u64 bytes_freed = Footprint(*target_info, blocks);
         clio::run::u64 now =
             ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
                 .fetch_add(bytes_freed, std::memory_order_relaxed) +

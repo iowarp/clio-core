@@ -1454,7 +1454,19 @@ private:
    */
   void NoteReserveWait(bool got_space, double waited_ms);
   /** Take `bytes` off a target's count of free bytes. */
-  void DebitTarget(const clio::run::PoolId &target_id, clio::run::u64 bytes);
+  void DebitTarget(const clio::run::PoolId &target_id,
+                   const std::vector<clio::run::bdev::Block> &blocks);
+  /**
+   * Bytes of the device that blocks occupy. A file-backed bdev gives out whole
+   * 4 KiB units: counting the 112 bytes of a small blob instead showed free
+   * space on a full store.
+   * @param target the target the blocks are on
+   * @param blocks the blocks
+   * @return their size on the device
+   */
+  static clio::run::u64 Footprint(
+      const TargetInfo &target,
+      const std::vector<clio::run::bdev::Block> &blocks);
 
   /**
    * Free all blocks from a blob back to their respective targets

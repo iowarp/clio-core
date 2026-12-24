@@ -440,6 +440,44 @@ void PhaseReserve(bool expect_reserve) {
   ipc->FreeBuffer(buf);
 }
 
+/**
+ * Child: the free space the core reports falls by what small blobs occupy on
+ * the device, whole 4 KiB units, and comes back when they are deleted. Counted
+ * by their 112 bytes, a store full of them still showed room for 97% more.
+ */
+void PhaseSmallCount() {
+  constexpr int kSmall = 256;
+  constexpr clio::run::u64 kUnit = 4096;
+  BlobIo io;
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(kUnit);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 0x22, kUnit);
+  const clio::run::u64 before = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncPutBlob(io.Id(), ("tiny_" + std::to_string(i)).c_str(),
+                               0, 112, buf.shm_.template Cast<void>(), 1.0f,
+                               clio::cte::core::Context(), 0);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const clio::run::u64 full = FreeBytes();
+  for (int i = 0; i < kSmall; ++i) {
+    auto f = cte->AsyncDelBlob(io.Id(), "tiny_" + std::to_string(i));
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const clio::run::u64 after = FreeBytes();
+  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
+              static_cast<unsigned long long>(before), kSmall,
+              static_cast<unsigned long long>(full),
+              static_cast<unsigned long long>(after));
+  REQUIRE(before - full == kSmall * kUnit);
+  REQUIRE(after == before);
+  ipc->FreeBuffer(buf);
+}
+
 /** Child: write and delete many times the tier's capacity, several puts in
  *  flight, with no WAL sync but those the allocations ask for. */
 void PhaseChurn() {
@@ -1163,6 +1201,7 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "replace_full_in_place") PhaseReplaceFullInPlace();
   if (phase == "reserve") PhaseReserve(true);
   if (phase == "no_reserve") PhaseReserve(false);
+  if (phase == "small_count") PhaseSmallCount();
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
@@ -1204,6 +1243,19 @@ TEST_CASE("extent hold: a replace on a full tier fails cleanly or succeeds",
     StartDaemon(&server, work, /*recover=*/false);
     REQUIRE(RunPhase("write", work) == 0);
     REQUIRE(RunPhase("replace_full", work) == 0);
+    server.Kill();
+  }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: free space counts the device units of small blobs",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("small_count", work) == 0);
     server.Kill();
   }
   fs::remove_all(work);
