@@ -111,3 +111,73 @@ def t_replace_all_disks(ctx):
         lost.setdefault(f'disk {i}, read on node {node}', first[:3])
   ctx.metrics['files'] = n
   ctx.check(not lost, f'after replacing {json.dumps(lost)[:900]}')
+
+
+# Change a part of files that were written before a disk was lost.
+_PARTS = r"""
+import errno, json, os, sys
+op, root, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+SZ, AT, LEN, CUT = 2 << 20, 700000, 5000, 1500000
+def old(i): return bytes([1 + i % 120]) * SZ
+def want(i):
+  b = bytearray(old(i))
+  if i % 3 != 1: b[AT:AT + LEN] = b'\xee' * LEN
+  if i % 3 != 0: del b[CUT:]
+  return bytes(b)
+bad, first = {}, []
+def note(k, i):
+  bad[k] = bad.get(k, 0) + 1
+  if len(first) < 5: first.append([k, i])
+if op == 'make': os.makedirs(root)
+for i in range(n):
+  p = f'{root}/f{i}'
+  try:
+    if op == 'make':
+      with open(p, 'wb') as f: f.write(old(i)); os.fsync(f.fileno())
+      os.setxattr(p, 'user.k', b'old')
+    elif op == 'change':
+      try:
+        os.setxattr(p, 'user.k', b'new', os.XATTR_CREATE)
+        note('xattr made anew', i)
+      except OSError as e:
+        if e.errno != errno.EEXIST: raise
+      fd = os.open(p, os.O_WRONLY)
+      if i % 3 != 1: os.pwrite(fd, b'\xee' * LEN, AT)
+      if i % 3 != 0: os.ftruncate(fd, CUT)
+      os.fsync(fd); os.close(fd)
+    else:
+      with open(p, 'rb') as f: b = f.read()
+      w = want(i)
+      if len(b) != len(w): note('size', i)
+      elif b != w: note('zeros' if all(x in (0, y) for x, y in zip(b, w))
+                        else 'other bytes', i)
+      if os.getxattr(p, 'user.k') != b'old': note('xattr', i)
+  except OSError as e: note(f'{op}: errno {e.errno}', i)
+if op == 'make': os.sync()
+print(json.dumps([bad, first]))
+"""
+
+
+@test('change_parts_after_disk_loss', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800)
+def t_change_parts(ctx):
+  """A node's disk is replaced. As soon as it is back, parts of the files that
+  were on it are overwritten and cut: the rest of each file must still be what
+  it was, not zeros (#1606)."""
+  def run(node, op):
+    r = ctx.ok(node, 'sh', timeout=600, cmd=(
+        f'python3 -c {shlex.quote(_PARTS)} {op} {ctx.p("parts")} 150'))
+    ctx.check(r['rc'] == 0, f'{op} on node{node}: {r["err"][-400:]}')
+    return json.loads(r['out'])
+  bad, first = run(0, 'make')
+  ctx.check(not bad, f'making the files: {bad} {first}')
+  _stop_node(ctx, 1)
+  ctx.cl.wipe(ctx.hosts[1])
+  time.sleep(30)
+  _start_node(ctx, 1)
+  wrong = {'change': run(2, 'change')}
+  for node in range(len(ctx.hosts)):
+    wrong[f'read on node {node}'] = run(node, 'check')
+  wrong = {k: v for k, v in wrong.items() if v[0]}
+  ctx.metrics['wrong'] = wrong or 'nothing'
+  ctx.check(not wrong, json.dumps(wrong)[:900])
