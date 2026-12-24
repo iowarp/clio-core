@@ -174,6 +174,11 @@ clio::run::u32 Runtime::SetTagXattrLocked(const TagId &tag_id,
   const bool exists = it != tag_xattrs_.end() && it->second.count(key) != 0;
   if ((flags & kTagXattrCreate) && exists) return kTagXattrExistsRc;
   if ((flags & kTagXattrReplace) && !exists) return kTagXattrMissingRc;
+  if ((flags & kTagXattrNewTag) &&
+      ((it != tag_xattrs_.end() && !it->second.empty()) ||
+       BlobIndexHas(tag_id))) {
+    return kTagXattrExistsRc;
+  }
   // The mark first: a log cut between the two then has a mark too many, not
   // a change nobody knows of.
   if (flags & kTagXattrStandIn) {
