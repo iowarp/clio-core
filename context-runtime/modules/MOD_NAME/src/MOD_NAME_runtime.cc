@@ -69,12 +69,83 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Hand the event queue `task` gets its completions through to another worker,
+ * as the stall rescue does to the worker that runs a task (#785).
+ * @param task the task that calls this, from its own body
+ */
+static void HandQueueOver(const clio::run::shared_ptr<CustomTask> &task) {
+  auto *orch = CLIO_WORK_ORCHESTRATOR;
+  Worker *self = CLIO_CUR_WORKER;
+  const auto n = static_cast<u32>(orch->GetWorkerCount());
+  Worker *other = orch->GetWorker((self->GetId() + 1) % n);
+  if (other == nullptr || other == self) return;
+  if (static_cast<void *>(self->GetEventQueue()) == task->EventQueue()) {
+    other->AdoptEventQueue(self->ReplaceEventQueue());
+  }
+  self->TransferAdoptedEventQueuesTo(other);
+}
+
+#ifndef CLIO_ENABLE_BOOST_COROUTINES
+/**
+ * An await that holds open the gap between "the subtask is not done" and "I
+ * wait for it" until another worker has handled the completion, or 5 ms.
+ */
+struct GapAwait {
+  clio::run::Future<CustomTask> &future_; /**< the awaited subtask */
+  clio::run::u32 &hits_; /**< counts completions handled in the gap */
+
+  /** @return true when the subtask is done and there is no need to suspend */
+  bool await_ready() {
+    if (future_.await_ready()) return true;
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    while (!future_.IsComplete() && std::chrono::steady_clock::now() < end) {
+      std::this_thread::yield();
+    }
+    if (future_.IsComplete()) {
+      ++hits_;
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return false;
+  }
+  /** @param handle the coroutine that awaits
+   *  @return whether it suspends */
+  template <typename PromiseT>
+  bool await_suspend(std::coroutine_handle<PromiseT> handle) {
+    return future_.await_suspend(handle);
+  }
+  /** Ends the await as the plain one does. */
+  void await_resume() { future_.await_resume(); }
+};
+#endif
+
 clio::run::TaskResume Runtime::Custom(clio::run::shared_ptr<CustomTask> &task) {
   CLIO_TASK_BODY_BEGIN
   HLOG(kDebug, "MOD_NAME: Executing Custom task with data: {}",
         task->data_.c_str());
 
   custom_count_++;
+
+  // Awaits right after a stall rescue took this worker's event queue: the
+  // completion is then handled by one thread while another still runs the
+  // task. operation_id_ = rounds; data_ returns how many hit the gap.
+  if (task->data_.str() == "handover") {
+    clio::run::u32 hits = 0;
+    for (clio::run::u32 i = 0; i < task->operation_id_; ++i) {
+      HandQueueOver(task);
+      auto subtask = client_.AsyncCustom(task->pool_query_, "child", 0, 0);
+#ifndef CLIO_ENABLE_BOOST_COROUTINES
+      GapAwait gap{subtask, hits};
+      CLIO_CO_AWAIT(gap);
+#else
+      CLIO_CO_AWAIT(subtask);  // a fiber's await has no seam to hold open
+      ++hits;
+#endif
+    }
+    task->data_ = std::to_string(hits);
+    CLIO_CO_RETURN;
+  }
 
   // issue #785: dependency chain. Self-send a child and co_await it BEFORE
   // spinning, so this task parks on a subtask for as long as the child spins.
