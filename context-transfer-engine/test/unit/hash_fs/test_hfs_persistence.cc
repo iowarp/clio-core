@@ -142,9 +142,11 @@ fs::path WorkDir() {
 /**
  * Write the runtime config: the persistent-filesystem chain.
  * @param work working directory
+ * @param stream_pool list a stream pool for the filesystem to use; false: the
+ *        filesystem creates its own
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
   };
@@ -201,22 +203,23 @@ std::string WriteConfig(const fs::path &work) {
        "    next_pool_id: \"567.0\"\n"
        "    md_only: false\n"
        "    invalidate_on_flush: true\n"
-       "    capacity: \"64M\"\n"
-       "  - mod_name: clio_cte_stream\n"
-       "    pool_name: clio_cte_stream\n"
-       "    pool_query: local\n"
-       "    pool_id: \"565.0\"\n"
-       "    next_pool_id: \"568.0\"\n"
-       "    staging_pool_id: \"561.0\"\n"
-       "    log_path: \"" << p("cte_stream_log") << "\"\n"
-       ;
+       "    capacity: \"64M\"\n";
+  if (stream_pool) {
+    f << "  - mod_name: clio_cte_stream\n"
+         "    pool_name: clio_cte_stream\n"
+         "    pool_query: local\n"
+         "    pool_id: \"565.0\"\n"
+         "    next_pool_id: \"568.0\"\n"
+         "    staging_pool_id: \"561.0\"\n"
+         "    log_path: \"" << p("cte_stream_log") << "\"\n";
+  }
   f << "  - mod_name: clio_cte_hash_fs\n"
        "    pool_name: clio_cte_hash_fs\n"
        "    pool_query: local\n"
        "    pool_id: \"560.0\"\n"
        "    next_pool_id: \"568.0\"\n"
-       "    stream_pool_id: \"565.0\"\n"
-       "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
+    << (stream_pool ? "    stream_pool_id: \"565.0\"\n" : "")
+    << "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
   return yaml;
 }
 
@@ -525,6 +528,28 @@ void VerifyPhase(clio::cte::hash_fs::Client *cfs) {
   }
 }
 
+/** Files of the private stream pool cycle, and their size. */
+constexpr int kSyncedFiles = 4;
+constexpr size_t kPrivateBytes = 256 * 1024;
+
+/**
+ * Child: write (or check) files that are fsynced one by one, so no later
+ * commit covers the last one's inode record.
+ * @param cfs the bound client
+ * @param verify check them instead of writing them
+ */
+void SyncedPhase(clio::cte::hash_fs::Client *cfs, bool verify) {
+  for (int i = 0; i < kSyncedFiles; ++i) {
+    const std::string path =
+        "clio::/persist_synced_" + std::to_string(i) + ".bin";
+    if (verify) {
+      CheckFile(cfs, path, Pattern(kPrivateBytes, 30 + i));
+    } else {
+      WriteFile(cfs, path, Pattern(kPrivateBytes, 30 + i), true);
+    }
+  }
+}
+
 /**
  * Path of one cut file.
  * @param i file number
@@ -642,6 +667,10 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "synced_write") {
+    SyncedPhase(cfs, false);
+  } else if (phase == "synced_verify") {
+    SyncedPhase(cfs, true);
   } else if (phase == "cut") {
     CutPhase(cfs);
   } else if (phase == "cut_verify") {
@@ -752,6 +781,45 @@ void RunEvictCycle() {
     ctp::SystemInfo::Unsetenv(v);
   }
   fs::remove_all(work);
+}
+
+/**
+ * Driver: this config names no stream pool, so the filesystem creates its
+ * own. Its size log must come back with the filesystem (#1698): fsync files,
+ * kill the runtime and start it as after a reboot (a new boot id), when the
+ * core drops what no commit covers and the log is the only record of a size.
+ */
+void RunPrivateStreamCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF",
+                          WriteConfig(work, /*stream_pool=*/false), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  for (const bool verify : {false, true}) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", verify ? "boot-2" : "boot-1",
+                            1);
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / (verify ? "runtime_2.log" : "runtime_1.log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE((verify ? server.Start(kPort, "127.0.0.1", false, false,
+                                   /*recover=*/true)
+                    : server.Start(kPort)));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(verify ? "synced_verify" : "synced_write", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  fs::remove_all(work);
+}
+
+TEST_CASE("cfs persistent config: a private stream pool keeps its size log",
+          "[cfs][persist][private]") {
+  RunPrivateStreamCycle();
 }
 
 /**
