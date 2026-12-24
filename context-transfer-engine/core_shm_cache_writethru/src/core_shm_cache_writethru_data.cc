@@ -70,6 +70,9 @@ static constexpr double kBarrierPollUs = 10.0;
 static constexpr double kFillWaitPollUs = 20.0;
 static constexpr int kFillWaitMaxMs = 500;
 static constexpr double kNoSpacePollUs = 50.0;
+/** Polls a refused put goes without trying again while the flusher completes
+ *  nothing (~1 ms): each try searches the segment for a victim. */
+static constexpr int kNoSpaceRetryPolls = 20;
 /** Waits for segment room before a put writes around the cache (~1 ms),
  *  once no range buffered before the put's first refusal is still
  *  unflushed. A segment full of clean small buffers may never yield a large
@@ -111,8 +114,11 @@ clio::run::TaskResume Runtime::TryPutRetrying(const TagId &tag,
     double busy_us = kBusyPollStartUs;
     bool waiting_room = false;
     clio::run::u64 room_target = 0;
+    clio::run::u64 flushed = 0;
+    int room_polls = 0;
     std::chrono::steady_clock::time_point room_t0;
     while (true) {
+      flushed = view_.FlushedNow();
       *st = view_.TryPut(tag.major_, tag.minor_, name.c_str(), name.size(),
                          off, size, src, flags, /*may_block=*/false);
       if (*st == wtc::Status::kNoSpace && !waiting_room) {
@@ -124,9 +130,13 @@ clio::run::TaskResume Runtime::TryPutRetrying(const TagId &tag,
       // wake it if its worker is parked, else the wait outlasts the budget.
       if (*st == wtc::Status::kNoSpace &&
           RoomMayFollowFlush(room_target, room_t0)) {
-        view_.GetRoot()->stats_.waits_.fetch_add(1);
-        KickFlusher();
-        CLIO_CO_AWAIT(clio::run::yield(kNoSpacePollUs));
+        room_polls = 0;
+        do {
+          view_.GetRoot()->stats_.waits_.fetch_add(1);
+          KickFlusher();
+          CLIO_CO_AWAIT(clio::run::yield(kNoSpacePollUs));
+        } while (++room_polls < kNoSpaceRetryPolls &&
+                 view_.FlushedNow() == flushed);
       } else if (*st == wtc::Status::kNoSpace &&
                  nospace_tries < kNoSpaceRetries) {
         ++nospace_tries;
