@@ -1852,22 +1852,6 @@ def t_truncate_during_failover(ctx):
 
 
 
-def _take_down(ctx, i):
-  """SIGKILL node i's daemons."""
-  ctx.cl.kill_fuse(ctx.hosts[i])
-  ctx.cl.kill_runtime(ctx.hosts[i])
-
-
-def _bring_back(ctx, i):
-  """Restart node i on its own state and mount it."""
-  h = ctx.hosts[i]
-  ctx.cl.start_runtime(h)
-  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
-  time.sleep(3)
-  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
-  ctx.cl.agents.pop(h, None)
-
-
 def _sh_until(ctx, i, cmd, what, secs=90):
   """Run a shell command on node i until it succeeds (a failover is under
   way), or fail the test."""
