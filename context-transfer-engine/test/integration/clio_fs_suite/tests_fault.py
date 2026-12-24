@@ -1996,7 +1996,9 @@ def t_names_made_at_return(ctx):
             lost.append(x)
       if when == 'at once':
         time.sleep(30)
-  ctx.metrics.update({'made': total, 'failed': len(failed),
+  ctx.metrics.update({'returns': rounds, 'made': total,
+                      'failed': len(failed),
+                      'eio': sum(e[3] == 'EIO' for e in failed),
                       'lost': len(lost), 'lost_fsynced':
                       sum(bool(x[4]) for x in lost)})
   for e in failed[:20]:

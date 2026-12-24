@@ -1466,12 +1466,12 @@ print(json.dumps({'bad': bad}))
 
   def op_make_names(self, dirs, tag, secs, threads=8):
     """For `secs`, create files with names never used before, spread over
-    `dirs`; each holds its own name, and every second one is fsynced. Of
-    every four, two are removed again at once. Three more threads stat, list
-    and chmod in the same directories. Returns [count made, [wall time, ms,
-    errno name, name, 'create' or 'unlink'] per failure]. The names that
-    should exist are kept for op_check_names, and so are those whose unlink
-    said ENOENT: is the file gone, or was this node's view old?"""
+    `dirs`; each holds its own name, and every second one is fsynced, and its
+    directory too. Of every four, two are removed again at once. Three more
+    threads stat, list and chmod in the same directories. Returns [count made,
+    [wall time, ms, errno name, name, 'create' or 'unlink'] per failure]. The
+    names that should exist are kept for op_check_names, and so are those
+    whose unlink said ENOENT: is the file gone, or was this node's view old?"""
     made, errs, self.odd_names = {}, [], []
     lock, stop_at = threading.Lock(), time.time() + secs
 
@@ -1489,6 +1489,12 @@ print(json.dumps({'bad': bad}))
               os.fsync(fd)
           finally:
             os.close(fd)
+          if sync:  # the name too: fsync the directory
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+              os.fsync(dfd)
+            finally:
+              os.close(dfd)
           with lock:
             made[f'{d}/{name}'] = [t0, round((time.time() - t0) * 1e3), sync]
           if (x // threads) % 4 < 2:
