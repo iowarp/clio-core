@@ -1914,13 +1914,23 @@ def _cut_bytes_seen(ctx, nodes, files, hole, size):
   return bad
 
 
-@test('cut_page_stays_cut', 'fault', min_nodes=3, redeploy_after=True,
-      timeout=900, needs_replication=True)
-def t_cut_page_stays_cut(ctx):
-  """Files are cut and grown past a hole while the node that holds the copy
-  of a cut page is down. Once it is back, its stale copy must not restore the
-  page (#1697): neither when the owner reads the hole, nor when that node
-  stands in for the owner later."""
+def _restart_node(ctx, i):
+  """Restart node i's daemons on its own state and mount it."""
+  h = ctx.hosts[i]
+  ctx.cl.kill_fuse(h)
+  ctx.cl.kill_runtime(h)
+  ctx.cl.start_runtime(h)
+  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
+def _cut_with_holder_down(ctx, restart_owner):
+  """Cut files and grow them past a hole while the node that holds the copy
+  of a cut page is down; restart the page's owner too, if asked; bring the
+  holder back. Its stale copy must not restore the page: neither when the
+  owner reads the hole, nor when that node stands in for the owner later."""
   n = len(ctx.hosts)
   holder, owner = n - 1, n - 2
   old, keep, tail = 3 * MiB, 64 * 1024, 2 * MiB + 512 * 1024
@@ -1943,12 +1953,9 @@ def t_cut_page_stays_cut(ctx):
     ctx.ok(0, 'fpwrite', h=h, off=tail, length=keep, seed=k)
     ctx.ok(0, 'fsync', h=h)
     ctx.ok(0, 'close', h=h)
-  ctx.cl.kill_fuse(ctx.hosts[holder])
-  ctx.cl.start_runtime(ctx.hosts[holder])
-  ctx.check(ctx.cl.runtime_up(ctx.hosts[holder]), 'runtime did not restart')
-  time.sleep(3)
-  ctx.check(ctx.cl.mount(ctx.hosts[holder]), 'remount failed')
-  ctx.cl.agents.pop(ctx.hosts[holder], None)
+  if restart_owner:
+    _restart_node(ctx, owner)
+  _restart_node(ctx, holder)
   hole, size = (keep, tail), tail + keep
   bad = _cut_bytes_seen(ctx, range(n), files, hole, size)
   ctx.note(f'{len(mine)} of {len(files)} files have the page at node {owner}')
@@ -1959,3 +1966,18 @@ def t_cut_page_stays_cut(ctx):
                         size)
   ctx.check(not bad, 'cut bytes are back from the stand-in, seed: nodes '
                      f'{bad}')
+
+
+@test('cut_page_stays_cut', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_cut_page_stays_cut(ctx):
+  """A copy that missed a cut must not restore the page (#1697)."""
+  _cut_with_holder_down(ctx, False)
+
+
+@test('cut_page_stays_cut_owner_restarts', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_cut_page_stays_cut_owner_restarts(ctx):
+  """As cut_page_stays_cut, but the owner restarts before the holder is back:
+  it must still know which copies missed the cut (#1697)."""
+  _cut_with_holder_down(ctx, True)
