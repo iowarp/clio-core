@@ -4759,6 +4759,9 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 bool IpcManager::WaitForServerAndReconnect(
     std::chrono::steady_clock::time_point start, float max_sec,
     const RunContext &ctx) {
+  // The retry limit counts from here, where the outage was noticed: a request
+  // can have waited longer than that on a runtime that still looked alive.
+  const auto noticed = std::chrono::steady_clock::now();
   const u64 reconnects = reconnects_.load(std::memory_order_acquire);
   // Over a socket a reconnect counts from when the task was sent: this thread
   // may have been looking away while another one reconnected.
@@ -4779,12 +4782,13 @@ bool IpcManager::WaitForServerAndReconnect(
        reconnects_.load(std::memory_order_acquire) != reconnects)) {
     return true;
   }
-  if (!ReconnectLocked(start, max_sec)) return false;
+  if (!ReconnectLocked(start, noticed, max_sec)) return false;
   reconnects_.fetch_add(1, std::memory_order_acq_rel);
   return true;
 }
 
 bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 std::chrono::steady_clock::time_point noticed,
                                  float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
@@ -4798,12 +4802,12 @@ bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
     float per_attempt_timeout = std::min(wait_server_timeout_, 3.0f);
     wait_server_timeout_ = per_attempt_timeout;
     while (true) {
-      float elapsed =
-          std::chrono::duration<float>(std::chrono::steady_clock::now() - start)
-              .count();
-      if (client_retry_timeout_ >= 0 && elapsed >= client_retry_timeout_) {
+      const auto now = std::chrono::steady_clock::now();
+      const float elapsed = std::chrono::duration<float>(now - start).count();
+      const float outage = std::chrono::duration<float>(now - noticed).count();
+      if (client_retry_timeout_ >= 0 && outage >= client_retry_timeout_) {
         HLOG(kWarning, "WaitForServerAndReconnect: Original server timed out "
-             "after {}s", elapsed);
+             "after {}s", outage);
         break;
       }
       // Issue #1096: thread max_sec through reconnect so timed waits return

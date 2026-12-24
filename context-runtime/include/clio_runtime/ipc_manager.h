@@ -747,13 +747,13 @@ class IpcManager {
 
   /**
    * Wait for server to come back and reconnect.
-   * Polls with 1-second intervals up to the lesser of client_retry_timeout_
-   * and max_sec. Returns false if either timeout elapses (issue #1096).
+   * Polls with 1-second intervals until client_retry_timeout_ has passed since
+   * this call, or max_sec since `start`. Returns false then (issue #1096).
    *
    * One thread reconnects at a time. The others wait for it, and return as
    * soon as the client reconnected after their task was sent.
    *
-   * @param start Time point when the wait started (for overall timeout)
+   * @param start Time point when the wait started (for max_sec)
    * @param max_sec Maximum seconds to wait (from start), or <= 0 for no limit
    * @param ctx the context of the caller's task
    * @return true if reconnection succeeded within timeout
@@ -2512,8 +2512,10 @@ class IpcManager {
   /** Set while ReattachShm swaps mappings and the response ring. */
   std::atomic<bool> shm_rebuilding_{false};
 
-  /** Body of WaitForServerAndReconnect, under reconnect_mutex_. */
+  /** Body of WaitForServerAndReconnect, under reconnect_mutex_; `noticed` is
+   *  when it was called. */
   bool ReconnectLocked(std::chrono::steady_clock::time_point start,
+                       std::chrono::steady_clock::time_point noticed,
                        float max_sec);
   /**
    * Swap the shared memory of a dead runtime for its successor's, with the
