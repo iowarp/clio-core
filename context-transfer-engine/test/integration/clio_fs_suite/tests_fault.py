@@ -1897,3 +1897,299 @@ def t_kill_between_free_and_wal(ctx):
               f'{os.path.basename(p)} wrong after A was unlinked, C written '
               'and the daemons restarted: a page of A was replayed onto '
               'blocks that were freed and given to another file')
+
+
+# Size tests (#1690): files homed on one node grow in steps, an fsync after
+# each, and every node must see all of it after that node was down.
+_SZ_STEP = 64 * 1024
+_SZ_STEPS = 5
+
+
+def _take_down(ctx, i):
+  """SIGKILL node i's daemons."""
+  ctx.cl.kill_fuse(ctx.hosts[i])
+  ctx.cl.kill_runtime(ctx.hosts[i])
+
+
+def _bring_back(ctx, i):
+  """Restart node i on its own state and mount it."""
+  h = ctx.hosts[i]
+  ctx.cl.start_runtime(h)
+  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
+def _down_and_dead(ctx, i, seen_by=0):
+  """Kill node i's daemons and wait until node `seen_by` holds it dead."""
+  log = _log_size(ctx, ctx.hosts[seen_by])
+  _take_down(ctx, i)
+  ctx.check(_await_log(ctx, ctx.hosts[seen_by],
+                       rf'Node {i} \(.*marked as DEAD', log, 120),
+            f'node {i} was never held dead')
+  time.sleep(10)  # the other nodes notice by their own probes
+
+
+def _files_homed_on(ctx, home, want=8, dirs=64):
+  """Create synced files of one step, one per directory (an inode is homed
+  where its directory is). Returns [(seed, path)] of those homed on `home`."""
+  files = []
+  for k in range(dirs):
+    ctx.ok(home, 'sh', cmd=f"mkdir {ctx.p(f'sz_{k}')}")
+    p = ctx.p(f'sz_{k}/f')
+    ctx.ok(home, 'write_file', path=p, size=_SZ_STEP, seed=k, fsync=True)
+    if inode_home(ctx, home, p) == home:
+      files.append((k, p))
+  ctx.check(len(files) >= want, f'only {len(files)} files homed on {home}')
+  return files
+
+
+def _grow_synced(ctx, i, path, seed, steps=range(1, _SZ_STEPS)):
+  """Open `path` on node i and append the given steps, an fsync after each.
+  Returns the open handle."""
+  h = ctx.ok(i, 'open', path=path, flags='rw')
+  for s in steps:
+    ctx.ok(i, 'fpwrite', h=h, off=s * _SZ_STEP, length=_SZ_STEP, seed=seed)
+    ctx.ok(i, 'fsync', h=h)
+  return h
+
+
+def _check_sizes(ctx, when, files, nodes, wrong, steps=_SZ_STEPS):
+  """Check size and content of every (kind, seed, path) on `nodes`; add the
+  seeds and sizes of the bad ones to wrong[(when, kind)]."""
+  for i in nodes:
+    for kind, k, p in files:
+      r = ctx.ok(i, 'verify_file', path=p, size=steps * _SZ_STEP, seed=k)
+      if not r['ok']:
+        wrong.setdefault((when, kind), set()).add((k, r['size']))
+
+
+def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
+  """Like _check_sizes while both nodes that hold a file's older parts are
+  down: EIO is then the honest answer and is counted; a wrong size, wrong
+  bytes or any other error is not. A path needs its directory, which is
+  homed on `home` like the file (_files_homed_on) and unchanged since, so its
+  two copies are down; a read that fails needs a page whose owner is `home`
+  (inos: path -> inode), or a live node had a copy and EIO is wrong too."""
+  eio = {'stat': 0, 'verify_file': 0}
+  for i in nodes:
+    for kind, k, p in files:
+      for op, kw in (('stat', {}),
+                     ('verify_file', dict(size=_SZ_STEPS * _SZ_STEP, seed=k))):
+        r = ctx.call(i, op, path=p, **kw)
+        if not r.get('ok'):
+          ctx.check('EIO' in str(r.get('err')), f'{when}: {op}({p}) on node '
+                                                f'{i}: {r.get("err")}')
+          eio[op] += 1
+          owner = page_owner(inos[p], 0, len(ctx.hosts))
+          ctx.check(op == 'stat' or owner == home,
+                    f'{when}: EIO reading {p}, but its page is owned by node '
+                    f'{owner} and has a live copy')
+          break
+        size = r['ret']['size']
+        if size != _SZ_STEPS * _SZ_STEP or not r['ret'].get('ok', True):
+          wrong.setdefault((when, kind), set()).add((k, size))
+          break
+  ctx.note(f'{when}: EIO, both copies down: {eio} of '
+           f'{len(files) * len(nodes)} checks')
+
+
+def _report_sizes(ctx, files, wrong):
+  """Note, count and fail on what _check_sizes found."""
+  for (when, kind), ks in sorted(wrong.items()):
+    ctx.note(f'{when}, {kind}: {len(ks)} wrong, e.g. {sorted(ks)[:3]}')
+  ctx.metrics.update({'files': len(files), 'wrong': len(
+      {k for ks in wrong.values() for k, _ in ks})})
+  ctx.check(not wrong, f'fsynced sizes or contents are wrong: '
+                       f'{ {w: len(v) for w, v in wrong.items()} }')
+
+
+def _return_and_check(ctx, victim, files, held, wrong):
+  """Bring `victim` back; check `files` on every node at once, 45 s later,
+  and after the handles in `held` [(node, handle)] are closed."""
+  every = range(len(ctx.hosts))
+  _bring_back(ctx, victim)
+  _check_sizes(ctx, 'at once', files, every, wrong)
+  time.sleep(45)
+  _check_sizes(ctx, '45 s later', files, every, wrong)
+  for i, h in held:
+    ctx.ok(i, 'close', h=h)
+  time.sleep(3)
+  _check_sizes(ctx, 'after the last close', files, every, wrong)
+
+
+@test('synced_size_at_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_synced_size_at_return(ctx):
+  """Files grow, and are fsynced, while the node that homes them is down.
+  When it is back their size and content must be complete on every node, for
+  closed files and for files still open (#1690). Then the same home goes
+  down a second time, the files grow again, and it returns again."""
+  victim = len(ctx.hosts) - 1
+  homed = _files_homed_on(ctx, victim)
+  wrong, files = {}, []
+  _down_and_dead(ctx, victim)
+  held = []
+  for x, (k, p) in enumerate(homed):
+    h = _grow_synced(ctx, x % victim, p, k)
+    if x % 4 < 2:
+      ctx.ok(x % victim, 'close', h=h)
+    else:
+      held.append((x % victim, h))
+    files.append(('closed' if x % 4 < 2 else 'open', k, p))
+  _return_and_check(ctx, victim, files, held, wrong)
+  _report_sizes(ctx, files, wrong)
+  _down_and_dead(ctx, victim)
+  held = [(x % victim, _grow_synced(ctx, x % victim, p, k,
+                                    range(_SZ_STEPS, _SZ_STEPS + 3)))
+          for x, (_, k, p) in enumerate(files)]
+  _bring_back(ctx, victim)
+  for when in ('second return', 'second return, 45 s later'):
+    _check_sizes(ctx, when, files, range(len(ctx.hosts)), wrong,
+                 _SZ_STEPS + 3)
+    time.sleep(45 if when == 'second return' else 0)
+  for i, h in held:
+    ctx.ok(i, 'close', h=h)
+  _report_sizes(ctx, files, wrong)
+
+
+@test('synced_size_home_dies', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_synced_size_home_dies(ctx):
+  """Files grow, and are fsynced, while their home is UP, and stay open. The
+  home is killed. The other nodes must see the synced sizes during the
+  outage, and every node after it: for files nobody touched, and for files
+  that were chmod'ed or overwritten in place meanwhile, which stores the
+  stand-in's idea of the size (#1690)."""
+  victim = len(ctx.hosts) - 1
+  kinds = ('untouched', 'chmod', 'overwritten')
+  files, held, wrong = [], [], {}
+  for x, (k, p) in enumerate(_files_homed_on(ctx, victim, want=9)):
+    i = x % victim
+    held.append((i, _grow_synced(ctx, i, p, k)))
+    files.append((kinds[x % 3], k, p))
+  # Closed without an fsync: no promise, but worth knowing.
+  loose = []
+  for k in range(100, 116):
+    ctx.ok(victim, 'sh', cmd=f"mkdir {ctx.p(f'sz_{k}')}")
+    p = ctx.p(f'sz_{k}/f')
+    ctx.ok(k % victim, 'write_file', path=p, size=_SZ_STEPS * _SZ_STEP,
+           seed=k, fsync=False)
+    if inode_home(ctx, victim, p) == victim:
+      loose.append(('closed, no fsync', k, p))
+  time.sleep(2)
+  _down_and_dead(ctx, victim)
+  live = range(victim)
+  _check_sizes(ctx, 'during the outage', files, live, wrong)
+  loose_wrong = {}
+  _check_sizes(ctx, 'during the outage', loose, live, loose_wrong)
+  ctx.note(f'closed without fsync, during the outage: {len(loose)} files, '
+           f'wrong: {loose_wrong}')
+  for (i, h), (kind, k, p) in zip(held, files):
+    if kind == 'chmod':
+      ctx.ok((i + 1) % victim, 'sh', cmd=f'chmod 600 {p}')
+    elif kind == 'overwritten':
+      ctx.ok(i, 'fpwrite', h=h, off=0, length=4096, seed=k)
+      ctx.ok(i, 'fsync', h=h)
+  _return_and_check(ctx, victim, files, held, wrong)
+  _report_sizes(ctx, files, wrong)
+
+
+@test('synced_size_standin_dies', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_synced_size_standin_dies(ctx):
+  """Files grow, and are fsynced, while their home is down; then the stand-in
+  that acknowledged the sizes is killed too, before the home returns. With
+  one remote copy, what the files held before the outage is then on no live
+  node: EIO is allowed, an old size is not. Once the home is back, with the
+  stand-in still down, every file must be whole: the home has the older part,
+  the copy that survived has the sizes (#1690)."""
+  n = len(ctx.hosts)
+  victim, standin = n - 2, n - 1  # the first live container after the home
+  files, held, wrong = [], [], {}
+  homed = _files_homed_on(ctx, victim)
+  inos = {p: ctx.ok(0, 'stat', path=p)['ino'] for _, p in homed}
+  _down_and_dead(ctx, victim)
+  live = [i for i in range(n) if i not in (victim, standin)]
+  for x, (k, p) in enumerate(homed):
+    i = live[x % len(live)]
+    held.append((i, _grow_synced(ctx, i, p, k)))
+    files.append(('open', k, p))
+  _down_and_dead(ctx, standin)
+  _check_sizes_or_eio(ctx, 'both down', files, live, wrong,
+                      victim, inos)
+  _bring_back(ctx, victim)
+  _check_sizes(ctx, 'home back, stand-in down', files, live + [victim], wrong)
+  _return_and_check(ctx, standin, files, held, wrong)
+  _report_sizes(ctx, files, wrong)
+
+
+@test('synced_size_copy_was_down', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_synced_size_copy_was_down(ctx):
+  """One node down at a time: the node that holds the copy of the home's
+  records is down while files grow and are fsynced; it returns; then the home
+  dies and that node stands in for it. It must know the sizes it missed
+  (#1690)."""
+  n = len(ctx.hosts)
+  home, copy = n - 2, n - 1
+  files, held, wrong = [], [], {}
+  homed = _files_homed_on(ctx, home)
+  _down_and_dead(ctx, copy)
+  for x, (k, p) in enumerate(homed):
+    i = x % home
+    held.append((i, _grow_synced(ctx, i, p, k)))
+    files.append(('open', k, p))
+  _bring_back(ctx, copy)
+  time.sleep(45)  # what it missed is handed back in the background
+  every = range(n)
+  _check_sizes(ctx, 'copy holder back', files, every, wrong)
+  _down_and_dead(ctx, home)
+  _check_sizes(ctx, 'home down', files, [i for i in every if i != home], wrong)
+  _return_and_check(ctx, home, files, held, wrong)
+  _report_sizes(ctx, files, wrong)
+
+
+@test('failed_size_store_is_reported', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900, needs_replication=True)
+def t_failed_size_store_is_reported(ctx):
+  """While the node that serves an inode cannot store its record, a write
+  that grows the file or the fsync after it must fail, every time; once it
+  can, both succeed and the size survives the loss of that node. With the
+  home up, and with a stand-in (#1690)."""
+  home = len(ctx.hosts) - 1
+  homed = _files_homed_on(ctx, home)
+  silent, wrong, files = [], {}, []
+
+  def grow(server, k, p):
+    """Grow p with failing stores at `server`, then with working ones."""
+    ino = ctx.ok(0, 'stat', path=p)['ino']
+    h = ctx.ok(0, 'open', path=p, flags='rw')
+    ctx.cl.arm_inode_flush_delay(ctx.hosts[server], ino, -1)
+    time.sleep(1)
+    for attempt in range(2):  # the second fsync must not forget the first
+      ok = True
+      for op, kw in (('fpwrite', dict(off=_SZ_STEP, seed=k,
+                                      length=_SZ_STEP * (_SZ_STEPS - 1))),
+                     ('fsync', {})):
+        ok = ctx.call(0, op, h=h, **kw).get('ok', False) and ok
+      if ok:
+        silent.append((server, p, attempt))
+    ctx.cl.disarm_inode_flush_delay(ctx.hosts[server])
+    time.sleep(1)
+    ctx.call(0, 'close', h=h)  # may still report the failure
+    h = _grow_synced(ctx, 0, p, k)
+    files.append(('open', k, p))
+    return h
+
+  for k, p in homed[:3]:
+    grow(home, k, p)
+  _down_and_dead(ctx, home)
+  _check_sizes(ctx, 'home down', files, range(home), wrong)
+  for k, p in homed[3:6]:
+    grow(0, k, p)  # node 0 is the first container after the last one
+  _bring_back(ctx, home)
+  _check_sizes(ctx, 'home back', files, range(len(ctx.hosts)), wrong)
+  ctx.check(not silent, f'success reported for a size not stored: {silent}')
+  _report_sizes(ctx, files, wrong)
