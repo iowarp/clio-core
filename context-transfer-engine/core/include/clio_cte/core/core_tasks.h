@@ -6328,8 +6328,13 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrReplace = 0x2;
 /** TagXattrTask::flags_ for kTagXattrDel: fail if the key is absent. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
+/** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
+ *  anything of the tag, a key or a blob. For the first record of a tag id
+ *  that was just made up: an id in use is never taken over (#1727). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
 
-/** TagXattr return code: kTagXattrCreate and the key exists. */
+/** TagXattr return code: kTagXattrCreate and the key exists, or
+ *  kTagXattrNewTag and the tag is in use. */
 static constexpr clio::run::u32 kTagXattrExistsRc = 17;   // EEXIST
 /** TagXattr return code: kTagXattrReplace / kTagXattrMustExist and the key
  *  is absent. */

@@ -1655,6 +1655,46 @@ if(CLIO_CORE_ENABLE_TESTS)
   )
 
   add_test(
+    NAME cr_client_retry_paused_shm
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Paused SHM"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_paused_shm PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_paused_tcp
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Paused TCP"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_paused_tcp PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_paused_ipc
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Runtime Paused IPC"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_paused_ipc PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
+    NAME cr_client_retry_request_log
+    COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Request Log"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_client_retry_request_log PROPERTIES
+    ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+    TIMEOUT 300
+  )
+
+  add_test(
     NAME cr_client_retry_client_death_tcp
     COMMAND ${CLIENT_RETRY_TEST_TARGET} "ClientRetry - Client Death TCP"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
@@ -1727,6 +1767,9 @@ if(CLIO_CORE_ENABLE_TESTS)
       cr_client_retry_server_restart_tcp
       cr_client_retry_server_restart_ipc
       cr_client_retry_server_restart_shm
+      cr_client_retry_paused_shm
+      cr_client_retry_paused_tcp
+      cr_client_retry_paused_ipc
       cr_client_retry_client_death_tcp
       cr_client_retry_client_death_ipc
       cr_client_retry_client_death_shm
