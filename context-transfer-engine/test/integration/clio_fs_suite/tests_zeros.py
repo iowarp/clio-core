@@ -599,3 +599,47 @@ def t_failed_writes_are_reported(ctx):
   a.all_right('node h is back')
   _restart_all(ctx)
   a.all_right('all nodes restarted')
+
+
+@test('unsynced_tail_is_reported', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200)
+def t_unsynced_tail_is_reported(ctx):
+  """Node v has written a tail behind a file's end, without an fsync, when node
+  e, which has the page, loses its disk and node h goes down. Then the head is
+  overwritten. The tail's writer must learn from its fsync that the tail is
+  gone, or it must be there. Node e returns before the others notice that it
+  was away (quick), or after."""
+  half, a, jobs = _SIZE // 2, _Away(ctx), []
+  for k in range(4):
+    p = a.make(a.h, f't{k}', half, k)
+    ctx.check(p, 'no file with a page of node e')
+    ctx.ok(a.h, 'fsync', h=ctx.ok(a.h, 'open', path=p, flags='rw'))
+    jobs.append((k, p))
+  time.sleep(15)
+  for quick in (True, False):
+    mine = jobs[:2] if quick else jobs[2:]
+    tails = []
+    for k, p in mine:
+      h = ctx.ok(a.v, 'open', path=p, flags='rw')
+      ctx.ok(a.v, 'fpwrite', h=h, off=half, length=half, seed=20 + k)
+      tails.append(h)
+    _empty(ctx, a)
+    time.sleep(0 if quick else 40)
+    _start(ctx, a.e, wait=0 if quick else 30)
+    for (k, p), h in zip(mine, tails):
+      head = a.write(p, 0, half, 40 + k)
+      r = ctx.call(a.v, 'fsync', h=h, timeout=120)
+      ctx.call(a.v, 'close', h=h, timeout=60)
+      o = ctx.call(a.v, 'open', path=p, flags='r', timeout=120)
+      got = ctx.call(a.v, 'fpread_hex', h=o['ret'], off=0, length=2 * _SIZE,
+                     timeout=120) if o.get('ok') else o
+      there = got.get('ok') and bytes.fromhex(got['ret'])[half:] == \
+          pattern(20 + k, half, half)
+      ctx.note(f'{"quick" if quick else "slow"}: head: {head or "ok"}, fsync '
+               f'of the tail: {"ok" if r.get("ok") else str(r["err"])[:40]}, '
+               f'tail {"there" if there else "gone"}')
+      ctx.check(there or not r.get('ok'), f'{p}: the tail is gone, and its '
+                f"writer's fsync returned no error")
+    _start(ctx, a.h, wait=15)
+    _mount(ctx, a.e, a.h)
+    time.sleep(15)

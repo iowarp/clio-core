@@ -48,6 +48,7 @@
 #include <string>
 
 #include <clio_cte/hash_fs/fs_shard.h>
+#include <clio_cte/hash_fs/posix_compat.h>
 
 namespace clio::cte::hash_fs {
 

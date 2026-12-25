@@ -449,8 +449,9 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
 clio::run::TaskResume Runtime::BatchInDoubt(
     const clio::cte::core::MultiPutBatchView &batch, bool *doubt) {
   CLIO_TASK_BODY_BEGIN
-  *doubt = false;
-  if (!StoreUnsure()) CLIO_CO_RETURN;
+  // Some records may still be owed by a stand-in (#1564).
+  *doubt = OwedRound() || missed_.NumUnknown() != 0;
+  if (*doubt || !StoreUnsure()) CLIO_CO_RETURN;
   {
     std::vector<clio::run::Future<clio::cte::core::GetBlobSizeTask>> asked;
     for (size_t d = 0; d < batch.size(); ++d) {

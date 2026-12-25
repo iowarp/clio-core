@@ -849,7 +849,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume BeforeOwnerChange(TagId tag, std::string name,
                                           bool &ok);
   /** @param batch puts of blobs owned here
-   *  @param doubt whether MissingHere() holds for one of them */
+   *  @param doubt whether they must be put one by one: a stand-in may owe
+   *         some of them, or MissingHere() holds for one */
   clio::run::TaskResume BatchInDoubt(
       const clio::cte::core::MultiPutBatchView &batch, bool *doubt);
   std::atomic<Emptied> emptied_{Emptied::kNo};

@@ -844,11 +844,6 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     (owner == container_id_ ? owned : foreign)++;
   }
   if (owned > 0 && foreign > 0) all_here = false;
-  // Some of this container's records may still be owed by a stand-in: one
-  // by one, so PutBlob holds just those (#1564).
-  if (owned > 0 && (OwedRound() || missed_.NumUnknown() != 0)) {
-    all_here = false;
-  }
   if (owned > 0 && all_here) {
     bool doubt = false;
     CLIO_CO_AWAIT(BatchInDoubt(batch, &doubt));
