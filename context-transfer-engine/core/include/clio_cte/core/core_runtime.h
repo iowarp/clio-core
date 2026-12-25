@@ -445,6 +445,20 @@ public:
       clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok);
 
   /**
+   * Have a step done by every commit round before its commit record is
+   * written (#1776). A round whose step fails writes no record.
+   * @param step the step (see Container::AddCommitStep)
+   */
+  void AddCommitStep(
+      const std::shared_ptr<clio::run::CommitStep> &step) override;
+
+  /**
+   * Do the steps of AddCommitStep(), forgetting closed ones. Blocks.
+   * @return whether all of them succeeded
+   */
+  bool RunCommitSteps();
+
+  /**
    * Make the allocator log of every non-volatile plain-bdev target durable
    * (#1466). Called before every WAL sync: a WAL record names blocks the
    * bdev allocated, so the allocation must be durable no later than the
@@ -2253,6 +2267,10 @@ private:
   clio::run::u64 open_commit_cut_ = 0;
   /** The seq the restored snapshot covers (kSnapCoveredSeqEntry), or 0. */
   clio::run::u64 snapshot_covered_seq_ = 0;
+
+  /** What other containers want done before a commit (AddCommitStep). */
+  std::mutex commit_steps_mu_;
+  std::vector<std::shared_ptr<clio::run::CommitStep>> commit_steps_;
 
   /** Threads for a commit round's WAL and commit-file fsyncs. */
   SyncPool sync_pool_{kSyncPoolThreads};

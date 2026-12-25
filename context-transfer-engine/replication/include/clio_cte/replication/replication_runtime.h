@@ -50,7 +50,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   using CreateParams = ReplicationConfig;  // required by CLIO_TASK_CC
 
   Runtime() = default;
-  ~Runtime() override = default;
+  /** Closes the step the core calls (SyncListsWithCommits). */
+  ~Runtime() override;
 
 
   /**
@@ -772,8 +773,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Empty the owner log when nothing in it is needed, or rewrite it once it
    *  has grown (owed_->mu_ held). */
   void TrimOwnerLogLocked();
-  /** Make both logs survive power loss (fsync). @return false on failure */
+  /** Make the logs and the missed list survive power loss (fsync). Called on
+   *  any thread. @return false on failure */
   bool SyncChangeLogs();
+  /**
+   * Have the core below sync them with each of its commits. A change that is
+   * durable without its entry comes back as the older copy after a power loss
+   * (#1776).
+   */
+  void SyncListsWithCommits();
+  /** What the core calls before a commit; null before the logs are open. */
+  std::shared_ptr<clio::run::CommitStep> commit_step_;
   /**
    * Ask a container for a fresh list of what it owes, and take it in.
    * @param peer the container

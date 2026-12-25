@@ -59,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <algorithm>
 #include <atomic>
@@ -658,6 +659,45 @@ TEST_CASE("Write-back: SyncTag flushes the tag's dirty copies",
   f.Wait();
   REQUIRE(f->GetReturnCode() == 0);
   REQUIRE(Get(kPersistentPool, tag, "s0", 0, v.size()) == v);
+}
+
+/**
+ * Put a blob under a new tag of the persistent core and fsync that tag.
+ * @param tag_name name of the tag
+ * @return the fsync's return code
+ */
+static clio::run::u32 PutAndSync(const std::string &tag_name) {
+  const TagId tag = MakeTag(tag_name);
+  REQUIRE(Put(kPersistentPool, tag, "c0", 0, Payload(4096, 'c')) == 0);
+  clio::cte::core::Client c(kPersistentPool);
+  auto f = c.AsyncSyncTag(tag);
+  f.Wait();
+  return f->GetReturnCode();
+}
+
+TEST_CASE("Core: a commit does the steps other containers gave it first",
+          "[cte][policy_cache][commit_step]") {
+  Fixture();
+  std::atomic<int> calls{0};
+  std::atomic<bool> works{true};
+  auto step = std::make_shared<clio::run::CommitStep>([&] {
+    ++calls;
+    return works.load();
+  });
+  auto *pm = CLIO_POOL_MANAGER;
+  auto core = pm->GetLocalContainer(kPersistentPool);
+  REQUIRE(static_cast<bool>(core));
+  core.get()->AddCommitStep(step);
+  REQUIRE(PutAndSync("pc_commit_step_ok") == 0);
+  REQUIRE(calls.load() > 0);
+  // A step that fails fails the commit, so the fsync too.
+  works = false;
+  REQUIRE(PutAndSync("pc_commit_step_fails") != 0);
+  // A closed one is never called again.
+  step->Close();
+  const int before = calls.load();
+  REQUIRE(PutAndSync("pc_commit_step_closed") == 0);
+  REQUIRE(calls.load() == before);
 }
 
 TEST_CASE("Write-back: deleting a never-flushed blob succeeds",

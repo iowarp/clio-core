@@ -6,13 +6,15 @@ owner is down. An extended attribute that was removed is back otherwise.
 """
 
 import json
+import os
 import re
 import shlex
 import time
 
+import cluster
 from cluster import sh
 from placement import blob_hash, tag_of_ino
-from suite import test
+from suite import TestUnsupported, test
 from tests_replcache import _start_node, _stop_node
 
 # Files with attributes of which one is removed, shortened or replaced, or
@@ -300,6 +302,96 @@ def t_store_lost_list_kept(ctx):
   ctx.check(sizes == [200, 0, 9000], f'sizes of the copies: {sizes}')
   ctx.check(after['unknown'] == before['unknown'] - 2,
             f'still unknown: {before} -> {after}')
+
+
+@test('missed_list_after_power_loss', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_missed_list_power_loss(ctx):
+  """A node changes blobs while the one with their copies is down. A commit
+  round of its core, without any fsync, makes the changes durable; then it
+  loses power. It must still know what the copies lack: else they stay old and
+  are served as current once it is down (#1776). Needs
+  CLIO_SUITE_WAL_CAPACITY=1KB, so that the core writes a snapshot, with a
+  commit round, every 5 s, and CLIO_SUITE_PASS_CLIO_TEST_RECORD_LOG_SYNCED=1.
+  The loss is simulated: the lists are cut back to what was synced last, and
+  the boot id is another one."""
+  cl, h, d = ctx.cl, ctx.hosts[1], f'{ctx.cl.local_root}/data'
+  if cluster.WAL_CAPACITY != '1KB':
+    raise TestUnsupported('needs CLIO_SUITE_WAL_CAPACITY=1KB')
+  if not os.environ.get('CLIO_SUITE_PASS_CLIO_TEST_RECORD_LOG_SYNCED'):
+    raise TestUnsupported('needs the size of the synced lists, see above')
+  lists = [f'{d}/cte_handoff_log.1{e}' for e in ('', '.owner', '.missed')]
+  before = {}
+
+  def stat(path):
+    """@return [inode, size, mtime] of a file on node 1"""
+    rc, out = sh(h, f"stat -c '%i %s %.9Y' {path}")
+    ctx.check(rc == 0, f'{path}: {out}')
+    ino, size, mtime = out.split()[-3:]
+    return int(ino), int(size), float(mtime)
+
+  def change(tag, blobs):
+    before.update((p, stat(p)) for p in lists)
+    for b in blobs[:4]:
+      _blob_op(ctx, 1, tag, b, 'replace', 100, 2)
+    for b in blobs[4:]:
+      _blob_op(ctx, 1, tag, b, 'delete')
+    # More than 1 KB of log, or there is no snapshot.
+    more = [b for b in (f'more_log_{i}' for i in range(90))
+            if blob_hash(tag[0], tag[1], b) % len(ctx.hosts) == 1]
+    for b in more:
+      _blob_op(ctx, 1, tag, b, 'put', 100, 1)
+
+  tag, blobs = _blobs_with_older_copy(ctx, 6, change)
+  time.sleep(25)
+  listed = cl.copy_lists(h).get(1, {})
+  ctx.check(listed.get('missed', 0) >= 6, f'the list lacks changes: {listed}')
+  _stop_node(ctx, 1)
+  now = {p: stat(p) for p in lists}
+  commit = stat(f'{d}/cte_metadata_log.commit')
+  ctx.check(commit[2] > now[lists[2]][2],
+            f'no commit round after the changes: {commit}, lists {now}')
+  cuts = {}
+  for p in lists:
+    rc, out = sh(h, f'cat {p}.synced')
+    synced = int(out.split()[-1]) if rc == 0 else None
+    if synced is None:  # never synced since it was opened
+      ctx.check(now[p][0] == before[p][0] and now[p][1] >= before[p][1],
+                f'{p} was written anew: {before[p]} -> {now[p]}')
+      synced = before[p][1]
+    cuts[os.path.basename(p)] = (now[p][1], synced)
+    ctx.check(synced <= now[p][1], f'{p}: synced {synced}, now {now[p]}')
+    if not os.environ.get('CLIO_SUITE_KEEP_LISTS'):
+      ctx.check(sh(h, f'truncate -s {synced} {p}')[0] == 0, f'cut {p}')
+  ctx.metrics['cuts'] = str(cuts)
+  ctx.check(sh(h, f'echo lost > {d}/cte_metadata_log.boot')[0] == 0, 'boot id')
+  _start_node(ctx, 1)
+  _start_node(ctx, 2)
+  time.sleep(40)  # many sweeps
+
+  def look(node):
+    """@return what a node reads of each blob: [rc, size, first bytes]"""
+    got = []
+    for b in blobs:
+      out = [_blob_op_any(ctx, node, tag, b, *a)
+             for a in (('size',), ('get', 100, 0))]
+      got.append([re.findall(r'^rc=(\d+)', o, re.M) for o in out] +
+                 [re.findall(r'^size=(\d+)', out[0], re.M),
+                  [x[:4] for x in re.findall(r'^data=(\w+)', out[1], re.M)]])
+    return got
+
+  kept, copies = look(1), [_copy_size(ctx, tag, b) for b in blobs]
+  _stop_node(ctx, 1)
+  time.sleep(30)
+  served = look(2)
+  ctx.metrics['lists'] = f'{listed}'
+  ctx.metrics['owner'], ctx.metrics['copies'] = str(kept), str(copies)
+  ctx.metrics['owner_down'] = str(served)
+  # The changes were durable, so the owner has them; the copies follow.
+  ctx.check(all(k[2] == ['100'] for k in kept[:4]), f'at the owner: {kept}')
+  old = [b for b, s in zip(blobs, served)
+         if s[2] == ['9000'] or s[3] == ['0101']]
+  ctx.check(not old, f'old copies served as current: {old}: {served}')
 
 
 @test('lost_bytes_not_mirrored', 'fault', min_nodes=3, redeploy_after=True,

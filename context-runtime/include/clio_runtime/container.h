@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "clio_runtime/batch_groups.h"
+#include "clio_runtime/commit_step.h"
 #include "clio_runtime/config_manager.h"
 #include "clio_runtime/corwlock.h"
 #include "clio_runtime/pool_query.h"
@@ -664,6 +665,16 @@ class Container {
    * @return the successor pool, or a null PoolId for no redirect
    */
   virtual PoolId GetUnplugSuccessor() const { return PoolId::GetNull(); }
+
+  /**
+   * Have a step done before every commit of this container: a change is made
+   * durable only after the steps that ran since it was made have succeeded.
+   * For a container that commits (the CTE core); any other ignores the step.
+   * @param step the step; the caller closes it when it goes away
+   */
+  virtual void AddCommitStep(const std::shared_ptr<CommitStep> &step) {
+    (void)step;
+  }
 
   /**
    * Fill the OUT fields of a create task that found this pool already

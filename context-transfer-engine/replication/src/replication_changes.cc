@@ -208,6 +208,26 @@ bool Runtime::SyncChangeLogs() {
   return ok;
 }
 
+Runtime::~Runtime() {
+  if (commit_step_) commit_step_->Close();
+}
+
+void Runtime::SyncListsWithCommits() {
+  if (commit_step_) return;
+  commit_step_ = std::make_shared<clio::run::CommitStep>(
+      [this] { return SyncChangeLogs(); });
+  auto *pm = CLIO_POOL_MANAGER;
+  constexpr int kMaxChainHops = 32;
+  clio::run::PoolId cur = CorePoolId();
+  // Other modules may stand between this one and the core; they ignore it.
+  for (int hop = 0; hop < kMaxChainHops && !cur.IsNull(); ++hop) {
+    clio::run::DynamicContainer c = pm->GetLocalContainer(cur);
+    if (!c) break;
+    c.get()->AddCommitStep(commit_step_);
+    cur = c.get()->GetNextPool();
+  }
+}
+
 void Runtime::HoldChange(const TagId &tag, const std::string &name,
                          OwedHold *hold) {
   // Always: a hand-back may come before a slow operation ends, though nobody
