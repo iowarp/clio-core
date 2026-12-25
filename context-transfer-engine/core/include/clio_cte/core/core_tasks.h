@@ -307,11 +307,17 @@ struct TargetInfo {
   clio::run::u64 ops_written_;
   float target_score_;        // Target score (0-1, normalized log bandwidth)
   clio::run::u64 remaining_space_;  // Remaining allocatable space in bytes
-  // Bumped on every incremental debit/credit of remaining_space_. The periodic
-  // stats refresh only overwrites remaining_space_ when this did not move
-  // while its GetStats was in flight; otherwise its snapshot predates a
-  // free/alloc and writing it back would erase that update.
+  // Guards remaining_space_ against the periodic stats refresh, whose GetStats
+  // answer may or may not include an allocation or free that is not booked
+  // here yet (#1741). space_open_ counts those under way (Runtime::SpaceOp),
+  // space_epoch_ those finished. The refresh keeps the count as it is while
+  // one is open, or when one finished since it asked.
   clio::run::u64 space_epoch_;
+  clio::run::u64 space_open_;
+  // When (steady ms) the refresh last set remaining_space_, and when it last
+  // held bookings back to get there (Runtime::SyncOverdueSpace).
+  clio::run::u64 space_synced_ms_;
+  clio::run::u64 space_held_ms_;
   clio::run::u64 max_capacity_;     // Total (max) capacity in bytes, fixed at register
   clio::run::bdev::PerfMetrics perf_metrics_;  // Performance metrics from bdev
   clio::run::u32 expected_ttl_days_; // Predictive device TTL (defaults to 999999)
@@ -331,6 +337,9 @@ struct TargetInfo {
         target_score_(0.0f),
         remaining_space_(0),
         space_epoch_(0),
+        space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile),
@@ -347,6 +356,9 @@ struct TargetInfo {
         target_score_(0.0f),
         remaining_space_(0),
         space_epoch_(0),
+        space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile) {}
@@ -364,6 +376,9 @@ struct TargetInfo {
         target_score_(other.target_score_),
         remaining_space_(other.remaining_space_),
         space_epoch_(other.space_epoch_),
+        space_open_(other.space_open_),
+        space_synced_ms_(other.space_synced_ms_),
+        space_held_ms_(other.space_held_ms_),
         max_capacity_(other.max_capacity_),
         perf_metrics_(other.perf_metrics_),
         expected_ttl_days_(other.expected_ttl_days_),
@@ -383,6 +398,9 @@ struct TargetInfo {
       target_score_ = other.target_score_;
       remaining_space_ = other.remaining_space_;
       space_epoch_ = other.space_epoch_;
+      space_open_ = other.space_open_;
+      space_synced_ms_ = other.space_synced_ms_;
+      space_held_ms_ = other.space_held_ms_;
       max_capacity_ = other.max_capacity_;
       perf_metrics_ = other.perf_metrics_;
       expected_ttl_days_ = other.expected_ttl_days_;
@@ -6310,8 +6328,13 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrReplace = 0x2;
 /** TagXattrTask::flags_ for kTagXattrDel: fail if the key is absent. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
+/** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
+ *  anything of the tag, a key or a blob. For the first record of a tag id
+ *  that was just made up: an id in use is never taken over (#1727). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
 
-/** TagXattr return code: kTagXattrCreate and the key exists. */
+/** TagXattr return code: kTagXattrCreate and the key exists, or
+ *  kTagXattrNewTag and the tag is in use. */
 static constexpr clio::run::u32 kTagXattrExistsRc = 17;   // EEXIST
 /** TagXattr return code: kTagXattrReplace / kTagXattrMustExist and the key
  *  is absent. */

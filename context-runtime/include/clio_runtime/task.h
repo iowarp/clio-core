@@ -976,6 +976,15 @@ class RunContext {
    *  the client is connected to a later one, no answer can come any more and
    *  the task must be sent again (IpcManager::SentToEarlierRuntime). */
   u64 sent_generation_ = 0;
+  /** Client side: reconnects this client had made when the task was last sent
+   *  over a socket. After another one the task or its answer may have been
+   *  lost with the old connection (IpcManager::ConnectionLostSince). */
+  u64 sent_reconnects_ = 0;
+  /** The request's identity on a socket (NetTaskArchive::client_inc_ and
+   *  request_seq_). Client side: 0 until sent over one. Runtime side: 0 when
+   *  the request is not in the ClientRequestLog. */
+  u64 client_inc_ = 0;
+  u64 request_seq_ = 0;
   /** Admitted from a SHM client: this context holds one in-flight count on
    *  client_pid_ (released by the destructor). Runtime-side only. */
   bool counts_client_inflight_ = false;

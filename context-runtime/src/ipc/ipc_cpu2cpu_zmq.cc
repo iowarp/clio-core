@@ -100,6 +100,85 @@ void RouteTcpResponse(IpcManager *ipc, const std::string &identity,
   }
 }
 
+/**
+ * Check a request against what this runtime knows of its client's earlier
+ * ones (#1706), so that one which was sent again does not run twice.
+ * @param ipc The runtime IpcManager.
+ * @param archive The received request.
+ * @param mode The client transport (kTcp or kIpc).
+ * @param future The request's server-side Future, with its response route.
+ * @return true to run it; false when it is a repeat and was dealt with.
+ */
+bool AdmitOnce(IpcManager *ipc, const LoadTaskArchive &archive, IpcMode mode,
+               Future<Task> &future) {
+  auto future_shm = future.GetFutureShm();
+  ClientRequestLog::Route route;
+  route.transport = future_shm->response_transport_;
+  route.owner = future_shm->response_transport_owner_;
+  route.fd = future_shm->response_fd_;
+  const auto verdict = ipc->GetClientRequests().Admit(
+      archive.client_inc_, archive.request_seq_, archive.resent_, route);
+  if (verdict == ClientRequestLog::Verdict::kDrop) return false;
+  if (verdict == ClientRequestLog::Verdict::kRun) {
+    future_shm->client_inc_ = archive.client_inc_;
+    future_shm->request_seq_ = archive.request_seq_;
+    return true;
+  }
+  HLOG(kError, "Client {} sent request {} again, which is too old to tell "
+       "whether it ran (pool {}, method {}): failing it with EIO",
+       future_shm->client_pid_, archive.request_seq_,
+       future.GetTaskPtr()->pool_id_, future.GetTaskPtr()->method_);
+  future.GetTaskPtr()->SetReturnCode(EIO);
+  ipc->EnqueueNetTask(future, mode == IpcMode::kTcp
+                                  ? NetQueuePriority::kClientSendTcp
+                                  : NetQueuePriority::kClientSendIpc);
+  return false;
+}
+
+/**
+ * Keep an answer that is about to be sent, and send it where the client's
+ * latest copy of the request wants it.
+ * @param ipc The runtime IpcManager.
+ * @param ctx The request's context; its response route is updated.
+ * @param answer The serialized answer.
+ */
+void NoteAnswer(IpcManager *ipc, RunContext &ctx,
+                const std::shared_ptr<SaveTaskArchive> &answer) {
+  if (ctx.request_seq_ == 0) return;
+  ClientRequestLog::Route route{ctx.response_transport_,
+                                ctx.response_transport_owner_,
+                                ctx.response_fd_};
+  ipc->GetClientRequests().Answered(ctx.client_inc_, ctx.request_seq_, answer,
+                                    &route);
+  ctx.response_transport_ = route.transport;
+  ctx.response_transport_owner_ = std::move(route.owner);
+  ctx.response_fd_ = route.fd;
+}
+
+/**
+ * Send the answers that clients asked for again.
+ * @param ipc The runtime IpcManager.
+ * @return whether any was sent
+ */
+bool SendKeptAnswers(IpcManager *ipc) {
+  ClientRequestLog &log = ipc->GetClientRequests();
+  bool sent = false;
+  for (ClientRequestLog::Resend &resend : log.TakeResends()) {
+    if (resend.route.transport == nullptr) continue;
+    resend.answer->client_info_.fd_ = resend.route.fd;
+    ctp::lbm::LbmContext send_ctx(ctp::lbm::LBM_SYNC);
+    if (resend.route.transport->Send(*resend.answer, send_ctx) == 0) {
+      sent = true;
+    } else if (++resend.failures <= kMaxClientResponseRetries) {
+      log.PutBack(std::move(resend));
+    } else {
+      HLOG(kWarning, "Dropping a repeated answer after {} attempts",
+           resend.failures);
+    }
+  }
+  return sent;
+}
+
 }  // namespace
 
 /**
@@ -195,6 +274,13 @@ bool IpcCpu2CpuZmq::AdmitZmq(IpcManager *ipc, IpcMode mode,
   } else {
     future_shm->response_transport_ = transport;
     future_shm->response_identity_len_ = 0;
+  }
+
+  // A fire-and-forget task is never answered, nor sent again.
+  if (archive.request_seq_ != 0 &&
+      !task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET) &&
+      !AdmitOnce(ipc, archive, mode, future)) {
+    return false;
   }
 
   // Allocate the task's RunContext (and resolve its container) now that it
@@ -461,7 +547,7 @@ bool IpcCpu2CpuZmq::SendOut(
     IpcManager *ipc, u32 &tasks_sent,
     std::vector<clio::run::shared_ptr<Task>> & /*deferred_deletes — unused*/) {
   auto *pool_manager = CLIO_POOL_MANAGER;
-  bool did_work = false;
+  bool did_work = SendKeptAnswers(ipc);
   tasks_sent = 0;
 
   // Task lifetime across the zero-copy ZMQ send is handled entirely
@@ -581,8 +667,12 @@ bool IpcCpu2CpuZmq::SendOut(
       }
 
       // Serialize task outputs
-      SaveTaskArchive archive(MsgType::kSerializeOut, response_transport);
+      auto answer = std::make_shared<SaveTaskArchive>(MsgType::kSerializeOut,
+                                                      response_transport);
+      SaveTaskArchive &archive = *answer;
       container->SaveTask(origin_task->method_, archive, origin_task);
+      NoteAnswer(ipc, *future_shm.ptr_, answer);
+      response_transport = future_shm->response_transport_;
 
       // Routing. TCP responses always go over the dedicated dial-back DEALER
       // resolved at RecvIn (response_transport_): a DEALER has exactly one

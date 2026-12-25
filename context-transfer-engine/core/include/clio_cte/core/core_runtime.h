@@ -981,6 +981,11 @@ private:
    */
   std::vector<std::string> BlobIndexNames(const TagId &tag);
   /**
+   * @param tag the tag
+   * @return true when this container holds a blob of the tag
+   */
+  bool BlobIndexHas(const TagId &tag);
+  /**
    * Tags whose absolute name matches `tag_regex` (#1336): the matcher shared
    * by TagQuery and BlobQuery. Anchored literals resolve by hash; other
    * patterns go through tag_search_.
@@ -1188,6 +1193,14 @@ private:
    *  skipped mid-write). An older build stops reading at it, having read
    *  everything before it. */
   static constexpr uint8_t kSnapCoveredSeqEntry = 10;
+  /** Snapshot entry that states the format's version, [u32 version][u32
+   *  ~version]. A build that changes the snapshot (a new entry type too) must
+   *  write it first, with a version above kSnapVersion. This build reads it
+   *  and does not write it: older builds stop at an entry they do not know,
+   *  and could then read nothing of a snapshot that begins with it. */
+  static constexpr uint8_t kSnapVersionEntry = 11;
+  /** Snapshot version this build reads and writes. */
+  static constexpr clio::run::u32 kSnapVersion = 1;
   /**
    * The container a Dynamic TagXattrTask goes to: the hash of its tag id.
    * @param tag_id the tag
@@ -1461,7 +1474,77 @@ private:
    * @param waited_ms how long it waited
    */
   void NoteReserveWait(bool got_space, double waited_ms);
-  /** Take `bytes` off a target's count of free bytes. */
+  /**
+   * A change of a target's free space, from before the bdev is asked until
+   * the target's count includes it. Every AsyncAllocateBlocks and
+   * AsyncFreeBlocks of a running core belongs inside one: the stats refresh
+   * leaves the count alone meanwhile, as it cannot tell whether the bdev's
+   * answer already includes the change (#1741). Closed by its destructor, so
+   * on every way out. Before opening one, wait while SpaceHeld().
+   */
+  class SpaceOp {
+   public:
+    /**
+     * @param rt the core
+     * @param target_id the target about to change
+     */
+    SpaceOp(Runtime *rt, const clio::run::PoolId &target_id)
+        : rt_(rt), target_id_(target_id) {
+      rt_->OpenSpaceOp(target_id_);
+    }
+    ~SpaceOp() { rt_->CloseSpaceOp(target_id_, changed_); }
+    SpaceOp(const SpaceOp &) = delete;
+    SpaceOp &operator=(const SpaceOp &) = delete;
+    /** Book allocated blocks. */
+    void Debit(const std::vector<clio::run::bdev::Block> &blocks) {
+      rt_->DebitTarget(target_id_, blocks);
+      changed_ = true;
+    }
+    /** Book freed blocks. */
+    void Credit(const std::vector<clio::run::bdev::Block> &blocks) {
+      rt_->CreditTarget(target_id_, blocks);
+      changed_ = true;
+    }
+    /** The bdev's figures moved, the count here stays (a release). */
+    void Changed() { changed_ = true; }
+
+   private:
+    Runtime *rt_;
+    clio::run::PoolId target_id_;
+    bool changed_ = false;
+  };
+  /** @return whether new SpaceOps must wait (at most kSpaceHoldMs). */
+  bool SpaceHeld() const;
+  /**
+   * Store the bdev's figure as a target's free space, unless a SpaceOp is
+   * open or one ended since the bdev was asked. Caller holds target_lock_
+   * for writing.
+   * @param target the target
+   * @param epoch_before its space_epoch_ before the bdev was asked
+   * @param remaining the bdev's figure
+   * @return whether it was stored
+   */
+  static bool StoreSpace(TargetInfo &target, clio::run::u64 epoch_before,
+                         clio::run::u64 remaining);
+  /**
+   * Under constant load some SpaceOp is always open, and the periodic refresh
+   * would never correct the count. If that has gone on for kSpaceSyncMaxAgeMs,
+   * hold new SpaceOps back for a moment, and refresh once none is open.
+   * @param target_id the target
+   */
+  clio::run::TaskResume SyncOverdueSpace(const clio::run::PoolId &target_id);
+  /** Steady time (ms) until which new SpaceOps wait; 0: they don't. */
+  std::atomic<clio::run::u64> space_hold_until_ms_{0};
+  /** Count an open SpaceOp on a target. */
+  void OpenSpaceOp(const clio::run::PoolId &target_id);
+  /** End one; `changed`: a refresh that asked before now is out of date. */
+  void CloseSpaceOp(const clio::run::PoolId &target_id, bool changed);
+  /** Put the blocks' space back into a target's count of free bytes. Only
+   *  through SpaceOp. */
+  void CreditTarget(const clio::run::PoolId &target_id,
+                    const std::vector<clio::run::bdev::Block> &blocks);
+  /** Take the blocks' space off a target's count of free bytes. Only through
+   *  SpaceOp. */
   void DebitTarget(const clio::run::PoolId &target_id,
                    const std::vector<clio::run::bdev::Block> &blocks);
   /**
@@ -1488,6 +1571,13 @@ private:
    * @return its path, or empty
    */
   std::string WalShardOfNewerBuild() const;
+
+  /**
+   * Whether a newer build wrote the metadata snapshot (kSnapVersionEntry
+   * with a higher version). A damaged entry does not count.
+   * @return its path, or empty
+   */
+  std::string SnapshotOfNewerBuild() const;
 
   /**
    * Whether any WAL shard under metadata_log_path was written by an older
@@ -1883,8 +1973,9 @@ private:
   /**
    * Shrink replica `idx` (0-based slot) of a blob to at most `new_size`
    * bytes, freeing the dropped extents and logging the new layout, so a
-   * truncated blob never re-serves (or refills its primary with) bytes past
-   * its new end from a longer replica.
+   * truncated or replaced blob never re-serves (or refills its primary with)
+   * bytes past its new end from a longer replica. The caller holds the write
+   * token and has drained the blob's readers (BeginDrainReaders).
    * @param tag_id blob's tag
    * @param blob_name blob name
    * @param blob_info the blob

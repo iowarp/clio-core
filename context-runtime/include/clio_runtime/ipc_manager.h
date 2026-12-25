@@ -62,6 +62,7 @@
 #include "clio_runtime/peer_lease.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
+#include "clio_runtime/ipc/client_request_log.h"
 #include "clio_runtime/ipc/ipc_cpu2self.h"
 #include "clio_runtime/ipc/ipc_cpu2cpu.h"
 #include "clio_runtime/ipc/ipc_cpu2cpu_zmq.h"
@@ -746,20 +747,19 @@ class IpcManager {
 
   /**
    * Wait for server to come back and reconnect.
-   * Polls with 1-second intervals up to the lesser of client_retry_timeout_
-   * and max_sec. Returns false if either timeout elapses (issue #1096).
+   * Polls with 1-second intervals until client_retry_timeout_ has passed since
+   * this call, or max_sec since `start`. Returns false then (issue #1096).
    *
    * One thread reconnects at a time. The others wait for it, and return as
-   * soon as the client is connected to a later runtime than theirs.
+   * soon as the client reconnected after their task was sent.
    *
-   * @param start Time point when the wait started (for overall timeout)
+   * @param start Time point when the wait started (for max_sec)
    * @param max_sec Maximum seconds to wait (from start), or <= 0 for no limit
-   * @param sent_generation the runtime the caller's task was sent to
-   *        (RunContext::sent_generation_)
+   * @param ctx the context of the caller's task
    * @return true if reconnection succeeded within timeout
    */
   bool WaitForServerAndReconnect(std::chrono::steady_clock::time_point start,
-                                 float max_sec, u64 sent_generation);
+                                 float max_sec, const RunContext &ctx);
 
   /**
    * Whether a task was sent to a runtime that was replaced since, so that its
@@ -770,6 +770,39 @@ class IpcManager {
   bool SentToEarlierRuntime(const RunContext &ctx) const {
     return ctx.sent_generation_ != GetConnectedGeneration();
   }
+
+  /**
+   * Whether the client reconnected since a task was sent over a socket. The
+   * task, or its answer, may have been lost with the old connection, so it
+   * has to be sent again; a runtime that did take it recognises the repeat
+   * (ClientRequestLog). Not for tasks sent over shared memory: the rings stay
+   * as long as the runtime does.
+   * @param ctx the task's context
+   * @return true when it has to be sent again
+   */
+  bool ConnectionLostSince(const RunContext &ctx) const {
+    return ctx.sent_reconnects_ !=
+           reconnects_.load(std::memory_order_acquire);
+  }
+
+  /**
+   * Stamp a task that is about to go over a socket, and the message with it.
+   * @param ctx the task's context
+   * @param archive the message
+   * @param resent whether the task was sent before
+   */
+  void StampRequest(RunContext &ctx, NetTaskArchive &archive, bool resent);
+
+  /** @return what this runtime knows of its socket clients' requests */
+  ClientRequestLog &GetClientRequests() { return client_requests_; }
+
+  /**
+   * Drop the cached connection to a client's response ring unless it is to
+   * the ring the client reads now (#1706).
+   * @param pid the client process
+   * @param ring_id its ring's id (ShmMpscTransport::GetRingId)
+   */
+  void ForgetStaleClientRing(u32 pid, u64 ring_id);
 
   /**
    * Wait while another thread swaps this process's mappings and response ring
@@ -1038,9 +1071,12 @@ class IpcManager {
    * Record the incarnation a message from node_id carried (#1148).
    * @param node_id the sending node
    * @param incarnation its runtime's server generation (0 = unknown)
-   * @return true when node_id was known under a DIFFERENT incarnation: it
-   *         restarted since, and nothing sent to its old process will be
-   *         answered
+   * A late message of a process already replaced by another is no restart
+   * (#1730): requests may arrive over several connections, so one can be read
+   * after the new process's first.
+   * @return true when node_id was known under another incarnation and this
+   *         one is new: it restarted, and nothing sent to its old process
+   *         will be answered
    */
   bool NotePeerIncarnation(u64 node_id, u64 incarnation);
   /** Nanoseconds since the last message from node_id; ~0ull if never. */
@@ -2057,6 +2093,7 @@ class IpcManager {
   struct PeerProcess {
     u64 incarnation = 0;  ///< its server generation
     u64 heard_ns = 0;     ///< wall ns of the last message IT stamped
+    std::vector<u64> ended;  ///< generations of its replaced predecessors
   };
   std::unordered_map<u64, PeerProcess> peer_inc_;
   /**
@@ -2089,7 +2126,12 @@ class IpcManager {
   std::unordered_map<std::string, std::unique_ptr<ctp::lbm::ShmMpscTransport>>
       shm_conns_;
   std::mutex shm_conns_mutex_;
+  // Connections to rings their clients no longer read. Kept mapped: a worker
+  // may still be writing an answer into one.
+  std::vector<std::unique_ptr<ctp::lbm::ShmMpscTransport>> stale_shm_conns_;
 #endif
+  /** Requests taken from socket clients (runtime side). */
+  ClientRequestLog client_requests_;
   // #1192: per-SHM-client activity, so WreapDeadIpcs never unmaps a segment
   // an admitted task can still read.
   struct ClientActivity {
@@ -2464,11 +2506,20 @@ class IpcManager {
   std::timed_mutex reconnect_mutex_;
   /** Reconnects that succeeded: tells a waiting thread that one happened. */
   std::atomic<u64> reconnects_{0};
+  /** This process's identity towards runtimes, and its last request number
+   *  (NetTaskArchive::client_inc_, request_seq_). The identity is drawn by
+   *  ClientInit, not before: a forked child must not share its parent's. */
+  u64 client_inc_ = 0;
+  std::atomic<u64> last_request_seq_{0};
+  /** Generation of the runtime whose shared memory is attached; 0 = none. */
+  u64 shm_generation_ = 0;
   /** Set while ReattachShm swaps mappings and the response ring. */
   std::atomic<bool> shm_rebuilding_{false};
 
-  /** Body of WaitForServerAndReconnect, under reconnect_mutex_. */
+  /** Body of WaitForServerAndReconnect, under reconnect_mutex_; `noticed` is
+   *  when it was called. */
   bool ReconnectLocked(std::chrono::steady_clock::time_point start,
+                       std::chrono::steady_clock::time_point noticed,
                        float max_sec);
   /**
    * Swap the shared memory of a dead runtime for its successor's, with the

@@ -1367,6 +1367,26 @@ set_tests_properties(cte_reorganize_no_loss PROPERTIES
     LABELS "unit;cte"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1")
 
+add_executable(test_cte_space_count test_cte_space_count.cc)
+target_include_directories(test_cte_space_count PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test)
+target_link_libraries(test_cte_space_count
+    clio_cte_core_runtime
+    clio_cte_core_client
+    clio::run::admin_runtime
+    clio::run::admin_client
+    clio::run::bdev_runtime
+    clio::run::bdev_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+foreach(_phase booking release load)
+  add_test(NAME cte_space_count_${_phase} COMMAND test_cte_space_count)
+  set_tests_properties(cte_space_count_${_phase} PROPERTIES
+      TIMEOUT 300
+      LABELS "unit;cte"
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_TEST_DATA_DIR=${CMAKE_BINARY_DIR};CLIO_BIND_ADDR=127.0.0.1;CLIO_SPACE_PHASE=${_phase}")
+endforeach()
+
 add_executable(test_fs_inode_table test_fs_inode_table.cc)
 target_include_directories(test_fs_inode_table PRIVATE
     ${CMAKE_SOURCE_DIR}/context-runtime/test

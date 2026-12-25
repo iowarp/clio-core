@@ -145,6 +145,56 @@ void Runtime::LogHandback(const TagId &tag, const std::string &name,
 // Writes
 // ===========================================================================
 
+clio::run::TaskResume Runtime::TagXattrNewTag(
+    clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task, TagId tag,
+    std::string key, std::string value) {
+  CLIO_TASK_BODY_BEGIN
+  std::vector<clio::run::u32> stored, missed;
+  clio::run::u32 rc = 0;
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1;
+       i <= config_.remote_copies_ && i < static_cast<int>(n) && rc == 0;
+       ++i) {
+    const clio::run::u32 c = (container_id_ + i) % n;
+    if (!ContainerAlive(c)) {
+      missed.push_back(c);
+      continue;
+    }
+    auto f = GetCoreClient()->AsyncTagSetXattr(
+        tag, key, value, clio::cte::core::kTagXattrNewTag,
+        clio::run::PoolQuery::DirectId(
+            static_cast<clio::run::ContainerId>(c)));
+    CLIO_CO_AWAIT(f);
+    const clio::run::u32 crc = f->GetReturnCode();
+    if (crc == 0) {
+      stored.push_back(c);
+    } else if (clio::cte::core::IsNodeLostRc(crc)) {
+      missed.push_back(c);
+    } else {
+      rc = crc;
+    }
+  }
+  if (rc == 0) {
+    CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
+                                task.template Cast<clio::run::Task>()));
+    if (task->GetReturnCode() == 0) {
+      for (const clio::run::u32 c : missed) NoteXattrRemirror(c, tag, key);
+      CLIO_CO_RETURN;
+    }
+  } else {
+    task->SetReturnCode(rc);
+  }
+  // Refused: the copies that took it get back what this owner has, if any.
+  const OwedXattr x{tag, key, CLIO_IPC->RejoinNoticeSeq()};
+  for (const clio::run::u32 c : stored) {
+    bool ok = false;
+    CLIO_CO_AWAIT(ReMirrorXattr(x, c, ok));
+    if (!ok) NoteXattrRemirror(c, tag, key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::TagXattr(
     clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -155,6 +205,11 @@ clio::run::TaskResume Runtime::TagXattr(
   const TagId tag = task->tag_id_;
   const std::string key = task->key_.str();
   const std::string value = copied ? task->value_.str() : std::string();
+  if (op == clio::cte::core::kTagXattrSet && config_.remote_copies_ > 0 &&
+      (task->flags_ & clio::cte::core::kTagXattrNewTag) != 0) {
+    CLIO_CO_AWAIT(TagXattrNewTag(task, tag, key, value));
+    CLIO_CO_RETURN;
+  }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                               task.template Cast<clio::run::Task>()));
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
@@ -200,7 +255,8 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
                                            clio::run::u64 off,
                                            clio::run::u64 size,
                                            ctp::ipc::ShmPtr<> data,
-                                           float score) {
+                                           float score,
+                                           clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
@@ -214,7 +270,7 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
     }
     Context ctx;
     ctx.op_flags_ |= Context::kShadowCopy;
-    auto p = Self()->AsyncPutBlob(tag, name, off, size, data, score, ctx, 0u,
+    auto p = Self()->AsyncPutBlob(tag, name, off, size, data, score, ctx, flags,
                                   clio::run::PoolQuery::DirectId(c));
     CLIO_CO_AWAIT(p);
     if (p->GetReturnCode() != 0) {
@@ -590,6 +646,8 @@ clio::run::TaskResume Runtime::PutBlob(
   }
   HoldChange(tag, name, &hold);
   const SteadyNs began = written != 0 ? written : SteadyNow();
+  // A copy that is longer than what replaces it must not keep its tail.
+  clio::run::u32 mirror_flags = task->flags_ & clio::cte::core::kCtePutReplace;
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
   if (!OwnerChanged(tag, name, began, &hold)) {
@@ -604,7 +662,8 @@ clio::run::TaskResume Runtime::PutBlob(
       });
   for (const auto &r : regions) {
     CLIO_CO_AWAIT(MirrorRange(tag, name, r.blob_off_, r.size_, r.data_,
-                              config_.replica_score_));
+                              config_.replica_score_, mirror_flags));
+    mirror_flags = 0;  // the first range replaces, the others add to it
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

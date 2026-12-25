@@ -95,6 +95,10 @@ Future<Task> IpcCpu2Cpu::AdmitShm(LoadTaskArchive &archive) {
   // then stashes it forever and Future::Wait() never returns. Mirror of the
   // ZMQ path's save (ipc_cpu2cpu_zmq.cc RecvIn) / restore (SendOut).
   fs->client_net_key_ = ti.task_id_.net_key_;
+  // #968: echoed too, so the client can tell the answer from one to an
+  // earlier task at the same address.
+  fs->client_task_unique_ = ti.task_id_.unique_;
+  fs->client_task_major_ = ti.task_id_.major_;
   // The SHM client blocks on its own MPSC server clio-<pid>-<tid>; SendOut routes
   // the result back there using the waiter (the OS pid/tid stamped by SendIn,
   // carried in task_id_). net_key (task_id_.net_key_) is already on the task.
@@ -178,6 +182,8 @@ void IpcCpu2Cpu::SendOutTransfer(
     // key, so echo back what it sent. Mirror of ipc_cpu2cpu_zmq.cc SendOut.
     if (!future_shm.IsNull() && future_shm->client_net_key_ != 0) {
       task_ptr->task_id_.net_key_ = future_shm->client_net_key_;
+      task_ptr->task_id_.unique_ = future_shm->client_task_unique_;
+      task_ptr->task_id_.major_ = future_shm->client_task_major_;
     }
     SaveTaskArchive archive(MsgType::kSerializeOut, send_transport);
     // SaveTask takes a non-const shared_ptr&; copy the (const) handle.

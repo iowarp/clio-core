@@ -1331,14 +1331,19 @@ struct Ballast {
   clio::cte::core::TagId tag;
   std::vector<std::string> names;
 
-  /** Put blobs until nothing fits any more, not even 4 KiB. */
-  void Fill() {
+  /** Get the tag of the blobs. */
+  void Open() {
     auto t = core.AsyncGetOrCreateTag("ballast",
                                       clio::cte::core::TagId::GetNull(),
                                       clio::run::PoolQuery::Local());
     t.Wait();
     CHK(t->GetReturnCode() == 0);
     tag = t->tag_id_;
+  }
+
+  /** Put blobs until nothing fits any more, not even 4 KiB. */
+  void Fill() {
+    Open();
     for (size_t size = 1u << 20; size >= 4096; size /= 4) {
       const std::string bytes(size, 'b');
       for (;;) {
@@ -1458,17 +1463,29 @@ void PhaseTruncFull() {
   g.Unmount();
 }
 
-/** Delete files x0.. and check that their space can be used again. */
+/**
+ * Delete files x0.. and check that their space can be used again.
+ * @param f the filesystem, on a full store
+ * @param files how many
+ */
 void EmptyAndReuse(sfs::Fs &f, int files) {
+  Ballast space;  // only for its Free()
   for (int i = 0; i < files; ++i) {
     CHK(f.Unlink(sfs::kRootIno, "x" + std::to_string(i)) == 0);
   }
   CHK(f.Checkpoint() == 0);
+  const u64 before = space.Free();
   const u64 ino = Make(f, sfs::kRootIno, "again", sfs::kTypeFile);
   CHK(ino != 0);
   const std::string bytes = Pattern(1u << 20, 7);
-  CHK(f.Write(ino, 0, bytes.data(), bytes.size()) ==
-      static_cast<std::int64_t>(bytes.size()));
+  const std::int64_t rc = f.Write(ino, 0, bytes.data(), bytes.size());
+  fprintf(stderr,
+          "after %d deletes: 1 MiB write returned %lld, free bytes %llu before "
+          "and %llu after it\n",
+          files, static_cast<long long>(rc),
+          static_cast<unsigned long long>(before),
+          static_cast<unsigned long long>(space.Free()));
+  CHK(rc == static_cast<std::int64_t>(bytes.size()));
   CHK(f.Fsync(ino) == 0);
 }
 
@@ -1545,6 +1562,59 @@ void PhaseFullNames() {
   f.Unmount();
 }
 
+/**
+ * The space of deleted small blobs counts as free before the next commit. The
+ * core holds it until then, and the device counted it by the blobs' sizes and
+ * not the 4 KiB each takes: a full store went on refusing data that fits.
+ */
+void PhaseHeldSpace() {
+  constexpr size_t kSmall = 4096;  // 16 MiB on the device
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;  // no commit but those a write asks for
+  sfs::Fs f(o);
+  CHK(f.Mount() == 0);
+  const u64 ino = Make(f, sfs::kRootIno, "f", sfs::kTypeFile);
+  CHK(ino != 0);
+  CHK(f.Checkpoint() == 0);
+  Ballast ballast;
+  ballast.Open();
+  const std::string small(112, 's');
+  for (size_t i = 0; i < kSmall; ++i) {
+    CHK(ballast.core.PutBlob(ballast.tag, "s" + std::to_string(i), 0,
+                             small.size(), small.data(), -1.0f, nullptr, 0,
+                             clio::run::PoolQuery::Local()) == 0);
+  }
+  ballast.FillForGood();
+  const std::string bytes = Pattern(1u << 20, 3);
+  std::int64_t rc = 0;
+  u64 at = 0;
+  while ((rc = f.Write(ino, at, bytes.data(), bytes.size())) > 0) {
+    at += static_cast<u64>(rc);
+  }
+  CHK(rc == -ENOSPC);  // from here on the filesystem goes by the count
+  // It asks for the count once a second if nothing of its own was deleted.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  for (size_t i = 0; i < kSmall; ++i) {
+    auto d = ballast.core.AsyncDelBlob(ballast.tag, "s" + std::to_string(i),
+                                       clio::run::PoolQuery::Local());
+    d.Wait();
+    CHK(d->GetReturnCode() == 0);
+  }
+  auto refresh = ballast.core.AsyncStatTargets(clio::run::PoolQuery::Local());
+  refresh.Wait();
+  CHK(refresh->GetReturnCode() == 0);
+  const u64 before = ballast.Free();
+  rc = f.Write(ino, at, bytes.data(), bytes.size());
+  fprintf(stderr, "%zu small blobs deleted, free bytes %llu, 1 MiB write "
+          "returned %lld\n", kSmall, static_cast<unsigned long long>(before),
+          static_cast<long long>(rc));
+  CHK(rc == static_cast<std::int64_t>(bytes.size()));
+  // A little may have gone to refill the reserve; none may count twice.
+  CHK(before >= 15u << 20);
+  CHK(before <= 18u << 20);
+  f.Unmount();
+}
+
 }  // namespace
 
 TEST_CASE("single_fs child phase body (runs in a child process)",
@@ -1592,6 +1662,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseFullAttrs();
   } else if (phase == "full_names") {
     PhaseFullNames();
+  } else if (phase == "held_space") {
+    PhaseHeldSpace();
   } else if (phase == "super_layout") {
     PhaseSuperLayout();
   } else {
@@ -1641,6 +1713,11 @@ TEST_CASE("single_fs: attribute changes on a full store can be written back",
 TEST_CASE("single_fs: file data leaves room for the names made before it",
           "[single_fs]") {
   RunWithSmallReserve({"full_names"});
+}
+
+TEST_CASE("single_fs: freed space counts as free before the next commit",
+          "[single_fs]") {
+  RunWithSmallReserve({"held_space"});
 }
 
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",

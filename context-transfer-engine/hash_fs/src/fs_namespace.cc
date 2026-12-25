@@ -96,6 +96,7 @@ void EncReq(const Runtime::FsReq &r, std::string *out) {
   e.U64(r.have_);
   e.U64(r.reg_);
   e.U32(r.writer_);
+  e.U64(r.birth_);
 }
 
 /** Decode a request. @return false on a malformed buffer */
@@ -106,7 +107,8 @@ bool DecReq(const std::string &s, Runtime::FsReq *r) {
          d.U64(&r->b_) && d.U32(&r->type_) && d.U32(&r->flags_) &&
          d.U32(&r->mode_) && d.U32(&r->uid_) && d.U32(&r->gid_) &&
          d.U64(&r->dir_id_) && d.U32(&r->block_) && d.U32(&r->from_) &&
-         d.U64(&r->have_) && d.U64(&r->reg_) && d.U32(&r->writer_);
+         d.U64(&r->have_) && d.U64(&r->reg_) && d.U32(&r->writer_) &&
+         d.U64(&r->birth_);
 }
 
 /** Encode a response. */
@@ -494,6 +496,15 @@ clio::cte::core::TagId Runtime::MintIdFor(clio::run::u32 home) {
       ((container_id_ & kFsIdMinterMask) << kFsIdMinterShift) |
       (home & kFsHomeMask);
   return clio::cte::core::TagId(major, next_minor_++);
+}
+
+bool Runtime::SkipTakenIds(clio::run::u64 packed, int attempt) {
+  const clio::run::u64 step = clio::run::u64(4096) << attempt;
+  const clio::run::u64 next = FsUnpack(packed).minor_ + step;
+  if (next >= 0xFFFF0000ull) return false;
+  std::lock_guard<std::mutex> g(meta_mu_);
+  next_minor_ = std::max(next_minor_, static_cast<clio::run::u32>(next));
+  return true;
 }
 
 clio::run::TaskResume Runtime::MintIdReady(clio::run::u32 home,
@@ -1570,7 +1581,16 @@ clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
     auto x = cte_.AsyncTagGetXattr(sys_tag_id_, VolumeKey(container_id_),
                                    clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(x);
-    if (x->GetReturnCode() == 0 && x->found_) {
+    if (x->GetReturnCode() != 0) {
+      // This node's own record. A failed read is not a missing record: going
+      // on would write this build's version over a newer one.
+      HLOG(kError, "filesystem: container {} could not read its volume "
+           "version (rc {}); not serving it. Nothing was changed",
+           container_id_, x->GetReturnCode());
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+    if (x->found_) {
       const std::string v = x->value_.str();
       FsDec d(v.data(), v.size());
       if (!d.U32(&found)) found = ~clio::run::u32(0);  // unreadable: refuse
