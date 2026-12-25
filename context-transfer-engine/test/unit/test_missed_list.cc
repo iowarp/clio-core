@@ -141,7 +141,8 @@ TEST_CASE("a restarted owner still knows the list", "[missed]") {
   REQUIRE(after.Has(2, kTag, "c"));
   REQUIRE(after.Size() == 3);
   MissedList fresh;
-  Reopen(log, &fresh, false);
+  // Not the file `after` has open: Windows can't replace that one.
+  Reopen(log + ".crashed", &fresh, false);
   REQUIRE(fresh.Size() == 0);
 }
 
