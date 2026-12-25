@@ -1143,10 +1143,47 @@ class Runtime : public clio::run::Container {
    * @param node_lost if non-null, set true when the call failed because the
    *        target's node was lost with it in flight (the caller may resolve
    *        the target again: failover names the stand-in once it is dead)
+   * @param not_owner if non-null, set true when the target does not own the
+   *        inode in its own view: nothing was done (node_lost is set too)
    */
   clio::run::TaskResume CallShard(clio::run::u32 target, clio::run::u32 op,
                                   const FsReq &req, FsResp &resp,
-                                  bool *node_lost = nullptr);
+                                  bool *node_lost = nullptr,
+                                  bool *not_owner = nullptr);
+  /** How long to ask again while nodes disagree about who a home is, and how
+   *  often. They agree once each has noticed, by its own probe, that a node
+   *  died or came back. Counted from the first "not me", so the wait for a
+   *  slow home does not use it up. */
+  static constexpr clio::run::u64 kHomeMovedWaitMs = 30000;
+  static constexpr double kHomeMovedPollUs = 20000.0;
+  static constexpr clio::run::u64 kHomeMovedLogMs = 500;  ///< log if longer
+  /** One operation's search for a home that moved. Logs a long one when it
+   *  ends. */
+  struct HomeMovedWait {
+    /**
+     * Called for every "not me".
+     * @param what "inode" or "directory", for the log
+     * @param id its packed id
+     * @return whether to ask again
+     */
+    bool AskAgain(const char *what, clio::run::u64 id);
+    HomeMovedWait() = default;
+    HomeMovedWait(const HomeMovedWait &) = delete;
+    HomeMovedWait &operator=(const HomeMovedWait &) = delete;
+    ~HomeMovedWait();
+    clio::run::u64 since_ms_ = 0;  ///< first "not me" (steady ms; 0: none)
+    const char *what_ = "";
+    clio::run::u64 id_ = 0;
+  };
+  /**
+   * CallShard on the owner of inode req.id_. While nodes disagree about who
+   * that is (nothing was done), it asks again, for a limited time.
+   * @param op FsShardOp code
+   * @param req request
+   * @param resp filled with the response (EIO when it stays undecided)
+   */
+  clio::run::TaskResume CallInodeOwner(clio::run::u32 op, const FsReq &req,
+                                       FsResp &resp);
   /**
    * Send ShardOp `op` to container `target` without waiting (fan-out).
    * @param target container (may be this one)
@@ -1995,6 +2032,43 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume RowMutation(clio::run::u32 op, const FsReq &req,
                                     FsResp &resp);
+  /** @return whether `slot` is the home block in memory for its key: not a
+   *          cached copy, and not dropped. Only that one may be written.
+   *  @param slot the block (ns_mu_ held) */
+  bool ListedHomeLocked(const TableBlockSlot &slot);
+  /**
+   * Whether changes may be made to a block here: it is a home block, still
+   * the one in memory for its key, and this container is still its home. To
+   * be asked under the same lock as the change, after every wait (#1683).
+   * @param slot the block (ns_mu_ held)
+   */
+  bool ServedHereLocked(const TableBlockSlot &slot);
+  /**
+   * Test hook: whether the file named by CLIO_TEST_STANDIN_FILE names this
+   * point. Unset: one cached getenv.
+   * @param point "row", "split", "repair", "size" or "rmdir"
+   */
+  static bool TestPoint(const char *point);
+  /**
+   * Test hook: a stand-in waits here while TestPoint(point), at most 90 s;
+   * at "row" only until the home is back.
+   * @param point where this is
+   * @param natural container that serves this when every node is up
+   */
+  clio::run::TaskResume TestHoldStandIn(const char *point,
+                                        clio::run::u32 natural);
+  /**
+   * CallShard on a block's home. While nodes disagree about who that is
+   * (kFsRedirect: nothing was done), it asks again, for a limited time.
+   * @param dir packed directory id
+   * @param k block index
+   * @param op FsShardOp code
+   * @param req request
+   * @param resp filled with the response (EIO when it stays undecided)
+   */
+  clio::run::TaskResume CallBlockHome(clio::run::u64 dir, clio::run::u32 k,
+                                      clio::run::u32 op, const FsReq &req,
+                                      FsResp &resp);
   /**
    * The row change of RowMutation (this container is the block's home),
    * without kInsCreateOpen's inode step.
@@ -2319,7 +2393,8 @@ class Runtime : public clio::run::Container {
    * @param at "stored" (the inode is stored and opened, not named) or
    *        "named" (its row is stored too, nothing is answered); also
    *        "resized", for truncates (#1742): the size log has the new size,
-   *        the inode doesn't yet
+   *        the inode doesn't yet; and "located", for a change of a name that
+   *        starts with "held_": its block is loaded, but not changed yet
    * @return true while creates are held there
    */
   static bool CreateHeld(const char *at);

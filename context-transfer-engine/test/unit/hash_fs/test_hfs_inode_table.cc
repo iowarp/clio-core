@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "simple_test.h"
+#include <clio_cte/hash_fs/fs_block_log.h>
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
 #include <clio_cte/hash_fs/fs_inode_table.h>
@@ -294,6 +295,51 @@ TEST_CASE("inode_table_batch_source", "[fs][inodetable]") {
   // Mixed stays mixed.
   REQUIRE(MergeBatchSource(false, kBatchMixed, a) == kBatchMixed);
   REQUIRE(MergeBatchSource(false, kBatchMixed, kBatchLocal) == kBatchMixed);
+}
+
+// #1683: a dropped copy of a block wrote to its log, or wrote its old image
+// over the block, and the home went on appending.
+TEST_CASE("block_log_damaged_by_an_old_copy", "[fs][inodetable]") {
+  InodeTableBlock home;
+  home.dir_ = 7;
+  home.version_ = 4;
+  home.rows_["a"] = InodeRow{1, kFsTypeFile, "a", kRowLive};
+  InodeTableBlock old = home;                      // the dropped copy
+  const std::string old_image = MakeImageWrite(old).bytes_;
+  home.version_ += 1000;                           // as a reload does
+  const std::string image = MakeImageWrite(home).bytes_;
+  const std::string stray = MakeDeltaWrite({HomeInsert(&old, "s")}).bytes_;
+  const TableDelta b = HomeInsert(&home, "b"), c = HomeInsert(&home, "c");
+  const std::string later =
+      MakeDeltaWrite({b}).bytes_ + MakeDeltaWrite({c}).bytes_;
+
+  InodeTableBlock got;
+  BlockLogInfo info;
+  std::string log = image + later;                 // sound
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE_FALSE(info.Damaged());
+  REQUIRE(got.rows_.size() == 3);
+
+  log = image + stray + later;                     // a stray change
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE(info.stale_ == 1);
+  REQUIRE(info.NeedsImage());
+  REQUIRE(got.rows_.count("s") == 0);
+  REQUIRE(got.rows_.count("b") == 1);
+  REQUIRE(got.rows_.count("c") == 1);
+
+  log = old_image + later;                         // an old image
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE(info.after_gap_ == 1);
+  REQUIRE(info.NeedsImage());
+  REQUIRE(got.version_ == home.version_);
+  REQUIRE(got.rows_.size() == 3);
+
+  log = image + later + stray.substr(0, stray.size() / 2);  // a torn append
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE_FALSE(info.Damaged());
+  REQUIRE(info.bad_tail_);
+  REQUIRE(got.rows_.size() == 3);
 }
 
 TEST_CASE("inode_table_owed_deltas", "[fs][inodetable]") {

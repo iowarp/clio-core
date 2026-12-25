@@ -269,6 +269,8 @@ class Cluster:
             f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
             f'{self.local_root}/test_fsync_nospace',
+        # Test-only: a stand-in waits at a named point (hold_standin())
+        'CLIO_TEST_STANDIN_FILE': f'{self.local_root}/test_standin',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -867,7 +869,8 @@ compose:
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode
     is 'stored' or its name is too ('named'); or every truncate, once its
-    new size is in the size log only ('resized'). None lets them go (test hook
+    new size is in the size log only ('resized'), or every change of a
+    name starting with 'held_' before it is made ('located'). None lets them go (test hook
     CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
@@ -911,6 +914,17 @@ compose:
     CLIO_TEST_RECONCILE_DELAY_FILE)."""
     f = f'{self.local_root}/test_reconcile_delay'
     sh(host, f'echo {int(ms) * 1000} > {f}' if ms else f'rm -f {f}')
+
+  def hold_standin(self, host, point):
+    """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
+    waits at `point`, right before it changes something, until the point is
+    None again: 'split' (of a directory block), 'repair' (of a directory
+    whose table is missing) or 'size' (truncate). At 'row' (a name) it waits
+    only until the node is back. 'rmdir': no wait, but an rmdir stops halfway,
+    as in a crash: the name stays and the table is gone."""
+    f = f'{self.local_root}/test_standin'
+    sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point
+       else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""
