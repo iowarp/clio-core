@@ -163,6 +163,7 @@ int ConfigExport(const std::string& path) {
   runtime["queue_depth"] = cfg->GetQueueDepth();
   runtime["first_busy_wait"] = cfg->GetFirstBusyWait();
   runtime["max_sleep"] = cfg->GetMaxSleep();
+  runtime["missing_pool_wait_ms"] = cfg->GetMissingPoolWaitMs();
   root["runtime"] = runtime;
 
   YAML::Node net;
