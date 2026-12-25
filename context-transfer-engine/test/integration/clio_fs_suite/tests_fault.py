@@ -1303,7 +1303,9 @@ def t_append_home_restart(ctx):
 
 def _await_log(ctx, host, pattern, after, timeout):
   """Wait until `host`'s runtime log has a line matching `pattern` past byte
-  offset `after`. Returns True if it appeared within `timeout` seconds."""
+  offset `after`. Returns True if it appeared within `timeout` seconds. Before
+  it says no it looks on `host` itself: elsewhere the newest lines may not be
+  visible yet (NFS)."""
   path = ctx.cl.log_path(host, 'runtime')
   rx = re.compile(pattern)
   t0 = time.time()
@@ -1316,7 +1318,7 @@ def _await_log(ctx, host, pattern, after, timeout):
     except OSError:
       pass
     time.sleep(1)
-  return False
+  return rx.search(sh(host, f'tail -c +{after + 1} {path}')[1]) is not None
 
 
 def _log_size(ctx, host):
@@ -1848,9 +1850,10 @@ def t_truncate_during_failover(ctx):
     ctx.check(False, f'bytes past the cut are not the 4096 x "T" tail: '
                      f'{bad} (writer node0, page-1 owner = home node{victim}'
                      f'?); 20 s later: {later or "all healed"}')
-  v = ctx.ok(n - 1 if victim != n - 1 else 0, 'verify_file', path=p,
-             size=1 * MiB, seed=5)
-  ctx.check(not v['mismatch'], f'kept prefix damaged: {v["mismatch"]}')
+  r = ctx.verdict(n - 1 if victim != n - 1 else 0, path=p, size=1 * MiB,
+                  seed=5)  # the file is longer than that
+  ctx.check(r.get('ok') and not r['ret']['mismatch'],
+            f'kept prefix damaged: {r.get("err") or r["ret"]["mismatch"]}')
 
 
 
@@ -1871,7 +1874,9 @@ def _check_link(ctx, i, path, size, seed, links, what):
   """The file under `path` is whole and has `links` names, seen from node i."""
   got = _sh_until(ctx, i, f'stat -c "%h %s" {path}', f'stat {path} {what}')
   ctx.note(f'{what}: node{i} sees "{got}" (links, size)')
-  v = ctx.ok(i, 'verify_file', path=path, size=size, seed=seed)
+  r = ctx.verdict(i, path=path, size=size, seed=seed)
+  ctx.check(r.get('ok'), f'{what}: node{i} cannot read {path}: {r.get("err")}')
+  v = r['ret']
   if v['mismatch']:  # the first one; how much of the file is gone?
     r = ctx.ok(i, 'sh', cmd=f"""python3 -c '
 f = open("{path}", "rb")
@@ -1924,9 +1929,9 @@ _TAKE_OVER_S = 20
 def _wrong_bytes(ctx, i, path, seed, kept, size, fill='\\000'):
   """Read the file at `path` on node i: `kept` bytes of the pattern of `seed`,
   then `fill` (as tr takes it) up to `size`. Return what is wrong, or ''."""
-  v = ctx.ok(i, 'verify_file', path=path, size=kept, seed=seed)
-  if v['mismatch']:
-    return f'node{i} {path}: {v["mismatch"]}'
+  r = ctx.verdict(i, path=path, size=kept, seed=seed)  # the file is longer
+  if not r.get('ok') or r['ret']['mismatch']:
+    return f'node{i} {path}: {r.get("err") or r["ret"]["mismatch"]}'
   got = _sh_until(ctx, i, f"bash -c 'set -o pipefail; tail -c +{kept + 1} "
                   f"{path} | tr -cd \"{fill}\" | wc -c'", 'reading the end')
   if int(got) == size - kept:
@@ -2431,8 +2436,9 @@ def t_truncate_over_false_death(ctx):
         bad.append(_wrong_bytes(ctx, i, p, 7, kept, want[p]))
         continue
       # The hole reads as EIO while the owner of its page is down (#1721).
-      r = ctx.ok(i, 'verify_file', path=p, size=kept, seed=7, tail=False)
-      bad.append(f'node{i} {p}: {r["mismatch"]}' if r['mismatch'] else '')
+      r = ctx.verdict(i, path=p, size=kept, seed=7, tail=False)
+      if not r.get('ok') or r['ret']['mismatch']:
+        bad.append(f'node{i} {p}: {r.get("err") or r["ret"]["mismatch"]}')
     return [b for b in bad if b]
 
   bad = contents(v) if home == want else []
@@ -2984,13 +2990,27 @@ def _missing_or_down(ctx, i, path):
       'Host is down' in str(r['err']) else str(r['err'])
 
 
+def wrong_file(ctx, i, path, size, seed):
+  """Read a file on node i and compare it with what was written.
+  @return what is wrong with it, None when it is right"""
+  r = ctx.call(i, 'verify_file', path=path, size=size, seed=seed,
+               timeout=OP_DEADLINE)
+  return None if r.get('ok') else f'node{i} {path}: {r.get("err")}'
+
+
+def check_file(ctx, i, path, size, seed):
+  """Fail the test unless node i reads what was written to the file."""
+  wrong = wrong_file(ctx, i, path, size, seed)
+  ctx.check(wrong is None, wrong)
+
+
 def _reads_while_unchecked(ctx, home, dirs):
   """Node `home` does not know the volume's version yet: what exists is
   served, and what it does not have is "Host is down", not "no such file".
   @return how many directories said so"""
   down = 0
   for d in dirs:
-    ctx.ok(home, 'verify_file', path=f'{d}/f', size=64, seed=1)
+    check_file(ctx, home, f'{d}/f', 64, 1)
     says = _missing_or_down(ctx, home, f'{d}/none')
     ctx.check(says == 'down' or 'ENOENT' in says, f'{d}/none: {says}')
     down += says == 'down'
@@ -3070,7 +3090,7 @@ def t_newer_node_stops_the_others(ctx):
                    ('write_file', dict(size=64, seed=2, flags='wcx'))):
       p = {'listdir': ctx.dir, 'write_file': ctx.p(f'new{i}')}.get(
           op, ctx.p('f'))
-      while ctx.call(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
+      while ctx.verdict(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
         ctx.check(op != 'write_file' and time.time() - t0 < 60,
                   f'node{i} still serves {op}')
         time.sleep(1)
@@ -3254,7 +3274,7 @@ def t_emptied_before_it_knows(ctx):
       cl.agents.pop(ctx.hosts[i], None)
     for i in range(n):
       for k, p in enumerate(files):
-        ctx.ok(i, 'verify_file', path=p, size=64, seed=k)
+        check_file(ctx, i, p, 64, k)
     _create_until_ok(ctx, home, f'{ctx.dir}/after{down}', 60)
   ctx.check(unchecked > 0, 'the node always knew the version: the test '
                            'checked nothing')
@@ -3307,10 +3327,9 @@ def t_emptied_home_keeps_names(ctx):
   for i in range(n):
     old = [(f'{d}/f', k) for k, d in enumerate(dirs)]
     for p, seed in old + list(zip(tops, range(4))) + [(p, 7) for p in made]:
-      r = ctx.call(i, 'verify_file', path=p, size=64, seed=seed,
-                   timeout=OP_DEADLINE)
-      if not r.get('ok'):
-        lost.append(f'node{i} {p}: {r.get("err")}')
+      wrong = wrong_file(ctx, i, p, 64, seed)
+      if wrong is not None:
+        lost.append(wrong)
   ctx.check(not lost, f'{len(lost)} reads of {n * (len(dirs) + 4)} old and '
                       f'{n * len(made)} new files failed: {lost[:3]}')
   for p in tops + [p for p in made if os.path.dirname(p) == cl.mnt]:
@@ -3365,7 +3384,7 @@ def t_emptied_home_without_copies(ctx):
     ctx.ok(0, 'makedirs', path=d)
     _create_until_ok(ctx, 0, f'{d}/again', 30)
     for i in range(n):
-      ctx.ok(i, 'verify_file', path=f'{d}/again', size=64, seed=1)
+      check_file(ctx, i, f'{d}/again', 64, 1)
 
 
 def _made_two_down(ctx, home, want=24):
@@ -3515,7 +3534,7 @@ def t_first_start_with_node_down(ctx):
   p = f'{cl.mnt}/{ctx.name}_f'
   _create_until_ok(ctx, 0, p, 60)
   for i in range(n):
-    ctx.ok(i, 'verify_file', path=p, size=64, seed=1)
+    check_file(ctx, i, p, 64, 1)
 
 
 @test('old_copy_stays_old', 'fault', min_nodes=3, redeploy_after=True,
@@ -3594,7 +3613,7 @@ def _older_copies_come_back(ctx, restart_owner):
         ctx.check('ENOENT' in str(r.get('err')),
                   f'node{i}: deleted {p} is back: {r}')
       else:
-        ctx.ok(i, 'verify_file', path=p, size=w[0], seed=w[1])
+        check_file(ctx, i, p, w[0], w[1])
   after = _await_no_missed(ctx, 150)
   # Files that come and go must leave nothing behind on the restarted node.
   for k in range(300):
@@ -3687,9 +3706,10 @@ def _check_sizes(ctx, when, files, nodes, wrong, steps=_SZ_STEPS):
   seeds and sizes of the bad ones to wrong[(when, kind)]."""
   for i in nodes:
     for kind, k, p in files:
-      r = ctx.ok(i, 'verify_file', path=p, size=steps * _SZ_STEP, seed=k)
-      if not r['ok']:
-        wrong.setdefault((when, kind), set()).add((k, r['size']))
+      r = ctx.verdict(i, path=p, size=steps * _SZ_STEP, seed=k)
+      ctx.check(r.get('ok'), f'{when}: node{i} reading {p}: {r.get("err")}')
+      if not r['ret']['ok']:
+        wrong.setdefault((when, kind), set()).add((k, r['ret']['size']))
 
 
 def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
@@ -3704,7 +3724,7 @@ def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
     for kind, k, p in files:
       for op, kw in (('stat', {}),
                      ('verify_file', dict(size=_SZ_STEPS * _SZ_STEP, seed=k))):
-        r = ctx.call(i, op, path=p, **kw)
+        r = ctx.verdict(i, op, path=p, **kw)
         if not r.get('ok'):
           ctx.check('EIO' in str(r.get('err')), f'{when}: {op}({p}) on node '
                                                 f'{i}: {r.get("err")}')

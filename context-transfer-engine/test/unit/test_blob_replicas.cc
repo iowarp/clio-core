@@ -562,6 +562,19 @@ TEST_CASE("BlobReplicas - reorganizer drops the cache copy below a "
     std::vector<char> got;
     REQUIRE(GetFrom(client, tag_id, "drop_blob", &got, 1) == 0);
     REQUIRE(std::memcmp(got.data(), replica_val.data(), kValSize) == 0);
+    // Whoever asks before writing the blob anew must hear of the replica.
+    auto any = client->AsyncGetBlobSize(tag_id, "drop_blob",
+                                        clio::run::PoolQuery::Dynamic(),
+                                        clio::cte::core::kAnyNodeCopy);
+    any.Wait();
+    REQUIRE(any->GetReturnCode() == 0);
+    REQUIRE(any->size_ == kValSize);
+    auto none = client->AsyncGetBlobSize(tag_id, "never_written",
+                                         clio::run::PoolQuery::Dynamic(),
+                                         clio::cte::core::kAnyNodeCopy);
+    none.Wait();
+    REQUIRE(none->GetReturnCode() == 1);
+    REQUIRE(none->size_ == clio::cte::core::kSurelyNoCopy);
   }
 
   // Re-scoring the (now empty) primary is a clean no-op.

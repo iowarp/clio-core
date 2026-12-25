@@ -157,6 +157,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  so size-then-read callers still reach the replica-serving GetBlob. */
   clio::run::TaskResume GetBlobSize(
       clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task);
+  /**
+   * Ask every node's own store whether it has a copy of a blob
+   * (core::kAnyNodeCopy). Copies are not only where the configuration puts
+   * them: a stand-in keeps what it took until it is handed back.
+   * @param task the size probe; its return code says what was found
+   */
+  clio::run::TaskResume FindAnyNodeCopy(
+      clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task);
   /** Periodic async write-through driver (Method::kReplicateSweep): drains
    *  the pending-replication set by re-copying each dirty blob's CURRENT
    *  primary into the persistent replica set (ReplicateOne per blob). */

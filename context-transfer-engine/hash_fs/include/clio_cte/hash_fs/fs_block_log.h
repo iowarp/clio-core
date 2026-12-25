@@ -199,13 +199,14 @@ size_t ForEachBlockFrame(
 
 /**
  * Decode a block blob in either form. A log is read from its last valid
- * image frame, then each later delta frame is replayed onto it (ReplayTableDelta);
- * replay ends at the first frame that is invalid. A change older than the
- * block is left out. One that is newer but does not follow it is applied: the
- * changes between are gone, and leaving it out would lose more. Both mean the
- * log was damaged and are logged and counted in `info`. A bare image is decoded as before. Replayed state is
- * normalized to the durable form (pending rows dropped, leaving rows live,
- * unsealed), as a crash aborts the operations that set them.
+ * image frame, then each later delta frame is replayed onto it
+ * (ReplayTableDelta); replay ends at the first frame that is invalid. A change
+ * older than the block is left out. One that is newer but does not follow it
+ * is applied: the changes between are gone, and leaving it out would lose
+ * more. Both mean the log was damaged and are logged and counted in `info`. A
+ * bare image is decoded as before. Replayed state is normalized to the durable
+ * form (pending rows dropped, leaving rows live, unsealed), as a crash aborts
+ * the operations that set them.
  * @param data blob bytes (trailing bytes are ignored)
  * @param len blob length
  * @param out receives the block
