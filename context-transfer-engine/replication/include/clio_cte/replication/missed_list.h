@@ -79,6 +79,8 @@ class MissedList {
    * @return false when the file can't be used: the list is in memory only
    */
   bool Open(const std::string &path, bool keep);
+  /** @return whether Open() refused a file a newer build wrote */
+  bool Newer() const { return log_.Newer(); }
   /**
    * `holder` missed a change of a blob or tag xattr.
    * @param holder the container

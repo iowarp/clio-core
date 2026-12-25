@@ -89,7 +89,7 @@ void MissedList::Erase(ByHolder *list, clio::run::u32 holder,
 
 bool MissedList::Open(const std::string &path, bool keep) {
   std::lock_guard<std::mutex> g(mu_);
-  if (!log_.Open(path)) return false;
+  if (!log_.Open(path, /*discard=*/!keep)) return false;
   if (keep) {
     log_.Replay([this](clio::run::u32 type, const std::string &p) {
       ReplayLocked(type, p);
