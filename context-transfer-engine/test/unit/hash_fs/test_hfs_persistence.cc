@@ -674,6 +674,53 @@ void NewerVolumePhase() {
   REQUIRE(sync->GetReturnCode() == 0);
 }
 
+constexpr const char *kListedPath = "clio::/persist_listed.bin";
+const std::string kOrphanBlob = "orphans.0";
+
+/** Phase: a file with a name is on the stored list of the files that were
+ *  deleted while open, as after an outage in which another node linked it. */
+void ListedWritePhase(clio::cte::hash_fs::Client *cfs) {
+  WriteFile(cfs, kListedPath, Pattern(100000, 5), true);
+  auto stat = cfs->AsyncGetattr("/persist_listed.bin");
+  stat.Wait();
+  REQUIRE(stat->GetReturnCode() == 0);
+  REQUIRE(stat->ino_ != 0);
+  std::string list;
+  clio::cte::hash_fs::FsEnc e(&list);
+  e.U32(1);
+  e.U64(stat->ino_);
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  auto put = core.AsyncPutBlob(tag->tag_id_, kOrphanBlob, 0, list.size(),
+                               list.data());
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  auto sync = core.AsyncSyncTag(tag->tag_id_, clio::run::PoolQuery::Local());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Phase: the filesystem has read that list, and the file is still there. */
+void ListedVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  clio::run::u32 listed = 1;
+  for (int i = 0; i < 300 && listed != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto get = core.AsyncGetBlob(tag->tag_id_, kOrphanBlob, 0, sizeof(listed),
+                                 0u, reinterpret_cast<char *>(&listed));
+    get.Wait();
+    REQUIRE(get->GetReturnCode() == 0);
+  }
+  REQUIRE(listed == 0);
+  std::this_thread::sleep_for(std::chrono::seconds(2));  // a purge's time
+  CheckFile(cfs, kListedPath, Pattern(100000, 5));
+}
+
 }  // namespace
 
 TEST_CASE("cfs persistent config: phase body (runs in a child process)",
@@ -699,6 +746,10 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
     EvictWritePhase(cfs);
   } else if (phase == "newer_volume") {
     NewerVolumePhase();
+  } else if (phase == "listed_write") {
+    ListedWritePhase(cfs);
+  } else if (phase == "listed_verify") {
+    ListedVerifyPhase(cfs);
   } else if (phase == "evict_verify") {
     CheckEvictTree(cfs);
   } else {
@@ -957,6 +1008,33 @@ void RestartOnce(const fs::path &work, const std::string &name,
   server.Kill();
 }
 }  // namespace
+
+/**
+ * A file on the stored list of files deleted while open that has a name (again)
+ * is not deleted at a restart (#1676).
+ */
+TEST_CASE("cfs persistent config: a listed orphan with a name is kept",
+          "[cfs][persist][orphan]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("listed_write", work) == 0);
+    server.Kill();
+  }
+  RestartOnce(work, "listed", "", "listed_verify");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
 
 /**
  * What a newer build wrote is refused and left as it is; the same header
