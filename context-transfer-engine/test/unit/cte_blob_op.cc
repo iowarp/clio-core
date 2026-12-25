@@ -48,6 +48,9 @@
  *     prints them as "data=<hex>"
  * cte_blob_op <pool M.m> <tag M.m> <blob> truncate <bytes>
  * cte_blob_op <pool M.m> <tag M.m> <blob> delete
+ * cte_blob_op <pool M.m> <tag M.m> <key> getxattr
+ *     prints the value of that key of the tag as "data=<hex>"
+ * cte_blob_op <pool M.m> <tag M.m> <key> setxattr <hex>
  */
 
 #include <clio_cte/core/core_client.h>
@@ -141,6 +144,40 @@ int Get(clio::cte::core::Client &client, clio::cte::core::TagId tag,
 }
 
 /**
+ * Read or set one key of a tag's xattr section.
+ * @param client client of the pool
+ * @param tag the tag
+ * @param key the key
+ * @param hex the new value in hex, or null to read
+ * @return the return code; 1 if the key to read is not there
+ */
+int Xattr(clio::cte::core::Client &client, clio::cte::core::TagId tag,
+          const std::string &key, const char *hex) {
+  const auto here = clio::run::PoolQuery::Local();
+  if (hex != nullptr) {
+    std::string value;
+    for (size_t i = 0; hex[i] != '\0' && hex[i + 1] != '\0'; i += 2) {
+      value += static_cast<char>(
+          std::stoi(std::string(hex + i, 2), nullptr, 16));
+    }
+    auto t = client.AsyncTagSetXattr(tag, key, value, 0, here);
+    t.Wait();
+    return static_cast<int>(t->GetReturnCode());
+  }
+  auto t = client.AsyncTagGetXattr(tag, key, here);
+  t.Wait();
+  const int rc = static_cast<int>(t->GetReturnCode());
+  if (rc != 0 || !t->found_) return rc != 0 ? rc : 1;
+  std::printf("data=");
+  for (const char c : t->value_.str()) {
+    std::printf("%02x", static_cast<unsigned char>(c));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+  return 0;
+}
+
+/**
  * Run the operation.
  * @param argc main's
  * @param argv main's
@@ -167,7 +204,9 @@ int RunOp(int argc, char **argv) {
     std::cout << "size=" << t->size_ << std::endl;
     return static_cast<int>(t->GetReturnCode());
   }
+  if (op == "getxattr") return Xattr(client, tag, blob, nullptr);
   if (argc < 6) return -1;
+  if (op == "setxattr") return Xattr(client, tag, blob, argv[5]);
   const clio::run::u64 size = std::stoull(argv[5]);
   if (op == "truncate") {
     auto t = client.AsyncTruncateBlob(tag, blob, size, here);
@@ -202,7 +241,8 @@ int main(int argc, char **argv) {
   if (argc < 5) {
     std::cerr << "usage: " << argv[0]
               << " <pool> <tag> <blob> "
-                 "put|replace|puts|get|size|truncate|delete [args]\n";
+                 "put|replace|puts|get|size|truncate|delete|getxattr|setxattr "
+                 "[args]\n";
     return 2;
   }
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) return 3;

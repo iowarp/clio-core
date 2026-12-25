@@ -11,6 +11,7 @@ import re
 import time
 
 from cluster import sh
+from placement import root_inode_home
 from suite import test
 from tests_fault import (OP_DEADLINE, _await_log, _bring_back,
                          _create_until_ok, _down_and_dead, _log_size,
@@ -509,3 +510,89 @@ def t_neighbour_answers_for_itself(ctx):
                                       f'own: {seen}')
   ctx.check(set(seen) == {'sound ok', 'broken EHOSTDOWN'}, f'answers: {seen}')
   ctx.check(named, f'the log does not name node{HOME} as the reason')
+
+
+def _root_record(ctx, node, new=None):
+  """The record of "/" in node's own store in hex ('' if it has none), below
+  the module that keeps copies. With `new` it is replaced by that."""
+  cl = ctx.cl
+  op = f'setxattr {new}' if new else 'getxattr'
+  out = sh(ctx.hosts[node], f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op '
+                            f'512.0 {0x3FFFFFFF}.1 "~i" {op}', timeout=120)[1]
+  ctx.check(re.search(r'^rc=[01]$', out, re.M) is not None,
+            f'cte_blob_op {op[:8]} on node{node}: {out[-300:]}')
+  got = re.search(r'^data=(\w+)', out, re.M)
+  return got.group(1) if got else ''
+
+
+def _change_root(ctx, home, mode):
+  """Give "/" another mode.
+  @return the record its home then stores"""
+  before, t0 = _root_record(ctx, home), time.time()
+  ctx.ok(home, 'chmod', path=ctx.cl.mnt, mode=mode)
+  while time.time() - t0 < 90:
+    now = _root_record(ctx, home)
+    if now != before:
+      return now
+    time.sleep(1)
+  ctx.check(False, f'the home of "/" did not store mode {mode:o}')
+
+
+@test('root_copy_while_node_bounces', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_root_copy_while_node_bounces(ctx):
+  """The home of "/" lost its store and does not know. While it looks for the
+  record of "/", the node with the current copy goes down, does not answer,
+  and is back before the answers are used. A third node has an older record,
+  put there by the test. It must not be taken for the newest (#1745)."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  home = root_inode_home(n)
+  holder, third = (home + 1) % n, (home + 2) % n
+  h = ctx.hosts[home]
+  time.sleep(5)  # changes under way before
+  old = _change_root(ctx, home, 0o751)
+  new = _change_root(ctx, home, 0o711)
+  _root_record(ctx, third, old)
+  t0 = time.time()
+  while _root_record(ctx, holder) != new and time.time() - t0 < 60:
+    time.sleep(1)
+  got = {i: _root_record(ctx, i) for i in (home, holder, third)}
+  ctx.check(old != new and got == {home: new, holder: new, third: old},
+            f'the records are not as the test needs them: {got}')
+  _take_down(ctx, home)
+  cl.wipe(h)
+  cl.hold_root(h, 'ask')
+  size = _log_size(ctx, h)
+  cl.extra_env['CLIO_TEST_IGNORE_EMPTIED'] = '1'
+  try:
+    cl.start_runtime(h)
+  finally:
+    cl.extra_env.pop('CLIO_TEST_IGNORE_EMPTIED', None)
+  try:
+    ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+    ctx.check(_await_log(ctx, h, r"is held at 'ask'", size, 90),
+              'it does not look for "/"')
+    _down_and_dead(ctx, holder, seen_by=home)
+    cl.hold_root(h, 'answer')
+    ctx.check(_await_log(ctx, h, r"is held at 'answer'", size, 90),
+              'the others did not answer')
+    cl.start_runtime(ctx.hosts[holder])
+    ctx.check(cl.runtime_up(ctx.hosts[holder]) is True,
+              'the node with the copy did not start')
+    time.sleep(30)  # until the home holds it alive again
+  finally:
+    cl.hold_root(h, None)
+  time.sleep(20)
+  ctx.metrics['took_from'] = sh(h, (
+      f'tail -c +{size + 1} {cl.log_path(h, "runtime")} | '
+      "grep -o 'took the newer record that container [0-9]*' | "
+      "tail -1"))[1].strip()
+  for i in (home, holder):
+    ctx.check(cl.mount(ctx.hosts[i]) is True, f'node{i} does not mount')
+    cl.agents.pop(ctx.hosts[i], None)
+  modes = {i: oct(ctx.ok(i, 'stat', path=cl.mnt)['mode'] & 0o777)
+           for i in (home, holder, third)}
+  ctx.check(set(modes.values()) == {'0o711'},
+            f'"/" has mode 0o711, an older record said 0o751: {modes}')
+  for i in range(n):
+    _create_until_ok(ctx, i, f'{cl.mnt}/{ctx.name}_f{i}', 60)

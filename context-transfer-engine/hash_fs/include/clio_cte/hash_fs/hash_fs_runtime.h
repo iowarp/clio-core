@@ -2354,6 +2354,14 @@ class Runtime : public clio::run::Container {
    */
   static bool CreateHeld(const char *at);
   /**
+   * Test hook (#1745): wait while the file named by CLIO_TEST_ROOT_HOLD_FILE
+   * holds this point's name. A test stops and starts other nodes meanwhile.
+   * Unset: one cached getenv.
+   * @param at "ask" (this container lacks the record of "/" and is about to
+   *        ask the others) or "answer" (they have answered, nothing is used)
+   */
+  static clio::run::TaskResume HoldRootForTest(const char *at);
+  /**
    * kShardInodeDiscard, on the container that ran kShardInodeCreate: close
    * the handle that create opened and discard the inode and its record
    * (DiscardInodeRecord). For an inode whose name was never published.

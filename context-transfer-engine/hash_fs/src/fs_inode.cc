@@ -230,6 +230,25 @@ bool Runtime::CreateHeld(const char *at) {
   return (in >> point) && point == at;
 }
 
+clio::run::TaskResume Runtime::HoldRootForTest(const char *at) {
+  CLIO_TASK_BODY_BEGIN
+  static const char *path = std::getenv("CLIO_TEST_ROOT_HOLD_FILE");
+  if (path == nullptr || *path == '\0') CLIO_CO_RETURN;
+  for (bool said = false;; said = true) {
+    {
+      std::ifstream in(path);
+      std::string point;
+      if (!(in >> point) || point != at) CLIO_CO_RETURN;
+    }
+    if (!said) {
+      HLOG(kWarning, "test hook: the search for \"/\" is held at '{}'", at);
+    }
+    CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
                                                std::string *rec, int &rc) {
   CLIO_TASK_BODY_BEGIN
@@ -1411,7 +1430,9 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     // One that is missing is looked for again, so each try can be short.
     const clio::run::u64 limit_ms =
         root_read || (root && !*found) ? kRootRecordWaitMs : kPeerAnswerWaitMs;
+    if (root && !*found) CLIO_CO_AWAIT(HoldRootForTest("ask"));
     CLIO_CO_AWAIT(FetchPeerRecord(packed, limit_ms, &theirs, &from, ok));
+    if (root && !*found) CLIO_CO_AWAIT(HoldRootForTest("answer"));
     if (!ok && root_read) {
       *verified = false;
     } else if (!ok) {
