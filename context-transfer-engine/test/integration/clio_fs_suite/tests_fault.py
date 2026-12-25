@@ -2401,7 +2401,7 @@ def t_emptied_home_without_copies(ctx):
                                           f'{seen}')
   ctx.check(slowest < 20, f'a lost name took {slowest:.0f} s')
   said = sh(h, f'tail -c +{size + 1} {cl.run_dir}/logs/{h}.runtime.log '
-               f'| grep -c "came back with an empty store"')[1].strip()
+               f'| grep -c "an empty store"')[1].strip()
   ctx.check(said != '0', 'the log does not say that the store was lost')
   for k, p in enumerate(files):  # the way out: remove and make again
     d = os.path.dirname(p)

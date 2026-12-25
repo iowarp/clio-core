@@ -940,6 +940,10 @@ class Runtime : public clio::run::Container {
   std::atomic<bool> local_ids_found_{false};
   /** This node lost its store once (CheckEmptied); kept in its log. */
   std::atomic<bool> came_back_empty_{false};
+  /** This node's log had a volume version when it was read. */
+  std::atomic<bool> own_version_found_{false};
+  /** Another node had a volume version when it was asked. */
+  std::atomic<bool> peers_know_volume_{false};
   /** Every other node answered the last time they were asked. */
   std::atomic<bool> peers_answered_{false};
   std::atomic<clio::run::u64> elsewhere_logged_ms_{0};
@@ -2555,8 +2559,9 @@ class Runtime : public clio::run::Container {
    * reservation and warn that copies are missing (#1606). Nodes that are down
    * are not waited for.
    * @param had OUT whether another node had a copy
+   * @param all OUT whether every other node was up and answered
    */
-  clio::run::TaskResume CheckEmptied(bool *had);
+  clio::run::TaskResume CheckEmptied(bool *had, bool *all);
   /** @return whether something missing here may still be on a node that is
    *  down: this node lost its store, and not every other node has answered
    *  since it was last up. */

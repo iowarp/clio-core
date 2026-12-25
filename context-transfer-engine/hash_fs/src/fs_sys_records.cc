@@ -197,9 +197,10 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
+clio::run::TaskResume Runtime::CheckEmptied(bool *had, bool *all) {
   CLIO_TASK_BODY_BEGIN
   *had = false;
+  *all = false;
   {
     std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
     const clio::run::u32 n = NumContainers();
@@ -214,8 +215,10 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
               static_cast<clio::run::ContainerId>(c))));
     }
     bool emptied = false;
+    bool answered = asked.size() + 1 >= n;
     for (auto &x : asked) {
       CLIO_CO_AWAIT(x);
+      answered = answered && x->GetReturnCode() == 0;
       if (x->GetReturnCode() != 0 || !x->found_) continue;
       const std::string rec = x->value_.str();
       FsDec d(rec.data(), rec.size());
@@ -225,6 +228,7 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
       emptied = true;
     }
     *had = emptied;
+    *all = answered;
     if (emptied) {
       came_back_empty_.store(true);
       const std::string mark = "1";
@@ -257,7 +261,28 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
   CLIO_TASK_BODY_BEGIN
   *ok = false;
   bool found = false;
-  if (!local_ids_found_.load()) CLIO_CO_AWAIT(CheckEmptied(&found));
+  if (!local_ids_found_.load()) {
+    bool all = false;
+    CLIO_CO_AWAIT(CheckEmptied(&found, &all));
+    VersionRead own = VersionRead::kNone;
+    if (!found && !own_version_found_.load()) {
+      CLIO_CO_AWAIT(ReadOwnVersion(sys, &own));  // an earlier build's record
+    }
+    if (!found && !own_version_found_.load()) {
+      // No record of this node anywhere: it is new here, or it lost its store
+      // and the node with the copy of its reservation is down. Taking the
+      // second for the first would repeat ids and call files missing that
+      // still have a copy (#1745).
+      if (!all || own == VersionRead::kFailed) CLIO_CO_RETURN;
+      if (peers_know_volume_.load()) {
+        HLOG(kWarning, "filesystem: container {} has an empty store, but the "
+             "volume exists. If this is not its first start, it lost its "
+             "disk, and what no other node has a copy of is lost: such files "
+             "give \"No such file\"; remove their names and restore them "
+             "from elsewhere", container_id_);
+      }
+    }
+  }
   {
     std::string rec;
     int rc = 0;

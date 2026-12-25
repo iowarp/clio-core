@@ -212,6 +212,7 @@ clio::run::TaskResume Runtime::ReadOwnVersion(clio::cte::core::TagId tag,
       CLIO_CO_RETURN;
     }
     *out = VersionRead::kKnown;
+    own_version_found_.store(true);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -271,6 +272,7 @@ clio::run::TaskResume Runtime::ComparePeerVersions() {
           IgnorePeerSysForTest()) {
         continue;
       }
+      peers_know_volume_.store(true);
       const clio::run::u32 v = DecodeVersion(asked[i]->value_.str());
       if (v > BuildVersion()) RefuseVolume(who[i], v);
     }
