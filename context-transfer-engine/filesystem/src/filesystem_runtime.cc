@@ -179,6 +179,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
                      ? std::string()
                      : ctp::ConfigParse::ExpandPath(cfg.metadata_log_path_) +
                            ".dirs." + std::to_string(container_id_));
+  if (dir_log_.Newer()) {
+    fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+    CLIO_CO_RETURN;
+  }
   next_pool_id_ = cfg.next_pool_id_;
   page_score_ = cfg.PageScore();
   if (page_score_.Enabled()) {

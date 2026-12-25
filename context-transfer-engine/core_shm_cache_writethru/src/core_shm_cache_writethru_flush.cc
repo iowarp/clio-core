@@ -45,13 +45,15 @@
 #include <algorithm>
 #include <deque>
 #include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -78,6 +80,17 @@ static constexpr size_t kMaxRangesPerFlush = 8192;
 static constexpr size_t kMaxPopsPerFlush = 65536;
 static constexpr clio::run::u32 kWriterMarker = 0xFFFFFFF7u;
 static constexpr double kStagingRetryUs = 50.0;
+
+/**
+ * Test hook (#1722): while the file CLIO_TEST_FLUSH_FAIL_FILE names exists,
+ * no buffered write lands. Unset: one cached getenv.
+ * @return true while the file exists
+ */
+bool TestFlushFails() {
+  static const char *const path = std::getenv("CLIO_TEST_FLUSH_FAIL_FILE");
+  std::error_code ec;
+  return path != nullptr && std::filesystem::exists(path, ec);
+}
 
 /** CLIO_WTC_TRACE=1: log every flush group, home flush and barrier. */
 bool WtcTrace() {
@@ -362,7 +375,7 @@ clio::run::TaskResume Runtime::RetryGroup(const std::vector<FlushRecord> &recs,
           recs[i].off_, recs[i].size_, ctp::ipc::ShmPtr<>::FromRaw(src),
           -1.0f, clio::cte::core::Context(), recs[i].put_flags_);
       CLIO_CO_AWAIT(f);
-      rc = f->GetReturnCode();
+      rc = TestFlushFails() ? clio::cte::core::kSyncIoRc : f->GetReturnCode();
     }
     if (rc != 0) {
       HLOG(kError, "core_shm_cache_writethru: flush of {}.{}/{} failed rc={}",
@@ -456,7 +469,8 @@ clio::run::TaskResume Runtime::LandGroups(
              "first_rc={}", WallMs(), container_id_, homes[i],
              futs[i]->GetReturnCode(), futs[i]->first_rc_);
       }
-      if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0) {
+      if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0 ||
+          TestFlushFails()) {
         failed.insert(homes[i]);
       }
       seen.insert(homes[i]);
@@ -542,7 +556,9 @@ clio::run::TaskResume Runtime::TestHoldLand() {
   static const std::string path =
       ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
   if (path.empty()) CLIO_CO_RETURN;
-  while (std::ifstream(path).is_open()) {
+  // Never open the file: on Windows the test could not remove it meanwhile.
+  std::error_code ec;
+  while (std::filesystem::exists(path, ec)) {
     CLIO_CO_AWAIT(clio::run::yield(5000.0));
   }
   CLIO_CO_RETURN;
@@ -774,7 +790,7 @@ void Runtime::OpenSharerLog() {
   if (config_.sharer_log_path_.empty()) return;
   const std::string path =
       config_.sharer_log_path_ + "." + std::to_string(container_id_);
-  if (!sharer_log_.Open(path)) {
+  if (!sharer_log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "core_shm_cache_writethru: cannot open sharer log {}; copies "
          "cached elsewhere will not be invalidated after a restart", path);
     return;

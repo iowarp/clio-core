@@ -1583,7 +1583,16 @@ clio::run::TaskResume Runtime::CheckVolumeVersion(bool &ok) {
     auto x = cte_.AsyncTagGetXattr(sys_tag_id_, VolumeKey(container_id_),
                                    clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(x);
-    if (x->GetReturnCode() == 0 && x->found_) {
+    if (x->GetReturnCode() != 0) {
+      // This node's own record. A failed read is not a missing record: going
+      // on would write this build's version over a newer one.
+      HLOG(kError, "filesystem: container {} could not read its volume "
+           "version (rc {}); not serving it. Nothing was changed",
+           container_id_, x->GetReturnCode());
+      ok = false;
+      CLIO_CO_RETURN;
+    }
+    if (x->found_) {
       const std::string v = x->value_.str();
       FsDec d(v.data(), v.size());
       if (!d.U32(&found)) found = ~clio::run::u32(0);  // unreadable: refuse

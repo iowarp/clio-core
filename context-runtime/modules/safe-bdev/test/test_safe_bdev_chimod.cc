@@ -55,6 +55,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,7 +71,9 @@ using namespace std::chrono_literals;
 #include <clio_runtime/types.h>
 
 // Reused bdev client (members are plain bdev pools).
+#include <clio_runtime/bdev/bdev_alloc_log.h>
 #include <clio_runtime/bdev/bdev_client.h>
+#include <clio_runtime/safe_bdev/safe_bdev_superblock.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
 
 // safe_bdev client and tasks.
@@ -1063,6 +1066,87 @@ TEST_CASE("safe_bdev_superblock_foreign_refuse",
   HLOG(kInfo, "safe_bdev superblock foreign-refuse test PASSED");
 }
 
+namespace {
+using clio::run::safe_bdev::MemberSuperblock;
+
+/**
+ * Read or write the superblock area of a member bdev directly.
+ * @param member the member
+ * @param sb the superblock (read into, or written)
+ * @param write true to write it
+ */
+void RawSuperblock(clio::run::bdev::Client &member, MemberSuperblock *sb,
+                   bool write) {
+  const clio::run::u64 len = kSuperblockSize;
+  clio::run::priv::vector<clio::run::bdev::Block> blocks(CTP_MALLOC);
+  blocks.push_back(clio::run::bdev::Block(0, len, 0));
+  auto buf = CLIO_IPC->AllocateBuffer(len);
+  REQUIRE_FALSE(buf.IsNull());
+  memset(buf.ptr_, 0, len);
+  if (write) {
+    memcpy(buf.ptr_, sb, sizeof(*sb));
+    auto t = member.AsyncWrite(clio::run::PoolQuery::Local(), blocks,
+                               buf.shm_.template Cast<void>(), len);
+    t.Wait();
+    REQUIRE(t->GetReturnCode() == 0);
+  } else {
+    auto t = member.AsyncRead(clio::run::PoolQuery::Local(), blocks,
+                              buf.shm_.template Cast<void>(), len);
+    t.Wait();
+    REQUIRE(t->GetReturnCode() == 0);
+    memcpy(sb, buf.ptr_, sizeof(*sb));
+  }
+  CLIO_IPC->FreeBuffer(buf);
+}
+}  // namespace
+
+TEST_CASE("safe_bdev_newer_member_refused",
+          "[safe_bdev][superblock][version]") {
+  EnsureInit();
+  REQUIRE(g_initialized);
+  const int pidsalt = static_cast<int>(getpid() & 0xFFF);
+  // The last member was written by a newer build; then the same bytes with a
+  // broken checksum, which is a damaged superblock and still initialized.
+  for (const bool intact : {true, false}) {
+    const int base = 9880 + pidsalt + (intact ? 0 : 10);
+    std::vector<clio::run::bdev::Client> disks;
+    std::vector<clio::run::safe_bdev::MemberBdevDesc> members;
+    for (int c = 0; c < 3; ++c) {
+      const std::string name = "nw_member_" + std::to_string(getpid()) + "_" +
+                               std::to_string(base + c);
+      clio::run::PoolId id(static_cast<clio::run::u32>(base + c), 0);
+      disks.emplace_back(id);
+      REQUIRE(CreateRamMember(disks.back(), name, id));
+      members.emplace_back(name, /*node_id=*/0, disks.back().pool_id_);
+    }
+    MemberSuperblock newer;
+    newer.magic = clio::run::safe_bdev::kMemberSuperblockMagic;
+    newer.format_version = clio::run::safe_bdev::kMemberSuperblockVersion + 1;
+    newer.array_major = static_cast<uint64_t>(base + 5);
+    newer.checksum = newer.ComputeChecksum() + (intact ? 0 : 1);
+    RawSuperblock(disks[2], &newer, /*write=*/true);
+
+    clio::run::PoolId safe_id(static_cast<clio::run::u32>(base + 5), 0);
+    clio::run::safe_bdev::Client safe(safe_id);
+    auto t = safe.AsyncCreate(clio::run::PoolQuery::Dynamic(),
+                              "safe_bdev_nw_" + std::to_string(base), safe_id,
+                              /*max_failures=*/1, members);
+    t.Wait();
+    HLOG(kInfo, "safe_bdev newer member: intact {} create rc={}", intact,
+         t->GetReturnCode());
+    REQUIRE((t->GetReturnCode() != 0) == intact);
+    MemberSuperblock now[3];
+    for (int c = 0; c < 3; ++c) RawSuperblock(disks[c], &now[c], false);
+    if (intact) {
+      REQUIRE(memcmp(&now[2], &newer, sizeof(newer)) == 0);
+      REQUIRE(now[0].magic == 0);  // nor were the others initialized
+      REQUIRE(now[1].magic == 0);
+    } else {
+      REQUIRE(now[2].Validate());
+    }
+  }
+}
+
 TEST_CASE("safe_bdev_add_data_no_reshuffle",
           "[safe_bdev][ec][add_data][groups]") {
   EnsureInit();
@@ -1336,6 +1420,27 @@ TEST_CASE("safe_bdev_alloc_log_restart_recovery",
     // NOTE: parity is no longer re-created/re-added here -- Create restores the
     // runtime-added parity member from the durable member manifest (its bdev
     // pool from phase 1 is still resident in this in-process runtime).
+
+    // An allocator log a newer build wrote refuses the array and stays as it
+    // is; without its allocations the array would hand out occupied slots.
+    // The same log with a torn record at its end recovers (below).
+    {
+      const auto good = std::filesystem::file_size(log_path);
+      clio::run::bdev::AllocLogRecord rec{};
+      rec.type = static_cast<clio::run::u32>(
+          clio::run::bdev::AllocLogType::kLogVersion);
+      rec.offset = clio::run::bdev::kAllocLogVersion + 1;
+      std::ofstream(log_path, std::ios::binary | std::ios::app)
+          .write(reinterpret_cast<const char *>(&rec), sizeof(rec));
+      clio::run::safe_bdev::Client refused(safe_id);
+      auto t = refused.AsyncCreate(clio::run::PoolQuery::Dynamic(),
+                                   "safe_bdev_alog_pool", safe_id,
+                                   /*max_failures=*/1, members, log_path);
+      t.Wait();
+      REQUIRE(t->GetReturnCode() != 0);
+      REQUIRE(std::filesystem::file_size(log_path) == good + sizeof(rec));
+      std::filesystem::resize_file(log_path, good + sizeof(rec) / 2);
+    }
 
     clio::run::safe_bdev::Client safe2(safe_id);
     auto create_task = safe2.AsyncCreate(clio::run::PoolQuery::Dynamic(),

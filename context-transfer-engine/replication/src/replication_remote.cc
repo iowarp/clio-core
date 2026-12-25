@@ -252,7 +252,8 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
                                            clio::run::u64 off,
                                            clio::run::u64 size,
                                            ctp::ipc::ShmPtr<> data,
-                                           float score) {
+                                           float score,
+                                           clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
@@ -266,7 +267,7 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
     }
     Context ctx;
     ctx.op_flags_ |= Context::kShadowCopy;
-    auto p = Self()->AsyncPutBlob(tag, name, off, size, data, score, ctx, 0u,
+    auto p = Self()->AsyncPutBlob(tag, name, off, size, data, score, ctx, flags,
                                   clio::run::PoolQuery::DirectId(c));
     CLIO_CO_AWAIT(p);
     if (p->GetReturnCode() != 0) {
@@ -660,6 +661,8 @@ clio::run::TaskResume Runtime::PutBlob(
   }
   HoldChange(tag, name, &hold);
   const SteadyNs began = written != 0 ? written : SteadyNow();
+  // A copy that is longer than what replaces it must not keep its tail.
+  clio::run::u32 mirror_flags = task->flags_ & clio::cte::core::kCtePutReplace;
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
   if (!OwnerChanged(tag, name, began, &hold)) {
@@ -674,7 +677,8 @@ clio::run::TaskResume Runtime::PutBlob(
       });
   for (const auto &r : regions) {
     CLIO_CO_AWAIT(MirrorRange(tag, name, r.blob_off_, r.size_, r.data_,
-                              config_.replica_score_));
+                              config_.replica_score_, mirror_flags));
+    mirror_flags = 0;  // the first range replaces, the others add to it
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

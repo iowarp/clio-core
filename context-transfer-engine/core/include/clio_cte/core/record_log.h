@@ -67,12 +67,26 @@ class RecordLog {
   RecordLog(const RecordLog &) = delete;
   RecordLog &operator=(const RecordLog &) = delete;
 
+  /** Version of the records this build writes. A build that changes them must
+   *  write a kFormatRecord with a higher one as the log's first record. */
+  static constexpr clio::run::u32 kFormatVersion = 1;
+  /** Record type that states the log's version, [u32]; Replay skips it. A
+   *  log without one has version 1. */
+  static constexpr clio::run::u32 kFormatRecord = 0xFF;
+
   /**
-   * Open (creating parent directories and the file) for replay + append.
+   * Open (creating parent directories and the file) for replay + append. A
+   * log whose first record is intact and states a higher version is refused
+   * and left as it is; a torn one opens as before.
    * @param path log file path
-   * @return true on success
+   * @param discard the caller drops what the log holds (a fresh start): do
+   *        not look at the version
+   * @return true on success; false also if a newer build wrote it (Newer)
    */
-  bool Open(const std::string &path);
+  bool Open(const std::string &path, bool discard = false);
+
+  /** @return true if the last Open refused a newer build's log. */
+  bool Newer() const { return newer_; }
 
   /** @return true once Open succeeded. */
   bool IsOpen() const { return fd_ >= 0; }
@@ -127,7 +141,14 @@ class RecordLog {
   static void Frame(clio::run::u32 type, const std::string &payload,
                     std::string *out);
 
+  /**
+   * The version the open file states in its first record.
+   * @return the version; 1 if it states none or the record is not intact
+   */
+  clio::run::u32 FileVersion();
+
   std::string path_;
+  bool newer_ = false;  ///< the last Open refused a newer build's log
   int fd_ = -1;
   std::mutex mu_;
   clio::run::u64 since_compact_ = 0;

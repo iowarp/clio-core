@@ -569,6 +569,12 @@ private:
    */
   std::unordered_map<clio::run::u64, clio::run::u32> probe_failures_;
   static constexpr clio::run::u32 kProbeFailuresToDeclareDead = 3;
+  /** Nodes past every limit whose death the others have not confirmed yet
+   *  (IpcManager::TakeoverSettled). */
+  std::unordered_set<clio::run::u64> awaiting_votes_;
+  /** Declare the nodes in awaiting_votes_ dead once the votes are in, or
+   *  have had their time; forget those that answer again. */
+  void JudgeAwaitingVotes();
 
   /**
    * Periodic cross-node task-progress validity check (issue #628). Reaps
