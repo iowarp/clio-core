@@ -1704,11 +1704,12 @@ struct BlobInfo {
   /**
    * Record what a restart lost: the blocks_ prefix that survived is in
    * place and the size cache current; `lost` bytes after it are gone.
-   * @param lost bytes lost after the stored prefix
+   * @param lost bytes lost after the stored prefix; 0 leaves no range, or
+   *        the blob would keep today's size when it is cut later
    */
   CTP_CROSS_FUN void SetRestoreLoss(clio::run::u64 lost) {
     lost_bytes_ = lost;
-    lost_from_ = total_size_cache_;
+    lost_from_ = lost != 0 ? total_size_cache_ : 0;
   }
 
   /**

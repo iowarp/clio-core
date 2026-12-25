@@ -203,6 +203,7 @@ bool Runtime::SyncChangeLogs() {
   bool ok = true;
   if (owner_log_.Unsynced()) ok = owner_log_.Sync();
   if (handoff_log_.Unsynced()) ok = handoff_log_.Sync() && ok;
+  ok = missed_.Sync() && ok;
   if (!ok) HLOG(kError, "replication: cannot sync the hand-back logs");
   return ok;
 }
@@ -422,6 +423,11 @@ clio::run::TaskResume Runtime::HandoffPush(
                                                : kHandoffBusyRc);
     CLIO_CO_RETURN;
   }
+  // The stand-in's change is newer than any copy that was away.
+  CompareStates::Hold no_compare;
+  if (NoteCompareChange(tag, name, &no_compare)) {
+    CLIO_CO_AWAIT(AwaitFetch(tag, name));
+  }
   // A hand-back comes FROM the stand-in, which holds the newer copy. It goes
   // to this node's primary and replicas only: mirrored back, it would
   // overwrite or cut that copy (#1154).
@@ -432,6 +438,7 @@ clio::run::TaskResume Runtime::HandoffPush(
     const clio::run::u32 rc = d->GetReturnCode();
     task->SetReturnCode(rc == 1 ? 0 : rc);  // 1: there was no such blob
     if (rc <= 1) {
+      missed_.Settle(tag, name);
       CLIO_CO_AWAIT(MirrorDelete(tag, name, task->Id().Container()));
     }
   } else if (task->op_ == HandoffPushTask::kTruncate) {
@@ -444,6 +451,9 @@ clio::run::TaskResume Runtime::HandoffPush(
     CLIO_CO_AWAIT(PutBlobLocal(put));
   }
   if (task->GetReturnCode() == 0) {
+    if (task->op_ != HandoffPushTask::kDelete) {
+      NoteCopiesMissed(tag, name, task->Id().Container());
+    }
     LogHandback(tag, name, task->offset_, task->age_plus_one_, false, 0);
   }
   CLIO_CO_RETURN;

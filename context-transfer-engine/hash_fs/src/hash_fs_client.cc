@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,28 @@ static bool ResolveFsPool(Client *fs_client,
   return true;
 }
 
+int Client::AwaitRoot() {
+  constexpr int kTries = 300;
+  constexpr auto kPause = std::chrono::milliseconds(100);
+  int rc = 0;
+  for (int i = 0; i < kTries; ++i) {
+    auto t = AsyncGetattr("/");
+    t.Wait();
+    rc = static_cast<int>(t->GetReturnCode());
+    if (rc == 0 && t->exists_ == 0) rc = ENOENT;
+    if (rc == 0) return 0;
+    if (rc == EPROTO) break;  // a newer build's volume: waiting won't help
+    std::this_thread::sleep_for(kPause);
+  }
+  HLOG(kError, "clio-fs: cannot read the root directory (rc {}){}", rc,
+       rc == EHOSTDOWN ? ": the volume is new or a node lost its store, and a "
+                         "node that is needed is down. The runtime's log "
+                         "names it; start it and mount again"
+       : rc == EPROTO  ? ": the volume was written by a newer build"
+                       : "");
+  return rc;
+}
+
 /**
  * Bind the process-wide filesystem client to the composed filesystem pool
  * and to the pools that pool is configured with. Creates no pool: the
@@ -94,6 +117,7 @@ bool CLIO_CFS_CLIENT_INIT(const std::string &config_path,
          fs_client->pool_id_.minor_);
     return false;
   }
+  if (fs_client->AwaitRoot() != 0) return false;
 
   s_initialized = true;
   return true;

@@ -775,6 +775,16 @@ compose:
       return False
     return True
 
+  def copy_lists(self, host):
+    """Sizes of what each container keeps in memory about its copies.
+    @param host the node asked
+    @return {container: {'missed', 'missed_xattrs', 'compared'}}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]
+    return {int(c): json.loads(a) for c, a in
+            re.findall(r'container (\d+): (\{.*\})', out)}
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
