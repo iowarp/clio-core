@@ -174,7 +174,9 @@ void PrintRuntimeStartUsage() {
   HIPRINT("  Starts the Clio runtime server. It RECOVERS every piece of persistent");
   HIPRINT("  state it finds (pools, metadata logs, allocators, data); it never");
   HIPRINT("  discards state unless asked to.");
-  HIPRINT("  --fresh: Discard this node's persistent state and start empty");
+  HIPRINT("  --fresh: Discard this node's persistent state and start empty.");
+  HIPRINT("      Data other nodes have copies of is not fetched back either:");
+  HIPRINT("      for a node that lost its disk, start WITHOUT --fresh");
   HIPRINT("  --induct: Register this node with all existing cluster nodes");
   HIPRINT("  --ephemeral: Skip the default compose; start bare (admin only)");
   HIPRINT("  --disk <path>: Override storage root directory for this run");
@@ -434,7 +436,9 @@ int RuntimeStart(int argc, char* argv[]) {
     HLOG(kInfo, "Starting Clio runtime (recovering persistent state)...");
   } else {
     HLOG(kWarning, "Starting Clio runtime with --fresh: this node's "
-         "persistent state is discarded");
+         "persistent state is discarded, and what other nodes have copies of "
+         "is not fetched back. If this node only lost its disk, stop it and "
+         "start it without --fresh");
   }
 
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kRuntime, true,
