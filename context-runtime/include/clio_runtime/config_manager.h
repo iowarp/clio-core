@@ -372,6 +372,13 @@ class ConfigManager : public ctp::BaseConfig {
   u32 GetMaxSleep() const { return max_sleep_; }
 
   /**
+   * How long tasks wait for a pool that is not on this node before they fail
+   * (runtime.missing_pool_wait_ms, #1758).
+   * @return the wait in milliseconds (default: 30000); 0 fails at once
+   */
+  u32 GetMissingPoolWaitMs() const { return missing_pool_wait_ms_; }
+
+  /**
    * Get SGD learning rate for task load prediction model
    * @return Learning rate (default: 0.2)
    */
@@ -608,6 +615,7 @@ class ConfigManager : public ctp::BaseConfig {
   enum class IdleSpinMode { kAuto, kOn, kOff };
   IdleSpinMode idle_spin_ = IdleSpinMode::kAuto;
   u32 usable_cpus_ = 1;                      // CPUs this process may use
+  u32 missing_pool_wait_ms_ = 30000;         // #1758: wait for a missing pool
   u32 client_reap_grace_s_ = 30;             // #1192: dead-client reap grace
   // #628 task-progress probe (0 = disabled). ON by default (issue #774): this
   // probe is the ONLY recovery for a cross-node task whose response was lost
