@@ -37,6 +37,14 @@ def _gone(ctx, i, timeout=30):
   return False
 
 
+def _same(ctx, i, path, seed):
+  """Fail unless node i reads what was written to the file. (verify_file gives
+  its verdict in its reply; the call only fails when it can't read.)"""
+  got = ctx.ok(i, 'verify_file', path=path, size=65536, seed=seed,
+               timeout=OP_DEADLINE)
+  ctx.check(got['ok'], f'node{i} reads wrong contents from {path}: {got}')
+
+
 @test('other_build_joins', 'fault', min_nodes=3, redeploy_after=True,
       timeout=900, needs_replication=True)
 def t_other_build_joins(ctx):
@@ -59,11 +67,11 @@ def t_other_build_joins(ctx):
   time.sleep(30)  # until the others stand in for it
   for i in (i for i in range(n) if i != other):
     for k in range(12):
-      ctx.ok(i, 'verify_file', path=ctx.p(f'f{k}'), size=65536, seed=k)
+      _same(ctx, i, ctx.p(f'f{k}'), k)
   _start_node(ctx, other)
   for i in range(n):
     for k in range(12):
-      ctx.ok(i, 'verify_file', path=ctx.p(f'f{k}'), size=65536, seed=k)
+      _same(ctx, i, ctx.p(f'f{k}'), k)
 
 
 @test('two_builds_start_together', 'fault', min_nodes=2, redeploy_after=True,
@@ -117,5 +125,4 @@ def t_client_of_other_build(ctx):
     ctx.check('runs another build' in f.read(), 'it does not say why')
   ctx.check(cl.runtime_pid(h) == pid, 'the runtime did not survive')
   ctx.check(cl.mount(h) is True, 'the right build does not mount')
-  ctx.ok(0, 'verify_file', path=ctx.p('f'), size=65536, seed=1,
-         timeout=OP_DEADLINE)
+  _same(ctx, 0, ctx.p('f'), 1)
