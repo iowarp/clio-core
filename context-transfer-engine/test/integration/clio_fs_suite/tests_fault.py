@@ -2363,6 +2363,57 @@ def t_emptied_home_keeps_names(ctx):
     ctx.call(via, 'unlink', path=p)
 
 
+@test('emptied_home_without_copies', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200)
+def t_emptied_home_without_copies(ctx):
+  """Without second copies a node loses its disk: its share is gone. With all
+  nodes up nothing may wait for copies that cannot exist: a lost name gives
+  an error at once, can be removed and made again, and the log says so. What
+  the other nodes hold stays (#1602)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  if cl.replication != 'none':
+    raise TestUnsupported('needs --replication none')
+  files = [f'{ctx.dir}/n{k}/f' for k in range(24)]
+  for k, p in enumerate(files):
+    ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+    ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+  h, size = ctx.hosts[home], _runtime_log_sizes(ctx)[ctx.hosts[home]]
+  _take_down(ctx, home)
+  cl.wipe(h)
+  cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+  t0 = time.time()
+  ctx.check(cl.mount(h) is True, 'mount failed')
+  cl.agents.pop(h, None)
+  ctx.metrics['mount_s'] = round(time.time() - t0, 1)
+  time.sleep(15)  # until every node has answered
+  seen, slowest = {}, 0.0
+  for p in files:
+    t0 = time.time()
+    r = ctx.call(0, 'stat', path=p, timeout=OP_DEADLINE)
+    slowest = max(slowest, time.time() - t0)
+    e = 'ok' if r.get('ok') else str(r.get('err'))[:20]
+    seen[e] = seen.get(e, 0) + 1
+  ctx.metrics['old_files'], ctx.metrics['slowest_stat_s'] = (str(seen),
+                                                             round(slowest, 1))
+  ctx.note(f'"/" now: {ctx.ok(0, "listdir", path=cl.mnt)}')
+  ctx.check('EHOSTDOWN' not in str(seen), f'waits for a node that is up: '
+                                          f'{seen}')
+  ctx.check(slowest < 20, f'a lost name took {slowest:.0f} s')
+  said = sh(h, f'tail -c +{size + 1} {cl.run_dir}/logs/{h}.runtime.log '
+               f'| grep -c "came back with an empty store"')[1].strip()
+  ctx.check(said != '0', 'the log does not say that the store was lost')
+  for k, p in enumerate(files):  # the way out: remove and make again
+    d = os.path.dirname(p)
+    if ctx.call(0, 'stat', path=p, timeout=OP_DEADLINE).get('ok'):
+      continue
+    ctx.call(0, 'unlink', path=p, timeout=OP_DEADLINE)
+    ctx.ok(0, 'makedirs', path=d)
+    _create_until_ok(ctx, 0, f'{d}/again', 30)
+    for i in range(n):
+      ctx.ok(i, 'verify_file', path=f'{d}/again', size=64, seed=1)
+
+
 @test('first_start_with_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200)
 def t_first_start_with_node_down(ctx):

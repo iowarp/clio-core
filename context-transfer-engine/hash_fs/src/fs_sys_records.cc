@@ -238,7 +238,10 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had) {
       HLOG(kError, "filesystem: container {} came back with an empty store, "
            "but was part of this volume before. The copies it held of other "
            "nodes' data are gone and are only made again as that data is "
-           "written: until then, losing another node can lose data (#1606){}",
+           "written: until then, losing another node can lose data (#1606). "
+           "Of its own data, what no other node has a copy of is lost: once "
+           "all nodes are up, such files give \"No such file\"; remove their "
+           "names and restore them from elsewhere{}",
            container_id_,
            is_restart_ ? "" : ". It was started with --fresh, so its own "
                               "data is not fetched back from its copies "
