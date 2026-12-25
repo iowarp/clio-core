@@ -26,10 +26,16 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <cerrno>
 #include <cstdint>
 
 #if defined(_WIN32)
 #include <BaseTsd.h>
+
+/* MSVC's errno.h has no "Host is down" (Linux's value). */
+#if !defined(EHOSTDOWN)
+#define EHOSTDOWN 112
+#endif
 
 /* MSVC has no ssize_t at all, so defining it is safe (unlike off_t). */
 #if !defined(_SSIZE_T_DEFINED)

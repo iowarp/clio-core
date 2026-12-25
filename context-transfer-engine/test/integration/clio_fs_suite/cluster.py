@@ -247,6 +247,7 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
@@ -774,6 +775,16 @@ compose:
       return False
     return True
 
+  def copy_lists(self, host):
+    """Sizes of what each container keeps in memory about its copies.
+    @param host the node asked
+    @return {container: {'missed', 'missed_xattrs', 'compared'}}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]
+    return {int(c): json.loads(a) for c, a in
+            re.findall(r'container (\d+): (\{.*\})', out)}
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
@@ -836,6 +847,12 @@ compose:
     CLIO_TEST_HOLD_FLUSH_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def fail_flushes(self, host, on):
+    """Fail the writes `host`'s shared-memory cache has buffered when they are
+    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_flush_fail', timeout=30)
 
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode

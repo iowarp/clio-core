@@ -1170,6 +1170,42 @@ set_tests_properties(cte_owed_blobs PROPERTIES
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
 )
 
+# When a restarted owner may fetch a blob from its copy (#1602). Rules only.
+add_executable(test_compare_states test_compare_states.cc)
+target_include_directories(test_compare_states PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_compare_states
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio_cte_core_client
+)
+add_test(NAME cte_compare_states COMMAND test_compare_states)
+set_tests_properties(cte_compare_states PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;replication;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+)
+
+# Which copies missed a change, across restarts (#1697). No runtime.
+add_executable(test_missed_list test_missed_list.cc)
+target_include_directories(test_missed_list PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/replication/include
+)
+target_link_libraries(test_missed_list
+    clio_cte_replication_runtime
+    clio_cte_replication_client
+    clio_cte_core_client
+)
+add_test(NAME cte_missed_list COMMAND test_missed_list)
+set_tests_properties(cte_missed_list PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;replication;cte"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}"
+)
+
 # One put, truncate or delete below the caches; used by clio_fs_suite.
 add_executable(cte_blob_op cte_blob_op.cc)
 target_link_libraries(cte_blob_op clio::cte::core_client clio::run::cxx)
