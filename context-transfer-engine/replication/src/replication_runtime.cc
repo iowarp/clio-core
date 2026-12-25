@@ -688,7 +688,7 @@ clio::run::TaskResume Runtime::RecachePrimary(
 
 clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     const TagId &tag_id, const std::string &blob_name,
-    clio::run::u32 remote_c, clio::run::u64 end) {
+    clio::run::u32 remote_c, clio::run::u64 end, clio::run::u64 round) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -714,7 +714,11 @@ clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     auto ps = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::Local(), 0);
     CLIO_CO_AWAIT(ps);
-    if (!(ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end)) {
+    const bool covered =
+        ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end;
+    // Asked under the token: a change that comes after this waits for it.
+    const bool changed = round != 0 && !compare_.Running(keys[0], round);
+    if (!covered && !changed) {
       clio::run::u64 recached = 0;
       CLIO_CO_AWAIT(RecachePrimary(tag_id, blob_name, 0, remote_size,
                                    recached, at));
@@ -1113,18 +1117,9 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
       OwnerOf(tag_id, blob_name) != container_id_) {
     CLIO_CO_RETURN;
   }
-  {
-    std::lock_guard<std::mutex> lk(reconcile_mu_);
-    auto it = reconciled_.emplace(BlobKey(tag_id, blob_name),
-                                  Reconcile::kOpen).first;
-    if (it->second == Reconcile::kDone || it->second == Reconcile::kAsking) {
-      CLIO_CO_RETURN;  // already compared since the restart
-    }
-    // A changed one is asked for this once: an older copy that comes back
-    // later must not replace what was written or deleted here.
-    it->second = it->second == Reconcile::kChanged ? Reconcile::kDone
-                                                   : Reconcile::kAsking;
-  }
+  const std::string key = BlobKey(tag_id, blob_name);
+  const clio::run::u64 round = compare_.Begin(key);
+  if (round == 0) CLIO_CO_RETURN;  // compared since the restart, or changed
   bool answered = true;
   auto *cte = GetCoreClient();
   clio::run::u64 have = 0;
@@ -1155,33 +1150,40 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
          "but its remote copy on container {} holds {}; healing the primary "
          "from the copy", tag_id.major_, tag_id.minor_, blob_name, have, c,
          theirs);
-    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs));
+    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs,
+                                        round));
     healed = true;
   }
-  EndReconcile(BlobKey(tag_id, blob_name), answered || healed);
+  compare_.End(key, round, answered || healed);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-void Runtime::EndReconcile(const std::string &key, bool answered) {
-  std::lock_guard<std::mutex> lk(reconcile_mu_);
-  Reconcile &state = reconciled_[key];
-  if (state != Reconcile::kAsking) return;  // changed here meanwhile
-  state = answered ? Reconcile::kDone : Reconcile::kOpen;
+bool Runtime::CopyNodesUp() {
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
+    if (!ContainerAlive((container_id_ + i) % n)) return false;
+  }
+  return true;
 }
 
-void Runtime::NoteReconcileChange(const TagId &tag_id,
-                                  const std::string &blob_name) {
+bool Runtime::NoteCompareChange(const TagId &tag_id,
+                                const std::string &blob_name, bool drops) {
   if (!is_restart_ || config_.remote_copies_ <= 0 ||
       OwnerOf(tag_id, blob_name) != container_id_) {
-    return;
+    return false;
   }
-  std::lock_guard<std::mutex> lk(reconcile_mu_);
-  auto ins = reconciled_.emplace(BlobKey(tag_id, blob_name),
-                                 Reconcile::kChanged);
-  if (!ins.second && ins.first->second != Reconcile::kChanged) {
-    ins.first->second = Reconcile::kDone;
-  }
+  return compare_.Changed(BlobKey(tag_id, blob_name), drops, CopyNodesUp());
+}
+
+clio::run::TaskResume Runtime::AwaitFetch(const TagId &tag_id,
+                                          const std::string &blob_name) {
+  CLIO_TASK_BODY_BEGIN
+  std::vector<std::string> keys{BlobKey(tag_id, blob_name)};
+  CLIO_CO_AWAIT(LockBlobs(keys));
+  UnlockBlobs(keys);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::GetBlobSize(

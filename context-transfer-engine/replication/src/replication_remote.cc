@@ -643,7 +643,8 @@ clio::run::TaskResume Runtime::PutBlob(
       CLIO_CO_RETURN;
     }
   }
-  HoldChange(tag, name, &hold);
+  HoldChange(tag, name, &hold,
+             (task->flags_ & clio::cte::core::kCtePutReplace) != 0);
   const SteadyNs began = written != 0 ? written : SteadyNow();
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
@@ -760,7 +761,9 @@ void Runtime::HoldBatch(const clio::cte::core::MultiPutBatchView &batch,
   *holds = std::make_unique<OwedHold[]>(batch.size());
   for (size_t d = 0; d < batch.size(); ++d) {
     if (!batch.RecordValid(d)) continue;
-    NoteReconcileChange(batch.descs_[d].tag_id_, batch.descs_[d].blob_name_);
+    NoteCompareChange(
+        batch.descs_[d].tag_id_, batch.descs_[d].blob_name_,
+        (batch.descs_[d].flags_ & clio::cte::core::kCtePutReplace) != 0);
   }
   std::lock_guard<std::mutex> g(owed_->mu_);
   for (size_t d = 0; d < batch.size(); ++d) {
@@ -828,7 +831,9 @@ clio::run::TaskResume Runtime::DelBlob(
     }
   }
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0) {
-    HoldChange(tag, name, &hold);
+    if (HoldChange(tag, name, &hold, true)) {
+      CLIO_CO_AWAIT(AwaitFetch(tag, name));
+    }
   }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kDelBlob,
@@ -902,7 +907,14 @@ clio::run::TaskResume Runtime::TruncateBlob(
       CLIO_CO_RETURN;
     }
   }
-  HoldChange(tag, name, &hold);
+  if (new_size > 0) {
+    // What stays may be only on the copy. Later it can't be fetched.
+    bool healed = false;
+    CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
+  }
+  if (HoldChange(tag, name, &hold, true)) {
+    CLIO_CO_AWAIT(AwaitFetch(tag, name));
+  }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));

@@ -207,14 +207,15 @@ bool Runtime::SyncChangeLogs() {
   return ok;
 }
 
-void Runtime::HoldChange(const TagId &tag, const std::string &name,
-                         OwedHold *hold) {
-  NoteReconcileChange(tag, name);
+bool Runtime::HoldChange(const TagId &tag, const std::string &name,
+                         OwedHold *hold, bool drops) {
+  const bool fetching = NoteCompareChange(tag, name, drops);
   // Always: a hand-back may come before a slow operation ends, though nobody
   // held this owner dead when it began.
-  if (hold->Armed() || OwnerOf(tag, name) != container_id_) return;
+  if (hold->Armed() || OwnerOf(tag, name) != container_id_) return fetching;
   std::lock_guard<std::mutex> g(owed_->mu_);
   hold->ChangeLocked(owed_, BlobKey(tag, name), false);
+  return fetching;
 }
 
 bool Runtime::OwnerChanged(const TagId &tag, const std::string &name,
@@ -422,6 +423,13 @@ clio::run::TaskResume Runtime::HandoffPush(
     task->SetReturnCode(hb == Handback::kStale ? kHandoffStaleRc
                                                : kHandoffBusyRc);
     CLIO_CO_RETURN;
+  }
+  // The stand-in's change is newer than any copy that was away.
+  const bool drops = task->op_ != HandoffPushTask::kWrite ||
+                     (task->flags_ & clio::cte::core::kCtePutReplace) != 0;
+  if (NoteCompareChange(tag, name, drops) &&
+      task->op_ != HandoffPushTask::kWrite) {
+    CLIO_CO_AWAIT(AwaitFetch(tag, name));
   }
   // A hand-back comes FROM the stand-in, which holds the newer copy. It goes
   // to this node's primary and replicas only: mirrored back, it would

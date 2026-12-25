@@ -361,30 +361,27 @@ clio::run::TaskResume Runtime::StepVolume() {
   CLIO_TASK_BODY_END
 }
 
+// Both name what only reads, so an operation added later counts as a change
+// until someone decides otherwise.
 bool Runtime::ShardOpChanges(clio::run::u32 op, const std::string &enc) {
   FsReq req;
   switch (op) {
-    case kTableInsert:
-    case kTableRemove:
-    case kTableCreate:
-    case kTableSeal:
-    case kTableRespell:
-    case kTableInstall:
-    case kTableDrop:
-    case kShardInodeNlink:
-    case kShardInodeSetAttr:
-    case kShardInodeTruncate:
-    case kShardPurgeLocal:
-    case kShardInodeCreate:
-    case kShardInodeDiscard:
-      return true;
+    case kTableFetch:
+    case kTablePush:
+    case kTableStandInFetch:
+    case kTableLoadBlocks:
+    case kShardInodeStat:
+    case kShardInodePush:
+    case kShardRenew:
+    case kShardPurgeDrain:  // waits quietly instead (AwaitVolume)
+      return false;
     case kShardInodeOpen:
       return !DecodeReq(enc, &req) || OpensForChange(req.flags_);
     case kShardInodeXattr:
       return !DecodeReq(enc, &req) ||
              (req.type_ != kXattrGet && req.type_ != kXattrList);
     default:
-      return false;
+      return true;
   }
 }
 
@@ -397,25 +394,18 @@ bool Runtime::TaskChanges(clio::run::u32 method,
       auto &op = task.template Cast<ShardOpTask>();
       return ShardOpChanges(op->op_, op->req_.str());
     }
-    case Method::kWrite:
-    case Method::kTruncate:
-    case Method::kMkdir:
-    case Method::kRmdir:
-    case Method::kUnlink:
-    case Method::kRename:
-    case Method::kLink:
-    case Method::kUtimens:
-    case Method::kSymlink:
-    case Method::kSetxattr:
-    case Method::kRemovexattr:
-    case Method::kChown:
-    case Method::kMultiCreate:
-    case Method::kAdvanceSize:
-    case Method::kIdentifyRange:
-    case Method::kCommitRange:
-      return true;
-    default:
+    case Method::kRead:
+    case Method::kGetattr:
+    case Method::kReaddir:
+    case Method::kReaddirRange:
+    case Method::kStatSize:
+    case Method::kReadlink:
+    case Method::kGetxattr:
+    case Method::kListxattr:
+    case Method::kLease:
       return false;
+    default:
+      return true;
   }
 }
 

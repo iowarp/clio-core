@@ -2467,9 +2467,10 @@ def t_old_copy_stays_old(ctx):
   """A node restarts while the one with its copies is down, and files are
   deleted, cut and rewritten meanwhile. When the copies come back they are
   older: nothing deleted may return, and nothing may get its old size or
-  bytes back (#1602)."""
+  bytes back (#1602). Half of the files are changed without a look at them
+  before."""
   n, home, holder, via, size = len(ctx.hosts), 1, 2, 0, 64 * 1024
-  files = [f'{ctx.dir}/d{k}/f' for k in range(32)]
+  files = [f'{ctx.dir}/d{k}/f' for k in range(64)]
   for k, p in enumerate(files):
     ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
     ctx.ok(k % n, 'write_file', path=p, size=size, seed=k, fsync=True)
@@ -2483,7 +2484,8 @@ def t_old_copy_stays_old(ctx):
         ('unlink', {}, None), ('truncate', {'size': 100}, (100, k)),
         ('write_file', {'size': 200, 'seed': k + 100}, (200, k + 100)),
         ('stat', {}, (size, k))][k % 4]
-    ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+    if k < len(files) // 2:
+      ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
     r = ctx.call(via, op, path=p, timeout=OP_DEADLINE, **args)
     if op != 'stat' and not r.get('ok'):
       want.pop(p)  # it may or may not have happened
@@ -2491,7 +2493,8 @@ def t_old_copy_stays_old(ctx):
     want[p] = after
     if op != 'stat':
       done[op] += 1
-    ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+    if k < len(files) // 2:
+      ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
   ctx.metrics['changed'] = str(done)
   ctx.check(all(done.values()), f'some kind of change never worked: {done}')
   _bring_back(ctx, holder)

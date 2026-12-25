@@ -7,7 +7,6 @@
 
 #include <memory>
 #include <atomic>
-#include <cstdint>
 #include <mutex>
 #include <set>
 #include <string>
@@ -22,6 +21,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
+#include <clio_cte/replication/compare_states.h>
 #include <clio_cte/replication/owed_blobs.h>
 #include <clio_cte/replication/replication_client.h>
 #include <clio_cte/replication/replication_tasks.h>
@@ -280,11 +280,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param blob_name the blob's name
    * @param remote_c the container whose copy served the read
    * @param end the end of the range the read needed covered
+   * @param round the comparison this is part of (CompareStates::Begin): not
+   *        done if the blob was changed here since. 0: none
    */
   clio::run::TaskResume HealPrimaryFromRemote(const TagId &tag_id,
                                               const std::string &blob_name,
                                               clio::run::u32 remote_c,
-                                              clio::run::u64 end);
+                                              clio::run::u64 end,
+                                              clio::run::u64 round = 0);
 
   /**
    * After a recovering start, the first time a blob this container owns is
@@ -295,7 +298,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * disk -- so until reconciled the primary looks complete at an old size
    * and anyone sizing a copy from it builds a short one. Once per blob, and
    * again as long as a node that may hold a copy has not answered (#1602),
-   * unless the blob was changed here in between (NoteReconcileChange).
+   * unless the blob was changed here in between (CompareStates).
    * @param tag_id the blob's tag
    * @param blob_name the blob's name
    * @param healed set true when the primary was re-cached from a copy
@@ -305,19 +308,29 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                                    bool &healed);
 
   /**
-   * A blob this container owns is about to change: from now on a copy that
-   * could not be asked yet may be older, and must not be fetched back.
+   * A blob this container owns is about to change: from now on a copy may be
+   * older, and must not be fetched back (CompareStates::Changed).
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   * @param drops the change removes bytes
+   * @return whether the copy may be being fetched right now. A change that
+   *         does not take the blob's write token must AwaitFetch() then
+   */
+  bool NoteCompareChange(const TagId &tag_id, const std::string &blob_name,
+                         bool drops);
+
+  /**
+   * Wait until nobody holds a blob's write token, so a fetch of its copy that
+   * was running when a change was noted cannot land after that change.
    * @param tag_id the blob's tag
    * @param blob_name the blob's name
    */
-  void NoteReconcileChange(const TagId &tag_id, const std::string &blob_name);
+  clio::run::TaskResume AwaitFetch(const TagId &tag_id,
+                                   const std::string &blob_name);
 
-  /**
-   * End a comparison (ReconcilePrimaryWithRemote).
-   * @param key the blob's BlobKey
-   * @param answered whether every node that may hold a copy answered
-   */
-  void EndReconcile(const std::string &key, bool answered);
+  /** @return whether every node that holds copies of this container's blobs
+   *  is up */
+  bool CopyNodesUp();
 
   /**
    * Before a primary write that starts at `write_off`: if the primary holds
@@ -642,8 +655,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param tag blob's tag
    * @param name blob name
    * @param hold the operation's hold
+   * @param drops the operation removes bytes (NoteCompareChange)
+   * @return what NoteCompareChange() returned
    */
-  void HoldChange(const TagId &tag, const std::string &name, OwedHold *hold);
+  bool HoldChange(const TagId &tag, const std::string &name, OwedHold *hold,
+                  bool drops);
   /** Log one change of this owner (owed_->mu_ held).
    * @param key blob key
    * @param at when it was made
@@ -949,17 +965,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
-  /** How far a blob is with its comparison after a restart. */
-  enum class Reconcile : std::uint8_t {
-    kAsking,   ///< being compared
-    kOpen,     ///< a node that may hold a copy has not answered: ask again
-    kChanged,  ///< changed here before it was compared: ask once at most
-    kDone,     ///< compared, or changed since a node did not answer
-  };
-  /** Blobs read or changed since this restart, for
-   *  ReconcilePrimaryWithRemote; keys from BlobKey. */
-  std::mutex reconcile_mu_;
-  std::unordered_map<std::string, Reconcile> reconciled_;
+  /** Which blobs are still to be compared with their remote copies since
+   *  this restart (ReconcilePrimaryWithRemote); keys from BlobKey. */
+  CompareStates compare_;
 };
 
 }  // namespace clio::cte::replication
