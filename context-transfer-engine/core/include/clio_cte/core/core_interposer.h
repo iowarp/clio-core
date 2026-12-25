@@ -36,6 +36,7 @@
  *     space (>= 100): a collision would shadow a forwarded core verb.
  */
 
+#include <clio_runtime/ipc/ipc_run2run.h>
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/blob_batch.h>
@@ -129,7 +130,9 @@ class CoreInterposer : public clio::run::Container {
       if (core == nullptr) {
         // Compose order guarantees the next pool exists before this module;
         // null means a task raced pool teardown or a miscomposed deployment.
-        task->SetReturnCode(1);
+        // Not 1: that says "no such blob", and a reader serves it as zeros.
+        task->SetReturnCode(
+            static_cast<clio::run::u32>(clio::run::kUnknownPoolRc));
         CLIO_CO_RETURN;
       }
       CLIO_CO_AWAIT(core->Run(method, task));

@@ -742,11 +742,13 @@ bool Worker::ProcessNewTask(TaskLane *lane) {
   auto *pool_manager = CLIO_POOL_MANAGER;
   auto container = pool_manager->GetStaticContainer(pool_id).get();
 
-  // No local container for this pool: fail the task so the client doesn't hang.
+  // Its pool is gone since it was queued. It has not run, so it must not come
+  // back as a success, and a waiting parent task has to be resumed.
   if (!container) {
     HLOG(kError, "Worker {}: cannot service pool_id={} method={}; "
          "container not found", worker_id_, pool_id, method_id);
-    future.SetComplete();  // unblock the waiter on the error path
+    clio::run::shared_ptr<Task> lost = future.GetTaskPtr();
+    FailWithoutContainer(future, lost);
     return true;
   }
 
@@ -1823,6 +1825,13 @@ void Worker::EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched) {
   SendLocalResponse(task_ptr);
 }
 
+void Worker::FailWithoutContainer(Future<Task> &future,
+                                  clio::run::shared_ptr<Task> &task_ptr) {
+  task_ptr->SetReturnCode(static_cast<u32>(kUnknownPoolRc));
+  task_ptr->RunFuture() = future;  // where the answer goes
+  EndTaskWithoutContainer(task_ptr);
+}
+
 void Worker::EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr) {
   num_tasks_processed_.fetch_add(1, std::memory_order_relaxed);
   UnbookHold(task_ptr.get());
@@ -2365,9 +2374,9 @@ void Worker::AddToBlockedQueue(const clio::run::shared_ptr<Task> &task,
   }
 }
 
-void Worker::AddToRetryQueue(const clio::run::shared_ptr<Task> &task) {
+void Worker::AddToRetryQueue(const Future<Task> &future) {
   std::lock_guard<std::mutex> lk(park_mtx_);  // #785
-  retry_queue_.push(task);
+  retry_queue_.push(future);
 }
 
 void Worker::ProcessRetryQueue() {
@@ -2377,25 +2386,34 @@ void Worker::ProcessRetryQueue() {
     count = retry_queue_.size();
   }
   for (size_t i = 0; i < count; ++i) {
-    clio::run::shared_ptr<Task> task_ptr;
+    Future<Task> future;
     {
       std::lock_guard<std::mutex> lk(park_mtx_);  // #785
       if (retry_queue_.empty()) {
         break;
       }
-      task_ptr = retry_queue_.front();
+      future = retry_queue_.front();
       retry_queue_.pop();
     }
+    clio::run::shared_ptr<Task> task_ptr = future.GetTaskPtr();
 
     if (task_ptr.IsNull()) {
       continue;  // Skip invalid entries
     }
 
+    // Registered before its Create has finished: wait for that, like the
+    // tasks of clients and other nodes do (IsClientAdmissible). The Create
+    // can't be waiting for this task in turn: its pool was registered before
+    // it ran, so what it sends to its own pool never comes here.
+    if (CLIO_POOL_MANAGER->IsPoolCreating(task_ptr->pool_id_)) {
+      AddToRetryQueue(future);
+      continue;
+    }
+
     // Clear routed so RouteTask re-evaluates.
     // RouteTask handles Retry/Dne internally via AddToRetryQueue.
     task_ptr->SetRouted(false);
-    RouteResult result =
-        CLIO_IPC->RouteTask(task_ptr->RunFuture(), /*force_enqueue=*/true);
+    RouteResult result = CLIO_IPC->RouteTask(future, /*force_enqueue=*/true);
     if (result == RouteResult::ExecHere) {
       // force_enqueue=true means this shouldn't happen, but handle it
       ExecTask(task_ptr, false);

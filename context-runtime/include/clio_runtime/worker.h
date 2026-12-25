@@ -541,10 +541,13 @@ class Worker {
                          bool wait_for_task = false);
 
   /**
-   * Add a task to the retry queue (container migrated or plugged)
-   * @param task The task to retry
+   * Keep a task that cannot be routed now and route it again later: its pool
+   * is not on this node (yet), or its container moved or is plugged.
+   * @param future the task's future. The queue holds this one: a subtask that
+   *        a worker sends itself has no RunFuture() before it is routed, so
+   *        reading that lost the task and its waiter (#1758).
    */
-  void AddToRetryQueue(const clio::run::shared_ptr<Task> &task);
+  void AddToRetryQueue(const Future<Task> &future);
 
   /**
    * Reschedule a periodic task for next execution
@@ -643,9 +646,9 @@ class Worker {
   void ProcessEventQueue();
 
   /**
-   * Process retry queue: re-check containers and re-route as needed
-   * Tasks with plugged containers stay in retry queue.
-   * Tasks with nullptr containers get re-routed via RouteGlobal.
+   * Route every task of the retry queue again. What still cannot be routed
+   * comes back into the queue, or is failed when its pool has been missing for
+   * too long (IpcManager::RetryOrFail).
    */
   void ProcessRetryQueue();
 
@@ -665,6 +668,15 @@ class Worker {
    * @param task_ptr the task, with its return code set
    */
   void EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr);
+
+  /**
+   * Complete a task that never ran because its pool is not on this node, with
+   * kUnknownPoolRc.
+   * @param future the task's future
+   * @param task_ptr the task
+   */
+  void FailWithoutContainer(Future<Task> &future,
+                            clio::run::shared_ptr<Task> &task_ptr);
 
  private:
   /**
@@ -842,12 +854,12 @@ class Worker {
   static constexpr u32 BLOCKED_QUEUE_SIZE = 1024;
   std::queue<clio::run::shared_ptr<Task>> blocked_queues_[NUM_BLOCKED_QUEUES];
 
-  // Retry queue for tasks whose containers migrated away
+  // Retry queue for tasks that could not be routed (see AddToRetryQueue)
   // Tasks are retried every 32 iterations. During retry:
   //   - If container is plugged: put back in retry queue
-  //   - If container is nullptr: re-route via RouteGlobal
+  //   - If the pool is missing: put back, or failed (RetryOrFail)
   //   - If container is available: execute locally
-  std::queue<clio::run::shared_ptr<Task>> retry_queue_;
+  std::queue<Future<Task>> retry_queue_;
 
   // Event queue for completing subtask futures on the parent worker's thread.
   // Stores Future<Task> objects to set FUTURE_COMPLETE, avoiding stale
