@@ -469,22 +469,29 @@ void PhaseSmallCount() {
     f.Wait();
     REQUIRE(f->GetReturnCode() == 0);
   }
-  // The periodic refresh takes the device's own count, in which a deleted
-  // extent is in use until a commit: one that ran between the deletes shows
-  // less for as long as it takes to the next refresh.
+  // The refresh takes the device's own count, which has a deleted extent as
+  // free although it is held until a commit: a put that finds no space gets
+  // it. Counted by its 112 bytes, a full store of small blobs looked full
+  // after they were deleted, and a filesystem on it refused writes.
+  auto refresh = [&]() {
+    auto f = cte->AsyncStatTargets(clio::run::PoolQuery::Local());
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+    return FreeBytes();
+  };
+  const clio::run::u64 held = refresh();
   auto sync = cte->AsyncSyncTag(io.Id());
   sync.Wait();
   REQUIRE(sync->GetReturnCode() == 0);
-  clio::run::u64 after = FreeBytes();
-  for (int i = 0; i < 300 && after != before; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    after = FreeBytes();
-  }
-  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
+  const clio::run::u64 after = refresh();
+  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, deleted %llu, "
+              "after a commit %llu\n",
               static_cast<unsigned long long>(before), kSmall,
               static_cast<unsigned long long>(full),
+              static_cast<unsigned long long>(held),
               static_cast<unsigned long long>(after));
   REQUIRE(before - full == kSmall * kUnit);
+  REQUIRE(held == before);
   REQUIRE(after == before);
   ipc->FreeBuffer(buf);
 }

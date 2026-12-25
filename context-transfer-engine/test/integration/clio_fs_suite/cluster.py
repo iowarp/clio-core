@@ -248,6 +248,8 @@ class Cluster:
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
         'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
+        # Test-only hold of creates half done at the home (hold_creates()).
+        'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
             f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
@@ -836,6 +838,14 @@ compose:
     flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_flush_fail', timeout=30)
+
+  def hold_creates(self, host, at):
+    """Hold every create `host` is the home of, unanswered, once the new inode
+    is 'stored' or its name is too ('named'); None lets them go (test hook
+    CLIO_TEST_CREATE_HOLD_FILE)."""
+    f = f'{self.local_root}/test_create_hold'
+    sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
+       timeout=30)
 
   def fail_syncs_nospace(self, host, on):
     """Answer the syncs of `host`'s mount as if the store were full while
