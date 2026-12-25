@@ -538,8 +538,8 @@ clio::run::TaskResume Runtime::SyncTag(
     }
     for (auto &f : futs) {
       CLIO_CO_AWAIT(f);
-      clio::run::u32 rc = f.get() == nullptr ? 1 : f->GetReturnCode();
-      if (rc != 0 && sticky == 0) sticky = rc;
+      clio::run::u32 rc = f.get() == nullptr ? 1 : f->ResultRc();
+      sticky = clio::cte::core::WorseSyncRc(sticky, rc);
       if (f.get() != nullptr) {
         dropped.insert(dropped.end(), f->dropped_ids_.begin(),
                        f->dropped_ids_.end());
@@ -550,9 +550,10 @@ clio::run::TaskResume Runtime::SyncTag(
                               task.template Cast<clio::run::Task>()));
   task->dropped_ids_.insert(task->dropped_ids_.end(), dropped.begin(),
                             dropped.end());
-  if (sticky != 0 && task->GetReturnCode() == 0) {
-    task->SetReturnCode(sticky);  // an earlier buffered write failed
-  }
+  // An earlier buffered write failed. Taking its error cleared it, so it must
+  // not get lost behind a node that is down (#1722).
+  task->SetReturnCode(
+      clio::cte::core::WorseSyncRc(task->GetReturnCode(), sticky));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

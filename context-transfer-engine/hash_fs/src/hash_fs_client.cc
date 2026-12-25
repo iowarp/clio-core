@@ -382,7 +382,7 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   // found no room answers the no-space code without forwarding to the
   // cores, so it reached none of them -- that is ENOSPC, not a dropped
   // sync (#1661).
-  const clio::run::u32 rc = fut->GetReturnCode();
+  const clio::run::u32 rc = fut->ResultRc();
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
   if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
     HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
