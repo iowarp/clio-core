@@ -118,6 +118,36 @@ void Runtime::NoteLandedHomes(const std::vector<FlushRecord> &recs,
   }
 }
 
+clio::run::u64 Runtime::NextFailureId() {
+  constexpr int kTimeBits = 48;  // microseconds: wraps after nine years
+  const auto now = static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  clio::run::u64 last = last_failure_us_.load(std::memory_order_relaxed);
+  clio::run::u64 next;
+  do {
+    next = std::max(now, last + 1);
+  } while (!last_failure_us_.compare_exchange_weak(last, next));
+  return (static_cast<clio::run::u64>(container_id_ + 1) << kTimeBits) |
+         (next & ((1ull << kTimeBits) - 1));
+}
+
+clio::run::u32 Runtime::TagErrorFor(clio::cte::core::SyncTagTask *task) {
+  const TagId &tag = task->tag_id_;
+  if ((task->sync_flags_ & clio::cte::core::kSyncKnowsFailures) == 0) {
+    return view_.TakeTagError(tag.major_, tag.minor_);
+  }
+  clio::run::u64 id = 0;
+  const clio::run::u32 rc = view_.TagFailure(tag.major_, tag.minor_, &id);
+  const auto &known = task->known_failures_;
+  if (id == 0 || std::find(known.begin(), known.end(), id) != known.end()) {
+    return view_.TakeGlobalError();
+  }
+  task->failures_.push_back(id);
+  return rc;
+}
+
 std::set<clio::run::u32> Runtime::TakeSyncHomes(const TagId &tag) {
   clio::run::u64 k = (static_cast<clio::run::u64>(tag.major_) << 32) |
                      tag.minor_;
@@ -380,7 +410,8 @@ clio::run::TaskResume Runtime::RetryGroup(const std::vector<FlushRecord> &recs,
     if (rc != 0) {
       HLOG(kError, "core_shm_cache_writethru: flush of {}.{}/{} failed rc={}",
            recs[i].key_.major_, recs[i].key_.minor_, recs[i].key_.name_, rc);
-      view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc);
+      view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc,
+                        NextFailureId());
       // The tier below is full: stop acknowledging buffered puts whose
       // bytes cannot land either; write them through until one fits (#1447).
       if (clio::cte::core::PutRcIsNoSpace(rc)) view_.SetTierFull(true);
