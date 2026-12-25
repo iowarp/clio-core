@@ -85,8 +85,8 @@ class PageMover {
     return 0;
   }
 
-  /** The tag's pages are all copied: delete it with this batch. */
-  void EndTag(const clio::cte::core::TagId &tag) { tags_.push_back(tag); }
+  /** The file's pages are all copied: delete its tag with this batch. */
+  void EndFile(u64 ino) { ended_.push_back(ino); }
 
   /** Sync the copies, then delete the old pages. @return 0 or an errno */
   int Finish() {
@@ -102,11 +102,11 @@ class PageMover {
       done_.clear();
       copied_ = 0;
     }
-    for (const auto &tag : tags_) {
-      const int rc = store_->DeleteOldTag(tag);
+    for (const u64 ino : ended_) {
+      const int rc = store_->DeleteOldTag(ino);
       if (rc != 0) return rc;
     }
-    tags_.clear();
+    ended_.clear();
     return 0;
   }
 
@@ -118,7 +118,7 @@ class PageMover {
   u64 batch_;
   void (*kill_)(const char *);
   std::vector<Store::OldPage> done_;  ///< copied, not yet deleted
-  std::vector<clio::cte::core::TagId> tags_;
+  std::vector<u64> ended_;  ///< files whose own tag goes with this batch
   u64 copied_ = 0;      ///< space the pages in done_ take
   u64 generation_ = 0;  ///< the runtime's, before the batch's first copy
   u64 total_bytes_ = 0;
@@ -215,7 +215,7 @@ int Fs::MoveOldPages(const std::vector<Store::OldFile> &files) {
       }
     }
     if (rc != 0) return rc;
-    mover.EndTag(files[i].tag);
+    mover.EndFile(files[i].ino);
     const auto now = std::chrono::steady_clock::now();
     if (now - told > std::chrono::seconds(10)) {
       told = now;

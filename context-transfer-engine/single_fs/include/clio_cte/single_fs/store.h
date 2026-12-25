@@ -439,11 +439,13 @@ class Store {
    */
   int DeleteOldPages(const std::vector<OldPage> &pages);
   /**
-   * Delete a file's own data tag, after its pages.
-   * @param tag the tag
+   * Delete a file's own data tag, after its pages. By name: a crash inside an
+   * earlier delete can leave a name whose tag no longer knows it, and deleting
+   * by id would leave that name behind, pointing to nothing.
+   * @param ino the file's inode number
    * @return 0 or an errno
    */
-  int DeleteOldTag(const clio::cte::core::TagId &tag);
+  int DeleteOldTag(u64 ino);
   /**
    * Ask the core how much it can still store.
    * @param bytes receives it

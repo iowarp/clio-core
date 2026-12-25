@@ -617,8 +617,9 @@ int Store::DeleteOldPages(const std::vector<OldPage> &pages) {
   return DeleteKeys(&keys);
 }
 
-int Store::DeleteOldTag(const core::TagId &tag) {
-  auto d = core_.AsyncDelTag(tag, PoolQuery::Local());
+int Store::DeleteOldTag(u64 ino) {
+  auto d = core_.AsyncDelTag(name_ + "/d/" + std::to_string(ino),
+                             PoolQuery::Local());
   d.Wait();
   return CoreErrno(d->GetReturnCode());
 }

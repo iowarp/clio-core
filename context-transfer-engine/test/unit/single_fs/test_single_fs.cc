@@ -1266,6 +1266,31 @@ void PhaseConvertTight() {
   CHK(OldDataInodes().empty());
 }
 
+/** What a crash inside the deletion of an old tag leaves: the name is still
+ *  there, but the tag no longer knows it. */
+void PhaseForgetName() {
+  namespace core = clio::cte::core;
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<sfs::Store::OldFile> files;
+  CHK(st.ListOldData(&files) == 0);
+  CHK(!files.empty());
+  const size_t before = files.size();
+  std::string step;
+  core::EncodeTagNameOp(&step, core::TagNameOp::kHomeDrop, files[0].tag, 0, "");
+  auto f = st.Core()->AsyncUpdateTagNames(step,
+                                          clio::run::PoolQuery::Local());
+  f.Wait();
+  CHK(f->GetReturnCode() == 0);
+  std::vector<core::TagNameOpRec> got;
+  const std::string rb = f->results_.str();
+  core::DecodeTagNameOps(rb.data(), rb.size(), &got);
+  CHK(got.size() == 1);
+  CHK(!got[0].name_.empty());  // the tag knew its name until now
+  CHK(st.ListOldData(&files) == 0);
+  CHK(files.size() == before);
+}
+
 /** Add a page to an old file, for the restart after this to lose. */
 void PhaseLosePage() {
   sfs::Store st(Opts().core, Opts().name);
@@ -1891,6 +1916,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseConvertNoRoom();
   } else if (phase == "convert_tight") {
     PhaseConvertTight();
+  } else if (phase == "forget_name") {
+    PhaseForgetName();
   } else if (phase == "lose_page") {
     PhaseLosePage();
   } else if (phase == "convert_lost") {
@@ -2303,6 +2330,25 @@ TEST_CASE("single_fs: a killed conversion goes on when its copies fill the store
   rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, true, "after"));
   REQUIRE(RunPhase("convert_tight", work) == 0);
+  EndConverted(work, rt.get());
+}
+
+TEST_CASE("single_fs: a tag whose deletion was cut short is deleted again",
+          "[single_fs_convert]") {
+  const fs::path work = WorkDir();
+  auto rt = StartOldStore(work);
+  REQUIRE(rt != nullptr);
+  EnvGuard convert(kConvertEnv, "1");
+  {
+    EnvGuard kill("CLIO_TEST_KILL_AT", "sfs_convert_deleted");
+    REQUIRE(RunPhase("convert", work) == 137);
+  }
+  REQUIRE(RunPhase("forget_name", work) == 0);
+  {
+    EnvGuard kill("CLIO_TEST_KILL_AT", "sfs_convert_done");
+    REQUIRE(RunPhase("convert", work) == 137);
+  }
+  REQUIRE(RunPhase("convert", work) == 0);
   EndConverted(work, rt.get());
 }
 
