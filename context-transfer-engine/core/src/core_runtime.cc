@@ -12356,7 +12356,14 @@ void Runtime::NoteStoreIncomplete(const std::string &why) {
   if (store_incomplete_) return;
   store_incomplete_ = true;
   const std::string path = DamagedFilePath();
-  std::ofstream(path) << why << "\n";
+  std::ofstream note(path);
+  note << why << "\n";
+  note.close();
+  if (note.fail()) {
+    HLOG(kError, "CTE restart: could not write {}: the next restart of this "
+         "node will not know that metadata of pool {} was lost", path,
+         pool_name_);
+  }
   HLOG(kError, "CTE restart: {} of pool {} could not be read completely. What "
        "is not found on this node may have existed, so it is no longer taken "
        "as proof that something never did. Once all nodes are up and the data "

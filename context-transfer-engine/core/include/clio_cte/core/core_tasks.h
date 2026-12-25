@@ -1213,7 +1213,8 @@ static constexpr int kCacheReplica = -2;
 /**
  * GetBlobSizeTask::replica_ value asking whether any node's store has bytes of
  * the blob. A core answers for its own store, the replication module asks the
- * core of every node. Return code 0: one has. 1 together with size_ ==
+ * core of every node. In a chain without that module only the blob's owner is
+ * asked: no other node is given copies then. Return code 0: one has. 1 together with size_ ==
  * kSurelyNoCopy: none has, and every store asked was read completely.
  * Anything else, also 1 alone (a build that does not know the question):
  * not known.

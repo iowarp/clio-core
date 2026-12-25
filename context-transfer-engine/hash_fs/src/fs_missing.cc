@@ -111,7 +111,8 @@ void Runtime::ServeTrust(FsResp &resp) {
     resp.created_ = 1;  // waiting does not help
     resp.str_ =
         "lost its own store once, so that it has no copy proves nothing. If "
-        "its old disk still exists, start it with that one";
+        "its old disk still exists, start it with that one; nothing else "
+        "ends this yet (#1606)";
   } else if (!volume_ok_.load() || !ids_loaded_.load()) {
     resp.str_ = "has not finished its start";
   } else {
