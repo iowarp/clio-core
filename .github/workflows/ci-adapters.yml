@@ -176,6 +176,11 @@ jobs:
             Write-Error "bootstrap-vcpkg failed after 5 attempts"
             exit 1
           }
+      - name: Install vcpkg packages (cached, retried)
+        uses: ./.github/actions/vcpkg-packages
+        with:
+          image: windows-2025
+          triplet: x64-windows
       - name: Configure CMake (hdf5_vol + WinFsp fuse)
         # VCPKG_APPLOCAL_DEPS=OFF disables vcpkg's per-target post-build
         # "z-applocal" DLL copy into build/bin/ altogether. With HDF5_VOL=ON
