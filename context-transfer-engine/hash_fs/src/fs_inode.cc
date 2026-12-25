@@ -1163,9 +1163,7 @@ bool Runtime::RecordNewer(const std::string &a, const std::string &b,
   // "/" made anew while the nodes with its real record were down is not
   // newer than that record, whatever its time says.
   if (root && fa != fb) return fb;
-  const clio::run::u64 ta = std::max(ia.ctime_, ia.mtime_);
-  const clio::run::u64 tb = std::max(ib.ctime_, ib.mtime_);
-  return ta > tb;
+  return ia.ctime_ > ib.ctime_;
 }
 
 clio::run::u64 Runtime::PeerDeadlineMs(clio::run::u32 c,
@@ -1529,7 +1527,9 @@ void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
   fi->uid_ = now.uid_;
   fi->gid_ = now.gid_;
   fi->atime_ = std::max(fi->atime_, now.atime_);
-  fi->mtime_ = std::max(fi->mtime_, now.mtime_);
+  // Not the later of the two: utimens can set it back. A write made here that
+  // no record holds yet is later than anything in `now`.
+  fi->mtime_ = fi->dirty_ ? std::max(fi->mtime_, now.mtime_) : now.mtime_;
   fi->ctime_ = now.ctime_;
   fi->orphan_ = now.orphan_;
   fi->has_xattr_ = fi->has_xattr_ || now.has_xattr_;

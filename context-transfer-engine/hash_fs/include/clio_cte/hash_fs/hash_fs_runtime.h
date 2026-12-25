@@ -756,27 +756,40 @@ class Runtime : public clio::run::Container {
   // ---- leases that outlive a home copy ----
   /** Steady ms each container's lease ends. */
   using LeaseMap = std::map<clio::run::u32, clio::run::u64>;
+  /** Leases of dropped copies, by block or inode. */
+  template <typename KeyT, typename HashT = std::hash<KeyT>>
+  struct LeftLeases {
+    std::unordered_map<KeyT, LeaseMap, HashT> map_;
+    /** Entries whose leases have ended are removed at this size. */
+    size_t sweep_at_ = kLeftLeasesMinSweep;
+  };
+  static constexpr size_t kLeftLeasesMinSweep = 1024;
   /** Leases on home blocks dropped here to be loaded again (ns_mu_): their
    *  holders still trust their copies, so the next load must tell them. */
-  std::unordered_map<TableBlockKey, LeaseMap, TableBlockKeyHash>
-      left_block_leases_;
+  LeftLeases<TableBlockKey, TableBlockKeyHash> left_block_leases_;
   /** The same for inodes (meta_mu_). */
-  std::unordered_map<clio::run::u64, LeaseMap> left_inode_leases_;
+  LeftLeases<clio::run::u64> left_inode_leases_;
   /**
-   * Remember the running leases of a home copy that is being dropped.
+   * Remember the running leases of a home copy that is being dropped. A
+   * failover drops all of them under one lock, so entries that have ended are
+   * looked for only when the map has doubled since the last time.
    * @param left left_block_leases_ or left_inode_leases_ (its lock held)
    * @param key the block or inode
    * @param leases the copy's leases
    */
-  template <typename MapT>
-  static void KeepLeases(MapT *left, const typename MapT::key_type &key,
+  template <typename KeyT, typename HashT>
+  static void KeepLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
                          const LeaseMap &leases) {
     const clio::run::u64 now = SteadyMs();
-    for (auto it = left->begin(); it != left->end();) {
-      it = AllEnded(it->second, now) ? left->erase(it) : std::next(it);
-    }
     if (AllEnded(leases, now)) return;
-    LeaseMap &kept = (*left)[key];
+    auto &map = left->map_;
+    if (map.size() >= left->sweep_at_) {
+      for (auto it = map.begin(); it != map.end();) {
+        it = AllEnded(it->second, now) ? map.erase(it) : std::next(it);
+      }
+      left->sweep_at_ = std::max(kLeftLeasesMinSweep, 2 * map.size());
+    }
+    LeaseMap &kept = map[key];
     for (const auto &kv : leases) {
       kept[kv.first] = std::max(kept[kv.first], kv.second);
     }
@@ -787,15 +800,15 @@ class Runtime : public clio::run::Container {
    * @param key the block or inode
    * @param leases the new copy's leases
    */
-  template <typename MapT>
-  static void TakeLeases(MapT *left, const typename MapT::key_type &key,
+  template <typename KeyT, typename HashT>
+  static void TakeLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
                          LeaseMap *leases) {
-    auto it = left->find(key);
-    if (it == left->end()) return;
+    auto it = left->map_.find(key);
+    if (it == left->map_.end()) return;
     for (const auto &kv : it->second) {
       (*leases)[kv.first] = std::max((*leases)[kv.first], kv.second);
     }
-    left->erase(it);
+    left->map_.erase(it);
   }
   /** @return whether every lease in the map has run out
    *  @param leases the leases
@@ -3182,8 +3195,9 @@ class Runtime : public clio::run::Container {
     clio::run::u64 last_ms_ = 0;
   };
   std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
-  /** Whether inode record a was written after b (ctime/mtime; an
-   *  unreadable b loses).
+  /** Whether inode record a was written after b: by ctime alone, which every
+   *  change moves forward, while an mtime can be set to anything. An
+   *  unreadable b loses.
    *  @param a a record
    *  @param b another record of the same inode
    *  @param root it is the inode of "/": one as first created loses to one
