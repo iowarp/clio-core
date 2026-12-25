@@ -114,6 +114,9 @@ which copies missed a change while their node was down. Nobody has the current
 bytes of those, so reading them fails with an I/O error until they are replaced
 or deleted; the log says how many there are. To accept the older copies, stop
 the node, remove `<handoff_log_path>.<container>.missed` and start it again.
+A core that keeps nothing across a restart (all its storage in memory) counts
+as a lost disk each time, so every change a copy missed before a restart ends
+up in this state.
 
 Without second copies, what was on the lost disk is gone. Such files give "No
 such file"; remove their names and restore them from elsewhere. If the disk
