@@ -2349,11 +2349,30 @@ static constexpr size_t kMaxPongBytes = 1 << 20;
 
 void IpcManager::NoteProtocol(u64 node_id, const char *text, char tag) {
   const PeerProtocols::Peer peer = PeerProtocols::Decode(text, tag);
-  if (!protocols_.Note(node_id, peer)) return;
+  const bool news = protocols_.Note(node_id, peer);
+  if (news || protocols_.ForeignServing() != 0) UpdateForeignServer();
+  if (!news) return;
   HLOG(kError, "node {} runs another build: its protocol number is {}, this "
        "node's ({}) is {}{}. They cannot work together. Install the same build "
        "on every node", node_id, peer.number, GetNodeId(), OwnProtocol(),
        peer.number == 0 ? " (0: a build from before the number)" : "");
+}
+
+void IpcManager::UpdateForeignServer() {
+  u64 found = 0;
+  if (protocols_.ForeignServing() != 0) {
+    for (u64 n : GetNodeIds()) {
+      if (n >= kHeardSlots || !protocols_.ServesForeign(n)) continue;
+      if (!IsAlive(n) && NsSincePong(n) / 1e9 >= ProbeSilenceSec()) continue;
+      found = n + 1;
+      break;
+    }
+  }
+  const u64 had = foreign_server_.exchange(found, std::memory_order_acq_rel);
+  if (had != 0 && found == 0) {
+    HLOG(kWarning, "node {} no longer serves with another build: this node ({}) "
+         "goes on", had - 1, GetNodeId());
+  }
 }
 
 bool IpcManager::AgreeOnProtocol() {
@@ -2378,8 +2397,14 @@ bool IpcManager::AgreeOnProtocol() {
     if (count(foreign) == 0) return true;
     protocol_agreed_.store(false, std::memory_order_release);
   }
-  HLOG(kError, "this node ({}) does not start: another node runs a build with "
-       "another protocol number (see above). No store was opened", self);
+  const auto it = std::find_if(nodes.begin(), nodes.end(), [&](u64 n) {
+    return n != self && n < kHeardSlots && foreign(n);
+  });
+  HLOG(kError, "this node ({}) does not start: node {} runs another build (its "
+       "protocol number is {}, this node's is {}). No store was opened. "
+       "Install the same build on every node, then start this one again", self,
+       it != nodes.end() ? *it : self,
+       it != nodes.end() ? ProtocolNumberOf(*it) : 0, OwnProtocol());
   // Go on answering for a moment: if the other one is starting too, it must
   // hear of this node, and stop as well.
   std::this_thread::sleep_for(
@@ -2546,8 +2571,13 @@ void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
   while ((n = zmq_recv(dealer, buf, frame->size() - 1, ZMQ_DONTWAIT)) > 0) {
     buf[std::min<int>(n, static_cast<int>(frame->size()) - 1)] = '\0';
     if (buf[0] != 'Q' || node_id >= kHeardSlots) continue;
-    last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
     NoteProtocol(node_id, buf, 'q');
+    // It is only about to stop: the others go on as if it were down, with a
+    // stand-in for it if there is one.
+    if (protocols_.Foreign(node_id) && !protocols_.ServesForeign(node_id)) {
+      continue;
+    }
+    last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
     char *rest = nullptr;
     std::strtoull(buf + 1, &rest, 10);
     TakePong(node_id, lease_index, rest);
@@ -2595,6 +2625,7 @@ void IpcManager::ControlChannelLoop() {
     if (dealers.empty()) ConnectControlPeers(ctx, &dealers, &vote);
     const u64 t = SteadyNs();
     CountVotes(&vote, t);
+    UpdateForeignServer();
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
       const std::string ping =

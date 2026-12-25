@@ -1132,14 +1132,17 @@ class IpcManager {
    * be nothing but a broken link. The verdict alone decides, as before, where
    * there are no votes: with SWIM on, without a control channel, and about a
    * node added while this one runs (the control channel does not ping it).
-   * A node that serves with another protocol number is never stood in for:
-   * what it stored since may mean something else here. One that stopped
-   * before it served left its files as they were.
+   * A node that serves with another protocol number is not stood in for while
+   * it answers; once it is gone, the votes decide as for any other. One that
+   * stopped before it served counts as down all along (see TakePongs).
    * @param node_id a node that IsAlive() says is down
    * @return false while it may still be serving others
    */
   bool MayStandInFor(u64 node_id) const {
-    if (protocols_.ServesForeign(node_id)) return false;
+    if (protocols_.ServesForeign(node_id) &&
+        NsSincePong(node_id) / 1e9 < ProbeSilenceSec()) {
+      return false;
+    }
     return node_id >= kHeardSlots ||
            TakeoverVotes::Allows(
                may_stand_in_[node_id].load(std::memory_order_acquire));
@@ -1182,8 +1185,18 @@ class IpcManager {
    *         reason is logged, and this runtime must not go on
    */
   bool AgreeOnProtocol();
-  /** @return PeerProtocols::ForeignServing() */
-  u64 ForeignServing() const { return protocols_.ForeignServing(); }
+  /**
+   * Whether a node on another protocol number is serving now. No longer once
+   * that node has been declared dead and is silent, or runs this build.
+   * @return the lowest such node + 1, or 0
+   */
+  u64 ForeignServing() const {
+    return foreign_server_.load(std::memory_order_acquire);
+  }
+  /** @return the protocol number `node_id` last named, 0 if none */
+  u32 ProtocolNumberOf(u64 node_id) const {
+    return protocols_.Get(node_id).number;
+  }
   /** @return whether `node_id` is known to run another protocol number */
   bool ForeignProtocol(u64 node_id) const {
     return protocols_.Foreign(node_id);
@@ -2462,6 +2475,8 @@ class IpcManager {
   /** How long a starting node waits for the others' protocol numbers. */
   static constexpr double kProtocolWaitSec = 1.0;
   PeerProtocols protocols_{kHeardSlots};  ///< written by the control thread
+  /** ForeignServing(); written by the control thread. */
+  std::atomic<u64> foreign_server_{0};
   std::atomic<bool> protocol_agreed_{false};  ///< this node serves
   /**
    * Whether this client can work with the runtime on its node, by the
@@ -2480,6 +2495,11 @@ class IpcManager {
    * @param tag 'p' for a ping, 'q' for a pong
    */
   void NoteProtocol(u64 node_id, const char *text, char tag);
+  /**
+   * Work out ForeignServing() again: a node that serves with another protocol
+   * number counts until it is declared dead and silent (control thread only).
+   */
+  void UpdateForeignServer();
   /**
    * Read a pong's text after the sender's id: "<ping time> <ns without a pong
    * from us> <its silence limit in ns>" (control thread only).

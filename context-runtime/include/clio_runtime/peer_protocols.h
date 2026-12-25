@@ -134,8 +134,8 @@ class PeerProtocols {
 
   /**
    * Whether a node on another number has opened its stores. It stays that way
-   * until that node answers with this one's number: one that went silent may
-   * still be running, cut off, and changing files.
+   * until that node answers with this one's number; whether a silent one is
+   * down is for the caller to find out (IpcManager::ForeignServing).
    * @return the lowest such node + 1, or 0
    */
   u64 ForeignServing() const {

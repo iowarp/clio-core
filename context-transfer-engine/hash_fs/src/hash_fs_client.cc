@@ -84,8 +84,9 @@ int Client::AwaitRoot() {
        rc == EHOSTDOWN ? ": the volume is new or a node lost its store, and a "
                          "node that is needed is down. The runtime's log "
                          "names it; start it and mount again"
-       : rc == EPROTO  ? ": the volume was written by a newer build. The "
-                         "runtime's log says more"
+       : rc == EPROTO  ? ": the volume was written by a newer build, or "
+                         "another node serves it with another build. The "
+                         "runtime's log says which"
                        : "");
   return rc;
 }

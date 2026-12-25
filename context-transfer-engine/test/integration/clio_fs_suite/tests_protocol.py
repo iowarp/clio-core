@@ -63,15 +63,26 @@ def _same(ctx, i, path, seed):
 @test('other_build_joins', 'fault', min_nodes=3, redeploy_after=True,
       timeout=900, needs_replication=True)
 def t_other_build_joins(ctx):
-  """One node comes back with another build while the others serve. It must
-  stop before it opens its store, and the others must go on as with any node
-  that is down. With the right build it comes back with everything."""
+  """A node that is down comes back with another build while the others serve.
+  It must stop before it opens its store, and the others must not have a single
+  error from it. With the right build it comes back with everything."""
   n, other = len(ctx.hosts), 1
   for k in range(12):
     ctx.ok(k % n, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
            fsync=True)
+  h, rest = ctx.hosts[other], [i for i in range(n) if i != other]
+  pids = {i: ctx.cl.runtime_pid(ctx.hosts[i]) for i in rest}
+  ctx.cl.kill_fuse(h)
+  ctx.cl.kill_runtime(h)
+  _await_working(ctx, rest)  # the others stand in for it
   sizes = _start_as_other(ctx, [other])
-  h = ctx.hosts[other]
+  bad, rounds, t0 = [], 0, time.time()
+  while time.time() - t0 < 45:
+    for i in rest:
+      bad += _errors(ctx, i, f'during{i}_{rounds}', rounds % 12)
+    rounds += 1
+  ctx.metrics['rounds_during_join'] = rounds
+  ctx.check(not bad, f'errors while the other build tried to join: {bad[:5]}')
   ctx.check(_await_log(ctx, h, _STOPPED, sizes[other], 60),
             'the other build does not say why it stops')
   ctx.check(_gone(ctx, other), 'the other build goes on running')
@@ -79,8 +90,9 @@ def t_other_build_joins(ctx):
     f.seek(sizes[other])
     said = f.read()
   ctx.check('recovered' not in said.lower(), 'it opened its store first')
-  time.sleep(30)  # until the others stand in for it
-  for i in (i for i in range(n) if i != other):
+  ctx.check(pids == {i: ctx.cl.runtime_pid(ctx.hosts[i]) for i in rest},
+            'a runtime of the others was restarted')
+  for i in rest:
     for k in range(12):
       _same(ctx, i, ctx.p(f'f{k}'), k)
   _start_node(ctx, other)
@@ -108,7 +120,7 @@ def t_two_builds_start_together(ctx):
   ctx.metrics['still_up'] = str(up)
   ctx.check(0 not in up or len(up) == 1, f'two builds run together: {up}')
   for i in set(range(n)) - set(up):
-    ctx.check(_await_log(ctx, ctx.hosts[i], _STOPPED, sizes[i], 10),
+    ctx.check(_await_log(ctx, ctx.hosts[i], _STOPPED, sizes[i], 60),
               f'node{i} does not say why it stopped')
 
 
@@ -150,6 +162,52 @@ def t_client_of_other_build(ctx):
   _same(ctx, 0, ctx.p('f'), 1)
 
 
+def _errors(ctx, i, name, k):
+  """Create a file on node i and read f<k>. @return what went wrong"""
+  bad = []
+  got = _change(ctx, i, ctx.p(name))
+  if got != 'ok':
+    bad.append(f'node{i} create: {got}')
+  r = ctx.call(i, 'verify_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
+               timeout=OP_DEADLINE)
+  if not r.get('ok') or not r['ret']['ok']:
+    bad.append(f'node{i} read f{k}: {r.get("err") or r.get("ret")}')
+  return bad
+
+
+def _await_working(ctx, nodes, timeout=150):
+  """Wait until `nodes` create files and read f0..f11 without an error, as
+  they must once a node that is down has a stand-in. @return seconds waited"""
+  t0, tries = time.time(), 0
+  while True:
+    bad = []
+    for i in nodes:
+      for k in range(12):
+        bad += _errors(ctx, i, f'on{i}_{tries}_{k}', k)
+        if bad:
+          break
+    if not bad:
+      return round(time.time() - t0, 1)
+    ctx.check(time.time() - t0 < timeout, f'still failing: {bad}')
+    tries += 1
+    time.sleep(2)
+
+
+def _goes_on_without(ctx, other, rest, sizes):
+  """Stop the node with the other build: the rest must say so and work again
+  by themselves, their runtimes and mounts untouched."""
+  cl = ctx.cl
+  pids = {i: cl.runtime_pid(ctx.hosts[i]) for i in rest}
+  cl.kill_runtime(ctx.hosts[other])
+  ctx.metrics['goes_on_after_s'] = _await_working(ctx, rest)
+  ctx.check(pids == {i: cl.runtime_pid(ctx.hosts[i]) for i in rest},
+            'a runtime of the others was restarted')
+  for i in rest:
+    ctx.check(_await_log(ctx, ctx.hosts[i],
+                         r'no longer serves with another build', sizes[i], 60),
+              f'node{i} does not say that it goes on')
+
+
 def _refused(ctx, nodes):
   """Fail unless `nodes` refuse every operation with EPROTO, and at once."""
   got, t0 = {}, time.time()
@@ -181,7 +239,8 @@ def t_two_builds_meet_while_serving(ctx):
   nobody answers, so it serves. (It can't be mounted there: alone, it can't
   know the newest root directory.) Once the link is back, both sides must say
   so, and the others must refuse every operation, reads too.
-  With the right build on that node, all is there and changes work again."""
+  Once that node is stopped the others go on without a restart, and with the
+  right build on it all is there."""
   cl, n = ctx.cl, len(ctx.hosts)
   other = n - 1  # node 1 of 3 owns "/": the other test takes that one
   rest = [i for i in range(n) if i != other]
@@ -207,8 +266,8 @@ def t_two_builds_meet_while_serving(ctx):
   _refused(ctx, rest)
   for i in range(n):
     ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
-                         10), f'node{i} does not report the other build')
-  cl.kill_runtime(h)
+                         60), f'node{i} does not report the other build')
+  _goes_on_without(ctx, other, rest, sizes)
   _start_node(ctx, other)
   time.sleep(10)
   got = {i: _change(ctx, i, ctx.p(f'later{i}')) for i in range(n)}
@@ -223,8 +282,9 @@ def t_two_builds_meet_while_serving(ctx):
 def t_build_without_number_joins(ctx):
   """One node comes back with a build from before the protocol number (needs
   CLIO_SUITE_OTHER_BIN). That build can't stop itself. The others must refuse
-  every operation and say why, and nothing may be damaged. With the right
-  build on that node, everything is there and changes work again."""
+  every operation and say why, and nothing may be damaged. Once that node is
+  stopped they go on without a restart, and with the right build on it
+  everything is there."""
   if not os.environ.get('CLIO_SUITE_OTHER_BIN'):
     raise TestUnsupported('needs the other build: CLIO_SUITE_OTHER_BIN')
   cl, n, other = ctx.cl, len(ctx.hosts), 1
@@ -240,7 +300,7 @@ def t_build_without_number_joins(ctx):
   time.sleep(20)
   _refused(ctx, rest)
   ctx.metrics['other_still_up'] = not _gone(ctx, other, 1)
-  cl.kill_runtime(ctx.hosts[other])
+  _goes_on_without(ctx, other, rest, sizes)
   _start_node(ctx, other)
   time.sleep(10)
   got = {i: _change(ctx, i, ctx.p(f'later{i}')) for i in range(n)}

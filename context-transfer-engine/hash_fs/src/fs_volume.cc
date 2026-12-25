@@ -475,10 +475,15 @@ void Runtime::NoteVolumeRefusal(int err) {
   if (n > 1 && now - last < kRefusalLogMs) return;
   if (!volume_logged_ms_.compare_exchange_strong(last, now)) return;
   if (OtherBuildServes()) {
+    auto *ipc = CLIO_IPC;
+    const clio::run::u64 other = ipc->ForeignServing();
+    if (other == 0) return;  // it has just gone
     HLOG(kError, "filesystem: container {} refused an operation: node {} serves "
-         "this volume with another build. Stop it, install the same build on "
-         "every node and start it again ({} refusal(s) so far)",
-         container_id_, CLIO_IPC->ForeignServing() - 1, n);
+         "this volume with another build (its protocol number is {}, this "
+         "node's is {}). Stop that node; this one then goes on by itself. "
+         "Install the same build there before starting it again ({} refusal(s) "
+         "so far)", container_id_, other - 1, ipc->ProtocolNumberOf(other - 1),
+         clio::run::OwnProtocol(), n);
     return;
   }
   if (err == EPROTO) {
