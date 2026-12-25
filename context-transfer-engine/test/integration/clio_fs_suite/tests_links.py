@@ -32,8 +32,7 @@ def _homed_files(ctx, home, want):
 def _grown(ctx, i, path, seed, timeout=110):
   """What node `i` says about a file grown to 128 KiB with `seed`:
   'current', 'old' (a wrong size or content), or 'error'."""
-  r = ctx.call(i, 'verify_file', path=path, size=2 * _KB64, seed=seed,
-               timeout=timeout)
+  r = ctx.verdict(i, path=path, size=2 * _KB64, seed=seed, timeout=timeout)
   if not r.get('ok'):
     return 'error'
   return 'current' if r['ret']['ok'] else 'old'

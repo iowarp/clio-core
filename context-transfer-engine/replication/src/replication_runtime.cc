@@ -1230,6 +1230,10 @@ clio::run::TaskResume Runtime::AwaitFetch(const TagId &tag_id,
 clio::run::TaskResume Runtime::GetBlobSize(
     clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->replica_ == clio::cte::core::kAnyNodeCopy) {
+    CLIO_CO_AWAIT(FindAnyNodeCopy(task));
+    CLIO_CO_RETURN;
+  }
   // Explicit replica probes pass through untouched.
   if (task->replica_ != 0) {
     CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
