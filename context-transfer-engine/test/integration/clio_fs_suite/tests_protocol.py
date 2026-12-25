@@ -105,10 +105,13 @@ def t_client_of_other_build(ctx):
   cl.extra_env['CLIO_TEST_PROTOCOL_VERSION'] = _OTHER
   t0 = time.time()
   try:
-    ctx.check(cl.mount(h, timeout=30) is not True, 'it mounted')
+    cl._launch_fuse(h)
   finally:
     cl.extra_env.pop('CLIO_TEST_PROTOCOL_VERSION')
+  while cl.fuse_pid(h) and time.time() - t0 < 60:
+    time.sleep(0.2)
   ctx.metrics['refused_after_s'] = round(time.time() - t0, 1)
+  ctx.check(time.time() - t0 < 10, 'the daemon does not stop at once')
   with open(log, errors='replace') as f:
     f.seek(size)
     ctx.check('runs another build' in f.read(), 'it does not say why')

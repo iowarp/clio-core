@@ -2,7 +2,7 @@
 """Fail when a layout that builds share changed and the protocol number did not.
 
 The number is kProtocolVersion in clio_runtime/protocol.h. It covers messages,
-task structs and shared memory. CI/protocol.lock holds the number and a hash of
+task structs and shared memory. CI/protocol.json holds the number and a hash of
 every layout it stands for.
 
   CI/check_protocol.py            check (what CI runs)
@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-LOCK = ROOT / 'CI' / 'protocol.lock'
+LOCK = ROOT / 'CI' / 'protocol.json'
 NUMBER = 'context-runtime/include/clio_runtime/protocol.h'
 # Hashed as a whole, without comments and layout of the text.
 WHOLE = [
@@ -29,6 +29,19 @@ WHOLE = [
     'context-transfer-engine/core/include/clio_cte/core/shm_wtc.h',
     'context-transfer-engine/core/include/clio_cte/core/shm_metadata_cache.h',
 ]
+# Not task headers, but with serialized types: hashed like those.
+SERIALIZED = [
+    'context-runtime/include/clio_runtime/task.h',
+    'context-runtime/include/clio_runtime/types.h',
+    'context-runtime/include/clio_runtime/ipc_manager.h',
+    'context-runtime/include/clio_runtime/local_task_archives.h',
+    'context-transfer-engine/cache_base/include/clio_cte/cache_base/'
+    'cache_config.h',
+]
+# hash_fs packs what its nodes send each other into strings (FsEnc).
+PACKED = 'context-transfer-engine/hash_fs'
+PACKED_OPS = ('context-transfer-engine/hash_fs/include/clio_cte/hash_fs/'
+              'hash_fs_runtime.h')
 SKIP = re.compile(r'(^|/)(test|tests|external|fed_test|MOD_NAME)/')
 
 
@@ -49,14 +62,31 @@ def fields(path):
   return '\n'.join(t for _, t in sorted(found))
 
 
+def git_files(*patterns):
+  """@return the tracked files that match, sorted"""
+  out = subprocess.run(['git', 'ls-files', *patterns], cwd=ROOT, check=True,
+                       capture_output=True, text=True).stdout
+  return sorted(out.split())
+
+
+def packed(path):
+  """The calls that pack a message, in order."""
+  return '\n'.join(re.findall(
+      r'\b(?:e|enc|FsEnc\([^;]*?\))\.[A-Z]\w*\([^;]*;|'
+      r'\bEnc\w*\(e,[^;]*;', code(path)))
+
+
 def layouts():
   """@return {file: hash of its layout}"""
-  names = subprocess.run(['git', 'ls-files', '*_tasks.h'], cwd=ROOT,
-                         check=True, capture_output=True, text=True).stdout
-  tasks = [n for n in names.split() if not SKIP.search(n)]
-  tasks.append('context-runtime/include/clio_runtime/task.h')
-  texts = {n: fields(n) for n in tasks}
+  tasks = [n for n in git_files('*_tasks.h') if not SKIP.search(n)]
+  texts = {n: fields(n) for n in tasks + SERIALIZED}
   texts.update({n: code(n) for n in WHOLE})
+  for name in git_files(f'{PACKED}/include/*.h', f'{PACKED}/src/*.cc'):
+    calls = packed(name)
+    if name == PACKED_OPS:
+      calls += re.search(r'enum FsShardOp[^{]*\{[^}]*\}', code(name)).group(0)
+    if calls:
+      texts[name] = texts.get(name, '') + calls
   return {n: hashlib.sha256(''.join(t.split()).encode()).hexdigest()[:16]
           for n, t in sorted(texts.items())}
 
@@ -87,7 +117,7 @@ def main():
           'CI/check_protocol.py --update. If neither a layout nor its meaning '
           'changed, run CI/check_protocol.py --same.')
   else:
-    print('Run CI/check_protocol.py --update and commit CI/protocol.lock.')
+    print('Run CI/check_protocol.py --update and commit CI/protocol.json.')
   return 1
 
 
