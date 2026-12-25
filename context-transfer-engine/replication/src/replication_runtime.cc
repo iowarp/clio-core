@@ -55,6 +55,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (NumContainers() > 1) {
     OpenHandoffLog();
     OpenOwnerLog();
+    if (handoff_log_.Newer() || owner_log_.Newer()) {
+      fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());

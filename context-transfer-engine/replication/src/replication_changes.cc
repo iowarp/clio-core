@@ -102,7 +102,7 @@ void Runtime::OpenOwnerLog() {
   if (config_.handoff_log_path_.empty()) return;
   const std::string path = config_.handoff_log_path_ + "." +
                            std::to_string(container_id_) + ".owner";
-  if (!owner_log_.Open(path)) {
+  if (!owner_log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "replication: cannot open {}; after a restart of this node "
          "a stand-in's older copy may land over a newer one", path);
     return;

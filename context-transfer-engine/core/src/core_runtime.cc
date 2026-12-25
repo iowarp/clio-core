@@ -1043,7 +1043,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // A WAL from a newer build cannot be replayed or appended to: refuse the
   // restart rather than start without the metadata it holds.
   if (is_restart_) {
-    const std::string newer = WalShardOfNewerBuild();
+    std::string newer = WalShardOfNewerBuild();
+    if (newer.empty()) newer = SnapshotOfNewerBuild();
     if (!newer.empty()) {
       HLOG(kError, "CTE restart: {} was written by a newer build; this build "
            "cannot read it, so pool {} is not started", newer, pool_name_);
@@ -9496,6 +9497,11 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       snapshot_covered_seq_ = covered;
 
+    } else if (entry_type == kSnapVersionEntry) {
+      clio::run::u32 version[2] = {0, 0};  // checked before the restore
+      read_raw(reinterpret_cast<char *>(version), sizeof(version));
+      if (!ifs.good()) break;
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -12374,6 +12380,25 @@ std::string Runtime::FindWalShard(
 std::string Runtime::WalShardOfNewerBuild() const {
   return FindWalShard(
       [](uint32_t magic) { return TransactionLog::IsNewerMagic(magic); });
+}
+
+std::string Runtime::SnapshotOfNewerBuild() const {
+  const std::string &log_path = config_.performance_.metadata_log_path_;
+  if (log_path.empty()) return std::string();
+  char head[1 + 2 * sizeof(clio::run::u32)] = {0};
+  std::ifstream ifs(log_path, std::ios::binary);
+  ifs.read(head, sizeof(head));
+  CTP_MSAN_UNPOISON_OBJ(ifs);
+  CTP_MSAN_UNPOISON(head, sizeof(head));
+  if (ifs.gcount() != static_cast<std::streamsize>(sizeof(head)) ||
+      static_cast<uint8_t>(head[0]) != kSnapVersionEntry) {
+    return std::string();
+  }
+  clio::run::u32 version = 0, check = 0;
+  std::memcpy(&version, head + 1, sizeof(version));
+  std::memcpy(&check, head + 1 + sizeof(version), sizeof(check));
+  return check == ~version && version > kSnapVersion ? log_path
+                                                     : std::string();
 }
 
 bool Runtime::HasOpenWal3Shard() {
