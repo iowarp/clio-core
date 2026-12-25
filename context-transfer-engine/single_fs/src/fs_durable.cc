@@ -49,6 +49,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,6 +83,10 @@ int Fs::CommitSuper(F change) {
   if (rc == 0 && Store::Generation() != generation) rc = EIO;  // may be lost
   if (rc == 0) committed_ = s;
   return rc;
+}
+
+int Fs::CommitLayout(u32 layout) {
+  return CommitSuper([&](Super *s) { s->layout = layout; });
 }
 
 int Fs::MintInoLocked(u64 *ino) {
@@ -162,7 +167,15 @@ bool Fs::OldFormatForced() {
 
 void Fs::KillPoint(const char *point) {
   const char *at = std::getenv("CLIO_TEST_KILL_AT");
-  if (at == nullptr || std::strcmp(at, point) != 0) return;
+  if (at == nullptr) return;
+  const size_t n = std::strlen(point);
+  if (std::strncmp(at, point, n) != 0) return;
+  if (at[n] == ':') {
+    static std::atomic<int> seen{0};
+    if (seen.fetch_add(1) + 1 != std::atoi(at + n + 1)) return;
+  } else if (at[n] != '\0') {
+    return;
+  }
   std::fprintf(stderr, "CLIO_TEST_KILL_AT: exiting at %s\n", point);
   std::fflush(stderr);
   std::_Exit(137);
@@ -201,6 +214,18 @@ int Fs::LoadSuper() {
          "other (generation {})", opt_.name, supers.front().gen);
   }
   committed_ = supers.front();
+  return CheckLayout();
+}
+
+int Fs::CheckLayout() {
+  if (committed_.layout == kLayoutConverting) {
+    if (opt_.convert_old) return 0;
+    HLOG(kError, "single_fs {}: not mounting: converting this store to the "
+         "current layout was begun and not finished. Set "
+         "CLIO_SINGLE_FS_CONVERT=1 to finish it. Nothing was changed",
+         opt_.name);
+    return EPROTO;
+  }
   if (committed_.layout > kLayoutSharedDataWal4) {
     HLOG(kError, "single_fs {}: not mounting: this store has layout {}, newer "
          "than this version knows ({}). Mount it with the version that wrote "
@@ -208,11 +233,13 @@ int Fs::LoadSuper() {
          kLayoutSharedDataWal4);
     return EPROTO;
   }
-  if (committed_.layout < kLayoutSharedData) {
+  if (committed_.layout < kLayoutSharedData && !opt_.convert_old) {
     HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
          "with one data tag per file (layout {}); this version keeps file data "
-         "in one shared tag and cannot read it. Copy the files out with the "
-         "older version. Nothing was changed", opt_.name, committed_.layout);
+         "in one shared tag. Either set CLIO_SINGLE_FS_CONVERT=1 to convert "
+         "the store at the next mount: there is no way back, the older version "
+         "can never use it again. Or copy the files out with the older "
+         "version. Nothing was changed", opt_.name, committed_.layout);
     return EPROTO;
   }
   return 0;
@@ -227,6 +254,11 @@ int Fs::Mount() {
   }
   rc = LoadSuper();
   if (rc != 0) return rc;
+  if (committed_.layout == kLayoutTagPerFile ||
+      committed_.layout == kLayoutConverting) {
+    rc = ConvertOldData();
+    if (rc != 0) return rc;
+  }
   data_generation_ = Store::Generation();
   unclean_ = committed_.clean == 0;
   crash_gen_ = committed_.crash_gen + (unclean_ ? 1 : 0);
