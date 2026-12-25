@@ -514,7 +514,7 @@ clio::run::TaskResume Runtime::SyncTag(
     }
     // A put that failed for lack of space (any PutBlob no-space code) is
     // the sync's ENOSPC, so fsync reports a full store, not an I/O error.
-    sticky = view_.TakeTagError(task->tag_id_.major_, task->tag_id_.minor_);
+    sticky = TagErrorFor(task.get());
     if (clio::cte::core::PutRcIsNoSpace(sticky)) {
       sticky = clio::cte::core::kSyncNoSpaceRc;
     }

@@ -2511,9 +2511,12 @@ clio::run::TaskResume CacheBase::SyncTag(
     // round that started after they arrived and take its result.
     namespace ev = clio::run::evlat;
     // Only syncs asking for the same thing share.
-    const std::string id = "sync." + Key(task->tag_id_, "") +
-                           std::to_string(task->min_persistence_) + "." +
-                           std::to_string(task->sync_flags_);
+    std::string id = "sync." + Key(task->tag_id_, "") +
+                     std::to_string(task->min_persistence_) + "." +
+                     std::to_string(task->sync_flags_);
+    for (const clio::run::u64 known : task->known_failures_) {
+      id += "." + std::to_string(known);
+    }
     bool leader = false;
     clio::run::u32 rc = 0;
     SyncOut out;
@@ -2527,6 +2530,7 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->liveness_age_ns_ = out.liveness_age_ns_;
       task->dropped_ids_ = out.dropped_ids_;
       task->data_rc_ = out.data_rc_;
+      task->failures_ = out.failures_;
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
@@ -2561,6 +2565,7 @@ clio::run::TaskResume CacheBase::SyncTag(
     out.liveness_age_ns_ = task->liveness_age_ns_;
     out.dropped_ids_ = task->dropped_ids_;
     out.data_rc_ = task->data_rc_;
+    out.failures_ = task->failures_;
     LeaveRound(id, task->GetReturnCode(), &out);
   }
   CLIO_CO_RETURN;

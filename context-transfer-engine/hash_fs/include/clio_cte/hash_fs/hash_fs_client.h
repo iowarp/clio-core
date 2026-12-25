@@ -195,6 +195,15 @@ class Client : public clio::cte::core::Client {
     return true;
   }
 
+  /**
+   * Wait until the root directory can be read, for whoever starts to use the
+   * filesystem. On a new volume it is created only once the nodes know the
+   * volume's version (#1602). Gives up after 30 s, or at once if a newer
+   * build wrote the volume, and logs why.
+   * @return 0, or the errno of the last attempt
+   */
+  int AwaitRoot();
+
   /** CTE client bound to this filesystem's data chain (see BindPools). */
   clio::cte::core::Client *Cte() { return &data_cte_; }
 
@@ -1043,7 +1052,16 @@ class Client : public clio::cte::core::Client {
   static bool FsyncDeferred();
 
   /**
+   * Take a failed write of a tag on this node that this process has not
+   * reported yet. Other processes and nodes still learn of it (#1732).
+   * @param tag the tag
+   * @return the failed write's rc, or 0
+   */
+  clio::run::u32 TakeWriteFailure(const clio::cte::core::TagId &tag);
+
+  /**
    * Make one CTE tag durable: SyncTag, broadcast to every core container.
+   * Fails once per process for a write that failed on any node.
    * @param tag the tag (null is a no-op)
    * @param lost_node out (optional): a container's node was down
    * @param liveness_change_ns out (optional): when the latest peer death the

@@ -420,6 +420,14 @@ TEST_CASE("BlobInfo lost range bookkeeping", "[cte][core][blob][info][lost]") {
     REQUIRE(b.lost_bytes_ == 0);
   }
 
+  SECTION("a blob that lost nothing has its new size once it is cut") {
+    b.total_size_cache_ = 9000;
+    b.SetRestoreLoss(0);
+    b.total_size_cache_ = 200;
+    b.NoteTruncated(200);
+    REQUIRE(b.LogicalSize() == 200);
+  }
+
   SECTION("a truncate drops the lost bytes it cuts away") {
     b.total_size_cache_ = 4096;
     b.SetRestoreLoss(8192);  // lost [4096, 12288)
