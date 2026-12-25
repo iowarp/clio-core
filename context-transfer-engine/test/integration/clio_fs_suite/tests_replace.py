@@ -235,12 +235,12 @@ def _blobs_with_older_copy(ctx, count, change):
   return tag, blobs
 
 
-def _copy_size(ctx, tag, blob):
-  """@return bytes of node 2's own copy, 0 if it has none; -1 if its last ones
-  can't be read"""
+def _copy_size(ctx, tag, blob, node=2):
+  """@return bytes a node's own store has of a blob, 0 if it has none; -1 if
+  its last ones can't be read"""
   def at_copy(*args):
     cl = ctx.cl
-    return sh(ctx.hosts[2],
+    return sh(ctx.hosts[node],
               f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 512.0 '
               f'{tag[0]}.{tag[1]} {blob} {" ".join(map(str, args))}',
               timeout=60)[1]

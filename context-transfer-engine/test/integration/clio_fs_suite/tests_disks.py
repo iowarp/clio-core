@@ -5,7 +5,9 @@ import os
 import shlex
 import time
 
+from placement import blob_hash, tag_of_ino
 from suite import test
+from tests_replace import _blob_op, _copy_size
 from tests_replcache import _start_node, _stop_node
 
 # Everything it makes follows from the arguments, so any node can check it.
@@ -532,6 +534,61 @@ for i in range(n):
   if st.st_nlink != 1: out['wrong'].append([p, 'links', st.st_nlink])
 print(json.dumps(out))
 """
+
+
+_DATA_AWAY = 64  # the core's kDataAwayRc
+
+
+@test('new_disk_killed_before_refill', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_new_disk_killed(ctx):
+  """Node 1's disk is replaced while node 2, which has the copies, is down.
+  The new store takes copies of node 0's blobs, and node 1 is killed. When it
+  starts again its store is not empty, but still new: what node 1 had before
+  must not be called missing, and has to come back with node 2 (#1606)."""
+  cl, n, h1, path = ctx.cl, len(ctx.hosts), ctx.hosts[1], ctx.p('f')
+  ctx.ok(0, 'write_file', path=path, size=4096, seed=1, fsync=True)
+  tag = tag_of_ino(ctx.ok(0, 'stat', path=path)['ino'])
+  of = {c: [b for b in (f'blob{k}' for k in range(80))
+            if blob_hash(tag[0], tag[1], b) % n == c][:6] for c in (0, 1)}
+  for b in of[1]:
+    _blob_op(ctx, 1, tag, b, 'put', 9000, 1)
+  took, st = cl.wait_copies(ctx.hosts[0], 120)
+  ctx.check(took is not None, f'copies not complete: {st}')
+  _stop_node(ctx, 1)
+  cl.wipe(h1)
+  _stop_node(ctx, 2)
+  time.sleep(30)  # until node 2 counts as down
+  cl.start_runtime(h1)
+  ctx.check(cl.runtime_up(h1) is True, 'node 1: runtime did not start')
+  for b in of[0]:
+    _blob_op(ctx, 0, tag, b, 'put', 9000, 2)
+  time.sleep(10)
+  _stop_node(ctx, 1)
+  cl.start_runtime(h1)
+  ctx.check(cl.runtime_up(h1) is True, 'node 1: runtime did not restart')
+  # The premise: the store does hold something by now.
+  sizes = [_copy_size(ctx, tag, b, node=1) for b in of[0]]
+  ctx.check(sizes == [9000] * len(of[0]), f'copies on node 1: {sizes}')
+  for b in of[1]:
+    _blob_op(ctx, 1, tag, b, 'size', fails=_DATA_AWAY)
+  st = cl.copies_status(ctx.hosts[0])
+  ctx.check(not _all_complete(ctx, st), f'complete without node 2: {st}')
+  _start_node(ctx, 2)
+  t0 = time.time()
+  while time.time() - t0 < 300:
+    st = cl.copies_status(ctx.hosts[0])
+    if len(st) == n and st[1]['originals'] in ('complete', 'unconfirmed'):
+      break
+    time.sleep(1)
+  ctx.metrics['node1_says'] = st.get(1, {}).get('originals')
+  for b in of[1]:
+    ctx.check('data=' + '01' * 100 in _blob_op(ctx, 1, tag, b, 'get', 100, 0),
+              f'{b} did not come back')
+  ctx.check(cl.mount(h1) is True, 'node 1: no mount with node 2 back')
+  cl.agents.pop(h1, None)
+  for i in range(n):
+    ctx.ok(i, 'verify_file', path=path, size=4096, seed=1)
 
 
 def _run_py(ctx, node, code, *args):
