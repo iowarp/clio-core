@@ -1873,7 +1873,9 @@ def _check_link(ctx, i, path, size, seed, links, what):
   """The file under `path` is whole and has `links` names, seen from node i."""
   got = _sh_until(ctx, i, f'stat -c "%h %s" {path}', f'stat {path} {what}')
   ctx.note(f'{what}: node{i} sees "{got}" (links, size)')
-  v = ctx.ok(i, 'verify_file', path=path, size=size, seed=seed)
+  r = ctx.verdict(i, path=path, size=size, seed=seed)
+  ctx.check(r.get('ok'), f'{what}: node{i} cannot read {path}: {r.get("err")}')
+  v = r['ret']
   if v['mismatch']:  # the first one; how much of the file is gone?
     r = ctx.ok(i, 'sh', cmd=f"""python3 -c '
 f = open("{path}", "rb")
@@ -1926,9 +1928,9 @@ _TAKE_OVER_S = 20
 def _wrong_bytes(ctx, i, path, seed, kept, size, fill='\\000'):
   """Read the file at `path` on node i: `kept` bytes of the pattern of `seed`,
   then `fill` (as tr takes it) up to `size`. Return what is wrong, or ''."""
-  v = ctx.ok(i, 'verify_file', path=path, size=kept, seed=seed)
-  if v['mismatch']:
-    return f'node{i} {path}: {v["mismatch"]}'
+  r = ctx.verdict(i, path=path, size=kept, seed=seed)  # the file is longer
+  if not r.get('ok') or r['ret']['mismatch']:
+    return f'node{i} {path}: {r.get("err") or r["ret"]["mismatch"]}'
   got = _sh_until(ctx, i, f"bash -c 'set -o pipefail; tail -c +{kept + 1} "
                   f"{path} | tr -cd \"{fill}\" | wc -c'", 'reading the end')
   if int(got) == size - kept:
@@ -2413,8 +2415,9 @@ def t_truncate_over_false_death(ctx):
         bad.append(_wrong_bytes(ctx, i, p, 7, kept, want[p]))
         continue
       # The hole reads as EIO while the owner of its page is down (#1721).
-      r = ctx.ok(i, 'verify_file', path=p, size=kept, seed=7, tail=False)
-      bad.append(f'node{i} {p}: {r["mismatch"]}' if r['mismatch'] else '')
+      r = ctx.verdict(i, path=p, size=kept, seed=7, tail=False)
+      if not r.get('ok') or r['ret']['mismatch']:
+        bad.append(f'node{i} {p}: {r.get("err") or r["ret"]["mismatch"]}')
     return [b for b in bad if b]
 
   bad = contents(v) if home == want else []
