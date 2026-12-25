@@ -2068,7 +2068,8 @@ def _standin_race(ctx, point, setup, held, at_home, more, check):
     if isinstance(o, Exception):
       raise o
   ctx.check(t_end['held'] > t_end['released'],
-            f'the operation was not held at {point!r}: nothing was tested')
+            f'the operation was not held at {point!r}: nothing was tested '
+            f'(it returned {outs[0]})')
   time.sleep(3)
   more(arg)
   check(arg, 'after the return')
