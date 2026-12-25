@@ -2025,6 +2025,14 @@ class Runtime : public clio::run::Container {
    * the inode the row must still name).
    */
   int RespellRowLocked(TableBlockSlot &slot, const FsReq &req, FsResp &resp);
+  /** Insert, remove or respell a row, by `op` (ns_mu_ held).
+   *  @param op kTableInsert, kTableRemove or kTableRespell
+   *  @param slot the row's home block
+   *  @param req the row
+   *  @param resp OUT what the operation answers
+   *  @return 0 or an errno / kFs code */
+  int ChangeRowLocked(clio::run::u32 op, TableBlockSlot &slot,
+                      const FsReq &req, FsResp &resp);
   /**
    * Home side of a row mutation (kTableInsert / kTableRemove /
    * kTableRespell): waits out busy rows, commits, splits the block when it

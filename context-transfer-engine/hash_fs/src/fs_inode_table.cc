@@ -2271,6 +2271,22 @@ clio::run::TaskResume Runtime::CallBlockHome(clio::run::u64 dir,
   CLIO_TASK_BODY_END
 }
 
+int Runtime::ChangeRowLocked(clio::run::u32 op, TableBlockSlot &slot,
+                             const FsReq &req, FsResp &resp) {
+  int rc = 0;
+  // A requester that caches this block takes its change in the reply.
+  slot.mutator_ = MutationSourceLocked(slot, req);
+  if (op == kTableInsert) {
+    rc = InsertRowLocked(slot, req, resp);
+  } else if (op == kTableRemove) {
+    rc = RemoveRowLocked(slot, req, resp);
+  } else {
+    rc = RespellRowLocked(slot, req, resp);
+  }
+  slot.mutator_ = kBatchLocal;
+  return rc;
+}
+
 clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
                                                const FsReq &req,
                                                FsResp &resp) {
@@ -2302,28 +2318,20 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
       std::lock_guard<std::mutex> g(ns_mu_);
       before = slot->blk_.version_;
       if (!ServedHereLocked(*slot)) {
-        // The home came back during a wait above: this is a cached copy, or
-        // a block no longer served here. A change made to it would be
-        // acknowledged and never reach the home (#1683).
-        HLOG(kWarning, "filesystem: directory {} block {} moved to its home "
-             "{} while a change waited here; the change goes there",
-             req.dir_id_, req.block_, BlockHome(req.dir_id_, req.block_));
+        // During a wait above the home came back, or this home dropped the
+        // block to load it again. A change made to this copy would be
+        // acknowledged and lost (#1683).
+        HLOG(kWarning, "filesystem: directory {} block {} was dropped here "
+             "while a change waited; the change goes to its home, container "
+             "{}", req.dir_id_, req.block_,
+             BlockHome(req.dir_id_, req.block_));
         rc = kFsRedirect;
       } else if (!BlockOwnsKey(slot->blk_, h)) {
         rc = kFsRedirect;  // it split: the caller re-walks
       } else if (slot->splitting_) {
         rc = kFsRetry;
       } else {
-        // A requester that caches this block takes its change in the reply.
-        slot->mutator_ = MutationSourceLocked(*slot, req);
-        if (op == kTableInsert) {
-          rc = InsertRowLocked(*slot, req, resp);
-        } else if (op == kTableRemove) {
-          rc = RemoveRowLocked(*slot, req, resp);
-        } else {
-          rc = RespellRowLocked(*slot, req, resp);
-        }
-        slot->mutator_ = kBatchLocal;
+        rc = ChangeRowLocked(op, *slot, req, resp);
       }
       after = slot->blk_.version_;
       unwritten = op == kTableInsert && !slot->undo_.empty();
