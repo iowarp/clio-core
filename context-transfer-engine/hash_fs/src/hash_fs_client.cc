@@ -3,6 +3,7 @@
  * All rights reserved. BSD 3-Clause license.
  */
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/known_failures.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/stream/stream_client.h>
@@ -386,6 +387,12 @@ static bool TestFsyncNoSpace() {
   return path != nullptr && std::filesystem::exists(path, ec);
 }
 
+/** @return the failed writes this process has reported (#1732) */
+static clio::cte::core::KnownFailures &ReportedFailures() {
+  static clio::cte::core::KnownFailures known;
+  return known;
+}
+
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
                            clio::run::u64 *liveness_change_ns,
                            std::vector<clio::run::u64> *dropped) {
@@ -397,7 +404,9 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   auto *cte_c = CLIO_HFS_CLIENT->Cte();
   if (cte_c->pool_id_.IsNull() || tag.IsNull()) return 0;
   if (TestFsyncNoSpace()) return -ENOSPC;
-  auto fut = cte_c->AsyncSyncTag(tag);
+  const std::vector<clio::run::u64> known = ReportedFailures().Of(tag);
+  auto fut = cte_c->AsyncSyncTag(tag, clio::run::PoolQuery::Broadcast(), -1,
+                                 &known);
   fut.Wait();
   const bool deferred = fut->deferred_ != 0;
   g_fsync_deferred.store(deferred ? 1 : 0, std::memory_order_relaxed);
@@ -406,7 +415,10 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   // found no room answers the no-space code without forwarding to the
   // cores, so it reached none of them -- that is ENOSPC, not a dropped
   // sync (#1661).
-  const clio::run::u32 rc = fut->GetReturnCode();
+  const clio::run::u32 rc = fut->ResultRc();
+  for (const clio::run::u64 id : fut->failures_) {
+    ReportedFailures().Add(tag, id);
+  }
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
   if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
     HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
@@ -437,6 +449,12 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
     *liveness_change_ns = age == ~0ull ? 0 : (now > age ? now - age : 1);
   }
   return 0;
+}
+
+clio::run::u32 Client::TakeWriteFailure(const clio::cte::core::TagId &tag) {
+  clio::run::u64 id = 0;
+  const clio::run::u32 rc = Cte()->CachedTagFailure(tag, &id);
+  return id != 0 && ReportedFailures().Add(tag, id) ? rc : 0;
 }
 
 /**

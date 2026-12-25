@@ -1433,6 +1433,14 @@ private:
    */
   clio::run::u64 ReserveOf(const TargetInfo &target);
   /**
+   * The reserve of a target of this size (ReserveOf).
+   * @param capacity the target's bytes
+   * @param level its persistence level
+   * @return bytes; 0 for a volatile one
+   */
+  clio::run::u64 ReserveBytes(clio::run::u64 capacity,
+                              clio::run::bdev::PersistenceLevel level);
+  /**
    * What ordinary puts may still take from a target.
    * @param target the target
    * @return its free bytes without the reserve

@@ -61,6 +61,8 @@ class Client : public clio::run::ContainerClient {
    * @param perf_metrics Optional user-defined performance characteristics (uses defaults if not provided)
    * @param ext_yaml YAML text of the bdev type's own settings block (the
    *        `s3:` / `gcs:` keys, credentials included); empty for none
+   * @param spare_when_full bytes a file device found full may use past its
+   *        size until as much is freed (CreateParams::spare_when_full_)
    */
   clio::run::Future<clio::run::bdev::CreateTask> AsyncCreate(
       const clio::run::PoolQuery& pool_query,
@@ -70,7 +72,8 @@ class Client : public clio::run::ContainerClient {
       const PerfMetrics* perf_metrics = nullptr,
       const std::string& alloc_log_path = "",
       clio::run::u64 growth_unit = clio::run::u64(1) << 30,
-      int persistence_level = -1, const std::string& ext_yaml = "") {
+      int persistence_level = -1, const std::string& ext_yaml = "",
+      clio::run::u64 spare_when_full = 0) {
     auto* ipc_manager = CLIO_CPU_IPC;
 
     // CreateTask should always use admin pool, never the client's pool_id_
@@ -91,7 +94,8 @@ class Client : public clio::run::ContainerClient {
         this,             // Client pointer for PostWait
         // CreateParams arguments (perf_metrics is optional, defaults used if nullptr):
         bdev_type, total_size, io_depth, safe_alignment, perf_metrics,
-        alloc_log_path, growth_unit, persistence_level, ext_yaml);
+        alloc_log_path, growth_unit, persistence_level, ext_yaml,
+        spare_when_full);
 
     // Submit to runtime
     return ipc_manager->Send(task);

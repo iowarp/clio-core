@@ -60,6 +60,7 @@
 #include "clio_runtime/task.h"
 #include "clio_runtime/task_archives.h"
 #include "clio_runtime/peer_lease.h"
+#include "clio_runtime/takeover_votes.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
 #include "clio_runtime/ipc/client_request_log.h"
@@ -1123,6 +1124,49 @@ class IpcManager {
   /** @return times a peer may have held this node dead since it started */
   u64 LeaseLapses() const {
     return peer_lease_.Lapses();
+  }
+  /**
+   * Whether this node may stand in for one it holds dead, that is, whether
+   * enough nodes miss it too (see TakeoverVotes). One node's own silence may
+   * be nothing but a broken link. The verdict alone decides, as before, where
+   * there are no votes: with SWIM on, without a control channel, and about a
+   * node added while this one runs (the control channel does not ping it).
+   * @param node_id a node that IsAlive() says is down
+   * @return false while it may still be serving others
+   */
+  bool MayStandInFor(u64 node_id) const {
+    return node_id >= kHeardSlots ||
+           TakeoverVotes::Allows(
+               may_stand_in_[node_id].load(std::memory_order_acquire));
+  }
+  /**
+   * Whether this node may not stand in for a dead one yet, but might once
+   * nodes that have just started can say whether they hear it.
+   * @param node_id a node that IsAlive() says is down
+   */
+  bool StandInUndecided(u64 node_id) const {
+    return node_id < kHeardSlots &&
+           may_stand_in_[node_id].load(std::memory_order_acquire) ==
+               TakeoverVotes::Right::kUndecided;
+  }
+  /**
+   * Whether waiting longer for the votes about a silent node is pointless:
+   * they allow a stand-in, or have had time to arrive and do not. Declaring
+   * it dead before would fail requests that a stand-in answers a moment
+   * later.
+   * @param node_id a node past its silence limit
+   */
+  bool TakeoverSettled(u64 node_id) const {
+    return MayStandInFor(node_id) ||
+           NsSincePong(node_id) / 1e9 >= ProbeSilenceSec() + kVotesGraceSec;
+  }
+  /**
+   * Allow a takeover without votes: the node announced its shutdown.
+   * @param node_id the node, already marked dead
+   */
+  void AllowStandIn(u64 node_id) {
+    if (node_id >= kHeardSlots) return;
+    may_stand_in_[node_id].store(TakeoverVotes::Right::kAnnounced);
   }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
@@ -2403,6 +2447,74 @@ class IpcManager {
    * @param text the rest of the frame; empty from an older build
    */
   void TakePong(u64 node, size_t peer, const char *text);
+  /** Peers of the control channel and what they say about each other. Only
+   *  the control thread uses it. */
+  struct VoteState {
+    TakeoverVotes votes;
+    std::vector<u64> ids;                      ///< node id by index
+    std::unordered_map<u64, size_t> index_of;  ///< and back
+    std::unordered_map<u64, u64> warned_ns;    ///< see WarnUnreachable
+  };
+  /** Longest wait for the other nodes' votes after this node's own silence
+   *  limit: pings go out every 0.5 s, and every node's clock started within
+   *  one of them. */
+  static constexpr double kVotesGraceSec = 3.0;
+  /** How often a node that is only unreachable from here is logged. */
+  static constexpr u64 kUnreachableWarnNs = 60ull * 1000000000ull;
+  /** Whether this node may stand in for that one (see MayStandInFor). Zero is
+   *  kNoVotes; InitVotes changes it for the nodes there are votes about. */
+  std::unique_ptr<std::atomic<TakeoverVotes::Right>[]> may_stand_in_{
+      new std::atomic<TakeoverVotes::Right>[kHeardSlots]()};
+  /**
+   * Set up the votes for the nodes of the hostfile.
+   * @param st receives the state
+   * @param now steady-clock ns
+   */
+  void InitVotes(VoteState *st, u64 now);
+  /**
+   * Decide for every silent node whether this one may stand in for it.
+   * @param st the votes
+   * @param now steady-clock ns
+   */
+  void CountVotes(VoteState *st, u64 now);
+  /**
+   * Log a node that this one cannot reach while others still can, when it
+   * begins, every minute, and when it ends.
+   * @param st the votes
+   * @param node_id the node
+   * @param tally the votes about it
+   * @param unreachable whether that is so now
+   * @param now steady-clock ns
+   */
+  void WarnUnreachable(VoteState *st, u64 node_id,
+                       const TakeoverVotes::Tally &tally, bool unreachable,
+                       u64 now);
+  /**
+   * Open one control socket per other node of the hostfile, and set up the
+   * lease and the votes once the hostfile is loaded.
+   * @param ctx the control channel's ZMQ context
+   * @param dealers receives (node id, socket)
+   * @param vote receives the votes' state
+   */
+  void ConnectControlPeers(void *ctx,
+                           std::vector<std::pair<u64, void *>> *dealers,
+                           VoteState *vote);
+  /**
+   * Answer every ping that has arrived.
+   * @param router the socket pings arrive on
+   * @param vote the votes, for the list of nodes this one misses
+   */
+  void AnswerPings(void *router, VoteState *vote);
+  /**
+   * Take in every pong that has arrived from one node.
+   * @param dealer the socket to that node
+   * @param node_id the node
+   * @param lease_index its index in the peer lease
+   * @param frame receive buffer
+   * @param vote receives what the node says about the others
+   */
+  void TakePongs(void *dealer, u64 node_id, size_t lease_index,
+                 std::vector<char> *frame, VoteState *vote);
   std::thread control_thread_;
   std::atomic<bool> control_stop_{false};
   void ControlChannelLoop();

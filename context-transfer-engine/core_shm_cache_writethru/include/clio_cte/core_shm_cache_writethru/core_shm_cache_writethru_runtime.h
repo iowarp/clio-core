@@ -729,6 +729,18 @@ class Runtime : public clio::cte::core::CoreInterposer {
                        const std::set<clio::run::u32> &failed);
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
+  /** @return an id for a failed flush: no other failure of any node has it,
+   *  nor one of this node before a restart */
+  clio::run::u64 NextFailureId();
+  /**
+   * The failed flush of a tag that a sync has to report. A caller that keeps
+   * track itself (kSyncKnowsFailures) gets one it doesn't know, which stays
+   * recorded; for any other the record is taken.
+   * @param task the sync; failures_ receives the id
+   * @return the flush's rc, or 0
+   */
+  clio::run::u32 TagErrorFor(clio::cte::core::SyncTagTask *task);
+  std::atomic<clio::run::u64> last_failure_us_{0};  ///< NextFailureId()
   std::unordered_map<std::string, int> blob_reads_;   ///< chain reads per blob
   /** Blobs with a FillOnce fetch in flight (guarded by fence_mu_). */
   std::unordered_set<std::string> fills_inflight_;

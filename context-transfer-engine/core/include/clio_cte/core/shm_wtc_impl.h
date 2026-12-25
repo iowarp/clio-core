@@ -1348,6 +1348,8 @@ inline TagEntry *View::FindTagLocked(u32 major, u32 minor, bool insert) {
   free_slot->major_ = major;
   free_slot->minor_ = minor;
   free_slot->sticky_rc_.store(0, std::memory_order_relaxed);
+  free_slot->fail_id_ = 0;
+  free_slot->fail_rc_ = 0;
   free_slot->name_len_ = 0;
   free_slot->name_hash_ = 0;
   free_slot->attr_write_seq_ = 0;
@@ -1376,12 +1378,26 @@ inline bool View::TagCreated(u32 major, u32 minor) {
   return t != nullptr && (t->flags_ & kTagCreated);
 }
 
-inline void View::SetTagError(u32 major, u32 minor, u32 rc) {
+inline void View::SetTagError(u32 major, u32 minor, u32 rc, u64 id) {
   Guard g(this, root_->tag_lock_);
   TagEntry *t = FindTagLocked(major, minor, true);
   std::atomic<u32> &slot = t != nullptr ? t->sticky_rc_ : root_->global_rc_;
   u32 expected = 0;
   slot.compare_exchange_strong(expected, rc);
+  if (t != nullptr) {
+    t->fail_id_ = id;
+    t->fail_rc_ = rc;
+  }
+}
+
+inline u32 View::TagFailure(u32 major, u32 minor, u64 *id) {
+  *id = 0;
+  if (root_ == nullptr) return 0;
+  Guard g(this, root_->tag_lock_);
+  TagEntry *t = FindTagLocked(major, minor, false);
+  if (t == nullptr || t->fail_id_ == 0) return 0;
+  *id = t->fail_id_;
+  return t->fail_rc_;
 }
 
 inline u32 View::TakeTagError(u32 major, u32 minor) {

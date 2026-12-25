@@ -277,6 +277,12 @@ class FsBdevTransport : public BdevTransport {
                         clio::run::u64 *prev);
 
   /**
+   * At a clean stop: cut the backing file back to the capacity if an extension
+   * (spare_when_full_) left it longer and no block lies there any more.
+   */
+  void ReturnExtension();
+
+  /**
    * Shrink stripe files back after a failed multi-file growth.
    * @param grown (path, size before growth) for each file grown so far
    */
@@ -379,6 +385,8 @@ class FsBdevTransport : public BdevTransport {
   // physically reserved the whole tier at compose).
   clio::run::u64 growth_unit_ = clio::run::u64(1) << 30;
   std::atomic<clio::run::u64> file_backed_bytes_{0};
+  clio::run::u64 spare_max_ = 0;       ///< CreateParams::spare_when_full_
+  std::atomic<bool> adopted_{false};   ///< AdoptBlocks was called
   std::mutex grow_mu_;
   /** Smallest end offset a grow could not reserve disk for (guarded by
    *  grow_mu_; 0 = none), and when (steady ns): requests reaching it fail
