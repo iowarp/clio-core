@@ -58,14 +58,14 @@ def _build(ctx):
   return names, data, xattrs, sorted(ctx.ok(VIA, 'listdir', path=big))
 
 
-def _replace_disk(ctx):
-  """Node HOME loses its disk and starts with an empty one, all others up."""
-  h = ctx.hosts[HOME]
-  _take_down(ctx, HOME)
+def _replace_disk(ctx, i=HOME):
+  """Node i loses its disk and starts with an empty one, all others up."""
+  h = ctx.hosts[i]
+  _take_down(ctx, i)
   time.sleep(20)  # as when somebody replaces it: the others hold it dead
   ctx.cl.wipe(h)
   size = _log_size(ctx, h)
-  _bring_back(ctx, HOME)
+  _bring_back(ctx, i)
   ctx.note('says it lost its store: ' + str(_await_log(
       ctx, h, r'came back with an empty store', size, 5)))
 
@@ -226,6 +226,101 @@ def t_new_disk_not_noticed(ctx):
             'the test hook did not work: checks nothing')
 
 
+def _dirs_homed_there(ctx, files):
+  """Directories with `files` files each whose table is homed on HOME.
+  Returns [(path, tag)]."""
+  mine = []
+  for k in range(64):
+    d = f'{ctx.dir}/r{k}'
+    ctx.ok(VIA, 'mkdir', path=d)
+    tag = tag_of_ino(ctx.ok(VIA, 'stat', path=d)['ino'])
+    if blob_hash(tag[0], tag[1], 'd.0') % len(ctx.hosts) == HOME:
+      mine.append((d, tag))
+      for f in range(files):
+        ctx.ok(VIA, 'write_file', path=f'{d}/f{f}', size=64, seed=f,
+               fsync=True)
+  ctx.check(len(mine) >= 2, 'no table is homed on the node: checks nothing')
+  return mine
+
+
+def _lose_tables(ctx, dirs):
+  """Delete the tables of `dirs` and their copies behind the filesystem."""
+  _take_down(ctx, HOME)  # so that no table is in its memory
+  _bring_back(ctx, HOME)
+  for _, tag in dirs:
+    _blob_op(ctx, HOME, tag, 'd.0', 'delete')
+
+
+def _log_count(ctx, i, text, after):
+  """Lines of node i's runtime log with `text`, past byte `after`."""
+  with open(ctx.cl.log_path(ctx.hosts[i], 'runtime'), 'rb') as f:
+    f.seek(after)
+    return sum(text in x for x in f.read().decode(errors='replace').split('\n'))
+
+
+@test('table_gone_everywhere', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_table_gone_everywhere(ctx):
+  """All nodes are up and none has the table of a directory that had files.
+  It becomes an empty directory that can be used, however many look at it at
+  once. The log says once per directory that names are lost, and a counter
+  that outlives a restart says how many there were (#1745)."""
+  dirs = _dirs_homed_there(ctx, 3)
+  _lose_tables(ctx, dirs)
+  size = _log_size(ctx, ctx.hosts[HOME])
+  for d, _ in dirs:
+    for _ in range(3):
+      for i in range(len(ctx.hosts)):
+        ls = ctx.ok(i, 'listdir', path=d)
+        ctx.check(ls == [], f'node{i} {d}: {ls}')
+    ctx.ok(VIA, 'write_file', path=f'{d}/new', size=64, seed=9, fsync=True)
+    ctx.check(ctx.ok(HOLDER, 'listdir', path=d) == ['new'],
+              f'{d}: the new file is not listed')
+  said = _log_count(ctx, HOME, 'and no node has a copy', size)
+  ctx.check(said == len(dirs), f'{said} log lines for {len(dirs)} directories')
+  got = ctx.cl.tables_made_empty(ctx.hosts[VIA])
+  ctx.check(got.get(HOME) == len(dirs), f'counted {got}, not {len(dirs)}')
+  _take_down(ctx, HOME)
+  _bring_back(ctx, HOME)
+  got = ctx.cl.tables_made_empty(ctx.hosts[VIA])
+  ctx.check(got.get(HOME) == len(dirs), f'after a restart it counts {got}')
+  for d, _ in dirs:
+    ctx.check(ctx.ok(HOLDER, 'listdir', path=d) == ['new'],
+              f'{d}: the new file is gone')
+
+
+@test('table_gone_and_holder_emptied', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_table_gone_and_holder_emptied(ctx):
+  """The node with the copies lost its disk, then the table of a directory is
+  missing at its home. That the first one has no copy proves nothing: using
+  the directory fails, nothing is made, and the log says which node it is and
+  what helps, also after that node was restarted (#1745)."""
+  dirs = _dirs_homed_there(ctx, 3)
+  _replace_disk(ctx, HOLDER)
+  _lose_tables(ctx, dirs)
+  for again in (False, True):
+    if again:
+      _take_down(ctx, HOLDER)
+      _bring_back(ctx, HOLDER)
+      time.sleep(20)
+    size, seen = _log_size(ctx, ctx.hosts[HOME]), {}
+    for d, _ in dirs:
+      for i in range(len(ctx.hosts)):
+        for op in ('stat', 'listdir'):
+          r = ctx.call(i, op, path=d, timeout=OP_DEADLINE)
+          e = 'ok' if r.get('ok') else str(r.get('err')).split(':')[0]
+          seen[e] = seen.get(e, 0) + 1
+    ctx.metrics['answers_after_restart' if again else 'answers'] = str(seen)
+    ctx.check(set(seen) == {'EIO'}, f'expected only EIO: {seen}')
+    ctx.check(_await_log(ctx, ctx.hosts[HOME],
+                         rf'container {HOLDER} lost its own store once.*'
+                         r'old disk', 0 if again else size, 5),
+              'the log does not say which node and what helps')
+  got = ctx.cl.tables_made_empty(ctx.hosts[VIA])
+  ctx.check(got.get(HOME) == 0, f'tables were made: {got}')
+
+
 @test('directory_without_table', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_directory_without_table(ctx):
@@ -233,18 +328,8 @@ def t_directory_without_table(ctx):
   down nobody can know that there is no copy, so using the directory fails.
   Once all nodes are up it is an empty directory again and can be removed
   (#1745)."""
-  n, mine = len(ctx.hosts), []
-  for k in range(64):
-    d = f'{ctx.dir}/r{k}'
-    ctx.ok(VIA, 'mkdir', path=d)
-    tag = tag_of_ino(ctx.ok(VIA, 'stat', path=d)['ino'])
-    if blob_hash(tag[0], tag[1], 'd.0') % n == HOME:
-      mine.append((d, tag))
-  ctx.check(len(mine) >= 2, 'no table is homed on the node: checks nothing')
-  _take_down(ctx, HOME)  # so that no table is in its memory
-  _bring_back(ctx, HOME)
-  for _, tag in mine:
-    _blob_op(ctx, HOME, tag, 'd.0', 'delete')
+  n, mine = len(ctx.hosts), _dirs_homed_there(ctx, 0)
+  _lose_tables(ctx, mine)
   _down_and_dead(ctx, VIA, seen_by=HOME)
   with_node_down = {}
   for d, _ in mine:

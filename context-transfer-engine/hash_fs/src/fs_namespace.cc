@@ -362,6 +362,7 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
     case kTablePush: rc = ApplyTablePush(req); break;
     case kShardRenew: ServeRenew(req, resp); break;
     case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
+    case kShardTrust: ServeTrust(resp); break;
     case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));
@@ -400,7 +401,7 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
   // nodes storing inodes cached on each other.
   if (op != kTablePush && op != kShardInodePush &&
       op != kTableFetch && op != kTableStandInFetch &&
-      op != kTableLoadBlocks) {
+      op != kTableLoadBlocks && op != kShardTrust) {
     int ferr = 0;
     const unsigned long long ev_f0 = ev::Now();
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));

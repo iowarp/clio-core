@@ -158,7 +158,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume GetBlobSize(
       clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task);
   /**
-   * Ask every other node's own store whether it has a copy of a blob
+   * Ask every node's own store whether it has a copy of a blob
    * (core::kAnyNodeCopy). Copies are not only where the configuration puts
    * them: a stand-in keeps what it took until it is handed back.
    * @param task the size probe; its return code says what was found

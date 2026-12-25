@@ -951,6 +951,17 @@ class Runtime : public clio::run::Container {
   /** Whose version KeepPeerVersion stored (periodic task and Create only,
    *  never both at a time). */
   std::set<clio::run::u32> kept_versions_;
+  /** What came out when the nodes were asked for a directory's table. */
+  struct AskedTable {
+    bool busy_ = false;             ///< someone is asking
+    int rc_ = 0;                    ///< the last refusal
+    clio::run::u64 again_ms_ = 0;   ///< not asked before (steady ms)
+  };
+  std::mutex ask_mu_;               ///< guards asked_
+  std::unordered_map<clio::run::u64, AskedTable> asked_;
+  std::atomic<clio::run::u32> made_empty_{0};  ///< see NoteMadeEmpty
+  /** Differs between two starts of this container (ServeTrust). */
+  clio::run::u64 start_token_ = 0;
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
@@ -2297,23 +2308,64 @@ class Runtime : public clio::run::Container {
   /**
    * Log (rate limited) that something missing here is not made anew.
    * @param what what is missing
-   * @param found whether another node has a copy (else: not all answered)
+   * @param doubt why a copy may exist
    */
-  void NoteUnsure(const std::string &what, bool found);
+  void NoteUnsure(const std::string &what, const std::string &doubt);
+  /** Answer kShardTrust: may this node's "I have no copy" be relied on?
+   *  @param resp OUT id_ if so, else str_ says why not; reg_: start_token_ */
+  void ServeTrust(FsResp &resp);
   /**
-   * Make sure that a directory's table exists on no node, before an empty one
-   * is made. This container must be its home and not have it.
+   * Ask every other node whether its "no" can be trusted.
+   * @param tokens OUT each node's start token, to notice a restart
+   * @param doubt OUT why not, naming the nodes (stays empty if all can)
+   * @param rc OUT the error if there is a doubt: EHOSTDOWN while it may go
+   *     away by itself, EIO when a node lost its store
+   */
+  clio::run::TaskResume AskTrust(std::vector<clio::run::u64> *tokens,
+                                 std::string *doubt, int *rc);
+  /**
+   * Ask every node's store for a blob of a directory.
    * @param dir directory id
-   * @param rc OUT 0: there is none; EHOSTDOWN: not every node could be asked;
-   *     EIO: another node has a copy
+   * @param blob the blob
+   * @param doubt OUT set unless no node has it for certain
    */
-  clio::run::TaskResume ConfirmNoTable(clio::run::u64 dir, int &rc);
+  clio::run::TaskResume AskStores(clio::run::u64 dir, const std::string &blob,
+                                  std::string *doubt);
+  /** The same for the record of "/". @param doubt OUT as above */
+  clio::run::TaskResume AskRootRecord(std::string *doubt);
   /**
-   * The same for the root directory's record.
-   * @param rc OUT 0: there is none; EHOSTDOWN: a node has one or could not be
-   *     asked (CheckVolumeFlags then tries again)
+   * Make sure that no node has a directory's table, or the record of "/",
+   * before a new one is made. This container must be its home and not have
+   * it. The caller writes at once: nothing may be awaited in between.
+   * @param dir directory id
+   * @param record the record of "/" instead of a table
+   * @param rc OUT 0: there is none; EHOSTDOWN: a node is down (for the record
+   *     always: CheckVolumeFlags then tries again); EIO: one exists, or it is
+   *     not known although all nodes are up
    */
-  clio::run::TaskResume ConfirmNoRootRecord(int &rc);
+  clio::run::TaskResume ConfirmAbsent(clio::run::u64 dir, bool record,
+                                      int &rc);
+  /**
+   * Become the only one who asks about a directory's table, or wait for the
+   * one who does. After a refusal nobody asks for a moment.
+   * @param dir directory id
+   * @param mine OUT whether the caller is to ask, and then call EndAsk
+   * @param rc OUT the last refusal when not
+   */
+  clio::run::TaskResume BeginAsk(clio::run::u64 dir, bool *mine, int &rc);
+  /** @param dir directory id  @param rc what came out (0: it exists now) */
+  void EndAsk(clio::run::u64 dir, int rc);
+  /** Make the record of "/" if it is missing on all nodes. @param rc OUT */
+  clio::run::TaskResume MakeRootRecord(int &rc);
+  /** Log and count a table that was made empty.  @param dir directory id */
+  clio::run::TaskResume NoteMadeEmpty(clio::run::u64 dir);
+  /** Read the count of earlier runs. */
+  clio::run::TaskResume LoadMadeEmpty();
+  /** kTableCreate with kCreateRepair: make the table of a live directory
+   *  again if it is missing on all nodes. */
+  clio::run::TaskResume RepairTable(const FsReq &req, FsResp &resp);
+  /** Make an empty table block 0.  @param dir directory id  @param rc OUT */
+  clio::run::TaskResume MakeTable(clio::run::u64 dir, int &rc);
   /**
    * Refuse a configuration that disagrees with the volume (the root's
    * record), on the root's home. Logs why.
@@ -3551,6 +3603,7 @@ enum FsShardOp : clio::run::u32 {
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
   kShardSysTags = 40,       ///< periodic: find system tags and records missed at start
+  kShardTrust = 41,         ///< may this node's "I have no copy" be relied on?
   // 32 is taken by the purge of held inodes (#1670).
   kTableBgFlush = 33,       ///< periodic: write the blocks whose last write failed
 };

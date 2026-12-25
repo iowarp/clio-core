@@ -1211,13 +1211,16 @@ static constexpr int kAllReplicas = -1;
 static constexpr int kCacheReplica = -2;
 
 /**
- * GetBlobSizeTask::replica_ value asking whether any OTHER node's store has a
- * copy of the blob. The replication module answers it: 0 when one has, 1 (no
- * such blob) only when every other node was up and said that it has none, any
- * other code when that is not known. Without that module there are no copies,
- * and the core answers 1 as for any absent replica.
+ * GetBlobSizeTask::replica_ value asking whether any node's store has bytes of
+ * the blob. A core answers for its own store, the replication module asks the
+ * core of every node. Return code 0: one has. 1 together with size_ ==
+ * kSurelyNoCopy: none has, and every store asked was read completely.
+ * Anything else, also 1 alone (a build that does not know the question):
+ * not known.
  */
 static constexpr int kAnyNodeCopy = -3;
+/** GetBlobSizeTask::size_ of a definite "no" to kAnyNodeCopy. */
+static constexpr clio::run::u64 kSurelyNoCopy = 0x4E4F434F50590001ull;
 
 /**
  * RegisterReplicaContainerTask (issue #886, Method::kRegisterReplicaContainer)

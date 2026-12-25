@@ -180,6 +180,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Caches granted by an earlier incarnation of this container run out by
   // started_ms_ + lease; resync pushes wait at most that long for them.
   started_ms_ = SteadyMs();
+  start_token_ = static_cast<clio::run::u64>(
+      std::chrono::system_clock::now().time_since_epoch().count());
   // Directory blocks this container is home for live in memory, each
   // persisted as an image plus appended delta frames in its own CTE blob.
   dir_ready_.store(true, std::memory_order_release);
@@ -363,6 +365,12 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   // backend lets the kernel keep listings and dirty pages only on one.
   if (task->query_ == "num_containers") {
     task->results_[container_id_] = std::to_string(NumContainers());
+  }
+  // "tables_made_empty": directories of this container whose table was found
+  // on no node and made anew, empty (NoteMadeEmpty). `clio_run monitor --once
+  // --query pool_stats://<pool>:broadcast:tables_made_empty` shows it.
+  if (task->query_ == "tables_made_empty") {
+    task->results_[container_id_] = std::to_string(made_empty_.load());
   }
   task->SetReturnCode(0);
   CLIO_CO_RETURN;

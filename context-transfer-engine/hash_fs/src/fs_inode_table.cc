@@ -753,16 +753,23 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   slot->blob_log_frames_ =
       log.frames_ > 1 ? static_cast<clio::run::u32>(log.frames_ - 1) : 0;
   slot->blob_end_ = log.valid_bytes_;
+  bool root_made = false;  // empty although the volume is not new
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
     // use (its inode record is materialized by its own home, EnsureInode),
     // but only once every node says that it has no copy of one (#1745).
-    CLIO_CO_AWAIT(ConfirmNoTable(dir, lrc));
+    bool mine = false;
+    CLIO_CO_AWAIT(BeginAsk(dir, &mine, lrc));
+    if (mine) {
+      CLIO_CO_AWAIT(ConfirmAbsent(dir, false, lrc));
+      EndAsk(dir, lrc);
+    }
     if (lrc == 0) {
       slot->blk_.dir_ = dir;
       slot->blk_.version_ = 1;
       slot->blk_.mtime_ = NowNs();
       slot->persist_dirty_ = true;
+      root_made = came_back_empty_.load();
     }
   }
   slot->home_ = true;
@@ -791,6 +798,7 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
     // The jump is an image, so it also compacts whatever log the blob held.
     SettleBlobWriteLocked(*slot, image, wrc);
   }
+  if (root_made) CLIO_CO_AWAIT(NoteMadeEmpty(dir));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2358,23 +2366,21 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
   if ((req.flags_ & kCreateRepair) != 0) {
     // Only when truly missing (a crash between rmdir's halves left the
     // parent's row but not the table).
-    std::shared_ptr<TableBlockSlot> have;
-    int lrc = 0;
-    CLIO_CO_AWAIT(LoadBlock(req.dir_id_, 0, have, lrc));
-    if (lrc != ENOENT) {
-      resp.rc_ = static_cast<clio::run::u32>(lrc);
-      CLIO_CO_RETURN;
-    }
-    // Missing here is not enough: this node may have lost its store (#1745).
-    CLIO_CO_AWAIT(ConfirmNoTable(req.dir_id_, lrc));
-    if (lrc != 0) {
-      resp.rc_ = static_cast<clio::run::u32>(lrc);
-      CLIO_CO_RETURN;
-    }
+    CLIO_CO_AWAIT(RepairTable(req, resp));
+    CLIO_CO_RETURN;
   }
+  int rc = 0;
+  CLIO_CO_AWAIT(MakeTable(req.dir_id_, rc));
+  resp.rc_ = static_cast<clio::run::u32>(rc);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::MakeTable(clio::run::u64 dir, int &rc) {
+  CLIO_TASK_BODY_BEGIN
   auto slot = std::make_shared<TableBlockSlot>();
   InodeTableBlock &b = slot->blk_;
-  b.dir_ = req.dir_id_;
+  b.dir_ = dir;
   b.version_ = 1;
   b.mtime_ = NowNs();
   slot->home_ = true;
@@ -2384,10 +2390,9 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
     std::lock_guard<std::mutex> g(ns_mu_);
     blocks_[TableBlockKey{b.dir_, 0}] = slot;
   }
-  int rc = 0;
+  rc = 0;
   CLIO_CO_AWAIT(CommitBlock(slot, b.version_, rc));
   if (rc != 0) ForgetNewBlock(slot);
-  resp.rc_ = static_cast<clio::run::u32>(rc);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

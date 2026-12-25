@@ -254,38 +254,34 @@ clio::run::TaskResume Runtime::TagXattr(
 clio::run::TaskResume Runtime::FindAnyNodeCopy(
     clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  constexpr clio::run::u32 kNoCopy = 1;  // the core's "no such blob"
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
-  clio::run::u32 rc = kNoCopy;
+  bool found = false, sure = true;
   {
     std::vector<clio::run::Future<clio::cte::core::GetBlobSizeTask>> asked;
     const clio::run::u32 n = NumContainers();
     for (clio::run::u32 c = 0; c < n; ++c) {
-      if (c == container_id_) continue;
-      if (!ContainerAlive(c)) {
-        rc = clio::cte::core::kBlobOwnerDownRc;
+      if (c != container_id_ && !ContainerAlive(c)) {
+        sure = false;
         continue;
       }
       asked.push_back(GetCoreClient()->AsyncGetBlobSize(
           tag, name,
           clio::run::PoolQuery::DirectId(
-              static_cast<clio::run::ContainerId>(c))));
+              static_cast<clio::run::ContainerId>(c)),
+          clio::cte::core::kAnyNodeCopy));
     }
-    bool found = false;
     for (auto &f : asked) {
       CLIO_CO_AWAIT(f);
-      const clio::run::u32 frc = f->GetReturnCode();
-      if (frc == 0) {
-        found = true;
-        task->size_ = std::max(task->size_, f->size_);
-      } else if (frc != kNoCopy) {
-        rc = frc;
-      }
+      found = found || f->GetReturnCode() == 0;
+      sure = sure && f->GetReturnCode() == 1 &&
+             f->size_ == clio::cte::core::kSurelyNoCopy;
     }
-    if (found) rc = 0;
   }
-  task->SetReturnCode(rc);
+  task->size_ = sure ? clio::cte::core::kSurelyNoCopy : 0;
+  task->SetReturnCode(found  ? 0
+                      : sure ? 1
+                             : clio::cte::core::kGetBlobIoErrorRc);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

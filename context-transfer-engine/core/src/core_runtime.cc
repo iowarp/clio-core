@@ -1067,13 +1067,16 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            "CTE restart: metadata snapshot under {} failed ({}); replaying "
            "the WAL onto the state restored so far",
            config_.performance_.metadata_log_path_, e.what());
+      NoteStoreIncomplete("the metadata snapshot");
     }
     try {
       ReplayTransactionLogs();
     } catch (const std::exception &e) {
       HLOG(kError, "CTE restart: WAL replay under {} failed ({})",
            config_.performance_.metadata_log_path_, e.what());
+      NoteStoreIncomplete("the metadata log");
     }
+    LoadStoreIncomplete();
     BindRestoredNames();
     // Both paths populate the tag table directly (bypassing GetOrAssignTagId's
     // per-insert indexing), so rebuild the regex search index once from the
@@ -9099,6 +9102,7 @@ void Runtime::RestoreMetadataFromLog() {
   if (!ifs.is_open()) {
     HLOG(kError, "RestoreMetadataFromLog: Failed to open log file: {}",
          log_path);
+    NoteStoreIncomplete("the metadata snapshot");
     return;
   }
 
@@ -9116,6 +9120,7 @@ void Runtime::RestoreMetadataFromLog() {
   if (size_ec) {
     HLOG(kError, "RestoreMetadataFromLog: cannot stat {}: {}", log_path,
          size_ec.message());
+    NoteStoreIncomplete("the metadata snapshot");
     return;
   }
   auto remaining = [&ifs, file_size]() -> clio::run::u64 {
@@ -9123,7 +9128,10 @@ void Runtime::RestoreMetadataFromLog() {
     if (pos < 0 || static_cast<clio::run::u64>(pos) > file_size) return 0;
     return file_size - static_cast<clio::run::u64>(pos);
   };
-  auto corrupt = [&log_path, &ifs](const char *what, clio::run::u64 value) {
+  bool damaged = false;
+  auto corrupt = [&log_path, &ifs, &damaged](const char *what,
+                                             clio::run::u64 value) {
+    damaged = true;
     HLOG(kError,
          "RestoreMetadataFromLog: {} is corrupt near offset {} ({} = {}); "
          "keeping what was restored before it and ignoring the rest",
@@ -9507,6 +9515,8 @@ void Runtime::RestoreMetadataFromLog() {
       stop = true;
     }
   }
+  // The end of the file inside an entry (a clean end only sets eofbit).
+  if (damaged || ifs.fail()) NoteStoreIncomplete("the metadata snapshot");
 
   ifs.close();
 
@@ -9656,6 +9666,19 @@ void Runtime::ReplayTransactionLogs() {
         auto it = shard_max.find(id);
         return it == shard_max.end() ? clio::run::u64(0) : it->second;
       });
+  // The newest commit may be of a round a power loss interrupted. The one
+  // before it was complete: if a record it names is gone, and not because
+  // the snapshot holds it, that shard was damaged.
+  if (commits.size() >= 2) {
+    for (const auto &s : commits[commits.size() - 2].shards_) {
+      auto it = shard_max.find(s.shard_);
+      const clio::run::u64 have = it == shard_max.end() ? 0 : it->second;
+      if (s.seq_ >= snapshot_covered_seq_ && have < s.seq_) {
+        NoteStoreIncomplete("the metadata log");
+        break;
+      }
+    }
+  }
   CutUncommittedAfterReboot(all, shard_wal4, shard_paths, committed);
   // The commit file is rewritten to this point naming no shard
   // (CommitLog::Open): make the shards it relies on durable first. A
@@ -9719,6 +9742,7 @@ void Runtime::ReplayTransactionLogs() {
     if (stopped[i]) {
       HLOG(kError, "CTE WAL replay: {}: {} records from the failed one on "
            "not applied", shard_paths[i], skipped[i]);
+      NoteStoreIncomplete("the metadata log");
     }
   }
 
@@ -9838,6 +9862,7 @@ void Runtime::DiscardPersistentMetadata() {
     const std::string name = ent.path().filename().string();
     const bool snapshot = name == base || name == base + ".tmp" ||
                           name == base + ".commit" ||
+                          name == base + ".damaged" ||
                           name == base + ".commit.tmp";
     const bool shard = name.rfind(base + ".blob.", 0) == 0 ||
                        name.rfind(base + ".tag.", 0) == 0;
@@ -12314,6 +12339,49 @@ std::string Runtime::CommitFilePath() const {
   return config_.performance_.metadata_log_path_ + ".commit";
 }
 
+std::string Runtime::DamagedFilePath() const {
+  return config_.performance_.metadata_log_path_ + ".damaged";
+}
+
+void Runtime::NoteStoreIncomplete(const std::string &why) {
+  if (store_incomplete_) return;
+  store_incomplete_ = true;
+  const std::string path = DamagedFilePath();
+  std::ofstream(path) << why << "\n";
+  HLOG(kError, "CTE restart: {} of pool {} could not be read completely. What "
+       "is not found on this node may have existed, so it is no longer taken "
+       "as proof that something never did. Once all nodes are up and the data "
+       "has been checked, remove {} and restart this node", why, pool_name_,
+       path);
+}
+
+void Runtime::LoadStoreIncomplete() {
+  if (store_incomplete_ || config_.performance_.metadata_log_path_.empty()) {
+    return;
+  }
+  const std::string path = DamagedFilePath();
+  std::error_code ec;
+  store_incomplete_ = std::filesystem::exists(path, ec) || ec;
+  if (store_incomplete_) {
+    HLOG(kWarning, "CTE restart: pool {} lost metadata at an earlier restart "
+         "({}); see the message of that start", pool_name_, path);
+  }
+}
+
+void Runtime::AnswerOwnCopy(clio::run::shared_ptr<GetBlobSizeTask> &task) {
+  const std::string name = task->blob_name_.str();
+  std::shared_ptr<BlobInfo> info = CheckBlobExists(name, task->tag_id_);
+  task->size_ = info == nullptr ? 0 : info->LogicalSize();
+  if (task->size_ != 0) {
+    task->SetReturnCode(0);
+    return;
+  }
+  // An empty blob has no bytes to lose.
+  const clio::run::u32 rc = NotFoundRc(task->tag_id_, name);
+  task->SetReturnCode(store_incomplete_ ? kGetBlobIoErrorRc : rc);
+  if (rc == 1 && !store_incomplete_) task->size_ = kSurelyNoCopy;
+}
+
 void Runtime::RecordBootId() {
   const std::string &log_path = config_.performance_.metadata_log_path_;
   if (log_path.empty()) return;
@@ -12694,6 +12762,10 @@ clio::run::TaskResume Runtime::GetBlobSize(clio::run::shared_ptr<GetBlobSizeTask
     // Validate that blob_name is provided
     if (blob_name.empty()) {
       task->return_code_ = 1;
+      CLIO_CO_RETURN;
+    }
+    if (task->replica_ == kAnyNodeCopy) {
+      AnswerOwnCopy(task);
       CLIO_CO_RETURN;
     }
 

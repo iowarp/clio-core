@@ -774,6 +774,17 @@ compose:
       return False
     return True
 
+  def tables_made_empty(self, host):
+    """How many directories' tables were on no node and made anew, empty.
+    @param host the node asked
+    @return {container: count}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://560.0:broadcast:tables_made_empty',
+             timeout=45)[1]
+    return {int(c): int(k) for c, k in
+            re.findall(r'container (\d+): (\d+)', out)}
+
   def copy_lists(self, host):
     """Sizes of what each container keeps in memory about its copies.
     @param host the node asked

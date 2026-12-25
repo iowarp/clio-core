@@ -390,7 +390,8 @@ clio::run::TaskResume Runtime::StepVolume() {
   if (volume_refused_.load()) CLIO_CO_RETURN;
   {
     bool ok = true;
-    if (!volume_ok_.load()) CLIO_CO_AWAIT(CheckVolumeVersion(ok));
+    const bool refused_changes = !volume_ok_.load();
+    if (refused_changes) CLIO_CO_AWAIT(CheckVolumeVersion(ok));
     if (volume_ok_.load() && !start_finished_) {
       CLIO_CO_AWAIT(FinishStart(ok));
       if (!ok) {
@@ -400,7 +401,7 @@ clio::run::TaskResume Runtime::StepVolume() {
              "(see the error before)", container_id_);
         CLIO_CO_RETURN;
       }
-      if (start_finished_) {
+      if (start_finished_ && refused_changes) {
         HLOG(kWarning, "filesystem: container {} knows the volume's version "
              "now, and takes changes", container_id_);
       }
@@ -423,6 +424,7 @@ bool Runtime::ShardOpChanges(clio::run::u32 op, const std::string &enc) {
     case kShardInodeStat:
     case kShardInodePush:
     case kShardRenew:
+    case kShardTrust:
     case kShardPurgeDrain:  // waits quietly instead (AwaitVolume)
       return false;
     case kShardInodeOpen:

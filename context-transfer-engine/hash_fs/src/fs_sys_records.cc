@@ -175,6 +175,7 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
         ReadLocalKey(LocalSysTag(), EmptiedKey(container_id_), &rec, &rc));
     if (rc != 0 && rc != ENOENT) CLIO_CO_RETURN;
     if (rc == 0) came_back_empty_.store(true);
+    if (!local_read_.load()) CLIO_CO_AWAIT(LoadMadeEmpty());
     CLIO_CO_AWAIT(
         ReadLocalKey(LocalSysTag(), IdsKey(container_id_), &rec, &rc));
     FsDec d(rec.data(), rec.size());

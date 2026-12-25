@@ -290,6 +290,9 @@ public:
   void LoseBlobsForTest();
 
   clio::run::u64 restore_lost_blobs_ = 0; /**< blobs short after a restore */
+  /** A restart could not read all of its metadata, this one or an earlier one
+   *  (DamagedFilePath): what is not found here may have been stored. */
+  bool store_incomplete_ = false;
   clio::run::u64 restore_lost_bytes_ = 0; /**< their lost bytes */
 
   /** Score bands a reorganize no-room backoff is tracked per. */
@@ -1609,6 +1612,21 @@ private:
 
   /** @return the WAL's commit file (CommitLog) */
   std::string CommitFilePath() const;
+  /** @return the file noting that metadata was lost at a restart */
+  std::string DamagedFilePath() const;
+  /**
+   * Note, in memory and on disk, that a restart could not read all metadata.
+   * The next snapshot no longer shows it, so it has to be kept.
+   * @param why what could not be read
+   */
+  void NoteStoreIncomplete(const std::string &why);
+  /** Set store_incomplete_ if an earlier restart noted a loss. */
+  void LoadStoreIncomplete();
+  /**
+   * Answer kAnyNodeCopy for this node's own store.
+   * @param task the size probe
+   */
+  void AnswerOwnCopy(clio::run::shared_ptr<GetBlobSizeTask> &task);
 
   /** Durably record this boot's id, before this run logs anything. */
   void RecordBootId();
