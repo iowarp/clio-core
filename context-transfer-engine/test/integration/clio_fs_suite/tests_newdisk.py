@@ -53,8 +53,9 @@ def _build(ctx):
   made = ctx.ok(VIA, 'create_many', dirpath=big, prefix='b', count=BIG,
                 timeout=600)
   ctx.check(not made['fails'], f'creates failed: {made["fails"][:3]}')
-  homed = sum(inode_home(ctx, VIA, p) == HOME for p in names)
-  ctx.metrics['inodes_homed_there'] = f'{homed} of {len(names)}'
+  asked = [p for p, kind in names.items() if kind != 'l']  # links dangle
+  homed = sum(inode_home(ctx, VIA, p) == HOME for p in asked)
+  ctx.metrics['inodes_homed_there'] = f'{homed} of {len(asked)}'
   ctx.check(homed > 0, 'nothing is homed on the node: checks nothing')
   return names, data, xattrs, sorted(ctx.ok(VIA, 'listdir', path=big))
 
