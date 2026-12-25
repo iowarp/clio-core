@@ -1335,24 +1335,33 @@ clio::run::TaskResume Runtime::FetchPeerRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CopyHolderHasRecord(clio::run::u64 packed,
-                                                   bool *has) {
+clio::run::TaskResume Runtime::CheckCopyHolder(clio::run::u64 packed,
+                                               std::string *rec,
+                                               clio::run::u32 *from,
+                                               bool *current) {
   CLIO_TASK_BODY_BEGIN
-  *has = false;
+  *current = false;
   {
     const clio::run::u32 next = (InodeHome(packed) + 1) % NumContainers();
     if (next == container_id_ ||
         !clio::cte::core::ContainerNodeAlive(pool_id_, next)) {
       CLIO_CO_RETURN;
     }
-    std::string rec;
+    std::string theirs;
+    bool found = false;
     int rc = 0;
     CLIO_CO_AWAIT(RecLoadAt(
         packed,
         clio::run::PoolQuery::DirectId(
             static_cast<clio::run::ContainerId>(next)),
-        &rec, has, rc));
-    if (rc != 0) *has = false;
+        &theirs, &found, rc));
+    if (rc != 0 || !found) CLIO_CO_RETURN;
+    // It may have come up only now, so it was not asked before.
+    if (RecordNewer(theirs, *rec, packed == FsPack(FsRootId()))) {
+      *rec = theirs;
+      *from = next;
+    }
+    *current = true;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1408,7 +1417,7 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
       // has from an earlier outage may be older than what the one that is
       // down has, and must not be served or changed as if it were the newest.
       bool current = false;
-      CLIO_CO_AWAIT(CopyHolderHasRecord(packed, &current));
+      CLIO_CO_AWAIT(CheckCopyHolder(packed, &theirs, &from, &current));
       if (!current) {
         rc = EHOSTDOWN;
         CLIO_CO_RETURN;

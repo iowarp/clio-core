@@ -3280,13 +3280,18 @@ class Runtime : public clio::run::Container {
                                            bool change,
                                            std::shared_ptr<InodeState> *held);
   /**
-   * Whether the node after an inode's home is up and has a record of it. That
-   * node gets the copy of every change to the record, so with it among those
-   * asked the newest record is known, whoever else is down.
+   * Whether a record found on another container is sure to be the newest,
+   * though a node is down: the node after the inode's home gets the copy of
+   * every change, so it must be up and have a record too. The newer of the
+   * two is kept.
    * @param packed inode id
-   * @param has receives the answer (false if it is this container)
+   * @param rec the record found; replaced by that node's if it is newer
+   * @param from the container holding `rec`; changed with it
+   * @param current receives the answer (false if this container is that node)
    */
-  clio::run::TaskResume CopyHolderHasRecord(clio::run::u64 packed, bool *has);
+  clio::run::TaskResume CheckCopyHolder(clio::run::u64 packed,
+                                        std::string *rec, clio::run::u32 *from,
+                                        bool *current);
   /**
    * EnsureInode: the newest record of an inode this container serves. Unless
    * the inode was evicted here cleanly in this membership epoch, every live
