@@ -1335,12 +1335,36 @@ clio::run::TaskResume Runtime::FetchPeerRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::CopyHolderHasRecord(clio::run::u64 packed,
+                                                   bool *has) {
+  CLIO_TASK_BODY_BEGIN
+  *has = false;
+  {
+    const clio::run::u32 next = (InodeHome(packed) + 1) % NumContainers();
+    if (next == container_id_ ||
+        !clio::cte::core::ContainerNodeAlive(pool_id_, next)) {
+      CLIO_CO_RETURN;
+    }
+    std::string rec;
+    int rc = 0;
+    CLIO_CO_AWAIT(RecLoadAt(
+        packed,
+        clio::run::PoolQuery::DirectId(
+            static_cast<clio::run::ContainerId>(next)),
+        &rec, has, rc));
+    if (rc != 0) *has = false;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
                                                 bool change, std::string *rec,
                                                 bool *found, bool *verified,
                                                 int &rc) {
   CLIO_TASK_BODY_BEGIN
   *verified = true;
+  const int before = MissingRecordErrno(0);
   CLIO_CO_AWAIT(
       RecLoadAt(packed, clio::run::PoolQuery::Local(), rec, found, rc));
   if (rc != 0) {
@@ -1378,6 +1402,17 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
       // the volume refused until this container is restarted.
       rc = root && !*found ? EHOSTDOWN : EIO;
       CLIO_CO_RETURN;
+    }
+    if (!theirs.empty() && !*found && MissingRecordErrno(before) != ENOENT) {
+      // This store may have been lost, and a node is down. What another node
+      // has from an earlier outage may be older than what the one that is
+      // down has, and must not be served or changed as if it were the newest.
+      bool current = false;
+      CLIO_CO_AWAIT(CopyHolderHasRecord(packed, &current));
+      if (!current) {
+        rc = EHOSTDOWN;
+        CLIO_CO_RETURN;
+      }
     }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec, root))) {
       CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, rc));

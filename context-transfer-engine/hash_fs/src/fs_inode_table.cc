@@ -168,23 +168,24 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   // the home recreate the block empty and lose every entry. A stand-in asks
   // too: with several nodes down, another one may have served before it. And
   // "/" is not created anew while another node may have it (a home that lost
-  // its store). EHOSTDOWN: not here, but perhaps on a node that is down; one
-  // that is up may have it as well.
-  if ((rc == 0 || rc == ENOENT || rc == EHOSTDOWN) && NumContainers() > 1 &&
+  // its store). EHOSTDOWN stays: the CTE has looked at the owner's copies on
+  // the nodes that are up, and what another node has from an earlier outage
+  // may lack names that the copy on the node that is down has.
+  if ((rc == 0 || rc == ENOENT) && NumContainers() > 1 &&
       BlockHome(dir, k) == container_id_ &&
-      (rc == EHOSTDOWN || NaturalBlockOwner(dir, k) != container_id_ ||
+      (NaturalBlockOwner(dir, k) != container_id_ ||
        SteadyMs() < standin_until_ms_.load(std::memory_order_acquire) ||
        (rc == ENOENT && k == 0 && dir == FsPack(FsRootId())))) {
     auto si_copy = std::make_shared<InodeTableBlock>();
     int si_rc = 0;
     CLIO_CO_AWAIT(ReadBlockStandIn(dir, k, si_copy.get(), si_rc));
-    if (si_rc == 0 && (rc != 0 || si_copy->version_ > out->version_)) {
+    if (si_rc == 0 && (rc == ENOENT || si_copy->version_ > out->version_)) {
       HLOG(kWarning, "filesystem: block {}/{} took the stand-in's copy "
            "(version {}; CTE rc {})", dir, k, si_copy->version_, rc);
       *out = std::move(*si_copy);
       rc = 0;
       if (log != nullptr) *log = BlockLogInfo();  // the blob is not this copy
-    } else if (si_rc == EIO && rc != EHOSTDOWN) {
+    } else if (si_rc == EIO) {
       rc = EIO;  // our copy may lack names: not served, and not written over
     }
   }

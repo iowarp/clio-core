@@ -1515,8 +1515,8 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no blob), EHOSTDOWN (none on a node that is up, but
-   *        one that is down may have it) or EIO
+   * @param rc 0, ENOENT (no blob), EHOSTDOWN (none here, and a node that is
+   *        down may have it) or EIO
    */
   clio::run::TaskResume ReadBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                       InodeTableBlock *out, int &rc,
@@ -3280,6 +3280,14 @@ class Runtime : public clio::run::Container {
                                            bool change,
                                            std::shared_ptr<InodeState> *held);
   /**
+   * Whether the node after an inode's home is up and has a record of it. That
+   * node gets the copy of every change to the record, so with it among those
+   * asked the newest record is known, whoever else is down.
+   * @param packed inode id
+   * @param has receives the answer (false if it is this container)
+   */
+  clio::run::TaskResume CopyHolderHasRecord(clio::run::u64 packed, bool *has);
+  /**
    * EnsureInode: the newest record of an inode this container serves. Unless
    * the inode was evicted here cleanly in this membership epoch, every live
    * container is asked for its copy (one round trip, all at once); a newer
@@ -3291,9 +3299,10 @@ class Runtime : public clio::run::Container {
    * @param verified receives false when "/" is only being read, a live
    *        container did not answer and ours is used, which may be older
    * @param rc receives 0; EHOSTDOWN if "/" is not here and a live container
-   *        did not say whether it has it (ask again later); else EIO: ours
-   *        could not be read, a live container did not answer, or the newer
-   *        record could not be stored here
+   *        did not say whether it has it (ask again later), or if ours may
+   *        have been lost and the newest may be on a node that is down; else
+   *        EIO: ours could not be read, a live container did not answer, or
+   *        the newer record could not be stored here
    */
   clio::run::TaskResume LoadNewestRecord(clio::run::u64 packed, bool change,
                                          std::string *rec, bool *found,
