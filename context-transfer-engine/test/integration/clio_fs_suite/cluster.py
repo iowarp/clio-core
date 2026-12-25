@@ -130,6 +130,11 @@ SAFE_POOL_ID = '7100.0'
 SAFE_MEMBER_POOL_MAJOR = 7101  # members are 7101.0 .. 7106.0
 
 
+# Copies the replication pool keeps of each blob and inode record on the nodes
+# after its owner. Two node losses at once need 2.
+REMOTE_COPIES = int(os.environ.get('CLIO_SUITE_REMOTE_COPIES', '1'))
+
+
 class Cluster:
   """Owns the daemons, mounts and agents of an N-node clio-fs deployment."""
 
@@ -247,6 +252,17 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only: no peer says whether it holds a newer inode record
+        # (silence_peers()).
+        'CLIO_TEST_PEER_RECORD_FAIL_FILE':
+            f'{self.local_root}/test_peer_record',
+        # Test-only: copies a stand-in holds go stale all the time
+        # (keep_losing_peers()).
+        'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        # Test-only: a size taken over from another node's record is applied
+        # late (delay_reconcile()).
+        'CLIO_TEST_RECONCILE_DELAY_FILE':
+            f'{self.local_root}/test_reconcile_delay',
         'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
@@ -524,7 +540,7 @@ class Cluster:
                f'    replicate_period_ms: {period_ms}\n'
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
-               f'    remote_copies: {0 if only_local else 1}\n'
+               f'    remote_copies: {0 if only_local else REMOTE_COPIES}\n'
                f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
       fs_next = '561.0'
     targets = (f'    targets:\n'
@@ -677,6 +693,7 @@ compose:
              f'{self.local_root}/test_replace '
              f'{self.local_root}/test_late_push '
              f'{self.local_root}/test_hold_flush '
+             f'{self.local_root}/test_peer_record '
              f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
@@ -856,7 +873,8 @@ compose:
 
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode
-    is 'stored' or its name is too ('named'); None lets them go (test hook
+    is 'stored' or its name is too ('named'); or every truncate, once its
+    new size is in the size log only ('resized'). None lets them go (test hook
     CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
@@ -880,6 +898,26 @@ compose:
     (test hook CLIO_TEST_LATE_PUSH_FILE). [] releases them."""
     f = f'{self.local_root}/test_late_push'
     sh(host, f'echo "{" ".join(ops)}" > {f}' if ops else f'rm -f {f}')
+
+  def silence_peers(self, host, on):
+    """While on, `host` gets no answer when it asks the other nodes for a
+    newer inode record (test hook CLIO_TEST_PEER_RECORD_FAIL_FILE)."""
+    f = f'{self.local_root}/test_peer_record'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def keep_losing_peers(self, host, on):
+    """While on, `host` behaves as if peers were declared dead all the time:
+    what it serves as a stand-in goes stale between any two uses (test hook
+    CLIO_TEST_PEER_LOSS_FILE)."""
+    f = f'{self.local_root}/test_peer_loss'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def delay_reconcile(self, host, ms):
+    """Make `host` wait `ms` milliseconds before it sets a file's size from a
+    record another node wrote; 0 ends it (test hook
+    CLIO_TEST_RECONCILE_DELAY_FILE)."""
+    f = f'{self.local_root}/test_reconcile_delay'
+    sh(host, f'echo {int(ms) * 1000} > {f}' if ms else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""

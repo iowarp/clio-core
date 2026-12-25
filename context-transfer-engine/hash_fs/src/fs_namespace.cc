@@ -361,7 +361,10 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
       break;
     case kTablePush: rc = ApplyTablePush(req); break;
     case kShardRenew: ServeRenew(req, resp); break;
-    case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
+    case kTableStandInFetch:
+      CLIO_CO_AWAIT(ServeStandInFetch(req, resp));
+      rc = static_cast<int>(resp.rc_);
+      break;
     case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));
@@ -422,8 +425,13 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   int load_err = 0;
-  CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
-  if (FindInode(req.id_) == nullptr && InodeOwner(req.id_) != container_id_) {
+  // Lazily loaded after a restart. Held until the operation ends, so that
+  // what looks it up below finds it.
+  std::shared_ptr<InodeState> held;
+  CLIO_CO_AWAIT(EnsureInode(
+      req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen,
+      &held));
+  if (held == nullptr && InodeOwner(req.id_) != container_id_) {
     // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
     // this container owns, so "no such inode" here would be a guess. The
     // sender holds the owner dead: have this node look too (#1642).
@@ -431,9 +439,10 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
     rc = kFsNotOwnerYet;
     CLIO_CO_RETURN;
   }
-  if (load_err != 0 && FindInode(req.id_) == nullptr) {
+  if (load_err != 0) {
     // The record is unreadable (its owner down with no copy here, #1166):
-    // nothing below may answer "no such inode" for it.
+    // nothing below may answer "no such inode" for it, or change a copy of
+    // it from an earlier outage.
     rc = load_err;
     CLIO_CO_RETURN;
   }
@@ -806,6 +815,8 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSet,
@@ -815,6 +826,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
       CLIO_CO_RETURN;
     }
   }
+  while (CreateHeld("resized")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
   old_size = std::max<clio::run::u64>(old_size, req.b_);
   const clio::run::u64 since = DirtySeq();
   {
@@ -825,6 +837,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
   }
+  size_hold.reset();
   if (new_size < old_size) {
     // A shrink reaches every copy of the inode before any page is cut. A
     // writer whose pages land inside its copy's size acks without a size
