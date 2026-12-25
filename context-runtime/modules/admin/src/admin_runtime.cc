@@ -2292,7 +2292,7 @@ void Runtime::FireStuckProbes(clio::run::u32 interval_ms) {
   constexpr size_t kMaxNewProbesPerScan = 256;
   size_t fired = 0;
   for (const auto &sr : stuck) {
-    if (ipc_manager->ForeignProtocol(sr.target_node_id)) {
+    if (ipc_manager->ServesForeignProtocol(sr.target_node_id)) {
       // It drops requests of this build, and its pongs would keep this one
       // waiting for good.
       run2run->HandleTaskProgressResult(sr.net_key, sr.replica_id,
@@ -2372,7 +2372,7 @@ void Runtime::FireIdleProbes() {
       last_dead_reprobe_.erase(node);
       // A probe to a node with another build fails at once: only pongs tell
       // whether it is alive.
-      if (ipc_manager->ForeignProtocol(node) &&
+      if (ipc_manager->ServesForeignProtocol(node) &&
           (ipc_manager->NsSincePong(node) / 1e9 < ProbeSilenceSec() ||
            awaiting_votes_.count(node) != 0)) {
         continue;

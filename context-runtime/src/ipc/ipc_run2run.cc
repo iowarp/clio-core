@@ -685,8 +685,8 @@ IpcManagerRun2Run::SendInPlan IpcManagerRun2Run::SendInPlanReplica(
   task_copy->pool_query_.SetReturnNode(ipc_manager->GetNodeId());
   out.task_copy = task_copy;
 
-  // A node with another build drops what we send: fail at once.
-  if (ipc_manager->ForeignProtocol(out.target_node_id)) {
+  // A node that serves with another build drops what we send: fail at once.
+  if (ipc_manager->ServesForeignProtocol(out.target_node_id)) {
     out.action = SendInAction::kFailFast;
     return out;
   }

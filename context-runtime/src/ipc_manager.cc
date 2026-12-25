@@ -2363,6 +2363,10 @@ void IpcManager::UpdateForeignServer() {
     }
   }
   const u64 had = foreign_server_.exchange(found, std::memory_order_acq_rel);
+  if (had == found) return;
+  // Who may stand in for that node changes with it, and what was cached before
+  // may be out of date: whoever watches the epoch must look again.
+  membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
   if (had != 0 && found == 0) {
     HLOG(kWarning, "node {} no longer serves with another build: this node ({}) "
          "goes on", had - 1, GetNodeId());
@@ -2539,7 +2543,8 @@ void IpcManager::AnswerPings(void *router, VoteState *vote) {
     if (idn < 0) break;
     int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
     if (n <= 1 || buf[0] != 'P') continue;
-    buf[n] = '\0';
+    // The full length, also of a message that was cut off.
+    buf[std::min<int>(n, static_cast<int>(sizeof(buf)) - 1)] = '\0';
     char *sent = nullptr;
     const u64 from = std::strtoull(buf + 1, &sent, 10);
     if (Run2RunTestPartitioned(static_cast<u32>(from), true)) continue;

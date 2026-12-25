@@ -1201,6 +1201,13 @@ class IpcManager {
   bool ForeignProtocol(u64 node_id) const {
     return protocols_.Foreign(node_id);
   }
+  /**
+   * @return whether `node_id` serves with another protocol number. One that
+   *         only starts and is about to stop is like any node that is down.
+   */
+  bool ServesForeignProtocol(u64 node_id) const {
+    return protocols_.ServesForeign(node_id);
+  }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
   void StopControlChannel();

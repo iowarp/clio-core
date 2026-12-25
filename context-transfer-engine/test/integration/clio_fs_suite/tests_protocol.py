@@ -101,6 +101,44 @@ def t_other_build_joins(ctx):
       _same(ctx, i, ctx.p(f'f{k}'), k)
 
 
+def _errors_while_down(ctx, rest, tag, secs=40):
+  """Work on `rest` for `secs`. @return what failed"""
+  bad, k, t0 = [], 0, time.time()
+  while time.time() - t0 < secs:
+    for i in rest:
+      bad += _errors(ctx, i, f'{tag}{i}_{k}', k % 12)
+    k += 1
+  return bad
+
+
+@test('other_build_restarts_at_once', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_other_build_restarts_at_once(ctx):
+  """A node is killed and starts with another build at once, before the others
+  hold it for dead. They must have no more errors than when it just stays
+  down, and go on with its stand-in."""
+  cl, n, other = ctx.cl, len(ctx.hosts), 1
+  h, rest = ctx.hosts[other], [i for i in range(n) if i != other]
+  for k in range(12):
+    ctx.ok(k % n, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
+           fsync=True)
+  cl.kill_fuse(h)
+  cl.kill_runtime(h)
+  down = _errors_while_down(ctx, rest, 'down')
+  _await_working(ctx, rest)
+  _start_node(ctx, other)
+  _await_working(ctx, range(n))
+  sizes = _start_as_other(ctx, [other])
+  wrong = _errors_while_down(ctx, rest, 'wrong')
+  ctx.metrics['errors'] = f'{len(down)} just down, {len(wrong)} wrong build'
+  ctx.check(_await_log(ctx, h, _STOPPED, sizes[other], 60),
+            'the other build does not say why it stops')
+  ctx.check(down or not wrong, f'errors only with the wrong build: {wrong[:5]}')
+  _await_working(ctx, rest)
+  _start_node(ctx, other)
+  _await_working(ctx, range(n))
+
+
 @test('two_builds_start_together', 'fault', min_nodes=2, redeploy_after=True,
       timeout=900)
 def t_two_builds_start_together(ctx):
@@ -225,6 +263,22 @@ def _refused(ctx, nodes):
   ctx.check(took < 10, f'refusing takes {took:.1f} s')
 
 
+def _open_file_refused(ctx, held):
+  """A file that node 0 opened before the builds met: a change must not be
+  reported as safe, and a read gives an error or what was written."""
+  r = ctx.call(0, 'fpread_verify', h=held, off=0, length=4096, seed=50,
+               timeout=OP_DEADLINE)
+  ctx.metrics['open_read'] = str(r.get('ret') if r.get('ok') else r.get('err'))
+  w = ctx.call(0, 'fpwrite', h=held, off=65536, length=4096, seed=51,
+               timeout=OP_DEADLINE)
+  s = ctx.call(0, 'fsync', h=held, timeout=OP_DEADLINE)
+  ctx.metrics['open_write'] = 'ok' if w.get('ok') else str(w.get('err'))
+  ctx.metrics['open_fsync'] = 'ok' if s.get('ok') else str(s.get('err'))
+  ctx.check(not (w.get('ok') and s.get('ok')),
+            'a write to an open file was reported as safe')
+  ctx.call(0, 'close', h=held, timeout=OP_DEADLINE)
+
+
 def _change(ctx, i, path):
   """@return 'ok' or the error's name of creating a file on node i"""
   r = ctx.call(i, 'write_file', path=path, size=4096, seed=3, fsync=True,
@@ -247,6 +301,8 @@ def t_two_builds_meet_while_serving(ctx):
   for k in range(12):
     ctx.ok(k % n, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
            fsync=True)
+  ctx.ok(0, 'write_file', path=ctx.p('open'), size=65536, seed=50, fsync=True)
+  held = ctx.ok(0, 'open', path=ctx.p('open'), flags='rw')
   h = ctx.hosts[other]
   cl.partition(h, rest)
   for i in rest:
@@ -264,6 +320,7 @@ def t_two_builds_meet_while_serving(ctx):
     cl.heal(x)
   time.sleep(20)
   _refused(ctx, rest)
+  _open_file_refused(ctx, held)
   for i in range(n):
     ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
                          60), f'node{i} does not report the other build')
