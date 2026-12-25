@@ -2077,13 +2077,33 @@ def _missing_or_down(ctx, i, path):
       'Host is down' in str(r['err']) else str(r['err'])
 
 
+def wrong_file(ctx, i, path, size, seed):
+  """Read a file on node i and compare it with what was written. verify_file
+  gives its verdict in its reply; the call itself only fails when the file
+  can't be read.
+  @return what is wrong with it, None when it is right"""
+  r = ctx.call(i, 'verify_file', path=path, size=size, seed=seed,
+               timeout=OP_DEADLINE)
+  if not r.get('ok'):
+    return f'node{i} {path}: {r.get("err")}'
+  if not r['ret']['ok']:
+    return f'node{i} {path}: wrong contents: {r["ret"]}'
+  return None
+
+
+def check_file(ctx, i, path, size, seed):
+  """Fail the test unless node i reads what was written to the file."""
+  wrong = wrong_file(ctx, i, path, size, seed)
+  ctx.check(wrong is None, wrong)
+
+
 def _reads_while_unchecked(ctx, home, dirs):
   """Node `home` does not know the volume's version yet: what exists is
   served, and what it does not have is "Host is down", not "no such file".
   @return how many directories said so"""
   down = 0
   for d in dirs:
-    ctx.ok(home, 'verify_file', path=f'{d}/f', size=64, seed=1)
+    check_file(ctx, home, f'{d}/f', 64, 1)
     says = _missing_or_down(ctx, home, f'{d}/none')
     ctx.check(says == 'down' or 'ENOENT' in says, f'{d}/none: {says}')
     down += says == 'down'
@@ -2342,7 +2362,7 @@ def t_emptied_before_it_knows(ctx):
       cl.agents.pop(ctx.hosts[i], None)
     for i in range(n):
       for k, p in enumerate(files):
-        ctx.ok(i, 'verify_file', path=p, size=64, seed=k)
+        check_file(ctx, i, p, 64, k)
     _create_until_ok(ctx, home, f'{ctx.dir}/after{down}', 60)
   ctx.check(unchecked > 0, 'the node always knew the version: the test '
                            'checked nothing')
@@ -2395,10 +2415,9 @@ def t_emptied_home_keeps_names(ctx):
   for i in range(n):
     old = [(f'{d}/f', k) for k, d in enumerate(dirs)]
     for p, seed in old + list(zip(tops, range(4))) + [(p, 7) for p in made]:
-      r = ctx.call(i, 'verify_file', path=p, size=64, seed=seed,
-                   timeout=OP_DEADLINE)
-      if not r.get('ok'):
-        lost.append(f'node{i} {p}: {r.get("err")}')
+      wrong = wrong_file(ctx, i, p, 64, seed)
+      if wrong is not None:
+        lost.append(wrong)
   ctx.check(not lost, f'{len(lost)} reads of {n * (len(dirs) + 4)} old and '
                       f'{n * len(made)} new files failed: {lost[:3]}')
   for p in tops + [p for p in made if os.path.dirname(p) == cl.mnt]:
@@ -2453,7 +2472,7 @@ def t_emptied_home_without_copies(ctx):
     ctx.ok(0, 'makedirs', path=d)
     _create_until_ok(ctx, 0, f'{d}/again', 30)
     for i in range(n):
-      ctx.ok(i, 'verify_file', path=f'{d}/again', size=64, seed=1)
+      check_file(ctx, i, f'{d}/again', 64, 1)
 
 
 @test('first_start_with_node_down', 'fault', min_nodes=3, redeploy_after=True,
@@ -2500,7 +2519,7 @@ def t_first_start_with_node_down(ctx):
   p = f'{cl.mnt}/{ctx.name}_f'
   _create_until_ok(ctx, 0, p, 60)
   for i in range(n):
-    ctx.ok(i, 'verify_file', path=p, size=64, seed=1)
+    check_file(ctx, i, p, 64, 1)
 
 
 @test('old_copy_stays_old', 'fault', min_nodes=3, redeploy_after=True,
@@ -2579,7 +2598,7 @@ def _older_copies_come_back(ctx, restart_owner):
         ctx.check('ENOENT' in str(r.get('err')),
                   f'node{i}: deleted {p} is back: {r}')
       else:
-        ctx.ok(i, 'verify_file', path=p, size=w[0], seed=w[1])
+        check_file(ctx, i, p, w[0], w[1])
   after = _await_no_missed(ctx, 150)
   # Files that come and go must leave nothing behind on the restarted node.
   for k in range(300):

@@ -189,6 +189,7 @@ def load_tests():
   import tests_cache  # noqa: F401
   import tests_coherence  # noqa: F401
   import tests_ids  # noqa: F401
+  import tests_newdisk  # noqa: F401
 
 
 def pbs_hosts():
