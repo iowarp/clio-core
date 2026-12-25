@@ -947,6 +947,10 @@ class Runtime : public clio::run::Container {
   /** Every other node answered the last time they were asked. */
   std::atomic<bool> peers_answered_{false};
   std::atomic<clio::run::u64> elsewhere_logged_ms_{0};
+  std::atomic<clio::run::u64> unsure_logged_ms_{0};  ///< see NoteUnsure
+  /** Whose version KeepPeerVersion stored (periodic task and Create only,
+   *  never both at a time). */
+  std::set<clio::run::u32> kept_versions_;
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
@@ -2287,6 +2291,29 @@ class Runtime : public clio::run::Container {
    * @param rc OUT 0, or ENOSPC / EIO when it could not be stored
    */
   clio::run::TaskResume MaterializeRoot(int &rc);
+  // ---- making what was not found (fs_missing.cc) ----
+  /** @return whether every other container's node is up */
+  bool AllNodesUp();
+  /**
+   * Log (rate limited) that something missing here is not made anew.
+   * @param what what is missing
+   * @param found whether another node has a copy (else: not all answered)
+   */
+  void NoteUnsure(const std::string &what, bool found);
+  /**
+   * Make sure that a directory's table exists on no node, before an empty one
+   * is made. This container must be its home and not have it.
+   * @param dir directory id
+   * @param rc OUT 0: there is none; EHOSTDOWN: not every node could be asked;
+   *     EIO: another node has a copy
+   */
+  clio::run::TaskResume ConfirmNoTable(clio::run::u64 dir, int &rc);
+  /**
+   * The same for the root directory's record.
+   * @param rc OUT 0: there is none; EHOSTDOWN: a node has one or could not be
+   *     asked (CheckVolumeFlags then tries again)
+   */
+  clio::run::TaskResume ConfirmNoRootRecord(int &rc);
   /**
    * Refuse a configuration that disagrees with the volume (the root's
    * record), on the root's home. Logs why.
@@ -2441,6 +2468,10 @@ class Runtime : public clio::run::Container {
    *  in LocalSysTag() are not read, as on the first start after an upgrade.
    *  @return true to ignore them */
   static bool IgnoreLocalSysForTest();
+  /** Test hook: with CLIO_TEST_IGNORE_EMPTIED=1 this node does not notice
+   *  that it lost its store.
+   *  @return true to ignore it */
+  static bool IgnoreEmptiedForTest();
   /** Test hook: with that variable 1 the other nodes' records are ignored
    *  too (with 2 only this node's own).
    *  @return true to ignore them */
@@ -2555,13 +2586,41 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume LoadLocalSysTags();
   /**
    * This node's log has no id reservation. If another node holds a copy of
-   * one, this node was part of the volume and lost its store: start past the
+   * one, or has this node's volume version while this node's store has none,
+   * this node was part of the volume and lost its store: start past the
    * reservation and warn that copies are missing (#1606). Nodes that are down
    * are not waited for.
-   * @param had OUT whether another node had a copy
+   * @param sys the named system tag, where earlier builds kept the version
+   * @param had OUT whether another node had a copy of the reservation
    * @param all OUT whether every other node was up and answered
    */
-  clio::run::TaskResume CheckEmptied(bool *had, bool *all);
+  clio::run::TaskResume CheckEmptied(clio::cte::core::TagId sys, bool *had,
+                                     bool *all);
+  /** Note in this node's log, and say, that it lost its store. */
+  clio::run::TaskResume MarkEmptied();
+  /**
+   * Whether this container's own store has its volume version.
+   * @param sys the named system tag (null: only LocalSysTag() is read)
+   * @param has OUT whether it was found
+   * @param read OUT false when a read failed: not found then means nothing
+   */
+  clio::run::TaskResume HasOwnVersion(clio::cte::core::TagId sys, bool *has,
+                                      bool *read);
+  /**
+   * Keep another container's version here, once per run. Any node can then
+   * tell that container that it was part of the volume, not only the one with
+   * its copies (#1745).
+   * @param c the container
+   * @param rec its version record
+   */
+  clio::run::TaskResume KeepPeerVersion(clio::run::u32 c,
+                                        const std::string &rec);
+  /** @return the key of container `c`'s volume version */
+  static std::string VolumeKey(clio::run::u32 c);
+  /** @return the key under which other containers keep container `c`'s
+   *  version. Not VolumeKey: a copy of it sent to an emptied container `c`
+   *  would look like its own record and hide the loss. */
+  static std::string SeenKey(clio::run::u32 c);
   /** @return whether something missing here may still be on a node that is
    *  down: this node lost its store, and not every other node has answered
    *  since it was last up. */

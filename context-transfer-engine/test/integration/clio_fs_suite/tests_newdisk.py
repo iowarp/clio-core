@@ -11,8 +11,10 @@ import time
 
 from cluster import sh
 from suite import test
-from tests_fault import (OP_DEADLINE, _await_log, _bring_back, _down_and_dead,
-                         _log_size, _take_down, inode_home, wrong_file)
+from tests_fault import (OP_DEADLINE, _await_log, _bring_back,
+                         _create_until_ok, _down_and_dead, _log_size,
+                         _take_down, inode_home, wrong_file)
+from tests_replace import _blob_op, blob_hash, tag_of_ino
 
 HOME, HOLDER, VIA = 1, 2, 0  # the emptied node, its copies' node, a third
 DIRS = 48
@@ -135,12 +137,13 @@ def _compare(ctx, names, data, xattrs, big, made):
   return bad
 
 
-def _new_disk(ctx, steps=(), restart=False):
+def _new_disk(ctx, steps=(), restart=False, env=None):
   """Body of the tests below. `steps`: what is done on the node with the new
   disk while all nodes are up. `restart`: it is restarted while the node with
-  the copies is down."""
+  the copies is down. `env`: set for the daemons from the new disk on."""
   mnt = ctx.cl.mnt
   names, data, xattrs, big = _build(ctx)
+  ctx.cl.extra_env.update(env or {})
   _replace_disk(ctx)
   if 'tree' in steps:
     _run_on_home(ctx, 'tree', f'find {mnt} -ls > /dev/null')
@@ -203,3 +206,94 @@ def t_new_disk_tree_read(ctx):
   """The same, and every file and extended attribute is read as well. The
   metrics say how much of their contents came back (#1745)."""
   _new_disk(ctx, steps=('tree', 'contents', 'xattrs'))
+
+
+@test('new_disk_not_noticed', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=3600, needs_replication=True)
+def t_new_disk_not_noticed(ctx):
+  """As new_disk_names_stay, but the node does not notice that it lost its
+  store (test hook). It must not make empty tables over the good copies even
+  then (#1745)."""
+  env = {'CLIO_TEST_IGNORE_EMPTIED': '1'}
+  size = _log_size(ctx, ctx.hosts[HOME])
+  try:
+    _new_disk(ctx, env=env)
+  finally:
+    for k in env:
+      ctx.cl.extra_env.pop(k, None)
+  ctx.check(not _await_log(ctx, ctx.hosts[HOME],
+                           r'came back with an empty store', size, 1),
+            'the test hook did not work: checks nothing')
+
+
+@test('directory_without_table', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_directory_without_table(ctx):
+  """A crash inside rmdir leaves a name whose table is gone. While a node is
+  down nobody can know that there is no copy, so using the directory fails.
+  Once all nodes are up it is an empty directory again and can be removed
+  (#1745)."""
+  n, mine = len(ctx.hosts), []
+  for k in range(64):
+    d = f'{ctx.dir}/r{k}'
+    ctx.ok(VIA, 'mkdir', path=d)
+    tag = tag_of_ino(ctx.ok(VIA, 'stat', path=d)['ino'])
+    if blob_hash(tag[0], tag[1], 'd.0') % n == HOME:
+      mine.append((d, tag))
+  ctx.check(len(mine) >= 2, 'no table is homed on the node: checks nothing')
+  _take_down(ctx, HOME)  # so that no table is in its memory
+  _bring_back(ctx, HOME)
+  for _, tag in mine:
+    _blob_op(ctx, HOME, tag, 'd.0', 'delete')
+  _down_and_dead(ctx, VIA, seen_by=HOME)
+  with_node_down = {}
+  for d, _ in mine:
+    r = ctx.call(HOLDER, 'stat', path=d, timeout=OP_DEADLINE)
+    e = 'ok' if r.get('ok') else str(r.get('err'))[:20]
+    with_node_down[e] = with_node_down.get(e, 0) + 1
+  ctx.metrics['with_node_down'] = str(with_node_down)
+  _bring_back(ctx, VIA)
+  time.sleep(20)
+  for d, _ in mine:
+    ls = ctx.ok(HOLDER, 'listdir', path=d)
+    ctx.check(ls == [], f'{d} is not empty: {ls}')
+    ctx.ok(HOLDER, 'rmdir', path=d)
+    for i in range(n):
+      ctx.err(i, 'stat', 'ENOENT', path=d)
+  ctx.check(set(with_node_down) == {'EHOSTDOWN: [Errno 11'},
+            f'with a node down: {with_node_down}')
+
+
+@test('new_node_is_not_emptied', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_new_node_is_not_emptied(ctx):
+  """A node starts for the first time half a minute after the others of a new
+  volume. It must not take itself for one that lost its store, and files can
+  be made on it, also when another node goes down right after (#1745)."""
+  cl, h = ctx.cl, ctx.hosts[HOME]
+  for x in ctx.hosts:
+    cl.kill_fuse(x)
+    cl.kill_runtime(x)
+  for x in ctx.hosts:
+    cl.wipe(x)
+    cl.agents.pop(x, None)
+  size = _log_size(ctx, h)
+  for x in ctx.hosts:
+    if x != h:
+      cl.start_runtime(x, fresh=True)
+  time.sleep(30)
+  cl.start_runtime(h, fresh=True)
+  for x in ctx.hosts:
+    ctx.check(cl.runtime_up(x) is True, f'{x} did not start')
+  for x in ctx.hosts:
+    ctx.check(cl.mount(x) is True, f'{x}: mount failed')
+  _create_until_ok(ctx, HOME, f'{cl.mnt}/{ctx.name}_f', 60)
+  ctx.check(not _await_log(ctx, h, r'came back with an empty store', size, 1),
+            'a new node takes itself for one that lost its store')
+  _down_and_dead(ctx, HOLDER, seen_by=HOME)
+  for k in range(16):
+    d = f'{cl.mnt}/{ctx.name}_d{k}'
+    ctx.ok(HOME, 'mkdir', path=d, timeout=OP_DEADLINE)
+    ctx.ok(HOME, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True,
+           timeout=OP_DEADLINE)
+  _bring_back(ctx, HOLDER)

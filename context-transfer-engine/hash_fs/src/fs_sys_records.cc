@@ -201,26 +201,40 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckEmptied(bool *had, bool *all) {
+clio::run::TaskResume Runtime::CheckEmptied(clio::cte::core::TagId sys,
+                                            bool *had, bool *all) {
   CLIO_TASK_BODY_BEGIN
   *had = false;
   *all = false;
+  bool known = false;  // another node has this one's volume version
   {
-    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> asked;
+    // Both records: a node that never created anything has no reservation
+    // (#1745). Its version is only a sign if this store does not have it: on
+    // a first start this container may have written it a moment ago.
+    bool own = false, read = false;
+    CLIO_CO_AWAIT(HasOwnVersion(sys, &own, &read));
+    if (!own && !read) CLIO_CO_RETURN;  // not all: it is tried again
+    std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> ids, vers;
     const clio::run::u32 n = NumContainers();
+    const std::string ids_key = IdsKey(container_id_);
+    const std::string ver_key = VolumeKey(container_id_);
+    const std::string seen_key = SeenKey(container_id_);
     for (clio::run::u32 c = 0; c < n; ++c) {
       if (c == container_id_ ||
           !clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
         continue;
       }
-      asked.push_back(cte_.AsyncTagGetXattr(
-          LocalSysTag(), IdsKey(container_id_),
-          clio::run::PoolQuery::DirectId(
-              static_cast<clio::run::ContainerId>(c))));
+      const auto where = clio::run::PoolQuery::DirectId(
+          static_cast<clio::run::ContainerId>(c));
+      ids.push_back(cte_.AsyncTagGetXattr(LocalSysTag(), ids_key, where));
+      if (own || IgnorePeerSysForTest()) continue;
+      vers.push_back(cte_.AsyncTagGetXattr(LocalSysTag(), seen_key, where));
+      vers.push_back(cte_.AsyncTagGetXattr(LocalSysTag(), ver_key, where));
+      // Earlier builds kept it under the named tag only.
+      vers.push_back(cte_.AsyncTagGetXattr(sys, ver_key, where));
     }
-    bool emptied = false;
-    bool answered = asked.size() + 1 >= n;
-    for (auto &x : asked) {
+    bool answered = ids.size() + 1 >= n;
+    for (auto &x : ids) {
       CLIO_CO_AWAIT(x);
       answered = answered && x->GetReturnCode() == 0;
       if (x->GetReturnCode() != 0 || !x->found_) continue;
@@ -229,33 +243,47 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had, bool *all) {
       clio::run::u32 hi = 0;
       if (!d.U32(&hi)) continue;
       RaiseReserved(hi);
-      emptied = true;
+      *had = true;
     }
-    *had = emptied;
+    for (auto &x : vers) {
+      CLIO_CO_AWAIT(x);
+      answered = answered && x->GetReturnCode() == 0;
+      known = known || (x->GetReturnCode() == 0 && x->found_ != 0);
+    }
     *all = answered;
-    if (emptied) {
-      came_back_empty_.store(true);
-      const std::string key = EmptiedKey(container_id_), mark = "1";
-      auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, mark, 0,
-                                     clio::run::PoolQuery::Local());
-      CLIO_CO_AWAIT(p);
-      if (p->GetReturnCode() != 0) {
-        NoteSysFailure("a place for the note that this node lost its store",
-                       static_cast<int>(p->GetReturnCode()));
-      }
-      HLOG(kError, "filesystem: container {} came back with an empty store, "
-           "but was part of this volume before. The copies it held of other "
-           "nodes' data are gone and are only made again as that data is "
-           "written: until then, losing another node can lose data (#1606). "
-           "Of its own data, what no other node has a copy of is lost: once "
-           "all nodes are up, such files give \"No such file\"; remove their "
-           "names and restore them from elsewhere{}",
-           container_id_,
-           is_restart_ ? "" : ". It was started with --fresh, so its own "
-                              "data is not fetched back from its copies "
-                              "either; start it without --fresh");
+  }
+  if ((*had || known) && !came_back_empty_.load() &&
+      !IgnoreEmptiedForTest()) {
+    CLIO_CO_AWAIT(MarkEmptied());
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::MarkEmptied() {
+  CLIO_TASK_BODY_BEGIN
+  came_back_empty_.store(true);
+  {
+    const std::string key = EmptiedKey(container_id_), mark = "1";
+    auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, mark, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(p);
+    if (p->GetReturnCode() != 0) {
+      NoteSysFailure("a place for the note that this node lost its store",
+                     static_cast<int>(p->GetReturnCode()));
     }
   }
+  HLOG(kError, "filesystem: container {} came back with an empty store, but "
+       "was part of this volume before. The copies it held of other nodes' "
+       "data are gone and are only made again as that data is written: until "
+       "then, losing another node can lose data (#1606). Of its own data, "
+       "what no other node has a copy of is lost: once all nodes are up, such "
+       "files give \"No such file\"; remove their names and restore them "
+       "from elsewhere{}",
+       container_id_,
+       is_restart_ ? "" : ". It was started with --fresh, so its own data is "
+                          "not fetched back from its copies either; start it "
+                          "without --fresh");
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -267,7 +295,7 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
   bool found = false;
   if (!local_ids_found_.load()) {
     bool all = false;
-    CLIO_CO_AWAIT(CheckEmptied(&found, &all));
+    CLIO_CO_AWAIT(CheckEmptied(sys, &found, &all));
     VersionRead own = VersionRead::kNone;
     if (!found && !own_version_found_.load()) {
       CLIO_CO_AWAIT(ReadOwnVersion(sys, &own));  // an earlier build's record
@@ -278,7 +306,7 @@ clio::run::TaskResume Runtime::LoadSharedReservation(
       // second for the first would repeat ids and call files missing that
       // still have a copy (#1745).
       if (!all || own == VersionRead::kFailed) CLIO_CO_RETURN;
-      if (peers_know_volume_.load()) {
+      if (peers_know_volume_.load() && !came_back_empty_.load()) {
         HLOG(kWarning, "filesystem: container {} has an empty store, but the "
              "volume exists. If this is not its first start, it lost its "
              "disk, and what no other node has a copy of is lost: such files "

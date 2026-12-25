@@ -1211,6 +1211,15 @@ static constexpr int kAllReplicas = -1;
 static constexpr int kCacheReplica = -2;
 
 /**
+ * GetBlobSizeTask::replica_ value asking whether any OTHER node's store has a
+ * copy of the blob. The replication module answers it: 0 when one has, 1 (no
+ * such blob) only when every other node was up and said that it has none, any
+ * other code when that is not known. Without that module there are no copies,
+ * and the core answers 1 as for any absent replica.
+ */
+static constexpr int kAnyNodeCopy = -3;
+
+/**
  * RegisterReplicaContainerTask (issue #886, Method::kRegisterReplicaContainer)
  * — tell the blob's OWNER container that `node_id_` holds a cached or
  * replicated copy of the blob. Routed like any blob op (Dynamic → the owner

@@ -1278,7 +1278,8 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
       // "/" exists by definition: its home creates its record on first use,
       // and with it the volume's flags.
       int mrc = 0;
-      CLIO_CO_AWAIT(MaterializeRoot(mrc));
+      CLIO_CO_AWAIT(ConfirmNoRootRecord(mrc));
+      if (mrc == 0) CLIO_CO_AWAIT(MaterializeRoot(mrc));
       if (mrc != 0 && err != nullptr) *err = mrc;
       CLIO_CO_RETURN;
     }

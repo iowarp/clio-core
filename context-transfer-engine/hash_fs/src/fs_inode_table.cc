@@ -755,14 +755,15 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   slot->blob_end_ = log.valid_bytes_;
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
-    // use (its inode record is materialized by its own home, EnsureInode).
-    // Never when its entries may be on a node that is down: that is not
-    // ENOENT (MissingRecordErrno).
-    slot->blk_.dir_ = dir;
-    slot->blk_.version_ = 1;
-    slot->blk_.mtime_ = NowNs();
-    slot->persist_dirty_ = true;
-    lrc = 0;
+    // use (its inode record is materialized by its own home, EnsureInode),
+    // but only once every node says that it has no copy of one (#1745).
+    CLIO_CO_AWAIT(ConfirmNoTable(dir, lrc));
+    if (lrc == 0) {
+      slot->blk_.dir_ = dir;
+      slot->blk_.version_ = 1;
+      slot->blk_.mtime_ = NowNs();
+      slot->persist_dirty_ = true;
+    }
   }
   slot->home_ = true;
   slot->durable_version_ = slot->persist_dirty_ ? 0 : slot->blk_.version_;
@@ -2361,6 +2362,12 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
     int lrc = 0;
     CLIO_CO_AWAIT(LoadBlock(req.dir_id_, 0, have, lrc));
     if (lrc != ENOENT) {
+      resp.rc_ = static_cast<clio::run::u32>(lrc);
+      CLIO_CO_RETURN;
+    }
+    // Missing here is not enough: this node may have lost its store (#1745).
+    CLIO_CO_AWAIT(ConfirmNoTable(req.dir_id_, lrc));
+    if (lrc != 0) {
       resp.rc_ = static_cast<clio::run::u32>(lrc);
       CLIO_CO_RETURN;
     }

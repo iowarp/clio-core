@@ -437,6 +437,10 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
     FsResp cr;
     CLIO_CO_AWAIT(CallShard(BlockHome(e.id_, 0), kTableCreate, r, cr));
     CLIO_CO_AWAIT(StatDir(e.id_, resp));
+    // Not made, and why: the name exists, so this is not "no such file".
+    if (resp.rc_ == ENOENT && cr.rc_ != 0 && cr.rc_ != kFsRedirect) {
+      resp.rc_ = cr.rc_;
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
