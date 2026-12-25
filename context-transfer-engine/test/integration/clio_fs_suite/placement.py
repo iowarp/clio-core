@@ -51,6 +51,14 @@ def blob_hash(major, minor, name):
   return h & M32
 
 
+def root_inode_home(n):
+  """Container that homes the inode of "/" in hash_fs (FsMix64 of its tag)."""
+  x = (((0x3FFFFFFF << 32) | 1) + 0x9E3779B97F4A7C15) & M64
+  x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & M64
+  x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & M64
+  return ((x ^ (x >> 31)) & M32) % n
+
+
 def tag_of_ino(ino):
   """clio-fs reports a file's tag id as its inode: major << 32 | minor."""
   return ino >> 32, ino & M32

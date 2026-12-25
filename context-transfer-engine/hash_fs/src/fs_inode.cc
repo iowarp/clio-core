@@ -230,6 +230,25 @@ bool Runtime::CreateHeld(const char *at) {
   return (in >> point) && point == at;
 }
 
+clio::run::TaskResume Runtime::HoldRootForTest(const char *at) {
+  CLIO_TASK_BODY_BEGIN
+  static const char *path = std::getenv("CLIO_TEST_ROOT_HOLD_FILE");
+  if (path == nullptr || *path == '\0') CLIO_CO_RETURN;
+  for (bool said = false;; said = true) {
+    {
+      std::ifstream in(path);
+      std::string point;
+      if (!(in >> point) || point != at) CLIO_CO_RETURN;
+    }
+    if (!said) {
+      HLOG(kWarning, "test hook: the search for \"/\" is held at '{}'", at);
+    }
+    CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::CheckSameCreate(const Inode &ino,
                                                std::string *rec, int &rc) {
   CLIO_TASK_BODY_BEGIN
@@ -1374,6 +1393,8 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_BEGIN
   *verified = true;
   const int before = MissingRecordErrno(0);
+  auto *ipc = CLIO_IPC;
+  const clio::run::u64 epoch = ipc->GetMembershipEpoch();
   CLIO_CO_AWAIT(
       RecLoadAt(packed, clio::run::PoolQuery::Local(), rec, found, rc));
   if (rc != 0) {
@@ -1383,6 +1404,12 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
   // An inode this container evicted cleanly in this membership epoch: no
   // other container served it since.
   if (NumContainers() <= 1 || OrdinaryInodeReload(packed)) CLIO_CO_RETURN;
+  const bool root = packed == FsPack(FsRootId());
+  if (root && !*found && !create_done_.load()) {
+    // Other nodes may not have this pool yet: asked once Create is done.
+    rc = EHOSTDOWN;
+    CLIO_CO_RETURN;
+  }
   // While this node was down (or cut off) another served the inode and
   // stored every record it wrote -- creates included -- in ITS core:
   // replication copies tag xattrs to successors but never hands them back.
@@ -1399,11 +1426,13 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     // mount must not depend on every node having started. Only until they
     // answer (kUnverified), and never as the base of a change.
     // Nor is "/" created anew before all of them said they have none.
-    const bool root = packed == FsPack(FsRootId());
     const bool root_read = root && !change && *found;
+    // One that is missing is looked for again, so each try can be short.
     const clio::run::u64 limit_ms =
-        root_read ? kRootRecordWaitMs : kPeerAnswerWaitMs;
+        root_read || (root && !*found) ? kRootRecordWaitMs : kPeerAnswerWaitMs;
+    if (root && !*found) CLIO_CO_AWAIT(HoldRootForTest("ask"));
     CLIO_CO_AWAIT(FetchPeerRecord(packed, limit_ms, &theirs, &from, ok));
+    if (root && !*found) CLIO_CO_AWAIT(HoldRootForTest("answer"));
     if (!ok && root_read) {
       *verified = false;
     } else if (!ok) {
@@ -1412,7 +1441,16 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
       rc = root && !*found ? EHOSTDOWN : EIO;
       CLIO_CO_RETURN;
     }
-    if (!theirs.empty() && !*found && MissingRecordErrno(before) != ENOENT) {
+    // The home of "/" always had its record, unless the volume is new: it lost
+    // its store even if it does not know (#1745). A node that was down at any
+    // time since the epoch was read may not have been asked, even if it is
+    // back.
+    const bool lost = came_back_empty_.load() ||
+                      (root && InodeHome(packed) == container_id_);
+    const bool some_down =
+        !AllNodesUp() || epoch != ipc->GetMembershipEpoch();
+    if (!theirs.empty() && !*found &&
+        ((lost && some_down) || MissingRecordErrno(before) != ENOENT)) {
       // This store may have been lost, and a node is down. What another node
       // has from an earlier outage may be older than what the one that is
       // down has, and must not be served or changed as if it were the newest.
@@ -1798,7 +1836,7 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(
       // "/" exists by definition: its home creates its record on first use,
       // and with it the volume's flags.
       int mrc = 0;
-      CLIO_CO_AWAIT(MaterializeRoot(mrc));
+      CLIO_CO_AWAIT(MakeRootRecord(mrc));
       if (mrc != 0 && err != nullptr) *err = mrc;
       if (mrc == 0) *held = FindInode(packed);
       CLIO_CO_RETURN;

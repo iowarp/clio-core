@@ -1023,4 +1023,53 @@ TEST_CASE("cfs persistent config: a newer format is refused, not overwritten",
   fs::remove_all(work);
 }
 
+/**
+ * What a kill or a power loss leaves behind a log's last good record is not
+ * damage: it must not leave the note that makes hash_fs distrust this store
+ * (#1745). A snapshot that ends inside an entry must.
+ */
+TEST_CASE("cfs persistent config: a torn last record is not noted as damage",
+          "[cfs][persist][damaged]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kExpectUnsyncedEnv, "0", 1);
+  const fs::path note = work / "cte_metadata_log.damaged";
+  RestartOnce(work, "torn_first", "", "write");
+  REQUIRE_FALSE(fs::exists(note));
+  // Behind the last record of every shard: zeros, half a record, garbage.
+  const std::string tails[] = {std::string(64, '\0'), std::string(),
+                               std::string(100, '\x5a')};
+  for (const std::string &tail : tails) {
+    size_t shards = 0;
+    for (const char *kind : {".blob.", ".tag."}) {
+      for (int i = 0;; ++i) {
+        const fs::path wal =
+            work / ("cte_metadata_log" + std::string(kind) + std::to_string(i));
+        if (!fs::exists(wal)) break;
+        const std::string was = Bytes(wal);
+        ++shards;
+        // Without a tail: the first 11 bytes of a record (type, part of seq).
+        PutBytes(wal, was + (tail.empty() ? was.substr(4, 11) : tail));
+      }
+    }
+    REQUIRE(shards > 0);
+    RestartOnce(work, "torn_tail", "", "verify");
+    REQUIRE_FALSE(fs::exists(note));
+  }
+  const fs::path snap = work / "cte_metadata_log";
+  // Type 5 (a tag) with a name longer than the file.
+  PutBytes(snap, Bytes(snap) + std::string("\x05\xff\xff\xff\x7f", 5));
+  RestartOnce(work, "snapshot_cut", "", "verify");
+  REQUIRE(fs::exists(note));
+  RestartOnce(work, "noted_before", "", "verify");
+  REQUIRE(fs::exists(note));  // the next snapshot does not make up for it
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
+
 SIMPLE_TEST_MAIN()
