@@ -137,21 +137,6 @@ void Runtime::OpenOwnerLog() {
        "older copies for", n);
 }
 
-void Runtime::OpenMissedLog() {
-  if (config_.handoff_log_path_.empty()) return;
-  const std::string path = config_.handoff_log_path_ + "." +
-                           std::to_string(container_id_) + ".missed";
-  if (!missed_.Open(path, is_restart_)) {
-    HLOG(kError, "replication: cannot use {}; after a restart of this node "
-         "deleted data may come back from a copy that missed the delete",
-         path);
-  }
-  if (is_restart_) {
-    HLOG(kInfo, "replication: {} blob(s) have copies that missed a change",
-         missed_.Size());
-  }
-}
-
 bool Runtime::LogOwnerChange(const std::string &key, SteadyNs at,
                              const std::vector<ChangeId> &voided) {
   if (owner_log_.Append(kOwnerChange, EncodeOwnerChange(key, at, voided))) {
@@ -453,6 +438,7 @@ clio::run::TaskResume Runtime::HandoffPush(
     const clio::run::u32 rc = d->GetReturnCode();
     task->SetReturnCode(rc == 1 ? 0 : rc);  // 1: there was no such blob
     if (rc <= 1) {
+      missed_.Settle(tag, name);
       CLIO_CO_AWAIT(MirrorDelete(tag, name, task->Id().Container()));
     }
   } else if (task->op_ == HandoffPushTask::kTruncate) {

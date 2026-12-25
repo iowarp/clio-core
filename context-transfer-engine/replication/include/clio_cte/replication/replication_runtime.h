@@ -345,6 +345,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param name the blob's name */
   bool CopyMissedChange(const TagId &tag, const std::string &name);
 
+  /** A blob owned here whose bytes this node lost with its store while the
+   *  copy is known to be older (MissedList::Unknown): fetch it from a copy
+   *  that missed nothing, if there is one.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param unknown set to whether nobody has the current bytes: reading or
+   *         changing a part of the blob must fail */
+  clio::run::TaskResume CheckUnknown(const TagId &tag, const std::string &name,
+                                     bool *unknown);
+
   /** List the copies of a blob owned here as having missed a change.
    *  @param tag the blob's tag
    *  @param name the blob's name
@@ -587,8 +597,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                       clio::run::u32 holder, bool &ok);
   /** Send every returned holder the xattrs it missed (HandoffSweep). */
   clio::run::TaskResume ReMirrorXattrs();
+  /** How much ReMirror() has to copy. A primary that was dropped or lost
+   *  bytes in a restart is refilled from this node's replicas first.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param size its bytes; 0 when it is deleted or cut to nothing
+   *  @param ok false when that can't be told, or bytes of it are lost */
+  clio::run::TaskResume SizeToMirror(const TagId &tag, const std::string &name,
+                                     clio::run::u64 *size, bool *ok);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
-   *  @param ok true when copied (or the blob is gone) */
+   *  @param ok true when copied (or the blob is gone). False also when this
+   *         owner lost bytes of it: the copy then stays listed as older */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,
                                  clio::run::u32 holder, bool &ok);
   /** False on a restarted container until its hand-back pull finished:
@@ -719,8 +738,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Open the owner log; on a restart, replay it. */
   void OpenOwnerLog();
   /** Open the list of changes copy holders missed (missed_). A restarted
-   *  container takes it over, a fresh one discards it. */
-  void OpenMissedLog();
+   *  container takes it over, a fresh one discards it.
+   *  @param rc 0, or why this node must not start: its core can't tell which
+   *         store it has */
+  clio::run::TaskResume OpenMissedLog(clio::run::u32 *rc);
+  /** Read the id of this node's core store; a store without one gets one.
+   *  @param id the id
+   *  @param rc 0 or the return code of what failed */
+  clio::run::TaskResume ReadStoreId(clio::run::u64 *id, clio::run::u32 *rc);
   /** Peers that may hold this owner dead, or did, can have taken changes:
    *  keep logging until each has said it owes nothing (owed_->mu_ held). */
   void NoteUnreachableLocked(const std::vector<clio::run::u32> &peers);

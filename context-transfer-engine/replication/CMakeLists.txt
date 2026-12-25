@@ -15,6 +15,7 @@ add_clio_module_runtime(
     src/replication_changes.cc
     src/owed_blobs.cc
     src/missed_list.cc
+    src/replication_missed.cc
     src/autogen/replication_lib_exec.cc
 )
 

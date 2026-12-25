@@ -109,6 +109,12 @@ has a copy. Its log names the nodes that are down.
 - **One is gone for good:** start a replacement for it under the same address,
   with an empty disk. What only the two lost disks held is lost.
 
+If `handoff_log_path` is on another disk that survived, the node still knows
+which copies missed a change while their node was down. Nobody has the current
+bytes of those, so reading them fails with an I/O error until they are replaced
+or deleted; the log says how many there are. To accept the older copies, stop
+the node, remove `<handoff_log_path>.<container>.missed` and start it again.
+
 Without second copies, what was on the lost disk is gone. Such files give "No
 such file"; remove their names and restore them from elsewhere. If the disk
 held `/`, all names in `/` are gone, and with them the way to files on other

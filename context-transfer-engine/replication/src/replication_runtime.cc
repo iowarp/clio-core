@@ -55,7 +55,12 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (NumContainers() > 1) {
     OpenHandoffLog();
     OpenOwnerLog();
-    OpenMissedLog();
+    clio::run::u32 store_rc = 0;
+    CLIO_CO_AWAIT(OpenMissedLog(&store_rc));
+    if (store_rc != 0) {
+      fields->return_code_ = store_rc;
+      CLIO_CO_RETURN;
+    }
     if (handoff_log_.Newer() || owner_log_.Newer() || missed_.Newer()) {
       fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
       CLIO_CO_RETURN;
@@ -791,6 +796,16 @@ clio::run::TaskResume Runtime::GetBlob(
       CLIO_CO_RETURN;
     }
   }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   {
     auto *cte = GetCoreClient();
     std::string blob_name = task->blob_name_.str();
@@ -1129,7 +1144,9 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   const clio::run::u64 round = compare_.Begin(key);
   if (round == 0) CLIO_CO_RETURN;  // compared since the restart
   // Asked after Begin(): a change that ended before is on the list by now.
-  if (CopyMissedChange(tag_id, blob_name)) {
+  // Then this owner is the current one, unless it lost its store.
+  const bool unknown = missed_.Unknown(tag_id, blob_name);
+  if (!unknown && CopyMissedChange(tag_id, blob_name)) {
     compare_.End(key, round, false);
     CLIO_CO_RETURN;
   }
@@ -1146,6 +1163,7 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
+    if (unknown && missed_.Has(c, tag_id, blob_name)) continue;
     if (!ContainerAlive(c)) {
       answered = false;
       continue;
@@ -1189,6 +1207,10 @@ std::unique_ptr<CompareStates::Hold[]> Runtime::NoteBatchChange(
     if (!batch.RecordValid(d)) continue;
     const auto &desc = batch.descs_[d];
     const bool drops = (desc.flags_ & clio::cte::core::kCtePutReplace) != 0;
+    // Before it happens, as PutBlob() does.
+    if (drops && OwnerOf(desc.tag_id_, desc.blob_name_) == container_id_) {
+      NoteCopiesMissed(desc.tag_id_, desc.blob_name_, container_id_, true);
+    }
     NoteCompareChange(desc.tag_id_, desc.blob_name_,
                       drops ? &holds[d] : nullptr);
   }
@@ -1221,6 +1243,16 @@ clio::run::TaskResume Runtime::GetBlobSize(
                             nullptr,
                             &lost));
     if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
       CLIO_CO_RETURN;
     }
