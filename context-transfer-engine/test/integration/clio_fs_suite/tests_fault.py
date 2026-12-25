@@ -2345,10 +2345,12 @@ def _held_dead_and_back(ctx, v, meanwhile=None):
   though it runs, then they hear from it again; returns once `v` has been told
   and has dropped what it holds as a home. (All of them: where any other node
   still hears it, too few may miss it for a stand-in to take over.)
-  meanwhile() is called while they hold it dead."""
+  meanwhile() is called while they hold it dead.
+  @return when they could reach each other again (time.time())"""
   vh = ctx.hosts[v]
   mark = _log_size(ctx, vh)
   _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) - 1)), meanwhile)
+  healed = time.time()
   # The home looks for the notice when it next loads a directory block.
   told, t0 = False, time.time()
   while not told and time.time() - t0 < 120:
@@ -2360,6 +2362,24 @@ def _held_dead_and_back(ctx, v, meanwhile=None):
     f.seek(mark)
     ctx.note(re.search(r'dropped \d+ home [^\x1b\n]*', f.read().decode(
         errors='replace'))[0])
+  return healed
+
+
+def _fsync_after_return(ctx, v, path, healed, limit=10):
+  """fsync `path` on node v, which was cut off from the others until
+  `healed`. Until v has withdrawn its own verdicts on them, an fsync may
+  report EIO although nothing is lost (#1764): accepted once, and only within
+  `limit` seconds of `healed`. The next one must succeed."""
+  after = time.time() - healed
+  r = ctx.ok(v, 'sh', cmd=f'LC_ALL=C sync {path}')
+  if r['rc'] == 0:
+    return
+  ctx.check(after < limit and 'error syncing' in r['err'] and
+            'Input/output error' in r['err'],
+            f'fsync of {path}, {after:.1f} s after the return: {r}')
+  ctx.note(f'fsync of {path} gave EIO {after:.1f} s after the return (#1764)')
+  r = ctx.ok(v, 'sh', cmd=f'LC_ALL=C sync {path}')
+  ctx.check(r['rc'] == 0, f'second fsync of {path}: {r}')
 
 
 @test('truncate_over_false_death', 'fault', min_nodes=3, redeploy_after=True,
@@ -2393,13 +2413,13 @@ def t_truncate_over_false_death(ctx):
     time.sleep(3)
     early = ctx.ok(v, 'sh', cmd=f'ls {done}.*')
     ctx.check(early['rc'] != 0, f'a truncate was not held: {early}')
-    _held_dead_and_back(ctx, v)
+    healed = _held_dead_and_back(ctx, v)
   finally:
     ctx.cl.hold_creates(vh, None)
   for k, p in enumerate(files):
     rc = _sh_until(ctx, v, f'cat {done}.{k}', f'truncate of {p}')
     ctx.check(rc == '0', f'truncate of {p} failed: {rc}')
-    ctx.check(ctx.ok(v, 'sh', cmd=f'sync {p}')['rc'] == 0, f'fsync of {p}')
+    _fsync_after_return(ctx, v, p, healed)
   home = {p: ctx.ok(v, 'stat', path=p)['size'] for p in files}
 
   def contents(i, hole=True):  # cut off, or made longer by a hole
