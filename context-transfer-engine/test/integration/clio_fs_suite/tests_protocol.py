@@ -11,6 +11,9 @@ from tests_replcache import _start_node
 
 _OTHER = '9999'
 _STOPPED = r'this node \(\d+\) does not start'
+# A change in a directory that the foreign node owns fails when the directory
+# is looked up, before the check that gives EPROTO.
+_REFUSED = {'EPROTO', 'EIO', 'EHOSTDOWN'}
 
 
 @contextlib.contextmanager
@@ -116,7 +119,8 @@ def t_two_builds_start_together(ctx):
       timeout=600)
 def t_client_of_other_build(ctx):
   """A mount from another build must refuse to start, at once and with the
-  reason, and leave the runtime as it was."""
+  reason, and leave the runtime as it was. One from before the number can't
+  tell: the runtime does not answer it, says why, and it never mounts."""
   cl, h = ctx.cl, ctx.hosts[0]
   ctx.ok(0, 'write_file', path=ctx.p('f'), size=65536, seed=1, fsync=True)
   pid = cl.runtime_pid(h)
@@ -125,16 +129,25 @@ def t_client_of_other_build(ctx):
   log = cl.log_path(h, 'fuse')
   with open(log, 'rb') as f:
     size = len(f.read())
+  rt_size = _log_size(ctx, h)
   t0 = time.time()
   with _other_build(cl):
     cl._launch_fuse(h)
   while cl.fuse_pid(h) and time.time() - t0 < 60:
     time.sleep(0.2)
-  ctx.metrics['refused_after_s'] = round(time.time() - t0, 1)
-  ctx.check(time.time() - t0 < 10, 'the daemon does not stop at once')
-  with open(log, errors='replace') as f:
-    f.seek(size)
-    ctx.check('runs another build' in f.read(), 'it does not say why')
+  if cl.fuse_pid(h) and os.environ.get('CLIO_SUITE_OTHER_BIN'):
+    ctx.check(_await_log(ctx, h, r'from a client that runs another build',
+                         rt_size, 1), 'the runtime does not say why')
+    with open(log, errors='replace') as f:
+      f.seek(size)
+      ctx.check('backend hash' not in f.read(), 'the old build mounted')
+    cl.kill_fuse(h)
+  else:
+    ctx.metrics['refused_after_s'] = round(time.time() - t0, 1)
+    ctx.check(time.time() - t0 < 10, 'the daemon does not stop at once')
+    with open(log, errors='replace') as f:
+      f.seek(size)
+      ctx.check('runs another build' in f.read(), 'it does not say why')
   ctx.check(cl.runtime_pid(h) == pid, 'the runtime did not survive')
   ctx.check(cl.mount(h) is True, 'the right build does not mount')
   _same(ctx, 0, ctx.p('f'), 1)
@@ -193,7 +206,7 @@ def t_two_builds_meet_while_serving(ctx):
   time.sleep(20)
   got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
   ctx.metrics['changes'] = str(got)
-  ctx.check(set(got.values()) == {'EPROTO'},
+  ctx.check(set(got.values()) <= _REFUSED,
             f'changes while two builds serve the volume: {got}')
   for i in range(n):
     ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
@@ -232,7 +245,7 @@ def t_build_without_number_joins(ctx):
   got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
   ctx.metrics['changes'] = str(got)
   ctx.metrics['other_still_up'] = not _gone(ctx, other, 1)
-  ctx.check(set(got.values()) == {'EPROTO'},
+  ctx.check(set(got.values()) <= _REFUSED,
             f'changes while two builds serve the volume: {got}')
   _same_or_error(ctx, rest)
   cl.kill_runtime(ctx.hosts[other])
