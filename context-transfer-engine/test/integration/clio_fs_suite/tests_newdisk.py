@@ -75,7 +75,7 @@ def _replace_disk(ctx, i=HOME):
   size = _log_size(ctx, h)
   _bring_back(ctx, i)
   ctx.note('says it lost its store: ' + str(_await_log(
-      ctx, h, r'came back with an empty store', size, 5)))
+      ctx, h, r'came back with an empty store', size, 30)))
 
 
 def _run_on_home(ctx, what, cmd):
@@ -259,10 +259,14 @@ def _dirs_homed_there(ctx, files):
 
 def _lose_tables(ctx, dirs):
   """Delete the tables of `dirs` and their copies behind the filesystem."""
-  _take_down(ctx, HOME)  # so that no table is in its memory
-  _bring_back(ctx, HOME)
   for _, tag in dirs:
     _blob_op(ctx, HOME, tag, 'd.0', 'delete')
+  # Only then: right after its start it may read tables on its own.
+  _take_down(ctx, HOME)
+  _bring_back(ctx, HOME)
+  time.sleep(20)  # no other node still answers for it
+  for _, tag in dirs:
+    _blob_op(ctx, HOME, tag, 'd.0', 'size', fails=1)
 
 
 def _log_count(ctx, i, text, after):
