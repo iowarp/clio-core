@@ -686,6 +686,13 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *         draining state, dirty and cached totals and every counter
    */
   std::string PackStats();
+  /**
+   * Test hook: while the file CLIO_TEST_CACHE_SIZE_FAIL_FILE names exists,
+   * one question for a persistent blob's size fails; the file is removed.
+   * @param rc the real return code
+   * @return rc, or kGetBlobIoErrorRc for the one that fails
+   */
+  static clio::run::u32 TestSizeRc(clio::run::u32 rc);
   /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
    *  so a flush comes later than changes made elsewhere. */
   clio::run::TaskResume TestHoldFlush();

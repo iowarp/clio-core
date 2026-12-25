@@ -119,6 +119,7 @@ struct Paths {
   std::string dur_switch_log = dir + "/policy_cache_dur_switch_log";
   std::string fill_log = dir + "/policy_cache_fill_log";
   std::string wedge_log = dir + "/policy_cache_wedge_log";
+  std::string size_fail = dir + "/policy_cache_size_fail";
 };
 
 /** Remove every file under the test dir whose name starts with `prefix`. */
@@ -267,6 +268,8 @@ class PolicyCacheFixture {
     WriteConfig(p_);
     ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", p_.config.c_str(), 1);
     ctp::SystemInfo::Setenv("CLIO_RESTART_LOG", p_.restart.c_str(), 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_CACHE_SIZE_FAIL_FILE",
+                            p_.size_fail.c_str(), 1);
     REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
@@ -617,6 +620,61 @@ TEST_CASE("Write-back: a batch of partial writes is absorbed",
   REQUIRE(FlushCache(kBackPool) == 0);
   REQUIRE(Get(kPersistentPool, tag, "m0", 0, base.size()) == want0);
   REQUIRE(Get(kPersistentPool, tag, "m1", 0, want1.size()) == want1);
+}
+
+/**
+ * A partial write while the persistent core can't say how large the blob is:
+ * whatever the write returns, a read must never give zeros for the rest.
+ * @param cache the cache pool to write through
+ * @param tag_name name of the test's tag
+ * @param batch send the write as a batch
+ */
+static void CheckSizeFails(const clio::run::PoolId &cache,
+                           const std::string &tag_name, bool batch) {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag(tag_name);
+  const std::string base = Payload(64 * 1024, 's');
+  const std::string patch = Payload(500, 'x');
+  REQUIRE(Put(kPersistentPool, tag, "s0", 0, base) == 0);
+  { std::ofstream f(fx->p_.size_fail); }
+  REQUIRE(fs::exists(fx->p_.size_fail));
+  if (batch) {
+    std::vector<clio::cte::core::MultiPutDesc> descs(1);
+    descs[0] = {tag, "s0", 1000, patch.size(), 0};
+    auto buf = CLIO_IPC->AllocateBuffer(patch.size());
+    REQUIRE(!buf.IsNull());
+    memcpy(buf.ptr_, patch.data(), patch.size());
+    clio::cte::core::Client c(cache);
+    auto f = c.AsyncMultiPutVectored(buf.shm_.template Cast<void>(),
+                                     patch.size(), descs);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  } else {
+    REQUIRE(Put(cache, tag, "s0", 1000, patch) == 0);
+  }
+  REQUIRE_FALSE(fs::exists(fx->p_.size_fail));  // the question did fail
+  std::string want = base;
+  want.replace(1000, patch.size(), patch);
+  REQUIRE(Get(cache, tag, "s0", 0, base.size()) == want);
+  REQUIRE(SizeOn(cache, tag, "s0") == (long long)base.size());
+  REQUIRE(FlushCache(cache) == 0);
+  REQUIRE(Get(cache, tag, "s0", 0, base.size()) == want);
+  REQUIRE(Get(kPersistentPool, tag, "s0", 0, base.size()) == want);
+}
+
+TEST_CASE("Write-back: a partial write whose blob size can't be asked",
+          "[cte][policy_cache][write_back][size_fails]") {
+  CheckSizeFails(kBackPool, "pc_size_fails_back", false);
+}
+
+TEST_CASE("Write-back: a batch whose blob size can't be asked",
+          "[cte][policy_cache][write_back][size_fails]") {
+  CheckSizeFails(kBackPool, "pc_size_fails_batch", true);
+}
+
+TEST_CASE("Write-through: a partial write whose blob size can't be asked",
+          "[cte][policy_cache][write_thru][size_fails]") {
+  CheckSizeFails(kThruPool, "pc_size_fails_thru", false);
 }
 
 TEST_CASE("Write-back: an append lands after the cached bytes",
