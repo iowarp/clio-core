@@ -69,10 +69,6 @@ constexpr int kInodeTurnBusy = -1;
 /** kPeerAnswerWaitMs for a read of "/", which is then served as recorded
  *  here. */
 constexpr clio::run::u64 kRootRecordWaitMs = 1000;
-/** The same before "/" is created: a new volume, or a home that lost its
- *  store while another node still has the record. Allows for a node that is
- *  slow to start. */
-constexpr clio::run::u64 kRootCreateWaitMs = 300000;
 /** A container that has been silent for longer than that gets this long to
  *  answer each further question (ms), so that not every inode waits. */
 constexpr clio::run::u64 kSilentPeerTryMs = 50;
@@ -1373,13 +1369,14 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     const bool root = packed == FsPack(FsRootId());
     const bool root_read = root && !change && *found;
     const clio::run::u64 limit_ms =
-        root_read ? kRootRecordWaitMs
-                  : (root && !*found) ? kRootCreateWaitMs : kPeerAnswerWaitMs;
+        root_read ? kRootRecordWaitMs : kPeerAnswerWaitMs;
     CLIO_CO_AWAIT(FetchPeerRecord(packed, limit_ms, &theirs, &from, ok));
     if (!ok && root_read) {
       *verified = false;
     } else if (!ok) {
-      rc = EIO;
+      // A missing "/" is looked for again (CheckVolumeFlags); EIO would have
+      // the volume refused until this container is restarted.
+      rc = root && !*found ? EHOSTDOWN : EIO;
       CLIO_CO_RETURN;
     }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec, root))) {
@@ -1736,6 +1733,7 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(
   const clio::run::u64 loss = PeerLossStamp();
   std::string rec;
   bool found = false, verified = true;
+  const int before = MissingRecordErrno(0);
   {
     int lrc = 0;
     CLIO_CO_AWAIT(
@@ -1746,6 +1744,12 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(
     }
   }
   if (!found) {
+    const int missing = MissingRecordErrno(before);
+    if (missing != ENOENT) {
+      // This store may have been lost: neither "no such inode" nor a new "/".
+      if (err != nullptr) *err = missing;
+      CLIO_CO_RETURN;
+    }
     if (packed == FsPack(FsRootId()) && InodeHome(packed) == container_id_) {
       // "/" exists by definition: its home creates its record on first use,
       // and with it the volume's flags.
@@ -1819,14 +1823,19 @@ clio::run::TaskResume Runtime::MaterializeRoot(int &rc) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckVolumeFlags(bool &ok) {
+clio::run::TaskResume Runtime::CheckVolumeFlags(bool &ok, bool &later) {
   CLIO_TASK_BODY_BEGIN
   ok = true;
+  later = false;
   const clio::run::u64 root = FsPack(FsRootId());
   if (InodeHome(root) != container_id_) CLIO_CO_RETURN;
   int err = 0;
   std::shared_ptr<InodeState> fi;
   CLIO_CO_AWAIT(EnsureInode(root, &err, /*change=*/false, &fi));
+  if (fi == nullptr && err == EHOSTDOWN) {
+    later = true;
+    CLIO_CO_RETURN;
+  }
   if (fi == nullptr) {
     // Unreadable (it says why): a volume that cannot be checked is not
     // served, since its names may be keyed differently.

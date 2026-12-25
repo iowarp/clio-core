@@ -378,6 +378,10 @@ class Runtime : public clio::run::Container {
   };
   /** Encode a shard response (as ShardOp replies carry it). */
   static std::string EncodeResp(const FsResp &r);
+  /** Decode a shard op's request (ShardOpTask::req_).
+   *  @param s the encoded request  @param r OUT the request
+   *  @return false if malformed */
+  static bool DecodeReq(const std::string &s, FsReq *r);
   /** Decode what EncodeResp wrote. @return false if malformed */
   static bool DecodeResp(const std::string &s, FsResp *r);
 
@@ -453,10 +457,11 @@ class Runtime : public clio::run::Container {
   // Global store for per-file extended attributes. Each file's xattrs live in
   // ONE serialized blob under this tag, named by the file's packed tag id
   // (decimal string). Kept OUT of the file's own tag so xattrs never inflate
-  // GetTagSize (i.e. the reported st_size). Resolved once at Create.
+  // GetTagSize (i.e. the reported st_size). Null until found (read it
+  // through SysTagId).
   clio::cte::core::TagId xattr_tag_id_ = clio::cte::core::TagId::GetNull();
-  // clio-fs's own small records (per-container id reservations and the
-  // inodes unlinked while open), one blob each. Resolved once at Create.
+  // clio-fs's own small records (the inodes unlinked while open), one blob
+  // per container. Null until found (read it through SysTagId).
   clio::cte::core::TagId sys_tag_id_ = clio::cte::core::TagId::GetNull();
   // Every file is a stream (clio::cte::stream): the stream pool owns its
   // logical size and merges its deferred appends. A file's stream home is
@@ -1025,6 +1030,43 @@ class Runtime : public clio::run::Container {
   clio::run::u32 next_minor_ = 1;     ///< next id minor (guarded by meta_mu_)
   clio::run::u32 minted_hi_ = 0;      ///< durably reserved up to (meta_mu_)
   bool reserving_ = false;            ///< a reservation write is in flight
+  std::mutex sys_mu_;                 ///< guards sys_tag_id_, xattr_tag_id_
+  /** The earlier id reservation was read (or there is none): ids may be
+   *  minted. Until then every mint is refused. */
+  std::atomic<bool> ids_loaded_{false};
+  /** This node's log answered for every system record in it, be it with
+   *  "none". Until then nothing is looked up by name. */
+  std::atomic<bool> local_read_{false};
+  /** This node's log had an id reservation when it was read. */
+  std::atomic<bool> local_ids_found_{false};
+  /** This node lost its store once (CheckEmptied); kept in its log. */
+  std::atomic<bool> came_back_empty_{false};
+  /** This node's log had a volume version when it was read. */
+  std::atomic<bool> own_version_found_{false};
+  /** Another node had a volume version when it was asked. */
+  std::atomic<bool> peers_know_volume_{false};
+  /** Every other node answered the last time they were asked. */
+  std::atomic<bool> peers_answered_{false};
+  std::atomic<clio::run::u64> elsewhere_logged_ms_{0};
+  std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
+  /** The volume's version is known and this build may serve it. */
+  std::atomic<bool> volume_ok_{false};
+  std::atomic<bool> volume_refused_{false};  ///< it may not
+  std::atomic<bool> create_done_{false};     ///< Create returned
+  bool start_finished_ = false;       ///< FinishStart ran (Create, StepVolume)
+  /** When to ask the others for their version next (SteadyMs). */
+  clio::run::u64 peers_ask_ms_ = 0;
+  std::atomic<clio::run::u64> volume_refusals_{0};   ///< operations refused
+  std::atomic<clio::run::u64> volume_logged_ms_{0};  ///< last one logged
+  /** The tag's id was compared with what the name's owner says. */
+  std::atomic<bool> sys_checked_{false};
+  std::atomic<bool> xattr_checked_{false};
+  std::atomic<bool> sys_resolving_{false};   ///< a ResolveSysTags runs
+  std::atomic<clio::run::u64> sys_retry_ms_{0};   ///< not before (SteadyMs)
+  std::atomic<clio::run::u64> sys_failures_{0};   ///< lookups failed so far
+  std::atomic<clio::run::u64> sys_logged_ms_{0};  ///< last failure logged
+  std::atomic<clio::run::u64> id_refusals_{0};    ///< mints refused so far
+  std::atomic<clio::run::u64> id_refusal_logged_ms_{0};
   clio::run::u32 num_containers_ = 0; ///< pool size, fetched lazily
 
   // ---- deferred data purge (unlinked files' pages + xattrs) ----
@@ -1473,7 +1515,8 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no blob) or EIO
+   * @param rc 0, ENOENT (no blob), EHOSTDOWN (none on a node that is up, but
+   *        one that is down may have it) or EIO
    */
   clio::run::TaskResume ReadBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                       InodeTableBlock *out, int &rc,
@@ -2393,8 +2436,10 @@ class Runtime : public clio::run::Container {
    * Refuse a configuration that disagrees with the volume (the root's
    * record), on the root's home. Logs why.
    * @param ok OUT false when the volume was created with other flags
+   * @param later OUT whether the root's record may be on a node that is
+   *     down: nothing is known yet, ask again
    */
-  clio::run::TaskResume CheckVolumeFlags(bool &ok);
+  clio::run::TaskResume CheckVolumeFlags(bool &ok, bool &later);
   /** @return the inode `packed` (nullptr if not homed here). */
   std::shared_ptr<InodeState> FindInode(clio::run::u64 packed);
   /** Fill `attr` from an inode (meta_mu_ held). */
@@ -2536,21 +2581,212 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume SendPurgeRequests(const std::vector<FsReq> &reqs);
   /** Start the periodic purge drain once (call from a task body). */
   void EnsurePurgeDrain();
-  /** Rewrite this container's orphan record (inodes unlinked while open). */
+  /** Rewrite this container's orphan record (inodes unlinked while open).
+   *  Does nothing before the stored one was read. */
   clio::run::TaskResume StoreOrphans();
+
+  // ---- system records (fs_sys_records.cc) ----
+  // ---- whether this build may serve the volume (fs_volume.cc) ----
+  /** What reading a version record gave. */
+  enum class VersionRead {
+    kNone,    ///< there is none
+    kKnown,   ///< one this build knows
+    kNewer,   ///< a newer one: the volume is refused
+    kFailed,  ///< not read
+  };
+  /** Test hook: with CLIO_TEST_IGNORE_LOCAL_SYS_TAGS set this node's records
+   *  in LocalSysTag() are not read, as on the first start after an upgrade.
+   *  @return true to ignore them */
+  static bool IgnoreLocalSysForTest();
+  /** Test hook: with that variable 1 the other nodes' records are ignored
+   *  too (with 2 only this node's own).
+   *  @return true to ignore them */
+  static bool IgnorePeerSysForTest();
   /**
-   * Read this container's volume version record; write the current one if
-   * there is none or an older one (#1615). A newer one is refused: that
-   * build's metadata may not be readable here.
-   * @param ok receives false if the container must not be served
+   * Find out whether this build may serve the volume; on success store its
+   * version and set volume_ok_. When that needs a node that is down
+   * nothing is set, and StepVolume tries again.
+   * @param ok OUT false when the volume is refused
    */
   clio::run::TaskResume CheckVolumeVersion(bool &ok);
   /**
-   * Restart: read this container's id reservation and orphan records,
-   * start minting past the reservation, and destroy the orphans (handles do
-   * not survive a restart).
+   * Read this container's own version record; refuse a newer one.
+   * @param tag the tag it is a key of (null: there is none)
+   * @param out OUT what was found
+   */
+  clio::run::TaskResume ReadOwnVersion(clio::cte::core::TagId tag,
+                                       VersionRead *out);
+  /** Store this build's version as this container's record.
+   *  @param ok OUT whether it is stored */
+  clio::run::TaskResume WriteOwnVersion(bool *ok);
+  /** Ask every live container for its version, and refuse the volume if one
+   *  is newer. Does nothing within kPeerAskMs of the last time. */
+  clio::run::TaskResume ComparePeerVersions();
+  /** Stop serving: a container was written by a newer build.
+   *  @param container that container  @param version its version */
+  void RefuseVolume(clio::run::u32 container, clio::run::u32 version);
+  /**
+   * The part of the start that may change the volume: its flags and root, the
+   * names of its links. Runs once the version is known.
+   * @param ok OUT false when the volume must not be served
+   */
+  clio::run::TaskResume FinishStart(bool &ok);
+  /** Periodic (StepSysTags): finish a check Create could not finish, and
+   *  compare with the other containers. */
+  clio::run::TaskResume StepVolume();
+  /**
+   * The error for something this container's store does not have.
+   * @return ENOENT; EHOSTDOWN while the volume's version is unknown, since
+   *     the store may have been lost and the thing still exist
+   */
+  int MissingErrno() const;
+  /**
+   * The error for a directory block or inode this container's store does not
+   * have. Ask before looking and again after: a node may come back or go in
+   * between.
+   * @param before what this returned before looking (0: this is that call)
+   * @return EHOSTDOWN if either call found that a node that is down may have
+   *     it (MissingErrno, MayBeElsewhere), else ENOENT
+   */
+  int MissingRecordErrno(int before);
+  /**
+   * Hold back what must not run before the volume's version is known.
+   * @param method the task's method
+   * @param task the task
+   * @param err OUT 0: run it. Else it fails with this errno
+   */
+  clio::run::TaskResume AwaitVolume(
+      clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> &task,
+      int &err);
+  /** Whether a task runs whatever is known of the volume.
+   *  @param method its method  @param task the task */
+  static bool RunsUnchecked(clio::run::u32 method,
+                            clio::run::shared_ptr<clio::run::Task> &task);
+  /** Whether a task changes the volume.
+   *  @param method its method  @param task the task */
+  static bool TaskChanges(clio::run::u32 method,
+                          clio::run::shared_ptr<clio::run::Task> &task);
+  /** Whether a shard op changes the volume.
+   *  @param op its FsShardOp  @param enc its encoded request */
+  static bool ShardOpChanges(clio::run::u32 op, const std::string &enc);
+  /** Fail a task without running it.
+   *  @param method its method  @param task the task  @param err the errno */
+  static void FailTask(clio::run::u32 method,
+                       clio::run::shared_ptr<clio::run::Task> &task, int err);
+  /** Log that an operation was refused (rate-limited).
+   *  @param err the errno it got */
+  void NoteVolumeRefusal(int err);
+  /**
+   * Start-up, after LoadLocalSysTags: find the system tags this node's log
+   * does not name, read the orphan list and destroy the orphans (handles do not
+   * survive a restart). What needs a node that is down is left to
+   * StepSysTags.
    */
   clio::run::TaskResume LoadSysRecords();
+  /** Periodic (kShardSysTags): whatever LoadSysRecords could not finish. */
+  clio::run::TaskResume StepSysTags();
+  /**
+   * Read a system tag's id.
+   * @param tag &sys_tag_id_ or &xattr_tag_id_
+   * @return the id, null while it is not known
+   */
+  clio::cte::core::TagId SysTagId(const clio::cte::core::TagId *tag);
+  /** Start minting past a reservation made before the restart.
+   *  @param hi the reservation's end */
+  void RaiseReserved(clio::run::u32 hi);
+  /**
+   * Read one key this container's own CTE container holds for a tag.
+   * @param tag the tag
+   * @param key the key
+   * @param value OUT its value
+   * @param rc OUT 0, ENOENT (no such key) or EIO
+   */
+  clio::run::TaskResume ReadLocalKey(clio::cte::core::TagId tag,
+                                     std::string key, std::string *value,
+                                     int *rc);
+  /** @return the tag whose keys hold this container's own records, all on
+   *  this container's CTE container. Its id is one no container mints. */
+  static clio::cte::core::TagId LocalSysTag();
+  /** Read the system tags' ids and the reservation from this node's log.
+   *  Sets local_read_ unless a read failed. */
+  clio::run::TaskResume LoadLocalSysTags();
+  /**
+   * This node's log has no id reservation. If another node holds a copy of
+   * one, this node was part of the volume and lost its store: start past the
+   * reservation and warn that copies are missing (#1606). Nodes that are down
+   * are not waited for.
+   * @param had OUT whether another node had a copy
+   * @param all OUT whether every other node was up and answered
+   */
+  clio::run::TaskResume CheckEmptied(bool *had, bool *all);
+  /** @return whether something missing here may still be on a node that is
+   *  down: this node lost its store, and not every other node has answered
+   *  since it was last up. */
+  bool MayBeElsewhere();
+  /** @return the nodes that are down, as "2 (host), 3 (host)", or "none". */
+  std::string DownNodes();
+  /** Log that something missing here is not called missing (rate-limited). */
+  void NoteMayBeElsewhere();
+  /**
+   * Read the reservation builds before #1595 kept under the named tag.
+   * @param sys that tag
+   * @param ok OUT false when it could not be read (not: there is none)
+   */
+  clio::run::TaskResume LoadSharedReservation(clio::cte::core::TagId sys,
+                                              bool *ok);
+  /**
+   * Ask the other nodes' logs for a system tag's id. A null id is final only
+   * when every node said it has none, or the name's owner knows the name: a
+   * node that does not answer may have it, and a new tag would hide all that
+   * is stored under the old one.
+   * @param name the tag's name
+   * @param key the log's key for it
+   * @param id OUT the id, null when no node that answered has one
+   * @param ok OUT whether the name may be looked up, with this id, creating
+   *     its tag
+   */
+  clio::run::TaskResume LearnTagId(const char *name, const char *key,
+                                   clio::cte::core::TagId *id, bool *ok);
+  /**
+   * Find a system tag by name and keep its id in this node's log.
+   * @param name the tag's name
+   * @param key the log's key for it
+   * A known id never changes; the name is bound to it again if the name's
+   * owner has lost the binding.
+   * @param tag IN/OUT &sys_tag_id_ or &xattr_tag_id_
+   * @param ok OUT true when the name's owner answered
+   */
+  clio::run::TaskResume LookUpSysTag(const char *name, const char *key,
+                                     clio::cte::core::TagId *tag, bool *ok);
+  /** Look up the system tags not checked yet, at most once per retry
+   *  period; a concurrent caller waits for the one running. */
+  clio::run::TaskResume ResolveSysTags();
+  /** Log a failed lookup (rate-limited) and set the time of the next one.
+   *  @param what what was looked up  @param rc why it failed */
+  void NoteSysFailure(const char *what, int rc);
+  /** Log which id this node uses for a system tag.
+   *  @param name the tag's name  @param id its id */
+  void NoteSysTagId(const char *name, const clio::cte::core::TagId &id) const;
+  /** Log that no inode id could be handed out (rate-limited).
+   *  @param why the reason */
+  void NoteIdRefusal(const char *why);
+  /**
+   * Make a reservation durable in this node's log.
+   * @param want the reservation's new end
+   * @param ok OUT whether it is stored
+   */
+  clio::run::TaskResume StoreReservation(clio::run::u32 want, bool *ok);
+  /**
+   * Read the stored orphan list.
+   * @param tag the system tag
+   * @param orphans OUT packed inode ids
+   * @param ok OUT false when it could not be read (not: there is none)
+   */
+  clio::run::TaskResume ReadOrphans(clio::cte::core::TagId tag,
+                                    std::vector<clio::run::u64> *orphans,
+                                    bool *ok);
+  /** Read the orphan list and destroy what it names. */
+  clio::run::TaskResume LoadOrphans();
 
   // ---- CTE tag names ----
   // Every file and directory is also a CTE tag, named "<leaf>/<inode>"
@@ -3054,8 +3290,10 @@ class Runtime : public clio::run::Container {
    * @param found receives whether a record exists
    * @param verified receives false when "/" is only being read, a live
    *        container did not answer and ours is used, which may be older
-   * @param rc receives 0, or EIO: ours could not be read, a live container
-   *        did not answer, or the newer record could not be stored here
+   * @param rc receives 0; EHOSTDOWN if "/" is not here and a live container
+   *        did not say whether it has it (ask again later); else EIO: ours
+   *        could not be read, a live container did not answer, or the newer
+   *        record could not be stored here
    */
   clio::run::TaskResume LoadNewestRecord(clio::run::u64 packed, bool change,
                                          std::string *rec, bool *found,
@@ -3566,6 +3804,7 @@ enum FsShardOp : clio::run::u32 {
   kTableTnFlush = 29,       ///< send queued tag-name ops (FlushNames), in order
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
+  kShardSysTags = 40,       ///< periodic: find system tags and records missed at start
   // 32 is taken by the purge of held inodes (#1670).
   kTableBgFlush = 33,       ///< periodic: write the blocks whose last write failed
 };

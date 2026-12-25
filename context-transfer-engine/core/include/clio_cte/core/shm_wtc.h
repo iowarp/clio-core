@@ -266,6 +266,9 @@ struct TagEntry {
   u32 minor_;
   std::atomic<u32> sticky_rc_;     /**< first failed flush of this tag */
   u32 name_len_;                   /**< kTagNameValid */
+  u64 fail_id_;                    /**< latest failed flush, 0: none; stays */
+  u32 fail_rc_;                    /**< its rc */
+  u32 pad_;
   u64 name_hash_;                  /**< KeyHash of the name (NameSlot key) */
   u64 size_;                       /**< kTagAttrValid: total bytes */
   u64 ctime_;                      /**< kTagAttrValid: change time (ns) */
@@ -397,7 +400,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 16;
+  static constexpr u32 kVersion = 17;
 
   u64 magic_;
   u32 version_;
@@ -822,8 +825,26 @@ class View {
    * @param minor the tag's minor id
    */
   void ForgetTagCreated(u32 major, u32 minor);
-  /** Record a failed flush for a tag (first error sticks). */
-  void SetTagError(u32 major, u32 minor, u32 rc);
+  /**
+   * Record a failed flush for a tag: for TakeTagError (first error sticks)
+   * and for TagFailure (the latest).
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   * @param rc the flush's rc
+   * @param id names this failure, not 0, unlike any other of any node
+   */
+  void SetTagError(u32 major, u32 minor, u32 rc, u64 id);
+  /**
+   * Read a tag's latest failed flush. It stays until the tag is dropped, so
+   * that every client learns of it, each once by the id (#1732).
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   * @param id receives the failure's id, 0 if there is none
+   * @return the failed flush's rc, or 0
+   */
+  u32 TagFailure(u32 major, u32 minor, u64 *id);
+  /** @return and clear the error of tags the tag table had no room for */
+  u32 TakeGlobalError() { return root_->global_rc_.exchange(0); }
   /** Return and clear a tag's sticky error (0 = none). */
   u32 TakeTagError(u32 major, u32 minor);
   /**

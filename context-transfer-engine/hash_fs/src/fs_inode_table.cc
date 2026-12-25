@@ -168,22 +168,23 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   // the home recreate the block empty and lose every entry. A stand-in asks
   // too: with several nodes down, another one may have served before it. And
   // "/" is not created anew while another node may have it (a home that lost
-  // its store).
-  if ((rc == 0 || rc == ENOENT) && NumContainers() > 1 &&
+  // its store). EHOSTDOWN: not here, but perhaps on a node that is down; one
+  // that is up may have it as well.
+  if ((rc == 0 || rc == ENOENT || rc == EHOSTDOWN) && NumContainers() > 1 &&
       BlockHome(dir, k) == container_id_ &&
-      (NaturalBlockOwner(dir, k) != container_id_ ||
+      (rc == EHOSTDOWN || NaturalBlockOwner(dir, k) != container_id_ ||
        SteadyMs() < standin_until_ms_.load(std::memory_order_acquire) ||
        (rc == ENOENT && k == 0 && dir == FsPack(FsRootId())))) {
     auto si_copy = std::make_shared<InodeTableBlock>();
     int si_rc = 0;
     CLIO_CO_AWAIT(ReadBlockStandIn(dir, k, si_copy.get(), si_rc));
-    if (si_rc == 0 && (rc == ENOENT || si_copy->version_ > out->version_)) {
+    if (si_rc == 0 && (rc != 0 || si_copy->version_ > out->version_)) {
       HLOG(kWarning, "filesystem: block {}/{} took the stand-in's copy "
            "(version {}; CTE rc {})", dir, k, si_copy->version_, rc);
       *out = std::move(*si_copy);
       rc = 0;
       if (log != nullptr) *log = BlockLogInfo();  // the blob is not this copy
-    } else if (si_rc == EIO) {
+    } else if (si_rc == EIO && rc != EHOSTDOWN) {
       rc = EIO;  // our copy may lack names: not served, and not written over
     }
   }
@@ -356,6 +357,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(dir);
+  const int before = MissingRecordErrno(0);
   auto sz = meta_.AsyncGetBlobSize(tag, TableBlockName(k));
   CLIO_CO_AWAIT(sz);
   // Only "no such blob" means the block does not exist. Any other failure
@@ -367,7 +369,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
-    rc = ENOENT;
+    rc = MissingRecordErrno(before);
     CLIO_CO_RETURN;
   }
   std::string bytes(sz->size_, '\0');
@@ -380,7 +382,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_AWAIT(again);
     if (again->GetReturnCode() == kCteBlobNotFoundRc ||
         (again->GetReturnCode() == 0 && again->size_ == 0)) {
-      rc = ENOENT;
+      rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
   }
@@ -873,6 +875,8 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
     // use (its inode record is materialized by its own home, EnsureInode).
+    // Never when its entries may be on a node that is down: that is not
+    // ENOENT (MissingRecordErrno).
     slot->blk_.dir_ = dir;
     slot->blk_.version_ = 1;
     slot->blk_.mtime_ = NowNs();

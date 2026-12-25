@@ -68,6 +68,7 @@
 
 #include "clio_cte/core/commit_log.h"
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/core/known_failures.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -494,6 +495,86 @@ void PhaseSmallCount() {
   REQUIRE(held == before);
   REQUIRE(after == before);
   ipc->FreeBuffer(buf);
+}
+
+/** Put a blob whose bytes are all `fill`; @return the put's return code */
+clio::run::u32 PutAs(BlobIo *io, const std::string &name, clio::run::u64 size,
+                     int fill, clio::run::u32 flags) {
+  auto *cte = CLIO_CTE_CLIENT;
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(size);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, fill, size);
+  auto f = cte->AsyncPutBlob(io->Id(), name.c_str(), 0, size,
+                             buf.shm_.template Cast<void>(), 1.0f,
+                             clio::cte::core::Context(), flags);
+  f.Wait();
+  const clio::run::u32 rc = f->GetReturnCode();
+  ipc->FreeBuffer(buf);
+  return rc;
+}
+
+/** Child, on a core without a reserve: fill the tier to the last 4 KiB. */
+void PhaseFillAll() {
+  BlobIo io;
+  const int fitted = Fill(&io);
+  int small = 0;
+  while (PutAs(&io, "small_" + std::to_string(small), 4096, 0x22, 0) == 0) {
+    ++small;
+  }
+  std::printf("FILLED fitted=%d small=%d\n", fitted, small);
+  REQUIRE(FreeBytes() < 4096);
+}
+
+constexpr int kGrownReplaces = 4;  ///< blobs PhaseGrown replaces
+
+/** Child: a tier found full lets replaces through, and nothing else. */
+void PhaseGrown() {
+  BlobIo io;
+  REQUIRE(FreeBytes() < 4096);
+  REQUIRE(PutAs(&io, "one_more", 4096, 0x22, 0) != 0);
+  for (int i = 0; i < kGrownReplaces; ++i) {
+    REQUIRE(PutAs(&io, OldName(i), kBlobBytes, 0x41,
+                  clio::cte::core::kCtePutReplace) == 0);
+  }
+  REQUIRE(PutAs(&io, "one_more", 4096, 0x22, 0) != 0);
+  auto *cte = CLIO_CTE_CLIENT;
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Child, after a crash while the tier was extended: every blob is right, the
+ *  same rules hold, and emptying the tier ends the extension. */
+void PhaseGrownCheck() {
+  BlobIo io;
+  for (int i = 0; i < kOldBlobs; ++i) {
+    REQUIRE(io.Holds(OldName(i), i < kGrownReplaces ? 0x41 : 0x11));
+  }
+  int fitted = 0;
+  while (io.Exists("new_" + std::to_string(fitted))) {
+    REQUIRE(io.Holds("new_" + std::to_string(fitted), 0x22));
+    ++fitted;
+  }
+  REQUIRE(fitted > 8);
+  REQUIRE(PutAs(&io, "one_more", 4096, 0x22, 0) != 0);
+  REQUIRE(PutAs(&io, OldName(0), kBlobBytes, 0x42,
+                clio::cte::core::kCtePutReplace) == 0);
+  for (int i = 0; i < 8; ++i) io.Del("new_" + std::to_string(i));
+  auto *cte = CLIO_CTE_CLIENT;
+  auto sync = cte->AsyncSyncTag(io.Id());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+  REQUIRE(PutAs(&io, "one_more", 4096, 0x22, 0) == 0);
+  REQUIRE(io.Holds(OldName(0), 0x42));
+  // Empty: the extension must not have become capacity.
+  auto del = cte->AsyncDelTag(io.Id());
+  del.Wait();
+  REQUIRE(del->GetReturnCode() == 0);
+  const clio::run::u64 free = FreeBytes();
+  std::printf("GROWN free after deleting all: %llu\n",
+              static_cast<unsigned long long>(free));
+  REQUIRE(free <= kTierBytes);
 }
 
 /** Child: write and delete many times the tier's capacity, several puts in
@@ -1220,6 +1301,9 @@ TEST_CASE("extent hold: phase body (runs in a child process)",
   if (phase == "reserve") PhaseReserve(true);
   if (phase == "no_reserve") PhaseReserve(false);
   if (phase == "small_count") PhaseSmallCount();
+  if (phase == "fill_all") PhaseFillAll();
+  if (phase == "grown") PhaseGrown();
+  if (phase == "grown_check") PhaseGrownCheck();
   if (phase == "scratch") PhaseScratch();
   if (phase == "fresh") PhaseFresh();
   if (phase == "fresh_check") PhaseFreshCheck();
@@ -1289,6 +1373,44 @@ TEST_CASE("extent hold: replaces that do not grow work on a full tier",
     REQUIRE(RunPhase("reserve", work) == 0);
     server.Kill();
   }
+  fs::remove_all(work);
+}
+
+TEST_CASE("extent hold: a tier found full is extended until it has room",
+          "[extent_hold]") {
+  const fs::path work = Prepare();
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_NO_RESERVE", "1", 1);
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/false);
+    REQUIRE(RunPhase("write", work) == 0);
+    REQUIRE(RunPhase("fill_all", work) == 0);
+    server.Stop();
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_NO_RESERVE");
+  }
+  REQUIRE(fs::file_size(TierFile(work)) == kTierBytes);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    REQUIRE(RunPhase("grown", work) == 0);
+    server.Kill();
+  }
+  // By the reserve of a 64 MiB tier, 1/64 of it.
+  const std::uintmax_t grown = fs::file_size(TierFile(work));
+  INFO("file size while extended: " << grown);
+  REQUIRE(grown > kTierBytes);
+  REQUIRE(grown <= kTierBytes + kTierBytes / 64);
+  {
+    clio::run::test::RuntimeServer server;
+    StartDaemon(&server, work, /*recover=*/true);
+    REQUIRE(RunPhase("grown_check", work) == 0);
+    server.Stop();
+  }
+#ifndef _WIN32  // there Stop() ends the process at once, like Kill()
+  const std::uintmax_t after = fs::file_size(TierFile(work));
+  INFO("file size after a clean stop: " << after);
+  REQUIRE(after == kTierBytes);
+#endif
   fs::remove_all(work);
 }
 
@@ -1731,6 +1853,35 @@ TEST_CASE("sync result: a lost node does not hide a failed write (#1722)",
       static_cast<clio::run::Task *>(&failed)));
   origin.SetReturnCode(lost);
   REQUIRE(origin.ResultRc() == kSyncIoRc);
+}
+
+TEST_CASE("sync result: every client reports a failed write once (#1732)",
+          "[sync_rc]") {
+  using clio::cte::core::KnownFailures;
+  using clio::cte::core::SyncTagTask;
+  const clio::cte::core::TagId tag(1, 2), other(1, 3);
+  const clio::run::u64 a1 = (1ull << 48) | 10, a2 = (1ull << 48) | 11;
+  const clio::run::u64 b1 = (2ull << 48) | 10;
+  KnownFailures one, two;
+  REQUIRE(one.Of(tag).empty());
+  REQUIRE(one.Add(tag, a1));
+  REQUIRE(!one.Add(tag, a1));
+  REQUIRE(two.Add(tag, a1));  // the other client has not reported it
+  REQUIRE(one.Add(tag, b1));
+  REQUIRE(one.Of(tag).size() == 2);
+  REQUIRE(one.Add(tag, a2));  // a node's next failure replaces its last
+  REQUIRE(one.Of(tag).size() == 2);
+  REQUIRE(!one.Add(tag, a2));
+  REQUIRE(one.Of(other).empty());
+  // A broadcast hands the caller the failures of all nodes.
+  SyncTagTask origin;
+  for (const clio::run::u64 id : {a1, b1}) {
+    SyncTagTask replica;
+    replica.failures_.push_back(id);
+    origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+        static_cast<clio::run::Task *>(&replica)));
+  }
+  REQUIRE(origin.failures_ == std::vector<clio::run::u64>({a1, b1}));
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

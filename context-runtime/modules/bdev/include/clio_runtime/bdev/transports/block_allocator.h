@@ -164,6 +164,8 @@ class Heap {
     return heap_.compare_exchange_strong(expected, start);
   }
   clio::run::u64 GetCursor() const { return heap_.load(); }
+  /** Set where the heap ends (recovery; nothing may be allocating). */
+  void SetEnd(clio::run::u64 end) { total_size_ = end; }
 
  private:
   std::atomic<clio::run::u64> heap_;
@@ -180,6 +182,8 @@ class StandardBlockAllocator {
 
   void Init(size_t num_workers, clio::run::u64 capacity, clio::run::u32 alignment) {
     capacity_ = capacity;
+    address_end_ = capacity;
+    spare_.store(0);
     alignment_ = alignment;
     global_block_map_.Init(num_workers);
     heap_.Init(capacity, alignment);
@@ -208,6 +212,23 @@ class StandardBlockAllocator {
    * @param align unit size in bytes; 0 (default) turns the rule off
    */
   void SetLargeBlockAlign(clio::run::u64 align) { large_align_ = align; }
+
+  /**
+   * Keep up to `bytes` allocatable on a device that is found full. When the
+   * live extents are recovered (InitFromLive) and leave less than that free,
+   * the device is extended past its capacity by what is missing. The extra
+   * bytes stop counting as soon as as much is freed, and never come back
+   * before the next recovery. Call it before InitFromLive.
+   * @param bytes how much must be free; 0 (default) turns it off
+   */
+  void SetSpare(clio::run::u64 bytes) { spare_max_ = bytes; }
+  /** @return bytes the device may currently use past its capacity */
+  clio::run::u64 GetSpare() const { return spare_.load(); }
+  /** @return end of the offsets that may hold data: the capacity, or further
+   *          while the device is extended or a live extent lies past it */
+  clio::run::u64 GetAddressEnd() const { return address_end_; }
+  /** @return physical bytes allocated */
+  clio::run::u64 GetAllocatedBytes() const { return allocated_bytes_.load(); }
 
   /**
    * Rebuild the allocator from a recovered set of live extents (after Init).
@@ -264,6 +285,14 @@ class StandardBlockAllocator {
    * @return false if neither has an aligned run of that size
    */
   bool AllocateLargeAligned(clio::run::u64 footprint, int type, Block &block);
+  /**
+   * Recompute the extension from the recovered state (SetSpare).
+   * @param live_end end of the highest live extent
+   */
+  void InitSpare(clio::run::u64 live_end);
+  /** After a free: drop the part of the extension that is not missing any
+   *  more. */
+  void ReturnSpare();
   /** Hand free extents at the top of the used range back to the heap. */
   void RetractHeapTail();
   std::mutex check_mu_;
@@ -279,6 +308,9 @@ class StandardBlockAllocator {
   std::atomic<clio::run::u64> allocated_bytes_{0};
   /** Bytes of the running requests that passed a leave_free. */
   std::atomic<clio::run::u64> guarded_bytes_{0};
+  clio::run::u64 spare_max_ = 0;             ///< SetSpare
+  std::atomic<clio::run::u64> spare_{0};     ///< GetSpare
+  clio::run::u64 address_end_ = 0;           ///< GetAddressEnd
 
   clio::run::u64 AlignSize(clio::run::u64 size) {
     if (alignment_ == 0) alignment_ = 4096;

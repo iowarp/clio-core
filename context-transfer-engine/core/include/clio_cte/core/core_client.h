@@ -748,6 +748,18 @@ class Client : public clio::run::ContainerClient {
     return cache_->PeekTagError(tag_id.major_, tag_id.minor_);
   }
 
+  /**
+   * A tag's latest failed flush on this node (wtc::View::TagFailure).
+   * @param tag_id the tag
+   * @param id receives the failure's id, 0 if there is none
+   * @return its rc; 0 when none or no cache
+   */
+  clio::run::u32 CachedTagFailure(const TagId &tag_id, clio::run::u64 *id) {
+    *id = 0;
+    if (!HasCache()) return 0;
+    return cache_->TagFailure(tag_id.major_, tag_id.minor_, id);
+  }
+
   /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
    *  a cache. */
   void KickCacheFlusher() {
@@ -2181,17 +2193,25 @@ class Client : public clio::run::ContainerClient {
    * @param pool_query routing (default: Broadcast)
    * @param min_persistence minimum tier level; < 0 uses the configured
    *        flush_data_min_persistence
+   * @param known the failed writes of the tag the caller has reported
+   *        (KnownFailures); null: the sync takes the record of a failure,
+   *        and no other sync without `known` hears of it
    * @return future for the SyncTagTask (rc kSyncNoSpaceRc / kSyncIoRc on
    *         failure; deferred_ = 1 when fsync_mode is "deferred")
    */
   clio::run::Future<SyncTagTask> AsyncSyncTag(
       const TagId &tag_id,
       const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Broadcast(),
-      int min_persistence = -1) {
+      int min_persistence = -1,
+      const std::vector<clio::run::u64> *known = nullptr) {
     auto *ipc_manager = CLIO_CPU_IPC;
     auto task = ipc_manager->NewTask<SyncTagTask>(
         clio::run::CreateTaskId(), pool_id_, pool_query, tag_id,
         min_persistence);
+    if (known != nullptr) {
+      task->sync_flags_ |= kSyncKnowsFailures;
+      task->known_failures_ = *known;
+    }
     if (pool_query.IsBroadcastMode()) {
       task->sync_flags_ |= kSyncFannedOut;  // every container gets this sync
     }

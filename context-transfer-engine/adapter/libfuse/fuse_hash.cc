@@ -2256,7 +2256,10 @@ int Truncate(const std::string &path, u64 id, u64 size) {
   auto t = g_cfs->AsyncTruncate(path, size, id, 0);
   t.Wait();
   const int rc = Errno(t->GetReturnCode());
-  if (rc == 0 && size == 0) ClearDataErr(id);  // nothing left to have lost
+  if (rc == 0 && size == 0) {  // nothing left to have lost
+    g_cfs->TakeWriteFailure(hfs::FsUnpack(id));
+    ClearDataErr(id);
+  }
   return rc;
 }
 
@@ -3232,16 +3235,16 @@ void WriteFailed(Handle *h, int err) {
 /**
  * Close of a write handle: land the pages this process buffered and publish
  * the size (as before), then report a flush of the file's bytes that
- * failed. No durable sync: that is fsync's. The shm cache keeps a failed
- * flush as the tag's sticky error; it is read here without clearing it (the
- * next fsync still takes it) and kept as the file's sticky data error.
+ * failed. No durable sync: that is fsync's. The shm cache keeps the record of
+ * a failed flush for every client; one this mount hasn't reported yet becomes
+ * the file's sticky data error.
  * @param h the handle
  * @return 0, the file's sticky data error, or a peer loss (TakePeerLoss)
  */
 int FlushWritten(Handle *h) {
   int prc = 0;
   if (g_data.publish) prc = NotePublish(h->id, g_data.publish(h->id));
-  const u32 terr = g_cfs->Cte()->CachedTagError(hfs::FsUnpack(h->id));
+  const u32 terr = g_cfs->TakeWriteFailure(hfs::FsUnpack(h->id));
   if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
@@ -3799,7 +3802,7 @@ bool MountFs() {
                  (g_direct_io || g_job_direct_io) ? "on" : "off");
   }
   Attr root;
-  if (Stat("/", &root) != 0 || !root.is_dir) {
+  if (g_cfs->AwaitRoot() != 0 || Stat("/", &root) != 0 || !root.is_dir) {
     std::fprintf(stderr, "clio_cte_fuse: hash_fs has no root directory\n");
     return false;
   }

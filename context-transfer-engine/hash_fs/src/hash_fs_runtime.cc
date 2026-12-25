@@ -264,27 +264,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            cfg.stream_pool_id_);
     }
   }
-  // Global xattr-store tag: each file's xattrs live in ONE blob here, named
-  // by the file's packed id.
   {
-    auto xt = cte_.AsyncGetOrCreateTag("_clio_hfs_xattr_store",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(xt);
-    if (xt->GetReturnCode() == 0) xattr_tag_id_ = xt->tag_id_;
-  }
-  // clio-fs's own records (id reservations, orphans): one tag, one blob per
-  // container and record.
-  {
-    auto st = cte_.AsyncGetOrCreateTag("_clio_hfs_sys",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(st);
-    if (st->GetReturnCode() == 0) sys_tag_id_ = st->tag_id_;
-  }
-  {
-    // The volume version first, before this container writes anything else.
+    // The volume version first, before this container writes anything.
     bool version_ok = true;
+    CLIO_CO_AWAIT(LoadLocalSysTags());
     CLIO_CO_AWAIT(CheckVolumeVersion(version_ok));
     if (!version_ok) {
       fields->return_code_ = EPROTO;
@@ -294,27 +277,29 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   split_entries_ = std::max<clio::run::u32>(cfg.dir_split_entries_, 16);
   dir_log_compact_bytes_ = cfg.dir_log_compact_bytes_;
   case_insensitive_ = cfg.case_insensitive_;
-  // Inode records live in CTE blobs and load on demand; only this
-  // container's id reservation and orphan list are read up front.
+  // Inode records load on demand; only this container's id reservation, its
+  // orphan list and the ids of clio-fs's named tags are read up front.
   CLIO_CO_AWAIT(LoadSysRecords());
   if (is_restart_) CLIO_CO_AWAIT(ReconcileRestoredStreams());
-  {
-    // The root's home holds the volume's flags (created with the volume):
-    // a configuration that disagrees would key names differently.
+  if (volume_ok_.load()) {
     bool flags_ok = true;
-    CLIO_CO_AWAIT(CheckVolumeFlags(flags_ok));
+    CLIO_CO_AWAIT(FinishStart(flags_ok));
     if (!flags_ok) {
+      volume_refused_.store(true);
+      volume_ok_.store(false);
       fields->return_code_ = EINVAL;
       CLIO_CO_RETURN;
     }
+  } else {
+    HLOG(kError, "filesystem: container {} has no record of the volume's "
+         "version and could not ask every node that may. It serves what it "
+         "has, refuses changes, and tries again every second. Nodes that are "
+         "down: {}. Start them", container_id_, DownNodes());
   }
-  // On a restart, name every link this container homes in the CTE again:
-  // idempotent, and it names the files of a volume written before links
-  // had flat CTE tag names (the core drops those old names itself).
-  if (is_restart_) CLIO_CO_AWAIT(RepublishHomeNames());
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
        next_pool_id_.ToString(), NumContainers());
+  create_done_.store(true);
   EnsurePurgeDrain();  // also publishes the queued tag names
   fields->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -396,6 +381,9 @@ void Runtime::EnsurePurgeDrain() {
   // path. A periodic task never completes, so the future is dropped.
   self_.AsyncShardOp(kShardPurgeDrain, std::string(),
                      clio::run::PoolQuery::Local(), 20000.0);
+  // Periodic (1 s): system tags and records not found yet (StepSysTags).
+  self_.AsyncShardOp(kShardSysTags, std::string(),
+                     clio::run::PoolQuery::Local(), 1000000.0);
   // Periodic (100 ms): membership watch and the home cache's eviction sweep.
   self_.AsyncShardOp(kTableBgImage, std::string(),
                      clio::run::PoolQuery::Local(), 100000.0);
@@ -1049,10 +1037,15 @@ clio::run::TaskResume Runtime::SyncMeta(
   CLIO_TASK_BODY_BEGIN
   // Inode records and directory blocks live in CTE blobs; fsync/fsyncdir
   // make them durable with SyncTag on the tags involved. This container
-  // syncs its own system records.
+  // syncs its own system records: LocalSysTag's keys, which are only in the
+  // CTE's log, and the orphan list, a blob of the named tag. One sync does
+  // for both: whatever the tag, the core syncs its whole log (SyncLogs), and
+  // the named tag, when known, adds the devices its blobs are on.
   task->return_code_ = 0;
-  if (!sys_tag_id_.IsNull()) {
-    auto st = cte_.AsyncSyncTag(sys_tag_id_, clio::run::PoolQuery::Local());
+  clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+  if (sys.IsNull()) sys = LocalSysTag();
+  {
+    auto st = cte_.AsyncSyncTag(sys, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() != 0) task->return_code_ = 5;  // EIO
   }
@@ -2948,6 +2941,15 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     resp.rc_ = ENOENT;
     CLIO_CO_RETURN;
   }
+  clio::cte::core::TagId xtag = SysTagId(&xattr_tag_id_);
+  if (xtag.IsNull()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+    xtag = SysTagId(&xattr_tag_id_);
+    if (xtag.IsNull()) {
+      resp.rc_ = EIO;  // ResolveSysTags logged why
+      CLIO_CO_RETURN;
+    }
+  }
   // Serialize this id's read-modify-write (cooperative wait, no lock held
   // across the awaits below).
   for (;;) {
@@ -2960,22 +2962,39 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
   const std::string key = XattrKey(req.id_);
   std::vector<std::pair<std::string, std::string>> xa;
   {
-    auto s = cte_.AsyncGetBlobSize(xattr_tag_id_, key,
+    auto s = cte_.AsyncGetBlobSize(xtag, key,
                                    clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(s);
-    const clio::run::u64 len = s->GetReturnCode() == 0 ? s->size_ : 0;
+    const clio::run::u32 src = s->GetReturnCode();
+    const clio::run::u64 len = src == 0 ? s->size_ : 0;
+    if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
+      resp.rc_ = MissingErrno();  // it may have some
+    } else if (src != 0 && src != kCteBlobNotFoundRc) {
+      resp.rc_ = EIO;  // not "none": a set would then drop the others
+    }
     if (len > 0) {
       auto *ipc = CLIO_IPC;
       ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(len);
       if (!buf.IsNull()) {
-        auto g = cte_.AsyncGetBlob(xattr_tag_id_, key, 0, len, 0u,
+        auto g = cte_.AsyncGetBlob(xtag, key, 0, len, 0u,
                                    buf.shm_.template Cast<void>(),
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
-        if (g->GetReturnCode() == 0) xa = DeserializeXattrs(buf.ptr_, len);
+        if (g->GetReturnCode() == 0) {
+          xa = DeserializeXattrs(buf.ptr_, len);
+        } else {
+          resp.rc_ = EIO;
+        }
         ipc->FreeBuffer(buf);
+      } else {
+        resp.rc_ = ENOMEM;
       }
     }
+  }
+  if (resp.rc_ != 0) {
+    std::lock_guard<std::mutex> g(xattr_mu_);
+    xattr_busy_.erase(req.id_);
+    CLIO_CO_RETURN;
   }
   bool store = false;
   const clio::run::u32 xflags = req.flags_ & 0xFFu;
@@ -3019,7 +3038,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     const std::string payload = SerializeXattrs(xa);
     if (payload.empty()) {
       // No xattrs remain: delete the blob (a size-0 replace put fails).
-      auto d = cte_.AsyncDelBlob(xattr_tag_id_, key,
+      auto d = cte_.AsyncDelBlob(xtag, key,
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(d);
     } else {
@@ -3037,7 +3056,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
         // Decided once, before the await (see PutBlockCte).
         const bool asked_volatile = inode_volatile_only_;
         xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
-        auto p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+        auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                    buf.shm_.template Cast<void>(), -1.0f,
                                    xctx, clio::cte::core::kCtePutReplace,
                                    clio::run::PoolQuery::Dynamic());
@@ -3049,7 +3068,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
           // acknowledged from RAM is lost on restart, and no fsync covers
           // it (#1622).
           xctx.min_persistence_level_ = 0;
-          p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+          p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                 buf.shm_.template Cast<void>(), -1.0f, xctx,
                                 clio::cte::core::kCtePutReplace,
                                 clio::run::PoolQuery::Dynamic());
