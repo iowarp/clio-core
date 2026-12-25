@@ -216,6 +216,13 @@ struct CreateParams {
   // transports. YAML key: growth_unit (size string, e.g. "1GB").
   clio::run::u64 growth_unit_ = clio::run::u64(1) << 30;  // 1 GiB default
 
+  // A file-backed device whose recovered blocks leave less than this free is
+  // extended past total_size_ by what is missing, until as much is freed. The
+  // CTE asks for its reserve here, so that files can be deleted from a store
+  // that was filled to the last byte. 0: never. Ignored by block devices and
+  // by the other transports.
+  clio::run::u64 spare_when_full_ = 0;
+
   // Incremental population unit for the RAM bdev's sparse SHM mapping: when
   // an allocation crosses the populated watermark, the next this-many bytes
   // are bulk-faulted (SystemInfo::BulkFault) so data memcpys stop paying one
@@ -282,13 +289,15 @@ struct CreateParams {
                const std::string &alloc_log_path = "",
                clio::run::u64 growth_unit = clio::run::u64(1) << 30,
                int persistence_level = -1,
-               const std::string &ext_yaml = "")
+               const std::string &ext_yaml = "",
+               clio::run::u64 spare_when_full = 0)
       : bdev_type_(bdev_type),
         total_size_(total_size),
         io_depth_(io_depth),
         alignment_(alignment),
         alloc_log_path_(alloc_log_path),
         growth_unit_(growth_unit),
+        spare_when_full_(spare_when_full),
         ext_yaml_(ext_yaml) {
     // persistence_level < 0: not specified (keep the default, not explicit).
     if (persistence_level >= 0) {
@@ -326,7 +335,7 @@ struct CreateParams {
   void serialize(Archive &ar) {
     ar(bdev_type_, total_size_, io_depth_, alignment_, perf_metrics_,
        persistence_level_, alloc_policy_, alloc_log_path_, growth_unit_,
-       populate_unit_, persistence_explicit_, ext_yaml_);
+       populate_unit_, persistence_explicit_, ext_yaml_, spare_when_full_);
   }
 
   /**

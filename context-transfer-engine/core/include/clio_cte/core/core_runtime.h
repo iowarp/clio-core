@@ -282,6 +282,13 @@ public:
    */
   void LogRestoreLoss(const char *what);
 
+  /**
+   * Test hook: CLIO_TEST_RESTORE_LOSES=<prefix> makes this restore lose the
+   * bytes of every blob whose name starts with it, as when they were in
+   * memory or their log records are missing.
+   */
+  void LoseBlobsForTest();
+
   clio::run::u64 restore_lost_blobs_ = 0; /**< blobs short after a restore */
   clio::run::u64 restore_lost_bytes_ = 0; /**< their lost bytes */
 
@@ -1422,6 +1429,14 @@ private:
    * @return its reserve; 0 on a volatile target or core
    */
   clio::run::u64 ReserveOf(const TargetInfo &target);
+  /**
+   * The reserve of a target of this size (ReserveOf).
+   * @param capacity the target's bytes
+   * @param level its persistence level
+   * @return bytes; 0 for a volatile one
+   */
+  clio::run::u64 ReserveBytes(clio::run::u64 capacity,
+                              clio::run::bdev::PersistenceLevel level);
   /**
    * What ordinary puts may still take from a target.
    * @param target the target

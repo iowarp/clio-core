@@ -1704,11 +1704,12 @@ struct BlobInfo {
   /**
    * Record what a restart lost: the blocks_ prefix that survived is in
    * place and the size cache current; `lost` bytes after it are gone.
-   * @param lost bytes lost after the stored prefix
+   * @param lost bytes lost after the stored prefix; 0 leaves no range, or
+   *        the blob would keep today's size when it is cut later
    */
   CTP_CROSS_FUN void SetRestoreLoss(clio::run::u64 lost) {
     lost_bytes_ = lost;
-    lost_from_ = total_size_cache_;
+    lost_from_ = lost != 0 ? total_size_cache_ : 0;
   }
 
   /**
@@ -6472,11 +6473,18 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncReplicasCurrent = 0x1;
  *  then flushes only its own instead of asking every container again (one
  *  fsync was otherwise a broadcast of broadcasts). */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncFannedOut = 0x2;
+/** SyncTagTask::sync_flags_: the caller keeps track of the failed writes it
+ *  has reported (SyncTagTask::known_failures_). The sync then leaves the
+ *  record of a failure where it is, for the other clients (#1732). */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncKnowsFailures = 0x4;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable
   IN int min_persistence_;       ///< Minimum tier level; < 0 = config default
   IN clio::run::u32 sync_flags_; ///< kSyncReplicasCurrent
+  /** With kSyncKnowsFailures: failures_ of earlier syncs that the caller has
+   *  reported. Only another one fails this sync. */
+  IN std::vector<clio::run::u64> known_failures_;
   OUT clio::run::u32 deferred_;  ///< 1 when fsync_mode is "deferred"
   OUT clio::run::u64 blobs_moved_;  ///< Blobs moved to a persistent tier
   OUT clio::run::u64 bdevs_synced_; ///< Devices synced (summed over nodes)
@@ -6504,6 +6512,9 @@ struct SyncTagTask : public clio::run::Task {
    *  live node's failure, which that node reports only once (#1722). Read it
    *  through ResultRc(). */
   OUT clio::run::u32 data_rc_;
+  /** With kSyncKnowsFailures: the failed writes this sync reports, one id
+   *  per node at most. The caller names them from then on. */
+  OUT std::vector<clio::run::u64> failures_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6547,7 +6558,7 @@ struct SyncTagTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(tag_id_, min_persistence_, sync_flags_);
+    ar(tag_id_, min_persistence_, sync_flags_, known_failures_);
   }
 
   /** Serialize OUT and INOUT parameters */
@@ -6555,7 +6566,7 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_, dropped_ids_, data_rc_);
+       liveness_age_ns_, dropped_ids_, data_rc_, failures_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6572,6 +6583,8 @@ struct SyncTagTask : public clio::run::Task {
     liveness_age_ns_ = other->liveness_age_ns_;
     dropped_ids_ = other->dropped_ids_;
     data_rc_ = other->data_rc_;
+    known_failures_ = other->known_failures_;
+    failures_ = other->failures_;
   }
 
   /** @return the sync's result: the worst failure of any container */
@@ -6598,6 +6611,8 @@ struct SyncTagTask : public clio::run::Task {
     }
     dropped_ids_.insert(dropped_ids_.end(), replica->dropped_ids_.begin(),
                         replica->dropped_ids_.end());
+    failures_.insert(failures_.end(), replica->failures_.begin(),
+                     replica->failures_.end());
     // This runtime may have learned only from this very reply that its
     // sender restarted, after every container (the sender included, which
     // knows nothing of its old process) had stamped its answer.
