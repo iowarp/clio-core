@@ -37,6 +37,10 @@
  * node and which layer the change reaches. Prints "rc=<return code>".
  *
  * cte_blob_op <pool M.m> <tag M.m> <blob> put <bytes> <fill byte>
+ * cte_blob_op <pool M.m> <tag M.m> <blob> replace <bytes> <fill byte>
+ *     the bytes become the whole blob, also if it was longer
+ * cte_blob_op <pool M.m> <tag M.m> <blob> size
+ *     prints "size=<bytes>"
  * cte_blob_op <pool M.m> <tag M.m> <blob> puts <bytes> <fill byte> <ms>
  *     puts until <ms> are over, four at any time; also prints how many
  *     finished and how long the slowest one took
@@ -157,6 +161,12 @@ int RunOp(int argc, char **argv) {
     t.Wait();
     return static_cast<int>(t->GetReturnCode());
   }
+  if (op == "size") {
+    auto t = client.AsyncGetBlobSize(tag, blob, here);
+    t.Wait();
+    std::cout << "size=" << t->size_ << std::endl;
+    return static_cast<int>(t->GetReturnCode());
+  }
   if (argc < 6) return -1;
   const clio::run::u64 size = std::stoull(argv[5]);
   if (op == "truncate") {
@@ -166,7 +176,8 @@ int RunOp(int argc, char **argv) {
   }
   if (argc < 7) return -1;
   if (op == "get") return Get(client, tag, blob, std::stoull(argv[6]), size);
-  if (op != "put" && (op != "puts" || argc < 8)) return -1;
+  const bool replace = op == "replace";
+  if (op != "put" && !replace && (op != "puts" || argc < 8)) return -1;
   auto buf = CLIO_IPC->AllocateBuffer(size);
   if (buf.IsNull()) return -1;
   std::memset(buf.ptr_, std::stoi(argv[6]), size);
@@ -177,7 +188,9 @@ int RunOp(int argc, char **argv) {
   }
   auto t = client.AsyncPutBlob(tag, blob, 0, size,
                                buf.shm_.template Cast<void>(), -1.0f,
-                               clio::cte::core::Context(), 0u, here);
+                               clio::cte::core::Context(),
+                               replace ? clio::cte::core::kCtePutReplace : 0u,
+                               here);
   t.Wait();
   const int rc = static_cast<int>(t->GetReturnCode());
   CLIO_IPC->FreeBuffer(buf);
@@ -188,7 +201,8 @@ int RunOp(int argc, char **argv) {
 int main(int argc, char **argv) {
   if (argc < 5) {
     std::cerr << "usage: " << argv[0]
-              << " <pool> <tag> <blob> put|puts|get|truncate|delete [args]\n";
+              << " <pool> <tag> <blob> "
+                 "put|replace|puts|get|size|truncate|delete [args]\n";
     return 2;
   }
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) return 3;

@@ -816,6 +816,11 @@ class Runtime : public clio::run::Container {
   /** Return code of an operation sent to a passive (non-home) container of
    *  a distributed array. */
   static constexpr clio::run::u32 kNotHomeRc = 40;
+  /** Return code: a member, or the allocator log, was written by a newer
+   *  build. Nothing was changed. */
+  static constexpr clio::run::u32 kNewerFormatRc = 41;
+  /** Array id ReadSuperblock reports for a newer build's member. */
+  static constexpr clio::run::u64 kNewerArrayId = ~0ULL;
   bool distributed_ = false;  // CreateParams::distributed_
   bool is_home_ = true;       // distributed: this node runs the array
   // Parity members added so far (m). Atomic: encoders on other workers read
@@ -1300,7 +1305,9 @@ class Runtime : public clio::run::Container {
    * @param client the member's bdev client
    * @param q route to the member
    * @param sb receives the superblock read
-   * @param present receives whether it is a valid superblock
+   * @param present receives whether it is a valid superblock; true with
+   *        array id kNewerArrayId, which no array has, if a newer build
+   *        wrote it
    * @param ok receives true when the read succeeded
    */
   clio::run::TaskResume ReadSuperblockVia(clio::run::bdev::Client client,
@@ -1716,6 +1723,27 @@ class Runtime : public clio::run::Container {
   std::vector<DataSeatSpec> BuildDataMemberPlan(
       const CreateParams &params,
       const std::vector<MemberManifestEntry> &manifest) const;
+  /**
+   * Whether a newer build wrote a member's superblock; logs it. A damaged,
+   * blank or unreadable one does not count.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param name the member's name, for the message
+   * @param newer receives the answer
+   */
+  clio::run::TaskResume CheckNotNewer(clio::run::bdev::Client client,
+                                      clio::run::PoolQuery q, std::string name,
+                                      bool &newer);
+  /**
+   * CheckNotNewer for every member Create is about to use.
+   * @param params Create parameters (configured parity members)
+   * @param plan the data columns
+   * @param parity the manifest's parity members (may be empty)
+   * @param newer receives true if a newer build wrote one of them
+   */
+  clio::run::TaskResume CheckNoNewerMember(
+      const CreateParams &params, const std::vector<DataSeatSpec> &plan,
+      const std::vector<MemberManifestEntry> &parity, bool &newer);
   /**
    * Seat data column `col`: size its allocator from the member, then
    * stamp (fresh) or re-attach (ours) its superblock; refuse a foreign one.

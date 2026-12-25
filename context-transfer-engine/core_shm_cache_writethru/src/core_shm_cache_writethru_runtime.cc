@@ -87,6 +87,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   auto &fields = task.template Cast<clio::run::admin::CreatePoolFields>();
   config_ = fields->GetParamsAs<WtcConfig>();
   OpenSharerLog();
+  if (sharer_log_.Newer()) {
+    fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+    CLIO_CO_RETURN;
+  }
   interposer_next_pool_ = config_.next_pool_id_;
   next_client_.Set(CorePoolId());
   PublishLocator();

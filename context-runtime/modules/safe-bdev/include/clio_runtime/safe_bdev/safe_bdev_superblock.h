@@ -59,7 +59,11 @@ namespace clio::run::safe_bdev {
 /** "SAFEBDV" — fixed magic identifying a member superblock. */
 static constexpr uint64_t kMemberSuperblockMagic = 0x53414645424456ULL;
 
-/** Current on-disk format version of the member superblock. */
+/**
+ * Current on-disk format version of the member superblock. A build that raises
+ * it must keep the fields below and the checksum where they are (new ones go
+ * after it), so that this build can tell a newer member from a damaged one.
+ */
 static constexpr uint32_t kMemberSuperblockVersion = 1;
 
 /**
@@ -105,6 +109,14 @@ struct MemberSuperblock {
       sum += bytes[i];
     }
     return sum;
+  }
+
+  /** True if intact and written by a build with a newer format: the member
+   *  holds data this build cannot read, and must not be initialized. */
+  bool IsNewer() const {
+    return magic == kMemberSuperblockMagic &&
+           format_version > kMemberSuperblockVersion &&
+           checksum == ComputeChecksum();
   }
 
   /** True if this superblock is well-formed (magic + checksum match). */

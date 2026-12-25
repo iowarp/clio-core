@@ -238,6 +238,19 @@ clio::run::u64 TestReplicaWritePauseMs(const std::string &blob_name) {
   }
   return std::strtoull(spec.c_str() + colon + 1, nullptr, 10);
 }
+constexpr double kSpaceHoldPollUs = 200.0;  ///< poll while SpaceHeld()
+/**
+ * Test hook (#1741): CLIO_TEST_SPACE_PAUSE_MS holds every allocation and free
+ * that long after the bdev did it and before the target's count includes it.
+ * @return the pause in us (0: none)
+ */
+double TestSpacePauseUs() {
+  static const double us = [] {
+    const char *e = std::getenv("CLIO_TEST_SPACE_PAUSE_MS");
+    return e == nullptr ? 0.0 : std::atof(e) * 1000.0;
+  }();
+  return us;
+}
 /**
  * How long a metadata snapshot goes on without getting any further blob's
  * write token before it is abandoned (#1673). Live holders under load were
@@ -1030,7 +1043,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // A WAL from a newer build cannot be replayed or appended to: refuse the
   // restart rather than start without the metadata it holds.
   if (is_restart_) {
-    const std::string newer = WalShardOfNewerBuild();
+    std::string newer = WalShardOfNewerBuild();
+    if (newer.empty()) newer = SnapshotOfNewerBuild();
     if (!newer.empty()) {
       HLOG(kError, "CTE restart: {} was written by a newer build; this build "
            "cannot read it, so pool {} is not started", newer, pool_name_);
@@ -2072,10 +2086,11 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           // while GetStats was in flight, so remaining_size predates it.
           // Writing it back erased an eviction's freed bytes and failed the
           // put that evicted for room (cte_evict_trigger under ubsan). Keep
-          // the incremental figure; the next period resyncs.
-          if (target_info->space_epoch_ == epoch_before) {
-            target_info->remaining_space_ = remaining_size;
-          }
+          // the incremental figure; the next period resyncs, at the latest
+          // SyncOverdueSpace.
+          // The same while one is open (#1741): the bdev may have done it
+          // already, and it would then be booked a second time.
+          StoreSpace(*target_info, epoch_before, remaining_size);
           // The device's capacity can change (a safe_bdev member added,
           // lost or replaced); df and the dashboard follow within a period.
           if (total_size != 0) target_info->max_capacity_ = total_size;
@@ -2111,6 +2126,8 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           }
         }
       }
+
+      CLIO_CO_AWAIT(SyncOverdueSpace(target_id));
 
       // Evacuation Check (Cordon & Drain)
       // Per policy:
@@ -3358,6 +3375,36 @@ clio::run::TaskResume Runtime::PutBlobImpl(clio::run::shared_ptr<TaskT> &task) {
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Cut a block list at `new_size` bytes. The block across the cut is kept,
+ * and stays allocated whole, as in ResizeBlob.
+ * @param blocks INOUT the list
+ * @param new_size bytes to keep
+ * @param dropped OUT gets the blocks past the cut, to be freed
+ * @return whether the list was longer
+ */
+static bool CutBlocks(clio::run::priv::vector<BlobBlock> *blocks,
+                      clio::run::u64 new_size, BlobInfo *dropped) {
+  std::vector<BlobBlock> keep;
+  clio::run::u64 start = 0;
+  for (const auto &b : *blocks) {
+    BlobBlock blk = b;
+    const clio::run::u64 end = start + blk.size_;
+    if (start >= new_size) {
+      dropped->blocks_.push_back(blk);
+    } else {
+      if (end > new_size) blk.size_ = new_size - start;
+      keep.push_back(blk);
+    }
+    start = end;
+  }
+  if (start <= new_size) return false;
+  blocks->clear();
+  for (const auto &blk : keep) blocks->push_back(blk);
+  dropped->RecomputeTotalSize();
+  return true;
+}
+
 template <typename TaskT>
 clio::run::TaskResume Runtime::WriteReplicaData(
     clio::run::shared_ptr<TaskT> &task, BlobInfo &blob_info,
@@ -3492,6 +3539,15 @@ clio::run::TaskResume Runtime::WriteReplicaData(
     // No WAL either — nothing was written, replaying the layout would
     // resurrect garbage (same rule as the primary path).
   }
+  // A write that replaces the blob leaves no old end behind (#1736). Cut
+  // before the layout is logged, once: a kill between two records would leave
+  // the new bytes with the old end. Freed only after the record (#1513).
+  BlobInfo dropped;
+  if (error_code == 0 && (task->flags_ & kCtePutReplace) != 0 &&
+      !task->context_.emulate_ &&
+      CutBlocks(&staging.blocks_, offset + size, &dropped)) {
+    staging.total_size_cache_ = offset + size;
+  }
   {
     // Publish the layout back to the replica — on failure too: blocks a
     // failed attempt allocated belong to the replica now and must not leak.
@@ -3534,6 +3590,10 @@ clio::run::TaskResume Runtime::WriteReplicaData(
   // that snapshotted the old layout notices. Runs under the blob's write
   // token like the primary's.
   blob_info.BumpPlacementGen();
+  if (!dropped.blocks_.empty()) {
+    clio::run::u32 free_result = 0;
+    CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, free_result));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -6237,9 +6297,16 @@ clio::run::TaskResume Runtime::TruncateBlob(clio::run::shared_ptr<TruncateBlobTa
     clio::run::u64 final_size = blob_info_ptr->GetTotalSize();
     // Replicas shrink with the primary, and no node may keep serving the old
     // bytes from a cached copy.
-    for (size_t ri = 0; ri < blob_info_ptr->replicas_.size(); ++ri) {
-      CLIO_CO_AWAIT(ShrinkReplica(tag_id, blob_name, *blob_info_ptr, ri,
-                                  new_size));
+    {
+      blob_info_ptr->BeginDrainReaders();
+      BlobReaderDrainGuard reader_drain_guard(blob_info_ptr.get());
+      while (blob_info_ptr->HasReadPins()) {
+        CLIO_CO_AWAIT(clio::run::yield(BlobWriteLockPollUs()));
+      }
+      for (size_t ri = 0; ri < blob_info_ptr->replicas_.size(); ++ri) {
+        CLIO_CO_AWAIT(ShrinkReplica(tag_id, blob_name, *blob_info_ptr, ri,
+                                    new_size));
+      }
     }
     CLIO_CO_AWAIT(InvalidateCachedCopies(tag_id, blob_name, *blob_info_ptr,
                                          ~0ULL));
@@ -9430,6 +9497,11 @@ void Runtime::RestoreMetadataFromLog() {
       if (!ifs.good()) break;
       snapshot_covered_seq_ = covered;
 
+    } else if (entry_type == kSnapVersionEntry) {
+      clio::run::u32 version[2] = {0, 0};  // checked before the restore
+      read_raw(reinterpret_cast<char *>(version), sizeof(version));
+      if (!ifs.good()) break;
+
     } else {
       corrupt("entry type", entry_type);
       stop = true;
@@ -11027,6 +11099,10 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     bool alloc_success = false;
     const auto pext_a0 = pext_now();
     pext.copy += pext_us(pext_c0, pext_a0);
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
+    SpaceOp space_op(this, selected_target_id);
     CLIO_CO_AWAIT(AllocateFromTarget(target_info_copy, req,
                                      ReserveOf(target_info_copy), out_blocks,
                                      alloc_success));
@@ -11071,7 +11147,10 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     // Debit the CANONICAL target's remaining_space_ by the physical bytes taken
     // (mirror of FreeAllBlobBlocks' capacity_ credit).
     const auto pext_d0 = pext_now();
-    DebitTarget(selected_target_id, out_blocks);
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
+    space_op.Debit(out_blocks);
     pext.debit += pext_us(pext_d0, pext_now());
   }
 
@@ -11375,26 +11454,22 @@ clio::run::TaskResume Runtime::ShrinkReplica(const TagId &tag_id,
 #endif
   CLIO_TASK_BODY_BEGIN
   if (idx >= blob_info.replicas_.size()) CLIO_CO_RETURN;
-  clio::run::u64 rep_size = 0;
-  for (const auto &blk : blob_info.replicas_[idx].blocks_) rep_size += blk.size_;
-  if (rep_size <= new_size) CLIO_CO_RETURN;
-  // Reuse the primary's shrink path on a scratch BlobInfo holding the
-  // replica's blocks (it trims the boundary block and frees the rest).
-  BlobInfo scratch;
-  scratch.blocks_ = blob_info.replicas_[idx].blocks_;
-  scratch.RecomputeTotalSize();
-  clio::run::u32 err = 0;
-  CLIO_CO_AWAIT(ResizeBlob(scratch, new_size,
-                           blob_info.replicas_[idx].score_, err, 0));
-  Replica &rep = blob_info.replicas_[idx];
-  rep.blocks_ = scratch.blocks_;
-  rep.total_size_cache_ = new_size;
-  if (err != 0) {
-    HLOG(kWarning, "ShrinkReplica: replica {} of {} resize rc={}", idx + 1,
-         blob_name, err);
+  BlobInfo dropped;
+  {
+    Replica &rep = blob_info.replicas_[idx];
+    if (!CutBlocks(&rep.blocks_, new_size, &dropped)) CLIO_CO_RETURN;
+    rep.total_size_cache_ = new_size;
+    blob_info.BumpPlacementGen();
+    // Before the free, which is durable at once (#1513).
+    LogReplicaLayout(tag_id, blob_name, static_cast<clio::run::u32>(idx + 1),
+                     rep);
   }
-  LogReplicaLayout(tag_id, blob_name, static_cast<clio::run::u32>(idx + 1),
-                   rep);
+  clio::run::u32 err = 0;
+  CLIO_CO_AWAIT(FreeAllBlobBlocks(dropped, err));
+  if (err != 0) {
+    HLOG(kWarning, "ShrinkReplica: freeing the end of replica {} of {}: rc={}",
+         idx + 1, blob_name, err);
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -11574,18 +11649,15 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
            blob_info.blob_name_.str(), new_size, layout);
     }
     clio::run::u32 free_result = 0;
-    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
-    if (free_result == 0) {
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      TargetInfo *target_info = registered_targets_.find(pool_id);
-      if (target_info != nullptr) {
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
-            .fetch_add(Footprint(*target_info, blocks),
-                       std::memory_order_relaxed);
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->space_epoch_)
-            .fetch_add(1, std::memory_order_relaxed);
-      }
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
     }
+    SpaceOp space_op(this, pool_id);
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
+    if (free_result == 0) space_op.Credit(blocks);
   }
   if (kill_hook) KillAfterFree(blob_info.blob_name_.str());
   error_code = 0;
@@ -12195,27 +12267,18 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
            "(plan)", layout);
     }
     clio::run::u32 free_result = 0;
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
+    SpaceOp space_op(this, pool_id);
     CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
     if (free_result != 0) {
       HLOG(kWarning, "Failed to free blocks from pool {}", pool_id.major_);
     } else {
-      // Successfully freed blocks - credit target's remaining_space_.
-      // Shared READ lock only: registered_targets_ is structurally
-      // stationary on the data path; the counter is bumped lock-free
-      // via ctp::ipc::atomic_ref (no exclusive lock for an integer add).
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      TargetInfo *target_info = registered_targets_.find(pool_id);
-      if (target_info != nullptr) {
-        const clio::run::u64 bytes_freed = Footprint(*target_info, blocks);
-        clio::run::u64 now =
-            ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
-                .fetch_add(bytes_freed, std::memory_order_relaxed) +
-            bytes_freed;
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->space_epoch_)
-            .fetch_add(1, std::memory_order_relaxed);
-        HLOG(kDebug, "Updated target {} remaining_space_ by +{} bytes (now {})",
-             pool_id.major_, bytes_freed, now);
-      }
+      space_op.Credit(blocks);
     }
   }
 
@@ -12317,6 +12380,25 @@ std::string Runtime::FindWalShard(
 std::string Runtime::WalShardOfNewerBuild() const {
   return FindWalShard(
       [](uint32_t magic) { return TransactionLog::IsNewerMagic(magic); });
+}
+
+std::string Runtime::SnapshotOfNewerBuild() const {
+  const std::string &log_path = config_.performance_.metadata_log_path_;
+  if (log_path.empty()) return std::string();
+  char head[1 + 2 * sizeof(clio::run::u32)] = {0};
+  std::ifstream ifs(log_path, std::ios::binary);
+  ifs.read(head, sizeof(head));
+  CTP_MSAN_UNPOISON_OBJ(ifs);
+  CTP_MSAN_UNPOISON(head, sizeof(head));
+  if (ifs.gcount() != static_cast<std::streamsize>(sizeof(head)) ||
+      static_cast<uint8_t>(head[0]) != kSnapVersionEntry) {
+    return std::string();
+  }
+  clio::run::u32 version = 0, check = 0;
+  std::memcpy(&version, head + 1, sizeof(version));
+  std::memcpy(&check, head + 1 + sizeof(version), sizeof(check));
+  return check == ~version && version > kSnapVersion ? log_path
+                                                     : std::string();
 }
 
 bool Runtime::HasOpenWal3Shard() {
