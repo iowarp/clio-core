@@ -416,3 +416,77 @@ def t_new_node_is_not_emptied(ctx):
     ctx.ok(HOME, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True,
            timeout=OP_DEADLINE)
   _bring_back(ctx, HOLDER)
+
+
+@test('neighbour_answers_for_itself', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_neighbour_answers_for_itself(ctx):
+  """Node HOME lost its store once. The next node has the copy of that note,
+  but lost nothing: with a third node down it must decide by its own store. It
+  is asked for directories whose table is gone (an interrupted rmdir). It may
+  not make them again while a node is down (#1745), so the answer is "Host is
+  down" either way; but only a node that takes the note for its own logs that
+  it lost its store (#1602).
+
+  The directories are in "/", were made after HOME lost its store, and have
+  both table and inode on the next node: nothing they need was only on the
+  node that is down. Others like them keep their tables; they must be found,
+  so a refusal is about the missing table. The logs say which node refused.
+  With all nodes up the reason is the node that did lose its store."""
+  n, next_node, down = len(ctx.hosts), HOLDER, VIA
+  for k in range(8 * n):  # so that the others know node HOME's ids
+    ctx.ok(k % n, 'write_file', path=f'{ctx.dir}/b{k}', size=64, seed=k,
+           fsync=True)
+  h, via = ctx.hosts[HOME], ctx.hosts[next_node]
+  size = _log_size(ctx, h)
+  _take_down(ctx, HOME)
+  ctx.cl.wipe(h)
+  _bring_back(ctx, HOME)
+  ctx.check(_await_log(ctx, h, r'came back with an empty store', size, 60),
+            'the node does not say that it lost its store')
+  mine = []
+  for k in range(120):
+    d = f'{ctx.cl.mnt}/{ctx.name}_r{k}'
+    ctx.ok(HOME, 'mkdir', path=d)
+    tag = tag_of_ino(ctx.ok(HOME, 'stat', path=d)['ino'])
+    if blob_hash(tag[0], tag[1], 'd.0') % n == next_node and (
+        inode_home(ctx, HOME, d) == next_node):
+      mine.append((d, tag))
+  broken, sound = mine[::2], mine[1::2]
+  ctx.check(len(sound) >= 2, f'only {len(mine)} directories are homed there')
+  for _, tag in broken:
+    _blob_op(ctx, next_node, tag, 'd.0', 'delete')
+  # At its start it reads the note, and has no table in its memory.
+  _take_down(ctx, next_node)
+  _bring_back(ctx, next_node)
+  time.sleep(20)  # no other node still answers for it
+  ctx.metrics['notes_in_its_store'] = ' '.join(sh(via, (
+      f'cat {ctx.cl.local_root}/data/cte_metadata_log* | '
+      "grep -aoE '~emptied[.0-9]*' | sort | uniq -c"))[1].split())
+  sizes = {i: _log_size(ctx, ctx.hosts[i]) for i in (HOME, next_node)}
+  _down_and_dead(ctx, down, seen_by=next_node)
+  seen = {}
+  for what, dirs in (('sound', sound), ('broken', broken)):
+    for d, _ in dirs:
+      r = ctx.call(next_node, 'stat', path=d, timeout=OP_DEADLINE)
+      e = what + ' ' + ('ok' if r.get('ok') else
+                        str(r.get('err')).split(':')[0])
+      seen[e] = seen.get(e, 0) + 1
+  refused = [i for i in sizes if _await_log(
+      ctx, ctx.hosts[i], rf'container {i} lost its store and does not have',
+      sizes[i], 3)]
+  ctx.metrics['answers'] = str(seen)
+  ctx.metrics['refused_by_containers'] = str(refused)
+  _bring_back(ctx, down)
+  time.sleep(20)
+  size = _log_size(ctx, via)
+  ctx.err(next_node, 'stat', 'EIO', path=broken[0][0], timeout=OP_DEADLINE)
+  named = _await_log(ctx, via, rf'container {HOME} lost its own store', size,
+                     5)
+  ctx.check(HOME not in refused and seen.get('sound ok') == len(sound),
+            f'the test is wrong: the emptied node was asked, or a sound '
+            f'directory was not found: {seen}, refused by {refused}')
+  ctx.check(next_node not in refused, f'node{next_node} took the note for its '
+                                      f'own: {seen}')
+  ctx.check(set(seen) == {'sound ok', 'broken EHOSTDOWN'}, f'answers: {seen}')
+  ctx.check(named, f'the log does not name node{HOME} as the reason')
