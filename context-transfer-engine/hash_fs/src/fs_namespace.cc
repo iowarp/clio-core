@@ -680,7 +680,11 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
   item.id_ = fi->tag_id_;
   item.data_ = true;  // pages and the inode record (symlinks have one too)
   item.xattr_ = fi->has_xattr_;
-  RecordPurgeExtent(*fi, size_trusted, &item);
+  item.mark_ =
+      fi->type_ == kFsTypeFile && InodeHome(packed) != container_id_;
+  item.birth_ = fi->birth_;
+  // A stand-in's idea of the size may be off, and every node needs the mark.
+  RecordPurgeExtent(*fi, size_trusted && !item.mark_, &item);
   QueuePurge(item);
 }
 
@@ -906,12 +910,14 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
   const clio::run::u64 boundary_page = new_size / kFsPageSize;
   const clio::run::u64 boundary_off = new_size % kFsPageSize;
   bool cut = false;  // the boundary page holds nothing past the new end
+  bool gone = false;  // it was deleted (#1766): zeros would bring it back
   {
     const std::string bname = std::to_string(boundary_page);
     auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
     CLIO_CO_AWAIT(bs);
-    constexpr clio::run::u32 kNoSuchBlob = 1;  // a hole; not "owner lost"
-    cut = bs->GetReturnCode() == kNoSuchBlob ||
+    gone = bs->GetReturnCode() == clio::cte::core::kBlobGoneRc;
+    // Not there: a hole. "Owner lost" is another code.
+    cut = clio::cte::core::IsBlobAbsentRc(bs->GetReturnCode()) ||
           (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
       auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
@@ -929,7 +935,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
       std::min(kFsPageSize, old_size - boundary_page * kFsPageSize);
   constexpr clio::run::u64 kZChunk = 64 * 1024;
   auto *ipc = CLIO_IPC;
-  for (clio::run::u64 zoff = boundary_off; zoff < page_tail_end;) {
+  for (clio::run::u64 zoff = boundary_off; !gone && zoff < page_tail_end;) {
     const clio::run::u64 zlen = std::min(kZChunk, page_tail_end - zoff);
     ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
     if (zbuf.IsNull()) {
@@ -1202,6 +1208,11 @@ clio::run::TaskResume Runtime::PurgeDrain() {
     for (size_t j = i; j < end; ++j) {
       // The inode record: a key on this home's CTE container, which the
       // per-node page purge above does not reach when no page lives here.
+      if (work[j].mark_) {  // the mark stays
+        CLIO_CO_AWAIT(RecDelAt(FsPack(work[j].id_),
+                               clio::run::PoolQuery::Local()));
+        continue;
+      }
       auto r = cte_.AsyncTagDelXattr(work[j].id_, std::string(), 0,
                                      clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(r);
@@ -1225,12 +1236,42 @@ clio::run::TaskResume Runtime::PurgeDrain() {
   CLIO_TASK_BODY_END
 }
 
+namespace {
+/**
+ * Test hook (#1766): while the file CLIO_TEST_GONE_BIRTH_FILE names exists,
+ * deleted files are marked with another birth stamp, as if their ids had been
+ * given out again since. Unset: one cached getenv.
+ * @return whether to change the stamp
+ */
+bool MarkOtherBirth() {
+  static const char *const path = std::getenv("CLIO_TEST_GONE_BIRTH_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
+}  // namespace
+
 clio::run::TaskResume Runtime::PurgeLocal(const FsReq &req) {
   CLIO_TASK_BODY_BEGIN
   FsDec dec(req.str_.data(), req.str_.size());
   clio::run::u64 packed = 0;
   std::vector<clio::cte::core::TagId> tags;
   while (dec.U64(&packed)) tags.push_back(FsUnpack(packed));
+  // The marks first: no page may be missing without one.
+  FsDec marks(req.str2_.data(), req.str2_.size());
+  clio::run::u64 birth = 0;
+  while (marks.U64(&packed) && marks.U64(&birth)) {
+    std::string value;
+    FsEnc(&value).U64(MarkOtherBirth() ? birth + 1 : birth);
+    auto m = cte_.AsyncTagSetXattr(FsUnpack(packed),
+                                   clio::cte::core::kTagGoneKey, value, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(m);
+    if (m->GetReturnCode() == 0) continue;
+    // Better pages nobody can reach than pages that read as zeros.
+    HLOG(kError, "filesystem: inode {}: its deletion could not be marked "
+         "(rc {}); its pages here are kept", packed, m->GetReturnCode());
+    tags.erase(std::remove(tags.begin(), tags.end(), FsUnpack(packed)),
+               tags.end());
+  }
   if (!tags.empty()) {
     // Local: this container's share (accounting and page blobs) of each
     // file, in one call; a file with no pages here costs nothing.
@@ -1279,6 +1320,14 @@ std::vector<Runtime::FsReq> Runtime::BuildPurgeRequests(
   for (size_t j = begin; j < end; ++j) {
     if (!work[j].data_) continue;
     const clio::run::u64 packed = FsPack(work[j].id_);
+    if (work[j].mark_) {
+      // Every container: which pages the file has is not known here.
+      for (FsReq &r : requests) {
+        FsEnc e(&r.str2_);
+        e.U64(packed);
+        e.U64(work[j].birth_);
+      }
+    }
     // This container always purges too (no network): it is the inode's
     // home and may hold the tag's local share even when no page hashes here.
     bool home_listed = false;
