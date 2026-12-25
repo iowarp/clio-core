@@ -100,7 +100,11 @@ TEST_CASE("Protocol - another build that serves is remembered", "[protocol]") {
   nodes.Note(1, {true, true, kProtocolVersion});
   nodes.Note(3, {true, false, kProtocolVersion + 1});  // only starting
   REQUIRE(nodes.ForeignServing() == 0);
+  REQUIRE(nodes.Foreign(3));
+  REQUIRE_FALSE(nodes.ServesForeign(3));  // may be stood in for
   nodes.Note(3, {true, true, kProtocolVersion + 1});
+  REQUIRE(nodes.ServesForeign(3));
+  REQUIRE_FALSE(nodes.ServesForeign(1));
   REQUIRE(nodes.ForeignServing() == 4);  // node 3, plus one
   nodes.Note(2, {true, true, 0});  // a build from before the number
   REQUIRE(nodes.ForeignServing() == 3);

@@ -125,6 +125,14 @@ class PeerProtocols {
   }
 
   /**
+   * @return whether `node` is on another number and has opened its stores.
+   *         One that found out in time stops before that.
+   */
+  bool ServesForeign(u64 node) const {
+    return Foreign(node) && Get(node).serving;
+  }
+
+  /**
    * Whether a node on another number has opened its stores. It stays that way
    * until that node answers with this one's number: one that went silent may
    * still be running, cut off, and changing files.
@@ -139,7 +147,7 @@ class PeerProtocols {
   void FindForeignServing() {
     u64 found = 0;
     for (u64 n = 0; n < nodes_ && found == 0; ++n) {
-      if (Foreign(n) && Get(n).serving) found = n + 1;
+      if (ServesForeign(n)) found = n + 1;
     }
     foreign_serving_.store(found, std::memory_order_release);
   }

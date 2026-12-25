@@ -1,13 +1,31 @@
 """Builds on different protocol numbers must not work together. The other
-build is played by this one with CLIO_TEST_PROTOCOL_VERSION set."""
+build is played by this one with CLIO_TEST_PROTOCOL_VERSION set, or it is a
+real one: CLIO_SUITE_OTHER_BIN=<its bin directory>."""
+import contextlib
+import os
 import time
 
-from suite import test
+from suite import TestUnsupported, test
 from tests_fault import OP_DEADLINE, _await_log, _log_size
 from tests_replcache import _start_node
 
 _OTHER = '9999'
 _STOPPED = r'this node \(\d+\) does not start'
+
+
+@contextlib.contextmanager
+def _other_build(cl):
+  """Within the block, daemons and mounts are started from the other build."""
+  own, other = cl.bin_dir, os.environ.get('CLIO_SUITE_OTHER_BIN')
+  if other:
+    cl.bin_dir = other
+  else:
+    cl.extra_env['CLIO_TEST_PROTOCOL_VERSION'] = _OTHER
+  try:
+    yield
+  finally:
+    cl.bin_dir = own
+    cl.extra_env.pop('CLIO_TEST_PROTOCOL_VERSION', None)
 
 
 def _start_as_other(ctx, nodes):
@@ -18,12 +36,9 @@ def _start_as_other(ctx, nodes):
     cl.kill_fuse(ctx.hosts[i])
     cl.kill_runtime(ctx.hosts[i])
     sizes[i] = _log_size(ctx, ctx.hosts[i])
-  cl.extra_env['CLIO_TEST_PROTOCOL_VERSION'] = _OTHER
-  try:
+  with _other_build(cl):
     for i in nodes:
       cl.start_runtime(ctx.hosts[i])
-  finally:
-    cl.extra_env.pop('CLIO_TEST_PROTOCOL_VERSION')
   return sizes
 
 
@@ -110,12 +125,9 @@ def t_client_of_other_build(ctx):
   log = cl.log_path(h, 'fuse')
   with open(log, 'rb') as f:
     size = len(f.read())
-  cl.extra_env['CLIO_TEST_PROTOCOL_VERSION'] = _OTHER
   t0 = time.time()
-  try:
+  with _other_build(cl):
     cl._launch_fuse(h)
-  finally:
-    cl.extra_env.pop('CLIO_TEST_PROTOCOL_VERSION')
   while cl.fuse_pid(h) and time.time() - t0 < 60:
     time.sleep(0.2)
   ctx.metrics['refused_after_s'] = round(time.time() - t0, 1)
@@ -128,6 +140,21 @@ def t_client_of_other_build(ctx):
   _same(ctx, 0, ctx.p('f'), 1)
 
 
+def _same_or_error(ctx, nodes):
+  """Fail if one of `nodes` reads wrong contents from f0 to f11. What the node
+  with the other build owns may give an error."""
+  errors = 0
+  for i in nodes:
+    for k in range(12):
+      r = ctx.call(i, 'verify_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
+                   timeout=OP_DEADLINE)
+      errors += not r.get('ok')
+      ctx.check(not r.get('hang'), f'node{i} hangs on f{k}')
+      ctx.check(not r.get('ok') or r['ret']['ok'],
+                f'node{i} reads wrong contents from f{k}: {r}')
+  ctx.metrics['reads_with_error'] = f'{errors} of {12 * len(nodes)}'
+
+
 def _change(ctx, i, path):
   """@return 'ok' or the error's name of creating a file on node i"""
   r = ctx.call(i, 'write_file', path=path, size=4096, seed=3, fsync=True,
@@ -138,10 +165,11 @@ def _change(ctx, i, path):
 @test('two_builds_meet_while_serving', 'fault', min_nodes=3,
       redeploy_after=True, timeout=1200, needs_replication=True)
 def t_two_builds_meet_while_serving(ctx):
-  """Cut off from the others, one node restarts with another build: nobody
-  answers, so it serves. Once the link is back, both sides must refuse
-  changes and say why, still read what they have, and not take each other for
-  dead. With the right build on that node, changes work again."""
+  """Cut off from the others, one node's runtime restarts with another build:
+  nobody answers, so it serves. (It can't be mounted there: alone, it can't
+  know the newest root directory.) Once the link is back, both sides must say
+  so, the others must refuse changes, and no read may give wrong contents.
+  With the right build on that node, all is there and changes work again."""
   cl, n, other = ctx.cl, len(ctx.hosts), 1
   rest = [i for i in range(n) if i != other]
   for k in range(12):
@@ -154,27 +182,60 @@ def t_two_builds_meet_while_serving(ctx):
   time.sleep(45)  # until each side holds the other for dead
   cl.kill_fuse(h)
   cl.kill_runtime(h)
-  cl.extra_env['CLIO_TEST_PROTOCOL_VERSION'] = _OTHER
-  try:
-    _start_node(ctx, other)
-  finally:
-    cl.extra_env.pop('CLIO_TEST_PROTOCOL_VERSION')
+  with _other_build(cl):
+    cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, 'the cut-off node does not start')
+  time.sleep(15)  # longer than it waits for the others' numbers
+  ctx.check(cl.runtime_pid(h), 'the cut-off node does not go on')
   sizes = {i: _log_size(ctx, ctx.hosts[i]) for i in range(n)}
   for x in ctx.hosts:
     cl.heal(x)
   time.sleep(20)
-  got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in range(n)}
+  got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
   ctx.metrics['changes'] = str(got)
   ctx.check(set(got.values()) == {'EPROTO'},
             f'changes while two builds serve the volume: {got}')
   for i in range(n):
-    ctx.check(_await_log(ctx, ctx.hosts[i], r'with another build', sizes[i],
-                         10), f'node{i} does not say why it refuses')
-  for i in rest:
+    ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
+                         10), f'node{i} does not report the other build')
+  _same_or_error(ctx, rest)
+  cl.kill_runtime(h)
+  _start_node(ctx, other)
+  time.sleep(10)
+  got = {i: _change(ctx, i, ctx.p(f'later{i}')) for i in range(n)}
+  ctx.check(set(got.values()) == {'ok'}, f'changes with one build: {got}')
+  for i in range(n):
     for k in range(12):
       _same(ctx, i, ctx.p(f'f{k}'), k)
-  cl.kill_fuse(h)
-  cl.kill_runtime(h)
+
+
+@test('build_without_number_joins', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_build_without_number_joins(ctx):
+  """One node comes back with a build from before the protocol number (needs
+  CLIO_SUITE_OTHER_BIN). That build can't stop itself. The others must refuse
+  changes and say why, and nothing they have may be damaged. With the right
+  build on that node, everything is there and changes work again."""
+  if not os.environ.get('CLIO_SUITE_OTHER_BIN'):
+    raise TestUnsupported('needs the other build: CLIO_SUITE_OTHER_BIN')
+  cl, n, other = ctx.cl, len(ctx.hosts), 1
+  rest = [i for i in range(n) if i != other]
+  for k in range(12):
+    ctx.ok(k % n, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
+           fsync=True)
+  sizes = {i: _log_size(ctx, ctx.hosts[i]) for i in rest}
+  _start_as_other(ctx, [other])
+  for i in rest:
+    ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
+                         60), f'node{i} does not report the other build')
+  time.sleep(20)
+  got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
+  ctx.metrics['changes'] = str(got)
+  ctx.metrics['other_still_up'] = not _gone(ctx, other, 1)
+  ctx.check(set(got.values()) == {'EPROTO'},
+            f'changes while two builds serve the volume: {got}')
+  _same_or_error(ctx, rest)
+  cl.kill_runtime(ctx.hosts[other])
   _start_node(ctx, other)
   time.sleep(10)
   got = {i: _change(ctx, i, ctx.p(f'later{i}')) for i in range(n)}

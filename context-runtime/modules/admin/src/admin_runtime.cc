@@ -2292,6 +2292,13 @@ void Runtime::FireStuckProbes(clio::run::u32 interval_ms) {
   constexpr size_t kMaxNewProbesPerScan = 256;
   size_t fired = 0;
   for (const auto &sr : stuck) {
+    if (ipc_manager->ForeignProtocol(sr.target_node_id)) {
+      // It drops requests of this build, and its pongs would keep this one
+      // waiting for good.
+      run2run->HandleTaskProgressResult(sr.net_key, sr.replica_id,
+                                        /*gone=*/true, sr.gen);
+      continue;
+    }
     if (fired >= kMaxNewProbesPerScan) break;
     if (!probed.insert(key_of(static_cast<size_t>(sr.net_key), sr.replica_id))
              .second) {
@@ -2363,6 +2370,13 @@ void Runtime::FireIdleProbes() {
       last_dead_reprobe_[node] = now;
     } else {
       last_dead_reprobe_.erase(node);
+      // A probe to a node with another build fails at once: only pongs tell
+      // whether it is alive.
+      if (ipc_manager->ForeignProtocol(node) &&
+          (ipc_manager->NsSincePong(node) / 1e9 < ProbeSilenceSec() ||
+           awaiting_votes_.count(node) != 0)) {
+        continue;
+      }
       const clio::run::u64 heard_ns = ipc_manager->NsSinceHeardFrom(node);
       // A node we failed to send to recently is probed even while it is
       // heard from: one-way loss (it reaches us, we cannot reach it) never

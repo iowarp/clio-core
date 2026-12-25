@@ -1132,13 +1132,14 @@ class IpcManager {
    * be nothing but a broken link. The verdict alone decides, as before, where
    * there are no votes: with SWIM on, without a control channel, and about a
    * node added while this one runs (the control channel does not ping it).
-   * A node on another protocol number is never stood in for: it may be
-   * serving, and what it stored since may mean something else here.
+   * A node that serves with another protocol number is never stood in for:
+   * what it stored since may mean something else here. One that stopped
+   * before it served left its files as they were.
    * @param node_id a node that IsAlive() says is down
    * @return false while it may still be serving others
    */
   bool MayStandInFor(u64 node_id) const {
-    if (protocols_.Foreign(node_id)) return false;  // it serves its own files
+    if (protocols_.ServesForeign(node_id)) return false;
     return node_id >= kHeardSlots ||
            TakeoverVotes::Allows(
                may_stand_in_[node_id].load(std::memory_order_acquire));
