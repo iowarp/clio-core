@@ -345,8 +345,11 @@ bool Runtime::StaleStandInBlockLocked(const TableBlockKey &key,
 
 int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
                             clio::run::u32 cte_rc) {
+  return BlobReadErrno(NaturalBlockOwner(dir, k), cte_rc);
+}
+
+int Runtime::BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc) {
   if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return EIO;
-  const clio::run::u32 owner = NaturalBlockOwner(dir, k);
   auto *ipc = CLIO_IPC;
   auto *pm = CLIO_POOL_MANAGER;
   const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);

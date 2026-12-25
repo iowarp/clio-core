@@ -3115,6 +3115,26 @@ def t_nodes_started_a_minute_apart(ctx):
         round(time.time() - t0, 1)
 
 
+def _reads_of_known_files(ctx, via, files, late):
+  """Read each file (the k-th has 64 bytes of seed k) that node `via` can look
+  up. One that cannot be read must say within 5 s that the host is down; what
+  does otherwise is added to `late`.
+  @return the errors"""
+  errs = []
+  for k, p in enumerate(files):
+    if not ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE).get('ok'):
+      continue
+    t0 = time.time()
+    r = ctx.call(via, 'verify_file', path=p, size=64, seed=k,
+                 timeout=OP_DEADLINE)
+    took = time.time() - t0
+    if not r.get('ok'):
+      errs.append(str(r.get('err'))[:80])
+      if took > 5 or 'EHOSTDOWN' not in str(r.get('err')):
+        late.append(f'read of {p}: {errs[-1]} in {took:.1f} s')
+  return errs
+
+
 @test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=2400, needs_replication=True)
 def t_emptied_while_node_down(ctx):
@@ -3122,9 +3142,10 @@ def t_emptied_while_node_down(ctx):
   every file that existed it may say what is wrong, but not that there is no
   such file: a program would then create it again (#1602, #1606). Once the
   failover had its time, it says so at once: where the only copy is lost too,
-  each access used to wait 15 s and then report an I/O error (#1761)."""
+  each access used to wait 15 s and then report an I/O error (#1761). The same
+  for the data of a file that can still be looked up."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  gone, late = {}, []
+  gone, late, unread = {}, [], 0
   for down in (i for i in range(n) if i != home):
     files = []
     for k in range(24):
@@ -3153,6 +3174,11 @@ def t_emptied_while_node_down(ctx):
       ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
                f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
+      if when != 'at once':
+        errs = _reads_of_known_files(ctx, via, files, late)
+        unread += len(errs)
+        ctx.note(f'node{down} down: the data of {len(errs)} more cannot be '
+                 f'read, {sorted(set(errs))}')
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
     ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
@@ -3161,7 +3187,9 @@ def t_emptied_while_node_down(ctx):
         cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
-  ctx.metrics['no_such_file'] = str(gone)
+  ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread)
+  ctx.check(unread > 0, 'the data of every known file could be read: that '
+                        'part checked nothing')
   ctx.check(not any(gone.values()),
             f'existing files called missing: {gone}')
   ctx.check(not late, f'{len(late)} accesses did not say at once that the host '

@@ -870,7 +870,7 @@ class Client : public clio::cte::core::Client {
       }
       ret = static_cast<FsSsize>(got);
     } else {
-      errno = EIO;
+      errno = t->GetReturnCode() == EHOSTDOWN ? EHOSTDOWN : EIO;
       ret = -1;
     }
     ipc->FreeBuffer(shm);

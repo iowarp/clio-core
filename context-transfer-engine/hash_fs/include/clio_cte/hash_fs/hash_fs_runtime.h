@@ -1614,10 +1614,17 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume WriteBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                        BlockBlobWrite &blob, int &rc);
   /**
-   * The errno of a table block the CTE could not read. EHOSTDOWN if its owner
-   * has been down for longer than a failover takes and no copy is left: that
-   * lasts until the owner is back, so the asking node must not wait for a
-   * stand-in as it does after EIO (#1761).
+   * The errno of a blob the CTE could not read. EHOSTDOWN if its owner has
+   * been down for longer than a failover takes and no copy is left: that lasts
+   * until the owner is back, so nobody must wait for a stand-in as after EIO
+   * (#1761).
+   * @param owner the container the blob's name hashes to
+   * @param cte_rc the CTE's return code, not 0 and not "no such blob"
+   * @return EHOSTDOWN or EIO
+   */
+  int BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc);
+  /**
+   * The errno of a table block the CTE could not read (BlobReadErrno).
    * @param dir directory id
    * @param k block index
    * @param cte_rc the CTE's return code, not 0 and not "no such blob"
