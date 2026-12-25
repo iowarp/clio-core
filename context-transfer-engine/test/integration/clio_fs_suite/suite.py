@@ -554,7 +554,7 @@ def main():
     logf.write(line + '\n')
     logf.flush()
 
-  groups = set(args.groups.split(','))
+  groups = set(filter(None, args.groups.split(',')))
   only = set(filter(None, args.only.split(',')))
   skip = set(filter(None, args.skip.split(',')))
   wrong = wrong_names(groups, only, skip)
@@ -567,6 +567,10 @@ def main():
   if big:
     log(f'LEFT OUT, {len(hosts)} node(s) are too few: {" ".join(big)}')
   sel = [t for t in sel if len(hosts) >= t['min_nodes']]
+  if not sel or only & set(big):
+    log('NOTHING RUN: a test asked for by name was left out' if sel else
+        'NOTHING RUN: no test is left')
+    return 2
   # Fault tests last: they deliberately break the deployment.
   order = {'posix': 0, 'dist': 1, 'dirs': 2, 'apps': 3, 'perf': 4,
            'stress': 5, 'tier': 5, 'cache': 5, 'safe': 7, 'fault': 6,
