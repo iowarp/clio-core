@@ -1052,7 +1052,16 @@ class Client : public clio::cte::core::Client {
   static bool FsyncDeferred();
 
   /**
+   * Take a failed write of a tag on this node that this process has not
+   * reported yet. Other processes and nodes still learn of it (#1732).
+   * @param tag the tag
+   * @return the failed write's rc, or 0
+   */
+  clio::run::u32 TakeWriteFailure(const clio::cte::core::TagId &tag);
+
+  /**
    * Make one CTE tag durable: SyncTag, broadcast to every core container.
+   * Fails once per process for a write that failed on any node.
    * @param tag the tag (null is a no-op)
    * @param lost_node out (optional): a container's node was down
    * @param liveness_change_ns out (optional): when the latest peer death the

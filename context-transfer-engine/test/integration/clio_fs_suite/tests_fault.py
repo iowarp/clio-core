@@ -2857,6 +2857,45 @@ def t_failed_flush_then_node_lost(ctx):
   ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
 
 
+@test('failed_flush_fsync_elsewhere', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1200)
+def t_failed_flush_fsync_elsewhere(ctx):
+  """#1732: a buffered write fails when node 0 flushes it, and the other nodes
+  fsync the file first. That must not use up the report: every node says EIO,
+  node 0 too. Emptied on node 0 and written again, the file is clean there."""
+  import errno
+  ctx.require_cap('per_handle_peer_loss')
+  size, path = 8 * MiB, f'{ctx.dir}/f'
+  ctx.ok(0, 'write_file', path=path, size=size, seed=40, fsync=True)
+  h = ctx.ok(0, 'open', path=path, flags='rw')
+  others = {i: ctx.ok(i, 'open', path=path, flags='rw')
+            for i in range(1, len(ctx.hosts))}
+  ctx.cl.fail_flushes(ctx.hosts[0], True)
+  try:
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=41, timeout=600)
+    ctx.ok(0, 'push_dirty', h=h, timeout=600)
+    time.sleep(3)  # flushed, retried and given up
+  finally:
+    ctx.cl.fail_flushes(ctx.hosts[0], False)
+
+  def fsync(i, hd):
+    r = ctx.call(i, 'fsync', h=hd, timeout=600)
+    return 'ok' if r.get('ok') else errno.errorcode.get(r.get('errno'))
+  got = {f'node{i}': fsync(i, hd) for i, hd in others.items()}
+  got['node0'] = fsync(0, h)
+  ctx.metrics['fsyncs'] = got
+  ctx.check(set(got.values()) == {'EIO'}, f'a write of node 0 failed for good; '
+            f'fsyncs, node 0 last: {got}; expected EIO everywhere')
+  for i, hd in others.items():
+    ctx.call(i, 'close', h=hd)  # may report the loss again
+  ctx.ok(0, 'ftruncate', h=h, size=0)
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=42, timeout=600)
+  ctx.ok(0, 'fsync', h=h, timeout=600)
+  ctx.ok(0, 'close', h=h)
+  v = ctx.ok(0, 'verify_file', path=path, size=size, seed=42, timeout=600)
+  ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
+
+
 @test('synced_size_standin_dies', 'fault', min_nodes=4, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_synced_size_standin_dies(ctx):

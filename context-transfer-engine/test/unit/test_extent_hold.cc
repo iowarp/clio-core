@@ -68,6 +68,7 @@
 
 #include "clio_cte/core/commit_log.h"
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/core/known_failures.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
 #include "runtime_server.h"
@@ -1852,6 +1853,35 @@ TEST_CASE("sync result: a lost node does not hide a failed write (#1722)",
       static_cast<clio::run::Task *>(&failed)));
   origin.SetReturnCode(lost);
   REQUIRE(origin.ResultRc() == kSyncIoRc);
+}
+
+TEST_CASE("sync result: every client reports a failed write once (#1732)",
+          "[sync_rc]") {
+  using clio::cte::core::KnownFailures;
+  using clio::cte::core::SyncTagTask;
+  const clio::cte::core::TagId tag(1, 2), other(1, 3);
+  const clio::run::u64 a1 = (1ull << 48) | 10, a2 = (1ull << 48) | 11;
+  const clio::run::u64 b1 = (2ull << 48) | 10;
+  KnownFailures one, two;
+  REQUIRE(one.Of(tag).empty());
+  REQUIRE(one.Add(tag, a1));
+  REQUIRE(!one.Add(tag, a1));
+  REQUIRE(two.Add(tag, a1));  // the other client has not reported it
+  REQUIRE(one.Add(tag, b1));
+  REQUIRE(one.Of(tag).size() == 2);
+  REQUIRE(one.Add(tag, a2));  // a node's next failure replaces its last
+  REQUIRE(one.Of(tag).size() == 2);
+  REQUIRE(!one.Add(tag, a2));
+  REQUIRE(one.Of(other).empty());
+  // A broadcast hands the caller the failures of all nodes.
+  SyncTagTask origin;
+  for (const clio::run::u64 id : {a1, b1}) {
+    SyncTagTask replica;
+    replica.failures_.push_back(id);
+    origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+        static_cast<clio::run::Task *>(&replica)));
+  }
+  REQUIRE(origin.failures_ == std::vector<clio::run::u64>({a1, b1}));
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the
