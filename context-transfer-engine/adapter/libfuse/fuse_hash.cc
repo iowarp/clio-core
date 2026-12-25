@@ -3799,7 +3799,7 @@ bool MountFs() {
                  (g_direct_io || g_job_direct_io) ? "on" : "off");
   }
   Attr root;
-  if (Stat("/", &root) != 0 || !root.is_dir) {
+  if (g_cfs->AwaitRoot() != 0 || Stat("/", &root) != 0 || !root.is_dir) {
     std::fprintf(stderr, "clio_cte_fuse: hash_fs has no root directory\n");
     return false;
   }

@@ -37,6 +37,7 @@
 #include <clio_cte/core/record_log.h>
 #include <clio_runtime/types.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -55,6 +56,12 @@ namespace clio::cte::replication {
  * not to trust (#1697). An entry is logged once per outage, however often
  * the blob changes, and leaves the list when the holder has the owner's
  * state on its disk. Thread-safe; sends nothing.
+ *
+ * The file can outlive the store it describes (a replaced disk). It names
+ * the store; found with another one, "the owner has nothing" no longer means
+ * deleted. Its entries are then *unknown*: the copy is still known to be
+ * older, but nobody has the current bytes. They are never worked on, and
+ * stay until the owner replaces or deletes the blob (Settle()).
  */
 class MissedList {
  public:
@@ -76,9 +83,13 @@ class MissedList {
    * Keep the list in a file from now on.
    * @param path log file path
    * @param keep take over what the file lists; false discards it
+   * @param store id of the store the owner has now; what the file lists for
+   *        another one becomes unknown
    * @return false when the file can't be used: the list is in memory only
    */
-  bool Open(const std::string &path, bool keep);
+  bool Open(const std::string &path, bool keep, clio::run::u64 store);
+  /** @return whether Open() refused a file a newer build wrote */
+  bool Newer() const { return log_.Newer(); }
   /**
    * `holder` missed a change of a blob or tag xattr.
    * @param holder the container
@@ -97,7 +108,30 @@ class MissedList {
   bool Has(clio::run::u32 holder, const clio::cte::core::TagId &tag,
            const std::string &name) const;
   /**
-   * Take the entries to work on. They stay listed until End().
+   * @param tag the blob's tag
+   * @param name the blob's name
+   * @return whether the owner lost what it had of the blob, and some copy of
+   *         it is known to be older
+   */
+  bool Unknown(const clio::cte::core::TagId &tag,
+               const std::string &name) const;
+  /** @return the number of unknown entries (cheap) */
+  size_t NumUnknown() const {
+    return num_unknown_.load(std::memory_order_acquire);
+  }
+  /**
+   * The owner has the current state of a blob or tag xattr again: replaced,
+   * deleted, or read from a copy that missed nothing. Its older copies are now to be
+   * brought up to date like any other.
+   * @param tag the blob's tag
+   * @param name the blob's name, or the xattr's key
+   * @param xattr it is a tag xattr
+   */
+  void Settle(const clio::cte::core::TagId &tag, const std::string &name,
+              bool xattr = false);
+  /**
+   * Take the entries to work on, unknown ones excepted. They stay listed
+   * until End().
    * @param due says whether a holder can be worked on now (called with the
    *        list locked)
    * @return one Work per such holder
@@ -116,7 +150,7 @@ class MissedList {
    * @return false when it can't: a change must not be called durable
    */
   bool Sync();
-  /** @return the number of entries, those being worked on included */
+  /** @return the number of entries, unknown and taken ones included */
   size_t Size() const;
 
  private:
@@ -140,10 +174,17 @@ class MissedList {
   /** Write the log anew if it is broken, has only settled entries, or grew
    *  to more than twice its size after the last time (mu_ held). */
   void CompactLocked();
+  /** The file is of another store: nothing it lists can be worked on (mu_
+   *  held). */
+  void ForgetStoreLocked();
 
   mutable std::mutex mu_;
   ByHolder due_;   ///< to be worked on
   ByHolder busy_;  ///< taken; may be in due_ again as well
+  ByHolder unknown_;  ///< the owner lost its state; never in due_ as well
+  std::atomic<size_t> num_unknown_{0};  ///< entries of unknown_
+  clio::run::u64 store_ = 0;       ///< the owner's store
+  clio::run::u64 file_store_ = 0;  ///< the one the file names
   clio::cte::core::RecordLog log_;
   bool broken_ = false;  ///< an append failed: the file lacks an entry
   clio::run::u64 compact_at_ = 0;  ///< bytes appended that trigger a rewrite

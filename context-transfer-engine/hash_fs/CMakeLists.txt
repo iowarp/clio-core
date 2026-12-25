@@ -16,6 +16,8 @@ add_clio_module_runtime(
     src/fs_block_persist.cc
     src/fs_home_cache.cc
     src/fs_lease.cc
+    src/fs_sys_records.cc
+    src/fs_volume.cc
     src/autogen/hash_fs_lib_exec.cc
 )
 

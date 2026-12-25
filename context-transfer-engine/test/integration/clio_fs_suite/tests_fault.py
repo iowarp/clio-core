@@ -1991,6 +1991,578 @@ def t_kill_between_free_and_wal(ctx):
               'blocks that were freed and given to another file')
 
 
+def _create_until_ok(ctx, i, path, secs):
+  """Create `path` (O_EXCL) through node i, retrying for `secs`.
+  @return (its inode number, seconds it took)"""
+  t0 = time.time()
+  while True:
+    r = ctx.call(i, 'write_file', path=path, size=64, seed=1, flags='wcx',
+                 fsync=False, timeout=OP_DEADLINE)
+    if r.get('ok'):
+      return ctx.ok(i, 'stat', path=path)['ino'], round(time.time() - t0, 1)
+    ctx.check(time.time() - t0 < secs,
+              f'node{i} created no file in {secs} s: {r.get("err")}')
+    time.sleep(1)
+
+
+def _restart_one(ctx, i):
+  """SIGKILL node i's daemon and FUSE client and start them again."""
+  cl, h = ctx.cl, ctx.hosts[i]
+  cl.kill_fuse(h)
+  cl.kill_runtime(h)
+  _start_one(ctx, i)
+
+
+def _start_one(ctx, i):
+  cl, h = ctx.cl, ctx.hosts[i]
+  cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, f'node{i} {h}: runtime did not start')
+  ctx.check(cl.mount(h) is True, f'node{i} {h}: mount failed')
+  cl.agents.pop(h, None)
+
+
+def _all_distinct(ctx, inos):
+  """Check that no two files of {path: inode} share an inode."""
+  seen = {}
+  for p, ino in inos.items():
+    ctx.check(ino not in seen, f'{p} and {seen.get(ino)} have the same inode '
+                               f'id {ino}')
+    seen[ino] = p
+
+
+@test('creates_after_restart_with_node_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3000, needs_replication=True)
+def t_creates_after_restart_with_node_down(ctx):
+  """A node is restarted while another one is down: every other node takes
+  its turn, so the owners of the system tags' names are among them. The node
+  must create files at once, not only when the other is back. It is then
+  restarted several times with creates in between, and no inode id may be
+  used twice (#1595)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  inos = {}
+  for k in range(3):
+    inos[f'{ctx.dir}/first{k}'], _ = _create_until_ok(
+        ctx, home, f'{ctx.dir}/first{k}', 10)
+  for down in (i for i in range(n) if i != home):
+    ctx.note(f'node{down} down while node{home} restarts')
+    via = next(i for i in range(n) if i not in (home, down))
+    cl.kill_fuse(ctx.hosts[home])
+    cl.kill_runtime(ctx.hosts[home])
+    cl.kill_fuse(ctx.hosts[down])
+    cl.kill_runtime(ctx.hosts[down])
+    _start_one(ctx, home)
+    for k in range(3):
+      p = f'{ctx.dir}/down{down}_{k}'
+      inos[p], took = _create_until_ok(ctx, home, p, 60)
+      ctx.metrics[f'node{down}_down_create{k}_s'] = took
+    _start_one(ctx, down)
+    p = f'{ctx.dir}/via{via}_{down}'
+    inos[p], _ = _create_until_ok(ctx, via, p, 60)
+  for r in range(4):
+    _restart_one(ctx, home)
+    for k in range(20):
+      p = f'{ctx.dir}/again{r}_{k}'
+      inos[p], _ = _create_until_ok(ctx, home, p, 60)
+  _all_distinct(ctx, inos)
+  for i in range(n):
+    got = {p: ctx.ok(i, 'stat', path=p)['ino'] for p in inos}
+    ctx.check(got == inos, f'node{i} sees other inodes than at creation')
+
+
+def _missing_or_down(ctx, i, path):
+  """What a stat of `path`, which does not exist, says through node i."""
+  r = ctx.call(i, 'stat', path=path, timeout=OP_DEADLINE)
+  ctx.check(not r.get('ok'), f'{path} exists')
+  return 'down' if 'EHOSTDOWN' in str(r['err']) or \
+      'Host is down' in str(r['err']) else str(r['err'])
+
+
+def _reads_while_unchecked(ctx, home, dirs):
+  """Node `home` does not know the volume's version yet: what exists is
+  served, and what it does not have is "Host is down", not "no such file".
+  @return how many directories said so"""
+  down = 0
+  for d in dirs:
+    ctx.ok(home, 'verify_file', path=f'{d}/f', size=64, seed=1)
+    says = _missing_or_down(ctx, home, f'{d}/none')
+    ctx.check(says == 'down' or 'ENOENT' in says, f'{d}/none: {says}')
+    down += says == 'down'
+  return down
+
+
+@test('creates_recover_when_lookup_failed', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3000, needs_replication=True)
+def t_creates_recover(ctx):
+  """The restarted node's log says nothing about the volume (test hook), and
+  another node is down. First as on the first start after an upgrade, when no
+  node's log does: if the one that is down owns the system tag's name, the
+  node can know neither the volume's version nor its earlier reservation. It
+  must serve what it has, refuse changes, and take them again by itself once
+  the other node is back. Then with the other nodes' logs: any of them can
+  answer, and nothing may be refused (#1595, #1602)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  inos, refused, says_down = {}, {'1': 0, '2': 0}, 0
+  dirs = [f'{ctx.dir}/d{k}' for k in range(12)]
+  for d in dirs:
+    ctx.ok(home, 'makedirs', path=d)
+    ctx.ok(home, 'write_file', path=f'{d}/f', size=64, seed=1, fsync=True)
+    inos[f'{d}/f'] = ctx.ok(home, 'stat', path=f'{d}/f')['ino']
+  for hook, down in [(k, i) for k in '12' for i in range(n) if i != home]:
+    for i in (home, down):
+      cl.kill_fuse(ctx.hosts[i])
+      cl.kill_runtime(ctx.hosts[i])
+    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = hook
+    try:
+      _start_one(ctx, home)
+    finally:
+      cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
+    time.sleep(20)  # until it knows that the other node is down
+    p = f'{ctx.dir}/early{hook}{down}'
+    r = ctx.call(home, 'write_file', path=p, size=64, seed=1, flags='wcx',
+                 timeout=OP_DEADLINE)
+    ctx.metrics[f'hook{hook}_node{down}_down'] = \
+        'created' if r.get('ok') else r['err']
+    if r.get('ok'):
+      inos[p] = ctx.ok(home, 'stat', path=p)['ino']
+    else:
+      refused[hook] += 1
+      says_down += _reads_while_unchecked(ctx, home, dirs)
+    _start_one(ctx, down)
+    p = f'{ctx.dir}/back{hook}{down}'
+    inos[p], took = _create_until_ok(ctx, home, p, 60)
+    ctx.metrics[f'hook{hook}_node{down}_back_create_s'] = took
+    for d in dirs:
+      ctx.check('ENOENT' in _missing_or_down(ctx, home, f'{d}/none'),
+                f'{d}/none is still unknown')
+  _all_distinct(ctx, inos)
+  ctx.metrics.update(refused=str(refused), says_down=says_down)
+  ctx.check(refused['1'] > 0, 'no node that was down owned the tag\'s name: '
+                              'the test checked nothing')
+  ctx.check(refused['2'] == 0, 'changes refused although a live node knows '
+                               'the volume')
+
+
+@test('newer_node_stops_the_others', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_newer_node_stops_the_others(ctx):
+  """One node is restarted with a build of a newer volume format (test
+  hook). The others could misread what it writes: they must stop serving,
+  reads as well, and say why (#1602)."""
+  cl, n, new = ctx.cl, len(ctx.hosts), 1
+  ctx.ok(0, 'write_file', path=ctx.p('f'), size=4096, seed=1, fsync=True)
+  sizes = _runtime_log_sizes(ctx)
+  cl.extra_env['CLIO_TEST_VOLUME_VERSION'] = '99'
+  try:
+    _restart_one(ctx, new)
+  finally:
+    cl.extra_env.pop('CLIO_TEST_VOLUME_VERSION')
+  t0 = time.time()
+  for i in (i for i in range(n) if i != new):
+    for op, kw in (('stat', {}), ('verify_file', dict(size=4096, seed=1)),
+                   ('listdir', {}),
+                   ('write_file', dict(size=64, seed=2, flags='wcx'))):
+      p = {'listdir': ctx.dir, 'write_file': ctx.p(f'new{i}')}.get(
+          op, ctx.p('f'))
+      while ctx.call(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
+        ctx.check(op != 'write_file' and time.time() - t0 < 60,
+                  f'node{i} still serves {op}')
+        time.sleep(1)
+    h = ctx.hosts[i]
+    said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/{h}.runtime.log '
+                 f'| grep -c "written by a newer build"')[1].strip()
+    ctx.check(said != '0', f'node{i} does not say why')
+  ctx.metrics['stopped_after_s'] = round(time.time() - t0, 1)
+
+
+@test('nodes_started_a_minute_apart', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_nodes_started_a_minute_apart(ctx):
+  """Every node is stopped, and they are started a minute apart: first with
+  their stores, then as a new volume. Each must come up, find every file and
+  create new ones, and no inode id may be used twice (#1602)."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  for wipe in (False, True):
+    inos = {}
+    if not wipe:
+      _create_everywhere(ctx, 'before', inos)
+    parallel(cl.kill_fuse, ctx.hosts)
+    parallel(cl.kill_runtime, ctx.hosts)
+    if wipe:
+      parallel(cl.wipe, ctx.hosts)
+    for i, h in enumerate(ctx.hosts):
+      time.sleep(60 if i else 0)
+      cl.start_runtime(h)
+    ctx.check(all(parallel(cl.runtime_up, ctx.hosts)), 'a runtime did not '
+                                                       'start')
+    ctx.check(all(m is True for m in parallel(cl.mount, ctx.hosts)),
+              'mount failed')
+    cl.agents.clear()
+    t0 = time.time()
+    if wipe:
+      ctx.ok(0, 'makedirs', path=ctx.dir)
+    for i in range(n):
+      got = {p: ctx.ok(i, 'stat', path=p)['ino'] for p in inos}
+      ctx.check(got == inos, f'node{i} sees other inodes than before')
+    _create_everywhere(ctx, 'after', inos)
+    _all_distinct(ctx, inos)
+    ctx.metrics[f'{"new" if wipe else "old"}_volume_s'] = \
+        round(time.time() - t0, 1)
+
+
+@test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_emptied_while_node_down(ctx):
+  """A node comes back with an empty store while another one is down. For
+  every file that existed it may say what is wrong, but not that there is no
+  such file: a program would then create it again (#1602, #1606)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  gone = {}
+  for down in (i for i in range(n) if i != home):
+    files = []
+    for k in range(24):
+      d = f'{ctx.dir}/e{down}_{k}'
+      ctx.ok(k % n, 'makedirs', path=d)
+      ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
+      files.append(f'{d}/f')
+    for i in (home, down):
+      cl.kill_fuse(ctx.hosts[i])
+      cl.kill_runtime(ctx.hosts[i])
+    cl.wipe(ctx.hosts[home])
+    cl.start_runtime(ctx.hosts[home])
+    ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
+    via = next(i for i in range(n) if i not in (home, down))
+    for when in ('at once', '30 s later'):
+      said = [str(r.get('err')) for r in (
+          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
+              if not r.get('ok')]
+      ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
+               f'readable, {sorted(set(said))}')
+      gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
+      time.sleep(30 if when == 'at once' else 0)
+    cl.start_runtime(ctx.hosts[down])
+    ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
+    time.sleep(5)
+    ctx.check(all(m is True for m in parallel(
+        cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
+    for i in (home, down):
+      cl.agents.pop(ctx.hosts[i], None)
+  ctx.metrics['no_such_file'] = str(gone)
+  ctx.check(not any(gone.values()),
+            f'existing files called missing: {gone}')
+
+
+@test('emptied_node_before_it_knows', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_emptied_before_it_knows(ctx):
+  """A node comes back with an empty store while another one is down, and
+  cannot learn the volume's version (test hook: nobody's log has it, and the
+  one that is down owns the system tag's name). Until it knows, it must not
+  say "no such file" for a file that exists. It serves everything again once
+  the other node is back (#1602)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  h, unchecked = ctx.hosts[home], 0
+  for down in (i for i in range(n) if i != home):
+    via = next(i for i in range(n) if i not in (home, down))
+    files = [f'{ctx.dir}/b{down}_{k}/f' for k in range(24)]
+    for k, p in enumerate(files):
+      ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+      ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+    sizes = _runtime_log_sizes(ctx)
+    for i in (home, down):
+      _take_down(ctx, i)
+    cl.wipe(h)
+    cl.extra_env['CLIO_TEST_IGNORE_LOCAL_SYS_TAGS'] = '1'
+    try:
+      cl.start_runtime(h)
+    finally:
+      cl.extra_env.pop('CLIO_TEST_IGNORE_LOCAL_SYS_TAGS')
+    ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+    # It says so only once the node that is down counts as dead.
+    said, t0 = '0', time.time()
+    while said == '0' and time.time() - t0 < 40:
+      time.sleep(1)
+      said = sh(h, f'tail -c +{sizes[h] + 1} {cl.run_dir}/logs/'
+                   f'{h}.runtime.log '
+                   f'| grep -c "has no record of the volume"')[1].strip()
+    if said != '0':
+      unchecked += 1
+      errs = [str(r.get('err')) for r in (
+          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
+              if not r.get('ok')]
+      ctx.metrics[f'node{down}_down'] = f'{len(errs)} of {len(files)} failed'
+      ctx.check(not any('ENOENT' in e for e in errs),
+                f'existing files called missing: {errs[:3]}')
+    cl.start_runtime(ctx.hosts[down])
+    ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
+    ctx.check(all(m is True for m in parallel(
+        cl.mount, [h, ctx.hosts[down]])), 'mount failed')
+    for i in (home, down):
+      cl.agents.pop(ctx.hosts[i], None)
+    for i in range(n):
+      for k, p in enumerate(files):
+        ctx.ok(i, 'verify_file', path=p, size=64, seed=k)
+    _create_until_ok(ctx, home, f'{ctx.dir}/after{down}', 60)
+  ctx.check(unchecked > 0, 'the node always knew the version: the test '
+                           'checked nothing')
+
+
+@test('emptied_home_keeps_names', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_emptied_home_keeps_names(ctx):
+  """The home of "/" comes back with an empty store while the node with its
+  copies is down, and meanwhile names are made: in "/", in directories that
+  existed, and those directories again. Each may fail. Once the copies are
+  back, "/" and every directory must have all they had, and what was made
+  (#1602)."""
+  cl, n, home, holder, via = ctx.cl, len(ctx.hosts), 1, 2, 0
+  dirs = [f'{ctx.dir}/k{k}' for k in range(24)]
+  tops = [f'{cl.mnt}/{ctx.name}_top{k}' for k in range(4)]
+  for k, d in enumerate(dirs):
+    ctx.ok(k % n, 'makedirs', path=d)
+    ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
+  for k, p in enumerate(tops):
+    ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+  for i in (home, holder):
+    _take_down(ctx, i)
+  cl.wipe(ctx.hosts[home])
+  cl.start_runtime(ctx.hosts[home])
+  ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
+  time.sleep(20)  # until the holder counts as down
+  made, errs = [], {}
+  for d in [cl.mnt] + dirs:
+    if d != cl.mnt:
+      ctx.call(via, 'mkdir', path=d, timeout=OP_DEADLINE)
+    p = f'{d}/{ctx.name}_new'
+    r = ctx.call(via, 'write_file', path=p, size=64, seed=7, fsync=True,
+                 timeout=OP_DEADLINE)
+    if r.get('ok'):
+      made.append(p)
+    else:
+      e = str(r.get('err'))[:40]
+      errs[e] = errs.get(e, 0) + 1
+  ctx.metrics['made_meanwhile'] = f'{len(made)} of {len(dirs) + 1}, {errs}'
+  cl.start_runtime(ctx.hosts[holder])
+  ctx.check(cl.runtime_up(ctx.hosts[holder]) is True, 'runtime did not start')
+  time.sleep(10)
+  back = [ctx.hosts[home], ctx.hosts[holder]]
+  ctx.check(all(m is True for m in parallel(cl.mount, back)), 'mount failed')
+  for h in back:
+    cl.agents.pop(h, None)
+  ctx.note(f'"/" now: {ctx.ok(via, "listdir", path=cl.mnt)}')
+  lost = []
+  for i in range(n):
+    old = [(f'{d}/f', k) for k, d in enumerate(dirs)]
+    for p, seed in old + list(zip(tops, range(4))) + [(p, 7) for p in made]:
+      r = ctx.call(i, 'verify_file', path=p, size=64, seed=seed,
+                   timeout=OP_DEADLINE)
+      if not r.get('ok'):
+        lost.append(f'node{i} {p}: {r.get("err")}')
+  ctx.check(not lost, f'{len(lost)} reads of {n * (len(dirs) + 4)} old and '
+                      f'{n * len(made)} new files failed: {lost[:3]}')
+  for p in tops + [p for p in made if os.path.dirname(p) == cl.mnt]:
+    ctx.call(via, 'unlink', path=p)
+
+
+@test('emptied_home_without_copies', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200)
+def t_emptied_home_without_copies(ctx):
+  """Without second copies a node loses its disk: its share is gone. With all
+  nodes up nothing may wait for copies that cannot exist: a lost name gives
+  an error at once, can be removed and made again, and the log says so. What
+  the other nodes hold stays (#1602)."""
+  cl, n, home = ctx.cl, len(ctx.hosts), 1
+  if cl.replication != 'none':
+    raise TestUnsupported('needs --replication none')
+  files = [f'{ctx.dir}/n{k}/f' for k in range(24)]
+  for k, p in enumerate(files):
+    ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+    ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+  h, size = ctx.hosts[home], _runtime_log_sizes(ctx)[ctx.hosts[home]]
+  _take_down(ctx, home)
+  cl.wipe(h)
+  cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+  t0 = time.time()
+  ctx.check(cl.mount(h) is True, 'mount failed')
+  cl.agents.pop(h, None)
+  ctx.metrics['mount_s'] = round(time.time() - t0, 1)
+  time.sleep(15)  # until every node has answered
+  seen, slowest = {}, 0.0
+  for p in files:
+    t0 = time.time()
+    r = ctx.call(0, 'stat', path=p, timeout=OP_DEADLINE)
+    slowest = max(slowest, time.time() - t0)
+    e = 'ok' if r.get('ok') else str(r.get('err'))[:20]
+    seen[e] = seen.get(e, 0) + 1
+  ctx.metrics['old_files'], ctx.metrics['slowest_stat_s'] = (str(seen),
+                                                             round(slowest, 1))
+  ctx.note(f'"/" now: {ctx.ok(0, "listdir", path=cl.mnt)}')
+  ctx.check('EHOSTDOWN' not in str(seen), f'waits for a node that is up: '
+                                          f'{seen}')
+  ctx.check(slowest < 20, f'a lost name took {slowest:.0f} s')
+  said = sh(h, f'tail -c +{size + 1} {cl.run_dir}/logs/{h}.runtime.log '
+               f'| grep -c "an empty store"')[1].strip()
+  ctx.check(said != '0', 'the log does not say that the store was lost')
+  for k, p in enumerate(files):  # the way out: remove and make again
+    d = os.path.dirname(p)
+    if ctx.call(0, 'stat', path=p, timeout=OP_DEADLINE).get('ok'):
+      continue
+    ctx.call(0, 'unlink', path=p, timeout=OP_DEADLINE)
+    ctx.ok(0, 'makedirs', path=d)
+    _create_until_ok(ctx, 0, f'{d}/again', 30)
+    for i in range(n):
+      ctx.ok(i, 'verify_file', path=f'{d}/again', size=64, seed=1)
+
+
+@test('first_start_with_node_down', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200)
+def t_first_start_with_node_down(ctx):
+  """A new volume starts for the first time while one node is down. It must
+  not take files before every node can be asked, say which node is missing,
+  and go on by itself when that node starts (#1602)."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  down, up = ctx.hosts[n - 1], ctx.hosts[:n - 1]
+  for h in ctx.hosts:
+    cl.kill_fuse(h)
+  for h in ctx.hosts:
+    cl.kill_runtime(h)
+  for h in ctx.hosts:
+    cl.wipe(h)
+    cl.agents.pop(h, None)
+  sizes = _runtime_log_sizes(ctx)
+  parallel(lambda h: cl.start_runtime(h, fresh=True), up)
+  ctx.check(all(u is True for u in parallel(cl.runtime_up, up)),
+            'the nodes that are there did not start')
+  t0 = time.time()
+  mounted = cl.mount(up[0], timeout=60)
+  ctx.metrics['mount_with_node_down'] = (f'{mounted is True} after '
+                                         f'{time.time() - t0:.0f} s')
+  said = sh(up[0], f'tail -c +{sizes[up[0]] + 1} '
+                   f'{cl.run_dir}/logs/{up[0]}.runtime.log '
+                   f'| grep "Nodes that are down: {n - 1} (" | tail -1')[1]
+  ctx.note(f'the log says: {said.strip()[-300:]}')
+  if mounted is True:
+    r = ctx.call(0, 'write_file', path=f'{cl.mnt}/{ctx.name}_early', size=64,
+                 seed=1, fsync=True, timeout=OP_DEADLINE)
+    ctx.metrics['create_with_node_down'] = str(r.get('ok') or r.get('err'))
+  else:
+    ctx.check(said.strip() != '', 'no message names the missing node')
+  cl.start_runtime(down, fresh=True)
+  ctx.check(cl.runtime_up(down) is True, 'the last node did not start')
+  for h in ctx.hosts:
+    cl.kill_fuse(h)
+  ctx.check(all(m is True for m in parallel(cl.mount, ctx.hosts)),
+            'mount failed with all nodes there')
+  for h in ctx.hosts:
+    cl.agents.pop(h, None)
+  p = f'{cl.mnt}/{ctx.name}_f'
+  _create_until_ok(ctx, 0, p, 60)
+  for i in range(n):
+    ctx.ok(i, 'verify_file', path=p, size=64, seed=1)
+
+
+@test('old_copy_stays_old', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_old_copy_stays_old(ctx):
+  """A node restarts while the one with its copies is down, and files are
+  deleted, cut and rewritten meanwhile. When the copies come back they are
+  older: nothing deleted may return, and nothing may get its old size or
+  bytes back (#1602). Half of the files are changed without a look at them
+  before. What the node remembers about its copies must be gone once they are
+  up to date."""
+  _older_copies_come_back(ctx, restart_owner=False)
+
+
+@test('missed_deletes_outlive_restart', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_missed_deletes_outlive_restart(ctx):
+  """As old_copy_stays_old, but the node that made the changes restarts once
+  more before the older copies come back: it must still know what they lack
+  (#1602)."""
+  _older_copies_come_back(ctx, restart_owner=True)
+
+
+def _older_copies_come_back(ctx, restart_owner):
+  """See old_copy_stays_old. restart_owner: kill and restart the node that
+  made the changes while the node with the copies is still away."""
+  n, home, holder, via, size = len(ctx.hosts), 1, 2, 0, 64 * 1024
+  files = [f'{ctx.dir}/d{k}/f' for k in range(64)]
+  for k, p in enumerate(files):
+    ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+    ctx.ok(k % n, 'write_file', path=p, size=size, seed=k, fsync=True)
+  for i in (home, holder):
+    _take_down(ctx, i)
+  _bring_back(ctx, home)
+  want, done = {}, {'unlink': 0, 'truncate': 0, 'write_file': 0}
+  for k, p in enumerate(files):
+    want[p] = (size, k)
+    op, args, after = [
+        ('unlink', {}, None), ('truncate', {'size': 100}, (100, k)),
+        ('write_file', {'size': 200, 'seed': k + 100}, (200, k + 100)),
+        ('stat', {}, (size, k))][k % 4]
+    if k < len(files) // 2:
+      ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+    r = ctx.call(via, op, path=p, timeout=OP_DEADLINE, **args)
+    if op != 'stat' and not r.get('ok'):
+      want.pop(p)  # it may or may not have happened
+      continue
+    want[p] = after
+    if op != 'stat':
+      done[op] += 1
+    if k < len(files) // 2:
+      ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+  ctx.metrics['changed'] = str(done)
+  ctx.check(all(done.values()), f'some kind of change never worked: {done}')
+  before = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+  ctx.check(before.get('missed', 0) > 0,
+            f'the restarted node lists no change its copies missed: {before}')
+  if restart_owner:
+    # Only what was synced has to outlive a kill.
+    paths = [d for p in files for d in (p, os.path.dirname(p))]
+    ctx.ok(via, 'sh', cmd=f'for p in {" ".join(paths)}; do '
+                          '[ ! -e $p ] || sync $p || exit 1; done')
+    before = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+    _take_down(ctx, home)
+    _bring_back(ctx, home)
+    kept = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+    ctx.metrics['missed_after_restart'] = f'{before} -> {kept}'
+    ctx.check(kept.get('missed', 0) >= before.get('missed', 0),
+              f'the restart lost missed changes: {before} -> {kept}')
+  _bring_back(ctx, holder)
+  time.sleep(15)
+  for i in range(n):
+    for p, w in want.items():
+      if w is None:
+        r = ctx.call(i, 'stat', path=p, timeout=OP_DEADLINE)
+        ctx.check('ENOENT' in str(r.get('err')),
+                  f'node{i}: deleted {p} is back: {r}')
+      else:
+        ctx.ok(i, 'verify_file', path=p, size=w[0], seed=w[1])
+  after = _await_no_missed(ctx, 150)
+  # Files that come and go must leave nothing behind on the restarted node.
+  for k in range(300):
+    p = f'{ctx.dir}/d{k % 8}/churn{k}'
+    ctx.ok(via, 'write_file', path=p, size=4096, seed=k, fsync=k % 10 == 0)
+    ctx.ok(via, 'unlink', path=p)
+  churned = _await_no_missed(ctx, 150)
+  ctx.metrics['copy_lists'] = (f'{before} -> {after.get(home)} -> after 300 '
+                               f'more files {churned.get(home)}')
+
+
+def _await_no_missed(ctx, timeout):
+  """Wait until no copy lacks a change its owner knows of.
+  @return {container: its lists}"""
+  t0, lists = time.time(), {}
+  while time.time() - t0 < timeout:
+    lists = ctx.cl.copy_lists(ctx.hosts[0])
+    if len(lists) == len(ctx.hosts) and not any(
+        s['missed'] for s in lists.values()):
+      return lists
+    time.sleep(2)
+  ctx.check(False, f'copies still lack changes after {timeout} s: {lists}')
+  return lists
+
+
 # Size tests (#1690): files homed on one node grow in steps, an fsync after
 # each, and every node must see all of it after that node was down.
 _SZ_STEP = 64 * 1024
@@ -2505,3 +3077,166 @@ def t_cut_page_stays_cut_owner_restarts(ctx):
   """As cut_page_stays_cut, but the owner restarts before the holder is back:
   it must still know which copies missed the cut (#1697)."""
   _cut_with_holder_down(ctx, True)
+
+
+def _check_xattrs(ctx, files, via, when):
+  """Check every file's xattrs ({path: value}) through node `via`."""
+  bad = []
+  for p, v in files.items():
+    r = ctx.call(via, 'getxattr', path=p, name='user.k', timeout=OP_DEADLINE)
+    if not r.get('ok') or r['ret'] != v:
+      bad.append((os.path.basename(p), r.get('ret', r.get('err'))))
+  ctx.check(not bad, f'{when}: node{via} reads {len(bad)} of {len(files)} '
+                     f'xattrs wrong, e.g. {bad[:3]}')
+
+
+def _sys_tag_ids(ctx, start):
+  """Wait until every node's log, from its size `start[host]` on, or an
+  earlier call, says which ids it uses for the two system tags; all nodes
+  must use the same two."""
+  t0 = time.time()
+  while True:
+    for h in ctx.hosts:
+      out = sh(h, f'tail -c +{start[h] + 1} {ctx.cl.run_dir}/logs/'
+                  f'{h}.runtime.log | grep -oE "uses tag [0-9.]+ for [a-z_]+"'
+               )[1]
+      for tag, name in re.findall(r'uses tag ([0-9.]+) for (\w+)', out):
+        ctx.sys_ids.setdefault(name, {})[h] = tag
+    if len(ctx.sys_ids) == 2 and \
+        all(len(v) == len(ctx.hosts) for v in ctx.sys_ids.values()):
+      break
+    ctx.check(time.time() - t0 < 90, f'some node found no id for a system '
+                                     f'tag in 90 s: {ctx.sys_ids}')
+    time.sleep(1)
+  for name, ids in ctx.sys_ids.items():
+    ctx.check(len(set(ids.values())) == 1, f'{name} has several ids: {ids}')
+
+
+def _runtime_log_sizes(ctx):
+  """Bytes in every node's runtime log now."""
+  return {h: int(sh(h, f'stat -c %s {ctx.cl.run_dir}/logs/{h}.runtime.log')[1]
+                 .strip() or 0) for h in ctx.hosts}
+
+
+def _empty_start(ctx, lost, alone, discard=False):
+  """Node `lost` (None: every node) is killed and starts with an emptied
+  store. `alone`: the others are killed too, and stay down until it has run
+  without them for 20 s; it must not have settled for an id by then.
+  `discard`: the emptied nodes are started with --fresh."""
+  cl = ctx.cl
+  down = ctx.hosts if alone or lost is None else [ctx.hosts[lost]]
+  fresh = ctx.hosts if lost is None else [ctx.hosts[lost]]
+  for h in down:
+    cl.kill_fuse(h)
+  parallel(cl.kill_runtime, down)
+  size = _runtime_log_sizes(ctx)
+  for h in fresh:
+    for ids in ctx.sys_ids.values():
+      ids.pop(h, None)
+  # As after a drive was replaced: a plain start, unless `discard`: --fresh
+  # also keeps the node from fetching its blobs from their remote copies.
+  parallel(cl.wipe, fresh)
+  parallel(lambda h: cl.start_runtime(h, fresh=discard), fresh)
+  ctx.check(all(parallel(cl.runtime_up, fresh)), 'a runtime did not start')
+  late = [h for h in down if h not in fresh]
+  if late:
+    time.sleep(20)
+    out = sh(fresh[0], f'tail -c +{size[fresh[0]] + 1} {cl.run_dir}/logs/'
+                       f'{fresh[0]}.runtime.log | grep -c "uses tag"')[1]
+    ctx.check(out.strip() == '0', f'{fresh[0]} chose the id of a system tag '
+                                  'while it could ask no one')
+    parallel(cl.start_runtime, late)
+    ctx.check(all(parallel(cl.runtime_up, late)), 'a runtime did not start')
+  time.sleep(5)
+  ctx.check(all(m is True for m in parallel(cl.mount, down)), 'mount failed')
+  for h in down:
+    cl.agents.pop(h, None)
+  _sys_tag_ids(ctx, size)
+  warned = [h for h in ctx.hosts if int(sh(
+      h, f'tail -c +{size[h] + 1} {cl.run_dir}/logs/{h}.runtime.log | '
+         f'grep -c "came back with an empty store"')[1].strip() or 0)]
+  want = [] if lost is None else fresh
+  ctx.check(warned == want, f'{warned} say they came back with an empty '
+                            f'store, {want} did')
+
+
+def _xattrs_survive_emptied_node(ctx):
+  """Body of xattrs_survive_emptied_node."""
+  n = len(ctx.hosts)
+  for lost, alone in [(i, a) for a in (False, True) for i in range(n)]:
+    # A new volume each time: the copies an emptied node held for the others
+    # are only made again as their blobs are written, so a second node lost
+    # on the same volume would take data with it.
+    ctx.sys_ids.clear()
+    _empty_start(ctx, None, False)
+    ctx.ok(0, 'makedirs', path=ctx.dir)  # gone with the old store
+    files = {}
+    for k in range(24):
+      p = f'{ctx.dir}/x{k}'
+      ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+      files[p] = f'{k:04x}'
+      ctx.ok(k % n, 'setxattr', path=p, name='user.k', value_hex=files[p])
+    what = f'node{lost} emptied' + (', all restarted' if alone else '')
+    _empty_start(ctx, lost, alone)
+    for i in range(n):
+      _check_xattrs(ctx, files, i, what)
+    # A setxattr reads the file's other xattrs and writes them all.
+    for p in files:
+      ctx.ok(lost, 'setxattr', path=p, name='user.more', value_hex='01')
+    for i in range(n):
+      _check_xattrs(ctx, files, i, what + ', after a setxattr')
+
+
+@test('xattrs_survive_emptied_node', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3600, needs_replication=True)
+def t_xattrs_survive_emptied_node(ctx):
+  """First all nodes start empty at the same moment: exactly one id may come
+  out for each system tag. Then each node in turn loses its whole store and
+  starts again, with the others up and with the others down, so the node
+  owning the tags' names is among them. The names must keep their ids: with
+  a new one every file's xattrs are gone (#1595)."""
+  ctx.sys_ids = {}
+  ctx.cl.extra_env['CTP_LOG_LEVEL'] = 'info'  # _sys_tag_ids reads the logs
+  try:
+    _xattrs_survive_emptied_node(ctx)
+  finally:
+    ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
+
+
+def _create_everywhere(ctx, what, inos):
+  """Create 40 files on every node, in a directory of its own, and add their
+  inode numbers to `inos` ({path: number})."""
+  for i in range(len(ctx.hosts)):
+    d = f'{ctx.dir}/{what}{i}'
+    ctx.ok(i, 'makedirs', path=d)
+    made = ctx.ok(i, 'create_many', dirpath=d, prefix='f', count=40,
+                  timeout=600)
+    ctx.check(not made['fails'], f'{what}: node{i}: {made["fails"][:3]}')
+    for k in range(40):
+      inos[f'{d}/f{k}'] = ctx.ok(i, 'stat', path=f'{d}/f{k}')['ino']
+
+
+@test('ids_not_repeated_after_emptied_node', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=3600, needs_replication=True)
+def t_ids_not_repeated_after_emptied_node(ctx):
+  """A node that comes back with an empty store has lost its own record of
+  the inode numbers it gave out. It must take over its reservation from the
+  others' copies: no file it creates may get the number of an earlier file,
+  whether that still exists or was deleted. With a plain start and with
+  --fresh, each on every node of a new volume (#1595)."""
+  n, ctx.sys_ids = len(ctx.hosts), {}
+  ctx.cl.extra_env['CTP_LOG_LEVEL'] = 'info'  # _sys_tag_ids reads the logs
+  try:
+    for lost, discard in [(i, d) for d in (False, True) for i in range(n)]:
+      ctx.sys_ids.clear()
+      _empty_start(ctx, None, False)
+      ctx.ok(0, 'makedirs', path=ctx.dir)  # gone with the old store
+      inos = {}
+      _create_everywhere(ctx, 'before', inos)
+      for p in list(inos)[::2]:
+        ctx.ok(0, 'unlink', path=p)
+      _empty_start(ctx, lost, False, discard)
+      _create_everywhere(ctx, 'after', inos)
+      _all_distinct(ctx, inos)
+  finally:
+    ctx.cl.extra_env.pop('CTP_LOG_LEVEL')

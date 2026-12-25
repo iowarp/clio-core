@@ -195,6 +195,15 @@ class Client : public clio::cte::core::Client {
     return true;
   }
 
+  /**
+   * Wait until the root directory can be read, for whoever starts to use the
+   * filesystem. On a new volume it is created only once the nodes know the
+   * volume's version (#1602). Gives up after 30 s, or at once if a newer
+   * build wrote the volume, and logs why.
+   * @return 0, or the errno of the last attempt
+   */
+  int AwaitRoot();
+
   /** CTE client bound to this filesystem's data chain (see BindPools). */
   clio::cte::core::Client *Cte() { return &data_cte_; }
 

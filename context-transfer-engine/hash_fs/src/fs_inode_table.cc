@@ -268,6 +268,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = FsUnpack(dir);
+  const int before = MissingRecordErrno(0);
   auto sz = meta_.AsyncGetBlobSize(tag, TableBlockName(k));
   CLIO_CO_AWAIT(sz);
   // Only "no such blob" means the block does not exist. Any other failure
@@ -279,7 +280,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
-    rc = ENOENT;
+    rc = MissingRecordErrno(before);
     CLIO_CO_RETURN;
   }
   std::string bytes(sz->size_, '\0');
@@ -292,7 +293,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
     CLIO_CO_AWAIT(again);
     if (again->GetReturnCode() == kCteBlobNotFoundRc ||
         (again->GetReturnCode() == 0 && again->size_ == 0)) {
-      rc = ENOENT;
+      rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
   }
@@ -784,6 +785,8 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
     // use (its inode record is materialized by its own home, EnsureInode).
+    // Never when its entries may be on a node that is down: that is not
+    // ENOENT (MissingRecordErrno).
     slot->blk_.dir_ = dir;
     slot->blk_.version_ = 1;
     slot->blk_.mtime_ = NowNs();

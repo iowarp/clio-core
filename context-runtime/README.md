@@ -94,6 +94,38 @@ clio_run start --fresh  # discard this node's saved state and start empty
 metadata logs, allocators, data) — stopping and starting the runtime never
 loses data. Only `--fresh` discards it.
 
+### A node that lost its disk (`hash_fs`)
+
+Start the node again with its empty disk, best while all other nodes are up.
+It then fetches directories and file attributes from their second copies when
+they are needed. Do not lose or replace another node's disk soon after: the
+copies this node kept for others are only made again as data is written.
+
+While another node is down, the node may answer "Host is down" for names it
+does not have, and may refuse changes. It cannot tell whether that other node
+has a copy. Its log names the nodes that are down.
+
+- **They come back:** start them. The rest happens by itself.
+- **One is gone for good:** start a replacement for it under the same address,
+  with an empty disk. What only the two lost disks held is lost.
+
+If `handoff_log_path` is on another disk that survived, the node still knows
+which copies missed a change while their node was down. Nobody has the current
+bytes of those, so reading them fails with an I/O error until they are replaced
+or deleted; the log says how many there are. To accept the older copies, stop
+the node, remove `<handoff_log_path>.<container>.missed` and start it again.
+A core that keeps nothing across a restart (all its storage in memory) counts
+as a lost disk each time, so every change a copy missed before a restart ends
+up in this state.
+
+Without second copies, what was on the lost disk is gone. Such files give "No
+such file"; remove their names and restore them from elsewhere. If the disk
+held `/`, all names in `/` are gone, and with them the way to files on other
+nodes.
+
+A new volume needs every node of the cluster at its first start. Until then
+mounting fails, and the log names the nodes that are missing.
+
 ### Start, stop and remove one pool
 
 `clio_run pool` manages a single pool of the running runtime; the runtime

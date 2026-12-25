@@ -282,6 +282,13 @@ public:
    */
   void LogRestoreLoss(const char *what);
 
+  /**
+   * Test hook: CLIO_TEST_RESTORE_LOSES=<prefix> makes this restore lose the
+   * bytes of every blob whose name starts with it, as when they were in
+   * memory or their log records are missing.
+   */
+  void LoseBlobsForTest();
+
   clio::run::u64 restore_lost_blobs_ = 0; /**< blobs short after a restore */
   clio::run::u64 restore_lost_bytes_ = 0; /**< their lost bytes */
 

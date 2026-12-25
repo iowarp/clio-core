@@ -32,7 +32,9 @@
  */
 /**
  * MissedList: records are [u32 holder][u32 tag major][u32 tag minor][name],
- * kMissed when a copy missed its first change, kCaughtUp when it has it.
+ * kMissed when a copy missed its first change, kCaughtUp when it has it,
+ * kUnknown when the owner lost its own state. The first record is kStore,
+ * [u64 id of the store the list describes].
  */
 
 #include <clio_cte/replication/change_id.h>
@@ -52,6 +54,11 @@ constexpr clio::run::u32 kCaughtUp = 2;
 /** The same for a tag xattr. */
 constexpr clio::run::u32 kMissedXattr = 3;
 constexpr clio::run::u32 kCaughtUpXattr = 4;
+/** The owner's store when the file was written. */
+constexpr clio::run::u32 kStore = 5;
+/** A copy is older, and the owner lost its own state (another store). */
+constexpr clio::run::u32 kUnknown = 6;
+constexpr clio::run::u32 kUnknownXattr = 7;
 
 /** The log is not rewritten for less than this. */
 constexpr clio::run::u64 kMinCompactBytes = 4ull << 20;
@@ -87,31 +94,54 @@ void MissedList::Erase(ByHolder *list, clio::run::u32 holder,
   if (it->second.empty()) list->erase(it);
 }
 
-bool MissedList::Open(const std::string &path, bool keep) {
+bool MissedList::Open(const std::string &path, bool keep,
+                      clio::run::u64 store) {
   std::lock_guard<std::mutex> g(mu_);
-  if (!log_.Open(path)) return false;
+  store_ = store;
+  if (!log_.Open(path, /*discard=*/!keep)) return false;
   if (keep) {
     log_.Replay([this](clio::run::u32 type, const std::string &p) {
       ReplayLocked(type, p);
     });
+    if (file_store_ != store_) ForgetStoreLocked();
   }
   broken_ = true;  // until the live entries are the whole file
   CompactLocked();
   return !broken_;
 }
 
+void MissedList::ForgetStoreLocked() {
+  for (auto &h : due_) {
+    for (auto &kv : h.second) {
+      if (unknown_[h.first].insert(kv).second) ++num_unknown_;
+    }
+  }
+  due_.clear();
+}
+
 void MissedList::ReplayLocked(clio::run::u32 type, const std::string &p) {
   size_t off = 0;
+  if (type == kStore) {
+    GetInt(p, &off, &file_store_);
+    return;
+  }
   clio::run::u32 holder = 0, major = 0, minor = 0;
   if (!GetInt(p, &off, &holder) || !GetInt(p, &off, &major) ||
       !GetInt(p, &off, &minor)) {
     return;
   }
-  const bool xattr = type == kMissedXattr || type == kCaughtUpXattr;
+  const bool xattr = type == kMissedXattr || type == kCaughtUpXattr ||
+                     type == kUnknownXattr;
   const Blob b{TagId(major, minor), p.substr(off), xattr};
   const std::string key = Key(b.tag_, b.name_, xattr);
   if (type == kMissed || type == kMissedXattr) {
+    if (In(unknown_, holder, key)) {  // settled
+      Erase(&unknown_, holder, key);
+      --num_unknown_;
+    }
     due_[holder][key] = b;
+  } else if (type == kUnknown || type == kUnknownXattr) {
+    if (unknown_[holder].try_emplace(key, b).second) ++num_unknown_;
   } else if (type == kCaughtUp || type == kCaughtUpXattr) {
     Erase(&due_, holder, key);
   }
@@ -121,6 +151,7 @@ void MissedList::Note(clio::run::u32 holder, const TagId &tag,
                       const std::string &name, bool xattr) {
   const std::string key = Key(tag, name, xattr);
   std::lock_guard<std::mutex> g(mu_);
+  if (In(unknown_, holder, key)) return;
   const Blob b{tag, name, xattr};
   if (!due_[holder].try_emplace(key, b).second) return;
   if (In(busy_, holder, key)) return;
@@ -130,9 +161,38 @@ void MissedList::Note(clio::run::u32 holder, const TagId &tag,
 bool MissedList::Has(clio::run::u32 holder, const TagId &tag,
                      const std::string &name) const {
   std::lock_guard<std::mutex> g(mu_);
-  if (due_.empty() && busy_.empty()) return false;
+  if (due_.empty() && busy_.empty() && unknown_.empty()) return false;
   const std::string key = Key(tag, name, false);
-  return In(due_, holder, key) || In(busy_, holder, key);
+  return In(due_, holder, key) || In(busy_, holder, key) ||
+         In(unknown_, holder, key);
+}
+
+bool MissedList::Unknown(const TagId &tag, const std::string &name) const {
+  if (NumUnknown() == 0) return false;
+  const std::string key = Key(tag, name, false);
+  std::lock_guard<std::mutex> g(mu_);
+  for (const auto &h : unknown_) {
+    if (h.second.count(key) != 0) return true;
+  }
+  return false;
+}
+
+void MissedList::Settle(const TagId &tag, const std::string &name,
+                        bool xattr) {
+  if (NumUnknown() == 0) return;
+  const std::string key = Key(tag, name, xattr);
+  std::lock_guard<std::mutex> g(mu_);
+  std::vector<clio::run::u32> holders;
+  for (const auto &h : unknown_) {
+    if (h.second.count(key) != 0) holders.push_back(h.first);
+  }
+  for (const clio::run::u32 holder : holders) {
+    const Blob b{tag, name, xattr};
+    Erase(&unknown_, holder, key);
+    --num_unknown_;
+    due_[holder].try_emplace(key, b);
+    LogLocked(xattr ? kMissedXattr : kMissed, holder, b);
+  }
 }
 
 std::vector<MissedList::Work> MissedList::Take(
@@ -187,14 +247,20 @@ void MissedList::LogLocked(clio::run::u32 type, clio::run::u32 holder,
 void MissedList::CompactLocked() {
   if (!log_.IsOpen()) return;
   const clio::run::u64 grown = log_.BytesSinceCompact();
-  const bool settled = due_.empty() && busy_.empty() && grown != 0;
+  const bool settled = due_.empty() && busy_.empty() &&
+                       unknown_.empty() && grown != 0;
   if (!broken_ && !settled && grown <= compact_at_) return;
   std::vector<std::pair<clio::run::u32, std::string>> recs;
+  recs.emplace_back(kStore, std::string());
+  PutInt<clio::run::u64>(&recs.back().second, store_);
   clio::run::u64 bytes = 0;
-  for (const ByHolder *list : {&due_, &busy_}) {
+  for (const ByHolder *list : {&due_, &busy_, &unknown_}) {
+    const bool unknown = list == &unknown_;
+    const clio::run::u32 blob = unknown ? kUnknown : kMissed;
+    const clio::run::u32 xattr = unknown ? kUnknownXattr : kMissedXattr;
     for (const auto &h : *list) {
       for (const auto &kv : h.second) {
-        recs.emplace_back(kv.second.xattr_ ? kMissedXattr : kMissed,
+        recs.emplace_back(kv.second.xattr_ ? xattr : blob,
                           Encode(h.first, kv.second));
         bytes += recs.back().second.size();
       }
@@ -219,7 +285,7 @@ bool MissedList::Sync() {
 
 size_t MissedList::Size() const {
   std::lock_guard<std::mutex> g(mu_);
-  size_t n = 0;
+  size_t n = NumUnknown();
   for (const auto &h : due_) n += h.second.size();
   for (const auto &h : busy_) {
     for (const auto &kv : h.second) {
