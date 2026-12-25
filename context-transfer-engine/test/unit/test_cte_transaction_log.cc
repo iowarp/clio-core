@@ -16,6 +16,7 @@
 #endif
 
 #include <clio_cte/core/commit_log.h>
+#include <clio_cte/core/record_log.h>
 #include <clio_cte/core/transaction_log.h>
 
 #include <csignal>
@@ -1069,6 +1070,78 @@ TEST_CASE("TransactionLog - a newer build's shard is refused, never appended",
   log.Close();
   // Untouched: not cut, not migrated, nothing appended.
   REQUIRE(TxnSlurp(path) == bytes);
+  TxnRemove(path);
+}
+
+TEST_CASE("RecordLog - a newer build's log is refused, a torn one is not",
+          "[cte][txnlog][recordlog]") {
+  using clio::cte::core::RecordLog;
+  const std::string path = TxnTempFile("record_log_newer");
+  TxnRemove(path);
+  // A log a later version wrote: its version, then a record.
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    const clio::run::u32 version = RecordLog::kFormatVersion + 1;
+    REQUIRE(log.Append(
+        RecordLog::kFormatRecord,
+        std::string(reinterpret_cast<const char *>(&version), 4)));
+    REQUIRE(log.Append(1, "kept"));
+  }
+  const std::string bytes = TxnSlurp(path);
+  size_t seen = 0;
+  const auto count = [&seen](clio::run::u32, const std::string &) { ++seen; };
+  {
+    RecordLog log;
+    REQUIRE_FALSE(log.Open(path));
+    REQUIRE(log.Newer());
+    REQUIRE_FALSE(log.IsOpen());
+    log.Replay(count);
+    log.Append(1, "lost");
+  }
+  REQUIRE(seen == 0);
+  REQUIRE(TxnSlurp(path) == bytes);  // not cut, nothing appended
+  {
+    RecordLog log;  // a fresh start drops the log whatever it holds
+    REQUIRE(log.Open(path, /*discard=*/true));
+    REQUIRE_FALSE(log.Newer());
+  }
+  // The same log cut inside its first record, or with a flipped bit there, is
+  // what a crash leaves: it opens, and is cut to nothing, as before.
+  for (const size_t keep : {size_t(0), size_t(3), size_t(12), size_t(16)}) {
+    TxnWriteAll(path, bytes.substr(0, keep));
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    REQUIRE_FALSE(log.Newer());
+    REQUIRE(log.Replay(count) == 0);
+    REQUIRE(TxnSlurp(path).empty());
+  }
+  {
+    std::string bad = bytes;
+    bad[9] = static_cast<char>(bad[9] ^ 0x10);  // in the version
+    TxnWriteAll(path, bad);
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    REQUIRE_FALSE(log.Newer());
+  }
+  // This build's own version stated, and logs without one, replay in full.
+  TxnRemove(path);
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    const clio::run::u32 version = RecordLog::kFormatVersion;
+    REQUIRE(log.Append(
+        RecordLog::kFormatRecord,
+        std::string(reinterpret_cast<const char *>(&version), 4)));
+    REQUIRE(log.Append(1, "kept"));
+  }
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    seen = 0;
+    log.Replay(count);
+    REQUIRE(seen == 1);  // the version is not a caller's record
+  }
   TxnRemove(path);
 }
 

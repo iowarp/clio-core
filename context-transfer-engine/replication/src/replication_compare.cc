@@ -316,6 +316,15 @@ clio::run::TaskResume Runtime::CompareBatch(
   clio::run::u64 pulled = 0;
   for (size_t i = 0; i < list.size() && ok; ++i) {
     const Compared &c = list[i];
+    const bool damaged = !c.here_.Readable() && !c.here_.Absent();
+    if (missed_.Unknown(c.item_.tag_, c.item_.name_, c.item_.xattr_) ||
+        (damaged && missed_.Has(holder, c.item_.tag_, c.item_.name_,
+                                c.item_.xattr_))) {
+      // Lost here, and the copy is known to be older: neither side can repair
+      // the other. It stays listed, so nothing is called complete.
+      ++res.lost_;
+      continue;
+    }
     if (res.example_.empty()) {
       std::ostringstream what;
       what << (c.item_.xattr_ ? "record " : "blob ") << c.item_.tag_.major_
@@ -327,7 +336,6 @@ clio::run::TaskResume Runtime::CompareBatch(
     }
     // What this owner lacks it takes from the copy if its store may have lost
     // it. Otherwise it deleted it, and the copy was left behind (#1725).
-    const bool damaged = !c.here_.Readable() && !c.here_.Absent();
     // On a store that is not new, a longer copy may just be an older one.
     const bool behind =
         c.here_.Absent() ||
@@ -384,8 +392,9 @@ clio::run::TaskResume Runtime::ComparePass(clio::run::u32 holder, bool pull,
           << k.second.sum_ << std::dec << ")";
   }
   HLOG(kInfo, "replication: compared with container {}: equal {}; {} "
-       "different, {} being changed, {} left over from deleted files",
-       holder, kinds.str(), res.differ_, res.changing_, res.left_over_);
+       "different, {} being changed, {} left over from deleted files, {} lost "
+       "here with only an older copy there", holder, kinds.str(), res.differ_,
+       res.changing_, res.left_over_, res.lost_);
   std::lock_guard<std::mutex> g(refill_.mu_);
   if (ok) refill_.last_[holder] = res;
   CLIO_CO_RETURN;

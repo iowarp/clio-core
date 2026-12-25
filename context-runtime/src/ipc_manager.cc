@@ -298,6 +298,8 @@ bool IpcManager::ClientInit() {
   // transports torn down by a previous ClientFinalize are NOT rebuilt, and a
   // wait on them must keep failing fast rather than parking forever.
   client_finalized_.store(false, std::memory_order_release);
+  std::random_device rng;
+  client_inc_ = static_cast<u64>(rng()) << 32 | rng();
   // Optional Windows timer-resolution bump (CLIO_WIN_TIMER_MS, issue #768).
   ctp::SystemInfo::RequestTimerResolutionFromEnv();
 
@@ -503,6 +505,7 @@ bool IpcManager::ClientInit() {
     if (!ClientInitQueues()) {
       return false;
     }
+    shm_generation_ = GetConnectedGeneration();
 
     // Create per-process shared memory for client allocations
     auto *config = CLIO_CONFIG_MANAGER;
@@ -1765,6 +1768,10 @@ retry_attempt:
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
       CreateTaskId(), kAdminPoolId, PoolQuery::Local());
+  task->client_pid_ = static_cast<u32>(ctp::SystemInfo::GetPid());
+#if CTP_IS_HOST
+  if (shm_generation_ != 0) task->shm_ring_id_ = shm_out_server_.GetRingId();
+#endif
   auto future = IpcCpu2CpuZmq::SendIn(this,task, ipc_mode_);
 
   // Wait for response with per-attempt timeout
@@ -2130,7 +2137,18 @@ bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
   {
     std::lock_guard<std::mutex> g(peer_inc_mu_);
     PeerProcess &cur = peer_inc_[node_id];
+    if (std::find(cur.ended.begin(), cur.ended.end(), incarnation) !=
+        cur.ended.end()) {
+      // Late, from a process that has ended: the one now running stays. What
+      // this message acknowledges was held by the old process, so the loss
+      // is dated to now for fsync.
+      ended_heard_ns_.store(
+          std::max(ended_heard_ns_.load(std::memory_order_relaxed), now),
+          std::memory_order_release);
+      return false;
+    }
     if (cur.incarnation != 0 && cur.incarnation != incarnation) {
+      cur.ended.push_back(cur.incarnation);
       ended = cur.incarnation;
       // Before the new incarnation is stored: another receive thread that
       // finds it already noted must find the loss recorded too.
@@ -2254,7 +2272,7 @@ std::vector<u64> IpcManager::GetNodeIds() const {
   return ids;
 }
 
-bool Run2RunTestPartitioned(u32 node_id);  // ipc/ipc_run2run.cc
+bool Run2RunTestPartitioned(u32 node_id, bool incoming);  // ipc_run2run.cc
 
 u64 IpcManager::NsSincePong(u64 node_id) const {
   if (node_id >= kHeardSlots) return ~0ull;
@@ -2302,6 +2320,9 @@ void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
   }
 }
 
+/** Room for a pong that names every node of a large cluster. */
+static constexpr size_t kMaxPongBytes = 1 << 20;
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2313,11 +2334,167 @@ void IpcManager::StopControlChannel() {
   if (control_thread_.joinable()) control_thread_.join();
 }
 
+void IpcManager::InitVotes(VoteState *st, u64 now) {
+  st->ids = GetNodeIds();
+  st->index_of.clear();
+  for (size_t i = 0; i < st->ids.size(); ++i) st->index_of[st->ids[i]] = i;
+  auto self = st->index_of.find(GetNodeId());
+  if (self == st->index_of.end()) return;
+  st->votes.Reset(st->ids.size(), self->second,
+                  static_cast<u64>(ProbeSilenceSec() * 1e9),
+                  static_cast<u64>(kVotesGraceSec * 1e9), now);
+  // SWIM asks other nodes itself (its indirect probes).
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  for (u64 node : st->ids) {
+    if (node >= kHeardSlots) continue;
+    // Not a plain store: the node may have announced its shutdown already.
+    auto none = TakeoverVotes::Right::kNoVotes;
+    may_stand_in_[node].compare_exchange_strong(
+        none, TakeoverVotes::Right::kRefused);
+  }
+}
+
+void IpcManager::WarnUnreachable(VoteState *st, u64 node_id,
+                                 const TakeoverVotes::Tally &tally,
+                                 bool unreachable, u64 now) {
+  auto it = st->warned_ns.find(node_id);
+  if (!unreachable) {
+    if (it == st->warned_ns.end()) return;
+    st->warned_ns.erase(it);
+    HLOG(kWarning, "node {} is no longer unreachable from this node ({}) "
+         "alone: {}", node_id, GetNodeId(),
+         tally.self_silent ? "the others miss it too, it is taken over"
+                           : "it answers again");
+    return;
+  }
+  if (it != st->warned_ns.end() && now - it->second < kUnreachableWarnNs) {
+    return;
+  }
+  st->warned_ns[node_id] = now;
+  auto list = [st](const std::vector<size_t> &nodes) {
+    std::string s;
+    for (size_t i : nodes) s += " " + std::to_string(st->ids[i]);
+    return s.empty() ? std::string(" none") : s;
+  };
+  HLOG(kError, "node {} has not answered this node ({}) for {} s, but {} of "
+       "{} nodes missing it are too few to take over. Nodes that still hear "
+       "it:{}; that cannot say yet:{}. This node does not stand in for it, "
+       "and what it owns gives I/O errors here. Check the network between "
+       "nodes {} and {}", node_id, GetNodeId(),
+       NsSincePong(node_id) == ~0ull ? 0 : NsSincePong(node_id) / 1000000000,
+       tally.silent, st->ids.size(), list(tally.hearing), list(tally.unknown),
+       GetNodeId(), node_id);
+}
+
+void IpcManager::CountVotes(VoteState *st, u64 now) {
+  if (CLIO_CONFIG_MANAGER->GetSwimEnabled()) return;
+  using Right = TakeoverVotes::Right;
+  const u64 self = GetNodeId();
+  for (size_t i = 0; i < st->ids.size(); ++i) {
+    const u64 node = st->ids[i];
+    if (node == self || node >= kHeardSlots) continue;
+    Right had = may_stand_in_[node].load(std::memory_order_acquire);
+    const bool alive = IsAlive(node);
+    const bool heard = st->votes.Own(i, now) == TakeoverVotes::View::kHears;
+    if (heard && had == Right::kRefused && st->warned_ns.count(node) == 0) {
+      continue;
+    }
+    const TakeoverVotes::Tally tally = st->votes.Count(i, now);
+    // A returning node is heard before its rejoin settles: until then the
+    // stand-in goes on, as the rejoin expects.
+    const Right now_has = alive && heard ? Right::kRefused
+                                         : st->votes.Decide(tally, had);
+    const bool may = TakeoverVotes::Allows(now_has);
+    // Not a plain store: AllowStandIn may have come in between.
+    const bool changes = may != TakeoverVotes::Allows(had);
+    if (may_stand_in_[node].compare_exchange_strong(had, now_has) &&
+        changes && !alive) {
+      // Votes that came after the verdict move what the node owned, like the
+      // verdict itself: whoever watches the epoch must look again.
+      membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    WarnUnreachable(st, node, tally, !alive && !heard && !may, now);
+  }
+}
+
+/** @return steady-clock time in ns, the clock of last_pong_ns_ */
+static u64 SteadyNs() {
+  return static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+void IpcManager::ConnectControlPeers(
+    void *ctx, std::vector<std::pair<u64, void *>> *dealers, VoteState *vote) {
+  const u64 self = GetNodeId();
+  ConfigManager *config = CLIO_CONFIG_MANAGER;
+  const u32 base = config->GetPort();
+  int zero = 0, hwm = 64;
+  for (u64 n : GetNodeIds()) {
+    if (n == self) continue;
+    const Host *h = GetHost(n);
+    if (h == nullptr) continue;
+    const std::string addr = "tcp://" + h->ip_address + ":" +
+                             std::to_string(h->PortOr(base) + 2);
+    void *d = zmq_socket(ctx, ZMQ_DEALER);
+    zmq_setsockopt(d, ZMQ_LINGER, &zero, sizeof(zero));
+    zmq_setsockopt(d, ZMQ_SNDHWM, &hwm, sizeof(hwm));
+    zmq_connect(d, addr.c_str());
+    dealers->emplace_back(n, d);
+  }
+  // The hostfile may not be loaded yet when the thread starts.
+  if (GetNodeIds().empty()) return;
+  peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers->size(),
+                    static_cast<u64>(ProbeSilenceSec() * 1e9));
+  InitVotes(vote, SteadyNs());
+}
+
+void IpcManager::AnswerPings(void *router, VoteState *vote) {
+  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
+  char id[256], buf[64];
+  while (true) {
+    int idn = zmq_recv(router, id, sizeof(id), ZMQ_DONTWAIT);
+    if (idn < 0) break;
+    int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
+    if (n <= 1 || buf[0] != 'P') continue;
+    buf[n] = '\0';
+    char *sent = nullptr;
+    const u64 from = std::strtoull(buf + 1, &sent, 10);
+    if (Run2RunTestPartitioned(static_cast<u32>(from), true)) continue;
+    const u64 silent = IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
+    std::string pong = "Q" + std::to_string(GetNodeId()) + sent + " " +
+                       std::to_string(silent) + " " + std::to_string(silence);
+    if (!vote->ids.empty()) {  // else: not set up, no say yet
+      pong += "|" + vote->votes.Encode(vote->ids, SteadyNs());
+    }
+    zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
+    zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
+  }
+}
+
+void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
+                           std::vector<char> *frame, VoteState *vote) {
+  char *buf = frame->data();
+  int n = 0;
+  while ((n = zmq_recv(dealer, buf, frame->size() - 1, ZMQ_DONTWAIT)) > 0) {
+    buf[std::min<int>(n, static_cast<int>(frame->size()) - 1)] = '\0';
+    if (buf[0] != 'Q' || node_id >= kHeardSlots) continue;
+    last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
+    char *rest = nullptr;
+    std::strtoull(buf + 1, &rest, 10);
+    TakePong(node_id, lease_index, rest);
+    const char *missing = std::strchr(rest, '|');
+    auto from = vote->index_of.find(node_id);
+    if (missing == nullptr || from == vote->index_of.end()) continue;
+    vote->votes.Report(from->second, missing + 1, vote->index_of);
+    vote->votes.Heard(from->second, SteadyNs());
+  }
+}
+
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
   // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
   // <that time> <ns since the sender had a pong from the receiver> <its
-  // silence limit in ns>".
+  // silence limit in ns>|<the nodes it misses, see TakeoverVotes::Encode>".
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2339,44 +2516,22 @@ void IpcManager::ControlChannelLoop() {
   }
   const u64 self = GetNodeId();
   std::vector<std::pair<u64, void *>> dealers;
-  const u64 silence = static_cast<u64>(ProbeSilenceSec() * 1e9);
   static const bool keep_pings =  // test hook: the partition hook spares them
       std::getenv("CLIO_TEST_PARTITION_KEEP_PINGS") != nullptr;
-  auto now_ns = [] {
-    return static_cast<u64>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-  };
   u64 last_ping = 0;
+  VoteState vote;
+  std::vector<char> frame(kMaxPongBytes);
   while (!control_stop_.load(std::memory_order_relaxed)) {
-    if (dealers.empty()) {
-      // The hostfile may not be loaded yet when the thread starts.
-      std::vector<std::pair<u64, std::string>> peers;
-      for (u64 n : GetNodeIds()) {
-        if (n == self) continue;
-        const Host *h = GetHost(n);
-        if (h == nullptr) continue;
-        peers.emplace_back(n, "tcp://" + h->ip_address + ":" +
-                                  std::to_string(h->PortOr(base) + 2));
-      }
-      for (auto &p : peers) {
-        void *d = zmq_socket(ctx, ZMQ_DEALER);
-        zmq_setsockopt(d, ZMQ_LINGER, &zero, sizeof(zero));
-        zmq_setsockopt(d, ZMQ_SNDHWM, &hwm, sizeof(hwm));
-        zmq_connect(d, p.second.c_str());
-        dealers.emplace_back(p.first, d);
-      }
-      if (!GetNodeIds().empty()) {
-        peer_lease_.Reset(TestPeerLease() == "off" ? 0 : dealers.size(),
-                          silence);
-      }
-    }
-    const u64 t = now_ns();
+    if (dealers.empty()) ConnectControlPeers(ctx, &dealers, &vote);
+    const u64 t = SteadyNs();
+    CountVotes(&vote, t);
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
       const std::string ping =
           "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
       for (auto &d : dealers) {
-        if (!keep_pings && Run2RunTestPartitioned(static_cast<u32>(d.first))) {
+        if (!keep_pings &&
+            Run2RunTestPartitioned(static_cast<u32>(d.first), false)) {
           continue;
         }
         zmq_send(d.second, ping.data(), ping.size(), ZMQ_DONTWAIT);
@@ -2390,41 +2545,10 @@ void IpcManager::ControlChannelLoop() {
     if (zmq_poll(items.data(), static_cast<int>(items.size()), 100) <= 0) {
       continue;
     }
-    if (items[0].revents & ZMQ_POLLIN) {
-      char id[256], buf[64];
-      while (true) {
-        int idn = zmq_recv(router, id, sizeof(id), ZMQ_DONTWAIT);
-        if (idn < 0) break;
-        int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
-        if (n <= 1 || buf[0] != 'P') continue;
-        buf[n] = '\0';
-        char *sent = nullptr;
-        const u64 from = std::strtoull(buf + 1, &sent, 10);
-        if (Run2RunTestPartitioned(static_cast<u32>(from))) continue;
-        const u64 silent =
-            IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
-        const std::string pong = "Q" + std::to_string(self) + sent + " " +
-                                 std::to_string(silent) + " " +
-                                 std::to_string(silence);
-        zmq_send(router, id, idn, ZMQ_SNDMORE | ZMQ_DONTWAIT);
-        zmq_send(router, pong.data(), pong.size(), ZMQ_DONTWAIT);
-      }
-    }
+    if (items[0].revents & ZMQ_POLLIN) AnswerPings(router, &vote);
     for (size_t i = 0; i < dealers.size(); ++i) {
       if (!(items[i + 1].revents & ZMQ_POLLIN)) continue;
-      char buf[128];
-      int n = 0;
-      while ((n = zmq_recv(dealers[i].second, buf, sizeof(buf) - 1,
-                           ZMQ_DONTWAIT)) > 0) {
-        buf[std::min<int>(n, sizeof(buf) - 1)] = '\0';
-        if (buf[0] == 'Q' && dealers[i].first < kHeardSlots) {
-          last_pong_ns_[dealers[i].first].store(now_ns(),
-                                                std::memory_order_relaxed);
-          char *rest = nullptr;
-          std::strtoull(buf + 1, &rest, 10);
-          TakePong(dealers[i].first, i, rest);
-        }
-      }
+      TakePongs(dealers[i].second, dealers[i].first, i, &frame, &vote);
     }
   }
   for (auto &d : dealers) zmq_close(d.second);
@@ -4577,6 +4701,7 @@ bool IpcManager::ReattachShm() {
   metadata_backend_ = ctp::ipc::PosixShmMmap();
 
   const bool ok = ClientInitShm() && ClientInitQueues();
+  shm_generation_ = ok ? GetConnectedGeneration() : 0;
   if (ok) {
     shm_send_transport_ = ctp::lbm::TransportFactory::Get(
         "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
@@ -4594,6 +4719,31 @@ bool IpcManager::ReattachShm() {
   return ok;
 }
 
+void IpcManager::StampRequest(RunContext &ctx, NetTaskArchive &archive,
+                              bool resent) {
+  if (ctx.request_seq_ == 0) {
+    ctx.request_seq_ =
+        last_request_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  ctx.client_inc_ = client_inc_;
+  ctx.sent_reconnects_ = reconnects_.load(std::memory_order_acquire);
+  ctx.sent_generation_ = GetConnectedGeneration();
+  archive.client_inc_ = ctx.client_inc_;
+  archive.request_seq_ = ctx.request_seq_;
+  archive.resent_ = resent;
+}
+
+void IpcManager::ForgetStaleClientRing(u32 pid, u64 ring_id) {
+#if CTP_IS_HOST
+  std::lock_guard<std::mutex> lk(shm_conns_mutex_);
+  auto it = shm_conns_.find("clio-" + std::to_string(pid) + "-shm-out");
+  if (it == shm_conns_.end() || it->second->GetRingId() == ring_id) return;
+  HLOG(kInfo, "Client {} reads another response ring now; reopening it", pid);
+  stale_shm_conns_.push_back(std::move(it->second));
+  shm_conns_.erase(it);
+#endif
+}
+
 bool IpcManager::RebuildControlTransport(u32 port) {
   if (zmq_recv_running_.load()) {
     zmq_recv_running_.store(false);
@@ -4604,11 +4754,9 @@ bool IpcManager::RebuildControlTransport(u32 port) {
     std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
     zmq_transport_.reset();
   }
-  {
-    std::lock_guard<std::mutex> lock(pending_futures_mutex_);
-    pending_zmq_futures_.clear();
-    pending_response_archives_.clear();
-  }
+  // The waiting tasks stay registered (their futures own them), and answers
+  // that did arrive stay parked: another thread may be about to take one
+  // (#1706). Each waiter sends its own task again (ConnectionLostSince).
   ctp::lbm::TransportPtr fresh;
   try {
     if (ControlUsesSocket(ipc_mode_)) {
@@ -4658,7 +4806,12 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     if (!WaitForLocalServer()) return false;
 
-    if (!ReattachShm()) return false;
+    // The runtime whose memory is attached answered: it was only paused
+    // (#1706). Its rings and this client's still work, and it keeps writing
+    // its answers to the response ring it knows, so that must not be replaced.
+    if (GetConnectedGeneration() != shm_generation_ && !ReattachShm()) {
+      return false;
+    }
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4770,8 +4923,15 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
 bool IpcManager::WaitForServerAndReconnect(
     std::chrono::steady_clock::time_point start, float max_sec,
-    u64 sent_generation) {
+    const RunContext &ctx) {
+  // The retry limit counts from here, where the outage was noticed: a request
+  // can have waited longer than that on a runtime that still looked alive.
+  const auto noticed = std::chrono::steady_clock::now();
   const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  // Over a socket a reconnect counts from when the task was sent: this thread
+  // may have been looking away while another one reconnected.
+  const bool lost_before =
+      ctx.origin_ != ClientOrigin::kClientShm && ConnectionLostSince(ctx);
   std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
   if (max_sec > 0) {
     const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4783,16 +4943,17 @@ bool IpcManager::WaitForServerAndReconnect(
   // Another thread may have reconnected while this one waited, or before it
   // came here. An alive flag alone proves nothing: the heartbeat raises it.
   if (server_alive_.load(std::memory_order_acquire) &&
-      (GetConnectedGeneration() != sent_generation ||
+      (SentToEarlierRuntime(ctx) || lost_before ||
        reconnects_.load(std::memory_order_acquire) != reconnects)) {
     return true;
   }
-  if (!ReconnectLocked(start, max_sec)) return false;
+  if (!ReconnectLocked(start, noticed, max_sec)) return false;
   reconnects_.fetch_add(1, std::memory_order_acq_rel);
   return true;
 }
 
 bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 std::chrono::steady_clock::time_point noticed,
                                  float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
@@ -4806,12 +4967,12 @@ bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
     float per_attempt_timeout = std::min(wait_server_timeout_, 3.0f);
     wait_server_timeout_ = per_attempt_timeout;
     while (true) {
-      float elapsed =
-          std::chrono::duration<float>(std::chrono::steady_clock::now() - start)
-              .count();
-      if (client_retry_timeout_ >= 0 && elapsed >= client_retry_timeout_) {
+      const auto now = std::chrono::steady_clock::now();
+      const float elapsed = std::chrono::duration<float>(now - start).count();
+      const float outage = std::chrono::duration<float>(now - noticed).count();
+      if (client_retry_timeout_ >= 0 && outage >= client_retry_timeout_) {
         HLOG(kWarning, "WaitForServerAndReconnect: Original server timed out "
-             "after {}s", elapsed);
+             "after {}s", outage);
         break;
       }
       // Issue #1096: thread max_sec through reconnect so timed waits return
@@ -4935,6 +5096,22 @@ static constexpr size_t kRecvErrorFastRetries = 32;
 // latency; idle it costs 100 wakeups a second, like kRecvErrorBackoffUs.
 static constexpr int kSocketPollTimeoutMs = 10;
 
+/**
+ * Whether a response that answers an older task at the same address is
+ * rejected (#968). A pause of the runtime makes such responses: the client
+ * gives up on a connect attempt, frees its task, and the answer comes later
+ * (#1706). The task that lives there now still gets its own answer.
+ * CLIO_STRICT_RESPONSE_IDENTITY=0 delivers them anyway, as before.
+ * @return true to reject
+ */
+static bool StrictResponseIdentity() {
+  static const bool strict = []() {
+    const char *env = clio::run::env::GetCompat("STRICT_RESPONSE_IDENTITY");
+    return env == nullptr || env[0] != '0';
+  }();
+  return strict;
+}
+
 void IpcManager::RecvZmqClientThread() {
   // Client-side thread: blocks for completed task responses. In TCP mode these
   // arrive on the dedicated response listener (an ephemeral ROUTER bound in
@@ -4964,12 +5141,7 @@ void IpcManager::RecvZmqClientThread() {
   // #968: replies whose echoed client identity did not match the future found
   // at their net_key. See the identity check in the drain loop below.
   size_t identity_mismatch_count = 0;
-  // #968: when set, a mismatched reply is REJECTED rather than delivered. Read
-  // once here (not per message) because it must not change mid-run.
-  const bool strict_response_identity = []() {
-    const char *env = clio::run::env::GetCompat("STRICT_RESPONSE_IDENTITY");
-    return env != nullptr && env[0] == '1';
-  }();
+  const bool strict_response_identity = StrictResponseIdentity();
   // Consecutive drains that ended in a Recv error rather than EAGAIN. A client
   // whose runtime has gone away sits here for the rest of its life: the
   // socket transport's client-mode Recv() keeps returning -1 on the dead fd,
@@ -5056,11 +5228,8 @@ void IpcManager::RecvZmqClientThread() {
       // symptom. unique_ is monotonic per client process and never recycled, so
       // comparing it turns the address match into a real identity match.
       //
-      // Default is observe-only: log loudly, deliver anyway, so a run that has
-      // never seen a mismatch behaves exactly as before. Set
-      // CLIO_STRICT_RESPONSE_IDENTITY=1 to REJECT a mismatched response instead
-      // (treat it as a miss and keep waiting for the right one), which is the
-      // actual fix once the logs confirm this is what is happening.
+      // A mismatched response is rejected: it is a miss, and the task at this
+      // address keeps waiting for its own (see StrictResponseIdentity).
       if (wire_id.unique_ != 0 &&
           (wire_id.unique_ != task->task_id_.unique_ ||
            wire_id.major_ != task->task_id_.major_)) {
@@ -5316,6 +5485,14 @@ bool IpcManager::DrainShmResponses() {
       continue;
     }
     Task *task = it->second.task;
+    const TaskId &wire_id = archive->GetTaskInfos()[0].task_id_;
+    if (StrictResponseIdentity() && wire_id.unique_ != 0 &&
+        (wire_id.unique_ != task->task_id_.unique_ ||
+         wire_id.major_ != task->task_id_.major_)) {
+      HLOG(kError, "DrainShmResponses: rejected an answer to an earlier task "
+           "at net_key {}", net_key);
+      continue;
+    }
     clio::run::evlat::Span(clio::run::evlat::kClientE2E, it->second.submit_cyc,
                            clio::run::evlat::Now());
     // Park the archive; RecvOut moves it out and deserializes into the task.

@@ -126,24 +126,32 @@ inline clio::run::u32 XattrHome(clio::run::u64 packed, clio::run::u32 n) {
   return static_cast<clio::run::u32>(Mix(packed)) % n;
 }
 
+/** hash_fs's LocalSysTag(): each container keeps records of its own there. */
+constexpr clio::run::u64 kLocalSysTag = 0x7FFFFFFFFFFFFFFFull;
+/** KeyOwner() of a key that every container has for itself. */
+constexpr clio::run::u32 kNoOwner = ~clio::run::u32(0);
+
 /** Whether keys of a tag can be a container's own: never on a file's tag. */
 inline bool HasContainerKeys(clio::run::u64 packed) {
-  return (packed >> 62) == 0;  // no kFsIdFlag, -ClientIdFlag
+  // No kFsIdFlag, -ClientIdFlag.
+  return (packed >> 62) == 0 || packed == kLocalSysTag;
 }
 
 /**
  * The container that owns one key of a tag. The file systems keep a record
- * per container in their system tag, "~ids.<c>" and "~volume.<c>": each
+ * per container in their system tags, "~ids.<c>" for example: each
  * container stores its own itself, and has the copy on the ones after it,
- * wherever the tag's home is.
+ * wherever the tag's home is. The other keys of kLocalSysTag every container
+ * writes for itself (hash_fs asks the others for them): nobody's to repair.
  * @param packed the packed tag id
  * @param key the key
  * @param n containers in the pool
+ * @return the container, or kNoOwner
  */
 inline clio::run::u32 KeyOwner(clio::run::u64 packed, const std::string &key,
                                clio::run::u32 n) {
   if (HasContainerKeys(packed)) {
-    for (const std::string prefix : {"~ids.", "~volume."}) {
+    for (const std::string prefix : {"~ids.", "~volume.", "~emptied."}) {
       if (key.compare(0, prefix.size(), prefix) != 0) continue;
       const std::string num = key.substr(prefix.size());
       if (!num.empty() && num.size() < 9 &&
@@ -152,7 +160,7 @@ inline clio::run::u32 KeyOwner(clio::run::u64 packed, const std::string &key,
       }
     }
   }
-  return XattrHome(packed, n);
+  return packed == kLocalSysTag ? kNoOwner : XattrHome(packed, n);
 }
 
 }  // namespace clio::cte::replication

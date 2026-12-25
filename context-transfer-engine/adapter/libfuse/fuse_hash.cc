@@ -3835,8 +3835,10 @@ bool MountFs() {
                  (g_direct_io || g_job_direct_io) ? "on" : "off");
   }
   Attr root;
-  if (const int rc = Stat("/", &root); rc != 0 || !root.is_dir) {
-    PrintRootError(rc);
+  int root_rc = g_cfs->AwaitRoot();
+  if (root_rc == 0) root_rc = Stat("/", &root);
+  if (root_rc != 0 || !root.is_dir) {
+    PrintRootError(root_rc);
     return false;
   }
   g_root_id = root.id;

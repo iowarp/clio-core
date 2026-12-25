@@ -884,11 +884,14 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     // the home was only slow and answers now.
     const clio::run::u64 w0 = SteadyMs();
     while (InodeOwner(packed) == asked &&
+           !clio::cte::core::Unreachable(pool_id_, asked) &&
            SteadyMs() - w0 < kStatLostRecallMs &&
            SteadyMs() - t0 < kStatLostRetryMs) {
       CLIO_CO_AWAIT(clio::run::yield(kStatLostPollUs));
     }
     if (SteadyMs() - t0 >= kStatLostRetryMs) break;
+    // Nobody will be named: only this node cannot reach the home.
+    if (clio::cte::core::Unreachable(pool_id_, asked)) break;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1322,6 +1325,7 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
   std::string rec;
   bool found = false;
   bool own_term = false;  // standing in, and this node changed it before
+  const int before = MissingRecordErrno(0);
   {
     int lrc = 0;
     CLIO_CO_AWAIT(RecLoadAt(packed, clio::run::PoolQuery::Local(), &rec, &found,
@@ -1340,6 +1344,12 @@ clio::run::TaskResume Runtime::EnsureInode(clio::run::u64 packed, int *err) {
     }
   }
   if (!found) {
+    const int missing = MissingRecordErrno(before);
+    if (missing != ENOENT) {
+      // This store may have been lost: neither "no such inode" nor a new "/".
+      if (err != nullptr) *err = missing;
+      CLIO_CO_RETURN;
+    }
     if (packed == FsPack(FsRootId()) && InodeHome(packed) == container_id_) {
       // "/" exists by definition: its home creates its record on first use,
       // and with it the volume's flags.
@@ -1406,14 +1416,19 @@ clio::run::TaskResume Runtime::MaterializeRoot(int &rc) {
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::CheckVolumeFlags(bool &ok) {
+clio::run::TaskResume Runtime::CheckVolumeFlags(bool &ok, bool &later) {
   CLIO_TASK_BODY_BEGIN
   ok = true;
+  later = false;
   const clio::run::u64 root = FsPack(FsRootId());
   if (InodeHome(root) != container_id_) CLIO_CO_RETURN;
   int err = 0;
   CLIO_CO_AWAIT(EnsureInode(root, &err));
   std::shared_ptr<InodeState> fi = FindInode(root);
+  if (fi == nullptr && err == EHOSTDOWN) {
+    later = true;
+    CLIO_CO_RETURN;
+  }
   if (fi == nullptr) {
     // Unreadable (it says why): a volume that cannot be checked is not
     // served, since its names may be keyed differently.

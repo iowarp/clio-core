@@ -78,6 +78,8 @@ const std::string kNewKey = "new";
 constexpr clio::run::u64 kFetchWaitMs = 30000;
 /** Between two tries (us). */
 constexpr double kFetchRetryUs = 200000;
+/** Between two looks at whether another operation is through (us). */
+constexpr double kFetchPollUs = 1000;
 /** Passes over a holder until one finds no difference. */
 constexpr int kMaxPasses = 3;
 
@@ -172,7 +174,6 @@ clio::run::TaskResume Runtime::LookAtStore() {
   CLIO_CO_AWAIT(GetNote(kStoreKey, store, ok));
   if (ok) CLIO_CO_AWAIT(GetNote(kNewKey, is_new, ok));
   bool empty = true;
-  const TagId notes = kNoteTag;
   for (clio::run::u32 part = 0; ok && store.empty() && empty &&
                                 part <= clio::cte::core::kTagListBlobParts;
        ++part) {
@@ -184,12 +185,23 @@ clio::run::TaskResume Runtime::LookAtStore() {
     for (size_t at = 0; at + 8 <= tags.size(); at += 8) {
       clio::run::u64 packed = 0;
       std::memcpy(&packed, tags.data() + at, sizeof(packed));
-      empty = empty && packed == ((static_cast<clio::run::u64>(notes.major_)
-                                   << 32) | notes.minor_);
+      // What this module keeps itself, like the store id of missed_, is
+      // written before anything is asked here.
+      empty = empty && static_cast<clio::run::u32>(packed >> 32) == kLocalMajor;
     }
   }
   // Not readable: ask the holders, that is never wrong.
   refill_.new_ = !ok || !is_new.empty() || (store.empty() && empty);
+  if (refill_.new_ && is_new.empty()) {
+    // Before others write to it: after a crash it would look like a store
+    // from before there were ids, and "not here" like "there is none".
+    const std::string yes = "1";
+    CLIO_CO_AWAIT(PutNote(kNewKey, yes, container_id_, ok));
+    if (!ok) {
+      HLOG(kError, "replication: cannot note that this node's store is new; "
+           "it is tried again");
+    }
+  }
   if (refill_.new_) {
     HLOG(kWarning, "replication: this node's store is new. What the node had "
          "before, if anything, comes from the copies");
@@ -324,7 +336,7 @@ clio::run::TaskResume Runtime::PullBlob(TagId tag, std::string name,
     if (b->GetReturnCode() == 0) {
       size = b->size_ - b->lost_bytes_;
     } else {
-      ok = b->GetReturnCode() == kNoSuchBlobRc;  // deleted since it was listed
+      ok = b->GetReturnCode() == kBlobNotFoundRc;  // deleted since it was listed
     }
   }
   for (clio::run::u64 off = 0; ok && have < size && off < size;) {
@@ -413,10 +425,14 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
     CLIO_CO_RETURN;
   }
   const clio::run::u32 n = NumContainers();
-  for (;;) {
-    {
-      std::lock_guard<std::mutex> g(reconcile_mu_);
-      if (reconciled_.count(BlobKey(tag, name)) != 0) CLIO_CO_RETURN;
+  const std::string key = BlobKey(tag, name);
+  while (!compare_.Done(key)) {
+    const clio::run::u64 round = compare_.Begin(key);
+    if (round == 0) {
+      // Another operation is fetching it, or removing bytes of it.
+      CLIO_CO_AWAIT(clio::run::yield(kFetchPollUs));
+      if (!OriginalsMissing()) CLIO_CO_RETURN;
+      continue;
     }
     bool answered = false;
     for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n);
@@ -427,10 +443,9 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
       CLIO_CO_AWAIT(PullBlob(tag, name, c, got));
       answered = answered || got;
     }
+    compare_.End(key, round, answered);
     if (answered) {
       FetchAnswered();
-      std::lock_guard<std::mutex> g(reconcile_mu_);
-      reconciled_.insert(BlobKey(tag, name));
       CLIO_CO_RETURN;
     }
     ok = !GiveUpFetch();
@@ -599,6 +614,9 @@ clio::run::TaskResume Runtime::RestoreOriginals() {
     pulled = pulled && ok;
   }
   if (!pulled || (!whole_once && !all_answered)) CLIO_CO_RETURN;
+  // Known to be lost: the copies missed the last changes of these.
+  if (missed_.NumUnknown() != 0) whole_once = true;
+  covered = covered && missed_.NumUnknown() == 0;
   if (whole_once && !covered) {
     if (!refill_.lost_) {
       HLOG(kError, "replication: this node's store was replaced. All that the "
@@ -743,7 +761,8 @@ clio::run::TaskResume Runtime::Refill(
 std::string Runtime::ComparedJson(const PassResult &res) {
   std::ostringstream out;
   out << ",\"different\":" << res.differ_ << ",\"changing\":" << res.changing_
-      << ",\"left_over\":" << res.left_over_ << ",\"compared\":{";
+      << ",\"left_over\":" << res.left_over_ << ",\"lost\":" << res.lost_
+      << ",\"compared\":{";
   const char *sep = "";
   for (const auto &k : res.kinds_) {
     out << sep << "\"" << k.first << "\":{\"count\":" << k.second.count_

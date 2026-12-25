@@ -49,6 +49,8 @@ using u32 = clio::run::u32;
 
 namespace {
 const TagId kTag(3, 7);
+/** The owner's store. */
+constexpr clio::run::u64 kStoreId = 77;
 
 /** @return a path for a log that does not exist yet */
 std::string FreshLog(const std::string &name) {
@@ -62,11 +64,12 @@ std::string FreshLog(const std::string &name) {
 bool Any(u32) { return true; }
 
 /** Copies `log`, as a crash would leave it, and opens the copy. */
-void Reopen(const std::string &log, MissedList *list, bool keep = true) {
+void Reopen(const std::string &log, MissedList *list, bool keep = true,
+            clio::run::u64 store = kStoreId) {
   const std::string copy = log + ".crashed";
   std::filesystem::copy_file(
       log, copy, std::filesystem::copy_options::overwrite_existing);
-  REQUIRE(list->Open(copy, keep));
+  REQUIRE(list->Open(copy, keep, store));
 }
 }  // namespace
 
@@ -108,7 +111,7 @@ TEST_CASE("a change missed during the copy keeps the blob listed",
           "[missed]") {
   const std::string log = FreshLog("again");
   MissedList l;
-  REQUIRE(l.Open(log, true));
+  REQUIRE(l.Open(log, true, kStoreId));
   l.Note(1, kTag, "a");
   auto work = l.Take(Any);
   l.Note(1, kTag, "a");
@@ -122,7 +125,7 @@ TEST_CASE("a change missed during the copy keeps the blob listed",
 TEST_CASE("a restarted owner still knows the list", "[missed]") {
   const std::string log = FreshLog("restart");
   MissedList l;
-  REQUIRE(l.Open(log, true));
+  REQUIRE(l.Open(log, true, kStoreId));
   l.Note(1, kTag, "a");
   l.Note(1, kTag, std::string("odd\0name", 8));
   l.Note(2, kTag, "b");
@@ -138,14 +141,15 @@ TEST_CASE("a restarted owner still knows the list", "[missed]") {
   REQUIRE(after.Has(2, kTag, "c"));
   REQUIRE(after.Size() == 3);
   MissedList fresh;
-  Reopen(log, &fresh, false);
+  // Not the file `after` has open: Windows can't replace that one.
+  Reopen(log + ".crashed", &fresh, false);
   REQUIRE(fresh.Size() == 0);
 }
 
 TEST_CASE("a blob and a tag xattr of one name are two entries", "[missed]") {
   const std::string log = FreshLog("xattr");
   MissedList l;
-  REQUIRE(l.Open(log, true));
+  REQUIRE(l.Open(log, true, kStoreId));
   l.Note(1, kTag, "a");
   l.Note(1, kTag, "a", true);
   l.Note(1, kTag, "z", true);
@@ -170,12 +174,75 @@ TEST_CASE("a blob and a tag xattr of one name are two entries", "[missed]") {
 TEST_CASE("the log is empty once every copy is up to date", "[missed]") {
   const std::string log = FreshLog("settled");
   MissedList l;
-  REQUIRE(l.Open(log, true));
+  REQUIRE(l.Open(log, true, kStoreId));
   for (int i = 0; i < 100; ++i) l.Note(1, kTag, std::to_string(i));
   REQUIRE(std::filesystem::file_size(log) > 0);
   for (auto &w : l.Take(Any)) l.End(w.holder_, w.blobs_, true);
   REQUIRE(l.Size() == 0);
-  REQUIRE(std::filesystem::file_size(log) == 0);
+  // Only the store's id is left.
+  REQUIRE(std::filesystem::file_size(log) < 64);
+}
+
+TEST_CASE("a list of another store is not worked on", "[missed]") {
+  const std::string log = FreshLog("store");
+  MissedList l;
+  REQUIRE(l.Open(log, true, kStoreId));
+  l.Note(1, kTag, "a");
+  l.Note(1, kTag, "b");
+  l.Note(2, kTag, "b");
+  l.Note(1, kTag, "x", true);
+  REQUIRE(l.NumUnknown() == 0);
+  REQUIRE_FALSE(l.Unknown(kTag, "a"));
+  MissedList other;
+  Reopen(log, &other, true, kStoreId + 1);
+  REQUIRE(other.Take(Any).empty());
+  REQUIRE(other.NumUnknown() == 4);
+  REQUIRE(other.Size() == 4);
+  REQUIRE(other.Unknown(kTag, "a"));
+  REQUIRE_FALSE(other.Unknown(kTag, "c"));
+  REQUIRE(other.Has(1, kTag, "a"));  // still nothing to fetch from
+  other.Note(1, kTag, "a");          // a change alone tells nothing
+  REQUIRE(other.Take(Any).empty());
+  other.Note(1, kTag, "c");
+  // Replaced or deleted here: every copy is to be brought up to date.
+  other.Settle(kTag, "b");
+  REQUIRE_FALSE(other.Unknown(kTag, "b"));
+  REQUIRE(other.NumUnknown() == 2);
+  REQUIRE(other.Has(2, kTag, "b"));
+  // All of that survives a restart on the new store.
+  MissedList again;
+  Reopen(log + ".crashed", &again, true, kStoreId + 1);
+  REQUIRE(again.NumUnknown() == 2);
+  REQUIRE(again.Unknown(kTag, "a"));
+  REQUIRE_FALSE(again.Unknown(kTag, "b"));
+  size_t blobs = 0;
+  for (const auto &w : again.Take(Any)) blobs += w.blobs_.size();
+  REQUIRE(blobs == 3);  // b on two holders, c on one
+}
+
+TEST_CASE("a tag xattr of a lost store is settled by its next change",
+          "[missed]") {
+  const std::string log = FreshLog("lost_xattr");
+  MissedList l;
+  REQUIRE(l.Open(log, true, kStoreId));
+  l.Note(1, kTag, "a");
+  l.Note(1, kTag, "a", true);
+  MissedList other;
+  Reopen(log, &other, true, kStoreId + 1);
+  // Sending "this owner has none" would delete the last copy there is.
+  REQUIRE(other.Take(Any).empty());
+  REQUIRE(other.NumUnknown() == 2);
+  other.Settle(kTag, "a", true);
+  REQUIRE(other.NumUnknown() == 1);
+  REQUIRE(other.Unknown(kTag, "a"));  // the blob of that name is not
+  // After a restart as well.
+  MissedList again;
+  Reopen(log + ".crashed", &again, true, kStoreId + 1);
+  REQUIRE(again.NumUnknown() == 1);
+  const auto work = again.Take(Any);
+  REQUIRE(work.size() == 1);
+  REQUIRE(work[0].blobs_.size() == 1);
+  REQUIRE(work[0].blobs_[0].xattr_);
 }
 
 SIMPLE_TEST_MAIN()

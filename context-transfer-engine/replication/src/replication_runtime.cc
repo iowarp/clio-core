@@ -55,7 +55,16 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (NumContainers() > 1) {
     OpenHandoffLog();
     OpenOwnerLog();
-    OpenMissedLog();
+    clio::run::u32 store_rc = 0;
+    CLIO_CO_AWAIT(OpenMissedLog(&store_rc));
+    if (store_rc != 0) {
+      fields->return_code_ = store_rc;
+      CLIO_CO_RETURN;
+    }
+    if (handoff_log_.Newer() || owner_log_.Newer() || missed_.Newer()) {
+      fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
     CLIO_CO_AWAIT(LookAtStore());
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
@@ -148,6 +157,8 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   // NeedsReplicationFlushBarrier().
   if (task->query_ == "replicate_period_ms") {
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
+  } else if (task->query_ == "copy_lists") {
+    task->results_[container_id_] = CopyLists();
   }
   // "copies": may this node, or its neighbour, lose its disk now (#1606)?
   // And what the containers ask each other about it.
@@ -356,8 +367,11 @@ clio::run::TaskResume Runtime::ReplicateOne(
     Context put_ctx = context;
     put_ctx.replica_ = replica_idx;
     put_ctx.transform_flags_ = get_task->context_.transform_flags_;
+    // The last piece ends the copy: a longer one loses its old end (#1736).
+    const clio::run::u32 flags =
+        off + len == total ? clio::cte::core::kCtePutReplace : 0u;
     auto put_task = cte->AsyncPutBlob(tag_id, blob_name, off, len, buf_ptr,
-                                      put_score, put_ctx, 0u,
+                                      put_score, put_ctx, flags,
                                       clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(put_task);
     CLIO_IPC->FreeBuffer(buf);
@@ -702,7 +716,7 @@ clio::run::TaskResume Runtime::RecachePrimary(
 
 clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     const TagId &tag_id, const std::string &blob_name,
-    clio::run::u32 remote_c, clio::run::u64 end) {
+    clio::run::u32 remote_c, clio::run::u64 end, clio::run::u64 round) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -728,7 +742,11 @@ clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     auto ps = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::Local(), 0);
     CLIO_CO_AWAIT(ps);
-    if (!(ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end)) {
+    const bool covered =
+        ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end;
+    // Asked under the token: a change that comes after this waits for it.
+    const bool changed = round != 0 && !compare_.Running(keys[0], round);
+    if (!covered && !changed) {
       clio::run::u64 recached = 0;
       CLIO_CO_AWAIT(RecachePrimary(tag_id, blob_name, 0, remote_size,
                                    recached, at));
@@ -789,6 +807,16 @@ clio::run::TaskResume Runtime::GetBlob(
                             nullptr,
                             &lost));
     if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
       CLIO_CO_RETURN;
     }
@@ -1137,12 +1165,17 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
       OwnerOf(tag_id, blob_name) != container_id_) {
     CLIO_CO_RETURN;
   }
-  {
-    std::lock_guard<std::mutex> lk(reconcile_mu_);
-    if (reconciled_.count(BlobKey(tag_id, blob_name)) != 0) {
-      CLIO_CO_RETURN;  // already compared since the restart
-    }
+  const std::string key = BlobKey(tag_id, blob_name);
+  const clio::run::u64 round = compare_.Begin(key);
+  if (round == 0) CLIO_CO_RETURN;  // compared since the restart
+  // Asked after Begin(): a change that ended before is on the list by now.
+  // Then this owner is the current one, unless it lost its store.
+  const bool unknown = missed_.Unknown(tag_id, blob_name);
+  if (!unknown && CopyMissedChange(tag_id, blob_name)) {
+    compare_.End(key, round, false);
+    CLIO_CO_RETURN;
   }
+  bool answered = true;
   auto *cte = GetCoreClient();
   clio::run::u64 have = 0;
   {
@@ -1155,26 +1188,66 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c) || missed_.Has(c, tag_id, blob_name)) continue;
+    if (unknown && missed_.Has(c, tag_id, blob_name)) continue;
+    if (!ContainerAlive(c)) {
+      answered = false;
+      continue;
+    }
     auto rs = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
-    if (rs->GetReturnCode() != 0) continue;
+    if (rs->GetReturnCode() != 0) {
+      if (rs->GetReturnCode() != kBlobNotFoundRc) answered = false;
+      continue;
+    }
     const clio::run::u64 theirs = rs->size_ - rs->lost_bytes_;
     if (theirs <= have) continue;
     HLOG(kWarning, "replication: {}.{}/{} holds {} byte(s) after the restart "
          "but its remote copy on container {} holds {}; healing the primary "
          "from the copy", tag_id.major_, tag_id.minor_, blob_name, have, c,
          theirs);
-    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs));
+    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs,
+                                        round));
     healed = true;
   }
-  {
-    // Only now: a write that finds it here goes ahead, and on top of a blob
-    // that is not back yet it would leave a hole.
-    std::lock_guard<std::mutex> lk(reconcile_mu_);
-    reconciled_.insert(BlobKey(tag_id, blob_name));
+  compare_.End(key, round, answered || healed);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::NoteCompareChange(const TagId &tag_id,
+                                const std::string &blob_name,
+                                CompareStates::Hold *hold) {
+  if (!is_restart_ || config_.remote_copies_ <= 0 ||
+      OwnerOf(tag_id, blob_name) != container_id_) {
+    return false;
   }
+  return compare_.Changed(BlobKey(tag_id, blob_name), hold);
+}
+
+std::unique_ptr<CompareStates::Hold[]> Runtime::NoteBatchChange(
+    const clio::cte::core::MultiPutBatchView &batch) {
+  auto holds = std::make_unique<CompareStates::Hold[]>(batch.size());
+  for (size_t d = 0; d < batch.size(); ++d) {
+    if (!batch.RecordValid(d)) continue;
+    const auto &desc = batch.descs_[d];
+    const bool drops = (desc.flags_ & clio::cte::core::kCtePutReplace) != 0;
+    // Before it happens, as PutBlob() does.
+    if (drops && OwnerOf(desc.tag_id_, desc.blob_name_) == container_id_) {
+      NoteCopiesMissed(desc.tag_id_, desc.blob_name_, container_id_, true);
+    }
+    NoteCompareChange(desc.tag_id_, desc.blob_name_,
+                      drops ? &holds[d] : nullptr);
+  }
+  return holds;
+}
+
+clio::run::TaskResume Runtime::AwaitFetch(const TagId &tag_id,
+                                          const std::string &blob_name) {
+  CLIO_TASK_BODY_BEGIN
+  std::vector<std::string> keys{BlobKey(tag_id, blob_name)};
+  CLIO_CO_AWAIT(LockBlobs(keys));
+  UnlockBlobs(keys);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1195,6 +1268,16 @@ clio::run::TaskResume Runtime::GetBlobSize(
                             nullptr,
                             &lost));
     if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
       task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
       CLIO_CO_RETURN;
     }

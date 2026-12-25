@@ -249,6 +249,7 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
@@ -510,17 +511,22 @@ class Cluster:
       # covers losing a node (and the device it sat on), so a local
       # persistent replica on top (num_replicas) only doubled every byte
       # again (#1460). CLIO_NUM_REPLICAS overrides it (measurements).
-      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS', '0'))
+      # 'local' is that replica alone, copied periodically (the module's
+      # default period).
+      only_local = self.replication == 'local'
+      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS',
+                                          '1' if only_local else '0'))
+      period_ms = self.replicate_period_ms or (50 if only_local else 0)
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'
                '    pool_id: "561.0"\n'
                '    next_pool_id: "512.0"\n'
                f'    num_replicas: {local_replicas}\n'
-               f'    replicate_period_ms: {self.replicate_period_ms}\n'
+               f'    replicate_period_ms: {period_ms}\n'
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
-               '    remote_copies: 1\n'
+               f'    remote_copies: {0 if only_local else 1}\n'
                f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
       if self.refill_mb_per_s is not None:
         chain += f'    refill_mb_per_s: {self.refill_mb_per_s}\n'
@@ -821,6 +827,16 @@ compose:
       stores.append(store)
     return stores
 
+  def copy_lists(self, host):
+    """Sizes of what each container keeps in memory about its copies.
+    @param host the node asked
+    @return {container: {'missed', 'unknown', 'compared'}}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]
+    return {int(c): json.loads(a) for c, a in
+            re.findall(r'container (\d+): (\{.*\})', out)}
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
@@ -883,6 +899,12 @@ compose:
     CLIO_TEST_HOLD_FLUSH_FILE)."""
     sh(host, ('touch' if hold else 'rm -f') +
        f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def fail_flushes(self, host, on):
+    """Fail the writes `host`'s shared-memory cache has buffered when they are
+    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_flush_fail', timeout=30)
 
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode

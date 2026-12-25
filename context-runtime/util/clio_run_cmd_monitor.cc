@@ -39,6 +39,9 @@ void PrintMonitorUsage() {
   HIPRINT("                    line per container. Whether every copy the");
   HIPRINT("                    replication pool keeps is complete:");
   HIPRINT("                    pool_stats://561.0:broadcast:copies");
+  HIPRINT("                    Or how many blobs have a");
+  HIPRINT("                    copy that missed a change (replication pool):");
+  HIPRINT("                    pool_stats://561.0:broadcast:copy_lists");
 }
 
 bool ParseMonitorArgs(int argc, char* argv[], MonitorOptions& opts) {

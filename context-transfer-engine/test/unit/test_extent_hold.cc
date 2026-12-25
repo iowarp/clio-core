@@ -469,22 +469,29 @@ void PhaseSmallCount() {
     f.Wait();
     REQUIRE(f->GetReturnCode() == 0);
   }
-  // The periodic refresh takes the device's own count, in which a deleted
-  // extent is in use until a commit: one that ran between the deletes shows
-  // less for as long as it takes to the next refresh.
+  // The refresh takes the device's own count, which has a deleted extent as
+  // free although it is held until a commit: a put that finds no space gets
+  // it. Counted by its 112 bytes, a full store of small blobs looked full
+  // after they were deleted, and a filesystem on it refused writes.
+  auto refresh = [&]() {
+    auto f = cte->AsyncStatTargets(clio::run::PoolQuery::Local());
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+    return FreeBytes();
+  };
+  const clio::run::u64 held = refresh();
   auto sync = cte->AsyncSyncTag(io.Id());
   sync.Wait();
   REQUIRE(sync->GetReturnCode() == 0);
-  clio::run::u64 after = FreeBytes();
-  for (int i = 0; i < 300 && after != before; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    after = FreeBytes();
-  }
-  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, after %llu\n",
+  const clio::run::u64 after = refresh();
+  std::printf("SMALL-COUNT free %llu, with %d small blobs %llu, deleted %llu, "
+              "after a commit %llu\n",
               static_cast<unsigned long long>(before), kSmall,
               static_cast<unsigned long long>(full),
+              static_cast<unsigned long long>(held),
               static_cast<unsigned long long>(after));
   REQUIRE(before - full == kSmall * kUnit);
+  REQUIRE(held == before);
   REQUIRE(after == before);
   ipc->FreeBuffer(buf);
 }
@@ -1691,6 +1698,39 @@ TEST_CASE("extent hold: replay skips what the snapshot covers on a shard "
   // A shard goes unopened (the old count), but the snapshot records the seq
   // it covers and replay skips the shard's older records (#1646).
   REQUIRE(RunShardCount({"CLIO_TEST_WAL_WORKER_SHARDS_ONLY"}) == 0);
+}
+
+TEST_CASE("sync result: a lost node does not hide a failed write (#1722)",
+          "[sync_rc]") {
+  using clio::cte::core::kSyncIoRc;
+  using clio::cte::core::kSyncNoSpaceRc;
+  using clio::cte::core::SyncTagTask;
+  const auto lost =
+      static_cast<clio::run::u32>(clio::run::kRun2RunNetworkTimeoutRC);
+  // A broadcast's result, merged from its nodes' answers in this order.
+  const auto merged = [](const std::vector<clio::run::u32> &answers) {
+    SyncTagTask origin;
+    for (const clio::run::u32 rc : answers) {
+      SyncTagTask replica;
+      replica.SetReturnCode(rc);
+      origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+          static_cast<clio::run::Task *>(&replica)));
+    }
+    return origin.ResultRc();
+  };
+  REQUIRE(merged({0, 0}) == 0);
+  REQUIRE(merged({0, lost}) == lost);
+  REQUIRE(merged({kSyncIoRc, lost}) == kSyncIoRc);
+  REQUIRE(merged({lost, kSyncIoRc}) == kSyncIoRc);
+  REQUIRE(merged({kSyncNoSpaceRc, lost}) == kSyncNoSpaceRc);
+  REQUIRE(merged({kSyncIoRc, kSyncNoSpaceRc}) == kSyncIoRc);
+  // A node found dead later writes its code over the merged one.
+  SyncTagTask origin, failed;
+  failed.SetReturnCode(kSyncIoRc);
+  origin.AggregateOut(ctp::ipc::FullPtr<clio::run::Task>(
+      static_cast<clio::run::Task *>(&failed)));
+  origin.SetReturnCode(lost);
+  REQUIRE(origin.ResultRc() == kSyncIoRc);
 }
 
 // Not part of the ctest run: prints rates (CLIO_TEST_NO_EXTENT_HOLD=1 in the

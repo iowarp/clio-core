@@ -65,6 +65,8 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/core/record_log.h"
+#include "clio_cte/hash_fs/fs_inode.h"
 #include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -654,6 +656,24 @@ void RunRestartCycle(bool graceful) {
   fs::remove_all(work);
 }
 
+/** Phase: record a volume version this build does not know, durably. */
+void NewerVolumePhase() {
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  const clio::run::u32 version = clio::cte::hash_fs::kHfsVolumeVersion + 1;
+  auto set = core.AsyncTagSetXattr(
+      tag->tag_id_, "~volume.0",
+      std::string(reinterpret_cast<const char *>(&version), sizeof(version)),
+      0, clio::run::PoolQuery::Local());
+  set.Wait();
+  REQUIRE(set->GetReturnCode() == 0);
+  auto sync = core.AsyncSyncTag(tag->tag_id_, clio::run::PoolQuery::Local());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
 }  // namespace
 
 TEST_CASE("cfs persistent config: phase body (runs in a child process)",
@@ -677,6 +697,8 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
     CutVerifyPhase(cfs);
   } else if (phase == "evict_write") {
     EvictWritePhase(cfs);
+  } else if (phase == "newer_volume") {
+    NewerVolumePhase();
   } else if (phase == "evict_verify") {
     CheckEvictTree(cfs);
   } else {
@@ -888,6 +910,117 @@ TEST_CASE("cfs persistent config: a cut and grown file after a reboot",
 TEST_CASE("hash_fs home cache: evicted blocks and inodes reload and survive a crash",
           "[cfs][persist][evict]") {
   RunEvictCycle();
+}
+
+namespace {
+/** A file's bytes ("" if it is not there). */
+std::string Bytes(const fs::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/** Replace a file's bytes. */
+void PutBytes(const fs::path &path, const std::string &bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << bytes;
+}
+
+/**
+ * Start the runtime with recovery and wait for a line in its log, or for
+ * readiness if there is none to wait for; then kill it.
+ * @param work working directory
+ * @param name names the runtime's log
+ * @param refusal text the runtime must log; empty: it must start, and the
+ *        given phase must pass
+ * @param phase phase to run when it starts
+ */
+void RestartOnce(const fs::path &work, const std::string &name,
+                 const std::string &refusal, const std::string &phase) {
+  const fs::path log = work / ("runtime_" + name + ".log");
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG", log.string(), 1);
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
+  if (refusal.empty()) {
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(phase, work) == 0);
+  } else {
+    bool found = false;
+    for (int i = 0; i < 300 && !found; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      found = Bytes(log).find(refusal) != std::string::npos;
+    }
+    INFO(name << ": expecting \"" << refusal << "\"");
+    REQUIRE(found);
+    // Whatever would write to the file afterwards gets the time to do so.
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+  server.Kill();
+}
+}  // namespace
+
+/**
+ * What a newer build wrote is refused and left as it is; the same header
+ * damaged, as a crash can leave it, still recovers.
+ */
+TEST_CASE("cfs persistent config: a newer format is refused, not overwritten",
+          "[cfs][persist][version]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kExpectUnsyncedEnv, "0", 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("write", work) == 0);
+    server.Kill();
+  }
+  // The core's snapshot: [type 11][u32 version][u32 ~version] first.
+  const fs::path snap = work / "cte_metadata_log";
+  const std::string snap_was = Bytes(snap);
+  std::string head(1, static_cast<char>(11));
+  const clio::run::u32 version[2] = {2, ~clio::run::u32(2)};
+  head.append(reinterpret_cast<const char *>(version), sizeof(version));
+  PutBytes(snap, head + snap_was);
+  const std::string wal = Bytes(work / "cte_metadata_log.blob.0");
+  RestartOnce(work, "snapshot_newer", "was written by a newer build", "");
+  REQUIRE(Bytes(snap) == head + snap_was);
+  REQUIRE(Bytes(work / "cte_metadata_log.blob.0") == wal);
+  head[8] = static_cast<char>(head[8] ^ 1);  // damaged: not a version
+  PutBytes(snap, head + snap_was);
+  RestartOnce(work, "snapshot_damaged", "", "verify");
+
+  // The stream module's record log.
+  const fs::path slog = work / "cte_stream_log.0";
+  const std::string slog_was = Bytes(slog);
+  REQUIRE_FALSE(slog_was.empty());
+  {
+    fs::remove(slog);
+    clio::cte::core::RecordLog log;
+    REQUIRE(log.Open(slog.string()));
+    REQUIRE(log.Append(clio::cte::core::RecordLog::kFormatRecord,
+                       std::string(reinterpret_cast<const char *>(version),
+                                   sizeof(version[0]))));
+  }
+  const std::string slog_new = Bytes(slog) + slog_was;
+  PutBytes(slog, slog_new);
+  RestartOnce(work, "stream_newer", "was written by a newer build", "");
+  REQUIRE(Bytes(slog) == slog_new);
+  PutBytes(slog, slog_was + slog_new.substr(0, 9));  // torn at the end
+  RestartOnce(work, "stream_torn", "", "verify");
+
+  // hash_fs's volume version, in the core.
+  RestartOnce(work, "volume_set", "", "newer_volume");
+  RestartOnce(work, "volume_newer", "newer build (volume version 2", "");
+  RestartOnce(work, "volume_still_newer", "newer build (volume version 2", "");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
 }
 
 SIMPLE_TEST_MAIN()

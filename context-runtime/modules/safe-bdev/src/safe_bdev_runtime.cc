@@ -375,6 +375,13 @@ clio::run::TaskResume Runtime::ReadSuperblockVia(
     ok = true;
     std::memcpy(&sb, buf.ptr_, sizeof(sb));
     present = sb.Validate();
+    if (sb.IsNewer()) {
+      // Never blank: no array of this build owns it, so no caller seats or
+      // initializes it.
+      present = true;
+      sb.array_major = sb.array_minor = kNewerArrayId;
+      sb.checksum = sb.ComputeChecksum();
+    }
   }
   ipc->FreeBuffer(buf);
   CLIO_CO_RETURN;
@@ -763,6 +770,65 @@ clio::run::TaskResume Runtime::EnsureMemberPool(clio::run::PoolId pool_id,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::CheckNotNewer(clio::run::bdev::Client client,
+                                             clio::run::PoolQuery q,
+                                             std::string name, bool &newer) {
+  CLIO_TASK_BODY_BEGIN
+  MemberSuperblock sb;
+  bool present = false;
+  bool ok = false;
+  CLIO_CO_AWAIT(ReadSuperblockVia(client, q, sb, present, ok));
+  newer = ok && sb.IsNewer();
+  if (newer) {
+    HLOG(kError, "safe_bdev: member '{}' was written by a newer build (format "
+         "{}, this build reads up to {}). It is left as it is: start the "
+         "build that wrote it", name, sb.format_version,
+         kMemberSuperblockVersion);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CheckNoNewerMember(
+    const CreateParams &params, const std::vector<DataSeatSpec> &plan,
+    const std::vector<MemberManifestEntry> &parity, bool &newer) {
+  CLIO_TASK_BODY_BEGIN
+  newer = false;
+  std::vector<MemberSlot> check;
+  const auto add = [&check](const clio::run::PoolId &id,
+                            const std::string &name, clio::run::u32 node) {
+    MemberSlot m;
+    m.pool_id_ = id;
+    m.pool_name_ = name;
+    m.node_id_ = node;
+    check.push_back(m);
+  };
+  const auto active = static_cast<clio::run::u32>(ec::EcState::kActive);
+  for (const DataSeatSpec &d : plan) {
+    if (d.recovering || d.state == active) {
+      add(d.desc.pool_id_, d.desc.pool_name_, d.desc.node_id_);
+    }
+  }
+  for (const MemberManifestEntry &e : parity) {
+    if (e.recovering_ != 0 || e.state_ == active) {
+      add(clio::run::PoolId(e.pool_major_, e.pool_minor_), e.pool_name_,
+          e.node_id_);
+    }
+  }
+  for (const MemberBdevDesc &m : params.members_) {
+    if (parity.empty() && m.parity_) add(m.pool_id_, m.pool_name_, m.node_id_);
+  }
+  for (size_t i = 0; i < check.size() && !newer; ++i) {
+    if (distributed_ && !CLIO_IPC->IsAlive(check[i].node_id_)) continue;
+    CLIO_CO_AWAIT(EnsureMemberPool(check[i].pool_id_, check[i].pool_name_));
+    CLIO_CO_AWAIT(CheckNotNewer(clio::run::bdev::Client(check[i].pool_id_),
+                                MemberQuery(check[i]), check[i].pool_name_,
+                                newer));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::SeatDataMember(DataSeatSpec spec, int col,
                                               clio::run::u32 &rc) {
   CLIO_TASK_BODY_BEGIN
@@ -1098,10 +1164,26 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_RETURN;
   }
 
+  // Before any member or log is touched: with one member refused, the others
+  // must not be initialized, faulted or rebuilt around it.
+  {
+    bool newer = false;
+    CLIO_CO_AWAIT(CheckNoNewerMember(params, plan, eff_parity, newer));
+    if (newer) {
+      task->return_code_ = kNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
+  }
+
   // Open the persistent allocator-state log (WAL). Empty path => disabled. On
   // recover, its single group (kAllocGroup) exists and live(kAllocGroup) yields
   // every live banded offset to rebuild the per-member slot allocators.
   if (!alloc_log_.Open(params.alloc_log_path_, /*recover=*/true)) {
+    if (alloc_log_.Newer()) {
+      // Without its allocations the array would hand out occupied slots.
+      task->return_code_ = kNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
     HLOG(kWarning,
          "safe_bdev Create: failed to open alloc log at '{}', logging disabled",
          params.alloc_log_path_);
@@ -1586,7 +1668,8 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
   alloc_log_.Append();  // survives a process crash, as AllocateBlocks
   if (mode == clio::run::bdev::FreeMode::kRelease) {
     for (size_t i = 0; i < task->blocks_.size(); ++i) {
-      held_bytes_.fetch_sub(task->blocks_[i].size_, std::memory_order_relaxed);
+      held_bytes_.fetch_sub(clio::run::bdev::HeldSpace(task->blocks_[i].size_),
+                            std::memory_order_relaxed);
     }
   }
   task->return_code_ = 0;
@@ -1599,7 +1682,7 @@ void Runtime::HoldBlocks(const clio::run::priv::vector<Block> &blocks,
   clio::run::u64 bytes = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
     const Block &b = blocks[i];
-    bytes += b.size_;
+    bytes += clio::run::bdev::HeldSpace(b.size_);
     alloc_log_.LogPendingFree(kAllocGroup, b.offset_, b.size_, 0, owner);
   }
   alloc_log_.Append();
@@ -2729,6 +2812,17 @@ clio::run::TaskResume Runtime::AddParityMember(
   {
     MemberSlot probe;
     probe.node_id_ = task->node_id_;
+    bool newer = false;
+    CLIO_CO_AWAIT(CheckNotNewer(parity_clients_.back(), MemberQuery(probe),
+                                task->pool_name_.str(), newer));
+    if (newer) {
+      {
+        std::lock_guard<std::mutex> g(alloc_mu_);
+        parity_clients_.pop_back();
+      }
+      task->return_code_ = kNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
     bool qok = false;
     CLIO_CO_AWAIT(QueryMemberSlots(parity_clients_.back(), MemberQuery(probe),
                                    par_slots, qok));
@@ -3242,6 +3336,14 @@ clio::run::TaskResume Runtime::RecoverBdevLocked(
   {
     MemberSlot probe;
     probe.node_id_ = task->node_id_;
+    bool newer = false;
+    CLIO_CO_AWAIT(CheckNotNewer(clio::run::bdev::Client(task->new_pool_id_),
+                                MemberQuery(probe), task->pool_name_.str(),
+                                newer));
+    if (newer) {
+      task->return_code_ = kNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
     bool qok = false;
     CLIO_CO_AWAIT(QueryMemberSlots(clio::run::bdev::Client(task->new_pool_id_),
                                    MemberQuery(probe), new_slots, qok));

@@ -684,8 +684,25 @@ TEST_CASE("BlobReplicas - transparent interposition on the core Put/Get",
   }
 }
 
+/** Replace a whole blob by `size` bytes of 'n'. */
+static void PutShort(clio::cte::core::Client *client,
+                     const clio::cte::core::TagId &tag_id,
+                     const std::string &name, clio::run::u64 size) {
+  auto buf = CLIO_IPC->AllocateBuffer(size);
+  REQUIRE(!buf.IsNull());
+  std::memset(buf.ptr_, 'n', size);
+  auto put = client->AsyncPutBlob(tag_id, name, 0, size,
+                                  buf.shm_.template Cast<void>(), -1.0f,
+                                  clio::cte::core::Context(),
+                                  clio::cte::core::kCtePutReplace,
+                                  clio::run::PoolQuery::Local());
+  put.Wait();
+  CLIO_IPC->FreeBuffer(buf);
+  REQUIRE(put->GetReturnCode() == 0);
+}
+
 TEST_CASE("BlobReplicas - a shorter replacement leaves no old tail",
-          "[cte][replicas][replication][1606]") {
+          "[cte][replicas][replication][1736]") {
   auto *client = CLIO_CTE_CLIENT;
   REQUIRE(client != nullptr);
   const clio::run::PoolId pool(5617, 0);
@@ -704,17 +721,7 @@ TEST_CASE("BlobReplicas - a shorter replacement leaves no old tail",
   const clio::cte::core::TagId tag_id = tag.GetTagId();
   PutTo(&io, tag_id, "blob", std::string(kValSize, 'o'), 0);
   constexpr clio::run::u64 kShort = 100;
-  auto buf = CLIO_IPC->AllocateBuffer(kShort);
-  REQUIRE(!buf.IsNull());
-  std::memset(buf.ptr_, 'n', kShort);
-  auto put = io.AsyncPutBlob(tag_id, "blob", 0, kShort,
-                             buf.shm_.template Cast<void>(), -1.0f,
-                             clio::cte::core::Context(),
-                             clio::cte::core::kCtePutReplace,
-                             clio::run::PoolQuery::Local());
-  put.Wait();
-  CLIO_IPC->FreeBuffer(buf);
-  REQUIRE(put->GetReturnCode() == 0);
+  PutShort(&io, tag_id, "blob", kShort);
   for (int replica = 0; replica <= 1; ++replica) {
     auto size = client->AsyncGetBlobSize(tag_id, "blob",
                                          clio::run::PoolQuery::Dynamic(),
@@ -723,6 +730,21 @@ TEST_CASE("BlobReplicas - a shorter replacement leaves no old tail",
     REQUIRE(size->GetReturnCode() == 0);
     REQUIRE(size->size_ == kShort);
   }
+
+  // The periodic sweep copies the blob as it is at that time.
+  PutTo(client, tag_id, "swept", std::string(kValSize, 'o'), 0);
+  auto copy = repl.AsyncReplicateBlob(tag_id, "swept", 1);
+  copy.Wait();
+  REQUIRE(copy->GetReturnCode() == 0);
+  PutShort(client, tag_id, "swept", kShort);
+  copy = repl.AsyncReplicateBlob(tag_id, "swept", 1);
+  copy.Wait();
+  REQUIRE(copy->GetReturnCode() == 0);
+  auto swept = client->AsyncGetBlobSize(
+      tag_id, "swept", clio::run::PoolQuery::Dynamic(), 1);
+  swept.Wait();
+  REQUIRE(swept->GetReturnCode() == 0);
+  REQUIRE(swept->size_ == kShort);
 }
 
 TEST_CASE("BlobReplicas - RegisterReplicaContainer coherence smoke",

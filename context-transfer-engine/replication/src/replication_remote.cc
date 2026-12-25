@@ -178,6 +178,7 @@ clio::run::TaskResume Runtime::TagXattrNewTag(
     CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTagXattr,
                                 task.template Cast<clio::run::Task>()));
     if (task->GetReturnCode() == 0) {
+      missed_.Settle(tag, key, true);
       for (const clio::run::u32 c : missed) missed_.Note(c, tag, key, true);
       CLIO_CO_RETURN;
     }
@@ -226,6 +227,7 @@ clio::run::TaskResume Runtime::TagXattr(
   if (!copied || task->GetReturnCode() != 0 || config_.remote_copies_ <= 0) {
     CLIO_CO_RETURN;
   }
+  missed_.Settle(tag, key, true);
   {
     // The copies take the change unconditionally (upsert / absent-is-fine):
     // the create/replace/must-exist checks were the primary's. What a dead
@@ -240,8 +242,8 @@ clio::run::TaskResume Runtime::TagXattr(
         missed_.Note(c, tag, key, true);
         continue;
       }
-      const auto where =
-          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
+      const auto where = clio::run::PoolQuery::DirectId(
+          static_cast<clio::run::ContainerId>(c));
       auto f = GetCoreClient()->AsyncTagXattr(
           tag, op, clio::cte::core::kTagXattrCopy, key, value, 0, where);
       CLIO_CO_AWAIT(f);
@@ -274,7 +276,7 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
       // Degraded: one copy fewer for now. Its copy is now stale; when it is
       // back the sweep re-copies the blob (a later owner loss would serve
       // the stale copy as current otherwise).
-      missed_.Note(c, tag, name);
+      NoteRemirror(c, tag, name);
       continue;
     }
     Context ctx;
@@ -286,7 +288,7 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
       HLOG(kWarning, "replication: remote copy of {}.{}/{} on container {} "
            "failed (rc {})", tag.major_, tag.minor_, name, c,
            p->GetReturnCode());
-      missed_.Note(c, tag, name);
+      NoteRemirror(c, tag, name);
     }
   }
   CLIO_CO_RETURN;
@@ -376,13 +378,54 @@ bool Runtime::HoldsChangeFor(clio::run::u32 owner, const TagId &tag,
   return it != handoff_.end() && it->second.count(key) != 0;
 }
 
+void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
+                           const std::string &name) {
+  constexpr size_t kLogFrom = 1u << 20;
+  missed_.Note(holder, tag, name);
+  // Counting takes the list's lock: now and then is enough.
+  if ((missed_notes_.fetch_add(1, std::memory_order_relaxed) + 1) % kLogFrom !=
+      0) {
+    return;
+  }
+  const size_t size = missed_.Size();
+  if (size < kLogFrom) return;
+  HLOG(kWarning, "replication: {} blobs changed here while the node with "
+       "their copies could not take it (container {} and others). Each is "
+       "kept in memory until that node is back", size, holder);
+}
+
+bool Runtime::CopyMissedChange(const TagId &tag, const std::string &name) {
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
+    if (missed_.Has((container_id_ + i) % n, tag, name)) return true;
+  }
+  return false;
+}
+
+void Runtime::NoteCopiesMissed(const TagId &tag, const std::string &name,
+                               clio::run::u32 except, bool down) {
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
+    const clio::run::u32 c = (container_id_ + i) % n;
+    if (c == except || (down && ContainerAlive(c))) continue;
+    NoteRemirror(c, tag, name);
+  }
+}
+
+std::string Runtime::CopyLists() {
+  const size_t missed = missed_.Size();
+  return "{\"missed\": " + std::to_string(missed) +
+         ", \"unknown\": " + std::to_string(missed_.NumUnknown()) +
+         ", \"compared\": " + std::to_string(compare_.Size()) + "}";
+}
+
 clio::run::TaskResume Runtime::DeleteCopy(TagId tag, std::string name,
                                           clio::run::u32 holder, bool &ok) {
   CLIO_TASK_BODY_BEGIN
   auto d = Self()->AsyncDelBlob(tag, name,
                                 clio::run::PoolQuery::DirectId(holder));
   CLIO_CO_AWAIT(d);
-  ok = d->GetReturnCode() == 0 || d->GetReturnCode() == kNoSuchBlobRc;
+  ok = d->GetReturnCode() == 0 || d->GetReturnCode() == kBlobNotFoundRc;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -458,23 +501,18 @@ clio::run::TaskResume Runtime::ReMirror(TagId tag, std::string name,
     CLIO_CO_AWAIT(LockBlobs(keys));
     auto *cte = GetCoreClient();
     clio::run::u64 size = 0;
-    {
-      auto st = cte->AsyncGetBlobSize(tag, name, clio::run::PoolQuery::Local(),
-                                      0);
-      CLIO_CO_AWAIT(st);
-      if (st->GetReturnCode() != 0) {
-        // Deleted since: so must the copy be, or a read of the missing page
-        // restores it from there (#1697).
+    bool sure = false;
+    CLIO_CO_AWAIT(SizeToMirror(tag, name, &size, &sure));
+    if (!sure || size == 0) {
+      // Bytes lost here must not be cut off the copy as well, and the copy
+      // stays listed: it is older. Deleted or cut to nothing: so must the
+      // copy be, or it would be fetched back. Not while a stand-in may have
+      // written it anew.
+      if (sure && !Exposed()) {
         CLIO_CO_AWAIT(DeleteCopy(tag, name, holder, ok));
-        UnlockBlobs(keys);
-        CLIO_CO_RETURN;
       }
-      size = st->size_ - st->lost_bytes_;
-      if (st->size_ == 0) {  // cut to nothing: no chunk would replace it
-        CLIO_CO_AWAIT(DeleteCopy(tag, name, holder, ok));
-        UnlockBlobs(keys);
-        CLIO_CO_RETURN;
-      }
+      UnlockBlobs(keys);
+      CLIO_CO_RETURN;
     }
     bool good = true;
     for (clio::run::u64 off = 0; off < size && good;
@@ -533,8 +571,7 @@ clio::run::TaskResume Runtime::ReadRemoteCopy(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !served; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    // A copy that missed a change is older than the primary: a page deleted
-    // since would come back from it (#1697).
+    // Older than what this owner has: a deleted page would be served again.
     if (!ContainerAlive(c) || missed_.Has(c, tag, name)) continue;
     const clio::run::PoolQuery at = clio::run::PoolQuery::DirectId(c);
     // One scalar read per region: the task's own range, or each segment of
@@ -679,13 +716,32 @@ clio::run::TaskResume Runtime::PutBlob(
     task->SetReturnCode(clio::cte::core::kDataAwayRc);
     CLIO_CO_RETURN;
   }
-  HoldChange(tag, name, &hold);
-  const SteadyNs began = written != 0 ? written : SteadyNow();
   // A copy that is longer than what replaces it must not keep its tail.
   clio::run::u32 mirror_flags = task->flags_ & clio::cte::core::kCtePutReplace;
+  clio::run::u64 lo = 0, end = 0;
+  clio::cte::core::BlobRequestRange(*task, &lo, &end);
+  // Replacing keeps what is before its first byte.
+  const bool whole = mirror_flags != 0 && lo == 0;
+  if (!whole) {
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {  // what is around these bytes is lost
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  CompareStates::Hold no_compare;
+  NoteCompareChange(tag, name, mirror_flags != 0 ? &no_compare : nullptr);
+  HoldChange(tag, name, &hold);
+  // Before it happens, as for a delete: a crash in between must not leave a
+  // copy that looks current and is longer.
+  if (mirror_flags != 0) NoteCopiesMissed(tag, name, container_id_, true);
+  const SteadyNs began = written != 0 ? written : SteadyNow();
   CLIO_CO_AWAIT(PutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
+  if (whole) missed_.Settle(tag, name);
   if (!OwnerChanged(tag, name, began, &hold)) {
+    NoteCopiesMissed(tag, name, container_id_);
     task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
     CLIO_CO_RETURN;
   }
@@ -742,9 +798,11 @@ clio::run::TaskResume Runtime::MultiPutBlob(
   if (owned > 0 && foreign > 0) all_here = false;
   // Some of this container's records may still be owed by a stand-in: one
   // by one, so PutBlob holds just those (#1564).
-  if (owned > 0 && OwedRound()) all_here = false;
   // Or be lost here, and to be brought back before a write (#1606).
-  if (owned > 0 && OriginalsMissing()) all_here = false;
+  if (owned > 0 && (OwedRound() || missed_.NumUnknown() != 0 ||
+                    OriginalsMissing())) {
+    all_here = false;
+  }
   if (!all_here) {
     task->num_ok_ = 0;
     task->first_rc_ = 0;
@@ -769,7 +827,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
         CLIO_CO_AWAIT(clio::run::yield(kForwardRetryUs));
         p = Self()->AsyncPutBlob(desc.tag_id_, desc.blob_name_, desc.offset_,
                                  desc.size_, batch.RecordSlice(d), desc.score_,
-                                 ctx, 0u, clio::run::PoolQuery::Dynamic());
+                                 ctx,
+                                 desc.flags_ & clio::cte::core::kCtePutReplace,
+                                 clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
       }
       if (p->GetReturnCode() == 0) {
@@ -787,7 +847,11 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     task->context_.op_flags_ |= Context::kShadowCopy;  // standing in
   }
   std::unique_ptr<OwedHold[]> holds;
-  if (owned > 0) HoldBatch(batch, &holds);
+  std::unique_ptr<CompareStates::Hold[]> no_compare;
+  if (owned > 0) {
+    no_compare = NoteBatchChange(batch);
+    HoldBatch(batch, &holds);
+  }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(MultiPutBlobLocal(task));
   if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
@@ -826,6 +890,7 @@ clio::run::TaskResume Runtime::FinishBatch(
     }
     if (!OwnerChanged(desc.tag_id_, desc.blob_name_, began,
                       holds != nullptr ? &holds[d] : nullptr)) {
+      NoteCopiesMissed(desc.tag_id_, desc.blob_name_, container_id_);
       task->first_rc_ = clio::cte::core::kGetBlobIoErrorRc;
       task->SetReturnCode(task->first_rc_);
       CLIO_CO_RETURN;
@@ -833,7 +898,8 @@ clio::run::TaskResume Runtime::FinishBatch(
     if (config_.remote_copies_ <= 0) continue;
     CLIO_CO_AWAIT(MirrorRange(desc.tag_id_, desc.blob_name_, desc.offset_,
                               desc.size_, batch.RecordSlice(d),
-                              config_.replica_score_));
+                              config_.replica_score_,
+                              desc.flags_ & clio::cte::core::kCtePutReplace));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -845,6 +911,7 @@ clio::run::TaskResume Runtime::DelBlob(
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
   OwedHold hold;
+  CompareStates::Hold no_compare;
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
       OwedRound() && OwnerOf(tag, name) == container_id_) {
     OwedOp op;
@@ -865,7 +932,13 @@ clio::run::TaskResume Runtime::DelBlob(
     }
   }
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0) {
+    if (NoteCompareChange(tag, name, &no_compare)) {
+      CLIO_CO_AWAIT(AwaitFetch(tag, name));
+    }
     HoldChange(tag, name, &hold);
+    if (OwnerOf(tag, name) == container_id_) {
+      NoteCopiesMissed(tag, name, container_id_, true);
+    }
   }
   HeldTokens held;  // PullBlob must not bring it back meanwhile
   if ((task->del_flags_ & clio::cte::core::kDelCacheCopyOnly) == 0 &&
@@ -898,7 +971,9 @@ clio::run::TaskResume Runtime::DelBlob(
     CLIO_CO_AWAIT(sz);
     if (sz->GetReturnCode() == 0) CLIO_CO_RETURN;
   }
+  missed_.Settle(tag, name);
   if (!OwnerChanged(tag, name, began, &hold)) {
+    NoteCopiesMissed(tag, name, container_id_);
     task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
     CLIO_CO_RETURN;
   }
@@ -918,7 +993,7 @@ clio::run::TaskResume Runtime::MirrorDelete(TagId tag, std::string name,
     // "Not found" is fine: the copy may never have existed.
     bool ok = false;
     if (ContainerAlive(c)) CLIO_CO_AWAIT(DeleteCopy(tag, name, c, ok));
-    if (!ok) missed_.Note(c, tag, name);
+    if (!ok) NoteRemirror(c, tag, name);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -950,17 +1025,38 @@ clio::run::TaskResume Runtime::TruncateBlob(
     }
   }
   bool here = true;
-  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));  // unless owned here: no-op
+  CLIO_CO_AWAIT(BeforeOwnerChange(tag, name, here));
   if (!here) {
     task->SetReturnCode(clio::cte::core::kDataAwayRc);
     CLIO_CO_RETURN;
   }
+  bool unknown = false;
+  if (new_size > 0) CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+  if (unknown) {
+    task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+    CLIO_CO_RETURN;
+  }
+  if (new_size > 0) {
+    // What stays may be only on the copy. Later it can't be fetched.
+    bool healed = false;
+    CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
+  }
+  CompareStates::Hold no_compare;
+  if (NoteCompareChange(tag, name, &no_compare)) {
+    CLIO_CO_AWAIT(AwaitFetch(tag, name));
+  }
   HoldChange(tag, name, &hold);
+  if (OwnerOf(tag, name) == container_id_) {
+    NoteCopiesMissed(tag, name, container_id_, true);
+  }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));
-  if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
   const clio::run::u32 owner = OwnerOf(tag, name);
+  const bool gone = new_size == 0 && (task->GetReturnCode() == 0 ||
+                                      task->GetReturnCode() == kBlobNotFoundRc);
+  if (gone && owner == container_id_) missed_.Settle(tag, name);
+  if (task->GetReturnCode() != 0) CLIO_CO_RETURN;
   if (owner != container_id_) {
     if (clio::cte::core::FailoverContainer(pool_id_, owner) == container_id_) {
       NoteHandoff(owner, tag, name, false);  // #1130: always
@@ -969,6 +1065,7 @@ clio::run::TaskResume Runtime::TruncateBlob(
     CLIO_CO_RETURN;
   }
   if (!OwnerChanged(tag, name, began, &hold)) {
+    NoteCopiesMissed(tag, name, container_id_);
     task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
     CLIO_CO_RETURN;
   }
@@ -977,13 +1074,13 @@ clio::run::TaskResume Runtime::TruncateBlob(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
     if (!ContainerAlive(c)) {
-      missed_.Note(c, tag, name);
+      NoteRemirror(c, tag, name);
       continue;
     }
     auto t = Self()->AsyncTruncateBlob(tag, name, new_size,
                                        clio::run::PoolQuery::DirectId(c));
     CLIO_CO_AWAIT(t);
-    if (t->GetReturnCode() != 0) missed_.Note(c, tag, name);
+    if (t->GetReturnCode() != 0) NoteRemirror(c, tag, name);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
