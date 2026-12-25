@@ -1920,6 +1920,20 @@ def t_link_survives_second_outage(ctx):
 _TAKE_OVER_S = 20
 
 
+def _wrong_bytes(ctx, i, path, seed, kept, size, fill='\\000'):
+  """Read the file at `path` on node i: `kept` bytes of the pattern of `seed`,
+  then `fill` (as tr takes it) up to `size`. Return what is wrong, or ''."""
+  v = ctx.ok(i, 'verify_file', path=path, size=kept, seed=seed)
+  if v['mismatch']:
+    return f'node{i} {path}: {v["mismatch"]}'
+  got = _sh_until(ctx, i, f"bash -c 'set -o pipefail; tail -c +{kept + 1} "
+                  f"{path} | tr -cd \"{fill}\" | wc -c'", 'reading the end')
+  if int(got) == size - kept:
+    return ''
+  return (f'node{i} {path}: {got} of the {size - kept} bytes after the first '
+          f'{kept} are as expected')
+
+
 def _append_while_taken_over(ctx, server, files, size, what):
   """Node `server` is about to take over the size of `files` from a record
   another node wrote, and is slow at it (test hook). Two nodes use the files
@@ -1931,7 +1945,8 @@ def _append_while_taken_over(ctx, server, files, size, what):
   every = ' '.join(files)
   ask = f"bash -c 'for f in {every}; do stat -c %s $f & done; wait'"
   add = (f"bash -c 'sleep 1; for f in {every}; do "
-         f"(head -c 4096 /dev/zero >> $f || echo failed) & done; wait'")
+         f"(head -c 4096 /dev/zero | tr \"\\0\" A >> $f || echo failed) & "
+         f"done; wait'")
 
   def run(i, cmd):
     t0 = time.time()
@@ -1968,7 +1983,8 @@ def t_append_while_size_taken_over(ctx):
   (#1678). (A home that restarts takes such sizes over before it serves.)"""
   home = len(ctx.hosts) - 1
   s = 0  # the next node: the stand-in
-  files = [p for _, p in _files_homed_on(ctx, home, want=4)][:4]
+  seeds = {p: k for k, p in _files_homed_on(ctx, home, want=4)[:4]}
+  files = list(seeds)
   every = ' '.join(files)
   _down_and_dead(ctx, home)
   held = [ctx.ok(s, 'open', path=p, flags='rw', timeout=120) for p in files]
@@ -1991,6 +2007,9 @@ def t_append_while_size_taken_over(ctx):
     got = _sh_until(ctx, i, f'stat -c %s {every}', 'stat at the end').split()
     ctx.check(got == [str(size)] * len(files),
               f'after the home returned, node{i}: sizes {got}, want {size}')
+    bad = [b for b in (_wrong_bytes(ctx, i, p, k, 8192, size, 'A')
+                       for p, k in seeds.items()) if b]
+    ctx.check(not bad, f'contents after the home returned: {bad}')
 
 
 @test('names_survive_second_outage', 'fault', min_nodes=2,
@@ -2097,8 +2116,8 @@ def t_root_survives_lost_store(ctx):
 
 def _cut_off_and_heal(ctx, h, cuts=None):
   """Node h and `cuts` (half of its peers if None) cannot reach each other
-  until they hold it dead; then they can again. Return the peers' numbers. (A node
-  acts on having been held dead only once half of its peers tell it so.)"""
+  until they hold it dead; then they can again. Return the peers' numbers.
+  (A node acts on having been held dead only once half of its peers say so.)"""
   cl, n = ctx.cl, len(ctx.hosts)
   # Half of the peers: they fail it over.
   cuts = list(range(2, 2 + n // 2)) if cuts is None else cuts
@@ -2378,12 +2397,19 @@ def t_truncate_over_false_death(ctx):
     ctx.check(rc == '0', f'truncate of {p} failed: {rc}')
     ctx.check(ctx.ok(v, 'sh', cmd=f'sync {p}')['rc'] == 0, f'fsync of {p}')
   home = {p: ctx.ok(v, 'stat', path=p)['size'] for p in files}
+
+  def contents(i):  # cut off, or made longer by a hole
+    return [b for b in (_wrong_bytes(ctx, i, p, 7, min(old, want[p]), want[p])
+                        for p in files) if b]
+
+  bad = contents(v) if home == want else []
   _take_down(ctx, v)
   time.sleep(45)  # declared dead; its stand-in serves these files
   got = {p: int(_sh_until(ctx, 0, f'stat -c %s {p}', 'stat')) for p in files}
   sizes = [(old, want[p], home[p], got[p]) for p in files]
   ctx.note(f'sizes (before, truncated to, at the home, at its stand-in): '
            f'{sizes}')
+  bad += contents(0) if got == want else []
   _bring_back(ctx, v)
   back = [int(_sh_until(ctx, v, f'stat -c %s {p}', 'stat')) for p in files]
   ctx.note(f'sizes once the home is back: {back}')
@@ -2391,6 +2417,8 @@ def t_truncate_over_false_death(ctx):
             f'truncates lost after an fsync (before, truncated to, at the '
             f'home, at its stand-in): {sizes}')
   ctx.check(back == list(want.values()), f'sizes after the return: {back}')
+  bad += contents(v)
+  ctx.check(not bad, f'contents: {bad}')
 
 
 @test('mtime_set_back_by_standin', 'fault', min_nodes=3, redeploy_after=True,
@@ -2442,6 +2470,9 @@ def t_fsync_at_standin_after_utimens(ctx):
   ctx.check(out == want and got == [want] * n,
             f'fsynced bytes missing: {out} in the outage, {got} after it, '
             f'want {want}')
+  bad = [b for b in (_wrong_bytes(ctx, i, p, seed, want, want)
+                     for i in range(n)) if b]
+  ctx.check(not bad, f'contents after the return: {bad}')
 
 
 @test('second_node_dies_in_outage', 'fault', min_nodes=4,
