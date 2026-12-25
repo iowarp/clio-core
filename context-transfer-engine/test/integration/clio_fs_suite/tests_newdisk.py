@@ -270,10 +270,12 @@ def _lose_tables(ctx, dirs):
 
 
 def _log_count(ctx, i, text, after):
-  """Lines of node i's runtime log with `text`, past byte `after`."""
-  with open(ctx.cl.log_path(ctx.hosts[i], 'runtime'), 'rb') as f:
-    f.seek(after)
-    return sum(text in x for x in f.read().decode(errors='replace').split('\n'))
+  """Lines of node i's runtime log with `text`, past byte `after`. Counted on
+  that node: elsewhere the newest lines may not be visible yet (NFS)."""
+  h = ctx.hosts[i]
+  out = sh(h, f"tail -c +{after + 1} {ctx.cl.log_path(h, 'runtime')} | "
+              f"grep -c '{text}'")[1]
+  return int(out.split()[0])
 
 
 @test('table_gone_everywhere', 'fault', min_nodes=3, redeploy_after=True,
