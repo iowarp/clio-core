@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <set>
 #include <string>
@@ -949,7 +950,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
   /** How far a blob is with its comparison after a restart. */
-  enum class Reconcile : clio::run::u8 {
+  enum class Reconcile : std::uint8_t {
     kAsking,   ///< being compared
     kOpen,     ///< a node that may hold a copy has not answered: ask again
     kChanged,  ///< changed here before it was compared: ask once at most
