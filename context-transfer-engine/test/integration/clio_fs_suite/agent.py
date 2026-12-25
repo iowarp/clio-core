@@ -506,8 +506,9 @@ class Agent:
     finally:
       os.close(fd)
 
-  def op_verify_file(self, path, size, seed, chunk=1 << 20):
-    """Read path; check size and content against pattern(seed)."""
+  def op_verify_file(self, path, size, seed, chunk=1 << 20, tail=True):
+    """Read path; check size and content against pattern(seed), and with
+    `tail` that nothing follows."""
     st = os.stat(path)
     res = {'size': st.st_size, 'size_ok': st.st_size == size,
            'mismatch': None}
@@ -522,9 +523,9 @@ class Agent:
           res['mismatch'] = mm
           break
         off += n
-      tail = os.pread(fd, 16, size)
-      if tail:
-        res['extra_bytes'] = len(tail)
+      extra = os.pread(fd, 16, size) if tail else b''
+      if extra:
+        res['extra_bytes'] = len(extra)
     finally:
       os.close(fd)
     res['ok'] = res['size_ok'] and res['mismatch'] is None and \
