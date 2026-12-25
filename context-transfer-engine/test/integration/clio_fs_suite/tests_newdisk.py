@@ -16,6 +16,7 @@ from tests_fault import (OP_DEADLINE, _await_log, _bring_back, _down_and_dead,
 
 HOME, HOLDER, VIA = 1, 2, 0  # the emptied node, its copies' node, a third
 DIRS = 48
+USE_S = 240  # the tree is used at most this long while a node is down
 BIG = 3000   # entries of one directory, so that its table has several blocks
 
 
@@ -78,9 +79,12 @@ def _run_on_home(ctx, what, cmd):
 def _use(ctx, names):
   """Look at the whole tree and make names in it while node HOLDER is down;
   every operation may fail. Returns the files that were made."""
-  made, errs = [], {}
+  made, errs, t0 = [], {}, time.time()
   for i in (HOME, VIA):
     for d in [ctx.cl.mnt, ctx.dir, f'{ctx.dir}/big'] + sorted(names):
+      if time.time() - t0 > USE_S * (1 if i == HOME else 2):
+        ctx.note(f'node{i} did not get through the whole tree in time')
+        break
       r = ctx.call(i, 'lstat', path=d, timeout=OP_DEADLINE)
       if r.get('ok') and names.get(d, 'd') == 'd':
         ctx.call(i, 'listdir', path=d, timeout=OP_DEADLINE)
@@ -103,6 +107,9 @@ def _compare(ctx, names, data, xattrs, big, made):
   bad = {'names': [], 'contents': [], 'xattrs': []}
   kinds = {'d': 0o040000, 'f': 0o100000, 'l': 0o120000}
   for i in range(len(ctx.hosts)):
+    if sum(len(v) for v in bad.values()) > 200:
+      ctx.note(f'enough found: node{i} and later ones were not asked')
+      break
     for p, kind in list(names.items()) + [(p, 'f') for p in made]:
       r = ctx.call(i, 'lstat', path=p, timeout=OP_DEADLINE)
       mode = r['ret']['mode'] if r.get('ok') else 0

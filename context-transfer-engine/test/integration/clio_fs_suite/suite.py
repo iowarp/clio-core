@@ -95,7 +95,19 @@ class Ctx:
     return '/'.join([self.dir] + [str(x) for x in parts])
 
   def call(self, i, op, timeout=120, **args):
-    """Run op on node i; raise on hang, return reply."""
+    """Run op on node i; raise on hang, return reply. A verify_file that
+    could read the file but found other bytes than were written counts as
+    failed ('wrong' is set in the reply), so nobody has to remember to look at
+    its verdict; verdict() gives it to those who tell the two apart."""
+    r = self.verdict(i, op, timeout=timeout, **args)
+    if op == 'verify_file' and r.get('ok') and not r['ret']['ok']:
+      r = dict(r, ok=False, wrong=True, err=f'wrong contents: {r["ret"]}')
+    return r
+
+  def verdict(self, i, op='verify_file', timeout=120, **args):
+    """Like call(), but the reply is as the agent gave it: for verify_file
+    r['ok'] says that the file could be read, r['ret']['ok'] that it is
+    right."""
     r = self.a(i).call(op, timeout=timeout, **args)
     if r.get('hang') or r.get('agent_dead'):
       self.hang_hosts.add(self.hosts[i % len(self.hosts)])

@@ -1846,9 +1846,10 @@ def t_truncate_during_failover(ctx):
     ctx.check(False, f'bytes past the cut are not the 4096 x "T" tail: '
                      f'{bad} (writer node0, page-1 owner = home node{victim}'
                      f'?); 20 s later: {later or "all healed"}')
-  v = ctx.ok(n - 1 if victim != n - 1 else 0, 'verify_file', path=p,
-             size=1 * MiB, seed=5)
-  ctx.check(not v['mismatch'], f'kept prefix damaged: {v["mismatch"]}')
+  r = ctx.verdict(n - 1 if victim != n - 1 else 0, path=p, size=1 * MiB,
+                  seed=5)  # the file is longer than that
+  ctx.check(r.get('ok') and not r['ret']['mismatch'],
+            f'kept prefix damaged: {r.get("err") or r["ret"]["mismatch"]}')
 
 
 
@@ -2078,17 +2079,11 @@ def _missing_or_down(ctx, i, path):
 
 
 def wrong_file(ctx, i, path, size, seed):
-  """Read a file on node i and compare it with what was written. verify_file
-  gives its verdict in its reply; the call itself only fails when the file
-  can't be read.
+  """Read a file on node i and compare it with what was written.
   @return what is wrong with it, None when it is right"""
   r = ctx.call(i, 'verify_file', path=path, size=size, seed=seed,
                timeout=OP_DEADLINE)
-  if not r.get('ok'):
-    return f'node{i} {path}: {r.get("err")}'
-  if not r['ret']['ok']:
-    return f'node{i} {path}: wrong contents: {r["ret"]}'
-  return None
+  return None if r.get('ok') else f'node{i} {path}: {r.get("err")}'
 
 
 def check_file(ctx, i, path, size, seed):
@@ -2183,7 +2178,7 @@ def t_newer_node_stops_the_others(ctx):
                    ('write_file', dict(size=64, seed=2, flags='wcx'))):
       p = {'listdir': ctx.dir, 'write_file': ctx.p(f'new{i}')}.get(
           op, ctx.p('f'))
-      while ctx.call(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
+      while ctx.verdict(i, op, path=p, timeout=OP_DEADLINE, **kw).get('ok'):
         ctx.check(op != 'write_file' and time.time() - t0 < 60,
                   f'node{i} still serves {op}')
         time.sleep(1)
@@ -2691,9 +2686,10 @@ def _check_sizes(ctx, when, files, nodes, wrong, steps=_SZ_STEPS):
   seeds and sizes of the bad ones to wrong[(when, kind)]."""
   for i in nodes:
     for kind, k, p in files:
-      r = ctx.ok(i, 'verify_file', path=p, size=steps * _SZ_STEP, seed=k)
-      if not r['ok']:
-        wrong.setdefault((when, kind), set()).add((k, r['size']))
+      r = ctx.verdict(i, path=p, size=steps * _SZ_STEP, seed=k)
+      ctx.check(r.get('ok'), f'{when}: node{i} reading {p}: {r.get("err")}')
+      if not r['ret']['ok']:
+        wrong.setdefault((when, kind), set()).add((k, r['ret']['size']))
 
 
 def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
@@ -2708,7 +2704,7 @@ def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
     for kind, k, p in files:
       for op, kw in (('stat', {}),
                      ('verify_file', dict(size=_SZ_STEPS * _SZ_STEP, seed=k))):
-        r = ctx.call(i, op, path=p, **kw)
+        r = ctx.verdict(i, op, path=p, **kw)
         if not r.get('ok'):
           ctx.check('EIO' in str(r.get('err')), f'{when}: {op}({p}) on node '
                                                 f'{i}: {r.get("err")}')
