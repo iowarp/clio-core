@@ -47,12 +47,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -87,6 +89,14 @@ bool UseShmCache() {
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
+/** Set: phases mount with Options::convert_old and small batches. */
+constexpr const char *kConvertEnv = "SFS_TEST_CONVERT";
+/** Set: the conversion's batch in MiB (1 if not set). */
+constexpr const char *kBatchEnv = "SFS_TEST_CONVERT_BATCH";
+/** Set: the store's name. */
+constexpr const char *kNameEnv = "SFS_TEST_NAME";
+/** Page that PhaseLosePage adds; no file here is long enough to have it. */
+constexpr const char *kLostPage = "987654";
 constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
@@ -194,26 +204,28 @@ void DumpRuntime() {
   while (std::getline(in, line)) INFO("  runtime| " << line);
 }
 
-/** How long a phase may take until its ledger has a first new line (ms). */
+/** How long a phase may take until its ledger has the lines waited for (ms). */
 constexpr int kFirstLedgerLineMs = 120000;
 
 /**
- * Wait until a child ledgered something, on a slow machine well after its
- * start: a kill before that leaves nothing to verify. Ends early if the child
+ * Wait until a child ledgered some lines, on a slow machine well after its
+ * start: a kill before that leaves too little to verify. Ends early if the child
  * does. (WaitForChild is no use here: it kills the child when time is up.)
  * @param proc the child
  * @param ledger path of its ledger
+ * @param lines how many it must add
  */
-void WaitForLedger(const ctp::SpawnedProcess &proc, const std::string &ledger) {
-  auto size = [&ledger]() -> std::uintmax_t {
-    std::error_code ec;
-    const std::uintmax_t n = fs::file_size(ledger, ec);
-    return ec ? 0 : n;
+void WaitForLedger(const ctp::SpawnedProcess &proc, const std::string &ledger,
+                   long lines) {
+  auto count = [&ledger]() -> long {
+    std::ifstream in(ledger);
+    return std::count(std::istreambuf_iterator<char>(in),
+                      std::istreambuf_iterator<char>(), '\n');
   };
-  const std::uintmax_t before = size();
+  const long want = count() + lines;
   const auto end = std::chrono::steady_clock::now() +
                    std::chrono::milliseconds(kFirstLedgerLineMs);
-  while (size() == before && std::chrono::steady_clock::now() < end &&
+  while (count() < want && std::chrono::steady_clock::now() < end &&
          !ctp::SystemInfo::IsProcessGone(proc.pid)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -222,12 +234,14 @@ void WaitForLedger(const ctp::SpawnedProcess &proc, const std::string &ledger) {
 /**
  * Run a phase in a child process.
  * @param kill_after_ms > 0: SIGKILL the child after this long
- * @param ledger if given, that time starts with the first line the child adds
- *  to this file
+ * @param ledger if given, that time starts once the child has added `lines`
+ *  lines to this file
+ * @param lines see `ledger`
  * @return its exit code (0 when killed as planned)
  */
 int RunPhase(const std::string &phase, const fs::path &work,
-             int kill_after_ms = 0, const std::string &ledger = "") {
+             int kill_after_ms = 0, const std::string &ledger = "",
+             long lines = 1) {
   ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
   ctp::SystemInfo::Setenv(kWorkEnv, work.string(), 1);
   const std::string log = (work / ("phase_" + phase + ".log")).string();
@@ -237,7 +251,7 @@ int RunPhase(const std::string &phase, const fs::path &work,
     ctp::SpawnedProcess proc =
         ctp::SystemInfo::SpawnProcess(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log);
     if (!proc.valid) return -1;
-    if (!ledger.empty()) WaitForLedger(proc, ledger);
+    if (!ledger.empty()) WaitForLedger(proc, ledger, lines);
     if (ctp::SystemInfo::WaitForChild(proc, kill_after_ms, &rc)) {
       rc = rc == 0 ? -4 : rc;  // it was meant to still be running
     } else {
@@ -316,10 +330,16 @@ sfs::Options Opts(size_t cache = 64u << 20) {
   sfs::Options o;
   o.core = clio::run::PoolId::FromString(UseShmCache() ? kCachePoolId
                                                       : kCorePoolId);
-  o.name = "single_fs_test";
+  const std::string name = ctp::SystemInfo::Getenv(kNameEnv);
+  o.name = name.empty() ? "single_fs_test" : name;
   o.cache_bytes = cache;
   o.flush_ms = 20;
   o.writeback_ms = 200;
+  if (!ctp::SystemInfo::Getenv(kConvertEnv).empty()) {
+    o.convert_old = true;
+    const std::string mib = ctp::SystemInfo::Getenv(kBatchEnv);
+    o.convert_batch = (mib.empty() ? 1 : std::stoull(mib)) << 20;
+  }
   return o;
 }
 
@@ -1131,6 +1151,198 @@ void PhaseSuperLayout() {
   }
 }
 
+/** @return the inodes that have a data tag of their own */
+std::vector<u64> OldDataInodes() {
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<sfs::Store::OldFile> files;
+  CHK(st.ListOldData(&files) == 0);
+  std::vector<u64> out;
+  for (const auto &file : files) out.push_back(file.ino);
+  return out;
+}
+
+/** Turn the unmounted store into one with a data tag per file, as the first
+ *  single_fs builds wrote it. Its journal stays as the kill left it. */
+void PhaseOldLayout() {
+  clio::cte::core::Client core(Opts().core);
+  const auto here = clio::run::PoolQuery::Local();
+  RawMeta data(Opts().name, "/data");
+  int pages = 0;
+  for (const auto &[name, bytes] : data.All()) {
+    const size_t dot = name.find('.');
+    CHK(dot != std::string::npos);
+    auto t = core.AsyncGetOrCreateTag(Opts().name + "/d/" + name.substr(0, dot),
+                                      clio::cte::core::TagId::GetNull(), here);
+    t.Wait();
+    CHK(t->GetReturnCode() == 0);
+    CHK(core.PutBlob(t->tag_id_, name.substr(dot + 1), 0, bytes.size(),
+                     bytes.data(), -1.0f, nullptr, 0, here) == 0);
+    auto sy = core.AsyncSyncTag(t->tag_id_, here);
+    sy.Wait();
+    CHK(sy->GetReturnCode() == 0);
+    ++pages;
+  }
+  CHK(pages > 20);  // several batches of ConvertOpts
+  data.DropAllBut({});
+  RawMeta meta(Opts().name);
+  const auto all = meta.All();
+  for (u32 i = 0; i < 2; ++i) {
+    sfs::Super sup;
+    CHK(sfs::DecodeSuper(all.at(RawMeta::SuperName(i)), &sup) ==
+        sfs::SuperState::kValid);
+    sup.layout = sfs::kLayoutTagPerFile;
+    std::string b;
+    sfs::EncodeSuper(sup, &b);
+    meta.PutSuper(i, b);
+  }
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  CHK(st.SyncMeta() == 0);
+  CHK(st.SnapshotCore() == 0);
+}
+
+/** Without the setting an old or half-converted store is refused, and
+ *  neither its metadata nor its file data changes. */
+void PhaseConvertRefused() {
+  CHK(!Opts().convert_old);
+  RawMeta raw(Opts().name);
+  const auto old_data = OldDataInodes();
+  CheckRefused(raw, EPROTO);
+  CHK(OldDataInodes() == old_data);
+}
+
+/** An old build formatted a newer store again: its pages are still in the
+ *  shared tag. That store is not converted. */
+void PhaseConvertStrays() {
+  CHK(Opts().convert_old);
+  clio::cte::core::Client core(Opts().core);
+  const auto here = clio::run::PoolQuery::Local();
+  auto t = core.AsyncGetOrCreateTag(Opts().name + "/data",
+                                    clio::cte::core::TagId::GetNull(), here);
+  t.Wait();
+  CHK(t->GetReturnCode() == 0);
+  CHK(core.PutBlob(t->tag_id_, "7.0", 0, 5, "stray", -1.0f, nullptr, 0,
+                   here) == 0);
+  RawMeta raw(Opts().name);
+  const auto old_data = OldDataInodes();
+  CheckRefused(raw, EPROTO);
+  CHK(OldDataInodes() == old_data);
+  RawMeta(Opts().name, "/data").DropAllBut({});
+}
+
+/** A mount with the setting converts; nothing is left in the old place. */
+void PhaseConvert() {
+  CHK(Opts().convert_old);
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    f.Unmount();
+  }
+  CHK(OldDataInodes().empty());
+}
+
+/** Go on with a conversion that was killed with all its pages copied and none
+ *  deleted, on a store with less room than a batch needs: the space is in the
+ *  copies. */
+void PhaseConvertTight() {
+  sfs::Options o = Opts();
+  CHK(o.convert_old);
+  u64 twice = 0, room = 0;
+  {
+    RawMeta data(o.name, "/data");
+    for (const auto &[name, bytes] : data.All()) twice += bytes.size();
+    sfs::Store st(o.core, o.name);
+    CHK(st.Open() == 0);
+    CHK(st.FreeBytes(&room) == 0);
+  }
+  CHK(!OldDataInodes().empty());
+  CHK(twice > (1u << 20));
+  // What a batch needs is its size and three pages.
+  o.convert_batch = room + twice / 2 - 3 * sfs::kPageSize;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  f.Unmount();
+  CHK(OldDataInodes().empty());
+}
+
+/** What a crash inside the deletion of an old tag leaves: the name is still
+ *  there, but the tag no longer knows it. */
+void PhaseForgetName() {
+  namespace core = clio::cte::core;
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<sfs::Store::OldFile> files;
+  CHK(st.ListOldData(&files) == 0);
+  CHK(!files.empty());
+  const size_t before = files.size();
+  std::string step;
+  core::EncodeTagNameOp(&step, core::TagNameOp::kHomeDrop, files[0].tag, 0, "");
+  auto f = st.Core()->AsyncUpdateTagNames(step,
+                                          clio::run::PoolQuery::Local());
+  f.Wait();
+  CHK(f->GetReturnCode() == 0);
+  std::vector<core::TagNameOpRec> got;
+  const std::string rb = f->results_.str();
+  core::DecodeTagNameOps(rb.data(), rb.size(), &got);
+  CHK(got.size() == 1);
+  CHK(!got[0].name_.empty());  // the tag knew its name until now
+  CHK(st.ListOldData(&files) == 0);
+  CHK(files.size() == before);
+}
+
+/** Add a page to an old file, for the restart after this to lose. */
+void PhaseLosePage() {
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<sfs::Store::OldFile> files;
+  CHK(st.ListOldData(&files) == 0);
+  CHK(!files.empty());
+  const std::string bytes(100000, 'x');
+  CHK(st.Core()->PutBlob(files[0].tag, kLostPage, 0, bytes.size(), bytes.data(),
+                         1.0f, nullptr, 0,
+                         clio::run::PoolQuery::Local()) == 0);
+  auto sy = st.Core()->AsyncSyncTag(files[0].tag, clio::run::PoolQuery::Local());
+  sy.Wait();
+  CHK(sy->GetReturnCode() == 0);
+  CHK(st.SnapshotCore() == 0);
+}
+
+/** A page that can't be read: the conversion does not start, and it does once
+ *  that page is deleted. */
+void PhaseConvertLost() {
+  CHK(Opts().convert_old);
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<sfs::Store::OldFile> files;
+  CHK(st.ListOldData(&files) == 0);
+  u64 bad = 0;
+  sfs::Store::OldPage page;
+  CHK(st.CountBadPages(files, &bad, &page) == 0);
+  CHK(bad == 1);
+  CHK(page.ino == files[0].ino);
+  CHK(std::to_string(page.page) == kLostPage);
+  RawMeta raw(Opts().name);
+  const auto old_data = OldDataInodes();
+  CheckRefused(raw, EIO);
+  CHK(OldDataInodes() == old_data);
+  CHK(st.DeleteOldPages({page}) == 0);
+}
+
+/** A store without room for one batch is refused before the first change. */
+void PhaseConvertNoRoom() {
+  sfs::Options o = Opts();
+  o.convert_old = true;
+  o.convert_batch = u64(1) << 50;
+  RawMeta raw(o.name);
+  const auto before = raw.All();
+  const auto old_data = OldDataInodes();
+  sfs::Fs f(o);
+  CHK(MountFs(f) == ENOSPC);
+  CHK(raw.All() == before);
+  CHK(OldDataInodes() == old_data);
+}
+
 /** A blank store is formatted, and so is one whose first format was cut
  *  short before the superblock. */
 void PhaseBlank() {
@@ -1694,6 +1906,24 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseHeldSpace();
   } else if (phase == "super_layout") {
     PhaseSuperLayout();
+  } else if (phase == "old_layout") {
+    PhaseOldLayout();
+  } else if (phase == "convert_refused") {
+    PhaseConvertRefused();
+  } else if (phase == "convert") {
+    PhaseConvert();
+  } else if (phase == "convert_no_room") {
+    PhaseConvertNoRoom();
+  } else if (phase == "convert_tight") {
+    PhaseConvertTight();
+  } else if (phase == "forget_name") {
+    PhaseForgetName();
+  } else if (phase == "lose_page") {
+    PhaseLosePage();
+  } else if (phase == "convert_lost") {
+    PhaseConvertLost();
+  } else if (phase == "convert_strays") {
+    PhaseConvertStrays();
   } else {
     FAIL("unknown phase " << phase);
   }
@@ -1973,6 +2203,169 @@ TEST_CASE("single_fs: an upgrade killed mid-snapshot", "[single_fs][crash]") {
 TEST_CASE("single_fs: an upgrade killed before the WAL3 shards are rewritten",
           "[single_fs][crash]") {
   RunUpgradeKill("core_snapshot_published", true);
+}
+
+/**
+ * Write the files of a store to be converted, and kill the daemon while it
+ * writes. They must fill several batches, however slow the machine is: 60
+ * ledger lines are at least 30 files that stay.
+ * @param work the test's storage root
+ * @return 0 when killed as planned
+ */
+int RunOldWork(const fs::path &work) {
+  return RunPhase("kill_work", work, 500, (work / "ledger.txt").string(), 60);
+}
+
+/**
+ * Convert a store with one data tag per file, killing the daemon and the
+ * runtime at `point`; the mount after that finishes it. Every fsynced file
+ * must be there with its bytes.
+ * @param point CLIO_TEST_KILL_AT value, or empty for no kill
+ */
+void RunConvertKill(const std::string &point) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "old"));
+  REQUIRE(RunOldWork(work) == 0);
+  REQUIRE(RunPhase("old_layout", work) == 0);
+  REQUIRE(RunPhase("convert_refused", work) == 0);
+  REQUIRE(RunPhase("convert_no_room", work) == 0);
+  ctp::SystemInfo::Setenv(kConvertEnv, "1", 1);
+  REQUIRE(RunPhase("convert_strays", work) == 0);
+  if (!point.empty()) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+    REQUIRE(RunPhase("convert", work) == 137);  // it reached the point
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_KILL_AT");
+    rt->server.Kill();
+    rt = std::make_unique<Runtime>();
+    REQUIRE(rt->Start(work, true, "after"));
+    ctp::SystemInfo::Unsetenv(kConvertEnv);
+    REQUIRE(RunPhase("convert_refused", work) == 0);
+    ctp::SystemInfo::Setenv(kConvertEnv, "1", 1);
+  }
+  REQUIRE(RunPhase("convert", work) == 0);
+  ctp::SystemInfo::Unsetenv(kConvertEnv);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "done"));
+  REQUIRE(RunPhase("kill_verify", work) == 0);  // without the setting
+  REQUIRE(RunPhase("super_layout", work) == 0);
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a store with a data tag per file is converted",
+          "[single_fs_convert]") {
+  RunConvertKill("");
+}
+
+TEST_CASE("single_fs: a conversion killed at any step is finished",
+          "[single_fs_convert_kill]") {
+  for (const char *point :
+       {"sfs_convert_marked", "sfs_convert_copied:3", "sfs_convert_synced:2",
+        "sfs_convert_deleted:2", "sfs_convert_done"}) {
+    INFO(point);
+    RunConvertKill(point);
+  }
+}
+
+/** Set an environment variable for one scope. */
+struct EnvGuard {
+  EnvGuard(const char *name, const std::string &value) : name_(name) {
+    ctp::SystemInfo::Setenv(name, value, 1);
+  }
+  ~EnvGuard() { ctp::SystemInfo::Unsetenv(name_); }
+  const char *name_;
+};
+
+TEST_CASE("single_fs: a store whose name is a pattern is converted",
+          "[single_fs_convert]") {
+  EnvGuard name(kNameEnv, "fs+1 (a.b)");
+  RunConvertKill("");
+}
+
+/**
+ * Make a store with a data tag per file.
+ * @param work the test's storage root
+ * @return its runtime, or null
+ */
+std::unique_ptr<Runtime> StartOldStore(const fs::path &work) {
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  if (!rt->Start(work, false, "old") ||
+      RunOldWork(work) != 0 ||
+      RunPhase("old_layout", work) != 0) {
+    return nullptr;
+  }
+  return rt;
+}
+
+/** Verify a converted store and remove it. */
+void EndConverted(const fs::path &work, Runtime *rt) {
+  REQUIRE(RunPhase("kill_verify", work) == 0);
+  REQUIRE(RunPhase("super_layout", work) == 0);
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a killed conversion goes on when its copies fill the store",
+          "[single_fs_convert]") {
+  const fs::path work = WorkDir();
+  auto rt = StartOldStore(work);
+  REQUIRE(rt != nullptr);
+  EnvGuard convert(kConvertEnv, "1");
+  {
+    EnvGuard batch(kBatchEnv, "160");  // all in one batch
+    EnvGuard kill("CLIO_TEST_KILL_AT", "sfs_convert_synced");
+    REQUIRE(RunPhase("convert", work) == 137);
+  }
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "after"));
+  REQUIRE(RunPhase("convert_tight", work) == 0);
+  EndConverted(work, rt.get());
+}
+
+TEST_CASE("single_fs: a tag whose deletion was cut short is deleted again",
+          "[single_fs_convert]") {
+  const fs::path work = WorkDir();
+  auto rt = StartOldStore(work);
+  REQUIRE(rt != nullptr);
+  EnvGuard convert(kConvertEnv, "1");
+  {
+    EnvGuard kill("CLIO_TEST_KILL_AT", "sfs_convert_deleted");
+    REQUIRE(RunPhase("convert", work) == 137);
+  }
+  REQUIRE(RunPhase("forget_name", work) == 0);
+  {
+    EnvGuard kill("CLIO_TEST_KILL_AT", "sfs_convert_done");
+    REQUIRE(RunPhase("convert", work) == 137);
+  }
+  REQUIRE(RunPhase("convert", work) == 0);
+  EndConverted(work, rt.get());
+}
+
+TEST_CASE("single_fs: a store with an unreadable page is not converted",
+          "[single_fs_convert]") {
+  const fs::path work = WorkDir();
+  auto rt = StartOldStore(work);
+  REQUIRE(rt != nullptr);
+  REQUIRE(RunPhase("lose_page", work) == 0);
+  rt->server.Kill();
+  EnvGuard lose("CLIO_TEST_RESTORE_LOSES", kLostPage);
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "after"));
+  EnvGuard convert(kConvertEnv, "1");
+  REQUIRE(RunPhase("convert_lost", work) == 0);
+  REQUIRE(RunPhase("convert", work) == 0);
+  EndConverted(work, rt.get());
 }
 
 /**
