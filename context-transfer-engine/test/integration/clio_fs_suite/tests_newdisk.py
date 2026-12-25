@@ -318,6 +318,21 @@ def t_table_gone_and_holder_emptied(ctx):
                          rf'container {HOLDER} lost its own store once.*'
                          r'old disk', 0 if again else size, 5),
               'the log does not say which node and what helps')
+  # The next node has the copy of the emptied one's note (#1602). After a
+  # restart, too, it must still say of itself that it lost nothing.
+  _take_down(ctx, VIA)
+  _bring_back(ctx, VIA)
+  time.sleep(20)
+  size = _log_size(ctx, ctx.hosts[HOME])
+  ctx.err(HOME, 'stat', 'EIO', path=dirs[0][0], timeout=OP_DEADLINE)
+  time.sleep(6)  # the message comes at most every 5 s
+  ctx.err(HOME, 'stat', 'EIO', path=dirs[0][0], timeout=OP_DEADLINE)
+  ctx.check(_await_log(ctx, ctx.hosts[HOME],
+                       rf'container {HOLDER} lost its own store', size, 5),
+            'the log no longer names the emptied node')
+  ctx.check(not _await_log(ctx, ctx.hosts[HOME],
+                           rf'container {VIA} lost its own store', size, 1),
+            'the next node took the note for its own')
   got = ctx.cl.tables_made_empty(ctx.hosts[VIA])
   ctx.check(got.get(HOME) == 0, f'tables were made: {got}')
   _remove_around(ctx, [d for d, _ in dirs])
