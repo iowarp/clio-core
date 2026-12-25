@@ -848,6 +848,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *         fail with core::kDataAwayRc */
   clio::run::TaskResume BeforeOwnerChange(TagId tag, std::string name,
                                           bool &ok);
+  /** Forget all comparisons if a node was let back in since the last call: a
+   *  stand-in may have made blobs while this node was held dead, so that a
+   *  holder had none before says nothing now.
+   *  @return the number of the latest rejoin */
+  clio::run::u64 ForgetAfterRejoin();
   /** @param batch puts of blobs owned here
    *  @param doubt whether they must be put one by one: a stand-in may owe
    *         some of them, or MissingHere() holds for one */

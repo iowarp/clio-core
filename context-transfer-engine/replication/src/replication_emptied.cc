@@ -385,6 +385,15 @@ clio::run::TaskResume Runtime::AwaitStoreAsked(TagId tag, std::string name) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::u64 Runtime::ForgetAfterRejoin() {
+  const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
+  if (compare_seq_.load() != seq) {
+    compare_.Forget();  // first: nobody may see the number and old answers
+    compare_seq_.store(seq);
+  }
+  return seq;
+}
+
 clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
                                                  bool &ok) {
   CLIO_TASK_BODY_BEGIN
@@ -399,18 +408,10 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
     CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
     CLIO_CO_RETURN;
   }
-  {
-    // A stand-in may have made blobs while this node was held dead: that a
-    // holder had none before says nothing now.
-    const clio::run::u64 seq = CLIO_IPC->RejoinNoticeSeq();
-    if (compare_seq_.load() != seq) {
-      compare_.Forget();  // first: nobody may see the number and old answers
-      compare_seq_.store(seq);
-    }
-  }
   const std::string key = BlobKey(tag, name);
   const auto t0 = std::chrono::steady_clock::now();
   for (;;) {
+    const clio::run::u64 seq = ForgetAfterRejoin();
     CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
     // In this order, and before the look at the store: a comparison that
     // ends in between has brought the blob.
@@ -421,8 +422,11 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
     bool missing = false;
     CLIO_CO_AWAIT(MissingHere(tag, name, &missing));
     if (!missing || settled) CLIO_CO_RETURN;  // here, or known to be nowhere
-    if (!busy ||
-        std::chrono::steady_clock::now() - t0 >= kAwayCompareWait) {
+    // With every holder up it can only be that an answer got lost, or was
+    // forgotten because a node came back in between: ask again.
+    const bool again = busy || !HolderAway(container_id_) ||
+                       seq != CLIO_IPC->RejoinNoticeSeq();
+    if (!again || std::chrono::steady_clock::now() - t0 >= kAwayCompareWait) {
       break;
     }
     CLIO_CO_AWAIT(clio::run::yield(kAwayPollUs));

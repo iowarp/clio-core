@@ -942,7 +942,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
       HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
            "[{}, +{}) failed rc={}", req.id_, boundary_page, zoff, zlen,
            zp->GetReturnCode());
-      resp.rc_ = EIO;
+      resp.rc_ = ReadErrno(zp->GetReturnCode());
       CLIO_CO_RETURN;
     }
     zoff += zlen;
