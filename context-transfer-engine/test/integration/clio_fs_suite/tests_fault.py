@@ -2402,9 +2402,17 @@ def t_truncate_over_false_death(ctx):
     ctx.check(ctx.ok(v, 'sh', cmd=f'sync {p}')['rc'] == 0, f'fsync of {p}')
   home = {p: ctx.ok(v, 'stat', path=p)['size'] for p in files}
 
-  def contents(i):  # cut off, or made longer by a hole
-    return [b for b in (_wrong_bytes(ctx, i, p, 7, min(old, want[p]), want[p])
-                        for p in files) if b]
+  def contents(i, hole=True):  # cut off, or made longer by a hole
+    bad = []
+    for p in files:
+      kept = min(old, want[p])
+      if hole or kept == want[p]:
+        bad.append(_wrong_bytes(ctx, i, p, 7, kept, want[p]))
+        continue
+      # The hole reads as EIO while the owner of its page is down (#1721).
+      r = ctx.ok(i, 'verify_file', path=p, size=kept, seed=7, tail=False)
+      bad.append(f'node{i} {p}: {r["mismatch"]}' if r['mismatch'] else '')
+    return [b for b in bad if b]
 
   bad = contents(v) if home == want else []
   _take_down(ctx, v)
@@ -2413,7 +2421,7 @@ def t_truncate_over_false_death(ctx):
   sizes = [(old, want[p], home[p], got[p]) for p in files]
   ctx.note(f'sizes (before, truncated to, at the home, at its stand-in): '
            f'{sizes}')
-  bad += contents(0) if got == want else []
+  bad += contents(0, hole=False) if got == want else []
   _bring_back(ctx, v)
   back = [int(_sh_until(ctx, v, f'stat -c %s {p}', 'stat')) for p in files]
   ctx.note(f'sizes once the home is back: {back}')
@@ -3137,6 +3145,11 @@ def t_neighbour_of_emptied_node(ctx):
   create files in directories that have none yet (#1602)."""
   cl, n, lost = ctx.cl, len(ctx.hosts), 1
   neighbour, down = lost + 1, (lost + 2) % n
+  # A node that has never made a file is new to the others when it comes back
+  # empty: they have no record of its ids.
+  for k in range(8 * n):
+    ctx.ok(k % n, 'write_file', path=f'{ctx.dir}/b{k}', size=64, seed=k,
+           fsync=True)
   h, size = ctx.hosts[lost], _log_size(ctx, ctx.hosts[lost])
   _take_down(ctx, lost)
   cl.wipe(h)
