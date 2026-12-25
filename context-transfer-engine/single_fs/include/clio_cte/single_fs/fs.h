@@ -547,6 +547,21 @@ class Fs {
    * @return 0 or an errno (ENOSPC before the first change: nothing changed)
    */
   int ConvertOldData();
+  /**
+   * Whether a conversion may begin or go on; logs why not. Finds room for a
+   * batch: a conversion that goes on first drops the copies its last batch
+   * left, which hold the space it needs.
+   * @param files the files with a data tag of their own
+   * @param resumed whether it goes on with one begun before
+   * @return 0 or an errno, with no file's data changed
+   */
+  int PrepareConvert(const std::vector<Store::OldFile> &files, bool resumed);
+  /**
+   * Move the pages of `files` to the shared tag and delete the old ones.
+   * @param files the files with a data tag of their own
+   * @return 0 or an errno, having logged it
+   */
+  int MoveOldPages(const std::vector<Store::OldFile> &files);
 
   /**
    * Wait until the store has room for one conversion batch. Space freed by

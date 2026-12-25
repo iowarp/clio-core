@@ -348,8 +348,13 @@ converts it first:</p>
   holes of new files.</li>
   <li>Data moves about 32 MiB at a time: copy, sync, then delete the old
   pages. That takes about 35 MiB of free space, not a second copy of the store.
-  With less, the conversion is refused before the first change.</li>
-  <li>After a crash, or when it stops on an error, mount again with the setting
+  With less, the conversion is refused before the first change. Only the
+  store's total free space is checked: if one tier has room and the others
+  don't, it can stop on an error later.</li>
+  <li>First it reads all data once, and doesn't start if any page can't be
+  read. If a page becomes unreadable after that, the conversion stops there
+  every time, and the store can't be mounted until that page can be read.</li>
+  <li>After a crash, or when it stops on another error, mount again with the setting
   to go on. Until it is finished, a mount without the setting refuses the
   store, and so do dev builds that don't know the conversion.</li>
   <li>It needs the core's default <code>fsync_mode</code>; with

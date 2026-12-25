@@ -38,7 +38,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <unordered_set>
 
 namespace clio::cte::single_fs {
 
@@ -498,37 +500,99 @@ int Store::ListPageEnds(std::unordered_map<u64, u64> *out) {
 
 int Store::SyncData() { return SyncTag(data_); }
 
-int Store::ListOldData(std::vector<u64> *out) {
-  const std::string prefix = name_ + "/d/";
-  auto q = core_.AsyncTagQuery("^" + prefix + "[0-9]+$", 0, PoolQuery::Local());
-  q.Wait();
-  if (q->GetReturnCode() != 0) return EIO;
-  out->clear();
-  for (const std::string &name : q->results_) {
-    if (name.compare(0, prefix.size(), prefix) != 0) continue;
-    out->push_back(std::strtoull(name.c_str() + prefix.size(), nullptr, 10));
+namespace {
+
+/** @return `s` as a regular expression that matches just that text */
+std::string RegexLiteral(const std::string &s) {
+  std::string out;
+  for (const char c : s) {
+    if (std::strchr(".[](){}+*?\\^$|", c) != nullptr) out += '\\';
+    out += c;
   }
-  std::sort(out->begin(), out->end());
+  return out;
+}
+
+}  // namespace
+
+int Store::ListOldData(std::vector<OldFile> *out) {
+  const std::string prefix = name_ + "/d/";
+  auto q = core_.AsyncTagQuery("^" + RegexLiteral(prefix) + "[0-9]+$", 0,
+                               PoolQuery::Local());
+  q.Wait();
+  if (q->GetReturnCode() != 0 ||
+      q->result_ids_.size() != q->results_.size()) {
+    return EIO;
+  }
+  out->clear();
+  for (size_t i = 0; i < q->results_.size(); ++i) {
+    const std::string &name = q->results_[i];
+    if (name.compare(0, prefix.size(), prefix) != 0) continue;
+    const u64 id = q->result_ids_[i];
+    out->push_back(OldFile{
+        std::strtoull(name.c_str() + prefix.size(), nullptr, 10),
+        core::TagId(static_cast<u32>(id >> 32), static_cast<u32>(id))});
+  }
+  std::sort(out->begin(), out->end(),
+            [](const OldFile &a, const OldFile &b) { return a.ino < b.ino; });
   return 0;
 }
 
-int Store::ListOldPages(u64 ino, core::TagId *tag, std::vector<OldPage> *out) {
-  auto t = core_.AsyncGetOrCreateTag(name_ + "/d/" + std::to_string(ino),
-                                     core::TagId::GetNull(),
-                                     PoolQuery::Local());
-  t.Wait();
-  if (t->GetReturnCode() != 0) return EIO;
-  *tag = t->tag_id_;
-  auto f = core_.AsyncGetContainedBlobs(*tag, PoolQuery::Local());
+int Store::ListOldPages(const OldFile &file, std::vector<OldPage> *out) {
+  auto f = core_.AsyncGetContainedBlobs(file.tag, PoolQuery::Local());
   f.Wait();
   if (f->GetReturnCode() != 0) return EIO;
   for (const std::string &name : f->blob_names_) {
     char *e = nullptr;
     const unsigned long long page = std::strtoull(name.c_str(), &e, 10);
     if (name.empty() || *e != '\0') return EIO;
-    out->push_back(OldPage{*tag, ino, page});
+    out->push_back(OldPage{file.tag, file.ino, page});
   }
   return 0;
+}
+
+int Store::CountBadPages(const std::vector<OldFile> &files, u64 *bad,
+                         OldPage *first) {
+  *bad = 0;
+  std::string blob;
+  for (const OldFile &file : files) {
+    std::vector<OldPage> pages;
+    const int rc = ListOldPages(file, &pages);
+    if (rc != 0) return rc;
+    for (const OldPage &p : pages) {
+      const int prc = ReadBlob(p.tag, std::to_string(p.page), &blob);
+      if (prc == 0 || prc == ENOENT) continue;  // ENOENT: a hole
+      if ((*bad)++ == 0) *first = p;
+    }
+  }
+  return 0;
+}
+
+int Store::DropPageCopies(const std::vector<OldFile> &files, u64 *dropped) {
+  *dropped = 0;
+  auto f = core_.AsyncGetContainedBlobs(data_, PoolQuery::Local());
+  f.Wait();
+  if (f->GetReturnCode() != 0) return EIO;
+  const std::unordered_set<std::string> copies(f->blob_names_.begin(),
+                                               f->blob_names_.end());
+  std::vector<core::MultiDelKey> keys;
+  for (const OldFile &file : files) {
+    std::vector<OldPage> pages;
+    const int rc = ListOldPages(file, &pages);
+    if (rc != 0) return rc;
+    for (const OldPage &p : pages) {
+      const std::string name = PageName(p.ino, p.page);
+      if (copies.count(name) == 0) continue;
+      // Only one batch has two copies, so reading them costs little. If the old
+      // one can't be read, the other may be the only good one.
+      std::string blob;
+      if (ReadBlob(p.tag, std::to_string(p.page), &blob) != 0) continue;
+      keys.push_back(core::MultiDelKey{data_, name});
+    }
+  }
+  if (keys.empty()) return 0;
+  *dropped = keys.size();
+  const int rc = DeleteKeys(&keys);
+  return rc != 0 ? rc : SyncData();
 }
 
 int Store::CopyOldPage(const OldPage &p, u64 *bytes) {

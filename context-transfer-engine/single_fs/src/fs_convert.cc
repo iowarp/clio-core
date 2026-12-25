@@ -143,86 +143,122 @@ int Fs::WaitConvertRoom() {
   return ENOSPC;
 }
 
-int Fs::ConvertOldData() {
-  const bool resumed = committed_.layout == kLayoutConverting;
-  const char *state = resumed
-                          ? "The store stays half converted; mount it again "
-                            "to go on"
-                          : "Nothing was changed";
+int Fs::PrepareConvert(const std::vector<Store::OldFile> &files, bool resumed) {
   u32 deferred = 0;
   int rc = store_.SyncIsDeferred(&deferred);
   if (rc == 0 && deferred != 0) {
     HLOG(kError, "single_fs {}: not converting: the core runs with fsync_mode "
-         "\"deferred\", so no sync says that the copied data is safe. {}",
-         opt_.name, state);
+         "\"deferred\", so no sync says that the copied data is safe",
+         opt_.name);
     return EINVAL;
   }
-  if (rc == 0 && !resumed) {
-    // An older build does not know a newer store: it formats it again and
-    // leaves the pages in the shared tag, under inode numbers it hands out
-    // anew. They would show up in the holes of its files.
-    std::unordered_map<u64, u64> strays;
-    rc = store_.ListPageEnds(&strays);
-    if (rc == 0 && !strays.empty()) {
-      HLOG(kError, "single_fs {}: not converting: this store holds data of {} "
-           "files of a newer version, which an older version formatted over. "
-           "Copy the files out with the older version. Nothing was changed",
-           opt_.name, strays.size());
-      return EPROTO;
+  if (rc != 0) return rc;
+  if (resumed) {
+    u64 dropped = 0;
+    rc = store_.DropPageCopies(files, &dropped);
+    if (rc != 0) return rc;
+    if (dropped != 0) {
+      HLOG(kInfo, "single_fs {}: {} pages of an unfinished batch are copied "
+           "again", opt_.name, dropped);
+    }
+    return WaitConvertRoom();
+  }
+  // An older build does not know a newer store: it formats it again and leaves
+  // the pages in the shared tag, under inode numbers it hands out anew. They
+  // would show up in the holes of its files.
+  std::unordered_map<u64, u64> strays;
+  rc = store_.ListPageEnds(&strays);
+  if (rc != 0) return rc;
+  if (!strays.empty()) {
+    HLOG(kError, "single_fs {}: not converting: this store holds data of {} "
+         "files of a newer version, which an older version formatted over. "
+         "Copy the files out with the older version", opt_.name,
+         strays.size());
+    return EPROTO;
+  }
+  // Once begun, a page that can't be read keeps the whole store from being
+  // mounted. The older version can still serve all the other files.
+  // So all of them are read first, at the price of reading the store twice.
+  HLOG(kInfo, "single_fs {}: reading the data of {} files before converting "
+       "them", opt_.name, files.size());
+  u64 bad = 0;
+  Store::OldPage first;
+  rc = store_.CountBadPages(files, &bad, &first);
+  if (rc != 0) return rc;
+  if (bad != 0) {
+    HLOG(kError, "single_fs {}: not converting: {} pages can't be read, the "
+         "first is page {} of inode {}. If a device of the store is missing, "
+         "add it again. Otherwise delete or restore these files with the older "
+         "version first", opt_.name, bad, first.page, first.ino);
+    return EIO;
+  }
+  return WaitConvertRoom();
+}
+
+int Fs::MoveOldPages(const std::vector<Store::OldFile> &files) {
+  PageMover mover(&store_, opt_.convert_batch, &Fs::KillPoint);
+  auto told = std::chrono::steady_clock::now();
+  int rc = 0;
+  for (size_t i = 0; i < files.size(); ++i) {
+    std::vector<Store::OldPage> pages;
+    rc = store_.ListOldPages(files[i], &pages);
+    for (size_t p = 0; rc == 0 && p < pages.size(); ++p) {
+      if (mover.BatchFull()) {
+        rc = mover.Finish();
+        if (rc == 0) rc = WaitConvertRoom();
+        if (rc != 0) break;
+      }
+      rc = mover.Copy(pages[p]);
+      if (rc != 0) {
+        HLOG(kError, "single_fs {}: copying page {} of inode {} failed: {}",
+             opt_.name, pages[p].page, files[i].ino, rc);
+      }
+    }
+    if (rc != 0) return rc;
+    mover.EndTag(files[i].tag);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - told > std::chrono::seconds(10)) {
+      told = now;
+      HLOG(kInfo, "single_fs {}: converted {} of {} files, {} MiB", opt_.name,
+           i + 1, files.size(), mover.TotalBytes() >> 20);
     }
   }
-  std::vector<u64> inos;
-  if (rc == 0) rc = store_.ListOldData(&inos);
-  if (rc == 0) rc = WaitConvertRoom();
+  rc = mover.Finish();
+  if (rc != 0) return rc;
+  KillPoint("sfs_convert_done");
+  HLOG(kInfo, "single_fs {}: converted {} files: {} pages, {} MiB", opt_.name,
+       files.size(), mover.TotalPages(), mover.TotalBytes() >> 20);
+  return 0;
+}
+
+int Fs::ConvertOldData() {
+  const bool resumed = committed_.layout == kLayoutConverting;
+  std::vector<Store::OldFile> files;
+  int rc = store_.ListOldData(&files);
+  if (rc == 0) rc = PrepareConvert(files, resumed);
   if (rc != 0) {
-    HLOG(kError, "single_fs {}: not converting: {}. {}", opt_.name, rc, state);
+    HLOG(kError, "single_fs {}: not converting: {}. {}", opt_.name, rc,
+         resumed ? "The store stays half converted; mount it again to go on"
+                 : "No file was changed");
     return rc;
   }
   HLOG(kInfo, "single_fs {}: {} the conversion to the shared data tag: {} "
        "files with data. The version that wrote this store cannot use it "
-       "again", opt_.name, resumed ? "going on with" : "starting", inos.size());
+       "again", opt_.name, resumed ? "going on with" : "starting",
+       files.size());
   if (!resumed) rc = CommitLayout(kLayoutConverting);
   KillPoint("sfs_convert_marked");
   // In a core snapshot too, so that a build which cannot read this build's
   // WAL still finds the layout and refuses (see Mount).
   if (rc == 0) rc = store_.SnapshotCore();
-  PageMover mover(&store_, opt_.convert_batch, &Fs::KillPoint);
-  auto told = std::chrono::steady_clock::now();
-  for (size_t i = 0; rc == 0 && i < inos.size(); ++i) {
-    clio::cte::core::TagId tag;
-    std::vector<Store::OldPage> pages;
-    rc = store_.ListOldPages(inos[i], &tag, &pages);
-    for (size_t p = 0; rc == 0 && p < pages.size(); ++p) {
-      if (mover.BatchFull()) {
-        rc = mover.Finish();
-        if (rc == 0) rc = WaitConvertRoom();
-      }
-      if (rc == 0) rc = mover.Copy(pages[p]);
-    }
-    if (rc != 0) {
-      HLOG(kError, "single_fs {}: converting inode {} failed: {}", opt_.name,
-           inos[i], rc);
-      break;
-    }
-    mover.EndTag(tag);
-    const auto now = std::chrono::steady_clock::now();
-    if (now - told > std::chrono::seconds(10)) {
-      told = now;
-      HLOG(kInfo, "single_fs {}: converted {} of {} files, {} MiB", opt_.name,
-           i + 1, inos.size(), mover.TotalBytes() >> 20);
-    }
-  }
-  if (rc == 0) rc = mover.Finish();
+  if (rc == 0) rc = MoveOldPages(files);
   if (rc != 0) {
-    HLOG(kError, "single_fs {}: the conversion stopped: {}. No data is lost: "
-         "every page is still in its old or its new place. Mount again with "
-         "CLIO_SINGLE_FS_CONVERT=1 to go on", opt_.name, rc);
-    return rc;
+    HLOG(kError, "single_fs {}: the conversion stopped: {}. Every page is "
+         "still in its old or its new place. Mount again with "
+         "CLIO_SINGLE_FS_CONVERT=1 to go on. If a page can't be read, it stops "
+         "there again until the core can read it", opt_.name, rc);
   }
-  KillPoint("sfs_convert_done");
-  HLOG(kInfo, "single_fs {}: converted {} files: {} pages, {} MiB", opt_.name,
-       inos.size(), mover.TotalPages(), mover.TotalBytes() >> 20);
-  return 0;
+  return rc;
 }
 
 }  // namespace clio::cte::single_fs

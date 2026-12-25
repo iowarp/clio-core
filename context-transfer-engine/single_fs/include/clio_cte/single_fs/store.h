@@ -383,6 +383,11 @@ class Store {
 
   // ---- stores with one data tag per file (kLayoutTagPerFile) ----
 
+  /** A file with a data tag of its own. */
+  struct OldFile {
+    u64 ino = 0;
+    clio::cte::core::TagId tag;
+  };
   /** One page in its file's own tag. */
   struct OldPage {
     clio::cte::core::TagId tag;
@@ -390,20 +395,36 @@ class Store {
     u64 page = 0;
   };
   /**
-   * List the inodes that have a data tag of their own.
-   * @param out receives them, ascending
+   * List the files that have a data tag of their own.
+   * @param out receives them, by ascending inode number
    * @return 0 or EIO
    */
-  int ListOldData(std::vector<u64> *out);
+  int ListOldData(std::vector<OldFile> *out);
   /**
    * List the pages in a file's own tag.
-   * @param ino the inode
-   * @param tag receives the tag
+   * @param file the file
    * @param out receives the pages (appended)
    * @return 0, or EIO (also for a blob that is not a page)
    */
-  int ListOldPages(u64 ino, clio::cte::core::TagId *tag,
-                   std::vector<OldPage> *out);
+  int ListOldPages(const OldFile &file, std::vector<OldPage> *out);
+  /**
+   * Read every page once and count those that can't be read, e.g. because a
+   * device of the store is missing.
+   * @param files the files to look at
+   * @param bad receives the number of such pages
+   * @param first receives one of them
+   * @return 0 or EIO
+   */
+  int CountBadPages(const std::vector<OldFile> &files, u64 *bad,
+                    OldPage *first);
+  /**
+   * Delete the copies in the shared tag of pages that still have their old one
+   * and can be read there: what an unfinished batch left. Syncs the deletes.
+   * @param files the files not converted yet
+   * @param dropped receives the number of copies deleted
+   * @return 0 or an errno
+   */
+  int DropPageCopies(const std::vector<OldFile> &files, u64 *dropped);
   /**
    * Copy a page from its file's own tag to the shared one, not synced.
    * @param p the page
