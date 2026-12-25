@@ -298,6 +298,8 @@ bool IpcManager::ClientInit() {
   // transports torn down by a previous ClientFinalize are NOT rebuilt, and a
   // wait on them must keep failing fast rather than parking forever.
   client_finalized_.store(false, std::memory_order_release);
+  std::random_device rng;
+  client_inc_ = static_cast<u64>(rng()) << 32 | rng();
   // Optional Windows timer-resolution bump (CLIO_WIN_TIMER_MS, issue #768).
   ctp::SystemInfo::RequestTimerResolutionFromEnv();
 
@@ -503,6 +505,7 @@ bool IpcManager::ClientInit() {
     if (!ClientInitQueues()) {
       return false;
     }
+    shm_generation_ = GetConnectedGeneration();
 
     // Create per-process shared memory for client allocations
     auto *config = CLIO_CONFIG_MANAGER;
@@ -1765,6 +1768,10 @@ retry_attempt:
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
       CreateTaskId(), kAdminPoolId, PoolQuery::Local());
+  task->client_pid_ = static_cast<u32>(ctp::SystemInfo::GetPid());
+#if CTP_IS_HOST
+  if (shm_generation_ != 0) task->shm_ring_id_ = shm_out_server_.GetRingId();
+#endif
   auto future = IpcCpu2CpuZmq::SendIn(this,task, ipc_mode_);
 
   // Wait for response with per-attempt timeout
@@ -4577,6 +4584,7 @@ bool IpcManager::ReattachShm() {
   metadata_backend_ = ctp::ipc::PosixShmMmap();
 
   const bool ok = ClientInitShm() && ClientInitQueues();
+  shm_generation_ = ok ? GetConnectedGeneration() : 0;
   if (ok) {
     shm_send_transport_ = ctp::lbm::TransportFactory::Get(
         "", ctp::lbm::TransportType::kShm, ctp::lbm::TransportMode::kClient);
@@ -4594,6 +4602,31 @@ bool IpcManager::ReattachShm() {
   return ok;
 }
 
+void IpcManager::StampRequest(RunContext &ctx, NetTaskArchive &archive,
+                              bool resent) {
+  if (ctx.request_seq_ == 0) {
+    ctx.request_seq_ =
+        last_request_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  ctx.client_inc_ = client_inc_;
+  ctx.sent_reconnects_ = reconnects_.load(std::memory_order_acquire);
+  ctx.sent_generation_ = GetConnectedGeneration();
+  archive.client_inc_ = ctx.client_inc_;
+  archive.request_seq_ = ctx.request_seq_;
+  archive.resent_ = resent;
+}
+
+void IpcManager::ForgetStaleClientRing(u32 pid, u64 ring_id) {
+#if CTP_IS_HOST
+  std::lock_guard<std::mutex> lk(shm_conns_mutex_);
+  auto it = shm_conns_.find("clio-" + std::to_string(pid) + "-shm-out");
+  if (it == shm_conns_.end() || it->second->GetRingId() == ring_id) return;
+  HLOG(kInfo, "Client {} reads another response ring now; reopening it", pid);
+  stale_shm_conns_.push_back(std::move(it->second));
+  shm_conns_.erase(it);
+#endif
+}
+
 bool IpcManager::RebuildControlTransport(u32 port) {
   if (zmq_recv_running_.load()) {
     zmq_recv_running_.store(false);
@@ -4604,11 +4637,9 @@ bool IpcManager::RebuildControlTransport(u32 port) {
     std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
     zmq_transport_.reset();
   }
-  {
-    std::lock_guard<std::mutex> lock(pending_futures_mutex_);
-    pending_zmq_futures_.clear();
-    pending_response_archives_.clear();
-  }
+  // The waiting tasks stay registered (their futures own them), and answers
+  // that did arrive stay parked: another thread may be about to take one
+  // (#1706). Each waiter sends its own task again (ConnectionLostSince).
   ctp::lbm::TransportPtr fresh;
   try {
     if (ControlUsesSocket(ipc_mode_)) {
@@ -4658,7 +4689,12 @@ bool IpcManager::ReconnectToOriginalHost() {
     }
     if (!WaitForLocalServer()) return false;
 
-    if (!ReattachShm()) return false;
+    // The runtime whose memory is attached answered: it was only paused
+    // (#1706). Its rings and this client's still work, and it keeps writing
+    // its answers to the response ring it knows, so that must not be replaced.
+    if (GetConnectedGeneration() != shm_generation_ && !ReattachShm()) {
+      return false;
+    }
 
     // Re-register per-process shared memory segments with new server
     for (auto *alloc : alloc_vector_) {
@@ -4770,8 +4806,15 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
 
 bool IpcManager::WaitForServerAndReconnect(
     std::chrono::steady_clock::time_point start, float max_sec,
-    u64 sent_generation) {
+    const RunContext &ctx) {
+  // The retry limit counts from here, where the outage was noticed: a request
+  // can have waited longer than that on a runtime that still looked alive.
+  const auto noticed = std::chrono::steady_clock::now();
   const u64 reconnects = reconnects_.load(std::memory_order_acquire);
+  // Over a socket a reconnect counts from when the task was sent: this thread
+  // may have been looking away while another one reconnected.
+  const bool lost_before =
+      ctx.origin_ != ClientOrigin::kClientShm && ConnectionLostSince(ctx);
   std::unique_lock<std::timed_mutex> lk(reconnect_mutex_, std::defer_lock);
   if (max_sec > 0) {
     const auto limit = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4783,16 +4826,17 @@ bool IpcManager::WaitForServerAndReconnect(
   // Another thread may have reconnected while this one waited, or before it
   // came here. An alive flag alone proves nothing: the heartbeat raises it.
   if (server_alive_.load(std::memory_order_acquire) &&
-      (GetConnectedGeneration() != sent_generation ||
+      (SentToEarlierRuntime(ctx) || lost_before ||
        reconnects_.load(std::memory_order_acquire) != reconnects)) {
     return true;
   }
-  if (!ReconnectLocked(start, max_sec)) return false;
+  if (!ReconnectLocked(start, noticed, max_sec)) return false;
   reconnects_.fetch_add(1, std::memory_order_acq_rel);
   return true;
 }
 
 bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
+                                 std::chrono::steady_clock::time_point noticed,
                                  float max_sec) {
   // Guard against recursive re-entry (WaitForLocalServer → Recv → here)
   reconnecting_.store(true, std::memory_order_release);
@@ -4806,12 +4850,12 @@ bool IpcManager::ReconnectLocked(std::chrono::steady_clock::time_point start,
     float per_attempt_timeout = std::min(wait_server_timeout_, 3.0f);
     wait_server_timeout_ = per_attempt_timeout;
     while (true) {
-      float elapsed =
-          std::chrono::duration<float>(std::chrono::steady_clock::now() - start)
-              .count();
-      if (client_retry_timeout_ >= 0 && elapsed >= client_retry_timeout_) {
+      const auto now = std::chrono::steady_clock::now();
+      const float elapsed = std::chrono::duration<float>(now - start).count();
+      const float outage = std::chrono::duration<float>(now - noticed).count();
+      if (client_retry_timeout_ >= 0 && outage >= client_retry_timeout_) {
         HLOG(kWarning, "WaitForServerAndReconnect: Original server timed out "
-             "after {}s", elapsed);
+             "after {}s", outage);
         break;
       }
       // Issue #1096: thread max_sec through reconnect so timed waits return
@@ -4935,6 +4979,22 @@ static constexpr size_t kRecvErrorFastRetries = 32;
 // latency; idle it costs 100 wakeups a second, like kRecvErrorBackoffUs.
 static constexpr int kSocketPollTimeoutMs = 10;
 
+/**
+ * Whether a response that answers an older task at the same address is
+ * rejected (#968). A pause of the runtime makes such responses: the client
+ * gives up on a connect attempt, frees its task, and the answer comes later
+ * (#1706). The task that lives there now still gets its own answer.
+ * CLIO_STRICT_RESPONSE_IDENTITY=0 delivers them anyway, as before.
+ * @return true to reject
+ */
+static bool StrictResponseIdentity() {
+  static const bool strict = []() {
+    const char *env = clio::run::env::GetCompat("STRICT_RESPONSE_IDENTITY");
+    return env == nullptr || env[0] != '0';
+  }();
+  return strict;
+}
+
 void IpcManager::RecvZmqClientThread() {
   // Client-side thread: blocks for completed task responses. In TCP mode these
   // arrive on the dedicated response listener (an ephemeral ROUTER bound in
@@ -4964,12 +5024,7 @@ void IpcManager::RecvZmqClientThread() {
   // #968: replies whose echoed client identity did not match the future found
   // at their net_key. See the identity check in the drain loop below.
   size_t identity_mismatch_count = 0;
-  // #968: when set, a mismatched reply is REJECTED rather than delivered. Read
-  // once here (not per message) because it must not change mid-run.
-  const bool strict_response_identity = []() {
-    const char *env = clio::run::env::GetCompat("STRICT_RESPONSE_IDENTITY");
-    return env != nullptr && env[0] == '1';
-  }();
+  const bool strict_response_identity = StrictResponseIdentity();
   // Consecutive drains that ended in a Recv error rather than EAGAIN. A client
   // whose runtime has gone away sits here for the rest of its life: the
   // socket transport's client-mode Recv() keeps returning -1 on the dead fd,
@@ -5056,11 +5111,8 @@ void IpcManager::RecvZmqClientThread() {
       // symptom. unique_ is monotonic per client process and never recycled, so
       // comparing it turns the address match into a real identity match.
       //
-      // Default is observe-only: log loudly, deliver anyway, so a run that has
-      // never seen a mismatch behaves exactly as before. Set
-      // CLIO_STRICT_RESPONSE_IDENTITY=1 to REJECT a mismatched response instead
-      // (treat it as a miss and keep waiting for the right one), which is the
-      // actual fix once the logs confirm this is what is happening.
+      // A mismatched response is rejected: it is a miss, and the task at this
+      // address keeps waiting for its own (see StrictResponseIdentity).
       if (wire_id.unique_ != 0 &&
           (wire_id.unique_ != task->task_id_.unique_ ||
            wire_id.major_ != task->task_id_.major_)) {
@@ -5316,6 +5368,14 @@ bool IpcManager::DrainShmResponses() {
       continue;
     }
     Task *task = it->second.task;
+    const TaskId &wire_id = archive->GetTaskInfos()[0].task_id_;
+    if (StrictResponseIdentity() && wire_id.unique_ != 0 &&
+        (wire_id.unique_ != task->task_id_.unique_ ||
+         wire_id.major_ != task->task_id_.major_)) {
+      HLOG(kError, "DrainShmResponses: rejected an answer to an earlier task "
+           "at net_key {}", net_key);
+      continue;
+    }
     clio::run::evlat::Span(clio::run::evlat::kClientE2E, it->second.submit_cyc,
                            clio::run::evlat::Now());
     // Park the archive; RecvOut moves it out and deserializes into the task.

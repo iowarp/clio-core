@@ -341,6 +341,8 @@ class Runtime : public clio::run::Container {
     /** Inode opens (kShardInodeOpen, kInsCreateOpen): the opening container
      *  + 1 when the handle is for writing; 0 for a read-only open. */
     clio::run::u32 writer_ = 0;
+    /** kShardInodeCreate, kInsCreateOpen: the new inode's Inode::birth_. */
+    clio::run::u64 birth_ = 0;
   };
 
   /** Response of one ShardOp. */
@@ -393,11 +395,13 @@ class Runtime : public clio::run::Container {
    * @param rec the record bytes
    * @param where the container (DirectId) or Local
    * @param rc receives 0 or a nonzero code
+   * @param flags kTagXattr* flags (kTagXattrNewTag for a new inode)
    * @return the coroutine
    */
   clio::run::TaskResume RecStoreAt(clio::run::u64 packed,
                                    const std::string &rec,
-                                   clio::run::PoolQuery where, int &rc);
+                                   clio::run::PoolQuery where, int &rc,
+                                   clio::run::u32 flags = 0);
   /**
    * Load an inode record from a container (see RecStoreAt).
    * @param packed the inode
@@ -2085,9 +2089,32 @@ class Runtime : public clio::run::Container {
    * inode. When the home is this container the inode is made resident too.
    * @param ino the new inode: tag_id_, type_, mode_, symlink_ and (for a
    *        directory) parent_ / parent_key_ set; the times are set here
-   * @param rc OUT 0, or ENOSPC / EIO when the record could not be stored
+   * An id that is in use at its home is never written over (#1727), unless
+   * this is the same create sent again (same birth_), which changes nothing.
+   * @param rc OUT 0, ENOSPC / EIO when the record could not be stored, or
+   *        kFsIdTaken (nothing stored)
+   * @param kept OUT, optional: true when the record of the same create, sent
+   *        before, was kept. It may have a name by now: never discard it.
    */
-  clio::run::TaskResume CreateInodeRecord(Inode ino, int &rc);
+  clio::run::TaskResume CreateInodeRecord(Inode ino, int &rc,
+                                          bool *kept = nullptr);
+  /**
+   * CreateInodeRecord was refused: the id has a record or pages. Find out
+   * whether they are of this very create, sent before.
+   * @param ino the new inode (tag_id_ and birth_)
+   * @param rec OUT the record it left (when rc is 0)
+   * @param rc OUT 0 when it is the same create, else kFsIdTaken or EIO
+   */
+  clio::run::TaskResume CheckSameCreate(const Inode &ino, std::string *rec,
+                                        int &rc);
+  /**
+   * An id minted here was in use (#1727): go on well above it. The step
+   * doubles with each attempt, so any used range is left in a few.
+   * @param packed the id that was taken
+   * @param attempt how many ids this create has found taken before
+   * @return false when no higher id is left
+   */
+  bool SkipTakenIds(clio::run::u64 packed, int attempt);
   /**
    * Undo CreateInodeRecord for an id whose name was never published (the
    * name was taken meanwhile, or the insert failed).
@@ -2109,9 +2136,20 @@ class Runtime : public clio::run::Container {
    * @param rc OUT 0; kFsRedirect when this container does not own the id
    *        (nothing was stored: the creator uses the two-step form);
    *        ENOSPC / EIO when the record could not be stored
+   * @param kept OUT, optional: see CreateInodeRecord
    */
   clio::run::TaskResume InodeCreateOpen(const FsReq &req, FsResp &resp,
-                                        int &rc);
+                                        int &rc, bool *kept = nullptr);
+  /**
+   * Test hook (#1727): whether creates are held at this point: while the
+   * file named by CLIO_TEST_CREATE_HOLD_FILE holds its name. A home killed
+   * then has done that much of them, and their creators send them again.
+   * Unset: one cached getenv.
+   * @param at "stored" (the inode is stored and opened, not named) or
+   *        "named" (its row is stored too, nothing is answered)
+   * @return true while creates are held there
+   */
+  static bool CreateHeld(const char *at);
   /**
    * kShardInodeDiscard, on the container that ran kShardInodeCreate: close
    * the handle that create opened and discard the inode and its record
@@ -2152,12 +2190,26 @@ class Runtime : public clio::run::Container {
                                     clio::run::u32 flags, FsResp &er,
                                     FsResp *opened = nullptr);
   /**
+   * CreateEntry with one id: er.rc_ is kFsIdTaken, and nothing was created,
+   * when that id is in use. Parameters as for CreateEntry.
+   * @param tried OUT the id used
+   */
+  clio::run::TaskResume CreateEntryOnce(FsReq r, clio::run::u32 type,
+                                        clio::run::u32 mode,
+                                        const std::string &symlink,
+                                        clio::run::u32 flags, FsResp &er,
+                                        FsResp *opened,
+                                        clio::run::u64 &tried);
+  /**
    * CreateEntry's one-request form of "store the record, then open": ask
    * the new file's owner to do both (kShardInodeCreate).
    * @param owner the container that owns the id (InodeOwner)
    * @param packed the new inode's packed id
    * @param mode permission bits
    * @param path the path it is created under
+   * @param birth the new inode's Inode::birth_
+   * @param maybe_named a combined create may have named it: on a failure its
+   *        record stays
    * @param opened OUT the owner's reply (handle_, attr_) when stored
    * @param rc OUT 0, or the errno the create fails with (nothing is left
    *        open on the owner)
@@ -2170,7 +2222,9 @@ class Runtime : public clio::run::Container {
                                           clio::run::u64 packed,
                                           clio::run::u32 mode,
                                           const std::string &path,
-                                          FsResp &opened, int &rc,
+                                          clio::run::u64 birth,
+                                          bool maybe_named, FsResp &opened,
+                                          int &rc,
                                           bool &stored);
   /**
    * Take back what CreateOpenAtOwner left on the owner: close the handle
@@ -2591,6 +2645,7 @@ class Runtime : public clio::run::Container {
    * @param packed the inode's packed tag id
    * @param rec the encoded record (EncInodeRec)
    * @param rc the PutBlob return code (0 on success)
+   * @param flags kTagXattr* flags (kTagXattrNewTag for a new inode)
    */
   /**
    * Where an inode's record lives: its owner's CTE container (Local when the
@@ -2599,7 +2654,8 @@ class Runtime : public clio::run::Container {
    */
   clio::run::PoolQuery InodeRecQuery(clio::run::u64 packed);
   clio::run::TaskResume StoreInodeRec(clio::run::u64 packed,
-                                      const std::string &rec, int &rc);
+                                      const std::string &rec, int &rc,
+                                      clio::run::u32 flags = 0);
   /**
    * StoreInodeRec's first half: store the record in its owner's CTE
    * container and wait for it. No mirror.
@@ -2607,9 +2663,11 @@ class Runtime : public clio::run::Container {
    * @param rec the encoded record
    * @param rc OUT the store's return code (0 on success; EIO when the CTE
    *        is not bound yet)
+   * @param flags kTagXattr* flags
    */
   clio::run::TaskResume StoreInodeRecPrimary(clio::run::u64 packed,
-                                             const std::string &rec, int &rc);
+                                             const std::string &rec, int &rc,
+                                             clio::run::u32 flags = 0);
   /**
    * FlushInodes' work on one inode: store its record here, then push the
    * attributes to its holders; both have completed when this returns.
@@ -3285,6 +3343,9 @@ static constexpr int kFsNoCombine = 0x10001;
  *  declares it on its own, ~0.5 s apart). CallShard reports it as a lost
  *  node, so callers that retry on one ask again; never ENOENT. */
 static constexpr int kFsNotOwnerYet = 0x10002;
+/** A create whose new id already has a record or pages (#1727): nothing was
+ *  stored; the creator takes another id. */
+static constexpr int kFsIdTaken = 0x10003;
 
 /**
  * Add one finished task to the per-method timing totals that
