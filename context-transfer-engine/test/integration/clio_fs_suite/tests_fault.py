@@ -2114,10 +2114,11 @@ def t_root_survives_lost_store(ctx):
     ctx.call(0, 'makedirs', path=ctx.dir)
 
 
-def _cut_off_and_heal(ctx, h, cuts=None):
-  """Node h and half of its peers cannot reach each other until they hold
-  each other dead; then they can again. Return the peers' numbers. (A node
-  acts on having been held dead only once half of its peers tell it so.)"""
+def _cut_off_and_heal(ctx, h, cuts=None, meanwhile=None):
+  """Node h and `cuts` (half of its peers if None) cannot reach each other
+  until they hold it dead; then they can again. Return the peers' numbers.
+  meanwhile() is called before the link is back.
+  (A node acts on having been held dead only once half of its peers say so.)"""
   cl, n = ctx.cl, len(ctx.hosts)
   # Half of the peers: they fail it over.
   cuts = list(range(2, 2 + n // 2)) if cuts is None else cuts
@@ -2130,6 +2131,8 @@ def _cut_off_and_heal(ctx, h, cuts=None):
       ctx.check(_await_log(ctx, ctx.hosts[c],
                            rf'Node {h} \(.*marked as DEAD', logs[c], 120),
                 f'node{c} never held node{h} dead')
+    if meanwhile:
+      meanwhile()
   finally:
     cl.heal(ctx.hosts[h])
     for c in cuts:
@@ -2337,13 +2340,15 @@ def t_fsync_while_inodes_reload(ctx):
                        f'bytes (name, size, fsynced): {short[:5]}')
 
 
-def _held_dead_and_back(ctx, v):
-  """Half of the last node `v`'s peers, its stand-in among them, hold it dead
-  though it runs, then hear from it again; returns once `v` has been told and
-  has dropped what it holds as a home."""
+def _held_dead_and_back(ctx, v, meanwhile=None):
+  """The last node `v` is cut off from all others until they hold it dead,
+  though it runs, then they hear from it again; returns once `v` has been told
+  and has dropped what it holds as a home. (All of them: where any other node
+  still hears it, too few may miss it for a stand-in to take over.)
+  meanwhile() is called while they hold it dead."""
   vh = ctx.hosts[v]
   mark = _log_size(ctx, vh)
-  _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) // 2)))
+  _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) - 1)), meanwhile)
   # The home looks for the notice when it next loads a directory block.
   told, t0 = False, time.time()
   while not told and time.time() - t0 < 120:
@@ -2361,7 +2366,7 @@ def _held_dead_and_back(ctx, v):
       timeout=1200, needs_replication=True)
 def t_truncate_over_false_death(ctx):
   """#1742: a truncate (by path, no open handle) is under way at the file's
-  home while half of that node's peers hold it dead, though it runs, and it
+  home while the other nodes hold that node dead, though it runs, and it
   returns. The home then reloads what it holds. The truncate, and an fsync
   after it, succeed; so when the home really goes down, its stand-in must
   show the new size, not the one before the truncate."""
@@ -2439,8 +2444,8 @@ def t_names_over_second_false_death(ctx):
 
 def _names_over_false_death(ctx, again):
   """A create, an unlink and a mkdir are under way at the directory's home,
-  which has loaded the directory but not changed it yet, while that node is
-  held dead by half of its peers, though it runs, and returns. The home then loads the
+  which has loaded the directory but not changed it yet, while the others hold
+  that node dead, though it runs, and it returns. The home then loads the
   directory again, and another node makes and fsyncs a file there. The three
   changes must succeed (#1682), and nothing that succeeded may be missing on
   any node, also once the home is down."""
@@ -2513,6 +2518,64 @@ def _names_over_false_death(ctx, again):
   ctx.check(not bad and not failed,
             f'{len(bad)} answers miss a change that succeeded: {bad[:8]}; '
             f'failed: {failed}')
+
+
+@test('mtime_set_back_by_standin', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_mtime_set_back_by_standin(ctx):
+  """A file's mtime is set into the future at its home. While the home is
+  down it is set to an earlier date, and the mode is changed. The home must
+  take over both when it returns: the record with the later mtime is not the
+  newer one."""
+  n = len(ctx.hosts)
+  v = n - 1
+  p = _files_homed_on(ctx, v, want=1)[0][1]
+  late, early = 1900000000, 1600000000
+  ctx.ok(v, 'sh', cmd=f'touch -m -d @{late} {p} && sync {p}')
+  _down_and_dead(ctx, v)
+  _sh_until(ctx, 0, f'touch -m -d @{early} {p}', 'touch at the stand-in')
+  _sh_until(ctx, 0, f'chmod 640 {p}', 'chmod at the stand-in')
+  _bring_back(ctx, v)
+  want = f'{early} 640'
+  got = [_sh_until(ctx, i, f'stat -c "%Y %a" {p}', 'stat').strip()
+         for i in range(n)]
+  ctx.check(got == [want] * n, f'mtime and mode after the return: {got}, '
+                               f'want {want} on every node')
+
+
+@test('size_grown_at_standin_after_utimens', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900, needs_replication=True)
+def t_size_grown_at_standin(ctx):
+  """A file is written and its times are set. Then its home is held dead,
+  though it runs, and only now the new size is sent: to the stand-in, with a
+  write time before the last change of the inode. No node was lost, so an fsync
+  after the home's return succeeds, and the bytes must be there."""
+  n = len(ctx.hosts)
+  v = n - 1
+  seed, p = _files_homed_on(ctx, v, want=1)[0]
+  h = ctx.ok(0, 'open', path=p, flags='rw')
+  ctx.ok(0, 'fpwrite', h=h, off=_SZ_STEP, length=_SZ_STEP, seed=seed)
+  ctx.ok(1, 'sh', cmd=f'touch -m -d @1600000000 {p}')
+  want = 2 * _SZ_STEP
+  seen = {'before': ctx.ok(1, 'stat', path=p)['size']}
+
+  def close_in_outage():
+    time.sleep(10)  # the other nodes notice by their own probes
+    ctx.ok(0, 'close', h=h)
+    seen['at the stand-in'] = int(_sh_until(ctx, 1, f'stat -c %s {p}', 'stat'))
+
+  _held_dead_and_back(ctx, v, close_in_outage)
+  synced = ctx.ok(0, 'sh', cmd=f'sync {p}')
+  got = [int(_sh_until(ctx, i, f'stat -c %s {p}', 'stat')) for i in range(n)]
+  ctx.note(f'sizes: {seen}, {got} after the return; fsync: {synced["rc"]} '
+           f'{synced["err"][-200:]}')
+  ctx.check(seen['at the stand-in'] == want,
+            f'the size was not sent in the outage: {seen}')
+  ctx.check(synced['rc'] == 0, 'fsync failed, but no node was lost')
+  ctx.check(got == [want] * n, f'fsynced bytes missing: {got}, want {want}')
+  bad = [b for b in (_wrong_bytes(ctx, i, p, seed, want, want)
+                     for i in range(n)) if b]
+  ctx.check(not bad, f'contents after the return: {bad}')
 
 
 @test('second_node_dies_in_outage', 'fault', min_nodes=4,
@@ -3271,6 +3334,109 @@ def t_emptied_home_without_copies(ctx):
       ctx.ok(i, 'verify_file', path=f'{d}/again', size=64, seed=1)
 
 
+def _made_two_down(ctx, home, want=24):
+  """Make directories with one file each while `home` and the node after it
+  are down, through the node after those: it stores what they home.
+  @return the directories made (none if the paths cannot be reached)"""
+  n, by = len(ctx.hosts), (home + 2) % len(ctx.hosts)
+  _take_down(ctx, home)
+  _take_down(ctx, (home + 1) % n)
+  time.sleep(40)  # both failovers
+  made = []
+  for k in range(3 * want):
+    d = f'{ctx.cl.mnt}/{ctx.name}_{home}_{k}'
+    if (ctx.call(by, 'mkdir', path=d, timeout=OP_DEADLINE).get('ok') and
+        ctx.call(by, 'write_file', path=f'{d}/first', size=64, seed=1,
+                 fsync=True, timeout=OP_DEADLINE).get('ok')):
+      made.append(d)
+    if len(made) >= want or (k >= 7 and not made):
+      break
+  _bring_back(ctx, (home + 1) % n)
+  _bring_back(ctx, home)
+  time.sleep(20)  # the hand-backs
+  return made
+
+
+def _old_or_error(ctx, via, dirs, mode):
+  """Look at directories that hold "first" and "second".
+  @return (those shown as they were before "second" or the mode change, how
+  many gave an error)"""
+  old, errs = [], 0
+  for d in dirs:
+    ls = ctx.call(via, 'listdir', path=d, timeout=OP_DEADLINE)
+    st = ctx.call(via, 'sh', cmd=f'timeout 50 stat -c %a {d}',
+                  timeout=OP_DEADLINE)
+    errs += not (ls.get('ok') and st.get('ok') and st['ret']['rc'] == 0)
+    if ls.get('ok') and not {'first', 'second'} <= set(ls['ret']):
+      old.append(f'{d} lists {ls["ret"]}')
+    if (st.get('ok') and st['ret']['rc'] == 0 and
+        st['ret']['out'].strip() != mode):
+      old.append(f'{d} has mode {st["ret"]["out"].strip()}')
+  return old, errs
+
+
+@test('old_standin_copy_is_not_current', 'fault', min_nodes=4,
+      redeploy_after=True, timeout=2400, needs_replication=True)
+def t_old_standin_copy(ctx):
+  """A node still has copies of directories from an outage in which it stood
+  in for their home. The directories change afterwards. Then the home comes
+  back with an empty store while the node with its current copies is down: the
+  old copies must not be shown, nor be what a new file is added to (#1678)."""
+  cl, n = ctx.cl, len(ctx.hosts)
+  home, dirs = 0, []
+  while home < n and not dirs:
+    dirs = _made_two_down(ctx, home)
+    home += not dirs
+  if not dirs:
+    raise TestUnsupported('every pair of nodes holds metadata of the path')
+  holder, via = (home + 1) % n, (home + 2) % n
+  for k, d in enumerate(dirs):
+    ctx.ok(k % n, 'write_file', path=f'{d}/second', size=64, seed=2,
+           fsync=True)
+    _sh_until(ctx, k % n, f'chmod 711 {d}', 'chmod')
+  for i in range(n):
+    old, errs = _old_or_error(ctx, i, dirs, '711')
+    ctx.check(not old and not errs, f'before the second outage, node{i}: '
+                                    f'{old[:3]}, {errs} errors')
+  _take_down(ctx, home)
+  _take_down(ctx, holder)
+  cl.wipe(ctx.hosts[home])
+  cl.start_runtime(ctx.hosts[home])
+  ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
+  time.sleep(20)  # until the holder counts as down
+  old, errs = _old_or_error(ctx, via, dirs, '711')
+  ctx.metrics['errors_meanwhile'] = f'{errs} of {len(dirs)}'
+  third = [d for d in dirs if ctx.call(
+      via, 'write_file', path=f'{d}/third', size=64, seed=3, fsync=True,
+      timeout=OP_DEADLINE).get('ok')]
+  ctx.metrics['made_meanwhile'] = f'{len(third)} of {len(dirs)}'
+  cl.start_runtime(ctx.hosts[holder])
+  ctx.check(cl.runtime_up(ctx.hosts[holder]) is True, 'runtime did not start')
+  time.sleep(10)
+  back = [ctx.hosts[home], ctx.hosts[holder]]
+  ctx.check(all(m is True for m in parallel(cl.mount, back)), 'mount failed')
+  for h in back:
+    cl.agents.pop(h, None)
+  lost = []
+  for i in range(n):
+    for d in dirs:
+      for seed, f in enumerate(('first', 'second', 'third'), 1):
+        if f == 'third' and d not in third:
+          continue
+        r = ctx.call(i, 'verify_file', path=f'{d}/{f}', size=64, seed=seed,
+                     timeout=OP_DEADLINE)
+        if not r.get('ok') or r['ret']['mismatch']:
+          lost.append(f'node{i} {d}/{f}: {r.get("err") or "wrong bytes"}')
+    later, bad = _old_or_error(ctx, i, dirs, '711')
+    lost += [f'node{i} {x}' for x in later]
+    lost += [f'node{i}: {bad} errors'] if bad else []
+  ctx.check(not old, f'{len(old)} old copies were shown: {old[:3]}')
+  ctx.check(not lost, f'{len(lost)} wrong after all nodes were back: '
+                      f'{lost[:3]}')
+  for d in dirs:
+    ctx.ok(via, 'rmtree', path=d)
+
+
 @test('first_start_with_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200)
 def t_first_start_with_node_down(ctx):
@@ -3621,6 +3787,94 @@ def t_synced_size_home_dies(ctx):
       ctx.ok(i, 'fsync', h=h)
   _return_and_check(ctx, victim, files, held, wrong)
   _report_sizes(ctx, files, wrong)
+
+
+@test('failed_flush_then_node_lost', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=1800)
+def t_failed_flush_then_node_lost(ctx):
+  """#1722: a buffered write failed when it was flushed, and the fsync that
+  should say so also meets a node that has just died. The failed write must
+  not be forgotten over the dead node: it is reported until the file is
+  emptied, not once like a peer loss."""
+  import errno
+  ctx.require_cap('per_handle_peer_loss')
+  victim = len(ctx.hosts) - 1
+  size = 8 * MiB
+  # Homed on node 0: the size step must not wait for the dead node.
+  k, path = _files_homed_on(ctx, 0, want=1)[0]
+  h = ctx.ok(0, 'open', path=path, flags='w')
+  ctx.cl.fail_flushes(ctx.hosts[0], True)
+  try:
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=41, timeout=600)
+    ctx.ok(0, 'push_dirty', h=h, timeout=600)
+    time.sleep(3)  # flushed, retried and given up
+  finally:
+    ctx.cl.fail_flushes(ctx.hosts[0], False)
+  ctx.cl.kill_fuse(ctx.hosts[victim])
+  ctx.cl.kill_runtime(ctx.hosts[victim])
+  got = []
+  for _ in range(3):
+    t0 = time.time()
+    r = ctx.call(0, 'fsync', h=h, timeout=600)
+    got.append('ok' if r.get('ok') else errno.errorcode.get(r.get('errno')))
+    ctx.note(f'fsync {len(got)}: {got[-1]}, '
+             f'{(time.time() - t0) * 1000:.0f} ms')
+  ctx.metrics['fsyncs'] = got
+  ctx.check(got == ['EIO'] * 3, f'a write of the file failed for good; three '
+            f'fsyncs of it returned {got}; expected EIO each time')
+  ctx.cl.start_runtime(ctx.hosts[victim])
+  ctx.check(ctx.cl.runtime_up(ctx.hosts[victim]), 'runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(ctx.hosts[victim]), 'remount failed')
+  ctx.cl.agents.pop(ctx.hosts[victim], None)
+  time.sleep(2)
+  # Emptied and written again, the file is clean.
+  ctx.ok(0, 'ftruncate', h=h, size=0)
+  ctx.call(0, 'fsync', h=h, timeout=600)  # may report the node once
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=42, timeout=600)
+  ctx.ok(0, 'fsync', h=h, timeout=600)
+  ctx.ok(0, 'close', h=h)
+  v = ctx.ok(0, 'verify_file', path=path, size=size, seed=42, timeout=600)
+  ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
+
+
+@test('failed_flush_fsync_elsewhere', 'fault', min_nodes=2,
+      redeploy_after=True, timeout=1200)
+def t_failed_flush_fsync_elsewhere(ctx):
+  """#1732: a buffered write fails when node 0 flushes it, and the other nodes
+  fsync the file first. That must not use up the report: every node says EIO,
+  node 0 too. Emptied on node 0 and written again, the file is clean there."""
+  import errno
+  ctx.require_cap('per_handle_peer_loss')
+  size, path = 8 * MiB, f'{ctx.dir}/f'
+  ctx.ok(0, 'write_file', path=path, size=size, seed=40, fsync=True)
+  h = ctx.ok(0, 'open', path=path, flags='rw')
+  others = {i: ctx.ok(i, 'open', path=path, flags='rw')
+            for i in range(1, len(ctx.hosts))}
+  ctx.cl.fail_flushes(ctx.hosts[0], True)
+  try:
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=41, timeout=600)
+    ctx.ok(0, 'push_dirty', h=h, timeout=600)
+    time.sleep(3)  # flushed, retried and given up
+  finally:
+    ctx.cl.fail_flushes(ctx.hosts[0], False)
+
+  def fsync(i, hd):
+    r = ctx.call(i, 'fsync', h=hd, timeout=600)
+    return 'ok' if r.get('ok') else errno.errorcode.get(r.get('errno'))
+  got = {f'node{i}': fsync(i, hd) for i, hd in others.items()}
+  got['node0'] = fsync(0, h)
+  ctx.metrics['fsyncs'] = got
+  ctx.check(set(got.values()) == {'EIO'}, f'a write of node 0 failed for good; '
+            f'fsyncs, node 0 last: {got}; expected EIO everywhere')
+  for i, hd in others.items():
+    ctx.call(i, 'close', h=hd)  # may report the loss again
+  ctx.ok(0, 'ftruncate', h=h, size=0)
+  ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=42, timeout=600)
+  ctx.ok(0, 'fsync', h=h, timeout=600)
+  ctx.ok(0, 'close', h=h)
+  v = ctx.ok(0, 'verify_file', path=path, size=size, seed=42, timeout=600)
+  ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
 
 
 @test('synced_size_standin_dies', 'fault', min_nodes=4, redeploy_after=True,

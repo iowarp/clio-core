@@ -761,27 +761,40 @@ class Runtime : public clio::run::Container {
   // ---- leases that outlive a home copy ----
   /** Steady ms each container's lease ends. */
   using LeaseMap = std::map<clio::run::u32, clio::run::u64>;
+  /** Leases of dropped copies, by block or inode. */
+  template <typename KeyT, typename HashT = std::hash<KeyT>>
+  struct LeftLeases {
+    std::unordered_map<KeyT, LeaseMap, HashT> map_;
+    /** Entries whose leases have ended are removed at this size. */
+    size_t sweep_at_ = kLeftLeasesMinSweep;
+  };
+  static constexpr size_t kLeftLeasesMinSweep = 1024;
   /** Leases on home blocks dropped here to be loaded again (ns_mu_): their
    *  holders still trust their copies, so the next load must tell them. */
-  std::unordered_map<TableBlockKey, LeaseMap, TableBlockKeyHash>
-      left_block_leases_;
+  LeftLeases<TableBlockKey, TableBlockKeyHash> left_block_leases_;
   /** The same for inodes (meta_mu_). */
-  std::unordered_map<clio::run::u64, LeaseMap> left_inode_leases_;
+  LeftLeases<clio::run::u64> left_inode_leases_;
   /**
-   * Remember the running leases of a home copy that is being dropped.
+   * Remember the running leases of a home copy that is being dropped. A
+   * failover drops all of them under one lock, so entries that have ended are
+   * looked for only when the map has doubled since the last time.
    * @param left left_block_leases_ or left_inode_leases_ (its lock held)
    * @param key the block or inode
    * @param leases the copy's leases
    */
-  template <typename MapT>
-  static void KeepLeases(MapT *left, const typename MapT::key_type &key,
+  template <typename KeyT, typename HashT>
+  static void KeepLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
                          const LeaseMap &leases) {
     const clio::run::u64 now = SteadyMs();
-    for (auto it = left->begin(); it != left->end();) {
-      it = AllEnded(it->second, now) ? left->erase(it) : std::next(it);
-    }
     if (AllEnded(leases, now)) return;
-    LeaseMap &kept = (*left)[key];
+    auto &map = left->map_;
+    if (map.size() >= left->sweep_at_) {
+      for (auto it = map.begin(); it != map.end();) {
+        it = AllEnded(it->second, now) ? map.erase(it) : std::next(it);
+      }
+      left->sweep_at_ = std::max(kLeftLeasesMinSweep, 2 * map.size());
+    }
+    LeaseMap &kept = map[key];
     for (const auto &kv : leases) {
       kept[kv.first] = std::max(kept[kv.first], kv.second);
     }
@@ -792,15 +805,15 @@ class Runtime : public clio::run::Container {
    * @param key the block or inode
    * @param leases the new copy's leases
    */
-  template <typename MapT>
-  static void TakeLeases(MapT *left, const typename MapT::key_type &key,
+  template <typename KeyT, typename HashT>
+  static void TakeLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
                          LeaseMap *leases) {
-    auto it = left->find(key);
-    if (it == left->end()) return;
+    auto it = left->map_.find(key);
+    if (it == left->map_.end()) return;
     for (const auto &kv : it->second) {
       (*leases)[kv.first] = std::max((*leases)[kv.first], kv.second);
     }
-    left->erase(it);
+    left->map_.erase(it);
   }
   /** @return whether every lease in the map has run out
    *  @param leases the leases
@@ -1539,7 +1552,8 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no blob) or EIO
+   * @param rc 0, ENOENT (no blob), EHOSTDOWN (none here, and a node that is
+   *        down may have it) or EIO
    */
   clio::run::TaskResume ReadBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                       InodeTableBlock *out, int &rc,
@@ -3349,6 +3363,19 @@ class Runtime : public clio::run::Container {
                                            bool change,
                                            std::shared_ptr<InodeState> *held);
   /**
+   * Whether a record found on another container is sure to be the newest,
+   * though a node is down: the node after the inode's home gets the copy of
+   * every change, so it must be up and have a record too. The newer of the
+   * two is kept.
+   * @param packed inode id
+   * @param rec the record found; replaced by that node's if it is newer
+   * @param from the container holding `rec`; changed with it
+   * @param current receives the answer (false if this container is that node)
+   */
+  clio::run::TaskResume CheckCopyHolder(clio::run::u64 packed,
+                                        std::string *rec, clio::run::u32 *from,
+                                        bool *current);
+  /**
    * EnsureInode: the newest record of an inode this container serves. Unless
    * the inode was evicted here cleanly in this membership epoch, every live
    * container is asked for its copy (one round trip, all at once); a newer
@@ -3359,8 +3386,11 @@ class Runtime : public clio::run::Container {
    * @param found receives whether a record exists
    * @param verified receives false when "/" is only being read, a live
    *        container did not answer and ours is used, which may be older
-   * @param rc receives 0, or EIO: ours could not be read, a live container
-   *        did not answer, or the newer record could not be stored here
+   * @param rc receives 0; EHOSTDOWN if "/" is not here and a live container
+   *        did not say whether it has it (ask again later), or if ours may
+   *        have been lost and the newest may be on a node that is down; else
+   *        EIO: ours could not be read, a live container did not answer, or
+   *        the newer record could not be stored here
    */
   clio::run::TaskResume LoadNewestRecord(clio::run::u64 packed, bool change,
                                          std::string *rec, bool *found,
@@ -3500,8 +3530,9 @@ class Runtime : public clio::run::Container {
     clio::run::u64 last_ms_ = 0;
   };
   std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
-  /** Whether inode record a was written after b (ctime/mtime; an
-   *  unreadable b loses).
+  /** Whether inode record a was written after b: by ctime alone, which every
+   *  change moves forward, while an mtime can be set to anything. An
+   *  unreadable b loses.
    *  @param a a record
    *  @param b another record of the same inode
    *  @param root it is the inode of "/": one as first created loses to one

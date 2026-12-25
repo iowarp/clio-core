@@ -128,6 +128,11 @@ runtime:
   #                            dead and the tasks waiting on it fail. Use the
   #                            same value on every node: each one relies on its
   #                            peers not giving up on it sooner (#1592).
+  #                            Another node stands in for it only once more than
+  #                            half of all nodes miss it (exactly half is enough
+  #                            if no node in reach still hears it). With only one
+  #                            link broken, what the peer owns gives I/O errors
+  #                            on this node, and the log names the link.
   #   CLIO_NET_RETRY_TIMEOUT_S default 30 -- how long a send to an unreachable
   #                            peer is retried before its task fails (network-
   #                            timeout RC). Lower both (e.g. 5) for a filesystem

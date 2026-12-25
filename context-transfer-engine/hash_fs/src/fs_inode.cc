@@ -69,10 +69,6 @@ constexpr int kInodeTurnBusy = -1;
 /** kPeerAnswerWaitMs for a read of "/", which is then served as recorded
  *  here. */
 constexpr clio::run::u64 kRootRecordWaitMs = 1000;
-/** The same before "/" is created: a new volume, or a home that lost its
- *  store while another node still has the record. Allows for a node that is
- *  slow to start. */
-constexpr clio::run::u64 kRootCreateWaitMs = 300000;
 /** A container that has been silent for longer than that gets this long to
  *  answer each further question (ms), so that not every inode waits. */
 constexpr clio::run::u64 kSilentPeerTryMs = 50;
@@ -918,11 +914,14 @@ clio::run::TaskResume Runtime::StatInode(clio::run::u64 packed,
     // the home was only slow and answers now.
     const clio::run::u64 w0 = SteadyMs();
     while (InodeOwner(packed) == asked &&
+           !clio::cte::core::Unreachable(pool_id_, asked) &&
            SteadyMs() - w0 < kStatLostRecallMs &&
            SteadyMs() - t0 < kStatLostRetryMs) {
       CLIO_CO_AWAIT(clio::run::yield(kStatLostPollUs));
     }
     if (SteadyMs() - t0 >= kStatLostRetryMs) break;
+    // Nobody will be named: only this node cannot reach the home.
+    if (clio::cte::core::Unreachable(pool_id_, asked)) break;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1163,9 +1162,7 @@ bool Runtime::RecordNewer(const std::string &a, const std::string &b,
   // "/" made anew while the nodes with its real record were down is not
   // newer than that record, whatever its time says.
   if (root && fa != fb) return fb;
-  const clio::run::u64 ta = std::max(ia.ctime_, ia.mtime_);
-  const clio::run::u64 tb = std::max(ib.ctime_, ib.mtime_);
-  return ta > tb;
+  return ia.ctime_ > ib.ctime_;
 }
 
 clio::run::u64 Runtime::PeerDeadlineMs(clio::run::u32 c,
@@ -1338,12 +1335,45 @@ clio::run::TaskResume Runtime::FetchPeerRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::CheckCopyHolder(clio::run::u64 packed,
+                                               std::string *rec,
+                                               clio::run::u32 *from,
+                                               bool *current) {
+  CLIO_TASK_BODY_BEGIN
+  *current = false;
+  {
+    const clio::run::u32 next = (InodeHome(packed) + 1) % NumContainers();
+    if (next == container_id_ ||
+        !clio::cte::core::ContainerNodeAlive(pool_id_, next)) {
+      CLIO_CO_RETURN;
+    }
+    std::string theirs;
+    bool found = false;
+    int rc = 0;
+    CLIO_CO_AWAIT(RecLoadAt(
+        packed,
+        clio::run::PoolQuery::DirectId(
+            static_cast<clio::run::ContainerId>(next)),
+        &theirs, &found, rc));
+    if (rc != 0 || !found) CLIO_CO_RETURN;
+    // It may have come up only now, so it was not asked before.
+    if (RecordNewer(theirs, *rec, packed == FsPack(FsRootId()))) {
+      *rec = theirs;
+      *from = next;
+    }
+    *current = true;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
                                                 bool change, std::string *rec,
                                                 bool *found, bool *verified,
                                                 int &rc) {
   CLIO_TASK_BODY_BEGIN
   *verified = true;
+  const int before = MissingRecordErrno(0);
   CLIO_CO_AWAIT(
       RecLoadAt(packed, clio::run::PoolQuery::Local(), rec, found, rc));
   if (rc != 0) {
@@ -1372,14 +1402,26 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     const bool root = packed == FsPack(FsRootId());
     const bool root_read = root && !change && *found;
     const clio::run::u64 limit_ms =
-        root_read ? kRootRecordWaitMs
-                  : (root && !*found) ? kRootCreateWaitMs : kPeerAnswerWaitMs;
+        root_read ? kRootRecordWaitMs : kPeerAnswerWaitMs;
     CLIO_CO_AWAIT(FetchPeerRecord(packed, limit_ms, &theirs, &from, ok));
     if (!ok && root_read) {
       *verified = false;
     } else if (!ok) {
-      rc = EIO;
+      // A missing "/" is looked for again (CheckVolumeFlags); EIO would have
+      // the volume refused until this container is restarted.
+      rc = root && !*found ? EHOSTDOWN : EIO;
       CLIO_CO_RETURN;
+    }
+    if (!theirs.empty() && !*found && MissingRecordErrno(before) != ENOENT) {
+      // This store may have been lost, and a node is down. What another node
+      // has from an earlier outage may be older than what the one that is
+      // down has, and must not be served or changed as if it were the newest.
+      bool current = false;
+      CLIO_CO_AWAIT(CheckCopyHolder(packed, &theirs, &from, &current));
+      if (!current) {
+        rc = EHOSTDOWN;
+        CLIO_CO_RETURN;
+      }
     }
     if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec, root))) {
       CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, rc));
@@ -1529,7 +1571,9 @@ void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
   fi->uid_ = now.uid_;
   fi->gid_ = now.gid_;
   fi->atime_ = std::max(fi->atime_, now.atime_);
-  fi->mtime_ = std::max(fi->mtime_, now.mtime_);
+  // Not the later of the two: utimens can set it back. A write made here that
+  // no record holds yet is later than anything in `now`.
+  fi->mtime_ = fi->dirty_ ? std::max(fi->mtime_, now.mtime_) : now.mtime_;
   fi->ctime_ = now.ctime_;
   fi->orphan_ = now.orphan_;
   fi->has_xattr_ = fi->has_xattr_ || now.has_xattr_;

@@ -314,11 +314,14 @@ bool StandardBlockAllocator::AllocateBlocks(size_t size, int worker_id,
   const size_t first_new = blocks.size();
   // Announced before the check and withdrawn only once allocated_bytes_ has
   // it, so two requests cannot both pass on the same free bytes.
-  const clio::run::u64 guarded = leave_free != 0 ? AlignSize(size) : 0;
+  // With offsets past the capacity in use, the byte count is the only limit.
+  const bool limited = leave_free != 0 || address_end_ > capacity_;
+  const clio::run::u64 guarded = limited ? AlignSize(size) : 0;
   bool ok = true;
   if (guarded != 0) {
     const clio::run::u64 running = guarded_bytes_.fetch_add(guarded) + guarded;
-    ok = allocated_bytes_.load() + running + leave_free <= capacity_;
+    ok = allocated_bytes_.load() + running + leave_free <=
+         capacity_ + spare_.load();
   }
   ok = ok && AllocateBlocksImpl(size, worker_id, blocks);
   if (guarded != 0) guarded_bytes_.fetch_sub(guarded);
@@ -449,10 +452,33 @@ void StandardBlockAllocator::InitFromLive(
   }
   heap_.SetCursor(cursor);
   allocated_bytes_.store(used, std::memory_order_relaxed);
+  InitSpare(cursor);
   if (CheckEnabled()) {
     std::lock_guard<std::mutex> g(check_mu_);
     live_.clear();
     for (const auto &e : ext) live_[e.first] = std::max(live_[e.first], e.second);
+  }
+}
+
+void StandardBlockAllocator::InitSpare(clio::run::u64 live_end) {
+  if (capacity_ == 0) return;  // unlimited
+  const clio::run::u64 want = allocated_bytes_.load() + spare_max_;
+  const clio::run::u64 missing = want > capacity_ ? want - capacity_ : 0;
+  // Never more than spare_max_: a crash while extended must not extend it
+  // further each time.
+  const clio::run::u64 spare = std::min(missing, spare_max_);
+  spare_.store(spare);
+  address_end_ = std::max(capacity_ + spare, live_end);
+  heap_.SetEnd(address_end_);
+}
+
+void StandardBlockAllocator::ReturnSpare() {
+  clio::run::u64 cur = spare_.load();
+  while (cur != 0) {
+    const clio::run::u64 want = allocated_bytes_.load() + spare_max_;
+    const clio::run::u64 missing = want > capacity_ ? want - capacity_ : 0;
+    if (missing >= cur) return;
+    if (spare_.compare_exchange_weak(cur, missing)) return;
   }
 }
 
@@ -480,11 +506,13 @@ void StandardBlockAllocator::FreeBlocks(int worker_id, const std::vector<Block>&
   clio::run::u64 cur = allocated_bytes_.load(std::memory_order_relaxed);
   clio::run::u64 dec = std::min(cur, freed_bytes);
   allocated_bytes_.fetch_sub(dec, std::memory_order_relaxed);
+  ReturnSpare();
 }
 
 clio::run::u64 StandardBlockAllocator::GetRemainingSize() const {
   clio::run::u64 live = allocated_bytes_.load(std::memory_order_relaxed);
-  return (capacity_ > live) ? (capacity_ - live) : 0;
+  const clio::run::u64 limit = capacity_ + spare_.load();
+  return limit > live ? limit - live : 0;
 }
 
 } // namespace clio::run::bdev

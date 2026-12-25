@@ -123,11 +123,14 @@ inline bool Run2RunFailFastDead() {
  * timeout code, while every other view of the peer (liveness probes, what
  * other nodes see) is unchanged -- the "partitioned but not declared dead"
  * case. The file is re-read at most every 500 ms, so a test starts and heals
- * the partition by rewriting it. Without the variable: always false.
+ * the partition by rewriting it. Without the variable: always false. An id
+ * written as "o3" blocks one direction only: this node opens nothing to node
+ * 3, but answers its pings.
  * @param node_id the peer a task is about to be sent to
+ * @param incoming asked for something node_id sent
  * @return true if this node must behave as if it cannot reach node_id
  */
-bool Run2RunTestPartitioned(u32 node_id);
+bool Run2RunTestPartitioned(u32 node_id, bool incoming = false);
 
 inline float Run2RunRetryTimeoutSec() {
   static const float v = [] {
