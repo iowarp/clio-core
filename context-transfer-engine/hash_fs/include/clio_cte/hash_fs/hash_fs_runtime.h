@@ -2500,7 +2500,7 @@ class Runtime : public clio::run::Container {
   }
   /**
    * Hold back what must not run before the volume's version is known, and
-   * changes while another build serves the volume too.
+   * every client's operation while another build serves the volume too.
    * @param method the task's method
    * @param task the task
    * @param err OUT 0: run it. Else it fails with this errno

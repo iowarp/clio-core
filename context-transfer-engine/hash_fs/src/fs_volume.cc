@@ -445,8 +445,10 @@ clio::run::TaskResume Runtime::AwaitVolume(
     }
   }
   if (OtherBuildServes()) {
-    // Neither build can know what the other one does to a file.
-    if (TaskChanges(method, task)) err = EPROTO;
+    // Neither build can know what the other one does to a file. An older one
+    // may still change some, so what is cached here can be out of date: no
+    // reads either. Nodes on this number still get what they ask each other.
+    if (method != Method::kShardOp || TaskChanges(method, task)) err = EPROTO;
   }
   if (volume_ok_.load()) {
     if (err != 0) NoteVolumeRefusal(err);
@@ -473,7 +475,7 @@ void Runtime::NoteVolumeRefusal(int err) {
   if (n > 1 && now - last < kRefusalLogMs) return;
   if (!volume_logged_ms_.compare_exchange_strong(last, now)) return;
   if (OtherBuildServes()) {
-    HLOG(kError, "filesystem: container {} refused a change: node {} serves "
+    HLOG(kError, "filesystem: container {} refused an operation: node {} serves "
          "this volume with another build. Stop it, install the same build on "
          "every node and start it again ({} refusal(s) so far)",
          container_id_, CLIO_IPC->ForeignServing() - 1, n);

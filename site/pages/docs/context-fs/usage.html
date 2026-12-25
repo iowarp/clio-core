@@ -143,10 +143,10 @@ $ CLIO_WITH_RUNTIME=0 clio_cte_fuse ~/clio-mnt -f &
 <p>All nodes, mounts and client programs must come from the same build. To update, stop all nodes, install, and start again; nodes can't be updated one after the other.</p>
 <ul class="checks">
   <li><strong>A node with another build stops</strong> before it opens its store, and its log says why. The other nodes go on as if it were down.</li>
-  <li><strong>If two builds serve already</strong> (the nodes couldn't reach each other when they started), a <code>hash_fs</code> volume refuses changes with <code>EPROTO</code> until all nodes run the same build. What the other node owns gives an I/O error, for reads too; if that is the root directory, the whole volume does. Wrong contents are not served.</li>
+  <li><strong>If two builds serve already</strong> (the nodes couldn't reach each other when they started), a <code>hash_fs</code> volume refuses every operation with <code>EPROTO</code>, reads too, until all nodes run the same build. The runtime's log names the node.</li>
   <li><strong>A mount or client from another build</strong> refuses to connect to the runtime.</li>
 </ul>
-<p>A build from before this check can't notice the difference itself. As a node, it makes the newer nodes refuse changes; as a client, it gets no answer and never connects. The runtime's log says why.</p>
+<p>A build from before this check can't notice the difference itself. As a node, it makes the newer nodes refuse every operation; as a client, it gets no answer and never connects. The runtime's log says why.</p>
 
 <h2>Advanced compose configurations</h2>
 <ul>

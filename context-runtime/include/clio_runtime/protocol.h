@@ -52,8 +52,8 @@ namespace clio::run {
  * changed and the number did not; it says what to do.
  *
  * What a build on another number does: a node that is starting stops, two
- * nodes that both serve refuse each other's messages and all changes, and a
- * client does not attach (see PeerProtocols).
+ * nodes that both serve refuse each other's messages and their clients' file
+ * operations (hash_fs), and a client does not attach (see PeerProtocols).
  */
 inline constexpr u32 kProtocolVersion = 1;
 

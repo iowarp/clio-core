@@ -11,9 +11,6 @@ from tests_replcache import _start_node
 
 _OTHER = '9999'
 _STOPPED = r'this node \(\d+\) does not start'
-# A change in a directory that the foreign node owns fails when the directory
-# is looked up, before the check that gives EPROTO.
-_REFUSED = {'EPROTO', 'EIO', 'EHOSTDOWN'}
 
 
 @contextlib.contextmanager
@@ -153,19 +150,21 @@ def t_client_of_other_build(ctx):
   _same(ctx, 0, ctx.p('f'), 1)
 
 
-def _same_or_error(ctx, nodes):
-  """Fail if one of `nodes` reads wrong contents from f0 to f11. What the node
-  with the other build owns may give an error."""
-  errors = 0
+def _refused(ctx, nodes):
+  """Fail unless `nodes` refuse every operation with EPROTO, and at once."""
+  got, t0 = {}, time.time()
   for i in nodes:
-    for k in range(12):
+    got[f'{i} create'] = _change(ctx, i, ctx.p(f'new{i}'))
+    for k in range(3):
       r = ctx.call(i, 'verify_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
                    timeout=OP_DEADLINE)
-      errors += not r.get('ok')
-      ctx.check(not r.get('hang'), f'node{i} hangs on f{k}')
-      ctx.check(not r.get('ok') or r['ret']['ok'],
-                f'node{i} reads wrong contents from f{k}: {r}')
-  ctx.metrics['reads_with_error'] = f'{errors} of {12 * len(nodes)}'
+      got[f'{i} read f{k}'] = ('ok' if r.get('ok')
+                               else str(r.get('err')).split(':')[0])
+  took = time.time() - t0
+  ctx.metrics['refused'] = f'{len(got)} operations in {took:.1f} s'
+  ctx.check(set(got.values()) == {'EPROTO'},
+            f'while two builds serve the volume: {got}')
+  ctx.check(took < 10, f'refusing takes {took:.1f} s')
 
 
 def _change(ctx, i, path):
@@ -181,9 +180,10 @@ def t_two_builds_meet_while_serving(ctx):
   """Cut off from the others, one node's runtime restarts with another build:
   nobody answers, so it serves. (It can't be mounted there: alone, it can't
   know the newest root directory.) Once the link is back, both sides must say
-  so, the others must refuse changes, and no read may give wrong contents.
+  so, and the others must refuse every operation, reads too.
   With the right build on that node, all is there and changes work again."""
-  cl, n, other = ctx.cl, len(ctx.hosts), 1
+  cl, n = ctx.cl, len(ctx.hosts)
+  other = n - 1  # node 1 of 3 owns "/": the other test takes that one
   rest = [i for i in range(n) if i != other]
   for k in range(12):
     ctx.ok(k % n, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
@@ -204,14 +204,10 @@ def t_two_builds_meet_while_serving(ctx):
   for x in ctx.hosts:
     cl.heal(x)
   time.sleep(20)
-  got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
-  ctx.metrics['changes'] = str(got)
-  ctx.check(set(got.values()) <= _REFUSED,
-            f'changes while two builds serve the volume: {got}')
+  _refused(ctx, rest)
   for i in range(n):
     ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
                          10), f'node{i} does not report the other build')
-  _same_or_error(ctx, rest)
   cl.kill_runtime(h)
   _start_node(ctx, other)
   time.sleep(10)
@@ -227,7 +223,7 @@ def t_two_builds_meet_while_serving(ctx):
 def t_build_without_number_joins(ctx):
   """One node comes back with a build from before the protocol number (needs
   CLIO_SUITE_OTHER_BIN). That build can't stop itself. The others must refuse
-  changes and say why, and nothing they have may be damaged. With the right
+  every operation and say why, and nothing may be damaged. With the right
   build on that node, everything is there and changes work again."""
   if not os.environ.get('CLIO_SUITE_OTHER_BIN'):
     raise TestUnsupported('needs the other build: CLIO_SUITE_OTHER_BIN')
@@ -242,12 +238,8 @@ def t_build_without_number_joins(ctx):
     ctx.check(_await_log(ctx, ctx.hosts[i], r'runs another build', sizes[i],
                          60), f'node{i} does not report the other build')
   time.sleep(20)
-  got = {i: _change(ctx, i, ctx.p(f'new{i}')) for i in rest}
-  ctx.metrics['changes'] = str(got)
+  _refused(ctx, rest)
   ctx.metrics['other_still_up'] = not _gone(ctx, other, 1)
-  ctx.check(set(got.values()) <= _REFUSED,
-            f'changes while two builds serve the volume: {got}')
-  _same_or_error(ctx, rest)
   cl.kill_runtime(ctx.hosts[other])
   _start_node(ctx, other)
   time.sleep(10)
