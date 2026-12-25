@@ -133,7 +133,10 @@ def t_other_build_restarts_at_once(ctx):
   ctx.metrics['errors'] = f'{len(down)} just down, {len(wrong)} wrong build'
   ctx.check(_await_log(ctx, h, _STOPPED, sizes[other], 60),
             'the other build does not say why it stops')
-  ctx.check(down or not wrong, f'errors only with the wrong build: {wrong[:5]}')
+  # Two more may come from the moment of the kill alone.
+  ctx.check(len(wrong) <= len(down) + 2,
+            f'more errors with the wrong build: {len(wrong)} instead of '
+            f'{len(down)}, {wrong[:5]}')
   _await_working(ctx, rest)
   _start_node(ctx, other)
   _await_working(ctx, range(n))
@@ -269,6 +272,8 @@ def _open_file_refused(ctx, held):
   r = ctx.call(0, 'fpread_verify', h=held, off=0, length=4096, seed=50,
                timeout=OP_DEADLINE)
   ctx.metrics['open_read'] = str(r.get('ret') if r.get('ok') else r.get('err'))
+  ctx.check(not r.get('ok') or r.get('ret') is None,
+            f'an open file reads wrong bytes: {r.get("ret")}')
   w = ctx.call(0, 'fpwrite', h=held, off=65536, length=4096, seed=51,
                timeout=OP_DEADLINE)
   s = ctx.call(0, 'fsync', h=held, timeout=OP_DEADLINE)

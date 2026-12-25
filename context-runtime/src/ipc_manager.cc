@@ -2362,10 +2362,13 @@ void IpcManager::UpdateForeignServer() {
       break;
     }
   }
-  const u64 had = foreign_server_.exchange(found, std::memory_order_acq_rel);
-  if (had == found) return;
+  if (foreign_server_.load(std::memory_order_acquire) == found) return;
   // Who may stand in for that node changes with it, and what was cached before
-  // may be out of date: whoever watches the epoch must look again.
+  // may be out of date: whoever watches the epoch must look again. Raised on
+  // both sides of the change, so that no operation sees the new state with the
+  // old epoch, and none that began before it keeps an epoch that stays valid.
+  membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  const u64 had = foreign_server_.exchange(found, std::memory_order_acq_rel);
   membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
   if (had != 0 && found == 0) {
     HLOG(kWarning, "node {} no longer serves with another build: this node ({}) "
