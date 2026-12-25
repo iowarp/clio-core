@@ -12,6 +12,7 @@ Each test leaves the cluster redeployed from scratch (redeploy_after).
 """
 
 import hashlib
+import json
 import os
 import random
 import re
@@ -4212,18 +4213,45 @@ def t_ids_not_repeated_after_emptied_node(ctx):
     ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
 
 
+# What a node logs about who is up; the log itself carries no times.
+_VIEW_LINES = 'marked as DEAD|REJOINED|too few to take over|no longer unreachable'
+
+
+def _record_views(ctx, i, path):
+  """Copy node i's log lines about who is up to `path` on that node, each with
+  the time it was written, until _recorded_views (or for 15 minutes)."""
+  log = ctx.cl.log_path(ctx.hosts[i], 'runtime')
+  ctx.ok(i, 'sh', cmd=(
+      f"setsid nohup timeout 900 bash -c 'tail -n0 -F {log} | "
+      f"grep --line-buffered -E \"{_VIEW_LINES}\" | while IFS= read -r l; do "
+      f"echo \"$(date +%s.%N) $l\"; done > {path}' "
+      f"> /dev/null 2>&1 < /dev/null &"))
+
+
+def _recorded_views(ctx, i, path):
+  """End _record_views on node i. Returns its lines."""
+  log = ctx.cl.log_path(ctx.hosts[i], 'runtime')
+  return ctx.ok(i, 'sh', cmd=f"pkill -f '[t]ail -n0 -F {log}'; cat {path}; "
+                             f"rm -f {path}")['out'].splitlines()
+
+
 def _names_at_return(ctx, rounds, hold=False):
   """Kill a node, bring it back while the others make names (op_make_names),
   and look for the names. Leaves counts in the metrics.
   hold: changes that a stand-in is about to make wait until the node is back
-  (test hook). Returns the files that are gone 30 s later, and the failures."""
+  (test hook). Returns the files that are gone 30 s later, and the failures.
+  Every failure, and when each node saw the other go and return, is kept in
+  <out>/<test>.json: a failure is explained by the views at that moment."""
   n = len(ctx.hosts)
   dirs = [ctx.p(f'ret_{k}') for k in range(16 * n)]
   _sh_until(ctx, 0, f'mkdir -p {" ".join(dirs)}', 'setup')
-  lost, failed, total = [], [], 0
+  lost, failed, total, record = [], [], 0, []
   for r in range(rounds):
     victim = n - 1 - r % 2
     others = [i for i in range(n) if i != victim]
+    views = f'{ctx.cl.local_root}/views.{r}'
+    for i in others:
+      _record_views(ctx, i, views)
     logs = {i: _log_size(ctx, ctx.hosts[i]) for i in others}
     _take_down(ctx, victim)
     for i in others:
@@ -4251,6 +4279,13 @@ def _names_at_return(ctx, rounds, hold=False):
     total += sum(o[0] for o in outs[:-1])
     failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
                for o in outs[:-1] for e in o[1]]
+    record.append({'round': r, 'returning': victim, 'mounted': marks['mounted'],
+                   'failed': {i: o[1] for i, o in zip(others, outs)},
+                   'views': {i: _recorded_views(ctx, i, views)
+                             for i in others}})
+    with open(os.path.join(ctx.cl.run_dir, f'{ctx.name}.json'), 'w',
+              encoding='utf-8') as f:
+      json.dump(record, f, indent=1)
     # The node that came back checks what the first of the others did.
     state = ctx.ok(others[0], 'names_state', timeout=120)
     checks = [(i, None) for i in others] + [(victim, state)]
