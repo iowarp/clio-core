@@ -6445,6 +6445,22 @@ struct TagXattrTask : public clio::run::Task {
 static constexpr clio::run::u32 kSyncNoSpaceRc = 28;  // ENOSPC
 /** SyncTag return code: a device sync or a read of the tag's bytes failed. */
 static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
+/**
+ * The worse of two SyncTag results. A lost node counts least: the caller
+ * answers it by syncing again, and would then never hear of a failed write.
+ * Next is a full store, which clears up once there is space; the worst is any
+ * other failure.
+ * @param a a SyncTag return code
+ * @param b another; a is kept if both are equally bad
+ * @return a or b
+ */
+inline constexpr clio::run::u32 WorseSyncRc(clio::run::u32 a,
+                                            clio::run::u32 b) {
+  const auto rank = [](clio::run::u32 rc) {
+    return rc == 0 ? 0 : IsNodeLostRc(rc) ? 1 : rc == kSyncNoSpaceRc ? 2 : 3;
+  };
+  return rank(b) > rank(a) ? b : a;
+}
 
 /** SyncTagTask::sync_flags_: every durable replica of the tag's blobs was
  *  brought up to date by the module in front of the core (replication's
@@ -6483,6 +6499,11 @@ struct SyncTagTask : public clio::run::Task {
    *  tag, naming its latest such drop. An fsync that sees an id for the
    *  first time must fail (#1592). Empty unless that happened. */
   OUT std::vector<clio::run::u64> dropped_ids_;
+  /** The worst failure any container reported, lost nodes aside; 0 if none.
+   *  A broadcast keeps only one return code, and a lost node's can replace a
+   *  live node's failure, which that node reports only once (#1722). Read it
+   *  through ResultRc(). */
+  OUT clio::run::u32 data_rc_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6495,7 +6516,8 @@ struct SyncTagTask : public clio::run::Task {
         bdevs_synced_(0),
         containers_(0),
         liveness_change_ns_(0),
-        liveness_age_ns_(~0ull) {}
+        liveness_age_ns_(~0ull),
+        data_rc_(0) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6512,7 +6534,8 @@ struct SyncTagTask : public clio::run::Task {
         bdevs_synced_(0),
         containers_(0),
         liveness_change_ns_(0),
-        liveness_age_ns_(~0ull) {
+        liveness_age_ns_(~0ull),
+        data_rc_(0) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6532,7 +6555,7 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_, dropped_ids_);
+       liveness_age_ns_, dropped_ids_, data_rc_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6548,10 +6571,16 @@ struct SyncTagTask : public clio::run::Task {
     liveness_change_ns_ = other->liveness_change_ns_;
     liveness_age_ns_ = other->liveness_age_ns_;
     dropped_ids_ = other->dropped_ids_;
+    data_rc_ = other->data_rc_;
+  }
+
+  /** @return the sync's result: the worst failure of any container */
+  clio::run::u32 ResultRc() const {
+    return WorseSyncRc(GetReturnCode(), data_rc_);
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
-   *  the latest liveness change (and the youngest age). */
+   *  the latest liveness change (and the youngest age); the worst failure. */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
@@ -6559,6 +6588,8 @@ struct SyncTagTask : public clio::run::Task {
     blobs_moved_ += replica->blobs_moved_;
     bdevs_synced_ += replica->bdevs_synced_;
     containers_ += replica->containers_;
+    const clio::run::u32 rc = replica->ResultRc();
+    if (!IsNodeLostRc(rc)) data_rc_ = WorseSyncRc(data_rc_, rc);
     if (replica->liveness_change_ns_ > liveness_change_ns_) {
       liveness_change_ns_ = replica->liveness_change_ns_;
     }

@@ -544,8 +544,9 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
         // is not yet declared dead (~10 s); wait for failover to name its
         // stand-in, which serves the block from its replicated CTE copy
         // (#1263), rather than fail a lookup the cluster can answer.
-        if (std::chrono::steady_clock::now() - wait_t0 <
-            std::chrono::seconds(kHomeFailoverWaitS)) {
+        if (!clio::cte::core::Unreachable(pool_id_, home) &&
+            std::chrono::steady_clock::now() - wait_t0 <
+                std::chrono::seconds(kHomeFailoverWaitS)) {
           rc = 0;
           CLIO_CO_AWAIT(clio::run::yield(kHomeFailoverPollUs));
           continue;
@@ -658,10 +659,12 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       continue;
     }
     if (!mine && lrc == EIO &&
+        !clio::cte::core::Unreachable(pool_id_, home) &&
         std::chrono::steady_clock::now() - wait_t0 <
             std::chrono::seconds(kHomeFailoverWaitS)) {
       // The home did not answer but is not yet declared dead (~10 s): wait
-      // for failover to move the block rather than fail now (#1263).
+      // for failover to move the block rather than fail now (#1263). Once it
+      // is, and nobody may stand in for it, there is nothing to wait for.
       CLIO_CO_AWAIT(clio::run::yield(kHomeFailoverPollUs));
       continue;
     }
