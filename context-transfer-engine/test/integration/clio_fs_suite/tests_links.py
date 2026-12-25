@@ -1,11 +1,13 @@
 """Broken links between live nodes: no second home, and how long a real
 takeover takes."""
+import os
 import threading
 import time
 
 from cluster import sh
 from suite import test
-from tests_fault import _log_size, inode_home
+from tests_fault import (OP_DEADLINE, _create_until_ok, _log_size, _take_down,
+                         inode_home)
 from tests_replcache import _start_node, _stop_node
 
 _KB64 = 64 * 1024
@@ -519,3 +521,72 @@ def t_link_healthy_nodes(ctx):
 def t_link_healthy_nodes_apart(ctx):
   """Neither of the two nodes keeps copies of the other's data."""
   _healthy_nodes(ctx, (1, 3))
+
+
+def _existing_called_missing(ctx, nodes, files):
+  """Ask `nodes` for every file. @return (reads that failed, answers "no such
+  file")"""
+  said = [str(r.get('err')) for r in (
+      ctx.call(i, 'stat', path=p, timeout=OP_DEADLINE)
+      for i in nodes for p in files) if not r.get('ok')]
+  return len(said), sum('ENOENT' in e for e in said)
+
+
+@test('emptied_home_with_link_cut', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1800, needs_replication=True)
+def t_emptied_home_with_link_cut(ctx):
+  """A node comes back with an empty store, and only the link to the node with
+  its copies is broken. Both are up and heard by the others, so nobody stands
+  in for either. The emptied node cannot know what it lost: for a file that
+  existed it may give an error, but not "no such file". Once the link is back,
+  every node must have every file (#1602, #1704)."""
+  cl, n, home, holder = ctx.cl, len(ctx.hosts), 1, 2
+  h, others = ctx.hosts[home], [i for i in range(n) if i not in (home, holder)]
+  files = [f'{ctx.dir}/c{k}/f' for k in range(24)]
+  for k, p in enumerate(files):
+    ctx.ok(k % n, 'makedirs', path=os.path.dirname(p))
+    ctx.ok(k % n, 'write_file', path=p, size=64, seed=k, fsync=True)
+  homed = sum(inode_home(ctx, 0, p) == home for p in files)
+  ctx.check(homed > 0, f'no file is homed on node{home}: nothing to check')
+  made = []
+  try:
+    _break_links(ctx, [(home, holder)])
+    _take_down(ctx, home)
+    cl.wipe(h)
+    cl.partition(h, [holder])  # wipe() removed it
+    cl.start_runtime(h)
+    ctx.check(cl.runtime_up(h) is True, 'runtime did not start')
+    t0, missing = time.time(), {}
+    for when, wait in (('at once', 0), ('30 s later', 30)):
+      time.sleep(wait)
+      failed, gone = _existing_called_missing(ctx, others, files)
+      missing[when] = gone
+      ctx.note(f'{when}: {failed} of {len(files) * len(others)} reads failed, '
+               f'{gone} with "no such file"')
+    for k, p in enumerate(files):
+      new = f'{os.path.dirname(p)}/new'
+      if ctx.call(others[k % len(others)], 'write_file', path=new, size=64,
+                  seed=100 + k, fsync=True, timeout=OP_DEADLINE).get('ok'):
+        made.append((new, 100 + k))
+    ctx.metrics.update(homed=homed, no_such_file=str(missing),
+                       made_meanwhile=len(made),
+                       cut_s=round(time.time() - t0, 1))
+  finally:
+    for x in ctx.hosts:
+      cl.heal(x)
+  time.sleep(30)
+  ctx.check(cl.mount(h) is True, 'mount failed')
+  cl.agents.pop(h, None)
+  bad = []
+  for i in range(n):
+    for p, seed in [(p, k) for k, p in enumerate(files)] + made:
+      r = ctx.call(i, 'verify_file', path=p, size=64, seed=seed,
+                   timeout=OP_DEADLINE)
+      if not r.get('ok') or not r['ret']['ok']:
+        bad.append(f'node{i} {p}: {r.get("err") or "wrong content"}')
+  ctx.check(not any(missing.values()),
+            f'existing files called missing: {missing}')
+  ctx.check(not bad, f'{len(bad)} reads failed after the link was back: '
+                     f'{bad[:3]}')
+  for i in range(n):
+    _create_until_ok(ctx, i, f'{os.path.dirname(files[i])}/after{i}', 60)
