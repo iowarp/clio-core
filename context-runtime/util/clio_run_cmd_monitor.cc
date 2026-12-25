@@ -39,6 +39,9 @@ void PrintMonitorUsage() {
   HIPRINT("                    line per container. How many blobs have a");
   HIPRINT("                    copy that missed a change (replication pool):");
   HIPRINT("                    pool_stats://561.0:broadcast:copy_lists");
+  HIPRINT("                    How many directories were found on no node and");
+  HIPRINT("                    made empty (filesystem pool):");
+  HIPRINT("                    pool_stats://560.0:broadcast:tables_made_empty");
 }
 
 bool ParseMonitorArgs(int argc, char* argv[], MonitorOptions& opts) {

@@ -266,10 +266,14 @@ class Cluster:
         'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
+        # Test-only hold of the search for a missing "/" (hold_root()).
+        'CLIO_TEST_ROOT_HOLD_FILE': f'{self.local_root}/test_root_hold',
         'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
             f'{self.local_root}/test_fsync_size_fail',
         'CLIO_TEST_FSYNC_NOSPACE_FILE':
             f'{self.local_root}/test_fsync_nospace',
+        # Test-only: a stand-in waits at a named point (hold_standin())
+        'CLIO_TEST_STANDIN_FILE': f'{self.local_root}/test_standin',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -694,6 +698,7 @@ compose:
              f'{self.local_root}/test_late_push '
              f'{self.local_root}/test_hold_flush '
              f'{self.local_root}/test_peer_record '
+             f'{self.local_root}/test_root_hold '
              f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
@@ -792,6 +797,17 @@ compose:
       return False
     return True
 
+  def tables_made_empty(self, host):
+    """How many directories' tables were on no node and made anew, empty.
+    @param host the node asked
+    @return {container: count}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://560.0:broadcast:tables_made_empty',
+             timeout=45)[1]
+    return {int(c): int(k) for c, k in
+            re.findall(r'container (\d+): (\d+)', out)}
+
   def copy_lists(self, host):
     """Sizes of what each container keeps in memory about its copies.
     @param host the node asked
@@ -874,9 +890,18 @@ compose:
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode
     is 'stored' or its name is too ('named'); or every truncate, once its
-    new size is in the size log only ('resized'). None lets them go (test hook
+    new size is in the size log only ('resized'), or every change of a
+    name starting with 'held_' before it is made ('located'). None lets them go (test hook
     CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
+    sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
+       timeout=30)
+
+  def hold_root(self, host, at):
+    """Hold `host`'s search for the record of "/", if it lacks it, before it
+    asks the other nodes ('ask') or before it uses what they said ('answer').
+    None lets it go (test hook CLIO_TEST_ROOT_HOLD_FILE; hash_fs only)."""
+    f = f'{self.local_root}/test_root_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
        timeout=30)
 
@@ -918,6 +943,15 @@ compose:
     CLIO_TEST_RECONCILE_DELAY_FILE)."""
     f = f'{self.local_root}/test_reconcile_delay'
     sh(host, f'echo {int(ms) * 1000} > {f}' if ms else f'rm -f {f}')
+
+  def hold_standin(self, host, point):
+    """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
+    waits at `point`, right before it changes something, until the point is
+    None again: 'split' (of a directory block) or 'size' (truncate). At
+    'row' (a name) it waits only until the node is back."""
+    f = f'{self.local_root}/test_standin'
+    sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point
+       else f'rm -f {f}')
 
   def fail_tier(self, host):
     """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""
