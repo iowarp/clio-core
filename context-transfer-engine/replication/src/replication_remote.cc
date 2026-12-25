@@ -230,8 +230,8 @@ clio::run::TaskResume Runtime::TagXattr(
         missed_.Note(c, tag, key, true);
         continue;
       }
-      const auto where =
-          clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(c));
+      const auto where = clio::run::PoolQuery::DirectId(
+          static_cast<clio::run::ContainerId>(c));
       auto f = GetCoreClient()->AsyncTagXattr(
           tag, op, clio::cte::core::kTagXattrCopy, key, value, 0, where);
       CLIO_CO_AWAIT(f);
