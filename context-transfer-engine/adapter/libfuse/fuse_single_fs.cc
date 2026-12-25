@@ -769,6 +769,7 @@ bool MountFs(const PreMount &pre_mount) {
   }
   opt.cache_bytes = EnvUl("CLIO_SINGLE_FS_CACHE_MB", 256) << 20;
   opt.stats_s = static_cast<u32>(EnvUl("CLIO_SINGLE_FS_STATS_S", 0));
+  opt.convert_old = EnvUl("CLIO_SINGLE_FS_CONVERT", 0) != 0;
   g_timeout = static_cast<double>(EnvUl("CLIO_SINGLE_FS_TIMEOUT_S", 3600));
   g_writeback = EnvUl("CLIO_SINGLE_FS_WRITEBACK_CACHE", 1) != 0;
   g_fs = std::make_unique<sfs::Fs>(opt);

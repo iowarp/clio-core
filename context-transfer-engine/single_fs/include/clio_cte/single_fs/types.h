@@ -237,6 +237,10 @@ inline constexpr u32 kLayoutSharedData = 1;
  *  WAL4 (#1615), which builds before it cannot read: they ignore its
  *  records and would mount a stale store. They refuse this value instead. */
 inline constexpr u32 kLayoutSharedDataWal4 = 2;
+/** Super::layout: file data is being moved from one tag per file into the
+ *  shared tag (Fs::ConvertOldData). Only a build that can finish the move
+ *  mounts it; the others refuse a layout above the one they know. */
+inline constexpr u32 kLayoutConverting = 3;
 
 struct Super {
   u64 gen = 0;          ///< larger is newer
