@@ -497,6 +497,118 @@ clio::run::TaskResume Runtime::PutBlockCte(clio::run::u64 dir,
 // Loading and caching
 // ===========================================================================
 
+void Runtime::DropBlocksIfHeldDead() {
+  if (NumContainers() <= 1) return;
+  const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
+  clio::run::u64 seen = seen_held_dead_seq_.load(std::memory_order_acquire);
+  if (hd != seen && seen_held_dead_seq_.compare_exchange_strong(seen, hd)) {
+    DropHomeBlocksAfterFailover();
+  }
+}
+
+clio::run::TaskResume Runtime::RenewExpiredBlock(
+    TableBlockKey key, clio::run::u32 home,
+    std::shared_ptr<TableBlockSlot> expired, bool may_wait, bool *again,
+    int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  *again = false;
+  // Ask the home before serving it again: a change it could not push
+  // here (a partition) must not be answered from the old copy.
+  CLIO_CO_AWAIT(RevalidateBlock(expired, key.dir_, key.index_, home, rc));
+  if (rc == 0) CLIO_CO_RETURN;
+  if (rc != kFsRedirect) {
+    // Unreachable: never serve the old copy. But a home that just died
+    // is not yet declared dead (~10 s); wait for failover to name its
+    // stand-in, which serves the block from its replicated CTE copy
+    // (#1263), rather than fail a lookup the cluster can answer.
+    if (may_wait && !clio::cte::core::Unreachable(pool_id_, home)) {
+      rc = 0;
+      *again = true;
+      CLIO_CO_AWAIT(clio::run::yield(kHomeFailoverPollUs));
+    }
+    CLIO_CO_RETURN;
+  }
+  rc = 0;
+  *again = true;
+  {
+    std::lock_guard<std::mutex> g(ns_mu_);
+    auto it = blocks_.find(key);
+    if (it != blocks_.end() && it->second == expired &&
+        !expired->committing_) {
+      blocks_.erase(it);  // the home moved: load it from the new one
+      BumpDirGenGlobal();
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+Runtime::BlockClaim Runtime::ClaimBlockLoad(
+    const TableBlockKey &key, clio::run::u32 home,
+    std::shared_ptr<TableBlockSlot> *out) {
+  const bool mine = home == container_id_;
+  BlockClaim c;
+  std::lock_guard<std::mutex> g(ns_mu_);
+  auto it = blocks_.find(key);
+  if (it != blocks_.end()) {
+    TableBlockSlot &s = *it->second;
+    const bool stale = mine && s.home_ && StaleStandInBlockLocked(key, &s);
+    if (s.home_ == mine && (mine || s.home_id_ == home) && !stale) {
+      *out = it->second;
+      return c;
+    }
+    // Its home moved (failover or return): this copy is not current.
+    if (s.committing_ || stale || (s.home_ && !s.unpushed_.empty())) {
+      // (stale: in use, see FindCachedBlock; unpushed: changed, and its
+      // commit is about to start: that must finish first)
+      c.busy_ = c.commit_ = true;
+      c.stale_ = stale;
+      return c;
+    }
+    if (s.home_ && !mine) {
+      // We stood in for the home that is back now: keep our newer
+      // image until it fetches it (#1322).
+      handback_[key] = {EncodeTableBlock(s.blk_, false), SteadyMs()};
+      KeepLeases(&left_block_leases_, key, s.holder_lease_ms_);
+    }
+    blocks_.erase(it);
+    BumpDirGenGlobal();
+  }
+  auto lit = loading_.find(key);
+  c.busy_ = lit != loading_.end();
+  if (c.busy_) {
+    c.stage_ = lit->second;
+  } else {
+    loading_.emplace(key, mine ? "home load" : "fetch from home");
+  }
+  return c;
+}
+
+clio::run::TaskResume Runtime::ReadClaimedBlock(
+    TableBlockKey key, clio::run::u32 home,
+    std::shared_ptr<TableBlockSlot> slot, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  const bool mine = home == container_id_;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (mine) {
+    CLIO_CO_AWAIT(LoadHomeBlock(key.dir_, key.index_, slot, rc));
+  } else {
+    CLIO_CO_AWAIT(FetchBlock(key.dir_, key.index_, home, slot, rc));
+  }
+  {
+    const double took = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (took > kSlowBlockOpS) {
+      HLOG(kWarning, "filesystem: loading inode-table block {}/{} from {} "
+           "took {} ms (rc {})", key.dir_, key.index_,
+           mine ? "its blob" : "its home",
+           static_cast<clio::run::u64>(took * 1000.0), rc);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
                                          std::shared_ptr<TableBlockSlot> &out,
                                          int &rc) {
@@ -506,14 +618,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
   auto wait_t0 = std::chrono::steady_clock::now();
   HomeMovedWait moved;
   double next_report_s = kSlowBlockOpS;
-  if (NumContainers() > 1) {
-    const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
-    clio::run::u64 seen = seen_held_dead_seq_.load(std::memory_order_acquire);
-    if (hd != seen &&
-        seen_held_dead_seq_.compare_exchange_strong(seen, hd)) {
-      DropHomeBlocksAfterFailover();
-    }
-  }
+  DropBlocksIfHeldDead();
   for (int attempt = 0;; ++attempt) {
     const TableBlockKey key{dir, k};
     const clio::run::u32 home = BlockHome(dir, k);
@@ -527,118 +632,43 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       rc = EIO;
       CLIO_CO_RETURN;
     }
-    bool busy = false;
-    bool busy_commit = false, busy_stale = false;
-    const char *busy_stage = "";
     std::shared_ptr<TableBlockSlot> expired;  // a copy whose lease ran out
     if (FindCachedBlock(key, home, &out, &expired)) CLIO_CO_RETURN;
     if (expired != nullptr) {
-      // Ask the home before serving it again: a change it could not push
-      // here (a partition) must not be answered from the old copy.
-      CLIO_CO_AWAIT(RevalidateBlock(expired, dir, k, home, rc));
-      if (rc == 0) {
-        out = expired;
+      const bool may_wait = std::chrono::steady_clock::now() - wait_t0 <
+                            std::chrono::seconds(kHomeFailoverWaitS);
+      bool again = false;
+      CLIO_CO_AWAIT(RenewExpiredBlock(key, home, expired, may_wait, &again, rc));
+      if (!again) {
+        if (rc == 0) out = expired;
         CLIO_CO_RETURN;
-      }
-      if (rc != kFsRedirect) {
-        // Unreachable: never serve the old copy. But a home that just died
-        // is not yet declared dead (~10 s); wait for failover to name its
-        // stand-in, which serves the block from its replicated CTE copy
-        // (#1263), rather than fail a lookup the cluster can answer.
-        if (!clio::cte::core::Unreachable(pool_id_, home) &&
-            std::chrono::steady_clock::now() - wait_t0 <
-                std::chrono::seconds(kHomeFailoverWaitS)) {
-          rc = 0;
-          CLIO_CO_AWAIT(clio::run::yield(kHomeFailoverPollUs));
-          continue;
-        }
-        CLIO_CO_RETURN;
-      }
-      rc = 0;
-      std::lock_guard<std::mutex> g(ns_mu_);
-      auto it = blocks_.find(key);
-      if (it != blocks_.end() && it->second == expired &&
-          !expired->committing_) {
-        blocks_.erase(it);  // the home moved: load it from the new one
-        BumpDirGenGlobal();
       }
       continue;
     }
-    {
-      std::lock_guard<std::mutex> g(ns_mu_);
-      auto it = blocks_.find(key);
-      if (it != blocks_.end()) {
-        TableBlockSlot &s = *it->second;
-        const bool stale = mine && s.home_ && StaleStandInBlockLocked(key, &s);
-        if (s.home_ == mine && (mine || s.home_id_ == home) && !stale) {
-          out = it->second;  // revalidated by another task meanwhile
-          CLIO_CO_RETURN;
-        }
-        // Its home moved (failover or return): this copy is not current.
-        if (s.committing_ || stale || (s.home_ && !s.unpushed_.empty())) {
-          // (stale: in use, see FindCachedBlock; unpushed: changed, and its
-          // commit is about to start: that must finish first)
-          busy = busy_commit = true;
-          busy_stale = stale;
-        } else {
-          if (s.home_ && !mine) {
-            // We stood in for the home that is back now: keep our newer
-            // image until it fetches it (#1322).
-            handback_[key] = {EncodeTableBlock(s.blk_, false), SteadyMs()};
-            KeepLeases(&left_block_leases_, key, s.holder_lease_ms_);
-          }
-          blocks_.erase(it);
-          BumpDirGenGlobal();
-        }
-      }
-      const char *stage = "";
-      if (!busy) {
-        auto lit = loading_.find(key);
-        busy = lit != loading_.end();
-        if (busy) {
-          stage = lit->second;
-        } else {
-          loading_.emplace(key, mine ? "home load" : "fetch from home");
-        }
-      }
-      busy_stage = stage;
-    }
-    if (busy) {
+    const BlockClaim claim = ClaimBlockLoad(key, home, &out);
+    if (out != nullptr) CLIO_CO_RETURN;  // revalidated by another task
+    if (claim.busy_) {
       const double waited = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - wait_t0).count();
       if (waited > next_report_s) {
         HLOG(kWarning, "filesystem: waiting {} ms for inode-table block "
              "{}/{} (home {}, mine {}): {}{}",
              static_cast<clio::run::u64>(waited * 1000.0), dir, k, home, mine,
-             busy_commit ? "a moved copy is still committing"
-                         : "another task is loading it, at: ",
-             busy_commit ? "" : busy_stage);
+             claim.commit_ ? "a moved copy is still committing"
+                           : "another task is loading it, at: ",
+             claim.commit_ ? "" : claim.stage_);
         next_report_s += kSlowBlockOpS;
       }
-      if (busy_stale && waited * 1000.0 > kPeerAnswerWaitMs) {
+      if (claim.stale_ && waited * 1000.0 > kPeerAnswerWaitMs) {
         rc = EIO;  // whoever holds it does not let go: fail, do not hang
         CLIO_CO_RETURN;
       }
       CLIO_CO_AWAIT(clio::run::yield(kLoadPollUs));
       continue;
     }
-    const auto load_t0 = std::chrono::steady_clock::now();
     auto slot = std::make_shared<TableBlockSlot>();
     int lrc = 0;
-    if (mine) {
-      CLIO_CO_AWAIT(LoadHomeBlock(dir, k, slot, lrc));
-    } else {
-      CLIO_CO_AWAIT(FetchBlock(dir, k, home, slot, lrc));
-    }
-    {
-      const double took = std::chrono::duration<double>(
-          std::chrono::steady_clock::now() - load_t0).count();
-      if (took > kSlowBlockOpS) {
-        HLOG(kWarning, "filesystem: loading inode-table block {}/{} from {} "
-             "took {} ms (rc {})", dir, k, mine ? "its blob" : "its home",
-             static_cast<clio::run::u64>(took * 1000.0), lrc);
-      }
-    }
+    CLIO_CO_AWAIT(ReadClaimedBlock(key, home, slot, lrc));
     InstallLoadedBlock(key, slot, lrc, &out);
     if (lrc == kFsRedirect && moved.AskAgain("directory", dir)) {
       // The home and this node disagree about membership: each node notices

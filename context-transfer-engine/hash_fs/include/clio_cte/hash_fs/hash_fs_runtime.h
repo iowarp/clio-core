@@ -1536,6 +1536,51 @@ class Runtime : public clio::run::Container {
    * @return home container
    */
   clio::run::u32 BlockHome(clio::run::u64 dir, clio::run::u32 k);
+  /** Drop this home's clean blocks once after it was held dead
+   *  (DropHomeBlocksAfterFailover). */
+  void DropBlocksIfHeldDead();
+  /**
+   * LoadBlock: ask the home whether a copy whose lease ran out is current.
+   * @param key the block
+   * @param home its home
+   * @param expired the copy; dropped if the home has moved
+   * @param may_wait whether there is time left to wait for a failover
+   * @param again receives true if the caller must start over
+   * @param rc 0 (with again false: the copy is current) or the error
+   */
+  clio::run::TaskResume RenewExpiredBlock(
+      TableBlockKey key, clio::run::u32 home,
+      std::shared_ptr<TableBlockSlot> expired, bool may_wait, bool *again,
+      int &rc);
+  /** What ClaimBlockLoad found. */
+  struct BlockClaim {
+    bool busy_ = false;       ///< wait and try again
+    bool commit_ = false;     ///< for the commit of a copy that has moved
+    bool stale_ = false;      ///< for the users of a stand-in's old copy
+    const char *stage_ = "";  ///< for another task's load, which is here
+  };
+  /**
+   * LoadBlock: mark a block as being loaded by this task, unless it must wait
+   * or a current copy has come up. A copy of a home that moved is dropped.
+   * @param key the block
+   * @param home its home
+   * @param out receives the current copy, if there is one
+   * @return what to wait for; nothing if out is set or this task loads it
+   */
+  BlockClaim ClaimBlockLoad(const TableBlockKey &key, clio::run::u32 home,
+                            std::shared_ptr<TableBlockSlot> *out);
+  /**
+   * LoadBlock: read a claimed block, from its blob or from its home, and log
+   * it if that is slow.
+   * @param key the block
+   * @param home its home
+   * @param slot receives the block
+   * @param rc see LoadHomeBlock and FetchBlock
+   */
+  clio::run::TaskResume ReadClaimedBlock(TableBlockKey key,
+                                         clio::run::u32 home,
+                                         std::shared_ptr<TableBlockSlot> slot,
+                                         int &rc);
   /**
    * This container's copy of block (dir, k): the authoritative one when this
    * container is its home (read from the CTE on first use), else a cached
