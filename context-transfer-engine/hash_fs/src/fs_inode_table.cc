@@ -343,6 +343,20 @@ bool Runtime::StaleStandInBlockLocked(const TableBlockKey &key,
   return BlockIdleLocked(*s);
 }
 
+int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
+                            clio::run::u32 cte_rc) {
+  if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return EIO;
+  const clio::run::u32 owner = NaturalBlockOwner(dir, k);
+  auto *ipc = CLIO_IPC;
+  auto *pm = CLIO_POOL_MANAGER;
+  // Up, or about to be: asking again may find it (EIO is asked again).
+  if (clio::cte::core::ContainerNodeAlive(pool_id_, owner) ||
+      ipc->ComingBack(pm->GetContainerNodeId(pool_id_, owner))) {
+    return EIO;
+  }
+  return EHOSTDOWN;
+}
+
 clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
                                             clio::run::u32 k,
                                             InodeTableBlock *out, int &rc,
@@ -364,7 +378,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
   // empty directory: a create would then write a fresh block over the real
   // one.
   if (sz->GetReturnCode() != 0 && sz->GetReturnCode() != kCteBlobNotFoundRc) {
-    rc = EIO;
+    rc = BlockReadErrno(dir, k, sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
@@ -384,6 +398,8 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
       rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
+    rc = BlockReadErrno(dir, k, g->GetReturnCode());
+    if (rc == EHOSTDOWN) CLIO_CO_RETURN;
   }
   // The blob is an image frame, possibly followed by delta frames (see
   // fs_block_log.h); a bare image from an earlier clio-fs is read as before.

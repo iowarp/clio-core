@@ -1614,11 +1614,22 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume WriteBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                        BlockBlobWrite &blob, int &rc);
   /**
+   * The errno of a table block the CTE could not read. EHOSTDOWN if its owner
+   * is down and no copy is left: that lasts until the owner is back, so the
+   * asking node must not wait for a stand-in as it does after EIO (#1761).
+   * @param dir directory id
+   * @param k block index
+   * @param cte_rc the CTE's return code, not 0 and not "no such blob"
+   * @return EHOSTDOWN or EIO
+   */
+  int BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
+                     clio::run::u32 cte_rc);
+  /**
    * Read block (dir, k) from its CTE blob only (no stand-in check).
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no such blob) or EIO (any other failure)
+   * @param rc 0, ENOENT (no such blob), EHOSTDOWN (see BlockReadErrno) or EIO
    * @param log if non-null, receives what the blob held (see BlockLogInfo)
    */
   clio::run::TaskResume ReadBlockCte(clio::run::u64 dir, clio::run::u32 k,
