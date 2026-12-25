@@ -89,7 +89,12 @@ class FsMetaLog {
    * @param path log file path
    * @return true on success
    */
-  bool Open(const std::string &path) { return log_.Open(path); }
+  bool Open(const std::string &path, bool discard = false) {
+    return log_.Open(path, discard);
+  }
+
+  /** @return true if the last Open refused a newer build's log. */
+  bool Newer() const { return log_.Newer(); }
 
   /** @return true once Open succeeded. */
   bool IsOpen() const { return log_.IsOpen(); }

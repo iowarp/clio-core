@@ -430,9 +430,11 @@ hash_fs; only stores written by dev or main builds are affected.</p>
   <li><b>Downgrade</b> (this build's store, an older build): an older build
   ignores WAL4 shards with a warning and starts from the last snapshot, so
   everything since that snapshot is missing. It cannot be made to refuse
-  the store. single_fs stores are protected: the mount writes superblock
-  layout 2 into a snapshot before the first WAL4 record, and older
-  single_fs builds refuse layout 2. hash_fs stores are not: older hash_fs
+  the store. single_fs stores are protected only from dev builds that know
+  superblock layouts: the mount writes layout 2 into a snapshot before the
+  first WAL4 record, and those builds refuse it. <b>Builds without that
+  check, main's among them, take the store for an empty one and format it:
+  all files are gone.</b> hash_fs stores are not protected: older hash_fs
   builds do not read its new volume version record. Do not run an older
   build on a hash_fs store a WAL4 build has written; copy the files out
   with the newer build first. Until the first periodic snapshot rewrites
@@ -447,8 +449,12 @@ hash_fs; only stores written by dev or main builds are affected.</p>
   move a store between dev and main builds in either direction until main
   has caught up; a main build on a hash_fs store a dev build wrote is not
   refused.</li>
-  <li>A build refuses WAL shards of a newer format (pool creation fails with
-  return code 40) instead of ignoring them.</li>
+  <li><b>Newer formats.</b> From this build on, what a newer build wrote is
+  refused and left as it is: WAL shards and the metadata snapshot (pool
+  creation fails with return code 40), record logs, single_fs superblocks,
+  hash_fs volumes, bdev allocator logs and safe_bdev members. A header
+  damaged by a crash is not taken for a newer one. A build that changes one
+  of these formats must raise its version and write it first.</li>
   <li><code>benchmarks/wal4_compat/compat.py</code> checks both directions
   on one node for single_fs and hash_fs.</li>
 </ul>

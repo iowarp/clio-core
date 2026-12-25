@@ -118,6 +118,31 @@ TEST_CASE("IpcInternals - a fast restart counts as a loss", "[ipc][swim]") {
   REQUIRE(ok);
 }
 
+TEST_CASE("IpcInternals - a late message of a replaced process is no restart",
+          "[ipc][swim]") {
+  EnsureInitialized();
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+  const u64 peer = 535354;
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 11));
+  REQUIRE(ipc->NotePeerIncarnation(peer, 12));
+  const u64 restart = ipc->LastLivenessChangeNs();
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // Read in the order old, new, old, new: one restart (#1730).
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 11));
+  // What the old process acknowledged in it is lost: an fsync must see that.
+  const u64 late = ipc->LastLivenessChangeNs();
+  REQUIRE(late > restart);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 12));
+  REQUIRE(ipc->LastLivenessChangeNs() == late);
+
+  // The next real restart still counts, and ends the process that ran.
+  REQUIRE(ipc->NotePeerIncarnation(peer, 13));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 12));
+}
+
 TEST_CASE("IpcInternals - AllocateBuffer size ladder", "[ipc][alloc]") {
   EnsureInitialized();
   auto *ipc = CLIO_IPC;

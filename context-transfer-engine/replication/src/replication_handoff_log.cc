@@ -96,7 +96,7 @@ void Runtime::OpenHandoffLog() {
   }
   const std::string path =
       config_.handoff_log_path_ + "." + std::to_string(container_id_);
-  if (!handoff_log_.Open(path)) {
+  if (!handoff_log_.Open(path, /*discard=*/!is_restart_)) {
     change_ids_.Start(container_id_, 0, wall_ms);
     HLOG(kError, "replication: cannot open handoff log {}; failover changes "
          "will not survive a restart of this node", path);

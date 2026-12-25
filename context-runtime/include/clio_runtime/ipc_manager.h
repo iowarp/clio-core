@@ -1071,9 +1071,12 @@ class IpcManager {
    * Record the incarnation a message from node_id carried (#1148).
    * @param node_id the sending node
    * @param incarnation its runtime's server generation (0 = unknown)
-   * @return true when node_id was known under a DIFFERENT incarnation: it
-   *         restarted since, and nothing sent to its old process will be
-   *         answered
+   * A late message of a process already replaced by another is no restart
+   * (#1730): requests may arrive over several connections, so one can be read
+   * after the new process's first.
+   * @return true when node_id was known under another incarnation and this
+   *         one is new: it restarted, and nothing sent to its old process
+   *         will be answered
    */
   bool NotePeerIncarnation(u64 node_id, u64 incarnation);
   /** Nanoseconds since the last message from node_id; ~0ull if never. */
@@ -2090,6 +2093,7 @@ class IpcManager {
   struct PeerProcess {
     u64 incarnation = 0;  ///< its server generation
     u64 heard_ns = 0;     ///< wall ns of the last message IT stamped
+    std::vector<u64> ended;  ///< generations of its replaced predecessors
   };
   std::unordered_map<u64, PeerProcess> peer_inc_;
   /**

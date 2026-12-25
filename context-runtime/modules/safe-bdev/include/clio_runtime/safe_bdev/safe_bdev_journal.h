@@ -154,6 +154,9 @@ class StripeJournal {
     uint64_t key;
     uint64_t off;
   };
+  // The journal states no version: a record it can't read ends the replay as a
+  // torn one does. A build that changes this format must also raise
+  // kMemberSuperblockVersion, which older builds check first and refuse.
   static constexpr uint64_t kMagic = 0x534a524e4c4f4731ULL;  // "SJRNLOG1"
   // Compact once the file passes this and its live records are fewer.
   static constexpr uint64_t kCompactBytes = 256ULL << 20;
