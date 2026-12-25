@@ -2364,11 +2364,12 @@ class IpcManager {
   std::mutex ipc_tls_key_mutex_;
 
   // Client-side: DEALER transport for sending tasks and receiving responses
-  ctp::lbm::TransportPtr zmq_transport_;
+  // (issue #1749). Guarded by zmq_transport_mutex_: any thread may use it while
+  // another one replaces it. Go through ControlTransport() and
+  // SetControlTransport().
+  std::shared_ptr<ctp::lbm::Transport> zmq_transport_;
   std::mutex zmq_client_send_mutex_;
-  // Held by the heartbeat's probe through zmq_transport_ and by
-  // RebuildControlTransport while it swaps zmq_transport_.
-  mutable std::mutex zmq_transport_swap_mutex_;
+  mutable std::mutex zmq_transport_mutex_;
 
   // Server-side: ROUTER transport for receiving client tasks and sending
   // responses
@@ -2701,8 +2702,32 @@ class IpcManager {
    */
   bool ReattachShm();
   /**
+   * The client's control transport as it is now. The caller's reference keeps
+   * it usable while another thread replaces it; what is sent on a replaced one
+   * is lost, and sent again by the request's waiter (ConnectionLostSince).
+   * @return null only before ClientInit made one, and once the client is
+   *  finalized
+   */
+  std::shared_ptr<ctp::lbm::Transport> ControlTransport() const;
+  /**
+   * Replace the client's control transport. The old one closes once nobody
+   * uses it any more.
+   * @param next the new one, or null when the client ends
+   */
+  void SetControlTransport(std::shared_ptr<ctp::lbm::Transport> next);
+  /** Stop the thread that receives answers, if it runs. */
+  void StopZmqRecvThread();
+  /**
+   * Send a request on the control transport. Without one (the client is
+   * finalized) nothing is sent, and the request's wait fails.
+   * @param archive the request, stamped by StampRequest already: a transport
+   *  taken before that could be replaced unnoticed
+   */
+  void SendOnControlTransport(SaveTaskArchive &archive);
+  /**
    * Replace the client's control transport (zmq_transport_) with a new
    * connection to the local runtime, restarting the receive thread on it.
+   * When that fails the client keeps the old one.
    * Futures pending on the old one are dropped: the caller resends.
    * @param port the runtime port to connect to
    * @return true when connected

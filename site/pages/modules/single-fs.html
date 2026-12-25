@@ -246,6 +246,13 @@ flushed can be lost, never half-applied: rename and exchange are one record,
 and item writes cannot tear. File data that was not fsynced is not
 journaled: after a crash it may be partly present, or a size may cover
 zeros, but it never exposes bytes from before a truncate.</p>
+<p>So a file that was rewritten in place and not fsynced can come back with
+some blocks new and others old, also if it had been closed: close doesn't
+wait for a sync, and an fsync of any other file may flush part of it. No
+block is older than the file's last fsync, and none holds another file's
+bytes. POSIX allows this. A program that needs the old or the new version
+and nothing in between writes a new file, fsyncs it and renames it over the
+old one.</p>
 
 <h2 id="namespace">Namespace</h2>
 <ul>

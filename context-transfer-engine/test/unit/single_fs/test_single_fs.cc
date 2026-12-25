@@ -194,13 +194,40 @@ void DumpRuntime() {
   while (std::getline(in, line)) INFO("  runtime| " << line);
 }
 
+/** How long a phase may take until its ledger has a first new line (ms). */
+constexpr int kFirstLedgerLineMs = 120000;
+
+/**
+ * Wait until a child ledgered something, on a slow machine well after its
+ * start: a kill before that leaves nothing to verify. Ends early if the child
+ * does. (WaitForChild is no use here: it kills the child when time is up.)
+ * @param proc the child
+ * @param ledger path of its ledger
+ */
+void WaitForLedger(const ctp::SpawnedProcess &proc, const std::string &ledger) {
+  auto size = [&ledger]() -> std::uintmax_t {
+    std::error_code ec;
+    const std::uintmax_t n = fs::file_size(ledger, ec);
+    return ec ? 0 : n;
+  };
+  const std::uintmax_t before = size();
+  const auto end = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(kFirstLedgerLineMs);
+  while (size() == before && std::chrono::steady_clock::now() < end &&
+         !ctp::SystemInfo::IsProcessGone(proc.pid)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
 /**
  * Run a phase in a child process.
  * @param kill_after_ms > 0: SIGKILL the child after this long
+ * @param ledger if given, that time starts with the first line the child adds
+ *  to this file
  * @return its exit code (0 when killed as planned)
  */
 int RunPhase(const std::string &phase, const fs::path &work,
-             int kill_after_ms = 0) {
+             int kill_after_ms = 0, const std::string &ledger = "") {
   ctp::SystemInfo::Setenv(kPhaseEnv, phase, 1);
   ctp::SystemInfo::Setenv(kWorkEnv, work.string(), 1);
   const std::string log = (work / ("phase_" + phase + ".log")).string();
@@ -210,6 +237,7 @@ int RunPhase(const std::string &phase, const fs::path &work,
     ctp::SpawnedProcess proc =
         ctp::SystemInfo::SpawnProcess(SINGLE_FS_TEST_EXE, {"[single_fs_child]"}, log);
     if (!proc.valid) return -1;
+    if (!ledger.empty()) WaitForLedger(proc, ledger);
     if (ctp::SystemInfo::WaitForChild(proc, kill_after_ms, &rc)) {
       rc = rc == 0 ? -4 : rc;  // it was meant to still be running
     } else {
@@ -1795,6 +1823,17 @@ TEST_CASE("single_fs: a blank store is formatted", "[single_fs]") {
   RunPhases({"blank"});
 }
 
+/**
+ * Run the endless kill_work phase and kill it.
+ * @param work the test's storage root
+ * @param ms how long after its first fsynced file
+ * @return 0 when killed as planned
+ */
+int RunKillWork(const fs::path &work, int ms) {
+  return RunPhase("kill_work", work, ms,
+                  ctp::SystemInfo::Getenv(kLedgerEnv));
+}
+
 /** What happens to the runtime after the daemon is killed. */
 enum class RuntimeFate { kLives, kKilled, kStopped };
 
@@ -1812,7 +1851,7 @@ void RunDaemonKills(int rounds, RuntimeFate fate) {
   REQUIRE(rt->Start(work, false, "first"));
   for (int r = 0; r < rounds; ++r) {
     INFO("round " << r);
-    REQUIRE(RunPhase("kill_work", work, 1500 + 700 * r) == 0);
+    REQUIRE(RunKillWork(work, 1500 + 700 * r) == 0);
     if (fate != RuntimeFate::kLives) {
       if (fate == RuntimeFate::kKilled) {
         rt->server.Kill();  // with the daemon's puts in flight
@@ -1872,7 +1911,7 @@ void RunUpgradeKill(const std::string &point, bool in_runtime) {
   ctp::SystemInfo::Setenv("CLIO_TEST_OLD_FORMAT", "1", 1);
   auto rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, false, "old"));
-  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  REQUIRE(RunKillWork(work, 3000) == 0);
   rt->server.Kill();
   ctp::SystemInfo::Unsetenv("CLIO_TEST_OLD_FORMAT");
   {
@@ -1950,11 +1989,11 @@ int RunTwoWorkPhases(bool drop) {
   ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
   auto rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, false, "one"));
-  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  REQUIRE(RunKillWork(work, 3000) == 0);
   rt->server.Kill();
   rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, true, "two"));
-  REQUIRE(RunPhase("kill_work", work, 4000) == 0);
+  REQUIRE(RunKillWork(work, 4000) == 0);
   rt->server.Kill();
   rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, true, "verify"));

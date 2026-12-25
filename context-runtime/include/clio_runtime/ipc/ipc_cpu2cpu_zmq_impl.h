@@ -54,7 +54,9 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   task_ptr->task_id_.net_key_ = net_key;
 
   // Serialize task inputs
-  SaveTaskArchive archive(MsgType::kSerializeIn, ipc->zmq_transport_.get());
+  // Kept for as long as the archive refers to it.
+  const auto transport = ipc->ControlTransport();
+  SaveTaskArchive archive(MsgType::kSerializeIn, transport.get());
   // Advertise the ephemeral response-listener port (TCP mode) so the runtime
   // opens a dedicated dial-back connection for the response. 0 in IPC mode,
   // where the response returns over the same unix socket.
@@ -84,10 +86,7 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   }
 
   // Send via lightbeam PUSH client
-  {
-    std::lock_guard<std::mutex> lock(ipc->zmq_client_send_mutex_);
-    ipc->zmq_transport_->Send(archive, ctp::lbm::LbmContext());
-  }
+  ipc->SendOnControlTransport(archive);
 
   return future;
 #endif  // CTP_IS_HOST
@@ -275,7 +274,9 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
     ipc->pending_zmq_futures_.erase(old_net_key);
     auto it = ipc->pending_response_archives_.find(old_net_key);
     if (it != ipc->pending_response_archives_.end()) {
-      ipc->zmq_transport_->ClearRecvHandles(*(it->second));
+      if (auto old = ipc->ControlTransport()) {
+        old->ClearRecvHandles(*(it->second));
+      }
       ipc->pending_response_archives_.erase(it);
     }
   }
@@ -283,7 +284,9 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
   size_t net_key = reinterpret_cast<size_t>(task_ptr);
   task_ptr->task_id_.net_key_ = net_key;
 
-  SaveTaskArchive archive(MsgType::kSerializeIn, ipc->zmq_transport_.get());
+  // Kept for as long as the archive refers to it.
+  const auto transport = ipc->ControlTransport();
+  SaveTaskArchive archive(MsgType::kSerializeIn, transport.get());
   archive.client_port_ = ipc->GetClientResponsePort();
   archive << (*task_ptr);
 
@@ -297,10 +300,7 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
     std::lock_guard<std::mutex> lock(ipc->pending_futures_mutex_);
     ipc->pending_zmq_futures_[net_key] = {task_ptr};
   }
-  {
-    std::lock_guard<std::mutex> lock(ipc->zmq_client_send_mutex_);
-    ipc->zmq_transport_->Send(archive, ctp::lbm::LbmContext());
-  }
+  ipc->SendOnControlTransport(archive);
 #endif  // CTP_IS_HOST
 }
 
