@@ -2492,8 +2492,15 @@ class Runtime : public clio::run::Container {
    *     it (MissingErrno, MayBeElsewhere), else ENOENT
    */
   int MissingRecordErrno(int before);
+  /** @return whether a node that runs another build has opened its stores, and
+   *  with them this volume */
+  static bool OtherBuildServes() {
+    auto *ipc = CLIO_IPC;
+    return ipc->ForeignServing() != 0;
+  }
   /**
-   * Hold back what must not run before the volume's version is known.
+   * Hold back what must not run before the volume's version is known, and
+   * changes while another build serves the volume too.
    * @param method the task's method
    * @param task the task
    * @param err OUT 0: run it. Else it fails with this errno

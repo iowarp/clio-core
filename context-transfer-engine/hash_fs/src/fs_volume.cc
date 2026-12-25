@@ -444,7 +444,14 @@ clio::run::TaskResume Runtime::AwaitVolume(
       CLIO_CO_AWAIT(clio::run::yield(kCteReadyPollUs));
     }
   }
-  if (volume_ok_.load()) CLIO_CO_RETURN;
+  if (OtherBuildServes()) {
+    // Neither build can know what the other one does to a file.
+    if (TaskChanges(method, task)) err = EPROTO;
+  }
+  if (volume_ok_.load()) {
+    if (err != 0) NoteVolumeRefusal(err);
+    CLIO_CO_RETURN;
+  }
   if (volume_refused_.load()) {
     err = EPROTO;
   } else if (TaskChanges(method, task)) {
@@ -465,6 +472,13 @@ void Runtime::NoteVolumeRefusal(int err) {
   clio::run::u64 last = volume_logged_ms_.load();
   if (n > 1 && now - last < kRefusalLogMs) return;
   if (!volume_logged_ms_.compare_exchange_strong(last, now)) return;
+  if (OtherBuildServes()) {
+    HLOG(kError, "filesystem: container {} refused a change: node {} serves "
+         "this volume with another build. Stop it, install the same build on "
+         "every node and start it again ({} refusal(s) so far)",
+         container_id_, CLIO_IPC->ForeignServing() - 1, n);
+    return;
+  }
   if (err == EPROTO) {
     HLOG(kError, "filesystem: container {} refused an operation, the volume "
          "is not served by this build ({} so far)", container_id_, n);

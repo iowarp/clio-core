@@ -94,6 +94,22 @@ TEST_CASE("Protocol - what is known about the nodes", "[protocol]") {
   REQUIRE(!nodes.Foreign(9));
 }
 
+TEST_CASE("Protocol - another build that serves is remembered", "[protocol]") {
+  PeerProtocols nodes(4);
+  REQUIRE(nodes.ForeignServing() == 0);
+  nodes.Note(1, {true, true, kProtocolVersion});
+  nodes.Note(3, {true, false, kProtocolVersion + 1});  // only starting
+  REQUIRE(nodes.ForeignServing() == 0);
+  nodes.Note(3, {true, true, kProtocolVersion + 1});
+  REQUIRE(nodes.ForeignServing() == 4);  // node 3, plus one
+  nodes.Note(2, {true, true, 0});  // a build from before the number
+  REQUIRE(nodes.ForeignServing() == 3);
+  nodes.Note(2, {true, false, kProtocolVersion});  // reinstalled, starting
+  REQUIRE(nodes.ForeignServing() == 4);
+  nodes.Note(3, {true, true, kProtocolVersion});
+  REQUIRE(nodes.ForeignServing() == 0);
+}
+
 /** Write `save` as it goes over the wire and read it back into `load`. */
 static void Send(clio::run::SaveTaskArchive *save,
                  clio::run::LoadTaskArchive *load) {

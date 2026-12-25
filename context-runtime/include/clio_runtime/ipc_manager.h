@@ -1181,6 +1181,8 @@ class IpcManager {
    *         reason is logged, and this runtime must not go on
    */
   bool AgreeOnProtocol();
+  /** @return PeerProtocols::ForeignServing() */
+  u64 ForeignServing() const { return protocols_.ForeignServing(); }
   /** @return whether `node_id` is known to run another protocol number */
   bool ForeignProtocol(u64 node_id) const {
     return protocols_.Foreign(node_id);

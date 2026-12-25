@@ -69,8 +69,9 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
   CLIO_TASK_BODY_BEGIN
   const clio::run::u64 mt_t0 = MethodClockUs();
   clio::run::u64 mt_t1 = 0;
-  // Before the volume's version is known (fs_volume.cc): no changes.
-  if (!volume_ok_.load(std::memory_order_acquire)) {
+  // Before the volume's version is known, or while another build serves the
+  // volume too (fs_volume.cc): no changes.
+  if (!volume_ok_.load(std::memory_order_acquire) || OtherBuildServes()) {
     int err = 0;
     CLIO_CO_AWAIT(AwaitVolume(method, task_ptr, err));
     if (err != 0) {

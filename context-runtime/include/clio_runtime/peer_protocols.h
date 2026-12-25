@@ -107,6 +107,7 @@ class PeerProtocols {
     if (node >= nodes_) return false;
     const u64 word = kKnown | (peer.serving ? kServing : 0) | peer.number;
     const u64 had = peers_[node].exchange(word, std::memory_order_acq_rel);
+    if (had != word) FindForeignServing();
     return had != word && peer.number != OwnProtocol();
   }
 
@@ -123,8 +124,28 @@ class PeerProtocols {
     return peer.known && peer.number != OwnProtocol();
   }
 
+  /**
+   * Whether a node on another number has opened its stores. It stays that way
+   * until that node answers with this one's number: one that went silent may
+   * still be running, cut off, and changing files.
+   * @return the lowest such node + 1, or 0
+   */
+  u64 ForeignServing() const {
+    return foreign_serving_.load(std::memory_order_acquire);
+  }
+
  private:
+  /** Update what ForeignServing() returns (the writing thread only). */
+  void FindForeignServing() {
+    u64 found = 0;
+    for (u64 n = 0; n < nodes_ && found == 0; ++n) {
+      if (Foreign(n) && Get(n).serving) found = n + 1;
+    }
+    foreign_serving_.store(found, std::memory_order_release);
+  }
+
   static constexpr u64 kKnown = 1ull << 63, kServing = 1ull << 62;
+  std::atomic<u64> foreign_serving_{0};  ///< see ForeignServing()
   size_t nodes_;
   std::unique_ptr<std::atomic<u64>[]> peers_;
 };
