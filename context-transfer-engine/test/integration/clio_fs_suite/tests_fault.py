@@ -1301,7 +1301,9 @@ def t_append_home_restart(ctx):
 
 def _await_log(ctx, host, pattern, after, timeout):
   """Wait until `host`'s runtime log has a line matching `pattern` past byte
-  offset `after`. Returns True if it appeared within `timeout` seconds."""
+  offset `after`. Returns True if it appeared within `timeout` seconds. Before
+  it says no it looks on `host` itself: elsewhere the newest lines may not be
+  visible yet (NFS)."""
   path = ctx.cl.log_path(host, 'runtime')
   rx = re.compile(pattern)
   t0 = time.time()
@@ -1314,7 +1316,7 @@ def _await_log(ctx, host, pattern, after, timeout):
     except OSError:
       pass
     time.sleep(1)
-  return False
+  return rx.search(sh(host, f'tail -c +{after + 1} {path}')[1]) is not None
 
 
 def _log_size(ctx, host):
