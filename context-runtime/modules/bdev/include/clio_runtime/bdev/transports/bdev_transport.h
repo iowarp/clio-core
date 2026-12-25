@@ -38,6 +38,9 @@
 #include <clio_runtime/bdev/bdev_alloc_log.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <vector>
 #include <memory>
 #include <string>
@@ -148,6 +151,14 @@ class BdevTransport {
    */
   void ReleaseHeld(int worker_id, const std::vector<Block>& blocks) {
     FreeBlocks(worker_id, blocks);
+    // Test hook (#1741): between the two steps the space counts twice.
+    static const int pause_ms = [] {
+      const char* e = std::getenv("CLIO_TEST_RELEASE_PAUSE_MS");
+      return e == nullptr ? 0 : std::atoi(e);
+    }();
+    if (pause_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+    }
     held_bytes_.fetch_sub(SumSpace(blocks), std::memory_order_relaxed);
   }
 

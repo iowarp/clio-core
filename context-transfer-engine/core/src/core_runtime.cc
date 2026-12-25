@@ -238,6 +238,19 @@ clio::run::u64 TestReplicaWritePauseMs(const std::string &blob_name) {
   }
   return std::strtoull(spec.c_str() + colon + 1, nullptr, 10);
 }
+constexpr double kSpaceHoldPollUs = 200.0;  ///< poll while SpaceHeld()
+/**
+ * Test hook (#1741): CLIO_TEST_SPACE_PAUSE_MS holds every allocation and free
+ * that long after the bdev did it and before the target's count includes it.
+ * @return the pause in us (0: none)
+ */
+double TestSpacePauseUs() {
+  static const double us = [] {
+    const char *e = std::getenv("CLIO_TEST_SPACE_PAUSE_MS");
+    return e == nullptr ? 0.0 : std::atof(e) * 1000.0;
+  }();
+  return us;
+}
 /**
  * How long a metadata snapshot goes on without getting any further blob's
  * write token before it is abandoned (#1673). Live holders under load were
@@ -2072,10 +2085,11 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           // while GetStats was in flight, so remaining_size predates it.
           // Writing it back erased an eviction's freed bytes and failed the
           // put that evicted for room (cte_evict_trigger under ubsan). Keep
-          // the incremental figure; the next period resyncs.
-          if (target_info->space_epoch_ == epoch_before) {
-            target_info->remaining_space_ = remaining_size;
-          }
+          // the incremental figure; the next period resyncs, at the latest
+          // SyncOverdueSpace.
+          // The same while one is open (#1741): the bdev may have done it
+          // already, and it would then be booked a second time.
+          StoreSpace(*target_info, epoch_before, remaining_size);
           // The device's capacity can change (a safe_bdev member added,
           // lost or replaced); df and the dashboard follow within a period.
           if (total_size != 0) target_info->max_capacity_ = total_size;
@@ -2111,6 +2125,8 @@ clio::run::TaskResume Runtime::StatTargets(clio::run::shared_ptr<StatTargetsTask
           }
         }
       }
+
+      CLIO_CO_AWAIT(SyncOverdueSpace(target_id));
 
       // Evacuation Check (Cordon & Drain)
       // Per policy:
@@ -11027,6 +11043,10 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     bool alloc_success = false;
     const auto pext_a0 = pext_now();
     pext.copy += pext_us(pext_c0, pext_a0);
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
+    SpaceOp space_op(this, selected_target_id);
     CLIO_CO_AWAIT(AllocateFromTarget(target_info_copy, req,
                                      ReserveOf(target_info_copy), out_blocks,
                                      alloc_success));
@@ -11071,7 +11091,10 @@ clio::run::TaskResume Runtime::ExtendBlob(BlobInfo &blob_info, clio::run::u64 of
     // Debit the CANONICAL target's remaining_space_ by the physical bytes taken
     // (mirror of FreeAllBlobBlocks' capacity_ credit).
     const auto pext_d0 = pext_now();
-    DebitTarget(selected_target_id, out_blocks);
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
+    space_op.Debit(out_blocks);
     pext.debit += pext_us(pext_d0, pext_now());
   }
 
@@ -11574,18 +11597,15 @@ clio::run::TaskResume Runtime::ResizeBlob(BlobInfo &blob_info, clio::run::u64 ne
            blob_info.blob_name_.str(), new_size, layout);
     }
     clio::run::u32 free_result = 0;
-    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
-    if (free_result == 0) {
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      TargetInfo *target_info = registered_targets_.find(pool_id);
-      if (target_info != nullptr) {
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
-            .fetch_add(Footprint(*target_info, blocks),
-                       std::memory_order_relaxed);
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->space_epoch_)
-            .fetch_add(1, std::memory_order_relaxed);
-      }
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
     }
+    SpaceOp space_op(this, pool_id);
+    CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
+    if (free_result == 0) space_op.Credit(blocks);
   }
   if (kill_hook) KillAfterFree(blob_info.blob_name_.str());
   error_code = 0;
@@ -12195,27 +12215,18 @@ clio::run::TaskResume Runtime::FreeBlocksByPool(const PoolBlocks &plan) {
            "(plan)", layout);
     }
     clio::run::u32 free_result = 0;
+    while (SpaceHeld()) {
+      CLIO_CO_AWAIT(clio::run::yield(kSpaceHoldPollUs));
+    }
+    SpaceOp space_op(this, pool_id);
     CLIO_CO_AWAIT(DropBlocks(pool_id, target_query, blocks, free_result));
+    if (const double pause_us = TestSpacePauseUs(); pause_us > 0) {
+      CLIO_CO_AWAIT(clio::run::yield(pause_us));
+    }
     if (free_result != 0) {
       HLOG(kWarning, "Failed to free blocks from pool {}", pool_id.major_);
     } else {
-      // Successfully freed blocks - credit target's remaining_space_.
-      // Shared READ lock only: registered_targets_ is structurally
-      // stationary on the data path; the counter is bumped lock-free
-      // via ctp::ipc::atomic_ref (no exclusive lock for an integer add).
-      clio::run::ScopedCoRwReadLock read_lock(target_lock_);
-      TargetInfo *target_info = registered_targets_.find(pool_id);
-      if (target_info != nullptr) {
-        const clio::run::u64 bytes_freed = Footprint(*target_info, blocks);
-        clio::run::u64 now =
-            ctp::ipc::atomic_ref<clio::run::u64>(target_info->remaining_space_)
-                .fetch_add(bytes_freed, std::memory_order_relaxed) +
-            bytes_freed;
-        ctp::ipc::atomic_ref<clio::run::u64>(target_info->space_epoch_)
-            .fetch_add(1, std::memory_order_relaxed);
-        HLOG(kDebug, "Updated target {} remaining_space_ by +{} bytes (now {})",
-             pool_id.major_, bytes_freed, now);
-      }
+      space_op.Credit(blocks);
     }
   }
 
