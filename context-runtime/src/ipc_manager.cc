@@ -390,9 +390,9 @@ bool IpcManager::ClientInit() {
       std::string ipc_path =
           ctp::SystemInfo::GetMemfdPath("clio_" + std::to_string(port) + ".ipc");
       try {
-        zmq_transport_ = ctp::lbm::TransportFactory::Get(
+        SetControlTransport(ctp::lbm::TransportFactory::Get(
             ipc_path, ctp::lbm::TransportType::kSocket,
-            ctp::lbm::TransportMode::kClient, "ipc", 0);
+            ctp::lbm::TransportMode::kClient, "ipc", 0));
         HLOG(kInfo, "IpcManager: IPC transport connected to {}", ipc_path);
       } catch (const std::exception &e) {
         HLOG(kError,
@@ -403,9 +403,9 @@ bool IpcManager::ClientInit() {
     } else {
       // TCP mode: ZMQ DEALER transport
       try {
-        zmq_transport_ = ctp::lbm::TransportFactory::Get(
+        SetControlTransport(ctp::lbm::TransportFactory::Get(
             config->GetServerAddr(), ctp::lbm::TransportType::kZeroMq,
-            ctp::lbm::TransportMode::kClient, "tcp", port + 3);
+            ctp::lbm::TransportMode::kClient, "tcp", port + 3));
         HLOG(kInfo, "IpcManager: DEALER transport connected to port {}",
              port + 3);
       } catch (const std::exception &e) {
@@ -478,7 +478,7 @@ bool IpcManager::ClientInit() {
     HLOG(kError, "Client initialization failed. Exiting.");
     zmq_recv_running_.store(false);
     if (zmq_recv_thread_.joinable()) zmq_recv_thread_.join();
-    zmq_transport_.reset();
+    SetControlTransport(nullptr);
     return false;
   }
 
@@ -845,13 +845,7 @@ void IpcManager::ClientFinalize() {
     }
   }
 
-  // Stop recv thread
-  if (zmq_recv_running_.load()) {
-    zmq_recv_running_.store(false);
-    if (zmq_recv_thread_.joinable()) {
-      zmq_recv_thread_.join();
-    }
-  }
+  StopZmqRecvThread();
 
   // Stop the SHM response recv thread and tear down the response ring. Join
   // BEFORE Shutdown so the thread cannot touch a detached segment.
@@ -881,7 +875,7 @@ void IpcManager::ClientFinalize() {
   // it cleanly (no leak on POSIX, where teardown is well-behaved).
   client_response_listener_.reset();
   ClearClientPool();
-  zmq_transport_.reset();
+  SetControlTransport(nullptr);
 
   // Clients must not destroy SHARED resources (the runtime's segments), but
   // they should remove their OWN memfd-dir entries (per-thread MPSC receive
@@ -4658,9 +4652,35 @@ bool IpcManager::GetIsClientThread() const {
 // Client Retry / Reconnect Methods
 //==============================================================================
 
+std::shared_ptr<ctp::lbm::Transport> IpcManager::ControlTransport() const {
+  std::lock_guard<std::mutex> lock(zmq_transport_mutex_);
+  return zmq_transport_;
+}
+
+void IpcManager::SetControlTransport(
+    std::shared_ptr<ctp::lbm::Transport> next) {
+  {
+    std::lock_guard<std::mutex> lock(zmq_transport_mutex_);
+    zmq_transport_.swap(next);
+  }
+  // `next` is the old one now. It is closed here, without the lock, unless
+  // another thread still uses it.
+}
+
+void IpcManager::StopZmqRecvThread() {
+  if (!zmq_recv_running_.exchange(false)) return;
+  if (zmq_recv_thread_.joinable()) zmq_recv_thread_.join();
+}
+
+void IpcManager::SendOnControlTransport(SaveTaskArchive &archive) {
+  std::lock_guard<std::mutex> lock(zmq_client_send_mutex_);
+  const auto transport = ControlTransport();
+  if (transport) transport->Send(archive, ctp::lbm::LbmContext());
+}
+
 bool IpcManager::IsServerAlive() const {
-  std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
-  if (!zmq_transport_) return false;
+  const auto transport = ControlTransport();
+  if (!transport) return false;
   ctp::lbm::LbmContext ctx;
   if (ipc_mode_ == IpcMode::kShm) {
     // A new runtime may answer on the port already; this client's shared
@@ -4671,7 +4691,7 @@ bool IpcManager::IsServerAlive() const {
     }
     ctx.server_pid_ = static_cast<int>(runtime_pid_);
   }
-  return zmq_transport_->IsServerAlive(ctx);
+  return transport->IsServerAlive(ctx);
 }
 
 bool IpcManager::ReattachShm() {
@@ -4745,18 +4765,8 @@ void IpcManager::ForgetStaleClientRing(u32 pid, u64 ring_id) {
 }
 
 bool IpcManager::RebuildControlTransport(u32 port) {
-  if (zmq_recv_running_.load()) {
-    zmq_recv_running_.store(false);
-    if (zmq_recv_thread_.joinable()) zmq_recv_thread_.join();
-  }
-  {
-    std::lock_guard<std::mutex> send_lock(zmq_client_send_mutex_);
-    std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
-    zmq_transport_.reset();
-  }
-  // The waiting tasks stay registered (their futures own them), and answers
-  // that did arrive stay parked: another thread may be about to take one
-  // (#1706). Each waiter sends its own task again (ConnectionLostSince).
+  // Connect before the old one goes: other threads send and drop answers all
+  // the while, and must always find one (#1749).
   ctp::lbm::TransportPtr fresh;
   try {
     if (ControlUsesSocket(ipc_mode_)) {
@@ -4778,11 +4788,11 @@ bool IpcManager::RebuildControlTransport(u32 port) {
          port, e.what());
     return false;
   }
-  {
-    std::lock_guard<std::mutex> send_lock(zmq_client_send_mutex_);
-    std::lock_guard<std::mutex> swap_lock(zmq_transport_swap_mutex_);
-    zmq_transport_ = std::move(fresh);
-  }
+  StopZmqRecvThread();
+  // The waiting tasks stay registered (their futures own them), and answers
+  // that did arrive stay parked: another thread may be about to take one
+  // (#1706). Each waiter sends its own task again (ConnectionLostSince).
+  SetControlTransport(std::move(fresh));
   zmq_recv_running_.store(true);
   zmq_recv_thread_ = std::thread([this]() { RecvZmqClientThread(); });
   return true;
@@ -4861,16 +4871,19 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
   auto *config = CLIO_CONFIG_MANAGER;
   u32 port = config->GetPort();
 
-  // Stop recv thread
-  if (zmq_recv_running_.load()) {
-    zmq_recv_running_.store(false);
-    if (zmq_recv_thread_.joinable()) {
-      zmq_recv_thread_.join();
-    }
+  // Connect first, as RebuildControlTransport does (#1749).
+  ctp::lbm::TransportPtr fresh;
+  try {
+    fresh = ctp::lbm::TransportFactory::Get(
+        new_addr, ctp::lbm::TransportType::kZeroMq,
+        ctp::lbm::TransportMode::kClient, "tcp", port + 3);
+  } catch (const std::exception &e) {
+    HLOG(kError, "ReconnectToNewHost: Transport to {} failed: {}",
+         new_addr, e.what());
+    return false;
   }
 
-  // Destroy old transport
-  zmq_transport_.reset();
+  StopZmqRecvThread();
 
   // Clear orphaned pending state
   {
@@ -4889,16 +4902,7 @@ bool IpcManager::ReconnectToNewHost(const std::string &new_addr) {
   metadata_allocator_ = nullptr;
   runtime_pid_ = 0;
 
-  // Create new ZMQ DEALER transport
-  try {
-    zmq_transport_ = ctp::lbm::TransportFactory::Get(
-        new_addr, ctp::lbm::TransportType::kZeroMq,
-        ctp::lbm::TransportMode::kClient, "tcp", port + 3);
-  } catch (const std::exception &e) {
-    HLOG(kError, "ReconnectToNewHost: Transport to {} failed: {}",
-         new_addr, e.what());
-    return false;
-  }
+  SetControlTransport(std::move(fresh));
 
   // Restart recv thread
   zmq_recv_running_.store(true);
@@ -5122,9 +5126,11 @@ void IpcManager::RecvZmqClientThread() {
   // native zmq_poll, or poll() on the unix socket) rather than the
   // EventManager, because ZMQ_FD cannot be registered with WSAEventSelect on
   // Windows.
+  // Kept until this thread ends, also when it is replaced.
+  const auto control = ControlTransport();
   ctp::lbm::Transport *recv_transport = client_response_listener_
                                             ? client_response_listener_.get()
-                                            : zmq_transport_.get();
+                                            : control.get();
   if (!recv_transport) {
     HLOG(kError, "RecvZmqClientThread: No response transport");
     return;
@@ -5745,7 +5751,9 @@ void IpcManager::CleanupResponseArchive(size_t net_key) {
     // (non-malloc) buffer, so a blanket free corrupts the heap. The consumed
     // path adopts SHM payloads into the task (TASK_DATA_OWNER); only a truly
     // dropped-before-Recv SHM future leaks its payload, which is rare and bounded.
-    zmq_transport_->ClearRecvHandles(*(it->second));
+    if (const auto transport = ControlTransport()) {
+      transport->ClearRecvHandles(*(it->second));
+    }
     pending_response_archives_.erase(it);
   }
 }
