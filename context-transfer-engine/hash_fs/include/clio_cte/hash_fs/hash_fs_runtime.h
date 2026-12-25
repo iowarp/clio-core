@@ -2113,7 +2113,7 @@ class Runtime : public clio::run::Container {
   /**
    * Test hook: whether the file named by CLIO_TEST_STANDIN_FILE names this
    * point. Unset: one cached getenv.
-   * @param point "row", "split", "repair", "size" or "rmdir"
+   * @param point "row", "split" or "size"
    */
   static bool TestPoint(const char *point);
   /**

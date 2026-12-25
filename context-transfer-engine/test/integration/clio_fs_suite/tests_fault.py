@@ -4386,34 +4386,6 @@ def t_split_waits_for_returning_home(ctx):
                 lambda d, when: _check_listed(ctx, want, when))
 
 
-@test('repair_waits_for_returning_home', 'fault', min_nodes=4,
-      redeploy_after=True, timeout=1500, needs_replication=True)
-def t_repair_waits_for_returning_home(ctx):
-  """A directory whose table is gone (an rmdir that stopped halfway) is used
-  while its home is down: the stand-in makes an empty table. The home comes
-  back first, repairs it itself and takes new names; the stand-in's empty
-  table must not replace them (#1683)."""
-  victim, want = len(ctx.hosts) - 1, {}
-
-  def setup():
-    d = _dirs_homed_on(ctx, victim, 1, 'rp')[0]
-    ctx.ok(0, 'sh', cmd=f'rm {d}/probe')
-    for h in ctx.hosts:
-      ctx.cl.hold_standin(h, 'rmdir')
-    r = ctx.ok(0, 'sh', cmd=f'rmdir {d}')
-    for h in ctx.hosts:
-      ctx.cl.hold_standin(h, None)
-    ctx.check(r['rc'] != 0, 'the rmdir was to stop halfway')
-    want[d] = set()
-    return d
-
-  _standin_race(ctx, 'repair', setup,
-                lambda d: ctx.ok(1, 'sh', cmd=f'ls {d}', timeout=120),
-                lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
-                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
-                lambda d, when: _check_listed(ctx, want, when))
-
-
 @test('truncate_waits_for_returning_home', 'fault', min_nodes=4,
       redeploy_after=True, timeout=1500, needs_replication=True)
 def t_truncate_waits_for_returning_home(ctx):

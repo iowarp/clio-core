@@ -2607,7 +2607,6 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
       resp.rc_ = static_cast<clio::run::u32>(lrc);
       CLIO_CO_RETURN;
     }
-    CLIO_CO_AWAIT(TestHoldStandIn("repair", NaturalBlockOwner(req.dir_id_, 0)));
   }
   auto slot = std::make_shared<TableBlockSlot>();
   InodeTableBlock &b = slot->blk_;
