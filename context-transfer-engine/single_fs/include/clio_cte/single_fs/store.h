@@ -381,6 +381,78 @@ class Store {
    */
   clio::cte::core::Client *Core() { return &core_; }
 
+  // ---- stores with one data tag per file (kLayoutTagPerFile) ----
+
+  /** A file with a data tag of its own. */
+  struct OldFile {
+    u64 ino = 0;
+    clio::cte::core::TagId tag;
+  };
+  /** One page in its file's own tag. */
+  struct OldPage {
+    clio::cte::core::TagId tag;
+    u64 ino = 0;
+    u64 page = 0;
+  };
+  /**
+   * List the files that have a data tag of their own.
+   * @param out receives them, by ascending inode number
+   * @return 0 or EIO
+   */
+  int ListOldData(std::vector<OldFile> *out);
+  /**
+   * List the pages in a file's own tag.
+   * @param file the file
+   * @param out receives the pages (appended)
+   * @return 0, or EIO (also for a blob that is not a page)
+   */
+  int ListOldPages(const OldFile &file, std::vector<OldPage> *out);
+  /**
+   * Read every page once and count those that can't be read, e.g. because a
+   * device of the store is missing.
+   * @param files the files to look at
+   * @param bad receives the number of such pages
+   * @param first receives one of them
+   * @return 0 or EIO
+   */
+  int CountBadPages(const std::vector<OldFile> &files, u64 *bad,
+                    OldPage *first);
+  /**
+   * Delete the copies in the shared tag of pages that still have their old one
+   * and can be read there: what an unfinished batch left. Syncs the deletes.
+   * @param files the files not converted yet
+   * @param dropped receives the number of copies deleted
+   * @return 0 or an errno
+   */
+  int DropPageCopies(const std::vector<OldFile> &files, u64 *dropped);
+  /**
+   * Copy a page from its file's own tag to the shared one, not synced.
+   * @param p the page
+   * @param bytes receives how many bytes it stores
+   * @return 0 or an errno
+   */
+  int CopyOldPage(const OldPage &p, u64 *bytes);
+  /**
+   * Delete pages from their files' own tags. Their copies must be synced.
+   * @param pages the pages
+   * @return 0 or an errno
+   */
+  int DeleteOldPages(const std::vector<OldPage> &pages);
+  /**
+   * Delete a file's own data tag, after its pages. By name: a crash inside an
+   * earlier delete can leave a name whose tag no longer knows it, and deleting
+   * by id would leave that name behind, pointing to nothing.
+   * @param ino the file's inode number
+   * @return 0 or an errno
+   */
+  int DeleteOldTag(u64 ino);
+  /**
+   * Ask the core how much it can still store.
+   * @param bytes receives it
+   * @return 0 or EIO
+   */
+  int FreeBytes(u64 *bytes);
+
  private:
   /**
    * Read a blob whole.
