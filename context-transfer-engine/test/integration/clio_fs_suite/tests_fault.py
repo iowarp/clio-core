@@ -2095,11 +2095,13 @@ def t_root_survives_lost_store(ctx):
     ctx.call(0, 'makedirs', path=ctx.dir)
 
 
-def _cut_off_and_heal(ctx, h):
+def _cut_off_and_heal(ctx, h, cuts=None):
   """Node h and half of its peers cannot reach each other until they hold
-  each other dead; then they can again. Return the peers' numbers."""
+  each other dead; then they can again. Return the peers' numbers. (A node
+  acts on having been held dead only once half of its peers tell it so.)"""
   cl, n = ctx.cl, len(ctx.hosts)
-  cuts = list(range(2, 2 + n // 2))  # half of the peers: they fail it over
+  # Half of the peers: they fail it over.
+  cuts = list(range(2, 2 + n // 2)) if cuts is None else cuts
   logs = {c: _log_size(ctx, ctx.hosts[c]) for c in cuts}
   cl.partition(ctx.hosts[h], cuts)
   for c in cuts:
@@ -2316,18 +2318,37 @@ def t_fsync_while_inodes_reload(ctx):
                        f'bytes (name, size, fsynced): {short[:5]}')
 
 
+def _held_dead_and_back(ctx, v):
+  """Half of the last node `v`'s peers, its stand-in among them, hold it dead
+  though it runs, then hear from it again; returns once `v` has been told and
+  has dropped what it holds as a home."""
+  vh = ctx.hosts[v]
+  mark = _log_size(ctx, vh)
+  _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) // 2)))
+  # The home looks for the notice when it next loads a directory block.
+  told, t0 = False, time.time()
+  while not told and time.time() - t0 < 120:
+    ctx.call(v, 'sh', cmd=f'ls {ctx.p("none")}_{int(time.time())}')
+    told = _await_log(ctx, vh, r'a peer held this node dead \(rejoin '
+                               r'notice\)', mark, 2)
+  ctx.check(told, f'node{v} was not told that it had been held dead')
+  with open(ctx.cl.log_path(vh, 'runtime'), 'rb') as f:
+    f.seek(mark)
+    ctx.note(re.search(r'dropped \d+ home [^\x1b\n]*', f.read().decode(
+        errors='replace'))[0])
+
+
 @test('truncate_over_false_death', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_truncate_over_false_death(ctx):
   """#1742: a truncate (by path, no open handle) is under way at the file's
-  home while that node is held dead by another, though it runs, and returns.
-  The home then reloads what it holds. The truncate, and an fsync after it,
-  succeed; so when the home really goes down, its stand-in must show the new
-  size, not the one before the truncate."""
+  home while half of that node's peers hold it dead, though it runs, and it
+  returns. The home then reloads what it holds. The truncate, and an fsync
+  after it, succeed; so when the home really goes down, its stand-in must
+  show the new size, not the one before the truncate."""
   n, old = len(ctx.hosts), 3 * MiB
   v = n - 1
-  peer = 0 if n == 3 else 1  # holds v dead; not the only one v can reach
-  vh, ph = ctx.hosts[v], ctx.hosts[peer]
+  vh = ctx.hosts[v]
   files = [p for _, p in _files_homed_on(ctx, v, want=2)][:2]
   want = dict(zip(files, (4096, 5 * MiB)))  # one shrinks, one grows
   for p in files:
@@ -2335,7 +2356,6 @@ def t_truncate_over_false_death(ctx):
   time.sleep(3)  # their handles are closed at the home
   done = f'{ctx.cl.local_root}/truncated'
   ctx.ok(v, 'sh', cmd=f'rm -f {done}.*')
-  marks = {h: _log_size(ctx, h) for h in (vh, ph)}
   ctx.cl.hold_creates(vh, 'resized')
   try:
     for k, (p, size) in enumerate(want.items()):
@@ -2349,27 +2369,8 @@ def t_truncate_over_false_death(ctx):
     time.sleep(3)
     early = ctx.ok(v, 'sh', cmd=f'ls {done}.*')
     ctx.check(early['rc'] != 0, f'a truncate was not held: {early}')
-    ctx.cl.partition(ph, [v])
-    ctx.cl.partition(vh, [peer])
-    dead = _await_log(ctx, ph, rf'Node {v} \(.*marked as DEAD', marks[ph],
-                      120)
-    ctx.cl.heal(ph)
-    ctx.cl.heal(vh)
-    ctx.check(dead, f'node{peer} never declared node{v} dead in 120 s')
-    # The home looks for the notice when it next loads a directory block.
-    told, t0 = False, time.time()
-    while not told and time.time() - t0 < 120:
-      ctx.call(v, 'sh', cmd=f'mkdir -p {ctx.p("tr")}_{int(time.time())}')
-      told = _await_log(ctx, vh, r'a peer held this node dead \(rejoin '
-                                 r'notice\)', marks[vh], 2)
-    ctx.check(told, f'node{v} was not told that it had been held dead')
-    with open(ctx.cl.log_path(vh, 'runtime'), 'rb') as f:
-      f.seek(marks[vh])
-      ctx.note(re.search(r'dropped \d+ home [^\x1b\n]*', f.read().decode(
-          errors='replace'))[0])
+    _held_dead_and_back(ctx, v)
   finally:
-    ctx.cl.heal(ph)
-    ctx.cl.heal(vh)
     ctx.cl.hold_creates(vh, None)
   for k, p in enumerate(files):
     rc = _sh_until(ctx, v, f'cat {done}.{k}', f'truncate of {p}')
@@ -2378,7 +2379,7 @@ def t_truncate_over_false_death(ctx):
   home = {p: ctx.ok(v, 'stat', path=p)['size'] for p in files}
   _take_down(ctx, v)
   time.sleep(45)  # declared dead; its stand-in serves these files
-  got = {p: int(_sh_until(ctx, peer, f'stat -c %s {p}', 'stat')) for p in files}
+  got = {p: int(_sh_until(ctx, 0, f'stat -c %s {p}', 'stat')) for p in files}
   sizes = [(old, want[p], home[p], got[p]) for p in files]
   ctx.note(f'sizes (before, truncated to, at the home, at its stand-in): '
            f'{sizes}')
