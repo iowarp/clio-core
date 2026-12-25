@@ -340,8 +340,11 @@ clio::run::TaskResume Runtime::ReplicateOne(
     Context put_ctx = context;
     put_ctx.replica_ = replica_idx;
     put_ctx.transform_flags_ = get_task->context_.transform_flags_;
+    // The last piece ends the copy: a longer one loses its old end (#1736).
+    const clio::run::u32 flags =
+        off + len == total ? clio::cte::core::kCtePutReplace : 0u;
     auto put_task = cte->AsyncPutBlob(tag_id, blob_name, off, len, buf_ptr,
-                                      put_score, put_ctx, 0u,
+                                      put_score, put_ctx, flags,
                                       clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(put_task);
     CLIO_IPC->FreeBuffer(buf);
@@ -529,6 +532,8 @@ clio::run::TaskResume Runtime::PutBlobLocal(
       // core on this same task object).
       const bool is_append =
           (task->flags_ & clio::cte::core::kCtePutAppend) != 0;
+      const clio::run::u32 replace =
+          task->flags_ & clio::cte::core::kCtePutReplace;
       for (size_t ri = 0; ri < regions.size(); ++ri) {
         const clio::run::u64 rep_off =
             is_append ? task->offset_ : regions[ri].blob_off_;
@@ -537,7 +542,8 @@ clio::run::TaskResume Runtime::PutBlobLocal(
         auto put = cte->AsyncPutBlob(task->tag_id_, blob_name,
                                      rep_off, regions[ri].size_,
                                      regions[ri].data_,
-                                     config_.replica_score_, rep_ctx, 0u,
+                                     config_.replica_score_, rep_ctx,
+                                     ri == 0 ? replace : 0u,
                                      clio::run::PoolQuery::Local());
         CLIO_CO_AWAIT(put);
         if (put->GetReturnCode() != 0) {

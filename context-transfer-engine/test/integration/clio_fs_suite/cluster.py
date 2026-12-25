@@ -508,17 +508,22 @@ class Cluster:
       # covers losing a node (and the device it sat on), so a local
       # persistent replica on top (num_replicas) only doubled every byte
       # again (#1460). CLIO_NUM_REPLICAS overrides it (measurements).
-      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS', '0'))
+      # 'local' is that replica alone, copied periodically (the module's
+      # default period).
+      only_local = self.replication == 'local'
+      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS',
+                                          '1' if only_local else '0'))
+      period_ms = self.replicate_period_ms or (50 if only_local else 0)
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'
                '    pool_id: "561.0"\n'
                '    next_pool_id: "512.0"\n'
                f'    num_replicas: {local_replicas}\n'
-               f'    replicate_period_ms: {self.replicate_period_ms}\n'
+               f'    replicate_period_ms: {period_ms}\n'
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
-               '    remote_copies: 1\n'
+               f'    remote_copies: {0 if only_local else 1}\n'
                f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
       fs_next = '561.0'
     targets = (f'    targets:\n'
