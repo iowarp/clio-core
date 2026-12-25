@@ -1406,6 +1406,9 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     // answer (kUnverified), and never as the base of a change.
     // Nor is "/" created anew before all of them said they have none.
     const bool root_read = root && !change && *found;
+    // Also before asking: a node that was down then was not asked, even if it
+    // is up by the time the others have answered.
+    const bool all_asked = AllNodesUp();
     // One that is missing is looked for again, so each try can be short.
     const clio::run::u64 limit_ms =
         root_read || (root && !*found) ? kRootRecordWaitMs : kPeerAnswerWaitMs;
@@ -1421,7 +1424,7 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     // The home of "/" always had its record, unless the volume is new: it lost
     // its store even if it does not know (#1745).
     const bool root_lost = root && InodeHome(packed) == container_id_ &&
-                           !AllNodesUp();
+                           (!all_asked || !AllNodesUp());
     if (!theirs.empty() && !*found &&
         (root_lost || MissingRecordErrno(before) != ENOENT)) {
       // This store may have been lost, and a node is down. What another node
