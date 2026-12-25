@@ -1635,7 +1635,7 @@ def t_handoff_successor_restart(ctx):
                        f'e.g. {stale[:2]}')
 
 
-@test('restart_with_slow_handback_peers', 'fault', min_nodes=4,
+@test('restart_with_slow_handback_peers', 'fault', min_nodes=3,
       redeploy_after=True, timeout=1200,
       needs_replication=True)
 def t_restart_slow_handback_peers(ctx):
@@ -1658,8 +1658,11 @@ def t_restart_slow_handback_peers(ctx):
                  (v + 1) % n != 0), None)
 
   root, pick = None, None
-  for k in range(4096):  # 4 nodes: about one name in 300 will do
-    cand = ctx.p(f'fz{k}')
+  # In "/": the test's own directory has an owner too. Names that will do: one
+  # in some thousand with 3 nodes, one in 100 with 5; with 4 none, as the owner
+  # of "/" is in every pair.
+  for k in range(1 << 15):
+    cand = f'{ctx.cl.mnt}/slow_handback_{k}'
     pick = pick_for(cand)
     if pick is not None:
       root = cand
