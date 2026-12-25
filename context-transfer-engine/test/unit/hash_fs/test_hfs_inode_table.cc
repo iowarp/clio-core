@@ -906,4 +906,21 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
                                   &writer, &fresh));
 }
 
+TEST_CASE("split_replaces_only_older", "[fs][table]") {
+  InodeTableBlock there;
+  there.dir_ = 7;
+  there.index_ = 1;
+  there.version_ = 10;
+  there.rows_["a"] = InodeRow();
+  InodeTableBlock late = there;
+  REQUIRE(MayReplaceBlock(there, late));  // sent twice
+  late.rows_["b"] = InodeRow();
+  // Both sides of a cut split the block: same version, other names (#1768).
+  REQUIRE_FALSE(MayReplaceBlock(there, late));
+  late.version_ = 9;
+  REQUIRE_FALSE(MayReplaceBlock(there, late));
+  late.version_ = 11;
+  REQUIRE(MayReplaceBlock(there, late));
+}
+
 SIMPLE_TEST_MAIN()
