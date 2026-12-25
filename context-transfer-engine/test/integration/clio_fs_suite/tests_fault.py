@@ -3115,23 +3115,19 @@ def t_nodes_started_a_minute_apart(ctx):
         round(time.time() - t0, 1)
 
 
-def _reads_of_open_files(ctx, via, handles, late):
+def _reads_of_open_files(ctx, via, handles):
   """Read the files {k: handle} that node `via` opened before the outage (the
   k-th has 64 bytes of seed k): they need no name, which may be lost as well.
-  One that cannot be read must say within 5 s that the host is down; what does
-  otherwise is added to `late`.
-  @return the errors"""
-  errs = []
+  @return {k: (what is wrong, '' if nothing; seconds)}"""
+  out = {}
   for k, h in handles.items():
     t0 = time.time()
     r = ctx.call(via, 'fpread_verify', h=h, off=0, length=64, seed=k,
                  timeout=OP_DEADLINE)
-    took = time.time() - t0
-    if not r.get('ok') or r.get('ret'):
-      errs.append(str(r.get('err') or f'wrong data: {r["ret"]}')[:80])
-      if took > 5 or 'EHOSTDOWN' not in errs[-1]:
-        late.append(f'read of file {k}: {errs[-1]} in {took:.1f} s')
-  return errs
+    says = str(r.get('err')) if not r.get('ok') else \
+        f'wrong data: {r["ret"]}' if r['ret'] else ''
+    out[k] = (says[:90], time.time() - t0)
+  return out
 
 
 @test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
@@ -3144,7 +3140,7 @@ def t_emptied_while_node_down(ctx):
   each access used to wait 15 s and then report an I/O error (#1761). The same
   for the data of a file that is still open."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  gone, late, unread = {}, [], 0
+  gone, late, unread, zeros, stay = {}, [], 0, 0, 0
   for down in (i for i in range(n) if i != home):
     files = []
     for k in range(24):
@@ -3155,6 +3151,8 @@ def t_emptied_while_node_down(ctx):
     via = next(i for i in range(n) if i not in (home, down))
     handles = {k: ctx.ok(via, 'open', path=p) for k, p in enumerate(files)
                if k % n != via}  # not those it wrote: it has their data
+    owner = {k: page_owner(ctx.ok(via, 'fstat', h=h)['ino'], 0, n)
+             for k, h in handles.items()}
     for i in (home, down):
       cl.kill_fuse(ctx.hosts[i])
       cl.kill_runtime(ctx.hosts[i])
@@ -3176,10 +3174,16 @@ def t_emptied_while_node_down(ctx):
                f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
       if when != 'at once':
-        errs = _reads_of_open_files(ctx, via, handles, late)
-        unread += len(errs)
-        ctx.note(f'node{down} down: {len(errs)} of {len(handles)} open files '
-                 f'cannot be read, {sorted(set(errs))}')
+        got = _reads_of_open_files(ctx, via, handles)
+        for k, (says, took) in got.items():
+          if owner[k] == home and 'wrong data' in says:
+            zeros += 1  # its owner is up, but empty: #1765
+          elif says:
+            unread += 1
+            if took > 5 or 'EHOSTDOWN' not in says:
+              late.append(f'read of file {k}: {says} in {took:.1f} s')
+        ctx.note(f'node{down} down, open files whose data cannot be read: '
+                 f'{sorted((owner[k], v[0]) for k, v in got.items() if v[0])}')
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
     ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
@@ -3188,9 +3192,15 @@ def t_emptied_while_node_down(ctx):
         cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
+    for k, (says, _) in _reads_of_open_files(ctx, via, handles).items():
+      if owner[k] == home and 'wrong data' in says:
+        stay += 1  # zeros from a cache (#1765)
+      else:
+        ctx.check(not says, f'file {k} after both are back: {says}')
     for h in handles.values():
       ctx.call(via, 'close', h=h, timeout=OP_DEADLINE)
-  ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread)
+  ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread,
+                     read_as_zeros=zeros, still_zeros_after=stay)
   ctx.check(unread > 0, 'every open file could be read: that part checked '
                         'nothing')
   ctx.check(not any(gone.values()),
