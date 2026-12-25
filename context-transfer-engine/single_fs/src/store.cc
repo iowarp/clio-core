@@ -498,6 +498,75 @@ int Store::ListPageEnds(std::unordered_map<u64, u64> *out) {
 
 int Store::SyncData() { return SyncTag(data_); }
 
+int Store::ListOldData(std::vector<u64> *out) {
+  const std::string prefix = name_ + "/d/";
+  auto q = core_.AsyncTagQuery("^" + prefix + "[0-9]+$", 0, PoolQuery::Local());
+  q.Wait();
+  if (q->GetReturnCode() != 0) return EIO;
+  out->clear();
+  for (const std::string &name : q->results_) {
+    if (name.compare(0, prefix.size(), prefix) != 0) continue;
+    out->push_back(std::strtoull(name.c_str() + prefix.size(), nullptr, 10));
+  }
+  std::sort(out->begin(), out->end());
+  return 0;
+}
+
+int Store::ListOldPages(u64 ino, core::TagId *tag, std::vector<OldPage> *out) {
+  auto t = core_.AsyncGetOrCreateTag(name_ + "/d/" + std::to_string(ino),
+                                     core::TagId::GetNull(),
+                                     PoolQuery::Local());
+  t.Wait();
+  if (t->GetReturnCode() != 0) return EIO;
+  *tag = t->tag_id_;
+  auto f = core_.AsyncGetContainedBlobs(*tag, PoolQuery::Local());
+  f.Wait();
+  if (f->GetReturnCode() != 0) return EIO;
+  for (const std::string &name : f->blob_names_) {
+    char *e = nullptr;
+    const unsigned long long page = std::strtoull(name.c_str(), &e, 10);
+    if (name.empty() || *e != '\0') return EIO;
+    out->push_back(OldPage{*tag, ino, page});
+  }
+  return 0;
+}
+
+int Store::CopyOldPage(const OldPage &p, u64 *bytes) {
+  std::string blob;
+  const int rc = ReadBlob(p.tag, std::to_string(p.page), &blob);
+  *bytes = blob.size();
+  if (rc == ENOENT) return 0;  // holds no bytes: a hole in either layout
+  if (rc != 0) return rc;
+  if (blob.empty()) return 0;
+  // Whole: an attempt cut short before may have left a part of it.
+  return CoreErrno(core_.PutBlob(data_, PageName(p.ino, p.page), 0,
+                                 blob.size(), blob.data(), -1.0f, nullptr,
+                                 core::kCtePutReplace, PoolQuery::Local()));
+}
+
+int Store::DeleteOldPages(const std::vector<OldPage> &pages) {
+  std::vector<core::MultiDelKey> keys;
+  keys.reserve(pages.size());
+  for (const OldPage &p : pages) {
+    keys.push_back(core::MultiDelKey{p.tag, std::to_string(p.page)});
+  }
+  return DeleteKeys(&keys);
+}
+
+int Store::DeleteOldTag(const core::TagId &tag) {
+  auto d = core_.AsyncDelTag(tag, PoolQuery::Local());
+  d.Wait();
+  return CoreErrno(d->GetReturnCode());
+}
+
+int Store::FreeBytes(u64 *bytes) {
+  auto f = core_.AsyncGetCapacity(PoolQuery::Local());
+  f.Wait();
+  if (f->GetReturnCode() != 0) return EIO;
+  *bytes = f->remaining_capacity_;
+  return 0;
+}
+
 int Store::PendingDataError() {
   const clio::run::u32 rc = core_.CachedTagError(data_);
   return rc == 0 ? 0 : CoreErrno(rc);

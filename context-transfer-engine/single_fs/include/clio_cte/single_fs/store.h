@@ -381,6 +381,55 @@ class Store {
    */
   clio::cte::core::Client *Core() { return &core_; }
 
+  // ---- stores with one data tag per file (kLayoutTagPerFile) ----
+
+  /** One page in its file's own tag. */
+  struct OldPage {
+    clio::cte::core::TagId tag;
+    u64 ino = 0;
+    u64 page = 0;
+  };
+  /**
+   * List the inodes that have a data tag of their own.
+   * @param out receives them, ascending
+   * @return 0 or EIO
+   */
+  int ListOldData(std::vector<u64> *out);
+  /**
+   * List the pages in a file's own tag.
+   * @param ino the inode
+   * @param tag receives the tag
+   * @param out receives the pages (appended)
+   * @return 0, or EIO (also for a blob that is not a page)
+   */
+  int ListOldPages(u64 ino, clio::cte::core::TagId *tag,
+                   std::vector<OldPage> *out);
+  /**
+   * Copy a page from its file's own tag to the shared one, not synced.
+   * @param p the page
+   * @param bytes receives how many bytes it stores
+   * @return 0 or an errno
+   */
+  int CopyOldPage(const OldPage &p, u64 *bytes);
+  /**
+   * Delete pages from their files' own tags. Their copies must be synced.
+   * @param pages the pages
+   * @return 0 or an errno
+   */
+  int DeleteOldPages(const std::vector<OldPage> &pages);
+  /**
+   * Delete a file's own data tag, after its pages.
+   * @param tag the tag
+   * @return 0 or an errno
+   */
+  int DeleteOldTag(const clio::cte::core::TagId &tag);
+  /**
+   * Ask the core how much it can still store.
+   * @param bytes receives it
+   * @return 0 or EIO
+   */
+  int FreeBytes(u64 *bytes);
+
  private:
   /**
    * Read a blob whole.

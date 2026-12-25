@@ -87,6 +87,8 @@ bool UseShmCache() {
 }
 /** The kill phase's record of what it fsynced (written after each fsync). */
 constexpr const char *kDeferredEnv = "SFS_TEST_DEFERRED_SYNCS";
+/** Set: phases mount with Options::convert_old and small batches. */
+constexpr const char *kConvertEnv = "SFS_TEST_CONVERT";
 constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
 /**
@@ -292,6 +294,10 @@ sfs::Options Opts(size_t cache = 64u << 20) {
   o.cache_bytes = cache;
   o.flush_ms = 20;
   o.writeback_ms = 200;
+  if (!ctp::SystemInfo::Getenv(kConvertEnv).empty()) {
+    o.convert_old = true;
+    o.convert_batch = 1u << 20;
+  }
   return o;
 }
 
@@ -1103,6 +1109,109 @@ void PhaseSuperLayout() {
   }
 }
 
+/** @return the inodes that have a data tag of their own */
+std::vector<u64> OldDataInodes() {
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  std::vector<u64> out;
+  CHK(st.ListOldData(&out) == 0);
+  return out;
+}
+
+/** Turn the unmounted store into one with a data tag per file, as the first
+ *  single_fs builds wrote it. Its journal stays as the kill left it. */
+void PhaseOldLayout() {
+  clio::cte::core::Client core(Opts().core);
+  const auto here = clio::run::PoolQuery::Local();
+  RawMeta data(Opts().name, "/data");
+  int pages = 0;
+  for (const auto &[name, bytes] : data.All()) {
+    const size_t dot = name.find('.');
+    CHK(dot != std::string::npos);
+    auto t = core.AsyncGetOrCreateTag(Opts().name + "/d/" + name.substr(0, dot),
+                                      clio::cte::core::TagId::GetNull(), here);
+    t.Wait();
+    CHK(t->GetReturnCode() == 0);
+    CHK(core.PutBlob(t->tag_id_, name.substr(dot + 1), 0, bytes.size(),
+                     bytes.data(), -1.0f, nullptr, 0, here) == 0);
+    auto sy = core.AsyncSyncTag(t->tag_id_, here);
+    sy.Wait();
+    CHK(sy->GetReturnCode() == 0);
+    ++pages;
+  }
+  CHK(pages > 20);  // several batches of ConvertOpts
+  data.DropAllBut({});
+  RawMeta meta(Opts().name);
+  const auto all = meta.All();
+  for (u32 i = 0; i < 2; ++i) {
+    sfs::Super sup;
+    CHK(sfs::DecodeSuper(all.at(RawMeta::SuperName(i)), &sup) ==
+        sfs::SuperState::kValid);
+    sup.layout = sfs::kLayoutTagPerFile;
+    std::string b;
+    sfs::EncodeSuper(sup, &b);
+    meta.PutSuper(i, b);
+  }
+  sfs::Store st(Opts().core, Opts().name);
+  CHK(st.Open() == 0);
+  CHK(st.SyncMeta() == 0);
+  CHK(st.SnapshotCore() == 0);
+}
+
+/** Without the setting an old or half-converted store is refused, and
+ *  neither its metadata nor its file data changes. */
+void PhaseConvertRefused() {
+  CHK(!Opts().convert_old);
+  RawMeta raw(Opts().name);
+  const auto old_data = OldDataInodes();
+  CheckRefused(raw, EPROTO);
+  CHK(OldDataInodes() == old_data);
+}
+
+/** An old build formatted a newer store again: its pages are still in the
+ *  shared tag. That store is not converted. */
+void PhaseConvertStrays() {
+  CHK(Opts().convert_old);
+  clio::cte::core::Client core(Opts().core);
+  const auto here = clio::run::PoolQuery::Local();
+  auto t = core.AsyncGetOrCreateTag(Opts().name + "/data",
+                                    clio::cte::core::TagId::GetNull(), here);
+  t.Wait();
+  CHK(t->GetReturnCode() == 0);
+  CHK(core.PutBlob(t->tag_id_, "7.0", 0, 5, "stray", -1.0f, nullptr, 0,
+                   here) == 0);
+  RawMeta raw(Opts().name);
+  const auto old_data = OldDataInodes();
+  CheckRefused(raw, EPROTO);
+  CHK(OldDataInodes() == old_data);
+  RawMeta(Opts().name, "/data").DropAllBut({});
+}
+
+/** A mount with the setting converts; nothing is left in the old place. */
+void PhaseConvert() {
+  CHK(Opts().convert_old);
+  {
+    sfs::Fs f(Opts());
+    CHK(MountFs(f) == 0);
+    f.Unmount();
+  }
+  CHK(OldDataInodes().empty());
+}
+
+/** A store without room for one batch is refused before the first change. */
+void PhaseConvertNoRoom() {
+  sfs::Options o = Opts();
+  o.convert_old = true;
+  o.convert_batch = u64(1) << 50;
+  RawMeta raw(o.name);
+  const auto before = raw.All();
+  const auto old_data = OldDataInodes();
+  sfs::Fs f(o);
+  CHK(MountFs(f) == ENOSPC);
+  CHK(raw.All() == before);
+  CHK(OldDataInodes() == old_data);
+}
+
 /** A blank store is formatted, and so is one whose first format was cut
  *  short before the superblock. */
 void PhaseBlank() {
@@ -1594,6 +1703,16 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseFullNames();
   } else if (phase == "super_layout") {
     PhaseSuperLayout();
+  } else if (phase == "old_layout") {
+    PhaseOldLayout();
+  } else if (phase == "convert_refused") {
+    PhaseConvertRefused();
+  } else if (phase == "convert") {
+    PhaseConvert();
+  } else if (phase == "convert_no_room") {
+    PhaseConvertNoRoom();
+  } else if (phase == "convert_strays") {
+    PhaseConvertStrays();
   } else {
     FAIL("unknown phase " << phase);
   }
@@ -1857,6 +1976,63 @@ TEST_CASE("single_fs: an upgrade killed mid-snapshot", "[single_fs][crash]") {
 TEST_CASE("single_fs: an upgrade killed before the WAL3 shards are rewritten",
           "[single_fs][crash]") {
   RunUpgradeKill("core_snapshot_published", true);
+}
+
+/**
+ * Convert a store with one data tag per file, killing the daemon and the
+ * runtime at `point`; the mount after that finishes it. Every fsynced file
+ * must be there with its bytes.
+ * @param point CLIO_TEST_KILL_AT value, or empty for no kill
+ */
+void RunConvertKill(const std::string &point) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "old"));
+  REQUIRE(RunPhase("kill_work", work, 3000) == 0);
+  REQUIRE(RunPhase("old_layout", work) == 0);
+  REQUIRE(RunPhase("convert_refused", work) == 0);
+  REQUIRE(RunPhase("convert_no_room", work) == 0);
+  ctp::SystemInfo::Setenv(kConvertEnv, "1", 1);
+  REQUIRE(RunPhase("convert_strays", work) == 0);
+  if (!point.empty()) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_KILL_AT", point, 1);
+    REQUIRE(RunPhase("convert", work) == 137);  // it reached the point
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_KILL_AT");
+    rt->server.Kill();
+    rt = std::make_unique<Runtime>();
+    REQUIRE(rt->Start(work, true, "after"));
+    ctp::SystemInfo::Unsetenv(kConvertEnv);
+    REQUIRE(RunPhase("convert_refused", work) == 0);
+    ctp::SystemInfo::Setenv(kConvertEnv, "1", 1);
+  }
+  REQUIRE(RunPhase("convert", work) == 0);
+  ctp::SystemInfo::Unsetenv(kConvertEnv);
+  rt->server.Kill();
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "done"));
+  REQUIRE(RunPhase("kill_verify", work) == 0);  // without the setting
+  REQUIRE(RunPhase("super_layout", work) == 0);
+  rt->Stop(work);
+  ctp::SystemInfo::Unsetenv(kLedgerEnv);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a store with a data tag per file is converted",
+          "[single_fs][crash][convert]") {
+  RunConvertKill("");
+}
+
+TEST_CASE("single_fs: a conversion killed at any step is finished",
+          "[single_fs][crash][convert]") {
+  for (const char *point :
+       {"sfs_convert_marked", "sfs_convert_copied:3", "sfs_convert_synced:2",
+        "sfs_convert_deleted:2", "sfs_convert_done"}) {
+    INFO(point);
+    RunConvertKill(point);
+  }
 }
 
 /**
