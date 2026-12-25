@@ -315,6 +315,12 @@ already has its own admin container.</p>
   otherwise. See <a href="/docs/dashboard/index.html">Dashboard</a>.</dd>
   <dt><code>CLIO_PROBE_SILENCE_S</code> (environment)</dt>
   <dd>Default 30. Silence window of the task-progress probes.</dd>
+  <dt><code>CLIO_RETURN_WAIT_S</code> (environment)</dt>
+  <dd>Default 5. When a dead node comes back, the others notice it one after
+  the other. Operations of a node that has not noticed it yet wait up to this
+  many seconds for it, then fail with an I/O error. 0 fails them at once.
+  Only with <code>CLIO_NET_DEAD_FAIL_FAST=1</code>; without it they wait up to
+  <code>CLIO_NET_RETRY_TIMEOUT_S</code>.</dd>
 </dl>
 
 <h2>The dashboard</h2>

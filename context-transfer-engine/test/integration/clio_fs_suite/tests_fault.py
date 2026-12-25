@@ -4267,11 +4267,15 @@ def t_names_made_at_return(ctx):
   can and remove half of them again, several times over. Every file whose
   create (and fsync) succeeded must be there with its content: soon after,
   and again 30 s later, which tells a name that is lost from one that is only
-  late (#1683)."""
+  late (#1683). No operation may fail either: they all start after the death
+  was noticed, and wait while the nodes notice the return, each at its own
+  time (#1757)."""
   rounds = int(os.environ.get('CLIO_SUITE_RETURN_ROUNDS', '4'))
-  lost, _ = _names_at_return(ctx, rounds)
+  lost, failed = _names_at_return(ctx, rounds)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
 
 
 @test('create_waits_for_returning_home', 'fault', min_nodes=3,

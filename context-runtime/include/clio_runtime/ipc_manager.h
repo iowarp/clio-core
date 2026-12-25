@@ -1150,6 +1150,19 @@ class IpcManager {
                TakeoverVotes::Right::kUndecided;
   }
   /**
+   * Whether a node that is held dead here is about to be back: others hear it
+   * again, so nobody stands in for it any more, and this node will notice in a
+   * moment (#1757). Nobody serves what it owns until then.
+   * @param node_id a node that IsAlive() says is down
+   * @return false once ReturnWaitSec() is over: only the link to it is broken
+   */
+  bool ComingBack(u64 node_id) const;
+  /**
+   * @return seconds a node may take to notice that another one is back after
+   *         the first others have (env CLIO_RETURN_WAIT_S, default 5)
+   */
+  static double ReturnWaitSec();
+  /**
    * Whether waiting longer for the votes about a silent node is pointless:
    * they allow a stand-in, or have had time to arrive and do not. Declaring
    * it dead before would fail requests that a stand-in answers a moment
@@ -2466,6 +2479,10 @@ class IpcManager {
    *  kNoVotes; InitVotes changes it for the nodes there are votes about. */
   std::unique_ptr<std::atomic<TakeoverVotes::Right>[]> may_stand_in_{
       new std::atomic<TakeoverVotes::Right>[kHeardSlots]()};
+  /** When the right to stand in for a node ended because others hear it
+   *  again (steady-clock ns; 0: never). See ComingBack. */
+  std::unique_ptr<std::atomic<u64>[]> handed_back_ns_{
+      new std::atomic<u64>[kHeardSlots]()};
   /**
    * Set up the votes for the nodes of the hostfile.
    * @param st receives the state

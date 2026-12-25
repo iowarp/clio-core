@@ -145,6 +145,10 @@ runtime:
   #                            filesystem deployments: an operation on a name
   #                            owned by the dead node then fails with EIO at
   #                            once instead of stalling).
+  #   CLIO_RETURN_WAIT_S       default 5 -- with the setting above: how long
+  #                            operations wait for a dead peer that other nodes
+  #                            hear again, before this node has noticed its
+  #                            return. 0 fails them at once.
   learning_rate: 0.2                   # SGD learning rate for task load prediction model
   # conf_dir: /tmp/clio_$USER          # default: the per-user runtime directory (same
                                        # as the memfd links). Learned task-stat models are

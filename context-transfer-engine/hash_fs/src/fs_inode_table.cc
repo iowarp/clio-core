@@ -2296,8 +2296,13 @@ clio::run::TaskResume Runtime::CallBlockHome(clio::run::u64 dir,
   CLIO_TASK_BODY_BEGIN
   HomeMovedWait moved;
   for (;;) {
-    CLIO_CO_AWAIT(CallShard(BlockHome(dir, k), op, req, resp));
-    if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) CLIO_CO_RETURN;
+    bool not_owner = false;
+    CLIO_CO_AWAIT(
+        CallShard(BlockHome(dir, k), op, req, resp, nullptr, &not_owner));
+    if (!not_owner &&
+        resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) {
+      CLIO_CO_RETURN;
+    }
     if (!moved.AskAgain("directory", dir)) break;
     CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }
