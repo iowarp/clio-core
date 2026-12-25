@@ -46,6 +46,7 @@
 // Include Lightbeam for networking
 #include <clio_ctp/lightbeam/lightbeam.h>
 
+#include "clio_runtime/protocol.h"
 #include "clio_runtime/types.h"
 
 namespace clio::run {
@@ -91,6 +92,9 @@ struct TaskInfo {
  */
 class NetTaskArchive : public ctp::lbm::LbmMeta<> {
 public:
+  /** First on the wire, before anything whose layout a build could change: a
+   *  receiver on another number reads no further (see ForeignProtocol). */
+  u64 protocol_mark_ = ProtocolMark();
   std::vector<TaskInfo> task_infos_; /**< Task metadata for each serialized task */
   MsgType msg_type_;                 /**< Message type: kSerializeIn, kSerializeOut, or kHeartbeat */
   /**
@@ -157,6 +161,7 @@ public:
    */
   NetTaskArchive(NetTaskArchive &&other) noexcept
       : ctp::lbm::LbmMeta<>(std::move(other)),
+        protocol_mark_(other.protocol_mark_),
         task_infos_(std::move(other.task_infos_)),
         msg_type_(other.msg_type_),
         client_port_(other.client_port_),
@@ -174,6 +179,7 @@ public:
   NetTaskArchive &operator=(NetTaskArchive &&other) noexcept {
     if (this != &other) {
       ctp::lbm::LbmMeta<>::operator=(std::move(other));
+      protocol_mark_ = other.protocol_mark_;
       task_infos_ = std::move(other.task_infos_);
       msg_type_ = other.msg_type_;
       client_port_ = other.client_port_;
@@ -199,6 +205,10 @@ public:
    * @return Reference to the vector of TaskInfo
    */
   const std::vector<TaskInfo> &GetTaskInfos() const { return task_infos_; }
+
+  /** @return whether a build on another protocol number sent this message.
+   *          Nothing but the number was read from it: drop it. */
+  bool ForeignProtocol() const { return protocol_mark_ != ProtocolMark(); }
 
   /**
    * Get message type
@@ -322,6 +332,7 @@ public:
 
   template <typename Ar>
   void serialize(Ar &ar) {
+    ar(protocol_mark_);
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
        federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
@@ -487,6 +498,8 @@ public:
 
   template <typename Ar>
   void serialize(Ar &ar) {
+    ar(protocol_mark_);
+    if (ForeignProtocol()) return;
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
        federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
@@ -497,6 +510,14 @@ public:
   }
 
 };
+
+/**
+ * Log, for one of every 1000 messages, that a message from another build was
+ * dropped.
+ * @param archive the message; only its protocol number was read
+ * @param sender who it came from, for the text
+ */
+void LogForeignMessage(const NetTaskArchive &archive, const char *sender);
 
 }  // namespace clio::run
 

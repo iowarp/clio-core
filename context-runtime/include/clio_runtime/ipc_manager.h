@@ -60,6 +60,7 @@
 #include "clio_runtime/task.h"
 #include "clio_runtime/task_archives.h"
 #include "clio_runtime/peer_lease.h"
+#include "clio_runtime/peer_protocols.h"
 #include "clio_runtime/takeover_votes.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
@@ -1131,10 +1132,13 @@ class IpcManager {
    * be nothing but a broken link. The verdict alone decides, as before, where
    * there are no votes: with SWIM on, without a control channel, and about a
    * node added while this one runs (the control channel does not ping it).
+   * A node on another protocol number is never stood in for: it may be
+   * serving, and what it stored since may mean something else here.
    * @param node_id a node that IsAlive() says is down
    * @return false while it may still be serving others
    */
   bool MayStandInFor(u64 node_id) const {
+    if (protocols_.Foreign(node_id)) return false;  // it serves its own files
     return node_id >= kHeardSlots ||
            TakeoverVotes::Allows(
                may_stand_in_[node_id].load(std::memory_order_acquire));
@@ -1167,6 +1171,19 @@ class IpcManager {
   void AllowStandIn(u64 node_id) {
     if (node_id >= kHeardSlots) return;
     may_stand_in_[node_id].store(TakeoverVotes::Right::kAnnounced);
+  }
+  /**
+   * Before this node opens a store or takes part in anything: ask the other
+   * nodes for their protocol numbers. Nodes that do not answer within
+   * kProtocolWaitSec are taken to be down; they ask this one when they start.
+   * From a true answer on, this node counts as serving.
+   * @return false if a node on another number serves or is starting too; the
+   *         reason is logged, and this runtime must not go on
+   */
+  bool AgreeOnProtocol();
+  /** @return whether `node_id` is known to run another protocol number */
+  bool ForeignProtocol(u64 node_id) const {
+    return protocols_.Foreign(node_id);
   }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
@@ -2439,6 +2456,27 @@ class IpcManager {
   std::unique_ptr<std::atomic<u64>[]> last_pong_ns_{
       new std::atomic<u64>[kHeardSlots]()};
   PeerLease peer_lease_;  ///< renewed by the control thread
+  /** How long a starting node waits for the others' protocol numbers. */
+  static constexpr double kProtocolWaitSec = 1.0;
+  PeerProtocols protocols_{kHeardSlots};  ///< written by the control thread
+  std::atomic<bool> protocol_agreed_{false};  ///< this node serves
+  /**
+   * Whether this client can work with the runtime on its node, by the
+   * protocol number in the runtime's pid record. Read before anything is sent
+   * or mapped: with another build, both would misread each other.
+   * @return false if the runtime is another build; the reason is logged. True
+   *         also if no runtime of this node has a record (it is remote, or
+   *         not up yet)
+   */
+  bool SameProtocolAsRuntime() const;
+  /**
+   * Take in what a ping or pong says about its sender's protocol number, and
+   * log it if that differs from ours.
+   * @param node_id the sender
+   * @param text the frame
+   * @param tag 'p' for a ping, 'q' for a pong
+   */
+  void NoteProtocol(u64 node_id, const char *text, char tag);
   /**
    * Read a pong's text after the sender's id: "<ping time> <ns without a pong
    * from us> <its silence limit in ns>" (control thread only).

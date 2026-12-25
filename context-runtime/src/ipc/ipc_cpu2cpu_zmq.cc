@@ -349,6 +349,11 @@ bool IpcCpu2CpuZmq::RecvIn(IpcManager *ipc, u32 &tasks_received) {
         HLOG(kDebug, "IpcCpu2CpuZmq::RecvIn: Recv failed: {}", rc);
         break;
       }
+      if (archive.ForeignProtocol()) {
+        LogForeignMessage(archive, "a client");
+        transport->ClearRecvHandles(archive);
+        continue;
+      }
 
       const auto &task_infos = archive.GetTaskInfos();
       if (task_infos.empty()) {

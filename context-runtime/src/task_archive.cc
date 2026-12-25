@@ -274,4 +274,12 @@ void LoadTaskArchive::bulk(ctp::ipc::ShmPtr<> &ptr, size_t size, uint32_t flags)
   // kHeartbeat has no bulk transfers
 }
 
+void LogForeignMessage(const NetTaskArchive &archive, const char *sender) {
+  const u32 theirs = ProtocolOf(archive.protocol_mark_);
+  HLOG_EVERY_N(kError, 1000, "dropped a message from {} that runs another "
+               "build: its protocol number is {}, this process's is {}{}. Use "
+               "the same build everywhere", sender, theirs, OwnProtocol(),
+               theirs == 0 ? " (0: a build from before the number)" : "");
+}
+
 }  // namespace clio::run

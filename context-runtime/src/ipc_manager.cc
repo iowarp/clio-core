@@ -1735,6 +1735,29 @@ bool IpcManager::StartLocalServer() {
   }
 }
 
+bool IpcManager::SameProtocolAsRuntime() const {
+  const std::string addr = CLIO_CONFIG_MANAGER->GetServerAddr();
+  const bool local = ipc_mode_ != IpcMode::kTcp || addr == "localhost" ||
+                     addr.rfind("127.", 0) == 0;
+  if (!local) return true;
+  const u32 port = GetEffectivePort();
+  const int pid = ReadRuntimePidRecord(port);
+  if (pid <= 0 || !ctp::SystemInfo::IsProcessAlive(pid)) return true;
+  u32 theirs = ReadRuntimeProtocol(port);
+  if (theirs == 0) {  // perhaps it is just writing the second line
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    theirs = ReadRuntimeProtocol(port);
+  }
+  // Read again: a runtime that has just been replaced is not to blame.
+  if (theirs == OwnProtocol() || ReadRuntimePidRecord(port) != pid) return true;
+  HLOG(kError, "the runtime on this node (pid {}, port {}) runs another build: "
+       "its protocol number is {}, this client's is {}{}. Not connecting. Use "
+       "programs and a runtime from the same build", pid, port, theirs,
+       OwnProtocol(),
+       theirs == 0 ? " (0: a build from before the number)" : "");
+  return false;
+}
+
 bool IpcManager::WaitForLocalServer() {
   // wait_server_timeout_: CLIO_WAIT_SERVER (read in ClientInit), or a
   // caller's temporary cap. 0 = fail immediately, -1 = forever, >0 = seconds.
@@ -1765,6 +1788,7 @@ bool IpcManager::WaitForLocalServer() {
 
 retry_attempt:
   ++attempt_idx;
+  if (!SameProtocolAsRuntime()) return false;
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
       CreateTaskId(), kAdminPoolId, PoolQuery::Local());
@@ -2323,6 +2347,46 @@ void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
 /** Room for a pong that names every node of a large cluster. */
 static constexpr size_t kMaxPongBytes = 1 << 20;
 
+void IpcManager::NoteProtocol(u64 node_id, const char *text, char tag) {
+  const PeerProtocols::Peer peer = PeerProtocols::Decode(text, tag);
+  if (!protocols_.Note(node_id, peer)) return;
+  HLOG(kError, "node {} runs another build: its protocol number is {}, this "
+       "node's ({}) is {}{}. They cannot work together. Install the same build "
+       "on every node", node_id, peer.number, GetNodeId(), OwnProtocol(),
+       peer.number == 0 ? " (0: a build from before the number)" : "");
+}
+
+bool IpcManager::AgreeOnProtocol() {
+  const u64 self = GetNodeId();
+  const std::vector<u64> nodes = GetNodeIds();
+  const auto end = std::chrono::steady_clock::now() +
+                   std::chrono::duration<double>(kProtocolWaitSec);
+  auto count = [&](auto pred) {
+    return std::count_if(nodes.begin(), nodes.end(), [&](u64 n) {
+      return n != self && n < kHeardSlots && pred(n);
+    });
+  };
+  auto silent = [&](u64 n) { return !protocols_.Get(n).known; };
+  auto foreign = [&](u64 n) { return protocols_.Foreign(n); };
+  while (control_thread_.joinable() && count(silent) > 0 &&
+         count(foreign) == 0 && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (count(foreign) == 0) {
+    protocol_agreed_.store(true, std::memory_order_release);
+    // Again: a node that asked in between was told that this one is starting.
+    if (count(foreign) == 0) return true;
+    protocol_agreed_.store(false, std::memory_order_release);
+  }
+  HLOG(kError, "this node ({}) does not start: another node runs a build with "
+       "another protocol number (see above). No store was opened", self);
+  // Go on answering for a moment: if the other one is starting too, it must
+  // hear of this node, and stop as well.
+  std::this_thread::sleep_for(
+      std::chrono::duration<double>(kProtocolWaitSec));
+  return false;
+}
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2460,9 +2524,13 @@ void IpcManager::AnswerPings(void *router, VoteState *vote) {
     char *sent = nullptr;
     const u64 from = std::strtoull(buf + 1, &sent, 10);
     if (Run2RunTestPartitioned(static_cast<u32>(from), true)) continue;
+    NoteProtocol(from, buf, 'p');
+    if (char *own = std::strstr(sent, " p")) *own = '\0';  // not sent back
     const u64 silent = IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
     std::string pong = "Q" + std::to_string(GetNodeId()) + sent + " " +
-                       std::to_string(silent) + " " + std::to_string(silence);
+                       std::to_string(silent) + " " + std::to_string(silence) +
+                       PeerProtocols::Encode('q', OwnProtocol(),
+                                             protocol_agreed_.load());
     if (!vote->ids.empty()) {  // else: not set up, no say yet
       pong += "|" + vote->votes.Encode(vote->ids, SteadyNs());
     }
@@ -2479,6 +2547,7 @@ void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
     buf[std::min<int>(n, static_cast<int>(frame->size()) - 1)] = '\0';
     if (buf[0] != 'Q' || node_id >= kHeardSlots) continue;
     last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
+    NoteProtocol(node_id, buf, 'q');
     char *rest = nullptr;
     std::strtoull(buf + 1, &rest, 10);
     TakePong(node_id, lease_index, rest);
@@ -2492,9 +2561,10 @@ void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
 
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
-  // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
-  // <that time> <ns since the sender had a pong from the receiver> <its
-  // silence limit in ns>|<the nodes it misses, see TakeoverVotes::Encode>".
+  // traffic. Frames: ping = "P<node_id> <time sent> <protocol>", pong =
+  // "Q<node_id> <that time> <ns since the sender had a pong from the receiver>
+  // <its silence limit in ns> <protocol>|<the nodes it misses, see
+  // TakeoverVotes::Encode>". <protocol>: see PeerProtocols::Encode.
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2528,7 +2598,8 @@ void IpcManager::ControlChannelLoop() {
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
       const std::string ping =
-          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
+          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now()) +
+          PeerProtocols::Encode('p', OwnProtocol(), protocol_agreed_.load());
       for (auto &d : dealers) {
         if (!keep_pings &&
             Run2RunTestPartitioned(static_cast<u32>(d.first), false)) {
@@ -5189,6 +5260,11 @@ void IpcManager::RecvZmqClientThread() {
       }
       got_message = true;
       drained_any = true;
+      if (archive->ForeignProtocol()) {
+        LogForeignMessage(*archive, "the runtime");
+        recv_transport->ClearRecvHandles(*archive);
+        continue;
+      }
 
       // Look up pending future by net_key from task_infos
       if (archive->task_infos_.empty()) {

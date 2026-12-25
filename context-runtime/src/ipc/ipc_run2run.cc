@@ -685,6 +685,12 @@ IpcManagerRun2Run::SendInPlan IpcManagerRun2Run::SendInPlanReplica(
   task_copy->pool_query_.SetReturnNode(ipc_manager->GetNodeId());
   out.task_copy = task_copy;
 
+  // A node with another build drops what we send: fail at once.
+  if (ipc_manager->ForeignProtocol(out.target_node_id)) {
+    out.action = SendInAction::kFailFast;
+    return out;
+  }
+
   // A dead (or test-partitioned) target either fails fast or waits in the
   // retry queue for the node to come back / the mapping to move (#856/#896).
   const bool partitioned = Run2RunTestPartitioned(out.target_node_id);
@@ -884,6 +890,7 @@ void IpcManagerRun2Run::SendOut(clio::run::shared_ptr<clio::run::Task> origin_ta
   }
 
   clio::run::u64 target_node_id = origin_task->pool_query_.GetReturnNode();
+  if (ipc_manager->ForeignProtocol(target_node_id)) return;  // drops it anyway
 
   // The answer to a liveness probe goes out even to a node we hold dead:
   // the prober marks us alive only when it gets this answer (a round trip,
@@ -2339,6 +2346,11 @@ void IpcManagerRun2Run::StartRecvThreads() {
         if (nettrace::On()) nettrace::recv_ns += nt1 - nt0;
         drained_any = true;
         const unsigned long long ev_r1 = clio::run::evlat::Now();
+        if (archive.ForeignProtocol()) {
+          LogForeignMessage(archive, "another node");
+          lbm_transport->ClearRecvHandles(archive);
+          continue;
+        }
         CheckPeerIncarnation(archive);
         clio::run::MsgType msg_type = archive.GetMsgType();
         switch (msg_type) {
