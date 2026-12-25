@@ -2496,6 +2496,8 @@ clio::run::TaskResume Runtime::SplitBlock(std::shared_ptr<TableBlockSlot> slot) 
   ir.block_ = child.index_;
   ir.str_ = EncodeTableBlock(child, false);
   FsResp irr;
+  CLIO_CO_AWAIT(TestHoldStandIn("install",
+                                NaturalBlockOwner(c.dir_, c.index_)));
   CLIO_CO_AWAIT(CallShard(BlockHome(child.dir_, child.index_),
                           kTableInstall, ir, irr));
   CLIO_CO_AWAIT(TestHoldStandIn("split", NaturalBlockOwner(c.dir_, c.index_)));
