@@ -2521,6 +2521,21 @@ clio::run::TaskResume Runtime::SealTable(clio::run::u64 dir, bool seal,
     r.a_ = seal ? 1 : 0;
     FsResp resp;
     CLIO_CO_AWAIT(CallShard(BlockHome(dir, k), kTableSeal, r, resp));
+    if (resp.rc_ == ENOENT && seal && k == 0) {
+      // The caller has its name, so the directory exists and lost its table.
+      // Make that again, or say why not: never "no such file" (#1745).
+      FsReq t;
+      t.dir_id_ = dir;
+      t.flags_ = kCreateRepair;
+      FsResp tr;
+      CLIO_CO_AWAIT(CallShard(BlockHome(dir, 0), kTableCreate, t, tr));
+      resp = tr;
+      if (tr.rc_ == 0) {
+        FsResp again;
+        CLIO_CO_AWAIT(CallShard(BlockHome(dir, 0), kTableSeal, r, again));
+        resp = again;
+      }
+    }
     if (resp.rc_ != 0 && seal) {
       rc = resp.rc_ == kFsRedirect ? EBUSY : static_cast<int>(resp.rc_);
       break;

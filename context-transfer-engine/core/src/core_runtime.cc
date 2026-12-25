@@ -9668,12 +9668,17 @@ void Runtime::ReplayTransactionLogs() {
       });
   // The newest commit may be of a round a power loss interrupted. The one
   // before it was complete: if a record it names is gone, and not because
-  // the snapshot holds it, that shard was damaged.
-  if (commits.size() >= 2) {
+  // the snapshot holds it, that shard was damaged. A snapshot of a build
+  // that did not note what it holds (before #1646) cannot tell.
+  std::error_code snap_ec;
+  const bool can_tell = snapshot_covered_seq_ != 0 ||
+                        !std::filesystem::exists(log_path, snap_ec);
+  if (can_tell && commits.size() >= 2) {
     for (const auto &s : commits[commits.size() - 2].shards_) {
       auto it = shard_max.find(s.shard_);
       const clio::run::u64 have = it == shard_max.end() ? 0 : it->second;
-      if (s.seq_ >= snapshot_covered_seq_ && have < s.seq_) {
+      // A truncation drops the seq it covers itself, too.
+      if (s.seq_ > snapshot_covered_seq_ && have < s.seq_) {
         NoteStoreIncomplete("the metadata log");
         break;
       }
@@ -9742,7 +9747,11 @@ void Runtime::ReplayTransactionLogs() {
     if (stopped[i]) {
       HLOG(kError, "CTE WAL replay: {}: {} records from the failed one on "
            "not applied", shard_paths[i], skipped[i]);
-      NoteStoreIncomplete("the metadata log");
+      // WAL3 and older have no checksums: there, one such record at the end
+      // may be what a crash tore, as after any kill.
+      if (shard_wal4[i] || skipped[i] > 1) {
+        NoteStoreIncomplete("the metadata log");
+      }
     }
   }
 

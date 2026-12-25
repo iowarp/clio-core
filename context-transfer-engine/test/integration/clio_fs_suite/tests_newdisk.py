@@ -7,6 +7,7 @@ up, then the node with its copies goes down, and the tree is used. When all
 nodes are back no name may be missing.
 """
 import os
+import re
 import time
 
 from cluster import sh
@@ -319,6 +320,23 @@ def t_table_gone_and_holder_emptied(ctx):
               'the log does not say which node and what helps')
   got = ctx.cl.tables_made_empty(ctx.hosts[VIA])
   ctx.check(got.get(HOME) == 0, f'tables were made: {got}')
+  _remove_around(ctx, [d for d, _ in dirs])
+
+
+def _remove_around(ctx, broken):
+  """rmdir and rename onto a directory without a table give a clear error,
+  and `rm -r` of the tree removes all the rest, without a hang."""
+  ctx.err(VIA, 'rmdir', 'EIO', path=broken[0], timeout=OP_DEADLINE)
+  t0 = time.time()
+  rc, out = sh(ctx.hosts[VIA], f'timeout 300 rm -r {ctx.dir}', timeout=330)
+  ctx.metrics['rm_r_ms'] = round((time.time() - t0) * 1000)
+  ctx.check(rc == 1, f'rm -r ended with {rc}: {out[-300:]}')
+  for d in broken:
+    ctx.check(re.search(rf"{re.escape(d)}'?: Input/output error", out),
+              f'rm -r does not say what is wrong with {d}: {out[-300:]}')
+  left = ctx.ok(HOLDER, 'listdir', path=ctx.dir)
+  want = sorted(os.path.basename(d) for d in broken)
+  ctx.check(sorted(left) == want, f'left after rm -r: {left}, not {want}')
 
 
 @test('directory_without_table', 'fault', min_nodes=3, redeploy_after=True,
@@ -339,9 +357,10 @@ def t_directory_without_table(ctx):
   ctx.metrics['with_node_down'] = str(with_node_down)
   _bring_back(ctx, VIA)
   time.sleep(20)
-  for d, _ in mine:
-    ls = ctx.ok(HOLDER, 'listdir', path=d)
-    ctx.check(ls == [], f'{d} is not empty: {ls}')
+  for k, (d, _) in enumerate(mine):
+    if k % 2 == 0:  # the others are removed without a look at them before
+      ls = ctx.ok(HOLDER, 'listdir', path=d)
+      ctx.check(ls == [], f'{d} is not empty: {ls}')
     ctx.ok(HOLDER, 'rmdir', path=d)
     for i in range(n):
       ctx.err(i, 'stat', 'ENOENT', path=d)

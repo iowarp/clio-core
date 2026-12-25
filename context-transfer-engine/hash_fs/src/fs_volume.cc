@@ -407,6 +407,7 @@ clio::run::TaskResume Runtime::StepVolume() {
       }
     }
     if (volume_ok_.load()) CLIO_CO_AWAIT(ComparePeerVersions());
+    if (volume_ok_.load() && !root_table_made_) CLIO_CO_AWAIT(MakeRootTable());
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

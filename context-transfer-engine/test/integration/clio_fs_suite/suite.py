@@ -380,6 +380,22 @@ def count_stalls(cl, hosts):
   return out
 
 
+DAMAGED_LOG = b'could not be read completely'
+
+
+def count_damaged(cl, hosts):
+  """How often each daemon's log says that a restart could not read all of
+  its metadata. A kill or a power loss never causes that (#1745)."""
+  out = {}
+  for h in hosts:
+    try:
+      with open(cl.log_path(h, 'runtime'), 'rb') as f:
+        out[h] = f.read().count(DAMAGED_LOG)
+    except OSError:
+      out[h] = 0
+  return out
+
+
 def finished_tests(path):
   """Names of the tests a results.jsonl already holds a verdict for.
 
@@ -605,12 +621,22 @@ def main():
       nh = hosts if t['max_nodes'] is None else hosts[:t['max_nodes']]
       log(f'RUN  {t["group"]}/{t["name"]} on {len(nh)} node(s)')
       stalls0 = count_stalls(cl, hosts)
+      damaged0 = count_damaged(cl, hosts)
       rec = run_one(cl, t, nh, log)
       stalls1 = count_stalls(cl, hosts)
       grew = {h: stalls1[h] - stalls0.get(h, 0) for h in stalls1
               if stalls1[h] > stalls0.get(h, 0)}
       if grew:
         rec.setdefault('notes', []).append(f'worker stall warnings: {grew}')
+      worse = [h for h, k in count_damaged(cl, hosts).items()
+               if k > damaged0.get(h, 0)]
+      if worse:
+        # No test damages a log on purpose, so a restart took what a crash
+        # leaves for damage.
+        rec['error'] = (f'{worse} noted damaged metadata after a restart; '
+                        + rec.get('error', ''))
+        if rec['status'] in ('PASS', 'UNSUP'):
+          rec['status'] = 'FAIL'
       rec['config'] = cfg
       log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) [{cfg}] '
           f'{rec.get("error", "")[:400]}')

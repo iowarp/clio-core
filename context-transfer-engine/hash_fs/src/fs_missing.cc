@@ -311,6 +311,22 @@ clio::run::TaskResume Runtime::MakeRootRecord(int &rc) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::MakeRootTable() {
+  CLIO_TASK_BODY_BEGIN
+  if (own_version_found_.load() || BlockHome(FsPack(FsRootId()), 0) !=
+                                       container_id_) {
+    root_table_made_ = true;  // not a first start, or not ours to make
+    CLIO_CO_RETURN;
+  }
+  if (!AllNodesUp()) CLIO_CO_RETURN;  // a home for now only, or not certain
+  std::shared_ptr<TableBlockSlot> slot;
+  int rc = 0;
+  CLIO_CO_AWAIT(LoadBlock(FsPack(FsRootId()), 0, slot, rc));
+  root_table_made_ = rc == 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::NoteMadeEmpty(clio::run::u64 dir) {
   CLIO_TASK_BODY_BEGIN
   {

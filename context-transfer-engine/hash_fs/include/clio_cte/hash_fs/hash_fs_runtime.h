@@ -960,6 +960,7 @@ class Runtime : public clio::run::Container {
   std::mutex ask_mu_;               ///< guards asked_
   std::unordered_map<clio::run::u64, AskedTable> asked_;
   std::atomic<clio::run::u32> made_empty_{0};  ///< see NoteMadeEmpty
+  bool root_table_made_ = false;  ///< nothing left to do for MakeRootTable
   /** Differs between two starts of this container (ServeTrust). */
   clio::run::u64 start_token_ = 0;
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
@@ -2357,6 +2358,12 @@ class Runtime : public clio::run::Container {
   void EndAsk(clio::run::u64 dir, int rc);
   /** Make the record of "/" if it is missing on all nodes. @param rc OUT */
   clio::run::TaskResume MakeRootRecord(int &rc);
+  /**
+   * On a container's first start: have the table of "/" made as soon as all
+   * nodes are up, so that a node that goes down before "/" is first used
+   * does not keep it from being made. StepVolume repeats it until it is.
+   */
+  clio::run::TaskResume MakeRootTable();
   /** Log and count a table that was made empty.  @param dir directory id */
   clio::run::TaskResume NoteMadeEmpty(clio::run::u64 dir);
   /** Read the count of earlier runs. */
