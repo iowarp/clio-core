@@ -2276,6 +2276,11 @@ def t_neighbour_of_emptied_node(ctx):
   create files in directories that have none yet (#1602)."""
   cl, n, lost = ctx.cl, len(ctx.hosts), 1
   neighbour, down = lost + 1, (lost + 2) % n
+  # A node that has never made a file is new to the others when it comes back
+  # empty: they have no record of its ids.
+  for k in range(8 * n):
+    ctx.ok(k % n, 'write_file', path=f'{ctx.dir}/b{k}', size=64, seed=k,
+           fsync=True)
   h, size = ctx.hosts[lost], _log_size(ctx, ctx.hosts[lost])
   _take_down(ctx, lost)
   cl.wipe(h)
