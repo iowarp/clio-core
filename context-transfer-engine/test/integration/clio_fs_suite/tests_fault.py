@@ -3120,9 +3120,11 @@ def t_nodes_started_a_minute_apart(ctx):
 def t_emptied_while_node_down(ctx):
   """A node comes back with an empty store while another one is down. For
   every file that existed it may say what is wrong, but not that there is no
-  such file: a program would then create it again (#1602, #1606)."""
+  such file: a program would then create it again (#1602, #1606). Once the
+  failover had its time, it says so at once: where the only copy is lost too,
+  each access used to wait 15 s and then report an I/O error (#1761)."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  gone = {}
+  gone, late = {}, []
   for down in (i for i in range(n) if i != home):
     files = []
     for k in range(24):
@@ -3138,11 +3140,18 @@ def t_emptied_while_node_down(ctx):
     ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
     via = next(i for i in range(n) if i not in (home, down))
     for when in ('at once', '30 s later'):
-      said = [str(r.get('err')) for r in (
-          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
-              if not r.get('ok')]
+      said, slowest = [], 0.0
+      for p in files:
+        t0 = time.time()
+        r = ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+        took = time.time() - t0
+        slowest = max(slowest, took)
+        if not r.get('ok'):
+          said.append(str(r.get('err')))
+          if when != 'at once' and (took > 5 or 'EHOSTDOWN' not in said[-1]):
+            late.append(f'node{down} down: {said[-1][:60]} in {took:.1f} s')
       ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
-               f'readable, {sorted(set(said))}')
+               f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
@@ -3155,6 +3164,8 @@ def t_emptied_while_node_down(ctx):
   ctx.metrics['no_such_file'] = str(gone)
   ctx.check(not any(gone.values()),
             f'existing files called missing: {gone}')
+  ctx.check(not late, f'{len(late)} accesses did not say at once that the host '
+                      f'is down: {late[:4]}')
 
 
 @test('neighbour_of_emptied_node_creates', 'fault', min_nodes=3,

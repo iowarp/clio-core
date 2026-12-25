@@ -1615,8 +1615,9 @@ class Runtime : public clio::run::Container {
                                        BlockBlobWrite &blob, int &rc);
   /**
    * The errno of a table block the CTE could not read. EHOSTDOWN if its owner
-   * is down and no copy is left: that lasts until the owner is back, so the
-   * asking node must not wait for a stand-in as it does after EIO (#1761).
+   * has been down for longer than a failover takes and no copy is left: that
+   * lasts until the owner is back, so the asking node must not wait for a
+   * stand-in as it does after EIO (#1761).
    * @param dir directory id
    * @param k block index
    * @param cte_rc the CTE's return code, not 0 and not "no such blob"

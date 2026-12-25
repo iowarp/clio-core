@@ -2295,6 +2295,16 @@ double IpcManager::ReturnWaitSec() {
   return v;
 }
 
+double IpcManager::DeadForSec(u64 node_id) const {
+  if (IsAlive(node_id)) return 0.0;
+  for (const DeadNodeEntry &e : GetDeadNodes()) {
+    if (e.node_id != node_id) continue;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                         e.detected_at).count();
+  }
+  return 0.0;
+}
+
 bool IpcManager::ComingBack(u64 node_id) const {
   if (node_id >= kHeardSlots) return false;
   const u64 at = handed_back_ns_[node_id].load(std::memory_order_acquire);

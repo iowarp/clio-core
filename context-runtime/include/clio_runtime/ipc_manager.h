@@ -1158,6 +1158,12 @@ class IpcManager {
    */
   bool ComingBack(u64 node_id) const;
   /**
+   * How long this node has held another one dead.
+   * @param node_id the other node
+   * @return seconds since the verdict, 0 if it is not held dead
+   */
+  double DeadForSec(u64 node_id) const;
+  /**
    * @return seconds a node may take to notice that another one is back after
    *         the first others have (env CLIO_RETURN_WAIT_S, default 5)
    */

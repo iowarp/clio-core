@@ -349,9 +349,11 @@ int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
   const clio::run::u32 owner = NaturalBlockOwner(dir, k);
   auto *ipc = CLIO_IPC;
   auto *pm = CLIO_POOL_MANAGER;
-  // Up, or about to be: asking again may find it (EIO is asked again).
-  if (clio::cte::core::ContainerNodeAlive(pool_id_, owner) ||
-      ipc->ComingBack(pm->GetContainerNodeId(pool_id_, owner))) {
+  const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);
+  // EIO is asked again. That may help while the owner is up or about to be,
+  // and also shortly after it went down: its stand-in answers the same until
+  // it has noticed that too, though it holds the copy (#1280).
+  if (ipc->DeadForSec(node) < kHomeFailoverWaitS || ipc->ComingBack(node)) {
     return EIO;
   }
   return EHOSTDOWN;
@@ -398,7 +400,10 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
       rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
-    rc = BlockReadErrno(dir, k, g->GetReturnCode());
+    // The owner may have gone down between the calls: either may say so.
+    const clio::run::u32 again_rc = again->GetReturnCode();
+    rc = BlockReadErrno(dir, k, again_rc == clio::cte::core::kBlobOwnerDownRc
+                                    ? again_rc : g->GetReturnCode());
     if (rc == EHOSTDOWN) CLIO_CO_RETURN;
   }
   // The blob is an image frame, possibly followed by delta frames (see
