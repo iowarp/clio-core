@@ -2402,7 +2402,9 @@ void Worker::ProcessRetryQueue() {
     }
 
     // Registered before its Create has finished: wait for that, like the
-    // tasks of clients and other nodes do (IsClientAdmissible).
+    // tasks of clients and other nodes do (IsClientAdmissible). The Create
+    // can't be waiting for this task in turn: its pool was registered before
+    // it ran, so what it sends to its own pool never comes here.
     if (CLIO_POOL_MANAGER->IsPoolCreating(task_ptr->pool_id_)) {
       AddToRetryQueue(future);
       continue;

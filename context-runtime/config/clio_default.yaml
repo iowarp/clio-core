@@ -123,7 +123,9 @@ runtime:
   missing_pool_wait_ms: 30000          # How long tasks wait for a pool that is not on this
                                        # node, such as a device that registers late, before
                                        # they fail (#1758). Counts per pool, from the first
-                                       # task. A pool being created is always waited for.
+                                       # task: once it is over, new tasks fail at once until
+                                       # the pool is created. A pool being created is always
+                                       # waited for.
   task_progress_interval_ms: 5000      # default: 5000 -- how long a cross-node task may sit
                                        # quietly before the origin probes its node (issue #628);
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.
