@@ -1536,7 +1536,7 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     // must fail the read, not read as zeros.
     const int grc = static_cast<int>(g->GetReturnCode());
     if (grc != 0 && grc != 1) {
-      *rc = EIO;
+      *rc = ReadErrno(g->GetReturnCode());
       CLIO_CO_RETURN;
     }
     // A miss answered by a remote page owner still copies its (unfilled)
@@ -1545,6 +1545,43 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     if (grc == 1) std::memset(dst + done, 0, to_read);
     done += to_read;
     cur += to_read;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteWholePage(
+    clio::cte::core::TagId tag, clio::run::u64 cur, clio::run::u64 len,
+    const char *src, clio::run::u64 prealloc, clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  *rc = clio::cte::core::kDataAwayRc;
+  if (cur % kFsPageSize != 0) CLIO_CO_RETURN;
+  constexpr int kRounds = 3;
+  const std::string name = PageName(cur);
+  for (int i = 0; i < kRounds && *rc == clio::cte::core::kDataAwayRc; ++i) {
+    // The home's own size, not this node's copy of it: every write that was
+    // fsynced is in it. A raise to 0 doesn't change it.
+    auto a = self_.AsyncAdvanceSize(FsPack(tag), 0);
+    CLIO_CO_AWAIT(a);
+    if (a->GetReturnCode() != 0) CLIO_CO_RETURN;
+    if (len < kFsPageSize && cur + len < a->old_size_) CLIO_CO_RETURN;
+    clio::cte::core::Context ctx =
+        clio::cte::core::Context::Preallocate(prealloc);
+    // Another writer may have made the page meanwhile: keep its bytes.
+    ctx.op_flags_ |= clio::cte::core::Context::kPutIfAbsent;
+    auto p = cte_.AsyncPutBlob(tag, name, 0, len, src,
+                               page_score_.ScoreOf(cur / kFsPageSize), ctx,
+                               clio::cte::core::kCtePutReplace,
+                               PageQuery(tag, name));
+    CLIO_CO_AWAIT(p);
+    *rc = p->GetReturnCode();
+    if (*rc != clio::cte::core::kPutExistsRc) CLIO_CO_RETURN;
+    auto w = cte_.AsyncPutBlob(tag, name, 0, len, src,
+                               page_score_.ScoreOf(cur / kFsPageSize),
+                               clio::cte::core::Context::Preallocate(prealloc),
+                               /*flags*/ 0u, PageQuery(tag, name));
+    CLIO_CO_AWAIT(w);
+    *rc = w->GetReturnCode();  // kDataAwayRc: it was deleted again
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1597,8 +1634,13 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
                             /*flags*/ 0u, PageQuery(tag, name));
       CLIO_CO_AWAIT(p);
     }
-    if (p->GetReturnCode() != 0) {
-      *rc = clio::cte::core::PutRcIsNoSpace(p->GetReturnCode()) ? ENOSPC : EIO;
+    clio::run::u32 prc = p->GetReturnCode();
+    if (prc == clio::cte::core::kDataAwayRc) {
+      CLIO_CO_AWAIT(WriteWholePage(tag, cur, to_write, src + *done, prealloc,
+                                   &prc));
+    }
+    if (prc != 0) {
+      *rc = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : ReadErrno(prc);
       break;
     }
     *done += to_write;
@@ -2982,7 +3024,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
       resp.rc_ = MissingErrno();  // it may have some
     } else if (src != 0 && src != kCteBlobNotFoundRc) {
-      resp.rc_ = EIO;  // not "none": a set would then drop the others
+      resp.rc_ = ReadErrno(src);  // not "none": a set would drop the others
     }
     if (len > 0) {
       auto *ipc = CLIO_IPC;

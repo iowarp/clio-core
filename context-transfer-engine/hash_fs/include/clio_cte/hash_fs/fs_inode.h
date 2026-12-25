@@ -51,6 +51,16 @@
 
 namespace clio::cte::hash_fs {
 
+/**
+ * The errno of a failed read or change of a blob. EHOSTDOWN is an answer: the
+ * blob's owner is up, but what it had is only on a node that is down.
+ * @param rc the core's return code, not 0
+ * @return EHOSTDOWN or EIO
+ */
+inline int ReadErrno(clio::run::u32 rc) {
+  return rc == clio::cte::core::kDataAwayRc ? EHOSTDOWN : EIO;
+}
+
 /** Volume flag (root record): names are compared case-insensitively. */
 GLOBAL_CROSS_CONST clio::run::u32 kVolumeCaseInsensitive = 1u;
 

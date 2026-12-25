@@ -810,12 +810,36 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::CheckCutPage(std::shared_ptr<InodeState> fi,
+                                            clio::run::u64 new_size,
+                                            FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  if (new_size % kFsPageSize == 0) CLIO_CO_RETURN;  // no page is cut in two
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    FsAttr attr;
+    InodeAttrLocked(*fi, &attr);
+    if (new_size >= attr.size_) CLIO_CO_RETURN;
+  }
+  const clio::cte::core::TagId tag = fi->tag_id_;
+  const std::string name = std::to_string(new_size / kFsPageSize);
+  auto sz = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
+  CLIO_CO_AWAIT(sz);
+  if (sz->GetReturnCode() == clio::cte::core::kDataAwayRc) {
+    resp.rc_ = EHOSTDOWN;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
                                             const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  CLIO_CO_AWAIT(CheckCutPage(fi, new_size, resp));
+  if (resp.rc_ != 0) CLIO_CO_RETURN;  // nothing is changed yet
   std::shared_ptr<InodeState> size_hold;
   CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
@@ -868,6 +892,14 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     constexpr clio::run::u32 kNoSuchBlob = 1;  // a hole; not "owner lost"
     cut = bs->GetReturnCode() == kNoSuchBlob ||
           (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
+    // The page may exist on a node that is down. All of it goes.
+    const bool away =
+        bs->GetReturnCode() == clio::cte::core::kDataAwayRc;
+    if (away && boundary_off == 0 && new_size < old_size) {
+      auto tb = cte_.AsyncTruncateBlob(tag, bname, 0, PageQuery(tag, bname));
+      CLIO_CO_AWAIT(tb);
+      cut = tb->GetReturnCode() == 0 || tb->GetReturnCode() == kNoSuchBlob;
+    }
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
       auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
                                        PageQuery(tag, bname));

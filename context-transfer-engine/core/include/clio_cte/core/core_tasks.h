@@ -1140,6 +1140,13 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  * a reader may act on (a directory block that is not there, a hole).
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
+/**
+ * The blob's owner is up but lost its store, and the nodes with the copies
+ * can't be asked: whether the blob exists, and what is in it, is unknown.
+ * Nothing was changed. A put that replaces the whole blob works, as does a
+ * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 65;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,

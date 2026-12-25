@@ -234,6 +234,8 @@ clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
     // "Its owner is down" is what a container without a copy answers then.
     if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
         sz->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc ||
+        // Its owner without one, which can't say if there is one elsewhere.
+        sz->GetReturnCode() == clio::cte::core::kDataAwayRc ||
         (sz->GetReturnCode() == 0 && sz->size_ == 0)) {
       rc = ENOENT;
       CLIO_CO_RETURN;
@@ -386,7 +388,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
   // empty directory: a create would then write a fresh block over the real
   // one.
   if (sz->GetReturnCode() != 0 && sz->GetReturnCode() != kCteBlobNotFoundRc) {
-    rc = EIO;
+    rc = ReadErrno(sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {

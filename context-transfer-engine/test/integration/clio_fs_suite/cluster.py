@@ -543,7 +543,9 @@ class Cluster:
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
                f'    remote_copies: {0 if only_local else REMOTE_COPIES}\n'
-               f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
+               # CLIO_SUITE_NO_HANDOFF_LOG=1: the module's default, no lists
+               + ('' if os.environ.get('CLIO_SUITE_NO_HANDOFF_LOG') == '1' else
+                  f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n'))
       fs_next = '561.0'
     targets = (f'    targets:\n'
                f'      neighborhood: {self.neighborhood}\n'
@@ -697,6 +699,7 @@ compose:
              f'{self.local_root}/test_hold_flush '
              f'{self.local_root}/test_peer_record '
              f'{self.local_root}/test_root_hold '
+             f'{self.local_root}/test_hold_store_ids '
              f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
