@@ -6143,12 +6143,12 @@ RouteResult IpcManager::RouteTask(Future<Task> &future, bool force_enqueue) {
         future.SetComplete();
         return result;
       }
-      HLOG(kError, "RouteTask: RouteLocal returned {} for pool={} method={}, worker={}",
-           (int)result, task_ptr->pool_id_, task_ptr->method_,
-           worker ? (int)worker->GetId() : -1);
       if (worker) {
-        worker->AddToRetryQueue(task_ptr);
+        RetryOrFail(worker, future, result);
       } else {
+        HLOG(kError, "RouteTask: RouteLocal returned {} for pool={} method={} "
+             "on a non-worker thread", (int)result, task_ptr->pool_id_,
+             task_ptr->method_);
         // issue #822/#841: no worker context — this is a non-worker thread
         // (ServerInit's main thread, an embedded client). There is no retry
         // queue here, so the old code DROPPED the task on Retry/Dne and its
@@ -6242,6 +6242,20 @@ RouteResult IpcManager::RouteTask(Future<Task> &future, bool force_enqueue) {
   } else {
     return RouteGlobal(future, pool_queries);
   }
+}
+
+void IpcManager::RetryOrFail(Worker *worker, Future<Task> &future,
+                             RouteResult result) {
+  clio::run::shared_ptr<Task> task_ptr = future.GetTaskPtr();
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  if (result == RouteResult::Dne &&
+      pool_manager->GiveUpOnPool(task_ptr->pool_id_)) {
+    HLOG(kDebug, "RouteTask: pool {} is not on this node; failing its method "
+         "{}", task_ptr->pool_id_, task_ptr->method_);
+    worker->FailWithoutContainer(future, task_ptr);
+    return;
+  }
+  worker->AddToRetryQueue(future);
 }
 
 RouteResult IpcManager::RouteManyToOne(Future<Task> &future) {

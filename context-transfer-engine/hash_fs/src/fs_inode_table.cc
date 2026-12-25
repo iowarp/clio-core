@@ -158,6 +158,8 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
                                              int &rc, BlockLogInfo *log) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  auto *ipc = CLIO_IPC;
+  const clio::run::u64 epoch = ipc->GetMembershipEpoch();
   CLIO_CO_AWAIT(ReadBlockCte(dir, k, out, rc, log));
   // issue #1322: a stand-in may have changed the block while this home was
   // away, and the CTE copy holds those changes only once the replication
@@ -169,22 +171,40 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   // its store). EHOSTDOWN stays: the CTE has looked at the owner's copies on
   // the nodes that are up, and what another node has from an earlier outage
   // may lack names that the copy on the node that is down has.
+  const bool root_missing =
+      rc == ENOENT && k == 0 && dir == FsPack(FsRootId());
+  const bool root_lost = root_missing && NumContainers() > 1 &&
+                         NaturalBlockOwner(dir, k) == container_id_;
+  if (root_lost && !AllNodesUp()) {
+    // The same if this home does not know that it lost its store: it always
+    // had this table, unless the volume is new (#1745).
+    rc = EHOSTDOWN;
+    CLIO_CO_RETURN;
+  }
   if ((rc == 0 || rc == ENOENT) && NumContainers() > 1 &&
       BlockHome(dir, k) == container_id_ &&
       (NaturalBlockOwner(dir, k) != container_id_ ||
        SteadyMs() < standin_until_ms_.load(std::memory_order_acquire) ||
-       (rc == ENOENT && k == 0 && dir == FsPack(FsRootId())))) {
+       root_missing)) {
     auto si_copy = std::make_shared<InodeTableBlock>();
     int si_rc = 0;
     CLIO_CO_AWAIT(ReadBlockStandIn(dir, k, si_copy.get(), si_rc));
-    if (si_rc == 0 && (rc == ENOENT || si_copy->version_ > out->version_)) {
+    if (root_lost &&
+        (!AllNodesUp() || epoch != ipc->GetMembershipEpoch())) {
+      // One that went down meanwhile was left out, even if it is back: the
+      // copy found may be older than the one it has.
+      rc = EHOSTDOWN;
+    } else if (si_rc == 0 &&
+               (rc == ENOENT || si_copy->version_ > out->version_)) {
       HLOG(kWarning, "filesystem: block {}/{} took the stand-in's copy "
            "(version {}; CTE rc {})", dir, k, si_copy->version_, rc);
       *out = std::move(*si_copy);
       rc = 0;
       if (log != nullptr) *log = BlockLogInfo();  // the blob is not this copy
     } else if (si_rc == EIO) {
-      rc = EIO;  // our copy may lack names: not served, and not written over
+      // Our copy may lack names: not served, and not written over. A missing
+      // "/" is looked for again.
+      rc = root_missing ? EHOSTDOWN : EIO;
     }
   }
   CLIO_CO_RETURN;
@@ -919,16 +939,27 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
   slot->blob_log_frames_ =
       log.frames_ > 1 ? static_cast<clio::run::u32>(log.frames_ - 1) : 0;
   slot->blob_end_ = log.valid_bytes_;
+  bool root_made = false;  // empty although the volume is not new
   if (lrc == ENOENT && dir == FsPack(FsRootId()) && k == 0) {
     // "/" exists by definition: its home materializes its table on first
-    // use (its inode record is materialized by its own home, EnsureInode).
-    // Never when its entries may be on a node that is down: that is not
-    // ENOENT (MissingRecordErrno).
-    slot->blk_.dir_ = dir;
-    slot->blk_.version_ = 1;
-    slot->blk_.mtime_ = NowNs();
-    slot->persist_dirty_ = true;
-    lrc = 0;
+    // use (its inode record is materialized by its own home, EnsureInode),
+    // but only once every node says that it has no copy of one (#1745).
+    bool mine = false;
+    CLIO_CO_AWAIT(BeginAsk(dir, &mine, lrc));
+    if (mine) {
+      CLIO_CO_AWAIT(ConfirmAbsent(dir, false, lrc));
+      EndAsk(dir, lrc);
+    }
+    if (lrc == 0 && BlockHome(dir, k) != container_id_) {
+      lrc = kFsRedirect;  // as in MakeTable (#1683)
+    }
+    if (lrc == 0) {
+      slot->blk_.dir_ = dir;
+      slot->blk_.version_ = 1;
+      slot->blk_.mtime_ = NowNs();
+      slot->persist_dirty_ = true;
+      root_made = came_back_empty_.load();
+    }
   }
   slot->home_ = true;
   slot->durable_version_ = slot->persist_dirty_ ? 0 : slot->blk_.version_;
@@ -956,6 +987,7 @@ clio::run::TaskResume Runtime::LoadHomeBlock(clio::run::u64 dir,
     // The jump is an image, so it also compacts whatever log the blob held.
     SettleBlobWriteLocked(*slot, image, wrc);
   }
+  if (root_made) CLIO_CO_AWAIT(NoteMadeEmpty(dir));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2629,17 +2661,21 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
   if ((req.flags_ & kCreateRepair) != 0) {
     // Only when truly missing (a crash between rmdir's halves left the
     // parent's row but not the table).
-    std::shared_ptr<TableBlockSlot> have;
-    int lrc = 0;
-    CLIO_CO_AWAIT(LoadBlock(req.dir_id_, 0, have, lrc));
-    if (lrc != ENOENT) {
-      resp.rc_ = static_cast<clio::run::u32>(lrc);
-      CLIO_CO_RETURN;
-    }
+    CLIO_CO_AWAIT(RepairTable(req, resp));
+    CLIO_CO_RETURN;
   }
+  int rc = 0;
+  CLIO_CO_AWAIT(MakeTable(req.dir_id_, rc));
+  resp.rc_ = static_cast<clio::run::u32>(rc);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::MakeTable(clio::run::u64 dir, int &rc) {
+  CLIO_TASK_BODY_BEGIN
   auto slot = std::make_shared<TableBlockSlot>();
   InodeTableBlock &b = slot->blk_;
-  b.dir_ = req.dir_id_;
+  b.dir_ = dir;
   b.version_ = 1;
   b.mtime_ = NowNs();
   slot->home_ = true;
@@ -2650,15 +2686,14 @@ clio::run::TaskResume Runtime::CreateTable(const FsReq &req, FsResp &resp) {
     if (BlockHome(b.dir_, 0) != container_id_) {
       // The home came back during the load and may have made the table, with
       // names in it: an empty one from here would replace it (#1683).
-      resp.rc_ = kFsRedirect;
+      rc = kFsRedirect;
       CLIO_CO_RETURN;
     }
     blocks_[TableBlockKey{b.dir_, 0}] = slot;
   }
-  int rc = 0;
+  rc = 0;
   CLIO_CO_AWAIT(CommitBlock(slot, b.version_, rc));
   if (rc != 0) ForgetNewBlock(slot);
-  resp.rc_ = static_cast<clio::run::u32>(rc);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2791,8 +2826,23 @@ clio::run::TaskResume Runtime::SealTable(clio::run::u64 dir, bool seal,
     r.a_ = seal ? 1 : 0;
     FsResp resp;
     CLIO_CO_AWAIT(CallBlockHome(dir, k, kTableSeal, r, resp));
+    if (resp.rc_ == ENOENT && seal && k == 0) {
+      // The caller has its name, so the directory exists and lost its table.
+      // Make that again, or say why not: never "no such file" (#1745).
+      FsReq t;
+      t.dir_id_ = dir;
+      t.flags_ = kCreateRepair;
+      FsResp tr;
+      CLIO_CO_AWAIT(CallBlockHome(dir, 0, kTableCreate, t, tr));
+      resp = tr;
+      if (tr.rc_ == 0) {
+        FsResp again;
+        CLIO_CO_AWAIT(CallBlockHome(dir, 0, kTableSeal, r, again));
+        resp = again;
+      }
+    }
     if (resp.rc_ != 0 && seal) {
-      rc = resp.rc_ == kFsRedirect ? EBUSY : static_cast<int>(resp.rc_);
+      rc = static_cast<int>(resp.rc_);
       break;
     }
     sealed.push_back(k);

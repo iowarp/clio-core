@@ -246,6 +246,18 @@ class PoolManager {
   bool WasDestroyed(PoolId pool_id) const;
 
   /**
+   * A task found no container of `pool_id` on this node: whether to fail it
+   * now instead of trying again. The wait (runtime.missing_pool_wait_ms)
+   * counts from the first task that missed the pool, not per task, so
+   * thousands of reads of a device that is gone do not each wait. A pool being
+   * created here is always waited for; one destroyed here never is. Logs once
+   * per pool when tasks begin to wait and when they start to fail.
+   * @param pool_id the pool that is not here
+   * @return true to fail the task
+   */
+  bool GiveUpOnPool(PoolId pool_id);
+
+  /**
    * Check if a specific container exists on this node for a given pool
    * @param pool_id Pool identifier
    * @param container_id Container identifier
@@ -613,6 +625,16 @@ class PoolManager {
    * stopped. Guarded by pool_metadata_mutex_.
    */
   std::vector<std::pair<std::string, DynamicContainer>> retired_containers_;
+  /** A pool that tasks did not find here (see GiveUpOnPool). */
+  struct MissingPool {
+    std::chrono::steady_clock::time_point since_;  ///< first task
+    std::chrono::steady_clock::time_point last_;   ///< latest task
+    bool gave_up_ = false;                         ///< tasks fail now (logged)
+  };
+  /** A pool is here (again): the next miss waits anew. @param pool_id it */
+  void ForgetMissingPool(PoolId pool_id);
+  std::unordered_map<PoolId, MissingPool> missing_pools_;
+  std::mutex missing_pools_mu_;
   /** Pools destroyed on this node and not re-created (see WasDestroyed). */
   std::unordered_set<PoolId> destroyed_pools_;
   mutable std::mutex destroyed_pools_mu_;
