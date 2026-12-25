@@ -71,56 +71,53 @@ TEST_CASE("compare: again while a node did not answer", "[compare]") {
   REQUIRE(s.Begin(kKey) == 0);
 }
 
-TEST_CASE("compare: never after a delete, also if it came first",
-          "[compare]") {
-  for (bool up : {false, true}) {
-    CompareStates first;
-    REQUIRE_FALSE(first.Changed(kKey, true, up));
-    REQUIRE(first.Begin(kKey) == 0);
-    CompareStates open;
-    open.End(kKey, open.Begin(kKey), false);
-    REQUIRE_FALSE(open.Changed(kKey, true, up));
-    REQUIRE(open.Begin(kKey) == 0);
-    REQUIRE_FALSE(open.Changed(kKey, false, true));  // written anew
-    REQUIRE(open.Begin(kKey) == 0);
+TEST_CASE("compare: not while bytes are being removed", "[compare]") {
+  CompareStates s;
+  {
+    CompareStates::Hold a, b;
+    REQUIRE_FALSE(s.Changed(kKey, &a));
+    REQUIRE_FALSE(s.Changed(kKey, &b));
+    REQUIRE(s.Begin(kKey) == 0);
+    a.End();
+    REQUIRE(s.Begin(kKey) == 0);  // the other one is still at it
   }
-}
-
-TEST_CASE("compare: a write that missed a copy ends it", "[compare]") {
-  CompareStates s;
-  s.Changed(kKey, false, false);
-  REQUIRE(s.Begin(kKey) == 0);
-  CompareStates later;  // the first write reached the copy, the second not
-  later.Changed(kKey, false, true);
-  later.Changed(kKey, false, false);
-  REQUIRE(later.Begin(kKey) == 0);
-}
-
-TEST_CASE("compare: once at most after a write the copy has", "[compare]") {
-  CompareStates s;
-  s.Changed(kKey, false, true);
-  const auto r = s.Begin(kKey);
-  REQUIRE(r != 0);
-  s.End(kKey, r, false);
-  REQUIRE(s.Begin(kKey) == 0);
+  REQUIRE(s.Size() == 0);
+  REQUIRE(s.Begin(kKey) != 0);
 }
 
 TEST_CASE("compare: a change stops the running one", "[compare]") {
-  CompareStates gone;
-  const auto r = gone.Begin(kKey);
-  REQUIRE(gone.Changed(kKey, true, true));
-  REQUIRE_FALSE(gone.Running(kKey, r));
-  gone.End(kKey, r, false);
-  REQUIRE(gone.Begin(kKey) == 0);
-
-  CompareStates written;
-  const auto a = written.Begin(kKey);
-  REQUIRE(written.Changed(kKey, false, true));
-  const auto b = written.Begin(kKey);  // compared anew
+  CompareStates s;
+  const auto a = s.Begin(kKey);
+  REQUIRE(s.Changed(kKey, nullptr));
+  REQUIRE_FALSE(s.Running(kKey, a));
+  const auto b = s.Begin(kKey);  // compared anew
   REQUIRE(b != 0);
-  REQUIRE_FALSE(written.Running(kKey, a));
-  written.End(kKey, a, true);  // the stopped one ends nothing
-  REQUIRE(written.Running(kKey, b));
+  REQUIRE_FALSE(s.Running(kKey, a));
+  s.End(kKey, a, true);  // the stopped one ends nothing
+  REQUIRE(s.Running(kKey, b));
+}
+
+TEST_CASE("compare: changes leave nothing behind", "[compare]") {
+  CompareStates s;
+  for (int i = 0; i < 100000; ++i) {
+    const std::string key = "1.3/" + std::to_string(i);
+    s.Changed(key, nullptr);
+    CompareStates::Hold hold;
+    s.Changed(key, &hold);
+  }
+  REQUIRE(s.Size() == 0);
+}
+
+TEST_CASE("compare: what was compared takes bounded memory", "[compare]") {
+  constexpr size_t kMax = 1000;
+  CompareStates s(kMax);
+  for (int i = 0; i < 100000; ++i) {
+    const std::string key = "1.4/" + std::to_string(i);
+    s.End(key, s.Begin(key), true);
+    REQUIRE(s.Begin(key) == 0);
+    REQUIRE(s.Size() <= kMax);
+  }
+  REQUIRE(s.Begin("1.4/0") != 0);  // dropped: compared once more
 }
 
 SIMPLE_TEST_MAIN()

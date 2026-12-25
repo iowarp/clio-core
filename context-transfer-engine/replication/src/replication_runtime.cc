@@ -10,11 +10,6 @@
 
 namespace clio::cte::replication {
 
-namespace {
-/** The core's answer for a blob it does not have (GetBlobSize). */
-constexpr clio::run::u32 kBlobNotFoundRc = 1;
-}  // namespace
-
 /**
  * Chunk size for primary → replica copies. Bounds the bounce buffer for
  * arbitrarily large blobs; each chunk is one GetBlob + one replica-targeted
@@ -144,6 +139,8 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   // NeedsReplicationFlushBarrier().
   if (task->query_ == "replicate_period_ms") {
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
+  } else if (task->query_ == "copy_lists") {
+    task->results_[container_id_] = CopyLists();
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -1119,7 +1116,12 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   }
   const std::string key = BlobKey(tag_id, blob_name);
   const clio::run::u64 round = compare_.Begin(key);
-  if (round == 0) CLIO_CO_RETURN;  // compared since the restart, or changed
+  if (round == 0) CLIO_CO_RETURN;  // compared since the restart
+  // Asked after Begin(): a change that ended before is on the list by now.
+  if (CopyMissedChange(key)) {
+    compare_.End(key, round, false);
+    CLIO_CO_RETURN;
+  }
   bool answered = true;
   auto *cte = GetCoreClient();
   clio::run::u64 have = 0;
@@ -1159,21 +1161,27 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   CLIO_TASK_BODY_END
 }
 
-bool Runtime::CopyNodesUp() {
-  const clio::run::u32 n = NumContainers();
-  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
-    if (!ContainerAlive((container_id_ + i) % n)) return false;
-  }
-  return true;
-}
-
 bool Runtime::NoteCompareChange(const TagId &tag_id,
-                                const std::string &blob_name, bool drops) {
+                                const std::string &blob_name,
+                                CompareStates::Hold *hold) {
   if (!is_restart_ || config_.remote_copies_ <= 0 ||
       OwnerOf(tag_id, blob_name) != container_id_) {
     return false;
   }
-  return compare_.Changed(BlobKey(tag_id, blob_name), drops, CopyNodesUp());
+  return compare_.Changed(BlobKey(tag_id, blob_name), hold);
+}
+
+std::unique_ptr<CompareStates::Hold[]> Runtime::NoteBatchChange(
+    const clio::cte::core::MultiPutBatchView &batch) {
+  auto holds = std::make_unique<CompareStates::Hold[]>(batch.size());
+  for (size_t d = 0; d < batch.size(); ++d) {
+    if (!batch.RecordValid(d)) continue;
+    const auto &desc = batch.descs_[d];
+    const bool drops = (desc.flags_ & clio::cte::core::kCtePutReplace) != 0;
+    NoteCompareChange(desc.tag_id_, desc.blob_name_,
+                      drops ? &holds[d] : nullptr);
+  }
+  return holds;
 }
 
 clio::run::TaskResume Runtime::AwaitFetch(const TagId &tag_id,

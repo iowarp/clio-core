@@ -2468,7 +2468,8 @@ def t_old_copy_stays_old(ctx):
   deleted, cut and rewritten meanwhile. When the copies come back they are
   older: nothing deleted may return, and nothing may get its old size or
   bytes back (#1602). Half of the files are changed without a look at them
-  before."""
+  before. What the node remembers about its copies must be gone once they are
+  up to date."""
   n, home, holder, via, size = len(ctx.hosts), 1, 2, 0, 64 * 1024
   files = [f'{ctx.dir}/d{k}/f' for k in range(64)]
   for k, p in enumerate(files):
@@ -2497,6 +2498,9 @@ def t_old_copy_stays_old(ctx):
       ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
   ctx.metrics['changed'] = str(done)
   ctx.check(all(done.values()), f'some kind of change never worked: {done}')
+  before = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+  ctx.check(before.get('missed', 0) > 0,
+            f'the restarted node lists no change its copies missed: {before}')
   _bring_back(ctx, holder)
   time.sleep(15)
   for i in range(n):
@@ -2507,6 +2511,29 @@ def t_old_copy_stays_old(ctx):
                   f'node{i}: deleted {p} is back: {r}')
       else:
         ctx.ok(i, 'verify_file', path=p, size=w[0], seed=w[1])
+  after = _await_no_missed(ctx, 150)
+  # Files that come and go must leave nothing behind on the restarted node.
+  for k in range(300):
+    p = f'{ctx.dir}/d{k % 8}/churn{k}'
+    ctx.ok(via, 'write_file', path=p, size=4096, seed=k, fsync=k % 10 == 0)
+    ctx.ok(via, 'unlink', path=p)
+  churned = _await_no_missed(ctx, 150)
+  ctx.metrics['copy_lists'] = (f'{before} -> {after.get(home)} -> after 300 '
+                               f'more files {churned.get(home)}')
+
+
+def _await_no_missed(ctx, timeout):
+  """Wait until no copy lacks a change its owner knows of.
+  @return {container: its lists}"""
+  t0, lists = time.time(), {}
+  while time.time() - t0 < timeout:
+    lists = ctx.cl.copy_lists(ctx.hosts[0])
+    if len(lists) == len(ctx.hosts) and not any(
+        s['missed'] or s['missed_xattrs'] for s in lists.values()):
+      return lists
+    time.sleep(2)
+  ctx.check(False, f'copies still lack changes after {timeout} s: {lists}')
+  return lists
 
 
 # Size tests (#1690): files homed on one node grow in steps, an fsync after

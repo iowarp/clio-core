@@ -28,6 +28,9 @@
 
 namespace clio::cte::replication {
 
+/** The core's answer for a blob it does not have. */
+inline constexpr clio::run::u32 kBlobNotFoundRc = 1;
+
 /**
  * Replication chimod runtime (issue #886). The CTE core stores replicas and
  * addresses them (Context::replica_); this module owns ALL replica policy —
@@ -308,16 +311,23 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                                    bool &healed);
 
   /**
-   * A blob this container owns is about to change: from now on a copy may be
-   * older, and must not be fetched back (CompareStates::Changed).
+   * A blob this container owns is about to change: a comparison with its
+   * copies that is running must not fetch one any more.
    * @param tag_id the blob's tag
    * @param blob_name the blob's name
-   * @param drops the change removes bytes
+   * @param hold armed if given: the change removes bytes, and no comparison
+   *        starts until the hold ends, after the copies were dealt with
    * @return whether the copy may be being fetched right now. A change that
    *         does not take the blob's write token must AwaitFetch() then
    */
   bool NoteCompareChange(const TagId &tag_id, const std::string &blob_name,
-                         bool drops);
+                         CompareStates::Hold *hold);
+
+  /** NoteCompareChange() for every record of a batch.
+   *  @param batch the records, all owned here
+   *  @return one hold per record */
+  std::unique_ptr<CompareStates::Hold[]> NoteBatchChange(
+      const clio::cte::core::MultiPutBatchView &batch);
 
   /**
    * Wait until nobody holds a blob's write token, so a fetch of its copy that
@@ -328,9 +338,28 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume AwaitFetch(const TagId &tag_id,
                                    const std::string &blob_name);
 
-  /** @return whether every node that holds copies of this container's blobs
-   *  is up */
-  bool CopyNodesUp();
+  /** @return whether a copy of a blob owned here missed a change and may
+   *  still lack it: nothing may be fetched from it.
+   *  @param key the blob's BlobKey */
+  bool CopyMissedChange(const std::string &key);
+
+  /** List the copies of a blob owned here as having missed a change.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param except a container whose copy is current */
+  void NoteCopiesMissed(const TagId &tag, const std::string &name,
+                        clio::run::u32 except);
+
+  /** @return the sizes of the lists about copies, as JSON */
+  std::string CopyLists();
+
+  /** Delete `holder`'s copy of a blob this owner no longer has.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param holder the container that holds the copy
+   *  @param ok set to whether the copy is gone (or never was there) */
+  clio::run::TaskResume DeleteCopy(TagId tag, std::string name,
+                                   clio::run::u32 holder, bool &ok);
 
   /**
    * Before a primary write that starts at `write_off`: if the primary holds
@@ -466,12 +495,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::unordered_set<clio::run::u32> pushing_;
   /** Blobs whose remote copy on a holder container missed a mirror (the
    *  holder was down or the put failed), by holder: BlobKey -> (tag, name).
-   *  The HandoffSweep re-copies them once the holder is alive. */
+   *  The HandoffSweep re-copies them once the holder is alive. Deletes and
+   *  truncates too: until then nothing is fetched from such a copy. */
   std::mutex remirror_mu_;
   std::unordered_map<clio::run::u32,
                      std::unordered_map<std::string,
                                         std::pair<TagId, std::string>>>
       remirror_;
+  /** What a sweep took from remirror_ and has not finished: the copy is still
+   *  the older one. By holder: BlobKeys. Guarded by remirror_mu_. */
+  std::unordered_map<clio::run::u32, std::unordered_set<std::string>>
+      remirroring_;
   /** A tag xattr change a copy holder missed. */
   struct OwedXattr {
     TagId tag_;
@@ -508,6 +542,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);
+  /** A copy TakeDueRemirrors() gave out is current now, or is listed again.
+   *  @param holder its container  @param key the blob's BlobKey */
+  void EndRemirror(clio::run::u32 holder, const std::string &key);
   /** Take the stale-copy lists of live holders whose backoff has passed.
    *  @return (holder, blobs) to re-copy now */
   std::vector<std::pair<clio::run::u32,
@@ -655,11 +692,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param tag blob's tag
    * @param name blob name
    * @param hold the operation's hold
-   * @param drops the operation removes bytes (NoteCompareChange)
-   * @return what NoteCompareChange() returned
    */
-  bool HoldChange(const TagId &tag, const std::string &name, OwedHold *hold,
-                  bool drops);
+  void HoldChange(const TagId &tag, const std::string &name, OwedHold *hold);
   /** Log one change of this owner (owed_->mu_ held).
    * @param key blob key
    * @param at when it was made
@@ -965,8 +999,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
-  /** Which blobs are still to be compared with their remote copies since
-   *  this restart (ReconcilePrimaryWithRemote); keys from BlobKey. */
+  /** Comparisons of blobs with their remote copies since this restart
+   *  (ReconcilePrimaryWithRemote); keys from BlobKey. */
   CompareStates compare_;
 };
 
