@@ -1151,20 +1151,6 @@ int Runtime::ApplyInodePush(const FsReq &req) {
   return 0;
 }
 
-bool Runtime::RecordNewer(const std::string &a, const std::string &b,
-                          bool root) {
-  Inode ia, ib;
-  clio::run::u64 sa = 0, sb = 0;
-  clio::run::u32 wa = 0, wb = 0;
-  bool fa = false, fb = false;
-  if (!DecodeInodeRecord(a, &ia, &sa, &wa, &fa)) return false;
-  if (!DecodeInodeRecord(b, &ib, &sb, &wb, &fb)) return true;
-  // "/" made anew while the nodes with its real record were down is not
-  // newer than that record, whatever its time says.
-  if (root && fa != fb) return fb;
-  return ia.ctime_ > ib.ctime_;
-}
-
 clio::run::u64 Runtime::PeerDeadlineMs(clio::run::u32 c,
                                        clio::run::u64 limit_ms) {
   const clio::run::u64 now = SteadyMs();
@@ -1287,11 +1273,9 @@ clio::run::TaskResume Runtime::AskPeerRecords(
     }
     if (!asked[i]->found_) continue;
     const std::string theirs = asked[i]->value_.str();
-    if (rec->empty() ||
-        RecordNewer(theirs, *rec, packed == FsPack(FsRootId()))) {
-      *rec = theirs;
-      *from = c;
-    }
+    bool taken = false;
+    MergeRecord(rec, theirs, packed == FsPack(FsRootId()), &taken);
+    if (taken) *from = c;
   }
   peers->swap(silent);
   CLIO_CO_RETURN;
@@ -1423,16 +1407,19 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
         CLIO_CO_RETURN;
       }
     }
-    if (!theirs.empty() && (!*found || RecordNewer(theirs, *rec, root))) {
-      CLIO_CO_AWAIT(StoreInodeRec(packed, theirs, rc));
+    std::string merged = *found ? *rec : std::string();
+    bool taken = false;
+    if (!theirs.empty() && MergeRecord(&merged, theirs, root, &taken)) {
+      CLIO_CO_AWAIT(StoreInodeRec(packed, merged, rc));
       if (rc != 0) {
         // Not kept here: serve nothing rather than the older record.
         rc = EIO;
         CLIO_CO_RETURN;
       }
-      HLOG(kWarning, "filesystem: inode {} took the newer record that "
-           "container {} holds", packed, from);
-      *rec = theirs;
+      HLOG(kWarning, "filesystem: inode {} took the newer {} that "
+           "container {} holds", packed, taken ? "record" : "link count",
+           from);
+      *rec = merged;
       *found = true;
     }
     // The other copy stays: it is the replication chimod's copy for the
@@ -1496,7 +1483,9 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
   clio::run::u32 writer = kNoRecWriter;
   bool fresh = false, unwritten = false;
   std::shared_ptr<InodeState> held;
-  bool newer = found && DecodeInodeRecord(rec, &now, &size, &writer, &fresh);
+  const bool read =
+      found && DecodeInodeRecord(rec, &now, &size, &writer, &fresh);
+  bool newer = read;
   now.tag_id_ = FsUnpack(packed);  // not in the record
   for (;;) {
     {
@@ -1537,6 +1526,10 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
     }
     InodeState &fi = *it->second;
     if (newer && now.ctime_ > fi.ctime_) TakeNewerAttrsLocked(now, &fi);
+    if (read && MergeLinks(&fi, now)) {
+      fi.holders_unknown_ = true;
+      LogInode(fi);  // a store under way may still write the old count
+    }
     fi.peer_loss_ = verified ? loss : kUnverified;
   }
   CLIO_CO_RETURN;
@@ -1566,7 +1559,11 @@ clio::run::TaskResume Runtime::HoldSize(std::shared_ptr<InodeState> fi,
 }
 
 void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
-  fi->nlink_ = now.nlink_;
+  if (!LinksComparable(*fi, now)) {
+    // Else MergeLinks says.
+    fi->nlink_ = now.nlink_;
+    fi->orphan_ = now.orphan_;
+  }
   fi->mode_ = now.mode_;
   fi->uid_ = now.uid_;
   fi->gid_ = now.gid_;
@@ -1575,7 +1572,6 @@ void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
   // no record holds yet is later than anything in `now`.
   fi->mtime_ = fi->dirty_ ? std::max(fi->mtime_, now.mtime_) : now.mtime_;
   fi->ctime_ = now.ctime_;
-  fi->orphan_ = now.orphan_;
   fi->has_xattr_ = fi->has_xattr_ || now.has_xattr_;
   fi->push_seq_ = std::max(fi->push_seq_, now.push_seq_);
   // Copies registered with the home meanwhile: the next change tells all.
@@ -1828,6 +1824,8 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(
     if (err != nullptr) *err = EIO;
     CLIO_CO_RETURN;
   }
+  // A record of an earlier build: its link changes are counted from here.
+  if (fi->links_from_ == kLinksUncounted) fi->links_from_ = fi->ctime_;
   fi->tag_id_ = tag;
   {
     int src = 0;

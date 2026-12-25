@@ -670,8 +670,8 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     InodeAttrLocked(*fi, &resp.attr_);
     return 0;
   }
-  const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
-  fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
+  ChangeLinks(fi.get(), container_id_, delta,
+              (req.flags_ & kNlinkTakeBack) != 0);
   fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
   InodeAttrLocked(*fi, &resp.attr_);
   if (fi->nlink_ == 0) {
