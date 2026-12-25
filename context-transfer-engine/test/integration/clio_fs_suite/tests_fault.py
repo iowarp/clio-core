@@ -3115,23 +3115,22 @@ def t_nodes_started_a_minute_apart(ctx):
         round(time.time() - t0, 1)
 
 
-def _reads_of_known_files(ctx, via, files, late):
-  """Read each file (the k-th has 64 bytes of seed k) that node `via` can look
-  up. One that cannot be read must say within 5 s that the host is down; what
-  does otherwise is added to `late`.
+def _reads_of_open_files(ctx, via, handles, late):
+  """Read the files {k: handle} that node `via` opened before the outage (the
+  k-th has 64 bytes of seed k): they need no name, which may be lost as well.
+  One that cannot be read must say within 5 s that the host is down; what does
+  otherwise is added to `late`.
   @return the errors"""
   errs = []
-  for k, p in enumerate(files):
-    if not ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE).get('ok'):
-      continue
+  for k, h in handles.items():
     t0 = time.time()
-    r = ctx.call(via, 'verify_file', path=p, size=64, seed=k,
+    r = ctx.call(via, 'fpread_verify', h=h, off=0, length=64, seed=k,
                  timeout=OP_DEADLINE)
     took = time.time() - t0
-    if not r.get('ok'):
-      errs.append(str(r.get('err'))[:80])
-      if took > 5 or 'EHOSTDOWN' not in str(r.get('err')):
-        late.append(f'read of {p}: {errs[-1]} in {took:.1f} s')
+    if not r.get('ok') or r.get('ret'):
+      errs.append(str(r.get('err') or f'wrong data: {r["ret"]}')[:80])
+      if took > 5 or 'EHOSTDOWN' not in errs[-1]:
+        late.append(f'read of file {k}: {errs[-1]} in {took:.1f} s')
   return errs
 
 
@@ -3143,7 +3142,7 @@ def t_emptied_while_node_down(ctx):
   such file: a program would then create it again (#1602, #1606). Once the
   failover had its time, it says so at once: where the only copy is lost too,
   each access used to wait 15 s and then report an I/O error (#1761). The same
-  for the data of a file that can still be looked up."""
+  for the data of a file that is still open."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
   gone, late, unread = {}, [], 0
   for down in (i for i in range(n) if i != home):
@@ -3153,13 +3152,15 @@ def t_emptied_while_node_down(ctx):
       ctx.ok(k % n, 'makedirs', path=d)
       ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
       files.append(f'{d}/f')
+    via = next(i for i in range(n) if i not in (home, down))
+    handles = {k: ctx.ok(via, 'open', path=p) for k, p in enumerate(files)
+               if k % n != via}  # not those it wrote: it has their data
     for i in (home, down):
       cl.kill_fuse(ctx.hosts[i])
       cl.kill_runtime(ctx.hosts[i])
     cl.wipe(ctx.hosts[home])
     cl.start_runtime(ctx.hosts[home])
     ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
-    via = next(i for i in range(n) if i not in (home, down))
     for when in ('at once', '30 s later'):
       said, slowest = [], 0.0
       for p in files:
@@ -3175,10 +3176,10 @@ def t_emptied_while_node_down(ctx):
                f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
       if when != 'at once':
-        errs = _reads_of_known_files(ctx, via, files, late)
+        errs = _reads_of_open_files(ctx, via, handles, late)
         unread += len(errs)
-        ctx.note(f'node{down} down: the data of {len(errs)} more cannot be '
-                 f'read, {sorted(set(errs))}')
+        ctx.note(f'node{down} down: {len(errs)} of {len(handles)} open files '
+                 f'cannot be read, {sorted(set(errs))}')
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
     ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
@@ -3187,9 +3188,11 @@ def t_emptied_while_node_down(ctx):
         cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
+    for h in handles.values():
+      ctx.call(via, 'close', h=h, timeout=OP_DEADLINE)
   ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread)
-  ctx.check(unread > 0, 'the data of every known file could be read: that '
-                        'part checked nothing')
+  ctx.check(unread > 0, 'every open file could be read: that part checked '
+                        'nothing')
   ctx.check(not any(gone.values()),
             f'existing files called missing: {gone}')
   ctx.check(not late, f'{len(late)} accesses did not say at once that the host '
