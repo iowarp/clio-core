@@ -620,6 +620,15 @@ class IpcManager {
    * (used by EnqueueRuntime which cannot execute tasks directly). */
   RouteResult RouteTask(Future<Task> &future, bool force_enqueue = false);
 
+  /**
+   * On a worker, a task found no container: route it again later, or fail it
+   * with kUnknownPoolRc once its pool has been missing for too long.
+   * @param worker the current worker
+   * @param future the task's future
+   * @param result what RouteLocal said (Retry: plugged, always waits)
+   */
+  void RetryOrFail(Worker *worker, Future<Task> &future, RouteResult result);
+
   /** Resolve a pool query into concrete physical addresses */
   std::vector<PoolQuery> ResolvePoolQuery(const PoolQuery &query,
                                           PoolId pool_id,

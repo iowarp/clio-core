@@ -180,6 +180,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Caches granted by an earlier incarnation of this container run out by
   // started_ms_ + lease; resync pushes wait at most that long for them.
   started_ms_ = SteadyMs();
+  start_token_ = static_cast<clio::run::u64>(
+      std::chrono::system_clock::now().time_since_epoch().count());
   // Directory blocks this container is home for live in memory, each
   // persisted as an image plus appended delta frames in its own CTE blob.
   dir_ready_.store(true, std::memory_order_release);
@@ -364,6 +366,12 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   if (task->query_ == "num_containers") {
     task->results_[container_id_] = std::to_string(NumContainers());
   }
+  // "tables_made_empty": directories of this container whose table was found
+  // on no node and made anew, empty (NoteMadeEmpty). `clio_run monitor --once
+  // --query pool_stats://<pool>:broadcast:tables_made_empty` shows it.
+  if (task->query_ == "tables_made_empty") {
+    task->results_[container_id_] = std::to_string(made_empty_.load());
+  }
   task->SetReturnCode(0);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -437,6 +445,10 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
     FsResp cr;
     CLIO_CO_AWAIT(CallShard(BlockHome(e.id_, 0), kTableCreate, r, cr));
     CLIO_CO_AWAIT(StatDir(e.id_, resp));
+    // Not made, and why: the name exists, so this is not "no such file".
+    if (resp.rc_ == ENOENT && cr.rc_ != 0 && cr.rc_ != kFsRedirect) {
+      resp.rc_ = cr.rc_;
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1232,8 +1244,9 @@ clio::run::TaskResume Runtime::SyncInodeSize(
     CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
     if (!at_home) CLIO_CO_RETURN;  // answered by the serving container
     int rc = 0;
-    CLIO_CO_AWAIT(EnsureInode(packed, &rc));
-    const bool loaded = FindInode(packed) != nullptr;
+    std::shared_ptr<InodeState> held;  // until its record is stored
+    CLIO_CO_AWAIT(EnsureInode(packed, &rc, /*change=*/false, &held));
+    const bool loaded = held != nullptr;
     if (rc == 0 && !loaded && InodeIsGone(packed)) {
       task->return_code_ = 0;  // removed: there is nothing to keep
       CLIO_CO_RETURN;
@@ -1269,14 +1282,24 @@ clio::run::TaskResume Runtime::AdvanceSize(
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
   const clio::run::u64 adv_t0 = AdvNowUs();
-  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
+  int load_err = 0;
+  std::shared_ptr<InodeState> fi;
+  CLIO_CO_AWAIT(
+      EnsureInode(task->tag_packed_, &load_err, /*change=*/true, &fi));
+  if (load_err != 0) {
+    // A copy of an earlier outage may still be here: a change of it would
+    // store its old attributes as the newest record.
+    task->return_code_ = load_err;
+    CLIO_CO_RETURN;
+  }
   // Only a record this update dirties can fail it (see FlushInodes).
   const clio::run::u64 since = DirtySeq();
-  std::shared_ptr<InodeState> fi = FindInode(task->tag_packed_);
   if (fi == nullptr) {
     task->return_code_ = ENOENT;
     CLIO_CO_RETURN;
   }
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   // A size push means the file was WRITTEN (the adapter only sends one for a
   // handle that wrote): it is the file's new mtime. The size itself lives in
   // the file's stream (durable in the stream log once this returns). A raise
@@ -1316,6 +1339,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
       LogInode(*fi);
     }
   }
+  size_hold.reset();
   int ferr = 0;
   const clio::run::u64 adv_t1 = AdvNowUs();
   if (push_only) {
@@ -1423,7 +1447,9 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
   // Sieve-written files advance their logical size at close: the handle's
   // InodeState tracks the file across renames.
   clio::run::u32 size_rc = 0;
+  std::shared_ptr<InodeState> size_hold;
   if (task->advance_size_ != 0) {
+    CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
     CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_, clio::cte::stream::StreamSizeOp::kMax,
                              task->advance_size_, nullptr, nullptr, &size_rc));
   }
@@ -1439,6 +1465,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
       LogInode(*fi);
       }
   }
+  size_hold.reset();
   int ferr = 0;
   CLIO_CO_AWAIT(FlushInodes(&ferr, since));
   {
@@ -1877,6 +1904,8 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   clio::run::u64 new_size = 0;
   clio::run::u64 old_size = 0;
   const clio::run::u64 ws_t1 = SteadyUs();
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag_id, clio::cte::stream::StreamSizeOp::kMax,
@@ -1908,6 +1937,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
       g_wstats.pushed.fetch_add(1);
     }
   }
+  size_hold.reset();
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);

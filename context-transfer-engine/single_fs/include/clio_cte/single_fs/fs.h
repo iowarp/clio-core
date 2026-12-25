@@ -79,6 +79,12 @@ struct Options {
   u32 flush_ms = 100;                ///< journal flush and sync period
   u32 writeback_ms = 1000;           ///< item write-back period
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+  /** Convert a store with one data tag per file (kLayoutTagPerFile) at
+   *  mount, or finish a conversion. No way back; off, the mount refuses. */
+  bool convert_old = false;
+  /** A conversion moves about this many bytes between two syncs, and needs
+   *  that much free space. */
+  u64 convert_batch = 32u << 20;
 };
 
 /** One readdir result. */
@@ -513,12 +519,57 @@ class Fs {
   template <typename F>
   int CommitSuper(F change);
   /**
+   * CommitSuper with another layout and nothing else changed.
+   * @param layout kLayout*
+   * @return 0 or an errno
+   */
+  int CommitLayout(u32 layout);
+  /**
    * Load the current superblock into committed_. A blank store is formatted;
    * a store that holds anything but has no superblock this version can use is
    * refused and left as it is.
    * @return 0, EIO (no usable superblock) or EPROTO (another version's store)
    */
   int LoadSuper();
+  /**
+   * Whether committed_'s layout can be mounted: a store in an old layout, or
+   * half converted, only with Options::convert_old. Logs why not.
+   * @return 0 or EPROTO
+   */
+  int CheckLayout();
+
+  /**
+   * Move all file data of an old store (kLayoutTagPerFile, or a conversion
+   * cut short) into the shared data tag. Called before the journal is
+   * replayed, which then finds the data where it expects it. The superblock
+   * says kLayoutConverting while it runs; the mount sets the new layout after
+   * it. A crash at any point leaves a store that this function finishes.
+   * @return 0 or an errno (ENOSPC before the first change: nothing changed)
+   */
+  int ConvertOldData();
+  /**
+   * Whether a conversion may begin or go on; logs why not. Finds room for a
+   * batch: a conversion that goes on first drops the copies its last batch
+   * left, which hold the space it needs.
+   * @param files the files with a data tag of their own
+   * @param resumed whether it goes on with one begun before
+   * @return 0 or an errno, with no file's data changed
+   */
+  int PrepareConvert(const std::vector<Store::OldFile> &files, bool resumed);
+  /**
+   * Move the pages of `files` to the shared tag and delete the old ones.
+   * @param files the files with a data tag of their own
+   * @return 0 or an errno, having logged it
+   */
+  int MoveOldPages(const std::vector<Store::OldFile> &files);
+
+  /**
+   * Wait until the store has room for one conversion batch. Space freed by
+   * the batch before may take a moment.
+   * @return 0, ENOSPC or EIO
+   */
+  int WaitConvertRoom();
+
   /**
    * Test hook: CLIO_TEST_OLD_FORMAT=1 makes this build format and mount like
    * the builds before layout 2 (no layout bump, no core snapshot at mount).
@@ -528,7 +579,8 @@ class Fs {
 
   /**
    * Test hook: CLIO_TEST_KILL_AT=<point> ends the process at `point`
-   * without any cleanup, as a SIGKILL there would.
+   * without any cleanup, as a SIGKILL there would. "<point>:<n>" does so
+   * the n-th time the point is reached.
    * @param point name of this point
    */
   static void KillPoint(const char *point);

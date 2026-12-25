@@ -95,7 +95,19 @@ class Ctx:
     return '/'.join([self.dir] + [str(x) for x in parts])
 
   def call(self, i, op, timeout=120, **args):
-    """Run op on node i; raise on hang, return reply."""
+    """Run op on node i; raise on hang, return reply. A verify_file that
+    could read the file but found other bytes than were written counts as
+    failed ('wrong' is set in the reply), so nobody has to remember to look at
+    its verdict; verdict() gives it to those who tell the two apart."""
+    r = self.verdict(i, op, timeout=timeout, **args)
+    if op == 'verify_file' and r.get('ok') and not r['ret']['ok']:
+      r = dict(r, ok=False, wrong=True, err=f'wrong contents: {r["ret"]}')
+    return r
+
+  def verdict(self, i, op='verify_file', timeout=120, **args):
+    """Like call(), but the reply is as the agent gave it: for verify_file
+    r['ok'] says that the file could be read, r['ret']['ok'] that it is
+    right."""
     r = self.a(i).call(op, timeout=timeout, **args)
     if r.get('hang') or r.get('agent_dead'):
       self.hang_hosts.add(self.hosts[i % len(self.hosts)])
@@ -191,6 +203,7 @@ def load_tests():
   import tests_cache  # noqa: F401
   import tests_coherence  # noqa: F401
   import tests_ids  # noqa: F401
+  import tests_newdisk  # noqa: F401
 
 
 def pbs_hosts():
@@ -364,6 +377,22 @@ def count_stalls(cl, hosts):
     try:
       with open(cl.log_path(h, 'runtime'), 'rb') as f:
         out[h] = f.read().count(b'STALLED on one task')
+    except OSError:
+      out[h] = 0
+  return out
+
+
+DAMAGED_LOG = b'could not be read completely'
+
+
+def count_damaged(cl, hosts):
+  """How often each daemon's log says that a restart could not read all of
+  its metadata. A kill or a power loss never causes that (#1745)."""
+  out = {}
+  for h in hosts:
+    try:
+      with open(cl.log_path(h, 'runtime'), 'rb') as f:
+        out[h] = f.read().count(DAMAGED_LOG)
     except OSError:
       out[h] = 0
   return out
@@ -594,12 +623,22 @@ def main():
       nh = hosts if t['max_nodes'] is None else hosts[:t['max_nodes']]
       log(f'RUN  {t["group"]}/{t["name"]} on {len(nh)} node(s)')
       stalls0 = count_stalls(cl, hosts)
+      damaged0 = count_damaged(cl, hosts)
       rec = run_one(cl, t, nh, log)
       stalls1 = count_stalls(cl, hosts)
       grew = {h: stalls1[h] - stalls0.get(h, 0) for h in stalls1
               if stalls1[h] > stalls0.get(h, 0)}
       if grew:
         rec.setdefault('notes', []).append(f'worker stall warnings: {grew}')
+      worse = [h for h, k in count_damaged(cl, hosts).items()
+               if k > damaged0.get(h, 0)]
+      if worse:
+        # No test damages a log on purpose, so a restart took what a crash
+        # leaves for damage.
+        rec['error'] = (f'{worse} noted damaged metadata after a restart; '
+                        + rec.get('error', ''))
+        if rec['status'] in ('PASS', 'UNSUP'):
+          rec['status'] = 'FAIL'
       rec['config'] = cfg
       log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) [{cfg}] '
           f'{rec.get("error", "")[:400]}')

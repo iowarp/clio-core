@@ -66,11 +66,6 @@ constexpr clio::run::u64 kPeerAskMs = 5000;
 /** Refused operations are logged at most this often (ms). */
 constexpr clio::run::u64 kRefusalLogMs = 5000;
 
-/** Key holding container `c`'s volume version. */
-std::string VolumeKey(clio::run::u32 c) {
-  return "~volume." + std::to_string(c);
-}
-
 /**
  * The volume version this build writes, and the newest it reads. Test hook:
  * CLIO_TEST_VOLUME_VERSION makes this node one of another build.
@@ -122,6 +117,22 @@ bool Runtime::IgnorePeerSysForTest() {
     return e != nullptr && *e == '1';
   }();
   return v;
+}
+
+bool Runtime::IgnoreEmptiedForTest() {
+  static const bool v = [] {
+    const char *e = std::getenv("CLIO_TEST_IGNORE_EMPTIED");
+    return e != nullptr && *e == '1';
+  }();
+  return v;
+}
+
+std::string Runtime::VolumeKey(clio::run::u32 c) {
+  return "~volume." + std::to_string(c);
+}
+
+std::string Runtime::SeenKey(clio::run::u32 c) {
+  return "~seen." + std::to_string(c);
 }
 
 int Runtime::MissingErrno() const {
@@ -218,6 +229,40 @@ clio::run::TaskResume Runtime::ReadOwnVersion(clio::cte::core::TagId tag,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::HasOwnVersion(clio::cte::core::TagId sys,
+                                             bool *has, bool *read) {
+  CLIO_TASK_BODY_BEGIN
+  *has = own_version_found_.load();
+  *read = true;
+  const clio::cte::core::TagId tags[] = {LocalSysTag(), sys};
+  const std::string key = VolumeKey(container_id_);
+  for (const clio::cte::core::TagId &tag : tags) {
+    if (*has || tag.IsNull()) continue;
+    std::string rec;
+    int rc = 0;
+    CLIO_CO_AWAIT(ReadLocalKey(tag, key, &rec, &rc));
+    *has = rc == 0;
+    *read = *read && (rc == 0 || rc == ENOENT);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::KeepPeerVersion(clio::run::u32 c,
+                                               const std::string &rec) {
+  CLIO_TASK_BODY_BEGIN
+  if (kept_versions_.count(c) != 0) CLIO_CO_RETURN;
+  {
+    const std::string key = SeenKey(c);
+    auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, rec, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(p);
+    if (p->GetReturnCode() == 0) kept_versions_.insert(c);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::WriteOwnVersion(bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = true;
@@ -273,8 +318,13 @@ clio::run::TaskResume Runtime::ComparePeerVersions() {
         continue;
       }
       peers_know_volume_.store(true);
-      const clio::run::u32 v = DecodeVersion(asked[i]->value_.str());
-      if (v > BuildVersion()) RefuseVolume(who[i], v);
+      const std::string rec = asked[i]->value_.str();
+      const clio::run::u32 v = DecodeVersion(rec);
+      if (v > BuildVersion()) {
+        RefuseVolume(who[i], v);
+      } else if (volume_ok_.load()) {
+        CLIO_CO_AWAIT(KeepPeerVersion(who[i], rec));
+      }
     }
     peers_answered_.store(all);
   }
@@ -340,7 +390,8 @@ clio::run::TaskResume Runtime::StepVolume() {
   if (volume_refused_.load()) CLIO_CO_RETURN;
   {
     bool ok = true;
-    if (!volume_ok_.load()) CLIO_CO_AWAIT(CheckVolumeVersion(ok));
+    const bool refused_changes = !volume_ok_.load();
+    if (refused_changes) CLIO_CO_AWAIT(CheckVolumeVersion(ok));
     if (volume_ok_.load() && !start_finished_) {
       CLIO_CO_AWAIT(FinishStart(ok));
       if (!ok) {
@@ -350,12 +401,13 @@ clio::run::TaskResume Runtime::StepVolume() {
              "(see the error before)", container_id_);
         CLIO_CO_RETURN;
       }
-      if (start_finished_) {
+      if (start_finished_ && refused_changes) {
         HLOG(kWarning, "filesystem: container {} knows the volume's version "
              "now, and takes changes", container_id_);
       }
     }
     if (volume_ok_.load()) CLIO_CO_AWAIT(ComparePeerVersions());
+    if (volume_ok_.load() && !root_table_made_) CLIO_CO_AWAIT(MakeRootTable());
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -373,6 +425,7 @@ bool Runtime::ShardOpChanges(clio::run::u32 op, const std::string &enc) {
     case kShardInodeStat:
     case kShardInodePush:
     case kShardRenew:
+    case kShardTrust:
     case kShardPurgeDrain:  // waits quietly instead (AwaitVolume)
       return false;
     case kShardInodeOpen:

@@ -12,6 +12,7 @@ add_library(clio_cte_single_fs SHARED
   src/fs_ops.cc
   src/fs_data.cc
   src/fs_durable.cc
+  src/fs_convert.cc
 )
 # On Windows, export every non-static symbol so dependents get an import
 # library (MSVC writes no .lib for a DLL that exports nothing).

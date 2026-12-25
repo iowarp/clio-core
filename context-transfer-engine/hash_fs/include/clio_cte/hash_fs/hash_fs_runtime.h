@@ -39,6 +39,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -508,6 +509,29 @@ class Runtime : public clio::run::Container {
   clio::run::u64 started_ms_ = 0;
 
   // ---- inodes this container is home for ----
+  /** InodeState::peer_loss_ of a record that a live container may have a
+   *  newer version of ("/" only): checked again at every access. */
+  static constexpr clio::run::u64 kUnverified = ~0ull;
+  /** The test hook below moves the stamp at every third look. */
+  static constexpr clio::run::u64 kTestPeerLossEvery = 3;
+  /**
+   * Test hook: while the file named by CLIO_TEST_PEER_LOSS_FILE exists, the
+   * stamp keeps moving as if peers died all the time (looked for every
+   * 100 ms). Unset: one cached getenv.
+   * @return what to add to the stamp
+   */
+  static clio::run::u64 TestPeerLossShift();
+  /**
+   * What changes whenever a peer is declared dead that this node heard from
+   * since the last time: a stand-in's copy loaded under another value may
+   * have been changed by its home in between. (Not the membership epoch,
+   * which moves every few seconds while a node stays dead.)
+   * @return the value now
+   */
+  static clio::run::u64 PeerLossStamp() {
+    auto *ipc = CLIO_IPC;
+    return ipc->LastLivenessChangeNs() + TestPeerLossShift();
+  }
   /**
    * An inode resident on its home: its persisted attributes (the Inode
    * base, what its record holds) plus state that lives only in memory.
@@ -529,6 +553,10 @@ class Runtime : public clio::run::Container {
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
     bool truncating_ = false;  ///< a truncate runs; the next one waits
+    /** Size changes under way that the inode does not show yet (HoldSize). */
+    clio::run::u32 size_changes_ = 0;
+    /** Its size is being replaced by another container's; changes wait. */
+    bool size_replacing_ = false;
     /** Containers caching its attrs -> their registration number. */
     std::map<clio::run::u32, clio::run::u64> holders_;
     /** Loaded from its record: who caches it is unknown (the home restarted
@@ -542,6 +570,9 @@ class Runtime : public clio::run::Container {
     /** Steady ms of its last use (FindInode, a load). The memory budget
      *  evicts the least recently used clean inodes first. */
     clio::run::u64 last_use_ms_ = 0;
+    /** PeerLossStamp it was loaded under, or kUnverified. A stand-in's copy
+     *  is good for that one only: see StaleStandInLocked. */
+    clio::run::u64 peer_loss_ = 0;
     /** A link change or name stamp moved its ctime since it was created or
      *  loaded here: ctime is then a published name version (#1519), and a
      *  batch create's client creation time may no longer replace it. */
@@ -553,6 +584,9 @@ class Runtime : public clio::run::Container {
   /** Stand-in records already reconciled with this container's stream, by
    *  inode (a hash of the record): reloading one only floors the size. */
   std::unordered_map<clio::run::u64, clio::run::u64> reconciled_recs_;  ///< meta_mu_
+  /** Inodes being loaded or refreshed, each by one task (TakeInodeTurn). */
+  std::unordered_map<clio::run::u64, std::shared_ptr<std::atomic<int>>>
+      inode_turns_;  ///< meta_mu_
   std::atomic<clio::run::u64> next_handle_{1};
   /** Write handles: handle -> requesting container + 1 (meta_mu_). */
   std::unordered_map<clio::run::u64, clio::run::u32> handle_writer_;
@@ -603,6 +637,8 @@ class Runtime : public clio::run::Container {
   struct TableBlockSlot {
     InodeTableBlock blk_;
     bool home_ = false;                ///< this container is the home
+    /** Home: PeerLossStamp it was loaded under (StaleStandInBlockLocked). */
+    clio::run::u64 peer_loss_ = 0;
     clio::run::u32 home_id_ = 0;       ///< the home (cached copies)
     // ---- home only (ns_mu_) ----
     /** Containers caching a copy -> their registration number (a failed
@@ -721,6 +757,71 @@ class Runtime : public clio::run::Container {
    *  home, kept after the real home returns so it can fetch the newest copy. */
   std::unordered_map<TableBlockKey, std::pair<std::string, clio::run::u64>,
                      TableBlockKeyHash> handback_;
+
+  // ---- leases that outlive a home copy ----
+  /** Steady ms each container's lease ends. */
+  using LeaseMap = std::map<clio::run::u32, clio::run::u64>;
+  /** Leases of dropped copies, by block or inode. */
+  template <typename KeyT, typename HashT = std::hash<KeyT>>
+  struct LeftLeases {
+    std::unordered_map<KeyT, LeaseMap, HashT> map_;
+    /** Entries whose leases have ended are removed at this size. */
+    size_t sweep_at_ = kLeftLeasesMinSweep;
+  };
+  static constexpr size_t kLeftLeasesMinSweep = 1024;
+  /** Leases on home blocks dropped here to be loaded again (ns_mu_): their
+   *  holders still trust their copies, so the next load must tell them. */
+  LeftLeases<TableBlockKey, TableBlockKeyHash> left_block_leases_;
+  /** The same for inodes (meta_mu_). */
+  LeftLeases<clio::run::u64> left_inode_leases_;
+  /**
+   * Remember the running leases of a home copy that is being dropped. A
+   * failover drops all of them under one lock, so entries that have ended are
+   * looked for only when the map has doubled since the last time.
+   * @param left left_block_leases_ or left_inode_leases_ (its lock held)
+   * @param key the block or inode
+   * @param leases the copy's leases
+   */
+  template <typename KeyT, typename HashT>
+  static void KeepLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
+                         const LeaseMap &leases) {
+    const clio::run::u64 now = SteadyMs();
+    if (AllEnded(leases, now)) return;
+    auto &map = left->map_;
+    if (map.size() >= left->sweep_at_) {
+      for (auto it = map.begin(); it != map.end();) {
+        it = AllEnded(it->second, now) ? map.erase(it) : std::next(it);
+      }
+      left->sweep_at_ = std::max(kLeftLeasesMinSweep, 2 * map.size());
+    }
+    LeaseMap &kept = map[key];
+    for (const auto &kv : leases) {
+      kept[kv.first] = std::max(kept[kv.first], kv.second);
+    }
+  }
+  /**
+   * Hand the leases KeepLeases remembered to the copy loaded instead.
+   * @param left as for KeepLeases
+   * @param key the block or inode
+   * @param leases the new copy's leases
+   */
+  template <typename KeyT, typename HashT>
+  static void TakeLeases(LeftLeases<KeyT, HashT> *left, const KeyT &key,
+                         LeaseMap *leases) {
+    auto it = left->map_.find(key);
+    if (it == left->map_.end()) return;
+    for (const auto &kv : it->second) {
+      (*leases)[kv.first] = std::max((*leases)[kv.first], kv.second);
+    }
+    left->map_.erase(it);
+  }
+  /** @return whether every lease in the map has run out
+   *  @param leases the leases
+   *  @param now steady ms */
+  static bool AllEnded(const LeaseMap &leases, clio::run::u64 now) {
+    return std::all_of(leases.begin(), leases.end(),
+                       [now](const auto &kv) { return kv.second <= now; });
+  }
 
   // ---- bounded home cache (fs_home_cache.cc) ----
   /**
@@ -947,6 +1048,22 @@ class Runtime : public clio::run::Container {
   /** Every other node answered the last time they were asked. */
   std::atomic<bool> peers_answered_{false};
   std::atomic<clio::run::u64> elsewhere_logged_ms_{0};
+  std::atomic<clio::run::u64> unsure_logged_ms_{0};  ///< see NoteUnsure
+  /** Whose version KeepPeerVersion stored (periodic task and Create only,
+   *  never both at a time). */
+  std::set<clio::run::u32> kept_versions_;
+  /** What came out when the nodes were asked for a directory's table. */
+  struct AskedTable {
+    bool busy_ = false;             ///< someone is asking
+    int rc_ = 0;                    ///< the last refusal
+    clio::run::u64 again_ms_ = 0;   ///< not asked before (steady ms)
+  };
+  std::mutex ask_mu_;               ///< guards asked_
+  std::unordered_map<clio::run::u64, AskedTable> asked_;
+  std::atomic<clio::run::u32> made_empty_{0};  ///< see NoteMadeEmpty
+  bool root_table_made_ = false;  ///< nothing left to do for MakeRootTable
+  /** Differs between two starts of this container (ServeTrust). */
+  clio::run::u64 start_token_ = 0;
   std::atomic<bool> orphans_loaded_{false};  ///< the orphan list was read
   /** The volume's version is known and this build may serve it. */
   std::atomic<bool> volume_ok_{false};
@@ -1414,7 +1531,8 @@ class Runtime : public clio::run::Container {
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no blob) or EIO
+   * @param rc 0, ENOENT (no blob), EHOSTDOWN (none here, and a node that is
+   *        down may have it) or EIO
    */
   clio::run::TaskResume ReadBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                       InodeTableBlock *out, int &rc,
@@ -1441,17 +1559,57 @@ class Runtime : public clio::run::Container {
                                      InodeTableBlock *out, int &rc,
                                      BlockLogInfo *log = nullptr);
   /**
-   * issue #1322: read a block straight from the container that stood in for
-   * this (returning) home: the first live successor. Its copy is newer than
-   * this node's CTE copy until replication hands it back.
-   * @param out receives the block when rc == 0
-   * @param rc 0 when the stand-in holds a decodable copy, else nonzero
+   * issue #1322: answer kTableStandInFetch from the home slot, the image
+   * kept when the home returned (handback_), or this container's CTE copy.
+   * @param req names the block (dir_id_, block_)
+   * @param resp receives the encoded block, or rc_ ENOENT (none here) or EIO
    */
-  /** issue #1322: answer kTableStandInFetch from the home slot or the
-   *  image kept when the home returned (handback_). */
-  int ServeStandInFetch(const FsReq &req, FsResp &resp);
+  clio::run::TaskResume ServeStandInFetch(const FsReq &req, FsResp &resp);
+  /**
+   * issue #1322: the newest copy of a block that any other live container
+   * holds: one of them stood in for its home. That copy is newer than this
+   * node's CTE copy until replication hands it back.
+   * @param dir packed directory id
+   * @param k block index
+   * @param out receives the block when rc == 0
+   * @param rc 0, ENOENT (nobody has one) or EIO: a live container did not
+   *        say whether it has one (kPeerAnswerWaitMs)
+   */
   clio::run::TaskResume ReadBlockStandIn(clio::run::u64 dir, clio::run::u32 k,
                                          InodeTableBlock *out, int &rc);
+  /**
+   * ReadBlockStandIn, one round: ask some containers at once.
+   * @param dir packed directory id
+   * @param k block index
+   * @param peers in: whom to ask; out: those that did not answer
+   * @param out in/out: the newest copy so far, when rc == 0
+   * @param rc in/out: 0 once a copy was found
+   */
+  clio::run::TaskResume AskBlockCopies(clio::run::u64 dir, clio::run::u32 k,
+                                       std::vector<clio::run::u32> *peers,
+                                       InodeTableBlock *out, int &rc);
+  /**
+   * The copy of a block in this container's own CTE, for a home that asks.
+   * @param dir packed directory id
+   * @param k block index
+   * @param image receives the encoded block when rc == 0
+   * @param rc 0, ENOENT (none here, or unreadable) or EIO (cannot say)
+   */
+  clio::run::TaskResume ReadOwnBlockCopy(clio::run::u64 dir, clio::run::u32 k,
+                                         std::string *image, int &rc);
+  /** @return whether a home block has nothing unwritten or in flight, so that
+   *          it can be dropped and loaded again (ns_mu_ held).
+   *  @param s the block */
+  static bool BlockIdleLocked(const TableBlockSlot &s);
+  /**
+   * @return whether a home block here was loaded as a stand-in in an earlier
+   *         outage (PeerLossStamp): its home may have changed it, so it must
+   *         be loaded again. One with unwritten changes stays until they are
+   *         written (ns_mu_ held).
+   * @param key the block
+   * @param s its slot, home here
+   */
+  bool StaleStandInBlockLocked(const TableBlockKey &key, TableBlockSlot *s);
   /**
    * Store a planned write in a block's CTE blob, on a non-volatile tier when
    * one accepts it (else RAM). An image replaces the blob (kCtePutReplace);
@@ -1553,6 +1711,7 @@ class Runtime : public clio::run::Container {
   void ParkPush(clio::run::Future<ShardOpTask> &&f);
   std::mutex parked_mu_;
   std::vector<clio::run::Future<ShardOpTask>> parked_pushes_;
+  std::vector<clio::run::Future<clio::cte::core::TagXattrTask>> parked_asks_;
   void PushTargetsLocked(const TableBlockSlot &slot, bool resync,
                          std::vector<clio::run::u32> *holders,
                          std::vector<clio::run::u64> *leases);
@@ -2188,10 +2347,20 @@ class Runtime : public clio::run::Container {
    * then has done that much of them, and their creators send them again.
    * Unset: one cached getenv.
    * @param at "stored" (the inode is stored and opened, not named) or
-   *        "named" (its row is stored too, nothing is answered)
+   *        "named" (its row is stored too, nothing is answered); also
+   *        "resized", for truncates (#1742): the size log has the new size,
+   *        the inode doesn't yet
    * @return true while creates are held there
    */
   static bool CreateHeld(const char *at);
+  /**
+   * Test hook (#1745): wait while the file named by CLIO_TEST_ROOT_HOLD_FILE
+   * holds this point's name. A test stops and starts other nodes meanwhile.
+   * Unset: one cached getenv.
+   * @param at "ask" (this container lacks the record of "/" and is about to
+   *        ask the others) or "answer" (they have answered, nothing is used)
+   */
+  static clio::run::TaskResume HoldRootForTest(const char *at);
   /**
    * kShardInodeDiscard, on the container that ran kShardInodeCreate: close
    * the handle that create opened and discard the inode and its record
@@ -2287,6 +2456,76 @@ class Runtime : public clio::run::Container {
    * @param rc OUT 0, or ENOSPC / EIO when it could not be stored
    */
   clio::run::TaskResume MaterializeRoot(int &rc);
+  // ---- making what was not found (fs_missing.cc) ----
+  /** @return whether every other container's node is up */
+  bool AllNodesUp();
+  /**
+   * Log (rate limited) that something missing here is not made anew.
+   * @param what what is missing
+   * @param doubt why a copy may exist
+   */
+  void NoteUnsure(const std::string &what, const std::string &doubt);
+  /** Answer kShardTrust: may this node's "I have no copy" be relied on?
+   *  @param resp OUT id_ if so, else str_ says why not; reg_: start_token_ */
+  void ServeTrust(FsResp &resp);
+  /**
+   * Ask every other node whether its "no" can be trusted.
+   * @param tokens OUT each node's start token, to notice a restart
+   * @param doubt OUT why not, naming the nodes (stays empty if all can)
+   * @param rc OUT the error if there is a doubt: EHOSTDOWN while it may go
+   *     away by itself, EIO when a node lost its store
+   */
+  clio::run::TaskResume AskTrust(std::vector<clio::run::u64> *tokens,
+                                 std::string *doubt, int *rc);
+  /**
+   * Ask every node's store for a blob of a directory.
+   * @param dir directory id
+   * @param blob the blob
+   * @param doubt OUT set unless no node has it for certain
+   */
+  clio::run::TaskResume AskStores(clio::run::u64 dir, const std::string &blob,
+                                  std::string *doubt);
+  /** The same for the record of "/". @param doubt OUT as above */
+  clio::run::TaskResume AskRootRecord(std::string *doubt);
+  /**
+   * Make sure that no node has a directory's table, or the record of "/",
+   * before a new one is made. This container must be its home and not have
+   * it. The caller writes at once: nothing may be awaited in between.
+   * @param dir directory id
+   * @param record the record of "/" instead of a table
+   * @param rc OUT 0: there is none; EHOSTDOWN: a node is down (for the record
+   *     always: CheckVolumeFlags then tries again); EIO: one exists, or it is
+   *     not known although all nodes are up
+   */
+  clio::run::TaskResume ConfirmAbsent(clio::run::u64 dir, bool record,
+                                      int &rc);
+  /**
+   * Become the only one who asks about a directory's table, or wait for the
+   * one who does. After a refusal nobody asks for a moment.
+   * @param dir directory id
+   * @param mine OUT whether the caller is to ask, and then call EndAsk
+   * @param rc OUT the last refusal when not
+   */
+  clio::run::TaskResume BeginAsk(clio::run::u64 dir, bool *mine, int &rc);
+  /** @param dir directory id  @param rc what came out (0: it exists now) */
+  void EndAsk(clio::run::u64 dir, int rc);
+  /** Make the record of "/" if it is missing on all nodes. @param rc OUT */
+  clio::run::TaskResume MakeRootRecord(int &rc);
+  /**
+   * On a container's first start: have the table of "/" made as soon as all
+   * nodes are up, so that a node that goes down before "/" is first used
+   * does not keep it from being made. StepVolume repeats it until it is.
+   */
+  clio::run::TaskResume MakeRootTable();
+  /** Log and count a table that was made empty.  @param dir directory id */
+  clio::run::TaskResume NoteMadeEmpty(clio::run::u64 dir);
+  /** Read the count of earlier runs. */
+  clio::run::TaskResume LoadMadeEmpty();
+  /** kTableCreate with kCreateRepair: make the table of a live directory
+   *  again if it is missing on all nodes. */
+  clio::run::TaskResume RepairTable(const FsReq &req, FsResp &resp);
+  /** Make an empty table block 0.  @param dir directory id  @param rc OUT */
+  clio::run::TaskResume MakeTable(clio::run::u64 dir, int &rc);
   /**
    * Refuse a configuration that disagrees with the volume (the root's
    * record), on the root's home. Logs why.
@@ -2344,6 +2583,18 @@ class Runtime : public clio::run::Container {
    * @param resp gets the return code and the attributes
    */
   clio::run::TaskResume InodeTruncate(const FsReq &req, FsResp &resp);
+  /**
+   * Announce a change of a file's size, before the stream is changed. A
+   * refresh from another container's record waits for its end, which must
+   * come once the change shows in the inode (dirty_, times): setting the size
+   * in between would undo a change that is then acknowledged. Waits itself
+   * while a refresh is setting the size.
+   * @param fi the inode
+   * @param hold receives the announcement, which ends when it is released
+   *        (meta_mu_ not held)
+   */
+  clio::run::TaskResume HoldSize(std::shared_ptr<InodeState> fi,
+                                 std::shared_ptr<InodeState> *hold);
   /** InodeTruncate's work. The caller has set fi->truncating_. */
   clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
                                      const FsReq &req, FsResp &resp);
@@ -2441,6 +2692,10 @@ class Runtime : public clio::run::Container {
    *  in LocalSysTag() are not read, as on the first start after an upgrade.
    *  @return true to ignore them */
   static bool IgnoreLocalSysForTest();
+  /** Test hook: with CLIO_TEST_IGNORE_EMPTIED=1 this node does not notice
+   *  that it lost its store.
+   *  @return true to ignore it */
+  static bool IgnoreEmptiedForTest();
   /** Test hook: with that variable 1 the other nodes' records are ignored
    *  too (with 2 only this node's own).
    *  @return true to ignore them */
@@ -2562,13 +2817,41 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume LoadLocalSysTags();
   /**
    * This node's log has no id reservation. If another node holds a copy of
-   * one, this node was part of the volume and lost its store: start past the
+   * one, or has this node's volume version while this node's store has none,
+   * this node was part of the volume and lost its store: start past the
    * reservation and warn that copies are missing (#1606). Nodes that are down
    * are not waited for.
-   * @param had OUT whether another node had a copy
+   * @param sys the named system tag, where earlier builds kept the version
+   * @param had OUT whether another node had a copy of the reservation
    * @param all OUT whether every other node was up and answered
    */
-  clio::run::TaskResume CheckEmptied(bool *had, bool *all);
+  clio::run::TaskResume CheckEmptied(clio::cte::core::TagId sys, bool *had,
+                                     bool *all);
+  /** Note in this node's log, and say, that it lost its store. */
+  clio::run::TaskResume MarkEmptied();
+  /**
+   * Whether this container's own store has its volume version.
+   * @param sys the named system tag (null: only LocalSysTag() is read)
+   * @param has OUT whether it was found
+   * @param read OUT false when a read failed: not found then means nothing
+   */
+  clio::run::TaskResume HasOwnVersion(clio::cte::core::TagId sys, bool *has,
+                                      bool *read);
+  /**
+   * Keep another container's version here, once per run. Any node can then
+   * tell that container that it was part of the volume, not only the one with
+   * its copies (#1745).
+   * @param c the container
+   * @param rec its version record
+   */
+  clio::run::TaskResume KeepPeerVersion(clio::run::u32 c,
+                                        const std::string &rec);
+  /** @return the key of container `c`'s volume version */
+  static std::string VolumeKey(clio::run::u32 c);
+  /** @return the key under which other containers keep container `c`'s
+   *  version. Not VolumeKey: a copy of it sent to an emptied container `c`
+   *  would look like its own record and hide the loss. */
+  static std::string SeenKey(clio::run::u32 c);
   /** @return whether something missing here may still be on a node that is
    *  down: this node lost its store, and not every other node has answered
    *  since it was last up. */
@@ -3094,20 +3377,122 @@ class Runtime : public clio::run::Container {
    *        block; a malformed record) -- as opposed to no record existing,
    *        which leaves it 0. A caller that finds no inode afterwards must
    *        answer EIO, not ENOENT, when it is set.
+   * @param change whether the caller may change the inode: that of "/" is
+   *        otherwise served although a live container did not say whether it
+   *        holds a newer record (LoadNewestRecord)
+   * @param held if not null, receives the inode, or null if there is none. It
+   *        stays resident while the caller keeps this pointer: looked up
+   *        again without it, another task may have dropped it meanwhile to
+   *        load it anew, which looks like "no such inode". Only a removal of
+   *        the inode takes it out then.
    */
-  clio::run::TaskResume EnsureInode(clio::run::u64 packed, int *err = nullptr);
+  clio::run::TaskResume EnsureInode(
+      clio::run::u64 packed, int *err = nullptr, bool change = false,
+      std::shared_ptr<InodeState> *held = nullptr);
   /**
-   * EnsureInode, home after an outage: take the record a stand-in stored
-   * while it served this home when it is newer than ours, and keep it here.
-   * Skipped for an inode evicted cleanly in this membership epoch.
+   * EnsureInode: wait until no other task loads or refreshes this inode.
    * @param packed inode id
-   * @param rec in/out: the record loaded here (replaced by the stand-in's)
-   * @param found in/out: whether a record exists
-   * @param ok out: false if the newer record could not be stored here
+   * @param turn receives the caller's turn, which it must end (erase it from
+   *        inode_turns_ and store its result); null if there is nothing left
+   *        to do: the inode is resident and current, or \a rc is set
+   * @param held receives the inode if it is resident and current
+   * @param rc receives 0, or the error of the load waited for
    */
-  clio::run::TaskResume AdoptStandInRecord(clio::run::u64 packed,
-                                           std::string *rec, bool *found,
-                                           bool &ok);
+  clio::run::TaskResume TakeInodeTurn(clio::run::u64 packed,
+                                      std::shared_ptr<std::atomic<int>> *turn,
+                                      std::shared_ptr<InodeState> *held,
+                                      int &rc);
+  /**
+   * EnsureInode, in the caller's turn: load the inode, or refresh a stale one.
+   * @param packed inode id
+   * @param err see EnsureInode
+   * @param change see EnsureInode
+   * @param held see EnsureInode; not null
+   */
+  clio::run::TaskResume LoadOrRefreshInode(clio::run::u64 packed, int *err,
+                                           bool change,
+                                           std::shared_ptr<InodeState> *held);
+  /**
+   * Whether a record found on another container is sure to be the newest,
+   * though a node is down: the node after the inode's home gets the copy of
+   * every change, so it must be up and have a record too. The newer of the
+   * two is kept.
+   * @param packed inode id
+   * @param rec the record found; replaced by that node's if it is newer
+   * @param from the container holding `rec`; changed with it
+   * @param current receives the answer (false if this container is that node)
+   */
+  clio::run::TaskResume CheckCopyHolder(clio::run::u64 packed,
+                                        std::string *rec, clio::run::u32 *from,
+                                        bool *current);
+  /**
+   * EnsureInode: the newest record of an inode this container serves. Unless
+   * the inode was evicted here cleanly in this membership epoch, every live
+   * container is asked for its copy (one round trip, all at once); a newer
+   * one than ours is kept here before it is used.
+   * @param packed inode id
+   * @param change whether the caller may change the inode (see verified)
+   * @param rec receives the record
+   * @param found receives whether a record exists
+   * @param verified receives false when "/" is only being read, a live
+   *        container did not answer and ours is used, which may be older
+   * @param rc receives 0; EHOSTDOWN if "/" is not here and a live container
+   *        did not say whether it has it (ask again later), or if ours may
+   *        have been lost and the newest may be on a node that is down; else
+   *        EIO: ours could not be read, a live container did not answer, or
+   *        the newer record could not be stored here
+   */
+  clio::run::TaskResume LoadNewestRecord(clio::run::u64 packed, bool change,
+                                         std::string *rec, bool *found,
+                                         bool *verified, int &rc);
+  /** @return whether a resident inode of another home was loaded in an
+   *  earlier outage (the home may have served it since), or a
+   *  record was not verified (meta_mu_ held).
+   *  @param packed inode id
+   *  @param fi the resident inode */
+  bool StaleStandInLocked(clio::run::u64 packed, const InodeState &fi);
+  /**
+   * EnsureInode, for an inode already resident: when StaleStandInLocked, drop
+   * it, so that the caller loads it again; one that is open or in use is
+   * brought up to date in place.
+   * @param packed inode id
+   * @param change see LoadNewestRecord
+   * @param rc receives 0, or EIO: it is stale and must not be used
+   */
+  clio::run::TaskResume RefreshStandInInode(clio::run::u64 packed, bool change,
+                                            int &rc);
+  /**
+   * RefreshStandInInode: take over the attributes of a newer record.
+   * @param now the decoded record
+   * @param fi the resident inode (meta_mu_ held)
+   */
+  static void TakeNewerAttrsLocked(const Inode &now, InodeState *fi);
+  /**
+   * Whether a record's size replaces what this container's stream holds:
+   * another container stored it, and it was not taken over here before.
+   * @param packed inode id
+   * @param rec the record bytes
+   * @param writer the container that wrote it
+   */
+  bool IsForeignRecord(clio::run::u64 packed, const std::string &rec,
+                       clio::run::u32 writer);
+  /** Note that a record's size was applied here (see IsForeignRecord).
+   *  @param packed inode id
+   *  @param rec the record bytes */
+  void NoteReconciled(clio::run::u64 packed, const std::string &rec);
+  /**
+   * Bring this container's stream of a file up to the size its record holds.
+   * @param ino the decoded inode (tag_id_ set)
+   * @param size the size the record holds
+   * @param served_elsewhere see IsForeignRecord; if false the size is only
+   *        a floor
+   * @param fresh true if the record was written at create
+   * @param rc receives 0, or EIO: the size could not be applied
+   */
+  clio::run::TaskResume ReconcileStreamSize(const Inode &ino,
+                                            clio::run::u64 size,
+                                            bool served_elsewhere, bool fresh,
+                                            int &rc);
   /**
    * EnsureInode, after decoding a record: note who may cache it, and
    * reconcile a file's size with this container's stream.
@@ -3117,25 +3502,93 @@ class Runtime : public clio::run::Container {
    * @param size the size the record holds
    * @param writer the container that wrote the record
    * @param fresh true if written at create (never cached anywhere)
+   * @param rc receives 0, or EIO: the size could not be applied
    */
   clio::run::TaskResume ReconcileLoadedInode(clio::run::u64 packed,
                                              std::shared_ptr<InodeState> fi,
                                              const std::string &rec,
                                              clio::run::u64 size,
-                                             clio::run::u32 writer, bool fresh);
+                                             clio::run::u32 writer, bool fresh,
+                                             int &rc);
   /**
-   * The inode record this home's first live successor stored while it
-   * served the inode (this node down or cut off), if any.
+   * The newest record of an inode that any other live container holds. One
+   * declared dead is skipped; one that is up but silent is waited for.
    * @param packed inode
+   * @param limit_ms how long a container may have been silent, over all
+   *        inodes, before it is no longer waited for
    * @param rec receives the record (empty: none)
    * @param from receives the container holding it
+   * @param ok receives false if a live container did not answer
    */
-  clio::run::TaskResume FetchStandInRecord(clio::run::u64 packed,
-                                           std::string *rec,
-                                           clio::run::u32 *from);
-  /** Whether inode record a was written after b (ctime/mtime; an
-   *  unreadable b loses). */
-  static bool RecordNewer(const std::string &a, const std::string &b);
+  clio::run::TaskResume FetchPeerRecord(clio::run::u64 packed,
+                                        clio::run::u64 limit_ms,
+                                        std::string *rec,
+                                        clio::run::u32 *from, bool &ok);
+  /**
+   * FetchPeerRecord, one round: ask some containers at once.
+   * @param packed inode
+   * @param limit_ms see FetchPeerRecord
+   * @param peers in: whom to ask; out: those that did not answer
+   * @param rec in/out: the newest record so far
+   * @param from in/out: the container holding it
+   */
+  clio::run::TaskResume AskPeerRecords(clio::run::u64 packed,
+                                       clio::run::u64 limit_ms,
+                                       std::vector<clio::run::u32> *peers,
+                                       std::string *rec, clio::run::u32 *from);
+  /** Longest wait for a container that is up but does not say whether it
+   *  holds a newer inode record or directory block (ms); the operation then
+   *  fails with EIO. Longer than a crashed node takes to be declared dead
+   *  (30 s of silence), so that an ordinary node loss is waited out. */
+  static constexpr clio::run::u64 kPeerAnswerWaitMs = 45000;
+  /** Wait before asking again a container that could not answer (us). */
+  static constexpr double kPeerAskAgainUs = 100000.0;
+  /** Wait for a reply of container c.
+   *  @param done tells whether the reply is here
+   *  @param c the container; no longer waited for once it is declared dead
+   *  @param until_ms give up then (steady ms, PeerDeadlineMs) */
+  clio::run::TaskResume AwaitPeer(std::function<bool()> done, clio::run::u32 c,
+                                  clio::run::u64 until_ms);
+  /** @return every container but this one */
+  std::vector<clio::run::u32> OtherContainers();
+  /** Take out the containers whose node is declared dead.
+   *  @param peers the containers */
+  void DropDeadContainers(std::vector<clio::run::u32> *peers);
+  /** @return whether one of these silent containers is still worth waiting
+   *          for.
+   *  @param silent the containers, all alive
+   *  @param limit_ms see FetchPeerRecord */
+  bool MayAskAgain(const std::vector<clio::run::u32> &silent,
+                   clio::run::u64 limit_ms);
+  /** @return until when (steady ms) to wait for an answer of container c.
+   *  @param c the container
+   *  @param limit_ms see FetchPeerRecord */
+  clio::run::u64 PeerDeadlineMs(clio::run::u32 c, clio::run::u64 limit_ms);
+  /** Note whether container c answered a question for a record.
+   *  @param c the container
+   *  @param asked_ms when it was asked (steady ms)
+   *  @param answered whether it did */
+  void NotePeerAnswer(clio::run::u32 c, clio::run::u64 asked_ms,
+                      bool answered);
+  /** ParkPush, for a question for a record that is no longer waited for.
+   *  @param f its future */
+  void ParkAsk(clio::run::Future<clio::cte::core::TagXattrTask> &&f);
+  /** Since when a live container has not answered, and when it last did not
+   *  (steady ms). */
+  struct PeerSilence {
+    clio::run::u64 since_ms_ = 0;
+    clio::run::u64 last_ms_ = 0;
+  };
+  std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
+  /** Whether inode record a was written after b: by ctime alone, which every
+   *  change moves forward, while an mtime can be set to anything. An
+   *  unreadable b loses.
+   *  @param a a record
+   *  @param b another record of the same inode
+   *  @param root it is the inode of "/": one as first created loses to one
+   *         that was changed since */
+  static bool RecordNewer(const std::string &a, const std::string &b,
+                          bool root);
   /**
    * Stat an inode: the home's own copy, else this container's cached copy,
    * else a fetch from the home (which registers this container for pushes).
@@ -3499,6 +3952,7 @@ enum FsShardOp : clio::run::u32 {
   kShardRenew = 30,         ///< renew a holder's registrations for current copies
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
   kShardSysTags = 40,       ///< periodic: find system tags and records missed at start
+  kShardTrust = 41,         ///< may this node's "I have no copy" be relied on?
   // 32 is taken by the purge of held inodes (#1670).
   kTableBgFlush = 33,       ///< periodic: write the blocks whose last write failed
 };

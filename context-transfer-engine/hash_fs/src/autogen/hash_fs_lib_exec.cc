@@ -272,6 +272,20 @@ static void TakeReplicaResult(clio::run::shared_ptr<clio::run::Task> &orig,
   dst->task_group_ = task_group;
 }
 
+/**
+ * Monitor is the exception: it can be sent to all containers, and each one's
+ * answer must stay (results_ is keyed by container), not only the last.
+ * @param orig    the task the local runtime is completing
+ * @param replica the reply deserialized from the remote container
+ */
+template <>
+void TakeReplicaResult<MonitorTask>(
+    clio::run::shared_ptr<clio::run::Task> &orig,
+    const clio::run::shared_ptr<clio::run::Task> &replica) {
+  orig.Cast<MonitorTask>()->AggregateOut(
+      ctp::ipc::FullPtr<clio::run::Task>(replica.get()));
+}
+
 void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> &orig_task,
                            const clio::run::shared_ptr<clio::run::Task> &replica_task) {
   switch (method) {
