@@ -2251,6 +2251,48 @@ def t_emptied_while_node_down(ctx):
             f'existing files called missing: {gone}')
 
 
+@test('neighbour_of_emptied_node_creates', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_neighbour_of_emptied_node(ctx):
+  """A node lost its store once. The next one, which has the copies of its
+  records, did not: after a restart, and with a third node down, it must still
+  create files in directories that have none yet (#1602)."""
+  cl, n, lost = ctx.cl, len(ctx.hosts), 1
+  neighbour, down = lost + 1, (lost + 2) % n
+  h, size = ctx.hosts[lost], _log_size(ctx, ctx.hosts[lost])
+  _take_down(ctx, lost)
+  cl.wipe(h)
+  _bring_back(ctx, lost)
+  ctx.check(_await_log(ctx, h, r'came back with an empty store', size, 60),
+            'the node does not say that it lost its store')
+  # Made now, so that the emptied node has the copies of what the node that
+  # goes down holds of them. Their homes have never looked for an entry.
+  dirs = [f'{cl.mnt}/{ctx.name}_d{k}' for k in range(32)]
+  for d in dirs:
+    ctx.ok(lost, 'mkdir', path=d)
+  mine = [d for d in dirs if inode_home(ctx, lost, d) == neighbour]
+  ctx.check(mine, f'no directory is homed on node{neighbour}')
+  _take_down(ctx, neighbour)
+  _bring_back(ctx, neighbour)
+  via = ctx.hosts[neighbour]
+  size = _log_size(ctx, via)
+  _take_down(ctx, down)
+  ctx.check(_await_log(ctx, via, rf'Node {down} \(.*marked as DEAD', size, 120),
+            f'node{down} was never held dead')
+  errs = []
+  for d in mine:
+    r = ctx.call(neighbour, 'write_file', path=f'{d}/f', size=64, seed=1,
+                 fsync=True, timeout=OP_DEADLINE)
+    if not r.get('ok'):
+      errs.append(str(r.get('err'))[:60])
+  ctx.metrics['failed'] = f'{len(errs)} of {len(mine)}'
+  _bring_back(ctx, down)
+  ctx.check(not errs, f'{len(errs)} of {len(mine)} creates failed: '
+                      f'{sorted(set(errs))[:3]}')
+  for d in dirs:
+    ctx.ok(0, 'rmtree', path=d)
+
+
 @test('emptied_node_before_it_knows', 'fault', min_nodes=3,
       redeploy_after=True, timeout=2400, needs_replication=True)
 def t_emptied_before_it_knows(ctx):

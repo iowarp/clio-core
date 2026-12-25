@@ -63,8 +63,6 @@ constexpr const char *kXattrTagName = "_clio_hfs_xattr_store";
 /** Keys of LocalSysTag() holding the two tags' ids. */
 constexpr const char *kSysTagKey = "~tag.sys";
 constexpr const char *kXattrTagKey = "~tag.xattr";
-/** Under LocalSysTag: this node lost its store once (CheckEmptied). */
-constexpr const char *kEmptiedKey = "~emptied";
 /** A failed lookup is repeated no sooner than this (ms). */
 constexpr clio::run::u64 kSysRetryMs = 1000;
 /** Refusals and failures are logged at most this often (ms). */
@@ -72,6 +70,11 @@ constexpr clio::run::u64 kSysLogMs = 5000;
 
 /** Key holding container `c`'s id reservation. */
 std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
+/** Key saying that container `c` lost its store once (CheckEmptied). With its
+ *  number: the next node gets a copy, and must not take it for its own. */
+std::string EmptiedKey(clio::run::u32 c) {
+  return "~emptied." + std::to_string(c);
+}
 /** Blob that held the id reservation before it moved to IdsKey (read only,
  *  so a reservation stored by an earlier build is still honoured). */
 std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
@@ -168,7 +171,8 @@ clio::run::TaskResume Runtime::LoadLocalSysTags() {
       std::lock_guard<std::mutex> g(sys_mu_);
       *tags[i] = FsUnpack(id);
     }
-    CLIO_CO_AWAIT(ReadLocalKey(LocalSysTag(), kEmptiedKey, &rec, &rc));
+    CLIO_CO_AWAIT(
+        ReadLocalKey(LocalSysTag(), EmptiedKey(container_id_), &rec, &rc));
     if (rc != 0 && rc != ENOENT) CLIO_CO_RETURN;
     if (rc == 0) came_back_empty_.store(true);
     CLIO_CO_AWAIT(
@@ -231,8 +235,8 @@ clio::run::TaskResume Runtime::CheckEmptied(bool *had, bool *all) {
     *all = answered;
     if (emptied) {
       came_back_empty_.store(true);
-      const std::string mark = "1";
-      auto p = cte_.AsyncTagSetXattr(LocalSysTag(), kEmptiedKey, mark, 0,
+      const std::string key = EmptiedKey(container_id_), mark = "1";
+      auto p = cte_.AsyncTagSetXattr(LocalSysTag(), key, mark, 0,
                                      clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(p);
       if (p->GetReturnCode() != 0) {
