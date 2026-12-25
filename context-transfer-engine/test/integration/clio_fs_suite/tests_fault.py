@@ -1936,15 +1936,19 @@ def _files_under_root(ctx, home, want, size):
 
 def _change_while_cut_off(ctx, v, how, path, handle, seed):
   """Change the file at its home v, which is cut off: its mode ('chmod'), or
-  its first bytes, to what they are ('write', through the open handle). Whether
-  that works there is noted, not required."""
+  64 KiB of it, to what they are ('write', through the open handle). Whether
+  that works there is noted, not required. A page is tried after the other:
+  only those that v itself keeps can be written."""
   if how == 'chmod':
     r = ctx.ok(v, 'sh', cmd=f'timeout -s KILL 30 chmod 600 {path}')
     got = f'rc {r["rc"]} {r["err"].strip()[-150:]}'
   else:
-    got = [ctx.call(v, 'fpwrite', h=handle, off=0, length=_SZ_STEP,
-                    seed=seed).get('err'),
-           ctx.call(v, 'fsync', h=handle).get('err')]
+    for off in range(0, ctx.ok(v, 'fstat', h=handle)['size'], MiB):
+      got = [off, ctx.call(v, 'fpwrite', h=handle, off=off, length=_SZ_STEP,
+                           seed=seed).get('err'),
+             ctx.call(v, 'fsync', h=handle).get('err')]
+      if got[1:] == [None, None]:
+        break
   ctx.note(f'{how} of {path} on the node cut off: {got}')
 
 
