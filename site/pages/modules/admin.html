@@ -259,6 +259,15 @@ hold cross-node tasks for too long:</p>
   a pong arrived on the control channel, within that window. Three
   consecutive failed probes have the same effect. If this node's own scan
   ran late, pending probes are re-armed instead of judged.</li>
+  <li>Holding a node dead is one node's own view, and may be nothing but a
+  broken link. Another node stands in for it only when more than half of all
+  nodes miss it. Exactly half is enough if no node in reach still hears it.
+  The nodes tell each other whom they miss on the control channel, and the
+  verdict waits up to 3 seconds for their answers. Without agreement, what
+  the silent node owns gives I/O errors on the node that cannot reach it, and
+  that node's log names the link to check. A node that announces its shutdown
+  needs no agreement. With SWIM enabled, its own indirect probes decide
+  instead.</li>
   <li>A node that receives rejoin notices from at least half of its peers
   within 60 seconds records that it was failed over, so that state it homes
   (for example the filesystem's cached home directories) is reloaded, since a
