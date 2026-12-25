@@ -144,6 +144,10 @@ clio::run::TaskResume Runtime::ReleaseHeldPlan(const ExtentHold::Plan &plan) {
           all.begin() + std::min(all.size(), i + kReleaseBatch));
       clio::run::u64 bytes = 0;
       for (const Block &b : batch) bytes += b.size_;
+      // Held space counts as free already. The bdev moves it from held to
+      // free in two steps, and a refresh between them would count it twice.
+      SpaceOp op(this, entry.first);
+      op.Changed();
       auto f = bdev.AsyncFreeBlocks(entry.second.first, batch,
                                     FreeMode::kRelease, pool_id_.ToU64(),
                                     container_id_);

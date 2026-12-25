@@ -210,8 +210,26 @@ RecordLog::~RecordLog() {
   if (fd_ >= 0) FileClose(fd_);
 }
 
-bool RecordLog::Open(const std::string &path) {
+clio::run::u32 RecordLog::FileVersion() {
+  char rec[kRecHeader + 4 + kRecTrailer];
+  size_t got = 0;
+  if (!FileRewind(fd_)) return 1;
+  while (got < sizeof(rec)) {
+    const long long r = FileRead(fd_, rec + got, sizeof(rec) - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return 1;
+    got += static_cast<size_t>(r);
+  }
+  clio::run::u32 version = 0;
+  std::memcpy(&version, rec + kRecHeader, 4);
+  std::string want;
+  Frame(kFormatRecord, std::string(rec + kRecHeader, 4), &want);
+  return want == std::string(rec, sizeof(rec)) ? version : 1;
+}
+
+bool RecordLog::Open(const std::string &path, bool discard) {
   std::lock_guard<std::mutex> g(mu_);
+  newer_ = false;
   path_ = path;
   std::error_code ec;
   std::filesystem::path parent = std::filesystem::path(path).parent_path();
@@ -220,6 +238,15 @@ bool RecordLog::Open(const std::string &path) {
   fd_ = FileOpen(path, O_RDWR | O_CREAT | O_APPEND);
   if (is_new && fd_ >= 0) SyncParentDir(path);  // the name, for a power loss
   since_compact_ = 0;
+  const clio::run::u32 version = fd_ >= 0 && !discard ? FileVersion() : 1;
+  if (version > kFormatVersion) {
+    HLOG(kError, "record log: {} was written by a newer build (version {}, "
+         "this build reads up to {}). It is left as it is: start the build "
+         "that wrote it", path_, version, kFormatVersion);
+    newer_ = true;
+    FileClose(fd_);
+    fd_ = -1;
+  }
   return fd_ >= 0;
 }
 
@@ -255,8 +282,8 @@ size_t RecordLog::Replay(
     const char *body = all.data() + off + 8;  // type byte + payload
     std::memcpy(&sum, body + 1 + len, 4);
     if (Fnv1a(body, 1 + len) != sum) break;
-    fn(static_cast<clio::run::u32>(static_cast<unsigned char>(body[0])),
-       std::string(body + 1, len));
+    const clio::run::u32 type = static_cast<unsigned char>(body[0]);
+    if (type != kFormatRecord) fn(type, std::string(body + 1, len));
     off += kRecHeader + len + kRecTrailer;
     ++n;
   }

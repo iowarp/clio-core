@@ -149,7 +149,7 @@ void Runtime::OpenLog() {
   if (config_.log_path_.empty()) return;
   const std::string path =
       config_.log_path_ + "." + std::to_string(container_id_);
-  if (!log_.Open(path)) {
+  if (!log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "stream: cannot open log {}; sizes will not survive a restart",
          path);
     return;

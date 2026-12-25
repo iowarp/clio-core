@@ -111,7 +111,7 @@ void Runtime::OpenDirJournal(const std::string &path) {
     dir_ready_.store(true, std::memory_order_release);
     return;
   }
-  if (!dir_log_.Open(path)) {
+  if (!dir_log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "filesystem: cannot open directory journal {}: {}; "
          "directory blocks persist in CTE blobs", path, std::strerror(errno));
     dir_ready_.store(true, std::memory_order_release);

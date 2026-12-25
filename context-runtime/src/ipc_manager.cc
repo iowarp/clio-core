@@ -2137,7 +2137,18 @@ bool IpcManager::NotePeerIncarnation(u64 node_id, u64 incarnation) {
   {
     std::lock_guard<std::mutex> g(peer_inc_mu_);
     PeerProcess &cur = peer_inc_[node_id];
+    if (std::find(cur.ended.begin(), cur.ended.end(), incarnation) !=
+        cur.ended.end()) {
+      // Late, from a process that has ended: the one now running stays. What
+      // this message acknowledges was held by the old process, so the loss
+      // is dated to now for fsync.
+      ended_heard_ns_.store(
+          std::max(ended_heard_ns_.load(std::memory_order_relaxed), now),
+          std::memory_order_release);
+      return false;
+    }
     if (cur.incarnation != 0 && cur.incarnation != incarnation) {
+      cur.ended.push_back(cur.incarnation);
       ended = cur.incarnation;
       // Before the new incarnation is stored: another receive thread that
       // finds it already noted must find the loss recorded too.

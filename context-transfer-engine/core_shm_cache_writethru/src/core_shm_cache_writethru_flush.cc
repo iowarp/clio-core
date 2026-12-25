@@ -777,7 +777,7 @@ void Runtime::OpenSharerLog() {
   if (config_.sharer_log_path_.empty()) return;
   const std::string path =
       config_.sharer_log_path_ + "." + std::to_string(container_id_);
-  if (!sharer_log_.Open(path)) {
+  if (!sharer_log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "core_shm_cache_writethru: cannot open sharer log {}; copies "
          "cached elsewhere will not be invalidated after a restart", path);
     return;
