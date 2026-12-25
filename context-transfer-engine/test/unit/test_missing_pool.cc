@@ -64,6 +64,7 @@ using clio::run::bdev::BdevType;
 
 namespace {
 
+constexpr int kWaitMs = 6000;  // missing_pool_wait_ms in these tests
 constexpr int kBlobs = 16;
 constexpr size_t kBlobSize = 64 * 1024;
 constexpr clio::run::u64 kDeviceSize = 64ull << 20;
@@ -84,7 +85,8 @@ void StartRuntime() {
   done = true;
   const std::string conf = DataDir() + "/missing_pool.yaml";
   std::ofstream(conf) << "runtime:\n  num_threads: 4\n"
-                         "  missing_pool_wait_ms: 3000\n";
+                         "  missing_pool_wait_ms: "
+                      << kWaitMs << "\n";
   ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf.c_str(), 1);
   REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true));
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -93,11 +95,14 @@ void StartRuntime() {
 /** Wait for a future without risking a hang. @return whether it completed */
 template <typename FutureT>
 bool DoneWithin(FutureT &fut, int seconds) {
-  for (int i = 0; i < seconds * 100; ++i) {
+  // By the clock: a sleep of 10 ms can take several times as long (macOS CI).
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (std::chrono::steady_clock::now() < end) {
     if (fut.IsComplete()) return true;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  return false;
+  return fut.IsComplete();
 }
 
 /** Create a core without storage. @param id its pool */
@@ -229,7 +234,7 @@ TEST_CASE("RetryQueue - a pool that never comes is an error, not a hang",
   }
   REQUIRE_FALSE(DoneWithin(gets[0], 1));
   for (auto &g : gets) {
-    REQUIRE(DoneWithin(g, 10));  // well below the default wait of 30 s
+    REQUIRE(DoneWithin(g, 20));  // well below the default wait of 30 s
     REQUIRE(g->GetReturnCode() == kMissingRc);
   }
   // The wait belongs to the pool: later tasks do not wait again.
@@ -240,7 +245,7 @@ TEST_CASE("RetryQueue - a pool that never comes is an error, not a hang",
   REQUIRE(DoneWithin(again, 30));
   REQUIRE(again->GetReturnCode() == kMissingRc);
   REQUIRE(std::chrono::steady_clock::now() - t0 <
-          std::chrono::milliseconds(1000));
+          std::chrono::milliseconds(kWaitMs / 2));
 }
 
 TEST_CASE("RetryQueue - plugged and periodic tasks", "[runtime][missing_pool]") {
