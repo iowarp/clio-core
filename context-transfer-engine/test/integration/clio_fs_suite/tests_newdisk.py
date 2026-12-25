@@ -23,14 +23,20 @@ USE_S = 240  # the tree is used at most this long while a node is down
 BIG = 3000   # entries of one directory, so that its table has several blocks
 
 
+def _big(ctx):
+  """The directory with many files."""
+  return f'{ctx.cl.mnt}/{ctx.name}_big'
+
+
 def _build(ctx):
   """Make a tree without the help of node HOME. Returns {path: what lstat
   must say}, {path: (size, seed)}, {path: xattr value in hex} and the names in
-  the big directory."""
+  the big directory. The directories are in "/", so that each can be reached
+  by itself: where the one above cannot be, nothing below it is made anew."""
   names, data, xattrs = {}, {}, {}
   makers = (VIA, HOLDER)
   for k in range(DIRS):
-    i, d = makers[k % 2], f'{ctx.dir}/n{k}'
+    i, d = makers[k % 2], f'{ctx.cl.mnt}/{ctx.name}_n{k}'
     ctx.ok(i, 'mkdir', path=d, mode=0o755)
     data[f'{d}/f'] = (3 << 20 if k % 8 == 0 else 5000, k)
     ctx.ok(i, 'write_file', path=f'{d}/f', size=data[f'{d}/f'][0], seed=k,
@@ -48,7 +54,7 @@ def _build(ctx):
     ctx.ok(makers[k % 2], 'write_file', path=p, size=5000, seed=1000 + k,
            fsync=True)
     names[p] = 'f'
-  big = f'{ctx.dir}/big'
+  big = _big(ctx)
   ctx.ok(VIA, 'mkdir', path=big)
   made = ctx.ok(VIA, 'create_many', dirpath=big, prefix='b', count=BIG,
                 timeout=600)
@@ -82,10 +88,12 @@ def _run_on_home(ctx, what, cmd):
 
 def _use(ctx, names):
   """Look at the whole tree and make names in it while node HOLDER is down;
-  every operation may fail. Returns the files that were made."""
+  every operation may fail. Directories are made as by `mkdir -p`, from "/"
+  down: a table that was made empty is only stored over the good copy once it
+  is changed. Returns the files that were made."""
   made, errs, t0 = [], {}, time.time()
   for i in (HOME, VIA):
-    for d in [ctx.cl.mnt, ctx.dir, f'{ctx.dir}/big'] + sorted(names):
+    for d in [ctx.cl.mnt, _big(ctx)] + sorted(names):
       if time.time() - t0 > USE_S * (1 if i == HOME else 2):
         ctx.note(f'node{i} did not get through the whole tree in time')
         break
@@ -95,12 +103,16 @@ def _use(ctx, names):
       if not r.get('ok'):
         e = str(r.get('err'))[:30]
         errs[e] = errs.get(e, 0) + 1
-    for d in [d for d in sorted(names) if names[d] == 'd'][::4]:
-      ctx.call(i, 'mkdir', path=d, timeout=OP_DEADLINE)
+    for d in [d for d in sorted(names) if names[d] == 'd'][::2]:
+      ctx.call(i, 'makedirs', path=d, timeout=OP_DEADLINE)
       p = f'{d}/new{i}'
       if ctx.call(i, 'write_file', path=p, size=64, seed=7, fsync=True,
                   timeout=OP_DEADLINE).get('ok'):
         made.append(p)
+    p = f'{ctx.cl.mnt}/{ctx.name}_new{i}'
+    if ctx.call(i, 'write_file', path=p, size=64, seed=7, fsync=True,
+                timeout=OP_DEADLINE).get('ok'):
+      made.append(p)
   ctx.metrics['made_meanwhile'] = len(made)
   ctx.metrics['lstat_errors_meanwhile'] = str(errs)
   return made
@@ -124,7 +136,7 @@ def _compare(ctx, names, data, xattrs, big, made):
       ls = ctx.call(i, 'listdir', path=up, timeout=OP_DEADLINE)
       if not ls.get('ok') or os.path.basename(p) not in ls['ret']:
         bad['names'].append(f'node{i} {p}: not listed')
-    ls = ctx.call(i, 'listdir', path=f'{ctx.dir}/big', timeout=OP_DEADLINE)
+    ls = ctx.call(i, 'listdir', path=_big(ctx), timeout=OP_DEADLINE)
     gone = len(set(big) - set(ls.get('ret') or []))
     if gone:
       bad['names'].append(f'node{i} big: {gone} of {len(big)} not listed')
