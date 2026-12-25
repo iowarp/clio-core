@@ -2096,8 +2096,8 @@ def t_root_survives_lost_store(ctx):
 
 
 def _cut_off_and_heal(ctx, h, cuts=None):
-  """Node h and half of its peers cannot reach each other until they hold
-  each other dead; then they can again. Return the peers' numbers. (A node
+  """Node h and `cuts` (half of its peers if None) cannot reach each other
+  until they hold it dead; then they can again. Return the peers' numbers. (A node
   acts on having been held dead only once half of its peers tell it so.)"""
   cl, n = ctx.cl, len(ctx.hosts)
   # Half of the peers: they fail it over.
@@ -2319,12 +2319,13 @@ def t_fsync_while_inodes_reload(ctx):
 
 
 def _held_dead_and_back(ctx, v):
-  """Half of the last node `v`'s peers, its stand-in among them, hold it dead
-  though it runs, then hear from it again; returns once `v` has been told and
-  has dropped what it holds as a home."""
+  """The last node `v` is cut off from all others until they hold it dead,
+  though it runs, then they hear from it again; returns once `v` has been told
+  and has dropped what it holds as a home. (All of them: where any other node
+  still hears it, too few may miss it for a stand-in to take over.)"""
   vh = ctx.hosts[v]
   mark = _log_size(ctx, vh)
-  _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) // 2)))
+  _cut_off_and_heal(ctx, v, list(range(len(ctx.hosts) - 1)))
   # The home looks for the notice when it next loads a directory block.
   told, t0 = False, time.time()
   while not told and time.time() - t0 < 120:
@@ -2342,7 +2343,7 @@ def _held_dead_and_back(ctx, v):
       timeout=1200, needs_replication=True)
 def t_truncate_over_false_death(ctx):
   """#1742: a truncate (by path, no open handle) is under way at the file's
-  home while half of that node's peers hold it dead, though it runs, and it
+  home while the other nodes hold that node dead, though it runs, and it
   returns. The home then reloads what it holds. The truncate, and an fsync
   after it, succeed; so when the home really goes down, its stand-in must
   show the new size, not the one before the truncate."""
@@ -2390,6 +2391,57 @@ def t_truncate_over_false_death(ctx):
             f'truncates lost after an fsync (before, truncated to, at the '
             f'home, at its stand-in): {sizes}')
   ctx.check(back == list(want.values()), f'sizes after the return: {back}')
+
+
+@test('mtime_set_back_by_standin', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_mtime_set_back_by_standin(ctx):
+  """A file's mtime is set into the future at its home. While the home is
+  down it is set to an earlier date, and the mode is changed. The home must
+  take over both when it returns: the record with the later mtime is not the
+  newer one."""
+  n = len(ctx.hosts)
+  v = n - 1
+  p = _files_homed_on(ctx, v, want=1)[0][1]
+  late, early = 1900000000, 1600000000
+  ctx.ok(v, 'sh', cmd=f'touch -m -d @{late} {p} && sync {p}')
+  _down_and_dead(ctx, v)
+  _sh_until(ctx, 0, f'touch -m -d @{early} {p}', 'touch at the stand-in')
+  _sh_until(ctx, 0, f'chmod 640 {p}', 'chmod at the stand-in')
+  _bring_back(ctx, v)
+  want = f'{early} 640'
+  got = [_sh_until(ctx, i, f'stat -c "%Y %a" {p}', 'stat').strip()
+         for i in range(n)]
+  ctx.check(got == [want] * n, f'mtime and mode after the return: {got}, '
+                               f'want {want} on every node')
+
+
+@test('fsync_at_standin_after_utimens', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900, needs_replication=True)
+def t_fsync_at_standin_after_utimens(ctx):
+  """A file is written, then its times are set, then its home dies, and only
+  now it is fsynced: the size goes to the stand-in with a write time before
+  the last change of the inode. The home must have the fsynced bytes when it
+  returns."""
+  n = len(ctx.hosts)
+  v = n - 1
+  seed, p = _files_homed_on(ctx, v, want=1)[0]
+  h = ctx.ok(0, 'open', path=p, flags='rw')
+  ctx.ok(0, 'fpwrite', h=h, off=_SZ_STEP, length=_SZ_STEP, seed=seed)
+  ctx.ok(1, 'sh', cmd=f'touch -m -d @1600000000 {p}')
+  before = ctx.ok(1, 'stat', path=p)['size']
+  _down_and_dead(ctx, v)
+  ctx.ok(0, 'fsync', h=h)
+  ctx.ok(0, 'close', h=h)
+  want = 2 * _SZ_STEP
+  out = int(_sh_until(ctx, 1, f'stat -c %s {p}', 'stat'))
+  _bring_back(ctx, v)
+  got = [int(_sh_until(ctx, i, f'stat -c %s {p}', 'stat')) for i in range(n)]
+  ctx.note(f'size {before} before the outage, {out} at the stand-in after the '
+           f'fsync, {got} after the return, fsynced {want}')
+  ctx.check(out == want and got == [want] * n,
+            f'fsynced bytes missing: {out} in the outage, {got} after it, '
+            f'want {want}')
 
 
 @test('second_node_dies_in_outage', 'fault', min_nodes=4,
