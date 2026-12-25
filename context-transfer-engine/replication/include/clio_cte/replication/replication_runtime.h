@@ -21,11 +21,16 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
+#include <clio_cte/replication/compare_states.h>
+#include <clio_cte/replication/missed_list.h>
 #include <clio_cte/replication/owed_blobs.h>
 #include <clio_cte/replication/replication_client.h>
 #include <clio_cte/replication/replication_tasks.h>
 
 namespace clio::cte::replication {
+
+/** The core's answer for a blob it does not have. */
+inline constexpr clio::run::u32 kBlobNotFoundRc = 1;
 
 /**
  * Replication chimod runtime (issue #886). The CTE core stores replicas and
@@ -279,11 +284,14 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param blob_name the blob's name
    * @param remote_c the container whose copy served the read
    * @param end the end of the range the read needed covered
+   * @param round the comparison this is part of (CompareStates::Begin): not
+   *        done if the blob was changed here since. 0: none
    */
   clio::run::TaskResume HealPrimaryFromRemote(const TagId &tag_id,
                                               const std::string &blob_name,
                                               clio::run::u32 remote_c,
-                                              clio::run::u64 end);
+                                              clio::run::u64 end,
+                                              clio::run::u64 round = 0);
 
   /**
    * After a recovering start, the first time a blob this container owns is
@@ -292,7 +300,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * persisted layout can lag its remote copy after a SIGKILL -- the copy is
    * written through before a put is acked, the WAL may not have reached the
    * disk -- so until reconciled the primary looks complete at an old size
-   * and anyone sizing a copy from it builds a short one. Once per blob.
+   * and anyone sizing a copy from it builds a short one. Once per blob, and
+   * again as long as a node that may hold a copy has not answered (#1602),
+   * unless the blob was changed here in between (CompareStates).
    * @param tag_id the blob's tag
    * @param blob_name the blob's name
    * @param healed set true when the primary was re-cached from a copy
@@ -300,6 +310,70 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume ReconcilePrimaryWithRemote(const TagId &tag_id,
                                                    const std::string &blob_name,
                                                    bool &healed);
+
+  /**
+   * A blob this container owns is about to change: a comparison with its
+   * copies that is running must not fetch one any more.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   * @param hold armed if given: the change removes bytes, and no comparison
+   *        starts until the hold ends, after the copies were dealt with
+   * @return whether the copy may be being fetched right now. A change that
+   *         does not take the blob's write token must AwaitFetch() then
+   */
+  bool NoteCompareChange(const TagId &tag_id, const std::string &blob_name,
+                         CompareStates::Hold *hold);
+
+  /** NoteCompareChange() for every record of a batch.
+   *  @param batch the records, all owned here
+   *  @return one hold per record */
+  std::unique_ptr<CompareStates::Hold[]> NoteBatchChange(
+      const clio::cte::core::MultiPutBatchView &batch);
+
+  /**
+   * Wait until nobody holds a blob's write token, so a fetch of its copy that
+   * was running when a change was noted cannot land after that change.
+   * @param tag_id the blob's tag
+   * @param blob_name the blob's name
+   */
+  clio::run::TaskResume AwaitFetch(const TagId &tag_id,
+                                   const std::string &blob_name);
+
+  /** @return whether a copy of a blob owned here missed a change and may
+   *  still lack it: nothing may be fetched from it.
+   *  @param tag the blob's tag
+   *  @param name the blob's name */
+  bool CopyMissedChange(const TagId &tag, const std::string &name);
+
+  /** A blob owned here whose bytes this node lost with its store while the
+   *  copy is known to be older (MissedList::Unknown): fetch it from a copy
+   *  that missed nothing, if there is one.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param unknown set to whether nobody has the current bytes: reading or
+   *         changing a part of the blob must fail */
+  clio::run::TaskResume CheckUnknown(const TagId &tag, const std::string &name,
+                                     bool *unknown);
+
+  /** List the copies of a blob owned here as having missed a change.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param except a container whose copy is current
+   *  @param down only copies whose node is down: a change that is about to be
+   *         made, so that a crash right after it does not lose the note */
+  void NoteCopiesMissed(const TagId &tag, const std::string &name,
+                        clio::run::u32 except, bool down = false);
+
+  /** @return the sizes of the lists about copies, as JSON */
+  std::string CopyLists();
+
+  /** Delete `holder`'s copy of a blob this owner no longer has.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param holder the container that holds the copy
+   *  @param ok set to whether the copy is gone (or never was there) */
+  clio::run::TaskResume DeleteCopy(TagId tag, std::string name,
+                                   clio::run::u32 holder, bool &ok);
 
   /**
    * Before a primary write that starts at `write_off`: if the primary holds
@@ -433,14 +507,16 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Owners a PushHandoff is running for (handoff_mu_): the sweep and an
    *  owner's pull must not push the same blobs at once. */
   std::unordered_set<clio::run::u32> pushing_;
-  /** Blobs whose remote copy on a holder container missed a mirror (the
-   *  holder was down or the put failed), by holder: BlobKey -> (tag, name).
-   *  The HandoffSweep re-copies them once the holder is alive. */
+  /** Blobs whose copy on a holder container missed a change (the holder was
+   *  down or the operation failed). HandoffSweep brings the holder up to date
+   *  once it is alive; until then nothing is fetched from its copy. */
+  MissedList missed_;
+  /** NoteRemirror() calls, to look at the list's size now and then. */
+  std::atomic<clio::run::u64> missed_notes_{0};
+  /** Missed blobs brought up to date per commit at the holder. */
+  static constexpr size_t kCatchUpBatch = 1024;
+  /** Guards the two members below. */
   std::mutex remirror_mu_;
-  std::unordered_map<clio::run::u32,
-                     std::unordered_map<std::string,
-                                        std::pair<TagId, std::string>>>
-      remirror_;
   /** A tag xattr change a copy holder missed. */
   struct OwedXattr {
     TagId tag_;
@@ -477,11 +553,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Remember that `holder`'s copy of (tag, name) is stale. */
   void NoteRemirror(clio::run::u32 holder, const TagId &tag,
                     const std::string &name);
-  /** Take the stale-copy lists of live holders whose backoff has passed.
-   *  @return (holder, blobs) to re-copy now */
-  std::vector<std::pair<clio::run::u32,
-                        std::vector<std::pair<TagId, std::string>>>>
-  TakeDueRemirrors();
+  /** @param holder a container that missed changes
+   *  @return whether it is alive and its backoff has passed */
+  bool CatchUpDue(clio::run::u32 holder);
+  /** Bring one holder up to date with the blobs it missed, and commit them
+   *  there: only then may the entries go.
+   *  @param work the holder and its blobs (MissedList::Take) */
+  clio::run::TaskResume CatchUpHolder(const MissedList::Work &work);
   /** Record a holder's re-copy pass: reset its backoff after any success,
    *  double it (1 s .. 60 s) after a pass that copied nothing.
    *  @param holder the container re-copied to
@@ -519,8 +597,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
                                       clio::run::u32 holder, bool &ok);
   /** Send every returned holder the xattrs it missed (HandoffSweep). */
   clio::run::TaskResume ReMirrorXattrs();
+  /** How much ReMirror() has to copy. A primary that was dropped or lost
+   *  bytes in a restart is refilled from this node's replicas first.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param size its bytes; 0 when it is deleted or cut to nothing
+   *  @param ok false when that can't be told, or bytes of it are lost */
+  clio::run::TaskResume SizeToMirror(const TagId &tag, const std::string &name,
+                                     clio::run::u64 *size, bool *ok);
   /** Re-copy (tag, name) from this owner's primary to `holder`.
-   *  @param ok true when copied (or the blob is gone) */
+   *  @param ok true when copied (or the blob is gone). False also when this
+   *         owner lost bytes of it: the copy then stays listed as older */
   clio::run::TaskResume ReMirror(TagId tag, std::string name,
                                  clio::run::u32 holder, bool &ok);
   /** False on a restarted container until its hand-back pull finished:
@@ -650,6 +737,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
   }
   /** Open the owner log; on a restart, replay it. */
   void OpenOwnerLog();
+  /** Open the list of changes copy holders missed (missed_). A restarted
+   *  container takes it over, a fresh one discards it.
+   *  @param rc 0, or why this node must not start: its core can't tell which
+   *         store it has */
+  clio::run::TaskResume OpenMissedLog(clio::run::u32 *rc);
+  /** Read the id of this node's core store; a store without one gets one.
+   *  @param id the id
+   *  @param rc 0 or the return code of what failed */
+  clio::run::TaskResume ReadStoreId(clio::run::u64 *id, clio::run::u32 *rc);
   /** Peers that may hold this owner dead, or did, can have taken changes:
    *  keep logging until each has said it owes nothing (owed_->mu_ held). */
   void NoteUnreachableLocked(const std::vector<clio::run::u32> &peers);
@@ -934,10 +1030,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** IpcManager::LeaseLapses() that NoteUnreachableLocked has dealt with. */
   std::atomic<clio::run::u64> lapses_seen_{0};
   bool is_restart_ = false;
-  /** Blobs already reconciled with their remote copy since this restart
+  /** Comparisons of blobs with their remote copies since this restart
    *  (ReconcilePrimaryWithRemote); keys from BlobKey. */
-  std::mutex reconcile_mu_;
-  std::unordered_set<std::string> reconciled_;
+  CompareStates compare_;
 };
 
 }  // namespace clio::cte::replication

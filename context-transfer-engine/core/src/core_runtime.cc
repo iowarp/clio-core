@@ -9801,7 +9801,23 @@ void Runtime::ReplayTransactionLogs() {
 
   HLOG(kInfo, "ReplayTransactionLogs: Replayed {} tag ops and {} blob ops",
        tags_replayed, blobs_replayed);
+  LoseBlobsForTest();
   LogRestoreLoss("WAL replay");
+}
+
+void Runtime::LoseBlobsForTest() {
+  const char *prefix = std::getenv("CLIO_TEST_RESTORE_LOSES");
+  if (prefix == nullptr || prefix[0] == '\0') return;
+  const std::string name = std::string(".") + prefix;
+  tag_blob_name_to_info_.for_each(
+      [&](const std::string &key, const std::shared_ptr<BlobInfo> &info) {
+        if (key.find(name) == std::string::npos) return;
+        const clio::run::u64 lost = info->GetTotalSize();
+        info->blocks_.clear();
+        info->RecomputeTotalSize();
+        info->SetRestoreLoss(lost);
+        NoteRestoreLoss(lost);
+      });
 }
 
 void Runtime::DiscardPersistentMetadata() {

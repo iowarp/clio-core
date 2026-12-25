@@ -89,13 +89,14 @@ def t_replaced_xattrs(ctx):
   ctx.check(not short, json.dumps(short)[:900])
 
 
-def _blob_op(ctx, node, tag, *args):
-  """cte_blob_op at a node's replication pool. @return what it printed"""
-  cl, h = ctx.cl, ctx.hosts[node]
-  out = sh(h, f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 561.0 '
-              f'{tag[0]}.{tag[1]} {" ".join(map(str, args))}', timeout=120)[1]
-  ctx.check(re.search(r'^rc=0', out, re.M),
-            f'cte_blob_op {args} on node{node}: {out[-300:]}')
+def _blob_op(ctx, node, tag, *args, fails=None):
+  """cte_blob_op at a node's replication pool.
+  @param fails the return code expected instead of 0
+  @return what it printed"""
+  out = _blob_op_any(ctx, node, tag, *args)
+  ctx.check(re.search(rf'^rc={fails or 0}$', out, re.M),
+            f'cte_blob_op {args} on node{node}, rc {fails or 0} expected: '
+            f'{out[-300:]}')
   return out
 
 
@@ -201,3 +202,137 @@ def t_replaced_after_restart(ctx):
   ctx.metrics['wrong'] = {k: len(v) for k, v in wrong.items()}
   short = {k: [len(v), v[:3]] for k, v in wrong.items() if v}
   ctx.check(not short, json.dumps(short)[:900])
+
+
+# Return code of a read that fails instead of returning older bytes.
+_IO_ERROR = 62
+
+
+def _blob_op_any(ctx, node, tag, *args):
+  """cte_blob_op at a node's replication pool, whatever it returns.
+  @return what it printed"""
+  cl = ctx.cl
+  return sh(ctx.hosts[node], f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op '
+                             f'561.0 {tag[0]}.{tag[1]} '
+                             f'{" ".join(map(str, args))}', timeout=120)[1]
+
+
+def _blobs_with_older_copy(ctx, count, change):
+  """Blobs owned by node 1, all with 9000 bytes of 1 there and on node 2.
+  Node 2 is then stopped and change(tag, blobs) runs.
+  @return (tag, blobs)"""
+  n, path = len(ctx.hosts), ctx.p('f')
+  ctx.ok(0, 'write_file', path=path, size=4096, seed=1)
+  tag = tag_of_ino(ctx.ok(0, 'stat', path=path)['ino'])
+  blobs = [b for b in (f'blob{k}' for k in range(60))
+           if blob_hash(tag[0], tag[1], b) % n == 1][:count]
+  for b in blobs:
+    _blob_op(ctx, 1, tag, b, 'put', 9000, 1)
+  time.sleep(15)  # until the periodic flush has the copies on node 2's disk
+  _stop_node(ctx, 2)
+  time.sleep(30)
+  change(tag, blobs)
+  return tag, blobs
+
+
+def _copy_size(ctx, tag, blob):
+  """@return bytes of node 2's own copy, 0 if it has none; -1 if its last ones
+  can't be read"""
+  def at_copy(*args):
+    cl = ctx.cl
+    return sh(ctx.hosts[2],
+              f'{cl.env_prefix()} {cl.bin_dir}/cte_blob_op 512.0 '
+              f'{tag[0]}.{tag[1]} {blob} {" ".join(map(str, args))}',
+              timeout=60)[1]
+  out = at_copy('size')
+  if re.search(r'^rc=1$', out, re.M):
+    return 0
+  ctx.check(re.search(r'^rc=0$', out, re.M), f'size at the copy: {out[-300:]}')
+  size = int(re.search(r'^size=(\d+)', out, re.M).group(1))
+  whole = re.search(r'^rc=0$', at_copy('get', 10, max(0, size - 10)), re.M)
+  return size if whole else -1
+
+
+@test('store_lost_missed_list_kept', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_store_lost_list_kept(ctx):
+  """A node changes blobs while the one with their copies is down, then gets
+  an empty disk, but its list of what the copies missed is still there: "not
+  here" no longer means deleted. The copies, all that is left, must stay, and
+  reading must fail instead of returning them as current (#1602)."""
+  cl, h = ctx.cl, ctx.hosts[1]
+
+  def change(tag, blobs):
+    for b in blobs[:4]:
+      _blob_op(ctx, 1, tag, b, 'replace', 100, 2)
+    _blob_op(ctx, 1, tag, blobs[4], 'delete')
+
+  tag, blobs = _blobs_with_older_copy(ctx, 6, change)
+  lists = cl.copy_lists(h).get(1, {})
+  ctx.check(lists.get('missed', 0) >= 5, f'the list lacks changes: {lists}')
+  _stop_node(ctx, 1)
+  keep = f'{cl.local_root}/kept_missed'
+  log = f'{cl.local_root}/data/cte_handoff_log.1.missed'
+  ctx.check(sh(h, f'cp {log} {keep}', timeout=30)[0] == 0, 'no list to keep')
+  cl.wipe(h)
+  ctx.check(sh(h, f'mv {keep} {log}', timeout=30)[0] == 0, 'list not restored')
+  _start_node(ctx, 2)
+  _start_node(ctx, 1)
+  time.sleep(20)  # many sweeps
+  for b in blobs[:5]:
+    ctx.check(_copy_size(ctx, tag, b) == 9000, f'the copy of {b} is gone')
+    _blob_op(ctx, 1, tag, b, 'size', fails=_IO_ERROR)
+    _blob_op(ctx, 1, tag, b, 'get', 100, 0, fails=_IO_ERROR)
+    _blob_op(ctx, 1, tag, b, 'put', 10, 3, fails=_IO_ERROR)
+  ctx.check('size=9000' in _blob_op(ctx, 1, tag, blobs[5], 'size'),
+            'an unchanged blob was not fetched from its copy')
+  before = cl.copy_lists(h).get(1, {})
+  # Replaced or deleted, a blob is known again, and so is what the copy lacks.
+  _blob_op(ctx, 1, tag, blobs[0], 'replace', 200, 4)
+  # Nothing is here to delete, but the copy must go.
+  _blob_op(ctx, 1, tag, blobs[1], 'delete', fails=1)
+  time.sleep(5)
+  ctx.check('data=' + '04' * 100 in _blob_op(ctx, 1, tag, blobs[0], 'get', 100,
+                                             0), 'the new bytes are not there')
+  sizes = [_copy_size(ctx, tag, b) for b in blobs[:3]]
+  after = cl.copy_lists(h).get(1, {})
+  ctx.metrics['lists'] = f'{before} -> {after}'
+  ctx.check(sizes == [200, 0, 9000], f'sizes of the copies: {sizes}')
+  ctx.check(after['unknown'] == before['unknown'] - 2,
+            f'still unknown: {before} -> {after}')
+
+
+@test('lost_bytes_not_mirrored', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_lost_bytes_not_mirrored(ctx):
+  """A node writes blobs while the one with their copies is down, and its
+  restart then loses their bytes. The copies are older and must stay on the
+  list: not served as current, not cut, not deleted (#1602)."""
+  cl = ctx.cl
+
+  def change(tag, blobs):
+    for b in blobs:
+      _blob_op(ctx, 1, tag, b, 'replace', 9000, 2)
+
+  tag, blobs = _blobs_with_older_copy(ctx, 3, change)
+  _stop_node(ctx, 1)
+  cl.extra_env['CLIO_TEST_RESTORE_LOSES'] = 'blob'
+  try:
+    _start_node(ctx, 1)
+  finally:
+    cl.extra_env.pop('CLIO_TEST_RESTORE_LOSES')
+  _start_node(ctx, 2)
+  time.sleep(20)  # many sweeps
+  for b in blobs:
+    _blob_op(ctx, 1, tag, b, 'get', 100, 0, fails=_IO_ERROR)
+  sizes = [_copy_size(ctx, tag, b) for b in blobs]
+  ctx.check(sizes == [9000] * len(blobs), f'sizes of the copies: {sizes}')
+  lists = cl.copy_lists(ctx.hosts[1]).get(1, {})
+  ctx.metrics['lists'] = str(lists)
+  ctx.check(lists['missed'] >= len(blobs), f'lost blobs left the list: {lists}')
+  # Written again they are whole, and so are their copies.
+  for b in blobs:
+    _blob_op(ctx, 1, tag, b, 'replace', 9500, 5)
+  time.sleep(5)
+  sizes = [_copy_size(ctx, tag, b) for b in blobs]
+  ctx.check(sizes == [9500] * len(blobs), f'sizes of the copies: {sizes}')
