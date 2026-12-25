@@ -160,6 +160,8 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
                                              int &rc, BlockLogInfo *log) {
   CLIO_TASK_BODY_BEGIN
   rc = 0;
+  auto *ipc = CLIO_IPC;
+  const clio::run::u64 epoch = ipc->GetMembershipEpoch();
   CLIO_CO_AWAIT(ReadBlockCte(dir, k, out, rc, log));
   // issue #1322: a stand-in may have changed the block while this home was
   // away, and the CTE copy holds those changes only once the replication
@@ -173,8 +175,9 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
   // may lack names that the copy on the node that is down has.
   const bool root_missing =
       rc == ENOENT && k == 0 && dir == FsPack(FsRootId());
-  if (root_missing && NumContainers() > 1 &&
-      NaturalBlockOwner(dir, k) == container_id_ && !AllNodesUp()) {
+  const bool root_lost = root_missing && NumContainers() > 1 &&
+                         NaturalBlockOwner(dir, k) == container_id_;
+  if (root_lost && !AllNodesUp()) {
     // The same if this home does not know that it lost its store: it always
     // had this table, unless the volume is new (#1745).
     rc = EHOSTDOWN;
@@ -188,7 +191,13 @@ clio::run::TaskResume Runtime::ReadBlockBlob(clio::run::u64 dir,
     auto si_copy = std::make_shared<InodeTableBlock>();
     int si_rc = 0;
     CLIO_CO_AWAIT(ReadBlockStandIn(dir, k, si_copy.get(), si_rc));
-    if (si_rc == 0 && (rc == ENOENT || si_copy->version_ > out->version_)) {
+    if (root_lost &&
+        (!AllNodesUp() || epoch != ipc->GetMembershipEpoch())) {
+      // One that went down meanwhile was left out, even if it is back: the
+      // copy found may be older than the one it has.
+      rc = EHOSTDOWN;
+    } else if (si_rc == 0 &&
+               (rc == ENOENT || si_copy->version_ > out->version_)) {
       HLOG(kWarning, "filesystem: block {}/{} took the stand-in's copy "
            "(version {}; CTE rc {})", dir, k, si_copy->version_, rc);
       *out = std::move(*si_copy);

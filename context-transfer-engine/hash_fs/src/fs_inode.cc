@@ -1374,6 +1374,8 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
   CLIO_TASK_BODY_BEGIN
   *verified = true;
   const int before = MissingRecordErrno(0);
+  auto *ipc = CLIO_IPC;
+  const clio::run::u64 epoch = ipc->GetMembershipEpoch();
   CLIO_CO_AWAIT(
       RecLoadAt(packed, clio::run::PoolQuery::Local(), rec, found, rc));
   if (rc != 0) {
@@ -1406,9 +1408,6 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
     // answer (kUnverified), and never as the base of a change.
     // Nor is "/" created anew before all of them said they have none.
     const bool root_read = root && !change && *found;
-    // Also before asking: a node that was down then was not asked, even if it
-    // is up by the time the others have answered.
-    const bool all_asked = AllNodesUp();
     // One that is missing is looked for again, so each try can be short.
     const clio::run::u64 limit_ms =
         root_read || (root && !*found) ? kRootRecordWaitMs : kPeerAnswerWaitMs;
@@ -1422,11 +1421,15 @@ clio::run::TaskResume Runtime::LoadNewestRecord(clio::run::u64 packed,
       CLIO_CO_RETURN;
     }
     // The home of "/" always had its record, unless the volume is new: it lost
-    // its store even if it does not know (#1745).
-    const bool root_lost = root && InodeHome(packed) == container_id_ &&
-                           (!all_asked || !AllNodesUp());
+    // its store even if it does not know (#1745). A node that was down at any
+    // time since the epoch was read may not have been asked, even if it is
+    // back.
+    const bool lost = came_back_empty_.load() ||
+                      (root && InodeHome(packed) == container_id_);
+    const bool some_down =
+        !AllNodesUp() || epoch != ipc->GetMembershipEpoch();
     if (!theirs.empty() && !*found &&
-        (root_lost || MissingRecordErrno(before) != ENOENT)) {
+        ((lost && some_down) || MissingRecordErrno(before) != ENOENT)) {
       // This store may have been lost, and a node is down. What another node
       // has from an earlier outage may be older than what the one that is
       // down has, and must not be served or changed as if it were the newest.

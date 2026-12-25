@@ -9874,6 +9874,7 @@ void Runtime::DiscardPersistentMetadata() {
     const bool snapshot = name == base || name == base + ".tmp" ||
                           name == base + ".commit" ||
                           name == base + ".damaged" ||
+                          name == base + ".damaged.tmp" ||
                           name == base + ".commit.tmp";
     const bool shard = name.rfind(base + ".blob.", 0) == 0 ||
                        name.rfind(base + ".tag.", 0) == 0;
@@ -12358,10 +12359,12 @@ void Runtime::NoteStoreIncomplete(const std::string &why) {
   if (store_incomplete_) return;
   store_incomplete_ = true;
   const std::string path = DamagedFilePath();
-  std::ofstream note(path);
+  const std::string tmp = path + ".tmp";
+  std::ofstream note(tmp, std::ios::trunc);
   note << why << "\n";
   note.close();
-  if (note.fail()) {
+  // On disk before a new snapshot no longer shows the damage.
+  if (note.fail() || !TransactionLog::DurableReplace(tmp, path)) {
     HLOG(kError, "CTE restart: could not write {}: the next restart of this "
          "node will not know that metadata of pool {} was lost", path,
          pool_name_);
@@ -12390,6 +12393,11 @@ void Runtime::AnswerOwnCopy(clio::run::shared_ptr<GetBlobSizeTask> &task) {
   const std::string name = task->blob_name_.str();
   std::shared_ptr<BlobInfo> info = CheckBlobExists(name, task->tag_id_);
   task->size_ = info == nullptr ? 0 : info->LogicalSize();
+  // The primary may have been dropped while a replica still has the bytes.
+  for (size_t i = 0; info != nullptr && i < info->replicas_.size(); ++i) {
+    task->size_ = std::max<clio::run::u64>(
+        task->size_, info->replicas_[i].total_size_cache_);
+  }
   if (task->size_ != 0) {
     task->SetReturnCode(0);
     return;
