@@ -283,31 +283,45 @@ clio::run::TaskResume Runtime::MirrorRange(TagId tag, std::string name,
   CLIO_TASK_BODY_END
 }
 
-std::vector<std::pair<clio::run::u32,
-                      std::vector<std::pair<TagId, std::string>>>>
-Runtime::TakeDueRemirrors() {
-  std::vector<std::pair<clio::run::u32,
-                        std::vector<std::pair<TagId, std::string>>>>
-      todo;
-  const auto now = std::chrono::steady_clock::now();
+bool Runtime::CatchUpDue(clio::run::u32 holder) {
+  if (!ContainerAlive(holder)) return false;
   std::lock_guard<std::mutex> g(remirror_mu_);
-  for (auto it = remirror_.begin(); it != remirror_.end();) {
-    auto bo = remirror_backoff_.find(it->first);
-    if (!ContainerAlive(it->first) ||
-        (bo != remirror_backoff_.end() && now < bo->second.first)) {
-      ++it;
-      continue;
+  auto bo = remirror_backoff_.find(holder);
+  return bo == remirror_backoff_.end() ||
+         std::chrono::steady_clock::now() >= bo->second.first;
+}
+
+clio::run::TaskResume Runtime::CatchUpHolder(const MissedList::Work &work) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u32 holder = work.holder_;
+  const size_t total = work.blobs_.size();
+  clio::run::u32 done = 0;
+  for (size_t at = 0; at < total;) {
+    std::vector<MissedList::Blob> good, bad;
+    for (const size_t end = std::min(at + kCatchUpBatch, total); at < end;
+         ++at) {
+      const MissedList::Blob &b = work.blobs_[at];
+      bool ok = false;
+      CLIO_CO_AWAIT(ReMirror(b.tag_, b.name_, holder, ok));
+      (ok ? good : bad).push_back(b);
     }
-    std::vector<std::pair<TagId, std::string>> blobs;
-    auto &busy = remirroring_[it->first];
-    for (auto &kv : it->second) {
-      busy.insert(kv.first);
-      blobs.push_back(kv.second);
+    bool stored = false;
+    if (!good.empty()) {
+      // One commit covers everything the holder's core took before it.
+      auto sync = GetCoreClient()->AsyncSyncTag(
+          good.back().tag_, clio::run::PoolQuery::DirectId(holder));
+      CLIO_CO_AWAIT(sync);
+      stored = sync->GetReturnCode() == 0;
     }
-    todo.emplace_back(it->first, std::move(blobs));
-    it = remirror_.erase(it);
+    missed_.End(holder, good, stored);
+    missed_.End(holder, bad, false);
+    if (stored) done += static_cast<clio::run::u32>(good.size());
   }
-  return todo;
+  NoteRemirrorPass(holder, done, total);
+  HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} that "
+       "missed them while down", done, total, holder);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
@@ -338,56 +352,42 @@ bool Runtime::HoldsChangeFor(clio::run::u32 owner, const TagId &tag,
 void Runtime::NoteRemirror(clio::run::u32 holder, const TagId &tag,
                            const std::string &name) {
   constexpr size_t kLogFrom = 1u << 20;
-  size_t size = 0;
-  {
-    std::lock_guard<std::mutex> g(remirror_mu_);
-    auto &blobs = remirror_[holder];
-    const bool added =
-        blobs.insert_or_assign(BlobKey(tag, name), std::make_pair(tag, name))
-            .second;
-    if (added) size = blobs.size();
+  missed_.Note(holder, tag, name);
+  // Counting takes the list's lock: now and then is enough.
+  if ((missed_notes_.fetch_add(1, std::memory_order_relaxed) + 1) % kLogFrom !=
+      0) {
+    return;
   }
-  if (size >= kLogFrom && (size & (size - 1)) == 0) {
-    HLOG(kWarning, "replication: {} blobs changed here while their copies on "
-         "container {} could not take it. Each is kept in memory until that "
-         "node is back", size, holder);
-  }
+  const size_t size = missed_.Size();
+  if (size < kLogFrom) return;
+  HLOG(kWarning, "replication: {} blobs changed here while the node with "
+       "their copies could not take it (container {} and others). Each is "
+       "kept in memory until that node is back", size, holder);
 }
 
-void Runtime::EndRemirror(clio::run::u32 holder, const std::string &key) {
-  std::lock_guard<std::mutex> g(remirror_mu_);
-  auto it = remirroring_.find(holder);
-  if (it == remirroring_.end()) return;
-  it->second.erase(key);
-  if (it->second.empty()) remirroring_.erase(it);
-}
-
-bool Runtime::CopyMissedChange(const std::string &key) {
-  std::lock_guard<std::mutex> g(remirror_mu_);
-  for (const auto &kv : remirror_) {
-    if (kv.second.count(key) != 0) return true;
-  }
-  for (const auto &kv : remirroring_) {
-    if (kv.second.count(key) != 0) return true;
+bool Runtime::CopyMissedChange(const TagId &tag, const std::string &name) {
+  const clio::run::u32 n = NumContainers();
+  for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
+    if (missed_.Has((container_id_ + i) % n, tag, name)) return true;
   }
   return false;
 }
 
 void Runtime::NoteCopiesMissed(const TagId &tag, const std::string &name,
-                               clio::run::u32 except) {
+                               clio::run::u32 except, bool down) {
   const clio::run::u32 n = NumContainers();
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n); ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (c != except) NoteRemirror(c, tag, name);
+    if (c == except || (down && ContainerAlive(c))) continue;
+    NoteRemirror(c, tag, name);
   }
 }
 
 std::string Runtime::CopyLists() {
-  size_t missed = 0, xattrs = 0;
+  const size_t missed = missed_.Size();
+  size_t xattrs = 0;
   {
     std::lock_guard<std::mutex> g(remirror_mu_);
-    for (const auto &kv : remirror_) missed += kv.second.size();
-    for (const auto &kv : remirroring_) missed += kv.second.size();
     for (const auto &kv : xattr_remirror_) xattrs += kv.second.size();
   }
   return "{\"missed\": " + std::to_string(missed) +
@@ -581,7 +581,8 @@ clio::run::TaskResume Runtime::ReadRemoteCopy(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !served; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    // Older than what this owner has: a deleted page would be served again.
+    if (!ContainerAlive(c) || missed_.Has(c, tag, name)) continue;
     const clio::run::PoolQuery at = clio::run::PoolQuery::DirectId(c);
     // One scalar read per region: the task's own range, or each segment of
     // a vectored read into that segment's buffer.
@@ -915,6 +916,9 @@ clio::run::TaskResume Runtime::DelBlob(
       CLIO_CO_AWAIT(AwaitFetch(tag, name));
     }
     HoldChange(tag, name, &hold);
+    if (OwnerOf(tag, name) == container_id_) {
+      NoteCopiesMissed(tag, name, container_id_, true);
+    }
   }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kDelBlob,
@@ -1001,6 +1005,9 @@ clio::run::TaskResume Runtime::TruncateBlob(
     CLIO_CO_AWAIT(AwaitFetch(tag, name));
   }
   HoldChange(tag, name, &hold);
+  if (OwnerOf(tag, name) == container_id_) {
+    NoteCopiesMissed(tag, name, container_id_, true);
+  }
   const SteadyNs began = SteadyNow();
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kTruncateBlob,
                               task.template Cast<clio::run::Task>()));
@@ -1309,27 +1316,11 @@ clio::run::TaskResume Runtime::HandoffSweep(
     // blobs from this owner's primary -- once every stand-in's change has
     // been handed back. Earlier, the primary may still be older than the
     // holder's copy of a change it made as stand-in (#1592).
-    std::vector<std::pair<clio::run::u32,
-                          std::vector<std::pair<TagId, std::string>>>> todo;
+    std::vector<MissedList::Work> todo;
     if (!OwedRound() && !unsettled_.load(std::memory_order_acquire)) {
-      todo = TakeDueRemirrors();
+      todo = missed_.Take([this](clio::run::u32 c) { return CatchUpDue(c); });
     }
-    for (auto &hb : todo) {
-      clio::run::u32 done = 0;
-      for (auto &b : hb.second) {
-        bool ok = false;
-        CLIO_CO_AWAIT(ReMirror(b.first, b.second, hb.first, ok));
-        if (ok) {
-          ++done;
-        } else {
-          NoteRemirror(hb.first, b.first, b.second);  // next sweep
-        }
-        EndRemirror(hb.first, BlobKey(b.first, b.second));
-      }
-      NoteRemirrorPass(hb.first, done, hb.second.size());
-      HLOG(kInfo, "replication: re-copied {} of {} blob(s) to container {} "
-           "that missed them while down", done, hb.second.size(), hb.first);
-    }
+    for (const auto &work : todo) CLIO_CO_AWAIT(CatchUpHolder(work));
     if (!Exposed()) {
       CLIO_CO_AWAIT(ReMirrorXattrs());
     }

@@ -2470,6 +2470,21 @@ def t_old_copy_stays_old(ctx):
   bytes back (#1602). Half of the files are changed without a look at them
   before. What the node remembers about its copies must be gone once they are
   up to date."""
+  _older_copies_come_back(ctx, restart_owner=False)
+
+
+@test('missed_deletes_outlive_restart', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_missed_deletes_outlive_restart(ctx):
+  """As old_copy_stays_old, but the node that made the changes restarts once
+  more before the older copies come back: it must still know what they lack
+  (#1602)."""
+  _older_copies_come_back(ctx, restart_owner=True)
+
+
+def _older_copies_come_back(ctx, restart_owner):
+  """See old_copy_stays_old. restart_owner: kill and restart the node that
+  made the changes while the node with the copies is still away."""
   n, home, holder, via, size = len(ctx.hosts), 1, 2, 0, 64 * 1024
   files = [f'{ctx.dir}/d{k}/f' for k in range(64)]
   for k, p in enumerate(files):
@@ -2501,6 +2516,18 @@ def t_old_copy_stays_old(ctx):
   before = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
   ctx.check(before.get('missed', 0) > 0,
             f'the restarted node lists no change its copies missed: {before}')
+  if restart_owner:
+    # Only what was synced has to outlive a kill.
+    paths = [d for p in files for d in (p, os.path.dirname(p))]
+    ctx.ok(via, 'sh', cmd=f'for p in {" ".join(paths)}; do '
+                          '[ ! -e $p ] || sync $p || exit 1; done')
+    before = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+    _take_down(ctx, home)
+    _bring_back(ctx, home)
+    kept = ctx.cl.copy_lists(ctx.hosts[home]).get(home, {})
+    ctx.metrics['missed_after_restart'] = f'{before} -> {kept}'
+    ctx.check(kept.get('missed', 0) >= before.get('missed', 0),
+              f'the restart lost missed changes: {before} -> {kept}')
   _bring_back(ctx, holder)
   time.sleep(15)
   for i in range(n):

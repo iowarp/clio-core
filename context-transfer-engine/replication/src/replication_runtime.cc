@@ -55,6 +55,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   if (NumContainers() > 1) {
     OpenHandoffLog();
     OpenOwnerLog();
+    OpenMissedLog();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -1118,7 +1119,7 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   const clio::run::u64 round = compare_.Begin(key);
   if (round == 0) CLIO_CO_RETURN;  // compared since the restart
   // Asked after Begin(): a change that ended before is on the list by now.
-  if (CopyMissedChange(key)) {
+  if (CopyMissedChange(tag_id, blob_name)) {
     compare_.End(key, round, false);
     CLIO_CO_RETURN;
   }
