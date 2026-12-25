@@ -2098,12 +2098,12 @@ void RunConvertKill(const std::string &point) {
 }
 
 TEST_CASE("single_fs: a store with a data tag per file is converted",
-          "[single_fs][crash][convert]") {
+          "[single_fs_convert]") {
   RunConvertKill("");
 }
 
 TEST_CASE("single_fs: a conversion killed at any step is finished",
-          "[single_fs][crash][convert]") {
+          "[single_fs_convert]") {
   for (const char *point :
        {"sfs_convert_marked", "sfs_convert_copied:3", "sfs_convert_synced:2",
         "sfs_convert_deleted:2", "sfs_convert_done"}) {
