@@ -1341,10 +1341,9 @@ clio::run::TaskResume Runtime::CheckCopyHolder(clio::run::u64 packed,
         &theirs, &found, rc));
     if (rc != 0 || !found) CLIO_CO_RETURN;
     // It may have come up only now, so it was not asked before.
-    if (RecordNewer(theirs, *rec, packed == FsPack(FsRootId()))) {
-      *rec = theirs;
-      *from = next;
-    }
+    bool taken = false;
+    MergeRecord(rec, theirs, packed == FsPack(FsRootId()), &taken);
+    if (taken) *from = next;
     *current = true;
   }
   CLIO_CO_RETURN;
@@ -1525,10 +1524,15 @@ clio::run::TaskResume Runtime::RefreshStandInInode(clio::run::u64 packed,
       CLIO_CO_RETURN;
     }
     InodeState &fi = *it->second;
+    const bool listed = fi.orphan_;
     if (newer && now.ctime_ > fi.ctime_) TakeNewerAttrsLocked(now, &fi);
     if (read && MergeLinks(&fi, now)) {
       fi.holders_unknown_ = true;
       LogInode(fi);  // a store under way may still write the old count
+    }
+    if (listed != fi.orphan_) {
+      std::lock_guard<std::mutex> lk(purge_mu_);
+      orphans_dirty_ = true;
     }
     fi.peer_loss_ = verified ? loss : kUnverified;
   }
@@ -1560,9 +1564,12 @@ clio::run::TaskResume Runtime::HoldSize(std::shared_ptr<InodeState> fi,
 
 void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
   if (!LinksComparable(*fi, now)) {
-    // Else MergeLinks says.
+    // Else MergeLinks says. The count comes with what it is made of.
     fi->nlink_ = now.nlink_;
     fi->orphan_ = now.orphan_;
+    fi->links_ = now.links_;
+    fi->links_from_ =
+        now.links_from_ == kLinksUncounted ? now.ctime_ : now.links_from_;
   }
   fi->mode_ = now.mode_;
   fi->uid_ = now.uid_;

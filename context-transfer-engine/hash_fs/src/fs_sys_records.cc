@@ -698,6 +698,12 @@ clio::run::TaskResume Runtime::LoadOrphans() {
       auto it = inodes_.find(id);
       if (it == inodes_.end()) continue;
       std::shared_ptr<InodeState> fi = it->second;
+      if (fi->nlink_ != 0) {
+        // Another node gave it a name in an outage, which this one learned
+        // of just now: it is a file again (#1676).
+        fi->orphan_ = false;
+        continue;
+      }
       if (fi->open_count_ > 0) {
         // Opened again since this container started (this can run long after
         // the start): it stays an orphan until that handle closes.
