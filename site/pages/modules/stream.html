@@ -215,14 +215,19 @@ base offset, bytes and the range of appends from each origin).</p>
   applies the record's size as a floor, or sets it outright, discarding open
   plans, when another container wrote the record meanwhile.</li>
   <li><strong>Interrupted merges</strong> are finished from the drain after
-  reconciliation, at their logged offsets.</li>
-  <li><strong>Staged appends.</strong> At create, a restarted node lists the
-  staging tag on every container and re-queues the appends it originated.
+  reconciliation, at their logged offsets, and tried again until they
+  succeed.</li>
+  <li><strong>Staged appends.</strong> After a restart, a node lists the staging
+  tag on every container and re-queues the appends it originated. It asks a
+  container that is down again until it answers. It ships nothing until each
+  container, or the one holding its copies, has answered, so that older
+  appends don't land behind newer ones.
   Appends originated elsewhere are still queued on their own nodes.</li>
   <li><strong>Exactly once.</strong> The home remembers merged staged names
-  and skips them in later batches, so a retried batch never merges twice. The
-  memory is pruned of names older than 600 s once it passes 2<sup>20</sup>
-  names, and kept in the log's snapshot.</li>
+  and skips them in later batches, so a retried batch never merges twice. A
+  name is kept at least until its staging blob has been deleted, which is
+  retried until it succeeds. Names deleted more than 600 s ago are pruned
+  once there are more than 2<sup>20</sup>. The log's snapshot keeps them.</li>
   <li><strong>Before Create.</strong> Tasks that arrive before the
   container's create has opened its log wait up to 120 s, then fail with
   <code>EIO</code>.</li>
