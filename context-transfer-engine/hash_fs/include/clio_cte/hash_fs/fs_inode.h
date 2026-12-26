@@ -45,7 +45,9 @@
 #ifndef CLIO_CTE_HASH_FS_FS_INODE_H_
 #define CLIO_CTE_HASH_FS_FS_INODE_H_
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include <clio_cte/hash_fs/fs_shard.h>
 
@@ -59,6 +61,16 @@ GLOBAL_CROSS_CONST clio::run::u32 kVolumeCaseInsensitive = 1u;
  *  existed do not read it; a later build refuses a volume whose version is
  *  newer than the one it knows. */
 GLOBAL_CROSS_CONST clio::run::u32 kHfsVolumeVersion = 1u;
+
+/** The names one container gave to an inode and took from it, in all. */
+struct LinkChanges {
+  clio::run::u32 container_ = 0;
+  clio::run::u64 made_ = 0;
+  clio::run::u64 removed_ = 0;
+};
+
+/** Inode::links_from_ of a record that does not count link changes. */
+GLOBAL_CROSS_CONST clio::run::u64 kLinksUncounted = ~0ull;
 
 /** The persisted attributes of one inode. */
 struct Inode {
@@ -97,6 +109,13 @@ struct Inode {
    *  create sent twice from two files under one id (#1727); 0 in records of
    *  earlier builds. */
   clio::run::u64 birth_ = 0;
+  /** What each container added to and took from nlink_, by which MergeLinks
+   *  sees whether two records knew of each other's changes (#1676). Only
+   *  those that changed it are listed. */
+  std::vector<LinkChanges> links_;
+  /** What links_ counts from: 0 the create, else the ctime of the record of
+   *  an earlier build it was begun with. kLinksUncounted: such a record. */
+  clio::run::u64 links_from_ = 0;
 };
 
 /** Record format tag ("CFI2"). Records of the earlier format ("CFI1") are
@@ -109,6 +128,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kInodeRecXattr = 2u;
 /** Record flag: written at create, before any access (no container caches
  *  the inode yet and no stream exists). */
 GLOBAL_CROSS_CONST clio::run::u32 kInodeRecFresh = 4u;
+/** Record flag: the link changes are counted (Inode::links_). They follow only
+ *  if there are any. Records of earlier builds do not have it. */
+GLOBAL_CROSS_CONST clio::run::u32 kInodeRecLinks = 8u;
 /** DecodeInodeRecord's writer for a record that does not name one. */
 GLOBAL_CROSS_CONST clio::run::u32 kNoRecWriter = 0xFFFFFFFFu;
 
@@ -136,7 +158,8 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   e.U64(ino.ctime_);
   e.U32((ino.orphan_ ? kInodeRecOrphan : 0u) |
         (ino.has_xattr_ ? kInodeRecXattr : 0u) |
-        (fresh ? kInodeRecFresh : 0u));
+        (fresh ? kInodeRecFresh : 0u) |
+        (ino.links_from_ != kLinksUncounted ? kInodeRecLinks : 0u));
   e.Str(ino.symlink_);
   e.U32(writer);
   e.U64(ino.parent_);
@@ -146,7 +169,41 @@ inline std::string EncodeInodeRecord(const Inode &ino, clio::run::u64 size,
   // Optional on decode: older records end before one of these.
   e.U64(ino.push_seq_);
   e.U64(ino.birth_);
+  if (ino.links_from_ == kLinksUncounted ||
+      (ino.links_from_ == 0 && ino.links_.empty())) {
+    return p;
+  }
+  e.U64(ino.links_from_);
+  e.U32(static_cast<clio::run::u32>(ino.links_.size()));
+  for (const LinkChanges &c : ino.links_) {
+    e.U32(c.container_);
+    e.U64(c.made_);
+    e.U64(c.removed_);
+  }
   return p;
+}
+
+/**
+ * Decode the end of an inode record: its link changes, if there are any.
+ * @param d the decoder, after birth_
+ * @param counted the record has kInodeRecLinks
+ * @param ino receives links_ and links_from_
+ * @return false if malformed
+ */
+inline bool DecodeLinkChanges(FsDec *d, bool counted, Inode *ino) {
+  ino->links_.clear();
+  ino->links_from_ = counted ? 0 : kLinksUncounted;
+  if (!counted || d->Done()) return true;
+  clio::run::u32 n = 0;
+  if (!d->U64(&ino->links_from_) || !d->U32(&n)) return false;
+  for (clio::run::u32 i = 0; i < n; ++i) {
+    LinkChanges c;
+    if (!d->U32(&c.container_) || !d->U64(&c.made_) || !d->U64(&c.removed_)) {
+      return false;
+    }
+    ino->links_.push_back(c);
+  }
+  return true;
 }
 
 /**
@@ -176,9 +233,160 @@ inline bool DecodeInodeRecord(const std::string &rec, Inode *ino,
   if (!d.Done() && !d.U64(&ino->push_seq_)) return false;
   ino->birth_ = 0;
   if (!d.Done() && !d.U64(&ino->birth_)) return false;
+  if (!DecodeLinkChanges(&d, (flags & kInodeRecLinks) != 0, ino)) return false;
   ino->orphan_ = (flags & kInodeRecOrphan) != 0;
   ino->has_xattr_ = (flags & kInodeRecXattr) != 0;
   if (fresh != nullptr) *fresh = (flags & kInodeRecFresh) != 0;
+  return true;
+}
+
+/**
+ * Whether an inode record was written after another: by ctime alone, which
+ * every change moves forward, while an mtime can be set to anything.
+ * @param a a record
+ * @param b another record of the same inode; unreadable, it loses
+ * @param root it is the inode of "/": one as first created loses to one that
+ *        was changed since
+ * @return true if a is the newer one
+ */
+inline bool RecordNewer(const std::string &a, const std::string &b,
+                        bool root) {
+  Inode ia, ib;
+  clio::run::u64 sa = 0, sb = 0;
+  clio::run::u32 wa = 0, wb = 0;
+  bool fa = false, fb = false;
+  if (!DecodeInodeRecord(a, &ia, &sa, &wa, &fa)) return false;
+  if (!DecodeInodeRecord(b, &ib, &sb, &wb, &fb)) return true;
+  // "/" made anew while the nodes with its real record were down is not
+  // newer than that record, whatever its time says.
+  if (root && fa != fb) return fb;
+  return ia.ctime_ > ib.ctime_;
+}
+
+/**
+ * Change an inode's link count.
+ * @param ino the inode
+ * @param container who changes it
+ * @param delta names made (> 0) or removed (< 0)
+ * @param take_back delta < 0 undoes a link counted ahead of a name that did
+ *        not come about, or that a rename held: no name was removed. A copy
+ *        of the record from in between can only make MergeLinks count too many
+ */
+inline void ChangeLinks(Inode *ino, clio::run::u32 container,
+                        clio::run::i64 delta, bool take_back = false) {
+  const clio::run::i64 n = static_cast<clio::run::i64>(ino->nlink_) + delta;
+  ino->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
+  auto it = std::find_if(
+      ino->links_.begin(), ino->links_.end(),
+      [&](const LinkChanges &c) { return c.container_ == container; });
+  if (it == ino->links_.end()) {
+    it = ino->links_.insert(it, LinkChanges{container, 0, 0});
+  }
+  const auto names = static_cast<clio::run::u64>(delta > 0 ? delta : -delta);
+  if (delta > 0) {
+    it->made_ += names;
+  } else if (take_back && it->made_ >= names) {
+    it->made_ -= names;
+  } else {
+    it->removed_ += names;
+  }
+  if (it->made_ == 0 && it->removed_ == 0) ino->links_.erase(it);
+}
+
+/** What one record's link changes have that another's lack. */
+struct LinksAhead {
+  bool any_ = false;
+  clio::run::u64 made_ = 0;
+};
+
+/**
+ * @param a an inode or its record
+ * @param b another of the same inode
+ * @return the link changes in a that b does not have
+ */
+inline LinksAhead LinksAheadOf(const Inode &a, const Inode &b) {
+  LinksAhead out;
+  for (const LinkChanges &c : a.links_) {
+    LinkChanges o;
+    for (const LinkChanges &x : b.links_) {
+      if (x.container_ == c.container_) o = x;
+    }
+    if (c.made_ > o.made_) out.made_ += c.made_ - o.made_;
+    out.any_ = out.any_ || c.made_ > o.made_ || c.removed_ > o.removed_;
+  }
+  return out;
+}
+
+/** @return whether the link counts of two records can be compared by their
+ *  changes: the same file, counted from the same point */
+inline bool LinksComparable(const Inode &a, const Inode &b) {
+  return a.birth_ == b.birth_ && a.links_from_ == b.links_from_ &&
+         a.links_from_ != kLinksUncounted;
+}
+
+/**
+ * Bring an inode's link count up to date with another record of it. The one
+ * that knows of all the other's changes has the right count. If neither
+ * does, the two sides of a cut both changed it, and which of their names
+ * lasted is not known: every name made counts, but no removal that only one
+ * side knows. Too high a count leaks the file, too low a one destroys it.
+ * @param mine the inode
+ * @param other the other record
+ * @return whether mine changed; never if they are not LinksComparable
+ */
+inline bool MergeLinks(Inode *mine, const Inode &other) {
+  if (!LinksComparable(*mine, other)) return false;
+  const LinksAhead theirs = LinksAheadOf(other, *mine);
+  const LinksAhead ours = LinksAheadOf(*mine, other);
+  if (!theirs.any_ && (ours.any_ || other.nlink_ <= mine->nlink_)) {
+    return false;
+  }
+  if (!ours.any_) {
+    mine->nlink_ = other.nlink_;
+  } else {
+    mine->nlink_ = static_cast<clio::run::u32>(
+        std::max(mine->nlink_ + theirs.made_, other.nlink_ + ours.made_));
+  }
+  for (const LinkChanges &c : other.links_) {
+    auto it = std::find_if(
+        mine->links_.begin(), mine->links_.end(),
+        [&](const LinkChanges &m) { return m.container_ == c.container_; });
+    if (it == mine->links_.end()) {
+      mine->links_.push_back(c);
+      continue;
+    }
+    it->made_ = std::max(it->made_, c.made_);
+    it->removed_ = std::max(it->removed_, c.removed_);
+  }
+  // A record with no links left is that of a file unlinked while open.
+  mine->orphan_ = mine->nlink_ == 0;
+  return true;
+}
+
+/**
+ * Bring a record up to date with another of the same inode: the newer one
+ * (RecordNewer) counts, except for the links (MergeLinks).
+ * @param rec the record; empty: none yet
+ * @param other the other record
+ * @param root see RecordNewer
+ * @param taken receives whether `other` was the newer one
+ * @return whether *rec changed
+ */
+inline bool MergeRecord(std::string *rec, const std::string &other, bool root,
+                        bool *taken) {
+  *taken = rec->empty() || RecordNewer(other, *rec, root);
+  const std::string older = *taken ? *rec : other;
+  if (*taken) *rec = other;
+  Inode now, old;
+  clio::run::u64 size = 0, old_size = 0;
+  clio::run::u32 writer = kNoRecWriter, old_writer = kNoRecWriter;
+  bool fresh = false;
+  if (root || !DecodeInodeRecord(*rec, &now, &size, &writer, &fresh) ||
+      !DecodeInodeRecord(older, &old, &old_size, &old_writer, nullptr) ||
+      !MergeLinks(&now, old)) {
+    return *taken;
+  }
+  *rec = EncodeInodeRecord(now, size, writer, fresh);
   return true;
 }
 

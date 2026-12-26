@@ -456,9 +456,11 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
                                            const std::string &name,
-                                           clio::run::u64 *ver) {
+                                           clio::run::u64 *ver,
+                                           clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
+  r.flags_ = flags;
   r.id_ = packed;
   r.str_ = name;
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
@@ -2407,7 +2409,9 @@ clio::run::TaskResume Runtime::AddLink(clio::run::u64 id,
   n.str_ = name;
   CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, n, nr));
   // A full store: the owner counted the link but could not store the record.
-  if (nr.rc_ == ENOSPC) CLIO_CO_AWAIT(UnlinkInode(id, name));
+  if (nr.rc_ == ENOSPC) {
+    CLIO_CO_AWAIT(UnlinkInode(id, name, nullptr, kNlinkTakeBack));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2486,7 +2490,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     // or the destination row may be on disk: then the file may come back
     // with two names (#1671).
     if (nr.rc_ == 0 && (same || ir.unsure_ == 0)) {
-      CLIO_CO_AWAIT(UnlinkInode(id, dst));
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
     }
     rc = static_cast<int>(ir.rc_);
     CLIO_CO_RETURN;
@@ -2501,7 +2505,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     back.rc_ = EIO;
     if (fr.unsure_ == 0) CLIO_CO_AWAIT(MoveBackDest(dp, FsLeaf(dst), id, ir, back));
     if (back.rc_ == 0) {
-      CLIO_CO_AWAIT(UnlinkInode(id, dst));
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
       CLIO_CO_RETURN;
     }
     HLOG(kError, "filesystem: rename {} -> {}: the old name could not be "
@@ -2509,7 +2513,8 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
          "both", src, dst, rc, back.rc_);
     drop_victim = drop_victim && (fr.unsure_ != 0 || back.unsure_ == 0);
   } else {
-    CLIO_CO_AWAIT(UnlinkInode(id, src));  // the handoff link
+    // The handoff link.
+    CLIO_CO_AWAIT(UnlinkInode(id, src, nullptr, kNlinkTakeBack));
   }
   if (drop_victim) {
     // The replaced destination.
@@ -2773,7 +2778,9 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
   if (ir.rc_ != 0) {
     // The link stays counted when the name may be on disk.
-    if (ir.unsure_ == 0) CLIO_CO_AWAIT(UnlinkInode(id, std::string()));
+    if (ir.unsure_ == 0) {
+      CLIO_CO_AWAIT(UnlinkInode(id, std::string(), nullptr, kNlinkTakeBack));
+    }
     task->return_code_ = ir.rc_;
     CLIO_CO_RETURN;
   }

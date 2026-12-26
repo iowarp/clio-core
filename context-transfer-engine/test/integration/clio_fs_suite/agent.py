@@ -807,6 +807,16 @@ class Agent:
     os.link(src, dst)
     return True
 
+  def op_link_open(self, h, dst):
+    """Give the file open as handle h another name (linkat with
+    AT_SYMLINK_FOLLOW), without its old one being looked up."""
+    r = subprocess.run(['timeout', '-s', 'KILL', '30', 'ln', '-L',
+                        f'/proc/{os.getpid()}/fd/{self.fds[h]}', dst],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+      raise OSError(f'rc {r.returncode} {r.stderr.strip()[-150:]}')
+    return True
+
   def op_symlink(self, target, path):
     os.symlink(target, path)
     return True
