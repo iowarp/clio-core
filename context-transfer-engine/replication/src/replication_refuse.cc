@@ -149,7 +149,7 @@ clio::run::TaskResume Runtime::OpenMarks(clio::run::u32 *rc) {
       OwedList::Mark m;
       std::lock_guard<std::mutex> g(marks_mu_);
       while (in >> m.holder_ >> m.store_ >> m.token_.boot_ >> m.token_.seq_) {
-        marks_[o][m.holder_] = m;
+        marks_[o][{m.holder_, m.store_}] = m;
       }
     }
     if (*rc == 0) CLIO_CO_AWAIT(ReadNote(kVouchKey, &value, rc));
@@ -260,8 +260,12 @@ clio::run::Future<StandInMarkTask> Runtime::SendMark(
   auto *ipc = CLIO_CPU_IPC;
   return ipc->Send(ipc->NewTask<StandInMarkTask>(
       clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::DirectId(to),
-      op, container_id_, store_id_, token.boot_, token.seq_,
+      op, container_id_, MarkStore(), token.boot_, token.seq_,
       EncodeOwners(owners)));
+}
+
+clio::run::u64 Runtime::MarkStore() {
+  return config_.handoff_log_path_.empty() ? NextChangeId().boot_ : store_id_;
 }
 
 ChangeId Runtime::NextChangeId() {
@@ -335,6 +339,7 @@ clio::run::TaskResume Runtime::StepMarks() {
       if (!all) marks_dirty_.store(true);
     }
   }
+  CLIO_CO_AWAIT(StepForget());
   CLIO_CO_AWAIT(StepNotes());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -357,7 +362,11 @@ bool Runtime::ChangeMarkLocked(const StandInMarkTask &task,
                                clio::run::u32 owner, bool named) {
   const ChangeId token{task.boot_, task.seq_};
   auto &marks = marks_[owner];
-  auto it = marks.find(task.holder_);
+  const MarkKey key{task.holder_, task.store_};
+  auto it = marks.find(key);
+  if (task.op_ == StandInMarkTask::kForget) {
+    return named && marks.erase(key) != 0;
+  }
   const bool older =
       it == marks.end() || it->second.token_.boot_ < token.boot_ ||
       (it->second.token_.boot_ == token.boot_ &&
@@ -369,7 +378,7 @@ bool Runtime::ChangeMarkLocked(const StandInMarkTask &task,
     m.holder_ = task.holder_;
     m.store_ = task.store_;
     m.token_ = token;
-    marks[task.holder_] = m;
+    marks[key] = m;
     return true;
   }
   if (named || it == marks.end()) return false;
@@ -436,7 +445,50 @@ void Runtime::NoteAnswerLocked(clio::run::u32 peer, const OwedList &list) {
     vouches_.store(true);
     notes_dirty_ = true;
   }
-  if (list.blobs_.empty() && accepted_.erase(peer) != 0) notes_dirty_ = true;
+  // While this owner still settles its absence, the answers count together.
+  if (!OwedRound()) SettleAcceptedLocked(peer, list);
+}
+
+void Runtime::SettleAcceptedLocked(clio::run::u32 peer, const OwedList &list) {
+  if (!list.blobs_.empty() || accepted_.erase(peer) == 0) return;
+  // Everything it still had is handed back. What it lost was given up.
+  notes_dirty_ = true;
+  for (const OwedList::Mark &m : owed_->blobs_.NamedMarks()) {
+    if (m.holder_ == peer && m.store_ != list.store_) {
+      forget_.insert({m.holder_, m.store_});
+    }
+  }
+}
+
+clio::run::TaskResume Runtime::StepForget() {
+  CLIO_TASK_BODY_BEGIN
+  std::set<MarkKey> forget;
+  {
+    std::lock_guard<std::mutex> g(owed_->mu_);
+    forget.swap(forget_);
+  }
+  if (forget.empty()) CLIO_CO_RETURN;
+  auto *ipc = CLIO_CPU_IPC;
+  std::vector<std::pair<MarkKey, clio::run::Future<StandInMarkTask>>> sent;
+  // A node that is down keeps its mark. This one then refuses again after its
+  // next start, which is safe, and has to be told again.
+  for (const MarkKey &k : forget) {
+    for (clio::run::u32 c = 0; c < NumContainers(); ++c) {
+      if (c == container_id_ || !ContainerAlive(c)) continue;
+      sent.emplace_back(k, ipc->Send(ipc->NewTask<StandInMarkTask>(
+          clio::run::CreateTaskId(), pool_id_,
+          clio::run::PoolQuery::DirectId(c), StandInMarkTask::kForget, k.first,
+          k.second, 0, 0, EncodeOwners({container_id_}))));
+    }
+  }
+  for (auto &f : sent) {
+    CLIO_CO_AWAIT(f.second);
+    if (f.second->GetReturnCode() == 0) continue;
+    std::lock_guard<std::mutex> g(owed_->mu_);
+    forget_.insert(f.first);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::StepNotes() {

@@ -201,6 +201,12 @@ class OwedBlobs {
     if (missing->empty()) return Lists::kIn;
     return asking && lost.empty() ? Lists::kWait : Lists::kRefuse;
   }
+  /** @return what `peer` answered in this round, or null */
+  const OwedList *AnswerOf(clio::run::u32 peer) const {
+    auto p = peers_.find(peer);
+    return p == peers_.end() || !p->second.answered_ ? nullptr
+                                                     : &p->second.list_;
+  }
   /** @return the marks the last answers named */
   std::vector<OwedList::Mark> NamedMarks() const;
   /**

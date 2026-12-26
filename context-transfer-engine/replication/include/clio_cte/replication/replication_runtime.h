@@ -1035,8 +1035,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   bool notes_dirty_ = false;             ///< StepNotes has work (same)
   OwedBlobs::Clock::time_point refuse_logged_{};  ///< owed_->mu_
   std::atomic<bool> vouches_{false};     ///< see OwedList::vouches_
-  /** Marks kept here: owner -> holder -> mark. */
-  std::map<clio::run::u32, std::map<clio::run::u32, OwedList::Mark>> marks_;
+  /** Marks kept here: owner -> (holder, its store) -> mark. A holder that
+   *  returns with another store has lost what the older mark is about, so that
+   *  one stays until the owner says otherwise (kForget). */
+  using MarkKey = std::pair<clio::run::u32, clio::run::u64>;
+  std::map<clio::run::u32, std::map<MarkKey, OwedList::Mark>> marks_;
+  /** Marks about this container to be forgotten everywhere (owed_->mu_). */
+  std::set<MarkKey> forget_;
   std::set<clio::run::u32> marks_unwritten_;  ///< owners; marks_mu_
   bool marks_writing_ = false;                ///< marks_mu_
   std::mutex marks_mu_;
@@ -1062,6 +1067,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** At the start: read the notes. A restarted owner begins to ask what it
    *  missed. @param rc 0 or why this node must not start */
   clio::run::TaskResume OpenMarks(clio::run::u32 *rc);
+  /** @return what names the store this container's hand-back list is kept in.
+   *  Without a log the list is lost in a restart, so each start counts as
+   *  another store. */
+  clio::run::u64 MarkStore();
   /** @return a new id for a change or a mark */
   ChangeId NextChangeId();
   /** @return the owners this container still has changes for */
@@ -1084,6 +1093,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Sweep: renew marks when nodes went or came, withdraw what is settled,
    *  store notes. */
   clio::run::TaskResume StepMarks();
+  /** A container whose changes were given up is back and has nothing left to
+   *  hand over: it is asked and waited for again (owed_->mu_ held). */
+  void SettleAcceptedLocked(clio::run::u32 peer, const OwedList &list);
+  /** Tell the others which marks about this container are settled. */
+  clio::run::TaskResume StepForget();
   /** Store accepted_ and vouches_ if they changed. */
   clio::run::TaskResume StepNotes();
   /** @return the marks kept here about `owner` */

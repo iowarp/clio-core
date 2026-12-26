@@ -324,7 +324,7 @@ TEST_CASE("A write that replaces the blob ends the hold", "[owed]") {
   REQUIRE(r.Check("a") == Verdict::kGo);
   // ... but a change from a later absence must land.
   REQUIRE(r.Push("a", Change(2), 5, 61) == Judgement::kAsk);
-  r.Answer(2, OneBlob("a", 5, 100, {2}, Change(2)), 60);
+  r.Answer(2, OneBlob("a", 5, 100, Change(2)), 60);
   REQUIRE(r.Check("a") == Verdict::kWait);
   REQUIRE(r.Push("a", Change(2), 5, 60) == Judgement::kLand);
 }
@@ -358,7 +358,7 @@ TEST_CASE("A change listed while it is replaced stays owed", "[owed]") {
   r.Answer(0, OwedList());
   r.Answer(2, OneBlob("a", 5, 100));
   r.owed.BeginReplace("a");
-  r.Answer(2, OneBlob("a", 1, 200, {2}, Change(2)), 3);
+  r.Answer(2, OneBlob("a", 1, 200, Change(2)), 3);
   r.owed.Changed("a", kNow, 1);
   r.owed.EndReplace("a");
   REQUIRE(r.Check("a") == Verdict::kWait);
@@ -498,7 +498,7 @@ TEST_CASE("A restart keeps marks and voided changes", "[changes]") {
   owed.ForEachLogged(1, [&logged](const std::string &, SteadyNs,
                                   const std::vector<ChangeId> &) { ++logged; });
   REQUIRE(logged == 3);  // two marks and one voided change
-  owed.Answer(2, OneBlob("b", 1, 100, {2}, Change(4)), kNow, kNow);
+  owed.Answer(2, OneBlob("b", 1, 100, Change(4)), kNow, kNow);
   REQUIRE(owed.Judge("b", Change(4), 1 * kSec, kNow, &lo, &hi) ==
           Judgement::kLand);
 }

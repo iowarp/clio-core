@@ -65,7 +65,7 @@ std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   const SteadyNs now = SteadyNow();
   list.holds_dead_ = !ContainerAlive(owner);
   list.marks_ = MarksAbout(owner);
-  list.store_ = store_id_;
+  list.store_ = MarkStore();
   list.vouches_ = vouches_.load();
   std::lock_guard<std::mutex> g(handoff_mu_);
   auto it = handoff_.find(owner);
@@ -103,7 +103,8 @@ void Runtime::AskPeersLocked(const std::vector<clio::run::u32> &peers,
       ask->second.sent_ = false;
     }
     const bool wanted = (round && owed_->blobs_.MustAsk(c)) ||
-                        owed_->blobs_.WantAsk(c) || vouch_left_.count(c) != 0;
+                        owed_->blobs_.WantAsk(c) ||
+                        vouch_left_.count(c) != 0 || accepted_.count(c) != 0;
     if (!wanted || !ContainerAlive(c)) continue;
     OwedAsk &a = owed_asks_[c];
     if (now < a.next_) continue;
@@ -145,6 +146,10 @@ void Runtime::SettleRoundLocked(clio::run::u64 seq,
     // Caches above may have filled from here before the notice. Drop first,
     // then open the fast path.
     CLIO_IPC->NoteHandbackLanded();
+    for (clio::run::u32 c : std::set<clio::run::u32>(accepted_)) {
+      const OwedList *list = owed_->blobs_.AnswerOf(c);
+      if (list != nullptr) SettleAcceptedLocked(c, *list);
+    }
     owed_->blobs_.EndRound();
     owed_done_seq_.store(seq, std::memory_order_release);
     HLOG(kInfo, "replication: nothing is owed to this node any more ({} ms "

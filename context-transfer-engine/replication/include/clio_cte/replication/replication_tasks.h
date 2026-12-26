@@ -284,6 +284,7 @@ struct StandInMarkTask : public clio::run::Task {
   enum Op : clio::run::u32 {
     kSet = 0,   ///< holder_ is about to change blobs of owners_
     kKeep = 1,  ///< of holder_'s marks older than this, only owners_ count
+    kForget = 2,  ///< owners_ no longer wait for what holder_ had in store_
   };
   IN clio::run::u32 op_;
   IN clio::run::u32 holder_;  ///< container with the changes
