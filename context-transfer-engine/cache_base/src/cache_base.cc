@@ -43,6 +43,7 @@
 #include <clio_ctp/serialize/msgpack_wrapper.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <fstream>
@@ -1175,6 +1176,21 @@ clio::run::TaskResume CacheBase::PutVolatile(
   CLIO_TASK_BODY_END
 }
 
+clio::run::u32 CacheBase::TestSizeRc(clio::run::u32 rc) {
+  static const char *const path =
+      std::getenv("CLIO_TEST_CACHE_SIZE_FAIL_FILE");
+  if (path == nullptr || std::remove(path) != 0) return rc;
+  HLOG(kWarning, "policy cache: test hook fails a question for a size");
+  return core::kGetBlobIoErrorRc;
+}
+
+/**
+ * Whether an answer to a question for a blob's size says what is stored.
+ * @param rc the answer's return code
+ * @return true for 0 and 1 ("no such blob"); false for any error
+ */
+static bool SizeKnown(clio::run::u32 rc) { return rc == 0 || rc == 1; }
+
 clio::run::TaskResume CacheBase::PrepareAbsorb(TagId tag, std::string name,
                                                clio::run::u64 off,
                                                clio::run::u64 end,
@@ -1187,7 +1203,14 @@ clio::run::TaskResume CacheBase::PrepareAbsorb(TagId tag, std::string name,
     auto sz = pers_client_.AsyncGetBlobSize(tag, name,
                                             clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(sz);
-    const clio::run::u64 psize = sz->GetReturnCode() == 0 ? sz->size_ : 0;
+    const clio::run::u32 src = TestSizeRc(sz->GetReturnCode());
+    if (!SizeKnown(src)) {
+      // Taken for "no such blob", the written bytes alone would pass for the
+      // whole blob, and the rest would read as zeros.
+      *rc = src;
+      CLIO_CO_RETURN;
+    }
+    const clio::run::u64 psize = src == 0 ? sz->size_ : 0;
     if (psize > 0 && !(off == 0 && end >= psize)) {
       CLIO_CO_AWAIT(FillFromPersistent(tag, name, psize, rc));
     }
@@ -2170,7 +2193,9 @@ clio::run::TaskResume CacheBase::AbsorbBatchFast(
       if (sz[i].get() == nullptr) continue;
       CLIO_CO_AWAIT(sz[i]);
       const core::MultiPutDesc &d = batch.descs_[i];
-      const clio::run::u64 psize = sz[i]->GetReturnCode() == 0 ? sz[i]->size_ : 0;
+      const clio::run::u32 src = TestSizeRc(sz[i]->GetReturnCode());
+      const clio::run::u64 psize = src == 0 ? sz[i]->size_ : 0;
+      if (!SizeKnown(src)) simple = false;  // see PrepareAbsorb
       if (psize > 0 && !(d.offset_ == 0 && d.offset_ + d.size_ >= psize)) {
         simple = false;
       }

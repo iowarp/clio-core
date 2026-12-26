@@ -94,6 +94,9 @@ clio_run start --fresh  # discard this node's saved state and start empty
 metadata logs, allocators, data) — stopping and starting the runtime never
 loses data. Only `--fresh` discards it.
 
+Don't use `--fresh` on a node that lost its disk: with `--fresh` it doesn't
+fetch its data back from the copies on other nodes. Start it without.
+
 ### A node that lost its disk (`hash_fs`)
 
 Start the node again with its empty disk, best while all other nodes are up.
