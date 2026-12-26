@@ -281,6 +281,11 @@ class Cluster:
             f'{self.local_root}/test_fsync_nospace',
         # Test-only: a stand-in waits at a named point (hold_standin())
         'CLIO_TEST_STANDIN_FILE': f'{self.local_root}/test_standin',
+        # Test-only: the shm cache's buffered writes count as not landed
+        # (hold_land()).
+        'CLIO_TEST_HOLD_LAND_FILE': f'{self.local_root}/test_hold_barrier',
+        # Test-only: a fenced size raise cannot probe pages (fail_probe()).
+        'CLIO_TEST_PROBE_FAIL_FILE': f'{self.local_root}/test_probe_fail',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -717,7 +722,9 @@ compose:
              f'{self.local_root}/test_peer_record '
              f'{self.local_root}/test_root_hold '
              f'{self.local_root}/test_hold_store_ids '
-             f'{self.local_root}/test_fsync_nospace; '
+             f'{self.local_root}/test_fsync_nospace '
+             f'{self.local_root}/test_hold_barrier '
+             f'{self.local_root}/test_probe_fail; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -968,6 +975,19 @@ compose:
     hook CLIO_TEST_FSYNC_SIZE_FAIL_FILE; hash_fs only)."""
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_fsync_size_fail', timeout=30)
+
+  def hold_land(self, host, hold):
+    """Make `host`'s shm cache report its buffered writes as not landed to
+    a truncate's land barrier while `hold` (test hook
+    CLIO_TEST_HOLD_LAND_FILE)."""
+    sh(host, ('touch' if hold else 'rm -f') +
+       f' {self.local_root}/test_hold_barrier', timeout=30)
+
+  def fail_probe(self, host, fail):
+    """Make every page probe of a fenced size raise on `host` fail while
+    `fail` (test hook CLIO_TEST_PROBE_FAIL_FILE)."""
+    sh(host, ('touch' if fail else 'rm -f') +
+       f' {self.local_root}/test_probe_fail', timeout=30)
 
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",

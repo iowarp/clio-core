@@ -41,9 +41,11 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +67,8 @@ namespace wtc = clio::cte::core::wtc;
 
 /** Poll interval for barrier waits (us). */
 static constexpr double kBarrierPollUs = 10.0;
+/** Longest a land-only barrier (core::kSyncLandOnly) waits (ms). */
+static constexpr double kLandBarrierMaxMs = 30000.0;
 
 // ===========================================================================
 // Lifecycle
@@ -506,9 +510,45 @@ clio::run::TaskResume Runtime::DelTag(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::LandOnly(
+    clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  task->SetReturnCode(0);
+  // Test hook: while the file CLIO_TEST_HOLD_LAND_FILE names exists, this
+  // node's buffered writes count as not landed.
+  static const std::string hold =
+      ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_LAND_FILE");
+  auto held = [] {
+    std::error_code ec;
+    return !hold.empty() && std::filesystem::exists(hold, ec);
+  };
+  if (view_.Ready()) {
+    const clio::run::u64 target = BarrierTarget();
+    const double t0 = WallMs();
+    while (held() || !view_.FlushedThrough(target)) {
+      if (WallMs() - t0 > kLandBarrierMaxMs) {
+        HLOG(kWarning, "shm cache {}: buffered writes did not land within "
+             "{} ms (tag {}.{}); the truncate waiting on them fails",
+             container_id_, kLandBarrierMaxMs, task->tag_id_.major_,
+             task->tag_id_.minor_);
+        task->SetReturnCode(ETIMEDOUT);
+        break;
+      }
+      KickFlusher();
+      CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::SyncTag(
     clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if ((task->sync_flags_ & clio::cte::core::kSyncLandOnly) != 0) {
+    CLIO_CO_AWAIT(LandOnly(task));
+    CLIO_CO_RETURN;
+  }
   clio::run::u32 sticky = 0;
   std::set<clio::run::u32> homes;
   std::vector<clio::run::u64> dropped;  // seen by the homes' syncs

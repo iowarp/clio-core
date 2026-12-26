@@ -3259,6 +3259,52 @@ def t_link_made_by_second_standin(ctx):
   ctx.ok(0, 'sh', cmd=f'rm -rf {top}/far_{os.getpid()}_*', timeout=120)
 
 
+@test('truncate_while_writer_node_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800)
+def t_truncate_while_writer_node_down(ctx):
+  """Issue #1662: a truncate first has every node with a write handle open
+  on the file land the page writes it buffered. A writer node killed with
+  its handle open (and writes buffered) must not hang the truncate: it
+  completes within a bound, and every survivor then sees the truncated
+  size, also after the dead node is back."""
+  n = len(ctx.hosts)
+  MiB = 1 << 20
+  p = ctx.p('wdown')
+  ctx.ok(0, 'write_file', path=p, size=8 * MiB, seed=5, fsync=True)
+  home = inode_home(ctx, 0, p)
+  # The writer is not the inode's home (that is truncate_during_failover)
+  # and not the truncating node.
+  w = next(i for i in range(1, n) if i != home)
+  a = next(i for i in range(n) if i not in (w, home))
+  ctx.note(f'home node{home}; writer node{w}; truncating from node{a}')
+  h = ctx.ok(w, 'open', path=p, flags='w')
+  ctx.ok(w, 'fpwrite', h=h, off=0, length=4 * MiB, seed=6, timeout=300)
+  wh = ctx.hosts[w]
+  ctx.cl.kill_fuse(wh)
+  ctx.cl.kill_runtime(wh)
+  ctx.cl.agents.pop(wh, None)
+  t0 = time.time()
+  r = ctx.call(a, 'truncate', path=p, size=MiB + 777, timeout=240)
+  dt = time.time() - t0
+  ctx.metrics['truncate_s'] = round(dt, 1)
+  ctx.check(r['ok'], f'truncate with the writer node down failed: {r}')
+  ctx.check(dt < 90, f'truncate with the writer node down took {dt:.0f} s')
+  for i in range(n):
+    if i == w:
+      continue
+    sz = ctx.ok(i, 'stat', path=p)['size']
+    ctx.check(sz == MiB + 777, f'node{i} sees size {sz}, want {MiB + 777}')
+  ctx.cl.start_runtime(wh)
+  ctx.check(ctx.cl.runtime_up(wh), f'{wh} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(wh), f'{wh} remount failed')
+  time.sleep(5)
+  for i in range(n):
+    sz = ctx.ok(i, 'stat', path=p)['size']
+    ctx.check(sz == MiB + 777, f'node{i} sees size {sz} after node{w} '
+                               f'returned, want {MiB + 777}')
+
+
 @test('open_handle_survives_home_loss', 'fault', min_nodes=2,
       redeploy_after=True, timeout=1800,
       needs_replication=True)

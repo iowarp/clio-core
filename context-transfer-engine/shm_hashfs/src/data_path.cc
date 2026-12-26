@@ -43,9 +43,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace clio::cte::shm_hashfs {
 
@@ -79,7 +81,12 @@ clio::run::PoolQuery DataPath::CacheQuery(const core::TagId &tag,
 
 void DataPath::NoteWritten(u64 id, u64 end) {
   std::lock_guard<std::mutex> g(mu_);
-  Pending &p = pending_[id];
+  auto ins = pending_.try_emplace(id);
+  Pending &p = ins.first->second;
+  if (ins.second) {
+    auto k = known_gen_.find(id);
+    p.fence = k == known_gen_.end() ? 0 : k->second;
+  }
   p.end = std::max(p.end, end);
   p.mtime = core::GetWallTimeNs();
   ++p.gen;
@@ -209,7 +216,54 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   return rc == EHOSTDOWN ? EHOSTDOWN : EIO;
 }
 
+DataPath::~DataPath() {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    stop_ = true;
+  }
+  retry_cv_.notify_all();
+  if (retry_thread_.joinable()) retry_thread_.join();
+}
+
 int DataPath::Publish(u64 id) {
+  const int rc = PublishOnce(id);
+  if (rc != 0) RetryLater(id);
+  return rc;
+}
+
+void DataPath::RetryLater(u64 id) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (stop_ || pending_.count(id) == 0) return;
+  if (!retry_.insert(id).second) return;
+  HLOG(kWarning, "shm_hashfs: publishing the size of file {} failed; "
+       "retrying until it succeeds", id);
+  if (!retry_thread_.joinable()) {
+    retry_thread_ = std::thread([this] { RetryLoop(); });
+  }
+  retry_cv_.notify_all();
+}
+
+void DataPath::RetryLoop() {
+  std::unique_lock<std::mutex> lk(mu_);
+  while (!stop_) {
+    if (retry_.empty()) {
+      retry_cv_.wait(lk);
+      continue;
+    }
+    retry_cv_.wait_for(lk, std::chrono::milliseconds(kRetryPeriodMs),
+                       [this] { return stop_; });
+    const std::vector<u64> ids(retry_.begin(), retry_.end());
+    for (u64 id : ids) {
+      if (stop_) break;
+      lk.unlock();
+      const int rc = PublishOnce(id);
+      lk.lock();
+      if (rc == 0) retry_.erase(id);
+    }
+  }
+}
+
+int DataPath::PublishOnce(u64 id) {
   Pending p;
   bool have = false;
   u64 ticket = 0;
@@ -226,15 +280,19 @@ int DataPath::Publish(u64 id) {
   u32 arc = 0;
   bool sent = false;
   bool recorded = false;
+  u64 shrink_gen = 0;
   if (have) {
     const core::TagId tag = hfs::FsUnpack(id);
     // Pages first: the size never reaches the home ahead of its bytes.
     if (cfs_->WaitPagesLanded(tag) != 0) {
       arc = EIO;
     } else {
-      auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
+      // Fenced: a truncate another node made after the generation these
+      // writes started under caps the raise at the pages that survived it.
+      auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime, p.fence);
       a.Wait();
       arc = a->GetReturnCode();
+      shrink_gen = a->shrink_gen_;
       sent = true;
       // Not recorded: it stays pending, or the next fsync finds nothing to
       // publish and reports success for a size nobody has (#1690).
@@ -246,6 +304,12 @@ int DataPath::Publish(u64 id) {
     auto it = pending_.find(id);
     if (recorded && it != pending_.end() && it->second.gen == p.gen) {
       pending_.erase(it);
+    }
+    if (arc == 0 && shrink_gen != 0) {
+      if (known_gen_.size() >= kMaxKnownGens) known_gen_.clear();
+      known_gen_[id] = shrink_gen;
+    } else if (arc == 0) {
+      known_gen_.erase(id);
     }
     auto pit = publishing_.find(id);
     if (pit != publishing_.end()) {

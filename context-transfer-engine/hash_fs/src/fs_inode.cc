@@ -1872,6 +1872,9 @@ clio::run::TaskResume Runtime::LoadOrRefreshInode(
   // A record of an earlier build: its link changes are counted from here.
   if (fi->links_from_ == kLinksUncounted) fi->links_from_ = fi->ctime_;
   fi->tag_id_ = tag;
+  // Truncates before this load are not known here: a fenced raise from a
+  // writer of the record's era is checked against the stored pages.
+  fi->shrink_gen_ = fresh ? 0 : UnknownShrinkGen();
   {
     int src = 0;
     CLIO_CO_AWAIT(

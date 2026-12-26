@@ -70,6 +70,9 @@ namespace ev = clio::run::evlat;
 
 namespace {
 
+/** Poll interval of a truncate waiting out fenced size raises (us). */
+constexpr double kTruncateWaitUs = 1000.0;
+
 /** Wall-clock nanoseconds (the timestamps stat reports). */
 inline clio::run::u64 NowNs() { return clio::cte::core::GetWallTimeNs(); }
 
@@ -848,6 +851,28 @@ clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::FenceTruncate(std::shared_ptr<InodeState> fi,
+                                             int *rc) {
+  CLIO_TASK_BODY_BEGIN
+  // Fenced raises already past their check finish first.
+  std::vector<clio::run::u32> writers;
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (fi->advancing_ == 0) {
+        for (const auto &kv : fi->write_nodes_) writers.push_back(kv.first);
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kTruncateWaitUs));
+  }
+  // The nodes writing it land the page writes they buffered, so none
+  // written before this truncate lands after the cut (and survives it).
+  CLIO_CO_AWAIT(LandBufferedEverywhere(fi->tag_id_, writers, rc));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   constexpr double kTurnPollUs = 50.0;
@@ -863,6 +888,9 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       std::lock_guard<std::mutex> g(meta_mu_);
       if (!fi->truncating_) {
         fi->truncating_ = true;
+        // A size raise published later by a writer that has not seen this
+        // truncate is checked against the pages that survive it (#1662).
+        fi->shrink_gen_ = NextShrinkGen();
         break;
       }
     }
@@ -1050,6 +1078,12 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  int frc = 0;
+  CLIO_CO_AWAIT(FenceTruncate(fi, &frc));
+  if (frc != 0) {
+    resp.rc_ = static_cast<clio::run::u32>(frc);  // nothing is changed yet
+    CLIO_CO_RETURN;
+  }
   CLIO_CO_AWAIT(CheckCutPage(fi, new_size, resp));
   if (resp.rc_ != 0) CLIO_CO_RETURN;  // nothing is changed yet
   std::shared_ptr<InodeState> size_hold;

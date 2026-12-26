@@ -147,6 +147,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
       clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> &task);
   clio::run::TaskResume SyncTag(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
+  /**
+   * SyncTag with core::kSyncLandOnly: wait until every write buffered on
+   * this node before the task arrived has landed at its owner, for at most
+   * kLandBarrierMaxMs (a write to a dead owner must not hang the truncate
+   * that sent it). Nothing is synced or forwarded.
+   * @param task the sync; return code 0, or ETIMEDOUT past the bound
+   */
+  clio::run::TaskResume LandOnly(
+      clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
   clio::run::TaskResume FlushLog(clio::run::shared_ptr<FlushLogTask> &task);
   /**
    * Periodic, and never waits: publish which homes are down, drop every copy

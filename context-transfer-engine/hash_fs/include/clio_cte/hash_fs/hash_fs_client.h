@@ -344,14 +344,16 @@ class Client : public clio::cte::core::Client,
    * @param size the new size (never lowers it)
    * @param mtime_ns wall time (ns) of the last write the size covers, the
    *        file's new mtime; 0 = the time the push lands
+   * @param fence_gen truncate fence (AdvanceSizeTask::fence_gen_):
+   *        kNoSizeFence when the writes it covers just landed
    */
   clio::run::Future<AdvanceSizeTask> AsyncAdvanceSize(
       clio::run::u64 tag_packed, clio::run::u64 size,
-      clio::run::u64 mtime_ns = 0) {
+      clio::run::u64 mtime_ns = 0, clio::run::u64 fence_gen = kNoSizeFence) {
     // Local: the local container forwards to the inode's live home (the
     // encoded one, or its successor while that node is down).
     return AsyncAdvanceSizeAt(clio::run::PoolQuery::Local(), tag_packed, size,
-                              0u, mtime_ns);
+                              0u, mtime_ns, ~0u, fence_gen);
   }
 
   /**
@@ -365,16 +367,19 @@ class Client : public clio::cte::core::Client,
    * @param mtime_ns raise mode: the file's new mtime (0 = when it lands)
    * @param from the forwarding container (~0u: none; see
    *        AdvanceSizeTask::from_)
+   * @param fence_gen truncate fence (AdvanceSizeTask::fence_gen_)
    */
   clio::run::Future<AdvanceSizeTask> AsyncAdvanceSizeAt(
       const clio::run::PoolQuery &query, clio::run::u64 tag_packed,
       clio::run::u64 size, clio::run::u32 reserve,
-      clio::run::u64 mtime_ns = 0, clio::run::u32 from = ~0u) {
+      clio::run::u64 mtime_ns = 0, clio::run::u32 from = ~0u,
+      clio::run::u64 fence_gen = kNoSizeFence) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<AdvanceSizeTask>(clio::run::CreateTaskId(),
                                               pool_id_, query, tag_packed,
                                               size, reserve, mtime_ns);
     task->from_ = from;
+    task->fence_gen_ = fence_gen;
     return ipc->Send(task);
   }
 
