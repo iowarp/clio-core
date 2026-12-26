@@ -282,7 +282,7 @@ clio::run::TaskResume Runtime::BeginAsk(clio::run::u64 dir, bool *mine,
 
 void Runtime::EndAsk(clio::run::u64 dir, int rc) {
   std::lock_guard<std::mutex> g(ask_mu_);
-  if (rc == 0) {
+  if (rc == 0 || rc == kFsRedirect) {  // the home moved: says nothing about it
     asked_.erase(dir);
     return;
   }

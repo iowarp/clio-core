@@ -217,13 +217,16 @@ clio::run::u32 Runtime::InodeOwner(clio::run::u64 packed) {
 
 clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
                                          clio::run::u32 op, const FsReq &req,
-                                         FsResp &resp, bool *node_lost) {
+                                         FsResp &resp, bool *node_lost,
+                                         bool *not_owner) {
   CLIO_TASK_BODY_BEGIN
   if (node_lost != nullptr) *node_lost = false;
+  if (not_owner != nullptr) *not_owner = false;
   if (target == container_id_) {
     CLIO_CO_AWAIT(ExecShardOp(op, req, resp));
     if (resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
       // Membership moved the inode away between the caller's choice and now.
+      if (not_owner != nullptr) *not_owner = true;
       if (node_lost != nullptr) *node_lost = true;
       resp = FsResp();
       resp.rc_ = EIO;
@@ -244,6 +247,7 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   if (answered && resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
     // The target does not own it yet (it has not declared the home dead):
     // as unreachable as the home, for this call.
+    if (not_owner != nullptr) *not_owner = true;
     if (node_lost != nullptr) *node_lost = true;
     resp = FsResp();
     resp.rc_ = EIO;
@@ -277,6 +281,40 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
              t->GetReturnCode(), resp.rc_, k + 1);
       }
     }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::HomeMovedWait::AskAgain(const char *what, clio::run::u64 id) {
+  const clio::run::u64 now = SteadyMs();
+  if (since_ms_ == 0) {
+    since_ms_ = now;
+    what_ = what;
+    id_ = id;
+  }
+  return now - since_ms_ < kHomeMovedWaitMs;
+}
+
+Runtime::HomeMovedWait::~HomeMovedWait() {
+  if (since_ms_ == 0) return;
+  const clio::run::u64 ms = SteadyMs() - since_ms_;
+  if (ms < kHomeMovedLogMs) return;
+  HLOG(kWarning, "filesystem: an operation on {} {} looked for the node that "
+       "serves it for {} ms{}", what_, id_, ms,
+       ms >= kHomeMovedWaitMs ? "; the operation fails" : "");
+}
+
+clio::run::TaskResume Runtime::CallInodeOwner(clio::run::u32 op,
+                                              const FsReq &req, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  HomeMovedWait moved;
+  for (;;) {
+    bool not_owner = false;
+    CLIO_CO_AWAIT(CallShard(InodeOwner(req.id_), op, req, resp, nullptr,
+                            &not_owner));
+    if (!not_owner || !moved.AskAgain("inode", req.id_)) break;
+    CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -432,10 +470,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_CO_AWAIT(EnsureInode(
       req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen,
       &held));
-  if (held == nullptr && InodeOwner(req.id_) != container_id_) {
+  if (InodeOwner(req.id_) != container_id_) {
     // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
-    // this container owns, so "no such inode" here would be a guess. The
-    // sender holds the owner dead: have this node look too (#1642).
+    // this container owns, so "no such inode" here would be a guess. Nor
+    // any longer: an inode still resident from an outage must not be changed
+    // once its home is back, which would not see the change (#1683). The
+    // sender may hold the owner dead: have this node look too (#1642).
     SuspectHome(InodeOwner(req.id_));
     rc = kFsNotOwnerYet;
     CLIO_CO_RETURN;
@@ -828,6 +868,11 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     }
   }
   while (CreateHeld("resized")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  CLIO_CO_AWAIT(TestHoldStandIn("size", InodeHome(req.id_)));
+  if (InodeOwner(req.id_) != container_id_) {
+    resp.rc_ = kFsNotOwnerYet;  // the home is back: it does the whole of it
+    CLIO_CO_RETURN;
+  }
   old_size = std::max<clio::run::u64>(old_size, req.b_);
   const clio::run::u64 since = DirtySeq();
   {
@@ -1381,7 +1426,7 @@ clio::run::TaskResume Runtime::NameStamp(clio::run::u64 packed,
   r.id_ = packed;
   r.a_ = 0;  // no link change: the owner only moves the change stamp
   FsResp resp;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, r, resp));
   ver = NameVersionOf(resp);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

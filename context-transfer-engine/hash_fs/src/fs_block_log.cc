@@ -33,6 +33,7 @@
 
 #include <clio_cte/hash_fs/fs_block_log.h>
 
+#include <atomic>
 #include <utility>
 
 namespace clio::cte::hash_fs {
@@ -132,6 +133,50 @@ size_t ForEachBlockFrame(
   return off;
 }
 
+/**
+ * Replay one logged change onto the block built so far. One that is older
+ * than the block is left out and counted; so is the gap before one that does
+ * not follow it: each change names whole rows, so it can be applied without
+ * the ones before it, and those are lost either way (#1683).
+ * @param x the change
+ * @param out the block so far
+ * @param scan counts what was found
+ */
+static void ReplayLogged(const TableDelta &x, InodeTableBlock *out,
+                         BlockLogInfo *scan) {
+  if (x.kind_ != TableDeltaKind::kOps) return;
+  const ReplayStep step = ReplayTableDelta(out, x);
+  if (step == ReplayStep::kSkipped) scan->stale_++;
+  if (step != ReplayStep::kMismatch) return;
+  scan->after_gap_++;
+  out->version_ = x.base_version_;
+  ReplayTableDelta(out, x);
+}
+
+/**
+ * Log what of a block's log was not used. Unreadable bytes at its end are
+ * what a crash during an append leaves (the change was not acknowledged);
+ * the rest should never happen.
+ * @param b the block as read
+ * @param scan what the read found
+ * @param len bytes in the log
+ */
+static void ReportLogScan(const InodeTableBlock &b, const BlockLogInfo &scan,
+                          size_t len) {
+  if (scan.bad_tail_) {
+    HLOG(kWarning, "filesystem: the log of directory block {}/{} ends with {} "
+         "unreadable bytes of {}; they are ignored", b.dir_, b.index_,
+         len - scan.valid_bytes_, len);
+  }
+  if (!scan.Damaged()) return;
+  static std::atomic<clio::run::u64> damaged{0};  // in this process, so far
+  HLOG(kError, "filesystem: the log of directory block {}/{} is damaged: {} "
+       "change(s) older than the block left out, {} gap(s) with changes "
+       "missing before them; names changed there may be lost ({} such reads "
+       "so far)", b.dir_, b.index_, scan.stale_, scan.after_gap_,
+       damaged.fetch_add(1) + 1);
+}
+
 bool DecodeBlockLog(const char *data, size_t len, InodeTableBlock *out,
                     BlockLogInfo *info) {
   BlockLogInfo scan;
@@ -161,14 +206,7 @@ bool DecodeBlockLog(const char *data, size_t len, InodeTableBlock *out,
           if (!have_base) return false;  // deltas with no image to build on
           std::vector<TableDelta> ds;
           if (!DecodeTableDeltas(payload, &ds)) return false;
-          for (const TableDelta &x : ds) {
-            if (ReplayTableDelta(out, x) != ReplayStep::kMismatch) continue;
-            HLOG(kWarning, "filesystem: block {}/{} log: a delta based on "
-                 "version {} does not follow version {}; the log is unusable "
-                 "past this point", out->dir_, out->index_, x.base_version_,
-                 out->version_);
-            return false;
-          }
+          for (const TableDelta &x : ds) ReplayLogged(x, out, &scan);
           applied_deltas = true;
         }
         ++scan.frames_;
@@ -176,6 +214,7 @@ bool DecodeBlockLog(const char *data, size_t len, InodeTableBlock *out,
       });
   if (!have_base) return false;
   scan.bad_tail_ = scan.valid_bytes_ < len;
+  ReportLogScan(*out, scan, len);
   if (applied_deltas) NormalizeDurable(out);
   if (info != nullptr) *info = scan;
   return true;
