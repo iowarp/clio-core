@@ -374,6 +374,9 @@ TEST_CASE("IpcTransportMode - Slow Compose Is Waited For",
                              std::to_string(kCreateMs).c_str());
   clio::run::test::RuntimeServer server;
   REQUIRE(server.Start());
+  // Up, but still composing: that starts once the admin pool is there. Where a
+  // local client uses a Unix socket (macOS), connecting before fails at once.
+  REQUIRE(server.WaitForReady());
   clio::run::test::SetEnvVar("CLIO_IPC_MODE", "TCP");
   clio::run::test::SetEnvVar("CLIO_WITH_RUNTIME", "0");
   REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
