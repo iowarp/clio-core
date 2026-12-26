@@ -14,7 +14,7 @@ import time
 import cluster
 from cluster import sh
 from placement import blob_hash, tag_of_ino
-from suite import TestUnsupported, test
+from suite import redeploy, test
 from tests_replcache import _start_node, _stop_node
 
 # Files with attributes of which one is removed, shortened or replaced, or
@@ -310,16 +310,25 @@ def t_missed_list_power_loss(ctx):
   """A node changes blobs while the one with their copies is down. A commit
   round of its core, without any fsync, makes the changes durable; then it
   loses power. It must still know what the copies lack: else they stay old and
-  are served as current once it is down (#1776). Needs
-  CLIO_SUITE_WAL_CAPACITY=1KB, so that the core writes a snapshot, with a
-  commit round, every 5 s, and CLIO_SUITE_PASS_CLIO_TEST_RECORD_LOG_SYNCED=1.
+  are served as current once it is down (#1776). The volume has a metadata log
+  of 1 KB, so that the core writes a snapshot, with a commit round, every 5 s.
   The loss is simulated: the lists are cut back to what was synced last, and
   the boot id is another one."""
+  cl, size = ctx.cl, cluster.WAL_CAPACITY
+  cluster.WAL_CAPACITY = '1KB'
+  cl.extra_env['CLIO_TEST_RECORD_LOG_SYNCED'] = '1'
+  try:
+    ctx.check(redeploy(cl, ctx.note), 'the cluster with a small log')
+    ctx.ok(0, 'makedirs', path=ctx.dir)
+    _lose_power_after_commit(ctx)
+  finally:
+    cluster.WAL_CAPACITY = size
+    cl.extra_env.pop('CLIO_TEST_RECORD_LOG_SYNCED', None)
+
+
+def _lose_power_after_commit(ctx):
+  """The rest of t_missed_list_power_loss, on the volume with a small log."""
   cl, h, d = ctx.cl, ctx.hosts[1], f'{ctx.cl.local_root}/data'
-  if cluster.WAL_CAPACITY != '1KB':
-    raise TestUnsupported('needs CLIO_SUITE_WAL_CAPACITY=1KB')
-  if not os.environ.get('CLIO_SUITE_PASS_CLIO_TEST_RECORD_LOG_SYNCED'):
-    raise TestUnsupported('needs the size of the synced lists, see above')
   lists = [f'{d}/cte_handoff_log.1{e}' for e in ('', '.owner', '.missed')]
   before = {}
 

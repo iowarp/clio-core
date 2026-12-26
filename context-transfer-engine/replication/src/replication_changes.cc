@@ -209,7 +209,13 @@ bool Runtime::SyncChangeLogs() {
 }
 
 Runtime::~Runtime() {
-  if (commit_step_) commit_step_->Close();
+  if (!commit_step_) return;
+  // The core may still commit once this is gone.
+  if (!SyncChangeLogs()) {
+    HLOG(kError, "replication: stopped with lists that are not on disk; after "
+         "a power loss, older copies may be taken for current");
+  }
+  commit_step_->Close();
 }
 
 void Runtime::SyncListsWithCommits() {
