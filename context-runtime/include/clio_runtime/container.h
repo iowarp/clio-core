@@ -666,6 +666,14 @@ class Container {
   virtual PoolId GetUnplugSuccessor() const { return PoolId::GetNull(); }
 
   /**
+   * Containers of this pool that may refuse a write because they can't tell
+   * what they hold. A cache above must not acknowledge a write for them
+   * before they have taken it.
+   * @return bit i set: container i (ids below 64)
+   */
+  virtual u64 UnsureContainers() { return 0; }
+
+  /**
    * Fill the OUT fields of a create task that found this pool already
    * existing. Get-or-create on an existing pool never runs the module's
    * Create, so without this hook a later caller would receive only the

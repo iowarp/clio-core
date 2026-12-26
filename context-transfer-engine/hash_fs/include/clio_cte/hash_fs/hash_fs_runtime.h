@@ -2755,6 +2755,15 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume HoldSize(std::shared_ptr<InodeState> fi,
                                  std::shared_ptr<InodeState> *hold);
+  /**
+   * Before a shrink changes anything: whether the page that keeps some of its
+   * bytes can be cut now.
+   * @param fi the file
+   * @param new_size its new size
+   * @param resp gets EHOSTDOWN if the page may only be on a node that is down
+   */
+  clio::run::TaskResume CheckCutPage(std::shared_ptr<InodeState> fi,
+                                     clio::run::u64 new_size, FsResp &resp);
   /** InodeTruncate's work. The caller has set fi->truncating_. */
   clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
                                      const FsReq &req, FsResp &resp);
@@ -3228,12 +3237,32 @@ class Runtime : public clio::run::Container {
    * @param want bytes
    * @param src source bytes
    * @param done receives the bytes written
-   * @param rc receives 0, ENOSPC (store full) or EIO
+   * @param rc receives 0, ENOSPC (store full), EHOSTDOWN (the page may be on
+   *        a node that is down only, and the write needs it) or EIO
    */
   clio::run::TaskResume WritePages(clio::cte::core::TagId tag,
                                    clio::run::u64 offset, clio::run::u64 want,
                                    const char *src, clio::run::u64 *done,
                                    clio::run::u32 *rc);
+  /**
+   * Write a page whose owner refused the write because it can't tell whether
+   * the page exists (core::kDataAwayRc). If the write covers all the file has
+   * in that page, by the size at the file's home, nothing of it is needed.
+   * Never call it while a cache's flusher waits: the home may load or store
+   * the inode through that cache, which waits for the flusher.
+   * @param tag the file's tag
+   * @param cur file offset of the write
+   * @param len bytes, within one page
+   * @param src source bytes
+   * @param prealloc bytes to preallocate
+   * @param rc receives the put's return code; kDataAwayRc if the old page is
+   *        needed or the size can't be asked for
+   */
+  clio::run::TaskResume WriteWholePage(clio::cte::core::TagId tag,
+                                       clio::run::u64 cur, clio::run::u64 len,
+                                       const char *src,
+                                       clio::run::u64 prealloc,
+                                       clio::run::u32 *rc);
   /**
    * A write run on the writer's own container (WriteTask::tag_ set): pages
    * to their owners, then the size and mtime to the inode's home

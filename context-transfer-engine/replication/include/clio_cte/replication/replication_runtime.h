@@ -6,6 +6,7 @@
 #define CLIO_CTE_REPLICATION_REPLICATION_RUNTIME_H_
 
 #include <memory>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <set>
@@ -22,6 +23,7 @@
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
 #include <clio_cte/replication/compare_states.h>
+#include <clio_cte/replication/store_ids.h>
 #include <clio_cte/replication/missed_list.h>
 #include <clio_cte/replication/owed_blobs.h>
 #include <clio_cte/replication/replication_client.h>
@@ -50,6 +52,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
   using CreateParams = ReplicationConfig;  // required by CLIO_TASK_CC
 
   Runtime() = default;
+
+  /** Containers that may answer core::kDataAwayRc now: their store isn't the
+   *  one they had, or they haven't said yet that it is, and a node with their
+   *  copies is away. After a start all count until they have answered. */
+  clio::run::u64 UnsureContainers() override;
   ~Runtime() override = default;
 
 
@@ -754,6 +761,121 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param id the id
    *  @param rc 0 or the return code of what failed */
   clio::run::TaskResume ReadStoreId(clio::run::u64 *id, clio::run::u32 *rc);
+  /** Tag of this node's own core with the store's id; never copied. */
+  static inline const TagId kStoreTag{0x5FFFFFFFu, 3u};
+  /** What this node knows about another node's knowledge of its store. Only
+   *  the sweep uses it. */
+  struct StorePeer {
+    clio::run::Future<clio::cte::core::TagXattrTask> fut_;
+    bool sent_ = false;      ///< fut_ is under way
+    bool answered_ = false;  ///< it answered, and has this store's id
+    clio::run::u64 asked_epoch_ = 0;  ///< membership epoch of the question
+    clio::run::u64 epoch_ = 0;        ///< the same, of the last answer
+    std::chrono::steady_clock::time_point next_{};  ///< not asked before
+  };
+  /** What StepPeerStores knows of a peer; used by the sweep only. */
+  struct PeerStore {
+    enum Step { kIdle, kAskedId, kAskedEmptied };
+    clio::run::Future<clio::cte::core::TagXattrTask> fut_;
+    Step step_ = kIdle;               ///< which answer fut_ will bring
+    std::string known_;               ///< the store id it left here
+    clio::run::u64 asked_epoch_ = 0;  ///< membership epoch of the question
+    std::chrono::steady_clock::time_point next_{};  ///< not asked before
+  };
+  /** @return whether a blob that is missing here may exist elsewhere: this
+   *  node's store isn't, or may not be, the one it had */
+  bool StoreInDoubt() const {
+    return emptied_.load(std::memory_order_acquire) != Emptied::kNo &&
+           config_.remote_copies_ > 0;
+  }
+  /** @return StoreInDoubt(), or the other nodes have not been asked yet */
+  bool StoreUnsure() const {
+    return StoreInDoubt() || (config_.remote_copies_ > 0 &&
+                              !store_asked_.load(std::memory_order_acquire));
+  }
+  /** Read the note about this node's store into emptied_.
+   *  @param rc 0 or the return code of what failed */
+  clio::run::TaskResume LoadEmptied(clio::run::u32 *rc);
+  /** Store the note about this node's store durably, then use it.
+   *  @param state what to note; kNo removes the note
+   *  @param rc 0 or the return code of what failed */
+  clio::run::TaskResume NoteEmptied(Emptied state, clio::run::u32 *rc);
+  /** Leave this store's id with another node, durably.
+   *  @param peer the node's container
+   *  @param rc 0 or the return code of what failed */
+  clio::run::TaskResume LeaveStoreId(clio::run::u32 peer, clio::run::u32 *rc);
+  /** Use a node's answer to which store it knows of this node.
+   *  @param peer the node's container
+   *  @param p its state, with the answer */
+  clio::run::TaskResume TakeStoreAnswer(clio::run::u32 peer, StorePeer *p);
+  /** Step of the sweep: ask the nodes that are up for this node's store id,
+   *  leave it where it is missing, and decide whether the store is new. */
+  clio::run::TaskResume StepStoreIds();
+  /** Step of the sweep: ask the peers whether their store is the one they had
+   *  (UnsureContainers), again after a node went or came. */
+  clio::run::TaskResume StepPeerStores();
+  /** Take a peer's answer to StepPeerStores' question and ask the next one.
+   *  @param c the peer @param p what is known of it */
+  clio::run::TaskResume TakePeerStore(clio::run::u32 c, PeerStore *p);
+  /** @param c a container
+   *  @return whether a node that has copies of its blobs is down, or has not
+   *          answered since this node started */
+  bool HolderAway(clio::run::u32 c) const;
+  /** Before a blob that is missing here counts as a hole: wait for the other
+   *  nodes' first answers about this store, for a bounded time.
+   *  @param tag the blob's tag
+   *  @param name the blob's name */
+  clio::run::TaskResume AwaitStoreAsked(TagId tag, std::string name);
+  /** @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param absent whether this node's store lacks the blob */
+  clio::run::TaskResume AbsentHere(TagId tag, std::string name, bool *absent);
+  /** @param last when the line was last logged
+   *  @return whether to log it again now */
+  bool LogAwayNow(std::atomic<clio::run::u64> *last);
+  /** @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param missing whether this node's store is unsure and lacks the blob */
+  clio::run::TaskResume MissingHere(TagId tag, std::string name,
+                                    bool *missing);
+  /** Before an operation on a blob owned here: compare it with its copies if
+   *  that is due. A store in doubt (StoreInDoubt) can't say by itself that
+   *  there is no such blob.
+   *  @param tag the blob's tag
+   *  @param name the blob's name
+   *  @param ok OUT false if the blob is missing here and not all nodes meant
+   *         to hold a copy have said that they have none: the operation must
+   *         fail with core::kDataAwayRc */
+  clio::run::TaskResume BeforeOwnerChange(TagId tag, std::string name,
+                                          bool &ok);
+  /** Forget all comparisons if a node was let back in since the last call: a
+   *  stand-in may have made blobs while this node was held dead, so that a
+   *  holder had none before says nothing now.
+   *  @return the number of the latest rejoin */
+  clio::run::u64 ForgetAfterRejoin();
+  /** @param batch puts of blobs owned here
+   *  @param doubt whether they must be put one by one: a stand-in may owe
+   *         some of them, or MissingHere() holds for one */
+  clio::run::TaskResume BatchInDoubt(
+      const clio::cte::core::MultiPutBatchView &batch, bool *doubt);
+  std::atomic<Emptied> emptied_{Emptied::kNo};
+  clio::run::u64 store_id_ = 0;  ///< id of this node's store, 0 if unused
+  std::unordered_map<clio::run::u32, StorePeer> store_peers_;
+  std::unordered_map<clio::run::u32, PeerStore> peer_stores_;
+  static constexpr clio::run::u32 kMaxUnsure = 64;  ///< bits of the mask
+  static constexpr clio::run::u64 kNotWhole = ~0ull;
+  /** Per peer: 1 + the membership epoch in which it was asked and said that
+   *  its store is whole; kNotWhole: it isn't; 0: it doesn't know, or has not
+   *  answered since this node started. */
+  std::array<std::atomic<clio::run::u64>, kMaxUnsure> whole_since_{};
+  /** The other nodes had their chance to say that this store isn't the one
+   *  this node had last (an old disk put back has an id, too). */
+  std::atomic<bool> store_asked_{true};
+  std::chrono::steady_clock::time_point ask_until_{};
+  /** RejoinNoticeSeq() up to which compare_ is valid (store in doubt). */
+  std::atomic<clio::run::u64> compare_seq_{0};
+  std::atomic<clio::run::u64> undecided_logged_ms_{0};
+  std::atomic<clio::run::u64> away_logged_ms_{0};
   /** Peers that may hold this owner dead, or did, can have taken changes:
    *  keep logging until each has said it owes nothing (owed_->mu_ held). */
   void NoteUnreachableLocked(const std::vector<clio::run::u32> &peers);

@@ -102,6 +102,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_AWAIT(LeaseExtents());
   }
   const bool opened = OpenSegment();
+  // Before a client can attach: a put for a home that may refuse it must not
+  // be acknowledged here.
+  if (opened) SyncDeadHomes();
   FinishLocator(opened);
   if (opened) {
     // The log's only consumer: a periodic flusher on this container.

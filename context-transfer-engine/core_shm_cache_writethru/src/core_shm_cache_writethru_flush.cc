@@ -703,6 +703,20 @@ bool Runtime::RefusesAsOwner(const TagId &tag, const std::string &name,
   return sent && cut_off_.Get(pool_id_) && HomeOf(tag, name) == container_id_;
 }
 
+clio::run::u64 Runtime::UnsureHomes() {
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  constexpr int kMaxChainHops = 32;
+  clio::run::u64 unsure = 0;
+  clio::run::PoolId cur = CorePoolId();
+  for (int hop = 0; hop < kMaxChainHops && !cur.IsNull(); ++hop) {
+    clio::run::DynamicContainer c = pool_manager->GetLocalContainer(cur);
+    if (!c) break;
+    unsure |= c.get()->UnsureContainers();
+    cur = c.get()->GetNextPool();
+  }
+  return unsure;
+}
+
 void Runtime::SyncDeadHomes() {
   auto *ipc = CLIO_IPC;
   // A death advances LastLivenessChangeNs (acted on at once); a rejoin does
@@ -732,10 +746,11 @@ void Runtime::SyncDeadHomes() {
   if (container_id_ < 64 && cut_off_.Get(pool_id_)) {
     dead |= 1ull << container_id_;
   }
+  dead |= UnsureHomes();
   if (dead != view_.GetRoot()->dead_homes_.load()) {
-    HLOG(kInfo, "core_shm_cache_writethru {}: homes down mask {:#x} of {}; "
-         "their blobs bypass the cache until they return", pool_id_.ToString(),
-         dead, n);
+    HLOG(kInfo, "core_shm_cache_writethru {}: homes down or without their "
+         "data: mask {:#x} of {}; their blobs bypass the cache until then",
+         pool_id_.ToString(), dead, n);
   }
   view_.SetDeadHomes(n, dead);
 }

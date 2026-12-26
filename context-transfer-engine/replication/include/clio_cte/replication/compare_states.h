@@ -141,6 +141,35 @@ class CompareStates {
     return running_.erase(key) != 0;
   }
 
+  /**
+   * @param key the blob's key
+   * @return whether every node that may hold a copy has answered, or the copy
+   *         was fetched; also false once that is forgotten
+   */
+  bool IsCompared(const std::string &key) {
+    std::lock_guard<std::mutex> g(mu_);
+    return Compared(key);
+  }
+
+  /**
+   * @param key the blob's key
+   * @return whether a comparison runs or an operation removes bytes: the
+   *         outcome is open
+   */
+  bool Busy(const std::string &key) {
+    std::lock_guard<std::mutex> g(mu_);
+    return running_.count(key) != 0 || held_.count(key) != 0;
+  }
+
+  /** Nothing has been compared: answers from before no longer count, nor do
+   *  those of comparisons that are running. */
+  void Forget() {
+    std::lock_guard<std::mutex> g(mu_);
+    running_.clear();
+    young_.clear();
+    old_.clear();
+  }
+
   /** @return entries kept in memory */
   size_t Size() {
     std::lock_guard<std::mutex> g(mu_);
