@@ -1090,9 +1090,7 @@ static constexpr clio::run::u32 kPutWriteNoSpaceErr =
  * @return true for a lost-node failure
  */
 inline constexpr bool IsNodeLostRc(clio::run::u32 rc) {
-  return rc == static_cast<clio::run::u32>(
-                   clio::run::kRun2RunNetworkTimeoutRC) ||
-         rc == static_cast<clio::run::u32>(clio::run::kPeerLacksPoolRc);
+  return clio::run::IsPeerLostRc(rc);
 }
 
 /** The replication chimod reports a failed write-through (durable) copy as

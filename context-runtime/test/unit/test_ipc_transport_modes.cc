@@ -54,6 +54,7 @@
 
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
+#include <clio_runtime/fed_test/fed_test_client.h>
 #include <clio_runtime/ipc/ipc_run2run.h>
 
 using namespace clio::run;
@@ -348,6 +349,67 @@ TEST_CASE("IpcTransportMode - TCP Task Before Pool Exists",
   REQUIRE(CLIO_IPC->GetIpcMode() == IpcMode::kTcp);
 
   SubmitBeforePoolExists("tcp", 9102);
+}
+
+TEST_CASE("IpcTransportMode - Slow Compose Is Waited For",
+          "[ipc_transport][tcp][missing_pool]") {
+  // Two pools that each take twice as long to create as a request is held.
+  // The client asks for the second one while the first is being created.
+  constexpr int kWaitMs = 2000, kCreateMs = 4000;
+  const std::string conf = "held_request_slow.yaml";
+  std::ofstream(conf) << "runtime:\n  num_threads: 4\n"
+                         "  held_request_wait_ms: "
+                      << kWaitMs
+                      << "\ncompose:\n"
+                         "  - mod_name: clio_fed_test\n"
+                         "    pool_name: slow_1\n"
+                         "    pool_query: local\n"
+                         "    pool_id: \"9121.0\"\n"
+                         "  - mod_name: clio_fed_test\n"
+                         "    pool_name: slow_2\n"
+                         "    pool_query: local\n"
+                         "    pool_id: \"9122.0\"\n";
+  clio::run::test::SetEnvVar("CLIO_SERVER_CONF", conf.c_str());
+  clio::run::test::SetEnvVar("CLIO_TEST_SLOW_CREATE_MS",
+                             std::to_string(kCreateMs).c_str());
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start());
+  clio::run::test::SetEnvVar("CLIO_IPC_MODE", "TCP");
+  clio::run::test::SetEnvVar("CLIO_WITH_RUNTIME", "0");
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  clio::run::fed_test::Client client(clio::run::PoolId(9122, 0));
+  const auto t0 = std::chrono::steady_clock::now();
+  auto held = client.AsyncEcho(clio::run::PoolQuery::Local(), "early");
+  REQUIRE(held.Wait(60));
+  REQUIRE(held->GetReturnCode() == 0);
+  // Else the pools were there already, and this has shown nothing.
+  REQUIRE(std::chrono::steady_clock::now() - t0 >
+          std::chrono::milliseconds(kWaitMs + kCreateMs / 2));
+}
+
+TEST_CASE("IpcTransportMode - A Refused Request Never Runs",
+          "[ipc_transport][missing_pool]") {
+  // A client reconnected: two copies of its request are held. The first one
+  // is refused, and then the pool appears.
+  const std::string conf = "held_request_twice.yaml";
+  std::ofstream(conf) << "runtime:\n  num_threads: 4\n";
+  clio::run::test::SetEnvVar("CLIO_SERVER_CONF", conf.c_str());
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, true));
+  auto *ipc = CLIO_IPC;
+  auto *transport = ipc->GetClientTransport(IpcMode::kIpc);
+  REQUIRE(transport != nullptr);
+  clio::run::LoadTaskArchive first;
+  first.client_inc_ = 4242;
+  first.request_seq_ = 1;
+  first.task_infos_.push_back({clio::run::CreateTaskId(),
+                               clio::run::PoolId(9131, 0), 10});
+  clio::run::IpcCpu2CpuZmq::Refuse(ipc, IpcMode::kIpc, transport, first,
+                                   ctp::lbm::ClientInfo(),
+                                   clio::run::kUnknownPoolRc);
+  using Verdict = clio::run::ClientRequestLog::Verdict;
+  auto &log = ipc->GetClientRequests();
+  REQUIRE(log.Admit(4242, 1, true, {}) == Verdict::kDrop);
+  REQUIRE(log.Admit(4242, 2, false, {}) == Verdict::kRun);
 }
 
 TEST_CASE("IpcTransportMode - SHM Pool Never Appears",

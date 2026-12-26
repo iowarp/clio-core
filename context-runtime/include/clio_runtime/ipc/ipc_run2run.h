@@ -86,6 +86,17 @@ static constexpr int kUnknownPoolRc = -1005;
 static constexpr int kPeerLacksPoolRc = -1006;
 
 /**
+ * Whether a task has this return code because a node did not run it: the node
+ * is down, or it is up without the task's pool.
+ * @param rc a task's return code
+ * @return true for those codes
+ */
+inline constexpr bool IsPeerLostRc(clio::run::u32 rc) {
+  return rc == static_cast<clio::run::u32>(kRun2RunNetworkTimeoutRC) ||
+         rc == static_cast<clio::run::u32>(kPeerLacksPoolRc);
+}
+
+/**
  * Sentinel for "no target node resolved".  Node id 0 is a valid node (the
  * first host in the hostfile is node 0), so 0 cannot double as an error
  * marker — doing so silently drops every task targeting node 0, which under
@@ -789,8 +800,19 @@ class IpcManagerRun2Run {
   struct DeferredRecv {
     clio::run::LoadTaskArchive archive;
     ctp::lbm::Transport *transport;
-    std::chrono::steady_clock::time_point arrived;
+    /** Start of the wait: when it arrived, or later (see MayStillAppear). */
+    std::chrono::steady_clock::time_point since;
   };
+  /**
+   * Whether a held request has to go on waiting, however long it has: this
+   * node has not finished its compose, or is creating the request's pool. The
+   * wait for a pool that never comes starts after that.
+   * @param pool_manager the pool manager
+   * @param archive the request
+   * @return true while a refusal could be wrong a moment later
+   */
+  static bool MayStillAppear(clio::run::PoolManager *pool_manager,
+                             const clio::run::LoadTaskArchive &archive);
   /** How long an answer to a held request is tried again if it can't be sent. */
   static constexpr std::chrono::seconds kRefusalRetry{30};
   /**
@@ -827,7 +849,8 @@ class IpcManagerRun2Run {
     clio::run::IpcMode mode;
     ctp::lbm::ClientInfo recv_info;
     ctp::lbm::Transport *transport;
-    std::chrono::steady_clock::time_point arrived;
+    /** Start of the wait: when it arrived, or later (see MayStillAppear). */
+    std::chrono::steady_clock::time_point since;
   };
   /** Release a dropped deferred client request's transport-owned frames. */
   static void ReleaseDeferredClientRecv(DeferredClientRecv &d);

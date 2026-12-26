@@ -339,6 +339,17 @@ void IpcCpu2CpuZmq::Refuse(IpcManager *ipc, IpcMode mode,
                                                     answer.route.transport);
   answer.answer->refused_rc_ = static_cast<u32>(rc);
   answer.answer->task_infos_ = request.GetTaskInfos();
+  // A client that reconnected may have sent a second copy, which is held too.
+  // It must not run once the client has been told that the request did not.
+  if (request.request_seq_ != 0) {
+    ClientRequestLog &log = ipc->GetClientRequests();
+    if (log.Admit(request.client_inc_, request.request_seq_, request.resent_,
+                  answer.route) == ClientRequestLog::Verdict::kDrop) {
+      return;  // answered before; the log sends that again if need be
+    }
+    log.Answered(request.client_inc_, request.request_seq_, answer.answer,
+                 &answer.route);
+  }
   // The send worker owns these connections (SendKeptAnswers).
   ipc->GetClientRequests().PutBack(std::move(answer));
 }

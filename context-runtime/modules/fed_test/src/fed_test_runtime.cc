@@ -36,6 +36,7 @@
 #include "../include/clio_runtime/fed_test/fed_test_runtime.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <string>
 #include <thread>
 
@@ -48,6 +49,14 @@ namespace clio::run::fed_test {
 clio::run::TaskResume Runtime::Create(
     clio::run::shared_ptr<CreateTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  // For tests of what happens to requests while a pool is being created.
+  if (const char *slow = std::getenv("CLIO_TEST_SLOW_CREATE_MS")) {
+    const auto end = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(std::atoi(slow));
+    while (std::chrono::steady_clock::now() < end) {
+      CLIO_CO_AWAIT(clio::run::yield(10000));
+    }
+  }
   HLOG(kDebug, "fed_test: created pool {}", task->pool_id_);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

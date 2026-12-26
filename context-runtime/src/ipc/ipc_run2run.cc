@@ -1211,6 +1211,17 @@ bool IpcManagerRun2Run::AllContainersPresent(
   return true;
 }
 
+bool IpcManagerRun2Run::MayStillAppear(
+    clio::run::PoolManager *pool_manager,
+    const clio::run::LoadTaskArchive &archive) {
+  auto *runtime = CLIO_RUNTIME_MANAGER;
+  if (!runtime->compose_done_.load(std::memory_order_acquire)) return true;
+  for (const auto &info : archive.GetTaskInfos()) {
+    if (pool_manager->IsPoolCreating(info.pool_id_)) return true;
+  }
+  return false;
+}
+
 void IpcManagerRun2Run::ReplayDeferredRecv() {
   auto *ipc_manager = CLIO_IPC;
   auto *pool_manager = CLIO_POOL_MANAGER;
@@ -1225,7 +1236,9 @@ void IpcManagerRun2Run::ReplayDeferredRecv() {
     for (auto it = deferred_recv_.begin(); it != deferred_recv_.end();) {
       if (AllContainersPresent(pool_manager, it->archive)) {
         ready.splice(ready.end(), deferred_recv_, it++);
-      } else if (now - it->arrived >= wait) {
+      } else if (MayStillAppear(pool_manager, it->archive)) {
+        (it++)->since = now;
+      } else if (now - it->since >= wait) {
         expired.splice(expired.end(), deferred_recv_, it++);
       } else {
         ++it;
@@ -1234,7 +1247,7 @@ void IpcManagerRun2Run::ReplayDeferredRecv() {
   }
   for (auto it = expired.begin(); it != expired.end();) {
     if (!RefuseHeld(*it)) {
-      if (now - it->arrived < wait + kRefusalRetry) {
+      if (now - it->since < wait + kRefusalRetry) {
         ++it;  // tried again in the next tick
         continue;
       }
@@ -1371,7 +1384,9 @@ void IpcManagerRun2Run::ReplayDeferredClientRecv() {
       const auto &info = it->archive.GetTaskInfos().front();
       if (pool_manager->IsClientAdmissible(info.pool_id_)) {
         ready.splice(ready.end(), deferred_client_recv_, it++);
-      } else if (now - it->arrived >= std::chrono::milliseconds(wait_ms)) {
+      } else if (MayStillAppear(pool_manager, it->archive)) {
+        (it++)->since = now;
+      } else if (now - it->since >= std::chrono::milliseconds(wait_ms)) {
         expired.splice(expired.end(), deferred_client_recv_, it++);
       } else {
         ++it;
