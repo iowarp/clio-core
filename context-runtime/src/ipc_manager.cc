@@ -5343,6 +5343,10 @@ void IpcManager::RecvZmqClientThread() {
         runtime_foreign_.store(true, std::memory_order_release);
         continue;
       }
+      // Whatever came before, the runtime there now is this build.
+      if (runtime_foreign_.load(std::memory_order_relaxed)) {
+        runtime_foreign_.store(false, std::memory_order_release);
+      }
 
       // Look up pending future by net_key from task_infos
       if (archive->task_infos_.empty()) {
