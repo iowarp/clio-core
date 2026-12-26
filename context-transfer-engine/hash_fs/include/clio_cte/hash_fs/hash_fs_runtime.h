@@ -35,6 +35,7 @@
 #define CLIO_CTE_HASH_FS_FILESYSTEM_RUNTIME_H_
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -1097,6 +1098,11 @@ class Runtime : public clio::run::Container {
      *  and the purge can go to the owning containers only. False means
      *  "unknown": the purge goes to every container. */
     bool extent_known_ = false;
+    /** This container stands in for the file's home. A handle opened there
+     *  may still be in use: the pages' owners keep a mark (kTagGoneKey), so
+     *  that they are not read as holes (#1766). */
+    bool mark_ = false;
+    clio::run::u64 birth_ = 0;  ///< mark_: the file's Inode::birth_
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
@@ -1630,11 +1636,30 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume WriteBlockBlob(clio::run::u64 dir, clio::run::u32 k,
                                        BlockBlobWrite &blob, int &rc);
   /**
+   * The errno of a blob the CTE could not read. EHOSTDOWN if its owner has
+   * been down for longer than a failover takes and no copy is left: that lasts
+   * until the owner is back, so nobody must wait for a stand-in as after EIO
+   * (#1761).
+   * @param owner the container the blob's name hashes to
+   * @param cte_rc the CTE's return code, not 0 and not "no such blob"
+   * @return EHOSTDOWN or EIO
+   */
+  int BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc);
+  /**
+   * The errno of a table block the CTE could not read (BlobReadErrno).
+   * @param dir directory id
+   * @param k block index
+   * @param cte_rc the CTE's return code, not 0 and not "no such blob"
+   * @return EHOSTDOWN or EIO
+   */
+  int BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
+                     clio::run::u32 cte_rc);
+  /**
    * Read block (dir, k) from its CTE blob only (no stand-in check).
    * @param dir packed directory id
    * @param k block index
    * @param out receives the block
-   * @param rc 0, ENOENT (no such blob) or EIO (any other failure)
+   * @param rc 0, ENOENT (no such blob), EHOSTDOWN (see BlockReadErrno) or EIO
    * @param log if non-null, receives what the blob held (see BlockLogInfo)
    */
   clio::run::TaskResume ReadBlockCte(clio::run::u64 dir, clio::run::u32 k,
@@ -2796,7 +2821,8 @@ class Runtime : public clio::run::Container {
   std::vector<clio::run::u32> PurgeOwners(const PurgeItem &item);
   /**
    * Build one purge request per container from work[begin, end): each
-   * request lists the packed ids that container must purge.
+   * request lists the packed ids that container must purge (str_), and of
+   * those whose deletion it must mark, the id and birth stamp (str2_).
    * @param work the purge items
    * @param begin first item of the batch
    * @param end one past the last item of the batch
@@ -3165,6 +3191,24 @@ class Runtime : public clio::run::Container {
    */
   clio::run::PoolQuery PageQuery(const clio::cte::core::TagId &tag,
                                  const std::string &page);
+  /** A handle whose file was deleted by a stand-in for its home. */
+#ifdef ESTALE
+  static constexpr clio::run::u32 kFileGoneErrno = ESTALE;
+#else
+  static constexpr clio::run::u32 kFileGoneErrno = EIO;
+#endif
+  /**
+   * Whether a page its owner calls deleted (kBlobGoneRc) was deleted with
+   * this file, and not with an earlier one of the same id: then the page is
+   * a hole of this file.
+   * @param tag the file's tag
+   * @param owner the page's owner, which has the mark
+   * @param rc receives 0 (a hole), kFileGoneErrno, or EIO if a node that has
+   *        to be asked does not answer
+   */
+  clio::run::TaskResume CheckPageGone(clio::cte::core::TagId tag,
+                                      clio::run::PoolQuery owner,
+                                      clio::run::u32 *rc);
   /**
    * Read [offset, offset+want) of a file's pages into dst (holes read as
    * zeros). The caller has clamped the range to the file size.
@@ -3172,7 +3216,8 @@ class Runtime : public clio::run::Container {
    * @param offset file offset
    * @param want bytes
    * @param dst destination buffer
-   * @param rc receives 0 or EIO (a page whose owner cannot answer)
+   * @param rc receives 0, EIO (a page whose owner cannot answer) or
+   *        kFileGoneErrno (the file was deleted during an outage, #1766)
    */
   clio::run::TaskResume ReadPages(clio::cte::core::TagId tag,
                                   clio::run::u64 offset, clio::run::u64 want,
