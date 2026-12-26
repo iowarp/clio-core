@@ -201,6 +201,7 @@ def load_tests():
   import tests_copy  # noqa: F401
   import tests_tier  # noqa: F401
   import tests_zeros  # noqa: F401
+  import tests_copies  # noqa: F401
   import tests_replcache  # noqa: F401
   import tests_replace  # noqa: F401
   import tests_cache  # noqa: F401

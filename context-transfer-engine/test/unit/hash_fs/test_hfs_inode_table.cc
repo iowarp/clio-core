@@ -869,6 +869,9 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   a.parent_key_ = "games";
   a.volume_flags_ = kVolumeCaseInsensitive;
   a.fold_version_ = kFsFoldTableVersion;
+  a.push_seq_ = 7;
+  a.term_ = 2;
+  a.term_seq_ = 5;
   a.birth_ = 1234567;
   ChangeLinks(&a, 2, 1);
   const std::string rec = EncodeInodeRecord(a, 0, 3, true);
@@ -891,20 +894,39 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   REQUIRE(size == 0);
   REQUIRE(writer == 3);
   REQUIRE(fresh);
+  REQUIRE(b.push_seq_ == 7);
   REQUIRE(b.birth_ == 1234567);
   REQUIRE(b.links_from_ == 0);
   REQUIRE(b.links_.size() == 1);
   REQUIRE(b.links_[0].container_ == 2);
   REQUIRE(b.links_[0].made_ == 1);
   REQUIRE(b.links_[0].removed_ == 0);
+  REQUIRE(b.term_ == 2);
+  REQUIRE(b.term_seq_ == 5);
+  // With a term, but no links: both are told apart.
+  Inode c = a;
+  c.links_.clear();
+  REQUIRE(DecodeInodeRecord(EncodeInodeRecord(c, 0, 3, true), &b, &size,
+                            &writer, &fresh));
+  REQUIRE(b.links_.empty());
+  REQUIRE(b.links_from_ == 0);
+  REQUIRE(b.term_ == 2);
+  c.links_from_ = kLinksUncounted;
+  REQUIRE(DecodeInodeRecord(EncodeInodeRecord(c, 0, 3, true), &b, &size,
+                            &writer, &fresh));
+  REQUIRE(b.links_from_ == kLinksUncounted);
+  REQUIRE(b.term_ == 2);
+  REQUIRE(b.term_seq_ == 5);
   // Nothing is added for a file nobody linked; nor in earlier builds, whose
   // records say so by the flag.
   a.links_.clear();
+  a.term_ = a.term_seq_ = 0;
   const std::string plain = EncodeInodeRecord(a, 0, 3, true);
-  REQUIRE(plain.size() + 8 + 4 + 20 == rec.size());
+  REQUIRE(plain.size() + 8 + 4 + 20 + 16 == rec.size());
   REQUIRE(DecodeInodeRecord(plain, &b, &size, &writer, &fresh));
   REQUIRE(b.links_from_ == 0);
   REQUIRE(b.links_.empty());
+  REQUIRE(b.term_ == 0);
   REQUIRE(b.birth_ == 1234567);
   a.links_from_ = kLinksUncounted;
   const std::string before = EncodeInodeRecord(a, 0, 3, true);
@@ -1036,6 +1058,39 @@ TEST_CASE("inode_record_merge_links_not_counted", "[fs][inode]") {
   b = Linked({});
   b.birth_ = 8;
   CheckMerge(Linked({{1, 1}}), b, 1);
+}
+
+TEST_CASE("inode_record_newer_by_term", "[fs][inode]") {
+  // The stand-in's clock is behind the home's: its record is newer anyway.
+  Inode home = Linked({}), standin = Linked({});
+  home.ctime_ = 20;
+  home.push_seq_ = 5;
+  standin.ctime_ = 10;
+  standin.push_seq_ = 6;
+  standin.term_ = 1;
+  standin.term_seq_ = 5;
+  const std::string a = EncodeInodeRecord(home, 0, 0, false);
+  const std::string b = EncodeInodeRecord(standin, 0, 1, false);
+  REQUIRE(RecordNewer(b, a, false));
+  REQUIRE_FALSE(RecordNewer(a, b, false));
+  REQUIRE_FALSE(ChangedOnBothSides(a, b));
+  // The home changed it too, however often: the stand-in's still counts.
+  home.push_seq_ = 9;
+  const std::string both = EncodeInodeRecord(home, 0, 0, false);
+  REQUIRE_FALSE(RecordNewer(both, b, false));
+  REQUIRE(ChangedOnBothSides(both, b));
+  // Within a term by the number of changes, not by the clock.
+  Inode later = standin;
+  later.push_seq_ = 7;
+  later.ctime_ = 1;
+  REQUIRE(InodeNewer(later, standin));
+  // A term begun in memory without a change hides no change of the home.
+  Inode resident = Linked({});
+  resident.term_ = 1;
+  resident.push_seq_ = resident.term_seq_ = 5;
+  REQUIRE(NewerThanResident(home, resident));
+  resident.push_seq_ = 6;
+  REQUIRE_FALSE(NewerThanResident(home, resident));
 }
 
 TEST_CASE("inode_record_merge_root", "[fs][inode]") {

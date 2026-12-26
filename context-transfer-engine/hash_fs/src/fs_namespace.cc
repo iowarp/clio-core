@@ -1400,8 +1400,10 @@ clio::run::TaskResume Runtime::PurgeItems(const std::vector<PurgeItem> &work) {
                                clio::run::PoolQuery::Local()));
         continue;
       }
-      auto r = cte_.AsyncTagDelXattr(work[j].id_, std::string(), 0,
-                                     clio::run::PoolQuery::Local());
+      const auto here = clio::run::PoolQuery::Local();
+      auto r = cte_.AsyncTagDelXattr(
+          work[j].id_, std::string(),
+          InodeRecFlags(FsPack(work[j].id_), here), here);
       CLIO_CO_AWAIT(r);
     }
     {

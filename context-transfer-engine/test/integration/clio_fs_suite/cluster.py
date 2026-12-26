@@ -870,7 +870,7 @@ compose:
   def copy_lists(self, host):
     """Sizes of what each container keeps in memory about its copies.
     @param host the node asked
-    @return {container: {'missed', 'missed_xattrs', 'compared'}}"""
+    @return {container: {'missed', 'unknown', 'compared'}}"""
     out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
                    'monitor --once --query '
                    'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]

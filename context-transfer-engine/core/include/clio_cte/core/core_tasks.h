@@ -6374,6 +6374,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrGet = 1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrDel = 2;
 /** TagXattrTask::op_: list keys, in order, after the cursor in key_. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrList = 3;
+/** TagXattrTask::op_: a replica that missed changes gets the owner's present
+ *  value of key_ (kTagXattrAbsent: the owner has none). Refused, with
+ *  kTagXattrChangedHereRc, for a key changed here with kTagXattrStandIn. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCatchUp = 4;
 
 /** TagXattrTask::flags_ for kTagXattrSet: fail if the key exists. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
@@ -6381,6 +6385,15 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrReplace = 0x2;
 /** TagXattrTask::flags_ for kTagXattrDel: fail if the key is absent. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
+/** TagXattrTask::flags_ for kTagXattrSet/Del: this container makes the change
+ *  in place of an owner that is away. The key is marked, in the same log as
+ *  the change, until the owner replaces it (kTagXattrCopy). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrStandIn = 0x40;
+/** TagXattrTask::flags_ for kTagXattrSet/Del: the owner's change, sent to a
+ *  replica as it is made. Ends a mark of kTagXattrStandIn. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCopy = 0x10;
+/** TagXattrTask::flags_ for kTagXattrCatchUp: the owner has no such key. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrAbsent = 0x20;
 /** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
  *  anything of the tag, a key or a blob. For the first record of a tag id
  *  that was just made up: an id in use is never taken over (#1727). */
@@ -6401,6 +6414,9 @@ static constexpr clio::run::u32 kTagXattrMissingRc = 61;  // ENODATA
 static constexpr clio::run::u32 kTagXattrTooBigRc = 7;    // E2BIG
 /** TagXattr return code: an unknown op_. */
 static constexpr clio::run::u32 kTagXattrBadOpRc = 22;    // EINVAL
+/** TagXattr return code: kTagXattrCatchUp of a key this container changed
+ *  itself in place of the owner; nothing was changed. */
+static constexpr clio::run::u32 kTagXattrChangedHereRc = 116;  // ESTALE
 /** Longest key a tag's xattr section accepts, in bytes. */
 static constexpr size_t kTagXattrMaxKey = 255;
 /** Largest value a tag's xattr section accepts, in bytes. */
@@ -6416,12 +6432,14 @@ static constexpr size_t kTagXattrMaxValue = 64 * 1024;
  */
 struct TagXattrTask : public clio::run::Task {
   IN TagId tag_id_;                   ///< Tag whose section is addressed
-  IN clio::run::u32 op_;              ///< kTagXattrSet/Get/Del/List
-  IN clio::run::u32 flags_;           ///< kTagXattrCreate/Replace/MustExist
+  IN clio::run::u32 op_;              ///< kTagXattrSet/Get/Del/List/CatchUp
+  IN clio::run::u32 flags_;           ///< kTagXattrCreate/Replace/...
   IN clio::run::priv::string key_;    ///< Key; for List, the cursor
   INOUT clio::run::priv::string value_;  ///< Set: the value; Get: result
   IN clio::run::u32 max_keys_;        ///< List: page size (0 = all)
-  OUT std::vector<std::string> keys_; ///< List: keys after the cursor
+  OUT std::vector<std::string> keys_; ///< List: keys after the cursor. Get:
+                                      ///< the key, if kTagXattrStandIn
+                                      ///< changed it here
   OUT clio::run::u32 found_;          ///< Get: 1 if the key exists; List: 1
                                       ///< if keys remain after this page
 

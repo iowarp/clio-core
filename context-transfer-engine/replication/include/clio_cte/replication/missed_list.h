@@ -120,13 +120,15 @@ class MissedList {
     return num_unknown_.load(std::memory_order_acquire);
   }
   /**
-   * The owner has the current state of a blob again: replaced, deleted, or
-   * read from a copy that missed nothing. Its older copies are now to be
+   * The owner has the current state of a blob or tag xattr again: replaced,
+   * deleted, or read from a copy that missed nothing. Its older copies are now to be
    * brought up to date like any other.
    * @param tag the blob's tag
-   * @param name the blob's name
+   * @param name the blob's name, or the xattr's key
+   * @param xattr it is a tag xattr
    */
-  void Settle(const clio::cte::core::TagId &tag, const std::string &name);
+  void Settle(const clio::cte::core::TagId &tag, const std::string &name,
+              bool xattr = false);
   /**
    * Take the entries to work on, unknown ones excepted. They stay listed
    * until End().
