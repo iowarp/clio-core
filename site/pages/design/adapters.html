@@ -35,13 +35,17 @@ blast radius small: an interceptor can never accidentally capture a
 system library or a config file.</p>
 
 <h3>A shared descriptor layer</h3>
-<p>All interceptors (and the HDF5 VFD) use one descriptor layer in the
-filesystem client. An adapter owns only its handle table and seek
-offsets. Everything else lives in that layer:</p>
+<p>All interceptors (and the HDF5 VFD) link only GenericFs
+(<code>clio_cte_generic_fs</code>). <code>GenericFs::Create(pool)</code> asks
+the runtime which chimod runs the pool named by <code>CLIO_FS_POOL</code>
+(default <code>clio_cte_hash_fs</code>), loads that chimod's client library,
+casts it to the <code>clio::cte::fs::Filesystem</code> interface and calls
+its <code>Create(pool)</code>. There is no list of filesystems in the
+adapters. An adapter owns only its handle table and seek offsets.
+Everything else lives in the filesystem's descriptor layer:</p>
 <ul>
-  <li>synchronous writes;</li>
+  <li>writes;</li>
   <li>size tracking;</li>
-  <li>zero-IPC reads;</li>
   <li>durable sync.</li>
 </ul>
 <p>CTE descriptors start at 8192 so they never collide with kernel
@@ -51,8 +55,8 @@ whose parent directories exist on the host but not yet in clio-fs creates
 them on the fly.</p>
 
 <h3>Synchronous writes</h3>
-<p>A <code>write()</code> copies the buffer into a runtime buffer, sends
-one Write task to the filesystem ChiMod and waits for it. The caller may
+<p>With hash_fs, a <code>write()</code> copies the buffer into a runtime
+buffer, sends one Write task to the filesystem ChiMod and waits for it. The caller may
 reuse its buffer as soon as the call returns. <code>O_SYNC</code> and
 <code>O_DSYNC</code> change nothing, because every write already waits.</p>
 <ul>

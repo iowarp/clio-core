@@ -42,6 +42,7 @@
 #include <filesystem>
 
 #include "clio_runtime/container.h"
+#include "clio_runtime/admin/admin_client.h"
 
 static_assert(sizeof(CLIO_RUNTIME_ABI_FINGERPRINT) > 1,
               "clio_run_cxx must be compiled with the generated ABI "
@@ -409,6 +410,74 @@ bool ModuleManager::IsAbiCompatible(ctp::SharedLibrary &lib,
     return false;
   }
   return true;
+}
+
+ClientModInfo *ModuleManager::ClientLoadModule(const std::string &pool,
+                                               PoolId *pool_id) {
+  auto *admin = CLIO_ADMIN;
+  if (admin == nullptr) {
+    HLOG(kError, "ClientLoadModule: no admin client (runtime not initialized)");
+    return nullptr;
+  }
+  auto fut = admin->AsyncGetPoolModule(PoolQuery::Local(), pool);
+  fut.Wait();
+  if (fut->GetReturnCode() != 0) {
+    HLOG(kError,
+         "ClientLoadModule: pool '{}' has no loadable client library (rc={}, "
+         "module '{}')", pool, fut->GetReturnCode(), fut->chimod_name_.str());
+    return nullptr;
+  }
+  if (pool_id != nullptr) *pool_id = fut->found_pool_id_;
+  const std::string lib_path = fut->client_lib_path_.str();
+
+  std::lock_guard<std::mutex> g(client_mods_mu_);
+  auto it = client_mods_.find(lib_path);
+  if (it != client_mods_.end()) return it->second.get();
+
+  auto mod = std::make_unique<ClientModInfo>();
+  mod->name = fut->chimod_name_.str();
+  mod->lib_path = lib_path;
+  mod->lib.Load(lib_path);
+  if (mod->lib.IsNull()) {
+    HLOG(kError, "ClientLoadModule: cannot load {}: {}", lib_path,
+         mod->lib.GetError());
+    return nullptr;
+  }
+  // dlsym on a handle also searches the library's dependencies: accept only
+  // entry points defined in this very file (see IsAbiCompatible).
+  auto own = [&](void *sym) {
+    if (sym == nullptr) return false;
+    std::error_code ec;
+    const std::string at = ctp::SystemInfo::GetModulePathFor(sym);
+    return !at.empty() && std::filesystem::equivalent(at, lib_path, ec);
+  };
+  void *alloc = mod->lib.GetSymbol("alloc_chimod_client");
+  void *destroy = mod->lib.GetSymbol("destroy_chimod_client");
+  void *abi = mod->lib.GetSymbol("get_chimod_client_abi");
+  if (!own(alloc) || !own(destroy) || !own(abi)) {
+    HLOG(kError,
+         "ClientLoadModule: {} does not export its own client entry points "
+         "(CLIO_CLIENT_CC)", lib_path);
+    return nullptr;
+  }
+  const char *check = std::getenv("CLIO_CHIMOD_ABI_CHECK");
+  const char *mod_abi = reinterpret_cast<get_chimod_client_abi_t>(abi)();
+  if (!(check != nullptr && std::strcmp(check, "0") == 0) &&
+      (mod_abi == nullptr ||
+       std::strcmp(mod_abi, CLIO_RUNTIME_ABI_FINGERPRINT) != 0)) {
+    HLOG(kError,
+         "ClientLoadModule: {} ABI fingerprint '{}' does not match '{}' "
+         "(stale build?)", lib_path, mod_abi ? mod_abi : "",
+         CLIO_RUNTIME_ABI_FINGERPRINT);
+    return nullptr;
+  }
+  mod->alloc_func = reinterpret_cast<alloc_chimod_client_t>(alloc);
+  mod->destroy_func = reinterpret_cast<destroy_chimod_client_t>(destroy);
+  HLOG(kDebug, "ClientLoadModule: pool '{}' -> {} ({})", pool, mod->name,
+       lib_path);
+  ClientModInfo *out = mod.get();
+  client_mods_.emplace(lib_path, std::move(mod));
+  return out;
 }
 
 }  // namespace clio::run

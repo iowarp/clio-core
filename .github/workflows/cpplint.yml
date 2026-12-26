@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 15
     steps:
     - uses: actions/checkout@v6
+      with:
+        fetch-depth: 2  # check_protocol.py compares with the first parent
     - run: pipx run cpplint --recursive .
     # Deliberately here and not in cluster-tests.yml. Cluster Tests is gated on
     # `event_name != pull_request`, so a PR that introduces a colliding subnet
@@ -25,6 +27,20 @@ jobs:
     # seconds, and needs no docker.
     - name: Integration compose subnets are unique
       run: bash CI/check_compose_subnets.sh
+    # Nodes and clients refuse a build on another protocol number. That only
+    # helps if the number is raised whenever a shared layout changes.
+    # HEAD^1 is what a PR, or a merge into dev, is merged into: two PRs must
+    # not raise the number to the same value for different layouts.
+    - name: Protocol number was raised with the layouts it covers
+      run: |
+        python3 CI/test_check_protocol.py
+        if [ "$EVENT" = workflow_dispatch ]; then
+          python3 CI/check_protocol.py
+        else
+          python3 CI/check_protocol.py --base 'HEAD^1'
+        fi
+      env:
+        EVENT: ${{ github.event_name }}
     # Renamed build options must stay renamed (#363, #1195): CMake silently
     # ignores an unknown -D flag, so an installer or doc still saying
     # WRP_CORE_ENABLE_* quietly builds the wrong thing.

@@ -157,14 +157,17 @@ clio_run compose "$CFG_DIR/cte_compose.yaml"
 # --- Mount ------------------------------------------------------------------
 info "mounting clio_cte_fuse at $MOUNT_POINT"
 # shellcheck disable=SC2086  # CLIO_SMOKE_FUSE_OPTS is deliberately word-split
-CLIO_WITH_RUNTIME=0 CLIO_IPC_MODE=SHM clio_cte_fuse "$MOUNT_POINT" -f ${CLIO_SMOKE_FUSE_OPTS:-} &
+FUSE_LOG="${TMPDIR:-/tmp}/clio_cte_fuse_smoke.$$.log"
+CLIO_WITH_RUNTIME=0 CLIO_IPC_MODE=SHM clio_cte_fuse "$MOUNT_POINT" -f ${CLIO_SMOKE_FUSE_OPTS:-} \
+  >"$FUSE_LOG" 2>&1 &
 FUSE_PID=$!
+fuse_log() { echo "[smoke] ---- clio_cte_fuse output ----"; tail -60 "$FUSE_LOG" 2>/dev/null; }
 for _ in $(seq 1 20); do
   is_mounted && break
-  kill -0 "$FUSE_PID" 2>/dev/null || { echo "[smoke] ERROR: FUSE daemon exited before mount"; exit 1; }
+  kill -0 "$FUSE_PID" 2>/dev/null || { echo "[smoke] ERROR: FUSE daemon exited before mount"; fuse_log; exit 1; }
   sleep 1
 done
-is_mounted || { echo "[smoke] ERROR: mount did not appear within 20s"; exit 1; }
+is_mounted || { echo "[smoke] ERROR: mount did not appear within 20s"; fuse_log; exit 1; }
 info "mount is live"
 
 # --- I/O round-trip ---------------------------------------------------------

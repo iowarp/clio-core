@@ -42,6 +42,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -49,6 +50,7 @@
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/shared_client.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
@@ -145,14 +147,43 @@ class Runtime : public clio::cte::core::CoreInterposer {
       clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> &task);
   clio::run::TaskResume SyncTag(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
+  /**
+   * SyncTag with core::kSyncLandOnly: wait until every write buffered on
+   * this node before the task arrived has landed at its owner, for at most
+   * kLandBarrierMaxMs (a write to a dead owner must not hang the truncate
+   * that sent it). Nothing is synced or forwarded.
+   * @param task the sync; return code 0, or ETIMEDOUT past the bound
+   */
+  clio::run::TaskResume LandOnly(
+      clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
   clio::run::TaskResume FlushLog(clio::run::shared_ptr<FlushLogTask> &task);
+  /**
+   * Periodic, and never waits: publish which homes are down, drop every copy
+   * if a peer held this node dead, and tell nodes what they still owe. Apart
+   * from the flusher, which can wait long for a batch to land: until these
+   * ran, this node could serve old copies others count as dropped.
+   */
+  clio::run::TaskResume WatchPeers(
+      clio::run::shared_ptr<WatchPeersTask> &task);
+  static constexpr double kWatchPeriodUs = 1000.0;  ///< of WatchPeers
   /**
    * Publish which homes are down to the segment on every liveness change
    * (View::SetDeadHomes): their blobs bypass the cache while down, and the
    * copies cached before are dropped, since no invalidation can reach this
-   * node through a down home. Runs at the top of every flusher tick.
+   * node through a down home. Runs in WatchPeers.
    */
   void SyncDeadHomes();
+  /**
+   * Whether this node must refuse a request for a blob it owns, because it
+   * can't reach most of the other nodes, which may have a stand-in for it (the
+   * rule of the inode table). Its own dirty ranges still land.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   * @param sent the request was sent to it as the owner: by another node, or
+   *        by a program here through the owner's address
+   */
+  bool RefusesAsOwner(const TagId &tag, const std::string &name, bool sent);
+  clio::cte::core::MinorityFlag cut_off_;  ///< RefusesAsOwner's
   /** @return the homes that a pool below says may refuse a write after it was
    *          acknowledged (Container::UnsureContainers) */
   clio::run::u64 UnsureHomes();
@@ -304,7 +335,18 @@ class Runtime : public clio::cte::core::CoreInterposer {
   struct TagNote {
     clio::run::Future<InvalidateTask> fut_;  ///< the one in flight
     bool again_ = false;  ///< landed again since it was sent
+    /** When the home failed to pass it on, and every node was told directly
+     *  (ns); 0 = it is with the home. */
+    clio::run::u64 direct_ns_ = 0;
   };
+  /**
+   * A tag note was answered (or is being told directly): see that every node
+   * learns of it.
+   * @param tag the tag
+   * @param n its note
+   * @return whether it is finished; if a node missed it, the tag has an error
+   */
+  bool PassOnTagNote(const TagId &tag, TagNote *n);
   std::mutex notes_mtx_;  ///< guards tag_notes_
   std::unordered_map<clio::run::u64, TagNote> tag_notes_;  ///< by tag
   clio::run::u64 stats_hook_id_ = 0;  ///< stop hook that runs LogStats
@@ -357,6 +399,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
         return stat;
       }
       case Method::kFlushLog:
+      case Method::kWatchPeers:
       case Method::kTagAttrs:
         stat.compute_ = 2;
         stat.wall_time_ = 5.0f;
@@ -425,7 +468,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::atomic<clio::run::u64> staged_total_{0};
   /** No HeldDeadSeq seen yet (the first tick only records it). */
   static constexpr clio::run::u64 kNoHeldDeadSeq = ~0ull;
-  /** CLIO_IPC->HeldDeadSeq() when FlushLog last looked (rejoin notices). */
+  /** CLIO_IPC->CacheDropSeq() when WatchPeers last looked (rejoin notices). */
   clio::run::u64 seen_held_dead_ = kNoHeldDeadSeq;
   /** Steady-clock ns of the last dead-thread-slot sweep. */
   clio::run::u64 slots_reaped_ns_ = 0;
@@ -507,6 +550,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Test hook: wait while the file CLIO_TEST_HOLD_SHM_LAND_FILE names exists,
    *  as if the drive had stopped answering with batches in flight. */
   clio::run::TaskResume TestHoldLand();
+  /** Test hook: @return whether this node refuses to drop copies it is told
+   *  to: while the file CLIO_TEST_REFUSE_SHM_DROP_FILE names exists. */
+  static bool TestRefusesDrop();
   /** True when a record of `recs` names a slot an in-flight batch carries. */
   bool ConflictsInflight(const std::vector<FlushRecord> &recs) const;
   /** Descriptors of one home group. */
@@ -519,9 +565,108 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Home side: record the writer, collect who to invalidate. */
   std::map<clio::run::u32, std::vector<BlobKey>> HomeApply(
       const std::vector<BlobKey> &keys, clio::run::u32 writer);
-  /** Send invalidations and wait for every ack. */
+  /**
+   * Tell nodes to drop their copies of changed blobs and wait until each has.
+   * One that most nodes hold dead counts as told: it drops everything when it
+   * is back. One that hasn't confirmed after drop_wait_ms is told again in the
+   * background (ResendOwed); until it confirms, later calls don't wait for it.
+   * @param by_node the blobs (or tags), by node
+   * @param ok OUT set to false if a node may go on serving old copies; not
+   *        touched otherwise
+   * @param mode InvalidateMode of the messages
+   */
   clio::run::TaskResume SendInvalidations(
-      std::map<clio::run::u32, std::vector<BlobKey>> by_node);
+      std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok,
+      clio::run::u32 mode = kInvalidateDrop);
+  /** @return whether `node`'s copies count for nothing: most nodes hold it
+   *  dead, so it drops them before it serves again. */
+  bool CopiesVoid(clio::run::u32 node) const;
+  /**
+   * Tell every other node to drop these blobs or tags.
+   * @param keys the changed blobs (or tags, with an empty name)
+   * @param ok OUT as for SendInvalidations
+   * @param mode InvalidateMode of the messages
+   */
+  clio::run::TaskResume DropEverywhere(const std::vector<BlobKey> &keys,
+                                       bool *ok,
+                                       clio::run::u32 mode = kInvalidateDrop);
+  /** Something a node must still drop: mode, tag major, tag minor, name. */
+  using OwedKey = std::tuple<clio::run::u32, clio::run::u32, clio::run::u32,
+                             std::string>;
+  /** What one node has not confirmed to have dropped. */
+  struct OwedDrops {
+    std::set<OwedKey> keys_;      ///< to be sent
+    std::set<OwedKey> sent_;      ///< in the message in flight
+    bool all_ = false;            ///< too many: it must drop everything
+    bool sent_all_ = false;       ///< the message in flight says so
+    bool late_ = false;           ///< missed the limit: nobody waits for it
+    bool busy_ = false;           ///< a message is in flight
+    clio::run::u64 next_ns_ = 0;  ///< not to be asked again before
+    clio::run::Future<InvalidateTask> fut_;
+  };
+  /**
+   * Remember what a node must still drop. For blobs homed here it stays (or
+   * is put back) on the list of nodes that cache them.
+   * @param node the node
+   * @param keys the blobs or tags
+   * @param mode InvalidateMode
+   * @param late whether changes stop waiting for this node
+   */
+  void OweDrops(clio::run::u32 node, const std::vector<BlobKey> &keys,
+                clio::run::u32 mode, bool late);
+  /** Move the nodes nobody waits for from `by_node` to the owed drops.
+   *  @return whether there were any */
+  bool OweLate(std::map<clio::run::u32, std::vector<BlobKey>> *by_node,
+               clio::run::u32 mode);
+  /** Take one node's answer, or send it what it owes. Doesn't wait.
+   *  @param node the node @param o its entry (owed_mtx_ held)
+   *  @return whether nothing is left */
+  bool ResendTo(clio::run::u32 node, OwedDrops *o);
+  /** ResendTo for every node that owes something. Doesn't wait. */
+  void ResendOwed();
+  /**
+   * Whether some node still owes this drop.
+   * @param key the drop
+   * @param late OUT whether one of them has missed the limit
+   */
+  bool DropOwed(const OwedKey &key, bool *late);
+  /**
+   * The wait for a drop is over: later changes don't wait for the nodes that
+   * still owe it, until they have confirmed.
+   * @param key the drop
+   */
+  void StopWaitingFor(const OwedKey &key);
+  /** Pause before a node that didn't confirm is asked again (us). */
+  static constexpr double kDropRetryUs = 100000.0;
+  /** Most single drops remembered per node; beyond, it drops everything. */
+  static constexpr size_t kMaxOwedDrops = 4096;
+  /** @return kMaxOwedDrops, or what CLIO_TEST_SHM_OWED_DROPS says. */
+  static size_t MaxOwedDrops();
+  /**
+   * Home side: drops sent (or about to be) and not confirmed yet, by
+   * SharerKey and node, with how often. Such a node is off the sharer list
+   * already but may still serve the old copy: another change must ask it too.
+   * Guarded by sharers_mtx_.
+   */
+  std::map<std::string, std::map<clio::run::u32, clio::run::u32>> unconfirmed_;
+  /** Count these drops as unconfirmed (sharers_mtx_ held). */
+  void NoteUnconfirmedLocked(
+      const std::map<clio::run::u32, std::vector<BlobKey>> &by_node);
+  /** Add the nodes with an unconfirmed drop of `key` (SharerKey `sk`), except
+   *  the writer, to `by_node` (sharers_mtx_ held). */
+  void AddUnconfirmedLocked(
+      const std::string &sk, const BlobKey &key, clio::run::u32 writer,
+      std::map<clio::run::u32, std::vector<BlobKey>> *by_node) const;
+  /**
+   * SendInvalidations for drops counted by NoteUnconfirmedLocked, which are
+   * uncounted once it is done.
+   * @param by_node the blobs, by node
+   * @param ok OUT as for SendInvalidations
+   */
+  clio::run::TaskResume SendHomeDrops(
+      std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok);
+  std::mutex owed_mtx_;  ///< guards owed_
+  std::map<clio::run::u32, OwedDrops> owed_;  ///< by node
   /** Reader side: register as a sharer with the blob's home. */
   clio::run::TaskResume RegisterSharer(const TagId &tag,
                                        const std::string &name);
@@ -554,7 +699,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** A write changed these tags: drop their cached attributes on every
    *  node (here: a local write counter; elsewhere: through each home). */
   clio::run::TaskResume NoteTagsWritten(const std::vector<TagId> &tags,
-                                        bool count_local = true);
+                                        bool *ok);
   /**
    * After a write to one blob landed in the chain: tell the blob's home and
    * the tag's home (its cached tag metadata) at the same time, and count
@@ -562,9 +707,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * by NoteTagsWritten({tag}), with the two sends in flight together.
    * @param tag the written blob's tag
    * @param name the written blob's name
+   * @param rc IN/OUT the write's code; kSyncIoRc if it was 0 and a node may
+   *        go on serving the old contents
    */
   clio::run::TaskResume FanoutInvalidateWrite(const TagId &tag,
-                                              const std::string &name);
+                                              const std::string &name,
+                                              clio::run::u32 *rc);
   /**
    * Send write invalidations to the keys' homes and return once every key
    * has been delivered. Keys bound for the same home that are waiting at
@@ -572,9 +720,25 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * message in flight, and the keys that arrive meanwhile form the next.
    * A key is always sent after this call queued it, so the caller's write
    * is ordered before its invalidation exactly as with one message per key.
+   * If a home can't be reached, every node is told directly.
    * @param keys the written keys (duplicates bound for one home are merged)
+   * @param ok OUT set to false if a node may go on serving old copies
    */
-  clio::run::TaskResume FanoutBatched(std::vector<BlobKey> keys);
+  clio::run::TaskResume FanoutBatched(std::vector<BlobKey> keys, bool *ok);
+  /**
+   * After a batch of writes landed below this cache: drop its blobs here and
+   * everywhere else, with their tags' cached metadata.
+   * @param descs the batch's records
+   * @param ok OUT set to false if a node may go on serving old copies
+   */
+  clio::run::TaskResume InvalidateBatch(
+      const std::vector<clio::cte::core::MultiPutDesc> &descs, bool *ok);
+  /**
+   * Send a batch of writes around this cache and drop what it supersedes.
+   * @param task the batch; fails if a node may go on serving old copies
+   */
+  clio::run::TaskResume ForwardBatch(
+      clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> &task);
   /**
    * Drop the cached blobs of `tags` here: ONE walk of the blob table for
    * all of them, yielding every kDropStripesPerYield stripes.
@@ -586,9 +750,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** DropTagsBlobs' yield between stripes (us): a plain yield, not a park. */
   static constexpr double kDropYieldUs = 1.0;
   /** Drop every node's cached blobs and metadata of these tags. */
-  clio::run::TaskResume DropTagDataEverywhere(const std::vector<TagId> &tags);
+  clio::run::TaskResume DropTagDataEverywhere(const std::vector<TagId> &tags,
+                                              bool *ok);
   clio::run::TaskResume FanoutInvalidate(const TagId &tag,
-                                         const std::string &name);
+                                         const std::string &name, bool *ok);
   /** Wait until a blob has no unflushed ranges. */
   clio::run::TaskResume WaitBlobFlushed(const TagId &tag,
                                         const std::string &name);
@@ -732,9 +897,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
                        const std::set<clio::run::u32> &failed);
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
-  /** @return an id for a failed flush: no other failure of any node has it,
+  /** @param rc the failure; kDropOwedRc sets kFailureNoLoss in the id
+   *  @return an id for a failed flush: no other failure of any node has it,
    *  nor one of this node before a restart */
-  clio::run::u64 NextFailureId();
+  clio::run::u64 NextFailureId(clio::run::u32 rc);
   /**
    * The failed flush of a tag that a sync has to report. A caller that keeps
    * track itself (kSyncKnowsFailures) gets one it doesn't know, which stays
@@ -755,6 +921,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::u64 open_seq_ = 1;   ///< batch that pending_ will leave in
     clio::run::u64 done_seq_ = 0;   ///< last batch the home acknowledged
     bool busy_ = false;             ///< a batch is in flight
+    std::set<clio::run::u64> bad_;  ///< batches some node was not told of
+    clio::run::u64 bad_upto_ = 0;   ///< all up to here count as such
   };
   std::mutex inv_mtx_;  ///< guards inv_lanes_
   std::unordered_map<clio::run::u32, InvLane> inv_lanes_;  ///< by home node

@@ -738,6 +738,15 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * How long a buffered write may stay pending (CachedPending) after its bytes
+   * landed, because a node hasn't confirmed that it dropped its old copies.
+   * @return ms; 0 when no cache is connected
+   */
+  clio::run::u32 CachedDropWaitMs() const {
+    return HasCache() ? cache_->DropWaitMs() : 0;
+  }
+
+  /**
    * A tag's sticky flush error in the shared-memory cache, left in place
    * for the next SyncTag (which returns and clears it).
    * @param tag_id the tag
@@ -749,15 +758,19 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * A tag's latest failed flush on this node (wtc::View::TagFailure).
+   * A tag's latest failed flush on this node that the caller doesn't know yet
+   * (wtc::View::TagFailure).
    * @param tag_id the tag
+   * @param known ids of the failures the caller has reported
    * @param id receives the failure's id, 0 if there is none
    * @return its rc; 0 when none or no cache
    */
-  clio::run::u32 CachedTagFailure(const TagId &tag_id, clio::run::u64 *id) {
+  clio::run::u32 CachedTagFailure(const TagId &tag_id,
+                                  const std::vector<clio::run::u64> &known,
+                                  clio::run::u64 *id) {
     *id = 0;
     if (!HasCache()) return 0;
-    return cache_->TagFailure(tag_id.major_, tag_id.minor_, id);
+    return cache_->TagFailure(tag_id.major_, tag_id.minor_, known, id);
   }
 
   /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
@@ -772,6 +785,17 @@ class Client : public clio::run::ContainerClient {
   /** @return the connected cache's counters, or nullptr */
   const wtc::Stats *CacheStats() const {
     return HasCache() ? &cache_->GetRoot()->stats_ : nullptr;
+  }
+
+  /**
+   * Whether the cache asks a container for its blobs each time instead of
+   * serving them from the segment (wtc::Root::dead_homes_).
+   * @param home the container
+   */
+  bool CacheAsksHome(clio::run::u32 home) const {
+    return HasCache() && home < 64 &&
+           (cache_->GetRoot()->dead_homes_.load(std::memory_order_acquire) >>
+                home & 1) != 0;
   }
 
   /**

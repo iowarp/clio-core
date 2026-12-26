@@ -147,7 +147,7 @@ class Cluster:
                ram_mb=512, fast_mb=2048, organizer='frecency',
                organizer_period_ms=2000, neighborhood=1, ssd_mb=4096,
                ssd_root=None, hdd_root=None, cache='write_back',
-               fs_backend='filesystem', replication='remote',
+               fs_backend='hash', replication='remote',
                runtime='separate'):
     self.hosts = list(hosts)
     # 'separate' (default): a clio_run daemon per node, the FUSE daemon its
@@ -164,11 +164,10 @@ class Cluster:
     # used for like-for-like benchmark comparisons. Node-loss tests (the
     # fault group) need 'remote'.
     self.replication = replication
-    # The namespace the mount serves: 'filesystem' (the filesystem module's
-    # pools, the default), 'single_fs' (one node: the namespace lives in
-    # the FUSE daemon over the core chain; no stream pool, no replication)
-    # or 'hash' (the hash_fs module in the filesystem module's place, served
-    # by the low-level FUSE backend; no shared memory).
+    # The filesystem chimod composed: 'hash' (hash_fs, the default),
+    # 'shm_hash' (shm_hashfs), 'single_fs' (one node; no stream pool, no
+    # replication) or 'shm_single' (shm_singlefs). The mount reaches it
+    # through GenericFs (CLIO_FS_POOL).
     self.fs_backend = fs_backend
     # single_fs: the pool the daemon's namespace stores into (the chain
     # top; set by write_config).
@@ -261,6 +260,9 @@ class Cluster:
         # Test-only: copies a stand-in holds go stale all the time
         # (keep_losing_peers()).
         'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        'CLIO_TEST_REFUSE_SHM_DROP_FILE':
+            f'{self.local_root}/test_refuse_drop',
+        'CLIO_TEST_HOLD_SHM_LAND_FILE': f'{self.local_root}/test_hold_land',
         # Test-only: a size taken over from another node's record is applied
         # late (delay_reconcile()).
         'CLIO_TEST_RECONCILE_DELAY_FILE':
@@ -279,6 +281,11 @@ class Cluster:
             f'{self.local_root}/test_fsync_nospace',
         # Test-only: a stand-in waits at a named point (hold_standin())
         'CLIO_TEST_STANDIN_FILE': f'{self.local_root}/test_standin',
+        # Test-only: the shm cache's buffered writes count as not landed
+        # (hold_land()).
+        'CLIO_TEST_HOLD_LAND_FILE': f'{self.local_root}/test_hold_barrier',
+        # Test-only: a fenced size raise cannot probe pages (fail_probe()).
+        'CLIO_TEST_PROBE_FAIL_FILE': f'{self.local_root}/test_probe_fail',
         # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
         # controls of the peer lease tests.
         **{v: x for v, x in os.environ.items()
@@ -306,15 +313,9 @@ class Cluster:
         'CLIO_SUITE_NET_DEAD_FAIL_FAST', '1')
     if self.attr_cache_s is not None:
       e['CLIO_FUSE_ATTR_CACHE_S'] = str(self.attr_cache_s)
-    if self.fs_backend in ('single_fs', 'shm_single'):
-      # shm_single: single_fs with its file data path through the shm
-      # write-through cache segment (shm_singlefs).
-      e['CLIO_FS_BACKEND'] = self.fs_backend
-      e['CLIO_SINGLE_FS_CORE_POOL'] = self.single_fs_core_pool
-    if self.fs_backend in ('hash', 'shm_hash'):
-      # shm_hash: the hash_fs module with the file data path in the FUSE
-      # daemon, through the shm write-through cache (shm_hashfs).
-      e['CLIO_FS_BACKEND'] = self.fs_backend
+    # The mount names no filesystem: CLIO_FS_POOL is the composed pool, and
+    # the runtime loads the client of whichever chimod runs it (#1518).
+    e['CLIO_FS_POOL'] = self.fs_pool_name()
     # CLIO_SUITE_PASS_<NAME>=v exports <NAME>=v to every daemon, mount and
     # agent (e.g. CLIO_SUITE_PASS_CLIO_ALLOW_PTRACE=1 to gdb -p a daemon).
     for k, v in os.environ.items():
@@ -644,8 +645,7 @@ class Cluster:
       top_id = '568.0'
     else:
       shm_cache = ''
-    fs_mod = ('clio_cte_hash_fs' if self.fs_backend in ('hash', 'shm_hash')
-              else 'clio_cte_filesystem')
+    fs_mod = self.fs_pool_name()
     # hash_fs stores its directory blocks below the caches: straight on the
     # persistent core (or the replication chimod over it), one durable put
     # per commit. CLIO_FS_SUITE_META_POOL=0 keeps them on the data chain.
@@ -653,8 +653,14 @@ class Cluster:
         os.environ.get('CLIO_FS_SUITE_META_POOL', '1') != '0'):
       fs_extra += f'    meta_pool_id: "{fs_next}"\n'
     if single_fs:
-      pools = ''  # the namespace lives in the FUSE daemon
-      self.single_fs_core_pool = top_id
+      # The single_fs chimod's container owns the namespace, journal and
+      # page cache over the top of the core chain (shm_singlefs: over the
+      # shm cache, which is then the top).
+      pools = (f'  - mod_name: {fs_mod}\n'
+               f'    pool_name: {fs_mod}\n'
+               f'    pool_query: local\n'
+               f'    pool_id: "590.0"\n'
+               f'    next_pool_id: "{top_id}"\n')
     else:
       pools = (f'  - mod_name: clio_cte_stream\n'
                f'    pool_name: clio_cte_stream\n'
@@ -688,6 +694,14 @@ compose:
     with open(self.conf, 'w') as f:
       f.write(cfg)
 
+  def fs_pool_name(self):
+    """The filesystem pool (and chimod) the --fs-backend composes."""
+    return {'hash': 'clio_cte_hash_fs',
+            'shm_hash': 'clio_cte_shm_hashfs',
+            'single_fs': 'clio_cte_single_fs',
+            'shm_single': 'clio_cte_shm_singlefs'}.get(
+                self.fs_backend, 'clio_cte_hash_fs')
+
   # -- per-node lifecycle --------------------------------------------------
   def log_path(self, host, what):
     d = os.path.join(self.run_dir, 'logs')
@@ -697,8 +711,9 @@ compose:
   def wipe(self, host):
     """Remove all node-local state (storage, WAL, memfd links)."""
     self.force_unmount(host)
-    sh(host, f'pkill -9 -u $USER -f "[c]lio_cte_fuse" ; '
-             f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
+    self.signal_recorded(host, 'fuse', 'KILL')
+    self.signal_recorded(host, 'runtime', 'KILL')
+    sh(host, f'sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
              f'{self.local_root}/conf {self.local_root}/test_partition '
              f'{self.local_root}/test_replace '
@@ -707,7 +722,9 @@ compose:
              f'{self.local_root}/test_peer_record '
              f'{self.local_root}/test_root_hold '
              f'{self.local_root}/test_hold_store_ids '
-             f'{self.local_root}/test_fsync_nospace; '
+             f'{self.local_root}/test_fsync_nospace '
+             f'{self.local_root}/test_hold_barrier '
+             f'{self.local_root}/test_probe_fail; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -754,8 +771,8 @@ compose:
     # (nohup on the wrapper: SIGHUP stays ignored for clio_run, as before.)
     inner = (f'{self.env_prefix()} {self._gdb("runtime")}'
              f'{self.bin_dir}/clio_run {args} --no-viz </dev/null '
-             f'>>{log} 2>&1; echo "=== $(date) clio_run exited rc=$?" '
-             f'>>{log}')
+             f'>>{log} 2>&1 & echo $! > {self.pid_file("runtime")}; wait $!; '
+             f'echo "=== $(date) clio_run exited rc=$?" >>{log}')
     cmd = f'nohup sh -c {shlex.quote(inner)} </dev/null >/dev/null 2>&1 &'
     sh(host, f'echo "=== {time.ctime()} clio_run {args}" >> {log}; {cmd}')
 
@@ -784,11 +801,45 @@ compose:
       time.sleep(1)
     return False
 
+  # Daemons are signalled only by the PIDs this cluster recorded when it
+  # started them. Other agents and users run clio daemons as the same user on
+  # the same nodes; matching by process name killed theirs.
+  _PID_NEEDLE = {'runtime': 'clio_run', 'fuse': 'clio_cte_fuse'}
+
+  def pid_file(self, what):
+    """Node-local file holding the PID of this cluster's `what` daemon.
+    @param what 'runtime' or 'fuse'
+    @return its path under local_root"""
+    return f'{self.local_root}/{what}.pid'
+
+  def recorded_pids(self, host, what):
+    """The recorded PID of `what` on host, if that process is still ours.
+    The PID is checked against /proc/<pid>/cmdline (binary and, for FUSE,
+    this cluster's mount point) so a recycled PID is never signalled.
+    @param host node name
+    @param what 'runtime' or 'fuse'
+    @return [pid] or []"""
+    needle = self._PID_NEEDLE[what]
+    if what == 'fuse':
+      needle = self.mnt
+    rc, out = sh(host, f'p=$(cat {self.pid_file(what)} 2>/dev/null); '
+                       f'[ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline '
+                       f'2>/dev/null | grep -qF -- {shlex.quote(needle)} && '
+                       f'echo $p')
+    return [int(x) for x in out.split()] if rc == 0 and out.strip() else []
+
+  def signal_recorded(self, host, what, sig):
+    """Send `sig` to this cluster's `what` daemon on host, if it runs.
+    @param host node name
+    @param what 'runtime' or 'fuse'
+    @param sig signal name, e.g. 'KILL' or 'TERM'"""
+    for pid in self.recorded_pids(host, what):
+      sh(host, f'kill -{sig} {pid}')
+
   def runtime_pid(self, host):
     if self.runtime == 'embedded':
       return self.fuse_pid(host)
-    rc, out = sh(host, 'pgrep -u $USER -f "^[^ ]*[c]lio_run (start|restart)"')
-    return [int(x) for x in out.split()] if rc == 0 else []
+    return self.recorded_pids(host, 'runtime')
 
   def stop_runtime(self, host, timeout=60):
     """Graceful `clio_run stop`; falls back to SIGKILL after timeout."""
@@ -819,7 +870,7 @@ compose:
   def copy_lists(self, host):
     """Sizes of what each container keeps in memory about its copies.
     @param host the node asked
-    @return {container: {'missed', 'missed_xattrs', 'compared'}}"""
+    @return {container: {'missed', 'unknown', 'compared'}}"""
     out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
                    'monitor --once --query '
                    'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]
@@ -925,6 +976,19 @@ compose:
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_fsync_size_fail', timeout=30)
 
+  def hold_land(self, host, hold):
+    """Make `host`'s shm cache report its buffered writes as not landed to
+    a truncate's land barrier while `hold` (test hook
+    CLIO_TEST_HOLD_LAND_FILE)."""
+    sh(host, ('touch' if hold else 'rm -f') +
+       f' {self.local_root}/test_hold_barrier', timeout=30)
+
+  def fail_probe(self, host, fail):
+    """Make every page probe of a fenced size raise on `host` fail while
+    `fail` (test hook CLIO_TEST_PROBE_FAIL_FILE)."""
+    sh(host, ('touch' if fail else 'rm -f') +
+       f' {self.local_root}/test_probe_fail', timeout=30)
+
   def hold_pushes(self, host, ops):
     """Hold every hand-back of the kinds in `ops` ("write", "delete",
     "truncate") that arrives at `host`, as if it were still on its way
@@ -943,6 +1007,18 @@ compose:
     what it serves as a stand-in goes stale between any two uses (test hook
     CLIO_TEST_PEER_LOSS_FILE)."""
     f = f'{self.local_root}/test_peer_loss'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def hold_landing(self, host, on):
+    """While on, `host`'s shm cache lands none of its written batches (test
+    hook CLIO_TEST_HOLD_SHM_LAND_FILE)."""
+    f = f'{self.local_root}/test_hold_land'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def refuse_drops(self, host, on):
+    """While on, `host` doesn't drop cached pages other nodes tell it to, and
+    says so (test hook CLIO_TEST_REFUSE_SHM_DROP_FILE)."""
+    f = f'{self.local_root}/test_refuse_drop'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def mark_other_birth(self, host, on):
@@ -990,11 +1066,11 @@ compose:
     ("Failed to initialize Clio runtime") while runtime_up() saw the dying
     process's socket and reported the node up (reliability6)."""
     if self.runtime == 'embedded':
-      sh(host, f'pkill -{sig} -u $USER -f "[c]lio_cte_fuse"')
+      self.signal_recorded(host, 'fuse', sig)
       if sig == 'KILL':
         self.force_unmount(host)
       return
-    sh(host, f'pkill -{sig} -u $USER -f "[c]lio_run (start|restart)"')
+    self.signal_recorded(host, 'runtime', sig)
     if sig != 'KILL':
       return
     t0 = time.time()
@@ -1029,7 +1105,7 @@ compose:
              f' {self.env_prefix()}{embed} nohup {self._gdb("fuse")}'
              f'{self.bin_dir}/clio_cte_fuse '
              f'{self.mnt} -f {os.environ.get("CLIO_SUITE_FUSE_ARGS", "")} '
-             f'</dev/null >>{log} 2>&1 &')
+             f'</dev/null >>{log} 2>&1 & echo $! > {self.pid_file("fuse")}')
 
   def _wait_mount(self, host, timeout):
     """Wait until host's mount answers stat."""
@@ -1044,8 +1120,7 @@ compose:
     return False
 
   def fuse_pid(self, host):
-    rc, out = sh(host, 'pgrep -u $USER -f "[c]lio_cte_fuse"')
-    return [int(x) for x in out.split()] if rc == 0 else []
+    return self.recorded_pids(host, 'fuse')
 
   def force_unmount(self, host):
     """Abort the FUSE connection (unsticks D-state callers), lazy-unmount."""
@@ -1063,10 +1138,10 @@ compose:
       time.sleep(0.5)
     if self.fuse_pid(host):
       self.force_unmount(host)
-      sh(host, 'pkill -9 -u $USER -f "[c]lio_cte_fuse"')
+      self.signal_recorded(host, 'fuse', 'KILL')
 
   def kill_fuse(self, host):
-    sh(host, 'pkill -9 -u $USER -f "[c]lio_cte_fuse"')
+    self.signal_recorded(host, 'fuse', 'KILL')
     self.force_unmount(host)
 
   # -- agents --------------------------------------------------------------
@@ -1172,7 +1247,7 @@ compose:
       parallel(self.stop_runtime, self.hosts)
     else:
       parallel(self.kill_runtime, self.hosts)
-    parallel(lambda h: sh(h, 'pkill -9 -u $USER -f "[c]lio_run"'), self.hosts)
+    parallel(lambda h: self.signal_recorded(h, 'runtime', 'KILL'), self.hosts)
 
   def health(self):
     """Return {host: problem} for nodes whose mount or daemon is not OK."""

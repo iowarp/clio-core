@@ -55,6 +55,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <set>
@@ -65,11 +66,20 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/single_fs/mount_lock.h>
 #include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
 #include <clio_cte/single_fs/types.h>
+#include <clio_cte/single_fs/written_map.h>
 
 namespace clio::cte::single_fs {
+
+/** Where Options::on_step is called. */
+enum class Step {
+  kJournalTaken,     ///< records taken for a chunk that is not yet stored
+  kWriteBackTaken,   ///< a write-back captured its items, stored none yet
+  kWriteBackStored,  ///< its items are durable, the superblock is not yet
+};
 
 /** Mount options. */
 struct Options {
@@ -85,6 +95,8 @@ struct Options {
   /** A conversion moves about this many bytes between two syncs, and needs
    *  that much free space. */
   u64 convert_batch = 32u << 20;
+  /** Called at each Step without mu_ held (tests order threads with it). */
+  std::function<void(Step)> on_step;
 };
 
 /** One readdir result. */
@@ -113,7 +125,8 @@ class Fs {
   /**
    * Recover the filesystem from the CTE (formatting it when empty) and
    * start the background flush/write-back thread.
-   * @return 0 or an errno
+   * @return 0 or an errno (EBUSY: another pool or runtime on this node
+   *         has this name mounted)
    */
   int Mount();
 
@@ -220,6 +233,9 @@ class Fs {
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
+  /** Reads answered with zeros without asking the store, because no byte of
+   *  their range was ever written. */
+  u64 UnwrittenReads() const { return unwritten_reads_.load(); }
   /** Items in memory (tests). */
   size_t CachedItems();
   /** Write back everything now and evict down to the budget (tests). */
@@ -250,7 +266,8 @@ class Fs {
 
   /**
    * Claim the pages a write of [off, off + n) puts first: pages of a file
-   * this mount created (ino >= fresh_floor_) that no put has touched.
+   * this mount created that no put has touched. Marks the bytes written, so
+   * from here on every read of them goes to the store.
    * Waits (on fresh_cv_) while another write's first put of one of these
    * pages is in flight, so a claimed page's put is the first of that page
    * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
@@ -417,6 +434,17 @@ class Fs {
    */
   static int TakeLostLocked(InodeEnt *e, u64 *seen);
 
+  /**
+   * The error an fsync or close of a file reports: a latched failed write,
+   * reported once and then cleared, as Linux reports a writeback error; else
+   * `rc`; else a data loss this handle has not heard of.
+   * @param e the inode, or nullptr
+   * @param rc the sync's own errno, 0 if none
+   * @param seen the handle's counter, or nullptr (see Fsync)
+   * @return 0 or an errno
+   */
+  static int TakeErrorLocked(InodeEnt *e, int rc, u64 *seen);
+
   // ---- one try of an operation that may need room (see WithRoom) ----
   int TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
                 u32 uid, u32 gid, const std::string &target, bool excl,
@@ -426,7 +454,27 @@ class Fs {
                   int flags);
 
   // ---- durability (fs_durable.cc) ----
-  void Loop();
+  /**
+   * Keep every other pool and runtime off this filesystem until Unmount.
+   * @return 0 (also where the platform has no such lock) or an errno
+   */
+  int TakeMountLock();
+  /** Mount, once the lock is held. @return 0 or an errno */
+  int MountHeld();
+  /** The journal thread: flushes the buffered records every flush_ms. */
+  void JournalLoop();
+  /** The write-back thread: stores changed items, evicts over the budget. */
+  void WriteBackLoop();
+  /**
+   * Sleep one flush period, or until the threads must stop.
+   * @param asked ends the sleep early once it is true, or nullptr
+   * @return false when the caller must exit
+   */
+  bool WaitPeriod(const std::atomic<bool> *asked = nullptr);
+  /** Call Options::on_step, when set. */
+  void AtStep(Step step) {
+    if (opt_.on_step) opt_.on_step(step);
+  }
   /**
    * Free what deletes and truncates left behind on a full store: commit their
    * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
@@ -464,7 +512,7 @@ class Fs {
     if (!store_.Admit(bytes)) return false;
     if (store_.RoomLow()) {
       sync_asked_ = true;
-      dcv_.notify_one();
+      stop_cv_.notify_all();
     }
     return true;
   }
@@ -483,10 +531,10 @@ class Fs {
     rc = op();
     return rc == kNoRoom ? ENOSPC : rc;
   }
-  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
+  /** Make the buffered records durable as one chunk. Caller holds jmu_. */
   int FlushJournal();
   /**
-   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * Take the buffered records for the next chunk. Caller holds jmu_ (until
    * CommitChunk returned) and mu_.
    * @param c receives the chunk
    * @return false when nothing is buffered
@@ -497,7 +545,7 @@ class Fs {
    * the buffer. On a full store it goes in small pieces, each its own chunk:
    * the space of the files the first ones delete makes room for the next, and
    * a long run of deletes never needs more than one piece of the core's
-   * reserve at a time (#1686). Caller holds dmu_.
+   * reserve at a time (#1686). Caller holds jmu_.
    * @param c the chunk TakeJournalLocked filled
    * @return 0 or an errno
    */
@@ -509,7 +557,12 @@ class Fs {
    * @return 0 or an errno, having changed nothing in memory
    */
   int CommitPiece(const Chunk &c, bool frees);
-  /** Write the buffered records and every dirty item. Caller holds dmu_. */
+  /**
+   * Store every changed item, advance W and delete the chunks it covers.
+   * Caller holds dmu_ and not jmu_, which is taken only while the items are
+   * captured and the records up to them become durable.
+   * @return 0 or an errno (the items stay dirty, W does not move)
+   */
   int WriteBack();
   int WriteBackHeld();  ///< WriteBack's work
   /**
@@ -587,6 +640,13 @@ class Fs {
 
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
+  /**
+   * Hand the frees at or before `s_seq` to the reaper: the write-back that
+   * covered them was the last that could hold their items (a later snapshot
+   * no longer has them). Caller holds mu_.
+   * @param s_seq the last record that write-back covered
+   */
+  void ReleaseFreesLocked(u64 s_seq);
   /** Log the cache and free-pipeline counters (Options::stats_s). */
   void LogStats();
   std::atomic<u64> reaped_{0};       ///< inodes the reaper deleted
@@ -695,16 +755,14 @@ class Fs {
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
    *  put of that page may start until it returns (mu_). */
   std::set<std::pair<u64, u64>> fresh_inflight_;
-  /** The first inode id this mount minted (set after recovery): ids are
-   *  never reused, not even after a crash, so no page of an inode at or
-   *  past it exists anywhere but where this mount put it (#1550). */
-  u64 fresh_floor_ = ~0ull;
-  /** Pages this mount put, per inode at or past fresh_floor_ (mu_). Kept
-   *  apart from InodeEnt, which the cache may evict mid-write. */
-  std::unordered_map<u64, std::unordered_set<u64>> put_pages_;
-  /** Inodes past fresh_floor_ whose page set outgrew kMaxTrackedPages: their
-   *  pages are no longer vouched for (mu_). */
-  std::unordered_set<u64> untracked_pages_;
+  /** What this mount put, for the files it created (mu_): ids are never
+   *  reused, not even after a crash, so no page of such a file exists
+   *  anywhere but where this mount put it (#1550). Kept apart from InodeEnt,
+   *  which the cache may evict mid-write. */
+  WrittenMap written_;
+  /** Nobody else has this filesystem: written_ sees every put. */
+  MountLock mount_lock_;
+  std::atomic<u64> unwritten_reads_{0};
   std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;
@@ -716,21 +774,30 @@ class Fs {
    *  past it first raises it by kIdBlock (single.md I6). */
   u64 ino_ceiling_ = 2;
   static constexpr u64 kIdBlock = 65536;
+  /** How long Mount waits for a dying runtime to let go of the name. */
+  static constexpr int kMountLockWaitMs = 10000;
 
-  // durability thread
-  std::mutex dmu_;  ///< serializes flush/write-back
-  std::condition_variable dcv_;
+  // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
+  std::mutex dmu_;  ///< one write-back at a time
+  /** One journal flush at a time, so chunks become durable in order. Not held
+   *  while items are stored: an fsync needs only this one. */
+  std::mutex jmu_;
+  std::mutex stop_mu_;  ///< stop_cv_'s mutex
+  std::condition_variable stop_cv_;  ///< end of a period, stop_, sync_asked_
+  std::atomic<bool> sync_asked_{false};  ///< wants a write-back now
   std::atomic<u64> durable_seq_{0};
-  std::atomic<bool> sync_asked_{false};
   std::atomic<bool> stop_{false};
-  std::thread thread_;
+  std::thread journal_thread_;
+  std::thread writeback_thread_;
+  std::atomic<u64> wb_items_{0};  ///< items the last write-back stored
+  std::atomic<u64> wb_ms_{0};     ///< how long it took
   bool mounted_ = false;
   /** Items whose memory version is newer than their blob. */
   std::unordered_set<u64> dirty_inodes_;
   std::unordered_set<BlockKey, BlockKeyHash> dirty_blocks_;
   /** Freed inodes whose blobs are not deleted yet (never reload them). */
   std::unordered_set<u64> freeing_;
-  /** The last durable superblock (under smu_; mu_ -> smu_, dmu_ -> smu_). */
+  /** The last durable superblock (under smu_). */
   std::mutex smu_;
   Super committed_;
   /** This mount followed an unclean stop (stray puts may exist). */

@@ -495,7 +495,8 @@ phase 2 lands, not off.
   max_sharer_entries: 65536    # blobs homed here that other nodes cache
   nospace_wait_ms: 250         # a put refused for room waits this long for
                                # earlier ranges to flush, then writes around
-  inval_timeout_ms: 30000      # stop waiting on a silent sharer
+  drop_wait_ms: 30000          # a node that doesn't confirm within this that
+                               # it dropped its copies makes the change fail
 ```
 
 On by default once phase 2 lands (it replaces the client deferred-put

@@ -51,6 +51,7 @@
 
 #include "clio_ctp/data_structures/serialization/global_serialize.h"
 #include <cerrno>
+#include <cstdio>
 #include <chrono>
 #include <climits>
 #include <filesystem>
@@ -1794,6 +1795,58 @@ clio::run::TaskResume Runtime::ListFederations(
   CLIO_TASK_BODY_END
 }
 
+namespace {
+/**
+ * The client library beside a module's runtime library: the build and the
+ * install put lib<name>_client next to lib<name>_runtime.
+ * @param runtime_lib absolute path of the runtime library
+ * @return the client library's path, or empty if there is none
+ */
+std::string ClientLibOf(const std::string &runtime_lib) {
+  namespace fs = std::filesystem;
+  static constexpr char kRuntimeSuffix[] = "_runtime";
+  const fs::path p(runtime_lib);
+  std::string stem = p.stem().string();
+  const size_t n = sizeof(kRuntimeSuffix) - 1;
+  if (stem.size() <= n || stem.compare(stem.size() - n, n, kRuntimeSuffix)) {
+    return std::string();
+  }
+  stem.replace(stem.size() - n, n, "_client");
+  const fs::path client = p.parent_path() / (stem + p.extension().string());
+  std::error_code ec;
+  return fs::exists(client, ec) ? client.string() : std::string();
+}
+}  // namespace
+
+clio::run::TaskResume Runtime::GetPoolModule(
+    clio::run::shared_ptr<GetPoolModuleTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  const std::string name = task->pool_name_.str();
+  unsigned major = 0, minor = 0;
+  char tail = 0;
+  clio::run::PoolId id =
+      std::sscanf(name.c_str(), "%u.%u%c", &major, &minor, &tail) == 2
+          ? clio::run::PoolId(major, minor)
+          : pool_manager->FindPoolByName(name);
+  const auto *info = id.IsNull() ? nullptr : pool_manager->GetPoolInfo(id);
+  if (info == nullptr || !info->is_active_) {
+    HLOG(kDebug, "Admin: GetPoolModule: no pool '{}'", name);
+    task->SetReturnCode(ENOENT);
+    CLIO_CO_RETURN;
+  }
+  const std::string lib =
+      ClientLibOf(CLIO_MODULE_MANAGER->GetChiModLibPath(info->chimod_name_));
+  task->found_pool_id_ = id;
+  task->chimod_name_ = clio::run::priv::string(CTP_MALLOC, info->chimod_name_);
+  task->client_lib_path_ = clio::run::priv::string(CTP_MALLOC, lib);
+  task->SetReturnCode(lib.empty() ? ENOENT : 0);
+  HLOG(kDebug, "Admin: GetPoolModule '{}' -> {} ({}) client '{}'", name,
+       id.ToString(), info->chimod_name_, lib);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::AddNode(clio::run::shared_ptr<AddNodeTask> &task) {
   CLIO_TASK_BODY_BEGIN
   HLOG(kInfo, "Admin: Executing AddNode for {}:{}", task->new_node_ip_.str(),
@@ -2030,6 +2083,17 @@ clio::run::TaskResume Runtime::QueryTaskProgress(
  * ScanSendMapTimeouts fail the tasks waiting on it instead of hanging.
  * @param node_id the probed node
  */
+bool Runtime::SilentPastProbeWindow(clio::run::u64 node_id) {
+  auto *ipc_manager = CLIO_IPC;
+  if (ipc_manager->GetNodeState(node_id) == clio::run::NodeState::kDead) {
+    return false;  // already held dead
+  }
+  const clio::run::u64 heard_ns = ipc_manager->NsSinceHeardFrom(node_id);
+  if (heard_ns == ~0ull) return false;  // never heard: nothing to judge
+  return heard_ns / 1e9 >= ProbeSilenceSec() &&
+         ipc_manager->NsSincePong(node_id) / 1e9 >= ProbeSilenceSec();
+}
+
 void Runtime::NoteProbeFailure(clio::run::u64 node_id) {
   auto *ipc_manager = CLIO_IPC;
   if (ipc_manager->NsSincePong(node_id) / 1e9 < ProbeSilenceSec()) {
@@ -2111,6 +2175,22 @@ void Runtime::ScanTaskProgress() {
   CLIO_IPC->GetRun2Run()->ReportOldRecvTasks();
 }
 
+/**
+ * Mark a federation dead and fail the tasks in flight to it.
+ * @param run2run The runtime's run-to-run IPC layer.
+ * @param fed_id The federation that stopped answering.
+ * @param silent_s How long it has been silent (s), for the log.
+ */
+static void DeclareFederationDead(clio::run::IpcManagerRun2Run *run2run,
+                                  clio::run::FederationId fed_id,
+                                  double silent_s) {
+  HLOG(kError,
+       "[Federation] federation {} has not answered a liveness probe for {} s",
+       fed_id, static_cast<clio::run::u32>(silent_s));
+  run2run->SetFederationDead(fed_id, true);
+  run2run->FailFederationInFlight(fed_id, clio::run::kFederationDeadRc);
+}
+
 void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
                               bool judge) {
   auto *ipc_manager = CLIO_IPC;
@@ -2127,6 +2207,17 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       // probes again.
       if (pp.future->GetReturnCode() == 0) {
         run2run->SetFederationDead(pp.fed_id, false);
+      } else if (judge && !run2run->IsFederationDead(pp.fed_id)) {
+        // A transport that reports a refused connection (plain sockets)
+        // fails each probe at once instead of leaving it pending, so no
+        // probe ever ages past the silence bound. The silence since the
+        // federation was last heard from is the verdict then (one never
+        // heard from is still coming up, not dead).
+        const clio::run::u64 heard_ns =
+            run2run->NsSinceFederationHeard(pp.fed_id);
+        if (heard_ns != ~clio::run::u64(0) && heard_ns / 1e9 >= silence_s) {
+          DeclareFederationDead(run2run, pp.fed_id, heard_ns / 1e9);
+        }
       }
       continue;
     }
@@ -2138,15 +2229,9 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       const double heard_s =
           run2run->NsSinceFederationHeard(pp.fed_id) / 1e9;
       if (silent_s >= silence_s && heard_s >= silence_s) {
-        HLOG(kError,
-             "[Federation] federation {} has not answered a liveness probe "
-             "for {} s",
-             pp.fed_id, static_cast<clio::run::u32>(silent_s));
-        run2run->SetFederationDead(pp.fed_id, true);
         // Also completes this probe (and any earlier one stuck in a queue
         // to the dead peer), so the next round can probe again.
-        run2run->FailFederationInFlight(pp.fed_id,
-                                        clio::run::kFederationDeadRc);
+        DeclareFederationDead(run2run, pp.fed_id, silent_s);
       }
     }
     if (keep != i) pending_fed_probes_[keep] = std::move(pp);
@@ -2265,6 +2350,20 @@ void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
         ipc_manager->SetAlive(pq.target_node_id);
         last_dead_reprobe_.erase(pq.target_node_id);
       }
+    } else if (judge && SilentPastProbeWindow(pq.target_node_id)) {
+      // A transport that fails a send to a dead peer at once (socket:
+      // connection refused) completes the probe with an error instead of
+      // leaving it unanswered, so the silent-probe rule above never fires
+      // and only kProbeFailuresToDeclareDead failures would, ~5 s later
+      // than under ZeroMQ. The same silence decides here.
+      HLOG(kError,
+           "[TaskProgress] node {} failed a liveness probe after {} s of "
+           "silence; marking it dead so the tasks waiting on it can fail",
+           pq.target_node_id,
+           static_cast<clio::run::u32>(
+               ipc_manager->NsSinceHeardFrom(pq.target_node_id) / 1e9));
+      probe_failures_.erase(pq.target_node_id);
+      ipc_manager->SetDead(pq.target_node_id);
     } else {
       NoteProbeFailure(pq.target_node_id);
     }
@@ -2292,6 +2391,13 @@ void Runtime::FireStuckProbes(clio::run::u32 interval_ms) {
   constexpr size_t kMaxNewProbesPerScan = 256;
   size_t fired = 0;
   for (const auto &sr : stuck) {
+    if (ipc_manager->ServesForeignProtocol(sr.target_node_id)) {
+      // It drops requests of this build, and its pongs would keep this one
+      // waiting for good.
+      run2run->HandleTaskProgressResult(sr.net_key, sr.replica_id,
+                                        /*gone=*/true, sr.gen);
+      continue;
+    }
     if (fired >= kMaxNewProbesPerScan) break;
     if (!probed.insert(key_of(static_cast<size_t>(sr.net_key), sr.replica_id))
              .second) {
@@ -2363,6 +2469,13 @@ void Runtime::FireIdleProbes() {
       last_dead_reprobe_[node] = now;
     } else {
       last_dead_reprobe_.erase(node);
+      // A probe to a node with another build fails at once: only pongs tell
+      // whether it is alive.
+      if (ipc_manager->ServesForeignProtocol(node) &&
+          (ipc_manager->NsSincePong(node) / 1e9 < ProbeSilenceSec() ||
+           awaiting_votes_.count(node) != 0)) {
+        continue;
+      }
       const clio::run::u64 heard_ns = ipc_manager->NsSinceHeardFrom(node);
       // A node we failed to send to recently is probed even while it is
       // heard from: one-way loss (it reaches us, we cannot reach it) never
@@ -2838,6 +2951,7 @@ bool AdminClusterStats(clio::run::u32 method, clio::run::TaskStat *stat) {
     case Method::kAnnounceShutdown:
     case Method::kRegisterGpuContainer:
     case Method::kQueryTaskProgress:
+    case Method::kGetPoolModule:
       *stat = cost::Metadata();  // one table/map update or lookup
       return true;
     case Method::kMigrateContainers:

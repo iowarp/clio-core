@@ -220,7 +220,10 @@ class Agent:
     os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
     return True
 
-  def op_fpread_hex(self, h, off, length):
+  def op_fpread_hex(self, h, off, length, uncached=False):
+    """pread; `uncached`: not from this node's kernel (its clean pages go)."""
+    if uncached:
+      os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
     return sr._pread_full(self.fds[h], length, off).hex()
 
   def op_fstat(self, h):
@@ -1396,6 +1399,10 @@ print(json.dumps({'bad': bad}))
     """Writers extend one file concurrently; return the verification."""
     return coherence.grow_writers(path, writers, chunk, nchunks, seed,
                                   pattern, procs)
+
+  def op_hole_model(self, dirpath, procs, rounds, seed):
+    import hole_model
+    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed)
 
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""

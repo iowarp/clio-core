@@ -413,6 +413,12 @@ bool RuntimeManager::ServerInit() {
   // Nothing before this point needs the control channel: it carries only
   // inter-node liveness pings.
   ipc_manager->StartControlChannel();
+  // Before any store is opened: a node with another build must not take part.
+  if (!ipc_manager->AgreeOnProtocol()) {
+    is_runtime_mode_ = false;
+    runtime_is_initializing_ = false;
+    return false;
+  }
 
   // Initialize work orchestrator before pool manager
   auto *work_orchestrator = CLIO_WORK_ORCHESTRATOR;

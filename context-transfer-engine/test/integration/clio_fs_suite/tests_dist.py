@@ -1214,3 +1214,202 @@ def t_job_shared_write(ctx):
     if r['nbad']:
       wrong.append((reader, as_node, r['nbad'], r['bad']))
   ctx.check(not wrong, f'records read back wrong: {wrong}')
+
+
+@test('xnode_truncate_fences_unpublished_end', 'dist', min_nodes=2)
+def t_trunc_fences_unpublished_end(ctx):
+  """Issue #1662. Node B writes a file and keeps it open (its end not yet
+  published at the home); node A truncates it; then B closes. A write whose
+  pwrite(2) returned before the truncate is ordered before it: the file must
+  keep the truncated size, with nothing past the cut (and a later extension
+  must read zeros there, not B's old bytes). A write B makes AFTER the
+  truncate -- sparse, past a hole -- must keep its growth and its data."""
+  import hashlib
+  from agent import pattern
+  a, b = 0, 1
+  big = 8 * MiB
+
+  def expect(i, p, want, what):
+    wsha = hashlib.sha256(want).hexdigest()
+
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      if r['sha256'] == wsha:
+        return True, None
+      return False, f'size {r["size"]} (want {len(want)})'
+    done, info, _ = ctx.eventually(f, timeout=VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads {info} or wrong bytes')
+
+  # Rounds 0/1: every byte of B's write predates the truncate (round 0
+  # lets B's pages land first; round 1 truncates while they may still be
+  # buffered on B). The cut is inside a page.
+  for rnd, settle in enumerate((2.0, 0.0)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=big, seed=3 + rnd, timeout=300)
+    time.sleep(settle)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'close', h=h)
+    want = pattern(3 + rnd, 0, keep)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == keep,
+                f'round {rnd}: node{i} sees size {st["size"]} after the '
+                f'truncate to {keep} and node{b}\'s close (regrown)')
+      expect(i, p, want, f'round {rnd} after close')
+    # Extend from A: the cut must read as zeros, not B's old bytes.
+    ext = 3 * MiB
+    h2 = ctx.ok(a, 'open', path=p, flags='w')
+    ctx.ok(a, 'fpwrite', h=h2, off=ext, length=1000, seed=9)
+    ctx.ok(a, 'close', h=h2)
+    want2 = want + bytes(ext - keep) + pattern(9, ext, 1000)
+    for i in (a, b):
+      expect(i, p, want2, f'round {rnd} after extending past the cut')
+
+  # Rounds 3/4: A cuts inside a page; then B writes a few bytes past the
+  # cut in that same page, and publishes them with fsync (3) or close (4).
+  # They were written after the truncate: they and the size stay.
+  for rnd, sync in ((3, True), (4, False)):
+    p = ctx.p(f'tf{rnd}')
+    keep = MiB + MiB // 2 + 123
+    off = keep + 77
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=7, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    ctx.ok(b, 'fpwrite', h=h, off=off, length=100, seed=8)
+    if sync:
+      ctx.ok(b, 'fsync', h=h)
+    else:
+      ctx.ok(b, 'close', h=h)
+    want = pattern(7, 0, keep) + bytes(off - keep) + pattern(8, off, 100)
+    for i in (a, b):
+      st = ctx.ok(i, 'stat', path=p)
+      ctx.check(st['size'] == off + 100,
+                f'round {rnd}: node{i} sees size {st["size"]}, want '
+                f'{off + 100} (bytes written after the truncate, inside its '
+                f'page, were dropped)')
+      expect(i, p, want, f'round {rnd}')
+    if sync:
+      ctx.ok(b, 'close', h=h)
+
+  # Round 2: B writes after the truncate, sparse (a hole, then data at
+  # 10 MiB): its growth and bytes stay.
+  p = ctx.p('tf2')
+  h = ctx.ok(b, 'open', path=p, flags='wc')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=5, timeout=300)
+  ctx.ok(a, 'truncate', path=p, size=1000)
+  far = 10 * MiB
+  ctx.ok(b, 'fpwrite', h=h, off=far, length=1000, seed=6)
+  ctx.ok(b, 'close', h=h)
+  want = pattern(5, 0, 1000) + bytes(far - 1000) + pattern(6, far, 1000)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == far + 1000,
+              f'round 2: node{i} sees size {st["size"]}, want {far + 1000} '
+              f'(a write after the truncate lost its growth)')
+    expect(i, p, want, 'round 2')
+
+
+@test('truncate_fails_when_writer_cannot_land', 'dist', min_nodes=2)
+def t_trunc_fails_when_writer_cannot_land(ctx):
+  """Issue #1662: before it cuts, a truncate has each node with a write
+  handle open on the file land the writes it buffered. A live node that
+  cannot (here held by a test hook) fails the truncate with EIO and leaves
+  the file as it was, since a page it lands later would survive the cut.
+  Once it can, the truncate succeeds."""
+  a, b = 0, 1
+  p = ctx.p('tfl')
+  size = 4 * MiB
+  ctx.ok(a, 'write_file', path=p, size=size, seed=11, fsync=True)
+  h = ctx.ok(b, 'open', path=p, flags='w')
+  ctx.ok(b, 'fpwrite', h=h, off=0, length=MiB, seed=12)
+  bh = ctx.hosts[b]
+  ctx.cl.hold_land(bh, True)
+  try:
+    t0 = time.time()
+    r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+    dt = time.time() - t0
+    ctx.metrics['failed_truncate_s'] = round(dt, 1)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'truncate while node{b} could not land its writes: want '
+              f'EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == size,
+              f'the failed truncate changed the size to {st["size"]}')
+  finally:
+    ctx.cl.hold_land(bh, False)
+  r = ctx.call(a, 'truncate', path=p, size=1000, timeout=180)
+  ctx.check(r['ok'], f'truncate after the hold was released: {r}')
+  ctx.ok(b, 'close', h=h)
+  for i in (a, b):
+    st = ctx.ok(i, 'stat', path=p)
+    ctx.check(st['size'] == 1000, f'node{i} sees size {st["size"]}, want 1000')
+
+
+@test('truncate_fence_probe_failure', 'dist', min_nodes=2)
+def t_trunc_fence_probe_failure(ctx):
+  """Issue #1662: a size raise published after another node's truncate is
+  checked against the pages that survived it. When those pages cannot be
+  probed (here a test hook), the raise must fail with EIO and leave the
+  size alone -- not report success with the written bytes cut off. While it
+  fails, every fsync reports it; once it can work, the next fsync succeeds.
+  A close that fails reports it too, and the writer's node then publishes
+  the size by itself: the other node sees the bytes with no further call."""
+  import hashlib
+  from agent import pattern
+  from suite import TestUnsupported
+  if ctx.cl.fs_backend != 'shm_hash':
+    raise TestUnsupported('only shm_hash publishes sizes after the write')
+  a, b = 0, 1
+  keep = MiB + MiB // 2 + 123
+  off = 5 * MiB
+  want = pattern(21, 0, keep) + bytes(off - keep) + pattern(22, off, 1000)
+  wsha = hashlib.sha256(want).hexdigest()
+
+  def arm(on):
+    for host in ctx.hosts:
+      ctx.cl.fail_probe(host, on)
+
+  def expect_eio(op, h, p, what):
+    r = ctx.call(b, op, h=h, timeout=180)
+    ctx.check(not r['ok'] and 'Errno 5' in str(r),
+              f'{what} while no page could be probed: want EIO, got {r}')
+    st = ctx.ok(a, 'stat', path=p)
+    ctx.check(st['size'] == keep, f'{what} failed but changed the size to '
+              f'{st["size"]}, want {keep}')
+
+  def expect_bytes(i, p, what):
+    def f():
+      r = ctx.ok(i, 'sha256', path=p, timeout=300)
+      return r['sha256'] == wsha, r['size']
+    done, size, _ = ctx.eventually(f, timeout=2 * VIS_TIMEOUT)
+    ctx.check(done, f'{what}: node{i} reads size {size} (want {len(want)}) '
+              f'or wrong bytes')
+
+  for closing in (False, True):
+    p = ctx.p(f'tpf{int(closing)}')
+    h = ctx.ok(b, 'open', path=p, flags='wc')
+    ctx.ok(b, 'fpwrite', h=h, off=0, length=4 * MiB, seed=21, timeout=300)
+    ctx.ok(a, 'truncate', path=p, size=keep)
+    arm(True)
+    try:
+      ctx.ok(b, 'fpwrite', h=h, off=off, length=1000, seed=22)
+      if closing:
+        expect_eio('close', h, p, 'close')
+      else:
+        expect_eio('fsync', h, p, 'the first fsync')
+        expect_eio('fsync', h, p, 'the second fsync')
+    finally:
+      arm(False)
+    if not closing:
+      ctx.ok(b, 'fsync', h=h, timeout=180)
+      st = ctx.ok(a, 'stat', path=p)
+      ctx.check(st['size'] == len(want), f'fsync succeeded but node{a} sees '
+                f'size {st["size"]}, want {len(want)}')
+    # After the failed close: node a first, with nothing done on node b.
+    for i in (a, b):
+      expect_bytes(i, p, 'after the failed close' if closing
+                   else 'after the retried fsync')
+    if not closing:
+      ctx.ok(b, 'close', h=h)

@@ -3,11 +3,11 @@ title: MPI-IO interceptor
 heading: Intercept <em>MPI-IO.</em>
 description: How to use the CLIO Core MPI-IO interceptor: build it against OpenMPI or MPICH, preload libclio_cte_mpiio.so ahead of libmpi, open clio:: files with MPI_File_open, and what collective, shared-pointer, nonblocking and file-view calls do.
 eyebrow: Docs · I/O adapters
-lede: The MPI-IO interceptor takes over <code>MPI_File_*</code> calls on <code>clio::</code> files and stores the data in the CLIO filesystem module. It is a drop-in for MPI codes that do independent or explicit-offset I/O. It is not a parallel I/O library: collective calls run as independent I/O on each rank.
+lede: The MPI-IO interceptor takes over <code>MPI_File_*</code> calls on <code>clio::</code> files and stores the data in a CLIO filesystem pool. It is a drop-in for MPI codes that do independent or explicit-offset I/O. It is not a parallel I/O library: collective calls run as independent I/O on each rank.
 facts: Library | libclio_cte_mpiio.so ; Build | CLIO_CTE_ENABLE_MPIIO_ADAPTER=ON CLIO_CORE_ENABLE_ELF=ON ; MPI | OpenMPI or MPICH ; Load | LD_PRELOAD, before libmpi ; Install | Source builds: Spack (+mpiio) or CMake
 -->
 <h2>How it works</h2>
-<p><code>MPI_File_open</code> on a filename with a <code>clio::</code> component opens the file in the <code>clio_cte_filesystem</code> module and returns an <code>MPI_File</code> that is an opaque token for that descriptor. Every later call on that handle is served by the interceptor and never reaches the MPI library. Other filenames go to the real MPI-IO. Each rank opens the file through its own descriptor; the communicator passed to <code>MPI_File_open</code> does not coordinate anything.</p>
+<p><code>MPI_File_open</code> on a filename with a <code>clio::</code> component opens the file in the filesystem pool (through GenericFs) and returns an <code>MPI_File</code> that is an opaque token for that descriptor. Every later call on that handle is served by the interceptor and never reaches the MPI library. Other filenames go to the real MPI-IO. Each rank opens the file through its own descriptor; the communicator passed to <code>MPI_File_open</code> does not coordinate anything.</p>
 
 <h2>1. Build it</h2>
 <pre data-label="shell">
@@ -22,7 +22,7 @@ $ ls build/bin/libclio_cte_mpiio.so
 <pre data-label="shell">
 $ build/bin/clio-run start &
 </pre>
-<p>Ranks attach to the runtime on their own node. Its configuration must compose a <code>clio_cte_filesystem</code> pool, as the default configuration does. For several nodes, start the runtime on each with a shared hostfile; see the <a href="/docs/runtime/index.html">Context Runtime docs</a>.</p>
+<p>Ranks attach to the runtime on their own node. Its configuration must compose a filesystem pool (<code>clio_cte_hash_fs</code>, or the pool named by <code>CLIO_FS_POOL</code>), as the default configuration does. For several nodes, start the runtime on each with a shared hostfile; see the <a href="/docs/runtime/index.html">Context Runtime docs</a>.</p>
 
 <h2>3. Run an MPI program under the interceptor</h2>
 <p>Each rank writes its own block at an explicit offset, syncs, and reads it back.</p>

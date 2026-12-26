@@ -220,4 +220,29 @@ TEST_CASE("a list of another store is not worked on", "[missed]") {
   REQUIRE(blobs == 3);  // b on two holders, c on one
 }
 
+TEST_CASE("a tag xattr of a lost store is settled by its next change",
+          "[missed]") {
+  const std::string log = FreshLog("lost_xattr");
+  MissedList l;
+  REQUIRE(l.Open(log, true, kStoreId));
+  l.Note(1, kTag, "a");
+  l.Note(1, kTag, "a", true);
+  MissedList other;
+  Reopen(log, &other, true, kStoreId + 1);
+  // Sending "this owner has none" would delete the last copy there is.
+  REQUIRE(other.Take(Any).empty());
+  REQUIRE(other.NumUnknown() == 2);
+  other.Settle(kTag, "a", true);
+  REQUIRE(other.NumUnknown() == 1);
+  REQUIRE(other.Unknown(kTag, "a"));  // the blob of that name is not
+  // After a restart as well.
+  MissedList again;
+  Reopen(log + ".crashed", &again, true, kStoreId + 1);
+  REQUIRE(again.NumUnknown() == 1);
+  const auto work = again.Take(Any);
+  REQUIRE(work.size() == 1);
+  REQUIRE(work[0].blobs_.size() == 1);
+  REQUIRE(work[0].blobs_[0].xattr_);
+}
+
 SIMPLE_TEST_MAIN()

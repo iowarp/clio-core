@@ -39,6 +39,9 @@
  *   - ns: every namespace operation, remounted between steps;
  *   - dir: a directory past several block splits, readdir by cookie;
  *   - evict: a tiny memory budget, thousands of files, all still reachable;
+ *   - holes: random writes by several threads into files that are one hole;
+ *     no written byte is ever answered as a hole, and a second mount of the
+ *     same name is refused;
  *   - kill: the daemon is SIGKILLed mid-workload; what it fsynced survives;
  *   - runtime kill: the runtime dies after an fsync; restarted with
  *     recovery, the fsynced state is there.
@@ -49,6 +52,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -57,6 +61,8 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -64,6 +70,7 @@
 #include <vector>
 
 #include "clio_cte/single_fs/fs.h"
+#include "clio_cte/single_fs/written_map.h"
 #include "clio_cte/shm_singlefs/data_cache.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -733,6 +740,75 @@ void PhaseSpanVerify() {
   f.Unmount();
 }
 
+// ---- phase: busy (fsyncs while a write-back runs) ----
+
+/** Create a file and fsync it; a failure ends the child process. */
+void MakeSynced(sfs::Fs &f, const std::string &name) {
+  const u64 ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+  CHK(ino != 0 && f.Fsync(ino) == 0);
+}
+
+/** Wait up to 20 s for `flag`. @return whether it came */
+bool Await(const std::atomic<bool> &flag) {
+  for (int i = 0; i < 4000 && !flag.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return flag.load();
+}
+
+/**
+ * An fsync returns while a write-back is still storing its items, and a chunk
+ * that is under way when the superblock is written is not skipped by replay.
+ * Then the daemon dies.
+ */
+void PhaseBusyWork() {
+  sfs::Fs *fp = nullptr;
+  std::atomic<bool> hold{false}, fsynced{false}, taken{false}, go_on{false};
+  std::thread during, late;
+  sfs::Options o = Opts();
+  o.flush_ms = o.writeback_ms = 3600 * 1000;
+  o.on_step = [&](sfs::Step step) {
+    if (!hold.load()) return;
+    if (step == sfs::Step::kWriteBackTaken) {
+      during = std::thread([&] {
+        MakeSynced(*fp, "during");
+        fsynced = true;
+      });
+      CHK(Await(fsynced));  // before this write-back stored anything
+      during.join();
+    } else if (step == sfs::Step::kWriteBackStored) {
+      late = std::thread([&] { MakeSynced(*fp, "late"); });
+      CHK(Await(taken));  // its chunk has a number, but is not stored
+    } else if (fsynced.load()) {
+      taken = true;
+      CHK(Await(go_on));
+    }
+  };
+  sfs::Fs f(o);
+  fp = &f;
+  CHK(MountFs(f) == 0);
+  MakeSynced(f, "before");
+  hold = true;
+  CHK(f.Checkpoint() == 0);
+  go_on = true;
+  late.join();
+  _exit(0);
+}
+
+/** Every file the busy phase fsynced is there. */
+void PhaseBusyVerify() {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  for (const char *name : {"before", "during", "late"}) {
+    sfs::Attr a;
+    if (Resolve(f, std::string("/") + name, &a) != 0) {
+      fprintf(stderr, "lost fsynced file %s\n", name);
+      CHK(false);
+    }
+  }
+  f.Unmount();
+}
+
 // ---- phase: gap (a chunk is missing with others behind it) ----
 
 /** Fsync files into several chunks, then lose a chunk in the middle. */
@@ -1361,6 +1437,148 @@ void PhaseBlank() {
   }
 }
 
+// ---- phase: holes (reads of ranges no write touched) ----
+
+constexpr u64 kHoleFile = 4u << 20;   ///< bytes of each file
+constexpr int kHoleThreads = 6;
+constexpr u64 kHoleRegion = 16u << 10;  ///< bytes one region lock covers
+
+/** One file under concurrent writers, and what it must read back as. */
+struct HoleFile {
+  u64 ino = 0;
+  std::vector<char> model = std::vector<char>(kHoleFile, 0);
+  std::vector<std::mutex> regions =
+      std::vector<std::mutex>(kHoleFile / kHoleRegion + 1);
+};
+
+/**
+ * Random unaligned writes and checked reads of one thread. Even `round`s:
+ * ranges inside strips only this thread writes (5000 bytes, so threads share
+ * 4 KiB blocks), with no lock. Odd ones: ranges anywhere, under region locks,
+ * so threads overwrite each other.
+ * @param f the namespace
+ * @param h the file
+ * @param t this thread
+ * @param round picks the mode and the random sequence
+ */
+void HoleWorker(sfs::Fs &f, HoleFile *h, int t, int round) {
+  constexpr u64 kStrip = 5000;
+  std::mt19937_64 rng(static_cast<u64>(round) * 1000 + t);
+  std::vector<char> buf;
+  for (int k = 0; k < 120; ++k) {
+    u64 off = rng() % kHoleFile;
+    u64 n = std::min(1 + rng() % 70000, kHoleFile - off);
+    if (round % 2 == 0) {
+      const u64 strips = kHoleFile / kStrip / kHoleThreads;
+      const u64 lo = rng() % kStrip;
+      off = (rng() % strips * kHoleThreads + t) * kStrip + lo;
+      n = 1 + rng() % (kStrip - lo);
+    }
+    std::vector<std::unique_lock<std::mutex>> held;
+    for (u64 r = off / kHoleRegion;
+         round % 2 == 1 && r <= (off + n - 1) / kHoleRegion; ++r) {
+      held.emplace_back(h->regions[r]);
+    }
+    buf.resize(n);
+    if (rng() % 2 == 0) {
+      for (char &c : buf) c = static_cast<char>(1 + rng() % 255);
+      std::copy(buf.begin(), buf.end(), h->model.begin() + off);
+      CHK(f.Write(h->ino, off, buf.data(), n) == static_cast<std::int64_t>(n));
+    } else {
+      CHK(f.Read(h->ino, off, n, buf.data()) == static_cast<std::int64_t>(n));
+      CHK(std::equal(buf.begin(), buf.end(), h->model.begin() + off));
+    }
+  }
+}
+
+/** Run every HoleWorker of a round, then compare the whole file. */
+void HoleRound(sfs::Fs &f, HoleFile *h, int round) {
+  std::vector<std::thread> ts;
+  for (int t = 0; t < kHoleThreads; ++t) {
+    ts.emplace_back([&f, h, t, round] { HoleWorker(f, h, t, round); });
+  }
+  for (auto &t : ts) t.join();
+  CHK(ReadAll(f, h->ino) == std::string(h->model.begin(), h->model.end()));
+}
+
+/** Set a file's size, and the model to match. */
+void HoleResize(sfs::Fs &f, HoleFile *h, u64 size) {
+  sfs::Attr in, out;
+  in.size = size;
+  CHK(f.SetAttr(h->ino, sfs::kSetSize, in, &out) == 0);
+  CHK(out.size == size);
+  std::fill(h->model.begin() + size, h->model.end(), 0);
+}
+
+/** Short reads at and past the end of a file that is all hole. */
+void HoleEofReads(sfs::Fs &f) {
+  const u64 ino = Make(f, sfs::kRootIno, "eof", sfs::kTypeFile);
+  CHK(f.Allocate(ino, 10000) == 0);
+  std::vector<char> b(20000, 'x');
+  const u64 before = f.UnwrittenReads();
+  CHK(f.Read(ino, 0, b.size(), b.data()) == 10000);
+  CHK(std::all_of(b.begin(), b.begin() + 10000, [](char c) { return !c; }));
+  CHK(b[10000] == 'x');
+  CHK(f.Read(ino, 9999, 100, b.data()) == 1);
+  CHK(f.UnwrittenReads() == before + 2);
+  CHK(f.Read(ino, 10000, 100, b.data()) == 0);
+  CHK(f.Read(ino, 99999, 1, b.data()) == 0);
+  // One written byte: only its own block goes to the store.
+  CHK(f.Write(ino, 5000, "Z", 1) == 1);
+  CHK(f.Read(ino, 4096, 1, b.data()) == 1 && b[0] == 0);
+  CHK(f.Read(ino, 0, 5001, b.data()) == 5001 && b[5000] == 'Z');
+  CHK(f.UnwrittenReads() == before + 2);
+  CHK(f.Read(ino, 0, 4096, b.data()) == 4096 && b[0] == 0);
+  CHK(f.UnwrittenReads() == before + 3);
+  CHK(f.Unlink(sfs::kRootIno, "eof") == 0);
+}
+
+void PhaseHoles() {
+  HoleFile kept;
+  {
+    sfs::Fs f(Opts(256u << 10));
+    CHK(MountFs(f) == 0);
+    HoleEofReads(f);
+    for (int i = 0; i < 12; ++i) {
+      HoleFile h;
+      const std::string name = "h" + std::to_string(i);
+      h.ino = Make(f, sfs::kRootIno, name, sfs::kTypeFile);
+      CHK(h.ino != 0 && f.Open(h.ino, O_RDWR) == 0);
+      HoleResize(f, &h, kHoleFile);
+      HoleRound(f, &h, i);
+      HoleResize(f, &h, i % 3 == 0 ? 0 : 1 + i * 333333);  // cut, regrow
+      CHK(f.Allocate(h.ino, kHoleFile) == 0);
+      CHK(f.Checkpoint() == 0);  // evict down to the budget
+      HoleRound(f, &h, i + 100);
+      f.Release(h.ino);
+      if (i == 11) {
+        std::swap(kept, h);
+      } else {
+        CHK(f.Unlink(sfs::kRootIno, name) == 0);
+      }
+    }
+    fprintf(stderr, "holes: %llu reads answered without the store\n",
+            static_cast<unsigned long long>(f.UnwrittenReads()));
+    CHK(f.UnwrittenReads() > 100);
+    // A second daemon would write behind this one's back: refused.
+    sfs::Fs other(Opts());
+#ifdef __linux__
+    CHK(MountFs(other) == EBUSY);
+#endif
+    f.Unmount();
+  }
+  // Another mount wrote this file: nothing is known about its holes.
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  CHK(ReadAll(f, kept.ino) ==
+      std::string(kept.model.begin(), kept.model.end()));
+  HoleResize(f, &kept, 0);
+  HoleResize(f, &kept, kHoleFile);
+  HoleRound(f, &kept, 200);
+  CHK(f.UnwrittenReads() == 0);
+  f.Unmount();
+}
+
 // ---- phase: kill (the daemon dies mid-workload) ----
 
 /**
@@ -1876,6 +2094,10 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseSpanWork();
   } else if (phase == "span_verify") {
     PhaseSpanVerify();
+  } else if (phase == "busy_work") {
+    PhaseBusyWork();
+  } else if (phase == "busy_verify") {
+    PhaseBusyVerify();
   } else if (phase == "gap_work") {
     PhaseGapWork();
   } else if (phase == "gap_verify") {
@@ -1890,6 +2112,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseSuper();
   } else if (phase == "blank") {
     PhaseBlank();
+  } else if (phase == "holes") {
+    PhaseHoles();
   } else if (phase == "kill_work") {
     PhaseKillWork();
   } else if (phase == "kill_verify") {
@@ -1943,6 +2167,57 @@ TEST_CASE("single_fs: a tiny cache budget evicts and reloads", "[single_fs]") {
   RunPhases({"evict"});
 }
 
+TEST_CASE("single_fs: a written range is never read as a hole",
+          "[single_fs]") {
+  RunPhases({"holes"});
+}
+
+TEST_CASE("single_fs: the written map against a byte model", "[single_fs]") {
+  // Small limits, so files overflow and the whole map resets now and then.
+  sfs::WrittenMap map(/*max_file_pages=*/6, /*max_pages=*/12);
+  std::mt19937_64 rng(7);
+  constexpr u64 kBytes = 9 * sfs::kPageSize;
+  u64 next = 100;
+  map.Reset(next);
+  std::map<u64, std::vector<std::pair<u64, u64>>> puts;
+  size_t hits = 0;
+  for (int i = 0; i < 20000; ++i) {
+    if (i % 50 == 0) {
+      puts[next++];
+      if (puts.size() > 5) {
+        const u64 gone = std::next(puts.begin(), rng() % 4)->first;
+        puts.erase(gone);
+        map.Drop(gone);
+      }
+    }
+    const u64 ino = std::next(puts.begin(), rng() % puts.size())->first;
+    const u64 off = rng() % kBytes;
+    const u64 n = 1 + rng() % (rng() % 2 == 0 ? 5000 : 2 * sfs::kPageSize);
+    auto overlaps = [&](u64 lo, u64 hi) {
+      return std::any_of(puts[ino].begin(), puts[ino].end(), [&](auto &p) {
+        return p.first < hi && lo < p.second;
+      });
+    };
+    if (map.Unwritten(ino, off, n)) {
+      ++hits;
+      REQUIRE(!overlaps(off, off + n));
+    }
+    if (rng() % 4 == 0) {
+      std::vector<u64> first;
+      map.Mark(ino, off, n, next, &first);
+      for (const u64 p : first) {
+        REQUIRE(!overlaps(p * sfs::kPageSize, (p + 1) * sfs::kPageSize));
+      }
+      puts[ino].push_back({off, off + n});
+      REQUIRE(!map.Unwritten(ino, off + n / 2, 1));
+    }
+    REQUIRE(map.Pages() <= 12);
+    REQUIRE(!map.Unwritten(99, off, n));  // older than this mount
+  }
+  INFO("unwritten answers " << hits);
+  REQUIRE(hits > 500);
+}
+
 TEST_CASE("single_fs: a daemon killed after a truncate loses no fsynced data",
           "[single_fs][crash]") {
   RunPhases({"cut_work", "cut_verify"});
@@ -1981,6 +2256,11 @@ TEST_CASE("single_fs: freed space counts as free before the next commit",
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
   RunPhases({"span_work", "span_verify"});
+}
+
+TEST_CASE("single_fs: fsync does not wait for a write-back",
+          "[single_fs][crash]") {
+  RunPhases({"busy_work", "busy_verify"});
 }
 
 TEST_CASE("single_fs: a journal with a gap is not mounted",

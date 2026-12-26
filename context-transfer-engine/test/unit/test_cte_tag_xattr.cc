@@ -130,6 +130,24 @@ clio::run::u32 Del(const TagId &tag, const std::string &key,
   return f->GetReturnCode();
 }
 
+/** The owner's catch-up of one key at a replica; returns the return code. */
+clio::run::u32 CatchUp(const TagId &tag, const std::string &key,
+                       const std::string &value, bool absent = false) {
+  auto f = CLIO_CTE_CLIENT->AsyncTagXattr(
+      tag, clio::cte::core::kTagXattrCatchUp,
+      absent ? clio::cte::core::kTagXattrAbsent : 0u, key, value);
+  f.Wait();
+  return f->GetReturnCode();
+}
+
+/** Whether Get says that a stand-in changed the key here. */
+bool Marked(const TagId &tag, const std::string &key) {
+  auto f = CLIO_CTE_CLIENT->AsyncTagGetXattr(tag, key);
+  f.Wait();
+  REQUIRE(f->GetReturnCode() == 0);
+  return !f->keys_.empty();
+}
+
 /** List one page of keys after `cursor`; *more says if any remain. */
 std::vector<std::string> List(const TagId &tag, const std::string &cursor,
                               clio::run::u32 max_keys, bool *more) {
@@ -303,6 +321,21 @@ TEST_CASE("TagXattr - the mark of a deleted tag stays", "[cte][tag_xattr]") {
   REQUIRE(Get(tag, clio::cte::core::kTagGoneKey, &v));
   REQUIRE(v == "birth");
   REQUIRE(size_rc() == clio::cte::core::kBlobGoneRc);
+  // A blob that outlived the delete is not listed as the tag's (#1800).
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(16);
+  std::memset(buf.ptr_, 1, 16);
+  auto put = cte->AsyncPutBlob(tag, "late", 0, 16,
+                               buf.shm_.template Cast<void>(), 1.0f);
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  ipc->FreeBuffer(buf);
+  auto list = cte->AsyncGetContainedBlobs(tag, clio::run::PoolQuery::Local());
+  list.Wait();
+  REQUIRE(list->GetReturnCode() == 1);
+  REQUIRE(list->blob_names_.empty());
+  auto db = cte->AsyncDelBlob(tag, "late");
+  db.Wait();
   REQUIRE(Del(tag, clio::cte::core::kTagGoneKey) == 0);
   REQUIRE(size_rc() == 1);
 }
@@ -335,6 +368,75 @@ TEST_CASE("TagXattr - deleting one tag leaves another's section",
   REQUIRE(Get(kept, "~i", &v));
   REQUIRE(v == "record");
   REQUIRE_FALSE(Get(child, "~i", &v));
+}
+
+TEST_CASE("TagXattr - a catch-up brings a replica up to date",
+          "[cte][tag_xattr]") {
+  Fixture();
+  const TagId tag{7001, 21};
+  std::string v;
+  REQUIRE(CatchUp(tag, "k", "new") == 0);  // missed the creation
+  REQUIRE(Get(tag, "k", &v));
+  REQUIRE(v == "new");
+  REQUIRE(CatchUp(tag, "k", "newer") == 0);
+  REQUIRE(Get(tag, "k", &v));
+  REQUIRE(v == "newer");
+  REQUIRE(CatchUp(tag, "k", "", true) == 0);  // missed the removal
+  REQUIRE_FALSE(Get(tag, "k", &v));
+  REQUIRE(Set(tag, "a", "1") == 0);
+  REQUIRE(Set(tag, "b", "2") == 0);
+  REQUIRE(CatchUp(tag, "", "", true) == 0);  // missed the removal of all
+  REQUIRE_FALSE(Get(tag, "a", &v));
+  REQUIRE_FALSE(Get(tag, "b", &v));
+  REQUIRE(CatchUp(tag, "", "x") == clio::cte::core::kTagXattrBadOpRc);
+}
+
+TEST_CASE("TagXattr - a catch-up never replaces a stand-in's change",
+          "[cte][tag_xattr]") {
+  Fixture();
+  using clio::cte::core::kTagXattrChangedHereRc;
+  using clio::cte::core::kTagXattrCopy;
+  using clio::cte::core::kTagXattrStandIn;
+  const TagId tag{7001, 22};
+  std::string v;
+  REQUIRE(Set(tag, "k", "old", kTagXattrCopy) == 0);
+  REQUIRE_FALSE(Marked(tag, "k"));
+  REQUIRE(Set(tag, "k", "mine", kTagXattrStandIn) == 0);
+  REQUIRE(Marked(tag, "k"));
+  REQUIRE(CatchUp(tag, "k", "owner") == kTagXattrChangedHereRc);
+  REQUIRE(CatchUp(tag, "k", "", true) == kTagXattrChangedHereRc);
+  REQUIRE(CatchUp(tag, "", "", true) == kTagXattrChangedHereRc);
+  REQUIRE(Get(tag, "k", &v));
+  REQUIRE(v == "mine");
+  REQUIRE(CatchUp(tag, "other", "x") == 0);  // that one was not changed here
+  bool more = false;
+  REQUIRE(List(tag, "", 0, &more).size() == 2);  // the mark is not listed
+  // The owner has decided: its value ends the mark.
+  REQUIRE(Set(tag, "k", "decided", kTagXattrCopy) == 0);
+  REQUIRE_FALSE(Marked(tag, "k"));
+  REQUIRE(CatchUp(tag, "k", "later") == 0);
+  REQUIRE(Get(tag, "k", &v));
+  REQUIRE(v == "later");
+}
+
+TEST_CASE("TagXattr - a stand-in's removal is not undone",
+          "[cte][tag_xattr]") {
+  Fixture();
+  using clio::cte::core::kTagXattrChangedHereRc;
+  using clio::cte::core::kTagXattrCopy;
+  using clio::cte::core::kTagXattrStandIn;
+  const TagId tag{7001, 23};
+  std::string v;
+  REQUIRE(Set(tag, "k", "old", kTagXattrCopy) == 0);
+  REQUIRE(Del(tag, "", kTagXattrStandIn) == 0);
+  REQUIRE_FALSE(Get(tag, "k", &v));
+  REQUIRE(Marked(tag, "k"));
+  REQUIRE(CatchUp(tag, "k", "old") == kTagXattrChangedHereRc);
+  REQUIRE_FALSE(Get(tag, "k", &v));
+  REQUIRE(Del(tag, "", kTagXattrCopy) == 0);
+  REQUIRE_FALSE(Marked(tag, "k"));
+  REQUIRE(Set(tag, std::string("\x01standin.k"), "x") ==
+          clio::cte::core::kTagXattrBadOpRc);
 }
 
 SIMPLE_TEST_MAIN()

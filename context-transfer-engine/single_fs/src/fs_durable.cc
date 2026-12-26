@@ -42,7 +42,8 @@
  *     exactly the records up to the chunk's last seq S. Chunk synced, items
  *     written to their other slot (on a full store in place of the current
  *     one, copy on write: see ItemWriter) and synced, then the superblock's
- *     W = S synced; only then are chunks <= S deleted;
+ *     W = S synced; only then are chunks <= S deleted. Journal flushes go on
+ *     while the items are written: their records are after S, in later chunks;
  *   - Mount: the newest valid superblock, then the journal's records after
  *     W, in sequence order, applied to the items (an item's seq makes the
  *     apply skip records its blob already has).
@@ -56,9 +57,7 @@
 #include <cerrno>
 #include <unordered_set>
 
-#ifndef _WIN32
-#include <unistd.h>
-#endif
+#include <clio_ctp/introspect/system_info.h>
 
 #include <clio_ctp/util/logging.h>
 
@@ -137,13 +136,8 @@ int Fs::Format() {
   root.attr.type = kTypeDir;
   root.attr.mode = 0755;
   // The root belongs to whoever formats the filesystem (the daemon's user).
-#ifdef _WIN32
-  root.attr.uid = 0;  // Windows has no POSIX ids; WinFsp maps 0 to the owner
-  root.attr.gid = 0;
-#else
-  root.attr.uid = static_cast<u32>(geteuid());
-  root.attr.gid = static_cast<u32>(getegid());
-#endif
+  root.attr.uid = static_cast<u32>(CTP_SYSTEM_INFO->uid_);
+  root.attr.gid = static_cast<u32>(CTP_SYSTEM_INFO->gid_);
   root.attr.nlink = 2;
   root.attr.atime = root.attr.mtime = root.attr.ctime = NowNs();
   int rc = store_.WriteInode(root, 0);
@@ -222,7 +216,7 @@ int Fs::CheckLayout() {
     if (opt_.convert_old) return 0;
     HLOG(kError, "single_fs {}: not mounting: converting this store to the "
          "current layout was begun and not finished. Set "
-         "CLIO_SINGLE_FS_CONVERT=1 to finish it. Nothing was changed",
+         "convert_old: true to finish it. Nothing was changed",
          opt_.name);
     return EPROTO;
   }
@@ -236,7 +230,7 @@ int Fs::CheckLayout() {
   if (committed_.layout < kLayoutSharedData && !opt_.convert_old) {
     HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
          "with one data tag per file (layout {}); this version keeps file data "
-         "in one shared tag. Either set CLIO_SINGLE_FS_CONVERT=1 to convert "
+         "in one shared tag. Either set convert_old: true to convert "
          "the store at the next mount: there is no way back, the older version "
          "can never use it again. Or copy the files out with the older "
          "version. Nothing was changed", opt_.name, committed_.layout);
@@ -245,8 +239,31 @@ int Fs::CheckLayout() {
   return 0;
 }
 
+int Fs::TakeMountLock() {
+  // Not the pool: a cache pool and the core under it are one filesystem.
+  const std::string key =
+      std::to_string(CLIO_CONFIG_MANAGER->GetPort()) + "." + opt_.name;
+  const int rc = mount_lock_.Acquire(key, kMountLockWaitMs);
+  if (rc == ENOTSUP) return 0;  // reads of holes then go to the store
+  if (rc != 0) {
+    HLOG(kError, "single_fs {}: not mounted: {}", opt_.name,
+         rc == EBUSY ? "another pool or runtime on this node has this name "
+                       "mounted (the compose key fs_name picks another)"
+                     : std::strerror(rc));
+  }
+  return rc;
+}
+
 int Fs::Mount() {
   if (mounted_) return 0;
+  int rc = TakeMountLock();
+  if (rc != 0) return rc;
+  rc = MountHeld();
+  if (rc != 0) mount_lock_.Release();
+  return rc;
+}
+
+int Fs::MountHeld() {
   int rc = store_.Open();
   if (rc != 0) {
     HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
@@ -303,14 +320,13 @@ int Fs::Mount() {
   }
   {
     std::lock_guard<NsMutex> g(mu_);
-    fresh_floor_ = next_ino_;  // every id from here on is this mount's
-    put_pages_.clear();
-    untracked_pages_.clear();
+    written_.Reset(next_ino_);  // every id from here on is this mount's
   }
   (void)store_.CheckRoom(store_.Admitted());  // for the first creates
   stop_ = false;
   reaper_stop_ = false;
-  thread_ = std::thread([this] { Loop(); });
+  journal_thread_ = std::thread([this] { JournalLoop(); });
+  writeback_thread_ = std::thread([this] { WriteBackLoop(); });
   reaper_ = std::thread([this] { ReapLoop(); });
   mounted_ = true;
   return 0;
@@ -342,7 +358,7 @@ int Fs::Recover() {
          "failed: {} (writes of a dead mount, nobody left to report to)",
          opt_.name, src);
   }
-  std::lock_guard<std::mutex> dg(dmu_);
+  std::lock_guard<std::mutex> jg(jmu_);
   return FlushJournal();
 }
 
@@ -483,6 +499,7 @@ int Fs::FlushJournal() {
     std::lock_guard<NsMutex> g(mu_);
     if (!TakeJournalLocked(&c)) return 0;
   }
+  AtStep(Step::kJournalTaken);
   return CommitChunk(c);
 }
 
@@ -562,7 +579,7 @@ int Fs::CommitChunk(const Chunk &c) {
   }
   // Not durable: these records go back in front, and the next try rewrites
   // the same chunk number (a torn copy there must not end the journal before
-  // a later chunk). No other take came between: dmu_ is held.
+  // a later chunk). No other take came between: jmu_ is held.
   std::string rest;
   for (size_t i = done; i < pieces.size(); ++i) rest += pieces[i].c.payload;
   jbuf_.insert(0, rest);
@@ -699,7 +716,7 @@ int Fs::AdmitData(u64 bytes) {
   if (store_.RoomLow()) {
     std::lock_guard<NsMutex> g(mu_);
     sync_asked_ = true;
-    dcv_.notify_one();
+    stop_cv_.notify_all();
   }
   return 0;
 }
@@ -753,7 +770,7 @@ bool Fs::MakeRoom(u64 need) {
 
 int Fs::WaitDurable(u64 seq) {
   if (durable_seq_.load() >= seq) return 0;
-  std::lock_guard<std::mutex> dg(dmu_);
+  std::lock_guard<std::mutex> jg(jmu_);
   if (durable_seq_.load() >= seq) return 0;  // a concurrent flush covered it
   return FlushJournal();
 }
@@ -820,6 +837,18 @@ class ItemWriter {
 
 }  // namespace
 
+void Fs::ReleaseFreesLocked(u64 s_seq) {
+  auto keep = pending_frees_.begin();
+  for (auto &pf : pending_frees_) {
+    if (pf.seq <= s_seq) {
+      reap_queue_.push_back(std::move(pf));
+    } else {
+      *keep++ = std::move(pf);
+    }
+  }
+  pending_frees_.erase(keep, pending_frees_.end());
+}
+
 int Fs::WriteBack() {
   writing_back_ = true;
   const int rc = WriteBackHeld();
@@ -828,13 +857,18 @@ int Fs::WriteBack() {
 }
 
 int Fs::WriteBackHeld() {
-  // Caller holds dmu_. Capture the chunk and the dirty items atomically.
+  // Caller holds dmu_. Capture the chunk and the dirty items atomically. With
+  // jmu_ held no other flush is under way, so S covers every record the items
+  // hold, and every later record goes to chunk first_chunk or after it.
   constexpr size_t kRecount = 16384;  // inodes between two CheckRoom calls
+  const auto start = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> jg(jmu_);
   std::vector<Snap<u64, InodeRec>> inodes;
   std::vector<Snap<BlockKey, DirBlockRec>> blocks;
   std::vector<u64> orphans;
   std::vector<u64> frees;
   u64 s_seq = 0;
+  u64 first_chunk = 0;  // where replay after W = S starts
   Chunk chunk;
   bool have_chunk = false;
   u64 admitted = 0;
@@ -867,6 +901,16 @@ int Fs::WriteBackHeld() {
   }
   int rc = have_chunk ? CommitChunk(chunk) : 0;
   if (rc != 0) return rc;
+  {
+    // A full store takes the chunk in pieces, so only now is the number of
+    // the next one known.
+    std::lock_guard<NsMutex> g(mu_);
+    first_chunk = next_chunk_;
+  }
+  // S is durable: from here the journal goes on (ticks and fsyncs) while the
+  // items are stored, which can take seconds.
+  jg.unlock();
+  AtStep(Step::kWriteBackTaken);
   const u64 generation = Store::Generation();
   ItemWriter writer(&store_);
   for (size_t i = 0; i < inodes.size() && rc == 0; ++i) {
@@ -885,17 +929,7 @@ int Fs::WriteBackHeld() {
   // A runtime replaced in between may have lost these puts.
   if (rc == 0 && Store::Generation() != generation) rc = EIO;
   if (rc != 0) return rc;  // items stay dirty; W does not move
-  u64 first_chunk = 0;
-  {
-    std::lock_guard<NsMutex> g(mu_);
-    first_chunk = next_chunk_;
-    for (const auto &c : chunks_) {
-      if (c.second > s_seq) {
-        first_chunk = c.first;
-        break;
-      }
-    }
-  }
+  AtStep(Step::kWriteBackStored);
   rc = CommitSuper([&](Super *s) {
     s->written_back = s_seq;
     s->first_chunk = first_chunk;
@@ -926,26 +960,20 @@ int Fs::WriteBackHeld() {
       covered.push_back(chunks_.front().first);
       chunks_.erase(chunks_.begin());
     }
-    // Frees at or before S go to the reaper: this write-back was the last
-    // that could hold their items (a later snapshot no longer has them).
-    auto keep = pending_frees_.begin();
-    for (auto &pf : pending_frees_) {
-      if (pf.seq <= s_seq) {
-        reap_queue_.push_back(std::move(pf));
-      } else {
-        *keep++ = std::move(pf);
-      }
-    }
-    pending_frees_.erase(keep, pending_frees_.end());
+    ReleaseFreesLocked(s_seq);
   }
   rcv_.notify_one();
   for (const u64 no : covered) store_.DeleteChunk(no);
+  wb_items_ = inodes.size() + blocks.size();
+  wb_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start).count();
   return 0;
 }
 
 void Fs::LogStats() {
   size_t inodes = 0, blocks = 0, dirty = 0, orphans = 0, pending = 0,
-         queued = 0, freeing = 0;
+         queued = 0, freeing = 0, tracked = 0;
+  u64 written_back = 0;
   {
     std::lock_guard<NsMutex> g(mu_);
     inodes = inodes_.size();
@@ -955,37 +983,56 @@ void Fs::LogStats() {
     pending = pending_frees_.size();
     queued = reap_queue_.size();
     freeing = freeing_.size();
+    written_back = written_back_;
+    tracked = written_.Pages();
   }
   HLOG(kWarning,
        "single_fs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
        "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
-       "(errors {}); W {} durable {}",
+       "(errors {}); W {} durable {}; last write-back {} items in {} ms; "
+       "unwritten reads {} pages tracked {}",
        opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
        pending, queued, freeing, reaped_.load(), reap_errors_.load(),
-       written_back_, durable_seq_.load());
+       written_back, durable_seq_.load(), wb_items_.load(), wb_ms_.load(),
+       unwritten_reads_.load(), tracked);
 }
 
-void Fs::Loop() {
-  auto last_wb = std::chrono::steady_clock::now();
-  auto last_stats = last_wb;
-  while (!stop_.load()) {
+bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
+  std::unique_lock<std::mutex> lk(stop_mu_);
+  stop_cv_.wait_for(lk, std::chrono::milliseconds(opt_.flush_ms), [&] {
+    return stop_.load() || (asked != nullptr && asked->load());
+  });
+  return !stop_.load();
+}
+
+void Fs::JournalLoop() {
+  auto last_stats = std::chrono::steady_clock::now();
+  while (WaitPeriod()) {
+    ReserveInosAhead();
     {
-      std::unique_lock<std::mutex> lk(dmu_);
-      dcv_.wait_for(lk, std::chrono::milliseconds(opt_.flush_ms),
-                    [this] { return stop_.load() || sync_asked_.load(); });
-      if (stop_.load()) break;
-      ReserveInosAhead();
-      const auto now = std::chrono::steady_clock::now();
-      const bool over = cached_bytes_.load() > opt_.cache_bytes;
-      if (over || sync_asked_.load() ||
-          now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
-        sync_asked_ = false;
-        last_wb = now;
-        // A new count while creates go on: MakeRoom would make them wait.
-        if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
-      } else {
-        (void)FlushJournal();
-      }
+      std::lock_guard<std::mutex> jg(jmu_);
+      (void)FlushJournal();
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (opt_.stats_s > 0 &&
+        now - last_stats >= std::chrono::seconds(opt_.stats_s)) {
+      last_stats = now;
+      LogStats();
+    }
+  }
+}
+
+void Fs::WriteBackLoop() {
+  auto last_wb = std::chrono::steady_clock::now();
+  while (WaitPeriod(&sync_asked_)) {
+    const auto now = std::chrono::steady_clock::now();
+    if (cached_bytes_.load() > opt_.cache_bytes || sync_asked_.load() ||
+        now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
+      sync_asked_ = false;
+      last_wb = now;
+      std::lock_guard<std::mutex> dg(dmu_);
+      // A new count while creates go on: MakeRoom would make them wait.
+      if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
     }
     if (cached_bytes_.load() > opt_.cache_bytes) {
       // Files with unsynced data cannot leave (EvictableLocked): sync them
@@ -994,12 +1041,6 @@ void Fs::Loop() {
       if (ops > data_synced_.load()) (void)SyncAllData(ops, false);
       std::lock_guard<NsMutex> g(mu_);
       EvictLocked();
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (opt_.stats_s > 0 &&
-        now - last_stats >= std::chrono::seconds(opt_.stats_s)) {
-      last_stats = now;
-      LogStats();
     }
   }
 }
@@ -1017,9 +1058,13 @@ int Fs::Checkpoint() {
 
 void Fs::Unmount() {
   if (!mounted_) return;
-  stop_ = true;
-  dcv_.notify_all();
-  if (thread_.joinable()) thread_.join();
+  {
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    stop_ = true;
+  }
+  stop_cv_.notify_all();
+  if (journal_thread_.joinable()) journal_thread_.join();
+  if (writeback_thread_.joinable()) writeback_thread_.join();
   FreeOrphans();  // the kernel holds no reference after unmount
   std::lock_guard<std::mutex> dg(dmu_);
   int rc = WriteBack();  // queues every free for the reaper
@@ -1043,6 +1088,7 @@ void Fs::Unmount() {
     }
   }
   mounted_ = false;
+  mount_lock_.Release();
 }
 
 }  // namespace clio::cte::single_fs

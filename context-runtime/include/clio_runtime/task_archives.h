@@ -46,6 +46,7 @@
 // Include Lightbeam for networking
 #include <clio_ctp/lightbeam/lightbeam.h>
 
+#include "clio_runtime/protocol.h"
 #include "clio_runtime/types.h"
 
 namespace clio::run {
@@ -91,6 +92,9 @@ struct TaskInfo {
  */
 class NetTaskArchive : public ctp::lbm::LbmMeta<> {
 public:
+  /** First on the wire, before anything whose layout a build could change: a
+   *  receiver on another number reads no further (see ForeignProtocol). */
+  u64 protocol_mark_ = ProtocolMark();
   std::vector<TaskInfo> task_infos_; /**< Task metadata for each serialized task */
   MsgType msg_type_;                 /**< Message type: kSerializeIn, kSerializeOut, or kHeartbeat */
   /**
@@ -137,6 +141,13 @@ public:
   std::string fed_ret_addr_;
 
   /**
+   * On an answer (kSerializeOut): nonzero if the request was not run, because
+   * its pool never appeared on the receiver. The caller's task gets this
+   * return code; the message carries no outputs (#1760).
+   */
+  u32 refused_rc_ = 0;
+
+  /**
    * Default constructor
    */
   NetTaskArchive() : msg_type_(MsgType::kSerializeIn) {}
@@ -157,6 +168,7 @@ public:
    */
   NetTaskArchive(NetTaskArchive &&other) noexcept
       : ctp::lbm::LbmMeta<>(std::move(other)),
+        protocol_mark_(other.protocol_mark_),
         task_infos_(std::move(other.task_infos_)),
         msg_type_(other.msg_type_),
         client_port_(other.client_port_),
@@ -166,7 +178,8 @@ public:
         sender_node_(other.sender_node_),
         sender_inc_(other.sender_inc_),
         federated_(other.federated_),
-        fed_ret_addr_(std::move(other.fed_ret_addr_)) {}
+        fed_ret_addr_(std::move(other.fed_ret_addr_)),
+        refused_rc_(other.refused_rc_) {}
 
   /**
    * Move assignment operator
@@ -174,6 +187,7 @@ public:
   NetTaskArchive &operator=(NetTaskArchive &&other) noexcept {
     if (this != &other) {
       ctp::lbm::LbmMeta<>::operator=(std::move(other));
+      protocol_mark_ = other.protocol_mark_;
       task_infos_ = std::move(other.task_infos_);
       msg_type_ = other.msg_type_;
       client_port_ = other.client_port_;
@@ -184,6 +198,7 @@ public:
       sender_inc_ = other.sender_inc_;
       federated_ = other.federated_;
       fed_ret_addr_ = std::move(other.fed_ret_addr_);
+      refused_rc_ = other.refused_rc_;
     }
     return *this;
   }
@@ -199,6 +214,11 @@ public:
    * @return Reference to the vector of TaskInfo
    */
   const std::vector<TaskInfo> &GetTaskInfos() const { return task_infos_; }
+
+  /** @return whether a build on another protocol number sent this message.
+   *          Nothing was read from it but the number and, unless the build is
+   *          from before the number, client_port_: drop it. */
+  bool ForeignProtocol() const { return protocol_mark_ != ProtocolMark(); }
 
   /**
    * Get message type
@@ -322,9 +342,11 @@ public:
 
   template <typename Ar>
   void serialize(Ar &ar) {
+    ar(protocol_mark_, client_port_);  // never change these two
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
+    ar(task_infos_, msg_type_, sender_node_, sender_inc_,
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_,
+       refused_rc_);
     serializer_.Finalize();
     ar(buffer_);
   }
@@ -487,9 +509,18 @@ public:
 
   template <typename Ar>
   void serialize(Ar &ar) {
+    ar(protocol_mark_);
+    if (ProtocolOf(protocol_mark_) != 0) ar(client_port_);
+    if (ForeignProtocol()) {
+#if !CTP_IS_GPU
+      client_info_.cut_ = true;  // the transport discards the rest
+#endif
+      return;
+    }
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
+    ar(task_infos_, msg_type_, sender_node_, sender_inc_,
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_,
+       refused_rc_);
     ar(data_);
     // Reinitialize deserializer with new data
     new (&deserializer_)
@@ -497,6 +528,14 @@ public:
   }
 
 };
+
+/**
+ * Log that a message from another build was dropped, once a minute for each
+ * sender.
+ * @param archive the message; its transport noted who sent it
+ * @param sender what the sender is, for the text
+ */
+void LogForeignMessage(const NetTaskArchive &archive, const char *sender);
 
 }  // namespace clio::run
 

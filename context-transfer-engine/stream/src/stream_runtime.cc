@@ -70,6 +70,12 @@ constexpr int kStagingTagTries = 5;
 const clio::cte::core::TagId kStagingTagId(0x3FFFFFFFu, 2u);
 /** Pause between staging-tag tries (us). */
 constexpr double kStagingTagRetryUs = 1e6;
+/** Pause before containers that did not list their staged appends after a
+ *  restart are asked again. */
+constexpr std::chrono::seconds kListAgain(1);
+/** Pause before interrupted plans that could not be finished are tried
+ *  again. */
+constexpr std::chrono::seconds kFinishAgain(1);
 }  // namespace
 
 // ===========================================================================
@@ -138,8 +144,21 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     // tick, once clio-fs has reconciled the restored streams: a stream whose
     // file was truncated elsewhere meanwhile must drop its old plans, not
     // replay them at their pre-crash offsets (see ReconcileRestored).
+    const clio::run::u32 n =
+        clio::cte::core::PoolContainers(staging_.pool_id_);
+    bool missing = false;
+    {
+      std::lock_guard<std::mutex> g(q_mu_);
+      for (clio::run::u32 c = 0; c < n; ++c) unlisted_.insert(c);
+    }
     CLIO_CO_AWAIT(RecoverStaged());
-    if (plans_pending_) EnsureSequence();
+    {
+      std::lock_guard<std::mutex> g(q_mu_);
+      missing = !unlisted_.empty() || !to_delete_.empty();
+    }
+    // The drain asks a container whose node is down once it is back, and
+    // deletes staged copies.
+    if (plans_pending_ || missing) EnsureSequence();
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -381,12 +400,22 @@ clio::run::TaskResume Runtime::Sequence(
     bool finish = false;
     {
       std::lock_guard<std::mutex> g(mu_);
-      if (plans_pending_ && (unverified_.empty() || !GatedAny())) {
+      if (plans_pending_ && (unverified_.empty() || !GatedAny()) &&
+          std::chrono::steady_clock::now() >= finish_again_) {
         plans_pending_ = false;
         finish = true;
       }
     }
     if (finish) CLIO_CO_AWAIT(FinishOpenPlans());
+  }
+  {
+    bool list = false;
+    {
+      std::lock_guard<std::mutex> g(q_mu_);
+      list = !unlisted_.empty() && !listing_ &&
+             std::chrono::steady_clock::now() >= list_again_;
+    }
+    if (list) CLIO_CO_AWAIT(RecoverStaged());
   }
   SyncLogPeriodically();
   const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
@@ -397,8 +426,11 @@ clio::run::TaskResume Runtime::Sequence(
     for (auto it = hold_until_.begin(); it != hold_until_.end();) {
       it = it->second <= now ? hold_until_.erase(it) : std::next(it);
     }
+    // An append sent now would come before older ones that are still to be
+    // listed.
+    const bool hold_all = !AllListedLocked();
     for (auto &p : queue_) {
-      const bool held = hold_until_.count(p.tag_) != 0;
+      const bool held = hold_all || hold_until_.count(p.tag_) != 0;
       (held ? later : ready).push_back(std::move(p));
     }
     queue_.swap(later);
@@ -485,6 +517,7 @@ clio::run::TaskResume Runtime::ShipChunk(
 
 clio::run::TaskResume Runtime::FinishOpenPlans() {
   CLIO_TASK_BODY_BEGIN
+  size_t finished = 0;
   std::vector<StreamPlan> plans;
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -497,41 +530,119 @@ clio::run::TaskResume Runtime::FinishOpenPlans() {
     TracePlan("replay-open-plan", plan);
     CLIO_CO_AWAIT(ExecutePlan(plan, nullptr, &ok));
     std::lock_guard<std::mutex> g(mu_);
+    if (!ok) {
+      // Dropping it would leave a hole: its names count as merged.
+      plans_pending_ = true;
+      finish_again_ = std::chrono::steady_clock::now() + kFinishAgain;
+      continue;
+    }
+    ++finished;
     LogDoneLocked(plan.id_);
     open_plans_.erase(plan.id_);
   }
-  if (!plans.empty()) {
+  if (finished != 0) {
     HLOG(kInfo, "stream: finished {} merge plan(s) interrupted by a restart",
-         plans.size());
+         finished);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::RecoverStaged() {
+clio::run::TaskResume Runtime::RequeueStaged(std::string name,
+                                             size_t *requeued, bool *ok) {
   CLIO_TASK_BODY_BEGIN
-  auto list = staging_.AsyncGetContainedBlobs(staging_tag_,
-                                          clio::run::PoolQuery::Broadcast());
-  CLIO_CO_AWAIT(list);
-  size_t requeued = 0;
-  for (const auto &name : list->blob_names_) {
+  {
     PendingAppend p;
-    if (!ParseStagedName(name, &p.tag_, &p.home_, &p.entry_)) continue;
+    if (!ParseStagedName(name, &p.tag_, &p.home_, &p.entry_)) CLIO_CO_RETURN;
     // Re-ship only what this node accepted: its queue died with it. Appends
     // other nodes accepted are still queued there and are retried until
     // their home confirms the merge; shipping them from here too would race
     // those retries and reorder a writer's appends.
-    if (p.entry_.origin_ != node_) continue;
+    if (p.entry_.origin_ != node_) CLIO_CO_RETURN;
     auto sz = staging_.AsyncGetBlobSize(staging_tag_, name);
     CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() != 0 || sz->size_ == 0) continue;
+    const clio::run::u32 rc = sz->GetReturnCode();
+    if (rc != 0 && !clio::cte::core::IsBlobAbsentRc(rc)) *ok = false;
+    if (rc != 0 || sz->size_ == 0) CLIO_CO_RETURN;
     p.entry_.size_ = sz->size_;
     Enqueue(p);
-    ++requeued;
+    ++*requeued;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::AllListedLocked() const {
+  return std::includes(listed_by_copy_.begin(), listed_by_copy_.end(),
+                       unlisted_.begin(), unlisted_.end());
+}
+
+clio::run::TaskResume Runtime::RecoverStaged() {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u32 n = clio::cte::core::PoolContainers(staging_.pool_id_);
+  std::vector<clio::run::u32> ask;
+  {
+    std::lock_guard<std::mutex> g(q_mu_);
+    list_again_ = std::chrono::steady_clock::now() + kListAgain;
+    if (listing_) CLIO_CO_RETURN;
+    for (clio::run::u32 c : unlisted_) {
+      if (clio::cte::core::ContainerNodeAlive(staging_.pool_id_, c)) {
+        ask.push_back(c);
+      }
+    }
+    if (ask.empty()) CLIO_CO_RETURN;
+    listing_ = true;
+  }
+  std::vector<clio::run::Future<clio::cte::core::GetContainedBlobsTask>> lists;
+  for (clio::run::u32 c : ask) {
+    lists.push_back(staging_.AsyncGetContainedBlobs(
+        staging_tag_, clio::run::PoolQuery::DirectId(
+                          static_cast<clio::run::ContainerId>(c))));
+  }
+  size_t requeued = 0;
+  for (size_t i = 0; i < ask.size(); ++i) {
+    CLIO_CO_AWAIT(lists[i]);
+    // 1: the container holds no blob of the tag.
+    const clio::run::u32 rc = lists[i]->GetReturnCode();
+    bool ok = rc == 0 || rc == 1;
+    if (rc == 0) {
+      // A name twice (from an owner and its stand-in, or queued already) is
+      // merged once: the home compares names.
+      for (const auto &name : lists[i]->blob_names_) {
+        CLIO_CO_AWAIT(RequeueStaged(name, &requeued, &ok));
+      }
+    }
+    std::lock_guard<std::mutex> g(q_mu_);
+    HLOG(kInfo, "stream: container {} listed {} staged append(s) after the "
+         "restart (rc {}{})", ask[i], lists[i]->blob_names_.size(), rc,
+         ok ? "" : ", asking again");
+    if (!ok) continue;
+    unlisted_.erase(ask[i]);
+    // It holds the copies of the container before it, and lists them while
+    // that one is down.
+    const clio::run::u32 before = (ask[i] + n - 1) % n;
+    if (!clio::cte::core::ContainerNodeAlive(staging_.pool_id_, before)) {
+      listed_by_copy_.insert(before);
+    }
+  }
+  size_t left = 0;
+  {
+    std::lock_guard<std::mutex> g(q_mu_);
+    listing_ = false;
+    left = unlisted_.size();
+    // Recovered appends are older than those accepted since the restart.
+    std::stable_sort(queue_.begin(), queue_.end(),
+                     [](const PendingAppend &a, const PendingAppend &b) {
+                       return a.entry_.clock_ < b.entry_.clock_;
+                     });
   }
   if (requeued != 0) {
     HLOG(kInfo, "stream: re-queued {} staged append(s) after restart",
          requeued);
+  }
+  if (left != 0) {
+    HLOG(kDebug, "stream: {} container(s) still to list their staged appends",
+         left);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

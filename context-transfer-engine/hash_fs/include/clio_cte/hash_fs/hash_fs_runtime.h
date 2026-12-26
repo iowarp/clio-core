@@ -50,12 +50,14 @@
 #include <vector>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/stream/stream_runtime.h>
 #include <clio_cte/hash_fs/fs_block_log.h>
+#include <clio_cte/hash_fs/fs_purge.h>
 #include <clio_cte/hash_fs/fs_shard.h>
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
@@ -415,11 +417,15 @@ class Runtime : public clio::run::Container {
    * @param rec receives the record (empty when absent)
    * @param found set when a record exists
    * @param rc receives 0, or nonzero when the store could not answer
+   * @param standin receives whether that container changed (or removed) it in
+   *        place of the inode's home, which has not replaced it since; may be
+   *        nullptr
    * @return the coroutine
    */
   clio::run::TaskResume RecLoadAt(clio::run::u64 packed,
                                   clio::run::PoolQuery where, std::string *rec,
-                                  bool *found, int &rc);
+                                  bool *found, int &rc,
+                                  bool *standin = nullptr);
   /**
    * Remove an inode record at a container (best effort; see RecStoreAt).
    * @param packed the inode
@@ -545,6 +551,10 @@ class Runtime : public clio::run::Container {
     /** Write handles from two containers met while it was open: every write
      *  open until the last write handle closes is reported multi-writer. */
     bool shared_writes_ = false;
+    /** Names removed from this inode since it was loaded: its purge waits
+     *  until their removal is known to be durable (#1657, fs_purge.cc).
+     *  Kept in the orphan record while the inode is open. */
+    std::vector<GoneName> gone_names_;
     /** The last write session (write handles open, from the first to the
      *  last close) had writers on two containers at once. Kept after the
      *  close so a read open can be told the file is a shared-file output
@@ -553,7 +563,8 @@ class Runtime : public clio::run::Container {
     bool shared_history_ = false;
     // push_seq_ (the attribute push sequence) is an Inode field: persisted.
     bool dirty_ = false;      ///< times changed since last logged
-    bool truncating_ = false;  ///< a truncate runs; the next one waits
+    /** A truncate runs; the next one waits, and so do fenced raises. */
+    bool truncating_ = false;
     /** Size changes under way that the inode does not show yet (HoldSize). */
     clio::run::u32 size_changes_ = 0;
     /** Its size is being replaced by another container's; changes wait. */
@@ -578,6 +589,14 @@ class Runtime : public clio::run::Container {
      *  loaded here: ctime is then a published name version (#1519), and a
      *  batch create's client creation time may no longer replace it. */
     bool name_stamped_ = false;
+    /** Truncate fence (#1662): bumped by every truncate here; 0 = none
+     *  since this home created it, UnknownShrinkGen() when loaded from a
+     *  record. Not persisted (a reload only costs a fenced raise a probe). */
+    clio::run::u64 shrink_gen_ = 0;
+    /** Fenced raises of it past their check here: a truncate waits for
+     *  them before it sets the size (the check and the raise are one step
+     *  as far as a truncate can tell). */
+    clio::run::u32 advancing_ = 0;
   };
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
@@ -727,6 +746,23 @@ class Runtime : public clio::run::Container {
   std::atomic<clio::run::u64> seen_held_dead_seq_{0};
   /** Drop every clean home block (reload on next use); see above. */
   void DropHomeBlocksAfterFailover();
+  /**
+   * Drop every inode of this home that is not open and has nothing unstored.
+   * @param kept receives how many stay
+   * @return how many were dropped
+   */
+  size_t DropCleanInodes(size_t *kept);
+  /** IpcManager::RejoinNoticeSeq() when it was last looked at. Used, like
+   *  rejoin_recheck_, by the housekeeping task only (WatchMembership). */
+  clio::run::u64 seen_rejoin_seq_ = 0;
+  /** At the last notice some node still counted as dead here. */
+  bool rejoin_recheck_ = false;
+  /**
+   * Reload this home's inodes after a peer had held this node dead, since it
+   * may have changed them as a stand-in.
+   * @param members_changed a node died or came back since the last call
+   */
+  void WatchRejoinNotices(bool members_changed);
   /** issue #1322: until this steady-ms deadline (set by a rejoin notice) a
    *  home that loads its own block also asks its stand-in for a newer copy.
    *  Outside it there is no stand-in to ask: on a full-cluster restart every
@@ -1103,9 +1139,34 @@ class Runtime : public clio::run::Container {
      *  that they are not read as holes (#1766). */
     bool mark_ = false;
     clio::run::u64 birth_ = 0;  ///< mark_: the file's Inode::birth_
+    /** The removed names (InodeState::gone_names_): the purge runs only
+     *  once their removal is known to be durable (#1657). */
+    std::vector<GoneName> names_;
+    /** SteadyMs() at which the names were last known to be removed: their
+     *  earliest removal, then when a probe confirmed it. */
+    clio::run::u64 checked_ms_ = 0;
+    /** Never purge on checked_ms_ alone: probe the names first. Set for an
+     *  orphan recovered after a restart. */
+    bool confirm_ = false;
+    /** Unlinked while open: its record says so, and a restart must find it
+     *  in the orphan record until it is purged. */
+    bool orphan_ = false;
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
+  /** Items whose names a node loss or a restart may have brought back: each
+   *  is probed before it is purged (HeldPurgeTick; purge_mu_). They are
+   *  listed in the orphan record, so a restart does not forget them. */
+  std::vector<PurgeItem> purge_held_;
+  /** Held items being probed right now, still part of the record. */
+  std::vector<PurgeItem> purge_checking_;
+  PurgeBackoff purge_retry_;  ///< after failed commits (PurgeDrain only)
+  PurgeBackoff held_retry_;   ///< after a fruitless pass (HeldPurgeTick only)
+  /** Failed writes of directory blocks that a commit round has seen: the
+   *  next one asks for others, and an fsync still hears of these
+   *  (purge_mu_). */
+  std::vector<clio::run::u64> purge_known_failures_;
+  size_t held_report_ = kHeldPurgeReport;  ///< next size to log (purge_mu_)
   bool purge_started_ = false;
   bool orphans_dirty_ = false;  ///< orphan record must be rewritten (purge_mu_)
   // Serializes xattr read-modify-write per inode (ids in flight).
@@ -1308,6 +1369,9 @@ class Runtime : public clio::run::Container {
 
   /** Membership epoch last acted on (WatchMembership). */
   clio::run::u64 seen_member_epoch_ = 0;
+  /** Whether this node can't reach most of the others (InMinority). */
+  clio::cte::core::MinorityFlag cut_off_;
+  bool was_cut_off_ = false;  ///< cut_off_ at the last WatchMembership
 
   /**
    * Runs every 100 ms (kTableBgImage tick): on a membership change, bump
@@ -1519,6 +1583,9 @@ class Runtime : public clio::run::Container {
   /** A copy this node cached was dropped or may lack a change: revoke every
    *  lease of every daemon. */
   void RevokeAllLeases();
+  /** As RevokeAllLeases, but for every daemon, with or without a lease, and
+   *  its kernel also drops the pages of files that are open. */
+  void RevokeAllPages();
   /**
    * Revoke every daemon's entry and attribute leases on one directory
    * (kRevokeDir; see BumpDirGone).
@@ -2733,11 +2800,12 @@ class Runtime : public clio::run::Container {
    */
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
   /**
-   * Give a file its size back after a shrink that could not be stored. No page
-   * has been cut then, so the file is as it was.
+   * Give a file its size back after a shrink that could not be stored, or
+   * whose pages could not all be cut.
    * @param fi the inode
    * @param id its id (for the log)
-   * @param size the size before, as the home or the caller knew it
+   * @param size the size before, as the home or the caller knew it; less if
+   *        pages at the end are gone
    * @param resp gets the attributes
    */
   clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
@@ -2771,9 +2839,85 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume CheckCutPage(std::shared_ptr<InodeState> fi,
                                      clio::run::u64 new_size, FsResp &resp);
+  /** Page requests resent after their owner was lost, and the pause before
+   *  each: the stand-in serves once the owner is declared dead. */
+  static constexpr int kPageReadRetries = 10;
+  static constexpr double kPageReadRetryUs = 500000.0;
+  /**
+   * Ask a page's owner for its size, again while a stand-in may take over.
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param size receives the bytes stored
+   * @param rc receives the CTE's return code
+   */
+  clio::run::TaskResume PageSizeAt(clio::cte::core::TagId tag,
+                                   clio::run::u64 page, clio::run::u64 *size,
+                                   clio::run::u32 *rc);
+  /**
+   * Cut or delete a page, again while a stand-in may take over.
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param keep the bytes it keeps, or kDeletePage
+   * @param rc receives the CTE's return code
+   */
+  clio::run::TaskResume CutPage(clio::cte::core::TagId tag, clio::run::u64 page,
+                                clio::run::u64 keep, clio::run::u32 *rc);
+  static constexpr clio::run::u64 kDeletePage = ~0ull;
+  /** What CutPages found and did. */
+  struct PageCut {
+    clio::run::u64 end_ = 0;  ///< the file's end by its pages and size
+    clio::run::u64 kept_ = 0;  ///< what is left if a page was not cut
+    bool cut_ = false;   ///< the last page holds nothing past the new end
+    bool gone_ = false;  ///< it was deleted (#1766): zeros would bring it back
+    int rc_ = 0;         ///< the errno if a page's owner did not take the cut
+  };
+  /**
+   * Cut a file's pages to a new size. A page that stays although the file is
+   * told to be shorter would show its old bytes once the file grows again. So
+   * the last page goes first and the one that is cut in two last: if an owner
+   * doesn't take it, what is left is the file's beginning, up to out->kept_.
+   * @param tag the file's tag
+   * @param new_size the new size
+   * @param old_size its size before; more pages may follow it, if a client had
+   *        not told the file's end yet
+   * @param out the result
+   */
+  clio::run::TaskResume CutPages(clio::cte::core::TagId tag,
+                                 clio::run::u64 new_size,
+                                 clio::run::u64 old_size, PageCut *out);
+  /**
+   * Overwrite the rest of a shrunk file's last page with zeros.
+   * @param id the file, for the log
+   * @param tag its tag
+   * @param from the new end
+   * @param to the old end within that page
+   * @param cut the core has cut the page: zeros that fail don't matter
+   * @param rc 0 or an errno
+   */
+  clio::run::TaskResume ZeroPageTail(clio::run::u64 id,
+                                     clio::cte::core::TagId tag,
+                                     clio::run::u64 from, clio::run::u64 to,
+                                     bool cut, clio::run::u32 *rc);
+  /**
+   * The errno of a page's cut, 0 if its owner took it (or has no such page).
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param cte_rc the CTE's return code
+   */
+  int CutErrno(const clio::cte::core::TagId &tag, clio::run::u64 page,
+               clio::run::u32 cte_rc);
   /** InodeTruncate's work. The caller has set fi->truncating_. */
   clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
                                      const FsReq &req, FsResp &resp);
+  /**
+   * A truncate's fence (#1662), after it bumped the inode's shrink
+   * generation and set truncating_: wait for fenced raises
+   * past their check, then land the page writes the file's writer nodes
+   * buffered (LandBufferedEverywhere).
+   * @param fi the inode
+   * @param rc out: 0, or EIO when a live writer node could not land them
+   */
+  clio::run::TaskResume FenceTruncate(std::shared_ptr<InodeState> fi, int *rc);
   /** getxattr/setxattr/listxattr/removexattr on an inode. */
   clio::run::TaskResume InodeXattr(const FsReq &req, FsResp &resp);
   /**
@@ -2789,6 +2933,102 @@ class Runtime : public clio::run::Container {
   void QueuePurge(const PurgeItem &item);
   /** Drain queued purges (periodic ShardOp body). */
   clio::run::TaskResume PurgeDrain();
+  // ---- purges wait for durable name removals (fs_purge.cc, #1657) ----
+  /**
+   * Commit the directory block changes that removed the names of the inodes
+   * in `work`, on every core container, and say what is known afterwards.
+   * @param work the purge batch
+   * @param out what the commit round answered (see JudgePurge)
+   */
+  clio::run::TaskResume CommitNameRemovals(const std::vector<PurgeItem> &work,
+                                           PurgeCommit &out);
+  /**
+   * Ask the home of each removed name whether it names the inode again.
+   * @param item the inode
+   * @param silent directories whose home did not answer in this pass: not
+   *        asked again, and extended
+   * @param gone receives the names that are gone
+   * @param back receives how many of its names are back
+   * @param known false when a home could not answer for all of them
+   */
+  clio::run::TaskResume ProbeGoneNames(const PurgeItem &item,
+                                       std::set<clio::run::u64> &silent,
+                                       std::vector<GoneName> &gone,
+                                       clio::run::u32 &back, bool &known);
+  /** @return a number that changes when a peer is lost, rejoins or restarts;
+   *  0 while any node of the pool is down */
+  clio::run::u64 AllNodesUpEpoch();
+  /**
+   * Commit, then sort unlinked inodes into those that may be purged and
+   * those that must wait (put back in purge_pending_ or purge_held_).
+   * @param work the inodes (consumed)
+   * @param held they come from purge_held_ and return there
+   * @param ready receives those whose names are durably removed
+   */
+  clio::run::TaskResume SelectDurableRemovals(std::vector<PurgeItem> &work,
+                                              bool held,
+                                              std::vector<PurgeItem> &ready);
+  /**
+   * Hold the orphans a restart found: their names may be back. One that has a
+   * link after all, or is open again, is left as it is.
+   * @param orphans the decoded orphan record
+   */
+  clio::run::TaskResume HoldRecoveredOrphans(
+      const std::vector<OrphanNames> &orphans);
+  /** Test hook: purges stop while the file CLIO_TEST_PURGE_STOP_FILE names
+   *  exists. */
+  static bool PurgeStopped();
+  /**
+   * Keep an inode whose removal a crash undid: it can be loaded again.
+   * @param item the inode
+   * @param links its link count: the names that are back or unknown
+   * @param gone names still gone: that is not committed, so they stay listed
+   * @param ok false when its record could not be loaded: hold the item
+   */
+  clio::run::TaskResume KeepRevivedInode(const PurgeItem &item,
+                                         clio::run::u32 links,
+                                         const std::vector<GoneName> &gone,
+                                         bool &ok);
+  /**
+   * An inode lost its last link, but none of its removed names is known (an
+   * orphan of an earlier build, or one missing from the orphan record): a
+   * name may still point at it, so it is kept, as a file with one link
+   * (meta_mu_ held).
+   * @param fi the inode
+   * @return true when it was kept, false when it may be dropped
+   */
+  bool KeepNamelessLocked(InodeState &fi);
+  /**
+   * Set an inode's link count, as changes made by this container
+   * (meta_mu_ held).
+   * @param links the new count
+   * @param fi the inode
+   */
+  void SetLinksLocked(clio::run::u32 links, InodeState *fi);
+  /** Remember failed writes a commit round has reported.
+   *  @param ids SyncTagTask::failures_ */
+  void NotePurgeFailures(const std::vector<clio::run::u64> &ids);
+  /** Periodic: probe the held items, purge those whose names are durably
+   *  gone and keep those whose names are back. */
+  clio::run::TaskResume HeldPurgeTick();
+  /**
+   * Destroy inodes: their streams, pages, records and xattrs.
+   * @param work inodes whose names are durably removed
+   */
+  clio::run::TaskResume PurgeItems(const std::vector<PurgeItem> &work);
+  /**
+   * What a purge needs to know of an inode (meta_mu_ held).
+   * @param fi the inode
+   * @param size_trusted whether its size may narrow the purge down
+   */
+  PurgeItem MakePurgeItem(const InodeState &fi, bool size_trusted);
+  /**
+   * Hold items for HeldPurgeTick (purge_mu_ held). Past kHeldPurgeMax the
+   * item is dropped with an error: its space leaks, which is never worse
+   * than purging a file that may still have a name.
+   * @param items items to hold
+   */
+  void HoldPurgesLocked(std::vector<PurgeItem> items);
   /**
    * Merge a file's staged appends (origin): seal its generation, reserve
    * its range at the owner (IdentifyRange), write the bytes into the file's
@@ -2924,8 +3164,15 @@ class Runtime : public clio::run::Container {
    *     it (MissingErrno, MayBeElsewhere), else ENOENT
    */
   int MissingRecordErrno(int before);
+  /** @return whether a node that runs another build has opened its stores, and
+   *  with them this volume */
+  static bool OtherBuildServes() {
+    auto *ipc = CLIO_IPC;
+    return ipc->ForeignServing() != 0;
+  }
   /**
-   * Hold back what must not run before the volume's version is known.
+   * Hold back what must not run before the volume's version is known, and
+   * every client's operation while another build serves the volume too.
    * @param method the task's method
    * @param task the task
    * @param err OUT 0: run it. Else it fails with this errno
@@ -3086,7 +3333,7 @@ class Runtime : public clio::run::Container {
    * @param ok OUT false when it could not be read (not: there is none)
    */
   clio::run::TaskResume ReadOrphans(clio::cte::core::TagId tag,
-                                    std::vector<clio::run::u64> *orphans,
+                                    std::vector<OrphanNames> *orphans,
                                     bool *ok);
   /** Read the orphan list and destroy what it names. */
   clio::run::TaskResume LoadOrphans();
@@ -3192,6 +3439,66 @@ class Runtime : public clio::run::Container {
    */
   bool StreamCovers(const InodeState &fi, clio::run::u64 end,
                     clio::run::u64 *size);
+
+  // ---- truncate fence (#1662) ----
+  /** @return a new shrink generation (never 0 or kNoSizeFence) */
+  clio::run::u64 NextShrinkGen();
+  /** @return the shrink generation of an inode loaded with an unknown
+   *  history (a raise fenced by any other generation is checked) */
+  clio::run::u64 UnknownShrinkGen() const { return shrink_gen_base_; }
+  /** @return a random base for this container's shrink generations */
+  static clio::run::u64 MakeShrinkGenBase();
+  /** @return true when the next pool is the shm write-through cache, whose
+   *  node segments may buffer page writes not yet landed */
+  bool NextIsShmCache();
+  /**
+   * Before a truncate cuts pages: the shm cache of every live node with a
+   * write handle open on the file lands the writes it buffered
+   * (core::kSyncLandOnly), so a page written before the truncate cannot
+   * land after the cut and survive it. A closed handle's pages landed at
+   * its close; a dead node's died with it. Each node bounds its own wait.
+   * @param tag the file's tag
+   * @param nodes containers with write handles open (InodeState::write_nodes_)
+   * @param rc out: 0, or EIO when a node still alive could not land them
+   *        (the truncate must not cut: its late pages would survive)
+   */
+  clio::run::TaskResume LandBufferedEverywhere(
+      clio::cte::core::TagId tag, std::vector<clio::run::u32> nodes, int *rc);
+  /**
+   * The truncate fence of a size raise at the inode's home: when a truncate
+   * came after the generation the writer saw, raise only as far as the
+   * pages that survived the truncate reach (they landed after its cut, so
+   * they were written after it). Waits for truncates in progress, then
+   * counts itself in InodeState::advancing_ (the caller drops it once the
+   * raise is applied).
+   * @param task the raise (size_ lowered when fenced)
+   * @param fi the inode
+   * @param rc out: 0, or EIO when a page could not be probed (the raise must
+   *        fail: capping it would drop written bytes)
+   */
+  clio::run::TaskResume FenceAdvance(clio::run::shared_ptr<AdvanceSizeTask> &task,
+                                     std::shared_ptr<InodeState> fi, int *rc);
+  /**
+   * End of the data stored past `floor`, searched from `end` down (page
+   * blob sizes at their owners).
+   * @param tag the file's tag
+   * @param floor the file's size (nothing below it is searched; a shrink
+   *        cut floor's page back to it, so that page counts only if its
+   *        blob reaches past it)
+   * @param end the highest end worth looking for
+   * @param out receives the end found (floor when none)
+   * @param rc out: 0, or EIO when a page's owner could not answer
+   */
+  clio::run::TaskResume SurvivingEnd(clio::cte::core::TagId tag,
+                                     clio::run::u64 floor,
+                                     clio::run::u64 end, clio::run::u64 *out,
+                                     int *rc);
+  /** Random base of this container's shrink generations. */
+  const clio::run::u64 shrink_gen_base_ = MakeShrinkGenBase();
+  /** Shrink generations handed out (NextShrinkGen). */
+  std::atomic<clio::run::u64> shrink_gen_ctr_{0};
+  /** NextIsShmCache's answer: -1 unknown, else 0/1. */
+  std::atomic<int> next_is_shm_cache_{-1};
   /**
    * Where a file page's blob operations go: the container of the core
    * owner of that page (its live stand-in while the owner's node is down),
@@ -3223,6 +3530,19 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume CheckPageGone(clio::cte::core::TagId tag,
                                       clio::run::PoolQuery owner,
                                       clio::run::u32 *rc);
+  /**
+   * Remembers owners that refuse their pages although this node reaches them:
+   * most others don't, and have a stand-in. Waiting for one is no use here, so
+   * only the first read of an outage does.
+   * @param owner the pages' owner
+   * @param note 1: it still refused after the wait; -1: it answered; 0: ask
+   * @return for 0, whether a read must not wait for the owner
+   */
+  bool RefusesFor(clio::run::u32 owner, int note);
+  std::mutex refusing_mu_;
+  /** Owner -> NodeStatesVersion() when it had refused for the whole wait. */
+  std::map<clio::run::u32, clio::run::u64> refusing_;
+  std::atomic<size_t> refusing_n_{0};  ///< refusing_.size()
   /**
    * Read [offset, offset+want) of a file's pages into dst (holes read as
    * zeros). The caller has clamped the range to the file size.
@@ -3387,6 +3707,14 @@ class Runtime : public clio::run::Container {
    * @param packed the inode's packed id
    */
   clio::run::PoolQuery InodeRecQuery(clio::run::u64 packed);
+  /**
+   * The flags of a change of an inode's record: kTagXattrStandIn when it goes
+   * to another container than the inode's home, which is away then.
+   * @param packed the inode's packed id
+   * @param where the container (DirectId) or Local
+   */
+  clio::run::u32 InodeRecFlags(clio::run::u64 packed,
+                               const clio::run::PoolQuery &where);
   clio::run::TaskResume StoreInodeRec(clio::run::u64 packed,
                                       const std::string &rec, int &rc,
                                       clio::run::u32 flags = 0);
@@ -3645,6 +3973,8 @@ class Runtime : public clio::run::Container {
    * @param found receives whether a record exists
    * @param verified receives false when "/" is only being read, a live
    *        container did not answer and ours is used, which may be older
+   * @param own_term receives whether this container began the record's term
+   *        itself, standing in, and the home has not replaced it since
    * @param rc receives 0; EHOSTDOWN if "/" is not here and a live container
    *        did not say whether it has it (ask again later), or if ours may
    *        have been lost and the newest may be on a node that is down; else
@@ -3653,7 +3983,36 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume LoadNewestRecord(clio::run::u64 packed, bool change,
                                          std::string *rec, bool *found,
-                                         bool *verified, int &rc);
+                                         bool *verified, bool *own_term,
+                                         int &rc);
+  /**
+   * LoadNewestRecord: bring this container's record up to date with the newest
+   * one of the others, and store it if that changes it.
+   * @param packed inode id
+   * @param theirs the others' newest record (empty: none)
+   * @param from the container holding it
+   * @param marked see FetchPeerRecord
+   * @param rec in/out: the record
+   * @param found in/out: whether there is one
+   * @param taken receives whether theirs was the newer one
+   * @param rc receives 0, or EIO if it could not be stored
+   */
+  clio::run::TaskResume SettleRecord(clio::run::u64 packed,
+                                     const std::string &theirs,
+                                     clio::run::u32 from, bool marked,
+                                     std::string *rec, bool *found, bool *taken,
+                                     int &rc);
+  /**
+   * An inode as its record says, about to be served here: a container that
+   * stands in for the home begins a new term, so that whatever it changes is
+   * newer than all the home has.
+   * @param packed inode id
+   * @param own_term see LoadNewestRecord
+   * @param term the record's term
+   * @param fi the inode
+   */
+  void BeginTerm(clio::run::u64 packed, bool own_term, clio::run::u64 term,
+                 Inode *fi);
   /** @return whether a resident inode of another home was loaded in an
    *  earlier outage (the home may have served it since), or a
    *  record was not verified (meta_mu_ held).
@@ -3727,12 +4086,15 @@ class Runtime : public clio::run::Container {
    *        inodes, before it is no longer waited for
    * @param rec receives the record (empty: none)
    * @param from receives the container holding it
+   * @param marked set if one that answered changed the record in place of the
+   *        home and does not know that the home took it over
    * @param ok receives false if a live container did not answer
    */
   clio::run::TaskResume FetchPeerRecord(clio::run::u64 packed,
                                         clio::run::u64 limit_ms,
                                         std::string *rec,
-                                        clio::run::u32 *from, bool &ok);
+                                        clio::run::u32 *from, bool *marked,
+                                        bool &ok);
   /**
    * FetchPeerRecord, one round: ask some containers at once.
    * @param packed inode
@@ -3740,11 +4102,13 @@ class Runtime : public clio::run::Container {
    * @param peers in: whom to ask; out: those that did not answer
    * @param rec in/out: the newest record so far
    * @param from in/out: the container holding it
+   * @param marked see FetchPeerRecord
    */
   clio::run::TaskResume AskPeerRecords(clio::run::u64 packed,
                                        clio::run::u64 limit_ms,
                                        std::vector<clio::run::u32> *peers,
-                                       std::string *rec, clio::run::u32 *from);
+                                       std::string *rec, clio::run::u32 *from,
+                                       bool *marked);
   /** Longest wait for a container that is up but does not say whether it
    *  holds a newer inode record or directory block (ms); the operation then
    *  fails with EIO. Longer than a crashed node takes to be declared dead
@@ -3789,6 +4153,20 @@ class Runtime : public clio::run::Container {
     clio::run::u64 last_ms_ = 0;
   };
   std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
+  /**
+   * Keep the home's record of an inode that both changed under a key of its
+   * own before the stand-in's replaces it, and say so in the log. The key
+   * goes with the inode. The pages past the new size are not freed.
+   * @param packed the inode
+   * @param own the home's record
+   * @param standin the stand-in's record
+   * @param from the container that stood in
+   * @param rc receives 0, or the error that kept it from being stored
+   */
+  clio::run::TaskResume KeepLostRecord(clio::run::u64 packed,
+                                       const std::string &own,
+                                       const std::string &standin,
+                                       clio::run::u32 from, int &rc);
   /**
    * Stat an inode: the home's own copy, else this container's cached copy,
    * else a fetch from the home (which registers this container for pushes).
@@ -3988,11 +4366,17 @@ class Runtime : public clio::run::Container {
    * @param ver when not null, receives the name version of the change
    *        (NameVersionOf the owner's reply)
    * @param flags kNlink*
+   * @param dir packed id of the directory the name was removed from (0:
+   *        none). The inode's purge waits until that removal is durable
+   *        (#1657).
+   * @param leaf the entry's name in `dir`
    */
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
                                     const std::string &name,
                                     clio::run::u64 *ver = nullptr,
-                                    clio::run::u32 flags = 0);
+                                    clio::run::u32 flags = 0,
+                                    clio::run::u64 dir = 0,
+                                    const std::string &leaf = std::string());
 
   /** One reserved append range of a file this container owns. */
   struct AppendRange {
@@ -4155,7 +4539,7 @@ enum FsShardOp : clio::run::u32 {
   kShardRenewTick = 31,     ///< periodic: renew this node's copies before they expire
   kShardSysTags = 40,       ///< periodic: find system tags and records missed at start
   kShardTrust = 41,         ///< may this node's "I have no copy" be relied on?
-  // 32 is taken by the purge of held inodes (#1670).
+  kShardPurgeHeld = 32,     ///< periodic: probe and purge held inodes (#1657)
   kTableBgFlush = 33,       ///< periodic: write the blocks whose last write failed
 };
 
@@ -4201,9 +4585,15 @@ enum : clio::run::u32 {
   kRmFailBusy = 16u,     ///< EBUSY instead of waiting on a busy name
   kRmNoTagName = 32u,    ///< do not publish the removal (rename publishes once)
   /** Change nothing: rc 0 iff the row is live (and names req.id_ when it
-   *  is set). An authoritative read at the block's home. */
+   *  is set). An authoritative read at the block's home. With kRmFailBusy,
+   *  EBUSY when req.id_'s row is in the middle of a change, and EAGAIN
+   *  (kNoTableBlock) when there is no block: that is not "no such name". */
   kRmProbe = 64u,
 };
+
+/** Answer of a careful probe (kRmProbe | kRmFailBusy) that found no block: the
+ *  directory is gone, or a stand-in cannot see the lost node's copy. */
+constexpr int kNoTableBlock = EAGAIN;
 
 /** Attribute-change flags (FsReq::flags_ of kShardInodeSetAttr). */
 enum : clio::run::u32 {

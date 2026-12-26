@@ -178,6 +178,9 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
            task_ptr->method_);
       next_report_s *= 2.0f;
     }
+    if (ipc->runtime_foreign_.load(std::memory_order_acquire)) {
+      return false;  // it answers nothing; the reason has been logged
+    }
     if (ipc->client_finalized_.load(std::memory_order_acquire)) {
       HLOG(kWarning,
            "Recv: client finalized mid-wait; failing task (issue #970)");
@@ -216,7 +219,11 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
       LoadTaskArchive *archive = it->second.get();
       archive->ResetBulkIndex();
       archive->msg_type_ = MsgType::kSerializeOut;
-      *archive >> (*task_ptr);
+      if (archive->refused_rc_ != 0) {
+        task_ptr->SetReturnCode(archive->refused_rc_);  // not run (#1760)
+      } else {
+        *archive >> (*task_ptr);
+      }
       claimed = true;
     }
   }

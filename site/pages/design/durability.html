@@ -10,7 +10,7 @@ lede: CLIO Core's default durability contract follows ext4. An acknowledged writ
   <tr><th>Level</th><th>What it takes</th><th>Default behavior</th></tr>
   <tr><td><strong>Acknowledged</strong></td><td>The owner has applied the write. For deferred puts, the write has been accepted into staging.</td><td>Survives an application crash once it reaches the runtime. Deferred-put errors surface at the next flush or close.</td></tr>
   <tr><td><strong>Process-crash safe</strong></td><td>Data is on a persistent device (or in the OS page cache for it), and metadata log records have been written to the OS.</td><td>Holds for data on persistent tiers. Every metadata log record is flushed to the OS as it is written.</td></tr>
-  <tr><td><strong>Power-loss safe</strong></td><td>Device data and logs have been fsynced.</td><td>Requires <code>fsync</code> (a tag sync), or happens through the periodic flushes: data every 10 s, the metadata log every 5 s.</td></tr>
+  <tr><td><strong>Power-loss safe</strong></td><td>Device data and logs have been fsynced.</td><td>Requires <code>fsync</code> (a tag sync), or happens through the periodic flushes: data every 10 s, the metadata log every 5 s. On the clio-fs FUSE mount, only <code>fsync</code> or <code>fdatasync</code> of a file counts: <code>sync</code> and <code>syncfs</code> never reach the daemon (a Linux 5.15 / libfuse 3.16 limit, #1612).</td></tr>
   <tr><td><strong>Node-loss safe</strong></td><td>A copy exists on another node.</td><td>Off by default (replication factor 1). Configure remote copies, and failover to serve them.</td></tr>
 </table>
 <p>Data on a volatile tier (RAM, HBM, pinned memory) reaches only the first

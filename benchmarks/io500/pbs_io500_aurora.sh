@@ -431,8 +431,8 @@ EOF
     pool_id: "565.0"
     next_pool_id: "$NEXT"
     staging_pool_id: "512.0"
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     next_pool_id: "$NEXT"

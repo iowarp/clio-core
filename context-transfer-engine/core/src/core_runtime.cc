@@ -8685,6 +8685,7 @@ clio::run::TaskResume Runtime::SyncTag(
   task->blobs_moved_ = 0;
   task->bdevs_synced_ = 0;
   task->containers_ = 1;
+  task->verdict_open_ = 0;
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
@@ -8696,6 +8697,8 @@ clio::run::TaskResume Runtime::SyncTag(
     SyncTagTask *t;
     ~LivenessAgeStamp() {
       auto *ipc = CLIO_IPC;
+      // Asked first: a verdict withdrawn in between only costs one more ask.
+      t->verdict_open_ = ipc->DeathVerdictOpen() ? 1 : 0;
       t->liveness_age_ns_ = ipc->LivenessAgeNs();
     }
   } liveness_age_stamp{task.get()};
@@ -12942,9 +12945,11 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     // Extract input parameters
     TagId tag_id = task->tag_id_;
 
-    // Validate tag exists
-    std::shared_ptr<TagInfo> tag_info_ptr = tag_id_to_info_.get(tag_id);
-    if (tag_info_ptr == nullptr) {
+    // A container can hold blobs of a tag it has no record of: the tag may
+    // have been made on another one only (#1800). What is left of a deleted
+    // tag, or came late, is never listed.
+    if (IsTagGone(tag_id) || (tag_id_to_info_.get(tag_id) == nullptr &&
+                              !BlobIndexHas(tag_id))) {
       task->return_code_ = 1;  // Tag not found
       CLIO_CO_RETURN;
     }

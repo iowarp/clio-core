@@ -1,16 +1,16 @@
 <!--
 title: Performance and tuning
 heading: Performance pitfalls <em>and tuning knobs.</em>
-description: Context FS performance pitfalls (cold RAM-tier page faults and CLIO_PREFAULT, kernel caching, multi-node coherence, write windows) and the main tuning variables, with defaults taken from source.
+description: Context FS performance pitfalls (cold RAM-tier page faults and CLIO_PREFAULT, the uncached mount, synchronous writes) and the main tuning variables, with defaults taken from source.
 eyebrow: Docs · Context FS
 lede: Context FS is usually fast out of the box, but a few defaults trade speed for memory or for coherence. This page lists the pitfalls that most often cost performance and the knobs that control them. Every default here is read from the source; measure on your own hardware before and after a change.
-facts: Biggest single knob | CLIO_PREFAULT ; Set in | The runtime's environment (clio-run) ; Mount-side knobs | CLIO_FUSE_* on clio_cte_fuse ; Tier knobs | populate_unit, alloc in compose YAML
+facts: Biggest single knob | CLIO_PREFAULT ; Set in | The runtime's environment (clio-run) ; Mount-side knob | CLIO_FUSE_MAX_THREADS on clio_cte_fuse ; Tier knobs | populate_unit, alloc in compose YAML
 -->
 <h2>Where each knob is read</h2>
 <p>Context FS has two processes, and a variable only works in the one that reads it.</p>
 <ul class="checks">
   <li><strong>The runtime</strong> (<code>clio-run start</code>) owns the tiers and the block devices. <code>CLIO_PREFAULT</code> and the block-device YAML keys apply here.</li>
-  <li><strong>The mount</strong> (<code>clio_cte_fuse</code>) owns the kernel interface. <code>CLIO_FUSE_*</code> and <code>CLIO_CFS_*</code> apply here.</li>
+  <li><strong>The mount</strong> (<code>clio_cte_fuse</code>) owns the kernel interface. <code>CLIO_FUSE_*</code> and <code>CLIO_FS_POOL</code> apply here. The mount keeps no cache and has no caching knobs; caching belongs to the filesystem chimod and its compose keys.</li>
 </ul>
 <p>Set each variable in the environment of the right process before it starts. Changing one later has no effect until that process restarts.</p>
 
@@ -43,30 +43,20 @@ CLIO_PREFAULT=4GB clio-run start
 <h2>Pitfall 2: GPU copies from unpinned memory</h2>
 <p>On a node with a GPU, the RAM tier pins the memory it commits, so copies between the tier and the GPU run asynchronously at full speed. Unpinned shared memory turns each of those copies into a slower, synchronous, driver-staged copy. <code>CLIO_BDEV_NO_PIN=1</code> turns pinning off. Only set it if pinned memory is scarce, and expect GPU copies to slow down.</p>
 
-<h2>Pitfall 3: the kernel's 4 KiB writes</h2>
-<p>Without the writeback cache, FUSE hands the filesystem one 4 KiB write for every dirty page, so a large write becomes many small operations. Context FS avoids this for write-only file handles: files opened <code>O_WRONLY</code> use direct I/O, so each <code>write()</code> arrives at its full size. Compilers, git and archive tools create files this way. This is on by default; <code>CLIO_FUSE_DIRECT_WRONLY=0</code> turns it off.</p>
-<p>The kernel writeback cache (<code>CLIO_FUSE_WRITEBACK=1</code>) batches writes even further but is <strong>off by default for correctness</strong>. With it on, the kernel's view of a file's size can run ahead of what has been published, and a git clone was observed to corrupt its pack file. Only turn it on for single-writer workloads that call <code>fsync</code>.</p>
+<h2>Pitfall 3: the mount caches nothing</h2>
+<p>The mount sets the kernel's attribute, entry and negative-entry timeouts to 0 and drops a file's page cache on every open, so every call reaches the filesystem chimod. That keeps every node's view exact, but metadata-heavy work such as deep path walks pays a call per component. Caching, where there is any, is the filesystem chimod's: see its <a href="/modules/index.html">module page</a> for its compose keys.</p>
 
-<h2>Pitfall 4: coherence costs on multi-node mounts</h2>
-<p>On one node, the mount caches file attributes and directory entries for 1 second, which removes most metadata round trips. On a multi-node mount (<code>CLIO_FUSE_MULTINODE</code>), attributes are not cached by default, so that a reader on another node never sees a stale file size. Directory entries are still cached for 1 second: the namespace is spread across nodes, and without that cache every path component of every call becomes its own network round trip.</p>
-<ul class="checks">
-  <li><code>CLIO_FUSE_ATTR_CACHE_S</code> (seconds): attribute cache lifetime. Default 1 on one node and 0 on multi-node. Raise it for read-mostly data that no other node changes; set it to 0 when several processes or mounts share files and need exact sizes.</li>
-  <li><code>CLIO_FUSE_ENTRY_CACHE_S</code> (seconds): directory entry cache lifetime. Default 1 on multi-node, otherwise the attribute value. Deep directory trees such as <code>.git/objects</code> benefit most.</li>
-  <li><code>CLIO_FUSE_STATFS_TTL_MS</code> (default 1000): how long <code>statfs</code> results (free space) are cached.</li>
-</ul>
-
-<h2>Pitfall 5: writes wait for the store</h2>
+<h2>Pitfall 4: writes wait for the store</h2>
 <p>Writes are synchronous: each one returns after its pages are stored, and there is no write window to size. Write speed is the speed of the chain's top layers. With the default chain, a put lands in the volatile RAM core and the write-back cache flushes it to disk later, so writes run at RAM speed until the RAM tier fills.</p>
 <ul class="checks">
-  <li>Use large writes. Each 1 MiB page range of a write is one put, so many small writes cost one put each.</li>
+  <li>Use large writes. With hash_fs each 1 MiB page range of a write is one put, so many small writes cost one put each.</li>
   <li><code>CLIO_FUSE_MAX_THREADS</code> (default 64): FUSE requests served at once. Raise it when many ranks on a node write at once.</li>
-  <li><code>CLIO_FUSE_ASYNC_FLUSH</code> and <code>CLIO_FUSE_ASYNC_CLOSE</code> (both default on): <code>close()</code> does not wait for the server's bookkeeping round trip. Set them to <code>0</code> to make close wait.</li>
+  <li><code>close()</code> of a file written through the mount calls the filesystem's sync on it, so the next open anywhere sees the writes. Closing and reopening a file between small writes pays that sync each time.</li>
 </ul>
 
 <h2>Fast paths that are on by default</h2>
 <p>These are on by default and are worth checking only when a run is unexpectedly slow. Each has a switch to turn it off, meant for debugging.</p>
 <ul class="checks">
-  <li><code>CLIO_CFS_SHM_READ</code>: reads are served from shared memory without a round trip to the runtime. <code>0</code> forces every read through the runtime.</li>
   <li><code>CLIO_DIRECT_READ</code> and <code>CLIO_DIRECT_WRITE</code>, read by the runtime: a node-local RAM tier is read and written in place, without dispatching a separate task.</li>
   <li><code>CLIO_TASK_BATCHING</code>, read by the runtime: workers dequeue tasks in batches.</li>
 </ul>

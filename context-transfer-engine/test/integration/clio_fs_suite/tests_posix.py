@@ -620,6 +620,16 @@ def t_fsx(ctx):
   run_fsx(ctx, nodes=[0], ops=3000, seed=1234, maxlen=6 * MiB)
 
 
+@test('holes_shared_random', 'posix', max_nodes=1, timeout=1800)
+def t_holes_shared(ctx):
+  """Processes write random unaligned ranges of files that start as one
+  hole, sharing pages, with reads, page drops, mmap stores, truncates, a
+  link and a rename: a written byte never reads back as a hole."""
+  bad = ctx.ok(0, 'hole_model', timeout=900, dirpath=ctx.p(''), procs=6,
+               rounds=8, seed=20261218)
+  ctx.check(not bad, f'{len(bad)} mismatches: {bad[:3]}')
+
+
 @test('readdir_during_mutation', 'posix', max_nodes=1)
 def t_readdir_mut(ctx):
   """Names that exist for the whole scan must appear exactly once."""

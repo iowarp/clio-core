@@ -6,6 +6,7 @@
 #define CLIO_CTE_HASH_FS_FILESYSTEM_CLIENT_H_
 
 #include <clio_cte/core/core_client.h>
+#include <clio_cte/generic_fs/filesystem.h>
 #include <atomic>
 #include "clio_cte/hash_fs/api.h"
 
@@ -18,9 +19,6 @@
 // written in (FsSsize/FsOff/FsSsize) on every platform.
 #include "clio_cte/hash_fs/api.h"
 #include "clio_cte/hash_fs/posix_compat.h"
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 #include <cerrno>
 #include <unordered_map>
 #include <vector>
@@ -87,7 +85,8 @@ static constexpr dev_t kClioStDev = static_cast<dev_t>(0xC110);
  * filesystem operations routed through the filesystem chimod, which owns the
  * path->tag mapping, page-blob I/O, and per-file logical-size metadata.
  */
-class Client : public clio::cte::core::Client {
+class Client : public clio::cte::core::Client,
+               public clio::cte::fs::Filesystem {
  public:
   Client() = default;
   explicit Client(const clio::run::PoolId &fs_pool_id) { Init(fs_pool_id); }
@@ -345,14 +344,16 @@ class Client : public clio::cte::core::Client {
    * @param size the new size (never lowers it)
    * @param mtime_ns wall time (ns) of the last write the size covers, the
    *        file's new mtime; 0 = the time the push lands
+   * @param fence_gen truncate fence (AdvanceSizeTask::fence_gen_):
+   *        kNoSizeFence when the writes it covers just landed
    */
   clio::run::Future<AdvanceSizeTask> AsyncAdvanceSize(
       clio::run::u64 tag_packed, clio::run::u64 size,
-      clio::run::u64 mtime_ns = 0) {
+      clio::run::u64 mtime_ns = 0, clio::run::u64 fence_gen = kNoSizeFence) {
     // Local: the local container forwards to the inode's live home (the
     // encoded one, or its successor while that node is down).
     return AsyncAdvanceSizeAt(clio::run::PoolQuery::Local(), tag_packed, size,
-                              0u, mtime_ns);
+                              0u, mtime_ns, ~0u, fence_gen);
   }
 
   /**
@@ -366,16 +367,19 @@ class Client : public clio::cte::core::Client {
    * @param mtime_ns raise mode: the file's new mtime (0 = when it lands)
    * @param from the forwarding container (~0u: none; see
    *        AdvanceSizeTask::from_)
+   * @param fence_gen truncate fence (AdvanceSizeTask::fence_gen_)
    */
   clio::run::Future<AdvanceSizeTask> AsyncAdvanceSizeAt(
       const clio::run::PoolQuery &query, clio::run::u64 tag_packed,
       clio::run::u64 size, clio::run::u32 reserve,
-      clio::run::u64 mtime_ns = 0, clio::run::u32 from = ~0u) {
+      clio::run::u64 mtime_ns = 0, clio::run::u32 from = ~0u,
+      clio::run::u64 fence_gen = kNoSizeFence) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<AdvanceSizeTask>(clio::run::CreateTaskId(),
                                               pool_id_, query, tag_packed,
                                               size, reserve, mtime_ns);
     task->from_ = from;
+    task->fence_gen_ = fence_gen;
     return ipc->Send(task);
   }
 
@@ -777,10 +781,10 @@ class Client : public clio::cte::core::Client {
   // POSIX-SHAPED, but not POSIX-only: nothing here makes a system call. The
   // layer is a descriptor table and a set of seek offsets over the task API,
   // so what tied it to POSIX was its vocabulary -- ssize_t, off_t, O_SYNC --
-  // rather than its behaviour. That vocabulary comes from posix_compat.h now
-  // (FsSsize/FsOff), and the layer builds on Windows too. Offsets are FsOff
-  // and deliberately not off_t: MSVC's off_t is 32 bits and would cap every
-  // offset here at 2 GiB.
+  // rather than its behaviour. Its types come from posix_compat.h
+  // (FsSsize/FsOff) and O_SYNC from SystemInfo, so it builds everywhere.
+  // Offsets are FsOff and deliberately not off_t: MSVC's off_t is 32 bits
+  // and would cap every offset here at 2 GiB.
   //
   // THIS is the interface an interceptor calls. An adapter (POSIX, STDIO,
   // MPI-IO, libfuse) should own nothing but its handle table and its seek
@@ -804,36 +808,38 @@ class Client : public clio::cte::core::Client {
    * @param buf source bytes
    * @param count bytes to write
    * @param sync O_SYNC/O_DSYNC (writes already complete before returning)
+   * @param tag the file's packed id, 0 to go through the handle
    * @return bytes written, or -1 with errno set (ENOSPC for a full store,
-   *         ENOMEM when no buffer could be allocated, else EIO).
+   *         EHOSTDOWN when the page is only on a node that is down, ENOMEM
+   *         when no buffer could be allocated, else EIO).
    */
   FsSsize Write(clio::run::u64 handle, const std::string &path,
                 clio::run::u64 off, const void *buf, size_t count,
-                bool sync = false) {
+                bool sync = false, clio::run::u64 tag = 0) {
     (void)path;
     (void)sync;
     if (count == 0) {
       return 0;
     }
     auto *ipc = CLIO_IPC;
-    ctp::ipc::FullPtr<char> staging = ipc->AllocateBuffer(count);
+    ctp::ipc::FullPtr<char> staging = ipc->AcquireScratchBuffer(count);
     if (staging.IsNull()) {
       errno = ENOMEM;
       return -1;
     }
     std::memcpy(staging.ptr_, buf, count);
     auto fut = AsyncWrite(handle, off, count,
-                          ctp::ipc::ShmPtr<>(staging.shm_));
-    fut.Wait();
+                          ctp::ipc::ShmPtr<>(staging.shm_), tag);
+    const bool done = fut.Wait();
     FsSsize ret;
     if (fut->GetReturnCode() == 0) {
       ret = static_cast<FsSsize>(fut->bytes_written_);
     } else {
-      // The chimod reports a full store as ENOSPC; all else is EIO.
-      errno = fut->GetReturnCode() == ENOSPC ? ENOSPC : EIO;
+      const clio::run::u32 rc = fut->GetReturnCode();
+      errno = rc == ENOSPC || rc == EHOSTDOWN ? static_cast<int>(rc) : EIO;
       ret = -1;
     }
-    ipc->FreeBuffer(staging);
+    ipc->ReleaseScratchBuffer(staging, done);
     return ret;
   }
 
@@ -847,21 +853,23 @@ class Client : public clio::cte::core::Client {
    * @param off file offset
    * @param buf destination
    * @param count bytes to read
+   * @param tag the file's packed id, 0 to go through the handle
    * @return bytes read (possibly 0 at EOF), or -1 with errno set.
    */
   FsSsize Read(clio::run::u64 handle, const std::string &path,
-               clio::run::u64 off, void *buf, size_t count) {
+               clio::run::u64 off, void *buf, size_t count,
+               clio::run::u64 tag = 0) {
     if (count == 0) {
       return 0;
     }
     auto *ipc = CLIO_IPC;
-    ctp::ipc::FullPtr<char> shm = ipc->AllocateBuffer(count);
+    ctp::ipc::FullPtr<char> shm = ipc->AcquireScratchBuffer(count);
     if (shm.IsNull()) {
       errno = ENOMEM;
       return -1;
     }
-    auto t = AsyncRead(handle, off, count, ctp::ipc::ShmPtr<>(shm.shm_));
-    t.Wait();
+    auto t = AsyncRead(handle, off, count, ctp::ipc::ShmPtr<>(shm.shm_), tag);
+    const bool done = t.Wait();
     FsSsize ret;
     if (t->GetReturnCode() == 0) {
       size_t got = static_cast<size_t>(t->bytes_read_);
@@ -873,7 +881,7 @@ class Client : public clio::cte::core::Client {
       errno = t->GetReturnCode() == EHOSTDOWN ? EHOSTDOWN : EIO;
       ret = -1;
     }
-    ipc->FreeBuffer(shm);
+    ipc->ReleaseScratchBuffer(shm, done);
     return ret;
   }
 
@@ -919,6 +927,39 @@ class Client : public clio::cte::core::Client {
   int SyncTagWindow(const clio::cte::core::TagId &tag,
                     bool *peer_lost = nullptr);
 
+  /** What the syncs of one fsync say about lost nodes. */
+  struct SyncVerdict {
+    bool lost_node = false;          ///< a container's node was down
+    bool open = false;               ///< it may be withdrawn in a moment
+    clio::run::u64 liveness_ns = 0;  ///< see SyncTagDurable
+    std::vector<clio::run::u64> dropped;  ///< of every sync so far
+  };
+
+  /**
+   * After a sync met a lost node, sync again until it routes around the node,
+   * the node answers, or its verdict is open. A transport that fails a send
+   * outright can return the lost-node code before the cluster has declared
+   * the node dead (#1637). Bounded by kSyncLostRetryMs.
+   * @param tag the file's tag
+   * @param v in: what the sync before said; out: what they all said
+   * @return the last sync's result, see SyncTagDurable
+   */
+  static int SyncPastLostNode(const clio::cte::core::TagId &tag,
+                              SyncVerdict *v);
+
+  /**
+   * After a cut link heals, nodes still hold each other dead until a liveness
+   * probe is answered: an fsync then would report bytes lost that are not
+   * (#1764). Sync again until those verdicts are withdrawn or confirmed, for
+   * IpcManager::ReturnWaitSec() at most.
+   * @param tag the file's tag
+   * @param opened_ns when its unsynced window opened
+   * @param v in and out: what the last sync said
+   * @return the last sync's result, see SyncTagDurable
+   */
+  static int AwaitVerdicts(const clio::cte::core::TagId &tag,
+                           clio::run::u64 opened_ns, SyncVerdict *v);
+
   /** Whether getattr reports a path exists, and its size (one task). */
   bool GetAttr(const std::string &path, bool *exists, clio::run::u64 *size) {
     auto t = AsyncGetattr(path);
@@ -957,6 +998,12 @@ class Client : public clio::cte::core::Client {
     int flags = 0;              ///< open() flags
     /** The file's CTE tag (from the open reply); null = use the tasks. */
     clio::cte::core::TagId tag = clio::cte::core::TagId::GetNull();
+    /** Latest data loss of the file this descriptor reported (LossNote). */
+    clio::run::u64 loss_seen = 0;
+
+    /** @return the tag for a data task: the task then runs on this node's
+     *  container and outlives the home that issued the handle; 0 = none */
+    clio::run::u64 DataTag() const { return tag.IsNull() ? 0 : FsPack(tag); }
   };
 
   /** A path is intercepted iff it carries the clio:: marker. */
@@ -967,20 +1014,11 @@ class Client : public clio::cte::core::Client {
   /** O_SYNC/O_DSYNC keep the blocking behaviour: the caller asked for
    *  durability over latency, and honouring that is the point of the flag. */
   static bool IsSyncFd(int flags) {
-#ifdef O_DSYNC
-    if (flags & O_DSYNC) return true;
-#endif
-#ifdef O_SYNC
-    return (flags & O_SYNC) != 0;
-#else
-    /* MSVC defines neither, so no caller there can have requested it. */
-    (void)flags;
-    return false;
-#endif
+    return ctp::SystemInfo::IsSyncOpenFlags(flags);
   }
 
   /** Whether fd was issued by us (and is still open). */
-  bool IsFdTracked(int fd) {
+  bool IsFdTracked(int fd) override {
     if (fd < kCfsFdBase) {
       return false;
     }
@@ -1017,7 +1055,10 @@ class Client : public clio::cte::core::Client {
   }
 
   /** Bind the filesystem pool on first tracked use. */
-  static bool EnsureInit();
+  bool EnsureInit();
+
+  /** Create() bound this client itself (it may not be the singleton). */
+  bool connected_ = false;
 
   /**
    * open(2) for a `clio::`-prefixed path (the interception adapters). With
@@ -1028,18 +1069,46 @@ class Client : public clio::cte::core::Client {
    * @param mode creation mode
    * @return a descriptor, or -1 with errno set
    */
-  int OpenFd(const std::string &raw_path, int flags, int mode);
-  FsSsize ReadFd(int fd, void *buf, size_t count);
-  FsSsize WriteFd(int fd, const void *buf, size_t count);
-  FsSsize PreadFd(int fd, void *buf, size_t count, FsOff offset);
-  FsSsize PwriteFd(int fd, const void *buf, size_t count, FsOff offset);
-  FsOff SeekFd(int fd, FsOff offset, int whence);
-  FsOff TellFd(int fd);
-  FsOff SizeFd(int fd);
-  int CloseFd(int fd);
-  /** fsync(2): make the file durable (SyncDurable). Writes are synchronous,
-   *  so there is nothing to drain first. */
-  int SyncFd(int fd);
+  int OpenFd(const std::string &raw_path, int flags, int mode) override;
+  FsSsize ReadFd(int fd, void *buf, size_t count) override;
+  FsSsize WriteFd(int fd, const void *buf, size_t count) override;
+  FsSsize PreadFd(int fd, void *buf, size_t count, FsOff offset) override;
+  FsSsize PwriteFd(int fd, const void *buf, size_t count, FsOff offset) override;
+  FsOff SeekFd(int fd, FsOff offset, int whence) override;
+  FsOff TellFd(int fd) override;
+  FsOff SizeFd(int fd) override;
+  int CloseFd(int fd) override;
+  /** fsync(2): publish what this process buffered (PublishWrites) and make
+   *  the file durable (SyncDurable). A lost write is reported once by every
+   *  descriptor that was open when it was lost, as Linux does. */
+  int SyncFd(int fd) override;
+
+ protected:
+  /**
+   * Hand the file's home whatever this process buffered of the file. hash_fs
+   * buffers nothing; a module with a client-side data path overrides it.
+   * @param of the open file
+   * @return 0 or a positive errno
+   */
+  virtual int PublishWrites(const OpenFile &of) {
+    (void)of;
+    return 0;
+  }
+
+  /**
+   * Where an O_APPEND write lands: `count` bytes reserved at the end of the
+   * file by its home, which orders the appends of every node.
+   * @param of the open file
+   * @param count bytes being appended
+   * @param off receives the offset
+   * @return 0 or a positive errno
+   */
+  int ReserveAppend(const OpenFile &of, size_t count, clio::run::u64 *off);
+
+  /** Set a descriptor's offset (after an append). */
+  void SetFdOffset(int fd, clio::run::u64 off);
+
+ public:
 
   // ---- fsync(2) durability (shared by the interceptors and FUSE) ----
 
@@ -1070,12 +1139,14 @@ class Client : public clio::cte::core::Client {
    *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
    *        enters it and transit can only make it later
    * @param dropped out (optional): appended SyncTagTask::dropped_ids_
+   * @param open out (optional): SyncTagTask::verdict_open_
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
                             clio::run::u64 *liveness_change_ns = nullptr,
-                            std::vector<clio::run::u64> *dropped = nullptr);
+                            std::vector<clio::run::u64> *dropped = nullptr,
+                            bool *open = nullptr);
 
   /**
    * fsync(2)'s size step: whoever serves the inode stores its record, with
@@ -1118,11 +1189,14 @@ class Client : public clio::cte::core::Client {
    * @return 0 or -EIO
    */
   int SyncMetaDurable();
-  int FtruncateFd(int fd, FsOff length);
-  int TruncatePath(const std::string &raw_path, FsOff length);
-  int RemovePath(const std::string &raw_path);
-  int RenamePath(const std::string &raw_src, const std::string &raw_dst);
-  int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out);
+  int FtruncateFd(int fd, FsOff length) override;
+  int TruncatePath(const std::string &raw_path, FsOff length) override;
+  int RemovePath(const std::string &raw_path) override;
+  int RenamePath(const std::string &raw_src, const std::string &raw_dst) override;
+  int ReaddirPath(const std::string &raw_path, std::vector<std::string> *out) override;
+  int ReaddirPlusPath(const std::string &raw_path,
+                      std::vector<clio::cte::fs::FsDirEntry> *out) override;
+  int LinkPath(const std::string &target, const std::string &link) override;
 
   /** Stable 64-bit synthetic inode from the bare path. */
   static uint64_t SyntheticInode(const std::string &path) {
@@ -1136,7 +1210,7 @@ class Client : public clio::cte::core::Client {
     std::memset(buf, 0, sizeof(StatT));
     buf->st_dev = kClioStDev;
     buf->st_ino = SyntheticInode(path);
-    buf->st_mode = S_IFREG | 0644;
+    buf->st_mode = clio::cte::fs::kFsModeReg | 0644;
     buf->st_nlink = 1;
     buf->st_uid = CTP_SYSTEM_INFO->uid_;
     buf->st_gid = CTP_SYSTEM_INFO->gid_;
@@ -1156,6 +1230,56 @@ class Client : public clio::cte::core::Client {
           static_cast<decltype(buf->st_blocks)>((size + 511) / 512);
     }
   }
+
+  // ---- clio::cte::fs::Filesystem (#1509) ---------------------------------
+
+  /**
+   * Filesystem::Create: attach to the pool @p pool_name through this
+   * module's Create (a get-or-create by name: it returns the composed pool's
+   * id), bind the pools it is configured with, and become this process's
+   * client of the module, as CLIO_CFS_CLIENT_INIT does for the singleton.
+   * @return false if the pool does not exist or did not report its pools
+   */
+  bool Create(const std::string &pool_name) override;
+
+  /**
+   * Filesystem::StatFdInfo: fstat(2) into an FsStat -- the same answer as
+   * stat(2) of the file's path, or (the name is gone) its size alone.
+   */
+  int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {
+    OpenFile of;
+    if (!LookupFd(fd, &of)) return -1;
+    if (StatPathInfo(of.path, out) == 0) return 0;
+    return StatFd(fd, out);
+  }
+
+
+  // Filesystem namespace operations (#1518): 0, or -1 with errno set.
+  int StatPathInfo(const std::string &path,
+                   clio::cte::fs::FsStat *out) override;
+  int MkdirPath(const std::string &path, uint32_t mode) override;
+  int RmdirPath(const std::string &path) override;
+  int SymlinkPath(const std::string &target, const std::string &path) override;
+  int ReadlinkPath(const std::string &path, std::string *target) override;
+  int ChmodPath(const std::string &path, uint32_t mode) override;
+  int UtimensPath(const std::string &path, int64_t atime_ns,
+                  int64_t mtime_ns) override;
+  int GetxattrPath(const std::string &path, const std::string &name,
+                   std::string *value) override;
+  int SetxattrPath(const std::string &path, const std::string &name,
+                   const std::string &value, int flags) override;
+  int ListxattrPath(const std::string &path,
+                    std::vector<std::string> *names) override;
+  int RemovexattrPath(const std::string &path,
+                      const std::string &name) override;
+  clio::cte::fs::FsSsize ReadResidentFd(int fd, void *buf, size_t count,
+                                        clio::cte::fs::FsOff offset) override;
+  /**
+   * Kernel caching a mount may do: attributes and names for a second, pages
+   * across opens while a file is unchanged, and on a one-container volume
+   * the writeback cache (no other node can grow a file behind the mount).
+   */
+  clio::cte::fs::FsCacheHints CacheHints() override;
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */
   template <typename StatT>
@@ -1198,7 +1322,7 @@ class Client : public clio::cte::core::Client {
 #endif  // CTP_IS_HOST
 
 #if CTP_IS_HOST
- private:
+ protected:  // a derived module's client (shm_hashfs) keeps this table
   // Bound by BindPools from the filesystem pool's own config.
   clio::cte::core::Client data_cte_;
   clio::cte::stream::Client stream_;

@@ -20,7 +20,7 @@ facts: Time | 15 minutes ; Modules | clio_cte_core_ext, clio_cee ; Search | BM25
 <ol>
   <li>Uncomment the <code>clio_cte_indexer</code> entry (pool <code>564.0</code>, <code>next_pool_id: "568.0"</code>).</li>
   <li>In the shm cache entry (<code>clio_cte_core_shm_cache_writethru</code>), set <code>entry_pool_id: "564.0"</code>.</li>
-  <li>In the CAE (<code>clio_cae_core</code>), stream (<code>clio_cte_stream</code>) and filesystem (<code>clio_cte_filesystem</code>) entries, set <code>next_pool_id: "564.0"</code>.</li>
+  <li>In the CAE (<code>clio_cae_core</code>), stream (<code>clio_cte_stream</code>) and filesystem (<code>clio_cte_hash_fs</code>) entries, set <code>next_pool_id: "564.0"</code>.</li>
 </ol>
 <p>Restart the runtime (<code>clio-run stop</code>, then <code>clio-run start</code>) and remount. <a href="#narrow-what-gets-indexed">Narrow what gets indexed</a> shows how to scope it to text files.</p>
 

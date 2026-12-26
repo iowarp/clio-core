@@ -531,22 +531,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::atomic<clio::run::u64> missed_notes_{0};
   /** Missed blobs brought up to date per commit at the holder. */
   static constexpr size_t kCatchUpBatch = 1024;
-  /** Guards the two members below. */
   std::mutex remirror_mu_;
-  /** A tag xattr change a copy holder missed. */
-  struct OwedXattr {
-    TagId tag_;
-    std::string key_;
-    /** RejoinNoticeSeq() when it was missed. Once that has moved on, this
-     *  node was held dead: a stand-in may have a newer value, on that very
-     *  holder even, which must not be overwritten with this owner's. */
-    clio::run::u64 rejoin_seq_ = 0;
-  };
-  /** Tag xattrs a holder missed, by holder: BlobKey(tag, key) -> what.
-   *  Guarded by remirror_mu_. */
-  std::unordered_map<clio::run::u32,
-                     std::unordered_map<std::string, OwedXattr>>
-      xattr_remirror_;
   /** Per holder: when its re-copies may next be tried, and the current
    *  backoff (ms). A holder that copied nothing in a whole pass (e.g. its
    *  disk tier is full) is retried with exponential backoff instead of every
@@ -583,12 +568,29 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  @param total blobs tried */
   void NoteRemirrorPass(clio::run::u32 holder, clio::run::u32 done,
                         size_t total);
-  /** Remember that `holder` missed a change of a tag xattr.
-   *  @param holder the container
-   *  @param tag the tag
-   *  @param key the xattr's key */
-  void NoteXattrRemirror(clio::run::u32 holder, const TagId &tag,
-                         const std::string &key);
+  /** What came of sending a holder one tag xattr it missed. */
+  enum class XattrSent { kDone, kFailed, kKept };
+  /**
+   * Send `holder` this owner's value of one tag xattr, or its absence.
+   * @param tag the tag
+   * @param key the xattr's key
+   * @param holder the container
+   * @param out kDone: the holder has it. kKept: the holder changed it itself
+   *        while it stood in for this node and keeps that; nothing was
+   *        overwritten
+   */
+  clio::run::TaskResume SendXattr(TagId tag, std::string key,
+                                  clio::run::u32 holder, XattrSent &out);
+  /**
+   * Send `holder` a tag xattr it missed; an empty key means that every xattr
+   * of the tag was removed.
+   * @param tag the tag
+   * @param key the xattr's key, or empty
+   * @param holder the container
+   * @param out see SendXattr
+   */
+  clio::run::TaskResume ReMirrorXattr(TagId tag, std::string key,
+                                      clio::run::u32 holder, XattrSent &out);
   /** TagXattr of a new tag's first record (kTagXattrNewTag, #1727). The
    *  copies are asked before this owner stores it: one that lost its disk
    *  has nothing of a tag in use, and must not hold the new record under it,
@@ -601,18 +603,6 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume TagXattrNewTag(
       clio::run::shared_ptr<clio::cte::core::TagXattrTask> &task, TagId tag,
       std::string key, std::string value);
-  /** @return the missed xattrs of every holder that is alive, removed from
-   *  the list */
-  std::vector<std::pair<clio::run::u32, std::vector<OwedXattr>>>
-  TakeDueXattrRemirrors();
-  /** Bring one tag xattr of `holder` up to this owner's value.
-   *  @param x the xattr
-   *  @param holder the container
-   *  @param ok true when the holder has it (or its removal) */
-  clio::run::TaskResume ReMirrorXattr(const OwedXattr &x,
-                                      clio::run::u32 holder, bool &ok);
-  /** Send every returned holder the xattrs it missed (HandoffSweep). */
-  clio::run::TaskResume ReMirrorXattrs();
   /** How much ReMirror() has to copy. A primary that was dropped or lost
    *  bytes in a restart is refilled from this node's replicas first.
    *  @param tag the blob's tag
@@ -1012,6 +1002,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** A hand-back push the owner cannot take now: an operation replacing the
    *  blob is running. Not applied; stays in the stand-in's log. */
   static constexpr clio::run::u32 kHandoffBusyRc = 7742;
+  /** A hand-back landed that no round's end drops from the caches above. */
+  std::atomic<bool> late_landed_{false};
+  std::atomic<clio::run::u64> late_dropped_ms_{0};  ///< last drop for those
+  /** Drop what the caches above hold, once for all hand-backs that landed
+   *  late, and at most every 100 ms: a drop costs the whole clean cache. The
+   *  sweep calls this too, for those that landed since the last one. */
+  void DropForLateHandbacks();
   /**
    * Test hook CLIO_TEST_LATE_PUSH_FILE: while that file names `op`, hold a
    * hand-back as if it were still on its way here.

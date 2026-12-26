@@ -47,6 +47,7 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_runtime/admin/admin_tasks.h>
 #include <clio_cte/core/blob_batch.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/cache_base/cache_config.h>
@@ -264,6 +265,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 containers_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
     clio::run::u64 liveness_age_ns_ = ~0ull;
+    clio::run::u32 verdict_open_ = 0;
     std::vector<clio::run::u64> dropped_ids_;
     clio::run::u32 data_rc_ = 0;
     std::vector<clio::run::u64> failures_;
@@ -735,6 +737,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
                   const FlushStats *flushed = nullptr);
   void RegisterStopFlush(const clio::run::PoolId &self_pool);
 
+  /**
+   * Whether this node must refuse a request for a blob it owns, because it
+   * can't reach most of the other nodes.
+   * @param sent the request was sent to it as the owner: by another node, or
+   *        by a program here through the owner's address
+   */
+  bool RefusesAsOwner(bool sent);
+  core::MinorityFlag cut_off_;  ///< RefusesAsOwner's
   /**
    * The container that applies this cache's policy to a blob: its owner
    * (BlobHash, with the core's failover). Tasks reach this pool on other
