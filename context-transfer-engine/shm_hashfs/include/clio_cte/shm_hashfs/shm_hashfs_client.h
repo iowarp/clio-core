@@ -91,6 +91,11 @@ class Client : public clio::cte::hash_fs::Client {
  protected:
   /** Land this process's pages of the file and record its size at the home. */
   int PublishWrites(const OpenFile &of) override;
+  bool HasUnpublished(u64 id) override {
+    u64 size = 0, mtime = 0;
+    dp_.Adjust(id, &size, &mtime);
+    return size != 0 || mtime != 0;
+  }
 
  private:
   /**

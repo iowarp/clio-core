@@ -243,6 +243,7 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   // What the kernel may cache is the filesystem's call: it knows who else
   // changes its files. CLIO_FUSE_* variables override it (benchmarks, or a
   // user who knows the workload).
+  g_fs->MountStarted();
   const clio::cte::fs::FsCacheHints h = g_fs->CacheHints();
   cfg->use_ino = 1;
   cfg->attr_timeout = EnvSeconds("CLIO_FUSE_ATTR_TIMEOUT", h.attr_timeout_s);
@@ -269,6 +270,10 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
                cfg->attr_timeout, cfg->entry_timeout, cfg->negative_timeout,
                cfg->auto_cache ? "on" : "off", g_writeback ? "on" : "off");
   return nullptr;
+}
+
+void Destroy(void *) {
+  if (g_fs != nullptr) g_fs->MountStopped();
 }
 
 int GetAttrStat(const char *path, FuseStat *st, fuse_file_info *fi) {
@@ -679,6 +684,7 @@ fuse_operations MakeOps() {
   fuse_operations ops;
   std::memset(&ops, 0, sizeof(ops));
   ops.init = Init;
+  ops.destroy = Destroy;
   ops.getattr = GetAttr;
   ops.readdir = ReadDir;
   ops.mkdir = Mkdir;

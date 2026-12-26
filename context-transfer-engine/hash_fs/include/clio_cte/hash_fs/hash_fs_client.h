@@ -78,6 +78,17 @@ static constexpr size_t kCfsBlkSize = 1024 * 1024;
 /** Synthetic device id -- same for every clio:: file. */
 static constexpr dev_t kClioStDev = static_cast<dev_t>(0xC110);
 
+class StatCache;  // fs_stat_cache.h
+
+/** One inode as Getattr reported it. */
+struct StatItem {
+  clio::cte::fs::FsStat st;
+  clio::run::u64 id = 0;   ///< packed inode id
+  bool is_dir = false;
+  bool is_symlink = false;
+  bool has_xattr = true;   ///< false: it has no extended attributes
+};
+
 /**
  * Filesystem client — the single API every interceptor (POSIX, STDIO,
  * libfuse, HDF5 VFD, MPI-IO) calls. Inherits the full CTE core client (so all
@@ -1099,6 +1110,41 @@ class Client : public clio::cte::core::Client,
   int CloseLoss(const OpenFile &of, clio::run::u64 *loss_seen);
 
   /**
+   * Whether this process holds writes of a file its home does not know of.
+   * @param id the file's packed id
+   */
+  virtual bool HasUnpublished(clio::run::u64 id) {
+    (void)id;
+    return false;
+  }
+
+  /** @return whether the size of inode `id` may be kept in the StatCache:
+   *          this process is not writing it */
+  bool KeepSize(clio::run::u64 id);
+
+  /** Reports a change this process made to the StatCache when it goes out of
+   *  scope, whatever the change returned. */
+  class ChangeNote {
+   public:
+    /** @param names whether the name itself changes, not just its inode */
+    ChangeNote(Client *c, std::string path, bool names)
+        : c_(c), path_(std::move(path)), names_(names) {}
+    ~ChangeNote();
+    ChangeNote(const ChangeNote &) = delete;
+    ChangeNote &operator=(const ChangeNote &) = delete;
+
+   private:
+    Client *c_;
+    std::string path_;
+    bool names_;
+  };
+  /** Report a change of an inode's attributes to the StatCache. */
+  void NoteInode(const clio::cte::core::TagId &tag);
+  /** Stat an open file by its inode (its name may have moved or gone);
+   *  needs the StatCache. @return 0, or -1 with errno */
+  int StatTag(const clio::cte::core::TagId &tag, clio::cte::fs::FsStat *out);
+
+  /**
    * Hand the file's home whatever this process buffered of the file. hash_fs
    * buffers nothing; a module with a client-side data path overrides it.
    * @param of the open file
@@ -1263,6 +1309,7 @@ class Client : public clio::cte::core::Client,
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {
     OpenFile of;
     if (!LookupFd(fd, &of)) return -1;
+    if (stat_cache_ != nullptr && !of.tag.IsNull()) return StatTag(of.tag, out);
     if (StatPathInfo(of.path, out) == 0) return 0;
     return StatFd(fd, out);
   }
@@ -1301,6 +1348,19 @@ class Client : public clio::cte::core::Client,
    * stay buffered, so shared mmap keeps working there.
    */
   clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
+  /** Keep names and attributes in this process under leases (StatCache). */
+  void MountStarted() override;
+  /** Give the leases up. */
+  void MountStopped() override;
+
+  /**
+   * What a Getattr reply says of an inode that exists.
+   * @param t the completed task
+   * @param out receives the attributes, the id and the type
+   */
+  static void FillItem(const GetattrTask &t, StatItem *out);
+  /** @return the errno a task's return code stands for */
+  static int ErrnoOf(clio::run::u32 rc);
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */
   template <typename StatT>
@@ -1355,6 +1415,8 @@ class Client : public clio::cte::core::Client,
   mutable std::mutex fd_mu_;
   std::unordered_map<int, OpenFile> fds_;
   int next_fd_ = kCfsFdBase;
+  /** Set by MountStarted only; a copy of a client has none. */
+  std::shared_ptr<StatCache> stat_cache_;
 #endif
 };
 

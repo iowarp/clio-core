@@ -221,6 +221,15 @@ class CLIO_CTE_GFS_API Filesystem {
   virtual FsCacheHints CacheHints() { return FsCacheHints(); }
 
   /**
+   * This process serves a kernel mount from now on: it lives long and sees
+   * every path walk. A filesystem may start keeping state for it (names and
+   * attributes under leases). Called once, before CacheHints.
+   */
+  virtual void MountStarted() {}
+  /** The mount ended: give up what MountStarted took. */
+  virtual void MountStopped() {}
+
+  /**
    * How a kernel mount should treat a file it has just opened.
    * @param fd the descriptor OpenFd returned
    * @param pid the process that opened it (0 if unknown)

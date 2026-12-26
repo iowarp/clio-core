@@ -1,0 +1,327 @@
+/*
+ * Copyright (c) 2024, Gnosis Research Center, Illinois Institute of Technology
+ * All rights reserved.
+ *
+ * This file is part of IOWarp Core.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+#include <clio_cte/hash_fs/fs_canonical.h>
+#include <clio_cte/hash_fs/fs_stat_cache.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <utility>
+
+namespace clio::cte::hash_fs {
+
+namespace {
+using clio::run::u32;
+using clio::run::u64;
+
+/** @return this process's steady clock in ms */
+u64 NowMs() {
+  return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now()
+                                  .time_since_epoch()).count());
+}
+}  // namespace
+
+StatCache::StatCache(Client *client, KeepFn keep)
+    : client_(client), keep_(std::move(keep)),
+      holder_(*client,
+              [this](const std::vector<LeaseRevoke> &r) { OnRevokes(r); }) {
+  holder_.Start();
+}
+
+void StatCache::Stop() {
+  holder_.Stop();
+  std::unique_lock<std::shared_mutex> g(mu_);
+  DropAllLocked({++own_seq_, 0, 0});
+}
+
+std::string StatCache::Key(u64 dir, const std::string &name) {
+  // Folded: a revoke names the canonical spelling, whatever was looked up.
+  std::string k(reinterpret_cast<const char *>(&dir), sizeof(dir));
+  return k + FsFold(name);
+}
+
+bool StatCache::Split(const std::string &path, std::vector<std::string> *out) {
+  if (path.empty() || path[0] != '/') return false;
+  for (size_t i = 0; i < path.size();) {
+    size_t end = path.find('/', i);
+    if (end == std::string::npos) end = path.size();
+    if (end > i) {
+      out->push_back(path.substr(i, end - i));
+      if (out->back() == "." || out->back() == "..") return false;
+    }
+    i = end + 1;
+  }
+  return true;
+}
+
+StatCache::Begun StatCache::Begin() {
+  std::shared_lock<std::shared_mutex> g(mu_);
+  return {own_seq_, NowMs()};
+}
+
+bool StatCache::ChangedLocked(const Mark &m, const Begun &b, u64 seq) const {
+  if (m.own > b.own) return true;
+  // A revoke older than a lease cannot concern a lease still running; it is
+  // ignored so a restarted runtime's sequence, which begins again, does not
+  // look older than it forever.
+  return m.revoke > seq && NowMs() < m.revoke_ms + kMaxDaemonLeaseMs;
+}
+
+bool StatCache::FindName(u64 dir, const std::string &name, Name *out) {
+  std::shared_lock<std::shared_mutex> g(mu_);
+  auto it = names_.find(Key(dir, name));
+  if (it == names_.end() || it->second.name != name ||
+      it->second.until_ms <= NowMs()) {
+    return false;
+  }
+  *out = it->second;
+  return true;
+}
+
+bool StatCache::FindAttr(u64 id, Item *out) {
+  std::shared_lock<std::shared_mutex> g(mu_);
+  auto it = attrs_.find(id);
+  if (it == attrs_.end() || !it->second.sized ||
+      it->second.until_ms <= NowMs()) {
+    return false;
+  }
+  *out = it->second.item;
+  return true;
+}
+
+void StatCache::TrimLocked() {
+  if (names_.size() < kMaxItems && attrs_.size() < kMaxItems) return;
+  const u64 now = NowMs();
+  for (auto it = names_.begin(); it != names_.end();) {
+    it = it->second.until_ms <= now ? names_.erase(it) : std::next(it);
+  }
+  for (auto it = attrs_.begin(); it != attrs_.end();) {
+    it = it->second.until_ms <= now ? attrs_.erase(it) : std::next(it);
+  }
+  // Still nearly full: start over rather than scan again at every insert.
+  if (names_.size() > kMaxItems / 4 * 3) names_.clear();
+  if (attrs_.size() > kMaxItems / 4 * 3) attrs_.clear();
+}
+
+void StatCache::Keep(const Begun &b, const GetattrTask &t, u64 dir,
+                     const std::string &name, const Item &item, bool sized) {
+  std::unique_lock<std::shared_mutex> g(mu_);
+  if (ChangedLocked(all_mark_, b, t.grant_seq_)) return;
+  TrimLocked();
+  if (dir != 0 && t.name_ms_ != 0) {
+    const std::string key = Key(dir, name);
+    const Mark &m = name_marks_[std::hash<std::string>()(key) % kBuckets];
+    if (!ChangedLocked(m, b, t.grant_seq_)) {
+      names_[key] = Name{name, item.id, item.is_dir, item.is_symlink,
+                         b.at_ms + t.name_ms_};
+    }
+  }
+  if (item.id == 0 || t.attr_ms_ == 0) return;
+  const Mark &m = attr_marks_[std::hash<u64>()(item.id) % kBuckets];
+  if (!ChangedLocked(m, b, t.grant_seq_)) {
+    attrs_[item.id] = Attr{item, sized, b.at_ms + t.attr_ms_};
+  }
+}
+
+int StatCache::FetchName(u64 dir, const std::string &name, Item *out) {
+  const Begun b = Begin();
+  auto t = client_->AsyncGetattrLeased(
+      FsDirIdPath(dir, name), holder_.Id(),
+      kGetattrLeaseAttr | kGetattrLeaseName, kMaxDaemonLeaseMs, dir, name);
+  t.Wait();
+  if (t->GetReturnCode() != 0) return Client::ErrnoOf(t->GetReturnCode());
+  if (t->exists_ == 0) {
+    Keep(b, *t, dir, name, Item(), false);
+    return ENOENT;
+  }
+  Client::FillItem(*t, out);
+  // Without an inode number there is nothing to key the attributes by.
+  if (out->id != 0) Keep(b, *t, dir, name, *out, keep_(out->id));
+  return 0;
+}
+
+int StatCache::StatId(u64 id, bool is_dir, Item *out) {
+  if (FindAttr(id, out)) return 0;
+  const Begun b = Begin();
+  auto t = client_->AsyncGetattrLeased(
+      is_dir ? FsDirIdPath(id) : FsIdStatPath(id), holder_.Id(),
+      kGetattrLeaseAttr, kMaxDaemonLeaseMs);
+  t.Wait();
+  if (t->GetReturnCode() != 0) return Client::ErrnoOf(t->GetReturnCode());
+  if (t->exists_ == 0) return ENOENT;
+  Client::FillItem(*t, out);
+  if (out->id == id) Keep(b, *t, 0, std::string(), *out, keep_(id));
+  return 0;
+}
+
+StatCache::u64 StatCache::RootId(int *rc) {
+  *rc = 0;
+  {
+    std::shared_lock<std::shared_mutex> g(mu_);
+    if (root_id_ != 0) return root_id_;
+  }
+  auto t = client_->AsyncGetattr("/");
+  t.Wait();
+  *rc = t->GetReturnCode() != 0 ? Client::ErrnoOf(t->GetReturnCode())
+        : t->exists_ == 0       ? ENOENT
+                                : 0;
+  if (*rc != 0) return 0;
+  std::unique_lock<std::shared_mutex> g(mu_);
+  root_id_ = t->ino_;  // the root is never replaced
+  return root_id_;
+}
+
+int StatCache::Stat(const std::string &path, Item *out) {
+  std::vector<std::string> parts;
+  if (!Split(path, &parts)) return -1;
+  int rc = 0;
+  u64 dir = RootId(&rc);
+  if (rc != 0) return rc;
+  if (dir == 0) return -1;
+  if (parts.empty()) return StatId(dir, true, out);
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const bool last = i + 1 == parts.size();
+    Name n;
+    if (!FindName(dir, parts[i], &n)) {
+      rc = FetchName(dir, parts[i], out);
+      if (rc != 0 || last) return rc;
+      n.id = out->id;
+      n.is_dir = out->is_dir;
+      n.is_symlink = out->is_symlink;
+      if (n.id == 0) return -1;
+    } else if (n.id == 0) {
+      return ENOENT;
+    } else if (last) {
+      rc = StatId(n.id, n.is_dir, out);
+      // Its inode is gone: the name was removed or replaced a moment ago.
+      return rc == ENOENT ? FetchName(dir, parts[i], out) : rc;
+    }
+    if (n.is_symlink) return -1;
+    if (!n.is_dir) return ENOTDIR;
+    dir = n.id;
+  }
+  return -1;
+}
+
+bool StatCache::NoXattrs(const std::string &path) {
+  std::vector<std::string> parts;
+  if (!Split(path, &parts)) return false;
+  std::shared_lock<std::shared_mutex> g(mu_);
+  const u64 now = NowMs();
+  u64 id = root_id_;
+  for (const std::string &p : parts) {
+    auto it = names_.find(Key(id, p));
+    if (it == names_.end() || it->second.name != p ||
+        it->second.until_ms <= now) {
+      return false;
+    }
+    id = it->second.id;
+  }
+  auto a = attrs_.find(id);
+  return id != 0 && a != attrs_.end() && a->second.until_ms > now &&
+         !a->second.item.has_xattr;
+}
+
+void StatCache::DropAllLocked(Mark now) {
+  names_.clear();
+  attrs_.clear();
+  all_mark_.own = std::max(all_mark_.own, now.own);
+  if (now.revoke != 0) {
+    all_mark_.revoke = now.revoke;
+    all_mark_.revoke_ms = now.revoke_ms;
+  }
+}
+
+void StatCache::OwnInodeLocked(u64 id) {
+  attr_marks_[std::hash<u64>()(id) % kBuckets].own = own_seq_;
+  attrs_.erase(id);
+}
+
+void StatCache::OwnInode(u64 id) {
+  std::unique_lock<std::shared_mutex> g(mu_);
+  ++own_seq_;
+  OwnInodeLocked(id);
+}
+
+void StatCache::OwnPath(const std::string &path, bool name_changed) {
+  std::vector<std::string> parts;
+  const bool plain = Split(path, &parts) && !parts.empty();
+  std::unique_lock<std::shared_mutex> g(mu_);
+  ++own_seq_;
+  u64 dir = 0, id = root_id_;
+  std::string key;
+  bool known = plain && id != 0;
+  for (size_t i = 0; known && i < parts.size(); ++i) {
+    dir = id;
+    key = Key(dir, parts[i]);
+    auto it = names_.find(key);
+    known = it != names_.end() && it->second.until_ms > NowMs();
+    if (known) id = it->second.id;  // 0: it did not exist before
+  }
+  if (!known) {
+    // Which inodes changed is not known here: keep nothing read before now.
+    DropAllLocked({own_seq_, 0, 0});
+    return;
+  }
+  if (id != 0) OwnInodeLocked(id);
+  if (!name_changed) return;
+  OwnInodeLocked(dir);
+  name_marks_[std::hash<std::string>()(key) % kBuckets].own = own_seq_;
+  names_.erase(key);
+}
+
+void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
+  std::unique_lock<std::shared_mutex> g(mu_);
+  const u64 now = NowMs();
+  for (const LeaseRevoke &r : revs) {
+    if (r.kind_ == kRevokeAttr) {
+      Mark &m = attr_marks_[std::hash<u64>()(r.id_) % kBuckets];
+      m.revoke = r.seq_;
+      m.revoke_ms = now;
+      attrs_.erase(r.id_);
+    } else if (r.kind_ == kRevokeEntry) {
+      const std::string key = Key(r.id_, r.name_);
+      Mark &m = name_marks_[std::hash<std::string>()(key) % kBuckets];
+      m.revoke = r.seq_;
+      m.revoke_ms = now;
+      names_.erase(key);
+    } else {
+      DropAllLocked({0, r.seq_, now});  // everything, or a whole directory
+    }
+  }
+}
+
+}  // namespace clio::cte::hash_fs

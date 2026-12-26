@@ -5,6 +5,7 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/known_failures.h>
 #include <clio_cte/core/core_client.h>
+#include <clio_cte/hash_fs/fs_stat_cache.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/stream/stream_client.h>
 
@@ -284,6 +285,12 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     return -1;
   }
   std::string path = StripClioPrefix(raw_path);
+  std::unique_ptr<ChangeNote> note;  // reported once fds_ has the descriptor
+  if ((flags & O_CREAT) != 0) {
+    note = std::make_unique<ChangeNote>(this, path, /*names=*/true);
+  } else if ((flags & O_TRUNC) != 0 || (flags & O_ACCMODE) != O_RDONLY) {
+    note = std::make_unique<ChangeNote>(this, path, /*names=*/false);
+  }
   auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
                      static_cast<clio::run::u32>(mode));
   t.Wait();
@@ -1025,6 +1032,7 @@ int Client::FtruncateFd(int fd, FsOff length) {
   auto t = AsyncTruncate(of.path, static_cast<clio::run::u64>(length),
                          of.tag.IsNull() ? 0 : PackTag(of.tag));
   t.Wait();
+  NoteInode(of.tag);
   if (t->GetReturnCode() != 0) {
     errno = TaskErrno(t->GetReturnCode());
     return -1;
@@ -1044,6 +1052,7 @@ int Client::TruncatePath(const std::string &raw_path, FsOff length) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, StripClioPrefix(raw_path), /*names=*/false);
   auto t = AsyncTruncate(StripClioPrefix(raw_path),
                          static_cast<clio::run::u64>(length));
   t.Wait();
@@ -1059,6 +1068,7 @@ int Client::RemovePath(const std::string &raw_path) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, StripClioPrefix(raw_path), /*names=*/true);
   auto t = AsyncUnlink(StripClioPrefix(raw_path));
   t.Wait();
   if (t->GetReturnCode() != 0) {
@@ -1073,6 +1083,8 @@ int Client::RenamePath(const std::string &raw_src, const std::string &raw_dst) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note_src(this, StripClioPrefix(raw_src), /*names=*/true);
+  ChangeNote note_dst(this, StripClioPrefix(raw_dst), /*names=*/true);
   auto t = AsyncRename(StripClioPrefix(raw_src), StripClioPrefix(raw_dst));
   t.Wait();
   if (t->GetReturnCode() != 0) {
@@ -1187,25 +1199,85 @@ int Client::StatPathInfo(const std::string &raw_path,
   }
   const std::string path = StripClioPrefix(raw_path);
   NS_STAT_FAST_PATH
+  StatItem item;
+  if (stat_cache_ != nullptr) {
+    const int rc = stat_cache_->Stat(path, &item);
+    if (rc >= 0) {
+      *out = item.st;
+      errno = rc;
+      return rc == 0 ? 0 : -1;
+    }
+  }
   auto t = AsyncGetattr(path);
   if (WaitNsTask(t) != 0) return -1;
   if (t->exists_ == 0) {
     errno = ENOENT;
     return -1;
   }
-  out->st_dev = kClioStDev;
-  out->st_ino = t->ino_ != 0 ? t->ino_ : SyntheticInode(path);
-  out->st_mode = GetattrMode(*t);
-  out->st_nlink = t->nlink_ != 0 ? t->nlink_ : (t->is_dir_ ? 2 : 1);
-  out->st_uid = t->uid_ != 0xFFFFFFFFu ? t->uid_ : CTP_SYSTEM_INFO->uid_;
-  out->st_gid = t->gid_ != 0xFFFFFFFFu ? t->gid_ : CTP_SYSTEM_INFO->gid_;
-  out->st_size = static_cast<int64_t>(t->size_);
-  out->st_blksize = kCfsBlkSize;
-  out->st_blocks = static_cast<int64_t>((t->size_ + 511) / 512);
-  out->st_atime_ns = static_cast<int64_t>(t->atime_);
-  out->st_mtime_ns = static_cast<int64_t>(t->mtime_);
-  out->st_ctime_ns = static_cast<int64_t>(t->ctime_);
+  FillItem(*t, &item);
+  if (item.id == 0) item.st.st_ino = SyntheticInode(path);
+  *out = item.st;
   return 0;
+}
+
+int Client::StatTag(const clio::cte::core::TagId &tag,
+                    clio::cte::fs::FsStat *out) {
+  StatItem item;
+  const int rc = stat_cache_->StatId(FsPack(tag), /*is_dir=*/false, &item);
+  *out = item.st;
+  errno = rc;
+  return rc == 0 ? 0 : -1;
+}
+
+void Client::FillItem(const GetattrTask &t, StatItem *out) {
+  out->id = t.ino_;
+  out->is_dir = t.is_dir_ != 0;
+  out->is_symlink = t.is_symlink_ != 0;
+  out->has_xattr = t.has_xattr_ != 0;
+  clio::cte::fs::FsStat &st = out->st;
+  st.st_dev = kClioStDev;
+  st.st_ino = t.ino_;
+  st.st_mode = GetattrMode(t);
+  st.st_nlink = t.nlink_ != 0 ? t.nlink_ : (t.is_dir_ ? 2 : 1);
+  st.st_uid = t.uid_ != 0xFFFFFFFFu ? t.uid_ : CTP_SYSTEM_INFO->uid_;
+  st.st_gid = t.gid_ != 0xFFFFFFFFu ? t.gid_ : CTP_SYSTEM_INFO->gid_;
+  st.st_size = static_cast<int64_t>(t.size_);
+  st.st_blksize = kCfsBlkSize;
+  st.st_blocks = static_cast<int64_t>((t.size_ + 511) / 512);
+  st.st_atime_ns = static_cast<int64_t>(t.atime_);
+  st.st_mtime_ns = static_cast<int64_t>(t.mtime_);
+  st.st_ctime_ns = static_cast<int64_t>(t.ctime_);
+}
+
+int Client::ErrnoOf(clio::run::u32 rc) { return TaskErrno(rc); }
+
+void Client::MountStarted() {
+  if (!EnsureInit() || stat_cache_ != nullptr) return;
+  stat_cache_ = std::make_shared<StatCache>(
+      this, [this](clio::run::u64 id) { return KeepSize(id); });
+}
+
+void Client::MountStopped() {
+  if (stat_cache_ != nullptr) stat_cache_->Stop();
+}
+
+bool Client::KeepSize(clio::run::u64 id) {
+  if (HasUnpublished(id)) return false;
+  std::lock_guard<std::mutex> g(fd_mu_);
+  return std::none_of(fds_.begin(), fds_.end(), [id](const auto &kv) {
+    return kv.second.DataTag() == id &&
+           (kv.second.flags & O_ACCMODE) != O_RDONLY;
+  });
+}
+
+Client::ChangeNote::~ChangeNote() {
+  if (c_->stat_cache_ != nullptr) c_->stat_cache_->OwnPath(path_, names_);
+}
+
+void Client::NoteInode(const clio::cte::core::TagId &tag) {
+  if (stat_cache_ != nullptr && !tag.IsNull()) {
+    stat_cache_->OwnInode(FsPack(tag));
+  }
 }
 
 int Client::MkdirPath(const std::string &path, uint32_t mode) {
@@ -1213,6 +1285,7 @@ int Client::MkdirPath(const std::string &path, uint32_t mode) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/true);
   NS_FAST_PATH(FsMkdir(path, mode))
   auto t = AsyncMkdir(path);
   if (WaitNsTask(t) != 0) return -1;
@@ -1229,6 +1302,7 @@ int Client::RmdirPath(const std::string &path) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/true);
   NS_FAST_PATH(FsRmdir(path))
   auto t = AsyncRmdir(path);
   return WaitNsTask(t);
@@ -1239,6 +1313,7 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/true);
   NS_FAST_PATH(FsSymlink(target, path))
   auto t = AsyncSymlink(target, path);
   return WaitNsTask(t);
@@ -1249,6 +1324,8 @@ int Client::LinkPath(const std::string &target, const std::string &link) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note_target(this, target, /*names=*/false);
+  ChangeNote note_link(this, link, /*names=*/true);
   auto t = AsyncLink(target, link);
   return WaitNsTask(t);
 }
@@ -1270,6 +1347,7 @@ int Client::ChmodPath(const std::string &path, uint32_t mode) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/false);
   NS_FAST_PATH(FsChmod(path, mode & 07777u))
   auto t = AsyncChmod(path, mode & 07777u);
   return WaitNsTask(t);
@@ -1281,6 +1359,7 @@ int Client::UtimensPath(const std::string &path, int64_t atime_ns,
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/false);
   const bool set_a = atime_ns != clio::cte::fs::kFsTimeOmit;
   const bool set_m = mtime_ns != clio::cte::fs::kFsTimeOmit;
   if (!set_a && !set_m) return 0;
@@ -1299,6 +1378,11 @@ int Client::GetxattrPath(const std::string &path, const std::string &name,
                          std::string *value) {
   if (!EnsureInit()) {
     errno = EIO;
+    return -1;
+  }
+  // The kernel asks for security.capability before every buffered write.
+  if (stat_cache_ != nullptr && stat_cache_->NoXattrs(path)) {
+    errno = ENODATA;
     return -1;
   }
   auto t = AsyncGetxattr(path, name);
@@ -1321,6 +1405,7 @@ int Client::SetxattrPath(const std::string &path, const std::string &name,
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/false);
   auto t = AsyncSetxattr(path, name, value, static_cast<clio::run::u32>(flags));
   t.Wait();
   if (t->GetReturnCode() != 0) {
@@ -1358,6 +1443,7 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
     errno = EIO;
     return -1;
   }
+  ChangeNote note(this, path, /*names=*/false);
   auto t = AsyncRemovexattr(path, name);
   t.Wait();
   if (t->GetReturnCode() != 0) {
@@ -1389,6 +1475,10 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
     h.writeback = std::strtoul(fut->results_.begin()->second.c_str(),
                                nullptr, 10) == 1;
   }
+  // Another node's change to a name must show up at once: with several
+  // containers the names are kept in this process, under leases (StatCache),
+  // and the kernel asks each time.
+  if (!h.writeback) h.entry_timeout_s = 0.0;
   return h;
 }
 
@@ -1438,6 +1528,7 @@ int Client::CloseFd(int fd) {
   t.Wait();
   // A writer's close reports a flush of the file's bytes known to have
   // failed. It does not sync: that is fsync's.
+  if ((of.flags & O_ACCMODE) != O_RDONLY) NoteInode(of.tag);
   int err = TaskErrno(t->GetReturnCode());
   const int lost = CloseLoss(of, &of.loss_seen);
   if (lost != 0) err = lost;
