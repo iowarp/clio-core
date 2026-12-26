@@ -599,6 +599,12 @@ clio::run::TaskResume Runtime::DelBlob(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->blob_name_.str();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     CLIO_CO_AWAIT(WaitBlobFlushed(task->tag_id_, name));
     CLIO_CO_AWAIT(BeginChainWrite(task->tag_id_, name));
     if (view_.Ready()) {

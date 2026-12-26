@@ -2726,11 +2726,12 @@ class Runtime : public clio::run::Container {
    */
   void RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr);
   /**
-   * Give a file its size back after a shrink that could not be stored. No page
-   * has been cut then, so the file is as it was.
+   * Give a file its size back after a shrink that could not be stored, or
+   * whose pages could not all be cut.
    * @param fi the inode
    * @param id its id (for the log)
-   * @param size the size before, as the home or the caller knew it
+   * @param size the size before, as the home or the caller knew it; less if
+   *        pages at the end are gone
    * @param resp gets the attributes
    */
   clio::run::TaskResume UndoShrink(std::shared_ptr<InodeState> fi,
@@ -2764,6 +2765,73 @@ class Runtime : public clio::run::Container {
    */
   clio::run::TaskResume CheckCutPage(std::shared_ptr<InodeState> fi,
                                      clio::run::u64 new_size, FsResp &resp);
+  /** Page requests resent after their owner was lost, and the pause before
+   *  each: the stand-in serves once the owner is declared dead. */
+  static constexpr int kPageReadRetries = 10;
+  static constexpr double kPageReadRetryUs = 500000.0;
+  /**
+   * Ask a page's owner for its size, again while a stand-in may take over.
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param size receives the bytes stored
+   * @param rc receives the CTE's return code
+   */
+  clio::run::TaskResume PageSizeAt(clio::cte::core::TagId tag,
+                                   clio::run::u64 page, clio::run::u64 *size,
+                                   clio::run::u32 *rc);
+  /**
+   * Cut or delete a page, again while a stand-in may take over.
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param keep the bytes it keeps, or kDeletePage
+   * @param rc receives the CTE's return code
+   */
+  clio::run::TaskResume CutPage(clio::cte::core::TagId tag, clio::run::u64 page,
+                                clio::run::u64 keep, clio::run::u32 *rc);
+  static constexpr clio::run::u64 kDeletePage = ~0ull;
+  /** What CutPages found and did. */
+  struct PageCut {
+    clio::run::u64 end_ = 0;  ///< the file's end by its pages and size
+    clio::run::u64 kept_ = 0;  ///< what is left if a page was not cut
+    bool cut_ = false;   ///< the last page holds nothing past the new end
+    bool gone_ = false;  ///< it was deleted (#1766): zeros would bring it back
+    int rc_ = 0;         ///< the errno if a page's owner did not take the cut
+  };
+  /**
+   * Cut a file's pages to a new size. A page that stays although the file is
+   * told to be shorter would show its old bytes once the file grows again. So
+   * the last page goes first and the one that is cut in two last: if an owner
+   * doesn't take it, what is left is the file's beginning, up to out->kept_.
+   * @param tag the file's tag
+   * @param new_size the new size
+   * @param old_size its size before; more pages may follow it, if a client had
+   *        not told the file's end yet
+   * @param out the result
+   */
+  clio::run::TaskResume CutPages(clio::cte::core::TagId tag,
+                                 clio::run::u64 new_size,
+                                 clio::run::u64 old_size, PageCut *out);
+  /**
+   * Overwrite the rest of a shrunk file's last page with zeros.
+   * @param id the file, for the log
+   * @param tag its tag
+   * @param from the new end
+   * @param to the old end within that page
+   * @param cut the core has cut the page: zeros that fail don't matter
+   * @param rc 0 or an errno
+   */
+  clio::run::TaskResume ZeroPageTail(clio::run::u64 id,
+                                     clio::cte::core::TagId tag,
+                                     clio::run::u64 from, clio::run::u64 to,
+                                     bool cut, clio::run::u32 *rc);
+  /**
+   * The errno of a page's cut, 0 if its owner took it (or has no such page).
+   * @param tag the file's tag
+   * @param page the page's number
+   * @param cte_rc the CTE's return code
+   */
+  int CutErrno(const clio::cte::core::TagId &tag, clio::run::u64 page,
+               clio::run::u32 cte_rc);
   /** InodeTruncate's work. The caller has set fi->truncating_. */
   clio::run::TaskResume TruncateHeld(std::shared_ptr<InodeState> fi,
                                      const FsReq &req, FsResp &resp);
@@ -3216,6 +3284,19 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume CheckPageGone(clio::cte::core::TagId tag,
                                       clio::run::PoolQuery owner,
                                       clio::run::u32 *rc);
+  /**
+   * Remembers owners that refuse their pages although this node reaches them:
+   * most others don't, and have a stand-in. Waiting for one is no use here, so
+   * only the first read of an outage does.
+   * @param owner the pages' owner
+   * @param note 1: it still refused after the wait; -1: it answered; 0: ask
+   * @return for 0, whether a read must not wait for the owner
+   */
+  bool RefusesFor(clio::run::u32 owner, int note);
+  std::mutex refusing_mu_;
+  /** Owner -> NodeStatesVersion() when it had refused for the whole wait. */
+  std::map<clio::run::u32, clio::run::u64> refusing_;
+  std::atomic<size_t> refusing_n_{0};  ///< refusing_.size()
   /**
    * Read [offset, offset+want) of a file's pages into dst (holes read as
    * zeros). The caller has clamped the range to the file size.

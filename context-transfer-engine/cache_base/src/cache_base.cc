@@ -2491,6 +2491,12 @@ clio::run::TaskResume CacheBase::DelBlob(
       task->SetReturnCode(buffered ? 0 : f->GetReturnCode());
       CLIO_CO_RETURN;
     }
+    if (HasPersistent() &&
+        RefusesAsOwner(task->IsRemote() ||
+                       task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     const std::string key = Key(task->tag_id_, name);
     CLIO_CO_AWAIT(Lock(key));
     const bool had = Cached(key);
@@ -2535,6 +2541,12 @@ clio::run::TaskResume CacheBase::TruncateBlob(
         CLIO_CO_AWAIT(f);
       }
       task->SetReturnCode(f->GetReturnCode());
+      CLIO_CO_RETURN;
+    }
+    if (HasPersistent() &&
+        RefusesAsOwner(task->IsRemote() ||
+                       task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(core::kBlobOwnerDownRc);
       CLIO_CO_RETURN;
     }
     const std::string key = Key(task->tag_id_, name);

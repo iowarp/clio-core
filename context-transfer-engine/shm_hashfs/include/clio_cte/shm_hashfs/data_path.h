@@ -176,7 +176,20 @@ class DataPath {
    */
   bool HasPending(u64 id);
 
+  /**
+   * Where a page's put or get goes when the segment can't take it: this node's
+   * cache container. While this node is cut off from most others, a page it
+   * owns names it by its id instead of Local(): that marks the request as sent
+   * to the owner, which refuses it then.
+   * @param tag the file's tag
+   * @param page the page's blob name
+   */
+  clio::run::PoolQuery CacheQuery(const clio::cte::core::TagId &tag,
+                                  const std::string &page);
+
   hash_fs::Client *cfs_ = nullptr;
+  u32 me_ = 0;      ///< this node
+  u32 nodes_ = 1;   ///< how many there are
   bool fill_reads_ = false;  ///< segment misses fill whole pages here
   std::mutex mu_;
   std::unordered_map<u64, Pending> pending_;

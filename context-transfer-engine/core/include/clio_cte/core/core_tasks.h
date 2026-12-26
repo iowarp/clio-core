@@ -1157,6 +1157,15 @@ static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
 }
 
 /**
+ * Whether the blob's owner did not take a request, so that nothing changed: it
+ * can't be reached, or it refuses.
+ * @param rc return code of a change of a blob
+ */
+static constexpr bool IsBlobOwnerAwayRc(clio::run::u32 rc) {
+  return rc == kBlobOwnerDownRc || IsNodeLostRc(rc);
+}
+
+/**
  * The blob's owner is up but lost its store, and the nodes with the copies
  * can't be asked: whether the blob exists, and what is in it, is unknown.
  * Nothing was changed. A put that replaces the whole blob works, as does a

@@ -68,11 +68,6 @@ struct OpenEvlat {
  *  between them (us) while the cluster marks the node dead. */
 constexpr int kAdvanceRetries = 10;
 constexpr double kAdvanceRetryUs = 1000000.0;
-/** Page reads and writes resent after their owner was lost (ReadPages,
- *  WritePages), and the pause before each: the stand-in serves once the
- *  owner is declared dead. */
-constexpr int kPageReadRetries = 10;
-constexpr double kPageReadRetryUs = 500000.0;
 /** UTC wallclock nanoseconds (system_clock) — the primary append order key. */
 inline clio::run::u64 NowUtcNs() {
   return static_cast<clio::run::u64>(
@@ -1544,6 +1539,31 @@ clio::run::TaskResume Runtime::CheckPageGone(clio::cte::core::TagId tag,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::RefusesFor(clio::run::u32 owner, int note) {
+  auto *ipc = CLIO_IPC;
+  if (note < 0) {
+    if (refusing_n_.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard<std::mutex> g(refusing_mu_);
+    refusing_.erase(owner);
+    refusing_n_.store(refusing_.size(), std::memory_order_release);
+    return false;
+  }
+  if (cut_off_.Get(pool_id_)) return true;  // no stand-in will be asked
+  auto *pm = CLIO_POOL_MANAGER;
+  const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);
+  // Held dead here: its stand-in may be about to answer.
+  if (!ipc->IsAlive(node) || ipc->ComingBack(node)) return false;
+  const clio::run::u64 states = ipc->NodeStatesVersion();
+  std::lock_guard<std::mutex> g(refusing_mu_);
+  if (note > 0) {
+    refusing_[owner] = states;
+    refusing_n_.store(refusing_.size(), std::memory_order_release);
+    return true;
+  }
+  auto it = refusing_.find(owner);
+  return it != refusing_.end() && it->second == states;
+}
+
 clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
                                          clio::run::u64 offset,
                                          clio::run::u64 want, char *dst,
@@ -1573,13 +1593,18 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
       const clio::run::u32 lost = g->GetReturnCode();
       if (!clio::cte::core::IsNodeLostRc(lost) &&
           (lost != clio::cte::core::kBlobOwnerDownRc ||
-           BlobReadErrno(owner, lost) == EHOSTDOWN)) {
+           BlobReadErrno(owner, lost) == EHOSTDOWN || RefusesFor(owner, 0))) {
         break;
       }
       CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
       g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
                             dst + done, PageQuery(tag, name));
       CLIO_CO_AWAIT(g);
+    }
+    if (g->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc) {
+      RefusesFor(owner, 1);
+    } else {
+      RefusesFor(owner, -1);
     }
     // A miss (rc 1) is a hole; any other code (a page on an unreachable node)
     // must fail the read, not read as zeros.
@@ -3159,6 +3184,9 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
       auto d = cte_.AsyncDelBlob(xtag, key,
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(d);
+      if (clio::cte::core::IsBlobOwnerAwayRc(d->GetReturnCode())) {
+        resp.rc_ = EIO;  // the xattr is still there
+      }
     } else {
       auto *ipc = CLIO_IPC;
       ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());

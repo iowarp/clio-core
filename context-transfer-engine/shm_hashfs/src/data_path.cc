@@ -52,26 +52,6 @@ namespace clio::cte::shm_hashfs {
 namespace hfs = clio::cte::hash_fs;
 namespace core = clio::cte::core;
 
-/**
- * Where a page's put or get goes when the segment can't take it: this node's
- * cache container. For a page this node owns it is named by its id, not
- * Local(): that marks the request as sent to the owner, which refuses it while
- * it can't reach most of the other nodes.
- * @param tag the file's tag
- * @param page the page's blob name
- */
-static clio::run::PoolQuery CacheQuery(const core::TagId &tag,
-                                       const std::string &page) {
-  auto *ipc = CLIO_CPU_IPC;
-  const auto n = static_cast<clio::run::u32>(ipc->GetNumHosts());
-  const auto me = static_cast<clio::run::u32>(ipc->GetNodeId());
-  if (n <= 1 || core::BlobHash(tag, page) % n != me) {
-    return clio::run::PoolQuery::Local();
-  }
-  return clio::run::PoolQuery::DirectId(
-      static_cast<clio::run::ContainerId>(me));
-}
-
 bool DataPath::Bind(hfs::Client *cfs) {
   cfs_ = cfs;
   // A read the segment misses goes to the hash_fs Read task (the page
@@ -81,7 +61,20 @@ bool DataPath::Bind(hfs::Client *cfs) {
   // ior-easy read 5.6 vs 4.6 GiB/s, ior-hard read 0.54 vs 1.5 GiB/s).
   const char *e = std::getenv("CLIO_SHM_HASHFS_READ_FILL");
   fill_reads_ = e != nullptr && e[0] == '1';
+  auto *ipc = CLIO_CPU_IPC;
+  me_ = static_cast<u32>(ipc->GetNodeId());
+  nodes_ = static_cast<u32>(ipc->GetNumHosts());
   return cfs_ != nullptr && cfs_->Cte()->HasCache();
+}
+
+clio::run::PoolQuery DataPath::CacheQuery(const core::TagId &tag,
+                                          const std::string &page) {
+  if (nodes_ <= 1 || !cfs_->Cte()->CacheAsksHome(me_) ||
+      core::BlobHash(tag, page) % nodes_ != me_) {
+    return clio::run::PoolQuery::Local();
+  }
+  return clio::run::PoolQuery::DirectId(
+      static_cast<clio::run::ContainerId>(me_));
 }
 
 void DataPath::NoteWritten(u64 id, u64 end) {
