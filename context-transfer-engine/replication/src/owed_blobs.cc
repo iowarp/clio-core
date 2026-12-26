@@ -42,15 +42,22 @@ namespace clio::cte::replication {
 namespace {
 /** Leads the wire form. A list from before change ids starts with a small
  *  count instead, so neither version takes the other's for its own. */
-constexpr clio::run::u32 kListFormat = 0x4f574c32;  // "OWL2"
+constexpr clio::run::u32 kListFormat = 0x4f574c33;  // "OWL3"
 }  // namespace
 
 std::string OwedList::Encode() const {
   std::string s;
   PutInt(&s, kListFormat);
   PutInt<std::uint8_t>(&s, holds_dead_ ? 1 : 0);
-  PutInt<clio::run::u32>(&s, static_cast<clio::run::u32>(stood_in_.size()));
-  for (clio::run::u32 c : stood_in_) PutInt(&s, c);
+  PutInt<clio::run::u64>(&s, store_);
+  PutInt<std::uint8_t>(&s, vouches_ ? 1 : 0);
+  PutInt<clio::run::u32>(&s, static_cast<clio::run::u32>(marks_.size()));
+  for (const Mark &m : marks_) {
+    PutInt<clio::run::u32>(&s, m.holder_);
+    PutInt<clio::run::u64>(&s, m.store_);
+    PutInt<clio::run::u64>(&s, m.token_.boot_);
+    PutInt<clio::run::u64>(&s, m.token_.seq_);
+  }
   for (const auto &b : blobs_) {
     PutInt<clio::run::u64>(&s, b.second.cover_);
     PutInt<clio::run::u64>(&s, b.second.age_plus_one_);
@@ -69,14 +76,24 @@ bool OwedList::Decode(const std::string &s, OwedList *out) {
   clio::run::u32 format = 0, n = 0;
   std::uint8_t dead = 0;
   if (!GetInt(s, &off, &format) || format != kListFormat ||
-      !GetInt(s, &off, &dead) || !GetInt(s, &off, &n)) {
+      !GetInt(s, &off, &dead)) {
     return false;
   }
   out->holds_dead_ = dead != 0;
+  std::uint8_t vouches = 0;
+  if (!GetInt(s, &off, &out->store_) || !GetInt(s, &off, &vouches) ||
+      !GetInt(s, &off, &n)) {
+    return false;
+  }
+  out->vouches_ = vouches != 0;
   for (clio::run::u32 i = 0; i < n; ++i) {
-    clio::run::u32 c = 0;
-    if (!GetInt(s, &off, &c)) return false;
-    out->stood_in_.insert(c);
+    Mark m;
+    if (!GetInt(s, &off, &m.holder_) || !GetInt(s, &off, &m.store_) ||
+        !GetInt(s, &off, &m.token_.boot_) ||
+        !GetInt(s, &off, &m.token_.seq_)) {
+      return false;
+    }
+    out->marks_.push_back(m);
   }
   while (off < s.size()) {
     Blob b;
@@ -107,10 +124,8 @@ void OwedBlobs::Begin(clio::run::u64 seq,
     landed_before_ = std::move(landed_);
     landed_.clear();
   }
-  stood_in_.clear();
   for (clio::run::u32 p : peers) {
     peers_[p].answered_ = false;
-    peers_[p].given_up_ = false;
   }
 }
 
@@ -122,7 +137,6 @@ std::vector<std::pair<std::string, ChangeId>> OwedBlobs::Answer(
   const bool in_round = open_ && asked >= round_at_;
   if (in_round) {
     p.answered_ = true;
-    stood_in_.insert(list.stood_in_.begin(), list.stood_in_.end());
   }
   for (auto it = landing_.begin(); it != landing_.end();) {
     // This peer has finished handing the blob back.
@@ -136,7 +150,9 @@ std::vector<std::pair<std::string, ChangeId>> OwedBlobs::Answer(
   now.asked_ = asked;
   const SeenList &before = seen_[peer];
   OwedList owed;
-  owed.stood_in_ = list.stood_in_;
+  owed.marks_ = list.marks_;
+  owed.store_ = list.store_;
+  owed.vouches_ = list.vouches_;
   for (const auto &b : list.blobs_) {
     Seen s;
     s.id_ = b.second.id_;
@@ -353,6 +369,15 @@ void OwedHold::End() {
     }
   }
   state_.reset();
+}
+
+std::vector<OwedList::Mark> OwedBlobs::NamedMarks() const {
+  std::vector<OwedList::Mark> marks;
+  for (const auto &p : peers_) {
+    const auto &m = p.second.list_.marks_;
+    marks.insert(marks.end(), m.begin(), m.end());
+  }
+  return marks;
 }
 
 size_t OwedBlobs::Pending() const {

@@ -76,6 +76,11 @@ struct ReplicationConfig {
    *  ".<container>"): the changes this container made for a dead owner,
    *  so a restart here still hands them back. Empty = in memory only. */
   std::string handoff_log_path_;
+  /** With three or more nodes: a stand-in changes a dead owner's blobs only
+   *  once another node has noted that it does (#1801). A cluster can then
+   *  start with one node missing. false: it goes on without such a note, and
+   *  a returning owner refuses its blobs until every node has answered. */
+  bool stand_in_needs_mark_ = true;
 
   ReplicationConfig() : next_pool_id_(clio::run::PoolId::GetNull()) {}
   ReplicationConfig(const clio::run::PoolId &pool_id,
@@ -87,7 +92,8 @@ struct ReplicationConfig {
         replica_score_(other.replica_score_),
         replicate_period_ms_(other.replicate_period_ms_),
         remote_copies_(other.remote_copies_),
-        handoff_log_path_(other.handoff_log_path_) {
+        handoff_log_path_(other.handoff_log_path_),
+        stand_in_needs_mark_(other.stand_in_needs_mark_) {
     (void)pool_id;
   }
 
@@ -95,12 +101,13 @@ struct ReplicationConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, replication_factor_, num_replicas_, cache_score_,
        replica_score_, replicate_period_ms_, remote_copies_,
-       handoff_log_path_);
+       handoff_log_path_, stand_in_needs_mark_);
   }
 
   /** Load configuration from compose YAML (next_pool_id: "major.minor",
    *  replication_factor: int; advanced: num_replicas, remote_copies,
-   *  cache_score, replica_score, replicate_period_ms, handoff_log_path). */
+   *  cache_score, replica_score, replicate_period_ms, handoff_log_path,
+   *  stand_in_needs_mark). */
   void LoadConfig(const clio::run::PoolConfig &pool_config) {
     if (!pool_config.config_.empty()) {
       try {
@@ -142,6 +149,9 @@ struct ReplicationConfig {
         }
         if (node["handoff_log_path"]) {
           handoff_log_path_ = node["handoff_log_path"].as<std::string>();
+        }
+        if (node["stand_in_needs_mark"]) {
+          stand_in_needs_mark_ = node["stand_in_needs_mark"].as<bool>();
         }
       } catch (...) {
         // Config parsing is best-effort
@@ -263,6 +273,49 @@ struct HandoffPullTask : public clio::run::Task {
     Task::Copy(o.template Cast<clio::run::Task>());
     owner_ = o->owner_; list_only_ = o->list_only_; pushed_ = o->pushed_;
     owed_ = o->owed_;
+  }
+};
+
+/**
+ * Notes on other nodes' disks about who holds changes that an absent owner
+ * lacks (#1801). The owner asks for them when it returns (OwedList::marks_).
+ */
+struct StandInMarkTask : public clio::run::Task {
+  enum Op : clio::run::u32 {
+    kSet = 0,   ///< holder_ is about to change blobs of owners_
+    kKeep = 1,  ///< of holder_'s marks older than this, only owners_ count
+  };
+  IN clio::run::u32 op_;
+  IN clio::run::u32 holder_;  ///< container with the changes
+  IN clio::run::u64 store_;   ///< the store it keeps them in
+  IN clio::run::u64 boot_;    ///< the mark's ChangeId
+  IN clio::run::u64 seq_;
+  IN clio::run::priv::string owners_;  ///< owner containers, 4 bytes each
+
+  StandInMarkTask()
+      : clio::run::Task(), op_(0), holder_(0), store_(0), boot_(0), seq_(0),
+        owners_(CTP_MALLOC) {}
+  explicit StandInMarkTask(const clio::run::TaskId &task_id,
+                           const clio::run::PoolId &pool_id,
+                           const clio::run::PoolQuery &pool_query, Op op,
+                           clio::run::u32 holder, clio::run::u64 store = 0,
+                           clio::run::u64 boot = 0, clio::run::u64 seq = 0,
+                           const std::string &owners = std::string())
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kStandInMark),
+        op_(op), holder_(holder), store_(store), boot_(boot), seq_(seq),
+        owners_(CTP_MALLOC, owners) {}
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar); ar(op_, holder_, store_, boot_, seq_, owners_);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
+  /** The return code is all there is. */
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &o) {
+    Task::AggregateOut(o);
+  }
+  void Copy(const ctp::ipc::FullPtr<StandInMarkTask> &o) {
+    Task::Copy(o.template Cast<clio::run::Task>());
+    op_ = o->op_; holder_ = o->holder_; store_ = o->store_; boot_ = o->boot_;
+    seq_ = o->seq_; owners_ = o->owners_;
   }
 };
 

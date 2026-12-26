@@ -125,7 +125,30 @@ owner returns.</p>
   dead owner, suffixed with the container id. Default empty: in memory
   only, so a restart of the stand-in before the owner returns loses the
   hand-back list.</dd>
+  <dt>stand_in_needs_mark</dt>
+  <dd>Default <code>true</code>, effective with three or more nodes: a node
+  changes blobs of one that is down only once a third node has noted that on
+  its disk. Without a third node such changes fail with "Host is down".
+  <code>false</code> lets them go on, and a node that was down then refuses
+  its data until every other node has answered.</dd>
 </dl>
+<h4>A node that returns while another one is down</h4>
+<p>Changes made for a node that is down are first only on the node that
+stands in for it. If that one is down when the first one comes back, the
+first one can't know what it missed. It then refuses its data: opens, reads
+and writes of the files concerned fail with "Host is down" (after up to 15
+seconds, once), and its log names the node it waits for. It serves again as
+soon as that node is back, and restarting it changes nothing. In a normal
+full stop and start this lasts until all nodes are up.</p>
+<p>With three or more nodes, one node may be missing at a start if no other
+node has noted that the missing one holds changes. With two nodes the other
+one's answer is always needed.</p>
+<p>If the missing node, or its disk, is gone for good, run
+<code>clio-run pool give-up &lt;pool&gt; &lt;node&gt;</code> on the refusing
+node. It then serves its older copies. If the missing node does come back,
+its changes are taken where this node changed nothing since. Where it did,
+its own version counts, the other one is kept in tag
+<code>1610612735.4</code>, and the log says so.</p>
 <p>Configuration parsing is best-effort. A malformed value leaves the
 remaining keys at their defaults without an error.</p>
 

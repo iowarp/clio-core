@@ -50,9 +50,6 @@
 namespace clio::cte::replication {
 
 namespace {
-/** How long operations wait for the peers' lists. Longer than a peer takes
- *  to be seen alive again here (its next liveness probe). */
-constexpr std::chrono::seconds kOwedListWait{15};
 /** How long one operation waits for a blob on its way back. */
 constexpr std::chrono::seconds kOwedBlobWait{30};
 /** Poll interval of a held operation (us). */
@@ -63,30 +60,16 @@ constexpr std::chrono::milliseconds kOwedAskEvery{100};
 constexpr size_t kOwedPerMs = 100;
 }  // namespace
 
-void Runtime::NoteStandIns() {
-  std::lock_guard<std::mutex> g(handoff_mu_);
-  for (clio::run::u32 o = 0; o < NumContainers(); ++o) {
-    if (o == container_id_) continue;
-    if (ContainerAlive(o)) {
-      absent_.erase(o);
-      continue;
-    }
-    if (absent_.insert(o).second) stood_in_[o].clear();  // a new absence
-    const clio::run::u32 by = clio::cte::core::FailoverContainer(pool_id_, o);
-    if (by != o) stood_in_[o].insert(by);
-  }
-}
-
 std::string Runtime::ListOwedTo(clio::run::u32 owner) {
   OwedList list;
   const SteadyNs now = SteadyNow();
   list.holds_dead_ = !ContainerAlive(owner);
+  list.marks_ = MarksAbout(owner);
+  list.store_ = store_id_;
+  list.vouches_ = vouches_.load();
   std::lock_guard<std::mutex> g(handoff_mu_);
-  auto si = stood_in_.find(owner);
-  if (si != stood_in_.end()) list.stood_in_ = si->second;
   auto it = handoff_.find(owner);
   if (it != handoff_.end()) {
-    if (!it->second.empty()) list.stood_in_.insert(container_id_);
     for (const auto &e : it->second) {
       const SteadyNs age = std::max<SteadyNs>(0, now - e.second.at_);
       // The filesystem compares versions of its own metadata and asks the
@@ -115,11 +98,12 @@ void Runtime::AskPeersLocked(const std::vector<clio::run::u32> &peers,
             std::chrono::milliseconds(list.blobs_.size() / kOwedPerMs);
         LogVoided(owed_->blobs_.Answer(c, list, ask->second.sent_at_,
                                        SteadyNow()));
+        NoteAnswerLocked(c, list);
       }
       ask->second.sent_ = false;
     }
     const bool wanted = (round && owed_->blobs_.MustAsk(c)) ||
-                        owed_->blobs_.WantAsk(c);
+                        owed_->blobs_.WantAsk(c) || vouch_left_.count(c) != 0;
     if (!wanted || !ContainerAlive(c)) continue;
     OwedAsk &a = owed_asks_[c];
     if (now < a.next_) continue;
@@ -156,18 +140,7 @@ void Runtime::StepOwedLocked() {
 
 void Runtime::SettleRoundLocked(clio::run::u64 seq,
                                 OwedBlobs::Clock::time_point now) {
-  const auto alive = [this](clio::run::u32 c) { return ContainerAlive(c); };
-  std::vector<clio::run::u32> missing;
-  owed_lists_in_ = owed_->blobs_.ListsIn(alive, &missing);
-  if (!owed_lists_in_ && now - owed_->blobs_.Started() >= kOwedListWait) {
-    for (clio::run::u32 c : missing) {
-      HLOG(kError, "replication: container {} did not say which blobs it "
-           "changed while this node was cut off; serving this node's copies, "
-           "which may be older (#1566)", c);
-      owed_->blobs_.GiveUp(c);
-    }
-    owed_lists_in_ = true;
-  }
+  StepRefuseLocked(now);
   if (owed_lists_in_ && owed_->blobs_.Pending() == 0) {
     // Caches above may have filled from here before the notice. Drop first,
     // then open the fast path.
@@ -184,12 +157,12 @@ void Runtime::SettleRoundLocked(clio::run::u64 seq,
 
 clio::run::TaskResume Runtime::AwaitOwed(TagId tag, std::string name,
                                          OwedOp op, OwedHold *hold,
-                                         bool *lost) {
+                                         clio::run::u32 *rc) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
-  *lost = false;
+  *rc = 0;
   const std::string key = BlobKey(tag, name);
   const auto t0 = OwedBlobs::Clock::now();
   const auto alive = [this](clio::run::u32 c) { return ContainerAlive(c); };
@@ -215,13 +188,17 @@ clio::run::TaskResume Runtime::AwaitOwed(TagId tag, std::string name,
       }
     }
     if (v == OwedBlobs::Verdict::kGo) break;
+    if (refusing_.load(std::memory_order_acquire)) {
+      *rc = clio::cte::core::kDataAwayRc;
+      break;
+    }
     if (v == OwedBlobs::Verdict::kLost ||
         OwedBlobs::Clock::now() - t0 >= kOwedBlobWait) {
       HLOG(kWarning, "replication: {} changed on a stand-in and has not been "
            "handed back ({}); failing this operation rather than using the "
            "older copy", key,
            v == OwedBlobs::Verdict::kLost ? "its holder is down" : "timeout");
-      *lost = true;
+      *rc = clio::cte::core::kGetBlobIoErrorRc;
       break;
     }
     CLIO_CO_AWAIT(clio::run::yield(kOwedPollUs));
@@ -232,7 +209,7 @@ clio::run::TaskResume Runtime::AwaitOwed(TagId tag, std::string name,
 
 clio::run::TaskResume Runtime::AwaitOwedPut(
     clio::run::shared_ptr<clio::cte::core::PutBlobTask> task, OwedHold *hold,
-    bool *lost) {
+    clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   {
     const TagId tag = task->tag_id_;
@@ -247,7 +224,7 @@ clio::run::TaskResume Runtime::AwaitOwedPut(
         tag, name, clio::run::PoolQuery::Local(), 0);
     CLIO_CO_AWAIT(sz);
     if (sz->GetReturnCode() == 0) op.have_ = sz->size_;
-    CLIO_CO_AWAIT(AwaitOwed(tag, name, op, hold, lost));
+    CLIO_CO_AWAIT(AwaitOwed(tag, name, op, hold, rc));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

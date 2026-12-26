@@ -17,6 +17,7 @@ add_clio_module_runtime(
     src/missed_list.cc
     src/replication_missed.cc
     src/replication_emptied.cc
+    src/replication_refuse.cc
     src/autogen/replication_lib_exec.cc
 )
 
