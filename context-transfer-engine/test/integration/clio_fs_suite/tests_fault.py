@@ -4307,11 +4307,29 @@ def _recorded_views(ctx, i, path):
                              f"rm -f {path}")['out'].splitlines()
 
 
-def _names_at_return(ctx, rounds, hold=False):
+def _hear_late(ctx, slow, after):
+  """Nodes `slow` do not reach a returning node until the first of them says
+  that too few miss it to stand in for it. `after`: where that one's log was
+  before the return. Returns when the link was made whole."""
+  log = ctx.cl.log_path(ctx.hosts[slow[0]], 'runtime')
+  try:
+    # Not through the agent: it is busy with this node's creates.
+    sh(ctx.hosts[slow[0]], f'for k in $(seq 600); do tail -c +{after + 1} '
+       f"{log} | grep -q 'too few to take over' && break; sleep 0.1; done",
+       timeout=100)
+  finally:
+    healed = time.time()
+    parallel(lambda i: ctx.cl.heal(ctx.hosts[i]), slow)
+  return healed
+
+
+def _names_at_return(ctx, rounds, hold=False, late=False):
   """Kill a node, bring it back while the others make names (op_make_names),
   and look for the names. Leaves counts in the metrics.
   hold: changes that a stand-in is about to make wait until the node is back
-  (test hook). Returns the files that are gone 30 s later, and the failures.
+  (test hook).
+  late: two nodes hear the returning node later than the third (four nodes).
+  Returns the files that are gone 30 s later, and the failures.
   Every failure, and when each node saw the other go and return, is kept in
   <out>/<test>.json: a failure is explained by the views at that moment."""
   n = len(ctx.hosts)
@@ -4331,6 +4349,12 @@ def _names_at_return(ctx, rounds, hold=False):
                            rf'Node {victim} \(.*marked as DEAD', logs[i], 120),
                 f'node{i} never held node{victim} dead')
     marks = {}
+    # The victim's stand-in is among the late ones in every other round.
+    slow = ([others[1], others[2]] if r % 2 == 0 else
+            [others[0], others[2]]) if late else []
+    for i in slow:
+      sh(ctx.hosts[i], f'echo o{victim} > {ctx.cl.local_root}/test_partition')
+    heard = _log_size(ctx, ctx.hosts[slow[0]]) if late else 0
 
     def back(_, victim=victim, marks=marks):
       time.sleep(8 if hold else 3)
@@ -4342,22 +4366,32 @@ def _names_at_return(ctx, rounds, hold=False):
     make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
                                  secs=45, timeout=400)
     outs = parallel(lambda f: f[0](f[1]),
-                    [(make, i) for i in others] + [(back, 0)])
+                    [(make, i) for i in others] +
+                    ([(lambda a: _hear_late(ctx, *a),
+                       (slow, heard))] if late else []) +
+                    [(back, 0)])
     for i in others if hold else []:
       ctx.cl.hold_standin(ctx.hosts[i], None)
     for o in outs:
       if isinstance(o, Exception):
         raise o
-    total += sum(o[0] for o in outs[:-1])
+    made = outs[:len(others)]
+    total += sum(o[0] for o in made)
     failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
-               for o in outs[:-1] for e in o[1]]
+               for o in made for e in o[1]]
     record.append({'round': r, 'returning': victim, 'mounted': marks['mounted'],
                    'failed': {i: o[1] for i, o in zip(others, outs)},
                    'views': {i: _recorded_views(ctx, i, views)
-                             for i in others}})
+                             for i in others},
+                   'heard_late': [slow, outs[len(others)]] if late else None})
     with open(os.path.join(ctx.cl.run_dir, f'{ctx.name}.json'), 'w',
               encoding='utf-8') as f:
       json.dump(record, f, indent=1)
+    if late:
+      ctx.check(any('too few to take over' in x for i in slow
+                    for x in record[-1]['views'][i]),
+                f'round {r}: nodes {slow} did not hear node{victim} later '
+                'than the others: nothing was tested')
     # The node that came back checks what the first of the others did.
     state = ctx.ok(others[0], 'names_state', timeout=120)
     checks = [(i, None) for i in others] + [(victim, state)]
@@ -4413,6 +4447,19 @@ def t_create_waits_for_returning_home(ctx):
   cached copy, the create succeeds and the file is gone (#1683). Every
   operation must succeed, not only fail cleanly."""
   lost, failed = _names_at_return(ctx, 2, hold=True)
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
+
+
+@test('create_while_views_differ', 'fault', min_nodes=4, max_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_create_while_views_differ(ctx):
+  """A killed node comes back and one node hears it before the two others do.
+  For those two its stand-in's right has ended and the node itself is still
+  dead: operations must wait until they hear it, not fail (#1757)."""
+  lost, failed = _names_at_return(ctx, 2, late=True)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
   ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
