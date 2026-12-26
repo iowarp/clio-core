@@ -3247,6 +3247,8 @@ int FlushWritten(Handle *h) {
   const u32 terr = g_cfs->TakeWriteFailure(hfs::FsUnpack(h->id));
   if (terr == clio::cte::core::kDropOwedRc) {
     if (prc == 0) prc = EHOSTDOWN;  // nothing is lost: reported this once
+  } else if (terr == clio::cte::core::kDataAwayRc) {
+    NotePeerLoss(h->id);  // reported once per handle: see SyncTagDurable
   } else if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
@@ -3290,6 +3292,13 @@ void DropDirectWritePages(fuse_ino_t ino, off_t off, u64 n,
   g_dio_notifier.Wait(seq, kInvalWaitMs);
 }
 
+/**
+ * @param rc a failed write's return code
+ * @return ENOSPC, EHOSTDOWN (the page's bytes are only on a node that is
+ *         down) or EIO
+ */
+int WriteErrno(int rc) { return rc == ENOSPC || rc == EHOSTDOWN ? rc : EIO; }
+
 /** write: one Write task on this node's container. */
 void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
            off_t off, struct fuse_file_info *fi) {
@@ -3306,8 +3315,8 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
     u64 n = 0;
     const int rc = g_data.write(h->id, static_cast<u64>(off), data, size, &n);
     if (rc != 0) {
-      WriteFailed(h, rc == ENOSPC ? ENOSPC : EIO);
-      fuse_reply_err(req, rc == ENOSPC ? ENOSPC : EIO);
+      WriteFailed(h, WriteErrno(rc));
+      fuse_reply_err(req, WriteErrno(rc));
     } else {
       DropDirectWritePages(ino, off, n, fi);
       fuse_reply_write(req, static_cast<size_t>(n));
@@ -3332,7 +3341,7 @@ void Write(fuse_req_t req, fuse_ino_t ino, const char *data, size_t size,
   }
   ipc->ReleaseScratchBuffer(buf, done);
   if (rc != 0) {
-    const int err = rc == ENOSPC ? ENOSPC : EIO;
+    const int err = WriteErrno(static_cast<int>(rc));
     static std::atomic<u64> logged{0};
     if (logged.fetch_add(1) < 16) {
       std::fprintf(stderr, "clio_cte_fuse: write of %zu bytes at %lld to %s "
@@ -3402,7 +3411,7 @@ void Fsync(fuse_req_t req, fuse_ino_t ino, int, struct fuse_file_info *fi) {
   rc = rc < 0 ? -rc : rc;
   // A data loss stays reported: this sync consumed the cache's report of it.
   // Writes lost with a node are reported once per handle instead.
-  if (peer_lost) {
+  if (peer_lost || rc == EHOSTDOWN) {
     NotePeerLoss(id);
   } else if (rc == ENOSPC || rc == EIO) {
     NoteDataErr(id, rc);

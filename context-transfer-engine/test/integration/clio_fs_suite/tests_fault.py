@@ -20,7 +20,7 @@ import threading
 import time
 
 from cluster import REMOTE_COPIES, parallel, sh
-from placement import page_owner
+from placement import blob_hash, page_owner, tag_of_ino
 from suite import TestUnsupported, test
 from tests_dist import _tags_match, check_records, runs_to_set
 
@@ -2565,6 +2565,148 @@ def _fsync_after_return(ctx, v, path, healed, limit=10):
   ctx.check(r['rc'] == 0, f'second fsync of {path}: {r}')
 
 
+def _pages_read(ctx, i, handle, pages, seed):
+  """Read an open file page by page, not from the kernel's cache.
+  @return per page 'data' (as written), 'zeros', 'wrong' or the error"""
+  ctx.ok(i, 'forget_pages', h=handle)
+  got = []
+  for k in range(pages):
+    r = ctx.call(i, 'fpread_verify', h=handle, off=k * MiB, length=MiB,
+                 seed=seed)
+    if not r.get('ok'):
+      got.append(str(r.get('err')).split(':', maxsplit=1)[0])
+    elif r['ret'] is None:
+      got.append('data')
+    else:
+      got.append('zeros' if r['ret'].get('got_is_zero') else 'wrong')
+  return got
+
+
+@test('deleted_pages_are_not_holes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_deleted_pages_are_not_holes(ctx):
+  """#1766: files open at their home, which is cut off, lose their last name
+  through another node, which deletes their pages. A read through a handle must
+  then give the data or an error, during the cut and after it, also once the
+  nodes with the deleted pages were restarted. Zeros only from the hole that
+  the files have at their end."""
+  v, s, pages, hole = 0, 1, 8, 2
+  files = _files_under_root(ctx, v, 3, pages * MiB)
+  _, rewritten = files.pop()
+  handles = [ctx.ok(v, 'open', path=p, flags='rw') for _, p in files]
+  for h in handles:
+    ctx.ok(v, 'ftruncate', h=h, size=(pages + hole) * MiB)
+    ctx.ok(v, 'fsync', h=h)
+  other = ctx.ok(s, 'open', path=files[0][1], flags='r')
+  bad, refused = [], 0
+
+  def look(when):
+    nonlocal refused
+    opens = [(v, h, seed) for (seed, _), h in zip(files, handles)]
+    if other is not None:
+      opens.append((s, other, files[0][0]))
+    for i, h, seed in opens:
+      got = _pages_read(ctx, i, h, pages + hole, seed)
+      ctx.note(f'{when}, file {seed} on node{i}: {got}')
+      refused += got[:pages].count('ESTALE')
+      if 'zeros' in got[:pages] or 'wrong' in got:
+        bad.append(f'{when}, file {seed} on node{i}: {got}')
+
+  look('before')
+  ctx.check(not bad and not refused, f'the test itself: {bad}')
+
+  def meanwhile():
+    # Written again, while the cut-off node, which holds copies of some of the
+    # pages, misses it; then deleted.
+    ctx.ok(s, 'write_file', path=rewritten, size=pages * MiB, seed=99,
+           fsync=True)
+    ctx.note(f'copy lists during the cut: {ctx.cl.copy_lists(ctx.hosts[s])}')
+    _sh_until(ctx, s, f'rm {rewritten}', f'removing {rewritten}')
+    for _, p in files:
+      _sh_until(ctx, s, f'rm {p}', f'removing {p} at the stand-in')
+    time.sleep(5)  # the purge runs in the background
+    look('during the cut')
+
+  _held_dead_and_back(ctx, v, meanwhile)
+  time.sleep(10)
+  look('after the cut')
+  _await_no_missed(ctx, 150)  # the deleted pages' copies are dealt with
+  ctx.call(s, 'close', h=other)
+  other = None
+  for i in range(1, len(ctx.hosts)):
+    _restart_one(ctx, i)
+  look('after a restart of the other nodes')
+  # A cut inside a deleted page must not make it a page of zeros.
+  for (seed, _), h in zip(files, handles):
+    got = _pages_read(ctx, v, h, pages, seed)
+    if 'ESTALE' in got[1:]:
+      k = got.index('ESTALE', 1)
+      t = ctx.call(v, 'ftruncate', h=h, size=k * MiB + MiB // 2)
+      ctx.ok(v, 'forget_pages', h=h)
+      r = ctx.call(v, 'fpread_verify', h=h, off=k * MiB, length=MiB // 2,
+                   seed=seed)
+      ctx.note(f'file {seed} cut inside the deleted page {k}: {t}, then {r}')
+      if r.get('ok') and r['ret'] is not None:
+        bad.append(f'file {seed}, page {k} after a cut inside it: {r}')
+  # A file made now is not taken for a deleted one.
+  p = ctx.p('new')
+  ctx.ok(s, 'sh', cmd=f'truncate -s {3 * MiB} {p}')
+  z = ctx.ok(v, 'sh', cmd=f'cmp -n {3 * MiB} {p} /dev/zero')
+  ctx.check(z['rc'] == 0, f'the hole of a new file: {z}')
+  for (_, p), h in zip(files, handles):
+    ctx.call(v, 'close', h=h)
+    if ctx.call(v, 'exists', path=p).get('ret') is not False:
+      bad.append(f'{p} is back')
+  ctx.check(not bad, '; '.join(bad))
+  ctx.check(refused, 'no read met a deleted page: nothing was tested')
+
+
+@test('hole_unknown_while_owner_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_hole_unknown_while_owner_down(ctx):
+  """#1766: a page is missing, and the mark of a deleted file with the same id
+  belongs to an earlier file. With the page's owner up it is a hole. With the
+  owner down its stand-in cannot know: an error, not zeros."""
+  v, s, pages = 0, 1, 8
+  files = _files_under_root(ctx, v, 2, pages * MiB)
+  handles = [ctx.ok(v, 'open', path=p, flags='rw') for _, p in files]
+  for h in handles:
+    ctx.ok(v, 'fsync', h=h)
+  inos = [ctx.ok(v, 'fstat', h=h)['ino'] for h in handles]
+
+  def meanwhile():
+    for _, p in files:
+      _sh_until(ctx, s, f'rm {p}', f'removing {p} at the stand-in')
+    time.sleep(5)  # the purge runs in the background
+
+  for h in ctx.hosts:
+    ctx.cl.mark_other_birth(h, True)
+  try:
+    _held_dead_and_back(ctx, v, meanwhile)
+    time.sleep(10)
+  finally:
+    for h in ctx.hosts:
+      ctx.cl.mark_other_birth(h, False)
+  up = [_pages_read(ctx, v, h, pages, seed)
+        for (seed, _), h in zip(files, handles)]
+  ctx.note(f'all nodes up: {up}')
+  holes = [(f, k) for f, got in enumerate(up) for k, g in enumerate(got)
+           if g == 'zeros']
+  ctx.check(holes, 'no hole seen: the test itself')
+  down = page_owner(inos[holes[0][0]], holes[0][1], len(ctx.hosts))
+  ctx.check(down != v, f'node{v} was asked for a page it did not delete')
+  mine = [(f, k) for f, k in holes
+          if page_owner(inos[f], k, len(ctx.hosts)) == down]
+  _take_down(ctx, down)
+  time.sleep(45)  # declared dead; its stand-in answers for its pages
+  after = [_pages_read(ctx, v, h, pages, seed)
+           for (seed, _), h in zip(files, handles)]
+  ctx.note(f'node{down} down, it owns {mine}: {after}')
+  wrong = [(f, k, after[f][k]) for f, k in mine if after[f][k] in
+           ('zeros', 'data', 'wrong')]
+  ctx.check(not wrong, f'(file, page, read) without an error: {wrong}')
+
+
 @test('truncate_over_false_death', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_truncate_over_false_death(ctx):
@@ -3313,14 +3455,32 @@ def t_nodes_started_a_minute_apart(ctx):
         round(time.time() - t0, 1)
 
 
+def _reads_of_open_files(ctx, via, handles):
+  """Read the files {k: handle} that node `via` opened before the outage (the
+  k-th has 64 bytes of seed k): they need no name, which may be lost as well.
+  @return {k: (what is wrong, '' if nothing; seconds)}"""
+  out = {}
+  for k, h in handles.items():
+    t0 = time.time()
+    r = ctx.call(via, 'fpread_verify', h=h, off=0, length=64, seed=k,
+                 timeout=OP_DEADLINE)
+    says = str(r.get('err')) if not r.get('ok') else \
+        f'wrong data: {r["ret"]}' if r['ret'] else ''
+    out[k] = (says[:90], time.time() - t0)
+  return out
+
+
 @test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=2400, needs_replication=True)
 def t_emptied_while_node_down(ctx):
   """A node comes back with an empty store while another one is down. For
   every file that existed it may say what is wrong, but not that there is no
-  such file: a program would then create it again (#1602, #1606)."""
+  such file: a program would then create it again (#1602, #1606). Once the
+  failover had its time, it says so at once: where the only copy is lost too,
+  each access used to wait 15 s and then report an I/O error (#1761). The same
+  for the data of a file that is still open."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  gone = {}
+  gone, late, unread, zeros, stay = {}, [], 0, 0, 0
   for down in (i for i in range(n) if i != home):
     files = []
     for k in range(24):
@@ -3328,20 +3488,42 @@ def t_emptied_while_node_down(ctx):
       ctx.ok(k % n, 'makedirs', path=d)
       ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
       files.append(f'{d}/f')
+    via = next(i for i in range(n) if i not in (home, down))
+    handles = {k: ctx.ok(via, 'open', path=p) for k, p in enumerate(files)
+               if k % n != via}  # not those it wrote: it has their data
+    owner = {k: page_owner(ctx.ok(via, 'fstat', h=h)['ino'], 0, n)
+             for k, h in handles.items()}
     for i in (home, down):
       cl.kill_fuse(ctx.hosts[i])
       cl.kill_runtime(ctx.hosts[i])
     cl.wipe(ctx.hosts[home])
     cl.start_runtime(ctx.hosts[home])
     ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
-    via = next(i for i in range(n) if i not in (home, down))
     for when in ('at once', '30 s later'):
-      said = [str(r.get('err')) for r in (
-          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
-              if not r.get('ok')]
+      said, slowest = [], 0.0
+      for p in files:
+        t0 = time.time()
+        r = ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+        took = time.time() - t0
+        slowest = max(slowest, took)
+        if not r.get('ok'):
+          said.append(str(r.get('err')))
+          if when != 'at once' and (took > 5 or 'EHOSTDOWN' not in said[-1]):
+            late.append(f'node{down} down: {said[-1][:60]} in {took:.1f} s')
       ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
-               f'readable, {sorted(set(said))}')
+               f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
+      if when != 'at once':
+        got = _reads_of_open_files(ctx, via, handles)
+        for k, (says, took) in got.items():
+          if owner[k] == home and 'wrong data' in says:
+            zeros += 1  # its owner is up, but empty: #1765
+          elif says:
+            unread += 1
+            if took > 5 or 'EHOSTDOWN' not in says:
+              late.append(f'read of file {k}: {says} in {took:.1f} s')
+        ctx.note(f'node{down} down, open files whose data cannot be read: '
+                 f'{sorted((owner[k], v[0]) for k, v in got.items() if v[0])}')
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
     ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
@@ -3350,9 +3532,21 @@ def t_emptied_while_node_down(ctx):
         cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
-  ctx.metrics['no_such_file'] = str(gone)
+    for k, (says, _) in _reads_of_open_files(ctx, via, handles).items():
+      if owner[k] == home and 'wrong data' in says:
+        stay += 1  # zeros from a cache (#1765)
+      else:
+        ctx.check(not says, f'file {k} after both are back: {says}')
+    for h in handles.values():
+      ctx.call(via, 'close', h=h, timeout=OP_DEADLINE)
+  ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread,
+                     read_as_zeros=zeros, still_zeros_after=stay)
+  ctx.check(unread > 0, 'every open file could be read: that part checked '
+                        'nothing')
   ctx.check(not any(gone.values()),
             f'existing files called missing: {gone}')
+  ctx.check(not late, f'{len(late)} accesses did not say at once that the host '
+                      f'is down: {late[:4]}')
 
 
 @test('neighbour_of_emptied_node_creates', 'fault', min_nodes=3,
@@ -4487,11 +4681,29 @@ def _recorded_views(ctx, i, path):
                              f"rm -f {path}")['out'].splitlines()
 
 
-def _names_at_return(ctx, rounds, hold=False):
+def _hear_late(ctx, slow, after):
+  """Nodes `slow` do not reach a returning node until the first of them says
+  that too few miss it to stand in for it. `after`: where that one's log was
+  before the return. Returns when the link was made whole."""
+  log = ctx.cl.log_path(ctx.hosts[slow[0]], 'runtime')
+  try:
+    # Not through the agent: it is busy with this node's creates.
+    sh(ctx.hosts[slow[0]], f'for k in $(seq 600); do tail -c +{after + 1} '
+       f"{log} | grep -q 'too few to take over' && break; sleep 0.1; done",
+       timeout=100)
+  finally:
+    healed = time.time()
+    parallel(lambda i: ctx.cl.heal(ctx.hosts[i]), slow)
+  return healed
+
+
+def _names_at_return(ctx, rounds, hold=False, late=False):
   """Kill a node, bring it back while the others make names (op_make_names),
   and look for the names. Leaves counts in the metrics.
   hold: changes that a stand-in is about to make wait until the node is back
-  (test hook). Returns the files that are gone 30 s later, and the failures.
+  (test hook).
+  late: two nodes hear the returning node later than the third (four nodes).
+  Returns the files that are gone 30 s later, and the failures.
   Every failure, and when each node saw the other go and return, is kept in
   <out>/<test>.json: a failure is explained by the views at that moment."""
   n = len(ctx.hosts)
@@ -4511,6 +4723,12 @@ def _names_at_return(ctx, rounds, hold=False):
                            rf'Node {victim} \(.*marked as DEAD', logs[i], 120),
                 f'node{i} never held node{victim} dead')
     marks = {}
+    # The victim's stand-in is among the late ones in every other round.
+    slow = ([others[1], others[2]] if r % 2 == 0 else
+            [others[0], others[2]]) if late else []
+    for i in slow:
+      sh(ctx.hosts[i], f'echo o{victim} > {ctx.cl.local_root}/test_partition')
+    heard = _log_size(ctx, ctx.hosts[slow[0]]) if late else 0
 
     def back(_, victim=victim, marks=marks):
       time.sleep(8 if hold else 3)
@@ -4522,22 +4740,32 @@ def _names_at_return(ctx, rounds, hold=False):
     make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
                                  secs=45, timeout=400)
     outs = parallel(lambda f: f[0](f[1]),
-                    [(make, i) for i in others] + [(back, 0)])
+                    [(make, i) for i in others] +
+                    ([(lambda a: _hear_late(ctx, *a),
+                       (slow, heard))] if late else []) +
+                    [(back, 0)])
     for i in others if hold else []:
       ctx.cl.hold_standin(ctx.hosts[i], None)
     for o in outs:
       if isinstance(o, Exception):
         raise o
-    total += sum(o[0] for o in outs[:-1])
+    made = outs[:len(others)]
+    total += sum(o[0] for o in made)
     failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
-               for o in outs[:-1] for e in o[1]]
+               for o in made for e in o[1]]
     record.append({'round': r, 'returning': victim, 'mounted': marks['mounted'],
                    'failed': {i: o[1] for i, o in zip(others, outs)},
                    'views': {i: _recorded_views(ctx, i, views)
-                             for i in others}})
+                             for i in others},
+                   'heard_late': [slow, outs[len(others)]] if late else None})
     with open(os.path.join(ctx.cl.run_dir, f'{ctx.name}.json'), 'w',
               encoding='utf-8') as f:
       json.dump(record, f, indent=1)
+    if late:
+      ctx.check(any('too few to take over' in x for i in slow
+                    for x in record[-1]['views'][i]),
+                f'round {r}: nodes {slow} did not hear node{victim} later '
+                'than the others: nothing was tested')
     # The node that came back checks what the first of the others did.
     state = ctx.ok(others[0], 'names_state', timeout=120)
     checks = [(i, None) for i in others] + [(victim, state)]
@@ -4574,11 +4802,15 @@ def t_names_made_at_return(ctx):
   can and remove half of them again, several times over. Every file whose
   create (and fsync) succeeded must be there with its content: soon after,
   and again 30 s later, which tells a name that is lost from one that is only
-  late (#1683)."""
+  late (#1683). No operation may fail either: they all start after the death
+  was noticed, and wait while the nodes notice the return, each at its own
+  time (#1757)."""
   rounds = int(os.environ.get('CLIO_SUITE_RETURN_ROUNDS', '4'))
-  lost, _ = _names_at_return(ctx, rounds)
+  lost, failed = _names_at_return(ctx, rounds)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
 
 
 @test('create_waits_for_returning_home', 'fault', min_nodes=3,
@@ -4589,6 +4821,19 @@ def t_create_waits_for_returning_home(ctx):
   cached copy, the create succeeds and the file is gone (#1683). Every
   operation must succeed, not only fail cleanly."""
   lost, failed = _names_at_return(ctx, 2, hold=True)
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
+
+
+@test('create_while_views_differ', 'fault', min_nodes=4, max_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_create_while_views_differ(ctx):
+  """A killed node comes back and one node hears it before the two others do.
+  For those two its stand-in's right has ended and the node itself is still
+  dead: operations must wait until they hear it, not fail (#1757)."""
+  lost, failed = _names_at_return(ctx, 2, late=True)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
   ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
@@ -4665,9 +4910,12 @@ def _dirs_homed_on(ctx, node, want, prefix):
   return ctx.check(False, f'no {want} directories homed on node{node}')
 
 
-def _touch_many(ctx, i, want, d, tag, count):
-  """Create d/<tag>_1 .. _<count> on node i and add them to want[d]."""
-  r = ctx.ok(i, 'sh', cmd=f'touch {d}/{tag}_{{1..{count}}}', timeout=120)
+def _touch_many(ctx, i, want, d, tag, count, fsync=False):
+  """Create d/<tag>_1 .. _<count> on node i and add them to want[d].
+  fsync: the files and the directory, before returning."""
+  names = f'{d}/{tag}_{{1..{count}}}'
+  r = ctx.ok(i, 'sh', cmd=f'touch {names}' +
+             (f' && sync {names} {d}' if fsync else ''), timeout=120)
   ctx.check(r['rc'] == 0, f'node{i}: creating {tag}_* failed: {r["err"]}')
   want[d] |= {f'{tag}_{x}' for x in range(1, count + 1)}
 
@@ -4678,8 +4926,9 @@ def _check_listed(ctx, want, when):
     for d, names in want.items():
       have = set(ctx.ok(i, 'listdir', path=d))
       ctx.check(have == names,
-                f'{when}, node{i}: {d} misses {sorted(names - have)[:5]} '
-                f'({len(names - have)}) and has {len(have - names)} extra')
+                f'{when}, node{i}: {d} misses {len(names - have)}: '
+                f'{sorted(names - have)[:50]}; and has {len(have - names)} '
+                f'extra: {sorted(have - names)[:50]}')
 
 
 @test('split_waits_for_returning_home', 'fault', min_nodes=4,
@@ -4702,6 +4951,41 @@ def t_split_waits_for_returning_home(ctx):
 
   _standin_race(ctx, 'split', setup, held,
                 lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
+                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
+                lambda d, when: _check_listed(ctx, want, when))
+
+
+@test('late_split_after_return', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_late_split_after_return(ctx):
+  """A stand-in splits a directory block, and the new half is still on its way
+  to that half's own home when the block's home comes back, splits the block
+  itself and takes new names, fsynced ones too, and removes old ones. The late
+  half must not replace the newer one: names would be gone, and removed ones
+  back (#1768)."""
+  n, want = len(ctx.hosts), {}
+  victim, standin = n - 1, 0
+
+  def setup():
+    # The new half (block 1) lives on neither of the two.
+    dirs = [d for d in _dirs_homed_on(ctx, victim, 12, 'ls')
+            if blob_hash(*tag_of_ino(ctx.ok(0, 'stat', path=d)['ino']),
+                         'd.1') % n not in (victim, standin)]
+    ctx.check(dirs, 'no directory whose second block is on a third node')
+    want[dirs[0]] = {'probe'}
+    # One more splits it (dir_split_entries 1024).
+    _touch_many(ctx, 0, want, dirs[0], 'old', 1023)
+    return dirs[0]
+
+  def at_home(d):
+    _touch_many(ctx, 2, want, d, 'home', 40)
+    _touch_many(ctx, 2, want, d, 'synced', 40, fsync=True)
+    gone = [f'old_{x}' for x in range(1, 41)]
+    ctx.ok(2, 'sh', cmd=f'cd {d} && rm {" ".join(gone)}', timeout=120)
+    want[d] -= set(gone)
+
+  _standin_race(ctx, 'install', setup,
+                lambda d: _touch_many(ctx, 1, want, d, 'splits', 1), at_home,
                 lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
                 lambda d, when: _check_listed(ctx, want, when))
 

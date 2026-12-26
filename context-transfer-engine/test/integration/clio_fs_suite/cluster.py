@@ -133,6 +133,8 @@ SAFE_MEMBER_POOL_MAJOR = 7101  # members are 7101.0 .. 7106.0
 # Copies the replication pool keeps of each blob and inode record on the nodes
 # after its owner. Two node losses at once need 2.
 REMOTE_COPIES = int(os.environ.get('CLIO_SUITE_REMOTE_COPIES', '1'))
+# Size of the metadata log above which the core writes a snapshot.
+WAL_CAPACITY = os.environ.get('CLIO_SUITE_WAL_CAPACITY', '256MB')
 
 
 class Cluster:
@@ -266,6 +268,9 @@ class Cluster:
         # late (delay_reconcile()).
         'CLIO_TEST_RECONCILE_DELAY_FILE':
             f'{self.local_root}/test_reconcile_delay',
+        # Test-only: marks of deleted files that fit no file
+        # (mark_other_birth()).
+        'CLIO_TEST_GONE_BIRTH_FILE': f'{self.local_root}/test_gone_birth',
         'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
@@ -498,7 +503,7 @@ class Cluster:
             f'        persistence_level: "temporary"\n')
       perf = (f'    performance:\n'
               f'      metadata_log_path: "{lr}/data/cte_metadata_log"\n'
-              f'      transaction_log_capacity: "256MB"\n')
+              f'      transaction_log_capacity: "{WAL_CAPACITY}"\n')
       if self.fsync_mode:
         perf += f'      fsync_mode: "{self.fsync_mode}"\n'
       # Each node persists its own hash-owned slice of the namespace, and
@@ -548,7 +553,9 @@ class Cluster:
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
                f'    remote_copies: {0 if only_local else REMOTE_COPIES}\n'
-               f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
+               # CLIO_SUITE_NO_HANDOFF_LOG=1: the module's default, no lists
+               + ('' if os.environ.get('CLIO_SUITE_NO_HANDOFF_LOG') == '1' else
+                  f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n'))
       fs_next = '561.0'
     targets = (f'    targets:\n'
                f'      neighborhood: {self.neighborhood}\n'
@@ -702,6 +709,7 @@ compose:
              f'{self.local_root}/test_hold_flush '
              f'{self.local_root}/test_peer_record '
              f'{self.local_root}/test_root_hold '
+             f'{self.local_root}/test_hold_store_ids '
              f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
@@ -952,6 +960,12 @@ compose:
     f = f'{self.local_root}/test_refuse_drop'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
 
+  def mark_other_birth(self, host, on):
+    """While on, `host` marks the files deleted in an outage as if their ids
+    belonged to other files by now (test hook CLIO_TEST_GONE_BIRTH_FILE)."""
+    f = f'{self.local_root}/test_gone_birth'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
   def delay_reconcile(self, host, ms):
     """Make `host` wait `ms` milliseconds before it sets a file's size from a
     record another node wrote; 0 ends it (test hook
@@ -962,7 +976,8 @@ compose:
   def hold_standin(self, host, point):
     """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
     waits at `point`, right before it changes something, until the point is
-    None again: 'split' (of a directory block) or 'size' (truncate). At
+    None again: 'install' (a split's new half, on its way to its home),
+    'split' (of a directory block) or 'size' (truncate). At
     'row' (a name) it waits only until the node is back."""
     f = f'{self.local_root}/test_standin'
     sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point

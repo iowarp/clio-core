@@ -232,6 +232,8 @@ clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
     // "Its owner is down" is what a container without a copy answers then.
     if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
         sz->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc ||
+        // Its owner without one, which can't say if there is one elsewhere.
+        sz->GetReturnCode() == clio::cte::core::kDataAwayRc ||
         (sz->GetReturnCode() == 0 && sz->size_ == 0)) {
       rc = ENOENT;
       CLIO_CO_RETURN;
@@ -363,6 +365,25 @@ bool Runtime::StaleStandInBlockLocked(const TableBlockKey &key,
   return BlockIdleLocked(*s);
 }
 
+int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
+                            clio::run::u32 cte_rc) {
+  return BlobReadErrno(NaturalBlockOwner(dir, k), cte_rc);
+}
+
+int Runtime::BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc) {
+  if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return ReadErrno(cte_rc);
+  auto *ipc = CLIO_IPC;
+  auto *pm = CLIO_POOL_MANAGER;
+  const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);
+  // EIO is asked again. That may help while the owner is up or about to be,
+  // and also shortly after it went down: its stand-in answers the same until
+  // it has noticed that too, though it holds the copy (#1280).
+  if (ipc->DeadForSec(node) < kHomeFailoverWaitS || ipc->ComingBack(node)) {
+    return EIO;
+  }
+  return EHOSTDOWN;
+}
+
 clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
                                             clio::run::u32 k,
                                             InodeTableBlock *out, int &rc,
@@ -384,7 +405,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
   // empty directory: a create would then write a fresh block over the real
   // one.
   if (sz->GetReturnCode() != 0 && sz->GetReturnCode() != kCteBlobNotFoundRc) {
-    rc = EIO;
+    rc = BlockReadErrno(dir, k, sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
@@ -404,6 +425,11 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
       rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
+    // The owner may have gone down between the calls: either may say so.
+    const clio::run::u32 again_rc = again->GetReturnCode();
+    rc = BlockReadErrno(dir, k, again_rc == clio::cte::core::kBlobOwnerDownRc
+                                    ? again_rc : g->GetReturnCode());
+    if (rc == EHOSTDOWN) CLIO_CO_RETURN;
   }
   // The blob is an image frame, possibly followed by delta frames (see
   // fs_block_log.h); a bare image from an earlier clio-fs is read as before.
@@ -2328,8 +2354,13 @@ clio::run::TaskResume Runtime::CallBlockHome(clio::run::u64 dir,
   CLIO_TASK_BODY_BEGIN
   HomeMovedWait moved;
   for (;;) {
-    CLIO_CO_AWAIT(CallShard(BlockHome(dir, k), op, req, resp));
-    if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) CLIO_CO_RETURN;
+    bool not_owner = false;
+    CLIO_CO_AWAIT(
+        CallShard(BlockHome(dir, k), op, req, resp, nullptr, &not_owner));
+    if (!not_owner &&
+        resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) {
+      CLIO_CO_RETURN;
+    }
     if (!moved.AskAgain("directory", dir)) break;
     CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }
@@ -2477,7 +2508,9 @@ bool Runtime::PlanSplitLocked(const TableBlockSlot &slot,
   child->dir_ = b.dir_;
   child->index_ = b.index_ + (1u << d);
   child->born_ = child->depth_ = d + 1;
-  child->version_ = 1;
+  // Counts on from this block's: the new half of a later split of it is newer
+  // than that of an earlier one, whoever made them (PlaceNewBlock, #1768).
+  child->version_ = b.version_ + 1;
   child->mtime_ = b.mtime_;
   dl.dir_ = b.dir_;
   dl.index_ = b.index_;
@@ -2528,6 +2561,8 @@ clio::run::TaskResume Runtime::SplitBlock(std::shared_ptr<TableBlockSlot> slot) 
   ir.block_ = child.index_;
   ir.str_ = EncodeTableBlock(child, false);
   FsResp irr;
+  CLIO_CO_AWAIT(TestHoldStandIn("install",
+                                NaturalBlockOwner(c.dir_, c.index_)));
   CLIO_CO_AWAIT(CallShard(BlockHome(child.dir_, child.index_),
                           kTableInstall, ir, irr));
   CLIO_CO_AWAIT(TestHoldStandIn("split", NaturalBlockOwner(c.dir_, c.index_)));
@@ -2590,6 +2625,43 @@ void Runtime::ForgetNewBlock(const std::shared_ptr<TableBlockSlot> &slot) {
   flush_owed_.erase(key);
 }
 
+clio::run::TaskResume Runtime::PlaceNewBlock(
+    std::shared_ptr<TableBlockSlot> slot, const InodeTableBlock *stored,
+    int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  const TableBlockKey key{slot->blk_.dir_, slot->blk_.index_};
+  slot->home_ = true;
+  slot->persist_dirty_ = true;
+  slot->blob_image_due_ = true;
+  for (;;) {
+    bool busy = false;
+    {
+      std::lock_guard<std::mutex> g(ns_mu_);
+      if (BlockHome(key.dir_, key.index_) != container_id_) {
+        // Moved during a wait: whoever serves it now may have changed it.
+        rc = kFsRedirect;
+        CLIO_CO_RETURN;
+      }
+      auto it = blocks_.find(key);
+      if (it != blocks_.end()) busy = it->second->committing_;
+      if ((stored != nullptr && !MayReplaceBlock(*stored, slot->blk_)) ||
+          (it != blocks_.end() &&
+           !MayReplaceBlock(it->second->blk_, slot->blk_))) {
+        rc = EEXIST;
+        CLIO_CO_RETURN;
+      }
+      if (!busy) blocks_[key] = slot;
+    }
+    if (!busy) break;
+    // An older one is being written: ours must reach the disk after it.
+    CLIO_CO_AWAIT(clio::run::yield(kLoadPollUs));
+  }
+  CLIO_CO_AWAIT(CommitBlock(slot, slot->blk_.version_, rc));
+  if (rc != 0) ForgetNewBlock(slot);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::InstallBlock(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
   auto slot = std::make_shared<TableBlockSlot>();
@@ -2602,17 +2674,21 @@ clio::run::TaskResume Runtime::InstallBlock(const FsReq &req, FsResp &resp) {
     resp.rc_ = kFsRedirect;
     CLIO_CO_RETURN;
   }
-  slot->home_ = true;
-  slot->persist_dirty_ = true;
-  slot->blob_image_due_ = true;
-  {
-    std::lock_guard<std::mutex> g(ns_mu_);
-    // A leftover from an earlier failed split of the same block is replaced.
-    blocks_[TableBlockKey{slot->blk_.dir_, slot->blk_.index_}] = slot;
-  }
+  // Evicted, or not loaded since a restart: only the disk knows it.
+  InodeTableBlock stored;
   int rc = 0;
-  CLIO_CO_AWAIT(CommitBlock(slot, slot->blk_.version_, rc));
-  if (rc != 0) ForgetNewBlock(slot);
+  CLIO_CO_AWAIT(ReadBlockBlob(slot->blk_.dir_, slot->blk_.index_, &stored, rc,
+                              nullptr));
+  const bool on_disk = rc == 0;
+  if (rc == ENOENT) rc = 0;
+  if (rc == 0) {
+    CLIO_CO_AWAIT(PlaceNewBlock(slot, on_disk ? &stored : nullptr, rc));
+  }
+  if (rc == EEXIST) {
+    HLOG(kWarning, "filesystem: a late split of directory {} would replace "
+         "block {} with one that is not newer (version {}): refused",
+         slot->blk_.dir_, slot->blk_.index_, slot->blk_.version_);
+  }
   resp.rc_ = static_cast<clio::run::u32>(rc);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2649,22 +2725,21 @@ clio::run::TaskResume Runtime::MakeTable(clio::run::u64 dir, int &rc) {
   b.dir_ = dir;
   b.version_ = 1;
   b.mtime_ = NowNs();
-  slot->home_ = true;
-  slot->persist_dirty_ = true;
-  slot->blob_image_due_ = true;
+  rc = 0;
   {
     std::lock_guard<std::mutex> g(ns_mu_);
-    if (BlockHome(b.dir_, 0) != container_id_) {
-      // The home came back during the load and may have made the table, with
-      // names in it: an empty one from here would replace it (#1683).
-      rc = kFsRedirect;
+    auto it = blocks_.find(TableBlockKey{b.dir_, 0});
+    if (it != blocks_.end() && it->second->home_ &&
+        BlockHome(b.dir_, 0) == container_id_) {
+      // Made meanwhile, by another repair or this message's first copy: it
+      // may hold names already, and an empty one would replace it (#1768).
       CLIO_CO_RETURN;
     }
-    blocks_[TableBlockKey{b.dir_, 0}] = slot;
   }
-  rc = 0;
-  CLIO_CO_AWAIT(CommitBlock(slot, b.version_, rc));
-  if (rc != 0) ForgetNewBlock(slot);
+  // kFsRedirect: the home came back during the load and may have made the
+  // table, with names in it (#1683).
+  CLIO_CO_AWAIT(PlaceNewBlock(slot, nullptr, rc));
+  if (rc == EEXIST) rc = 0;  // made meanwhile, and changed since
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

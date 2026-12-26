@@ -1141,9 +1141,32 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
 /**
+ * The blob is not there, and its tag's blobs were deleted here on purpose
+ * while somebody may still use the tag (kTagGoneKey). Distinct from 1 ("no
+ * such blob"): a reader must not take it for a hole (#1766).
+ */
+static constexpr clio::run::u32 kBlobGoneRc = 64;
+/**
+ * Whether an answer says that the node asked does not have the blob, for
+ * callers to whom it does not matter why.
+ * @param rc return code of a read, or of a question for the size
+ * @return true for 1 ("no such blob") and kBlobGoneRc
+ */
+static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
+  return rc == 1 || rc == kBlobGoneRc;
+}
+
+/**
+ * The blob's owner is up but lost its store, and the nodes with the copies
+ * can't be asked: whether the blob exists, and what is in it, is unknown.
+ * Nothing was changed. A put that replaces the whole blob works, as does a
+ * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 65;
+/**
  * The shm cache's: a change landed, but a node has not confirmed that it
  * dropped its copies; the answering node goes on telling it. Not to be landed
- * again. (64 and 65 are taken by changes not merged yet.)
+ * again.
  */
 static constexpr clio::run::u32 kDropOwedRc = 66;
 
@@ -6353,6 +6376,11 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
  *  that was just made up: an id in use is never taken over (#1727). */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
 
+/** Tag xattr that marks the tag's blobs as deleted: a missing blob of the tag
+ *  is answered with kBlobGoneRc. The value is the caller's. Unlike all other
+ *  keys it outlives DelTag; only kTagXattrDel removes it. */
+GLOBAL_CROSS_CONST char kTagGoneKey[] = "~gone";
+
 /** TagXattr return code: kTagXattrCreate and the key exists, or
  *  kTagXattrNewTag and the tag is in use. */
 static constexpr clio::run::u32 kTagXattrExistsRc = 17;   // EEXIST
@@ -6470,7 +6498,8 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
  * answers it by syncing again, and would then never hear of a failed write.
  * Next is a node that may go on serving old copies (kDropOwedRc: the bytes
  * themselves are safe), then a full store, which clears up once there is
- * space; the worst is any other failure.
+ * space; the worst is any other failure, kDataAwayRc among them: written bytes
+ * were dropped.
  * @param a a SyncTag return code
  * @param b another; a is kept if both are equally bad
  * @return a or b

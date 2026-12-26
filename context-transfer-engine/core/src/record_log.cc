@@ -316,6 +316,20 @@ bool RecordLog::Append(clio::run::u32 type, const std::string &payload) {
   return true;
 }
 
+/**
+ * Test hook: with CLIO_TEST_RECORD_LOG_SYNCED set, `<path>.synced` holds the
+ * size a log had when it was last synced. A test that simulates a power loss
+ * cuts the log back to it. Unset: one cached getenv.
+ * @param path the log, just synced (its mutex held)
+ */
+static void TestNoteSynced(const std::string &path) {
+  static const bool on = std::getenv("CLIO_TEST_RECORD_LOG_SYNCED") != nullptr;
+  if (!on) return;
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (!ec) std::ofstream(path + ".synced") << size << "\n";
+}
+
 bool RecordLog::Sync() {
   std::lock_guard<std::mutex> g(mu_);
   if (fd_ < 0) return true;
@@ -326,6 +340,7 @@ bool RecordLog::Sync() {
     return false;
   }
   unsynced_ = false;
+  TestNoteSynced(path_);
   return true;
 }
 
@@ -368,6 +383,7 @@ bool RecordLog::Rewrite(
   // loss brings back the old file, and records appended to the new one
   // (fsynced or not) are gone with it.
   SyncParentDir(path_);
+  TestNoteSynced(path_);
   int nfd = FileOpen(path_, O_RDWR | O_APPEND);
   if (nfd < 0) return false;
   if (fd_ >= 0) FileClose(fd_);

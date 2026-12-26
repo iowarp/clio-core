@@ -89,6 +89,8 @@ def _install_fsync_on_close():
   os.close = close
 
 
+_plain_close = os.close  # what a program calls: no fsync before it
+
 if os.environ.get('CLIO_SUITE_FSYNC_ON_CLOSE') == '1':
   _install_fsync_on_close()
 
@@ -191,8 +193,9 @@ class Agent:
     self.fds[h] = fd
     return h
 
-  def op_close(self, h):
-    os.close(self.fds.pop(h))
+  def op_close(self, h, plain=False):
+    """Close handle h; plain: without the fsync of _install_fsync_on_close."""
+    (_plain_close if plain else os.close)(self.fds.pop(h))
     return True
 
   def op_fpwrite(self, h, off, length, seed):
@@ -210,6 +213,12 @@ class Agent:
     """pread [off,off+len) and compare with the pattern; return mismatch."""
     got = sr._pread_full(self.fds[h], length, off)
     return _compare(got, pattern(seed, off, length), off)
+
+  def op_forget_pages(self, h):
+    """Drop the open file's clean pages from the kernel's page cache, so
+    that the next read reaches the filesystem."""
+    os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
+    return True
 
   def op_fpread_hex(self, h, off, length, uncached=False):
     """pread; `uncached`: not from this node's kernel (its clean pages go)."""

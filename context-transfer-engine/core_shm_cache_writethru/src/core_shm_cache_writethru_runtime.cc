@@ -102,6 +102,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_AWAIT(LeaseExtents());
   }
   const bool opened = OpenSegment();
+  // Before a client can attach: a put for a home that may refuse it must not
+  // be acknowledged here.
+  if (opened) SyncDeadHomes();
   FinishLocator(opened);
   auto *ipc = CLIO_IPC;
   auto watch = ipc->NewTask<WatchPeersTask>(clio::run::CreateTaskId(), pool_id_,

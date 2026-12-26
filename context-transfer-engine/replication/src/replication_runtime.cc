@@ -65,6 +65,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
       CLIO_CO_RETURN;
     }
+    SyncListsWithCommits();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -827,9 +828,12 @@ clio::run::TaskResume Runtime::GetBlob(
     clio::run::u64 primary_lost = 0;  // bytes a restart took (#1163)
     {
       // After a restart the primary may be behind its remote copy (#1164).
-      bool healed = false;
-      CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(task->tag_id_, blob_name,
-                                               healed));
+      bool here = true;
+      CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, blob_name, here));
+      if (!here) {
+        task->SetReturnCode(clio::cte::core::kDataAwayRc);
+        CLIO_CO_RETURN;
+      }
     }
     {
       auto size_task = cte->AsyncGetBlobSize(task->tag_id_, blob_name,
@@ -1172,7 +1176,9 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
     if (rs->GetReturnCode() != 0) {
-      if (rs->GetReturnCode() != kBlobNotFoundRc) answered = false;
+      if (!clio::cte::core::IsBlobAbsentRc(rs->GetReturnCode())) {
+        answered = false;
+      }
       continue;
     }
     const clio::run::u64 theirs = rs->size_ - rs->lost_bytes_;
@@ -1185,7 +1191,13 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
                                         round));
     healed = true;
   }
-  compare_.End(key, round, answered || healed);
+  if (healed) {
+    // The copy may not have fitted. What is missing then is not a hole.
+    bool missing = false;
+    CLIO_CO_AWAIT(MissingHere(tag_id, blob_name, &missing));
+    answered = !missing;
+  }
+  compare_.End(key, round, answered);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1264,9 +1276,13 @@ clio::run::TaskResume Runtime::GetBlobSize(
   {
     // A size is what a copy of the blob is built from (#1164): after a
     // restart make sure the primary is not behind its remote copy first.
-    bool healed = false;
-    CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(task->tag_id_,
-                                             task->blob_name_.str(), healed));
+    const std::string name = task->blob_name_.str();
+    bool here = true;
+    CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, name, here));
+    if (!here) {
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
+      CLIO_CO_RETURN;
+    }
   }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
                          task.template Cast<clio::run::Task>()));

@@ -163,6 +163,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * node through a down home. Runs in WatchPeers.
    */
   void SyncDeadHomes();
+  /** @return the homes that a pool below says may refuse a write after it was
+   *          acknowledged (Container::UnsureContainers) */
+  clio::run::u64 UnsureHomes();
   /** LastLivenessChangeNs() when SyncDeadHomes last published. */
   clio::run::u64 seen_liveness_ns_ = 0;
   /** SyncDeadHomes published at least once (the first tick always does). */

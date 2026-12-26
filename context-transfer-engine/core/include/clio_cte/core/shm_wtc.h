@@ -457,7 +457,9 @@ struct Root {
    *  ids < 64; written by the runtime on every liveness change. A blob whose
    *  home is down is neither cached nor served here: remote writes
    *  invalidate copies THROUGH the home, so while it is down a copy here
-   *  could go stale unseen (reads of old bytes during and after a failure). */
+   *  could go stale unseen (reads of old bytes during and after a failure).
+   *  Also homes that may refuse a write because they lost their store: a put
+   *  must not be acknowledged here first (Container::UnsureContainers). */
   std::atomic<u64> dead_homes_;
   /** Where clients wake the flusher: the runtime's pid and the thread id of
    *  the worker running FlushLog (0: unknown), republished on every run.
