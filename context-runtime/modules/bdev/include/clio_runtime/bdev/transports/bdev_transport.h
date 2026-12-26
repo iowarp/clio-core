@@ -35,7 +35,12 @@
 #define CLIO_BDEV_TRANSPORT_H_
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_runtime/bdev/bdev_alloc_log.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <vector>
 #include <memory>
 #include <string>
@@ -73,9 +78,12 @@ class BdevTransport {
    * @param size Total size to allocate
    * @param worker_id ID of the requesting worker
    * @param blocks Output vector to populate with allocated blocks
+   * @param leave_free fail unless this many bytes stay free afterwards
    * @return true if successful
    */
-  virtual bool AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) = 0;
+  virtual bool AllocateBlocks(size_t size, int worker_id,
+                              std::vector<Block>& blocks,
+                              clio::run::u64 leave_free) = 0;
 
   /**
    * AllocateBlocks without its blocking part. Picks the blocks (fast,
@@ -88,9 +96,10 @@ class BdevTransport {
    */
   virtual bool AllocateBlocksDeferred(size_t size, int worker_id,
                                       std::vector<Block>& blocks,
+                                      clio::run::u64 leave_free,
                                       clio::run::u64* need) {
     *need = 0;
-    return AllocateBlocks(size, worker_id, blocks);
+    return AllocateBlocks(size, worker_id, blocks, leave_free);
   }
   /** Back the device up to end (may block; thread-safe). */
   virtual bool EnsureBacked(clio::run::u64 end) {
@@ -112,6 +121,62 @@ class BdevTransport {
    * @param blocks Blocks to free
    */
   virtual void FreeBlocks(int worker_id, const std::vector<Block>& blocks) = 0;
+
+  /**
+   * Mark blocks as dropped by their owner but not reusable yet (#1605). A
+   * transport with an allocator log records the mark, so that a restart still
+   * finds them; without one only the byte count is kept.
+   * @param blocks allocated blocks
+   * @param owner whose metadata log must be durable before they are freed
+   */
+  virtual void HoldBlocks(const std::vector<Block>& blocks,
+                          const HoldOwner& owner) {
+    (void)owner;
+    held_bytes_.fetch_add(SumSpace(blocks), std::memory_order_relaxed);
+  }
+
+  /**
+   * Restart, before anything is allocated: recovered blobs use these blocks.
+   * A transport with an allocator log drops their hold, and allocates those
+   * whose allocation record a power loss took while the metadata log kept
+   * the blob. Nothing to do without one.
+   * @param blocks blocks in use
+   */
+  virtual void AdoptBlocks(const std::vector<Block>& blocks) { (void)blocks; }
+
+  /**
+   * Free blocks that HoldBlocks marked.
+   * @param worker_id ID of the requesting worker
+   * @param blocks held blocks
+   */
+  void ReleaseHeld(int worker_id, const std::vector<Block>& blocks) {
+    FreeBlocks(worker_id, blocks);
+    // Test hook (#1741): between the two steps the space counts twice.
+    static const int pause_ms = [] {
+      const char* e = std::getenv("CLIO_TEST_RELEASE_PAUSE_MS");
+      return e == nullptr ? 0 : std::atoi(e);
+    }();
+    if (pause_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+    }
+    held_bytes_.fetch_sub(SumSpace(blocks), std::memory_order_relaxed);
+  }
+
+  /**
+   * Blocks an owner held when the bdev restarted.
+   * @param owner the owner asking
+   * @return its held blocks; empty without an allocator log
+   */
+  virtual std::vector<Block> HeldBlocks(const HoldOwner& owner) {
+    (void)owner;
+    return {};
+  }
+
+  /** @return device space held: allocated, free once their owner's log is
+   *  durable */
+  clio::run::u64 HeldBytes() const {
+    return held_bytes_.load(std::memory_order_relaxed);
+  }
 
   /**
    * Write data to the storage blocks
@@ -151,6 +216,16 @@ class BdevTransport {
    * @return false if the device could not be synced
    */
   virtual bool Sync() { return true; }
+
+ protected:
+  /** @return device space some blocks take (HeldSpace) */
+  static clio::run::u64 SumSpace(const std::vector<Block>& blocks) {
+    clio::run::u64 n = 0;
+    for (const Block& b : blocks) n += HeldSpace(b.size_);
+    return n;
+  }
+
+  std::atomic<clio::run::u64> held_bytes_{0};  ///< see HeldBytes()
 };
 
 /**

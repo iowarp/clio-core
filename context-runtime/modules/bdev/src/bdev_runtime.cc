@@ -297,6 +297,9 @@ clio::run::TaskStat Runtime::GetTaskStats(const clio::run::Task *task) const {
     case Method::kFreeBlocks:
       // Pure allocator bookkeeping: no payload, a handful of microseconds.
       return cost::Fixed(5, 8.0f);
+    case Method::kListHeld:
+      // Restart only: copies the held blocks out of the allocator log model.
+      return cost::Fixed(50, 100.0f);
     case Method::kGetStats:
       // Reads cached metrics and two model inferences.
       return cost::Fixed(3, 5.0f);
@@ -457,7 +460,7 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
   if (bdev_type_ == BdevType::kNoop) {
     return true;  // matches the handler: rc=0, no blocks
   }
-  const clio::run::u64 size = *static_cast<clio::run::u64 *>(in);
+  const AllocateRequest req = *static_cast<AllocateRequest *>(in);
   clio::run::Worker *worker = CLIO_CUR_WORKER;
   const int worker_id = (worker != nullptr) ? static_cast<int>(worker->GetId()) : 0;
   const std::shared_ptr<BdevTransport> transport = Transport();
@@ -465,8 +468,8 @@ bool Runtime::InlineOp(clio::run::u32 method, void *in, void *out) {
     return false;  // destroyed: the task path reports the error
   }
   std::vector<Block> local_blocks;
-  if (!transport->AllocateBlocks(static_cast<size_t>(size), worker_id,
-                                 local_blocks)) {
+  if (!transport->AllocateBlocks(static_cast<size_t>(req.size_), worker_id,
+                                 local_blocks, req.leave_free_)) {
     return false;  // ENOSPC etc. — task-path fallback owns error reporting
   }
   for (const auto &b : local_blocks) {
@@ -496,7 +499,7 @@ clio::run::TaskResume Runtime::AllocateBlocks(clio::run::shared_ptr<AllocateBloc
   clio::run::u64 need = 0;
   if (!transport ||
       !transport->AllocateBlocksDeferred(task->size_, worker_id, local_blocks,
-                                         &need)) {
+                                         task->leave_free_, &need)) {
     task->blocks_.clear();
     task->return_code_ = 1;
     CLIO_CO_RETURN;
@@ -549,8 +552,37 @@ clio::run::TaskResume Runtime::FreeBlocks(clio::run::shared_ptr<FreeBlocksTask> 
     task->return_code_ = 1;  // destroyed: the blocks went with it
     CLIO_CO_RETURN;
   }
-  transport->FreeBlocks(worker_id, local_blocks);
+  switch (static_cast<FreeMode>(task->mode_)) {
+    case FreeMode::kHold:
+      transport->HoldBlocks(
+          local_blocks, HoldOwner{task->owner_pool_, task->owner_container_});
+      break;
+    case FreeMode::kRelease:
+      transport->ReleaseHeld(worker_id, local_blocks);
+      break;
+    case FreeMode::kInUse:
+      transport->AdoptBlocks(local_blocks);
+      break;
+    default:
+      transport->FreeBlocks(worker_id, local_blocks);
+      break;
+  }
 
+  task->return_code_ = 0;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ListHeld(
+    clio::run::shared_ptr<ListHeldTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const std::shared_ptr<BdevTransport> transport = Transport();
+  if (transport) {
+    for (const Block &b : transport->HeldBlocks(
+             HoldOwner{task->owner_pool_, task->owner_container_})) {
+      task->blocks_.push_back(b);
+    }
+  }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -735,7 +767,9 @@ clio::run::TaskResume Runtime::GetStats(clio::run::shared_ptr<GetStatsTask> &tas
   task->metrics_.iops_ = perf_metrics_.iops_;
 
   if (const std::shared_ptr<BdevTransport> transport = Transport()) {
-    task->remaining_size_ = transport->GetRemainingSize();
+    // Held blocks count as free: the CTE frees them on demand (#1605).
+    task->remaining_size_ =
+        transport->GetRemainingSize() + transport->HeldBytes();
     task->total_size_ = transport->GetCapacity();
   } else {
     task->remaining_size_ = 0;
@@ -859,12 +893,16 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     msgpack::sbuffer sbuf;
     msgpack::packer<msgpack::sbuffer> pk(sbuf);
 
-    pk.pack_map(16);
+    pk.pack_map(17);
     pk.pack("pool_name");              pk.pack(pool_name_);
     pk.pack("bdev_type");              pk.pack(static_cast<clio::run::u32>(bdev_type_));
     const std::shared_ptr<BdevTransport> transport = Transport();
     pk.pack("total_capacity");         pk.pack(transport ? transport->GetCapacity() : 0);
-    pk.pack("remaining_capacity");     pk.pack(transport ? transport->GetRemainingSize() : 0);
+    pk.pack("remaining_capacity");     
+    pk.pack(transport ? transport->GetRemainingSize() + transport->HeldBytes()
+                      : 0);
+    pk.pack("reclaimable_bytes");
+    pk.pack(transport ? transport->HeldBytes() : 0);
     pk.pack("read_bandwidth_mbps");    pk.pack(read_bw);
     pk.pack("write_bandwidth_mbps");   pk.pack(write_bw);
     pk.pack("read_latency_us");        pk.pack(static_cast<double>(read_wall_us));

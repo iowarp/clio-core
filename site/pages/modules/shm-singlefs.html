@@ -55,11 +55,11 @@ task path; it still works, as plain single_fs.</p>
 <div class="table-wrap"><table>
   <thead><tr><th>single_fs call</th><th>Over the shm cache</th></tr></thead>
   <tbody>
-    <tr><td>Page <code>PutBlob</code> (flags 0) into <code>&lt;name&gt;/d/&lt;ino&gt;</code></td><td>A copy into the segment plus one dirty-range record. No task.</td></tr>
+    <tr><td>Page <code>PutBlob</code> (flags 0) into <code>&lt;name&gt;/data</code></td><td>A copy into the segment plus one dirty-range record. No task.</td></tr>
     <tr><td>Page <code>GetBlob</code>, <code>GetBlobSize</code></td><td>Served from the segment when it holds the bytes or the size; otherwise a task to the cache container, which waits for this node's buffered ranges of the blob first.</td></tr>
     <tr><td>Item, superblock and journal-chunk puts</td><td>Tasks to the cache container: they use <code>kCtePutReplace</code>, which the segment refuses. The container orders them behind the writes it buffers.</td></tr>
     <tr><td><code>SyncTag</code> (journal flush, write-back, fsync)</td><td>A task. The cache waits until every range this node logged so far has flushed, returns the tag's sticky flush error, then syncs down the chain. fsync's guarantee is therefore the same as single_fs's.</td></tr>
-    <tr><td>Flush (close of a written file)</td><td>Polls the cache until the file's pages have landed (gives up after 30 s with no progress), then reports a sticky error or <code>ENOSPC</code>. Plain single_fs only reports the error.</td></tr>
+    <tr><td>FUSE flush (close of a writing handle)</td><td>No wait for the pages to land: the runtime owns the segment, so a killed daemon's buffered pages still flush. Reports an error already known (if the cache holds a sticky flush error, a data sync takes it first). A later failure surfaces at fsync or a later close.</td></tr>
     <tr><td>Deletes, tag opens, listings</td><td>Tasks, as in single_fs (tag opens may be answered from the segment's tag table).</td></tr>
   </tbody>
 </table></div>
@@ -101,6 +101,13 @@ cache container as tasks, after the data before them:</p>
   locator to turn ready instead of falling back.</li>
   <li>Otherwise ask the canonical core pool for the keys of the cache whose
   chain ends at it.</li>
+  <li>If neither found a cache, the pool may not be composed yet: the runtime
+  listens before it has composed its pools, so a mount right after a start
+  or restart can look before the cache's Create ran. The mount then waits
+  for the pool to answer a <code>GetCapacity</code> (same bound) and looks
+  again, logging <code>no cache locator at first look; pool ... answered
+  after N ms</code>. A pool that is not a cache answers at once, and the
+  mount goes on as plain single_fs.</li>
   <li><code>ConnectCache(keys)</code> succeeds only when the store's pool is
   the cache or its entry pool and the process is attached to that runtime's
   shared memory. Either way one line is logged naming the data path it

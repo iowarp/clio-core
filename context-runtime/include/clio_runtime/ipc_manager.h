@@ -59,8 +59,11 @@
 #include "clio_runtime/scheduler/scheduler.h"
 #include "clio_runtime/task.h"
 #include "clio_runtime/task_archives.h"
+#include "clio_runtime/peer_lease.h"
+#include "clio_runtime/takeover_votes.h"
 #include "clio_runtime/types.h"
 #include "clio_runtime/worker.h"
+#include "clio_runtime/ipc/client_request_log.h"
 #include "clio_runtime/ipc/ipc_cpu2self.h"
 #include "clio_runtime/ipc/ipc_cpu2cpu.h"
 #include "clio_runtime/ipc/ipc_cpu2cpu_zmq.h"
@@ -508,6 +511,34 @@ class IpcManager {
     FreeBuffer(full_ptr);
   }
 
+  /** Largest buffer AcquireScratchBuffer keeps per thread (1 MiB). */
+  static constexpr size_t kMaxScratchBuffer = size_t(1) << 20;
+
+#if !CTP_IS_DEVICE_PASS
+  /**
+   * A shared-memory buffer for one task's data, reused by this thread.
+   *
+   * Each client alloc/free goes through the allocator's cross-process lock,
+   * which costs FUSE reads and writes hundreds of microseconds per op when
+   * a node's threads contend for it. A thread instead keeps one buffer and
+   * reuses it for its next op. Requests larger than kMaxScratchBuffer, and a
+   * request made while the thread's buffer is out, get AllocateBuffer.
+   * Pair every call with ReleaseScratchBuffer.
+   * @param size bytes needed
+   * @return the buffer (null if allocation failed)
+   */
+  FullPtr<char> AcquireScratchBuffer(size_t size);
+
+  /**
+   * Return a buffer from AcquireScratchBuffer.
+   * @param buf the buffer
+   * @param done true only if every task given the buffer has completed;
+   *        false (a wait that timed out or was abandoned: the runtime may
+   *        still write into it) retires it, never to be reused or freed
+   */
+  void ReleaseScratchBuffer(FullPtr<char> buf, bool done);
+#endif
+
   /**
    * Allocate and construct an object using placement new
    * Combines AllocateBuffer and placement new construction
@@ -587,6 +618,15 @@ class IpcManager {
    * If force_enqueue is true, always enqueue to the destination worker's lane
    * (used by EnqueueRuntime which cannot execute tasks directly). */
   RouteResult RouteTask(Future<Task> &future, bool force_enqueue = false);
+
+  /**
+   * On a worker, a task found no container: route it again later, or fail it
+   * with kUnknownPoolRc once its pool has been missing for too long.
+   * @param worker the current worker
+   * @param future the task's future
+   * @param result what RouteLocal said (Retry: plugged, always waits)
+   */
+  void RetryOrFail(Worker *worker, Future<Task> &future, RouteResult result);
 
   /** Resolve a pool query into concrete physical addresses */
   std::vector<PoolQuery> ResolvePoolQuery(const PoolQuery &query,
@@ -679,6 +719,17 @@ class IpcManager {
     return server_generation_.load(std::memory_order_acquire);
   }
 
+  /**
+   * Generation of the runtime this client is connected to. It changes when
+   * the client reconnects to a runtime that was restarted, so whatever was
+   * learned from the earlier one (a mapped segment, data it acknowledged but
+   * never synced) can be told apart.
+   * @return the generation, 0 before the first connect and in the runtime
+   */
+  u64 GetConnectedGeneration() const {
+    return client_generation_.load(std::memory_order_acquire);
+  }
+
   u64 GetWorkerQueuesOffset() const { return worker_queues_off_; }
 
   /**
@@ -706,15 +757,72 @@ class IpcManager {
 
   /**
    * Wait for server to come back and reconnect.
-   * Polls with 1-second intervals up to the lesser of client_retry_timeout_
-   * and max_sec. Returns false if either timeout elapses (issue #1096).
+   * Polls with 1-second intervals until client_retry_timeout_ has passed since
+   * this call, or max_sec since `start`. Returns false then (issue #1096).
    *
-   * @param start Time point when the wait started (for overall timeout)
+   * One thread reconnects at a time. The others wait for it, and return as
+   * soon as the client reconnected after their task was sent.
+   *
+   * @param start Time point when the wait started (for max_sec)
    * @param max_sec Maximum seconds to wait (from start), or <= 0 for no limit
+   * @param ctx the context of the caller's task
    * @return true if reconnection succeeded within timeout
    */
   bool WaitForServerAndReconnect(std::chrono::steady_clock::time_point start,
-                                  float max_sec = 0.0f);
+                                 float max_sec, const RunContext &ctx);
+
+  /**
+   * Whether a task was sent to a runtime that was replaced since, so that its
+   * answer can never come.
+   * @param ctx the task's context
+   * @return true when it has to be sent again
+   */
+  bool SentToEarlierRuntime(const RunContext &ctx) const {
+    return ctx.sent_generation_ != GetConnectedGeneration();
+  }
+
+  /**
+   * Whether the client reconnected since a task was sent over a socket. The
+   * task, or its answer, may have been lost with the old connection, so it
+   * has to be sent again; a runtime that did take it recognises the repeat
+   * (ClientRequestLog). Not for tasks sent over shared memory: the rings stay
+   * as long as the runtime does.
+   * @param ctx the task's context
+   * @return true when it has to be sent again
+   */
+  bool ConnectionLostSince(const RunContext &ctx) const {
+    return ctx.sent_reconnects_ !=
+           reconnects_.load(std::memory_order_acquire);
+  }
+
+  /**
+   * Stamp a task that is about to go over a socket, and the message with it.
+   * @param ctx the task's context
+   * @param archive the message
+   * @param resent whether the task was sent before
+   */
+  void StampRequest(RunContext &ctx, NetTaskArchive &archive, bool resent);
+
+  /** @return what this runtime knows of its socket clients' requests */
+  ClientRequestLog &GetClientRequests() { return client_requests_; }
+
+  /**
+   * Drop the cached connection to a client's response ring unless it is to
+   * the ring the client reads now (#1706).
+   * @param pid the client process
+   * @param ring_id its ring's id (ShmMpscTransport::GetRingId)
+   */
+  void ForgetStaleClientRing(u32 pid, u64 ring_id);
+
+  /**
+   * Wait while another thread swaps this process's mappings and response ring
+   * for a restarted runtime's. Returns at once otherwise.
+   */
+  void WaitReconnectDone() const {
+    while (shm_rebuilding_.load(std::memory_order_acquire)) {
+      ctp::SystemInfo::SleepForUs(100);
+    }
+  }
 
   /**
    * Reconnect the ZMQ transport to a different host.
@@ -946,13 +1054,39 @@ class IpcManager {
     return held_dead_seq_.load(std::memory_order_acquire);
   }
   std::atomic<u64> held_dead_seq_{0};
+  /** Any one peer told this node it had held it dead. Unlike
+   *  NoteHeldDeadByPeer this needs no majority: it only makes owners ask
+   *  what stand-ins changed, which is harmless when nothing was (#1564). */
+  void NoteRejoinNotice() {
+    rejoin_notice_seq_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  /** Count of rejoin notices from any peer. */
+  u64 RejoinNoticeSeq() const {
+    return rejoin_notice_seq_.load(std::memory_order_acquire);
+  }
+  std::atomic<u64> rejoin_notice_seq_{0};
+  /** Everything stand-ins changed here has landed: caches above the
+   *  replication layer may hold pages from before it (#1564). */
+  void NoteHandbackLanded() {
+    handback_seq_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  /** Changes whenever caches of this node's own blobs must drop their clean
+   *  copies: a peer held the node dead, or hand-backs landed below them. */
+  u64 CacheDropSeq() const {
+    return held_dead_seq_.load(std::memory_order_acquire) +
+           handback_seq_.load(std::memory_order_acquire);
+  }
+  std::atomic<u64> handback_seq_{0};
   /**
    * Record the incarnation a message from node_id carried (#1148).
    * @param node_id the sending node
    * @param incarnation its runtime's server generation (0 = unknown)
-   * @return true when node_id was known under a DIFFERENT incarnation: it
-   *         restarted since, and nothing sent to its old process will be
-   *         answered
+   * A late message of a process already replaced by another is no restart
+   * (#1730): requests may arrive over several connections, so one can be read
+   * after the new process's first.
+   * @return true when node_id was known under another incarnation and this
+   *         one is new: it restarted, and nothing sent to its old process
+   *         will be answered
    */
   bool NotePeerIncarnation(u64 node_id, u64 incarnation);
   /** Nanoseconds since the last message from node_id; ~0ull if never. */
@@ -980,6 +1114,90 @@ class IpcManager {
    * missed the silence window and healthy nodes were declared dead).
    */
   u64 NsSincePong(u64 node_id) const;
+  /**
+   * How long a node may be silent before its peers declare it dead (s).
+   * Default 30; CLIO_PROBE_SILENCE_S overrides it, and must be the same on
+   * every node (see PeersHoldUsAlive).
+   */
+  static double ProbeSilenceSec();
+  /**
+   * Whether no peer can have declared this node dead yet (see PeerLease).
+   * This node knows by its own clock, before its own failure detector
+   * notices anything. With SWIM on there is no such bound: always false.
+   * Ask after the operation the answer is needed for, not before it.
+   * @param lapses the count of LeaseLapses() the caller has dealt with
+   */
+  bool PeersHoldUsAlive(u64 lapses) const {
+    return peer_lease_.Holds(PeerLease::Now(), lapses);
+  }
+  /** @return times a peer may have held this node dead since it started */
+  u64 LeaseLapses() const {
+    return peer_lease_.Lapses();
+  }
+  /**
+   * Whether this node may stand in for one it holds dead, that is, whether
+   * enough nodes miss it too (see TakeoverVotes). One node's own silence may
+   * be nothing but a broken link. The verdict alone decides, as before, where
+   * there are no votes: with SWIM on, without a control channel, and about a
+   * node added while this one runs (the control channel does not ping it).
+   * @param node_id a node that IsAlive() says is down
+   * @return false while it may still be serving others
+   */
+  bool MayStandInFor(u64 node_id) const {
+    return node_id >= kHeardSlots ||
+           TakeoverVotes::Allows(
+               may_stand_in_[node_id].load(std::memory_order_acquire));
+  }
+  /**
+   * Whether this node may not stand in for a dead one yet, but might once
+   * nodes that have just started can say whether they hear it.
+   * @param node_id a node that IsAlive() says is down
+   */
+  bool StandInUndecided(u64 node_id) const {
+    return node_id < kHeardSlots &&
+           may_stand_in_[node_id].load(std::memory_order_acquire) ==
+               TakeoverVotes::Right::kUndecided;
+  }
+  /**
+   * Whether a node that is held dead here is about to be back: others hear it
+   * again, so nobody stands in for it any more, and this node will notice in a
+   * moment (#1757). Nobody serves what it owns until then.
+   * The right to stand in may also have ended because the nodes that voted
+   * for it fell silent: then the wait is for nothing, but harmless.
+   * @param node_id a node that IsAlive() says is down
+   * @return false once ReturnWaitSec() is over: only the link to it is broken
+   */
+  bool ComingBack(u64 node_id) const;
+  /**
+   * How long this node has held another one dead.
+   * @param node_id the other node
+   * @return seconds since the verdict, 0 if it is not held dead
+   */
+  double DeadForSec(u64 node_id) const;
+  /**
+   * @return seconds a node may take to notice that another one is back after
+   *         the first others have (env CLIO_RETURN_WAIT_S, default 5)
+   */
+  static double ReturnWaitSec();
+  /**
+   * Whether waiting longer for the votes about a silent node is pointless:
+   * they allow a stand-in, or have had time to arrive and do not. Declaring
+   * it dead before would fail requests that a stand-in answers a moment
+   * later.
+   * @param node_id a node past its silence limit
+   */
+  bool TakeoverSettled(u64 node_id) const {
+    return MayStandInFor(node_id) ||
+           NsSincePong(node_id) / 1e9 >= ProbeSilenceSec() + kVotesGraceSec;
+  }
+  /**
+   * Allow a takeover without votes: the node announced its shutdown.
+   * @param node_id the node, already marked dead
+   */
+  void AllowStandIn(u64 node_id) {
+    if (node_id >= kHeardSlots) return;
+    may_stand_in_[node_id].store(TakeoverVotes::Right::kAnnounced);
+  }
   /** Start / stop the control channel thread (runtime only). */
   void StartControlChannel();
   void StopControlChannel();
@@ -999,8 +1217,15 @@ class IpcManager {
    *  already died. Wall clock, so values from different nodes compare.
    *  Readable from any thread. */
   u64 LastLivenessChangeNs() const {
-    return last_liveness_change_ns_.load(std::memory_order_acquire);
+    return std::max(last_liveness_change_ns_.load(std::memory_order_acquire),
+                    ended_heard_ns_.load(std::memory_order_acquire));
   }
+  /**
+   * LastLivenessChangeNs as an age on this node's clock, so a caller on
+   * another node can place it on its own (#1494).
+   * @return nanoseconds since then; ~0 when no peer was ever lost
+   */
+  u64 LivenessAgeNs() const;
 
   /**
    * Get the SWIM node state for a node
@@ -1738,8 +1963,10 @@ class IpcManager {
    * Clear all memfd symlinks from the per-user clio directory.
    *
    * Called during RuntimeInit to clean up leftover memfd symlinks
-   * from previous runs or crashed processes. Since the directory is
-   * per-user, all entries are cleaned up.
+   * from previous runs or crashed processes. Entries a live process still
+   * owns are kept: a /proc symlink to a live pid, a plain-file segment named
+   * for a live pid ("clio_<pid>_<idx>", "clio-<pid>-..."; how macOS and BSD
+   * back segments), and files of a live runtime on another port.
    *
    * @return Number of memfd symlinks successfully removed
    */
@@ -1920,6 +2147,10 @@ class IpcManager {
   // PID of the runtime process (for tgkill)
   pid_t runtime_pid_ = 0;
 
+  // SystemInfo::GetBootTicks() when the client learned runtime_pid_, to tell
+  // that process from a later one with the same pid.
+  unsigned long long runtime_seen_ticks_ = 0;
+
   // issue #807: number of parallel inbound SHM rings. On the runtime this is
   // GetShmInShards(); on a client it is learned from ClientConnect and selects
   // which shard (clio-<pid>-shm-in-<k>) a request is sent to.
@@ -1932,7 +2163,23 @@ class IpcManager {
   std::atomic<u64> server_generation_{0};
   /** Last incarnation seen per peer node (NotePeerIncarnation). */
   std::mutex peer_inc_mu_;
-  std::unordered_map<u64, u64> peer_inc_;
+  /** A peer's runtime process, as its own messages identify it. */
+  struct PeerProcess {
+    u64 incarnation = 0;  ///< its server generation
+    u64 heard_ns = 0;     ///< wall ns of the last message IT stamped
+    std::vector<u64> ended;  ///< generations of its replaced predecessors
+  };
+  std::unordered_map<u64, PeerProcess> peer_inc_;
+  /**
+   * The latest wall ns a peer process that has since been replaced by
+   * another was last heard from: it died, with what it held unsynced,
+   * whether or not it was ever declared dead (one that restarts inside the
+   * failure detector's silence window never is, and fsync reported its
+   * lost bytes durable, #1561). Raised under peer_inc_mu_, before the new
+   * incarnation is visible: whoever handles a message of the new process --
+   * the reply that completes an fsync's SyncTag included -- already sees it.
+   */
+  std::atomic<u64> ended_heard_ns_{0};
 
   // The worker task queues (multi-lane queue)
   ctp::ipc::FullPtr<TaskQueue> worker_queues_;
@@ -1953,7 +2200,12 @@ class IpcManager {
   std::unordered_map<std::string, std::unique_ptr<ctp::lbm::ShmMpscTransport>>
       shm_conns_;
   std::mutex shm_conns_mutex_;
+  // Connections to rings their clients no longer read. Kept mapped: a worker
+  // may still be writing an answer into one.
+  std::vector<std::unique_ptr<ctp::lbm::ShmMpscTransport>> stale_shm_conns_;
 #endif
+  /** Requests taken from socket clients (runtime side). */
+  ClientRequestLog client_requests_;
   // #1192: per-SHM-client activity, so WreapDeadIpcs never unmaps a segment
   // an admitted task can still read.
   struct ClientActivity {
@@ -2109,8 +2361,12 @@ class IpcManager {
   std::mutex ipc_tls_key_mutex_;
 
   // Client-side: DEALER transport for sending tasks and receiving responses
-  ctp::lbm::TransportPtr zmq_transport_;
+  // (issue #1749). Guarded by zmq_transport_mutex_: any thread may use it while
+  // another one replaces it. Go through ControlTransport() and
+  // SetControlTransport().
+  std::shared_ptr<ctp::lbm::Transport> zmq_transport_;
   std::mutex zmq_client_send_mutex_;
+  mutable std::mutex zmq_transport_mutex_;
 
   // Server-side: ROUTER transport for receiving client tasks and sending
   // responses
@@ -2213,6 +2469,87 @@ class IpcManager {
   /** Last pong steady-clock ns per node id (control channel). */
   std::unique_ptr<std::atomic<u64>[]> last_pong_ns_{
       new std::atomic<u64>[kHeardSlots]()};
+  PeerLease peer_lease_;  ///< renewed by the control thread
+  /**
+   * Read a pong's text after the sender's id: "<ping time> <ns without a pong
+   * from us> <its silence limit in ns>" (control thread only).
+   * @param node the peer that answered
+   * @param peer its index in peer_lease_
+   * @param text the rest of the frame; empty from an older build
+   */
+  void TakePong(u64 node, size_t peer, const char *text);
+  /** Peers of the control channel and what they say about each other. Only
+   *  the control thread uses it. */
+  struct VoteState {
+    TakeoverVotes votes;
+    std::vector<u64> ids;                      ///< node id by index
+    std::unordered_map<u64, size_t> index_of;  ///< and back
+    std::unordered_map<u64, u64> warned_ns;    ///< see WarnUnreachable
+  };
+  /** Longest wait for the other nodes' votes after this node's own silence
+   *  limit: pings go out every 0.5 s, and every node's clock started within
+   *  one of them. */
+  static constexpr double kVotesGraceSec = 3.0;
+  /** How often a node that is only unreachable from here is logged. */
+  static constexpr u64 kUnreachableWarnNs = 60ull * 1000000000ull;
+  /** Whether this node may stand in for that one (see MayStandInFor). Zero is
+   *  kNoVotes; InitVotes changes it for the nodes there are votes about. */
+  std::unique_ptr<std::atomic<TakeoverVotes::Right>[]> may_stand_in_{
+      new std::atomic<TakeoverVotes::Right>[kHeardSlots]()};
+  /** When the right to stand in for a node ended because others hear it
+   *  again (steady-clock ns; 0: never). See ComingBack. */
+  std::unique_ptr<std::atomic<u64>[]> handed_back_ns_{
+      new std::atomic<u64>[kHeardSlots]()};
+  /**
+   * Set up the votes for the nodes of the hostfile.
+   * @param st receives the state
+   * @param now steady-clock ns
+   */
+  void InitVotes(VoteState *st, u64 now);
+  /**
+   * Decide for every silent node whether this one may stand in for it.
+   * @param st the votes
+   * @param now steady-clock ns
+   */
+  void CountVotes(VoteState *st, u64 now);
+  /**
+   * Log a node that this one cannot reach while others still can, when it
+   * begins, every minute, and when it ends.
+   * @param st the votes
+   * @param node_id the node
+   * @param tally the votes about it
+   * @param unreachable whether that is so now
+   * @param now steady-clock ns
+   */
+  void WarnUnreachable(VoteState *st, u64 node_id,
+                       const TakeoverVotes::Tally &tally, bool unreachable,
+                       u64 now);
+  /**
+   * Open one control socket per other node of the hostfile, and set up the
+   * lease and the votes once the hostfile is loaded.
+   * @param ctx the control channel's ZMQ context
+   * @param dealers receives (node id, socket)
+   * @param vote receives the votes' state
+   */
+  void ConnectControlPeers(void *ctx,
+                           std::vector<std::pair<u64, void *>> *dealers,
+                           VoteState *vote);
+  /**
+   * Answer every ping that has arrived.
+   * @param router the socket pings arrive on
+   * @param vote the votes, for the list of nodes this one misses
+   */
+  void AnswerPings(void *router, VoteState *vote);
+  /**
+   * Take in every pong that has arrived from one node.
+   * @param dealer the socket to that node
+   * @param node_id the node
+   * @param lease_index its index in the peer lease
+   * @param frame receive buffer
+   * @param vote receives what the node says about the others
+   */
+  void TakePongs(void *dealer, u64 node_id, size_t lease_index,
+                 std::vector<char> *frame, VoteState *vote);
   std::thread control_thread_;
   std::atomic<bool> control_stop_{false};
   void ControlChannelLoop();
@@ -2263,7 +2600,8 @@ class IpcManager {
    * Settle a held death verdict when `node_id` turns out to have restarted
    * (#1440): a verdict about the incarnation that ended was a real death
    * and stays counted, at the time that process was last heard from; a
-   * verdict about the new process is left for its rejoin to settle.
+   * verdict about the new process is left for its rejoin to settle. (The
+   * death itself is counted by ended_heard_ns_, verdict or not.)
    * @param node_id the peer
    * @param incarnation the incarnation that ended
    */
@@ -2306,11 +2644,68 @@ class IpcManager {
 
   // Client-side retry configuration
   // Semantics: 0 = fail immediately, -1 = wait forever, >0 = timeout in seconds
-  u64 client_generation_ = 0;  // Cached server generation at connect time
+  std::atomic<u64> client_generation_{0};  // Cached server generation at connect time
   float client_retry_timeout_ =
       60.0f;                        // CLIO_CLIENT_RETRY_TIMEOUT (default 60s)
   int client_try_new_servers_ = 0;  // CLIO_CLIENT_TRY_NEW_SERVERS (default 0)
   std::atomic<bool> reconnecting_{false};  // Guards against recursive reconnect
+  /** Held by the one thread that reconnects. */
+  std::timed_mutex reconnect_mutex_;
+  /** Reconnects that succeeded: tells a waiting thread that one happened. */
+  std::atomic<u64> reconnects_{0};
+  /** This process's identity towards runtimes, and its last request number
+   *  (NetTaskArchive::client_inc_, request_seq_). The identity is drawn by
+   *  ClientInit, not before: a forked child must not share its parent's. */
+  u64 client_inc_ = 0;
+  std::atomic<u64> last_request_seq_{0};
+  /** Generation of the runtime whose shared memory is attached; 0 = none. */
+  u64 shm_generation_ = 0;
+  /** Set while ReattachShm swaps mappings and the response ring. */
+  std::atomic<bool> shm_rebuilding_{false};
+
+  /** Body of WaitForServerAndReconnect, under reconnect_mutex_; `noticed` is
+   *  when it was called. */
+  bool ReconnectLocked(std::chrono::steady_clock::time_point start,
+                       std::chrono::steady_clock::time_point noticed,
+                       float max_sec);
+  /**
+   * Swap the shared memory of a dead runtime for its successor's, with the
+   * response ring's consumer stopped meanwhile.
+   * @return true when attached
+   */
+  bool ReattachShm();
+  /**
+   * The client's control transport as it is now. The caller's reference keeps
+   * it usable while another thread replaces it; what is sent on a replaced one
+   * is lost, and sent again by the request's waiter (ConnectionLostSince).
+   * @return null only before ClientInit made one, and once the client is
+   *  finalized
+   */
+  std::shared_ptr<ctp::lbm::Transport> ControlTransport() const;
+  /**
+   * Replace the client's control transport. The old one closes once nobody
+   * uses it any more.
+   * @param next the new one, or null when the client ends
+   */
+  void SetControlTransport(std::shared_ptr<ctp::lbm::Transport> next);
+  /** Stop the thread that receives answers, if it runs. */
+  void StopZmqRecvThread();
+  /**
+   * Send a request on the control transport. Without one (the client is
+   * finalized) nothing is sent, and the request's wait fails.
+   * @param archive the request, stamped by StampRequest already: a transport
+   *  taken before that could be replaced unnoticed
+   */
+  void SendOnControlTransport(SaveTaskArchive &archive);
+  /**
+   * Replace the client's control transport (zmq_transport_) with a new
+   * connection to the local runtime, restarting the receive thread on it.
+   * When that fails the client keeps the old one.
+   * Futures pending on the old one are dropped: the caller resends.
+   * @param port the runtime port to connect to
+   * @return true when connected
+   */
+  bool RebuildControlTransport(u32 port);
 
   // Persistent runtime-peer connection pool. Key format:
   // "ip_address:port[#lane][#sN]"; backoff is tracked per "ip_address:port".

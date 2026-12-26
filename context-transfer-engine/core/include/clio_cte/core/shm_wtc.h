@@ -73,6 +73,7 @@
 #include <vector>
 
 #include <clio_ctp/data_structures/ipc/ring_buffer.h>
+#include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/memory/backend/posix_shm_mmap.h>
 #include <clio_ctp/thread/lock/mutex.h>
 #include <clio_ctp/thread/lock/timed_mutex.h>
@@ -94,6 +95,10 @@ inline const clio::run::PoolId kDefaultPoolId(568, 0);
  *  kCtePutDroppable). Replace/append depend on the chain's state, so a put
  *  with any other flag is refused (kMiss) and takes the task path. */
 static constexpr u32 kPerBlobPutFlags = 0x2u;
+/** Put hint (equals kCtePutNewBlob): the blob exists nowhere else and no
+ *  other put of it has started, so a put that inserts its entry marks it
+ *  kComplete. Not stored with the blob; TryPut strips it. */
+static constexpr u32 kPutNewBlobHint = 0x40000000u;
 
 /** Longest blob name the segment can hold; longer names take the task path. */
 static constexpr u32 kMaxBlobName = 200;
@@ -104,8 +109,10 @@ static constexpr u32 kMaxProbe = 64;
 /** Reader attempts while a writer is mid-copy before falling back to the
  *  task path. */
 static constexpr u32 kTornRetries = 256;
-/** Most blob-table slots one eviction attempt examines. */
+/** Most cached blobs one eviction attempt examines. */
 static constexpr u32 kEvictScanMax = 4096;
+/** Data granules whose owners one victim search looks at (256 MiB of data). */
+static constexpr u64 kEvictScanGranules = 65536;
 /** Eviction rounds a granule allocation makes before the caller writes
  *  around the cache. */
 static constexpr u32 kAllocRounds = 32;
@@ -123,7 +130,7 @@ static constexpr u32 kFloorThreads = 16;
 static constexpr u64 kGranule = 4096;
 /** Longest gap before a put that a kComplete blob zeroes to stay complete;
  *  a longer gap drops kComplete instead (see KeepCompleteLocked). */
-static constexpr u64 kZeroGapMax = 64 * 1024;
+static constexpr u64 kZeroGapMax = 1024 * 1024;
 /** Root::data_mode_: where blob bytes live (0 = metadata only). */
 static constexpr u32 kDataBdev = 1;  /**< granules of a leased RAM bdev */
 static constexpr u32 kDataSelf = 2;  /**< granules carved from this segment */
@@ -259,6 +266,9 @@ struct TagEntry {
   u32 minor_;
   std::atomic<u32> sticky_rc_;     /**< first failed flush of this tag */
   u32 name_len_;                   /**< kTagNameValid */
+  u64 fail_id_;                    /**< latest failed flush, 0: none; stays */
+  u32 fail_rc_;                    /**< its rc */
+  u32 pad_;
   u64 name_hash_;                  /**< KeyHash of the name (NameSlot key) */
   u64 size_;                       /**< kTagAttrValid: total bytes */
   u64 ctime_;                      /**< kTagAttrValid: change time (ns) */
@@ -390,7 +400,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 16;
+  static constexpr u32 kVersion = 17;
 
   u64 magic_;
   u32 version_;
@@ -442,7 +452,9 @@ struct Root {
    *  ids < 64; written by the runtime on every liveness change. A blob whose
    *  home is down is neither cached nor served here: remote writes
    *  invalidate copies THROUGH the home, so while it is down a copy here
-   *  could go stale unseen (reads of old bytes during and after a failure). */
+   *  could go stale unseen (reads of old bytes during and after a failure).
+   *  Also homes that may refuse a write because they lost their store: a put
+   *  must not be acknowledged here first (Container::UnsureContainers). */
   std::atomic<u64> dead_homes_;
   /** Where clients wake the flusher: the runtime's pid and the thread id of
    *  the worker running FlushLog (0: unknown), republished on every run.
@@ -583,6 +595,53 @@ class View {
   /** True when attached/formatted and ready. */
   bool Ready() const {
     return root_ != nullptr && root_->ready_.load(std::memory_order_acquire) == 1;
+  }
+
+  /** How long a look at the owner stays good (ms): shorter than any runtime
+   *  needs to start, so a client leaves a dead runtime's segment before its
+   *  successor answers a request. */
+  static constexpr u64 kOwnerCheckMs = 10;
+
+  /**
+   * Name the runtime process this mapping depends on (client side).
+   * @param pid its process id
+   */
+  void SetOwner(int pid) { owner_pid_ = pid; }
+
+  /**
+   * Stop using this mapping for good: the runtime that drained the segment
+   * was replaced. Logged once.
+   */
+  void Abandon() {
+    if (owner_gone_.exchange(true, std::memory_order_acq_rel)) return;
+    HLOG(kWarning, "shm cache: the runtime (pid {}) of the mapped segment is "
+         "gone; this process goes on without the cache, through the runtime's "
+         "queues, until it connects again (remount)", owner_pid_);
+  }
+
+  /**
+   * Whether the segment lost the runtime that drains it (client side). The
+   * mapping itself outlives the runtime and looks healthy, so its owner is
+   * looked at every kOwnerCheckMs. Once gone, it stays gone.
+   * @return true when the segment must not be used any more
+   */
+  bool OwnerGone() {
+    if (owner_gone_.load(std::memory_order_acquire)) return true;
+    if (owner_pid_ <= 0) return false;
+    const u64 now = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const u64 last = owner_checked_ms_.load(std::memory_order_relaxed);
+    if (now - last < kOwnerCheckMs) return false;
+    if (!ctp::SystemInfo::IsProcessAlive(owner_pid_)) {
+      Abandon();
+      return true;
+    }
+    // After the look, not before: another thread must not trust a look that
+    // has not been taken.
+    owner_checked_ms_.store(now, std::memory_order_relaxed);
+    return false;
   }
 
   /** Offset of the root (published in the Locator). */
@@ -734,6 +793,14 @@ class View {
     return root_->flushed_.load(std::memory_order_acquire) >= target;
   }
   /**
+   * Ranges the flusher completed so far. A put refused for room waits for this
+   * to move before it tries again: nothing else turns buffered bytes into
+   * evictable ones.
+   */
+  u64 FlushedNow() const {
+    return root_->flushed_.load(std::memory_order_acquire);
+  }
+  /**
    * Ranges published so far by every thread. A COUNT: FlushedThrough of it
    * means as many ranges landed, not these ones (queues drain in rotation),
    * which is enough to wait for room. An exact barrier is the runtime's
@@ -760,8 +827,26 @@ class View {
    * @param minor the tag's minor id
    */
   void ForgetTagCreated(u32 major, u32 minor);
-  /** Record a failed flush for a tag (first error sticks). */
-  void SetTagError(u32 major, u32 minor, u32 rc);
+  /**
+   * Record a failed flush for a tag: for TakeTagError (first error sticks)
+   * and for TagFailure (the latest).
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   * @param rc the flush's rc
+   * @param id names this failure, not 0, unlike any other of any node
+   */
+  void SetTagError(u32 major, u32 minor, u32 rc, u64 id);
+  /**
+   * Read a tag's latest failed flush. It stays until the tag is dropped, so
+   * that every client learns of it, each once by the id (#1732).
+   * @param major the tag's major id
+   * @param minor the tag's minor id
+   * @param id receives the failure's id, 0 if there is none
+   * @return the failed flush's rc, or 0
+   */
+  u32 TagFailure(u32 major, u32 minor, u64 *id);
+  /** @return and clear the error of tags the tag table had no room for */
+  u32 TakeGlobalError() { return root_->global_rc_.exchange(0); }
   /** Return and clear a tag's sticky error (0 = none). */
   u32 TakeTagError(u32 major, u32 minor);
   /**
@@ -952,6 +1037,13 @@ class View {
   void InvalidateAll();
 
  private:
+  /** Client side: the runtime the segment belongs to (0: not named). */
+  int owner_pid_ = 0;
+  /** Client side: latched when that runtime is gone (Abandon). */
+  std::atomic<bool> owner_gone_{false};
+  /** Client side: when it was last seen alive (steady clock, ms). */
+  std::atomic<u64> owner_checked_ms_{0};
+
   /** Entry pointer by global slot index. */
   BlobEntry *Slot(u32 slot) const { return blobs_ + slot; }
   /** Stripe of a key hash. */

@@ -87,6 +87,15 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     const u32 prc = cte->PutBlob(tag, hfs::PageName(cur), page_off, len,
                                  data + done, -1.0f, nullptr, 0u,
                                  clio::run::PoolQuery::Local());
+    if (prc == core::kDataAwayRc) {
+      // The page's owner can't tell whether the page exists. hash_fs asks the
+      // file's home whether this write needs it.
+      rc = WriteViaTask(id, cur, len, data + done);
+      if (rc != 0) break;
+      done += len;
+      cur += len;
+      continue;
+    }
     if (prc != 0) {
       rc = core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
       break;
@@ -147,45 +156,100 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
   return 0;
 }
 
+int DataPath::WriteViaTask(u64 id, u64 off, size_t size, const char *data) {
+  const int prc = Publish(id);  // the home must know the size written here
+  if (prc != 0) return std::abs(prc);
+  auto *ipc = CLIO_CPU_IPC;
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
+  if (buf.IsNull()) return ENOMEM;
+  std::memcpy(buf.ptr_, data, size);
+  auto t = cfs_->AsyncWrite(0, off, size, ctp::ipc::ShmPtr<>(buf.shm_), id);
+  const bool done = t.Wait();
+  const u32 rc = t->GetReturnCode();
+  const u64 put = t->bytes_written_;
+  ipc->ReleaseScratchBuffer(buf, done);
+  if (rc != 0) return rc == ENOSPC || rc == EHOSTDOWN ? rc : EIO;
+  return done && put == size ? 0 : EIO;
+}
+
 int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   // The task reads up to the size the home knows: publish ours first (it
   // also lands the pages this process buffered).
   const int prc = Publish(id);
-  if (prc != 0) return prc;
+  if (prc != 0) return std::abs(prc);
   auto *ipc = CLIO_CPU_IPC;
-  ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(size);
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
   if (buf.IsNull()) return ENOMEM;
   auto t = cfs_->AsyncRead(0, off, size, ctp::ipc::ShmPtr<>(buf.shm_), id);
-  t.Wait();
+  const bool done = t.Wait();
   const u32 rc = t->GetReturnCode();
   const u64 got = std::min<u64>(t->bytes_read_, size);
   std::memset(dst, 0, size);
   if (rc == 0) std::memcpy(dst, buf.ptr_, got);
-  ipc->FreeBuffer(buf);
-  return rc == 0 ? 0 : EIO;
+  ipc->ReleaseScratchBuffer(buf, done);
+  if (rc == 0) return 0;
+  return rc == EHOSTDOWN ? EHOSTDOWN : EIO;
 }
 
 int DataPath::Publish(u64 id) {
   Pending p;
+  bool have = false;
+  u64 ticket = 0;
   {
     std::lock_guard<std::mutex> g(mu_);
+    ticket = next_ticket_++;
     auto it = pending_.find(id);
-    if (it == pending_.end()) return 0;
-    p = it->second;
+    if (it != pending_.end()) {
+      p = it->second;
+      have = true;
+      publishing_[id].insert(ticket);
+    }
   }
-  const core::TagId tag = hfs::FsUnpack(id);
-  // Pages first: the size never reaches the home ahead of its bytes.
-  if (cfs_->WaitPagesLanded(tag) != 0) return EIO;
-  auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
-  a.Wait();
-  const u32 arc = a->GetReturnCode();
-  {
-    std::lock_guard<std::mutex> g(mu_);
+  u32 arc = 0;
+  bool sent = false;
+  bool recorded = false;
+  if (have) {
+    const core::TagId tag = hfs::FsUnpack(id);
+    // Pages first: the size never reaches the home ahead of its bytes.
+    if (cfs_->WaitPagesLanded(tag) != 0) {
+      arc = EIO;
+    } else {
+      auto a = cfs_->AsyncAdvanceSize(id, p.end, p.mtime);
+      a.Wait();
+      arc = a->GetReturnCode();
+      sent = true;
+      // Not recorded: it stays pending, or the next fsync finds nothing to
+      // publish and reports success for a size nobody has (#1690).
+      recorded = arc == 0 || arc == ENOENT;
+    }
+  }
+  std::unique_lock<std::mutex> g(mu_);
+  if (have) {
     auto it = pending_.find(id);
-    if (it != pending_.end() && it->second.gen == p.gen) pending_.erase(it);
+    if (recorded && it != pending_.end() && it->second.gen == p.gen) {
+      pending_.erase(it);
+    }
+    auto pit = publishing_.find(id);
+    if (pit != publishing_.end()) {
+      pit->second.erase(ticket);
+      if (pit->second.empty()) publishing_.erase(pit);
+    }
+    published_cv_.notify_all();
   }
-  if (arc == 0 || arc == ENOENT) return 0;  // ENOENT: the file is gone
-  return EIO;
+  // Every publish that took a ticket by now may have copied this file's old
+  // end -- also when nothing was pending here, which is exactly the case
+  // where another thread took it -- and may still be carrying it to the
+  // home: a truncate made after this returns must land after each of them.
+  // Publishes that start later find the end already sent (or a newer one
+  // written since), so they are not waited for and cannot starve this one.
+  const u64 fence = next_ticket_;
+  published_cv_.wait(g, [&] {
+    auto pit = publishing_.find(id);
+    return pit == publishing_.end() || *pit->second.begin() >= fence;
+  });
+  if (!have || arc == 0 || arc == ENOENT) return 0;  // ENOENT: file is gone
+  const int err = arc == ENOSPC ? ENOSPC : EIO;
+  return sent ? -err : err;
 }
 
 bool DataPath::HasPending(u64 id) {

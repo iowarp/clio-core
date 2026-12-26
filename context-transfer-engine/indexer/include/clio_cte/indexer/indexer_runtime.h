@@ -43,6 +43,7 @@
 #include <unordered_set>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/indexer/indexer_client.h>
@@ -269,7 +270,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   }
 
   IndexerConfig config_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
+  clio::cte::core::SharedClient next_client_;
 
   // Restart flag: set by Restart() before Init()/Create() (same protocol as
   // the core's is_restart_). Triggers RebuildIndex() in Create().

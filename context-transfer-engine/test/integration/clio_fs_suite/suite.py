@@ -76,6 +76,17 @@ class Ctx:
     self.dir = f'{cluster.mnt}/t_{name}'
     self.hang_hosts = set()
 
+  def require_cap(self, cap):
+    """Stop the test as UNSUP if the backend lacks a capability.
+
+    Call it where a test reaches a check of that behavior, so the checks
+    before it still run (and can fail) on every backend.
+    @param cap a key of BACKEND_CAPS
+    """
+    why = missing_cap(self.cl.fs_backend, (cap,))
+    if why is not None:
+      raise TestUnsupported(why)
+
   def a(self, i):
     """Agent for the i-th node of this test."""
     return self.cl.agent(self.hosts[i % len(self.hosts)])
@@ -84,7 +95,19 @@ class Ctx:
     return '/'.join([self.dir] + [str(x) for x in parts])
 
   def call(self, i, op, timeout=120, **args):
-    """Run op on node i; raise on hang, return reply."""
+    """Run op on node i; raise on hang, return reply. A verify_file that
+    could read the file but found other bytes than were written counts as
+    failed ('wrong' is set in the reply), so nobody has to remember to look at
+    its verdict; verdict() gives it to those who tell the two apart."""
+    r = self.verdict(i, op, timeout=timeout, **args)
+    if op == 'verify_file' and r.get('ok') and not r['ret']['ok']:
+      r = dict(r, ok=False, wrong=True, err=f'wrong contents: {r["ret"]}')
+    return r
+
+  def verdict(self, i, op='verify_file', timeout=120, **args):
+    """Like call(), but the reply is as the agent gave it: for verify_file
+    r['ok'] says that the file could be read, r['ret']['ok'] that it is
+    right."""
     r = self.a(i).call(op, timeout=timeout, **args)
     if r.get('hang') or r.get('agent_dead'):
       self.hang_hosts.add(self.hosts[i % len(self.hosts)])
@@ -163,6 +186,7 @@ def load_tests():
   import tests_posix  # noqa: F401
   import tests_dist  # noqa: F401
   import tests_fault  # noqa: F401
+  import tests_links  # noqa: F401
   import tests_apps  # noqa: F401
   import tests_perf  # noqa: F401
   import tests_bdev  # noqa: F401
@@ -173,9 +197,13 @@ def load_tests():
   import tests_mdtest  # noqa: F401
   import tests_copy  # noqa: F401
   import tests_tier  # noqa: F401
+  import tests_zeros  # noqa: F401
   import tests_replcache  # noqa: F401
+  import tests_replace  # noqa: F401
   import tests_cache  # noqa: F401
   import tests_coherence  # noqa: F401
+  import tests_ids  # noqa: F401
+  import tests_newdisk  # noqa: F401
 
 
 def pbs_hosts():
@@ -210,8 +238,9 @@ def snapshot_bins(src, dst):
   import shutil
   os.makedirs(dst, exist_ok=True)
   wanted = [n for n in os.listdir(src)
-            if n in ('clio_run', 'clio_cte_fuse', 'cte_search',
-                     'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover') or
+            if n in ('clio_run', 'clio_cte_fuse', 'cte_search', 'cte_blob_op',
+                     'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover',
+                     'hfs_open_trunc') or
             (n.startswith('lib') and '.so' in n)]
   # A wanted symlink drags in its target: clio_run is a link to clio-run
   # since the CLI rename, and a snapshot with only the link cannot start a
@@ -354,6 +383,22 @@ def count_stalls(cl, hosts):
   return out
 
 
+DAMAGED_LOG = b'could not be read completely'
+
+
+def count_damaged(cl, hosts):
+  """How often each daemon's log says that a restart could not read all of
+  its metadata. A kill or a power loss never causes that (#1745)."""
+  out = {}
+  for h in hosts:
+    try:
+      with open(cl.log_path(h, 'runtime'), 'rb') as f:
+        out[h] = f.read().count(DAMAGED_LOG)
+    except OSError:
+      out[h] = 0
+  return out
+
+
 def finished_tests(path):
   """Names of the tests a results.jsonl already holds a verdict for.
 
@@ -374,10 +419,55 @@ def finished_tests(path):
   return {n for n, st in last.items() if st != 'NOTRUN'}
 
 
+# Behaviors only some --fs-backend values implement: capability -> (the
+# backends that have it, why a test of it is UNSUP elsewhere). A test calls
+# ctx.require_cap(...) where it reaches a check of one.
+BACKEND_CAPS = {
+    'per_handle_peer_loss': (
+        ('hash', 'shm_hash'),
+        'fsync tells every handle open at a peer loss (#1562); only hash_fs '
+        'implements it, so on this backend a second handle\'s fsync '
+        'succeeds after a dead node took unsynced writes (#1643)'),
+}
+
+
+def missing_cap(backend, needs):
+  """Return the reason a backend cannot run a test, or None.
+
+  @param backend the --fs-backend value
+  @param needs the capabilities the test checks (keys of BACKEND_CAPS)
+  @return the UNSUP reason for the first missing capability, else None
+  """
+  for cap in needs:
+    backends, why = BACKEND_CAPS[cap]
+    if backend not in backends:
+      return why
+  return None
+
+
 # Tests that cannot pass on the single_fs backend, with the reason (one line).
 # Only consulted when --fs-backend single_fs is given; the default backend
 # runs every test as before.
 SINGLE_FS_UNSUP = {}
+
+
+def wrong_names(groups, only, skip):
+  """@return what is wrong with the names given to --groups, --only and --skip
+  ('' if nothing): a run that skips what it does not know looks like a pass"""
+  group_of = {t['name']: t['group'] for t in TESTS}
+  known = set(group_of.values())
+  wrong = []
+  if groups - known:
+    wrong.append(f'no such group: {" ".join(sorted(groups - known))} '
+                 f'(there are: {" ".join(sorted(known))})')
+  lost = (only | skip) - set(group_of)
+  if lost:
+    wrong.append(f'no such test: {" ".join(sorted(lost))}')
+  apart = sorted(f'{n} ({group_of[n]})' for n in only - lost
+                 if group_of[n] not in groups)
+  if apart and not groups - known:
+    wrong.append(f'not in the groups given: {" ".join(apart)}')
+  return '; '.join(wrong)
 
 
 def main():
@@ -390,10 +480,11 @@ def main():
                        "daemon runs the runtime in-process "
                        "(CLIO_WITH_RUNTIME=1); always starts fresh.")
   ap.add_argument('--replication', default='remote',
-                  choices=['remote', 'none'],
+                  choices=['remote', 'none', 'local'],
                   help="'remote' (default): replication chimod with a local "
                        "replica and one remote copy (node-loss tests need "
-                       "it); 'none': one copy of every byte, as DAOS "
+                       "it); 'local': only a replica on the node itself; "
+                       "'none': one copy of every byte, as DAOS "
                        "oclass SX rd_fac:0, for benchmark comparisons")
   ap.add_argument('--fs-backend', default='hash',
                   choices=['single_fs', 'shm_single', 'hash',
@@ -494,12 +585,23 @@ def main():
     logf.write(line + '\n')
     logf.flush()
 
-  groups = set(args.groups.split(','))
+  groups = set(filter(None, args.groups.split(',')))
   only = set(filter(None, args.only.split(',')))
   skip = set(filter(None, args.skip.split(',')))
+  wrong = wrong_names(groups, only, skip)
+  if wrong:
+    log(f'NOTHING RUN: {wrong}')
+    return 2
   sel = [t for t in TESTS if t['group'] in groups and
-         (not only or t['name'] in only) and t['name'] not in skip and
-         len(hosts) >= t['min_nodes']]
+         (not only or t['name'] in only) and t['name'] not in skip]
+  big = [t['name'] for t in sel if len(hosts) < t['min_nodes']]
+  if big:
+    log(f'LEFT OUT, {len(hosts)} node(s) are too few: {" ".join(big)}')
+  sel = [t for t in sel if len(hosts) >= t['min_nodes']]
+  if not sel or only & set(big):
+    log('NOTHING RUN: a test asked for by name was left out' if sel else
+        'NOTHING RUN: no test is left')
+    return 2
   # Fault tests last: they deliberately break the deployment.
   order = {'posix': 0, 'dist': 1, 'dirs': 2, 'apps': 3, 'perf': 4,
            'stress': 5, 'tier': 5, 'cache': 5, 'safe': 7, 'fault': 6,
@@ -509,6 +611,8 @@ def main():
     done = finished_tests(os.path.join(args.out, 'results.jsonl'))
     sel = [t for t in sel if t['name'] not in done]
   t_leg = time.time()
+  cfg = run_config(args)
+  log(f'START {len(hosts)} node(s) {cfg}')
 
   bin_dir = snapshot_bins(os.path.abspath(args.bin),
                           os.path.join(os.path.abspath(args.out), 'bin'))
@@ -550,13 +654,24 @@ def main():
       nh = hosts if t['max_nodes'] is None else hosts[:t['max_nodes']]
       log(f'RUN  {t["group"]}/{t["name"]} on {len(nh)} node(s)')
       stalls0 = count_stalls(cl, hosts)
+      damaged0 = count_damaged(cl, hosts)
       rec = run_one(cl, t, nh, log)
       stalls1 = count_stalls(cl, hosts)
       grew = {h: stalls1[h] - stalls0.get(h, 0) for h in stalls1
               if stalls1[h] > stalls0.get(h, 0)}
       if grew:
         rec.setdefault('notes', []).append(f'worker stall warnings: {grew}')
-      log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) '
+      worse = [h for h, k in count_damaged(cl, hosts).items()
+               if k > damaged0.get(h, 0)]
+      if worse:
+        # No test damages a log on purpose, so a restart took what a crash
+        # leaves for damage.
+        rec['error'] = (f'{worse} noted damaged metadata after a restart; '
+                        + rec.get('error', ''))
+        if rec['status'] in ('PASS', 'UNSUP'):
+          rec['status'] = 'FAIL'
+      rec['config'] = cfg
+      log(f'{rec["status"]:5} {t["name"]} ({rec["secs"]}s) [{cfg}] '
           f'{rec.get("error", "")[:400]}')
       for n in rec['notes']:
         log(f'      note: {n}')
@@ -580,13 +695,30 @@ def main():
   return 0 if all(r['status'] in ('PASS', 'UNSUP') for r in results) else 1
 
 
+def run_config(args):
+  """Describe what a run exercises, for every result line and the summary.
+
+  A run's backend and peer transport are not visible in its results
+  otherwise, and a default-backend run was once read as hash_fs evidence.
+  @param args the parsed command line
+  @return e.g. 'backend=hash transport=zmq shm_cache=on'
+  """
+  transport = (os.environ.get('CLIO_SUITE_PASS_CLIO_PEER_TRANSPORT') or
+               os.environ.get('CLIO_PEER_TRANSPORT') or 'zmq')
+  shm = 'off' if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') == '0' \
+      else 'on'
+  return (f'backend={args.fs_backend} transport={transport} '
+          f'shm_cache={shm} replication={args.replication}')
+
+
 def write_summary(out, results, hosts, args):
   counts = {}
   for r in results:
     counts[r['status']] = counts.get(r['status'], 0) + 1
   with open(os.path.join(out, 'summary.md'), 'w') as f:
     f.write(f'# clio-fs suite: {len(hosts)} node(s), profile '
-            f'{args.profile}, attr_cache={args.attr_cache}\n\n')
+            f'{args.profile}, attr_cache={args.attr_cache}, '
+            f'{run_config(args)}\n\n')
     f.write(' '.join(f'**{k}** {v}' for k, v in sorted(counts.items())))
     f.write('\n\n| status | group | test | nodes | secs | detail |\n'
             '|---|---|---|---|---|---|\n')

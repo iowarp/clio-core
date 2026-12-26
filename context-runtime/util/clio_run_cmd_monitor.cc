@@ -23,6 +23,7 @@ struct MonitorOptions {
   bool once = false;
   bool json_output = false;
   bool verbose = false;
+  std::string query;  ///< print this query's answers, not the workers
 };
 
 void PrintMonitorUsage() {
@@ -34,6 +35,13 @@ void PrintMonitorUsage() {
   HIPRINT("  -o, --once        Run once and exit (default: continuous monitoring)");
   HIPRINT("  -j, --json        Output raw JSON format");
   HIPRINT("  -v, --verbose     Enable verbose output");
+  HIPRINT("  -q, --query Q     Print the answer to Q instead of the workers, one");
+  HIPRINT("                    line per container. How many blobs have a");
+  HIPRINT("                    copy that missed a change (replication pool):");
+  HIPRINT("                    pool_stats://561.0:broadcast:copy_lists");
+  HIPRINT("                    How many directories were found on no node and");
+  HIPRINT("                    made empty (filesystem pool):");
+  HIPRINT("                    pool_stats://560.0:broadcast:tables_made_empty");
 }
 
 bool ParseMonitorArgs(int argc, char* argv[], MonitorOptions& opts) {
@@ -53,6 +61,12 @@ bool ParseMonitorArgs(int argc, char* argv[], MonitorOptions& opts) {
         HLOG(kError, "-i/--interval requires an argument");
         return false;
       }
+    } else if (arg == "-q" || arg == "--query") {
+      if (i + 1 >= argc) {
+        HLOG(kError, "-q/--query requires an argument");
+        return false;
+      }
+      opts.query = argv[++i];
     } else if (arg == "-o" || arg == "--once") {
       opts.once = true;
     } else if (arg == "-j" || arg == "--json") {
@@ -168,6 +182,28 @@ void PrintStats(const std::vector<clio::run::WorkerStats>& workers) {
   HIPRINT("Press Ctrl+C to exit");
 }
 
+/**
+ * Ask a query and print each container's answer on a line of its own.
+ * @param admin_client the admin client
+ * @param query the query, e.g. pool_stats://<pool>:<routing>:<selector>
+ * @return false when it was not answered
+ */
+bool PrintQuery(clio::run::admin::Client* admin_client,
+                const std::string& query) {
+  auto future =
+      admin_client->AsyncMonitor(clio::run::PoolQuery::Local(), query);
+  future.Wait();
+  if (future->GetReturnCode() != 0) {
+    HLOG(kError, "Query {} failed with return code {}", query,
+         future->GetReturnCode());
+    return false;
+  }
+  for (const auto& [container_id, answer] : future->results_) {
+    HIPRINT("container {}: {}", container_id, answer);
+  }
+  return true;
+}
+
 }  // namespace
 
 int Monitor(int argc, char* argv[]) {
@@ -197,6 +233,12 @@ int Monitor(int argc, char* argv[]) {
 
   while (g_monitor_running) {
     try {
+      if (!opts.query.empty()) {
+        if (!PrintQuery(admin_client, opts.query)) return 1;
+        if (opts.once) break;
+        CTP_THREAD_MODEL->SleepForUs(1000000 * opts.interval_sec);
+        continue;
+      }
       HLOG(kInfo, "Sending AsyncMonitor(worker_stats) request...");
       auto future = admin_client->AsyncMonitor(
           clio::run::PoolQuery::Local(), "worker_stats");

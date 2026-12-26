@@ -751,6 +751,57 @@ TEST_CASE("bdev_file_growth_near_full_disk", "[bdev][file][growth][enospc]") {
  * tests use 1 MiB blobs, which are already 4096-aligned, so for them
  * AlignSize(size) - size == 0 and they cannot observe this class of bug.
  */
+TEST_CASE("bdev_allocate_leave_free", "[bdev][allocate][leave_free]") {
+  // An allocation can ask for bytes to stay free; the check holds when many
+  // ask at once, and what is freed can be asked for again.
+  BdevChimodFixture fixture;
+  REQUIRE(g_initialized);
+  REQUIRE(fixture.createTestFile(kDefaultFileSize));
+  clio::run::PoolId custom_pool_id(111, 0);
+  clio::run::bdev::Client client(custom_pool_id);
+  REQUIRE(BdevChimodFixture::CreateBdevAsync(
+      client, clio::run::PoolQuery::Dynamic(), fixture.getTestFile(),
+      custom_pool_id, clio::run::bdev::BdevType::kFile));
+  auto pool_query = clio::run::PoolQuery::DirectHash(0);
+
+  constexpr clio::run::u64 kBlock = 65536;
+  constexpr clio::run::u64 kRoom = 8;  // blocks above what must stay free
+  clio::run::u64 before = 0;
+  BdevChimodFixture::GetStatsAsync(client, before);
+  REQUIRE(before > 4 * kRoom * kBlock);
+  const clio::run::u64 leave = before - kRoom * kBlock;
+
+  std::vector<clio::run::Future<clio::run::bdev::AllocateBlocksTask>> asks;
+  for (clio::run::u64 i = 0; i < 4 * kRoom; ++i) {
+    asks.push_back(client.AsyncAllocateBlocks(pool_query, kBlock, leave));
+  }
+  std::vector<clio::run::bdev::Block> got;
+  clio::run::u64 granted = 0;
+  for (auto &a : asks) {
+    a.Wait();
+    if (a->return_code_ != 0) continue;
+    ++granted;
+    got.insert(got.end(), a->blocks_.begin(), a->blocks_.end());
+  }
+  REQUIRE(granted == kRoom);
+  clio::run::u64 after = 0;
+  BdevChimodFixture::GetStatsAsync(client, after);
+  REQUIRE(after >= leave);
+
+  // Without the condition the same bytes are there.
+  auto plain = client.AsyncAllocateBlocks(pool_query, kBlock);
+  plain.Wait();
+  REQUIRE(plain->return_code_ == 0);
+  got.insert(got.end(), plain->blocks_.begin(), plain->blocks_.end());
+
+  auto freed = client.AsyncFreeBlocks(pool_query, got);
+  freed.Wait();
+  REQUIRE(freed->return_code_ == 0);
+  auto again = client.AsyncAllocateBlocks(pool_query, kBlock, leave);
+  again.Wait();
+  REQUIRE(again->return_code_ == 0);
+}
+
 TEST_CASE("bdev_unaligned_alloc_free_accounting", "[bdev][allocate][align]") {
   BdevChimodFixture fixture;
 
@@ -2568,6 +2619,187 @@ TEST_CASE("bdev_alloc_log_compaction", "[bdev][alloc_log][compact]") {
   }
 
   ctp::SystemInfo::RemoveFile(log_path);
+}
+
+//==============================================================================
+// Held blocks and the log's format version (#1605)
+//==============================================================================
+
+namespace {
+using clio::run::bdev::AllocatorLog;
+using clio::run::bdev::AllocLogRecord;
+using clio::run::bdev::AllocLogType;
+using clio::run::bdev::HoldOwner;
+
+/** Read every whole record of an allocator log. */
+std::vector<AllocLogRecord> ReadLogRecords(const std::string &path) {
+  std::vector<AllocLogRecord> out;
+  std::ifstream in(path, std::ios::binary);
+  AllocLogRecord rec{};
+  while (in.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
+    out.push_back(rec);
+  }
+  return out;
+}
+
+/** Append raw bytes to a file. */
+void AppendBytes(const std::string &path, const void *data, size_t n) {
+  std::ofstream out(path, std::ios::binary | std::ios::app);
+  out.write(static_cast<const char *>(data), static_cast<std::streamsize>(n));
+}
+
+/** Append a record of the given type (offset and size set, as garbage). */
+void AppendRecord(const std::string &path, clio::run::u32 type,
+                  clio::run::u64 offset) {
+  AllocLogRecord rec{};
+  rec.type = type;
+  rec.offset = offset;
+  rec.size = 4096;
+  AppendBytes(path, &rec, sizeof(rec));
+}
+
+/** Write a log with blocks 0, 4096 and 8192 live, 4096 of them held. */
+void WriteHeldLog(const std::string &path, const HoldOwner &owner) {
+  ctp::SystemInfo::RemoveFile(path);
+  AllocatorLog log;
+  REQUIRE(log.Open(path, /*recover=*/false));
+  for (clio::run::u64 i = 0; i < 3; ++i) log.LogAlloc(0, i * 4096, 4096, 0);
+  log.LogPendingFree(0, 4096, 4096, 0, owner);
+  log.Flush();
+}
+}  // namespace
+
+TEST_CASE("bdev_alloc_log_held_blocks", "[bdev][alloc_log][hold]") {
+  BdevChimodFixture fixture;
+  const std::string path = fixture.getTestFile() + ".alog";
+  const HoldOwner owner{clio::run::PoolId(512, 0).ToU64(), 3};
+  const HoldOwner other{clio::run::PoolId(512, 0).ToU64(), 4};
+  WriteHeldLog(path, owner);
+
+  // Held: still live after a restart, and after the compaction that rewrites
+  // the file; only its owner is told about it.
+  for (int round = 0; round < 2; ++round) {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/true));
+    REQUIRE(log.live(0).size() == 3);
+    REQUIRE(log.held_bytes() == 4096);
+    REQUIRE(log.held(0, owner).size() == 1);
+    REQUIRE(log.held(0, owner)[0].offset == 4096);
+    REQUIRE(log.held(0, other).empty());
+    log.Compact();
+  }
+  // LogInUse cancels the mark and adds a block the log lost; LogFree frees a
+  // held block. All of it lasts.
+  {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/true));
+    REQUIRE_FALSE(log.LogInUse(0, 0, 4096, 0));
+    REQUIRE_FALSE(log.LogInUse(0, 4096, 4096, 0));
+    REQUIRE(log.LogInUse(0, 1 << 20, 8192, 0));
+    log.LogPendingFree(0, 8192, 4096, 0, owner);
+    log.LogFree(0, 8192, 4096, 0);
+    log.Append();
+    REQUIRE(log.held_bytes() == 0);
+  }
+  {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/true));
+    REQUIRE(log.held_bytes() == 0);
+    REQUIRE(log.live(0).size() == 3);
+    REQUIRE(log.live(0).back().size == 8192);
+  }
+  // A small block takes, and gives back, a whole unit.
+  {
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/false));
+    log.LogAlloc(0, 0, 112, 0);
+    log.LogPendingFree(0, 0, 112, 0, owner);
+    log.Append();
+    REQUIRE(log.held_bytes() == 4096);
+    log.LogFree(0, 0, 112, 0);
+    log.Append();
+    REQUIRE(log.held_bytes() == 0);
+  }
+  ctp::SystemInfo::RemoveFile(path);
+}
+
+TEST_CASE("bdev_alloc_log_old_reader", "[bdev][alloc_log][hold]") {
+  // A build from before version 2 applies types 1-4 and skips the rest. It
+  // must keep a held block allocated (a leak), and see nothing else.
+  BdevChimodFixture fixture;
+  const std::string path = fixture.getTestFile() + ".alog";
+  WriteHeldLog(path, HoldOwner{1, 1});
+  std::set<clio::run::u64> live;
+  for (const AllocLogRecord &rec : ReadLogRecords(path)) {
+    if (rec.type == static_cast<clio::run::u32>(AllocLogType::kAlloc)) {
+      live.insert(rec.offset);
+    } else if (rec.type == static_cast<clio::run::u32>(AllocLogType::kFree)) {
+      live.erase(rec.offset);
+    }
+  }
+  REQUIRE(live == std::set<clio::run::u64>({0, 4096, 8192}));
+  ctp::SystemInfo::RemoveFile(path);
+}
+
+TEST_CASE("bdev_alloc_log_bad_tail", "[bdev][alloc_log][tail]") {
+  // Records carry no checksum: whatever a crash left at the end must not
+  // keep the store from opening, nor hide what is appended afterwards.
+  BdevChimodFixture fixture;
+  const std::string path = fixture.getTestFile() + ".alog";
+  const HoldOwner owner{1, 1};
+  const std::vector<std::string> kinds = {"torn", "zeroed", "garbage",
+                                          "garbage and torn"};
+  for (const std::string &kind : kinds) {
+    INFO("tail: " << kind);
+    WriteHeldLog(path, owner);
+    const std::vector<char> zero(sizeof(AllocLogRecord), 0);
+    const std::vector<char> junk(sizeof(AllocLogRecord), '\xA5');
+    if (kind == "zeroed") AppendBytes(path, zero.data(), zero.size());
+    if (kind != "torn" && kind != "zeroed") {
+      AppendBytes(path, junk.data(), junk.size());
+    }
+    if (kind == "torn" || kind == "garbage and torn") {
+      AppendBytes(path, junk.data(), 17);
+    }
+    {
+      AllocatorLog log;
+      REQUIRE(log.Open(path, /*recover=*/true));
+      REQUIRE(log.live(0).size() == 3);
+      REQUIRE(log.held_bytes() == 4096);
+      log.LogAlloc(0, 12288, 4096, 0);  // no compaction: appended as is
+      log.Flush();
+    }
+    AllocatorLog log;
+    REQUIRE(log.Open(path, /*recover=*/true));
+    REQUIRE(log.live(0).size() == 4);
+  }
+  ctp::SystemInfo::RemoveFile(path);
+}
+
+TEST_CASE("bdev_alloc_log_refuses_newer", "[bdev][alloc_log][version]") {
+  BdevChimodFixture fixture;
+  const std::string path = fixture.getTestFile() + ".alog";
+  const clio::run::u32 version_type =
+      static_cast<clio::run::u32>(AllocLogType::kLogVersion);
+  const clio::run::u32 alloc_type =
+      static_cast<clio::run::u32>(AllocLogType::kAlloc);
+  for (const bool declared : {true, false}) {
+    INFO("declared version: " << declared);
+    WriteHeldLog(path, HoldOwner{1, 1});
+    if (declared) {
+      AppendRecord(path, version_type, clio::run::bdev::kAllocLogVersion + 1);
+    } else {  // an unknown type that a valid record follows
+      AppendRecord(path, version_type + 1, 0);
+      AppendRecord(path, alloc_type, 65536);
+    }
+    const size_t before = ReadLogRecords(path).size();
+    AllocatorLog log;
+    REQUIRE_FALSE(log.Open(path, /*recover=*/true));
+    REQUIRE_FALSE(log.enabled());
+    log.Compact();  // must not touch the file either
+    REQUIRE(ReadLogRecords(path).size() == before);
+  }
+  ctp::SystemInfo::RemoveFile(path);
 }
 
 //==============================================================================

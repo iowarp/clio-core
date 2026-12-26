@@ -61,6 +61,8 @@ class Client : public clio::run::ContainerClient {
    * @param perf_metrics Optional user-defined performance characteristics (uses defaults if not provided)
    * @param ext_yaml YAML text of the bdev type's own settings block (the
    *        `s3:` / `gcs:` keys, credentials included); empty for none
+   * @param spare_when_full bytes a file device found full may use past its
+   *        size until as much is freed (CreateParams::spare_when_full_)
    */
   clio::run::Future<clio::run::bdev::CreateTask> AsyncCreate(
       const clio::run::PoolQuery& pool_query,
@@ -70,7 +72,8 @@ class Client : public clio::run::ContainerClient {
       const PerfMetrics* perf_metrics = nullptr,
       const std::string& alloc_log_path = "",
       clio::run::u64 growth_unit = clio::run::u64(1) << 30,
-      int persistence_level = -1, const std::string& ext_yaml = "") {
+      int persistence_level = -1, const std::string& ext_yaml = "",
+      clio::run::u64 spare_when_full = 0) {
     auto* ipc_manager = CLIO_CPU_IPC;
 
     // CreateTask should always use admin pool, never the client's pool_id_
@@ -91,7 +94,8 @@ class Client : public clio::run::ContainerClient {
         this,             // Client pointer for PostWait
         // CreateParams arguments (perf_metrics is optional, defaults used if nullptr):
         bdev_type, total_size, io_depth, safe_alignment, perf_metrics,
-        alloc_log_path, growth_unit, persistence_level, ext_yaml);
+        alloc_log_path, growth_unit, persistence_level, ext_yaml,
+        spare_when_full);
 
     // Submit to runtime
     return ipc_manager->Send(task);
@@ -105,11 +109,11 @@ class Client : public clio::run::ContainerClient {
    */
   clio::run::Future<AllocateBlocksTask> AsyncAllocateBlocks(
       const clio::run::PoolQuery& pool_query,
-      clio::run::u64 size) {
+      clio::run::u64 size, clio::run::u64 leave_free = 0) {
     auto* ipc_manager = CLIO_CPU_IPC;
 
     auto task = ipc_manager->NewTask<AllocateBlocksTask>(
-        clio::run::CreateTaskId(), pool_id_, pool_query, size);
+        clio::run::CreateTaskId(), pool_id_, pool_query, size, leave_free);
 
     // issue #862: see AsyncWrite.
     return CLIO_RUN_INLINE(task);
@@ -128,6 +132,45 @@ class Client : public clio::run::ContainerClient {
 
     // issue #862: see AsyncWrite.
     return CLIO_RUN_INLINE(task);
+  }
+
+  /**
+   * Hold blocks, or settle blocks held earlier (see FreeMode, #1605)
+   * @param pool_query Pool query for routing
+   * @param blocks Blocks to act on
+   * @param mode What to do with them
+   * @param owner_pool Pool id (ToU64) of the container holding them
+   * @param owner_container Its container id
+   * @return Future of the free task
+   */
+  clio::run::Future<clio::run::bdev::FreeBlocksTask> AsyncFreeBlocks(
+      const clio::run::PoolQuery& pool_query,
+      const std::vector<Block>& blocks, FreeMode mode,
+      clio::run::u64 owner_pool, clio::run::u32 owner_container) {
+    auto* ipc_manager = CLIO_CPU_IPC;
+    auto task = ipc_manager->NewTask<clio::run::bdev::FreeBlocksTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, blocks);
+    task->mode_ = static_cast<clio::run::u32>(mode);
+    task->owner_pool_ = owner_pool;
+    task->owner_container_ = owner_container;
+    return CLIO_RUN_INLINE(task);
+  }
+
+  /**
+   * List the blocks a container holds - asynchronous
+   * @param pool_query Pool query for routing
+   * @param owner_pool Pool id (ToU64) of the container
+   * @param owner_container Its container id
+   * @return Future of the list task
+   */
+  clio::run::Future<ListHeldTask> AsyncListHeld(
+      const clio::run::PoolQuery& pool_query, clio::run::u64 owner_pool,
+      clio::run::u32 owner_container) {
+    auto* ipc_manager = CLIO_CPU_IPC;
+    auto task = ipc_manager->NewTask<ListHeldTask>(
+        clio::run::CreateTaskId(), pool_id_, pool_query, owner_pool,
+        owner_container);
+    return ipc_manager->Send(task);
   }
 
   /**

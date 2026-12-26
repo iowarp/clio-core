@@ -112,8 +112,8 @@ class Client : public clio::run::ContainerClient,
   /** @return bytes written, or -errno */
   clio::run::i64 Append(clio::run::u64 ino, const char *buf, size_t n);
   int Allocate(clio::run::u64 ino, clio::run::u64 end);
-  int Fsync(clio::run::u64 ino);
-  int Flush(clio::run::u64 ino);
+  int Fsync(clio::run::u64 ino) { return Settle(SingleFsOp::kFsync, ino); }
+  int Flush(clio::run::u64 ino) { return Settle(SingleFsOp::kFlush, ino); }
 
   // ---- clio::cte::fs::Filesystem ----
   bool Create(const std::string &pool_name) override;
@@ -183,7 +183,22 @@ class Client : public clio::run::ContainerClient,
     clio::run::u64 ino = 0;
     clio::run::u64 pos = 0;
     int flags = 0;
+    clio::run::u64 lost_seen = 0;  ///< data losses reported (Fs::SampleLost)
+    clio::run::u64 mount = 0;      ///< the mount it was opened or synced on
+    clio::run::u64 unsynced = 0;   ///< writes since its last good fsync
   };
+
+  /**
+   * fsync or close of an inode, for a handle or for none.
+   * @param op kFsync or kFlush
+   * @param ino the inode
+   * @param f the handle's state, updated; nullptr: no handle
+   * @return 0 or an errno; EIO once when the runtime was restarted while the
+   *         handle had unsynced writes: they may have died with it
+   */
+  int Settle(SingleFsOp op, clio::run::u64 ino, OpenFile *f = nullptr);
+  /** Count a write through a descriptor (OpenFile::unsynced). */
+  void NoteWrite(int fd);
 
   /** Send an operation and wait for it; read its outputs through the
    *  returned future. */

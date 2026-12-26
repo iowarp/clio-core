@@ -13,6 +13,7 @@
 #include <clio_cte/single_fs/single_fs_runtime.h>
 
 #include <cerrno>
+#include <chrono>
 
 #include <clio_ctp/util/logging.h>
 
@@ -123,6 +124,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   opt.flush_ms = config_.flush_ms_;
   opt.writeback_ms = config_.writeback_ms_;
   opt.stats_s = config_.stats_s_;
+  opt.convert_old = config_.convert_old_ != 0;
+  mount_ = static_cast<clio::run::u64>(
+      std::chrono::system_clock::now().time_since_epoch().count());
   fs_ = std::make_unique<Fs>(opt);
   exec_.Start(kExecThreads);
   // Mount recovers from the CTE: off the worker, like every Fs call.
@@ -270,6 +274,8 @@ void Runtime::Execute(OpTask *t) {
       break;
     case SingleFsOp::kOpen:
       rc = fs.Open(t->ino_, static_cast<int>(t->flags_));
+      if (rc == 0) t->lost_seen_ = fs.SampleLost(t->ino_);
+      t->mount_ = mount_;
       break;
     case SingleFsOp::kRelease:
       fs.Release(t->ino_);
@@ -302,10 +308,12 @@ void Runtime::Execute(OpTask *t) {
       rc = fs.Allocate(t->ino_, t->off_);
       break;
     case SingleFsOp::kFsync:
-      rc = fs.Fsync(t->ino_);
+      rc = fs.Fsync(t->ino_, t->flags_ != 0 ? &t->lost_seen_ : nullptr);
+      t->mount_ = mount_;
       break;
     case SingleFsOp::kFlush:
-      rc = fs.Flush(t->ino_);
+      rc = fs.Flush(t->ino_, t->flags_ != 0 ? &t->lost_seen_ : nullptr);
+      t->mount_ = mount_;
       break;
     default:
       rc = ENOSYS;

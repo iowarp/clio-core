@@ -307,11 +307,17 @@ struct TargetInfo {
   clio::run::u64 ops_written_;
   float target_score_;        // Target score (0-1, normalized log bandwidth)
   clio::run::u64 remaining_space_;  // Remaining allocatable space in bytes
-  // Bumped on every incremental debit/credit of remaining_space_. The periodic
-  // stats refresh only overwrites remaining_space_ when this did not move
-  // while its GetStats was in flight; otherwise its snapshot predates a
-  // free/alloc and writing it back would erase that update.
+  // Guards remaining_space_ against the periodic stats refresh, whose GetStats
+  // answer may or may not include an allocation or free that is not booked
+  // here yet (#1741). space_open_ counts those under way (Runtime::SpaceOp),
+  // space_epoch_ those finished. The refresh keeps the count as it is while
+  // one is open, or when one finished since it asked.
   clio::run::u64 space_epoch_;
+  clio::run::u64 space_open_;
+  // When (steady ms) the refresh last set remaining_space_, and when it last
+  // held bookings back to get there (Runtime::SyncOverdueSpace).
+  clio::run::u64 space_synced_ms_;
+  clio::run::u64 space_held_ms_;
   clio::run::u64 max_capacity_;     // Total (max) capacity in bytes, fixed at register
   clio::run::bdev::PerfMetrics perf_metrics_;  // Performance metrics from bdev
   clio::run::u32 expected_ttl_days_; // Predictive device TTL (defaults to 999999)
@@ -331,6 +337,9 @@ struct TargetInfo {
         target_score_(0.0f),
         remaining_space_(0),
         space_epoch_(0),
+        space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile),
@@ -347,6 +356,9 @@ struct TargetInfo {
         target_score_(0.0f),
         remaining_space_(0),
         space_epoch_(0),
+        space_open_(0),
+        space_synced_ms_(0),
+        space_held_ms_(0),
         max_capacity_(0),
         expected_ttl_days_(999999),
         persistence_level_(clio::run::bdev::PersistenceLevel::kVolatile) {}
@@ -364,6 +376,9 @@ struct TargetInfo {
         target_score_(other.target_score_),
         remaining_space_(other.remaining_space_),
         space_epoch_(other.space_epoch_),
+        space_open_(other.space_open_),
+        space_synced_ms_(other.space_synced_ms_),
+        space_held_ms_(other.space_held_ms_),
         max_capacity_(other.max_capacity_),
         perf_metrics_(other.perf_metrics_),
         expected_ttl_days_(other.expected_ttl_days_),
@@ -383,6 +398,9 @@ struct TargetInfo {
       target_score_ = other.target_score_;
       remaining_space_ = other.remaining_space_;
       space_epoch_ = other.space_epoch_;
+      space_open_ = other.space_open_;
+      space_synced_ms_ = other.space_synced_ms_;
+      space_held_ms_ = other.space_held_ms_;
       max_capacity_ = other.max_capacity_;
       perf_metrics_ = other.perf_metrics_;
       expected_ttl_days_ = other.expected_ttl_days_;
@@ -1122,6 +1140,29 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  * a reader may act on (a directory block that is not there, a hole).
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
+/**
+ * The blob is not there, and its tag's blobs were deleted here on purpose
+ * while somebody may still use the tag (kTagGoneKey). Distinct from 1 ("no
+ * such blob"): a reader must not take it for a hole (#1766).
+ */
+static constexpr clio::run::u32 kBlobGoneRc = 64;
+/**
+ * Whether an answer says that the node asked does not have the blob, for
+ * callers to whom it does not matter why.
+ * @param rc return code of a read, or of a question for the size
+ * @return true for 1 ("no such blob") and kBlobGoneRc
+ */
+static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
+  return rc == 1 || rc == kBlobGoneRc;
+}
+
+/**
+ * The blob's owner is up but lost its store, and the nodes with the copies
+ * can't be asked: whether the blob exists, and what is in it, is unknown.
+ * Nothing was changed. A put that replaces the whole blob works, as does a
+ * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 65;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,
@@ -1193,6 +1234,19 @@ static constexpr int kAllReplicas = -1;
 static constexpr int kCacheReplica = -2;
 
 /**
+ * GetBlobSizeTask::replica_ value asking whether any node's store has bytes of
+ * the blob. A core answers for its own store, the replication module asks the
+ * core of every node. In a chain without that module only the blob's owner is
+ * asked: no other node is given copies then. Return code 0: one has. 1 together with size_ ==
+ * kSurelyNoCopy: none has, and every store asked was read completely.
+ * Anything else, also 1 alone (a build that does not know the question):
+ * not known.
+ */
+static constexpr int kAnyNodeCopy = -3;
+/** GetBlobSizeTask::size_ of a definite "no" to kAnyNodeCopy. */
+static constexpr clio::run::u64 kSurelyNoCopy = 0x4E4F434F50590001ull;
+
+/**
  * RegisterReplicaContainerTask (issue #886, Method::kRegisterReplicaContainer)
  * — tell the blob's OWNER container that `node_id_` holds a cached or
  * replicated copy of the blob. Routed like any blob op (Dynamic → the owner
@@ -1262,6 +1316,11 @@ struct RegisterReplicaContainerTask : public clio::run::Task {
 struct BlobInfo {
   clio::run::priv::string blob_name_;
   clio::run::priv::vector<BlobBlock> blocks_;
+  // The layout a copy-on-write replace put moved aside (#1619): its extents
+  // are freed only after the record naming the new ones is logged, and are
+  // put back if the put fails. Empty outside such a put; never copied or
+  // persisted.
+  clio::run::priv::vector<BlobBlock> cow_old_blocks_;
   // Replicas of this blob's data (issue #886). Empty unless the replication
   // module (or a caller using Context::replica_) created some — the common
   // no-replica blob pays only an empty vector. Replica block lifecycles are
@@ -1492,6 +1551,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo()
       : blob_name_(CLIO_PRIV_ALLOC),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(0.0f),
@@ -1515,6 +1575,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const clio::run::priv::string &blob_name, float score)
       : blob_name_(blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1539,6 +1600,7 @@ struct BlobInfo {
   BlobInfo(const std::string &blob_name, float score)
       : blob_name_(CLIO_PRIV_ALLOC, blob_name),
         blocks_(CLIO_PRIV_ALLOC),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),
         replicas_(CLIO_PRIV_ALLOC),
         replica_nodes_(CLIO_PRIV_ALLOC),
         score_(score),
@@ -1563,6 +1625,7 @@ struct BlobInfo {
   CTP_CROSS_FUN BlobInfo(const BlobInfo &other)
       : blob_name_(other.blob_name_),
         blocks_(other.blocks_),
+        cow_old_blocks_(CLIO_PRIV_ALLOC),  // never copied (#1619)
         replicas_(other.replicas_),
         replica_nodes_(other.replica_nodes_),
         score_(other.score_),
@@ -1677,11 +1740,12 @@ struct BlobInfo {
   /**
    * Record what a restart lost: the blocks_ prefix that survived is in
    * place and the size cache current; `lost` bytes after it are gone.
-   * @param lost bytes lost after the stored prefix
+   * @param lost bytes lost after the stored prefix; 0 leaves no range, or
+   *        the blob would keep today's size when it is cut later
    */
   CTP_CROSS_FUN void SetRestoreLoss(clio::run::u64 lost) {
     lost_bytes_ = lost;
-    lost_from_ = total_size_cache_;
+    lost_from_ = lost != 0 ? total_size_cache_ : 0;
   }
 
   /**
@@ -2230,6 +2294,14 @@ struct Context {
    */
   clio::run::u64 generation_;
 
+  /**
+   * When these bytes were written (steady clock, ns), set by a write-back
+   * cache that flushes them later; 0: now. The replication layer needs it to
+   * order them against changes made on a stand-in meanwhile (#1592). Means
+   * nothing to another node, so it is not serialized.
+   */
+  clio::run::u64 written_at_ns_;
+
   int dynamic_compress_;  // kCompressSkip / kCompressStatic / kCompressDynamic
   int compress_lib_;      // The compression library to apply (0-10)
   int compress_preset_;   // Compression preset: 1=FAST, 2=BALANCED, 3=BEST
@@ -2270,6 +2342,7 @@ struct Context {
         op_flags_(0),
         fault_params_{},
         generation_(0),
+        written_at_ns_(0),
         dynamic_compress_(0),
         compress_lib_(0),
         compress_preset_(2),
@@ -2417,6 +2490,16 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutReplace = 0x1u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePrefetchHint = 0x80000000u;
 
 /**
+ * PutBlob hint, shm cache only: the caller guarantees that no copy of this
+ * blob exists anywhere -- not below the cache, not on another node -- and
+ * that no other put of it has started. The cache may then answer every read
+ * of the blob from its own bytes (zeros where nothing was written) instead
+ * of asking the chain (#1550). A put that takes the task path has the hint
+ * stripped first, so the core never sees it.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutNewBlob = 0x40000000u;
+
+/**
  * kCtePutDroppable: this blob's bytes are EXPENDABLE -- a cache copy of data
  * that is authoritative elsewhere, which the tier may discard at any time.
  *
@@ -2459,6 +2542,34 @@ GLOBAL_CROSS_CONST clio::run::u32 kCtePutDroppable = 0x2u;
 GLOBAL_CROSS_CONST clio::run::u32 kCtePutAppend = 0x4u;
 
 /**
+ * kCtePutInPlace, only with kCtePutReplace: overwrite the blob's old bytes
+ * where they are, instead of writing fresh extents and freeing the old ones
+ * after the new layout is logged (#1619).
+ *
+ * A crash during the put, or one that loses its record, can leave the blob
+ * unreadable. Only a writer that never needs the old bytes again may set it:
+ * one that keeps another complete copy and syncs this one before using it, or
+ * that has not told anyone about this blob yet. In return a replace that does
+ * not grow the blob needs no free space, so it works on a full store.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutInPlace = 0x8u;
+
+/**
+ * kCtePutReserve: when no space is left, this put may use the reserve that a
+ * full store keeps (core_reserve.cc). Only for a write that lets its caller
+ * free at least as much soon after: nothing else refills the reserve.
+ * The last quarter of it stays out of reach without kCtePutReserveLast.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserve = 0x10u;
+
+/**
+ * kCtePutReserveLast, with kCtePutReserve: the put may use all of the reserve.
+ * For the write that has to succeed before anything can be freed (a log's
+ * commit record), so that the writer's other puts cannot take its space.
+ */
+GLOBAL_CROSS_CONST clio::run::u32 kCtePutReserveLast = 0x20u;
+
+/**
  * PutBlob refused: the blob is an expendable cache copy (kCtePutDroppable) and
  * this put would take ownership of bytes the tier may discard.
  */
@@ -2469,6 +2580,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kCteInvalidDurabilityRc = 15;
 /** RegisterTarget / SetDurability return code: a volatile bdev cannot back a
  *  persistent core (the registration or the mode change is refused). */
 GLOBAL_CROSS_CONST clio::run::u32 kCteVolatileTargetRc = 16;
+/** Create return code: a restart found metadata (a WAL shard) written by a
+ *  newer build in a format this one cannot read; the pool is not created
+ *  rather than started without that metadata. */
+GLOBAL_CROSS_CONST clio::run::u32 kCteNewerFormatRc = 40;
 
 /**
  * GetOrCreateTag task - Get or create a tag for blob grouping
@@ -6250,8 +6365,18 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrReplace = 0x2;
 /** TagXattrTask::flags_ for kTagXattrDel: fail if the key is absent. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
+/** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
+ *  anything of the tag, a key or a blob. For the first record of a tag id
+ *  that was just made up: an id in use is never taken over (#1727). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
 
-/** TagXattr return code: kTagXattrCreate and the key exists. */
+/** Tag xattr that marks the tag's blobs as deleted: a missing blob of the tag
+ *  is answered with kBlobGoneRc. The value is the caller's. Unlike all other
+ *  keys it outlives DelTag; only kTagXattrDel removes it. */
+GLOBAL_CROSS_CONST char kTagGoneKey[] = "~gone";
+
+/** TagXattr return code: kTagXattrCreate and the key exists, or
+ *  kTagXattrNewTag and the tag is in use. */
 static constexpr clio::run::u32 kTagXattrExistsRc = 17;   // EEXIST
 /** TagXattr return code: kTagXattrReplace / kTagXattrMustExist and the key
  *  is absent. */
@@ -6362,6 +6487,22 @@ struct TagXattrTask : public clio::run::Task {
 static constexpr clio::run::u32 kSyncNoSpaceRc = 28;  // ENOSPC
 /** SyncTag return code: a device sync or a read of the tag's bytes failed. */
 static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
+/**
+ * The worse of two SyncTag results. A lost node counts least: the caller
+ * answers it by syncing again, and would then never hear of a failed write.
+ * Next is a full store, which clears up once there is space; the worst is any
+ * other failure.
+ * @param a a SyncTag return code
+ * @param b another; a is kept if both are equally bad
+ * @return a or b
+ */
+inline constexpr clio::run::u32 WorseSyncRc(clio::run::u32 a,
+                                            clio::run::u32 b) {
+  const auto rank = [](clio::run::u32 rc) {
+    return rc == 0 ? 0 : IsNodeLostRc(rc) ? 1 : rc == kSyncNoSpaceRc ? 2 : 3;
+  };
+  return rank(b) > rank(a) ? b : a;
+}
 
 /** SyncTagTask::sync_flags_: every durable replica of the tag's blobs was
  *  brought up to date by the module in front of the core (replication's
@@ -6373,11 +6514,18 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncReplicasCurrent = 0x1;
  *  then flushes only its own instead of asking every container again (one
  *  fsync was otherwise a broadcast of broadcasts). */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncFannedOut = 0x2;
+/** SyncTagTask::sync_flags_: the caller keeps track of the failed writes it
+ *  has reported (SyncTagTask::known_failures_). The sync then leaves the
+ *  record of a failure where it is, for the other clients (#1732). */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncKnowsFailures = 0x4;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable
   IN int min_persistence_;       ///< Minimum tier level; < 0 = config default
   IN clio::run::u32 sync_flags_; ///< kSyncReplicasCurrent
+  /** With kSyncKnowsFailures: failures_ of earlier syncs that the caller has
+   *  reported. Only another one fails this sync. */
+  IN std::vector<clio::run::u64> known_failures_;
   OUT clio::run::u32 deferred_;  ///< 1 when fsync_mode is "deferred"
   OUT clio::run::u64 blobs_moved_;  ///< Blobs moved to a persistent tier
   OUT clio::run::u64 bdevs_synced_; ///< Devices synced (summed over nodes)
@@ -6396,6 +6544,18 @@ struct SyncTagTask : public clio::run::Task {
    *  time minus this, which can only make the change look later) instead
    *  of comparing another node's wall clock with its own (#1494). */
   OUT clio::run::u64 liveness_age_ns_;
+  /** One id per container that ever dropped an acknowledged write of this
+   *  tag, naming its latest such drop. An fsync that sees an id for the
+   *  first time must fail (#1592). Empty unless that happened. */
+  OUT std::vector<clio::run::u64> dropped_ids_;
+  /** The worst failure any container reported, lost nodes aside; 0 if none.
+   *  A broadcast keeps only one return code, and a lost node's can replace a
+   *  live node's failure, which that node reports only once (#1722). Read it
+   *  through ResultRc(). */
+  OUT clio::run::u32 data_rc_;
+  /** With kSyncKnowsFailures: the failed writes this sync reports, one id
+   *  per node at most. The caller names them from then on. */
+  OUT std::vector<clio::run::u64> failures_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6408,7 +6568,8 @@ struct SyncTagTask : public clio::run::Task {
         bdevs_synced_(0),
         containers_(0),
         liveness_change_ns_(0),
-        liveness_age_ns_(~0ull) {}
+        liveness_age_ns_(~0ull),
+        data_rc_(0) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6425,7 +6586,8 @@ struct SyncTagTask : public clio::run::Task {
         bdevs_synced_(0),
         containers_(0),
         liveness_change_ns_(0),
-        liveness_age_ns_(~0ull) {
+        liveness_age_ns_(~0ull),
+        data_rc_(0) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6437,7 +6599,7 @@ struct SyncTagTask : public clio::run::Task {
   template <typename Archive>
   CTP_CROSS_FUN void SerializeIn(Archive &ar) {
     Task::SerializeIn(ar);
-    ar(tag_id_, min_persistence_, sync_flags_);
+    ar(tag_id_, min_persistence_, sync_flags_, known_failures_);
   }
 
   /** Serialize OUT and INOUT parameters */
@@ -6445,7 +6607,7 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_);
+       liveness_age_ns_, dropped_ids_, data_rc_, failures_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6460,10 +6622,19 @@ struct SyncTagTask : public clio::run::Task {
     containers_ = other->containers_;
     liveness_change_ns_ = other->liveness_change_ns_;
     liveness_age_ns_ = other->liveness_age_ns_;
+    dropped_ids_ = other->dropped_ids_;
+    data_rc_ = other->data_rc_;
+    known_failures_ = other->known_failures_;
+    failures_ = other->failures_;
+  }
+
+  /** @return the sync's result: the worst failure of any container */
+  clio::run::u32 ResultRc() const {
+    return WorseSyncRc(GetReturnCode(), data_rc_);
   }
 
   /** AggregateOut: sums the counts; deferred if any container defers;
-   *  the latest liveness change (and the youngest age). */
+   *  the latest liveness change (and the youngest age); the worst failure. */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
@@ -6471,11 +6642,24 @@ struct SyncTagTask : public clio::run::Task {
     blobs_moved_ += replica->blobs_moved_;
     bdevs_synced_ += replica->bdevs_synced_;
     containers_ += replica->containers_;
+    const clio::run::u32 rc = replica->ResultRc();
+    if (!IsNodeLostRc(rc)) data_rc_ = WorseSyncRc(data_rc_, rc);
     if (replica->liveness_change_ns_ > liveness_change_ns_) {
       liveness_change_ns_ = replica->liveness_change_ns_;
     }
     if (replica->liveness_age_ns_ < liveness_age_ns_) {
       liveness_age_ns_ = replica->liveness_age_ns_;
+    }
+    dropped_ids_.insert(dropped_ids_.end(), replica->dropped_ids_.begin(),
+                        replica->dropped_ids_.end());
+    failures_.insert(failures_.end(), replica->failures_.begin(),
+                     replica->failures_.end());
+    // This runtime may have learned only from this very reply that its
+    // sender restarted, after every container (the sender included, which
+    // knows nothing of its old process) had stamped its answer.
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc != nullptr) {
+      liveness_age_ns_ = std::min(liveness_age_ns_, ipc->LivenessAgeNs());
     }
   }
 };

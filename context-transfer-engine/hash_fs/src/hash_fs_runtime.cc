@@ -180,6 +180,8 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // Caches granted by an earlier incarnation of this container run out by
   // started_ms_ + lease; resync pushes wait at most that long for them.
   started_ms_ = SteadyMs();
+  start_token_ = static_cast<clio::run::u64>(
+      std::chrono::system_clock::now().time_since_epoch().count());
   // Directory blocks this container is home for live in memory, each
   // persisted as an image plus appended delta frames in its own CTE blob.
   dir_ready_.store(true, std::memory_order_release);
@@ -206,6 +208,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
                     cfg.meta_pool_id_.minor_ != next_pool_id_.minor_);
   meta_ = clio::cte::core::Client(meta_separate_ ? cfg.meta_pool_id_
                                                  : next_pool_id_);
+  // Persistent or volatile is decided here, once, from the configuration:
+  // a fallback must never turn a persistent volume volatile (#1622).
+  persistent_volume_ = !cfg.metadata_log_path_.empty() || meta_separate_;
+  inode_volatile_only_ = false;
   if (meta_separate_) {
     HLOG(kInfo, "filesystem: directory blocks are stored through pool {} "
          "(below the data chain's caches)", cfg.meta_pool_id_.ToString());
@@ -231,6 +237,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   {
     clio::cte::stream::StreamConfig sc;
     sc.next_pool_id_ = next_pool_id_;
+    sc.restore_ = is_restart_;  // else a private pool drops its log (#1698)
     if (!cfg.metadata_log_path_.empty()) {
       sc.log_path_ =
           ctp::ConfigParse::ExpandPath(cfg.metadata_log_path_) + ".stream";
@@ -259,48 +266,42 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
            cfg.stream_pool_id_);
     }
   }
-  // Global xattr-store tag: each file's xattrs live in ONE blob here, named
-  // by the file's packed id.
   {
-    auto xt = cte_.AsyncGetOrCreateTag("_clio_hfs_xattr_store",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(xt);
-    if (xt->GetReturnCode() == 0) xattr_tag_id_ = xt->tag_id_;
-  }
-  // clio-fs's own records (id reservations, orphans): one tag, one blob per
-  // container and record.
-  {
-    auto st = cte_.AsyncGetOrCreateTag("_clio_hfs_sys",
-                                       clio::cte::core::TagId::GetNull(),
-                                       clio::run::PoolQuery::Dynamic());
-    CLIO_CO_AWAIT(st);
-    if (st->GetReturnCode() == 0) sys_tag_id_ = st->tag_id_;
+    // The volume version first, before this container writes anything.
+    bool version_ok = true;
+    CLIO_CO_AWAIT(LoadLocalSysTags());
+    CLIO_CO_AWAIT(CheckVolumeVersion(version_ok));
+    if (!version_ok) {
+      fields->return_code_ = EPROTO;
+      CLIO_CO_RETURN;
+    }
   }
   split_entries_ = std::max<clio::run::u32>(cfg.dir_split_entries_, 16);
   dir_log_compact_bytes_ = cfg.dir_log_compact_bytes_;
   case_insensitive_ = cfg.case_insensitive_;
-  // Inode records live in CTE blobs and load on demand; only this
-  // container's id reservation and orphan list are read up front.
+  // Inode records load on demand; only this container's id reservation, its
+  // orphan list and the ids of clio-fs's named tags are read up front.
   CLIO_CO_AWAIT(LoadSysRecords());
   if (is_restart_) CLIO_CO_AWAIT(ReconcileRestoredStreams());
-  {
-    // The root's home holds the volume's flags (created with the volume):
-    // a configuration that disagrees would key names differently.
+  if (volume_ok_.load()) {
     bool flags_ok = true;
-    CLIO_CO_AWAIT(CheckVolumeFlags(flags_ok));
+    CLIO_CO_AWAIT(FinishStart(flags_ok));
     if (!flags_ok) {
+      volume_refused_.store(true);
+      volume_ok_.store(false);
       fields->return_code_ = EINVAL;
       CLIO_CO_RETURN;
     }
+  } else {
+    HLOG(kError, "filesystem: container {} has no record of the volume's "
+         "version and could not ask every node that may. It serves what it "
+         "has, refuses changes, and tries again every second. Nodes that are "
+         "down: {}. Start them", container_id_, DownNodes());
   }
-  // On a restart, name every link this container homes in the CTE again:
-  // idempotent, and it names the files of a volume written before links
-  // had flat CTE tag names (the core drops those old names itself).
-  if (is_restart_) CLIO_CO_AWAIT(RepublishHomeNames());
   HLOG(kInfo, "filesystem: container {} over CTE pool {} (namespace hash "
        "sharded across {} containers)", container_id_,
        next_pool_id_.ToString(), NumContainers());
+  create_done_.store(true);
   EnsurePurgeDrain();  // also publishes the queued tag names
   fields->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -365,6 +366,12 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   if (task->query_ == "num_containers") {
     task->results_[container_id_] = std::to_string(NumContainers());
   }
+  // "tables_made_empty": directories of this container whose table was found
+  // on no node and made anew, empty (NoteMadeEmpty). `clio_run monitor --once
+  // --query pool_stats://<pool>:broadcast:tables_made_empty` shows it.
+  if (task->query_ == "tables_made_empty") {
+    task->results_[container_id_] = std::to_string(made_empty_.load());
+  }
   task->SetReturnCode(0);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -382,9 +389,15 @@ void Runtime::EnsurePurgeDrain() {
   // path. A periodic task never completes, so the future is dropped.
   self_.AsyncShardOp(kShardPurgeDrain, std::string(),
                      clio::run::PoolQuery::Local(), 20000.0);
+  // Periodic (1 s): system tags and records not found yet (StepSysTags).
+  self_.AsyncShardOp(kShardSysTags, std::string(),
+                     clio::run::PoolQuery::Local(), 1000000.0);
   // Periodic (100 ms): membership watch and the home cache's eviction sweep.
   self_.AsyncShardOp(kTableBgImage, std::string(),
                      clio::run::PoolQuery::Local(), 100000.0);
+  // Periodic (1 s): write again the directory blocks whose last write failed.
+  self_.AsyncShardOp(kTableBgFlush, std::string(),
+                     clio::run::PoolQuery::Local(), 1000000.0);
   // Periodic (2 s): renew cached copies before their leases run out, so a
   // copy that is still current keeps being served without a fetch.
   if (NumContainers() > 1 && RenewEnabled()) {
@@ -430,8 +443,12 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
     r.dir_id_ = e.id_;
     r.flags_ = kCreateRepair;
     FsResp cr;
-    CLIO_CO_AWAIT(CallShard(BlockHome(e.id_, 0), kTableCreate, r, cr));
+    CLIO_CO_AWAIT(CallBlockHome(e.id_, 0, kTableCreate, r, cr));
     CLIO_CO_AWAIT(StatDir(e.id_, resp));
+    // Not made, and why: the name exists, so this is not "no such file".
+    if (resp.rc_ == ENOENT && cr.rc_ != 0) {
+      resp.rc_ = cr.rc_;
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -439,14 +456,16 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
                                            const std::string &name,
-                                           clio::run::u64 *ver) {
+                                           clio::run::u64 *ver,
+                                           clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
+  r.flags_ = flags;
   r.id_ = packed;
   r.str_ = name;
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, r, resp));
   if (ver != nullptr) {
     CLIO_CO_AWAIT(NameVersionOr(packed, resp, *ver));
   }
@@ -612,7 +631,7 @@ clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
     FsResp orr;
     // fs_cr_open: the separate open of a file this Open just created.
     const unsigned long long ev_o0 = er.created_ ? ev::Now() : 0;
-    CLIO_CO_AWAIT(CallShard(InodeOwner(o.id_), kShardInodeOpen, o, orr));
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeOpen, o, orr));
     ev::Span(ev::kFsCrOpen, ev_o0, ev::Now());
     if (orr.rc_ == ENOENT) {
       // The name led to an inode that is gone. A rename over the name (or
@@ -707,6 +726,30 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
                                            clio::run::u32 flags, FsResp &er,
                                            FsResp *opened) {
   CLIO_TASK_BODY_BEGIN
+  // 4096 ids are skipped at first, twice as many each time.
+  constexpr int kIdAttempts = 16;
+  for (int attempt = 0; attempt < kIdAttempts; ++attempt) {
+    clio::run::u64 tried = 0;
+    CLIO_CO_AWAIT(
+        CreateEntryOnce(r, type, mode, symlink, flags, er, opened, tried));
+    if (er.rc_ != static_cast<clio::run::u32>(kFsIdTaken)) CLIO_CO_RETURN;
+    // A client's own id is the client's to change.
+    if (r.id_ != 0 || !SkipTakenIds(tried, attempt)) break;
+  }
+  HLOG(kError, "filesystem: no free id found for {}: not created",
+       FsJoin(r.dir_, r.leaf_));
+  er = FsResp();
+  er.rc_ = EIO;
+  if (opened != nullptr) *opened = FsResp();
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CreateEntryOnce(
+    FsReq r, clio::run::u32 type, clio::run::u32 mode,
+    const std::string &symlink, clio::run::u32 flags, FsResp &er,
+    FsResp *opened, clio::run::u64 &tried) {
+  CLIO_TASK_BODY_BEGIN
   er = FsResp();
   if (opened != nullptr) *opened = FsResp();
   // CLIO_EVLAT fs_cr_mint / fs_cr_inode / fs_cr_row: file creates only.
@@ -761,6 +804,10 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   ino.type_ = type;
   ino.mode_ = mode;
   ino.symlink_ = symlink;
+  if (minted_here) ino.birth_ = clio::cte::core::GetWallTimeNs();
+  r.birth_ = ino.birth_;
+  tried = FsPack(id);
+  bool maybe_named = false;  // by a combined create whose home was lost
   if (type == kFsTypeDir) {
     ino.parent_ = r.dir_id_;
     ino.parent_key_ = KeyOf(r.leaf_);
@@ -795,6 +842,7 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
       CLIO_CO_RETURN;
     }
     if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
+    maybe_named = er.unsure_ != 0;
     er = FsResp();  // fall back to the two-step create, same id
   }
   int crc = 0;
@@ -807,7 +855,8 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
       CombinedCreateOk(FsPack(id))) {
     opened_at = InodeOwner(FsPack(id));
     CLIO_CO_AWAIT(CreateOpenAtOwner(opened_at, FsPack(id), mode, path,
-                                    *opened, crc, stored));
+                                    r.birth_, maybe_named, *opened, crc,
+                                    stored));
   }
   if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, crc));
   ev::Span(ev::kFsCrInode, ev_i0, ev::Now());
@@ -823,7 +872,11 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   const unsigned long long ev_r0 = ev_file ? ev::Now() : 0;
   CLIO_CO_AWAIT(TableOp(kTableInsert, r, er));
   ev::Span(ev::kFsCrRow, ev_r0, ev::Now());
-  if (er.rc_ != 0 || er.created_ == 0 || er.id_ != r.id_) {
+  if (maybe_named) er.unsure_ = 1;
+  // A row that may be on disk, or was found there when the insert was sent
+  // again, keeps its inode: a leak at worst, never a name without a file.
+  const bool named = er.unsure_ != 0 && (er.rc_ != 0 || er.id_ == r.id_);
+  if (!named && (er.rc_ != 0 || er.created_ == 0 || er.id_ != r.id_)) {
     // The name went to another inode (or nowhere): ours was never published.
     if (stored) {
       CLIO_CO_AWAIT(DiscardAtOwner(opened_at, id, opened->handle_));
@@ -831,6 +884,11 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
     } else {
       CLIO_CO_AWAIT(DiscardInodeRecord(id));
     }
+  } else if (stored && er.rc_ != 0) {
+    // In doubt: the inode stays for its name, but the caller gets an error
+    // and no handle, so nobody would close this one.
+    CLIO_CO_AWAIT(DiscardAtOwner(opened_at, id, opened->handle_, true));
+    *opened = FsResp();
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -840,6 +898,8 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
                                                  clio::run::u64 packed,
                                                  clio::run::u32 mode,
                                                  const std::string &path,
+                                                 clio::run::u64 birth,
+                                                 bool maybe_named,
                                                  FsResp &opened, int &rc,
                                                  bool &stored) {
   CLIO_TASK_BODY_BEGIN
@@ -849,6 +909,7 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
   c.id_ = packed;
   c.mode_ = mode;
   c.dir_ = path;
+  c.birth_ = birth;
   CLIO_CO_AWAIT(CallShard(owner, kShardInodeCreate, c, opened));
   if (opened.rc_ == 0 && opened.handle_ != 0) {
     stored = true;
@@ -864,7 +925,8 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
   if (opened.handle_ != 0) {
     // Stored and opened, but the request failed after that (its closing
     // flush): take both back rather than leave a handle nobody holds.
-    CLIO_CO_AWAIT(DiscardAtOwner(owner, FsUnpack(packed), opened.handle_));
+    CLIO_CO_AWAIT(DiscardAtOwner(owner, FsUnpack(packed), opened.handle_,
+                                 maybe_named));
   }
   opened = FsResp();
   CLIO_CO_RETURN;
@@ -873,14 +935,16 @@ clio::run::TaskResume Runtime::CreateOpenAtOwner(clio::run::u32 owner,
 
 clio::run::TaskResume Runtime::DiscardAtOwner(clio::run::u32 owner,
                                               clio::cte::core::TagId id,
-                                              clio::run::u64 handle) {
+                                              clio::run::u64 handle,
+                                              bool keep_record) {
   CLIO_TASK_BODY_BEGIN
   FsReq d;
   d.id_ = FsPack(id);
   d.a_ = handle;
+  if (keep_record) d.flags_ = kDiscardKeepRecord;
   FsResp dr;
   CLIO_CO_AWAIT(CallShard(owner, kShardInodeDiscard, d, dr));
-  if (dr.rc_ != 0) {
+  if (dr.rc_ != 0 && !keep_record) {
     // Unreachable: its handle went with it. Best effort on the record
     // (and its mirror) from here, as for a record this container stored.
     CLIO_CO_AWAIT(DiscardInodeRecord(id));
@@ -1000,10 +1064,15 @@ clio::run::TaskResume Runtime::SyncMeta(
   CLIO_TASK_BODY_BEGIN
   // Inode records and directory blocks live in CTE blobs; fsync/fsyncdir
   // make them durable with SyncTag on the tags involved. This container
-  // syncs its own system records.
+  // syncs its own system records: LocalSysTag's keys, which are only in the
+  // CTE's log, and the orphan list, a blob of the named tag. One sync does
+  // for both: whatever the tag, the core syncs its whole log (SyncLogs), and
+  // the named tag, when known, adds the devices its blobs are on.
   task->return_code_ = 0;
-  if (!sys_tag_id_.IsNull()) {
-    auto st = cte_.AsyncSyncTag(sys_tag_id_, clio::run::PoolQuery::Local());
+  clio::cte::core::TagId sys = SysTagId(&sys_tag_id_);
+  if (sys.IsNull()) sys = LocalSysTag();
+  {
+    auto st = cte_.AsyncSyncTag(sys, clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(st);
     if (st->GetReturnCode() != 0) task->return_code_ = 5;  // EIO
   }
@@ -1133,31 +1202,125 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
     }
     HLOG(kWarning, "filesystem: the home of inode {} was lost with a size "
          "{} in flight; resending (attempt {})", task->tag_packed_,
-         task->reserve_ ? "reservation" : "update", attempt + 1);
+         task->reserve_ == AdvanceSizeTask::kSync ? "sync"
+         : task->reserve_                         ? "reservation"
+                                                  : "update",
+         attempt + 1);
     CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
   }
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::StoreDeferredRecord(clio::run::u64 packed,
+                                                   int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  rc = 0;
+  clio::run::u64 since = 0;
+  clio::cte::core::TagId tag;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    auto it = inodes_.find(packed);
+    if (it == inodes_.end()) CLIO_CO_RETURN;  // the caller looks why
+    InodeState &fi = *it->second;
+    tag = fi.tag_id_;
+    if (fi.dirty_) {
+      fi.dirty_ = false;
+      LogInode(fi);
+    }
+    // Everything pending on this inode counts, not only what was marked
+    // just now: another fsync's store under way is waited for, not repeated.
+    auto sit = inode_dirty_seq_.find(packed);
+    if (sit != inode_dirty_seq_.end()) since = sit->second;
+  }
+  if (since != 0) {
+    CLIO_CO_AWAIT(FlushInodes(&rc, since - 1, packed));
+  }
+  if (rc == 0) {
+    clio::run::u32 src = 0;
+    CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSync, 0,
+                             nullptr, nullptr, &src));
+    if (src != 0) rc = EIO;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::InodeIsGone(clio::run::u64 packed) {
+  return IsDying(packed) ||
+         (FindInode(packed) == nullptr && InodeOwner(packed) == container_id_);
+}
+
+clio::run::TaskResume Runtime::SyncInodeSize(
+    clio::run::shared_ptr<AdvanceSizeTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  const clio::run::u64 packed = task->tag_packed_;
+  for (int attempt = 0; attempt <= kAdvanceRetries; ++attempt) {
+    bool at_home = false;
+    CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+    if (!at_home) CLIO_CO_RETURN;  // answered by the serving container
+    int rc = 0;
+    std::shared_ptr<InodeState> held;  // until its record is stored
+    CLIO_CO_AWAIT(EnsureInode(packed, &rc, /*change=*/false, &held));
+    const bool loaded = held != nullptr;
+    if (rc == 0 && !loaded && InodeIsGone(packed)) {
+      task->return_code_ = 0;  // removed: there is nothing to keep
+      CLIO_CO_RETURN;
+    }
+    if (rc == 0 && loaded) {
+      CLIO_CO_AWAIT(StoreDeferredRecord(packed, rc));
+    }
+    if (InodeOwner(packed) == container_id_ && (rc != 0 || loaded)) {
+      task->return_code_ = static_cast<clio::run::u32>(rc);
+      CLIO_CO_RETURN;
+    }
+    HLOG(kWarning, "filesystem: inode {} is served elsewhere since its fsync "
+         "began; asking there (attempt {})", packed, attempt + 1);
+    CLIO_CO_AWAIT(clio::run::yield(kAdvanceRetryUs));
+  }
+  task->return_code_ = EIO;
+  CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::AdvanceSize(
     clio::run::shared_ptr<AdvanceSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->reserve_ == AdvanceSizeTask::kSync) {
+    CLIO_CO_AWAIT(SyncInodeSize(task));
+    CLIO_CO_RETURN;
+  }
   {
     bool at_home = false;
     CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
     if (!at_home) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
+    if (InodeOwner(task->tag_packed_) != container_id_) {
+      // The home came back while the inode was loading (#1683).
+      CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+      if (!at_home) CLIO_CO_RETURN;
+    }
   }
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
   const clio::run::u64 adv_t0 = AdvNowUs();
-  CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
+  int load_err = 0;
+  std::shared_ptr<InodeState> fi;
+  CLIO_CO_AWAIT(
+      EnsureInode(task->tag_packed_, &load_err, /*change=*/true, &fi));
+  if (load_err != 0) {
+    // A copy of an earlier outage may still be here: a change of it would
+    // store its old attributes as the newest record.
+    task->return_code_ = load_err;
+    CLIO_CO_RETURN;
+  }
   // Only a record this update dirties can fail it (see FlushInodes).
   const clio::run::u64 since = DirtySeq();
-  std::shared_ptr<InodeState> fi = FindInode(task->tag_packed_);
   if (fi == nullptr) {
     task->return_code_ = ENOENT;
     CLIO_CO_RETURN;
   }
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   // A size push means the file was WRITTEN (the adapter only sends one for a
   // handle that wrote): it is the file's new mtime. The size itself lives in
   // the file's stream (durable in the stream log once this returns). A raise
@@ -1183,7 +1346,10 @@ clio::run::TaskResume Runtime::AdvanceSize(
   {
     std::lock_guard<std::mutex> g(meta_mu_);
     StampSizePush(*task, fi.get());
-    if (task->reserve_ == 0 && !fi->holders_unknown_) {
+    // A stand-in stores the record at once: its stream log stays here when
+    // the home returns, which takes the size from the record.
+    const bool stand_in = InodeHome(task->tag_packed_) != container_id_;
+    if (task->reserve_ == 0 && !fi->holders_unknown_ && !stand_in) {
       // A size raise: durable in the stream already, so the record (mtime)
       // is stored at close or by the next flush. The copies only need the
       // new size before the ack, and only if one may report less (#1452).
@@ -1194,6 +1360,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
       LogInode(*fi);
     }
   }
+  size_hold.reset();
   int ferr = 0;
   const clio::run::u64 adv_t1 = AdvNowUs();
   if (push_only) {
@@ -1300,10 +1467,12 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
   }
   // Sieve-written files advance their logical size at close: the handle's
   // InodeState tracks the file across renames.
+  clio::run::u32 size_rc = 0;
+  std::shared_ptr<InodeState> size_hold;
   if (task->advance_size_ != 0) {
-    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
     CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_, clio::cte::stream::StreamSizeOp::kMax,
-                             task->advance_size_, nullptr, nullptr, &rc));
+                             task->advance_size_, nullptr, nullptr, &size_rc));
   }
   t_size = SteadyMs();
   {
@@ -1317,6 +1486,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
       LogInode(*fi);
       }
   }
+  size_hold.reset();
   int ferr = 0;
   CLIO_CO_AWAIT(FlushInodes(&ferr, since));
   {
@@ -1327,6 +1497,7 @@ clio::run::TaskResume Runtime::Close(clio::run::shared_ptr<CloseTask> &task) {
            t_end - t_start, t_size - t_start, t_end - t_size, ferr);
     }
   }
+  if (ferr == 0 && size_rc != 0) ferr = EIO;
   task->return_code_ = static_cast<clio::run::u32>(ferr);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1353,73 +1524,37 @@ clio::run::PoolQuery Runtime::PageQuery(const clio::cte::core::TagId &tag,
       clio::cte::core::FailoverContainer(clio::cte::core::kCtePoolId, owner)));
 }
 
-void Runtime::PlanReadahead(clio::run::u64 key, clio::run::u64 offset,
-                            clio::run::u64 want, clio::run::u64 file_size,
-                            clio::run::u64 *from, clio::run::u64 *to) {
-  // CLIO_HFS_READAHEAD_PAGES: pages warmed ahead of a sweep of small reads
-  // (default 8, 0 = off); CLIO_HFS_READAHEAD_MAX_READ: largest read that
-  // plans any (default 64 KiB -- a large or buffered read streams by range).
-  static const clio::run::u64 kPages = [] {
-    const char *e = std::getenv("CLIO_HFS_READAHEAD_PAGES");
-    const unsigned long long v = e != nullptr ? std::strtoull(e, nullptr, 10) : 8;
-    return std::min<clio::run::u64>(v, kMaxReadaheadPages);
-  }();
-  static const clio::run::u64 kMaxRead = [] {
-    const char *e = std::getenv("CLIO_HFS_READAHEAD_MAX_READ");
-    return e != nullptr ? std::strtoull(e, nullptr, 10) : 64ULL * 1024;
-  }();
-  static constexpr clio::run::u64 kSweepBackPages = 4;
-  static constexpr int kSweepWindowMs = 200;
-  static constexpr size_t kMaxSweeps = 4096;
-  *from = 1;
-  *to = 0;
-  if (kPages == 0 || want == 0 || want > kMaxRead || file_size == 0) return;
-  const clio::run::u64 first = offset / kFsPageSize;
-  const clio::run::u64 last = (offset + want - 1) / kFsPageSize;
-  const clio::run::u64 end_page = (file_size - 1) / kFsPageSize;
-  if (last >= end_page) return;  // nothing ahead of this read
-  const auto now = std::chrono::steady_clock::now();
-  std::lock_guard<std::mutex> lk(sweep_mu_);
-  if (sweeps_.size() >= kMaxSweeps && sweeps_.count(key) == 0) sweeps_.clear();
-  SweepState &st = sweeps_[key];
-  bool sweep = false;
-  bool seen = false;
-  for (clio::run::u32 i = 0; i < 4; ++i) {
-    const clio::run::u64 p = st.recent_[i];
-    if (p == first) seen = true;
-    if (p != ~0ULL && p < first && first - p <= kSweepBackPages &&
-        now - st.recent_at_[i] < std::chrono::milliseconds(kSweepWindowMs)) {
-      sweep = true;
-    }
+clio::run::TaskResume Runtime::CheckPageGone(clio::cte::core::TagId tag,
+                                             clio::run::PoolQuery owner,
+                                             clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  *rc = EIO;
+  auto m = cte_.AsyncTagGetXattr(tag, clio::cte::core::kTagGoneKey, owner);
+  CLIO_CO_AWAIT(m);
+  if (m->GetReturnCode() != 0) CLIO_CO_RETURN;
+  const std::string mark = m->found_ ? m->value_.str() : std::string();
+  FsDec dec(mark.data(), mark.size());
+  clio::run::u64 birth = 0;
+  if (!dec.U64(&birth)) CLIO_CO_RETURN;  // removed meanwhile, or unreadable
+  const clio::run::u64 packed = FsPack(tag);
+  std::string rec;
+  bool found = false;
+  int lrc = 0;
+  CLIO_CO_AWAIT(RecLoadAt(packed,
+                          clio::run::PoolQuery::DirectId(
+                              static_cast<clio::run::ContainerId>(
+                                  InodeOwner(packed))),
+                          &rec, &found, lrc));
+  if (lrc != 0) CLIO_CO_RETURN;
+  Inode ino;
+  clio::run::u64 size = 0;
+  clio::run::u32 writer = kNoRecWriter;
+  if (found && !DecodeInodeRecord(rec, &ino, &size, &writer, nullptr)) {
+    CLIO_CO_RETURN;
   }
-  if (!seen) {
-    st.recent_[st.next_] = first;
-    st.recent_at_[st.next_] = now;
-    st.next_ = (st.next_ + 1) % 4;
-  }
-  if (!sweep) return;
-  // A sweep restarted behind the pages planned for an earlier one.
-  if (st.high_ > last + 1 + 4 * kPages) st.high_ = last + 1;
-  *from = std::max(st.high_, last + 1);
-  *to = std::min(last + kPages, end_page);
-  if (*from <= *to) st.high_ = *to + 1;
-}
-
-void Runtime::IssueReadahead(
-    const clio::cte::core::TagId &tag, clio::run::u64 key,
-    clio::run::u64 offset, clio::run::u64 want, clio::run::u64 file_size,
-    std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> &futs,
-    char *scratch) {
-  clio::run::u64 from = 0;
-  clio::run::u64 to = 0;
-  PlanReadahead(key, offset, want, file_size, &from, &to);
-  for (clio::run::u64 p = from; p <= to && futs.size() < kMaxReadaheadPages;
-       ++p) {
-    const std::string name = PageName(p * kFsPageSize);
-    futs.push_back(cte_.AsyncGetBlob(tag, name, 0, 1,
-                                     clio::cte::core::kCtePrefetchHint,
-                                     scratch + futs.size(), PageQuery(tag, name)));
-  }
+  *rc = found && ino.birth_ != birth ? 0 : kFileGoneErrno;
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
@@ -1441,11 +1576,19 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     CLIO_CO_AWAIT(g);
     // The page's owner died with the read in flight (#1467): by the time
     // the read fails it is declared dead, so PageQuery now names its
-    // stand-in, which holds the replica. Ask there instead of failing.
-    for (int attempt = 0;
-         attempt < kPageReadRetries &&
-         clio::cte::core::IsNodeLostRc(g->GetReturnCode());
-         ++attempt) {
+    // stand-in, which holds the replica. Ask there instead of failing. "Its
+    // owner is down" is final only once a failover had its time (#1761).
+    const clio::run::u32 n =
+        clio::cte::core::PoolContainers(clio::cte::core::kCtePoolId);
+    const clio::run::u32 owner =
+        n <= 1 ? 0 : clio::cte::core::BlobHash(tag, name) % n;
+    for (int attempt = 0; attempt < kPageReadRetries; ++attempt) {
+      const clio::run::u32 lost = g->GetReturnCode();
+      if (!clio::cte::core::IsNodeLostRc(lost) &&
+          (lost != clio::cte::core::kBlobOwnerDownRc ||
+           BlobReadErrno(owner, lost) == EHOSTDOWN)) {
+        break;
+      }
       CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
       g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
                             dst + done, PageQuery(tag, name));
@@ -1453,9 +1596,14 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     }
     // A miss (rc 1) is a hole; any other code (a page on an unreachable node)
     // must fail the read, not read as zeros.
-    const int grc = static_cast<int>(g->GetReturnCode());
+    int grc = static_cast<int>(g->GetReturnCode());
+    if (grc == static_cast<int>(clio::cte::core::kBlobGoneRc)) {
+      CLIO_CO_AWAIT(CheckPageGone(tag, PageQuery(tag, name), rc));
+      if (*rc != 0) CLIO_CO_RETURN;
+      grc = 1;
+    }
     if (grc != 0 && grc != 1) {
-      *rc = EIO;
+      *rc = BlobReadErrno(owner, g->GetReturnCode());
       CLIO_CO_RETURN;
     }
     // A miss answered by a remote page owner still copies its (unfilled)
@@ -1464,6 +1612,43 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     if (grc == 1) std::memset(dst + done, 0, to_read);
     done += to_read;
     cur += to_read;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::WriteWholePage(
+    clio::cte::core::TagId tag, clio::run::u64 cur, clio::run::u64 len,
+    const char *src, clio::run::u64 prealloc, clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  *rc = clio::cte::core::kDataAwayRc;
+  if (cur % kFsPageSize != 0) CLIO_CO_RETURN;
+  constexpr int kRounds = 3;
+  const std::string name = PageName(cur);
+  for (int i = 0; i < kRounds && *rc == clio::cte::core::kDataAwayRc; ++i) {
+    // The home's own size, not this node's copy of it: every write that was
+    // fsynced is in it. A raise to 0 doesn't change it.
+    auto a = self_.AsyncAdvanceSize(FsPack(tag), 0);
+    CLIO_CO_AWAIT(a);
+    if (a->GetReturnCode() != 0) CLIO_CO_RETURN;
+    if (len < kFsPageSize && cur + len < a->old_size_) CLIO_CO_RETURN;
+    clio::cte::core::Context ctx =
+        clio::cte::core::Context::Preallocate(prealloc);
+    // Another writer may have made the page meanwhile: keep its bytes.
+    ctx.op_flags_ |= clio::cte::core::Context::kPutIfAbsent;
+    auto p = cte_.AsyncPutBlob(tag, name, 0, len, src,
+                               page_score_.ScoreOf(cur / kFsPageSize), ctx,
+                               clio::cte::core::kCtePutReplace,
+                               PageQuery(tag, name));
+    CLIO_CO_AWAIT(p);
+    *rc = p->GetReturnCode();
+    if (*rc != clio::cte::core::kPutExistsRc) CLIO_CO_RETURN;
+    auto w = cte_.AsyncPutBlob(tag, name, 0, len, src,
+                               page_score_.ScoreOf(cur / kFsPageSize),
+                               clio::cte::core::Context::Preallocate(prealloc),
+                               /*flags*/ 0u, PageQuery(tag, name));
+    CLIO_CO_AWAIT(w);
+    *rc = w->GetReturnCode();  // kDataAwayRc: it was deleted again
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1516,8 +1701,13 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
                             /*flags*/ 0u, PageQuery(tag, name));
       CLIO_CO_AWAIT(p);
     }
-    if (p->GetReturnCode() != 0) {
-      *rc = clio::cte::core::PutRcIsNoSpace(p->GetReturnCode()) ? ENOSPC : EIO;
+    clio::run::u32 prc = p->GetReturnCode();
+    if (prc == clio::cte::core::kDataAwayRc) {
+      CLIO_CO_AWAIT(WriteWholePage(tag, cur, to_write, src + *done, prealloc,
+                                   &prc));
+    }
+    if (prc != 0) {
+      *rc = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : ReadErrno(prc);
       break;
     }
     *done += to_write;
@@ -1538,7 +1728,9 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
     FsResp sr;
     CLIO_CO_AWAIT(StatInode(task->tag_, sr));
     if (sr.rc_ != 0) {
-      task->return_code_ = sr.rc_ == ENOENT ? EBADF : EIO;
+      task->return_code_ = sr.rc_ == ENOENT       ? EBADF
+                           : sr.rc_ == EHOSTDOWN ? EHOSTDOWN
+                                                 : EIO;
       CLIO_CO_RETURN;
     }
     tag_id = FsUnpack(task->tag_);
@@ -1563,16 +1755,9 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
   if (offset >= file_size) CLIO_CO_RETURN;
   if (offset + want > file_size) want = file_size - offset;  // logical EOF
   clio::run::u32 rc = 0;
-  // Warm the pages a sweep of small reads is about to reach on their
-  // owners, then read; the hints are answered at once and awaited after.
-  std::vector<clio::run::Future<clio::cte::core::GetBlobTask>> warm;
-  char warm_bytes[kMaxReadaheadPages];
-  IssueReadahead(tag_id, FsPack(tag_id), offset, want, file_size, warm,
-                 warm_bytes);
+  // No read-ahead here: the kernel's FUSE read-ahead already streams
+  // sequential reads, and warming pages from the runtime measured no gain.
   CLIO_CO_AWAIT(ReadPages(tag_id, offset, want, dst, &rc));
-  for (size_t i = 0; i < warm.size(); ++i) {
-    CLIO_CO_AWAIT(warm[i]);
-  }
   task->bytes_read_ = rc == 0 ? want : 0;
   task->return_code_ = rc;
   CLIO_CO_RETURN;
@@ -1736,6 +1921,19 @@ bool Runtime::CopyCovers(clio::run::u64 packed, clio::run::u64 end,
   return it->second.attr_.size_ >= end;
 }
 
+bool Runtime::RefetchLostCopy(clio::run::u64 packed) {
+  if (InodeOwner(packed) == container_id_) return false;
+  std::lock_guard<std::mutex> g(icache_mu_);
+  if (copy_lapsed_.count(packed) == 0) return false;
+  auto it = icache_.find(packed);
+  if (it != icache_.end() && SteadyMs() < it->second.lease_until_ms_) {
+    return false;
+  }
+  if (iloading_.count(packed) != 0) return false;
+  copy_lapsed_.erase(packed);
+  return true;
+}
+
 clio::run::TaskResume Runtime::WriteLocal(
     clio::run::shared_ptr<WriteTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -1768,9 +1966,17 @@ clio::run::TaskResume Runtime::WriteLocal(
                                     clio::cte::core::GetWallTimeNs());
     CLIO_CO_AWAIT(a);
     if (a->GetReturnCode() != 0 && rc == 0) {
-      rc = a->GetReturnCode() == ENOENT ? EBADF : EIO;
+      rc = a->GetReturnCode() == ENOENT   ? EBADF
+           : a->GetReturnCode() == ENOSPC ? ENOSPC
+                                          : EIO;
     }
     task->new_size_ = std::max(a->old_size_, end);
+    if (rc == 0 && RefetchLostCopy(task->tag_)) {
+      // The copy lapsed under a writer: fetch it again so the next writes
+      // are covered (a stat registers this container with the home).
+      FsResp sr;
+      CLIO_CO_AWAIT(StatInode(task->tag_, sr));
+    }
   }
   task->bytes_written_ = done;
   task->return_code_ = rc;
@@ -1809,6 +2015,8 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
   clio::run::u64 new_size = 0;
   clio::run::u64 old_size = 0;
   const clio::run::u64 ws_t1 = SteadyUs();
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag_id, clio::cte::stream::StreamSizeOp::kMax,
@@ -1832,18 +2040,25 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
     fi->dirty_ = true;
-    if (done != 0 && NeedSizePushLocked(*fi, end)) {
+    // A stand-in stores it before the ack as well (see AdvanceSize).
+    const bool stand_in = InodeHome(FsPack(tag_id)) != container_id_;
+    if (done != 0 && (stand_in || NeedSizePushLocked(*fi, end))) {
       LogInode(*fi);
       push = true;
       g_wstats.pushed.fetch_add(1);
     }
   }
+  size_hold.reset();
   task->bytes_written_ = done;
   task->new_size_ = new_size;
   task->return_code_ = ok ? 0 : (no_space ? ENOSPC : EIO);
   if (push) {
     int ferr = 0;
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    // The new size is not where a returning home looks: not a success.
+    if (ferr != 0 && task->GetReturnCode() == 0) {
+      task->return_code_ = static_cast<clio::run::u32>(ferr);
+    }
   }
   g_wstats.n.fetch_add(1);
   g_wstats.bytes.fetch_add(done);
@@ -2064,7 +2279,7 @@ clio::run::TaskResume Runtime::Truncate(clio::run::shared_ptr<TruncateTask> &tas
     r.id_ = ent.id_;
   }
   FsResp tr;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(r.id_), kShardInodeTruncate, r, tr));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeTruncate, r, tr));
   // An fd-truncate of an inode already destroyed is a no-op (the file is
   // gone for everyone but this descriptor's stale view).
   task->return_code_ =
@@ -2182,7 +2397,7 @@ clio::run::TaskResume Runtime::Mkdir(clio::run::shared_ptr<MkdirTask> &task) {
   FsReq c;
   c.dir_id_ = rr.id_;
   FsResp cr;
-  CLIO_CO_AWAIT(CallShard(BlockHome(rr.id_, 0), kTableCreate, c, cr));
+  CLIO_CO_AWAIT(CallBlockHome(rr.id_, 0, kTableCreate, c, cr));
   // 3. Publish (or roll back) the reservation.
   r.id_ = rr.id_;
   r.type_ = kFsTypeDir;
@@ -2193,8 +2408,11 @@ clio::run::TaskResume Runtime::Mkdir(clio::run::shared_ptr<MkdirTask> &task) {
   if (task->return_code_ != 0) {
     // Lost the name (or never got a table): nothing can reach the new
     // directory, so its table and record go.
-    if (cr.rc_ == 0) CLIO_CO_AWAIT(DropTable(rr.id_));
-    CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(rr.id_)));
+    // Unless the name may be on disk: then it must lead to a directory.
+    if (cr.rc_ != 0 || fr.unsure_ == 0) {
+      if (cr.rc_ == 0) CLIO_CO_AWAIT(DropTable(rr.id_));
+      CLIO_CO_AWAIT(DiscardInodeRecord(FsUnpack(rr.id_)));
+    }
   } else {
     // The parent stays COMPLETE: the new name is published right here (as
     // a complete dir of its own), so a mirror miss under the parent is
@@ -2235,6 +2453,14 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
   FsResp fr;
   CLIO_CO_AWAIT(TableOp(kTableRemove, r, fr));
   rc = src != 0 ? src : static_cast<int>(fr.rc_);
+  if (src == 0 && rc != 0 && rc != ENOENT) {
+    // The name stays, so the (empty) directory does too.
+    FsReq t;
+    t.dir_id_ = dir;
+    t.flags_ = kCreateRepair;
+    FsResp tr;
+    CLIO_CO_AWAIT(CallBlockHome(dir, 0, kTableCreate, t, tr));
+  }
   // 4. Its only name is gone: drop the directory's inode, and its CTE tag
   //    name under the version the owner's link change gives (#1519).
   if (rc == 0) {
@@ -2267,6 +2493,47 @@ clio::run::TaskResume Runtime::Rmdir(clio::run::shared_ptr<RmdirTask> &task) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::AddLink(clio::run::u64 id,
+                                       const std::string &name, FsResp &nr) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq n;
+  n.id_ = id;
+  n.a_ = 1;
+  n.str_ = name;
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, n, nr));
+  // A full store: the owner counted the link but could not store the record.
+  if (nr.rc_ == ENOSPC) {
+    CLIO_CO_AWAIT(UnlinkInode(id, name, nullptr, kNlinkTakeBack));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::MoveBackDest(clio::run::u64 dp,
+                                            const std::string &leaf,
+                                            clio::run::u64 id,
+                                            const FsResp &ir, FsResp &back) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq r;
+  r.dir_id_ = dp;
+  if (ir.old_id_ != 0) {
+    r.leaf_ = ir.str_;  // as it was spelled
+    r.id_ = ir.old_id_;
+    r.type_ = ir.old_type_;
+    r.a_ = id;
+    r.flags_ = kInsSwap | kInsReplace | kInsReplaceDir | kInsFailBusy |
+               kInsNoTagName;
+    CLIO_CO_AWAIT(TableOp(kTableInsert, r, back));
+  } else {
+    r.leaf_ = leaf;
+    r.id_ = id;
+    r.flags_ = kRmNoTagName | kRmFailBusy;
+    CLIO_CO_AWAIT(TableOp(kTableRemove, r, back));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::RenameFile(const std::string &src,
                                           const std::string &dst,
                                           clio::run::u64 sp, clio::run::u64 dp,
@@ -2286,52 +2553,144 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
   }
   // Hold an extra link while the name moves, so a crash between the two
   // halves leaves an over-counted (leaked) file, never a dangling entry.
-  FsReq n;
-  n.id_ = id;
-  n.a_ = 1;
-  n.str_ = dst;
   FsResp nr;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeNlink, n, nr));
-  // The move's name version (#1519): taken before the destination row is
-  // visible, so any later change of the new name carries a newer one.
+  CLIO_CO_AWAIT(AddLink(id, dst, nr));
+  FsResp ir;
+  ir.rc_ = nr.rc_;  // without the extra link the name must not move
   clio::run::u64 ver = 0;
-  CLIO_CO_AWAIT(NameVersionOr(id, nr, ver));
+  if (nr.rc_ == 0) {
+    // The move's name version (#1519): taken before the destination row is
+    // visible, so any later change of the new name carries a newer one.
+    CLIO_CO_AWAIT(NameVersionOr(id, nr, ver));
+    FsReq ins;
+    ins.dir_id_ = dp;
+    ins.leaf_ = FsLeaf(dst);
+    ins.id_ = id;
+    ins.type_ = se.type_;
+    ins.flags_ = kInsReplace | kInsFailBusy | kInsNoTagName;
+    CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
+  }
+  // The destination already was this inode: another link of it, unless the
+  // insert was sent twice and found its own row (then the move goes on).
+  const bool own = ir.rc_ == 0 && ir.old_id_ == id;
+  const bool same = own && ir.unsure_ == 0;
+  if (own) ir.old_id_ = 0;
+  s.flags_ = (ir.rc_ != 0 || same) ? kRmRestore : kRmNoTagName;
+  FsResp fr;
+  CLIO_CO_AWAIT(TableOp(kTableRemove, s, fr));
+  if (ir.rc_ != 0 || same) {
+    // The source keeps the name. Drop the extra link, unless there is none
+    // or the destination row may be on disk: then the file may come back
+    // with two names (#1671).
+    if (nr.rc_ == 0 && (same || ir.unsure_ == 0)) {
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
+    }
+    rc = static_cast<int>(ir.rc_);
+    CLIO_CO_RETURN;
+  }
+  // ENOENT: gone all the same (sent twice, or replaced underneath us).
+  rc = fr.rc_ == ENOENT ? 0 : static_cast<int>(fr.rc_);
+  bool drop_victim = ir.old_id_ != 0;
+  if (rc != 0) {
+    // The source row is still there, or may be. Only when it surely is may
+    // the destination go; else both names stay, and with them both links.
+    FsResp back;
+    back.rc_ = EIO;
+    if (fr.unsure_ == 0) CLIO_CO_AWAIT(MoveBackDest(dp, FsLeaf(dst), id, ir, back));
+    if (back.rc_ == 0) {
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
+      CLIO_CO_RETURN;
+    }
+    HLOG(kError, "filesystem: rename {} -> {}: the old name could not be "
+         "removed (rc {}) nor the new one taken back (rc {}); the file has "
+         "both", src, dst, rc, back.rc_);
+    drop_victim = drop_victim && (fr.unsure_ != 0 || back.unsure_ == 0);
+  } else {
+    // The handoff link.
+    CLIO_CO_AWAIT(UnlinkInode(id, src, nullptr, kNlinkTakeBack));
+  }
+  if (drop_victim) {
+    // The replaced destination.
+    clio::run::u64 victim_ver = 0;
+    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver));
+    PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(ir.old_id_),
+                FsTagName(ir.str_, ir.old_id_), std::string(), victim_ver);
+  }
+  // ONE name change for the whole move (the per-home steps publish none),
+  // under the names as they were spelled.
+  if (rc == 0) {
+    PublishRename(id, sr.str_, FsLeaf(dst), ver);
+  } else {
+    PublishName(clio::cte::core::TagNameOp::kAddName, FsUnpack(id),
+                FsTagName(FsLeaf(dst), id), std::string(), ver);
+  }
+  KickNameFlush();  // in the background; the versions order it
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::SetDirParent(clio::run::u64 id,
+                                            clio::run::u64 parent,
+                                            const std::string &leaf) {
+  CLIO_TASK_BODY_BEGIN
+  FsReq pa;
+  pa.id_ = id;
+  pa.b_ = parent;
+  pa.str_ = KeyOf(leaf);
+  pa.flags_ = kSetParent;
+  FsResp par;
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeSetAttr, pa, par));
+  if (par.rc_ == 0) RefreshCachedInode(id, par.attr_);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::MoveDirRow(const std::string &src,
+                                          const std::string &dst,
+                                          clio::run::u64 sp, clio::run::u64 dp,
+                                          clio::run::u64 id,
+                                          clio::run::u64 victim, bool &replaced,
+                                          FsResp &ir, int &rc) {
+  CLIO_TASK_BODY_BEGIN
+  replaced = false;
   FsReq ins;
   ins.dir_id_ = dp;
   ins.leaf_ = FsLeaf(dst);
   ins.id_ = id;
-  ins.type_ = se.type_;
-  ins.flags_ = kInsReplace | kInsFailBusy | kInsNoTagName;
-  FsResp ir;
+  ins.type_ = kFsTypeDir;
+  ins.flags_ = kInsReplace | kInsReplaceDir | kInsFailBusy | kInsNoTagName;
   CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
-  const bool same = ir.rc_ == 0 && ir.old_id_ == id;
-  s.flags_ = (ir.rc_ != 0 || same) ? kRmRestore : kRmNoTagName;
+  FsReq s;
+  s.dir_id_ = sp;
+  s.leaf_ = FsLeaf(src);
+  s.id_ = id;
+  s.flags_ = ir.rc_ == 0 ? kRmNoTagName : kRmRestore;
+  if (ir.rc_ == 0) CLIO_CO_AWAIT(SetDirParent(id, dp, FsLeaf(dst)));
   FsResp fr;
   CLIO_CO_AWAIT(TableOp(kTableRemove, s, fr));
-  // Drop the handoff link. A failed or no-op rename keeps the source as the
-  // inode's name; a completed one leaves the destination (set above).
-  CLIO_CO_AWAIT(UnlinkInode(id, (ir.rc_ != 0 || same) ? dst : src));
-  if (ir.rc_ != 0) {
-    rc = static_cast<int>(ir.rc_);
+  rc = static_cast<int>(ir.rc_);
+  if (rc != 0) CLIO_CO_RETURN;
+  replaced = true;
+  if (fr.rc_ == 0 || fr.rc_ == ENOENT) CLIO_CO_RETURN;
+  // The old name is still there, or may be (see RenameFile).
+  rc = static_cast<int>(fr.rc_);
+  if (ir.old_id_ == id) {  // the insert was sent twice, and found its own row
+    ir.old_id_ = victim;
+    ir.old_type_ = kFsTypeDir;
+    ir.str_ = FsLeaf(dst);
+  }
+  FsResp back;
+  back.rc_ = EIO;
+  if (fr.unsure_ == 0) CLIO_CO_AWAIT(MoveBackDest(dp, FsLeaf(dst), id, ir, back));
+  if (back.rc_ == 0) {
+    CLIO_CO_AWAIT(SetDirParent(id, sp, FsLeaf(src)));
+    replaced = false;
     CLIO_CO_RETURN;
   }
-  clio::run::u64 victim_ver = 0;
-  if (!same && ir.old_id_ != 0) {
-    // The replaced destination.
-    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver));
-  }
-  if (!same) {
-    // ONE name change for the whole move (the per-home steps publish none),
-    // under the names as they were spelled.
-    if (ir.old_id_ != 0) {
-      PublishName(clio::cte::core::TagNameOp::kRemoveName,
-                  FsUnpack(ir.old_id_), FsTagName(ir.str_, ir.old_id_),
-                  std::string(), victim_ver);
-    }
-    PublishRename(id, sr.str_, FsLeaf(dst), ver);
-    KickNameFlush();  // in the background; the versions order it
-  }
-  rc = 0;
+  replaced = fr.unsure_ != 0 || back.unsure_ == 0;
+  HLOG(kError, "filesystem: rename {} -> {}: the old name could not be "
+       "removed (rc {}) nor the new one taken back (rc {}); the directory has "
+       "both", src, dst, rc, back.rc_);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2372,50 +2731,35 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
       rc = lrc;
     }
   }
+  if (rc != 0) {
+    s.flags_ = kRmRestore;
+    FsResp fr;
+    CLIO_CO_AWAIT(TableOp(kTableRemove, s, fr));
+    CLIO_CO_RETURN;
+  }
   // 4. Move the one entry. The subtree does not move: its blocks are keyed
   //    by directory id, not path. Its name version is stamped first, before
   //    the new row is visible (#1519).
-  FsResp ir;
   clio::run::u64 ver = 0;
-  if (rc == 0) CLIO_CO_AWAIT(NameStamp(id, ver));
-  if (rc == 0) {
-    FsReq ins;
-    ins.dir_id_ = dp;
-    ins.leaf_ = FsLeaf(dst);
-    ins.id_ = id;
-    ins.type_ = kFsTypeDir;
-    ins.flags_ = kInsReplace | kInsReplaceDir | kInsFailBusy | kInsNoTagName;
-    CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
-    rc = static_cast<int>(ir.rc_);
-  }
-  if (rc == 0) {
-    FsReq pa;
-    pa.id_ = id;
-    pa.b_ = dp;
-    pa.str_ = KeyOf(FsLeaf(dst));
-    pa.flags_ = kSetParent;
-    FsResp par;
-    CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeSetAttr, pa, par));
-    if (par.rc_ == 0) RefreshCachedInode(id, par.attr_);
+  CLIO_CO_AWAIT(NameStamp(id, ver));
+  FsResp ir;
+  bool replaced = false;
+  CLIO_CO_AWAIT(MoveDirRow(src, dst, sp, dp, id, victim, replaced, ir, rc));
+  // 5. The replaced directory: gone, or usable again.
+  if (victim != 0 && replaced) {
     clio::run::u64 victim_ver = 0;
-    if (victim != 0) {
-      CLIO_CO_AWAIT(DropTable(victim));
-      CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver));
-    }
-    if (victim != 0) {
-      PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
-                  FsTagName(ir.str_, victim), std::string(), victim_ver);
-    }
-    PublishRename(id, sr.str_, FsLeaf(dst), ver);
-    KickNameFlush();  // in the background; the versions order it
+    CLIO_CO_AWAIT(DropTable(victim));
+    CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver));
+    PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
+                FsTagName(ir.str_, victim), std::string(), victim_ver);
   } else if (victim != 0) {
     int urc = 0;
     CLIO_CO_AWAIT(SealTable(victim, false, urc));
   }
-  // 5. Finish or undo the source.
-  s.flags_ = rc == 0 ? kRmNoTagName : kRmRestore;
-  FsResp fr;
-  CLIO_CO_AWAIT(TableOp(kTableRemove, s, fr));
+  if (rc == 0) {
+    PublishRename(id, sr.str_, FsLeaf(dst), ver);
+    KickNameFlush();  // in the background; the versions order it
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2511,11 +2855,8 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   const clio::run::u64 id = te.id_;
   // Count the link first: a crash before the name lands over-counts (a
   // leak), never leaves a name whose inode can be destroyed under it.
-  FsReq n;
-  n.id_ = id;
-  n.a_ = 1;
   FsResp nr;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeNlink, n, nr));
+  CLIO_CO_AWAIT(AddLink(id, std::string(), nr));
   if (nr.rc_ != 0) {
     task->return_code_ = nr.rc_;
     CLIO_CO_RETURN;
@@ -2529,7 +2870,10 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   FsResp ir;
   CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
   if (ir.rc_ != 0) {
-    CLIO_CO_AWAIT(UnlinkInode(id, std::string()));
+    // The link stays counted when the name may be on disk.
+    if (ir.unsure_ == 0) {
+      CLIO_CO_AWAIT(UnlinkInode(id, std::string(), nullptr, kNlinkTakeBack));
+    }
     task->return_code_ = ir.rc_;
     CLIO_CO_RETURN;
   }
@@ -2604,8 +2948,7 @@ clio::run::TaskResume Runtime::Readlink(clio::run::shared_ptr<ReadlinkTask> &tas
     }                                                                         \
     (req).id_ = _e.id_;                                                       \
     FsResp _ar;                                                               \
-    CLIO_CO_AWAIT(                                                            \
-        CallShard(InodeOwner((req).id_), kShardInodeSetAttr, req, _ar));      \
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeSetAttr, req, _ar));              \
     if (_ar.rc_ == 0) RefreshCachedInode((req).id_, _ar.attr_);               \
     rcv = static_cast<int>(_ar.rc_);                                          \
   } while (0)
@@ -2725,6 +3068,15 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     resp.rc_ = ENOENT;
     CLIO_CO_RETURN;
   }
+  clio::cte::core::TagId xtag = SysTagId(&xattr_tag_id_);
+  if (xtag.IsNull()) {
+    CLIO_CO_AWAIT(ResolveSysTags());
+    xtag = SysTagId(&xattr_tag_id_);
+    if (xtag.IsNull()) {
+      resp.rc_ = EIO;  // ResolveSysTags logged why
+      CLIO_CO_RETURN;
+    }
+  }
   // Serialize this id's read-modify-write (cooperative wait, no lock held
   // across the awaits below).
   for (;;) {
@@ -2737,22 +3089,39 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
   const std::string key = XattrKey(req.id_);
   std::vector<std::pair<std::string, std::string>> xa;
   {
-    auto s = cte_.AsyncGetBlobSize(xattr_tag_id_, key,
+    auto s = cte_.AsyncGetBlobSize(xtag, key,
                                    clio::run::PoolQuery::Dynamic());
     CLIO_CO_AWAIT(s);
-    const clio::run::u64 len = s->GetReturnCode() == 0 ? s->size_ : 0;
+    const clio::run::u32 src = s->GetReturnCode();
+    const clio::run::u64 len = src == 0 ? s->size_ : 0;
+    if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
+      resp.rc_ = MissingErrno();  // it may have some
+    } else if (src != 0 && src != kCteBlobNotFoundRc) {
+      resp.rc_ = ReadErrno(src);  // not "none": a set would drop the others
+    }
     if (len > 0) {
       auto *ipc = CLIO_IPC;
       ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(len);
       if (!buf.IsNull()) {
-        auto g = cte_.AsyncGetBlob(xattr_tag_id_, key, 0, len, 0u,
+        auto g = cte_.AsyncGetBlob(xtag, key, 0, len, 0u,
                                    buf.shm_.template Cast<void>(),
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
-        if (g->GetReturnCode() == 0) xa = DeserializeXattrs(buf.ptr_, len);
+        if (g->GetReturnCode() == 0) {
+          xa = DeserializeXattrs(buf.ptr_, len);
+        } else {
+          resp.rc_ = EIO;
+        }
         ipc->FreeBuffer(buf);
+      } else {
+        resp.rc_ = ENOMEM;
       }
     }
+  }
+  if (resp.rc_ != 0) {
+    std::lock_guard<std::mutex> g(xattr_mu_);
+    xattr_busy_.erase(req.id_);
+    CLIO_CO_RETURN;
   }
   bool store = false;
   const clio::run::u32 xflags = req.flags_ & 0xFFu;
@@ -2792,11 +3161,15 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
       resp.rc_ = EINVAL;
       break;
   }
+  if (store && InodeOwner(req.id_) != container_id_) {
+    resp.rc_ = kFsNotOwnerYet;  // the home is back: it does the whole of it
+    store = false;
+  }
   if (store) {
     const std::string payload = SerializeXattrs(xa);
     if (payload.empty()) {
       // No xattrs remain: delete the blob (a size-0 replace put fails).
-      auto d = cte_.AsyncDelBlob(xattr_tag_id_, key,
+      auto d = cte_.AsyncDelBlob(xtag, key,
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(d);
     } else {
@@ -2814,21 +3187,31 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
         // Decided once, before the await (see PutBlockCte).
         const bool asked_volatile = inode_volatile_only_;
         xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
-        auto p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+        auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                    buf.shm_.template Cast<void>(), -1.0f,
                                    xctx, clio::cte::core::kCtePutReplace,
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
-        if (p->GetReturnCode() != 0 && !asked_volatile) {
-          // No non-volatile tier takes it: keep it in RAM rather than fail.
+        if (p->GetReturnCode() != 0 && !asked_volatile &&
+            !persistent_volume_) {
+          // A volume configured volatile: RAM is where its metadata lives.
+          // On a persistent one the setxattr fails below instead: an xattr
+          // acknowledged from RAM is lost on restart, and no fsync covers
+          // it (#1622).
           xctx.min_persistence_level_ = 0;
-          p = cte_.AsyncPutBlob(xattr_tag_id_, key, 0, payload.size(),
+          p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
                                 buf.shm_.template Cast<void>(), -1.0f, xctx,
                                 clio::cte::core::kCtePutReplace,
                                 clio::run::PoolQuery::Dynamic());
           CLIO_CO_AWAIT(p);
         }
-        if (p->GetReturnCode() != 0) resp.rc_ = EIO;
+        if (p->GetReturnCode() != 0) {
+          const clio::run::u32 prc = p->GetReturnCode();
+          resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+          HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
+               "(rc {}); the setxattr fails {}", req.id_, prc,
+               resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
+        }
         ipc->FreeBuffer(buf);
       }
     }
@@ -2866,7 +3249,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     _xq.str_ = (namev);                                                       \
     _xq.str2_ = (valuev);                                                     \
     _xq.flags_ = (flagsv) & 0xFFu;                                            \
-    CLIO_CO_AWAIT(CallShard(InodeOwner(_xq.id_), kShardInodeXattr, _xq, xr)); \
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeXattr, _xq, xr));                 \
   } while (0)
 
 clio::run::TaskResume Runtime::Setxattr(clio::run::shared_ptr<SetxattrTask> &task) {

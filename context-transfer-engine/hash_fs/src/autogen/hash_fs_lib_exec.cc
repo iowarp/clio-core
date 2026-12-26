@@ -69,6 +69,15 @@ clio::run::TaskResume Runtime::Run(clio::run::u32 method,
   CLIO_TASK_BODY_BEGIN
   const clio::run::u64 mt_t0 = MethodClockUs();
   clio::run::u64 mt_t1 = 0;
+  // Before the volume's version is known (fs_volume.cc): no changes.
+  if (!volume_ok_.load(std::memory_order_acquire)) {
+    int err = 0;
+    CLIO_CO_AWAIT(AwaitVolume(method, task_ptr, err));
+    if (err != 0) {
+      FailTask(method, task_ptr, err);
+      CLIO_CO_RETURN;
+    }
+  }
   // Revoke-before-ack (fs_lease.h): a change this task made, or applied to
   // a cached copy, is acknowledged only once the daemons holding leases on
   // it acked their revokes or the leases ran out.
@@ -260,6 +269,20 @@ static void TakeReplicaResult(clio::run::shared_ptr<clio::run::Task> &orig,
   dst->task_flags_ = task_flags;
   dst->period_ns_ = period_ns;
   dst->task_group_ = task_group;
+}
+
+/**
+ * Monitor is the exception: it can be sent to all containers, and each one's
+ * answer must stay (results_ is keyed by container), not only the last.
+ * @param orig    the task the local runtime is completing
+ * @param replica the reply deserialized from the remote container
+ */
+template <>
+void TakeReplicaResult<MonitorTask>(
+    clio::run::shared_ptr<clio::run::Task> &orig,
+    const clio::run::shared_ptr<clio::run::Task> &replica) {
+  orig.Cast<MonitorTask>()->AggregateOut(
+      ctp::ipc::FullPtr<clio::run::Task>(replica.get()));
 }
 
 void Runtime::AggregateOut(clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> &orig_task,

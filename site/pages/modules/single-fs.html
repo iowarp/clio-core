@@ -22,8 +22,9 @@ namespace over every node. single_fs is for one node:</p>
   reach it through GenericFs like any filesystem pool.</li>
   <li><strong>Everything is a CTE blob.</strong> Inodes, directory blocks
   and the superblock are small blobs in <code>&lt;name&gt;/meta</code>, the
-  journal is <code>&lt;name&gt;/journal</code>, and each file's data is its
-  own tag <code>&lt;name&gt;/d/&lt;inode&gt;</code> of 1 MiB page blobs.</li>
+  journal is <code>&lt;name&gt;/journal</code>, and file data is one tag
+  <code>&lt;name&gt;/data</code> of 1 MiB page blobs named
+  <code>&lt;inode&gt;.&lt;page&gt;</code>: creating a file creates no tag.</li>
 </ul>
 <p><a href="/modules/shm-singlefs.html">shm_singlefs</a> is the same code
 with the CTE client under its store connected to the node's shared-memory
@@ -66,7 +67,7 @@ persistent core (512.0, the default) or the top of a chain such as the
     <text class="muted" x="48" y="344">orphans[], pending frees[]</text>
     <text class="muted" x="32" y="368">every write replaces the older slot whole</text>
     <rect class="box hl" x="440" y="210" width="400" height="80" rx="10"/><text class="title" x="452" y="232">Tag &lt;name&gt;/journal</text><text class="muted" x="452" y="254">j%016x chunks: 48-byte header "FJCK" v3</text><text class="muted" x="452" y="272">+ redo records ("SFR1"), FNV-1a checked</text>
-    <rect class="box hl" x="440" y="304" width="400" height="80" rx="10"/><text class="title" x="452" y="326">Tag &lt;name&gt;/d/&lt;ino&gt; (one per file)</text><text class="muted" x="452" y="348">blobs "0", "1", ... : 1 MiB pages</text><text class="muted" x="452" y="366">not journaled; holes read as zeros</text>
+    <rect class="box hl" x="440" y="304" width="400" height="80" rx="10"/><text class="title" x="452" y="326">Tag &lt;name&gt;/data (all files)</text><text class="muted" x="452" y="348">blobs "&lt;ino&gt;.&lt;page&gt;": 1 MiB pages</text><text class="muted" x="452" y="366">not journaled; holes read as zeros</text>
     <path class="edge hl" d="M160,158 L160,208" marker-end="url(#sf0)"/>
     <path class="edge hl" d="M430,158 L560,208" marker-end="url(#sf0)"/>
     <path class="edge" d="M700,158 L700,208" marker-end="url(#sf0)"/>
@@ -81,12 +82,13 @@ persistent core (512.0, the default) or the top of a chain such as the
 <div class="table-wrap"><table>
   <thead><tr><th>Structure</th><th>Contents</th><th>Cost charged to the budget</th></tr></thead>
   <tbody>
-    <tr><td>Inode cache</td><td><code>InodeRec</code>: ino, type (file 1, directory 2, symlink 3), mode, uid, gid, nlink, size, atime/mtime/ctime in ns, the stale-extent bound <code>hw</code>, a directory's block-0 depth, the symlink target (up to 4095 bytes), xattrs (inline, up to 64 KiB per value), the last record applied (<code>seq</code>) and a crash generation. In memory also: lookup count, open count, the slot holding its current version, a per-file size lock, sticky data error, pages put since the last close.</td><td>256 bytes + target + each xattr's key and value + 64</td></tr>
+    <tr><td>Inode cache</td><td><code>InodeRec</code>: ino, type (file 1, directory 2, symlink 3), mode, uid, gid, nlink, size, atime/mtime/ctime in ns, the stale-extent bound <code>hw</code>, a directory's block-0 depth, the symlink target (up to 4095 bytes), xattrs (inline, up to 64 KiB per value), the last record applied (<code>seq</code>) and a crash generation. In memory also: kernel lookup count, open count, the slot holding its current version, a per-file size lock, sticky data error, the data-sync count after its last write.</td><td>256 bytes + target + each xattr's key and value + 64</td></tr>
     <tr><td>Directory block cache</td><td><code>DirBlockRec</code>: depth, a hash map name → (ino, type), <code>seq</code>. Keyed by (directory, block index).</td><td>128 bytes + each name + 64</td></tr>
     <tr><td>LRU list</td><td>One list over inodes and blocks together</td><td>(none)</td></tr>
     <tr><td>Dirty sets</td><td>Inodes and blocks changed since their last write-back</td><td>(none)</td></tr>
-    <tr><td>Orphans, frees</td><td>Unlinked inodes still referenced (looked up or open); inodes whose data and items are being freed</td><td>(none)</td></tr>
-    <tr><td>Data tag ids</td><td>ino → CTE tag id of <code>&lt;name&gt;/d/&lt;ino&gt;</code>; cleared when it reaches 65,536 entries</td><td>(none)</td></tr>
+    <tr><td>Orphans, frees</td><td>Unlinked inodes still referenced by the kernel; inodes whose data and items are being freed</td><td>(none)</td></tr>
+    <tr><td>Data sync counters</td><td>A count of completed page puts and deletes, and its value at the start of the last successful data sync. Each file remembers the count after its last write: its data is durable when the synced value reaches it.</td><td>(none)</td></tr>
+    <tr><td>Page extents</td><td>Built on first need after a crash: inode → one past its highest stored page, from one listing of the data tag. Used to cut stray pages of files whose stale-extent bound is unknown.</td><td>(none)</td></tr>
   </tbody>
 </table></div>
 <p>Directories use extendible hashing over a name's FNV-1a hash: block
@@ -136,7 +138,10 @@ items are never evicted, so a blob read on a miss is always current. Nothing
 fails when the budget is exceeded: memory simply stays above it while
 references are held. File pages are never cached by single_fs. A cache miss reads the item's blob while holding the
 namespace mutex, so it stalls other namespace operations for one CTE
-read.</p>
+read. Every FUSE request takes that mutex for a few microseconds; it tries
+the lock 64 times with CPU pauses between before it sleeps, since under many
+clients the wakeup of a sleeping waiter, not the work under the lock, was
+most of the wait.</p>
 
 <h2 id="cte">How it uses the CTE</h2>
 <p>Every call is synchronous and <code>PoolQuery::Local()</code> on the
@@ -148,16 +153,25 @@ durability barrier. <code>MultiPutBlob</code> and the stream module are not
 used.</p>
 <ul>
   <li><strong>Data.</strong> A write is split per 1 MiB page; each piece is a
-  <code>PutBlob</code> at its offset in the file's data tag. A read is
-  <code>GetBlobSize</code> plus <code>GetBlob</code>; a missing page or bytes
-  past the blob read as zeros.</li>
+  <code>PutBlob</code> of <code>&lt;inode&gt;.&lt;page&gt;</code> at its offset in the data tag. A read is one
+  <code>GetBlob</code>: bytes past the blob read as zeros. Only when a read fails
+  as not found does a <code>GetBlobSize</code> tell a missing page (a hole,
+  zeros) from a stored one, which is then read up to its stored end and
+  zero-filled past it; any other failure is <code>EIO</code>.</li>
+  <li><strong>Timestamps.</strong> Times are taken from
+  <code>CLOCK_REALTIME_COARSE</code>, the clock the kernel stamps inodes
+  with. With the writeback cache the kernel sends mtime and ctime back at
+  close only when its own time differs from the inode's, so a
+  nanosecond-precision create time would cost a SETATTR for every written
+  file.</li>
   <li><strong>Size before bytes.</strong> An extending write first logs a
   Size record under the file's size lock. If the file may hold stray bytes
   past its size (after a crash), it first deletes the page blobs at or past
   the size, syncs, and logs a Trim. A failed write lowers the size again only
-  if nobody changed it since. A truncate that shrinks logs the size, cuts the
-  pages, syncs, then logs the Trim. Old bytes past a truncate can therefore
-  never reappear.</li>
+  if nobody changed it since. A truncate that shrinks logs the size, waits
+  until that record is durable, cuts the pages, syncs, then logs the Trim. Old
+  bytes past a truncate can therefore never reappear, and a crash never leaves
+  the old size over pages that are already gone.</li>
 </ul>
 
 <h3>How a change becomes durable</h3>
@@ -171,20 +185,29 @@ used.</p>
   advance. On failure the records go back to the front of the buffer and the
   chunk number is reused.</li>
   <li><strong>Write-back, every 1 s or when over budget.</strong> Under the
-  mutex, snapshot the dirty items and the journal end S; flush the journal;
+  mutex, snapshot the dirty items and take the journal buffer, whose last
+  record is S; flush that chunk;
   write each item to its other slot; sync the meta tag; commit the
   superblock with W = S, the first live chunk, orphans and pending frees, to
   its other slot, and sync again. Only then delete the chunks whose records
   are all at or below S.</li>
-  <li><strong>fsync.</strong> <code>SyncTag</code> of the file's data tag
-  (returning any sticky write error), then wait until the journal is durable
-  through the inode's last record. <code>fsyncdir</code> does the same for
+  <li><strong>fsync.</strong> <code>SyncTag</code> of the data tag, unless a
+  sync that started after the file's last write already succeeded (concurrent
+  fsyncs share one sync); then report any sticky write error and wait until
+  the journal is durable through the inode's last record. The data tag is
+  shared, so a failed flush cannot be pinned on one file: the error goes to
+  every cached file with data written since the last successful sync, and
+  such files are not evicted until a sync covers them. <code>fsyncdir</code> does the same for
   the directory.</li>
-  <li><strong>close.</strong> Not a durability point. For a handle opened for
-  writing it reports a sticky data error or <code>ENOSPC</code>; over the shm
-  cache it also waits for the file's buffered pages to land.</li>
+  <li><strong>close.</strong> Not a durability point, and it does not wait
+  for buffered pages to land below the shm cache. For a handle opened for
+  writing it reports a data error known by then (<code>ENOSPC</code> for a
+  full store). A flush that fails after close returned is reported by the
+  next fsync, or by a later close of a file with unsynced data; a program
+  that never calls fsync may therefore not see it.</li>
   <li><strong>Frees.</strong> When an unlink's Freed record is durable, the
-  file's data tag is deleted; once W passes it, a reaper thread deletes the
+  file's pages (below max(size, stale-extent bound), or the listed extent
+  when that bound is unknown) are deleted, many files per batch; once W passes it, a reaper thread deletes the
   item blobs. Pending frees ride in the superblock, so a crash re-queues
   them, and deleting many files never slows an fsync.</li>
 </ol>
@@ -198,10 +221,19 @@ used.</p>
   stop was not clean.</li>
   <li>Re-queue pending frees; load the orphan list.</li>
   <li>Replay chunks from the first live one, skipping records at or below W.
-  The journal ends at the first torn, missing or out-of-sequence chunk; that
-  chunk and everything after it are deleted.</li>
-  <li>Free the orphans (no reference survives a remount), then flush
-  the journal.</li>
+  A torn last chunk is the normal trace of a kill: it was never synced, so it
+  is deleted. A missing, damaged or out-of-sequence chunk with others behind it
+  means durable records were lost: the mount fails with <code>EIO</code>, logs
+  which chunk, and keeps the journal. If the superblock records that the journal
+  was written with <code>fsync_mode: deferred</code>, whose syncs promise
+  nothing, the mount comes up with the records before the gap instead, logs the
+  first lost record, and keeps the later chunks as <code>lost.*</code> blobs in
+  the journal tag.</li>
+  <li>Free the orphans (no kernel reference survives a remount), sync the
+  data tag (pages a dead mount put and never synced), then flush the
+  journal.</li>
+  <li>A filesystem formatted with one data tag per file (before this layout)
+  is refused with <code>EPROTO</code>, unless it is <a href="#convert">converted</a>, which happens before the journal is replayed.</li>
 </ol>
 <p>Inodes loaded from a previous crash generation, and creates replayed
 after an unclean stop, get an unknown stale-extent bound, so the next growth
@@ -216,12 +248,22 @@ flushed can be lost, never half-applied: rename and exchange are one record,
 and item writes cannot tear. File data that was not fsynced is not
 journaled: after a crash it may be partly present, or a size may cover
 zeros, but it never exposes bytes from before a truncate.</p>
+<p>So a file that was rewritten in place and not fsynced can come back with
+some blocks new and others old, also if it had been closed: close doesn't
+wait for a sync, and an fsync of any other file may flush part of it. No
+block is older than the file's last fsync, and none holds another file's
+bytes. POSIX allows this. A program that needs the old or the new version
+and nothing in between writes a new file, fsyncs it and renames it over the
+old one.</p>
 
 <h2 id="namespace">Namespace</h2>
 <ul>
   <li><strong>Inode numbers</strong> come from <code>next_ino</code> in the
-  superblock, a durable ceiling: minting reserves 4096 more ids with a synced
-  superblock commit before handing any out. Ids are never reused, so the
+  superblock, a durable ceiling: ids are handed out only below it. The
+  durability loop raises it by 65536 with a synced superblock commit once
+  less than half a block is left, outside the namespace lock; a create
+  that finds the ceiling reached reserves synchronously. Ids are never
+  reused, so the
   FUSE generation is always 1; ids reserved but unused before a crash are
   skipped.</li>
   <li><strong>One node, one owner per name.</strong> Everything is in one
@@ -275,7 +317,41 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dt>stats_s</dt>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
   Default 0, off.</dd>
+  <dt>CLIO_SINGLE_FS_CONVERT</dt>
+  <dd>1 converts a store of the first single_fs builds at mount; see
+  <a href="#convert">below</a>. Default 0: the mount refuses such a
+  store.</dd>
 </dl>
+
+<h2 id="convert">Stores of the first single_fs builds</h2>
+<p>The first builds kept each file's data in a tag of its own
+(<code>&lt;name&gt;/d/&lt;inode&gt;</code>); now all files share one. No
+release contains the old layout, but builds from <code>main</code> between
+7 December 2026 and the change do. A mount refuses such a store and
+changes nothing. With <code>CLIO_SINGLE_FS_CONVERT=1</code> the mount
+converts it first:</p>
+<ul>
+  <li><strong>There is no way back.</strong> The old build can never use the
+  store again, and it doesn't notice: it takes the store for an empty one and
+  formats it, and all files are gone. Copy important files out with the old
+  build first.</li>
+  <li>A store that an old build has formatted over in this way is not
+  converted: data of the newer build is still in it and would show up in the
+  holes of new files.</li>
+  <li>Data moves about 32 MiB at a time: copy, sync, then delete the old
+  pages. That takes about 35 MiB of free space, not a second copy of the store.
+  With less, the conversion is refused before the first change. Only the
+  store's total free space is checked: if one tier has room and the others
+  don't, it can stop on an error later.</li>
+  <li>First it reads all data once, and doesn't start if any page can't be
+  read. If a page becomes unreadable after that, the conversion stops there
+  every time, and the store can't be mounted until that page can be read.</li>
+  <li>After a crash, or when it stops on another error, mount again with the setting
+  to go on. Until it is finished, a mount without the setting refuses the
+  store, and so do dev builds that don't know the conversion.</li>
+  <li>It needs the core's default <code>fsync_mode</code>; with
+  <code>deferred</code> no sync says that the copies are safe.</li>
+</ul>
 
 <h2>What is tested</h2>
 <ul>
@@ -302,6 +378,6 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   runtime.</li>
   <li>Device files, FIFOs and sockets cannot be created
   (<code>EPERM</code>).</li>
-  <li>Leaked data tags (a file whose free never ran) are not swept; the
-  recovery check that would find them is not called.</li>
+  <li>Leaked pages (a file whose free failed) are not swept; the recovery
+  check that would find them is not called.</li>
 </ul>

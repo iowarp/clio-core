@@ -231,11 +231,90 @@ class Runtime : public clio::run::Container {
   /** Add a member bdev (Method::kAddBdev). */
   clio::run::TaskResume AddBdev(clio::run::shared_ptr<AddBdevTask> &task);
 
+  /**
+   * AddBdev's data-member path: check and stamp the new member, then seat
+   * it (allocator and member slot together, under alloc_mu_) so concurrent
+   * allocations never see a column without its MemberAlloc.
+   * @param task the AddBdev task (pool, node, name of the new member)
+   */
+  clio::run::TaskResume AddDataMember(clio::run::shared_ptr<AddBdevTask> &task);
+
+  /** A data member AddBdev found failing (low TTL) and marked faulty: it is
+   *  rebuilt onto the new member once membership_mu_ is released. */
+  struct MigratePlan {
+    bool pending_ = false;            /**< a migration was chosen */
+    clio::run::PoolId failed_pool_id_;  /**< the failing member's pool */
+    bool is_data_ = true;             /**< failing member is a data member */
+    int idx_ = -1;                    /**< its column / parity row */
+  };
+
+  /**
+   * AddBdev with membership_mu_ held: add the member, or -- when an existing
+   * member is failing -- mark it faulty and plan its migration.
+   * @param task the AddBdev task
+   * @param plan receives a migration to run after the lock is released
+   */
+  clio::run::TaskResume AddBdevLocked(clio::run::shared_ptr<AddBdevTask> &task,
+                                      MigratePlan &plan);
+
+  /**
+   * AddBdev's parity-member path (membership_mu_ held): size and seat the
+   * new parity row under alloc_mu_, re-dirty every written slot, stamp it.
+   * @param task the AddBdev task (pool, node, name of the new member)
+   */
+  clio::run::TaskResume AddParityMember(
+      clio::run::shared_ptr<AddBdevTask> &task);
+
+  /**
+   * Rebuild a failing member onto AddBdev's new member, through a
+   * RecoverBdev task (which takes membership_mu_ itself).
+   * @param task the AddBdev task (the new member)
+   * @param plan the migration AddBdevLocked chose
+   */
+  clio::run::TaskResume MigrateToNewMember(
+      clio::run::shared_ptr<AddBdevTask> &task, const MigratePlan &plan);
+
   /** Remove a member bdev (Method::kRemoveBdev). */
   clio::run::TaskResume RemoveBdev(clio::run::shared_ptr<RemoveBdevTask> &task);
 
   /** Recover a failed member bdev (Method::kRecoverBdev). */
   clio::run::TaskResume RecoverBdev(clio::run::shared_ptr<RecoverBdevTask> &task);
+
+  /**
+   * RecoverBdev with membership_mu_ held: seat the replacement and rebuild
+   * the member onto it.
+   * @param task the RecoverBdev task
+   */
+  clio::run::TaskResume RecoverBdevLocked(
+      clio::run::shared_ptr<RecoverBdevTask> &task);
+
+  /**
+   * Re-seat a member on its replacement disk (membership_mu_ held): mark it
+   * non-active and recovering, then swap its client, identity and capacity
+   * under alloc_mu_ (identity also under member_log_mu_).
+   * @param is_data true for a data member, false for a parity member
+   * @param idx its column / parity row
+   * @param task the RecoverBdev task (replacement pool, name, node)
+   * @param new_slots chunk slots the replacement holds
+   */
+  void ReseatOnReplacement(bool is_data, int idx, const RecoverBdevTask &task,
+                           clio::run::u64 new_slots);
+
+  /**
+   * Take membership_mu_, yielding the task (never blocking the worker)
+   * until it is free: membership changes hold it across co_awaits.
+   */
+  clio::run::TaskResume LockMembership();
+
+  /** Release membership_mu_. */
+  void UnlockMembership() { membership_mu_.Unlock(); }
+
+  /** Drop the client AddDataMember appended for a member it then refused
+   *  (membership_mu_ held, so it is still the last one). */
+  void DropUnseatedDataClient() {
+    std::lock_guard<std::mutex> g(alloc_mu_);
+    data_clients_.pop_back();
+  }
 
   /** Build/raise parity for dirty slots (Method::kBuildParity). */
   clio::run::TaskResume BuildParity(clio::run::shared_ptr<BuildParityTask> &task);
@@ -252,6 +331,12 @@ class Runtime : public clio::run::Container {
    *        whose members are all active could not be encoded
    */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
+
+  /**
+   * List the blocks a container holds (Method::kListHeld).
+   * @param task names the container; receives its blocks
+   */
+  clio::run::TaskResume ListHeld(clio::run::shared_ptr<ListHeldTask> &task);
 
   /** Monitor container state (Method::kMonitor). */
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);
@@ -560,6 +645,31 @@ class Runtime : public clio::run::Container {
   // Empty path => disabled (every API is a no-op).
   static constexpr clio::run::u32 kAllocGroup = 0;
   clio::run::bdev::AllocatorLog alloc_log_;
+  /** Bytes held (FreeMode::kHold); kept here so it works without a log. */
+  std::atomic<clio::run::u64> held_bytes_{0};
+
+  /**
+   * Mark blocks as dropped but not reusable yet (#1605).
+   * @param blocks allocated blocks
+   * @param owner whose metadata log must be durable before they are freed
+   */
+  void HoldBlocks(const clio::run::priv::vector<Block> &blocks,
+                  const clio::run::bdev::HoldOwner &owner);
+
+  /**
+   * Restart: recovered blobs use these blocks. Drop their hold, and allocate
+   * those whose allocation record was lost.
+   * @param blocks blocks in use
+   */
+  void AdoptBlocks(const clio::run::priv::vector<Block> &blocks);
+
+  /**
+   * Enter a block in its member's slot tables as live.
+   * @param offset logical (banded) offset
+   * @param size block size
+   * @return false if no such member exists
+   */
+  bool SeatLiveBlock(clio::run::u64 offset, clio::run::u64 size);
 
   //==========================================================================
   // Crash Consistency Intent Logging (issue #1121). Intent records track
@@ -706,9 +816,16 @@ class Runtime : public clio::run::Container {
   /** Return code of an operation sent to a passive (non-home) container of
    *  a distributed array. */
   static constexpr clio::run::u32 kNotHomeRc = 40;
+  /** Return code: a member, or the allocator log, was written by a newer
+   *  build. Nothing was changed. */
+  static constexpr clio::run::u32 kNewerFormatRc = 41;
+  /** Array id ReadSuperblock reports for a newer build's member. */
+  static constexpr clio::run::u64 kNewerArrayId = ~0ULL;
   bool distributed_ = false;  // CreateParams::distributed_
   bool is_home_ = true;       // distributed: this node runs the array
-  clio::run::u32 parity_level_;           // Parity members added so far (m)
+  // Parity members added so far (m). Atomic: encoders on other workers read
+  // it while AddBdev raises it (after seating the row it exposes).
+  std::atomic<clio::run::u32> parity_level_;
   clio::run::u32 reattached_members_;     // Members recognized as ours at Create
 
   //==========================================================================
@@ -759,11 +876,21 @@ class Runtime : public clio::run::Container {
   // read data_alloc_ (StripeMembers, ForgetSlotIfEmpty) require the caller to
   // hold alloc_mu_ and must not re-acquire it.
   //
-  // The membership-change paths (AddBdev / RemoveBdev / RecoverBdev)
-  // push_back/pop_back on the member vectors across co_awaits without this
+  // The membership-change paths (AddBdev / RemoveBdev / RecoverBdev) make
+  // every change to the member, client and allocator vectors under this
   // lock; the vectors reserve kMaxMembers at Create, so those appends never
   // reallocate under a concurrent data-plane task.
   mutable std::mutex alloc_mu_;
+
+  // Serializes AddBdev / RemoveBdev / RecoverBdev against each other (#1537):
+  // they read the member vectors, co_await member I/O, then change them, and
+  // two interleaved would seat a column at the same index or pop each
+  // other's client. Held across co_awaits, so it is only ever taken with
+  // TryLock + yield (LockMembership), never by blocking the worker. Lock
+  // order: membership_mu_ -> alloc_mu_ -> slot_mu_.
+  clio::run::CoMutex membership_mu_;
+  /** LockMembership's poll interval while another change holds the lock. */
+  static constexpr double kMembershipPollUs = 1000.0;
 
   // Stripes held by an in-flight Write/encode (#1121), guarded by slot_mu_.
   // A writer takes ALL of its stripes at once or none (TryLockStripes), so
@@ -885,6 +1012,9 @@ class Runtime : public clio::run::Container {
    * @param remaining receives free usable bytes
    */
   void ArrayCapacity(clio::run::u64 *total, clio::run::u64 *remaining);
+  /** ArrayCapacity for callers that hold alloc_mu_. */
+  void ArrayCapacityLocked(clio::run::u64 *total,
+                           clio::run::u64 *remaining) const;
 
   /** StripeHasDownMember for callers that do not hold alloc_mu_. */
   bool StripeHasDownMemberLocked(clio::run::u64 s) const {
@@ -1016,6 +1146,18 @@ class Runtime : public clio::run::Container {
   }
 
   /**
+   * Test-only delay: while $CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS is set, a
+   * write sleeps this long after its intent is durable and before it takes
+   * its stripe locks -- stretching the window in which a rebuild can pass
+   * the write's stripes before the write lands on them.
+   * @return the delay in ms (0 when unset)
+   */
+  static double TestPreLockDelayMs() {
+    const char *e = std::getenv("CLIO_SAFE_BDEV_TEST_PRELOCK_DELAY_MS");
+    return e != nullptr ? std::strtod(e, nullptr) : 0.0;
+  }
+
+  /**
    * Take every stripe in `slots`, yielding the worker until none is held.
    * @param slots the stripes
    */
@@ -1143,6 +1285,35 @@ class Runtime : public clio::run::Container {
   clio::run::TaskResume ReadSuperblock(bool is_parity, size_t idx,
                                  MemberSuperblock &sb,
                                  bool &present, bool &ok);
+
+  /**
+   * WriteSuperblock for a member that is not (yet) in the member vectors:
+   * AddBdev stamps a new data member before it becomes visible to the
+   * allocator and the I/O paths.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param m the member's slot (role and index are stamped)
+   * @param idx the member's position in its vector once seated
+   * @param ok receives true when the stamp landed whole
+   */
+  clio::run::TaskResume WriteSuperblockVia(clio::run::bdev::Client client,
+                                           clio::run::PoolQuery q,
+                                           MemberSlot m, size_t idx, bool &ok);
+
+  /**
+   * ReadSuperblock for a member that is not (yet) in the member vectors.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param sb receives the superblock read
+   * @param present receives whether it is a valid superblock; true with
+   *        array id kNewerArrayId, which no array has, if a newer build
+   *        wrote it
+   * @param ok receives true when the read succeeded
+   */
+  clio::run::TaskResume ReadSuperblockVia(clio::run::bdev::Client client,
+                                          clio::run::PoolQuery q,
+                                          MemberSuperblock &sb, bool &present,
+                                          bool &ok);
 
   //==========================================================================
   // Durable member manifest (membership + recovery state persistence).
@@ -1552,6 +1723,27 @@ class Runtime : public clio::run::Container {
   std::vector<DataSeatSpec> BuildDataMemberPlan(
       const CreateParams &params,
       const std::vector<MemberManifestEntry> &manifest) const;
+  /**
+   * Whether a newer build wrote a member's superblock; logs it. A damaged,
+   * blank or unreadable one does not count.
+   * @param client the member's bdev client
+   * @param q route to the member
+   * @param name the member's name, for the message
+   * @param newer receives the answer
+   */
+  clio::run::TaskResume CheckNotNewer(clio::run::bdev::Client client,
+                                      clio::run::PoolQuery q, std::string name,
+                                      bool &newer);
+  /**
+   * CheckNotNewer for every member Create is about to use.
+   * @param params Create parameters (configured parity members)
+   * @param plan the data columns
+   * @param parity the manifest's parity members (may be empty)
+   * @param newer receives true if a newer build wrote one of them
+   */
+  clio::run::TaskResume CheckNoNewerMember(
+      const CreateParams &params, const std::vector<DataSeatSpec> &plan,
+      const std::vector<MemberManifestEntry> &parity, bool &newer);
   /**
    * Seat data column `col`: size its allocator from the member, then
    * stamp (fresh) or re-attach (ours) its superblock; refuse a foreign one.

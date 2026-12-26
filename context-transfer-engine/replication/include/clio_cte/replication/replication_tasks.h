@@ -12,6 +12,7 @@
 #include <clio_runtime/admin/admin_tasks.h>
 #include <clio_cte/core/core_tasks.h>
 #include <clio_cte/replication/autogen/replication_methods.h>
+#include <clio_cte/replication/change_id.h>
 
 #include <string>
 
@@ -232,29 +233,101 @@ using MonitorTask = clio::run::admin::MonitorTask;
 /** A restarted owner asks a successor to hand back what it changed. */
 struct HandoffPullTask : public clio::run::Task {
   IN clio::run::u32 owner_;   ///< the returning owner container
+  IN clio::run::u32 list_only_;  ///< 1: only say what is owed, push nothing
   OUT clio::run::u32 pushed_; ///< blobs handed back
+  OUT clio::run::priv::string owed_;  ///< OwedList::Encode, still to push
 
-  HandoffPullTask() : clio::run::Task(), owner_(0), pushed_(0) {}
+  HandoffPullTask()
+      : clio::run::Task(), owner_(0), list_only_(0), pushed_(0),
+        owed_(CTP_MALLOC) {}
   explicit HandoffPullTask(const clio::run::TaskId &task_id,
                            const clio::run::PoolId &pool_id,
                            const clio::run::PoolQuery &pool_query,
-                           clio::run::u32 owner)
+                           clio::run::u32 owner, bool list_only = false)
       : clio::run::Task(task_id, pool_id, pool_query, Method::kHandoffPull),
-        owner_(owner), pushed_(0) {}
+        owner_(owner), list_only_(list_only ? 1 : 0), pushed_(0),
+        owed_(CTP_MALLOC) {}
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(owner_);
+    Task::SerializeIn(ar); ar(owner_, list_only_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
-    Task::SerializeOut(ar); ar(pushed_);
+    Task::SerializeOut(ar); ar(pushed_, owed_);
   }
   /** OUT fields only. */
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &o) {
     Task::AggregateOut(o);
-    pushed_ = o.template Cast<HandoffPullTask>()->pushed_;
+    auto t = o.template Cast<HandoffPullTask>();
+    pushed_ = t->pushed_; owed_ = t->owed_;
   }
   void Copy(const ctp::ipc::FullPtr<HandoffPullTask> &o) {
     Task::Copy(o.template Cast<clio::run::Task>());
-    owner_ = o->owner_; pushed_ = o->pushed_;
+    owner_ = o->owner_; list_only_ = o->list_only_; pushed_ = o->pushed_;
+    owed_ = o->owed_;
+  }
+};
+
+/**
+ * A stand-in hands one change back to the blob's owner (#1592). It is a put
+ * task with the change's id and age, so the owner applies it through its own
+ * write path. A node from before change ids does not know this method: the
+ * change then stays in the stand-in's log.
+ */
+struct HandoffPushTask : public clio::cte::core::PutBlobTask {
+  enum Op : clio::run::u32 {
+    kWrite = 0,     ///< offset_, size_ and blob_data_
+    kDelete = 1,    ///< the blob is gone
+    kTruncate = 2,  ///< ends a hand-back: the blob is new_size_ long
+  };
+  /** Version of this message. Read first: of a message of another version
+   *  nothing more is read, and it is refused. */
+  static constexpr clio::run::u32 kFormat = 1;
+  IN clio::run::u32 format_;
+  /** The byte ranges written on the stand-in and when (PutRanges, see
+   *  change_id.h); empty: unknown, the push counts for the whole blob. */
+  IN clio::run::priv::string ranges_;
+  IN clio::run::u32 op_;
+  IN clio::run::u64 new_size_;      ///< kTruncate
+  IN clio::run::u64 change_boot_;   ///< ChangeId::boot_
+  IN clio::run::u64 change_seq_;    ///< ChangeId::seq_
+  IN clio::run::u64 age_plus_one_;  ///< as OwedList::Blob::age_plus_one_
+
+  HandoffPushTask()
+      : PutBlobTask(), format_(kFormat), ranges_(CTP_MALLOC), op_(kWrite), new_size_(0), change_boot_(0),
+        change_seq_(0), age_plus_one_(0) {}
+  explicit HandoffPushTask(const clio::run::TaskId &task_id,
+                           const clio::run::PoolId &pool_id,
+                           const clio::run::PoolQuery &pool_query,
+                           const TagId &tag, const std::string &name, Op op,
+                           clio::run::u64 offset, clio::run::u64 size,
+                           ctp::ipc::ShmPtr<> data, float score,
+                           const ChangeId &id, clio::run::u64 age_plus_one)
+      : PutBlobTask(task_id, pool_id, pool_query, tag, name,
+                    op == kTruncate ? 0 : offset, op == kTruncate ? 0 : size,
+                    data, score, Context(), 0u),
+        format_(kFormat), ranges_(CTP_MALLOC), op_(op), new_size_(size),
+        change_boot_(id.boot_),
+        change_seq_(id.seq_), age_plus_one_(age_plus_one) {
+    method_ = Method::kHandoffPush;
+  }
+  ChangeId Id() const { return ChangeId{change_boot_, change_seq_}; }
+  template <typename Ar> void SerializeIn(Ar &ar) {
+    Task::SerializeIn(ar);
+    ar(format_);
+    if (format_ != kFormat) return;
+    ar(tag_id_, blob_name_, offset_, size_, blob_data_, score_, op_,
+       new_size_, change_boot_, change_seq_, age_plus_one_, ranges_);
+    if (size_ != 0) ar.bulk(blob_data_, size_, BULK_XFER);
+  }
+  template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
+  /** No OUT fields beyond the base. */
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &o) {
+    Task::AggregateOut(o);
+  }
+  void Copy(const ctp::ipc::FullPtr<HandoffPushTask> &o) {
+    PutBlobTask::Copy(o.template Cast<clio::cte::core::PutBlobTask>());
+    format_ = o->format_; ranges_ = o->ranges_;
+    op_ = o->op_; new_size_ = o->new_size_; change_boot_ = o->change_boot_;
+    change_seq_ = o->change_seq_; age_plus_one_ = o->age_plus_one_;
   }
 };
 

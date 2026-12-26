@@ -33,6 +33,7 @@
 #include <clio_cte/core/record_log.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -43,8 +44,18 @@
 #endif
 
 #include <filesystem>
+#include <fstream>
 
 namespace clio::cte::core {
+
+std::string CurrentBootId() {
+  const char *forced = std::getenv("CLIO_TEST_BOOT_ID");
+  if (forced != nullptr && forced[0] != '\0') return forced;
+  std::ifstream in("/proc/sys/kernel/random/boot_id");
+  std::string id;
+  std::getline(in, id);
+  return id;
+}
 
 namespace {
 constexpr clio::run::u32 kRecMagic = 0xC1F5E6A1u;
@@ -199,14 +210,43 @@ RecordLog::~RecordLog() {
   if (fd_ >= 0) FileClose(fd_);
 }
 
-bool RecordLog::Open(const std::string &path) {
+clio::run::u32 RecordLog::FileVersion() {
+  char rec[kRecHeader + 4 + kRecTrailer];
+  size_t got = 0;
+  if (!FileRewind(fd_)) return 1;
+  while (got < sizeof(rec)) {
+    const long long r = FileRead(fd_, rec + got, sizeof(rec) - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return 1;
+    got += static_cast<size_t>(r);
+  }
+  clio::run::u32 version = 0;
+  std::memcpy(&version, rec + kRecHeader, 4);
+  std::string want;
+  Frame(kFormatRecord, std::string(rec + kRecHeader, 4), &want);
+  return want == std::string(rec, sizeof(rec)) ? version : 1;
+}
+
+bool RecordLog::Open(const std::string &path, bool discard) {
   std::lock_guard<std::mutex> g(mu_);
+  newer_ = false;
   path_ = path;
   std::error_code ec;
   std::filesystem::path parent = std::filesystem::path(path).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+  const bool is_new = !std::filesystem::exists(path, ec);
   fd_ = FileOpen(path, O_RDWR | O_CREAT | O_APPEND);
+  if (is_new && fd_ >= 0) SyncParentDir(path);  // the name, for a power loss
   since_compact_ = 0;
+  const clio::run::u32 version = fd_ >= 0 && !discard ? FileVersion() : 1;
+  if (version > kFormatVersion) {
+    HLOG(kError, "record log: {} was written by a newer build (version {}, "
+         "this build reads up to {}). It is left as it is: start the build "
+         "that wrote it", path_, version, kFormatVersion);
+    newer_ = true;
+    FileClose(fd_);
+    fd_ = -1;
+  }
   return fd_ >= 0;
 }
 
@@ -242,8 +282,8 @@ size_t RecordLog::Replay(
     const char *body = all.data() + off + 8;  // type byte + payload
     std::memcpy(&sum, body + 1 + len, 4);
     if (Fnv1a(body, 1 + len) != sum) break;
-    fn(static_cast<clio::run::u32>(static_cast<unsigned char>(body[0])),
-       std::string(body + 1, len));
+    const clio::run::u32 type = static_cast<unsigned char>(body[0]);
+    if (type != kFormatRecord) fn(type, std::string(body + 1, len));
     off += kRecHeader + len + kRecTrailer;
     ++n;
   }
@@ -276,6 +316,20 @@ bool RecordLog::Append(clio::run::u32 type, const std::string &payload) {
   return true;
 }
 
+/**
+ * Test hook: with CLIO_TEST_RECORD_LOG_SYNCED set, `<path>.synced` holds the
+ * size a log had when it was last synced. A test that simulates a power loss
+ * cuts the log back to it. Unset: one cached getenv.
+ * @param path the log, just synced (its mutex held)
+ */
+static void TestNoteSynced(const std::string &path) {
+  static const bool on = std::getenv("CLIO_TEST_RECORD_LOG_SYNCED") != nullptr;
+  if (!on) return;
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (!ec) std::ofstream(path + ".synced") << size << "\n";
+}
+
 bool RecordLog::Sync() {
   std::lock_guard<std::mutex> g(mu_);
   if (fd_ < 0) return true;
@@ -286,6 +340,7 @@ bool RecordLog::Sync() {
     return false;
   }
   unsynced_ = false;
+  TestNoteSynced(path_);
   return true;
 }
 
@@ -328,6 +383,7 @@ bool RecordLog::Rewrite(
   // loss brings back the old file, and records appended to the new one
   // (fsynced or not) are gone with it.
   SyncParentDir(path_);
+  TestNoteSynced(path_);
   int nfd = FileOpen(path_, O_RDWR | O_APPEND);
   if (nfd < 0) return false;
   if (fd_ >= 0) FileClose(fd_);

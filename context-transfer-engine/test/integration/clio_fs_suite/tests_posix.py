@@ -625,14 +625,19 @@ def t_readdir_mut(ctx):
   """Names that exist for the whole scan must appear exactly once."""
   d = ctx.p('d')
   ctx.ok(0, 'mkdir', path=d)
-  ctx.ok(0, 'create_many', dirpath=d, prefix='keep', count=500)
+
+  def many(op, prefix, count):
+    r = ctx.ok(0, op, dirpath=d, prefix=prefix, count=count)
+    ctx.check(not r['fails'], f'{op} {prefix}: {r["fails"][:3]}')
+
+  many('create_many', 'keep', 500)
   for rnd in range(5):
-    ctx.ok(0, 'create_many', dirpath=d, prefix=f'churn{rnd}_', count=100)
+    many('create_many', f'churn{rnd}_', 100)
     names = ctx.ok(0, 'listdir', path=d)
     keep = [x for x in names if x.startswith('keep')]
     ctx.check(len(keep) == 500 and len(set(keep)) == 500,
               f'round {rnd}: {len(keep)} keep entries')
-    ctx.ok(0, 'unlink_many', dirpath=d, prefix=f'churn{rnd}_', count=100)
+    many('unlink_many', f'churn{rnd}_', 100)
 
 
 @test('unlinked_open_file', 'posix', max_nodes=1)

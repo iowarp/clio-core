@@ -175,6 +175,37 @@ TEST_CASE("TagXattr - create replace must-exist flags", "[cte][tag_xattr]") {
           clio::cte::core::kTagXattrMissingRc);
 }
 
+TEST_CASE("TagXattr - a new tag's first key", "[cte][tag_xattr]") {
+  // kTagXattrNewTag refuses a tag that has any key or any blob (#1727).
+  Fixture();
+  const clio::run::u32 kNew = clio::cte::core::kTagXattrNewTag;
+  const clio::run::u32 kTaken = clio::cte::core::kTagXattrExistsRc;
+  const TagId tag{7001, 5};
+  REQUIRE(Set(tag, "inode", "first", kNew) == 0);
+  REQUIRE(Set(tag, "inode", "second", kNew) == kTaken);
+  REQUIRE(Set(tag, "other", "second", kNew) == kTaken);
+  std::string v;
+  REQUIRE(Get(tag, "inode", &v));
+  REQUIRE(v == "first");
+  REQUIRE_FALSE(Get(tag, "other", &v));
+  REQUIRE(Del(tag, "") == 0);
+  REQUIRE(Set(tag, "inode", "third", kNew) == 0);
+
+  auto *cte = CLIO_CTE_CLIENT;
+  auto made = cte->AsyncGetOrCreateTag("tag_with_pages");
+  made.Wait();
+  const TagId used = made->tag_id_;
+  const std::string page(4096, 'p');
+  auto put = cte->AsyncPutBlob(used, "0", 0, page.size(), page.data());
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  REQUIRE(Set(used, "inode", "x", kNew) == kTaken);
+  auto del = cte->AsyncDelBlob(used, "0");
+  del.Wait();
+  REQUIRE(del->GetReturnCode() == 0);
+  REQUIRE(Set(used, "inode", "x", kNew) == 0);
+}
+
 TEST_CASE("TagXattr - binary values and limits", "[cte][tag_xattr]") {
   Fixture();
   const TagId tag{7001, 3};
@@ -247,6 +278,33 @@ TEST_CASE("TagXattr - deleting the tag drops its section", "[cte][tag_xattr]") {
   REQUIRE(d->GetReturnCode() == 0);
   std::string v;
   REQUIRE_FALSE(Get(tag, "x", &v));
+}
+
+TEST_CASE("TagXattr - the mark of a deleted tag stays", "[cte][tag_xattr]") {
+  Fixture();
+  auto *cte = CLIO_CTE_CLIENT;
+  auto t = cte->AsyncGetOrCreateTag("tag_xattr_gone");
+  t.Wait();
+  REQUIRE(t->GetReturnCode() == 0);
+  const TagId tag = t->tag_id_;
+  auto size_rc = [&] {
+    auto s = cte->AsyncGetBlobSize(tag, "0");
+    s.Wait();
+    return static_cast<clio::run::u32>(s->GetReturnCode());
+  };
+  REQUIRE(size_rc() == 1);  // no such blob
+  REQUIRE(Set(tag, "x", "1") == 0);
+  REQUIRE(Set(tag, clio::cte::core::kTagGoneKey, "birth") == 0);
+  auto d = cte->AsyncDelTag(tag);
+  d.Wait();
+  REQUIRE(d->GetReturnCode() == 0);
+  std::string v;
+  REQUIRE_FALSE(Get(tag, "x", &v));
+  REQUIRE(Get(tag, clio::cte::core::kTagGoneKey, &v));
+  REQUIRE(v == "birth");
+  REQUIRE(size_rc() == clio::cte::core::kBlobGoneRc);
+  REQUIRE(Del(tag, clio::cte::core::kTagGoneKey) == 0);
+  REQUIRE(size_rc() == 1);
 }
 
 namespace {

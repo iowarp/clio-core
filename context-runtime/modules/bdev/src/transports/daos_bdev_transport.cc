@@ -206,6 +206,7 @@ bool DaosBdevTransport::OpenAllocLog(const CreateParams &params) {
     HLOG(kInfo, "DAOS bdev '{}': recovered {} live blocks from {}; {} bytes "
          "free", name_, live.size(), path, allocator_.GetRemainingSize());
   }
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
   // Start from a compact log so it tracks the live set, not history.
   alloc_log_.Compact();
   sync_stop_ = false;
@@ -248,6 +249,47 @@ void DaosBdevTransport::LogBlocks(const std::vector<Block> &blocks,
   alloc_log_.Append();
 }
 
+void DaosBdevTransport::HoldBlocks(const std::vector<Block>& blocks,
+                                 const HoldOwner& owner) {
+  BdevTransport::HoldBlocks(blocks, owner);
+  if (!has_alloc_log_) return;
+  for (const Block& b : blocks) {
+    alloc_log_.LogPendingFree(/*group_id=*/0, b.offset_, b.size_,
+                              b.block_type_, owner);
+  }
+  alloc_log_.Append();
+}
+
+void DaosBdevTransport::AdoptBlocks(const std::vector<Block>& blocks) {
+  if (!has_alloc_log_) return;
+  clio::run::u64 lost = 0;
+  for (const Block& b : blocks) {
+    if (alloc_log_.LogInUse(/*group_id=*/0, b.offset_, b.size_,
+                            b.block_type_)) {
+      ++lost;
+    }
+  }
+  alloc_log_.Append();
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
+  if (lost == 0) return;
+  HLOG(kWarning, "bdev {}: {} block(s) of recovered blobs had lost their "
+       "allocation record; allocated again", name_, lost);
+  std::vector<std::pair<clio::run::u64, clio::run::u64>> ext;
+  for (const LiveBlock& b : alloc_log_.live(/*group_id=*/0)) {
+    ext.emplace_back(b.offset, b.size);
+  }
+  allocator_.RebuildFromLive(ext);
+}
+
+std::vector<Block> DaosBdevTransport::HeldBlocks(const HoldOwner& owner) {
+  std::vector<Block> out;
+  if (!has_alloc_log_) return out;
+  for (const LiveBlock& b : alloc_log_.held(/*group_id=*/0, owner)) {
+    out.emplace_back(b.offset, b.size, b.block_type);
+  }
+  return out;
+}
+
 void DaosBdevTransport::FlushAllocLog() {
   if (!has_alloc_log_) return;
   alloc_log_.SyncAppended();
@@ -282,8 +324,9 @@ void DaosBdevTransport::Destroy() {
 }
 
 bool DaosBdevTransport::AllocateBlocks(size_t size, int worker_id,
-                                       std::vector<Block> &blocks) {
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+                                       std::vector<Block> &blocks,
+    clio::run::u64 leave_free) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   // Logged BEFORE the caller can write into or reference the blocks. Nothing

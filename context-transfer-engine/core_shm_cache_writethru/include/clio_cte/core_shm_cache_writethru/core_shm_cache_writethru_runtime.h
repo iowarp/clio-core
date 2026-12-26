@@ -48,6 +48,7 @@
 
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
@@ -152,6 +153,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * node through a down home. Runs at the top of every flusher tick.
    */
   void SyncDeadHomes();
+  /** @return the homes that a pool below says may refuse a write after it was
+   *          acknowledged (Container::UnsureContainers) */
+  clio::run::u64 UnsureHomes();
   /** LastLivenessChangeNs() when SyncDeadHomes last published. */
   clio::run::u64 seen_liveness_ns_ = 0;
   /** SyncDeadHomes published at least once (the first tick always does). */
@@ -500,6 +504,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * first N popped ranges have landed" (the SyncTag barrier depends on it).
    */
   clio::run::TaskResume LandOldest();
+  /** Test hook: wait while the file CLIO_TEST_HOLD_SHM_LAND_FILE names exists,
+   *  as if the drive had stopped answering with batches in flight. */
+  clio::run::TaskResume TestHoldLand();
   /** True when a record of `recs` names a slot an in-flight batch carries. */
   bool ConflictsInflight(const std::vector<FlushRecord> &recs) const;
   /** Descriptors of one home group. */
@@ -695,7 +702,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::cte::core::wtc::Locator *locator_ = nullptr;
   /** Blocks leased from the data_pool RAM bdev (returned at Destroy). */
   std::vector<clio::run::bdev::Block> leased_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
+  clio::cte::core::SharedClient next_client_;
   /** Batches staged or in flight (the chain-read fence reads it as "a
    *  flush is landing"); incremented before a batch checks for readers. */
   std::atomic<int> flush_active_{0};
@@ -725,6 +732,18 @@ class Runtime : public clio::cte::core::CoreInterposer {
                        const std::set<clio::run::u32> &failed);
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
+  /** @return an id for a failed flush: no other failure of any node has it,
+   *  nor one of this node before a restart */
+  clio::run::u64 NextFailureId();
+  /**
+   * The failed flush of a tag that a sync has to report. A caller that keeps
+   * track itself (kSyncKnowsFailures) gets one it doesn't know, which stays
+   * recorded; for any other the record is taken.
+   * @param task the sync; failures_ receives the id
+   * @return the flush's rc, or 0
+   */
+  clio::run::u32 TagErrorFor(clio::cte::core::SyncTagTask *task);
+  std::atomic<clio::run::u64> last_failure_us_{0};  ///< NextFailureId()
   std::unordered_map<std::string, int> blob_reads_;   ///< chain reads per blob
   /** Blobs with a FillOnce fetch in flight (guarded by fence_mu_). */
   std::unordered_set<std::string> fills_inflight_;

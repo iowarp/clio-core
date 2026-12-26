@@ -1,0 +1,78 @@
+name: vcpkg packages (Windows)
+description: >-
+  Install the packages of installers/vcpkg into build/vcpkg_installed before
+  CMake runs, from a cache where possible. CMake's own vcpkg run then finds
+  them installed and downloads nothing.
+
+# One file answered with 503 for a few seconds turned whole Windows runs red:
+# vcpkg tries a download three times, but without a pause. Here the install is
+# repeated with growing pauses, and packages that are already built come from
+# the cache and need no download at all. Without a cache everything is
+# downloaded and built, as before.
+
+inputs:
+  image:
+    description: Runner image. Each has its own compiler, so its own packages.
+    required: true
+  triplet:
+    description: vcpkg triplet
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # vcpkg finds a package by the hash of all that went into it, so an old
+    # cache costs a rebuild, never a wrong package. The ports come from vcpkg's
+    # current master (git pull), so the cache is renewed every week.
+    - name: Cache folder and key
+      id: key
+      shell: pwsh
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'vcpkg-bincache'
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        "VCPKG_BINARY_SOURCES=clear;files,$dir,readwrite" >> $env:GITHUB_ENV
+        "dir=$dir" >> $env:GITHUB_OUTPUT
+        "week=$(Get-Date -UFormat '%G-%V')" >> $env:GITHUB_OUTPUT
+
+    - name: Restore vcpkg packages
+      id: cache
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.key.outputs.dir }}
+        key: vcpkg-ci-${{ inputs.image }}-${{ inputs.triplet }}-${{ steps.key.outputs.week }}-${{ hashFiles('installers/vcpkg/**') }}
+        restore-keys: vcpkg-ci-${{ inputs.image }}-${{ inputs.triplet }}-
+
+    # Relative paths on purpose: PowerShell would split an argument that starts
+    # with a dash and has a colon in it, such as --x-install-root=D:\...
+    - name: Install vcpkg packages
+      shell: pwsh
+      run: |
+        pwsh CI/Retry.ps1 -Attempts 5 -DelaySeconds 30 `
+          "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install `
+          --triplet ${{ inputs.triplet }} `
+          --x-manifest-root=installers/vcpkg `
+          --overlay-ports=installers/vcpkg/overlay-ports `
+          --x-install-root=build/vcpkg_installed
+        exit $LASTEXITCODE
+
+    # Packages nobody has rebuilt for a month go, so that the cache can't grow
+    # with every new port version.
+    - name: Drop old packages
+      if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      shell: pwsh
+      run: |
+        $files = Get-ChildItem '${{ steps.key.outputs.dir }}' -Recurse -File
+        $files | Where-Object LastWriteTime -lt (Get-Date).AddDays(-30) | Remove-Item
+        $mb = ($files | Where-Object { Test-Path $_ } | Measure-Object Length -Sum).Sum / 1MB
+        Write-Host ("vcpkg package cache: {0:N0} MB" -f $mb)
+
+    # Saved before the build, so that a failing build keeps it too. Not on pull
+    # requests: nothing but the same pull request could read that cache.
+    - name: Save vcpkg packages
+      if: steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.key.outputs.dir }}
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -812,6 +812,10 @@ clio::run::TaskResume Runtime::ClientConnect(clio::run::shared_ptr<ClientConnect
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
   task->response_ = 0;
   task->server_generation_ = CLIO_IPC->GetServerGeneration();
+  if (task->shm_ring_id_ != 0) {
+    clio::run::IpcManager *ipc = CLIO_IPC;
+    ipc->ForgetStaleClientRing(task->client_pid_, task->shm_ring_id_);
+  }
   task->server_pid_ = static_cast<int32_t>(getpid());
   task->worker_queues_off_ = CLIO_IPC->GetWorkerQueuesOffset();
   // issue #807: tell the client how many inbound SHM rings to shard across.
@@ -1418,6 +1422,7 @@ clio::run::TaskResume Runtime::AnnounceShutdown(
 
   // Mark the node as dead immediately — skips the SWIM detection delay
   ipc_manager->SetDead(dead_node_id);
+  ipc_manager->AllowStandIn(dead_node_id);  // it said so itself: no votes
 
   // If we are the new leader, trigger recovery for the departing node
   if (ipc_manager->IsLeader()) {
@@ -2041,6 +2046,7 @@ clio::run::TaskResume Runtime::QueryTaskProgress(
     // alone made healthy majority nodes drop and reload home directory
     // blocks, and the reload lost recent entries (safe_partition_during_
     // writes). A sender-side majority check raced the heal.
+    CLIO_IPC->NoteRejoinNotice();
     const auto now = std::chrono::steady_clock::now();
     const clio::run::u64 sender = task->pool_query_.GetReturnNode();
     std::lock_guard<std::mutex> g(held_dead_mu_);
@@ -2091,12 +2097,38 @@ void Runtime::NoteProbeFailure(clio::run::u64 node_id) {
          node_id, failures, kProbeFailuresToDeclareDead);
     return;
   }
+  if (!ipc_manager->TakeoverSettled(node_id)) {
+    awaiting_votes_.insert(node_id);  // JudgeAwaitingVotes declares it
+    return;
+  }
   HLOG(kError,
        "[TaskProgress] node {} failed {} consecutive liveness probes; marking "
        "it dead so the tasks waiting on it can fail",
        node_id, failures);
   probe_failures_.erase(node_id);
   ipc_manager->SetDead(node_id);
+}
+
+void Runtime::JudgeAwaitingVotes() {
+  auto *ipc_manager = CLIO_IPC;
+  for (auto it = awaiting_votes_.begin(); it != awaiting_votes_.end();) {
+    const clio::run::u64 node = *it;
+    const bool answers =
+        ipc_manager->NsSincePong(node) / 1e9 < ProbeSilenceSec();
+    if (!answers && !ipc_manager->TakeoverSettled(node)) {
+      ++it;
+      continue;
+    }
+    it = awaiting_votes_.erase(it);
+    probe_failures_.erase(node);
+    if (answers) continue;
+    HLOG(kError, "[TaskProgress] node {} still answers no liveness probe; "
+         "marking it dead ({})", node,
+         ipc_manager->MayStandInFor(node)
+             ? "the other nodes agree"
+             : "for this node only: too few others miss it");
+    ipc_manager->SetDead(node);
+  }
 }
 
 // Origin-side periodic task-progress validity check (issue #628). Fire-and-poll:
@@ -2123,6 +2155,7 @@ void Runtime::ScanTaskProgress() {
          static_cast<clio::run::u32>(gap_s), pending_progress_queries_.size());
   }
   ReapProgressProbes(now, judge);
+  JudgeAwaitingVotes();
   const clio::run::u32 interval_ms =
       CLIO_CONFIG_MANAGER->GetTaskProgressIntervalMs();
   FireStuckProbes(interval_ms);
@@ -2200,6 +2233,16 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
   }
 }
 
+bool Runtime::InNodeMinority() const {
+  auto *ipc_manager = CLIO_IPC;
+  const std::vector<clio::run::u64> nodes = ipc_manager->GetNodeIds();
+  size_t alive = 0;
+  for (clio::run::u64 id : nodes) {
+    alive += ipc_manager->IsAlive(id) ? 1 : 0;
+  }
+  return alive * 2 < nodes.size();
+}
+
 void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
                                  bool judge) {
   auto *ipc_manager = CLIO_IPC;
@@ -2226,7 +2269,7 @@ void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
         if (heard_ns / 1e9 < ProbeSilenceSec() ||
             pong_ns / 1e9 < ProbeSilenceSec()) {
           pq.fired_at = now;
-        } else {
+        } else if (ipc_manager->TakeoverSettled(pq.target_node_id)) {
           pq.silence_reported = true;
           HLOG(kError,
                "[TaskProgress] node {} has not answered a liveness probe for "
@@ -2266,6 +2309,12 @@ void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
         // round trip). Discarding it left a restarted node's mount waiting
         // forever for answers; the retry queues deliver it now it is alive.
         (void)run2run;
+        if (InNodeMinority()) {
+          // This node was the cut-off one. Its peers' own notices may still
+          // be on the way, and it must not use what it owns as current
+          // before asking what stand-ins changed (#1564).
+          ipc_manager->NoteRejoinNotice();
+        }
         ipc_manager->SetAlive(pq.target_node_id);
         last_dead_reprobe_.erase(pq.target_node_id);
       }

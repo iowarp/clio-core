@@ -14,6 +14,7 @@ and deleting files makes room again.
 import time
 
 from suite import test
+from tests_fault import restart_cluster
 
 MiB = 1 << 20
 FILE_SIZE = 256 * MiB
@@ -190,6 +191,12 @@ def t_close_reports_lost_writes(ctx):
   ctx.metrics['held_files'] = len(wrote)
   ctx.metrics['held_write_errors'] = sum(1 for f in wrote if f['write_err'])
   ctx.metrics['acked_gib'] = round(sum(f['acked'] for f in wrote) / 2**30, 1)
+  refused = [f for f in wrote if f.get('open_failed')]
+  ctx.metrics['creates_refused'] = len(refused)
+  ctx.check(len(refused) < len(wrote), 'no file could be created at all')
+  bad = [f['write_err'] for f in refused
+         if not f['write_err'].startswith('ENOSPC')]
+  ctx.check(not bad, f'creates failed with other than ENOSPC: {bad[:4]}')
   # Make room, and land one write so a latched full state is cleared.
   for p in spare:
     ctx.call(0, 'unlink', path=p, timeout=300)
@@ -218,3 +225,74 @@ def t_close_reports_lost_writes(ctx):
   for f in fin:
     ctx.call(0, 'unlink', path=f['path'], timeout=300)
   ctx.call(0, 'unlink', path=ctx.p('after_room'))
+
+
+def _errno_name(r):
+  """The errno name of a failed agent call ('' for success)."""
+  return '' if r['ok'] else (r.get('err') or '').split(':', 1)[0]
+
+
+@test('capacity_full_metadata_durable', 'capacity', min_nodes=1,
+      redeploy_after=True, timeout=7200)
+def t_full_metadata_durable(ctx):
+  """On a full persistent store, metadata operations either fail (ENOSPC)
+  or are durable: a setxattr + fsync, a mkdir and a create + fsync that
+  report success all survive every daemon being SIGKILLed and restarted
+  (#1622). Metadata used to fall back to RAM when no persistent tier
+  accepted it, reporting success that a restart lost."""
+  keep = ctx.p('keep')
+  ctx.ok(0, 'write_file', path=keep, size=4096, seed=1, fsync=True)
+  # Fill to the last few KiB: 256 MiB files until one fails, then smaller
+  # ones, so no persistent tier has room left even for a metadata blob. A
+  # file whose write failed is removed (its bytes would only hold RAM).
+  written, err = [], None
+  for size in (FILE_SIZE, 16 * MiB, MiB, 64 << 10, 4 << 10):
+    for k in range(MAX_FILES):
+      path = ctx.p(f'fill{size}_{k}')
+      r = ctx.call(0, 'write_file', path=path, size=size, seed=k,
+                   fsync=True, timeout=900)
+      if not r['ok']:
+        err = r.get('err', '')
+        ctx.call(0, 'unlink', path=path)
+        break
+      written.append(path)
+  ctx.metrics['files_before_full'] = len(written)
+  ctx.check(err is not None, 'the cluster never filled; use a smaller '
+                             '--disk-gb')
+  # Each operation: (name, its result, how to check it after the restart).
+  ops = []
+  value = 'c0ffee' * 8
+  xa = ctx.call(0, 'setxattr', path=keep, name='user.full', value_hex=value)
+  if xa['ok']:
+    h = ctx.call(0, 'open', path=keep, flags='r+')
+    if h['ok']:
+      xa = ctx.call(0, 'fsync', h=h['ret'])
+      ctx.call(0, 'close', h=h['ret'])
+    else:
+      xa = h
+  ops.append(('setxattr+fsync', xa))
+  md = ctx.call(0, 'mkdir', path=ctx.p('dir_when_full'))
+  ops.append(('mkdir', md))
+  nf = ctx.call(0, 'write_file', path=ctx.p('new_when_full'), size=4096,
+                seed=7, fsync=True)
+  ops.append(('create+fsync', nf))
+  ctx.metrics['ops_when_full'] = {n: _errno_name(r) or 'ok' for n, r in ops}
+  bad = {n: _errno_name(r) for n, r in ops
+         if not r['ok'] and _errno_name(r) != 'ENOSPC'}
+  ctx.check(not bad, f'metadata operations on a full store failed with '
+                     f'{bad}, not ENOSPC')
+  restart_cluster(ctx, crash=True)
+  lost = []
+  if xa['ok']:
+    g = ctx.call(0, 'getxattr', path=keep, name='user.full')
+    if not g['ok'] or g['ret'] != value:
+      lost.append(f'xattr: {g.get("err") or g.get("ret")}')
+  if md['ok'] and not ctx.call(0, 'exists', path=ctx.p('dir_when_full'))['ret']:
+    lost.append('directory')
+  if nf['ok']:
+    v = ctx.call(0, 'verify_file', path=ctx.p('new_when_full'), size=4096,
+                 seed=7)
+    if not v['ok'] or not v['ret']['size_ok'] or v['ret']['mismatch']:
+      lost.append(f'file: {v.get("err") or v.get("ret")}')
+  ctx.check(not lost, f'metadata acknowledged on a full store was lost by '
+                      f'a restart: {lost}')

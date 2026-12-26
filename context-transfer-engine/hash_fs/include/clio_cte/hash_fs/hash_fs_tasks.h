@@ -485,6 +485,9 @@ struct MultiCreateTask : public clio::run::Task {
  * handler publishes under whatever path the file currently has.
  */
 struct AdvanceSizeTask : public clio::run::Task {
+  /** reserve_ value of an fsync: change nothing, but store the inode record
+   *  (and its copies) if a size or time in it was deferred (#1690). */
+  static constexpr clio::run::u32 kSync = 2;
   IN clio::run::u64 tag_packed_;
   /** Raise mode: the new size (never lowers it). Reserve mode: a length. */
   IN clio::run::u64 size_;
@@ -493,6 +496,7 @@ struct AdvanceSizeTask : public clio::run::Task {
    * previous size in old_size_. This is the O_APPEND offset for a writer on a
    * node whose kernel cannot know the file's current end (another node may
    * have appended since); the reservation is linearized at the home.
+   * kSync is no reservation: see there.
    */
   IN clio::run::u32 reserve_;
   /**

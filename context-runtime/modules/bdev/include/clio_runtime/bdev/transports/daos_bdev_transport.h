@@ -117,7 +117,8 @@ class DaosBdevTransport : public BdevTransport {
    * @return false if the device has no room
    */
   bool AllocateBlocks(size_t size, int worker_id,
-                      std::vector<Block> &blocks) override;
+                      std::vector<Block> &blocks,
+                      clio::run::u64 leave_free) override;
 
   /**
    * Record the frees in the allocator log, then return the blocks. The
@@ -126,6 +127,13 @@ class DaosBdevTransport : public BdevTransport {
    * @param blocks blocks to free
    */
   void FreeBlocks(int worker_id, const std::vector<Block> &blocks) override;
+  /** See BdevTransport: the mark goes to the allocator log. */
+  void HoldBlocks(const std::vector<Block>& blocks,
+                  const HoldOwner& owner) override;
+  /** See BdevTransport: repairs the allocator log and the allocator. */
+  void AdoptBlocks(const std::vector<Block>& blocks) override;
+  /** See BdevTransport: read from the allocator log. */
+  std::vector<Block> HeldBlocks(const HoldOwner& owner) override;
 
   /**
    * Write the task's data to its blocks (one asynchronous dfs_write per

@@ -14,6 +14,7 @@ nodes clobber each other.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -129,6 +130,13 @@ SAFE_POOL_ID = '7100.0'
 SAFE_MEMBER_POOL_MAJOR = 7101  # members are 7101.0 .. 7106.0
 
 
+# Copies the replication pool keeps of each blob and inode record on the nodes
+# after its owner. Two node losses at once need 2.
+REMOTE_COPIES = int(os.environ.get('CLIO_SUITE_REMOTE_COPIES', '1'))
+# Size of the metadata log above which the core writes a snapshot.
+WAL_CAPACITY = os.environ.get('CLIO_SUITE_WAL_CAPACITY', '256MB')
+
+
 class Cluster:
   """Owns the daemons, mounts and agents of an N-node clio-fs deployment."""
 
@@ -240,6 +248,40 @@ class Cluster:
         # Test-only tag-name add delay (see arm_name_add_delay()).
         'CLIO_TEST_NAME_ADD_DELAY_FILE':
             f'{self.local_root}/test_name_add_delay',
+        # Test-only hold of an owner's replacing write (arm_replace_hold()).
+        'CLIO_TEST_REPLACE_FILE': f'{self.local_root}/test_replace',
+        # Test-only late hand-backs (hold_pushes()).
+        'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
+        'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only: no peer says whether it holds a newer inode record
+        # (silence_peers()).
+        'CLIO_TEST_PEER_RECORD_FAIL_FILE':
+            f'{self.local_root}/test_peer_record',
+        # Test-only: copies a stand-in holds go stale all the time
+        # (keep_losing_peers()).
+        'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        # Test-only: a size taken over from another node's record is applied
+        # late (delay_reconcile()).
+        'CLIO_TEST_RECONCILE_DELAY_FILE':
+            f'{self.local_root}/test_reconcile_delay',
+        # Test-only: marks of deleted files that fit no file
+        # (mark_other_birth()).
+        'CLIO_TEST_GONE_BIRTH_FILE': f'{self.local_root}/test_gone_birth',
+        'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
+        # Test-only hold of creates half done at the home (hold_creates()).
+        'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
+        # Test-only hold of the search for a missing "/" (hold_root()).
+        'CLIO_TEST_ROOT_HOLD_FILE': f'{self.local_root}/test_root_hold',
+        'CLIO_TEST_FSYNC_SIZE_FAIL_FILE':
+            f'{self.local_root}/test_fsync_size_fail',
+        'CLIO_TEST_FSYNC_NOSPACE_FILE':
+            f'{self.local_root}/test_fsync_nospace',
+        # Test-only: a stand-in waits at a named point (hold_standin())
+        'CLIO_TEST_STANDIN_FILE': f'{self.local_root}/test_standin',
+        # Hooks set for the whole run: delays (CLIO_TEST_*_DELAY_MS) and the
+        # controls of the peer lease tests.
+        **{v: x for v, x in os.environ.items()
+           if re.fullmatch(r'CLIO_TEST_(\w+_DELAY_MS|PEER_LEASE)', v)},
         'CTP_LOG_LEVEL': os.environ.get('CLIO_SUITE_LOG_LEVEL', 'warning'),
         'PATH': f'{self.bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
         # The login shell's LD_LIBRARY_PATH (e.g. another build's bin dir)
@@ -451,7 +493,7 @@ class Cluster:
             f'        persistence_level: "temporary"\n')
       perf = (f'    performance:\n'
               f'      metadata_log_path: "{lr}/data/cte_metadata_log"\n'
-              f'      transaction_log_capacity: "256MB"\n')
+              f'      transaction_log_capacity: "{WAL_CAPACITY}"\n')
       if self.fsync_mode:
         perf += f'      fsync_mode: "{self.fsync_mode}"\n'
       # Each node persists its own hash-owned slice of the namespace, and
@@ -485,18 +527,25 @@ class Cluster:
       # covers losing a node (and the device it sat on), so a local
       # persistent replica on top (num_replicas) only doubled every byte
       # again (#1460). CLIO_NUM_REPLICAS overrides it (measurements).
-      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS', '0'))
+      # 'local' is that replica alone, copied periodically (the module's
+      # default period).
+      only_local = self.replication == 'local'
+      local_replicas = int(os.environ.get('CLIO_NUM_REPLICAS',
+                                          '1' if only_local else '0'))
+      period_ms = self.replicate_period_ms or (50 if only_local else 0)
       chain = ('  - mod_name: clio_cte_replication\n'
                '    pool_name: clio_cte_replication\n'
                '    pool_query: local\n'
                '    pool_id: "561.0"\n'
                '    next_pool_id: "512.0"\n'
                f'    num_replicas: {local_replicas}\n'
-               f'    replicate_period_ms: {self.replicate_period_ms}\n'
+               f'    replicate_period_ms: {period_ms}\n'
                '    cache_score: 1.0\n'
                '    replica_score: 0.2\n'
-               '    remote_copies: 1\n'
-               f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n')
+               f'    remote_copies: {0 if only_local else REMOTE_COPIES}\n'
+               # CLIO_SUITE_NO_HANDOFF_LOG=1: the module's default, no lists
+               + ('' if os.environ.get('CLIO_SUITE_NO_HANDOFF_LOG') == '1' else
+                  f'    handoff_log_path: "{lr}/data/cte_handoff_log"\n'))
       fs_next = '561.0'
     targets = (f'    targets:\n'
                f'      neighborhood: {self.neighborhood}\n'
@@ -657,7 +706,14 @@ compose:
     sh(host, f'pkill -9 -u $USER -f "[c]lio_cte_fuse" ; '
              f'pkill -9 -u $USER -f "[c]lio_run" ; sleep 0.5; '
              f'rm -rf {self.local_root}/data {self.local_root}/memfd '
-             f'{self.local_root}/conf {self.local_root}/test_partition; '
+             f'{self.local_root}/conf {self.local_root}/test_partition '
+             f'{self.local_root}/test_replace '
+             f'{self.local_root}/test_late_push '
+             f'{self.local_root}/test_hold_flush '
+             f'{self.local_root}/test_peer_record '
+             f'{self.local_root}/test_root_hold '
+             f'{self.local_root}/test_hold_store_ids '
+             f'{self.local_root}/test_fsync_nospace; '
              f'mkdir -p {self.local_root}/data; {self.seal_mnt_cmd()}'
              + (f'; rm -rf {self.ssd_root}/data {self.hdd_root}/data; '
                 f'mkdir -p {self.ssd_root}/data {self.hdd_root}/data'
@@ -755,6 +811,27 @@ compose:
       return False
     return True
 
+  def tables_made_empty(self, host):
+    """How many directories' tables were on no node and made anew, empty.
+    @param host the node asked
+    @return {container: count}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://560.0:broadcast:tables_made_empty',
+             timeout=45)[1]
+    return {int(c): int(k) for c, k in
+            re.findall(r'container (\d+): (\d+)', out)}
+
+  def copy_lists(self, host):
+    """Sizes of what each container keeps in memory about its copies.
+    @param host the node asked
+    @return {container: {'missed', 'missed_xattrs', 'compared'}}"""
+    out = sh(host, f'{self.env_prefix()} timeout 30 {self.bin_dir}/clio_run '
+                   'monitor --once --query '
+                   'pool_stats://561.0:broadcast:copy_lists', timeout=45)[1]
+    return {int(c): json.loads(a) for c, a in
+            re.findall(r'container (\d+): (\{.*\})', out)}
+
   def partition(self, host, node_ids):
     """Make `host`'s daemon unable to send to `node_ids` (test hook:
     CLIO_TEST_PARTITION_FILE; takes effect within ~0.5 s)."""
@@ -798,6 +875,115 @@ compose:
   def disarm_name_add_delay(self, host):
     """Undo arm_name_add_delay() on `host`."""
     sh(host, f'rm -f {self.local_root}/test_name_add_delay')
+
+  def arm_replace_hold(self, host, ms, fail=()):
+    """Make `host` hold the first put, the first truncate and the first delete
+    that replace a blob a stand-in still owes it for `ms` milliseconds, then
+    fail those whose kind is in `fail` (test hook CLIO_TEST_REPLACE_FILE)."""
+    self.disarm_replace_hold(host)
+    sh(host, f'echo "{int(ms)} {",".join(fail)}" > '
+             f'{self.local_root}/test_replace')
+
+  def disarm_replace_hold(self, host):
+    """Undo arm_replace_hold() on `host`."""
+    sh(host, f'rm -rf {self.local_root}/test_replace '
+             f'{self.local_root}/test_replace.*')
+
+  def hold_flushes(self, host, hold):
+    """Hold `host`'s write-back cache flushes while `hold` (test hook
+    CLIO_TEST_HOLD_FLUSH_FILE)."""
+    sh(host, ('touch' if hold else 'rm -f') +
+       f' {self.local_root}/test_hold_flush', timeout=30)
+
+  def fail_flushes(self, host, on):
+    """Fail the writes `host`'s shared-memory cache has buffered when they are
+    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_flush_fail', timeout=30)
+
+  def hold_creates(self, host, at):
+    """Hold every create `host` is the home of, unanswered, once the new inode
+    is 'stored' or its name is too ('named'); or every truncate, once its
+    new size is in the size log only ('resized'), or every change of a
+    name starting with 'held_' before it is made ('located'). None lets them go (test hook
+    CLIO_TEST_CREATE_HOLD_FILE)."""
+    f = f'{self.local_root}/test_create_hold'
+    sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
+       timeout=30)
+
+  def hold_root(self, host, at):
+    """Hold `host`'s search for the record of "/", if it lacks it, before it
+    asks the other nodes ('ask') or before it uses what they said ('answer').
+    None lets it go (test hook CLIO_TEST_ROOT_HOLD_FILE; hash_fs only)."""
+    f = f'{self.local_root}/test_root_hold'
+    sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
+       timeout=30)
+
+  def fail_syncs_nospace(self, host, on):
+    """Answer the syncs of `host`'s mount as if the store were full while
+    `on` (test hook CLIO_TEST_FSYNC_NOSPACE_FILE)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_fsync_nospace', timeout=30)
+
+  def fail_size_syncs(self, host, on):
+    """Let no fsync on `host`'s mount store a file's size while `on` (test
+    hook CLIO_TEST_FSYNC_SIZE_FAIL_FILE; hash_fs only)."""
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_fsync_size_fail', timeout=30)
+
+  def hold_pushes(self, host, ops):
+    """Hold every hand-back of the kinds in `ops` ("write", "delete",
+    "truncate") that arrives at `host`, as if it were still on its way
+    (test hook CLIO_TEST_LATE_PUSH_FILE). [] releases them."""
+    f = f'{self.local_root}/test_late_push'
+    sh(host, f'echo "{" ".join(ops)}" > {f}' if ops else f'rm -f {f}')
+
+  def silence_peers(self, host, on):
+    """While on, `host` gets no answer when it asks the other nodes for a
+    newer inode record (test hook CLIO_TEST_PEER_RECORD_FAIL_FILE)."""
+    f = f'{self.local_root}/test_peer_record'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def keep_losing_peers(self, host, on):
+    """While on, `host` behaves as if peers were declared dead all the time:
+    what it serves as a stand-in goes stale between any two uses (test hook
+    CLIO_TEST_PEER_LOSS_FILE)."""
+    f = f'{self.local_root}/test_peer_loss'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def mark_other_birth(self, host, on):
+    """While on, `host` marks the files deleted in an outage as if their ids
+    belonged to other files by now (test hook CLIO_TEST_GONE_BIRTH_FILE)."""
+    f = f'{self.local_root}/test_gone_birth'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def delay_reconcile(self, host, ms):
+    """Make `host` wait `ms` milliseconds before it sets a file's size from a
+    record another node wrote; 0 ends it (test hook
+    CLIO_TEST_RECONCILE_DELAY_FILE)."""
+    f = f'{self.local_root}/test_reconcile_delay'
+    sh(host, f'echo {int(ms) * 1000} > {f}' if ms else f'rm -f {f}')
+
+  def hold_standin(self, host, point):
+    """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
+    waits at `point`, right before it changes something, until the point is
+    None again: 'install' (a split's new half, on its way to its home),
+    'split' (of a directory block) or 'size' (truncate). At
+    'row' (a name) it waits only until the node is back."""
+    f = f'{self.local_root}/test_standin'
+    sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point
+       else f'rm -f {f}')
+
+  def fail_tier(self, host):
+    """Make every I/O on `host`'s disk tier fail (fault-injection marker)."""
+    # CTE names the backing file after its node: <path>_node<k>.
+    return sh(host, f'for f in {self.local_root}/data/cte_disk_tier.dat_node'
+                    f'*[0-9]; do touch $f.fail; done')
+
+  def revive_tier(self, host):
+    """Undo fail_tier() on `host`."""
+    return sh(host, f'rm -f {self.local_root}/data/'
+                    f'cte_disk_tier.dat_node*.fail')
 
   def heal(self, host):
     """Undo partition() on `host`."""

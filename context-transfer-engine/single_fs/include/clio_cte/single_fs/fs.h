@@ -51,6 +51,8 @@
 #define CLIO_CTE_SINGLE_FS_FS_H_
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -63,6 +65,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
 #include <clio_cte/single_fs/types.h>
 
@@ -76,6 +79,12 @@ struct Options {
   u32 flush_ms = 100;                ///< journal flush and sync period
   u32 writeback_ms = 1000;           ///< item write-back period
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+  /** Convert a store with one data tag per file (kLayoutTagPerFile) at
+   *  mount, or finish a conversion. No way back; off, the mount refuses. */
+  bool convert_old = false;
+  /** A conversion moves about this many bytes between two syncs, and needs
+   *  that much free space. */
+  u64 convert_batch = 32u << 20;
 };
 
 /** One readdir result. */
@@ -132,9 +141,16 @@ class Fs {
    */
   int Create(u64 parent, const std::string &name, u32 type, u32 mode, u32 uid,
              u32 gid, const std::string &target, bool excl, Attr *out,
-             bool *created);
+             bool *created) {
+    return WithRoom([&] {
+      return TryCreate(parent, name, type, mode, uid, gid, target, excl, out,
+                       created);
+    });
+  }
   /** link: a new name for `ino`; counts a kernel reference. */
-  int Link(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int Link(u64 ino, u64 parent, const std::string &name, Attr *out) {
+    return WithRoom([&] { return TryLink(ino, parent, name, out); });
+  }
   /** unlink a non-directory. */
   int Unlink(u64 parent, const std::string &name);
   /** rmdir an empty directory. */
@@ -152,7 +168,9 @@ class Fs {
   int Readdir(u64 dir, u64 after, size_t max, std::vector<DirItem> *out);
   /** Extended attributes. */
   int SetXattr(u64 ino, const std::string &name, const std::string &value,
-               int flags);
+               int flags) {
+    return WithRoom([&] { return TrySetXattr(ino, name, value, flags); });
+  }
   int GetXattr(u64 ino, const std::string &name, std::string *value);
   int ListXattr(u64 ino, std::string *names);
   int RemoveXattr(u64 ino, const std::string &name);
@@ -171,16 +189,34 @@ class Fs {
   std::int64_t Append(u64 ino, const char *buf, size_t n);
   /** fallocate without KEEP_SIZE: raise the size to `end`. */
   int Allocate(u64 ino, u64 end);
-  /** fsync / fsyncdir: the inode's data and every record changing it. */
-  int Fsync(u64 ino);
   /**
-   * close of a handle that may have written: wait until the pages written
-   * since the last close landed below the shm cache, and report any write
-   * that could not be stored. Not a durable sync (fsync is).
+   * The losses (InodeEnt::lost_seq) a handle opened now need not hear of:
+   * all of them, except a latest one no handle has reported yet.
    * @param ino the inode
-   * @return 0, or the errno of a failed flush (ENOSPC for a full store)
+   * @return the value to start the handle's `seen` counter with
    */
-  int Flush(u64 ino);
+  u64 SampleLost(u64 ino);
+  /**
+   * fsync / fsyncdir: the inode's data and every record changing it.
+   * @param ino the inode
+   * @param seen the calling handle's loss counter (SampleLost), updated here;
+   *        nullptr: no handle, a loss is reported unless one already was
+   * @return 0 or an errno; EIO when a replaced runtime may have lost data
+   *         this handle had not synced
+   */
+  int Fsync(u64 ino, u64 *seen = nullptr);
+  /**
+   * close of a handle that may have written: report a write that could not
+   * be stored, as far as known now. It neither syncs (fsync does) nor waits
+   * for buffered pages to land below the shm cache: a flush failing later
+   * is reported by fsync, or by a later close of a file with unsynced data.
+   * Unsynced data that went down with its runtime is reported here too.
+   * @param ino the inode
+   * @param seen the handle's loss counter, as in Fsync
+   * @return 0, or the errno of a failed flush (ENOSPC for a full store), or
+   *         EIO for data lost with the runtime
+   */
+  int Flush(u64 ino, u64 *seen = nullptr);
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
@@ -213,12 +249,56 @@ class Fs {
   };
 
   /**
-   * Sync a file's data and keep a failure: the store reports a failed
-   * flush once, the file reports it to every fsync and close after.
+   * Claim the pages a write of [off, off + n) puts first: pages of a file
+   * this mount created (ino >= fresh_floor_) that no put has touched.
+   * Waits (on fresh_cv_) while another write's first put of one of these
+   * pages is in flight, so a claimed page's put is the first of that page
+   * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
+   * @param g the caller's hold of mu_ (released while waiting)
    * @param ino the file
-   * @return 0 or the file's data errno
+   * @param off byte offset of the write
+   * @param n bytes written (> 0)
+   * @param fresh out: the claimed pages, ascending; each is in
+   *        fresh_inflight_ until ReleaseFreshPages
    */
-  int SyncDataReport(u64 ino);
+  void ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
+                       size_t n, std::vector<u64> *fresh);
+
+  /**
+   * End the first puts claimed by ClaimFreshPages and wake their waiters.
+   * @param ino the file
+   * @param fresh the claimed pages (cleared)
+   */
+  void ReleaseFreshPages(u64 ino, std::vector<u64> *fresh);
+
+  /**
+   * Make file data durable, group-committed: one data tag holds every
+   * file's pages, so one sync covers every put and delete that completed
+   * before it started. A caller whose operations a later-started sync
+   * already covered returns at once.
+   * @param need data_ops_ value the caller's operations reached
+   * @param force sync even when covered (to take a pending flush error)
+   * @return 0 or the sync's errno (also left on every file with unsynced
+   *         data: a failed sync cannot say whose bytes it lost)
+   */
+  int SyncAllData(u64 need, bool force);
+
+  /**
+   * A data sync failed: every cached file with data written since the last
+   * successful sync keeps the error for its next fsync and close.
+   * @param rc the errno
+   */
+  void AttributeDataErrorLocked(int rc);
+
+  /**
+   * One past the highest page of `ino` the data tag holds, from a scan of
+   * the tag made once per mount on first need (files whose stale extent a
+   * crash left unknown).
+   * @param ino the file
+   * @param end receives the page bound (0: no page)
+   * @return 0 or EIO
+   */
+  int StoredPagesEnd(u64 ino, u64 *end);
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
@@ -242,6 +322,13 @@ class Fs {
   void DropFreedLocked(u64 ino, u64 seq);
   /** Mint a new inode id (raising the durable reservation when needed). */
   int MintInoLocked(u64 *ino);
+  /**
+   * Raise the durable inode-id reservation by kIdBlock when less than half
+   * a block is left, committing the superblock outside mu_ (the durability
+   * loop calls it each round). Without it every kIdBlock-th create synced
+   * the superblock while holding mu_, stalling every operation ~0.1-1 s.
+   */
+  void ReserveInosAhead();
   bool EvictableLocked(const InodeEnt &e) const;
 
   // ---- records (fs_apply.cc) ----
@@ -283,25 +370,232 @@ class Fs {
    * stored (only if no one changed the size since).
    */
   void LowerHeld(u64 ino, u64 expect, u64 to);
-  /** Delete/zero stored bytes in [from, hw) (hw may be kHwUnknown). */
-  int CleanStale(u64 ino, u64 from, u64 hw);
+  /**
+   * Delete/zero stored bytes in [from, hw).
+   * @param ino the file
+   * @param from first byte to clean
+   * @param hw the stale-extent bound, or kHwUnknown (then every stored page
+   *        at or past `from`, by the data tag scan and `known_end`)
+   * @param known_end bytes this mount may have stored (the size before a
+   *        shrink); bounds the cleanup when hw is unknown
+   * @return 0 or an errno
+   */
+  int CleanStale(u64 ino, u64 from, u64 hw, u64 known_end);
+  /**
+   * Remove a file's stored bytes past its logged size, and log that they are
+   * gone. The caller holds the file's size lock.
+   *
+   * The record that set the size must be device-synced (WaitDurable) first. If
+   * it is lost after the bytes are removed, the file comes back at its old size
+   * with zeros where fsynced data was (#1586). Having put the record is enough
+   * for a process kill but not for power loss: the core frees the pages' blocks
+   * at once and may give them to another file, so the old size would return
+   * over that file's data.
+   * @param size the file's size
+   * @param hw the stale-extent bound, as for CleanStale
+   * @param known_end end of the bytes this mount may have put
+   * @return 0 or an errno; after an error the trim is still pending (hw stays
+   *         above the size) and the next growth or shrink does it
+   */
+  int TrimHeld(u64 ino, u64 size, u64 hw, u64 known_end);
   /** Truncate to `size` (grow or shrink), under the size lock. */
   int TruncateFile(u64 ino, u64 size);
   /** Log that no stored byte lies at or past `size` (kRecTrim). */
   int MarkTrimmed(u64 ino, u64 size);
   /** The size lock of an open (so pinned) file. */
   std::mutex *SizeMutex(u64 ino, int *rc);
+  /**
+   * Notice a replaced runtime: every file with data put and not yet synced
+   * may have lost it, also when the next sync finds nothing to complain of.
+   */
+  void NoteRuntime();
+  /**
+   * Hand a handle the loss it has not heard of. Caller holds mu_.
+   * @param e the file
+   * @param seen the handle's counter, or nullptr (see Fsync)
+   * @return EIO, or 0 when there is nothing new
+   */
+  static int TakeLostLocked(InodeEnt *e, u64 *seen);
+
+  /**
+   * The error an fsync or close of a file reports: a latched failed write,
+   * reported once and then cleared, as Linux reports a writeback error; else
+   * `rc`; else a data loss this handle has not heard of.
+   * @param e the inode, or nullptr
+   * @param rc the sync's own errno, 0 if none
+   * @param seen the handle's counter, or nullptr (see Fsync)
+   * @return 0 or an errno
+   */
+  static int TakeErrorLocked(InodeEnt *e, int rc, u64 *seen);
+
+  // ---- one try of an operation that may need room (see WithRoom) ----
+  int TryCreate(u64 parent, const std::string &name, u32 type, u32 mode,
+                u32 uid, u32 gid, const std::string &target, bool excl,
+                Attr *out, bool *created);
+  int TryLink(u64 ino, u64 parent, const std::string &name, Attr *out);
+  int TrySetXattr(u64 ino, const std::string &name, const std::string &value,
+                  int flags);
 
   // ---- durability (fs_durable.cc) ----
   void Loop();
+  /**
+   * Free what deletes and truncates left behind on a full store: commit their
+   * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
+   * caller holds neither.
+   * @param need bytes the caller wants to admit
+   * @return true if new files and data fit again
+   */
+  bool MakeRoom(u64 need = kCreateRoom);
+  /**
+   * Take room for data that needs new space, making some if there is none:
+   * names admitted but not written yet have a claim to what is free, and
+   * without their items on the device nothing deleted is freed (#1686). The
+   * caller holds no size lock, dmu_ or mu_.
+   * @param bytes what the data will occupy
+   * @return 0 or ENOSPC
+   */
+  int AdmitData(u64 bytes);
+  /** What an operation returns instead of growing a full namespace. */
+  static constexpr int kNoRoom = -1;
+  /** Space a new name may take on the device: its inode's two slots of 4 KiB,
+   *  and 1 KiB for its share of a directory block and of the journal. Longer
+   *  names are added by NameRoom. */
+  static constexpr u64 kCreateRoom = 9 * 1024;
+  /** The two slots of a new directory's first block. */
+  static constexpr u64 kDirRoom = 8 * 1024;
+  /** @return bytes a name takes in both slots of a half-full block */
+  static u64 NameRoom(const std::string &name) { return 4 * name.size(); }
+  /**
+   * Take room for a change that makes the namespace larger, and start a
+   * write-back in the background when little is left. Caller holds mu_.
+   * @param bytes an upper bound of what its items will occupy
+   * @return false if there is none left: return kNoRoom
+   */
+  bool AdmitLocked(u64 bytes) {
+    if (!store_.Admit(bytes)) return false;
+    if (store_.RoomLow()) {
+      sync_asked_ = true;
+      dcv_.notify_one();
+    }
+    return true;
+  }
+  /**
+   * Run an operation that makes the namespace larger; if the store is full,
+   * make room and run it once more. A full store must not take new names:
+   * they would use up the reserve its deletes need (#1686).
+   * @param op returns 0, an errno, or kNoRoom having changed nothing
+   * @return 0 or an errno (ENOSPC if there is no room)
+   */
+  template <typename F>
+  int WithRoom(F op) {
+    int rc = op();
+    if (rc != kNoRoom) return rc;
+    if (!MakeRoom()) return ENOSPC;
+    rc = op();
+    return rc == kNoRoom ? ENOSPC : rc;
+  }
+  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
   int FlushJournal();
+  /**
+   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * CommitChunk returned) and mu_.
+   * @param c receives the chunk
+   * @return false when nothing is buffered
+   */
+  bool TakeJournalLocked(Chunk *c);
+  /**
+   * Put and sync a taken chunk; on failure its records go back in front of
+   * the buffer. On a full store it goes in small pieces, each its own chunk:
+   * the space of the files the first ones delete makes room for the next, and
+   * a long run of deletes never needs more than one piece of the core's
+   * reserve at a time (#1686). Caller holds dmu_.
+   * @param c the chunk TakeJournalLocked filled
+   * @return 0 or an errno
+   */
+  int CommitChunk(const Chunk &c);
+  /**
+   * Put and sync one chunk, and queue the data its records freed.
+   * @param c the chunk
+   * @param frees whether a record in it frees something
+   * @return 0 or an errno, having changed nothing in memory
+   */
+  int CommitPiece(const Chunk &c, bool frees);
+  /** Write the buffered records and every dirty item. Caller holds dmu_. */
   int WriteBack();
+  int WriteBackHeld();  ///< WriteBack's work
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
    * generation, in the other slot. Takes smu_.
    */
   template <typename F>
   int CommitSuper(F change);
+  /**
+   * CommitSuper with another layout and nothing else changed.
+   * @param layout kLayout*
+   * @return 0 or an errno
+   */
+  int CommitLayout(u32 layout);
+  /**
+   * Load the current superblock into committed_. A blank store is formatted;
+   * a store that holds anything but has no superblock this version can use is
+   * refused and left as it is.
+   * @return 0, EIO (no usable superblock) or EPROTO (another version's store)
+   */
+  int LoadSuper();
+  /**
+   * Whether committed_'s layout can be mounted: a store in an old layout, or
+   * half converted, only with Options::convert_old. Logs why not.
+   * @return 0 or EPROTO
+   */
+  int CheckLayout();
+
+  /**
+   * Move all file data of an old store (kLayoutTagPerFile, or a conversion
+   * cut short) into the shared data tag. Called before the journal is
+   * replayed, which then finds the data where it expects it. The superblock
+   * says kLayoutConverting while it runs; the mount sets the new layout after
+   * it. A crash at any point leaves a store that this function finishes.
+   * @return 0 or an errno (ENOSPC before the first change: nothing changed)
+   */
+  int ConvertOldData();
+  /**
+   * Whether a conversion may begin or go on; logs why not. Finds room for a
+   * batch: a conversion that goes on first drops the copies its last batch
+   * left, which hold the space it needs.
+   * @param files the files with a data tag of their own
+   * @param resumed whether it goes on with one begun before
+   * @return 0 or an errno, with no file's data changed
+   */
+  int PrepareConvert(const std::vector<Store::OldFile> &files, bool resumed);
+  /**
+   * Move the pages of `files` to the shared tag and delete the old ones.
+   * @param files the files with a data tag of their own
+   * @return 0 or an errno, having logged it
+   */
+  int MoveOldPages(const std::vector<Store::OldFile> &files);
+
+  /**
+   * Wait until the store has room for one conversion batch. Space freed by
+   * the batch before may take a moment.
+   * @return 0, ENOSPC or EIO
+   */
+  int WaitConvertRoom();
+
+  /**
+   * Test hook: CLIO_TEST_OLD_FORMAT=1 makes this build format and mount like
+   * the builds before layout 2 (no layout bump, no core snapshot at mount).
+   * @return true if the hook is set
+   */
+  static bool OldFormatForced();
+
+  /**
+   * Test hook: CLIO_TEST_KILL_AT=<point> ends the process at `point`
+   * without any cleanup, as a SIGKILL there would. "<point>:<n>" does so
+   * the n-th time the point is reached.
+   * @param point name of this point
+   */
+  static void KillPoint(const char *point);
+
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
   /** Log the cache and free-pipeline counters (Options::stats_s). */
@@ -310,17 +604,59 @@ class Fs {
   std::atomic<u64> reap_errors_{0};  ///< data deletions the core refused
   /** The reaper thread: deletes queued frees, outside every lock. */
   void ReapLoop();
-  /** Delete one freed inode's data and blobs, then forget it. */
-  void ReapOne(const PendingFree &pf);
+  /**
+   * Delete freed inodes' data and blobs, then forget them. Many at once: the
+   * pages and item slots of the whole batch go in few core tasks.
+   * @param batch the frees (data-only jobs delete only the data)
+   */
+  void ReapBatch(std::vector<PendingFree> *batch);
+  /**
+   * The data pages a reap job deletes.
+   * @param pf the job
+   * @param out receives (ino, 0, end); nothing when it holds no data
+   */
+  void ReapPages(const PendingFree &pf, std::vector<PageRange> *out);
+  /**
+   * The directory blocks a recovered free left (read from the store).
+   * @param ino the inode
+   * @param blocks receives its block numbers (none for a file)
+   */
+  void WalkFreedBlocks(u64 ino, std::vector<u64> *blocks);
   /** Free every orphan (recovery and unmount: no kernel reference left). */
   void FreeOrphans();
   int WaitDurable(u64 seq);
   int Recover();
+  /**
+   * Decide about a journal with durable records missing before chunk `no`:
+   * fail, or, when the filesystem is recorded as written with deferred syncs,
+   * go on without the rest, which is moved aside.
+   * @param nos every chunk in the journal, ascending
+   * @param no the chunk that does not continue it
+   * @param expect the first record that is missing
+   * @param what what is wrong with the chunk
+   * @return 0 to end the replay here, EIO to refuse the mount
+   */
+  int JournalGap(const std::vector<u64> &nos, u64 no, u64 expect,
+                 const std::string &what);
+  /**
+   * Record in the superblock whether the journal's syncs are deferred from
+   * now on. Runs at the end of recovery, so the replay used what was recorded
+   * when the chunks were put, not today's setting.
+   * @return 0 or an errno
+   */
+  int RecordSyncMode();
+  /**
+   * Apply the journal's records after the superblock's written-back point.
+   * @param from_chunk the superblock's first chunk
+   * @param after_seq the last record the items already hold
+   * @return 0, or an errno; EIO when durable records are missing (nothing is
+   *         deleted then, and the namespace must not be mounted)
+   */
   int ReplayJournal(u64 from_chunk, u64 after_seq);
 
   Options opt_;
   Store store_;
-  std::mutex mu_;  ///< the namespace: maps, records, LRU
+  NsMutex mu_;  ///< the namespace: maps, records, LRU
   std::unordered_map<u64, std::unique_ptr<InodeEnt>> inodes_;
   std::unordered_map<BlockKey, std::unique_ptr<BlockEnt>, BlockKeyHash> blocks_;
   std::list<LruKey> lru_;  ///< front = most recently used
@@ -347,11 +683,40 @@ class Fs {
      *  durable: no write-back ever puts a freed file's pages). */
     bool data_queued = false;
     bool data_only = false;  ///< a reaper job for the data alone
+    /** Its data: pages [0, pages) of the shared data tag (0 for a
+     *  directory or symlink). */
+    u64 pages = 0;
+    /** The extent is not known (written before a crash, or never
+     *  loaded): the data tag scan finds it. */
+    bool pages_unknown = false;
   };
   /** Frees whose record write-back has passed (seq <= W): no write-back in
    *  flight can still hold their items, so the reaper deletes them. */
   std::deque<PendingFree> reap_queue_;
-  std::condition_variable rcv_;  ///< with mu_: the reaper's wakeup
+  std::condition_variable_any rcv_;  ///< with mu_: the reaper's wakeup
+  bool reaping_ = false;             ///< a batch is being deleted (mu_)
+  std::condition_variable_any reap_idle_cv_;  ///< with mu_: nothing to reap
+  std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
+  std::atomic<bool> writing_back_{false};  ///< WriteBack runs
+  std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
+  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
+                                          ///< last write-back
+  u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
+  std::chrono::steady_clock::time_point room_time_;  ///< of the last try
+  /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
+   *  put of that page may start until it returns (mu_). */
+  std::set<std::pair<u64, u64>> fresh_inflight_;
+  /** The first inode id this mount minted (set after recovery): ids are
+   *  never reused, not even after a crash, so no page of an inode at or
+   *  past it exists anywhere but where this mount put it (#1550). */
+  u64 fresh_floor_ = ~0ull;
+  /** Pages this mount put, per inode at or past fresh_floor_ (mu_). Kept
+   *  apart from InodeEnt, which the cache may evict mid-write. */
+  std::unordered_map<u64, std::unordered_set<u64>> put_pages_;
+  /** Inodes past fresh_floor_ whose page set outgrew kMaxTrackedPages: their
+   *  pages are no longer vouched for (mu_). */
+  std::unordered_set<u64> untracked_pages_;
+  std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;
   std::vector<PendingFree> pending_frees_;
@@ -361,7 +726,7 @@ class Fs {
   /** Inode ids below this are reserved durably (in the superblock); minting
    *  past it first raises it by kIdBlock (single.md I6). */
   u64 ino_ceiling_ = 2;
-  static constexpr u64 kIdBlock = 4096;
+  static constexpr u64 kIdBlock = 65536;
 
   // durability thread
   std::mutex dmu_;  ///< serializes flush/write-back
@@ -384,6 +749,20 @@ class Fs {
   /** Set while Mount replays the journal: applies probe the store for
    *  items a record creates (live creates mint fresh ids, so never do). */
   bool replaying_ = false;
+
+  // file data durability (one shared data tag)
+  /** Data puts/deletes completed (bumped after each returns). */
+  std::atomic<u64> data_ops_{0};
+  /** data_ops_ when the last successful data sync started. */
+  std::atomic<u64> data_synced_{0};
+  /** The runtime NoteRuntime last saw (Store::Generation). */
+  std::atomic<u64> data_generation_{0};
+  std::mutex sync_mu_;  ///< one data sync at a time (group commit)
+  /** Per-page cleanup: ino -> one past its highest stored page, scanned
+   *  once per mount on first need (px_mu_). */
+  std::mutex px_mu_;
+  bool px_built_ = false;
+  std::unordered_map<u64, u64> px_ends_;
 };
 
 }  // namespace clio::cte::single_fs

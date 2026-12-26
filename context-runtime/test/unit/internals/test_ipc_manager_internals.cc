@@ -73,6 +73,76 @@ TEST_CASE("IpcInternals - SWIM node state tracking", "[ipc][swim]") {
   REQUIRE(true);
 }
 
+TEST_CASE("IpcInternals - a fast restart counts as a loss", "[ipc][swim]") {
+  EnsureInitialized();
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+  const u64 peer = 535353;
+  const u64 before = ipc->LastLivenessChangeNs();
+
+  SECTION("The first process heard, and more from it, are no loss");
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 1));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 1));
+  REQUIRE(ipc->LastLivenessChangeNs() == before);
+
+  SECTION("Another process, with no death declared, dates the loss to the "
+          "old one's last message");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(ipc->NotePeerIncarnation(peer, 2));
+  REQUIRE(ipc->LastLivenessChangeNs() > before);
+  REQUIRE(ipc->LivenessAgeNs() >= 250ull * 1000 * 1000);
+
+  SECTION("Whoever sees the new incarnation noted sees the loss");
+  // Receive threads note one peer's messages concurrently (#1561): the one
+  // told "already known" may be completing an fsync's sync.
+  bool ok = true;
+  for (u64 inc = 3; inc < 2003; ++inc) {
+    (void)ipc->NotePeerIncarnation(peer, inc - 1);
+    const u64 heard = ipc->LastLivenessChangeNs();
+    std::this_thread::sleep_for(std::chrono::microseconds(20));
+    (void)ipc->NotePeerIncarnation(peer, inc - 1);
+    std::atomic<int> ready{0};
+    std::atomic<bool> bad{false};
+    auto note = [&]() {
+      ready.fetch_add(1);
+      while (ready.load() < 2) {
+      }
+      (void)ipc->NotePeerIncarnation(peer, inc);
+      if (ipc->LastLivenessChangeNs() <= heard) bad.store(true);
+    };
+    std::thread other(note);
+    note();
+    other.join();
+    ok = ok && !bad.load();
+  }
+  REQUIRE(ok);
+}
+
+TEST_CASE("IpcInternals - a late message of a replaced process is no restart",
+          "[ipc][swim]") {
+  EnsureInitialized();
+  auto *ipc = CLIO_IPC;
+  REQUIRE(ipc != nullptr);
+  const u64 peer = 535354;
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 11));
+  REQUIRE(ipc->NotePeerIncarnation(peer, 12));
+  const u64 restart = ipc->LastLivenessChangeNs();
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // Read in the order old, new, old, new: one restart (#1730).
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 11));
+  // What the old process acknowledged in it is lost: an fsync must see that.
+  const u64 late = ipc->LastLivenessChangeNs();
+  REQUIRE(late > restart);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 12));
+  REQUIRE(ipc->LastLivenessChangeNs() == late);
+
+  // The next real restart still counts, and ends the process that ran.
+  REQUIRE(ipc->NotePeerIncarnation(peer, 13));
+  REQUIRE_FALSE(ipc->NotePeerIncarnation(peer, 12));
+}
+
 TEST_CASE("IpcInternals - AllocateBuffer size ladder", "[ipc][alloc]") {
   EnsureInitialized();
   auto *ipc = CLIO_IPC;

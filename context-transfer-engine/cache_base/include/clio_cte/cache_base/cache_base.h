@@ -208,6 +208,16 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
       clio::run::shared_ptr<clio::cte::core::DelBlobTask> &task);
   clio::run::TaskResume DelTag(
       clio::run::shared_ptr<clio::cte::core::DelTagTask> &task);
+  /**
+   * MultiDelTag (a filesystem's purge of deleted files, sent to each
+   * container): this container's copies of every listed tag are discarded
+   * first (dirty bytes die with the file, no later flush lands them), then
+   * the tags' shares are deleted on the persistent chain.
+   * @param task the task; tags_ lists the tags
+   * @return the coroutine resume handle
+   */
+  clio::run::TaskResume MultiDelTag(
+      clio::run::shared_ptr<clio::cte::core::MultiDelTagTask> &task);
   clio::run::TaskResume TruncateBlob(
       clio::run::shared_ptr<clio::cte::core::TruncateBlobTask> &task);
   clio::run::TaskResume MultiPutBlob(
@@ -220,6 +230,17 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *  (null tag: every copy), per the mode in posix_unlink_. */
   clio::run::TaskResume DropTagCopies(
       clio::run::shared_ptr<clio::cte::core::DelTagTask> &task);
+  /**
+   * Flush and/or drop this container's copies of one tag (null tag: every
+   * copy).
+   * @param tag the tag
+   * @param flush true: flush dirty copies before dropping them; false:
+   *        discard them
+   * @param first set to the first nonzero drop result (left 0 otherwise)
+   * @return the coroutine resume handle
+   */
+  clio::run::TaskResume DropCopiesOf(TagId tag, bool flush,
+                                     clio::run::u32 *first);
   /**
    * Every other core verb: flush the dirty data it must observe (the blob,
    * or the tag), drop copies a device-side write would make stale, then
@@ -243,6 +264,9 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 containers_ = 0;
     clio::run::u64 liveness_change_ns_ = 0;
     clio::run::u64 liveness_age_ns_ = ~0ull;
+    std::vector<clio::run::u64> dropped_ids_;
+    clio::run::u32 data_rc_ = 0;
+    std::vector<clio::run::u64> failures_;
   };
   /** One volatile copy this owner keeps (always the whole blob). */
   struct Entry {
@@ -251,6 +275,13 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 size_ = 0;      ///< logical size of the copy
     std::vector<Extent> dirty_;    ///< ranges newer than persistent
     clio::run::u64 last_ns_ = 0;   ///< LRU
+    clio::run::u64 written_ns_ = 0;  ///< last write to dirty_ (steady clock)
+    /** @return the context to write dirty_ to persistent with */
+    core::Context FlushCtx() const {
+      core::Context ctx;
+      ctx.written_at_ns_ = written_ns_;
+      return ctx;
+    }
   };
 
   /**
@@ -299,12 +330,82 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   };
 
   static std::string Key(const TagId &tag, const std::string &name);
-  /** Serialize operations on one blob (yields while another holds it). */
+  /** Serialize operations on one blob (yields while another holds it, or
+   *  while readers hold it shared). A waiting writer keeps new readers out. */
   clio::run::TaskResume Lock(std::string key);
   void Unlock(const std::string &key);
+  /**
+   * Take a blob for reading: any number of readers hold it together, never
+   * with a writer (Lock). Yields while a writer holds or waits for it.
+   * @param key the blob's key
+   */
+  clio::run::TaskResume LockShared(std::string key);
+  /** Release a LockShared. @param key the blob's key */
+  void UnlockShared(const std::string &key);
+  /**
+   * Claim the fill of a blob, so concurrent readers do not fill it twice.
+   * @param key the blob's key
+   * @return true when this caller is the one to fill it
+   */
+  bool ClaimFill(const std::string &key);
+  /** Release a ClaimFill. @param key the blob's key */
+  void ReleaseFill(const std::string &key);
+  /**
+   * @param key the blob's key
+   * @return true when the blob has a volatile copy readers may use (not one
+   *         a fill is still installing)
+   */
+  bool CachedForRead(const std::string &key);
+  /**
+   * Read a GetBlob's regions from the volatile copy.
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param rc out: the first failing return code, or 0
+   */
+  clio::run::TaskResume ReadVolatile(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      clio::run::u32 *rc);
+  /**
+   * After a read through to persistent, copy the whole blob into volatile
+   * when the fill mode admits it (and volatile is not full of dirty copies).
+   * @param task the GetBlob that missed
+   * @param name the blob's name
+   * @param key the blob's key
+   */
+  clio::run::TaskResume FillAfterMiss(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key);
+  /**
+   * Serve a GetBlob holding the blob shared: from its copy, or through to
+   * persistent (one reader then fills). Readers of one blob run together.
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param key the blob's key
+   * @param served out: false when the copy failed to serve, so the caller
+   *        retries under GetBlobLocked (which drops it)
+   */
+  clio::run::TaskResume GetBlobShared(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key, bool *served);
+  /**
+   * Serve a GetBlob holding the blob exclusively (the path before shared
+   * reads; still taken when a copy fails to serve).
+   * @param task the GetBlob
+   * @param name the blob's name
+   * @param key the blob's key
+   */
+  clio::run::TaskResume GetBlobLocked(
+      clio::run::shared_ptr<clio::cte::core::GetBlobTask> &task, std::string name,
+      std::string key);
   bool Cached(const std::string &key, clio::run::u64 *size = nullptr);
   void Touch(const std::string &key);
   bool ShouldFill(const std::string &key);
+  /**
+   * Mark a blob larger than fill_max_size: ShouldFill says no to it until
+   * the miss counts are reset (they are bounded at kMaxMissCounts).
+   * @param key the blob's key
+   */
+  void NoteTooBigToFill(const std::string &key);
   /**
    * Make room for a write by dropping clean copies only: with write-around
    * on, a put that still finds no room is written through itself rather
@@ -387,6 +488,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::TaskResume MakeRoom(std::string key, clio::run::u64 size,
                                  bool *bypass);
+  /**
+   * Test hook: once a peer has held this node dead, hold a fill for
+   * CLIO_TEST_CACHE_FILL_DELAY_MS (unset: no delay) between its read from
+   * persistent and its insert, so a hand-back can land in between (#1564).
+   * @param tag blob's tag
+   * @param name blob name
+   */
+  clio::run::TaskResume TestDelayFill(TagId tag, std::string name);
   /** Copy the whole persistent blob into volatile (lock held). */
   clio::run::TaskResume FillFromPersistent(TagId tag, std::string name,
                                            clio::run::u64 size,
@@ -432,6 +541,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     TagId tag_;
     std::string name_;
     Extent ext_;
+    core::Context ctx_;  ///< when it was written (Entry::FlushCtx)
     ctp::ipc::FullPtr<char> buf_;
     clio::run::u32 owner_ = 0;  ///< the blob's owner (where it lands)
     clio::run::Future<core::GetBlobTask> get_;
@@ -566,10 +676,26 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   void DirtyTotals(clio::run::u64 *blobs, clio::run::u64 *bytes);
   /**
+   * Sum the dirty bytes held here, reading only the dirty index (not every
+   * copy), so it is cheap while little is dirty.
+   * @return the dirty bytes of every copy with dirty ranges
+   */
+  clio::run::u64 DirtyBytes();
+  /**
    * @return the "stats" Monitor answer: a msgpack map of the policy, the
    *         draining state, dirty and cached totals and every counter
    */
   std::string PackStats();
+  /**
+   * Test hook: while the file CLIO_TEST_CACHE_SIZE_FAIL_FILE names exists,
+   * one question for a persistent blob's size fails; the file is removed.
+   * @param rc the real return code
+   * @return rc, or kGetBlobIoErrorRc for the one that fails
+   */
+  static clio::run::u32 TestSizeRc(clio::run::u32 rc);
+  /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
+   *  so a flush comes later than changes made elsewhere. */
+  clio::run::TaskResume TestHoldFlush();
   /**
    * Flush blobs through a window of ranges in flight (see FlushAll). Blobs
    * another container owns (FlushKey::foreign_) land on their owner; the
@@ -616,6 +742,15 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * -- and are sent on to the owner, which holds the blob's only copy.
    */
   clio::run::u32 OwnerOf(const TagId &tag, const std::string &name);
+  /**
+   * Whether this container has a blob only while its owner is down. Writes
+   * to it are never buffered here: buffered, they would land on the owner
+   * after its return as if made then, over what it took in since (#1592).
+   * Written through, they are handed back as changes of their own time.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   */
+  bool StandsIn(const TagId &tag, const std::string &name);
   /**
    * Write a put through: into persistent here when this container owns the
    * blob, else to its owner.
@@ -749,6 +884,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** A DropOrphans pass is running. */
   std::atomic<bool> orphan_scan_{false};
   std::unordered_set<std::string> busy_;
+  /** Readers holding a blob shared (LockShared), by key. Guarded by mu_. */
+  std::unordered_map<std::string, clio::run::u32> shared_;
+  /** Blobs a writer waits for: new readers stay out. Guarded by mu_. */
+  std::unordered_map<std::string, clio::run::u32> want_x_;
+  /** Blobs being filled by a reader (ClaimFill). Guarded by mu_. */
+  std::unordered_set<std::string> filling_;
   /** (tag major, tag minor): the key the dirty index groups copies by. */
   using TagKey = std::pair<clio::run::u32, clio::run::u32>;
   /**

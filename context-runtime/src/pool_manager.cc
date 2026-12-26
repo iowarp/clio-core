@@ -270,6 +270,7 @@ bool PoolManager::RegisterContainer(PoolId pool_id, ContainerId container_id,
       info.local_container_ = info.containers_[container_id];
     }
   }
+  ForgetMissingPool(pool_id);
 
   // Let the ChiMod publish its web-dashboard assets and routes (issue #990).
   // Outside the metadata lock: a RegisterViz() override is module code that may
@@ -587,6 +588,45 @@ void PoolManager::PlugContainer(PoolId pool_id, ContainerId container_id) {
 bool PoolManager::WasDestroyed(PoolId pool_id) const {
   std::lock_guard<std::mutex> lk(destroyed_pools_mu_);
   return destroyed_pools_.count(pool_id) != 0;
+}
+
+bool PoolManager::GiveUpOnPool(PoolId pool_id) {
+  if (IsPoolCreating(pool_id)) return false;
+  auto *config = CLIO_CONFIG_MANAGER;
+  const u32 wait_ms = config->GetMissingPoolWaitMs();
+  const bool destroyed = WasDestroyed(pool_id);
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lk(missing_pools_mu_);
+  auto [it, first] = missing_pools_.try_emplace(pool_id);
+  MissingPool &m = it->second;
+  // Not asked for in a long time: it gets the full wait again.
+  if (first || now - m.last_ > std::chrono::minutes(10)) {
+    m.since_ = now;
+    m.gave_up_ = false;
+    if (!destroyed) {
+      HLOG(kWarning, "Pool {} is not on this node; tasks for it wait up to {} "
+           "ms (runtime.missing_pool_wait_ms)", pool_id, wait_ms);
+    }
+  }
+  m.last_ = now;
+  if (!destroyed && now - m.since_ < std::chrono::milliseconds(wait_ms)) {
+    return false;
+  }
+  if (!m.gave_up_) {
+    m.gave_up_ = true;
+    HLOG(kError, "Pool {} {}; its tasks fail until it is created", pool_id,
+         destroyed ? "was destroyed on this node"
+                   : "did not appear on this node in time");
+  }
+  return true;
+}
+
+void PoolManager::ForgetMissingPool(PoolId pool_id) {
+  std::lock_guard<std::mutex> lk(missing_pools_mu_);
+  if (missing_pools_.erase(pool_id) != 0) {
+    HLOG(kInfo, "Pool {} is on this node now; tasks waiting for it go on",
+         pool_id);
+  }
 }
 
 bool PoolManager::HasPool(PoolId pool_id) const {

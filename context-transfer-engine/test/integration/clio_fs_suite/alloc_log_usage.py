@@ -3,7 +3,8 @@
 Usage: python3 alloc_log_usage.py <data dir>
 Replays every *.alloc_log (40-byte AllocLogRecord: u32 type, u32 group,
 u32 block_type, u32 reserved, u64 offset, u64 size, u64 row; type 1 =
-alloc, 2 = free) and prints "<tier file> <live MiB> <allocs> <frees>".
+alloc, 2 = free, 5 = dropped but held until the metadata log is durable: not
+counted as live, it counts as free space) and prints "<tier file> <live MiB> <allocs> <frees>".
 """
 import glob
 import os
@@ -30,9 +31,9 @@ def live_bytes(path, group=None):
     if typ == 1:
       live[(grp, boff)] = size
       na += 1
-    elif typ == 2:
-      live.pop((grp, boff), None)
-      nf += 1
+    elif typ in (2, 5):
+      if live.pop((grp, boff), None) is not None:
+        nf += 1
   return sum(live.values()), na, nf
 
 

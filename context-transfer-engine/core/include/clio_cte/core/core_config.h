@@ -65,9 +65,13 @@ struct PerformanceConfig {
   /** fsync(2) through clio-fs: false ("durable", the default) returns only
    *  once the devices holding the file's bytes are synced, with the metadata
    *  WAL that locates them (the write-back cache flushes dirty volatile
-   *  copies first); true ("deferred") returns at once and leaves durability
-   *  to the periodic cache flush and flush_metadata tasks. */
+   *  copies first); true ("deferred") returns at once and makes nothing
+   *  durable: a power loss can take everything since the last commit round,
+   *  and none runs on a timer. */
   bool fsync_deferred_;
+  /** Freed extents stay allocated until the WAL that drops them is durable
+   *  (#1605). Passing this many held bytes starts a WAL sync. */
+  clio::run::u64 held_free_limit_bytes_;
 
   PerformanceConfig()
       : target_stat_interval_ms_(5000),
@@ -82,7 +86,8 @@ struct PerformanceConfig {
         flush_metadata_period_ms_(5000),
         metadata_log_path_(""),
         transaction_log_capacity_bytes_(32ULL * 1024ULL * 1024ULL),
-        fsync_deferred_(false) {}
+        fsync_deferred_(false),
+        held_free_limit_bytes_(1ULL << 30) {}
 };
 
 /**

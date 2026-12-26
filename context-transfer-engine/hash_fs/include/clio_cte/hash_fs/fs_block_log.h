@@ -47,8 +47,9 @@
  * or failed blocks, and when the log outgrows dir_log_compact_bytes) or
  * APPENDS one delta frame. A read takes the last valid image as the base and
  * applies the delta frames after it in order, stopping at the first frame
- * that is truncated, corrupt, or does not follow the block's version. Bytes
- * past that point are a torn append or an unusable tail and are ignored.
+ * that is truncated or corrupt: bytes past that point are a torn append and
+ * are ignored. A change that does not follow the block's version is never
+ * expected; it is reported, and applied if it is newer (DecodeBlockLog).
  *
  * Earlier clio-fs wrote a bare EncodeTableBlock image with no frame. Every
  * bare image begins with kTableBlockMagic ("CIT1") or kOldDirBlockMagic
@@ -94,6 +95,12 @@ struct BlockLogInfo {
   size_t valid_bytes_ = 0;  ///< bytes through the last frame applied
   size_t base_bytes_ = 0;   ///< bytes through the last image frame applied
   bool bad_tail_ = false;   ///< bytes past valid_bytes_ were not applied
+  /** Changes older than the block they follow: a copy that was no longer in
+   *  use wrote them, and they are not in the block. A log never holds any. */
+  size_t stale_ = 0;
+  /** Changes applied although some before them are missing (#1683): an old
+   *  image was written over the block, and later changes appended to it. */
+  size_t after_gap_ = 0;
 
   /** @return bytes of delta frames after the base image */
   size_t DeltaBytes() const { return valid_bytes_ - base_bytes_; }
@@ -104,7 +111,12 @@ struct BlockLogInfo {
    * has an unusable tail. A single clean image needs nothing.
    * @return true when the next commit should compact the blob
    */
-  bool NeedsImage() const { return legacy_ || frames_ != 1 || bad_tail_; }
+  bool NeedsImage() const {
+    return legacy_ || frames_ != 1 || bad_tail_ || Damaged();
+  }
+
+  /** @return whether the log holds what no commit leaves behind */
+  bool Damaged() const { return stale_ != 0 || after_gap_ != 0; }
 };
 
 /** One write a commit makes to a block's blob. */
@@ -112,6 +124,12 @@ struct BlockBlobWrite {
   bool append_ = false;            ///< append the frame; else replace the blob
   std::string bytes_;              ///< the frame to write (empty: no write)
   clio::run::u64 expect_end_ = 0;  ///< append: the blob length it must land at
+  /// Put flags for an image that finds no space (kCtePutReserve...), or 0.
+  clio::run::u32 reserve_flags_ = 0;
+  /** Set by a failed write that found no space for its bytes: nothing was
+   *  written, so the blob still holds what it held before. After any other
+   *  failure the blob may hold the old state or the new one. */
+  bool refused_ = false;
 };
 
 /**
@@ -181,11 +199,14 @@ size_t ForEachBlockFrame(
 
 /**
  * Decode a block blob in either form. A log is read from its last valid
- * image frame, then each later delta frame is replayed onto it (ReplayTableDelta);
- * replay ends at the first frame that is invalid or does not follow the block,
- * which is logged. A bare image is decoded as before. Replayed state is
- * normalized to the durable form (pending rows dropped, leaving rows live,
- * unsealed), as a crash aborts the operations that set them.
+ * image frame, then each later delta frame is replayed onto it
+ * (ReplayTableDelta); replay ends at the first frame that is invalid. A change
+ * older than the block is left out. One that is newer but does not follow it
+ * is applied: the changes between are gone, and leaving it out would lose
+ * more. Both mean the log was damaged and are logged and counted in `info`. A
+ * bare image is decoded as before. Replayed state is normalized to the durable
+ * form (pending rows dropped, leaving rows live, unsealed), as a crash aborts
+ * the operations that set them.
  * @param data blob bytes (trailing bytes are ignored)
  * @param len blob length
  * @param out receives the block

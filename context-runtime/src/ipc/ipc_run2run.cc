@@ -56,6 +56,7 @@ extern "C" void clio_evlat_add(int which, unsigned long long cycles);
 #include <atomic>
 #include <unordered_set>
 #include <mutex>
+#include <cstdlib>
 #include <fstream>
 #include <cerrno>
 #include <chrono>
@@ -79,22 +80,29 @@ static bool IsProbeTask(const clio::run::Task &t) {
          t.method_ == clio::run::admin::Method::kQueryTaskProgress;
 }
 
-bool Run2RunTestPartitioned(u32 node_id) {
+bool Run2RunTestPartitioned(u32 node_id, bool incoming) {
   static const char *path = std::getenv("CLIO_TEST_PARTITION_FILE");
   if (path == nullptr || *path == '\0') return false;
   static std::mutex mu;
-  static std::unordered_set<u32> blocked;
+  static std::unordered_set<u32> blocked, blocked_out;
   static std::chrono::steady_clock::time_point read_at{};
   std::lock_guard<std::mutex> g(mu);
   const auto now = std::chrono::steady_clock::now();
   if (now - read_at > std::chrono::milliseconds(500)) {
     read_at = now;
     blocked.clear();
+    blocked_out.clear();
     std::ifstream in(path);
-    u32 id = 0;
-    while (in >> id) blocked.insert(id);
+    std::string word;
+    while (in >> word) {
+      const bool out_only = word[0] == 'o';
+      const u32 id = static_cast<u32>(
+          std::strtoul(word.c_str() + (out_only ? 1 : 0), nullptr, 10));
+      (out_only ? blocked_out : blocked).insert(id);
+    }
   }
-  return blocked.count(node_id) != 0;
+  return blocked.count(node_id) != 0 ||
+         (!incoming && blocked_out.count(node_id) != 0);
 }
 
 
@@ -299,6 +307,22 @@ void IpcManagerRun2Run::SendInTransmitReplica(
 // SendIn
 // =============================================================================
 
+void IpcManagerRun2Run::FailUnsendable(
+    const clio::run::shared_ptr<clio::run::Task> &origin_task,
+    const char *why) {
+  HLOG(kError, "SendIn: failing task {} (pool {}, method {}): {}",
+       origin_task->task_id_, origin_task->pool_id_, origin_task->method_,
+       why);
+  origin_task->SetReturnCode(kUnknownPoolRc);
+  const size_t key = size_t(origin_task.get());
+  {
+    // RecvOutCompleteOriginTask completes only a registered origin.
+    std::lock_guard<std::mutex> lk(send_map_mutex_);
+    send_map_[key] = origin_task;
+  }
+  RecvOutCompleteOriginTask(key, origin_task);
+}
+
 void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_task) {
   clio::run::evlat::ScopedSpan ev_span(clio::run::evlat::kOriginSend,
                                        clio::run::evlat::kBusyNetSend);
@@ -313,8 +337,12 @@ void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_tas
   auto container =
       pool_manager->GetStaticContainer(origin_task->pool_id_).get();
   if (container == nullptr) {
-    HLOG(kError, "SendIn: container not found for pool_id {}",
-         origin_task->pool_id_);
+    // A pool this node does not have yet is retried by RouteTask when the
+    // task runs here; one bound for the network has only this check.
+    FailUnsendable(origin_task,
+                   pool_manager->WasDestroyed(origin_task->pool_id_)
+                       ? "its pool was destroyed on this node"
+                       : "its pool is not on this node");
     return;
   }
 
@@ -871,7 +899,11 @@ void IpcManagerRun2Run::SendOut(clio::run::shared_ptr<clio::run::Task> origin_ta
          origin_task->task_id_.net_key_, target_node_id,
          ipc_manager->IsAlive(target_node_id));
   }
-  if (!ipc_manager->IsAlive(target_node_id) && !probe_answer) {
+  // Nor is an answer parked if only this node misses the origin: with a link
+  // that broke one way the origin still reaches us, holds us alive, and would
+  // wait for the answer for as long as the link is broken.
+  if (!ipc_manager->IsAlive(target_node_id) && !probe_answer &&
+      ipc_manager->MayStandInFor(target_node_id)) {
     HLOG(kWarning,
          "[SendOut] Task {} return node {} is dead, queuing for retry",
          origin_task->task_id_, target_node_id);
@@ -1556,7 +1588,10 @@ void IpcManagerRun2Run::RecvOutCompleteOriginTask(
     auto *scheduler = ipc_manager->GetScheduler();
     worker = scheduler ? scheduler->GetNetRecvWorker() : nullptr;
   }
-  if (worker) {
+  if (worker && origin_task->ExecContainer().get() == nullptr) {
+    // Its pool never appeared here, or was destroyed meanwhile.
+    worker->EndTaskWithoutContainer(origin_task);
+  } else if (worker) {
     worker->EndTask(origin_task, true);
   } else {
     HLOG(kError,

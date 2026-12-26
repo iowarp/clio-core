@@ -285,16 +285,31 @@ int Client::Allocate(u64 ino, u64 end) {
   return static_cast<int>(Go(t)->GetReturnCode());
 }
 
-int Client::Fsync(u64 ino) {
-  auto t = NewOp(SingleFsOp::kFsync);
+int Client::Settle(SingleFsOp op, u64 ino, OpenFile *f) {
+  auto t = NewOp(op);
   t->ino_ = ino;
-  return static_cast<int>(Go(t)->GetReturnCode());
+  if (f != nullptr) {
+    t->flags_ = 1;
+    t->lost_seen_ = f->lost_seen;
+  }
+  auto r = Go(t);
+  int rc = static_cast<int>(r->GetReturnCode());
+  if (f == nullptr || r->mount_ == 0) return rc;
+  f->lost_seen = r->lost_seen_;
+  // The runtime that took this handle's writes is gone, and with it what it
+  // had not made durable: the new one cannot know.
+  if (r->mount_ != f->mount && f->unsynced != 0 && rc == 0) rc = EIO;
+  if (r->mount_ != f->mount || (op == SingleFsOp::kFsync && rc == 0)) {
+    f->unsynced = 0;
+  }
+  f->mount = r->mount_;
+  return rc;
 }
 
-int Client::Flush(u64 ino) {
-  auto t = NewOp(SingleFsOp::kFlush);
-  t->ino_ = ino;
-  return static_cast<int>(Go(t)->GetReturnCode());
+void Client::NoteWrite(int fd) {
+  std::lock_guard<std::mutex> g(fds_mu_);
+  auto it = fds_.find(fd);
+  if (it != fds_.end()) it->second.unsynced++;
 }
 
 // ---- clio::cte::fs::Filesystem ----------------------------------------------
@@ -431,11 +446,15 @@ int Client::OpenFd(const std::string &path, int flags, int mode) {
   }
   if (rc != 0) return Fail(rc);
   Forget(a.ino, 1);  // the descriptor holds an open handle instead
-  rc = Open(a.ino, flags);
+  auto t = NewOp(SingleFsOp::kOpen);
+  t->ino_ = a.ino;
+  t->flags_ = static_cast<u32>(flags);
+  auto o = Go(t);
+  rc = static_cast<int>(o->GetReturnCode());
   if (rc != 0) return Fail(rc);
   const int fd = next_fd_.fetch_add(1);
   std::lock_guard<std::mutex> g(fds_mu_);
-  fds_[fd] = OpenFile{a.ino, 0, flags};
+  fds_[fd] = OpenFile{a.ino, 0, flags, o->lost_seen_, o->mount_, 0};
   return fd;
 }
 
@@ -465,6 +484,7 @@ clio::cte::fs::FsSsize Client::WriteFd(int fd, const void *buf,
     end = f.pos + static_cast<u64>(std::max<clio::run::i64>(n, 0));
   }
   if (n < 0) return Fail(static_cast<int>(-n));
+  NoteWrite(fd);
   std::lock_guard<std::mutex> g(fds_mu_);
   fds_[fd].pos = end;
   return n;
@@ -485,6 +505,7 @@ clio::cte::fs::FsSsize Client::PwriteFd(int fd, const void *buf, size_t count,
   if (!GetFile(fd, &f)) return -1;
   const auto n = Write(f.ino, static_cast<u64>(offset),
                        static_cast<const char *>(buf), count);
+  if (n > 0) NoteWrite(fd);
   return n < 0 ? Fail(static_cast<int>(-n)) : n;
 }
 
@@ -534,7 +555,9 @@ int Client::CloseFd(int fd) {
     f = it->second;
     fds_.erase(it);
   }
-  const int rc = Flush(f.ino);
+  // Only a writer's close reports its data's errors.
+  const int rc = (f.flags & O_ACCMODE) == O_RDONLY
+                     ? 0 : Settle(SingleFsOp::kFlush, f.ino, &f);
   Release(f.ino);
   return Fail(rc);
 }
@@ -542,7 +565,17 @@ int Client::CloseFd(int fd) {
 int Client::SyncFd(int fd) {
   OpenFile f;
   if (!GetFile(fd, &f)) return -1;
-  return Fail(Fsync(f.ino));
+  const u64 covered = f.unsynced;
+  const int rc = Settle(SingleFsOp::kFsync, f.ino, &f);
+  std::lock_guard<std::mutex> g(fds_mu_);
+  auto it = fds_.find(fd);
+  if (it != fds_.end()) {
+    // Writes made while the sync ran stay counted.
+    it->second.unsynced -= std::min(it->second.unsynced, covered - f.unsynced);
+    it->second.lost_seen = std::max(it->second.lost_seen, f.lost_seen);
+    it->second.mount = f.mount;
+  }
+  return Fail(rc);
 }
 
 int Client::FtruncateFd(int fd, clio::cte::fs::FsOff length) {

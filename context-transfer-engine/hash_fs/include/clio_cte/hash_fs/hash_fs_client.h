@@ -194,6 +194,15 @@ class Client : public clio::cte::core::Client,
     return true;
   }
 
+  /**
+   * Wait until the root directory can be read, for whoever starts to use the
+   * filesystem. On a new volume it is created only once the nodes know the
+   * volume's version (#1602). Gives up after 30 s, or at once if a newer
+   * build wrote the volume, and logs why.
+   * @return 0, or the errno of the last attempt
+   */
+  int AwaitRoot();
+
   /** CTE client bound to this filesystem's data chain (see BindPools). */
   clio::cte::core::Client *Cte() { return &data_cte_; }
 
@@ -367,6 +376,16 @@ class Client : public clio::cte::core::Client,
                                               size, reserve, mtime_ns);
     task->from_ = from;
     return ipc->Send(task);
+  }
+
+  /**
+   * fsync of a file's inode record: whoever serves the inode stores what it
+   * deferred, and its copies, before this completes.
+   * @param tag_packed the file's packed TagId
+   */
+  clio::run::Future<AdvanceSizeTask> AsyncSyncSize(clio::run::u64 tag_packed) {
+    return AsyncAdvanceSizeAt(clio::run::PoolQuery::Local(), tag_packed, 0,
+                              AdvanceSizeTask::kSync);
   }
 
   /**
@@ -784,36 +803,38 @@ class Client : public clio::cte::core::Client,
    * @param buf source bytes
    * @param count bytes to write
    * @param sync O_SYNC/O_DSYNC (writes already complete before returning)
+   * @param tag the file's packed id, 0 to go through the handle
    * @return bytes written, or -1 with errno set (ENOSPC for a full store,
-   *         ENOMEM when no buffer could be allocated, else EIO).
+   *         EHOSTDOWN when the page is only on a node that is down, ENOMEM
+   *         when no buffer could be allocated, else EIO).
    */
   FsSsize Write(clio::run::u64 handle, const std::string &path,
                 clio::run::u64 off, const void *buf, size_t count,
-                bool sync = false) {
+                bool sync = false, clio::run::u64 tag = 0) {
     (void)path;
     (void)sync;
     if (count == 0) {
       return 0;
     }
     auto *ipc = CLIO_IPC;
-    ctp::ipc::FullPtr<char> staging = ipc->AllocateBuffer(count);
+    ctp::ipc::FullPtr<char> staging = ipc->AcquireScratchBuffer(count);
     if (staging.IsNull()) {
       errno = ENOMEM;
       return -1;
     }
     std::memcpy(staging.ptr_, buf, count);
     auto fut = AsyncWrite(handle, off, count,
-                          ctp::ipc::ShmPtr<>(staging.shm_));
-    fut.Wait();
+                          ctp::ipc::ShmPtr<>(staging.shm_), tag);
+    const bool done = fut.Wait();
     FsSsize ret;
     if (fut->GetReturnCode() == 0) {
       ret = static_cast<FsSsize>(fut->bytes_written_);
     } else {
-      // The chimod reports a full store as ENOSPC; all else is EIO.
-      errno = fut->GetReturnCode() == ENOSPC ? ENOSPC : EIO;
+      const clio::run::u32 rc = fut->GetReturnCode();
+      errno = rc == ENOSPC || rc == EHOSTDOWN ? static_cast<int>(rc) : EIO;
       ret = -1;
     }
-    ipc->FreeBuffer(staging);
+    ipc->ReleaseScratchBuffer(staging, done);
     return ret;
   }
 
@@ -827,21 +848,23 @@ class Client : public clio::cte::core::Client,
    * @param off file offset
    * @param buf destination
    * @param count bytes to read
+   * @param tag the file's packed id, 0 to go through the handle
    * @return bytes read (possibly 0 at EOF), or -1 with errno set.
    */
   FsSsize Read(clio::run::u64 handle, const std::string &path,
-               clio::run::u64 off, void *buf, size_t count) {
+               clio::run::u64 off, void *buf, size_t count,
+               clio::run::u64 tag = 0) {
     if (count == 0) {
       return 0;
     }
     auto *ipc = CLIO_IPC;
-    ctp::ipc::FullPtr<char> shm = ipc->AllocateBuffer(count);
+    ctp::ipc::FullPtr<char> shm = ipc->AcquireScratchBuffer(count);
     if (shm.IsNull()) {
       errno = ENOMEM;
       return -1;
     }
-    auto t = AsyncRead(handle, off, count, ctp::ipc::ShmPtr<>(shm.shm_));
-    t.Wait();
+    auto t = AsyncRead(handle, off, count, ctp::ipc::ShmPtr<>(shm.shm_), tag);
+    const bool done = t.Wait();
     FsSsize ret;
     if (t->GetReturnCode() == 0) {
       size_t got = static_cast<size_t>(t->bytes_read_);
@@ -850,10 +873,10 @@ class Client : public clio::cte::core::Client,
       }
       ret = static_cast<FsSsize>(got);
     } else {
-      errno = EIO;
+      errno = t->GetReturnCode() == EHOSTDOWN ? EHOSTDOWN : EIO;
       ret = -1;
     }
-    ipc->FreeBuffer(shm);
+    ipc->ReleaseScratchBuffer(shm, done);
     return ret;
   }
 
@@ -892,9 +915,12 @@ class Client : public clio::cte::core::Client,
    * Make one tag durable (SyncTagDurable) and apply its unsynced-write
    * window (see UnsyncedNote).
    * @param tag the tag (null is a no-op)
+   * @param peer_lost if given, set when -EIO is the window's (see
+   *        SyncDurable), not a failed sync's
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
-  int SyncTagWindow(const clio::cte::core::TagId &tag);
+  int SyncTagWindow(const clio::cte::core::TagId &tag,
+                    bool *peer_lost = nullptr);
 
   /** Whether getattr reports a path exists, and its size (one task). */
   bool GetAttr(const std::string &path, bool *exists, clio::run::u64 *size) {
@@ -934,6 +960,12 @@ class Client : public clio::cte::core::Client,
     int flags = 0;              ///< open() flags
     /** The file's CTE tag (from the open reply); null = use the tasks. */
     clio::cte::core::TagId tag = clio::cte::core::TagId::GetNull();
+    /** Latest data loss of the file this descriptor reported (LossNote). */
+    clio::run::u64 loss_seen = 0;
+
+    /** @return the tag for a data task: the task then runs on this node's
+     *  container and outlives the home that issued the handle; 0 = none */
+    clio::run::u64 DataTag() const { return tag.IsNull() ? 0 : FsPack(tag); }
   };
 
   /** A path is intercepted iff it carries the clio:: marker. */
@@ -1008,9 +1040,37 @@ class Client : public clio::cte::core::Client,
   FsOff TellFd(int fd) override;
   FsOff SizeFd(int fd) override;
   int CloseFd(int fd) override;
-  /** fsync(2): make the file durable (SyncDurable). Writes are synchronous,
-   *  so there is nothing to drain first. */
+  /** fsync(2): publish what this process buffered (PublishWrites) and make
+   *  the file durable (SyncDurable). A lost write is reported once by every
+   *  descriptor that was open when it was lost, as Linux does. */
   int SyncFd(int fd) override;
+
+ protected:
+  /**
+   * Hand the file's home whatever this process buffered of the file. hash_fs
+   * buffers nothing; a module with a client-side data path overrides it.
+   * @param of the open file
+   * @return 0 or a positive errno
+   */
+  virtual int PublishWrites(const OpenFile &of) {
+    (void)of;
+    return 0;
+  }
+
+  /**
+   * Where an O_APPEND write lands: `count` bytes reserved at the end of the
+   * file by its home, which orders the appends of every node.
+   * @param of the open file
+   * @param count bytes being appended
+   * @param off receives the offset
+   * @return 0 or a positive errno
+   */
+  int ReserveAppend(const OpenFile &of, size_t count, clio::run::u64 *off);
+
+  /** Set a descriptor's offset (after an append). */
+  void SetFdOffset(int fd, clio::run::u64 off);
+
+ public:
 
   // ---- fsync(2) durability (shared by the interceptors and FUSE) ----
 
@@ -1023,7 +1083,16 @@ class Client : public clio::cte::core::Client,
   static bool FsyncDeferred();
 
   /**
+   * Take a failed write of a tag on this node that this process has not
+   * reported yet. Other processes and nodes still learn of it (#1732).
+   * @param tag the tag
+   * @return the failed write's rc, or 0
+   */
+  clio::run::u32 TakeWriteFailure(const clio::cte::core::TagId &tag);
+
+  /**
    * Make one CTE tag durable: SyncTag, broadcast to every core container.
+   * Fails once per process for a write that failed on any node.
    * @param tag the tag (null is a no-op)
    * @param lost_node out (optional): a container's node was down
    * @param liveness_change_ns out (optional): when the latest peer death the
@@ -1031,16 +1100,19 @@ class Client : public clio::cte::core::Client,
    *        steady clock (SteadyNowNs), 0 if none: the reply's receive time
    *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
    *        enters it and transit can only make it later
+   * @param dropped out (optional): appended SyncTagTask::dropped_ids_
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
-                            clio::run::u64 *liveness_change_ns = nullptr);
+                            clio::run::u64 *liveness_change_ns = nullptr,
+                            std::vector<clio::run::u64> *dropped = nullptr);
 
   /**
-   * fsync(2)'s size step: fsync the size log at the file's stream home.
+   * fsync(2)'s size step: whoever serves the inode stores its record, with
+   * its copies, and syncs the size log.
    * @param tag the file's tag (null, or an id without a home: nothing to do)
-   * @return 0 or -EIO
+   * @return 0, -ENOSPC or -EIO
    */
   static int SyncFileSize(const clio::cte::core::TagId &tag);
 
@@ -1058,9 +1130,16 @@ class Client : public clio::cte::core::Client,
    * and the name all survive power loss.
    * @param tag the file's tag (null: only the directory)
    * @param dir the directory whose entries must be durable
+   * @param peer_lost if given, set when -EIO is the unsynced window's: a
+   *        node that may have held the bytes died, or dropped a write it had
+   *        buffered (#1592). The window is closed by
+   *        this report, so what is written after it can be synced. Also set
+   *        when only the size could not be stored: it stays pending, and the
+   *        next fsync stores it (#1690).
    * @return 0, -ENOSPC or -EIO
    */
-  int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir);
+  int SyncDurable(const clio::cte::core::TagId &tag, const std::string &dir,
+                  bool *peer_lost = nullptr);
 
   /**
    * fsync every filesystem container's system records (SyncMeta,

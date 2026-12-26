@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "simple_test.h"
+#include <clio_cte/hash_fs/fs_block_log.h>
 #include <clio_cte/hash_fs/fs_canonical.h>
 #include <clio_cte/hash_fs/fs_inode.h>
 #include <clio_cte/hash_fs/fs_inode_table.h>
@@ -294,6 +295,51 @@ TEST_CASE("inode_table_batch_source", "[fs][inodetable]") {
   // Mixed stays mixed.
   REQUIRE(MergeBatchSource(false, kBatchMixed, a) == kBatchMixed);
   REQUIRE(MergeBatchSource(false, kBatchMixed, kBatchLocal) == kBatchMixed);
+}
+
+// #1683: a dropped copy of a block wrote to its log, or wrote its old image
+// over the block, and the home went on appending.
+TEST_CASE("block_log_damaged_by_an_old_copy", "[fs][inodetable]") {
+  InodeTableBlock home;
+  home.dir_ = 7;
+  home.version_ = 4;
+  home.rows_["a"] = InodeRow{1, kFsTypeFile, "a", kRowLive};
+  InodeTableBlock old = home;                      // the dropped copy
+  const std::string old_image = MakeImageWrite(old).bytes_;
+  home.version_ += 1000;                           // as a reload does
+  const std::string image = MakeImageWrite(home).bytes_;
+  const std::string stray = MakeDeltaWrite({HomeInsert(&old, "s")}).bytes_;
+  const TableDelta b = HomeInsert(&home, "b"), c = HomeInsert(&home, "c");
+  const std::string later =
+      MakeDeltaWrite({b}).bytes_ + MakeDeltaWrite({c}).bytes_;
+
+  InodeTableBlock got;
+  BlockLogInfo info;
+  std::string log = image + later;                 // sound
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE_FALSE(info.Damaged());
+  REQUIRE(got.rows_.size() == 3);
+
+  log = image + stray + later;                     // a stray change
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE(info.stale_ == 1);
+  REQUIRE(info.NeedsImage());
+  REQUIRE(got.rows_.count("s") == 0);
+  REQUIRE(got.rows_.count("b") == 1);
+  REQUIRE(got.rows_.count("c") == 1);
+
+  log = old_image + later;                         // an old image
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE(info.after_gap_ == 1);
+  REQUIRE(info.NeedsImage());
+  REQUIRE(got.version_ == home.version_);
+  REQUIRE(got.rows_.size() == 3);
+
+  log = image + later + stray.substr(0, stray.size() / 2);  // a torn append
+  REQUIRE(DecodeBlockLog(log.data(), log.size(), &got, &info));
+  REQUIRE_FALSE(info.Damaged());
+  REQUIRE(info.bad_tail_);
+  REQUIRE(got.rows_.size() == 3);
 }
 
 TEST_CASE("inode_table_owed_deltas", "[fs][inodetable]") {
@@ -823,6 +869,8 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   a.parent_key_ = "games";
   a.volume_flags_ = kVolumeCaseInsensitive;
   a.fold_version_ = kFsFoldTableVersion;
+  a.birth_ = 1234567;
+  ChangeLinks(&a, 2, 1);
   const std::string rec = EncodeInodeRecord(a, 0, 3, true);
   Inode b;
   clio::run::u64 size = 99;
@@ -843,6 +891,31 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   REQUIRE(size == 0);
   REQUIRE(writer == 3);
   REQUIRE(fresh);
+  REQUIRE(b.birth_ == 1234567);
+  REQUIRE(b.links_from_ == 0);
+  REQUIRE(b.links_.size() == 1);
+  REQUIRE(b.links_[0].container_ == 2);
+  REQUIRE(b.links_[0].made_ == 1);
+  REQUIRE(b.links_[0].removed_ == 0);
+  // Nothing is added for a file nobody linked; nor in earlier builds, whose
+  // records say so by the flag.
+  a.links_.clear();
+  const std::string plain = EncodeInodeRecord(a, 0, 3, true);
+  REQUIRE(plain.size() + 8 + 4 + 20 == rec.size());
+  REQUIRE(DecodeInodeRecord(plain, &b, &size, &writer, &fresh));
+  REQUIRE(b.links_from_ == 0);
+  REQUIRE(b.links_.empty());
+  REQUIRE(b.birth_ == 1234567);
+  a.links_from_ = kLinksUncounted;
+  const std::string before = EncodeInodeRecord(a, 0, 3, true);
+  REQUIRE(before.size() == plain.size());
+  REQUIRE(DecodeInodeRecord(before, &b, &size, &writer, &fresh));
+  REQUIRE(b.links_from_ == kLinksUncounted);
+  // Records of builds before birth_ end there.
+  REQUIRE(DecodeInodeRecord(before.substr(0, before.size() - 8), &b, &size,
+                            &writer, &fresh));
+  REQUIRE(b.links_from_ == kLinksUncounted);
+  REQUIRE(b.birth_ == 0);
   // A record of the earlier format ("CFI1") is refused.
   std::string old = rec;
   std::string magic_old;
@@ -852,6 +925,137 @@ TEST_CASE("inode_record_codec", "[fs][inode]") {
   // A truncated record is refused.
   REQUIRE_FALSE(DecodeInodeRecord(rec.substr(0, rec.size() - 2), &b, &size,
                                   &writer, &fresh));
+}
+
+TEST_CASE("split_replaces_only_older", "[fs][table]") {
+  InodeTableBlock there;
+  there.dir_ = 7;
+  there.index_ = 1;
+  there.version_ = 10;
+  there.rows_["a"] = InodeRow();
+  InodeTableBlock late = there;
+  REQUIRE(MayReplaceBlock(there, late));  // sent twice
+  late.rows_["b"] = InodeRow();
+  // Both sides of a cut split the block: same version, other names (#1768).
+  REQUIRE_FALSE(MayReplaceBlock(there, late));
+  late.version_ = 9;
+  REQUIRE_FALSE(MayReplaceBlock(there, late));
+  late.version_ = 11;
+  REQUIRE(MayReplaceBlock(there, late));
+}
+
+/** A file after these link changes, {container, +names or -names} each. */
+static Inode Linked(
+    std::vector<std::pair<clio::run::u32, clio::run::i64>> changes) {
+  Inode a;
+  a.birth_ = 7;
+  for (const auto &c : changes) ChangeLinks(&a, c.first, c.second);
+  return a;
+}
+
+/** Merge the records of `old`, written at 10, and `now`, written at 20, both
+ *  ways round: all is the newer one's, but it has `nlink` links. */
+static void CheckMerge(Inode old, Inode now, clio::run::u32 nlink) {
+  old.ctime_ = 10;
+  now.ctime_ = 20;
+  const std::string a = EncodeInodeRecord(old, 10, 3, false);
+  const std::string b = EncodeInodeRecord(now, 20, 3, false);
+  for (bool swap : {false, true}) {
+    std::string rec = swap ? b : a;
+    bool taken = false;
+    MergeRecord(&rec, swap ? a : b, false, &taken);
+    REQUIRE(taken == !swap);
+    Inode m;
+    clio::run::u64 size = 0;
+    clio::run::u32 writer = 0;
+    REQUIRE(DecodeInodeRecord(rec, &m, &size, &writer, nullptr));
+    REQUIRE(size == 20);
+    REQUIRE(m.ctime_ == 20);
+    REQUIRE(m.nlink_ == nlink);
+    REQUIRE(m.orphan_ == (nlink == 0));
+    // With what it was made from, it stays as it is.
+    REQUIRE_FALSE(MergeRecord(&rec, a, false, &taken));
+    REQUIRE_FALSE(MergeRecord(&rec, b, false, &taken));
+  }
+}
+
+TEST_CASE("inode_record_merge_links", "[fs][inode]") {
+  // One side of a cut changed the links, the other wrote later (#1676).
+  CheckMerge(Linked({{1, 1}}), Linked({}), 2);
+  CheckMerge(Linked({{0, 1}, {1, -1}}), Linked({{0, 1}}), 1);
+  CheckMerge(Linked({{1, -1}}), Linked({}), 0);
+  // Just an old copy: the newer record knows of all its changes.
+  CheckMerge(Linked({{0, 1}}), Linked({{0, 1}, {0, -1}}), 1);
+  CheckMerge(Linked({}), Linked({{1, 1}}), 2);
+}
+
+TEST_CASE("inode_record_merge_links_both_sides", "[fs][inode]") {
+  // A name made on each side.
+  CheckMerge(Linked({{1, 1}}), Linked({{0, 1}}), 3);
+  // One made and removed again at the home: at least the 2 there are.
+  CheckMerge(Linked({{1, 1}}), Linked({{0, 1}, {0, -1}}), 3);
+  // Each removed one of two names, perhaps the same.
+  CheckMerge(Linked({{0, 1}, {1, -1}}), Linked({{0, 1}, {0, -1}}), 1);
+  // As many changes on both sides, the count differs.
+  CheckMerge(Linked({{0, 2}, {1, 1}}), Linked({{0, 2}, {0, -1}}), 4);
+}
+
+TEST_CASE("inode_record_links_taken_back", "[fs][inode]") {
+  // A link refused at the home was counted and taken back: no trace of it.
+  Inode home = Linked({{0, 1}});
+  const Inode between = home;
+  ChangeLinks(&home, 0, -1, true);
+  REQUIRE(home.nlink_ == 1);
+  REQUIRE(home.links_.empty());
+  CheckMerge(Linked({{1, 1}}), home, 2);
+  // A copy from in between: one too many, never too few.
+  CheckMerge(between, home, 2);
+  // Taken back where another container counted it: a removal.
+  Inode moved = between;
+  ChangeLinks(&moved, 1, -1, true);
+  REQUIRE(moved.nlink_ == 1);
+  REQUIRE(moved.links_.size() == 2);
+  CheckMerge(between, moved, 1);
+}
+
+TEST_CASE("inode_record_merge_links_not_counted", "[fs][inode]") {
+  // A record of an earlier build does not say: the newer one counts whole.
+  Inode old_build = Linked({});
+  old_build.links_from_ = kLinksUncounted;
+  CheckMerge(Linked({{1, 1}}), old_build, 1);
+  old_build.nlink_ = 2;
+  CheckMerge(old_build, Linked({}), 1);
+  CheckMerge(old_build, old_build, 2);
+  // Two counted from the same record of one do; from different ones, not.
+  Inode a = Linked({{1, 1}}), b = Linked({});
+  a.links_from_ = b.links_from_ = 5;
+  CheckMerge(a, b, 2);
+  b.links_from_ = 6;
+  CheckMerge(a, b, 1);
+  // Nor two files made under one id (#1727).
+  b = Linked({});
+  b.birth_ = 8;
+  CheckMerge(Linked({{1, 1}}), b, 1);
+}
+
+TEST_CASE("inode_record_merge_root", "[fs][inode]") {
+  // "/" as first created loses to one changed since, whatever the times.
+  Inode used = Linked({}), made = Linked({});
+  used.ctime_ = 10;
+  made.ctime_ = 20;
+  const std::string a = EncodeInodeRecord(used, 0, 3, false);
+  const std::string b = EncodeInodeRecord(made, 0, 3, true);
+  bool taken = true;
+  std::string rec = a;
+  REQUIRE_FALSE(MergeRecord(&rec, b, true, &taken));
+  REQUIRE(rec == a);
+  rec = b;
+  REQUIRE(MergeRecord(&rec, a, true, &taken));
+  REQUIRE(rec == a);
+  // The first record there is.
+  rec.clear();
+  REQUIRE(MergeRecord(&rec, b, true, &taken));
+  REQUIRE(rec == b);
 }
 
 SIMPLE_TEST_MAIN()

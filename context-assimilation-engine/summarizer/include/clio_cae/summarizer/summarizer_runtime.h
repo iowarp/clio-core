@@ -40,6 +40,7 @@
 #include <unordered_map>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cae/summarizer/summarizer_client.h>
@@ -174,7 +175,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   SummarizerConfig config_;
   // Resolved from config_ in Create: endpoint, protocol, token source.
   InferenceTarget target_;
-  std::unique_ptr<clio::cte::core::Client> next_client_;
+  clio::cte::core::SharedClient next_client_;
 
   // tag_id → tag_name memo for rule matching. Read and written from PutBlob
   // on any worker, so guarded.

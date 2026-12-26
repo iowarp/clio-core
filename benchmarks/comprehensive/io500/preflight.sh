@@ -5,6 +5,8 @@
 # Checks, per host:
 #   1. no daemon or FUSE mount of mine left from an earlier case;
 #   2. no other user's processes using CPU (a CI build skews every timing);
+#      PREFLIGHT_IGNORE_USERS=a,b exempts system accounts (e.g. syslog when
+#      rsyslogd is busy on a node);
 #   3. free space on the device under test >= the system's footprint for a
 #      DATASET_GB (per node) budget, with each system's fixed overheads;
 #   4. the Slurm job holding the host has >= MIN_LEFT_MIN minutes left.
@@ -37,7 +39,7 @@ for h in $HOSTS; do
   out=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$h" "
     p=\$(pgrep -u \$USER -x '$DAEMONS' | wc -l)
     m=\$(awk -v u=\"user_id=\$(id -u)\" 'index(\$4,u) || index(\$2,\"/\$USER/\")' /proc/mounts | wc -l)
-    o=\$(ps -eo user=,pcpu= | awk -v me=\$USER '\$1!=me && \$1!=\"root\" && \$2>=5 {print \$1}' | sort -u | tr '\n' ,)
+    o=\$(ps -eo user=,pcpu= | awk -v me=\$USER -v ign=',${PREFLIGHT_IGNORE_USERS:-},' '\$1!=me && \$1!=\"root\" && index(ign, \",\" \$1 \",\")==0 && \$2>=5 {print \$1}' | sort -u | tr '\n' ,)
     f=\$(df -BG --output=avail /mnt/$DEV 2>/dev/null | tail -1 | tr -dc 0-9)
     echo \"\$p \$m \${f:-0} \${o:-none}\"" 2>&1) || { echo "$h: ssh failed: $out"; bad=1; continue; }
   read -r procs mounts free others <<< "$out"

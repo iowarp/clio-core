@@ -12,7 +12,13 @@
 
 #include <fcntl.h>
 
+#include <cerrno>
 #include <cstdint>
+
+/* MSVC's errno.h has no "Host is down" (Linux's value). */
+#if defined(_WIN32) && !defined(EHOSTDOWN)
+#define EHOSTDOWN 112
+#endif
 
 namespace clio::cte::hash_fs {
 

@@ -32,10 +32,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   auto &fields = task.template Cast<clio::run::admin::CreatePoolFields>();
   config_ = fields->GetParamsAs<ReplicationConfig>();
   interposer_next_pool_ = config_.next_pool_id_;  // base forwarding target
-  if (!config_.next_pool_id_.IsNull()) {
-    core_client_ =
-        std::make_unique<clio::cte::core::Client>(config_.next_pool_id_);
-  }
+  // Tasks may already be running here (see SharedClient).
+  core_client_.Set(CorePoolId());
+  self_client_.Set(pool_id_);
   // Async write-through (issue #886): spawn the periodic sweep that brings
   // replicas up to date with acked primaries. Fire-and-forget like the
   // core's periodic StatTargets/FlushMetadata drivers.
@@ -55,6 +54,18 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // stand-in holds the only copy of what was written during an outage.
   if (NumContainers() > 1) {
     OpenHandoffLog();
+    OpenOwnerLog();
+    clio::run::u32 store_rc = 0;
+    CLIO_CO_AWAIT(OpenMissedLog(&store_rc));
+    if (store_rc != 0) {
+      fields->return_code_ = store_rc;
+      CLIO_CO_RETURN;
+    }
+    if (handoff_log_.Newer() || owner_log_.Newer() || missed_.Newer()) {
+      fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+      CLIO_CO_RETURN;
+    }
+    SyncListsWithCommits();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());
@@ -139,6 +150,8 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
   // NeedsReplicationFlushBarrier().
   if (task->query_ == "replicate_period_ms") {
     task->results_[container_id_] = std::to_string(config_.replicate_period_ms_);
+  } else if (task->query_ == "copy_lists") {
+    task->results_[container_id_] = CopyLists();
   }
   task->return_code_ = 0;
   CLIO_CO_RETURN;
@@ -146,10 +159,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 }
 
 clio::cte::core::Client *Runtime::GetCoreClient() {
-  if (!core_client_) {
-    core_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return core_client_.get();
+  return core_client_.Ensure(CorePoolId());
 }
 
 void Runtime::EnqueueReplication(const TagId &tag_id,
@@ -275,6 +285,13 @@ clio::run::TaskResume Runtime::SyncTag(
   }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kSyncTag,
                               task.template Cast<clio::run::Task>()));
+  // What a restart must not undo is as durable as the bytes (#1592).
+  if (!SyncChangeLogs()) {
+    task->SetReturnCode(clio::cte::core::kSyncIoRc);
+  }
+  // The caches above flushed before this ran, so their drops are in.
+  const clio::run::u64 dropped = DroppedId(task->tag_id_);
+  if (dropped != 0) task->dropped_ids_.push_back(dropped);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -336,8 +353,11 @@ clio::run::TaskResume Runtime::ReplicateOne(
     Context put_ctx = context;
     put_ctx.replica_ = replica_idx;
     put_ctx.transform_flags_ = get_task->context_.transform_flags_;
+    // The last piece ends the copy: a longer one loses its old end (#1736).
+    const clio::run::u32 flags =
+        off + len == total ? clio::cte::core::kCtePutReplace : 0u;
     auto put_task = cte->AsyncPutBlob(tag_id, blob_name, off, len, buf_ptr,
-                                      put_score, put_ctx, 0u,
+                                      put_score, put_ctx, flags,
                                       clio::run::PoolQuery::Local());
     CLIO_CO_AWAIT(put_task);
     CLIO_IPC->FreeBuffer(buf);
@@ -525,6 +545,8 @@ clio::run::TaskResume Runtime::PutBlobLocal(
       // core on this same task object).
       const bool is_append =
           (task->flags_ & clio::cte::core::kCtePutAppend) != 0;
+      const clio::run::u32 replace =
+          task->flags_ & clio::cte::core::kCtePutReplace;
       for (size_t ri = 0; ri < regions.size(); ++ri) {
         const clio::run::u64 rep_off =
             is_append ? task->offset_ : regions[ri].blob_off_;
@@ -533,7 +555,8 @@ clio::run::TaskResume Runtime::PutBlobLocal(
         auto put = cte->AsyncPutBlob(task->tag_id_, blob_name,
                                      rep_off, regions[ri].size_,
                                      regions[ri].data_,
-                                     config_.replica_score_, rep_ctx, 0u,
+                                     config_.replica_score_, rep_ctx,
+                                     ri == 0 ? replace : 0u,
                                      clio::run::PoolQuery::Local());
         CLIO_CO_AWAIT(put);
         if (put->GetReturnCode() != 0) {
@@ -679,7 +702,7 @@ clio::run::TaskResume Runtime::RecachePrimary(
 
 clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     const TagId &tag_id, const std::string &blob_name,
-    clio::run::u32 remote_c, clio::run::u64 end) {
+    clio::run::u32 remote_c, clio::run::u64 end, clio::run::u64 round) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
@@ -705,7 +728,11 @@ clio::run::TaskResume Runtime::HealPrimaryFromRemote(
     auto ps = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::Local(), 0);
     CLIO_CO_AWAIT(ps);
-    if (!(ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end)) {
+    const bool covered =
+        ps->GetReturnCode() == 0 && ps->size_ - ps->lost_bytes_ >= end;
+    // Asked under the token: a change that comes after this waits for it.
+    const bool changed = round != 0 && !compare_.Running(keys[0], round);
+    if (!covered && !changed) {
       clio::run::u64 recached = 0;
       CLIO_CO_AWAIT(RecachePrimary(tag_id, blob_name, 0, remote_size,
                                    recached, at));
@@ -759,6 +786,27 @@ clio::run::TaskResume Runtime::GetBlob(
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
   }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   {
     auto *cte = GetCoreClient();
     std::string blob_name = task->blob_name_.str();
@@ -780,9 +828,12 @@ clio::run::TaskResume Runtime::GetBlob(
     clio::run::u64 primary_lost = 0;  // bytes a restart took (#1163)
     {
       // After a restart the primary may be behind its remote copy (#1164).
-      bool healed = false;
-      CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(task->tag_id_, blob_name,
-                                               healed));
+      bool here = true;
+      CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, blob_name, here));
+      if (!here) {
+        task->SetReturnCode(clio::cte::core::kDataAwayRc);
+        CLIO_CO_RETURN;
+      }
     }
     {
       auto size_task = cte->AsyncGetBlobSize(task->tag_id_, blob_name,
@@ -1093,12 +1144,17 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
       OwnerOf(tag_id, blob_name) != container_id_) {
     CLIO_CO_RETURN;
   }
-  {
-    std::lock_guard<std::mutex> lk(reconcile_mu_);
-    if (!reconciled_.insert(BlobKey(tag_id, blob_name)).second) {
-      CLIO_CO_RETURN;  // already compared since the restart
-    }
+  const std::string key = BlobKey(tag_id, blob_name);
+  const clio::run::u64 round = compare_.Begin(key);
+  if (round == 0) CLIO_CO_RETURN;  // compared since the restart
+  // Asked after Begin(): a change that ended before is on the list by now.
+  // Then this owner is the current one, unless it lost its store.
+  const bool unknown = missed_.Unknown(tag_id, blob_name);
+  if (!unknown && CopyMissedChange(tag_id, blob_name)) {
+    compare_.End(key, round, false);
+    CLIO_CO_RETURN;
   }
+  bool answered = true;
   auto *cte = GetCoreClient();
   clio::run::u64 have = 0;
   {
@@ -1111,20 +1167,74 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
   for (int i = 1; i <= config_.remote_copies_ && i < static_cast<int>(n) &&
                   !healed; ++i) {
     const clio::run::u32 c = (container_id_ + i) % n;
-    if (!ContainerAlive(c)) continue;
+    if (unknown && missed_.Has(c, tag_id, blob_name)) continue;
+    if (!ContainerAlive(c)) {
+      answered = false;
+      continue;
+    }
     auto rs = cte->AsyncGetBlobSize(tag_id, blob_name,
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
-    if (rs->GetReturnCode() != 0) continue;
+    if (rs->GetReturnCode() != 0) {
+      if (!clio::cte::core::IsBlobAbsentRc(rs->GetReturnCode())) {
+        answered = false;
+      }
+      continue;
+    }
     const clio::run::u64 theirs = rs->size_ - rs->lost_bytes_;
     if (theirs <= have) continue;
     HLOG(kWarning, "replication: {}.{}/{} holds {} byte(s) after the restart "
          "but its remote copy on container {} holds {}; healing the primary "
          "from the copy", tag_id.major_, tag_id.minor_, blob_name, have, c,
          theirs);
-    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs));
+    CLIO_CO_AWAIT(HealPrimaryFromRemote(tag_id, blob_name, c, theirs,
+                                        round));
     healed = true;
   }
+  if (healed) {
+    // The copy may not have fitted. What is missing then is not a hole.
+    bool missing = false;
+    CLIO_CO_AWAIT(MissingHere(tag_id, blob_name, &missing));
+    answered = !missing;
+  }
+  compare_.End(key, round, answered);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+bool Runtime::NoteCompareChange(const TagId &tag_id,
+                                const std::string &blob_name,
+                                CompareStates::Hold *hold) {
+  if (!is_restart_ || config_.remote_copies_ <= 0 ||
+      OwnerOf(tag_id, blob_name) != container_id_) {
+    return false;
+  }
+  return compare_.Changed(BlobKey(tag_id, blob_name), hold);
+}
+
+std::unique_ptr<CompareStates::Hold[]> Runtime::NoteBatchChange(
+    const clio::cte::core::MultiPutBatchView &batch) {
+  auto holds = std::make_unique<CompareStates::Hold[]>(batch.size());
+  for (size_t d = 0; d < batch.size(); ++d) {
+    if (!batch.RecordValid(d)) continue;
+    const auto &desc = batch.descs_[d];
+    const bool drops = (desc.flags_ & clio::cte::core::kCtePutReplace) != 0;
+    // Before it happens, as PutBlob() does.
+    if (drops && OwnerOf(desc.tag_id_, desc.blob_name_) == container_id_) {
+      NoteCopiesMissed(desc.tag_id_, desc.blob_name_, container_id_, true);
+    }
+    NoteCompareChange(desc.tag_id_, desc.blob_name_,
+                      drops ? &holds[d] : nullptr);
+  }
+  return holds;
+}
+
+clio::run::TaskResume Runtime::AwaitFetch(const TagId &tag_id,
+                                          const std::string &blob_name) {
+  CLIO_TASK_BODY_BEGIN
+  std::vector<std::string> keys{BlobKey(tag_id, blob_name)};
+  CLIO_CO_AWAIT(LockBlobs(keys));
+  UnlockBlobs(keys);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -1132,18 +1242,47 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
 clio::run::TaskResume Runtime::GetBlobSize(
     clio::run::shared_ptr<clio::cte::core::GetBlobSizeTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  if (task->replica_ == clio::cte::core::kAnyNodeCopy) {
+    CLIO_CO_AWAIT(FindAnyNodeCopy(task));
+    CLIO_CO_RETURN;
+  }
   // Explicit replica probes pass through untouched.
   if (task->replica_ != 0) {
     CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
                            task.template Cast<clio::run::Task>()));
     CLIO_CO_RETURN;
   }
+  if (OwedRound() && OwnerOf(task->tag_id_, task->blob_name_.str()) ==
+                         container_id_) {
+    bool lost = false;
+    CLIO_CO_AWAIT(AwaitOwed(task->tag_id_, task->blob_name_.str(), OwedOp(),
+                            nullptr,
+                            &lost));
+    if (lost) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
+  if (missed_.NumUnknown() != 0) {
+    const TagId tag = task->tag_id_;
+    const std::string name = task->blob_name_.str();
+    bool unknown = false;
+    CLIO_CO_AWAIT(CheckUnknown(tag, name, &unknown));
+    if (unknown) {
+      task->SetReturnCode(clio::cte::core::kGetBlobIoErrorRc);
+      CLIO_CO_RETURN;
+    }
+  }
   {
     // A size is what a copy of the blob is built from (#1164): after a
     // restart make sure the primary is not behind its remote copy first.
-    bool healed = false;
-    CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(task->tag_id_,
-                                             task->blob_name_.str(), healed));
+    const std::string name = task->blob_name_.str();
+    bool here = true;
+    CLIO_CO_AWAIT(BeforeOwnerChange(task->tag_id_, name, here));
+    if (!here) {
+      task->SetReturnCode(clio::cte::core::kDataAwayRc);
+      CLIO_CO_RETURN;
+    }
   }
   CLIO_CO_AWAIT(ForwardToCore(clio::cte::core::Method::kGetBlobSize,
                          task.template Cast<clio::run::Task>()));

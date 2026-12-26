@@ -259,6 +259,14 @@ TEST_CASE("CorruptRestore - corrupt snapshot and WAL do not kill the daemon",
   for (uint8_t b : U64(1ull << 40)) rec.push_back(b);
   for (uint8_t b : U32(4)) rec.push_back(b);
   for (uint8_t b : U32(0x7FFFFFFFu)) rec.push_back(b);
+  // A WAL4 record ends with the CRC32C of the bytes before it: a correct
+  // one, so the record is well-framed and only its payload is wrong.
+  {
+    const std::vector<char> payload(rec.end() - 4, rec.end());
+    const uint32_t crc = clio::cte::core::TransactionLog::RecordCrc(
+        rec[0], 1ull << 40, payload);
+    for (uint8_t b : U32(crc)) rec.push_back(b);
+  }
   AppendBytes(tag_wal, rec);
 
   // --- Phase 2: restart. Drop the restart log first: `clio_run start`
@@ -276,7 +284,10 @@ TEST_CASE("CorruptRestore - corrupt snapshot and WAL do not kill the daemon",
   const std::string log = Slurp((work_dir / "daemon.log").string());
   INFO("daemon log tail: " << clio::run::test::RuntimeServer::LogTail());
   REQUIRE(log.find("is corrupt") != std::string::npos);
-  REQUIRE(log.find("metadata restore") != std::string::npos);
+  // The WAL record that cannot decode ends its shard at load (#1616): it is
+  // reported and cut, and the records before it are kept.
+  REQUIRE(log.find("a record does not decode") != std::string::npos);
+  REQUIRE(log.find("CutBadTail") != std::string::npos);
 
   REQUIRE(RunCliTimed({"stop", "--grace-period", "2000"}, 90) == 0);
   WaitForExit(server2);

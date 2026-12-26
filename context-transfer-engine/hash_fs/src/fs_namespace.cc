@@ -96,6 +96,7 @@ void EncReq(const Runtime::FsReq &r, std::string *out) {
   e.U64(r.have_);
   e.U64(r.reg_);
   e.U32(r.writer_);
+  e.U64(r.birth_);
 }
 
 /** Decode a request. @return false on a malformed buffer */
@@ -106,7 +107,8 @@ bool DecReq(const std::string &s, Runtime::FsReq *r) {
          d.U64(&r->b_) && d.U32(&r->type_) && d.U32(&r->flags_) &&
          d.U32(&r->mode_) && d.U32(&r->uid_) && d.U32(&r->gid_) &&
          d.U64(&r->dir_id_) && d.U32(&r->block_) && d.U32(&r->from_) &&
-         d.U64(&r->have_) && d.U64(&r->reg_) && d.U32(&r->writer_);
+         d.U64(&r->have_) && d.U64(&r->reg_) && d.U32(&r->writer_) &&
+         d.U64(&r->birth_);
 }
 
 /** Encode a response. */
@@ -125,6 +127,7 @@ void EncResp(const Runtime::FsResp &r, std::string *out) {
   e.Str(r.deltas_);
   e.Str(r.opened_);
   e.U32(r.multi_writer_);
+  e.U32(r.unsure_);
 }
 
 /** Decode a response. @return false on a malformed buffer */
@@ -134,10 +137,14 @@ bool DecResp(const std::string &s, Runtime::FsResp *r) {
          d.U64(&r->old_id_) && d.U32(&r->old_type_) && d.U32(&r->created_) &&
          d.U64(&r->handle_) && Runtime::DecodeAttr(d, &r->attr_) && d.Str(&r->str_) &&
          d.U64(&r->reg_) && d.Str(&r->deltas_) && d.Str(&r->opened_) &&
-         d.U32(&r->multi_writer_);
+         d.U32(&r->multi_writer_) && d.U32(&r->unsure_);
 }
 
 }  // namespace
+
+bool Runtime::DecodeReq(const std::string &s, FsReq *r) {
+  return DecReq(s, r);
+}
 
 std::string Runtime::EncodeResp(const FsResp &r) {
   std::string out;
@@ -210,11 +217,33 @@ clio::run::u32 Runtime::InodeOwner(clio::run::u64 packed) {
 
 clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
                                          clio::run::u32 op, const FsReq &req,
-                                         FsResp &resp, bool *node_lost) {
+                                         FsResp &resp, bool *node_lost,
+                                         bool *not_owner) {
   CLIO_TASK_BODY_BEGIN
   if (node_lost != nullptr) *node_lost = false;
+  if (not_owner != nullptr) *not_owner = false;
   if (target == container_id_) {
     CLIO_CO_AWAIT(ExecShardOp(op, req, resp));
+    if (resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+      // Membership moved the inode away between the caller's choice and now.
+      if (not_owner != nullptr) *not_owner = true;
+      if (node_lost != nullptr) *node_lost = true;
+      resp = FsResp();
+      resp.rc_ = EIO;
+    }
+    CLIO_CO_RETURN;
+  }
+  if (clio::run::Run2RunFailFastDead() &&
+      !clio::cte::core::ContainerNodeAlive(pool_id_, target) &&
+      !clio::cte::core::Unreachable(pool_id_, target)) {
+    // Its node is held dead here, but someone will serve this in a moment: a
+    // stand-in, or the node itself, which others hear again (#1757). Not
+    // sent, so asking again is safe for every operation. (Without the
+    // fail-fast setting the runtime keeps the request and waits itself.)
+    if (not_owner != nullptr) *not_owner = true;
+    if (node_lost != nullptr) *node_lost = true;
+    resp = FsResp();
+    resp.rc_ = EIO;
     CLIO_CO_RETURN;
   }
   std::string enc;
@@ -226,7 +255,16 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
           static_cast<clio::run::ContainerId>(target)));
   CLIO_CO_AWAIT(t);
   resp = FsResp();
-  if (t->GetReturnCode() != 0 || !DecResp(t->resp_.str(), &resp)) {
+  const bool answered =
+      t->GetReturnCode() == 0 && DecResp(t->resp_.str(), &resp);
+  if (answered && resp.rc_ == static_cast<clio::run::u32>(kFsNotOwnerYet)) {
+    // The target does not own it yet (it has not declared the home dead):
+    // as unreachable as the home, for this call.
+    if (not_owner != nullptr) *not_owner = true;
+    if (node_lost != nullptr) *node_lost = true;
+    resp = FsResp();
+    resp.rc_ = EIO;
+  } else if (!answered) {
     // The owner is unreachable (dead node, network timeout): the state it
     // owns is unavailable, which POSIX can only express as an I/O error.
     if (node_lost != nullptr &&
@@ -236,6 +274,7 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
     }
     resp = FsResp();
     resp.rc_ = EIO;
+    resp.unsure_ = 1;
   }
   {
     // A shard call that took seconds, and where it went (#1169: a stat
@@ -260,6 +299,40 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
   CLIO_TASK_BODY_END
 }
 
+bool Runtime::HomeMovedWait::AskAgain(const char *what, clio::run::u64 id) {
+  const clio::run::u64 now = SteadyMs();
+  if (since_ms_ == 0) {
+    since_ms_ = now;
+    what_ = what;
+    id_ = id;
+  }
+  return now - since_ms_ < kHomeMovedWaitMs;
+}
+
+Runtime::HomeMovedWait::~HomeMovedWait() {
+  if (since_ms_ == 0) return;
+  const clio::run::u64 ms = SteadyMs() - since_ms_;
+  if (ms < kHomeMovedLogMs) return;
+  HLOG(kWarning, "filesystem: an operation on {} {} looked for the node that "
+       "serves it for {} ms{}", what_, id_, ms,
+       ms >= kHomeMovedWaitMs ? "; the operation fails" : "");
+}
+
+clio::run::TaskResume Runtime::CallInodeOwner(clio::run::u32 op,
+                                              const FsReq &req, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  HomeMovedWait moved;
+  for (;;) {
+    bool not_owner = false;
+    CLIO_CO_AWAIT(CallShard(InodeOwner(req.id_), op, req, resp, nullptr,
+                            &not_owner));
+    if (!not_owner || !moved.AskAgain("inode", req.id_)) break;
+    CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task) {
   CLIO_TASK_BODY_BEGIN
   FsReq req;
@@ -269,11 +342,15 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
   } else if (task->op_ == kShardPurgeDrain) {
     CLIO_CO_AWAIT(ExpireAppendRanges());
     CLIO_CO_AWAIT(PurgeDrain());
+  } else if (task->op_ == kShardSysTags) {
+    CLIO_CO_AWAIT(StepSysTags());
   } else if (task->op_ == kTableBgImage) {
     // Periodic housekeeping, scheduled with an empty request like the ops
     // above: membership changes and the home cache's budget.
     WatchMembership();
     EvictHomeItems();  // the home cache's budget (at most once a second)
+  } else if (task->op_ == kTableBgFlush) {
+    CLIO_CO_AWAIT(FlushOwedBlocks());
   } else if (!DecReq(task->req_.str(), &req)) {
     resp.rc_ = EINVAL;
   } else {
@@ -335,7 +412,11 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
       break;
     case kTablePush: rc = ApplyTablePush(req); break;
     case kShardRenew: ServeRenew(req, resp); break;
-    case kTableStandInFetch: rc = ServeStandInFetch(req, resp); break;
+    case kTableStandInFetch:
+      CLIO_CO_AWAIT(ServeStandInFetch(req, resp));
+      rc = static_cast<int>(resp.rc_);
+      break;
+    case kShardTrust: ServeTrust(resp); break;
     case kTableTnFlush: CLIO_CO_AWAIT(FlushNames()); break;
     case kTableLoadBlocks:
       CLIO_CO_AWAIT(LoadBlockGroup(req, resp));
@@ -374,14 +455,17 @@ clio::run::TaskResume Runtime::ExecShardOp(clio::run::u32 op, const FsReq &req,
   // nodes storing inodes cached on each other.
   if (op != kTablePush && op != kShardInodePush &&
       op != kTableFetch && op != kTableStandInFetch &&
-      op != kTableLoadBlocks) {
+      op != kTableLoadBlocks && op != kShardTrust) {
     int ferr = 0;
     const unsigned long long ev_f0 = ev::Now();
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
     ev::Span(ev::kFsOpFlush, ev_f0, ev::Now());
     // The change could not be made durable (a full store): say so rather
     // than acknowledge it.
-    if (rc == 0 && ferr != 0) rc = ferr;
+    if (rc == 0 && ferr != 0) {
+      rc = ferr;
+      resp.unsure_ = 1;  // the operation itself was done
+    }
   }
   resp.rc_ = static_cast<clio::run::u32>(rc);
   CLIO_CO_RETURN;
@@ -393,10 +477,26 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
   CLIO_TASK_BODY_BEGIN
   rc = 0;
   int load_err = 0;
-  CLIO_CO_AWAIT(EnsureInode(req.id_, &load_err));  // lazily loaded after a restart
-  if (load_err != 0 && FindInode(req.id_) == nullptr) {
+  // Lazily loaded after a restart. Held until the operation ends, so that
+  // what looks it up below finds it.
+  std::shared_ptr<InodeState> held;
+  CLIO_CO_AWAIT(EnsureInode(
+      req.id_, &load_err, op != kShardInodeStat && op != kShardInodeOpen,
+      &held));
+  if (InodeOwner(req.id_) != container_id_) {
+    // Not ours to answer yet (kFsNotOwnerYet): EnsureInode loads only what
+    // this container owns, so "no such inode" here would be a guess. Nor
+    // any longer: an inode still resident from an outage must not be changed
+    // once its home is back, which would not see the change (#1683). The
+    // sender may hold the owner dead: have this node look too (#1642).
+    SuspectHome(InodeOwner(req.id_));
+    rc = kFsNotOwnerYet;
+    CLIO_CO_RETURN;
+  }
+  if (load_err != 0) {
     // The record is unreadable (its owner down with no copy here, #1166):
-    // nothing below may answer "no such inode" for it.
+    // nothing below may answer "no such inode" for it, or change a copy of
+    // it from an earlier outage.
     rc = load_err;
     CLIO_CO_RETURN;
   }
@@ -423,8 +523,12 @@ clio::run::TaskResume Runtime::ExecInodeOp(clio::run::u32 op, const FsReq &req,
         FsReq tr;
         tr.id_ = req.id_;
         tr.a_ = 0;
-        FsResp ignored;
-        CLIO_CO_AWAIT(InodeTruncate(tr, ignored));
+        FsResp tresp;
+        CLIO_CO_AWAIT(InodeTruncate(tr, tresp));
+        if (tresp.rc_ != 0) {
+          rc = static_cast<int>(tresp.rc_);  // the file still has its bytes
+          break;
+        }
       }
       rc = InodeOpenLocal(req, resp);
       break;
@@ -461,6 +565,15 @@ clio::cte::core::TagId Runtime::MintIdFor(clio::run::u32 home) {
       ((container_id_ & kFsIdMinterMask) << kFsIdMinterShift) |
       (home & kFsHomeMask);
   return clio::cte::core::TagId(major, next_minor_++);
+}
+
+bool Runtime::SkipTakenIds(clio::run::u64 packed, int attempt) {
+  const clio::run::u64 step = clio::run::u64(4096) << attempt;
+  const clio::run::u64 next = FsUnpack(packed).minor_ + step;
+  if (next >= 0xFFFF0000ull) return false;
+  std::lock_guard<std::mutex> g(meta_mu_);
+  next_minor_ = std::max(next_minor_, static_cast<clio::run::u32>(next));
+  return true;
 }
 
 clio::run::TaskResume Runtime::MintIdReady(clio::run::u32 home,
@@ -580,7 +693,11 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
   item.id_ = fi->tag_id_;
   item.data_ = true;  // pages and the inode record (symlinks have one too)
   item.xattr_ = fi->has_xattr_;
-  RecordPurgeExtent(*fi, size_trusted, &item);
+  item.mark_ =
+      fi->type_ == kFsTypeFile && InodeHome(packed) != container_id_;
+  item.birth_ = fi->birth_;
+  // A stand-in's idea of the size may be off, and every node needs the mark.
+  RecordPurgeExtent(*fi, size_trusted && !item.mark_, &item);
   QueuePurge(item);
 }
 
@@ -611,8 +728,8 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     InodeAttrLocked(*fi, &resp.attr_);
     return 0;
   }
-  const clio::run::i64 n = static_cast<clio::run::i64>(fi->nlink_) + delta;
-  fi->nlink_ = n > 0 ? static_cast<clio::run::u32>(n) : 0u;
+  ChangeLinks(fi.get(), container_id_, delta,
+              (req.flags_ & kNlinkTakeBack) != 0);
   fi->ctime_ = LaterStamp(fi->ctime_, NowNs());
   InodeAttrLocked(*fi, &resp.attr_);
   if (fi->nlink_ == 0) {
@@ -684,17 +801,104 @@ static clio::cte::core::Context ModuleWriteContext() {
   return ctx;
 }
 
+clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
+                                          clio::run::u64 id,
+                                          clio::run::u64 size, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  HLOG(kWarning, "filesystem: the new size of inode {} could not be stored; "
+       "its truncate is undone, the size stays {}", id, size);
+  constexpr int kTries = 5;
+  constexpr double kRetryUs = 1000.0;
+  clio::run::u32 rc = 0;
+  for (int i = 0; i < kTries; ++i) {
+    // kMax: a write that landed meanwhile may have moved the end further.
+    CLIO_CO_AWAIT(FileSizeOp(fi->tag_id_,
+                             clio::cte::stream::StreamSizeOp::kMax, size,
+                             nullptr, nullptr, &rc));
+    if (rc == 0) break;
+    CLIO_CO_AWAIT(clio::run::yield(kRetryUs));
+  }
+  if (rc != 0) {
+    HLOG(kError, "filesystem: inode {} keeps the short size of a truncate "
+         "that failed: its size log does not answer (rc={}); its data up to "
+         "{} is still stored", id, rc, size);
+  }
+  const clio::run::u64 since = DirtySeq();
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    LogInode(*fi);
+    InodeAttrLocked(*fi, &resp.attr_);
+  }
+  // Mostly for the push: every copy has the shrunk size by now. If the store
+  // fails again the record stays dirty and is retried.
+  int ignored = 0;
+  CLIO_CO_AWAIT(FlushInodes(&ignored, since, id));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
+  constexpr double kTurnPollUs = 50.0;
   resp.rc_ = 0;
-  std::shared_ptr<InodeState> fi = FindInode(req.id_);
-  if (fi == nullptr) {
-    resp.rc_ = ENOENT;
-    CLIO_CO_RETURN;
+  std::shared_ptr<InodeState> fi;
+  for (;;) {
+    fi = FindInode(req.id_);
+    if (fi == nullptr) {
+      resp.rc_ = ENOENT;
+      CLIO_CO_RETURN;
+    }
+    {
+      std::lock_guard<std::mutex> g(meta_mu_);
+      if (!fi->truncating_) {
+        fi->truncating_ = true;
+        break;
+      }
+    }
+    CLIO_CO_AWAIT(clio::run::yield(kTurnPollUs));
   }
+  // Released on every way out, the coroutine's destruction included.
+  std::shared_ptr<InodeState> turn(fi.get(), [this, fi](InodeState *s) {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    s->truncating_ = false;
+  });
+  CLIO_CO_AWAIT(TruncateHeld(fi, req, resp));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CheckCutPage(std::shared_ptr<InodeState> fi,
+                                            clio::run::u64 new_size,
+                                            FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
+  if (new_size % kFsPageSize == 0) CLIO_CO_RETURN;  // no page is cut in two
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    FsAttr attr;
+    InodeAttrLocked(*fi, &attr);
+    if (new_size >= attr.size_) CLIO_CO_RETURN;
+  }
+  const clio::cte::core::TagId tag = fi->tag_id_;
+  const std::string name = std::to_string(new_size / kFsPageSize);
+  auto sz = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
+  CLIO_CO_AWAIT(sz);
+  if (sz->GetReturnCode() == clio::cte::core::kDataAwayRc) {
+    resp.rc_ = EHOSTDOWN;
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
+                                            const FsReq &req, FsResp &resp) {
+  CLIO_TASK_BODY_BEGIN
   const clio::cte::core::TagId tag = fi->tag_id_;
   const clio::run::u64 new_size = req.a_;
   clio::run::u64 old_size = 0;
+  CLIO_CO_AWAIT(CheckCutPage(fi, new_size, resp));
+  if (resp.rc_ != 0) CLIO_CO_RETURN;  // nothing is changed yet
+  std::shared_ptr<InodeState> size_hold;
+  CLIO_CO_AWAIT(HoldSize(fi, &size_hold));
   {
     clio::run::u32 rc = 0;
     CLIO_CO_AWAIT(FileSizeOp(tag, clio::cte::stream::StreamSizeOp::kSet,
@@ -703,6 +907,12 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       resp.rc_ = EIO;
       CLIO_CO_RETURN;
     }
+  }
+  while (CreateHeld("resized")) CLIO_CO_AWAIT(clio::run::yield(50000.0));
+  CLIO_CO_AWAIT(TestHoldStandIn("size", InodeHome(req.id_)));
+  if (InodeOwner(req.id_) != container_id_) {
+    resp.rc_ = kFsNotOwnerYet;  // the home is back: it does the whole of it
+    CLIO_CO_RETURN;
   }
   old_size = std::max<clio::run::u64>(old_size, req.b_);
   const clio::run::u64 since = DirtySeq();
@@ -714,15 +924,21 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
   }
+  size_hold.reset();
   if (new_size < old_size) {
     // A shrink reaches every copy of the inode before any page is cut. A
     // writer whose pages land inside its copy's size acks without a size
     // update (CopyCovers); pages landing after the cut below must find the
     // copy already shrunk, or they would sit past the end and reappear in
-    // the hole a later extension opens. The push goes out even if the store
-    // fails; the record then stays dirty and the op's own flush reports it.
+    // the hole a later extension opens. And no page is cut until the size is
+    // stored: if that fails the file stays as it was (#1693).
     int ferr = 0;
-    CLIO_CO_AWAIT(FlushInodes(&ferr, since));
+    CLIO_CO_AWAIT(FlushInodes(&ferr, since, req.id_));
+    if (ferr != 0) {
+      CLIO_CO_AWAIT(UndoShrink(fi, req.id_, old_size, resp));
+      resp.rc_ = static_cast<clio::run::u32>(ferr);
+      CLIO_CO_RETURN;
+    }
   }
   // The pages are the truth, not the size: a client pushes a file's size
   // lazily (at close), so the recorded size can trail bytes already stored.
@@ -730,14 +946,30 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
   // walk below go past the recorded end while pages exist.
   const clio::run::u64 boundary_page = new_size / kFsPageSize;
   const clio::run::u64 boundary_off = new_size % kFsPageSize;
+  bool cut = false;  // the boundary page holds nothing past the new end
+  bool gone = false;  // it was deleted (#1766): zeros would bring it back
   {
     const std::string bname = std::to_string(boundary_page);
     auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
     CLIO_CO_AWAIT(bs);
+    gone = bs->GetReturnCode() == clio::cte::core::kBlobGoneRc;
+    // Not there: a hole. "Owner lost" is another code.
+    cut = clio::cte::core::IsBlobAbsentRc(bs->GetReturnCode()) ||
+          (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
+    // The page may exist on a node that is down. All of it goes.
+    const bool away =
+        bs->GetReturnCode() == clio::cte::core::kDataAwayRc;
+    if (away && boundary_off == 0 && new_size < old_size) {
+      auto tb = cte_.AsyncTruncateBlob(tag, bname, 0, PageQuery(tag, bname));
+      CLIO_CO_AWAIT(tb);
+      cut = tb->GetReturnCode() == 0 ||
+            clio::cte::core::IsBlobAbsentRc(tb->GetReturnCode());
+    }
     if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
       auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
                                        PageQuery(tag, bname));
       CLIO_CO_AWAIT(tb);
+      cut = tb->GetReturnCode() == 0;
       old_size = std::max(old_size, boundary_page * kFsPageSize + bs->size_);
     }
   }
@@ -749,10 +981,11 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
       std::min(kFsPageSize, old_size - boundary_page * kFsPageSize);
   constexpr clio::run::u64 kZChunk = 64 * 1024;
   auto *ipc = CLIO_IPC;
-  for (clio::run::u64 zoff = boundary_off; zoff < page_tail_end;) {
+  for (clio::run::u64 zoff = boundary_off; !gone && zoff < page_tail_end;) {
     const clio::run::u64 zlen = std::min(kZChunk, page_tail_end - zoff);
     ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
     if (zbuf.IsNull()) {
+      if (cut) break;  // as for a failed put below
       resp.rc_ = EIO;
       CLIO_CO_RETURN;
     }
@@ -764,11 +997,17 @@ clio::run::TaskResume Runtime::InodeTruncate(const FsReq &req, FsResp &resp) {
                                 PageQuery(tag, std::to_string(boundary_page)));
     CLIO_CO_AWAIT(zp);
     ipc->FreeBuffer(zbuf);
+    if (zp->GetReturnCode() != 0 && cut) {
+      // The old bytes are gone, and the core zeroes the gap when a later write
+      // lands past the blob's end. The size is stored, so the truncate has
+      // happened: a full store must not make it report a failure (#1693).
+      break;
+    }
     if (zp->GetReturnCode() != 0) {
       HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
            "[{}, +{}) failed rc={}", req.id_, boundary_page, zoff, zlen,
            zp->GetReturnCode());
-      resp.rc_ = EIO;
+      resp.rc_ = ReadErrno(zp->GetReturnCode());
       CLIO_CO_RETURN;
     }
     zoff += zlen;
@@ -836,7 +1075,8 @@ bool Runtime::AdvanceAppendFrontierLocked(AppendRanges &r,
 
 clio::run::TaskResume Runtime::PublishAppendSize(clio::run::u64 tag_packed,
                                                  clio::run::u64 size,
-                                                 clio::run::u64 mtime_ns) {
+                                                 clio::run::u64 mtime_ns,
+                                                 clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   {
     // This container is the file's home: the ordinary size advance there
@@ -850,6 +1090,7 @@ clio::run::TaskResume Runtime::PublishAppendSize(clio::run::u64 tag_packed,
       HLOG(kWarning, "filesystem: publishing appended size {} of inode {} "
            "failed (rc={})", size, tag_packed, f->GetReturnCode());
     }
+    if (rc != nullptr) *rc = f->GetReturnCode();
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -947,11 +1188,12 @@ clio::run::TaskResume Runtime::CommitRange(
             AdvanceAppendFrontierLocked(it->second, SteadyMs(), &frontier);
       }
     }
+    clio::run::u32 rc = 0;
     if (advanced) {
-      CLIO_CO_AWAIT(
-          PublishAppendSize(task->tag_packed_, frontier, task->mtime_ns_));
+      CLIO_CO_AWAIT(PublishAppendSize(task->tag_packed_, frontier,
+                                      task->mtime_ns_, &rc));
     }
-    task->return_code_ = 0;
+    task->return_code_ = rc;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1012,6 +1254,11 @@ clio::run::TaskResume Runtime::PurgeDrain() {
     for (size_t j = i; j < end; ++j) {
       // The inode record: a key on this home's CTE container, which the
       // per-node page purge above does not reach when no page lives here.
+      if (work[j].mark_) {  // the mark stays
+        CLIO_CO_AWAIT(RecDelAt(FsPack(work[j].id_),
+                               clio::run::PoolQuery::Local()));
+        continue;
+      }
       auto r = cte_.AsyncTagDelXattr(work[j].id_, std::string(), 0,
                                      clio::run::PoolQuery::Local());
       CLIO_CO_AWAIT(r);
@@ -1022,8 +1269,9 @@ clio::run::TaskResume Runtime::PurgeDrain() {
       for (size_t j = i; j < end; ++j) dying_.erase(FsPack(work[j].id_));
     }
     for (size_t j = i; j < end; ++j) {
-      if (!work[j].xattr_ || xattr_tag_id_.IsNull()) continue;
-      auto x = cte_.AsyncDelBlob(xattr_tag_id_,
+      const clio::cte::core::TagId xtag = SysTagId(&xattr_tag_id_);
+      if (!work[j].xattr_ || xtag.IsNull()) continue;
+      auto x = cte_.AsyncDelBlob(xtag,
                                  std::to_string(FsPack(work[j].id_)),
                                  clio::run::PoolQuery::Dynamic());
       CLIO_CO_AWAIT(x);
@@ -1034,12 +1282,42 @@ clio::run::TaskResume Runtime::PurgeDrain() {
   CLIO_TASK_BODY_END
 }
 
+namespace {
+/**
+ * Test hook (#1766): while the file CLIO_TEST_GONE_BIRTH_FILE names exists,
+ * deleted files are marked with another birth stamp, as if their ids had been
+ * given out again since. Unset: one cached getenv.
+ * @return whether to change the stamp
+ */
+bool MarkOtherBirth() {
+  static const char *const path = std::getenv("CLIO_TEST_GONE_BIRTH_FILE");
+  return path != nullptr && *path != '\0' && std::ifstream(path).is_open();
+}
+}  // namespace
+
 clio::run::TaskResume Runtime::PurgeLocal(const FsReq &req) {
   CLIO_TASK_BODY_BEGIN
   FsDec dec(req.str_.data(), req.str_.size());
   clio::run::u64 packed = 0;
   std::vector<clio::cte::core::TagId> tags;
   while (dec.U64(&packed)) tags.push_back(FsUnpack(packed));
+  // The marks first: no page may be missing without one.
+  FsDec marks(req.str2_.data(), req.str2_.size());
+  clio::run::u64 birth = 0;
+  while (marks.U64(&packed) && marks.U64(&birth)) {
+    std::string value;
+    FsEnc(&value).U64(MarkOtherBirth() ? birth + 1 : birth);
+    auto m = cte_.AsyncTagSetXattr(FsUnpack(packed),
+                                   clio::cte::core::kTagGoneKey, value, 0,
+                                   clio::run::PoolQuery::Local());
+    CLIO_CO_AWAIT(m);
+    if (m->GetReturnCode() == 0) continue;
+    // Better pages nobody can reach than pages that read as zeros.
+    HLOG(kError, "filesystem: inode {}: its deletion could not be marked "
+         "(rc {}); its pages here are kept", packed, m->GetReturnCode());
+    tags.erase(std::remove(tags.begin(), tags.end(), FsUnpack(packed)),
+               tags.end());
+  }
   if (!tags.empty()) {
     // Local: this container's share (accounting and page blobs) of each
     // file, in one call; a file with no pages here costs nothing.
@@ -1088,6 +1366,14 @@ std::vector<Runtime::FsReq> Runtime::BuildPurgeRequests(
   for (size_t j = begin; j < end; ++j) {
     if (!work[j].data_) continue;
     const clio::run::u64 packed = FsPack(work[j].id_);
+    if (work[j].mark_) {
+      // Every container: which pages the file has is not known here.
+      for (FsReq &r : requests) {
+        FsEnc e(&r.str2_);
+        e.U64(packed);
+        e.U64(work[j].birth_);
+      }
+    }
     // This container always purges too (no network): it is the inode's
     // home and may hold the tag's local share even when no page hashes here.
     bool home_listed = false;
@@ -1235,7 +1521,7 @@ clio::run::TaskResume Runtime::NameStamp(clio::run::u64 packed,
   r.id_ = packed;
   r.a_ = 0;  // no link change: the owner only moves the change stamp
   FsResp resp;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, r, resp));
   ver = NameVersionOf(resp);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1326,29 +1612,6 @@ clio::run::TaskResume Runtime::FlushNames() {
   CLIO_TASK_BODY_END
 }
 
-// ===========================================================================
-// System records: id reservations and orphans (CTE blobs in sys_tag_id_)
-// ===========================================================================
-
-namespace {
-/** Xattr key (in the system tag) holding container `c`'s id reservation. */
-std::string IdsKey(clio::run::u32 c) { return "~ids." + std::to_string(c); }
-/** Blob that held the id reservation before it moved to IdsKey (read only,
- *  so a reservation stored by an earlier build is still honoured). */
-std::string IdsBlob(clio::run::u32 c) { return "ids." + std::to_string(c); }
-/** Blob holding container `c`'s orphan list. */
-std::string OrphansBlob(clio::run::u32 c) {
-  return "orphans." + std::to_string(c);
-}
-/** Context for a clio-fs system record (non-volatile tier when possible). */
-clio::cte::core::Context SysCtx(bool volatile_only) {
-  clio::cte::core::Context ctx;
-  ctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
-  ctx.min_persistence_level_ = volatile_only ? 0 : 1;
-  return ctx;
-}
-}  // namespace
-
 void Runtime::LogInode(const InodeState &fi) {
   // The inode's record lives in CTE (FlushInodes stores and pushes it before
   // the change is acknowledged). Orphans are also listed in this container's
@@ -1358,171 +1621,6 @@ void Runtime::LogInode(const InodeState &fi) {
     std::lock_guard<std::mutex> g(purge_mu_);
     orphans_dirty_ = true;
   }
-}
-
-clio::run::TaskResume Runtime::EnsureIdReserve(clio::run::u32 margin,
-                                               bool &ok) {
-  CLIO_TASK_BODY_BEGIN
-  ok = true;
-  for (;;) {
-    clio::run::u32 want = 0;
-    bool go = false;
-    {
-      std::lock_guard<std::mutex> g(meta_mu_);
-      if (minted_hi_ >= next_minor_ + margin) break;
-      if (!reserving_) {
-        reserving_ = go = true;
-        want = next_minor_ + margin + 4096;
-      }
-    }
-    if (!go) {
-      CLIO_CO_AWAIT(clio::run::yield(20.0));
-      continue;
-    }
-    // The reservation is a key of this container's system tag, on its own
-    // CTE container: an in-memory update made durable by the CTE WAL, like
-    // the inode records. It used to be a blob that had to land on a
-    // non-volatile tier; with none configured every store failed, the
-    // counter restarted at 1 after each restart, and new directories took
-    // the ids of live ones -- each showing the other's contents.
-    if (sys_tag_id_.IsNull()) {
-      ok = false;
-    } else {
-      std::string rec;
-      FsEnc(&rec).U32(want);
-      auto p = cte_.AsyncTagSetXattr(sys_tag_id_, IdsKey(container_id_), rec,
-                                     0, clio::run::PoolQuery::Local());
-      CLIO_CO_AWAIT(p);
-      ok = p->GetReturnCode() == 0;
-      if (!ok) {
-        HLOG(kError, "filesystem: storing the id reservation failed (rc {}); "
-             "no inode is created until it is stored, since an unrecorded "
-             "reservation lets ids repeat after a restart",
-             p->GetReturnCode());
-      }
-    }
-    {
-      std::lock_guard<std::mutex> g(meta_mu_);
-      reserving_ = false;
-      if (ok) minted_hi_ = std::max(minted_hi_, want);
-    }
-    break;
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::StoreOrphans() {
-  CLIO_TASK_BODY_BEGIN
-  {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    if (!orphans_dirty_ || sys_tag_id_.IsNull()) CLIO_CO_RETURN;
-    orphans_dirty_ = false;
-  }
-  std::string rec;
-  {
-    FsEnc e(&rec);
-    std::lock_guard<std::mutex> g(meta_mu_);
-    std::vector<clio::run::u64> ids;
-    for (const auto &kv : inodes_) {
-      if (kv.second->orphan_) ids.push_back(kv.first);
-    }
-    e.U32(static_cast<clio::run::u32>(ids.size()));
-    for (clio::run::u64 id : ids) e.U64(id);
-  }
-  auto p = cte_.AsyncPutBlob(sys_tag_id_, OrphansBlob(container_id_), 0,
-                             rec.size(), rec.data(), -1.0f,
-                             SysCtx(inode_volatile_only_), 0u,
-                             clio::run::PoolQuery::Dynamic());
-  CLIO_CO_AWAIT(p);
-  if (p->GetReturnCode() != 0) {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    orphans_dirty_ = true;  // retried by the next drain tick
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
-}
-
-clio::run::TaskResume Runtime::LoadSysRecords() {
-  CLIO_TASK_BODY_BEGIN
-  if (sys_tag_id_.IsNull()) CLIO_CO_RETURN;
-  std::string rec;
-  {
-    auto x = cte_.AsyncTagGetXattr(sys_tag_id_, IdsKey(container_id_),
-                                   clio::run::PoolQuery::Local());
-    CLIO_CO_AWAIT(x);
-    clio::run::u32 hi = 0;
-    if (x->GetReturnCode() == 0 && x->found_) {
-      const std::string v = x->value_.str();
-      FsDec d(v.data(), v.size());
-      if (d.U32(&hi)) {
-        // Everything reserved before the restart may be in use: start past it.
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(hi, 1);
-        minted_hi_ = next_minor_;
-      }
-    }
-  }
-  {
-    // A reservation an earlier build stored as a blob.
-    auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, IdsBlob(container_id_));
-    CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
-      rec.assign(sz->size_, '\0');
-      auto g = cte_.AsyncGetBlob(sys_tag_id_, IdsBlob(container_id_), 0,
-                                 rec.size(), 0u, rec.data());
-      CLIO_CO_AWAIT(g);
-      clio::run::u32 hi = 0;
-      FsDec d(rec.data(), rec.size());
-      if (g->GetReturnCode() == 0 && d.U32(&hi)) {
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        next_minor_ = std::max<clio::run::u32>(next_minor_,
-                                               std::max<clio::run::u32>(hi, 1));
-        minted_hi_ = next_minor_;
-      }
-    }
-  }
-  std::vector<clio::run::u64> orphans;
-  {
-    auto sz = cte_.AsyncGetBlobSize(sys_tag_id_, OrphansBlob(container_id_));
-    CLIO_CO_AWAIT(sz);
-    if (sz->GetReturnCode() == 0 && sz->size_ >= 4) {
-      rec.assign(sz->size_, '\0');
-      auto g = cte_.AsyncGetBlob(sys_tag_id_, OrphansBlob(container_id_), 0,
-                                 rec.size(), 0u, rec.data());
-      CLIO_CO_AWAIT(g);
-      FsDec d(rec.data(), rec.size());
-      clio::run::u32 n = 0;
-      clio::run::u64 id = 0;
-      if (g->GetReturnCode() == 0 && d.U32(&n)) {
-        for (clio::run::u32 i = 0; i < n && d.U64(&id); ++i) {
-          orphans.push_back(id);
-        }
-      }
-    }
-  }
-  // Handles do not survive a restart: an inode unlinked while open can go.
-  for (clio::run::u64 id : orphans) {
-    CLIO_CO_AWAIT(EnsureInode(id));
-    std::lock_guard<std::mutex> g(meta_mu_);
-    auto it = inodes_.find(id);
-    if (it == inodes_.end()) continue;
-    std::shared_ptr<InodeState> fi = it->second;
-    fi->open_count_ = 0;
-    fi->orphan_ = false;
-    // Recovered after a restart: its stream may not be restored yet, so its
-    // size is not trusted and its purge reaches every container.
-    DropInodeLocked(fi, /*size_trusted=*/false);
-  }
-  if (!orphans.empty()) {
-    {
-      std::lock_guard<std::mutex> g(purge_mu_);
-      orphans_dirty_ = true;
-    }
-    CLIO_CO_AWAIT(StoreOrphans());
-  }
-  CLIO_CO_RETURN;
-  CLIO_TASK_BODY_END
 }
 
 }  // namespace clio::cte::hash_fs

@@ -55,6 +55,8 @@
     GetBlobSize)                                                              \
   X(clio::cte::core::Method::kDelBlob, clio::cte::core::DelBlobTask, DelBlob) \
   X(clio::cte::core::Method::kDelTag, clio::cte::core::DelTagTask, DelTag)    \
+  X(clio::cte::core::Method::kMultiDelTag, clio::cte::core::MultiDelTagTask,  \
+    MultiDelTag)                                                              \
   X(clio::cte::core::Method::kTruncateBlob,                                   \
     clio::cte::core::TruncateBlobTask, TruncateBlob)                          \
   X(clio::cte::core::Method::kMultiPutBlob,                                   \

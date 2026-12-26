@@ -163,6 +163,11 @@ jobs:
             Write-Error "bootstrap-vcpkg failed after 5 attempts"
             exit 1
           }
+      - name: Install vcpkg packages (cached, retried)
+        uses: ./.github/actions/vcpkg-packages
+        with:
+          image: ${{ matrix.os }}
+          triplet: ${{ matrix.triplet }}
       - name: Configure CMake
         run: |
           cmake -B build -A ${{ matrix.arch }} `
@@ -173,7 +178,7 @@ jobs:
             -DVCPKG_APPLOCAL_DEPS=OFF `
             -DCMAKE_BUILD_TYPE=Debug `
             -DSITE="${{ matrix.os }}" `
-            -DBUILDNAME="msvc/${{ matrix.arch }}/d" `
+            -DBUILDNAME="${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}msvc/${{ matrix.arch }}/d" `
             -DCLIO_CORE_ENABLE_RUNTIME=ON `
             -DCLIO_CORE_ENABLE_CTE=ON `
             -DCLIO_CORE_ENABLE_CAE=ON `
@@ -435,6 +440,11 @@ jobs:
         with:
           path: ${{ env.ONEAPI_ROOT_DIR }}
           key: oneapi-${{ runner.os }}-${{ env.CACHE_NUMBER }}-${{ env.WINDOWS_BASEKIT_URL }}-${{ env.WINDOWS_CPP_COMPONENTS }}
+      - name: Install vcpkg packages (cached, retried)
+        uses: ./.github/actions/vcpkg-packages
+        with:
+          image: ${{ matrix.os }}
+          triplet: x64-windows
       # cmd counterpart of the build-test self-test: proves `if errorlevel 1`
       # branches on a failing command under Actions' cmd shell, so the retry in
       # the build step below is reachable.
@@ -471,7 +481,7 @@ jobs:
             -DVCPKG_APPLOCAL_DEPS=OFF ^
             -DCMAKE_BUILD_TYPE=Debug ^
             -DSITE=${{ matrix.os }} ^
-            -DBUILDNAME=ninja/icx-2025.3 ^
+            -DBUILDNAME=${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}ninja/icx-2025.3 ^
             -DCLIO_CORE_ENABLE_RUNTIME=ON ^
             -DCLIO_CORE_ENABLE_CTE=ON ^
             -DCLIO_CORE_ENABLE_CAE=ON ^

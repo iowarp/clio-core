@@ -742,11 +742,13 @@ bool Worker::ProcessNewTask(TaskLane *lane) {
   auto *pool_manager = CLIO_POOL_MANAGER;
   auto container = pool_manager->GetStaticContainer(pool_id).get();
 
-  // No local container for this pool: fail the task so the client doesn't hang.
+  // Its pool is gone since it was queued. It has not run, so it must not come
+  // back as a success, and a waiting parent task has to be resumed.
   if (!container) {
     HLOG(kError, "Worker {}: cannot service pool_id={} method={}; "
          "container not found", worker_id_, pool_id, method_id);
-    future.SetComplete();  // unblock the waiter on the error path
+    clio::run::shared_ptr<Task> lost = future.GetTaskPtr();
+    FailWithoutContainer(future, lost);
     return true;
   }
 
@@ -1179,6 +1181,17 @@ clio::run::u64 SteadyNowNs() {
 }
 
 /**
+ * Whether idle workers may poll right now: runtime.idle_spin against the
+ * current worker count, elastic workers included (#1652).
+ * @return true when spinning is allowed
+ */
+bool IdleSpinNow() {
+  auto *orch = CLIO_WORK_ORCHESTRATOR;
+  auto *config = CLIO_CONFIG_MANAGER;
+  return config->IdleSpin(orch->GetWorkerCount());
+}
+
+/**
  * Whether workers keep polling while they have tasks awaiting a future
  * (CLIO_SPIN_WHILE_AWAITING, default on; 0 lets them park after the busy
  * wait regardless).
@@ -1200,7 +1213,7 @@ bool Worker::KeepPollingForAwaits() const {
   // front of every remote reply. Bounded by kAwaitSpinMaxNs since the last
   // await activity, so a count that leaked (a task destroyed while
   // suspended) costs at most that much spinning.
-  return SpinWhileAwaiting() &&
+  return SpinWhileAwaiting() && IdleSpinNow() &&
          awaiting_.load(std::memory_order_acquire) != 0 &&
          SteadyNowNs() - await_activity_ns_.load(std::memory_order_relaxed) <
              kAwaitSpinMaxNs;
@@ -1238,7 +1251,9 @@ void Worker::SuspendMe() {
 
   // Get configuration parameters
   auto *config = CLIO_CONFIG_MANAGER;
-  u32 first_busy_wait = config->GetFirstBusyWait();
+  // #1652: with more polling workers than cores, spinning only delays the
+  // thread that would do the work; park at once.
+  u32 first_busy_wait = IdleSpinNow() ? config->GetFirstBusyWait() : 0;
   u32 max_sleep = config->GetMaxSleep();
 
   // Calculate actual elapsed idle time
@@ -1525,6 +1540,8 @@ void Worker::ExecTask(clio::run::shared_ptr<Task> &task_ptr, bool is_started) {
               .count()),
       std::memory_order_relaxed);
 
+  task_ptr->SetOnWorker(true);
+
   // Start CPU and wall timers before execution
   task_ptr->RunCpuTimer().Resume();
   task_ptr->RunWallTimer().Resume();
@@ -1619,10 +1636,13 @@ void Worker::ExecTask(clio::run::shared_ptr<Task> &task_ptr, bool is_started) {
     // queue so the worker re-checks after the requested delay.
     // yield_time_us_ == 0 means waiting for a Future event — the event queue
     // will resume it, so we must NOT add it to any queue here.
+    // Either way another worker may resume it from here on.
     if (task_ptr->YieldTimeUs() > 0) {
+      task_ptr->SetOnWorker(false);
       AddToBlockedQueue(task_ptr);
     } else if (task_ptr->RunCtxPtr() != nullptr) {
       NoteAwaitSuspend(task_ptr.get());
+      task_ptr->SetOnWorker(false);
     }
     // The worker is no longer running this coroutine; drop the current task so
     // between-task main-loop code (below) can't read it. See the note at the
@@ -1632,6 +1652,7 @@ void Worker::ExecTask(clio::run::shared_ptr<Task> &task_ptr, bool is_started) {
   }
 
   // End task execution and cleanup (handles periodic rescheduling internally)
+  task_ptr->SetOnWorker(false);
   EndTask(task_ptr, true);
 
   // Clear the worker's current task now that it is no longer executing.
@@ -1651,7 +1672,13 @@ void Worker::EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched) {
   // UpdateWork below touch it, and a migration must not swap it out mid-update.
   ContainerHold container = task_ptr->ExecContainer().get();
   if (container == nullptr) {
-    HLOG(kError, "EndTask: container is null");
+    HLOG(kError, "EndTask: task {} (pool {}, method {}) has no container",
+         task_ptr->task_id_, task_ptr->pool_id_, task_ptr->method_);
+    // It cannot have run, so it must not read as a success.
+    if (task_ptr->GetReturnCode() == 0) {
+      task_ptr->SetReturnCode(static_cast<u32>(kUnknownPoolRc));
+    }
+    EndTaskWithoutContainer(task_ptr);
     return;
   }
 
@@ -1795,6 +1822,53 @@ void Worker::EndTask(clio::run::shared_ptr<Task> &task_ptr, bool can_resched) {
     return;
   }
 
+  SendLocalResponse(task_ptr);
+}
+
+void Worker::FailWithoutContainer(Future<Task> &future,
+                                  clio::run::shared_ptr<Task> &task_ptr) {
+  task_ptr->SetReturnCode(static_cast<u32>(kUnknownPoolRc));
+  task_ptr->RunFuture() = future;  // where the answer goes
+  EndTaskWithoutContainer(task_ptr);
+}
+
+void Worker::EndTaskWithoutContainer(clio::run::shared_ptr<Task> &task_ptr) {
+  num_tasks_processed_.fetch_add(1, std::memory_order_relaxed);
+  UnbookHold(task_ptr.get());
+  if (task_ptr->SchedReservedUs() != 0.0f) {
+    ReleaseTaskReservation(task_ptr.get());
+  }
+  // A batched task has no submitter of its own: complete the tasks it is for.
+  const bool aggregate = task_ptr->task_flags_.Any(TASK_BATCH_AGGREGATE);
+  const bool merged = task_ptr->task_flags_.Any(TASK_BATCH_MERGED);
+  if (aggregate) {
+    CLIO_IPC->GetBatchManager()->OnAggregateComplete(this, task_ptr);
+  } else if (merged) {
+    CompleteBatchParents(task_ptr);
+  }
+  const bool no_reply = aggregate || merged ||
+                        task_ptr->task_flags_.Any(TASK_FIRE_AND_FORGET);
+  if (!no_reply && !task_ptr->IsRemote()) {
+    SendLocalResponse(task_ptr);
+    return;
+  }
+  if (no_reply) {
+    task_ptr->ClearFlags(TASK_DATA_OWNER);
+  } else {
+    CLIO_IPC->EnqueueNetTask(task_ptr->RunFuture(),
+                             NetQueuePriority::kSendOutLatency);
+  }
+  // See break_self_cycle in EndTask.
+  task_ptr->RunFuture().GetTaskPtr() =
+      clio::run::shared_ptr<Task>::WrapNonOwning(task_ptr.get());
+}
+
+void Worker::SendLocalResponse(clio::run::shared_ptr<Task> &task_ptr) {
+  // See break_self_cycle in EndTask.
+  auto break_self_cycle = [&]() {
+    task_ptr->RunFuture().GetTaskPtr() =
+        clio::run::shared_ptr<Task>::WrapNonOwning(task_ptr.get());
+  };
   // Copy variables from future_shm to stack BEFORE any SetComplete() call
   // This prevents use-after-free since client may free future_shm after
   // SetComplete()
@@ -2039,6 +2113,14 @@ void Worker::ProcessEventQueue() {
     queues.insert(queues.end(), adopted_event_queues_.begin(),
                   adopted_event_queues_.end());
   }
+  // Completions whose parent another worker still has in hand: looked at again
+  // in the next pass.
+  std::vector<Future<Task, CLIO_QUEUE_ALLOC_T>> early;
+  bool held = false;
+  auto put_back = [&early](EventQueue *eq) {
+    for (auto &event : early) eq->Emplace(std::move(event));
+    early.clear();
+  };
   for (EventQueue *eq : queues) {
   while (eq->Pop(future)) {
     HLOG(kDebug, "Worker {}: ProcessEventQueue popped subtask future",
@@ -2093,6 +2175,16 @@ void Worker::ProcessEventQueue() {
       continue;
     }
 
+    // After a stall rescue this queue's parent may still run on the rescued
+    // worker. It may have found this subtask incomplete just before the line
+    // above and not have noted yet that it waits for it: dropping the event
+    // now would leave it asleep for good. Decide once it is parked.
+    if (parent->IsOnWorker()) {
+      early.push_back(std::move(future));
+      held = true;
+      continue;
+    }
+
     // Resume the parent ONLY if this event's future is the one the parent is
     // suspended on (issue #705). SendIn registers the parent on EVERY subtask
     // future at submit, so with several subtasks in flight (e.g. ReadData's
@@ -2135,10 +2227,15 @@ void Worker::ProcessEventQueue() {
     // co_await
     parent->SetNotified(false);
 
-    // Execute the task
+    // Execute the task. It may stall this worker, whose queues then go to
+    // another one: what is held back here must be in them by then.
+    put_back(eq);
     ExecTask(parent, true);
   }
+  put_back(eq);
   }
+  // This worker polls until the parents are parked. Let them have the core.
+  if (held) CTP_THREAD_MODEL->Yield();
 }
 
 void Worker::ContinueBlockedTasks(bool force) {
@@ -2277,9 +2374,9 @@ void Worker::AddToBlockedQueue(const clio::run::shared_ptr<Task> &task,
   }
 }
 
-void Worker::AddToRetryQueue(const clio::run::shared_ptr<Task> &task) {
+void Worker::AddToRetryQueue(const Future<Task> &future) {
   std::lock_guard<std::mutex> lk(park_mtx_);  // #785
-  retry_queue_.push(task);
+  retry_queue_.push(future);
 }
 
 void Worker::ProcessRetryQueue() {
@@ -2289,25 +2386,34 @@ void Worker::ProcessRetryQueue() {
     count = retry_queue_.size();
   }
   for (size_t i = 0; i < count; ++i) {
-    clio::run::shared_ptr<Task> task_ptr;
+    Future<Task> future;
     {
       std::lock_guard<std::mutex> lk(park_mtx_);  // #785
       if (retry_queue_.empty()) {
         break;
       }
-      task_ptr = retry_queue_.front();
+      future = retry_queue_.front();
       retry_queue_.pop();
     }
+    clio::run::shared_ptr<Task> task_ptr = future.GetTaskPtr();
 
     if (task_ptr.IsNull()) {
       continue;  // Skip invalid entries
     }
 
+    // Registered before its Create has finished: wait for that, like the
+    // tasks of clients and other nodes do (IsClientAdmissible). The Create
+    // can't be waiting for this task in turn: its pool was registered before
+    // it ran, so what it sends to its own pool never comes here.
+    if (CLIO_POOL_MANAGER->IsPoolCreating(task_ptr->pool_id_)) {
+      AddToRetryQueue(future);
+      continue;
+    }
+
     // Clear routed so RouteTask re-evaluates.
     // RouteTask handles Retry/Dne internally via AddToRetryQueue.
     task_ptr->SetRouted(false);
-    RouteResult result =
-        CLIO_IPC->RouteTask(task_ptr->RunFuture(), /*force_enqueue=*/true);
+    RouteResult result = CLIO_IPC->RouteTask(future, /*force_enqueue=*/true);
     if (result == RouteResult::ExecHere) {
       // force_enqueue=true means this shouldn't happen, but handle it
       ExecTask(task_ptr, false);

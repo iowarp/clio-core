@@ -136,6 +136,8 @@ class Runtime : public clio::run::Container {
 
   Client client_;  ///< this pool's client (set by the generated Init)
   SingleFsConfig config_;
+  /** Identifies this mount to clients (OpTask::mount_). */
+  clio::run::u64 mount_ = 0;
   std::unique_ptr<Fs> fs_;
   bool unmounted_ = false;  ///< Destroy unmounted fs_
   Executor exec_;

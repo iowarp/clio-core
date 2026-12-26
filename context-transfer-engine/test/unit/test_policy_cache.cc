@@ -38,10 +38,15 @@
  * WAL on) and volatile 540.0 (a small RAM tier, given a metadata_log_path it
  * must ignore) -- and the test creates three caches over them:
  *   566.0 write-through, 567.0 write-back (fallback on, no periodic flush),
- *   568.0 write-back with fallback_to_persistent: false.
+ *   568.0 write-back with fallback_to_persistent: false,
+ *   569.0 write-back with flush_fill_pct 50 over its own volatile core 595.0,
+ *   570.0 write-back with flush_fill_pct 100 over its own volatile core 596.0
+ *         (the fill-trigger tests: their flushes cannot disturb the others).
  * Each section uses its own tag, and reads the cores directly to see where
  * the bytes are.
  */
+
+#include <iostream>
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
@@ -54,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <algorithm>
 #include <atomic>
@@ -76,6 +82,16 @@ static const clio::run::PoolId kVolatilePool(540, 0);
 static const clio::run::PoolId kThruPool(566, 0);
 static const clio::run::PoolId kBackPool(567, 0);
 static const clio::run::PoolId kStrictPool(568, 0);
+/** Write-back cache with the fill trigger at kFillPct, over kFillVolPool. */
+static const clio::run::PoolId kFillPool(569, 0);
+/** Write-back cache with the fill trigger at 100%, over kWedgeVolPool. */
+static const clio::run::PoolId kWedgePool(570, 0);
+/** kFillPool's own volatile core (an 8 MiB RAM tier). */
+static const clio::run::PoolId kFillVolPool(595, 0);
+/** kWedgePool's own volatile core (an 8 MiB RAM tier). */
+static const clio::run::PoolId kWedgeVolPool(596, 0);
+/** kFillPool's flush_fill_pct. */
+static constexpr clio::run::u32 kFillPct = 50;
 // Durability cores (majors spaced: bdev ids are core major + device index).
 /** Unstated durability, persistent bdev only: inferred persistent. */
 static const clio::run::PoolId kInferPersPool(580, 0);
@@ -102,6 +118,9 @@ struct Paths {
   std::string dur_pers_log = dir + "/policy_cache_dur_pers_log";
   std::string dur_mixed_log = dir + "/policy_cache_dur_mixed_log";
   std::string dur_switch_log = dir + "/policy_cache_dur_switch_log";
+  std::string fill_log = dir + "/policy_cache_fill_log";
+  std::string wedge_log = dir + "/policy_cache_wedge_log";
+  std::string size_fail = dir + "/policy_cache_size_fail";
 };
 
 /** Remove every file under the test dir whose name starts with `prefix`. */
@@ -209,6 +228,34 @@ compose:
         persistence_level: "temporary"
     performance:
       metadata_log_path: ")" << p.dur_switch_log << R"("
+
+  - mod_name: clio_cte_core
+    pool_name: cte_fill_volatile
+    pool_query: local
+    pool_id: 595.0
+    targets:
+      neighborhood: 1
+    storage:
+      - path: "ram::policy_cache_fill_vram"
+        bdev_type: "ram"
+        capacity_limit: "8MB"
+        score: 1.0
+    performance:
+      metadata_log_path: ")" << p.fill_log << R"("
+
+  - mod_name: clio_cte_core
+    pool_name: cte_wedge_volatile
+    pool_query: local
+    pool_id: 596.0
+    targets:
+      neighborhood: 1
+    storage:
+      - path: "ram::policy_cache_wedge_vram"
+        bdev_type: "ram"
+        capacity_limit: "8MB"
+        score: 1.0
+    performance:
+      metadata_log_path: ")" << p.wedge_log << R"("
 )";
 }
 
@@ -222,6 +269,8 @@ class PolicyCacheFixture {
     WriteConfig(p_);
     ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", p_.config.c_str(), 1);
     ctp::SystemInfo::Setenv("CLIO_RESTART_LOG", p_.restart.c_str(), 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_CACHE_SIZE_FAIL_FILE",
+                            p_.size_fail.c_str(), 1);
     REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
@@ -257,6 +306,21 @@ class PolicyCacheFixture {
       auto f = c.AsyncCreateCache(
           clio::run::PoolQuery::Local(), strict ? "policy_strict" : "policy_back",
           strict ? kStrictPool : kBackPool, params);
+      f.Wait();
+      REQUIRE(f->GetReturnCode() == 0);
+    }
+    // The fill-trigger caches: only the fill trigger flushes on its own.
+    for (int wedge = 0; wedge < 2; ++wedge) {
+      clio::cte::core_persist_write_back::Client c;
+      clio::cte::core_persist_write_back::WriteBackCacheConfig params;
+      params.volatile_pool_ = wedge ? kWedgeVolPool : kFillVolPool;
+      params.persistent_pool_ = kPersistentPool;
+      params.flush_period_ms_ = 0;
+      params.flush_fill_pct_ = wedge ? 100 : kFillPct;
+      params.flush_dirty_mb_ = 0;
+      auto f = c.AsyncCreateCache(
+          clio::run::PoolQuery::Local(), wedge ? "policy_wedge" : "policy_fill",
+          wedge ? kWedgePool : kFillPool, params);
       f.Wait();
       REQUIRE(f->GetReturnCode() == 0);
     }
@@ -559,6 +623,61 @@ TEST_CASE("Write-back: a batch of partial writes is absorbed",
   REQUIRE(Get(kPersistentPool, tag, "m1", 0, want1.size()) == want1);
 }
 
+/**
+ * A partial write while the persistent core can't say how large the blob is:
+ * whatever the write returns, a read must never give zeros for the rest.
+ * @param cache the cache pool to write through
+ * @param tag_name name of the test's tag
+ * @param batch send the write as a batch
+ */
+static void CheckSizeFails(const clio::run::PoolId &cache,
+                           const std::string &tag_name, bool batch) {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag(tag_name);
+  const std::string base = Payload(64 * 1024, 's');
+  const std::string patch = Payload(500, 'x');
+  REQUIRE(Put(kPersistentPool, tag, "s0", 0, base) == 0);
+  { std::ofstream f(fx->p_.size_fail); }
+  REQUIRE(fs::exists(fx->p_.size_fail));
+  if (batch) {
+    std::vector<clio::cte::core::MultiPutDesc> descs(1);
+    descs[0] = {tag, "s0", 1000, patch.size(), 0};
+    auto buf = CLIO_IPC->AllocateBuffer(patch.size());
+    REQUIRE(!buf.IsNull());
+    memcpy(buf.ptr_, patch.data(), patch.size());
+    clio::cte::core::Client c(cache);
+    auto f = c.AsyncMultiPutVectored(buf.shm_.template Cast<void>(),
+                                     patch.size(), descs);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  } else {
+    REQUIRE(Put(cache, tag, "s0", 1000, patch) == 0);
+  }
+  REQUIRE_FALSE(fs::exists(fx->p_.size_fail));  // the question did fail
+  std::string want = base;
+  want.replace(1000, patch.size(), patch);
+  REQUIRE(Get(cache, tag, "s0", 0, base.size()) == want);
+  REQUIRE(SizeOn(cache, tag, "s0") == (long long)base.size());
+  REQUIRE(FlushCache(cache) == 0);
+  REQUIRE(Get(cache, tag, "s0", 0, base.size()) == want);
+  REQUIRE(Get(kPersistentPool, tag, "s0", 0, base.size()) == want);
+}
+
+TEST_CASE("Write-back: a partial write whose blob size can't be asked",
+          "[cte][policy_cache][write_back][size_fails]") {
+  CheckSizeFails(kBackPool, "pc_size_fails_back", false);
+}
+
+TEST_CASE("Write-back: a batch whose blob size can't be asked",
+          "[cte][policy_cache][write_back][size_fails]") {
+  CheckSizeFails(kBackPool, "pc_size_fails_batch", true);
+}
+
+TEST_CASE("Write-through: a partial write whose blob size can't be asked",
+          "[cte][policy_cache][write_thru][size_fails]") {
+  CheckSizeFails(kThruPool, "pc_size_fails_thru", false);
+}
+
 TEST_CASE("Write-back: an append lands after the cached bytes",
           "[cte][policy_cache][write_back]") {
   Fixture();
@@ -598,6 +717,45 @@ TEST_CASE("Write-back: SyncTag flushes the tag's dirty copies",
   f.Wait();
   REQUIRE(f->GetReturnCode() == 0);
   REQUIRE(Get(kPersistentPool, tag, "s0", 0, v.size()) == v);
+}
+
+/**
+ * Put a blob under a new tag of the persistent core and fsync that tag.
+ * @param tag_name name of the tag
+ * @return the fsync's return code
+ */
+static clio::run::u32 PutAndSync(const std::string &tag_name) {
+  const TagId tag = MakeTag(tag_name);
+  REQUIRE(Put(kPersistentPool, tag, "c0", 0, Payload(4096, 'c')) == 0);
+  clio::cte::core::Client c(kPersistentPool);
+  auto f = c.AsyncSyncTag(tag);
+  f.Wait();
+  return f->GetReturnCode();
+}
+
+TEST_CASE("Core: a commit does the steps other containers gave it first",
+          "[cte][policy_cache][commit_step]") {
+  Fixture();
+  std::atomic<int> calls{0};
+  std::atomic<bool> works{true};
+  auto step = std::make_shared<clio::run::CommitStep>([&] {
+    ++calls;
+    return works.load();
+  });
+  auto *pm = CLIO_POOL_MANAGER;
+  auto core = pm->GetLocalContainer(kPersistentPool);
+  REQUIRE(static_cast<bool>(core));
+  core.get()->AddCommitStep(step);
+  REQUIRE(PutAndSync("pc_commit_step_ok") == 0);
+  REQUIRE(calls.load() > 0);
+  // A step that fails fails the commit, so the fsync too.
+  works = false;
+  REQUIRE(PutAndSync("pc_commit_step_fails") != 0);
+  // A closed one is never called again.
+  step->Close();
+  const int before = calls.load();
+  REQUIRE(PutAndSync("pc_commit_step_closed") == 0);
+  REQUIRE(calls.load() == before);
 }
 
 TEST_CASE("Write-back: deleting a never-flushed blob succeeds",
@@ -783,6 +941,141 @@ TEST_CASE("Durability - SetDurability switches the WAL at runtime",
                      -1) == 0);
   REQUIRE(SetDur(kSwitchPool, kCteDurabilityPersistent) == kCteVolatileTargetRc);
   REQUIRE(Get(kSwitchPool, tag, "while_persistent", 0, a.size()) == a);
+}
+
+/**
+ * Put `data` as blob `name` on `pool`, then pause past the fill trigger's
+ * 10 ms check interval, so the next put checks the fill level again.
+ * @return the put's return code
+ */
+static clio::run::u32 PutPaced(const clio::run::PoolId &pool, const TagId &tag,
+                               const std::string &name,
+                               const std::string &data) {
+  const clio::run::u32 rc = Put(pool, tag, name, 0, data);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  return rc;
+}
+
+/**
+ * Wait (up to 3 s) until the persistent core holds a blob.
+ * @return true when it got there
+ */
+static bool WaitOnPersistent(const TagId &tag, const std::string &name,
+                             long long size) {
+  for (int i = 0; i < 300; ++i) {
+    if (SizeOn(kPersistentPool, tag, name) == size) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+TEST_CASE("Write-back fill trigger: clean copies do not start a flush",
+          "[cte][policy_cache][fill]") {
+  Fixture();
+  const TagId tag = MakeTag("pc_fill_clean");
+  // 7 MiB of the 8 MiB core, flushed: far past the 50% mark, all clean.
+  for (int i = 0; i < 7; ++i) {
+    REQUIRE(Put(kFillPool, tag, "c" + std::to_string(i), 0,
+                Payload(kMiB, static_cast<char>('a' + i))) == 0);
+  }
+  REQUIRE(FlushCache(kFillPool) == 0);
+  // A small dirty write, checked by several later puts: a flush cannot free
+  // the clean copies, so none starts, and the write stays in volatile only.
+  const std::string v = Payload(64 * 1024, 'x');
+  for (int i = 0; i < 4; ++i) REQUIRE(PutPaced(kFillPool, tag, "x", v) == 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(SizeOn(kPersistentPool, tag, "x") == -1);
+  REQUIRE(Get(kFillPool, tag, "x", 0, v.size()) == v);
+  REQUIRE(FlushCache(kFillPool) == 0);
+  REQUIRE(Get(kPersistentPool, tag, "x", 0, v.size()) == v);
+}
+
+TEST_CASE("Write-back fill trigger: dirty copies past the mark are flushed",
+          "[cte][policy_cache][fill]") {
+  Fixture();
+  REQUIRE(FlushCache(kFillPool) == 0);  // what earlier tests left is clean
+  const TagId tag = MakeTag("pc_fill_dirty");
+  // 6 MiB dirty in the 8 MiB core: past the 50% mark, so a put's check
+  // starts a flush with no FlushData asked for.
+  std::vector<std::string> vals;
+  for (int i = 0; i < 6; ++i) {
+    vals.push_back(Payload(kMiB, static_cast<char>('k' + i)));
+    REQUIRE(PutPaced(kFillPool, tag, "d" + std::to_string(i), vals.back()) ==
+            0);
+  }
+  REQUIRE(WaitOnPersistent(tag, "d0", static_cast<long long>(kMiB)));
+  for (int i = 0; i < 6; ++i) {
+    const std::string name = "d" + std::to_string(i);
+    REQUIRE(Get(kFillPool, tag, name, 0, kMiB) == vals[i]);
+  }
+}
+
+TEST_CASE("Write-back fill trigger: a core full of dirty copies is flushed",
+          "[cte][policy_cache][fill]") {
+  Fixture();
+  const TagId tag = MakeTag("pc_fill_wedge");
+  // flush_fill_pct 100 and blobs that cannot fill the core exactly: the
+  // dirty bytes never reach the mark. Once a put finds the core full with
+  // nothing clean to drop, the trigger flushes anyway, so the dirty copies
+  // become clean (evictable) instead of every later put going through.
+  constexpr clio::run::u64 kBlob = 1000 * 1000;
+  std::vector<std::string> vals;
+  for (int i = 0; i < 12; ++i) {
+    vals.push_back(Payload(kBlob, static_cast<char>('A' + i)));
+    REQUIRE(PutPaced(kWedgePool, tag, "w" + std::to_string(i), vals.back()) ==
+            0);
+  }
+  REQUIRE(WaitOnPersistent(tag, "w0", static_cast<long long>(kBlob)));
+  for (int i = 0; i < 12; ++i) {
+    const std::string name = "w" + std::to_string(i);
+    REQUIRE(Get(kWedgePool, tag, name, 0, kBlob) == vals[i]);
+  }
+  REQUIRE(FlushCache(kWedgePool) == 0);
+  for (int i = 0; i < 12; ++i) {
+    const std::string name = "w" + std::to_string(i);
+    REQUIRE(Get(kPersistentPool, tag, name, 0, kBlob) == vals[i]);
+  }
+}
+
+TEST_CASE("Write-back: MultiDelTag drops the tag's cached copies",
+          "[cte][policy_cache][unlink]") {
+  // hash_fs deletes a file's pages with MultiDelTag(Local) on every node's
+  // cache container. Its copies must go with them: a clean one would hold
+  // volatile space, a dirty one would be flushed later under the dead tag.
+  Fixture();
+  const TagId tag = MakeTag("pc_unlink");
+  const std::string clean = Payload(64 * 1024, 'c');
+  const std::string dirty = Payload(64 * 1024, 'd');
+  REQUIRE(Put(kBackPool, tag, "clean", 0, clean) == 0);
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Put(kBackPool, tag, "dirty", 0, dirty) == 0);
+  REQUIRE(SizeOn(kVolatilePool, tag, "clean") == 64 * 1024);
+  REQUIRE(SizeOn(kVolatilePool, tag, "dirty") == 64 * 1024);
+  REQUIRE(SizeOn(kPersistentPool, tag, "dirty") == -1);
+  {
+    clio::cte::core::Client c(kBackPool);
+    auto f = c.AsyncMultiDelTag({tag}, clio::run::PoolQuery::Local());
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  }
+  const long long vol_clean = SizeOn(kVolatilePool, tag, "clean");
+  const long long vol_dirty = SizeOn(kVolatilePool, tag, "dirty");
+  const clio::run::u32 frc = FlushCache(kBackPool);
+  const long long pers_dirty = SizeOn(kPersistentPool, tag, "dirty");
+  const long long pers_clean = SizeOn(kPersistentPool, tag, "clean");
+  const clio::run::u32 frc2 = FlushCache(kBackPool);
+  const long long vol_dirty2 = SizeOn(kVolatilePool, tag, "dirty");
+  std::cout << "unlink: after MultiDelTag volatile clean=" << vol_clean
+            << " dirty=" << vol_dirty << "; flush rc=" << frc
+            << " persistent dirty=" << pers_dirty << " clean=" << pers_clean
+            << "; second flush rc=" << frc2 << " volatile dirty=" << vol_dirty2
+            << std::endl;
+  REQUIRE(vol_clean == -1);   // clean copy dropped
+  REQUIRE(vol_dirty == -1);   // dirty copy dropped, not kept
+  REQUIRE(frc == 0);          // nothing left that fails to flush
+  REQUIRE(pers_dirty == -1);  // no orphan landed under the dead tag
+  REQUIRE(pers_clean == -1);
+  REQUIRE(frc2 == 0);
 }
 
 SIMPLE_TEST_MAIN()

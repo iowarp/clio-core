@@ -81,10 +81,15 @@ inline bool ParsePoolIdString(const std::string &s, clio::run::PoolId *out) {
  *   next_volatile: "540.0"         # volatile core (required)
  *   next_persistent: "561.0"       # persistent chain (omit: volatile only)
  *   fill: on_hit_count:2           # | on_read_miss | none
+ *   fill_max_size: 64K             # blobs larger than this are never
+ *                                  #   filled; 0 = no limit (write-back
+ *                                  #   default 64K, write-through 0)
  *   evict: lru                     # | lfu
  *   flush_period_ms: 10000         # write-back only; 0 = no periodic flush
- *   flush_fill_pct: 80             # write-back only; flush when the volatile
- *                                  #   core is this full; 0 = timer only
+ *   flush_fill_pct: 80             # write-back only; flush when dirty copies
+ *                                  #   fill this much of the volatile core
+ *                                  #   (or a put finds nothing clean to
+ *                                  #   drop); 0 = timer only
  *   flush_dirty_mb: 256            # write-back only; flush continuously:
  *                                  #   start a flush whenever this much new
  *                                  #   dirty data arrived since the last one
@@ -102,11 +107,18 @@ struct PolicyCacheParams {
    *  set (and a small read never pulls in a whole cold blob). */
   clio::run::u32 fill_mode_ = static_cast<clio::run::u32>(FillMode::kOnHitCount);
   clio::run::u32 fill_hits_ = 2;  ///< N of on_hit_count:N
+  /** Blobs larger than this are never filled (0 = no limit). Each module's
+   *  PolicyCacheConfig sets its default (write-back 64 KiB, write-through
+   *  0). A fill copies the whole blob, so for a large one it re-reads bytes
+   *  nobody asked for while the blob's other readers go through
+   *  persistent; a small blob (a small file) is cheap to keep. */
+  clio::run::u64 fill_max_size_ = 0;
   clio::run::u32 evict_mode_ = static_cast<clio::run::u32>(EvictMode::kLru);
   clio::run::u32 flush_period_ms_ = 10000;
-  /** Write-back: start a flush of the dirty copies as soon as the volatile
-   *  core is at least this full (percent of its capacity), without waiting
-   *  for the period. 0 = off. */
+  /** Write-back: start a flush of the dirty copies as soon as they fill at
+   *  least this much of the volatile core (percent of its capacity), or a put
+   *  finds the core full with nothing clean to drop, without waiting for the
+   *  period. Clean copies do not count: eviction frees those. 0 = off. */
   clio::run::u32 flush_fill_pct_ = 80;
   /** Write-back: continuous flushing. A flush starts whenever this many MiB
    *  of new dirty data arrived since the last flush started, so flushing
@@ -136,7 +148,7 @@ struct PolicyCacheParams {
     // in the older interposers bought).
     ar(volatile_pool_, persistent_pool_, fill_mode_, fill_hits_,
        evict_mode_, flush_period_ms_, fallback_to_persistent_,
-       flush_fill_pct_, flush_dirty_mb_, flush_pool_);
+       flush_fill_pct_, flush_dirty_mb_, flush_pool_, fill_max_size_);
   }
 
   /**
@@ -194,6 +206,10 @@ struct PolicyCacheParams {
                              &flush_pool_)) {
         HLOG(kError, "policy cache: malformed flush_pool");
       }
+      if (node["fill_max_size"]) {
+        fill_max_size_ =
+            ctp::ConfigParse::ParseSize(node["fill_max_size"].as<std::string>());
+      }
       if (node["fill"] && !ParseFill(node["fill"].as<std::string>())) {
         HLOG(kError,
              "policy cache: fill must be on_read_miss, none or "
@@ -233,14 +249,16 @@ struct PolicyCacheParams {
 
 /**
  * Per-module config type: the shared params plus the module's library name
- * (GetOrCreatePoolTask and CLIO_TASK_CC read chimod_lib_name).
- * @tparam Traits supplies `static constexpr const char *kLibName`
+ * (GetOrCreatePoolTask and CLIO_TASK_CC read chimod_lib_name) and its
+ * default largest filled blob (a compose `fill_max_size` key overrides it).
+ * @tparam Traits supplies `static constexpr const char *kLibName` and
+ *         `static constexpr clio::run::u64 kDefaultFillMaxSize`
  */
 template <typename Traits>
 struct PolicyCacheConfig : public PolicyCacheParams {
   static constexpr const char *chimod_lib_name = Traits::kLibName;
 
-  PolicyCacheConfig() = default;
+  PolicyCacheConfig() { fill_max_size_ = Traits::kDefaultFillMaxSize; }
   PolicyCacheConfig(const clio::run::PoolId &pool_id,
                     const PolicyCacheConfig &other)
       : PolicyCacheParams(other) {

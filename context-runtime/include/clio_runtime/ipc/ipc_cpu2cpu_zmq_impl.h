@@ -54,7 +54,9 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   task_ptr->task_id_.net_key_ = net_key;
 
   // Serialize task inputs
-  SaveTaskArchive archive(MsgType::kSerializeIn, ipc->zmq_transport_.get());
+  // Kept for as long as the archive refers to it.
+  const auto transport = ipc->ControlTransport();
+  SaveTaskArchive archive(MsgType::kSerializeIn, transport.get());
   // Advertise the ephemeral response-listener port (TCP mode) so the runtime
   // opens a dedicated dial-back connection for the response. 0 in IPC mode,
   // where the response returns over the same unix socket.
@@ -67,6 +69,7 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   future_shm->origin_ = (mode == IpcMode::kTcp)
                             ? ClientOrigin::kClientTcp
                             : ClientOrigin::kClientIpc;
+  ipc->StampRequest(*future_shm, archive, /*resent=*/false);
   // Register this client thread as the waiter so the async recv thread can wake
   // it via EventManager::Signal when the response lands, instead of the client
   // busy-polling. GetTls creates this thread's EventManager (its named (pid,tid)
@@ -83,10 +86,7 @@ Future<TaskT> IpcCpu2CpuZmq::SendIn(IpcManager *ipc,
   }
 
   // Send via lightbeam PUSH client
-  {
-    std::lock_guard<std::mutex> lock(ipc->zmq_client_send_mutex_);
-    ipc->zmq_transport_->Send(archive, ctp::lbm::LbmContext());
-  }
+  ipc->SendOnControlTransport(archive);
 
   return future;
 #endif  // CTP_IS_HOST
@@ -142,7 +142,13 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
     HLOG(kWarning, "Recv(SHM): Server dead, attempting reconnect...");
     auto start = std::chrono::steady_clock::now();
     // Thread max_sec through WaitForServerAndReconnect (issue #1096)
-    if (!ipc->WaitForServerAndReconnect(start, max_sec)) return false;
+    if (!ipc->WaitForServerAndReconnect(start, max_sec, *future_shm.ptr_)) {
+      return false;
+    }
+    if (!ipc->SentToEarlierRuntime(*future_shm.ptr_)) {
+      // The same runtime was only paused: see IpcCpu2Cpu::RecvOut.
+      return IpcCpu2Cpu::RecvOut(ipc, future, max_sec);
+    }
     ResendTask(ipc, future);
     future_shm = future.GetFutureShm();
   }
@@ -177,7 +183,11 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
            "Recv: client finalized mid-wait; failing task (issue #970)");
       return false;
     }
-    if (!ipc->server_alive_.load() && !ipc->reconnecting_.load()) {
+    // An answer that did arrive is kept: the task must not run twice.
+    if (!task_ptr->IsComplete() && !ipc->reconnecting_.load() &&
+        (!ipc->server_alive_.load() ||
+         ipc->SentToEarlierRuntime(*future_shm.ptr_) ||
+         ipc->ConnectionLostSince(*future_shm.ptr_))) {
       if (ipc->client_retry_timeout_ == 0 &&
           ipc->client_try_new_servers_ <= 0) {
         HLOG(kError, "Recv: Server dead, no failover configured, failing");
@@ -185,7 +195,9 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
       }
       HLOG(kWarning, "Recv: Server unreachable, reconnecting...");
       // Thread max_sec through WaitForServerAndReconnect (issue #1096)
-      if (!ipc->WaitForServerAndReconnect(start, max_sec)) return false;
+      if (!ipc->WaitForServerAndReconnect(start, max_sec, *future_shm.ptr_)) {
+        return false;
+      }
       ResendTask(ipc, future);
       future_shm = future.GetFutureShm();
       start = std::chrono::steady_clock::now();
@@ -262,7 +274,9 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
     ipc->pending_zmq_futures_.erase(old_net_key);
     auto it = ipc->pending_response_archives_.find(old_net_key);
     if (it != ipc->pending_response_archives_.end()) {
-      ipc->zmq_transport_->ClearRecvHandles(*(it->second));
+      if (auto old = ipc->ControlTransport()) {
+        old->ClearRecvHandles(*(it->second));
+      }
       ipc->pending_response_archives_.erase(it);
     }
   }
@@ -270,7 +284,9 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
   size_t net_key = reinterpret_cast<size_t>(task_ptr);
   task_ptr->task_id_.net_key_ = net_key;
 
-  SaveTaskArchive archive(MsgType::kSerializeIn, ipc->zmq_transport_.get());
+  // Kept for as long as the archive refers to it.
+  const auto transport = ipc->ControlTransport();
+  SaveTaskArchive archive(MsgType::kSerializeIn, transport.get());
   archive.client_port_ = ipc->GetClientResponsePort();
   archive << (*task_ptr);
 
@@ -278,15 +294,13 @@ void IpcCpu2CpuZmq::ResendTask(IpcManager *ipc, Future<TaskT> &future) {
   future_shm->origin_ = (ipc->ipc_mode_ == IpcMode::kIpc)
                             ? ClientOrigin::kClientIpc
                             : ClientOrigin::kClientTcp;
+  ipc->StampRequest(*future_shm, archive, /*resent=*/true);
 
   {
     std::lock_guard<std::mutex> lock(ipc->pending_futures_mutex_);
     ipc->pending_zmq_futures_[net_key] = {task_ptr};
   }
-  {
-    std::lock_guard<std::mutex> lock(ipc->zmq_client_send_mutex_);
-    ipc->zmq_transport_->Send(archive, ctp::lbm::LbmContext());
-  }
+  ipc->SendOnControlTransport(archive);
 #endif  // CTP_IS_HOST
 }
 

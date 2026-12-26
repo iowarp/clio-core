@@ -57,7 +57,8 @@ class Runtime : public clio::run::Container {
    * per-op cost of fresh-blob small writes.
    *
    *   method: Method::kAllocateBlocks
-   *   in:     clio::run::u64*                     (bytes to allocate)
+   *   in:     clio::run::bdev::AllocateRequest*   (bytes to allocate, and
+   *           how many must stay free)
    *   out:    std::vector<clio::run::bdev::Block>* (blocks; appended)
    *
    * Returns false for every other method, and ALSO on allocation failure
@@ -90,6 +91,12 @@ class Runtime : public clio::run::Container {
    * @param task Sync task; rc 1 if the device could not be synced
    */
   clio::run::TaskResume Sync(clio::run::shared_ptr<SyncTask> &task);
+
+  /**
+   * List the blocks a container holds (Method::kListHeld).
+   * @param task names the container; receives its blocks
+   */
+  clio::run::TaskResume ListHeld(clio::run::shared_ptr<ListHeldTask> &task);
 
   clio::run::TaskResume Update(clio::run::shared_ptr<UpdateTask> &task);
   clio::run::TaskResume Monitor(clio::run::shared_ptr<MonitorTask> &task);

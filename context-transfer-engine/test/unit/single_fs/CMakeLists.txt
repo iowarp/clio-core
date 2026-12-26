@@ -38,4 +38,23 @@ if(UNIX)
       TIMEOUT 900
       LABELS "unit;cte;single_fs;shm_singlefs"
       ENVIRONMENT "SFS_TEST_SHM_CACHE=1;CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1")
+  # Converting a store with a data tag per file, on both data paths. Tests of
+  # their own: with the phases above they come close to the time limit. The
+  # conversions killed at each step take half of the time.
+  foreach(shm 0 1)
+    foreach(kill "" "_kill")
+      set(name cte_single_fs_convert${kill})
+      if(shm)
+        set(name cte_shm_singlefs_convert${kill})
+      endif()
+      add_test(NAME ${name}
+          COMMAND test_single_fs "[single_fs_convert${kill}]"
+          WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+      set_tests_properties(${name} PROPERTIES
+          RESOURCE_LOCK "clio_runtime"
+          TIMEOUT 900
+          LABELS "unit;cte;single_fs"
+          ENVIRONMENT "SFS_TEST_SHM_CACHE=${shm};CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1")
+    endforeach()
+  endforeach()
 endif()

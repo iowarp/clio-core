@@ -87,8 +87,12 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   auto &fields = task.template Cast<clio::run::admin::CreatePoolFields>();
   config_ = fields->GetParamsAs<WtcConfig>();
   OpenSharerLog();
+  if (sharer_log_.Newer()) {
+    fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
+    CLIO_CO_RETURN;
+  }
   interposer_next_pool_ = config_.next_pool_id_;
-  next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
+  next_client_.Set(CorePoolId());
   PublishLocator();
   if (!config_.data_pool_.IsNull() && !config_.md_only_ &&
       config_.data_capacity_ > 0) {
@@ -98,6 +102,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_AWAIT(LeaseExtents());
   }
   const bool opened = OpenSegment();
+  // Before a client can attach: a put for a home that may refuse it must not
+  // be acknowledged here.
+  if (opened) SyncDeadHomes();
   FinishLocator(opened);
   if (opened) {
     // The log's only consumer: a periodic flusher on this container.
@@ -295,10 +302,7 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
 // ===========================================================================
 
 clio::cte::core::Client *Runtime::Next() {
-  if (!next_client_) {
-    next_client_ = std::make_unique<clio::cte::core::Client>(CorePoolId());
-  }
-  return next_client_.get();
+  return next_client_.Ensure(CorePoolId());
 }
 
 clio::run::u32 Runtime::SelfNode() const {
@@ -499,6 +503,7 @@ clio::run::TaskResume Runtime::SyncTag(
   CLIO_TASK_BODY_BEGIN
   clio::run::u32 sticky = 0;
   std::set<clio::run::u32> homes;
+  std::vector<clio::run::u64> dropped;  // seen by the homes' syncs
   if (view_.Ready()) {
     const clio::run::u64 target = BarrierTarget();
     while (!view_.FlushedThrough(target)) {
@@ -512,7 +517,7 @@ clio::run::TaskResume Runtime::SyncTag(
     }
     // A put that failed for lack of space (any PutBlob no-space code) is
     // the sync's ENOSPC, so fsync reports a full store, not an I/O error.
-    sticky = view_.TakeTagError(task->tag_id_.major_, task->tag_id_.minor_);
+    sticky = TagErrorFor(task.get());
     if (clio::cte::core::PutRcIsNoSpace(sticky)) {
       sticky = clio::cte::core::kSyncNoSpaceRc;
     }
@@ -536,15 +541,22 @@ clio::run::TaskResume Runtime::SyncTag(
     }
     for (auto &f : futs) {
       CLIO_CO_AWAIT(f);
-      clio::run::u32 rc = f.get() == nullptr ? 1 : f->GetReturnCode();
-      if (rc != 0 && sticky == 0) sticky = rc;
+      clio::run::u32 rc = f.get() == nullptr ? 1 : f->ResultRc();
+      sticky = clio::cte::core::WorseSyncRc(sticky, rc);
+      if (f.get() != nullptr) {
+        dropped.insert(dropped.end(), f->dropped_ids_.begin(),
+                       f->dropped_ids_.end());
+      }
     }
   }
   CLIO_CO_AWAIT(ForwardToCore(Method::kSyncTag,
                               task.template Cast<clio::run::Task>()));
-  if (sticky != 0 && task->GetReturnCode() == 0) {
-    task->SetReturnCode(sticky);  // an earlier buffered write failed
-  }
+  task->dropped_ids_.insert(task->dropped_ids_.end(), dropped.begin(),
+                            dropped.end());
+  // An earlier buffered write failed. Taking its error cleared it, so it must
+  // not get lost behind a node that is down (#1722).
+  task->SetReturnCode(
+      clio::cte::core::WorseSyncRc(task->GetReturnCode(), sticky));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

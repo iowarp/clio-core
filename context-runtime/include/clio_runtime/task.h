@@ -447,6 +447,11 @@ class Task {
    *  RunContext::await_worker_). @param w the new one (or nullptr)
    *  @return the previous one */
   Worker* ExchangeAwaitWorker(Worker* w);
+  /** @return whether a worker has this task in hand (RunContext::on_worker_) */
+  bool IsOnWorker() const;
+  /** Mark this task as in a worker's hand, or as let go.
+   *  @param v true before its coroutine runs, false once parked or ended */
+  void SetOnWorker(bool v);
   /** Whether this task's coroutine/fiber has run to completion, without
    *  dereferencing the (possibly cross-thread-freed) coroutine frame. */
   bool IsCoroCompleted() const;
@@ -967,6 +972,19 @@ class RunContext {
   //      and read at SendOut.
   ClientOrigin origin_;            /**< Origin transport mode (completion path) */
   u32 client_pid_;                 /**< Client PID for per-client routing */
+  /** Client side: generation of the runtime this task was last sent to. Once
+   *  the client is connected to a later one, no answer can come any more and
+   *  the task must be sent again (IpcManager::SentToEarlierRuntime). */
+  u64 sent_generation_ = 0;
+  /** Client side: reconnects this client had made when the task was last sent
+   *  over a socket. After another one the task or its answer may have been
+   *  lost with the old connection (IpcManager::ConnectionLostSince). */
+  u64 sent_reconnects_ = 0;
+  /** The request's identity on a socket (NetTaskArchive::client_inc_ and
+   *  request_seq_). Client side: 0 until sent over one. Runtime side: 0 when
+   *  the request is not in the ClientRequestLog. */
+  u64 client_inc_ = 0;
+  u64 request_seq_ = 0;
   /** Admitted from a SHM client: this context holds one in-flight count on
    *  client_pid_ (released by the destructor). Runtime-side only. */
   bool counts_client_inflight_ = false;
@@ -1064,6 +1082,14 @@ class RunContext {
    *  (Worker::awaiting_), from the suspend until the event resumes it;
    *  nullptr otherwise. */
   std::atomic<Worker*> await_worker_{nullptr};
+  /** A worker has this task in hand: from before its coroutine runs until the
+   *  worker is done with it, parked or ended. After a stall rescue another
+   *  worker handles the task's completions, and must not resume it, or decide
+   *  that it waits for nothing, before that. Sequentially consistent, as is
+   *  the subtask's completion flag: the task marks itself and then looks for
+   *  the completion, the other worker completes and then looks for the mark, so
+   *  at least one of them sees the other. */
+  std::atomic<bool> on_worker_{false};
   // Set true by the top-level coroutine's final_suspend when the task
   // completes. The worker reads THIS instead of coro_handle_.done() to detect
   // completion, so it never dereferences a coroutine frame that a cross-thread
@@ -1459,6 +1485,12 @@ inline void Task::SetAwaitedFshm(const void* fshm) {
 inline Worker* Task::ExchangeAwaitWorker(Worker* w) {
   if (!run_ctx_) return nullptr;
   return run_ctx_->await_worker_.exchange(w, std::memory_order_acq_rel);
+}
+inline bool Task::IsOnWorker() const {
+  return run_ctx_ && run_ctx_->on_worker_.load();
+}
+inline void Task::SetOnWorker(bool v) {
+  if (run_ctx_) run_ctx_->on_worker_.store(v);
 }
 inline bool Task::IsCoroCompleted() const {
   if (!run_ctx_) {

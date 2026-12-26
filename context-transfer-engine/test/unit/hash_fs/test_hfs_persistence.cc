@@ -47,7 +47,8 @@
  *
  * Covered: file pages (several 1 MiB pages, through the shm cache), logical
  * size (a partial last page and a shrinking truncate), the namespace (a
- * rename), and a file never fsynced, which only a graceful stop must keep.
+ * rename), a file never fsynced, which only a graceful stop must keep, and a
+ * file cut and grown past a hole just before a kill or a power loss (#1692).
  */
 
 #include <fcntl.h>
@@ -64,6 +65,8 @@
 #include <vector>
 
 #include "clio_cte/core/core_client.h"
+#include "clio_cte/core/record_log.h"
+#include "clio_cte/hash_fs/fs_inode.h"
 #include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -92,6 +95,15 @@ constexpr const char *kRenameSrc = "clio::/persist_rename_src.bin";
 constexpr const char *kRenameDst = "clio::/persist_renamed.bin";
 constexpr const char *kUnsynced = "clio::/persist_unsynced.bin";
 constexpr const char *kVisible = "clio::/persist_visible.bin";
+
+/** Cut files: fsynced at kCutWritten bytes, then cut to kCutKept and grown by
+ *  a write of kCutKept bytes at kCutTail, without an fsync. */
+constexpr int kCutFiles = 4;
+constexpr size_t kCutWritten = 256 * 1024;
+constexpr size_t kCutKept = 16 * 1024;
+constexpr size_t kCutTail = 320 * 1024;
+/** Env var: "1" when the cut files come back after a reboot, not a kill. */
+constexpr const char *kRebootEnv = "CLIO_PERSIST_REBOOT";
 
 /** Eviction cycle: directories and files per directory. */
 constexpr int kEvictDirs = 3;
@@ -132,9 +144,11 @@ fs::path WorkDir() {
 /**
  * Write the runtime config: the persistent-filesystem chain.
  * @param work working directory
+ * @param stream_pool list a stream pool for the filesystem to use; false: the
+ *        filesystem creates its own
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work) {
+std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
   };
@@ -191,21 +205,23 @@ std::string WriteConfig(const fs::path &work) {
        "    next_pool_id: \"567.0\"\n"
        "    md_only: false\n"
        "    invalidate_on_flush: true\n"
-       "    capacity: \"64M\"\n"
-       "  - mod_name: clio_cte_stream\n"
-       "    pool_name: clio_cte_stream\n"
-       "    pool_query: local\n"
-       "    pool_id: \"565.0\"\n"
-       "    next_pool_id: \"568.0\"\n"
-       "    staging_pool_id: \"561.0\"\n"
-       "    log_path: \"" << p("cte_stream_log") << "\"\n"
-       ;
+       "    capacity: \"64M\"\n";
+  if (stream_pool) {
+    f << "  - mod_name: clio_cte_stream\n"
+         "    pool_name: clio_cte_stream\n"
+         "    pool_query: local\n"
+         "    pool_id: \"565.0\"\n"
+         "    next_pool_id: \"568.0\"\n"
+         "    staging_pool_id: \"561.0\"\n"
+         "    log_path: \"" << p("cte_stream_log") << "\"\n";
+  }
   f << "  - mod_name: clio_cte_hash_fs\n"
        "    pool_name: clio_cte_hash_fs\n"
        "    pool_query: local\n"
        "    pool_id: \"560.0\"\n"
        "    next_pool_id: \"568.0\"\n"
-       "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
+    << (stream_pool ? "    stream_pool_id: \"565.0\"\n" : "")
+    << "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
   return yaml;
 }
 
@@ -514,6 +530,83 @@ void VerifyPhase(clio::cte::hash_fs::Client *cfs) {
   }
 }
 
+/** Files of the private stream pool cycle, and their size. */
+constexpr int kSyncedFiles = 4;
+constexpr size_t kPrivateBytes = 256 * 1024;
+
+/**
+ * Child: write (or check) files that are fsynced one by one, so no later
+ * commit covers the last one's inode record.
+ * @param cfs the bound client
+ * @param verify check them instead of writing them
+ */
+void SyncedPhase(clio::cte::hash_fs::Client *cfs, bool verify) {
+  for (int i = 0; i < kSyncedFiles; ++i) {
+    const std::string path =
+        "clio::/persist_synced_" + std::to_string(i) + ".bin";
+    if (verify) {
+      CheckFile(cfs, path, Pattern(kPrivateBytes, 30 + i));
+    } else {
+      WriteFile(cfs, path, Pattern(kPrivateBytes, 30 + i), true);
+    }
+  }
+}
+
+/**
+ * Path of one cut file.
+ * @param i file number
+ * @return clio:: path
+ */
+std::string CutPath(int i) {
+  return "clio::/persist_cut_" + std::to_string(i) + ".bin";
+}
+
+/** Child: write and fsync every file, then cut and grow every file. */
+void CutPhase(clio::cte::hash_fs::Client *cfs) {
+  for (int i = 0; i < kCutFiles; ++i) {
+    WriteFile(cfs, CutPath(i), Pattern(kCutWritten, 10 + i), true);
+  }
+  for (int i = 0; i < kCutFiles; ++i) {
+    const int fd = cfs->OpenFd(CutPath(i), O_RDWR, 0);
+    REQUIRE(fd >= 0);
+    REQUIRE(cfs->FtruncateFd(fd, kCutKept) == 0);
+    const std::vector<char> tail = Pattern(kCutKept, 20 + i);
+    REQUIRE(cfs->PwriteFd(fd, tail.data(), tail.size(), kCutTail) ==
+            static_cast<FsSsize>(tail.size()));
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+}
+
+/**
+ * Child: no file shows what was cut. After a kill every size is the last one;
+ * after a reboot a file may also be back at its fsynced state, whole.
+ */
+void CutVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  const bool reboot = ctp::SystemInfo::Getenv(kRebootEnv) == "1";
+  int undone = 0;
+  for (int i = 0; i < kCutFiles; ++i) {
+    bool exists = false;
+    const clio::run::u64 size = SizeOf(cfs, CutPath(i), &exists);
+    std::cout << "  cut file " << i << ": " << size << " bytes" << std::endl;
+    REQUIRE(exists);
+    if (reboot && size == kCutWritten) {
+      CheckFile(cfs, CutPath(i), Pattern(kCutWritten, 10 + i));
+      ++undone;
+      continue;
+    }
+    REQUIRE(size == kCutTail + kCutKept);
+    const int fd = cfs->OpenFd(CutPath(i), O_RDONLY, 0);
+    REQUIRE(fd >= 0);
+    std::vector<char> hole(kCutTail - kCutKept, 1);
+    REQUIRE(cfs->PreadFd(fd, hole.data(), hole.size(), kCutKept) ==
+            static_cast<FsSsize>(hole.size()));
+    REQUIRE(std::all_of(hole.begin(), hole.end(),
+                        [](char c) { return c == 0; }));
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  }
+  std::cout << "  " << undone << " cut(s) undone" << std::endl;
+}
+
 /**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
@@ -544,7 +637,7 @@ void RunRestartCycle(bool graceful) {
                               log, 120) == 0);
       REQUIRE(WaitDaemonExit(&server, 120000));
     }
-    server.Stop();  // the crash case: kill it with everything in flight
+    server.Kill();  // the crash case: with everything in flight
   }
   {
     ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
@@ -563,6 +656,71 @@ void RunRestartCycle(bool graceful) {
   fs::remove_all(work);
 }
 
+/** Phase: record a volume version this build does not know, durably. */
+void NewerVolumePhase() {
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  const clio::run::u32 version = clio::cte::hash_fs::kHfsVolumeVersion + 1;
+  auto set = core.AsyncTagSetXattr(
+      tag->tag_id_, "~volume.0",
+      std::string(reinterpret_cast<const char *>(&version), sizeof(version)),
+      0, clio::run::PoolQuery::Local());
+  set.Wait();
+  REQUIRE(set->GetReturnCode() == 0);
+  auto sync = core.AsyncSyncTag(tag->tag_id_, clio::run::PoolQuery::Local());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+constexpr const char *kListedPath = "clio::/persist_listed.bin";
+const std::string kOrphanBlob = "orphans.0";
+
+/** Phase: a file with a name is on the stored list of the files that were
+ *  deleted while open, as after an outage in which another node linked it. */
+void ListedWritePhase(clio::cte::hash_fs::Client *cfs) {
+  WriteFile(cfs, kListedPath, Pattern(100000, 5), true);
+  auto stat = cfs->AsyncGetattr("/persist_listed.bin");
+  stat.Wait();
+  REQUIRE(stat->GetReturnCode() == 0);
+  REQUIRE(stat->ino_ != 0);
+  std::string list;
+  clio::cte::hash_fs::FsEnc e(&list);
+  e.U32(1);
+  e.U64(stat->ino_);
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  auto put = core.AsyncPutBlob(tag->tag_id_, kOrphanBlob, 0, list.size(),
+                               list.data());
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  auto sync = core.AsyncSyncTag(tag->tag_id_, clio::run::PoolQuery::Local());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Phase: the filesystem has read that list, and the file is still there. */
+void ListedVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  clio::cte::core::Client core(clio::run::PoolId(512, 0));
+  auto tag = core.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  clio::run::u32 listed = 1;
+  for (int i = 0; i < 300 && listed != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto get = core.AsyncGetBlob(tag->tag_id_, kOrphanBlob, 0, sizeof(listed),
+                                 0u, reinterpret_cast<char *>(&listed));
+    get.Wait();
+    REQUIRE(get->GetReturnCode() == 0);
+  }
+  REQUIRE(listed == 0);
+  std::this_thread::sleep_for(std::chrono::seconds(2));  // a purge's time
+  CheckFile(cfs, kListedPath, Pattern(100000, 5));
+}
+
 }  // namespace
 
 TEST_CASE("cfs persistent config: phase body (runs in a child process)",
@@ -576,8 +734,22 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
   REQUIRE(cfs != nullptr);
   if (phase == "write") {
     WritePhase(cfs);
+  } else if (phase == "synced_write") {
+    SyncedPhase(cfs, false);
+  } else if (phase == "synced_verify") {
+    SyncedPhase(cfs, true);
+  } else if (phase == "cut") {
+    CutPhase(cfs);
+  } else if (phase == "cut_verify") {
+    CutVerifyPhase(cfs);
   } else if (phase == "evict_write") {
     EvictWritePhase(cfs);
+  } else if (phase == "newer_volume") {
+    NewerVolumePhase();
+  } else if (phase == "listed_write") {
+    ListedWritePhase(cfs);
+  } else if (phase == "listed_verify") {
+    ListedVerifyPhase(cfs);
   } else if (phase == "evict_verify") {
     CheckEvictTree(cfs);
   } else {
@@ -651,7 +823,7 @@ void RunEvictCycle() {
     REQUIRE(server.Start(kPort));
     REQUIRE(server.WaitForReady());
     REQUIRE(RunPhase("evict_write", work) == 0);
-    server.Stop();  // killed: the block and inode blobs must hold the tree
+    server.Kill();  // the block and inode blobs must hold the tree
   }
   INFO("runtime log: " << (work / "runtime_first.log").string());
   {
@@ -684,6 +856,88 @@ void RunEvictCycle() {
   fs::remove_all(work);
 }
 
+/**
+ * Driver: this config names no stream pool, so the filesystem creates its
+ * own. Its size log must come back with the filesystem (#1698): fsync files,
+ * kill the runtime and start it as after a reboot (a new boot id), when the
+ * core drops what no commit covers and the log is the only record of a size.
+ */
+void RunPrivateStreamCycle() {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF",
+                          WriteConfig(work, /*stream_pool=*/false), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  for (const bool verify : {false, true}) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", verify ? "boot-2" : "boot-1",
+                            1);
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / (verify ? "runtime_2.log" : "runtime_1.log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE((verify ? server.Start(kPort, "127.0.0.1", false, false,
+                                   /*recover=*/true)
+                    : server.Start(kPort)));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(verify ? "synced_verify" : "synced_write", work) == 0);
+    server.Kill();
+  }
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
+  fs::remove_all(work);
+}
+
+TEST_CASE("cfs persistent config: a private stream pool keeps its size log",
+          "[cfs][persist][private]") {
+  RunPrivateStreamCycle();
+}
+
+/**
+ * Driver: files are cut and grown past a hole without an fsync, the runtime
+ * is killed and restarted, twice in a row.
+ * @param reboot restart as after a reboot (a new boot id): the core then
+ *        drops what no commit covers
+ */
+void RunCutCycle(bool reboot) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kRebootEnv, reboot ? "1" : "0", 1);
+  // Starts 1 and 2 verify; 2 is on the same boot as 1, whose choice of the
+  // sizes must have been logged.
+  for (int start = 0; start < 3; ++start) {
+    if (start < 2) {
+      ctp::SystemInfo::Setenv(
+          "CLIO_TEST_BOOT_ID", reboot && start == 1 ? "boot-2" : "boot-1", 1);
+    }
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / ("runtime_" + std::to_string(start) + ".log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    if (start == 0) {
+      REQUIRE(server.Start(kPort));
+    } else {
+      REQUIRE(server.Start(kPort, "127.0.0.1", false, false,
+                           /*recover=*/true));
+    }
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(start == 0 ? "cut" : "cut_verify", work) == 0);
+    server.Kill();
+  }
+  for (const char *v :
+       {"CLIO_TEST_SERVER_LOG", "CLIO_TEST_BOOT_ID", kRebootEnv}) {
+    ctp::SystemInfo::Unsetenv(v);
+  }
+  fs::remove_all(work);
+}
+
 TEST_CASE("cfs persistent config: files survive a graceful stop",
           "[cfs][persist]") {
   RunRestartCycle(/*graceful=*/true);
@@ -694,9 +948,206 @@ TEST_CASE("cfs persistent config: fsynced files survive a runtime crash",
   RunRestartCycle(/*graceful=*/false);
 }
 
+TEST_CASE("cfs persistent config: a cut and grown file after a runtime crash",
+          "[cfs][persist][cut]") {
+  RunCutCycle(/*reboot=*/false);
+}
+
+TEST_CASE("cfs persistent config: a cut and grown file after a reboot",
+          "[cfs][persist][cut]") {
+  RunCutCycle(/*reboot=*/true);
+}
+
 TEST_CASE("hash_fs home cache: evicted blocks and inodes reload and survive a crash",
           "[cfs][persist][evict]") {
   RunEvictCycle();
+}
+
+namespace {
+/** A file's bytes ("" if it is not there). */
+std::string Bytes(const fs::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/** Replace a file's bytes. */
+void PutBytes(const fs::path &path, const std::string &bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out << bytes;
+}
+
+/**
+ * Start the runtime with recovery and wait for a line in its log, or for
+ * readiness if there is none to wait for; then kill it.
+ * @param work working directory
+ * @param name names the runtime's log
+ * @param refusal text the runtime must log; empty: it must start, and the
+ *        given phase must pass
+ * @param phase phase to run when it starts
+ */
+void RestartOnce(const fs::path &work, const std::string &name,
+                 const std::string &refusal, const std::string &phase) {
+  const fs::path log = work / ("runtime_" + name + ".log");
+  ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG", log.string(), 1);
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start(kPort, "127.0.0.1", false, false, /*recover=*/true));
+  if (refusal.empty()) {
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase(phase, work) == 0);
+  } else {
+    bool found = false;
+    for (int i = 0; i < 300 && !found; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      found = Bytes(log).find(refusal) != std::string::npos;
+    }
+    INFO(name << ": expecting \"" << refusal << "\"");
+    REQUIRE(found);
+    // Whatever would write to the file afterwards gets the time to do so.
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+  }
+  server.Kill();
+}
+}  // namespace
+
+/**
+ * A file on the stored list of files deleted while open that has a name (again)
+ * is not deleted at a restart (#1676).
+ */
+TEST_CASE("cfs persistent config: a listed orphan with a name is kept",
+          "[cfs][persist][orphan]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("listed_write", work) == 0);
+    server.Kill();
+  }
+  RestartOnce(work, "listed", "", "listed_verify");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
+
+/**
+ * What a newer build wrote is refused and left as it is; the same header
+ * damaged, as a crash can leave it, still recovers.
+ */
+TEST_CASE("cfs persistent config: a newer format is refused, not overwritten",
+          "[cfs][persist][version]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kExpectUnsyncedEnv, "0", 1);
+  {
+    ctp::SystemInfo::Setenv("CLIO_TEST_SERVER_LOG",
+                            (work / "runtime_first.log").string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort));
+    REQUIRE(server.WaitForReady());
+    REQUIRE(RunPhase("write", work) == 0);
+    server.Kill();
+  }
+  // The core's snapshot: [type 11][u32 version][u32 ~version] first.
+  const fs::path snap = work / "cte_metadata_log";
+  const std::string snap_was = Bytes(snap);
+  std::string head(1, static_cast<char>(11));
+  const clio::run::u32 version[2] = {2, ~clio::run::u32(2)};
+  head.append(reinterpret_cast<const char *>(version), sizeof(version));
+  PutBytes(snap, head + snap_was);
+  const std::string wal = Bytes(work / "cte_metadata_log.blob.0");
+  RestartOnce(work, "snapshot_newer", "was written by a newer build", "");
+  REQUIRE(Bytes(snap) == head + snap_was);
+  REQUIRE(Bytes(work / "cte_metadata_log.blob.0") == wal);
+  head[8] = static_cast<char>(head[8] ^ 1);  // damaged: not a version
+  PutBytes(snap, head + snap_was);
+  RestartOnce(work, "snapshot_damaged", "", "verify");
+
+  // The stream module's record log.
+  const fs::path slog = work / "cte_stream_log.0";
+  const std::string slog_was = Bytes(slog);
+  REQUIRE_FALSE(slog_was.empty());
+  {
+    fs::remove(slog);
+    clio::cte::core::RecordLog log;
+    REQUIRE(log.Open(slog.string()));
+    REQUIRE(log.Append(clio::cte::core::RecordLog::kFormatRecord,
+                       std::string(reinterpret_cast<const char *>(version),
+                                   sizeof(version[0]))));
+  }
+  const std::string slog_new = Bytes(slog) + slog_was;
+  PutBytes(slog, slog_new);
+  RestartOnce(work, "stream_newer", "was written by a newer build", "");
+  REQUIRE(Bytes(slog) == slog_new);
+  PutBytes(slog, slog_was + slog_new.substr(0, 9));  // torn at the end
+  RestartOnce(work, "stream_torn", "", "verify");
+
+  // hash_fs's volume version, in the core.
+  RestartOnce(work, "volume_set", "", "newer_volume");
+  RestartOnce(work, "volume_newer", "newer build (volume version 2", "");
+  RestartOnce(work, "volume_still_newer", "newer build (volume version 2", "");
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
+}
+
+/**
+ * What a kill or a power loss leaves behind a log's last good record is not
+ * damage: it must not leave the note that makes hash_fs distrust this store
+ * (#1745). A snapshot that ends inside an entry must.
+ */
+TEST_CASE("cfs persistent config: a torn last record is not noted as damage",
+          "[cfs][persist][damaged]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", WriteConfig(work), 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  ctp::SystemInfo::Setenv(kExpectUnsyncedEnv, "0", 1);
+  const fs::path note = work / "cte_metadata_log.damaged";
+  RestartOnce(work, "torn_first", "", "write");
+  REQUIRE_FALSE(fs::exists(note));
+  // Behind the last record of every shard: zeros, half a record, garbage.
+  const std::string tails[] = {std::string(64, '\0'), std::string(),
+                               std::string(100, '\x5a')};
+  for (const std::string &tail : tails) {
+    size_t shards = 0;
+    for (const char *kind : {".blob.", ".tag."}) {
+      for (int i = 0;; ++i) {
+        const fs::path wal =
+            work / ("cte_metadata_log" + std::string(kind) + std::to_string(i));
+        if (!fs::exists(wal)) break;
+        const std::string was = Bytes(wal);
+        ++shards;
+        // Without a tail: the first 11 bytes of a record (type, part of seq).
+        PutBytes(wal, was + (tail.empty() ? was.substr(4, 11) : tail));
+      }
+    }
+    REQUIRE(shards > 0);
+    RestartOnce(work, "torn_tail", "", "verify");
+    REQUIRE_FALSE(fs::exists(note));
+  }
+  const fs::path snap = work / "cte_metadata_log";
+  // Type 5 (a tag) with a name longer than the file.
+  PutBytes(snap, Bytes(snap) + std::string("\x05\xff\xff\xff\x7f", 5));
+  RestartOnce(work, "snapshot_cut", "", "verify");
+  REQUIRE(fs::exists(note));
+  RestartOnce(work, "noted_before", "", "verify");
+  REQUIRE(fs::exists(note));  // the next snapshot does not make up for it
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_SERVER_LOG");
+  fs::remove_all(work);
 }
 
 SIMPLE_TEST_MAIN()

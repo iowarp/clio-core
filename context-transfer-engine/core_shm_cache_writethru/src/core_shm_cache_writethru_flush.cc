@@ -45,12 +45,15 @@
 #include <algorithm>
 #include <deque>
 #include <chrono>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -78,6 +81,17 @@ static constexpr size_t kMaxPopsPerFlush = 65536;
 static constexpr clio::run::u32 kWriterMarker = 0xFFFFFFF7u;
 static constexpr double kStagingRetryUs = 50.0;
 
+/**
+ * Test hook (#1722): while the file CLIO_TEST_FLUSH_FAIL_FILE names exists,
+ * no buffered write lands. Unset: one cached getenv.
+ * @return true while the file exists
+ */
+bool TestFlushFails() {
+  static const char *const path = std::getenv("CLIO_TEST_FLUSH_FAIL_FILE");
+  std::error_code ec;
+  return path != nullptr && std::filesystem::exists(path, ec);
+}
+
 /** CLIO_WTC_TRACE=1: log every flush group, home flush and barrier. */
 bool WtcTrace() {
   static const bool v = [] {
@@ -102,6 +116,36 @@ void Runtime::NoteLandedHomes(const std::vector<FlushRecord> &recs,
                        fr.key_.minor_;
     sync_homes_[k].insert(fr.home_);
   }
+}
+
+clio::run::u64 Runtime::NextFailureId() {
+  constexpr int kTimeBits = 48;  // microseconds: wraps after nine years
+  const auto now = static_cast<clio::run::u64>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  clio::run::u64 last = last_failure_us_.load(std::memory_order_relaxed);
+  clio::run::u64 next;
+  do {
+    next = std::max(now, last + 1);
+  } while (!last_failure_us_.compare_exchange_weak(last, next));
+  return (static_cast<clio::run::u64>(container_id_ + 1) << kTimeBits) |
+         (next & ((1ull << kTimeBits) - 1));
+}
+
+clio::run::u32 Runtime::TagErrorFor(clio::cte::core::SyncTagTask *task) {
+  const TagId &tag = task->tag_id_;
+  if ((task->sync_flags_ & clio::cte::core::kSyncKnowsFailures) == 0) {
+    return view_.TakeTagError(tag.major_, tag.minor_);
+  }
+  clio::run::u64 id = 0;
+  const clio::run::u32 rc = view_.TagFailure(tag.major_, tag.minor_, &id);
+  const auto &known = task->known_failures_;
+  if (id == 0 || std::find(known.begin(), known.end(), id) != known.end()) {
+    return view_.TakeGlobalError();
+  }
+  task->failures_.push_back(id);
+  return rc;
 }
 
 std::set<clio::run::u32> Runtime::TakeSyncHomes(const TagId &tag) {
@@ -361,12 +405,13 @@ clio::run::TaskResume Runtime::RetryGroup(const std::vector<FlushRecord> &recs,
           recs[i].off_, recs[i].size_, ctp::ipc::ShmPtr<>::FromRaw(src),
           -1.0f, clio::cte::core::Context(), recs[i].put_flags_);
       CLIO_CO_AWAIT(f);
-      rc = f->GetReturnCode();
+      rc = TestFlushFails() ? clio::cte::core::kSyncIoRc : f->GetReturnCode();
     }
     if (rc != 0) {
       HLOG(kError, "core_shm_cache_writethru: flush of {}.{}/{} failed rc={}",
            recs[i].key_.major_, recs[i].key_.minor_, recs[i].key_.name_, rc);
-      view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc);
+      view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc,
+                        NextFailureId());
       // The tier below is full: stop acknowledging buffered puts whose
       // bytes cannot land either; write them through until one fits (#1447).
       if (clio::cte::core::PutRcIsNoSpace(rc)) view_.SetTierFull(true);
@@ -455,7 +500,8 @@ clio::run::TaskResume Runtime::LandGroups(
              "first_rc={}", WallMs(), container_id_, homes[i],
              futs[i]->GetReturnCode(), futs[i]->first_rc_);
       }
-      if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0) {
+      if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0 ||
+          TestFlushFails()) {
         failed.insert(homes[i]);
       }
       seen.insert(homes[i]);
@@ -534,8 +580,25 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::TestHoldLand() {
+  CLIO_TASK_BODY_BEGIN
+  // A copy: getenv's pointer dies when the variable is set again, as every
+  // test fixture does (Windows frees the old value).
+  static const std::string path =
+      ctp::SystemInfo::Getenv("CLIO_TEST_HOLD_SHM_LAND_FILE");
+  if (path.empty()) CLIO_CO_RETURN;
+  // Never open the file: on Windows the test could not remove it meanwhile.
+  std::error_code ec;
+  while (std::filesystem::exists(path, ec)) {
+    CLIO_CO_AWAIT(clio::run::yield(5000.0));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::LandOldest() {
   CLIO_TASK_BODY_BEGIN
+  CLIO_CO_AWAIT(TestHoldLand());
   {
     InflightBatch b = std::move(inflight_.front());
     inflight_.pop_front();
@@ -635,6 +698,20 @@ void Runtime::KickFlusher() {
   ipc->AwakenWorker(lane);  // skipped (no syscall) while the worker runs
 }
 
+clio::run::u64 Runtime::UnsureHomes() {
+  auto *pool_manager = CLIO_POOL_MANAGER;
+  constexpr int kMaxChainHops = 32;
+  clio::run::u64 unsure = 0;
+  clio::run::PoolId cur = CorePoolId();
+  for (int hop = 0; hop < kMaxChainHops && !cur.IsNull(); ++hop) {
+    clio::run::DynamicContainer c = pool_manager->GetLocalContainer(cur);
+    if (!c) break;
+    unsure |= c.get()->UnsureContainers();
+    cur = c.get()->GetNextPool();
+  }
+  return unsure;
+}
+
 void Runtime::SyncDeadHomes() {
   auto *ipc = CLIO_IPC;
   // A death advances LastLivenessChangeNs (acted on at once); a rejoin does
@@ -659,10 +736,11 @@ void Runtime::SyncDeadHomes() {
   for (clio::run::u32 c = 0; c < n && c < 64; ++c) {
     if (c != container_id_ && !ipc->IsAlive(c)) dead |= 1ull << c;
   }
+  dead |= UnsureHomes();
   if (dead != view_.GetRoot()->dead_homes_.load()) {
-    HLOG(kInfo, "core_shm_cache_writethru {}: homes down mask {:#x} of {}; "
-         "their blobs bypass the cache until they return", pool_id_.ToString(),
-         dead, n);
+    HLOG(kInfo, "core_shm_cache_writethru {}: homes down or without their "
+         "data: mask {:#x} of {}; their blobs bypass the cache until then",
+         pool_id_.ToString(), dead, n);
   }
   view_.SetDeadHomes(n, dead);
 }
@@ -691,7 +769,7 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
       // it were lost and writes went through stand-in homes meanwhile, so
       // nothing cached here can be trusted (clio_fs_suite
       // cache_holder_partitioned_misses_overwrite).
-      const clio::run::u64 hd = CLIO_IPC->HeldDeadSeq();
+      const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
       if (hd != seen_held_dead_) {
         if (seen_held_dead_ != kNoHeldDeadSeq) {
           view_.InvalidateAll();
@@ -758,7 +836,7 @@ void Runtime::OpenSharerLog() {
   if (config_.sharer_log_path_.empty()) return;
   const std::string path =
       config_.sharer_log_path_ + "." + std::to_string(container_id_);
-  if (!sharer_log_.Open(path)) {
+  if (!sharer_log_.Open(path, /*discard=*/!is_restart_)) {
     HLOG(kError, "core_shm_cache_writethru: cannot open sharer log {}; copies "
          "cached elsewhere will not be invalidated after a restart", path);
     return;

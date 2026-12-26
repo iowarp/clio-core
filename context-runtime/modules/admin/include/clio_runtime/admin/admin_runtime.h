@@ -521,29 +521,20 @@ private:
     bool silence_reported = false;  // the silence bound was already acted on
   };
   /**
-   * How long a probe may go unanswered before its target is declared dead.
-   * A probe to a node that is gone never completes at all: no origin-side
-   * timer fails a sent task whose target never answers, so counting failed
-   * completions is not enough. Three probe intervals of silence it is.
-   */
-  static constexpr double kProbeSilenceSec = 30.0;
-
-  /**
    * Silence (no liveness-probe answer, no inbound bytes) after which a peer
-   * is declared dead so the tasks waiting on it fail. Default
-   * kProbeSilenceSec; CLIO_PROBE_SILENCE_S overrides it.
+   * is declared dead so the tasks waiting on it fail. A probe to a node that
+   * is gone never completes: no origin-side timer fails a sent task whose
+   * target never answers, so counting failed completions is not enough.
+   * Test hook CLIO_TEST_DEATH_VERDICT_DELAY_MS makes this node slower to
+   * notice than its peers.
    * @return the silence window in seconds
    */
   static double ProbeSilenceSec() {
-    static const double v = [] {
-      const char *e = std::getenv("CLIO_PROBE_SILENCE_S");
-      if (e != nullptr && *e != '\0') {
-        const double d = std::strtod(e, nullptr);
-        if (d > 0.0) return d;
-      }
-      return kProbeSilenceSec;
+    static const double late = [] {
+      const char *e = std::getenv("CLIO_TEST_DEATH_VERDICT_DELAY_MS");
+      return e != nullptr ? std::strtod(e, nullptr) / 1e3 : 0.0;
     }();
-    return v;
+    return IpcManager::ProbeSilenceSec() + late;
   }
   /**
    * Idle liveness. A peer this node has heard from before, then nothing for
@@ -585,6 +576,12 @@ private:
    */
   std::unordered_map<clio::run::u64, clio::run::u32> probe_failures_;
   static constexpr clio::run::u32 kProbeFailuresToDeclareDead = 3;
+  /** Nodes past every limit whose death the others have not confirmed yet
+   *  (IpcManager::TakeoverSettled). */
+  std::unordered_set<clio::run::u64> awaiting_votes_;
+  /** Declare the nodes in awaiting_votes_ dead once the votes are in, or
+   *  have had their time; forget those that answer again. */
+  void JudgeAwaitingVotes();
 
   /**
    * Periodic cross-node task-progress validity check (issue #628). Reaps
@@ -593,6 +590,9 @@ private:
    */
   void NoteProbeFailure(clio::run::u64 node_id);
   void ScanTaskProgress();
+  /** @return whether this node holds more than half the cluster dead: it
+   *  is then (probably) the side of a partition others failed over. */
+  bool InNodeMinority() const;
   /**
    * Step 1 of ScanTaskProgress: reap answered probes and act on silent ones,
    * in ONE compaction pass (the per-item vector::erase this replaced was

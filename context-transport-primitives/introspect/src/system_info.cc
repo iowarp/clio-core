@@ -93,6 +93,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #if __linux__
+#include <sched.h>
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 #else
@@ -283,6 +284,24 @@ int SystemInfo::GetCpuCount() {
   return sys_info.dwNumberOfProcessors;
 
 #endif
+}
+
+int SystemInfo::GetUsableCpuCount() {
+  int count = 0;
+#if __linux__
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+    count = CPU_COUNT(&set);
+  }
+#elif __APPLE__
+  size_t len = sizeof(count);
+  if (sysctlbyname("hw.activecpu", &count, &len, nullptr, 0) != 0) {
+    count = 0;
+  }
+#endif
+  if (count <= 0) count = GetCpuCount();
+  return count > 0 ? count : 1;
 }
 
 int SystemInfo::GetPageSize() {
@@ -1146,6 +1165,55 @@ bool SystemInfo::IsProcessAlive(int pid) {
   const DWORD wait = WaitForSingleObject(h, 0);
   CloseHandle(h);
   return wait != WAIT_OBJECT_0;
+#endif
+}
+
+unsigned long long SystemInfo::GetBootTicks() {
+#if defined(__linux__)
+  static const long hz = sysconf(_SC_CLK_TCK);
+  struct timespec ts;
+  if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return 0;
+  return static_cast<unsigned long long>(ts.tv_sec) * hz +
+         static_cast<unsigned long long>(ts.tv_nsec) / (1000000000L / hz);
+#else
+  return 0;
+#endif
+}
+
+bool SystemInfo::IsProcessGone(int pid, unsigned long long seen_ticks) {
+  if (!IsProcessAlive(pid)) return true;
+#if defined(__linux__)
+  char buf[1024];
+  const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return !IsProcessAlive(pid);
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return !IsProcessAlive(pid);
+  buf[n] = '\0';
+  // "<pid> (<name>) <state> ...": the name may hold spaces and parentheses, so
+  // count fields from its last ')'.
+  const char *p = strrchr(buf, ')');
+  if (p == nullptr || p[1] != ' ') return false;
+  const char state = p[2];
+  unsigned long long threads = 0, start_ticks = 0;
+  // 17 fields between the state and the thread count, then one more, then the
+  // start time.
+  if (sscanf(p + 3,
+             "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s "
+             "%llu %*s %llu",
+             &threads, &start_ticks) != 2) {
+    return false;
+  }
+  // The state is the main thread's. It is also 'Z' when only that thread has
+  // ended, or while a killed process still has a thread in the kernel; then the
+  // others are still counted. A thread leaves the count after it has let go of
+  // its memory, so a zombie with a count of 1 can't touch anything shared.
+  if ((state == 'Z' || state == 'X') && threads <= 1) return true;
+  return seen_ticks != 0 && start_ticks > seen_ticks;
+#else
+  (void)seen_ticks;
+  return false;
 #endif
 }
 

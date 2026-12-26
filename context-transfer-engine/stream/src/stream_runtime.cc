@@ -120,7 +120,12 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       CLIO_CO_AWAIT(clio::run::yield(kStagingTagRetryUs));
     }
   }
+  if (config_.restore_) is_restart_ = true;
   OpenLog();
+  if (log_.Newer()) {
+    task->return_code_ = clio::cte::core::kCteNewerFormatRc;
+    CLIO_CO_RETURN;
+  }
   if (is_restart_) {
     std::lock_guard<std::mutex> g(mu_);
     plans_pending_ = !open_plans_.empty();

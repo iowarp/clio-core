@@ -259,6 +259,15 @@ hold cross-node tasks for too long:</p>
   a pong arrived on the control channel, within that window. Three
   consecutive failed probes have the same effect. If this node's own scan
   ran late, pending probes are re-armed instead of judged.</li>
+  <li>Holding a node dead is one node's own view, and may be nothing but a
+  broken link. Another node stands in for it only when more than half of all
+  nodes miss it. Exactly half is enough if no node in reach still hears it.
+  The nodes tell each other whom they miss on the control channel, and the
+  verdict waits up to 3 seconds for their answers. Without agreement, what
+  the silent node owns gives I/O errors on the node that cannot reach it, and
+  that node's log names the link to check. A node that announces its shutdown
+  needs no agreement. With SWIM enabled, its own indirect probes decide
+  instead.</li>
   <li>A node that receives rejoin notices from at least half of its peers
   within 60 seconds records that it was failed over, so that state it homes
   (for example the filesystem's cached home directories) is reloaded, since a
@@ -306,6 +315,12 @@ already has its own admin container.</p>
   otherwise. See <a href="/docs/dashboard/index.html">Dashboard</a>.</dd>
   <dt><code>CLIO_PROBE_SILENCE_S</code> (environment)</dt>
   <dd>Default 30. Silence window of the task-progress probes.</dd>
+  <dt><code>CLIO_RETURN_WAIT_S</code> (environment)</dt>
+  <dd>Default 5. When a dead node comes back, the others notice it one after
+  the other. Operations of a node that has not noticed it yet wait up to this
+  many seconds for it, then fail with an I/O error. 0 fails them at once.
+  Only with <code>CLIO_NET_DEAD_FAIL_FAST=1</code>; without it they wait up to
+  <code>CLIO_NET_RETRY_TIMEOUT_S</code>.</dd>
 </dl>
 
 <h2>The dashboard</h2>

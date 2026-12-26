@@ -228,6 +228,20 @@ u64 NameHash(const std::string &name);
 u64 DirCookie(const std::string &name);
 
 /** The superblock: where recovery starts. */
+/** Super::layout of a filesystem with one data tag per file (before the
+ *  shared data tag): its pages are not where this version looks. */
+inline constexpr u32 kLayoutTagPerFile = 0;
+/** Super::layout: every file's pages in one shared data tag. */
+inline constexpr u32 kLayoutSharedData = 1;
+/** Super::layout: kLayoutSharedData, on a core whose metadata WAL may be
+ *  WAL4 (#1615), which builds before it cannot read: they ignore its
+ *  records and would mount a stale store. They refuse this value instead. */
+inline constexpr u32 kLayoutSharedDataWal4 = 2;
+/** Super::layout: file data is being moved from one tag per file into the
+ *  shared tag (Fs::ConvertOldData). Only a build that can finish the move
+ *  mounts it; the others refuse a layout above the one they know. */
+inline constexpr u32 kLayoutConverting = 3;
+
 struct Super {
   u64 gen = 0;          ///< larger is newer
   u64 written_back = 0; ///< W: every record <= W is in its items' blobs
@@ -239,6 +253,15 @@ struct Super {
   /** Inodes freed at or before W whose blobs and data may not be deleted
    *  yet: recovery deletes them (the records freeing them may be gone). */
   std::vector<u64> frees;
+  /** Where file data lives (kLayout*); a superblock written before the
+   *  field existed decodes as kLayoutTagPerFile. */
+  u32 layout = kLayoutSharedDataWal4;
+  /** 1: the journal may hold chunks put while the core ran with
+   *  fsync_mode "deferred", whose syncs promise nothing. Losing some of them
+   *  with the runtime is then an accepted outcome. Encoded only when set:
+   *  older versions reject a superblock with bytes they do not know, and
+   *  would format the store again. */
+  u32 deferred = 0;
 };
 
 /**
@@ -248,13 +271,20 @@ struct Super {
  */
 void EncodeSuper(const Super &s, std::string *out);
 
+/** What DecodeSuper made of a superblock's bytes. */
+enum class SuperState {
+  kValid,
+  kDamaged,  ///< torn or altered: the checksum does not match
+  kNewer,    ///< whole, but with fields this version does not know
+};
+
 /**
  * Decode a superblock.
  * @param blob the bytes
- * @param s receives it
- * @return false when torn or malformed
+ * @param s receives it (kNewer: only its generation)
+ * @return what the bytes are
  */
-bool DecodeSuper(const std::string &blob, Super *s);
+SuperState DecodeSuper(const std::string &blob, Super *s);
 
 }  // namespace clio::cte::single_fs
 

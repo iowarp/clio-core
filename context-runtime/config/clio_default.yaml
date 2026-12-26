@@ -103,6 +103,15 @@ runtime:
                                        # and reply that reaches a parked worker. A worker
                                        # with a task awaiting a reply never parks.
                                        # Env override: CLIO_FIRST_BUSY_WAIT_US.
+  idle_spin: auto                      # auto | on | off. Whether idle workers poll at
+                                       # all (first_busy_wait, and while a task awaits a
+                                       # reply). auto spins only when the CPUs this process
+                                       # may use (its affinity mask) outnumber the workers
+                                       # (num_threads, which includes the network worker,
+                                       # plus any elastic ones); otherwise workers park at once,
+                                       # since spinning pollers delay the thread that has
+                                       # the work (a 2-CPU box: 3.5x slower round trips).
+                                       # Env override: CLIO_IDLE_SPIN (#1652).
   # max_sleep: 50000                   # Longest a parked worker sleeps before
   #                                    # re-polling its lanes (us, default 50 ms):
   #                                    # the bound on a missed wakeup.
@@ -111,12 +120,25 @@ runtime:
   # (#1192). 0 = never while the runtime runs; they are then cleaned up at
   # the next runtime start.
   client_reap_grace_s: 30
+  missing_pool_wait_ms: 30000          # How long tasks wait for a pool that is not on this
+                                       # node, such as a device that registers late, before
+                                       # they fail (#1758). Counts per pool, from the first
+                                       # task: once it is over, new tasks fail at once until
+                                       # the pool is created. A pool being created is always
+                                       # waited for.
   task_progress_interval_ms: 5000      # default: 5000 -- how long a cross-node task may sit
                                        # quietly before the origin probes its node (issue #628);
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.
   # Failure-detection knobs (environment only):
   #   CLIO_PROBE_SILENCE_S     default 30 -- a peer silent this long is declared
-  #                            dead and the tasks waiting on it fail.
+  #                            dead and the tasks waiting on it fail. Use the
+  #                            same value on every node: each one relies on its
+  #                            peers not giving up on it sooner (#1592).
+  #                            Another node stands in for it only once more than
+  #                            half of all nodes miss it (exactly half is enough
+  #                            if no node in reach still hears it). With only one
+  #                            link broken, what the peer owns gives I/O errors
+  #                            on this node, and the log names the link.
   #   CLIO_NET_RETRY_TIMEOUT_S default 30 -- how long a send to an unreachable
   #                            peer is retried before its task fails (network-
   #                            timeout RC). Lower both (e.g. 5) for a filesystem
@@ -129,6 +151,10 @@ runtime:
   #                            filesystem deployments: an operation on a name
   #                            owned by the dead node then fails with EIO at
   #                            once instead of stalling).
+  #   CLIO_RETURN_WAIT_S       default 5 -- with the setting above: how long
+  #                            operations wait for a dead peer that other nodes
+  #                            hear again, before this node has noticed its
+  #                            return. 0 fails them at once.
   learning_rate: 0.2                   # SGD learning rate for task load prediction model
   # conf_dir: /tmp/clio_$USER          # default: the per-user runtime directory (same
                                        # as the memfd links). Learned task-stat models are
@@ -513,6 +539,10 @@ compose:
     #   file tier costs one unit of memory up front; use e.g. "64MB" there.
     # Bdev pool ids are <core major + device index>.<1 + node>, so two cores
     # on one runtime never share a device; give each device its own path.
+    # Of a target that survives a restart (persistence_level other than
+    # "volatile"), 1/64 of capacity_limit, at most 64MB, is kept back for the
+    # writes that free space, so that a full store can still delete files. It
+    # is not reported as free space and has no option.
     storage:
       - path: "${CLIO_STORAGE_ROOT}/cte_disk_tier.dat"
         bdev_type: "file"
@@ -576,8 +606,15 @@ compose:
     #   max_concurrent_operations: 64    # Max concurrent I/O operations
     #   score_threshold: 0.7             # Score above which blobs are reorganized
     #   score_difference_threshold: 0.05 # Min score delta to trigger reorganization
-    #   flush_metadata_period_ms: 5000   # Metadata flush interval (ms): syncs
-    #                                    # the metadata WAL each period. The full
+    #   flush_metadata_period_ms: 5000   # Metadata flush interval (ms). Each
+    #                                    # period frees held space over
+    #                                    # held_free_limit and checks the WAL's
+    #                                    # size. It does not sync the WAL: only
+    #                                    # a commit round (an fsync, a snapshot,
+    #                                    # held space) makes changes survive a
+    #                                    # power loss. A WAL an older build
+    #                                    # wrote is synced each period until a
+    #                                    # snapshot rewrites it. The full
     #                                    # snapshot (a pass over every blob) is
     #                                    # rebuilt only when the WAL exceeds
     #                                    # transaction_log_capacity, or at most
@@ -588,13 +625,28 @@ compose:
     #                                    # the file's dirty copies and the devices
     #                                    # holding its bytes are synced, along with
     #                                    # the WAL and namespace log. "deferred":
-    #                                    # returns at once; the cache's periodic
-    #                                    # flush makes the data durable (a crash
-    #                                    # can lose up to its flush_period_ms).
+    #                                    # returns at once and makes nothing
+    #                                    # durable. A process kill can lose what
+    #                                    # the cache had not flushed yet (up to
+    #                                    # its flush_period_ms). A power loss can
+    #                                    # lose EVERYTHING written since the last
+    #                                    # commit round, however long ago that
+    #                                    # was: no commit round runs on a timer.
     # The core no longer flushes data itself: flush_data_period_ms and
     # flush_data_min_persistence are ignored (with a warning). Use the
     # write-back cache's flush_period_ms.
     #   transaction_log_capacity: "32MB" # Write-ahead log capacity
+    #   held_free_limit: "1GB"           # Freed space is reused only once a
+    #                                    # commit record (<log>.commit) of the WAL
+    #                                    # covers the record of the free (a
+    #                                    # periodic log sync is not enough), so
+    #                                    # that a power loss cannot bring back a
+    #                                    # blob whose blocks hold another one's
+    #                                    # bytes. Until then it is held: it
+    #                                    # counts as free (reclaimable_bytes in
+    #                                    # the bdev's stats), and a commit round
+    #                                    # runs early when more than this much
+    #                                    # is held or an allocation needs it.
 
   # === Data reorganizer (tier re-placement) =============================
   # Periodic tier re-placement is not part of the core: it is this separate
@@ -708,7 +760,18 @@ compose:
     # Base path of the handoff log (one file per container, suffixed
     # ".<container>"): the changes a container made while covering for a dead
     # owner, so they are still handed back if THIS node restarts before the
-    # owner returns. Default: "" (kept in memory only).
+    # owner returns. A second file, suffixed ".<container>.owner", keeps what
+    # this node changed itself while a stand-in may still hold an older copy,
+    # so a restart can't let that copy land. A third one, suffixed
+    # ".<container>.missed", lists the blobs of this node whose copy missed a
+    # change because the node with the copy was down: such a copy is not read,
+    # and is brought up to date (or deleted) when that node is back. It names
+    # the store it was made for. If this node then starts with another store
+    # (a replaced disk) while the file is still there, only those older copies
+    # are left of the blobs it lists: reading them fails with an I/O error
+    # until they are replaced or deleted. To accept the older copies instead,
+    # stop the node, remove the ".missed" file and start it again.
+    # Default: "" (memory only).
     # handoff_log_path: "/var/lib/clio/cte_handoff_log"
 
   # === Write-back cache ===
@@ -758,13 +821,21 @@ compose:
     next_volatile: "540.0"              # volatile core (required)
     next_persistent: "512.0"            # persistent core (561.0 with replication);
                                         #   omit for a volatile-only cache
+    # Read misses: on_hit_count:N copies a blob into the volatile core on
+    # its Nth miss, on_read_miss on every miss, none never. fill_max_size:
+    # blobs larger than this are never copied in (write-back default 64K,
+    # so small files are kept and 1 MiB file pages are read from persistent;
+    # write-through default 0 = no limit).
     fill: on_hit_count:2                # on_hit_count:N | on_read_miss | none
+    fill_max_size: 64K                  # 0 = no limit
     evict: lru                          # lru | lfu
     flush_period_ms: 10000              # dirty-copy flush period; 0 = off
-    # Also flush as soon as the volatile core is this full (percent of its
-    # capacity) and holds unflushed data, without waiting for the period:
-    # flushed copies are clean, and clean copies are what a full cache can
-    # drop to keep absorbing writes. 0 = timer only.
+    # Also flush as soon as dirty copies fill this much of the volatile core
+    # (percent of its capacity), without waiting for the period: flushed
+    # copies are clean, and clean copies are what a full cache can drop to
+    # keep absorbing writes. Clean copies do not count toward it (a flush
+    # cannot free them); a put that finds the core full with nothing clean
+    # to drop flushes regardless. 0 = timer only.
     flush_fill_pct: 80
     # Continuous flushing: start a flush whenever this many MiB of new dirty
     # data were written since the last one started, so flushing keeps pace
@@ -965,38 +1036,18 @@ compose:
   # entries above. Remove it if you do not need the
   # filesystem layer; point next_pool_id at 512.0 to bypass the chain.
   #
-  # The FUSE adapter's caching is set by environment variables on the
-  # clio_cte_fuse process, not here (seconds; 0 disables):
-  #   CLIO_FUSE_ATTR_CACHE_S      kernel attribute cache. Default 1 on a
-  #                               single-node mount, 0 on a multi-node mount.
-  #   CLIO_FUSE_ENTRY_CACHE_S     kernel name cache. Default 1.
-  #   CLIO_FUSE_DIR_ATTR_CACHE_S  the adapter's cache of DIRECTORY attributes.
-  #                               Default: the attribute TTL on a single-node
-  #                               mount, 0 (off) on a multi-node mount. Opt in
-  #                               on multi-node (for example 1) to stop paying
-  #                               one getattr per path component per syscall;
-  #                               a directory changed through another node can
-  #                               then read stale for up to that long.
-  # Concurrency:
-  #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once (its
-  #                               worker threads). Default: 64. libfuse 3.12+
-  #                               otherwise caps the pool at 10, below the
-  #                               writing ranks of a busy node. 0 = libfuse
-  #                               default. Ignored with libfuse < 3.12.
-  # Read path (not seconds):
-  #   CLIO_FUSE_MAX_BACKGROUND    read-ahead requests the kernel may have in
-  #                               flight on the mount. Default: unset (the
-  #                               libfuse default, 12). 256 suits parallel
-  #                               sequential reads.
-  #   CLIO_FUSE_READAHEAD_PAGES   pages (1 MiB) the adapter keeps fetched ahead
-  #                               of each sequentially read open handle.
-  #                               Default: unset / 0 (off); capped at 64.
-  #                               Needs CLIO_FUSE_ATTR_CACHE_S > 0: a fetched
-  #                               page is served for at most that long, so a
-  #                               write through another node can read stale
-  #                               for up to it (writes through this mount
-  #                               never do). Costs up to N+1 MiB per open
-  #                               handle being read sequentially.
+  # What the kernel may cache in front of the mount is the filesystem's call
+  # (Filesystem::CacheHints). Environment variables on the clio_cte_fuse
+  # process override it:
+  #   CLIO_FUSE_ATTR_TIMEOUT      seconds the kernel may reuse attributes
+  #   CLIO_FUSE_ENTRY_TIMEOUT     seconds it may reuse a name lookup
+  #   CLIO_FUSE_NEGATIVE_TIMEOUT  seconds it may reuse "no such file"
+  #   CLIO_FUSE_KEEP_PAGES        1: cached pages survive an open while size
+  #                               and mtime are unchanged; 0: they do not
+  #   CLIO_FUSE_WRITEBACK         1: the kernel writeback cache; 0: off
+  #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
+  #                               Default 64. libfuse 3.12+ otherwise caps the
+  #                               pool at 10. 0 = libfuse default.
   - mod_name: clio_cte_hash_fs
     pool_name: clio_cte_hash_fs
     pool_query: local
@@ -1027,6 +1078,12 @@ compose:
     # meta_pool_id: "512.0"
     # metadata_log_path names where the stream log lives:
     #   <path>.stream           -- the stream log (file sizes, appends)
+    # It (or meta_pool_id) also makes the volume PERSISTENT, decided once at
+    # mount: metadata (directory blocks, inode records, xattrs) that no
+    # non-volatile tier accepts fails the operation -- ENOSPC on a full
+    # store, as on ext4 -- instead of being kept in RAM behind a success a
+    # restart would lose (#1622). Without either, the volume is volatile and
+    # metadata may live in RAM.
     metadata_log_path: "${CLIO_STORAGE_ROOT}/cfs_namespace_log"
     # Rows a table block holds before it splits (default 1024).
     # dir_split_entries: 1024
@@ -1083,6 +1140,12 @@ compose:
   # Filesystem chimods: compose a clio_cte_single_fs (or clio_cte_shm_singlefs,
   # whose store goes through the node's shm write-through cache) pool. Its
   # container owns the namespace, journal and page cache over a core pool.
+  # Its `config:` keys: next_pool_id, fs_name, cache_mb, flush_ms,
+  # writeback_ms, stats_s, and
+  #   convert_old: false     true: convert a store of the first single_fs
+  #                          builds (one data tag per file) at mount, or
+  #                          finish a conversion. No way back; needs about
+  #                          35 MiB free. false: such a store is refused
 
   # === Mounting a filesystem pool (clio_cte_fuse, #1518) ===
   # clio_cte_fuse mounts whichever filesystem pool is composed; it names no

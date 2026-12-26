@@ -692,42 +692,52 @@ inline bool View::ReclaimSlotLocked(u32 stripe) {
 }
 
 inline long View::PickVictim(u64 want_bytes) {
-  u32 n = NumSlots();
-  u32 want = root_->evict_sample_;
-  u64 now = NowNs();
-  const u32 scan = n < kEvictScanMax ? n : kEvictScanMax;
+  const u64 n = root_->granules_;
+  if (n == 0) return -1;
+  const u32 want = root_->evict_sample_;
+  const u64 now = NowNs();
+  const u64 scan = std::min<u64>(n, kEvictScanGranules);
   // Advance by the whole window, so a stretch with nothing clean is not
   // re-walked by the next attempts.
-  u64 cursor = root_->evict_cursor_.fetch_add(scan) % n;
+  const u64 cursor = root_->evict_cursor_.fetch_add(scan) % n;
   long best = -1;
   double best_f = 0.0;
   long fit = -1;  // best candidate whose buffer alone can hold want_bytes
   double fit_f = 0.0;
   u32 seen = 0;
-  // Approximate frecency: sample clean resident entries from a rotating
-  // cursor (reads here are unlocked hints, re-verified under the lock).
-  // Bounded: with few clean entries an unbounded walk visits every slot of
-  // a large table on each allocation attempt (holding a stripe lock).
+  u32 owners = 0;
+  u32 last = 0;  // owners are slot + 1; 0 = free
+  // Approximate frecency: sample clean entries from a rotating cursor (reads
+  // here are unlocked hints, re-verified under the lock). The walk is over
+  // the data granules' owners, not the entry table: every owner holds bytes,
+  // while most of a large table's slots hold none, and touching those cost a
+  // cache miss each. Bounded: with few clean entries an unbounded walk visits
+  // every owner on each allocation attempt (holding a stripe lock).
   // When the sample holds no buffer that alone fits the request, keep
   // walking (same bound) for one: evicting it frees room at once, where a
   // small victim needs a window eviction and a merge, which can fail.
-  for (u32 k = 0; k < scan && (seen < want || fit < 0); ++k) {
-    u32 slot = static_cast<u32>((cursor + k) % n);
-    BlobEntry *e = Slot(slot);
+  for (u64 k = 0;
+       k < scan && owners < kEvictScanMax && (seen < want || fit < 0); ++k) {
+    const u32 o = gran_owner_[(cursor + k) % n].load(std::memory_order_relaxed);
+    if (o == 0 || o == last || o > NumSlots()) continue;
+    last = o;
+    ++owners;
+    const long slot = static_cast<long>(o) - 1;
+    BlobEntry *e = Slot(o - 1);
     if (e->state_ != kSlotLive || !(e->flags_ & kResident) ||
         PendingOf(e) != 0 || Pinned(e)) {
       continue;
     }
-    double f = Frecency(e, now);
+    const double f = Frecency(e, now);
     if (seen < want) {
       ++seen;
       if (best < 0 || f < best_f) {
-        best = static_cast<long>(slot);
+        best = slot;
         best_f = f;
       }
     }
     if (e->cap_ >= want_bytes && (fit < 0 || f < fit_f)) {
-      fit = static_cast<long>(slot);
+      fit = slot;
       fit_f = f;
     }
   }
@@ -1072,6 +1082,8 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
   if (name_len > kMaxBlobName) {
     return Status::kTooLong;
   }
+  const bool new_blob = (put_flags & kPutNewBlobHint) != 0;
+  put_flags &= ~kPutNewBlobHint;
   if (MdOnly() || (put_flags & ~kPerBlobPutFlags) != 0 || TierFull() ||
       HomeDown(tag_major, tag_minor, name, name_len)) {
     root_->stats_.put_miss_.fetch_add(1, std::memory_order_relaxed);
@@ -1134,8 +1146,10 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
       return Status::kNoSpace;
     }
     // Lock order is always stripe -> tag; nothing takes them the other way.
-    if (inserted && TagCreated(tag_major, tag_minor)) {
-      e->flags_ |= kComplete;  // brand-new blob of a brand-new tag
+    // A brand-new blob: of a brand-new tag, or one the caller vouches for
+    // (kPutNewBlobHint). Per blob, so a shared tag keeps it (#1550).
+    if (inserted && (new_blob || TagCreated(tag_major, tag_minor))) {
+      e->flags_ |= kComplete;
     }
     KeepCompleteLocked(e, off);
     if (need > e->size_) {
@@ -1204,6 +1218,7 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
     const BlobEntry *src = nullptr;
     BlobEntry *e = nullptr;
     u64 seq = 0;
+    u64 have = 0;  // bytes of the range the buffer holds; the rest is zeros
     bool busy = false;
     JournalScope js(me, kJKRead, kJStripe, stripe);
     {
@@ -1214,9 +1229,13 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
         e = Slot(static_cast<u32>(s));
         why = !(e->flags_ & kResident) ? &root_->stats_.miss_nonres_
                                        : &root_->stats_.miss_range_;
-        const bool whole = (e->flags_ & kComplete) != 0 && off + size <= e->size_;
+        // A complete blob also answers past its end: those bytes read as
+        // zeros, as the core's short read returns them (#1550).
+        const bool whole = (e->flags_ & kComplete) != 0;
         const bool written = off >= e->valid_lo_ && off + size <= e->valid_hi_;
         if ((e->flags_ & kResident) != 0 && (whole || written)) {
+          have = written ? size
+                         : (off >= e->size_ ? 0 : std::min(size, e->size_ - off));
           // wbegin_ only moves under this lock, so seq is stable here.
           seq = e->wbegin_.load(std::memory_order_acquire);
           busy = e->wend_.load(std::memory_order_acquire) != seq;
@@ -1242,7 +1261,8 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
     if (src == nullptr) {
       break;
     }
-    CopyOut(src, off, dst, size);
+    CopyOut(src, off, dst, have);
+    if (have < size) std::memset(dst + have, 0, size - have);
     detail::CrashPointHit(detail::kCpGetCopy);
     std::atomic_thread_fence(std::memory_order_acquire);
     const bool torn = e->wbegin_.load(std::memory_order_relaxed) != seq;
@@ -1328,6 +1348,8 @@ inline TagEntry *View::FindTagLocked(u32 major, u32 minor, bool insert) {
   free_slot->major_ = major;
   free_slot->minor_ = minor;
   free_slot->sticky_rc_.store(0, std::memory_order_relaxed);
+  free_slot->fail_id_ = 0;
+  free_slot->fail_rc_ = 0;
   free_slot->name_len_ = 0;
   free_slot->name_hash_ = 0;
   free_slot->attr_write_seq_ = 0;
@@ -1356,12 +1378,26 @@ inline bool View::TagCreated(u32 major, u32 minor) {
   return t != nullptr && (t->flags_ & kTagCreated);
 }
 
-inline void View::SetTagError(u32 major, u32 minor, u32 rc) {
+inline void View::SetTagError(u32 major, u32 minor, u32 rc, u64 id) {
   Guard g(this, root_->tag_lock_);
   TagEntry *t = FindTagLocked(major, minor, true);
   std::atomic<u32> &slot = t != nullptr ? t->sticky_rc_ : root_->global_rc_;
   u32 expected = 0;
   slot.compare_exchange_strong(expected, rc);
+  if (t != nullptr) {
+    t->fail_id_ = id;
+    t->fail_rc_ = rc;
+  }
+}
+
+inline u32 View::TagFailure(u32 major, u32 minor, u64 *id) {
+  *id = 0;
+  if (root_ == nullptr) return 0;
+  Guard g(this, root_->tag_lock_);
+  TagEntry *t = FindTagLocked(major, minor, false);
+  if (t == nullptr || t->fail_id_ == 0) return 0;
+  *id = t->fail_id_;
+  return t->fail_rc_;
 }
 
 inline u32 View::TakeTagError(u32 major, u32 minor) {

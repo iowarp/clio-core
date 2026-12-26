@@ -34,6 +34,24 @@ namespace clio::run::bdev {
 
 namespace {
 
+/**
+ * Log which I/O backend a new bdev file uses, and warn when it is not the one
+ * the build prefers (#1569): a fallback changes performance, not results, so
+ * nothing else would show it.
+ * @param file_path the backing file
+ * @param backend the backend that opened it
+ */
+void LogIoBackend(const std::string &file_path, ctp::AsyncIoBackend backend) {
+  HLOG(kInfo, "bdev {}: I/O through {}", file_path,
+       ctp::AsyncIoFactory::BackendName(backend));
+  const int uring_error = ctp::AsyncIoFactory::IoUringError();
+  if (uring_error != 0) {
+    HLOG(kWarning, "bdev {}: io_uring is unavailable here ({}); using {}",
+         file_path, std::strerror(uring_error),
+         ctp::AsyncIoFactory::BackendName(backend));
+  }
+}
+
 // Open `file_path` through the best AsyncIO backend that actually works at
 // runtime. AsyncIoFactory's kDefault selects the preferred backend at *compile*
 // time (NIXL > io_uring > libaio > POSIX), but a backend can be compiled in yet
@@ -96,18 +114,25 @@ std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
   if (use_posix) {
     auto pio = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
     if (pio && pio->Open(file_path, flags, 0644)) {
+      if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kPosixAio);
       return pio;
     }
   }
   auto io = ctp::AsyncIoFactory::Get(io_depth);
   if (io && io->Open(file_path, flags, 0644)) {
+    if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kDefault);
     return io;
   }
+  const int error = errno;
   // Preferred backend is unusable in this environment. IoUringAsyncIO::Open()
   // closes any fds it opened before returning false, so it is safe to discard
   // it and retry with POSIX AIO.
   io = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
   if (io && io->Open(file_path, flags, 0644)) {
+    HLOG(kWarning, "bdev {}: {} could not open it ({}); using POSIX AIO",
+         file_path,
+         ctp::AsyncIoFactory::BackendName(ctp::AsyncIoBackend::kDefault),
+         std::strerror(error));
     return io;
   }
   return nullptr;
@@ -346,8 +371,42 @@ bool FsBdevTransport::Init(const CreateParams& params,
   clio::run::WorkOrchestrator *work_orchestrator = CLIO_WORK_ORCHESTRATOR;
   size_t num_workers = work_orchestrator ? work_orchestrator->GetWorkerCount() : 16;
   allocator_.Init(num_workers, file_size, params.alignment_);
+  std::error_code ec;
+  if (!std::filesystem::is_block_file(file_path_, ec)) {
+    allocator_.SetSpare(params.spare_when_full_);
+  }
+  if (!OpenAllocLog(params)) return false;
+  spare_max_ = params.spare_when_full_;
+  if (existing > file_size) {
+    // Extended by an earlier run: that part of the file is there already, and
+    // blocks may lie in it.
+    file_backed_bytes_.store(std::min(existing, file_size + spare_max_),
+                             std::memory_order_relaxed);
+  }
+  if (allocator_.GetSpare() != 0) {
+    HLOG(kWarning, "bdev {}: found full ({} of {} bytes allocated); it may use "
+         "{} bytes more until as much is freed", file_path_,
+         allocator_.GetAllocatedBytes(), file_size, allocator_.GetSpare());
+  }
+  return true;
+}
 
-  return OpenAllocLog(params);
+void FsBdevTransport::ReturnExtension() {
+  const clio::run::u64 capacity = allocator_.GetCapacity();
+  const clio::run::u64 backed = file_backed_bytes_.load();
+  // Only once the core has named the blocks of its blobs: one whose
+  // allocation record was lost may lie past the capacity.
+  if (!adopted_.load() || capacity == 0 || backed <= capacity ||
+      allocator_.GetHeapCursor() > capacity) {
+    return;
+  }
+  std::vector<std::pair<std::string, clio::run::u64>> cut;
+  for (const std::string &path : BackingPaths()) {
+    cut.emplace_back(path, stripe_.PerFileBytes(capacity));
+  }
+  UndoStripeGrowth(cut);
+  HLOG(kInfo, "bdev {}: cut back from {} to its capacity of {} bytes",
+       file_path_, backed, capacity);
 }
 
 std::vector<std::string> FsBdevTransport::BackingPaths() const {
@@ -390,6 +449,8 @@ bool FsBdevTransport::OpenBackingFiles(clio::run::u64 *existing) {
       HLOG(kError, "Failed to get file size for: {}", paths[i]);
       return false;
     }
+    // Data syncs cover the file's bytes, not its name in the directory.
+    if (size == 0) AllocatorLog::SyncDirOf(paths[i]);
     if (min_size < 0 || size < min_size) min_size = size;
   }
   const auto smallest = static_cast<clio::run::u64>(min_size);
@@ -618,6 +679,7 @@ bool FsBdevTransport::OpenAllocLog(const CreateParams& params) {
     HLOG(kInfo, "bdev {}: recovered {} live blocks from {}; {} bytes free",
          file_path_, live.size(), path, allocator_.GetRemainingSize());
   }
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
   // Start from a compact log so it tracks the live set, not history.
   alloc_log_.Compact();
   sync_stop_ = false;
@@ -739,6 +801,48 @@ void FsBdevTransport::LogBlocks(const std::vector<Block>& blocks,
   alloc_log_.Append();
 }
 
+void FsBdevTransport::HoldBlocks(const std::vector<Block>& blocks,
+                                 const HoldOwner& owner) {
+  BdevTransport::HoldBlocks(blocks, owner);
+  if (!has_alloc_log_) return;
+  for (const Block& b : blocks) {
+    alloc_log_.LogPendingFree(/*group_id=*/0, b.offset_, b.size_,
+                              b.block_type_, owner);
+  }
+  alloc_log_.Append();
+}
+
+void FsBdevTransport::AdoptBlocks(const std::vector<Block>& blocks) {
+  if (!has_alloc_log_) return;
+  adopted_.store(true);
+  clio::run::u64 lost = 0;
+  for (const Block& b : blocks) {
+    if (alloc_log_.LogInUse(/*group_id=*/0, b.offset_, b.size_,
+                            b.block_type_)) {
+      ++lost;
+    }
+  }
+  alloc_log_.Append();
+  held_bytes_.store(alloc_log_.held_bytes(), std::memory_order_relaxed);
+  if (lost == 0) return;
+  HLOG(kWarning, "bdev {}: {} block(s) of recovered blobs had lost their "
+       "allocation record; allocated again", file_path_, lost);
+  std::vector<std::pair<clio::run::u64, clio::run::u64>> ext;
+  for (const LiveBlock& b : alloc_log_.live(/*group_id=*/0)) {
+    ext.emplace_back(b.offset, b.size);
+  }
+  allocator_.RebuildFromLive(ext);
+}
+
+std::vector<Block> FsBdevTransport::HeldBlocks(const HoldOwner& owner) {
+  std::vector<Block> out;
+  if (!has_alloc_log_) return out;
+  for (const LiveBlock& b : alloc_log_.held(/*group_id=*/0, owner)) {
+    out.emplace_back(b.offset, b.size, b.block_type);
+  }
+  return out;
+}
+
 void FsBdevTransport::FlushAllocLog() {
   if (!has_alloc_log_) return;
   // SyncAppended, not Flush: Flush holds the log mutex across the fsync, and
@@ -762,6 +866,7 @@ void FsBdevTransport::Destroy() {
   StopAllocLogSync();
   if (has_alloc_log_) {
     alloc_log_.Close();
+    ReturnExtension();
   }
   std::lock_guard<std::mutex> lock(staging_mu_);
   for (Staging &st : staging_pool_) FreeStaging(st);
@@ -769,8 +874,9 @@ void FsBdevTransport::Destroy() {
   staging_pinned_ = 0;
 }
 
-bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks) {
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Block>& blocks,
+    clio::run::u64 leave_free) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   // #858: back every returned block with real file before the caller can
@@ -798,9 +904,10 @@ bool FsBdevTransport::AllocateBlocks(size_t size, int worker_id, std::vector<Blo
 
 bool FsBdevTransport::AllocateBlocksDeferred(size_t size, int worker_id,
                                              std::vector<Block>& blocks,
+                                             clio::run::u64 leave_free,
                                              clio::run::u64* need) {
   *need = 0;
-  if (!allocator_.AllocateBlocks(size, worker_id, blocks)) {
+  if (!allocator_.AllocateBlocks(size, worker_id, blocks, leave_free)) {
     return false;
   }
   clio::run::u64 end = 0;
@@ -875,10 +982,10 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   if (growth_unit_ > 0) {
     target = ((end_offset + growth_unit_ - 1) / growth_unit_) * growth_unit_;
   }
-  clio::run::u64 capacity = allocator_.GetCapacity();
-  if (capacity > 0 && target > capacity) {
-    target = capacity;
-  }
+  // At most to the capacity, or as far as an extended device needs.
+  const clio::run::u64 limit =
+      std::max(allocator_.GetCapacity(), end_offset);
+  if (allocator_.GetCapacity() > 0 && target > limit) target = limit;
   const clio::run::u64 now_ns = static_cast<clio::run::u64>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -969,8 +1076,7 @@ clio::run::u64 FsBdevTransport::HostFreeBytes() const {
 
 clio::run::u64 FsBdevTransport::GetRemainingSize() const {
   const clio::run::u64 alloc_free = allocator_.GetRemainingSize();
-  const clio::run::u64 cap = allocator_.GetCapacity();
-  const clio::run::u64 used = cap > alloc_free ? cap - alloc_free : 0;
+  const clio::run::u64 used = allocator_.GetAllocatedBytes();
   const clio::run::u64 backed =
       file_backed_bytes_.load(std::memory_order_relaxed);
   // Free room inside the already-reserved prefix, then whatever the disk
@@ -1338,7 +1444,7 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
     // Reads split only at stripe boundaries; short reads are zero-filled per
     // piece (ZeroFillUnbacked), which keeps the block-level answer unchanged.
     const bool in_capacity =
-        block.offset_ + block_read_size <= allocator_.GetCapacity();
+        block.offset_ + block_read_size <= allocator_.GetAddressEnd();
     clio::run::u64 seg_read = 0;
     while (seg_read < block_read_size) {
       const clio::run::u64 fo = block.offset_ + seg_read;

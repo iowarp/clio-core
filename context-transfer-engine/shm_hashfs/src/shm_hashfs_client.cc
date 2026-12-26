@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 
 namespace clio::cte::shm_hashfs {
 
@@ -66,13 +67,13 @@ int Client::IdOf(int fd, OpenFile *of, u64 *id) {
 FsSsize Client::WriteAt(const OpenFile &of, u64 id, const void *buf,
                         size_t count, u64 off) {
   u64 n = 0;
+  UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
   const int rc =
       dp_.Write(id, off, static_cast<const char *>(buf), count, &n);
   if (rc != 0) {
     errno = rc;
     return -1;
   }
-  if (n > 0) UnsyncedNote(of.tag);
   return static_cast<FsSsize>(n);
 }
 
@@ -145,17 +146,19 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
   if (k == 0) return hfs::Client::WriteFd(fd, buf, count);
   u64 off = of.off;
   if (of.flags & O_APPEND) {
-    const FsOff size = SizeFd(fd);
-    if (size < 0) return -1;
-    off = static_cast<u64>(size);
+    // The home orders appends: it must know what this process wrote.
+    int rc = PublishWrites(of);
+    if (rc == 0 && count > 0) rc = ReserveAppend(of, count, &off);
+    if (rc != 0) {
+      errno = rc;
+      return -1;
+    }
   }
   const FsSsize n = WriteAt(of, id, buf, count, off);
   if (n > 0) RaiseKnownSize(fd, off + static_cast<u64>(n));
   if (n > 0) {
     // O_APPEND moves the offset to the end it wrote to.
-    std::lock_guard<std::mutex> g(fd_mu_);
-    auto it = fds_.find(fd);
-    if (it != fds_.end()) it->second.off = off + static_cast<u64>(n);
+    SetFdOffset(fd, off + static_cast<u64>(n));
   }
   return n;
 }
@@ -187,7 +190,7 @@ FsOff Client::SeekFd(int fd, FsOff offset, int whence) {
     u64 id = 0;
     // The end is the home's size: publish what this process wrote first.
     if (IdOf(fd, &of, &id) > 0) {
-      const int rc = dp_.Publish(id);
+      const int rc = PublishWrites(of);
       if (rc != 0) {
         errno = rc;
         return -1;
@@ -261,7 +264,7 @@ int Client::CloseFd(int fd) {
   OpenFile of;
   u64 id = 0;
   int prc = 0;
-  if (IdOf(fd, &of, &id) > 0) prc = dp_.Publish(id);  // close-to-open
+  if (IdOf(fd, &of, &id) > 0) prc = PublishWrites(of);  // close-to-open
   ForgetKnownSize(fd);
   const int rc = hfs::Client::CloseFd(fd);
   if (rc == 0 && prc != 0) {
@@ -271,17 +274,11 @@ int Client::CloseFd(int fd) {
   return rc;
 }
 
-int Client::SyncFd(int fd) {
-  OpenFile of;
-  u64 id = 0;
-  if (IdOf(fd, &of, &id) > 0) {
-    const int rc = dp_.Publish(id);
-    if (rc != 0) {
-      errno = rc;
-      return -1;
-    }
-  }
-  return hfs::Client::SyncFd(fd);
+int Client::PublishWrites(const OpenFile &of) {
+  if (of.tag.IsNull()) return 0;
+  // Negative: the pages landed but the size was not recorded. It stays
+  // pending and the next publish sends it again (#1690).
+  return std::abs(dp_.Publish(hfs::FsPack(of.tag)));
 }
 
 int Client::FtruncateFd(int fd, FsOff length) {
@@ -289,7 +286,7 @@ int Client::FtruncateFd(int fd, FsOff length) {
   u64 id = 0;
   const bool cached = IdOf(fd, &of, &id) > 0;
   if (cached) {
-    const int rc = dp_.Publish(id);  // the truncate orders after our writes
+    const int rc = PublishWrites(of);  // the truncate orders after our writes
     if (rc != 0) {
       errno = rc;
       return -1;

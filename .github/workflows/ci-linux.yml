@@ -194,6 +194,7 @@ jobs:
           # filter, so the script excludes every other component). Unset phases
           # keep whole-build CDash coverage.
           PHASE_CDASH_KEEP: ${{ matrix.cdash_scope }}
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
           PKG_CONFIG_PATH: ${{ matrix.pkgconfig }}
         run: |
           ./CI/calculate_coverage.sh --build --run-ctest --clean --site ${{ matrix.site }}
@@ -483,16 +484,21 @@ jobs:
         if: matrix.sanitizer != 'msan'
         run: |
           bash CI/retry.sh sudo apt-get update
-          bash CI/retry.sh sudo apt-get install -y libasan8 libubsan1 libhdf5-dev
+          bash CI/retry.sh sudo apt-get install -y libasan8 libubsan1 libhdf5-dev gdb
       - name: Install Clang for MSan
         if: matrix.sanitizer == 'msan'
         run: |
           bash CI/retry.sh sudo apt-get update
           bash CI/retry.sh sudo apt-get install -y clang llvm libhdf5-dev
       - name: Build and test with ${{ matrix.sanitizer }}
+        env:
+          CDASH_BUILD_NAME_PREFIX: ${{ github.event_name == 'pull_request' && format('pr/{0}/', github.event.pull_request.number) || '' }}
+          CDASH_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           chmod +x CI/ci-deps.sh CI/run_sanitizers.sh
-          ./CI/ci-deps.sh
+          # Dependencies only. Without the flag this also builds the whole
+          # release package, about 40 minutes, which no sanitizer run uses.
+          ./CI/ci-deps.sh --only-deps
           if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
             source "$HOME/miniconda3/etc/profile.d/conda.sh"
           elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then

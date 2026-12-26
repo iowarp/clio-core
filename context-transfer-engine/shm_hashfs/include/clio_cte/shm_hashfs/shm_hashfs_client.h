@@ -81,13 +81,16 @@ class Client : public clio::cte::hash_fs::Client {
    */
   int OpenFd(const std::string &raw_path, int flags, int mode) override;
   int CloseFd(int fd) override;
-  int SyncFd(int fd) override;
   int FtruncateFd(int fd, FsOff length) override;
   int TruncatePath(const std::string &path, FsOff length) override;
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override;
   /** stat(2) by path; a file this process has open shows its own writes. */
   int StatPathInfo(const std::string &path,
                    clio::cte::fs::FsStat *out) override;
+
+ protected:
+  /** Land this process's pages of the file and record its size at the home. */
+  int PublishWrites(const OpenFile &of) override;
 
  private:
   /**

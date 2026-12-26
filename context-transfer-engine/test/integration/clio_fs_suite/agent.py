@@ -89,6 +89,8 @@ def _install_fsync_on_close():
   os.close = close
 
 
+_plain_close = os.close  # what a program calls: no fsync before it
+
 if os.environ.get('CLIO_SUITE_FSYNC_ON_CLOSE') == '1':
   _install_fsync_on_close()
 
@@ -191,8 +193,9 @@ class Agent:
     self.fds[h] = fd
     return h
 
-  def op_close(self, h):
-    os.close(self.fds.pop(h))
+  def op_close(self, h, plain=False):
+    """Close handle h; plain: without the fsync of _install_fsync_on_close."""
+    (_plain_close if plain else os.close)(self.fds.pop(h))
     return True
 
   def op_fpwrite(self, h, off, length, seed):
@@ -210,6 +213,12 @@ class Agent:
     """pread [off,off+len) and compare with the pattern; return mismatch."""
     got = sr._pread_full(self.fds[h], length, off)
     return _compare(got, pattern(seed, off, length), off)
+
+  def op_forget_pages(self, h):
+    """Drop the open file's clean pages from the kernel's page cache, so
+    that the next read reaches the filesystem."""
+    os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
+    return True
 
   def op_fpread_hex(self, h, off, length):
     return sr._pread_full(self.fds[h], length, off).hex()
@@ -333,16 +342,20 @@ class Agent:
     return h.hexdigest()
 
   def op_append_records(self, path, writer, count, reclen=64, start=0,
-                        close=True, max_secs=0.0, fsync_every=0):
+                        close=True, max_secs=0.0, fsync_every=0,
+                        times=False):
     """O_APPEND `count` self-identifying records (W<writer>R<seq>, padded to
     reclen bytes incl. the newline) with one write(2) each. Stops early after
     max_secs (0 = never). Returns the acknowledged seqs as [first, last]
-    runs, the failed writes, and the close() result."""
+    runs, the failed writes, and the close() result; with times, also the
+    wall time each acknowledged write returned (by position, None if not
+    acknowledged)."""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     acked, fails, t0 = [], [], time.time()
     synced = []  # [last seq covered, wall time] per successful fsync
     fsync_fails = []  # [last seq covered, error] per failed fsync
     max_write_s = [-1, 0.0, 0.0]  # slowest write: [seq, seconds, start time]
+    done_at = []
     try:
       for k in range(start, start + count):
         if max_secs and time.time() - t0 > max_secs:
@@ -363,6 +376,9 @@ class Agent:
           if len(fails) > 200:
             break
         slow = time.time() - tw
+        if times:
+          ok = bool(acked) and acked[-1][1] == k
+          done_at.append(round(tw + slow, 4) if ok else None)
         if slow > max_write_s[1]:
           max_write_s[:] = [k, slow, tw]
         if fsync_every and (k + 1) % fsync_every == 0:
@@ -381,7 +397,7 @@ class Agent:
     return {'acked': acked, 'fails': fails[:20], 'nfail': len(fails),
             'close_err': close_err, 'synced': synced,
             'fsync_fails': fsync_fails[:50], 'max_write_s': max_write_s,
-            't0': t0, 't_end': time.time()}
+            't0': t0, 't_end': time.time(), 'done_at': done_at}
 
   def op_scan_records(self, path, reclen=64):
     """Parse a file of append_records records. Returns the byte size, each
@@ -424,10 +440,17 @@ class Agent:
   def op_write_open_files(self, paths, size, seed, chunk=1 << 20):
     """Write `size` bytes to each path WITHOUT fsync and keep every fd open
     (for op_finish_open_files). A write that fails stops that file; its
-    acknowledged bytes are recorded."""
+    acknowledged bytes are recorded. A file that cannot be created is listed
+    with `open_failed` and holds no fd."""
     files = []
     for k, p in enumerate(paths):
-      fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+      except OSError as e:
+        # A full store may refuse the new file itself: nothing to hold.
+        files.append({'path': p, 'acked': 0, 'write_err': _err(e)['err'],
+                      'open_failed': True})
+        continue
       acked, werr = 0, None
       while acked < size:
         n = min(chunk, size - acked)
@@ -492,8 +515,9 @@ class Agent:
     finally:
       os.close(fd)
 
-  def op_verify_file(self, path, size, seed, chunk=1 << 20):
-    """Read path; check size and content against pattern(seed)."""
+  def op_verify_file(self, path, size, seed, chunk=1 << 20, tail=True):
+    """Read path; check size and content against pattern(seed), and with
+    `tail` that nothing follows."""
     st = os.stat(path)
     res = {'size': st.st_size, 'size_ok': st.st_size == size,
            'mismatch': None}
@@ -508,9 +532,9 @@ class Agent:
           res['mismatch'] = mm
           break
         off += n
-      tail = os.pread(fd, 16, size)
-      if tail:
-        res['extra_bytes'] = len(tail)
+      extra = os.pread(fd, 16, size) if tail else b''
+      if extra:
+        res['extra_bytes'] = len(extra)
     finally:
       os.close(fd)
     res['ok'] = res['size_ok'] and res['mismatch'] is None and \
@@ -790,6 +814,16 @@ class Agent:
 
   def op_link(self, src, dst):
     os.link(src, dst)
+    return True
+
+  def op_link_open(self, h, dst):
+    """Give the file open as handle h another name (linkat with
+    AT_SYMLINK_FOLLOW), without its old one being looked up."""
+    r = subprocess.run(['timeout', '-s', 'KILL', '30', 'ln', '-L',
+                        f'/proc/{os.getpid()}/fd/{self.fds[h]}', dst],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+      raise OSError(f'rc {r.returncode} {r.stderr.strip()[-150:]}')
     return True
 
   def op_symlink(self, target, path):
@@ -1408,6 +1442,254 @@ print(json.dumps({'bad': bad}))
     return {'rc': p.returncode,
             'out': p.stdout.decode(errors='replace')[-6000:],
             'err': p.stderr.decode(errors='replace')[-6000:]}
+
+  def op_op_stalls(self, dirs, tag, secs, slow_ms=200.0, threads=3):
+    """What a user sees while a node fails: for `secs`, `threads` threads per
+    kind of metadata operation repeat it over `dirs` (each holds a file
+    'old'). Returns, per kind, the count, and [start (wall time), ms, errno
+    name or '', directory, applied] of every operation that took slow_ms or
+    failed. applied, for a failed create or chmod: whether the file is there
+    after all, or the mode it asked for (other threads change it too)."""
+    kinds = {
+        'stat': lambda d, x: os.stat(f'{d}/old'),
+        'list': lambda d, x: os.listdir(d),
+        'chmod': lambda d, x: os.chmod(f'{d}/old', 0o600 + x % 8),
+        'create': lambda d, x: os.close(os.open(
+            f'{d}/{tag}_{x}', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)),
+        'unlink': lambda d, x: os.unlink(f'{d}/{tag}_{x}'),
+    }
+    out = {k: {'n': 0, 'slow': []} for k in kinds}
+    lock, stop_at = threading.Lock(), time.time() + secs
+
+    def one(kind, d, x):
+      t0, err = time.time(), ''
+      try:
+        kinds[kind](d, x)
+      except OSError as e:
+        err = errno_mod.errorcode.get(e.errno, str(e.errno))
+      ms = (time.time() - t0) * 1000.0
+      applied = ''
+      if err and kind == 'create':
+        applied = 'there' if os.path.lexists(f'{d}/{tag}_{x}') else 'not there'
+      elif err and kind == 'chmod':
+        try:
+          now = os.stat(f'{d}/old').st_mode & 0o777
+          applied = 'mode set' if now == 0o600 + x % 8 else 'mode not set'
+        except OSError:
+          applied = 'unknown'
+      with lock:
+        out[kind]['n'] += 1
+        if ms >= slow_ms or err:
+          out[kind]['slow'].append([t0, round(ms, 1), err,
+                                    os.path.basename(d), applied])
+      return not err
+
+    def run(todo, t):
+      x = t
+      while time.time() < stop_at:
+        ok = True
+        for kind in todo:  # an unlink only follows a create that worked
+          ok = ok and one(kind, dirs[x % len(dirs)], x)
+        x += threads
+        time.sleep(0.01)
+
+    ths = [threading.Thread(target=run, args=(todo, t), daemon=True)
+           for todo in (['stat'], ['list'], ['chmod'], ['create', 'unlink'])
+           for t in range(threads)]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return out
+
+  def op_grow_and_fsync(self, own, others, secs, blk=4096):
+    """For `secs`: one thread per path in `own` appends a block and fsyncs,
+    over and over, while other threads stat `own` and `others`. Block k is
+    filled with byte k % 251 + 1. Returns the blocks each own file had at its
+    last fsync, the number of stats, and every error or stat below what this
+    node had fsynced before: [wall time, what, path, detail]."""
+    synced, errs = {p: 0 for p in own}, []
+    lock, stop_at = threading.Lock(), time.time() + secs
+    stats = [0]
+
+    def note(t0, what, path, detail):
+      with lock:
+        errs.append([t0, what, '/'.join(path.split('/')[-2:]), detail])
+
+    def grow(path):
+      fd = os.open(path, os.O_WRONLY)
+      try:
+        k = 0
+        while time.time() < stop_at:
+          t0 = time.time()
+          os.pwrite(fd, bytes([k % 251 + 1]) * blk, k * blk)
+          os.fsync(fd)
+          k += 1
+          synced[path] = k
+      except OSError as e:
+        note(t0, 'write or fsync', path, str(e))
+      finally:
+        os.close(fd)
+
+    def look(paths):
+      while time.time() < stop_at:
+        for p in paths:
+          t0, least = time.time(), synced.get(p, 0) * blk
+          try:
+            size = os.stat(p).st_size
+            if size < least:
+              note(t0, 'stat', p, f'{size} bytes, {least} fsynced')
+          except OSError as e:
+            note(t0, 'stat', p, str(e))
+          stats[0] += 1
+        time.sleep(0.001)
+
+    ths = [threading.Thread(target=grow, args=(p,), daemon=True) for p in own]
+    ths += [threading.Thread(target=look, args=(ps,), daemon=True)
+            for ps in (own, own, others)]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return {'synced': synced, 'stats': stats[0], 'errs': errs}
+
+  def op_make_names(self, dirs, tag, secs, threads=8):
+    """For `secs`, create files with names never used before, spread over
+    `dirs`; each holds its own name, and every second one is fsynced, and its
+    directory too. Of every four, two are removed again at once. Three more
+    threads stat, list and chmod in the same directories. Returns [count made,
+    [wall time, ms, errno name, name, 'create' or 'unlink'] per failure]. The
+    names that should exist are kept for op_check_names, and so are those
+    whose unlink said ENOENT: is the file gone, or was this node's view old?"""
+    made, errs, self.odd_names, self.gone_names = {}, [], [], {}
+    lock, stop_at = threading.Lock(), time.time() + secs
+
+    def run(t):
+      x = t
+      while time.time() < stop_at:
+        d, name = dirs[x % len(dirs)], f'{tag}_{x}'
+        sync, t0 = (x // threads) % 2 == 1, time.time()
+        try:
+          fd = os.open(f'{d}/{name}', os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                       0o644)
+          try:
+            os.write(fd, name.encode())
+            if sync:
+              os.fsync(fd)
+          finally:
+            os.close(fd)
+          if sync:  # the name too: fsync the directory
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+              os.fsync(dfd)
+            finally:
+              os.close(dfd)
+          with lock:
+            made[f'{d}/{name}'] = [t0, round((time.time() - t0) * 1e3), sync]
+          if (x // threads) % 4 < 2:
+            unlink(f'{d}/{name}')
+        except OSError as e:
+          with lock:
+            errs.append([t0, round((time.time() - t0) * 1e3),
+                         errno_mod.errorcode.get(e.errno, str(e.errno)),
+                         f'{d}/{name}', 'create'])
+        x += threads
+
+    def unlink(path):
+      t0, err = time.time(), ''
+      try:
+        os.unlink(path)
+      except OSError as e:
+        err = errno_mod.errorcode.get(e.errno, str(e.errno))
+      with lock:
+        if err != 'ENOENT':
+          if not err:
+            self.gone_names[path] = [t0] + made.pop(path)[1:]
+        else:
+          self.odd_names.append([path, t0] + made.pop(path)[2:])
+        if err:
+          errs.append([t0, round((time.time() - t0) * 1e3), err, path,
+                       'unlink'])
+
+    def others(op):
+      x = 0
+      while time.time() < stop_at:
+        try:
+          op(dirs[x % len(dirs)], x)
+        except OSError:
+          pass
+        x += 1
+        time.sleep(0.005)
+
+    ths = [threading.Thread(target=run, args=(t,), daemon=True)
+           for t in range(threads)]
+    ths += [threading.Thread(target=others, args=(op,), daemon=True) for op in
+            (lambda d, x: os.stat(d), lambda d, x: os.listdir(d),
+             lambda d, x: os.chmod(d, 0o755 - x % 2))]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    self.made_names = made
+    return [len(made), errs]
+
+  def op_names_state(self):
+    """What op_check_names compares with, for a check on another node."""
+    return [self.made_names, self.odd_names, self.gone_names]
+
+  def op_check_names(self, dirs, state=None):
+    """Which names of the last op_make_names (or of `state`, the
+    op_names_state of another node) are missing or do not hold their own name,
+    or are still there although their unlink succeeded. Returns [path, what,
+    wall time made or removed, ms, fsynced] for each, and the names whose
+    unlink said ENOENT: [path, wall time, fsynced, listed]."""
+    made, odd_names, gone = state or self.op_names_state()
+    have = {}
+    for d in dirs:
+      have[d] = set(os.listdir(d))
+    bad = []
+    for path, (t0, ms, sync) in gone.items():
+      d, name = os.path.split(path)
+      what = 'removed but listed' if name in have[d] else ''
+      if os.path.exists(path):
+        what += ' removed but can be opened'
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    for path, (t0, ms, sync) in made.items():
+      d, name = os.path.split(path)
+      what = '' if name in have[d] else 'not listed'
+      try:
+        with open(path, encoding='utf-8') as f:
+          if f.read() != name:
+            what += ' wrong content'
+      except OSError as e:
+        what += ' open: ' + errno_mod.errorcode.get(e.errno, str(e.errno))
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    odd = [o + [os.path.basename(o[0]) in have[os.path.dirname(o[0])]]
+           for o in odd_names]
+    return [bad, odd]
+
+  def op_truncate_many(self, paths, size, trunc):
+    """Truncate every path at once, one thread each: with open(O_TRUNC) if
+    trunc, else to `size`. Returns [path, errno name] per failure."""
+    errs = []
+
+    def one(p):
+      try:
+        if trunc:
+          os.close(os.open(p, os.O_WRONLY | os.O_TRUNC))
+        else:
+          os.truncate(p, size)
+      except OSError as e:
+        errs.append([p, errno_mod.errorcode.get(e.errno, str(e.errno))])
+
+    ths = [threading.Thread(target=one, args=(p,), daemon=True) for p in paths]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return errs
 
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.
