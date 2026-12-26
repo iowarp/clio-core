@@ -961,7 +961,8 @@ compose:
   def hold_standin(self, host, point):
     """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
     waits at `point`, right before it changes something, until the point is
-    None again: 'split' (of a directory block) or 'size' (truncate). At
+    None again: 'install' (a split's new half, on its way to its home),
+    'split' (of a directory block) or 'size' (truncate). At
     'row' (a name) it waits only until the node is back."""
     f = f'{self.local_root}/test_standin'
     sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point

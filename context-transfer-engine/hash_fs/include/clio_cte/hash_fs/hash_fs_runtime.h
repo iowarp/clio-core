@@ -2212,6 +2212,20 @@ class Runtime : public clio::run::Container {
    * @param slot the block
    */
   void ForgetNewBlock(const std::shared_ptr<TableBlockSlot> &slot);
+  /**
+   * Put a new block in place at its home and write it, unless a newer one is
+   * there: a message can be late, or come from a stand-in whose time is over,
+   * and must not undo what was done since (#1768). An older one is a leftover
+   * of a split that failed; no name was ever reached through it.
+   * @param slot the new block
+   * @param stored the block on disk, null if none
+   * @param rc 0; EEXIST if the one there must stay (MayReplaceBlock);
+   *        kFsRedirect if this container does not serve the block (any more);
+   *        or the error of the write
+   */
+  clio::run::TaskResume PlaceNewBlock(std::shared_ptr<TableBlockSlot> slot,
+                                      const InodeTableBlock *stored,
+                                      int &rc);
   /** Install a block handed over by a split (this container is its home). */
   clio::run::TaskResume InstallBlock(const FsReq &req, FsResp &resp);
   /** Create a new directory's table block 0 (mkdir stage two; repair too). */
