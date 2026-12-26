@@ -8,7 +8,7 @@ import time
 from agent import pattern
 from placement import (blob_hash, page_owner, root_inode_home, root_tag,
                        tag_of_ino)
-from suite import redeploy, test
+from suite import TestUnsupported, redeploy, test
 from tests_fault import (_await_log, _bring_back, _cut_off_and_heal,
                          _down_and_dead, _log_size, inode_home)
 
@@ -137,6 +137,8 @@ def _count(kinds):
 def _roles(ctx):
   """@return (owner, reader): a node whose pages can be lost without the root
   directory, and one that isn't its stand-in (the node after it)"""
+  if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
+    raise TestUnsupported('it looks for pages by hash_fs\'s placement')
   n = len(ctx.hosts)
   root = {root_inode_home(n), blob_hash(*root_tag(), 'd.0') % n}
   owner = min(set(range(n)) - root)
