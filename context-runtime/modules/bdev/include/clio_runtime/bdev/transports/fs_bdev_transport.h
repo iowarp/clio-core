@@ -336,6 +336,22 @@ class FsBdevTransport : public BdevTransport {
   void LogWriteFailure(int error_code, clio::run::u64 logical_off,
                        clio::run::u64 seg, size_t file_index);
 
+  /** Times a segment is submitted again after a passing error. */
+  static constexpr int kMaxAgain = 100;
+  /** Pause before each of them, in microseconds. */
+  static constexpr double kAgainPauseUs = 1000.0;
+  /**
+   * Whether to submit a segment again. Only after an error that passes by
+   * itself (ctp::IsTransient, e.g. EAGAIN: the kernel had no room for the
+   * request), and kMaxAgain times at most. Any other error is the answer.
+   * @param result the segment's completed AIO result; a test may put an error
+   *        in it (see again_marker_)
+   * @param again times this segment was submitted again; counted up here
+   * @param what "read" or "write", for the log
+   * @return true if the caller must submit it again after kAgainPauseUs
+   */
+  bool SubmitAgain(ctp::IoResult *result, int *again, const char *what);
+
   /**
    * Submit one read segment, through a bounce buffer when the direct fd needs
    * an aligned one (see WantsBounce).
@@ -454,6 +470,11 @@ class FsBdevTransport : public BdevTransport {
    * and syncs keep working; deleting the file frees the "space" again.
    */
   InjectMarker nospace_marker_;
+  /**
+   * `<backing file>.again`: the first n submissions of every read and write
+   * segment are answered with EAGAIN, n being the size of the file in bytes.
+   */
+  InjectMarker again_marker_;
   /** Marker re-check period: 100 ms. */
   static constexpr clio::run::u64 kFailMarkerPollNs = 100000000ull;
 

@@ -292,7 +292,8 @@ bool FsBdevTransport::Init(const CreateParams& params,
   io_depth_ = params.io_depth_;
   fail_marker_.path_ = file_path_ + ".fail";
   nospace_marker_.path_ = file_path_ + ".nospace";
-  for (InjectMarker *m : {&fail_marker_, &nospace_marker_}) {
+  again_marker_.path_ = file_path_ + ".again";
+  for (InjectMarker *m : {&fail_marker_, &nospace_marker_, &again_marker_}) {
     m->checked_ns_.store(0, std::memory_order_relaxed);
     m->present_.store(false, std::memory_order_relaxed);
   }
@@ -579,6 +580,32 @@ void FsBdevTransport::LogWriteFailure(int error_code,
          error_code, std::strerror(error_code), logical_off, seg, file_index,
          ne);
   }
+}
+
+bool FsBdevTransport::SubmitAgain(ctp::IoResult *result, int *again,
+                                  const char *what) {
+  if (MarkerPresent(again_marker_, "requests are answered with EAGAIN")) {
+    std::error_code ec;  // TEST-ONLY
+    const auto n = std::filesystem::file_size(again_marker_.path_, ec);
+    if (!ec && static_cast<std::uintmax_t>(*again) < n) {
+      result->error_code = EAGAIN;
+    }
+  }
+  if (!ctp::IsTransient(ctp::ClassifyErrno(result->error_code))) return false;
+  if (*again >= kMaxAgain) {
+    HLOG(kError, "bdev {}: a {} still fails after {} more tries: {}",
+         file_path_, what, *again, std::strerror(result->error_code));
+    return false;
+  }
+  ++*again;
+  static std::atomic<clio::run::u64> total{0};
+  const clio::run::u64 n = total.fetch_add(1) + 1;
+  if ((n & (n - 1)) == 0) {
+    HLOG(kWarning, "bdev {}: a {} was answered with {}; submitting it again "
+         "(#{} so far)", file_path_, what, std::strerror(result->error_code),
+         n);
+  }
+  return true;
 }
 
 ctp::IoToken FsBdevTransport::SubmitReadSegment(ctp::AsyncIO *aio, char *dst,
@@ -1335,6 +1362,7 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
     // Each segment lies inside one stripe file (NextWriteSegment clamps at
     // stripe boundaries), so it is one AIO write to that file's context.
     clio::run::u64 seg_done = 0;
+    int again = 0;
     while (seg_done < block_write_size) {
       const clio::run::u64 fo = block.offset_ + seg_done;
       const clio::run::u64 seg =
@@ -1362,6 +1390,11 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
       if (bounce) {
         GiveBounce(std::move(bounce), static_cast<size_t>(seg));
       }
+      if (SubmitAgain(&result, &again, "write")) {
+        CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
+        continue;
+      }
+      again = 0;
 
       if (result.error_code != 0) {
         LogWriteFailure(result.error_code, fo, seg, loc.file_index);
@@ -1446,6 +1479,7 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
     const bool in_capacity =
         block.offset_ + block_read_size <= allocator_.GetAddressEnd();
     clio::run::u64 seg_read = 0;
+    int again = 0;
     while (seg_read < block_read_size) {
       const clio::run::u64 fo = block.offset_ + seg_read;
       const clio::run::u64 seg = std::min(block_read_size - seg_read,
@@ -1468,6 +1502,11 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
         CLIO_CO_AWAIT(clio::run::yield(10.0));
       }
       FinishBouncedRead(rbounce, seg_dst, seg, result);
+      if (SubmitAgain(&result, &again, "read")) {
+        CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
+        continue;
+      }
+      again = 0;
 
       if (result.error_code != 0) {
         task->return_code_ = 4;
