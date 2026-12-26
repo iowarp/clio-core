@@ -12942,9 +12942,9 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     // Extract input parameters
     TagId tag_id = task->tag_id_;
 
-    // Validate tag exists
-    std::shared_ptr<TagInfo> tag_info_ptr = tag_id_to_info_.get(tag_id);
-    if (tag_info_ptr == nullptr) {
+    // A container can hold blobs of a tag it has no record of: the tag may
+    // have been made on another one only (#1800).
+    if (tag_id_to_info_.get(tag_id) == nullptr && !BlobIndexHas(tag_id)) {
       task->return_code_ = 1;  // Tag not found
       CLIO_CO_RETURN;
     }

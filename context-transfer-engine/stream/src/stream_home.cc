@@ -446,7 +446,9 @@ clio::run::TaskResume Runtime::CopySlice(const StreamPlan *plan,
   }
   // Read every staged append of the slice; runs of present ones are written
   // page by page. A staged blob that is gone was merged before a crash (this
-  // is a replayed plan): its range is already in place and is skipped.
+  // is a replayed plan): its range is already in place and is skipped. One
+  // that cannot be read (its node is down) is not gone: the plan is tried
+  // again later, and nothing of it is dropped (#1800).
   std::vector<bool> have(last - first, false);
   clio::run::u64 pos = 0;
   for (size_t k = first; k < last; ++k) {
@@ -461,11 +463,19 @@ clio::run::TaskResume Runtime::CopySlice(const StreamPlan *plan,
     auto g = staging_.AsyncGetBlob(staging_tag_, e.staged_name_, 0, e.size_,
                                    0u, buf.ptr_ + pos);
     CLIO_CO_AWAIT(g);
-    have[k - first] = g->GetReturnCode() == 0;
-    if (!have[k - first]) {
+    const clio::run::u32 grc = g->GetReturnCode();
+    have[k - first] = grc == 0;
+    if (grc != 0 && !clio::cte::core::IsBlobAbsentRc(grc)) {
       HLOG(kWarning, "stream: staged append {} of {}.{} unreadable (rc {}); "
+           "merging it later", e.staged_name_, plan->tag_.major_,
+           plan->tag_.minor_, grc);
+      *ok = false;
+      break;
+    }
+    if (!have[k - first]) {
+      HLOG(kWarning, "stream: staged append {} of {}.{} is gone (rc {}); "
            "treating it as merged before a restart", e.staged_name_,
-           plan->tag_.major_, plan->tag_.minor_, g->GetReturnCode());
+           plan->tag_.major_, plan->tag_.minor_, grc);
     }
     pos += e.size_;
   }

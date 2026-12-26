@@ -3470,6 +3470,119 @@ def _reads_of_open_files(ctx, via, handles):
   return out
 
 
+def _kill_node(ctx, i):
+  """Kill node i's mount and runtime."""
+  ctx.cl.kill_fuse(ctx.hosts[i])
+  ctx.cl.kill_runtime(ctx.hosts[i])
+
+
+def _file_with_home(ctx, home):
+  """Create an empty file whose inode is homed on node `home`.
+  @return its path"""
+  ctx.ok(home, 'makedirs', path=ctx.dir)
+  for k in range(64):
+    p = ctx.p(f'd{k}', 'log')  # the home can depend on the directory
+    ctx.ok(home, 'makedirs', path=os.path.dirname(p))
+    ctx.ok(home, 'write_file', path=p, size=0, seed=0)
+    got = inode_home(ctx, home, p)
+    if got == home:
+      return p
+  ctx.check(False, f'no file has node{home} as its home, the last has {got}')
+
+
+def _start_one_first(ctx, first):
+  """Every node is down: start `first` alone, the others a minute later."""
+  n = len(ctx.hosts)
+  ctx.cl.start_runtime(ctx.hosts[first])
+  time.sleep(60)
+  for i in (i for i in range(n) if i != first):
+    ctx.cl.start_runtime(ctx.hosts[i])
+  for h in ctx.hosts:
+    ctx.check(ctx.cl.runtime_up(h) is True, f'{h}: runtime did not start')
+    ctx.check(ctx.cl.mount(h, timeout=300) is True, f'{h}: no mount')
+    ctx.cl.agents.pop(h, None)
+
+
+def _must_survive(ctx, ret):
+  """What an append_records result promises to survive a crash: on the
+  `filesystem` backend all that write() accepted (it is stored before write()
+  returns), on the others what an fsync covered.
+  @return (set of sequence numbers, set of those that may be there too)"""
+  acked = runs_to_set(ret['acked'])
+  want = acked if ctx.cl.fs_backend == 'filesystem' else _fsync_covered(
+      acked, ret.get('synced', []), ret.get('fsync_fails', []))
+  return want, acked - want
+
+
+def _check_appends(ctx, path, want, maybe):
+  """Wait until the file has all of it, then check it from every node."""
+  size, end = 64 * sum(len(w) for w in want.values()), time.time() + 60
+  while time.time() < end and ctx.ok(0, 'stat', path=path)['size'] < size:
+    time.sleep(2)
+  time.sleep(5)
+  for i in range(len(ctx.hosts)):
+    check_records(ctx, i, path, want, maybe)
+
+
+@test('appends_of_restarted_writer', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_appends_of_restarted_writer(ctx):
+  """A node appends to a file whose home is down. Then the others go down too
+  and the writer starts alone. On the `filesystem` backend its appends wait in
+  the CTE for the home, many of them on nodes that cannot be asked at its
+  start. They still have to get into the file, in order and once each, when
+  the nodes are back (#1800)."""
+  n, home, writer = len(ctx.hosts), 0, 1
+  ctx.cl.extra_env['CLIO_NET_DEAD_FAIL_FAST'] = '1'
+  p = _file_with_home(ctx, home)
+  _kill_node(ctx, home)
+  time.sleep(40)
+  staged = ctx.cl.fs_backend == 'filesystem'
+  ret = ctx.ok(writer, 'append_records', timeout=400, path=p, writer=writer,
+               count=3000, fsync_every=0 if staged else 100, close=False)
+  want, maybe = _must_survive(ctx, ret)
+  ctx.metrics['wanted'] = len(want)
+  ctx.check(want, f'nothing was appended: {ret["fails"][:3]}')
+  for i in (i for i in range(n) if i != home):
+    _kill_node(ctx, i)
+  _start_one_first(ctx, writer)
+  _check_appends(ctx, p, {writer: want}, {writer: maybe})
+
+
+@test('appends_home_starts_alone', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_appends_home_starts_alone(ctx):
+  """Every runtime is killed while two nodes append to one file, and the
+  file's home starts alone. It cannot read the appends it was merging when it
+  died. They must not be taken for merged: that left holes (#1800)."""
+  n, home, writers = len(ctx.hosts), 0, (1, 2)
+  p = _file_with_home(ctx, home)
+  got = {}
+
+  def app(w):
+    got[w] = ctx.a(w).call('append_records', timeout=300, path=p, writer=w,
+                           count=10 ** 7, max_secs=25, fsync_every=50,
+                           close=False)
+  ts = [threading.Thread(target=app, args=(w,)) for w in writers]
+  for t in ts:
+    t.start()
+  time.sleep(15)
+  parallel(ctx.cl.kill_runtime, ctx.hosts)
+  for t in ts:
+    t.join()
+  want, maybe = {}, {}
+  for w in writers:
+    ctx.check(got[w].get('ok'), f'writer {w}: {got[w].get("err")}')
+    want[w], maybe[w] = _must_survive(ctx, got[w]['ret'])
+    # A write that failed may have been stored all the same.
+    maybe[w] |= {k for k, *_ in got[w]['ret']['fails']}
+  ctx.metrics['wanted'] = sum(len(w) for w in want.values())
+  for i in range(n):
+    ctx.cl.kill_fuse(ctx.hosts[i])
+  _start_one_first(ctx, home)
+  _check_appends(ctx, p, want, maybe)
+
+
 @test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=2400, needs_replication=True)
 def t_emptied_while_node_down(ctx):
