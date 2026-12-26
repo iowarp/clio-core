@@ -667,6 +667,14 @@ class Container {
   virtual PoolId GetUnplugSuccessor() const { return PoolId::GetNull(); }
 
   /**
+   * Containers of this pool that may refuse a write because they can't tell
+   * what they hold. A cache above must not acknowledge a write for them
+   * before they have taken it.
+   * @return bit i set: container i (ids below 64)
+   */
+  virtual u64 UnsureContainers() { return 0; }
+
+  /**
    * Have a step done before every commit of this container: a change is made
    * durable only after the steps that ran since it was made have succeeded.
    * For a container that commits (the CTE core); any other ignores the step.

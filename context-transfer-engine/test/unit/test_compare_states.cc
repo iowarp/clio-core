@@ -37,6 +37,7 @@
  */
 
 #include <clio_cte/replication/compare_states.h>
+#include <clio_cte/replication/store_ids.h>
 
 #include <string>
 
@@ -118,6 +119,29 @@ TEST_CASE("compare: what was compared takes bounded memory", "[compare]") {
     REQUIRE(s.Size() <= kMax);
   }
   REQUIRE(s.Begin("1.4/0") != 0);  // dropped: compared once more
+}
+
+TEST_CASE("compare: answers from before a rejoin don't count", "[compare]") {
+  CompareStates s;
+  s.End(kKey, s.Begin(kKey), true);
+  REQUIRE(s.IsCompared(kKey));
+  const std::string other = "1.2/d.1";
+  const auto r = s.Begin(other);
+  REQUIRE(s.Busy(other));
+  s.Forget();
+  REQUIRE_FALSE(s.IsCompared(kKey));
+  REQUIRE_FALSE(s.Running(other, r));
+  s.End(other, r, true);  // asked before: says nothing
+  REQUIRE_FALSE(s.IsCompared(other));
+  REQUIRE(s.Begin(other) != 0);
+}
+
+TEST_CASE("store ids: which answer means a replaced store", "[compare]") {
+  using clio::cte::replication::JudgeStoreId;
+  using clio::cte::replication::StoreVerdict;
+  REQUIRE(JudgeStoreId(0, 7) == StoreVerdict::kNone);
+  REQUIRE(JudgeStoreId(7, 7) == StoreVerdict::kSame);
+  REQUIRE(JudgeStoreId(8, 7) == StoreVerdict::kOther);
 }
 
 SIMPLE_TEST_MAIN()

@@ -51,6 +51,11 @@ def blob_hash(major, minor, name):
   return h & M32
 
 
+def root_tag():
+  """Tag (major, minor) of "/" in hash_fs."""
+  return 0x3FFFFFFF, 1
+
+
 def root_inode_home(n):
   """Container that homes the inode of "/" in hash_fs (FsMix64 of its tag)."""
   x = (((0x3FFFFFFF << 32) | 1) + 0x9E3779B97F4A7C15) & M64
