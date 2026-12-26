@@ -39,6 +39,8 @@
 
 #include <clio_cte/shm_hashfs/data_path.h>
 
+#include <clio_cte/core/blob_placement.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -49,6 +51,26 @@ namespace clio::cte::shm_hashfs {
 
 namespace hfs = clio::cte::hash_fs;
 namespace core = clio::cte::core;
+
+/**
+ * Where a page's put or get goes when the segment can't take it: this node's
+ * cache container. For a page this node owns it is named by its id, not
+ * Local(): that marks the request as sent to the owner, which refuses it while
+ * it can't reach most of the other nodes.
+ * @param tag the file's tag
+ * @param page the page's blob name
+ */
+static clio::run::PoolQuery CacheQuery(const core::TagId &tag,
+                                       const std::string &page) {
+  auto *ipc = CLIO_CPU_IPC;
+  const auto n = static_cast<clio::run::u32>(ipc->GetNumHosts());
+  const auto me = static_cast<clio::run::u32>(ipc->GetNodeId());
+  if (n <= 1 || core::BlobHash(tag, page) % n != me) {
+    return clio::run::PoolQuery::Local();
+  }
+  return clio::run::PoolQuery::DirectId(
+      static_cast<clio::run::ContainerId>(me));
+}
 
 bool DataPath::Bind(hfs::Client *cfs) {
   cfs_ = cfs;
@@ -86,7 +108,7 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     // container, which orders it against what the segment buffers.
     const u32 prc = cte->PutBlob(tag, hfs::PageName(cur), page_off, len,
                                  data + done, -1.0f, nullptr, 0u,
-                                 clio::run::PoolQuery::Local());
+                                 CacheQuery(tag, hfs::PageName(cur)));
     if (prc != 0) {
       rc = core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
       break;
@@ -129,7 +151,7 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
       }
     }
     const u32 grc = cte->GetBlob(tag, name, page_off, len, dst + done, 0u,
-                                 nullptr, clio::run::PoolQuery::Local());
+                                 nullptr, CacheQuery(tag, name));
     if (grc == 1) {
       // A hole. A remote miss may still have copied its unfilled transfer
       // buffer (issue #1448): zero it again.

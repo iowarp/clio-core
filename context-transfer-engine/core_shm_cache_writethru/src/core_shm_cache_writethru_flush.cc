@@ -698,6 +698,11 @@ void Runtime::KickFlusher() {
   ipc->AwakenWorker(lane);  // skipped (no syscall) while the worker runs
 }
 
+bool Runtime::RefusesAsOwner(const TagId &tag, const std::string &name,
+                             bool sent) {
+  return sent && cut_off_.Get(pool_id_) && HomeOf(tag, name) == container_id_;
+}
+
 void Runtime::SyncDeadHomes() {
   auto *ipc = CLIO_IPC;
   // A death advances LastLivenessChangeNs (acted on at once); a rejoin does
@@ -721,6 +726,11 @@ void Runtime::SyncDeadHomes() {
   // Container id == node id (one container per node in every chain pool).
   for (clio::run::u32 c = 0; c < n && c < 64; ++c) {
     if (c != container_id_ && !ipc->IsAlive(c)) dead |= 1ull << c;
+  }
+  // Cut off from most nodes: this node's own blobs bypass the segment too, so
+  // that programs here ask RefusesAsOwner instead of reading their old bytes.
+  if (container_id_ < 64 && cut_off_.Get(pool_id_)) {
+    dead |= 1ull << container_id_;
   }
   if (dead != view_.GetRoot()->dead_homes_.load()) {
     HLOG(kInfo, "core_shm_cache_writethru {}: homes down mask {:#x} of {}; "
@@ -978,6 +988,11 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
         clio::cte::core::DecodeMultiPutDescs(task->descs_);
     if (!descs.empty()) {
       task->route_tag_id_ = descs.front().tag_id_;
+      if (RefusesAsOwner(descs.front().tag_id_, descs.front().blob_name_,
+                         true)) {
+        task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+        CLIO_CO_RETURN;
+      }
     }
     // Land the batch below this cache, then invalidate before acking, so a
     // writer's barrier means no other container still serves the old bytes.

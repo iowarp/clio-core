@@ -49,6 +49,7 @@
 #include <vector>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
@@ -1302,6 +1303,9 @@ class Runtime : public clio::run::Container {
 
   /** Membership epoch last acted on (WatchMembership). */
   clio::run::u64 seen_member_epoch_ = 0;
+  /** Whether this node can't reach most of the others (InMinority). */
+  clio::cte::core::MinorityFlag cut_off_;
+  bool was_cut_off_ = false;  ///< cut_off_ at the last WatchMembership
 
   /**
    * Runs every 100 ms (kTableBgImage tick): on a membership change, bump
@@ -1513,6 +1517,9 @@ class Runtime : public clio::run::Container {
   /** A copy this node cached was dropped or may lack a change: revoke every
    *  lease of every daemon. */
   void RevokeAllLeases();
+  /** As RevokeAllLeases, but for every daemon, with or without a lease, and
+   *  its kernel also drops the pages of files that are open. */
+  void RevokeAllPages();
   /**
    * Revoke every daemon's entry and attribute leases on one directory
    * (kRevokeDir; see BumpDirGone).

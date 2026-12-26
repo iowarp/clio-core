@@ -49,6 +49,7 @@
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/shared_client.h>
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_interposer.h>
 #include <clio_cte/core/record_log.h>
@@ -153,6 +154,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * node through a down home. Runs at the top of every flusher tick.
    */
   void SyncDeadHomes();
+  /**
+   * Whether this node must refuse a request for a blob it owns, because it
+   * can't reach most of the other nodes, which may have a stand-in for it (the
+   * rule of the inode table). Its own dirty ranges still land.
+   * @param tag the blob's tag
+   * @param name the blob's name
+   * @param sent the request was sent to it as the owner: by another node, or
+   *        by a program here through the owner's address
+   */
+  bool RefusesAsOwner(const TagId &tag, const std::string &name, bool sent);
+  clio::cte::core::MinorityFlag cut_off_;  ///< RefusesAsOwner's
   /** LastLivenessChangeNs() when SyncDeadHomes last published. */
   clio::run::u64 seen_liveness_ns_ = 0;
   /** SyncDeadHomes published at least once (the first tick always does). */

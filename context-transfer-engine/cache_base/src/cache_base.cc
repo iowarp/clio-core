@@ -1614,6 +1614,13 @@ clio::run::TaskResume CacheBase::FlushTagShared(TagId tag,
   CLIO_TASK_BODY_END
 }
 
+bool CacheBase::RefusesAsOwner(bool sent) {
+  // Split brain, owner side: this node can't reach most of the others, which
+  // may have a stand-in changing the blob. The inode table refuses by the same
+  // rule. What this node itself writes back is not `sent` and still lands.
+  return sent && cut_off_.Get(pool_id_);
+}
+
 clio::run::u32 CacheBase::OwnerOf(const TagId &tag, const std::string &name) {
   const clio::run::u32 n = core::PoolContainers(pool_id_);
   if (n <= 1) return container_id_;
@@ -1885,6 +1892,10 @@ clio::run::TaskResume CacheBase::PutBlob(
     // this node to stand in for. Here the owner is up: buffering the put would
     // tell the sender it was applied, and apply it any time later (#1592).
     const bool sent = task->IsRemote() || task->pool_query_.IsDirectIdMode();
+    if (here && RefusesAsOwner(sent)) {
+      task->SetReturnCode(core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     if (!here && (sent || !slot.Admitted() ||
                   AtOwner(task->flags_, task->context_))) {
       // Write-through, draining, a put persistent decides, or metadata: the
@@ -2116,6 +2127,12 @@ clio::run::TaskResume CacheBase::MultiPutBlob(
     }
     if (!all_here) {
       CLIO_CO_AWAIT(MultiPutFanOut(task, batch));
+      CLIO_CO_RETURN;
+    }
+    if (HasPersistent() && RefusesAsOwner(task->IsRemote())) {
+      // The sender keeps what it has not landed and tries again.
+      if (task->first_rc_ == 0) task->first_rc_ = core::kBlobOwnerDownRc;
+      task->SetReturnCode(core::kBlobOwnerDownRc);
       CLIO_CO_RETURN;
     }
     if (!HasPersistent() || !attached || !slot.Admitted() || land) {
@@ -2377,6 +2394,11 @@ clio::run::TaskResume CacheBase::GetBlob(
       CLIO_CO_AWAIT(GetAtOwner(task, owner));
       CLIO_CO_RETURN;
     }
+    if (RefusesAsOwner(task->IsRemote() ||
+                       task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
     bool served = false;
@@ -2410,6 +2432,12 @@ clio::run::TaskResume CacheBase::GetBlobSize(
       task->size_ = f->size_;
       task->lost_bytes_ = f->lost_bytes_;
       task->SetReturnCode(f->GetReturnCode());
+      CLIO_CO_RETURN;
+    }
+    if (HasPersistent() &&
+        RefusesAsOwner(task->IsRemote() ||
+                       task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(core::kBlobOwnerDownRc);
       CLIO_CO_RETURN;
     }
     const std::string key = Key(task->tag_id_, name);

@@ -1144,6 +1144,12 @@ void OnRevokes(const std::vector<hfs::LeaseRevoke> &revs) {
     for (const auto &r : revs) {
       if (r.kind_ == hfs::kRevokeAll) {
         ++g_rstats.all;
+        if (r.id_ == hfs::kRevokePages) {
+          // Off this thread: dropping pages waits for reads of them.
+          for (const auto &kv : g_nodes) {
+            if (!kv.second.is_dir) lazy.push_back({kv.first, ""});
+          }
+        }
         RevokeAllLocked(r.seq_, &lazy, &attrs);
         continue;
       }

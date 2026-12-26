@@ -1257,6 +1257,14 @@ class IpcManager {
   u64 GetMembershipEpoch() const {
     return membership_epoch_.load(std::memory_order_acquire);
   }
+  /**
+   * Changes after every change of a node's state, so what was derived from
+   * the states (read after this) holds until it changes again. The membership
+   * epoch moves before the state does and can't be used for that.
+   */
+  u64 NodeStatesVersion() const {
+    return node_states_version_.load(std::memory_order_acquire);
+  }
 
   /**
    * Set self-fenced status (partition detection)
@@ -2530,6 +2538,7 @@ class IpcManager {
   void ControlChannelLoop();
   /** Confirmed membership changes; see GetMembershipEpoch (issue #856). */
   std::atomic<u64> membership_epoch_{0};
+  std::atomic<u64> node_states_version_{0};  ///< see NodeStatesVersion
   /** Time of the latest real peer liveness transition; see
    *  LastLivenessChangeNs (#1133). The maximum of lost_heard_ns_ and every
    *  held_dead_ entry, recomputed under liveness_mu_ on each change. */
