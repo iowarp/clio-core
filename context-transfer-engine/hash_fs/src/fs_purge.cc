@@ -63,7 +63,9 @@ constexpr size_t kHeldPurgePass = 4096;
 enum PurgeControl {
   kFullWait = 0,
   kNoCommit = 1,  ///< CLIO_TEST_NO_PURGE_COMMIT=1: purge at once
-  kNoProbe = 2,   ///< CLIO_TEST_NO_PURGE_COMMIT=2: commit, but never probe
+  /** CLIO_TEST_NO_PURGE_COMMIT=2: commit, but never probe; what the orphan
+   *  record lists is purged whatever its inode says. */
+  kNoProbe = 2,
 };
 
 /** @return the control CLIO_TEST_NO_PURGE_COMMIT asks for */
@@ -416,7 +418,8 @@ clio::run::TaskResume Runtime::HoldRecoveredOrphans(
       // orphan until that handle closes.
       fi.orphan_ = fi.nlink_ == 0;
       if (fi.gone_names_.empty()) fi.gone_names_ = o.names_;
-      if (fi.nlink_ != 0 || fi.open_count_ > 0) continue;
+      const bool linked = fi.nlink_ != 0 && Control() != kNoProbe;
+      if (linked || fi.open_count_ > 0) continue;
       // Its stream may not be restored yet: the size is not trusted.
       item = MakePurgeItem(fi, /*size_trusted=*/false);
     }

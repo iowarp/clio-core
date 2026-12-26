@@ -1222,16 +1222,19 @@ TEST_CASE("hash_fs power loss: an orphan with no known names is kept",
   REQUIRE(RunPowerCycle(/*separate_meta=*/true, "2", &log, nameless) != 0);
 }
 
-TEST_CASE("hash_fs power loss: the check fails when purges do not wait",
+TEST_CASE("hash_fs power loss: one node is safe even if purges do not wait",
           "[cfs][persist][power]") {
-  // The control (#1657): purges run ahead of the commit of the change that
-  // removed the name, however it was removed. (A directory has no data.)
+  // Purges run ahead of the commit of the change that removed the name
+  // (#1657). On one node a single commit covers the name, the pages and the
+  // inode record, and after a reboot the record gives the size, not the size
+  // log (#1692): a name that is back has its file. Nodes commit apart, so
+  // there the wait is needed: unlink_then_node_power_loss in clio_fs_suite.
   for (const char *kind : {"unlink", "open", "rename"}) {
-    INFO("control must break: " << kind);
+    INFO("kind " << kind);
     ctp::SystemInfo::Setenv(kPowerKindEnv, kind, 1);
     std::string log;
-    REQUIRE(RunPowerCycle(/*separate_meta=*/true, "1", &log) != 0);
-    REQUIRE(log.find("POWER-BAD") != std::string::npos);
+    REQUIRE(RunPowerCycle(/*separate_meta=*/true, "1", &log) == 0);
+    REQUIRE(log.find("POWER-OK") != std::string::npos);
   }
 }
 

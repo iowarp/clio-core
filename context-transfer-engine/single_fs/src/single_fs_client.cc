@@ -21,6 +21,11 @@
 #include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/util/logging.h>
 
+// MSVC's <fcntl.h> has O_RDONLY/O_WRONLY/O_RDWR but no O_ACCMODE mask.
+#ifndef O_ACCMODE
+#define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
+#endif
+
 namespace clio::cte::single_fs {
 
 namespace {

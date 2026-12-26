@@ -25,6 +25,11 @@
 #include <unordered_map>
 #include <vector>
 
+// MSVC's <fcntl.h> has O_RDONLY/O_WRONLY/O_RDWR but no O_ACCMODE mask.
+#ifndef O_ACCMODE
+#define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
+#endif
+
 namespace clio::cte::hash_fs {
 
 // Process-wide filesystem client singleton (defined inside the namespace so it
