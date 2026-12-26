@@ -260,6 +260,9 @@ class Cluster:
         # Test-only: copies a stand-in holds go stale all the time
         # (keep_losing_peers()).
         'CLIO_TEST_PEER_LOSS_FILE': f'{self.local_root}/test_peer_loss',
+        'CLIO_TEST_REFUSE_SHM_DROP_FILE':
+            f'{self.local_root}/test_refuse_drop',
+        'CLIO_TEST_HOLD_SHM_LAND_FILE': f'{self.local_root}/test_hold_land',
         # Test-only: a size taken over from another node's record is applied
         # late (delay_reconcile()).
         'CLIO_TEST_RECONCILE_DELAY_FILE':
@@ -984,6 +987,18 @@ compose:
     what it serves as a stand-in goes stale between any two uses (test hook
     CLIO_TEST_PEER_LOSS_FILE)."""
     f = f'{self.local_root}/test_peer_loss'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def hold_landing(self, host, on):
+    """While on, `host`'s shm cache lands none of its written batches (test
+    hook CLIO_TEST_HOLD_SHM_LAND_FILE)."""
+    f = f'{self.local_root}/test_hold_land'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def refuse_drops(self, host, on):
+    """While on, `host` doesn't drop cached pages other nodes tell it to, and
+    says so (test hook CLIO_TEST_REFUSE_SHM_DROP_FILE)."""
+    f = f'{self.local_root}/test_refuse_drop'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def mark_other_birth(self, host, on):

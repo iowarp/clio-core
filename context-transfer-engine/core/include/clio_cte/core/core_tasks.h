@@ -1164,6 +1164,12 @@ static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
  * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
  */
 static constexpr clio::run::u32 kDataAwayRc = 65;
+/**
+ * The shm cache's: a change landed, but a node has not confirmed that it
+ * dropped its copies; the answering node goes on telling it. Not to be landed
+ * again.
+ */
+static constexpr clio::run::u32 kDropOwedRc = 66;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,
@@ -6491,8 +6497,10 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 /**
  * The worse of two SyncTag results. A lost node counts least: the caller
  * answers it by syncing again, and would then never hear of a failed write.
- * Next is a full store, which clears up once there is space; the worst is any
- * other failure.
+ * Next is a node that may go on serving old copies (kDropOwedRc: the bytes
+ * themselves are safe), then a full store, which clears up once there is
+ * space; the worst is any other failure, kDataAwayRc among them: written bytes
+ * were dropped.
  * @param a a SyncTag return code
  * @param b another; a is kept if both are equally bad
  * @return a or b
@@ -6500,7 +6508,11 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 inline constexpr clio::run::u32 WorseSyncRc(clio::run::u32 a,
                                             clio::run::u32 b) {
   const auto rank = [](clio::run::u32 rc) {
-    return rc == 0 ? 0 : IsNodeLostRc(rc) ? 1 : rc == kSyncNoSpaceRc ? 2 : 3;
+    return rc == 0                ? 0
+           : IsNodeLostRc(rc)     ? 1
+           : rc == kDropOwedRc    ? 2
+           : rc == kSyncNoSpaceRc ? 3
+                                  : 4;
   };
   return rank(b) > rank(a) ? b : a;
 }
@@ -6555,7 +6567,7 @@ struct SyncTagTask : public clio::run::Task {
    *  through ResultRc(). */
   OUT clio::run::u32 data_rc_;
   /** With kSyncKnowsFailures: the failed writes this sync reports, one id
-   *  per node at most. The caller names them from then on. */
+   *  per node at most, a loss first. The caller names them from then on. */
   OUT std::vector<clio::run::u64> failures_;
   /** 1 while a container's runtime holds a peer dead that answers again
    *  (IpcManager::DeathVerdictOpen): liveness_age_ns_ and a lost-node code

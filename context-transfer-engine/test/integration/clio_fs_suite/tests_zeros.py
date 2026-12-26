@@ -271,6 +271,14 @@ def _empty(ctx, a):
   ctx.cl.wipe(ctx.hosts[a.e])
 
 
+def _log_count(ctx, i, text):
+  """How often the text is in node i's runtime log, which the whole suite run
+  appends to."""
+  _, out = sh(ctx.hosts[i], f'grep -cF "{text}" '
+                            f'{ctx.cl.log_path(ctx.hosts[i], "runtime")}')
+  return int(out.strip() or 0)
+
+
 def _start(ctx, i, wait=0):
   """Start node i's runtime, without a mount."""
   ctx.cl.start_runtime(ctx.hosts[i])
@@ -423,11 +431,11 @@ def t_undecided_store(ctx):
   finally:
     cl.extra_env.pop('CLIO_TEST_HOLD_STORE_IDS_FILE', None)
     sh(ctx.hosts[a.e], f'rm -f {hold}')
+  lost = 'this node lost its store (container'
+  before = _log_count(ctx, a.e, lost)
   _start(ctx, a.e, wait=20)
-  _, log = sh(ctx.hosts[a.e],
-              f'grep -c "this node lost its store (container" '
-              f'{cl.log_path(ctx.hosts[a.e], "runtime")}')
-  ctx.check(log.strip() == '1', f'node e did not find out: {log.strip()}')
+  found = _log_count(ctx, a.e, lost) - before
+  ctx.check(found == 1, f'node e did not find out once: {found}')
   outage('known to be replaced')
   _start(ctx, a.h, wait=15)
   _mount(ctx, a.e, a.h)
@@ -440,10 +448,8 @@ def t_holes_of_whole_stores(ctx):
   """Nobody lost a disk: holes are zeros and partial writes work while the
   node with the copies is down, on a new volume and after a restart."""
   a = _Away(ctx)
-  _, log = sh(ctx.hosts[a.e],
-              f'grep -c "it is new" '
-              f'{ctx.cl.log_path(ctx.hosts[a.e], "runtime")}')
-  ctx.note(f'node e found that it is new: {log.strip()} time(s)')
+  ctx.note(f'node e found that it is new: {_log_count(ctx, a.e, "it is new")} '
+           'time(s) in this suite run')
 
   def round_of(when, k):
     p = a.make(a.v, f'h{k}', 0, 0)
