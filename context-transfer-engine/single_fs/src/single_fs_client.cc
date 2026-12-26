@@ -578,6 +578,15 @@ int Client::SyncFd(int fd) {
   return Fail(rc);
 }
 
+int Client::FlushFd(int fd) {
+  OpenFile f;
+  if (!GetFile(fd, &f)) return -1;
+  if ((f.flags & O_ACCMODE) == O_RDONLY) return 0;
+  // f is a copy: programs ignore close's result, so an fsync through a
+  // duplicate of the descriptor must still report the loss.
+  return Fail(Settle(SingleFsOp::kFlush, f.ino, &f));
+}
+
 int Client::FtruncateFd(int fd, clio::cte::fs::FsOff length) {
   OpenFile f;
   if (!GetFile(fd, &f)) return -1;

@@ -6,7 +6,14 @@
 #include "clio_cte/generic_fs/generic_fs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "clio_ctp/util/logging.h"
@@ -74,6 +81,61 @@ int Filesystem::FallocateFd(int fd, int mode, FsOff offset, FsOff length) {
   if (keep || end <= size) return 0;
   return FtruncateFd(fd, end);
 }
+
+#ifdef __linux__
+namespace {
+/** @return the number NAME=<number> gives in a /proc/<pid>/environ image,
+ *          or -1 without one */
+long EnvironInt(const std::string &env, const std::string &name) {
+  const std::string key = name + "=";
+  size_t at = env.compare(0, key.size(), key) == 0
+                  ? 0
+                  : env.find(std::string(1, '\0') + key);
+  if (at == std::string::npos) return -1;
+  if (env[at] == '\0') ++at;
+  return std::strtol(env.c_str() + at + key.size(), nullptr, 10);
+}
+
+/** @return whether /proc/<pid>/environ names a job of several nodes */
+bool ReadSpansNodes(int pid) {
+  std::ifstream f("/proc/" + std::to_string(pid) + "/environ",
+                  std::ios::binary);
+  const std::string env((std::istreambuf_iterator<char>(f)),
+                        std::istreambuf_iterator<char>());
+  const long ow = EnvironInt(env, "OMPI_COMM_WORLD_SIZE");
+  const long ol = EnvironInt(env, "OMPI_COMM_WORLD_LOCAL_SIZE");
+  const long pw = EnvironInt(env, "PMI_SIZE");
+  const long pl = EnvironInt(env, "MPI_LOCALNRANKS");
+  return (ow > 0 && ol > 0 && ow > ol) || (pw > 0 && pl > 0 && pw > pl) ||
+         (EnvironInt(env, "SLURM_STEP_NUM_NODES") > 1 &&
+          EnvironInt(env, "SLURM_PROCID") >= 0);
+}
+}  // namespace
+
+bool ProcessSpansNodes(int pid) {
+  if (pid <= 0) return false;
+  using Clock = std::chrono::steady_clock;
+  constexpr std::chrono::seconds kKeep(10);  // a pid may be reused
+  constexpr size_t kMaxKept = 4096;
+  static std::mutex mu;
+  static std::unordered_map<int, std::pair<bool, Clock::time_point>> kept;
+  const auto now = Clock::now();
+  {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = kept.find(pid);
+    if (it != kept.end() && now - it->second.second < kKeep) {
+      return it->second.first;
+    }
+  }
+  const bool spans = ReadSpansNodes(pid);
+  std::lock_guard<std::mutex> g(mu);
+  if (kept.size() > kMaxKept) kept.clear();
+  kept[pid] = {spans, now};
+  return spans;
+}
+#else
+bool ProcessSpansNodes(int) { return false; }  // no /proc to read it from
+#endif
 
 std::string GenericFs::PoolName() {
   const char *v = std::getenv("CLIO_FS_POOL");

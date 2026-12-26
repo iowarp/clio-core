@@ -132,6 +132,8 @@ class Client : public clio::run::ContainerClient,
   clio::cte::fs::FsOff SizeFd(int fd) override;
   int CloseFd(int fd) override;
   int SyncFd(int fd) override;
+  /** close(2) of one descriptor: report its lost writes, sync nothing. */
+  int FlushFd(int fd) override;
   int FtruncateFd(int fd, clio::cte::fs::FsOff length) override;
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override;
   int TruncatePath(const std::string &path,

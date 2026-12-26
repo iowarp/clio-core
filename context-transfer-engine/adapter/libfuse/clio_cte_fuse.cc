@@ -34,7 +34,6 @@
 #include <fcntl.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -149,7 +148,6 @@ int Err() {
 struct Handle {
   int fd = -1;
   bool append = false;
-  std::atomic<bool> dirty{false};
 };
 
 Handle *H(const fuse_file_info *fi) {
@@ -394,6 +392,11 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   h->fd = fd;
   h->append = (flags & O_APPEND) != 0;
   fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+  const fuse_context *cx = fuse_get_context();
+  const int pid = cx != nullptr ? static_cast<int>(cx->pid) : 0;
+  fi->direct_io =
+      EnvFlag("CLIO_FUSE_DIRECT_IO", g_fs->OpenHints(fd, pid).direct_io) ? 1
+                                                                         : 0;
   return 0;
 }
 
@@ -491,7 +494,6 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
   const auto n = h->append ? g_fs->WriteFd(h->fd, buf, size)
                            : g_fs->PwriteFd(h->fd, buf, size, off);
   if (n < 0) return Err();
-  h->dirty.store(true, std::memory_order_relaxed);
   if (n > 0) DropDirectWritePages(path, fi);
   return static_cast<int>(n);
 }
@@ -500,10 +502,8 @@ int Flush(const char *path, fuse_file_info *fi) {
   (void)path;
   // close(2): what this open wrote becomes visible to the next open
   // anywhere (close-to-open), and a write error is reported here.
-  Handle *h = H(fi);
-  if (!h->dirty.exchange(false)) return 0;
   errno = 0;
-  return g_fs->SyncFd(h->fd) == 0 ? 0 : Err();
+  return g_fs->FlushFd(H(fi)->fd) == 0 ? 0 : Err();
 }
 
 int Fsync(const char *path, int datasync, fuse_file_info *fi) {

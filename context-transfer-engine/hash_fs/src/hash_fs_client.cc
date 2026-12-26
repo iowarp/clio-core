@@ -328,6 +328,7 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     }
     of.loss_seen = LossSample(of.tag);
   }
+  of.multi_writer = t->multi_writer_ != 0;
   fds_[fd] = of;
   return fd;
 }
@@ -1438,21 +1439,71 @@ int Client::CloseFd(int fd) {
   // A writer's close reports a flush of the file's bytes known to have
   // failed. It does not sync: that is fsync's.
   int err = TaskErrno(t->GetReturnCode());
-  if ((of.flags & O_ACCMODE) != O_RDONLY && !of.tag.IsNull()) {
-    const clio::run::u32 terr = TakeWriteFailure(of.tag);
-    if (terr == clio::cte::core::kDropOwedRc) {
-      if (err == 0) err = EHOSTDOWN;  // nothing is lost: only this close says so
-    } else if (terr != 0) {
-      LossNote(of.tag, terr == clio::cte::core::kDataAwayRc ? EHOSTDOWN
-                       : clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC
-                                                               : EIO);
-    }
-    const int lost = LossTake(of.tag, &of.loss_seen, /*report=*/false);
-    if (lost != 0) err = lost;
-  }
+  const int lost = CloseLoss(of, &of.loss_seen);
+  if (lost != 0) err = lost;
   if (err == 0) return 0;
   errno = err;
   return -1;
+}
+
+int Client::CloseLoss(const OpenFile &of, clio::run::u64 *loss_seen) {
+  if ((of.flags & O_ACCMODE) == O_RDONLY || of.tag.IsNull()) return 0;
+  int owed = 0;
+  const clio::run::u32 terr = TakeWriteFailure(of.tag);
+  if (terr == clio::cte::core::kDropOwedRc) {
+    owed = EHOSTDOWN;  // nothing is lost: only this close says so
+  } else if (terr != 0) {
+    LossNote(of.tag, terr == clio::cte::core::kDataAwayRc ? EHOSTDOWN
+                     : clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC
+                                                             : EIO);
+  }
+  const int lost = LossTake(of.tag, loss_seen, /*report=*/false);
+  return lost != 0 ? lost : owed;
+}
+
+int Client::FlushFd(int fd) {
+  OpenFile of;
+  if (!LookupFd(fd, &of)) return -1;
+  const int prc = PublishWrites(of);
+  if ((of.flags & O_ACCMODE) == O_RDONLY) return 0;
+  if (prc != 0) LossNote(of.tag, prc);  // for every other descriptor, too
+  // The descriptor's own loss_seen stays: programs ignore close's result, so
+  // an fsync through a duplicate must still report the loss.
+  clio::run::u64 seen = of.loss_seen;
+  const int lost = CloseLoss(of, &seen);
+  if (prc == 0 && lost == 0) return 0;
+  errno = prc != 0 ? prc : lost;
+  return -1;
+}
+
+clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
+  clio::cte::fs::FsOpenHints h;
+  OpenFile of;
+  if (!LookupFd(fd, &of) || of.tag.IsNull()) return h;
+  const bool write = (of.flags & O_ACCMODE) != O_RDONLY;
+  if (!write) {
+    // Strided records of a shared output gain nothing from the page cache;
+    // any other reader keeps it, and shared mmap.
+    h.direct_io = of.multi_writer && clio::cte::fs::ProcessSpansNodes(pid);
+    return h;
+  }
+  if (of.multi_writer) {
+    h.direct_io = true;
+    return h;
+  }
+  // The ranks on the node that created a shared file open it before any
+  // other node does, so its home cannot report a second writing node yet.
+  bool others = false;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    for (const auto &kv : fds_) {
+      others = kv.first != fd && kv.second.tag == of.tag &&
+               (kv.second.flags & O_ACCMODE) != O_RDONLY;
+      if (others) break;
+    }
+  }
+  h.direct_io = others && clio::cte::fs::ProcessSpansNodes(pid);
+  return h;
 }
 
 }  // namespace clio::cte::hash_fs

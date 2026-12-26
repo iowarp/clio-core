@@ -1000,6 +1000,8 @@ class Client : public clio::cte::core::Client,
     clio::cte::core::TagId tag = clio::cte::core::TagId::GetNull();
     /** Latest data loss of the file this descriptor reported (LossNote). */
     clio::run::u64 loss_seen = 0;
+    /** The home saw writers of the file on several nodes (at open). */
+    bool multi_writer = false;
 
     /** @return the tag for a data task: the task then runs on this node's
      *  container and outlives the home that issued the handle; 0 = none */
@@ -1082,8 +1084,20 @@ class Client : public clio::cte::core::Client,
    *  the file durable (SyncDurable). A lost write is reported once by every
    *  descriptor that was open when it was lost, as Linux does. */
   int SyncFd(int fd) override;
+  /** close(2) of one descriptor: publish what this process buffered and
+   *  report writes known to be lost. Syncs nothing. */
+  int FlushFd(int fd) override;
 
  protected:
+  /**
+   * What a writer's close must report: a write of the file known to have
+   * failed.
+   * @param of the open file
+   * @param loss_seen the descriptor's OpenFile::loss_seen, updated
+   * @return 0 or a positive errno
+   */
+  int CloseLoss(const OpenFile &of, clio::run::u64 *loss_seen);
+
   /**
    * Hand the file's home whatever this process buffered of the file. hash_fs
    * buffers nothing; a module with a client-side data path overrides it.
@@ -1280,6 +1294,13 @@ class Client : public clio::cte::core::Client,
    * the writeback cache (no other node can grow a file behind the mount).
    */
   clio::cte::fs::FsCacheHints CacheHints() override;
+  /**
+   * Direct I/O for a file several nodes write at once. A buffered record that
+   * starts mid-page costs the mount two requests, and concurrent shared-file
+   * writers (IOR-hard) pay that on every record. Files used from one node
+   * stay buffered, so shared mmap keeps working there.
+   */
+  clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */
   template <typename StatT>

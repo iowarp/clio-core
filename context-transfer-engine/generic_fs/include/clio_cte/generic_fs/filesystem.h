@@ -105,6 +105,20 @@ struct FsCacheHints {
   bool writeback = false;
 };
 
+/** How a kernel mount should treat one open file. */
+struct FsOpenHints {
+  /** Send reads and writes past the page cache, one request per call. */
+  bool direct_io = false;
+};
+
+/**
+ * Whether a process belongs to a job running on several nodes (MPI, or a
+ * multi-node Slurm step), by its environment. For OpenHints: such a job's
+ * ranks on other nodes are about to use the files it shares.
+ * @param pid the process; 0 or one that cannot be read: false
+ */
+CLIO_CTE_GFS_API bool ProcessSpansNodes(int pid);
+
 /** The client interface of a filesystem module. */
 class CLIO_CTE_GFS_API Filesystem {
  public:
@@ -133,6 +147,14 @@ class CLIO_CTE_GFS_API Filesystem {
   virtual FsOff SizeFd(int fd) = 0;
   virtual int CloseFd(int fd) = 0;
   virtual int SyncFd(int fd) = 0;
+  /**
+   * close(2) of one descriptor of an open file (a mount's flush): what it
+   * wrote becomes visible to the next open anywhere, and writes known to be
+   * lost are reported. Not a sync: durability is SyncFd's. The default syncs,
+   * which is always correct and slow.
+   * @return 0, or -1 with errno
+   */
+  virtual int FlushFd(int fd) { return SyncFd(fd); }
   virtual int FtruncateFd(int fd, FsOff length) = 0;
   virtual int StatFdInfo(int fd, FsStat *out) = 0;
 
@@ -197,6 +219,17 @@ class CLIO_CTE_GFS_API Filesystem {
 
   /** What a kernel mount may cache in front of this filesystem. */
   virtual FsCacheHints CacheHints() { return FsCacheHints(); }
+
+  /**
+   * How a kernel mount should treat a file it has just opened.
+   * @param fd the descriptor OpenFd returned
+   * @param pid the process that opened it (0 if unknown)
+   */
+  virtual FsOpenHints OpenHints(int fd, int pid) {
+    (void)fd;
+    (void)pid;
+    return FsOpenHints();
+  }
 
   /**
    * Read [offset, offset + count) of an open file only if this process can

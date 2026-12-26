@@ -1064,6 +1064,10 @@ compose:
   #   CLIO_FUSE_KEEP_PAGES        1: cached pages survive an open while size
   #                               and mtime are unchanged; 0: they do not
   #   CLIO_FUSE_WRITEBACK         1: the kernel writeback cache; 0: off
+  #   CLIO_FUSE_DIRECT_IO         1: every open bypasses the page cache; 0: none
+  #                               does. Unset: the filesystem decides per open
+  #                               (Filesystem::OpenHints; hash_fs: files that
+  #                               several nodes write at once).
   #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
   #                               Default 64. libfuse 3.12+ otherwise caps the
   #                               pool at 10. 0 = libfuse default.
