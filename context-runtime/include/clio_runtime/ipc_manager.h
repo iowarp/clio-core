@@ -1162,6 +1162,8 @@ class IpcManager {
    * Whether a node that is held dead here is about to be back: others hear it
    * again, so nobody stands in for it any more, and this node will notice in a
    * moment (#1757). Nobody serves what it owns until then.
+   * The right to stand in may also have ended because the nodes that voted
+   * for it fell silent: then the wait is for nothing, but harmless.
    * @param node_id a node that IsAlive() says is down
    * @return false once ReturnWaitSec() is over: only the link to it is broken
    */
