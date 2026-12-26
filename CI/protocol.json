@@ -33,7 +33,7 @@
   "context-transfer-engine/hash_fs/src/fs_inode.cc": "e2b0af781e5871d9",
   "context-transfer-engine/hash_fs/src/fs_inode_table.cc": "2899d1704436554e",
   "context-transfer-engine/hash_fs/src/fs_missing.cc": "d33a17833e15ec22",
-  "context-transfer-engine/hash_fs/src/fs_namespace.cc": "82d1792c955ccbc2",
+  "context-transfer-engine/hash_fs/src/fs_namespace.cc": "02e8e253d4524cca",
   "context-transfer-engine/hash_fs/src/fs_sys_records.cc": "5d95fd70879d3cfa",
   "context-transfer-engine/hash_fs/src/fs_volume.cc": "04eb75b0c37dfd47",
   "context-transfer-engine/hash_fs/src/hash_fs_runtime.cc": "5792239997fb766c",
