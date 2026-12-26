@@ -208,7 +208,7 @@ def _remote_client_refused(ctx, h):
   can't look at the runtime's record, so the runtime has to tell it."""
   cl = ctx.cl
   addr = socket.gethostbyname(h)
-  remote = {'CLIO_SERVER_ADDR': addr, 'CLIO_X': 'TCP'}
+  remote = {'CLIO_SERVER_ADDR': addr, 'CLIO_IPC_MODE': 'TCP'}
   before = {k: cl.extra_env.get(k) for k in remote}
   log, rt_size = cl.log_path(h, 'fuse'), _log_size(ctx, h)
   with open(log, 'rb') as f:
