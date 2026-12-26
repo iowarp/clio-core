@@ -430,7 +430,7 @@ remaining keys at their defaults without an error.</p>
   ranges to flush before it writes around the cache. Default 250.</dd>
   <dt><code>drop_wait_ms</code></dt>
   <dd>Most a change waits for a node to confirm that it dropped its old
-  copies. After that the change fails with an I/O error, and later changes to
+  copies. After that the change fails ("Host is down"), and later changes to
   what that node caches fail at once until it has confirmed. A node that most
   nodes hold dead is not waited for. If a node stays half reachable, stop its
   runtime: the others then go on. Default 30000.</dd>

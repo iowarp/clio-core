@@ -95,6 +95,9 @@ inline const clio::run::PoolId kDefaultPoolId(568, 0);
  *  kCtePutDroppable). Replace/append depend on the chain's state, so a put
  *  with any other flag is refused (kMiss) and takes the task path. */
 static constexpr u32 kPerBlobPutFlags = 0x2u;
+/** SetTagError rc: the bytes are stored, but a node may still have old copies
+ *  (core's kDropOwedRc). */
+static constexpr u32 kRcDropOwed = 66u;
 /** Put hint (equals kCtePutNewBlob): the blob exists nowhere else and no
  *  other put of it has started, so a put that inserts its entry marks it
  *  kComplete. Not stored with the blob; TryPut strips it. */
@@ -400,7 +403,7 @@ struct Stats {
 /** Segment root: the first allocation in the segment. */
 struct Root {
   static constexpr u64 kMagic = 0x3143544357534C43ull;  // "CLSWCTC1"
-  static constexpr u32 kVersion = 17;
+  static constexpr u32 kVersion = 18;
 
   u64 magic_;
   u32 version_;
@@ -462,7 +465,8 @@ struct Root {
   std::atomic<i32> flusher_pid_;
   std::atomic<i32> flusher_tid_;
   std::atomic<u32> num_homes_;     /**< containers homes are hashed over */
-  u32 homes_pad_;
+  /** How long landing a put may wait for other nodes to drop old copies. */
+  std::atomic<u32> drop_wait_ms_;
   u32 md_only_;                    /**< metadata only: no blob bytes */
   /** Granule mode (kDataBdev / kDataSelf): blob bytes live in granules of extents
    *  leased from a node-local RAM bdev, not in this segment. */
@@ -827,7 +831,8 @@ class View {
   void ForgetTagCreated(u32 major, u32 minor);
   /**
    * Record a failed flush for a tag: for TakeTagError (first error sticks)
-   * and for TagFailure (the latest).
+   * and for TagFailure (the latest). One without a loss (kRcDropOwed) never
+   * hides one with a loss.
    * @param major the tag's major id
    * @param minor the tag's minor id
    * @param rc the flush's rc
@@ -1002,6 +1007,11 @@ class View {
     return e->pins_.load(std::memory_order_acquire) != 0 ||
            e->rt_pins_.load(std::memory_order_acquire) != 0;
   }
+
+  /** @param ms see Root::drop_wait_ms_ (runtime only) */
+  void SetDropWaitMs(u32 ms) { root_->drop_wait_ms_.store(ms); }
+  /** @return Root::drop_wait_ms_ */
+  u32 DropWaitMs() const { return root_->drop_wait_ms_.load(); }
 
   /** Total slots in the blob table. */
   u32 NumSlots() const { return root_->slots_per_stripe_ * kStripes; }

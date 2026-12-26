@@ -64,6 +64,8 @@
 
 namespace clio::cte::shm_wtc {
 
+static_assert(kDropOwedRc == clio::cte::core::wtc::kRcDropOwed);
+
 /** Wall-clock ms (CLOCK_REALTIME) for cross-node trace ordering. */
 static double WallMs() {
   return std::chrono::duration<double, std::milli>(
@@ -541,7 +543,7 @@ clio::run::TaskResume Runtime::LandGroups(
       if (fr.size_ == 0) continue;
       if (told && owing.count(fr.home_) == 0) continue;
       view_.SetTagError(fr.key_.major_, fr.key_.minor_,
-                        clio::cte::core::kSyncIoRc, NextFailureId());
+                        kDropOwedRc, NextFailureId());
     }
   }
   CLIO_CO_RETURN;

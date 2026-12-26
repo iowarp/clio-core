@@ -738,6 +738,15 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * How long a buffered write may stay pending (CachedPending) after its bytes
+   * landed, because a node hasn't confirmed that it dropped its old copies.
+   * @return ms; 0 when no cache is connected
+   */
+  clio::run::u32 CachedDropWaitMs() const {
+    return HasCache() ? cache_->DropWaitMs() : 0;
+  }
+
+  /**
    * A tag's sticky flush error in the shared-memory cache, left in place
    * for the next SyncTag (which returns and clears it).
    * @param tag_id the tag

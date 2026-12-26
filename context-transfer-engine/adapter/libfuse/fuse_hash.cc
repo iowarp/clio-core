@@ -3245,7 +3245,9 @@ int FlushWritten(Handle *h) {
   int prc = 0;
   if (g_data.publish) prc = NotePublish(h->id, g_data.publish(h->id));
   const u32 terr = g_cfs->TakeWriteFailure(hfs::FsUnpack(h->id));
-  if (terr != 0) {
+  if (terr == clio::cte::core::kDropOwedRc) {
+    if (prc == 0) prc = EHOSTDOWN;  // nothing is lost: reported this once
+  } else if (terr != 0) {
     NoteDataErr(h->id, clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC : EIO);
   }
   const int lost = TakePeerLoss(h);

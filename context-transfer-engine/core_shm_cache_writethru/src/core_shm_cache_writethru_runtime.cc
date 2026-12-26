@@ -207,6 +207,7 @@ bool Runtime::OpenSegment() {
     view_.Detach();
     return false;
   }
+  view_.SetDropWaitMs(config_.drop_wait_ms_);
   return true;
 }
 
@@ -699,8 +700,7 @@ bool Runtime::PassOnTagNote(const TagId &tag, TagNote *n) {
   }
   if (late) {
     // Some node may go on serving the old size: this sync says so.
-    view_.SetTagError(tag.major_, tag.minor_, clio::cte::core::kSyncIoRc,
-                      NextFailureId());
+    view_.SetTagError(tag.major_, tag.minor_, kDropOwedRc, NextFailureId());
   }
   return true;
 }

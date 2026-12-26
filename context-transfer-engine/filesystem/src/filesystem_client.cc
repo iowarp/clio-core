@@ -1352,6 +1352,13 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
     ReportedFailures().Add(tag, id);
   }
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
+  if (rc == clio::cte::core::kDropOwedRc) {
+    // Not the code of lost bytes: that one stays with the file for good.
+    HLOG(kError, "fsync of tag {}.{}: the bytes are stored, but a node that "
+         "has old copies of them didn't confirm that it dropped them; "
+         "reporting 'Host is down'", tag.major_, tag.minor_);
+    return -EHOSTDOWN;
+  }
   if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
     HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
          tag.major_, tag.minor_,
@@ -1506,7 +1513,8 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
     Unlanded().erase(it);  // a write racing this barrier notes a new span
   }
   auto *cte = Cte();
-  constexpr double kLandDeadlineMs = 30000.0;
+  // Waiting for other nodes to drop old copies ends with its own error.
+  const double land_deadline_ms = 30000.0 + cte->CachedDropWaitMs();
   constexpr int kLandPollUs = 20;
   constexpr int kKickEveryPolls = 50;  // ~1 ms of polls between kicks
   const auto t0 = std::chrono::steady_clock::now();
@@ -1549,9 +1557,9 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
       ++since_kick;
       const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
-      if (ms >= kLandDeadlineMs) {
+      if (ms >= land_deadline_ms) {
         HLOG(kError, "filesystem: page {} of tag {}.{} did not land in {} ms",
-             pg, tag.major_, tag.minor_, kLandDeadlineMs);
+             pg, tag.major_, tag.minor_, land_deadline_ms);
         UnlandedNote(tag, pg, span.second);  // still owed
         return EIO;
       }

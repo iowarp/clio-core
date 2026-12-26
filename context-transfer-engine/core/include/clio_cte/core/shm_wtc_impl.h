@@ -1383,10 +1383,13 @@ inline void View::SetTagError(u32 major, u32 minor, u32 rc, u64 id) {
   TagEntry *t = FindTagLocked(major, minor, true);
   std::atomic<u32> &slot = t != nullptr ? t->sticky_rc_ : root_->global_rc_;
   u32 expected = 0;
-  slot.compare_exchange_strong(expected, rc);
+  if (!slot.compare_exchange_strong(expected, rc) && expected == kRcDropOwed) {
+    slot.store(rc);
+  }
   if (t != nullptr) {
+    const bool keep = rc == kRcDropOwed && t->fail_id_ != 0;
     t->fail_id_ = id;
-    t->fail_rc_ = rc;
+    if (!keep) t->fail_rc_ = rc;
   }
 }
 

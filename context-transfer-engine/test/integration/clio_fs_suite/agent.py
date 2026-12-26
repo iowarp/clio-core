@@ -211,7 +211,10 @@ class Agent:
     got = sr._pread_full(self.fds[h], length, off)
     return _compare(got, pattern(seed, off, length), off)
 
-  def op_fpread_hex(self, h, off, length):
+  def op_fpread_hex(self, h, off, length, uncached=False):
+    """pread; `uncached`: not from this node's kernel (its clean pages go)."""
+    if uncached:
+      os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
     return sr._pread_full(self.fds[h], length, off).hex()
 
   def op_fstat(self, h):

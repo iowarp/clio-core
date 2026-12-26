@@ -933,9 +933,10 @@ compose:
     invalidate_on_flush: true
     # Before a change is done, every node caching the old contents drops them.
     # A node that hasn't confirmed that after drop_wait_ms makes the change
-    # fail (EIO); later changes to what it caches fail at once until it has
-    # confirmed. A node that most nodes hold dead isn't waited for. If one is
-    # half reachable for long, stop its runtime: the others then go on.
+    # fail (fsync: "Host is down"); later changes to what it caches fail at
+    # once until it has confirmed. A node that most nodes hold dead isn't
+    # waited for. If one is half reachable for long, stop its runtime: the
+    # others then go on.
     drop_wait_ms: 30000
     capacity: "2G"                      # segment bytes: buffers + tables + log
     # Extent mode (only with md_only: false): keep blob bytes in a node-local

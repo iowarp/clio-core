@@ -6468,8 +6468,9 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 /**
  * The worse of two SyncTag results. A lost node counts least: the caller
  * answers it by syncing again, and would then never hear of a failed write.
- * Next is a full store, which clears up once there is space; the worst is any
- * other failure.
+ * Next is a node that may go on serving old copies (kDropOwedRc: the bytes
+ * themselves are safe), then a full store, which clears up once there is
+ * space; the worst is any other failure.
  * @param a a SyncTag return code
  * @param b another; a is kept if both are equally bad
  * @return a or b
@@ -6477,7 +6478,11 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 inline constexpr clio::run::u32 WorseSyncRc(clio::run::u32 a,
                                             clio::run::u32 b) {
   const auto rank = [](clio::run::u32 rc) {
-    return rc == 0 ? 0 : IsNodeLostRc(rc) ? 1 : rc == kSyncNoSpaceRc ? 2 : 3;
+    return rc == 0                ? 0
+           : IsNodeLostRc(rc)     ? 1
+           : rc == kDropOwedRc    ? 2
+           : rc == kSyncNoSpaceRc ? 3
+                                  : 4;
   };
   return rank(b) > rank(a) ? b : a;
 }
