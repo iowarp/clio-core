@@ -239,7 +239,8 @@ def snapshot_bins(src, dst):
   os.makedirs(dst, exist_ok=True)
   wanted = [n for n in os.listdir(src)
             if n in ('clio_run', 'clio_cte_fuse', 'cte_search', 'cte_blob_op',
-                     'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover') or
+                     'clio_safe_bdev_dist_stress', 'clio_safe_bdev_recover',
+                     'hfs_open_trunc') or
             (n.startswith('lib') and '.so' in n)]
   # A wanted symlink drags in its target: clio_run is a link to clio-run
   # since the CLI rename, and a snapshot with only the link cannot start a
@@ -450,6 +451,25 @@ def missing_cap(backend, needs):
 SINGLE_FS_UNSUP = {}
 
 
+def wrong_names(groups, only, skip):
+  """@return what is wrong with the names given to --groups, --only and --skip
+  ('' if nothing): a run that skips what it does not know looks like a pass"""
+  group_of = {t['name']: t['group'] for t in TESTS}
+  known = set(group_of.values())
+  wrong = []
+  if groups - known:
+    wrong.append(f'no such group: {" ".join(sorted(groups - known))} '
+                 f'(there are: {" ".join(sorted(known))})')
+  lost = (only | skip) - set(group_of)
+  if lost:
+    wrong.append(f'no such test: {" ".join(sorted(lost))}')
+  apart = sorted(f'{n} ({group_of[n]})' for n in only - lost
+                 if group_of[n] not in groups)
+  if apart and not groups - known:
+    wrong.append(f'not in the groups given: {" ".join(apart)}')
+  return '; '.join(wrong)
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument('--bin', required=True)
@@ -565,12 +585,23 @@ def main():
     logf.write(line + '\n')
     logf.flush()
 
-  groups = set(args.groups.split(','))
+  groups = set(filter(None, args.groups.split(',')))
   only = set(filter(None, args.only.split(',')))
   skip = set(filter(None, args.skip.split(',')))
+  wrong = wrong_names(groups, only, skip)
+  if wrong:
+    log(f'NOTHING RUN: {wrong}')
+    return 2
   sel = [t for t in TESTS if t['group'] in groups and
-         (not only or t['name'] in only) and t['name'] not in skip and
-         len(hosts) >= t['min_nodes']]
+         (not only or t['name'] in only) and t['name'] not in skip]
+  big = [t['name'] for t in sel if len(hosts) < t['min_nodes']]
+  if big:
+    log(f'LEFT OUT, {len(hosts)} node(s) are too few: {" ".join(big)}')
+  sel = [t for t in sel if len(hosts) >= t['min_nodes']]
+  if not sel or only & set(big):
+    log('NOTHING RUN: a test asked for by name was left out' if sel else
+        'NOTHING RUN: no test is left')
+    return 2
   # Fault tests last: they deliberately break the deployment.
   order = {'posix': 0, 'dist': 1, 'dirs': 2, 'apps': 3, 'perf': 4,
            'stress': 5, 'tier': 5, 'cache': 5, 'safe': 7, 'fault': 6,
