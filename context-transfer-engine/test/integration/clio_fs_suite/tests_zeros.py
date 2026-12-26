@@ -214,7 +214,10 @@ class _Away:
   def write(self, p, off, size, seed):
     """@return None if node `v` wrote and fsynced it, or the error. Bytes that
     were taken but not fsynced may land later."""
-    h = self.ctx.ok(self.v, 'open', path=p, flags='rw')
+    o = self.ctx.call(self.v, 'open', path=p, flags='rw', timeout=120)
+    if not o.get('ok'):
+      return 'open: ' + str(o.get('err'))
+    h = o['ret']
     w = self.ctx.call(self.v, 'fpwrite', h=h, off=off, length=size, seed=seed,
                       timeout=120)
     r = self.ctx.call(self.v, 'fsync', h=h, timeout=120) if w.get('ok') else w
@@ -299,6 +302,7 @@ def _refused(ctx, what, err):
   """`what` had to fail: the bytes it needs are on a node that is down."""
   ctx.check(err is not None, f'{what} worked without the page it needs')
   ctx.note(f'{what}: {err[:60]}')
+  ctx.check(not err.startswith('open'), f'{what}: {err}')
   ctx.check('EHOSTDOWN' in err, f'{what} fails without saying why: {err}')
 
 
