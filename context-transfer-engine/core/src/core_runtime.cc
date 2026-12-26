@@ -8687,6 +8687,7 @@ clio::run::TaskResume Runtime::SyncTag(
   task->blobs_moved_ = 0;
   task->bdevs_synced_ = 0;
   task->containers_ = 1;
+  task->verdict_open_ = 0;
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
@@ -8698,6 +8699,8 @@ clio::run::TaskResume Runtime::SyncTag(
     SyncTagTask *t;
     ~LivenessAgeStamp() {
       auto *ipc = CLIO_IPC;
+      // Asked first: a verdict withdrawn in between only costs one more ask.
+      t->verdict_open_ = ipc->DeathVerdictOpen() ? 1 : 0;
       t->liveness_age_ns_ = ipc->LivenessAgeNs();
     }
   } liveness_age_stamp{task.get()};

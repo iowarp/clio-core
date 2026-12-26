@@ -919,6 +919,27 @@ class Client : public clio::cte::core::Client {
   int SyncTagWindow(const clio::cte::core::TagId &tag,
                     bool *peer_lost = nullptr);
 
+  /** What the syncs of one fsync say about lost nodes. */
+  struct SyncVerdict {
+    bool lost_node = false;          ///< a container's node was down
+    bool open = false;               ///< it may be withdrawn in a moment
+    clio::run::u64 liveness_ns = 0;  ///< see SyncTagDurable
+    std::vector<clio::run::u64> dropped;  ///< of every sync so far
+  };
+
+  /**
+   * After a cut link heals, nodes still hold each other dead until a liveness
+   * probe is answered: an fsync then would report bytes lost that are not
+   * (#1764). Sync again until those verdicts are withdrawn or confirmed, for
+   * IpcManager::ReturnWaitSec() at most.
+   * @param tag the file's tag
+   * @param opened_ns when its unsynced window opened
+   * @param v in and out: what the last sync said
+   * @return the last sync's result, see SyncTagDurable
+   */
+  static int AwaitVerdicts(const clio::cte::core::TagId &tag,
+                           clio::run::u64 opened_ns, SyncVerdict *v);
+
   /** Whether getattr reports a path exists, and its size (one task). */
   bool GetAttr(const std::string &path, bool *exists, clio::run::u64 *size) {
     auto t = AsyncGetattr(path);
@@ -1070,12 +1091,14 @@ class Client : public clio::cte::core::Client {
    *        minus SyncTagTask::liveness_age_ns_, so no other node's clock
    *        enters it and transit can only make it later
    * @param dropped out (optional): appended SyncTagTask::dropped_ids_
+   * @param open out (optional): SyncTagTask::verdict_open_
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
                             clio::run::u64 *liveness_change_ns = nullptr,
-                            std::vector<clio::run::u64> *dropped = nullptr);
+                            std::vector<clio::run::u64> *dropped = nullptr,
+                            bool *open = nullptr);
 
   /**
    * fsync(2)'s size step: whoever serves the inode stores its record, with

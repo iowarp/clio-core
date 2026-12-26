@@ -2228,6 +2228,20 @@ void IpcManager::ResolveHeldDeath(u64 node_id) {
   if (it != held_dead_.end()) it->second.rejoined = true;
 }
 
+/** A pong this recent shows that a peer held dead is answering again. */
+static constexpr u64 kAnswersAgainNs = 1000000000ull;
+
+bool IpcManager::DeathVerdictOpen() {
+  if (held_count_.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> g(liveness_mu_);
+  for (const auto &kv : held_dead_) {
+    if (kv.second.rejoined || NsSincePong(kv.first) < kAnswersAgainNs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void IpcManager::SettleRejoined(u64 node_id, u64 incarnation) {
   std::lock_guard<std::mutex> g(liveness_mu_);
   auto it = held_dead_.find(node_id);

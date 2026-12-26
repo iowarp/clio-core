@@ -395,7 +395,8 @@ static clio::cte::core::KnownFailures &ReportedFailures() {
 
 int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
                            clio::run::u64 *liveness_change_ns,
-                           std::vector<clio::run::u64> *dropped) {
+                           std::vector<clio::run::u64> *dropped, bool *open) {
+  if (open != nullptr) *open = false;
   if (lost_node != nullptr) *lost_node = false;
   if (liveness_change_ns != nullptr) *liveness_change_ns = 0;
   if (FsyncDeferred()) return 0;
@@ -439,6 +440,7 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
   }
   // rc != 0 here is the lost-node code: the live containers synced.
   if (lost_node != nullptr) *lost_node = rc != 0;
+  if (open != nullptr) *open = fut->verdict_open_ != 0;
   if (dropped != nullptr) {
     dropped->insert(dropped->end(), fut->dropped_ids_.begin(),
                     fut->dropped_ids_.end());
@@ -710,35 +712,65 @@ void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   Unsynced().emplace(PackTag(tag), SteadyNowNs());  // keeps an open window
 }
 
+/** How long an fsync waits before it asks about an open verdict again. */
+static constexpr int kVerdictPollMs = 50;
+
+int Client::AwaitVerdicts(const clio::cte::core::TagId &tag,
+                          clio::run::u64 opened_ns, SyncVerdict *v) {
+  const clio::run::u64 start = SteadyNowNs();
+  const double limit_ns = clio::run::IpcManager::ReturnWaitSec() * 1e9;
+  bool waited = false;
+  while (v->open && (v->lost_node || v->liveness_ns >= opened_ns) &&
+         static_cast<double>(SteadyNowNs() - start) < limit_ns) {
+    waited = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(kVerdictPollMs));
+    // The last answer counts, not the latest death of all of them: a real
+    // death stays in every later answer, a withdrawn one must not.
+    const int rc = SyncTagDurable(tag, &v->lost_node, &v->liveness_ns,
+                                  &v->dropped, &v->open);
+    if (rc != 0) return rc;
+  }
+  if (waited) {
+    HLOG(kInfo, "clio-fs: fsync of tag {}.{} waited {} ms for nodes that "
+         "answer again ({})", tag.major_, tag.minor_,
+         static_cast<double>(SteadyNowNs() - start) / 1e6,
+         v->lost_node || v->liveness_ns >= opened_ns ? "a node was lost"
+                                                     : "none was lost");
+  }
+  return 0;
+}
+
 int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
                           bool *peer_lost) {
   if (peer_lost != nullptr) *peer_lost = false;
   if (FsyncDeferred() || tag.IsNull()) return 0;
   clio::run::u64 opened_ns = 0;
   const bool unsynced = UnsyncedTake(tag, &opened_ns);
-  bool lost_node = false;
-  clio::run::u64 liveness_ns = 0;
-  std::vector<clio::run::u64> dropped;
-  int rc = SyncTagDurable(tag, &lost_node, &liveness_ns, &dropped);
+  SyncVerdict v;
+  int rc = SyncTagDurable(tag, &v.lost_node, &v.liveness_ns, &v.dropped,
+                          &v.open);
   if (rc == -ENOSPC && unsynced) UnsyncedPutBack(tag, opened_ns);
   if (rc != 0) return rc;
-  if (unsynced && lost_node) {
+  if (unsynced && v.lost_node) {
     // The sync met a node that is down, but not WHEN it went down: a node
     // that died before this window opened held none of its bytes (#1494:
     // a write after the home died, then fsync, reported EIO). The lost-node
     // code comes back once the cluster has declared the node dead, which
     // records when it was last heard from; sync again (it now routes around
     // the node) and judge the window by that time below.
-    bool lost_again = false;
-    clio::run::u64 again_ns = 0;
-    rc = SyncTagDurable(tag, &lost_again, &again_ns, &dropped);
-    if (rc == -ENOSPC) UnsyncedPutBack(tag, opened_ns);
-    if (rc != 0) return rc;
-    lost_node = lost_again;
-    liveness_ns = std::max(liveness_ns, again_ns);
+    // An open verdict of the first answer may be withdrawn by now (#1764).
+    const clio::run::u64 first_ns = v.open ? 0 : v.liveness_ns;
+    rc = SyncTagDurable(tag, &v.lost_node, &v.liveness_ns, &v.dropped,
+                        &v.open);
+    v.liveness_ns = std::max(v.liveness_ns, first_ns);
   }
+  if (rc == 0 && unsynced) rc = AwaitVerdicts(tag, opened_ns, &v);
+  if (rc == -ENOSPC && unsynced) UnsyncedPutBack(tag, opened_ns);
+  if (rc != 0) return rc;
+  const bool lost_node = v.lost_node;
+  const clio::run::u64 liveness_ns = v.liveness_ns;
   // Whatever the window says: these bytes were acknowledged and are gone.
-  const bool newly_dropped = DropsTake(tag, dropped);
+  const bool newly_dropped = DropsTake(tag, v.dropped);
   // The live containers synced. A container whose node is down answers with
   // the lost-node code; once the cluster declares the node dead the sync
   // routes around it and succeeds. Either way, bytes written since the last
