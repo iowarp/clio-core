@@ -147,7 +147,8 @@ clio::run::TaskResume Runtime::SizeToMirror(const TagId &tag,
     auto st = cte->AsyncGetBlobSize(tag, name, clio::run::PoolQuery::Local(),
                                     0);
     CLIO_CO_AWAIT(st);
-    *ok = st->GetReturnCode() == 0 || st->GetReturnCode() == kBlobNotFoundRc;
+    *ok = st->GetReturnCode() == 0 ||
+          clio::cte::core::IsBlobAbsentRc(st->GetReturnCode());
     if (st->GetReturnCode() != 0) CLIO_CO_RETURN;
     *size = st->size_;
     lost = st->lost_bytes_;
