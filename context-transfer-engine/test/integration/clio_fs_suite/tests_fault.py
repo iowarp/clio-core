@@ -20,7 +20,7 @@ import threading
 import time
 
 from cluster import REMOTE_COPIES, parallel, sh
-from placement import page_owner
+from placement import blob_hash, page_owner, tag_of_ino
 from suite import TestUnsupported, test
 from tests_dist import _tags_match, check_records, runs_to_set
 
@@ -4985,9 +4985,12 @@ def _dirs_homed_on(ctx, node, want, prefix):
   return ctx.check(False, f'no {want} directories homed on node{node}')
 
 
-def _touch_many(ctx, i, want, d, tag, count):
-  """Create d/<tag>_1 .. _<count> on node i and add them to want[d]."""
-  r = ctx.ok(i, 'sh', cmd=f'touch {d}/{tag}_{{1..{count}}}', timeout=120)
+def _touch_many(ctx, i, want, d, tag, count, fsync=False):
+  """Create d/<tag>_1 .. _<count> on node i and add them to want[d].
+  fsync: the files and the directory, before returning."""
+  names = f'{d}/{tag}_{{1..{count}}}'
+  r = ctx.ok(i, 'sh', cmd=f'touch {names}' +
+             (f' && sync {names} {d}' if fsync else ''), timeout=120)
   ctx.check(r['rc'] == 0, f'node{i}: creating {tag}_* failed: {r["err"]}')
   want[d] |= {f'{tag}_{x}' for x in range(1, count + 1)}
 
@@ -4998,8 +5001,9 @@ def _check_listed(ctx, want, when):
     for d, names in want.items():
       have = set(ctx.ok(i, 'listdir', path=d))
       ctx.check(have == names,
-                f'{when}, node{i}: {d} misses {sorted(names - have)[:5]} '
-                f'({len(names - have)}) and has {len(have - names)} extra')
+                f'{when}, node{i}: {d} misses {len(names - have)}: '
+                f'{sorted(names - have)[:50]}; and has {len(have - names)} '
+                f'extra: {sorted(have - names)[:50]}')
 
 
 @test('split_waits_for_returning_home', 'fault', min_nodes=4,
@@ -5022,6 +5026,41 @@ def t_split_waits_for_returning_home(ctx):
 
   _standin_race(ctx, 'split', setup, held,
                 lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
+                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
+                lambda d, when: _check_listed(ctx, want, when))
+
+
+@test('late_split_after_return', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_late_split_after_return(ctx):
+  """A stand-in splits a directory block, and the new half is still on its way
+  to that half's own home when the block's home comes back, splits the block
+  itself and takes new names, fsynced ones too, and removes old ones. The late
+  half must not replace the newer one: names would be gone, and removed ones
+  back (#1768)."""
+  n, want = len(ctx.hosts), {}
+  victim, standin = n - 1, 0
+
+  def setup():
+    # The new half (block 1) lives on neither of the two.
+    dirs = [d for d in _dirs_homed_on(ctx, victim, 12, 'ls')
+            if blob_hash(*tag_of_ino(ctx.ok(0, 'stat', path=d)['ino']),
+                         'd.1') % n not in (victim, standin)]
+    ctx.check(dirs, 'no directory whose second block is on a third node')
+    want[dirs[0]] = {'probe'}
+    # One more splits it (dir_split_entries 1024).
+    _touch_many(ctx, 0, want, dirs[0], 'old', 1023)
+    return dirs[0]
+
+  def at_home(d):
+    _touch_many(ctx, 2, want, d, 'home', 40)
+    _touch_many(ctx, 2, want, d, 'synced', 40, fsync=True)
+    gone = [f'old_{x}' for x in range(1, 41)]
+    ctx.ok(2, 'sh', cmd=f'cd {d} && rm {" ".join(gone)}', timeout=120)
+    want[d] -= set(gone)
+
+  _standin_race(ctx, 'install', setup,
+                lambda d: _touch_many(ctx, 1, want, d, 'splits', 1), at_home,
                 lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
                 lambda d, when: _check_listed(ctx, want, when))
 

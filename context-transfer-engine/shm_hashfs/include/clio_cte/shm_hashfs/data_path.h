@@ -152,6 +152,18 @@ class DataPath {
   int ReadViaTask(u64 id, u64 off, size_t size, char *dst);
 
   /**
+   * Write through the hash_fs Write task, after publishing what this process
+   * wrote.
+   * @param id the file's packed id
+   * @param off file offset
+   * @param size byte count, within one page
+   * @param data source bytes
+   * @return 0 or an errno; EHOSTDOWN if the page may only be on a node that is
+   *         down and this write needs what is in it
+   */
+  int WriteViaTask(u64 id, u64 off, size_t size, const char *data);
+
+  /**
    * Note a successful write of [off, end).
    * @param id the file's packed id
    * @param end offset past the last byte written

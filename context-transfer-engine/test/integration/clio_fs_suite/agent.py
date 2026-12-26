@@ -89,6 +89,8 @@ def _install_fsync_on_close():
   os.close = close
 
 
+_plain_close = os.close  # what a program calls: no fsync before it
+
 if os.environ.get('CLIO_SUITE_FSYNC_ON_CLOSE') == '1':
   _install_fsync_on_close()
 
@@ -191,8 +193,9 @@ class Agent:
     self.fds[h] = fd
     return h
 
-  def op_close(self, h):
-    os.close(self.fds.pop(h))
+  def op_close(self, h, plain=False):
+    """Close handle h; plain: without the fsync of _install_fsync_on_close."""
+    (_plain_close if plain else os.close)(self.fds.pop(h))
     return True
 
   def op_fpwrite(self, h, off, length, seed):
