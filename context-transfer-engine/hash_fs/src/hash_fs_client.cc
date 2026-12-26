@@ -420,6 +420,9 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
     ReportedFailures().Add(tag, id);
   }
   if (rc == clio::cte::core::kSyncNoSpaceRc) return -ENOSPC;
+  // Written bytes were dropped: the page they belong in may be on a node that
+  // is down only. A later write can succeed, so this isn't kept like an EIO.
+  if (rc == clio::cte::core::kDataAwayRc) return -EHOSTDOWN;
   if (rc != 0 && !clio::cte::core::IsNodeLostRc(rc)) {
     HLOG(kError, "fsync of tag {}.{} failed (rc {}); reporting EIO",
          tag.major_, tag.minor_,
