@@ -23,7 +23,7 @@ import time
 from agent import pattern
 from cluster import parallel, sh
 from placement import MiB, copy_holders, page_owner
-from suite import TestUnsupported, test
+from suite import TestUnsupported, redeploy, test
 from tests_fault import OP_DEADLINE, fs_dir_owner
 
 SIZE = 16 * MiB
@@ -1021,7 +1021,21 @@ def t_handback_constant_writes(ctx):
   """A running write of a blob holds back hand-backs of it (#1592). The owner
   writes a part of one page all the time, four writes at once, from before
   its stand-in changes the file until long after the split: what it is owed
-  must be settled while they go on, for that page as for the others."""
+  must be settled while they go on, for that page as for the others. The
+  runtime says so in a line of level "info", which the suite's level hides, so
+  the volume is started anew with that level."""
+  cl = ctx.cl
+  cl.extra_env['CTP_LOG_LEVEL'] = 'info'
+  try:
+    ctx.check(redeploy(cl, ctx.note), 'the cluster with log level info')
+    ctx.ok(0, 'makedirs', path=ctx.dir)
+    _settled_during_writes(ctx)
+  finally:
+    cl.extra_env.pop('CTP_LOG_LEVEL', None)
+
+
+def _settled_during_writes(ctx):
+  """The rest of t_handback_constant_writes, at log level info."""
   cl, n, size = ctx.cl, len(ctx.hosts), 2 * SIZE
   path, tag, v, mine = _owned_pages(ctx, 'hc', size, 70)
   vh, out = ctx.hosts[v], {}
