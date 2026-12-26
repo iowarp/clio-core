@@ -1012,6 +1012,13 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** A hand-back push the owner cannot take now: an operation replacing the
    *  blob is running. Not applied; stays in the stand-in's log. */
   static constexpr clio::run::u32 kHandoffBusyRc = 7742;
+  /** A hand-back landed that no round's end drops from the caches above. */
+  std::atomic<bool> late_landed_{false};
+  std::atomic<clio::run::u64> late_dropped_ms_{0};  ///< last drop for those
+  /** Drop what the caches above hold, once for all hand-backs that landed
+   *  late, and at most every 100 ms: a drop costs the whole clean cache. The
+   *  sweep calls this too, for those that landed since the last one. */
+  void DropForLateHandbacks();
   /**
    * Test hook CLIO_TEST_LATE_PUSH_FILE: while that file names `op`, hold a
    * hand-back as if it were still on its way here.

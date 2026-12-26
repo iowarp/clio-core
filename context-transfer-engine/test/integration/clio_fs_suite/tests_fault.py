@@ -5117,3 +5117,59 @@ def t_truncate_waits_for_returning_home(ctx):
                            f'have the wrong size or content: {wrong[:4]}')
 
   _standin_race(ctx, 'size', setup, held, look, lambda _: None, check)
+
+
+@test('late_handback_is_seen', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=900, needs_replication=True)
+def t_late_handback_is_seen(ctx):
+  """Files are changed in place while the owner of their page is down. It
+  returns while the node that took the changes is down, and the files are read.
+  Once that node is back too, every node must read the changes: the owner had
+  them on its disk, and served what its caches held from before (#1801)."""
+  owner, standin, writer = 0, 1, 2
+  size, cl = 65536, ctx.cl
+  ctx.ok(writer, 'makedirs', path=ctx.dir)
+  files = []
+  for k in range(300):
+    p = ctx.p(f'f{k}')
+    ctx.ok(writer, 'write_file', path=p, size=size, seed=1, fsync=True)
+    ino = ctx.ok(writer, 'stat', path=p)['ino']
+    if page_owner(ino, 0, len(ctx.hosts)) == owner:
+      files.append(p)
+    if len(files) == 8:
+      break
+  ctx.check(files, f'no page is owned by node{owner}')
+
+  def start(i):
+    h = ctx.hosts[i]
+    cl.start_runtime(h)
+    ctx.check(cl.runtime_up(h) is True, f'node{i}: runtime did not start')
+    ctx.check(cl.mount(h, timeout=300) is True, f'node{i}: no mount')
+    cl.agents.pop(h, None)
+
+  def kill(i):
+    cl.kill_fuse(ctx.hosts[i])
+    cl.kill_runtime(ctx.hosts[i])
+  kill(owner)
+  time.sleep(40)
+  for p in files:
+    h = ctx.ok(writer, 'open', path=p, flags='rw')
+    ctx.ok(writer, 'fpwrite', h=h, off=0, length=size, seed=2)
+    ctx.ok(writer, 'fsync', h=h)
+    ctx.ok(writer, 'close', h=h)
+  kill(standin)
+  time.sleep(5)
+  start(owner)
+  time.sleep(30)  # it stops waiting for the other's list
+  for i in (owner, writer):
+    for p in files:
+      ctx.call(i, 'verify_file', path=p, size=size, seed=2)  # may fail
+  start(standin)
+  old, end = [True], time.time() + 60
+  while old and time.time() < end:
+    time.sleep(3)
+    old = [(i, p) for i in range(len(ctx.hosts)) for p in files
+           if not ctx.call(i, 'verify_file', path=p, size=size,
+                           seed=2).get('ok')]
+  ctx.check(not old, f'{len(old)} reads without the fsynced change a minute '
+                     f'after all nodes are back: (node, file) {old[:4]}')
