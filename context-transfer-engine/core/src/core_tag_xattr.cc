@@ -161,7 +161,22 @@ void Runtime::LogTagXattr(TxnType type, const TagId &tag_id,
 
 void Runtime::EraseTagXattrs(const TagId &tag_id) {
   std::lock_guard<std::mutex> g(tag_xattr_mu_);
-  tag_xattrs_.erase(PackTag(tag_id));
+  auto it = tag_xattrs_.find(PackTag(tag_id));
+  if (it == tag_xattrs_.end()) return;
+  auto mark = it->second.find(kTagGoneKey);
+  if (mark == it->second.end()) {
+    tag_xattrs_.erase(it);
+    return;
+  }
+  const std::string value = mark->second;
+  it->second.clear();
+  it->second[kTagGoneKey] = value;
+}
+
+bool Runtime::IsTagGone(const TagId &tag_id) {
+  std::lock_guard<std::mutex> g(tag_xattr_mu_);
+  auto it = tag_xattrs_.find(PackTag(tag_id));
+  return it != tag_xattrs_.end() && it->second.count(kTagGoneKey) != 0;
 }
 
 bool Runtime::HasTagXattrs(const TagId &tag_id) {

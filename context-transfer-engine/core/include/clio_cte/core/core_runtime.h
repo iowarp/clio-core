@@ -1235,7 +1235,7 @@ private:
                    const std::string &value);
   /**
    * Drop a tag's whole xattr section from memory (DelTag; the kDelTag
-   * record does the same on replay).
+   * record does the same on replay). Only kTagGoneKey stays.
    * @param tag_id the deleted tag
    */
   void EraseTagXattrs(const TagId &tag_id);
@@ -1245,6 +1245,12 @@ private:
    * @return true if at least one key is set
    */
   bool HasTagXattrs(const TagId &tag_id);
+  /**
+   * Whether a tag's blobs were marked as deleted (kTagGoneKey).
+   * @param tag_id the tag
+   * @return true if the mark is set on this container
+   */
+  bool IsTagGone(const TagId &tag_id);
   /**
    * Write every xattr section to a FlushMetadata snapshot, one
    * kSnapTagXattrEntry record per tag. Sections are copied a batch at a time
@@ -2392,12 +2398,13 @@ private:
    * or alive to be asked -- and kBlobOwnerDownRc when the owner's node is
    * down and this container only stands in for it: it holds no copy (the
    * successor that holds the copies is down too), so the blob may well
-   * exist, and a reader must not treat the miss as an absence.
+   * exist, and a reader must not treat the miss as an absence. For a tag marked
+   * with kTagGoneKey, kBlobGoneRc takes the place of 1 (#1766).
    * @param tag_id the blob's tag
    * @param blob_name its name
    * @param stand_in_read the router sent the read here as the owner's
    *        stand-in (Context::kStandInRead)
-   * @return 1 or kBlobOwnerDownRc
+   * @return 1, kBlobOwnerDownRc or kBlobGoneRc
    */
   clio::run::u32 NotFoundRc(const TagId &tag_id, const std::string &blob_name,
                             bool stand_in_read = false);

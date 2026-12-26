@@ -280,6 +280,33 @@ TEST_CASE("TagXattr - deleting the tag drops its section", "[cte][tag_xattr]") {
   REQUIRE_FALSE(Get(tag, "x", &v));
 }
 
+TEST_CASE("TagXattr - the mark of a deleted tag stays", "[cte][tag_xattr]") {
+  Fixture();
+  auto *cte = CLIO_CTE_CLIENT;
+  auto t = cte->AsyncGetOrCreateTag("tag_xattr_gone");
+  t.Wait();
+  REQUIRE(t->GetReturnCode() == 0);
+  const TagId tag = t->tag_id_;
+  auto size_rc = [&] {
+    auto s = cte->AsyncGetBlobSize(tag, "0");
+    s.Wait();
+    return static_cast<clio::run::u32>(s->GetReturnCode());
+  };
+  REQUIRE(size_rc() == 1);  // no such blob
+  REQUIRE(Set(tag, "x", "1") == 0);
+  REQUIRE(Set(tag, clio::cte::core::kTagGoneKey, "birth") == 0);
+  auto d = cte->AsyncDelTag(tag);
+  d.Wait();
+  REQUIRE(d->GetReturnCode() == 0);
+  std::string v;
+  REQUIRE_FALSE(Get(tag, "x", &v));
+  REQUIRE(Get(tag, clio::cte::core::kTagGoneKey, &v));
+  REQUIRE(v == "birth");
+  REQUIRE(size_rc() == clio::cte::core::kBlobGoneRc);
+  REQUIRE(Del(tag, clio::cte::core::kTagGoneKey) == 0);
+  REQUIRE(size_rc() == 1);
+}
+
 namespace {
 /** Get or create a tag by name; returns its id. */
 TagId Tag(const std::string &name) {
