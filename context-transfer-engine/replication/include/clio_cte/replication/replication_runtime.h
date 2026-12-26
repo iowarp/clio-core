@@ -1278,6 +1278,9 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::cte::core::SharedClient self_client_;
   /** Open the handoff log; on a restart, replay it into handoff_. */
   void OpenHandoffLog();
+  /** If the config names no handoff_log_path, keep the lists next to the
+   *  metadata log of the pool below. Warn if that one has none either. */
+  clio::run::TaskResume DefaultLogPath();
   /** Take in one record of it (handoff_mu_ held). */
   void ReplayHandoffLocked(clio::run::u32 type, const std::string &p);
   /**

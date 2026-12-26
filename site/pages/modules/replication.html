@@ -122,9 +122,15 @@ owner returns.</p>
   is dropped rather than migrated.</dd>
   <dt>handoff_log_path</dt>
   <dd>Base path of a per-container log of changes made on behalf of a
-  dead owner, suffixed with the container id. Default empty: in memory
-  only, so a restart of the stand-in before the owner returns loses the
-  hand-back list.</dd>
+  dead owner, suffixed with the container id. Default: next to the core pool's
+  metadata log (<code>&lt;metadata_log_path&gt;.handoff_&lt;pool
+  id&gt;</code>). If that pool has no <code>metadata_log_path</code>, the list
+  is in memory only: a restart of the stand-in before the owner returns loses
+  it, and the log warns about that at the start. <code>none</code> keeps the
+  list in memory on purpose. A node that ran without these lists starts them
+  empty at its next start and says in its log that copies on other nodes may be
+  outdated from any earlier outage followed by a restart. So upgrade while all
+  nodes are up.</dd>
   <dt>stand_in_needs_mark</dt>
   <dd>Default <code>true</code>, effective with three or more nodes: a node
   changes blobs of one that is down only once a third node has noted that on
@@ -296,7 +302,8 @@ it.</p>
   <li>Node-level failover depends on the core's conservative failure
   detector. Operations on a dead owner's blobs fail until the node is
   marked dead, which takes about 30 seconds.</li>
-  <li>Without <code>handoff_log_path</code>, a stand-in that restarts
+  <li>Without <code>handoff_log_path</code> and without a
+  <code>metadata_log_path</code> of the core pool, a stand-in that restarts
   before the owner returns forgets what it must hand back.</li>
   <li>Re-caching a primary from a replica and populating node-local copies
   are best-effort. A failed chunk leaves a prefix or abandons the copy and

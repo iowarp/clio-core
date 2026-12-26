@@ -87,6 +87,33 @@ std::string Encode(clio::run::u32 owner, const EntryT &e) {
 
 }  // namespace
 
+clio::run::TaskResume Runtime::DefaultLogPath() {
+  CLIO_TASK_BODY_BEGIN
+  if (config_.handoff_log_path_ == "none") {
+    config_.handoff_log_path_.clear();
+    HLOG(kWarning, "replication: handoff_log_path is \"none\": this node "
+         "forgets in a restart which changes other nodes missed");
+    CLIO_CO_RETURN;
+  }
+  if (!config_.handoff_log_path_.empty()) CLIO_CO_RETURN;
+  auto m = GetCoreClient()->AsyncMonitor(clio::run::PoolQuery::Local(),
+                                         "metadata_log_path");
+  CLIO_CO_AWAIT(m);
+  std::string base;
+  for (const auto &r : m->results_) base = r.second;
+  if (m->GetReturnCode() == 0 && !base.empty()) {
+    config_.handoff_log_path_ = base + ".handoff_" + pool_id_.ToString();
+    HLOG(kInfo, "replication: handoff_log_path is not set, using {}",
+         config_.handoff_log_path_);
+    CLIO_CO_RETURN;
+  }
+  HLOG(kWarning, "replication: handoff_log_path is not set and the pool below "
+       "has no metadata_log_path. If this node restarts while another one is "
+       "down, the other one never gets the changes made here in its place");
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 void Runtime::OpenHandoffLog() {
   const clio::run::u64 wall_ms = clio::cte::core::GetWallTimeNs() / 1000000;
   std::lock_guard<std::mutex> g(handoff_mu_);
@@ -98,8 +125,9 @@ void Runtime::OpenHandoffLog() {
       config_.handoff_log_path_ + "." + std::to_string(container_id_);
   if (!handoff_log_.Open(path, /*discard=*/!is_restart_)) {
     change_ids_.Start(container_id_, 0, wall_ms);
-    HLOG(kError, "replication: cannot open handoff log {}; failover changes "
-         "will not survive a restart of this node", path);
+    HLOG(kError, "replication: cannot open handoff log {}. If this node "
+         "restarts while another one is down, the other one never gets the "
+         "changes made here in its place", path);
     return;
   }
   clio::run::u64 last_boot = 0;

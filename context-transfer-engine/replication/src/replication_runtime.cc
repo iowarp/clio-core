@@ -53,6 +53,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   // in (#1130), not only with remote copies: with replication_factor 1 the
   // stand-in holds the only copy of what was written during an outage.
   if (NumContainers() > 1) {
+    CLIO_CO_AWAIT(DefaultLogPath());
     OpenHandoffLog();
     OpenOwnerLog();
     clio::run::u32 store_rc = 0;

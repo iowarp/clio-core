@@ -5044,6 +5044,59 @@ def t_truncate_waits_for_returning_home(ctx):
   _standin_race(ctx, 'size', setup, held, look, lambda _: None, check)
 
 
+@test('standin_restart_keeps_changes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=900, needs_replication=True)
+def t_standin_restart_keeps_changes(ctx):
+  """Files are changed while the owner of their page is down, and the node that
+  takes the changes restarts before the owner is back. With the default
+  configuration it still hands them back: no handoff_log_path is set, so the
+  list is next to the core's metadata log (#1801)."""
+  owner, standin, writer = 0, 1, 2
+  size, cl = 65536, ctx.cl
+  ctx.ok(writer, 'makedirs', path=ctx.dir)
+  files = []
+  for k in range(300):
+    p = ctx.p(f'f{k}')
+    ctx.ok(writer, 'write_file', path=p, size=size, seed=1, fsync=True)
+    ino = ctx.ok(writer, 'stat', path=p)['ino']
+    if page_owner(ino, 0, len(ctx.hosts)) == owner:
+      files.append(p)
+    if len(files) == 8:
+      break
+  ctx.check(files, f'no page is owned by node{owner}')
+
+  def kill(i):
+    cl.kill_fuse(ctx.hosts[i])
+    cl.kill_runtime(ctx.hosts[i])
+
+  def start(i):
+    h = ctx.hosts[i]
+    cl.start_runtime(h)
+    ctx.check(cl.runtime_up(h) is True, f'node{i}: runtime did not start')
+    ctx.check(cl.mount(h, timeout=300) is True, f'node{i}: no mount')
+    cl.agents.pop(h, None)
+  kill(owner)
+  time.sleep(40)
+  for p in files:
+    h = ctx.ok(writer, 'open', path=p, flags='rw')
+    ctx.ok(writer, 'fpwrite', h=h, off=0, length=size, seed=2)
+    ctx.ok(writer, 'fsync', h=h)
+    ctx.ok(writer, 'close', h=h)
+  kill(standin)
+  time.sleep(5)
+  start(standin)
+  time.sleep(10)
+  start(owner)
+  old, end = [True], time.time() + 60
+  while old and time.time() < end:
+    time.sleep(3)
+    old = [(i, p) for i in range(len(ctx.hosts)) for p in files
+           if not ctx.call(i, 'verify_file', path=p, size=size,
+                           seed=2).get('ok')]
+  ctx.check(not old, f'{len(old)} reads without the fsynced change a minute '
+                     f'after all nodes are back: (node, file) {old[:4]}')
+
+
 @test('late_handback_is_seen', 'fault', min_nodes=3, redeploy_after=True,
       timeout=900, needs_replication=True)
 def t_late_handback_is_seen(ctx):

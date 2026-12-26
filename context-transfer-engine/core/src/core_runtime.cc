@@ -13284,6 +13284,10 @@ clio::run::TaskResume Runtime::Monitor(clio::run::shared_ptr<MonitorTask> &task)
     pk.pack("num_blobs");
     pk.pack(static_cast<clio::run::u64>(tag_blob_name_to_info_.size()));
     task->results_[container_id_] = std::string(sbuf.data(), sbuf.size());
+  } else if (task->query_ == "metadata_log_path") {
+    // Lets a pool above keep its own lists next to the metadata they are
+    // about (the replication pool). Empty: this pool keeps none.
+    task->results_[container_id_] = config_.performance_.metadata_log_path_;
   }
   task->SetReturnCode(0);
   CLIO_CO_RETURN;

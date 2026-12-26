@@ -265,7 +265,8 @@ clio::run::Future<StandInMarkTask> Runtime::SendMark(
 }
 
 clio::run::u64 Runtime::MarkStore() {
-  return config_.handoff_log_path_.empty() ? NextChangeId().boot_ : store_id_;
+  std::lock_guard<std::mutex> g(handoff_mu_);
+  return handoff_log_.IsOpen() ? store_id_ : change_ids_.Next().boot_;
 }
 
 ChangeId Runtime::NextChangeId() {
