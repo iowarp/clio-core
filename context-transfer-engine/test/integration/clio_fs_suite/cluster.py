@@ -263,6 +263,9 @@ class Cluster:
         # late (delay_reconcile()).
         'CLIO_TEST_RECONCILE_DELAY_FILE':
             f'{self.local_root}/test_reconcile_delay',
+        # Test-only: marks of deleted files that fit no file
+        # (mark_other_birth()).
+        'CLIO_TEST_GONE_BIRTH_FILE': f'{self.local_root}/test_gone_birth',
         'CLIO_TEST_FLUSH_FAIL_FILE': f'{self.local_root}/test_flush_fail',
         # Test-only hold of creates half done at the home (hold_creates()).
         'CLIO_TEST_CREATE_HOLD_FILE': f'{self.local_root}/test_create_hold',
@@ -935,6 +938,12 @@ compose:
     what it serves as a stand-in goes stale between any two uses (test hook
     CLIO_TEST_PEER_LOSS_FILE)."""
     f = f'{self.local_root}/test_peer_loss'
+    sh(host, f'touch {f}' if on else f'rm -f {f}')
+
+  def mark_other_birth(self, host, on):
+    """While on, `host` marks the files deleted in an outage as if their ids
+    belonged to other files by now (test hook CLIO_TEST_GONE_BIRTH_FILE)."""
+    f = f'{self.local_root}/test_gone_birth'
     sh(host, f'touch {f}' if on else f'rm -f {f}')
 
   def delay_reconcile(self, host, ms):

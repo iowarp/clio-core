@@ -2310,6 +2310,34 @@ double IpcManager::ProbeSilenceSec() {
   return v;
 }
 
+double IpcManager::ReturnWaitSec() {
+  static const double v = [] {
+    const char *e = std::getenv("CLIO_RETURN_WAIT_S");
+    return e != nullptr && *e != '\0' ? std::max(0.0, std::strtod(e, nullptr))
+                                      : 5.0;
+  }();
+  return v;
+}
+
+double IpcManager::DeadForSec(u64 node_id) const {
+  if (IsAlive(node_id)) return 0.0;
+  for (const DeadNodeEntry &e : GetDeadNodes()) {
+    if (e.node_id != node_id) continue;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                         e.detected_at).count();
+  }
+  return 0.0;
+}
+
+bool IpcManager::ComingBack(u64 node_id) const {
+  if (node_id >= kHeardSlots) return false;
+  const u64 at = handed_back_ns_[node_id].load(std::memory_order_acquire);
+  if (at == 0) return false;
+  const u64 now = static_cast<u64>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  return now < at || (now - at) / 1e9 < ReturnWaitSec();
+}
+
 /** Controls of the #1592 tests, CLIO_TEST_PEER_LEASE: "off": assume no peer
  *  ever gives this node up; "pings": an answered ping alone proves it. */
 static std::string TestPeerLease() {
@@ -2495,8 +2523,12 @@ void IpcManager::CountVotes(VoteState *st, u64 now) {
     const Right now_has = alive && heard ? Right::kRefused
                                          : st->votes.Decide(tally, had);
     const bool may = TakeoverVotes::Allows(now_has);
-    // Not a plain store: AllowStandIn may have come in between.
     const bool changes = may != TakeoverVotes::Allows(had);
+    if (changes && !may && !alive) {
+      // Before the right ends, so that nobody sees the node as out of reach.
+      handed_back_ns_[node].store(now, std::memory_order_release);
+    }
+    // Not a plain store: AllowStandIn may have come in between.
     if (may_stand_in_[node].compare_exchange_strong(had, now_has) &&
         changes && !alive) {
       // Votes that came after the verdict move what the node owned, like the
