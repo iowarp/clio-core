@@ -345,21 +345,22 @@ def _lose_power_after_commit(ctx):
       _blob_op(ctx, 1, tag, b, 'replace', 100, 2)
     for b in blobs[4:]:
       _blob_op(ctx, 1, tag, b, 'delete')
-    # More than 1 KB of log, or there is no snapshot.
-    more = [b for b in (f'more_log_{i}' for i in range(90))
-            if blob_hash(tag[0], tag[1], b) % len(ctx.hosts) == 1]
-    for b in more:
-      _blob_op(ctx, 1, tag, b, 'put', 100, 1)
+    done = float(sh(h, 'date +%s.%N')[1].split()[-1])
+    # The core writes a snapshot once its log has more than 1 KB again.
+    for i in range(900):
+      b = f'more_log_{i}'
+      if blob_hash(tag[0], tag[1], b) % len(ctx.hosts) == 1:
+        _blob_op(ctx, 1, tag, b, 'put', 100, 1)
+      # A second later: a round under way at `done` may lack the last change.
+      elif stat(f'{d}/cte_metadata_log.commit')[2] > done + 1:
+        return
+    ctx.check(False, 'no commit round after the changes')
 
   tag, blobs = _blobs_with_older_copy(ctx, 6, change)
-  time.sleep(25)
   listed = cl.copy_lists(h).get(1, {})
   ctx.check(listed.get('missed', 0) >= 6, f'the list lacks changes: {listed}')
   _stop_node(ctx, 1)
   now = {p: stat(p) for p in lists}
-  commit = stat(f'{d}/cte_metadata_log.commit')
-  ctx.check(commit[2] > now[lists[2]][2],
-            f'no commit round after the changes: {commit}, lists {now}')
   cuts = {}
   for p in lists:
     rc, out = sh(h, f'cat {p}.synced')
