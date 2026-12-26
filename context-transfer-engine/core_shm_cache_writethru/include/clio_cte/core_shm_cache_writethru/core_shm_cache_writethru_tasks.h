@@ -271,6 +271,23 @@ struct FlushLogTask : public clio::run::Task {
   }
 };
 
+/** Periodic checks that must never wait for a write to land (WatchPeers). */
+struct WatchPeersTask : public clio::run::Task {
+  WatchPeersTask() : clio::run::Task() {}
+  explicit WatchPeersTask(const clio::run::TaskId &task_id,
+                          const clio::run::PoolId &pool_id,
+                          const clio::run::PoolQuery &pool_query)
+      : clio::run::Task(task_id, pool_id, pool_query, Method::kWatchPeers) {}
+  void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other) {
+    Task::AggregateOut(other);
+  }
+  void Copy(const ctp::ipc::FullPtr<WatchPeersTask> &other) {
+    Task::Copy(other.template Cast<clio::run::Task>());
+  }
+  template <typename Ar> void SerializeIn(Ar &ar) { Task::SerializeIn(ar); }
+  template <typename Ar> void SerializeOut(Ar &ar) { Task::SerializeOut(ar); }
+};
+
 /** One blob key packed into an Invalidate/RegisterSharer list. */
 struct BlobKey {
   clio::run::u32 major_ = 0;
@@ -325,9 +342,7 @@ enum InvalidateMode : clio::run::u32 {
   kInvalidateDropAll = 5,
 };
 
-/** The change landed, but a node has not confirmed that it dropped its copies;
- *  the answering node goes on telling it. Not to be landed again. */
-static constexpr clio::run::u32 kDropOwedRc = 66;
+using clio::cte::core::kDropOwedRc;
 
 /**
  * Coherence message between cache containers: a home dropping other nodes'

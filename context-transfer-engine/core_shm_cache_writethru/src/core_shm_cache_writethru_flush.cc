@@ -534,7 +534,7 @@ clio::run::TaskResume Runtime::LandGroups(
       }
       std::map<clio::run::u32, std::vector<BlobKey>> holders =
           HomeApply(keys, container_id_);
-      CLIO_CO_AWAIT(SendInvalidations(std::move(holders), &told));
+      CLIO_CO_AWAIT(SendHomeDrops(std::move(holders), &told));
     }
     for (const FlushRecord &fr : recs) {
       // Some node may go on serving the old bytes: the next sync says so.
@@ -738,6 +738,33 @@ void Runtime::SyncDeadHomes() {
   view_.SetDeadHomes(n, dead);
 }
 
+clio::run::TaskResume Runtime::WatchPeers(
+    clio::run::shared_ptr<WatchPeersTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  ResendOwed();
+  if (view_.Ready()) {
+    SyncDeadHomes();
+    // A peer held this node dead (rejoin notice): invalidations meant for
+    // it were lost and writes went through stand-in homes meanwhile, so
+    // nothing cached here can be trusted (clio_fs_suite
+    // cache_holder_partitioned_misses_overwrite).
+    auto *ipc = CLIO_IPC;
+    const clio::run::u64 hd = ipc->CacheDropSeq();
+    if (hd != seen_held_dead_) {
+      if (seen_held_dead_ != kNoHeldDeadSeq) {
+        view_.InvalidateAll();
+        HLOG(kWarning, "core_shm_cache_writethru {}: a peer held this node "
+             "dead; dropped every cached copy (they may be stale)",
+             pool_id_.ToString());
+      }
+      seen_held_dead_ = hd;
+    }
+  }
+  task->SetReturnCode(0);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &task) {
   CLIO_TASK_BODY_BEGIN
   task->ranges_ = 0;
@@ -755,25 +782,7 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
       }
     }
   }
-  ResendOwed();
   if (view_.Ready()) {
-    SyncDeadHomes();
-    {
-      // A peer held this node dead (rejoin notice): invalidations meant for
-      // it were lost and writes went through stand-in homes meanwhile, so
-      // nothing cached here can be trusted (clio_fs_suite
-      // cache_holder_partitioned_misses_overwrite).
-      const clio::run::u64 hd = CLIO_IPC->CacheDropSeq();
-      if (hd != seen_held_dead_) {
-        if (seen_held_dead_ != kNoHeldDeadSeq) {
-          view_.InvalidateAll();
-          HLOG(kWarning, "core_shm_cache_writethru {}: a peer held this node "
-               "dead; dropped every cached copy (they may be stale)",
-               pool_id_.ToString());
-        }
-        seen_held_dead_ = hd;
-      }
-    }
     DrainToStage(/*force=*/true);  // ranges a dead producer never counted
     // Thread slots of dead clients retire (and free once drained), so
     // restarts never exhaust them.
@@ -899,6 +908,7 @@ std::map<clio::run::u32, std::vector<BlobKey>> Runtime::HomeApply(
   for (const BlobKey &k : keys) {
     const std::string sk = SharerKey(k.major_, k.minor_, k.name_);
     if (writer != container_id_) by_node[container_id_].push_back(k);
+    AddUnconfirmedLocked(sk, k, writer, &by_node);
     auto it = sharers_.find(sk);
     if (it != sharers_.end()) {
       bool foreign_writer = false;
@@ -942,12 +952,62 @@ std::map<clio::run::u32, std::vector<BlobKey>> Runtime::HomeApply(
     for (clio::run::u32 n : victim->second.nodes_) by_node[n].push_back(vk);
     sharers_.erase(victim);
   }
+  NoteUnconfirmedLocked(by_node);
   return by_node;
+}
+
+void Runtime::NoteUnconfirmedLocked(
+    const std::map<clio::run::u32, std::vector<BlobKey>> &by_node) {
+  for (const auto &e : by_node) {
+    if (e.first == container_id_) continue;
+    for (const BlobKey &k : e.second) {
+      ++unconfirmed_[SharerKey(k.major_, k.minor_, k.name_)][e.first];
+    }
+  }
+}
+
+void Runtime::AddUnconfirmedLocked(
+    const std::string &sk, const BlobKey &key, clio::run::u32 writer,
+    std::map<clio::run::u32, std::vector<BlobKey>> *by_node) const {
+  auto it = unconfirmed_.find(sk);
+  if (it == unconfirmed_.end()) return;
+  for (const auto &n : it->second) {
+    if (n.first != writer) (*by_node)[n.first].push_back(key);
+  }
+}
+
+clio::run::TaskResume Runtime::SendHomeDrops(
+    std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::map<clio::run::u32, std::vector<BlobKey>> sent = by_node;
+    CLIO_CO_AWAIT(SendInvalidations(std::move(by_node), ok));
+    std::lock_guard<std::mutex> lk(sharers_mtx_);
+    for (const auto &e : sent) {
+      if (e.first == container_id_) continue;
+      for (const BlobKey &k : e.second) {
+        auto it = unconfirmed_.find(SharerKey(k.major_, k.minor_, k.name_));
+        if (it == unconfirmed_.end()) continue;
+        auto n = it->second.find(e.first);
+        if (n != it->second.end() && --n->second == 0) it->second.erase(n);
+        if (it->second.empty()) unconfirmed_.erase(it);
+      }
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 bool Runtime::CopiesVoid(clio::run::u32 node) const {
   return !clio::cte::core::ContainerNodeAlive(pool_id_, node) &&
          clio::cte::core::MayStandInFor(pool_id_, node);
+}
+
+size_t Runtime::MaxOwedDrops() {
+  static const std::string test =
+      ctp::SystemInfo::Getenv("CLIO_TEST_SHM_OWED_DROPS");
+  if (test.empty()) return kMaxOwedDrops;
+  return static_cast<size_t>(std::strtoul(test.c_str(), nullptr, 10));
 }
 
 void Runtime::OweDrops(clio::run::u32 node, const std::vector<BlobKey> &keys,
@@ -969,7 +1029,9 @@ void Runtime::OweDrops(clio::run::u32 node, const std::vector<BlobKey> &keys,
   for (const BlobKey &k : keys) {
     if (o.all_) break;
     o.keys_.insert(OwedKey(mode, k.major_, k.minor_, k.name_));
-    if (o.keys_.size() > kMaxOwedDrops) {
+    if (o.keys_.size() > MaxOwedDrops()) {
+      HLOG(kWarning, "core_shm_cache_writethru: node {} owes too many drops; "
+           "it will be told to drop everything", node);
       o.all_ = true;
       o.keys_.clear();
     }
@@ -1171,7 +1233,7 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
     std::map<clio::run::u32, std::vector<BlobKey>> holders =
         HomeApply(keys, writer);
     bool told = true;
-    CLIO_CO_AWAIT(SendInvalidations(std::move(holders), &told));
+    CLIO_CO_AWAIT(SendHomeDrops(std::move(holders), &told));
     if (!told && task->GetReturnCode() == 0 && task->first_rc_ == 0) {
       task->SetReturnCode(kDropOwedRc);
     }
@@ -1198,7 +1260,8 @@ clio::run::TaskResume Runtime::Invalidate(
     const clio::run::u32 sender = task->sender_node_;
     std::map<clio::run::u32, std::vector<BlobKey>> fan;
     if (task->mode_ > kInvalidateDropAll ||
-        (task->mode_ == kInvalidateDrop && TestRefusesDrop())) {
+        (task->mode_ != kInvalidateRegister &&
+         task->mode_ != kInvalidateFanout && TestRefusesDrop())) {
       // From a newer build: "done" would be a lie, the sender relies on it.
       task->SetReturnCode(clio::cte::core::kSyncIoRc);
       CLIO_CO_RETURN;
@@ -1249,16 +1312,19 @@ clio::run::TaskResume Runtime::Invalidate(
         }
         // This home's copy is untracked: another container's write drops it.
         if (sender != container_id_) fan[container_id_].push_back(k);
+        AddUnconfirmedLocked(SharerKey(k.major_, k.minor_, k.name_), k, sender,
+                             &fan);
         if (it == sharers_.end()) continue;
         for (clio::run::u32 n : it->second.nodes_) {
           if (n != sender && n != container_id_) fan[n].push_back(k);
         }
         sharers_.erase(it);
       }
+      NoteUnconfirmedLocked(fan);
     }
     bool told = true;
     if (!fan.empty()) {
-      CLIO_CO_AWAIT(SendInvalidations(std::move(fan), &told));
+      CLIO_CO_AWAIT(SendHomeDrops(std::move(fan), &told));
     }
     task->SetReturnCode(told ? 0 : kDropOwedRc);
   }

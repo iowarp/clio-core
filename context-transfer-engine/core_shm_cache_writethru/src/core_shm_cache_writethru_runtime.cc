@@ -103,9 +103,14 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   }
   const bool opened = OpenSegment();
   FinishLocator(opened);
+  auto *ipc = CLIO_IPC;
+  auto watch = ipc->NewTask<WatchPeersTask>(clio::run::CreateTaskId(), pool_id_,
+                                            clio::run::PoolQuery::Local());
+  watch->SetPeriod(kWatchPeriodUs, clio::run::kMicro);
+  watch->SetFlags(TASK_PERIODIC);
+  ipc->Send(watch);
   if (opened) {
     // The log's only consumer: a periodic flusher on this container.
-    auto *ipc = CLIO_IPC;
     auto flush = ipc->NewTask<FlushLogTask>(clio::run::CreateTaskId(),
                                             pool_id_,
                                             clio::run::PoolQuery::Local());
@@ -329,6 +334,7 @@ clio::run::PoolQuery Runtime::ScheduleTask(
     case Method::kDelTag:
     case Method::kDelBlob:
     case Method::kFlushLog:
+    case Method::kWatchPeers:
       return clio::run::PoolQuery::Local();
     default:
       return CoreInterposer::ScheduleTask(task);
@@ -855,7 +861,11 @@ clio::run::TaskResume Runtime::InvalidateAfterForward(
       const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
       CLIO_CO_AWAIT(FanoutInvalidate(t, meta, &told));
     }
-    CLIO_CO_AWAIT(DropTagDataEverywhere(tag_wide, &told));
+    // A delete stands even if a node doesn't confirm, as in DelTag.
+    bool deleted_told = true;
+    CLIO_CO_AWAIT(DropTagDataEverywhere(
+        tag_wide,
+        method == core::Method::kMultiDelTag ? &deleted_told : &told));
     {
       std::vector<TagId> written;
       for (const BlobKey &k : blobs) written.push_back(TagId(k.major_, k.minor_));

@@ -148,10 +148,19 @@ class Runtime : public clio::cte::core::CoreInterposer {
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
   clio::run::TaskResume FlushLog(clio::run::shared_ptr<FlushLogTask> &task);
   /**
+   * Periodic, and never waits: publish which homes are down, drop every copy
+   * if a peer held this node dead, and tell nodes what they still owe. Apart
+   * from the flusher, which can wait long for a batch to land: until these
+   * ran, this node could serve old copies others count as dropped.
+   */
+  clio::run::TaskResume WatchPeers(
+      clio::run::shared_ptr<WatchPeersTask> &task);
+  static constexpr double kWatchPeriodUs = 1000.0;  ///< of WatchPeers
+  /**
    * Publish which homes are down to the segment on every liveness change
    * (View::SetDeadHomes): their blobs bypass the cache while down, and the
    * copies cached before are dropped, since no invalidation can reach this
-   * node through a down home. Runs at the top of every flusher tick.
+   * node through a down home. Runs in WatchPeers.
    */
   void SyncDeadHomes();
   /** LastLivenessChangeNs() when SyncDeadHomes last published. */
@@ -366,6 +375,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
         return stat;
       }
       case Method::kFlushLog:
+      case Method::kWatchPeers:
       case Method::kTagAttrs:
         stat.compute_ = 2;
         stat.wall_time_ = 5.0f;
@@ -434,7 +444,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::atomic<clio::run::u64> staged_total_{0};
   /** No HeldDeadSeq seen yet (the first tick only records it). */
   static constexpr clio::run::u64 kNoHeldDeadSeq = ~0ull;
-  /** CLIO_IPC->HeldDeadSeq() when FlushLog last looked (rejoin notices). */
+  /** CLIO_IPC->CacheDropSeq() when WatchPeers last looked (rejoin notices). */
   clio::run::u64 seen_held_dead_ = kNoHeldDeadSeq;
   /** Steady-clock ns of the last dead-thread-slot sweep. */
   clio::run::u64 slots_reaped_ns_ = 0;
@@ -600,6 +610,31 @@ class Runtime : public clio::cte::core::CoreInterposer {
   static constexpr double kDropRetryUs = 100000.0;
   /** Most single drops remembered per node; beyond, it drops everything. */
   static constexpr size_t kMaxOwedDrops = 4096;
+  /** @return kMaxOwedDrops, or what CLIO_TEST_SHM_OWED_DROPS says. */
+  static size_t MaxOwedDrops();
+  /**
+   * Home side: drops sent (or about to be) and not confirmed yet, by
+   * SharerKey and node, with how often. Such a node is off the sharer list
+   * already but may still serve the old copy: another change must ask it too.
+   * Guarded by sharers_mtx_.
+   */
+  std::map<std::string, std::map<clio::run::u32, clio::run::u32>> unconfirmed_;
+  /** Count these drops as unconfirmed (sharers_mtx_ held). */
+  void NoteUnconfirmedLocked(
+      const std::map<clio::run::u32, std::vector<BlobKey>> &by_node);
+  /** Add the nodes with an unconfirmed drop of `key` (SharerKey `sk`), except
+   *  the writer, to `by_node` (sharers_mtx_ held). */
+  void AddUnconfirmedLocked(
+      const std::string &sk, const BlobKey &key, clio::run::u32 writer,
+      std::map<clio::run::u32, std::vector<BlobKey>> *by_node) const;
+  /**
+   * SendInvalidations for drops counted by NoteUnconfirmedLocked, which are
+   * uncounted once it is done.
+   * @param by_node the blobs, by node
+   * @param ok OUT as for SendInvalidations
+   */
+  clio::run::TaskResume SendHomeDrops(
+      std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok);
   std::mutex owed_mtx_;  ///< guards owed_
   std::map<clio::run::u32, OwedDrops> owed_;  ///< by node
   /** Reader side: register as a sharer with the blob's home. */

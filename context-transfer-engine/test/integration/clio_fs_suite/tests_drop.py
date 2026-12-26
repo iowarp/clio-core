@@ -1,12 +1,13 @@
 """Pages a node caches while others can't reach their owner: every change made
 meanwhile must reach that node too, also if it misses nobody itself."""
 
+import threading
 import time
 
 from agent import pattern
 from placement import (blob_hash, page_owner, root_inode_home, root_tag,
                        tag_of_ino)
-from suite import test
+from suite import redeploy, test
 from tests_fault import (_await_log, _bring_back, _cut_off_and_heal,
                          _down_and_dead, _log_size, inode_home)
 
@@ -196,35 +197,30 @@ def t_writes_go_on_without_owner(ctx):
   ctx.check(back == right and end == right, f'afterwards: {back}, {end}')
 
 
-@test('refused_drop_is_an_error', 'fault', min_nodes=3, redeploy_after=True,
-      timeout=1200, needs_replication=True)
-def t_refused_drop_is_an_error(ctx):
+def _refused(ctx):
   """A node doesn't confirm that it dropped its copies of pages another one
-  overwrites. The writer must get an error, or everyone reads the new contents.
-  Afterwards all nodes must read the same, old or new, and the next write
-  works."""
+  overwrites, for a while. @return the files, as [(k, path)]"""
   n = len(ctx.hosts)
   owner, reader = _roles(ctx)
   writer = (owner + 1) % n
   files = _files_of(ctx, owner, reader, writer, 12)
   new = {p: k + 5000 for k, p in files}
+  # The first four once more: the node still has its old copies.
+  todo = [(p, k + 5000) for k, p in files]
+  todo += [(p, k + 5500) for k, p in files[:4]]
   ctx.cl.refuse_drops(ctx.hosts[reader], True)
-  silent, errs = [], []
+  silent, errs, secs = [], [], []
   try:
     time.sleep(1)
-    for k, p in files:
-      errs.append(_overwrite(ctx, writer, p, new[p]))
-      if not errs[-1] and _read_after(ctx, reader, p, new[p]) == 'old':
-        silent.append(p)
-    # The same pages once more: the node still has its old copies.
-    for k, p in files[:4]:
-      new[p] = k + 5500
-      errs.append(_overwrite(ctx, writer, p, new[p]))
-      if not errs[-1] and _read_after(ctx, reader, p, new[p]) == 'old':
+    for p, seed in todo:
+      new[p], t0 = seed, time.time()
+      errs.append(_overwrite(ctx, writer, p, seed))
+      secs.append(round(time.time() - t0, 1))
+      if not errs[-1] and _read_after(ctx, reader, p, seed) == 'old':
         silent.append(p)
   finally:
     ctx.cl.refuse_drops(ctx.hosts[reader], False)
-  ctx.note(f'writes: {_count(e or "ok" for e in errs)}')
+  ctx.note(f'writes: {_count(e or "ok" for e in errs)}, seconds: {secs}')
   time.sleep(30)
   same = _all_same(ctx, range(n), files, new)
   ctx.note(f'30 s after it drops them again, on all nodes: {same}')
@@ -234,8 +230,120 @@ def t_refused_drop_is_an_error(ctx):
   ctx.check(not silent, f'answered as done, but old at the other node: '
             f'{silent[:3]}')
   ctx.check(any(errs), 'no write got an error: the hook did nothing')
+  ctx.check(max(secs) < 60, f'a write waited {max(secs)} s')
+  ctx.check(max(secs[2:]) < 10, f'later writes waited again: {secs}')
   ctx.check(all(w not in same for w in ('differ', 'mixed', 'error')),
             f'the nodes do not agree: {same}')
   ctx.check(not any(again), f'the next write fails too: {again[:3]}')
   ctx.check(kinds == _count(['right'] * (n * len(files))),
             f'after the next write: {kinds}')
+  return files
+
+
+@test('refused_drop_is_an_error', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_refused_drop_is_an_error(ctx):
+  """A node doesn't confirm that it dropped its copies of pages another one
+  overwrites. The writer must get an error, or everyone reads the new contents;
+  only the first writes wait for it. Afterwards all nodes must read the same,
+  old or new, and the next write works."""
+  _refused(ctx)
+
+
+@test('refused_drops_beyond_the_list', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_refused_drops_beyond_the_list(ctx):
+  """As refused_drop_is_an_error, with more drops owed than are remembered one
+  by one: the node must then drop everything."""
+  ctx.cl.extra_env['CLIO_TEST_SHM_OWED_DROPS'] = '3'
+  try:
+    ctx.check(redeploy(ctx.cl, ctx.note), 'redeploy failed')
+    logs = [_log_size(ctx, h) for h in ctx.hosts]
+    _refused(ctx)
+    seen = [_await_log(ctx, h, 'owes too many drops', at, 1)
+            for h, at in zip(ctx.hosts, logs)]
+    ctx.check(any(seen), 'no node had too many drops to remember')
+  finally:
+    ctx.cl.extra_env.pop('CLIO_TEST_SHM_OWED_DROPS', None)
+
+
+@test('newer_write_survives_refused_drop', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_newer_write_survives_refused_drop(ctx):
+  """While one node's write waits for a third node to drop its copies, the
+  owner overwrites the same page. Its contents must stay: the first node must
+  not write its own again. And the owner's write must not be answered as done
+  while the third node still reads old contents."""
+  n = len(ctx.hosts)
+  owner, reader = _roles(ctx)
+  first = (owner + 1) % n
+  files = _files_of(ctx, owner, reader, first, 6)
+  ends, silent = [], []
+  ctx.cl.refuse_drops(ctx.hosts[reader], True)
+  try:
+    time.sleep(1)
+    for k, p in files[:1]:  # only the first change waits
+      t = threading.Thread(target=lambda: ends.append(
+          _overwrite(ctx, first, p, k + 5000)))
+      t.start()
+      time.sleep(5)
+      e = _overwrite(ctx, owner, p, k + 6000)
+      if not e and _read_after(ctx, reader, p, k + 6000) != 'right':
+        silent.append(p)
+      t.join()
+      ends.append(e)
+    for k, p in files[1:]:
+      ts = [threading.Thread(target=lambda i=i, s=s: ends.append(
+          _overwrite(ctx, i, p, s))) for i, s in ((first, k + 5000),
+                                                  (owner, k + 6000))]
+      ts[0].start()
+      time.sleep(0.5)
+      ts[1].start()
+      for t in ts:
+        t.join()
+  finally:
+    ctx.cl.refuse_drops(ctx.hosts[reader], False)
+  ctx.note(f'writes: {_count(e or "ok" for e in ends)}')
+  time.sleep(30)
+  k, p = files[0]
+  got = [_read_after(ctx, i, p, k + 6000) for i in range(n)]
+  same = _all_same(ctx, range(n), files, {p: k + 6000 for k, p in files})
+  ctx.note(f'afterwards, on all nodes: {same}; the first file: {got}')
+  ctx.check(any(ends), 'no write got an error: the hook did nothing')
+  ctx.check(not silent, 'the owner\'s write was answered as done, but the '
+            'third node read old contents')
+  ctx.check(set(got) == {'right'}, f'the newer write is gone: {got}')
+  ctx.check(all(w not in same for w in ('differ', 'mixed', 'error')),
+            f'the nodes do not agree: {same}')
+
+
+@test('old_copies_go_while_landing_waits', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_old_copies_go_while_landing_waits(ctx):
+  """A node whose own written batch doesn't land is cut off, and held dead,
+  while another one overwrites pages it caches. Once the link is back it must
+  not serve its old copies, although its batch still waits."""
+  n = len(ctx.hosts)
+  owner, reader = _roles(ctx)
+  writer = (owner + 1) % n
+  files = _files_of(ctx, owner, reader, writer, 12)
+  others = [i for i in range(n) if i != reader]
+  ctx.cl.hold_landing(ctx.hosts[reader], True)
+  h = ctx.ok(reader, 'open', path=f'{ctx.dir}/own', flags='rwc')
+  ctx.ok(reader, 'fpwrite', h=h, off=0, length=_SIZE, seed=1)
+  errs = []
+  try:
+    _cut_off_and_heal(ctx, reader, cuts=others, meanwhile=lambda: errs.extend(
+        _overwrite(ctx, writer, p, k + 5000) for k, p in files))
+    time.sleep(10)
+    held = _count(_read_after(ctx, reader, p, k + 5000) for k, p in files[:4])
+  finally:
+    ctx.cl.hold_landing(ctx.hosts[reader], False)
+  ctx.note(f'writes: {_count(e or "ok" for e in errs)}; read by the node '
+           f'while its batch waits: {held}')
+  time.sleep(20)
+  end = _count(_read_after(ctx, i, p, k + 5000)
+               for k, p in files for i in range(n))
+  ctx.check(not any(errs), f'a write past the cut-off node failed: {errs[:3]}')
+  ctx.check('old' not in held, f'it served its old copies: {held}')
+  ctx.check(end == _count(['right'] * (n * len(files))), f'afterwards: {end}')

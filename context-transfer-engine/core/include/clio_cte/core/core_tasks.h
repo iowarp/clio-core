@@ -1140,6 +1140,12 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  * a reader may act on (a directory block that is not there, a hole).
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
+/**
+ * The shm cache's: a change landed, but a node has not confirmed that it
+ * dropped its copies; the answering node goes on telling it. Not to be landed
+ * again. (64 and 65 are taken by changes not merged yet.)
+ */
+static constexpr clio::run::u32 kDropOwedRc = 66;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,
