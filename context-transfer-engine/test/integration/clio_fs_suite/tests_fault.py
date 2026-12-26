@@ -3313,14 +3313,32 @@ def t_nodes_started_a_minute_apart(ctx):
         round(time.time() - t0, 1)
 
 
+def _reads_of_open_files(ctx, via, handles):
+  """Read the files {k: handle} that node `via` opened before the outage (the
+  k-th has 64 bytes of seed k): they need no name, which may be lost as well.
+  @return {k: (what is wrong, '' if nothing; seconds)}"""
+  out = {}
+  for k, h in handles.items():
+    t0 = time.time()
+    r = ctx.call(via, 'fpread_verify', h=h, off=0, length=64, seed=k,
+                 timeout=OP_DEADLINE)
+    says = str(r.get('err')) if not r.get('ok') else \
+        f'wrong data: {r["ret"]}' if r['ret'] else ''
+    out[k] = (says[:90], time.time() - t0)
+  return out
+
+
 @test('emptied_while_node_down', 'fault', min_nodes=3, redeploy_after=True,
       timeout=2400, needs_replication=True)
 def t_emptied_while_node_down(ctx):
   """A node comes back with an empty store while another one is down. For
   every file that existed it may say what is wrong, but not that there is no
-  such file: a program would then create it again (#1602, #1606)."""
+  such file: a program would then create it again (#1602, #1606). Once the
+  failover had its time, it says so at once: where the only copy is lost too,
+  each access used to wait 15 s and then report an I/O error (#1761). The same
+  for the data of a file that is still open."""
   cl, n, home = ctx.cl, len(ctx.hosts), 1
-  gone = {}
+  gone, late, unread, zeros, stay = {}, [], 0, 0, 0
   for down in (i for i in range(n) if i != home):
     files = []
     for k in range(24):
@@ -3328,20 +3346,42 @@ def t_emptied_while_node_down(ctx):
       ctx.ok(k % n, 'makedirs', path=d)
       ctx.ok(k % n, 'write_file', path=f'{d}/f', size=64, seed=k, fsync=True)
       files.append(f'{d}/f')
+    via = next(i for i in range(n) if i not in (home, down))
+    handles = {k: ctx.ok(via, 'open', path=p) for k, p in enumerate(files)
+               if k % n != via}  # not those it wrote: it has their data
+    owner = {k: page_owner(ctx.ok(via, 'fstat', h=h)['ino'], 0, n)
+             for k, h in handles.items()}
     for i in (home, down):
       cl.kill_fuse(ctx.hosts[i])
       cl.kill_runtime(ctx.hosts[i])
     cl.wipe(ctx.hosts[home])
     cl.start_runtime(ctx.hosts[home])
     ctx.check(cl.runtime_up(ctx.hosts[home]) is True, 'runtime did not start')
-    via = next(i for i in range(n) if i not in (home, down))
     for when in ('at once', '30 s later'):
-      said = [str(r.get('err')) for r in (
-          ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE) for p in files)
-              if not r.get('ok')]
+      said, slowest = [], 0.0
+      for p in files:
+        t0 = time.time()
+        r = ctx.call(via, 'stat', path=p, timeout=OP_DEADLINE)
+        took = time.time() - t0
+        slowest = max(slowest, took)
+        if not r.get('ok'):
+          said.append(str(r.get('err')))
+          if when != 'at once' and (took > 5 or 'EHOSTDOWN' not in said[-1]):
+            late.append(f'node{down} down: {said[-1][:60]} in {took:.1f} s')
       ctx.note(f'node{down} down, {when}: {len(said)} of {len(files)} not '
-               f'readable, {sorted(set(said))}')
+               f'readable, {sorted(set(said))}, slowest {slowest:.1f} s')
       gone[f'node{down} down, {when}'] = sum('ENOENT' in e for e in said)
+      if when != 'at once':
+        got = _reads_of_open_files(ctx, via, handles)
+        for k, (says, took) in got.items():
+          if owner[k] == home and 'wrong data' in says:
+            zeros += 1  # its owner is up, but empty: #1765
+          elif says:
+            unread += 1
+            if took > 5 or 'EHOSTDOWN' not in says:
+              late.append(f'read of file {k}: {says} in {took:.1f} s')
+        ctx.note(f'node{down} down, open files whose data cannot be read: '
+                 f'{sorted((owner[k], v[0]) for k, v in got.items() if v[0])}')
       time.sleep(30 if when == 'at once' else 0)
     cl.start_runtime(ctx.hosts[down])
     ctx.check(cl.runtime_up(ctx.hosts[down]) is True, 'runtime did not start')
@@ -3350,9 +3390,21 @@ def t_emptied_while_node_down(ctx):
         cl.mount, [ctx.hosts[home], ctx.hosts[down]])), 'mount failed')
     for i in (home, down):
       cl.agents.pop(ctx.hosts[i], None)
-  ctx.metrics['no_such_file'] = str(gone)
+    for k, (says, _) in _reads_of_open_files(ctx, via, handles).items():
+      if owner[k] == home and 'wrong data' in says:
+        stay += 1  # zeros from a cache (#1765)
+      else:
+        ctx.check(not says, f'file {k} after both are back: {says}')
+    for h in handles.values():
+      ctx.call(via, 'close', h=h, timeout=OP_DEADLINE)
+  ctx.metrics.update(no_such_file=str(gone), data_not_readable=unread,
+                     read_as_zeros=zeros, still_zeros_after=stay)
+  ctx.check(unread > 0, 'every open file could be read: that part checked '
+                        'nothing')
   ctx.check(not any(gone.values()),
             f'existing files called missing: {gone}')
+  ctx.check(not late, f'{len(late)} accesses did not say at once that the host '
+                      f'is down: {late[:4]}')
 
 
 @test('neighbour_of_emptied_node_creates', 'fault', min_nodes=3,
@@ -4487,11 +4539,29 @@ def _recorded_views(ctx, i, path):
                              f"rm -f {path}")['out'].splitlines()
 
 
-def _names_at_return(ctx, rounds, hold=False):
+def _hear_late(ctx, slow, after):
+  """Nodes `slow` do not reach a returning node until the first of them says
+  that too few miss it to stand in for it. `after`: where that one's log was
+  before the return. Returns when the link was made whole."""
+  log = ctx.cl.log_path(ctx.hosts[slow[0]], 'runtime')
+  try:
+    # Not through the agent: it is busy with this node's creates.
+    sh(ctx.hosts[slow[0]], f'for k in $(seq 600); do tail -c +{after + 1} '
+       f"{log} | grep -q 'too few to take over' && break; sleep 0.1; done",
+       timeout=100)
+  finally:
+    healed = time.time()
+    parallel(lambda i: ctx.cl.heal(ctx.hosts[i]), slow)
+  return healed
+
+
+def _names_at_return(ctx, rounds, hold=False, late=False):
   """Kill a node, bring it back while the others make names (op_make_names),
   and look for the names. Leaves counts in the metrics.
   hold: changes that a stand-in is about to make wait until the node is back
-  (test hook). Returns the files that are gone 30 s later, and the failures.
+  (test hook).
+  late: two nodes hear the returning node later than the third (four nodes).
+  Returns the files that are gone 30 s later, and the failures.
   Every failure, and when each node saw the other go and return, is kept in
   <out>/<test>.json: a failure is explained by the views at that moment."""
   n = len(ctx.hosts)
@@ -4511,6 +4581,12 @@ def _names_at_return(ctx, rounds, hold=False):
                            rf'Node {victim} \(.*marked as DEAD', logs[i], 120),
                 f'node{i} never held node{victim} dead')
     marks = {}
+    # The victim's stand-in is among the late ones in every other round.
+    slow = ([others[1], others[2]] if r % 2 == 0 else
+            [others[0], others[2]]) if late else []
+    for i in slow:
+      sh(ctx.hosts[i], f'echo o{victim} > {ctx.cl.local_root}/test_partition')
+    heard = _log_size(ctx, ctx.hosts[slow[0]]) if late else 0
 
     def back(_, victim=victim, marks=marks):
       time.sleep(8 if hold else 3)
@@ -4522,22 +4598,32 @@ def _names_at_return(ctx, rounds, hold=False):
     make = lambda i, r=r: ctx.ok(i, 'make_names', dirs=dirs, tag=f'r{r}n{i}',
                                  secs=45, timeout=400)
     outs = parallel(lambda f: f[0](f[1]),
-                    [(make, i) for i in others] + [(back, 0)])
+                    [(make, i) for i in others] +
+                    ([(lambda a: _hear_late(ctx, *a),
+                       (slow, heard))] if late else []) +
+                    [(back, 0)])
     for i in others if hold else []:
       ctx.cl.hold_standin(ctx.hosts[i], None)
     for o in outs:
       if isinstance(o, Exception):
         raise o
-    total += sum(o[0] for o in outs[:-1])
+    made = outs[:len(others)]
+    total += sum(o[0] for o in made)
     failed += [[r, round(e[0] - marks['mounted'], 2)] + e[1:]
-               for o in outs[:-1] for e in o[1]]
+               for o in made for e in o[1]]
     record.append({'round': r, 'returning': victim, 'mounted': marks['mounted'],
                    'failed': {i: o[1] for i, o in zip(others, outs)},
                    'views': {i: _recorded_views(ctx, i, views)
-                             for i in others}})
+                             for i in others},
+                   'heard_late': [slow, outs[len(others)]] if late else None})
     with open(os.path.join(ctx.cl.run_dir, f'{ctx.name}.json'), 'w',
               encoding='utf-8') as f:
       json.dump(record, f, indent=1)
+    if late:
+      ctx.check(any('too few to take over' in x for i in slow
+                    for x in record[-1]['views'][i]),
+                f'round {r}: nodes {slow} did not hear node{victim} later '
+                'than the others: nothing was tested')
     # The node that came back checks what the first of the others did.
     state = ctx.ok(others[0], 'names_state', timeout=120)
     checks = [(i, None) for i in others] + [(victim, state)]
@@ -4574,11 +4660,15 @@ def t_names_made_at_return(ctx):
   can and remove half of them again, several times over. Every file whose
   create (and fsync) succeeded must be there with its content: soon after,
   and again 30 s later, which tells a name that is lost from one that is only
-  late (#1683)."""
+  late (#1683). No operation may fail either: they all start after the death
+  was noticed, and wait while the nodes notice the return, each at its own
+  time (#1757)."""
   rounds = int(os.environ.get('CLIO_SUITE_RETURN_ROUNDS', '4'))
-  lost, _ = _names_at_return(ctx, rounds)
+  lost, failed = _names_at_return(ctx, rounds)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
 
 
 @test('create_waits_for_returning_home', 'fault', min_nodes=3,
@@ -4589,6 +4679,19 @@ def t_create_waits_for_returning_home(ctx):
   cached copy, the create succeeds and the file is gone (#1683). Every
   operation must succeed, not only fail cleanly."""
   lost, failed = _names_at_return(ctx, 2, hold=True)
+  ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
+                      f'wrong: {lost[:5]}')
+  ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '
+                        f'{failed[:5]}')
+
+
+@test('create_while_views_differ', 'fault', min_nodes=4, max_nodes=4,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_create_while_views_differ(ctx):
+  """A killed node comes back and one node hears it before the two others do.
+  For those two its stand-in's right has ended and the node itself is still
+  dead: operations must wait until they hear it, not fail (#1757)."""
+  lost, failed = _names_at_return(ctx, 2, late=True)
   ctx.check(not lost, f'{len(lost)} files whose create succeeded are gone or '
                       f'wrong: {lost[:5]}')
   ctx.check(not failed, f'{len(failed)} creates and unlinks failed: '

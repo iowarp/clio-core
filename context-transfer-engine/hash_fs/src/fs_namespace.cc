@@ -233,6 +233,19 @@ clio::run::TaskResume Runtime::CallShard(clio::run::u32 target,
     }
     CLIO_CO_RETURN;
   }
+  if (clio::run::Run2RunFailFastDead() &&
+      !clio::cte::core::ContainerNodeAlive(pool_id_, target) &&
+      !clio::cte::core::Unreachable(pool_id_, target)) {
+    // Its node is held dead here, but someone will serve this in a moment: a
+    // stand-in, or the node itself, which others hear again (#1757). Not
+    // sent, so asking again is safe for every operation. (Without the
+    // fail-fast setting the runtime keeps the request and waits itself.)
+    if (not_owner != nullptr) *not_owner = true;
+    if (node_lost != nullptr) *node_lost = true;
+    resp = FsResp();
+    resp.rc_ = EIO;
+    CLIO_CO_RETURN;
+  }
   std::string enc;
   EncReq(req, &enc);
   const auto shard_t0 = std::chrono::steady_clock::now();

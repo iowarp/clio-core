@@ -1530,11 +1530,19 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     CLIO_CO_AWAIT(g);
     // The page's owner died with the read in flight (#1467): by the time
     // the read fails it is declared dead, so PageQuery now names its
-    // stand-in, which holds the replica. Ask there instead of failing.
-    for (int attempt = 0;
-         attempt < kPageReadRetries &&
-         clio::cte::core::IsNodeLostRc(g->GetReturnCode());
-         ++attempt) {
+    // stand-in, which holds the replica. Ask there instead of failing. "Its
+    // owner is down" is final only once a failover had its time (#1761).
+    const clio::run::u32 n =
+        clio::cte::core::PoolContainers(clio::cte::core::kCtePoolId);
+    const clio::run::u32 owner =
+        n <= 1 ? 0 : clio::cte::core::BlobHash(tag, name) % n;
+    for (int attempt = 0; attempt < kPageReadRetries; ++attempt) {
+      const clio::run::u32 lost = g->GetReturnCode();
+      if (!clio::cte::core::IsNodeLostRc(lost) &&
+          (lost != clio::cte::core::kBlobOwnerDownRc ||
+           BlobReadErrno(owner, lost) == EHOSTDOWN)) {
+        break;
+      }
       CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
       g = cte_.AsyncGetBlob(tag, name, page_off, to_read, /*flags*/ 0u,
                             dst + done, PageQuery(tag, name));
@@ -1544,7 +1552,7 @@ clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
     // must fail the read, not read as zeros.
     const int grc = static_cast<int>(g->GetReturnCode());
     if (grc != 0 && grc != 1) {
-      *rc = EIO;
+      *rc = BlobReadErrno(owner, g->GetReturnCode());
       CLIO_CO_RETURN;
     }
     // A miss answered by a remote page owner still copies its (unfilled)
@@ -1627,7 +1635,9 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
     FsResp sr;
     CLIO_CO_AWAIT(StatInode(task->tag_, sr));
     if (sr.rc_ != 0) {
-      task->return_code_ = sr.rc_ == ENOENT ? EBADF : EIO;
+      task->return_code_ = sr.rc_ == ENOENT       ? EBADF
+                           : sr.rc_ == EHOSTDOWN ? EHOSTDOWN
+                                                 : EIO;
       CLIO_CO_RETURN;
     }
     tag_id = FsUnpack(task->tag_);
