@@ -2,11 +2,12 @@
 hold dead: errors, in bounded time, and nothing half done."""
 
 import itertools
+import os
 import time
 
 from agent import pattern
 from placement import page_owner
-from suite import test
+from suite import redeploy, test
 from tests_drop import (_SIZE, _all_same, _count, _directory, _files_of,
                         _knows_it_is_cut_off, _read_after, _roles)
 from tests_fault import _cut_off_and_heal, _log_size, inode_home
@@ -29,6 +30,17 @@ def _file_with(ctx, d, names, owner, page, writer, reader):
       ctx.ok(reader, 'read_hex', path=p)
       return p, k
   ctx.check(False, 'no file with that page at the node')
+
+
+def _directory_with_home(ctx, owner, writer, want):
+  """@return a directory (see _directory) whose files have their home at a node
+  for which want(node) is true"""
+  for _ in range(40):
+    d = _directory(ctx, owner, writer)
+    ctx.ok(writer, 'write_file', path=f'{d}/probe', size=1, seed=0)
+    if want(inode_home(ctx, writer, f'{d}/probe')):
+      return d
+  ctx.check(False, 'no directory with such a home')
 
 
 def _cut(ctx, i, path, size, handle):
@@ -63,29 +75,36 @@ def _what_is_wrong(ctx, i, path, seed, size, err):
 
 
 @test('cuts_past_a_cut_off_owner', 'fault', min_nodes=5, redeploy_after=True,
-      timeout=1500, needs_replication=True)
+      timeout=2400, needs_replication=True)
 def t_cuts_past_a_cut_off_owner(ctx):
   """While an owner is cut off from most nodes, one that still reaches it (and
-  the owner itself) cuts and deletes files. A cut that the owner's stand-in
-  doesn't get must fail; if it is answered, the old bytes must not come back
-  when the file grows after the link is back."""
+  the owner itself) cuts and deletes files. The file's home cuts the pages: if
+  that is one of the others, it cuts them at the owner's stand-in. If it is the
+  node that still reaches the owner, a cut of the owner's page must fail.
+  After an answered cut the old bytes must not come back when the file grows
+  after the link is back."""
   n = len(ctx.hosts)
   owner, reader = _roles(ctx)
   cuts = [(owner + 1 + i) % n for i in range(n // 2 + 1)]
   writer = cuts[-1]
-  d, names = _directory(ctx, owner, writer), itertools.count(1)
+  names = itertools.count(1)
+  own = _directory_with_home(ctx, owner, writer, lambda h: h == reader)
+  other = _directory_with_home(ctx, owner, writer, lambda h: h in cuts)
   cases, own_log = [], _log_size(ctx, ctx.hosts[owner])
   sizes = (0, 6000, 2 * _PAGE, _PAGE + 6000)
-  for j, (page, size) in enumerate(itertools.product(range(3), sizes)):
+  for j, (d, page, size) in enumerate(
+      itertools.product((own, other), range(3), sizes)):
     p, k = _file_with(ctx, d, names, owner, page, writer, reader)
-    h = ctx.ok(reader, 'open', path=p, flags='rw') if j % 2 else None
-    cases.append((reader, p, k, size, h, size < (page + 1) * _PAGE))
+    # Every size both by name and through a file that was open before.
+    h = ctx.ok(reader, 'open', path=p, flags='rw') if (j + page) % 2 else None
+    cases.append((reader, p, k, size, h, d == own and
+                  size < (page + 1) * _PAGE))
   for page in range(3):
-    p, k = _file_with(ctx, d, names, owner, page, writer, reader)
+    p, k = _file_with(ctx, other, names, owner, page, writer, reader)
     h = ctx.ok(owner, 'open', path=p, flags='rw')
     cases.append((owner, p, k, 6000, h, True))
   dead = [_file_with(ctx, d, names, owner, q, writer, reader)
-          for q in range(3)]
+          for d in (own, other) for q in range(3)]
   res = {}
 
   def meanwhile():
@@ -117,7 +136,6 @@ def t_cuts_past_a_cut_off_owner(ctx):
     if res[p][0] is None:
       if any(s is not False for s in seen):
         bad.append((p, 'deleted, but there', seen))
-      ctx.ok(writer, 'truncate', path=cases[0][1], size=_WHOLE)
       ctx.ok(writer, 'write_file', path=p, size=100, seed=k + 1, fsync=True)
       ctx.ok(writer, 'truncate', path=p, size=_WHOLE)
       for i in range(n):
@@ -137,6 +155,21 @@ def _timed(ctx, i, op, **args):
   return r, round(time.time() - t0, 2)
 
 
+def _with_a_cache_of(ctx, gib):
+  """Start the cluster again with this much shared cache on each node"""
+  name = 'CLIO_FS_SUITE_SHM_CACHE_GB'
+  was = os.environ.get(name)
+  os.environ[name] = str(gib)
+  try:
+    ctx.check(redeploy(ctx.cl, ctx.note), 'the cluster did not start again')
+    ctx.ok(0, 'makedirs', path=ctx.dir)
+  finally:
+    if was is None:
+      del os.environ[name]
+    else:
+      os.environ[name] = was
+
+
 def _write_and_sync(ctx, i, path, size, seed):
   """Node i overwrites a file in place and syncs it.
   @return (None or the first error, seconds of the write, of the fsync)"""
@@ -153,16 +186,17 @@ def _write_and_sync(ctx, i, path, size, seed):
 
 
 @test('waits_for_a_cut_off_owner_end', 'fault', min_nodes=5,
-      redeploy_after=True, timeout=1800, needs_replication=True)
+      redeploy_after=True, timeout=2400, needs_replication=True)
 def t_waits_for_a_cut_off_owner_end(ctx):
   """While an owner is cut off from most nodes, one that still reaches it reads
   many of its pages: at most the first read may wait for a stand-in. Then it
   overwrites and syncs files: each fsync ends, with an error if the data isn't
   at the stand-in. Last it writes more than its shared cache holds."""
-  n, big = len(ctx.hosts), 768 << 20
+  n, big = len(ctx.hosts), 3 << 30
   owner, reader = _roles(ctx)
   cuts = [(owner + 1 + i) % n for i in range(n // 2 + 1)]
   writer = cuts[-1]
+  _with_a_cache_of(ctx, 2)
   files = _files_of(ctx, owner, reader, writer, 30)
   large = f'{files[0][1]}.large'
   ctx.ok(writer, 'write_file', path=large, size=big, seed=1, fsync=True,
@@ -193,7 +227,8 @@ def t_waits_for_a_cut_off_owner_end(ctx):
   ctx.note(f'afterwards, on all nodes: {same}')
   lost = [p for p, (err, _, _) in writes.items() if not err and any(
       _read_after(ctx, i, p, new[p]) != 'right' for i in range(n))]
-  sums = {ctx.ok(i, 'sha256', path=large, timeout=300) for i in range(n)}
+  sums = {ctx.ok(i, 'sha256', path=large, timeout=300)['sha256']
+          for i in range(n)}
   # From empty: a file keeps the error of a failed fsync until then.
   r = ctx.call(reader, 'write_file', path=large, size=big, seed=4, fsync=True,
                timeout=400)
