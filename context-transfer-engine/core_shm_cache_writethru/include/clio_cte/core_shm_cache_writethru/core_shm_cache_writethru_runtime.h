@@ -42,6 +42,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -295,19 +296,24 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @return true when none is in flight
    */
   bool ReapTagNotes();
-  /**
-   * Send one tag-metadata invalidation (no wait).
-   * @param tag the tag
-   * @param everywhere to every node, not to the tag's home: it did not answer
-   */
-  clio::run::Future<InvalidateTask> SendTagNote(const TagId &tag,
-                                                bool everywhere = false);
+  /** Send one tag-metadata invalidation to the tag's home (no wait). */
+  clio::run::Future<InvalidateTask> SendTagNote(const TagId &tag);
   /** A tag's background metadata invalidation (NoteTagsLanded). */
   struct TagNote {
     clio::run::Future<InvalidateTask> fut_;  ///< the one in flight
     bool again_ = false;  ///< landed again since it was sent
-    bool everywhere_ = false;  ///< the one in flight goes to every node
+    /** When the home failed to pass it on, and every node was told directly
+     *  (ns); 0 = it is with the home. */
+    clio::run::u64 direct_ns_ = 0;
   };
+  /**
+   * A tag note was answered (or is being told directly): see that every node
+   * learns of it.
+   * @param tag the tag
+   * @param n its note
+   * @return whether it is finished; if a node missed it, the tag has an error
+   */
+  bool PassOnTagNote(const TagId &tag, TagNote *n);
   std::mutex notes_mtx_;  ///< guards tag_notes_
   std::unordered_map<clio::run::u64, TagNote> tag_notes_;  ///< by tag
   clio::run::u64 stats_hook_id_ = 0;  ///< stop hook that runs LogStats
@@ -527,35 +533,75 @@ class Runtime : public clio::cte::core::CoreInterposer {
       const std::vector<BlobKey> &keys, clio::run::u32 writer);
   /**
    * Tell nodes to drop their copies of changed blobs and wait until each has.
-   * A node that doesn't answer is asked again a few times. One that most
-   * nodes hold dead counts as told: it drops everything when it is back.
-   * @param by_node the blobs, by node
-   * @param ok OUT set to false if a node may go on serving old copies; it
-   *        then stays listed as a holder. Not touched otherwise.
+   * One that most nodes hold dead counts as told: it drops everything when it
+   * is back. One that hasn't confirmed after drop_wait_ms is told again in the
+   * background (ResendOwed); until it confirms, later calls don't wait for it.
+   * @param by_node the blobs (or tags), by node
+   * @param ok OUT set to false if a node may go on serving old copies; not
+   *        touched otherwise
+   * @param mode InvalidateMode of the messages
    */
   clio::run::TaskResume SendInvalidations(
-      std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok);
+      std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok,
+      clio::run::u32 mode = kInvalidateDrop);
   /** @return whether `node`'s copies count for nothing: most nodes hold it
    *  dead, so it drops them before it serves again. */
   bool CopiesVoid(clio::run::u32 node) const;
   /**
-   * Put holders that did not answer back on this home's list.
-   * @param by_node the blobs, by node; those homed elsewhere are skipped
-   */
-  void KeepSharers(
-      const std::map<clio::run::u32, std::vector<BlobKey>> &by_node);
-  /**
-   * Tell every other node to drop these blobs: their home, which knows who
-   * holds copies, could not be asked.
-   * @param keys the changed blobs
+   * Tell every other node to drop these blobs or tags.
+   * @param keys the changed blobs (or tags, with an empty name)
    * @param ok OUT as for SendInvalidations
+   * @param mode InvalidateMode of the messages
    */
   clio::run::TaskResume DropEverywhere(const std::vector<BlobKey> &keys,
-                                       bool *ok);
-  /** How often SendInvalidations asks a node that doesn't answer. */
-  static constexpr clio::run::u32 kDropTries = 3;
-  /** Its pause between two tries (us). */
+                                       bool *ok,
+                                       clio::run::u32 mode = kInvalidateDrop);
+  /** Something a node must still drop: mode, tag major, tag minor, name. */
+  using OwedKey = std::tuple<clio::run::u32, clio::run::u32, clio::run::u32,
+                             std::string>;
+  /** What one node has not confirmed to have dropped. */
+  struct OwedDrops {
+    std::set<OwedKey> keys_;      ///< to be sent
+    std::set<OwedKey> sent_;      ///< in the message in flight
+    bool all_ = false;            ///< too many: it must drop everything
+    bool sent_all_ = false;       ///< the message in flight says so
+    bool late_ = false;           ///< missed the limit: nobody waits for it
+    bool busy_ = false;           ///< a message is in flight
+    clio::run::u64 next_ns_ = 0;  ///< not to be asked again before
+    clio::run::Future<InvalidateTask> fut_;
+  };
+  /**
+   * Remember what a node must still drop. For blobs homed here it stays (or
+   * is put back) on the list of nodes that cache them.
+   * @param node the node
+   * @param keys the blobs or tags
+   * @param mode InvalidateMode
+   * @param late whether changes stop waiting for this node
+   */
+  void OweDrops(clio::run::u32 node, const std::vector<BlobKey> &keys,
+                clio::run::u32 mode, bool late);
+  /** Move the nodes nobody waits for from `by_node` to the owed drops.
+   *  @return whether there were any */
+  bool OweLate(std::map<clio::run::u32, std::vector<BlobKey>> *by_node,
+               clio::run::u32 mode);
+  /** Take one node's answer, or send it what it owes. Doesn't wait.
+   *  @param node the node @param o its entry (owed_mtx_ held)
+   *  @return whether nothing is left */
+  bool ResendTo(clio::run::u32 node, OwedDrops *o);
+  /** ResendTo for every node that owes something. Doesn't wait. */
+  void ResendOwed();
+  /**
+   * Whether some node still owes this drop.
+   * @param key the drop
+   * @param late OUT whether one of them has missed the limit
+   */
+  bool DropOwed(const OwedKey &key, bool *late);
+  /** Pause before a node that didn't confirm is asked again (us). */
   static constexpr double kDropRetryUs = 100000.0;
+  /** Most single drops remembered per node; beyond, it drops everything. */
+  static constexpr size_t kMaxOwedDrops = 4096;
+  std::mutex owed_mtx_;  ///< guards owed_
+  std::map<clio::run::u32, OwedDrops> owed_;  ///< by node
   /** Reader side: register as a sharer with the blob's home. */
   clio::run::TaskResume RegisterSharer(const TagId &tag,
                                        const std::string &name);
@@ -639,7 +685,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** DropTagsBlobs' yield between stripes (us): a plain yield, not a park. */
   static constexpr double kDropYieldUs = 1.0;
   /** Drop every node's cached blobs and metadata of these tags. */
-  clio::run::TaskResume DropTagDataEverywhere(const std::vector<TagId> &tags);
+  clio::run::TaskResume DropTagDataEverywhere(const std::vector<TagId> &tags,
+                                              bool *ok);
   clio::run::TaskResume FanoutInvalidate(const TagId &tag,
                                          const std::string &name, bool *ok);
   /** Wait until a blob has no unflushed ranges. */
@@ -809,6 +856,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
     clio::run::u64 done_seq_ = 0;   ///< last batch the home acknowledged
     bool busy_ = false;             ///< a batch is in flight
     std::set<clio::run::u64> bad_;  ///< batches some node was not told of
+    clio::run::u64 bad_upto_ = 0;   ///< all up to here count as such
   };
   std::mutex inv_mtx_;  ///< guards inv_lanes_
   std::unordered_map<clio::run::u32, InvLane> inv_lanes_;  ///< by home node

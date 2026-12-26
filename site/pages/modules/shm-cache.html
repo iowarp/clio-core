@@ -88,6 +88,7 @@ after every pool it names; the opt-in indexer, which names 568.0 as its
   half_life_ms: 10000
   max_sharer_entries: 65536
   nospace_wait_ms: 250
+  drop_wait_ms: 30000
 </pre>
 <p>A data-mode entry, from
 <code>context-transfer-engine/test/integration/shm_wtc_coherence/clio_config.yaml</code>
@@ -427,6 +428,12 @@ remaining keys at their defaults without an error.</p>
   <dt><code>nospace_wait_ms</code></dt>
   <dd>Most a task-path put refused for room waits for earlier buffered
   ranges to flush before it writes around the cache. Default 250.</dd>
+  <dt><code>drop_wait_ms</code></dt>
+  <dd>Most a change waits for a node to confirm that it dropped its old
+  copies. After that the change fails with an I/O error, and later changes to
+  what that node caches fail at once until it has confirmed. A node that most
+  nodes hold dead is not waited for. If a node stays half reachable, stop its
+  runtime: the others then go on. Default 30000.</dd>
   <dt><code>data_pool</code></dt>
   <dd>RAM bdev for extent mode, as <code>"major.minor"</code>. Unset: bytes
   live in the segment.</dd>

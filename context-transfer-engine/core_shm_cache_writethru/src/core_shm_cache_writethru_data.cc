@@ -316,7 +316,10 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys,
         for (size_t i = 0; i < waits.size();) {
           InvLane &lane = inv_lanes_[waits[i].home_];
           if (lane.done_seq_ >= waits[i].seq_) {
-            if (lane.bad_.count(waits[i].seq_) != 0) *ok = false;
+            if (waits[i].seq_ <= lane.bad_upto_ ||
+                lane.bad_.count(waits[i].seq_) != 0) {
+              *ok = false;
+            }
             waits[i] = waits.back();
             waits.pop_back();
             continue;
@@ -337,12 +340,14 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys,
       }
       auto inv = ipc->NewTask<InvalidateTask>(
           clio::run::CreateTaskId(), pool_id_,
-          clio::run::PoolQuery::DirectId(led.home_), kInvalidateFanout,
+          clio::run::PoolQuery::DirectId(led.home_, 0.0f), kInvalidateFanout,
           container_id_, PackKeys(batch));
       auto fut = ipc->Send(inv);
       CLIO_CO_AWAIT(fut);
       bool told = true;
-      if (fut.get() == nullptr || fut->GetReturnCode() != 0) {
+      if (fut.get() != nullptr && fut->GetReturnCode() == kDropOwedRc) {
+        told = false;  // the home goes on telling the node that is missing
+      } else if (fut.get() == nullptr || fut->GetReturnCode() != 0) {
         // The home is down or out of reach: nobody was told, or not all.
         CLIO_CO_AWAIT(DropEverywhere(batch, &told));
       }
@@ -351,6 +356,7 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys,
       lane.done_seq_ = led.seq_;
       if (!told) lane.bad_.insert(led.seq_);
       while (lane.bad_.size() > kMaxBadBatches) {
+        lane.bad_upto_ = *lane.bad_.begin();
         lane.bad_.erase(lane.bad_.begin());
       }
       lane.busy_ = false;

@@ -128,7 +128,7 @@ def t_writes_past_a_cut_off_owner(ctx):
 
 def _all_same(ctx, nodes, files, new):
   """@return {'new' or 'old' or 'differ' or 'error': files}: what all `nodes`
-  read, for files that held seed k and may hold seed new[p]"""
+  read, for files that held seed k (then maybe k + 5000) and may hold new[p]"""
   kinds = []
   for k, p in files:
     seen = set()
@@ -137,7 +137,8 @@ def _all_same(ctx, nodes, files, new):
       got = bytes.fromhex(r['ret']) if r.get('ok') else None
       seen.add('error' if got is None else
                'new' if got == pattern(new[p], 0, _SIZE) else
-               'old' if got == pattern(k, 0, _SIZE) else 'mixed')
+               'old' if got in (pattern(k, 0, _SIZE),
+                                pattern(k + 5000, 0, _SIZE)) else 'mixed')
     kinds.append(seen.pop() if len(seen) == 1 else f'differ: {sorted(seen)}')
   return _count(kinds)
 
@@ -212,6 +213,12 @@ def t_refused_drop_is_an_error(ctx):
   try:
     time.sleep(1)
     for k, p in files:
+      errs.append(_overwrite(ctx, writer, p, new[p]))
+      if not errs[-1] and _read_after(ctx, reader, p, new[p]) == 'old':
+        silent.append(p)
+    # The same pages once more: the node still has its old copies.
+    for k, p in files[:4]:
+      new[p] = k + 5500
       errs.append(_overwrite(ctx, writer, p, new[p]))
       if not errs[-1] and _read_after(ctx, reader, p, new[p]) == 'old':
         silent.append(p)

@@ -494,6 +494,7 @@ clio::run::TaskResume Runtime::LandGroups(
     std::set<clio::run::u32> &failed = *failed_out;
     failed.clear();
     std::set<clio::run::u32> seen;
+    std::set<clio::run::u32> owing;
     for (size_t i = 0; i < futs.size(); ++i) {
       CLIO_CO_AWAIT(futs[i]);
       if (WtcTrace()) {
@@ -501,8 +502,12 @@ clio::run::TaskResume Runtime::LandGroups(
              "first_rc={}", WallMs(), container_id_, homes[i],
              futs[i]->GetReturnCode(), futs[i]->first_rc_);
       }
-      if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0 ||
-          TestFlushFails()) {
+      if (futs[i]->GetReturnCode() == kDropOwedRc && !TestFlushFails()) {
+        // Landed, and the home goes on telling the node that still caches the
+        // old bytes. Landing it again could undo another node's newer write.
+        owing.insert(homes[i]);
+      } else if (futs[i]->GetReturnCode() != 0 || futs[i]->first_rc_ != 0 ||
+                 TestFlushFails()) {
         failed.insert(homes[i]);
       }
       seen.insert(homes[i]);
@@ -531,10 +536,11 @@ clio::run::TaskResume Runtime::LandGroups(
           HomeApply(keys, container_id_);
       CLIO_CO_AWAIT(SendInvalidations(std::move(holders), &told));
     }
-    for (size_t i = 0; !told && i < recs.size(); ++i) {
+    for (const FlushRecord &fr : recs) {
       // Some node may go on serving the old bytes: the next sync says so.
-      if (recs[i].size_ == 0) continue;
-      view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_,
+      if (fr.size_ == 0) continue;
+      if (told && owing.count(fr.home_) == 0) continue;
+      view_.SetTagError(fr.key_.major_, fr.key_.minor_,
                         clio::cte::core::kSyncIoRc, NextFailureId());
     }
   }
@@ -749,6 +755,7 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
       }
     }
   }
+  ResendOwed();
   if (view_.Ready()) {
     SyncDeadHomes();
     {
@@ -943,22 +950,124 @@ bool Runtime::CopiesVoid(clio::run::u32 node) const {
          clio::cte::core::MayStandInFor(pool_id_, node);
 }
 
-void Runtime::KeepSharers(
-    const std::map<clio::run::u32, std::vector<BlobKey>> &by_node) {
-  std::lock_guard<std::mutex> lk(sharers_mtx_);
-  for (const auto &e : by_node) {
-    for (const BlobKey &k : e.second) {
+void Runtime::OweDrops(clio::run::u32 node, const std::vector<BlobKey> &keys,
+                       clio::run::u32 mode, bool late) {
+  if (mode == kInvalidateDrop) {
+    // It still has its copies: the next change must ask it too.
+    std::lock_guard<std::mutex> lk(sharers_mtx_);
+    for (const BlobKey &k : keys) {
       if (HomeOf(TagId(k.major_, k.minor_), k.name_) != container_id_) continue;
       const std::string sk = SharerKey(k.major_, k.minor_, k.name_);
-      if (sharers_[sk].nodes_.insert(e.first).second) {
-        LogSharerLocked(sk, e.first, kSharerRecNode);
+      if (sharers_[sk].nodes_.insert(node).second) {
+        LogSharerLocked(sk, node, kSharerRecNode);
       }
+    }
+  }
+  std::lock_guard<std::mutex> lk(owed_mtx_);
+  OwedDrops &o = owed_[node];
+  o.late_ = o.late_ || late;
+  for (const BlobKey &k : keys) {
+    if (o.all_) break;
+    o.keys_.insert(OwedKey(mode, k.major_, k.minor_, k.name_));
+    if (o.keys_.size() > kMaxOwedDrops) {
+      o.all_ = true;
+      o.keys_.clear();
     }
   }
 }
 
+bool Runtime::OweLate(
+    std::map<clio::run::u32, std::vector<BlobKey>> *by_node,
+    clio::run::u32 mode) {
+  std::vector<clio::run::u32> late;
+  {
+    std::lock_guard<std::mutex> lk(owed_mtx_);
+    for (const auto &e : *by_node) {
+      auto it = owed_.find(e.first);
+      if (it != owed_.end() && it->second.late_) late.push_back(e.first);
+    }
+  }
+  bool any = false;
+  for (clio::run::u32 node : late) {
+    if (!CopiesVoid(node)) {
+      OweDrops(node, (*by_node)[node], mode, true);
+      any = true;
+    }
+    by_node->erase(node);
+  }
+  return any;
+}
+
+bool Runtime::ResendTo(clio::run::u32 node, OwedDrops *o) {
+  if (o->busy_) {
+    if (!o->fut_.IsComplete()) return false;
+    o->busy_ = false;
+    if (o->fut_.get() != nullptr && o->fut_->GetReturnCode() == 0) {
+      o->late_ = false;
+    } else {
+      o->all_ = o->all_ || o->sent_all_;
+      if (!o->all_) o->keys_.insert(o->sent_.begin(), o->sent_.end());
+      o->next_ns_ = wtc::NowNs() + static_cast<clio::run::u64>(kDropRetryUs) *
+                                       1000;
+    }
+    o->sent_.clear();
+    o->sent_all_ = false;
+  }
+  if ((o->keys_.empty() && !o->all_) || CopiesVoid(node)) return true;
+  if (wtc::NowNs() < o->next_ns_) return false;
+  const clio::run::u32 mode =
+      o->all_ ? static_cast<clio::run::u32>(kInvalidateDropAll)
+              : std::get<0>(*o->keys_.begin());
+  std::vector<BlobKey> keys;
+  if (o->all_) {
+    o->keys_.clear();
+  }
+  while (!o->keys_.empty() && std::get<0>(*o->keys_.begin()) == mode) {
+    const OwedKey &k = *o->keys_.begin();
+    keys.push_back(BlobKey{std::get<1>(k), std::get<2>(k), std::get<3>(k)});
+    o->sent_.insert(k);
+    o->keys_.erase(o->keys_.begin());
+  }
+  o->sent_all_ = o->all_;
+  o->all_ = false;
+  auto *ipc = CLIO_IPC;
+  auto t = ipc->NewTask<InvalidateTask>(
+      clio::run::CreateTaskId(), pool_id_,
+      clio::run::PoolQuery::DirectId(node, 0.0f), mode, container_id_,
+      PackKeys(keys));
+  o->fut_ = ipc->Send(t);
+  o->busy_ = true;
+  return false;
+}
+
+void Runtime::ResendOwed() {
+  std::lock_guard<std::mutex> lk(owed_mtx_);
+  for (auto it = owed_.begin(); it != owed_.end();) {
+    if (ResendTo(it->first, &it->second)) {
+      it = owed_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+bool Runtime::DropOwed(const OwedKey &key, bool *late) {
+  std::lock_guard<std::mutex> lk(owed_mtx_);
+  bool owed = false;
+  for (const auto &e : owed_) {
+    const OwedDrops &o = e.second;
+    if (o.all_ || o.sent_all_ || o.keys_.count(key) != 0 ||
+        o.sent_.count(key) != 0) {
+      owed = true;
+      *late = *late || o.late_;
+    }
+  }
+  return owed;
+}
+
 clio::run::TaskResume Runtime::SendInvalidations(
-    std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok) {
+    std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok,
+    clio::run::u32 mode) {
   CLIO_TASK_BODY_BEGIN
   {
     auto *ipc = CLIO_IPC;
@@ -971,13 +1080,17 @@ clio::run::TaskResume Runtime::SendInvalidations(
       }
       by_node.erase(self);
     }
-    for (clio::run::u32 tries = 1; !by_node.empty(); ++tries) {
+    const clio::run::u64 end =
+        wtc::NowNs() + config_.drop_wait_ms_ * 1000ull * 1000;
+    while (!by_node.empty()) {
+      if (OweLate(&by_node, mode)) *ok = false;
       std::vector<clio::run::u32> nodes;
       std::vector<clio::run::Future<InvalidateTask>> futs;
       for (const auto &e : by_node) {
+        // No network timeout: a send to a node held dead fails at once.
         auto t = ipc->NewTask<InvalidateTask>(
             clio::run::CreateTaskId(), pool_id_,
-            clio::run::PoolQuery::DirectId(e.first), kInvalidateDrop,
+            clio::run::PoolQuery::DirectId(e.first, 0.0f), mode,
             container_id_, PackKeys(e.second));
         nodes.push_back(e.first);
         futs.push_back(ipc->Send(t));
@@ -989,13 +1102,16 @@ clio::run::TaskResume Runtime::SendInvalidations(
         if (done || CopiesVoid(nodes[i])) by_node.erase(nodes[i]);
       }
       if (by_node.empty()) break;
-      if (tries >= kDropTries) {
-        KeepSharers(by_node);  // the next change asks them again
-        HLOG(kError, "core_shm_cache_writethru: node {} did not confirm that "
-             "it dropped its copies of {} changed blob(s) ({} node(s) in "
-             "all); the change is reported as failed", by_node.begin()->first,
-             by_node.begin()->second.size(), by_node.size());
-        if (ok != nullptr) *ok = false;
+      if (wtc::NowNs() >= end) {
+        for (const auto &e : by_node) {
+          HLOG(kError, "core_shm_cache_writethru: node {} did not confirm "
+               "within {} ms that it dropped its copies of {} changed "
+               "blob(s). Changes to what it caches fail until it does, or "
+               "until most nodes hold it dead: bring it back or stop it",
+               e.first, config_.drop_wait_ms_, e.second.size());
+          OweDrops(e.first, e.second, mode, true);
+        }
+        *ok = false;
         break;
       }
       CLIO_CO_AWAIT(clio::run::yield(kDropRetryUs));
@@ -1006,7 +1122,7 @@ clio::run::TaskResume Runtime::SendInvalidations(
 }
 
 clio::run::TaskResume Runtime::DropEverywhere(const std::vector<BlobKey> &keys,
-                                              bool *ok) {
+                                              bool *ok, clio::run::u32 mode) {
   CLIO_TASK_BODY_BEGIN
   if (!keys.empty()) {
     std::map<clio::run::u32, std::vector<BlobKey>> all;
@@ -1014,7 +1130,7 @@ clio::run::TaskResume Runtime::DropEverywhere(const std::vector<BlobKey> &keys,
     for (clio::run::u32 c = 0; c < n; ++c) {
       if (c != container_id_) all[c] = keys;
     }
-    CLIO_CO_AWAIT(SendInvalidations(std::move(all), ok));
+    CLIO_CO_AWAIT(SendInvalidations(std::move(all), ok, mode));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -1056,8 +1172,8 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
         HomeApply(keys, writer);
     bool told = true;
     CLIO_CO_AWAIT(SendInvalidations(std::move(holders), &told));
-    if (!told && task->GetReturnCode() == 0) {
-      task->SetReturnCode(clio::cte::core::kSyncIoRc);  // the writer retries
+    if (!told && task->GetReturnCode() == 0 && task->first_rc_ == 0) {
+      task->SetReturnCode(kDropOwedRc);
     }
     clio::run::evlat::Span(clio::run::evlat::kWtcHome, ev_home0,
                            clio::run::evlat::Now());
@@ -1081,7 +1197,7 @@ clio::run::TaskResume Runtime::Invalidate(
     std::vector<BlobKey> keys = UnpackKeys(task->keys_.str());
     const clio::run::u32 sender = task->sender_node_;
     std::map<clio::run::u32, std::vector<BlobKey>> fan;
-    if (task->mode_ > kInvalidateDropTagData ||
+    if (task->mode_ > kInvalidateDropAll ||
         (task->mode_ == kInvalidateDrop && TestRefusesDrop())) {
       // From a newer build: "done" would be a lie, the sender relies on it.
       task->SetReturnCode(clio::cte::core::kSyncIoRc);
@@ -1109,6 +1225,8 @@ clio::run::TaskResume Runtime::Invalidate(
           view_.DropTagMeta(k.major_, k.minor_);
         }
       }
+    } else if (task->mode_ == kInvalidateDropAll) {
+      view_.InvalidateAll();
     } else if (task->mode_ == kInvalidateRegister) {
       std::lock_guard<std::mutex> lk(sharers_mtx_);
       for (const BlobKey &k : keys) {
@@ -1142,7 +1260,7 @@ clio::run::TaskResume Runtime::Invalidate(
     if (!fan.empty()) {
       CLIO_CO_AWAIT(SendInvalidations(std::move(fan), &told));
     }
-    task->SetReturnCode(told ? 0 : clio::cte::core::kSyncIoRc);
+    task->SetReturnCode(told ? 0 : kDropOwedRc);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

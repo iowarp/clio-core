@@ -480,12 +480,13 @@ clio::run::TaskResume Runtime::DelTag(
     BlobKey k{task->tag_id_.major_, task->tag_id_.minor_, std::string()};
     auto *ipc = CLIO_IPC;
     if (ipc->GetNumHosts() > 1) {
-      auto inv = ipc->NewTask<InvalidateTask>(
-          clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Broadcast(),
-          kInvalidateDropTag, container_id_, PackKeys({k}));
-      auto fut = ipc->Send(inv);
-      CLIO_CO_AWAIT(fut);
-    } else if (view_.Ready()) {
+      // The delete itself stands even if a node doesn't confirm: that node is
+      // told until it does, and a deleted tag's id is never used again.
+      const std::vector<BlobKey> keys{k};
+      bool told = true;
+      CLIO_CO_AWAIT(DropEverywhere(keys, &told, kInvalidateDropTag));
+    }
+    if (view_.Ready()) {
       const std::vector<TagId> one{task->tag_id_};
       CLIO_CO_AWAIT(DropTagsBlobs(one));
       view_.DropTag(k.major_, k.minor_);
@@ -638,15 +639,13 @@ clio::run::TaskResume Runtime::FetchTagAttrs(const TagId &tag,
   CLIO_TASK_BODY_END
 }
 
-clio::run::Future<InvalidateTask> Runtime::SendTagNote(const TagId &tag,
-                                                       bool everywhere) {
+clio::run::Future<InvalidateTask> Runtime::SendTagNote(const TagId &tag) {
   auto *ipc = CLIO_IPC;
   const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
   auto inv = ipc->NewTask<InvalidateTask>(
       clio::run::CreateTaskId(), pool_id_,
-      everywhere ? clio::run::PoolQuery::Broadcast()
-                 : clio::run::PoolQuery::DirectId(HomeOf(tag, meta)),
-      everywhere ? kInvalidateDrop : kInvalidateFanout, container_id_,
+      clio::run::PoolQuery::DirectId(HomeOf(tag, meta), 0.0f),
+      kInvalidateFanout, container_id_,
       PackKeys({BlobKey{tag.major_, tag.minor_, meta}}));
   return ipc->Send(inv);
 }
@@ -668,23 +667,52 @@ void Runtime::NoteTagsLanded(const std::vector<TagId> &tags) {
   }
 }
 
+bool Runtime::PassOnTagNote(const TagId &tag, TagNote *n) {
+  const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
+  bool late = false;
+  if (n->direct_ns_ == 0) {
+    const clio::run::u32 rc =
+        n->fut_.get() == nullptr ? 1 : n->fut_->GetReturnCode();
+    late = rc == kDropOwedRc;  // the home goes on telling the missing node
+    if (rc != 0 && !late) {
+      // The home did not tell the others: tell every node directly.
+      const std::vector<BlobKey> keys{BlobKey{tag.major_, tag.minor_, meta}};
+      const clio::run::u32 nodes = clio::cte::core::PoolContainers(pool_id_);
+      for (clio::run::u32 c = 0; c < nodes; ++c) {
+        if (c != container_id_) OweDrops(c, keys, kInvalidateDrop, false);
+      }
+      n->direct_ns_ = wtc::NowNs();
+    }
+  }
+  if (n->direct_ns_ != 0 &&
+      DropOwed(OwedKey(kInvalidateDrop, tag.major_, tag.minor_, meta),
+               &late)) {
+    late = late || wtc::NowNs() - n->direct_ns_ >=
+                       config_.drop_wait_ms_ * 1000ull * 1000;
+    if (!late) return false;
+  }
+  if (late) {
+    // Some node may go on serving the old size: this sync says so.
+    view_.SetTagError(tag.major_, tag.minor_, clio::cte::core::kSyncIoRc,
+                      NextFailureId());
+  }
+  return true;
+}
+
 bool Runtime::ReapTagNotes() {
+  ResendOwed();
   std::lock_guard<std::mutex> lk(notes_mtx_);
   for (auto it = tag_notes_.begin(); it != tag_notes_.end();) {
-    if (!it->second.fut_.IsComplete()) {
+    TagNote &n = it->second;
+    const TagId t(static_cast<clio::run::u32>(it->first >> 32),
+                  static_cast<clio::run::u32>(it->first & 0xffffffffu));
+    if ((n.direct_ns_ == 0 && !n.fut_.IsComplete()) || !PassOnTagNote(t, &n)) {
       ++it;
       continue;
     }
-    TagNote &n = it->second;
-    // The home did not tell the others: tell every node directly, once.
-    const bool lost = !n.everywhere_ && (n.fut_.get() == nullptr ||
-                                         n.fut_->GetReturnCode() != 0);
-    if (n.again_ || lost) {
-      const TagId t(static_cast<clio::run::u32>(it->first >> 32),
-                    static_cast<clio::run::u32>(it->first & 0xffffffffu));
-      n.fut_ = SendTagNote(t, lost);
-      n.everywhere_ = lost;
-      n.again_ = false;
+    if (n.again_) {
+      n = TagNote();
+      n.fut_ = SendTagNote(t);
       ++it;
       continue;
     }
@@ -736,7 +764,7 @@ clio::run::TaskResume Runtime::DropTagsBlobs(const std::vector<TagId> &tags) {
 }
 
 clio::run::TaskResume Runtime::DropTagDataEverywhere(
-    const std::vector<TagId> &tags) {
+    const std::vector<TagId> &tags, bool *ok) {
   CLIO_TASK_BODY_BEGIN
   if (!tags.empty() && view_.Ready()) {
     std::vector<BlobKey> keys;
@@ -748,11 +776,7 @@ clio::run::TaskResume Runtime::DropTagDataEverywhere(
     }
     auto *ipc = CLIO_IPC;
     if (!keys.empty() && ipc->GetNumHosts() > 1) {
-      auto inv = ipc->NewTask<InvalidateTask>(
-          clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Broadcast(),
-          kInvalidateDropTagData, container_id_, PackKeys(keys));
-      auto fut = ipc->Send(inv);
-      CLIO_CO_AWAIT(fut);
+      CLIO_CO_AWAIT(DropEverywhere(keys, ok, kInvalidateDropTagData));
     }
   }
   CLIO_CO_RETURN;
@@ -831,7 +855,7 @@ clio::run::TaskResume Runtime::InvalidateAfterForward(
       const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
       CLIO_CO_AWAIT(FanoutInvalidate(t, meta, &told));
     }
-    CLIO_CO_AWAIT(DropTagDataEverywhere(tag_wide));
+    CLIO_CO_AWAIT(DropTagDataEverywhere(tag_wide, &told));
     {
       std::vector<TagId> written;
       for (const BlobKey &k : blobs) written.push_back(TagId(k.major_, k.minor_));

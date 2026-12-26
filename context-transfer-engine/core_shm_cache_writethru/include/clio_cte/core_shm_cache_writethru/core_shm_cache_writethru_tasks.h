@@ -106,6 +106,10 @@ struct WtcConfig {
    *  are clean and evictable, so room follows) before it stops waiting and,
    *  after a few last retries, writes around the cache. */
   clio::run::u32 nospace_wait_ms_ = 250;
+  /** [drop_wait_ms] most a change waits (ms) for a node to confirm that it
+   *  dropped its copies, before the change fails. Later changes fail at once
+   *  until that node has confirmed, or most nodes hold it dead. */
+  clio::run::u32 drop_wait_ms_ = 30000;
   /** [sharer_log_path] Base path of each container's sharer-directory WAL
    *  ("" = none); the container appends "." + its container id. A blob's
    *  home records which containers cache it there, so a home that restarts
@@ -127,7 +131,8 @@ struct WtcConfig {
        max_blobs_, max_fill_, evict_sample_, half_life_ms_, flush_period_us_,
        flush_retries_, max_sharer_entries_, flush_shards_, flush_depth_,
        md_only_, entry_pool_id_, data_pool_, data_capacity_,
-       invalidate_on_flush_, nospace_wait_ms_, sharer_log_path_, fill_max_read_);
+       invalidate_on_flush_, nospace_wait_ms_, sharer_log_path_, fill_max_read_,
+       drop_wait_ms_);
   }
 
   /** Parse "major.minor". */
@@ -198,6 +203,9 @@ struct WtcConfig {
       }
       if (node["nospace_wait_ms"]) {
         nospace_wait_ms_ = node["nospace_wait_ms"].as<clio::run::u32>();
+      }
+      if (node["drop_wait_ms"]) {
+        drop_wait_ms_ = node["drop_wait_ms"].as<clio::run::u32>();
       }
       if (node["max_sharer_entries"]) {
         max_sharer_entries_ = node["max_sharer_entries"].as<clio::run::u32>();
@@ -312,7 +320,14 @@ enum InvalidateMode : clio::run::u32 {
   /** Drop every cached blob AND the tag metadata of these tags, keeping the
    *  tag's sticky error (a tag-wide write that bypassed the cache). */
   kInvalidateDropTagData = 4,
+  /** Drop everything cached (no keys): the sender lost count of what the
+   *  receiver must drop. */
+  kInvalidateDropAll = 5,
 };
+
+/** The change landed, but a node has not confirmed that it dropped its copies;
+ *  the answering node goes on telling it. Not to be landed again. */
+static constexpr clio::run::u32 kDropOwedRc = 66;
 
 /**
  * Coherence message between cache containers: a home dropping other nodes'
