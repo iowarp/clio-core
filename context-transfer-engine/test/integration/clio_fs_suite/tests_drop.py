@@ -8,7 +8,7 @@ import time
 from agent import pattern
 from placement import (blob_hash, page_owner, root_inode_home, root_tag,
                        tag_of_ino)
-from suite import redeploy, test
+from suite import TestUnsupported, redeploy, test
 from tests_fault import (_await_log, _bring_back, _cut_off_and_heal,
                          _down_and_dead, _log_size, inode_home)
 
@@ -87,6 +87,8 @@ def _count(kinds):
 def _roles(ctx):
   """@return (owner, reader): a node whose pages can be lost without the root
   directory, and one that isn't its stand-in (the node after it)"""
+  if ctx.cl.fs_backend not in ('hash', 'shm_hash'):
+    raise TestUnsupported('it looks for pages by hash_fs\'s placement')
   n = len(ctx.hosts)
   root = {root_inode_home(n), blob_hash(*root_tag(), 'd.0') % n}
   owner = min(set(range(n)) - root)
@@ -205,6 +207,12 @@ def t_writes_go_on_without_owner(ctx):
   ctx.check(back == right and end == right, f'afterwards: {back}, {end}')
 
 
+def _pages_shared(ctx):
+  """@return whether nodes keep copies of pages another one owns. With `hash`
+  only the owner has them, so there is nothing to drop"""
+  return ctx.cl.fs_backend == 'shm_hash'
+
+
 def _refused(ctx, stop, resume):
   """A node doesn't confirm that it dropped its copies of pages another one
   overwrites, for a while: from stop(owner, reader) to resume(owner, reader)"""
@@ -238,7 +246,8 @@ def _refused(ctx, stop, resume):
                  for k, p in files for i in range(n))
   ctx.check(not silent, f'answered as done, but old at the other node: '
             f'{silent[:3]}')
-  ctx.check(any(errs), 'no write got an error: the hook did nothing')
+  ctx.check(any(errs) or not _pages_shared(ctx),
+            'no write got an error: the hook did nothing')
   ctx.check(max(secs) < 60, f'a write waited {max(secs)} s')
   # The first to find the node missing, whichever file that is.
   ctx.check(sum(s > 10 for s in secs) <= 1,
@@ -294,7 +303,8 @@ def t_refused_drops_beyond_the_list(ctx):
     _refused(ctx, _refuse(ctx, True), _refuse(ctx, False))
     seen = [_await_log(ctx, h, 'owes too many drops', at, 1)
             for h, at in zip(ctx.hosts, logs)]
-    ctx.check(any(seen), 'no node had too many drops to remember')
+    ctx.check(any(seen) or not _pages_shared(ctx),
+              'no node had too many drops to remember')
   finally:
     ctx.cl.extra_env.pop('CLIO_TEST_SHM_OWED_DROPS', None)
 
@@ -341,7 +351,8 @@ def t_newer_write_survives_refused_drop(ctx):
   got = [_read_after(ctx, i, p, k + 6000) for i in range(n)]
   same = _all_same(ctx, range(n), files, {p: k + 6000 for k, p in files})
   ctx.note(f'afterwards, on all nodes: {same}; the first file: {got}')
-  ctx.check(any(ends), 'no write got an error: the hook did nothing')
+  ctx.check(any(ends) or not _pages_shared(ctx),
+            'no write got an error: the hook did nothing')
   ctx.check(not silent, 'the owner\'s write was answered as done, but the '
             'third node read old contents')
   ctx.check(set(got) == {'right'}, f'the newer write is gone: {got}')
