@@ -31,6 +31,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <clio_runtime/clio_runtime.h>
@@ -352,6 +353,154 @@ TEST_CASE("Federation - task runs on a federated runtime and returns",
   fed_c.Stop();
   fed_b.Stop();
   main_server.Stop();
+  fs::remove_all(work);
+}
+
+namespace {
+
+/** How long the runtimes of the tests below hold a request for a pool. */
+constexpr int kHeldWaitMs = 3000;
+
+/**
+ * Ask the runtime on @p far_port, through the client's own runtime, for a pool
+ * that it doesn't have. The answer must be kPeerLacksPoolRc, and a pool composed
+ * during the wait must still run the request (#1760).
+ * @param echo client of the pool
+ * @param query how to reach the other runtime
+ * @param far_port its port
+ * @param compose compose file with the pool
+ */
+void CheckHeldThenRefused(clio::run::fed_test::Client &echo,
+                          const clio::run::PoolQuery &query, unsigned far_port,
+                          const fs::path &compose) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto refused = echo.AsyncEcho(query, "no pool");
+  REQUIRE(WaitFor(refused, 30));
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+  HIPRINT("a request for a missing pool came back after {} ms, rc {}", ms,
+          static_cast<int>(refused->GetReturnCode()));
+  REQUIRE(static_cast<int>(refused->GetReturnCode()) ==
+          clio::run::kPeerLacksPoolRc);
+  REQUIRE(ms >= kHeldWaitMs * 0.9);
+
+  auto held = echo.AsyncEcho(query, "late pool");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE_FALSE(held.IsComplete());
+  SetEnvStr("CLIO_PORT", std::to_string(far_port));
+  REQUIRE(RunCliTimed({"compose", "start", compose.string()}, 60) == 0);
+  REQUIRE(WaitFor(held, 30));
+  REQUIRE(held->GetReturnCode() == 0);
+  REQUIRE(held->exec_port_ == far_port);
+}
+
+/** Stop the runtimes on these ports and wait until they are gone. */
+void StopRuntimes(
+    const std::vector<std::pair<unsigned, clio::run::test::RuntimeServer *>>
+        &servers) {
+  for (const auto &s : servers) {
+    SetEnvStr("CLIO_PORT", std::to_string(s.first));
+    RunCliTimed({"stop", "--grace-period", "2000"}, 60);
+  }
+  for (const auto &s : servers) {
+    for (int i = 0; i < 200 && s.second->IsRunning(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    s.second->Stop();
+  }
+}
+
+/**
+ * Write the fed_test compose file and a config with a short wait.
+ * @param work directory for both
+ * @param hostfile hostfile the config names; empty for none
+ * @return the compose file
+ */
+fs::path WriteHeldConfigs(const fs::path &work, const std::string &hostfile) {
+  const fs::path compose = work / "pool.yaml";
+  std::ofstream(compose) << "compose:\n"
+                            "  - mod_name: clio_fed_test\n"
+                            "    pool_name: \"fed_test_pool\"\n"
+                            "    pool_query: local\n"
+                            "    pool_id: \"721.0\"\n";
+  const fs::path conf = work / "server.yaml";
+  std::ofstream f(conf);
+  if (!hostfile.empty()) {
+    f << "networking:\n  hostfile: \"" << hostfile << "\"\n";
+  }
+  // Several runtimes share this host: keep the dashboard's fixed port free.
+  f << "viz:\n  enabled: false\n"
+       "runtime:\n  num_threads: 4\n  held_request_wait_ms: "
+    << kHeldWaitMs << "\n";
+  f.close();
+  SetEnvStr("CLIO_SERVER_CONF", conf.string());
+  return compose;
+}
+
+}  // namespace
+
+TEST_CASE("Federation - a request for a pool that never comes is refused",
+          "[missing_pool][fed_refuse]") {
+  constexpr unsigned kMainPort = 10800;
+  constexpr unsigned kFedPort = 10810;
+  constexpr clio::run::FederationId kFedId = 8;
+  const fs::path work = fs::temp_directory_path() / "federation_refuse_test";
+  fs::remove_all(work);
+  fs::create_directories(work);
+  setenv("CLIO_WAIT_SERVER", "20", 1);
+  const fs::path compose = WriteHeldConfigs(work, "");
+
+  clio::run::test::RuntimeServer fed;
+  clio::run::test::RuntimeServer main_server;
+  SetEnvStr("CLIO_TEST_SERVER_LOG", (work / "fed.log").string());
+  REQUIRE(fed.Start(kFedPort));
+  REQUIRE(fed.WaitForReady());
+  REQUIRE(StartRuntimeWithPool(main_server, kMainPort, compose,
+                               work / "main.log"));
+  REQUIRE(RunCliTimed({"federation", "register", "--main-port",
+                       std::to_string(kMainPort), "--fed-name", "nopool",
+                       "--fed-id", std::to_string(kFedId), "--fed-port",
+                       std::to_string(kFedPort)},
+                      60) == 0);
+  SetEnvStr("CLIO_PORT", std::to_string(kMainPort));
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  clio::run::fed_test::Client echo(clio::run::PoolId(721, 0));
+  CheckHeldThenRefused(echo, clio::run::PoolQuery::Federated(kFedId), kFedPort,
+                       compose);
+  StopRuntimes({{kFedPort, &fed}, {kMainPort, &main_server}});
+  fs::remove_all(work);
+}
+
+TEST_CASE("Cluster - a request for a pool that never comes is refused",
+          "[missing_pool][peer_refuse]") {
+  // Two nodes of one cluster on this host, told apart by port. They must not
+  // bind loopback only: that makes a runtime ignore its hostfile.
+  constexpr unsigned kPort0 = 10820;
+  constexpr unsigned kPort1 = 10830;
+  const fs::path work = fs::temp_directory_path() / "cluster_refuse_test";
+  fs::remove_all(work);
+  fs::create_directories(work);
+  setenv("CLIO_WAIT_SERVER", "20", 1);
+  const fs::path hostfile = work / "hostfile";
+  std::ofstream(hostfile) << "127.0.0.1:" << kPort0 << "\n127.0.0.1:" << kPort1
+                          << "\n";
+  const fs::path compose = WriteHeldConfigs(work, hostfile.string());
+
+  clio::run::test::RuntimeServer node0;
+  clio::run::test::RuntimeServer node1;
+  SetEnvStr("CLIO_TEST_SERVER_LOG", (work / "node1.log").string());
+  REQUIRE(node1.Start(kPort1, "0.0.0.0"));
+  SetEnvStr("CLIO_TEST_SERVER_LOG", (work / "node0.log").string());
+  REQUIRE(node0.Start(kPort0, "0.0.0.0"));
+  REQUIRE(node0.WaitForReady());
+  REQUIRE(node1.WaitForReady());
+  REQUIRE(RunCliTimed({"compose", "start", compose.string()}, 60) == 0);
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  clio::run::fed_test::Client echo(clio::run::PoolId(721, 0));
+  CheckHeldThenRefused(echo, clio::run::PoolQuery::Physical(1), kPort1,
+                       compose);
+  StopRuntimes({{kPort1, &node1}, {kPort0, &node0}});
   fs::remove_all(work);
 }
 

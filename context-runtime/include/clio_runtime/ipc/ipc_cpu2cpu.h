@@ -55,6 +55,15 @@ struct IpcCpu2Cpu {
    */
   static Future<Task> AdmitShm(LoadTaskArchive &archive);
 
+  /**
+   * Answer a SHM client request that is not going to run (#1760): the
+   * client's task ends with `rc`.
+   * @param ipc IpcManager
+   * @param request The received request, not deserialized.
+   * @param rc The return code for the client's task.
+   */
+  static void Refuse(IpcManager *ipc, const LoadTaskArchive &request, int rc);
+
   /** Deserialize task from SHM ring buffer on runtime side (inbound). */
   static clio::run::shared_ptr<clio::run::Task> RecvIn(
       IpcManager *ipc, Future<Task> &future,

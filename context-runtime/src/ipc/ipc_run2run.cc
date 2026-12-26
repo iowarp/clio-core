@@ -1214,37 +1214,112 @@ bool IpcManagerRun2Run::AllContainersPresent(
 void IpcManagerRun2Run::ReplayDeferredRecv() {
   auto *ipc_manager = CLIO_IPC;
   auto *pool_manager = CLIO_POOL_MANAGER;
+  const std::chrono::milliseconds wait(
+      CLIO_CONFIG_MANAGER->GetHeldRequestWaitMs());
   std::list<DeferredRecv> ready;
+  std::list<DeferredRecv> expired;
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lk(deferred_recv_mutex_);
     if (deferred_recv_.empty()) return;
-    const auto now = std::chrono::steady_clock::now();
     for (auto it = deferred_recv_.begin(); it != deferred_recv_.end();) {
       if (AllContainersPresent(pool_manager, it->archive)) {
         ready.splice(ready.end(), deferred_recv_, it++);
-        continue;
+      } else if (now - it->arrived >= wait) {
+        expired.splice(expired.end(), deferred_recv_, it++);
+      } else {
+        ++it;
       }
-      const float waited =
-          std::chrono::duration<float>(now - it->arrived).count();
-      if (waited >= kDeferredRecvTimeoutSec) {
-        const auto &infos = it->archive.GetTaskInfos();
-        HLOG(kError,
-             "[RecvIn] dropping {} deferred task(s) (first: pool {} method {} "
-             "from node {}): its pool was never composed here in {} s",
-             infos.size(), infos.front().pool_id_, infos.front().method_id_,
-             infos.front().task_id_.node_id_,
-             static_cast<clio::run::u32>(waited));
-        it = deferred_recv_.erase(it);
-        continue;
-      }
-      ++it;
     }
+  }
+  for (auto it = expired.begin(); it != expired.end();) {
+    if (!RefuseHeld(*it)) {
+      if (now - it->arrived < wait + kRefusalRetry) {
+        ++it;  // tried again in the next tick
+        continue;
+      }
+      const auto &info = it->archive.GetTaskInfos().front();
+      HLOG(kError, "[RecvIn] a request from node {} for missing pool {} could "
+           "not be answered; dropping it", it->archive.sender_node_,
+           info.pool_id_);
+    }
+    it->transport->ClearRecvHandles(it->archive);
+    it = expired.erase(it);
+  }
+  if (!expired.empty()) {
+    std::lock_guard<std::mutex> lk(deferred_recv_mutex_);
+    deferred_recv_.splice(deferred_recv_.end(), expired);
   }
   for (auto &d : ready) {
     HLOG(kInfo, "[RecvIn] replaying {} deferred task(s) now that their pool exists",
          d.archive.GetTaskInfos().size());
     for (const auto &task_info : d.archive.GetTaskInfos()) {
       RecvInHandleOne(ipc_manager, pool_manager, task_info, d.archive, d.transport);
+    }
+    d.transport->ClearRecvHandles(d.archive);
+  }
+}
+
+bool IpcManagerRun2Run::RefuseHeld(const DeferredRecv &held) {
+  auto *ipc_manager = CLIO_IPC;
+  const clio::run::LoadTaskArchive &request = held.archive;
+  const auto &infos = request.GetTaskInfos();
+  std::string addr = request.fed_ret_addr_;
+  int port = request.client_port_;
+  const bool federated = request.federated_ != 0;
+  if (!federated) {
+    const clio::run::Host *host = ipc_manager->GetHost(request.sender_node_);
+    if (host == nullptr) {
+      HLOG(kError, "[RecvIn] can't answer a request for pool {}: its sender, "
+           "node {}, is not in the host table", infos.front().pool_id_,
+           request.sender_node_);
+      return true;  // trying again would not help
+    }
+    addr = host->ip_address;
+    port = static_cast<int>(host->PortOr(CLIO_CONFIG_MANAGER->GetPort()));
+  }
+  ctp::lbm::Transport *conn = ipc_manager->GetOrCreateClient(
+      addr, port, federated ? "fedresp" : "resp");
+  if (conn == nullptr) return false;
+  clio::run::SaveTaskArchive answer(clio::run::MsgType::kSerializeOut, conn);
+  StampSender(answer);
+  answer.federated_ = request.federated_;
+  answer.refused_rc_ = static_cast<clio::run::u32>(kPeerLacksPoolRc);
+  answer.task_infos_ = infos;
+  ctp::lbm::LbmContext ctx(ctp::lbm::LBM_SYNC);
+  if (conn->Send(answer, ctx) != 0) return false;
+  HLOG(kError,
+       "[RecvIn] refused {} request(s) from {}:{} (first: pool {} method {}): "
+       "the pool did not appear here within {} ms "
+       "(runtime.held_request_wait_ms)",
+       infos.size(), addr, port, infos.front().pool_id_,
+       infos.front().method_id_, CLIO_CONFIG_MANAGER->GetHeldRequestWaitMs());
+  return true;
+}
+
+void IpcManagerRun2Run::FailRefused(const clio::run::LoadTaskArchive &archive) {
+  for (const auto &info : archive.GetTaskInfos()) {
+    const size_t net_key = info.task_id_.net_key_;
+    const clio::run::u32 replica_id = info.task_id_.replica_id_;
+    bool ours = false;
+    {
+      // net_key is a recycled address: the origin may have given up long ago,
+      // and another task may have its key now. unique_ tells them apart.
+      std::lock_guard<std::mutex> lk(send_map_mutex_);
+      auto *origin = send_map_.find(net_key);
+      if (origin != nullptr && replica_id < (*origin)->Subtasks().size()) {
+        const auto &replica = (*origin)->Subtasks()[replica_id];
+        ours = !replica.IsNull() &&
+               replica->task_id_.unique_ == info.task_id_.unique_;
+      }
+    }
+    HLOG(kError, "[RecvOut] pool {} is not on the node that was asked to run "
+         "method {} (rc {}){}", info.pool_id_, info.method_id_,
+         static_cast<int>(archive.refused_rc_),
+         ours ? "" : "; its task had already ended");
+    if (ours) {
+      HandleTaskProgressResult(net_key, replica_id, /*gone=*/true, /*gen=*/0,
+                               static_cast<int>(archive.refused_rc_));
     }
   }
 }
@@ -1287,6 +1362,7 @@ void IpcManagerRun2Run::ReplayDeferredClientRecv() {
   auto *pool_manager = CLIO_POOL_MANAGER;
   std::list<DeferredClientRecv> ready;
   std::list<DeferredClientRecv> expired;
+  const clio::run::u32 wait_ms = CLIO_CONFIG_MANAGER->GetHeldRequestWaitMs();
   {
     std::lock_guard<std::mutex> lk(deferred_client_mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -1295,8 +1371,7 @@ void IpcManagerRun2Run::ReplayDeferredClientRecv() {
       const auto &info = it->archive.GetTaskInfos().front();
       if (pool_manager->IsClientAdmissible(info.pool_id_)) {
         ready.splice(ready.end(), deferred_client_recv_, it++);
-      } else if (std::chrono::duration<float>(now - it->arrived).count() >=
-                 kDeferredRecvTimeoutSec) {
+      } else if (now - it->arrived >= std::chrono::milliseconds(wait_ms)) {
         expired.splice(expired.end(), deferred_client_recv_, it++);
       } else {
         ++it;
@@ -1308,10 +1383,16 @@ void IpcManagerRun2Run::ReplayDeferredClientRecv() {
   for (auto &d : expired) {
     const auto &info = d.archive.GetTaskInfos().front();
     HLOG(kError,
-         "[ClientRecv] dropping a client request for pool {} method {} "
-         "(client pid {}): the pool was never created here in {} s",
-         info.pool_id_, info.method_id_, info.task_id_.pid_,
-         static_cast<clio::run::u32>(kDeferredRecvTimeoutSec));
+         "[ClientRecv] refusing a client request for pool {} method {} "
+         "(client pid {}): the pool did not appear here within {} ms "
+         "(runtime.held_request_wait_ms)",
+         info.pool_id_, info.method_id_, info.task_id_.pid_, wait_ms);
+    if (d.mode == clio::run::IpcMode::kShm) {
+      clio::run::IpcCpu2Cpu::Refuse(ipc_manager, d.archive, kUnknownPoolRc);
+    } else {
+      clio::run::IpcCpu2CpuZmq::Refuse(ipc_manager, d.mode, d.transport,
+                                       d.archive, d.recv_info, kUnknownPoolRc);
+    }
     ReleaseDeferredClientRecv(d);
   }
   for (auto &d : ready) {
@@ -1630,7 +1711,7 @@ void IpcManagerRun2Run::RegisterOriginProgress(
 }
 
 void IpcManagerRun2Run::FinishOriginSend(size_t net_key) {
-  std::vector<clio::run::u32> deferred;
+  std::vector<std::pair<clio::run::u32, int>> deferred;
   {
     std::lock_guard<std::mutex> lk(send_map_mutex_);
     auto it = progress_map_.find(net_key);
@@ -1640,9 +1721,9 @@ void IpcManagerRun2Run::FinishOriginSend(size_t net_key) {
     it->second.sending = false;
     deferred.swap(it->second.deferred_gone);
   }
-  for (clio::run::u32 rid : deferred) {
+  for (const auto &[rid, rc] : deferred) {
     HandleTaskProgressResult(static_cast<clio::run::u64>(net_key), rid,
-                             /*gone=*/true, /*gen=*/0);
+                             /*gone=*/true, /*gen=*/0, rc);
   }
 }
 
@@ -1865,7 +1946,7 @@ void IpcManagerRun2Run::FailInFlightToNode(clio::run::u64 node_id) {
 void IpcManagerRun2Run::HandleTaskProgressResult(clio::run::u64 net_key,
                                                  clio::run::u32 replica_id,
                                                  bool gone,
-                                                 clio::run::u64 gen) {
+                                                 clio::run::u64 gen, int rc) {
   if (!gone) {
     return;  // still running on its node -> keep waiting
   }
@@ -1903,8 +1984,10 @@ void IpcManagerRun2Run::HandleTaskProgressResult(clio::run::u64 net_key,
     auto pit = progress_map_.find(static_cast<size_t>(net_key));
     if (pit != progress_map_.end() && pit->second.sending) {
       auto &dg = pit->second.deferred_gone;
-      if (std::find(dg.begin(), dg.end(), replica_id) == dg.end()) {
-        dg.push_back(replica_id);
+      if (std::none_of(dg.begin(), dg.end(), [replica_id](const auto &d) {
+            return d.first == replica_id;
+          })) {
+        dg.emplace_back(replica_id, rc);
       }
       return;
     }
@@ -1923,12 +2006,12 @@ void IpcManagerRun2Run::HandleTaskProgressResult(clio::run::u64 net_key,
     origin_task = *sit;
   }
   HLOG(kWarning,
-       "[TaskProgress] replica {} of task {} is Gone on its node; completing "
-       "origin with network-timeout RC (#628)",
-       replica_id, origin_task->task_id_);
+       "[TaskProgress] replica {} of task {} will not be answered; completing "
+       "origin with rc {} (#628)",
+       replica_id, origin_task->task_id_, rc);
   // Preserve partial results already aggregated from replicas that answered;
-  // signal the shortfall with a network-timeout RC.
-  origin_task->SetReturnCode(kRun2RunNetworkTimeoutRC);
+  // signal the shortfall with the given RC.
+  origin_task->SetReturnCode(rc);
   clio::run::u32 completed =
       origin_task->CompletedReplicas().fetch_add(1) + 1;
   if (completed == origin_task->Subtasks().size()) {
@@ -1953,6 +2036,11 @@ int IpcManagerRun2Run::RecvOut(clio::run::LoadTaskArchive &archive,
 
   if (archive.federated_ != 0) {
     NoteFederatedReply(archive);
+  }
+
+  if (archive.refused_rc_ != 0) {
+    FailRefused(archive);
+    return 0;
   }
 
   int rc = RecvOutDeserialize(pool_manager, task_infos, archive);

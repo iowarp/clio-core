@@ -1578,6 +1578,19 @@ if(CLIO_CORE_ENABLE_TESTS)
       TIMEOUT 300
     )
   endforeach()
+  # #1760: a request for a pool that never appears is answered with an error.
+  foreach(_no_pool_mode SHM TCP IPC)
+    string(TOLOWER "${_no_pool_mode}" _no_pool_lc)
+    add_test(
+      NAME cr_ipc_transport_${_no_pool_lc}_missing_pool
+      COMMAND ${IPC_TRANSPORT_MODES_TEST_TARGET} "IpcTransportMode - ${_no_pool_mode} Pool Never Appears"
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    set_tests_properties(cr_ipc_transport_${_no_pool_lc}_missing_pool PROPERTIES
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+      TIMEOUT 300
+    )
+  endforeach()
   endif()  # NOT WIN32 (ipc_transport_modes tests)
 
   # Shutdown Battletest (issue #710) — POSIX-only. Each scenario runs in its

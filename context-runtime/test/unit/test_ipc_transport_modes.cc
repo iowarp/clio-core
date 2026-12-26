@@ -44,6 +44,7 @@
 #include "../runtime_server.h"
 
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <chrono>
@@ -53,6 +54,7 @@
 
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/bdev/bdev_tasks.h>
+#include <clio_runtime/ipc/ipc_run2run.h>
 
 using namespace clio::run;
 
@@ -175,6 +177,41 @@ void SubmitBeforePoolExists(const std::string &mode_name,
   REQUIRE(early.Wait(30));
   REQUIRE(early->return_code_ == 0);
   REQUIRE(early->blocks_.size() > 0);
+}
+
+/**
+ * Ask a runtime for a pool that never comes: the request must end with
+ * kUnknownPoolRc once the wait is over, not stay without an answer (#1760).
+ * The connection must still work afterwards.
+ * @param mode_name client transport: SHM, TCP or IPC
+ * @param mode the same as the client reports it
+ * @param pool_major Major id of the missing pool; distinct per mode.
+ */
+void RefusedWithoutPool(const std::string &mode_name, IpcMode mode,
+                        clio::run::u32 pool_major) {
+  constexpr int kWaitMs = 3000;
+  const std::string conf = "held_request_" + mode_name + ".yaml";
+  std::ofstream(conf) << "runtime:\n  num_threads: 4\n"
+                         "  held_request_wait_ms: "
+                      << kWaitMs << "\n";
+  clio::run::test::SetEnvVar("CLIO_SERVER_CONF", conf.c_str());
+  clio::run::test::RuntimeServer server;
+  REQUIRE(server.Start());
+  REQUIRE(server.WaitForReady());
+  clio::run::test::SetEnvVar("CLIO_IPC_MODE", mode_name.c_str());
+  clio::run::test::SetEnvVar("CLIO_WITH_RUNTIME", "0");
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  REQUIRE(CLIO_IPC->GetIpcMode() == mode);
+
+  clio::run::bdev::Client client(clio::run::PoolId(pool_major, 0));
+  const auto t0 = std::chrono::steady_clock::now();
+  auto lost = client.AsyncAllocateBlocks(clio::run::PoolQuery::Local(), 4096);
+  REQUIRE(lost.Wait(30));
+  REQUIRE(static_cast<int>(lost->GetReturnCode()) ==
+          clio::run::kUnknownPoolRc);
+  REQUIRE(std::chrono::steady_clock::now() - t0 >=
+          std::chrono::milliseconds(kWaitMs * 9 / 10));
+  SubmitTasksForMode("after_refusal_" + mode_name);
 }
 
 // The runtime server is launched out-of-process via clio::run::test::RuntimeServer
@@ -311,6 +348,21 @@ TEST_CASE("IpcTransportMode - TCP Task Before Pool Exists",
   REQUIRE(CLIO_IPC->GetIpcMode() == IpcMode::kTcp);
 
   SubmitBeforePoolExists("tcp", 9102);
+}
+
+TEST_CASE("IpcTransportMode - SHM Pool Never Appears",
+          "[ipc_transport][shm][missing_pool]") {
+  RefusedWithoutPool("SHM", IpcMode::kShm, 9111);
+}
+
+TEST_CASE("IpcTransportMode - TCP Pool Never Appears",
+          "[ipc_transport][tcp][missing_pool]") {
+  RefusedWithoutPool("TCP", IpcMode::kTcp, 9112);
+}
+
+TEST_CASE("IpcTransportMode - IPC Pool Never Appears",
+          "[ipc_transport][ipc][missing_pool]") {
+  RefusedWithoutPool("IPC", IpcMode::kIpc, 9113);
 }
 
 SIMPLE_TEST_MAIN()

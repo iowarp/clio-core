@@ -216,7 +216,11 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
       LoadTaskArchive *archive = it->second.get();
       archive->ResetBulkIndex();
       archive->msg_type_ = MsgType::kSerializeOut;
-      *archive >> (*task_ptr);
+      if (archive->refused_rc_ != 0) {
+        task_ptr->SetReturnCode(archive->refused_rc_);  // not run (#1760)
+      } else {
+        *archive >> (*task_ptr);
+      }
       claimed = true;
     }
   }
