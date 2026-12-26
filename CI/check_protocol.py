@@ -9,6 +9,14 @@ every layout it stands for.
   CI/check_protocol.py --update   after raising the number: write the lock
   CI/check_protocol.py --same     the code changed but no layout or meaning
                                   did: write the lock, keep the number
+  CI/check_protocol.py --base REF also check that nobody else took the same
+                                  number for other layouts: REF is the commit
+                                  this one is merged into
+
+Two branches can both raise the number to N. "raised_for" is a hash of all
+layouts at the raise, on the line after the number, so git reports a conflict
+when the second one is merged. Take the base branch's CI/protocol.json then,
+raise the number again and run --update.
 """
 import hashlib
 import json
@@ -20,12 +28,14 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCK = ROOT / 'CI' / 'protocol.json'
 NUMBER = 'context-runtime/include/clio_runtime/protocol.h'
+LIGHTBEAM = 'context-transport-primitives/lightbeam/include/clio_ctp/lightbeam/'
 # Hashed as a whole, without comments and layout of the text.
 WHOLE = [
     'context-runtime/include/clio_runtime/task_archives.h',
     'context-runtime/include/clio_runtime/pool_query.h',
-    'context-transport-primitives/lightbeam/include/clio_ctp/lightbeam/'
-    'lightbeam.h',
+    LIGHTBEAM + 'lightbeam.h',
+    LIGHTBEAM + 'shm_mpsc_transport.h',
+    LIGHTBEAM + 'shm_transport.h',
     'context-transfer-engine/core/include/clio_cte/core/shm_wtc.h',
     'context-transfer-engine/core/include/clio_cte/core/shm_metadata_cache.h',
 ]
@@ -53,12 +63,16 @@ def code(path):
 
 
 def fields(path):
-  """The marked data members and the serialization calls of a task header."""
+  """A task header's marked data members and serialization calls, and its
+  constants and enums: return codes, flags and modes go over the wire too."""
   text = code(path)
   found = [(m.start(), m.group(0)) for m in re.finditer(
       r'^\s*(?:IN|OUT|INOUT|TEMP)\s[^;]*;', text, re.M)]
   found += [(m.start(), m.group(0)) for m in re.finditer(
       r'\bar\s*\([^;]*;|\bar\.\w+\s*\([^;]*;', text)]
+  found += [(m.start(), m.group(0)) for m in re.finditer(
+      r'\bconstexpr\s[\w:<> ]*[&*]?\s*\w+(?:\s*=|\()[^;{]*;|'
+      r'\benum\s[^;{]*\{[^}]*\}|^#define\s+TASK_\w+(?:.*\\\n)*.*', text, re.M)]
   return '\n'.join(t for _, t in sorted(found))
 
 
@@ -80,7 +94,9 @@ def layouts():
   """@return {file: hash of its layout}"""
   tasks = [n for n in git_files('*_tasks.h') if not SKIP.search(n)]
   texts = {n: fields(n) for n in tasks + SERIALIZED}
-  texts.update({n: code(n) for n in WHOLE})
+  methods = [n for n in git_files('*/autogen/*_methods.h')
+             if not SKIP.search(n)]
+  texts.update({n: code(n) for n in WHOLE + methods})
   for name in git_files(f'{PACKED}/include/*.h', f'{PACKED}/src/*.cc'):
     calls = packed(name)
     if name == PACKED_OPS:
@@ -91,11 +107,57 @@ def layouts():
           for n, t in sorted(texts.items())}
 
 
+def digest(found):
+  """@return one hash for all layouts"""
+  return hashlib.sha256(json.dumps(found, sort_keys=True).encode()
+                        ).hexdigest()[:16]
+
+
+def check_base(ref, now):
+  """@return 0 unless `ref` has this number for other layouts, or a higher
+  one"""
+  shown = subprocess.run(['git', 'show', f'{ref}:CI/protocol.json'], cwd=ROOT,
+                         capture_output=True, text=True)
+  if shown.returncode != 0:
+    known = subprocess.run(['git', 'cat-file', '-e', f'{ref}^{{commit}}'],
+                           cwd=ROOT, capture_output=True)
+    if known.returncode != 0:
+      print(f'::error::there is no commit {ref} to compare with')
+      return 1
+    print(f'{ref} has no protocol number yet')
+    return 0
+  base = json.loads(shown.stdout)
+  if now['number'] > base['number'] or (
+      now['number'] == base['number'] and
+      now['raised_for'] == base['raised_for']):
+    return 0
+  print(f'::error file={NUMBER}::the number is {now["number"]}, but {ref} '
+        f'already has {base["number"]} for other layouts. Raise '
+        f'kProtocolVersion to {base["number"] + 1} and run '
+        'CI/check_protocol.py --update')
+  return 1
+
+
+def read_lock():
+  """@return the recorded state, None if there is none"""
+  if not LOCK.exists():
+    return None
+  try:
+    return json.loads(LOCK.read_text())
+  except ValueError:
+    sys.exit('CI/protocol.json is not valid. After a merge conflict: take the '
+             "base branch's version, raise kProtocolVersion above its number, "
+             'and run CI/check_protocol.py --update')
+
+
 def main():
   number = int(re.search(r'kProtocolVersion = (\d+);', code(NUMBER)).group(1))
-  now = {'number': number, 'layouts': layouts()}
   arg = sys.argv[1] if len(sys.argv) > 1 else ''
-  old = json.loads(LOCK.read_text()) if LOCK.exists() else None
+  old, found = read_lock(), layouts()
+  kept = old is not None and old['number'] == number
+  now = {'number': number,
+         'raised_for': old['raised_for'] if kept else digest(found),
+         'layouts': found}
   changed = [] if old is None else sorted(
       n for n in set(old['layouts']) | set(now['layouts'])
       if old['layouts'].get(n) != now['layouts'].get(n))
@@ -104,8 +166,13 @@ def main():
       print(f'The number is still {number}. Raise kProtocolVersion in '
             f'{NUMBER} first, or use --same if no layout changed.')
       return 1
+    if arg == '--same' and old is not None and old['number'] != number:
+      print(f'The number went from {old["number"]} to {number}: run --update.')
+      return 1
     LOCK.write_text(json.dumps(now, indent=1) + '\n')
     return 0
+  if arg == '--base' and check_base(sys.argv[2], now) != 0:
+    return 1
   if old == now:
     print(f'protocol {number}: {len(now["layouts"])} files as recorded')
     return 0

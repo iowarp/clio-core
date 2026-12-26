@@ -39,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "clio_runtime/protocol.h"
 #include "clio_runtime/types.h"
@@ -130,6 +131,34 @@ class PeerProtocols {
    */
   bool ServesForeign(u64 node) const {
     return Foreign(node) && Get(node).serving;
+  }
+
+  /**
+   * Whether a node may open its stores, by what the others have said.
+   * @param nodes all node ids
+   * @param self the node that asks
+   * @param other out: the node that forbids it, plus one, or 0. One on another
+   *        number that serves does. One that only starts does too, unless a
+   *        node on this number serves: then the volume is known to be this
+   *        build's, and the other one stops by itself.
+   * @return whether that is final; otherwise more answers may change it
+   */
+  bool MayServe(const std::vector<u64> &nodes, u64 self, u64 *other) const {
+    u64 serves = 0, starts = 0;
+    bool own_serves = false, silent = false;
+    for (u64 n : nodes) {
+      if (n == self || n >= nodes_) continue;
+      const Peer peer = Get(n);
+      if (!peer.known) {
+        silent = true;
+      } else if (peer.number == OwnProtocol()) {
+        own_serves |= peer.serving;
+      } else {
+        (peer.serving ? serves : starts) = n + 1;
+      }
+    }
+    *other = serves != 0 ? serves : own_serves ? 0 : starts;
+    return serves != 0 || (!silent && *other == 0);
   }
 
   /**

@@ -1783,6 +1783,7 @@ bool IpcManager::WaitForLocalServer() {
 retry_attempt:
   ++attempt_idx;
   if (!SameProtocolAsRuntime()) return false;
+  runtime_foreign_.store(false, std::memory_order_release);
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
       CreateTaskId(), kAdminPoolId, PoolQuery::Local());
@@ -1795,6 +1796,11 @@ retry_attempt:
   // Wait for response with per-attempt timeout
   if (!future.Wait(per_attempt)) {
     task.reset();
+    if (runtime_foreign_.load(std::memory_order_acquire)) {
+      HLOG(kError, "The runtime runs another build and does not serve this "
+           "client. Use programs and a runtime from the same build");
+      return false;
+    }
     float elapsed = std::chrono::duration<float>(
         std::chrono::steady_clock::now() - attempt_start).count();
     if (total_timeout > 0 && elapsed >= total_timeout) {
@@ -1804,6 +1810,7 @@ retry_attempt:
       HLOG(kError, "1. Clio runtime is not running");
       HLOG(kError, "2. Runtime failed to start");
       HLOG(kError, "3. Network connectivity issues");
+      HLOG(kError, "4. The runtime is from an older build that can't say so");
       return false;
     }
     HLOG(kWarning, "Attempt {} timed out after {}s; recreating DEALER",
@@ -2409,31 +2416,24 @@ bool IpcManager::AgreeOnProtocol() {
   const std::vector<u64> nodes = GetNodeIds();
   const auto end = std::chrono::steady_clock::now() +
                    std::chrono::duration<double>(kProtocolWaitSec);
-  auto count = [&](auto pred) {
-    return std::count_if(nodes.begin(), nodes.end(), [&](u64 n) {
-      return n != self && n < kHeardSlots && pred(n);
-    });
-  };
-  auto silent = [&](u64 n) { return !protocols_.Get(n).known; };
-  auto foreign = [&](u64 n) { return protocols_.Foreign(n); };
-  while (control_thread_.joinable() && count(silent) > 0 &&
-         count(foreign) == 0 && std::chrono::steady_clock::now() < end) {
+  u64 other = 0;  // the node that forbids it, plus one
+  while (control_thread_.joinable() &&
+         !protocols_.MayServe(nodes, self, &other) &&
+         std::chrono::steady_clock::now() < end) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  if (count(foreign) == 0) {
+  if (other == 0) {
     protocol_agreed_.store(true, std::memory_order_release);
     // Again: a node that asked in between was told that this one is starting.
-    if (count(foreign) == 0) return true;
+    protocols_.MayServe(nodes, self, &other);
+    if (other == 0) return true;
     protocol_agreed_.store(false, std::memory_order_release);
   }
-  const auto it = std::find_if(nodes.begin(), nodes.end(), [&](u64 n) {
-    return n != self && n < kHeardSlots && foreign(n);
-  });
+  protocol_refused_ = true;
   HLOG(kError, "this node ({}) does not start: node {} runs another build (its "
        "protocol number is {}, this node's is {}). No store was opened. "
        "Install the same build on every node, then start this one again", self,
-       it != nodes.end() ? *it : self,
-       it != nodes.end() ? ProtocolNumberOf(*it) : 0, OwnProtocol());
+       other - 1, ProtocolNumberOf(other - 1), OwnProtocol());
   // Go on answering for a moment: if the other one is starting too, it must
   // hear of this node, and stop as well.
   std::this_thread::sleep_for(
@@ -5340,6 +5340,7 @@ void IpcManager::RecvZmqClientThread() {
       if (archive->ForeignProtocol()) {
         LogForeignMessage(*archive, "the runtime");
         recv_transport->ClearRecvHandles(*archive);
+        runtime_foreign_.store(true, std::memory_order_release);
         continue;
       }
 

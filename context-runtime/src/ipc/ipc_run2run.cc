@@ -890,7 +890,10 @@ void IpcManagerRun2Run::SendOut(clio::run::shared_ptr<clio::run::Task> origin_ta
   }
 
   clio::run::u64 target_node_id = origin_task->pool_query_.GetReturnNode();
-  if (ipc_manager->ForeignProtocol(target_node_id)) return;  // drops it anyway
+  if (ipc_manager->ForeignProtocol(target_node_id)) {
+    EraseRecvEntry(origin_task);  // that node would drop the answer
+    return;
+  }
 
   // The answer to a liveness probe goes out even to a node we hold dead:
   // the prober marks us alive only when it gets this answer (a round trip,

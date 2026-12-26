@@ -178,6 +178,9 @@ bool IpcCpu2CpuZmq::RecvOut(IpcManager *ipc,
            task_ptr->method_);
       next_report_s *= 2.0f;
     }
+    if (ipc->runtime_foreign_.load(std::memory_order_acquire)) {
+      return false;  // it answers nothing; the reason has been logged
+    }
     if (ipc->client_finalized_.load(std::memory_order_acquire)) {
       HLOG(kWarning,
            "Recv: client finalized mid-wait; failing task (issue #970)");

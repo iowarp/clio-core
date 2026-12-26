@@ -207,7 +207,8 @@ public:
   const std::vector<TaskInfo> &GetTaskInfos() const { return task_infos_; }
 
   /** @return whether a build on another protocol number sent this message.
-   *          Nothing but the number was read from it: drop it. */
+   *          Nothing was read from it but the number and, unless the build is
+   *          from before the number, client_port_: drop it. */
   bool ForeignProtocol() const { return protocol_mark_ != ProtocolMark(); }
 
   /**
@@ -332,9 +333,9 @@ public:
 
   template <typename Ar>
   void serialize(Ar &ar) {
-    ar(protocol_mark_);
+    ar(protocol_mark_, client_port_);  // never change these two
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
+    ar(task_infos_, msg_type_, sender_node_, sender_inc_,
        federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
     serializer_.Finalize();
     ar(buffer_);
@@ -499,9 +500,15 @@ public:
   template <typename Ar>
   void serialize(Ar &ar) {
     ar(protocol_mark_);
-    if (ForeignProtocol()) return;
+    if (ProtocolOf(protocol_mark_) != 0) ar(client_port_);
+    if (ForeignProtocol()) {
+#if !CTP_IS_GPU
+      client_info_.cut_ = true;  // the transport discards the rest
+#endif
+      return;
+    }
     ar(send, recv, send_bulks, recv_bulks);
-    ar(task_infos_, msg_type_, client_port_, sender_node_, sender_inc_,
+    ar(task_infos_, msg_type_, sender_node_, sender_inc_,
        federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
     ar(data_);
     // Reinitialize deserializer with new data
@@ -512,10 +519,10 @@ public:
 };
 
 /**
- * Log, for one of every 1000 messages, that a message from another build was
- * dropped.
- * @param archive the message; only its protocol number was read
- * @param sender who it came from, for the text
+ * Log that a message from another build was dropped, once a minute for each
+ * sender.
+ * @param archive the message; its transport noted who sent it
+ * @param sender what the sender is, for the text
  */
 void LogForeignMessage(const NetTaskArchive &archive, const char *sender);
 

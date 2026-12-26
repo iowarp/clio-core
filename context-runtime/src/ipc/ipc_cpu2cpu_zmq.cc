@@ -30,6 +30,59 @@ static constexpr double kClientResponseRetryDropSec = 5.0;
 namespace {
 
 /**
+ * Open, or reuse, the connection on which a client takes its responses.
+ * @param ipc The runtime IpcManager (owns the dial-back connection cache).
+ * @param identity The client's ZMQ routing identity ("hostname:pid").
+ * @param client_port The client's advertised response-listener port.
+ * @return the connection, or null if the client named no usable address
+ */
+std::shared_ptr<ctp::lbm::Transport> DialBack(IpcManager *ipc,
+                                              const std::string &identity,
+                                              int client_port) {
+  // Fast path: open (or reuse) a dedicated dial-back DEALER to the
+  // client's ephemeral response listener at <identity-host>:<client_port>
+  // and route the response there, off the inbound ROUTER's sock_mtx_. A
+  // DEALER has a single peer so it auto-routes with no identity frame.
+  // This requires the client to advertise a response port (client_port_)
+  // AND present a parseable "hostname:pid" routing identity.
+  size_t colon = identity.find(':');
+  const bool parseable_identity =
+      colon != std::string::npos &&
+      identity.find_first_not_of(
+          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+          "0123456789.-:") == std::string::npos;
+  if (client_port <= 0 || !parseable_identity) return nullptr;
+  std::string host = identity.substr(0, colon);
+  // Same-host client: dial loopback. The host part of the identity is
+  // the client's gethostname(); when it matches ours the client is on
+  // this machine, so 127.0.0.1 is both always resolvable and free of
+  // the LAN-interface firewall rules an external hostname would need.
+  // The cache key stays the full identity, so distinct clients never
+  // alias.
+  if (host == ctp::SystemInfo::GetHostname()) {
+    host = "127.0.0.1";
+  }
+  return ipc->GetOrCreateClientByIdentity(identity, host, client_port);
+}
+
+/**
+ * Tell a client from another build why it is not served. All it reads of the
+ * answer is this runtime's protocol number, and that is all it needs.
+ * @param ipc The runtime IpcManager.
+ * @param message The client's message, dropped otherwise.
+ */
+void RefuseForeignClient(IpcManager *ipc, const LoadTaskArchive &message) {
+  LogForeignMessage(message, "a client");
+  // A build from before the number would take the answer for a broken one.
+  if (ProtocolOf(message.protocol_mark_) == 0) return;
+  auto dial_back = DialBack(ipc, message.client_info_.identity_,
+                            message.client_port_);
+  if (dial_back == nullptr) return;
+  SaveTaskArchive answer(MsgType::kSerializeOut, dial_back.get());
+  dial_back->Send(answer);
+}
+
+/**
  * Point a TCP client request's response at the client's dial-back listener.
  * TCP clients advertise an ephemeral response-listener port; open (or reuse
  * from the connection cache) a dedicated dial-back DEALER to
@@ -50,33 +103,8 @@ void RouteTcpResponse(IpcManager *ipc, const std::string &identity,
   // dial-back connection so a retry gets a fresh connection.
   future_shm->client_identity_ = identity;
   future_shm->client_response_port_ = client_port;
-  // Fast path: open (or reuse) a dedicated dial-back DEALER to the
-  // client's ephemeral response listener at <identity-host>:<client_port>
-  // and route the response there, off the inbound ROUTER's sock_mtx_. A
-  // DEALER has a single peer so it auto-routes with no identity frame.
-  // This requires the client to advertise a response port (client_port_)
-  // AND present a parseable "hostname:pid" routing identity.
-  std::shared_ptr<ctp::lbm::Transport> dial_back;
-  size_t colon = identity.find(':');
-  const bool parseable_identity =
-      colon != std::string::npos &&
-      identity.find_first_not_of(
-          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-          "0123456789.-:") == std::string::npos;
-  if (client_port > 0 && parseable_identity) {
-    std::string host = identity.substr(0, colon);
-    // Same-host client: dial loopback. The host part of the identity is
-    // the client's gethostname(); when it matches ours the client is on
-    // this machine, so 127.0.0.1 is both always resolvable and free of
-    // the LAN-interface firewall rules an external hostname would need.
-    // The cache key stays the full identity, so distinct clients never
-    // alias.
-    if (host == ctp::SystemInfo::GetHostname()) {
-      host = "127.0.0.1";
-    }
-    dial_back =
-        ipc->GetOrCreateClientByIdentity(identity, host, client_port);
-  }
+  std::shared_ptr<ctp::lbm::Transport> dial_back =
+      DialBack(ipc, identity, client_port);
   // The inbound ROUTER is recv-only: responses NEVER go back over it (a
   // worker Send racing the recv thread on the same non-thread-safe ZMQ
   // socket is exactly what forced sock_mtx_ and deadlocked force_net).
@@ -350,7 +378,7 @@ bool IpcCpu2CpuZmq::RecvIn(IpcManager *ipc, u32 &tasks_received) {
         break;
       }
       if (archive.ForeignProtocol()) {
-        LogForeignMessage(archive, "a client");
+        RefuseForeignClient(ipc, archive);
         transport->ClearRecvHandles(archive);
         continue;
       }

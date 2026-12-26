@@ -49,7 +49,12 @@ namespace clio::run {
  * RAISE IT BY ONE with every change to any of these, also when a field is
  * only added, moved or given another meaning: the reader takes the bytes for
  * what its own build says they are. CI/check_protocol.py fails when a layout
- * changed and the number did not; it says what to do.
+ * changed and the number did not, or when two branches took the same number
+ * for different layouts; it says what to do.
+ *
+ * What must never change, so that every later build can still say who it is:
+ * the first two values of a message (the number and a client's port), the
+ * number in pings and pongs, and the second line of the pid record.
  *
  * What a build on another number does: a node that is starting stops, two
  * nodes that both serve refuse each other's messages and their clients' file

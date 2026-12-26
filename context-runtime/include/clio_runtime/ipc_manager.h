@@ -1209,10 +1209,14 @@ class IpcManager {
    * nodes for their protocol numbers. Nodes that do not answer within
    * kProtocolWaitSec are taken to be down; they ask this one when they start.
    * From a true answer on, this node counts as serving.
-   * @return false if a node on another number serves or is starting too; the
-   *         reason is logged, and this runtime must not go on
+   * @return false if a node on another number serves, or is starting while no
+   *         node on this one's serves yet; the reason is logged, and this
+   *         runtime must not go on
    */
   bool AgreeOnProtocol();
+  /** @return whether AgreeOnProtocol() said no: do not serve, and do not wait
+   *          for a runtime here either */
+  bool ProtocolRefused() const { return protocol_refused_; }
   /**
    * Whether a node on another protocol number is serving now. No longer once
    * that node has been declared dead and is silent, or runs this build.
@@ -2449,6 +2453,8 @@ class IpcManager {
   // is THIS client that is gone, and reconnecting during teardown would build
   // transports that the caller is in the middle of destroying.
   std::atomic<bool> client_finalized_{false};
+  /** Client: the runtime said that it is another build (see protocol.h). */
+  std::atomic<bool> runtime_foreign_{false};
 
   // A client-side in-flight async submission, tracked by net_key. The async
   // recv thread marks the task complete (Task::is_complete_/is_new_data_) and
@@ -2514,6 +2520,7 @@ class IpcManager {
   /** ForeignServing(); written by the control thread. */
   std::atomic<u64> foreign_server_{0};
   std::atomic<bool> protocol_agreed_{false};  ///< this node serves
+  bool protocol_refused_ = false;             ///< see ProtocolRefused()
   /**
    * Whether this client can work with the runtime on its node, by the
    * protocol number in the runtime's pid record. Read before anything is sent

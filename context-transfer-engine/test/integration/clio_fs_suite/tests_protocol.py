@@ -3,6 +3,7 @@ build is played by this one with CLIO_TEST_PROTOCOL_VERSION set, or it is a
 real one: CLIO_SUITE_OTHER_BIN=<its bin directory>."""
 import contextlib
 import os
+import socket
 import time
 
 from suite import TestUnsupported, test
@@ -165,6 +166,78 @@ def t_two_builds_start_together(ctx):
               f'node{i} does not say why it stopped')
 
 
+@test('good_node_restarts_beside_wrong', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_good_node_restarts_beside_wrong(ctx):
+  """Node 0 serves. Nodes 1 and 2 start at the same time, 2 with another
+  build. Only node 2 may stop; node 1 must come back and work."""
+  cl, met = ctx.cl, 0
+  for k in range(12):
+    ctx.ok(k % 3, 'write_file', path=ctx.p(f'f{k}'), size=65536, seed=k,
+           fsync=True)
+  for _ in range(4):
+    for i in (1, 2):
+      cl.kill_fuse(ctx.hosts[i])
+      cl.kill_runtime(ctx.hosts[i])
+    size = _log_size(ctx, ctx.hosts[1])
+    wrong = _log_size(ctx, ctx.hosts[2])
+    with _other_build(cl):
+      cl.start_runtime(ctx.hosts[2])
+    cl.start_runtime(ctx.hosts[1])
+    ctx.check(_await_log(ctx, ctx.hosts[2], _STOPPED, wrong, 90),
+              'the wrong build does not stop')
+    ctx.check(_gone(ctx, 2), 'the wrong build goes on running')
+    ctx.check(cl.runtime_up(ctx.hosts[1]) is True, 'the good node stopped too')
+    # Did it see the other one starting? Else the round showed nothing.
+    met += _await_log(ctx, ctx.hosts[1], r'node \d+ runs another build', size,
+                      20)
+    ctx.check(cl.runtime_pid(ctx.hosts[1]), 'the good node stopped too')
+    ctx.check(cl.mount(ctx.hosts[1]) is True, 'the good node does not mount')
+    cl.agents.pop(ctx.hosts[1], None)
+    _start_node(ctx, 2)
+    _await_working(ctx, range(3))
+  ctx.metrics['rounds_in_which_they_met'] = f'{met} of 4'
+  ctx.check(met > 0, 'the two never started at the same time')
+  for i in range(3):
+    for k in range(12):
+      _same(ctx, i, ctx.p(f'f{k}'), k)
+
+
+def _remote_client_refused(ctx, h):
+  """The same by the network address, as from another machine: that client
+  can't look at the runtime's record, so the runtime has to tell it."""
+  cl = ctx.cl
+  addr = socket.gethostbyname(h)
+  remote = {'CLIO_SERVER_ADDR': addr, 'CLIO_X': 'TCP'}
+  before = {k: cl.extra_env.get(k) for k in remote}
+  log, rt_size = cl.log_path(h, 'fuse'), _log_size(ctx, h)
+  with open(log, 'rb') as f:
+    size = len(f.read())
+  t0 = time.time()
+  try:
+    cl.extra_env.update(remote)
+    with _other_build(cl):
+      cl._launch_fuse(h)
+  finally:
+    for k, v in before.items():
+      if v is None:
+        cl.extra_env.pop(k)
+      else:
+        cl.extra_env[k] = v
+  while cl.fuse_pid(h) and time.time() - t0 < 60:
+    time.sleep(0.2)
+  ctx.metrics['remote_refused_after_s'] = round(time.time() - t0, 1)
+  ctx.check(not cl.fuse_pid(h) and time.time() - t0 < 10,
+            'the remote client does not stop at once')
+  with open(log, errors='replace') as f:
+    f.seek(size)
+    ctx.check('The runtime runs another build' in f.read(),
+              'the remote client does not say why')
+  ctx.check(_await_log(ctx, h, r"from a client '[^']+' at [\d.:a-f]+ that runs "
+                       'another build', rt_size, 60),
+            'the runtime does not say who it refused')
+
+
 @test('client_of_other_build', 'fault', min_nodes=1, redeploy_after=True,
       timeout=600)
 def t_client_of_other_build(ctx):
@@ -198,6 +271,7 @@ def t_client_of_other_build(ctx):
     with open(log, errors='replace') as f:
       f.seek(size)
       ctx.check('runs another build' in f.read(), 'it does not say why')
+    _remote_client_refused(ctx, h)
   ctx.check(cl.runtime_pid(h) == pid, 'the runtime did not survive')
   ctx.check(cl.mount(h) is True, 'the right build does not mount')
   _same(ctx, 0, ctx.p('f'), 1)
