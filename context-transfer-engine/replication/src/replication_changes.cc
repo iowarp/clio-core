@@ -481,6 +481,10 @@ clio::run::TaskResume Runtime::HandoffPush(
       NoteCopiesMissed(tag, name, task->Id().Container());
     }
     LogHandback(tag, name, task->offset_, task->age_plus_one_, false, 0);
+    // The end of a round drops what the caches above hold from before it. One
+    // that landed later (its stand-in was down when this node returned) must
+    // do it itself, or every read keeps seeing the older copy (#1801).
+    if (!OwedRound()) CLIO_IPC->NoteHandbackLanded();
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
