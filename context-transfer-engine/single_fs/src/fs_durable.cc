@@ -216,7 +216,7 @@ int Fs::CheckLayout() {
     if (opt_.convert_old) return 0;
     HLOG(kError, "single_fs {}: not mounting: converting this store to the "
          "current layout was begun and not finished. Set "
-         "CLIO_SINGLE_FS_CONVERT=1 to finish it. Nothing was changed",
+         "convert_old: true to finish it. Nothing was changed",
          opt_.name);
     return EPROTO;
   }
@@ -230,7 +230,7 @@ int Fs::CheckLayout() {
   if (committed_.layout < kLayoutSharedData && !opt_.convert_old) {
     HLOG(kError, "single_fs {}: not mounting: formatted by an older version "
          "with one data tag per file (layout {}); this version keeps file data "
-         "in one shared tag. Either set CLIO_SINGLE_FS_CONVERT=1 to convert "
+         "in one shared tag. Either set convert_old: true to convert "
          "the store at the next mount: there is no way back, the older version "
          "can never use it again. Or copy the files out with the older "
          "version. Nothing was changed", opt_.name, committed_.layout);

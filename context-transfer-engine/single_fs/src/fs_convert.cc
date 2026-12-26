@@ -255,7 +255,7 @@ int Fs::ConvertOldData() {
   if (rc != 0) {
     HLOG(kError, "single_fs {}: the conversion stopped: {}. Every page is "
          "still in its old or its new place. Mount again with "
-         "CLIO_SINGLE_FS_CONVERT=1 to go on. If a page can't be read, it stops "
+         "convert_old: true to go on. If a page can't be read, it stops "
          "there again until the core can read it", opt_.name, rc);
   }
   return rc;

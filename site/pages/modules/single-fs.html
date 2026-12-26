@@ -334,9 +334,9 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
   Default 0, off. <code>unwritten reads</code> counts the reads answered
   as holes without the store.</dd>
-  <dt>CLIO_SINGLE_FS_CONVERT</dt>
-  <dd>1 converts a store of the first single_fs builds at mount; see
-  <a href="#convert">below</a>. Default 0: the mount refuses such a
+  <dt>convert_old</dt>
+  <dd>true converts a store of the first single_fs builds at mount; see
+  <a href="#convert">below</a>. Default false: the mount refuses such a
   store.</dd>
 </dl>
 
@@ -345,7 +345,7 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
 (<code>&lt;name&gt;/d/&lt;inode&gt;</code>); now all files share one. No
 release contains the old layout, but builds from <code>main</code> between
 7 December 2026 and the change do. A mount refuses such a store and
-changes nothing. With <code>CLIO_SINGLE_FS_CONVERT=1</code> the mount
+changes nothing. With <code>convert_old: true</code> the mount
 converts it first:</p>
 <ul>
   <li><strong>There is no way back.</strong> The old build can never use the
