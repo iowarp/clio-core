@@ -303,6 +303,21 @@ TEST_CASE("TagXattr - the mark of a deleted tag stays", "[cte][tag_xattr]") {
   REQUIRE(Get(tag, clio::cte::core::kTagGoneKey, &v));
   REQUIRE(v == "birth");
   REQUIRE(size_rc() == clio::cte::core::kBlobGoneRc);
+  // A blob that outlived the delete is not listed as the tag's (#1800).
+  auto *ipc = CLIO_IPC;
+  auto buf = ipc->AllocateBuffer(16);
+  std::memset(buf.ptr_, 1, 16);
+  auto put = cte->AsyncPutBlob(tag, "late", 0, 16,
+                               buf.shm_.template Cast<void>(), 1.0f);
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  ipc->FreeBuffer(buf);
+  auto list = cte->AsyncGetContainedBlobs(tag, clio::run::PoolQuery::Local());
+  list.Wait();
+  REQUIRE(list->GetReturnCode() == 1);
+  REQUIRE(list->blob_names_.empty());
+  auto db = cte->AsyncDelBlob(tag, "late");
+  db.Wait();
   REQUIRE(Del(tag, clio::cte::core::kTagGoneKey) == 0);
   REQUIRE(size_rc() == 1);
 }

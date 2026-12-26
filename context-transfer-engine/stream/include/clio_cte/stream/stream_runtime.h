@@ -369,6 +369,9 @@ class Runtime : public clio::run::Container {
    * @param boot the boot id
    */
   void NoteLogBoot(const std::string &boot);
+  /** Restart: delete what may be left of the staged copies of merged appends,
+   *  except those of open plans. mu_ held. */
+  void ReapMergedLocked();
   /** Append a boot record to `recs` (mu_ held). */
   static void AddBootRecord(
       const std::string &boot,
@@ -415,8 +418,24 @@ class Runtime : public clio::run::Container {
   void Enqueue(PendingAppend p);
   /** Start the periodic drain if it is not running. */
   void EnsureSequence();
-  /** Restart: re-queue the staged appends this node originated. */
+  /**
+   * Restart: re-queue the staged appends this node originated. Asks each
+   * container still in unlisted_ whose node is up; the others stay there and
+   * the drain asks them once they are back (#1800).
+   */
   clio::run::TaskResume RecoverStaged();
+  /** @return whether every staged append this node accepted before the restart
+   *  is queued: each container, or the one with its copies while it was down,
+   *  has listed them. Until then the drain sends nothing. q_mu_ held. */
+  bool AllListedLocked() const;
+  /**
+   * Re-queue one staged append if this node originated it.
+   * @param name name of its staged blob
+   * @param requeued incremented if it was queued
+   * @param ok set to false if nobody could say whether the blob is there
+   */
+  clio::run::TaskResume RequeueStaged(std::string name, size_t *requeued,
+                                      bool *ok);
   /**
    * Hold a task until Create has bound the CTE clients and reopened the
    * stream log. The container takes tasks as soon as it is registered,
@@ -471,6 +490,8 @@ class Runtime : public clio::run::Container {
   std::unordered_set<clio::cte::core::TagId> suspect_;
   /** Merge plans interrupted by a restart wait to be finished (mu_). */
   bool plans_pending_ = false;
+  /** When those that failed are tried again (mu_, steady clock). */
+  std::chrono::steady_clock::time_point finish_again_{};
   /** How long restored streams wait for reconciliation at most (s). */
   static constexpr int kRestoreGateS = 120;
   /** Restored streams not yet reconciled (see UnverifiedStreams; mu_). */
@@ -478,6 +499,8 @@ class Runtime : public clio::run::Container {
   /** When the restore gate gives up and releases everything. */
   std::chrono::steady_clock::time_point gate_deadline_{};
   std::unordered_map<clio::cte::core::TagId, clio::run::u64> dropped_;
+  /** Merged appends: when their staged copy was deleted (wall ns), or 0 while
+   *  it may still be there. */
   std::unordered_map<std::string, clio::run::u64> merged_names_;
   std::unordered_map<clio::run::u64, StreamPlan> open_plans_;
   clio::run::u64 next_plan_id_ = 1;
@@ -502,8 +525,18 @@ class Runtime : public clio::run::Container {
   clio::run::u64 counter_ = 0;
   clio::run::u64 enq_seq_ = 0;  ///< last local_seq_ handed out
   bool seq_started_ = false;
+  /** Containers that have not told yet, since the restart, which staged
+   *  appends they hold. */
+  std::set<clio::run::u32> unlisted_;
+  /** Those whose copies were listed while they were down. */
+  std::set<clio::run::u32> listed_by_copy_;
+  bool listing_ = false;  ///< a RecoverStaged is under way
+  /** When the drain asks them again (steady clock). */
+  std::chrono::steady_clock::time_point list_again_{};
   /** Staged blobs whose appends are merged (or discarded), to delete. */
   std::vector<std::string> to_delete_;
+  /** Not before this (steady clock); after a delete that failed. */
+  std::chrono::steady_clock::time_point reap_after_{};
   std::atomic<clio::run::u64> pending_count_{0};
 };
 
