@@ -1872,6 +1872,12 @@ TEST_CASE("sync result: every client reports a failed write once (#1732)",
   REQUIRE(one.Add(tag, a2));  // a node's next failure replaces its last
   REQUIRE(one.Of(tag).size() == 2);
   REQUIRE(!one.Add(tag, a2));
+  // One without a loss is kept next to the node's loss, not in its place.
+  const clio::run::u64 a3 = clio::cte::core::kFailureNoLoss | (1ull << 48) | 12;
+  REQUIRE(one.Add(tag, a3));
+  REQUIRE(one.Of(tag).size() == 3);
+  REQUIRE(!one.Add(tag, a2));
+  REQUIRE(!one.Add(tag, a3));
   REQUIRE(one.Of(other).empty());
   // A broadcast hands the caller the failures of all nodes.
   SyncTagTask origin;

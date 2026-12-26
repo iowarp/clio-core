@@ -59,6 +59,7 @@
 
 #include <clio_cte/core/blob_batch.h>
 #include <clio_cte/core/blob_placement.h>
+#include <clio_cte/core/known_failures.h>
 #include <clio_cte/core_shm_cache_writethru/core_shm_cache_writethru_runtime.h>
 #include <clio_runtime/evlat.h>
 
@@ -121,7 +122,7 @@ void Runtime::NoteLandedHomes(const std::vector<FlushRecord> &recs,
   }
 }
 
-clio::run::u64 Runtime::NextFailureId() {
+clio::run::u64 Runtime::NextFailureId(clio::run::u32 rc) {
   constexpr int kTimeBits = 48;  // microseconds: wraps after nine years
   const auto now = static_cast<clio::run::u64>(
       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -132,7 +133,8 @@ clio::run::u64 Runtime::NextFailureId() {
   do {
     next = std::max(now, last + 1);
   } while (!last_failure_us_.compare_exchange_weak(last, next));
-  return (static_cast<clio::run::u64>(container_id_ + 1) << kTimeBits) |
+  return (rc == kDropOwedRc ? clio::cte::core::kFailureNoLoss : 0) |
+         (static_cast<clio::run::u64>(container_id_ + 1) << kTimeBits) |
          (next & ((1ull << kTimeBits) - 1));
 }
 
@@ -142,11 +144,9 @@ clio::run::u32 Runtime::TagErrorFor(clio::cte::core::SyncTagTask *task) {
     return view_.TakeTagError(tag.major_, tag.minor_);
   }
   clio::run::u64 id = 0;
-  const clio::run::u32 rc = view_.TagFailure(tag.major_, tag.minor_, &id);
-  const auto &known = task->known_failures_;
-  if (id == 0 || std::find(known.begin(), known.end(), id) != known.end()) {
-    return view_.TakeGlobalError();
-  }
+  const clio::run::u32 rc = view_.TagFailure(tag.major_, tag.minor_,
+                                             task->known_failures_, &id);
+  if (id == 0) return view_.TakeGlobalError();
   task->failures_.push_back(id);
   return rc;
 }
@@ -414,7 +414,7 @@ clio::run::TaskResume Runtime::RetryGroup(const std::vector<FlushRecord> &recs,
       HLOG(kError, "core_shm_cache_writethru: flush of {}.{}/{} failed rc={}",
            recs[i].key_.major_, recs[i].key_.minor_, recs[i].key_.name_, rc);
       view_.SetTagError(recs[i].key_.major_, recs[i].key_.minor_, rc,
-                        NextFailureId());
+                        NextFailureId(rc));
       // The tier below is full: stop acknowledging buffered puts whose
       // bytes cannot land either; write them through until one fits (#1447).
       if (clio::cte::core::PutRcIsNoSpace(rc)) view_.SetTierFull(true);
@@ -543,7 +543,7 @@ clio::run::TaskResume Runtime::LandGroups(
       if (fr.size_ == 0) continue;
       if (told && owing.count(fr.home_) == 0) continue;
       view_.SetTagError(fr.key_.major_, fr.key_.minor_,
-                        kDropOwedRc, NextFailureId());
+                        kDropOwedRc, NextFailureId(kDropOwedRc));
     }
   }
   CLIO_CO_RETURN;

@@ -1349,6 +1349,7 @@ inline TagEntry *View::FindTagLocked(u32 major, u32 minor, bool insert) {
   free_slot->minor_ = minor;
   free_slot->sticky_rc_.store(0, std::memory_order_relaxed);
   free_slot->fail_id_ = 0;
+  free_slot->owed_id_ = 0;
   free_slot->fail_rc_ = 0;
   free_slot->name_len_ = 0;
   free_slot->name_hash_ = 0;
@@ -1386,21 +1387,32 @@ inline void View::SetTagError(u32 major, u32 minor, u32 rc, u64 id) {
   if (!slot.compare_exchange_strong(expected, rc) && expected == kRcDropOwed) {
     slot.store(rc);
   }
-  if (t != nullptr) {
-    const bool keep = rc == kRcDropOwed && t->fail_id_ != 0;
+  if (t == nullptr) return;
+  if (rc == kRcDropOwed) {
+    t->owed_id_ = id;
+  } else {
     t->fail_id_ = id;
-    if (!keep) t->fail_rc_ = rc;
+    t->fail_rc_ = rc;
   }
 }
 
-inline u32 View::TagFailure(u32 major, u32 minor, u64 *id) {
+inline u32 View::TagFailure(u32 major, u32 minor,
+                            const std::vector<u64> &known, u64 *id) {
   *id = 0;
   if (root_ == nullptr) return 0;
   Guard g(this, root_->tag_lock_);
   TagEntry *t = FindTagLocked(major, minor, false);
-  if (t == nullptr || t->fail_id_ == 0) return 0;
-  *id = t->fail_id_;
-  return t->fail_rc_;
+  if (t == nullptr) return 0;
+  const auto fresh = [&known](u64 f) {
+    return f != 0 && std::find(known.begin(), known.end(), f) == known.end();
+  };
+  if (fresh(t->fail_id_)) {
+    *id = t->fail_id_;
+    return t->fail_rc_;
+  }
+  if (!fresh(t->owed_id_)) return 0;
+  *id = t->owed_id_;
+  return kRcDropOwed;
 }
 
 inline u32 View::TakeTagError(u32 major, u32 minor) {

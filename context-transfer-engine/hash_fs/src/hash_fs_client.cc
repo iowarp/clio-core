@@ -460,7 +460,8 @@ int Client::SyncTagDurable(const clio::cte::core::TagId &tag, bool *lost_node,
 
 clio::run::u32 Client::TakeWriteFailure(const clio::cte::core::TagId &tag) {
   clio::run::u64 id = 0;
-  const clio::run::u32 rc = Cte()->CachedTagFailure(tag, &id);
+  const clio::run::u32 rc =
+      Cte()->CachedTagFailure(tag, ReportedFailures().Of(tag), &id);
   return id != 0 && ReportedFailures().Add(tag, id) ? rc : 0;
 }
 

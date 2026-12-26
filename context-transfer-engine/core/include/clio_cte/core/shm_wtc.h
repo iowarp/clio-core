@@ -269,8 +269,10 @@ struct TagEntry {
   u32 minor_;
   std::atomic<u32> sticky_rc_;     /**< first failed flush of this tag */
   u32 name_len_;                   /**< kTagNameValid */
-  u64 fail_id_;                    /**< latest failed flush, 0: none; stays */
-  u32 fail_rc_;                    /**< its rc */
+  u64 fail_id_;                    /**< latest flush that lost bytes, 0: none;
+                                        stays */
+  u64 owed_id_;                    /**< latest that lost none (kRcDropOwed) */
+  u32 fail_rc_;                    /**< rc of fail_id_ */
   u32 pad_;
   u64 name_hash_;                  /**< KeyHash of the name (NameSlot key) */
   u64 size_;                       /**< kTagAttrValid: total bytes */
@@ -831,8 +833,8 @@ class View {
   void ForgetTagCreated(u32 major, u32 minor);
   /**
    * Record a failed flush for a tag: for TakeTagError (first error sticks)
-   * and for TagFailure (the latest). One without a loss (kRcDropOwed) never
-   * hides one with a loss.
+   * and for TagFailure (the latest). One without a loss (kRcDropOwed) is kept
+   * apart, so that neither hides the other or brings it up again.
    * @param major the tag's major id
    * @param minor the tag's minor id
    * @param rc the flush's rc
@@ -840,14 +842,16 @@ class View {
    */
   void SetTagError(u32 major, u32 minor, u32 rc, u64 id);
   /**
-   * Read a tag's latest failed flush. It stays until the tag is dropped, so
-   * that every client learns of it, each once by the id (#1732).
+   * Read a tag's latest failed flush that the caller doesn't know yet, one
+   * that lost bytes before one that didn't. They stay until the tag is
+   * dropped, so that every client learns of them, each once by the id (#1732).
    * @param major the tag's major id
    * @param minor the tag's minor id
+   * @param known ids of the failures the caller has reported
    * @param id receives the failure's id, 0 if there is none
    * @return the failed flush's rc, or 0
    */
-  u32 TagFailure(u32 major, u32 minor, u64 *id);
+  u32 TagFailure(u32 major, u32 minor, const std::vector<u64> &known, u64 *id);
   /** @return and clear the error of tags the tag table had no room for */
   u32 TakeGlobalError() { return root_->global_rc_.exchange(0); }
   /** Return and clear a tag's sticky error (0 = none). */

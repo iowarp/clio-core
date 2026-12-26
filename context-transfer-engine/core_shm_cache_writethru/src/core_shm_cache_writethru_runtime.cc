@@ -703,7 +703,8 @@ bool Runtime::PassOnTagNote(const TagId &tag, TagNote *n) {
   }
   if (late) {
     // Some node may go on serving the old size: this sync says so.
-    view_.SetTagError(tag.major_, tag.minor_, kDropOwedRc, NextFailureId());
+    view_.SetTagError(tag.major_, tag.minor_, kDropOwedRc,
+                      NextFailureId(kDropOwedRc));
   }
   return true;
 }

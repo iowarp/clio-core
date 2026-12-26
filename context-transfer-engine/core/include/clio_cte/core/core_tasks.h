@@ -6537,7 +6537,7 @@ struct SyncTagTask : public clio::run::Task {
    *  through ResultRc(). */
   OUT clio::run::u32 data_rc_;
   /** With kSyncKnowsFailures: the failed writes this sync reports, one id
-   *  per node at most. The caller names them from then on. */
+   *  per node at most, a loss first. The caller names them from then on. */
   OUT std::vector<clio::run::u64> failures_;
 
   /** SHM default constructor */

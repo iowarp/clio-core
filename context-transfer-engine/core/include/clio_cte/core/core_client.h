@@ -758,15 +758,19 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
-   * A tag's latest failed flush on this node (wtc::View::TagFailure).
+   * A tag's latest failed flush on this node that the caller doesn't know yet
+   * (wtc::View::TagFailure).
    * @param tag_id the tag
+   * @param known ids of the failures the caller has reported
    * @param id receives the failure's id, 0 if there is none
    * @return its rc; 0 when none or no cache
    */
-  clio::run::u32 CachedTagFailure(const TagId &tag_id, clio::run::u64 *id) {
+  clio::run::u32 CachedTagFailure(const TagId &tag_id,
+                                  const std::vector<clio::run::u64> &known,
+                                  clio::run::u64 *id) {
     *id = 0;
     if (!HasCache()) return 0;
-    return cache_->TagFailure(tag_id.major_, tag_id.minor_, id);
+    return cache_->TagFailure(tag_id.major_, tag_id.minor_, known, id);
   }
 
   /** Wake the cache's flusher (see wtc::View::KickFlusher); no-op without
