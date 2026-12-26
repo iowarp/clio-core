@@ -220,6 +220,7 @@ clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
   CLIO_CO_AWAIT(AwaitCteReady(ready));
   if (!ready) CLIO_CO_RETURN;
   {
+    if (cut_off_.Get(pool_id_)) CLIO_CO_RETURN;  // it may be an old one
     const auto q = clio::run::PoolQuery::DirectId(
         static_cast<clio::run::ContainerId>(container_id_));
     const clio::cte::core::TagId tag = FsUnpack(dir);
@@ -229,7 +230,12 @@ clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
       HLOG(kWarning, "[DIRBLOCK] own copy {}/{} on container {}: size rc {} "
            "size {}", dir, k, container_id_, sz->GetReturnCode(), sz->size_);
     }
-    // "Its owner is down" is what a container without a copy answers then.
+    // "Its owner is down" is what a container without a copy answers then, but
+    // also one with a copy that most nodes don't reach any more.
+    if (sz->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc &&
+        cut_off_.Get(pool_id_)) {
+      CLIO_CO_RETURN;
+    }
     if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
         sz->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc ||
         // Its owner without one, which can't say if there is one elsewhere.
@@ -1129,6 +1135,11 @@ void Runtime::SuspectHome(clio::run::u32 home) {
 }
 
 void Runtime::WatchMembership() {
+  // Most nodes are out of reach and may change files this node's kernel holds
+  // pages of: they go, also those of files that are open.
+  const bool cut_off = cut_off_.Get(pool_id_);
+  if (cut_off && !was_cut_off_) RevokeAllPages();
+  was_cut_off_ = cut_off;
   const clio::run::u64 e = CLIO_IPC->GetMembershipEpoch();
   if (e == seen_member_epoch_) return;
   seen_member_epoch_ = e;

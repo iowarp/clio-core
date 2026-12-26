@@ -39,6 +39,8 @@
 
 #include <clio_cte/shm_hashfs/data_path.h>
 
+#include <clio_cte/core/blob_placement.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -59,7 +61,20 @@ bool DataPath::Bind(hfs::Client *cfs) {
   // ior-easy read 5.6 vs 4.6 GiB/s, ior-hard read 0.54 vs 1.5 GiB/s).
   const char *e = std::getenv("CLIO_SHM_HASHFS_READ_FILL");
   fill_reads_ = e != nullptr && e[0] == '1';
+  auto *ipc = CLIO_CPU_IPC;
+  me_ = static_cast<u32>(ipc->GetNodeId());
+  nodes_ = static_cast<u32>(ipc->GetNumHosts());
   return cfs_ != nullptr && cfs_->Cte()->HasCache();
+}
+
+clio::run::PoolQuery DataPath::CacheQuery(const core::TagId &tag,
+                                          const std::string &page) {
+  if (nodes_ <= 1 || !cfs_->Cte()->CacheAsksHome(me_) ||
+      core::BlobHash(tag, page) % nodes_ != me_) {
+    return clio::run::PoolQuery::Local();
+  }
+  return clio::run::PoolQuery::DirectId(
+      static_cast<clio::run::ContainerId>(me_));
 }
 
 void DataPath::NoteWritten(u64 id, u64 end) {
@@ -86,7 +101,7 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     // container, which orders it against what the segment buffers.
     const u32 prc = cte->PutBlob(tag, hfs::PageName(cur), page_off, len,
                                  data + done, -1.0f, nullptr, 0u,
-                                 clio::run::PoolQuery::Local());
+                                 CacheQuery(tag, hfs::PageName(cur)));
     if (prc == core::kDataAwayRc) {
       // The page's owner can't tell whether the page exists. hash_fs asks the
       // file's home whether this write needs it.
@@ -138,7 +153,7 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
       }
     }
     const u32 grc = cte->GetBlob(tag, name, page_off, len, dst + done, 0u,
-                                 nullptr, clio::run::PoolQuery::Local());
+                                 nullptr, CacheQuery(tag, name));
     if (grc == 1) {
       // A hole. A remote miss may still have copied its unfilled transfer
       // buffer (issue #1448): zero it again.

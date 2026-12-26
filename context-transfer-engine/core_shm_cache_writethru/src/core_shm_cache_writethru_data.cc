@@ -401,6 +401,12 @@ clio::run::TaskResume Runtime::PutBlob(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->GetBlobName();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     const bool plain =
         view_.Ready() &&
         (task->flags_ & ~wtc::kPerBlobPutFlags) == 0 &&
@@ -646,6 +652,12 @@ clio::run::TaskResume Runtime::DelBlob(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->blob_name_.str();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     CLIO_CO_AWAIT(WaitBlobFlushed(task->tag_id_, name));
     CLIO_CO_AWAIT(BeginChainWrite(task->tag_id_, name));
     if (view_.Ready()) {
@@ -814,6 +826,12 @@ clio::run::TaskResume Runtime::GetBlob(
   }
   {
     const std::string name = task->GetBlobName();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     auto *ipc = CLIO_IPC;
     char *dst = task->blob_data_.IsNull()
                     ? nullptr
@@ -880,6 +898,12 @@ clio::run::TaskResume Runtime::GetBlobSize(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->blob_name_.str();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     const TagId tag = task->tag_id_;
     clio::run::u64 size = 0;
     if (task->replica_ == 0 && view_.Ready() &&

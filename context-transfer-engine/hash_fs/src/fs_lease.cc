@@ -218,6 +218,17 @@ void Runtime::RevokeDirLeases(clio::run::u64 dir) {
   }
 }
 
+void Runtime::RevokeAllPages() {
+  RevokeAllLeases();
+  std::lock_guard<std::mutex> g(lease_mu_);
+  const clio::run::u64 until = SteadyMs() + kMaxDaemonLeaseMs;
+  std::vector<clio::run::u64> ids;
+  for (const auto &d : daemons_) ids.push_back(d.first);
+  for (clio::run::u64 id : ids) {
+    QueueRevokeLocked(id, kRevokeAll, kRevokePages, "", until, false);
+  }
+}
+
 void Runtime::RevokeAllLeases() {
   std::lock_guard<std::mutex> g(lease_mu_);
   const clio::run::u64 now = SteadyMs();

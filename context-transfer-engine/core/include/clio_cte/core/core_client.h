@@ -788,6 +788,17 @@ class Client : public clio::run::ContainerClient {
   }
 
   /**
+   * Whether the cache asks a container for its blobs each time instead of
+   * serving them from the segment (wtc::Root::dead_homes_).
+   * @param home the container
+   */
+  bool CacheAsksHome(clio::run::u32 home) const {
+    return HasCache() && home < 64 &&
+           (cache_->GetRoot()->dead_homes_.load(std::memory_order_acquire) >>
+                home & 1) != 0;
+  }
+
+  /**
    * Write a blob region from a caller-owned buffer and wait for it.
    *
    * SHM cache path first, always when a cache is connected: the bytes are

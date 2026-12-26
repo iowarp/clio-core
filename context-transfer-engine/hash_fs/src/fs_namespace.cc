@@ -805,8 +805,9 @@ clio::run::TaskResume Runtime::UndoShrink(std::shared_ptr<InodeState> fi,
                                           clio::run::u64 id,
                                           clio::run::u64 size, FsResp &resp) {
   CLIO_TASK_BODY_BEGIN
-  HLOG(kWarning, "filesystem: the new size of inode {} could not be stored; "
-       "its truncate is undone, the size stays {}", id, size);
+  HLOG(kWarning, "filesystem: the new size of inode {} could not be stored, or "
+       "not all of its pages cut; the truncate fails, the size is {}", id,
+       size);
   constexpr int kTries = 5;
   constexpr double kRetryUs = 1000.0;
   clio::run::u32 rc = 0;
@@ -879,11 +880,155 @@ clio::run::TaskResume Runtime::CheckCutPage(std::shared_ptr<InodeState> fi,
     if (new_size >= attr.size_) CLIO_CO_RETURN;
   }
   const clio::cte::core::TagId tag = fi->tag_id_;
-  const std::string name = std::to_string(new_size / kFsPageSize);
-  auto sz = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
-  CLIO_CO_AWAIT(sz);
-  if (sz->GetReturnCode() == clio::cte::core::kDataAwayRc) {
-    resp.rc_ = EHOSTDOWN;
+  const clio::run::u64 page = new_size / kFsPageSize;
+  clio::run::u64 size = 0;
+  clio::run::u32 rc = 0;
+  CLIO_CO_AWAIT(PageSizeAt(tag, page, &size, &rc));
+  resp.rc_ = rc == clio::cte::core::kDataAwayRc ? EHOSTDOWN
+                                                : CutErrno(tag, page, rc);
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+int Runtime::CutErrno(const clio::cte::core::TagId &tag, clio::run::u64 page,
+                      clio::run::u32 cte_rc) {
+  if (!clio::cte::core::IsBlobOwnerAwayRc(cte_rc)) return 0;
+  const clio::run::u32 n =
+      clio::cte::core::PoolContainers(clio::cte::core::kCtePoolId);
+  const std::string name = std::to_string(page);
+  return BlobReadErrno(
+      n <= 1 ? 0 : clio::cte::core::BlobHash(tag, name) % n, cte_rc);
+}
+
+clio::run::TaskResume Runtime::PageSizeAt(clio::cte::core::TagId tag,
+                                          clio::run::u64 page,
+                                          clio::run::u64 *size,
+                                          clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  const std::string name = std::to_string(page);
+  for (int i = 0;; ++i) {
+    auto s = cte_.AsyncGetBlobSize(tag, name, PageQuery(tag, name));
+    CLIO_CO_AWAIT(s);
+    *rc = s->GetReturnCode();
+    *size = *rc == 0 ? s->size_ : 0;
+    if (i >= kPageReadRetries || !clio::cte::core::IsNodeLostRc(*rc)) break;
+    CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CutPage(clio::cte::core::TagId tag,
+                                       clio::run::u64 page, clio::run::u64 keep,
+                                       clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  const std::string name = std::to_string(page);
+  for (int i = 0;; ++i) {
+    if (keep == kDeletePage) {
+      auto d = cte_.AsyncDelBlob(tag, name, PageQuery(tag, name));
+      CLIO_CO_AWAIT(d);
+      *rc = d->GetReturnCode();
+    } else {
+      auto t = cte_.AsyncTruncateBlob(tag, name, keep, PageQuery(tag, name));
+      CLIO_CO_AWAIT(t);
+      *rc = t->GetReturnCode();
+    }
+    if (i >= kPageReadRetries || !clio::cte::core::IsNodeLostRc(*rc)) break;
+    CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::CutPages(clio::cte::core::TagId tag,
+                                        clio::run::u64 new_size,
+                                        clio::run::u64 old_size, PageCut *out) {
+  CLIO_TASK_BODY_BEGIN
+  // The pages are the truth, not the size: a client pushes a file's size
+  // lazily (at close), so the recorded size can trail bytes already stored.
+  const clio::run::u64 first = new_size / kFsPageSize;
+  const clio::run::u64 keep = new_size % kFsPageSize;
+  clio::run::u64 bytes = 0;
+  clio::run::u32 brc = 0;
+  CLIO_CO_AWAIT(PageSizeAt(tag, first, &bytes, &brc));
+  out->gone_ = brc == clio::cte::core::kBlobGoneRc;
+  // Not there: a hole. "Owner lost" is another code.
+  out->cut_ = clio::cte::core::IsBlobAbsentRc(brc) ||
+              (brc == 0 && bytes <= keep);
+  const bool past = brc == 0 && bytes > keep;
+  out->end_ = past ? std::max(old_size, first * kFsPageSize + bytes) : old_size;
+  out->kept_ = out->end_;
+  if (new_size >= out->end_) CLIO_CO_RETURN;
+  out->rc_ = CutErrno(tag, first, brc);
+  if (out->rc_ != 0) CLIO_CO_RETURN;  // nothing is cut yet
+  // Pages up to the recorded end, then on while they exist (the recorded end
+  // may trail stored pages). Bounded probe past the end.
+  constexpr clio::run::u64 kMaxProbePages = 64;
+  const clio::run::u64 last = (out->end_ - 1) / kFsPageSize;
+  clio::run::u64 end = last + 1;
+  while (end <= last + kMaxProbePages) {
+    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(PageSizeAt(tag, end, &bytes, &rc));
+    if (rc != 0) break;  // past the data
+    out->end_ = out->kept_ = end * kFsPageSize + bytes;
+    ++end;
+  }
+  for (; end > first + 1; --end) {
+    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(CutPage(tag, end - 1, kDeletePage, &rc));
+    out->rc_ = CutErrno(tag, end - 1, rc);
+    if (out->rc_ != 0) CLIO_CO_RETURN;
+    out->kept_ = std::min(out->kept_, (end - 1) * kFsPageSize);
+  }
+  // The page may exist on a node that is down. All of it goes.
+  const bool away = brc == clio::cte::core::kDataAwayRc && keep == 0;
+  if (past || away) {
+    clio::run::u32 rc = 0;
+    CLIO_CO_AWAIT(CutPage(tag, first, keep, &rc));
+    out->cut_ = rc == 0 || (away && clio::cte::core::IsBlobAbsentRc(rc));
+    out->rc_ = CutErrno(tag, first, rc);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ZeroPageTail(clio::run::u64 id,
+                                            clio::cte::core::TagId tag,
+                                            clio::run::u64 from,
+                                            clio::run::u64 to, bool cut,
+                                            clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  constexpr clio::run::u64 kZChunk = 64 * 1024;
+  auto *ipc = CLIO_IPC;
+  const clio::run::u64 page = from / kFsPageSize;
+  const std::string name = std::to_string(page);
+  const clio::run::u64 end = to - page * kFsPageSize;
+  for (clio::run::u64 zoff = from % kFsPageSize; zoff < end;) {
+    const clio::run::u64 zlen = std::min(kZChunk, end - zoff);
+    ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
+    if (zbuf.IsNull()) {
+      if (!cut) *rc = EIO;  // else as for a failed put below
+      CLIO_CO_RETURN;
+    }
+    std::memset(zbuf.ptr_, 0, zlen);
+    auto zp = cte_.AsyncPutBlob(tag, name, zoff, zlen,
+                                zbuf.shm_.template Cast<void>(),
+                                page_score_.ScoreOf(page),
+                                ModuleWriteContext(), 0u, PageQuery(tag, name));
+    CLIO_CO_AWAIT(zp);
+    ipc->FreeBuffer(zbuf);
+    // Cut: the old bytes are gone, and the core zeroes the gap when a later
+    // write lands past the blob's end. The size is stored, so the truncate has
+    // happened: a full store must not make it report a failure (#1693).
+    if (zp->GetReturnCode() != 0 && cut) break;
+    if (zp->GetReturnCode() != 0) {
+      HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
+           "[{}, +{}) failed rc={}", id, page, zoff, zlen,
+           zp->GetReturnCode());
+      *rc = ReadErrno(zp->GetReturnCode());
+      CLIO_CO_RETURN;
+    }
+    zoff += zlen;
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -940,89 +1085,22 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
       CLIO_CO_RETURN;
     }
   }
-  // The pages are the truth, not the size: a client pushes a file's size
-  // lazily (at close), so the recorded size can trail bytes already stored.
-  // Cut whatever the boundary page holds past the new end, and let the page
-  // walk below go past the recorded end while pages exist.
-  const clio::run::u64 boundary_page = new_size / kFsPageSize;
-  const clio::run::u64 boundary_off = new_size % kFsPageSize;
-  bool cut = false;  // the boundary page holds nothing past the new end
-  bool gone = false;  // it was deleted (#1766): zeros would bring it back
-  {
-    const std::string bname = std::to_string(boundary_page);
-    auto bs = cte_.AsyncGetBlobSize(tag, bname, PageQuery(tag, bname));
-    CLIO_CO_AWAIT(bs);
-    gone = bs->GetReturnCode() == clio::cte::core::kBlobGoneRc;
-    // Not there: a hole. "Owner lost" is another code.
-    cut = clio::cte::core::IsBlobAbsentRc(bs->GetReturnCode()) ||
-          (bs->GetReturnCode() == 0 && bs->size_ <= boundary_off);
-    // The page may exist on a node that is down. All of it goes.
-    const bool away =
-        bs->GetReturnCode() == clio::cte::core::kDataAwayRc;
-    if (away && boundary_off == 0 && new_size < old_size) {
-      auto tb = cte_.AsyncTruncateBlob(tag, bname, 0, PageQuery(tag, bname));
-      CLIO_CO_AWAIT(tb);
-      cut = tb->GetReturnCode() == 0 ||
-            clio::cte::core::IsBlobAbsentRc(tb->GetReturnCode());
-    }
-    if (bs->GetReturnCode() == 0 && bs->size_ > boundary_off) {
-      auto tb = cte_.AsyncTruncateBlob(tag, bname, boundary_off,
-                                       PageQuery(tag, bname));
-      CLIO_CO_AWAIT(tb);
-      cut = tb->GetReturnCode() == 0;
-      old_size = std::max(old_size, boundary_page * kFsPageSize + bs->size_);
-    }
+  PageCut cut;
+  CLIO_CO_AWAIT(CutPages(tag, new_size, old_size, &cut));
+  if (cut.rc_ != 0) {
+    CLIO_CO_AWAIT(UndoShrink(fi, req.id_, cut.kept_, resp));
+    resp.rc_ = static_cast<clio::run::u32>(cut.rc_);
+    CLIO_CO_RETURN;
   }
-  if (new_size >= old_size) CLIO_CO_RETURN;
-  // Shrink: physically ZERO the boundary page's surviving tail (a later
-  // write past EOF re-extends over it; the old bytes must not reappear
-  // inside what is now a hole), then drop whole pages beyond it.
-  const clio::run::u64 page_tail_end =
-      std::min(kFsPageSize, old_size - boundary_page * kFsPageSize);
-  constexpr clio::run::u64 kZChunk = 64 * 1024;
-  auto *ipc = CLIO_IPC;
-  for (clio::run::u64 zoff = boundary_off; !gone && zoff < page_tail_end;) {
-    const clio::run::u64 zlen = std::min(kZChunk, page_tail_end - zoff);
-    ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
-    if (zbuf.IsNull()) {
-      if (cut) break;  // as for a failed put below
-      resp.rc_ = EIO;
-      CLIO_CO_RETURN;
-    }
-    std::memset(zbuf.ptr_, 0, zlen);
-    auto zp = cte_.AsyncPutBlob(tag, std::to_string(boundary_page), zoff, zlen,
-                                zbuf.shm_.template Cast<void>(),
-                                page_score_.ScoreOf(boundary_page),
-                                ModuleWriteContext(), 0u,
-                                PageQuery(tag, std::to_string(boundary_page)));
-    CLIO_CO_AWAIT(zp);
-    ipc->FreeBuffer(zbuf);
-    if (zp->GetReturnCode() != 0 && cut) {
-      // The old bytes are gone, and the core zeroes the gap when a later write
-      // lands past the blob's end. The size is stored, so the truncate has
-      // happened: a full store must not make it report a failure (#1693).
-      break;
-    }
-    if (zp->GetReturnCode() != 0) {
-      HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
-           "[{}, +{}) failed rc={}", req.id_, boundary_page, zoff, zlen,
-           zp->GetReturnCode());
-      resp.rc_ = ReadErrno(zp->GetReturnCode());
-      CLIO_CO_RETURN;
-    }
-    zoff += zlen;
-  }
-  // Pages up to the recorded end, then on while they exist (the recorded
-  // end may trail stored pages; see above). Bounded probe past the end.
-  constexpr clio::run::u64 kMaxProbePages = 64;
-  const clio::run::u64 last_page = (old_size - 1) / kFsPageSize;
-  for (clio::run::u64 pg = boundary_page + 1;
-       pg <= last_page + kMaxProbePages; ++pg) {
-    const std::string pname = std::to_string(pg);
-    auto d = cte_.AsyncDelBlob(tag, pname, PageQuery(tag, pname));
-    CLIO_CO_AWAIT(d);
-    if (pg > last_page && d->GetReturnCode() != 0) break;  // past the data
-  }
+  if (new_size >= cut.end_ || cut.gone_) CLIO_CO_RETURN;
+  // Physically ZERO the last page's surviving tail (a later write past EOF
+  // re-extends over it; the old bytes must not reappear inside what is now a
+  // hole).
+  const clio::run::u64 page_end = (new_size / kFsPageSize + 1) * kFsPageSize;
+  clio::run::u32 zrc = 0;
+  CLIO_CO_AWAIT(ZeroPageTail(req.id_, tag, new_size,
+                             std::min(page_end, cut.end_), cut.cut_, &zrc));
+  if (zrc != 0) resp.rc_ = zrc;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

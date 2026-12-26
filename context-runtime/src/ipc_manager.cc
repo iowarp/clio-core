@@ -2801,6 +2801,7 @@ void IpcManager::SetNodeStateLocked(u64 node_id, NodeState new_state) {
   it->second.state = new_state;
   it->second.state_changed_at = std::chrono::steady_clock::now();
   hosts_cache_valid_ = false;
+  node_states_version_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void IpcManager::SetSelfFenced(bool fenced) { self_fenced_ = fenced; }

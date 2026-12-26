@@ -572,6 +572,14 @@ clio::run::TaskResume Runtime::SyncTag(
 clio::run::TaskResume Runtime::BarrierForward(
     clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> task) {
   CLIO_TASK_BODY_BEGIN
+  if (method == clio::cte::core::Method::kTruncateBlob) {
+    auto t = task.template Cast<clio::cte::core::TruncateBlobTask>();
+    if (RefusesAsOwner(t->tag_id_, t->blob_name_.str(),
+                       t->IsRemote() || t->pool_query_.IsDirectIdMode())) {
+      t->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
+  }
   if (method == clio::cte::core::Method::kMultiDelTag) {
     std::vector<TagId> tags = clio::cte::core::DecodeMultiDelTags(
         task.template Cast<clio::cte::core::MultiDelTagTask>()->tags_);
