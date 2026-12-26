@@ -5098,3 +5098,258 @@ def t_late_handback_is_seen(ctx):
                            seed=2).get('ok')]
   ctx.check(not old, f'{len(old)} reads without the fsynced change a minute '
                      f'after all nodes are back: (node, file) {old[:4]}')
+
+
+def _refuse_files(ctx, name, owner, writer, count, size=65536):
+  """`count` fsynced files whose first page `owner` owns, content seed 1."""
+  files = []
+  for k in range(400):
+    p = ctx.p(f'{name}{k}')
+    ctx.ok(writer, 'write_file', path=p, size=size, seed=1, fsync=True)
+    ino = ctx.ok(writer, 'stat', path=p)['ino']
+    if page_owner(ino, 0, len(ctx.hosts)) == owner:
+      files.append(p)
+    if len(files) == count:
+      return files
+  raise AssertionError(f'too few pages owned by node{owner}')
+
+
+def _refuse_change(ctx, node, files, seed, size=65536):
+  """Overwrite the files in place and fsync; every step must work."""
+  for p in files:
+    h = ctx.ok(node, 'open', path=p, flags='rw')
+    ctx.ok(node, 'fpwrite', h=h, off=0, length=size, seed=seed)
+    ctx.ok(node, 'fsync', h=h)
+    ctx.ok(node, 'close', h=h)
+
+
+def _refuse_start(ctx, i, mount=True):
+  """Start node i. A refusing node's mount may fail; tell whether it is up."""
+  h, cl = ctx.hosts[i], ctx.cl
+  cl.start_runtime(h)
+  ctx.check(cl.runtime_up(h) is True, f'node{i}: runtime did not start')
+  cl.agents.pop(h, None)
+  return cl.mount(h, timeout=300) is True if mount else None
+
+
+def _refuse_wrong(ctx, nodes, files, seed, size=65536):
+  """Reads that succeed with other content than `seed`, and reads that fail.
+  Small reads, which shm_hash keeps in its shared cache, and large ones.
+  @return (wrong, failed), lists of (node, file)"""
+  wrong, failed = [], []
+  for i in nodes:
+    for k, p in enumerate(files):
+      r = ctx.call(i, 'verify_file', path=p, size=size, seed=seed,
+                   chunk=4096 if k % 2 == 0 else 1 << 20)
+      if not r.get('ok'):
+        (wrong if r.get('wrong') else failed).append((i, p))
+  return wrong, failed
+
+
+def _refuse_all_right(ctx, files, seed, what, timeout=90):
+  """Every node reads `seed` in every file within `timeout` seconds."""
+  end = time.time() + timeout
+  while True:
+    wrong, failed = _refuse_wrong(ctx, range(len(ctx.hosts)), files, seed)
+    if not wrong and not failed:
+      return
+    ctx.check(time.time() < end, f'{what}: {len(wrong)} wrong reads '
+              f'{wrong[:3]}, {len(failed)} failed {failed[:3]}')
+    time.sleep(3)
+
+
+def _refuse_kill(ctx, i):
+  ctx.cl.kill_fuse(ctx.hosts[i])
+  ctx.cl.kill_runtime(ctx.hosts[i])
+
+
+@test('returned_node_refuses', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_returned_node_refuses(ctx):
+  """Files are changed while the owner of their page is down. It returns while
+  the node that took the changes is down. No read may show the old content,
+  also not after another restart of the owner, and once that node is back
+  every node reads the changes (#1801)."""
+  owner, standin, writer = 0, 1, 2
+  ctx.ok(writer, 'makedirs', path=ctx.dir)
+  files = _refuse_files(ctx, 'f', owner, writer, 8)
+  _refuse_kill(ctx, owner)
+  time.sleep(40)
+  _refuse_change(ctx, writer, files, 2)
+  _refuse_kill(ctx, standin)
+  time.sleep(5)
+  for turn in ('first start', 'second start'):
+    size = _log_size(ctx, ctx.hosts[owner])
+    up = _refuse_start(ctx, owner)
+    nodes = [owner, writer] if up else [writer]
+    end = time.time() + 45
+    while time.time() < end:
+      wrong, _ = _refuse_wrong(ctx, nodes, files, 2)
+      ctx.check(not wrong, f'{turn}: old content was read: {wrong[:4]}')
+      time.sleep(2)
+    ctx.check(_await_log(ctx, ctx.hosts[owner], r'refuses its data.*node 1',
+                         size, 30), f'{turn}: the log does not name node 1')
+    if turn == 'first start':
+      _refuse_kill(ctx, owner)
+      time.sleep(5)
+  _refuse_start(ctx, standin)
+  if not up:
+    ctx.check(ctx.cl.mount(ctx.hosts[owner], timeout=120) is True,
+              'the owner has no mount although all nodes are back')
+  _refuse_all_right(ctx, files, 2, 'all nodes back')
+  _refuse_change(ctx, owner, files, 3)
+  _refuse_all_right(ctx, files, 3, 'changed after the return', 30)
+
+
+@test('one_node_missing_at_start', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=2400, needs_replication=True)
+def t_one_node_missing_at_start(ctx):
+  """After a clean stop of all nodes, one node stays away. No node holds
+  changes for another, so the others start and serve everything; and what they
+  change for the missing one reaches it when it returns (#1801)."""
+  n = len(ctx.hosts)
+  ctx.ok(0, 'makedirs', path=ctx.dir)
+  files = [_refuse_files(ctx, f'o{o}_', o, 0, 3) for o in range(n)]
+  every = [p for f in files for p in f]
+  seed = 1
+  for missing in range(n):
+    for h in ctx.hosts:
+      ctx.cl.unmount(h)
+    for h in ctx.hosts:
+      ctx.cl.stop_runtime(h)
+    here = [i for i in range(n) if i != missing]
+    for i in here:
+      _refuse_start(ctx, i, mount=False)
+    for i in here:
+      ctx.check(ctx.cl.mount(ctx.hosts[i], timeout=300) is True,
+                f'node{i} has no mount while node{missing} is missing')
+    end = time.time() + 60
+    while True:
+      wrong, failed = _refuse_wrong(ctx, here, every, seed)
+      ctx.check(not wrong, f'node{missing} missing: old: {wrong[:4]}')
+      if not failed:
+        break
+      ctx.check(time.time() < end, f'node{missing} missing: {len(failed)} '
+                                   f'reads fail after a minute: {failed[:4]}')
+      time.sleep(3)
+    seed += 1
+    _refuse_change(ctx, here[0], every, seed)
+    ctx.check(_refuse_start(ctx, missing), f'node{missing}: no mount')
+    _refuse_all_right(ctx, every, seed, f'node{missing} back')
+
+
+@test('give_up_missing_node', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_give_up_missing_node(ctx):
+  """An operator tells a refusing node to go on without the missing one. It
+  serves its older copies. When the missing node does return, its changes count
+  where nothing was changed since; elsewhere they are kept aside and the log
+  says so (#1801)."""
+  owner, standin, writer = 0, 1, 2
+  cl = ctx.cl
+  ctx.ok(writer, 'makedirs', path=ctx.dir)
+  files = _refuse_files(ctx, 'f', owner, writer, 8)
+  _refuse_kill(ctx, owner)
+  time.sleep(40)
+  _refuse_change(ctx, writer, files, 2)
+  _refuse_kill(ctx, standin)
+  time.sleep(5)
+  h = ctx.hosts[owner]
+  size = _log_size(ctx, h)
+  up = _refuse_start(ctx, owner)
+  ctx.check(_await_log(ctx, h, 'refuses its data', size, 60),
+            'the owner does not refuse')
+  give_up = (f'{cl.env_prefix()} timeout 60 {cl.bin_dir}/clio_run pool give-up '
+             '561.0 ')
+  rc, out = sh(h, give_up + str(writer), timeout=80)
+  ctx.check(rc != 0, f'gave up a node that is up: {out[-200:]}')
+  rc, out = sh(h, give_up + str(standin), timeout=80)
+  ctx.check(rc == 0, f'give-up failed: {out[-300:]}')
+  if not up:
+    ctx.check(cl.mount(h, timeout=120) is True, 'no mount after give-up')
+  end = time.time() + 60
+  while True:
+    _, failed = _refuse_wrong(ctx, [owner, writer], files, 1)
+    if not failed:
+      break
+    ctx.check(time.time() < end, f'reads still fail after give-up: {failed}')
+    time.sleep(3)
+  mine, theirs = files[:4], files[4:]
+  _refuse_change(ctx, writer, mine, 3)
+  size = _log_size(ctx, h)
+  _refuse_start(ctx, standin)
+  _refuse_all_right(ctx, mine, 3, 'changed after give-up')
+  _refuse_all_right(ctx, theirs, 2, 'not changed after give-up')
+  ctx.check(_await_log(ctx, h, r'the other one is kept as blob', size, 60),
+            'no word of the refused versions in the log')
+
+
+def _refuse_old_names(ctx, nodes, dirs):
+  """Directories and inodes that are shown as they were before the changes of
+  t_returned_node_refuses_names, and calls that fail.
+  @return (old, failed), lists of (node, what)"""
+  old, failed = [], []
+  asked = [('listdir', '', lambda v: v == ['b', 'c', 'moved', 'new']),
+           ('stat', '/b', lambda v: v['mode'] & 0o777 == 0o600),
+           ('stat', '/c', lambda v: v['size'] == 100)]
+  for i in nodes:
+    for d in dirs:
+      for op, name, right in asked:
+        r = ctx.call(i, op, path=d + name)
+        if not r.get('ok'):
+          failed.append((i, op, d + name))
+        elif not right(r['ret']):
+          old.append((i, op, d + name, r['ret']))
+      for name, there in (('/a', False), ('/moved', True), ('/new', True)):
+        # lexists() hides errors, so ask for the entry itself.
+        r = ctx.call(i, 'stat', path=d + name)
+        missing = not r.get('ok') and 'ENOENT' in str(r.get('err'))
+        if missing if there else r.get('ok'):
+          old.append((i, 'stat', d + name, r.get('err')))
+        elif not r.get('ok') and not missing:
+          failed.append((i, 'stat', d + name))
+  return old, failed
+
+
+@test('returned_node_refuses_names', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1500, needs_replication=True)
+def t_returned_node_refuses_names(ctx):
+  """Like returned_node_refuses, for directories and inodes: while a node is
+  down, files are created, renamed, given another mode and cut. It returns
+  while its stand-in is down. No node may show the state from before the
+  changes, and with all nodes back everything is there (#1801)."""
+  owner, standin, writer = 0, 1, 2
+  dirs = [ctx.p(f'd{k}') for k in range(24)]
+  for d in dirs:
+    ctx.ok(writer, 'makedirs', path=d)
+    for name in 'abc':
+      ctx.ok(writer, 'write_file', path=f'{d}/{name}', size=5000, seed=1,
+             fsync=True)
+  _refuse_kill(ctx, owner)
+  time.sleep(40)
+  for d in dirs:
+    ctx.ok(writer, 'rename', src=f'{d}/a', dst=f'{d}/moved')
+    ctx.ok(writer, 'write_file', path=f'{d}/new', size=10, seed=1, fsync=True)
+    ctx.ok(writer, 'chmod', path=f'{d}/b', mode=0o600)
+    ctx.ok(writer, 'truncate', path=f'{d}/c', size=100)
+  ctx.ok(writer, 'sh', cmd=f'sync -f {ctx.dir}')
+  _refuse_kill(ctx, standin)
+  time.sleep(5)
+  up = _refuse_start(ctx, owner)
+  end = time.time() + 45
+  while time.time() < end:
+    old, _ = _refuse_old_names(ctx, [owner, writer] if up else [writer], dirs)
+    ctx.check(not old, f'{len(old)} old answers while the stand-in is down: '
+                       f'{old[:4]}')
+  _refuse_start(ctx, standin)
+  if not up:
+    ctx.check(ctx.cl.mount(ctx.hosts[owner], timeout=120) is True,
+              'the owner has no mount although all nodes are back')
+  end = time.time() + 90
+  while True:
+    old, failed = _refuse_old_names(ctx, range(len(ctx.hosts)), dirs)
+    if not old and not failed:
+      break
+    ctx.check(time.time() < end, f'all nodes back: {len(old)} old answers '
+              f'{old[:3]}, {len(failed)} failed {failed[:3]}')
+    time.sleep(3)

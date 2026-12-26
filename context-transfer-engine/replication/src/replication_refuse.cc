@@ -44,6 +44,7 @@
  * pool give-up`).
  */
 
+#include <clio_cte/core/blob_placement.h>
 #include <clio_cte/replication/replication_runtime.h>
 #include <clio_cte/replication/store_ids.h>
 
@@ -239,12 +240,15 @@ clio::run::TaskResume Runtime::EnsureMark(clio::run::u32 owner,
     if (*ok) hold->Take(placed_, owner);
   }
   if (!noted && LogAwayNow(&no_mark_logged_ms_)) {
-    HLOG(*ok ? kWarning : kError, "replication: node {} is down and no other "
-         "node can note that this one changes its blobs. {}", owner,
-         *ok ? "Going on: node " + std::to_string(owner) +
-                   " will refuse its data if it returns while this one is down"
-             : "Such changes fail until another node is back "
-               "(stand_in_needs_mark)");
+    if (*ok) {
+      HLOG(kWarning, "replication: node {} is down, this one changes its "
+           "blobs, and no other node can note that. If node {} returns while "
+           "this one is down, it will refuse its data", owner, owner);
+    } else {
+      HLOG(kError, "replication: node {} is down, and no other node can note "
+           "that this one changes its blobs. Such changes fail until another "
+           "node is back (stand_in_needs_mark)", owner);
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
