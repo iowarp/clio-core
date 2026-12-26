@@ -443,10 +443,10 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
     r.dir_id_ = e.id_;
     r.flags_ = kCreateRepair;
     FsResp cr;
-    CLIO_CO_AWAIT(CallShard(BlockHome(e.id_, 0), kTableCreate, r, cr));
+    CLIO_CO_AWAIT(CallBlockHome(e.id_, 0, kTableCreate, r, cr));
     CLIO_CO_AWAIT(StatDir(e.id_, resp));
     // Not made, and why: the name exists, so this is not "no such file".
-    if (resp.rc_ == ENOENT && cr.rc_ != 0 && cr.rc_ != kFsRedirect) {
+    if (resp.rc_ == ENOENT && cr.rc_ != 0) {
       resp.rc_ = cr.rc_;
     }
   }
@@ -456,14 +456,16 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
                                            const std::string &name,
-                                           clio::run::u64 *ver) {
+                                           clio::run::u64 *ver,
+                                           clio::run::u32 flags) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
+  r.flags_ = flags;
   r.id_ = packed;
   r.str_ = name;
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(packed), kShardInodeNlink, r, resp));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, r, resp));
   if (ver != nullptr) {
     CLIO_CO_AWAIT(NameVersionOr(packed, resp, *ver));
   }
@@ -629,7 +631,7 @@ clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
     FsResp orr;
     // fs_cr_open: the separate open of a file this Open just created.
     const unsigned long long ev_o0 = er.created_ ? ev::Now() : 0;
-    CLIO_CO_AWAIT(CallShard(InodeOwner(o.id_), kShardInodeOpen, o, orr));
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeOpen, o, orr));
     ev::Span(ev::kFsCrOpen, ev_o0, ev::Now());
     if (orr.rc_ == ENOENT) {
       // The name led to an inode that is gone. A rename over the name (or
@@ -1278,6 +1280,12 @@ clio::run::TaskResume Runtime::AdvanceSize(
     bool at_home = false;
     CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
     if (!at_home) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(EnsureInode(task->tag_packed_));
+    if (InodeOwner(task->tag_packed_) != container_id_) {
+      // The home came back while the inode was loading (#1683).
+      CLIO_CO_AWAIT(ForwardAdvanceSize(task, at_home));
+      if (!at_home) CLIO_CO_RETURN;
+    }
   }
   // fs_sz_home: everything this container does as the inode's home.
   ev::ScopedSpan ev_home(ev::kFsSzHome);
@@ -2168,7 +2176,7 @@ clio::run::TaskResume Runtime::Truncate(clio::run::shared_ptr<TruncateTask> &tas
     r.id_ = ent.id_;
   }
   FsResp tr;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(r.id_), kShardInodeTruncate, r, tr));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeTruncate, r, tr));
   // An fd-truncate of an inode already destroyed is a no-op (the file is
   // gone for everyone but this descriptor's stale view).
   task->return_code_ =
@@ -2286,7 +2294,7 @@ clio::run::TaskResume Runtime::Mkdir(clio::run::shared_ptr<MkdirTask> &task) {
   FsReq c;
   c.dir_id_ = rr.id_;
   FsResp cr;
-  CLIO_CO_AWAIT(CallShard(BlockHome(rr.id_, 0), kTableCreate, c, cr));
+  CLIO_CO_AWAIT(CallBlockHome(rr.id_, 0, kTableCreate, c, cr));
   // 3. Publish (or roll back) the reservation.
   r.id_ = rr.id_;
   r.type_ = kFsTypeDir;
@@ -2348,7 +2356,7 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
     t.dir_id_ = dir;
     t.flags_ = kCreateRepair;
     FsResp tr;
-    CLIO_CO_AWAIT(CallShard(BlockHome(dir, 0), kTableCreate, t, tr));
+    CLIO_CO_AWAIT(CallBlockHome(dir, 0, kTableCreate, t, tr));
   }
   // 4. Its only name is gone: drop the directory's inode, and its CTE tag
   //    name under the version the owner's link change gives (#1519).
@@ -2389,9 +2397,11 @@ clio::run::TaskResume Runtime::AddLink(clio::run::u64 id,
   n.id_ = id;
   n.a_ = 1;
   n.str_ = name;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeNlink, n, nr));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeNlink, n, nr));
   // A full store: the owner counted the link but could not store the record.
-  if (nr.rc_ == ENOSPC) CLIO_CO_AWAIT(UnlinkInode(id, name));
+  if (nr.rc_ == ENOSPC) {
+    CLIO_CO_AWAIT(UnlinkInode(id, name, nullptr, kNlinkTakeBack));
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -2470,7 +2480,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     // or the destination row may be on disk: then the file may come back
     // with two names (#1671).
     if (nr.rc_ == 0 && (same || ir.unsure_ == 0)) {
-      CLIO_CO_AWAIT(UnlinkInode(id, dst));
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
     }
     rc = static_cast<int>(ir.rc_);
     CLIO_CO_RETURN;
@@ -2485,7 +2495,7 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     back.rc_ = EIO;
     if (fr.unsure_ == 0) CLIO_CO_AWAIT(MoveBackDest(dp, FsLeaf(dst), id, ir, back));
     if (back.rc_ == 0) {
-      CLIO_CO_AWAIT(UnlinkInode(id, dst));
+      CLIO_CO_AWAIT(UnlinkInode(id, dst, nullptr, kNlinkTakeBack));
       CLIO_CO_RETURN;
     }
     HLOG(kError, "filesystem: rename {} -> {}: the old name could not be "
@@ -2493,7 +2503,8 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
          "both", src, dst, rc, back.rc_);
     drop_victim = drop_victim && (fr.unsure_ != 0 || back.unsure_ == 0);
   } else {
-    CLIO_CO_AWAIT(UnlinkInode(id, src));  // the handoff link
+    // The handoff link.
+    CLIO_CO_AWAIT(UnlinkInode(id, src, nullptr, kNlinkTakeBack));
   }
   if (drop_victim) {
     // The replaced destination.
@@ -2525,7 +2536,7 @@ clio::run::TaskResume Runtime::SetDirParent(clio::run::u64 id,
   pa.str_ = KeyOf(leaf);
   pa.flags_ = kSetParent;
   FsResp par;
-  CLIO_CO_AWAIT(CallShard(InodeOwner(id), kShardInodeSetAttr, pa, par));
+  CLIO_CO_AWAIT(CallInodeOwner(kShardInodeSetAttr, pa, par));
   if (par.rc_ == 0) RefreshCachedInode(id, par.attr_);
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -2757,7 +2768,9 @@ clio::run::TaskResume Runtime::Link(clio::run::shared_ptr<LinkTask> &task) {
   CLIO_CO_AWAIT(TableOp(kTableInsert, ins, ir));
   if (ir.rc_ != 0) {
     // The link stays counted when the name may be on disk.
-    if (ir.unsure_ == 0) CLIO_CO_AWAIT(UnlinkInode(id, std::string()));
+    if (ir.unsure_ == 0) {
+      CLIO_CO_AWAIT(UnlinkInode(id, std::string(), nullptr, kNlinkTakeBack));
+    }
     task->return_code_ = ir.rc_;
     CLIO_CO_RETURN;
   }
@@ -2832,8 +2845,7 @@ clio::run::TaskResume Runtime::Readlink(clio::run::shared_ptr<ReadlinkTask> &tas
     }                                                                         \
     (req).id_ = _e.id_;                                                       \
     FsResp _ar;                                                               \
-    CLIO_CO_AWAIT(                                                            \
-        CallShard(InodeOwner((req).id_), kShardInodeSetAttr, req, _ar));      \
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeSetAttr, req, _ar));              \
     if (_ar.rc_ == 0) RefreshCachedInode((req).id_, _ar.attr_);               \
     rcv = static_cast<int>(_ar.rc_);                                          \
   } while (0)
@@ -3046,6 +3058,10 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
       resp.rc_ = EINVAL;
       break;
   }
+  if (store && InodeOwner(req.id_) != container_id_) {
+    resp.rc_ = kFsNotOwnerYet;  // the home is back: it does the whole of it
+    store = false;
+  }
   if (store) {
     const std::string payload = SerializeXattrs(xa);
     if (payload.empty()) {
@@ -3130,7 +3146,7 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     _xq.str_ = (namev);                                                       \
     _xq.str2_ = (valuev);                                                     \
     _xq.flags_ = (flagsv) & 0xFFu;                                            \
-    CLIO_CO_AWAIT(CallShard(InodeOwner(_xq.id_), kShardInodeXattr, _xq, xr)); \
+    CLIO_CO_AWAIT(CallInodeOwner(kShardInodeXattr, _xq, xr));                 \
   } while (0)
 
 clio::run::TaskResume Runtime::Setxattr(clio::run::shared_ptr<SetxattrTask> &task) {

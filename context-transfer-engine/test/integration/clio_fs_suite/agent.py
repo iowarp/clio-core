@@ -807,6 +807,16 @@ class Agent:
     os.link(src, dst)
     return True
 
+  def op_link_open(self, h, dst):
+    """Give the file open as handle h another name (linkat with
+    AT_SYMLINK_FOLLOW), without its old one being looked up."""
+    r = subprocess.run(['timeout', '-s', 'KILL', '30', 'ln', '-L',
+                        f'/proc/{os.getpid()}/fd/{self.fds[h]}', dst],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+      raise OSError(f'rc {r.returncode} {r.stderr.strip()[-150:]}')
+    return True
+
   def op_symlink(self, target, path):
     os.symlink(target, path)
     return True
@@ -1533,6 +1543,144 @@ print(json.dumps({'bad': bad}))
     for th in ths:
       th.join()
     return {'synced': synced, 'stats': stats[0], 'errs': errs}
+
+  def op_make_names(self, dirs, tag, secs, threads=8):
+    """For `secs`, create files with names never used before, spread over
+    `dirs`; each holds its own name, and every second one is fsynced, and its
+    directory too. Of every four, two are removed again at once. Three more
+    threads stat, list and chmod in the same directories. Returns [count made,
+    [wall time, ms, errno name, name, 'create' or 'unlink'] per failure]. The
+    names that should exist are kept for op_check_names, and so are those
+    whose unlink said ENOENT: is the file gone, or was this node's view old?"""
+    made, errs, self.odd_names, self.gone_names = {}, [], [], {}
+    lock, stop_at = threading.Lock(), time.time() + secs
+
+    def run(t):
+      x = t
+      while time.time() < stop_at:
+        d, name = dirs[x % len(dirs)], f'{tag}_{x}'
+        sync, t0 = (x // threads) % 2 == 1, time.time()
+        try:
+          fd = os.open(f'{d}/{name}', os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                       0o644)
+          try:
+            os.write(fd, name.encode())
+            if sync:
+              os.fsync(fd)
+          finally:
+            os.close(fd)
+          if sync:  # the name too: fsync the directory
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+              os.fsync(dfd)
+            finally:
+              os.close(dfd)
+          with lock:
+            made[f'{d}/{name}'] = [t0, round((time.time() - t0) * 1e3), sync]
+          if (x // threads) % 4 < 2:
+            unlink(f'{d}/{name}')
+        except OSError as e:
+          with lock:
+            errs.append([t0, round((time.time() - t0) * 1e3),
+                         errno_mod.errorcode.get(e.errno, str(e.errno)),
+                         f'{d}/{name}', 'create'])
+        x += threads
+
+    def unlink(path):
+      t0, err = time.time(), ''
+      try:
+        os.unlink(path)
+      except OSError as e:
+        err = errno_mod.errorcode.get(e.errno, str(e.errno))
+      with lock:
+        if err != 'ENOENT':
+          if not err:
+            self.gone_names[path] = [t0] + made.pop(path)[1:]
+        else:
+          self.odd_names.append([path, t0] + made.pop(path)[2:])
+        if err:
+          errs.append([t0, round((time.time() - t0) * 1e3), err, path,
+                       'unlink'])
+
+    def others(op):
+      x = 0
+      while time.time() < stop_at:
+        try:
+          op(dirs[x % len(dirs)], x)
+        except OSError:
+          pass
+        x += 1
+        time.sleep(0.005)
+
+    ths = [threading.Thread(target=run, args=(t,), daemon=True)
+           for t in range(threads)]
+    ths += [threading.Thread(target=others, args=(op,), daemon=True) for op in
+            (lambda d, x: os.stat(d), lambda d, x: os.listdir(d),
+             lambda d, x: os.chmod(d, 0o755 - x % 2))]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    self.made_names = made
+    return [len(made), errs]
+
+  def op_names_state(self):
+    """What op_check_names compares with, for a check on another node."""
+    return [self.made_names, self.odd_names, self.gone_names]
+
+  def op_check_names(self, dirs, state=None):
+    """Which names of the last op_make_names (or of `state`, the
+    op_names_state of another node) are missing or do not hold their own name,
+    or are still there although their unlink succeeded. Returns [path, what,
+    wall time made or removed, ms, fsynced] for each, and the names whose
+    unlink said ENOENT: [path, wall time, fsynced, listed]."""
+    made, odd_names, gone = state or self.op_names_state()
+    have = {}
+    for d in dirs:
+      have[d] = set(os.listdir(d))
+    bad = []
+    for path, (t0, ms, sync) in gone.items():
+      d, name = os.path.split(path)
+      what = 'removed but listed' if name in have[d] else ''
+      if os.path.exists(path):
+        what += ' removed but can be opened'
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    for path, (t0, ms, sync) in made.items():
+      d, name = os.path.split(path)
+      what = '' if name in have[d] else 'not listed'
+      try:
+        with open(path, encoding='utf-8') as f:
+          if f.read() != name:
+            what += ' wrong content'
+      except OSError as e:
+        what += ' open: ' + errno_mod.errorcode.get(e.errno, str(e.errno))
+      if what:
+        bad.append([path, what.strip(), t0, ms, sync])
+    odd = [o + [os.path.basename(o[0]) in have[os.path.dirname(o[0])]]
+           for o in odd_names]
+    return [bad, odd]
+
+  def op_truncate_many(self, paths, size, trunc):
+    """Truncate every path at once, one thread each: with open(O_TRUNC) if
+    trunc, else to `size`. Returns [path, errno name] per failure."""
+    errs = []
+
+    def one(p):
+      try:
+        if trunc:
+          os.close(os.open(p, os.O_WRONLY | os.O_TRUNC))
+        else:
+          os.truncate(p, size)
+      except OSError as e:
+        errs.append([p, errno_mod.errorcode.get(e.errno, str(e.errno))])
+
+    ths = [threading.Thread(target=one, args=(p,), daemon=True) for p in paths]
+    for th in ths:
+      th.start()
+    for th in ths:
+      th.join()
+    return errs
 
   def op_abort_mount(self, mnt):
     """Abort the FUSE connection behind mnt, then lazily unmount it.
