@@ -3537,9 +3537,13 @@ def t_appends_of_restarted_writer(ctx):
   p = _file_with_home(ctx, home)
   _kill_node(ctx, home)
   time.sleep(40)
-  staged = ctx.cl.fs_backend == 'filesystem'
+  # The last record is fsynced and then the file is closed.
   ret = ctx.ok(writer, 'append_records', timeout=400, path=p, writer=writer,
-               count=3000, fsync_every=0 if staged else 100, close=False)
+               count=3000, fsync_every=600)
+  if ctx.cl.fs_backend == 'filesystem':
+    ctx.check(not ret['synced'] and ret['close_err'],
+              f'fsync or close succeeded with the appends not in the file: '
+              f'{ret["synced"][:3]}, close {ret["close_err"]}')
   want, maybe = _must_survive(ctx, ret)
   ctx.metrics['wanted'] = len(want)
   ctx.check(want, f'nothing was appended: {ret["fails"][:3]}')

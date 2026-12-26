@@ -51,9 +51,11 @@ namespace {
 constexpr double kBusyPollUs = 100.0;
 /** Return code for an I/O failure (matches EIO). */
 constexpr clio::run::u32 kRcIo = EIO;
+/** Pause after a staged copy could not be deleted. */
+constexpr std::chrono::seconds kReapAgain(1);
 /** Merged-name memory is pruned once it holds this many names. */
 constexpr size_t kMaxMergedNames = 1u << 20;
-/** Names older than this are pruned from the merged-name memory (ns). */
+/** Names whose staged copy was deleted this long ago are pruned (ns). */
 constexpr clio::run::u64 kMergedNameTtlNs = 600ULL * 1000 * 1000 * 1000;
 /** Compact the log once this many bytes were appended since the last. */
 constexpr clio::run::u64 kCompactBytes = 64ULL << 20;
@@ -230,13 +232,14 @@ void Runtime::DedupeLocked(std::vector<AppendEntry> *entries) {
     const clio::run::u64 cutoff =
         clio::cte::core::GetWallTimeNs() - kMergedNameTtlNs;
     for (auto it = merged_names_.begin(); it != merged_names_.end();) {
-      it = it->second < cutoff ? merged_names_.erase(it) : std::next(it);
+      it = it->second != 0 && it->second < cutoff ? merged_names_.erase(it)
+                                                  : std::next(it);
     }
   }
   std::vector<AppendEntry> fresh;
   fresh.reserve(entries->size());
   for (auto &e : *entries) {
-    if (merged_names_.emplace(e.staged_name_, e.clock_).second) {
+    if (merged_names_.emplace(e.staged_name_, 0).second) {
       fresh.push_back(std::move(e));
     }
   }
@@ -524,9 +527,10 @@ void Runtime::QueueStagedDelete(const std::vector<AppendEntry> &entries) {
 clio::run::TaskResume Runtime::ReapStaged() {
   CLIO_TASK_BODY_BEGIN
   constexpr size_t kReapPerTick = 512;
-  std::vector<std::string> batch;
+  std::vector<std::string> batch, failed;
   {
     std::lock_guard<std::mutex> g(q_mu_);
+    if (std::chrono::steady_clock::now() < reap_after_) CLIO_CO_RETURN;
     const size_t n = std::min(kReapPerTick, to_delete_.size());
     batch.assign(std::make_move_iterator(to_delete_.end() - n),
                  std::make_move_iterator(to_delete_.end()));
@@ -534,7 +538,27 @@ clio::run::TaskResume Runtime::ReapStaged() {
   }
   for (const auto &name : batch) {
     auto d = staging_.AsyncDelBlob(staging_tag_, name);
-    CLIO_CO_AWAIT(d);  // best effort: a leftover is re-queued and deduped
+    CLIO_CO_AWAIT(d);
+    const clio::run::u32 rc = d->GetReturnCode();
+    if (rc != 0 && !clio::cte::core::IsBlobAbsentRc(rc)) {
+      failed.push_back(name);
+      continue;
+    }
+    // Only now may its name be forgotten: a copy that is still there is sent
+    // again after a restart of its writer, and would be merged twice.
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = merged_names_.find(name);
+    if (it != merged_names_.end()) {
+      it->second = clio::cte::core::GetWallTimeNs();
+    }
+  }
+  if (!failed.empty()) {
+    std::lock_guard<std::mutex> g(q_mu_);
+    reap_after_ = std::chrono::steady_clock::now() + kReapAgain;
+    // Taken from the end: put back in front, the others go first.
+    to_delete_.insert(to_delete_.begin(),
+                      std::make_move_iterator(failed.begin()),
+                      std::make_move_iterator(failed.end()));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

@@ -12943,8 +12943,10 @@ clio::run::TaskResume Runtime::GetContainedBlobs(
     TagId tag_id = task->tag_id_;
 
     // A container can hold blobs of a tag it has no record of: the tag may
-    // have been made on another one only (#1800).
-    if (tag_id_to_info_.get(tag_id) == nullptr && !BlobIndexHas(tag_id)) {
+    // have been made on another one only (#1800). Not those of a tag that was
+    // deleted while this container's node was down.
+    if (tag_id_to_info_.get(tag_id) == nullptr &&
+        (!BlobIndexHas(tag_id) || IsTagGone(tag_id))) {
       task->return_code_ = 1;  // Tag not found
       CLIO_CO_RETURN;
     }

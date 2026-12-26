@@ -4194,7 +4194,10 @@ static int FlushAppends(CfsHandle *handle, const std::string &hp) {
   // owner had published before the merge (0 bytes of a 6600-byte file).
   if (handle->ns_appended.exchange(false) && !handle->tag.IsNull()) {
     const int wrc = CLIO_CFS_CLIENT->WaitAppendsMerged(handle->tag);
-    if (wrc != 0) return -wrc;
+    if (wrc != 0) {
+      handle->ns_appended.store(true);
+      return -wrc;
+    }
   }
   if (!handle->appended.exchange(false)) return 0;
   const clio::run::u64 packed = PackTag(handle->tag);
@@ -4209,6 +4212,8 @@ static int FlushAppends(CfsHandle *handle, const std::string &hp) {
                                      clio::cte::filesystem::FsIdHome(packed));
   f.Wait();
   if (f->GetReturnCode() != 0) {
+    // Still pending: the next fsync or close must not report success (#1800).
+    handle->appended.store(true);
     std::lock_guard<std::mutex> g(g_unmerged_mu);
     g_unmerged_appends.insert(packed);
     return -EIO;

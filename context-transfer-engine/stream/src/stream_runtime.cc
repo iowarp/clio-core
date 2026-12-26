@@ -154,9 +154,10 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
     CLIO_CO_AWAIT(RecoverStaged());
     {
       std::lock_guard<std::mutex> g(q_mu_);
-      missing = !unlisted_.empty();
+      missing = !unlisted_.empty() || !to_delete_.empty();
     }
-    // A container whose node is down is asked from the drain once it is back.
+    // The drain asks a container whose node is down once it is back, and
+    // deletes staged copies.
     if (plans_pending_ || missing) EnsureSequence();
   }
   task->return_code_ = 0;

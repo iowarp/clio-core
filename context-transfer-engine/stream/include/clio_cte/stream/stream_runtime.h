@@ -355,6 +355,9 @@ class Runtime : public clio::run::Container {
    * @param boot the boot id
    */
   void NoteLogBoot(const std::string &boot);
+  /** Restart: delete what may be left of the staged copies of merged appends,
+   *  except those of open plans. mu_ held. */
+  void ReapMergedLocked();
   /** Append a boot record to `recs` (mu_ held). */
   static void AddBootRecord(
       const std::string &boot,
@@ -482,6 +485,8 @@ class Runtime : public clio::run::Container {
   /** When the restore gate gives up and releases everything. */
   std::chrono::steady_clock::time_point gate_deadline_{};
   std::unordered_map<clio::cte::core::TagId, clio::run::u64> dropped_;
+  /** Merged appends: when their staged copy was deleted (wall ns), or 0 while
+   *  it may still be there. */
   std::unordered_map<std::string, clio::run::u64> merged_names_;
   std::unordered_map<clio::run::u64, StreamPlan> open_plans_;
   clio::run::u64 next_plan_id_ = 1;
@@ -516,6 +521,8 @@ class Runtime : public clio::run::Container {
   std::chrono::steady_clock::time_point list_again_{};
   /** Staged blobs whose appends are merged (or discarded), to delete. */
   std::vector<std::string> to_delete_;
+  /** Not before this (steady clock); after a delete that failed. */
+  std::chrono::steady_clock::time_point reap_after_{};
   std::atomic<clio::run::u64> pending_count_{0};
 };
 
