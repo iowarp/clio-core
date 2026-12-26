@@ -211,6 +211,12 @@ class Agent:
     got = sr._pread_full(self.fds[h], length, off)
     return _compare(got, pattern(seed, off, length), off)
 
+  def op_forget_pages(self, h):
+    """Drop the open file's clean pages from the kernel's page cache, so
+    that the next read reaches the filesystem."""
+    os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
+    return True
+
   def op_fpread_hex(self, h, off, length):
     return sr._pread_full(self.fds[h], length, off).hex()
 

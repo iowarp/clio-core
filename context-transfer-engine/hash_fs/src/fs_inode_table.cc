@@ -369,6 +369,25 @@ bool Runtime::StaleStandInBlockLocked(const TableBlockKey &key,
   return BlockIdleLocked(*s);
 }
 
+int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
+                            clio::run::u32 cte_rc) {
+  return BlobReadErrno(NaturalBlockOwner(dir, k), cte_rc);
+}
+
+int Runtime::BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc) {
+  if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return EIO;
+  auto *ipc = CLIO_IPC;
+  auto *pm = CLIO_POOL_MANAGER;
+  const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);
+  // EIO is asked again. That may help while the owner is up or about to be,
+  // and also shortly after it went down: its stand-in answers the same until
+  // it has noticed that too, though it holds the copy (#1280).
+  if (ipc->DeadForSec(node) < kHomeFailoverWaitS || ipc->ComingBack(node)) {
+    return EIO;
+  }
+  return EHOSTDOWN;
+}
+
 clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
                                             clio::run::u32 k,
                                             InodeTableBlock *out, int &rc,
@@ -390,7 +409,7 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
   // empty directory: a create would then write a fresh block over the real
   // one.
   if (sz->GetReturnCode() != 0 && sz->GetReturnCode() != kCteBlobNotFoundRc) {
-    rc = EIO;
+    rc = BlockReadErrno(dir, k, sz->GetReturnCode());
     CLIO_CO_RETURN;
   }
   if (sz->GetReturnCode() != 0 || sz->size_ == 0) {
@@ -410,6 +429,11 @@ clio::run::TaskResume Runtime::ReadBlockCte(clio::run::u64 dir,
       rc = MissingRecordErrno(before);
       CLIO_CO_RETURN;
     }
+    // The owner may have gone down between the calls: either may say so.
+    const clio::run::u32 again_rc = again->GetReturnCode();
+    rc = BlockReadErrno(dir, k, again_rc == clio::cte::core::kBlobOwnerDownRc
+                                    ? again_rc : g->GetReturnCode());
+    if (rc == EHOSTDOWN) CLIO_CO_RETURN;
   }
   // The blob is an image frame, possibly followed by delta frames (see
   // fs_block_log.h); a bare image from an earlier clio-fs is read as before.
@@ -2339,8 +2363,13 @@ clio::run::TaskResume Runtime::CallBlockHome(clio::run::u64 dir,
   CLIO_TASK_BODY_BEGIN
   HomeMovedWait moved;
   for (;;) {
-    CLIO_CO_AWAIT(CallShard(BlockHome(dir, k), op, req, resp));
-    if (resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) CLIO_CO_RETURN;
+    bool not_owner = false;
+    CLIO_CO_AWAIT(
+        CallShard(BlockHome(dir, k), op, req, resp, nullptr, &not_owner));
+    if (!not_owner &&
+        resp.rc_ != static_cast<clio::run::u32>(kFsRedirect)) {
+      CLIO_CO_RETURN;
+    }
     if (!moved.AskAgain("directory", dir)) break;
     CLIO_CO_AWAIT(clio::run::yield(kHomeMovedPollUs));
   }

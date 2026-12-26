@@ -184,7 +184,8 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   std::memset(dst, 0, size);
   if (rc == 0) std::memcpy(dst, buf.ptr_, got);
   ipc->ReleaseScratchBuffer(buf, done);
-  return rc == 0 ? 0 : EIO;
+  if (rc == 0) return 0;
+  return rc == EHOSTDOWN ? EHOSTDOWN : EIO;
 }
 
 int DataPath::Publish(u64 id) {

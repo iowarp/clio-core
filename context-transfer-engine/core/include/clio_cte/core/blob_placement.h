@@ -203,7 +203,8 @@ inline clio::run::u32 FailoverContainer(clio::run::PoolId pool_id,
  * Whether a container's node is held dead here and nobody stands in for it:
  * waiting for a stand-in to be named is pointless, its state is out of reach.
  * While a node that has just started may still give the vote that is missing,
- * waiting is not pointless yet; the caller has its own limit.
+ * waiting is not pointless yet; the caller has its own limit. Nor is it for a
+ * few seconds after others hear the node again: it is coming back (#1757).
  * @param pool_id pool
  * @param owner the container
  */
@@ -220,7 +221,8 @@ inline bool Unreachable(clio::run::PoolId pool_id, clio::run::u32 owner) {
   for (clio::run::u32 i = 0; i < n; ++i) {
     const clio::run::u32 c = (owner + i) % n;
     if (MayStandInFor(pool_id, c)) continue;
-    return !ipc->StandInUndecided(pm->GetContainerNodeId(pool_id, c));
+    const clio::run::u64 node = pm->GetContainerNodeId(pool_id, c);
+    return !ipc->StandInUndecided(node) && !ipc->ComingBack(node);
   }
   return true;
 }
