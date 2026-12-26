@@ -158,6 +158,18 @@ used.</p>
   as not found does a <code>GetBlobSize</code> tell a missing page (a hole,
   zeros) from a stored one, which is then read up to its stored end and
   zero-filled past it; any other failure is <code>EIO</code>.</li>
+  <li><strong>Reads of holes.</strong> With the writeback cache the kernel
+  reads the page around every partial write inside the size, one at a time
+  under the inode lock. For files created by the running mount the container
+  therefore keeps one bit per 4 KiB block, set before a put of that block is
+  issued and never cleared (a failed put, a partial put and a truncate leave
+  it set). A read whose whole range has no bit set is answered with zeros
+  without asking the store; any overlap with a set bit goes to the store, and
+  so does every read of a file an earlier mount created. The map holds at
+  most 262144 pages of 1 MiB (about 25 MB); past that, or past 65536 pages in
+  one file, it forgets the files and reads them from the store. It
+  relies on the mount lock below: without it (platforms other than Linux)
+  every read goes to the store.</li>
   <li><strong>Timestamps.</strong> Times are taken from
   <code>CLOCK_REALTIME_COARSE</code>, the clock the kernel stamps inodes
   with. With the writeback cache the kernel sends mtime and ctime back at
@@ -269,8 +281,11 @@ old one.</p>
   skipped.</li>
   <li><strong>One node, one owner per name.</strong> Everything is in one
   container. The <code>fs_name</code> key (default: the pool name) separates
-  filesystems on one core. Nothing prevents two pools from using the same
-  name at once, and doing so corrupts it.</li>
+  filesystems on one core. Two pools on one name would corrupt it, so on
+  Linux a mount takes a lock on the runtime's port and the name (an abstract
+  socket name, which the kernel releases when the runtime dies). A second
+  mount waits up to 10 s for a dying runtime, then fails with
+  <code>EBUSY</code>.</li>
   <li><strong>Directories</strong> report <code>nlink</code> 2 regardless of
   subdirectories, and <code>st_size</code> equal to their entry count, which
   rmdir uses for <code>ENOTEMPTY</code>.</li>
@@ -317,7 +332,8 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dd>The write-back period. Default 1000.</dd>
   <dt>stats_s</dt>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
-  Default 0, off.</dd>
+  Default 0, off. <code>unwritten reads</code> counts the reads answered
+  as holes without the store.</dd>
   <dt>CLIO_SINGLE_FS_CONVERT</dt>
   <dd>1 converts a store of the first single_fs builds at mount; see
   <a href="#convert">below</a>. Default 0: the mount refuses such a

@@ -393,9 +393,6 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
   return static_cast<std::int64_t>(done);
 }
 
-/** A file's put pages stop being tracked past this many (64 GiB). */
-constexpr size_t kMaxTrackedPages = 1u << 16;
-
 void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
                          size_t n, std::vector<u64> *fresh) {
   const u64 first = off / kPageSize;
@@ -407,18 +404,8 @@ void Fs::ClaimFreshPages(std::unique_lock<NsMutex> *g, u64 ino, u64 off,
     return false;
   };
   fresh_cv_.wait(*g, [&] { return !busy(); });
-  if (ino < fresh_floor_ || untracked_pages_.count(ino) != 0) return;
-  std::unordered_set<u64> &pages = put_pages_[ino];
-  for (u64 p = first; p <= last; ++p) {
-    if (pages.insert(p).second) {
-      fresh->push_back(p);
-      fresh_inflight_.insert({ino, p});
-    }
-  }
-  if (pages.size() > kMaxTrackedPages) {
-    untracked_pages_.insert(ino);  // the claims above stay valid
-    put_pages_.erase(ino);
-  }
+  written_.Mark(ino, off, n, next_ino_, fresh);
+  for (const u64 p : *fresh) fresh_inflight_.insert({ino, p});
 }
 
 void Fs::ReleaseFreshPages(u64 ino, std::vector<u64> *fresh) {
@@ -547,17 +534,27 @@ int Fs::TruncateFile(u64 ino, u64 size) {
 }
 
 std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
-  u64 size = 0;
+  size_t want = 0;
+  bool unwritten = false;
   {
     std::lock_guard<NsMutex> g(mu_);
     int rc = 0;
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return -rc;
     if (e->rec.attr.type != kTypeFile) return -EISDIR;
-    size = e->rec.attr.size;
+    const u64 size = e->rec.attr.size;
+    if (off >= size || n == 0) return 0;
+    want = static_cast<size_t>(std::min<u64>(n, size - off));
+    unwritten = mount_lock_.Held() && written_.Unwritten(ino, off, want);
   }
-  if (off >= size || n == 0) return 0;
-  const size_t want = static_cast<size_t>(std::min<u64>(n, size - off));
+  if (unwritten) {
+    // A hole. The kernel's writeback cache reads the page around every
+    // partial write inside the size, one at a time under the inode lock; in
+    // a file written out of order those are nearly all holes.
+    std::fill(buf, buf + want, '\0');
+    unwritten_reads_.fetch_add(1, std::memory_order_relaxed);
+    return static_cast<std::int64_t>(want);
+  }
   size_t done = 0;
   while (done < want) {
     const u64 cur = off + done;

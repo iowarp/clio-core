@@ -13,6 +13,8 @@ add_library(clio_cte_single_fs SHARED
   src/fs_data.cc
   src/fs_durable.cc
   src/fs_convert.cc
+  src/mount_lock.cc
+  src/written_map.cc
 )
 # On Windows, export every non-static symbol so dependents get an import
 # library (MSVC writes no .lib for a DLL that exports nothing).

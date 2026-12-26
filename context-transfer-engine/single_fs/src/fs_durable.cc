@@ -239,8 +239,31 @@ int Fs::CheckLayout() {
   return 0;
 }
 
+int Fs::TakeMountLock() {
+  // Not the pool: a cache pool and the core under it are one filesystem.
+  const std::string key =
+      std::to_string(CLIO_CONFIG_MANAGER->GetPort()) + "." + opt_.name;
+  const int rc = mount_lock_.Acquire(key, kMountLockWaitMs);
+  if (rc == ENOTSUP) return 0;  // reads of holes then go to the store
+  if (rc != 0) {
+    HLOG(kError, "single_fs {}: not mounted: {}", opt_.name,
+         rc == EBUSY ? "another pool or runtime on this node has this name "
+                       "mounted (the compose key fs_name picks another)"
+                     : std::strerror(rc));
+  }
+  return rc;
+}
+
 int Fs::Mount() {
   if (mounted_) return 0;
+  int rc = TakeMountLock();
+  if (rc != 0) return rc;
+  rc = MountHeld();
+  if (rc != 0) mount_lock_.Release();
+  return rc;
+}
+
+int Fs::MountHeld() {
   int rc = store_.Open();
   if (rc != 0) {
     HLOG(kError, "single_fs {}: store open failed: {}", opt_.name, rc);
@@ -297,9 +320,7 @@ int Fs::Mount() {
   }
   {
     std::lock_guard<NsMutex> g(mu_);
-    fresh_floor_ = next_ino_;  // every id from here on is this mount's
-    put_pages_.clear();
-    untracked_pages_.clear();
+    written_.Reset(next_ino_);  // every id from here on is this mount's
   }
   (void)store_.CheckRoom(store_.Admitted());  // for the first creates
   stop_ = false;
@@ -951,7 +972,7 @@ int Fs::WriteBackHeld() {
 
 void Fs::LogStats() {
   size_t inodes = 0, blocks = 0, dirty = 0, orphans = 0, pending = 0,
-         queued = 0, freeing = 0;
+         queued = 0, freeing = 0, tracked = 0;
   u64 written_back = 0;
   {
     std::lock_guard<NsMutex> g(mu_);
@@ -963,14 +984,17 @@ void Fs::LogStats() {
     queued = reap_queue_.size();
     freeing = freeing_.size();
     written_back = written_back_;
+    tracked = written_.Pages();
   }
   HLOG(kWarning,
        "single_fs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
        "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
-       "(errors {}); W {} durable {}; last write-back {} items in {} ms",
+       "(errors {}); W {} durable {}; last write-back {} items in {} ms; "
+       "unwritten reads {} pages tracked {}",
        opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
        pending, queued, freeing, reaped_.load(), reap_errors_.load(),
-       written_back, durable_seq_.load(), wb_items_.load(), wb_ms_.load());
+       written_back, durable_seq_.load(), wb_items_.load(), wb_ms_.load(),
+       unwritten_reads_.load(), tracked);
 }
 
 bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
@@ -1064,6 +1088,7 @@ void Fs::Unmount() {
     }
   }
   mounted_ = false;
+  mount_lock_.Release();
 }
 
 }  // namespace clio::cte::single_fs

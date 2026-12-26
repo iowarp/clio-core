@@ -66,9 +66,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/single_fs/mount_lock.h>
 #include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
 #include <clio_cte/single_fs/types.h>
+#include <clio_cte/single_fs/written_map.h>
 
 namespace clio::cte::single_fs {
 
@@ -123,7 +125,8 @@ class Fs {
   /**
    * Recover the filesystem from the CTE (formatting it when empty) and
    * start the background flush/write-back thread.
-   * @return 0 or an errno
+   * @return 0 or an errno (EBUSY: another pool or runtime on this node
+   *         has this name mounted)
    */
   int Mount();
 
@@ -230,6 +233,9 @@ class Fs {
 
   /** Approximate bytes the cache holds (tests, statistics). */
   size_t CachedBytes() const { return cached_bytes_.load(); }
+  /** Reads answered with zeros without asking the store, because no byte of
+   *  their range was ever written. */
+  u64 UnwrittenReads() const { return unwritten_reads_.load(); }
   /** Items in memory (tests). */
   size_t CachedItems();
   /** Write back everything now and evict down to the budget (tests). */
@@ -260,7 +266,8 @@ class Fs {
 
   /**
    * Claim the pages a write of [off, off + n) puts first: pages of a file
-   * this mount created (ino >= fresh_floor_) that no put has touched.
+   * this mount created that no put has touched. Marks the bytes written, so
+   * from here on every read of them goes to the store.
    * Waits (on fresh_cv_) while another write's first put of one of these
    * pages is in flight, so a claimed page's put is the first of that page
    * anywhere -- the guarantee kCtePutNewBlob asks for (#1550).
@@ -447,6 +454,13 @@ class Fs {
                   int flags);
 
   // ---- durability (fs_durable.cc) ----
+  /**
+   * Keep every other pool and runtime off this filesystem until Unmount.
+   * @return 0 (also where the platform has no such lock) or an errno
+   */
+  int TakeMountLock();
+  /** Mount, once the lock is held. @return 0 or an errno */
+  int MountHeld();
   /** The journal thread: flushes the buffered records every flush_ms. */
   void JournalLoop();
   /** The write-back thread: stores changed items, evicts over the budget. */
@@ -741,16 +755,14 @@ class Fs {
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
    *  put of that page may start until it returns (mu_). */
   std::set<std::pair<u64, u64>> fresh_inflight_;
-  /** The first inode id this mount minted (set after recovery): ids are
-   *  never reused, not even after a crash, so no page of an inode at or
-   *  past it exists anywhere but where this mount put it (#1550). */
-  u64 fresh_floor_ = ~0ull;
-  /** Pages this mount put, per inode at or past fresh_floor_ (mu_). Kept
-   *  apart from InodeEnt, which the cache may evict mid-write. */
-  std::unordered_map<u64, std::unordered_set<u64>> put_pages_;
-  /** Inodes past fresh_floor_ whose page set outgrew kMaxTrackedPages: their
-   *  pages are no longer vouched for (mu_). */
-  std::unordered_set<u64> untracked_pages_;
+  /** What this mount put, for the files it created (mu_): ids are never
+   *  reused, not even after a crash, so no page of such a file exists
+   *  anywhere but where this mount put it (#1550). Kept apart from InodeEnt,
+   *  which the cache may evict mid-write. */
+  WrittenMap written_;
+  /** Nobody else has this filesystem: written_ sees every put. */
+  MountLock mount_lock_;
+  std::atomic<u64> unwritten_reads_{0};
   std::condition_variable_any fresh_cv_;  ///< with mu_: a first put returned
   std::thread reaper_;
   bool reaper_stop_ = false;
@@ -762,6 +774,8 @@ class Fs {
    *  past it first raises it by kIdBlock (single.md I6). */
   u64 ino_ceiling_ = 2;
   static constexpr u64 kIdBlock = 65536;
+  /** How long Mount waits for a dying runtime to let go of the name. */
+  static constexpr int kMountLockWaitMs = 10000;
 
   // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
   std::mutex dmu_;  ///< one write-back at a time
