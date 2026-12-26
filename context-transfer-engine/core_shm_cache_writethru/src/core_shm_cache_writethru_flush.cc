@@ -1129,6 +1129,23 @@ bool Runtime::DropOwed(const OwedKey &key, bool *late) {
   return owed;
 }
 
+void Runtime::StopWaitingFor(const OwedKey &key) {
+  std::lock_guard<std::mutex> lk(owed_mtx_);
+  for (auto &e : owed_) {
+    OwedDrops &o = e.second;
+    if (!o.all_ && !o.sent_all_ && o.keys_.count(key) == 0 &&
+        o.sent_.count(key) == 0) {
+      continue;
+    }
+    o.late_ = true;
+    HLOG(kError, "core_shm_cache_writethru: node {} did not confirm within {} "
+         "ms that it dropped its copy of the size of file {}.{}. Changes to "
+         "what it caches fail until it does, or until most nodes hold it "
+         "dead: bring it back or stop it",
+         e.first, config_.drop_wait_ms_, std::get<1>(key), std::get<2>(key));
+  }
+}
+
 clio::run::TaskResume Runtime::SendInvalidations(
     std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok,
     clio::run::u32 mode) {

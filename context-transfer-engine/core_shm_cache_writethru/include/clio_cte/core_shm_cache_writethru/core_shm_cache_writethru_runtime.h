@@ -606,6 +606,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
    * @param late OUT whether one of them has missed the limit
    */
   bool DropOwed(const OwedKey &key, bool *late);
+  /**
+   * The wait for a drop is over: later changes don't wait for the nodes that
+   * still owe it, until they have confirmed.
+   * @param key the drop
+   */
+  void StopWaitingFor(const OwedKey &key);
   /** Pause before a node that didn't confirm is asked again (us). */
   static constexpr double kDropRetryUs = 100000.0;
   /** Most single drops remembered per node; beyond, it drops everything. */

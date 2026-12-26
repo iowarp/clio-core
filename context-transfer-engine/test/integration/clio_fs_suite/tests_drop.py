@@ -1,6 +1,7 @@
 """Pages a node caches while others can't reach their owner: every change made
 meanwhile must reach that node too, also if it misses nobody itself."""
 
+import itertools
 import threading
 import time
 
@@ -14,10 +15,13 @@ from tests_fault import (_await_log, _bring_back, _cut_off_and_heal,
 _SIZE = 16384
 
 
+_dir_number = itertools.count()
+
+
 def _directory(ctx, owner, i):
   """@return a new directory in "/" of which node `owner` keeps nothing"""
   n = len(ctx.hosts)
-  for k in range(60):
+  for k in itertools.islice(_dir_number, 60):
     d = f'{ctx.cl.mnt}/drop_{ctx.dir.rsplit("/", 1)[-1]}_{k}'
     ctx.ok(i, 'mkdir', path=d)
     tag = tag_of_ino(ctx.ok(i, 'stat', path=d)['ino'])
@@ -236,7 +240,9 @@ def _refused(ctx, stop, resume):
             f'{silent[:3]}')
   ctx.check(any(errs), 'no write got an error: the hook did nothing')
   ctx.check(max(secs) < 60, f'a write waited {max(secs)} s')
-  ctx.check(max(secs[2:]) < 10, f'later writes waited again: {secs}')
+  # The first to find the node missing, whichever file that is.
+  ctx.check(sum(s > 10 for s in secs) <= 1,
+            f'later writes waited again: {secs}')
   ctx.check(all(w not in same for w in ('differ', 'mixed', 'error')),
             f'the nodes do not agree: {same}')
   ctx.check(not any(again), f'the next write fails too: {again[:3]}')

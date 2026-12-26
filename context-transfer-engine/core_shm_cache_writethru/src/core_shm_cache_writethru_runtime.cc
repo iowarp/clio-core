@@ -694,8 +694,11 @@ bool Runtime::PassOnTagNote(const TagId &tag, TagNote *n) {
   if (n->direct_ns_ != 0 &&
       DropOwed(OwedKey(kInvalidateDrop, tag.major_, tag.minor_, meta),
                &late)) {
-    late = late || wtc::NowNs() - n->direct_ns_ >=
-                       config_.drop_wait_ms_ * 1000ull * 1000;
+    if (!late && wtc::NowNs() - n->direct_ns_ >=
+                     config_.drop_wait_ms_ * 1000ull * 1000) {
+      StopWaitingFor(OwedKey(kInvalidateDrop, tag.major_, tag.minor_, meta));
+      late = true;
+    }
     if (!late) return false;
   }
   if (late) {
