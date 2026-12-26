@@ -3734,15 +3734,6 @@ class Runtime : public clio::run::Container {
     clio::run::u64 last_ms_ = 0;
   };
   std::unordered_map<clio::run::u32, PeerSilence> silent_peers_;  ///< meta_mu_
-  /** Whether inode record a was written after b: by ctime alone, which every
-   *  change moves forward, while an mtime can be set to anything. An
-   *  unreadable b loses.
-   *  @param a a record
-   *  @param b another record of the same inode
-   *  @param root it is the inode of "/": one as first created loses to one
-   *         that was changed since */
-  static bool RecordNewer(const std::string &a, const std::string &b,
-                          bool root);
   /**
    * Stat an inode: the home's own copy, else this container's cached copy,
    * else a fetch from the home (which registers this container for pushes).
@@ -3941,10 +3932,12 @@ class Runtime : public clio::run::Container {
    *        it); empty for a link that had no name of its own
    * @param ver when not null, receives the name version of the change
    *        (NameVersionOf the owner's reply)
+   * @param flags kNlink*
    */
   clio::run::TaskResume UnlinkInode(clio::run::u64 packed,
                                     const std::string &name,
-                                    clio::run::u64 *ver = nullptr);
+                                    clio::run::u64 *ver = nullptr,
+                                    clio::run::u32 flags = 0);
 
   /** One reserved append range of a file this container owns. */
   struct AppendRange {
@@ -4129,6 +4122,13 @@ enum : clio::run::u32 {
   /** Only when the row names inode req.a_ (else ENOENT): a rename that
    *  cannot finish gives the replaced name back. */
   kInsSwap = 512u,
+};
+
+/** Link count flags (FsReq::flags_ of kShardInodeNlink). */
+enum : clio::run::u32 {
+  /** Undoes a link that never got, or no longer needs, a name of its own (see
+   *  ChangeLinks). */
+  kNlinkTakeBack = 1u,
 };
 
 /** Discard flags (FsReq::flags_ of kShardInodeDiscard). */
