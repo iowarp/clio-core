@@ -291,6 +291,9 @@ compose:
   #   # "<pool_name>.fail" exists, every read, write and sync of this device
   #   # fails with an I/O error, as a dead disk would; delete the file and it
   #   # works again. Checked at most every 100 ms; off unless the file exists.
+  #   # "<pool_name>.again" with n bytes in it: the first n submissions of every
+  #   # read and write request are answered with EAGAIN. The bdev submits such a
+  #   # request again, 1 ms later and up to 100 times, before it reports it.
 
   # === Block Device (Amazon S3 / Google Cloud Storage bucket) ===
   # Needs a build with -DCLIO_ENABLE_AMAZON_DRIVE=ON / -DCLIO_ENABLE_GOOGLE_CLOUD=ON
