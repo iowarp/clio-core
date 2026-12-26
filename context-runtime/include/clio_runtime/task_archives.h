@@ -141,6 +141,13 @@ public:
   std::string fed_ret_addr_;
 
   /**
+   * On an answer (kSerializeOut): nonzero if the request was not run, because
+   * its pool never appeared on the receiver. The caller's task gets this
+   * return code; the message carries no outputs (#1760).
+   */
+  u32 refused_rc_ = 0;
+
+  /**
    * Default constructor
    */
   NetTaskArchive() : msg_type_(MsgType::kSerializeIn) {}
@@ -171,7 +178,8 @@ public:
         sender_node_(other.sender_node_),
         sender_inc_(other.sender_inc_),
         federated_(other.federated_),
-        fed_ret_addr_(std::move(other.fed_ret_addr_)) {}
+        fed_ret_addr_(std::move(other.fed_ret_addr_)),
+        refused_rc_(other.refused_rc_) {}
 
   /**
    * Move assignment operator
@@ -190,6 +198,7 @@ public:
       sender_inc_ = other.sender_inc_;
       federated_ = other.federated_;
       fed_ret_addr_ = std::move(other.fed_ret_addr_);
+      refused_rc_ = other.refused_rc_;
     }
     return *this;
   }
@@ -336,7 +345,8 @@ public:
     ar(protocol_mark_, client_port_);  // never change these two
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_,
+       refused_rc_);
     serializer_.Finalize();
     ar(buffer_);
   }
@@ -509,7 +519,8 @@ public:
     }
     ar(send, recv, send_bulks, recv_bulks);
     ar(task_infos_, msg_type_, sender_node_, sender_inc_,
-       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_);
+       federated_, fed_ret_addr_, client_inc_, request_seq_, resent_,
+       refused_rc_);
     ar(data_);
     // Reinitialize deserializer with new data
     new (&deserializer_)

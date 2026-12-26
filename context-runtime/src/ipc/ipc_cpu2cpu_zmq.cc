@@ -30,11 +30,16 @@ static constexpr double kClientResponseRetryDropSec = 5.0;
 namespace {
 
 /**
- * Open, or reuse, the connection on which a client takes its responses.
+ * Connect to a TCP client's response listener.
+ * TCP clients advertise an ephemeral response-listener port; open (or reuse
+ * from the connection cache) a dedicated dial-back DEALER to
+ * <identity-host>:<port> and route the response there instead of echoing back
+ * over the inbound ROUTER. The DEALER's identity is "hostname:pid", so the
+ * host part plus the advertised port is the listener address.
  * @param ipc The runtime IpcManager (owns the dial-back connection cache).
  * @param identity The client's ZMQ routing identity ("hostname:pid").
  * @param client_port The client's advertised response-listener port.
- * @return the connection, or null if the client named no usable address
+ * @return the connection; null if the client can't be reached that way
  */
 std::shared_ptr<ctp::lbm::Transport> DialBack(IpcManager *ipc,
                                               const std::string &identity,
@@ -45,24 +50,28 @@ std::shared_ptr<ctp::lbm::Transport> DialBack(IpcManager *ipc,
   // DEALER has a single peer so it auto-routes with no identity frame.
   // This requires the client to advertise a response port (client_port_)
   // AND present a parseable "hostname:pid" routing identity.
+  std::shared_ptr<ctp::lbm::Transport> dial_back;
   size_t colon = identity.find(':');
   const bool parseable_identity =
       colon != std::string::npos &&
       identity.find_first_not_of(
           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
           "0123456789.-:") == std::string::npos;
-  if (client_port <= 0 || !parseable_identity) return nullptr;
-  std::string host = identity.substr(0, colon);
-  // Same-host client: dial loopback. The host part of the identity is
-  // the client's gethostname(); when it matches ours the client is on
-  // this machine, so 127.0.0.1 is both always resolvable and free of
-  // the LAN-interface firewall rules an external hostname would need.
-  // The cache key stays the full identity, so distinct clients never
-  // alias.
-  if (host == ctp::SystemInfo::GetHostname()) {
-    host = "127.0.0.1";
+  if (client_port > 0 && parseable_identity) {
+    std::string host = identity.substr(0, colon);
+    // Same-host client: dial loopback. The host part of the identity is
+    // the client's gethostname(); when it matches ours the client is on
+    // this machine, so 127.0.0.1 is both always resolvable and free of
+    // the LAN-interface firewall rules an external hostname would need.
+    // The cache key stays the full identity, so distinct clients never
+    // alias.
+    if (host == ctp::SystemInfo::GetHostname()) {
+      host = "127.0.0.1";
+    }
+    dial_back =
+        ipc->GetOrCreateClientByIdentity(identity, host, client_port);
   }
-  return ipc->GetOrCreateClientByIdentity(identity, host, client_port);
+  return dial_back;
 }
 
 /**
@@ -84,12 +93,7 @@ void RefuseForeignClient(IpcManager *ipc, const LoadTaskArchive &message) {
 
 /**
  * Point a TCP client request's response at the client's dial-back listener.
- * TCP clients advertise an ephemeral response-listener port; open (or reuse
- * from the connection cache) a dedicated dial-back DEALER to
- * <identity-host>:<port> and route the response there instead of echoing back
- * over the inbound ROUTER. The DEALER's identity is "hostname:pid", so the
- * host part plus the advertised port is the listener address.
- * @param ipc The runtime IpcManager (owns the dial-back connection cache).
+ * @param ipc The runtime IpcManager.
  * @param identity The client's ZMQ routing identity ("hostname:pid").
  * @param client_port The client's advertised response-listener port.
  * @param future The request's server-side Future; its FutureShm receives the
@@ -327,6 +331,44 @@ bool IpcCpu2CpuZmq::AdmitZmq(IpcManager *ipc, IpcMode mode,
        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), (int)mode, lane_ref.GetTid());
 
   return true;
+}
+
+void IpcCpu2CpuZmq::Refuse(IpcManager *ipc, IpcMode mode,
+                           ctp::lbm::Transport *transport,
+                           const LoadTaskArchive &request,
+                           const ctp::lbm::ClientInfo &recv_info, int rc) {
+  ClientRequestLog::Resend answer;
+  if (mode == IpcMode::kTcp) {
+    answer.route.owner =
+        DialBack(ipc, recv_info.identity_, request.client_port_);
+    answer.route.transport = answer.route.owner.get();
+  } else {
+    answer.route.transport = transport;
+    answer.route.fd = recv_info.fd_;
+  }
+  if (answer.route.transport == nullptr) {
+    HLOG(kError, "IpcCpu2CpuZmq::Refuse: TCP client '{}' has no dial-back "
+         "route (port {}); it gets no answer", recv_info.identity_,
+         request.client_port_);
+    return;
+  }
+  answer.answer = std::make_shared<SaveTaskArchive>(MsgType::kSerializeOut,
+                                                    answer.route.transport);
+  answer.answer->refused_rc_ = static_cast<u32>(rc);
+  answer.answer->task_infos_ = request.GetTaskInfos();
+  // A client that reconnected may have sent a second copy, which is held too.
+  // It must not run once the client has been told that the request did not.
+  if (request.request_seq_ != 0) {
+    ClientRequestLog &log = ipc->GetClientRequests();
+    if (log.Admit(request.client_inc_, request.request_seq_, request.resent_,
+                  answer.route) == ClientRequestLog::Verdict::kDrop) {
+      return;  // answered before; the log sends that again if need be
+    }
+    log.Answered(request.client_inc_, request.request_seq_, answer.answer,
+                 &answer.route);
+  }
+  // The send worker owns these connections (SendKeptAnswers).
+  ipc->GetClientRequests().PutBack(std::move(answer));
 }
 
 //==============================================================================
