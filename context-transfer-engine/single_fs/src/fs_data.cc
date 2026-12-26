@@ -514,12 +514,12 @@ int Fs::TruncateFile(u64 ino, u64 size) {
     hw = e->rec.hw == kHwUnknown ? kHwUnknown : std::max(e->rec.hw, cur);
   }
   {
-    std::lock_guard<std::mutex> dg(dmu_);
+    std::lock_guard<std::mutex> jg(jmu_);
     rc = durable_seq_.load() >= seq ? 0 : FlushJournal();
     if (rc != 0) {
       // Not stored, and nothing is cut yet: the file stays as it was. The
       // truncate's record is back in the journal's buffer. The undo joins it
-      // before dmu_ lets anyone commit, so the next chunk holds both.
+      // before jmu_ lets anyone commit, so the next chunk holds both.
       std::lock_guard<NsMutex> g(mu_);
       (void)LogApplyLocked(&undo);
       return rc;

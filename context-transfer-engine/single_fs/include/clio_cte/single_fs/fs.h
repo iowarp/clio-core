@@ -55,6 +55,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <set>
@@ -71,6 +72,13 @@
 
 namespace clio::cte::single_fs {
 
+/** Where Options::on_step is called. */
+enum class Step {
+  kJournalTaken,     ///< records taken for a chunk that is not yet stored
+  kWriteBackTaken,   ///< a write-back captured its items, stored none yet
+  kWriteBackStored,  ///< its items are durable, the superblock is not yet
+};
+
 /** Mount options. */
 struct Options {
   clio::run::PoolId core;            ///< the CTE core pool
@@ -85,6 +93,8 @@ struct Options {
   /** A conversion moves about this many bytes between two syncs, and needs
    *  that much free space. */
   u64 convert_batch = 32u << 20;
+  /** Called at each Step without mu_ held (tests order threads with it). */
+  std::function<void(Step)> on_step;
 };
 
 /** One readdir result. */
@@ -437,7 +447,20 @@ class Fs {
                   int flags);
 
   // ---- durability (fs_durable.cc) ----
-  void Loop();
+  /** The journal thread: flushes the buffered records every flush_ms. */
+  void JournalLoop();
+  /** The write-back thread: stores changed items, evicts over the budget. */
+  void WriteBackLoop();
+  /**
+   * Sleep one flush period, or until the threads must stop.
+   * @param asked ends the sleep early once it is true, or nullptr
+   * @return false when the caller must exit
+   */
+  bool WaitPeriod(const std::atomic<bool> *asked = nullptr);
+  /** Call Options::on_step, when set. */
+  void AtStep(Step step) {
+    if (opt_.on_step) opt_.on_step(step);
+  }
   /**
    * Free what deletes and truncates left behind on a full store: commit their
    * records, write back, and wait for the reaper. Takes dmu_ and mu_; the
@@ -475,7 +498,7 @@ class Fs {
     if (!store_.Admit(bytes)) return false;
     if (store_.RoomLow()) {
       sync_asked_ = true;
-      dcv_.notify_one();
+      stop_cv_.notify_all();
     }
     return true;
   }
@@ -494,10 +517,10 @@ class Fs {
     rc = op();
     return rc == kNoRoom ? ENOSPC : rc;
   }
-  /** Make the buffered records durable as one chunk. Caller holds dmu_. */
+  /** Make the buffered records durable as one chunk. Caller holds jmu_. */
   int FlushJournal();
   /**
-   * Take the buffered records for the next chunk. Caller holds dmu_ (until
+   * Take the buffered records for the next chunk. Caller holds jmu_ (until
    * CommitChunk returned) and mu_.
    * @param c receives the chunk
    * @return false when nothing is buffered
@@ -508,7 +531,7 @@ class Fs {
    * the buffer. On a full store it goes in small pieces, each its own chunk:
    * the space of the files the first ones delete makes room for the next, and
    * a long run of deletes never needs more than one piece of the core's
-   * reserve at a time (#1686). Caller holds dmu_.
+   * reserve at a time (#1686). Caller holds jmu_.
    * @param c the chunk TakeJournalLocked filled
    * @return 0 or an errno
    */
@@ -520,7 +543,11 @@ class Fs {
    * @return 0 or an errno, having changed nothing in memory
    */
   int CommitPiece(const Chunk &c, bool frees);
-  /** Write the buffered records and every dirty item. Caller holds dmu_. */
+   * Store every changed item, advance W and delete the chunks it covers.
+   * Caller holds dmu_ and not jmu_, which is taken only while the items are
+   * captured and the records up to them become durable.
+   * @return 0 or an errno (the items stay dirty, W does not move)
+   */
   int WriteBack();
   int WriteBackHeld();  ///< WriteBack's work
   /**
@@ -598,6 +625,13 @@ class Fs {
 
   /** Format an empty filesystem: the root directory and a superblock. */
   int Format();
+  /**
+   * Hand the frees at or before `s_seq` to the reaper: the write-back that
+   * covered them was the last that could hold their items (a later snapshot
+   * no longer has them). Caller holds mu_.
+   * @param s_seq the last record that write-back covered
+   */
+  void ReleaseFreesLocked(u64 s_seq);
   /** Log the cache and free-pipeline counters (Options::stats_s). */
   void LogStats();
   std::atomic<u64> reaped_{0};       ///< inodes the reaper deleted
@@ -728,20 +762,27 @@ class Fs {
   u64 ino_ceiling_ = 2;
   static constexpr u64 kIdBlock = 65536;
 
-  // durability thread
-  std::mutex dmu_;  ///< serializes flush/write-back
-  std::condition_variable dcv_;
+  // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
+  std::mutex dmu_;  ///< one write-back at a time
+  /** One journal flush at a time, so chunks become durable in order. Not held
+   *  while items are stored: an fsync needs only this one. */
+  std::mutex jmu_;
+  std::mutex stop_mu_;  ///< stop_cv_'s mutex
+  std::condition_variable stop_cv_;  ///< end of a period, stop_, sync_asked_
+  std::atomic<bool> sync_asked_{false};  ///< wants a write-back now
   std::atomic<u64> durable_seq_{0};
-  std::atomic<bool> sync_asked_{false};
   std::atomic<bool> stop_{false};
-  std::thread thread_;
+  std::thread journal_thread_;
+  std::thread writeback_thread_;
+  std::atomic<u64> wb_items_{0};  ///< items the last write-back stored
+  std::atomic<u64> wb_ms_{0};     ///< how long it took
   bool mounted_ = false;
   /** Items whose memory version is newer than their blob. */
   std::unordered_set<u64> dirty_inodes_;
   std::unordered_set<BlockKey, BlockKeyHash> dirty_blocks_;
   /** Freed inodes whose blobs are not deleted yet (never reload them). */
   std::unordered_set<u64> freeing_;
-  /** The last durable superblock (under smu_; mu_ -> smu_, dmu_ -> smu_). */
+  /** The last durable superblock (under smu_). */
   std::mutex smu_;
   Super committed_;
   /** This mount followed an unclean stop (stray puts may exist). */

@@ -129,9 +129,9 @@ it is valid only when its checksum matches.</p>
 
 <h2 id="memory">Memory</h2>
 <p>The <code>cache_mb</code> compose key (default 256) bounds the cached
-inodes and blocks. It is a soft bound. Every 100 ms the durability thread
-checks it; over budget it runs a full write-back instead of only a journal
-flush, then evicts from the cold end of the LRU. A block is evictable when
+inodes and blocks. It is a soft bound. Every 100 ms the write-back thread
+checks it; over budget it runs a full write-back, then evicts from the cold
+end of the LRU. A block is evictable when
 clean. An inode is evictable when it is clean, not the root, not an orphan,
 not open, and no longer referenced (lookup count 0). Dirty
 items are never evicted, so a blob read on a miss is always current. Nothing
@@ -186,7 +186,8 @@ used.</p>
   chunk number is reused.</li>
   <li><strong>Write-back, every 1 s or when over budget.</strong> Under the
   mutex, snapshot the dirty items and take the journal buffer, whose last
-  record is S; flush that chunk;
+  record is S; flush that chunk. Then, while journal flushes and fsyncs go
+  on (their records are after S, in later chunks),
   write each item to its other slot; sync the meta tag; commit the
   superblock with W = S, the first live chunk, orphans and pending frees, to
   its other slot, and sync again. Only then delete the chunks whose records
