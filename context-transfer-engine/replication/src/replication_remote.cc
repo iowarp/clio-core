@@ -1432,6 +1432,7 @@ void Runtime::SettlePendingPulls() {
 clio::run::TaskResume Runtime::HandoffSweep(
     clio::run::shared_ptr<HandoffSweepTask> &task) {
   CLIO_TASK_BODY_BEGIN
+  DropForLateHandbacks();
   SettlePendingPulls();
   CLIO_CO_AWAIT(StepMarks());
   CLIO_CO_AWAIT(StepStoreIds());

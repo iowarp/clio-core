@@ -5048,9 +5048,10 @@ def t_truncate_waits_for_returning_home(ctx):
       timeout=900, needs_replication=True)
 def t_late_handback_is_seen(ctx):
   """Files are changed in place while the owner of their page is down. It
-  returns while the node that took the changes is down, and the files are read.
-  Once that node is back too, every node must read the changes: the owner had
-  them on its disk, and served what its caches held from before (#1801)."""
+  returns while the node that took the changes is down, and every node reads the
+  files before the changes are handed back. After that every node must read
+  the changes: the owner had them on its disk, and served what its caches held
+  from before (#1801)."""
   owner, standin, writer = 0, 1, 2
   size, cl = 65536, ctx.cl
   ctx.ok(writer, 'makedirs', path=ctx.dir)
@@ -5086,10 +5087,14 @@ def t_late_handback_is_seen(ctx):
   time.sleep(5)
   start(owner)
   time.sleep(30)  # it stops waiting for the other's list
-  for i in (owner, writer):
+  cl.hold_pushes(ctx.hosts[owner], ['write'])
+  start(standin)
+  time.sleep(5)
+  # Every node reads while the changes are still on their way.
+  for i in range(len(ctx.hosts)):
     for p in files:
       ctx.call(i, 'verify_file', path=p, size=size, seed=2)  # may fail
-  start(standin)
+  cl.hold_pushes(ctx.hosts[owner], [])
   old, end = [True], time.time() + 60
   while old and time.time() < end:
     time.sleep(3)
