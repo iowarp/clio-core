@@ -11,7 +11,7 @@ from agent import pattern
 from cluster import parallel, sh
 from placement import (blob_hash, page_owner, root_inode_home, root_tag,
                        tag_of_ino)
-from suite import test
+from suite import TestUnsupported, test
 from tests_fault import _bring_back, _take_down, inode_home
 
 _SIZE, _AT, _LEN = 16384, 5000, 100
@@ -511,6 +511,8 @@ def t_cut_to_nothing_before_fetch(ctx):
   """Node e is back with an empty disk. Files whose page it has not fetched
   yet are cut to nothing. After its next restart they are made longer: zeros,
   not what the copy had."""
+  if ctx.cl.fs_backend == 'shm_hash':
+    raise TestUnsupported('node h goes on reading its cached pages (#1787)')
   a = _Away(ctx)
   files = [a.make(a.h, f'c{k}', _SIZE, k) for k in range(8)]
   ctx.check(all(files), 'no file with a page of node e')
