@@ -5463,23 +5463,27 @@ def t_refuses_after_noting_node_lost_disk(ctx):
   _refuse_kill(ctx, noted)
   ctx.cl.wipe(ctx.hosts[noted])
   time.sleep(5)
-  ctx.check(_refuse_start(ctx, noted), 'the emptied node has no mount')
-  time.sleep(30)
+  # It can't be mounted yet: its own data has its only copy on the owner.
+  _refuse_start(ctx, noted, mount=False)
+  time.sleep(40)
   _refuse_kill(ctx, standin)
   time.sleep(5)
   size = _log_size(ctx, ctx.hosts[owner])
-  up = _refuse_start(ctx, owner)
+  _refuse_start(ctx, owner, mount=False)
+  up = [i for i in (owner, noted)
+        if ctx.cl.mount(ctx.hosts[i], timeout=60) is True]
   end = time.time() + 40
   while time.time() < end:
-    wrong, _ = _refuse_wrong(ctx, [owner, noted] if up else [noted], files, 2)
+    wrong, _ = _refuse_wrong(ctx, up, files, 2)
     ctx.check(not wrong, f'old content was read: {wrong[:4]}')
     time.sleep(3)
   ctx.check(_await_log(ctx, ctx.hosts[owner], r'refuses its data.*node 1',
                        size, 30), 'the log does not name node 1')
   _refuse_start(ctx, standin)
-  if not up:
-    ctx.check(ctx.cl.mount(ctx.hosts[owner], timeout=120) is True,
-              'the owner has no mount although all nodes are back')
+  for i in (owner, noted):
+    if i not in up:
+      ctx.check(ctx.cl.mount(ctx.hosts[i], timeout=120) is True,
+                f'node{i} has no mount although all nodes are back')
   _refuse_all_right(ctx, files, 2, 'all nodes back')
 
 
@@ -5520,6 +5524,7 @@ def t_changes_lost_with_standins_disk(ctx):
       ctx.check(cl.mount(ctx.hosts[i], timeout=120) is True,
                 f'node{i} has no mount after give-up')
   _refuse_all_right(ctx, files, 1, 'given up')
+  time.sleep(10)  # the emptied node looks for the volume's records again
   _refuse_change(ctx, writer, files, 3)
   time.sleep(5)
   _refuse_kill(ctx, owner)
