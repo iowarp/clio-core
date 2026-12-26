@@ -1636,7 +1636,7 @@ def t_handoff_successor_restart(ctx):
                        f'e.g. {stale[:2]}')
 
 
-@test('restart_with_slow_handback_peers', 'fault', min_nodes=4,
+@test('restart_with_slow_handback_peers', 'fault', min_nodes=3,
       redeploy_after=True, timeout=1200,
       needs_replication=True)
 def t_restart_slow_handback_peers(ctx):
@@ -1659,8 +1659,11 @@ def t_restart_slow_handback_peers(ctx):
                  (v + 1) % n != 0), None)
 
   root, pick = None, None
-  for k in range(4096):  # 4 nodes: about one name in 300 will do
-    cand = ctx.p(f'fz{k}')
+  # In "/": the test's own directory has an owner too. Names that will do: one
+  # in some thousand with 3 nodes, one in 100 with 5; with 4 none, as the owner
+  # of "/" is in every pair.
+  for k in range(1 << 15):
+    cand = f'{ctx.cl.mnt}/slow_handback_{k}'
     pick = pick_for(cand)
     if pick is not None:
       root = cand
@@ -4368,11 +4371,44 @@ def t_xattrs_survive_emptied_node(ctx):
     ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
 
 
-def _create_everywhere(ctx, what, inos):
-  """Create 40 files on every node, in a directory of its own, and add their
-  inode numbers to `inos` ({path: number})."""
+def _check_listings(ctx, paths, when, may_fail):
+  """The directories of `paths` (files that exist) and ctx.dir list on every
+  node exactly the names they should. `may_fail`: or they fail.
+  @return how many listings failed"""
+  want = {}
+  for p in paths:
+    d, name = os.path.split(p)
+    want.setdefault(d, set()).add(name)
+  want[ctx.dir] = {os.path.basename(d) for d in want
+                   if os.path.dirname(d) == ctx.dir}
+  failed = 0
   for i in range(len(ctx.hosts)):
-    d = f'{ctx.dir}/{what}{i}'
+    for d, names in want.items():
+      r = ctx.call(i, 'listdir', path=d, timeout=OP_DEADLINE)
+      if not r.get('ok'):
+        ctx.check(may_fail, f'{when}, node{i}: listing {d}: {r.get("err")}')
+        failed += 1
+        continue
+      got = set(r['ret'])
+      ctx.check(got == names, f'{when}, node{i}: {d} lacks '
+                              f'{sorted(names - got)[:5]} and has too much '
+                              f'{sorted(got - names)[:5]}, of {len(names)}')
+  return failed
+
+
+def _stop_and_start(ctx, i):
+  """Kill node i and start it without --fresh."""
+  _take_down(ctx, i)
+  _bring_back(ctx, i)
+  time.sleep(20)
+
+
+def _create_everywhere(ctx, what, inos, prefix=None):
+  """Create 40 files on every node, in a directory of its own, and add their
+  inode numbers to `inos` ({path: number}). The directories' paths begin with
+  `prefix` (default: they are in ctx.dir)."""
+  for i in range(len(ctx.hosts)):
+    d = f'{prefix or ctx.dir + "/"}{what}{i}'
     ctx.ok(i, 'makedirs', path=d)
     made = ctx.ok(i, 'create_many', dirpath=d, prefix='f', count=40,
                   timeout=600)
@@ -4388,7 +4424,10 @@ def t_ids_not_repeated_after_emptied_node(ctx):
   the inode numbers it gave out. It must take over its reservation from the
   others' copies: no file it creates may get the number of an earlier file,
   whether that still exists or was deleted. With a plain start and with
-  --fresh, each on every node of a new volume (#1595)."""
+  --fresh, each on every node of a new volume (#1595). --fresh also keeps the
+  node from fetching its tables from their copies: directories it is home of
+  must then fail, not turn up empty (#1745). A plain start must bring all of
+  it back, but nothing deleted, and keep what was made in between."""
   n, ctx.sys_ids = len(ctx.hosts), {}
   ctx.cl.extra_env['CTP_LOG_LEVEL'] = 'info'  # _sys_tag_ids reads the logs
   try:
@@ -4401,8 +4440,27 @@ def t_ids_not_repeated_after_emptied_node(ctx):
       for p in list(inos)[::2]:
         ctx.ok(0, 'unlink', path=p)
       _empty_start(ctx, lost, False, discard)
-      _create_everywhere(ctx, 'after', inos)
+      kept = list(inos)[1::2]
+      if discard:
+        ctx.metrics[f'listings_failed_{lost}'] = _check_listings(
+            ctx, kept, f'node{lost} started with --fresh', may_fail=True)
+      # With --fresh, the table of ctx.dir may be out of reach: new ones in
+      # "/", which has one.
+      _create_everywhere(ctx, 'after', inos,
+                         f'{ctx.dir}_' if discard else f'{ctx.dir}/')
       _all_distinct(ctx, inos)
+      if discard:
+        _stop_and_start(ctx, lost)
+        # The old tables come back: nothing deleted with them, and nothing
+        # made since the start with --fresh may be gone.
+        kept += list(inos)[n * 40:]
+        when = f'node{lost} started without --fresh'
+        _check_listings(ctx, kept, when, may_fail=False)
+        for i in range(n):
+          for p in kept:
+            got = ctx.call(i, 'stat', path=p, timeout=OP_DEADLINE)
+            ctx.check(got.get('ok') and got['ret']['ino'] == inos[p],
+                      f'{when}, node{i}: {p} was {inos[p]}, is {got}')
   finally:
     ctx.cl.extra_env.pop('CTP_LOG_LEVEL')
 
