@@ -65,6 +65,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
       fields->return_code_ = clio::cte::core::kCteNewerFormatRc;
       CLIO_CO_RETURN;
     }
+    SyncListsWithCommits();
     auto *ipc = CLIO_CPU_IPC;
     auto sweep = ipc->NewTask<HandoffSweepTask>(
         clio::run::CreateTaskId(), pool_id_, clio::run::PoolQuery::Local());

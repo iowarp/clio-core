@@ -133,6 +133,8 @@ SAFE_MEMBER_POOL_MAJOR = 7101  # members are 7101.0 .. 7106.0
 # Copies the replication pool keeps of each blob and inode record on the nodes
 # after its owner. Two node losses at once need 2.
 REMOTE_COPIES = int(os.environ.get('CLIO_SUITE_REMOTE_COPIES', '1'))
+# Size of the metadata log above which the core writes a snapshot.
+WAL_CAPACITY = os.environ.get('CLIO_SUITE_WAL_CAPACITY', '256MB')
 
 
 class Cluster:
@@ -498,7 +500,7 @@ class Cluster:
             f'        persistence_level: "temporary"\n')
       perf = (f'    performance:\n'
               f'      metadata_log_path: "{lr}/data/cte_metadata_log"\n'
-              f'      transaction_log_capacity: "256MB"\n')
+              f'      transaction_log_capacity: "{WAL_CAPACITY}"\n')
       if self.fsync_mode:
         perf += f'      fsync_mode: "{self.fsync_mode}"\n'
       # Each node persists its own hash-owned slice of the namespace, and
@@ -959,7 +961,8 @@ compose:
   def hold_standin(self, host, point):
     """Test hook CLIO_TEST_STANDIN_FILE. What `host` does for a dead node
     waits at `point`, right before it changes something, until the point is
-    None again: 'split' (of a directory block) or 'size' (truncate). At
+    None again: 'install' (a split's new half, on its way to its home),
+    'split' (of a directory block) or 'size' (truncate). At
     'row' (a name) it waits only until the node is back."""
     f = f'{self.local_root}/test_standin'
     sh(host, f'echo {point} > {f}.new && mv {f}.new {f}' if point
