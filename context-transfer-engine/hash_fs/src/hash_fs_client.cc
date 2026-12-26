@@ -854,6 +854,12 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
   return 0;
 }
 
+/** How long fsync keeps re-syncing while a node is lost but not yet declared
+ * dead (ms); as long as a stat of a lost home waits (kStatLostRetryMs). */
+static constexpr clio::run::u64 kSyncLostRetryMs = 45000;
+/** Pause between those re-syncs (ms). */
+static constexpr int kSyncLostPollMs = 250;
+
 void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return;
   std::lock_guard<std::mutex> g(UnsyncedMu());
@@ -862,6 +868,25 @@ void Client::UnsyncedNote(const clio::cte::core::TagId &tag) {
 
 /** How long an fsync waits before it asks about an open verdict again. */
 static constexpr int kVerdictPollMs = 50;
+
+int Client::SyncPastLostNode(const clio::cte::core::TagId &tag,
+                             SyncVerdict *v) {
+  const clio::run::u64 start = SteadyNowNs();
+  // An open verdict of an answer may be withdrawn by the next (#1764).
+  clio::run::u64 latest_ns = v->open ? 0 : v->liveness_ns;
+  for (;;) {
+    const int rc = SyncTagDurable(tag, &v->lost_node, &v->liveness_ns,
+                                  &v->dropped, &v->open);
+    if (!v->open) latest_ns = std::max(latest_ns, v->liveness_ns);
+    // AwaitVerdicts waits for an open verdict.
+    if (rc != 0 || !v->lost_node || v->open ||
+        SteadyNowNs() - start >= kSyncLostRetryMs * 1000000ull) {
+      v->liveness_ns = std::max(v->liveness_ns, latest_ns);
+      return rc;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kSyncLostPollMs));
+  }
+}
 
 int Client::AwaitVerdicts(const clio::cte::core::TagId &tag,
                           clio::run::u64 opened_ns, SyncVerdict *v) {
@@ -906,11 +931,7 @@ int Client::SyncTagWindow(const clio::cte::core::TagId &tag,
     // code comes back once the cluster has declared the node dead, which
     // records when it was last heard from; sync again (it now routes around
     // the node) and judge the window by that time below.
-    // An open verdict of the first answer may be withdrawn by now (#1764).
-    const clio::run::u64 first_ns = v.open ? 0 : v.liveness_ns;
-    rc = SyncTagDurable(tag, &v.lost_node, &v.liveness_ns, &v.dropped,
-                        &v.open);
-    v.liveness_ns = std::max(v.liveness_ns, first_ns);
+    rc = SyncPastLostNode(tag, &v);
   }
   if (rc == 0 && unsynced) rc = AwaitVerdicts(tag, opened_ns, &v);
   if (rc == -ENOSPC && unsynced) UnsyncedPutBack(tag, opened_ns);

@@ -2083,6 +2083,17 @@ clio::run::TaskResume Runtime::QueryTaskProgress(
  * ScanSendMapTimeouts fail the tasks waiting on it instead of hanging.
  * @param node_id the probed node
  */
+bool Runtime::SilentPastProbeWindow(clio::run::u64 node_id) {
+  auto *ipc_manager = CLIO_IPC;
+  if (ipc_manager->GetNodeState(node_id) == clio::run::NodeState::kDead) {
+    return false;  // already held dead
+  }
+  const clio::run::u64 heard_ns = ipc_manager->NsSinceHeardFrom(node_id);
+  if (heard_ns == ~0ull) return false;  // never heard: nothing to judge
+  return heard_ns / 1e9 >= ProbeSilenceSec() &&
+         ipc_manager->NsSincePong(node_id) / 1e9 >= ProbeSilenceSec();
+}
+
 void Runtime::NoteProbeFailure(clio::run::u64 node_id) {
   auto *ipc_manager = CLIO_IPC;
   if (ipc_manager->NsSincePong(node_id) / 1e9 < ProbeSilenceSec()) {
@@ -2164,6 +2175,22 @@ void Runtime::ScanTaskProgress() {
   CLIO_IPC->GetRun2Run()->ReportOldRecvTasks();
 }
 
+/**
+ * Mark a federation dead and fail the tasks in flight to it.
+ * @param run2run The runtime's run-to-run IPC layer.
+ * @param fed_id The federation that stopped answering.
+ * @param silent_s How long it has been silent (s), for the log.
+ */
+static void DeclareFederationDead(clio::run::IpcManagerRun2Run *run2run,
+                                  clio::run::FederationId fed_id,
+                                  double silent_s) {
+  HLOG(kError,
+       "[Federation] federation {} has not answered a liveness probe for {} s",
+       fed_id, static_cast<clio::run::u32>(silent_s));
+  run2run->SetFederationDead(fed_id, true);
+  run2run->FailFederationInFlight(fed_id, clio::run::kFederationDeadRc);
+}
+
 void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
                               bool judge) {
   auto *ipc_manager = CLIO_IPC;
@@ -2180,6 +2207,17 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       // probes again.
       if (pp.future->GetReturnCode() == 0) {
         run2run->SetFederationDead(pp.fed_id, false);
+      } else if (judge && !run2run->IsFederationDead(pp.fed_id)) {
+        // A transport that reports a refused connection (plain sockets)
+        // fails each probe at once instead of leaving it pending, so no
+        // probe ever ages past the silence bound. The silence since the
+        // federation was last heard from is the verdict then (one never
+        // heard from is still coming up, not dead).
+        const clio::run::u64 heard_ns =
+            run2run->NsSinceFederationHeard(pp.fed_id);
+        if (heard_ns != ~clio::run::u64(0) && heard_ns / 1e9 >= silence_s) {
+          DeclareFederationDead(run2run, pp.fed_id, heard_ns / 1e9);
+        }
       }
       continue;
     }
@@ -2191,15 +2229,9 @@ void Runtime::ScanFederations(std::chrono::steady_clock::time_point now,
       const double heard_s =
           run2run->NsSinceFederationHeard(pp.fed_id) / 1e9;
       if (silent_s >= silence_s && heard_s >= silence_s) {
-        HLOG(kError,
-             "[Federation] federation {} has not answered a liveness probe "
-             "for {} s",
-             pp.fed_id, static_cast<clio::run::u32>(silent_s));
-        run2run->SetFederationDead(pp.fed_id, true);
         // Also completes this probe (and any earlier one stuck in a queue
         // to the dead peer), so the next round can probe again.
-        run2run->FailFederationInFlight(pp.fed_id,
-                                        clio::run::kFederationDeadRc);
+        DeclareFederationDead(run2run, pp.fed_id, silent_s);
       }
     }
     if (keep != i) pending_fed_probes_[keep] = std::move(pp);
@@ -2318,6 +2350,20 @@ void Runtime::ReapProgressProbes(std::chrono::steady_clock::time_point now,
         ipc_manager->SetAlive(pq.target_node_id);
         last_dead_reprobe_.erase(pq.target_node_id);
       }
+    } else if (judge && SilentPastProbeWindow(pq.target_node_id)) {
+      // A transport that fails a send to a dead peer at once (socket:
+      // connection refused) completes the probe with an error instead of
+      // leaving it unanswered, so the silent-probe rule above never fires
+      // and only kProbeFailuresToDeclareDead failures would, ~5 s later
+      // than under ZeroMQ. The same silence decides here.
+      HLOG(kError,
+           "[TaskProgress] node {} failed a liveness probe after {} s of "
+           "silence; marking it dead so the tasks waiting on it can fail",
+           pq.target_node_id,
+           static_cast<clio::run::u32>(
+               ipc_manager->NsSinceHeardFrom(pq.target_node_id) / 1e9));
+      probe_failures_.erase(pq.target_node_id);
+      ipc_manager->SetDead(pq.target_node_id);
     } else {
       NoteProbeFailure(pq.target_node_id);
     }

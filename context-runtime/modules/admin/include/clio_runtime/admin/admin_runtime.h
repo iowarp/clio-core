@@ -589,6 +589,15 @@ private:
    * replicas the origin has waited on beyond task_progress_interval_ms.
    */
   void NoteProbeFailure(clio::run::u64 node_id);
+  /**
+   * Whether a live-held node has been silent for a whole probe window:
+   * nothing received from it and no control-channel pong for
+   * ProbeSilenceSec(). A probe that then fails (rather than staying
+   * unanswered) declares it dead, as an unanswered one does.
+   * @param node_id the probed node
+   * @return true if it should be declared dead on a failed probe
+   */
+  bool SilentPastProbeWindow(clio::run::u64 node_id);
   void ScanTaskProgress();
   /** @return whether this node holds more than half the cluster dead: it
    *  is then (probably) the side of a partition others failed over. */

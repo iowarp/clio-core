@@ -931,6 +931,18 @@ class Client : public clio::cte::core::Client,
   };
 
   /**
+   * After a sync met a lost node, sync again until it routes around the node,
+   * the node answers, or its verdict is open. A transport that fails a send
+   * outright can return the lost-node code before the cluster has declared
+   * the node dead (#1637). Bounded by kSyncLostRetryMs.
+   * @param tag the file's tag
+   * @param v in: what the sync before said; out: what they all said
+   * @return the last sync's result, see SyncTagDurable
+   */
+  static int SyncPastLostNode(const clio::cte::core::TagId &tag,
+                              SyncVerdict *v);
+
+  /**
    * After a cut link heals, nodes still hold each other dead until a liveness
    * probe is answered: an fsync then would report bytes lost that are not
    * (#1764). Sync again until those verdicts are withdrawn or confirmed, for
