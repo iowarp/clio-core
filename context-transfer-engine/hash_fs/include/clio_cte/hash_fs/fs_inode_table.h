@@ -494,6 +494,24 @@ inline std::string EncodeTableBlock(const InodeTableBlock &b, bool durable) {
 }
 
 /**
+ * Whether a new block (the new half of a split) may take the place of the one
+ * that is there: only an older one, a leftover of a split that failed. Two
+ * nodes that both split a block, each unaware of the other, can give their
+ * halves the same version; then the one in place stays, as names may have
+ * been made in it, and only the very same one is written again (#1768). A
+ * split that is refused for that is retried after the next change, with a
+ * higher version.
+ * @param there the block in place
+ * @param b the new block
+ * @return true if b may replace it
+ */
+inline bool MayReplaceBlock(const InodeTableBlock &there,
+                            const InodeTableBlock &b) {
+  if (there.version_ != b.version_) return there.version_ < b.version_;
+  return EncodeTableBlock(there, false) == EncodeTableBlock(b, false);
+}
+
+/**
  * Decode a block. Trailing bytes (blob padding) are ignored.
  * @param data bytes
  * @param len length

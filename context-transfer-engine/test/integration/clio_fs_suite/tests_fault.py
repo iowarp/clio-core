@@ -20,7 +20,7 @@ import threading
 import time
 
 from cluster import REMOTE_COPIES, parallel, sh
-from placement import page_owner
+from placement import blob_hash, page_owner, tag_of_ino
 from suite import TestUnsupported, test
 from tests_dist import _tags_match, check_records, runs_to_set
 
@@ -2565,6 +2565,81 @@ def _fsync_after_return(ctx, v, path, healed, limit=10):
   ctx.check(r['rc'] == 0, f'second fsync of {path}: {r}')
 
 
+_FSYNC_LATER = """
+import os, sys, threading, time
+base, done, count, size = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:])
+fds = []
+for k in range(count):
+  fds.append(os.open(f'{base}_{k}', os.O_CREAT | os.O_RDWR, 0o644))
+  os.write(fds[-1], bytes([65 + k % 26]) * size)
+open(done + '.ready', 'w').close()
+while not os.path.exists(done + '.go'):
+  time.sleep(0.01)
+t0, lines = time.time(), []
+def sync(k):  # each on its own: one that waits must not hold up the next
+  time.sleep(0.1 * k)
+  at, rc = time.time(), 0
+  try:
+    os.fsync(fds[k])
+  except OSError as e:
+    rc = e.errno
+  lines.append(f'{k} {rc} {at - t0:.2f} {time.time() - at:.2f}')
+threads = [threading.Thread(target=sync, args=(k,)) for k in range(count)]
+for t in threads: t.start()
+for t in threads: t.join()
+with open(done + '.part', 'w') as out:
+  print(*lines, sep=chr(10), file=out)
+os.rename(done + '.part', done + '.end')
+"""
+
+
+@test('fsync_right_after_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_fsync_right_after_return(ctx):
+  """#1764: a node with open files and unsynced writes is cut off from all
+  others, which hold it dead as it holds them, and the link comes back. No
+  node went down and nothing is lost, so every fsync from then on succeeds,
+  the first one included, and the bytes are there when that node is gone."""
+  n, count, size = len(ctx.hosts), 40, 256 * 1024
+  v = n - 1
+  vh, base = ctx.hosts[v], ctx.p('later')
+  done = f'{ctx.cl.local_root}/fsync_later'
+  ctx.ok(v, 'sh', cmd=f'rm -f {done}.*')
+  ctx.ok(v, 'sh', cmd=f"cat > {done}.py << 'END'\n{_FSYNC_LATER}END")
+  ctx.ok(v, 'sh', cmd=f'setsid nohup python3 {done}.py '
+                      f'{base} {done} {count} {size} > {done}.log 2>&1 '
+                      f'< /dev/null &')
+  _sh_until(ctx, v, f'ls {done}.ready', 'the writes')
+  mark = _log_size(ctx, vh)
+
+  def held_both_ways():
+    for i in range(n - 1):
+      ctx.check(_await_log(ctx, vh, rf'Node {i} \(.*marked as DEAD', mark, 120),
+                f'node{v} never held node{i} dead: nothing was tested')
+
+  _cut_off_and_heal(ctx, v, list(range(n - 1)), held_both_ways)
+  ctx.ok(v, 'sh', cmd=f'touch {done}.go')
+  lines = _sh_until(ctx, v, f'cat {done}.end', 'the fsyncs', 300).splitlines()
+  got = [(int(k), int(rc), float(at), float(took))
+         for k, rc, at, took in (x.split() for x in lines)]
+  failed = [(k, rc, at) for k, rc, at, _ in got if rc != 0]
+  ctx.note(f'{len(got)} fsyncs, {len(failed)} failed; the longest took '
+           f'{max(g[3] for g in got)} s, the last started after '
+           f'{max(g[2] for g in got)} s')
+  _take_down(ctx, v)
+  time.sleep(45)  # declared dead; its stand-in serves these files
+  bad = []
+  for k in range(count):
+    r = _sh_until(ctx, 0, f"sh -c 'stat -c %s {base}_{k}; tr -d "
+                  f"{chr(65 + k % 26)} < {base}_{k} | wc -c'", 'reading')
+    if r.split() != [str(size), '0']:
+      bad.append(f'{base}_{k}: size and wrong bytes {r.split()}')
+  _bring_back(ctx, v)
+  ctx.check(not bad, f'contents after the fsyncs: {bad}')
+  ctx.check(len(got) == count and not failed,
+            f'fsyncs that failed (file, errno, s after the return): {failed}')
+
+
 def _pages_read(ctx, i, handle, pages, seed):
   """Read an open file page by page, not from the kernel's cache.
   @return per page 'data' (as written), 'zeros', 'wrong' or the error"""
@@ -4910,9 +4985,12 @@ def _dirs_homed_on(ctx, node, want, prefix):
   return ctx.check(False, f'no {want} directories homed on node{node}')
 
 
-def _touch_many(ctx, i, want, d, tag, count):
-  """Create d/<tag>_1 .. _<count> on node i and add them to want[d]."""
-  r = ctx.ok(i, 'sh', cmd=f'touch {d}/{tag}_{{1..{count}}}', timeout=120)
+def _touch_many(ctx, i, want, d, tag, count, fsync=False):
+  """Create d/<tag>_1 .. _<count> on node i and add them to want[d].
+  fsync: the files and the directory, before returning."""
+  names = f'{d}/{tag}_{{1..{count}}}'
+  r = ctx.ok(i, 'sh', cmd=f'touch {names}' +
+             (f' && sync {names} {d}' if fsync else ''), timeout=120)
   ctx.check(r['rc'] == 0, f'node{i}: creating {tag}_* failed: {r["err"]}')
   want[d] |= {f'{tag}_{x}' for x in range(1, count + 1)}
 
@@ -4923,8 +5001,9 @@ def _check_listed(ctx, want, when):
     for d, names in want.items():
       have = set(ctx.ok(i, 'listdir', path=d))
       ctx.check(have == names,
-                f'{when}, node{i}: {d} misses {sorted(names - have)[:5]} '
-                f'({len(names - have)}) and has {len(have - names)} extra')
+                f'{when}, node{i}: {d} misses {len(names - have)}: '
+                f'{sorted(names - have)[:50]}; and has {len(have - names)} '
+                f'extra: {sorted(have - names)[:50]}')
 
 
 @test('split_waits_for_returning_home', 'fault', min_nodes=4,
@@ -4947,6 +5026,41 @@ def t_split_waits_for_returning_home(ctx):
 
   _standin_race(ctx, 'split', setup, held,
                 lambda d: _touch_many(ctx, 2, want, d, 'home', 20),
+                lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
+                lambda d, when: _check_listed(ctx, want, when))
+
+
+@test('late_split_after_return', 'fault', min_nodes=4, redeploy_after=True,
+      timeout=1500, needs_replication=True)
+def t_late_split_after_return(ctx):
+  """A stand-in splits a directory block, and the new half is still on its way
+  to that half's own home when the block's home comes back, splits the block
+  itself and takes new names, fsynced ones too, and removes old ones. The late
+  half must not replace the newer one: names would be gone, and removed ones
+  back (#1768)."""
+  n, want = len(ctx.hosts), {}
+  victim, standin = n - 1, 0
+
+  def setup():
+    # The new half (block 1) lives on neither of the two.
+    dirs = [d for d in _dirs_homed_on(ctx, victim, 12, 'ls')
+            if blob_hash(*tag_of_ino(ctx.ok(0, 'stat', path=d)['ino']),
+                         'd.1') % n not in (victim, standin)]
+    ctx.check(dirs, 'no directory whose second block is on a third node')
+    want[dirs[0]] = {'probe'}
+    # One more splits it (dir_split_entries 1024).
+    _touch_many(ctx, 0, want, dirs[0], 'old', 1023)
+    return dirs[0]
+
+  def at_home(d):
+    _touch_many(ctx, 2, want, d, 'home', 40)
+    _touch_many(ctx, 2, want, d, 'synced', 40, fsync=True)
+    gone = [f'old_{x}' for x in range(1, 41)]
+    ctx.ok(2, 'sh', cmd=f'cd {d} && rm {" ".join(gone)}', timeout=120)
+    want[d] -= set(gone)
+
+  _standin_race(ctx, 'install', setup,
+                lambda d: _touch_many(ctx, 1, want, d, 'splits', 1), at_home,
                 lambda d: _touch_many(ctx, 2, want, d, 'later', 20),
                 lambda d, when: _check_listed(ctx, want, when))
 

@@ -1157,6 +1157,14 @@ static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
 }
 
 /**
+ * The blob's owner is up but lost its store, and the nodes with the copies
+ * can't be asked: whether the blob exists, and what is in it, is unknown.
+ * Nothing was changed. A put that replaces the whole blob works, as does a
+ * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 65;
+
+/**
  * One replica of a blob's data (issue #886): an independent block list,
  * placed by the same DPE/persistence machinery as the primary. A replica is
  * PURE MECHANISM — the CTE stores and addresses it (Context::replica_
@@ -6548,6 +6556,10 @@ struct SyncTagTask : public clio::run::Task {
   /** With kSyncKnowsFailures: the failed writes this sync reports, one id
    *  per node at most. The caller names them from then on. */
   OUT std::vector<clio::run::u64> failures_;
+  /** 1 while a container's runtime holds a peer dead that answers again
+   *  (IpcManager::DeathVerdictOpen): liveness_age_ns_ and a lost-node code
+   *  may be withdrawn in a moment, so ask again before failing (#1764). */
+  OUT clio::run::u32 verdict_open_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6561,7 +6573,8 @@ struct SyncTagTask : public clio::run::Task {
         containers_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull),
-        data_rc_(0) {}
+        data_rc_(0),
+        verdict_open_(0) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6579,7 +6592,8 @@ struct SyncTagTask : public clio::run::Task {
         containers_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull),
-        data_rc_(0) {
+        data_rc_(0),
+        verdict_open_(0) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6599,7 +6613,8 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_, dropped_ids_, data_rc_, failures_);
+       liveness_age_ns_, dropped_ids_, data_rc_, failures_,
+       verdict_open_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6618,6 +6633,7 @@ struct SyncTagTask : public clio::run::Task {
     data_rc_ = other->data_rc_;
     known_failures_ = other->known_failures_;
     failures_ = other->failures_;
+    verdict_open_ = other->verdict_open_;
   }
 
   /** @return the sync's result: the worst failure of any container */
@@ -6631,6 +6647,7 @@ struct SyncTagTask : public clio::run::Task {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
     deferred_ |= replica->deferred_;
+    verdict_open_ |= replica->verdict_open_;
     blobs_moved_ += replica->blobs_moved_;
     bdevs_synced_ += replica->bdevs_synced_;
     containers_ += replica->containers_;

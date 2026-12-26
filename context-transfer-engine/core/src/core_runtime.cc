@@ -8685,6 +8685,7 @@ clio::run::TaskResume Runtime::SyncTag(
   task->blobs_moved_ = 0;
   task->bdevs_synced_ = 0;
   task->containers_ = 1;
+  task->verdict_open_ = 0;
   task->return_code_ = 0;
   auto *liveness_ipc = CLIO_IPC;
   task->liveness_change_ns_ = liveness_ipc->LastLivenessChangeNs();
@@ -8696,6 +8697,8 @@ clio::run::TaskResume Runtime::SyncTag(
     SyncTagTask *t;
     ~LivenessAgeStamp() {
       auto *ipc = CLIO_IPC;
+      // Asked first: a verdict withdrawn in between only costs one more ask.
+      t->verdict_open_ = ipc->DeathVerdictOpen() ? 1 : 0;
       t->liveness_age_ns_ = ipc->LivenessAgeNs();
     }
   } liveness_age_stamp{task.get()};
@@ -8961,6 +8964,32 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
   CLIO_TASK_BODY_END
 }
 
+void Runtime::AddCommitStep(
+    const std::shared_ptr<clio::run::CommitStep> &step) {
+  std::lock_guard<std::mutex> g(commit_steps_mu_);
+  commit_steps_.push_back(step);
+}
+
+bool Runtime::RunCommitSteps() {
+  std::vector<std::shared_ptr<clio::run::CommitStep>> steps;
+  {
+    std::lock_guard<std::mutex> g(commit_steps_mu_);
+    commit_steps_.erase(
+        std::remove_if(commit_steps_.begin(), commit_steps_.end(),
+                       [](const auto &s) { return s->Closed(); }),
+        commit_steps_.end());
+    steps = commit_steps_;
+  }
+  for (const auto &s : steps) {
+    if (!s->Run()) {
+      HLOG(kError, "commit round: a step before the commit failed; no commit "
+           "record written");
+      return false;
+    }
+  }
+  return true;
+}
+
 clio::run::TaskResume Runtime::SyncLogsAndCommit(
     clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -9001,8 +9030,11 @@ clio::run::TaskResume Runtime::SyncLogsAndCommit(
       });
     }
     CommitLog *commit_log = &commit_log_;
-    sync_pool_.Submit([commit_log, cut, tails, st] {
-      if (!commit_log->Append(cut, tails)) st->ok.store(false);
+    sync_pool_.Submit([this, commit_log, cut, tails, st] {
+      // The steps cover every change below the cut: they come after it.
+      if (!RunCommitSteps() || !commit_log->Append(cut, tails)) {
+        st->ok.store(false);
+      }
       st->left.fetch_sub(1);
     });
     while (st->left.load() != 0) {

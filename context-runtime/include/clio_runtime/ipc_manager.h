@@ -1170,6 +1170,8 @@ class IpcManager {
    * Whether a node that is held dead here is about to be back: others hear it
    * again, so nobody stands in for it any more, and this node will notice in a
    * moment (#1757). Nobody serves what it owns until then.
+   * The right to stand in may also have ended because the nodes that voted
+   * for it fell silent: then the wait is for nothing, but harmless.
    * @param node_id a node that IsAlive() says is down
    * @return false once ReturnWaitSec() is over: only the link to it is broken
    */
@@ -1185,6 +1187,15 @@ class IpcManager {
    *         the first others have (env CLIO_RETURN_WAIT_S, default 5)
    */
   static double ReturnWaitSec();
+  /**
+   * Whether a death verdict of this node is about to be decided (#1764): a
+   * peer it holds dead answers on the control channel again, or has rejoined
+   * and not sent a message yet. The verdict is then withdrawn (it never died)
+   * or confirmed (another process came back); until then fsync cannot know
+   * whether unsynced bytes were lost.
+   * @return false when no peer is held dead, or none of them answers
+   */
+  bool DeathVerdictOpen();
   /**
    * Whether waiting longer for the votes about a silent node is pointless:
    * they allow a stand-in, or have had time to arrive and do not. Declaring
