@@ -1172,7 +1172,9 @@ clio::run::TaskResume Runtime::ReconcilePrimaryWithRemote(
                                     clio::run::PoolQuery::DirectId(c), 0);
     CLIO_CO_AWAIT(rs);
     if (rs->GetReturnCode() != 0) {
-      if (rs->GetReturnCode() != kBlobNotFoundRc) answered = false;
+      if (!clio::cte::core::IsBlobAbsentRc(rs->GetReturnCode())) {
+        answered = false;
+      }
       continue;
     }
     const clio::run::u64 theirs = rs->size_ - rs->lost_bytes_;

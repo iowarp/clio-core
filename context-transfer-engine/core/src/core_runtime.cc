@@ -4188,20 +4188,17 @@ clio::run::TaskResume Runtime::GetBlobImpl(clio::run::shared_ptr<TaskT> &task) {
       // clamped to the blob's declared size, so only bytes the blob claims
       // to have and did not deliver are an error.
       {
-        const size_t declared =
-            replica_sel > 0
-                ? blob_info_ptr->GetReplica(replica_sel, false)
-                      ->total_size_cache_
-                : blob_info_ptr->GetTotalSize();
-        const size_t live_end = (offset + size < declared) ? offset + size
-                                                           : declared;
+        // As it was when the blocks were copied: a write may have extended
+        // the blob since.
+        const size_t live_end = std::min<size_t>(offset + size, declared_size);
         const size_t want = (offset < live_end) ? live_end - offset : 0;
         if (covered < want) {
           HLOG(kError,
                "GetBlob: layout covered {} of {} live bytes for blob {} "
                "(offset {}, declared size {}) -- refusing to report success",
-               covered, want, blob_name, offset, declared);
-          task->return_code_ = 1;
+               covered, want, blob_name, offset, declared_size);
+          // Not 1: that is "no such blob", which reads as a hole of zeros.
+          task->return_code_ = kGetBlobIoErrorRc;
           clio_evlat_add(2, clio::run::CycleNow() - ev_g0);
           CLIO_CO_RETURN;
         }
@@ -4251,7 +4248,8 @@ clio::run::TaskResume Runtime::GetBlobImpl(clio::run::shared_ptr<TaskT> &task) {
     task->return_code_ = 0;
 
   } catch (const std::exception &e) {
-    task->return_code_ = 1;
+    HLOG(kError, "GetBlob failed: {}", e.what());
+    task->return_code_ = kGetBlobIoErrorRc;  // not 1: it may well exist
   }
   clio_evlat_add(2, clio::run::CycleNow() - ev_g0);
   CLIO_CO_RETURN;
@@ -12851,7 +12849,8 @@ clio::run::TaskResume Runtime::GetBlobSize(clio::run::shared_ptr<GetBlobSizeTask
          task->size_);
 
   } catch (const std::exception &e) {
-    task->return_code_ = 1;
+    HLOG(kError, "GetBlobSize failed: {}", e.what());
+    task->return_code_ = kGetBlobIoErrorRc;  // not 1: it may well exist
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -13180,15 +13179,19 @@ clio::run::TaskResume Runtime::TemporalSearch(
 clio::run::u32 Runtime::NotFoundRc(const TagId &tag_id,
                                    const std::string &blob_name,
                                    bool stand_in_read) {
+  // The mark says what became of a blob that is not there, not whether it is.
+  const clio::run::u32 absent = IsTagGone(tag_id) ? kBlobGoneRc : 1;
   auto *pm = CLIO_POOL_MANAGER;
   const clio::run::PoolInfo *info = pm->GetPoolInfo(pool_id_);
   const clio::run::u32 n = info != nullptr ? info->num_containers_ : 0;
-  if (n <= 1) return 1;
+  if (n <= 1) return absent;
   const clio::run::u32 owner = BlobHash(tag_id, blob_name) % n;
   // The router sent it here as the dead owner's stand-in: unknowable here,
   // whatever this node's (possibly lagging) liveness view says.
   if (stand_in_read && owner != container_id_) return kBlobOwnerDownRc;
-  if (owner == container_id_ || ContainerNodeAlive(pool_id_, owner)) return 1;
+  if (owner == container_id_ || ContainerNodeAlive(pool_id_, owner)) {
+    return absent;
+  }
   // The owner is dead and this container is not it: whether the blob
   // exists is unknowable here, stand-in or not. Answering "no blob" when
   // this node did not see itself as the stand-in -- its view still had the

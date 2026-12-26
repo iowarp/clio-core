@@ -2640,6 +2640,148 @@ def t_fsync_right_after_return(ctx):
             f'fsyncs that failed (file, errno, s after the return): {failed}')
 
 
+def _pages_read(ctx, i, handle, pages, seed):
+  """Read an open file page by page, not from the kernel's cache.
+  @return per page 'data' (as written), 'zeros', 'wrong' or the error"""
+  ctx.ok(i, 'forget_pages', h=handle)
+  got = []
+  for k in range(pages):
+    r = ctx.call(i, 'fpread_verify', h=handle, off=k * MiB, length=MiB,
+                 seed=seed)
+    if not r.get('ok'):
+      got.append(str(r.get('err')).split(':', maxsplit=1)[0])
+    elif r['ret'] is None:
+      got.append('data')
+    else:
+      got.append('zeros' if r['ret'].get('got_is_zero') else 'wrong')
+  return got
+
+
+@test('deleted_pages_are_not_holes', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1800, needs_replication=True)
+def t_deleted_pages_are_not_holes(ctx):
+  """#1766: files open at their home, which is cut off, lose their last name
+  through another node, which deletes their pages. A read through a handle must
+  then give the data or an error, during the cut and after it, also once the
+  nodes with the deleted pages were restarted. Zeros only from the hole that
+  the files have at their end."""
+  v, s, pages, hole = 0, 1, 8, 2
+  files = _files_under_root(ctx, v, 3, pages * MiB)
+  _, rewritten = files.pop()
+  handles = [ctx.ok(v, 'open', path=p, flags='rw') for _, p in files]
+  for h in handles:
+    ctx.ok(v, 'ftruncate', h=h, size=(pages + hole) * MiB)
+    ctx.ok(v, 'fsync', h=h)
+  other = ctx.ok(s, 'open', path=files[0][1], flags='r')
+  bad, refused = [], 0
+
+  def look(when):
+    nonlocal refused
+    opens = [(v, h, seed) for (seed, _), h in zip(files, handles)]
+    if other is not None:
+      opens.append((s, other, files[0][0]))
+    for i, h, seed in opens:
+      got = _pages_read(ctx, i, h, pages + hole, seed)
+      ctx.note(f'{when}, file {seed} on node{i}: {got}')
+      refused += got[:pages].count('ESTALE')
+      if 'zeros' in got[:pages] or 'wrong' in got:
+        bad.append(f'{when}, file {seed} on node{i}: {got}')
+
+  look('before')
+  ctx.check(not bad and not refused, f'the test itself: {bad}')
+
+  def meanwhile():
+    # Written again, while the cut-off node, which holds copies of some of the
+    # pages, misses it; then deleted.
+    ctx.ok(s, 'write_file', path=rewritten, size=pages * MiB, seed=99,
+           fsync=True)
+    ctx.note(f'copy lists during the cut: {ctx.cl.copy_lists(ctx.hosts[s])}')
+    _sh_until(ctx, s, f'rm {rewritten}', f'removing {rewritten}')
+    for _, p in files:
+      _sh_until(ctx, s, f'rm {p}', f'removing {p} at the stand-in')
+    time.sleep(5)  # the purge runs in the background
+    look('during the cut')
+
+  _held_dead_and_back(ctx, v, meanwhile)
+  time.sleep(10)
+  look('after the cut')
+  _await_no_missed(ctx, 150)  # the deleted pages' copies are dealt with
+  ctx.call(s, 'close', h=other)
+  other = None
+  for i in range(1, len(ctx.hosts)):
+    _restart_one(ctx, i)
+  look('after a restart of the other nodes')
+  # A cut inside a deleted page must not make it a page of zeros.
+  for (seed, _), h in zip(files, handles):
+    got = _pages_read(ctx, v, h, pages, seed)
+    if 'ESTALE' in got[1:]:
+      k = got.index('ESTALE', 1)
+      t = ctx.call(v, 'ftruncate', h=h, size=k * MiB + MiB // 2)
+      ctx.ok(v, 'forget_pages', h=h)
+      r = ctx.call(v, 'fpread_verify', h=h, off=k * MiB, length=MiB // 2,
+                   seed=seed)
+      ctx.note(f'file {seed} cut inside the deleted page {k}: {t}, then {r}')
+      if r.get('ok') and r['ret'] is not None:
+        bad.append(f'file {seed}, page {k} after a cut inside it: {r}')
+  # A file made now is not taken for a deleted one.
+  p = ctx.p('new')
+  ctx.ok(s, 'sh', cmd=f'truncate -s {3 * MiB} {p}')
+  z = ctx.ok(v, 'sh', cmd=f'cmp -n {3 * MiB} {p} /dev/zero')
+  ctx.check(z['rc'] == 0, f'the hole of a new file: {z}')
+  for (_, p), h in zip(files, handles):
+    ctx.call(v, 'close', h=h)
+    if ctx.call(v, 'exists', path=p).get('ret') is not False:
+      bad.append(f'{p} is back')
+  ctx.check(not bad, '; '.join(bad))
+  ctx.check(refused, 'no read met a deleted page: nothing was tested')
+
+
+@test('hole_unknown_while_owner_down', 'fault', min_nodes=3,
+      redeploy_after=True, timeout=1200, needs_replication=True)
+def t_hole_unknown_while_owner_down(ctx):
+  """#1766: a page is missing, and the mark of a deleted file with the same id
+  belongs to an earlier file. With the page's owner up it is a hole. With the
+  owner down its stand-in cannot know: an error, not zeros."""
+  v, s, pages = 0, 1, 8
+  files = _files_under_root(ctx, v, 2, pages * MiB)
+  handles = [ctx.ok(v, 'open', path=p, flags='rw') for _, p in files]
+  for h in handles:
+    ctx.ok(v, 'fsync', h=h)
+  inos = [ctx.ok(v, 'fstat', h=h)['ino'] for h in handles]
+
+  def meanwhile():
+    for _, p in files:
+      _sh_until(ctx, s, f'rm {p}', f'removing {p} at the stand-in')
+    time.sleep(5)  # the purge runs in the background
+
+  for h in ctx.hosts:
+    ctx.cl.mark_other_birth(h, True)
+  try:
+    _held_dead_and_back(ctx, v, meanwhile)
+    time.sleep(10)
+  finally:
+    for h in ctx.hosts:
+      ctx.cl.mark_other_birth(h, False)
+  up = [_pages_read(ctx, v, h, pages, seed)
+        for (seed, _), h in zip(files, handles)]
+  ctx.note(f'all nodes up: {up}')
+  holes = [(f, k) for f, got in enumerate(up) for k, g in enumerate(got)
+           if g == 'zeros']
+  ctx.check(holes, 'no hole seen: the test itself')
+  down = page_owner(inos[holes[0][0]], holes[0][1], len(ctx.hosts))
+  ctx.check(down != v, f'node{v} was asked for a page it did not delete')
+  mine = [(f, k) for f, k in holes
+          if page_owner(inos[f], k, len(ctx.hosts)) == down]
+  _take_down(ctx, down)
+  time.sleep(45)  # declared dead; its stand-in answers for its pages
+  after = [_pages_read(ctx, v, h, pages, seed)
+           for (seed, _), h in zip(files, handles)]
+  ctx.note(f'node{down} down, it owns {mine}: {after}')
+  wrong = [(f, k, after[f][k]) for f, k in mine if after[f][k] in
+           ('zeros', 'data', 'wrong')]
+  ctx.check(not wrong, f'(file, page, read) without an error: {wrong}')
+
+
 @test('truncate_over_false_death', 'fault', min_nodes=3, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_truncate_over_false_death(ctx):

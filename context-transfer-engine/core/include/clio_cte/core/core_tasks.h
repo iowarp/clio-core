@@ -1140,6 +1140,21 @@ static constexpr clio::run::u32 kGetBlobIoErrorRc = 62;
  * a reader may act on (a directory block that is not there, a hole).
  */
 static constexpr clio::run::u32 kBlobOwnerDownRc = 63;
+/**
+ * The blob is not there, and its tag's blobs were deleted here on purpose
+ * while somebody may still use the tag (kTagGoneKey). Distinct from 1 ("no
+ * such blob"): a reader must not take it for a hole (#1766).
+ */
+static constexpr clio::run::u32 kBlobGoneRc = 64;
+/**
+ * Whether an answer says that the node asked does not have the blob, for
+ * callers to whom it does not matter why.
+ * @param rc return code of a read, or of a question for the size
+ * @return true for 1 ("no such blob") and kBlobGoneRc
+ */
+static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
+  return rc == 1 || rc == kBlobGoneRc;
+}
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,
@@ -6346,6 +6361,11 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
  *  anything of the tag, a key or a blob. For the first record of a tag id
  *  that was just made up: an id in use is never taken over (#1727). */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrNewTag = 0x8;
+
+/** Tag xattr that marks the tag's blobs as deleted: a missing blob of the tag
+ *  is answered with kBlobGoneRc. The value is the caller's. Unlike all other
+ *  keys it outlives DelTag; only kTagXattrDel removes it. */
+GLOBAL_CROSS_CONST char kTagGoneKey[] = "~gone";
 
 /** TagXattr return code: kTagXattrCreate and the key exists, or
  *  kTagXattrNewTag and the tag is in use. */

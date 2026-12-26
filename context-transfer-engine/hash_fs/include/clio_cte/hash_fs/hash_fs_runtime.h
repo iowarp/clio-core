@@ -35,6 +35,7 @@
 #define CLIO_CTE_HASH_FS_FILESYSTEM_RUNTIME_H_
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -1097,6 +1098,11 @@ class Runtime : public clio::run::Container {
      *  and the purge can go to the owning containers only. False means
      *  "unknown": the purge goes to every container. */
     bool extent_known_ = false;
+    /** This container stands in for the file's home. A handle opened there
+     *  may still be in use: the pages' owners keep a mark (kTagGoneKey), so
+     *  that they are not read as holes (#1766). */
+    bool mark_ = false;
+    clio::run::u64 birth_ = 0;  ///< mark_: the file's Inode::birth_
   };
   std::mutex purge_mu_;
   std::vector<PurgeItem> purge_pending_;
@@ -2806,7 +2812,8 @@ class Runtime : public clio::run::Container {
   std::vector<clio::run::u32> PurgeOwners(const PurgeItem &item);
   /**
    * Build one purge request per container from work[begin, end): each
-   * request lists the packed ids that container must purge.
+   * request lists the packed ids that container must purge (str_), and of
+   * those whose deletion it must mark, the id and birth stamp (str2_).
    * @param work the purge items
    * @param begin first item of the batch
    * @param end one past the last item of the batch
@@ -3175,6 +3182,24 @@ class Runtime : public clio::run::Container {
    */
   clio::run::PoolQuery PageQuery(const clio::cte::core::TagId &tag,
                                  const std::string &page);
+  /** A handle whose file was deleted by a stand-in for its home. */
+#ifdef ESTALE
+  static constexpr clio::run::u32 kFileGoneErrno = ESTALE;
+#else
+  static constexpr clio::run::u32 kFileGoneErrno = EIO;
+#endif
+  /**
+   * Whether a page its owner calls deleted (kBlobGoneRc) was deleted with
+   * this file, and not with an earlier one of the same id: then the page is
+   * a hole of this file.
+   * @param tag the file's tag
+   * @param owner the page's owner, which has the mark
+   * @param rc receives 0 (a hole), kFileGoneErrno, or EIO if a node that has
+   *        to be asked does not answer
+   */
+  clio::run::TaskResume CheckPageGone(clio::cte::core::TagId tag,
+                                      clio::run::PoolQuery owner,
+                                      clio::run::u32 *rc);
   /**
    * Read [offset, offset+want) of a file's pages into dst (holes read as
    * zeros). The caller has clamped the range to the file size.
@@ -3182,7 +3207,8 @@ class Runtime : public clio::run::Container {
    * @param offset file offset
    * @param want bytes
    * @param dst destination buffer
-   * @param rc receives 0 or EIO (a page whose owner cannot answer)
+   * @param rc receives 0, EIO (a page whose owner cannot answer) or
+   *        kFileGoneErrno (the file was deleted during an outage, #1766)
    */
   clio::run::TaskResume ReadPages(clio::cte::core::TagId tag,
                                   clio::run::u64 offset, clio::run::u64 want,

@@ -1187,9 +1187,11 @@ clio::run::u32 CacheBase::TestSizeRc(clio::run::u32 rc) {
 /**
  * Whether an answer to a question for a blob's size says what is stored.
  * @param rc the answer's return code
- * @return true for 0 and 1 ("no such blob"); false for any error
+ * @return true for 0 and if there is no such blob; false for any error
  */
-static bool SizeKnown(clio::run::u32 rc) { return rc == 0 || rc == 1; }
+static bool SizeKnown(clio::run::u32 rc) {
+  return rc == 0 || core::IsBlobAbsentRc(rc);
+}
 
 clio::run::TaskResume CacheBase::PrepareAbsorb(TagId tag, std::string name,
                                                clio::run::u64 off,
