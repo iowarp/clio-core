@@ -2,8 +2,10 @@
 build is played by this one with CLIO_TEST_PROTOCOL_VERSION set, or it is a
 real one: CLIO_SUITE_OTHER_BIN=<its bin directory>."""
 import contextlib
+import copy
 import os
 import socket
+import threading
 import time
 
 from suite import TestUnsupported, test
@@ -166,6 +168,23 @@ def t_two_builds_start_together(ctx):
               f'node{i} does not say why it stopped')
 
 
+def _start_together(ctx, good, wrong):
+  """Start node `good`, and node `wrong` as the other build, at the same
+  moment: a wrong build stops within about a second, so one after the other
+  they don't meet."""
+  other = copy.copy(ctx.cl)
+  other.extra_env = dict(ctx.cl.extra_env)
+
+  def start_wrong():
+    with _other_build(other):
+      other.start_runtime(ctx.hosts[wrong])
+
+  t = threading.Thread(target=start_wrong)
+  t.start()
+  ctx.cl.start_runtime(ctx.hosts[good])
+  t.join()
+
+
 @test('good_node_restarts_beside_wrong', 'fault', min_nodes=3,
       redeploy_after=True, timeout=1200, needs_replication=True)
 def t_good_node_restarts_beside_wrong(ctx):
@@ -181,9 +200,7 @@ def t_good_node_restarts_beside_wrong(ctx):
       cl.kill_runtime(ctx.hosts[i])
     size = _log_size(ctx, ctx.hosts[1])
     wrong = _log_size(ctx, ctx.hosts[2])
-    with _other_build(cl):
-      cl.start_runtime(ctx.hosts[2])
-    cl.start_runtime(ctx.hosts[1])
+    _start_together(ctx, good=1, wrong=2)
     ctx.check(_await_log(ctx, ctx.hosts[2], _STOPPED, wrong, 90),
               'the wrong build does not stop')
     ctx.check(_gone(ctx, 2), 'the wrong build goes on running')
@@ -259,8 +276,9 @@ def t_client_of_other_build(ctx):
   while cl.fuse_pid(h) and time.time() - t0 < 60:
     time.sleep(0.2)
   if cl.fuse_pid(h) and os.environ.get('CLIO_SUITE_OTHER_BIN'):
-    ctx.check(_await_log(ctx, h, r'from a client that runs another build',
-                         rt_size, 1), 'the runtime does not say why')
+    ctx.check(_await_log(ctx, h, r"from a client '[^']+' at [\d.:a-f]+ that "
+                         'runs another build', rt_size, 1),
+              'the runtime does not say why')
     with open(log, errors='replace') as f:
       f.seek(size)
       ctx.check('backend hash' not in f.read(), 'the old build mounted')
