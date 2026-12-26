@@ -582,19 +582,24 @@ void FsBdevTransport::LogWriteFailure(int error_code,
   }
 }
 
-bool FsBdevTransport::SubmitAgain(ctp::IoResult *result, int *again,
-                                  const char *what) {
-  if (MarkerPresent(again_marker_, "requests are answered with EAGAIN")) {
-    std::error_code ec;  // TEST-ONLY
-    const auto n = std::filesystem::file_size(again_marker_.path_, ec);
-    if (!ec && static_cast<std::uintmax_t>(*again) < n) {
-      result->error_code = EAGAIN;
-    }
+bool FsBdevTransport::AgainInjected(int again, ctp::IoResult *result) {
+  if (!MarkerPresent(again_marker_, "requests are answered with EAGAIN")) {
+    return false;
   }
-  if (!ctp::IsTransient(ctp::ClassifyErrno(result->error_code))) return false;
+  std::error_code ec;
+  const auto n = std::filesystem::file_size(again_marker_.path_, ec);
+  if (ec || static_cast<std::uintmax_t>(again) >= n) return false;
+  result->bytes_transferred = -1;
+  result->error_code = EAGAIN;
+  return true;
+}
+
+bool FsBdevTransport::SubmitAgain(const ctp::IoResult &result, int *again,
+                                  const char *what) {
+  if (!ctp::IsTransient(ctp::ClassifyErrno(result.error_code))) return false;
   if (*again >= kMaxAgain) {
     HLOG(kError, "bdev {}: a {} still fails after {} more tries: {}",
-         file_path_, what, *again, std::strerror(result->error_code));
+         file_path_, what, *again, std::strerror(result.error_code));
     return false;
   }
   ++*again;
@@ -602,7 +607,7 @@ bool FsBdevTransport::SubmitAgain(ctp::IoResult *result, int *again,
   const clio::run::u64 n = total.fetch_add(1) + 1;
   if ((n & (n - 1)) == 0) {
     HLOG(kWarning, "bdev {}: a {} was answered with {}; submitting it again "
-         "(#{} so far)", file_path_, what, std::strerror(result->error_code),
+         "(#{} so far)", file_path_, what, std::strerror(result.error_code),
          n);
   }
   return true;
@@ -1374,23 +1379,24 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
           PrepareWriteSegment(seg_src, seg, loc.file_offset, &seg_data);
 
       ctp::AsyncIO *aio = io_ctx->async_ios_[loc.file_index].get();
-      ctp::IoToken token = aio->Write(seg_data, static_cast<size_t>(seg),
-                                      static_cast<int64_t>(loc.file_offset));
-      if (token == ctp::kInvalidIoToken) {
-        task->return_code_ = 2;
-        task->bytes_written_ = total_bytes_written + seg_done;
-        CLIO_CO_RETURN;
-      }
-
       ctp::IoResult result;
-      while (!aio->IsComplete(token, result)) {
-        CLIO_CO_AWAIT(clio::run::yield(10.0));
+      if (!AgainInjected(again, &result)) {
+        ctp::IoToken token = aio->Write(seg_data, static_cast<size_t>(seg),
+                                        static_cast<int64_t>(loc.file_offset));
+        if (token == ctp::kInvalidIoToken) {
+          task->return_code_ = 2;
+          task->bytes_written_ = total_bytes_written + seg_done;
+          CLIO_CO_RETURN;
+        }
+        while (!aio->IsComplete(token, result)) {
+          CLIO_CO_AWAIT(clio::run::yield(10.0));
+        }
       }
       NoteMutation();  // even a failed write may have landed some bytes
       if (bounce) {
         GiveBounce(std::move(bounce), static_cast<size_t>(seg));
       }
-      if (SubmitAgain(&result, &again, "write")) {
+      if (SubmitAgain(result, &again, "write")) {
         CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
         continue;
       }
@@ -1489,20 +1495,21 @@ clio::run::TaskResume FsBdevTransport::ReadBlocks(ctp::ipc::FullPtr<ReadTask> ta
 
       ctp::AsyncIO *aio = io_ctx->async_ios_[loc.file_index].get();
       AlignedBuf rbounce;
-      ctp::IoToken token =
-          SubmitReadSegment(aio, seg_dst, seg, loc.file_offset, rbounce);
-      if (token == ctp::kInvalidIoToken) {
-        task->return_code_ = 2;
-        task->bytes_read_ = total_bytes_read + seg_read;
-        CLIO_CO_RETURN;
-      }
-
       ctp::IoResult result;
-      while (!aio->IsComplete(token, result)) {
-        CLIO_CO_AWAIT(clio::run::yield(10.0));
+      if (!AgainInjected(again, &result)) {
+        ctp::IoToken token =
+            SubmitReadSegment(aio, seg_dst, seg, loc.file_offset, rbounce);
+        if (token == ctp::kInvalidIoToken) {
+          task->return_code_ = 2;
+          task->bytes_read_ = total_bytes_read + seg_read;
+          CLIO_CO_RETURN;
+        }
+        while (!aio->IsComplete(token, result)) {
+          CLIO_CO_AWAIT(clio::run::yield(10.0));
+        }
       }
       FinishBouncedRead(rbounce, seg_dst, seg, result);
-      if (SubmitAgain(&result, &again, "read")) {
+      if (SubmitAgain(result, &again, "read")) {
         CLIO_CO_AWAIT(clio::run::yield(kAgainPauseUs));
         continue;
       }

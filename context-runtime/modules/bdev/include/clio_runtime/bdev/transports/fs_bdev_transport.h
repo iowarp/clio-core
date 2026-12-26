@@ -344,13 +344,20 @@ class FsBdevTransport : public BdevTransport {
    * Whether to submit a segment again. Only after an error that passes by
    * itself (ctp::IsTransient, e.g. EAGAIN: the kernel had no room for the
    * request), and kMaxAgain times at most. Any other error is the answer.
-   * @param result the segment's completed AIO result; a test may put an error
-   *        in it (see again_marker_)
+   * @param result the segment's completed AIO result
    * @param again times this segment was submitted again; counted up here
    * @param what "read" or "write", for the log
    * @return true if the caller must submit it again after kAgainPauseUs
    */
-  bool SubmitAgain(ctp::IoResult *result, int *again, const char *what);
+  bool SubmitAgain(const ctp::IoResult &result, int *again, const char *what);
+  /**
+   * TEST-ONLY: whether a segment gets EAGAIN instead of being submitted (see
+   * again_marker_).
+   * @param again times it was submitted again so far
+   * @param result out: the injected answer
+   * @return true if it must not be submitted
+   */
+  bool AgainInjected(int again, ctp::IoResult *result);
 
   /**
    * Submit one read segment, through a bounce buffer when the direct fd needs
