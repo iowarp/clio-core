@@ -232,6 +232,8 @@ clio::run::TaskResume Runtime::ReadOwnBlockCopy(clio::run::u64 dir,
     // "Its owner is down" is what a container without a copy answers then.
     if (sz->GetReturnCode() == kCteBlobNotFoundRc ||
         sz->GetReturnCode() == clio::cte::core::kBlobOwnerDownRc ||
+        // Its owner without one, which can't say if there is one elsewhere.
+        sz->GetReturnCode() == clio::cte::core::kDataAwayRc ||
         (sz->GetReturnCode() == 0 && sz->size_ == 0)) {
       rc = ENOENT;
       CLIO_CO_RETURN;
@@ -369,7 +371,7 @@ int Runtime::BlockReadErrno(clio::run::u64 dir, clio::run::u32 k,
 }
 
 int Runtime::BlobReadErrno(clio::run::u32 owner, clio::run::u32 cte_rc) {
-  if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return EIO;
+  if (cte_rc != clio::cte::core::kBlobOwnerDownRc) return ReadErrno(cte_rc);
   auto *ipc = CLIO_IPC;
   auto *pm = CLIO_POOL_MANAGER;
   const clio::run::u64 node = pm->GetContainerNodeId(pool_id_, owner);

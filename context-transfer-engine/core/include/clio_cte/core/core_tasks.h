@@ -1157,6 +1157,14 @@ static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
 }
 
 /**
+ * The blob's owner is up but lost its store, and the nodes with the copies
+ * can't be asked: whether the blob exists, and what is in it, is unknown.
+ * Nothing was changed. A put that replaces the whole blob works, as does a
+ * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
+ */
+static constexpr clio::run::u32 kDataAwayRc = 65;
+
+/**
  * One replica of a blob's data (issue #886): an independent block list,
  * placed by the same DPE/persistence machinery as the primary. A replica is
  * PURE MECHANISM — the CTE stores and addresses it (Context::replica_

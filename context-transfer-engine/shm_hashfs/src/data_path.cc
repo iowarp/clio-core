@@ -87,6 +87,15 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     const u32 prc = cte->PutBlob(tag, hfs::PageName(cur), page_off, len,
                                  data + done, -1.0f, nullptr, 0u,
                                  clio::run::PoolQuery::Local());
+    if (prc == core::kDataAwayRc) {
+      // The page's owner can't tell whether the page exists. hash_fs asks the
+      // file's home whether this write needs it.
+      rc = WriteViaTask(id, cur, len, data + done);
+      if (rc != 0) break;
+      done += len;
+      cur += len;
+      continue;
+    }
     if (prc != 0) {
       rc = core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
       break;
@@ -145,6 +154,22 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
     cur += len;
   }
   return 0;
+}
+
+int DataPath::WriteViaTask(u64 id, u64 off, size_t size, const char *data) {
+  const int prc = Publish(id);  // the home must know the size written here
+  if (prc != 0) return std::abs(prc);
+  auto *ipc = CLIO_CPU_IPC;
+  ctp::ipc::FullPtr<char> buf = ipc->AcquireScratchBuffer(size);
+  if (buf.IsNull()) return ENOMEM;
+  std::memcpy(buf.ptr_, data, size);
+  auto t = cfs_->AsyncWrite(0, off, size, ctp::ipc::ShmPtr<>(buf.shm_), id);
+  const bool done = t.Wait();
+  const u32 rc = t->GetReturnCode();
+  const u64 put = t->bytes_written_;
+  ipc->ReleaseScratchBuffer(buf, done);
+  if (rc != 0) return rc == ENOSPC || rc == EHOSTDOWN ? rc : EIO;
+  return done && put == size ? 0 : EIO;
 }
 
 int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {

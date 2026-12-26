@@ -40,6 +40,7 @@
 
 #include <clio_cte/replication/replication_runtime.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -47,10 +48,9 @@
 namespace clio::cte::replication {
 
 namespace {
-/** Tag of this node's own core with the store's id; never copied. */
-const TagId kStoreTag(0x5FFFFFFFu, 3u);
-/** Its xattr with the id, a decimal number. */
-constexpr const char *kStoreKey = "~store";
+/** Longest wait of an operation on a blob that is missing here for the other
+ *  nodes' first answers. */
+constexpr std::chrono::seconds kStoreAskWait{10};
 }  // namespace
 
 clio::run::TaskResume Runtime::ReadStoreId(clio::run::u64 *id,
@@ -70,7 +70,18 @@ clio::run::TaskResume Runtime::ReadStoreId(clio::run::u64 *id,
       *id = std::strtoull(value.c_str(), nullptr, 10);
     }
   }
+  if (is_restart_) {
+    // Started with --fresh, nothing is fetched back anyway.
+    CLIO_CO_AWAIT(LoadEmptied(rc));
+    if (*rc != 0) CLIO_CO_RETURN;
+  }
   if (*id != 0) CLIO_CO_RETURN;
+  if (is_restart_ && emptied_.load() == Emptied::kNo) {
+    // A new node, or one that lost its store: the sweep asks the others.
+    // Durable before the id, which is what makes a store look known.
+    CLIO_CO_AWAIT(NoteEmptied(Emptied::kUndecided, rc));
+    if (*rc != 0) CLIO_CO_RETURN;
+  }
   std::random_device rd;
   *id = (static_cast<clio::run::u64>(rd()) << 32) | rd() | 1u;
   const std::string value = std::to_string(*id);
@@ -91,14 +102,20 @@ clio::run::TaskResume Runtime::ReadStoreId(clio::run::u64 *id,
 clio::run::TaskResume Runtime::OpenMissedLog(clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   *rc = 0;
-  if (config_.handoff_log_path_.empty()) CLIO_CO_RETURN;
+  const bool lists = !config_.handoff_log_path_.empty();
+  if (!lists && config_.remote_copies_ <= 0) CLIO_CO_RETURN;
   clio::run::u64 store = 0;
   CLIO_CO_AWAIT(ReadStoreId(&store, rc));
   if (*rc != 0) {
     HLOG(kError, "replication: cannot read or store the id of this node's "
          "store (rc {}); without it, blobs that are lost look deleted", *rc);
+    if (!lists) *rc = 0;  // no list to misread: the node may start
     CLIO_CO_RETURN;
   }
+  store_id_ = store;
+  ask_until_ = std::chrono::steady_clock::now() + kStoreAskWait;
+  store_asked_.store(!is_restart_, std::memory_order_release);
+  if (!lists) CLIO_CO_RETURN;
   const std::string path = config_.handoff_log_path_ + "." +
                            std::to_string(container_id_) + ".missed";
   if (!missed_.Open(path, is_restart_, store)) {
