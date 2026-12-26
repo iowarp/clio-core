@@ -185,6 +185,7 @@ def _short(args):
 def load_tests():
   import tests_posix  # noqa: F401
   import tests_dist  # noqa: F401
+  import tests_cut  # noqa: F401
   import tests_drop  # noqa: F401
   import tests_fault  # noqa: F401
   import tests_links  # noqa: F401
