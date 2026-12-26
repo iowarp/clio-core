@@ -1729,6 +1729,29 @@ bool IpcManager::StartLocalServer() {
   }
 }
 
+bool IpcManager::SameProtocolAsRuntime() const {
+  const std::string addr = CLIO_CONFIG_MANAGER->GetServerAddr();
+  const bool local = ipc_mode_ != IpcMode::kTcp || addr == "localhost" ||
+                     addr.rfind("127.", 0) == 0;
+  if (!local) return true;
+  const u32 port = GetEffectivePort();
+  const int pid = ReadRuntimePidRecord(port);
+  if (pid <= 0 || !ctp::SystemInfo::IsProcessAlive(pid)) return true;
+  u32 theirs = ReadRuntimeProtocol(port);
+  if (theirs == 0) {  // perhaps it is just writing the second line
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    theirs = ReadRuntimeProtocol(port);
+  }
+  // Read again: a runtime that has just been replaced is not to blame.
+  if (theirs == OwnProtocol() || ReadRuntimePidRecord(port) != pid) return true;
+  HLOG(kError, "the runtime on this node (pid {}, port {}) runs another build: "
+       "its protocol number is {}, this client's is {}{}. Not connecting. Use "
+       "programs and a runtime from the same build", pid, port, theirs,
+       OwnProtocol(),
+       theirs == 0 ? " (0: a build from before the number)" : "");
+  return false;
+}
+
 bool IpcManager::WaitForLocalServer() {
   // wait_server_timeout_: CLIO_WAIT_SERVER (read in ClientInit), or a
   // caller's temporary cap. 0 = fail immediately, -1 = forever, >0 = seconds.
@@ -1759,6 +1782,8 @@ bool IpcManager::WaitForLocalServer() {
 
 retry_attempt:
   ++attempt_idx;
+  if (!SameProtocolAsRuntime()) return false;
+  runtime_foreign_.store(false, std::memory_order_release);
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
       CreateTaskId(), kAdminPoolId, PoolQuery::Local());
@@ -1771,6 +1796,11 @@ retry_attempt:
   // Wait for response with per-attempt timeout
   if (!future.Wait(per_attempt)) {
     task.reset();
+    if (runtime_foreign_.load(std::memory_order_acquire)) {
+      HLOG(kError, "The runtime runs another build and does not serve this "
+           "client. Use programs and a runtime from the same build");
+      return false;
+    }
     float elapsed = std::chrono::duration<float>(
         std::chrono::steady_clock::now() - attempt_start).count();
     if (total_timeout > 0 && elapsed >= total_timeout) {
@@ -1780,6 +1810,7 @@ retry_attempt:
       HLOG(kError, "1. Clio runtime is not running");
       HLOG(kError, "2. Runtime failed to start");
       HLOG(kError, "3. Network connectivity issues");
+      HLOG(kError, "4. The runtime is from an older build that can't say so");
       return false;
     }
     HLOG(kWarning, "Attempt {} timed out after {}s; recreating DEALER",
@@ -2359,6 +2390,71 @@ void IpcManager::TakePong(u64 node, size_t peer, const char *text) {
 /** Room for a pong that names every node of a large cluster. */
 static constexpr size_t kMaxPongBytes = 1 << 20;
 
+void IpcManager::NoteProtocol(u64 node_id, const char *text, char tag) {
+  const PeerProtocols::Peer peer = PeerProtocols::Decode(text, tag);
+  const bool news = protocols_.Note(node_id, peer);
+  if (news || protocols_.ForeignServing() != 0) UpdateForeignServer();
+  if (!news) return;
+  HLOG(kError, "node {} runs another build: its protocol number is {}, this "
+       "node's ({}) is {}{}. They cannot work together. Install the same build "
+       "on every node", node_id, peer.number, GetNodeId(), OwnProtocol(),
+       peer.number == 0 ? " (0: a build from before the number)" : "");
+}
+
+void IpcManager::UpdateForeignServer() {
+  u64 found = 0;
+  if (protocols_.ForeignServing() != 0) {
+    for (u64 n : GetNodeIds()) {
+      if (n >= kHeardSlots || !protocols_.ServesForeign(n)) continue;
+      if (!IsAlive(n) && NsSincePong(n) / 1e9 >= ProbeSilenceSec()) continue;
+      found = n + 1;
+      break;
+    }
+  }
+  if (foreign_server_.load(std::memory_order_acquire) == found) return;
+  // Who may stand in for that node changes with it, and what was cached before
+  // may be out of date: whoever watches the epoch must look again. Raised on
+  // both sides of the change, so that no operation sees the new state with the
+  // old epoch, and none that began before it keeps an epoch that stays valid.
+  membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  const u64 had = foreign_server_.exchange(found, std::memory_order_acq_rel);
+  membership_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  if (had != 0 && found == 0) {
+    HLOG(kWarning, "node {} no longer serves with another build: this node ({}) "
+         "goes on", had - 1, GetNodeId());
+  }
+}
+
+bool IpcManager::AgreeOnProtocol() {
+  const u64 self = GetNodeId();
+  const std::vector<u64> nodes = GetNodeIds();
+  const auto end = std::chrono::steady_clock::now() +
+                   std::chrono::duration<double>(kProtocolWaitSec);
+  u64 other = 0;  // the node that forbids it, plus one
+  while (control_thread_.joinable() &&
+         !protocols_.MayServe(nodes, self, &other) &&
+         std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (other == 0) {
+    protocol_agreed_.store(true, std::memory_order_release);
+    // Again: a node that asked in between was told that this one is starting.
+    protocols_.MayServe(nodes, self, &other);
+    if (other == 0) return true;
+    protocol_agreed_.store(false, std::memory_order_release);
+  }
+  protocol_refused_ = true;
+  HLOG(kError, "this node ({}) does not start: node {} runs another build (its "
+       "protocol number is {}, this node's is {}). No store was opened. "
+       "Install the same build on every node, then start this one again", self,
+       other - 1, ProtocolNumberOf(other - 1), OwnProtocol());
+  // Go on answering for a moment: if the other one is starting too, it must
+  // hear of this node, and stop as well.
+  std::this_thread::sleep_for(
+      std::chrono::duration<double>(kProtocolWaitSec));
+  return false;
+}
+
 void IpcManager::StartControlChannel() {
   if (control_thread_.joinable()) return;
   control_stop_.store(false);
@@ -2496,13 +2592,18 @@ void IpcManager::AnswerPings(void *router, VoteState *vote) {
     if (idn < 0) break;
     int n = zmq_recv(router, buf, sizeof(buf) - 1, ZMQ_DONTWAIT);
     if (n <= 1 || buf[0] != 'P') continue;
-    buf[n] = '\0';
+    // The full length, also of a message that was cut off.
+    buf[std::min<int>(n, static_cast<int>(sizeof(buf)) - 1)] = '\0';
     char *sent = nullptr;
     const u64 from = std::strtoull(buf + 1, &sent, 10);
     if (Run2RunTestPartitioned(static_cast<u32>(from), true)) continue;
+    NoteProtocol(from, buf, 'p');
+    if (char *own = std::strstr(sent, " p")) *own = '\0';  // not sent back
     const u64 silent = IsAlive(from) ? NsSincePong(from) : PeerLease::kUnknown;
     std::string pong = "Q" + std::to_string(GetNodeId()) + sent + " " +
-                       std::to_string(silent) + " " + std::to_string(silence);
+                       std::to_string(silent) + " " + std::to_string(silence) +
+                       PeerProtocols::Encode('q', OwnProtocol(),
+                                             protocol_agreed_.load());
     if (!vote->ids.empty()) {  // else: not set up, no say yet
       pong += "|" + vote->votes.Encode(vote->ids, SteadyNs());
     }
@@ -2518,6 +2619,12 @@ void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
   while ((n = zmq_recv(dealer, buf, frame->size() - 1, ZMQ_DONTWAIT)) > 0) {
     buf[std::min<int>(n, static_cast<int>(frame->size()) - 1)] = '\0';
     if (buf[0] != 'Q' || node_id >= kHeardSlots) continue;
+    NoteProtocol(node_id, buf, 'q');
+    // It is only about to stop: the others go on as if it were down, with a
+    // stand-in for it if there is one.
+    if (protocols_.Foreign(node_id) && !protocols_.ServesForeign(node_id)) {
+      continue;
+    }
     last_pong_ns_[node_id].store(SteadyNs(), std::memory_order_relaxed);
     char *rest = nullptr;
     std::strtoull(buf + 1, &rest, 10);
@@ -2532,9 +2639,10 @@ void IpcManager::TakePongs(void *dealer, u64 node_id, size_t lease_index,
 
 void IpcManager::ControlChannelLoop() {
   // Own context: its I/O thread never queues behind the main context's bulk
-  // traffic. Frames: ping = "P<node_id> <time sent>", pong = "Q<node_id>
-  // <that time> <ns since the sender had a pong from the receiver> <its
-  // silence limit in ns>|<the nodes it misses, see TakeoverVotes::Encode>".
+  // traffic. Frames: ping = "P<node_id> <time sent> <protocol>", pong =
+  // "Q<node_id> <that time> <ns since the sender had a pong from the receiver>
+  // <its silence limit in ns> <protocol>|<the nodes it misses, see
+  // TakeoverVotes::Encode>". <protocol>: see PeerProtocols::Encode.
   void *ctx = zmq_ctx_new();
   ConfigManager *config = CLIO_CONFIG_MANAGER;
   const u32 base = config->GetPort();
@@ -2565,10 +2673,12 @@ void IpcManager::ControlChannelLoop() {
     if (dealers.empty()) ConnectControlPeers(ctx, &dealers, &vote);
     const u64 t = SteadyNs();
     CountVotes(&vote, t);
+    UpdateForeignServer();
     if (t - last_ping > 500000000ull) {  // ping every 0.5 s
       last_ping = t;
       const std::string ping =
-          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now());
+          "P" + std::to_string(self) + " " + std::to_string(PeerLease::Now()) +
+          PeerProtocols::Encode('p', OwnProtocol(), protocol_agreed_.load());
       for (auto &d : dealers) {
         if (!keep_pings &&
             Run2RunTestPartitioned(static_cast<u32>(d.first), false)) {
@@ -5241,6 +5351,16 @@ void IpcManager::RecvZmqClientThread() {
       }
       got_message = true;
       drained_any = true;
+      if (archive->ForeignProtocol()) {
+        LogForeignMessage(*archive, "the runtime");
+        recv_transport->ClearRecvHandles(*archive);
+        runtime_foreign_.store(true, std::memory_order_release);
+        continue;
+      }
+      // Whatever came before, the runtime there now is this build.
+      if (runtime_foreign_.load(std::memory_order_relaxed)) {
+        runtime_foreign_.store(false, std::memory_order_release);
+      }
 
       // Look up pending future by net_key from task_infos
       if (archive->task_infos_.empty()) {

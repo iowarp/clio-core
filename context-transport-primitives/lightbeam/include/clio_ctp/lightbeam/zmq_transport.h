@@ -641,6 +641,7 @@ class ZeroMqTransport : public Transport {
     ClientInfo info;
     info.rc = RecvMetadata(meta, ctx);
     if (info.rc != 0) {
+      DrainToMessageBoundary();
       return info;
     }
 #if !CTP_IS_GPU
@@ -658,6 +659,10 @@ class ZeroMqTransport : public Transport {
       meta.recv.push_back(recv_bulk);
     }
     info.rc = RecvBulks(meta, ctx);
+    // Also after a message that was read well: the metadata may not have said
+    // that there are more frames (ClientInfo::cut_). Left in the queue, they
+    // would be taken for the next message, and that one be lost with them.
+    DrainToMessageBoundary();
     return info;
   }
 
@@ -795,6 +800,12 @@ class ZeroMqTransport : public Transport {
       zmq_msg_close(&msg);
       return -1;
     }
+#if !CTP_IS_GPU
+    if (meta.client_info_.cut_) {
+      const char* peer = zmq_msg_gets(&msg, "Peer-Address");
+      if (peer != nullptr) meta.client_info_.peer_ = peer;
+    }
+#endif
     zmq_msg_close(&msg);
     return 0;
   }

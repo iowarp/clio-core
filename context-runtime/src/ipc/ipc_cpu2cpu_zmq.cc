@@ -75,6 +75,23 @@ std::shared_ptr<ctp::lbm::Transport> DialBack(IpcManager *ipc,
 }
 
 /**
+ * Tell a client from another build why it is not served. All it reads of the
+ * answer is this runtime's protocol number, and that is all it needs.
+ * @param ipc The runtime IpcManager.
+ * @param message The client's message, dropped otherwise.
+ */
+void RefuseForeignClient(IpcManager *ipc, const LoadTaskArchive &message) {
+  LogForeignMessage(message, "a client");
+  // A build from before the number would take the answer for a broken one.
+  if (ProtocolOf(message.protocol_mark_) == 0) return;
+  auto dial_back = DialBack(ipc, message.client_info_.identity_,
+                            message.client_port_);
+  if (dial_back == nullptr) return;
+  SaveTaskArchive answer(MsgType::kSerializeOut, dial_back.get());
+  dial_back->Send(answer);
+}
+
+/**
  * Point a TCP client request's response at the client's dial-back listener.
  * @param ipc The runtime IpcManager.
  * @param identity The client's ZMQ routing identity ("hostname:pid").
@@ -401,6 +418,11 @@ bool IpcCpu2CpuZmq::RecvIn(IpcManager *ipc, u32 &tasks_received) {
         // doesn't spam the runtime log with kError lines.
         HLOG(kDebug, "IpcCpu2CpuZmq::RecvIn: Recv failed: {}", rc);
         break;
+      }
+      if (archive.ForeignProtocol()) {
+        RefuseForeignClient(ipc, archive);
+        transport->ClearRecvHandles(archive);
+        continue;
       }
 
       const auto &task_infos = archive.GetTaskInfos();

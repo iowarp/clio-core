@@ -187,6 +187,7 @@ def load_tests():
   import tests_dist  # noqa: F401
   import tests_fault  # noqa: F401
   import tests_links  # noqa: F401
+  import tests_protocol  # noqa: F401
   import tests_apps  # noqa: F401
   import tests_perf  # noqa: F401
   import tests_bdev  # noqa: F401

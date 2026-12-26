@@ -254,8 +254,13 @@ class SocketTransport : public Transport {
           fired_events_.erase(it);
         }
       }
-      info.rc = RecvAll(fd_, meta, ctx);
       info.fd_ = fd_;
+      if (cut_) {
+        info.rc = -1;  // what comes next is the rest of that message
+        return info;
+      }
+      info.rc = RecvAll(fd_, meta, ctx);
+      cut_ = meta.client_info_.cut_;
       return info;
     }
 
@@ -272,10 +277,7 @@ class SocketTransport : public Transport {
           it = fired_events_.erase(it);
           continue;
         }
-        if (info.rc != 0) {
-          DropConn(fd);
-          return info;
-        }
+        if (info.rc != 0 || meta.client_info_.cut_) DropConn(fd);
         return info;
       }
       // Fall through to poll all client fds directly when fired_events_
@@ -288,10 +290,7 @@ class SocketTransport : public Transport {
       info.rc = RecvAll(fd, meta, ctx);
       info.fd_ = fd;
       if (info.rc == EAGAIN) continue;
-      if (info.rc != 0) {
-        DropConn(fd);
-        return info;
-      }
+      if (info.rc != 0 || meta.client_info_.cut_) DropConn(fd);
       return info;
     }
     info.rc = EAGAIN;
@@ -305,6 +304,7 @@ class SocketTransport : public Transport {
     int rc = RecvMetadata(fd, meta, ctx);
     if (rc != 0) return rc;
     meta.client_info_.fd_ = fd;
+    if (meta.client_info_.cut_) return 0;  // Recv() gives up the connection
     // Set up recv entries from send descriptors
     for (const auto& send_bulk : meta.send) {
       Bulk recv_bulk;
@@ -476,6 +476,7 @@ class SocketTransport : public Transport {
   std::string protocol_;
   int port_;
   sock::socket_t fd_;           // Client mode: connected socket
+  bool cut_ = false;  ///< client: a message was left unread halfway
   sock::socket_t listen_fd_;    // Server mode: listening socket
   std::vector<std::shared_ptr<Conn>> conns_;  // Server mode: accepted clients.
                                               // The receiving thread's; others

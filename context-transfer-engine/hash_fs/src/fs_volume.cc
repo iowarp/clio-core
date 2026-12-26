@@ -497,7 +497,16 @@ clio::run::TaskResume Runtime::AwaitVolume(
       CLIO_CO_AWAIT(clio::run::yield(kCteReadyPollUs));
     }
   }
-  if (volume_ok_.load()) CLIO_CO_RETURN;
+  if (OtherBuildServes()) {
+    // Neither build can know what the other one does to a file. An older one
+    // may still change some, so what is cached here can be out of date: no
+    // reads either. Nodes on this number still get what they ask each other.
+    if (method != Method::kShardOp || TaskChanges(method, task)) err = EPROTO;
+  }
+  if (volume_ok_.load()) {
+    if (err != 0) NoteVolumeRefusal(err);
+    CLIO_CO_RETURN;
+  }
   if (volume_refused_.load()) {
     err = EPROTO;
   } else if (TaskChanges(method, task)) {
@@ -518,6 +527,18 @@ void Runtime::NoteVolumeRefusal(int err) {
   clio::run::u64 last = volume_logged_ms_.load();
   if (n > 1 && now - last < kRefusalLogMs) return;
   if (!volume_logged_ms_.compare_exchange_strong(last, now)) return;
+  if (OtherBuildServes()) {
+    auto *ipc = CLIO_IPC;
+    const clio::run::u64 other = ipc->ForeignServing();
+    if (other == 0) return;  // it has just gone
+    HLOG(kError, "filesystem: container {} refused an operation: node {} serves "
+         "this volume with another build (its protocol number is {}, this "
+         "node's is {}). Stop that node; this one then goes on by itself. "
+         "Install the same build there before starting it again ({} refusal(s) "
+         "so far)", container_id_, other - 1, ipc->ProtocolNumberOf(other - 1),
+         clio::run::OwnProtocol(), n);
+    return;
+  }
   if (err == EPROTO) {
     HLOG(kError, "filesystem: container {} refused an operation, the volume "
          "is not served by this build ({} so far)", container_id_, n);
