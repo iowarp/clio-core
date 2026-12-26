@@ -695,6 +695,7 @@ target_include_directories(${IPC_TRANSPORT_MODES_TEST_TARGET} PRIVATE
 target_link_libraries(${IPC_TRANSPORT_MODES_TEST_TARGET}
   clio_run_cxx               # Main CLIO Runtime library
   clio_bdev_client        # Bdev module client
+  clio_fed_test_client    # Test module: echo, slow create
   clio_admin_client       # Admin module client
   ctp::cxx                  # ClioCtp library
   ${CMAKE_THREAD_LIBS_INIT}  # Threading support
@@ -702,7 +703,8 @@ target_link_libraries(${IPC_TRANSPORT_MODES_TEST_TARGET}
 
 # RuntimeServer launches this binary; ensure it is built and tell the helper
 # where it lives.
-add_dependencies(${IPC_TRANSPORT_MODES_TEST_TARGET} clio_run)
+add_dependencies(${IPC_TRANSPORT_MODES_TEST_TARGET} clio_run
+  clio_fed_test_runtime)
 target_compile_definitions(${IPC_TRANSPORT_MODES_TEST_TARGET} PRIVATE
   CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
 
@@ -1574,6 +1576,35 @@ if(CLIO_CORE_ENABLE_TESTS)
       WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
     set_tests_properties(cr_ipc_transport_${_late_lc}_late_pool PROPERTIES
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+      TIMEOUT 300
+    )
+  endforeach()
+  # #1760: a request for a pool that never appears is answered with an error.
+  foreach(_no_pool_mode SHM TCP IPC)
+    string(TOLOWER "${_no_pool_mode}" _no_pool_lc)
+    add_test(
+      NAME cr_ipc_transport_${_no_pool_lc}_missing_pool
+      COMMAND ${IPC_TRANSPORT_MODES_TEST_TARGET} "IpcTransportMode - ${_no_pool_mode} Pool Never Appears"
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    set_tests_properties(cr_ipc_transport_${_no_pool_lc}_missing_pool PROPERTIES
+      ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
+      TIMEOUT 300
+    )
+  endforeach()
+  # ... but not while this node still composes, and what was refused stays so.
+  foreach(_held_case "slow_compose|Slow Compose Is Waited For"
+                     "refused_twice|A Refused Request Never Runs")
+    string(REPLACE "|" ";" _held_case "${_held_case}")
+    list(GET _held_case 0 _held_name)
+    list(GET _held_case 1 _held_title)
+    add_test(
+      NAME cr_ipc_transport_missing_pool_${_held_name}
+      COMMAND ${IPC_TRANSPORT_MODES_TEST_TARGET} "IpcTransportMode - ${_held_title}"
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+    set_tests_properties(cr_ipc_transport_missing_pool_${_held_name} PROPERTIES
       ENVIRONMENT "CLIO_REPO_PATH=${CMAKE_BINARY_DIR}/bin;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH};CLIO_BIND_ADDR=127.0.0.1;CLIO_PORT=10500"
       TIMEOUT 300
     )

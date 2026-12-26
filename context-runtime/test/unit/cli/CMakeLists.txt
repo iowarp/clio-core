@@ -418,7 +418,19 @@ if(CLIO_CORE_ENABLE_TESTS)
     COMMAND clio_run_federation_test "[journal]"
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
   )
-  set_tests_properties(cr_cli_federation cr_cli_federation_journal PROPERTIES
+  # A request for a pool the other runtime never gets is answered (#1760).
+  add_test(
+    NAME cr_federation_missing_pool
+    COMMAND clio_run_federation_test "[fed_refuse]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  add_test(
+    NAME cr_peer_missing_pool
+    COMMAND clio_run_federation_test "[peer_refuse]"
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+  )
+  set_tests_properties(cr_cli_federation cr_cli_federation_journal
+    cr_federation_missing_pool cr_peer_missing_pool PROPERTIES
     ENVIRONMENT "${_cli_live_env}"
     RESOURCE_LOCK "clio_runtime"
     TIMEOUT 180

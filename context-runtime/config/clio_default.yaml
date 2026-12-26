@@ -126,6 +126,12 @@ runtime:
                                        # task: once it is over, new tasks fail at once until
                                        # the pool is created. A pool being created is always
                                        # waited for.
+  held_request_wait_ms: 120000         # How long a request from another node or a client is
+                                       # held for a pool that is not (fully) created here yet,
+                                       # e.g. while this node still starts, before it is
+                                       # answered with an error (#1760). Counts per request,
+                                       # and only once this node has finished its compose and
+                                       # is not creating that pool.
   task_progress_interval_ms: 5000      # default: 5000 -- how long a cross-node task may sit
                                        # quietly before the origin probes its node (issue #628);
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.

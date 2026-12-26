@@ -1082,14 +1082,15 @@ static constexpr clio::run::u32 kPutWriteNoSpaceErr =
     kPutDeviceNoSpaceRc - kPutWriteRcBase;
 /**
  * Whether a task's return code means the node it ran on was lost with the
- * task in flight (kRun2RunNetworkTimeoutRC): the
+ * task in flight (kRun2RunNetworkTimeoutRC), or has no such pool, as a node
+ * that is still starting (kPeerLacksPoolRc): the
  * task may or may not have run there, so an idempotent op should be resent
  * once failover names a live owner.
  * @param rc task return code
  * @return true for a lost-node failure
  */
 inline constexpr bool IsNodeLostRc(clio::run::u32 rc) {
-  return rc == static_cast<clio::run::u32>(clio::run::kRun2RunNetworkTimeoutRC);
+  return clio::run::IsPeerLostRc(rc);
 }
 
 /** The replication chimod reports a failed write-through (durable) copy as

@@ -114,6 +114,22 @@ Future<Task> IpcCpu2Cpu::AdmitShm(LoadTaskArchive &archive) {
   return f;
 }
 
+void IpcCpu2Cpu::Refuse(IpcManager *ipc, const LoadTaskArchive &request,
+                        int rc) {
+  const auto &infos = request.GetTaskInfos();
+  const std::string name =
+      "clio-" + std::to_string(infos.front().task_id_.pid_) + "-shm-out";
+  ctp::lbm::ShmMpscTransport *conn = ipc->GetOrCreateShmConn(name);
+  if (conn == nullptr) {
+    HLOG(kError, "IpcCpu2Cpu::Refuse: no client server '{}'", name);
+    return;
+  }
+  SaveTaskArchive answer(MsgType::kSerializeOut);
+  answer.refused_rc_ = static_cast<u32>(rc);
+  answer.task_infos_ = infos;
+  conn->Send(answer);
+}
+
 clio::run::shared_ptr<clio::run::Task> IpcCpu2Cpu::RecvIn(
     IpcManager *ipc, Future<Task> &future,
     u32 method_id, ctp::lbm::Transport *recv_transport) {

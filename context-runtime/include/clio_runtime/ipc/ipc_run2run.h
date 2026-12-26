@@ -79,6 +79,23 @@ static constexpr int kFederationDeadRc = -1004;
  *  node that was to send it. */
 static constexpr int kUnknownPoolRc = -1005;
 
+/** Return code set on a task that another node refused because the task's pool
+ *  did not appear there in time (#1760). The task did not run there. Not
+ *  kUnknownPoolRc: for the caller that node is as good as lost, and it may
+ *  send the task again. */
+static constexpr int kPeerLacksPoolRc = -1006;
+
+/**
+ * Whether a task has this return code because a node did not run it: the node
+ * is down, or it is up without the task's pool.
+ * @param rc a task's return code
+ * @return true for those codes
+ */
+inline constexpr bool IsPeerLostRc(clio::run::u32 rc) {
+  return rc == static_cast<clio::run::u32>(kRun2RunNetworkTimeoutRC) ||
+         rc == static_cast<clio::run::u32>(kPeerLacksPoolRc);
+}
+
 /**
  * Sentinel for "no target node resolved".  Node id 0 is a valid node (the
  * first host in the hostfile is node 0), so 0 cannot double as an error
@@ -196,7 +213,8 @@ struct OriginProgress {
   // complete and release the origin under the sender's feet; it is parked in
   // deferred_gone and applied by FinishOriginSend.
   bool sending = false;
-  std::vector<clio::run::u32> deferred_gone;
+  /** Each parked replica with the return code its origin gets. */
+  std::vector<std::pair<clio::run::u32, int>> deferred_gone;
 };
 
 /** A replica the origin is still waiting on, to be probed via QueryTaskProgress. */
@@ -261,9 +279,9 @@ class IpcManagerRun2Run {
 
   /**
    * Replay inbound archives that were deferred because a task in them
-   * addressed a pool this node had not composed yet (see RecvIn), and drop
-   * the ones older than kDeferredRecvTimeoutSec. Called from the same net
-   * tick as ProcessRetryQueues.
+   * addressed a pool this node had not composed yet (see RecvIn), and answer
+   * the ones older than runtime.held_request_wait_ms with kPeerLacksPoolRc
+   * (#1760). Called from the same net tick as ProcessRetryQueues.
    */
   void ReplayDeferredRecv();
 
@@ -286,8 +304,8 @@ class IpcManagerRun2Run {
 
   /**
    * Admit every deferred client request whose pool is now admissible (created
-   * and its Create finished), and drop (with
-   * an error log) the ones older than kDeferredRecvTimeoutSec. Runs on the
+   * and its Create finished), and answer the ones older than
+   * runtime.held_request_wait_ms with kUnknownPoolRc (#1760). Runs on the
    * client-recv thread, which ticks every few hundred microseconds, so a held
    * request is admitted promptly after its pool is created. SHM requests are
    * pushed onto the ingress lane; TCP/IPC ones go through the same admission
@@ -465,9 +483,19 @@ class IpcManagerRun2Run {
    */
   void EraseRecvEntry(const clio::run::shared_ptr<clio::run::Task> &task);
 
+  /**
+   * Account for a replica that will never answer, and complete its origin once
+   * every replica is accounted for.
+   * @param net_key the origin's key in the send map
+   * @param replica_id the replica
+   * @param gone false: it still runs, nothing happens
+   * @param gen the origin a probe was fired for; 0 = not from a probe
+   * @param rc the return code the origin gets
+   */
   void HandleTaskProgressResult(clio::run::u64 net_key,
                                 clio::run::u32 replica_id, bool gone,
-                                clio::run::u64 gen = 0);
+                                clio::run::u64 gen = 0,
+                                int rc = kRun2RunNetworkTimeoutRC);
 
  private:
   // ---------------------------------------------------------------------------
@@ -772,9 +800,33 @@ class IpcManagerRun2Run {
   struct DeferredRecv {
     clio::run::LoadTaskArchive archive;
     ctp::lbm::Transport *transport;
-    std::chrono::steady_clock::time_point arrived;
+    /** Start of the wait: when it arrived, or later (see MayStillAppear). */
+    std::chrono::steady_clock::time_point since;
   };
-  static constexpr float kDeferredRecvTimeoutSec = 120.0f;
+  /**
+   * Whether a held request has to go on waiting, however long it has: this
+   * node has not finished its compose, or is creating the request's pool. The
+   * wait for a pool that never comes starts after that.
+   * @param pool_manager the pool manager
+   * @param archive the request
+   * @return true while a refusal could be wrong a moment later
+   */
+  static bool MayStillAppear(clio::run::PoolManager *pool_manager,
+                             const clio::run::LoadTaskArchive &archive);
+  /** How long an answer to a held request is tried again if it can't be sent. */
+  static constexpr std::chrono::seconds kRefusalRetry{30};
+  /**
+   * Tell the sender of a held request that it will not run here (#1760).
+   * Runs on the net-send tick, which owns the peer connections.
+   * @param held the request
+   * @return false if the answer could not be sent now
+   */
+  bool RefuseHeld(const DeferredRecv &held);
+  /**
+   * Fail the replicas of an answer that says they were not run (refused_rc_).
+   * @param archive the answer
+   */
+  void FailRefused(const clio::run::LoadTaskArchive &archive);
   /** True when every task in the archive has its container on this node. */
   static bool AllContainersPresent(clio::run::PoolManager *pool_manager,
                                    const clio::run::LoadTaskArchive &archive);
@@ -797,7 +849,8 @@ class IpcManagerRun2Run {
     clio::run::IpcMode mode;
     ctp::lbm::ClientInfo recv_info;
     ctp::lbm::Transport *transport;
-    std::chrono::steady_clock::time_point arrived;
+    /** Start of the wait: when it arrived, or later (see MayStillAppear). */
+    std::chrono::steady_clock::time_point since;
   };
   /** Release a dropped deferred client request's transport-owned frames. */
   static void ReleaseDeferredClientRecv(DeferredClientRecv &d);

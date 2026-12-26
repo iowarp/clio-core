@@ -246,10 +246,11 @@ struct CreatePoolFields : public clio::run::Task {
     // after it kills a node (and, before dead-node tasks completed at all,
     // what HUNG instead). The pool genuinely exists once any node created it
     // and reported its id; the dead node's container is created when it
-    // rejoins or when recovery redistributes it. Only the network-timeout RC
-    // is forgiven — a real create failure still propagates.
+    // rejoins or when recovery redistributes it. Only the codes for a node that
+    // did not run it (IsPeerLostRc) are forgiven — a real create failure
+    // still propagates.
     if (!new_pool_id_.IsNull() &&
-        GetReturnCode() == clio::run::kRun2RunNetworkTimeoutRC) {
+        clio::run::IsPeerLostRc(GetReturnCode())) {
       SetReturnCode(0);
     }
   }
@@ -487,9 +488,10 @@ struct BaseCreateTask : public CreatePoolFields {
     // node (and, before dead-node tasks completed at all, an infinite hang).
     // The pool genuinely exists once a node created it and reported its id;
     // the dead node's container follows on rejoin or recovery. Only the
-    // network-timeout RC is forgiven — real create failures still propagate.
+    // codes for a node that did not run it (IsPeerLostRc) are forgiven — real
+    // create failures still propagate.
     if (!new_pool_id_.IsNull() &&
-        return_code_ == clio::run::kRun2RunNetworkTimeoutRC) {
+        clio::run::IsPeerLostRc(GetReturnCode())) {
       SetReturnCode(0);
     }
     if (client_ != nullptr) {
