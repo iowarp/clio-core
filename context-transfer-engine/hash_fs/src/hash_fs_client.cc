@@ -1419,7 +1419,9 @@ int Client::CloseFd(int fd) {
   int err = TaskErrno(t->GetReturnCode());
   if ((of.flags & O_ACCMODE) != O_RDONLY && !of.tag.IsNull()) {
     const clio::run::u32 terr = TakeWriteFailure(of.tag);
-    if (terr != 0) {
+    if (terr == clio::cte::core::kDropOwedRc) {
+      if (err == 0) err = EHOSTDOWN;  // nothing is lost: only this close says so
+    } else if (terr != 0) {
       LossNote(of.tag, terr == clio::cte::core::kDataAwayRc ? EHOSTDOWN
                        : clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC
                                                                : EIO);
