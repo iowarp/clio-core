@@ -411,6 +411,20 @@ clio::run::TaskResume Runtime::TestLatePush(std::string op) {
   CLIO_TASK_BODY_END
 }
 
+void Runtime::DropForLateHandbacks() {
+  constexpr clio::run::u64 kDropEveryMs = 100;
+  if (!late_landed_.load(std::memory_order_acquire)) return;
+  const clio::run::u64 now = static_cast<clio::run::u64>(SteadyNow()) / 1000000;
+  clio::run::u64 last = late_dropped_ms_.load();
+  if (now - last < kDropEveryMs ||
+      !late_dropped_ms_.compare_exchange_strong(last, now)) {
+    return;
+  }
+  // Cleared first: a hand-back that lands from here on asks for another drop.
+  late_landed_.store(false, std::memory_order_release);
+  CLIO_IPC->NoteHandbackLanded();
+}
+
 clio::run::TaskResume Runtime::HandoffPush(
     clio::run::shared_ptr<HandoffPushTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -429,6 +443,9 @@ clio::run::TaskResume Runtime::HandoffPush(
   const TagId tag = task->tag_id_;
   const std::string name = task->blob_name_.str();
   const std::string key = BlobKey(tag, name);
+  // Only what a round listed at its start is dropped from the caches when it
+  // ends. This one may land while another round starts and ends.
+  const bool late = !OwedRound();
   OwedHold hold;
   Handback hb = Handback::kBusy;
   CLIO_CO_AWAIT(AdmitHandback(key, task->Id(), task->age_plus_one_, received,
@@ -484,7 +501,10 @@ clio::run::TaskResume Runtime::HandoffPush(
     // The end of a round drops what the caches above hold from before it. One
     // that landed later (its stand-in was down when this node returned) must
     // do it itself, or every read keeps seeing the older copy (#1801).
-    if (!OwedRound()) CLIO_IPC->NoteHandbackLanded();
+    if (late || !OwedRound()) {
+      late_landed_.store(true, std::memory_order_release);
+      DropForLateHandbacks();
+    }
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
