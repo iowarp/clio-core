@@ -20,6 +20,7 @@
 #include "clio_cte/hash_fs/api.h"
 #include "clio_cte/hash_fs/posix_compat.h"
 #include <cerrno>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 #include <memory>
@@ -1349,7 +1350,7 @@ class Client : public clio::cte::core::Client,
    */
   clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
   /** Keep names and attributes in this process under leases (StatCache). */
-  void MountStarted() override;
+  void MountStarted(std::function<void()> drop_pages) override;
   /** Give the leases up. */
   void MountStopped() override;
 

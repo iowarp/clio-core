@@ -54,8 +54,10 @@ u64 NowMs() {
 }
 }  // namespace
 
-StatCache::StatCache(Client *client, KeepFn keep)
+StatCache::StatCache(Client *client, KeepFn keep,
+                     std::function<void()> drop_pages)
     : client_(client), keep_(std::move(keep)),
+      drop_pages_(std::move(drop_pages)),
       holder_(*client,
               [this](const std::vector<LeaseRevoke> &r) { OnRevokes(r); }) {
   holder_.Start();
@@ -304,6 +306,11 @@ void StatCache::OwnPath(const std::string &path, bool name_changed) {
 }
 
 void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
+  const bool pages = std::any_of(
+      revs.begin(), revs.end(), [](const LeaseRevoke &r) {
+        return r.kind_ == kRevokeAll && r.id_ == kRevokePages;
+      });
+  if (pages && drop_pages_) drop_pages_();
   std::unique_lock<std::shared_mutex> g(mu_);
   const u64 now = NowMs();
   for (const LeaseRevoke &r : revs) {

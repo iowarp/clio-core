@@ -1251,10 +1251,11 @@ void Client::FillItem(const GetattrTask &t, StatItem *out) {
 
 int Client::ErrnoOf(clio::run::u32 rc) { return TaskErrno(rc); }
 
-void Client::MountStarted() {
+void Client::MountStarted(std::function<void()> drop_pages) {
   if (!EnsureInit() || stat_cache_ != nullptr) return;
   stat_cache_ = std::make_shared<StatCache>(
-      this, [this](clio::run::u64 id) { return KeepSize(id); });
+      this, [this](clio::run::u64 id) { return KeepSize(id); },
+      std::move(drop_pages));
 }
 
 void Client::MountStopped() {

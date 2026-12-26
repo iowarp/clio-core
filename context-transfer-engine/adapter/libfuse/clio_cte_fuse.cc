@@ -42,8 +42,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "clio_cte/generic_fs/generic_fs.h"
@@ -204,6 +206,95 @@ int64_t TsNs(const FuseTimespec &ts) {
   return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
+/**
+ * Drops the kernel's cached pages of paths off the caller's thread, with a
+ * bounded wait for a caller that wants one (see DropDirectWritePages).
+ */
+class PageDropper {
+ public:
+  /** Queue a drop of `path`'s pages; wait for it at most `ms`
+   *  (0: not at all). */
+  void DropAndWait(struct fuse *f, std::string path, int ms) {
+    std::unique_lock<std::mutex> l(mu_);
+    if (!started_) {
+      started_ = true;
+      std::thread([this] { Loop(); }).detach();
+    }
+    q_.emplace_back(f, std::move(path));
+    const uint64_t seq = ++queued_;
+    cv_.notify_all();
+    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
+                      [&] { return done_ >= seq; });
+  }
+
+ private:
+  void Loop() {
+    std::unique_lock<std::mutex> l(mu_);
+    for (;;) {
+      cv_.wait(l, [this] { return !q_.empty(); });
+      auto item = std::move(q_.front());
+      q_.pop_front();
+      l.unlock();
+#ifdef __linux__  // elsewhere the kernel offers no such call
+      fuse_invalidate_path(item.first, item.second.c_str());
+#endif
+      l.lock();
+      ++done_;
+      done_cv_.notify_all();
+    }
+  }
+  std::mutex mu_;
+  std::condition_variable cv_, done_cv_;
+  std::deque<std::pair<struct fuse *, std::string>> q_;
+  uint64_t queued_ = 0, done_ = 0;
+  bool started_ = false;
+};
+
+/** The process's dropper; never destroyed: its thread outlives main. */
+PageDropper *Dropper() {
+  static PageDropper *d = new PageDropper();
+  return d;
+}
+
+/** The paths files are open under, one entry per handle. */
+class OpenPaths {
+ public:
+  void Add(const Handle *h, const char *path) {
+    std::lock_guard<std::mutex> g(mu_);
+    paths_[h] = path;
+  }
+  void Remove(const Handle *h) {
+    std::lock_guard<std::mutex> g(mu_);
+    paths_.erase(h);
+  }
+  /** Follow a rename, of the file itself or of a directory above it (an
+   *  unlink of an open file reaches the mount as one). */
+  void Renamed(const std::string &from, const std::string &to) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (auto &kv : paths_) {
+      std::string &p = kv.second;
+      if (p.compare(0, from.size(), from) == 0 &&
+          (p.size() == from.size() || p[from.size()] == '/')) {
+        p = to + p.substr(from.size());
+      }
+    }
+  }
+  /** Have the kernel drop the cached pages of every open file. */
+  void DropPages(struct fuse *f) {
+    std::set<std::string> all;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      for (const auto &kv : paths_) all.insert(kv.second);
+    }
+    for (const std::string &p : all) Dropper()->DropAndWait(f, p, 0);
+  }
+
+ private:
+  std::mutex mu_;
+  std::unordered_map<const Handle *, std::string> paths_;
+};
+OpenPaths g_open_paths;
+
 // ---- operations (written once for every platform) ------------------------
 
 /** Whether the kernel writeback cache is on (set once in Init). */
@@ -243,7 +334,8 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   // What the kernel may cache is the filesystem's call: it knows who else
   // changes its files. CLIO_FUSE_* variables override it (benchmarks, or a
   // user who knows the workload).
-  g_fs->MountStarted();
+  struct fuse *const mount = fuse_get_context()->fuse;
+  g_fs->MountStarted([mount] { g_open_paths.DropPages(mount); });
   const clio::cte::fs::FsCacheHints h = g_fs->CacheHints();
   cfg->use_ino = 1;
   cfg->attr_timeout = EnvSeconds("CLIO_FUSE_ATTR_TIMEOUT", h.attr_timeout_s);
@@ -309,7 +401,9 @@ int Rename(const char *from, const char *to, unsigned int flags) {
     if (g_fs->StatPathInfo(to, &s) == 0) return -EEXIST;
   }
   errno = 0;
-  return g_fs->RenamePath(from, to) == 0 ? 0 : Err();
+  if (g_fs->RenamePath(from, to) != 0) return Err();
+  g_open_paths.Renamed(from, to);
+  return 0;
 }
 
 int Symlink(const char *target, const char *path) {
@@ -397,6 +491,7 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   h->fd = fd;
   h->append = (flags & O_APPEND) != 0;
   fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+  g_open_paths.Add(h, path);
   const fuse_context *cx = fuse_get_context();
   const int pid = cx != nullptr ? static_cast<int>(cx->pid) : 0;
   fi->direct_io =
@@ -430,46 +525,6 @@ int Read(const char *path, char *buf, size_t size, FuseOff off,
 }
 
 #if defined(__linux__) && defined(O_DIRECT)
-/**
- * Drops the kernel's cached pages of a path off the request thread, with a
- * bounded wait for the caller (see DropDirectWritePages).
- */
-class PageDropper {
- public:
-  /** Queue a drop of `path`'s pages; wait for it at most `ms`. */
-  void DropAndWait(struct fuse *f, std::string path, int ms) {
-    std::unique_lock<std::mutex> l(mu_);
-    if (!started_) {
-      started_ = true;
-      std::thread([this] { Loop(); }).detach();
-    }
-    q_.emplace_back(f, std::move(path));
-    const uint64_t seq = ++queued_;
-    cv_.notify_all();
-    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
-                      [&] { return done_ >= seq; });
-  }
-
- private:
-  void Loop() {
-    std::unique_lock<std::mutex> l(mu_);
-    for (;;) {
-      cv_.wait(l, [this] { return !q_.empty(); });
-      auto item = std::move(q_.front());
-      q_.pop_front();
-      l.unlock();
-      fuse_invalidate_path(item.first, item.second.c_str());
-      l.lock();
-      ++done_;
-      done_cv_.notify_all();
-    }
-  }
-  std::mutex mu_;
-  std::condition_variable cv_, done_cv_;
-  std::deque<std::pair<struct fuse *, std::string>> q_;
-  uint64_t queued_ = 0, done_ = 0;
-  bool started_ = false;
-};
 
 /**
  * After an O_DIRECT write, drop the kernel's pages of the file before the
@@ -483,9 +538,8 @@ void DropDirectWritePages(const char *path, const fuse_file_info *fi) {
   if (fi->writepage || (fi->flags & O_DIRECT) == 0) return;
   struct fuse_context *cx = fuse_get_context();
   if (cx == nullptr || cx->fuse == nullptr) return;
-  static PageDropper *dropper = new PageDropper();  // its thread outlives us
   constexpr int kDropWaitMs = 50;
-  dropper->DropAndWait(cx->fuse, path, kDropWaitMs);
+  Dropper()->DropAndWait(cx->fuse, path, kDropWaitMs);
 }
 #else
 void DropDirectWritePages(const char *, const fuse_file_info *) {}
@@ -522,6 +576,7 @@ int Release(const char *path, fuse_file_info *fi) {
   (void)path;
   Handle *h = H(fi);
   g_fs->CloseFd(h->fd);
+  g_open_paths.Remove(h);
   delete h;
   fi->fh = 0;
   return 0;

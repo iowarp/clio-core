@@ -71,8 +71,10 @@ class StatCache {
   /**
    * @param client the client that owns this cache (outlives it)
    * @param keep asked before attributes are kept
+   * @param drop_pages called when cached file pages may be old too: this
+   *        node was cut off and others may have changed them (kRevokePages)
    */
-  StatCache(Client *client, KeepFn keep);
+  StatCache(Client *client, KeepFn keep, std::function<void()> drop_pages);
   /** Stop taking revokes and give up every lease (idempotent). */
   void Stop();
 
@@ -165,6 +167,7 @@ class StatCache {
 
   Client *client_;
   KeepFn keep_;
+  std::function<void()> drop_pages_;
   std::shared_mutex mu_;  ///< guards everything below
   std::unordered_map<std::string, Name> names_;
   std::unordered_map<u64, Attr> attrs_;

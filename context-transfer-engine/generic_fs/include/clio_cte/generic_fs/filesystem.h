@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -224,8 +225,13 @@ class CLIO_CTE_GFS_API Filesystem {
    * This process serves a kernel mount from now on: it lives long and sees
    * every path walk. A filesystem may start keeping state for it (names and
    * attributes under leases). Called once, before CacheHints.
+   * @param drop_pages tells the mount that pages the kernel cached of files
+   *        now open may be old; returns at once, the kernel drops them soon
+   *        after
    */
-  virtual void MountStarted() {}
+  virtual void MountStarted(std::function<void()> drop_pages) {
+    (void)drop_pages;
+  }
   /** The mount ended: give up what MountStarted took. */
   virtual void MountStopped() {}
 
