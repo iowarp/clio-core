@@ -344,6 +344,8 @@ clio::run::TaskResume Runtime::ShardOp(clio::run::shared_ptr<ShardOpTask> &task)
     CLIO_CO_AWAIT(PurgeDrain());
   } else if (task->op_ == kShardSysTags) {
     CLIO_CO_AWAIT(StepSysTags());
+  } else if (task->op_ == kShardPurgeHeld) {
+    CLIO_CO_AWAIT(HeldPurgeTick());
   } else if (task->op_ == kTableBgImage) {
     // Periodic housekeeping, scheduled with an empty request like the ops
     // above: membership changes and the home cache's budget.
@@ -678,27 +680,31 @@ void Runtime::DropInodeLocked(const std::shared_ptr<InodeState> &fi,
     LogInode(*fi);
     return;
   }
+  if (KeepNamelessLocked(*fi)) return;
   const clio::run::u64 packed = FsPack(fi->tag_id_);
-  if (fi->orphan_) {
-    std::lock_guard<std::mutex> g(purge_mu_);
-    orphans_dirty_ = true;  // it leaves the orphan record
-  }
   inodes_.erase(packed);
   evicted_inodes_.erase(packed);
   reconciled_recs_.erase(packed);
   // Its record still reads nlink 1 until the purge deletes it: an open
   // racing the rename that dropped it must not load it back (#1150).
   dying_.insert(packed);
+  QueuePurge(MakePurgeItem(*fi, size_trusted));
+}
+
+Runtime::PurgeItem Runtime::MakePurgeItem(const InodeState &fi,
+                                          bool size_trusted) {
   PurgeItem item;
-  item.id_ = fi->tag_id_;
+  item.id_ = fi.tag_id_;
   item.data_ = true;  // pages and the inode record (symlinks have one too)
-  item.xattr_ = fi->has_xattr_;
-  item.mark_ =
-      fi->type_ == kFsTypeFile && InodeHome(packed) != container_id_;
-  item.birth_ = fi->birth_;
+  item.xattr_ = fi.has_xattr_;
+  item.names_ = fi.gone_names_;
+  item.orphan_ = fi.orphan_;
+  item.mark_ = fi.type_ == kFsTypeFile &&
+               InodeHome(FsPack(fi.tag_id_)) != container_id_;
+  item.birth_ = fi.birth_;
   // A stand-in's idea of the size may be off, and every node needs the mark.
-  RecordPurgeExtent(*fi, size_trusted && !item.mark_, &item);
-  QueuePurge(item);
+  RecordPurgeExtent(fi, size_trusted && !item.mark_, &item);
+  return item;
 }
 
 void Runtime::RecordPurgeExtent(const InodeState &fi, bool size_trusted,
@@ -727,6 +733,10 @@ int Runtime::InodeNlink(const FsReq &req, FsResp &resp) {
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
     return 0;
+  }
+  if (delta < 0 && req.dir_id_ != 0) {
+    NoteGoneName(&fi->gone_names_,
+                 {req.dir_id_, req.leaf_, SteadyMs()});  // (#1657)
   }
   ChangeLinks(fi.get(), container_id_, delta,
               (req.flags_ & kNlinkTakeBack) != 0);
@@ -1109,6 +1119,9 @@ void Runtime::QueuePurge(const PurgeItem &item) {
   if (!item.data_ && !item.xattr_) return;
   std::lock_guard<std::mutex> g(purge_mu_);
   purge_pending_.push_back(item);
+  // Since the removals, not since now: a node may have died in between.
+  purge_pending_.back().checked_ms_ =
+      item.names_.empty() ? SteadyMs() : EarliestGone(item.names_);
 }
 
 // ===========================================================================
@@ -1308,10 +1321,26 @@ clio::run::TaskResume Runtime::PurgeDrain() {
   CLIO_CO_AWAIT(FlushNames());
   CLIO_CO_AWAIT(FlushInodes());  // anything a handler left dirty
   std::vector<PurgeItem> work;
-  {
+  if (purge_retry_.Due(SteadyMs()) && !PurgeStopped()) {
     std::lock_guard<std::mutex> g(purge_mu_);
     work.swap(purge_pending_);
   }
+  std::vector<PurgeItem> ready;
+  CLIO_CO_AWAIT(SelectDurableRemovals(work, /*held=*/false, ready));
+  CLIO_CO_AWAIT(PurgeItems(ready));
+  for (const PurgeItem &item : ready) {
+    if (!item.orphan_) continue;
+    std::lock_guard<std::mutex> g(purge_mu_);
+    orphans_dirty_ = true;  // it leaves the orphan record
+    break;
+  }
+  CLIO_CO_AWAIT(StoreOrphans());
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::PurgeItems(const std::vector<PurgeItem> &work) {
+  CLIO_TASK_BODY_BEGIN
   // Pages are hash-spread over the containers. Each container gets ONE
   // request per batch of dead ids, listing only the ids whose pages it may
   // hold (see PurgeOwners), and deletes its own pages locally.
@@ -1355,7 +1384,6 @@ clio::run::TaskResume Runtime::PurgeDrain() {
       CLIO_CO_AWAIT(x);
     }
   }
-  CLIO_CO_AWAIT(StoreOrphans());
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }

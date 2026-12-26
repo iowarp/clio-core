@@ -387,6 +387,9 @@ void Runtime::EnsurePurgeDrain() {
   // Periodic (1 s): system tags and records not found yet (StepSysTags).
   self_.AsyncShardOp(kShardSysTags, std::string(),
                      clio::run::PoolQuery::Local(), 1000000.0);
+  // Periodic (100 ms): the inodes whose names must be probed first.
+  self_.AsyncShardOp(kShardPurgeHeld, std::string(),
+                     clio::run::PoolQuery::Local(), 100000.0);
   // Periodic (100 ms): membership watch and the home cache's eviction sweep.
   self_.AsyncShardOp(kTableBgImage, std::string(),
                      clio::run::PoolQuery::Local(), 100000.0);
@@ -452,11 +455,15 @@ clio::run::TaskResume Runtime::StatRow(clio::run::u64 parent,
 clio::run::TaskResume Runtime::UnlinkInode(clio::run::u64 packed,
                                            const std::string &name,
                                            clio::run::u64 *ver,
-                                           clio::run::u32 flags) {
+                                           clio::run::u32 flags,
+                                           clio::run::u64 dir,
+                                           const std::string &leaf) {
   CLIO_TASK_BODY_BEGIN
   FsReq r;
   r.flags_ = flags;
   r.id_ = packed;
+  r.dir_id_ = dir;
+  r.leaf_ = leaf;
   r.str_ = name;
   r.a_ = static_cast<clio::run::u64>(static_cast<clio::run::i64>(-1));
   FsResp resp;
@@ -2376,7 +2383,8 @@ clio::run::TaskResume Runtime::UnlinkName(
   // at its last close if still open).
   const unsigned long long ev_n0 = ev::Now();
   clio::run::u64 ver = 0;
-  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver));
+  CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver, 0, r.dir_id_,
+                            r.leaf_));
   const unsigned long long ev_n1 = ev::Now();
   // The owner's link change orders this removal after every earlier change
   // of the name, whichever container sent that (#1519).
@@ -2490,7 +2498,7 @@ clio::run::TaskResume Runtime::RemoveDir(clio::run::u64 parent,
   //    name under the version the owner's link change gives (#1519).
   if (rc == 0) {
     clio::run::u64 ver = 0;
-    CLIO_CO_AWAIT(UnlinkInode(dir, std::string(), &ver));
+    CLIO_CO_AWAIT(UnlinkInode(dir, std::string(), &ver, 0, parent, leaf));
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(dir),
                 FsTagName(fr.str_, dir), std::string(), ver);
     KickNameFlush();
@@ -2632,12 +2640,14 @@ clio::run::TaskResume Runtime::RenameFile(const std::string &src,
     drop_victim = drop_victim && (fr.unsure_ != 0 || back.unsure_ == 0);
   } else {
     // The handoff link.
-    CLIO_CO_AWAIT(UnlinkInode(id, src, nullptr, kNlinkTakeBack));
+    CLIO_CO_AWAIT(UnlinkInode(id, src, nullptr, kNlinkTakeBack, sp,
+                              FsLeaf(src)));
   }
   if (drop_victim) {
     // The replaced destination.
     clio::run::u64 victim_ver = 0;
-    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver));
+    CLIO_CO_AWAIT(UnlinkInode(ir.old_id_, dst, &victim_ver, 0, dp,
+                              FsLeaf(dst)));
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(ir.old_id_),
                 FsTagName(ir.str_, ir.old_id_), std::string(), victim_ver);
   }
@@ -2774,7 +2784,8 @@ clio::run::TaskResume Runtime::RenameDir(const std::string &src,
   if (victim != 0 && replaced) {
     clio::run::u64 victim_ver = 0;
     CLIO_CO_AWAIT(DropTable(victim));
-    CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver));
+    CLIO_CO_AWAIT(UnlinkInode(victim, std::string(), &victim_ver, 0, dp,
+                              FsLeaf(dst)));
     PublishName(clio::cte::core::TagNameOp::kRemoveName, FsUnpack(victim),
                 FsTagName(ir.str_, victim), std::string(), victim_ver);
   } else if (victim != 0) {

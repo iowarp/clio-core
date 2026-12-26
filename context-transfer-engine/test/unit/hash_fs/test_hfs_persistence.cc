@@ -59,6 +59,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -67,6 +68,7 @@
 #include "clio_cte/core/core_client.h"
 #include "clio_cte/core/record_log.h"
 #include "clio_cte/hash_fs/fs_inode.h"
+#include "clio_cte/hash_fs/fs_purge.h"
 #include "clio_cte/hash_fs/hash_fs_client.h"
 #include "clio_ctp/introspect/system_info.h"
 #include "clio_runtime/clio_runtime.h"
@@ -146,9 +148,12 @@ fs::path WorkDir() {
  * @param work working directory
  * @param stream_pool list a stream pool for the filesystem to use; false: the
  *        filesystem creates its own
+ * @param separate_meta keep directory blocks and inodes in the persistent
+ *        core directly, as a mount does, rather than in the data chain
  * @return the config path
  */
-std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
+std::string WriteConfig(const fs::path &work, bool stream_pool = true,
+                        bool separate_meta = false) {
   auto p = [&work](const char *name) {
     return (work / name).generic_string();
   };
@@ -222,6 +227,7 @@ std::string WriteConfig(const fs::path &work, bool stream_pool = true) {
        "    next_pool_id: \"568.0\"\n"
     << (stream_pool ? "    stream_pool_id: \"565.0\"\n" : "")
     << "    metadata_log_path: \"" << p("cfs_namespace_log") << "\"\n";
+  if (separate_meta) f << "    meta_pool_id: \"512.0\"\n";
   return yaml;
 }
 
@@ -607,6 +613,222 @@ void CutVerifyPhase(clio::cte::hash_fs::Client *cfs) {
   std::cout << "  " << undone << " cut(s) undone" << std::endl;
 }
 
+/** What removes the name in a power-loss cycle. */
+const std::vector<std::string> kPowerKinds = {"unlink", "open", "rename",
+                                              "rmdir"};
+/** Environment variable telling a power phase its kind. */
+constexpr const char *kPowerKindEnv = "HFS_POWER_KIND";
+
+/**
+ * Child: remove one name, with no fsync afterwards, and give the purge time
+ * to run (#1657). The file is the last thing fsynced: what is stored about it
+ * after that fsync (the size in its record) is not committed either, so only
+ * the purge's own order protects it.
+ */
+void PowerWritePhase(clio::cte::hash_fs::Client *cfs) {
+  const std::string kind = ctp::SystemInfo::Getenv(kPowerKindEnv);
+  MkdirTask(cfs, "/pw");
+  MkdirTask(cfs, "/pw/dir");
+  WriteFile(cfs, "clio::/pw/src", Pattern(kSmallBytes, 40), true);
+  WriteFile(cfs, "clio::/pw/victim", Pattern(kSmallBytes, 30), true);
+  if (kind == "unlink") {
+    REQUIRE(cfs->RemovePath("clio::/pw/victim") == 0);
+  } else if (kind == "open") {
+    // Unlinked while open: the last close starts the purge.
+    int fd = cfs->OpenFd("clio::/pw/victim", O_RDWR, 0);
+    REQUIRE(fd >= 0);
+    REQUIRE(cfs->RemovePath("clio::/pw/victim") == 0);
+    REQUIRE(cfs->CloseFd(fd) == 0);
+  } else if (kind == "rename") {
+    REQUIRE(cfs->RenamePath("clio::/pw/src", "clio::/pw/victim") == 0);
+  } else {
+    auto rm = cfs->AsyncRmdir("/pw/dir");
+    rm.Wait();
+    REQUIRE(rm->GetReturnCode() == 0);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+}
+
+/**
+ * Whether a path names a file with exactly these contents.
+ * @param cfs filesystem client
+ * @param path clio:: path
+ * @param want expected contents
+ * @param exists set to whether the path names anything
+ */
+bool Holds(clio::cte::hash_fs::Client *cfs, const std::string &path,
+           const std::vector<char> &want, bool *exists) {
+  if (SizeOf(cfs, path, exists) != want.size() || !*exists) return false;
+  int fd = cfs->OpenFd(path, O_RDONLY, 0);
+  if (fd < 0) return false;
+  std::vector<char> back(want.size(), 0);
+  const FsSsize n = cfs->PreadFd(fd, back.data(), back.size(), 0);
+  (void)cfs->CloseFd(fd);
+  return n == static_cast<FsSsize>(want.size()) && back == want;
+}
+
+/** Child: a removal the power loss undid left the file as it was fsynced; a
+ *  name is never back on an emptied inode. */
+void PowerVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  const std::string kind = ctp::SystemInfo::Getenv(kPowerKindEnv);
+  const std::string victim = "clio::/pw/victim";
+  bool exists = false;
+  const bool as_synced = Holds(cfs, victim, Pattern(kSmallBytes, 30), &exists);
+  bool good = as_synced;
+  if (kind == "unlink" || kind == "open") {
+    good = as_synced || !exists;
+  } else if (kind == "rename") {
+    // It happened, or it did not and both files are as they were.
+    bool src = false;
+    const bool src_there =
+        Holds(cfs, "clio::/pw/src", Pattern(kSmallBytes, 40), &src);
+    const bool moved = Holds(cfs, victim, Pattern(kSmallBytes, 40), &exists);
+    good = (as_synced && src_there) || (moved && !src);
+  } else {
+    // A directory that is back can be used.
+    bool dir = false;
+    std::vector<std::string> names;
+    (void)SizeOf(cfs, "clio::/pw/dir", &dir);
+    if (dir) good = good && cfs->ReaddirPath("clio::/pw/dir", &names) == 0;
+  }
+  bool there = false;
+  const clio::run::u64 size = SizeOf(cfs, victim, &there);
+  std::cout << (good ? "POWER-OK " : "POWER-BAD ") << kind << ": victim "
+            << (there ? "there" : "gone") << ", size " << size << std::endl;
+  REQUIRE(good);
+}
+
+/** Child: leave an orphan record that lists a file whose name is there, as a
+ *  power loss does when it keeps the record and undoes the unlink: they are
+ *  committed by different nodes. */
+void OrphanWritePhase(clio::cte::hash_fs::Client *cfs) {
+  MkdirTask(cfs, "/pw");
+  WriteFile(cfs, "clio::/pw/keep", Pattern(kSmallBytes, 60), true);
+  auto file = cfs->AsyncGetattr("/pw/keep");
+  auto dir = cfs->AsyncGetattr("/pw");
+  file.Wait();
+  dir.Wait();
+  REQUIRE(file->ino_ != 0);
+  REQUIRE(dir->ino_ != 0);
+  std::string rec;
+  clio::cte::hash_fs::EncodeOrphans(
+      {{file->ino_, {{dir->ino_, "keep"}}}}, &rec);
+  clio::cte::core::Client chain(clio::run::PoolId(568, 0));
+  auto tag = chain.AsyncGetOrCreateTag("_clio_hfs_sys");
+  tag.Wait();
+  REQUIRE(tag->GetReturnCode() == 0);
+  clio::cte::core::Context ctx;
+  ctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
+  ctx.min_persistence_level_ = 1;
+  auto put = chain.AsyncPutBlob(tag->tag_id_, "orphans.0", 0, rec.size(),
+                                rec.data(), -1.0f, ctx);
+  put.Wait();
+  REQUIRE(put->GetReturnCode() == 0);
+  auto sync = chain.AsyncSyncTag(tag->tag_id_,
+                                 clio::run::PoolQuery::Broadcast());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Child: the file the orphan record listed is intact, with one link. */
+void OrphanVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  CheckFile(cfs, "clio::/pw/keep", Pattern(kSmallBytes, 60));
+  auto st = cfs->AsyncGetattr("/pw/keep");
+  st.Wait();
+  REQUIRE(st->nlink_ == 1);
+}
+
+/** Child: give a file that has its name the record of an unlinked open file,
+ *  listed nowhere: a power loss undid the unlink, and the orphan record missed
+ *  it (an earlier build's has no names; a full held list drops some). */
+void NamelessWritePhase(clio::cte::hash_fs::Client *cfs) {
+  MkdirTask(cfs, "/pw");
+  WriteFile(cfs, "clio::/pw/keep", Pattern(kSmallBytes, 60), true);
+  auto file = cfs->AsyncGetattr("/pw/keep");
+  file.Wait();
+  REQUIRE(file->ino_ != 0);
+  clio::cte::hash_fs::Inode ino;
+  ino.tag_id_ = clio::cte::hash_fs::FsUnpack(file->ino_);
+  ino.nlink_ = 0;
+  ino.orphan_ = true;
+  ino.atime_ = ino.mtime_ = ino.ctime_ = file->mtime_;
+  clio::cte::core::Client chain(clio::run::PoolId(568, 0));
+  auto set = chain.AsyncTagSetXattr(
+      ino.tag_id_, "~i",
+      clio::cte::hash_fs::EncodeInodeRecord(ino, kSmallBytes, 0, false), 0,
+      clio::run::PoolQuery::Local());
+  set.Wait();
+  REQUIRE(set->GetReturnCode() == 0);
+  auto sync = chain.AsyncSyncTag(ino.tag_id_,
+                                 clio::run::PoolQuery::Broadcast());
+  sync.Wait();
+  REQUIRE(sync->GetReturnCode() == 0);
+}
+
+/** Child: opening and closing that file does not destroy it. */
+void NamelessVerifyPhase(clio::cte::hash_fs::Client *cfs) {
+  int fd = cfs->OpenFd("clio::/pw/keep", O_RDONLY, 0);
+  REQUIRE(fd >= 0);
+  REQUIRE(cfs->CloseFd(fd) == 0);  // the last close drops an orphan
+  OrphanVerifyPhase(cfs);
+}
+
+/** The phases a power-loss cycle runs before and after the kill. */
+struct PowerPhases {
+  const char *write_ = "power_write";
+  const char *verify_ = "power_verify";
+};
+
+/**
+ * Driver: remove names, SIGKILL the runtime and restart it as after a power
+ * loss: a new boot id, so only committed WAL records are kept (#1657).
+ * @param separate_meta see WriteConfig
+ * @param control CLIO_TEST_NO_PURGE_COMMIT for the daemon ("": none)
+ * @param log set to the verify phase's output
+ * @param phases what to run before and after the kill
+ * @return the verify phase's exit code
+ */
+int RunPowerCycle(bool separate_meta, const std::string &control,
+                  std::string *log, const PowerPhases &phases = {}) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  const std::string conf = WriteConfig(work, true, separate_meta);
+  ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf, 1);
+  ctp::SystemInfo::Setenv("CLIO_STORAGE_ROOT", work.generic_string(), 1);
+  ctp::SystemInfo::Setenv("CLIO_WAIT_SERVER", "30", 1);
+  ctp::SystemInfo::Setenv("CLIO_BIND_ADDR", "127.0.0.1", 1);
+  if (!control.empty()) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_NO_PURGE_COMMIT", control, 1);
+  }
+  int rc = -1;
+  for (const bool recover : {false, true}) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID",
+                            recover ? "after-power-loss" : "before-power-loss",
+                            1);
+    ctp::SystemInfo::Setenv(
+        "CLIO_TEST_SERVER_LOG",
+        (work / (recover ? "recovered.log" : "first.log")).string(), 1);
+    clio::run::test::RuntimeServer server;
+    REQUIRE(server.Start(kPort, "127.0.0.1", false, false, recover));
+    REQUIRE(server.WaitForReady());
+    rc = RunPhase(recover ? phases.verify_ : phases.write_, work);
+    server.Kill();
+    if (!recover) REQUIRE(rc == 0);
+  }
+  std::ifstream in(work /
+                   (std::string("phase_") + phases.verify_ + ".log"));
+  log->assign(std::istreambuf_iterator<char>(in),
+              std::istreambuf_iterator<char>());
+  for (const char *v : {"CLIO_TEST_SERVER_LOG", "CLIO_TEST_BOOT_ID",
+                        "CLIO_TEST_NO_PURGE_COMMIT"}) {
+    ctp::SystemInfo::Unsetenv(v);
+  }
+  fs::remove_all(work);
+  return rc;
+}
+
 /**
  * Driver: start a fresh runtime, write, stop it, restart it with recovery,
  * verify, stop.
@@ -750,6 +972,18 @@ TEST_CASE("cfs persistent config: phase body (runs in a child process)",
     ListedWritePhase(cfs);
   } else if (phase == "listed_verify") {
     ListedVerifyPhase(cfs);
+  } else if (phase == "power_write") {
+    PowerWritePhase(cfs);
+  } else if (phase == "power_verify") {
+    PowerVerifyPhase(cfs);
+  } else if (phase == "orphan_write") {
+    OrphanWritePhase(cfs);
+  } else if (phase == "orphan_verify") {
+    OrphanVerifyPhase(cfs);
+  } else if (phase == "nameless_write") {
+    NamelessWritePhase(cfs);
+  } else if (phase == "nameless_verify") {
+    NamelessVerifyPhase(cfs);
   } else if (phase == "evict_verify") {
     CheckEvictTree(cfs);
   } else {
@@ -956,6 +1190,49 @@ TEST_CASE("cfs persistent config: a cut and grown file after a runtime crash",
 TEST_CASE("cfs persistent config: a cut and grown file after a reboot",
           "[cfs][persist][cut]") {
   RunCutCycle(/*reboot=*/true);
+}
+
+TEST_CASE("hash_fs power loss: a removed name is not back on an emptied file",
+          "[cfs][persist][power]") {
+  for (const std::string &kind : kPowerKinds) {
+    for (const bool separate_meta : {true, false}) {
+      INFO("kind " << kind << ", separate metadata " << separate_meta);
+      ctp::SystemInfo::Setenv(kPowerKindEnv, kind, 1);
+      std::string log;
+      REQUIRE(RunPowerCycle(separate_meta, "", &log) == 0);
+    }
+  }
+}
+
+TEST_CASE("hash_fs power loss: a listed orphan that has a name is kept",
+          "[cfs][persist][power]") {
+  const PowerPhases orphan{"orphan_write", "orphan_verify"};
+  std::string log;
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "", &log, orphan) == 0);
+  // The control purges what the record lists without asking.
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "2", &log, orphan) != 0);
+}
+
+TEST_CASE("hash_fs power loss: an orphan with no known names is kept",
+          "[cfs][persist][power]") {
+  const PowerPhases nameless{"nameless_write", "nameless_verify"};
+  std::string log;
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "", &log, nameless) == 0);
+  // The control drops it at its next close.
+  REQUIRE(RunPowerCycle(/*separate_meta=*/true, "2", &log, nameless) != 0);
+}
+
+TEST_CASE("hash_fs power loss: the check fails when purges do not wait",
+          "[cfs][persist][power]") {
+  // The control (#1657): purges run ahead of the commit of the change that
+  // removed the name, however it was removed. (A directory has no data.)
+  for (const char *kind : {"unlink", "open", "rename"}) {
+    INFO("control must break: " << kind);
+    ctp::SystemInfo::Setenv(kPowerKindEnv, kind, 1);
+    std::string log;
+    REQUIRE(RunPowerCycle(/*separate_meta=*/true, "1", &log) != 0);
+    REQUIRE(log.find("POWER-BAD") != std::string::npos);
+  }
 }
 
 TEST_CASE("hash_fs home cache: evicted blocks and inodes reload and survive a crash",

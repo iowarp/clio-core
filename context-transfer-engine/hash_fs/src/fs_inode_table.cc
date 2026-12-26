@@ -2151,6 +2151,13 @@ int Runtime::InsertRowLocked(TableBlockSlot &slot, const FsReq &req,
   return 0;
 }
 
+/** Whether a row operation is a probe that must tell "no such name" from "no
+ *  block" (kNoTableBlock). */
+static bool IsCarefulProbe(clio::run::u32 op, const Runtime::FsReq &req) {
+  constexpr clio::run::u32 kCareful = kRmProbe | kRmFailBusy;
+  return op == kTableRemove && (req.flags_ & kCareful) == kCareful;
+}
+
 int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
                              FsResp &resp) {
   const clio::run::u32 f = req.flags_;
@@ -2161,6 +2168,7 @@ int Runtime::RemoveRowLocked(TableBlockSlot &slot, const FsReq &req,
   InodeRow &e = it->second;
   const bool mine = req.id_ != 0 && e.id_ == req.id_;
   if ((f & kRmProbe) != 0) {
+    if ((f & kRmFailBusy) != 0 && mine && e.state_ != kRowLive) return EBUSY;
     return (e.state_ == kRowLive && (req.id_ == 0 || mine)) ? 0 : ENOENT;
   }
   TableDelta dl;
@@ -2413,6 +2421,7 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
   CLIO_CO_AWAIT(LoadBlock(req.dir_id_, req.block_, slot, rc));
   ev::Span(ev::kFsRowLoad, ev_l0, ev::Now());
   if (rc != 0) {
+    if (rc == ENOENT && IsCarefulProbe(op, req)) rc = kNoTableBlock;
     resp.rc_ = static_cast<clio::run::u32>(rc);
     CLIO_CO_RETURN;
   }
@@ -3419,6 +3428,7 @@ clio::run::TaskResume Runtime::TableOp(clio::run::u32 op, FsReq req,
     int rc = 0;
     CLIO_CO_AWAIT(WalkToBlock(req.dir_id_, KeyOf(req.leaf_), slot, rc));
     if (rc != 0) {
+      if (rc == ENOENT && IsCarefulProbe(op, req)) rc = kNoTableBlock;
       resp = FsResp();
       resp.rc_ = static_cast<clio::run::u32>(rc);
       resp.unsure_ = sent_before ? 1 : 0;

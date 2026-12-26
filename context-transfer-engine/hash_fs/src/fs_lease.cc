@@ -333,7 +333,8 @@ bool Runtime::AcksAfterRevokes(clio::run::u32 method,
       return op != kTableFetch && op != kShardInodeStat &&
              op != kTableBgImage && op != kTableBgFlush &&
              op != kShardRenew && op != kShardRenewTick &&
-             op != kShardPurgeDrain && op != kShardSysTags;
+             op != kShardPurgeDrain && op != kShardPurgeHeld &&
+             op != kShardSysTags;
     }
     default:
       return true;

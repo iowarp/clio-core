@@ -426,7 +426,8 @@ bool Runtime::ShardOpChanges(clio::run::u32 op, const std::string &enc) {
     case kShardInodePush:
     case kShardRenew:
     case kShardTrust:
-    case kShardPurgeDrain:  // waits quietly instead (AwaitVolume)
+    case kShardPurgeDrain:  // these wait quietly instead (AwaitVolume)
+    case kShardPurgeHeld:
       return false;
     case kShardInodeOpen:
       return !DecodeReq(enc, &req) || OpensForChange(req.flags_);
@@ -512,7 +513,8 @@ clio::run::TaskResume Runtime::AwaitVolume(
   } else if (TaskChanges(method, task)) {
     err = EHOSTDOWN;
   } else if (method == Method::kShardOp &&
-             task.template Cast<ShardOpTask>()->op_ == kShardPurgeDrain) {
+             (task.template Cast<ShardOpTask>()->op_ == kShardPurgeDrain ||
+              task.template Cast<ShardOpTask>()->op_ == kShardPurgeHeld)) {
     err = EHOSTDOWN;  // nothing is deleted yet
     CLIO_CO_RETURN;
   }
