@@ -2566,7 +2566,7 @@ def _fsync_after_return(ctx, v, path, healed, limit=10):
 
 
 _FSYNC_LATER = """
-import os, sys, time
+import os, sys, threading, time
 base, done, count, size = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:])
 fds = []
 for k in range(count):
@@ -2575,16 +2575,20 @@ for k in range(count):
 open(done + '.ready', 'w').close()
 while not os.path.exists(done + '.go'):
   time.sleep(0.01)
-t0 = time.time()
+t0, lines = time.time(), []
+def sync(k):  # each on its own: one that waits must not hold up the next
+  time.sleep(0.1 * k)
+  at, rc = time.time(), 0
+  try:
+    os.fsync(fds[k])
+  except OSError as e:
+    rc = e.errno
+  lines.append(f'{k} {rc} {at - t0:.2f} {time.time() - at:.2f}')
+threads = [threading.Thread(target=sync, args=(k,)) for k in range(count)]
+for t in threads: t.start()
+for t in threads: t.join()
 with open(done + '.part', 'w') as out:
-  for k, fd in enumerate(fds):
-    at, rc = time.time(), 0
-    try:
-      os.fsync(fd)
-    except OSError as e:
-      rc = e.errno
-    print(k, rc, round(at - t0, 2), round(time.time() - at, 2), file=out)
-    time.sleep(max(0, 0.15 - (time.time() - at)))
+  print(*lines, sep=chr(10), file=out)
 os.rename(done + '.part', done + '.end')
 """
 
@@ -2620,7 +2624,8 @@ def t_fsync_right_after_return(ctx):
          for k, rc, at, took in (x.split() for x in lines)]
   failed = [(k, rc, at) for k, rc, at, _ in got if rc != 0]
   ctx.note(f'{len(got)} fsyncs, {len(failed)} failed; the longest took '
-           f'{max(g[3] for g in got)} s, the last started after {got[-1][2]} s')
+           f'{max(g[3] for g in got)} s, the last started after '
+           f'{max(g[2] for g in got)} s')
   _take_down(ctx, v)
   time.sleep(45)  # declared dead; its stand-in serves these files
   bad = []
