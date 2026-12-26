@@ -1180,6 +1180,15 @@ class IpcManager {
    */
   static double ReturnWaitSec();
   /**
+   * Whether a death verdict of this node is about to be decided (#1764): a
+   * peer it holds dead answers on the control channel again, or has rejoined
+   * and not sent a message yet. The verdict is then withdrawn (it never died)
+   * or confirmed (another process came back); until then fsync cannot know
+   * whether unsynced bytes were lost.
+   * @return false when no peer is held dead, or none of them answers
+   */
+  bool DeathVerdictOpen();
+  /**
    * Whether waiting longer for the votes about a silent node is pointless:
    * they allow a stand-in, or have had time to arrive and do not. Declaring
    * it dead before would fail requests that a stand-in answers a moment

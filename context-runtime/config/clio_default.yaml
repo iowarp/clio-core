@@ -155,6 +155,9 @@ runtime:
   #                            operations wait for a dead peer that other nodes
   #                            hear again, before this node has noticed its
   #                            return. 0 fails them at once.
+  #                            Whatever the setting above: how long an fsync
+  #                            waits for nodes that still hold a returned node
+  #                            dead, before it reports EIO (#1764).
   learning_rate: 0.2                   # SGD learning rate for task load prediction model
   # conf_dir: /tmp/clio_$USER          # default: the per-user runtime directory (same
                                        # as the memfd links). Learned task-stat models are

@@ -2565,6 +2565,81 @@ def _fsync_after_return(ctx, v, path, healed, limit=10):
   ctx.check(r['rc'] == 0, f'second fsync of {path}: {r}')
 
 
+_FSYNC_LATER = """
+import os, sys, threading, time
+base, done, count, size = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:])
+fds = []
+for k in range(count):
+  fds.append(os.open(f'{base}_{k}', os.O_CREAT | os.O_RDWR, 0o644))
+  os.write(fds[-1], bytes([65 + k % 26]) * size)
+open(done + '.ready', 'w').close()
+while not os.path.exists(done + '.go'):
+  time.sleep(0.01)
+t0, lines = time.time(), []
+def sync(k):  # each on its own: one that waits must not hold up the next
+  time.sleep(0.1 * k)
+  at, rc = time.time(), 0
+  try:
+    os.fsync(fds[k])
+  except OSError as e:
+    rc = e.errno
+  lines.append(f'{k} {rc} {at - t0:.2f} {time.time() - at:.2f}')
+threads = [threading.Thread(target=sync, args=(k,)) for k in range(count)]
+for t in threads: t.start()
+for t in threads: t.join()
+with open(done + '.part', 'w') as out:
+  print(*lines, sep=chr(10), file=out)
+os.rename(done + '.part', done + '.end')
+"""
+
+
+@test('fsync_right_after_return', 'fault', min_nodes=3, redeploy_after=True,
+      timeout=1200, needs_replication=True)
+def t_fsync_right_after_return(ctx):
+  """#1764: a node with open files and unsynced writes is cut off from all
+  others, which hold it dead as it holds them, and the link comes back. No
+  node went down and nothing is lost, so every fsync from then on succeeds,
+  the first one included, and the bytes are there when that node is gone."""
+  n, count, size = len(ctx.hosts), 40, 256 * 1024
+  v = n - 1
+  vh, base = ctx.hosts[v], ctx.p('later')
+  done = f'{ctx.cl.local_root}/fsync_later'
+  ctx.ok(v, 'sh', cmd=f'rm -f {done}.*')
+  ctx.ok(v, 'sh', cmd=f"cat > {done}.py << 'END'\n{_FSYNC_LATER}END")
+  ctx.ok(v, 'sh', cmd=f'setsid nohup python3 {done}.py '
+                      f'{base} {done} {count} {size} > {done}.log 2>&1 '
+                      f'< /dev/null &')
+  _sh_until(ctx, v, f'ls {done}.ready', 'the writes')
+  mark = _log_size(ctx, vh)
+
+  def held_both_ways():
+    for i in range(n - 1):
+      ctx.check(_await_log(ctx, vh, rf'Node {i} \(.*marked as DEAD', mark, 120),
+                f'node{v} never held node{i} dead: nothing was tested')
+
+  _cut_off_and_heal(ctx, v, list(range(n - 1)), held_both_ways)
+  ctx.ok(v, 'sh', cmd=f'touch {done}.go')
+  lines = _sh_until(ctx, v, f'cat {done}.end', 'the fsyncs', 300).splitlines()
+  got = [(int(k), int(rc), float(at), float(took))
+         for k, rc, at, took in (x.split() for x in lines)]
+  failed = [(k, rc, at) for k, rc, at, _ in got if rc != 0]
+  ctx.note(f'{len(got)} fsyncs, {len(failed)} failed; the longest took '
+           f'{max(g[3] for g in got)} s, the last started after '
+           f'{max(g[2] for g in got)} s')
+  _take_down(ctx, v)
+  time.sleep(45)  # declared dead; its stand-in serves these files
+  bad = []
+  for k in range(count):
+    r = _sh_until(ctx, 0, f"sh -c 'stat -c %s {base}_{k}; tr -d "
+                  f"{chr(65 + k % 26)} < {base}_{k} | wc -c'", 'reading')
+    if r.split() != [str(size), '0']:
+      bad.append(f'{base}_{k}: size and wrong bytes {r.split()}')
+  _bring_back(ctx, v)
+  ctx.check(not bad, f'contents after the fsyncs: {bad}')
+  ctx.check(len(got) == count and not failed,
+            f'fsyncs that failed (file, errno, s after the return): {failed}')
+
+
 def _pages_read(ctx, i, handle, pages, seed):
   """Read an open file page by page, not from the kernel's cache.
   @return per page 'data' (as written), 'zeros', 'wrong' or the error"""
