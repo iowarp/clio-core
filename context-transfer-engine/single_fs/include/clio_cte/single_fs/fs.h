@@ -543,6 +543,7 @@ class Fs {
    * @return 0 or an errno, having changed nothing in memory
    */
   int CommitPiece(const Chunk &c, bool frees);
+  /**
    * Store every changed item, advance W and delete the chunks it covers.
    * Caller holds dmu_ and not jmu_, which is taken only while the items are
    * captured and the records up to them become durable.
