@@ -64,6 +64,11 @@ constexpr std::chrono::seconds kPeerStorePause{2};
 /** Longest wait for another task's comparison of the same blob. */
 constexpr std::chrono::seconds kAwayCompareWait{30};
 constexpr double kAwayPollUs = 1000.0;
+/** With every holder up: how often a comparison without a result is repeated,
+ *  and the pause before. More doesn't help if the copy can't be read, or has
+ *  no room here. */
+constexpr int kAwayRetries = 3;
+constexpr double kAwayRetryUs = 50000.0;
 
 /** @return milliseconds on the steady clock */
 clio::run::u64 SteadyMillis() {
@@ -410,6 +415,7 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
   }
   const std::string key = BlobKey(tag, name);
   const auto t0 = std::chrono::steady_clock::now();
+  int retries = kAwayRetries;
   for (;;) {
     const clio::run::u64 seq = ForgetAfterRejoin();
     CLIO_CO_AWAIT(ReconcilePrimaryWithRemote(tag, name, healed));
@@ -422,14 +428,12 @@ clio::run::TaskResume Runtime::BeforeOwnerChange(TagId tag, std::string name,
     bool missing = false;
     CLIO_CO_AWAIT(MissingHere(tag, name, &missing));
     if (!missing || settled) CLIO_CO_RETURN;  // here, or known to be nowhere
-    // With every holder up it can only be that an answer got lost, or was
-    // forgotten because a node came back in between: ask again.
-    const bool again = busy || !HolderAway(container_id_) ||
-                       seq != CLIO_IPC->RejoinNoticeSeq();
-    if (!again || std::chrono::steady_clock::now() - t0 >= kAwayCompareWait) {
-      break;
-    }
-    CLIO_CO_AWAIT(clio::run::yield(kAwayPollUs));
+    // An answer may be forgotten because a node came back in between, by this
+    // task or by another one.
+    const bool open = busy || seq != CLIO_IPC->RejoinNoticeSeq();
+    if (!open && (HolderAway(container_id_) || retries-- == 0)) break;
+    if (std::chrono::steady_clock::now() - t0 >= kAwayCompareWait) break;
+    CLIO_CO_AWAIT(clio::run::yield(open ? kAwayPollUs : kAwayRetryUs));
   }
   ok = false;
   if (LogAwayNow(&away_logged_ms_)) {
