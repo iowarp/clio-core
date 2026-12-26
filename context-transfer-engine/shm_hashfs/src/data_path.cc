@@ -163,6 +163,9 @@ int DataPath::ReadViaTask(u64 id, u64 off, size_t size, char *dst) {
   if (rc == 0) std::memcpy(dst, buf.ptr_, got);
   ipc->ReleaseScratchBuffer(buf, done);
   if (rc == 0) return 0;
+#ifdef ESTALE
+  if (rc == ESTALE) return ESTALE;  // the file was deleted (#1795)
+#endif
   return rc == EHOSTDOWN ? EHOSTDOWN : EIO;
 }
 
