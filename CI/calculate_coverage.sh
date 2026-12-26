@@ -378,7 +378,7 @@ if [ "$DO_CTEST" = true ]; then
         # Generate CTest dashboard script for CDash submission
         cat > "${BUILD_DIR}/cdash_coverage.cmake" << EOFCMAKE
 set(CTEST_SITE "${SITE_NAME}")
-set(CTEST_BUILD_NAME "coverage")
+set(CTEST_BUILD_NAME "${CDASH_BUILD_NAME_PREFIX:-}coverage")
 set(CTEST_SOURCE_DIRECTORY "${REPO_ROOT}")
 set(CTEST_BINARY_DIRECTORY "${BUILD_DIR}")
 set(CTEST_DROP_METHOD "https")

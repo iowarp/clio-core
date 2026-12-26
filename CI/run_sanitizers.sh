@@ -270,7 +270,9 @@ run_sanitizer_mode() {
     # --- Generate CTest dashboard script ---
     local DASHBOARD_SCRIPT="${BUILD_DIR}/cdash_${MODE}.cmake"
     local EFFECTIVE_SITE="${SITE_NAME:-local}"
-    local CDASH_BUILD_NAME="${MODE}"
+    local CDASH_BUILD_NAME="${CDASH_BUILD_NAME_PREFIX:-}${CDASH_BRANCH_NAME:+${CDASH_BRANCH_NAME}/}${MODE}"
+    CDASH_BUILD_NAME=${CDASH_BUILD_NAME//\\/\\\\}
+    CDASH_BUILD_NAME=${CDASH_BUILD_NAME//\"/\\\"}
 
     print_info "Generating CTest dashboard script: ${DASHBOARD_SCRIPT}"
 
