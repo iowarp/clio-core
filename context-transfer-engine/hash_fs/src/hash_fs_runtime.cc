@@ -759,6 +759,20 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Log a create that fails with EIO, which no caller can tell from any other.
+ * @param path what was to be created
+ * @param step the step that failed
+ * @param at the container that step was sent to
+ * @param rc its error; anything but EIO is not logged
+ */
+static void LogCreateEio(const std::string &path, const char *step,
+                         clio::run::u32 at, clio::run::u32 rc) {
+  if (rc != EIO) return;
+  HLOG(kWarning, "filesystem: creating {} fails with EIO: {} (container {})",
+       path, step, at);
+}
+
 clio::run::TaskResume Runtime::CreateEntryOnce(
     FsReq r, clio::run::u32 type, clio::run::u32 mode,
     const std::string &symlink, clio::run::u32 flags, FsResp &er,
@@ -809,6 +823,8 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
     CLIO_CO_AWAIT(MintIdReady(mint_home, id, mrc));
     ev::Span(ev::kFsCrMint, ev_m0, ev::Now());
     if (mrc != 0) {
+      LogCreateEio(path, "no id", container_id_,
+                   static_cast<clio::run::u32>(mrc));
       er.rc_ = static_cast<clio::run::u32>(mrc);
       CLIO_CO_RETURN;
     }
@@ -850,6 +866,8 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
         CLIO_CO_RETURN;  // created, opened and named
       }
       if (copy) EndCreatorCopy(ci.id_, nullptr, asked_ms);
+      LogCreateEio(path, "create, open and name in one",
+                   InodeOwner(ci.id_), er.rc_);
       // Not ours (the name went to another inode) or failed: the home took
       // the inode back already.
       if (opened != nullptr) *opened = FsResp();
@@ -875,6 +893,8 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
   if (!stored && crc == 0) CLIO_CO_AWAIT(CreateInodeRecord(ino, crc));
   ev::Span(ev::kFsCrInode, ev_i0, ev::Now());
   if (crc != 0) {
+    LogCreateEio(path, "storing the inode", InodeOwner(FsPack(id)),
+                 static_cast<clio::run::u32>(crc));
     er.rc_ = static_cast<clio::run::u32>(crc);
     CLIO_CO_RETURN;
   }
@@ -886,6 +906,7 @@ clio::run::TaskResume Runtime::CreateEntryOnce(
   const unsigned long long ev_r0 = ev_file ? ev::Now() : 0;
   CLIO_CO_AWAIT(TableOp(kTableInsert, r, er));
   ev::Span(ev::kFsCrRow, ev_r0, ev::Now());
+  LogCreateEio(path, "adding the name", InodeOwner(FsPack(id)), er.rc_);
   if (maybe_named) er.unsure_ = 1;
   // A row that may be on disk, or was found there when the insert was sent
   // again, keeps its inode: a leak at worst, never a name without a file.
