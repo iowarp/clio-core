@@ -1967,10 +1967,12 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
     CLIO_CO_AWAIT(p);
     // As for reads: an owner lost with the put in flight is replaced by its
     // stand-in once declared dead; the put (same bytes, same place) is
-    // idempotent, so send it again there.
+    // idempotent, so send it again there. An owner that refuses it, as one
+    // that has just come back and does not reach the others yet, changed
+    // nothing: ask again as well.
     for (int attempt = 0;
          attempt < kPageReadRetries &&
-         clio::cte::core::IsNodeLostRc(p->GetReturnCode());
+         clio::cte::core::IsBlobOwnerAwayRc(p->GetReturnCode());
          ++attempt) {
       CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
       p = cte_.AsyncPutBlob(tag, name, page_off, to_write, src + *done,
