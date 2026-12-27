@@ -28,6 +28,7 @@ add_clio_module_client(
     src/hash_fs_client.cc
     src/fs_lease_holder.cc
     src/fs_stat_cache.cc
+    src/fs_write_buffer.cc
 )
 
 # The filesystem chimod is an interface over the CTE core — link its client

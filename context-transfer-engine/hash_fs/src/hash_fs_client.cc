@@ -6,6 +6,7 @@
 #include <clio_cte/core/known_failures.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/hash_fs/fs_stat_cache.h>
+#include <clio_cte/hash_fs/fs_write_buffer.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/stream/stream_client.h>
 
@@ -294,6 +295,7 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   } else if ((flags & O_TRUNC) != 0) {
     note = std::make_unique<ChangeNote>(this, path, /*names=*/false);
   }
+  if ((flags & O_TRUNC) != 0) FlushAllHeld();  // the file isn't known yet
   const clio::run::u64 daemon =
       (flags & O_CREAT) != 0 ? note->LeaseDaemon() : 0;
   const clio::run::u32 lease_ms = daemon != 0 ? kMaxDaemonLeaseMs : 0;
@@ -343,6 +345,7 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
 FsSsize Client::ReadFd(int fd, void *buf, size_t count) {
   OpenFile of;
   if (!LookupFd(fd, &of)) return -1;
+  FlushHeld(of.tag);
   const FsSsize n =
       Read(of.handle, of.path, of.off, buf, count, of.DataTag());
   if (n > 0) AdvanceFd(fd, static_cast<clio::run::u64>(n));
@@ -354,7 +357,9 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
   if (!LookupFd(fd, &of)) return -1;
   clio::run::u64 off = of.off;
   if ((of.flags & O_APPEND) != 0 && count > 0) {
-    const int rc = ReserveAppend(of, count, &off);
+    // The home orders appends: it must know what this process wrote.
+    int rc = FlushHeld(of.tag);
+    if (rc == 0) rc = ReserveAppend(of, count, &off);
     if (rc != 0) {
       errno = rc;
       return -1;
@@ -362,8 +367,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
   }
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
   NoteWrite(fd, of);
-  const FsSsize n = Write(of.handle, of.path, off, buf, count,
-                          IsSyncFd(of.flags), of.DataTag());
+  const FsSsize n = WriteOrHold(of, off, buf, count);
   if (n > 0) SetFdOffset(fd, off + static_cast<clio::run::u64>(n));
   return n;
 }
@@ -371,6 +375,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
 FsSsize Client::PreadFd(int fd, void *buf, size_t count, FsOff offset) {
   OpenFile of;
   if (!LookupFd(fd, &of)) return -1;
+  FlushHeld(of.tag);
   return Read(of.handle, of.path, static_cast<clio::run::u64>(offset), buf,
               count, of.DataTag());
 }
@@ -380,8 +385,50 @@ FsSsize Client::PwriteFd(int fd, const void *buf, size_t count, FsOff offset) {
   if (!LookupFd(fd, &of)) return -1;
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
   NoteWrite(fd, of);
-  return Write(of.handle, of.path, static_cast<clio::run::u64>(offset), buf,
-               count, IsSyncFd(of.flags), of.DataTag());
+  return WriteOrHold(of, static_cast<clio::run::u64>(offset), buf, count);
+}
+
+FsSsize Client::WriteOrHold(const OpenFile &of, clio::run::u64 off,
+                            const void *buf, size_t count) {
+  int rc = 0;
+  if (held_ != nullptr && !of.tag.IsNull() && count > 0 &&
+      count <= WriteBuffer::kMaxWrite && !of.multi_writer &&
+      !of.direct_writes && (of.flags & O_APPEND) == 0 && !IsSyncFd(of.flags)) {
+    rc = held_->Write(PackTag(of.tag), of.handle, off,
+                      static_cast<const char *>(buf), count);
+    if (rc == 0) return static_cast<FsSsize>(count);
+  } else {
+    rc = FlushHeld(of.tag);  // what was written before this goes first
+  }
+  if (rc != 0) {
+    errno = rc;
+    return -1;
+  }
+  return Write(of.handle, of.path, off, buf, count, IsSyncFd(of.flags),
+               of.DataTag());
+}
+
+int Client::WriteHeld(clio::run::u64 id, clio::run::u64 handle,
+                      clio::run::u64 off, const char *buf, size_t count) {
+  UnsyncedNote(FsUnpack(id));  // before the bytes can reach a node that dies
+  while (count > 0) {
+    const FsSsize n = Write(handle, std::string(), off, buf, count,
+                            /*sync=*/false, id);
+    if (n < 0) return errno;
+    if (n == 0) return EIO;
+    off += static_cast<clio::run::u64>(n);
+    buf += n;
+    count -= static_cast<size_t>(n);
+  }
+  return 0;
+}
+
+int Client::FlushHeld(const clio::cte::core::TagId &tag) {
+  return held_ == nullptr || tag.IsNull() ? 0 : held_->Flush(PackTag(tag));
+}
+
+void Client::FlushAllHeld() {
+  if (held_ != nullptr) held_->FlushAll();
 }
 
 /**
@@ -474,6 +521,7 @@ FsOff Client::SizeFd(int fd) {
   if (!LookupFd(fd, &of)) {
     return -1;
   }
+  FlushHeld(of.tag);
   clio::run::u64 size = 0;
   const int src = OpenFileSize(this, of, &size);
   if (src != 0) {
@@ -1041,6 +1089,12 @@ int Client::SyncMetaDurable() {
 int Client::FtruncateFd(int fd, FsOff length) {
   OpenFile of;
   if (!LookupFd(fd, &of)) return -1;
+  // The truncate orders after our writes; emptying needs none of them.
+  const int held = FlushHeld(of.tag);
+  if (held != 0 && length != 0) {
+    errno = held;
+    return -1;
+  }
   auto t = AsyncTruncate(of.path, static_cast<clio::run::u64>(length),
                          of.tag.IsNull() ? 0 : PackTag(of.tag));
   t.Wait();
@@ -1068,6 +1122,7 @@ int Client::TruncatePath(const std::string &raw_path, FsOff length) {
     errno = EIO;
     return -1;
   }
+  FlushAllHeld();  // it may name a file with held writes
   ChangeNote note(this, StripClioPrefix(raw_path), /*names=*/false);
   auto t = AsyncTruncate(StripClioPrefix(raw_path),
                          static_cast<clio::run::u64>(length));
@@ -1204,6 +1259,20 @@ int WaitNsTask(FutureT &t) {
 
 int Client::StatPathInfo(const std::string &raw_path,
                          clio::cte::fs::FsStat *out) {
+  const clio::run::u64 before = held_ != nullptr ? held_->Flushes() : 0;
+  const int rc = StatPathOnce(raw_path, out);
+  if (rc != 0 || held_ == nullptr || (out->st_mode & 0170000u) != clio::cte::fs::kFsModeReg) {
+    return rc;
+  }
+  // Writes this process held when the size was asked for: ask again.
+  if (held_->FlushInode(out->st_ino) || held_->Flushes() != before) {
+    return StatPathOnce(raw_path, out);
+  }
+  return 0;
+}
+
+int Client::StatPathOnce(const std::string &raw_path,
+                         clio::cte::fs::FsStat *out) {
   *out = clio::cte::fs::FsStat();
   if (!EnsureInit()) {
     errno = EIO;
@@ -1238,6 +1307,7 @@ int Client::StatPathInfo(const std::string &raw_path,
 
 int Client::StatTag(const clio::cte::core::TagId &tag,
                     clio::cte::fs::FsStat *out) {
+  FlushHeld(tag);
   StatItem item;
   int rc = 0;
   if (stat_cache_ != nullptr) {
@@ -1303,14 +1373,21 @@ void Client::MountStarted(std::function<void()> drop_pages) {
   stat_cache_ = std::make_shared<StatCache>(
       this, [this](clio::run::u64 id) { return KeepSize(id); },
       std::move(drop_pages));
+  held_ = std::make_shared<WriteBuffer>(
+      [this](clio::run::u64 id, clio::run::u64 handle, clio::run::u64 off,
+             const char *buf, size_t count) {
+        return WriteHeld(id, handle, off, buf, count);
+      },
+      [](clio::run::u64 id, int err) { NoteLostWrites(FsUnpack(id), err); });
 }
 
 void Client::MountStopped() {
+  FlushAllHeld();
   if (stat_cache_ != nullptr) stat_cache_->Stop();
 }
 
 bool Client::KeepSize(clio::run::u64 id) {
-  if (HasUnpublished(id)) return false;
+  if (HasUnpublished(id) || (held_ != nullptr && held_->Has(id))) return false;
   std::lock_guard<std::mutex> g(fd_mu_);
   return std::none_of(fds_.begin(), fds_.end(), [id](const auto &kv) {
     return kv.second.written && kv.second.DataTag() == id;
@@ -1451,6 +1528,7 @@ int Client::ChmodPath(const std::string &path, uint32_t mode) {
     errno = EIO;
     return -1;
   }
+  FlushAllHeld();  // writes made before this must not touch its times
   ChangeNote note(this, path, /*names=*/false);
   NS_FAST_PATH(FsChmod(path, mode & 07777u))
   auto t = AsyncChmod(path, mode & 07777u);
@@ -1463,6 +1541,7 @@ int Client::UtimensPath(const std::string &path, int64_t atime_ns,
     errno = EIO;
     return -1;
   }
+  FlushAllHeld();  // writes made before this must not touch its times
   ChangeNote note(this, path, /*names=*/false);
   const bool set_a = atime_ns != clio::cte::fs::kFsTimeOmit;
   const bool set_m = mtime_ns != clio::cte::fs::kFsTimeOmit;
@@ -1602,6 +1681,7 @@ clio::cte::fs::FsSsize Client::ReadResidentFd(int fd, void *buf, size_t count,
     of = it->second;
   }
   if (of.tag.IsNull()) return -1;
+  if (held_ != nullptr && held_->Has(PackTag(of.tag))) return -1;
   // Page by page from this node's shm cache segment; any page it does not
   // hold whole refuses the read (no fill, no zeros).
   char *dst = static_cast<char *>(buf);
@@ -1633,6 +1713,7 @@ int Client::CloseFd(int fd) {
     of = it->second;
     fds_.erase(it);
   }
+  FlushHeld(of.tag);  // a failure is noted, and reported below (CloseLoss)
   auto t = AsyncClose(of.handle);
   t.Wait();
   // A writer's close reports a flush of the file's bytes known to have
@@ -1706,6 +1787,11 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
     }
   }
   h.direct_io = others && clio::cte::fs::ProcessSpansNodes(pid);
+  if (h.direct_io) {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    auto it = fds_.find(fd);
+    if (it != fds_.end()) it->second.direct_writes = true;
+  }
   return h;
 }
 

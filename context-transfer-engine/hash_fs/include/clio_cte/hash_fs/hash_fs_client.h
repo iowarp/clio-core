@@ -79,7 +79,8 @@ static constexpr size_t kCfsBlkSize = 1024 * 1024;
 /** Synthetic device id -- same for every clio:: file. */
 static constexpr dev_t kClioStDev = static_cast<dev_t>(0xC110);
 
-class StatCache;  // fs_stat_cache.h
+class StatCache;    // fs_stat_cache.h
+class WriteBuffer;  // fs_write_buffer.h
 
 /** One inode as Getattr reported it. */
 struct StatItem {
@@ -1161,15 +1162,32 @@ class Client : public clio::cte::core::Client,
   void NoteInode(const clio::cte::core::TagId &tag);
 
   /**
-   * Hand the file's home whatever this process buffered of the file. hash_fs
-   * buffers nothing; a module with a client-side data path overrides it.
+   * Hand the file's home whatever this process buffered of the file: here,
+   * small writes of a mount. A module with a client-side data path overrides
+   * it.
    * @param of the open file
    * @return 0 or a positive errno
    */
-  virtual int PublishWrites(const OpenFile &of) {
-    (void)of;
-    return 0;
-  }
+  virtual int PublishWrites(const OpenFile &of) { return FlushHeld(of.tag); }
+
+  /**
+   * write(2) at an offset: small writes of a mount are held to be joined with
+   * the next ones (WriteBuffer), all others are one task each.
+   * @param of the open file
+   * @return bytes taken, or -1 with errno
+   */
+  FsSsize WriteOrHold(const OpenFile &of, clio::run::u64 off, const void *buf,
+                      size_t count);
+  /** Write bytes the WriteBuffer held. @return 0 or a positive errno */
+  int WriteHeld(clio::run::u64 id, clio::run::u64 handle, clio::run::u64 off,
+                const char *buf, size_t count);
+  /** Write what is held of a file. @return 0 or a positive errno, which every
+   *          later fsync and close of the file reports as well */
+  int FlushHeld(const clio::cte::core::TagId &tag);
+  /** Write what is held of any file. */
+  void FlushAllHeld();
+  /** StatPathInfo without regard to held writes. */
+  int StatPathOnce(const std::string &raw_path, clio::cte::fs::FsStat *out);
 
   /**
    * Record that acknowledged writes of a file failed for good: every fsync and
@@ -1447,6 +1465,9 @@ class Client : public clio::cte::core::Client,
   int next_fd_ = kCfsFdBase;
   /** Set by MountStarted only; a copy of a client has none. */
   std::shared_ptr<StatCache> stat_cache_;
+  /** Small writes of a mount, set by MountStarted only: an intercepted
+   *  program may exit without closing its files. */
+  std::shared_ptr<WriteBuffer> held_;
 #endif
 };
 
