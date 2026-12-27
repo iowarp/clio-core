@@ -1510,6 +1510,19 @@ void HoleResize(sfs::Fs &f, HoleFile *h, u64 size) {
   std::fill(h->model.begin() + size, h->model.end(), 0);
 }
 
+/**
+ * Check how many reads were answered without the store. Only a mount that is
+ * known to be the only one answers any, and only Linux has that lock.
+ * @param f the filesystem
+ * @param want the count on Linux
+ */
+void CheckUnwrittenReads(const sfs::Fs &f, u64 want) {
+#ifndef __linux__
+  want = 0;
+#endif
+  CHK(f.UnwrittenReads() == want);
+}
+
 /** Short reads at and past the end of a file that is all hole. */
 void HoleEofReads(sfs::Fs &f) {
   const u64 ino = Make(f, sfs::kRootIno, "eof", sfs::kTypeFile);
@@ -1520,16 +1533,16 @@ void HoleEofReads(sfs::Fs &f) {
   CHK(std::all_of(b.begin(), b.begin() + 10000, [](char c) { return !c; }));
   CHK(b[10000] == 'x');
   CHK(f.Read(ino, 9999, 100, b.data()) == 1);
-  CHK(f.UnwrittenReads() == before + 2);
+  CheckUnwrittenReads(f, before + 2);
   CHK(f.Read(ino, 10000, 100, b.data()) == 0);
   CHK(f.Read(ino, 99999, 1, b.data()) == 0);
   // One written byte: only its own block goes to the store.
   CHK(f.Write(ino, 5000, "Z", 1) == 1);
   CHK(f.Read(ino, 4096, 1, b.data()) == 1 && b[0] == 0);
   CHK(f.Read(ino, 0, 5001, b.data()) == 5001 && b[5000] == 'Z');
-  CHK(f.UnwrittenReads() == before + 2);
+  CheckUnwrittenReads(f, before + 2);
   CHK(f.Read(ino, 0, 4096, b.data()) == 4096 && b[0] == 0);
-  CHK(f.UnwrittenReads() == before + 3);
+  CheckUnwrittenReads(f, before + 3);
   CHK(f.Unlink(sfs::kRootIno, "eof") == 0);
 }
 
@@ -1559,7 +1572,9 @@ void PhaseHoles() {
     }
     fprintf(stderr, "holes: %llu reads answered without the store\n",
             static_cast<unsigned long long>(f.UnwrittenReads()));
+#ifdef __linux__
     CHK(f.UnwrittenReads() > 100);
+#endif
     // A second daemon would write behind this one's back: refused.
     sfs::Fs other(Opts());
 #ifdef __linux__
