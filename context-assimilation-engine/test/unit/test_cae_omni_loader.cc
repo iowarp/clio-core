@@ -587,6 +587,21 @@ TEST_CASE("ApplyLocalCopies - every problem is reported, nothing changes",
   REQUIRE_FALSE(ApplyLocalCopies({{0, d.Path().string(), ""}}, &ctxs).empty());
 }
 
+#ifdef __linux__
+TEST_CASE("ApplyLocalCopies - a copy that cannot be read is reported",
+          "[cae][omni][local_copy][error]") {
+  // A regular file that opens but fails with EIO on the first read (address 0
+  // is never mapped). Unlike a chmod 000 file, it also fails for root.
+  const std::string unreadable = "/proc/self/mem";
+  std::vector<AssimilationCtx> ctxs(1);
+  ctxs[0].src = "https://h/a";
+  ctxs[0].format = "binary";
+  REQUIRE(ApplyLocalCopies({{0, unreadable, std::string(64, 'a')}}, &ctxs) ==
+          "transfer 1: cannot read local_copy " + unreadable);
+  REQUIRE(ctxs[0].src == "https://h/a");
+}
+#endif  // __linux__
+
 TEST_CASE("ExecuteRunSteps - a step index past the transfers fails",
           "[cae][omni][run][error]") {
   std::vector<AssimilationCtx> ctxs(1);
