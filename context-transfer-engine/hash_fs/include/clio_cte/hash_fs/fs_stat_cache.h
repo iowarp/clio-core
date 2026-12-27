@@ -97,13 +97,31 @@ class StatCache {
   /** @return whether `path` is known to have no extended attributes */
   bool NoXattrs(const std::string &path);
 
+  /** What a read or a change under way is checked against before what it
+   *  brought is kept. */
+  struct Begun {
+    u64 own = 0;          ///< own_seq_ when it was sent
+    u64 at_ms = 0;        ///< when it was sent
+  };
+  /** Note the start of a read or a change. */
+  Begun Begin();
   /**
    * This process changed what `path` names: call when the change is done.
+   * @param b Begin() from before the change was sent
    * @param path a full path
    * @param name_changed the name itself was made, removed or moved (its
    *        directory's attributes changed too)
+   * @param grants the leases the change was granted, with its directory's
+   *        attributes after it; all zero: none
+   * @param file the inode the name leads to now; null: none, or not known
    */
-  void OwnPath(const std::string &path, bool name_changed);
+  void OwnPath(const Begun &b, const std::string &path, bool name_changed,
+               const LeaseGrants &grants, const Item *file);
+  /** This process starts writing inode `id`: its size is not kept until it
+   *  closes the file. */
+  void OwnWrite(u64 id);
+  /** @return the daemon id to ask leases for */
+  u64 DaemonId() const { return holder_.Id(); }
   /** This process changed the attributes of inode `id`. */
   void OwnInode(u64 id);
 
@@ -128,11 +146,6 @@ class StatCache {
     u64 revoke = 0;       ///< sequence of the last revoke
     u64 revoke_ms = 0;    ///< when it came; older than a lease: void
   };
-  /** What a read under way is checked against before it is kept. */
-  struct Begun {
-    u64 own = 0;          ///< own_seq_ when it was sent
-    u64 at_ms = 0;        ///< when it was sent
-  };
   static constexpr size_t kBuckets = 4096;
   static constexpr size_t kMaxItems = 1u << 18;
 
@@ -140,8 +153,6 @@ class StatCache {
   static std::string Key(u64 dir, const std::string &name);
   /** @return the components of a path; false if it has "." or ".." */
   static bool Split(const std::string &path, std::vector<std::string> *out);
-  /** Note the start of a read. */
-  Begun Begin();
   /** Whether something changed the bucket's items after `b` / `seq`. */
   bool ChangedLocked(const Mark &m, const Begun &b, u64 seq) const;
   /** A live cached name; false on a miss. */
@@ -158,6 +169,12 @@ class StatCache {
   void TrimLocked();
   /** Drop everything (mu_ held). */
   void DropAllLocked(Mark now);
+  /** Keep what a change of ours brought (OwnPath; mu_ held).
+   *  @param key names_ key of the name changed
+   *  @param dir its directory */
+  void KeepGrantsLocked(const Begun &b, const std::string &key,
+                        const std::string &name, u64 dir,
+                        const LeaseGrants &g, const Item *file, bool sized);
   /** Drop an inode's attributes changed by this process (mu_ held). */
   void OwnInodeLocked(u64 id);
   /** The packed id of the root directory; 0 with an errno in *rc. */

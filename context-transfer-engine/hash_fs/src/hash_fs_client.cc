@@ -291,15 +291,18 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   } else if ((flags & O_TRUNC) != 0 || (flags & O_ACCMODE) != O_RDONLY) {
     note = std::make_unique<ChangeNote>(this, path, /*names=*/false);
   }
+  const clio::run::u64 daemon =
+      (flags & O_CREAT) != 0 ? note->LeaseDaemon() : 0;
+  const clio::run::u32 lease_ms = daemon != 0 ? kMaxDaemonLeaseMs : 0;
   auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
-                     static_cast<clio::run::u32>(mode));
+                     static_cast<clio::run::u32>(mode), daemon, lease_ms);
   t.Wait();
   if ((flags & O_CREAT) != 0 && t->GetReturnCode() == ENOENT) {
     // A `clio::` path mirrors a host path whose directories exist on the
     // host but not (yet) in clio-fs: create the missing parents, then retry.
     MakeParents(path);
     t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
-                  static_cast<clio::run::u32>(mode));
+                  static_cast<clio::run::u32>(mode), daemon, lease_ms);
     t.Wait();
   }
   const clio::run::u32 rc = t->GetReturnCode();
@@ -336,6 +339,8 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     of.loss_seen = LossSample(of.tag);
   }
   of.multi_writer = t->multi_writer_ != 0;
+  // Only a create is granted leases, and its attributes are then current.
+  if (daemon != 0 && t->created_ != 0) note->SetFile(*t);
   fds_[fd] = of;
   return fd;
 }
@@ -361,6 +366,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
     }
   }
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
+  NoteWrite(fd, of);
   const FsSsize n = Write(of.handle, of.path, off, buf, count,
                           IsSyncFd(of.flags), of.DataTag());
   if (n > 0) SetFdOffset(fd, off + static_cast<clio::run::u64>(n));
@@ -378,6 +384,7 @@ FsSsize Client::PwriteFd(int fd, const void *buf, size_t count, FsOff offset) {
   OpenFile of;
   if (!LookupFd(fd, &of)) return -1;
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
+  NoteWrite(fd, of);
   return Write(of.handle, of.path, static_cast<clio::run::u64>(offset), buf,
                count, IsSyncFd(of.flags), of.DataTag());
 }
@@ -1069,8 +1076,11 @@ int Client::RemovePath(const std::string &raw_path) {
     return -1;
   }
   ChangeNote note(this, StripClioPrefix(raw_path), /*names=*/true);
-  auto t = AsyncUnlink(StripClioPrefix(raw_path));
+  const clio::run::u64 daemon = note.LeaseDaemon();
+  auto t = AsyncUnlink(StripClioPrefix(raw_path), daemon,
+                       daemon != 0 ? kMaxDaemonLeaseMs : 0);
   t.Wait();
+  if (t->GetReturnCode() == 0) note.SetGrants(t->grants_.str());
   if (t->GetReturnCode() != 0) {
     errno = TaskErrno(t->GetReturnCode());
     return -1;
@@ -1177,17 +1187,6 @@ int WaitNsTask(FutureT &t) {
   return -1;
 }
 
-/** S_IF* type plus permission bits of a Getattr reply. */
-template <typename TaskT>
-uint32_t GetattrMode(const TaskT &t) {
-  const uint32_t type = t.is_symlink_ ? clio::cte::fs::kFsModeLnk
-                        : (t.is_dir_ ? clio::cte::fs::kFsModeDir
-                                     : clio::cte::fs::kFsModeReg);
-  uint32_t perm = t.is_symlink_ ? 0777u : (t.is_dir_ ? 0755u : 0644u);
-  if (t.mode_ != 0xFFFFFFFFu) perm = t.mode_ & 07777u;
-  return type | perm;
-}
-
 }  // namespace
 
 int Client::StatPathInfo(const std::string &raw_path,
@@ -1229,24 +1228,45 @@ int Client::StatTag(const clio::cte::core::TagId &tag,
   return rc == 0 ? 0 : -1;
 }
 
-void Client::FillItem(const GetattrTask &t, StatItem *out) {
-  out->id = t.ino_;
-  out->is_dir = t.is_dir_ != 0;
-  out->is_symlink = t.is_symlink_ != 0;
-  out->has_xattr = t.has_xattr_ != 0;
+void Client::FillItem(const NodeAttr &a, StatItem *out) {
+  out->id = a.ino;
+  out->is_dir = a.is_dir;
+  out->is_symlink = a.is_symlink;
+  out->has_xattr = a.has_xattr;
+  const clio::run::u32 type = a.is_symlink ? clio::cte::fs::kFsModeLnk
+                              : a.is_dir   ? clio::cte::fs::kFsModeDir
+                                           : clio::cte::fs::kFsModeReg;
+  const clio::run::u32 perm = a.is_symlink ? 0777u : a.is_dir ? 0755u : 0644u;
   clio::cte::fs::FsStat &st = out->st;
   st.st_dev = kClioStDev;
-  st.st_ino = t.ino_;
-  st.st_mode = GetattrMode(t);
-  st.st_nlink = t.nlink_ != 0 ? t.nlink_ : (t.is_dir_ ? 2 : 1);
-  st.st_uid = t.uid_ != 0xFFFFFFFFu ? t.uid_ : CTP_SYSTEM_INFO->uid_;
-  st.st_gid = t.gid_ != 0xFFFFFFFFu ? t.gid_ : CTP_SYSTEM_INFO->gid_;
-  st.st_size = static_cast<int64_t>(t.size_);
+  st.st_ino = a.ino;
+  st.st_mode = type | (a.mode != 0xFFFFFFFFu ? a.mode & 07777u : perm);
+  st.st_nlink = a.nlink != 0 ? a.nlink : (a.is_dir ? 2 : 1);
+  st.st_uid = a.uid != 0xFFFFFFFFu ? a.uid : CTP_SYSTEM_INFO->uid_;
+  st.st_gid = a.gid != 0xFFFFFFFFu ? a.gid : CTP_SYSTEM_INFO->gid_;
+  st.st_size = static_cast<int64_t>(a.size);
   st.st_blksize = kCfsBlkSize;
-  st.st_blocks = static_cast<int64_t>((t.size_ + 511) / 512);
-  st.st_atime_ns = static_cast<int64_t>(t.atime_);
-  st.st_mtime_ns = static_cast<int64_t>(t.mtime_);
-  st.st_ctime_ns = static_cast<int64_t>(t.ctime_);
+  st.st_blocks = static_cast<int64_t>((a.size + 511) / 512);
+  st.st_atime_ns = static_cast<int64_t>(a.atime);
+  st.st_mtime_ns = static_cast<int64_t>(a.mtime);
+  st.st_ctime_ns = static_cast<int64_t>(a.ctime);
+}
+
+void Client::FillItem(const GetattrTask &t, StatItem *out) {
+  NodeAttr a;
+  a.is_dir = t.is_dir_ != 0;
+  a.is_symlink = t.is_symlink_ != 0;
+  a.has_xattr = t.has_xattr_ != 0;
+  a.ino = t.ino_;
+  a.size = t.size_;
+  a.atime = t.atime_;
+  a.mtime = t.mtime_;
+  a.ctime = t.ctime_;
+  a.uid = t.uid_;
+  a.gid = t.gid_;
+  a.mode = t.mode_;
+  a.nlink = t.nlink_;
+  FillItem(a, out);
 }
 
 int Client::ErrnoOf(clio::run::u32 rc) { return TaskErrno(rc); }
@@ -1266,13 +1286,57 @@ bool Client::KeepSize(clio::run::u64 id) {
   if (HasUnpublished(id)) return false;
   std::lock_guard<std::mutex> g(fd_mu_);
   return std::none_of(fds_.begin(), fds_.end(), [id](const auto &kv) {
-    return kv.second.DataTag() == id &&
-           (kv.second.flags & O_ACCMODE) != O_RDONLY;
+    return kv.second.written && kv.second.DataTag() == id;
   });
 }
 
+Client::ChangeNote::ChangeNote(Client *c, std::string path, bool names)
+    : c_(c), path_(std::move(path)), names_(names) {
+  if (c_->stat_cache_ == nullptr) return;
+  const StatCache::Begun b = c_->stat_cache_->Begin();
+  begun_own_ = b.own;
+  begun_ms_ = b.at_ms;
+}
+
 Client::ChangeNote::~ChangeNote() {
-  if (c_->stat_cache_ != nullptr) c_->stat_cache_->OwnPath(path_, names_);
+  if (c_->stat_cache_ == nullptr) return;
+  c_->stat_cache_->OwnPath({begun_own_, begun_ms_}, path_, names_, grants_,
+                           file_.id != 0 ? &file_ : nullptr);
+}
+
+clio::run::u64 Client::ChangeNote::LeaseDaemon() const {
+  return c_->stat_cache_ != nullptr ? c_->stat_cache_->DaemonId() : 0;
+}
+
+void Client::ChangeNote::SetGrants(const std::string &grants) {
+  if (!DecodeLeaseGrants(grants, &grants_)) grants_ = LeaseGrants();
+}
+
+void Client::ChangeNote::SetFile(const OpenTask &t) {
+  if (t.has_attr_ == 0) return;  // not a regular file
+  SetGrants(t.grants_.str());
+  NodeAttr a;
+  a.has_xattr = grants_.file_has_xattr_ != 0;
+  a.ino = t.ino_;
+  a.size = t.size_;
+  a.atime = t.atime_;
+  a.mtime = t.mtime_;
+  a.ctime = t.ctime_;
+  a.uid = t.uid_;
+  a.gid = t.gid_;
+  a.mode = t.attr_mode_;
+  a.nlink = t.nlink_;
+  FillItem(a, &file_);
+}
+
+void Client::NoteWrite(int fd, const OpenFile &of) {
+  if (stat_cache_ == nullptr || of.written || of.tag.IsNull()) return;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    auto it = fds_.find(fd);
+    if (it != fds_.end()) it->second.written = true;
+  }
+  stat_cache_->OwnWrite(FsPack(of.tag));
 }
 
 void Client::NoteInode(const clio::cte::core::TagId &tag) {

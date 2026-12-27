@@ -154,6 +154,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
       return -1;
     }
   }
+  NoteWrite(fd, of);
   const FsSsize n = WriteAt(of, id, buf, count, off);
   if (n > 0) RaiseKnownSize(fd, off + static_cast<u64>(n));
   if (n > 0) {
@@ -179,6 +180,7 @@ FsSsize Client::PwriteFd(int fd, const void *buf, size_t count,
   const int k = IdOf(fd, &of, &id);
   if (k < 0) return -1;
   if (k == 0) return hfs::Client::PwriteFd(fd, buf, count, offset);
+  NoteWrite(fd, of);
   const FsSsize n = WriteAt(of, id, buf, count, static_cast<u64>(offset));
   if (n > 0) RaiseKnownSize(fd, static_cast<u64>(offset) + static_cast<u64>(n));
   return n;

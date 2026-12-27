@@ -1014,6 +1014,8 @@ class Client : public clio::cte::core::Client,
     clio::run::u64 loss_seen = 0;
     /** The home saw writers of the file on several nodes (at open). */
     bool multi_writer = false;
+    /** This descriptor has written: the file's size is not kept (KeepSize). */
+    bool written = false;
 
     /** @return the tag for a data task: the task then runs on this node's
      *  container and outlives the home that issued the handle; 0 = none */
@@ -1120,7 +1122,7 @@ class Client : public clio::cte::core::Client,
   }
 
   /** @return whether the size of inode `id` may be kept in the StatCache:
-   *          this process is not writing it */
+   *          no descriptor open in this process has written it */
   bool KeepSize(clio::run::u64 id);
 
   /** Reports a change this process made to the StatCache when it goes out of
@@ -1128,9 +1130,14 @@ class Client : public clio::cte::core::Client,
   class ChangeNote {
    public:
     /** @param names whether the name itself changes, not just its inode */
-    ChangeNote(Client *c, std::string path, bool names)
-        : c_(c), path_(std::move(path)), names_(names) {}
+    ChangeNote(Client *c, std::string path, bool names);
     ~ChangeNote();
+    /** @return the daemon to ask leases for with the change (0: none) */
+    clio::run::u64 LeaseDaemon() const;
+    /** Take the leases the change was granted (EncodeLeaseGrants). */
+    void SetGrants(const std::string &grants);
+    /** Take the file a create opened. */
+    void SetFile(const OpenTask &t);
     ChangeNote(const ChangeNote &) = delete;
     ChangeNote &operator=(const ChangeNote &) = delete;
 
@@ -1138,7 +1145,13 @@ class Client : public clio::cte::core::Client,
     Client *c_;
     std::string path_;
     bool names_;
+    clio::run::u64 begun_own_ = 0, begun_ms_ = 0;  ///< StatCache::Begun
+    LeaseGrants grants_;
+    StatItem file_;  ///< id 0: none
   };
+  /** The first write through a descriptor: report it to the StatCache.
+   *  @param of the caller's copy of the descriptor */
+  void NoteWrite(int fd, const OpenFile &of);
   /** Report a change of an inode's attributes to the StatCache. */
   void NoteInode(const clio::cte::core::TagId &tag);
   /** Stat an open file by its inode (its name may have moved or gone);
@@ -1354,11 +1367,21 @@ class Client : public clio::cte::core::Client,
   /** Give the leases up. */
   void MountStopped() override;
 
+  /** An inode's attributes as a task reports them (GetattrTask's fields of
+   *  the same names). */
+  struct NodeAttr {
+    bool is_dir = false, is_symlink = false, has_xattr = true;
+    clio::run::u64 ino = 0, size = 0, atime = 0, mtime = 0, ctime = 0;
+    clio::run::u32 uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu, mode = 0xFFFFFFFFu;
+    clio::run::u32 nlink = 1;
+  };
   /**
-   * What a Getattr reply says of an inode that exists.
-   * @param t the completed task
+   * Turn a task's attributes into what a stat reports.
+   * @param a the attributes
    * @param out receives the attributes, the id and the type
    */
+  static void FillItem(const NodeAttr &a, StatItem *out);
+  /** Likewise, from a Getattr that found its inode. */
   static void FillItem(const GetattrTask &t, StatItem *out);
   /** @return the errno a task's return code stands for */
   static int ErrnoOf(clio::run::u32 rc);

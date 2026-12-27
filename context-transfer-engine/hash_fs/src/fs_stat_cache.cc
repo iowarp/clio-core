@@ -278,11 +278,21 @@ void StatCache::OwnInode(u64 id) {
   OwnInodeLocked(id);
 }
 
-void StatCache::OwnPath(const std::string &path, bool name_changed) {
+void StatCache::OwnWrite(u64 id) {
+  std::unique_lock<std::shared_mutex> g(mu_);
+  attr_marks_[std::hash<u64>()(id) % kBuckets].own = ++own_seq_;
+  auto it = attrs_.find(id);
+  if (it != attrs_.end()) it->second.sized = false;
+}
+
+void StatCache::OwnPath(const Begun &b, const std::string &path,
+                        bool name_changed, const LeaseGrants &grants,
+                        const Item *file) {
+  // Asked before mu_ is taken: it takes the client's descriptor lock.
+  const bool sized = file != nullptr && keep_(file->id);
   std::vector<std::string> parts;
   const bool plain = Split(path, &parts) && !parts.empty();
   std::unique_lock<std::shared_mutex> g(mu_);
-  ++own_seq_;
   u64 dir = 0, id = root_id_;
   std::string key;
   bool known = plain && id != 0;
@@ -295,14 +305,68 @@ void StatCache::OwnPath(const std::string &path, bool name_changed) {
   }
   if (!known) {
     // Which inodes changed is not known here: keep nothing read before now.
-    DropAllLocked({own_seq_, 0, 0});
+    DropAllLocked({++own_seq_, 0, 0});
     return;
   }
+  // What the grants cover is kept only if nothing else changed it since the
+  // change was sent: judged by the marks from before this change's own.
+  const auto unchanged = [&](const Mark &m) {
+    return !ChangedLocked(m, b, grants.seq_);
+  };
+  const bool all_ok = unchanged(all_mark_);
+  LeaseGrants keep = grants;
+  if (!all_ok || !unchanged(attr_marks_[std::hash<u64>()(dir) % kBuckets])) {
+    keep.dir_ms_ = 0;
+  }
+  Mark &nm = name_marks_[std::hash<std::string>()(key) % kBuckets];
+  if (!all_ok || !unchanged(nm)) keep.name_ms_ = 0;
+  if (!all_ok || file == nullptr ||
+      !unchanged(attr_marks_[std::hash<u64>()(file->id) % kBuckets])) {
+    keep.attr_ms_ = 0;
+  }
+  ++own_seq_;
   if (id != 0) OwnInodeLocked(id);
   if (!name_changed) return;
   OwnInodeLocked(dir);
-  name_marks_[std::hash<std::string>()(key) % kBuckets].own = own_seq_;
+  nm.own = own_seq_;
   names_.erase(key);
+  KeepGrantsLocked(b, key, parts.back(), dir, keep, file, sized);
+}
+
+void StatCache::KeepGrantsLocked(const Begun &b, const std::string &key,
+                                 const std::string &name, u64 dir,
+                                 const LeaseGrants &g, const Item *file,
+                                 bool sized) {
+  TrimLocked();
+  if (file != nullptr && file->id != 0) {
+    if (g.name_ms_ != 0) {
+      names_[key] = Name{name, file->id, file->is_dir, file->is_symlink,
+                         b.at_ms + g.name_ms_};
+    }
+    if (g.attr_ms_ != 0) {
+      Attr a{*file, sized, b.at_ms + g.attr_ms_};
+      a.item.has_xattr = g.file_has_xattr_ != 0;
+      attrs_[file->id] = a;
+    }
+  }
+  if (g.dir_ms_ == 0 || g.dir_ino_ != dir) return;
+  Client::NodeAttr d;
+  d.is_dir = true;
+  d.ino = g.dir_ino_;
+  d.size = g.dir_size_;
+  d.atime = g.dir_atime_;
+  d.mtime = g.dir_mtime_;
+  d.ctime = g.dir_ctime_;
+  d.uid = g.dir_uid_;
+  d.gid = g.dir_gid_;
+  d.mode = g.dir_mode_;
+  d.nlink = g.dir_nlink_;
+  d.has_xattr = g.dir_has_xattr_ != 0;
+  Attr a;
+  Client::FillItem(d, &a.item);
+  a.sized = true;
+  a.until_ms = b.at_ms + g.dir_ms_;
+  attrs_[dir] = a;
 }
 
 void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
