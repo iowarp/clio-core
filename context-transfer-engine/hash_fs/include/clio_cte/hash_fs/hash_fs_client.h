@@ -1022,6 +1022,9 @@ class Client : public clio::cte::core::Client,
     clio::run::u64 loss_seen = 0;
     /** The home saw writers of the file on several nodes (at open). */
     bool multi_writer = false;
+    /** Its writes go to the page owners at once, not to a buffer of this
+     *  node (shm_hashfs: a file that several nodes write). */
+    bool direct_writes = false;
     /** This descriptor has written: the file's size is not kept (KeepSize). */
     bool written = false;
 

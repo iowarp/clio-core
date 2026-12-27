@@ -136,6 +136,15 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
   return done != 0 ? 0 : rc;
 }
 
+int DataPath::WriteDirect(u64 id, u64 off, const char *data, size_t size,
+                          u64 *n) {
+  *n = 0;
+  if (size == 0) return 0;
+  const int rc = WriteViaTask(id, off, size, data);
+  if (rc == 0) *n = size;
+  return rc;
+}
+
 int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
   std::memset(dst, 0, size);
   const core::TagId tag = hfs::FsUnpack(id);

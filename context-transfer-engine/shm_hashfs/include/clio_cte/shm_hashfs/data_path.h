@@ -111,6 +111,21 @@ class DataPath {
   int Read(u64 id, u64 off, size_t size, char *dst);
 
   /**
+   * Write through the hash_fs task: the bytes are at the page owners, and the
+   * home knows the size, when it returns. For a file that several nodes write.
+   * Its ranks share pages, and the one that is ahead of the others shares with
+   * nobody: buffered, it runs away from them (3-7x) and fills the segment they
+   * all need.
+   * @param id file
+   * @param off file offset
+   * @param data source bytes
+   * @param size byte count
+   * @param n receives the bytes written
+   * @return 0 or an errno
+   */
+  int WriteDirect(u64 id, u64 off, const char *data, size_t size, u64 *n);
+
+  /**
    * Land the file's buffered pages at their owners, then raise its size and
    * mtime at its home to what this process wrote. No-op when nothing is
    * unpublished. On failure the size stays unpublished: the next Publish

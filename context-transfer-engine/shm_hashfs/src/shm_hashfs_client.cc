@@ -68,8 +68,9 @@ FsSsize Client::WriteAt(const OpenFile &of, u64 id, const void *buf,
                         size_t count, u64 off) {
   u64 n = 0;
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
-  const int rc =
-      dp_.Write(id, off, static_cast<const char *>(buf), count, &n);
+  const char *src = static_cast<const char *>(buf);
+  const int rc = of.direct_writes ? dp_.WriteDirect(id, off, src, count, &n)
+                                  : dp_.Write(id, off, src, count, &n);
   if (rc != 0) {
     errno = rc;
     return -1;
@@ -249,6 +250,15 @@ int Client::StatPathInfo(const std::string &path,
   }
   if (id != 0) AdjustStat(id, out);
   return 0;
+}
+
+clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
+  const clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
+  if (!h.direct_io) return h;
+  std::lock_guard<std::mutex> g(fd_mu_);
+  auto it = fds_.find(fd);
+  if (it != fds_.end()) it->second.direct_writes = true;
+  return h;
 }
 
 int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
