@@ -278,7 +278,9 @@ int Client::PublishWrites(const OpenFile &of) {
   if (of.tag.IsNull()) return 0;
   // Negative: the pages landed but the size was not recorded. It stays
   // pending and the next publish sends it again (#1690).
-  return std::abs(dp_.Publish(hfs::FsPack(of.tag)));
+  const int rc = dp_.Publish(hfs::FsPack(of.tag));
+  if (rc > 0) NoteLostWrites(of.tag, rc);  // the pages themselves
+  return std::abs(rc);
 }
 
 int Client::FtruncateFd(int fd, FsOff length) {

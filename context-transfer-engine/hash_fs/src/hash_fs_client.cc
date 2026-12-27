@@ -229,6 +229,7 @@ struct Loss {
   clio::run::u64 seq = 0;  ///< process-wide order of the losses
   int err = 0;             ///< errno to report
   bool reported = false;   ///< some descriptor's fsync has returned it
+  bool lasting = false;    ///< reported by every sync until it is emptied
 };
 std::mutex g_loss_mu;
 std::unordered_map<clio::run::u64, Loss> g_loss;  ///< by packed tag
@@ -237,13 +238,17 @@ clio::run::u64 g_loss_seq = 0;                    ///< guarded by g_loss_mu
 /**
  * Record that acknowledged writes of a file were lost or could not be made
  * durable. Like the kernel's errseq: each descriptor open now reports it
- * once, and an fsync of what is written afterwards can succeed.
+ * once, and an fsync of what is written afterwards can succeed. A `lasting`
+ * one (a write that failed for good, #1722) every fsync and close reports,
+ * until the file is emptied; a later loss does not replace it.
  * @param tag the file's tag
  * @param err the errno to report
+ * @param lasting see above; false: writes that went with a lost node
  */
-void LossNote(const clio::cte::core::TagId &tag, int err) {
+void LossNote(const clio::cte::core::TagId &tag, int err, bool lasting) {
   std::lock_guard<std::mutex> g(g_loss_mu);
-  g_loss[PackTag(tag)] = Loss{++g_loss_seq, err, false};
+  Loss &loss = g_loss[PackTag(tag)];
+  if (!loss.lasting) loss = Loss{++g_loss_seq, err, false, lasting};
 }
 
 /** Forget a file's losses: it was emptied, nothing is left to have lost. */
@@ -276,7 +281,8 @@ int LossTake(const clio::cte::core::TagId &tag, clio::run::u64 *seen,
              bool report) {
   std::lock_guard<std::mutex> g(g_loss_mu);
   auto it = g_loss.find(PackTag(tag));
-  if (it == g_loss.end() || *seen >= it->second.seq) return 0;
+  if (it == g_loss.end()) return 0;
+  if (*seen >= it->second.seq && !it->second.lasting) return 0;
   *seen = it->second.seq;
   if (report) it->second.reported = true;
   return it->second.err;
@@ -478,6 +484,10 @@ FsOff Client::SizeFd(int fd) {
   return static_cast<FsOff>(size);
 }
 
+void Client::NoteLostWrites(const clio::cte::core::TagId &tag, int err) {
+  LossNote(tag, err, /*lasting=*/true);
+}
+
 int Client::SyncFd(int fd) {
   OpenFile of;
   if (!LookupFd(fd, &of)) {
@@ -489,9 +499,15 @@ int Client::SyncFd(int fd) {
   const int prc = PublishWrites(of);
   // Every write(2) is put on a persistent device (otherwise it stays on
   // whatever tier took it until the periodic flush, #1188).
-  const int src = -SyncDurable(of.tag, FsParentDir(of.path));
+  bool peer_lost = false;
+  const int src = -SyncDurable(of.tag, FsParentDir(of.path), &peer_lost);
   const int err = prc != 0 ? prc : src;
-  if (err != 0) LossNote(of.tag, err);  // for every other descriptor, too
+  // For every other descriptor, too. This sync used up the cache's report of
+  // a failed write, so that one is kept.
+  if (src != 0) {
+    LossNote(of.tag, src, !peer_lost && (src == ENOSPC || src == EIO));
+  }
+  if (prc != 0) LossNote(of.tag, prc, /*lasting=*/false);
   const int lost = LossTake(of.tag, &of.loss_seen, /*report=*/true);
   {
     std::lock_guard<std::mutex> g(fd_mu_);
@@ -1450,7 +1466,8 @@ int Client::CloseFd(int fd) {
     } else if (terr != 0) {
       LossNote(of.tag, terr == clio::cte::core::kDataAwayRc ? EHOSTDOWN
                        : clio::cte::core::PutRcIsNoSpace(terr) ? ENOSPC
-                                                               : EIO);
+                                                               : EIO,
+               /*lasting=*/terr != clio::cte::core::kDataAwayRc);
     }
     const int lost = LossTake(of.tag, &of.loss_seen, /*report=*/false);
     if (lost != 0) err = lost;

@@ -1079,8 +1079,9 @@ class Client : public clio::cte::core::Client,
   FsOff SizeFd(int fd) override;
   int CloseFd(int fd) override;
   /** fsync(2): publish what this process buffered (PublishWrites) and make
-   *  the file durable (SyncDurable). A lost write is reported once by every
-   *  descriptor that was open when it was lost, as Linux does. */
+   *  the file durable (SyncDurable). Writes lost with a node are reported once
+   *  by every descriptor that was open then, as Linux does; a write that failed
+   *  for good is reported until the file is emptied (#1722). */
   int SyncFd(int fd) override;
 
  protected:
@@ -1094,6 +1095,14 @@ class Client : public clio::cte::core::Client,
     (void)of;
     return 0;
   }
+
+  /**
+   * Record that acknowledged writes of a file failed for good: every fsync and
+   * close of it says so until it is emptied (#1722).
+   * @param tag the file's tag
+   * @param err the errno to report
+   */
+  static void NoteLostWrites(const clio::cte::core::TagId &tag, int err);
 
   /**
    * Where an O_APPEND write lands: `count` bytes reserved at the end of the
