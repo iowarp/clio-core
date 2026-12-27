@@ -206,7 +206,7 @@ TEST_CASE("cfs fsync flushes a file's pages to the persistent core",
   for (size_t i = 0; i < data.size(); ++i) {
     data[i] = static_cast<char>((i * 13 + 5) % 251);
   }
-  // The module makes no parents (GenericFs does, for clio:: paths).
+  // The module makes no parents (GenericFs::OpenFd does).
   const std::string bare = (work / "durable.bin").string();
   for (size_t pos = bare.find('/', 1); pos != std::string::npos;
        pos = bare.find('/', pos + 1)) {

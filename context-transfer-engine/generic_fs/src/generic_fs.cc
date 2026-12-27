@@ -198,13 +198,10 @@ int GenericFs::OpenFd(const std::string &raw_path, int flags, int mode) {
   if (f == nullptr) return -1;
   const std::string path = StripClioPrefix(raw_path);
   const int fd = f->OpenFd(path, flags, mode);
-  if (fd >= 0 || errno != ENOENT || (flags & O_CREAT) == 0 ||
-      !HasClioPrefix(raw_path)) {
-    return fd;
-  }
-  // A `clio::` path mirrors a host path whose directories need not exist in
-  // the filesystem yet. Any other path (a mount's) must not bring back a
-  // directory that was removed: its create fails.
+  if (fd >= 0 || errno != ENOENT || (flags & O_CREAT) == 0) return fd;
+  // An intercepted path mirrors a host path whose directories need not exist
+  // in the filesystem yet. The FUSE mount calls the module itself, not this:
+  // a create there must not bring back a directory that was removed.
   MakeParents(f, path);
   return f->OpenFd(path, flags, mode);
 }
