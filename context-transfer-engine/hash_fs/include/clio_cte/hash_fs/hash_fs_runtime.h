@@ -224,9 +224,11 @@ class Runtime : public clio::run::Container {
    * Unlink's work before the leases it grants its daemon (Unlink).
    * @param task the unlink
    * @param parent receives the parent directory's packed id (0: unknown)
+   * @param old_id receives the packed id of the file that had the name
    */
   clio::run::TaskResume UnlinkName(clio::run::shared_ptr<UnlinkTask> &task,
-                                   clio::run::u64 &parent);
+                                   clio::run::u64 &parent,
+                                   clio::run::u64 &old_id);
   clio::run::TaskResume Mkdir(clio::run::shared_ptr<MkdirTask> &task);
   clio::run::TaskResume Rmdir(clio::run::shared_ptr<RmdirTask> &task);
   clio::run::TaskResume Rename(clio::run::shared_ptr<RenameTask> &task);

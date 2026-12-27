@@ -302,13 +302,12 @@ void StatCache::OwnPath(const Begun &b, const std::string &path,
     key = Key(dir, parts[i]);
     auto it = names_.find(key);
     known = it != names_.end() && it->second.until_ms > NowMs();
-    if (known) {
-      id = it->second.id;  // 0: it did not exist before
-    } else if (name_new && i + 1 == parts.size()) {
-      // The revoke of the entry "no such name" came before the reply. No
-      // inode had the name, so none but the directory's changed.
+    if (known) id = it->second.id;  // 0: it did not exist before
+    if (i + 1 == parts.size() && (name_new || grants.old_ino_ != 0)) {
+      // The reply says which inode had the name, if any. The entry kept here
+      // is mostly gone by now: its revoke comes before the reply.
       known = true;
-      id = 0;
+      id = name_new ? 0 : grants.old_ino_;
     }
   }
   if (!known) {

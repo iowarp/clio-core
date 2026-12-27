@@ -2596,8 +2596,8 @@ clio::run::TaskResume Runtime::Truncate(clio::run::shared_ptr<TruncateTask> &tas
 
 clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
   CLIO_TASK_BODY_BEGIN
-  clio::run::u64 parent = 0;
-  CLIO_CO_AWAIT(UnlinkName(task, parent));
+  clio::run::u64 parent = 0, old_id = 0;
+  CLIO_CO_AWAIT(UnlinkName(task, parent, old_id));
   // The daemon that removed the name keeps its (now negative) name lease and
   // the parent's attribute lease (see Open).
   if (task->lease_daemon_ != 0 && parent != 0 && task->return_code_ == 0) {
@@ -2607,6 +2607,7 @@ clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
                                    parent,
                                    FsLeaf(FsNormPath(task->path_.str())), 0,
                                    g, none));
+    g.old_ino_ = old_id != 0 ? InoFromPacked(old_id) : 0;
     task->grants_ = clio::run::priv::string(CTP_MALLOC, EncodeLeaseGrants(g));
   }
   CLIO_CO_RETURN;
@@ -2614,7 +2615,8 @@ clio::run::TaskResume Runtime::Unlink(clio::run::shared_ptr<UnlinkTask> &task) {
 }
 
 clio::run::TaskResume Runtime::UnlinkName(
-    clio::run::shared_ptr<UnlinkTask> &task, clio::run::u64 &parent) {
+    clio::run::shared_ptr<UnlinkTask> &task, clio::run::u64 &parent,
+    clio::run::u64 &old_id) {
   CLIO_TASK_BODY_BEGIN
   parent = 0;
   // CLIO_EVLAT fs_un_*: recorded at the end, for an unlink that removed a name.
@@ -2647,6 +2649,7 @@ clio::run::TaskResume Runtime::UnlinkName(
   }
   // The name is gone; drop its link on the inode (destroyed at nlink 0, or
   // at its last close if still open).
+  old_id = rr.old_id_;
   const unsigned long long ev_n0 = ev::Now();
   clio::run::u64 ver = 0;
   CLIO_CO_AWAIT(UnlinkInode(rr.old_id_, path, &ver, 0, r.dir_id_,
