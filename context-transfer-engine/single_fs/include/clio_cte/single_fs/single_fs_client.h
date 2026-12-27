@@ -210,8 +210,6 @@ class Client : public clio::run::ContainerClient,
     f.Wait();
     return f;
   }
-  /** Create a path's missing ancestor directories; @return 0 or an errno. */
-  int MakeParents(const std::string &path);
   /** Walk a path to its inode; @return 0 or an errno. */
   int Resolve(const std::string &path, clio::run::u64 *ino, OpAttr *attr);
   /** Split a path into its parent's inode and its last name. */

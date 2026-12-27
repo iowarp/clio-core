@@ -1228,6 +1228,11 @@ class IpcManager {
   /** @return whether AgreeOnProtocol() said no: do not serve, and do not wait
    *          for a runtime here either */
   bool ProtocolRefused() const { return protocol_refused_; }
+  /** @return whether this client's last attempt to connect failed because the
+   *          runtime runs another build: trying again cannot help */
+  bool RuntimeIsOtherBuild() const {
+    return other_build_.load(std::memory_order_acquire);
+  }
   /**
    * Whether a node on another protocol number is serving now. No longer once
    * that node has been declared dead and is silent, or runs this build.
@@ -2474,6 +2479,7 @@ class IpcManager {
   std::atomic<bool> client_finalized_{false};
   /** Client: the runtime said that it is another build (see protocol.h). */
   std::atomic<bool> runtime_foreign_{false};
+  std::atomic<bool> other_build_{false};  ///< see RuntimeIsOtherBuild()
 
   // A client-side in-flight async submission, tracked by net_key. The async
   // recv thread marks the task complete (Task::is_complete_/is_new_data_) and

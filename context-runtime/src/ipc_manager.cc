@@ -1782,7 +1782,11 @@ bool IpcManager::WaitForLocalServer() {
 
 retry_attempt:
   ++attempt_idx;
-  if (!SameProtocolAsRuntime()) return false;
+  other_build_.store(false, std::memory_order_release);
+  if (!SameProtocolAsRuntime()) {
+    other_build_.store(true, std::memory_order_release);
+    return false;
+  }
   runtime_foreign_.store(false, std::memory_order_release);
   // Send a ClientConnectTask via the lightbeam transport
   auto task = NewTask<clio::run::admin::ClientConnectTask>(
@@ -1799,6 +1803,7 @@ retry_attempt:
     if (runtime_foreign_.load(std::memory_order_acquire)) {
       HLOG(kError, "The runtime runs another build and does not serve this "
            "client. Use programs and a runtime from the same build");
+      other_build_.store(true, std::memory_order_release);
       return false;
     }
     float elapsed = std::chrono::duration<float>(

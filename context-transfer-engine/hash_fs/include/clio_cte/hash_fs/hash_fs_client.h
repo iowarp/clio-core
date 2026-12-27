@@ -611,13 +611,6 @@ class Client : public clio::cte::core::Client,
     return ipc->Send(task);
   }
 
-  /**
-   * Create every missing ancestor directory of `path` (mkdir -p of its
-   * parent). Existing directories are left alone.
-   * @param path a normalized clio-fs path
-   */
-  void MakeParents(const std::string &path);
-
   /** Fire-and-forget utimens (TASK_FIRE_AND_FORGET; see AsyncCloseDetached).
    *  Timestamp stamping is pure metadata with no caller-visible output — the
    *  kernel's writeback SETATTR issues one per dirtied file, and paying a

@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+
 #include "clio_ctp/util/logging.h"
 #include "clio_runtime/clio_runtime.h"
 #include "clio_runtime/pool_client.h"
@@ -146,7 +148,8 @@ bool GenericFs::Create(const std::string &pool) {
   std::lock_guard<std::mutex> g(connect_mu_);
   if (!clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false)) {
     HLOG(kError, "GenericFs: runtime client init failed");
-    errno = EIO;
+    auto *ipc = CLIO_IPC;
+    errno = (ipc != nullptr && ipc->RuntimeIsOtherBuild()) ? EPROTO : EIO;
     return false;
   }
   // The runtime names the client library of the chimod that runs `pool`;
@@ -175,9 +178,35 @@ Filesystem *GenericFs::Connected() {
   return fs_.load(std::memory_order_acquire);
 }
 
+namespace {
+/**
+ * Create the missing ancestor directories of a path, outermost first. A
+ * failure (EEXIST above all) is left to the create that follows.
+ * @param f the filesystem
+ * @param path the path, without its clio:: marker
+ */
+void MakeParents(Filesystem *f, const std::string &path) {
+  for (size_t pos = path.find('/', 1); pos != std::string::npos;
+       pos = path.find('/', pos + 1)) {
+    f->MkdirPath(path.substr(0, pos), 0755);
+  }
+}
+}  // namespace
+
 int GenericFs::OpenFd(const std::string &raw_path, int flags, int mode) {
   Filesystem *f = Connected();
-  return f ? f->OpenFd(StripClioPrefix(raw_path), flags, mode) : -1;
+  if (f == nullptr) return -1;
+  const std::string path = StripClioPrefix(raw_path);
+  const int fd = f->OpenFd(path, flags, mode);
+  if (fd >= 0 || errno != ENOENT || (flags & O_CREAT) == 0 ||
+      !HasClioPrefix(raw_path)) {
+    return fd;
+  }
+  // A `clio::` path mirrors a host path whose directories need not exist in
+  // the filesystem yet. Any other path (a mount's) must not bring back a
+  // directory that was removed: its create fails.
+  MakeParents(f, path);
+  return f->OpenFd(path, flags, mode);
 }
 
 FsSsize GenericFs::ReadFd(int fd, void *buf, size_t count) {

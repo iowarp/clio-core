@@ -188,18 +188,6 @@ bool Client::Create(const std::string &pool_name) {
   return true;
 }
 
-void Client::MakeParents(const std::string &path) {
-  // Every ancestor, outermost first; EEXIST (or a race with another creator)
-  // is fine -- the create that follows reports any real failure.
-  size_t pos = 1;
-  while ((pos = path.find('/', pos)) != std::string::npos) {
-    auto m = AsyncMkdir(path.substr(0, pos));
-    m.Wait();
-    ++pos;
-  }
-}
-
-
 // ---------------------------------------------------------------------------
 // Descriptor layer: every call is a task to the filesystem module.
 // ---------------------------------------------------------------------------
@@ -312,14 +300,6 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
                      static_cast<clio::run::u32>(mode), daemon, lease_ms);
   t.Wait();
-  if ((flags & O_CREAT) != 0 && t->GetReturnCode() == ENOENT) {
-    // A `clio::` path mirrors a host path whose directories exist on the
-    // host but not (yet) in clio-fs: create the missing parents, then retry.
-    MakeParents(path);
-    t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
-                  static_cast<clio::run::u32>(mode), daemon, lease_ms);
-    t.Wait();
-  }
   const clio::run::u32 rc = t->GetReturnCode();
   if (rc != 0 || t->handle_ == 0) {
     errno = rc != 0 ? TaskErrno(rc) : ENOENT;
