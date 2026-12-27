@@ -1050,7 +1050,11 @@ int Client::FtruncateFd(int fd, FsOff length) {
                          of.tag.IsNull() ? 0 : PackTag(of.tag));
   t.Wait();
   if (t->GetReturnCode() != 0) {
-    errno = TaskErrno(t->GetReturnCode());
+    // The open file was deleted. Not ENOENT: a kernel mount empties the file
+    // of an open(O_TRUNC) after opening it, and only a stale file makes the
+    // kernel look the name up again and create it (#1323).
+    errno = t->GetReturnCode() == ENOENT ? kFsFileGoneErrno
+                                         : TaskErrno(t->GetReturnCode());
     return -1;
   }
   if (length == 0 && !of.tag.IsNull()) {

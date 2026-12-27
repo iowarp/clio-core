@@ -680,18 +680,20 @@ def t_unlinked_open_file(ctx):
   """The temp-file pattern (SQLite, Python's TemporaryFile): create, write,
   unlink, then keep using the descriptor -- fstat (nlink 0, the size),
   read back, ftruncate, write, fstat again. Afterwards no hidden leftover
-  may remain in the directory."""
+  may remain in the directory. The kernel tells the mount of the last close
+  after close(2) returned, so the leftover may show for a moment."""
   d = ctx.p('tmpf')
   ctx.ok(0, 'mkdir', path=d)
   code = (
-      "import os,json; p=%r; fd=os.open(p, os.O_RDWR|os.O_CREAT, 0o600); "
+      "import os,json,time; p=%r; fd=os.open(p, os.O_RDWR|os.O_CREAT, 0o600); "
       "os.write(fd, b'x'*100000); os.unlink(p); r={}; st=os.fstat(fd); "
       "r['nlink']=st.st_nlink; r['size']=st.st_size; "
       "r['read']=len(os.pread(fd, 200000, 0)); os.ftruncate(fd, 5000); "
       "r['size_after_trunc']=os.fstat(fd).st_size; "
       "os.pwrite(fd, b'y'*10, 7000); r['size_after_write']=os.fstat(fd).st_size; "
       "r['tail']=os.pread(fd, 10, 7000).decode(); os.close(fd); "
-      "r['left']=sorted(os.listdir(%r)); print(json.dumps(r))"
+      "d=%r; [time.sleep(0.1) for _ in range(50) if os.listdir(d)]; "
+      "r['left']=sorted(os.listdir(d)); print(json.dumps(r))"
       % (f'{d}/t', d))
   r = ctx.ok(0, 'sh', cmd=f'python3 -c "{code}"', timeout=120)
   ctx.check(r['rc'] == 0, f'the unlinked open file failed: {r["err"][-400:]}')
