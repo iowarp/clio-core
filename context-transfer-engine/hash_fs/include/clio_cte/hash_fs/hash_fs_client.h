@@ -1144,6 +1144,8 @@ class Client : public clio::cte::core::Client,
     void SetGrants(const std::string &grants);
     /** Take the file a create opened. */
     void SetFile(const OpenTask &t);
+    /** The change made the name: nothing had it before. */
+    void SetNew() { new_ = true; }
     ChangeNote(const ChangeNote &) = delete;
     ChangeNote &operator=(const ChangeNote &) = delete;
 
@@ -1151,6 +1153,7 @@ class Client : public clio::cte::core::Client,
     Client *c_;
     std::string path_;
     bool names_;
+    bool new_ = false;  ///< see SetNew
     clio::run::u64 begun_own_ = 0, begun_ms_ = 0;  ///< StatCache::Begun
     LeaseGrants grants_;
     StatItem file_;  ///< id 0: none

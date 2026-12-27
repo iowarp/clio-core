@@ -337,7 +337,10 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   }
   of.multi_writer = t->multi_writer_ != 0;
   // Only a create is granted leases, and its attributes are then current.
-  if (daemon != 0 && t->created_ != 0) note->SetFile(*t);
+  if (daemon != 0 && t->created_ != 0) {
+    note->SetNew();
+    note->SetFile(*t);
+  }
   fds_[fd] = of;
   return fd;
 }
@@ -1404,8 +1407,8 @@ Client::ChangeNote::ChangeNote(Client *c, std::string path, bool names)
 
 Client::ChangeNote::~ChangeNote() {
   if (c_->stat_cache_ == nullptr) return;
-  c_->stat_cache_->OwnPath({begun_own_, begun_ms_}, path_, names_, grants_,
-                           file_.id != 0 ? &file_ : nullptr);
+  c_->stat_cache_->OwnPath({begun_own_, begun_ms_}, path_, names_, new_,
+                           grants_, file_.id != 0 ? &file_ : nullptr);
 }
 
 clio::run::u64 Client::ChangeNote::LeaseDaemon() const {
@@ -1467,6 +1470,7 @@ int Client::MkdirPath(const std::string &path, uint32_t mode) {
     auto c = AsyncChmod(path, mode & 07777u);
     return WaitNsTask(c);
   }
+  note.SetNew();  // not after the chmod: that changed an inode not known here
   return 0;
 }
 

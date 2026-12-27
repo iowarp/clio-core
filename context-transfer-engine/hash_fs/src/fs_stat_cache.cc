@@ -286,7 +286,8 @@ void StatCache::OwnWrite(u64 id) {
 }
 
 void StatCache::OwnPath(const Begun &b, const std::string &path,
-                        bool name_changed, const LeaseGrants &grants,
+                        bool name_changed, bool name_new,
+                        const LeaseGrants &grants,
                         const Item *file) {
   // Asked before mu_ is taken: it takes the client's descriptor lock.
   const bool sized = file != nullptr && keep_(file->id);
@@ -301,7 +302,14 @@ void StatCache::OwnPath(const Begun &b, const std::string &path,
     key = Key(dir, parts[i]);
     auto it = names_.find(key);
     known = it != names_.end() && it->second.until_ms > NowMs();
-    if (known) id = it->second.id;  // 0: it did not exist before
+    if (known) {
+      id = it->second.id;  // 0: it did not exist before
+    } else if (name_new && i + 1 == parts.size()) {
+      // The revoke of the entry "no such name" came before the reply. No
+      // inode had the name, so none but the directory's changed.
+      known = true;
+      id = 0;
+    }
   }
   if (!known) {
     // Which inodes changed is not known here: keep nothing read before now.

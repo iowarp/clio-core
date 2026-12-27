@@ -111,12 +111,13 @@ class StatCache {
    * @param path a full path
    * @param name_changed the name itself was made, removed or moved (its
    *        directory's attributes changed too)
+   * @param name_new the change made the name: no inode had it before
    * @param grants the leases the change was granted, with its directory's
    *        attributes after it; all zero: none
    * @param file the inode the name leads to now; null: none, or not known
    */
   void OwnPath(const Begun &b, const std::string &path, bool name_changed,
-               const LeaseGrants &grants, const Item *file);
+               bool name_new, const LeaseGrants &grants, const Item *file);
   /** This process starts writing inode `id`: its size is not kept until it
    *  closes the file. */
   void OwnWrite(u64 id);
