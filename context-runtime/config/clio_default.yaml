@@ -1153,6 +1153,12 @@ compose:
     # tier down, as all data does without this setting.
     # data_score: -1.0
     # data_score_head_pages: 1
+    # 1 MiB pages to load ahead of many small reads that move through one file
+    # together (int, default -1: 32 in clio_cte_shm_hashfs, off in
+    # clio_cte_hash_fs; 0 = off). The pages are loaded into the shm
+    # write-through cache at their owners, so it does nothing useful without
+    # that cache in the chain.
+    # read_ahead_pages: -1
     # Stream pool holding every file's logical size and merging deferred
     # O_APPEND writes (see the clio_cte_stream entry). clio-fs assumes no
     # pool id: unset, the filesystem creates its own stream pool, named

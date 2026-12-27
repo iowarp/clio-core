@@ -160,6 +160,14 @@ struct FilesystemConfig {
    * page uses `data_score`). Ignored while `data_score` is off.
    */
   clio::run::u32 data_score_head_pages_;
+  /**
+   * How many 1 MiB pages to load ahead of many small reads that move through
+   * one file together (YAML `read_ahead_pages`). The pages' owners load them
+   * into the cache below, so this only helps over the shm write-through
+   * cache. 0 is off; -1 (the default) is the module's own choice: 32 in
+   * shm_hashfs, off in hash_fs.
+   */
+  int read_ahead_pages_;
 
   FilesystemConfig()
       : next_pool_id_(clio::run::PoolId::GetNull()),
@@ -169,7 +177,8 @@ struct FilesystemConfig {
         dir_log_compact_bytes_(256ull << 10),
         case_insensitive_(false),
         data_score_(-1.0f),
-        data_score_head_pages_(1) {}
+        data_score_head_pages_(1),
+        read_ahead_pages_(-1) {}
   FilesystemConfig(const clio::run::PoolId &pool_id, const FilesystemConfig &other)
       : next_pool_id_(other.next_pool_id_),
         meta_pool_id_(other.meta_pool_id_),
@@ -179,7 +188,8 @@ struct FilesystemConfig {
         dir_log_compact_bytes_(other.dir_log_compact_bytes_),
         case_insensitive_(other.case_insensitive_),
         data_score_(other.data_score_),
-        data_score_head_pages_(other.data_score_head_pages_) {
+        data_score_head_pages_(other.data_score_head_pages_),
+        read_ahead_pages_(other.read_ahead_pages_) {
     (void)pool_id;
   }
 
@@ -187,7 +197,7 @@ struct FilesystemConfig {
   void serialize(Archive &ar) {
     ar(next_pool_id_, metadata_log_path_, stream_pool_id_, dir_split_entries_,
        case_insensitive_, dir_log_compact_bytes_, data_score_,
-       data_score_head_pages_, meta_pool_id_);
+       data_score_head_pages_, meta_pool_id_, read_ahead_pages_);
   }
 
   /**
@@ -243,6 +253,9 @@ struct FilesystemConfig {
       if (node["data_score_head_pages"]) {
         data_score_head_pages_ =
             node["data_score_head_pages"].as<clio::run::u32>();
+      }
+      if (node["read_ahead_pages"]) {
+        read_ahead_pages_ = node["read_ahead_pages"].as<int>();
       }
     } catch (...) {
       // best-effort

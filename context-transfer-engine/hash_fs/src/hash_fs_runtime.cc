@@ -191,6 +191,9 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   dir_ready_.store(true, std::memory_order_release);
   next_pool_id_ = cfg.next_pool_id_;
   page_score_ = cfg.PageScore();
+  read_ahead_pages_ = cfg.read_ahead_pages_ < 0
+                          ? DefaultReadAheadPages()
+                          : static_cast<clio::run::u64>(cfg.read_ahead_pages_);
   if (page_score_.Enabled()) {
     HLOG(kInfo, "filesystem: file data pages are placed with score {} (the "
          "first {} page(s) of each file keep the default score)",
@@ -1796,6 +1799,57 @@ bool Runtime::RefusesFor(clio::run::u32 owner, int note) {
   return it != refusing_.end() && it->second == states;
 }
 
+clio::run::u64 Runtime::TakeReadAhead(clio::run::u64 packed,
+                                      clio::run::u64 page,
+                                      clio::run::u64 last,
+                                      clio::run::u64 ahead,
+                                      clio::run::u64 *from) {
+  constexpr size_t kMaxRuns = 1024;       // files tracked at once
+  constexpr clio::run::u32 kMinReads = 8;  // a run is at least this long
+  constexpr clio::run::u64 kJump = 64;    // further forward: another place
+  constexpr clio::run::u64 kLag = 1024;   // further back: another place
+  std::lock_guard<std::mutex> g(runs_mu_);
+  auto it = runs_.find(packed);
+  if (it == runs_.end()) {
+    if (runs_.size() >= kMaxRuns) runs_.clear();
+    it = runs_.emplace(packed, ReadRun{page, page, page, 0}).first;
+  }
+  ReadRun &r = it->second;
+  if (page > r.front_ + kJump || page + kLag < r.front_) {
+    r = ReadRun{page, page, page, 0};
+  }
+  ++r.reads_;
+  r.front_ = std::max(r.front_, page);
+  // It must have moved: re-reading one place is no run.
+  if (r.reads_ < kMinReads || r.front_ < r.first_ + 2) return 0;
+  const clio::run::u64 end = std::min(r.front_ + ahead, last);
+  *from = std::max(r.hinted_, r.front_) + 1;
+  if (*from > end) return 0;
+  r.hinted_ = end;
+  return end - *from + 1;
+}
+
+void Runtime::ReadAhead(clio::cte::core::TagId tag, clio::run::u64 offset,
+                        clio::run::u64 want, clio::run::u64 size) {
+  constexpr clio::run::u64 kSmallRead = 256ull << 10;
+  if (read_ahead_pages_ == 0 || want > kSmallRead || size == 0) return;
+  clio::run::u64 from = 0;
+  const clio::run::u64 n =
+      TakeReadAhead(FsPack(tag), offset / kFsPageSize,
+                    (size - 1) / kFsPageSize, read_ahead_pages_, &from);
+  static char scratch[64];  // the hint's one byte: nobody reads it
+  auto *ipc = CLIO_IPC;
+  for (clio::run::u64 p = from; p < from + n; ++p) {
+    const std::string name = PageName(p * kFsPageSize);
+    auto t = ipc->NewTask<clio::cte::core::GetBlobTask>(
+        clio::run::CreateTaskId(), next_pool_id_, PageQuery(tag, name), tag,
+        name.c_str(), 0, 1, clio::cte::core::kCtePrefetchHint,
+        ctp::ipc::ShmPtr<>::FromRaw(scratch), clio::cte::core::Context());
+    t.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+    ipc->Send(t);
+  }
+}
+
 clio::run::TaskResume Runtime::ReadPages(clio::cte::core::TagId tag,
                                          clio::run::u64 offset,
                                          clio::run::u64 want, char *dst,
@@ -1999,8 +2053,8 @@ clio::run::TaskResume Runtime::Read(clio::run::shared_ptr<ReadTask> &task) {
   if (offset >= file_size) CLIO_CO_RETURN;
   if (offset + want > file_size) want = file_size - offset;  // logical EOF
   clio::run::u32 rc = 0;
-  // No read-ahead here: the kernel's FUSE read-ahead already streams
-  // sequential reads, and warming pages from the runtime measured no gain.
+  // Large reads need none: the kernel's read-ahead already streams them.
+  ReadAhead(tag_id, offset, want, file_size);
   CLIO_CO_AWAIT(ReadPages(tag_id, offset, want, dst, &rc));
   task->bytes_read_ = rc == 0 ? want : 0;
   task->return_code_ = rc;
