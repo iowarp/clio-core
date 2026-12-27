@@ -191,9 +191,12 @@ def t_cut_off_owner_among_few(ctx):
   held = _count(_read_opened(ctx, owner, opened, 5000))
   ctx.note(f'30 s after the link was back, all nodes: {back}; files open since'
            f' before, at the owner: {held}')
-  lost = [str(v) for v in (ctx.ok(i, 'verify_file', path=mine, size=_UNSYNCED,
-                                  seed=77) for i in range(n))
-          if not v['size_ok'] or v['mismatch'] is not None]
+  if ctx.cl.fs_backend == 'shm_hash':
+    # Other nodes see what a program wrote once it closes the file, not before.
+    ctx.ok(owner, 'close', h=keep)
+  lost = [f'node{i}: {v}' for i, v in
+          ((i, ctx.call(i, 'verify_file', path=mine, size=_UNSYNCED, seed=77))
+           for i in range(n)) if not v.get('ok')]
   _down_and_dead(ctx, owner, seen_by=writer)
   time.sleep(10)
   killed_ok = write_all('killed', 6000)
