@@ -308,7 +308,7 @@ struct TaskId {
   u32 unique_;      ///< Unique identifier incremented for both root tasks and
                     ///< subtasks
   u32 node_id_;     ///< Node identifier for distributed execution
-  size_t net_key_;  ///< Network key for send/recv map lookup (pointer-based)
+  size_t net_key_;  ///< Network key for send/recv map lookup
 
   CTP_CROSS_FUN TaskId()
       : pid_(0),

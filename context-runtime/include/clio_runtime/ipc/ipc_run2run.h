@@ -197,12 +197,8 @@ constexpr clio::run::u32 kGoneStrikesToFail = 2;
 struct OriginProgress {
   std::chrono::steady_clock::time_point enqueue_time;
   std::vector<ReplicaProgress> replicas;  // indexed by replica_id
-  // net_key is the origin task's heap address, which the allocator reuses as
-  // soon as the task is freed. A probe answered late (the target was
-  // backlogged) can therefore name a key that now belongs to a NEWER task;
-  // applying its Gone failed healthy puts at 16 and 64 nodes. Every
-  // registration gets a fresh generation, probes carry it, and an answer
-  // whose generation no longer matches is dropped.
+  // Every registration gets a fresh generation, probes carry it, and an
+  // answer whose generation no longer matches is dropped.
   clio::run::u64 gen = 0;
   // Admin-pool origins are tracked for the dead-node scan but must never be
   // PROBED: QueryTaskProgress is itself an admin cross-node task, so probing
@@ -424,6 +420,17 @@ class IpcManagerRun2Run {
    * @param archive the received message
    */
   void CheckPeerIncarnation(const clio::run::NetTaskArchive &archive);
+
+  /**
+   * A key for one send of a task to other nodes (TaskId::net_key_), by which
+   * its answers find it. Never used twice, and a process starts at a random
+   * one: an answer that comes after its task gave up, or that was meant for
+   * an earlier process of this node, matches nothing. The task's address, the
+   * key before, belongs to another task as soon as the memory is reused, and
+   * the late answer then completed that one with foreign results.
+   * @return the key; never 0, nor one of the admin module's probe keys
+   */
+  static size_t NewSendKey();
 
   /**
    * Fail every replica in flight to node_id (#1148: it restarted).
