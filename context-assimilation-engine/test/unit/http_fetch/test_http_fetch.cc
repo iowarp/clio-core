@@ -13,6 +13,7 @@
 // error paths), HttpFileAssimilator::Run (destination check, the config file,
 // error codes) and the factory's http(s) dispatch. Needs curl on PATH.
 
+#include <clio_cae/core/constants.h>
 #include <clio_cae/core/factory/assimilator_factory.h>
 #include <clio_cae/core/factory/http_auth.h>
 #include <clio_cae/core/factory/http_fetch.h>
@@ -108,6 +109,7 @@ class TestServer {
     return "http://127.0.0.1:" + std::to_string(port_) + path;
   }
   std::atomic<int> flaky{0};
+  std::atomic<int> challenges{0};  ///< requests answered with a browser check
 
  private:
   void Loop() {
@@ -201,6 +203,14 @@ class TestServer {
         ::close(fd);
         return;
       }
+    } else if (path == "/challenge.bin") {
+      ++challenges;
+      Reply(fd, "403 Forbidden",
+            "Content-Type: text/html; charset=UTF-8\r\n"
+            "cf-mitigated: challenge\r\nContent-Length: 0\r\n",
+            "", 0);
+      ::close(fd);
+      return;
     } else if (path == "/page.html") {
       ctype = "text/html";
     } else if (path == "/flaky.bin") {
@@ -485,6 +495,19 @@ TEST_CASE("http_fetch_http_errors_point_at_the_config_file", "[http_fetch]") {
   REQUIRE_FALSE(r.ok);
   REQUIRE(r.probe.status == 404);
   REQUIRE(r.error == "HTTP 404");
+}
+
+TEST_CASE("http_fetch_browser_check_is_named_and_not_retried", "[http_fetch]") {
+  Server().challenges = 0;
+  auto req = Req("/challenge.bin", "challenge.bin");
+  auto r = cae::HttpFetch(req, Cfg(), nullptr);
+  REQUIRE_FALSE(r.ok);
+  REQUIRE(r.probe.browser_check);
+  REQUIRE(cae::IsBrowserCheckError(r.error));
+  // Not the credentials advice an ordinary 403 gets.
+  REQUIRE(r.error.find("credentials") == std::string::npos);
+  REQUIRE(Server().challenges == 1);
+  REQUIRE_FALSE(Exists(req.dst_path));
 }
 
 TEST_CASE("http_fetch_credentials", "[http_fetch]") {
@@ -881,6 +904,10 @@ TEST_CASE("http_assimilator_error_codes", "[http_assim]") {
   const std::string dead =
       "http://127.0.0.1:" + std::to_string(DeadPort()) + "/x";
   REQUIRE(cae::HttpFileAssimilator::Run(Ctx(dead, "file::" + dir + "b")) == -13);
+  // A browser check has its own code, so clio_cae can say what to do.
+  REQUIRE(cae::HttpFileAssimilator::Run(
+              Ctx(Server().Url("/challenge.bin"), "file::" + dir + "e")) ==
+          cae::kBrowserCheckError);
   // A bad config file -> -1.
   UseConfig("token = x\n", 0600);
   REQUIRE(cae::HttpFileAssimilator::Run(

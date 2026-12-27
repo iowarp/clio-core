@@ -56,7 +56,8 @@ const std::set<std::string>& KnownTransferKeys() {
   static const std::set<std::string> keys = {
       "src",       "dst",       "format",         "depends_on",
       "range_off", "range_size", "src_token",     "dst_token",
-      "dataset_filter", "run",  "run_out",        "video"};
+      "dataset_filter", "run",  "run_out",        "video",
+      "local_copy", "sha256"};
   return keys;
 }
 
@@ -69,10 +70,24 @@ std::string ResolvePath(const std::string& raw,
   return p.lexically_normal().string();
 }
 
+// The `sha256` value in lowercase, or a throw when it is not 64 hex digits.
+std::string ParseSha256(const std::string& raw, const std::string& where) {
+  std::string hex = raw;
+  for (char& c : hex) {
+    if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (hex.size() != 64 ||
+      hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+    throw std::runtime_error(where + ": 'sha256' must be 64 hex digits");
+  }
+  return hex;
+}
+
 }  // namespace
 
 std::vector<AssimilationCtx> LoadOmni(const std::string& omni_path,
-                                      std::vector<RunStep>* runs) {
+                                      std::vector<RunStep>* runs,
+                                      std::vector<LocalCopy>* copies) {
   HLOG(kInfo, "Loading OMNI file: {}", omni_path);
 
   YAML::Node config;
@@ -216,6 +231,31 @@ std::vector<AssimilationCtx> LoadOmni(const std::string& omni_path,
         throw std::runtime_error(where + ": 'video.codec' must be x264, x265 "
                                  "or svtav1");
       }
+    }
+
+    // Optional local copy of a web source, downloaded by a person.
+    if (transfer["local_copy"] || transfer["sha256"]) {
+      const std::string where = "Transfer " + std::to_string(i + 1);
+      if (!transfer["local_copy"]) {
+        throw std::runtime_error(
+            where + " has 'sha256' but no 'local_copy': only a local copy is "
+            "checked against it");
+      }
+      if (ctx.src.rfind("http://", 0) != 0 && ctx.src.rfind("https://", 0) != 0) {
+        throw std::runtime_error(
+            where + ": 'local_copy' needs an http(s):// src to be the copy of");
+      }
+      if (copies == nullptr) {
+        throw std::runtime_error(
+            where + " has a 'local_copy', which this caller does not support");
+      }
+      LocalCopy copy;
+      copy.transfer = i;
+      copy.path = ResolvePath(transfer["local_copy"].as<std::string>(), omni_dir);
+      if (transfer["sha256"]) {
+        copy.sha256 = ParseSha256(transfer["sha256"].as<std::string>(), where);
+      }
+      copies->push_back(copy);
     }
 
     // Optional run step: a script that turns src into run_out before ingest.

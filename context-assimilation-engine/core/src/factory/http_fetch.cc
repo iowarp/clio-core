@@ -992,6 +992,7 @@ HttpProbe ParseProbeHeaders(const std::string &dump) {
                      : static_cast<int>(
                            std::strtol(line.c_str() + sp + 1, nullptr, 10));
       p.content_type.clear();
+      p.browser_check = false;
       clen = -1;
       crange.clear();
       continue;
@@ -1006,6 +1007,8 @@ HttpProbe ParseProbeHeaders(const std::string &dump) {
       clen = std::strtoll(val.c_str(), nullptr, 10);
     } else if (name == "content-range") {
       crange = val;
+    } else if (name == "cf-mitigated") {
+      p.browser_check = http_detail::Lower(val) == "challenge";
     }
   }
   size_t slash = crange.rfind('/');
@@ -1101,6 +1104,9 @@ void FetchWithWget(const HttpFetchRequest &req, const HttpFetchConfig &cfg,
  */
 std::string CheckProbe(const HttpFetchRequest &req, const HttpProbe &pr,
                        uint64_t *want, const HttpLog &log) {
+  if (pr.browser_check) {
+    return "HTTP " + std::to_string(pr.status) + ": " + kBrowserCheckText;
+  }
   // 416 to "bytes=0-0" with "bytes */0" is an empty resource, not an error.
   const bool empty_resource = pr.status == 416 && pr.ranges && pr.total == 0;
   if ((pr.status >= 400 && !empty_resource) || pr.status == 0) {

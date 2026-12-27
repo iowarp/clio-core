@@ -58,6 +58,7 @@ struct HttpProbe {
   bool ranges = false;       ///< server honours Range
   int64_t total = -1;        ///< size of the whole resource (-1: unknown)
   std::string content_type;  ///< of the final response
+  bool browser_check = false;  ///< Cloudflare challenge instead of the data
   std::string error;         ///< curl failure, if any
 };
 
@@ -68,6 +69,18 @@ struct HttpFetchRequest {
   uint64_t range_size = 0;  ///< bytes to fetch (0: to the end)
   std::string dst_path;     ///< local file to write
 };
+
+/**
+ * What an error says when the site wants a browser (HttpProbe::browser_check).
+ * CAE does not try to pass such a check, and repeating the request cannot help.
+ */
+constexpr const char *kBrowserCheckText =
+    "the site lets only browsers download this (Cloudflare challenge)";
+
+/** Whether `error`, from HttpFetch or a caller that wraps it, is that one. */
+inline bool IsBrowserCheckError(const std::string &error) {
+  return error.find(kBrowserCheckText) != std::string::npos;
+}
 
 struct HttpFetchResult {
   bool ok = false;

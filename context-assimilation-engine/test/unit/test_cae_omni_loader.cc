@@ -43,7 +43,9 @@
 #include "simple_test.h"
 
 #include <clio_cae/core/omni_loader.h>
+#include <clio_cae/core/omni_local_copy.h>
 #include <clio_cae/core/omni_run.h>
+#include <clio_cae/core/sha256.h>
 
 #include <chrono>
 #include <csignal>
@@ -54,13 +56,16 @@
 #include <system_error>
 #include <vector>
 
+using clio::cae::core::ApplyLocalCopies;
 using clio::cae::core::AssimilationCtx;
 using clio::cae::core::ExecuteRunSteps;
 using clio::cae::core::LoadOmni;
+using clio::cae::core::LocalCopy;
 using clio::cae::core::RunOutputSrc;
 using clio::cae::core::RunScript;
 using clio::cae::core::RunSourceArg;
 using clio::cae::core::RunStep;
+using clio::cae::core::Sha256File;
 
 namespace {
 
@@ -450,6 +455,136 @@ TEST_CASE("LoadOmni - unknown keys load with a warning",
       "    lambda: not_a_cae_key\n");
   std::vector<AssimilationCtx> ctxs = LoadOmni(f.Path());
   REQUIRE(ctxs.size() == 1);
+}
+
+TEST_CASE("Sha256File - known digests", "[cae][omni][sha256]") {
+  TempDir d;
+  auto hash = [&d](const std::string &body) {
+    std::string hex;
+    REQUIRE(Sha256File(d.Write("f", body), &hex));
+    return hex;
+  };
+  // FIPS 180-4 examples, then sizes around the padding and buffer edges
+  // (digests of 'a' * n from sha256sum).
+  REQUIRE(hash("") ==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  REQUIRE(hash("abc") ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  REQUIRE(hash("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  REQUIRE(hash(std::string(55, 'a')) ==
+          "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+  REQUIRE(hash(std::string(56, 'a')) ==
+          "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+  REQUIRE(hash(std::string(63, 'a')) ==
+          "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34");
+  REQUIRE(hash(std::string(64, 'a')) ==
+          "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+  REQUIRE(hash(std::string(65, 'a')) ==
+          "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0");
+  REQUIRE(hash(std::string(1048576, 'a')) ==
+          "9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360");
+  REQUIRE(hash(std::string(1048577, 'a')) ==
+          "4a3f0c0c213adea174f9a3d4c13177315b588bdb2e9c1012d3d0bf0453ca0f6a");
+  REQUIRE(hash(std::string(2097212, 'a')) ==
+          "e9fba6e82a8a4bba38d7b109dd3149617b16ba8f8495d8abef2170fcf511c1f6");
+  std::string hex;
+  REQUIRE_FALSE(Sha256File((d.Path() / "missing").string(), &hex));
+}
+
+TEST_CASE("LoadOmni - local_copy and sha256 are read",
+          "[cae][omni][local_copy]") {
+  const std::string sha(64, 'A');
+  TempYaml f(
+      "transfers:\n"
+      "  - src: file::/x\n    dst: iowarp::x\n    format: binary\n"
+      "  - src: https://h/a.h5?x=1&y=2\n    dst: iowarp::a\n    format: hdf5\n"
+      "    local_copy: dl/a.h5\n    sha256: " + sha + "\n");
+  std::vector<LocalCopy> copies;
+  auto ctxs = LoadOmni(f.Path(), nullptr, &copies);
+  REQUIRE(ctxs.size() == 2);
+  REQUIRE(ctxs[1].src == "https://h/a.h5?x=1&y=2");  // until ApplyLocalCopies
+  REQUIRE(copies.size() == 1);
+  REQUIRE(copies[0].transfer == 1);
+  REQUIRE(copies[0].path == (std::filesystem::path(f.Path()).parent_path() /
+                             "dl" / "a.h5").string());
+  REQUIRE(copies[0].sha256 == std::string(64, 'a'));
+}
+
+TEST_CASE("LoadOmni - bad local_copy transfers throw",
+          "[cae][omni][local_copy][error]") {
+  auto throws_with = [](const std::string &src, const std::string &keys,
+                        const std::string &needle) {
+    TempYaml f("transfers:\n  - src: " + src +
+               "\n    dst: iowarp::a\n    format: binary\n" + keys);
+    std::vector<LocalCopy> copies;
+    try {
+      (void)LoadOmni(f.Path(), nullptr, &copies);
+    } catch (const std::exception &e) {
+      return std::string(e.what()).find(needle) != std::string::npos;
+    }
+    return false;
+  };
+  const std::string sha(64, 'a');
+  REQUIRE(throws_with("https://h/a", "    sha256: " + sha + "\n",
+                      "no 'local_copy'"));
+  REQUIRE(throws_with("https://h/a", "    local_copy: a\n    sha256: abc\n",
+                      "64 hex digits"));
+  REQUIRE(throws_with("https://h/a",
+                      "    local_copy: a\n    sha256: " + std::string(64, 'g') + "\n",
+                      "64 hex digits"));
+  REQUIRE(throws_with("file::/a", "    local_copy: b\n", "http(s)://"));
+  // A caller that would ignore the copy, and so contact the site.
+  REQUIRE(ThrowsWith("transfers:\n  - src: https://h/a\n    dst: iowarp::a\n"
+                     "    format: binary\n    local_copy: b\n",
+                     "does not support"));
+}
+
+TEST_CASE("ApplyLocalCopies - the copy replaces the source",
+          "[cae][omni][local_copy]") {
+  TempDir d;
+  const std::string h5 = d.Write("a.h5", "abc");
+  const std::string bin = d.Write("b.bin", "xyz");
+  std::vector<AssimilationCtx> ctxs(3);
+  ctxs[0].src = "https://h/a.h5";
+  ctxs[0].format = "hdf5";
+  ctxs[1].src = "https://h/b.bin";
+  ctxs[1].format = "binary";
+  ctxs[1].depends_on = "https://h/a.h5";
+  ctxs[2].src = "file::/c";
+  std::vector<LocalCopy> copies = {
+      {0, h5, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+      {1, bin, ""}};
+  REQUIRE(ApplyLocalCopies(copies, &ctxs).empty());
+  REQUIRE(ctxs[0].src == "hdf5::" + h5);
+  REQUIRE(ctxs[1].src == "file::" + bin);
+  REQUIRE(ctxs[1].depends_on == "hdf5::" + h5);
+  REQUIRE(ctxs[2].src == "file::/c");
+}
+
+TEST_CASE("ApplyLocalCopies - every problem is reported, nothing changes",
+          "[cae][omni][local_copy][error]") {
+  TempDir d;
+  const std::string good = d.Write("good", "abc");
+  const std::string wrong = d.Write("wrong", "abd");
+  const std::string missing = (d.Path() / "missing.zip").string();
+  std::vector<AssimilationCtx> ctxs(3);
+  for (auto &c : ctxs) c.format = "binary";
+  ctxs[0].src = "https://h/good";
+  ctxs[1].src = "https://h/get?id=1&k=2";
+  ctxs[2].src = "https://h/wrong";
+  const std::string abc =
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  std::string err = ApplyLocalCopies(
+      {{0, good, abc}, {1, missing, ""}, {2, wrong, abc}, {7, good, ""}}, &ctxs);
+  REQUIRE(err.find("transfer 1:") == std::string::npos);
+  REQUIRE(err.find("transfer 2: download https://h/get?id=1&k=2 in a browser "
+                   "and save it as " + missing) != std::string::npos);
+  REQUIRE(err.find("transfer 3: " + wrong + " has SHA-256") != std::string::npos);
+  REQUIRE(err.find("transfer 8: local_copy has no matching") != std::string::npos);
+  REQUIRE(ctxs[0].src == "https://h/good");
+  // A directory is not a downloaded file.
+  REQUIRE_FALSE(ApplyLocalCopies({{0, d.Path().string(), ""}}, &ctxs).empty());
 }
 
 TEST_CASE("ExecuteRunSteps - a step index past the transfers fails",
