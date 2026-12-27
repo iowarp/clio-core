@@ -103,6 +103,10 @@ inline void PutU32(std::string &out, clio::run::u32 v) {
   std::memcpy(b, &v, 4);  // host is little-endian on all supported targets
   out.append(b, 4);
 }
+/** The record of an inode without xattrs any more: the start of an empty name,
+ *  which DeserializeXattrs (of earlier builds too) reads as none. */
+const std::string kNoXattrs(4, '\0');
+
 inline std::string SerializeXattrs(
     const std::vector<std::pair<std::string, std::string>> &xa) {
   std::string out;
@@ -3365,6 +3369,11 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     CLIO_CO_AWAIT(clio::run::yield(20));
   }
   const std::string key = XattrKey(req.id_);
+  bool may_have = true;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    may_have = fi->has_xattr_;
+  }
   std::vector<std::pair<std::string, std::string>> xa;
   {
     auto s = cte_.AsyncGetBlobSize(xtag, key,
@@ -3374,6 +3383,8 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     const clio::run::u64 len = src == 0 ? s->size_ : 0;
     if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
       resp.rc_ = MissingErrno();  // it may have some
+    } else if (src == clio::cte::core::kBlobOwnerDownRc && !may_have) {
+      // Nothing to read: the inode's own record, which has copies, says so.
     } else if (src != 0 && src != kCteBlobNotFoundRc) {
       resp.rc_ = ReadErrno(src);  // not "none": a set would drop the others
     }
@@ -3444,57 +3455,49 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     store = false;
   }
   if (store) {
-    const std::string payload = SerializeXattrs(xa);
-    if (payload.empty()) {
-      // No xattrs remain: delete the blob (a size-0 replace put fails).
-      auto d = cte_.AsyncDelBlob(xtag, key,
-                                 clio::run::PoolQuery::Dynamic());
-      CLIO_CO_AWAIT(d);
-      if (clio::cte::core::IsBlobOwnerAwayRc(d->GetReturnCode())) {
-        resp.rc_ = EIO;  // the xattr is still there
-      }
+    // Removing the last one leaves a record that says "none": with the blob
+    // deleted, a stand-in for its owner cannot tell that from a lost copy.
+    const std::string payload = xa.empty() ? kNoXattrs : SerializeXattrs(xa);
+    auto *ipc = CLIO_IPC;
+    ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
+    if (buf.IsNull()) {
+      resp.rc_ = EIO;
     } else {
-      auto *ipc = CLIO_IPC;
-      ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
-      if (buf.IsNull()) {
-        resp.rc_ = EIO;
-      } else {
-        std::memcpy(buf.ptr_, payload.data(), payload.size());
-        // A metadata record like the inode's (#1144): on a non-volatile
-        // tier before the change is acknowledged. Placed by default it sat
-        // in RAM, and a crash of its node lost every xattr of the file.
-        clio::cte::core::Context xctx;
-        xctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
-        // Decided once, before the await (see PutBlockCte).
-        const bool asked_volatile = inode_volatile_only_;
-        xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
-        auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
-                                   buf.shm_.template Cast<void>(), -1.0f,
-                                   xctx, clio::cte::core::kCtePutReplace,
-                                   clio::run::PoolQuery::Dynamic());
+      std::memcpy(buf.ptr_, payload.data(), payload.size());
+      // A metadata record like the inode's (#1144): on a non-volatile
+      // tier before the change is acknowledged. Placed by default it sat
+      // in RAM, and a crash of its node lost every xattr of the file.
+      clio::cte::core::Context xctx;
+      xctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
+      // Decided once, before the await (see PutBlockCte).
+      const bool asked_volatile = inode_volatile_only_;
+      xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
+      auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
+                                 buf.shm_.template Cast<void>(), -1.0f,
+                                 xctx, clio::cte::core::kCtePutReplace,
+                                 clio::run::PoolQuery::Dynamic());
+      CLIO_CO_AWAIT(p);
+      if (p->GetReturnCode() != 0 && !asked_volatile &&
+          !persistent_volume_) {
+        // A volume configured volatile: RAM is where its metadata lives.
+        // On a persistent one the setxattr fails below instead: an xattr
+        // acknowledged from RAM is lost on restart, and no fsync covers
+        // it (#1622).
+        xctx.min_persistence_level_ = 0;
+        p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
+                              buf.shm_.template Cast<void>(), -1.0f, xctx,
+                              clio::cte::core::kCtePutReplace,
+                              clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
-        if (p->GetReturnCode() != 0 && !asked_volatile &&
-            !persistent_volume_) {
-          // A volume configured volatile: RAM is where its metadata lives.
-          // On a persistent one the setxattr fails below instead: an xattr
-          // acknowledged from RAM is lost on restart, and no fsync covers
-          // it (#1622).
-          xctx.min_persistence_level_ = 0;
-          p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
-                                buf.shm_.template Cast<void>(), -1.0f, xctx,
-                                clio::cte::core::kCtePutReplace,
-                                clio::run::PoolQuery::Dynamic());
-          CLIO_CO_AWAIT(p);
-        }
-        if (p->GetReturnCode() != 0) {
-          const clio::run::u32 prc = p->GetReturnCode();
-          resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
-          HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
-               "(rc {}); the setxattr fails {}", req.id_, prc,
-               resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
-        }
-        ipc->FreeBuffer(buf);
       }
+      if (p->GetReturnCode() != 0) {
+        const clio::run::u32 prc = p->GetReturnCode();
+        resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+        HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
+             "(rc {}); the setxattr fails {}", req.id_, prc,
+             resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
+      }
+      ipc->FreeBuffer(buf);
     }
     if (resp.rc_ == 0) {
       std::lock_guard<std::mutex> g(meta_mu_);
