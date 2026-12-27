@@ -624,6 +624,7 @@ class Cluster:
     # the segment (written through in the background) and a read of cached
     # bytes needs no task. Sized to hold a whole Linux checkout and more:
     # CLIO_FS_SUITE_SHM_CACHE_GB segment (default 8) and 1M entries.
+    # CLIO_FS_SUITE_SHM_FLUSH_DEPTH sets how many batches it writes at once.
     # CLIO_FS_SUITE_SHM_CACHE=0 leaves it out (the chain then ends at
     # top_id as before). CLIO_FS_SUITE_SHM_FILL_MAX_READ overrides the
     # cache's fill_max_read (0: every read miss fills, the pre-#1469 rule).
@@ -641,6 +642,8 @@ class Cluster:
                    '    max_blobs: 1048576\n'
                    + (f'    fill_max_read: "{fmr}"\n' if (fmr := os.environ.get(
                        'CLIO_FS_SUITE_SHM_FILL_MAX_READ')) else '')
+                   + (f'    flush_depth: {fdep}\n' if (fdep := os.environ.get(
+                       'CLIO_FS_SUITE_SHM_FLUSH_DEPTH')) else '')
                    + f'    sharer_log_path: "{lr}/data/cte_wtc_sharers"\n')
       top_id = '568.0'
     else:

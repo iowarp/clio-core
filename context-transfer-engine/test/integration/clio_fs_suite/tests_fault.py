@@ -3091,6 +3091,11 @@ def t_size_grown_at_standin(ctx):
   seed, p = _files_homed_on(ctx, v, want=1)[0]
   h = ctx.ok(0, 'open', path=p, flags='rw')
   ctx.ok(0, 'fpwrite', h=h, off=_SZ_STEP, length=_SZ_STEP, seed=seed)
+  if ctx.cl.fs_backend == 'hash':
+    # Its mount joins small writes for a second. The home must have the size
+    # when the times are set: that stores it for the stand-in. A size that is
+    # only in the home's memory is not seen in the outage.
+    time.sleep(3)
   ctx.ok(1, 'sh', cmd=f'touch -m -d @1600000000 {p}')
   want = 2 * _SZ_STEP
   seen = {'before': ctx.ok(1, 'stat', path=p)['size']}
@@ -4465,14 +4470,18 @@ def _down_and_dead(ctx, i, seen_by=0):
 
 
 def _files_homed_on(ctx, home, want=8, dirs=64):
-  """Create synced files of one step, one per directory (an inode is homed
-  where its directory is). Returns [(seed, path)] of those homed on `home`."""
+  """Create synced files of one step, one per directory. Returns
+  [(seed, path)] of those homed on `home` together with their directory (a
+  file is homed where its directory is, unless
+  CLIO_HASH_FS_LOCAL_INODE_HOME=1 homes it where it was made)."""
   files = []
   for k in range(dirs):
     ctx.ok(home, 'sh', cmd=f"mkdir {ctx.p(f'sz_{k}')}")
     p = ctx.p(f'sz_{k}/f')
     ctx.ok(home, 'write_file', path=p, size=_SZ_STEP, seed=k, fsync=True)
-    if inode_home(ctx, home, p) == home:
+    d = ctx.ok(home, 'stat', path=os.path.dirname(p))['ino']
+    if (inode_home(ctx, home, p) == home and
+        blob_hash(*tag_of_ino(d), 'd.0') % len(ctx.hosts) == home):
       files.append((k, p))
   ctx.check(len(files) >= want, f'only {len(files)} files homed on {home}')
   return files
