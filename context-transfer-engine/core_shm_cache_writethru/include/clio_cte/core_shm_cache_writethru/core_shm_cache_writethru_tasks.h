@@ -342,6 +342,20 @@ enum InvalidateMode : clio::run::u32 {
   kInvalidateDropAll = 5,
 };
 
+/** Modes from here on carry the container a drop is to be passed on to. */
+constexpr clio::run::u32 kInvalidateRelayUnit = 256;
+
+/**
+ * The mode that asks a third container to pass a drop on, for a sender that
+ * cannot reach the target itself. A build that does not know it refuses it.
+ * @param mode the drop to pass on
+ * @param target the container that is to drop
+ * @return the mode of the message to the third container
+ */
+inline clio::run::u32 RelayMode(clio::run::u32 mode, clio::run::u32 target) {
+  return (target + 1) * kInvalidateRelayUnit + mode;
+}
+
 using clio::cte::core::kDropOwedRc;
 
 /**

@@ -1119,12 +1119,7 @@ bool Runtime::ResendTo(clio::run::u32 node, OwedDrops *o) {
   }
   o->sent_all_ = o->all_;
   o->all_ = false;
-  auto *ipc = CLIO_IPC;
-  auto t = ipc->NewTask<InvalidateTask>(
-      clio::run::CreateTaskId(), pool_id_,
-      clio::run::PoolQuery::DirectId(node, 0.0f), mode, container_id_,
-      PackKeys(keys));
-  o->fut_ = ipc->Send(t);
+  o->fut_ = SendDrop(node, mode, keys);
   o->busy_ = true;
   return false;
 }
@@ -1171,12 +1166,58 @@ void Runtime::StopWaitingFor(const OwedKey &key) {
   }
 }
 
+clio::run::u32 Runtime::DropRoute(clio::run::u32 node) {
+  if (clio::cte::core::ContainerNodeAlive(pool_id_, node)) return node;
+  const clio::run::u32 n = clio::cte::core::PoolContainers(pool_id_);
+  const clio::run::u32 first = relay_next_.fetch_add(1);
+  for (clio::run::u32 i = 0; i < n; ++i) {
+    const clio::run::u32 c = (first + i) % n;
+    if (c != node && c != container_id_ &&
+        clio::cte::core::ContainerNodeAlive(pool_id_, c)) {
+      return c;
+    }
+  }
+  return node;
+}
+
+clio::run::Future<InvalidateTask> Runtime::SendDrop(
+    clio::run::u32 node, clio::run::u32 mode,
+    const std::vector<BlobKey> &keys) {
+  auto *ipc = CLIO_IPC;
+  const clio::run::u32 to = DropRoute(node);
+  auto t = ipc->NewTask<InvalidateTask>(
+      clio::run::CreateTaskId(), pool_id_,
+      clio::run::PoolQuery::DirectId(to, 0.0f),
+      to == node ? mode : RelayMode(mode, node), container_id_,
+      PackKeys(keys));
+  return ipc->Send(t);
+}
+
+clio::run::TaskResume Runtime::RelayDrop(
+    clio::run::shared_ptr<InvalidateTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    auto *ipc = CLIO_IPC;
+    const clio::run::u32 target = task->mode_ / kInvalidateRelayUnit - 1;
+    auto t = ipc->NewTask<InvalidateTask>(
+        clio::run::CreateTaskId(), pool_id_,
+        clio::run::PoolQuery::DirectId(target, 0.0f),
+        task->mode_ % kInvalidateRelayUnit, task->sender_node_,
+        task->keys_.str());
+    auto f = ipc->Send(t);
+    CLIO_CO_AWAIT(f);
+    const bool done = f.get() != nullptr && f->GetReturnCode() == 0;
+    task->SetReturnCode(done ? 0 : kDropOwedRc);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume Runtime::SendInvalidations(
     std::map<clio::run::u32, std::vector<BlobKey>> by_node, bool *ok,
     clio::run::u32 mode) {
   CLIO_TASK_BODY_BEGIN
   {
-    auto *ipc = CLIO_IPC;
     auto self = by_node.find(container_id_);
     if (self != by_node.end()) {
       // A cache without a segment (serving tasks only) has nothing here.
@@ -1193,13 +1234,8 @@ clio::run::TaskResume Runtime::SendInvalidations(
       std::vector<clio::run::u32> nodes;
       std::vector<clio::run::Future<InvalidateTask>> futs;
       for (const auto &e : by_node) {
-        // No network timeout: a send to a node held dead fails at once.
-        auto t = ipc->NewTask<InvalidateTask>(
-            clio::run::CreateTaskId(), pool_id_,
-            clio::run::PoolQuery::DirectId(e.first, 0.0f), mode,
-            container_id_, PackKeys(e.second));
         nodes.push_back(e.first);
-        futs.push_back(ipc->Send(t));
+        futs.push_back(SendDrop(e.first, mode, e.second));
       }
       for (size_t i = 0; i < futs.size(); ++i) {
         CLIO_CO_AWAIT(futs[i]);
@@ -1305,6 +1341,10 @@ clio::run::TaskResume Runtime::Invalidate(
     clio::run::shared_ptr<InvalidateTask> &task) {
   CLIO_TASK_BODY_BEGIN
   {
+    if (task->mode_ >= kInvalidateRelayUnit) {
+      CLIO_CO_AWAIT(RelayDrop(task));
+      CLIO_CO_RETURN;
+    }
     std::vector<BlobKey> keys = UnpackKeys(task->keys_.str());
     const clio::run::u32 sender = task->sender_node_;
     std::map<clio::run::u32, std::vector<BlobKey>> fan;

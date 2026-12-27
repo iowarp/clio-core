@@ -566,6 +566,30 @@ class Runtime : public clio::cte::core::CoreInterposer {
   std::map<clio::run::u32, std::vector<BlobKey>> HomeApply(
       const std::vector<BlobKey> &keys, clio::run::u32 writer);
   /**
+   * Where to send a drop: the node itself or, while this node holds it dead
+   * though it may still serve its copies (a broken link), another live node
+   * that passes it on -- a different one each time.
+   * @param node the container that is to drop
+   * @return the container to send to
+   */
+  clio::run::u32 DropRoute(clio::run::u32 node);
+  /**
+   * Send a drop to a node, through a third one if need be (DropRoute). No
+   * network timeout: a send to a node held dead fails at once.
+   * @param node the container that is to drop
+   * @param mode what to drop (InvalidateMode)
+   * @param keys the blobs or tags
+   * @return the message; rc 0 once the node dropped its copies
+   */
+  clio::run::Future<InvalidateTask> SendDrop(clio::run::u32 node,
+                                             clio::run::u32 mode,
+                                             const std::vector<BlobKey> &keys);
+  /**
+   * Pass on a drop for a sender that cannot reach its target (RelayMode).
+   * @param task the sender's message; its return code is the target's answer
+   */
+  clio::run::TaskResume RelayDrop(clio::run::shared_ptr<InvalidateTask> &task);
+  /**
    * Tell nodes to drop their copies of changed blobs and wait until each has.
    * One that most nodes hold dead counts as told: it drops everything when it
    * is back. One that hasn't confirmed after drop_wait_ms is told again in the
@@ -638,6 +662,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void StopWaitingFor(const OwedKey &key);
   /** Pause before a node that didn't confirm is asked again (us). */
   static constexpr double kDropRetryUs = 100000.0;
+  std::atomic<clio::run::u32> relay_next_{0};  ///< DropRoute: where to look first
   /** Most single drops remembered per node; beyond, it drops everything. */
   static constexpr size_t kMaxOwedDrops = 4096;
   /** @return kMaxOwedDrops, or what CLIO_TEST_SHM_OWED_DROPS says. */
