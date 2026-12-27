@@ -321,6 +321,10 @@ def run_one(cl, t, hosts, log):
   if (cl.fs_backend in ('single_fs', 'shm_single') and
       t['name'] in SINGLE_FS_UNSUP):
     unsup = SINGLE_FS_UNSUP[t['name']]
+  elif t['group'] == 'safe' and cl.profile != 'safe':
+    # Without the array nothing dies when a test kills a disk, and the test
+    # passes without having tested anything.
+    unsup = 'needs the safe_bdev array of --profile safe'
   elif t.get('needs_replication') and cl.replication == 'none':
     unsup = ('needs a copy on another node; --replication none keeps one '
              'copy, so a down node\'s data and metadata are unavailable')
