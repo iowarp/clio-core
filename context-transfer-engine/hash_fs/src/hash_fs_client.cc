@@ -1446,10 +1446,13 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
   h.attr_timeout_s = 0.0;
   h.writeback = false;
   h.negative_timeout_s = 0.0;  // a create elsewhere must show up at once
-  h.keep_pages = true;
   // How many containers share the namespace. With several, another node may
   // remove or replace a name at any time: the kernel must ask, or an
   // open(O_CREAT) of a name just removed elsewhere fails with ENOENT (#1323).
+  // Nor may it keep a file's pages from one open to the next: a node that was
+  // down serves its old copy until the changes it missed reach it, and a page
+  // read then has the file's current size and mtime, so nothing would ever
+  // tell the kernel to read it again (#1801).
   auto *ipc = CLIO_CPU_IPC;
   auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
                                         clio::run::PoolQuery::Local(),
@@ -1460,6 +1463,7 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
     const bool alone = std::strtoul(fut->results_.begin()->second.c_str(),
                                     nullptr, 10) == 1;
     if (alone) h.entry_timeout_s = 1.0;
+    h.keep_pages = alone;
   }
   return h;
 }
