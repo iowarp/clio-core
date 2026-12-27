@@ -650,6 +650,31 @@ def t_readdir_mut(ctx):
     many('unlink_many', f'churn{rnd}_', 100)
 
 
+@test('renamed_open_file', 'posix', max_nodes=1)
+def t_renamed_open_file(ctx):
+  """A descriptor follows its file when the file is renamed and another one
+  takes the old name: fstat, ftruncate, read and write are the file's own."""
+  a, b = ctx.p('a'), ctx.p('b')
+  ctx.ok(0, 'write_file', path=a, size=MiB, seed=1)
+  h = ctx.ok(0, 'open', path=a, flags='rw')
+  ino = ctx.ok(0, 'fstat', h=h)['ino']
+  ctx.ok(0, 'rename', src=a, dst=b)
+  st = ctx.ok(0, 'fstat', h=h)
+  ctx.check((st['ino'], st['size']) == (ino, MiB), f'after the rename: {st}')
+  ctx.ok(0, 'write_file', path=a, size=300, seed=2)
+  st = ctx.ok(0, 'fstat', h=h)
+  ctx.check((st['ino'], st['size']) == (ino, MiB),
+            f'fstat describes the new file of that name: {st}')
+  bad = ctx.ok(0, 'fpread_verify', h=h, off=0, length=MiB, seed=1)
+  ctx.check(bad is None, f'read through the descriptor: {bad}')
+  ctx.ok(0, 'ftruncate', h=h, size=1000)
+  ctx.check(ctx.ok(0, 'fstat', h=h)['size'] == 1000, 'size after ftruncate')
+  ctx.ok(0, 'close', h=h)
+  ctx.check(ctx.ok(0, 'stat', path=b)['size'] == 1000, 'size by the new name')
+  ctx.check(ctx.ok(0, 'verify_file', path=a, size=300, seed=2)['ok'],
+            'the other file was changed')
+
+
 @test('unlinked_open_file', 'posix', max_nodes=1)
 def t_unlinked_open_file(ctx):
   """The temp-file pattern (SQLite, Python's TemporaryFile): create, write,

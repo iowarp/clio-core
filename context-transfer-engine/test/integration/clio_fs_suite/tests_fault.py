@@ -3739,13 +3739,20 @@ def _must_survive(ctx, ret):
 
 
 def _check_appends(ctx, path, want, maybe):
-  """Wait until the file has all of it, then check it from every node."""
+  """Wait until the file has all of it, then check it from every node. An
+  append no fsync covered may be left as zeros by a crash: its place was
+  reserved, its bytes died with a node. Never more of them than such appends
+  (`maybe`, and one in flight per writer)."""
   size, end = 64 * sum(len(w) for w in want.values()), time.time() + 60
   while time.time() < end and ctx.ok(0, 'stat', path=path)['size'] < size:
     time.sleep(2)
   time.sleep(5)
   for i in range(len(ctx.hosts)):
-    check_records(ctx, i, path, want, maybe)
+    check_records(ctx, i, path, want, maybe, zeros_ok=True)
+    zero = ctx.metrics.get(f'node{i}_zero_records', 0)
+    unsynced = sum(len(m) for m in maybe.values()) + len(want)
+    ctx.check(zero <= unsynced, f'node{i}: {zero} records of zeros, but only '
+                                f'{unsynced} appends were not fsynced')
 
 
 @test('appends_of_restarted_writer', 'fault', min_nodes=3,

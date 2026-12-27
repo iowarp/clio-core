@@ -982,6 +982,14 @@ class Client : public clio::cte::core::Client,
     return true;
   }
 
+  /**
+   * Attributes of a file by its inode, whatever names it has.
+   * @param tag the file
+   * @param out receives them
+   * @return 0, or -1 with errno set (ESTALE: the file was deleted)
+   */
+  int StatTag(const clio::cte::core::TagId &tag, clio::cte::fs::FsStat *out);
+
   /** @return true and the size of an existing path; false otherwise. */
   bool GetSize(const std::string &path, clio::run::u64 *size) {
     bool exists = false;
@@ -1155,9 +1163,6 @@ class Client : public clio::cte::core::Client,
   void NoteWrite(int fd, const OpenFile &of);
   /** Report a change of an inode's attributes to the StatCache. */
   void NoteInode(const clio::cte::core::TagId &tag);
-  /** Stat an open file by its inode (its name may have moved or gone);
-   *  needs the StatCache. @return 0, or -1 with errno */
-  int StatTag(const clio::cte::core::TagId &tag, clio::cte::fs::FsStat *out);
 
   /**
    * Hand the file's home whatever this process buffered of the file. hash_fs
@@ -1326,15 +1331,14 @@ class Client : public clio::cte::core::Client,
   bool Create(const std::string &pool_name) override;
 
   /**
-   * Filesystem::StatFdInfo: fstat(2) into an FsStat -- the same answer as
-   * stat(2) of the file's path, or (the name is gone) its size alone.
+   * Filesystem::StatFdInfo: fstat(2) into an FsStat, by the file's inode: the
+   * name it was opened by may be gone, or be another file's by now.
    */
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override {
     OpenFile of;
     if (!LookupFd(fd, &of)) return -1;
-    if (stat_cache_ != nullptr && !of.tag.IsNull()) return StatTag(of.tag, out);
-    if (StatPathInfo(of.path, out) == 0) return 0;
-    return StatFd(fd, out);
+    if (!of.tag.IsNull()) return StatTag(of.tag, out);
+    return StatPathInfo(of.path, out);
   }
 
 
@@ -1402,12 +1406,9 @@ class Client : public clio::cte::core::Client,
     if (!LookupFd(fd, &of)) {
       return -1;
     }
-    clio::run::u64 size = 0;
-    if (!GetSize(of.path, &size)) {
-      errno = EBADF;
-      return -1;
-    }
-    FillStat(buf, of.path, size);
+    const FsOff size = SizeFd(fd);  // by inode: the name may have moved
+    if (size < 0) return -1;
+    FillStat(buf, of.path, static_cast<clio::run::u64>(size));
     return 0;
   }
 

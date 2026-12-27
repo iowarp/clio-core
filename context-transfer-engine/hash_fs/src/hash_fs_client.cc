@@ -296,6 +296,10 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     return -1;
   }
   std::string path = StripClioPrefix(raw_path);
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   std::unique_ptr<ChangeNote> note;  // reported once fds_ has the descriptor
   if ((flags & O_CREAT) != 0) {
     note = std::make_unique<ChangeNote>(this, path, /*names=*/true);
@@ -1114,6 +1118,10 @@ int Client::RenamePath(const std::string &raw_src, const std::string &raw_dst) {
     errno = EIO;
     return -1;
   }
+  if (FsNameTooLong(raw_dst)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   ChangeNote note_src(this, StripClioPrefix(raw_src), /*names=*/true);
   ChangeNote note_dst(this, StripClioPrefix(raw_dst), /*names=*/true);
   auto t = AsyncRename(StripClioPrefix(raw_src), StripClioPrefix(raw_dst));
@@ -1218,6 +1226,10 @@ int Client::StatPathInfo(const std::string &raw_path,
     return -1;
   }
   const std::string path = StripClioPrefix(raw_path);
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   NS_STAT_FAST_PATH
   StatItem item;
   if (stat_cache_ != nullptr) {
@@ -1243,10 +1255,20 @@ int Client::StatPathInfo(const std::string &raw_path,
 int Client::StatTag(const clio::cte::core::TagId &tag,
                     clio::cte::fs::FsStat *out) {
   StatItem item;
-  const int rc = stat_cache_->StatId(FsPack(tag), /*is_dir=*/false, &item);
+  int rc = 0;
+  if (stat_cache_ != nullptr) {
+    rc = stat_cache_->StatId(FsPack(tag), /*is_dir=*/false, &item);
+  } else {
+    auto t = AsyncGetattr(FsIdStatPath(FsPack(tag)));
+    t.Wait();
+    rc = TaskErrno(t->GetReturnCode());
+    if (rc == 0 && t->exists_ == 0) rc = ENOENT;
+    if (rc == 0) FillItem(*t, &item);
+  }
   *out = item.st;
-  errno = rc;
-  return rc == 0 ? 0 : -1;
+  if (rc == 0) return 0;
+  errno = rc == ENOENT ? kFsFileGoneErrno : rc;
+  return -1;
 }
 
 void Client::FillItem(const NodeAttr &a, StatItem *out) {
@@ -1371,6 +1393,10 @@ int Client::MkdirPath(const std::string &path, uint32_t mode) {
     errno = EIO;
     return -1;
   }
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   ChangeNote note(this, path, /*names=*/true);
   NS_FAST_PATH(FsMkdir(path, mode))
   auto t = AsyncMkdir(path);
@@ -1399,6 +1425,10 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
     errno = EIO;
     return -1;
   }
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   ChangeNote note(this, path, /*names=*/true);
   NS_FAST_PATH(FsSymlink(target, path))
   auto t = AsyncSymlink(target, path);
@@ -1408,6 +1438,10 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
 int Client::LinkPath(const std::string &target, const std::string &link) {
   if (!EnsureInit()) {
     errno = EIO;
+    return -1;
+  }
+  if (FsNameTooLong(link)) {
+    errno = ENAMETOOLONG;
     return -1;
   }
   ChangeNote note_target(this, target, /*names=*/false);

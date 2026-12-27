@@ -91,11 +91,6 @@ inline clio::run::u64 NowUtcNs() {
 }
 
 
-/** Stable inode number: the packed id (0 maps to 1: st_ino 0 = no inode). */
-inline clio::run::u64 InoFromPacked(clio::run::u64 packed) {
-  return packed ? packed : 1;
-}
-
 // ---- extended-attribute (xattr) blob (de)serialization ----
 // A file's xattrs are stored as ONE blob under the global xattr tag, named by
 // the file's packed id (decimal). Payload = repeated records

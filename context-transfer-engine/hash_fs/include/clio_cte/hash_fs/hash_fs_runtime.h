@@ -3514,11 +3514,7 @@ class Runtime : public clio::run::Container {
   clio::run::PoolQuery PageQuery(const clio::cte::core::TagId &tag,
                                  const std::string &page);
   /** A handle whose file was deleted by a stand-in for its home. */
-#ifdef ESTALE
-  static constexpr clio::run::u32 kFileGoneErrno = ESTALE;
-#else
-  static constexpr clio::run::u32 kFileGoneErrno = EIO;
-#endif
+  static constexpr clio::run::u32 kFileGoneErrno = kFsFileGoneErrno;
   /**
    * Whether a page its owner calls deleted (kBlobGoneRc) was deleted with
    * this file, and not with an earlier one of the same id: then the page is

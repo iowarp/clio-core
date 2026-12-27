@@ -234,13 +234,15 @@ int Client::StatPathInfo(const std::string &path,
   const int rc = hfs::Client::StatPathInfo(path, out);
   if (rc != 0) return rc;
   // Unpublished writes are this process's, through one of its descriptors.
-  const std::string bare = hfs::StripClioPrefix(path);
+  // Found by inode: the name may have been another file's when it was opened.
   u64 id = 0;
   {
     std::lock_guard<std::mutex> g(fd_mu_);
     for (const auto &kv : fds_) {
-      if (kv.second.path == bare && !kv.second.tag.IsNull()) {
-        id = hfs::FsPack(kv.second.tag);
+      if (kv.second.tag.IsNull()) continue;
+      const u64 packed = hfs::FsPack(kv.second.tag);
+      if (hfs::InoFromPacked(packed) == out->st_ino) {
+        id = packed;
         break;
       }
     }
