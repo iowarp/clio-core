@@ -1606,10 +1606,8 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
     if (alone) h.entry_timeout_s = 1.0;
     h.keep_pages = alone;
   }
-  // Another node's change to a name must show up at once: with several
-  // containers the names are kept in this process, under leases (StatCache),
-  // and the kernel asks each time.
-  if (!h.writeback) h.entry_timeout_s = 0.0;
+  // With several containers the names are kept in this process instead, under
+  // leases (StatCache), and the kernel asks each time.
   return h;
 }
 
