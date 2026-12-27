@@ -1440,14 +1440,16 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
   clio::cte::fs::FsCacheHints h;
   // 0: hard links. The mount gives each name its own kernel inode, so an
   // unlink through one name cannot expire attributes cached under another
-  // (link count, ctime). Names, pages and writeback stay cached.
+  // (link count, ctime). For the same reason no writeback cache: with it the
+  // kernel trusts the size it tracks per inode, so a file grown through one
+  // name keeps its old size, and old end, under the others.
   h.attr_timeout_s = 0.0;
-  h.entry_timeout_s = 1.0;
+  h.writeback = false;
   h.negative_timeout_s = 0.0;  // a create elsewhere must show up at once
   h.keep_pages = true;
-  // How many containers share the namespace: with one, every change to a
-  // file reaches this node's container, so a size the kernel tracks itself
-  // (writeback) stays right for this mount's own writers.
+  // How many containers share the namespace. With several, another node may
+  // remove or replace a name at any time: the kernel must ask, or an
+  // open(O_CREAT) of a name just removed elsewhere fails with ENOENT (#1323).
   auto *ipc = CLIO_CPU_IPC;
   auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
                                         clio::run::PoolQuery::Local(),
@@ -1455,8 +1457,9 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
   auto fut = ipc->Send(task);
   fut.Wait();
   if (fut->GetReturnCode() == 0 && !fut->results_.empty()) {
-    h.writeback = std::strtoul(fut->results_.begin()->second.c_str(),
-                               nullptr, 10) == 1;
+    const bool alone = std::strtoul(fut->results_.begin()->second.c_str(),
+                                    nullptr, 10) == 1;
+    if (alone) h.entry_timeout_s = 1.0;
   }
   return h;
 }
