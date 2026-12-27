@@ -295,6 +295,10 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     return -1;
   }
   std::string path = StripClioPrefix(raw_path);
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
                      static_cast<clio::run::u32>(mode));
   t.Wait();
@@ -1093,6 +1097,10 @@ int Client::RenamePath(const std::string &raw_src, const std::string &raw_dst) {
     errno = EIO;
     return -1;
   }
+  if (FsNameTooLong(raw_dst)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   auto t = AsyncRename(StripClioPrefix(raw_src), StripClioPrefix(raw_dst));
   t.Wait();
   if (t->GetReturnCode() != 0) {
@@ -1196,6 +1204,29 @@ uint32_t GetattrMode(const TaskT &t) {
   return type | perm;
 }
 
+/**
+ * The attributes of a Getattr reply.
+ * @param t the finished task of a file that exists
+ * @param ino inode number to report if the reply has none
+ * @param out receives them
+ */
+template <typename TaskT>
+void FillFsStat(const TaskT &t, clio::run::u64 ino,
+                clio::cte::fs::FsStat *out) {
+  out->st_dev = kClioStDev;
+  out->st_ino = t.ino_ != 0 ? t.ino_ : ino;
+  out->st_mode = GetattrMode(t);
+  out->st_nlink = t.nlink_ != 0 ? t.nlink_ : (t.is_dir_ ? 2 : 1);
+  out->st_uid = t.uid_ != 0xFFFFFFFFu ? t.uid_ : CTP_SYSTEM_INFO->uid_;
+  out->st_gid = t.gid_ != 0xFFFFFFFFu ? t.gid_ : CTP_SYSTEM_INFO->gid_;
+  out->st_size = static_cast<int64_t>(t.size_);
+  out->st_blksize = kCfsBlkSize;
+  out->st_blocks = static_cast<int64_t>((t.size_ + 511) / 512);
+  out->st_atime_ns = static_cast<int64_t>(t.atime_);
+  out->st_mtime_ns = static_cast<int64_t>(t.mtime_);
+  out->st_ctime_ns = static_cast<int64_t>(t.ctime_);
+}
+
 }  // namespace
 
 int Client::StatPathInfo(const std::string &raw_path,
@@ -1206,6 +1237,10 @@ int Client::StatPathInfo(const std::string &raw_path,
     return -1;
   }
   const std::string path = StripClioPrefix(raw_path);
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   NS_STAT_FAST_PATH
   auto t = AsyncGetattr(path);
   if (WaitNsTask(t) != 0) return -1;
@@ -1213,24 +1248,30 @@ int Client::StatPathInfo(const std::string &raw_path,
     errno = ENOENT;
     return -1;
   }
-  out->st_dev = kClioStDev;
-  out->st_ino = t->ino_ != 0 ? t->ino_ : SyntheticInode(path);
-  out->st_mode = GetattrMode(*t);
-  out->st_nlink = t->nlink_ != 0 ? t->nlink_ : (t->is_dir_ ? 2 : 1);
-  out->st_uid = t->uid_ != 0xFFFFFFFFu ? t->uid_ : CTP_SYSTEM_INFO->uid_;
-  out->st_gid = t->gid_ != 0xFFFFFFFFu ? t->gid_ : CTP_SYSTEM_INFO->gid_;
-  out->st_size = static_cast<int64_t>(t->size_);
-  out->st_blksize = kCfsBlkSize;
-  out->st_blocks = static_cast<int64_t>((t->size_ + 511) / 512);
-  out->st_atime_ns = static_cast<int64_t>(t->atime_);
-  out->st_mtime_ns = static_cast<int64_t>(t->mtime_);
-  out->st_ctime_ns = static_cast<int64_t>(t->ctime_);
+  FillFsStat(*t, SyntheticInode(path), out);
+  return 0;
+}
+
+int Client::StatTag(const clio::cte::core::TagId &tag,
+                    clio::cte::fs::FsStat *out) {
+  *out = clio::cte::fs::FsStat();
+  auto t = AsyncGetattr(FsIdStatPath(PackTag(tag)));
+  if (WaitNsTask(t) != 0) return -1;
+  if (t->exists_ == 0) {
+    errno = kFsFileGoneErrno;
+    return -1;
+  }
+  FillFsStat(*t, PackTag(tag), out);
   return 0;
 }
 
 int Client::MkdirPath(const std::string &path, uint32_t mode) {
   if (!EnsureInit()) {
     errno = EIO;
+    return -1;
+  }
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
     return -1;
   }
   NS_FAST_PATH(FsMkdir(path, mode))
@@ -1259,6 +1300,10 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
     errno = EIO;
     return -1;
   }
+  if (FsNameTooLong(path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
   NS_FAST_PATH(FsSymlink(target, path))
   auto t = AsyncSymlink(target, path);
   return WaitNsTask(t);
@@ -1267,6 +1312,10 @@ int Client::SymlinkPath(const std::string &target, const std::string &path) {
 int Client::LinkPath(const std::string &target, const std::string &link) {
   if (!EnsureInit()) {
     errno = EIO;
+    return -1;
+  }
+  if (FsNameTooLong(link)) {
+    errno = ENAMETOOLONG;
     return -1;
   }
   auto t = AsyncLink(target, link);

@@ -46,6 +46,7 @@
 #ifndef CLIO_CTE_HASH_FS_FS_SHARD_H_
 #define CLIO_CTE_HASH_FS_FS_SHARD_H_
 
+#include <cerrno>
 #include <cstring>
 #include <string>
 
@@ -135,6 +136,30 @@ inline std::string FsLeaf(const std::string &path) {
   if (s == "/") return std::string();
   size_t slash = s.find_last_of('/');
   return slash == std::string::npos ? s : s.substr(slash + 1);
+}
+
+/** Stable inode number: the packed id (0 maps to 1: st_ino 0 = no inode). */
+inline clio::run::u64 InoFromPacked(clio::run::u64 packed) {
+  return packed ? packed : 1;
+}
+
+/** errno of a call through a descriptor whose file was deleted for good. */
+#ifdef ESTALE
+inline constexpr int kFsFileGoneErrno = ESTALE;
+#else
+inline constexpr int kFsFileGoneErrno = EIO;
+#endif
+
+/** Longest name of a directory entry, in bytes (NAME_MAX). */
+inline constexpr size_t kFsMaxName = 255;
+
+/**
+ * Whether the last component of `path` is longer than a name may be.
+ * @param path absolute path
+ * @return true if creating or looking it up must fail with ENAMETOOLONG
+ */
+inline bool FsNameTooLong(const std::string &path) {
+  return FsLeaf(path).size() > kFsMaxName;
 }
 
 /**
