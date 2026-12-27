@@ -2886,7 +2886,8 @@ class Runtime : public clio::run::Container {
                                  clio::run::u64 new_size,
                                  clio::run::u64 old_size, PageCut *out);
   /**
-   * Overwrite the rest of a shrunk file's last page with zeros.
+   * Overwrite the rest of a shrunk file's last page with zeros, then cut the
+   * page's length back to the new end.
    * @param id the file, for the log
    * @param tag its tag
    * @param from the new end

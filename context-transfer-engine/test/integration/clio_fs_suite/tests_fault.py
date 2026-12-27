@@ -2052,7 +2052,10 @@ def _change_while_cut_off(ctx, v, how, path, handle, seed):
     r = ctx.ok(v, 'sh', cmd=f'timeout -s KILL 30 chmod 600 {path}')
     got = f'rc {r["rc"]} {r["err"].strip()[-150:]}'
   else:
-    for off in range(0, ctx.ok(v, 'fstat', h=handle)['size'], MiB):
+    # A node that is cut off may refuse the fstat as well (#1788).
+    st = ctx.call(v, 'fstat', h=handle)
+    got = st.get('err')
+    for off in range(0, st['ret']['size'] if st.get('ok') else 0, MiB):
       got = [off, ctx.call(v, 'fpwrite', h=handle, off=off, length=_SZ_STEP,
                            seed=seed).get('err'),
              ctx.call(v, 'fsync', h=handle).get('err')]
@@ -4370,6 +4373,12 @@ def _bring_back(ctx, i, reboot=False):
     ctx.cl.start_runtime(h)
   finally:
     ctx.cl.extra_env.pop('CLIO_TEST_BOOT_ID', None)
+  ctx.check(ctx.cl.runtime_up(h), f'{h} runtime did not restart')
+  time.sleep(3)
+  ctx.check(ctx.cl.mount(h), f'{h} remount failed')
+  ctx.cl.agents.pop(h, None)
+
+
 def _cut_bytes_seen(ctx, nodes, files, hole, size):
   """Read the hole of every (seed, path) in `files` on each of `nodes`.
   Returns (wrong, refused), both {seed: {node: what}}: `wrong` has a size

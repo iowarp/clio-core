@@ -1068,6 +1068,16 @@ clio::run::TaskResume Runtime::ZeroPageTail(clio::run::u64 id,
     }
     zoff += zlen;
   }
+  // The zeros stay in the page's storage; its length goes back to the cut. A
+  // blob reaching past it then holds bytes written after this truncate, which
+  // is how a late size raise is judged (SurvivingEnd, #1662).
+  clio::run::u32 crc = 0;
+  CLIO_CO_AWAIT(CutPage(tag, page, from % kFsPageSize, &crc));
+  if (crc != 0 && !clio::cte::core::IsBlobAbsentRc(crc)) {
+    HLOG(kWarning, "filesystem: cutting page {} of {} back to {} failed rc={}",
+         page, id, from % kFsPageSize, crc);
+    *rc = ReadErrno(crc);
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
