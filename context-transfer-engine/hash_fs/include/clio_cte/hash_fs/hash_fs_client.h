@@ -871,7 +871,9 @@ class Client : public clio::cte::core::Client,
       }
       ret = static_cast<FsSsize>(got);
     } else {
-      errno = t->GetReturnCode() == EHOSTDOWN ? EHOSTDOWN : EIO;
+      // "The file was deleted" is an answer, not a failed disk (#1795).
+      const int rc = static_cast<int>(t->GetReturnCode());
+      errno = rc == EHOSTDOWN || rc == kFsFileGoneErrno ? rc : EIO;
       ret = -1;
     }
     ipc->ReleaseScratchBuffer(shm, done);
