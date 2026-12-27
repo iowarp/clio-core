@@ -581,6 +581,22 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   CLIO_TASK_BODY_END
 }
 
+/**
+ * Log an open or create that fails with EIO or with a code of our own, which
+ * its caller sees as EIO too: from outside no step can be told from another.
+ * @param path what was to be opened or created
+ * @param step the step that failed
+ * @param at the container that step was sent to
+ * @param rc its result; success and other errors of a program are not logged
+ */
+static void LogCreateEio(const std::string &path, const char *step,
+                         clio::run::u32 at, clio::run::u32 rc) {
+  constexpr clio::run::u32 kLastErrno = 133;  // EHWPOISON
+  if (rc != EIO && rc <= kLastErrno) return;
+  HLOG(kWarning, "filesystem: opening or creating {} fails: {} (container {}, "
+       "rc {})", path, step, at, rc);
+}
+
 clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
                                         clio::run::u64 &parent) {
   CLIO_TASK_BODY_BEGIN
@@ -601,6 +617,8 @@ clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
   ev_open.p1_ = ev::Now();
   if (perc == 0) parent = pe.id_;
   if (perc != 0) {
+    LogCreateEio(path, "finding its directory", container_id_,
+                 static_cast<clio::run::u32>(perc));
     // handle_ = 0 means ENOENT to the client. A create whose parent is gone
     // says so outright: a caller that forgets to check the handle must not
     // think it created a file in a removed directory.
@@ -647,6 +665,7 @@ clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
     const unsigned long long ev_o0 = er.created_ ? ev::Now() : 0;
     CLIO_CO_AWAIT(CallInodeOwner(kShardInodeOpen, o, orr));
     ev::Span(ev::kFsCrOpen, ev_o0, ev::Now());
+    LogCreateEio(path, "opening its inode", InodeOwner(o.id_), orr.rc_);
     if (orr.rc_ == ENOENT) {
       // The name led to an inode that is gone. A rename over the name (or
       // an unlink + create) between the two stages did that: the name
@@ -757,20 +776,6 @@ clio::run::TaskResume Runtime::CreateEntry(FsReq r, clio::run::u32 type,
   if (opened != nullptr) *opened = FsResp();
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
-}
-
-/**
- * Log a create that fails with EIO, which no caller can tell from any other.
- * @param path what was to be created
- * @param step the step that failed
- * @param at the container that step was sent to
- * @param rc its error; anything but EIO is not logged
- */
-static void LogCreateEio(const std::string &path, const char *step,
-                         clio::run::u32 at, clio::run::u32 rc) {
-  if (rc != EIO) return;
-  HLOG(kWarning, "filesystem: creating {} fails with EIO: {} (container {})",
-       path, step, at);
 }
 
 clio::run::TaskResume Runtime::CreateEntryOnce(
@@ -1012,6 +1017,8 @@ clio::run::TaskResume Runtime::OpenName(OpenTask *task, const FsReq &name,
         er.type_ = e.type_;
       } else if (lrc != ENOENT) {
         er.rc_ = static_cast<clio::run::u32>(lrc);
+        LogCreateEio(FsJoin(r.dir_, r.leaf_), "looking for the name",
+                     container_id_, er.rc_);
       } else {
         // fs_cr_lookup: the name is free, so a create follows.
         ev::Span(ev::kFsCrLookup, ev_l0, ev::Now());
