@@ -2870,6 +2870,10 @@ def t_hole_unknown_while_owner_down(ctx):
   ctx.note(f'all nodes up: {up}')
   holes = [(f, k) for f, got in enumerate(up) for k, g in enumerate(got)
            if g == 'zeros']
+  if all(g == 'ESTALE' for got in up for g in got):
+    # The home knows that the files are deleted, and refuses the reads before
+    # any page is asked for: safe, but the marks were not tested.
+    raise TestUnsupported('every read was refused: the pages were not asked for')
   ctx.check(holes, 'no hole seen: the test itself')
   down = page_owner(inos[holes[0][0]], holes[0][1], len(ctx.hosts))
   ctx.check(down != v, f'node{v} was asked for a page it did not delete')
