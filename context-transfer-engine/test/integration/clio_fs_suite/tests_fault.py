@@ -4410,11 +4410,17 @@ def _cut_bytes_seen(ctx, nodes, files, hole, size):
   return wrong, refused
 
 
+def _copy_away(err):
+  """Whether an error says that no copy can be reached: EIO, or EHOSTDOWN
+  when the CTE knows that a node that is down may have one (#1761)."""
+  return 'EIO' in str(err) or 'EHOSTDOWN' in str(err)
+
+
 def _check_hole_owner_down(ctx, owner, files, hole, size):
   """Kill node `owner`, read the holes of `files` on the others, bring it
   back and read them on every node. While it is down its stand-in cannot tell
-  a hole from a page it was never sent, so EIO is a right answer then (rc 63);
-  other bytes than zeros never are."""
+  a hole from a page it was never sent, so an error is a right answer then:
+  EIO, or EHOSTDOWN (#1761); other bytes than zeros never are."""
   n = len(ctx.hosts)
   ctx.cl.kill_runtime(ctx.hosts[owner])
   wrong, refused = _cut_bytes_seen(ctx, [i for i in range(n) if i != owner],
@@ -4424,8 +4430,8 @@ def _check_hole_owner_down(ctx, owner, files, hole, size):
     ctx.note(f'owner down, refused: {list(refused.items())[:2]}')
   ctx.check(not wrong, f'owner down, not a hole any more: {wrong}')
   odd = {k: v for k, v in refused.items()
-         if any('EIO' not in w for w in v.values())}
-  ctx.check(not odd, f'owner down, refused with something but EIO: {odd}')
+         if not all(_copy_away(w) for w in v.values())}
+  ctx.check(not odd, f'owner down, refused with another error: {odd}')
   _restart_node(ctx, owner)
   wrong, refused = _cut_bytes_seen(ctx, range(n), files, hole, size)
   ctx.check(not wrong and not refused,
@@ -4491,9 +4497,9 @@ def _check_sizes(ctx, when, files, nodes, wrong, steps=_SZ_STEPS):
 
 def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
   """Like _check_sizes while both nodes that hold a file's older parts are
-  down: EIO is then the honest answer and is counted; a wrong size, wrong
-  bytes or any other error is not. A path needs its directory, which is
-  homed on `home` like the file (_files_homed_on) and unchanged since, so its
+  down: EIO or EHOSTDOWN is then the honest answer and is counted; a wrong
+  size, wrong bytes or any other error is not. A path needs its directory,
+  which is homed on `home` like the file (_files_homed_on) and unchanged since, so its
   two copies are down; a read that fails needs a page whose owner is `home`
   (inos: path -> inode), or a live node had a copy and EIO is wrong too."""
   eio = {'stat': 0, 'verify_file': 0}
@@ -4503,8 +4509,8 @@ def _check_sizes_or_eio(ctx, when, files, nodes, wrong, home, inos):
                      ('verify_file', dict(size=_SZ_STEPS * _SZ_STEP, seed=k))):
         r = ctx.verdict(i, op, path=p, **kw)
         if not r.get('ok'):
-          ctx.check('EIO' in str(r.get('err')), f'{when}: {op}({p}) on node '
-                                                f'{i}: {r.get("err")}')
+          ctx.check(_copy_away(r.get('err')), f'{when}: {op}({p}) on node '
+                                              f'{i}: {r.get("err")}')
           eio[op] += 1
           owner = page_owner(inos[p], 0, len(ctx.hosts))
           ctx.check(op == 'stat' or owner == home,
