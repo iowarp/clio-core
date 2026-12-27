@@ -37,6 +37,7 @@
  */
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_runtime/ipc/ipc_run2run.h>
 #include <clio_runtime/peer_protocols.h>
 #include <clio_runtime/protocol.h>
 #include <clio_runtime/task_archives.h>
@@ -49,6 +50,7 @@
 #include <cerrno>
 #include <chrono>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -172,6 +174,27 @@ static void Send(clio::run::SaveTaskArchive *save,
   }
   ctp::ipc::GlobalDeserialize<std::vector<char>> in(wire);
   in(*load);
+}
+
+TEST_CASE("Protocol - no two sends share a key", "[protocol]") {
+  // An answer finds its task by this key. A key used again would hand the
+  // late answer to a task that had given up to another one.
+  constexpr size_t kThreads = 4, kEach = 20000;
+  std::vector<std::vector<size_t>> got(kThreads);
+  std::vector<std::thread> threads;
+  for (size_t t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&got, t] {
+      for (size_t i = 0; i < kEach; ++i) {
+        got[t].push_back(clio::run::IpcManagerRun2Run::NewSendKey());
+      }
+    });
+  }
+  for (std::thread &t : threads) t.join();
+  std::set<size_t> all;
+  for (const auto &keys : got) all.insert(keys.begin(), keys.end());
+  REQUIRE(all.size() == kThreads * kEach);
+  REQUIRE(*all.begin() != 0);
+  REQUIRE(*all.rbegin() < ~size_t(0) / 2);  // the probe keys are at the top
 }
 
 TEST_CASE("Protocol - a foreign message is read no further", "[protocol]") {

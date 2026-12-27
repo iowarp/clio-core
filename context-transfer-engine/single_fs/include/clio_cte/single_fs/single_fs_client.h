@@ -156,18 +156,19 @@ class Client : public clio::run::ContainerClient,
                    const std::string &value, int flags) override;
   /**
    * single_fs serves one node, so a mount may cache like a local
-   * filesystem: attributes and names for a second, pages across opens while
-   * a file is unchanged, and the writeback cache.
+   * filesystem: names for a second, and pages across opens while a file is
+   * unchanged.
    */
   clio::cte::fs::FsCacheHints CacheHints() override {
     clio::cte::fs::FsCacheHints h;
     // 0: hard links. The mount gives each name its own kernel inode, so an
     // unlink through one name cannot expire attributes cached under another
-    // (link count, ctime). Names, pages and writeback stay cached.
+    // (link count, ctime). No writeback cache for the same reason: a file
+    // grown through one name would keep its old size under the others.
     h.attr_timeout_s = 0.0;
     h.entry_timeout_s = 1.0;
     h.keep_pages = true;
-    h.writeback = true;
+    h.writeback = false;
     return h;
   }
   int ListxattrPath(const std::string &path,

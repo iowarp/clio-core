@@ -1366,9 +1366,9 @@ class Client : public clio::cte::core::Client,
   clio::cte::fs::FsSsize ReadResidentFd(int fd, void *buf, size_t count,
                                         clio::cte::fs::FsOff offset) override;
   /**
-   * Kernel caching a mount may do: attributes and names for a second, pages
-   * across opens while a file is unchanged, and on a one-container volume
-   * the writeback cache (no other node can grow a file behind the mount).
+   * Kernel caching a mount may do: pages across opens while a file is
+   * unchanged, and names for a second on a one-container volume (elsewhere
+   * another node may remove them).
    */
   clio::cte::fs::FsCacheHints CacheHints() override;
   /**

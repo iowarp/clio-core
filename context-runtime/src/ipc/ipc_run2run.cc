@@ -56,6 +56,7 @@ extern "C" void clio_evlat_add(int which, unsigned long long cycles);
 #include <atomic>
 #include <unordered_set>
 #include <mutex>
+#include <random>
 #include <cstdlib>
 #include <fstream>
 #include <cerrno>
@@ -307,6 +308,16 @@ void IpcManagerRun2Run::SendInTransmitReplica(
 // SendIn
 // =============================================================================
 
+size_t IpcManagerRun2Run::NewSendKey() {
+  // Below 2^63: the admin module's reserved probe keys are at the very top.
+  static std::atomic<size_t> next = [] {
+    std::random_device rd;
+    const size_t seed = (static_cast<size_t>(rd()) << 32) | rd();
+    return seed >> 2;
+  }();
+  return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 void IpcManagerRun2Run::FailUnsendable(
     const clio::run::shared_ptr<clio::run::Task> &origin_task,
     const char *why) {
@@ -314,7 +325,7 @@ void IpcManagerRun2Run::FailUnsendable(
        origin_task->task_id_, origin_task->pool_id_, origin_task->method_,
        why);
   origin_task->SetReturnCode(kUnknownPoolRc);
-  const size_t key = size_t(origin_task.get());
+  const size_t key = NewSendKey();
   {
     // RecvOutCompleteOriginTask completes only a registered origin.
     std::lock_guard<std::mutex> lk(send_map_mutex_);
@@ -346,9 +357,9 @@ void IpcManagerRun2Run::SendIn(clio::run::shared_ptr<clio::run::Task> origin_tas
     return;
   }
 
-  // Register the origin in send_map_ (keyed by its address) so that
-  // responses can be matched back to it.
-  size_t send_map_key = size_t(origin_task.get());
+  // Register the origin in send_map_ so that responses can be matched back
+  // to it.
+  const size_t send_map_key = NewSendKey();
   {
     std::lock_guard<std::mutex> lk(send_map_mutex_);
     send_map_[send_map_key] = origin_task;
@@ -1326,8 +1337,7 @@ void IpcManagerRun2Run::FailRefused(const clio::run::LoadTaskArchive &archive) {
     const clio::run::u32 replica_id = info.task_id_.replica_id_;
     bool ours = false;
     {
-      // net_key is a recycled address: the origin may have given up long ago,
-      // and another task may have its key now. unique_ tells them apart.
+      // The origin may have given up long ago.
       std::lock_guard<std::mutex> lk(send_map_mutex_);
       auto *origin = send_map_.find(net_key);
       if (origin != nullptr && replica_id < (*origin)->Subtasks().size()) {
