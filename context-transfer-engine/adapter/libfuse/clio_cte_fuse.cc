@@ -227,12 +227,13 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   // Connect after daemonizing: the runtime client's threads must live in
   // the process that serves the mount. The pool may not exist yet when the
   // mount starts with the runtime (its compose still running): retry for
-  // CLIO_FUSE_CONNECT_TIMEOUT seconds.
+  // CLIO_FUSE_CONNECT_TIMEOUT seconds. EPROTO: the runtime is another build's,
+  // and waiting does not change that.
   const char *tv = std::getenv("CLIO_FUSE_CONNECT_TIMEOUT");
   const int timeout_s = (tv != nullptr && *tv != '\0') ? std::atoi(tv) : 60;
   for (int waited = 0;; ++waited) {
     g_fs = CLIO_GENERIC_FS->Connected();
-    if (g_fs != nullptr || waited >= timeout_s) break;
+    if (g_fs != nullptr || errno == EPROTO || waited >= timeout_s) break;
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }
   if (g_fs == nullptr) {

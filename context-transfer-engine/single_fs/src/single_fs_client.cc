@@ -407,35 +407,9 @@ bool Client::IsFdTracked(int fd) {
   return fds_.count(fd) != 0;
 }
 
-int Client::MakeParents(const std::string &path) {
-  // A clio:: path mirrors a host path, so its directories are created on
-  // demand (as the other filesystems do); EEXIST is fine.
-  auto parts = Components(path);
-  if (parts.empty()) return 0;
-  parts.pop_back();
-  u64 cur = kOpRootIno;
-  for (const auto &c : parts) {
-    OpAttr a;
-    bool created = false;
-    int rc = CreateNode(cur, c, kOpTypeDir, 0755, Uid(),
-                        Gid(), std::string(), false, &a,
-                        &created);
-    if (rc == EEXIST) rc = Lookup(cur, c, &a);  // already there
-    if (rc != 0) return rc;
-    Forget(a.ino, 1);
-    if (a.type != kOpTypeDir) return ENOTDIR;
-    cur = a.ino;
-  }
-  return 0;
-}
-
 int Client::OpenFd(const std::string &path, int flags, int mode) {
   u64 parent = 0;
   std::string name;
-  if (flags & O_CREAT) {
-    const int mrc = MakeParents(path);
-    if (mrc != 0) return Fail(mrc);
-  }
   int rc = ResolveParent(path, &parent, &name);
   if (rc != 0) return Fail(rc);
   OpAttr a;

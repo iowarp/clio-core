@@ -144,13 +144,13 @@ class CLIO_CTE_GFS_API GenericFs {
   /**
    * Connect to the filesystem pool @p pool: load the client of whichever
    * chimod runs it, cast it to Filesystem and call its Create(pool).
-   * @return false (errno EIO) if the pool, its client or its Create fails
+   * @return false (errno EIO; EPROTO: the runtime is another build) if the pool, its client or its Create fails
    */
   bool Create(const std::string &pool);
 
   /**
    * The filesystem, created on first use from PoolName().
-   * @return null (errno EIO) if the pool or its module cannot be reached
+   * @return null (errno as Create sets it) if the pool or its module cannot be reached
    */
   Filesystem *Connected();
 
