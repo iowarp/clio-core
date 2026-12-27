@@ -560,6 +560,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 bytes_ = 0;  ///< bytes of the dirty ranges it queued
     bool flushed_ = false;      ///< every range landed: the blob is durable
   };
+  /** One range on its way out of volatile into a LandBatch's buffer. */
+  struct LandGet {
+    size_t key_ = 0;           ///< the FlushKey it belongs to
+    core::MultiPutDesc desc_;  ///< its record in the batch
+    clio::run::Future<core::GetBlobTask> get_;
+  };
   /** Ranges of several blobs landing together on one owner (FlushAway). */
   struct LandBatch {
     ctp::ipc::FullPtr<char> buf_;              ///< the ranges' bytes
@@ -567,6 +573,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 used_ = 0;                  ///< bytes placed in buf_
     std::vector<core::MultiPutDesc> descs_;    ///< one per range
     std::vector<size_t> keys_;                 ///< FlushKeys it carries
+    std::vector<LandGet> gets_;                ///< still being read
     clio::run::Future<core::MultiPutBlobTask> fut_;
   };
   /**
@@ -581,6 +588,18 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param owner the owner
    */
   void LandSend(LandBatch *b, clio::run::u32 owner);
+  /**
+   * Wait for the reads that fill a batch, then send it. A range that could
+   * not be read fails its blob and is left out. A batch left with no range
+   * is accounted here and not sent.
+   * @param keys the flush's blobs
+   * @param b the batch
+   * @param owner the owner
+   * @param sent true when it is in flight: its fut_ must be awaited
+   */
+  clio::run::TaskResume LandFillAndSend(std::vector<FlushKey> *keys,
+                                        LandBatch *b, clio::run::u32 owner,
+                                        bool *sent);
   /**
    * A batch landed (or failed): free its buffer and account it to each of
    * its blobs (FlushRangeDone).

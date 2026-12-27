@@ -74,6 +74,16 @@ constexpr clio::run::u64 kFullProbeNs = 100ull * 1000 * 1000;
 /** Dirty ranges a flush keeps in flight to persistent, and the I/O buffer
  *  bytes they may hold together. */
 constexpr size_t kFlushInflightOps = 64;
+/** @return kFlushInflightOps, or CLIO_CACHE_FLUSH_OPS (1..4096) if set: how
+ *  deep a flush keeps the drives' queues. */
+static size_t FlushInflightOps() {
+  static const size_t ops = [] {
+    const char *e = std::getenv("CLIO_CACHE_FLUSH_OPS");
+    const long v = e != nullptr ? std::atol(e) : 0;
+    return v >= 1 && v <= 4096 ? static_cast<size_t>(v) : kFlushInflightOps;
+  }();
+  return ops;
+}
 /** Bytes of one batch of flushed ranges landing on one owner. */
 constexpr clio::run::u64 kLandBatchBytes = 8ull << 20;
 /** Routing name of a MultiPutBlob that lands another node's flushed range
@@ -1303,7 +1313,7 @@ clio::run::TaskResume CacheBase::FlushWindow(std::vector<FlushKey> *keys) {
     clio::run::u64 held = 0;  // I/O buffer bytes in flight
     while (true) {
       // Fill the window: read ranges out of volatile.
-      while (getting.size() + putting.size() < kFlushInflightOps &&
+      while (getting.size() + putting.size() < FlushInflightOps() &&
              held < kFlushInflightBytes) {
         if (queued.empty()) {
           if (next_key == keys->size()) break;
@@ -1403,9 +1413,12 @@ clio::run::TaskResume CacheBase::FlushAway(std::vector<FlushKey> *keys) {
         const clio::run::u64 len = op.ext_.second - op.ext_.first;
         LandBatch &b = open[k.owner_];
         if (!b.buf_.IsNull() && b.used_ + len > b.cap_) {
-          held += b.used_;
-          LandSend(&b, k.owner_);
-          flying.push_back(std::move(b));
+          bool sent = false;
+          CLIO_CO_AWAIT(LandFillAndSend(keys, &b, k.owner_, &sent));
+          if (sent) {
+            held += b.used_;
+            flying.push_back(std::move(b));
+          }
           b = LandBatch();
         }
         while (held > kFlushInflightBytes && !flying.empty()) {
@@ -1429,22 +1442,19 @@ clio::run::TaskResume CacheBase::FlushAway(std::vector<FlushKey> *keys) {
             continue;
           }
         }
-        auto get = vol_client_.AsyncGetBlob(
+        // The reads of a batch run together; LandFillAndSend waits for them.
+        LandGet g;
+        g.key_ = i;
+        g.get_ = vol_client_.AsyncGetBlob(
             op.tag_, op.name_.c_str(), op.ext_.first, len, 0,
             ctp::ipc::ShmPtr<>(b.buf_.shm_) + b.used_,
             clio::run::PoolQuery::Local());
-        CLIO_CO_AWAIT(get);
-        if (get->GetReturnCode() != 0) {
-          if (k.rc_ == 0) k.rc_ = get->GetReturnCode();
-          continue;
-        }
-        core::MultiPutDesc d;
-        d.tag_id_ = op.tag_;
-        d.blob_name_ = op.name_;
-        d.offset_ = op.ext_.first;
-        d.size_ = len;
-        d.payload_off_ = b.used_;
-        b.descs_.push_back(std::move(d));
+        g.desc_.tag_id_ = op.tag_;
+        g.desc_.blob_name_ = op.name_;
+        g.desc_.offset_ = op.ext_.first;
+        g.desc_.size_ = len;
+        g.desc_.payload_off_ = b.used_;
+        b.gets_.push_back(std::move(g));
         b.used_ += len;
         if (b.keys_.empty() || b.keys_.back() != i) {
           b.keys_.push_back(i);
@@ -1455,18 +1465,40 @@ clio::run::TaskResume CacheBase::FlushAway(std::vector<FlushKey> *keys) {
     }
     for (auto &e : open) {
       if (e.second.buf_.IsNull()) continue;
-      if (e.second.descs_.empty()) {
-        ipc->FreeBuffer(e.second.buf_);
-        continue;
-      }
-      LandSend(&e.second, e.first);
-      flying.push_back(std::move(e.second));
+      bool sent = false;
+      CLIO_CO_AWAIT(LandFillAndSend(keys, &e.second, e.first, &sent));
+      if (sent) flying.push_back(std::move(e.second));
     }
     while (!flying.empty()) {
       CLIO_CO_AWAIT(flying.front().fut_);
       LandBatchDone(keys, &flying.front(), LandRc(flying.front().fut_));
       flying.pop_front();
     }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume CacheBase::LandFillAndSend(std::vector<FlushKey> *keys,
+                                                 LandBatch *b,
+                                                 clio::run::u32 owner,
+                                                 bool *sent) {
+  CLIO_TASK_BODY_BEGIN
+  for (LandGet &g : b->gets_) {
+    CLIO_CO_AWAIT(g.get_);
+    const clio::run::u32 rc = g.get_->GetReturnCode();
+    if (rc == 0) {
+      b->descs_.push_back(std::move(g.desc_));
+    } else if ((*keys)[g.key_].rc_ == 0) {
+      (*keys)[g.key_].rc_ = rc;
+    }
+  }
+  b->gets_.clear();
+  *sent = !b->descs_.empty();
+  if (*sent) {
+    LandSend(b, owner);
+  } else {
+    LandBatchDone(keys, b, 0);  // the failed reads already failed its blobs
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
