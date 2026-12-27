@@ -1033,7 +1033,7 @@ clio::run::TaskResume Runtime::CutPages(clio::cte::core::TagId tag,
 clio::run::TaskResume Runtime::ZeroPageTail(clio::run::u64 id,
                                             clio::cte::core::TagId tag,
                                             clio::run::u64 from,
-                                            clio::run::u64 to, bool cut,
+                                            clio::run::u64 to,
                                             clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   constexpr clio::run::u64 kZChunk = 64 * 1024;
@@ -1045,7 +1045,7 @@ clio::run::TaskResume Runtime::ZeroPageTail(clio::run::u64 id,
     const clio::run::u64 zlen = std::min(kZChunk, end - zoff);
     ctp::ipc::FullPtr<char> zbuf = ipc->AllocateBuffer(zlen);
     if (zbuf.IsNull()) {
-      if (!cut) *rc = EIO;  // else as for a failed put below
+      *rc = EIO;
       CLIO_CO_RETURN;
     }
     std::memset(zbuf.ptr_, 0, zlen);
@@ -1055,10 +1055,6 @@ clio::run::TaskResume Runtime::ZeroPageTail(clio::run::u64 id,
                                 ModuleWriteContext(), 0u, PageQuery(tag, name));
     CLIO_CO_AWAIT(zp);
     ipc->FreeBuffer(zbuf);
-    // Cut: the old bytes are gone, and the core zeroes the gap when a later
-    // write lands past the blob's end. The size is stored, so the truncate has
-    // happened: a full store must not make it report a failure (#1693).
-    if (zp->GetReturnCode() != 0 && cut) break;
     if (zp->GetReturnCode() != 0) {
       HLOG(kWarning, "filesystem: zeroing truncated tail of {} page {} "
            "[{}, +{}) failed rc={}", id, page, zoff, zlen,
@@ -1146,14 +1142,17 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     resp.rc_ = static_cast<clio::run::u32>(cut.rc_);
     CLIO_CO_RETURN;
   }
-  if (new_size >= cut.end_ || cut.gone_) CLIO_CO_RETURN;
-  // Physically ZERO the last page's surviving tail (a later write past EOF
-  // re-extends over it; the old bytes must not reappear inside what is now a
-  // hole).
+  // A page that was cut ends where the file does, and the core zeroes the gap
+  // when a later write lands past that end. Writing zeros as well would put
+  // them over the old bytes on the device before the truncate is committed: a
+  // power loss then brings back the old size without the fsynced data (#1692).
+  if (new_size >= cut.end_ || cut.gone_ || cut.cut_) CLIO_CO_RETURN;
+  // Not cut: zero the tail, or the old bytes reappear in the hole a later
+  // write past the end opens.
   const clio::run::u64 page_end = (new_size / kFsPageSize + 1) * kFsPageSize;
   clio::run::u32 zrc = 0;
   CLIO_CO_AWAIT(ZeroPageTail(req.id_, tag, new_size,
-                             std::min(page_end, cut.end_), cut.cut_, &zrc));
+                             std::min(page_end, cut.end_), &zrc));
   if (zrc != 0) resp.rc_ = zrc;
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

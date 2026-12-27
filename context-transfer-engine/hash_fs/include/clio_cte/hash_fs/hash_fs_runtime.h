@@ -2886,19 +2886,18 @@ class Runtime : public clio::run::Container {
                                  clio::run::u64 new_size,
                                  clio::run::u64 old_size, PageCut *out);
   /**
-   * Overwrite the rest of a shrunk file's last page with zeros, then cut the
-   * page's length back to the new end.
+   * For a shrunk file's last page the core could not cut: overwrite the rest
+   * of it with zeros, then cut the page's length back to the new end.
    * @param id the file, for the log
    * @param tag its tag
    * @param from the new end
    * @param to the old end within that page
-   * @param cut the core has cut the page: zeros that fail don't matter
    * @param rc 0 or an errno
    */
   clio::run::TaskResume ZeroPageTail(clio::run::u64 id,
                                      clio::cte::core::TagId tag,
                                      clio::run::u64 from, clio::run::u64 to,
-                                     bool cut, clio::run::u32 *rc);
+                                     clio::run::u32 *rc);
   /**
    * The errno of a page's cut, 0 if its owner took it (or has no such page).
    * @param tag the file's tag
