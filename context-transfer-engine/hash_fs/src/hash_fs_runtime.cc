@@ -1741,6 +1741,22 @@ clio::run::PoolQuery Runtime::PageQuery(const clio::cte::core::TagId &tag,
       clio::cte::core::FailoverContainer(clio::cte::core::kCtePoolId, owner)));
 }
 
+namespace {
+
+/**
+ * Log why a read of a deleted page fails with EIO and not "file is gone".
+ * @param tag the file's tag
+ * @param why what is not known
+ * @param code the return code or size that goes with it
+ */
+void LogPageGoneUnknown(const clio::cte::core::TagId &tag, const char *why,
+                        clio::run::u32 code) {
+  HLOG(kWarning, "hash_fs: read of a deleted page of file {}.{} fails with "
+       "EIO: {} ({})", tag.major_, tag.minor_, why, code);
+}
+
+}  // namespace
+
 clio::run::TaskResume Runtime::CheckPageGone(clio::cte::core::TagId tag,
                                              clio::run::PoolQuery owner,
                                              clio::run::u32 *rc) {
@@ -1748,11 +1764,19 @@ clio::run::TaskResume Runtime::CheckPageGone(clio::cte::core::TagId tag,
   *rc = EIO;
   auto m = cte_.AsyncTagGetXattr(tag, clio::cte::core::kTagGoneKey, owner);
   CLIO_CO_AWAIT(m);
-  if (m->GetReturnCode() != 0) CLIO_CO_RETURN;
+  if (m->GetReturnCode() != 0) {
+    LogPageGoneUnknown(tag, "its owner did not say what the mark is",
+                       m->GetReturnCode());
+    CLIO_CO_RETURN;
+  }
   const std::string mark = m->found_ ? m->value_.str() : std::string();
   FsDec dec(mark.data(), mark.size());
   clio::run::u64 birth = 0;
-  if (!dec.U64(&birth)) CLIO_CO_RETURN;  // removed meanwhile, or unreadable
+  if (!dec.U64(&birth)) {  // removed meanwhile, or unreadable
+    LogPageGoneUnknown(tag, "no readable mark, bytes found",
+                       static_cast<clio::run::u32>(mark.size()));
+    CLIO_CO_RETURN;
+  }
   const clio::run::u64 packed = FsPack(tag);
   std::string rec;
   bool found = false;
@@ -1762,11 +1786,17 @@ clio::run::TaskResume Runtime::CheckPageGone(clio::cte::core::TagId tag,
                               static_cast<clio::run::ContainerId>(
                                   InodeOwner(packed))),
                           &rec, &found, lrc));
-  if (lrc != 0) CLIO_CO_RETURN;
+  if (lrc != 0) {
+    LogPageGoneUnknown(tag, "the inode record did not load",
+                       static_cast<clio::run::u32>(lrc));
+    CLIO_CO_RETURN;
+  }
   Inode ino;
   clio::run::u64 size = 0;
   clio::run::u32 writer = kNoRecWriter;
   if (found && !DecodeInodeRecord(rec, &ino, &size, &writer, nullptr)) {
+    LogPageGoneUnknown(tag, "the inode record is unreadable, bytes",
+                       static_cast<clio::run::u32>(rec.size()));
     CLIO_CO_RETURN;
   }
   *rc = found && ino.birth_ != birth ? 0 : kFileGoneErrno;
