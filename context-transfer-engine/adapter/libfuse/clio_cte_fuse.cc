@@ -338,9 +338,17 @@ int Chmod(const char *path, FuseMode mode, fuse_file_info *fi) {
 
 int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
   (void)fi;
+#if defined(_WIN32)
+  // WinFsp sets the owner after a create when the caller's token names another
+  // one (an elevated user's files belong to Administrators). No owner is kept
+  // here: every caller is shown as the owner (ToStat).
+  (void)path;
+  (void)uid;
+  (void)gid;
+  return 0;
+#else
   // The interface has no chown: allow a no-op to the owner getattr reports
-  // (cp -p, tar; WinFsp sets the creator as owner after every create),
-  // refuse a real change.
+  // (cp -p, tar), refuse a real change.
   FsStat s;
   errno = 0;
   if (g_fs->StatPathInfo(path, &s) != 0) return Err();
@@ -351,6 +359,7 @@ int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
     return -EPERM;
   }
   return 0;
+#endif
 }
 
 #ifdef __linux__
