@@ -1005,13 +1005,40 @@ bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
   return !stop_.load();
 }
 
+namespace {
+/** Background work rests this many times as long as it took, */
+constexpr int kRestPerWork = 9;
+/** but no longer than this. */
+constexpr std::chrono::milliseconds kMaxRest(5000);
+
+/**
+ * When background work that syncs may run again. Every sync flushes the
+ * drives' caches, which on a busy drive takes long and slows all writes: a
+ * journal sync every flush_ms halved ior-easy-write. On an idle drive a sync
+ * is short, and the rest with it. An fsync never waits for this.
+ * @param start when the work that just ended began
+ * @return the time the next round may start
+ */
+std::chrono::steady_clock::time_point RestAfter(
+    std::chrono::steady_clock::time_point start) {
+  const auto now = std::chrono::steady_clock::now();
+  return now + std::min<std::chrono::steady_clock::duration>(
+                   kRestPerWork * (now - start), kMaxRest);
+}
+}  // namespace
+
 void Fs::JournalLoop() {
   auto last_stats = std::chrono::steady_clock::now();
+  auto due = last_stats;
   while (WaitPeriod()) {
     ReserveInosAhead();
-    {
-      std::lock_guard<std::mutex> jg(jmu_);
-      (void)FlushJournal();
+    const auto start = std::chrono::steady_clock::now();
+    if (start >= due) {
+      {
+        std::lock_guard<std::mutex> jg(jmu_);
+        (void)FlushJournal();
+      }
+      due = RestAfter(start);
     }
     const auto now = std::chrono::steady_clock::now();
     if (opt_.stats_s > 0 &&
@@ -1024,15 +1051,18 @@ void Fs::JournalLoop() {
 
 void Fs::WriteBackLoop() {
   auto last_wb = std::chrono::steady_clock::now();
+  auto due = last_wb;
   while (WaitPeriod(&sync_asked_)) {
     const auto now = std::chrono::steady_clock::now();
     if (cached_bytes_.load() > opt_.cache_bytes || sync_asked_.load() ||
-        now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms)) {
+        (now >= due &&
+         now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms))) {
       sync_asked_ = false;
       last_wb = now;
       std::lock_guard<std::mutex> dg(dmu_);
       // A new count while creates go on: MakeRoom would make them wait.
       if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
+      due = RestAfter(now);
     }
     if (cached_bytes_.load() > opt_.cache_bytes) {
       // Files with unsynced data cannot leave (EvictableLocked): sync them

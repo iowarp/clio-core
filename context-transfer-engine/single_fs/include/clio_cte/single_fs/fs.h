@@ -87,8 +87,8 @@ struct Options {
   clio::run::PoolId core;            ///< the CTE core pool
   std::string name = "single_fs";          ///< the filesystem's tag prefix
   size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
-  u32 flush_ms = 100;                ///< journal flush and sync period
-  u32 writeback_ms = 1000;           ///< item write-back period
+  u32 flush_ms = 100;                ///< least time between journal syncs
+  u32 writeback_ms = 1000;           ///< least time between write-backs
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
   /** Pages to load ahead of many small reads that move through one file
    *  together (0: off). They go into the shm write-through cache. */
@@ -525,7 +525,8 @@ class Fs {
   int TakeMountLock();
   /** Mount, once the lock is held. @return 0 or an errno */
   int MountHeld();
-  /** The journal thread: flushes the buffered records every flush_ms. */
+  /** The journal thread: flushes the buffered records every flush_ms, or
+   *  less often while the syncs are slow (RestAfter). */
   void JournalLoop();
   /** The write-back thread: stores changed items, evicts over the budget. */
   void WriteBackLoop();

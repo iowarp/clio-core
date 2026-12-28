@@ -196,7 +196,7 @@ used.</p>
   <li><strong>Apply.</strong> Each operation assigns the next seq, appends
   its record to the journal buffer, then applies it to the cached items.
   Nothing is visible that no record explains.</li>
-  <li><strong>Journal flush, every 100 ms.</strong> The buffer becomes one
+  <li><strong>Journal flush, every 100 ms, less often on a busy drive (at most about 5 s apart).</strong> The buffer becomes one
   chunk: <code>PutBlob</code> of <code>j&lt;chunk&gt;</code>, then
   <code>SyncTag</code> of the journal tag. Only then does the durable seq
   advance. On failure the records go back to the front of the buffer and the
@@ -261,7 +261,7 @@ writes back twice around draining the reaper, and sets <code>clean =
 <p>The guarantee after a kill of the runtime: the
 namespace comes back as an exact prefix of the operation sequence,
 containing every fsynced operation and whatever was flushed up to about
-100 ms before the kill. An operation acknowledged to a client but not yet
+100 ms before the kill (up to about 5 seconds while the drive is busy). An operation acknowledged to a client but not yet
 flushed can be lost, never half-applied: rename and exchange are one record,
 and item writes cannot tear. File data that was not fsynced is not
 journaled: after a crash it may be partly present, or a size may cover
@@ -332,9 +332,10 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dd>The memory budget for cached inodes and directory blocks. Default
   256.</dd>
   <dt>flush_ms</dt>
-  <dd>The journal flush period. Default 100.</dd>
+  <dd>The journal flush period. Default 100. While flushes are slow, each is
+  followed by a rest nine times as long as it took, at most 5 seconds.</dd>
   <dt>writeback_ms</dt>
-  <dd>The write-back period. Default 1000.</dd>
+  <dd>The write-back period. Default 1000. It rests in the same way.</dd>
   <dt>stats_s</dt>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
   Default 0, off. <code>unwritten reads</code> counts the reads answered
