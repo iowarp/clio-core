@@ -174,12 +174,22 @@ bool Store::CheckRoom(u64 written) {
   f.Wait();
   if (f->GetReturnCode() == 0 && f->remaining_capacity_ >= kRoom) {
     const u64 grant = f->remaining_capacity_ / 2;
+    granted_.store(grant, std::memory_order_relaxed);
     admit_low_.store(written + grant / 2, std::memory_order_relaxed);
     low_told_.store(false, std::memory_order_relaxed);
     admit_limit_.store(written + grant, std::memory_order_relaxed);
     full_.store(false, std::memory_order_relaxed);
   }
   return !Full();
+}
+
+bool Store::Roomy() const {
+  /** Test hook, CLIO_TEST_ROOMY_BYTES: small test stores count as roomy. */
+  static const u64 least = [] {
+    const std::string e = ctp::SystemInfo::Getenv("CLIO_TEST_ROOMY_BYTES");
+    return e.empty() ? u64{1} << 30 : std::strtoull(e.c_str(), nullptr, 10);
+  }();
+  return !Full() && granted_.load(std::memory_order_relaxed) >= least;
 }
 
 u64 Store::Generation() {

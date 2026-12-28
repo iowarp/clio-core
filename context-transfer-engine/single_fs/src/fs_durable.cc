@@ -970,7 +970,6 @@ int Fs::FinishRound(const Round &r, bool flush) {
       },
       flush);
   if (rc != 0) return rc;
-  admitted_written_.store(r.admitted);
   std::vector<u64> covered;
   {
     std::lock_guard<NsMutex> g(mu_);
@@ -1039,6 +1038,7 @@ int Fs::WriteBackHeld(bool finish) {
   if (rc == 0) rc = StoreItems(round.get());
   if (rc == 0) rc = store_.SyncMeta(finish);
   if (rc != 0) return rc;  // items stay dirty; W does not move
+  admitted_written_.store(round->admitted);  // the core's count has them
   const size_t items = round->inodes.size() + round->blocks.size();
   if (finish) {
     rc = FinishRound(*round, true);
@@ -1148,8 +1148,11 @@ void Fs::WriteBackLoop() {
         (now >= due &&
          now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms))) {
       // Space or memory is wanted now: do not leave the end to the next one.
-      const bool finish =
-          cached_bytes_.load() > opt_.cache_bytes || sync_asked_.load();
+      // With plenty of space left, a new count is all that is wanted, and
+      // that takes stored items only: two flushes fewer, and a large write
+      // gets here for every quarter of the space it fills.
+      const bool finish = cached_bytes_.load() > opt_.cache_bytes ||
+                          (sync_asked_.load() && !store_.Roomy());
       sync_asked_ = false;
       last_wb = now;
       std::lock_guard<std::mutex> dg(dmu_);

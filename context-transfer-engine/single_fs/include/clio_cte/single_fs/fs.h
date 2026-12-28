@@ -870,8 +870,8 @@ class Fs {
   std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
   std::atomic<bool> writing_back_{false};  ///< WriteBack runs
   std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
-  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
-                                          ///< last write-back
+  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() whose items
+                                          ///< the core holds (WriteBack)
   u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
   std::chrono::steady_clock::time_point room_time_;  ///< of the last try
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other

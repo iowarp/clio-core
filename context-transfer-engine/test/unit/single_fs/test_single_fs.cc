@@ -2506,6 +2506,16 @@ TEST_CASE("single_fs: freed space counts as free before the next commit",
   RunWithSmallReserve({"held_space"});
 }
 
+TEST_CASE("single_fs: a count of the free space without a full write-back "
+          "is as good", "[single_fs]") {
+  // What a store does while it has plenty of space, on small ones.
+  ctp::SystemInfo::Setenv("CLIO_TEST_ROOMY_BYTES", "1", 1);
+  RunWithSmallReserve({"full_attrs"});
+  RunWithSmallReserve({"full_names"});
+  RunWithSmallReserve({"held_space"});
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_ROOMY_BYTES");
+}
+
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
   RunPhases({"span_work", "span_verify"});

@@ -84,7 +84,8 @@ class Store {
    * What is admitted but not yet written is not in the core's count, so it is
    * taken off here.
    * @param written Admitted() when everything admitted until then had been
-   *        applied and was about to be written back; it is written now
+   *        applied and was about to be written back; the core holds it now
+   *        (it need not be durable)
    * @return true if the store is not full (any more)
    */
   bool CheckRoom(clio::run::u64 written);
@@ -101,6 +102,9 @@ class Store {
     if (Admitted() < admit_low_.load(std::memory_order_relaxed)) return false;
     return !low_told_.exchange(true, std::memory_order_relaxed);
   }
+  /** @return whether the last CheckRoom found plenty: a new count is all that
+   *  RoomLow() then asks for, and nothing has to be freed soon */
+  bool Roomy() const;
   /**
    * Take room for a change that makes the store grow. A change of the
    * namespace is only written back later, so it is counted here when it is
@@ -507,6 +511,7 @@ class Store {
   std::atomic<clio::run::u64> admit_limit_{0};  ///< admitted_ may reach this
   std::atomic<clio::run::u64> admit_low_{0};    ///< RoomLow() from here on
   std::atomic<bool> low_told_{false};           ///< RoomLow() said so already
+  std::atomic<clio::run::u64> granted_{0};  ///< what the last CheckRoom allowed
 
   /**
    * The slow half of GetPage, after a GetBlob refused the range (rc 1): a
