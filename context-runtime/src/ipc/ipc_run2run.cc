@@ -84,8 +84,10 @@ static bool IsProbeTask(const clio::run::Task &t) {
 bool Run2RunTestPartitioned(u32 node_id, bool incoming) {
   static const char *path = std::getenv("CLIO_TEST_PARTITION_FILE");
   if (path == nullptr || *path == '\0') return false;
-  static std::mutex mu;
-  static std::unordered_set<u32> blocked, blocked_out;
+  // Never destroyed: workers use them until the runtime stops, at exit.
+  static auto &mu = *new std::mutex;
+  static auto &blocked = *new std::unordered_set<u32>;
+  static auto &blocked_out = *new std::unordered_set<u32>;
   static std::chrono::steady_clock::time_point read_at{};
   std::lock_guard<std::mutex> g(mu);
   const auto now = std::chrono::steady_clock::now();
@@ -202,8 +204,11 @@ clio::run::u64 IpcManagerRun2Run::SendInResolveTargetNode(
  * @return The process-wide limiter (one report per peer per 5000 ms).
  */
 static ctp::lbm::LogRateLimiter &NoClientLogLimiter() {
-  static ctp::lbm::LogRateLimiter limiter(std::chrono::milliseconds(5000));
-  return limiter;
+  // Never destroyed: made at the first failed dial, so exit would destroy it
+  // before the runtime stops its workers, and one may still be dialing.
+  static auto *limiter =
+      new ctp::lbm::LogRateLimiter(std::chrono::milliseconds(5000));
+  return *limiter;
 }
 
 void IpcManagerRun2Run::SendInTransmitReplica(
@@ -1542,7 +1547,8 @@ namespace {
  * @return one of a fixed set of mutexes, the same for equal keys
  */
 std::mutex &AggregateLock(size_t net_key) {
-  static std::array<std::mutex, 256> locks;
+  // Never destroyed: workers use them until the runtime stops, at exit.
+  static auto &locks = *new std::array<std::mutex, 256>;
   return locks[(net_key * 0x9E3779B97F4A7C15ull >> 32) % locks.size()];
 }
 }  // namespace
