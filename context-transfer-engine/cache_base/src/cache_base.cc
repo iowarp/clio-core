@@ -1284,6 +1284,12 @@ clio::run::TaskResume CacheBase::FlushOpenKey(std::vector<FlushKey> *keys,
       for (size_t j = first; j < queued->size(); ++j) {
         (*queued)[j].owner_ = k.owner_;
       }
+      if (TestFailFlush()) {
+        for (size_t left = queued->size() - first; left > 0; --left) {
+          queued->pop_back();
+          FlushRangeDone(keys, i, core::kGetBlobIoErrorRc);  // last: unlocks
+        }
+      }
     }
   }
   CLIO_CO_RETURN;
@@ -1308,6 +1314,12 @@ void CacheBase::FlushRangeDone(std::vector<FlushKey> *keys, size_t i,
     k.flushed_ = true;  // its last range landed: durable
   }
   Unlock(k.key_);
+}
+
+bool CacheBase::TestFailFlush() {
+  static const char *const path =
+      std::getenv("CLIO_TEST_CACHE_FLUSH_FAIL_FILE");
+  return path != nullptr && std::ifstream(path).is_open();
 }
 
 clio::run::TaskResume CacheBase::TestHoldFlush() {

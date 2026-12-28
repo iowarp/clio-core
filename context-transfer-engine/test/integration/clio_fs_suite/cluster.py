@@ -253,6 +253,9 @@ class Cluster:
         # Test-only late hand-backs (hold_pushes()).
         'CLIO_TEST_LATE_PUSH_FILE': f'{self.local_root}/test_late_push',
         'CLIO_TEST_HOLD_FLUSH_FILE': f'{self.local_root}/test_hold_flush',
+        # Test-only: the write-back cache's saves fail (fail_saves()).
+        'CLIO_TEST_CACHE_FLUSH_FAIL_FILE':
+            f'{self.local_root}/test_cache_flush_fail',
         # Test-only: no peer says whether it holds a newer inode record
         # (silence_peers()).
         'CLIO_TEST_PEER_RECORD_FAIL_FILE':
@@ -955,6 +958,16 @@ compose:
       raise TestUnsupported('its failures are made in the shared-memory cache')
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_flush_fail', timeout=30)
+
+  def fail_saves(self, host, on):
+    """While `on`, nothing `host`'s write-back cache holds in memory reaches
+    its disk, and every save fails (test hook
+    CLIO_TEST_CACHE_FLUSH_FAIL_FILE)."""
+    if self.ram_gb == 0:
+      from suite import TestUnsupported
+      raise TestUnsupported('there is no write-back cache without a RAM tier')
+    sh(host, ('touch' if on else 'rm -f') +
+       f' {self.local_root}/test_cache_flush_fail', timeout=30)
 
   def hold_creates(self, host, at):
     """Hold every create `host` is the home of, unanswered, once the new inode

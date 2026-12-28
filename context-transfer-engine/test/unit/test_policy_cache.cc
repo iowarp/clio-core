@@ -121,6 +121,7 @@ struct Paths {
   std::string fill_log = dir + "/policy_cache_fill_log";
   std::string wedge_log = dir + "/policy_cache_wedge_log";
   std::string size_fail = dir + "/policy_cache_size_fail";
+  std::string flush_fail = dir + "/policy_cache_flush_fail";
 };
 
 /** Remove every file under the test dir whose name starts with `prefix`. */
@@ -271,6 +272,8 @@ class PolicyCacheFixture {
     ctp::SystemInfo::Setenv("CLIO_RESTART_LOG", p_.restart.c_str(), 1);
     ctp::SystemInfo::Setenv("CLIO_TEST_CACHE_SIZE_FAIL_FILE",
                             p_.size_fail.c_str(), 1);
+    ctp::SystemInfo::Setenv("CLIO_TEST_CACHE_FLUSH_FAIL_FILE",
+                            p_.flush_fail.c_str(), 1);
     REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, true));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
@@ -717,6 +720,32 @@ TEST_CASE("Write-back: SyncTag flushes the tag's dirty copies",
   f.Wait();
   REQUIRE(f->GetReturnCode() == 0);
   REQUIRE(Get(kPersistentPool, tag, "s0", 0, v.size()) == v);
+}
+
+TEST_CASE("Write-back: a flush that fails is reported and done again",
+          "[cte][policy_cache][write_back][flush_fails]") {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag("pc_wb_flush_fails");
+  const std::string old = Payload(64 * 1024, 'o');
+  const std::string v = Payload(64 * 1024, 'n');
+  REQUIRE(Put(kBackPool, tag, "f0", 0, old) == 0);
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Put(kBackPool, tag, "f0", 0, v) == 0);
+  clio::cte::core::Client c(kBackPool);
+  { std::ofstream f(fx->p_.flush_fail); }
+  for (int i = 0; i < 2; ++i) {  // not only the first sync says so
+    auto f = c.AsyncSyncTag(tag);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() != 0);
+  }
+  REQUIRE(FlushCache(kBackPool) != 0);
+  REQUIRE(Get(kBackPool, tag, "f0", 0, v.size()) == v);  // still held
+  REQUIRE(Get(kPersistentPool, tag, "f0", 0, v.size()) == old);
+  fs::remove(fx->p_.flush_fail);
+  auto f = c.AsyncSyncTag(tag);
+  f.Wait();
+  REQUIRE(f->GetReturnCode() == 0);
+  REQUIRE(Get(kPersistentPool, tag, "f0", 0, v.size()) == v);
 }
 
 /**

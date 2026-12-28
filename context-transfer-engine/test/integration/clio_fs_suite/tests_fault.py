@@ -4727,6 +4727,51 @@ def t_failed_flush_fsync_elsewhere(ctx):
   ctx.check(v['ok'], f'file emptied, rewritten and fsynced: {v}')
 
 
+@test('failed_save_is_retried', 'fault', min_nodes=2, redeploy_after=True,
+      timeout=1200)
+def t_failed_save_is_retried(ctx):
+  """No node can save what its write-back cache holds. An fsync must say so,
+  on the node that wrote and on another one, and both still read the new
+  bytes. Once saving works again the cache does it by itself: the bytes are
+  there after all nodes were killed."""
+  cl, size, path = ctx.cl, 8 * MiB, f'{ctx.dir}/f'
+  ctx.ok(0, 'write_file', path=path, size=size, seed=50, fsync=True)
+  h = ctx.ok(0, 'open', path=path, flags='rw')
+  for host in ctx.hosts:
+    cl.fail_saves(host, True)
+  try:
+    ctx.ok(0, 'fpwrite', h=h, off=0, length=size, seed=51, timeout=600)
+    got = {'writer': ctx.call(0, 'fsync', h=h, timeout=600)}
+    h1 = ctx.ok(1, 'open', path=path, flags='rw')
+    got['other node'] = ctx.call(1, 'fsync', h=h1, timeout=600)
+    ctx.metrics['fsyncs'] = {k: str(r.get('err', 'ok'))[:80]
+                             for k, r in got.items()}
+    wrong = [k for k, r in got.items() if r.get('ok')]
+    ctx.check(not wrong, f'fsync reported success with nothing saved: {wrong}')
+    for i in (0, 1):
+      v = ctx.ok(i, 'verify_file', path=path, size=size, seed=51, timeout=600)
+      ctx.check(v['ok'], f'node {i}, nothing saved yet: {v}')
+  finally:
+    for host in ctx.hosts:
+      cl.fail_saves(host, False)
+  for i, hd in ((0, h), (1, h1)):
+    ctx.call(i, 'close', h=hd)  # may report the failure again
+  time.sleep(30)  # the periodic flush comes every 10 s
+  for host in ctx.hosts:
+    cl.kill_fuse(host)
+    cl.kill_runtime(host)
+  parallel(cl.start_runtime, ctx.hosts)
+  ctx.check(all(r is True for r in parallel(cl.runtime_up, ctx.hosts)),
+            'a runtime did not restart')
+  time.sleep(5)
+  ctx.check(all(r is True for r in parallel(cl.mount, ctx.hosts)),
+            'a remount failed')
+  cl.agents.clear()
+  for i in (0, 1):
+    v = ctx.ok(i, 'verify_file', path=path, size=size, seed=51, timeout=600)
+    ctx.check(v['ok'], f'node {i}, all nodes restarted: {v}')
+
+
 @test('synced_size_standin_dies', 'fault', min_nodes=4, redeploy_after=True,
       timeout=1200, needs_replication=True)
 def t_synced_size_standin_dies(ctx):
