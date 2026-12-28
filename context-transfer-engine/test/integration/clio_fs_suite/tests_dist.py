@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shlex
+import threading
 import time
 
 from cluster import parallel, sh
@@ -355,20 +356,26 @@ def t_excl_race(ctx):
               f'round {rnd}: loser errors {losers}')
 
 
-@test('xnode_shared_ocreat_race', 'dist', min_nodes=2)
+@test('xnode_shared_ocreat_race', 'dist', min_nodes=2, timeout=1800)
 def t_shared_ocreat(ctx):
   """IO500 ior-hard's open (#1461): 16 processes on every node
   open(O_RDWR|O_CREAT) one new name at once, 40 rounds. Every open must
-  succeed and every process on every node must get the same inode."""
+  succeed and every process on every node must get the same inode.
+  CLIO_SUITE_OCREAT_ROUNDS raises the count: the race that failed one run in
+  93 of the benchmark needs thousands of opens to show.
+  CLIO_SUITE_OCREAT_LOAD: processes per node writing at the same time."""
   d = ctx.p('oc')
   ctx.ok(0, 'mkdir', path=d)
   n = len(ctx.hosts)
   _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
                             None), 'mkdir')
-  rounds, procs = 40, 16
+  rounds, procs = int(os.environ.get('CLIO_SUITE_OCREAT_ROUNDS', '40')), 16
+  load = int(os.environ.get('CLIO_SUITE_OCREAT_LOAD', '0'))
+  gap = 0.4 if rounds <= 40 or load else 0.15
   start = time.time() + 5.0
   rs = ctx.all_nodes('shared_ocreat', dirpath=d, rounds=rounds, procs=procs,
-                     start_at=start, timeout=300)
+                     start_at=start, gap_s=gap, load=load,
+                     timeout=600 + rounds * gap)
   bad = [(i, r.get('err')) for i, r in enumerate(rs) if not r.get('ok')]
   ctx.check(not bad, f'shared_ocreat failed: {bad}')
   rets = [r['ret'] for r in rs]
@@ -383,6 +390,50 @@ def t_shared_ocreat(ctx):
       split.append((rnd, sorted(str(s) for s in seen)))
   ctx.check(not split, f'rounds where processes saw different inodes: '
                        f'{split[:5]}')
+
+
+@test('xnode_ocreat_sees_the_name', 'dist', min_nodes=2, timeout=600)
+def t_ocreat_sees_the_name(ctx):
+  """A file is being created by one node: its name is stored, but the other
+  nodes have not been told. open(O_CREAT) of that name on another node opens
+  the file; from then on that node must find the name. It did not, for as
+  long as the news took to reach it (12 s once, on a node that was stalled):
+  one of 64 processes of IO500's ior-hard then failed with ENOENT."""
+  d = ctx.p('seen')
+  ctx.ok(0, 'mkdir', path=d)
+  n = len(ctx.hosts)
+  _vis(ctx, n - 1, lambda: (ctx.call(n - 1, 'exists', path=d).get('ret'),
+                            None), 'mkdir')
+  tmp = f'{ctx.cl.local_root}/ocreat_seen'
+  py = ('import os, sys, time; p = sys.argv[1]; t = time.time(); '
+        'os.close(os.open(p, os.O_RDWR | os.O_CREAT, 0o644)); '
+        'took = time.time() - t; os.stat(p); print("ok %.1f" % took)')
+  bad, held = [], 0
+  for o in range(n):  # the directory's home is one of them, and sees it anyway
+    c, p = (o + 1) % n, f'{d}/f{o}'
+    ctx.ok(c, 'sh', cmd=f'rm -f {tmp}')
+    ctx.check(not ctx.ok(o, 'exists', path=p), f'{p} exists already')
+    parallel(lambda h: ctx.cl.hold_creates(h, 'untold'), ctx.hosts)
+    try:
+      ctx.ok(c, 'sh', cmd=f"setsid nohup bash -c 'touch {p}; echo $? > {tmp}' "
+                          f"> /dev/null 2>&1 < /dev/null &")
+      time.sleep(1)
+      early = ctx.ok(c, 'sh', cmd=f'cat {tmp}')
+      # Well within the lease of the other node's copy (10 s).
+      free = threading.Timer(3, lambda: parallel(
+          lambda h: ctx.cl.hold_creates(h, None), ctx.hosts))
+      free.start()
+      r = ctx.ok(o, 'sh', cmd=f"python3 -c '{py}' {p}")
+      free.join()
+    finally:
+      parallel(lambda h: ctx.cl.hold_creates(h, None), ctx.hosts)
+    held += early['rc'] != 0
+    ctx.note(f'node{o} opens what node{c} creates: rc {r["rc"]} '
+             f'{(r.get("out") or "").strip()[-160:]}')
+    if r['rc'] != 0:
+      bad.append(f'node{o}: {(r.get("err") or r.get("out") or "")[-300:]}')
+  ctx.check(held, 'no create was held: the test itself')
+  ctx.check(not bad, f'opened with O_CREAT, then not found: {bad}')
 
 
 def _unlink_then_ocreat(ctx, sub, busy, overlap=False):

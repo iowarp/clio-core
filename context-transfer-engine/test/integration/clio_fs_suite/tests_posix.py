@@ -742,3 +742,56 @@ def t_unlinked_open_file(ctx):
           'size_after_write': 7010, 'tail': 'y' * 10, 'left': []}
   bad = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
   ctx.check(not bad, f'unlinked open file: (got, want) {bad}')
+
+
+# A reader without a job's environment (its reads go through the page cache)
+# and a writer that looks like a rank of a job on several nodes (its writes
+# may go past the page cache, FsOpenHints). Prints what the reader saw.
+_JOB_WRITER = r'''
+import json, mmap, os, subprocess, sys
+p, n, rec = sys.argv[1], 1 << 20, 47008
+keep = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+os.write(keep, b'a' * n)
+rd = os.open(p, os.O_RDONLY)
+assert os.pread(rd, n, 0) == b'a' * n
+m = mmap.mmap(rd, n, prot=mmap.PROT_READ, flags=mmap.MAP_SHARED)
+assert m[:] == b'a' * n
+child = """
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY)
+for line in sys.stdin:
+  off, c = line.split()
+  os.pwrite(fd, c.encode() * %d, int(off))
+  print('ok', flush=True)
+""" % rec
+env = dict(os.environ, SLURM_STEP_NUM_NODES='2', SLURM_STEP_NUM_TASKS='2',
+           SLURM_PROCID='0')
+w = subprocess.Popen([sys.executable, '-c', child, p], env=env, text=True,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+old = {'mmap': 0, 'read': 0}
+for i in range(20):
+  off, c = 4100 + i * rec, 'bcdefghij'[i % 9]
+  w.stdin.write('%d %s\n' % (off, c)); w.stdin.flush()
+  assert w.stdout.readline() == 'ok\n'
+  want = c.encode() * rec
+  old['mmap'] += m[off:off + rec] != want
+  old['read'] += os.pread(rd, rec, off) != want
+w.stdin.close(); w.wait()
+print(json.dumps(old))
+'''
+
+
+@test('job_writer_seen_by_reader', 'posix', max_nodes=1)
+def t_job_writer_seen_by_reader(ctx):
+  """A program that has a file open (and mapped) sees every write another
+  program on the same node makes to it, as soon as that write returns. The
+  writer here looks like a rank of a multi-node job: a mount may send its
+  writes past the page cache that the reader reads from."""
+  import json
+  import shlex
+  r = ctx.ok(0, 'sh', cmd=f'python3 -c {shlex.quote(_JOB_WRITER)} '
+             f'{shlex.quote(ctx.p("job"))}', timeout=120)
+  ctx.check(r['rc'] == 0, f'the reader or writer failed: {r["err"][-600:]}')
+  old = json.loads(r['out'].strip().splitlines()[-1])
+  ctx.check(old == {'mmap': 0, 'read': 0},
+            f'writes (of 20) the reader did not see after they returned: {old}')

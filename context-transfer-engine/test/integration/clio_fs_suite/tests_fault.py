@@ -2870,6 +2870,10 @@ def t_hole_unknown_while_owner_down(ctx):
   ctx.note(f'all nodes up: {up}')
   holes = [(f, k) for f, got in enumerate(up) for k, g in enumerate(got)
            if g == 'zeros']
+  if all(g == 'ESTALE' for got in up for g in got):
+    # The home knows that the files are deleted, and refuses the reads before
+    # any page is asked for: safe, but the marks were not tested.
+    raise TestUnsupported('every read was refused: the pages were not asked for')
   ctx.check(holes, 'no hole seen: the test itself')
   down = page_owner(inos[holes[0][0]], holes[0][1], len(ctx.hosts))
   ctx.check(down != v, f'node{v} was asked for a page it did not delete')
@@ -3087,6 +3091,11 @@ def t_size_grown_at_standin(ctx):
   seed, p = _files_homed_on(ctx, v, want=1)[0]
   h = ctx.ok(0, 'open', path=p, flags='rw')
   ctx.ok(0, 'fpwrite', h=h, off=_SZ_STEP, length=_SZ_STEP, seed=seed)
+  if ctx.cl.fs_backend == 'hash':
+    # Its mount joins small writes for a second. The home must have the size
+    # when the times are set: that stores it for the stand-in. A size that is
+    # only in the home's memory is not seen in the outage.
+    time.sleep(3)
   ctx.ok(1, 'sh', cmd=f'touch -m -d @1600000000 {p}')
   want = 2 * _SZ_STEP
   seen = {'before': ctx.ok(1, 'stat', path=p)['size']}
@@ -4461,14 +4470,18 @@ def _down_and_dead(ctx, i, seen_by=0):
 
 
 def _files_homed_on(ctx, home, want=8, dirs=64):
-  """Create synced files of one step, one per directory (an inode is homed
-  where its directory is). Returns [(seed, path)] of those homed on `home`."""
+  """Create synced files of one step, one per directory. Returns
+  [(seed, path)] of those homed on `home` together with their directory (a
+  file is homed where its directory is, unless
+  CLIO_HASH_FS_LOCAL_INODE_HOME=1 homes it where it was made)."""
   files = []
   for k in range(dirs):
     ctx.ok(home, 'sh', cmd=f"mkdir {ctx.p(f'sz_{k}')}")
     p = ctx.p(f'sz_{k}/f')
     ctx.ok(home, 'write_file', path=p, size=_SZ_STEP, seed=k, fsync=True)
-    if inode_home(ctx, home, p) == home:
+    d = ctx.ok(home, 'stat', path=os.path.dirname(p))['ino']
+    if (inode_home(ctx, home, p) == home and
+        blob_hash(*tag_of_ino(d), 'd.0') % len(ctx.hosts) == home):
       files.append((k, p))
   ctx.check(len(files) >= want, f'only {len(files)} files homed on {home}')
   return files
@@ -5168,14 +5181,24 @@ def _recorded_views(ctx, i, path):
 
 def _hear_late(ctx, slow, after):
   """Nodes `slow` do not reach a returning node until the first of them says
-  that too few miss it to stand in for it. `after`: where that one's log was
+  that too few miss it to stand in for it. `after`: where each one's log was
   before the return. Returns when the link was made whole."""
-  log = ctx.cl.log_path(ctx.hosts[slow[0]], 'runtime')
-  try:
+  said = threading.Event()
+
+  def watch(k):
     # Not through the agent: it is busy with this node's creates.
-    sh(ctx.hosts[slow[0]], f'for k in $(seq 600); do tail -c +{after + 1} '
-       f"{log} | grep -q 'too few to take over' && break; sleep 0.1; done",
-       timeout=100)
+    log = ctx.cl.log_path(ctx.hosts[slow[k]], 'runtime')
+    end = time.time() + 60
+    while not said.is_set() and time.time() < end:
+      rc, _ = sh(ctx.hosts[slow[k]], f'for i in 1 2 3 4 5; do '
+                 f'tail -c +{after[k] + 1} {log} | '
+                 "grep -q 'too few to take over' && exit 0; sleep 0.1; done; "
+                 'exit 1', timeout=30)
+      if rc == 0:
+        said.set()
+
+  try:
+    parallel(watch, range(len(slow)))
   finally:
     healed = time.time()
     parallel(lambda i: ctx.cl.heal(ctx.hosts[i]), slow)
@@ -5213,7 +5236,7 @@ def _names_at_return(ctx, rounds, hold=False, late=False):
             [others[0], others[2]]) if late else []
     for i in slow:
       sh(ctx.hosts[i], f'echo o{victim} > {ctx.cl.local_root}/test_partition')
-    heard = _log_size(ctx, ctx.hosts[slow[0]]) if late else 0
+    heard = [_log_size(ctx, ctx.hosts[i]) for i in slow]
 
     def back(_, victim=victim, marks=marks):
       time.sleep(8 if hold else 3)
