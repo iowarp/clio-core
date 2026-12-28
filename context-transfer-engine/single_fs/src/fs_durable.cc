@@ -1008,8 +1008,11 @@ bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
 namespace {
 /** Background work rests this many times as long as it took, */
 constexpr int kRestPerWork = 9;
-/** but no longer than this. */
-constexpr std::chrono::milliseconds kMaxRest(5000);
+/** but no longer than this: what a kill may take of changes not fsynced, */
+constexpr std::chrono::milliseconds kMaxJournalRest(5000);
+/** and this for write-back, three syncs that make nothing durable the journal
+ *  does not already hold: resting only leaves more of it to replay. */
+constexpr std::chrono::milliseconds kMaxWriteBackRest(30000);
 
 /**
  * When background work that syncs may run again. Every sync flushes the
@@ -1017,13 +1020,15 @@ constexpr std::chrono::milliseconds kMaxRest(5000);
  * journal sync every flush_ms halved ior-easy-write. On an idle drive a sync
  * is short, and the rest with it. An fsync never waits for this.
  * @param start when the work that just ended began
+ * @param most the longest rest
  * @return the time the next round may start
  */
 std::chrono::steady_clock::time_point RestAfter(
-    std::chrono::steady_clock::time_point start) {
+    std::chrono::steady_clock::time_point start,
+    std::chrono::milliseconds most) {
   const auto now = std::chrono::steady_clock::now();
   return now + std::min<std::chrono::steady_clock::duration>(
-                   kRestPerWork * (now - start), kMaxRest);
+                   kRestPerWork * (now - start), most);
 }
 }  // namespace
 
@@ -1038,7 +1043,7 @@ void Fs::JournalLoop() {
         std::lock_guard<std::mutex> jg(jmu_);
         (void)FlushJournal();
       }
-      due = RestAfter(start);
+      due = RestAfter(start, kMaxJournalRest);
     }
     const auto now = std::chrono::steady_clock::now();
     if (opt_.stats_s > 0 &&
@@ -1062,7 +1067,7 @@ void Fs::WriteBackLoop() {
       std::lock_guard<std::mutex> dg(dmu_);
       // A new count while creates go on: MakeRoom would make them wait.
       if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
-      due = RestAfter(now);
+      due = RestAfter(now, kMaxWriteBackRest);
     }
     if (cached_bytes_.load() > opt_.cache_bytes) {
       // Files with unsynced data cannot leave (EvictableLocked): sync them
