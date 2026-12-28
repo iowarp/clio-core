@@ -244,12 +244,26 @@ class SocketTransport : public Transport {
   }
 
   /**
-   * Block up to timeout_ms until the client socket is readable (data, EOF or
-   * error). Server mode returns 0 at once: it waits through its EventManager.
+   * Block up to timeout_ms until there is something to receive: data, EOF or
+   * an error, or, in server mode, a new connection. The receiving thread's:
+   * a loop around Recv without this never sleeps, and the kernel then takes
+   * its core away for milliseconds, also halfway through a message.
+   * @param timeout_ms longest wait
+   * @return >0 if there may be something, else 0 or -1
    */
   int PollRecv(int timeout_ms) {
-    if (!IsClient() || fd_ == sock::kInvalidSocket) return 0;
-    return sock::PollRead(fd_, timeout_ms);
+    if (IsClient()) {
+      if (fd_ == sock::kInvalidSocket) return 0;
+      return sock::PollRead(fd_, timeout_ms);
+    }
+    std::vector<sock::socket_t> fds;
+    fds.reserve(conns_.size() + 1);
+    fds.push_back(listen_fd_);
+    for (const auto &conn : conns_) fds.push_back(conn->fd_);
+    return sock::PollReadMulti(fds.data(), static_cast<int>(fds.size()),
+                               timeout_ms) >= 0
+               ? 1
+               : 0;
   }
 
   /** Unified Recv: accept, iterate events, recv metadata + bulks */
@@ -382,7 +396,10 @@ class SocketTransport : public Transport {
     uint32_t meta_len = sock::NetToHost32(net_len);
     // Recv straight into the deserialize buffer — no string intermediate.
     std::vector<char> meta_buf(meta_len);
-    rc = sock::RecvExact(fd, meta_buf.data(), meta_len);
+    do {
+      rc = sock::RecvExact(fd, meta_buf.data(), meta_len);
+      // The length came alone: the rest of the frame is on its way.
+    } while (rc == EAGAIN && sock::AwaitRest(fd));
     if (rc != 0) return -1;
 
     try {
@@ -428,7 +445,7 @@ class SocketTransport : public Transport {
       while (true) {
         rc = sock::RecvExact(fd, buf, meta.recv[i].size);
         if (rc != EAGAIN) break;
-        if (sock::PollRead(fd, 1000) <= 0) {
+        if (!sock::AwaitRest(fd)) {
           rc = -1;
           break;
         }

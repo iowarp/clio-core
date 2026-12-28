@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -123,6 +124,24 @@ CTP_DLL int RecvExact(socket_t fd, char* buf, size_t len);
 
 /** Poll a single fd for readability. Returns >0 if ready, 0 on timeout, -1 on error. */
 CTP_DLL int PollRead(socket_t fd, int timeout_ms);
+
+/**
+ * Wait for the rest of a message whose start has arrived. The rest is
+ * usually a few microseconds behind, while a thread that sleeps may not run
+ * again for milliseconds: this checks for a short time before it sleeps.
+ * @param fd the socket
+ * @return false when nothing came within a second, or on an error
+ */
+inline bool AwaitRest(socket_t fd) {
+  constexpr int kRestSpinUs = 200;
+  const auto until = std::chrono::steady_clock::now() +
+                     std::chrono::microseconds(kRestSpinUs);
+  do {
+    const int rc = PollRead(fd, 0);
+    if (rc != 0) return rc > 0;
+  } while (std::chrono::steady_clock::now() < until);
+  return PollRead(fd, 1000) > 0;
+}
 
 /** Check, without blocking or consuming data, whether the remote end of a
  *  connected socket has closed or reset it.
