@@ -788,6 +788,15 @@ class IpcManagerRun2Run {
    */
   bool MarkReplicaAccounted(size_t net_key, clio::run::u32 replica_id);
 
+  /**
+   * Try each response parked in send_out_retry_ once. One that still cannot be
+   * sent stays parked with its age, until it times out and is dropped.
+   * @param lock held on retry_queues_mutex_; released around each send
+   * @param now the time to judge ages by
+   */
+  void RetryResponses(std::unique_lock<std::mutex> &lock,
+                      std::chrono::steady_clock::time_point now);
+
   // Retry queues for tasks that could not be sent due to dead / unreachable
   // nodes.  Guarded by retry_queues_mutex_.
   mutable std::mutex retry_queues_mutex_;
