@@ -695,6 +695,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @return rc, or kGetBlobIoErrorRc for the one that fails
    */
   static clio::run::u32 TestSizeRc(clio::run::u32 rc);
+  /**
+   * Test hook: while the file CLIO_TEST_CACHE_FLUSH_FAIL_FILE names exists,
+   * no dirty range reaches persistent and every flush of one fails.
+   * @return true if flushes are to fail now
+   */
+  static bool TestFailFlush();
   /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
    *  so a flush comes later than changes made elsewhere. */
   clio::run::TaskResume TestHoldFlush();
