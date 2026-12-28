@@ -98,12 +98,17 @@ long EnvironInt(const std::string &env, const std::string &name) {
   return std::strtol(env.c_str() + at + key.size(), nullptr, 10);
 }
 
-/** @return whether /proc/<pid>/environ names a job of several nodes */
-bool ReadSpansNodes(int pid) {
+/** @return the /proc/<pid>/environ image, empty if it cannot be read */
+std::string ReadEnviron(int pid) {
   std::ifstream f("/proc/" + std::to_string(pid) + "/environ",
                   std::ios::binary);
-  const std::string env((std::istreambuf_iterator<char>(f)),
-                        std::istreambuf_iterator<char>());
+  return std::string((std::istreambuf_iterator<char>(f)),
+                     std::istreambuf_iterator<char>());
+}
+
+/** @return whether /proc/<pid>/environ names a job of several nodes */
+bool ReadSpansNodes(int pid) {
+  const std::string env = ReadEnviron(pid);
   const long ow = EnvironInt(env, "OMPI_COMM_WORLD_SIZE");
   const long ol = EnvironInt(env, "OMPI_COMM_WORLD_LOCAL_SIZE");
   const long pw = EnvironInt(env, "PMI_SIZE");
@@ -135,8 +140,18 @@ bool ProcessSpansNodes(int pid) {
   kept[pid] = {spans, now};
   return spans;
 }
+
+bool ProcessInParallelJob(int pid) {
+  if (pid <= 0) return false;
+  const std::string env = ReadEnviron(pid);
+  return EnvironInt(env, "OMPI_COMM_WORLD_SIZE") > 1 ||
+         EnvironInt(env, "PMI_SIZE") > 1 ||
+         (EnvironInt(env, "SLURM_STEP_NUM_TASKS") > 1 &&
+          EnvironInt(env, "SLURM_PROCID") >= 0);
+}
 #else
 bool ProcessSpansNodes(int) { return false; }  // no /proc to read it from
+bool ProcessInParallelJob(int) { return false; }
 #endif
 
 std::string GenericFs::PoolName() {

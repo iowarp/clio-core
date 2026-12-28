@@ -34,6 +34,7 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -41,8 +42,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <set>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -137,9 +140,18 @@ using clio::cte::fs::kFsTimeOmit;
 /** The connected filesystem; set once in Init. */
 Filesystem *g_fs = nullptr;
 
-/** -errno of the last failed call (the interface returns -1 + errno). */
-int Err() {
+/**
+ * -errno of the last failed call (the interface returns -1 + errno). An I/O
+ * error is also logged with the call it ends: the program sees only EIO.
+ * @param where the FUSE operation (the caller)
+ */
+int Err(const std::source_location where = std::source_location::current()) {
   const int e = errno != 0 ? errno : EIO;
+  if (e == EIO) {
+    std::fprintf(stderr, "clio_cte_fuse: %s fails with EIO (time %lld)\n",
+                 where.function_name(),
+                 static_cast<long long>(std::time(nullptr)));
+  }
 #ifdef __APPLE__
   if (e == ENODATA) return -CLIO_ENOATTR;
 #endif
@@ -150,6 +162,7 @@ int Err() {
 struct Handle {
   int fd = -1;
   bool append = false;
+  bool direct = false;  ///< past the page cache, by FsOpenHints
 };
 
 Handle *H(const fuse_file_info *fi) {
@@ -267,6 +280,22 @@ class OpenPaths {
     std::lock_guard<std::mutex> g(mu_);
     paths_.erase(h);
   }
+  /**
+   * Whether the file of a handle is also open through the page cache.
+   * @param h an open handle
+   * @param path receives the path to drop its pages by
+   */
+  bool CachedElsewhere(const Handle *h, std::string *path) {
+    std::lock_guard<std::mutex> g(mu_);
+    const auto me = paths_.find(h);
+    if (me == paths_.end()) return false;
+    for (const auto &kv : paths_) {
+      if (kv.first->direct || kv.second != me->second) continue;
+      *path = me->second;
+      return true;
+    }
+    return false;
+  }
   /** Follow a rename, of the file itself or of a directory above it (an
    *  unlink of an open file reaches the mount as one). */
   void Renamed(const std::string &from, const std::string &to) {
@@ -295,6 +324,135 @@ class OpenPaths {
 };
 OpenPaths g_open_paths;
 
+/** Whether the mount can have the kernel forget what it caches of a path. */
+#ifdef __linux__
+constexpr bool kCanDropPaths = true;
+#else
+constexpr bool kCanDropPaths = false;
+#endif
+
+/**
+ * The names of hard-linked files this mount has shown the kernel. Each name
+ * is an inode of its own to the kernel, so a change made through one leaves
+ * the attributes and pages it caches under the others; Changed() has it drop
+ * those. A name enters when it is reported with a link count above one.
+ */
+class LinkedNames {
+ public:
+  /** The number of changes so far, to pass to Seen (see there). */
+  uint64_t Epoch() const { return epoch_.load(); }
+  /**
+   * Note what a stat of a path is about to tell the kernel.
+   * @param epoch Epoch() from before the stat
+   * @return false if a linked file changed since: stat again, the answer may
+   *         be older than a drop that did not know this name yet
+   */
+  bool Seen(const char *path, const FsStat &st, uint64_t epoch) {
+    const bool linked = st.st_nlink > 1 && (st.st_mode & S_IFMT) != S_IFDIR;
+    if (!linked && count_.load() == 0) return true;
+    std::lock_guard<std::mutex> g(mu_);
+    if (!linked) {
+      Forget(path);
+      return true;
+    }
+    Put(path, st.st_ino, true);
+    return epoch_.load() == epoch;
+  }
+  /** A file got a second name: know both before either is changed. */
+  void Linked(const char *old_name, const char *new_name, uint64_t ino) {
+    std::lock_guard<std::mutex> g(mu_);
+    Put(old_name, ino, true);
+    Put(new_name, ino, false);
+  }
+  /**
+   * A file was changed through `path`: drop what the kernel holds under its
+   * other names, and wait (bounded) until it did.
+   */
+  void Changed(struct fuse *f, const char *path) {
+    if (count_.load() == 0) return;
+    std::vector<std::string> others;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      const auto me = ino_of_.find(path);
+      if (me == ino_of_.end()) return;
+      epoch_.fetch_add(1);
+      for (auto &n : names_[me->second]) {
+        if (!n.second || n.first == path) continue;
+        n.second = false;
+        others.push_back(n.first);
+      }
+    }
+    constexpr int kDropWaitMs = 50;
+    for (size_t i = 0; i < others.size(); ++i) {
+      Dropper()->DropAndWait(f, others[i],
+                             i + 1 == others.size() ? kDropWaitMs : 0);
+    }
+  }
+  /** A name is gone (after Changed). */
+  void Removed(const char *path) {
+    if (count_.load() == 0) return;
+    std::lock_guard<std::mutex> g(mu_);
+    Forget(path);
+  }
+  /** Follow a rename of a name or of a directory above names. */
+  void Renamed(const std::string &from, const std::string &to) {
+    if (count_.load() == 0) return;
+    std::lock_guard<std::mutex> g(mu_);
+    Forget(to);
+    std::vector<std::pair<std::string, uint64_t>> moved;
+    for (const auto &kv : ino_of_) {
+      const std::string &p = kv.first;
+      if (p.compare(0, from.size(), from) == 0 &&
+          (p.size() == from.size() || p[from.size()] == '/')) {
+        moved.emplace_back(p, kv.second);
+      }
+    }
+    for (const auto &m : moved) {
+      Forget(m.first);
+      Put(to + m.first.substr(from.size()), m.second, true);
+    }
+  }
+
+ private:
+  /** Enter or update a name (mu_ held). @param cached the kernel holds it */
+  void Put(const std::string &path, uint64_t ino, bool cached) {
+    const auto it = ino_of_.find(path);
+    if (it != ino_of_.end() && it->second != ino) Forget(path);
+    ino_of_[path] = ino;
+    names_[ino][path] = cached;
+    count_.store(ino_of_.size());
+  }
+  /** Drop a name (mu_ held). */
+  void Forget(const std::string &path) {
+    const auto it = ino_of_.find(path);
+    if (it == ino_of_.end()) return;
+    const auto n = names_.find(it->second);
+    n->second.erase(path);
+    if (n->second.empty()) names_.erase(n);
+    ino_of_.erase(it);
+    count_.store(ino_of_.size());
+  }
+  std::mutex mu_;
+  std::unordered_map<std::string, uint64_t> ino_of_;
+  /** By inode number: its names, and whether the kernel may hold each. */
+  std::unordered_map<uint64_t, std::unordered_map<std::string, bool>> names_;
+  std::atomic<uint64_t> count_{0}, epoch_{0};
+};
+LinkedNames g_linked;
+
+/**
+ * End an operation that changed the file at `path`.
+ * @param rc the filesystem's answer, 0 for done
+ * @return the operation's reply
+ */
+int Changed(const char *path, int rc,
+            const std::source_location where =
+                std::source_location::current()) {
+  if (rc != 0) return Err(where);
+  g_linked.Changed(fuse_get_context()->fuse, path);
+  return 0;
+}
+
 // ---- operations (written once for every platform) ------------------------
 
 /** Whether the kernel writeback cache is on (set once in Init). */
@@ -312,7 +470,76 @@ bool EnvFlag(const char *name, bool hint) {
   return (v != nullptr && *v != '\0') ? std::strcmp(v, "0") != 0 : hint;
 }
 
+#if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
+/** The kernel's number for a GETATTR request (<linux/fuse.h>). */
+constexpr uint32_t kOpGetattr = 3;
+
+/** Kind of the request this thread read last, which is the one it is
+ *  answering; 0 when requests are not read through CustomRead. */
+thread_local uint32_t t_opcode = 0;
+
+ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
+  return writev(fd, iov, count);
+}
+
+/** Read a request and note its kind (every request starts with its length
+ *  and its kind, 32 bits each). */
+ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
+  const ssize_t n = read(fd, buf, len);
+  t_opcode = 0;
+  if (n >= static_cast<ssize_t>(2 * sizeof(uint32_t))) {
+    std::memcpy(&t_opcode, static_cast<char *>(buf) + sizeof(uint32_t),
+                sizeof(t_opcode));
+  }
+  return n;
+}
+
+ssize_t CustomSpliceSend(int fdin, off_t *offin, int fdout, off_t *offout,
+                         size_t len, unsigned int flags, void *) {
+  return splice(fdin, offin, fdout, offout, len, flags);
+}
+
+/**
+ * Read a session's requests through CustomRead.
+ * @param se the session
+ * @param fd its /dev/fuse descriptor
+ * @return false when libfuse is older than 3.14
+ */
+bool UseCustomIo(fuse_session *se, int fd) {
+  static const fuse_custom_io io = {CustomWritev, CustomRead, nullptr,
+                                    CustomSpliceSend};
+  // Resolved at run time: the build headers may be newer than the libfuse
+  // the binary runs against.
+  using CustomIoFn = int (*)(fuse_session *, const fuse_custom_io *, int);
+  static const auto custom_io = reinterpret_cast<CustomIoFn>(
+      dlsym(RTLD_DEFAULT, "fuse_session_custom_io"));
+  static fuse_session *done = nullptr;
+  if (done == se) return true;
+  if (custom_io == nullptr || custom_io(se, &io, fd) != 0) return false;
+  done = se;
+  return true;
+}
+
+/** Have the requests of this mount read through CustomRead, so that GetAttr
+ *  can tell a GETATTR from a LOOKUP. */
+void TrackRequests(fuse_conn_info *conn) {
+  fuse_session *se = fuse_get_session(fuse_get_context()->fuse);
+  if (UseCustomIo(se, fuse_session_fd(se))) {
+    // A spliced request does not pass through CustomRead. Write() takes its
+    // data from memory, so nothing is copied more often without it.
+    conn->want &= ~FUSE_CAP_SPLICE_READ;
+  }
+}
+
+/** Whether the request being answered is a GETATTR. */
+bool AnsweringGetattr() { return t_opcode == kOpGetattr; }
+#else
+void TrackRequests(fuse_conn_info *) {}
+bool AnsweringGetattr() { return false; }
+#endif
+
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
+  TrackRequests(conn);
   // Connect after daemonizing: the runtime client's threads must live in
   // the process that serves the mount. The pool may not exist yet when the
   // mount starts with the runtime (its compose still running): retry for
@@ -339,7 +566,10 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   g_fs->MountStarted([mount] { g_open_paths.DropPages(mount); });
   const clio::cte::fs::FsCacheHints h = g_fs->CacheHints();
   cfg->use_ino = 1;
-  cfg->attr_timeout = EnvSeconds("CLIO_FUSE_ATTR_TIMEOUT", h.attr_timeout_s);
+  // Attributes only where a change through one hard link can expire those
+  // under the others (LinkedNames).
+  cfg->attr_timeout = EnvSeconds("CLIO_FUSE_ATTR_TIMEOUT",
+                                 kCanDropPaths ? h.attr_timeout_s : 0.0);
   cfg->entry_timeout =
       EnvSeconds("CLIO_FUSE_ENTRY_TIMEOUT", h.entry_timeout_s);
   cfg->negative_timeout =
@@ -371,11 +601,17 @@ void Destroy(void *) {
 
 int GetAttrStat(const char *path, FuseStat *st, fuse_file_info *fi) {
   FsStat s;
-  errno = 0;
-  const int rc = (fi != nullptr && fi->fh != 0)
-                     ? g_fs->StatFdInfo(H(fi)->fd, &s)
-                     : g_fs->StatPathInfo(path, &s);
-  if (rc != 0) return Err();
+  // Again when a hard-linked file changed meanwhile; bounded, as the kernel
+  // keeps the answer for a second at most.
+  for (int tries = 0; tries < 3; ++tries) {
+    const uint64_t epoch = g_linked.Epoch();
+    errno = 0;
+    const int rc = (fi != nullptr && fi->fh != 0)
+                       ? g_fs->StatFdInfo(H(fi)->fd, &s)
+                       : g_fs->StatPathInfo(path, &s);
+    if (rc != 0) return Err();
+    if (path == nullptr || g_linked.Seen(path, s, epoch)) break;
+  }
   ToStat(s, st);
   return 0;
 }
@@ -392,7 +628,9 @@ int Rmdir(const char *path) {
 
 int Unlink(const char *path) {
   errno = 0;
-  return g_fs->RemovePath(path) == 0 ? 0 : Err();
+  const int rc = Changed(path, g_fs->RemovePath(path));
+  if (rc == 0) g_linked.Removed(path);
+  return rc;
 }
 
 int Rename(const char *from, const char *to, unsigned int flags) {
@@ -403,6 +641,9 @@ int Rename(const char *from, const char *to, unsigned int flags) {
   }
   errno = 0;
   if (g_fs->RenamePath(from, to) != 0) return Err();
+  g_linked.Changed(fuse_get_context()->fuse, from);
+  g_linked.Changed(fuse_get_context()->fuse, to);  // the file it replaced
+  g_linked.Renamed(from, to);
   g_open_paths.Renamed(from, to);
   return 0;
 }
@@ -414,7 +655,13 @@ int Symlink(const char *target, const char *path) {
 
 int Link(const char *target, const char *path) {
   errno = 0;
-  return g_fs->LinkPath(target, path) == 0 ? 0 : Err();
+  if (g_fs->LinkPath(target, path) != 0) return Err();
+  FsStat s;
+  if (g_fs->StatPathInfo(path, &s) == 0) {
+    g_linked.Linked(target, path, s.st_ino);
+    g_linked.Changed(fuse_get_context()->fuse, target);
+  }
+  return 0;
 }
 
 int Readlink(const char *path, char *buf, size_t size) {
@@ -431,7 +678,7 @@ int Readlink(const char *path, char *buf, size_t size) {
 int Chmod(const char *path, FuseMode mode, fuse_file_info *fi) {
   (void)fi;
   errno = 0;
-  return g_fs->ChmodPath(path, static_cast<uint32_t>(mode)) == 0 ? 0 : Err();
+  return Changed(path, g_fs->ChmodPath(path, static_cast<uint32_t>(mode)));
 }
 
 int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
@@ -463,10 +710,9 @@ int Chown(const char *path, FuseUid uid, FuseGid gid, fuse_file_info *fi) {
 #ifdef __linux__
 int Fallocate(const char *path, int mode, FuseOff off, FuseOff len,
               fuse_file_info *fi) {
-  (void)path;
   if (fi == nullptr || fi->fh == 0) return -EBADF;
   errno = 0;
-  return g_fs->FallocateFd(H(fi)->fd, mode, off, len) == 0 ? 0 : Err();
+  return Changed(path, g_fs->FallocateFd(H(fi)->fd, mode, off, len));
 }
 #endif
 
@@ -475,7 +721,7 @@ int Truncate(const char *path, FuseOff size, fuse_file_info *fi) {
   const int rc = (fi != nullptr && fi->fh != 0)
                      ? g_fs->FtruncateFd(H(fi)->fd, size)
                      : g_fs->TruncatePath(path, size);
-  return rc == 0 ? 0 : Err();
+  return Changed(path, rc);
 }
 
 int Utimens(const char *path, const FuseTimespec tv[2], fuse_file_info *fi) {
@@ -483,7 +729,7 @@ int Utimens(const char *path, const FuseTimespec tv[2], fuse_file_info *fi) {
   const int64_t a = tv != nullptr ? TsNs(tv[0]) : NowNs();
   const int64_t m = tv != nullptr ? TsNs(tv[1]) : NowNs();
   errno = 0;
-  return g_fs->UtimensPath(path, a, m) == 0 ? 0 : Err();
+  return Changed(path, g_fs->UtimensPath(path, a, m));
 }
 
 int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
@@ -501,12 +747,12 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   h->fd = fd;
   h->append = (flags & O_APPEND) != 0;
   fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
-  g_open_paths.Add(h, path);
   const fuse_context *cx = fuse_get_context();
   const int pid = cx != nullptr ? static_cast<int>(cx->pid) : 0;
-  fi->direct_io =
-      EnvFlag("CLIO_FUSE_DIRECT_IO", g_fs->OpenHints(fd, pid).direct_io) ? 1
-                                                                         : 0;
+  h->direct =
+      EnvFlag("CLIO_FUSE_DIRECT_IO", g_fs->OpenHints(fd, pid).direct_io);
+  fi->direct_io = h->direct ? 1 : 0;
+  g_open_paths.Add(h, path);
   return 0;
 }
 
@@ -545,11 +791,20 @@ int Read(const char *path, char *buf, size_t size, FuseOff off,
  * write it holds those pages locked until this reply.
  */
 void DropDirectWritePages(const char *path, const fuse_file_info *fi) {
-  if (fi->writepage || (fi->flags & O_DIRECT) == 0) return;
+  std::string name(path);
+  if (H(fi)->direct) {
+    // Our own choice, not the program's (FsOpenHints): before Linux 6.6 the
+    // kernel leaves the file's pages alone then, and a program that mapped
+    // the file would go on seeing the old bytes. Looked up after the write:
+    // an open that comes later reads the new ones.
+    if (!g_open_paths.CachedElsewhere(H(fi), &name)) return;
+  } else if (fi->writepage || (fi->flags & O_DIRECT) == 0) {
+    return;
+  }
   struct fuse_context *cx = fuse_get_context();
   if (cx == nullptr || cx->fuse == nullptr) return;
   constexpr int kDropWaitMs = 50;
-  Dropper()->DropAndWait(cx->fuse, path, kDropWaitMs);
+  Dropper()->DropAndWait(cx->fuse, name, kDropWaitMs);
 }
 #else
 void DropDirectWritePages(const char *, const fuse_file_info *) {}
@@ -563,7 +818,10 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
   const auto n = h->append ? g_fs->WriteFd(h->fd, buf, size)
                            : g_fs->PwriteFd(h->fd, buf, size, off);
   if (n < 0) return Err();
-  if (n > 0) DropDirectWritePages(path, fi);
+  if (n > 0) {
+    DropDirectWritePages(path, fi);
+    g_linked.Changed(fuse_get_context()->fuse, path);
+  }
   return static_cast<int>(n);
 }
 
@@ -595,9 +853,8 @@ int Release(const char *path, fuse_file_info *fi) {
 int SetXattr(const char *path, const char *name, const char *value,
              size_t size, int flags) {
   errno = 0;
-  return g_fs->SetxattrPath(path, name, std::string(value, size), flags) == 0
-             ? 0
-             : Err();
+  return Changed(path, g_fs->SetxattrPath(path, name,
+                                          std::string(value, size), flags));
 }
 
 int GetXattr(const char *path, const char *name, char *value, size_t size) {
@@ -628,7 +885,7 @@ int ListXattr(const char *path, char *list, size_t size) {
 
 int RemoveXattr(const char *path, const char *name) {
   errno = 0;
-  return g_fs->RemovexattrPath(path, name) == 0 ? 0 : Err();
+  return Changed(path, g_fs->RemovexattrPath(path, name));
 }
 
 int Statfs(const char *path, FuseStatvfs *sv) {
@@ -726,7 +983,16 @@ int GetXattrDarwin(const char *path, const char *name, char *value,
 }
 #else
 int GetAttr(const char *path, FuseStat *st, fuse_file_info *fi) {
-  return GetAttrStat(path, st, fi);
+  const int rc = GetAttrStat(path, st, fi);
+#ifdef ESTALE
+  // libfuse calls this for LOOKUP and for GETATTR. The kernel sends GETATTR
+  // only for a name it has just found: the file being gone means another
+  // node removed it in between. As in Open, ESTALE has the VFS look the path
+  // up again, so open(O_CREAT) creates the file (#1811) and stat() still
+  // reports ENOENT.
+  if (rc == -ENOENT && AnsweringGetattr()) return -ESTALE;
+#endif
+  return rc;
 }
 
 int ReadDir(const char *path, void *buf, fuse_fill_dir_t filler, FuseOff off,
@@ -815,12 +1081,6 @@ std::vector<std::string> MountArgs(int argc, char *argv[]) {
 }
 
 #if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
-ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
-  return writev(fd, iov, count);
-}
-ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
-  return read(fd, buf, len);
-}
 
 /**
  * Apptainer --fusemount hands the binary an opened /dev/fuse as its last
@@ -851,19 +1111,11 @@ int MainOnFd(int argc, char *argv[], int fd, const fuse_operations *ops) {
     fuse_opt_free_args(&args);
     return 1;
   }
-  static const fuse_custom_io io = {CustomWritev, CustomRead, nullptr,
-                                    nullptr};
-  // Resolved at run time: the build headers may be newer than the libfuse
-  // the binary runs against.
-  using CustomIoFn = int (*)(fuse_session *, const fuse_custom_io *, int);
-  auto custom_io = reinterpret_cast<CustomIoFn>(
-      dlsym(RTLD_DEFAULT, "fuse_session_custom_io"));
   using LoopMtFn = int (*)(struct fuse *, struct fuse_loop_config *);
   auto loop_mt =
       reinterpret_cast<LoopMtFn>(dlsym(RTLD_DEFAULT, "fuse_loop_mt"));
   int rc = 1;
-  if (custom_io == nullptr ||
-      custom_io(fuse_get_session(f), &io, fd) != 0) {
+  if (!UseCustomIo(fuse_get_session(f), fd)) {
     std::fprintf(stderr,
                  "clio_cte_fuse: fuse_session_custom_io unavailable (needs "
                  "libfuse 3.14+)\n");

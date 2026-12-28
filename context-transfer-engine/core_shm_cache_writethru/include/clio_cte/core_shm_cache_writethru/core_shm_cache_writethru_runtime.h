@@ -541,6 +541,19 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   clio::run::TaskResume LaunchBatch(bool *launched);
   /**
+   * Whether every write of a batch has been answered, so that LandOldest
+   * would not wait for them.
+   * @param b a batch in flight
+   * @return true once all answers are in
+   */
+  static bool Written(const InflightBatch &b);
+  /**
+   * Whether another batch may start: fewer than flush_depth are still being
+   * written, and not too many finished ones wait for an older one to land.
+   * @return true if so
+   */
+  bool MayLaunch() const;
+  /**
    * Await the oldest in-flight batch, retry or invalidate as needed, and
    * retire it: complete its ranges and advance the flushed_ watermark.
    * Batches retire strictly oldest-first, so flushed_ still means "the
@@ -904,6 +917,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  one waits, so in-flight batches drain and the read gets in. */
   std::atomic<int> reads_waiting_{0};
   std::deque<InflightBatch> inflight_;  ///< oldest first (flusher only)
+  double flush_poll_us_ = 0;  ///< FlushLog's next wait (flusher only)
   std::unordered_map<clio::run::u32, clio::run::u32> inflight_slots_;
   /** Per slot with ranges pending: the last quiescent flush copy. */
   std::unordered_map<clio::run::u32, FlushMark> flush_marks_;

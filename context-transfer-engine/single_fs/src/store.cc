@@ -434,6 +434,17 @@ int Store::GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst) {
   return GetPageClipped(name, off, n, dst);
 }
 
+void Store::PrefetchPage(u64 ino, u64 page) {
+  static char scratch[64];  // the hint's one byte: nobody reads it
+  auto *ipc = CLIO_CPU_IPC;
+  auto t = ipc->NewTask<core::GetBlobTask>(
+      clio::run::CreateTaskId(), core_.pool_id_, PoolQuery::Local(), data_,
+      PageName(ino, page).c_str(), 0, 1, core::kCtePrefetchHint,
+      ctp::ipc::ShmPtr<>::FromRaw(scratch), core::Context());
+  t.get()->task_flags_.SetBits(TASK_FIRE_AND_FORGET);
+  ipc->Send(t);
+}
+
 int Store::GetPageClipped(const std::string &name, u64 off, u64 n,
                           char *dst) {
   // rc 1 is a missing blob (a hole) or a read the core refused. The core

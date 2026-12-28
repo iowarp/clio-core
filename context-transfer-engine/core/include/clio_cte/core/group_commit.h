@@ -35,6 +35,7 @@
 #define CLIO_CTE_CORE_GROUP_COMMIT_H_
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 
@@ -91,7 +92,7 @@ class GroupCommit {
       }
       return Step::kDone;
     }
-    if (running_) return Step::kWait;
+    if (running_ || Clock::now() < not_before_) return Step::kWait;
     running_ = true;
     ++started_;
     return Step::kLead;
@@ -101,9 +102,14 @@ class GroupCommit {
    * The leader's round ended.
    * @param rc its result (0 or an error code)
    * @param synced how many devices it synced
+   * @param pause how long the next round must wait before it starts.
+   *        Whoever arrives meanwhile shares it. For a device that is taking
+   *        a lot of data: each round makes it flush its cache.
    */
-  void Finish(uint32_t rc, uint64_t synced) {
+  void Finish(uint32_t rc, uint64_t synced,
+              std::chrono::milliseconds pause = std::chrono::milliseconds(0)) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (pause.count() > 0) not_before_ = Clock::now() + pause;
     done_ = started_;
     rc_[done_ % kHistory] = rc;
     synced_[done_ % kHistory] = synced;
@@ -124,7 +130,9 @@ class GroupCommit {
  private:
   /** Rounds whose results are kept for late pollers. */
   static constexpr uint64_t kHistory = 64;
+  using Clock = std::chrono::steady_clock;
   std::mutex mu_;
+  Clock::time_point not_before_{};  ///< no round starts before (Finish)
   uint64_t started_ = 0;
   uint64_t done_ = 0;
   bool running_ = false;

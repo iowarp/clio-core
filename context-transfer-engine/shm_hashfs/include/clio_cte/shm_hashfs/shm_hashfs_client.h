@@ -87,6 +87,9 @@ class Client : public clio::cte::hash_fs::Client {
   /** As hash_fs; also marks a descriptor of a file that several nodes write,
    *  whose writes then skip this node's buffer (DataPath::WriteDirect). */
   clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
+  /** As hash_fs; also maps the cache's memory into the mount in the
+   *  background, so writes into it do not fault page by page. */
+  void MountStarted(std::function<void()> drop_pages) override;
   /** stat(2) by path; a file this process has open shows its own writes. */
   int StatPathInfo(const std::string &path,
                    clio::cte::fs::FsStat *out) override;

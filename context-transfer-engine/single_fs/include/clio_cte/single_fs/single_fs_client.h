@@ -70,6 +70,19 @@ class Client : public clio::run::ContainerClient,
                                          op);
   }
 
+  /**
+   * Give a read or write a buffer for its bytes (OpTask::bulk_). Go frees it
+   * with the task.
+   * @param t the operation
+   * @param mine the caller's own buffer, used itself inside the runtime
+   * @param n bytes
+   * @return where the client's side of them is; null: too few to be worth it,
+   *         or no buffer to be had, and they go in OpTask::data_
+   */
+  char *AttachBulk(OpTask *t, char *mine, size_t n);
+  /** Put a write's bytes into its request. */
+  void FillPayload(OpTask *t, const char *buf, size_t n);
+
   /** Send an operation. */
   clio::run::Future<OpTask> AsyncOp(clio::run::shared_ptr<OpTask> task) {
     return CLIO_CPU_IPC->Send(task);
@@ -156,21 +169,29 @@ class Client : public clio::run::ContainerClient,
                    const std::string &value, int flags) override;
   /**
    * single_fs serves one node, so a mount may cache like a local
-   * filesystem: names for a second, and pages across opens while a file is
-   * unchanged.
+   * filesystem: names and attributes for a second, and pages across opens
+   * while a file is unchanged. The mount expires what the kernel holds under
+   * a file's other hard links itself.
    */
   clio::cte::fs::FsCacheHints CacheHints() override {
     clio::cte::fs::FsCacheHints h;
-    // 0: hard links. The mount gives each name its own kernel inode, so an
-    // unlink through one name cannot expire attributes cached under another
-    // (link count, ctime). No writeback cache for the same reason: a file
-    // grown through one name would keep its old size under the others.
-    h.attr_timeout_s = 0.0;
+    // No writeback cache: the kernel would own the size of a file under each
+    // of its hard links, and one grown through one name would keep its old
+    // size under the others.
+    h.attr_timeout_s = 1.0;
     h.entry_timeout_s = 1.0;
     h.keep_pages = true;
     h.writeback = false;
     return h;
   }
+  /**
+   * Past the page cache for a job's ranks that write a file another
+   * descriptor writes too: before Linux 6.x the kernel sends an unaligned
+   * cached write as two requests, so records shared this way (ior-hard)
+   * cost twice. Only ranks: a file opened like this cannot be mapped shared,
+   * which other programs that share a file do (SQLite).
+   */
+  clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
   int ListxattrPath(const std::string &path,
                     std::vector<std::string> *names) override;
   int RemovexattrPath(const std::string &path,
@@ -207,6 +228,12 @@ class Client : public clio::run::ContainerClient,
    *  returned future. */
   clio::run::Future<OpTask> Go(clio::run::shared_ptr<OpTask> task) {
     auto f = AsyncOp(task);
+    // Only once it is sent: the flags travel with it, and the runtime would
+    // free the same buffer.
+    auto *rt = CLIO_RUNTIME_MANAGER;
+    if (task->bulk_n_ != 0 && !rt->IsRuntime()) {
+      task->SetFlags(TASK_DATA_OWNER);
+    }
     f.Wait();
     return f;
   }

@@ -511,6 +511,9 @@ class Cluster:
     # Write-back only: the cache (not the core) flushes dirty RAM copies to
     # disk every flush_period_ms; write-through ignores it.
     flush_period_ms = 10000
+    # New dirty data that starts a flush (MiB); unset: the module's default.
+    dirty_mb = os.environ.get('CLIO_FS_SUITE_FLUSH_DIRTY_MB', '')
+    dirty_mb = f'    flush_dirty_mb: {dirty_mb}\n' if dirty_mb else ''
     if self.profile == 'persistent_norepl':
       # Nothing but fsync may move bytes off the RAM tier: no replica on the
       # disk tier, and the periodic volatile->disk flush pushed out an hour.
@@ -595,7 +598,7 @@ class Cluster:
                '    pool_id: "567.0"\n'
                '    next_volatile: "540.0"\n'
                f'    next_persistent: "{fs_next}"\n'
-               f'    flush_period_ms: {flush_period_ms}\n')
+               f'    flush_period_ms: {flush_period_ms}\n' + dirty_mb)
         top_id = '567.0'
       else:
         top, top_id = '', fs_next
@@ -624,6 +627,7 @@ class Cluster:
     # the segment (written through in the background) and a read of cached
     # bytes needs no task. Sized to hold a whole Linux checkout and more:
     # CLIO_FS_SUITE_SHM_CACHE_GB segment (default 8) and 1M entries.
+    # CLIO_FS_SUITE_SHM_FLUSH_DEPTH sets how many batches it writes at once.
     # CLIO_FS_SUITE_SHM_CACHE=0 leaves it out (the chain then ends at
     # top_id as before). CLIO_FS_SUITE_SHM_FILL_MAX_READ overrides the
     # cache's fill_max_read (0: every read miss fills, the pre-#1469 rule).
@@ -641,6 +645,8 @@ class Cluster:
                    '    max_blobs: 1048576\n'
                    + (f'    fill_max_read: "{fmr}"\n' if (fmr := os.environ.get(
                        'CLIO_FS_SUITE_SHM_FILL_MAX_READ')) else '')
+                   + (f'    flush_depth: {fdep}\n' if (fdep := os.environ.get(
+                       'CLIO_FS_SUITE_SHM_FLUSH_DEPTH')) else '')
                    + f'    sharer_log_path: "{lr}/data/cte_wtc_sharers"\n')
       top_id = '568.0'
     else:
@@ -950,8 +956,9 @@ compose:
     """Hold every create `host` is the home of, unanswered, once the new inode
     is 'stored' or its name is too ('named'); or every truncate, once its
     new size is in the size log only ('resized'), or every change of a
-    name starting with 'held_' before it is made ('located'). None lets them go (test hook
-    CLIO_TEST_CREATE_HOLD_FILE)."""
+    name starting with 'held_' before it is made ('located'), or every create
+    once its name is stored but no other node was told ('untold'). None lets
+    them go (test hook CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
        timeout=30)

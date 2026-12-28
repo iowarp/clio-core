@@ -660,6 +660,15 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   void TallyFlush(const std::vector<FlushKey> &keys, FlushStats *stats);
   /**
+   * CLIO_CACHE_FLUSH_TRACE: log what one flush of everything moved and how
+   * long it took.
+   * @param away its blobs other containers own
+   * @param here its blobs owned here
+   * @param start_ns when it began (NowNs)
+   */
+  void TraceRound(const std::vector<FlushKey> &away,
+                  const std::vector<FlushKey> &here, clio::run::u64 start_ns);
+  /**
    * Join the shared "flushall" round (every dirty copy of this container):
    * the periodic flush, fill-level flushes, stop flushes and Destroy share it.
    * @param rc set to the round's result
@@ -717,6 +726,31 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
    *  so a flush comes later than changes made elsewhere. */
   clio::run::TaskResume TestHoldFlush();
+  /** The ranges a FlushWindow has on their way. */
+  struct FlushPipe {
+    std::vector<FlushKey> *keys_ = nullptr;  ///< the blobs being flushed
+    std::deque<FlushOp> queued_;   ///< ranges of locked blobs, not started
+    std::deque<FlushOp> getting_;  ///< being read out of volatile
+    std::deque<FlushOp> putting_;  ///< being written to persistent
+    size_t next_key_ = 0;          ///< the next blob to lock
+    clio::run::u64 held_ = 0;      ///< I/O buffer bytes in flight
+    /** Time spent filling (locks), waiting for reads and for writes. */
+    clio::run::u64 fill_ns_ = 0, read_ns_ = 0, write_ns_ = 0;
+  };
+  /** Start reads out of volatile until the window is full. */
+  clio::run::TaskResume FlushFill(FlushPipe *p);
+  /** Send the ranges read out of volatile on to persistent; waits for the
+   *  oldest read only. */
+  clio::run::TaskResume FlushForward(FlushPipe *p);
+  /**
+   * Account every write that has landed and free its place in the window.
+   * @param p the window
+   * @param wait whether to wait for the oldest write
+   */
+  clio::run::TaskResume FlushRetire(FlushPipe *p, bool wait);
+  /** One range landed or failed (rc): free its buffer, account it to its
+   *  blob (FlushRangeDone). */
+  void FlushDropOp(FlushPipe *p, FlushOp *op, clio::run::u32 rc);
   /**
    * Flush blobs through a window of ranges in flight (see FlushAll). Blobs
    * another container owns (FlushKey::foreign_) land on their owner; the

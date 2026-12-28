@@ -278,6 +278,24 @@ struct SnapshotTurn {
 constexpr double kOffWorkerPollUs = 1000.0;
 /** How often a caller waiting for a group commit round checks it (us). */
 constexpr double kCommitWaitPollUs = 50.0;
+/** Bytes written since the last commit round from which the next one waits
+ *  CommitPauseMs: less than this is small-file work, whose fsyncs must not
+ *  wait. */
+constexpr clio::run::u64 kCommitPauseBytes = 64ull << 20;
+
+/**
+ * CLIO_COMMIT_PAUSE_MS: pause between two commit rounds while a lot of data is
+ * being written. Every round makes the drives flush their caches, and rounds
+ * back to back nearly halve what they write (ior-easy's closing fsyncs).
+ * @return the pause; 0 (the default) starts rounds back to back
+ */
+std::chrono::milliseconds CommitPause() {
+  static const std::chrono::milliseconds pause = [] {
+    const char *e = std::getenv("CLIO_COMMIT_PAUSE_MS");
+    return std::chrono::milliseconds(e != nullptr ? std::atoi(e) : 0);
+  }();
+  return pause;
+}
 
 /**
  * Milliseconds on the steady clock (for snapshot pacing).
@@ -8902,9 +8920,12 @@ clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
       } guard{&group_commit_};
       clio::run::u64 round_synced = 0;
       clio::run::u32 round_rc = 0;
+      const bool heavy =
+          bytes_since_commit_.exchange(0) >= kCommitPauseBytes;
       CLIO_CO_AWAIT(RunCommitRound(round_synced, round_rc));
       guard.finished = true;
-      group_commit_.Finish(round_rc, round_synced);
+      group_commit_.Finish(round_rc, round_synced,
+                           heavy ? CommitPause() : std::chrono::milliseconds(0));
     }
   }
   CLIO_CO_RETURN;
@@ -11963,6 +11984,9 @@ clio::run::TaskResume Runtime::ModifyExistingData(
       error_code = no_space ? kPutWriteNoSpaceErr : kPutWriteIoErr;
       CLIO_CO_RETURN;
     }
+  }
+  for (size_t written : expected_write_sizes) {
+    bytes_since_commit_.fetch_add(written, std::memory_order_relaxed);
   }
   timer.Pause();
   t_co_await_ms += timer.GetMsec();

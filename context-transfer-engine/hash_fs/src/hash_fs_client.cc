@@ -304,7 +304,12 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   t.Wait();
   const clio::run::u32 rc = t->GetReturnCode();
   if (rc != 0 || t->handle_ == 0) {
-    errno = rc != 0 ? TaskErrno(rc) : ENOENT;
+    const int err = rc != 0 ? TaskErrno(rc) : ENOENT;
+    if (err == ENOENT && (flags & O_CREAT) != 0) {
+      HLOG(kWarning, "filesystem: creating {} fails with ENOENT (rc {})", path,
+           rc);
+    }
+    errno = err;  // after the log, which may change it
     return -1;
   }
   clio::run::u64 size = t->size_;
@@ -535,7 +540,9 @@ FsOff Client::SizeFd(int fd) {
 }
 
 void Client::NoteLostWrites(const clio::cte::core::TagId &tag, int err) {
-  LossNote(tag, err, /*lasting=*/true);
+  // A write refused because a node is down is reported once, like any other
+  // write that went with a lost node: writes made after the outage are sound.
+  LossNote(tag, err, /*lasting=*/err != EHOSTDOWN);
 }
 
 int Client::SyncFd(int fd) {

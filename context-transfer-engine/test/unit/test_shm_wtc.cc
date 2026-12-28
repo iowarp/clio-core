@@ -1731,6 +1731,36 @@ TEST_CASE("ShmWtc - a fill with no room leaves no size behind",
                       &back[0]) == wtc::Status::kMiss);
 }
 
+TEST_CASE("ShmWtc - pages loaded ahead of a stream outlive the ones it read",
+          "[cte][shm_wtc]") {
+  // A stream reads each page in eight pieces while the pages it reaches next
+  // are loaded. The pages it is done with must go first, not the new ones.
+  wtc::View view;
+  FormatPrivateView(view, "stream");
+  constexpr clio::run::u64 kPage = 1 << 20, kPiece = kPage / 8;
+  constexpr int kAhead = 3;
+  const std::string page(kPage, 'p');
+  auto load = [&](int i) {
+    const std::string blob = std::to_string(i);
+    clio::run::u64 gen = 0, epoch = 0;
+    REQUIRE(view.SnapshotGens(1, 1, blob.data(), blob.size(), &gen, &epoch));
+    REQUIRE(view.Fill(1, 1, blob.data(), blob.size(), page.data(),
+                      page.size(), gen, epoch));
+  };
+  for (int i = 0; i < kAhead; ++i) load(i);
+  int misses = 0;
+  std::string back(kPiece, '\0');
+  for (int i = 0; i < 200; ++i) {
+    load(i + kAhead);
+    const std::string blob = std::to_string(i);
+    for (clio::run::u64 off = 0; off < kPage; off += kPiece) {
+      misses += view.TryGet(1, 1, blob.data(), blob.size(), off, kPiece,
+                            &back[0]) != wtc::Status::kOk;
+    }
+  }
+  REQUIRE(misses == 0);
+}
+
 TEST_CASE("ShmWtc - a device out of space is ENOSPC, not an I/O error",
           "[cte][shm_wtc][nospace]") {
   // A full persistent device (a DAOS pool with no room left) used to fail
@@ -2115,7 +2145,19 @@ TEST_CASE("ShmWtc - stress: leased extents stay exact under concurrent puts, "
   for (int t = 0; t < kStressThreads; ++t) {
     ths.emplace_back(StressThread, std::ref(sh), t, seed, &models[t]);
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  // Meanwhile a mount comes and goes, mapping the extents in the background:
+  // that must change no byte, and Detach must end it at any point.
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  const clio::cte::core::ShmCacheKeys keys = io.CacheKeys();
+  for (int i = 0; std::chrono::steady_clock::now() < end; ++i) {
+    wtc::View mount;
+    REQUIRE(mount.Attach(wtc::SegmentName(keys.runtime_pid_, pool),
+                         keys.root_off_));
+    mount.StartPrefault();
+    mount.StartPrefault();  // a second call changes nothing
+    std::this_thread::sleep_for(std::chrono::microseconds(i % 5 * 500));
+  }
   sh.stop_.store(true);
   for (auto &th : ths) th.join();
   REQUIRE(WaitFlushed(io));

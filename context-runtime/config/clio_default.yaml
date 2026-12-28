@@ -1175,6 +1175,9 @@ compose:
   #                          builds (one data tag per file) at mount, or
   #                          finish a conversion. No way back; needs about
   #                          35 MiB free. false: such a store is refused
+  #   read_ahead_pages: 32   1 MiB pages to load ahead of many small reads that
+  #                          move through one file together, into the shm
+  #                          write-through cache below (0: off)
 
   # === Mounting a filesystem pool (clio_cte_fuse, #1518) ===
   # clio_cte_fuse mounts whichever filesystem pool is composed; it names no

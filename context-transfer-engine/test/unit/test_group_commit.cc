@@ -39,6 +39,9 @@
 
 #include "clio_cte/core/group_commit.h"
 
+#include <chrono>
+#include <thread>
+
 #include "simple_test.h"
 
 using clio::cte::core::GroupCommit;
@@ -145,6 +148,32 @@ TEST_CASE("group commit: a leader that goes away does not strand its waiters",
   gc.Finish(0, 1);
   REQUIRE(gc.Poll(b, rc, synced) == Step::kDone);
   REQUIRE(rc == 0);
+}
+
+TEST_CASE("group commit: callers that arrive during a pause share one round",
+          "[group_commit]") {
+  constexpr std::chrono::milliseconds kPause(200);
+  GroupCommit gc;
+  uint32_t rc = 0;
+  uint64_t synced = 0;
+  const uint64_t a = gc.Arrive();
+  REQUIRE(gc.Poll(a, rc, synced) == Step::kLead);
+  gc.Finish(0, 1, kPause);
+  // The round that ended is reported at once; the next one waits.
+  REQUIRE(gc.Poll(a, rc, synced) == Step::kDone);
+  const uint64_t b = gc.Arrive();
+  REQUIRE(gc.Poll(b, rc, synced) == Step::kWait);
+  const uint64_t c = gc.Arrive();
+  REQUIRE(c == b);
+  std::this_thread::sleep_for(2 * kPause);
+  REQUIRE(gc.Poll(c, rc, synced) == Step::kLead);
+  gc.Finish(kErr, 1);
+  REQUIRE(gc.Poll(b, rc, synced) == Step::kDone);
+  REQUIRE(rc == kErr);
+  // No pause was asked for this time.
+  const uint64_t d = gc.Arrive();
+  REQUIRE(gc.Poll(d, rc, synced) == Step::kLead);
+  gc.Finish(0, 1);
 }
 
 SIMPLE_TEST_MAIN()

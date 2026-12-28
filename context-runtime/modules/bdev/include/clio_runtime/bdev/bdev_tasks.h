@@ -227,8 +227,8 @@ struct CreateParams {
   // an allocation crosses the populated watermark, the next this-many bytes
   // are bulk-faulted (SystemInfo::BulkFault) so data memcpys stop paying one
   // demand fault per 4KB. 0 disables population (pure lazy faulting).
-  // Committed memory stays bounded by the allocation high-water mark plus
-  // one unit. YAML key: populate_unit (size string).
+  // Helper threads stay eight units ahead of the allocations, so committed
+  // memory is bounded by the high-water mark plus nine units. YAML key: populate_unit (size string).
   clio::run::u64 populate_unit_ = clio::run::u64(64) << 20;  // 64 MiB default
 
   // Settings that only one bdev type understands, as the YAML text of the

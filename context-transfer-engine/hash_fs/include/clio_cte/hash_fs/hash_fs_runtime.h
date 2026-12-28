@@ -52,6 +52,7 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
+#include <clio_cte/core/read_runs.h>
 #include <clio_cte/hash_fs/hash_fs_client.h>
 #include <clio_cte/hash_fs/hash_fs_tasks.h>
 #include <clio_cte/stream/stream_client.h>
@@ -2585,7 +2586,9 @@ class Runtime : public clio::run::Container {
    *        "named" (its row is stored too, nothing is answered); also
    *        "resized", for truncates (#1742): the size log has the new size,
    *        the inode doesn't yet; and "located", for a change of a name that
-   *        starts with "held_": its block is loaded, but not changed yet
+   *        starts with "held_": its block is loaded, but not changed yet;
+   *        and "untold": the row is stored, the nodes that cache its
+   *        directory block have not been told
    * @return true while creates are held there
    */
   static bool CreateHeld(const char *at);
@@ -3541,21 +3544,10 @@ class Runtime : public clio::run::Container {
   /** Owner -> NodeStatesVersion() when it had refused for the whole wait. */
   std::map<clio::run::u32, clio::run::u64> refusing_;
   std::atomic<size_t> refusing_n_{0};  ///< refusing_.size()
-  /**
-   * One file's small reads as this node sees them: whether they move through
-   * the file together, and how far its pages were asked for ahead of them.
-   */
-  struct ReadRun {
-    clio::run::u64 first_ = 0;   ///< page the run started at
-    clio::run::u64 front_ = 0;   ///< furthest page read
-    clio::run::u64 hinted_ = 0;  ///< last page asked for ahead
-    clio::run::u32 reads_ = 0;   ///< reads since the run started
-  };
   /** @return read_ahead_pages when the configuration leaves it to us */
   virtual clio::run::u64 DefaultReadAheadPages() const { return 0; }
   clio::run::u64 read_ahead_pages_ = 0;  ///< see FilesystemConfig; 0: off
-  std::mutex runs_mu_;
-  std::unordered_map<clio::run::u64, ReadRun> runs_;  ///< by packed tag
+  clio::cte::core::ReadRuns read_runs_;  ///< by packed tag
   /**
    * Many processes reading small records of one file move through it
    * together, a few pages at a time, and each page's owner fetches it from
@@ -3569,18 +3561,6 @@ class Runtime : public clio::run::Container {
    */
   void ReadAhead(clio::cte::core::TagId tag, clio::run::u64 offset,
                  clio::run::u64 want, clio::run::u64 size);
-  /**
-   * Note a read in its file's run and take the pages to ask for.
-   * @param packed the file's packed tag
-   * @param page page the read starts in
-   * @param last the file's last page
-   * @param ahead how many pages past the front to stay
-   * @param from receives the first page to ask for
-   * @return how many pages to ask for (0: none)
-   */
-  clio::run::u64 TakeReadAhead(clio::run::u64 packed, clio::run::u64 page,
-                               clio::run::u64 last, clio::run::u64 ahead,
-                               clio::run::u64 *from);
   /**
    * Read [offset, offset+want) of a file's pages into dst (holes read as
    * zeros). The caller has clamped the range to the file size.

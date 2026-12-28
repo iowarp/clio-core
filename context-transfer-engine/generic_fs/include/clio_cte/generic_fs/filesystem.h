@@ -120,6 +120,13 @@ struct FsOpenHints {
  */
 CLIO_CTE_GFS_API bool ProcessSpansNodes(int pid);
 
+/**
+ * Whether a process is one of several of a parallel job (MPI or a Slurm step),
+ * on one node or more, by its environment. For OpenHints, as above.
+ * @param pid the process; 0 or one that cannot be read: false
+ */
+CLIO_CTE_GFS_API bool ProcessInParallelJob(int pid);
+
 /** The client interface of a filesystem module. */
 class CLIO_CTE_GFS_API Filesystem {
  public:

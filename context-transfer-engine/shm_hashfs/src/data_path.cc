@@ -109,9 +109,11 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     const u32 prc = cte->PutBlob(tag, hfs::PageName(cur), page_off, len,
                                  data + done, -1.0f, nullptr, 0u,
                                  CacheQuery(tag, hfs::PageName(cur)));
-    if (prc == core::kDataAwayRc) {
-      // The page's owner can't tell whether the page exists. hash_fs asks the
-      // file's home whether this write needs it.
+    if (prc == core::kDataAwayRc || core::IsBlobOwnerAwayRc(prc)) {
+      // kDataAwayRc: the page's owner can't tell whether the page exists;
+      // hash_fs asks the file's home whether this write needs it. Otherwise
+      // the owner was lost with the put in flight or is still starting:
+      // hash_fs sends the same bytes again until a live owner takes them.
       rc = WriteViaTask(id, cur, len, data + done);
       if (rc != 0) break;
       done += len;
@@ -120,6 +122,9 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
     }
     if (prc != 0) {
       rc = core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+      HLOG_EVERY_N(kWarning, 32, "shm_hashfs: writing {} bytes at {} of tag "
+                   "{}.{} fails (put rc {})", len, cur, tag.major_, tag.minor_,
+                   prc);
       break;
     }
     done += len;

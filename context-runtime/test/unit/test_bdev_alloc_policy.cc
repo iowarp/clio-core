@@ -31,10 +31,13 @@
 #if !defined(_WIN32)
 #include <pthread.h>
 #endif
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "clio_ctp/data_structures/serialization/local_serialize.h"
+#include "clio_runtime/bdev/bdev_runtime.h"
 #include "clio_runtime/bdev/bdev_tasks.h"
 #include "clio_runtime/bdev/transports/mem_bdev_transport.h"
 #include "clio_runtime/config_manager.h"
@@ -447,6 +450,38 @@ TEST_CASE("BdevAllocPolicy - eager kPinned: an unwritten region reads back zeros
   // pageable `new char[]` (also uninitialized). Either way the invariant is
   // the memset in PreallocateRamPages.
   CheckUnwrittenReadsAsZeros(BdevType::kPinned);
+}
+
+TEST_CASE("BdevAllocPolicy - helpers populate ahead of the allocations",
+          "[bdev][alloc_policy][populate]") {
+  constexpr clio::run::u64 kUnit = 1024 * 1024;
+  constexpr clio::run::u64 kAhead = 8 * kUnit;
+  clio::run::bdev::Runtime runtime;  // only lends the segment its pool id
+  runtime.pool_id_ = clio::run::PoolId(9731, 0);
+  CreateParams params = MakeParams(BdevType::kRam, /*total_size=*/64 * kUnit,
+                                   /*io_depth=*/32, /*alignment=*/4096);
+  params.alloc_policy_ = AllocPolicy::kLazy;
+  params.populate_unit_ = kUnit;
+
+  // Stopping while the helpers are at work must neither hang nor touch the
+  // mapping after it is gone.
+  for (int i = 0; i < 20; ++i) {
+    MemBdevTransport t;
+    REQUIRE(t.Init(params, "populate_ahead", &runtime));
+    std::vector<Block> blocks;
+    REQUIRE(t.AllocateBlocks(4096, /*worker_id=*/0, blocks, 0));
+  }
+
+  MemBdevTransport t;
+  REQUIRE(t.Init(params, "populate_ahead", &runtime));
+  REQUIRE(t.PopulatedBytes() == 0);  // an unused device commits nothing
+  std::vector<Block> blocks;
+  REQUIRE(t.AllocateBlocks(4096, /*worker_id=*/0, blocks, 0));
+  for (int i = 0; i < 1000 && t.PopulatedBytes() < kAhead; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(t.PopulatedBytes() >= kAhead);
+  REQUIRE(t.PopulatedBytes() <= kAhead + kUnit);  // and not the whole device
 }
 
 SIMPLE_TEST_MAIN()

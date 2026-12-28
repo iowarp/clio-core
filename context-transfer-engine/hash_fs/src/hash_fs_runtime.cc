@@ -103,6 +103,10 @@ inline void PutU32(std::string &out, clio::run::u32 v) {
   std::memcpy(b, &v, 4);  // host is little-endian on all supported targets
   out.append(b, 4);
 }
+/** The record of an inode without xattrs any more: the start of an empty name,
+ *  which DeserializeXattrs (of earlier builds too) reads as none. */
+const std::string kNoXattrs(4, '\0');
+
 inline std::string SerializeXattrs(
     const std::vector<std::pair<std::string, std::string>> &xa) {
   std::string out;
@@ -675,6 +679,12 @@ clio::run::TaskResume Runtime::OpenFile(clio::run::shared_ptr<OpenTask> &task,
         last_id = er.id_;
         continue;
       }
+      if ((task->flags_ & O_CREAT) != 0) {
+        // The caller sees ENOENT from a create, which no program expects.
+        HLOG(kWarning, "filesystem: creating {} finds its name leading to "
+             "inode {} (created {}, attempt {}), which container {} does not "
+             "have", path, er.id_, er.created_, attempt, InodeOwner(er.id_));
+      }
       task->return_code_ = 0;
       CLIO_CO_RETURN;
     }
@@ -1198,6 +1208,21 @@ void NoteAdvance(clio::run::u32 container, clio::run::u64 home_us,
        p, p ? g_astats.push_us.exchange(0) / p : 0);
 }
 
+/**
+ * Say why a file's size could not be raised or synced: the program's write or
+ * close sees only EIO.
+ * @param t the size update
+ * @param step what failed
+ * @param at the container it failed on
+ * @param rc its result
+ */
+static void LogAdvanceFailure(const AdvanceSizeTask &t, const char *step,
+                              clio::run::u32 at, clio::run::u32 rc) {
+  HLOG_EVERY_N(kWarning, 32, "filesystem: size update of inode {} to {} (kind "
+               "{}) fails {} (container {}, rc {})", t.tag_packed_, t.size_,
+               t.reserve_, step, at, rc);
+}
+
 }  // namespace
 
 clio::run::TaskResume Runtime::ForwardAdvanceSize(
@@ -1241,6 +1266,9 @@ clio::run::TaskResume Runtime::ForwardAdvanceSize(
     }
     if (attempt >= kAdvanceRetries ||
         !clio::cte::core::IsNodeLostRc(task->GetReturnCode())) {
+      if (task->GetReturnCode() != 0) {
+        LogAdvanceFailure(*task, "at its home", owner, task->GetReturnCode());
+      }
       CLIO_CO_RETURN;
     }
     HLOG(kWarning, "filesystem: the home of inode {} was lost with a size "
@@ -1534,6 +1562,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
   if (load_err != 0) {
     // A copy of an earlier outage may still be here: a change of it would
     // store its old attributes as the newest record.
+    LogAdvanceFailure(*task, "loading the inode", container_id_, load_err);
     task->return_code_ = load_err;
     CLIO_CO_RETURN;
   }
@@ -1582,6 +1611,7 @@ clio::run::TaskResume Runtime::AdvanceSize(
                              task->size_, &task->old_size_, nullptr, &rc));
     ev::Span(ev::kFsSzStream, ev_s0, ev::Now());
     if (rc != 0) {
+      LogAdvanceFailure(*task, "in its stream", container_id_, rc);
       task->return_code_ = EIO;
       CLIO_CO_RETURN;
     }
@@ -1624,6 +1654,9 @@ clio::run::TaskResume Runtime::AdvanceSize(
     const unsigned long long ev_f0 = ev::Now();
     CLIO_CO_AWAIT(FlushInodes(&ferr, since));
     ev::Span(ev::kFsSzFlush, ev_f0, ev::Now());
+    if (ferr != 0) {
+      LogAdvanceFailure(*task, "storing the record", container_id_, ferr);
+    }
   }
   task->return_code_ = static_cast<clio::run::u32>(ferr);
   CLIO_CO_RETURN;
@@ -1857,44 +1890,13 @@ bool Runtime::RefusesFor(clio::run::u32 owner, int note) {
   return it != refusing_.end() && it->second == states;
 }
 
-clio::run::u64 Runtime::TakeReadAhead(clio::run::u64 packed,
-                                      clio::run::u64 page,
-                                      clio::run::u64 last,
-                                      clio::run::u64 ahead,
-                                      clio::run::u64 *from) {
-  constexpr size_t kMaxRuns = 1024;       // files tracked at once
-  constexpr clio::run::u32 kMinReads = 8;  // a run is at least this long
-  constexpr clio::run::u64 kJump = 64;    // further forward: another place
-  constexpr clio::run::u64 kLag = 1024;   // further back: another place
-  std::lock_guard<std::mutex> g(runs_mu_);
-  auto it = runs_.find(packed);
-  if (it == runs_.end()) {
-    if (runs_.size() >= kMaxRuns) runs_.clear();
-    it = runs_.emplace(packed, ReadRun{page, page, page, 0}).first;
-  }
-  ReadRun &r = it->second;
-  if (page > r.front_ + kJump || page + kLag < r.front_) {
-    r = ReadRun{page, page, page, 0};
-  }
-  ++r.reads_;
-  r.front_ = std::max(r.front_, page);
-  // It must have moved: re-reading one place is no run.
-  if (r.reads_ < kMinReads || r.front_ < r.first_ + 2) return 0;
-  const clio::run::u64 end = std::min(r.front_ + ahead, last);
-  *from = std::max(r.hinted_, r.front_) + 1;
-  if (*from > end) return 0;
-  r.hinted_ = end;
-  return end - *from + 1;
-}
-
 void Runtime::ReadAhead(clio::cte::core::TagId tag, clio::run::u64 offset,
                         clio::run::u64 want, clio::run::u64 size) {
-  constexpr clio::run::u64 kSmallRead = 256ull << 10;
-  if (read_ahead_pages_ == 0 || want > kSmallRead || size == 0) return;
+  if (read_ahead_pages_ == 0 || size == 0) return;
   clio::run::u64 from = 0;
   const clio::run::u64 n =
-      TakeReadAhead(FsPack(tag), offset / kFsPageSize,
-                    (size - 1) / kFsPageSize, read_ahead_pages_, &from);
+      read_runs_.Take(FsPack(tag), want, offset / kFsPageSize,
+                      (size - 1) / kFsPageSize, read_ahead_pages_, &from);
   static char scratch[64];  // the hint's one byte: nobody reads it
   auto *ipc = CLIO_IPC;
   for (clio::run::u64 p = from; p < from + n; ++p) {
@@ -2045,10 +2047,12 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
     CLIO_CO_AWAIT(p);
     // As for reads: an owner lost with the put in flight is replaced by its
     // stand-in once declared dead; the put (same bytes, same place) is
-    // idempotent, so send it again there.
+    // idempotent, so send it again there. An owner that refuses it, as one
+    // that has just come back and does not reach the others yet, changed
+    // nothing: ask again as well.
     for (int attempt = 0;
          attempt < kPageReadRetries &&
-         clio::cte::core::IsNodeLostRc(p->GetReturnCode());
+         clio::cte::core::IsBlobOwnerAwayRc(p->GetReturnCode());
          ++attempt) {
       CLIO_CO_AWAIT(clio::run::yield(kPageReadRetryUs));
       p = cte_.AsyncPutBlob(tag, name, page_off, to_write, src + *done,
@@ -2063,6 +2067,9 @@ clio::run::TaskResume Runtime::WritePages(clio::cte::core::TagId tag,
                                    &prc));
     }
     if (prc != 0) {
+      HLOG_EVERY_N(kWarning, 32, "filesystem: writing {} bytes at {} of tag "
+                   "{}.{} fails (put rc {})", to_write, cur, tag.major_,
+                   tag.minor_, prc);
       *rc = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : ReadErrno(prc);
       break;
     }
@@ -2448,6 +2455,11 @@ void LogSlowGetattr(const std::string &path,
   const double total_ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
+  if (rc == EIO || rc > 133) {  // the program sees only EIO
+    HLOG_EVERY_N(kError, 32, "filesystem: getattr of '{}' fails at {} with "
+                 "rc {} after {} ms", path, how, rc, total_ms);
+    return;
+  }
   if (total_ms < 2000.0) return;
   static std::atomic<clio::run::u64> logged{0};
   const clio::run::u64 k = logged.fetch_add(1, std::memory_order_relaxed);
@@ -2474,6 +2486,9 @@ clio::run::TaskResume Runtime::Getattr(clio::run::shared_ptr<GetattrTask> &task)
     GrantGetattrLease(task.get(), packed);
     CLIO_CO_AWAIT(StatInode(packed, sr));
     if (sr.rc_ == 0) FillGetattr(sr.attr_, task.get());
+    if (sr.rc_ == EIO) {
+      HLOG_EVERY_N(kError, 32, "filesystem: getattr of '{}' fails", raw);
+    }
     task->return_code_ = sr.rc_ == ENOENT ? 0 : sr.rc_;
     CLIO_CO_RETURN;
   }
@@ -3450,6 +3465,11 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     CLIO_CO_AWAIT(clio::run::yield(20));
   }
   const std::string key = XattrKey(req.id_);
+  bool may_have = true;
+  {
+    std::lock_guard<std::mutex> g(meta_mu_);
+    may_have = fi->has_xattr_;
+  }
   std::vector<std::pair<std::string, std::string>> xa;
   {
     auto s = cte_.AsyncGetBlobSize(xtag, key,
@@ -3457,8 +3477,11 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     CLIO_CO_AWAIT(s);
     const clio::run::u32 src = s->GetReturnCode();
     const clio::run::u64 len = src == 0 ? s->size_ : 0;
+    clio::run::u32 grc = 0;
     if (src == kCteBlobNotFoundRc && !volume_ok_.load()) {
       resp.rc_ = MissingErrno();  // it may have some
+    } else if (src == clio::cte::core::kBlobOwnerDownRc && !may_have) {
+      // Nothing to read: the inode's own record, which has copies, says so.
     } else if (src != 0 && src != kCteBlobNotFoundRc) {
       resp.rc_ = ReadErrno(src);  // not "none": a set would drop the others
     }
@@ -3470,7 +3493,8 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
                                    buf.shm_.template Cast<void>(),
                                    clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(g);
-        if (g->GetReturnCode() == 0) {
+        grc = g->GetReturnCode();
+        if (grc == 0) {
           xa = DeserializeXattrs(buf.ptr_, len);
         } else {
           resp.rc_ = EIO;
@@ -3479,6 +3503,11 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
       } else {
         resp.rc_ = ENOMEM;
       }
+    }
+    if (resp.rc_ != 0) {
+      HLOG(kError, "filesystem: reading the xattrs of inode {} fails: {} "
+           "(size rc {}, {} bytes, read rc {})", req.id_, resp.rc_, src, len,
+           grc);
     }
   }
   if (resp.rc_ != 0) {
@@ -3529,57 +3558,49 @@ clio::run::TaskResume Runtime::InodeXattr(const FsReq &req, FsResp &resp) {
     store = false;
   }
   if (store) {
-    const std::string payload = SerializeXattrs(xa);
-    if (payload.empty()) {
-      // No xattrs remain: delete the blob (a size-0 replace put fails).
-      auto d = cte_.AsyncDelBlob(xtag, key,
-                                 clio::run::PoolQuery::Dynamic());
-      CLIO_CO_AWAIT(d);
-      if (clio::cte::core::IsBlobOwnerAwayRc(d->GetReturnCode())) {
-        resp.rc_ = EIO;  // the xattr is still there
-      }
+    // Removing the last one leaves a record that says "none": with the blob
+    // deleted, a stand-in for its owner cannot tell that from a lost copy.
+    const std::string payload = xa.empty() ? kNoXattrs : SerializeXattrs(xa);
+    auto *ipc = CLIO_IPC;
+    ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
+    if (buf.IsNull()) {
+      resp.rc_ = EIO;
     } else {
-      auto *ipc = CLIO_IPC;
-      ctp::ipc::FullPtr<char> buf = ipc->AllocateBuffer(payload.size());
-      if (buf.IsNull()) {
-        resp.rc_ = EIO;
-      } else {
-        std::memcpy(buf.ptr_, payload.data(), payload.size());
-        // A metadata record like the inode's (#1144): on a non-volatile
-        // tier before the change is acknowledged. Placed by default it sat
-        // in RAM, and a crash of its node lost every xattr of the file.
-        clio::cte::core::Context xctx;
-        xctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
-        // Decided once, before the await (see PutBlockCte).
-        const bool asked_volatile = inode_volatile_only_;
-        xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
-        auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
-                                   buf.shm_.template Cast<void>(), -1.0f,
-                                   xctx, clio::cte::core::kCtePutReplace,
-                                   clio::run::PoolQuery::Dynamic());
+      std::memcpy(buf.ptr_, payload.data(), payload.size());
+      // A metadata record like the inode's (#1144): on a non-volatile
+      // tier before the change is acknowledged. Placed by default it sat
+      // in RAM, and a crash of its node lost every xattr of the file.
+      clio::cte::core::Context xctx;
+      xctx.op_flags_ |= clio::cte::core::Context::kMetaBlob;
+      // Decided once, before the await (see PutBlockCte).
+      const bool asked_volatile = inode_volatile_only_;
+      xctx.min_persistence_level_ = asked_volatile ? 0 : 1;
+      auto p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
+                                 buf.shm_.template Cast<void>(), -1.0f,
+                                 xctx, clio::cte::core::kCtePutReplace,
+                                 clio::run::PoolQuery::Dynamic());
+      CLIO_CO_AWAIT(p);
+      if (p->GetReturnCode() != 0 && !asked_volatile &&
+          !persistent_volume_) {
+        // A volume configured volatile: RAM is where its metadata lives.
+        // On a persistent one the setxattr fails below instead: an xattr
+        // acknowledged from RAM is lost on restart, and no fsync covers
+        // it (#1622).
+        xctx.min_persistence_level_ = 0;
+        p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
+                              buf.shm_.template Cast<void>(), -1.0f, xctx,
+                              clio::cte::core::kCtePutReplace,
+                              clio::run::PoolQuery::Dynamic());
         CLIO_CO_AWAIT(p);
-        if (p->GetReturnCode() != 0 && !asked_volatile &&
-            !persistent_volume_) {
-          // A volume configured volatile: RAM is where its metadata lives.
-          // On a persistent one the setxattr fails below instead: an xattr
-          // acknowledged from RAM is lost on restart, and no fsync covers
-          // it (#1622).
-          xctx.min_persistence_level_ = 0;
-          p = cte_.AsyncPutBlob(xtag, key, 0, payload.size(),
-                                buf.shm_.template Cast<void>(), -1.0f, xctx,
-                                clio::cte::core::kCtePutReplace,
-                                clio::run::PoolQuery::Dynamic());
-          CLIO_CO_AWAIT(p);
-        }
-        if (p->GetReturnCode() != 0) {
-          const clio::run::u32 prc = p->GetReturnCode();
-          resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
-          HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
-               "(rc {}); the setxattr fails {}", req.id_, prc,
-               resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
-        }
-        ipc->FreeBuffer(buf);
       }
+      if (p->GetReturnCode() != 0) {
+        const clio::run::u32 prc = p->GetReturnCode();
+        resp.rc_ = clio::cte::core::PutRcIsNoSpace(prc) ? ENOSPC : EIO;
+        HLOG(kError, "filesystem: storing the xattrs of inode {} failed "
+             "(rc {}); the setxattr fails {}", req.id_, prc,
+             resp.rc_ == ENOSPC ? "ENOSPC" : "EIO");
+      }
+      ipc->FreeBuffer(buf);
     }
     if (resp.rc_ == 0) {
       std::lock_guard<std::mutex> g(meta_mu_);

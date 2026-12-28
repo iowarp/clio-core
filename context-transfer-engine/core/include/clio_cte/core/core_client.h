@@ -2292,7 +2292,26 @@ class Client : public clio::run::ContainerClient {
     view->SetOwner(static_cast<int>(keys.runtime_pid_));
     wtc::View *raw = view.get();
     views[name] = std::move(view);
+    if (PrefaultWanted()) raw->StartPrefault();
     return raw;
+  }
+
+  /** Whether caches this process maps are mapped ahead of use (guarded by
+   *  CacheViewMutex; set by PrefaultCaches). */
+  static bool &PrefaultWanted() {
+    static bool wanted = false;
+    return wanted;
+  }
+
+ public:
+  /**
+   * Map the memory of every cache this process uses, or comes to use, in the
+   * background (wtc::View::StartPrefault). For a process that serves a mount.
+   */
+  static void PrefaultCaches() {
+    std::lock_guard<std::mutex> lk(CacheViewMutex());
+    PrefaultWanted() = true;
+    for (auto &kv : CacheViews()) kv.second->StartPrefault();
   }
 #endif
 };

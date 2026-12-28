@@ -66,6 +66,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/core/read_runs.h>
 #include <clio_cte/single_fs/mount_lock.h>
 #include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
@@ -89,6 +90,9 @@ struct Options {
   u32 flush_ms = 100;                ///< journal flush and sync period
   u32 writeback_ms = 1000;           ///< item write-back period
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+  /** Pages to load ahead of many small reads that move through one file
+   *  together (0: off). They go into the shm write-through cache. */
+  u32 read_ahead_pages = 32;
   /** Convert a store with one data tag per file (kLayoutTagPerFile) at
    *  mount, or finish a conversion. No way back; off, the mount refuses. */
   bool convert_old = false;
@@ -142,12 +146,26 @@ class Fs {
 
   // ---- namespace (all return 0 or an errno) ----
 
+  /** What a read called with `cached` returns when it would have to wait: for
+   *  the namespace lock, or for a record that is not in memory. Nothing was
+   *  done then. Such a call never blocks, so a runtime worker may make it. */
+  static constexpr int kNotCached = -1;
+
   /** lookup: the child's attributes; counts a kernel reference. */
-  int Lookup(u64 parent, const std::string &name, Attr *out);
+  int Lookup(u64 parent, const std::string &name, Attr *out,
+             bool cached = false);
+  /**
+   * Walk a path from the root under one lock, counting no kernel reference.
+   * @param path components separated by '/', without "." and ".."
+   * @param out receives the attributes of what the path names
+   * @param cached see kNotCached
+   * @return 0, an errno, or kNotCached
+   */
+  int Resolve(const std::string &path, Attr *out, bool cached = false);
   /** forget: drop `n` kernel references. */
   void Forget(u64 ino, u64 n);
   /** getattr. */
-  int GetAttr(u64 ino, Attr *out);
+  int GetAttr(u64 ino, Attr *out, bool cached = false);
   /**
    * Create a file, directory or symlink and its entry; counts a kernel
    * reference. @param created set when made (vs found, without excl)
@@ -184,7 +202,11 @@ class Fs {
                int flags) {
     return WithRoom([&] { return TrySetXattr(ino, name, value, flags); });
   }
-  int GetXattr(u64 ino, const std::string &name, std::string *value);
+  int GetXattr(u64 ino, const std::string &name, std::string *value,
+               bool cached = false);
+  /** GetXattr of what a path names (see Resolve), in one call. */
+  int GetXattrAt(const std::string &path, const std::string &name,
+                 std::string *value, bool cached = false);
   int ListXattr(u64 ino, std::string *names);
   int RemoveXattr(u64 ino, const std::string &name);
 
@@ -192,6 +214,19 @@ class Fs {
 
   /** open: counts a handle; O_TRUNC truncates. */
   int Open(u64 ino, int flags);
+  /**
+   * open(2) by path: finds the parent, creates or looks up the file, and
+   * counts a handle, but no lookup.
+   * @param path from the root, without "." and ".."
+   * @param flags open flags (O_CREAT, O_EXCL and O_TRUNC matter)
+   * @param mode permissions of a created file
+   * @param uid owner of a created file
+   * @param gid group of a created file
+   * @param out the file's attributes before any truncation
+   * @return 0 or an errno; on an error no handle is held
+   */
+  int OpenPath(const std::string &path, int flags, u32 mode, u32 uid, u32 gid,
+               Attr *out);
   /** release: drops a handle (frees an unlinked, unreferenced file). */
   void Release(u64 ino);
   /** read: bytes read (short at EOF), or -errno. */
@@ -319,6 +354,35 @@ class Fs {
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
+  /**
+   * The child a directory's entry names.
+   * @param parent inode of the directory
+   * @param name the entry
+   * @param rc receives 0 or an errno
+   * @return the child, or null with *rc set
+   */
+  InodeEnt *FindLocked(u64 parent, const std::string &name, int *rc);
+  /** Resolve, under mu_; @return the inode, or null with *rc set. */
+  InodeEnt *ResolveLocked(const std::string &path, int *rc);
+  /**
+   * Run a read under mu_.
+   * @param cached only if that needs no waiting (kNotCached)
+   * @param fn the read; returns 0 or an errno
+   * @return what fn returned, or kNotCached
+   */
+  template <typename Fn>
+  int ReadLocked(bool cached, Fn &&fn) {
+    std::unique_lock<NsMutex> g(mu_, std::defer_lock);
+    if (!cached) {
+      g.lock();
+    } else if (!g.try_lock()) {
+      return kNotCached;
+    }
+    cached_only_ = cached;
+    const int rc = fn();
+    cached_only_ = false;
+    return rc;
+  }
   BlockEnt *BlockLocked(u64 dir, u64 block, int *rc);
   BlockEnt *BlockForLocked(u64 dir, const std::string &name, int *rc);
   void TouchLocked(InodeEnt *e);
@@ -760,6 +824,16 @@ class Fs {
    *  anywhere but where this mount put it (#1550). Kept apart from InodeEnt,
    *  which the cache may evict mid-write. */
   WrittenMap written_;
+  clio::cte::core::ReadRuns read_runs_;  ///< by inode
+  /**
+   * Have the cache below load the next pages of a file that many small reads
+   * move through together.
+   * @param ino the file
+   * @param off offset of the read about to run
+   * @param want its bytes
+   * @param size the file's size (not 0)
+   */
+  void ReadAhead(u64 ino, u64 off, size_t want, u64 size);
   /** Nobody else has this filesystem: written_ sees every put. */
   MountLock mount_lock_;
   std::atomic<u64> unwritten_reads_{0};
@@ -805,6 +879,8 @@ class Fs {
   /** Set while Mount replays the journal: applies probe the store for
    *  items a record creates (live creates mint fresh ids, so never do). */
   bool replaying_ = false;
+  /** Under mu_: a record not in memory is reported (kNotCached), not read. */
+  bool cached_only_ = false;
 
   // file data durability (one shared data tag)
   /** Data puts/deletes completed (bumped after each returns). */

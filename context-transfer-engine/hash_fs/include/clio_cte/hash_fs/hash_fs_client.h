@@ -1196,7 +1196,8 @@ class Client : public clio::cte::core::Client,
 
   /**
    * Record that acknowledged writes of a file failed for good: every fsync and
-   * close of it says so until it is emptied (#1722).
+   * close of it says so until it is emptied (#1722). EHOSTDOWN is reported
+   * once instead: the node may come back.
    * @param tag the file's tag
    * @param err the errno to report
    */

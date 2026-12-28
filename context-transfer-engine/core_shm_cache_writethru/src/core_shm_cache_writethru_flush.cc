@@ -84,6 +84,14 @@ static constexpr size_t kMaxRangesPerFlush = 8192;
 static constexpr size_t kMaxPopsPerFlush = 65536;
 static constexpr clio::run::u32 kWriterMarker = 0xFFFFFFF7u;
 static constexpr double kStagingRetryUs = 50.0;
+/** Wait between the flusher's looks at the batches in flight (us): short at
+ *  first, as an fsync may wait for a small one, and doubled up to a time in
+ *  which new writes gather into a batch worth sending. */
+static constexpr double kFlushPollMinUs = 50.0;
+static constexpr double kFlushPollMaxUs = 400.0;
+/** Batches held at most, per batch still being written: finished ones wait
+ *  for an older one to land, and keep their cache memory pinned. */
+static constexpr size_t kMaxHeldPerDepth = 4;
 
 /**
  * Test hook (#1722): while the file CLIO_TEST_FLUSH_FAIL_FILE names exists,
@@ -557,6 +565,23 @@ bool Runtime::ConflictsInflight(const std::vector<FlushRecord> &recs) const {
   return false;
 }
 
+bool Runtime::Written(const InflightBatch &b) {
+  for (const auto &f : b.futs_) {
+    if (!f.IsComplete()) return false;
+  }
+  return true;
+}
+
+bool Runtime::MayLaunch() const {
+  const size_t depth = std::max<clio::run::u32>(1, config_.flush_depth_);
+  if (inflight_.size() >= depth * kMaxHeldPerDepth) return false;
+  size_t writing = 0;
+  for (const InflightBatch &b : inflight_) {
+    if (!Written(b)) ++writing;
+  }
+  return writing < depth;
+}
+
 clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
   CLIO_TASK_BODY_BEGIN
   *launched = false;
@@ -566,9 +591,13 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
     if (b.popped_ != 0) {
       // A blob still landing in an older batch: land those first, so this
       // batch stages (and lands) the blob's newer bytes after them.
+      const clio::run::u64 t0 = wtc::NowNs();
+      clio::run::u32 landed_first = 0;
       while (ConflictsInflight(b.recs_)) {
         CLIO_CO_AWAIT(LandOldest());
+        ++landed_first;
       }
+      const clio::run::u64 waited_ns = wtc::NowNs() - t0;
       std::map<clio::run::u32, clio::run::u64> totals;
       ResolveRecords(b.recs_, &totals);
       if (PinRecords(b.recs_)) {
@@ -582,6 +611,13 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
         b.bytes_ = SendGroups(b.recs_, b.staging_, staged, &b.homes_, &b.futs_);
       }
       for (const FlushRecord &fr : b.recs_) ++inflight_slots_[fr.slot_];
+      if (WtcTrace()) {
+        HLOG(kInfo, "[WTC-TRACE] t={} launch pinned={} ranges={} recs={} "
+             "bytes={} landed_first={} waited_ms={} send_ms={} inflight={}",
+             WallMs(), b.pinned_, b.popped_, b.recs_.size(), b.bytes_,
+             landed_first, waited_ns / 1e6,
+             (wtc::NowNs() - t0 - waited_ns) / 1e6, inflight_.size());
+      }
       inflight_.push_back(std::move(b));
       *launched = true;
     }
@@ -828,12 +864,12 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
     task->SetReturnCode(0);
     CLIO_CO_RETURN;
   }
-  // Pipeline: keep up to flush_depth batches in flight, staging the next
+  // Pipeline: keep up to flush_depth batches being written, staging the next
   // while older ones land; land oldest-first; stop starting batches while a
   // chain read is in progress or waiting, so the fence can open.
+  flush_poll_us_ = kFlushPollMinUs;
   while (true) {
-    while (inflight_.size() < std::max<clio::run::u32>(1, config_.flush_depth_) &&
-           !NothingToFlush() && reads_waiting_.load() == 0) {
+    while (MayLaunch() && !NothingToFlush() && reads_waiting_.load() == 0) {
       // seq_cst pairs with BeginChainRead (increment, then check the other).
       flush_active_.fetch_add(1);
       if (chain_reads_.load() != 0) {
@@ -850,7 +886,15 @@ clio::run::TaskResume Runtime::FlushLog(clio::run::shared_ptr<FlushLogTask> &tas
       task->bytes_ += inflight_.back().bytes_;
     }
     if (inflight_.empty()) break;
+    if (!Written(inflight_.front())) {
+      // Not LandOldest yet: it would start nothing until that batch is done,
+      // and leave the drive idle when only that one is slow.
+      CLIO_CO_AWAIT(clio::run::yield(flush_poll_us_));
+      flush_poll_us_ = std::min(2 * flush_poll_us_, kFlushPollMaxUs);
+      continue;
+    }
     CLIO_CO_AWAIT(LandOldest());
+    flush_poll_us_ = kFlushPollMinUs;
   }
   flush_running_.store(false);
   task->SetReturnCode(0);

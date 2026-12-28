@@ -160,7 +160,10 @@ read blob payloads without a round trip. Pages are faulted in one
 memory tracks the allocation high-water mark rather than the declared
 capacity. The environment variable <code>CLIO_PREFAULT</code> pre-faults a
 prefix at creation instead (<code>0</code> for the whole mapping, or a size
-string). Contents are lost on restart.</p>
+string). On a node without a GPU, helper threads populate ahead of the
+allocations; <code>CLIO_POPULATE_AHEAD</code> (size string, default eight
+<code>populate_unit</code>s) sets how far, and <code>0</code> turns them off.
+Contents are lost on restart.</p>
 <h3>pinned and hbm</h3>
 <p><code>pinned</code> allocates page-locked host memory through the GPU API
 so device transfers can run asynchronously; it is not shared-memory backed.

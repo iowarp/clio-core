@@ -323,6 +323,14 @@ class Store {
   int GetPage(u64 ino, u64 page, u64 off, u64 n, char *dst);
 
   /**
+   * Ask the cache below to load a page soon. Nothing waits for it, and
+   * nothing depends on it.
+   * @param ino the file
+   * @param page the page number
+   */
+  void PrefetchPage(u64 ino, u64 page);
+
+  /**
    * Zero the bytes of a page from `off` to its end (a no-op for a hole).
    * @param ino the file
    * @param page the page number

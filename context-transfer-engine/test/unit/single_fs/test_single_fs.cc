@@ -275,7 +275,11 @@ int RunPhase(const std::string &phase, const fs::path &work,
                    std::chrono::steady_clock::now() - t0)
                    .count()
             << " ms" << std::endl;
-  if (rc != 0) {
+  // A child killed where the test asked for it did not fail. (The dump takes
+  // minutes: gdb reads every library's symbols.)
+  const bool planned =
+      rc == 137 && !ctp::SystemInfo::Getenv("CLIO_TEST_KILL_AT").empty();
+  if (rc != 0 && !planned) {
     DumpLog(log);
     DumpRuntime();
   }
@@ -351,7 +355,7 @@ sfs::Options Opts(size_t cache = 64u << 20) {
 }
 
 /** Walk a path from the root (taking and dropping a lookup per step). */
-int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
+int WalkByLookup(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
   u64 cur = sfs::kRootIno;
   sfs::Attr a;
   int rc = f.GetAttr(cur, &a);
@@ -368,6 +372,30 @@ int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
   }
   if (rc == 0) *out = a;
   return rc;
+}
+
+/**
+ * Resolve a path in one call, and check that a walk of single lookups gives
+ * the same answer (the path must not change meanwhile).
+ * @return 0, an errno, or -1 when the two disagree
+ */
+int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
+  sfs::Attr one, steps;
+  const int rc = f.Resolve(path, &one);
+  if (WalkByLookup(f, path, &steps) != rc) return -1;
+  if (rc != 0) return rc;
+  if (one.ino != steps.ino || one.type != steps.type ||
+      one.size != steps.size) {
+    return -1;
+  }
+  // All of it is in memory now: the read that never waits agrees.
+  sfs::Attr again;
+  const int crc = f.Resolve(path, &again, /*cached=*/true);
+  if (crc != sfs::Fs::kNotCached && (crc != 0 || again.ino != one.ino)) {
+    return -1;
+  }
+  *out = one;
+  return 0;
 }
 
 /** Create and keep no kernel reference (as after the kernel's forget). */
@@ -436,6 +464,90 @@ int MountFs(sfs::Fs &f) {
   return f.Mount();
 }
 
+/**
+ * open(2) by path: what it creates, finds and refuses, and that a file
+ * unlinked while open keeps its data until the handle is released.
+ * @param f a mounted filesystem
+ */
+void CheckOpenPath(sfs::Fs &f) {
+  sfs::Attr a;
+  sfs::Attr b;
+  CHK(f.OpenPath("/op", O_RDWR, 0600, 7, 8, &a) == ENOENT);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT | O_EXCL, 0640, 7, 8, &a) == 0);
+  CHK(a.mode == 0640 && a.uid == 7 && a.gid == 8 && a.size == 0);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT | O_EXCL, 0600, 7, 8, &b) == EEXIST);
+  CHK(f.OpenPath("/op/x", O_RDWR | O_CREAT, 0600, 7, 8, &b) == ENOTDIR);
+  CHK(f.OpenPath("/none/x", O_RDWR | O_CREAT, 0600, 7, 8, &b) == ENOENT);
+  CHK(f.OpenPath("/", O_RDONLY, 0, 7, 8, &b) == EINVAL);
+  CHK(f.Write(a.ino, 0, "hello", 5) == 5);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT, 0600, 7, 8, &b) == 0);
+  CHK(b.ino == a.ino && b.size == 5 && b.mode == 0640);
+  f.Release(b.ino);
+  CHK(f.OpenPath("/op", O_WRONLY | O_TRUNC, 0, 7, 8, &b) == 0);
+  CHK(f.GetAttr(a.ino, &b) == 0 && b.size == 0);
+  f.Release(a.ino);
+  CHK(f.Write(a.ino, 0, "bye", 3) == 3);
+  CHK(f.Unlink(sfs::kRootIno, "op") == 0);
+  char buf[3] = {0, 0, 0};
+  CHK(f.Read(a.ino, 0, 3, buf) == 3 && std::memcmp(buf, "bye", 3) == 0);
+  f.Release(a.ino);
+  CHK(f.GetAttr(a.ino, &b) == ENOENT);
+}
+
+/** Which pages are asked for ahead of small reads (ReadRuns). */
+void CheckReadRuns() {
+  clio::cte::core::ReadRuns runs;
+  constexpr u64 kRec = 47008;
+  u64 from = 0;
+  // Reads that stay in one place are no run, however many.
+  for (int i = 0; i < 100; ++i) {
+    CHK(runs.Take(1, kRec, 5, 1000, 32, &from) == 0);
+  }
+  CHK(runs.Take(1, kRec, 6, 1000, 32, &from) == 0);
+  CHK(runs.Take(1, kRec, 7, 1000, 32, &from) == 32 && from == 8);
+  CHK(runs.Take(1, kRec, 7, 1000, 32, &from) == 0);  // asked for already
+  CHK(runs.Take(1, kRec, 9, 1000, 32, &from) == 2 && from == 40);
+  CHK(runs.Take(1, kRec, 8, 1000, 32, &from) == 0);  // a straggler
+  CHK(runs.Take(1, kRec, 500, 1000, 32, &from) == 0);  // elsewhere: a new run
+  CHK(runs.Take(2, kRec, 10, 1000, 32, &from) == 0);  // files are kept apart
+  for (int i = 0; i < 8; ++i) (void)runs.Take(3, kRec, i, 10, 32, &from);
+  CHK(runs.Take(3, kRec, 10, 10, 32, &from) == 0);  // never past the last page
+  // Small reads between large ones are the kernel's read-ahead, no run.
+  for (int i = 0; i < 64; ++i) {
+    CHK(runs.Take(4, i % 4 == 3 ? 1u << 20 : 131072, i, 1000, 32, &from) == 0);
+  }
+}
+
+/**
+ * Small reads that move through a file get its bytes, also once the pages
+ * ahead of them are asked for, and a page changed after that is read new.
+ * @param f a mounted filesystem
+ */
+void CheckReadAhead(sfs::Fs &f) {
+  constexpr size_t kSize = (12u << 20) + 777;
+  constexpr size_t kRecord = 47008;
+  std::string data = Pattern(kSize, 9);
+  sfs::Attr a;
+  CHK(f.OpenPath("/ahead", O_RDWR | O_CREAT, 0600, 7, 8, &a) == 0);
+  CHK(f.Write(a.ino, 0, data.data(), kSize) ==
+      static_cast<std::int64_t>(kSize));
+  CHK(f.Fsync(a.ino) == 0);
+  std::string buf(kRecord, 0);
+  for (size_t off = 0; off < kSize; off += kRecord) {
+    if (off / kRecord == 100) {  // in page 11, asked for by now
+      const size_t at = (11u << 20) + 5;
+      data.replace(at, 3, "new");
+      CHK(f.Write(a.ino, at, "new", 3) == 3);
+    }
+    const size_t n = std::min(kRecord, kSize - off);
+    CHK(f.Read(a.ino, off, kRecord, buf.data()) ==
+        static_cast<std::int64_t>(n));
+    CHK(std::memcmp(buf.data(), data.data() + off, n) == 0);
+  }
+  f.Release(a.ino);
+  CHK(f.Unlink(sfs::kRootIno, "ahead") == 0);
+}
+
 // ---- phase: ns ----
 
 void PhaseNs() {
@@ -501,6 +613,9 @@ void PhaseNs() {
     CHK(ReadAll(f, f1).size() == 5000);
     f.Release(f1);
     CHK(f.GetAttr(f1, &a) == ENOENT);
+    CheckOpenPath(f);
+    CheckReadRuns();
+    CheckReadAhead(f);
     CHK(f.Unlink(d, "s") == 0);
     CHK(f.Rmdir(sfs::kRootIno, "d") == 0);
     CHK(Resolve(f, "/d", &a) == ENOENT);

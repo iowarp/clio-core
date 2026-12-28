@@ -533,8 +533,18 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   return rc;
 }
 
+void Fs::ReadAhead(u64 ino, u64 off, size_t want, u64 size) {
+  if (opt_.read_ahead_pages == 0) return;
+  u64 from = 0;
+  const u64 n =
+      read_runs_.Take(ino, want, off / kPageSize, (size - 1) / kPageSize,
+                      opt_.read_ahead_pages, &from);
+  for (u64 p = from; p < from + n; ++p) store_.PrefetchPage(ino, p);
+}
+
 std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
   size_t want = 0;
+  u64 size = 0;
   bool unwritten = false;
   {
     std::lock_guard<NsMutex> g(mu_);
@@ -542,7 +552,7 @@ std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
     InodeEnt *e = InodeLocked(ino, &rc);
     if (e == nullptr) return -rc;
     if (e->rec.attr.type != kTypeFile) return -EISDIR;
-    const u64 size = e->rec.attr.size;
+    size = e->rec.attr.size;
     if (off >= size || n == 0) return 0;
     want = static_cast<size_t>(std::min<u64>(n, size - off));
     unwritten = mount_lock_.Held() && written_.Unwritten(ino, off, want);
@@ -555,6 +565,7 @@ std::int64_t Fs::Read(u64 ino, u64 off, size_t n, char *buf) {
     unwritten_reads_.fetch_add(1, std::memory_order_relaxed);
     return static_cast<std::int64_t>(want);
   }
+  ReadAhead(ino, off, want, size);
   size_t done = 0;
   while (done < want) {
     const u64 cur = off + done;

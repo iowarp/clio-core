@@ -252,6 +252,11 @@ int Client::StatPathInfo(const std::string &path,
   return 0;
 }
 
+void Client::MountStarted(std::function<void()> drop_pages) {
+  hfs::Client::MountStarted(std::move(drop_pages));
+  clio::cte::core::Client::PrefaultCaches();
+}
+
 clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   const clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
   if (!h.direct_io) return h;
@@ -293,6 +298,11 @@ int Client::PublishWrites(const OpenFile &of) {
   // Negative: the pages landed but the size was not recorded. It stays
   // pending and the next publish sends it again (#1690).
   const int rc = dp_.Publish(hfs::FsPack(of.tag));
+  if (rc != 0) {
+    HLOG(kWarning, "clio-fs: publishing the writes of tag {}.{} fails: {} "
+         "(rc {})", of.tag.major_, of.tag.minor_,
+         rc > 0 ? "a page did not land" : "the size was not recorded", rc);
+  }
   if (rc > 0) NoteLostWrites(of.tag, rc);  // the pages themselves
   return std::abs(rc);
 }

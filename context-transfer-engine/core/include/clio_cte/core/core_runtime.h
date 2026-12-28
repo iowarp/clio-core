@@ -2313,6 +2313,8 @@ private:
 
   /** Concurrent fsyncs share commit rounds (CommitRound). */
   GroupCommit group_commit_;
+  /** Bytes written to devices since the last commit round started. */
+  std::atomic<clio::run::u64> bytes_since_commit_{0};
 
   /** The WAL's commit points (#1615); open while the WAL is. */
   CommitLog commit_log_;

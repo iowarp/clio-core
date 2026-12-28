@@ -133,6 +133,16 @@ class Runtime : public clio::run::Container {
  private:
   /** Run one operation on the filesystem (on an executor thread). */
   void Execute(OpTask *t);
+  /** Run a read, write or append. @return 0 or an errno */
+  int ExecuteIo(OpTask *t);
+  /**
+   * Run a read of the namespace: lookup, resolve, getattr, getxattr.
+   * @param t the operation
+   * @param cached answer only from memory, without ever waiting: for a call
+   *        on a worker, which must not block
+   * @return false if this is no such operation, or waiting is needed
+   */
+  bool ExecuteRead(OpTask *t, bool cached);
 
   Client client_;  ///< this pool's client (set by the generated Init)
   SingleFsConfig config_;
