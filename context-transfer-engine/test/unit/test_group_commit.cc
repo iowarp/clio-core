@@ -176,4 +176,22 @@ TEST_CASE("group commit: callers that arrive during a pause share one round",
   gc.Finish(0, 1);
 }
 
+TEST_CASE("group commit: a pause that is ended lets the next round start",
+          "[group_commit]") {
+  GroupCommit gc;
+  uint32_t rc = 0;
+  uint64_t synced = 0;
+  const uint64_t first = gc.Arrive();
+  REQUIRE(gc.Poll(first, rc, synced) == GroupCommit::Step::kLead);
+  gc.Finish(0, 1, std::chrono::milliseconds(60000));
+  const uint64_t second = gc.Arrive();
+  REQUIRE(gc.Poll(second, rc, synced) == GroupCommit::Step::kWait);
+  gc.EndPause();
+  // It still takes a round of its own, never the result of the one before.
+  REQUIRE(gc.Poll(second, rc, synced) == GroupCommit::Step::kLead);
+  gc.Finish(5, 1);
+  REQUIRE(gc.Poll(second, rc, synced) == GroupCommit::Step::kDone);
+  REQUIRE(rc == 5);
+}
+
 SIMPLE_TEST_MAIN()

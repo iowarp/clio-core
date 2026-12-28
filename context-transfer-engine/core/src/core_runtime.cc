@@ -278,23 +278,43 @@ struct SnapshotTurn {
 constexpr double kOffWorkerPollUs = 1000.0;
 /** How often a caller waiting for a group commit round checks it (us). */
 constexpr double kCommitWaitPollUs = 50.0;
-/** Bytes written since the last commit round from which the next one waits
- *  CommitPauseMs: less than this is small-file work, whose fsyncs must not
- *  wait. */
-constexpr clio::run::u64 kCommitPauseBytes = 64ull << 20;
+/** Write rate (bytes per ms) between two commit rounds from which the next one
+ *  waits (CommitPause): 200 MB/s. Small-file work stays below it, and its
+ *  fsyncs must not wait. A rate, not an amount: rounds back to back each
+ *  cover little, and those are the ones to space out. */
+constexpr clio::run::u64 kCommitPauseBytesPerMs = 200 * 1000;
+/** Least bytes since the last round for its rate to count. */
+constexpr clio::run::u64 kCommitPauseMinBytes = 8ull << 20;
+/** The pause ends early once no write has completed for this long (ms). */
+constexpr clio::run::u64 kCommitQuietMs = 30;
+/** The pause is this many times as long as the round before it took. */
+constexpr clio::run::u64 kCommitPauseRounds = 4;
 
 /**
- * CLIO_COMMIT_PAUSE_MS: pause between two commit rounds while a lot of data is
- * being written. Every round makes the drives flush their caches, and rounds
- * back to back nearly halve what they write (ior-easy's closing fsyncs).
- * @return the pause; 0 (the default) starts rounds back to back
+ * Pause before the next commit round while a lot of data is being written.
+ * Every round makes the drives flush their caches, and rounds back to back
+ * nearly halve what they write (ior-easy's closing fsyncs). A caller that
+ * arrives meanwhile shares the next round; none returns before its round.
+ * @param bytes written since the round before the one that just ended
+ * @param since_ms time since that round started
+ * @param round_ms how long the round that just ended took
+ * @return the pause, at most CLIO_COMMIT_PAUSE_MS; 0 (the default) starts
+ *         rounds back to back
  */
-std::chrono::milliseconds CommitPause() {
-  static const std::chrono::milliseconds pause = [] {
+std::chrono::milliseconds CommitPause(clio::run::u64 bytes,
+                                      clio::run::u64 since_ms,
+                                      clio::run::u64 round_ms) {
+  static const clio::run::u64 most = [] {
     const char *e = std::getenv("CLIO_COMMIT_PAUSE_MS");
-    return std::chrono::milliseconds(e != nullptr ? std::atoi(e) : 0);
+    const long v = e != nullptr ? std::atol(e) : 0;
+    return v > 0 ? static_cast<clio::run::u64>(v) : 0;
   }();
-  return pause;
+  if (bytes < kCommitPauseMinBytes ||
+      bytes / std::max<clio::run::u64>(since_ms, 1) < kCommitPauseBytesPerMs) {
+    return std::chrono::milliseconds(0);
+  }
+  return std::chrono::milliseconds(
+      std::min(most, kCommitPauseRounds * round_ms));
 }
 
 /**
@@ -8893,6 +8913,16 @@ clio::run::u64 Runtime::TakeCommitCut(std::vector<CommitShardSeq> *shards) {
   return next_wal_seq_.load() + 1;
 }
 
+void Runtime::EndCommitPauseIfQuiet() {
+  const clio::run::u64 now = SteadyNowMs();
+  const clio::run::u64 bytes = bytes_since_commit_.load();
+  if (commit_seen_bytes_.exchange(bytes) != bytes) {
+    commit_moved_ms_.store(now);
+  } else if (now >= commit_moved_ms_.load() + kCommitQuietMs) {
+    group_commit_.EndPause();
+  }
+}
+
 clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
                                            clio::run::u32 &rc) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
@@ -8906,6 +8936,7 @@ clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
       const GroupCommit::Step step = group_commit_.Poll(need, rc, synced);
       if (step == GroupCommit::Step::kDone) break;
       if (step == GroupCommit::Step::kWait) {
+        EndCommitPauseIfQuiet();
         CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
         continue;
       }
@@ -8920,12 +8951,16 @@ clio::run::TaskResume Runtime::CommitRound(clio::run::u64 &synced,
       } guard{&group_commit_};
       clio::run::u64 round_synced = 0;
       clio::run::u32 round_rc = 0;
-      const bool heavy =
-          bytes_since_commit_.exchange(0) >= kCommitPauseBytes;
+      const clio::run::u64 start_ms = SteadyNowMs();
+      const clio::run::u64 since_ms =
+          start_ms - commit_started_ms_.exchange(start_ms);
+      const clio::run::u64 bytes = bytes_since_commit_.exchange(0);
       CLIO_CO_AWAIT(RunCommitRound(round_synced, round_rc));
       guard.finished = true;
-      group_commit_.Finish(round_rc, round_synced,
-                           heavy ? CommitPause() : std::chrono::milliseconds(0));
+      commit_moved_ms_.store(SteadyNowMs());
+      group_commit_.Finish(
+          round_rc, round_synced,
+          CommitPause(bytes, since_ms, SteadyNowMs() - start_ms));
     }
   }
   CLIO_CO_RETURN;

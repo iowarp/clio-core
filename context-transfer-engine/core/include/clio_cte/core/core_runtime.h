@@ -409,6 +409,13 @@ public:
   clio::run::u64 TakeCommitCut(std::vector<CommitShardSeq> *shards = nullptr);
 
   /**
+   * End the pause before the next commit round if the devices have stopped
+   * taking data: then nothing is gained by making fsyncs wait. Called by
+   * every fsync that waits for a round.
+   */
+  void EndCommitPauseIfQuiet();
+
+  /**
    * A commit round (#1615): take the cut, sync every device, flush the
    * allocation logs, then fsync the WAL shards and write and fsync a commit
    * record naming the cut, all in parallel and off the worker. After a power loss replay keeps exactly the records such a
@@ -2315,6 +2322,12 @@ private:
   GroupCommit group_commit_;
   /** Bytes written to devices since the last commit round started. */
   std::atomic<clio::run::u64> bytes_since_commit_{0};
+  /** When the last commit round started (steady ms; for CommitPause). */
+  std::atomic<clio::run::u64> commit_started_ms_{0};
+  /** bytes_since_commit_ when a waiting fsync last looked, and when it last
+   *  changed or a round last ended (steady ms; EndCommitPauseIfQuiet). */
+  std::atomic<clio::run::u64> commit_seen_bytes_{0};
+  std::atomic<clio::run::u64> commit_moved_ms_{0};
 
   /** The WAL's commit points (#1615); open while the WAL is. */
   CommitLog commit_log_;

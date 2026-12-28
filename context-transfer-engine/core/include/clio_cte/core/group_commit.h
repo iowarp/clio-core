@@ -120,6 +120,15 @@ class GroupCommit {
     running_ = false;
   }
 
+  /**
+   * Let the next round start now: what Finish's pause was for is over (the
+   * device takes no more data), and a waiting caller would wait for nothing.
+   */
+  void EndPause() {
+    std::lock_guard<std::mutex> lk(mu_);
+    not_before_ = Clock::time_point{};
+  }
+
   /** The leader went away mid-round: the round counts as never run. */
   void Abandon() {
     std::lock_guard<std::mutex> lk(mu_);
