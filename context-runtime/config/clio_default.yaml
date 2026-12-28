@@ -586,6 +586,11 @@ compose:
     performance:
       metadata_log_path: "${CLIO_STORAGE_ROOT}/cte_metadata_log"
       transaction_log_capacity: "32MB"
+      # Log files of each kind (blob, tag); 0 = one per worker. Each fsync
+      # flushes the drive once per file with new records, so fewer files make
+      # fsync cheaper under heavy writes, and more keep workers from sharing
+      # a file's lock. A store that already has more files keeps them.
+      # metadata_log_shards: 0
 
     # Data Placement Engine ------------------------------------------------
     dpe:

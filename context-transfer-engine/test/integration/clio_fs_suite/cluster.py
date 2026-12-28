@@ -505,6 +505,9 @@ class Cluster:
       perf = (f'    performance:\n'
               f'      metadata_log_path: "{lr}/data/cte_metadata_log"\n'
               f'      transaction_log_capacity: "{WAL_CAPACITY}"\n')
+      shards = os.environ.get('CLIO_SUITE_WAL_SHARDS')
+      if shards:
+        perf += f'      metadata_log_shards: {int(shards)}\n'
       if self.fsync_mode:
         perf += f'      fsync_mode: "{self.fsync_mode}"\n'
       # Each node persists its own hash-owned slice of the namespace, and

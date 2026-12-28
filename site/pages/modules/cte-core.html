@@ -275,6 +275,7 @@ suffixes from <code>k</code> to <code>p</code> (powers of 1024).</p>
   configuration sets it. A volatile core ignores it.</li>
   <li><code>transaction_log_capacity</code>: WAL capacity, default 32 MB. A
   full snapshot is rebuilt when the WAL exceeds it.</li>
+  <li><code>metadata_log_shards</code> (0): log files of each kind (blob, tag); 0 opens one per worker. An fsync flushes the drive once per file with new records, so fewer files make it cheaper under heavy writes. A store that already has more files keeps them.</li>
   <li><code>flush_metadata_period_ms</code> (5000): how often the metadata
   WAL is synced.</li>
   <li><code>held_free_limit</code> (1 GB): on a persistent core, space
