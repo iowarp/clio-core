@@ -941,13 +941,14 @@ void IpcManagerRun2Run::SendOut(clio::run::shared_ptr<clio::run::Task> origin_ta
     return;
   }
 
-  NoteResponseAge(origin_task, "send");
   int rc = SendOutTransmit(ipc_manager, origin_task,
                            target_node_id, target_host);
   // The replica stays visible to QueryTaskProgress until its response has
   // actually left. Erasing before the send made a response parked in
   // send_out_retry_ look Gone to the origin, which then failed the task.
   if (rc == 0) {
+    // Not per attempt: an unreachable peer's responses are tried every tick.
+    NoteResponseAge(origin_task, "send");
     if (clio::run::RunContext *ev_rc = origin_task->RunCtxPtr()) {
       clio::run::evlat::Span(clio::run::evlat::kRemoteResid,
                              ev_rc->remote_arrive_cyc_, clio::run::evlat::Now());
@@ -2149,6 +2150,45 @@ clio::run::u64 IpcManagerRun2Run::RerouteRetryEntry(RetryEntry &entry) {
 // ProcessRetryQueues
 // =============================================================================
 
+void IpcManagerRun2Run::RetryResponses(
+    std::unique_lock<std::mutex> &lock,
+    std::chrono::steady_clock::time_point now) {
+  auto *ipc_manager = CLIO_IPC;
+  // Only what is parked now. A send that fails parks its entry again, and
+  // walking the live queue met that entry over and over: with a peer that
+  // could not be dialed the walk never ended, and this thread does all of the
+  // node's sending.
+  std::deque<RetryEntry> parked;
+  parked.swap(send_out_retry_);
+  for (RetryEntry &entry : parked) {
+    const float elapsed =
+        std::chrono::duration<float>(now - entry.enqueued_at).count();
+    float timeout = Run2RunRetryTimeoutSec();
+    const float task_timeout = entry.task->pool_query_.GetNetTimeout();
+    if (task_timeout >= 0) timeout = task_timeout;
+
+    if (elapsed >= timeout) {
+      HLOG(kError, "[RetryQueue] SendOut task timed out after {}s for node {}",
+           elapsed, entry.target_node_id);
+      EraseRecvEntry(entry.task);  // the response is dropped; now it is Gone
+    } else if (ipc_manager->IsAlive(entry.target_node_id)) {
+      lock.unlock();
+      SendOut(entry.task);
+      lock.lock();
+      // Parked again: it keeps its age, or it would never time out.
+      for (auto it = send_out_retry_.rbegin(); it != send_out_retry_.rend();
+           ++it) {
+        if (it->task.get() == entry.task.get()) {
+          it->enqueued_at = entry.enqueued_at;
+          break;
+        }
+      }
+    } else {
+      send_out_retry_.push_back(std::move(entry));
+    }
+  }
+}
+
 void IpcManagerRun2Run::ProcessRetryQueues() {
   ReplayDeferredRecv();
   auto *ipc_manager = CLIO_IPC;
@@ -2223,30 +2263,7 @@ void IpcManagerRun2Run::ProcessRetryQueues() {
     _rqlk.lock();
   }
 
-  for (auto it = send_out_retry_.begin(); it != send_out_retry_.end();) {
-    float elapsed = std::chrono::duration<float>(now - it->enqueued_at).count();
-    float out_task_timeout = Run2RunRetryTimeoutSec();
-    float out_task_net_timeout = it->task->pool_query_.GetNetTimeout();
-    if (out_task_net_timeout >= 0) {
-      out_task_timeout = out_task_net_timeout;
-    }
-
-    if (elapsed >= out_task_timeout) {
-      HLOG(kError, "[RetryQueue] SendOut task timed out after {}s for node {}",
-           elapsed, it->target_node_id);
-      EraseRecvEntry(it->task);  // the response is dropped; now it is Gone
-      it = send_out_retry_.erase(it);
-    } else if (ipc_manager->IsAlive(it->target_node_id)) {
-      clio::run::shared_ptr<clio::run::Task> retry_task = it->task;
-      it = send_out_retry_.erase(it);
-      _rqlk.unlock();
-      SendOut(retry_task);
-      _rqlk.lock();
-      it = send_out_retry_.begin();
-    } else {
-      ++it;
-    }
-  }
+  RetryResponses(_rqlk, now);
 }
 
 // =============================================================================

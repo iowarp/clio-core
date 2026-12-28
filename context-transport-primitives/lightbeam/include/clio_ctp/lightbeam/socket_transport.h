@@ -74,10 +74,11 @@ class SocketTransport : public Transport {
     if (mode == TransportMode::kClient) {
       // Client mode: connect. All socket-API use lives in
       // socket_{win,posix}.cc so this header pulls no platform socket headers.
-      if (!EnsureConnected()) {
+      sock::ConnectError err;
+      if (!EnsureConnected(&err)) {
         throw std::runtime_error(
             "SocketTransport: failed to connect to " + addr_ + ":" +
-            std::to_string(port_));
+            std::to_string(port_) + ": " + err.ToString());
       }
       HLOG(kDebug, "SocketTransport(client) connected to {}:{}", addr_, port_);
     } else {
@@ -345,9 +346,10 @@ class SocketTransport : public Transport {
   /**
    * Client mode: make sure fd_ holds a live connection, dialing if it was
    * dropped or the peer closed it.
+   * @param err receives why a TCP dial failed (may be null)
    * @return true if fd_ is connected.
    */
-  bool EnsureConnected() {
+  bool EnsureConnected(sock::ConnectError *err = nullptr) {
     // A peer that restarted reset this connection; the kernel would still
     // accept the next write and lose it, so check before sending.
     if (fd_ != sock::kInvalidSocket && sock::PeerClosed(fd_)) DropConnection();
@@ -355,7 +357,7 @@ class SocketTransport : public Transport {
     if (protocol_ == "ipc") {
       fd_ = sock::Connect(addr_, port_, protocol_);
     } else {
-      fd_ = sock::ConnectTimed(addr_, port_, kDialTimeoutMs, nullptr);
+      fd_ = sock::ConnectTimed(addr_, port_, kDialTimeoutMs, err);
       if (fd_ != sock::kInvalidSocket) sock::SetSendBuf(fd_, 4 * 1024 * 1024);
     }
     if (fd_ == sock::kInvalidSocket) return false;
