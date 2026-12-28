@@ -149,6 +149,32 @@ class FsBdevTransport : public BdevTransport {
     }
   };
   using AlignedBuf = std::unique_ptr<char[], AlignedFree>;
+  /**
+   * Largest write done in the worker's own call instead of through the async
+   * backend: a log record or an inode costs a few microseconds in the page
+   * cache, but over 100 us by way of a kernel I/O thread. CLIO_BDEV_WRITE_NOW
+   * (size string) overrides; 0 turns it off.
+   */
+  static constexpr size_t kWriteNowMax = 16 * 1024;
+  /** A write that took this long (the kernel throttles dirty pages, or its
+   *  journal commits) sends the next ones through the async backend for
+   *  kWriteNowPauseNs, so that the worker's other tasks do not wait. */
+  static constexpr clio::run::u64 kWriteNowSlowNs = 2 * 1000 * 1000;
+  static constexpr clio::run::u64 kWriteNowPauseNs = 100 * 1000 * 1000;
+  std::atomic<clio::run::u64> write_now_after_ns_{0};
+  /** @return kWriteNowMax or what CLIO_BDEV_WRITE_NOW says */
+  static size_t WriteNowMax();
+  /**
+   * Write a small segment in this call (see kWriteNowMax).
+   * @param aio the file's I/O context
+   * @param data the bytes
+   * @param size how many
+   * @param offset file offset
+   * @param result receives the outcome when true is returned
+   * @return false if the segment has to go through the async backend
+   */
+  bool TryWriteNow(ctp::AsyncIO *aio, const void *data, size_t size,
+                   clio::run::u64 offset, ctp::IoResult *result);
   /** Writes at least this big are bounced to reach the O_DIRECT fd. */
   static constexpr size_t kBounceMin = 64 * 1024;
   /** Recycled bounce buffers kept (larger ones are freed at once). */

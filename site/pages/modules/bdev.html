@@ -190,6 +190,12 @@ Behaviors worth knowing:</p>
   <li>Writes of at least 64 KiB whose offset and length are aligned are
   bounced through an aligned buffer so they can reach the direct-I/O file
   descriptor.</li>
+  <li>With io_uring, writes of at most 16 KiB go into the page cache in the
+  worker's own call instead of through a submission. The environment variable
+  <code>CLIO_BDEV_WRITE_NOW</code> (size string) sets the limit, and
+  <code>0</code> turns this off. When such a write takes longer than 2 ms, the
+  next 100 ms of writes are submitted instead, so other tasks on the worker do
+  not wait.</li>
   <li>The transport records the identity of the file it opened. If the path
   later names a different file, reopen attempts fail instead of silently
   creating an empty file.</li>

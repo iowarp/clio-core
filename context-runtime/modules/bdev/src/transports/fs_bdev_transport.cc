@@ -582,6 +582,38 @@ void FsBdevTransport::LogWriteFailure(int error_code,
   }
 }
 
+size_t FsBdevTransport::WriteNowMax() {
+  static const size_t v = [] {
+    const char *e = std::getenv("CLIO_BDEV_WRITE_NOW");
+    return e != nullptr && *e != '\0'
+               ? static_cast<size_t>(ctp::ConfigParse::ParseSize(e))
+               : kWriteNowMax;
+  }();
+  return v;
+}
+
+bool FsBdevTransport::TryWriteNow(ctp::AsyncIO *aio, const void *data,
+                                  size_t size, clio::run::u64 offset,
+                                  ctp::IoResult *result) {
+  if (size > WriteNowMax()) return false;
+  const auto now = [] {
+    return static_cast<clio::run::u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  const clio::run::u64 t0 = now();
+  if (t0 < write_now_after_ns_.load(std::memory_order_relaxed)) return false;
+  if (!aio->WriteNow(data, size, static_cast<int64_t>(offset), *result)) {
+    return false;
+  }
+  const clio::run::u64 t1 = now();
+  if (t1 - t0 > kWriteNowSlowNs) {
+    write_now_after_ns_.store(t1 + kWriteNowPauseNs,
+                              std::memory_order_relaxed);
+  }
+  return true;
+}
+
 bool FsBdevTransport::AgainInjected(int again, ctp::IoResult *result) {
   if (!MarkerPresent(again_marker_, "requests are answered with EAGAIN")) {
     return false;
@@ -1380,7 +1412,9 @@ clio::run::TaskResume FsBdevTransport::WriteBlocks(ctp::ipc::FullPtr<WriteTask> 
 
       ctp::AsyncIO *aio = io_ctx->async_ios_[loc.file_index].get();
       ctp::IoResult result;
-      if (!AgainInjected(again, &result)) {
+      if (!AgainInjected(again, &result) &&
+          !TryWriteNow(aio, seg_data, static_cast<size_t>(seg),
+                       loc.file_offset, &result)) {
         ctp::IoToken token = aio->Write(seg_data, static_cast<size_t>(seg),
                                         static_cast<int64_t>(loc.file_offset));
         if (token == ctp::kInvalidIoToken) {

@@ -121,6 +121,19 @@ class AsyncIO {
    *  @return IoToken for tracking, or kInvalidIoToken on failure */
   virtual IoToken Write(void *buffer, size_t size, int64_t offset) = 0;
 
+  /** Write through the page cache in this call, without a completion to wait
+   *  for: for small writes, which take less time than a submission.
+   *  @param buffer Data to write
+   *  @param size Bytes to write
+   *  @param offset File offset
+   *  @param result Filled when true is returned
+   *  @return false if this backend cannot do it (use Write) */
+  virtual bool WriteNow(const void *buffer, size_t size, int64_t offset,
+                        IoResult &result) {
+    (void)buffer; (void)size; (void)offset; (void)result;
+    return false;
+  }
+
   /** Submit async read. Same alignment-adaptive logic as Write. */
   virtual IoToken Read(void *buffer, size_t size, int64_t offset) = 0;
 
