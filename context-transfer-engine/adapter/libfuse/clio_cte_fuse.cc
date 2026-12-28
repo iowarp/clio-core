@@ -223,7 +223,76 @@ bool EnvFlag(const char *name, bool hint) {
   return (v != nullptr && *v != '\0') ? std::strcmp(v, "0") != 0 : hint;
 }
 
+#if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
+/** The kernel's number for a GETATTR request (<linux/fuse.h>). */
+constexpr uint32_t kOpGetattr = 3;
+
+/** Kind of the request this thread read last, which is the one it is
+ *  answering; 0 when requests are not read through CustomRead. */
+thread_local uint32_t t_opcode = 0;
+
+ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
+  return writev(fd, iov, count);
+}
+
+/** Read a request and note its kind (every request starts with its length
+ *  and its kind, 32 bits each). */
+ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
+  const ssize_t n = read(fd, buf, len);
+  t_opcode = 0;
+  if (n >= static_cast<ssize_t>(2 * sizeof(uint32_t))) {
+    std::memcpy(&t_opcode, static_cast<char *>(buf) + sizeof(uint32_t),
+                sizeof(t_opcode));
+  }
+  return n;
+}
+
+ssize_t CustomSpliceSend(int fdin, off_t *offin, int fdout, off_t *offout,
+                         size_t len, unsigned int flags, void *) {
+  return splice(fdin, offin, fdout, offout, len, flags);
+}
+
+/**
+ * Read a session's requests through CustomRead.
+ * @param se the session
+ * @param fd its /dev/fuse descriptor
+ * @return false when libfuse is older than 3.14
+ */
+bool UseCustomIo(fuse_session *se, int fd) {
+  static const fuse_custom_io io = {CustomWritev, CustomRead, nullptr,
+                                    CustomSpliceSend};
+  // Resolved at run time: the build headers may be newer than the libfuse
+  // the binary runs against.
+  using CustomIoFn = int (*)(fuse_session *, const fuse_custom_io *, int);
+  static const auto custom_io = reinterpret_cast<CustomIoFn>(
+      dlsym(RTLD_DEFAULT, "fuse_session_custom_io"));
+  static fuse_session *done = nullptr;
+  if (done == se) return true;
+  if (custom_io == nullptr || custom_io(se, &io, fd) != 0) return false;
+  done = se;
+  return true;
+}
+
+/** Have the requests of this mount read through CustomRead, so that GetAttr
+ *  can tell a GETATTR from a LOOKUP. */
+void TrackRequests(fuse_conn_info *conn) {
+  fuse_session *se = fuse_get_session(fuse_get_context()->fuse);
+  if (UseCustomIo(se, fuse_session_fd(se))) {
+    // A spliced request does not pass through CustomRead. Write() takes its
+    // data from memory, so nothing is copied more often without it.
+    conn->want &= ~FUSE_CAP_SPLICE_READ;
+  }
+}
+
+/** Whether the request being answered is a GETATTR. */
+bool AnsweringGetattr() { return t_opcode == kOpGetattr; }
+#else
+void TrackRequests(fuse_conn_info *) {}
+bool AnsweringGetattr() { return false; }
+#endif
+
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
+  TrackRequests(conn);
   // Connect after daemonizing: the runtime client's threads must live in
   // the process that serves the mount. The pool may not exist yet when the
   // mount starts with the runtime (its compose still running): retry for
@@ -666,7 +735,16 @@ int GetXattrDarwin(const char *path, const char *name, char *value,
 }
 #else
 int GetAttr(const char *path, FuseStat *st, fuse_file_info *fi) {
-  return GetAttrStat(path, st, fi);
+  const int rc = GetAttrStat(path, st, fi);
+#ifdef ESTALE
+  // libfuse calls this for LOOKUP and for GETATTR. The kernel sends GETATTR
+  // only for a name it has just found: the file being gone means another
+  // node removed it in between. As in Open, ESTALE has the VFS look the path
+  // up again, so open(O_CREAT) creates the file (#1811) and stat() still
+  // reports ENOENT.
+  if (rc == -ENOENT && AnsweringGetattr()) return -ESTALE;
+#endif
+  return rc;
 }
 
 int ReadDir(const char *path, void *buf, fuse_fill_dir_t filler, FuseOff off,
@@ -754,12 +832,6 @@ std::vector<std::string> MountArgs(int argc, char *argv[]) {
 }
 
 #if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
-ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
-  return writev(fd, iov, count);
-}
-ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
-  return read(fd, buf, len);
-}
 
 /**
  * Apptainer --fusemount hands the binary an opened /dev/fuse as its last
@@ -790,19 +862,11 @@ int MainOnFd(int argc, char *argv[], int fd, const fuse_operations *ops) {
     fuse_opt_free_args(&args);
     return 1;
   }
-  static const fuse_custom_io io = {CustomWritev, CustomRead, nullptr,
-                                    nullptr};
-  // Resolved at run time: the build headers may be newer than the libfuse
-  // the binary runs against.
-  using CustomIoFn = int (*)(fuse_session *, const fuse_custom_io *, int);
-  auto custom_io = reinterpret_cast<CustomIoFn>(
-      dlsym(RTLD_DEFAULT, "fuse_session_custom_io"));
   using LoopMtFn = int (*)(struct fuse *, struct fuse_loop_config *);
   auto loop_mt =
       reinterpret_cast<LoopMtFn>(dlsym(RTLD_DEFAULT, "fuse_loop_mt"));
   int rc = 1;
-  if (custom_io == nullptr ||
-      custom_io(fuse_get_session(f), &io, fd) != 0) {
+  if (!UseCustomIo(fuse_get_session(f), fd)) {
     std::fprintf(stderr,
                  "clio_cte_fuse: fuse_session_custom_io unavailable (needs "
                  "libfuse 3.14+)\n");

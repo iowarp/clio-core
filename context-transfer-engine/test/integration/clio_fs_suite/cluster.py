@@ -945,7 +945,11 @@ compose:
 
   def fail_flushes(self, host, on):
     """Fail the writes `host`'s shared-memory cache has buffered when they are
-    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE)."""
+    flushed, while `on` (test hook CLIO_TEST_FLUSH_FAIL_FILE). Without that
+    cache nothing would fail: the test does not apply."""
+    if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') == '0':
+      from suite import TestUnsupported
+      raise TestUnsupported('its failures are made in the shared-memory cache')
     sh(host, ('touch' if on else 'rm -f') +
        f' {self.local_root}/test_flush_fail', timeout=30)
 
