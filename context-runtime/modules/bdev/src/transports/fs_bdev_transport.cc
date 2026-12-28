@@ -93,6 +93,30 @@ bool IsNetworkFs(const std::string &file_path) {
 #endif
 }
 
+/**
+ * The I/O backend for a backing file: CLIO_BDEV_AIO if it is set (posix,
+ * libaio, io_uring, or default for the best one that works here), else POSIX
+ * AIO on network filesystems and the default elsewhere.
+ * @param file_path the backing file
+ * @return the backend to try first
+ */
+ctp::AsyncIoBackend ChooseIoBackend(const std::string &file_path) {
+  using Backend = ctp::AsyncIoBackend;
+  const char *e = std::getenv("CLIO_BDEV_AIO");
+  if (e == nullptr) {
+    return IsNetworkFs(file_path) ? Backend::kPosixAio : Backend::kDefault;
+  }
+  const std::string want(e);
+  if (want == "posix") return Backend::kPosixAio;
+  if (want == "libaio") return Backend::kLinuxAio;
+  if (want == "io_uring") return Backend::kIoUring;
+  if (want != "default") {
+    HLOG(kWarning, "CLIO_BDEV_AIO={}: not posix, libaio, io_uring or default; "
+         "using the default", want);
+  }
+  return Backend::kDefault;
+}
+
 std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
                                               const std::string &file_path,
                                               bool create = false) {
@@ -106,16 +130,16 @@ std::unique_ptr<ctp::AsyncIO> OpenBackingFile(clio::run::u32 io_depth,
   // blocked a runtime worker for the full network round trip (IO500 at 16
   // nodes: workers STALLED for seconds, metadata commits took 75 s). POSIX
   // AIO performs the I/O on helper threads, keeping workers free.
-  // CLIO_BDEV_AIO=posix|default overrides the detection.
-  bool use_posix = IsNetworkFs(file_path);
-  if (const char *e = std::getenv("CLIO_BDEV_AIO")) {
-    use_posix = std::string(e) == "posix";
-  }
-  if (use_posix) {
-    auto pio = ctp::AsyncIoFactory::Get(io_depth, ctp::AsyncIoBackend::kPosixAio);
-    if (pio && pio->Open(file_path, flags, 0644)) {
-      if (create) LogIoBackend(file_path, ctp::AsyncIoBackend::kPosixAio);
-      return pio;
+  const ctp::AsyncIoBackend chosen = ChooseIoBackend(file_path);
+  if (chosen != ctp::AsyncIoBackend::kDefault) {
+    auto cio = ctp::AsyncIoFactory::Get(io_depth, chosen);
+    if (cio && cio->Open(file_path, flags, 0644)) {
+      if (create) LogIoBackend(file_path, chosen);
+      return cio;
+    }
+    if (create) {
+      HLOG(kWarning, "bdev {}: {} cannot be used here; using the default",
+           file_path, ctp::AsyncIoFactory::BackendName(chosen));
     }
   }
   auto io = ctp::AsyncIoFactory::Get(io_depth);

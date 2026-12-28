@@ -190,6 +190,11 @@ Behaviors worth knowing:</p>
   <li>Writes of at least 64 KiB whose offset and length are aligned are
   bounced through an aligned buffer so they can reach the direct-I/O file
   descriptor.</li>
+  <li><code>CLIO_BDEV_AIO</code> in the runtime's environment overrides the
+  choice: <code>io_uring</code>, <code>libaio</code>, <code>posix</code>, or
+  <code>default</code>. On Linux 5.15 a worker has been seen to block forever
+  inside the kernel's io_uring submit call, twice in several hundred benchmark
+  runs; nothing but a reboot ends that process.</li>
   <li>With io_uring, writes of at most 16 KiB go into the page cache in the
   worker's own call instead of through a submission. The environment variable
   <code>CLIO_BDEV_WRITE_NOW</code> (size string) sets the limit, and
