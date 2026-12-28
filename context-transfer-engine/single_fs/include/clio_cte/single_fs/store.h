@@ -202,8 +202,18 @@ class Store {
    */
   void DeleteItems(u64 ino, const std::vector<u64> &dir_blocks);
 
-  /** @return 0, or an errno when the metadata tag did not sync */
-  int SyncMeta();
+  /**
+   * Make the items and superblocks written so far outlive every process.
+   * @param flush also flush the drives; without, AllFlushed() is false until
+   *        a later sync did
+   * @return 0, or an errno when the metadata tag did not sync
+   */
+  int SyncMeta(bool flush = true);
+
+  /** @return whether every SyncMeta(false) so far was followed by a sync that
+   *  flushed the drives, whichever tag it was for (a commit round of the core
+   *  covers everything written before it) */
+  bool AllFlushed() const { return flushed_.load() >= handed_.load(); }
 
   /**
    * Have the core write a metadata snapshot now (one-shot FlushMetadata):
@@ -517,6 +527,8 @@ class Store {
    * @return 0 or an errno
    */
   int SyncTag(const clio::cte::core::TagId &tag, u32 flags = 0);
+  std::atomic<u64> handed_{0};   ///< SyncMeta(false) calls that succeeded
+  std::atomic<u64> flushed_{0};  ///< as many of them are on the drives
 
   /**
    * Delete a set of blobs: a few in parallel single deletes (each orders

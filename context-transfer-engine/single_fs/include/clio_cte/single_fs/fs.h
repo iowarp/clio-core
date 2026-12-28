@@ -89,6 +89,10 @@ struct Options {
   size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
   u32 flush_ms = 100;                ///< least time between journal syncs
   u32 writeback_ms = 1000;           ///< least time between write-backs
+  /** Longest rest after a write-back that took long (RestAfter): as long as
+   *  Linux keeps dirty data. A power loss may take what was not fsynced since,
+   *  and a mount replays it. */
+  u32 writeback_rest_ms = 30000;
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
   /** Pages to load ahead of many small reads that move through one file
    *  together (0: off). They go into the shm write-through cache. */
@@ -641,16 +645,43 @@ class Fs {
    * Store every changed item, advance W and delete the chunks it covers.
    * Caller holds dmu_ and not jmu_, which is taken only while the items are
    * captured and the records up to them become durable.
+   *
+   * Three things must reach the drives in this order: the records, the items,
+   * the superblock. With `finish`, each gets its own flush. Without, only the
+   * records do; that flush covers the items the call before stored, so their
+   * superblock is written now, and the items of this call wait in stored_.
+   * @param finish end with W covering the items captured now
    * @return 0 or an errno (the items stay dirty, W does not move)
    */
-  int WriteBack();
-  int WriteBackHeld();  ///< WriteBack's work
+  int WriteBack(bool finish);
+  int WriteBackHeld(bool finish);  ///< WriteBack's work
+  struct Round;  ///< what one write-back stores
+  /**
+   * Fill a round. Caller holds dmu_, jmu_ and mu_, and stored_ is still set.
+   * @param r the round
+   * @param have_chunk whether records were taken along with it
+   * @param chunk those records
+   */
+  void CaptureLocked(Round *r, bool have_chunk, const Chunk &chunk);
+  /** Put a round's items into their slots. @return 0 or an errno */
+  int StoreItems(Round *r);
+  /**
+   * Move W past a round whose items are on the drives.
+   * @param r the round
+   * @param flush whether the superblock must be on the drives on return
+   * @return 0 or an errno, having changed nothing in memory
+   */
+  int FinishRound(const Round &r, bool flush);
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
    * generation, in the other slot. Takes smu_.
+   * @param change edits the superblock
+   * @param flush false: it need not survive a power loss yet; the one before
+   *        it then stays usable until it does
+   * @return 0 or an errno
    */
   template <typename F>
-  int CommitSuper(F change);
+  int CommitSuper(F change, bool flush = true);
   /**
    * CommitSuper with another layout and nothing else changed.
    * @param layout kLayout*
@@ -869,6 +900,8 @@ class Fs {
 
   // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
   std::mutex dmu_;  ///< one write-back at a time
+  /** The items the last write-back stored but did not flush (dmu_), or null. */
+  std::shared_ptr<Round> stored_;
   /** One journal flush at a time, so chunks become durable in order. Not held
    *  while items are stored: an fsync needs only this one. */
   std::mutex jmu_;

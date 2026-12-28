@@ -193,9 +193,16 @@ bool Store::RuntimeAlive() {
 }
 
 int Store::SyncTag(const core::TagId &tag, u32 flags) {
+  const u64 handed = handed_.load();
   auto f = core_.AsyncSyncTag(tag, PoolQuery::Local(), -1, nullptr, flags);
   f.Wait();
-  return CoreErrno(f->GetReturnCode());
+  const int rc = CoreErrno(f->GetReturnCode());
+  if (rc == 0 && (flags & core::kSyncHandOver) == 0) {
+    u64 cur = flushed_.load();
+    while (cur < handed && !flushed_.compare_exchange_weak(cur, handed)) {
+    }
+  }
+  return rc;
 }
 
 int Store::ReadInode(u64 ino, InodeRec *in, u32 *slot) {
@@ -255,7 +262,12 @@ void Store::DeleteItems(u64 ino, const std::vector<u64> &dir_blocks) {
   (void)DeleteKeys(&keys);  // an absent slot is fine
 }
 
-int Store::SyncMeta() { return SyncTag(meta_); }
+int Store::SyncMeta(bool flush) {
+  if (flush) return SyncTag(meta_);
+  const int rc = SyncTag(meta_, core::kSyncHandOver);
+  if (rc == 0) handed_.fetch_add(1);
+  return rc;
+}
 
 int Store::SnapshotCore() {
   auto f = core_.AsyncFlushMetadata(PoolQuery::Local(), 0);

@@ -211,7 +211,10 @@ used.</p>
   write each item to its other slot; sync the meta tag; commit the
   superblock with W = S, the first live chunk, orphans and pending frees, to
   its other slot, and sync again. Only then delete the chunks whose records
-  are all at or below S.</li>
+  are all at or below S. The background rounds overlap, so each flushes the
+  drives once instead of three times: the flush of one round's chunk also
+  covers the items of the round before, whose superblock follows it. A
+  write-back somebody waits for (low space or memory, unmount) does all three.</li>
   <li><strong>fsync.</strong> <code>SyncTag</code> of the data tag, unless a
   sync that started after the file's last write already succeeded (concurrent
   fsyncs share one sync); then report any sticky write error and wait until

@@ -106,6 +106,8 @@ constexpr const char *kNameEnv = "SFS_TEST_NAME";
 constexpr const char *kLostPage = "987654";
 constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
+/** Set: write-backs run back to back, see Opts. */
+constexpr const char *kRoundsEnv = "SFS_TEST_ROUNDS";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
  * switches to small files. The rounds never delete what they keep and the
@@ -346,6 +348,12 @@ sfs::Options Opts(size_t cache = 64u << 20) {
   o.cache_bytes = cache;
   o.flush_ms = 20;
   o.writeback_ms = 200;
+  if (!ctp::SystemInfo::Getenv(kRoundsEnv).empty()) {
+    // Background write-backs back to back, none cut short by the budget.
+    o.cache_bytes = 64u << 20;
+    o.flush_ms = o.writeback_ms = 5;
+    o.writeback_rest_ms = 0;
+  }
   if (!ctp::SystemInfo::Getenv(kConvertEnv).empty()) {
     o.convert_old = true;
     const std::string mib = ctp::SystemInfo::Getenv(kBatchEnv);
@@ -1797,7 +1805,17 @@ u64 LedgerBytes(const std::string &ledger) {
  */
 void PhaseKillWork() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
-  sfs::Fs f(Opts(1u << 20));
+  sfs::Options o = Opts(1u << 20);
+  sfs::Fs *fp = nullptr;
+  std::atomic<int> rounds{0};
+  o.on_step = [&](sfs::Step step) {
+    if (step != sfs::Step::kWriteBackStored) return;
+    // No superblock before the items it stands for are on the drives.
+    CHK(fp->GetStore()->AllFlushed());
+    if (++rounds == 5) fprintf(stderr, "5 write-backs done\n");
+  };
+  sfs::Fs f(o);
+  fp = &f;
   CHK(MountFs(f) == 0);
   sfs::Attr a;
   u64 d = 0;
@@ -2541,33 +2559,43 @@ int RunKillWork(const fs::path &work, int ms) {
 }
 
 /** What happens to the runtime after the daemon is killed. */
-enum class RuntimeFate { kLives, kKilled, kStopped };
+enum class RuntimeFate { kLives, kKilled, kStopped, kPowerLoss };
 
 /**
  * Kill the daemon `rounds` times mid-workload; verify after each.
  * @param rounds how many times
- * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order
+ * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order;
+ *  a power loss is a kill after which the next runtime believes the machine
+ *  was restarted, and drops the log records no commit covers
  */
 void RunDaemonKills(int rounds, RuntimeFate fate) {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
   ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto boot = [](const std::string &id) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", id, 1);
+  };
+  if (fate == RuntimeFate::kPowerLoss) boot("first");
   auto rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, false, "first"));
   for (int r = 0; r < rounds; ++r) {
     INFO("round " << r);
     REQUIRE(RunKillWork(work, 1500 + 700 * r) == 0);
     if (fate != RuntimeFate::kLives) {
-      if (fate == RuntimeFate::kKilled) {
+      if (fate != RuntimeFate::kStopped) {
         rt->server.Kill();  // with the daemon's puts in flight
       } else {
         rt->server.Stop();
       }
+      if (fate == RuntimeFate::kPowerLoss) boot("boot" + std::to_string(r));
       rt = std::make_unique<Runtime>();
       REQUIRE(rt->Start(work, true, "r" + std::to_string(r)));
     }
     REQUIRE(RunPhase("kill_verify", work) == 0);
+  }
+  if (fate == RuntimeFate::kPowerLoss) {
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
   }
   rt->Stop(work);
   ctp::SystemInfo::Unsetenv(kLedgerEnv);
@@ -2921,6 +2949,18 @@ TEST_CASE("single_fs: the kill checker sees a file lost across two phases",
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
           "[single_fs][crash]") {
   RunDaemonKills(4, RuntimeFate::kLives);
+}
+
+TEST_CASE("single_fs: kills among back-to-back write-backs keep the fsyncs",
+          "[single_fs][crash]") {
+  EnvGuard rounds(kRoundsEnv, "1");
+  RunDaemonKills(3, RuntimeFate::kKilled);
+}
+
+TEST_CASE("single_fs: power losses among back-to-back write-backs do too",
+          "[single_fs][crash]") {
+  EnvGuard rounds(kRoundsEnv, "1");
+  RunDaemonKills(4, RuntimeFate::kPowerLoss);
 }
 
 TEST_CASE("single_fs: daemon and runtime killed keep what was fsynced",
