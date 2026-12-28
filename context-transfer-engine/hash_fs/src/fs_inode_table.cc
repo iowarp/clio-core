@@ -1997,6 +1997,10 @@ clio::run::TaskResume Runtime::CommitBlock(std::shared_ptr<TableBlockSlot> slot,
     } else {
       CLIO_CO_AWAIT(UndoCommit(slot, c));
     }
+    while (CreateHeld("untold") &&
+           std::string(CommitKind(c.deltas_)) == "insert") {
+      CLIO_CO_AWAIT(clio::run::yield(50000.0));
+    }
     FsReq pr;
     std::vector<clio::run::u32> gone;
     const unsigned long long ev_p0 = ev != nullptr ? ev::Now() : 0;
@@ -2457,7 +2461,7 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
   }
   const clio::run::u64 h = TableHash(KeyOf(req.leaf_));
   clio::run::u64 before = 0, after = 0;
-  bool unwritten = false;  // an insert, and the block has unwritten changes
+  bool unsettled = false;  // an insert, and changes of the block are under way
   for (;;) {
     {
       std::lock_guard<std::mutex> g(ns_mu_);
@@ -2479,7 +2483,7 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
         rc = ChangeRowLocked(op, *slot, req, resp);
       }
       after = slot->blk_.version_;
-      unwritten = op == kTableInsert && !slot->undo_.empty();
+      unsettled = op == kTableInsert && slot->durable_version_ < after;
     }
     if (rc != kFsRetry) break;
     const unsigned long long ev_y0 = ev::Now();
@@ -2487,8 +2491,10 @@ clio::run::TaskResume Runtime::RowMutationBody(clio::run::u32 op,
     if (ev_y0 != 0) row_ev.wait_cyc_ += clio::run::CycleNow() - ev_y0;
   }
   // An insert that found the name taken answers for a row that may not be
-  // written yet: it waits for that row's commit, which can still fail.
-  if (after != before || (unwritten && (rc == 0 || rc == EEXIST))) {
+  // written yet: it waits for that row's commit, which can still fail. And for
+  // its push: the requester's own copy may still lack the row, and an open
+  // that had just succeeded there was followed by a stat that found no file.
+  if (after != before || (unsettled && (rc == 0 || rc == EEXIST))) {
     int crc = 0;
     bool unsure = false;
     CLIO_CO_AWAIT(CommitBlock(slot, after, crc, evp, &unsure));

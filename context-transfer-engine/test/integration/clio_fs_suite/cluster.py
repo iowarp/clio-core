@@ -953,8 +953,9 @@ compose:
     """Hold every create `host` is the home of, unanswered, once the new inode
     is 'stored' or its name is too ('named'); or every truncate, once its
     new size is in the size log only ('resized'), or every change of a
-    name starting with 'held_' before it is made ('located'). None lets them go (test hook
-    CLIO_TEST_CREATE_HOLD_FILE)."""
+    name starting with 'held_' before it is made ('located'), or every create
+    once its name is stored but no other node was told ('untold'). None lets
+    them go (test hook CLIO_TEST_CREATE_HOLD_FILE)."""
     f = f'{self.local_root}/test_create_hold'
     sh(host, f'echo {at} > {f}.new && mv {f}.new {f}' if at else f'rm -f {f}',
        timeout=30)

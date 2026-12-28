@@ -213,9 +213,11 @@ def _pages_shared(ctx):
   return ctx.cl.fs_backend == 'shm_hash'
 
 
-def _refused(ctx, stop, resume):
+def _refused(ctx, stop, resume, passed_on=False):
   """A node doesn't confirm that it dropped its copies of pages another one
-  overwrites, for a while: from stop(owner, reader) to resume(owner, reader)"""
+  overwrites, for a while: from stop(owner, reader) to resume(owner, reader).
+  @param passed_on a third node can ask it to (#1807): then the writes may all
+  succeed, but the first one waits until the owner tries that"""
   n = len(ctx.hosts)
   owner, reader = _roles(ctx)
   writer = (owner + 1) % n
@@ -246,7 +248,8 @@ def _refused(ctx, stop, resume):
                  for k, p in files for i in range(n))
   ctx.check(not silent, f'answered as done, but old at the other node: '
             f'{silent[:3]}')
-  ctx.check(any(errs) or not _pages_shared(ctx),
+  ctx.check(any(errs) or not _pages_shared(ctx) or
+            (passed_on and max(secs) > 3),
             'no write got an error: the hook did nothing')
   ctx.check(max(secs) < 60, f'a write waited {max(secs)} s')
   # The first to find the node missing, whichever file that is.
@@ -279,7 +282,8 @@ def t_refused_drop_is_an_error(ctx):
 def t_one_broken_link_and_a_write(ctx):
   """As refused_drop_is_an_error, but the owner and the node with the copies
   can't reach each other. Both still reach the writer, and nobody may stand in
-  for either."""
+  for either. The owner may have a third node pass its request on, and then
+  the writes succeed."""
   def stop(owner, reader):
     ctx.cl.partition(ctx.hosts[owner], [reader])
     ctx.cl.partition(ctx.hosts[reader], [owner])
@@ -288,7 +292,7 @@ def t_one_broken_link_and_a_write(ctx):
     ctx.cl.heal(ctx.hosts[owner])
     ctx.cl.heal(ctx.hosts[reader])
 
-  _refused(ctx, stop, resume)
+  _refused(ctx, stop, resume, passed_on=True)
 
 
 @test('refused_drops_beyond_the_list', 'fault', min_nodes=3,

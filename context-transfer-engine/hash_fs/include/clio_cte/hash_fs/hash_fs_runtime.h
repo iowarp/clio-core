@@ -2583,7 +2583,9 @@ class Runtime : public clio::run::Container {
    *        "named" (its row is stored too, nothing is answered); also
    *        "resized", for truncates (#1742): the size log has the new size,
    *        the inode doesn't yet; and "located", for a change of a name that
-   *        starts with "held_": its block is loaded, but not changed yet
+   *        starts with "held_": its block is loaded, but not changed yet;
+   *        and "untold": the row is stored, the nodes that cache its
+   *        directory block have not been told
    * @return true while creates are held there
    */
   static bool CreateHeld(const char *at);
