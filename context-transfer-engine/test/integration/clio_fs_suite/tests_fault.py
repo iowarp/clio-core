@@ -5181,14 +5181,24 @@ def _recorded_views(ctx, i, path):
 
 def _hear_late(ctx, slow, after):
   """Nodes `slow` do not reach a returning node until the first of them says
-  that too few miss it to stand in for it. `after`: where that one's log was
+  that too few miss it to stand in for it. `after`: where each one's log was
   before the return. Returns when the link was made whole."""
-  log = ctx.cl.log_path(ctx.hosts[slow[0]], 'runtime')
-  try:
+  said = threading.Event()
+
+  def watch(k):
     # Not through the agent: it is busy with this node's creates.
-    sh(ctx.hosts[slow[0]], f'for k in $(seq 600); do tail -c +{after + 1} '
-       f"{log} | grep -q 'too few to take over' && break; sleep 0.1; done",
-       timeout=100)
+    log = ctx.cl.log_path(ctx.hosts[slow[k]], 'runtime')
+    end = time.time() + 60
+    while not said.is_set() and time.time() < end:
+      rc, _ = sh(ctx.hosts[slow[k]], f'for i in 1 2 3 4 5; do '
+                 f'tail -c +{after[k] + 1} {log} | '
+                 "grep -q 'too few to take over' && exit 0; sleep 0.1; done; "
+                 'exit 1', timeout=30)
+      if rc == 0:
+        said.set()
+
+  try:
+    parallel(watch, range(len(slow)))
   finally:
     healed = time.time()
     parallel(lambda i: ctx.cl.heal(ctx.hosts[i]), slow)
@@ -5226,7 +5236,7 @@ def _names_at_return(ctx, rounds, hold=False, late=False):
             [others[0], others[2]]) if late else []
     for i in slow:
       sh(ctx.hosts[i], f'echo o{victim} > {ctx.cl.local_root}/test_partition')
-    heard = _log_size(ctx, ctx.hosts[slow[0]]) if late else 0
+    heard = [_log_size(ctx, ctx.hosts[i]) for i in slow]
 
     def back(_, victim=victim, marks=marks):
       time.sleep(8 if hold else 3)
