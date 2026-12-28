@@ -780,9 +780,9 @@ bool FsBdevTransport::Sync() {
     HLOG(kError, "bdev Sync: {} failed (injected device fault)", file_path_);
     return false;
   }
-  // Data first, then the allocator state that references it: a crash in
-  // between leaves synced bytes in blocks the log may not show yet (the
-  // CTE's own WAL still does), never a logged block whose bytes are lost.
+  // The data and the allocator log together, so that the drive can merge
+  // their flushes. Their order does not matter: nothing refers to a block
+  // until a commit record of the CTE does, and that comes after both.
   if (!BackingFileIntact("sync")) return false;
   // Group commit. Every CTE fsync syncs the whole multi-GB tier file, and
   // under tiering load hundreds of them queued up, each a full fdatasync
@@ -811,8 +811,12 @@ bool FsBdevTransport::Sync() {
   const clio::run::u64 covers = gc_next_;  // everyone registered so far
   const clio::run::u64 start_mut = mutations_.load(std::memory_order_acquire);
   lk.unlock();
-  const int err = SyncBackingFiles();
-  if (err == 0) FlushAllocLog();
+  int err = 0;
+  {
+    std::thread log_sync([this] { FlushAllocLog(); });
+    err = SyncBackingFiles();
+    log_sync.join();
+  }
   lk.lock();
   gc_running_ = false;
   gc_done_ = covers;

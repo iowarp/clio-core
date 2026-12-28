@@ -51,7 +51,7 @@ scale or under a file-system stress test.</p>
   <tr><td><strong>Data is written before its layout is logged.</strong></td><td>A recovered blob pointing at a recycled extent that holds someone else's old bytes.</td></tr>
   <tr><td><strong>A new copy is placed before the old one is freed</strong> (moves, flushes, reorganization).</td><td>A failed move or flush destroying the only copy.</td></tr>
   <tr><td><strong>The zero-IPC mirror entry is withdrawn before blocks are freed.</strong></td><td>A reader in another process copying from an extent already reused by another blob.</td></tr>
-  <tr><td><strong>Device data is synced before the allocation log.</strong></td><td>A logged block whose bytes were lost.</td></tr>
+  <tr><td><strong>Device data, the allocation log and the metadata log are synced together, all before the commit record.</strong></td><td>A committed record that names bytes or space that were lost. A log in the old WAL3 format, which no commit record cuts, is synced after the other two.</td></tr>
   <tr><td><strong>Snapshots are written beside the live file, then renamed; the log is trimmed only up to the snapshot's sequence number.</strong></td><td>Losing records written while the snapshot was being taken.</td></tr>
   <tr><td><strong>Filesystem inode records are stored before the name is published.</strong></td><td>A directory entry pointing at a missing inode.</td></tr>
   <tr><td><strong>Link counts are raised before a new name is inserted.</strong></td><td>A dangling name after a crash. The worst outcome is an over-count, a leak.</td></tr>

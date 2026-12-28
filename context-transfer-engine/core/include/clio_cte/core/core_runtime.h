@@ -439,17 +439,31 @@ public:
   clio::run::TaskResume RunCommitRound(clio::run::u64 &synced,
                                        clio::run::u32 &rc);
 
+  /** The WAL shard fsyncs of one commit round, running on sync_pool_. Shared
+   *  with those calls, which can outlive the round's coroutine. */
+  struct LogSyncs {
+    std::atomic<size_t> left{0};
+    std::atomic<bool> ok{true};
+  };
+
   /**
-   * A commit round's last step, on sync_pool_ while the task yields: fsync
-   * every WAL shard and append the commit record (naming `tails`) and fsync
-   * it, all in parallel. A shard with nothing new returns at once, after
-   * any fsync already running on it.
-   * @param cut every WAL record below it is written and its data durable
+   * Start an fsync of every WAL shard on sync_pool_ (one with nothing new
+   * returns once an fsync already running on it has finished).
+   * @return their state; done when `left` is 0
+   */
+  std::shared_ptr<LogSyncs> StartLogSyncs();
+
+  /**
+   * A commit round's last step, while the task yields: wait for the WAL shard
+   * fsyncs, then write and fsync the commit record.
+   * @param cut every WAL record below it gets committed
    * @param tails the shards whose newest record was not known durable
+   * @param logs the running fsyncs, started after the cut was taken
    * @param ok OUT true when the shards and the commit record are durable
    */
-  clio::run::TaskResume SyncLogsAndCommit(
-      clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok);
+  clio::run::TaskResume CommitLogs(clio::run::u64 cut,
+                                   const std::vector<CommitShardSeq> &tails,
+                                   std::shared_ptr<LogSyncs> logs, bool &ok);
 
   /**
    * Have a step done by every commit round before its commit record is

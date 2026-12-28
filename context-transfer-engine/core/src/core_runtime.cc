@@ -8983,9 +8983,13 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
   rc = 0;
   synced = 0;
   {
-    // 1. The cut: every record below it is written. 2. The devices: the data
-    // those records name is durable. 3. Allocations (#1466). 4. The WAL
-    // shards, then the cut in the commit file.
+    // 1. The cut: every record below it is written. 2. All at once, so that
+    // the drive can merge the flushes: the devices (the data those records
+    // name, and its allocations, #1466) and the WAL shards. 3. The cut in the
+    // commit file. After a power loss the records no commit covers are
+    // dropped, so none can name data or space that did not become durable.
+    // Shards in the old WAL3 format are never cut: with one open, the WAL
+    // waits for the devices.
     //
     // Held extents (#1605) are released here and nowhere else. A record that
     // drops an extent is final only once a commit record covers it: after a
@@ -8998,24 +9002,22 @@ clio::run::TaskResume Runtime::RunCommitRound(clio::run::u64 &synced,
     extent_hold_.sync_requested_.store(false);
     std::vector<CommitShardSeq> tails;
     const clio::run::u64 cut = TakeCommitCut(&tails);
+    std::shared_ptr<LogSyncs> logs;
+    if (!HasOpenWal3Shard()) logs = StartLogSyncs();
     clio::run::u32 dev_rc = 0;
     CLIO_CO_AWAIT(SyncAllDevices(synced, dev_rc));
-    clio::run::u32 alloc_rc = 0;
-    if (dev_rc == 0) {
-      CLIO_CO_AWAIT(FlushTargetAllocLogs(alloc_rc));
-    }
-    if (dev_rc != 0 || alloc_rc != 0) {
+    if (dev_rc != 0) {
       // No commit record: the data may not be durable.
       rc = kSyncIoRc;
       extent_hold_.PutBack(plan);
       CLIO_CO_RETURN;
     }
     // The data and allocations below the cut are durable now. Only after
-    // this may a commit record for the cut be written (#1615): it may
-    // overlap the WAL shard fsyncs, never the device sync.
+    // this may a commit record for the cut be written (#1615).
     devices_synced_cut_.store(cut);
+    if (logs == nullptr) logs = StartLogSyncs();
     bool committed = false;
-    CLIO_CO_AWAIT(SyncLogsAndCommit(cut, tails, committed));
+    CLIO_CO_AWAIT(CommitLogs(cut, tails, logs, committed));
     if (!committed) {
       rc = kSyncIoRc;  // #1443
       extent_hold_.PutBack(plan);
@@ -9053,45 +9055,46 @@ bool Runtime::RunCommitSteps() {
   return true;
 }
 
-clio::run::TaskResume Runtime::SyncLogsAndCommit(
-    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails, bool &ok) {
+std::shared_ptr<Runtime::LogSyncs> Runtime::StartLogSyncs() {
+  auto st = std::make_shared<LogSyncs>();
+  std::vector<TransactionLog *> logs;
+  for (auto &log : blob_txn_logs_) {
+    if (log) logs.push_back(log.get());
+  }
+  for (auto &log : tag_txn_logs_) {
+    if (log) logs.push_back(log.get());
+  }
+  st->left.store(logs.size());
+  for (TransactionLog *log : logs) {
+    sync_pool_.Submit([log, st] {
+      if (!log->Sync()) st->ok.store(false);
+      st->left.fetch_sub(1);
+    });
+  }
+  return st;
+}
+
+clio::run::TaskResume Runtime::CommitLogs(
+    clio::run::u64 cut, const std::vector<CommitShardSeq> &tails,
+    std::shared_ptr<LogSyncs> logs, bool &ok) {
 #ifdef CLIO_ENABLE_BOOST_COROUTINES
   clio::run::shared_ptr<clio::run::Task> cur_task = clio::run::GetCurrentTask();
 #endif
   CLIO_TASK_BODY_BEGIN
   {
-    // Shared with the pool's calls, which outlive this coroutine if it is
-    // destroyed while waiting.
-    struct State {
-      std::atomic<size_t> left{0};
-      std::atomic<bool> ok{true};
-    };
-    auto st = std::make_shared<State>();
+    ok = false;
     if (devices_synced_cut_.load() < cut) {
       // Never write a commit record whose data sync has not completed.
       HLOG(kError, "commit round: devices not synced through cut {}; no "
            "commit record written", cut);
-      ok = false;
       CLIO_CO_RETURN;
     }
-    std::vector<TransactionLog *> logs;
-    for (auto &log : blob_txn_logs_) {
-      if (log) logs.push_back(log.get());
+    while (logs->left.load() != 0) {
+      CLIO_CO_AWAIT(clio::run::yield(kCommitWaitPollUs));
     }
-    for (auto &log : tag_txn_logs_) {
-      if (log) logs.push_back(log.get());
-    }
-    // All at once: every shard's fsync (one with nothing new returns once
-    // an fsync already running on it has finished) and the commit record,
-    // which names the shard tails it relies on, so a replay rejects it if
-    // a shard lost them.
-    st->left.store(logs.size() + 1);
-    for (TransactionLog *log : logs) {
-      sync_pool_.Submit([log, st] {
-        if (!log->Sync()) st->ok.store(false);
-        st->left.fetch_sub(1);
-      });
-    }
+    if (!logs->ok.load()) CLIO_CO_RETURN;
+    auto st = std::make_shared<LogSyncs>();
+    st->left.store(1);
     CommitLog *commit_log = &commit_log_;
     sync_pool_.Submit([this, commit_log, cut, tails, st] {
       // The steps cover every change below the cut: they come after it.

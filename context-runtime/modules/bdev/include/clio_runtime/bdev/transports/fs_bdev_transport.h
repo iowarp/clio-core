@@ -109,8 +109,10 @@ class FsBdevTransport : public BdevTransport {
   // the CTE core, which flushes this log (FlushAllocLog) before every WAL
   // sync and snapshot, and from Sync, which flushes it after the data. The
   // old 50 ms period forced an XFS log commit 20x/s that stalled the tier's
-  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s).
-  static constexpr int kAllocLogSyncPeriodMs = 2000;
+  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s). At 2 s
+  // the drive-cache flushes still cost a busy drive 2-5% of its bandwidth;
+  // this is as long as Linux keeps dirty data.
+  static constexpr int kAllocLogSyncPeriodMs = 30000;
   std::thread sync_thread_;
   std::mutex sync_mu_;
   /// Sync group commit: tickets issued, the last ticket a finished
