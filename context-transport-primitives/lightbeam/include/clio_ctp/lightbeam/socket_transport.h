@@ -306,19 +306,29 @@ class SocketTransport : public Transport {
           it = fired_events_.erase(it);
           continue;
         }
-        if (info.rc != 0 || meta.client_info_.cut_) DropConn(fd);
+        if (info.rc != 0 || meta.client_info_.cut_) {
+          DropConn(fd);
+        } else {
+          // To the back: the other connections' messages come first.
+          std::rotate(it, it + 1, fired_events_.end());
+        }
         return info;
       }
       // Fall through to poll all client fds directly when fired_events_
       // is exhausted (data may be on sockets that epoll hasn't re-armed yet)
     }
 
-    // Poll all client fds directly
-    for (size_t i = 0; i < conns_.size(); ++i) {
+    // Poll all client fds directly, one message from each in turn: starting
+    // at the first every time, a busy peer would starve those after it.
+    const size_t n = conns_.size();
+    const size_t start = n == 0 ? 0 : next_conn_ % n;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t i = (start + k) % n;
       sock::socket_t fd = conns_[i]->fd_;
       info.rc = RecvAll(fd, meta, ctx);
       info.fd_ = fd;
       if (info.rc == EAGAIN) continue;
+      next_conn_ = i + 1;
       if (info.rc != 0 || meta.client_info_.cut_) DropConn(fd);
       return info;
     }
@@ -551,6 +561,7 @@ class SocketTransport : public Transport {
   std::mutex send_mu_;          // Client mode: serializes Send and redial
   sock::socket_t listen_fd_;    // Server mode: listening socket
   std::vector<std::shared_ptr<Conn>> conns_;  // Server mode: accepted clients.
+  size_t next_conn_ = 0;  ///< Server mode: the connection Recv tries first.
                                               // The receiving thread's; others
                                               // read it under conns_mu_
   std::mutex conns_mu_;

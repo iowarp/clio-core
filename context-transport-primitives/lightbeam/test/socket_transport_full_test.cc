@@ -128,6 +128,45 @@ void TestTcpBasic() {
 }
 
 /**
+ * Clients that all have messages waiting are served in turn. One with a long
+ * queue used to be received to its end before the others' first message.
+ */
+void TestClientsTakeTurns() {
+  std::cout << "\n==== Testing Socket Clients Take Turns ====\n";
+  constexpr int kClients = 3, kEach = 10;
+  const std::string addr = "127.0.0.1";
+  SocketTransport server(TransportMode::kServer, addr, "tcp", 9130);
+  std::vector<std::unique_ptr<SocketTransport>> clients;
+  for (int c = 0; c < kClients; ++c) {
+    clients.push_back(std::make_unique<SocketTransport>(
+        TransportMode::kClient, addr, "tcp", 9130));
+    for (int i = 0; i < kEach; ++i) {
+      TestMeta m;
+      m.request_id = c;
+      m.operation = "turn";
+      m.send_bulks = 0;
+      if (clients.back()->Send(m) != 0) std::abort();
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  int got[kClients] = {0, 0, 0};
+  for (int n = 1; n <= kClients * kEach; ++n) {
+    TestMeta m;
+    auto info = RecvWithRetry(&server, m);
+    if (info.rc != 0) std::abort();
+    ++got[m.request_id];
+    const auto ends = std::minmax_element(got, got + kClients);
+    // Accepting the clients may take the first few calls.
+    if (*ends.second - *ends.first > 3) {
+      std::cerr << "one client was served " << *ends.second
+                << " times, another " << *ends.first << "\n";
+      std::abort();
+    }
+  }
+  std::cout << "[Socket Clients Take Turns] Test passed!\n";
+}
+
+/**
  * A message whose length, metadata and payload arrive apart is received
  * whole. The connection used to be dropped when the length came alone.
  */
@@ -878,6 +917,7 @@ void TestAbandonedSendDoesNotDesync() {
 int main() {
   TestTcpBasic();
   TestFrameInPieces();
+  TestClientsTakeTurns();
   TestMultipleBulks();
 #ifndef _WIN32
   TestUnixDomain();
