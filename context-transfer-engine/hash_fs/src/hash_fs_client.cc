@@ -1575,9 +1575,15 @@ int Client::GetxattrPath(const std::string &path, const std::string &name,
     return -1;
   }
   // The kernel asks for security.capability before every buffered write.
-  if (stat_cache_ != nullptr && stat_cache_->NoXattrs(path)) {
-    errno = ENODATA;
-    return -1;
+  if (stat_cache_ != nullptr) {
+    // Read again under a lease when the kept answer ran out, or each write
+    // to a file open for longer than a lease would cost a task.
+    StatItem item;
+    if (stat_cache_->NoXattrs(path) ||
+        (stat_cache_->Stat(path, &item) == 0 && !item.has_xattr)) {
+      errno = ENODATA;
+      return -1;
+    }
   }
   auto t = AsyncGetxattr(path, name);
   t.Wait();
