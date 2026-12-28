@@ -196,7 +196,8 @@ used.</p>
   <li><strong>Apply.</strong> Each operation assigns the next seq, appends
   its record to the journal buffer, then applies it to the cached items.
   Nothing is visible that no record explains.</li>
-  <li><strong>Journal flush, every 100 ms.</strong> The buffer becomes one
+  <li><strong>Journal flush, every 100 ms</strong> (every 1 s while its only
+  records are writes that made files longer). The buffer becomes one
   chunk: <code>PutBlob</code> of <code>j&lt;chunk&gt;</code>, then
   <code>SyncTag</code> of the journal tag. Only then does the durable seq
   advance. The background flush uses <code>kSyncHandOver</code>: the chunk
@@ -267,7 +268,8 @@ writes back twice around draining the reaper, and sets <code>clean =
 <p>The guarantee after a kill of the runtime: the
 namespace comes back as an exact prefix of the operation sequence,
 containing every fsynced operation and whatever was flushed up to about
-100 ms before the kill. After a power loss it is the same kind of prefix, but
+100 ms before the kill (1 s for the size of a file that is only being
+written to). After a power loss it is the same kind of prefix, but
 only fsyncs and write-back count: up to about 30 seconds of changes that were
 not fsynced can be lost while the drive is busy. An operation acknowledged to a client but not yet
 flushed can be lost, never half-applied: rename and exchange are one record,

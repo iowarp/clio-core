@@ -498,6 +498,7 @@ bool Fs::TakeJournalLocked(Chunk *c) {
   c->first_seq = jbuf_first_;
   c->last_seq = jbuf_last_;
   jbuf_first_ = jbuf_last_ = 0;
+  jbuf_other_ = false;
   c->no = next_chunk_++;
   return true;
 }
@@ -602,6 +603,7 @@ int Fs::CommitChunk(const Chunk &c, bool flush) {
   std::string rest;
   for (size_t i = done; i < pieces.size(); ++i) rest += pieces[i].c.payload;
   jbuf_.insert(0, rest);
+  jbuf_other_ = true;  // not known: retry soon
   jbuf_first_ = pieces[done].c.first_seq;
   if (jbuf_last_ == 0) jbuf_last_ = c.last_seq;
   next_chunk_ = pieces[done].c.no;
@@ -1109,9 +1111,19 @@ std::chrono::steady_clock::time_point RestAfter(
 
 void Fs::JournalLoop() {
   auto last_stats = std::chrono::steady_clock::now();
+  auto last = last_stats;
   while (WaitPeriod()) {
     ReserveInosAhead();
+    const auto start = std::chrono::steady_clock::now();
+    bool other = false;
     {
+      std::lock_guard<NsMutex> g(mu_);
+      other = jbuf_other_;
+    }
+    // Only sizes of files being written: ten small writes a second between
+    // the large ones cost a busy drive a tenth of its throughput.
+    if (other || start - last >= std::chrono::milliseconds(opt_.growth_ms)) {
+      last = start;
       // No drive is flushed for this: every flush costs a busy drive a tenth
       // of a second's writes. A power loss may take the records, in order (the
       // core brings back a prefix of its log); no fsync covered them.

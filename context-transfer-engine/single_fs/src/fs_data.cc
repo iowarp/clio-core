@@ -246,7 +246,7 @@ int Fs::ReserveHeld(u64 ino, u64 end, u64 *old_size, bool *reserved) {
   r.ino = ino;
   r.attr.size = end;
   r.attr.mtime = r.attr.ctime = NowNs();
-  rc = LogApplyLocked(&r);
+  rc = LogApplyLocked(&r, /*growth=*/true);
   if (rc == 0) *reserved = true;
   return rc;
 }

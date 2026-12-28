@@ -992,6 +992,43 @@ void PhaseHandOverVerify(bool power) {
   f.Unmount();
 }
 
+/**
+ * A write that only makes a file longer waits growth_ms for its journal chunk;
+ * a create does not, and takes the growth before it along.
+ */
+void PhaseGrowthWaits() {
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;
+  o.growth_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  MakeSynced(f, "first");
+  const u64 ino = Make(f, sfs::kRootIno, "grows", sfs::kTypeFile);
+  CHK(ino != 0);
+  CHK(f.Open(ino, O_RDWR) == 0);
+  auto count = [&f] {
+    std::vector<u64> chunks;
+    CHK(f.GetStore()->ListChunks(&chunks) == 0);
+    return chunks.size();
+  };
+  auto wait_more = [&count](size_t before, int ms) {
+    for (int t = 0; t < ms && count() == before; t += 5) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return count() > before;
+  };
+  CHK(f.Fsync(ino) == 0);  // nothing but the growth is left from here on
+  const size_t before = count();
+  const std::string v = Pattern(5000, 1);
+  CHK(f.Write(ino, 0, v.data(), v.size()) ==
+      static_cast<std::int64_t>(v.size()));
+  CHK(!wait_more(before, 1500));
+  CHK(Make(f, sfs::kRootIno, "other", sfs::kTypeFile) != 0);
+  CHK(wait_more(before, 20000));
+  f.Release(ino);
+  f.Unmount();
+}
+
 // ---- phase: gap (a chunk is missing with others behind it) ----
 
 /** Fsync files into several chunks, then lose a chunk in the middle. */
@@ -2308,6 +2345,8 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseBusyVerify();
   } else if (phase == "handover_work") {
     PhaseHandOverWork();
+  } else if (phase == "growth_waits") {
+    PhaseGrowthWaits();
   } else if (phase == "handover_killed") {
     PhaseHandOverVerify(false);
   } else if (phase == "handover_power") {
@@ -2897,6 +2936,18 @@ void RunHandOver(bool power) {
 TEST_CASE("single_fs: a kill takes nothing the journal thread stored",
           "[single_fs][crash]") {
   RunHandOver(false);
+}
+
+TEST_CASE("single_fs: only the growth of files waits for the journal",
+          "[single_fs]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "growth"));
+  REQUIRE(RunPhase("growth_waits", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
 }
 
 TEST_CASE("single_fs: a power loss takes only the end of what was not fsynced",

@@ -88,6 +88,9 @@ struct Options {
   std::string name = "single_fs";          ///< the filesystem's tag prefix
   size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
   u32 flush_ms = 100;                ///< least time between journal syncs
+  /** Least time between journal syncs while the only records are writes that
+   *  made files longer: what a kill may take of a stream not yet fsynced. */
+  u32 growth_ms = 1000;
   u32 writeback_ms = 1000;           ///< least time between write-backs
   /** Longest rest after a write-back that took long (RestAfter): as long as
    *  Linux keeps dirty data. A power loss may take what was not fsynced since,
@@ -417,8 +420,14 @@ class Fs {
   bool EvictableLocked(const InodeEnt &e) const;
 
   // ---- records (fs_apply.cc) ----
-  /** Assign a seq, apply, buffer for the journal. @return the seq */
-  int LogApplyLocked(Rec *r);
+  /**
+   * Assign a seq, apply, buffer for the journal.
+   * @param r the record; its seq is set
+   * @param growth a write made a file longer: the journal thread may leave
+   *        this one longer than other records
+   * @return 0 or an errno
+   */
+  int LogApplyLocked(Rec *r, bool growth = false);
   /** Apply a record to the cached items (live ops and replay alike). */
   int ApplyLocked(const Rec &r);
   /** In replay, ENOENT means "freed later in the log": skip that part. */
@@ -828,6 +837,8 @@ class Fs {
   std::string jbuf_;          ///< records not yet in a chunk
   u64 jbuf_first_ = 0;        ///< seq of jbuf_'s first record (0: empty)
   u64 jbuf_last_ = 0;
+  /** jbuf_ holds more than writes that made files longer (JournalLoop). */
+  bool jbuf_other_ = false;
   u64 next_chunk_ = 0;
   std::vector<std::pair<u64, u64>> chunks_;  ///< (chunk no, last seq) on core
   u64 written_back_ = 0;      ///< W
