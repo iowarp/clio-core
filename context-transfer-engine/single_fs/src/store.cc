@@ -192,8 +192,8 @@ bool Store::RuntimeAlive() {
   return ctp::SystemInfo::IsProcessAlive(ipc->GetRuntimePid());
 }
 
-int Store::SyncTag(const core::TagId &tag) {
-  auto f = core_.AsyncSyncTag(tag, PoolQuery::Local());
+int Store::SyncTag(const core::TagId &tag, u32 flags) {
+  auto f = core_.AsyncSyncTag(tag, PoolQuery::Local(), -1, nullptr, flags);
   f.Wait();
   return CoreErrno(f->GetReturnCode());
 }
@@ -331,7 +331,9 @@ int Store::SyncIsDeferred(u32 *deferred) {
   return CoreErrno(f->GetReturnCode());
 }
 
-int Store::SyncJournal() { return SyncTag(journal_); }
+int Store::SyncJournal(bool flush) {
+  return SyncTag(journal_, flush ? 0 : core::kSyncHandOver);
+}
 
 int Store::ReadSupers(std::vector<Super> *out, BadSupers *bad) {
   out->clear();

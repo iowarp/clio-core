@@ -552,6 +552,8 @@ clio::run::TaskResume Runtime::SyncTag(
   clio::run::u32 sticky = 0;
   std::set<clio::run::u32> homes;
   std::vector<clio::run::u64> dropped;  // seen by the homes' syncs
+  const clio::run::u32 hand_over =
+      task->sync_flags_ & clio::cte::core::kSyncHandOver;
   if (view_.Ready()) {
     const clio::run::u64 target = BarrierTarget();
     while (!view_.FlushedThrough(target)) {
@@ -570,6 +572,8 @@ clio::run::TaskResume Runtime::SyncTag(
       sticky = clio::cte::core::kSyncNoSpaceRc;
     }
     homes = TakeSyncHomes(task->tag_id_);
+    // A hand-over flushes no home's drives, so the next sync goes there too.
+    if (hand_over != 0) NoteSyncHomes(task->tag_id_, homes);
     const char *tr = std::getenv("CLIO_WTC_TRACE");
     if (tr != nullptr && tr[0] == '1') {
       HLOG(kInfo, "[WTC-TRACE] t={} synctag at={} tag={}.{} target={} flushed={}", WallMs(),
@@ -585,7 +589,7 @@ clio::run::TaskResume Runtime::SyncTag(
     for (clio::run::u32 h : homes) {
       futs.push_back(next_client_->AsyncSyncTag(
           task->tag_id_, clio::run::PoolQuery::DirectId(h),
-          task->min_persistence_));
+          task->min_persistence_, nullptr, hand_over));
     }
     for (auto &f : futs) {
       CLIO_CO_AWAIT(f);

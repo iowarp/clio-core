@@ -259,8 +259,12 @@ class Store {
    */
   int SyncIsDeferred(u32 *deferred);
 
-  /** @return 0, or an errno when the journal tag did not sync */
-  int SyncJournal();
+  /**
+   * Make the journal chunks put so far outlive this daemon and the runtime.
+   * @param flush also flush the drives, so they outlive a power loss
+   * @return 0, or an errno when the journal tag did not sync
+   */
+  int SyncJournal(bool flush);
 
   // ---- superblock: two slots, the larger valid generation is current ----
 
@@ -509,9 +513,10 @@ class Store {
   /**
    * Sync a tag.
    * @param tag the tag
+   * @param flags more sync flags (kSyncHandOver)
    * @return 0 or an errno
    */
-  int SyncTag(const clio::cte::core::TagId &tag);
+  int SyncTag(const clio::cte::core::TagId &tag, u32 flags = 0);
 
   /**
    * Delete a set of blobs: a few in parallel single deletes (each orders

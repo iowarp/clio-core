@@ -936,6 +936,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
                        const std::set<clio::run::u32> &failed);
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
+  /** Put remote homes of a tag back, for the next SyncTag. */
+  void NoteSyncHomes(const TagId &tag, const std::set<clio::run::u32> &homes);
   /** @param rc the failure; kDropOwedRc sets kFailureNoLoss in the id
    *  @return an id for a failed flush: no other failure of any node has it,
    *  nor one of this node before a restart */

@@ -924,6 +924,66 @@ void PhaseBusyVerify() {
   f.Unmount();
 }
 
+// ---- phase: handover (chunks the background thread stored, no fsync) ----
+
+constexpr int kHandOverSynced = 4;   ///< files s0.. made with an fsync
+constexpr int kHandOverPlain = 12;   ///< files h0.. made after them without
+
+/** Fsync some files, make others one background chunk each, then die. */
+void PhaseHandOverWork() {
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;  // it would flush the drives
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < kHandOverSynced; ++i) {
+    MakeSynced(f, "s" + std::to_string(i));
+  }
+  auto count = [&f] {
+    std::vector<u64> chunks;
+    CHK(f.GetStore()->ListChunks(&chunks) == 0);
+    return chunks.size();
+  };
+  // One more than are checked: its chunk is stored only after the one before
+  // was handed over.
+  for (int i = 0; i <= kHandOverPlain; ++i) {
+    const size_t before = count();
+    CHK(Make(f, sfs::kRootIno, "h" + std::to_string(i), sfs::kTypeFile) != 0);
+    for (int k = 0; k < 4000 && count() == before; ++k) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHK(count() > before);
+  }
+  _exit(0);
+}
+
+/**
+ * The store mounts and every fsynced file is there. After a kill the others
+ * are too; after a power loss any number of them, with none missing before one
+ * that is there.
+ * @param power whether it was a power loss
+ */
+void PhaseHandOverVerify(bool power) {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  sfs::Attr a;
+  for (int i = 0; i < kHandOverSynced; ++i) {
+    CHK(Resolve(f, "/s" + std::to_string(i), &a) == 0);
+  }
+  int have = 0;
+  bool ended = false;
+  for (int i = 0; i < kHandOverPlain; ++i) {
+    const bool there = Resolve(f, "/h" + std::to_string(i), &a) == 0;
+    CHK(!(there && ended));
+    ended = ended || !there;
+    have += there ? 1 : 0;
+  }
+  fprintf(stderr, "%d of %d files without an fsync came back\n", have,
+          kHandOverPlain);
+  CHK(power || have == kHandOverPlain);
+  MakeSynced(f, "after");
+  f.Unmount();
+}
+
 // ---- phase: gap (a chunk is missing with others behind it) ----
 
 /** Fsync files into several chunks, then lose a chunk in the middle. */
@@ -940,7 +1000,7 @@ void PhaseGapWork() {
   std::vector<u64> chunks;
   CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 5);
   f.GetStore()->DeleteChunk(chunks[2]);
-  CHK(f.GetStore()->SyncJournal() == 0);
+  CHK(f.GetStore()->SyncJournal(true) == 0);
   _exit(0);
 }
 
@@ -2228,6 +2288,12 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseBusyWork();
   } else if (phase == "busy_verify") {
     PhaseBusyVerify();
+  } else if (phase == "handover_work") {
+    PhaseHandOverWork();
+  } else if (phase == "handover_killed") {
+    PhaseHandOverVerify(false);
+  } else if (phase == "handover_power") {
+    PhaseHandOverVerify(true);
   } else if (phase == "gap_work") {
     PhaseGapWork();
   } else if (phase == "gap_verify") {
@@ -2776,6 +2842,38 @@ TEST_CASE("single_fs: a store with an unreadable page is not converted",
   REQUIRE(RunPhase("convert_lost", work) == 0);
   REQUIRE(RunPhase("convert", work) == 0);
   EndConverted(work, rt.get());
+}
+
+/**
+ * Files made without an fsync, then the daemon and the runtime are killed.
+ * @param power the next runtime believes the machine was restarted, and drops
+ *  the log records that no drive flush covered
+ */
+void RunHandOver(bool power) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  EnvGuard boot("CLIO_TEST_BOOT_ID", "before");
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "work"));
+  REQUIRE(RunPhase("handover_work", work) == 0);
+  rt->server.Kill();
+  if (power) ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "after", 1);
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "verify"));
+  REQUIRE(RunPhase(power ? "handover_power" : "handover_killed", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a kill takes nothing the journal thread stored",
+          "[single_fs][crash]") {
+  RunHandOver(false);
+}
+
+TEST_CASE("single_fs: a power loss takes only the end of what was not fsynced",
+          "[single_fs][crash]") {
+  RunHandOver(true);
 }
 
 /**

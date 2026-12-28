@@ -170,6 +170,15 @@ std::set<clio::run::u32> Runtime::TakeSyncHomes(const TagId &tag) {
   return out;
 }
 
+void Runtime::NoteSyncHomes(const TagId &tag,
+                            const std::set<clio::run::u32> &homes) {
+  if (homes.empty()) return;
+  const clio::run::u64 k = (static_cast<clio::run::u64>(tag.major_) << 32) |
+                           tag.minor_;
+  std::lock_guard<std::mutex> g(sync_homes_mu_);
+  sync_homes_[k].insert(homes.begin(), homes.end());
+}
+
 bool Runtime::Superseded(const wtc::DirtyRange &r) const {
   auto it = flush_marks_.find(r.slot_);
   if (it == flush_marks_.end()) {

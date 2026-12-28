@@ -34,7 +34,8 @@
 /**
  * @file fs_durable.cc
  * Durability of single_fs (single.md 9.3-9.5):
- *   - FlushJournal: the buffered records become one journal chunk, synced
+ *   - FlushJournal: the buffered records become one journal chunk, synced;
+ *     the background thread's only leave the daemon, without a drive flush
  *     (records are applied in memory first, but no item reaches its blob
  *     before its records are durable);
  *   - WriteBack: at one instant under mu_, the buffered records are taken
@@ -359,7 +360,7 @@ int Fs::Recover() {
          opt_.name, src);
   }
   std::lock_guard<std::mutex> jg(jmu_);
-  return FlushJournal();
+  return FlushJournal(true);  // the replayed chunks may be in memory only
 }
 
 int Fs::ReplayJournal(u64 from_chunk, u64 after_seq) {
@@ -493,14 +494,24 @@ bool Fs::TakeJournalLocked(Chunk *c) {
   return true;
 }
 
-int Fs::FlushJournal() {
+int Fs::FlushJournal(bool flush) {
   Chunk c;
+  bool have = false;
   {
     std::lock_guard<NsMutex> g(mu_);
-    if (!TakeJournalLocked(&c)) return 0;
+    have = TakeJournalLocked(&c);
   }
+  if (!have) return flush ? FlushHandedOver() : 0;
   AtStep(Step::kJournalTaken);
-  return CommitChunk(c);
+  return CommitChunk(c, flush);
+}
+
+int Fs::FlushHandedOver() {
+  const u64 seq = durable_seq_.load();
+  if (flushed_seq_.load() >= seq) return 0;
+  const int rc = store_.SyncJournal(true);
+  if (rc == 0) NoteFlushed(seq);
+  return rc;
 }
 
 namespace {
@@ -556,19 +567,19 @@ bool CutChunk(const Chunk &c, size_t limit, std::vector<Piece> *out) {
 }
 }  // namespace
 
-int Fs::CommitChunk(const Chunk &c) {
+int Fs::CommitChunk(const Chunk &c, bool flush) {
   std::vector<Piece> pieces;
   int rc = 0;
   size_t done = 0;
   if (!store_.Full()) {
     // The plain put; it tells the store full when it finds no space.
-    rc = CommitPiece(c, false);
+    rc = CommitPiece(c, false, flush);
     if (rc == 0) return 0;
   }
   if (!CutChunk(c, kFullPiece, &pieces)) return EIO;  // our own encoding
   if (rc == 0 || rc == ENOSPC) {
     for (rc = 0; done < pieces.size(); ++done) {
-      rc = CommitPiece(pieces[done].c, pieces[done].frees);
+      rc = CommitPiece(pieces[done].c, pieces[done].frees, true);
       if (rc != 0) break;
     }
   }
@@ -589,24 +600,31 @@ int Fs::CommitChunk(const Chunk &c) {
   return rc;
 }
 
-int Fs::CommitPiece(const Chunk &c, bool frees) {
+int Fs::CommitPiece(const Chunk &c, bool frees, bool flush) {
   int rc = 0;
   for (int tries = 0; tries < 2; ++tries) {
     const u64 generation = Store::Generation();
     rc = store_.PutChunk(c, frees);
-    if (rc == 0) rc = store_.SyncJournal();
+    if (rc == 0) rc = store_.SyncJournal(flush);
     if (Store::Generation() == generation) break;
     rc = rc != 0 ? rc : EIO;  // replaced in between: the put may be lost
   }
   if (rc != 0) return rc;
+  {
+    std::lock_guard<NsMutex> g(mu_);
+    chunks_.emplace_back(c.no, c.last_seq);
+    durable_seq_ = c.last_seq;
+  }
+  if (flush) NoteFlushed(c.last_seq);
+  return 0;
+}
+
+void Fs::NoteFlushed(u64 seq) {
   std::lock_guard<NsMutex> g(mu_);
-  chunks_.emplace_back(c.no, c.last_seq);
-  durable_seq_ = c.last_seq;
-  // Freed files whose free record is now durable: their data can go now,
-  // even when write-back is stuck (a full tier is exactly when it is).
+  flushed_seq_ = seq;
   bool queued = false;
   for (auto &pf : pending_frees_) {
-    if (pf.seq <= c.last_seq && !pf.data_queued) {
+    if (pf.seq <= seq && !pf.data_queued) {
       PendingFree job{pf.seq, pf.ino, {}};
       job.data_only = true;
       job.pages = pf.pages;
@@ -617,7 +635,6 @@ int Fs::CommitPiece(const Chunk &c, bool frees) {
     }
   }
   if (queued) rcv_.notify_one();
-  return 0;
 }
 
 void Fs::WalkFreedBlocks(u64 ino, std::vector<u64> *blocks) {
@@ -769,10 +786,10 @@ bool Fs::MakeRoom(u64 need) {
 }
 
 int Fs::WaitDurable(u64 seq) {
-  if (durable_seq_.load() >= seq) return 0;
+  if (flushed_seq_.load() >= seq) return 0;
   std::lock_guard<std::mutex> jg(jmu_);
-  if (durable_seq_.load() >= seq) return 0;  // a concurrent flush covered it
-  return FlushJournal();
+  if (flushed_seq_.load() >= seq) return 0;  // a concurrent flush covered it
+  return FlushJournal(true);
 }
 
 namespace {
@@ -899,7 +916,7 @@ int Fs::WriteBackHeld() {
     }
     orphans.assign(orphans_.begin(), orphans_.end());
   }
-  int rc = have_chunk ? CommitChunk(chunk) : 0;
+  int rc = have_chunk ? CommitChunk(chunk, true) : FlushHandedOver();
   if (rc != 0) return rc;
   {
     // A full store takes the chunk in pieces, so only now is the number of
@@ -989,11 +1006,11 @@ void Fs::LogStats() {
   HLOG(kWarning,
        "single_fs {} stats: cached {} B, {} inodes, {} blocks, {} dirty; "
        "orphans {}; frees pending {} queued {} freeing {}; reaped {} "
-       "(errors {}); W {} durable {}; last write-back {} items in {} ms; "
+       "(errors {}); W {} durable {} flushed {}; last write-back {} items in {} ms; "
        "unwritten reads {} pages tracked {}",
        opt_.name, cached_bytes_.load(), inodes, blocks, dirty, orphans,
        pending, queued, freeing, reaped_.load(), reap_errors_.load(),
-       written_back, durable_seq_.load(), wb_items_.load(), wb_ms_.load(),
+       written_back, durable_seq_.load(), flushed_seq_.load(), wb_items_.load(), wb_ms_.load(),
        unwritten_reads_.load(), tracked);
 }
 
@@ -1006,44 +1023,37 @@ bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
 }
 
 namespace {
-/** Background work rests this many times as long as it took, */
+/** Write-back rests this many times as long as it took, */
 constexpr int kRestPerWork = 9;
-/** but no longer than this: what a kill may take of changes not fsynced, */
-constexpr std::chrono::milliseconds kMaxJournalRest(5000);
-/** and this for write-back, three syncs that make nothing durable the journal
- *  does not already hold: resting only leaves more of it to replay. */
+/** but no longer than this, as long as Linux keeps dirty data: a power loss
+ *  may take what was not fsynced since, and a mount replays it. */
 constexpr std::chrono::milliseconds kMaxWriteBackRest(30000);
 
 /**
- * When background work that syncs may run again. Every sync flushes the
- * drives' caches, which on a busy drive takes long and slows all writes: a
- * journal sync every flush_ms halved ior-easy-write. On an idle drive a sync
- * is short, and the rest with it. An fsync never waits for this.
- * @param start when the work that just ended began
- * @param most the longest rest
- * @return the time the next round may start
+ * When write-back may run again. Its syncs flush the drives' caches, which on
+ * a busy drive takes long and slows all writes. On an idle drive they are
+ * short, and the rest with them. An fsync never waits for this.
+ * @param start when the write-back that just ended began
+ * @return the time the next one may start
  */
 std::chrono::steady_clock::time_point RestAfter(
-    std::chrono::steady_clock::time_point start,
-    std::chrono::milliseconds most) {
+    std::chrono::steady_clock::time_point start) {
   const auto now = std::chrono::steady_clock::now();
   return now + std::min<std::chrono::steady_clock::duration>(
-                   kRestPerWork * (now - start), most);
+                   kRestPerWork * (now - start), kMaxWriteBackRest);
 }
 }  // namespace
 
 void Fs::JournalLoop() {
   auto last_stats = std::chrono::steady_clock::now();
-  auto due = last_stats;
   while (WaitPeriod()) {
     ReserveInosAhead();
-    const auto start = std::chrono::steady_clock::now();
-    if (start >= due) {
-      {
-        std::lock_guard<std::mutex> jg(jmu_);
-        (void)FlushJournal();
-      }
-      due = RestAfter(start, kMaxJournalRest);
+    {
+      // No drive is flushed for this: every flush costs a busy drive a tenth
+      // of a second's writes. A power loss may take the records, in order (the
+      // core brings back a prefix of its log); no fsync covered them.
+      std::lock_guard<std::mutex> jg(jmu_);
+      (void)FlushJournal(false);
     }
     const auto now = std::chrono::steady_clock::now();
     if (opt_.stats_s > 0 &&
@@ -1067,7 +1077,7 @@ void Fs::WriteBackLoop() {
       std::lock_guard<std::mutex> dg(dmu_);
       // A new count while creates go on: MakeRoom would make them wait.
       if (WriteBack() == 0) (void)store_.CheckRoom(admitted_written_.load());
-      due = RestAfter(now, kMaxWriteBackRest);
+      due = RestAfter(now);
     }
     if (cached_bytes_.load() > opt_.cache_bytes) {
       // Files with unsynced data cannot leave (EvictableLocked): sync them

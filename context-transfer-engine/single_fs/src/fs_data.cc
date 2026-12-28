@@ -502,7 +502,7 @@ int Fs::TruncateFile(u64 ino, u64 size) {
   }
   {
     std::lock_guard<std::mutex> jg(jmu_);
-    rc = durable_seq_.load() >= seq ? 0 : FlushJournal();
+    rc = flushed_seq_.load() >= seq ? 0 : FlushJournal(true);
     if (rc != 0) {
       // Not stored, and nothing is cut yet: the file stays as it was. The
       // truncate's record is back in the journal's buffer. The undo joins it

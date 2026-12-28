@@ -8748,6 +8748,9 @@ clio::run::TaskResume Runtime::SyncTag(
     task->deferred_ = 1;  // durability is the write-back cache's job
     CLIO_CO_RETURN;
   }
+  // Every put has written its bytes to the device and its WAL record to the
+  // kernel before it returned: no process can take them along when it dies.
+  if ((task->sync_flags_ & kSyncHandOver) != 0) CLIO_CO_RETURN;
   const TagId tag = task->tag_id_;
   // A commit round: every non-volatile device, then the WAL and a commit
   // record (#1615). Only the tag's own devices used to be synced, but the

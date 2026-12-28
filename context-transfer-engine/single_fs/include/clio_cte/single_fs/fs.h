@@ -525,8 +525,7 @@ class Fs {
   int TakeMountLock();
   /** Mount, once the lock is held. @return 0 or an errno */
   int MountHeld();
-  /** The journal thread: flushes the buffered records every flush_ms, or
-   *  less often while the syncs are slow (RestAfter). */
+  /** The journal thread: hands the buffered records over every flush_ms. */
   void JournalLoop();
   /** The write-back thread: stores changed items, evicts over the budget. */
   void WriteBackLoop();
@@ -596,8 +595,22 @@ class Fs {
     rc = op();
     return rc == kNoRoom ? ENOSPC : rc;
   }
-  /** Make the buffered records durable as one chunk. Caller holds jmu_. */
-  int FlushJournal();
+  /**
+   * Store the buffered records as one chunk. Caller holds jmu_.
+   * @param flush also flush the drives, with every chunk handed over so far
+   * @return 0 or an errno
+   */
+  int FlushJournal(bool flush);
+  /** Flush the drives if a chunk was only handed over. Caller holds jmu_.
+   *  @return 0 or an errno */
+  int FlushHandedOver();
+  /**
+   * The journal is on the drives up to `seq`: queue the data of the files
+   * freed by then for deletion. Not before: a power loss would bring such a
+   * file back without its data. It can go even while write-back is stuck (a
+   * full tier is exactly when it is).
+   */
+  void NoteFlushed(u64 seq);
   /**
    * Take the buffered records for the next chunk. Caller holds jmu_ (until
    * CommitChunk returned) and mu_.
@@ -612,16 +625,18 @@ class Fs {
    * a long run of deletes never needs more than one piece of the core's
    * reserve at a time (#1686). Caller holds jmu_.
    * @param c the chunk TakeJournalLocked filled
+   * @param flush also flush the drives
    * @return 0 or an errno
    */
-  int CommitChunk(const Chunk &c);
+  int CommitChunk(const Chunk &c, bool flush);
   /**
-   * Put and sync one chunk, and queue the data its records freed.
+   * Put and sync one chunk.
    * @param c the chunk
    * @param frees whether a record in it frees something
+   * @param flush also flush the drives
    * @return 0 or an errno, having changed nothing in memory
    */
-  int CommitPiece(const Chunk &c, bool frees);
+  int CommitPiece(const Chunk &c, bool frees, bool flush);
   /**
    * Store every changed item, advance W and delete the chunks it covers.
    * Caller holds dmu_ and not jmu_, which is taken only while the items are
@@ -860,7 +875,10 @@ class Fs {
   std::mutex stop_mu_;  ///< stop_cv_'s mutex
   std::condition_variable stop_cv_;  ///< end of a period, stop_, sync_asked_
   std::atomic<bool> sync_asked_{false};  ///< wants a write-back now
+  /** Records up to here survive the death of every process, */
   std::atomic<u64> durable_seq_{0};
+  /** and up to here a power loss too. What an fsync waits for. */
+  std::atomic<u64> flushed_seq_{0};
   std::atomic<bool> stop_{false};
   std::thread journal_thread_;
   std::thread writeback_thread_;
