@@ -1023,8 +1023,9 @@ bool Fs::WaitPeriod(const std::atomic<bool> *asked) {
 }
 
 namespace {
-/** Write-back rests this many times as long as it took, */
-constexpr int kRestPerWork = 9;
+/** Write-back rests this many times as long as it took: one of a few seconds
+ *  halves what a busy drive writes meanwhile, */
+constexpr int kRestPerWork = 60;
 /** but no longer than this, as long as Linux keeps dirty data: a power loss
  *  may take what was not fsynced since, and a mount replays it. */
 constexpr std::chrono::milliseconds kMaxWriteBackRest(30000);

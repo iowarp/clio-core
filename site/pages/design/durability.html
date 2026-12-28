@@ -28,7 +28,7 @@ default <code>~/.clio</code>):</p>
 <table>
   <tr><th>Artifact</th><th>Owner</th><th>Contents</th><th>Sync policy</th></tr>
   <tr><td>Block-device data file</td><td>bdev (file)</td><td>Blob bytes on the disk tier</td><td>fdatasync on sync. Otherwise kernel writeback.</td></tr>
-  <tr><td>Allocation log</td><td>bdev (file)</td><td>Allocation and free records, 40 bytes each</td><td>Flushed per call. Fsynced every 50 ms and on sync. Compacted atomically.</td></tr>
+  <tr><td>Allocation log</td><td>bdev (file)</td><td>Allocation and free records, 40 bytes each</td><td>Flushed per call. Fsynced every 30 s and on every sync and commit. Compacted atomically.</td></tr>
   <tr><td>Metadata snapshot</td><td>CTE core</td><td>Every tag and blob: layouts, scores, flags, aliases</td><td>Written to a temporary file, fsynced, then renamed into place.</td></tr>
   <tr><td>Metadata write-ahead log (one shard per worker)</td><td>CTE core</td><td>Create, extend, clear and delete blob; tag create, delete and identity; transform and droppable marks</td><td>Flushed per record. Fsynced every 5 s and on sync.</td></tr>
   <tr><td>Pool log</td><td>Runtime</td><td>Which durable pools exist, with their parameters</td><td>Fsync of the file and its directory on every append.</td></tr>
