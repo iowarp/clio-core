@@ -201,7 +201,9 @@ void CheckModel(clio::cte::hash_fs::Client *c, unsigned seed) {
       REQUIRE(c->PreadFd(f, b.data(), b.size(),
                          static_cast<clio::cte::hash_fs::FsOff>(off)) ==
               static_cast<FsSsize>(want));
-      REQUIRE(std::memcmp(b.data(), model.data() + off, want) == 0);
+      // An empty model has no data to point at.
+      REQUIRE((want == 0 ||
+               std::memcmp(b.data(), model.data() + off, want) == 0));
     } else if (what < 97) {
       clio::cte::fs::FsStat st;
       REQUIRE(c->StatPathInfo(path, &st) == 0);
