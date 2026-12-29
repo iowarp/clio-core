@@ -39,8 +39,11 @@
  *    long poll, and acknowledged to the maker only after the holder's
  *    callback returned (attribute and entry revokes);
  *  - a holder that never polls delays a change only until its lease ends;
- *  - a released lease is not waited for.
+ *  - a released lease is not waited for;
+ *  - a lease on a file's pages is revoked by other clients' data only.
  */
+
+#include <fcntl.h>
 
 #include <atomic>
 #include <cstdio>
@@ -179,7 +182,106 @@ void StartRuntime(const fs::path &work, clio::run::test::RuntimeServer *server) 
   REQUIRE(rc == 0);
 }
 
+/** The path of the file CheckPageLeases works on. */
+constexpr char kPagesPath[] = "/pages";
+
+/**
+ * Write one block of kPagesPath and close it.
+ * @param cfs the client
+ * @param block which 4 KiB block
+ */
+void WriteBlock(clio::cte::hash_fs::Client *cfs, int block) {
+  const std::vector<char> data(4096, static_cast<char>('a' + block));
+  const int fd = cfs->OpenFd(kPagesPath, O_CREAT | O_RDWR, 0644);
+  REQUIRE(fd >= 0);
+  REQUIRE(cfs->PwriteFd(fd, data.data(), data.size(), block * 4096) == 4096);
+  REQUIRE(cfs->CloseFd(fd) == 0);
+}
+
+/** WriteBlock in a process of its own: a change by another client. */
+void WriteBlockElsewhere(const fs::path &work, int block) {
+  ctp::SystemInfo::Setenv("CLIO_HFS_LEASE_BLOCK", std::to_string(block), 1);
+  ctp::SpawnedProcess proc = ctp::SystemInfo::SpawnProcess(
+      ctp::SystemInfo::GetExecutablePath(), {"[lease_writer]"},
+      (work / "writer.log").string());
+  REQUIRE(proc.valid);
+  int rc = -1;
+  REQUIRE(ctp::SystemInfo::WaitForChild(proc, 60000, &rc));
+  REQUIRE(rc == 0);
+}
+
+/**
+ * A lease on a file's pages is revoked by other clients' changes to its data
+ * only, before they are acknowledged, and outlives the revoke.
+ * @param cfs the client
+ * @param work the test's directory
+ */
+void CheckPageLeases(clio::cte::hash_fs::Client *cfs, const fs::path &work) {
+  using clio::cte::hash_fs::kLeasePages;
+  WriteBlock(cfs, 0);
+  const clio::run::u64 id = InoOf(cfs, kPagesPath);
+  REQUIRE(id != 0);
+  std::atomic<int> drops{0};
+  auto count = [id](std::atomic<int> *n) {
+    return [id, n](const std::vector<LeaseRevoke> &revs) {
+      for (const LeaseRevoke &r : revs) {
+        if (r.kind_ == clio::cte::hash_fs::kRevokePagesOf && r.id_ == id) {
+          n->fetch_add(1);
+        }
+      }
+    };
+  };
+  LeaseHolder holder(*cfs, count(&drops));
+  holder.Start(200);
+  REQUIRE(holder.Lease(kLeasePages, {id}) != 0);
+
+  // The first lease on a file with an unknown history drops its pages once.
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  const int first = drops.load();
+  REQUIRE(first <= 1);
+
+  INFO("a client's own writes leave its pages alone");
+  WriteBlock(cfs, 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  REQUIRE(drops.load() == first);
+
+  INFO("another client's write drops them before it is acknowledged");
+  WriteBlockElsewhere(work, 2);
+  const int second = drops.load();
+  REQUIRE(second > first);
+
+  INFO("the lease outlives a revoke, and renewing it repeats none");
+  REQUIRE(holder.Lease(kLeasePages, {id}) != 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  REQUIRE(drops.load() == second);
+  WriteBlockElsewhere(work, 3);
+  REQUIRE(drops.load() > second);
+
+  INFO("a first lease does not trust pages older than another's change");
+  std::atomic<int> late_drops{0};
+  LeaseHolder late(*cfs, count(&late_drops));
+  late.Start(200);
+  REQUIRE(late.Lease(kLeasePages, {id}) != 0);
+  for (int i = 0; i < 100 && late_drops.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REQUIRE(late_drops.load() > 0);
+  late.Stop();
+  holder.Stop();
+}
+
 }  // namespace
+
+TEST_CASE("hash_fs lease helper: another client's write",
+          "[lease_writer]") {
+  const std::string block = ctp::SystemInfo::Getenv("CLIO_HFS_LEASE_BLOCK");
+  if (block.empty()) return;  // only as a child of the test below
+  REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  REQUIRE(clio::cte::hash_fs::CLIO_CFS_CLIENT_INIT());
+  auto *cfs = CLIO_HFS_CLIENT;
+  REQUIRE(cfs != nullptr);
+  WriteBlock(cfs, std::stoi(block));
+}
 
 TEST_CASE("hash_fs daemon leases: grant, revoke before ack, expiry",
           "[hash_fs][lease]") {
@@ -284,6 +386,7 @@ TEST_CASE("hash_fs daemon leases: grant, revoke before ack, expiry",
 
   holder_a.Stop();
   holder_c.Stop();
+  CheckPageLeases(cfs, work);
   server.Stop();
   fs::remove_all(work);
 }
