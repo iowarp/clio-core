@@ -34,6 +34,24 @@ export CLIO_BIND_ADDR=127.0.0.1 CLIO_SERVER_ADDR=127.0.0.1
 
 as_root() { if [[ $(id -u) -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
 
+# apt-get update, and once more for a broken index of Intel's. Since
+# 2026-12-28 their Packages file has doubled blank lines, which apt takes for
+# an empty entry ("a section with no Package: header") and then refuses every
+# list it has. apt has checked the file's signature and hash by then and left
+# it in place; only the extra blank lines are taken out here.
+update_oneapi_lists() {
+  as_root apt-get update -qq && return
+  local lists=/var/lib/apt/lists f fixed
+  fixed="$(mktemp)"
+  for f in "${lists}"/apt.repos.intel.com_oneapi_*_Packages*; do
+    [[ -e "${f}" ]] || return 1
+    /usr/lib/apt/apt-helper cat-file "${f}" | cat -s >"${fixed}"
+    as_root rm -f "${f}"
+    as_root install -m 644 "${fixed}" "${f%_Packages*}_Packages"
+  done
+  rm -f "${fixed}"
+}
+
 install_oneapi() {
   if [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx ]]; then
     return
@@ -45,7 +63,7 @@ install_oneapi() {
     | gpg --dearmor | as_root tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
   echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
     | as_root tee /etc/apt/sources.list.d/oneAPI.list >/dev/null
-  as_root apt-get update -qq
+  update_oneapi_lists
   as_root apt-get install -y -qq "${ONEAPI_PKG}"
 }
 
