@@ -206,6 +206,32 @@ int ReserveFileSpace(const std::string &file_path, clio::run::u64 from,
 }
 
 /**
+ * Make a file longer, with real disk blocks behind the new part.
+ *
+ * Changing the size or the extents of a file waits until every direct write
+ * under way to it has finished, so each call here empties the drive's queue
+ * once. Reserving sets the size as well; the size is set separately only
+ * where the filesystem cannot reserve.
+ * @param io the open file
+ * @param file_path its path
+ * @param from its length now
+ * @param to the length wanted
+ * @return 0, or the errno; the file is then back at from
+ */
+int ExtendFile(ctp::AsyncIO *io, const std::string &file_path,
+               clio::run::u64 from, clio::run::u64 to) {
+  int rc = ReserveFileSpace(file_path, from, to);
+  if (rc == 0) {
+    const int64_t size = io->GetFileSize();
+    if (size >= 0 && static_cast<clio::run::u64>(size) >= to) return 0;
+    if (io->Truncate(static_cast<size_t>(to))) return 0;
+    rc = EIO;
+  }
+  io->Truncate(static_cast<size_t>(from));
+  return rc;
+}
+
+/**
  * Flush a file's data to persistent media.
  *
  * Linux has fdatasync. macOS has none, and its fsync stops at the drive's
@@ -520,18 +546,13 @@ bool FsBdevTransport::ExtendStripeFile(const std::string &path,
     io->Close();
     return true;  // already long enough (another growth or a torn run)
   }
-  bool ok = io->Truncate(static_cast<size_t>(to));
-  if (ok) {
-    const int rrc = ReserveFileSpace(path, cur, to);
-    if (rrc != 0) {
-      HLOG(kWarning, "EnsureFileBacked: no disk space to grow {} to {} "
-           "bytes ({})", path, to, std::strerror(rrc));
-      io->Truncate(static_cast<size_t>(cur));
-      ok = false;
-    }
+  const int rc = ExtendFile(io.get(), path, cur, to);
+  if (rc != 0) {
+    HLOG(kWarning, "EnsureFileBacked: cannot grow {} to {} bytes ({})", path,
+         to, std::strerror(rc));
   }
   io->Close();
-  return ok;
+  return rc == 0;
 }
 
 void FsBdevTransport::UndoStripeGrowth(
@@ -1041,21 +1062,26 @@ bool FsBdevTransport::GrowBackingFile(clio::run::u64 backed,
     HLOG(kError, "EnsureFileBacked: failed to open {} to grow it", file_path_);
     return false;
   }
-  bool ok = io->Truncate(static_cast<size_t>(target));
-  if (ok) {
-    const int rrc = ReserveFileSpace(file_path_, backed, target);
-    if (rrc != 0) {
-      // Out of disk: undo the sparse growth so the file never claims space
-      // it does not have; the allocation fails as a full device.
-      HLOG(kWarning, "EnsureFileBacked: no disk space to grow {} to {} "
-           "bytes ({})", file_path_, target, std::strerror(rrc));
-      io->Truncate(static_cast<size_t>(backed));
-      ok = false;
-    }
+  // Out of disk: the file is left as it was, so it never claims space it does
+  // not have; the allocation fails as a full device.
+  const int rc = ExtendFile(io.get(), file_path_, backed, target);
+  if (rc != 0) {
+    HLOG(kWarning, "EnsureFileBacked: cannot grow {} to {} bytes ({})",
+         file_path_, target, std::strerror(rc));
   }
   io->Close();
   NoteMutation();
-  return ok;
+  return rc == 0;
+}
+
+clio::run::u64 FsBdevTransport::ExtraGrowthUnits(clio::run::u64 backed) const {
+  if (growth_unit_ == 0) return 0;
+  const clio::run::u64 host = HostFreeBytes();
+  if (host == ~clio::run::u64(0)) return 0;  // not known (yet)
+  const clio::run::u64 by_file = backed / 2 / growth_unit_;
+  const clio::run::u64 by_disk = host / 4 / growth_unit_;
+  // The first two units are single steps: small devices stay small.
+  return std::min({by_file > 0 ? by_file - 1 : 0, by_disk, kMaxExtraUnits});
 }
 
 bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
@@ -1073,6 +1099,7 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   clio::run::u64 target = end_offset;
   if (growth_unit_ > 0) {
     target = ((end_offset + growth_unit_ - 1) / growth_unit_) * growth_unit_;
+    target += ExtraGrowthUnits(backed) * growth_unit_;
   }
   // At most to the capacity, or as far as an extended device needs.
   const clio::run::u64 limit =
@@ -1107,6 +1134,7 @@ bool FsBdevTransport::EnsureFileBacked(clio::run::u64 end_offset) {
   grow_fail_end_ = 0;
   HLOG(kDebug, "EnsureFileBacked: grew {} from {} to {} bytes", file_path_,
        backed, target);
+  TakeHostFree(target - backed);
   file_backed_bytes_.store(target, std::memory_order_release);
   return true;
 }
@@ -1164,6 +1192,16 @@ clio::run::u64 FsBdevTransport::HostFreeBytes() const {
     cache.refreshing.store(false, std::memory_order_release);
   }
   return fallback;
+}
+
+void FsBdevTransport::TakeHostFree(clio::run::u64 bytes) {
+  HostFreeCache &cache = *host_free_cache_;
+  if (cache.sampled_ns.load(std::memory_order_acquire) == 0) return;
+  clio::run::u64 was = cache.free_bytes.load(std::memory_order_relaxed);
+  while (was != ~clio::run::u64(0) &&
+         !cache.free_bytes.compare_exchange_weak(was, was - std::min(was, bytes),
+                                                 std::memory_order_relaxed)) {
+  }
 }
 
 clio::run::u64 FsBdevTransport::GetRemainingSize() const {

@@ -90,7 +90,9 @@ compose:
   4 KiB block.</dd>
   <dt>growth_unit</dt>
   <dd>File devices only. How far the backing file grows, and reserves disk,
-  at a time. Default <code>1GB</code>.</dd>
+  at a time. Default <code>1GB</code>. Each step pauses all writes to the file
+  for a moment, so a file that keeps growing takes larger steps: about half its
+  size, at most 16 units and a quarter of the free disk.</dd>
   <dt>populate_unit</dt>
   <dd>RAM devices only. How many bytes of the shared mapping are pre-faulted
   when an allocation crosses the populated watermark. Default

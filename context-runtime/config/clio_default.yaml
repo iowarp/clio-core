@@ -549,6 +549,8 @@ compose:
     #   grows -- and reserves -- at a time. The first unit is reserved when
     #   the tier is created, so on a RAM-backed filesystem (tmpfs) each
     #   file tier costs one unit of memory up front; use e.g. "64MB" there.
+    #   A file that keeps growing takes larger steps, up to 16 units and a
+    #   quarter of the free disk: each step pauses all writes to the file.
     # Bdev pool ids are <core major + device index>.<1 + node>, so two cores
     # on one runtime never share a device; give each device its own path.
     # Of a target that survives a restart (persistence_level other than

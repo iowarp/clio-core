@@ -471,8 +471,16 @@ class FsBdevTransport : public BdevTransport {
   /** @return free bytes on the backing file's filesystem (cached; never
    *  blocks on statfs, refreshes asynchronously). */
   clio::run::u64 HostFreeBytes() const;
+  /**
+   * Take space the file just reserved off the sampled free space, which would
+   * otherwise count it twice until the next sample.
+   * @param bytes bytes reserved
+   */
+  void TakeHostFree(clio::run::u64 bytes);
   /** How long a failed grow is trusted before disk space is probed again. */
   static constexpr clio::run::u64 kGrowRetryNs = 2000000000ull;
+  /** Most growth units one step adds beyond the next (ExtraGrowthUnits). */
+  static constexpr clio::run::u64 kMaxExtraUnits = 15;
   /**
    * Extend the backing file to `target` bytes and reserve its blocks.
    * @param backed current backed size
@@ -540,6 +548,15 @@ class FsBdevTransport : public BdevTransport {
   bool InitializeWorkerIOContexts();
   void CleanupWorkerIOContexts();
   WorkerIOContext* GetWorkerIOContext(size_t worker_id);
+
+  /**
+   * Growth units to add beyond the next one. Every growth stops all writes to
+   * the file for a moment (tens of ms), so a file that keeps growing takes
+   * larger steps: about half its size, at most kMaxExtraUnits units and a
+   * quarter of what the disk has left.
+   * @param backed bytes backed now
+   */
+  clio::run::u64 ExtraGrowthUnits(clio::run::u64 backed) const;
 
   /** Extend the backing file so [0, end_offset) is inside it (growth-unit
    *  granularity, capped at capacity). Returns false if the extension fails
