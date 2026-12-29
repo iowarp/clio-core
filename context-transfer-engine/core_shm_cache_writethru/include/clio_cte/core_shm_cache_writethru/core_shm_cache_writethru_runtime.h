@@ -739,6 +739,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume NoteTagsWritten(const std::vector<TagId> &tags,
                                         bool *ok);
   /**
+   * Another node's write, sent here as the home of its blobs, was absorbed
+   * into this segment and is about to be acknowledged: have the nodes that
+   * cache those blobs drop them first. The flush that lands the bytes would
+   * only do so later, and until then the writer's own node, too, would go on
+   * serving the old ones. Nothing is sent for a blob nobody else holds.
+   * @param keys the blobs written; those with another home are skipped
+   * @param rc set to kSyncIoRc if it was 0 and a node did not confirm
+   */
+  clio::run::TaskResume DropOthersCopies(std::vector<BlobKey> keys,
+                                         clio::run::u32 *rc);
+  /**
    * After a write to one blob landed in the chain: tell the blob's home and
    * the tag's home (its cached tag metadata) at the same time, and count
    * the write locally. Equivalent to FanoutInvalidate(tag, name) followed
