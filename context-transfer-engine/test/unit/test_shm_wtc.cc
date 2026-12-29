@@ -1218,21 +1218,23 @@ TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
   }
 }
 
-TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
-          "[cte][shm_wtc][sync]") {
-  // #1821: a small file's fsync waited for everything other files had
-  // buffered before it. Here 96 one-MiB blobs of another tag are queued, in
-  // batches of one, when the sync of a small tag starts.
+/**
+ * Sync a small tag while 96 one-MiB blobs of another are queued before it, in
+ * batches of one; check that it returns before all of those landed (#1821).
+ * @param big_synced whether a sync of the big tag is under way as well
+ */
+static void SmallSyncAheadOfBig(bool big_synced) {
   constexpr int kBig = 96;
   WtcFixture fx;
-  const clio::run::PoolId pool(591, 0);
-  CreateCache(pool, "shm_wtc_own_sync", 256ull << 20, false, 0, 0,
-              clio::cte::core::kCtePoolId, 1ull << 20);
+  const clio::run::PoolId pool(big_synced ? 592 : 591, 0);
+  CreateCache(pool, big_synced ? "shm_wtc_turns" : "shm_wtc_own_sync",
+              256ull << 20, false, 0, 0, clio::cte::core::kCtePoolId,
+              1ull << 20);
   clio::cte::core::Client io(pool);
   Connect(io, pool);
   const wtc::Root *root = TestView(io.CacheKeys())->GetRoot();
-  TagId big = MakeTag(io, "wtc_own_big");
-  TagId small = MakeTag(io, "wtc_own_small");
+  TagId big = MakeTag(io, big_synced ? "wtc_turn_big" : "wtc_own_big");
+  TagId small = MakeTag(io, big_synced ? "wtc_turn_small" : "wtc_own_small");
   std::atomic<int> done{0};
   StalledDrive stall;
   PutMany(io, big, 'a', kBig, &done);
@@ -1243,13 +1245,24 @@ TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
   REQUIRE(io.PutBlob(small, "s", 0, first.size(), first.data()) == 0);
   REQUIRE(io.PutBlob(small, "s", 2048, second.size(), second.data()) == 0);
   const clio::run::u64 pushed = TestView(io.CacheKeys())->PushedNow();
+  // A big file's own sync, begun first, must not hold the small one up.
+  clio::run::Future<clio::cte::core::SyncTagTask> big_sync;
+  if (big_synced) {
+    big_sync = io.AsyncSyncTag(big, clio::run::PoolQuery::Local());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  }
+  // An fsync stores the file's size in an attribute of the tag as well.
+  auto attr = io.AsyncTagSetXattr(small, "size", "8192", 0,
+                                  clio::run::PoolQuery::Local());
   auto sync = io.AsyncSyncTag(small, clio::run::PoolQuery::Local());
   // Let the sync reach the cache before anything lands.
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   REQUIRE(stall.Resume());
   sync.Wait();
+  attr.Wait();
   const clio::run::u64 landed = root->flushed_.load();
   REQUIRE(sync->GetReturnCode() == 0);
+  REQUIRE(attr->GetReturnCode() == 0);
   std::string want = first;
   want.replace(2048, second.size(), second);
   REQUIRE(CoreRead(small, "s", 0, want.size()) == want);
@@ -1257,6 +1270,10 @@ TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
        "returned");
   REQUIRE(landed < pushed);
 
+  if (big_synced) {
+    big_sync.Wait();
+    REQUIRE(big_sync->GetReturnCode() == 0);
+  }
   // The rest lands too, and a sync of the other tag covers all of it.
   auto rest = io.AsyncSyncTag(big, clio::run::PoolQuery::Local());
   rest.Wait();
@@ -1265,6 +1282,16 @@ TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
     REQUIRE(CoreRead(big, "a" + std::to_string(i), 0, 1 << 20) ==
             Payload(1 << 20, static_cast<char>('a' + i)));
   }
+}
+
+TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
+          "[cte][shm_wtc][sync]") {
+  SmallSyncAheadOfBig(false);
+}
+
+TEST_CASE("ShmWtc - a small tag's sync takes turns with a big one's",
+          "[cte][shm_wtc][sync]") {
+  SmallSyncAheadOfBig(true);
 }
 
 TEST_CASE("ShmWtc - extent mode keeps bytes in leased RAM-bdev granules",

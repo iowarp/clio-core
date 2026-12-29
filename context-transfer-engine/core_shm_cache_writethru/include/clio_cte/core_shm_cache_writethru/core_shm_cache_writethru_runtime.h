@@ -66,7 +66,15 @@ using clio::cte::core::TagId;
 struct StagedRange {
   clio::cte::core::wtc::DirtyRange r_;
   clio::run::u64 tag_ = 0;  ///< TagKey of its tag; kNoTag if unreadable
+  clio::run::u64 seq_ = 0;  ///< its number, in staging order, from 1
 };
+/** How far one tag's ranges got. They land in the order they were staged. */
+struct TagProgress {
+  clio::run::u64 staged_ = 0;  ///< number of the last range staged
+  clio::run::u64 landed_ = 0;  ///< every range up to this number landed
+};
+/** What a barrier waits for: per tag, the last range that must land. */
+using LandTargets = std::vector<std::pair<clio::run::u64, clio::run::u64>>;
 /** StagedRange::tag_ of a slot whose tag could not be read. */
 constexpr clio::run::u64 kNoTag = ~0ull;
 
@@ -96,6 +104,8 @@ struct InflightBatch {
   /** Ranges popped for this batch but not resent (an earlier flush already
    *  carried their bytes): slot -> count, retired when this batch lands. */
   std::unordered_map<clio::run::u32, clio::run::u32> skipped_;
+  /** TagKey -> number of the tag's last range popped for this batch. */
+  std::unordered_map<clio::run::u64, clio::run::u64> tags_;
   /** Records sent by pointer into the cache (pinned until landed). */
   bool pinned_ = false;
 };
@@ -223,6 +233,15 @@ class Runtime : public clio::cte::core::CoreInterposer {
                           std::chrono::steady_clock::time_point t0) const;
   clio::run::TaskResume Invalidate(clio::run::shared_ptr<InvalidateTask> &task);
   clio::run::TaskResume HomeFlush(clio::run::shared_ptr<HomeFlushTask> &task);
+  /**
+   * What a forwarded verb waits for: its own tag's writes if it reads or
+   * changes one tag only, else everything buffered (#1821).
+   * @param method core method
+   * @param task the task
+   * @return the barrier's targets
+   */
+  LandTargets BarrierFor(clio::run::u32 method,
+                         const clio::run::shared_ptr<clio::run::Task> &task);
   /** Any other core method: drain the local log, then forward verbatim. */
   clio::run::TaskResume BarrierForward(clio::run::u32 method,
                                        clio::run::shared_ptr<clio::run::Task> task);
@@ -444,7 +463,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Pop up to one batch of log ranges and coalesce them. */
   std::vector<FlushRecord> PopAndCoalesce(
       clio::run::u64 *popped,
-      std::unordered_map<clio::run::u32, clio::run::u32> *skipped);
+      std::unordered_map<clio::run::u32, clio::run::u32> *skipped,
+      std::unordered_map<clio::run::u64, clio::run::u64> *tags);
   /** True if an earlier flush copy already carried this logged range. */
   bool Superseded(const clio::cte::core::wtc::DirtyRange &r) const;
   /** Ranges popped from the stage since Format (in flushed_ units): the
@@ -458,27 +478,33 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   void DrainToStage(bool force = false);
   /**
-   * Exact barrier target: drain, then the count staged, read under
-   * stage_mu_ so a concurrent drain's ranges are counted. All of them move
-   * to first_, so no later range can be popped before them: flushed_ counts
-   * in pop order, and FlushedThrough of the target means all of them landed.
-   * @return the target for FlushedThrough
+   * Barrier for everything: drain, then note the last range staged of every
+   * tag that has ranges not landed yet.
+   * @return what to wait for with Landed
    */
-  clio::run::u64 BarrierTarget();
+  LandTargets FullBarrier();
   /**
-   * Barrier for one tag: its staged ranges move to first_, ahead of the
-   * other tags' (#1821). They move together, so each blob keeps its order.
+   * Barrier for one tag (#1821): its staged ranges, and those staged while
+   * they wait, take turns with the other tags somebody waits for, ahead of
+   * the rest. A tag's ranges are never split, so each blob keeps its order.
    * @param tag the tag
-   * @return the target for FlushedThrough: every range of the tag published
-   *         before the call has landed then
+   * @return what to wait for with Landed
    */
-  clio::run::u64 TagBarrierTarget(const TagId &tag);
-  /** @return a tag's key in staged_by_tag_ and dead_tags_ */
+  LandTargets TagBarrier(const TagId &tag);
+  /**
+   * @param t a barrier's targets; those met are removed
+   * @return whether every range the barrier covers has landed
+   */
+  bool Landed(LandTargets *t);
+  /** @return a tag's key in open_tags_ and dead_tags_ */
   static clio::run::u64 TagKey(clio::run::u32 major, clio::run::u32 minor) {
     return (static_cast<clio::run::u64>(major) << 32) | minor;
   }
   /**
-   * Take the next range to flush: first_ before stage_ (stage_mu_ held).
+   * Take the next range to flush (stage_mu_ held). While tags are waited
+   * for, each gets kTurnBytes in turn, and every kOldestTurn-th turn goes to
+   * the oldest ranges, so that neither a big file nor a stream of syncs
+   * keeps the others waiting.
    * @param r out: the range
    * @return false when nothing is staged
    */
@@ -493,13 +519,21 @@ class Runtime : public clio::cte::core::CoreInterposer {
   bool NothingToFlush() const;
   /** Guards stage_ and the thread-queue consumer side. */
   mutable std::mutex stage_mu_;
-  /** Drained ranges in drain order, not yet popped by the flusher. */
+  /** Drained ranges in drain order, not yet popped by the flusher, of the
+   *  tags not in waited_. */
   std::deque<StagedRange> stage_;
-  /** Ranges somebody waits for: popped before stage_, in this order. Ranges
-   *  only ever join at the back, so a target holds once it is taken. */
-  std::deque<StagedRange> first_;
-  /** TagKey -> its ranges on stage_ and first_ (stage_mu_). */
-  std::unordered_map<clio::run::u64, clio::run::u64> staged_by_tag_;
+  /** Tags a barrier waits for -> all of their staged ranges. */
+  std::unordered_map<clio::run::u64, std::deque<StagedRange>> waited_;
+  std::deque<clio::run::u64> turns_;  ///< the tags of waited_, next one first
+  bool oldest_turn_ = false;          ///< this turn is stage_'s
+  clio::run::u64 turn_left_ = 0;      ///< bytes left in this turn
+  clio::run::u64 turn_no_ = 0;        ///< turns taken
+  /** Bytes a waited-for tag flushes before the next one's turn. */
+  static constexpr clio::run::u64 kTurnBytes = 1ull << 20;
+  /** Every so many turns, one is stage_'s. */
+  static constexpr clio::run::u64 kOldestTurn = 4;
+  /** TagKey -> progress of each tag with ranges not landed (stage_mu_). */
+  std::unordered_map<clio::run::u64, TagProgress> open_tags_;
   /** Ranges ever staged (stage_mu_ writes; read lock-free). */
   std::atomic<clio::run::u64> staged_total_{0};
   /** No HeldDeadSeq seen yet (the first tick only records it). */
@@ -509,7 +543,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Steady-clock ns of the last dead-thread-slot sweep. */
   clio::run::u64 slots_reaped_ns_ = 0;
   /** Deleted tags whose logged ranges are dropped, with the number of the
-   *  deletion; pruned once none of the tag's ranges is staged. */
+   *  deletion; pruned once all of the tag's ranges landed. */
   mutable std::mutex dead_mu_;
   std::unordered_map<clio::run::u64, clio::run::u64> dead_tags_;
   clio::run::u64 deletions_ = 0;  ///< numbers the marks (dead_mu_)

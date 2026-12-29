@@ -425,13 +425,13 @@ void Runtime::MarkTagsDead(const std::vector<TagId> &tags) {
   DrainToStage(/*force=*/true);  // the tags' ranges written so far
   // stage_mu_ before dead_mu_, as the flusher takes them: the other order
   // deadlocked rm -rf. A range is popped and checked for a mark under one
-  // hold of stage_mu_, so a tag with none staged needs its mark no more.
+  // hold of stage_mu_, so a tag whose ranges all landed needs its mark no more.
   std::lock_guard<std::mutex> s(stage_mu_);
   std::lock_guard<std::mutex> g(dead_mu_);
   // A tag deleted again keeps the newer mark (its older deque entry no
   // longer matches).
-  while (!dead_order_.empty() && staged_by_tag_.count(kNoTag) == 0 &&
-         staged_by_tag_.count(dead_order_.front().second) == 0) {
+  while (!dead_order_.empty() && open_tags_.count(kNoTag) == 0 &&
+         open_tags_.count(dead_order_.front().second) == 0) {
     auto it = dead_tags_.find(dead_order_.front().second);
     if (it != dead_tags_.end() && it->second == dead_order_.front().first) {
       dead_tags_.erase(it);
@@ -449,15 +449,16 @@ void Runtime::MarkTagsDead(const std::vector<TagId> &tags) {
 clio::run::TaskResume Runtime::DeleteBarrier(const std::vector<TagId> &tags) {
   CLIO_TASK_BODY_BEGIN
   if (view_.Ready()) {
+    LandTargets left;
     clio::run::u64 target = 0;
     if (view_.MdOnly() || tags.empty()) {
-      target = BarrierTarget();  // nothing of the tags' bytes is logged
+      left = FullBarrier();  // nothing of the tags' bytes is logged
     } else {
       MarkTagsDead(tags);
       // Ranges popped before the mark may be landing now; later pops skip.
       target = popped_total_.load(std::memory_order_seq_cst);
     }
-    while (!view_.FlushedThrough(target)) {
+    while (!Landed(&left) || !view_.FlushedThrough(target)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
     }
@@ -523,9 +524,9 @@ clio::run::TaskResume Runtime::LandOnly(
     return !hold.empty() && std::filesystem::exists(hold, ec);
   };
   if (view_.Ready()) {
-    const clio::run::u64 target = TagBarrierTarget(task->tag_id_);
+    LandTargets left = TagBarrier(task->tag_id_);
     const double t0 = WallMs();
-    while (held() || !view_.FlushedThrough(target)) {
+    while (held() || !Landed(&left)) {
       if (WallMs() - t0 > kLandBarrierMaxMs) {
         HLOG(kWarning, "shm cache {}: buffered writes did not land within "
              "{} ms (tag {}.{}); the truncate waiting on them fails",
@@ -555,8 +556,8 @@ clio::run::TaskResume Runtime::SyncTag(
   const clio::run::u32 hand_over =
       task->sync_flags_ & clio::cte::core::kSyncHandOver;
   if (view_.Ready()) {
-    const clio::run::u64 target = TagBarrierTarget(task->tag_id_);
-    while (!view_.FlushedThrough(target)) {
+    LandTargets left = TagBarrier(task->tag_id_);
+    while (!Landed(&left)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
     }
@@ -576,8 +577,8 @@ clio::run::TaskResume Runtime::SyncTag(
     if (hand_over != 0) NoteSyncHomes(task->tag_id_, homes);
     const char *tr = std::getenv("CLIO_WTC_TRACE");
     if (tr != nullptr && tr[0] == '1') {
-      HLOG(kInfo, "[WTC-TRACE] t={} synctag at={} tag={}.{} target={} flushed={}", WallMs(),
-           container_id_, task->tag_id_.major_, task->tag_id_.minor_, target,
+      HLOG(kInfo, "[WTC-TRACE] t={} synctag at={} tag={}.{} flushed={}", WallMs(),
+           container_id_, task->tag_id_.major_, task->tag_id_.minor_,
            view_.GetRoot()->flushed_.load());
     }
   }
@@ -613,6 +614,20 @@ clio::run::TaskResume Runtime::SyncTag(
   CLIO_TASK_BODY_END
 }
 
+LandTargets Runtime::BarrierFor(
+    clio::run::u32 method, const clio::run::shared_ptr<clio::run::Task> &task) {
+  namespace core = clio::cte::core;
+  switch (method) {
+    case core::Method::kTagXattr:
+      // A file's inode record: its size follows the bytes it covers.
+      return TagBarrier(task.template Cast<core::TagXattrTask>()->tag_id_);
+    case core::Method::kTruncateBlob:
+      return TagBarrier(task.template Cast<core::TruncateBlobTask>()->tag_id_);
+    default:
+      return FullBarrier();
+  }
+}
+
 clio::run::TaskResume Runtime::BarrierForward(
     clio::run::u32 method, clio::run::shared_ptr<clio::run::Task> task) {
   CLIO_TASK_BODY_BEGIN
@@ -629,8 +644,8 @@ clio::run::TaskResume Runtime::BarrierForward(
         task.template Cast<clio::cte::core::MultiDelTagTask>()->tags_);
     CLIO_CO_AWAIT(DeleteBarrier(tags));
   } else if (view_.Ready()) {
-    const clio::run::u64 target = BarrierTarget();
-    while (!view_.FlushedThrough(target)) {
+    LandTargets left = BarrierFor(method, task);
+    while (!Landed(&left)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
     }
@@ -678,8 +693,8 @@ clio::run::TaskResume Runtime::FetchTagAttrs(const TagId &tag,
     const clio::run::u64 seq = view_.Ready() ? view_.TagInvalSeq() : 0;
     const clio::run::u64 wseq = view_.Ready() ? view_.LocalWriteSeq() : 0;
     if (view_.Ready()) {
-      const clio::run::u64 target = TagBarrierTarget(tag);
-      while (!view_.FlushedThrough(target)) {
+      LandTargets left = TagBarrier(tag);
+      while (!Landed(&left)) {
         KickFlusher();
         CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
       }
