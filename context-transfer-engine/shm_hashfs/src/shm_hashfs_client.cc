@@ -267,10 +267,13 @@ void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
 
 clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   const clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
-  if (!h.direct_io) return h;
   std::lock_guard<std::mutex> g(fd_mu_);
   auto it = fds_.find(fd);
-  if (it != fds_.end()) it->second.direct_writes = true;
+  if (it == fds_.end()) return h;
+  // Whether the kernel's page cache is used (direct_io) doesn't matter here: a
+  // file that may be mapped keeps it (#1818), and still a write must be at the
+  // page's owner before it returns, or other nodes read old bytes (#1815).
+  if (h.direct_io || it->second.multi_writer) it->second.direct_writes = true;
   return h;
 }
 
