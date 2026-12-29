@@ -337,6 +337,13 @@ PageDropper *Dropper() {
   return d;
 }
 
+/** The dropper of finished writes' ranges (DropAgain). One of its own: a
+ *  whole file's drop waits for every page of it that a write holds locked. */
+PageDropper *RangeDropper() {
+  static PageDropper *d = new PageDropper();
+  return d;
+}
+
 /**
  * The files open on this mount, and which cached pages of closed ones are
  * still good.
@@ -1062,10 +1069,11 @@ void DropDirectWritePages(const char *, const fuse_file_info *) {}
  * back since, and nobody would drop them again (#1814). Only the write's own
  * range, or the writes of several programs would keep causing each other's.
  * @param h the handle, open through the page cache
+ * @param start_ms when Write() began (SteadyMs)
  * @param off where the kernel has the write's pages
  * @param n bytes written
  */
-void DropAgain(const Handle *h, FuseOff off, int64_t n) {
+void DropAgain(const Handle *h, int64_t start_ms, FuseOff off, int64_t n) {
 #ifdef __linux__
   // How long before Write() the kernel may have unlocked the page.
   constexpr int64_t kOnItsWayMs = 100;
@@ -1073,14 +1081,16 @@ void DropAgain(const Handle *h, FuseOff off, int64_t n) {
   // answer. Then nobody can have read it, and the drop follows the answer.
   constexpr int kWaitMs = 1;
   const int64_t dropped = h->dropped_ms.load();
-  if (dropped == 0 || t_nodeid == 0 || SteadyMs() - dropped > kOnItsWayMs) {
+  if (dropped == 0 || t_nodeid == 0 || start_ms - dropped > kOnItsWayMs) {
     return;
   }
-  Dropper()->WaitFor(Dropper()->QueueRange(fuse_get_context()->fuse, t_nodeid,
-                                           off, n),
-                     kWaitMs);
+  PageDropper *dropper = RangeDropper();
+  dropper->WaitFor(dropper->QueueRange(fuse_get_context()->fuse, t_nodeid,
+                                       off, n),
+                   kWaitMs);
 #else
   (void)h;
+  (void)start_ms;
   (void)off;
   (void)n;
 #endif
@@ -1091,11 +1101,12 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
   Handle *h = H(fi);
   errno = 0;
   // O_APPEND: the filesystem places the bytes at its own end of file.
+  const int64_t start_ms = h->direct ? 0 : SteadyMs();
   if (!h->direct) h->writes.fetch_add(1);
   const auto n = h->append ? g_fs->WriteFd(h->fd, buf, size)
                            : g_fs->PwriteFd(h->fd, buf, size, off);
   if (!h->direct) {
-    if (n > 0) DropAgain(h, off, n);
+    if (n > 0) DropAgain(h, start_ms, off, n);
     h->writes.fetch_sub(1);
   }
   if (n < 0) return Err();
