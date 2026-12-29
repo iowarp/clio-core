@@ -6563,8 +6563,9 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncKnowsFailures = 0x4;
  *  waits until every write buffered on its node before the task arrived has
  *  landed at its blob's owner, then returns. Nothing is made durable. A
  *  truncate sends it to every node before it cuts pages, so a page written
- *  before the truncate cannot land after the cut (#1662). Send it only to a
- *  pool of that module. */
+ *  before the truncate cannot land after the cut (#1662). An fsync sends it
+ *  to its own node, so its file lands ahead of others' (#1821). Send it only
+ *  to a pool of that module. */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncLandOnly = 0x8;
 /** SyncTagTask::sync_flags_: hand over, do not flush. Every module does its
  *  part of the sync, but the core flushes no drive: what was written before

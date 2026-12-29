@@ -843,6 +843,40 @@ bool Client::UnlandedNote(const clio::cte::core::TagId &tag,
   return false;
 }
 
+namespace {
+/**
+ * Asks the shared-memory cache, once per wait, to land one file's buffered
+ * writes ahead of other files' (core::kSyncLandOnly). Without it a small
+ * file's page waits behind everything buffered before it, seconds of other
+ * files' data under heavy writes (#1821). It only sets the order: the waiter
+ * still checks that its pages landed.
+ */
+class LandFirst {
+ public:
+  LandFirst(clio::cte::core::Client *cte, const clio::cte::core::TagId &tag)
+      : cte_(cte), tag_(tag) {}
+  LandFirst(const LandFirst &) = delete;
+  LandFirst &operator=(const LandFirst &) = delete;
+  /** Reaps the request: it ends once the writes it saw have landed. */
+  ~LandFirst() {
+    if (asked_) task_.Wait();
+  }
+  /** Send the request, unless this wait already did or no cache is there. */
+  void Ask() {
+    if (asked_ || !cte_->HasCache()) return;
+    asked_ = true;
+    task_ = cte_->AsyncSyncTag(tag_, clio::run::PoolQuery::Local(), -1,
+                               nullptr, clio::cte::core::kSyncLandOnly);
+  }
+
+ private:
+  clio::cte::core::Client *cte_;
+  clio::cte::core::TagId tag_;
+  bool asked_ = false;
+  clio::run::Future<clio::cte::core::SyncTagTask> task_;
+};
+}  // namespace
+
 int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
   if (tag.IsNull()) return 0;
   // The span stays noted while this barrier waits: every concurrent fsync
@@ -891,6 +925,7 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
     }
   } tr{trace, t0};
   auto t_progress = std::chrono::steady_clock::now();
+  LandFirst first(cte, tag);
   for (clio::run::u64 pg = span.first; pg <= span.last; ++pg) {
     const std::string name = PageName(pg * kFsPageSize);
     // The flusher's worker may be parked (a put wakes nothing): wake it on
@@ -906,6 +941,7 @@ int Client::WaitPagesLanded(const clio::cte::core::TagId &tag) {
       }
       if (since_kick < 0 || since_kick >= kKickEveryPolls) {
         cte->KickCacheFlusher();
+        if (since_kick >= kKickEveryPolls) first.Ask();  // waited ~1 ms
         since_kick = 0;
       }
       ++since_kick;
