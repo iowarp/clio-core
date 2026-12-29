@@ -27,7 +27,7 @@ OUT="${BUILD_OUT:-$W/build-spike}"
 COROC="${COROC:-$W/build-coroc/clio-coroc}"
 
 test -f "$SRC" || { echo "no source: $SRC" >&2; exit 1; }
-test -x "$COROC" || { echo "build the transpiler first: tools/coroc/build.sh" >&2; exit 1; }
+test -x "$COROC" || { echo "build the transpiler first: context-runtime/coroc/scripts/build.sh" >&2; exit 1; }
 mkdir -p "$OUT"
 
 INCS=(-I"$W/$BD"

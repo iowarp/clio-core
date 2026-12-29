@@ -6,7 +6,7 @@
 # best installed via spack — instructions at the bottom.
 #
 # Usage:
-#   ./install_qtable_deps.sh [venv_path]
+#   scripts/install_qtable_deps.sh [venv_path]
 # defaults to $HOME/venv (matches the existing IOWarp setup on ares).
 
 set -euo pipefail
