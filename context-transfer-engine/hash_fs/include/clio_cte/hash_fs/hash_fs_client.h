@@ -1254,13 +1254,15 @@ class Client : public clio::cte::core::Client,
    *        enters it and transit can only make it later
    * @param dropped out (optional): appended SyncTagTask::dropped_ids_
    * @param open out (optional): SyncTagTask::verdict_open_
+   * @param flags more sync flags (core::kSyncHandOver)
    * @return 0, -ENOSPC when no persistent tier had room, or -EIO
    */
   static int SyncTagDurable(const clio::cte::core::TagId &tag,
                             bool *lost_node = nullptr,
                             clio::run::u64 *liveness_change_ns = nullptr,
                             std::vector<clio::run::u64> *dropped = nullptr,
-                            bool *open = nullptr);
+                            bool *open = nullptr,
+                            clio::run::u32 flags = 0);
 
   /**
    * fsync(2)'s size step: whoever serves the inode stores its record, with
@@ -1277,6 +1279,15 @@ class Client : public clio::cte::core::Client,
    * @return the tag, or null when the path does not resolve
    */
   clio::cte::core::TagId TagOfPath(const std::string &path, bool want_dir);
+
+  /**
+   * Take a tag's buffered writes down to the cores on every node, flushing no
+   * drive (core::kSyncHandOver): the next SyncTag of any tag that reaches
+   * every node commits them.
+   * @param tag the tag; null does nothing
+   * @return 0, or a negative errno if one of its writes failed or was dropped
+   */
+  int HandOverTag(const clio::cte::core::TagId &tag);
 
   /**
    * fsync(2)'s durability step: the file's blobs (pages and inode record),
