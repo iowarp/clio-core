@@ -110,20 +110,6 @@ struct Options {
   std::function<void(Step)> on_step;
 };
 
-/**
- * Whether a write-back nobody asked for has to wait: its flush of the drives
- * costs a drive that takes a stream of data up to a second of writes. It
- * waits for a quiet moment, at most Options::writeback_rest_ms.
- * @param streamed bytes of file data written since the last look, at least
- *                 Options::flush_ms ago
- * @param since_ms time since the last write-back began
- * @param opt the mount options
- */
-inline bool WriteBackWaits(u64 streamed, u64 since_ms, const Options &opt) {
-  constexpr u64 kStream = 8u << 20;  // 80 MB/s with the default flush_ms
-  return streamed >= kStream && since_ms < opt.writeback_rest_ms;
-}
-
 /** One readdir result. */
 struct DirItem {
   std::string name;
@@ -975,7 +961,6 @@ class Fs {
   bool cached_only_ = false;
 
   // file data durability (one shared data tag)
-  std::atomic<u64> data_written_{0};  ///< bytes of file data written
   /** Data puts/deletes completed (bumped after each returns). */
   std::atomic<u64> data_ops_{0};
   /** data_ops_ when the last successful data sync started. */

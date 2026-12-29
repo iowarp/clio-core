@@ -1157,15 +1157,8 @@ void Fs::JournalLoop() {
 void Fs::WriteBackLoop() {
   auto last_wb = std::chrono::steady_clock::now();
   auto due = last_wb;
-  u64 seen = data_written_.load();
   while (WaitPeriod(&sync_asked_)) {
     const auto now = std::chrono::steady_clock::now();
-    const u64 written = data_written_.load();
-    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - last_wb).count();
-    const bool waits =
-        WriteBackWaits(written - seen, static_cast<u64>(since), opt_);
-    seen = written;
     if (sync_asked_.load() && cached_bytes_.load() <= opt_.cache_bytes) {
       // Asked for each time a quarter of the space was used: with plenty left
       // a new count will do, and a large write is spared a flush.
@@ -1173,8 +1166,8 @@ void Fs::WriteBackLoop() {
       if (CountRoom()) sync_asked_ = false;
     }
     if (cached_bytes_.load() > opt_.cache_bytes || sync_asked_.load() ||
-        (now >= due && since >= static_cast<std::int64_t>(opt_.writeback_ms) &&
-         !waits)) {
+        (now >= due &&
+         now - last_wb >= std::chrono::milliseconds(opt_.writeback_ms))) {
       // Space or memory is wanted now: do not leave the end to the next one.
       // With plenty of space left, a new count is all that is wanted, and
       // that takes stored items only: two flushes fewer, and a large write

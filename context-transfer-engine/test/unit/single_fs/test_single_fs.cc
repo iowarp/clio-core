@@ -2516,17 +2516,6 @@ TEST_CASE("single_fs: a count of the free space without a full write-back "
   ctp::SystemInfo::Unsetenv("CLIO_TEST_ROOMY_BYTES");
 }
 
-TEST_CASE("single_fs: a write-back waits for a stream of data, not forever",
-          "[single_fs]") {
-  const sfs::Options o;
-  const u64 stream = 64u << 20;
-  REQUIRE(sfs::WriteBackWaits(stream, o.writeback_ms, o));
-  REQUIRE(sfs::WriteBackWaits(stream, o.writeback_rest_ms - 1, o));
-  REQUIRE_FALSE(sfs::WriteBackWaits(stream, o.writeback_rest_ms, o));
-  REQUIRE_FALSE(sfs::WriteBackWaits(0, o.writeback_ms, o));
-  REQUIRE_FALSE(sfs::WriteBackWaits(4096, o.writeback_ms, o));
-}
-
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
   RunPhases({"span_work", "span_verify"});
