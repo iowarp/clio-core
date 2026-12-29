@@ -235,6 +235,43 @@ def t_writers_share_a_page(ctx):
                          f'writes [writer, record, write, found]: {bad[:6]}')
 
 
+@test('xnode_mapped_writers', 'dist', min_nodes=2)
+def t_mapped_writers(ctx):
+  """Every node stores into its own pages of one file through a shared mapping
+  and msyncs, while the others' stores keep dropping its cached pages. No
+  synced store may be lost.
+
+  Stores of two nodes into the same page are only noted: the kernel writes
+  whole pages back, so the later one takes the page, as on any filesystem
+  without a page lock across nodes."""
+  n, secs = len(ctx.hosts), 30
+  for by_page in (True, False):
+    p, pages = ctx.p(f'map{int(by_page)}'), 4 * n if by_page else 2
+    ctx.ok(0, 'write_file', path=p, size=pages * 4096, seed=1)
+    out = {}
+
+    def store(i):
+      out[i] = ctx.ok(i, 'share_mapped', path=p, who=i, n=n, secs=secs,
+                      pages=pages, by_page=by_page, timeout=secs + 60)
+    ctx.each(store)
+    last = [[i, rec, gen] for i in out for rec, gen in out[i]['last']]
+    bad = {i: ctx.ok(i, 'check_shared_page', path=p, last=last)
+           for i in range(n)}
+    ctx.note(f'{"own pages" if by_page else "same pages"}: stores '
+             f'{[out[i]["writes"] for i in range(n)]}, read back old for a '
+             f'moment {[out[i]["n_old"] for i in range(n)]}, last stores '
+             f'missing {[len(bad[i]) for i in range(n)]} of {len(last)}')
+    if not by_page:
+      continue
+    for i in range(n):
+      ctx.check(not out[i]['reader_errors'], f'readers failed on node{i}')
+      ctx.check(not out[i]['stuck'], f'synced stores stayed invisible to '
+                                     f'their own node{i}: {out[i]["stuck"]}')
+      ctx.check(not bad[i], f'node{i} misses {len(bad[i])} of {len(last)} last '
+                            f'stores [writer, record, store, found]: '
+                            f'{bad[i][:6]}')
+
+
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
 def t_unlink_rename(ctx):
   """unlink / rename / mkdir / rmdir on node A are seen on node B."""

@@ -1816,7 +1816,13 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
     return h;
   }
   if (of.multi_writer) {
-    h.direct_io = true;
+    // Linux before 6.6 refuses a shared mapping of a file opened past the
+    // page cache (ENODEV), and a program that maps one to store into it opens
+    // it for both. An append must not go through the cache: the kernel would
+    // put it at the end of file it knows, which another node may have moved.
+    const bool may_map = (of.flags & O_ACCMODE) == O_RDWR &&
+                         (of.flags & O_APPEND) == 0;
+    h.direct_io = !may_map || clio::cte::fs::ProcessSpansNodes(pid);
     return h;
   }
   // The ranks on the node that created a shared file open it before any

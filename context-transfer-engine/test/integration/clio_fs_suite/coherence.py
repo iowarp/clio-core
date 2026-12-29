@@ -533,6 +533,48 @@ def share_page(path, who, n, secs, pages=2, readers=2, seed=0):
           'stuck': stuck, 'reader_errors': len(errs)}
 
 
+def share_mapped(path, who, n, secs, pages, by_page=True, readers=2, seed=0):
+  """Store this node's records of a file through a shared mapping, msync each,
+  and read it back by pread and through the mapping, while n - 1 other nodes
+  do the same and `readers` processes keep the pages in this node's cache.
+
+  @param by_page this node has every n-th page to itself; False: every n-th
+                 record, so that nodes store into the same pages
+  @return as share_page
+  """
+  slots = PAGE // SLOT
+  mine = [r for r in range(pages * slots)
+          if (r // slots if by_page else r) % n == who]
+  rng = random.Random(seed * 1000 + who)
+  fd = os.open(path, os.O_RDWR)
+  mm = mmap.mmap(fd, pages * PAGE)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  last, stuck, n_old, gen = {}, [], 0, 0
+
+  def seen(at):
+    return os.pread(fd, SLOT, at), mm[at:at + SLOT]
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    rec = rng.choice(mine)
+    at, want = rec * SLOT, _slot_bytes(who, gen)
+    mm[at:at + SLOT] = want
+    mm.flush(at // PAGE * PAGE, PAGE)
+    last[rec] = gen
+    if seen(at) == (want, want):
+      continue
+    n_old += 1
+    time.sleep(0.2)
+    got = seen(at)
+    if got != (want, want):
+      stuck.append([rec, gen, got[0][:8].hex(), got[1][:8].hex()])
+  mm.close()
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'last': sorted(last.items()), 'n_old': n_old,
+          'stuck': stuck, 'reader_errors': len(errs)}
+
+
 def check_shared_page(path, last):
   """Compare records with their last writes.
 

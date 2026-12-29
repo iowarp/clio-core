@@ -1443,6 +1443,10 @@ print(json.dumps({'bad': bad}))
   def op_share_page(self, path, who, n, secs, seed=0):
     return coherence.share_page(path, who, n, secs, seed=seed)
 
+  def op_share_mapped(self, path, who, n, secs, pages, by_page=True, seed=0):
+    return coherence.share_mapped(path, who, n, secs, pages, by_page,
+                                  seed=seed)
+
   def op_check_shared_page(self, path, last):
     return coherence.check_shared_page(path, last)
 
