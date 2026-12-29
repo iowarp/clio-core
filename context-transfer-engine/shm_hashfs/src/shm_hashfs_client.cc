@@ -252,7 +252,7 @@ int Client::StatPathInfo(const std::string &path,
   return 0;
 }
 
-void Client::MountStarted(std::function<void()> drop_pages) {
+void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
   hfs::Client::MountStarted(std::move(drop_pages));
   clio::cte::core::Client::PrefaultCaches();
 }

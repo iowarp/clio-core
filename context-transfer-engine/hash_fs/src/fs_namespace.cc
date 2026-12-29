@@ -174,6 +174,9 @@ void Runtime::EncodeAttr(FsEnc &e, const FsAttr &a) {
   e.Str(a.parent_key_);
   e.U32(a.volume_flags_);
   e.U32(a.has_xattr_);
+  e.U64(a.mark_.writer_);
+  e.U64(a.mark_.last_);
+  e.U64(a.mark_.other_);
 }
 
 bool Runtime::DecodeAttr(FsDec &d, FsAttr *a) {
@@ -181,7 +184,9 @@ bool Runtime::DecodeAttr(FsDec &d, FsAttr *a) {
          d.U32(&a->nlink_) && d.U32(&a->mode_) && d.U32(&a->uid_) &&
          d.U32(&a->gid_) && d.U64(&a->atime_) && d.U64(&a->mtime_) &&
          d.U64(&a->ctime_) && d.U64(&a->parent_) && d.Str(&a->parent_key_) &&
-         d.U32(&a->volume_flags_) && d.U32(&a->has_xattr_);
+         d.U32(&a->volume_flags_) && d.U32(&a->has_xattr_) &&
+         d.U64(&a->mark_.writer_) && d.U64(&a->mark_.last_) &&
+         d.U64(&a->mark_.other_);
 }
 
 // ===========================================================================
@@ -626,6 +631,10 @@ void Runtime::InodeAttrLocked(const InodeState &fi, FsAttr *attr) {
   attr->parent_key_ = fi.parent_key_;
   attr->volume_flags_ = fi.volume_flags_;
   attr->has_xattr_ = fi.has_xattr_ ? 1u : 0u;
+  if (!dir) {
+    fi.mark_.Init(mark_floor_.load());
+    attr->mark_ = fi.mark_;
+  }
 }
 
 int Runtime::InodeOpenLocal(const FsReq &req, FsResp &resp) {
@@ -1116,6 +1125,7 @@ clio::run::TaskResume Runtime::TruncateHeld(std::shared_ptr<InodeState> fi,
     const clio::run::u64 now = NowNs();
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
+    NoteDataLocked(fi.get(), clio::run::GetCurrentTask()->task_id_);
     LogInode(*fi);
     InodeAttrLocked(*fi, &resp.attr_);
   }

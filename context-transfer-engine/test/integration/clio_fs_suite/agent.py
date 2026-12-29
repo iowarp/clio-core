@@ -1430,9 +1430,9 @@ print(json.dumps({'bad': bad}))
     return coherence.grow_writers(path, writers, chunk, nchunks, seed,
                                   pattern, procs)
 
-  def op_hole_model(self, dirpath, procs, rounds, seed):
+  def op_hole_model(self, dirpath, procs, rounds, seed, **kw):
     import hole_model
-    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed)
+    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed, **kw)
 
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""

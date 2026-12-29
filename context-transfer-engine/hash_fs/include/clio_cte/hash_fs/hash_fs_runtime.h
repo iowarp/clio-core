@@ -50,6 +50,7 @@
 #include <vector>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/generic_fs/data_mark.h>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/read_runs.h>
@@ -302,6 +303,7 @@ class Runtime : public clio::run::Container {
     std::string parent_key_;                 ///< directories: Inode::parent_key_
     clio::run::u32 volume_flags_ = 0;        ///< root: Inode::volume_flags_
     clio::run::u32 has_xattr_ = 1;           ///< 0: the inode has no xattrs
+    clio::cte::fs::DataMark mark_;           ///< files: who changed the data
   };
 
   /**
@@ -600,7 +602,13 @@ class Runtime : public clio::run::Container {
      *  them before it sets the size (the check and the raise are one step
      *  as far as a truncate can tell). */
     clio::run::u32 advancing_ = 0;
+    /** Who changed the file's data (NoteDataLocked). Not persisted: a load
+     *  starts it at mark_floor_, which reads as a change by others. */
+    mutable clio::cte::fs::DataMark mark_;
   };
+  /** Start of the DataMarks of inodes loaded from now on: no earlier than
+   *  any change made here to an inode since evicted. */
+  std::atomic<clio::run::u64> mark_floor_{clio::cte::core::GetWallTimeNs()};
   std::mutex meta_mu_;  ///< guards handles_, inodes_ and InodeState fields
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> handles_;
   std::unordered_map<clio::run::u64, std::shared_ptr<InodeState>> inodes_;
@@ -2786,6 +2794,14 @@ class Runtime : public clio::run::Container {
    * @param fi the file, under meta_mu_
    */
   void StampSizePush(const AdvanceSizeTask &task, InodeState *fi);
+  /**
+   * The data of a file homed here changed: record by whom, and have the
+   * other mounts of this node that hold pages of it drop them. The pages'
+   * new bytes must have landed.
+   * @param fi the file, under meta_mu_
+   * @param by the request that changed it
+   */
+  void NoteDataLocked(InodeState *fi, const clio::run::TaskId &by);
   /** Open inode: allocate a handle (O_TRUNC is applied by the caller). */
   int InodeOpenLocal(const FsReq &req, FsResp &resp);
   /**
@@ -4495,10 +4511,42 @@ class Runtime : public clio::run::Container {
    */
   void RevokeNameLeaseLocked(clio::run::u64 dir, const std::string &key,
                              clio::run::u64 now);
+  /**
+   * Tell the daemons holding pages of a file whose data somebody else changed
+   * since they read them.
+   * @param id the file's packed id
+   * @param mark its mark as this container knows it
+   */
+  void CheckPageWatch(clio::run::u64 id, const clio::cte::fs::DataMark &mark);
+  /**
+   * Grant or extend a daemon's kLeasePages, and check them against the files'
+   * homes: a change that did not reach this container is found here.
+   * @param daemon the daemon
+   * @param client the daemon as DataMark names it
+   * @param ids the files
+   * @param seen ForeignTo(client) of the one file just opened; ~0: a renewal
+   */
+  clio::run::TaskResume WatchPages(clio::run::u64 daemon,
+                                   clio::run::u64 client,
+                                   std::vector<clio::run::u64> ids,
+                                   clio::run::u64 seen);
+  /** Drop kLeasePages that ran out (lease_mu_ held). */
+  void PrunePageWatchLocked(clio::run::u64 now);
   std::mutex lease_mu_;  ///< guards the members below (a leaf lock)
   std::unordered_map<clio::run::u64, DaemonLeases> daemons_;
   std::unordered_map<clio::run::u64, LeaseHolders> attr_leases_;   ///< by id
   std::unordered_map<clio::run::u64, LeaseHolders> entry_leases_;  ///< by dir
+  /** One daemon's kLeasePages on a file. */
+  struct PageWatch {
+    clio::run::u64 client_ = 0;  ///< the daemon as DataMark names it
+    clio::run::u64 until_ = 0;   ///< lease end (steady ms)
+    clio::run::u64 seen_ = 0;    ///< ForeignTo(client_) its pages reflect
+  };
+  /** kLeasePages holders: file -> daemon -> watch. */
+  std::unordered_map<clio::run::u64,
+                     std::unordered_map<clio::run::u64, PageWatch>>
+      page_watch_;
+  std::atomic<bool> page_watch_live_{false};  ///< page_watch_ was ever used
   /** kLeaseName holders: dir -> canonical name -> holders. */
   std::unordered_map<clio::run::u64,
                      std::unordered_map<std::string, LeaseHolders>>

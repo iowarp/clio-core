@@ -155,7 +155,12 @@ enum class SingleFsOp : clio::run::u32 {
   kFlush,          ///< as kFsync
   kResolve,        ///< name_ (a path from the root) -> attr
   kOpenPath,       ///< name_ (a path from the root), flags_ (open flags),
-                   ///< mode_, uid_, gid_ -> attr, lost_seen_, mount_
+                   ///< mode_, uid_, gid_ -> attr, lost_seen_, mount_,
+                   ///< foreign_
+  kWatch,          ///< off_ (last stamp seen; 0: the first call), n_ (ms to
+                   ///< wait) -> result_ (last stamp), data_ (ids of files
+                   ///< whose data others changed since, 8 bytes each; the
+                   ///< id 0: any file)
 };
 
 /** Attributes as single_fs reports them (single_fs::Attr on the wire). */
@@ -248,13 +253,16 @@ struct OpTask : public clio::run::Task {
   OUT clio::run::u64 mount_;
   OUT clio::run::i64 result_;
   OUT clio::run::u32 created_;
+  /** An open: DataMark::ForeignTo the caller. */
+  OUT clio::run::u64 foreign_;
 
   OpTask()
       : clio::run::Task(), op_(0), ino_(0), parent_(0), parent2_(0), off_(0),
         n_(0), type_(0), mode_(0), uid_(0), gid_(0), flags_(0),
         name_(CTP_MALLOC), name2_(CTP_MALLOC), data_(CTP_MALLOC),
         bulk_(ctp::ipc::ShmPtr<>::GetNull()), bulk_n_(0),
-        lost_seen_(0), mount_(0), result_(0), created_(0) {}
+        lost_seen_(0), mount_(0), result_(0), created_(0),
+        foreign_(0) {}
 
   explicit OpTask(const clio::run::TaskId &task_id,
                   const clio::run::PoolId &pool_id,
@@ -264,7 +272,8 @@ struct OpTask : public clio::run::Task {
         parent2_(0), off_(0), n_(0), type_(0), mode_(0), uid_(0), gid_(0),
         flags_(0), name_(CTP_MALLOC), name2_(CTP_MALLOC), data_(CTP_MALLOC),
         bulk_(ctp::ipc::ShmPtr<>::GetNull()), bulk_n_(0),
-        lost_seen_(0), mount_(0), result_(0), created_(0) {}
+        lost_seen_(0), mount_(0), result_(0), created_(0),
+        foreign_(0) {}
 
   /** Frees bulk_ if it is this task's own: the client's staging buffer, or
    *  the copy a receiver made of bytes that came over a socket. */
@@ -288,6 +297,7 @@ struct OpTask : public clio::run::Task {
     bulk_ = o->bulk_; bulk_n_ = o->bulk_n_;
     attr_ = o->attr_; lost_seen_ = o->lost_seen_; mount_ = o->mount_;
     result_ = o->result_; created_ = o->created_;
+    foreign_ = o->foreign_;
   }
 
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
@@ -295,6 +305,7 @@ struct OpTask : public clio::run::Task {
     auto o = other_base.template Cast<OpTask>();
     data_ = o->data_; attr_ = o->attr_; result_ = o->result_;
     created_ = o->created_; lost_seen_ = o->lost_seen_; mount_ = o->mount_;
+    foreign_ = o->foreign_;
   }
 
   template <typename Ar> void SerializeIn(Ar &ar) {
@@ -307,7 +318,7 @@ struct OpTask : public clio::run::Task {
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
-    ar(data_, attr_, lost_seen_, mount_, result_, created_);
+    ar(data_, attr_, lost_seen_, mount_, result_, created_, foreign_);
     // bulk_ itself stays out: each side has its own buffer.
     if (bulk_n_ != 0 && !BulkIsInput()) ar.bulk(bulk_, bulk_n_, BULK_XFER);
   }

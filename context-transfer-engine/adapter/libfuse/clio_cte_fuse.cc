@@ -158,6 +158,10 @@ int Err(const std::source_location where = std::source_location::current()) {
   return -e;
 }
 
+/** Whether this mount alone decides when the kernel drops cached pages (see
+ *  OpenPaths); set once in Init. */
+bool g_own_pages = false;
+
 /** Per-open state kept in fuse_file_info::fh. */
 struct Handle {
   int fd = -1;
@@ -269,16 +273,79 @@ PageDropper *Dropper() {
   return d;
 }
 
-/** The paths files are open under, one entry per handle. */
+/**
+ * The files open on this mount, and which cached pages of closed ones are
+ * still good.
+ *
+ * The kernel is told to drop a file's pages by nobody but this mount, and
+ * only when another client changed the file (DropFile) or a first open finds
+ * that one may have (Opened). Left to itself it drops them whenever it sees
+ * a new mtime, or at every open, and that can hit a page whose write has not
+ * reached this process yet: Linux unlocks such a page before it sends the
+ * write. The next reader then brings the old bytes back into the cache, and
+ * a store through a shared mapping writes them over the new ones (#1814).
+ */
 class OpenPaths {
  public:
-  void Add(const Handle *h, const char *path) {
-    std::lock_guard<std::mutex> g(mu_);
-    paths_[h] = path;
+  /**
+   * Note an open, before it is answered, and settle its cached pages.
+   * @param f the mount
+   * @param h the handle (h->direct is set)
+   * @param path the path it was opened by
+   * @param hints what the filesystem said of the file
+   * @param keep_closed pages may be kept from one open to the next
+   * @return whether the kernel must keep the pages it has; false: it must
+   *         drop them itself
+   */
+  bool Opened(struct fuse *f, const Handle *h, const char *path,
+              const clio::cte::fs::FsOpenHints &hints, bool keep_closed) {
+    // One at a time: a second open must not be answered, and its writes not
+    // begin, before the first one's drop is done.
+    std::lock_guard<std::mutex> turn(open_mu_);
+    bool drop = false;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      Entry e{path, hints.file_id, hints.foreign};
+      if (h->direct) {
+        closed_.erase(e.path);  // its writes pass the pages by
+      } else if (const Entry *open = FindCached(e.path, e.id)) {
+        e.foreign = open->foreign;
+      } else {
+        const auto it = closed_.find(e.path);
+        drop = !keep_closed || e.id == 0 || it == closed_.end() ||
+               it->second.id != e.id || it->second.foreign != e.foreign;
+      }
+      paths_[h] = e;
+    }
+    if (!g_own_pages || h->direct || hints.file_id == 0) return false;
+#ifdef __linux__
+    // Nobody has the file open here, so no page of it is locked for a
+    // request this process has yet to answer.
+    if (drop) fuse_invalidate_path(f, path);
+#else
+    (void)f;
+    (void)drop;
+#endif
+    return true;
   }
   void Remove(const Handle *h) {
     std::lock_guard<std::mutex> g(mu_);
-    paths_.erase(h);
+    const auto it = paths_.find(h);
+    if (it == paths_.end()) return;
+    const Entry e = it->second;
+    paths_.erase(it);
+    if (h->direct || e.id == 0 || FindCached(e.path, e.id) != nullptr) return;
+    constexpr size_t kMaxClosed = 1u << 16;
+    if (closed_.size() >= kMaxClosed) closed_.clear();
+    closed_[e.path] = e;
+  }
+  /** Whether a path is open through the page cache. */
+  bool IsCached(const std::string &path) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto &kv : paths_) {
+      if (!kv.first->direct && kv.second.path == path) return true;
+    }
+    return false;
   }
   /**
    * Whether the file of a handle is also open through the page cache.
@@ -290,8 +357,8 @@ class OpenPaths {
     const auto me = paths_.find(h);
     if (me == paths_.end()) return false;
     for (const auto &kv : paths_) {
-      if (kv.first->direct || kv.second != me->second) continue;
-      *path = me->second;
+      if (kv.first->direct || kv.second.path != me->second.path) continue;
+      *path = me->second.path;
       return true;
     }
     return false;
@@ -301,26 +368,69 @@ class OpenPaths {
   void Renamed(const std::string &from, const std::string &to) {
     std::lock_guard<std::mutex> g(mu_);
     for (auto &kv : paths_) {
-      std::string &p = kv.second;
-      if (p.compare(0, from.size(), from) == 0 &&
-          (p.size() == from.size() || p[from.size()] == '/')) {
-        p = to + p.substr(from.size());
-      }
+      std::string &p = kv.second.path;
+      if (Under(p, from)) p = to + p.substr(from.size());
+    }
+    for (auto it = closed_.begin(); it != closed_.end();) {
+      const bool moved = Under(it->first, from) || Under(it->first, to);
+      it = moved ? closed_.erase(it) : std::next(it);
     }
   }
-  /** Have the kernel drop the cached pages of every open file. */
-  void DropPages(struct fuse *f) {
+  /**
+   * Somebody else changed a file: have the kernel drop its cached pages, and
+   * wait (bounded) until it did.
+   * @param f the mount
+   * @param id FsOpenHints::file_id; 0: every file
+   */
+  void DropFile(struct fuse *f, uint64_t id) {
     std::set<std::string> all;
     {
       std::lock_guard<std::mutex> g(mu_);
-      for (const auto &kv : paths_) all.insert(kv.second);
+      for (const auto &kv : paths_) {
+        if (kv.first->direct || (id != 0 && kv.second.id != id)) continue;
+        all.insert(kv.second.path);
+      }
+      for (auto it = closed_.begin(); it != closed_.end();) {
+        it = id == 0 || it->second.id == id ? closed_.erase(it)
+                                            : std::next(it);
+      }
     }
-    for (const std::string &p : all) Dropper()->DropAndWait(f, p, 0);
+    // Bounded: the kernel holds a page locked while a write of part of it
+    // waits for this process.
+    constexpr int kDropWaitMs = 50;
+    size_t left = all.size();
+    for (const std::string &p : all) {
+      Dropper()->DropAndWait(f, p, --left == 0 ? kDropWaitMs : 0);
+    }
   }
 
  private:
-  std::mutex mu_;
-  std::unordered_map<const Handle *, std::string> paths_;
+  /** A file's name, and what its cached pages reflect. */
+  struct Entry {
+    std::string path;
+    uint64_t id = 0;       ///< FsOpenHints::file_id
+    uint64_t foreign = 0;  ///< FsOpenHints::foreign when its pages were new
+  };
+  /** Whether `p` is `dir` or lies below it. */
+  static bool Under(const std::string &p, const std::string &dir) {
+    return p.compare(0, dir.size(), dir) == 0 &&
+           (p.size() == dir.size() || p[dir.size()] == '/');
+  }
+  /** An open of file `id` at `path` through the page cache (mu_ held). */
+  const Entry *FindCached(const std::string &path, uint64_t id) const {
+    if (id == 0) return nullptr;
+    for (const auto &kv : paths_) {
+      if (!kv.first->direct && kv.second.id == id && kv.second.path == path) {
+        return &kv.second;
+      }
+    }
+    return nullptr;
+  }
+  std::mutex open_mu_;  ///< taken before mu_, by opens only
+  std::mutex mu_;       ///< guards the maps
+  std::unordered_map<const Handle *, Entry> paths_;
+  /** By path: files closed since, whose pages the kernel may still hold. */
+  std::unordered_map<std::string, Entry> closed_;
 };
 OpenPaths g_open_paths;
 
@@ -378,7 +488,8 @@ class LinkedNames {
       epoch_.fetch_add(1);
       for (auto &n : names_[me->second]) {
         if (!n.second || n.first == path) continue;
-        n.second = false;
+        // An open file is read again without being looked up.
+        n.second = g_open_paths.IsCached(n.first);
         others.push_back(n.first);
       }
     }
@@ -387,6 +498,13 @@ class LinkedNames {
       Dropper()->DropAndWait(f, others[i],
                              i + 1 == others.size() ? kDropWaitMs : 0);
     }
+  }
+  /** A name is being opened: the kernel may cache pages under it. */
+  void Opened(const char *path) {
+    if (count_.load() == 0) return;
+    std::lock_guard<std::mutex> g(mu_);
+    const auto it = ino_of_.find(path);
+    if (it != ino_of_.end()) names_[it->second][path] = true;
   }
   /** A name is gone (after Changed). */
   void Removed(const char *path) {
@@ -457,6 +575,10 @@ int Changed(const char *path, int rc,
 
 /** Whether the kernel writeback cache is on (set once in Init). */
 bool g_writeback = false;
+
+/** Whether a file's pages are kept from its close to its next open, while
+ *  nobody else changed it (set once in Init). */
+bool g_keep_pages = false;
 
 /** Env override of a hint: a number of seconds, or the hint when unset. */
 double EnvSeconds(const char *name, double hint) {
@@ -538,6 +660,27 @@ void TrackRequests(fuse_conn_info *) {}
 bool AnsweringGetattr() { return false; }
 #endif
 
+/**
+ * Stop the kernel from dropping cached pages by itself (see OpenPaths), if it
+ * can be told to (Linux 5.2). CLIO_FUSE_AUTO_INVAL=1 leaves it as it was.
+ * @param conn the connection being set up
+ * @return whether it was done
+ */
+bool OwnPages(fuse_conn_info *conn) {
+#if defined(__linux__) && defined(FUSE_CAP_EXPLICIT_INVAL_DATA)
+  if (EnvFlag("CLIO_FUSE_AUTO_INVAL", false) ||
+      (conn->capable & FUSE_CAP_EXPLICIT_INVAL_DATA) == 0) {
+    return false;
+  }
+  conn->want &= ~FUSE_CAP_AUTO_INVAL_DATA;
+  conn->want |= FUSE_CAP_EXPLICIT_INVAL_DATA;
+  return true;
+#else
+  (void)conn;
+  return false;
+#endif
+}
+
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   TrackRequests(conn);
   // Connect after daemonizing: the runtime client's threads must live in
@@ -563,7 +706,8 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   // changes its files. CLIO_FUSE_* variables override it (benchmarks, or a
   // user who knows the workload).
   struct fuse *const mount = fuse_get_context()->fuse;
-  g_fs->MountStarted([mount] { g_open_paths.DropPages(mount); });
+  g_fs->MountStarted(
+      [mount](uint64_t id) { g_open_paths.DropFile(mount, id); });
   const clio::cte::fs::FsCacheHints h = g_fs->CacheHints();
   cfg->use_ino = 1;
   // Attributes only where a change through one hard link can expire those
@@ -575,8 +719,10 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
   cfg->negative_timeout =
       EnvSeconds("CLIO_FUSE_NEGATIVE_TIMEOUT", h.negative_timeout_s);
   cfg->kernel_cache = 0;
-  // Pages survive an open only while size and mtime are unchanged.
-  cfg->auto_cache = EnvFlag("CLIO_FUSE_KEEP_PAGES", h.keep_pages) ? 1 : 0;
+  g_keep_pages = EnvFlag("CLIO_FUSE_KEEP_PAGES", h.keep_pages);
+  g_own_pages = OwnPages(conn);
+  // Without that, pages survive an open while size and mtime are unchanged.
+  cfg->auto_cache = g_keep_pages && !g_own_pages ? 1 : 0;
   conn->max_write = 1u << 20;
   conn->max_readahead = 1u << 20;
 #ifdef FUSE_CAP_WRITEBACK_CACHE
@@ -588,10 +734,12 @@ void *Init(fuse_conn_info *conn, fuse_config *cfg) {
 #endif
   std::fprintf(stderr,
                "clio_cte_fuse: pool '%s': attr %.1fs, entry %.1fs, "
-               "negative %.1fs, keep pages %s, writeback %s\n",
+               "negative %.1fs, keep pages %s, writeback %s, pages dropped by "
+               "%s\n",
                clio::cte::fs::GenericFs::PoolName().c_str(),
                cfg->attr_timeout, cfg->entry_timeout, cfg->negative_timeout,
-               cfg->auto_cache ? "on" : "off", g_writeback ? "on" : "off");
+               g_keep_pages ? "on" : "off", g_writeback ? "on" : "off",
+               g_own_pages ? "the mount" : "the kernel");
   return nullptr;
 }
 
@@ -749,10 +897,14 @@ int OpenWith(const char *path, int flags, FuseMode mode, fuse_file_info *fi) {
   fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
   const fuse_context *cx = fuse_get_context();
   const int pid = cx != nullptr ? static_cast<int>(cx->pid) : 0;
-  h->direct =
-      EnvFlag("CLIO_FUSE_DIRECT_IO", g_fs->OpenHints(fd, pid).direct_io);
+  const clio::cte::fs::FsOpenHints hints = g_fs->OpenHints(fd, pid);
+  h->direct = EnvFlag("CLIO_FUSE_DIRECT_IO", hints.direct_io);
   fi->direct_io = h->direct ? 1 : 0;
-  g_open_paths.Add(h, path);
+  g_linked.Opened(path);
+  if (g_open_paths.Opened(cx != nullptr ? cx->fuse : nullptr, h, path, hints,
+                          g_keep_pages)) {
+    fi->keep_cache = 1;
+  }
   return 0;
 }
 

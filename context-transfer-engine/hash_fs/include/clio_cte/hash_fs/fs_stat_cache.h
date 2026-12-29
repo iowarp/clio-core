@@ -34,9 +34,12 @@
 #define CLIO_CTE_HASH_FS_FS_STAT_CACHE_H_
 
 #include <array>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -71,10 +74,14 @@ class StatCache {
   /**
    * @param client the client that owns this cache (outlives it)
    * @param keep asked before attributes are kept
-   * @param drop_pages called when cached file pages may be old too: this
-   *        node was cut off and others may have changed them (kRevokePages)
+   * @param drop_pages called with a file whose data another client changed,
+   *        or with 0 when any cached page may be old: this node was cut off
+   *        and others may have changed them (kRevokePages)
+   * @param open_files the files whose pages the kernel may hold
    */
-  StatCache(Client *client, KeepFn keep, std::function<void()> drop_pages);
+  StatCache(Client *client, KeepFn keep, clio::cte::fs::DropPagesFn drop_pages,
+            std::function<std::vector<u64>()> open_files);
+  ~StatCache() { Stop(); }
   /** Stop taking revokes and give up every lease (idempotent). */
   void Stop();
 
@@ -185,7 +192,8 @@ class StatCache {
 
   Client *client_;
   KeepFn keep_;
-  std::function<void()> drop_pages_;
+  clio::cte::fs::DropPagesFn drop_pages_;
+  std::function<std::vector<u64>()> open_files_;
   std::shared_mutex mu_;  ///< guards everything below
   std::unordered_map<std::string, Name> names_;
   std::unordered_map<u64, Attr> attrs_;
@@ -194,7 +202,13 @@ class StatCache {
   Mark all_mark_;
   u64 own_seq_ = 0;       ///< changes made by this process
   u64 root_id_ = 0;
-  LeaseHolder holder_;    ///< last: its thread uses the members above
+  LeaseHolder holder_;    ///< its thread uses the members above
+  /** Renews the kLeasePages of the open files, at once after a kRevokeAll. */
+  void RenewLoop();
+  std::mutex renew_mu_;
+  std::condition_variable renew_cv_;
+  bool renew_now_ = false, renew_stop_ = false;  ///< renew_mu_
+  std::thread renewer_;   ///< last: uses all of the above
 };
 
 }  // namespace clio::cte::hash_fs

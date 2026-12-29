@@ -1106,7 +1106,7 @@ bool Runtime::SameAttr(const FsAttr &a, const FsAttr &b) {
          a.nlink_ == b.nlink_ && a.mode_ == b.mode_ && a.uid_ == b.uid_ &&
          a.gid_ == b.gid_ && a.atime_ == b.atime_ && a.mtime_ == b.mtime_ &&
          a.ctime_ == b.ctime_ && a.parent_ == b.parent_ &&
-         a.parent_key_ == b.parent_key_;
+         a.parent_key_ == b.parent_key_ && a.mark_ == b.mark_;
 }
 
 void Runtime::RefreshCachedInode(clio::run::u64 packed, const FsAttr &attr) {
@@ -1145,6 +1145,7 @@ int Runtime::ApplyInodePush(const FsReq &req) {
     clio::run::u64 id;
     ~Bump() { rt->BumpDirGen(id); }
   } bump{this, req.id_};
+  CheckPageWatch(req.id_, ent.attr_.mark_);
   if (TraceInode()) {
     auto ci = icache_.find(req.id_);
     HLOG(kWarning, "[INODE] apply {} on container {}: seq {} mode {:o}; "
@@ -1710,6 +1711,11 @@ void Runtime::TakeNewerAttrsLocked(const Inode &now, InodeState *fi) {
   fi->atime_ = std::max(fi->atime_, now.atime_);
   // Not the later of the two: utimens can set it back. A write made here that
   // no record holds yet is later than anything in `now`.
+  if (fi->mtime_ != now.mtime_) {
+    const clio::run::u64 at = clio::cte::core::GetWallTimeNs();
+    fi->mark_.Init(at);
+    fi->mark_.Note(0, at);  // written elsewhere
+  }
   fi->mtime_ = fi->dirty_ ? std::max(fi->mtime_, now.mtime_) : now.mtime_;
   fi->ctime_ = now.ctime_;
   fi->has_xattr_ = fi->has_xattr_ || now.has_xattr_;

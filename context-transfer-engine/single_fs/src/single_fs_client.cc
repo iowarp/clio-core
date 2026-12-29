@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/util/logging.h>
@@ -444,9 +446,10 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   {
     std::lock_guard<std::mutex> g(fds_mu_);
     const auto me = fds_.find(fd);
-    if (me == fds_.end() || (me->second.flags & O_ACCMODE) == O_RDONLY) {
-      return h;
-    }
+    if (me == fds_.end()) return h;
+    h.file_id = me->second.ino;
+    h.foreign = me->second.foreign;
+    if ((me->second.flags & O_ACCMODE) == O_RDONLY) return h;
     for (const auto &kv : fds_) {
       shared = kv.first != fd && kv.second.ino == me->second.ino &&
                (kv.second.flags & O_ACCMODE) != O_RDONLY;
@@ -455,6 +458,43 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   }
   h.direct_io = shared && clio::cte::fs::ProcessInParallelJob(pid);
   return h;
+}
+
+void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
+  if (watching_.exchange(true)) return;
+  watcher_ = std::thread(
+      [this, drop = std::move(drop_pages)] { WatchLoop(drop); });
+}
+
+void Client::MountStopped() {
+  if (watching_.exchange(false) && watcher_.joinable()) watcher_.join();
+}
+
+void Client::WatchLoop(const clio::cte::fs::DropPagesFn &drop_pages) {
+  constexpr u64 kWaitMs = 500;
+  constexpr auto kRetry = std::chrono::milliseconds(100);
+  u64 last = 0;
+  bool missed = false;
+  while (watching_.load()) {
+    auto t = NewOp(SingleFsOp::kWatch);
+    t->off_ = last;
+    t->n_ = kWaitMs;
+    auto o = Go(t);
+    if (o->GetReturnCode() != 0) {
+      missed = true;  // the runtime is away; look again when it is back
+      std::this_thread::sleep_for(kRetry);
+      continue;
+    }
+    if (missed && last == 0) drop_pages(0);
+    missed = false;
+    last = static_cast<u64>(o->result_);
+    const std::string ids = o->data_.str();
+    for (size_t p = 0; p + sizeof(u64) <= ids.size(); p += sizeof(u64)) {
+      u64 ino = 0;
+      std::memcpy(&ino, ids.data() + p, sizeof(ino));
+      drop_pages(ino);
+    }
+  }
 }
 
 bool Client::IsFdTracked(int fd) {
@@ -476,7 +516,8 @@ int Client::OpenFd(const std::string &path, int flags, int mode) {
   if (rc != 0) return Fail(rc);
   const int fd = next_fd_.fetch_add(1);
   std::lock_guard<std::mutex> g(fds_mu_);
-  fds_[fd] = OpenFile{o->attr_.ino, 0, flags, o->lost_seen_, o->mount_, 0};
+  fds_[fd] = OpenFile{o->attr_.ino, 0, flags, o->lost_seen_, o->mount_, 0,
+                      o->foreign_};
   return fd;
 }
 

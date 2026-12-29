@@ -566,6 +566,13 @@ clio::run::TaskResume Runtime::Open(clio::run::shared_ptr<OpenTask> &task) {
   CLIO_TASK_BODY_BEGIN
   clio::run::u64 parent = 0;
   CLIO_CO_AWAIT(OpenFile(task, parent));
+  if (task->watch_daemon_ != 0 && task->return_code_ == 0 &&
+      task->has_attr_ != 0) {
+    CLIO_CO_AWAIT(WatchPages(
+        task->watch_daemon_,
+        clio::cte::fs::ClientOf(task->task_id_.pid_, task->task_id_.node_id_),
+        {task->tag_packed_}, task->foreign_));
+  }
   // A create (or open) for a daemon holding leases: it keeps the name's,
   // the file's and the parent's leases across its own change, granted after
   // the change's revokes were queued, and the attributes read after that.
@@ -1132,7 +1139,18 @@ clio::run::TaskResume Runtime::SyncMeta(
   CLIO_TASK_BODY_END
 }
 
+void Runtime::NoteDataLocked(InodeState *fi, const clio::run::TaskId &by) {
+  fi->mark_.Init(mark_floor_.load());
+  fi->mark_.Note(clio::cte::fs::ClientOf(by.pid_, by.node_id_),
+                 clio::cte::core::GetWallTimeNs());
+  CheckPageWatch(FsPack(fi->tag_id_), fi->mark_);
+}
+
 void Runtime::StampSizePush(const AdvanceSizeTask &task, InodeState *fi) {
+  if (task.reserve_ != 0 || task.mtime_ns_ != 0 ||
+      task.old_size_ < task.size_) {
+    NoteDataLocked(fi, task.task_id_);
+  }
   if (task.reserve_ == 0 && task.mtime_ns_ != 0) {
     // A write the client made before an explicit utimens (cp -p, rsync -t,
     // tar): its push lands after close, which is after the utimens, and
@@ -2402,6 +2420,7 @@ clio::run::TaskResume Runtime::Write(clio::run::shared_ptr<WriteTask> &task) {
     const clio::run::u64 now = clio::cte::core::GetWallTimeNs();
     fi->mtime_ = LaterStamp(fi->mtime_, now);
     fi->ctime_ = LaterStamp(fi->ctime_, now);
+    if (done != 0) NoteDataLocked(fi.get(), task->task_id_);
     fi->dirty_ = true;
     // A stand-in stores it before the ack as well (see AdvanceSize).
     const bool stand_in = InodeHome(FsPack(tag_id)) != container_id_;
@@ -2604,6 +2623,8 @@ void Runtime::FillOpenAttr(const FsAttr &a, OpenTask *task) {
   task->gid_ = a.gid_;
   task->attr_mode_ = a.mode_;
   task->nlink_ = a.nlink_;
+  task->foreign_ = a.mark_.ForeignTo(clio::cte::fs::ClientOf(
+      task->task_id_.pid_, task->task_id_.node_id_));
 }
 
 clio::run::TaskResume Runtime::StatSize(clio::run::shared_ptr<StatSizeTask> &task) {

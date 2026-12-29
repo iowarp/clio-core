@@ -104,6 +104,54 @@ def t_c2o(ctx):
                  f'{r.get("ret") or r.get("err")})')
 
 
+@test('xnode_open_reader_sees_changes', 'dist', min_nodes=2)
+def t_open_reader(ctx):
+  """A file that stays open on one node, with its pages in the kernel's
+  cache, is overwritten in place, grown, cut and regrown on another. After
+  each close there the open descriptor reads the new bytes: the kernel no
+  longer notices by itself (#1814), the filesystem has to say so. The second
+  round's reader has the file open for writing as well and wrote to it."""
+  size = 2 * MiB
+  bad = []
+  for writes in (False, True):
+    p = ctx.p(f'held{int(writes)}')
+    ctx.ok(0, 'write_file', path=p, size=size, seed=1)
+    h = ctx.ok(1, 'open', path=p, flags='rw' if writes else 'r')
+
+    def look(step, off, length, seed):
+      for _ in range(2):  # from the filesystem, then from the cache
+        m = ctx.ok(1, 'fpread_verify', h=h, off=off, length=length, seed=seed)
+        if m:
+          bad.append((step, 'own writes' if writes else 'read only', m))
+
+    look('first', 0, size, 1)
+    if writes:
+      ctx.ok(1, 'fpwrite', h=h, off=MiB, length=5000, seed=7)
+      ctx.ok(1, 'fsync', h=h)
+      look('own', MiB, 5000, 7)
+    for v in range(2, 12):
+      w = ctx.ok(0, 'open', path=p, flags='rw')
+      ctx.ok(0, 'fpwrite', h=w, off=100, length=MiB // 2, seed=v)
+      ctx.ok(0, 'close', h=w)
+      look(f'overwrite {v}', 100, MiB // 2, v)
+    if writes:
+      look('own after others', MiB, 5000, 7)
+    w = ctx.ok(0, 'open', path=p, flags='rw')
+    ctx.ok(0, 'fpwrite', h=w, off=size, length=10000, seed=20)
+    ctx.ok(0, 'close', h=w)
+    look('grown', size, 10000, 20)
+    ctx.ok(0, 'truncate', path=p, size=1000)
+    st = ctx.ok(1, 'fstat', h=h)['size']
+    if st != 1000:
+      bad.append(('cut', st))
+    ctx.ok(0, 'truncate', path=p, size=size)
+    got = ctx.ok(1, 'fpread_hex', h=h, off=4096, length=8192)
+    if got.strip('0') or len(got) != 2 * 8192:
+      bad.append(('regrown', got[:32], len(got)))
+    ctx.ok(1, 'close', h=h)
+  ctx.check(not bad, f'an open file showed old bytes: {bad[:4]}')
+
+
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
 def t_unlink_rename(ctx):
   """unlink / rename / mkdir / rmdir on node A are seen on node B."""

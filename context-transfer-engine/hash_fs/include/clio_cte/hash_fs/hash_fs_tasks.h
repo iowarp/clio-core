@@ -318,6 +318,10 @@ struct OpenTask : public clio::run::Task {
   IN clio::run::u64 lease_daemon_;
   IN clio::run::u32 lease_ms_;            ///< lease length asked for
   OUT clio::run::priv::string grants_;    ///< EncodeLeaseGrants; empty: none
+  /** The daemon of a mount, which gets a kLeasePages on the file; 0: none. */
+  IN clio::run::u64 watch_daemon_;
+  /** DataMark::ForeignTo the caller, with the attributes (has_attr_). */
+  OUT clio::run::u64 foreign_;
 
   OpenTask()
       : clio::run::Task(), path_(CTP_MALLOC), flags_(0), mode_(0644),
@@ -325,7 +329,7 @@ struct OpenTask : public clio::run::Task {
         ino_(0), ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
         multi_writer_(0), lease_daemon_(0), lease_ms_(0),
-        grants_(CTP_MALLOC) {}
+        grants_(CTP_MALLOC), watch_daemon_(0), foreign_(0) {}
   explicit OpenTask(const clio::run::TaskId &task_id, const clio::run::PoolId &pool_id,
                     const clio::run::PoolQuery &pool_query, const std::string &path,
                     clio::run::u32 flags, clio::run::u32 mode)
@@ -335,7 +339,7 @@ struct OpenTask : public clio::run::Task {
         ctime_(0), mtime_(0), atime_(0), uid_(0xFFFFFFFFu),
         gid_(0xFFFFFFFFu), attr_mode_(0xFFFFFFFFu), nlink_(1),
         multi_writer_(0), lease_daemon_(0), lease_ms_(0),
-        grants_(CTP_MALLOC) {}
+        grants_(CTP_MALLOC), watch_daemon_(0), foreign_(0) {}
   void Copy(const ctp::ipc::FullPtr<OpenTask>& o) {
     // Base fields first (pool id, method, query, flags): a forwarded copy
     // without them reached SendIn with a null pool and crashed the node.
@@ -349,14 +353,17 @@ struct OpenTask : public clio::run::Task {
     multi_writer_ = o->multi_writer_;
     lease_daemon_ = o->lease_daemon_; lease_ms_ = o->lease_ms_;
     grants_ = o->grants_;
+    watch_daemon_ = o->watch_daemon_; foreign_ = o->foreign_;
   }
   template <typename Ar> void SerializeIn(Ar &ar) {
-    Task::SerializeIn(ar); ar(path_, flags_, mode_, lease_daemon_, lease_ms_);
+    Task::SerializeIn(ar); ar(path_, flags_, mode_, lease_daemon_, lease_ms_,
+                             watch_daemon_);
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
     ar(handle_, size_, created_, tag_packed_, has_attr_, ino_, ctime_, mtime_,
-       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_, grants_);
+       atime_, uid_, gid_, attr_mode_, nlink_, multi_writer_, grants_,
+       foreign_);
   }
 };
 

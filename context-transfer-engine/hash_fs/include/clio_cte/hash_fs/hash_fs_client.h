@@ -269,13 +269,15 @@ class Client : public clio::cte::core::Client,
   clio::run::Future<OpenTask> AsyncOpen(const std::string &path, clio::run::u32 flags,
                                   clio::run::u32 mode = 0644,
                                   clio::run::u64 lease_daemon = 0,
-                                  clio::run::u32 lease_ms = 0) {
+                                  clio::run::u32 lease_ms = 0,
+                                  clio::run::u64 watch_daemon = 0) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<OpenTask>(clio::run::CreateTaskId(), pool_id_,
                                        FsPathQuery(), path, flags,
                                        mode);
     task->lease_daemon_ = lease_daemon;
     task->lease_ms_ = lease_ms;
+    task->watch_daemon_ = watch_daemon;
     return ipc->Send(task);
   }
 
@@ -1023,6 +1025,8 @@ class Client : public clio::cte::core::Client,
     bool direct_writes = false;
     /** This descriptor has written: the file's size is not kept (KeepSize). */
     bool written = false;
+    /** DataMark::ForeignTo this process when it was opened. */
+    clio::run::u64 foreign = 0;
 
     /** @return the tag for a data task: the task then runs on this node's
      *  container and outlives the home that issued the handle; 0 = none */
@@ -1129,6 +1133,8 @@ class Client : public clio::cte::core::Client,
     return false;
   }
 
+  /** @return the files this process has open, each once (packed ids) */
+  std::vector<clio::run::u64> OpenFileIds();
   /** @return whether the size of inode `id` may be kept in the StatCache:
    *          no descriptor open in this process has written it */
   bool KeepSize(clio::run::u64 id);
@@ -1396,7 +1402,7 @@ class Client : public clio::cte::core::Client,
    */
   clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
   /** Keep names and attributes in this process under leases (StatCache). */
-  void MountStarted(std::function<void()> drop_pages) override;
+  void MountStarted(clio::cte::fs::DropPagesFn drop_pages) override;
   /** Give the leases up. */
   void MountStopped() override;
 

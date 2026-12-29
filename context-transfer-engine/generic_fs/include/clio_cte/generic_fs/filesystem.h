@@ -106,10 +106,18 @@ struct FsCacheHints {
   bool writeback = false;
 };
 
+/** Has the kernel drop the pages of a file (see Filesystem::MountStarted). */
+using DropPagesFn = std::function<void(uint64_t file_id)>;
+
 /** How a kernel mount should treat one open file. */
 struct FsOpenHints {
   /** Send reads and writes past the page cache, one request per call. */
   bool direct_io = false;
+  /** The file, whatever name it was opened by; 0: not known, and the mount
+   *  then keeps none of its pages from one open to the next. */
+  uint64_t file_id = 0;
+  /** DataMark::ForeignTo this mount when the file was opened. */
+  uint64_t foreign = 0;
 };
 
 /**
@@ -232,11 +240,13 @@ class CLIO_CTE_GFS_API Filesystem {
    * This process serves a kernel mount from now on: it lives long and sees
    * every path walk. A filesystem may start keeping state for it (names and
    * attributes under leases). Called once, before CacheHints.
-   * @param drop_pages tells the mount that pages the kernel cached of files
-   *        now open may be old; returns at once, the kernel drops them soon
-   *        after
+   * @param drop_pages tells the mount that somebody else changed a file
+   *        (FsOpenHints::file_id) or, with 0, may have changed any: the
+   *        kernel drops the pages it cached of it, normally before the call
+   *        returns (the wait is bounded). Never called for a change this
+   *        mount made (#1814).
    */
-  virtual void MountStarted(std::function<void()> drop_pages) {
+  virtual void MountStarted(DropPagesFn drop_pages) {
     (void)drop_pages;
   }
   /** The mount ended: give up what MountStarted took. */

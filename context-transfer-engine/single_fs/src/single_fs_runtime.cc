@@ -10,6 +10,9 @@
  * they run on the executor while the task yields its worker.
  */
 
+#include <fcntl.h>
+
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -228,6 +231,10 @@ clio::run::TaskResume Runtime::Op(clio::run::shared_ptr<OpTask> &task) {
     task->return_code_ = ENODEV;
     CLIO_CO_RETURN;
   }
+  if (static_cast<SingleFsOp>(task->op_) == SingleFsOp::kWatch) {
+    CLIO_CO_AWAIT(Watch(task));
+    CLIO_CO_RETURN;
+  }
   // What is in memory is answered here: waking a thread for it costs many
   // times the work.
   if (ExecuteRead(task.get(), /*cached=*/true)) CLIO_CO_RETURN;
@@ -250,6 +257,55 @@ clio::run::TaskResume Runtime::Op(clio::run::shared_ptr<OpTask> &task) {
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::Watch(clio::run::shared_ptr<OpTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  constexpr clio::run::u64 kMaxWaitMs = 1000;
+  constexpr double kLookUs = 1000.0;
+  const auto end = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(std::min(task->n_, kMaxWaitMs));
+  const clio::run::u64 client = clio::cte::fs::ClientOf(
+      task->task_id_.pid_, task->task_id_.node_id_);
+  std::vector<clio::run::u64> ids;
+  clio::run::u64 last = task->off_;
+  while (true) {
+    last = changes_.Collect(client, last, &ids);
+    if (!ids.empty() || std::chrono::steady_clock::now() >= end) break;
+    CLIO_CO_AWAIT(clio::run::yield(kLookUs));
+  }
+  task->result_ = static_cast<clio::run::i64>(last);
+  task->data_ = clio::run::priv::string(
+      CTP_MALLOC, std::string(reinterpret_cast<const char *>(ids.data()),
+                              ids.size() * sizeof(clio::run::u64)));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteChange(const OpTask &t) {
+  bool data = false;
+  clio::run::u64 ino = t.ino_;
+  switch (static_cast<SingleFsOp>(t.op_)) {
+    case SingleFsOp::kWrite:
+    case SingleFsOp::kAppend:
+    case SingleFsOp::kAllocate:
+      data = true;
+      break;
+    case SingleFsOp::kSetAttr:
+      data = (t.flags_ & kOpSetSize) != 0;
+      break;
+    case SingleFsOp::kOpenPath:
+      data = (t.flags_ & O_TRUNC) != 0;
+      ino = t.attr_.ino;
+      break;
+    default:
+      break;
+  }
+  // A failed one may have changed part of it.
+  if (data && ino != 0) {
+    changes_.Note(ino, clio::cte::fs::ClientOf(t.task_id_.pid_,
+                                               t.task_id_.node_id_));
+  }
 }
 
 bool Runtime::ExecuteRead(OpTask *t, bool cached) {
@@ -423,6 +479,12 @@ void Runtime::Execute(OpTask *t) {
     default:
       rc = ENOSYS;
       break;
+  }
+  NoteChange(*t);
+  if (rc == 0 && static_cast<SingleFsOp>(t->op_) == SingleFsOp::kOpenPath) {
+    t->foreign_ = changes_.ForeignTo(
+        t->attr_.ino, clio::cte::fs::ClientOf(t->task_id_.pid_,
+                                              t->task_id_.node_id_));
   }
   t->return_code_ = static_cast<clio::run::u32>(rc);
 }

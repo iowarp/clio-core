@@ -55,18 +55,46 @@ u64 NowMs() {
 }  // namespace
 
 StatCache::StatCache(Client *client, KeepFn keep,
-                     std::function<void()> drop_pages)
+                     clio::cte::fs::DropPagesFn drop_pages,
+                     std::function<std::vector<u64>()> open_files)
     : client_(client), keep_(std::move(keep)),
-      drop_pages_(std::move(drop_pages)),
+      drop_pages_(std::move(drop_pages)), open_files_(std::move(open_files)),
       holder_(*client,
               [this](const std::vector<LeaseRevoke> &r) { OnRevokes(r); }) {
   holder_.Start();
+  renewer_ = std::thread([this] { RenewLoop(); });
 }
 
 void StatCache::Stop() {
+  {
+    std::lock_guard<std::mutex> g(renew_mu_);
+    renew_stop_ = true;
+  }
+  renew_cv_.notify_all();
+  if (renewer_.joinable()) renewer_.join();
   holder_.Stop();
   std::unique_lock<std::shared_mutex> g(mu_);
   DropAllLocked({++own_seq_, 0, 0});
+}
+
+void StatCache::RenewLoop() {
+  // Three tries within a lease.
+  constexpr auto kPeriod = std::chrono::milliseconds(kMaxDaemonLeaseMs / 4);
+  constexpr size_t kBatch = 1024;
+  while (true) {
+    {
+      std::unique_lock<std::mutex> l(renew_mu_);
+      renew_cv_.wait_for(l, kPeriod,
+                         [this] { return renew_now_ || renew_stop_; });
+      if (renew_stop_) return;
+      renew_now_ = false;
+    }
+    const std::vector<u64> ids = open_files_();
+    for (size_t i = 0; i < ids.size(); i += kBatch) {
+      const size_t end = std::min(ids.size(), i + kBatch);
+      holder_.Lease(kLeasePages, {ids.begin() + i, ids.begin() + end});
+    }
+  }
 }
 
 std::string StatCache::Key(u64 dir, const std::string &name) {
@@ -381,7 +409,17 @@ void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
       revs.begin(), revs.end(), [](const LeaseRevoke &r) {
         return r.kind_ == kRevokeAll && r.id_ == kRevokePages;
       });
-  if (pages && drop_pages_) drop_pages_();
+  if (pages && drop_pages_) drop_pages_(0);
+  bool lost = false;
+  for (const LeaseRevoke &r : revs) {
+    if (r.kind_ == kRevokePagesOf && drop_pages_) drop_pages_(r.id_);
+    lost = lost || r.kind_ == kRevokeAll;
+  }
+  if (lost) {
+    std::lock_guard<std::mutex> l(renew_mu_);
+    renew_now_ = true;
+    renew_cv_.notify_all();
+  }
   std::unique_lock<std::shared_mutex> g(mu_);
   const u64 now = NowMs();
   for (const LeaseRevoke &r : revs) {
@@ -396,7 +434,7 @@ void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
       m.revoke = r.seq_;
       m.revoke_ms = now;
       names_.erase(key);
-    } else {
+    } else if (r.kind_ != kRevokePagesOf) {
       DropAllLocked({0, r.seq_, now});  // everything, or a whole directory
     }
   }

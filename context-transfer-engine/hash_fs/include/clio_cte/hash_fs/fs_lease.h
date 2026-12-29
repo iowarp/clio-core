@@ -82,6 +82,10 @@ enum LeaseKind : clio::run::u32 {
    *  change to that name revokes it, so a daemon caching some names of a
    *  shared directory is not asked to ack every create there. */
   kLeaseName = 3,
+  /** The pages of an open file (ids_: inode ids). Unlike the others it
+   *  outlives a revoke, and only a change to the file's data by another
+   *  client revokes it (DataMark). */
+  kLeasePages = 4,
 };
 
 /** What a LeaseTask does. */
@@ -101,6 +105,9 @@ enum RevokeKind : clio::run::u32 {
   /** Every name in directory id_ and its attributes; both leases are gone
    *  (this node's copy of it was dropped, or the directory was removed). */
   kRevokeDir = 4,
+  /** Another client changed the data of file id_: drop its cached pages. The
+   *  lease stays. */
+  kRevokePagesOf = 5,
 };
 /** LeaseRevoke::id_ of a kRevokeAll that also drops all file pages. */
 constexpr clio::run::u64 kRevokePages = 1;

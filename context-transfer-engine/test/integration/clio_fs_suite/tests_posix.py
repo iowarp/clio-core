@@ -669,6 +669,16 @@ def t_holes_shared(ctx):
   ctx.check(not bad, f'{len(bad)} mismatches: {bad[:3]}')
 
 
+@test('shared_file_small_hard', 'posix', max_nodes=1, timeout=1800)
+def t_shared_small_hard(ctx):
+  """#1814: six processes write, map, drop and reread one small file. The
+  kernel must not drop a page whose write has not reached the mount: the old
+  bytes come back into the cache, and a store through a map keeps them."""
+  bad = ctx.ok(0, 'hole_model', timeout=1500, dirpath=ctx.p(''), procs=6,
+               rounds=100000, seed=20261228, size=MiB, hard=True, seconds=300)
+  ctx.check(not bad, f'{len(bad)} mismatches: {bad[:3]}')
+
+
 @test('readdir_during_mutation', 'posix', max_nodes=1)
 def t_readdir_mut(ctx):
   """Names that exist for the whole scan must appear exactly once."""

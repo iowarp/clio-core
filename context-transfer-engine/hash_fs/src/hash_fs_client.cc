@@ -300,7 +300,8 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
       (flags & O_CREAT) != 0 ? note->LeaseDaemon() : 0;
   const clio::run::u32 lease_ms = daemon != 0 ? kMaxDaemonLeaseMs : 0;
   auto t = AsyncOpen(path, static_cast<clio::run::u32>(flags),
-                     static_cast<clio::run::u32>(mode), daemon, lease_ms);
+                     static_cast<clio::run::u32>(mode), daemon, lease_ms,
+                     stat_cache_ != nullptr ? stat_cache_->DaemonId() : 0);
   t.Wait();
   const clio::run::u32 rc = t->GetReturnCode();
   if (rc != 0 || t->handle_ == 0) {
@@ -341,6 +342,7 @@ int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
     of.loss_seen = LossSample(of.tag);
   }
   of.multi_writer = t->multi_writer_ != 0;
+  of.foreign = t->foreign_;
   // Only a create is granted leases, and its attributes are then current.
   if (daemon != 0 && t->created_ != 0) {
     note->SetNew();
@@ -1378,11 +1380,11 @@ void Client::FillItem(const GetattrTask &t, StatItem *out) {
 
 int Client::ErrnoOf(clio::run::u32 rc) { return TaskErrno(rc); }
 
-void Client::MountStarted(std::function<void()> drop_pages) {
+void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
   if (!EnsureInit() || stat_cache_ != nullptr) return;
   stat_cache_ = std::make_shared<StatCache>(
       this, [this](clio::run::u64 id) { return KeepSize(id); },
-      std::move(drop_pages));
+      std::move(drop_pages), [this] { return OpenFileIds(); });
   held_ = std::make_shared<WriteBuffer>(
       [this](clio::run::u64 id, clio::run::u64 handle, clio::run::u64 off,
              const char *buf, size_t count) {
@@ -1394,6 +1396,19 @@ void Client::MountStarted(std::function<void()> drop_pages) {
 void Client::MountStopped() {
   FlushAllHeld();
   if (stat_cache_ != nullptr) stat_cache_->Stop();
+}
+
+std::vector<clio::run::u64> Client::OpenFileIds() {
+  std::vector<clio::run::u64> ids;
+  {
+    std::lock_guard<std::mutex> g(fd_mu_);
+    for (const auto &kv : fds_) {
+      if (!kv.second.tag.IsNull()) ids.push_back(kv.second.DataTag());
+    }
+  }
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
 }
 
 bool Client::KeepSize(clio::run::u64 id) {
@@ -1781,6 +1796,8 @@ clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
   clio::cte::fs::FsOpenHints h;
   OpenFile of;
   if (!LookupFd(fd, &of) || of.tag.IsNull()) return h;
+  h.file_id = of.DataTag();
+  h.foreign = of.foreign;
   const bool write = (of.flags & O_ACCMODE) != O_RDONLY;
   if (!write) {
     // Strided records of a shared output gain nothing from the page cache;

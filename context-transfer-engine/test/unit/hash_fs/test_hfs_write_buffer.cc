@@ -272,7 +272,7 @@ TEST_CASE("hash_fs: small writes of a mount are joined and never missed",
   REQUIRE(clio::cte::hash_fs::CLIO_CFS_CLIENT_INIT());
   auto *c = CLIO_HFS_CLIENT;
   REQUIRE(c != nullptr);
-  c->MountStarted([] {});
+  c->MountStarted([](uint64_t) {});
   CheckHeldAndSent(c);
   CheckSeen(c);
   CheckOrder(c);

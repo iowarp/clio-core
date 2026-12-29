@@ -24,6 +24,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -192,6 +193,10 @@ class Client : public clio::run::ContainerClient,
    * which other programs that share a file do (SQLite).
    */
   clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
+  /** Report files other clients change to the mount (SingleFsOp::kWatch). */
+  void MountStarted(clio::cte::fs::DropPagesFn drop_pages) override;
+  /** Stop doing so. */
+  void MountStopped() override;
   int ListxattrPath(const std::string &path,
                     std::vector<std::string> *names) override;
   int RemovexattrPath(const std::string &path,
@@ -210,6 +215,7 @@ class Client : public clio::run::ContainerClient,
     clio::run::u64 lost_seen = 0;  ///< data losses reported (Fs::SampleLost)
     clio::run::u64 mount = 0;      ///< the mount it was opened or synced on
     clio::run::u64 unsynced = 0;   ///< writes since its last good fsync
+    clio::run::u64 foreign = 0;    ///< OpTask::foreign_ of its open
   };
 
   /**
@@ -246,6 +252,11 @@ class Client : public clio::run::ContainerClient,
   bool GetFile(int fd, OpenFile *out);
   /** Attributes as a stat; st_dev is a synthetic id of this pool. */
   void ToStat(const OpAttr &a, clio::cte::fs::FsStat *out) const;
+
+  /** The thread behind MountStarted: a long poll at a time. */
+  void WatchLoop(const clio::cte::fs::DropPagesFn &drop_pages);
+  std::atomic<bool> watching_{false};
+  std::thread watcher_;
 
   std::mutex fds_mu_;
   std::unordered_map<int, OpenFile> fds_;
