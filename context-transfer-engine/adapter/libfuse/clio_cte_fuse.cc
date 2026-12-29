@@ -171,7 +171,23 @@ struct Handle {
   bool direct = false;  ///< past the page cache, by FsOpenHints
   /** Writes of it under way that hold pages locked in the kernel. */
   std::atomic<int> writes{0};
+  /** When the kernel was last told to drop its pages (SteadyMs), 0: never. */
+  std::atomic<int64_t> dropped_ms{0};
 };
+
+/** @return a clock that never goes back, in ms */
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+/** The kernel's number of the file whose request this thread read last; 0 when
+ *  requests are not read through CustomRead. */
+thread_local uint64_t t_nodeid = 0;
+
+/** Note on a path's open handles that its pages are being dropped. */
+void NoteDropped(const std::string &path);
 
 Handle *H(const fuse_file_info *fi) {
   return reinterpret_cast<Handle *>(static_cast<uintptr_t>(fi->fh));
@@ -240,14 +256,19 @@ class PageDropper {
   }
   /** Queue a drop of `path`'s pages. @return its number, for WaitFor */
   uint64_t Queue(struct fuse *f, std::string path) {
-    std::lock_guard<std::mutex> l(mu_);
-    if (!started_) {
-      started_ = true;
-      std::thread([this] { Loop(); }).detach();
-    }
-    q_.emplace_back(f, std::move(path));
-    cv_.notify_all();
-    return ++queued_;
+    return Push(Drop{f, std::move(path), 0, 0, 0});
+  }
+  /**
+   * Queue a drop of the pages of a byte range only.
+   * @param f the mount
+   * @param node the kernel's number of the file (t_nodeid)
+   * @param off first byte
+   * @param len bytes, above 0
+   * @return its number, for WaitFor
+   */
+  uint64_t QueueRange(struct fuse *f, uint64_t node, int64_t off,
+                      int64_t len) {
+    return Push(Drop{f, std::string(), node, off, len});
   }
   /** Wait at most `ms` for a queued drop. @return whether it is done */
   bool WaitFor(uint64_t seq, int ms) {
@@ -257,6 +278,39 @@ class PageDropper {
   }
 
  private:
+  /** Pages to drop: a path's, or a range of a file's (node != 0). */
+  struct Drop {
+    struct fuse *f;
+    std::string path;
+    uint64_t node;
+    int64_t off, len;
+  };
+  uint64_t Push(Drop d) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (!started_) {
+      started_ = true;
+      std::thread([this] { Loop(); }).detach();
+    }
+    q_.push_back(std::move(d));
+    cv_.notify_all();
+    return ++queued_;
+  }
+  static void Run(const Drop &d) {
+#ifdef __linux__  // elsewhere the kernel offers no such call
+    if (d.node != 0) {
+      fuse_lowlevel_notify_inval_inode(fuse_get_session(d.f), d.node, d.off,
+                                       d.len);
+      return;
+    }
+    // Before, for a write that ends while the pages go; after, for one the
+    // kernel sent off just before they went.
+    NoteDropped(d.path);
+    fuse_invalidate_path(d.f, d.path.c_str());
+    NoteDropped(d.path);
+#else
+    (void)d;
+#endif
+  }
   void Loop() {
     std::unique_lock<std::mutex> l(mu_);
     for (;;) {
@@ -264,9 +318,7 @@ class PageDropper {
       auto item = std::move(q_.front());
       q_.pop_front();
       l.unlock();
-#ifdef __linux__  // elsewhere the kernel offers no such call
-      fuse_invalidate_path(item.first, item.second.c_str());
-#endif
+      Run(item);
       l.lock();
       ++done_;
       done_cv_.notify_all();
@@ -274,7 +326,7 @@ class PageDropper {
   }
   std::mutex mu_;
   std::condition_variable cv_, done_cv_;
-  std::deque<std::pair<struct fuse *, std::string>> q_;
+  std::deque<Drop> q_;
   uint64_t queued_ = 0, done_ = 0;
   bool started_ = false;
 };
@@ -309,7 +361,7 @@ class OpenPaths {
    * @return whether the kernel must keep the pages it has; false: it must
    *         drop them itself
    */
-  bool Opened(struct fuse *f, const Handle *h, const char *path,
+  bool Opened(struct fuse *f, Handle *h, const char *path,
               const clio::cte::fs::FsOpenHints &hints, bool keep_closed) {
     // One at a time: a second open must not be answered, and its writes not
     // begin, before the first one's drop is done.
@@ -340,7 +392,7 @@ class OpenPaths {
 #endif
     return true;
   }
-  void Remove(const Handle *h) {
+  void Remove(Handle *h) {
     std::lock_guard<std::mutex> g(mu_);
     const auto it = paths_.find(h);
     if (it == paths_.end()) return;
@@ -350,6 +402,14 @@ class OpenPaths {
     constexpr size_t kMaxClosed = 1u << 16;
     if (closed_.size() >= kMaxClosed) closed_.clear();
     closed_[e.path] = e;
+  }
+  /** Note on a path's handles that its pages are being dropped. */
+  void NoteDropped(const std::string &path) {
+    const int64_t now = SteadyMs();
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto &kv : paths_) {
+      if (kv.second.path == path) kv.first->dropped_ms.store(now);
+    }
   }
   /** Whether a path is open through the page cache. */
   bool IsCached(const std::string &path) {
@@ -364,7 +424,7 @@ class OpenPaths {
    * @param h an open handle
    * @param path receives the path to drop its pages by
    */
-  bool CachedElsewhere(const Handle *h, std::string *path) {
+  bool CachedElsewhere(Handle *h, std::string *path) {
     std::lock_guard<std::mutex> g(mu_);
     const auto me = paths_.find(h);
     if (me == paths_.end()) return false;
@@ -456,11 +516,13 @@ class OpenPaths {
   }
   std::mutex open_mu_;  ///< taken before mu_, by opens only
   std::mutex mu_;       ///< guards the maps
-  std::unordered_map<const Handle *, Entry> paths_;
+  std::unordered_map<Handle *, Entry> paths_;
   /** By path: files closed since, whose pages the kernel may still hold. */
   std::unordered_map<std::string, Entry> closed_;
 };
 OpenPaths g_open_paths;
+
+void NoteDropped(const std::string &path) { g_open_paths.NoteDropped(path); }
 
 /** Whether the mount can have the kernel forget what it caches of a path. */
 #ifdef __linux__
@@ -632,14 +694,17 @@ ssize_t CustomWritev(int fd, struct iovec *iov, int count, void *) {
   return writev(fd, iov, count);
 }
 
-/** Read a request and note its kind (every request starts with its length
- *  and its kind, 32 bits each). */
+/** Read a request and note its kind and file (every request starts with its
+ *  length and its kind, 32 bits each, its own number and the file's, 64). */
 ssize_t CustomRead(int fd, void *buf, size_t len, void *) {
   const ssize_t n = read(fd, buf, len);
   t_opcode = 0;
-  if (n >= static_cast<ssize_t>(2 * sizeof(uint32_t))) {
-    std::memcpy(&t_opcode, static_cast<char *>(buf) + sizeof(uint32_t),
-                sizeof(t_opcode));
+  t_nodeid = 0;
+  constexpr size_t kNodeAt = 2 * sizeof(uint32_t) + sizeof(uint64_t);
+  if (n >= static_cast<ssize_t>(kNodeAt + sizeof(t_nodeid))) {
+    const char *p = static_cast<const char *>(buf);
+    std::memcpy(&t_opcode, p + sizeof(uint32_t), sizeof(t_opcode));
+    std::memcpy(&t_nodeid, p + kNodeAt, sizeof(t_nodeid));
   }
   return n;
 }
@@ -990,6 +1055,37 @@ void DropDirectWritePages(const char *path, const fuse_file_info *fi) {
 void DropDirectWritePages(const char *, const fuse_file_info *) {}
 #endif
 
+/**
+ * Drop the pages of a finished write once more, before it is acknowledged, if
+ * the file's pages were dropped while it was on its way. The kernel unlocks a
+ * page before it sends the write, so a reader may have brought the old bytes
+ * back since, and nobody would drop them again (#1814). Only the write's own
+ * range, or the writes of several programs would keep causing each other's.
+ * @param h the handle, open through the page cache
+ * @param off where the kernel has the write's pages
+ * @param n bytes written
+ */
+void DropAgain(const Handle *h, FuseOff off, int64_t n) {
+#ifdef __linux__
+  // How long before Write() the kernel may have unlocked the page.
+  constexpr int64_t kOnItsWayMs = 100;
+  // A page that is written in part and was not cached stays locked until the
+  // answer. Then nobody can have read it, and the drop follows the answer.
+  constexpr int kWaitMs = 1;
+  const int64_t dropped = h->dropped_ms.load();
+  if (dropped == 0 || t_nodeid == 0 || SteadyMs() - dropped > kOnItsWayMs) {
+    return;
+  }
+  Dropper()->WaitFor(Dropper()->QueueRange(fuse_get_context()->fuse, t_nodeid,
+                                           off, n),
+                     kWaitMs);
+#else
+  (void)h;
+  (void)off;
+  (void)n;
+#endif
+}
+
 int Write(const char *path, const char *buf, size_t size, FuseOff off,
           fuse_file_info *fi) {
   Handle *h = H(fi);
@@ -998,7 +1094,10 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
   if (!h->direct) h->writes.fetch_add(1);
   const auto n = h->append ? g_fs->WriteFd(h->fd, buf, size)
                            : g_fs->PwriteFd(h->fd, buf, size, off);
-  if (!h->direct) h->writes.fetch_sub(1);
+  if (!h->direct) {
+    if (n > 0) DropAgain(h, off, n);
+    h->writes.fetch_sub(1);
+  }
   if (n < 0) return Err();
   if (n > 0) {
     DropDirectWritePages(path, fi);

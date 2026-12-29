@@ -208,6 +208,33 @@ def t_own_writes_survive_page_drops(ctx):
                             f'node: {r}')
 
 
+@test('xnode_writers_share_a_page', 'dist', min_nodes=2)
+def t_writers_share_a_page(ctx):
+  """Every node keeps overwriting its own 64-byte records of the same two
+  pages. No completed write may be undone by a neighbour's, and each node
+  sees its own at once; at the end every node reads everybody's last ones."""
+  n, secs = len(ctx.hosts), 30
+  for rnd in range(3):
+    p = ctx.p(f'page{rnd}')
+    ctx.ok(0, 'write_file', path=p, size=2 * 4096, seed=1)
+    out = {}
+
+    def write(i):
+      out[i] = ctx.ok(i, 'share_page', path=p, who=i, n=n, secs=secs,
+                      seed=rnd, timeout=secs + 60)
+    ctx.each(write)
+    last = [[i, rec, gen] for i in out for rec, gen in out[i]['last']]
+    ctx.note(f'writes {[out[i]["writes"] for i in sorted(out)]}, read back '
+             f'old for a moment {[out[i]["n_old"] for i in sorted(out)]}')
+    for i in range(n):
+      ctx.check(not out[i]['reader_errors'], f'readers failed on node{i}')
+      ctx.check(not out[i]['stuck'], f'completed writes stayed invisible to '
+                                     f'their own node{i}: {out[i]["stuck"]}')
+      bad = ctx.ok(i, 'check_shared_page', path=p, last=last)
+      ctx.check(not bad, f'node{i} misses {len(bad)} of {len(last)} last '
+                         f'writes [writer, record, write, found]: {bad[:6]}')
+
+
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
 def t_unlink_rename(ctx):
   """unlink / rename / mkdir / rmdir on node A are seen on node B."""

@@ -1440,6 +1440,12 @@ print(json.dumps({'bad': bad}))
   def op_spin_pages(self, path, first, count, secs):
     return coherence.spin_pages(path, first, count, secs)
 
+  def op_share_page(self, path, who, n, secs, seed=0):
+    return coherence.share_page(path, who, n, secs, seed=seed)
+
+  def op_check_shared_page(self, path, last):
+    return coherence.check_shared_page(path, last)
+
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""
     return coherence.mmap_rw_fault(path, opt2)

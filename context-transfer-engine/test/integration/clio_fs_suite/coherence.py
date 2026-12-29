@@ -19,6 +19,7 @@ long run is diagnosable from the result alone.
 import ctypes
 import mmap
 import os
+import random
 import struct
 import threading
 import time
@@ -489,3 +490,56 @@ def spin_pages(path, first, count, secs):
     n += 1
   os.close(fd)
   return n
+
+
+SLOT = 64  # bytes of one record in share_page: 64 to a page
+
+
+def _slot_bytes(who, gen):
+  return (who.to_bytes(4, 'little') + gen.to_bytes(4, 'little')) * (SLOT // 8)
+
+
+def share_page(path, who, n, secs, pages=2, readers=2, seed=0):
+  """Overwrite this node's records of a few pages it shares with n - 1 other
+  writers (every n-th record, so each page holds everybody's), reading each
+  back at once, while `readers` processes keep the pages in this node's cache.
+
+  @return {'writes', 'last': record -> its last write, 'n_old': reads that
+           missed the node's own completed write, 'stuck': those that still
+           did 200 ms later}
+  """
+  mine = list(range(who, pages * PAGE // SLOT, n))
+  rng = random.Random(seed * 1000 + who)
+  fd = os.open(path, os.O_RDWR)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  last, stuck, n_old, gen = {}, [], 0, 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    rec = rng.choice(mine)
+    want = _slot_bytes(who, gen)
+    os.pwrite(fd, want, rec * SLOT)
+    last[rec] = gen
+    if os.pread(fd, SLOT, rec * SLOT) == want:
+      continue
+    n_old += 1
+    time.sleep(0.2)
+    got = os.pread(fd, SLOT, rec * SLOT)
+    if got != want:
+      stuck.append([rec, gen, got[:8].hex()])
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'last': sorted(last.items()), 'n_old': n_old,
+          'stuck': stuck, 'reader_errors': len(errs)}
+
+
+def check_shared_page(path, last):
+  """Compare records with their last writes.
+
+  @param last [[who, record, gen], ...]
+  @return those that differ, as [who, record, gen, bytes found]
+  """
+  with open(path, 'rb') as f:
+    data = f.read()
+  return [[w, r, g, data[r * SLOT:r * SLOT + 8].hex()] for w, r, g in last
+          if data[r * SLOT:(r + 1) * SLOT] != _slot_bytes(w, g)]
