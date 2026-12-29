@@ -180,6 +180,34 @@ def t_read_after_write_shared(ctx):
                      f'by the other node: {bad[:3]}')
 
 
+@test('xnode_own_writes_survive_page_drops', 'dist', min_nodes=2)
+def t_own_writes_survive_page_drops(ctx):
+  """Another node keeps writing other pages of a file, so this node's mount
+  keeps dropping the file's cached pages. A drop that hits a page whose write
+  is still on its way must not leave the old bytes in the cache (#1814)."""
+  p = ctx.p('own')
+  pages, secs = 16, 40
+  ctx.ok(0, 'write_file', path=p, size=4 * pages * 4096, seed=1)
+  out = {}
+
+  def spin():
+    time.sleep(2)  # the first opens come first: they go through the cache
+    out['others'] = ctx.ok(1, 'spin_pages', path=p, first=2 * pages,
+                           count=pages, secs=secs - 4, timeout=secs + 60)
+
+  t = threading.Thread(target=spin)
+  t.start()
+  r = ctx.ok(0, 'reread_own', path=p, secs=secs, pages=pages,
+             timeout=secs + 60)
+  t.join()
+  ctx.note(f'{r["writes"]} own writes, {out.get("others")} by the other node, '
+           f'{r["n_old"]} read back old for a moment')
+  ctx.check(out.get('others', 0) > 0, 'the other node wrote nothing')
+  ctx.check(not r['reader_errors'], f'readers failed: {r}')
+  ctx.check(not r['stuck'], f'completed writes stayed invisible to their own '
+                            f'node: {r}')
+
+
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
 def t_unlink_rename(ctx):
   """unlink / rename / mkdir / rmdir on node A are seen on node B."""

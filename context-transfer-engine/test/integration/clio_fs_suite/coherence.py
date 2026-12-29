@@ -430,3 +430,62 @@ def cycle_write(path, secs, size=655360, readers=4):
       os.waitpid(pid, 0)
   os.unlink(path)
   return {'loops': loops, 'bad': bad}
+
+
+def _spin_reader(path, size, secs):
+  """Fork a process that keeps reading a file through the page cache."""
+  pid = os.fork()
+  if pid == 0:
+    rc = 0
+    try:
+      fd = os.open(path, os.O_RDONLY)
+      t_end = time.monotonic() + secs
+      while time.monotonic() < t_end:
+        os.pread(fd, size, 0)
+    except BaseException:  # pylint: disable=broad-except
+      rc = 1
+    os._exit(rc)  # pylint: disable=protected-access
+  return pid
+
+
+def reread_own(path, secs, pages=16, readers=3):
+  """Overwrite whole pages through the page cache and read each one back,
+  while `readers` processes keep reading them. Meant to run while another
+  node writes other pages of the file (spin_pages).
+
+  @return {'writes', 'old': pages that came back with old bytes, 'stuck':
+           those still old 200 ms later}
+  """
+  fd = os.open(path, os.O_RDWR)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  old, stuck, gen = [], [], 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    page = gen % pages
+    want = gen.to_bytes(8, 'little') * (PAGE // 8)
+    os.pwrite(fd, want, page * PAGE)
+    got = os.pread(fd, PAGE, page * PAGE)
+    if got == want:
+      continue
+    old.append([gen, int.from_bytes(got[:8], 'little')])
+    time.sleep(0.2)
+    got = os.pread(fd, PAGE, page * PAGE)
+    if got != want:
+      stuck.append([gen, int.from_bytes(got[:8], 'little')])
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'old': old[:5], 'n_old': len(old), 'stuck': stuck,
+          'reader_errors': len(errs)}
+
+
+def spin_pages(path, first, count, secs):
+  """Keep overwriting pages [first, first + count). @return the writes made"""
+  fd = os.open(path, os.O_RDWR)
+  n = 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end:
+    os.pwrite(fd, bytes([n % 256]) * PAGE, (first + n % count) * PAGE)
+    n += 1
+  os.close(fd)
+  return n

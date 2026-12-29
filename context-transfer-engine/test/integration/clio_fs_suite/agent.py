@@ -1434,6 +1434,12 @@ print(json.dumps({'bad': bad}))
     import hole_model
     return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed, **kw)
 
+  def op_reread_own(self, path, secs, pages=16, readers=3):
+    return coherence.reread_own(path, secs, pages, readers)
+
+  def op_spin_pages(self, path, first, count, secs):
+    return coherence.spin_pages(path, first, count, secs)
+
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""
     return coherence.mmap_rw_fault(path, opt2)
