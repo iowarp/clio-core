@@ -520,6 +520,10 @@ class Cluster:
     # New dirty data that starts a flush (MiB); unset: the module's default.
     dirty_mb = os.environ.get('CLIO_FS_SUITE_FLUSH_DIRTY_MB', '')
     dirty_mb = f'    flush_dirty_mb: {dirty_mb}\n' if dirty_mb else ''
+    # Writes this large (KiB) skip the write-back cache; unset: the default.
+    around = os.environ.get('CLIO_FS_SUITE_WRITE_AROUND_KB', '')
+    if around and self.cache == 'write_back':
+      dirty_mb += f'    write_around_kb: {around}\n'
     if self.profile == 'persistent_norepl':
       # Nothing but fsync may move bytes off the RAM tier: no replica on the
       # disk tier, and the periodic volatile->disk flush pushed out an hour.

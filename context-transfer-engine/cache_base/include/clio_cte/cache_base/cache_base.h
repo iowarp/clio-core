@@ -879,6 +879,25 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
       clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> task,
       clio::cte::core::MultiPutBatchView &batch);
   /**
+   * Whether a write skips the write-back cache (write_around_kb).
+   * @param key the blob's cache key
+   * @param owner the blob's owner container
+   * @param size bytes written
+   * @return true when this node owns the blob, has no copy of it, and the
+   *         write is large enough
+   */
+  bool WritesAround(const std::string &key, clio::run::u32 owner,
+                    clio::run::u64 size);
+  /**
+   * Whether a whole batch skips the write-back cache.
+   * @param task the batch
+   * @param batch its attached view
+   * @return true when WritesAround holds for every record, and persistent
+   *         treats none of them specially
+   */
+  bool BatchWritesAround(const clio::cte::core::MultiPutBlobTask &task,
+                         clio::cte::core::MultiPutBatchView &batch);
+  /**
    * A batch the cache does not absorb (write-through, draining, or a range
    * another node flushed here): every record's lock is held across the
    * forward and the drop of its copies (see MultiPutBlob), and persistent

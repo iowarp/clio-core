@@ -1946,11 +1946,11 @@ clio::run::TaskResume CacheBase::AbsorbLocked(
   {
     const std::string name = task->blob_name_.str();
     const bool here = owner == container_id_;
-    bool bypass = false;
-    CLIO_CO_AWAIT(MakeRoom(key, end - off, &bypass));
+    bool bypass = WritesAround(key, owner, end - off);
+    if (!bypass) CLIO_CO_AWAIT(MakeRoom(key, end - off, &bypass));
     if (bypass) {
-      // Volatile is full of dirty copies and holds none of this blob: the
-      // put would be refused and written through anyway.
+      // A large new write, or volatile is full of dirty copies and holds none
+      // of this blob: the put would be refused and written through anyway.
       CLIO_CO_AWAIT(PutThrough(task, owner));
       CLIO_CO_RETURN;
     }
@@ -2097,6 +2097,28 @@ clio::run::TaskResume CacheBase::MultiPutFanOut(
   CLIO_TASK_BODY_END
 }
 
+bool CacheBase::WritesAround(const std::string &key, clio::run::u32 owner,
+                             clio::run::u64 size) {
+  return IsWriteBack() && params_.write_around_kb_ != 0 &&
+         size >= (static_cast<clio::run::u64>(params_.write_around_kb_) << 10) &&
+         owner == container_id_ && !Cached(key);
+}
+
+bool CacheBase::BatchWritesAround(const core::MultiPutBlobTask &task,
+                                  core::MultiPutBatchView &batch) {
+  if (!IsWriteBack() || params_.write_around_kb_ == 0) return false;
+  for (size_t i = 0; i < batch.size(); ++i) {
+    const core::MultiPutDesc &d = batch.descs_[i];
+    if (!batch.RecordValid(i) || IsSpecial(d.flags_, task.context_) ||
+        StandsIn(d.tag_id_, d.blob_name_) ||
+        !WritesAround(Key(d.tag_id_, d.blob_name_),
+                      OwnerOf(d.tag_id_, d.blob_name_), d.size_)) {
+      return false;
+    }
+  }
+  return batch.size() != 0;
+}
+
 clio::run::TaskResume CacheBase::MultiPutThrough(
     clio::run::shared_ptr<core::MultiPutBlobTask> task,
     core::MultiPutBatchView &batch, bool attached) {
@@ -2118,13 +2140,19 @@ clio::run::TaskResume CacheBase::MultiPutThrough(
     // A copy's dirty ranges land before the batch, which may overwrite
     // them; no copy can be refilled until the locks are released.
     for (size_t i = 0; i < keys.size(); ++i) CLIO_CO_AWAIT(Lock(keys[i]));
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (!Cached(keys[i])) continue;
-      clio::run::u32 r = 0;
-      CLIO_CO_AWAIT(Drop(keys[i], true, &r));
+    clio::run::u32 rc = 0;
+    for (size_t i = 0; i < keys.size() && rc == 0; ++i) {
+      if (Cached(keys[i])) CLIO_CO_AWAIT(Drop(keys[i], true, &rc));
     }
-    CLIO_CO_AWAIT(ForwardToCore(Method::kMultiPutBlob,
-                                task.template Cast<clio::run::Task>()));
+    if (rc == 0) {
+      CLIO_CO_AWAIT(ForwardToCore(Method::kMultiPutBlob,
+                                  task.template Cast<clio::run::Task>()));
+    } else {
+      // An older range that did not land is still held, and would land over
+      // the batch later: nothing of the batch is written.
+      if (task->first_rc_ == 0) task->first_rc_ = static_cast<int>(rc);
+      task->SetReturnCode(rc);
+    }
     for (size_t i = 0; i < keys.size(); ++i) Unlock(keys[i]);
   }
   CLIO_CO_RETURN;
@@ -2249,7 +2277,8 @@ clio::run::TaskResume CacheBase::MultiPutBlob(
       task->SetReturnCode(core::kBlobOwnerDownRc);
       CLIO_CO_RETURN;
     }
-    if (!HasPersistent() || !attached || !slot.Admitted() || land) {
+    if (!HasPersistent() || !attached || !slot.Admitted() || land ||
+        BatchWritesAround(*task, batch)) {
       CLIO_CO_AWAIT(MultiPutThrough(task, batch, attached));
       CLIO_CO_RETURN;
     }

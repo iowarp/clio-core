@@ -858,6 +858,11 @@ compose:
     # data were written since the last one started, so flushing keeps pace
     # with the writes and an fsync finds little left to do. 0 = off.
     flush_dirty_mb: 256
+    # Write around: a write of at least this many KiB to a blob this node owns
+    # and holds no copy of goes straight to the persistent core. Buffering a
+    # stream of whole 1 MiB pages costs memory copies and saves no device
+    # write; small writes are still buffered. 0 = off.
+    write_around_kb: 0
     # Write-back buffers a write on the node that makes it; a flush sends
     # each range of another node's blob to that blob's owner, landing it
     # through this pool there (the shm cache above, which then invalidates
