@@ -91,7 +91,7 @@ class Store {
   bool CheckRoom(clio::run::u64 written);
   /** @return bytes admitted since the store was opened */
   clio::run::u64 Admitted() const {
-    return admitted_.load(std::memory_order_relaxed);
+    return admitted_.load(std::memory_order_acquire);
   }
   /**
    * Whether half of what the last CheckRoom allowed is used up, so that a
@@ -105,6 +105,10 @@ class Store {
   /** @return whether the last CheckRoom found plenty: a new count is all that
    *  RoomLow() then asks for, and nothing has to be freed soon */
   bool Roomy() const;
+  /** @return the bytes the last CheckRoom allowed on top of what it counted */
+  clio::run::u64 Granted() const {
+    return granted_.load(std::memory_order_relaxed);
+  }
   /**
    * Take room for a change that makes the store grow. A change of the
    * namespace is only written back later, so it is counted here when it is
@@ -115,7 +119,7 @@ class Store {
   bool Admit(clio::run::u64 bytes) {
     if (Full()) return false;
     const clio::run::u64 end =
-        admitted_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+        admitted_.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
     if (end <= admit_limit_.load(std::memory_order_relaxed)) return true;
     admitted_.fetch_sub(bytes, std::memory_order_relaxed);
     return false;

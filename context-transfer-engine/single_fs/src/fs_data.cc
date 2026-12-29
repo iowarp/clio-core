@@ -332,9 +332,13 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
     const u64 page = cur / kPageSize;
     const bool is_new = std::binary_search(fresh.begin(), fresh.end(), page);
     const u32 flags = is_new ? clio::cte::core::kCtePutNewBlob : 0u;
-    if (!have_lock) {
-      rc = AdmitData(NewSpace(page, po + len, old_size, is_new));
-      if (rc != 0) break;
+    const u64 space =
+        have_lock ? 0 : NewSpace(page, po + len, old_size, is_new);
+    data_putting_.fetch_add(space);  // before it is admitted: see CountRoom
+    rc = AdmitData(space);
+    if (rc != 0) {
+      data_putting_.fetch_sub(space);
+      break;
     }
     data_written_.fetch_add(len, std::memory_order_relaxed);
     rc = store_.PutPage(ino, page, po, len, buf + done, flags);
@@ -344,6 +348,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
         rc = store_.PutPage(ino, page, po, len, buf + done, flags);
       }
     }
+    data_putting_.fetch_sub(space);
     if (rc == 0) done += len;
   }
   // Before LowerHeld: an appender holding the size lock may be waiting.
@@ -436,7 +441,12 @@ std::int64_t Fs::Append(u64 ino, const char *buf, size_t n) {
   }
   // Before the size lock, which making room must not wait under. Another
   // append may move the end meanwhile; what is needed stays about the same.
-  rc = AdmitData(DeviceBytes(size + n) - DeviceBytes(size));
+  const u64 space = DeviceBytes(size + n) - DeviceBytes(size);
+  data_putting_.fetch_add(space);
+  // Taken off again on every way out, after the puts.
+  const std::unique_ptr<std::atomic<u64>, std::function<void(std::atomic<u64> *)>>
+      putting(&data_putting_, [space](std::atomic<u64> *p) { *p -= space; });
+  rc = AdmitData(space);
   if (rc != 0) return -rc;
   std::lock_guard<std::mutex> sl(*size_mu);  // appends on this file serialize
   {

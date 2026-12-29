@@ -589,6 +589,14 @@ class Fs {
    *  and 1 KiB for its share of a directory block and of the journal. Longer
    *  names are added by NameRoom. */
   static constexpr u64 kCreateRoom = 9 * 1024;
+  /**
+   * Count the free space again without writing anything back: the core holds
+   * all that was admitted but data being put and names not stored yet, which
+   * are taken off. Only while there is plenty; caller holds dmu_.
+   * @return false if a write-back has to come first: little space is left, or
+   *         much of what was admitted is names not stored yet
+   */
+  bool CountRoom();
   /** The two slots of a new directory's first block. */
   static constexpr u64 kDirRoom = 8 * 1024;
   /** @return bytes a name takes in both slots of a half-full block */
@@ -600,7 +608,11 @@ class Fs {
    * @return false if there is none left: return kNoRoom
    */
   bool AdmitLocked(u64 bytes) {
-    if (!store_.Admit(bytes)) return false;
+    names_admitted_.fetch_add(bytes);  // first: see CountRoom
+    if (!store_.Admit(bytes)) {
+      names_admitted_.fetch_sub(bytes);
+      return false;
+    }
     if (store_.RoomLow()) {
       sync_asked_ = true;
       stop_cv_.notify_all();
@@ -884,6 +896,9 @@ class Fs {
   std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
   std::atomic<bool> writing_back_{false};  ///< WriteBack runs
   std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
+  std::atomic<u64> data_putting_{0};    ///< admitted data not in the core yet
+  std::atomic<u64> names_admitted_{0};  ///< admitted for namespace changes
+  std::atomic<u64> names_written_{0};   ///< names_admitted_ the core holds
   std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() whose items
                                           ///< the core holds (WriteBack)
   u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)

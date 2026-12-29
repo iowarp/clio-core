@@ -217,7 +217,7 @@ used.</p>
   covers the items of the round before, whose superblock follows it. A
   write-back somebody waits for (low space or memory, unmount) does all three.
   Low space means less than about 4 GiB free: above that, the count of the free
-  space that is due each time a quarter of it was used takes a background round.</li>
+  space that is due each time a quarter of it was used takes no write-back, or a background round when many new names are not stored yet.</li>
   <li><strong>fsync.</strong> <code>SyncTag</code> of the data tag, unless a
   sync that started after the file's last write already succeeded (concurrent
   fsyncs share one sync); then report any sticky write error and wait until

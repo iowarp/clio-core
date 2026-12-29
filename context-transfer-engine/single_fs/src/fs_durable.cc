@@ -748,6 +748,18 @@ int Fs::AdmitData(u64 bytes) {
   return 0;
 }
 
+bool Fs::CountRoom() {
+  if (!store_.Roomy()) return false;
+  // Admitted() first: what is done after it only makes the core's count
+  // larger, and what is admitted after it is not taken as written.
+  const u64 admitted = store_.Admitted();
+  const u64 pending =
+      data_putting_.load() + names_admitted_.load() - names_written_.load();
+  if (pending > store_.Granted() / 4) return false;
+  return store_.CheckRoom(admitted - std::min(admitted, pending)) &&
+         store_.Roomy();
+}
+
 bool Fs::MakeRoom(u64 need) {
   // With nothing deleted since a try that found no room, another one can only
   // help if somebody else uses the core: ask now and then, not for every call.
@@ -893,11 +905,13 @@ struct Fs::Round {
   u64 s_seq = 0;        ///< S: every record up to it is in the items
   u64 first_chunk = 0;  ///< where replay after W = S starts
   u64 admitted = 0;     ///< Store::Admitted() it covers
+  u64 names = 0;        ///< names_admitted_ it covers
   u64 generation = 0;   ///< the runtime that took the items
 };
 
 void Fs::CaptureLocked(Round *r, bool have_chunk, const Chunk &chunk) {
   r->admitted = store_.Admitted();  // under mu_, so all of it is applied
+  r->names = names_admitted_.load();
   r->s_seq = have_chunk ? chunk.last_seq : durable_seq_.load();
   // Frees at or before S not deleted yet: the superblock carries them,
   // since W passing S lets their records leave the journal.
@@ -1039,6 +1053,7 @@ int Fs::WriteBackHeld(bool finish) {
   if (rc == 0) rc = store_.SyncMeta(finish);
   if (rc != 0) return rc;  // items stay dirty; W does not move
   admitted_written_.store(round->admitted);  // the core's count has them
+  names_written_.store(round->names);
   const size_t items = round->inodes.size() + round->blocks.size();
   if (finish) {
     rc = FinishRound(*round, true);
@@ -1151,6 +1166,12 @@ void Fs::WriteBackLoop() {
     const bool waits =
         WriteBackWaits(written - seen, static_cast<u64>(since), opt_);
     seen = written;
+    if (sync_asked_.load() && cached_bytes_.load() <= opt_.cache_bytes) {
+      // Asked for each time a quarter of the space was used: with plenty left
+      // a new count will do, and a large write is spared a flush.
+      std::lock_guard<std::mutex> dg(dmu_);
+      if (CountRoom()) sync_asked_ = false;
+    }
     if (cached_bytes_.load() > opt_.cache_bytes || sync_asked_.load() ||
         (now >= due && since >= static_cast<std::int64_t>(opt_.writeback_ms) &&
          !waits)) {
