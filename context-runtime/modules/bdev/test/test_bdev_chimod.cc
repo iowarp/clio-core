@@ -520,43 +520,52 @@ TEST_CASE("bdev_lazy_file_growth", "[bdev][file][growth]") {
     REQUIRE(final_size > static_cast<clio::run::i64>(2 * kGrowthUnit));
     REQUIRE(final_size <= static_cast<clio::run::i64>(kCapacity));
   }
+}
 
-  SECTION("A file that keeps growing takes larger steps") {
-    REQUIRE(g_initialized);
-    constexpr clio::run::u64 kUnit = 1024 * 1024;
-    constexpr int kUnits = 64;
-    clio::run::PoolId custom_pool_id(157, 0);
-    clio::run::bdev::Client client(custom_pool_id);
-    auto create_task = client.AsyncCreate(
-        clio::run::PoolQuery::Dynamic(), fixture.getTestFile(), custom_pool_id,
-        clio::run::bdev::BdevType::kFile, 2 * kUnits * kUnit, 32, 4096,
-        /*perf_metrics=*/nullptr, /*alloc_log_path=*/"", kUnit);
-    create_task.Wait();
-    REQUIRE(create_task->GetReturnCode() == 0);
-    client.pool_id_ = create_task->new_pool_id_;
-    auto pool_query = clio::run::PoolQuery::DirectHash(0);
-    clio::run::u64 used = 0;
-    clio::run::i64 last = file_size_of(fixture.getTestFile());
-    int steps = 0;
-    for (int i = 0; i < kUnits; ++i) {
-      auto alloc = client.AsyncAllocateBlocks(pool_query, kUnit);
-      alloc.Wait();
-      REQUIRE(alloc->return_code_ == 0);
-      for (const auto &b : alloc->blocks_) {
-        used = std::max<clio::run::u64>(used, b.offset_ + b.size_);
-      }
-      const clio::run::i64 size = file_size_of(fixture.getTestFile());
-      REQUIRE(size >= static_cast<clio::run::i64>(used));  // always backed
-      REQUIRE(size <= static_cast<clio::run::i64>(used + 16 * kUnit));
-      REQUIRE(size % static_cast<clio::run::i64>(kUnit) == 0);
-      if (size != last) ++steps;
-      last = size;
-      // The free space of the disk is sampled in the background.
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+/** Every growth pauses the writes to the file, so one that keeps growing must
+ *  take ever larger steps, and still back every block it hands out. */
+TEST_CASE("bdev_file_growth_steps", "[bdev][file][growth]") {
+  BdevChimodFixture fixture;
+  if (fixture.getNumContainers() != 1) return;  // stats the file locally
+  auto file_size_of = [](const std::string &path) -> clio::run::i64 {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return -1;
+    return static_cast<clio::run::i64>(st.st_size);
+  };
+  REQUIRE(g_initialized);
+  constexpr clio::run::u64 kUnit = 1024 * 1024;
+  constexpr int kUnits = 64;
+  clio::run::PoolId custom_pool_id(157, 0);
+  clio::run::bdev::Client client(custom_pool_id);
+  auto create_task = client.AsyncCreate(
+      clio::run::PoolQuery::Dynamic(), fixture.getTestFile(), custom_pool_id,
+      clio::run::bdev::BdevType::kFile, 2 * kUnits * kUnit, 32, 4096,
+      /*perf_metrics=*/nullptr, /*alloc_log_path=*/"", kUnit);
+  create_task.Wait();
+  REQUIRE(create_task->GetReturnCode() == 0);
+  client.pool_id_ = create_task->new_pool_id_;
+  auto pool_query = clio::run::PoolQuery::DirectHash(0);
+  clio::run::u64 used = 0;
+  clio::run::i64 last = file_size_of(fixture.getTestFile());
+  int steps = 0;
+  for (int i = 0; i < kUnits; ++i) {
+    auto alloc = client.AsyncAllocateBlocks(pool_query, kUnit);
+    alloc.Wait();
+    REQUIRE(alloc->return_code_ == 0);
+    for (const auto &b : alloc->blocks_) {
+      used = std::max<clio::run::u64>(used, b.offset_ + b.size_);
     }
-    INFO("growth steps: " << steps);
-    REQUIRE(steps < kUnits / 2);
+    const clio::run::i64 size = file_size_of(fixture.getTestFile());
+    REQUIRE(size >= static_cast<clio::run::i64>(used));  // always backed
+    REQUIRE(size <= static_cast<clio::run::i64>(used + 16 * kUnit));
+    REQUIRE(size % static_cast<clio::run::i64>(kUnit) == 0);
+    if (size != last) ++steps;
+    last = size;
+    // The free space of the disk is sampled in the background.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
+  INFO("growth steps: " << steps);
+  REQUIRE(steps < kUnits / 2);
 }
 
 /**
