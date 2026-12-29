@@ -15,7 +15,7 @@ import threading
 import time
 
 from cluster import parallel, sh
-from suite import test
+from suite import TestUnsupported, test
 
 MiB = 1 << 20
 VIS_TIMEOUT = 5.0
@@ -1417,6 +1417,8 @@ def t_trunc_fails_when_writer_cannot_land(ctx):
   cannot (here held by a test hook) fails the truncate with EIO and leaves
   the file as it was, since a page it lands later would survive the cut.
   Once it can, the truncate succeeds."""
+  if os.environ.get('CLIO_FS_SUITE_SHM_CACHE', '1') == '0':
+    raise TestUnsupported('without the shm cache no node buffers writes')
   a, b = 0, 1
   p = ctx.p('tfl')
   size = 4 * MiB

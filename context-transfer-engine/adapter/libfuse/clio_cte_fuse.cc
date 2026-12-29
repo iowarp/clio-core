@@ -14,7 +14,9 @@
  * (attribute and name timeouts, pages across opens, the writeback cache) is
  * the filesystem's answer to Filesystem::CacheHints(): it knows who else can
  * change its files. CLIO_FUSE_{ATTR,ENTRY,NEGATIVE}_TIMEOUT,
- * CLIO_FUSE_KEEP_PAGES and CLIO_FUSE_WRITEBACK override it. A file written
+ * CLIO_FUSE_KEEP_PAGES and CLIO_FUSE_WRITEBACK override it. When cached
+ * pages are dropped is decided here, on what the filesystem reports of other
+ * clients' changes (OpenPaths). A file written
  * through the mount is the same file the POSIX/STDIO/MPI-IO adapters and the
  * HDF5 VFD see.
  *
