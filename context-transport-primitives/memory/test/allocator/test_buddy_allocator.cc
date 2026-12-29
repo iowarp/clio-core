@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include "allocator_test.h"
 #include "clio_ctp/memory/backend/malloc_backend.h"
 #include "clio_ctp/memory/backend/posix_mmap.h"
@@ -759,4 +760,96 @@ TEST_CASE("BuddyAllocator Regression - Fix7and8: AllocateSmall finds larger free
   for (auto &p : drain_ptrs) {
     alloc->Free(p);
   }
+}
+
+namespace {
+
+/**
+ * Time allocations of one size, none of them freed meanwhile.
+ * @param alloc the allocator
+ * @param size bytes each
+ * @param count how many
+ * @param out receives them
+ * @return the time taken in ms
+ */
+double TimeAllocations(ctp::ipc::BuddyAllocator *alloc, size_t size,
+                       size_t count,
+                       std::vector<ctp::ipc::FullPtr<char>> *out) {
+  const auto start = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < count; ++i) {
+    out->push_back(alloc->template Allocate<char>(size));
+  }
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+}  // namespace
+
+/**
+ * Free pages a little too small for a request share its size class. Reads of
+ * mixed sizes leave thousands of them; walking them all made each allocation
+ * of a mount's reads slower than the one before.
+ */
+TEST_CASE("BuddyAllocator - many free pages too small for the request",
+          "[BuddyAllocator][regression]") {
+  constexpr size_t kSmaller = 40 * 1024;
+  constexpr size_t kWanted = 48 * 1024;
+  constexpr size_t kPages = 8000;
+  constexpr size_t kCount = 500;
+  ctp::ipc::MallocBackend backend;
+  backend.shm_init(ctp::ipc::MemoryBackendId(0, 0),
+                   (kPages + 1) * (kSmaller + 64) +
+                       2 * (kCount + 1) * (kWanted + 64) + (1UL << 20));
+  auto *alloc = backend.MakeAlloc<ctp::ipc::BuddyAllocator>();
+
+  std::vector<ctp::ipc::FullPtr<char>> clean, small, wanted;
+  const double without = TimeAllocations(alloc, kWanted, kCount, &clean);
+  (void)TimeAllocations(alloc, kSmaller, kPages, &small);
+  for (auto &p : small) {
+    REQUIRE_FALSE(p.IsNull());
+    alloc->Free(p);
+  }
+  const double with = TimeAllocations(alloc, kWanted, kCount, &wanted);
+  INFO("without small pages " << without << " ms, with " << with << " ms");
+  // A walk of all of them takes hundreds of times as long.
+  REQUIRE(with < 40 * without + 1.0);
+  for (auto *v : {&clean, &wanted}) {
+    for (auto &p : *v) {
+      REQUIRE_FALSE(p.IsNull());
+      std::memset(p.ptr_, 0x5a, kWanted);
+      alloc->Free(p);
+    }
+  }
+}
+
+/** The one page that fits is found however far down its list it is. */
+TEST_CASE("BuddyAllocator - the last fitting page is found",
+          "[BuddyAllocator][regression]") {
+  constexpr size_t kSmaller = 40 * 1024;
+  constexpr size_t kWanted = 48 * 1024;
+  ctp::ipc::MallocBackend backend;
+  backend.shm_init(ctp::ipc::MemoryBackendId(0, 0), 16UL << 20);
+  auto *alloc = backend.MakeAlloc<ctp::ipc::BuddyAllocator>();
+
+  auto fits = alloc->template Allocate<char>(kWanted);
+  REQUIRE_FALSE(fits.IsNull());
+  std::vector<ctp::ipc::FullPtr<char>> small;
+  while (true) {
+    auto p = alloc->template Allocate<char>(kSmaller);
+    if (p.IsNull()) break;
+    small.push_back(p);
+  }
+  REQUIRE(small.size() > 200);
+  // Freed first, so every second small page lies before it on the list. The
+  // pages between stay in use: nothing can be merged into a larger one.
+  alloc->Free(fits);
+  for (size_t i = 1; i < small.size(); i += 2) alloc->Free(small[i]);
+
+  auto again = alloc->AllocateOffsetNoCoalesce(kWanted);
+  REQUIRE_FALSE(again.IsNull());
+  REQUIRE(again.load() == fits.shm_.off_.load());
+  REQUIRE(alloc->AllocateOffsetNoCoalesce(kWanted).IsNull());
+  alloc->FreeOffset(again);
+  for (size_t i = 0; i < small.size(); i += 2) alloc->Free(small[i]);
 }
