@@ -169,6 +169,8 @@ struct Handle {
   int fd = -1;
   bool append = false;
   bool direct = false;  ///< past the page cache, by FsOpenHints
+  /** Writes of it under way that hold pages locked in the kernel. */
+  std::atomic<int> writes{0};
 };
 
 Handle *H(const fuse_file_info *fi) {
@@ -234,16 +236,24 @@ class PageDropper {
   /** Queue a drop of `path`'s pages; wait for it at most `ms`
    *  (0: not at all). */
   void DropAndWait(struct fuse *f, std::string path, int ms) {
-    std::unique_lock<std::mutex> l(mu_);
+    WaitFor(Queue(f, std::move(path)), ms);
+  }
+  /** Queue a drop of `path`'s pages. @return its number, for WaitFor */
+  uint64_t Queue(struct fuse *f, std::string path) {
+    std::lock_guard<std::mutex> l(mu_);
     if (!started_) {
       started_ = true;
       std::thread([this] { Loop(); }).detach();
     }
     q_.emplace_back(f, std::move(path));
-    const uint64_t seq = ++queued_;
     cv_.notify_all();
-    done_cv_.wait_for(l, std::chrono::milliseconds(ms),
-                      [&] { return done_ >= seq; });
+    return ++queued_;
+  }
+  /** Wait at most `ms` for a queued drop. @return whether it is done */
+  bool WaitFor(uint64_t seq, int ms) {
+    std::unique_lock<std::mutex> l(mu_);
+    return done_cv_.wait_for(l, std::chrono::milliseconds(ms),
+                             [&] { return done_ >= seq; });
   }
 
  private:
@@ -397,12 +407,17 @@ class OpenPaths {
                                             : std::next(it);
       }
     }
+    if (all.empty()) return;
+    uint64_t seq = 0;
+    for (const std::string &p : all) seq = Dropper()->Queue(f, p);
     // Bounded: the kernel holds a page locked while a write of part of it
-    // waits for this process.
+    // waits for this process. A write under way here may itself wait for
+    // another node to drop its pages, which waits for its own write, which
+    // waits for this drop (appends from every node): do not wait then. The
+    // drop goes through as soon as the write is answered.
     constexpr int kDropWaitMs = 50;
-    size_t left = all.size();
-    for (const std::string &p : all) {
-      Dropper()->DropAndWait(f, p, --left == 0 ? kDropWaitMs : 0);
+    for (int ms = 0; ms < kDropWaitMs && !Writing(id); ++ms) {
+      if (Dropper()->WaitFor(seq, 1)) return;
     }
   }
 
@@ -413,6 +428,17 @@ class OpenPaths {
     uint64_t id = 0;       ///< FsOpenHints::file_id
     uint64_t foreign = 0;  ///< FsOpenHints::foreign when its pages were new
   };
+  /** Whether a write through the page cache is under way to a file (0: to
+   *  any). */
+  bool Writing(uint64_t id) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto &kv : paths_) {
+      if ((id == 0 || kv.second.id == id) && kv.first->writes.load() != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
   /** Whether `p` is `dir` or lies below it. */
   static bool Under(const std::string &p, const std::string &dir) {
     return p.compare(0, dir.size(), dir) == 0 &&
@@ -969,8 +995,10 @@ int Write(const char *path, const char *buf, size_t size, FuseOff off,
   Handle *h = H(fi);
   errno = 0;
   // O_APPEND: the filesystem places the bytes at its own end of file.
+  if (!h->direct) h->writes.fetch_add(1);
   const auto n = h->append ? g_fs->WriteFd(h->fd, buf, size)
                            : g_fs->PwriteFd(h->fd, buf, size, off);
+  if (!h->direct) h->writes.fetch_sub(1);
   if (n < 0) return Err();
   if (n > 0) {
     DropDirectWritePages(path, fi);
