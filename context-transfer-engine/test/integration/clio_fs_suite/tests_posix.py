@@ -758,7 +758,7 @@ def t_unlinked_open_file(ctx):
 # and a writer that looks like a rank of a job on several nodes (its writes
 # may go past the page cache, FsOpenHints). Prints what the reader saw.
 _JOB_WRITER = r'''
-import json, mmap, os, subprocess, sys
+import json, mmap, os, subprocess, sys, time
 p, n, rec = sys.argv[1], 1 << 20, 47008
 keep = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
 os.write(keep, b'a' * n)
@@ -784,8 +784,23 @@ for i in range(20):
   w.stdin.write('%d %s\n' % (off, c)); w.stdin.flush()
   assert w.stdout.readline() == 'ok\n'
   want = c.encode() * rec
-  old['mmap'] += m[off:off + rec] != want
-  old['read'] += os.pread(rd, rec, off) != want
+  seen = m[off:off + rec] == want, os.pread(rd, rec, off) == want
+  old['mmap'] += not seen[0]
+  old['read'] += not seen[1]
+  if not all(seen) and 'first' not in old:
+    # Whose bytes are old: the kernel's, or the filesystem's? O_DIRECT
+    # passes the kernel's pages by.
+    dfd = os.open(p, os.O_RDONLY | os.O_DIRECT)
+    truth = []
+    for wait in (0, 0.2):
+      time.sleep(wait)
+      b = mmap.mmap(-1, n)
+      os.preadv(dfd, [b], 0)
+      truth.append(b[off:off + rec] == want)
+    os.close(dfd)
+    old['first'] = {'write': i, 'filesystem right': truth[0],
+                    'and 0.2 s later': truth[1],
+                    'reader then': os.pread(rd, rec, off) == want}
 w.stdin.close(); w.wait()
 print(json.dumps(old))
 '''
@@ -799,9 +814,13 @@ def t_job_writer_seen_by_reader(ctx):
   writes past the page cache that the reader reads from."""
   import json
   import shlex
-  r = ctx.ok(0, 'sh', cmd=f'python3 -c {shlex.quote(_JOB_WRITER)} '
-             f'{shlex.quote(ctx.p("job"))}', timeout=120)
-  ctx.check(r['rc'] == 0, f'the reader or writer failed: {r["err"][-600:]}')
-  old = json.loads(r['out'].strip().splitlines()[-1])
-  ctx.check(old == {'mmap': 0, 'read': 0},
-            f'writes (of 20) the reader did not see after they returned: {old}')
+  bad = {}
+  for k in range(20):
+    r = ctx.ok(0, 'sh', cmd=f'python3 -c {shlex.quote(_JOB_WRITER)} '
+               f'{shlex.quote(ctx.p(f"job{k}"))}', timeout=120)
+    ctx.check(r['rc'] == 0, f'the reader or writer failed: {r["err"][-600:]}')
+    old = json.loads(r['out'].strip().splitlines()[-1])
+    if old != {'mmap': 0, 'read': 0}:
+      bad[k] = old
+  ctx.check(not bad, f'{len(bad)} of 20 files: writes (of 20) the reader did '
+                     f'not see after they returned: {bad}')
