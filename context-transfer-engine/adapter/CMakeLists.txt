@@ -120,4 +120,3 @@ install(
         COMPONENT
         headers
 )
-install(DIRECTORY mapper DESTINATION include/adapter)

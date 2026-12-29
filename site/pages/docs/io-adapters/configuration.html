@@ -9,9 +9,9 @@ facts: Adapter config file | None ; Runtime config | CLIO_SERVER_CONF ; HDF5 str
 <h2 id="pools">Pools the runtime must compose</h2>
 <table>
   <tr><th>Adapter</th><th>Needs</th><th>How it finds it</th></tr>
-  <tr><td>POSIX, STDIO, MPI-IO</td><td>A <code>clio_cte_filesystem</code> pool, over a CTE chain</td><td>By pool name <code>clio_cte_filesystem</code>, or <code>CLIO_CFS_POOL</code> (a name, or an id such as <code>560.0</code>). The interceptors create no pool.</td></tr>
+  <tr><td>POSIX, STDIO, MPI-IO</td><td>A filesystem pool (any filesystem module: <code>clio_cte_hash_fs</code>, <code>clio_cte_shm_hashfs</code>, <code>clio_cte_single_fs</code>, <code>clio_cte_shm_singlefs</code>), over a CTE chain</td><td>By pool name <code>clio_cte_hash_fs</code>, or <code>CLIO_FS_POOL</code> (a name, or an id such as <code>560.0</code>). The runtime reports which module runs the pool and the interceptor loads that module's client. The interceptors create no pool.</td></tr>
   <tr><td>HDF5 VOL, ADIOS2</td><td>A <code>clio_cte_core</code> pool with at least one storage tier</td><td>By pool name <code>clio_cte_core</code>, or <code>CLIO_CTE_POOL=major.minor</code>.</td></tr>
-  <tr><td>HDF5 VFD</td><td>Nothing, unless the read tier is on; then both of the above</td><td>As above.</td></tr>
+  <tr><td>HDF5 VFD</td><td>Nothing, unless the read tier is on; then a filesystem pool, as for the interceptors</td><td>As above (<code>CLIO_FS_POOL</code>).</td></tr>
 </table>
 <p>The default configuration (<code>context-runtime/config/clio_default.yaml</code>, copied to <code>~/.clio/clio.yaml</code>) composes the filesystem pool at <code>560.0</code>, so the interceptors work with a plain <code>clio-run start</code>. Its CTE core pool is named <code>cte_main</code>, which the HDF5 connectors' lookup by name misses; rename it to <code>clio_cte_core</code>, or start from <code>context-transfer-engine/adapter/config/clio_hdf5_quickstart.yaml</code>, a small RAM-only configuration whose pool already has that name. The minimum for the HDF5 connectors and the ADIOS2 engine is the <code>compose</code> section of that file:</p>
 <pre data-label="yaml · clio-hdf5.yaml">
@@ -50,8 +50,7 @@ compose:
 <table>
   <tr><th>Variable</th><th>Default</th><th>Effect</th></tr>
   <tr><td><code>LD_PRELOAD</code></td><td>none</td><td>Loads the interceptor: <code>libclio_cte_posix.so</code>, <code>libclio_cte_stdio.so</code>, <code>libclio_cte_mpiio.so</code> (space- or colon-separated for several). The MPI-IO library must load before <code>libmpi</code>.</td></tr>
-  <tr><td><code>CLIO_CFS_POOL</code></td><td><code>clio_cte_filesystem</code></td><td>The filesystem pool to bind: a pool name, or <code>major.minor</code> for an id.</td></tr>
-  <tr><td><code>CLIO_CFS_SHM_READ</code></td><td>on</td><td><code>0</code> turns off serving committed pages straight from shared memory; every read then goes to the filesystem module. For diagnosis.</td></tr>
+  <tr><td><code>CLIO_FS_POOL</code></td><td><code>clio_cte_hash_fs</code></td><td>The filesystem pool to bind: a pool name, or <code>major.minor</code> for an id. Any filesystem module's pool.</td></tr>
 </table>
 <p>Paths are selected by the <code>clio::</code> marker, not by configuration: a path is intercepted when it starts with <code>clio::</code> or has a component starting with it, and the marker is removed to form the clio-fs path. Descriptors start at 8192. There is no other per-file setting.</p>
 

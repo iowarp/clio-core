@@ -124,14 +124,15 @@ clio::run::TaskResume Runtime::OpenMissedLog(clio::run::u32 *rc) {
          path);
   }
   if (is_restart_) {
-    HLOG(kInfo, "replication: {} blob(s) have copies that missed a change",
-         missed_.Size());
+    HLOG(kInfo, "replication: {} blob(s) and tag xattr(s) have copies that "
+         "missed a change", missed_.Size());
   }
   if (missed_.NumUnknown() != 0) {
-    HLOG(kError, "replication: this node lost its store, and {} blob(s) that "
-         "were in it have only older copies on other nodes. Reading them "
-         "fails until they are replaced or deleted. To accept the older "
-         "copies, stop this node, remove {} and start it again",
+    HLOG(kError, "replication: this node lost its store, and {} blob(s) and "
+         "tag xattr(s) that were in it have only older copies on other nodes. "
+         "Reading such a blob fails until it is replaced or deleted. To "
+         "accept the older copies, stop this node, remove {} and start it "
+         "again",
          missed_.NumUnknown(), path);
   }
   CLIO_CO_RETURN;

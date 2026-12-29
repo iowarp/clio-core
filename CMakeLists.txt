@@ -2520,19 +2520,27 @@ endif()
 if(TARGET clio_cte_data_reorganizer_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_data_reorganizer_client clio_cte_data_reorganizer_runtime)
 endif()
-# Filesystem chimod: NEEDED by the clio_cte_fuse adapter binary that ships
-# in the wheel when CLIO_CTE_ENABLE_FUSE_ADAPTER is ON (#899).
-# The filesystem chimod depends on the stream chimod (file sizes, deferred
-# appends): without it the wheel's libclio_cte_filesystem_runtime.so has
-# unresolved libclio_cte_stream_* dependencies.
-if(TARGET clio_cte_stream_client)
-  list(APPEND PIP_LIB_TARGETS clio_cte_stream_client clio_cte_stream_runtime)
+# Filesystem chimods: whichever one is composed serves clio_cte_fuse and the
+# interceptors that ship in the wheel (#899, #1509). hash_fs needs the stream
+# chimod (file sizes, deferred appends), added below.
+foreach(_fs_mod hash_fs shm_hashfs single_fs shm_singlefs)
+  if(TARGET clio_cte_${_fs_mod}_client)
+    list(APPEND PIP_LIB_TARGETS clio_cte_${_fs_mod}_client clio_cte_${_fs_mod}_runtime)
+  endif()
+endforeach()
+# The single_fs engine and the shm_singlefs cache connector, linked by those
+# chimods' runtimes.
+foreach(_fs_lib clio_cte_single_fs clio_cte_shm_singlefs)
+  if(TARGET ${_fs_lib})
+    list(APPEND PIP_LIB_TARGETS ${_fs_lib})
+  endif()
+endforeach()
+# GenericFs (#1509): NEEDED by every filesystem module's client and by the
+# POSIX / STDIO / MPI-IO interceptors.
+if(TARGET clio_cte_generic_fs)
+  list(APPEND PIP_LIB_TARGETS clio_cte_generic_fs)
 endif()
-if(TARGET clio_cte_filesystem_client)
-  list(APPEND PIP_LIB_TARGETS clio_cte_filesystem_client clio_cte_filesystem_runtime)
-endif()
-# Stream chimod: NEEDED by the filesystem chimod (file sizes and deferred
-# appends) and so, transitively, by clio_cte_fuse.
+# Stream chimod: NEEDED by hash_fs (file sizes and deferred appends).
 if(TARGET clio_cte_stream_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_stream_client clio_cte_stream_runtime)
 endif()

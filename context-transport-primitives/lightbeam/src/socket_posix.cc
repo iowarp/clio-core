@@ -207,6 +207,17 @@ int PollRead(socket_t fd, int timeout_ms) {
   return ::poll(&pfd, 1, timeout_ms);
 }
 
+bool PeerClosed(socket_t fd) {
+  char c;
+  ssize_t n;
+  do {
+    n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  } while (n < 0 && errno == EINTR);
+  if (n == 0) return true;
+  if (n < 0) return errno != EAGAIN && errno != EWOULDBLOCK;
+  return false;
+}
+
 int PollReadMulti(const socket_t* fds, int count, int timeout_ms) {
   struct pollfd pfds[128];
   int n = count < 128 ? count : 128;

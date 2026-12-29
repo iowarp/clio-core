@@ -36,6 +36,13 @@
  * Contains SaveTaskArchive and LoadTaskArchive bulk() method implementations
  */
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
 #include "clio_runtime/task_archives.h"
 #include "clio_runtime/ipc_manager.h"
 #include "clio_ctp/util/logging.h"
@@ -272,6 +279,40 @@ void LoadTaskArchive::bulk(ctp::ipc::ShmPtr<> &ptr, size_t size, uint32_t flags)
     }
   }
   // kHeartbeat has no bulk transfers
+}
+
+/**
+ * @param who a sender of messages that are dropped
+ * @return whether nothing was logged about it for a minute
+ */
+static bool LogsAgain(const std::string &who) {
+  using Clock = std::chrono::steady_clock;
+  static std::mutex mutex;
+  static std::unordered_map<std::string, Clock::time_point> last;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (last.size() >= 1024) last.clear();
+  const auto now = Clock::now();
+  const auto [at, is_new] = last.try_emplace(who, now);
+  if (!is_new && now - at->second < std::chrono::minutes(1)) return false;
+  at->second = now;
+  return true;
+}
+
+void LogForeignMessage(const NetTaskArchive &archive, const char *sender) {
+  const u32 theirs = ProtocolOf(archive.protocol_mark_);
+  const ctp::lbm::ClientInfo &from = archive.client_info_;
+  std::string who = sender;
+  // A client names itself "host:pid"; ZeroMQ makes up binary names for others.
+  const bool named = !from.identity_.empty() &&
+                     std::all_of(from.identity_.begin(), from.identity_.end(),
+                                 [](unsigned char c) { return std::isprint(c); });
+  if (named) who += " '" + from.identity_ + "'";
+  if (!from.peer_.empty()) who += " at " + from.peer_;
+  if (!LogsAgain(who + std::to_string(theirs))) return;
+  HLOG(kError, "dropped a message from {} that runs another build: its "
+       "protocol number is {}, this process's is {}{}. Use the same build "
+       "everywhere", who, theirs, OwnProtocol(),
+       theirs == 0 ? " (0: a build from before the number)" : "");
 }
 
 }  // namespace clio::run

@@ -654,14 +654,23 @@ clio::run::TaskResume Runtime::StoreOrphans() {
   }
   std::string rec;
   {
-    FsEnc e(&rec);
     std::lock_guard<std::mutex> g(meta_mu_);
-    std::vector<clio::run::u64> ids;
+    std::vector<OrphanNames> names;
     for (const auto &kv : inodes_) {
-      if (kv.second->orphan_) ids.push_back(kv.first);
+      if (kv.second->orphan_) names.push_back({kv.first, kv.second->gone_names_});
     }
-    e.U32(static_cast<clio::run::u32>(ids.size()));
-    for (clio::run::u64 id : ids) e.U64(id);
+    // Those being decided too, until they are purged: a restart must not
+    // forget them (#1657).
+    std::lock_guard<std::mutex> pg(purge_mu_);
+    for (const auto *list : {&purge_held_, &purge_checking_}) {
+      for (const PurgeItem &item : *list) {
+        names.push_back({FsPack(item.id_), item.names_});
+      }
+    }
+    for (const PurgeItem &item : purge_pending_) {
+      if (item.orphan_) names.push_back({FsPack(item.id_), item.names_});
+    }
+    EncodeOrphans(names, &rec);
   }
   auto p = cte_.AsyncPutBlob(tag, OrphansBlob(container_id_), 0,
                              rec.size(), rec.data(), -1.0f,
@@ -677,7 +686,7 @@ clio::run::TaskResume Runtime::StoreOrphans() {
 }
 
 clio::run::TaskResume Runtime::ReadOrphans(
-    clio::cte::core::TagId tag, std::vector<clio::run::u64> *orphans,
+    clio::cte::core::TagId tag, std::vector<OrphanNames> *orphans,
     bool *ok) {
   CLIO_TASK_BODY_BEGIN
   *ok = false;
@@ -695,14 +704,7 @@ clio::run::TaskResume Runtime::ReadOrphans(
                                0u, rec.data());
     CLIO_CO_AWAIT(g);
     if (g->GetReturnCode() != 0) CLIO_CO_RETURN;
-    FsDec d(rec.data(), rec.size());
-    clio::run::u32 n = 0;
-    clio::run::u64 id = 0;
-    if (d.U32(&n)) {
-      for (clio::run::u32 i = 0; i < n && d.U64(&id); ++i) {
-        orphans->push_back(id);
-      }
-    }
+    DecodeOrphans(rec, orphans);
     *ok = true;
   }
   CLIO_CO_RETURN;
@@ -716,34 +718,15 @@ clio::run::TaskResume Runtime::LoadOrphans() {
     // Destroying orphans changes the volume: not before its version is known.
     if (tag.IsNull() || !volume_ok_.load()) CLIO_CO_RETURN;  // StepSysTags
                                                              // comes back
-    std::vector<clio::run::u64> orphans;
+    std::vector<OrphanNames> orphans;
     bool ok = false;
     CLIO_CO_AWAIT(ReadOrphans(tag, &orphans, &ok));
     if (!ok) CLIO_CO_RETURN;
     // Handles do not survive a restart: an inode unlinked while open can go.
-    for (clio::run::u64 id : orphans) {
-      CLIO_CO_AWAIT(EnsureInode(id));
-      std::lock_guard<std::mutex> g(meta_mu_);
-      auto it = inodes_.find(id);
-      if (it == inodes_.end()) continue;
-      std::shared_ptr<InodeState> fi = it->second;
-      if (fi->nlink_ != 0) {
-        // Another node gave it a name in an outage, which this one learned
-        // of just now: it is a file again (#1676).
-        fi->orphan_ = false;
-        continue;
-      }
-      if (fi->open_count_ > 0) {
-        // Opened again since this container started (this can run long after
-        // the start): it stays an orphan until that handle closes.
-        fi->orphan_ = true;
-        continue;
-      }
-      fi->orphan_ = false;
-      // Recovered after a restart: its stream may not be restored yet, so
-      // its size is not trusted and its purge reaches every container.
-      DropInodeLocked(fi, /*size_trusted=*/false);
-    }
+    // But this record and the removal of its name are committed apart, on
+    // different nodes: the name may be back. Hold it until its names were
+    // probed (HeldPurgeTick), and keep it if one is there (#1657).
+    CLIO_CO_AWAIT(HoldRecoveredOrphans(orphans));
     orphans_loaded_.store(true);
     if (!orphans.empty()) {
       {

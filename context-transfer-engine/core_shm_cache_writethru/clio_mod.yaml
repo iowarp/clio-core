@@ -26,3 +26,5 @@ kSyncTag: 56
 kFlushLog: 100      # periodic: drain the dirty-range log down the chain
 kInvalidate: 101    # drop cached copies of blobs another node wrote
 kHomeFlush: 102     # a batch of ranges landing at the blobs' home cache
+kTagAttrs: 103      # a tag's cached size and times
+kWatchPeers: 104    # periodic: dead homes, rejoin notices, drops still owed

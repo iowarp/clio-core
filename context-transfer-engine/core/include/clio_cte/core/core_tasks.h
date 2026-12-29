@@ -1082,14 +1082,15 @@ static constexpr clio::run::u32 kPutWriteNoSpaceErr =
     kPutDeviceNoSpaceRc - kPutWriteRcBase;
 /**
  * Whether a task's return code means the node it ran on was lost with the
- * task in flight (kRun2RunNetworkTimeoutRC): the
+ * task in flight (kRun2RunNetworkTimeoutRC), or has no such pool, as a node
+ * that is still starting (kPeerLacksPoolRc): the
  * task may or may not have run there, so an idempotent op should be resent
  * once failover names a live owner.
  * @param rc task return code
  * @return true for a lost-node failure
  */
 inline constexpr bool IsNodeLostRc(clio::run::u32 rc) {
-  return rc == static_cast<clio::run::u32>(clio::run::kRun2RunNetworkTimeoutRC);
+  return clio::run::IsPeerLostRc(rc);
 }
 
 /** The replication chimod reports a failed write-through (durable) copy as
@@ -1157,12 +1158,27 @@ static constexpr bool IsBlobAbsentRc(clio::run::u32 rc) {
 }
 
 /**
+ * Whether the blob's owner did not take a request, so that nothing changed: it
+ * can't be reached, or it refuses.
+ * @param rc return code of a change of a blob
+ */
+static constexpr bool IsBlobOwnerAwayRc(clio::run::u32 rc) {
+  return rc == kBlobOwnerDownRc || IsNodeLostRc(rc);
+}
+
+/**
  * The blob's owner is up but lost its store, and the nodes with the copies
  * can't be asked: whether the blob exists, and what is in it, is unknown.
  * Nothing was changed. A put that replaces the whole blob works, as does a
  * delete. Distinct from 1 ("no such blob"), which reads as a hole of zeros.
  */
 static constexpr clio::run::u32 kDataAwayRc = 65;
+/**
+ * The shm cache's: a change landed, but a node has not confirmed that it
+ * dropped its copies; the answering node goes on telling it. Not to be landed
+ * again.
+ */
+static constexpr clio::run::u32 kDropOwedRc = 66;
 
 /**
  * One replica of a blob's data (issue #886): an independent block list,
@@ -6358,6 +6374,10 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrGet = 1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrDel = 2;
 /** TagXattrTask::op_: list keys, in order, after the cursor in key_. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrList = 3;
+/** TagXattrTask::op_: a replica that missed changes gets the owner's present
+ *  value of key_ (kTagXattrAbsent: the owner has none). Refused, with
+ *  kTagXattrChangedHereRc, for a key changed here with kTagXattrStandIn. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCatchUp = 4;
 
 /** TagXattrTask::flags_ for kTagXattrSet: fail if the key exists. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
@@ -6365,6 +6385,15 @@ GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCreate = 0x1;
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrReplace = 0x2;
 /** TagXattrTask::flags_ for kTagXattrDel: fail if the key is absent. */
 GLOBAL_CROSS_CONST clio::run::u32 kTagXattrMustExist = 0x4;
+/** TagXattrTask::flags_ for kTagXattrSet/Del: this container makes the change
+ *  in place of an owner that is away. The key is marked, in the same log as
+ *  the change, until the owner replaces it (kTagXattrCopy). */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrStandIn = 0x40;
+/** TagXattrTask::flags_ for kTagXattrSet/Del: the owner's change, sent to a
+ *  replica as it is made. Ends a mark of kTagXattrStandIn. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrCopy = 0x10;
+/** TagXattrTask::flags_ for kTagXattrCatchUp: the owner has no such key. */
+GLOBAL_CROSS_CONST clio::run::u32 kTagXattrAbsent = 0x20;
 /** TagXattrTask::flags_ for kTagXattrSet: fail if this container holds
  *  anything of the tag, a key or a blob. For the first record of a tag id
  *  that was just made up: an id in use is never taken over (#1727). */
@@ -6385,6 +6414,9 @@ static constexpr clio::run::u32 kTagXattrMissingRc = 61;  // ENODATA
 static constexpr clio::run::u32 kTagXattrTooBigRc = 7;    // E2BIG
 /** TagXattr return code: an unknown op_. */
 static constexpr clio::run::u32 kTagXattrBadOpRc = 22;    // EINVAL
+/** TagXattr return code: kTagXattrCatchUp of a key this container changed
+ *  itself in place of the owner; nothing was changed. */
+static constexpr clio::run::u32 kTagXattrChangedHereRc = 116;  // ESTALE
 /** Longest key a tag's xattr section accepts, in bytes. */
 static constexpr size_t kTagXattrMaxKey = 255;
 /** Largest value a tag's xattr section accepts, in bytes. */
@@ -6400,12 +6432,14 @@ static constexpr size_t kTagXattrMaxValue = 64 * 1024;
  */
 struct TagXattrTask : public clio::run::Task {
   IN TagId tag_id_;                   ///< Tag whose section is addressed
-  IN clio::run::u32 op_;              ///< kTagXattrSet/Get/Del/List
-  IN clio::run::u32 flags_;           ///< kTagXattrCreate/Replace/MustExist
+  IN clio::run::u32 op_;              ///< kTagXattrSet/Get/Del/List/CatchUp
+  IN clio::run::u32 flags_;           ///< kTagXattrCreate/Replace/...
   IN clio::run::priv::string key_;    ///< Key; for List, the cursor
   INOUT clio::run::priv::string value_;  ///< Set: the value; Get: result
   IN clio::run::u32 max_keys_;        ///< List: page size (0 = all)
-  OUT std::vector<std::string> keys_; ///< List: keys after the cursor
+  OUT std::vector<std::string> keys_; ///< List: keys after the cursor. Get:
+                                      ///< the key, if kTagXattrStandIn
+                                      ///< changed it here
   OUT clio::run::u32 found_;          ///< Get: 1 if the key exists; List: 1
                                       ///< if keys remain after this page
 
@@ -6490,8 +6524,10 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 /**
  * The worse of two SyncTag results. A lost node counts least: the caller
  * answers it by syncing again, and would then never hear of a failed write.
- * Next is a full store, which clears up once there is space; the worst is any
- * other failure.
+ * Next is a node that may go on serving old copies (kDropOwedRc: the bytes
+ * themselves are safe), then a full store, which clears up once there is
+ * space; the worst is any other failure, kDataAwayRc among them: written bytes
+ * were dropped.
  * @param a a SyncTag return code
  * @param b another; a is kept if both are equally bad
  * @return a or b
@@ -6499,7 +6535,11 @@ static constexpr clio::run::u32 kSyncIoRc = 5;  // EIO
 inline constexpr clio::run::u32 WorseSyncRc(clio::run::u32 a,
                                             clio::run::u32 b) {
   const auto rank = [](clio::run::u32 rc) {
-    return rc == 0 ? 0 : IsNodeLostRc(rc) ? 1 : rc == kSyncNoSpaceRc ? 2 : 3;
+    return rc == 0                ? 0
+           : IsNodeLostRc(rc)     ? 1
+           : rc == kDropOwedRc    ? 2
+           : rc == kSyncNoSpaceRc ? 3
+                                  : 4;
   };
   return rank(b) > rank(a) ? b : a;
 }
@@ -6518,6 +6558,14 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncFannedOut = 0x2;
  *  has reported (SyncTagTask::known_failures_). The sync then leaves the
  *  record of a failure where it is, for the other clients (#1732). */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncKnowsFailures = 0x4;
+/** SyncTagTask::sync_flags_: land, do not sync. Only the shared-memory
+ *  write-through cache handles it (it never forwards one): the container
+ *  waits until every write buffered on its node before the task arrived has
+ *  landed at its blob's owner, then returns. Nothing is made durable. A
+ *  truncate sends it to every node before it cuts pages, so a page written
+ *  before the truncate cannot land after the cut (#1662). Send it only to a
+ *  pool of that module. */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncLandOnly = 0x8;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable
@@ -6554,8 +6602,12 @@ struct SyncTagTask : public clio::run::Task {
    *  through ResultRc(). */
   OUT clio::run::u32 data_rc_;
   /** With kSyncKnowsFailures: the failed writes this sync reports, one id
-   *  per node at most. The caller names them from then on. */
+   *  per node at most, a loss first. The caller names them from then on. */
   OUT std::vector<clio::run::u64> failures_;
+  /** 1 while a container's runtime holds a peer dead that answers again
+   *  (IpcManager::DeathVerdictOpen): liveness_age_ns_ and a lost-node code
+   *  may be withdrawn in a moment, so ask again before failing (#1764). */
+  OUT clio::run::u32 verdict_open_;
 
   /** SHM default constructor */
   SyncTagTask()
@@ -6569,7 +6621,8 @@ struct SyncTagTask : public clio::run::Task {
         containers_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull),
-        data_rc_(0) {}
+        data_rc_(0),
+        verdict_open_(0) {}
 
   /** Emplace constructor */
   CTP_CROSS_FUN explicit SyncTagTask(const clio::run::TaskId &task_id,
@@ -6587,7 +6640,8 @@ struct SyncTagTask : public clio::run::Task {
         containers_(0),
         liveness_change_ns_(0),
         liveness_age_ns_(~0ull),
-        data_rc_(0) {
+        data_rc_(0),
+        verdict_open_(0) {
     task_id_ = task_id;
     pool_id_ = pool_id;
     method_ = Method::kSyncTag;
@@ -6607,7 +6661,8 @@ struct SyncTagTask : public clio::run::Task {
   CTP_CROSS_FUN void SerializeOut(Archive &ar) {
     Task::SerializeOut(ar);
     ar(deferred_, blobs_moved_, bdevs_synced_, containers_, liveness_change_ns_,
-       liveness_age_ns_, dropped_ids_, data_rc_, failures_);
+       liveness_age_ns_, dropped_ids_, data_rc_, failures_,
+       verdict_open_);
   }
 
   /** Copy from another SyncTagTask */
@@ -6626,6 +6681,7 @@ struct SyncTagTask : public clio::run::Task {
     data_rc_ = other->data_rc_;
     known_failures_ = other->known_failures_;
     failures_ = other->failures_;
+    verdict_open_ = other->verdict_open_;
   }
 
   /** @return the sync's result: the worst failure of any container */
@@ -6639,6 +6695,7 @@ struct SyncTagTask : public clio::run::Task {
     Task::AggregateOut(other_base);
     auto replica = other_base.template Cast<SyncTagTask>();
     deferred_ |= replica->deferred_;
+    verdict_open_ |= replica->verdict_open_;
     blobs_moved_ += replica->blobs_moved_;
     bdevs_synced_ += replica->bdevs_synced_;
     containers_ += replica->containers_;

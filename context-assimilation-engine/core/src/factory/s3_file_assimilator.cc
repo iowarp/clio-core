@@ -61,7 +61,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
 #ifdef CAE_ENABLE_CFS_DST
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/hash_fs/hash_fs_client.h>
 #endif
 
 namespace clio::cae::core {
@@ -586,11 +586,11 @@ clio::run::TaskResume S3FileAssimilator::Schedule(const AssimilationCtx& ctx,
   // straight into the file's tag. Its size is published when it is closed at
   // the end; until then readers see an empty file. Parent directories are
   // created as needed (an existing one is not an error).
-  std::unique_ptr<clio::cte::filesystem::Client> cfs;
+  std::unique_ptr<clio::cte::hash_fs::Client> cfs;
   clio::run::u64 cfs_handle = 0;
   // Close the file on every error path below, publishing no size.
   struct CfsCloseOnError {
-    clio::cte::filesystem::Client *client = nullptr;
+    clio::cte::hash_fs::Client *client = nullptr;
     clio::run::u64 handle = 0;
     ~CfsCloseOnError() {
       if (client != nullptr && handle != 0) {
@@ -607,19 +607,19 @@ clio::run::TaskResume S3FileAssimilator::Schedule(const AssimilationCtx& ctx,
     _t_phase = SteadyClock::now();
     clio::run::PoolId cfs_pool;
     while ((cfs_pool = CLIO_POOL_MANAGER->FindPoolByName(
-                clio::cte::filesystem::kCfsPoolName))
+                clio::cte::hash_fs::kCfsPoolName))
                .IsNull()) {
       if (UsSince(_t_phase) > 120ull * 1000 * 1000) {
         HLOG(kError,
              "S3FileAssimilator: no filesystem pool named '{}' after 120 s; "
              "compose it to use cfs:: destinations",
-             clio::cte::filesystem::kCfsPoolName);
+             clio::cte::hash_fs::kCfsPoolName);
         error_code = -3;
         CLIO_CO_RETURN;
       }
       CLIO_CO_AWAIT(clio::run::yield(10000.0));
     }
-    cfs = std::make_unique<clio::cte::filesystem::Client>(cfs_pool);
+    cfs = std::make_unique<clio::cte::hash_fs::Client>(cfs_pool);
     for (size_t slash = tag_name.find('/', 1); slash != std::string::npos;
          slash = tag_name.find('/', slash + 1)) {
       auto mk = cfs->AsyncMkdir(tag_name.substr(0, slash));
@@ -633,7 +633,7 @@ clio::run::TaskResume S3FileAssimilator::Schedule(const AssimilationCtx& ctx,
     if (open_task->GetReturnCode() != 0 || open_task->handle_ == 0) {
       HLOG(kError,
            "S3FileAssimilator: could not create clio-fs file '{}' (rc {}); is "
-           "the clio_cte_filesystem pool composed?",
+           "the clio_cte_hash_fs pool composed?",
            tag_name, open_task->GetReturnCode());
       error_code = -3;
       CLIO_CO_RETURN;

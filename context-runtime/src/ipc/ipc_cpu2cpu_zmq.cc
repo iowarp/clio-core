@@ -30,7 +30,7 @@ static constexpr double kClientResponseRetryDropSec = 5.0;
 namespace {
 
 /**
- * Point a TCP client request's response at the client's dial-back listener.
+ * Connect to a TCP client's response listener.
  * TCP clients advertise an ephemeral response-listener port; open (or reuse
  * from the connection cache) a dedicated dial-back DEALER to
  * <identity-host>:<port> and route the response there instead of echoing back
@@ -39,17 +39,11 @@ namespace {
  * @param ipc The runtime IpcManager (owns the dial-back connection cache).
  * @param identity The client's ZMQ routing identity ("hostname:pid").
  * @param client_port The client's advertised response-listener port.
- * @param future The request's server-side Future; its FutureShm receives the
- *        response transport, identity and port.
+ * @return the connection; null if the client can't be reached that way
  */
-void RouteTcpResponse(IpcManager *ipc, const std::string &identity,
-                      int client_port, Future<Task> &future) {
-  auto future_shm = future.GetFutureShm();
-  // Store for later eviction (issue #722): if SendOut exhausts retries
-  // to deliver the response, EvictClientByIdentity removes the cached
-  // dial-back connection so a retry gets a fresh connection.
-  future_shm->client_identity_ = identity;
-  future_shm->client_response_port_ = client_port;
+std::shared_ptr<ctp::lbm::Transport> DialBack(IpcManager *ipc,
+                                              const std::string &identity,
+                                              int client_port) {
   // Fast path: open (or reuse) a dedicated dial-back DEALER to the
   // client's ephemeral response listener at <identity-host>:<client_port>
   // and route the response there, off the inbound ROUTER's sock_mtx_. A
@@ -77,6 +71,44 @@ void RouteTcpResponse(IpcManager *ipc, const std::string &identity,
     dial_back =
         ipc->GetOrCreateClientByIdentity(identity, host, client_port);
   }
+  return dial_back;
+}
+
+/**
+ * Tell a client from another build why it is not served. All it reads of the
+ * answer is this runtime's protocol number, and that is all it needs.
+ * @param ipc The runtime IpcManager.
+ * @param message The client's message, dropped otherwise.
+ */
+void RefuseForeignClient(IpcManager *ipc, const LoadTaskArchive &message) {
+  LogForeignMessage(message, "a client");
+  // A build from before the number would take the answer for a broken one.
+  if (ProtocolOf(message.protocol_mark_) == 0) return;
+  auto dial_back = DialBack(ipc, message.client_info_.identity_,
+                            message.client_port_);
+  if (dial_back == nullptr) return;
+  SaveTaskArchive answer(MsgType::kSerializeOut, dial_back.get());
+  dial_back->Send(answer);
+}
+
+/**
+ * Point a TCP client request's response at the client's dial-back listener.
+ * @param ipc The runtime IpcManager.
+ * @param identity The client's ZMQ routing identity ("hostname:pid").
+ * @param client_port The client's advertised response-listener port.
+ * @param future The request's server-side Future; its FutureShm receives the
+ *        response transport, identity and port.
+ */
+void RouteTcpResponse(IpcManager *ipc, const std::string &identity,
+                      int client_port, Future<Task> &future) {
+  auto future_shm = future.GetFutureShm();
+  // Store for later eviction (issue #722): if SendOut exhausts retries
+  // to deliver the response, EvictClientByIdentity removes the cached
+  // dial-back connection so a retry gets a fresh connection.
+  future_shm->client_identity_ = identity;
+  future_shm->client_response_port_ = client_port;
+  std::shared_ptr<ctp::lbm::Transport> dial_back =
+      DialBack(ipc, identity, client_port);
   // The inbound ROUTER is recv-only: responses NEVER go back over it (a
   // worker Send racing the recv thread on the same non-thread-safe ZMQ
   // socket is exactly what forced sock_mtx_ and deadlocked force_net).
@@ -301,6 +333,44 @@ bool IpcCpu2CpuZmq::AdmitZmq(IpcManager *ipc, IpcMode mode,
   return true;
 }
 
+void IpcCpu2CpuZmq::Refuse(IpcManager *ipc, IpcMode mode,
+                           ctp::lbm::Transport *transport,
+                           const LoadTaskArchive &request,
+                           const ctp::lbm::ClientInfo &recv_info, int rc) {
+  ClientRequestLog::Resend answer;
+  if (mode == IpcMode::kTcp) {
+    answer.route.owner =
+        DialBack(ipc, recv_info.identity_, request.client_port_);
+    answer.route.transport = answer.route.owner.get();
+  } else {
+    answer.route.transport = transport;
+    answer.route.fd = recv_info.fd_;
+  }
+  if (answer.route.transport == nullptr) {
+    HLOG(kError, "IpcCpu2CpuZmq::Refuse: TCP client '{}' has no dial-back "
+         "route (port {}); it gets no answer", recv_info.identity_,
+         request.client_port_);
+    return;
+  }
+  answer.answer = std::make_shared<SaveTaskArchive>(MsgType::kSerializeOut,
+                                                    answer.route.transport);
+  answer.answer->refused_rc_ = static_cast<u32>(rc);
+  answer.answer->task_infos_ = request.GetTaskInfos();
+  // A client that reconnected may have sent a second copy, which is held too.
+  // It must not run once the client has been told that the request did not.
+  if (request.request_seq_ != 0) {
+    ClientRequestLog &log = ipc->GetClientRequests();
+    if (log.Admit(request.client_inc_, request.request_seq_, request.resent_,
+                  answer.route) == ClientRequestLog::Verdict::kDrop) {
+      return;  // answered before; the log sends that again if need be
+    }
+    log.Answered(request.client_inc_, request.request_seq_, answer.answer,
+                 &answer.route);
+  }
+  // The send worker owns these connections (SendKeptAnswers).
+  ipc->GetClientRequests().PutBack(std::move(answer));
+}
+
 //==============================================================================
 // RecvIn: poll ZMQ transports for incoming client tasks
 //==============================================================================
@@ -348,6 +418,11 @@ bool IpcCpu2CpuZmq::RecvIn(IpcManager *ipc, u32 &tasks_received) {
         // doesn't spam the runtime log with kError lines.
         HLOG(kDebug, "IpcCpu2CpuZmq::RecvIn: Recv failed: {}", rc);
         break;
+      }
+      if (archive.ForeignProtocol()) {
+        RefuseForeignClient(ipc, archive);
+        transport->ClearRecvHandles(archive);
+        continue;
       }
 
       const auto &task_infos = archive.GetTaskInfos();

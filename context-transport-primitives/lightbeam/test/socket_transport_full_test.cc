@@ -717,6 +717,98 @@ void TestDroppedClientLeavesNothing() {
   std::cout << "[Socket Dropped Client] Test passed!\n";
 }
 
+/** Send one small message whose only bulk is `data`; returns Send's rc. */
+static int SendSmall(SocketTransport* client, int id, const char* data) {
+  TestMeta meta;
+  meta.request_id = id;
+  meta.operation = "redial";
+  meta.send.push_back(client->Expose(
+      ctp::ipc::FullPtr<char>(const_cast<char*>(data)), strlen(data),
+      BULK_XFER));
+  meta.send_bulks = 1;
+  return client->Send(meta);
+}
+
+/** Receive until a whole message arrives (failed partial ones are skipped,
+ *  as the runtime's net worker does); returns its request_id or -1. */
+static int RecvNextId(SocketTransport* server) {
+  lbm_test::Deadline deadline;
+  while (!deadline.Expired()) {
+    TestMeta meta;
+    auto info = server->Recv(meta);
+    if (info.rc == 0) {
+      int id = meta.request_id;
+      server->ClearRecvHandles(meta);
+      return id;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return -1;
+}
+
+void TestRedialAfterServerRestart() {
+  std::cout << "\n==== Testing Socket client redial after server restart ====\n";
+  std::string addr = "127.0.0.1";
+  int port = 9121;
+  auto server = std::make_unique<SocketTransport>(
+      TransportMode::kServer, addr, "tcp", port);
+  auto client = std::make_unique<SocketTransport>(
+      TransportMode::kClient, addr, "tcp", port);
+  assert(SendSmall(client.get(), 1, "before") == 0);
+  assert(RecvNextId(server.get()) == 1);
+
+  // The server goes away: a send while it is down fails instead of being
+  // written into a dead connection.
+  server.reset();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  assert(SendSmall(client.get(), 2, "while down") != 0);
+
+  // It comes back on the same port: the same client object reaches it.
+  server = std::make_unique<SocketTransport>(TransportMode::kServer, addr,
+                                             "tcp", port);
+  assert(SendSmall(client.get(), 3, "after") == 0);
+  assert(RecvNextId(server.get()) == 3);
+  std::cout << "[Socket client redial after server restart] Test passed!\n";
+}
+
+void TestAbandonedSendDoesNotDesync() {
+  std::cout << "\n==== Testing Socket abandoned send does not desync ====\n";
+  std::string addr = "127.0.0.1";
+  int port = 9122;
+  auto server = std::make_unique<SocketTransport>(
+      TransportMode::kServer, addr, "tcp", port);
+  auto client = std::make_unique<SocketTransport>(
+      TransportMode::kClient, addr, "tcp", port);
+
+  // Nobody reads, so messages far larger than the socket buffers cannot all
+  // be written in full; a send gives up part way through. Not always the
+  // first one: Winsock takes a whole buffer in one non-blocking send while
+  // the socket has any room, and only refuses the next.
+  constexpr int kBigId = 10;
+  constexpr int kNextId = 11;
+  std::vector<char> big(256u << 20, 'x');
+  int big_rc = 0;
+  for (int i = 0; i < 4 && big_rc == 0; ++i) {
+    TestMeta meta;
+    meta.request_id = kBigId;
+    meta.operation = "big";
+    meta.send.push_back(client->Expose(ctp::ipc::FullPtr<char>(big.data()),
+                                       big.size(), BULK_XFER));
+    meta.send_bulks = 1;
+    big_rc = client->Send(meta);
+  }
+  assert(big_rc != 0);
+
+  // The next message goes out on a fresh connection, and the receiver gets
+  // it whole: never the tail of the abandoned one read as a new frame. Big
+  // messages that were taken whole may arrive before it.
+  assert(SendSmall(client.get(), kNextId, "next") == 0);
+  int id = RecvNextId(server.get());
+  while (id == kBigId) id = RecvNextId(server.get());
+  assert(id == kNextId);
+  std::cout << "[Socket abandoned send does not desync] Test passed!\n";
+}
+
 int main() {
   TestTcpBasic();
   TestMultipleBulks();
@@ -744,6 +836,8 @@ int main() {
   TestFactoryWithDomain();
   TestIsServerIsClient();
   TestAcceptNewClient();
+  TestRedialAfterServerRestart();
+  TestAbandonedSendDoesNotDesync();
 
   std::cout << "\nAll socket transport full tests passed!" << std::endl;
   return 0;

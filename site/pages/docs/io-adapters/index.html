@@ -26,7 +26,7 @@ facts: Adapters | POSIX, STDIO, MPI-IO, HDF5 VOL, HDF5 VFD, ADIOS2 ; Source | co
 <h2>Two designs</h2>
 <p>The adapters fall into two groups that treat the CTE very differently.</p>
 <ul>
-  <li><strong>The CTE is the only home of the data.</strong> The POSIX, STDIO and MPI-IO interceptors hand a file to the filesystem module (<code>clio_cte_filesystem</code>), the same module behind <a href="/docs/context-fs/index.html">Context FS</a>. Nothing is written to the path on the host's own filesystem. The ADIOS2 engine writes blobs straight into a CTE tag. How durable the data is depends on the tiers the runtime composes.</li>
+  <li><strong>The CTE is the only home of the data.</strong> The POSIX, STDIO and MPI-IO interceptors hand a file to a filesystem pool (by default <code>clio_cte_hash_fs</code>), the same pool behind <a href="/docs/context-fs/index.html">Context FS</a>. Nothing is written to the path on the host's own filesystem. The ADIOS2 engine writes blobs straight into a CTE tag. How durable the data is depends on the tiers the runtime composes.</li>
   <li><strong>The CTE is a cache.</strong> The HDF5 VOL connector and VFD write every byte to an ordinary HDF5 file first, synchronously. <code>h5dump</code>, <code>h5py</code> and every other tool read that file with or without CLIO. The cache can be lost or dropped at any time without losing data.</li>
 </ul>
 
@@ -43,7 +43,7 @@ facts: Adapters | POSIX, STDIO, MPI-IO, HDF5 VOL, HDF5 VFD, ADIOS2 ; Source | co
 <h2>What every adapter needs at run time</h2>
 <ol class="steps">
   <li><h3>A runtime</h3><p>Start one with <code>clio-run start</code>. The adapters attach to it as clients; the runtime reads <code>CLIO_SERVER_CONF</code> (default <code>~/.clio/clio.yaml</code>), and so does every client.</p></li>
-  <li><h3>The right pools</h3><p>The interceptors need a <code>clio_cte_filesystem</code> pool, which the default configuration composes at <code>560.0</code>. The HDF5 connectors and the ADIOS2 engine need a <code>clio_cte_core</code> pool; the HDF5 quickstart config names it <code>clio_cte_core</code>, the name clients look it up by. See the <a href="/docs/io-adapters/configuration.html">configuration reference</a>.</p></li>
+  <li><h3>The right pools</h3><p>The interceptors need a filesystem pool, by default <code>clio_cte_hash_fs</code>, which the default configuration composes at <code>560.0</code> (<code>CLIO_FS_POOL</code> picks another). The HDF5 connectors and the ADIOS2 engine need a <code>clio_cte_core</code> pool; the HDF5 quickstart config names it <code>clio_cte_core</code>, the name clients look it up by. See the <a href="/docs/io-adapters/configuration.html">configuration reference</a>.</p></li>
   <li><h3>The adapter loaded</h3><p><code>LD_PRELOAD</code> for an interceptor, <code>HDF5_PLUGIN_PATH</code> plus a selector for HDF5, <code>ADIOS2_PLUGIN_PATH</code> plus the plugin engine for ADIOS2. Each adapter page shows the exact lines.</p></li>
 </ol>
 

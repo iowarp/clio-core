@@ -43,6 +43,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,8 @@ namespace clio::cte::shm_wtc {
 
 /** Poll period of a write waiting for its invalidation batch (us). */
 static constexpr double kInvPollUs = 20.0;
+/** Failed batches a lane remembers for those still waiting on them. */
+static constexpr size_t kMaxBadBatches = 4096;
 
 /** Wall-clock ms (CLOCK_REALTIME) for cross-node trace ordering. */
 static double WallMs() {
@@ -263,20 +266,22 @@ clio::run::TaskResume Runtime::BeginChainWriteAll() {
 }
 
 clio::run::TaskResume Runtime::FanoutInvalidate(const TagId &tag,
-                                                const std::string &name) {
+                                                const std::string &name,
+                                                bool *ok) {
   CLIO_TASK_BODY_BEGIN
   if (CLIO_IPC->GetNumHosts() > 1) {
     // A named local, not a braced temporary inside the co_await: GCC 16.2
     // hits an internal compiler error (build_special_member_call) on the
     // temporary initializer_list in a coroutine await expression.
     std::vector<BlobKey> keys{BlobKey{tag.major_, tag.minor_, name}};
-    CLIO_CO_AWAIT(FanoutBatched(std::move(keys)));
+    CLIO_CO_AWAIT(FanoutBatched(std::move(keys), ok));
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
+clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys,
+                                             bool *ok) {
   CLIO_TASK_BODY_BEGIN
   {
     /** One key of this call: its home and the batch it was queued into. */
@@ -311,6 +316,10 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
         for (size_t i = 0; i < waits.size();) {
           InvLane &lane = inv_lanes_[waits[i].home_];
           if (lane.done_seq_ >= waits[i].seq_) {
+            if (waits[i].seq_ <= lane.bad_upto_ ||
+                lane.bad_.count(waits[i].seq_) != 0) {
+              *ok = false;
+            }
             waits[i] = waits.back();
             waits.pop_back();
             continue;
@@ -331,13 +340,25 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
       }
       auto inv = ipc->NewTask<InvalidateTask>(
           clio::run::CreateTaskId(), pool_id_,
-          clio::run::PoolQuery::DirectId(led.home_), kInvalidateFanout,
+          clio::run::PoolQuery::DirectId(led.home_, 0.0f), kInvalidateFanout,
           container_id_, PackKeys(batch));
       auto fut = ipc->Send(inv);
       CLIO_CO_AWAIT(fut);
+      bool told = true;
+      if (fut.get() != nullptr && fut->GetReturnCode() == kDropOwedRc) {
+        told = false;  // the home goes on telling the node that is missing
+      } else if (fut.get() == nullptr || fut->GetReturnCode() != 0) {
+        // The home is down or out of reach: nobody was told, or not all.
+        CLIO_CO_AWAIT(DropEverywhere(batch, &told));
+      }
       std::lock_guard<std::mutex> lk(inv_mtx_);
       InvLane &lane = inv_lanes_[led.home_];
       lane.done_seq_ = led.seq_;
+      if (!told) lane.bad_.insert(led.seq_);
+      while (lane.bad_.size() > kMaxBadBatches) {
+        lane.bad_upto_ = *lane.bad_.begin();
+        lane.bad_.erase(lane.bad_.begin());
+      }
       lane.busy_ = false;
     }
   }
@@ -346,7 +367,7 @@ clio::run::TaskResume Runtime::FanoutBatched(std::vector<BlobKey> keys) {
 }
 
 clio::run::TaskResume Runtime::FanoutInvalidateWrite(
-    const TagId &tag, const std::string &name) {
+    const TagId &tag, const std::string &name, clio::run::u32 *rc) {
   CLIO_TASK_BODY_BEGIN
   {
     const bool meta = view_.Ready() && !tag.IsNull();
@@ -362,7 +383,9 @@ clio::run::TaskResume Runtime::FanoutInvalidateWrite(
             tag.major_, tag.minor_,
             std::string(wtc::kTagMetaName, wtc::kTagMetaNameLen)});
       }
-      CLIO_CO_AWAIT(FanoutBatched(std::move(keys)));
+      bool told = true;
+      CLIO_CO_AWAIT(FanoutBatched(std::move(keys), &told));
+      if (!told && *rc == 0) *rc = clio::cte::core::kSyncIoRc;
     }
   }
   CLIO_CO_RETURN;
@@ -378,6 +401,12 @@ clio::run::TaskResume Runtime::PutBlob(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->GetBlobName();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     const bool plain =
         view_.Ready() &&
         (task->flags_ & ~wtc::kPerBlobPutFlags) == 0 &&
@@ -452,7 +481,9 @@ clio::run::TaskResume Runtime::PutBlob(
                        name.c_str(), name.size());
     }
     EndChainWrite(task->tag_id_, name);
-    CLIO_CO_AWAIT(FanoutInvalidateWrite(task->tag_id_, name));
+    clio::run::u32 rc = task->GetReturnCode();
+    CLIO_CO_AWAIT(FanoutInvalidateWrite(task->tag_id_, name, &rc));
+    task->SetReturnCode(rc);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -491,7 +522,62 @@ clio::run::TaskResume Runtime::WriteAroundRecord(
     view_.Invalidate(tag.major_, tag.minor_, name.c_str(), name.size());
   }
   EndChainWrite(tag, name);
-  CLIO_CO_AWAIT(FanoutInvalidateWrite(tag, name));
+  CLIO_CO_AWAIT(FanoutInvalidateWrite(tag, name, rc));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::InvalidateBatch(
+    const std::vector<clio::cte::core::MultiPutDesc> &descs, bool *ok) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::vector<BlobKey> keys;
+    for (const auto &d : descs) {
+      keys.push_back(BlobKey{d.tag_id_.major_, d.tag_id_.minor_,
+                             d.blob_name_});
+    }
+    for (size_t i = 0; view_.Ready() && i < keys.size(); ++i) {
+      view_.Invalidate(keys[i].major_, keys[i].minor_, keys[i].name_.c_str(),
+                       keys[i].name_.size());
+    }
+    // The records' blobs and their tags' cached metadata, invalidated at
+    // their homes together (one batch per home).
+    if (view_.Ready() && !descs.empty()) view_.NoteLocalWrite();
+    if (CLIO_IPC->GetNumHosts() > 1 && !descs.empty()) {
+      const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
+      std::set<std::pair<clio::run::u32, clio::run::u32>> seen;
+      for (const auto &d : descs) {
+        const TagId &t = d.tag_id_;
+        if (!t.IsNull() && seen.insert({t.major_, t.minor_}).second) {
+          keys.push_back(BlobKey{t.major_, t.minor_, meta});
+        }
+      }
+      CLIO_CO_AWAIT(FanoutBatched(std::move(keys), ok));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+clio::run::TaskResume Runtime::ForwardBatch(
+    clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    const std::vector<clio::cte::core::MultiPutDesc> descs =
+        clio::cte::core::DecodeMultiPutDescs(task->descs_);
+    CLIO_CO_AWAIT(BarrierForward(Method::kMultiPutBlob,
+                                 task.template Cast<clio::run::Task>()));
+    bool told = true;
+    CLIO_CO_AWAIT(InvalidateBatch(descs, &told));
+    if (!told) {
+      // It landed, but some node may go on serving the old bytes: the sender
+      // tries again.
+      if (task->first_rc_ == 0) task->first_rc_ = clio::cte::core::kSyncIoRc;
+      if (task->GetReturnCode() == 0) {
+        task->SetReturnCode(clio::cte::core::kSyncIoRc);
+      }
+    }
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -512,33 +598,7 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     if (view_.Ready() && (view_.MdOnly() || landing) && attached) {
       // Metadata only (or a landing): the batch goes down as one task, then
       // every record's cached metadata is dropped here and at its home.
-      std::vector<BlobKey> keys;
-      std::vector<TagId> tags;
-      for (size_t i = 0; i < batch.size(); ++i) {
-        const auto &d = batch.descs_[i];
-        keys.push_back(BlobKey{d.tag_id_.major_, d.tag_id_.minor_,
-                               d.blob_name_});
-        tags.push_back(d.tag_id_);
-      }
-      CLIO_CO_AWAIT(BarrierForward(Method::kMultiPutBlob,
-                                   task.template Cast<clio::run::Task>()));
-      for (const BlobKey &k : keys) {
-        view_.Invalidate(k.major_, k.minor_, k.name_.c_str(), k.name_.size());
-      }
-      // The records' blobs and their tags' cached metadata, invalidated at
-      // their homes together (one batch per home).
-      if (view_.Ready() && !tags.empty()) view_.NoteLocalWrite();
-      if (CLIO_IPC->GetNumHosts() > 1) {
-        const std::string meta(wtc::kTagMetaName, wtc::kTagMetaNameLen);
-        std::set<std::pair<clio::run::u32, clio::run::u32>> seen;
-        for (const TagId &t : tags) {
-          if (view_.Ready() && !t.IsNull() &&
-              seen.insert({t.major_, t.minor_}).second) {
-            keys.push_back(BlobKey{t.major_, t.minor_, meta});
-          }
-        }
-        CLIO_CO_AWAIT(FanoutBatched(std::move(keys)));
-      }
+      CLIO_CO_AWAIT(ForwardBatch(task));
       CLIO_CO_RETURN;
     }
     if (view_.Ready() && attached && PlainContext(task->context_)) {
@@ -582,8 +642,7 @@ clio::run::TaskResume Runtime::MultiPutBlob(
       CLIO_CO_RETURN;
     }
   }
-  CLIO_CO_AWAIT(BarrierForward(Method::kMultiPutBlob,
-                               task.template Cast<clio::run::Task>()));
+  CLIO_CO_AWAIT(ForwardBatch(task));
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
@@ -593,6 +652,12 @@ clio::run::TaskResume Runtime::DelBlob(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->blob_name_.str();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     CLIO_CO_AWAIT(WaitBlobFlushed(task->tag_id_, name));
     CLIO_CO_AWAIT(BeginChainWrite(task->tag_id_, name));
     if (view_.Ready()) {
@@ -605,7 +670,9 @@ clio::run::TaskResume Runtime::DelBlob(
     CLIO_CO_AWAIT(f);
     EndChainWrite(task->tag_id_, name);
     task->SetReturnCode(f->GetReturnCode());
-    CLIO_CO_AWAIT(FanoutInvalidateWrite(task->tag_id_, name));
+    clio::run::u32 rc = task->GetReturnCode();
+    CLIO_CO_AWAIT(FanoutInvalidateWrite(task->tag_id_, name, &rc));
+    task->SetReturnCode(rc);
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
@@ -759,6 +826,12 @@ clio::run::TaskResume Runtime::GetBlob(
   }
   {
     const std::string name = task->GetBlobName();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     auto *ipc = CLIO_IPC;
     char *dst = task->blob_data_.IsNull()
                     ? nullptr
@@ -825,6 +898,12 @@ clio::run::TaskResume Runtime::GetBlobSize(
   CLIO_TASK_BODY_BEGIN
   {
     const std::string name = task->blob_name_.str();
+    if (RefusesAsOwner(task->tag_id_, name,
+                       task->IsRemote() ||
+                           task->pool_query_.IsDirectIdMode())) {
+      task->SetReturnCode(clio::cte::core::kBlobOwnerDownRc);
+      CLIO_CO_RETURN;
+    }
     const TagId tag = task->tag_id_;
     clio::run::u64 size = 0;
     if (task->replica_ == 0 && view_.Ready() &&

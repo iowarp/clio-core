@@ -3,7 +3,8 @@
  * All rights reserved. BSD 3-Clause license.
  *
  * STDIO interceptor. Tracked paths (those carrying the "clio::" marker) are
- * routed to the context-filesystem chimod via the filesystem client. A clio::
+ * routed to GenericFs (#1509), which serves whichever filesystem module the
+ * configured pool runs. A clio::
  * stream is represented by an opaque heap token reinterpreted as FILE* (the
  * app only ever hands it back to the intercepted calls); the token maps to a
  * client descriptor. Everything else falls through to the real libc API.
@@ -23,7 +24,7 @@ bool stdio_intercepted = true;
 #include <unordered_map>
 
 #include "clio_ctp/util/logging.h"
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/generic_fs/generic_fs.h>
 
 namespace {
 
@@ -32,7 +33,7 @@ struct CfsStream {
   int fd = -1;
 };
 
-/** Maps clio:: FILE* tokens to their filesystem-client descriptors. */
+/** Maps clio:: FILE* tokens to their GenericFs descriptors. */
 class StdioShim {
  public:
   /** Translate an fopen() mode string to open(2) flags. */
@@ -88,8 +89,11 @@ class StdioShim {
 };
 
 StdioShim &Shim() {
-  static StdioShim shim;
-  return shim;
+  // Never destroyed: stdio calls keep arriving during exit (libstdc++ flushes
+  // stdout from a global destructor that can run after this library's), and
+  // a destroyed table there crashed the process.
+  static StdioShim *shim = new StdioShim();
+  return *shim;
 }
 
 }  // namespace
@@ -102,9 +106,9 @@ extern "C" {
 
 FILE *CLIO_CTE_DECL(fopen)(const char *path, const char *mode) {
   auto real_api = CLIO_CTE_STDIO_API;
-  if (clio::cte::filesystem::Client::IsPathTracked(path)) {
+  if (clio::cte::fs::GenericFs::IsPathTracked(path)) {
     HLOG(kDebug, "Intercepting fopen({}, {})", path, mode);
-    int fd = CLIO_CFS_CLIENT->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
+    int fd = CLIO_GENERIC_FS->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
     if (fd < 0) {
       return nullptr;
     }
@@ -115,9 +119,9 @@ FILE *CLIO_CTE_DECL(fopen)(const char *path, const char *mode) {
 
 FILE *CLIO_CTE_DECL(fopen64)(const char *path, const char *mode) {
   auto real_api = CLIO_CTE_STDIO_API;
-  if (clio::cte::filesystem::Client::IsPathTracked(path)) {
+  if (clio::cte::fs::GenericFs::IsPathTracked(path)) {
     HLOG(kDebug, "Intercepting fopen64({}, {})", path, mode);
-    int fd = CLIO_CFS_CLIENT->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
+    int fd = CLIO_GENERIC_FS->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
     if (fd < 0) {
       return nullptr;
     }
@@ -128,7 +132,7 @@ FILE *CLIO_CTE_DECL(fopen64)(const char *path, const char *mode) {
 
 FILE *CLIO_CTE_DECL(fdopen)(int fd, const char *mode) {
   auto real_api = CLIO_CTE_STDIO_API;
-  if (CLIO_CFS_CLIENT->IsFdTracked(fd)) {
+  if (CLIO_GENERIC_FS->IsFdTracked(fd)) {
     HLOG(kDebug, "Intercepting fdopen({}, {})", fd, mode);
     return Shim().Wrap(fd);
   }
@@ -141,12 +145,12 @@ FILE *CLIO_CTE_DECL(freopen)(const char *path, const char *mode, FILE *stream) {
     HLOG(kDebug, "Intercepting freopen({}, {})", path, mode);
     int old_fd = Shim().Release(stream);
     if (old_fd >= 0) {
-      CLIO_CFS_CLIENT->CloseFd(old_fd);
+      CLIO_GENERIC_FS->CloseFd(old_fd);
     }
-    if (!clio::cte::filesystem::Client::IsPathTracked(path)) {
+    if (!clio::cte::fs::GenericFs::IsPathTracked(path)) {
       return nullptr;  // can't reopen a clio:: stream onto a kernel path
     }
-    int fd = CLIO_CFS_CLIENT->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
+    int fd = CLIO_GENERIC_FS->OpenFd(path, StdioShim::ModeToFlags(mode), 0644);
     if (fd < 0) {
       return nullptr;
     }
@@ -165,7 +169,7 @@ int CLIO_CTE_DECL(fflush)(FILE *fp) {
   int fd = Shim().FdOf(fp);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fflush");
-    return CLIO_CFS_CLIENT->SyncFd(fd);
+    return CLIO_GENERIC_FS->SyncFd(fd);
   }
   return real_api->fflush(fp);
 }
@@ -175,7 +179,7 @@ int CLIO_CTE_DECL(fclose)(FILE *fp) {
   int fd = Shim().Release(fp);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fclose({})", (void *)fp);
-    return CLIO_CFS_CLIENT->CloseFd(fd);
+    return CLIO_GENERIC_FS->CloseFd(fd);
   }
   return real_api->fclose(fp);
 }
@@ -189,7 +193,7 @@ size_t CLIO_CTE_DECL(fwrite)(const void *ptr, size_t size, size_t nmemb,
     if (size == 0) {
       return 0;
     }
-    ssize_t ret = CLIO_CFS_CLIENT->WriteFd(fd, ptr, size * nmemb);
+    ssize_t ret = CLIO_GENERIC_FS->WriteFd(fd, ptr, size * nmemb);
     return (ret > 0) ? static_cast<size_t>(ret) / size : 0;
   }
   return real_api->fwrite(ptr, size, nmemb, fp);
@@ -201,7 +205,7 @@ int CLIO_CTE_DECL(fputc)(int c, FILE *fp) {
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fputc({})", c);
     unsigned char ch = static_cast<unsigned char>(c);
-    return (CLIO_CFS_CLIENT->WriteFd(fd, &ch, 1) == 1) ? c : EOF;
+    return (CLIO_GENERIC_FS->WriteFd(fd, &ch, 1) == 1) ? c : EOF;
   }
   return real_api->fputc(c, fp);
 }
@@ -211,7 +215,7 @@ int CLIO_CTE_DECL(fgetpos)(FILE *fp, fpos_t *pos) {
   int fd = Shim().FdOf(fp);
   if (fd >= 0 && pos) {
     HLOG(kDebug, "Intercepting fgetpos");
-    pos->__pos = CLIO_CFS_CLIENT->TellFd(fd);
+    pos->__pos = CLIO_GENERIC_FS->TellFd(fd);
     return 0;
   }
   return real_api->fgetpos(fp, pos);
@@ -222,7 +226,7 @@ int CLIO_CTE_DECL(fgetpos64)(FILE *fp, fpos64_t *pos) {
   int fd = Shim().FdOf(fp);
   if (fd >= 0 && pos) {
     HLOG(kDebug, "Intercepting fgetpos64");
-    pos->__pos = CLIO_CFS_CLIENT->TellFd(fd);
+    pos->__pos = CLIO_GENERIC_FS->TellFd(fd);
     return 0;
   }
   return real_api->fgetpos64(fp, pos);
@@ -235,7 +239,7 @@ int CLIO_CTE_DECL(putw)(int w, FILE *fp) {
   int fd = Shim().FdOf(fp);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting putw");
-    return (CLIO_CFS_CLIENT->WriteFd(fd, &w, sizeof(w)) ==
+    return (CLIO_GENERIC_FS->WriteFd(fd, &w, sizeof(w)) ==
             static_cast<ssize_t>(sizeof(w)))
                ? 0
                : EOF;
@@ -248,7 +252,7 @@ int CLIO_CTE_DECL(fputs)(const char *s, FILE *stream) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fputs");
-    ssize_t ret = CLIO_CFS_CLIENT->WriteFd(fd, s, std::strlen(s));
+    ssize_t ret = CLIO_GENERIC_FS->WriteFd(fd, s, std::strlen(s));
     return (ret >= 0) ? static_cast<int>(ret) : EOF;
   }
   return real_api->fputs(s, stream);
@@ -263,7 +267,7 @@ size_t CLIO_CTE_DECL(fread)(void *ptr, size_t size, size_t nmemb,
     if (size == 0) {
       return 0;
     }
-    ssize_t ret = CLIO_CFS_CLIENT->ReadFd(fd, ptr, size * nmemb);
+    ssize_t ret = CLIO_GENERIC_FS->ReadFd(fd, ptr, size * nmemb);
     return (ret > 0) ? static_cast<size_t>(ret) / size : 0;
   }
   return real_api->fread(ptr, size, nmemb, stream);
@@ -275,7 +279,7 @@ int CLIO_CTE_DECL(fgetc)(FILE *stream) {
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fgetc");
     unsigned char value = 0;
-    return (CLIO_CFS_CLIENT->ReadFd(fd, &value, 1) == 1) ? value : EOF;
+    return (CLIO_GENERIC_FS->ReadFd(fd, &value, 1) == 1) ? value : EOF;
   }
   return real_api->fgetc(stream);
 }
@@ -288,7 +292,7 @@ int CLIO_CTE_DECL(getw)(FILE *stream) {
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting getw");
     int value = 0;
-    return (CLIO_CFS_CLIENT->ReadFd(fd, &value, sizeof(int)) ==
+    return (CLIO_GENERIC_FS->ReadFd(fd, &value, sizeof(int)) ==
             static_cast<ssize_t>(sizeof(int)))
                ? value
                : EOF;
@@ -305,7 +309,7 @@ char *CLIO_CTE_DECL(fgets)(char *s, int size, FILE *stream) {
       return nullptr;
     }
     size_t want = static_cast<size_t>(size - 1);
-    ssize_t got = CLIO_CFS_CLIENT->ReadFd(fd, s, want);
+    ssize_t got = CLIO_GENERIC_FS->ReadFd(fd, s, want);
     if (got <= 0) {
       return nullptr;
     }
@@ -319,7 +323,7 @@ char *CLIO_CTE_DECL(fgets)(char *s, int size, FILE *stream) {
     }
     // Rewind the stream to just past the consumed bytes.
     if (end < static_cast<size_t>(got)) {
-      CLIO_CFS_CLIENT->SeekFd(fd, -(static_cast<off_t>(got) - static_cast<off_t>(end)),
+      CLIO_GENERIC_FS->SeekFd(fd, -(static_cast<off_t>(got) - static_cast<off_t>(end)),
                          SEEK_CUR);
     }
     s[end] = '\0';
@@ -333,7 +337,7 @@ void CLIO_CTE_DECL(rewind)(FILE *stream) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting rewind");
-    CLIO_CFS_CLIENT->SeekFd(fd, 0, SEEK_SET);
+    CLIO_GENERIC_FS->SeekFd(fd, 0, SEEK_SET);
     return;
   }
   real_api->rewind(stream);
@@ -344,7 +348,7 @@ int CLIO_CTE_DECL(fseek)(FILE *stream, long offset, int whence) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fseek offset: {} whence: {}", offset, whence);
-    return (CLIO_CFS_CLIENT->SeekFd(fd, offset, whence) >= 0) ? 0 : -1;
+    return (CLIO_GENERIC_FS->SeekFd(fd, offset, whence) >= 0) ? 0 : -1;
   }
   return real_api->fseek(stream, offset, whence);
 }
@@ -354,7 +358,7 @@ int CLIO_CTE_DECL(fseeko)(FILE *stream, off_t offset, int whence) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fseeko offset: {} whence: {}", offset, whence);
-    return (CLIO_CFS_CLIENT->SeekFd(fd, offset, whence) >= 0) ? 0 : -1;
+    return (CLIO_GENERIC_FS->SeekFd(fd, offset, whence) >= 0) ? 0 : -1;
   }
   return real_api->fseeko(stream, offset, whence);
 }
@@ -364,7 +368,7 @@ int CLIO_CTE_DECL(fseeko64)(FILE *stream, off64_t offset, int whence) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting fseeko64 offset: {} whence: {}", offset, whence);
-    return (CLIO_CFS_CLIENT->SeekFd(fd, static_cast<off_t>(offset), whence) >= 0)
+    return (CLIO_GENERIC_FS->SeekFd(fd, static_cast<off_t>(offset), whence) >= 0)
                ? 0
                : -1;
   }
@@ -376,7 +380,7 @@ int CLIO_CTE_DECL(fsetpos)(FILE *stream, const fpos_t *pos) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0 && pos) {
     HLOG(kDebug, "Intercepting fsetpos");
-    return (CLIO_CFS_CLIENT->SeekFd(fd, pos->__pos, SEEK_SET) >= 0) ? 0 : -1;
+    return (CLIO_GENERIC_FS->SeekFd(fd, pos->__pos, SEEK_SET) >= 0) ? 0 : -1;
   }
   return real_api->fsetpos(stream, pos);
 }
@@ -386,7 +390,7 @@ int CLIO_CTE_DECL(fsetpos64)(FILE *stream, const fpos64_t *pos) {
   int fd = Shim().FdOf(stream);
   if (fd >= 0 && pos) {
     HLOG(kDebug, "Intercepting fsetpos64");
-    return (CLIO_CFS_CLIENT->SeekFd(fd, pos->__pos, SEEK_SET) >= 0) ? 0 : -1;
+    return (CLIO_GENERIC_FS->SeekFd(fd, pos->__pos, SEEK_SET) >= 0) ? 0 : -1;
   }
   return real_api->fsetpos64(stream, pos);
 }
@@ -396,7 +400,7 @@ long int CLIO_CTE_DECL(ftell)(FILE *fp) {
   int fd = Shim().FdOf(fp);
   if (fd >= 0) {
     HLOG(kDebug, "Intercepting ftell");
-    return static_cast<long int>(CLIO_CFS_CLIENT->TellFd(fd));
+    return static_cast<long int>(CLIO_GENERIC_FS->TellFd(fd));
   }
   return real_api->ftell(fp);
 }

@@ -166,6 +166,7 @@ void Runtime::OpenLog() {
   });
   NoteLogBoot(boot);
   CompactLocked();
+  ReapMergedLocked();
   // Every restored size may be stale (its file was served elsewhere while
   // this node was down): hold them until the owner reconciles them.
   for (const auto &kv : streams_) unverified_.insert(kv.first);
@@ -198,7 +199,7 @@ void Runtime::ReplayRecord(clio::run::u32 type, const std::string &payload) {
       StreamPlan plan;
       if (!DecodePlan(payload, &plan)) break;
       for (const auto &x : plan.entries_) {
-        merged_names_.emplace(x.staged_name_, x.clock_);
+        merged_names_.emplace(x.staged_name_, 0);
       }
       next_plan_id_ = std::max(next_plan_id_, plan.id_ + 1);
       open_plans_[plan.id_] = std::move(plan);
@@ -213,7 +214,7 @@ void Runtime::ReplayRecord(clio::run::u32 type, const std::string &payload) {
       for (clio::run::u32 i = 0; i < n; ++i) {
         std::string name;
         if (!d.Str(&name) || !d.U64(&v)) break;
-        merged_names_.emplace(std::move(name), v);
+        merged_names_.emplace(std::move(name), 0);
       }
       break;
     }
@@ -224,6 +225,17 @@ void Runtime::ReplayRecord(clio::run::u32 type, const std::string &payload) {
     }
     default:
       break;
+  }
+}
+
+void Runtime::ReapMergedLocked() {
+  std::unordered_set<std::string> open;
+  for (const auto &kv : open_plans_) {
+    for (const auto &x : kv.second.entries_) open.insert(x.staged_name_);
+  }
+  std::lock_guard<std::mutex> g(q_mu_);
+  for (const auto &kv : merged_names_) {
+    if (open.count(kv.first) == 0) to_delete_.push_back(kv.first);
   }
 }
 
@@ -276,7 +288,9 @@ void Runtime::CompactLocked() {
   }
   std::vector<std::pair<std::string, clio::run::u64>> names;
   for (const auto &kv : merged_names_) {
-    if (now - kv.second <= kNameTtlNs) names.emplace_back(kv);
+    if (kv.second == 0 || now - kv.second <= kNameTtlNs) {
+      names.emplace_back(kv);
+    }
   }
   for (size_t i = 0; i < names.size(); i += kNamesPerRecord) {
     const size_t end = std::min(names.size(), i + kNamesPerRecord);

@@ -126,6 +126,12 @@ runtime:
                                        # task: once it is over, new tasks fail at once until
                                        # the pool is created. A pool being created is always
                                        # waited for.
+  held_request_wait_ms: 120000         # How long a request from another node or a client is
+                                       # held for a pool that is not (fully) created here yet,
+                                       # e.g. while this node still starts, before it is
+                                       # answered with an error (#1760). Counts per request,
+                                       # and only once this node has finished its compose and
+                                       # is not creating that pool.
   task_progress_interval_ms: 5000      # default: 5000 -- how long a cross-node task may sit
                                        # quietly before the origin probes its node (issue #628);
                                        # 0 disables. Env CLIO_TASK_PROGRESS_INTERVAL_MS overrides.
@@ -155,6 +161,9 @@ runtime:
   #                            operations wait for a dead peer that other nodes
   #                            hear again, before this node has noticed its
   #                            return. 0 fails them at once.
+  #                            Whatever the setting above: how long an fsync
+  #                            waits for nodes that still hold a returned node
+  #                            dead, before it reports EIO (#1764).
   learning_rate: 0.2                   # SGD learning rate for task load prediction model
   # conf_dir: /tmp/clio_$USER          # default: the per-user runtime directory (same
                                        # as the memfd links). Learned task-stat models are
@@ -291,6 +300,9 @@ compose:
   #   # "<pool_name>.fail" exists, every read, write and sync of this device
   #   # fails with an I/O error, as a dead disk would; delete the file and it
   #   # works again. Checked at most every 100 ms; off unless the file exists.
+  #   # "<pool_name>.again" with n bytes in it: the first n submissions of every
+  #   # read and write request are answered with EAGAIN. The bdev submits such a
+  #   # request again, 1 ms later and up to 100 times, before it reports it.
 
   # === Block Device (Amazon S3 / Google Cloud Storage bucket) ===
   # Needs a build with -DCLIO_ENABLE_AMAZON_DRIVE=ON / -DCLIO_ENABLE_GOOGLE_CLOUD=ON
@@ -935,6 +947,13 @@ compose:
     # invalidates its sharers then. Only with a write-back cache below whose
     # flush_pool is this pool; false (default) invalidates on every write.
     invalidate_on_flush: true
+    # Before a change is done, every node caching the old contents drops them.
+    # A node that hasn't confirmed that after drop_wait_ms makes the change
+    # fail (fsync: "Host is down"); later changes to what it caches fail at
+    # once until it has confirmed. A node that most nodes hold dead isn't
+    # waited for. If one is half reachable for long, stop its runtime: the
+    # others then go on.
+    drop_wait_ms: 30000
     capacity: "2G"                      # segment bytes: buffers + tables + log
     # Extent mode (only with md_only: false): keep blob bytes in a node-local
     # RAM bdev instead of this cache's own segment. The cache leases
@@ -1027,7 +1046,7 @@ compose:
 
   # === Context Filesystem (CFS) ===
   # POSIX-style filesystem chimod that the libfuse / POSIX adapters drive. It
-  # sits at the canonical filesystem pool 560.0 (clio::cte::filesystem::
+  # sits at the canonical filesystem pool 560.0 (clio::cte::hash_fs::
   # kCfsPoolId) over the interposition chain at next_pool_id: paths map to CTE
   # tags and offsets to 1 MiB page-blobs, and every page rides the full chain
   # (indexer -> shm cache -> [compressor ->] write-back -> cores). The
@@ -1036,45 +1055,27 @@ compose:
   # entries above. Remove it if you do not need the
   # filesystem layer; point next_pool_id at 512.0 to bypass the chain.
   #
-  # The FUSE adapter's caching is set by environment variables on the
-  # clio_cte_fuse process, not here (seconds; 0 disables):
-  #   CLIO_FUSE_ATTR_CACHE_S      kernel attribute cache. Default 1 on a
-  #                               single-node mount, 0 on a multi-node mount.
-  #   CLIO_FUSE_ENTRY_CACHE_S     kernel name cache. Default 1.
-  #   CLIO_FUSE_DIR_ATTR_CACHE_S  the adapter's cache of DIRECTORY attributes.
-  #                               Default: the attribute TTL on a single-node
-  #                               mount, 0 (off) on a multi-node mount. Opt in
-  #                               on multi-node (for example 1) to stop paying
-  #                               one getattr per path component per syscall;
-  #                               a directory changed through another node can
-  #                               then read stale for up to that long.
-  # Concurrency:
-  #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once (its
-  #                               worker threads). Default: 64. libfuse 3.12+
-  #                               otherwise caps the pool at 10, below the
-  #                               writing ranks of a busy node. 0 = libfuse
-  #                               default. Ignored with libfuse < 3.12.
-  # Read path (not seconds):
-  #   CLIO_FUSE_MAX_BACKGROUND    read-ahead requests the kernel may have in
-  #                               flight on the mount. Default: unset (the
-  #                               libfuse default, 12). 256 suits parallel
-  #                               sequential reads.
-  #   CLIO_FUSE_READAHEAD_PAGES   pages (1 MiB) the adapter keeps fetched ahead
-  #                               of each sequentially read open handle.
-  #                               Default: unset / 0 (off); capped at 64.
-  #                               Needs CLIO_FUSE_ATTR_CACHE_S > 0: a fetched
-  #                               page is served for at most that long, so a
-  #                               write through another node can read stale
-  #                               for up to it (writes through this mount
-  #                               never do). Costs up to N+1 MiB per open
-  #                               handle being read sequentially.
-  - mod_name: clio_cte_filesystem
-    pool_name: clio_cte_filesystem
+  # What the kernel may cache in front of the mount is the filesystem's call
+  # (Filesystem::CacheHints). Environment variables on the clio_cte_fuse
+  # process override it:
+  #   CLIO_FUSE_ATTR_TIMEOUT      seconds the kernel may reuse attributes
+  #   CLIO_FUSE_ENTRY_TIMEOUT     seconds it may reuse a name lookup
+  #   CLIO_FUSE_NEGATIVE_TIMEOUT  seconds it may reuse "no such file"
+  #   CLIO_FUSE_KEEP_PAGES        1: cached pages survive an open while size
+  #                               and mtime are unchanged; 0: they do not
+  #   CLIO_FUSE_WRITEBACK         1: the kernel writeback cache; 0: off
+  #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
+  #                               Default 64. libfuse 3.12+ otherwise caps the
+  #                               pool at 10. 0 = libfuse default.
+  - mod_name: clio_cte_hash_fs
+    pool_name: clio_cte_hash_fs
     pool_query: local
     pool_id: "560.0"
     # REQUIRED: the pool its pages go through (no default). Clients find
-    # this filesystem by pool_name (CLIO_CFS_POOL overrides) and learn this
-    # chain and the stream pool from it.
+    # this filesystem by pool_name and learn this chain and the stream pool
+    # from it. The POSIX / STDIO / MPI-IO interceptors serve the pool named by
+    # CLIO_FS_POOL (default clio_cte_hash_fs), whichever filesystem chimod
+    # runs it (GenericFs::Create, #1509).
     next_pool_id: "568.0"               # chain top (shm cache) — see entries above
     # No metadata server. Names live in the inode table: each directory's
     # rows (name -> inode) are split into table blocks, each block has one
@@ -1154,38 +1155,27 @@ compose:
     # "<pool_name>_stream", one minor above its own pool id.
     stream_pool_id: "565.0"
 
-  # === single_fs (single-node namespace, context-transfer-engine/single_fs) ===
-  # No pool: single_fs is a library the FUSE daemon runs in-process, a
-  # memory-bounded cache of per-item CTE blobs on a core pool (redo journal,
-  # item write-back, superblock under <name>/meta and <name>/journal; file
-  # data under <name>/data). The kernel's caches sit in front of it.
-  # Selected and configured through the FUSE daemon's environment:
-  #   CLIO_FS_BACKEND=single_fs        serve single_fs (Linux only)
-  #   CLIO_SINGLE_FS_CORE_POOL=512.0   the core (chain top) pool storing it;
-  #                                    use a persistent core
-  #   CLIO_SINGLE_FS_NAME=single_fs    tag prefix (one filesystem per name)
-  #   CLIO_SINGLE_FS_CACHE_MB=256      memory budget of cached inodes/blocks
-  #   CLIO_SINGLE_FS_TIMEOUT_S=3600    kernel entry/attr cache timeout
-  #   CLIO_SINGLE_FS_WRITEBACK_CACHE=1 the kernel writeback cache (0: off)
-  #   CLIO_SINGLE_FS_STATS_S=0         log a cache/free stats line this often
-  #   CLIO_SINGLE_FS_CONVERT=0         1: convert a store of the first
-  #                                    single_fs builds (one data tag per
-  #                                    file) at mount, or finish a conversion.
-  #                                    No way back; needs about 35 MiB free.
-  #                                    0: the mount refuses such a store
+  # === single_fs / shm_singlefs (context-transfer-engine/single_fs) ===
+  # Filesystem chimods: compose a clio_cte_single_fs (or clio_cte_shm_singlefs,
+  # whose store goes through the node's shm write-through cache) pool. Its
+  # container owns the namespace, journal and page cache over a core pool.
+  # Its `config:` keys: next_pool_id, fs_name, cache_mb, flush_ms,
+  # writeback_ms, stats_s, and
+  #   convert_old: false     true: convert a store of the first single_fs
+  #                          builds (one data tag per file) at mount, or
+  #                          finish a conversion. No way back; needs about
+  #                          35 MiB free. false: such a store is refused
 
-  # === shm_singlefs (context-transfer-engine/shm_singlefs) ===
-  # single_fs with its file data path through the node's shared-memory
-  # write-through cache (clio_cte_core_shm_cache_writethru, e.g. pool 568.0):
-  # page puts and gets the segment can serve run in the FUSE daemon with no
-  # task. The namespace, journal and fsync guarantee are single_fs's; fsync
-  # waits for the buffered pages to land (SyncTag on the cache pool). Point
-  # CLIO_SINGLE_FS_CORE_POOL at the cache pool. All CLIO_SINGLE_FS_* settings
-  # apply. Runtime environment:
-  #   CLIO_FS_BACKEND=shm_single          serve shm_singlefs (Linux only)
-  #   CLIO_SHM_SINGLEFS_CACHE_WAIT_S=120  how long a mount waits for a cache
-  #                                       still leasing/formatting its segment
-  #                                       before using the task path (logged)
+  # === Mounting a filesystem pool (clio_cte_fuse, #1518) ===
+  # clio_cte_fuse mounts whichever filesystem pool is composed; it names no
+  # filesystem and keeps no cache of its own. The adapters (POSIX, STDIO,
+  # MPI-IO) reach the same pool the same way:
+  #   CLIO_FS_POOL=clio_cte_hash_fs     the pool, by name or major.minor;
+  #                                     the runtime loads the client of the
+  #                                     chimod that runs it
+  #   CLIO_FUSE_CONNECT_TIMEOUT=60      seconds a mount waits for the pool
+  #                                     (the runtime's compose may still be
+  #                                     creating it)
 
   # === hash_fs home cache (context-transfer-engine/hash_fs) ===
   # Each hash_fs container keeps the directory blocks and inodes it is home
@@ -1201,90 +1191,11 @@ compose:
   #                                    default: on 4 nodes it raised ior-easy
   #                                    write and mdtest-hard create but cost
   #                                    mdtest-easy stat (IO500 unchanged).
-  #   CLIO_FUSE_MAX_BACKGROUND (hash backend too): unset keeps libfuse's
-  #                                    default; 256 cut 4-node ior-easy reads
-  #                                    by a quarter there.
   #   CLIO_HASH_FS_LEASE_SKIP_ORIGIN=1 a change does not wait for the lease
   #                                    revoke ack of the daemon it came from
   #                                    (its kernel takes the change from the
   #                                    reply); 0 for tests whose lease holder
   #                                    shares the changing client's process
-  #   CLIO_HASH_FS_STATS_S=0           FUSE daemon: log revoke and write
-  #                                    counters every N seconds (0: off). In
-  #                                    the runtime: per-container write phase
-  #                                    times and, at inode homes, size-raise
-  #                                    and push counts, and per-method task
-  #                                    times ("method stats": handler and
-  #                                    revoke-before-ack wait; mN = method N,
-  #                                    opN = ShardOp N; then "revokes:"
-  #                                    k<kind><owed|free><own|other>=n, the
-  #                                    revokes queued by kind (1 attr, 2
-  #                                    entry, 3 all, 4 dir), whether the change
-  #                                    waited for them, and whether they echo
-  #                                    the receiving daemon's own change)
-  #                                    (kWarning lines).
-  #   CLIO_FUSE_PROFILE=0              FUSE daemon (filesystem and hash
-  #                                    backends): log per-callback call
-  #                                    counts and times every N seconds
-  #                                    (0: off).
-  # Serving a clio_cte_hash_fs pool through FUSE (low-level API; the kernel
-  # caches entries and attributes under the container's daemon leases):
-  #   CLIO_FS_BACKEND=hash             the FUSE daemon serves hash_fs (Linux)
-  #   CLIO_HFS_POOL=clio_cte_hash_fs   the pool, by name or major.minor
-  #   CLIO_HASH_FS_WRITEBACK_CACHE=1   kernel writeback cache on a one-
-  #                                    container volume (always off on more)
-  #   CLIO_FS_BACKEND=shm_hash         as hash, with file data through the
-  #                                    node's shm write-through cache
-  #   CLIO_HFS_DIRECT_IO=0             shm_hash only: 1 opens regular files
-  #                                    with FUSE direct I/O. Without the
-  #                                    writeback cache, Linux 5.15 splits a
-  #                                    buffered write that starts mid-page
-  #                                    on an uncached page into two FUSE
-  #                                    requests, both serialized under the
-  #                                    file's inode lock; direct I/O sends
-  #                                    one (IO500 ior-hard 4 nodes: write
-  #                                    146 -> 250 MiB/s, read 1547 -> 1755).
-  #                                    Costs: no page cache, and on kernels
-  #                                    before 6.6 (no FUSE_DIRECT_IO_ALLOW_
-  #                                    MMAP; libfuse >= 3.17 also needed) a
-  #                                    shared mmap of any file fails with
-  #                                    ENODEV: mmap(MAP_SHARED), SQLite's
-  #                                    WAL index (-shm), and tools built on
-  #                                    them break. Use it only for jobs that
-  #                                    never map files (MPI-IO/IOR-style
-  #                                    shared-file writes); leave it 0 for
-  #                                    general workloads.
-  #   CLIO_HFS_SHARED_DIRECT_IO=1      hash and shm_hash: a write open of a file
-  #                                    another node already holds open for
-  #                                    writing (the inode's home counts
-  #                                    write handles per node) gets direct
-  #                                    I/O for that open only. Concurrent
-  #                                    shared-file writers on several nodes
-  #                                    (IOR-hard) then send one request per
-  #                                    write; files written from one node
-  #                                    stay buffered and mmap-able. Once
-  #                                    two nodes write a file at once, every
-  #                                    write open of it until its last
-  #                                    writer closes is direct (and cannot
-  #                                    be mapped shared); opens made before
-  #                                    that stay buffered. 0 turns it off.
-  #   CLIO_HFS_JOB_DIRECT_IO=1         hash and shm_hash (needs SHARED_DIRECT_IO):
-  #                                    a process of a job with ranks on
-  #                                    several nodes (Open MPI / MPICH world
-  #                                    size above the local size, or a
-  #                                    multi-node Slurm step; read from its
-  #                                    environment) gets direct I/O for
-  #                                    (a) a write open of a file another
-  #                                    handle of this node already has open
-  #                                    for writing -- the creator node's
-  #                                    ranks of a shared file, which open it
-  #                                    before any other node does; and
-  #                                    (b) a read-only open of a file whose
-  #                                    last write session had writers on
-  #                                    several nodes at once. Processes
-  #                                    outside such a job (sqlite, git,
-  #                                    MAP_SHARED users) are never affected.
-  #                                    0 turns it off.
   #   CLIO_HFS_SKIP_COVERED_SIZE=1     runtime (hash and shm_hash): a write
   #                                    whose pages land inside the size the
   #                                    writer's container holds in a live

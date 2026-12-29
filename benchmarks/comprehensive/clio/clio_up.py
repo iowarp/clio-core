@@ -5,9 +5,9 @@ validates), for the benchmark harness.
 
   clio_up.py up|down <backend> <run_dir> <host1> [host2 ...]
 
-<backend>: hash (hash_fs, CLIO_FS_BACKEND=hash), filesystem (the
-filesystem module), single_fs (one node, namespace in the FUSE daemon), shm_single
-(single_fs with its data path through the shm write-through cache).
+<backend>: hash (hash_fs), shm_hash (shm_hashfs), filesystem, single_fs
+or shm_single (shm_singlefs): the filesystem chimod composed. The mount
+names no backend: CLIO_FS_POOL is set to that pool (#1518).
 Env: CLIO_BIN (build bin dir, required), CLIO_DISK_GB (persistent tier per
 node, default 48), CLIO_LOCAL_ROOT (default /mnt/nvme/$USER/clio_bench;
 the mount is <root>/mnt), CLIO_REPLICATION (none | remote, default none:

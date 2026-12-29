@@ -40,7 +40,7 @@
 #include <thread>
 
 #include <clio_runtime/clio_runtime.h>
-#include <clio_cte/filesystem/filesystem_client.h>
+#include <clio_cte/hash_fs/hash_fs_client.h>
 
 namespace {
 
@@ -81,7 +81,7 @@ int RunProducer() {
     MPI_Barrier(MPI_COMM_WORLD);
     return 2;
   }
-  clio::cte::filesystem::Client cfs;
+  clio::cte::hash_fs::Client cfs;
   cfs.Init(clio::run::PoolId(kCfsPoolMajor, 0));
   auto *ipc = CLIO_IPC;
   int failed = 0;
@@ -136,7 +136,7 @@ int RunConsumer() {
   MPI_Barrier(MPI_COMM_WORLD);
   if (!attached) return 3;
 
-  clio::cte::filesystem::Client cfs;
+  clio::cte::hash_fs::Client cfs;
   cfs.Init(clio::run::PoolId(kCfsPoolMajor, 0));
   auto *ipc = CLIO_IPC;
 

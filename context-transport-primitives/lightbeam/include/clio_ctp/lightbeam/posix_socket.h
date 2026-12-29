@@ -124,6 +124,12 @@ CTP_DLL int RecvExact(socket_t fd, char* buf, size_t len);
 /** Poll a single fd for readability. Returns >0 if ready, 0 on timeout, -1 on error. */
 CTP_DLL int PollRead(socket_t fd, int timeout_ms);
 
+/** Check, without blocking or consuming data, whether the remote end of a
+ *  connected socket has closed or reset it.
+ *  @param fd Connected stream socket.
+ *  @return true if the peer is gone (EOF or a connection error). */
+CTP_DLL bool PeerClosed(socket_t fd);
+
 /** Poll multiple fds for readability. Returns index of first ready fd, -1 if none/error. */
 CTP_DLL int PollReadMulti(const socket_t* fds, int count, int timeout_ms);
 

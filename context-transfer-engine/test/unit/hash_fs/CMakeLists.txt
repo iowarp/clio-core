@@ -18,6 +18,20 @@ set_tests_properties(cte_hfs_inode_table PROPERTIES
     LABELS "unit;cte;hash_fs"
     ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
 
+add_executable(test_hfs_purge_rule test_hfs_purge_rule.cc)
+target_include_directories(test_hfs_purge_rule PRIVATE
+    ${CMAKE_SOURCE_DIR}/context-runtime/test
+    ${CMAKE_SOURCE_DIR}/context-transfer-engine/hash_fs/include)
+target_link_libraries(test_hfs_purge_rule
+    clio_cte_core_client
+    ctp::cxx
+    ${CMAKE_THREAD_LIBS_INIT})
+add_test(NAME cte_hfs_purge_rule COMMAND test_hfs_purge_rule)
+set_tests_properties(cte_hfs_purge_rule PROPERTIES
+    TIMEOUT 120
+    LABELS "unit;cte;hash_fs"
+    ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/bin:$ENV{LD_LIBRARY_PATH}")
+
 if(UNIX)
   # A live runtime: graceful and killed restarts on the same storage.
   add_executable(test_hfs_persistence test_hfs_persistence.cc)
@@ -186,7 +200,7 @@ if(UNIX)
     target_compile_definitions(test_shm_hashfs_publish PRIVATE
         CLIO_RUN_EXE="$<TARGET_FILE:clio_run>")
     target_link_libraries(test_shm_hashfs_publish
-        clio_cte_shm_hashfs
+        clio_cte_shm_hashfs_client
         clio_cte_hash_fs_client
         clio_cte_core_client
         clio_cte_core_runtime

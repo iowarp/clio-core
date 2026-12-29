@@ -2,23 +2,25 @@ cmake_minimum_required(VERSION 3.10)
 project(clio_cte_shm_hashfs)
 
 #------------------------------------------------------------------------------
-# shm_hashfs -- a hash_fs volume whose file data path runs in the client
-# process against the node's shared-memory write-through cache (pool 568).
-# Phase 1 is a client library layered on the hash_fs client: namespace
-# operations and misses stay hash_fs tasks (see
-# context-transfer-engine/filesystem/shm_design.md).
+# shm_hashfs chimod (#1509) -- a hash_fs volume whose clients move file data
+# through the node's shared-memory write-through cache (DataPath) in their
+# own process. The runtime is hash_fs's container under this module; the
+# client is hash_fs's with the data path (namespace operations and misses
+# stay hash_fs tasks).
 #------------------------------------------------------------------------------
 
-add_library(clio_cte_shm_hashfs SHARED src/data_path.cc)
-# On Windows, export every non-static symbol so dependents get an import
-# library (MSVC writes no .lib for a DLL that exports nothing).
-set_target_properties(clio_cte_shm_hashfs PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-target_include_directories(clio_cte_shm_hashfs PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>)
-target_link_libraries(clio_cte_shm_hashfs PUBLIC clio_cte_hash_fs_client)
-install(TARGETS clio_cte_shm_hashfs
-    LIBRARY DESTINATION lib
-    ARCHIVE DESTINATION lib
-    RUNTIME DESTINATION bin)
+add_clio_module_runtime(SOURCES src/shm_hashfs_runtime.cc)
+add_clio_module_client(SOURCES src/shm_hashfs_client.cc src/data_path.cc)
+
+target_link_libraries(clio_cte_shm_hashfs_runtime PUBLIC
+    clio_cte_hash_fs_runtime clio_cte_shm_hashfs_client)
+target_link_libraries(clio_cte_shm_hashfs_client PUBLIC
+    clio_cte_hash_fs_client)
+foreach(_t clio_cte_shm_hashfs_runtime clio_cte_shm_hashfs_client)
+  target_include_directories(${_t} PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>)
+  target_include_directories(${_t} PRIVATE
+      ${CMAKE_SOURCE_DIR}/context-transfer-engine/core/include)
+endforeach()
 install(DIRECTORY include/ DESTINATION include)

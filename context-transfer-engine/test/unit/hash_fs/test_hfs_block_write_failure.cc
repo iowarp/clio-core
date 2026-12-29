@@ -49,6 +49,7 @@
 #include <fcntl.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -132,6 +133,15 @@ bool WaitDaemonExit(clio::run::test::RuntimeServer *server, int timeout_ms) {
   return !server->IsRunning();
 }
 
+/** Create the missing directories above a clio:: path. */
+void MakeParents(clio::cte::hash_fs::Client *cfs, const std::string &path) {
+  const std::string bare = clio::cte::hash_fs::StripClioPrefix(path);
+  for (size_t pos = bare.find('/', 1); pos != std::string::npos;
+       pos = bare.find('/', pos + 1)) {
+    (void)cfs->MkdirPath(bare.substr(0, pos), 0755);
+  }
+}
+
 /**
  * Write a whole file, optionally fsync it, and close it.
  * @param cfs filesystem client
@@ -142,6 +152,10 @@ bool WaitDaemonExit(clio::run::test::RuntimeServer *server, int timeout_ms) {
 void WriteFile(clio::cte::hash_fs::Client *cfs, const std::string &path,
                const std::vector<char> &data, bool sync) {
   int fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0 && errno == ENOENT) {
+    MakeParents(cfs, path);
+    fd = cfs->OpenFd(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  }
   REQUIRE(fd >= 0);
   REQUIRE(cfs->WriteFd(fd, data.data(), data.size()) ==
           static_cast<FsSsize>(data.size()));

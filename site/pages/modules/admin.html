@@ -320,7 +320,9 @@ already has its own admin container.</p>
   the other. Operations of a node that has not noticed it yet wait up to this
   many seconds for it, then fail with an I/O error. 0 fails them at once.
   Only with <code>CLIO_NET_DEAD_FAIL_FAST=1</code>; without it they wait up to
-  <code>CLIO_NET_RETRY_TIMEOUT_S</code>.</dd>
+  <code>CLIO_NET_RETRY_TIMEOUT_S</code>. With either setting, an
+  <code>fsync</code> waits up to this many seconds while some node still holds a
+  node dead that answers again, before it reports an I/O error.</dd>
 </dl>
 
 <h2>The dashboard</h2>

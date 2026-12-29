@@ -220,7 +220,10 @@ class Agent:
     os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
     return True
 
-  def op_fpread_hex(self, h, off, length):
+  def op_fpread_hex(self, h, off, length, uncached=False):
+    """pread; `uncached`: not from this node's kernel (its clean pages go)."""
+    if uncached:
+      os.posix_fadvise(self.fds[h], 0, 0, os.POSIX_FADV_DONTNEED)
     return sr._pread_full(self.fds[h], length, off).hex()
 
   def op_fstat(self, h):
@@ -968,15 +971,38 @@ print(json.dumps({'fails': fails, 'secs': time.time() - t0}))
     return {'ops': procs * count, 'secs': time.time() - t0,
             'fails': fails[:20], 'nfails': len(fails)}
 
-  def op_shared_ocreat(self, dirpath, rounds, procs, start_at, gap_s=0.4):
+  @staticmethod
+  def _write_load(base, count):
+    """Start `count` processes that each rewrite and fsync a 256 MiB file
+    base.<i> until terminated: the load a benchmark's write phase leaves
+    behind. Returns the processes."""
+    script = r'''
+import os, sys
+buf = b'x' * (2 << 20)
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o644)
+while True:
+  for i in range(128): os.pwrite(fd, buf, i * len(buf))
+  os.fsync(fd)
+'''
+    return [subprocess.Popen([sys.executable, '-c', script, f'{base}.{i}'],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            for i in range(count)]
+
+  def op_shared_ocreat(self, dirpath, rounds, procs, start_at, gap_s=0.4,
+                       load=0):
     """IO500 ior-hard's open pattern (#1461): `procs` processes on this node
     open(O_RDWR|O_CREAT) the same new name r{r} at the same instant, round
     after round. Round r starts at wall time start_at + r * gap_s on every
-    node, so all nodes race on one name. Returns, per round, the inode each
+    node, so all nodes race on one name; in every other round each process
+    adds up to 4 ms of its own, so that some open a name others are just
+    creating. Returns, per round, the inode each
     process got, and every failure (O_CREAT on an existing parent must never
-    fail)."""
+    fail). load: processes writing to this node's mount meanwhile."""
+    writers = self._write_load(
+        f'{dirpath}.load.{os.uname().nodename}', load)
     script = r'''
-import os, sys, json, time
+import os, random, sys, json, time
 d, rounds, start, gap = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
 inos, fails = {}, []
 for r in range(rounds):
@@ -985,6 +1011,7 @@ for r in range(rounds):
     left = t - time.time()
     if left <= 0: break
     time.sleep(min(left, 0.01))
+  time.sleep(random.random() * 0.004 * (r % 2))
   path = os.path.join(d, f'r{r}')
   try:
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
@@ -1007,6 +1034,12 @@ print(json.dumps({'inos': inos, 'fails': fails}))
         fails += j['fails']
       except Exception:  # noqa: BLE001 -- report the child's crash
         fails.append([-1, (err or out).decode()[-300:]])
+    dead = sum(w.poll() is not None for w in writers)
+    for w in writers:
+      w.kill()
+      w.wait()
+    if dead:
+      fails.append([-1, f'{dead} of the load writers failed'])
     return {'inos': inos, 'fails': fails[:20], 'nfails': len(fails)}
 
   def op_unlink_ocreat_race(self, dirpath, names, rounds, node, nodes,
@@ -1396,6 +1429,10 @@ print(json.dumps({'bad': bad}))
     """Writers extend one file concurrently; return the verification."""
     return coherence.grow_writers(path, writers, chunk, nchunks, seed,
                                   pattern, procs)
+
+  def op_hole_model(self, dirpath, procs, rounds, seed):
+    import hole_model
+    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed)
 
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""

@@ -185,8 +185,11 @@ def _short(args):
 def load_tests():
   import tests_posix  # noqa: F401
   import tests_dist  # noqa: F401
+  import tests_cut  # noqa: F401
+  import tests_drop  # noqa: F401
   import tests_fault  # noqa: F401
   import tests_links  # noqa: F401
+  import tests_protocol  # noqa: F401
   import tests_apps  # noqa: F401
   import tests_perf  # noqa: F401
   import tests_bdev  # noqa: F401
@@ -198,6 +201,7 @@ def load_tests():
   import tests_copy  # noqa: F401
   import tests_tier  # noqa: F401
   import tests_zeros  # noqa: F401
+  import tests_copies  # noqa: F401
   import tests_replcache  # noqa: F401
   import tests_replace  # noqa: F401
   import tests_cache  # noqa: F401
@@ -317,6 +321,10 @@ def run_one(cl, t, hosts, log):
   if (cl.fs_backend in ('single_fs', 'shm_single') and
       t['name'] in SINGLE_FS_UNSUP):
     unsup = SINGLE_FS_UNSUP[t['name']]
+  elif t['group'] == 'safe' and cl.profile != 'safe':
+    # Without the array nothing dies when a test kills a disk, and the test
+    # passes without having tested anything.
+    unsup = 'needs the safe_bdev array of --profile safe'
   elif t.get('needs_replication') and cl.replication == 'none':
     unsup = ('needs a copy on another node; --replication none keeps one '
              'copy, so a down node\'s data and metadata are unavailable')
@@ -486,8 +494,8 @@ def main():
                        "it); 'local': only a replica on the node itself; "
                        "'none': one copy of every byte, as DAOS "
                        "oclass SX rd_fac:0, for benchmark comparisons")
-  ap.add_argument('--fs-backend', default='filesystem',
-                  choices=['filesystem', 'single_fs', 'shm_single', 'hash',
+  ap.add_argument('--fs-backend', default='hash',
+                  choices=['single_fs', 'shm_single', 'hash',
                            'shm_hash'],
                   help='namespace behind the mount: the filesystem module '
                        '(default), hash (the hash_fs module, low-level API, '

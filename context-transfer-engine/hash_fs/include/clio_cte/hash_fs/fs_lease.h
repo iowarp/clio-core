@@ -95,11 +95,15 @@ enum LeaseOp : clio::run::u32 {
 enum RevokeKind : clio::run::u32 {
   kRevokeAttr = 1,   ///< id_'s attributes (and listing); its lease is gone
   kRevokeEntry = 2,  ///< the name name_ in directory id_; the lease stays
-  kRevokeAll = 3,    ///< everything this daemon caches; every lease is gone
+  /** Everything this daemon caches; every lease is gone. With kRevokePages as
+   *  the id, also the pages of files that are open. */
+  kRevokeAll = 3,
   /** Every name in directory id_ and its attributes; both leases are gone
    *  (this node's copy of it was dropped, or the directory was removed). */
   kRevokeDir = 4,
 };
+/** LeaseRevoke::id_ of a kRevokeAll that also drops all file pages. */
+constexpr clio::run::u64 kRevokePages = 1;
 
 /** Longest lease a daemon is granted (the hash_fs cache lease). */
 constexpr clio::run::u32 kMaxDaemonLeaseMs = 10000;

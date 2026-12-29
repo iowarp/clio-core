@@ -82,6 +82,6 @@ $ clio-run monitor --once --json
 <ul class="checks">
   <li><strong>Install.</strong> Put the module's runtime library where the runtime looks (its own library directory, <code>CLIO_REPO_PATH</code> or <code>LD_LIBRARY_PATH</code>) and restart the runtime once. It is scanned at startup.</li>
   <li><strong>Compose live.</strong> Once loaded, pools of the module are created and destroyed while the runtime serves, with <code>clio-run compose start</code> and <code>stop</code> or from a client. Other pools are unaffected.</li>
-  <li><strong>Upgrade.</strong> Replace the library and restart the runtime with <code>clio-run stop</code> and <code>clio-run start</code>. No machine reboot is needed. Clients notice the restart, wait and reconnect; compose files in the restart log and durable pools are recreated, and each container's <code>Recover</code> reloads its state.</li>
+  <li><strong>Upgrade.</strong> Replace the library and restart the runtime with <code>clio-run stop</code> and <code>clio-run start</code>. No machine reboot is needed. Clients notice the restart, wait and reconnect; compose files in the restart log and durable pools are recreated, and each container's <code>Recover</code> reloads its state. On a cluster, stop all nodes first: nodes and clients from different builds of CLIO Core refuse to work together.</li>
   <li><strong>Not yet: in-place swap.</strong> The runtime's container handles are built to allow replacing a pool's code without a restart, but that path is currently dormant.</li>
 </ul>

@@ -98,6 +98,8 @@ bool ClioInitImpl(RuntimeMode mode, bool default_with_runtime,
         // still fail loudly rather than silently become a client with no daemon.
         return false;
       }
+      // Nobody on this node will serve: do not wait for that.
+      if (CLIO_IPC->ProtocolRefused()) return false;
       HLOG(kInfo,
            "CLIO_WITH_RUNTIME=1: could not start a runtime (the port is "
            "already bound, or its startup failed - see the errors above); "

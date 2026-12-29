@@ -42,6 +42,9 @@
 
 namespace clio::cte::core {
 
+/** Set in the id of a failure that lost no bytes (kDropOwedRc). */
+static constexpr clio::run::u64 kFailureNoLoss = 1ull << 63;
+
 /**
  * The failed writes of each tag that a client has reported
  * (SyncTagTask::known_failures_). The node where a buffered write failed
@@ -52,7 +55,8 @@ namespace clio::cte::core {
 class KnownFailures {
  public:
   /** @param tag the tag
-   *  @return the failures of it reported so far, one per node at most */
+   *  @return the failures of it reported so far, at most one with a loss and
+   *  one without (kFailureNoLoss) per node */
   std::vector<clio::run::u64> Of(const TagId &tag) {
     std::lock_guard<std::mutex> g(mu_);
     auto it = known_.find(Pack(tag));
@@ -71,7 +75,7 @@ class KnownFailures {
     for (clio::run::u64 &have : ids) {
       if (have == id) return false;
       if (Node(have) != Node(id)) continue;
-      have = id;  // a node names only its latest
+      have = id;  // a node names only its latest of each kind
       return true;
     }
     ids.push_back(id);
@@ -82,7 +86,8 @@ class KnownFailures {
   static clio::run::u64 Pack(const TagId &tag) {
     return (static_cast<clio::run::u64>(tag.major_) << 32) | tag.minor_;
   }
-  /** @return the part of an id that says which node it is from */
+  /** @return the part of an id that says which node it is from, and whether
+   *  bytes were lost */
   static clio::run::u64 Node(clio::run::u64 id) { return id >> 48; }
 
   std::mutex mu_;

@@ -124,7 +124,9 @@ owner returns.</p>
   <dd>Base path of a per-container log of changes made on behalf of a
   dead owner, suffixed with the container id. Default empty: in memory
   only, so a restart of the stand-in before the owner returns loses the
-  hand-back list.</dd>
+  hand-back list. A second file, ending in <code>.missed</code>, lists the
+  blobs whose copy on another node missed a write or a delete. Such a copy
+  is not read until the sweep has brought it up to date.</dd>
 </dl>
 <p>Configuration parsing is best-effort. A malformed value leaves the
 remaining keys at their defaults without an error.</p>
@@ -274,7 +276,8 @@ it.</p>
   detector. Operations on a dead owner's blobs fail until the node is
   marked dead, which takes about 30 seconds.</li>
   <li>Without <code>handoff_log_path</code>, a stand-in that restarts
-  before the owner returns forgets what it must hand back.</li>
+  before the owner returns forgets what it must hand back, and an owner that
+  restarts forgets which remote copies missed a change.</li>
   <li>Re-caching a primary from a replica and populating node-local copies
   are best-effort. A failed chunk leaves a prefix or abandons the copy and
   does not fail the read.</li>

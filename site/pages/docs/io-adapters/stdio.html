@@ -3,11 +3,11 @@ title: STDIO interceptor
 heading: Intercept <em>STDIO streams.</em>
 description: How to use the CLIO Core STDIO interceptor: build it, preload libclio_cte_stdio.so, open streams on clio:: paths with fopen, which stream functions are intercepted, and the ones that must not be used on an intercepted stream.
 eyebrow: Docs · I/O adapters
-lede: The STDIO interceptor routes <code>fopen</code>, <code>fread</code>, <code>fwrite</code>, <code>fseek</code> and the other unformatted stream calls on <code>clio::</code> paths to the CLIO filesystem module. Like the POSIX interceptor, it is preloaded into an unmodified program; unlike it, it covers only part of the stream API, so check the list below against what your program calls.
+lede: The STDIO interceptor routes <code>fopen</code>, <code>fread</code>, <code>fwrite</code>, <code>fseek</code> and the other unformatted stream calls on <code>clio::</code> paths to a CLIO filesystem pool. Like the POSIX interceptor, it is preloaded into an unmodified program; unlike it, it covers only part of the stream API, so check the list below against what your program calls.
 facts: Library | libclio_cte_stdio.so ; Build | CLIO_CTE_ENABLE_STDIO_ADAPTER=ON CLIO_CORE_ENABLE_ELF=ON ; Load | LD_PRELOAD ; Platform | Linux ; Install | Source builds: Spack (+stdio) or CMake
 -->
 <h2>How it works</h2>
-<p>When <code>fopen</code> is given a path with a <code>clio::</code> component, the interceptor opens the file in the <code>clio_cte_filesystem</code> module and returns a <code>FILE *</code> that is really an opaque token for that descriptor. The program only ever hands the token back to the stream functions, which the interceptor also defines, so it never notices. Every other <code>fopen</code>, and every call on an ordinary stream such as <code>stdout</code>, goes to the real C library. Files land in the same clio-fs namespace as the <a href="/docs/io-adapters/posix.html">POSIX interceptor</a> and <a href="/docs/context-fs/index.html">Context FS</a> use, with the marker removed: <code>clio::/demo/log.txt</code> is <code>/demo/log.txt</code>.</p>
+<p>When <code>fopen</code> is given a path with a <code>clio::</code> component, the interceptor opens the file in the filesystem pool (through GenericFs) and returns a <code>FILE *</code> that is really an opaque token for that descriptor. The program only ever hands the token back to the stream functions, which the interceptor also defines, so it never notices. Every other <code>fopen</code>, and every call on an ordinary stream such as <code>stdout</code>, goes to the real C library. Files land in the same clio-fs namespace as the <a href="/docs/io-adapters/posix.html">POSIX interceptor</a> and <a href="/docs/context-fs/index.html">Context FS</a> use, with the marker removed: <code>clio::/demo/log.txt</code> is <code>/demo/log.txt</code>.</p>
 
 <h2>1. Build it</h2>
 <pre data-label="shell">
@@ -21,7 +21,7 @@ $ ls build/bin/libclio_cte_stdio.so
 <pre data-label="shell">
 $ build/bin/clio-run start &
 </pre>
-<p>As for the POSIX interceptor, the runtime's configuration must compose a <code>clio_cte_filesystem</code> pool; the default configuration does. <code>CLIO_CFS_POOL</code> selects a pool by another name or by id.</p>
+<p>As for the POSIX interceptor, the runtime's configuration must compose a filesystem pool, by default named <code>clio_cte_hash_fs</code>; the default configuration does. <code>CLIO_FS_POOL</code> selects a pool by another name or by id.</p>
 
 <h2>3. Run a program under the interceptor</h2>
 <pre data-label="c · hello_stdio.c">
