@@ -490,7 +490,7 @@ clio::run::u64 Runtime::SendGroups(
           Context());
       if (!local) t->method_ = Method::kHomeFlush;
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} flush from={} home={} recs={} bytes={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} flush from={} home={} recs={} bytes={} "
              "first={}.{}/{}", WallMs(), container_id_, g.first, sh.size(),
              staged[g.first], sh.front().tag_id_.major_,
              sh.front().tag_id_.minor_, sh.front().blob_name_);
@@ -518,7 +518,7 @@ clio::run::TaskResume Runtime::LandGroups(
     for (size_t i = 0; i < futs.size(); ++i) {
       CLIO_CO_AWAIT(futs[i]);
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} flush-done from={} home={} rc={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} flush-done from={} home={} rc={} "
              "first_rc={}", WallMs(), container_id_, homes[i],
              futs[i]->GetReturnCode(), futs[i]->first_rc_);
       }
@@ -622,7 +622,7 @@ clio::run::TaskResume Runtime::LaunchBatch(bool *launched) {
       }
       for (const FlushRecord &fr : b.recs_) ++inflight_slots_[fr.slot_];
       if (WtcTrace()) {
-        HLOG(kInfo, "[WTC-TRACE] t={} launch pinned={} ranges={} recs={} "
+        HLOG(kInfo, "[WTC-TRACE] t={:.3f} launch pinned={} ranges={} recs={} "
              "bytes={} landed_first={} waited_ms={} send_ms={} inflight={}",
              WallMs(), b.pinned_, b.popped_, b.recs_.size(), b.bytes_,
              landed_first, waited_ns / 1e6,
@@ -1427,7 +1427,7 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
     const clio::run::u32 writer = task->route_tag_id_.major_;
     const unsigned long long ev_home0 = clio::run::evlat::Now();
     if (WtcTrace()) {
-      HLOG(kInfo, "[WTC-TRACE] t={} homeflush-recv at={} writer={}", WallMs(),
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} homeflush-recv at={} writer={}", WallMs(),
            container_id_, writer);
     }
     std::vector<MultiPutDesc> descs =
@@ -1447,7 +1447,7 @@ clio::run::TaskResume Runtime::HomeFlush(clio::run::shared_ptr<HomeFlushTask> &t
                                 task.template Cast<clio::run::Task>()));
     task->method_ = Method::kHomeFlush;
     if (WtcTrace()) {
-      HLOG(kInfo, "[WTC-TRACE] t={} homeflush at={} writer={} recs={} rc={} "
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} homeflush at={} writer={} recs={} rc={} "
            "first_rc={} first={}.{}/{}", WallMs(), container_id_, writer, descs.size(),
            task->GetReturnCode(), task->first_rc_,
            descs.empty() ? 0u : descs.front().tag_id_.major_,

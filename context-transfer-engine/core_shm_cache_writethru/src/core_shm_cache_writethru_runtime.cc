@@ -556,6 +556,7 @@ clio::run::TaskResume Runtime::SyncTag(
   const clio::run::u32 hand_over =
       task->sync_flags_ & clio::cte::core::kSyncHandOver;
   if (view_.Ready()) {
+    const double t0 = WallMs();
     LandTargets left = TagBarrier(task->tag_id_);
     while (!Landed(&left)) {
       KickFlusher();
@@ -577,9 +578,9 @@ clio::run::TaskResume Runtime::SyncTag(
     if (hand_over != 0) NoteSyncHomes(task->tag_id_, homes);
     const char *tr = std::getenv("CLIO_WTC_TRACE");
     if (tr != nullptr && tr[0] == '1') {
-      HLOG(kInfo, "[WTC-TRACE] t={} synctag at={} tag={}.{} flushed={}", WallMs(),
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} synctag at={} tag={}.{} barrier_ms={:.3f} flushed={}", WallMs(),
            container_id_, task->tag_id_.major_, task->tag_id_.minor_,
-           view_.GetRoot()->flushed_.load());
+           WallMs() - t0, view_.GetRoot()->flushed_.load());
     }
   }
   // This node's flushes landed on remote homes, which wrote them into
@@ -644,10 +645,16 @@ clio::run::TaskResume Runtime::BarrierForward(
         task.template Cast<clio::cte::core::MultiDelTagTask>()->tags_);
     CLIO_CO_AWAIT(DeleteBarrier(tags));
   } else if (view_.Ready()) {
+    const double t0 = WallMs();
     LandTargets left = BarrierFor(method, task);
     while (!Landed(&left)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
+    }
+    static const bool trace = ctp::SystemInfo::Getenv("CLIO_WTC_TRACE") == "1";
+    if (trace) {
+      HLOG(kInfo, "[WTC-TRACE] t={:.3f} forward at={} method={} "
+           "barrier_ms={:.3f}", WallMs(), container_id_, method, WallMs() - t0);
     }
   }
   CLIO_CO_AWAIT(ForwardToCore(method, task));

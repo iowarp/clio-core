@@ -1282,6 +1282,12 @@ static void SmallSyncAheadOfBig(bool big_synced) {
     REQUIRE(CoreRead(big, "a" + std::to_string(i), 0, 1 << 20) ==
             Payload(1 << 20, static_cast<char>('a' + i)));
   }
+  // Give the RAM tier its room back: the test cases share it.
+  for (const TagId &t : {big, small}) {
+    auto del = io.AsyncDelTag(t);
+    del.Wait();
+    REQUIRE(del->GetReturnCode() == 0);
+  }
 }
 
 TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
