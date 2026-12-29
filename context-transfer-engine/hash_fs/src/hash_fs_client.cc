@@ -1668,6 +1668,21 @@ int Client::RemovexattrPath(const std::string &path, const std::string &name) {
   return 0;
 }
 
+bool Client::PoolShape(clio::run::u32 *self, clio::run::u32 *count) {
+  auto *ipc = CLIO_CPU_IPC;
+  auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
+                                        clio::run::PoolQuery::Local(),
+                                        std::string("num_containers"));
+  auto fut = ipc->Send(task);
+  fut.Wait();
+  if (fut->GetReturnCode() != 0 || fut->results_.empty()) return false;
+  const auto &answer = *fut->results_.begin();
+  *self = answer.first;
+  *count = static_cast<clio::run::u32>(
+      std::strtoul(answer.second.c_str(), nullptr, 10));
+  return *count != 0;
+}
+
 clio::cte::fs::FsCacheHints Client::CacheHints() {
   clio::cte::fs::FsCacheHints h;
   // 0: hard links. The mount gives each name its own kernel inode, so an
@@ -1685,15 +1700,10 @@ clio::cte::fs::FsCacheHints Client::CacheHints() {
   // down serves its old copy until the changes it missed reach it, and a page
   // read then has the file's current size and mtime, so nothing would ever
   // tell the kernel to read it again (#1801).
-  auto *ipc = CLIO_CPU_IPC;
-  auto task = ipc->NewTask<MonitorTask>(clio::run::CreateTaskId(), pool_id_,
-                                        clio::run::PoolQuery::Local(),
-                                        std::string("num_containers"));
-  auto fut = ipc->Send(task);
-  fut.Wait();
-  if (fut->GetReturnCode() == 0 && !fut->results_.empty()) {
-    const bool alone = std::strtoul(fut->results_.begin()->second.c_str(),
-                                    nullptr, 10) == 1;
+  clio::run::u32 self = 0;
+  clio::run::u32 count = 0;
+  if (PoolShape(&self, &count)) {
+    const bool alone = count == 1;
     if (alone) h.entry_timeout_s = 1.0;
     h.keep_pages = alone;
   }

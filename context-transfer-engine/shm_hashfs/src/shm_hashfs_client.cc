@@ -48,7 +48,15 @@ namespace hfs = clio::cte::hash_fs;
 
 bool Client::Create(const std::string &pool_name) {
   if (!hfs::Client::Create(pool_name)) return false;
-  if (!dp_.Bind(this)) {
+  clio::run::u32 self = 0;
+  clio::run::u32 count = 0;
+  if (!PoolShape(&self, &count)) {
+    // Without it a page's home is unknown, and reads could miss its writes.
+    HLOG(kError, "shm_hashfs: pool '{}' did not say how many nodes it spans",
+         pool_name);
+    return false;
+  }
+  if (!dp_.Bind(this, self, count)) {
     HLOG(kWarning,
          "shm_hashfs: pool '{}' has no shm cache segment on this node; file "
          "data takes the hash_fs task path",

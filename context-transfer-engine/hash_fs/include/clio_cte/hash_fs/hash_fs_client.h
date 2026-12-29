@@ -1389,6 +1389,17 @@ class Client : public clio::cte::core::Client,
   clio::cte::fs::FsSsize ReadResidentFd(int fd, void *buf, size_t count,
                                         clio::cte::fs::FsOff offset) override;
   /**
+   * This node's container of the pool and how many there are, asked of the
+   * runtime. A client process has no hostfile: its IpcManager::GetNodeId()
+   * and GetNumHosts() are both 0.
+   * @param self receives the id of this node's container
+   * @param count receives the number of containers
+   * @return false when the runtime did not say (both are then unchanged or
+   *         meaningless)
+   */
+  bool PoolShape(clio::run::u32 *self, clio::run::u32 *count);
+
+  /**
    * Kernel caching a mount may do: pages across opens while a file is
    * unchanged, and names for a second on a one-container volume (elsewhere
    * another node may remove them).

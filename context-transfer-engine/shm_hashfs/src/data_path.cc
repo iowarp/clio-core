@@ -54,8 +54,10 @@ namespace clio::cte::shm_hashfs {
 namespace hfs = clio::cte::hash_fs;
 namespace core = clio::cte::core;
 
-bool DataPath::Bind(hfs::Client *cfs) {
+bool DataPath::Bind(hfs::Client *cfs, u32 self, u32 count) {
   cfs_ = cfs;
+  me_ = self;
+  nodes_ = count;
   // A read the segment misses goes to the hash_fs Read task (the page
   // owners directly) unless this process buffered writes of the file.
   // CLIO_SHM_HASHFS_READ_FILL=1 fills whole pages into this node's segment
@@ -63,9 +65,6 @@ bool DataPath::Bind(hfs::Client *cfs) {
   // ior-easy read 5.6 vs 4.6 GiB/s, ior-hard read 0.54 vs 1.5 GiB/s).
   const char *e = std::getenv("CLIO_SHM_HASHFS_READ_FILL");
   fill_reads_ = e != nullptr && e[0] == '1';
-  auto *ipc = CLIO_CPU_IPC;
-  me_ = static_cast<u32>(ipc->GetNodeId());
-  nodes_ = static_cast<u32>(ipc->GetNumHosts());
   return cfs_ != nullptr && cfs_->Cte()->HasCache();
 }
 

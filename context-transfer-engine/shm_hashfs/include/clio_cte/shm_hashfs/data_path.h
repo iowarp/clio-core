@@ -84,10 +84,12 @@ class DataPath {
   /**
    * Bind to a hash_fs client whose pools are bound (Client::BindPools).
    * @param cfs the client (outlives this object)
+   * @param self this node's container (Client::PoolShape)
+   * @param count containers in the pool (Client::PoolShape)
    * @return true when its data client reached the shm cache segment; false
    *         means every page op takes the task path (still correct)
    */
-  bool Bind(hash_fs::Client *cfs);
+  bool Bind(hash_fs::Client *cfs, u32 self, u32 count);
 
   /**
    * Write bytes of a file into the cache segment, page by page.
