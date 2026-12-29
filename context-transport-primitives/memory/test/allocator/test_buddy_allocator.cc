@@ -812,8 +812,8 @@ TEST_CASE("BuddyAllocator - many free pages too small for the request",
   }
   const double with = TimeAllocations(alloc, kWanted, kCount, &wanted);
   INFO("without small pages " << without << " ms, with " << with << " ms");
-  // A walk of all of them takes hundreds of times as long.
-  REQUIRE(with < 40 * without + 1.0);
+  // A walk of all of them for each takes some fifty times as long.
+  REQUIRE(with < 10 * without + 5.0);
   for (auto *v : {&clean, &wanted}) {
     for (auto &p : *v) {
       REQUIRE_FALSE(p.IsNull());
