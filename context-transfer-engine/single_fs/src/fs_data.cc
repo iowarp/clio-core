@@ -336,6 +336,7 @@ std::int64_t Fs::WriteImpl(u64 ino, u64 off, const char *buf, size_t n,
       rc = AdmitData(NewSpace(page, po + len, old_size, is_new));
       if (rc != 0) break;
     }
+    data_written_.fetch_add(len, std::memory_order_relaxed);
     rc = store_.PutPage(ino, page, po, len, buf + done, flags);
     if (rc == ENOSPC && !have_lock) {
       store_.SetFull();

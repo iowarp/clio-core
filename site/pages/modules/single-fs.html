@@ -347,7 +347,8 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dd>The journal flush period. Default 100.</dd>
   <dt>writeback_ms</dt>
   <dd>The write-back period. Default 1000. While it is slow, each is followed by
-  a rest 60 times as long as it took, at most 30 seconds; low memory or space starts one at once.</dd>
+  a rest 60 times as long as it took, at most 30 seconds. While file data streams in (about 80 MB/s or more) it waits as
+  well, up to the same 30 seconds after the last one. Low memory or space starts one at once.</dd>
   <dt>stats_s</dt>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
   Default 0, off. <code>unwritten reads</code> counts the reads answered
