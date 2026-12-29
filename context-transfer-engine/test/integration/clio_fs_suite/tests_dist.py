@@ -152,6 +152,34 @@ def t_open_reader(ctx):
   ctx.check(not bad, f'an open file showed old bytes: {bad[:4]}')
 
 
+@test('xnode_read_after_write_shared', 'dist', min_nodes=2)
+def t_read_after_write_shared(ctx):
+  """Two nodes have a file open for writing, and one of them holds writes of
+  it that it has not synced. A write the other one makes and gets back is
+  what the first one reads right after, though no node has synced it: the
+  page's owner may still hold it in its cache (#1815)."""
+  p = ctx.p('raw')
+  pages = 200
+  ctx.ok(1, 'write_file', path=p, size=0, seed=1)
+  ctx.ok(1, 'truncate', path=p, size=(pages + 1) * MiB)
+  mine = ctx.ok(1, 'open', path=p, flags='rw')
+  ctx.ok(1, 'fpwrite', h=mine, off=pages * MiB, length=5000, seed=3)
+  w = ctx.ok(0, 'open', path=p, flags='rw')
+  rd = ctx.ok(1, 'open', path=p, flags='rw')
+  bad = []
+  for i in range(pages):
+    off = i * MiB + 8192
+    ctx.ok(0, 'fpwrite', h=w, off=off, length=49152, seed=100 + i)
+    m = ctx.ok(1, 'fpread_verify', h=rd, off=off, length=49152, seed=100 + i)
+    if m:
+      bad.append((i, m))
+    ctx.ok(1, 'fpwrite', h=mine, off=pages * MiB, length=5000, seed=4 + i)
+  for h, node in ((w, 0), (rd, 1), (mine, 1)):
+    ctx.ok(node, 'close', h=h)
+  ctx.check(not bad, f'{len(bad)} of {pages} completed writes were not seen '
+                     f'by the other node: {bad[:3]}')
+
+
 @test('xnode_unlink_rename_visible', 'dist', min_nodes=2)
 def t_unlink_rename(ctx):
   """unlink / rename / mkdir / rmdir on node A are seen on node B."""

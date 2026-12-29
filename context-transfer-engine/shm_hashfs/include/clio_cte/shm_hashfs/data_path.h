@@ -238,6 +238,14 @@ class DataPath {
    */
   clio::run::PoolQuery CacheQuery(const clio::cte::core::TagId &tag,
                                   const std::string &page);
+  /**
+   * Where to read a page this process has no unlanded bytes of: its home's
+   * cache container, which sees every write acknowledged there.
+   * @param tag the file's tag
+   * @param page the page's blob name
+   */
+  clio::run::PoolQuery ReadQuery(const clio::cte::core::TagId &tag,
+                                 const std::string &page);
 
   hash_fs::Client *cfs_ = nullptr;
   u32 me_ = 0;      ///< this node

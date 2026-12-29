@@ -79,6 +79,13 @@ clio::run::PoolQuery DataPath::CacheQuery(const core::TagId &tag,
       static_cast<clio::run::ContainerId>(me_));
 }
 
+clio::run::PoolQuery DataPath::ReadQuery(const core::TagId &tag,
+                                         const std::string &page) {
+  if (nodes_ <= 1) return clio::run::PoolQuery::Local();
+  return clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(
+      core::BlobHash(tag, page) % nodes_));
+}
+
 void DataPath::NoteWritten(u64 id, u64 end) {
   std::lock_guard<std::mutex> g(mu_);
   auto ins = pending_.try_emplace(id);
@@ -172,9 +179,17 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
         // directly (no page-sized fill into this node's segment).
         return ReadViaTask(id, cur, size - done, dst + done);
       }
+      if (cte->CachedPending(tag, name) != 0) {
+        // This page holds bytes of ours that must land first, next to bytes
+        // the segment does not have: Read publishes, then asks the owners.
+        return ReadViaTask(id, cur, size - done, dst + done);
+      }
     }
-    const u32 grc = cte->GetBlob(tag, name, page_off, len, dst + done, 0u,
-                                 nullptr, CacheQuery(tag, name));
+    // Asked of the page's home, whose segment may hold a write that has been
+    // acknowledged to another node and not landed yet (#1815).
+    const u32 grc = cte->GetBlob(
+        tag, name, page_off, len, dst + done, 0u, nullptr,
+        fill_reads_ ? CacheQuery(tag, name) : ReadQuery(tag, name));
     if (grc == 1) {
       // A hole. A remote miss may still have copied its unfilled transfer
       // buffer (issue #1448): zero it again.
