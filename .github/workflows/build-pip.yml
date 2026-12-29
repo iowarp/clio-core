@@ -729,9 +729,10 @@ jobs:
             done
 
             echo "=== Cache, replication, stream, filesystem chimods present ==="
-            # They ship by default (#886/#899; filesystem needs stream); a
+            # They ship by default (#886/#899; hash_fs needs stream); a
             # missing lib means the pip_package component lost them.
-            for mod in cache replication stream filesystem; do
+            for mod in cache replication stream hash_fs shm_hashfs single_fs \
+                       shm_singlefs; do
               if ! ls "$LIB_DIR"/libclio_cte_${mod}_* >/dev/null 2>&1; then
                 echo "FAIL: libclio_cte_${mod}_* missing from wheel lib dir"
                 exit 1
