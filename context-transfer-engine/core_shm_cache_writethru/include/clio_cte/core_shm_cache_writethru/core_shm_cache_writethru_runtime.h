@@ -62,6 +62,14 @@ namespace clio::cte::shm_wtc {
 
 using clio::cte::core::TagId;
 
+/** A logged range on the stage, with the file it belongs to. */
+struct StagedRange {
+  clio::cte::core::wtc::DirtyRange r_;
+  clio::run::u64 tag_ = 0;  ///< TagKey of its tag; kNoTag if unreadable
+};
+/** StagedRange::tag_ of a slot whose tag could not be read. */
+constexpr clio::run::u64 kNoTag = ~0ull;
+
 /** One coalesced, flush-ready range. */
 struct FlushRecord {
   clio::run::u32 slot_ = 0;    ///< blob table slot
@@ -451,19 +459,47 @@ class Runtime : public clio::cte::core::CoreInterposer {
   void DrainToStage(bool force = false);
   /**
    * Exact barrier target: drain, then the count staged, read under
-   * stage_mu_ so a concurrent drain's ranges are counted. Every range
-   * published before the call is staged at a position below it, and
-   * flushed_ advances as a prefix of the stage order, so FlushedThrough of
-   * it means every one of them landed.
+   * stage_mu_ so a concurrent drain's ranges are counted. All of them move
+   * to first_, so no later range can be popped before them: flushed_ counts
+   * in pop order, and FlushedThrough of the target means all of them landed.
    * @return the target for FlushedThrough
    */
   clio::run::u64 BarrierTarget();
+  /**
+   * Barrier for one tag: its staged ranges move to first_, ahead of the
+   * other tags' (#1821). They move together, so each blob keeps its order.
+   * @param tag the tag
+   * @return the target for FlushedThrough: every range of the tag published
+   *         before the call has landed then
+   */
+  clio::run::u64 TagBarrierTarget(const TagId &tag);
+  /** @return a tag's key in staged_by_tag_ and dead_tags_ */
+  static clio::run::u64 TagKey(clio::run::u32 major, clio::run::u32 minor) {
+    return (static_cast<clio::run::u64>(major) << 32) | minor;
+  }
+  /**
+   * Take the next range to flush: first_ before stage_ (stage_mu_ held).
+   * @param r out: the range
+   * @return false when nothing is staged
+   */
+  bool PopStagedLocked(StagedRange *r);
+  /**
+   * Mark deleted tags: their staged ranges are dropped, not landed. Also
+   * forgets the oldest marks that no staged range needs any more.
+   * @param tags the deleted tags
+   */
+  void MarkTagsDead(const std::vector<TagId> &tags);
   /** True when neither the thread queues nor the stage hold a range. */
   bool NothingToFlush() const;
   /** Guards stage_ and the thread-queue consumer side. */
   mutable std::mutex stage_mu_;
   /** Drained ranges in drain order, not yet popped by the flusher. */
-  std::deque<clio::cte::core::wtc::DirtyRange> stage_;
+  std::deque<StagedRange> stage_;
+  /** Ranges somebody waits for: popped before stage_, in this order. Ranges
+   *  only ever join at the back, so a target holds once it is taken. */
+  std::deque<StagedRange> first_;
+  /** TagKey -> its ranges on stage_ and first_ (stage_mu_). */
+  std::unordered_map<clio::run::u64, clio::run::u64> staged_by_tag_;
   /** Ranges ever staged (stage_mu_ writes; read lock-free). */
   std::atomic<clio::run::u64> staged_total_{0};
   /** No HeldDeadSeq seen yet (the first tick only records it). */
@@ -472,11 +508,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u64 seen_held_dead_ = kNoHeldDeadSeq;
   /** Steady-clock ns of the last dead-thread-slot sweep. */
   clio::run::u64 slots_reaped_ns_ = 0;
-  /** Deleted tags whose logged ranges are dropped, with the barrier target
-   *  at the deletion; pruned once flushed_ passes it. */
+  /** Deleted tags whose logged ranges are dropped, with the number of the
+   *  deletion; pruned once none of the tag's ranges is staged. */
   mutable std::mutex dead_mu_;
   std::unordered_map<clio::run::u64, clio::run::u64> dead_tags_;
-  /** (barrier target at deletion, tag key) in deletion order (dead_mu_): the
+  clio::run::u64 deletions_ = 0;  ///< numbers the marks (dead_mu_)
+  /** (deletion number, tag key) in deletion order (dead_mu_): the
    *  expired front is pruned in O(1) per delete. Rescanning the whole map
    *  on every delete was quadratic: during rm -rf behind a write-through
    *  backlog the map held ~all deleted files (Linux tree rm 98 s -> 570 s). */

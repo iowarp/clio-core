@@ -1218,6 +1218,55 @@ TEST_CASE("ShmWtc - a full cache over a stalled drive hangs no writer",
   }
 }
 
+TEST_CASE("ShmWtc - a sync waits for its own tag's writes, not for all",
+          "[cte][shm_wtc][sync]") {
+  // #1821: a small file's fsync waited for everything other files had
+  // buffered before it. Here 96 one-MiB blobs of another tag are queued, in
+  // batches of one, when the sync of a small tag starts.
+  constexpr int kBig = 96;
+  WtcFixture fx;
+  const clio::run::PoolId pool(591, 0);
+  CreateCache(pool, "shm_wtc_own_sync", 256ull << 20, false, 0, 0,
+              clio::cte::core::kCtePoolId, 1ull << 20);
+  clio::cte::core::Client io(pool);
+  Connect(io, pool);
+  const wtc::Root *root = TestView(io.CacheKeys())->GetRoot();
+  TagId big = MakeTag(io, "wtc_own_big");
+  TagId small = MakeTag(io, "wtc_own_small");
+  std::atomic<int> done{0};
+  StalledDrive stall;
+  PutMany(io, big, 'a', kBig, &done);
+  REQUIRE(done.load() == kBig);
+  // Two overlapping writes of one blob: moved ahead, they stay in order.
+  const std::string first = Payload(8192, 'x');
+  const std::string second = Payload(4096, 'k');
+  REQUIRE(io.PutBlob(small, "s", 0, first.size(), first.data()) == 0);
+  REQUIRE(io.PutBlob(small, "s", 2048, second.size(), second.data()) == 0);
+  const clio::run::u64 pushed = TestView(io.CacheKeys())->PushedNow();
+  auto sync = io.AsyncSyncTag(small, clio::run::PoolQuery::Local());
+  // Let the sync reach the cache before anything lands.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(stall.Resume());
+  sync.Wait();
+  const clio::run::u64 landed = root->flushed_.load();
+  REQUIRE(sync->GetReturnCode() == 0);
+  std::string want = first;
+  want.replace(2048, second.size(), second);
+  REQUIRE(CoreRead(small, "s", 0, want.size()) == want);
+  INFO(landed << " of " << pushed << " ranges had landed when the sync "
+       "returned");
+  REQUIRE(landed < pushed);
+
+  // The rest lands too, and a sync of the other tag covers all of it.
+  auto rest = io.AsyncSyncTag(big, clio::run::PoolQuery::Local());
+  rest.Wait();
+  REQUIRE(rest->GetReturnCode() == 0);
+  for (int i = 0; i < kBig; ++i) {
+    REQUIRE(CoreRead(big, "a" + std::to_string(i), 0, 1 << 20) ==
+            Payload(1 << 20, static_cast<char>('a' + i)));
+  }
+}
+
 TEST_CASE("ShmWtc - extent mode keeps bytes in leased RAM-bdev granules",
           "[cte][shm_wtc][extents]") {
   WtcFixture fx;

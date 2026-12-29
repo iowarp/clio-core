@@ -421,6 +421,31 @@ bool Runtime::TagDead(clio::run::u32 major, clio::run::u32 minor) const {
          0;
 }
 
+void Runtime::MarkTagsDead(const std::vector<TagId> &tags) {
+  DrainToStage(/*force=*/true);  // the tags' ranges written so far
+  // stage_mu_ before dead_mu_, as the flusher takes them: the other order
+  // deadlocked rm -rf. A range is popped and checked for a mark under one
+  // hold of stage_mu_, so a tag with none staged needs its mark no more.
+  std::lock_guard<std::mutex> s(stage_mu_);
+  std::lock_guard<std::mutex> g(dead_mu_);
+  // A tag deleted again keeps the newer mark (its older deque entry no
+  // longer matches).
+  while (!dead_order_.empty() && staged_by_tag_.count(kNoTag) == 0 &&
+         staged_by_tag_.count(dead_order_.front().second) == 0) {
+    auto it = dead_tags_.find(dead_order_.front().second);
+    if (it != dead_tags_.end() && it->second == dead_order_.front().first) {
+      dead_tags_.erase(it);
+    }
+    dead_order_.pop_front();
+  }
+  for (const TagId &t : tags) {
+    if (t.IsNull()) continue;
+    const clio::run::u64 k = TagKey(t.major_, t.minor_);
+    dead_tags_[k] = ++deletions_;
+    dead_order_.emplace_back(deletions_, k);
+  }
+}
+
 clio::run::TaskResume Runtime::DeleteBarrier(const std::vector<TagId> &tags) {
   CLIO_TASK_BODY_BEGIN
   if (view_.Ready()) {
@@ -428,32 +453,7 @@ clio::run::TaskResume Runtime::DeleteBarrier(const std::vector<TagId> &tags) {
     if (view_.MdOnly() || tags.empty()) {
       target = BarrierTarget();  // nothing of the tags' bytes is logged
     } else {
-      // Drained BEFORE dead_mu_: the flusher pops under stage_mu_ and must
-      // never meet a task holding dead_mu_ while it waits for stage_mu_
-      // (an ABBA deadlock: rm -rf hung a delete and the flusher forever).
-      const clio::run::u64 pushed = BarrierTarget();
-      {
-        std::lock_guard<std::mutex> g(dead_mu_);
-        // Marks expire in deletion order (the target only grows): drop the
-        // front while its ranges are all flushed. A tag deleted again keeps
-        // the newer mark (its older deque entry no longer matches).
-        while (!dead_order_.empty() &&
-               view_.FlushedThrough(dead_order_.front().first)) {
-          auto it = dead_tags_.find(dead_order_.front().second);
-          if (it != dead_tags_.end() &&
-              it->second == dead_order_.front().first) {
-            dead_tags_.erase(it);
-          }
-          dead_order_.pop_front();
-        }
-        for (const TagId &t : tags) {
-          if (t.IsNull()) continue;
-          const clio::run::u64 k =
-              (static_cast<clio::run::u64>(t.major_) << 32) | t.minor_;
-          dead_tags_[k] = pushed;
-          dead_order_.emplace_back(pushed, k);
-        }
-      }
+      MarkTagsDead(tags);
       // Ranges popped before the mark may be landing now; later pops skip.
       target = popped_total_.load(std::memory_order_seq_cst);
     }
@@ -523,7 +523,7 @@ clio::run::TaskResume Runtime::LandOnly(
     return !hold.empty() && std::filesystem::exists(hold, ec);
   };
   if (view_.Ready()) {
-    const clio::run::u64 target = BarrierTarget();
+    const clio::run::u64 target = TagBarrierTarget(task->tag_id_);
     const double t0 = WallMs();
     while (held() || !view_.FlushedThrough(target)) {
       if (WallMs() - t0 > kLandBarrierMaxMs) {
@@ -555,7 +555,7 @@ clio::run::TaskResume Runtime::SyncTag(
   const clio::run::u32 hand_over =
       task->sync_flags_ & clio::cte::core::kSyncHandOver;
   if (view_.Ready()) {
-    const clio::run::u64 target = BarrierTarget();
+    const clio::run::u64 target = TagBarrierTarget(task->tag_id_);
     while (!view_.FlushedThrough(target)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
@@ -678,7 +678,7 @@ clio::run::TaskResume Runtime::FetchTagAttrs(const TagId &tag,
     const clio::run::u64 seq = view_.Ready() ? view_.TagInvalSeq() : 0;
     const clio::run::u64 wseq = view_.Ready() ? view_.LocalWriteSeq() : 0;
     if (view_.Ready()) {
-      const clio::run::u64 target = BarrierTarget();
+      const clio::run::u64 target = TagBarrierTarget(tag);
       while (!view_.FlushedThrough(target)) {
         KickFlusher();
         CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));

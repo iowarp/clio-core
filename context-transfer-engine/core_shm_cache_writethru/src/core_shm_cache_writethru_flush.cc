@@ -195,7 +195,7 @@ std::vector<FlushRecord> Runtime::PopAndCoalesce(
   std::vector<wtc::DirtyRange> rs;
   clio::run::u64 bytes = 0;
   clio::run::u64 n = 0;
-  wtc::DirtyRange r{};
+  StagedRange sr;
   DrainToStage();
   // Lock order: stage_mu_ -> dead_mu_ (TagDead below). Nothing may wait for
   // stage_mu_ while holding dead_mu_ (DeleteBarrier drains first).
@@ -204,9 +204,8 @@ std::vector<FlushRecord> Runtime::PopAndCoalesce(
   // (older generation, covered range) is retired with this batch instead of
   // being resent, and does not count against the batch budget.
   while (rs.size() < kMaxRangesPerFlush && n < kMaxPopsPerFlush &&
-         bytes < config_.flush_batch_bytes_ && !stage_.empty()) {
-    r = stage_.front();
-    stage_.pop_front();
+         bytes < config_.flush_batch_bytes_ && PopStagedLocked(&sr)) {
+    const wtc::DirtyRange &r = sr.r_;
     ++n;
     // Counted before the dead check: DeleteBarrier marks a tag dead, then
     // waits for every range counted so far -- one counted later sees it.
@@ -724,7 +723,14 @@ void Runtime::DrainToStage(bool force) {
   std::lock_guard<std::mutex> g(stage_mu_);
   // Everything published now: each queue holds at most qdepth_ ranges.
   view_.Drain(&got, ~static_cast<size_t>(0), force);
-  for (const wtc::DirtyRange &x : got) stage_.push_back(x);
+  for (const wtc::DirtyRange &x : got) {
+    clio::run::u32 major = 0;
+    clio::run::u32 minor = 0;
+    const clio::run::u64 tag = view_.SlotTag(x.slot_, &major, &minor)
+                                   ? TagKey(major, minor) : kNoTag;
+    stage_.push_back(StagedRange{x, tag});
+    ++staged_by_tag_[tag];
+  }
   staged_total_.fetch_add(got.size(), std::memory_order_seq_cst);
 }
 
@@ -736,7 +742,39 @@ clio::run::u64 Runtime::BarrierTarget() {
   // window missed ranges published before it: GetTagSize then reached the
   // core before a buffered write landed and cached the old size (#1492).
   DrainToStage(/*force=*/true);
+  std::lock_guard<std::mutex> g(stage_mu_);
+  if (first_.empty()) {
+    first_.swap(stage_);
+  } else {
+    first_.insert(first_.end(), stage_.begin(), stage_.end());
+    stage_.clear();
+  }
   return staged_total_.load(std::memory_order_seq_cst);
+}
+
+clio::run::u64 Runtime::TagBarrierTarget(const TagId &tag) {
+  DrainToStage(/*force=*/true);  // as in BarrierTarget
+  const clio::run::u64 key = TagKey(tag.major_, tag.minor_);
+  std::lock_guard<std::mutex> g(stage_mu_);
+  if (staged_by_tag_.count(key) != 0 || staged_by_tag_.count(kNoTag) != 0) {
+    std::deque<StagedRange> rest;
+    for (const StagedRange &s : stage_) {
+      (s.tag_ == key || s.tag_ == kNoTag ? first_ : rest).push_back(s);
+    }
+    stage_.swap(rest);
+  }
+  // Popped ranges of the tag may still be landing; those count too.
+  return popped_total_.load(std::memory_order_seq_cst) + first_.size();
+}
+
+bool Runtime::PopStagedLocked(StagedRange *r) {
+  std::deque<StagedRange> &from = first_.empty() ? stage_ : first_;
+  if (from.empty()) return false;
+  *r = from.front();
+  from.pop_front();
+  auto it = staged_by_tag_.find(r->tag_);
+  if (it != staged_by_tag_.end() && --it->second == 0) staged_by_tag_.erase(it);
+  return true;
 }
 
 bool Runtime::NothingToFlush() const {
