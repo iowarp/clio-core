@@ -1024,9 +1024,59 @@ int CreateFile(const char *path, FuseMode mode, fuse_file_info *fi) {
   return OpenWith(path, fi->flags | O_CREAT, mode, fi);
 }
 
+/**
+ * When pages were last read into the kernel's page cache through this mount.
+ * Pages share entries, so one may look read when another was, never the other
+ * way round.
+ */
+class RecentReads {
+ public:
+  /**
+   * Note a read, before its bytes are fetched.
+   * @param node the kernel's number of the file (t_nodeid)
+   * @param off first byte
+   * @param len bytes
+   */
+  void Note(uint64_t node, int64_t off, int64_t len) {
+    const int64_t now = SteadyMs();
+    ForPages(node, off, len, [now](std::atomic<int64_t> &at) {
+      at.store(now);
+      return false;
+    });
+  }
+  /** Whether a page of a range was read at `ms` (SteadyMs) or later. */
+  bool Since(uint64_t node, int64_t off, int64_t len, int64_t ms) {
+    return ForPages(node, off, len, [ms](std::atomic<int64_t> &at) {
+      return at.load() >= ms;
+    });
+  }
+
+ private:
+  static constexpr uint64_t kEntries = 1u << 14;
+  static constexpr int kPageBits = 12;
+  /** Call fn on each page's entry until it returns true. @return whether it
+   *  did */
+  template <typename Fn>
+  bool ForPages(uint64_t node, int64_t off, int64_t len, Fn fn) {
+    if (len <= 0) return false;
+    const uint64_t first = static_cast<uint64_t>(off) >> kPageBits;
+    const uint64_t last = static_cast<uint64_t>(off + len - 1) >> kPageBits;
+    const uint64_t file = node * 0x9E3779B97F4A7C15ull >> 32;
+    for (uint64_t p = first; p <= last; ++p) {
+      if (fn(at_[(file + p) % kEntries])) return true;
+    }
+    return false;
+  }
+  std::atomic<int64_t> at_[kEntries] = {};
+};
+RecentReads g_recent_reads;
+
 int Read(const char *path, char *buf, size_t size, FuseOff off,
          fuse_file_info *fi) {
   (void)path;
+  if (!H(fi)->direct) {
+    g_recent_reads.Note(t_nodeid, off, static_cast<int64_t>(size));
+  }
   errno = 0;
   const auto n = g_fs->PreadFd(H(fi)->fd, buf, size, off);
   return n < 0 ? Err() : static_cast<int>(n);
@@ -1068,6 +1118,10 @@ void DropDirectWritePages(const char *, const fuse_file_info *) {}
  * page before it sends the write, so a reader may have brought the old bytes
  * back since, and nobody would drop them again (#1814). Only the write's own
  * range, or the writes of several programs would keep causing each other's.
+ *
+ * Without such a read there is nothing to drop, and waiting would only cost
+ * time: a page written in part that was not cached stays locked until the
+ * answer, so its drop cannot finish before it.
  * @param h the handle, open through the page cache
  * @param start_ms when Write() began (SteadyMs)
  * @param off where the kernel has the write's pages
@@ -1077,11 +1131,11 @@ void DropAgain(const Handle *h, int64_t start_ms, FuseOff off, int64_t n) {
 #ifdef __linux__
   // How long before Write() the kernel may have unlocked the page.
   constexpr int64_t kOnItsWayMs = 100;
-  // A page that is written in part and was not cached stays locked until the
-  // answer. Then nobody can have read it, and the drop follows the answer.
+  // Bounded, for the same locked page: another page of its entry was read.
   constexpr int kWaitMs = 1;
   const int64_t dropped = h->dropped_ms.load();
-  if (dropped == 0 || t_nodeid == 0 || start_ms - dropped > kOnItsWayMs) {
+  if (dropped == 0 || t_nodeid == 0 || start_ms - dropped > kOnItsWayMs ||
+      !g_recent_reads.Since(t_nodeid, off, n, start_ms - kOnItsWayMs)) {
     return;
   }
   PageDropper *dropper = RangeDropper();
