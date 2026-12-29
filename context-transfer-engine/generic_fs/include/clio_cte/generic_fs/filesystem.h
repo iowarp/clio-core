@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,35 @@ struct FsCacheHints {
   bool writeback = false;
 };
 
+/** Has the kernel drop the pages of a file (see Filesystem::MountStarted). */
+using DropPagesFn = std::function<void(uint64_t file_id)>;
+
+/** How a kernel mount should treat one open file. */
+struct FsOpenHints {
+  /** Send reads and writes past the page cache, one request per call. */
+  bool direct_io = false;
+  /** The file, whatever name it was opened by; 0: not known, and the mount
+   *  then keeps none of its pages from one open to the next. */
+  uint64_t file_id = 0;
+  /** DataMark::ForeignTo this mount when the file was opened. */
+  uint64_t foreign = 0;
+};
+
+/**
+ * Whether a process belongs to a job running on several nodes (MPI, or a
+ * multi-node Slurm step), by its environment. For OpenHints: such a job's
+ * ranks on other nodes are about to use the files it shares.
+ * @param pid the process; 0 or one that cannot be read: false
+ */
+CLIO_CTE_GFS_API bool ProcessSpansNodes(int pid);
+
+/**
+ * Whether a process is one of several of a parallel job (MPI or a Slurm step),
+ * on one node or more, by its environment. For OpenHints, as above.
+ * @param pid the process; 0 or one that cannot be read: false
+ */
+CLIO_CTE_GFS_API bool ProcessInParallelJob(int pid);
+
 /** The client interface of a filesystem module. */
 class CLIO_CTE_GFS_API Filesystem {
  public:
@@ -133,6 +163,14 @@ class CLIO_CTE_GFS_API Filesystem {
   virtual FsOff SizeFd(int fd) = 0;
   virtual int CloseFd(int fd) = 0;
   virtual int SyncFd(int fd) = 0;
+  /**
+   * close(2) of one descriptor of an open file (a mount's flush): what it
+   * wrote becomes visible to the next open anywhere, and writes known to be
+   * lost are reported. Not a sync: durability is SyncFd's. The default syncs,
+   * which is always correct and slow.
+   * @return 0, or -1 with errno
+   */
+  virtual int FlushFd(int fd) { return SyncFd(fd); }
   virtual int FtruncateFd(int fd, FsOff length) = 0;
   virtual int StatFdInfo(int fd, FsStat *out) = 0;
 
@@ -197,6 +235,33 @@ class CLIO_CTE_GFS_API Filesystem {
 
   /** What a kernel mount may cache in front of this filesystem. */
   virtual FsCacheHints CacheHints() { return FsCacheHints(); }
+
+  /**
+   * This process serves a kernel mount from now on: it lives long and sees
+   * every path walk. A filesystem may start keeping state for it (names and
+   * attributes under leases). Called once, before CacheHints.
+   * @param drop_pages tells the mount that somebody else changed a file
+   *        (FsOpenHints::file_id) or, with 0, may have changed any: the
+   *        kernel drops the pages it cached of it, normally before the call
+   *        returns (the wait is bounded). Never called for a change this
+   *        mount made (#1814).
+   */
+  virtual void MountStarted(DropPagesFn drop_pages) {
+    (void)drop_pages;
+  }
+  /** The mount ended: give up what MountStarted took. */
+  virtual void MountStopped() {}
+
+  /**
+   * How a kernel mount should treat a file it has just opened.
+   * @param fd the descriptor OpenFd returned
+   * @param pid the process that opened it (0 if unknown)
+   */
+  virtual FsOpenHints OpenHints(int fd, int pid) {
+    (void)fd;
+    (void)pid;
+    return FsOpenHints();
+  }
 
   /**
    * Read [offset, offset + count) of an open file only if this process can

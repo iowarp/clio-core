@@ -505,6 +505,9 @@ class Cluster:
       perf = (f'    performance:\n'
               f'      metadata_log_path: "{lr}/data/cte_metadata_log"\n'
               f'      transaction_log_capacity: "{WAL_CAPACITY}"\n')
+      shards = os.environ.get('CLIO_SUITE_WAL_SHARDS')
+      if shards:
+        perf += f'      metadata_log_shards: {int(shards)}\n'
       if self.fsync_mode:
         perf += f'      fsync_mode: "{self.fsync_mode}"\n'
       # Each node persists its own hash-owned slice of the namespace, and
@@ -514,6 +517,13 @@ class Cluster:
     # Write-back only: the cache (not the core) flushes dirty RAM copies to
     # disk every flush_period_ms; write-through ignores it.
     flush_period_ms = 10000
+    # New dirty data that starts a flush (MiB); unset: the module's default.
+    dirty_mb = os.environ.get('CLIO_FS_SUITE_FLUSH_DIRTY_MB', '')
+    dirty_mb = f'    flush_dirty_mb: {dirty_mb}\n' if dirty_mb else ''
+    # Writes this large (KiB) skip the write-back cache; unset: the default.
+    around = os.environ.get('CLIO_FS_SUITE_WRITE_AROUND_KB', '')
+    if around and self.cache == 'write_back':
+      dirty_mb += f'    write_around_kb: {around}\n'
     if self.profile == 'persistent_norepl':
       # Nothing but fsync may move bytes off the RAM tier: no replica on the
       # disk tier, and the periodic volatile->disk flush pushed out an hour.
@@ -598,7 +608,7 @@ class Cluster:
                '    pool_id: "567.0"\n'
                '    next_volatile: "540.0"\n'
                f'    next_persistent: "{fs_next}"\n'
-               f'    flush_period_ms: {flush_period_ms}\n')
+               f'    flush_period_ms: {flush_period_ms}\n' + dirty_mb)
         top_id = '567.0'
       else:
         top, top_id = '', fs_next

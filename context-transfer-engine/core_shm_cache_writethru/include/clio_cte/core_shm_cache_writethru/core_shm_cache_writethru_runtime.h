@@ -541,6 +541,19 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   clio::run::TaskResume LaunchBatch(bool *launched);
   /**
+   * Whether every write of a batch has been answered, so that LandOldest
+   * would not wait for them.
+   * @param b a batch in flight
+   * @return true once all answers are in
+   */
+  static bool Written(const InflightBatch &b);
+  /**
+   * Whether another batch may start: fewer than flush_depth are still being
+   * written, and not too many finished ones wait for an older one to land.
+   * @return true if so
+   */
+  bool MayLaunch() const;
+  /**
    * Await the oldest in-flight batch, retry or invalidate as needed, and
    * retire it: complete its ranges and advance the flushed_ watermark.
    * Batches retire strictly oldest-first, so flushed_ still means "the
@@ -726,6 +739,17 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume NoteTagsWritten(const std::vector<TagId> &tags,
                                         bool *ok);
   /**
+   * Another node's write, sent here as the home of its blobs, was absorbed
+   * into this segment and is about to be acknowledged: have the nodes that
+   * cache those blobs drop them first. The flush that lands the bytes would
+   * only do so later, and until then the writer's own node, too, would go on
+   * serving the old ones. Nothing is sent for a blob nobody else holds.
+   * @param keys the blobs written; those with another home are skipped
+   * @param rc set to kSyncIoRc if it was 0 and a node did not confirm
+   */
+  clio::run::TaskResume DropOthersCopies(std::vector<BlobKey> keys,
+                                         clio::run::u32 *rc);
+  /**
    * After a write to one blob landed in the chain: tell the blob's home and
    * the tag's home (its cached tag metadata) at the same time, and count
    * the write locally. Equivalent to FanoutInvalidate(tag, name) followed
@@ -904,6 +928,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
    *  one waits, so in-flight batches drain and the read gets in. */
   std::atomic<int> reads_waiting_{0};
   std::deque<InflightBatch> inflight_;  ///< oldest first (flusher only)
+  double flush_poll_us_ = 0;  ///< FlushLog's next wait (flusher only)
   std::unordered_map<clio::run::u32, clio::run::u32> inflight_slots_;
   /** Per slot with ranges pending: the last quiescent flush copy. */
   std::unordered_map<clio::run::u32, FlushMark> flush_marks_;
@@ -922,6 +947,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
                        const std::set<clio::run::u32> &failed);
   /** Take (and clear) the remote homes of a tag. */
   std::set<clio::run::u32> TakeSyncHomes(const TagId &tag);
+  /** Put remote homes of a tag back, for the next SyncTag. */
+  void NoteSyncHomes(const TagId &tag, const std::set<clio::run::u32> &homes);
   /** @param rc the failure; kDropOwedRc sets kFailureNoLoss in the id
    *  @return an id for a failed flush: no other failure of any node has it,
    *  nor one of this node before a restart */

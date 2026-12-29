@@ -87,6 +87,10 @@ Fs::InodeEnt *Fs::InodeLocked(u64 ino, int *rc) {
     *rc = ENOENT;
     return nullptr;
   }
+  if (cached_only_) {
+    *rc = kNotCached;
+    return nullptr;
+  }
   // An inode not in memory is clean: its blob is current.
   InodeRec rec;
   u32 slot = 0;
@@ -110,6 +114,10 @@ Fs::BlockEnt *Fs::BlockLocked(u64 dir, u64 block, int *rc) {
   }
   if (freeing_.count(dir) != 0) {
     *rc = ENOENT;
+    return nullptr;
+  }
+  if (cached_only_) {
+    *rc = kNotCached;
     return nullptr;
   }
   DirBlockRec rec;

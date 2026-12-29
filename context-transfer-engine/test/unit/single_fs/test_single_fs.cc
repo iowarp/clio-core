@@ -106,6 +106,8 @@ constexpr const char *kNameEnv = "SFS_TEST_NAME";
 constexpr const char *kLostPage = "987654";
 constexpr const char *kWorkEnv = "CLIO_SINGLE_FS_TEST_WORK";
 constexpr const char *kLedgerEnv = "CLIO_SINGLE_FS_TEST_LEDGER";
+/** Set: write-backs run back to back, see Opts. */
+constexpr const char *kRoundsEnv = "SFS_TEST_ROUNDS";
 /**
  * Bytes the kill phase may ledger across all of its rounds before it
  * switches to small files. The rounds never delete what they keep and the
@@ -275,7 +277,11 @@ int RunPhase(const std::string &phase, const fs::path &work,
                    std::chrono::steady_clock::now() - t0)
                    .count()
             << " ms" << std::endl;
-  if (rc != 0) {
+  // A child killed where the test asked for it did not fail. (The dump takes
+  // minutes: gdb reads every library's symbols.)
+  const bool planned =
+      rc == 137 && !ctp::SystemInfo::Getenv("CLIO_TEST_KILL_AT").empty();
+  if (rc != 0 && !planned) {
     DumpLog(log);
     DumpRuntime();
   }
@@ -342,6 +348,12 @@ sfs::Options Opts(size_t cache = 64u << 20) {
   o.cache_bytes = cache;
   o.flush_ms = 20;
   o.writeback_ms = 200;
+  if (!ctp::SystemInfo::Getenv(kRoundsEnv).empty()) {
+    // Background write-backs back to back, none cut short by the budget.
+    o.cache_bytes = 64u << 20;
+    o.flush_ms = o.writeback_ms = 5;
+    o.writeback_rest_ms = 0;
+  }
   if (!ctp::SystemInfo::Getenv(kConvertEnv).empty()) {
     o.convert_old = true;
     const std::string mib = ctp::SystemInfo::Getenv(kBatchEnv);
@@ -351,7 +363,7 @@ sfs::Options Opts(size_t cache = 64u << 20) {
 }
 
 /** Walk a path from the root (taking and dropping a lookup per step). */
-int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
+int WalkByLookup(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
   u64 cur = sfs::kRootIno;
   sfs::Attr a;
   int rc = f.GetAttr(cur, &a);
@@ -368,6 +380,30 @@ int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
   }
   if (rc == 0) *out = a;
   return rc;
+}
+
+/**
+ * Resolve a path in one call, and check that a walk of single lookups gives
+ * the same answer (the path must not change meanwhile).
+ * @return 0, an errno, or -1 when the two disagree
+ */
+int Resolve(sfs::Fs &f, const std::string &path, sfs::Attr *out) {
+  sfs::Attr one, steps;
+  const int rc = f.Resolve(path, &one);
+  if (WalkByLookup(f, path, &steps) != rc) return -1;
+  if (rc != 0) return rc;
+  if (one.ino != steps.ino || one.type != steps.type ||
+      one.size != steps.size) {
+    return -1;
+  }
+  // All of it is in memory now: the read that never waits agrees.
+  sfs::Attr again;
+  const int crc = f.Resolve(path, &again, /*cached=*/true);
+  if (crc != sfs::Fs::kNotCached && (crc != 0 || again.ino != one.ino)) {
+    return -1;
+  }
+  *out = one;
+  return 0;
 }
 
 /** Create and keep no kernel reference (as after the kernel's forget). */
@@ -436,6 +472,90 @@ int MountFs(sfs::Fs &f) {
   return f.Mount();
 }
 
+/**
+ * open(2) by path: what it creates, finds and refuses, and that a file
+ * unlinked while open keeps its data until the handle is released.
+ * @param f a mounted filesystem
+ */
+void CheckOpenPath(sfs::Fs &f) {
+  sfs::Attr a;
+  sfs::Attr b;
+  CHK(f.OpenPath("/op", O_RDWR, 0600, 7, 8, &a) == ENOENT);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT | O_EXCL, 0640, 7, 8, &a) == 0);
+  CHK(a.mode == 0640 && a.uid == 7 && a.gid == 8 && a.size == 0);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT | O_EXCL, 0600, 7, 8, &b) == EEXIST);
+  CHK(f.OpenPath("/op/x", O_RDWR | O_CREAT, 0600, 7, 8, &b) == ENOTDIR);
+  CHK(f.OpenPath("/none/x", O_RDWR | O_CREAT, 0600, 7, 8, &b) == ENOENT);
+  CHK(f.OpenPath("/", O_RDONLY, 0, 7, 8, &b) == EINVAL);
+  CHK(f.Write(a.ino, 0, "hello", 5) == 5);
+  CHK(f.OpenPath("/op", O_RDWR | O_CREAT, 0600, 7, 8, &b) == 0);
+  CHK(b.ino == a.ino && b.size == 5 && b.mode == 0640);
+  f.Release(b.ino);
+  CHK(f.OpenPath("/op", O_WRONLY | O_TRUNC, 0, 7, 8, &b) == 0);
+  CHK(f.GetAttr(a.ino, &b) == 0 && b.size == 0);
+  f.Release(a.ino);
+  CHK(f.Write(a.ino, 0, "bye", 3) == 3);
+  CHK(f.Unlink(sfs::kRootIno, "op") == 0);
+  char buf[3] = {0, 0, 0};
+  CHK(f.Read(a.ino, 0, 3, buf) == 3 && std::memcmp(buf, "bye", 3) == 0);
+  f.Release(a.ino);
+  CHK(f.GetAttr(a.ino, &b) == ENOENT);
+}
+
+/** Which pages are asked for ahead of small reads (ReadRuns). */
+void CheckReadRuns() {
+  clio::cte::core::ReadRuns runs;
+  constexpr u64 kRec = 47008;
+  u64 from = 0;
+  // Reads that stay in one place are no run, however many.
+  for (int i = 0; i < 100; ++i) {
+    CHK(runs.Take(1, kRec, 5, 1000, 32, &from) == 0);
+  }
+  CHK(runs.Take(1, kRec, 6, 1000, 32, &from) == 0);
+  CHK(runs.Take(1, kRec, 7, 1000, 32, &from) == 32 && from == 8);
+  CHK(runs.Take(1, kRec, 7, 1000, 32, &from) == 0);  // asked for already
+  CHK(runs.Take(1, kRec, 9, 1000, 32, &from) == 2 && from == 40);
+  CHK(runs.Take(1, kRec, 8, 1000, 32, &from) == 0);  // a straggler
+  CHK(runs.Take(1, kRec, 500, 1000, 32, &from) == 0);  // elsewhere: a new run
+  CHK(runs.Take(2, kRec, 10, 1000, 32, &from) == 0);  // files are kept apart
+  for (int i = 0; i < 8; ++i) (void)runs.Take(3, kRec, i, 10, 32, &from);
+  CHK(runs.Take(3, kRec, 10, 10, 32, &from) == 0);  // never past the last page
+  // Small reads between large ones are the kernel's read-ahead, no run.
+  for (int i = 0; i < 64; ++i) {
+    CHK(runs.Take(4, i % 4 == 3 ? 1u << 20 : 131072, i, 1000, 32, &from) == 0);
+  }
+}
+
+/**
+ * Small reads that move through a file get its bytes, also once the pages
+ * ahead of them are asked for, and a page changed after that is read new.
+ * @param f a mounted filesystem
+ */
+void CheckReadAhead(sfs::Fs &f) {
+  constexpr size_t kSize = (12u << 20) + 777;
+  constexpr size_t kRecord = 47008;
+  std::string data = Pattern(kSize, 9);
+  sfs::Attr a;
+  CHK(f.OpenPath("/ahead", O_RDWR | O_CREAT, 0600, 7, 8, &a) == 0);
+  CHK(f.Write(a.ino, 0, data.data(), kSize) ==
+      static_cast<std::int64_t>(kSize));
+  CHK(f.Fsync(a.ino) == 0);
+  std::string buf(kRecord, 0);
+  for (size_t off = 0; off < kSize; off += kRecord) {
+    if (off / kRecord == 100) {  // in page 11, asked for by now
+      const size_t at = (11u << 20) + 5;
+      data.replace(at, 3, "new");
+      CHK(f.Write(a.ino, at, "new", 3) == 3);
+    }
+    const size_t n = std::min(kRecord, kSize - off);
+    CHK(f.Read(a.ino, off, kRecord, buf.data()) ==
+        static_cast<std::int64_t>(n));
+    CHK(std::memcmp(buf.data(), data.data() + off, n) == 0);
+  }
+  f.Release(a.ino);
+  CHK(f.Unlink(sfs::kRootIno, "ahead") == 0);
+}
+
 // ---- phase: ns ----
 
 void PhaseNs() {
@@ -501,6 +621,9 @@ void PhaseNs() {
     CHK(ReadAll(f, f1).size() == 5000);
     f.Release(f1);
     CHK(f.GetAttr(f1, &a) == ENOENT);
+    CheckOpenPath(f);
+    CheckReadRuns();
+    CheckReadAhead(f);
     CHK(f.Unlink(d, "s") == 0);
     CHK(f.Rmdir(sfs::kRootIno, "d") == 0);
     CHK(Resolve(f, "/d", &a) == ENOENT);
@@ -809,6 +932,103 @@ void PhaseBusyVerify() {
   f.Unmount();
 }
 
+// ---- phase: handover (chunks the background thread stored, no fsync) ----
+
+constexpr int kHandOverSynced = 4;   ///< files s0.. made with an fsync
+constexpr int kHandOverPlain = 12;   ///< files h0.. made after them without
+
+/** Fsync some files, make others one background chunk each, then die. */
+void PhaseHandOverWork() {
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;  // it would flush the drives
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  for (int i = 0; i < kHandOverSynced; ++i) {
+    MakeSynced(f, "s" + std::to_string(i));
+  }
+  auto count = [&f] {
+    std::vector<u64> chunks;
+    CHK(f.GetStore()->ListChunks(&chunks) == 0);
+    return chunks.size();
+  };
+  // One more than are checked: its chunk is stored only after the one before
+  // was handed over.
+  for (int i = 0; i <= kHandOverPlain; ++i) {
+    const size_t before = count();
+    CHK(Make(f, sfs::kRootIno, "h" + std::to_string(i), sfs::kTypeFile) != 0);
+    for (int k = 0; k < 4000 && count() == before; ++k) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHK(count() > before);
+  }
+  _exit(0);
+}
+
+/**
+ * The store mounts and every fsynced file is there. After a kill the others
+ * are too; after a power loss any number of them, with none missing before one
+ * that is there.
+ * @param power whether it was a power loss
+ */
+void PhaseHandOverVerify(bool power) {
+  sfs::Fs f(Opts());
+  CHK(MountFs(f) == 0);
+  sfs::Attr a;
+  for (int i = 0; i < kHandOverSynced; ++i) {
+    CHK(Resolve(f, "/s" + std::to_string(i), &a) == 0);
+  }
+  int have = 0;
+  bool ended = false;
+  for (int i = 0; i < kHandOverPlain; ++i) {
+    const bool there = Resolve(f, "/h" + std::to_string(i), &a) == 0;
+    CHK(!(there && ended));
+    ended = ended || !there;
+    have += there ? 1 : 0;
+  }
+  fprintf(stderr, "%d of %d files without an fsync came back\n", have,
+          kHandOverPlain);
+  CHK(power || have == kHandOverPlain);
+  MakeSynced(f, "after");
+  f.Unmount();
+}
+
+/**
+ * A write that only makes a file longer waits growth_ms for its journal chunk;
+ * a create does not, and takes the growth before it along.
+ */
+void PhaseGrowthWaits() {
+  sfs::Options o = Opts();
+  o.writeback_ms = 3600 * 1000;
+  o.growth_ms = 3600 * 1000;
+  sfs::Fs f(o);
+  CHK(MountFs(f) == 0);
+  MakeSynced(f, "first");
+  const u64 ino = Make(f, sfs::kRootIno, "grows", sfs::kTypeFile);
+  CHK(ino != 0);
+  CHK(f.Open(ino, O_RDWR) == 0);
+  auto count = [&f] {
+    std::vector<u64> chunks;
+    CHK(f.GetStore()->ListChunks(&chunks) == 0);
+    return chunks.size();
+  };
+  auto wait_more = [&count](size_t before, int ms) {
+    for (int t = 0; t < ms && count() == before; t += 5) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return count() > before;
+  };
+  CHK(f.Fsync(ino) == 0);  // nothing but the growth is left from here on
+  const size_t before = count();
+  const std::string v = Pattern(5000, 1);
+  CHK(f.Write(ino, 0, v.data(), v.size()) ==
+      static_cast<std::int64_t>(v.size()));
+  CHK(!wait_more(before, 1500));
+  CHK(Make(f, sfs::kRootIno, "other", sfs::kTypeFile) != 0);
+  CHK(wait_more(before, 20000));
+  f.Release(ino);
+  f.Unmount();
+}
+
 // ---- phase: gap (a chunk is missing with others behind it) ----
 
 /** Fsync files into several chunks, then lose a chunk in the middle. */
@@ -825,7 +1045,7 @@ void PhaseGapWork() {
   std::vector<u64> chunks;
   CHK(f.GetStore()->ListChunks(&chunks) == 0 && chunks.size() == 5);
   f.GetStore()->DeleteChunk(chunks[2]);
-  CHK(f.GetStore()->SyncJournal() == 0);
+  CHK(f.GetStore()->SyncJournal(true) == 0);
   _exit(0);
 }
 
@@ -1622,7 +1842,17 @@ u64 LedgerBytes(const std::string &ledger) {
  */
 void PhaseKillWork() {
   const std::string ledger = ctp::SystemInfo::Getenv(kLedgerEnv);
-  sfs::Fs f(Opts(1u << 20));
+  sfs::Options o = Opts(1u << 20);
+  sfs::Fs *fp = nullptr;
+  std::atomic<int> rounds{0};
+  o.on_step = [&](sfs::Step step) {
+    if (step != sfs::Step::kWriteBackStored) return;
+    // No superblock before the items it stands for are on the drives.
+    CHK(fp->GetStore()->AllFlushed());
+    if (++rounds == 5) fprintf(stderr, "5 write-backs done\n");
+  };
+  sfs::Fs f(o);
+  fp = &f;
   CHK(MountFs(f) == 0);
   sfs::Attr a;
   u64 d = 0;
@@ -2113,6 +2343,14 @@ TEST_CASE("single_fs child phase body (runs in a child process)",
     PhaseBusyWork();
   } else if (phase == "busy_verify") {
     PhaseBusyVerify();
+  } else if (phase == "handover_work") {
+    PhaseHandOverWork();
+  } else if (phase == "growth_waits") {
+    PhaseGrowthWaits();
+  } else if (phase == "handover_killed") {
+    PhaseHandOverVerify(false);
+  } else if (phase == "handover_power") {
+    PhaseHandOverVerify(true);
   } else if (phase == "gap_work") {
     PhaseGapWork();
   } else if (phase == "gap_verify") {
@@ -2268,6 +2506,16 @@ TEST_CASE("single_fs: freed space counts as free before the next commit",
   RunWithSmallReserve({"held_space"});
 }
 
+TEST_CASE("single_fs: a count of the free space without a full write-back "
+          "is as good", "[single_fs]") {
+  // What a store does while it has plenty of space, on small ones.
+  ctp::SystemInfo::Setenv("CLIO_TEST_ROOMY_BYTES", "1", 1);
+  RunWithSmallReserve({"full_attrs"});
+  RunWithSmallReserve({"full_names"});
+  RunWithSmallReserve({"held_space"});
+  ctp::SystemInfo::Unsetenv("CLIO_TEST_ROOMY_BYTES");
+}
+
 TEST_CASE("single_fs: replay takes a journal chunk that spans the write-back",
           "[single_fs][crash]") {
   RunPhases({"span_work", "span_verify"});
@@ -2360,33 +2608,43 @@ int RunKillWork(const fs::path &work, int ms) {
 }
 
 /** What happens to the runtime after the daemon is killed. */
-enum class RuntimeFate { kLives, kKilled, kStopped };
+enum class RuntimeFate { kLives, kKilled, kStopped, kPowerLoss };
 
 /**
  * Kill the daemon `rounds` times mid-workload; verify after each.
  * @param rounds how many times
- * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order
+ * @param fate the runtime lives on, is SIGKILLed too, or is stopped in order;
+ *  a power loss is a kill after which the next runtime believes the machine
+ *  was restarted, and drops the log records no commit covers
  */
 void RunDaemonKills(int rounds, RuntimeFate fate) {
   const fs::path work = WorkDir();
   fs::remove_all(work);
   fs::create_directories(work);
   ctp::SystemInfo::Setenv(kLedgerEnv, (work / "ledger.txt").string(), 1);
+  auto boot = [](const std::string &id) {
+    ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", id, 1);
+  };
+  if (fate == RuntimeFate::kPowerLoss) boot("first");
   auto rt = std::make_unique<Runtime>();
   REQUIRE(rt->Start(work, false, "first"));
   for (int r = 0; r < rounds; ++r) {
     INFO("round " << r);
     REQUIRE(RunKillWork(work, 1500 + 700 * r) == 0);
     if (fate != RuntimeFate::kLives) {
-      if (fate == RuntimeFate::kKilled) {
+      if (fate != RuntimeFate::kStopped) {
         rt->server.Kill();  // with the daemon's puts in flight
       } else {
         rt->server.Stop();
       }
+      if (fate == RuntimeFate::kPowerLoss) boot("boot" + std::to_string(r));
       rt = std::make_unique<Runtime>();
       REQUIRE(rt->Start(work, true, "r" + std::to_string(r)));
     }
     REQUIRE(RunPhase("kill_verify", work) == 0);
+  }
+  if (fate == RuntimeFate::kPowerLoss) {
+    ctp::SystemInfo::Unsetenv("CLIO_TEST_BOOT_ID");
   }
   rt->Stop(work);
   ctp::SystemInfo::Unsetenv(kLedgerEnv);
@@ -2664,6 +2922,50 @@ TEST_CASE("single_fs: a store with an unreadable page is not converted",
 }
 
 /**
+ * Files made without an fsync, then the daemon and the runtime are killed.
+ * @param power the next runtime believes the machine was restarted, and drops
+ *  the log records that no drive flush covered
+ */
+void RunHandOver(bool power) {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  EnvGuard boot("CLIO_TEST_BOOT_ID", "before");
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "work"));
+  REQUIRE(RunPhase("handover_work", work) == 0);
+  rt->server.Kill();
+  if (power) ctp::SystemInfo::Setenv("CLIO_TEST_BOOT_ID", "after", 1);
+  rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, true, "verify"));
+  REQUIRE(RunPhase(power ? "handover_power" : "handover_killed", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a kill takes nothing the journal thread stored",
+          "[single_fs][crash]") {
+  RunHandOver(false);
+}
+
+TEST_CASE("single_fs: only the growth of files waits for the journal",
+          "[single_fs]") {
+  const fs::path work = WorkDir();
+  fs::remove_all(work);
+  fs::create_directories(work);
+  auto rt = std::make_unique<Runtime>();
+  REQUIRE(rt->Start(work, false, "growth"));
+  REQUIRE(RunPhase("growth_waits", work) == 0);
+  rt->Stop(work);
+  if (ctp::SystemInfo::Getenv("SFS_TEST_KEEP").empty()) fs::remove_all(work);
+}
+
+TEST_CASE("single_fs: a power loss takes only the end of what was not fsynced",
+          "[single_fs][crash]") {
+  RunHandOver(true);
+}
+
+/**
  * Two work phases, each ended by killing the daemon and runtime, with no
  * verify between them: the first writer's last intent is still open when
  * the second writes its own. kill_verify must track both.
@@ -2708,6 +3010,18 @@ TEST_CASE("single_fs: the kill checker sees a file lost across two phases",
 TEST_CASE("single_fs: the daemon killed mid-workload keeps what it fsynced",
           "[single_fs][crash]") {
   RunDaemonKills(4, RuntimeFate::kLives);
+}
+
+TEST_CASE("single_fs: kills among back-to-back write-backs keep the fsyncs",
+          "[single_fs][crash]") {
+  EnvGuard rounds(kRoundsEnv, "1");
+  RunDaemonKills(3, RuntimeFate::kKilled);
+}
+
+TEST_CASE("single_fs: power losses among back-to-back write-backs do too",
+          "[single_fs][crash]") {
+  EnvGuard rounds(kRoundsEnv, "1");
+  RunDaemonKills(4, RuntimeFate::kPowerLoss);
 }
 
 TEST_CASE("single_fs: daemon and runtime killed keep what was fsynced",

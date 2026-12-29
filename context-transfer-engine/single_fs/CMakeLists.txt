@@ -40,6 +40,7 @@ install(DIRECTORY include/ DESTINATION include)
 add_clio_module_runtime(
   SOURCES
     src/single_fs_runtime.cc
+    src/change_log.cc
     src/autogen/single_fs_lib_exec.cc
 )
 add_clio_module_client(

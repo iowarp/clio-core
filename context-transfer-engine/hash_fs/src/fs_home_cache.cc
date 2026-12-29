@@ -262,6 +262,7 @@ size_t Runtime::EvictInodes(const std::vector<clio::run::u64> &ids,
       m.epoch_ = epoch;
       m.ordinary_ = true;
     }
+    if (fi.mark_.last_ != 0) mark_floor_.store(clio::cte::core::GetWallTimeNs());
     inodes_.erase(it);
     ++n;
   }

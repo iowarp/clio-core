@@ -109,8 +109,10 @@ class FsBdevTransport : public BdevTransport {
   // the CTE core, which flushes this log (FlushAllocLog) before every WAL
   // sync and snapshot, and from Sync, which flushes it after the data. The
   // old 50 ms period forced an XFS log commit 20x/s that stalled the tier's
-  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s).
-  static constexpr int kAllocLogSyncPeriodMs = 2000;
+  // O_DIRECT writes (ior-easy 240 MiB/s at 50 ms, 378 MiB/s at 2 s). At 2 s
+  // the drive-cache flushes still cost a busy drive 2-5% of its bandwidth;
+  // this is as long as Linux keeps dirty data.
+  static constexpr int kAllocLogSyncPeriodMs = 30000;
   std::thread sync_thread_;
   std::mutex sync_mu_;
   /// Sync group commit: tickets issued, the last ticket a finished
@@ -149,6 +151,32 @@ class FsBdevTransport : public BdevTransport {
     }
   };
   using AlignedBuf = std::unique_ptr<char[], AlignedFree>;
+  /**
+   * Largest write done in the worker's own call instead of through the async
+   * backend: a log record or an inode costs a few microseconds in the page
+   * cache, but over 100 us by way of a kernel I/O thread. CLIO_BDEV_WRITE_NOW
+   * (size string) overrides; 0 turns it off.
+   */
+  static constexpr size_t kWriteNowMax = 16 * 1024;
+  /** A write that took this long (the kernel throttles dirty pages, or its
+   *  journal commits) sends the next ones through the async backend for
+   *  kWriteNowPauseNs, so that the worker's other tasks do not wait. */
+  static constexpr clio::run::u64 kWriteNowSlowNs = 2 * 1000 * 1000;
+  static constexpr clio::run::u64 kWriteNowPauseNs = 100 * 1000 * 1000;
+  std::atomic<clio::run::u64> write_now_after_ns_{0};
+  /** @return kWriteNowMax or what CLIO_BDEV_WRITE_NOW says */
+  static size_t WriteNowMax();
+  /**
+   * Write a small segment in this call (see kWriteNowMax).
+   * @param aio the file's I/O context
+   * @param data the bytes
+   * @param size how many
+   * @param offset file offset
+   * @param result receives the outcome when true is returned
+   * @return false if the segment has to go through the async backend
+   */
+  bool TryWriteNow(ctp::AsyncIO *aio, const void *data, size_t size,
+                   clio::run::u64 offset, ctp::IoResult *result);
   /** Writes at least this big are bounced to reach the O_DIRECT fd. */
   static constexpr size_t kBounceMin = 64 * 1024;
   /** Recycled bounce buffers kept (larger ones are freed at once). */
@@ -443,8 +471,16 @@ class FsBdevTransport : public BdevTransport {
   /** @return free bytes on the backing file's filesystem (cached; never
    *  blocks on statfs, refreshes asynchronously). */
   clio::run::u64 HostFreeBytes() const;
+  /**
+   * Take space the file just reserved off the sampled free space, which would
+   * otherwise count it twice until the next sample.
+   * @param bytes bytes reserved
+   */
+  void TakeHostFree(clio::run::u64 bytes);
   /** How long a failed grow is trusted before disk space is probed again. */
   static constexpr clio::run::u64 kGrowRetryNs = 2000000000ull;
+  /** Most growth units one step adds beyond the next (ExtraGrowthUnits). */
+  static constexpr clio::run::u64 kMaxExtraUnits = 15;
   /**
    * Extend the backing file to `target` bytes and reserve its blocks.
    * @param backed current backed size
@@ -512,6 +548,15 @@ class FsBdevTransport : public BdevTransport {
   bool InitializeWorkerIOContexts();
   void CleanupWorkerIOContexts();
   WorkerIOContext* GetWorkerIOContext(size_t worker_id);
+
+  /**
+   * Growth units to add beyond the next one. Every growth stops all writes to
+   * the file for a moment (tens of ms), so a file that keeps growing takes
+   * larger steps: about half its size, at most kMaxExtraUnits units and a
+   * quarter of what the disk has left.
+   * @param backed bytes backed now
+   */
+  clio::run::u64 ExtraGrowthUnits(clio::run::u64 backed) const;
 
   /** Extend the backing file so [0, end_offset) is inside it (growth-unit
    *  granularity, capped at capacity). Returns false if the extension fails

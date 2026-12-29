@@ -357,7 +357,11 @@ TEST_CASE("shm_hashfs: a publish racing a truncate does not regrow the file",
   auto *cfs = CLIO_HFS_CLIENT;
   REQUIRE(cfs != nullptr);
   clio::cte::shm_hashfs::DataPath dp;
-  const bool cached = dp.Bind(cfs);
+  clio::run::u32 self = 0;
+  clio::run::u32 count = 0;
+  REQUIRE(cfs->PoolShape(&self, &count));
+  REQUIRE(count == 1);
+  const bool cached = dp.Bind(cfs, self, count);
   fprintf(stderr, "publish_race: data path %s\n",
           cached ? "through the shm cache segment" : "on the task path");
 

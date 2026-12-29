@@ -86,11 +86,12 @@ bool DecodeMoved(const std::string &in,
 
 }  // namespace
 
-int Fs::LogApplyLocked(Rec *r) {
+int Fs::LogApplyLocked(Rec *r, bool growth) {
   r->seq = next_seq_++;
   EncodeRec(*r, &jbuf_);  // log before effect (single.md I1)
   if (jbuf_first_ == 0) jbuf_first_ = r->seq;
   jbuf_last_ = r->seq;
+  if (!growth) jbuf_other_ = true;
   return ApplyLocked(*r);
 }
 

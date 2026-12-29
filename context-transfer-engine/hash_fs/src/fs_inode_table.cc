@@ -661,6 +661,27 @@ clio::run::TaskResume Runtime::ReadClaimedBlock(
   CLIO_TASK_BODY_END
 }
 
+namespace {
+/**
+ * Say why a directory block could not be loaded: the caller sees only EIO.
+ * @param why the step that gave up
+ * @param key the block
+ * @param home the container it was asked of
+ * @param rc the step's code
+ * @param t0 when the load began
+ */
+template <typename KeyT>  // Runtime::TableBlockKey, which is private
+void LogLoadBlockEio(const char *why, const KeyT &key,
+                     clio::run::u32 home, int rc,
+                     std::chrono::steady_clock::time_point t0) {
+  HLOG_EVERY_N(kError, 32, "filesystem: loading inode-table block {}/{} of "
+               "container {} fails: {} (rc {}, after {} ms)", key.dir_,
+               key.index_, home, why, rc,
+               std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0).count());
+}
+}  // namespace
+
 clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
                                          std::shared_ptr<TableBlockSlot> &out,
                                          int &rc) {
@@ -682,6 +703,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       // serving -- and changing -- this block. Answering from our copy
       // reported a file created over there as ENOENT. Fail instead.
       rc = EIO;
+      LogLoadBlockEio("this node is in the minority", key, home, rc, wait_t0);
       CLIO_CO_RETURN;
     }
     std::shared_ptr<TableBlockSlot> expired;  // a copy whose lease ran out
@@ -693,6 +715,9 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       CLIO_CO_AWAIT(RenewExpiredBlock(key, home, expired, may_wait, &again, rc));
       if (!again) {
         if (rc == 0) out = expired;
+        if (rc == EIO) {
+          LogLoadBlockEio("the lease was not renewed", key, home, rc, wait_t0);
+        }
         CLIO_CO_RETURN;
       }
       continue;
@@ -713,6 +738,7 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       }
       if (claim.stale_ && waited * 1000.0 > kPeerAnswerWaitMs) {
         rc = EIO;  // whoever holds it does not let go: fail, do not hang
+        LogLoadBlockEio("an old copy stayed in use", key, home, rc, wait_t0);
         CLIO_CO_RETURN;
       }
       CLIO_CO_AWAIT(clio::run::yield(kLoadPollUs));
@@ -746,6 +772,12 @@ clio::run::TaskResume Runtime::LoadBlock(clio::run::u64 dir, clio::run::u32 k,
       continue;
     }
     rc = lrc == kFsRedirect ? EIO : lrc;
+    if (rc == EIO) {
+      LogLoadBlockEio(clio::cte::core::Unreachable(pool_id_, home)
+                          ? "its home is out of reach"
+                          : "its home refused or did not answer",
+                      key, home, lrc, wait_t0);
+    }
     if (rc == 0 && slot->home_ &&
         (slot->persist_dirty_ || slot->holders_unknown_)) {
       int wrc = 0;

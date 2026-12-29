@@ -560,6 +560,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 bytes_ = 0;  ///< bytes of the dirty ranges it queued
     bool flushed_ = false;      ///< every range landed: the blob is durable
   };
+  /** One range on its way out of volatile into a LandBatch's buffer. */
+  struct LandGet {
+    size_t key_ = 0;           ///< the FlushKey it belongs to
+    core::MultiPutDesc desc_;  ///< its record in the batch
+    clio::run::Future<core::GetBlobTask> get_;
+  };
   /** Ranges of several blobs landing together on one owner (FlushAway). */
   struct LandBatch {
     ctp::ipc::FullPtr<char> buf_;              ///< the ranges' bytes
@@ -567,6 +573,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u64 used_ = 0;                  ///< bytes placed in buf_
     std::vector<core::MultiPutDesc> descs_;    ///< one per range
     std::vector<size_t> keys_;                 ///< FlushKeys it carries
+    std::vector<LandGet> gets_;                ///< still being read
     clio::run::Future<core::MultiPutBlobTask> fut_;
   };
   /**
@@ -581,6 +588,18 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param owner the owner
    */
   void LandSend(LandBatch *b, clio::run::u32 owner);
+  /**
+   * Wait for the reads that fill a batch, then send it. A range that could
+   * not be read fails its blob and is left out. A batch left with no range
+   * is accounted here and not sent.
+   * @param keys the flush's blobs
+   * @param b the batch
+   * @param owner the owner
+   * @param sent true when it is in flight: its fut_ must be awaited
+   */
+  clio::run::TaskResume LandFillAndSend(std::vector<FlushKey> *keys,
+                                        LandBatch *b, clio::run::u32 owner,
+                                        bool *sent);
   /**
    * A batch landed (or failed): free its buffer and account it to each of
    * its blobs (FlushRangeDone).
@@ -640,6 +659,15 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param stats the flush's totals, or null
    */
   void TallyFlush(const std::vector<FlushKey> &keys, FlushStats *stats);
+  /**
+   * CLIO_CACHE_FLUSH_TRACE: log what one flush of everything moved and how
+   * long it took.
+   * @param away its blobs other containers own
+   * @param here its blobs owned here
+   * @param start_ns when it began (NowNs)
+   */
+  void TraceRound(const std::vector<FlushKey> &away,
+                  const std::vector<FlushKey> &here, clio::run::u64 start_ns);
   /**
    * Join the shared "flushall" round (every dirty copy of this container):
    * the periodic flush, fill-level flushes, stop flushes and Destroy share it.
@@ -704,6 +732,31 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Test hook: wait while the file CLIO_TEST_HOLD_FLUSH_FILE names exists,
    *  so a flush comes later than changes made elsewhere. */
   clio::run::TaskResume TestHoldFlush();
+  /** The ranges a FlushWindow has on their way. */
+  struct FlushPipe {
+    std::vector<FlushKey> *keys_ = nullptr;  ///< the blobs being flushed
+    std::deque<FlushOp> queued_;   ///< ranges of locked blobs, not started
+    std::deque<FlushOp> getting_;  ///< being read out of volatile
+    std::deque<FlushOp> putting_;  ///< being written to persistent
+    size_t next_key_ = 0;          ///< the next blob to lock
+    clio::run::u64 held_ = 0;      ///< I/O buffer bytes in flight
+    /** Time spent filling (locks), waiting for reads and for writes. */
+    clio::run::u64 fill_ns_ = 0, read_ns_ = 0, write_ns_ = 0;
+  };
+  /** Start reads out of volatile until the window is full. */
+  clio::run::TaskResume FlushFill(FlushPipe *p);
+  /** Send the ranges read out of volatile on to persistent; waits for the
+   *  oldest read only. */
+  clio::run::TaskResume FlushForward(FlushPipe *p);
+  /**
+   * Account every write that has landed and free its place in the window.
+   * @param p the window
+   * @param wait whether to wait for the oldest write
+   */
+  clio::run::TaskResume FlushRetire(FlushPipe *p, bool wait);
+  /** One range landed or failed (rc): free its buffer, account it to its
+   *  blob (FlushRangeDone). */
+  void FlushDropOp(FlushPipe *p, FlushOp *op, clio::run::u32 rc);
   /**
    * Flush blobs through a window of ranges in flight (see FlushAll). Blobs
    * another container owns (FlushKey::foreign_) land on their owner; the
@@ -825,6 +878,25 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::run::TaskResume MultiPutAbsorbRecords(
       clio::run::shared_ptr<clio::cte::core::MultiPutBlobTask> task,
       clio::cte::core::MultiPutBatchView &batch);
+  /**
+   * Whether a write skips the write-back cache (write_around_kb).
+   * @param key the blob's cache key
+   * @param owner the blob's owner container
+   * @param size bytes written
+   * @return true when this node owns the blob, has no copy of it, and the
+   *         write is large enough
+   */
+  bool WritesAround(const std::string &key, clio::run::u32 owner,
+                    clio::run::u64 size);
+  /**
+   * Whether a whole batch skips the write-back cache.
+   * @param task the batch
+   * @param batch its attached view
+   * @return true when WritesAround holds for every record, and persistent
+   *         treats none of them specially
+   */
+  bool BatchWritesAround(const clio::cte::core::MultiPutBlobTask &task,
+                         clio::cte::core::MultiPutBatchView &batch);
   /**
    * A batch the cache does not absorb (write-through, draining, or a range
    * another node flushed here): every record's lock is held across the

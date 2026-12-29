@@ -11,6 +11,7 @@ reads, page drops, mmap stores, truncates and renames.
 import mmap
 import os
 import random
+import time
 
 REGION = 16 << 10  # bytes one lock covers in the 'locked' rounds
 
@@ -36,11 +37,15 @@ def _range(rng, size, mode, rank, procs, strip):
   return s * strip + lo, rng.randint(1, strip - lo)
 
 
-def _worker(path, model, size, mode, rank, procs, strip, ops, seed, locks):
+def _worker(path, model, size, mode, rank, procs, strip, ops, seed, locks,
+            hard):
   """Run `ops` random operations; returns None or a description."""
   rng = random.Random(seed)
   fd = os.open(path, os.O_RDWR)
   mm = mmap.mmap(fd, size)
+  # hard: more stores through the map and page drops, half of them unsynced
+  # (what kept a page from being read before its write landed, #1814).
+  by_map, drops, syncs = (0.2, 0.85, 0.93) if hard else (0.08, 0.97, 0.97)
   try:
     for k in range(ops):
       off, n = _range(rng, size, mode, rank, procs, strip)
@@ -54,13 +59,14 @@ def _worker(path, model, size, mode, rank, procs, strip, ops, seed, locks):
         if what < 0.55:
           data = rng.randbytes(n)
           model[off:off + n] = data
-          if what < 0.08:
+          if what < by_map:
             mm[off:off + n] = data
           elif os.pwrite(fd, data, off) != n:
             return f'short write at {off}+{n}'
         else:
-          if what > 0.97:
-            os.fdatasync(fd)
+          if what > drops:
+            if what > syncs:
+              os.fdatasync(fd)
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
           d = _first_diff(os.pread(fd, n, off), model[off:off + n], off)
           if d:
@@ -131,10 +137,12 @@ def _reshape(path, model, size, rng):
   return path + '.r'
 
 
-def run(dirpath, procs=6, rounds=8, size=6 << 20, ops=250, seed=1):
+def run(dirpath, procs=6, rounds=8, size=6 << 20, ops=250, seed=1, hard=False,
+        seconds=0):
   """
   Args: dirpath -- where the files go; procs -- writers; rounds -- files;
-  size -- bytes of each; ops -- operations per writer and phase; seed.
+  size -- bytes of each; ops -- operations per writer and phase; seed;
+  hard -- see _worker; seconds -- stop starting rounds after this (0: never).
   Returns: list of mismatches (empty: every byte matched).
   """
   import multiprocessing
@@ -142,7 +150,10 @@ def run(dirpath, procs=6, rounds=8, size=6 << 20, ops=250, seed=1):
   locks = [ctx.Lock() for _ in range(size // REGION + 1)]
   model = mmap.mmap(-1, size)
   rng = random.Random(seed)
+  end = time.monotonic() + seconds
   for rnd in range(rounds):
+    if seconds and time.monotonic() > end:
+      break
     path = os.path.join(dirpath, f'h{rnd}')
     os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644))
     os.truncate(path, size)
@@ -154,7 +165,7 @@ def run(dirpath, procs=6, rounds=8, size=6 << 20, ops=250, seed=1):
         path = _reshape(path, model, size, rng)
       base = rng.randrange(1 << 30)
       bad = _spawn(procs, lambda r: _worker(
-          path, model, size, mode, r, procs, strip, ops, base + r, locks))
+          path, model, size, mode, r, procs, strip, ops, base + r, locks, hard))
       for drop in (False, True):
         d = _check_all(path, model, size, drop)
         if d:

@@ -39,20 +39,24 @@ struct SingleFsConfig {
   /** Convert a store of the first single_fs builds at mount (convert_old);
    *  there is no way back. 0: the mount refuses such a store. */
   clio::run::u32 convert_old_ = 0;
+  /** Pages to load ahead of many small reads that move through one file
+   *  together, 0 off (read_ahead_pages). */
+  clio::run::u32 read_ahead_pages_ = 32;
 
   SingleFsConfig() : core_pool_id_(512, 0) {}
   SingleFsConfig(const clio::run::PoolId &pool_id, const SingleFsConfig &o)
       : core_pool_id_(o.core_pool_id_), fs_name_(o.fs_name_),
         cache_mb_(o.cache_mb_), flush_ms_(o.flush_ms_),
         writeback_ms_(o.writeback_ms_), stats_s_(o.stats_s_),
-        convert_old_(o.convert_old_) {
+        convert_old_(o.convert_old_),
+        read_ahead_pages_(o.read_ahead_pages_) {
     (void)pool_id;
   }
 
   template <class Archive>
   void serialize(Archive &ar) {
     ar(core_pool_id_, fs_name_, cache_mb_, flush_ms_, writeback_ms_,
-       stats_s_, convert_old_);
+       stats_s_, convert_old_, read_ahead_pages_);
   }
 
   /** Load configuration from the compose entry's `config:` block. */
@@ -78,6 +82,9 @@ struct SingleFsConfig {
       if (n["stats_s"]) stats_s_ = n["stats_s"].as<clio::run::u32>();
       if (n["convert_old"]) {
         convert_old_ = n["convert_old"].as<bool>() ? 1 : 0;
+      }
+      if (n["read_ahead_pages"]) {
+        read_ahead_pages_ = n["read_ahead_pages"].as<clio::run::u32>();
       }
     } catch (...) {
       // Unparseable keys keep their defaults.
@@ -133,11 +140,12 @@ enum class SingleFsOp : clio::run::u32 {
   kReadlink,       ///< ino_ -> data_
   kReaddir,        ///< ino_, off_ (cookie after), n_ (max) -> data_ (DirItems)
   kSetXattr,       ///< ino_, name_, data_, flags_
-  kGetXattr,       ///< ino_, name_ -> data_
+  kGetXattr,       ///< ino_ (0: the path name2_), name_ -> data_
   kListXattr,      ///< ino_ -> data_
   kRemoveXattr,    ///< ino_, name_
   kOpen,           ///< ino_, flags_ -> lost_seen_, mount_
-  kRelease,        ///< ino_
+  kRelease,        ///< ino_, flags_ (1: also kFlush, for a handle's
+                   ///< lost_seen_ -> lost_seen_, mount_)
   kRead,           ///< ino_, off_, n_ -> data_, result_ (bytes)
   kWrite,          ///< ino_, off_, data_ -> result_ (bytes)
   kAppend,         ///< ino_, data_ -> result_ (bytes)
@@ -145,6 +153,14 @@ enum class SingleFsOp : clio::run::u32 {
   kFsync,          ///< ino_, flags_ (1: lost_seen_ is a handle's), lost_seen_
                    ///< -> lost_seen_, mount_
   kFlush,          ///< as kFsync
+  kResolve,        ///< name_ (a path from the root) -> attr
+  kOpenPath,       ///< name_ (a path from the root), flags_ (open flags),
+                   ///< mode_, uid_, gid_ -> attr, lost_seen_, mount_,
+                   ///< foreign_
+  kWatch,          ///< off_ (last stamp seen; 0: the first call), n_ (ms to
+                   ///< wait) -> result_ (last stamp), data_ (ids of files
+                   ///< whose data others changed since, 8 bytes each; the
+                   ///< id 0: any file)
 };
 
 /** Attributes as single_fs reports them (single_fs::Attr on the wire). */
@@ -225,6 +241,10 @@ struct OpTask : public clio::run::Task {
   IN clio::run::priv::string name_;
   IN clio::run::priv::string name2_;
   INOUT clio::run::priv::string data_;  ///< write/xattr payload; read result
+  /** The bytes of a larger read or write, beside the message rather than in
+   *  it (a message is copied several times on its way); 0 of them: data_. */
+  IN ctp::ipc::ShmPtr<> bulk_;
+  IN clio::run::u64 bulk_n_;
   INOUT OpAttr attr_;                   ///< setattr input; attributes out
   /** A handle's data-loss counter (Fs::SampleLost, Fs::Fsync). */
   INOUT clio::run::u64 lost_seen_;
@@ -233,12 +253,16 @@ struct OpTask : public clio::run::Task {
   OUT clio::run::u64 mount_;
   OUT clio::run::i64 result_;
   OUT clio::run::u32 created_;
+  /** An open: DataMark::ForeignTo the caller. */
+  OUT clio::run::u64 foreign_;
 
   OpTask()
       : clio::run::Task(), op_(0), ino_(0), parent_(0), parent2_(0), off_(0),
         n_(0), type_(0), mode_(0), uid_(0), gid_(0), flags_(0),
         name_(CTP_MALLOC), name2_(CTP_MALLOC), data_(CTP_MALLOC),
-        lost_seen_(0), mount_(0), result_(0), created_(0) {}
+        bulk_(ctp::ipc::ShmPtr<>::GetNull()), bulk_n_(0),
+        lost_seen_(0), mount_(0), result_(0), created_(0),
+        foreign_(0) {}
 
   explicit OpTask(const clio::run::TaskId &task_id,
                   const clio::run::PoolId &pool_id,
@@ -247,7 +271,22 @@ struct OpTask : public clio::run::Task {
         op_(static_cast<clio::run::u32>(op)), ino_(0), parent_(0),
         parent2_(0), off_(0), n_(0), type_(0), mode_(0), uid_(0), gid_(0),
         flags_(0), name_(CTP_MALLOC), name2_(CTP_MALLOC), data_(CTP_MALLOC),
-        lost_seen_(0), mount_(0), result_(0), created_(0) {}
+        bulk_(ctp::ipc::ShmPtr<>::GetNull()), bulk_n_(0),
+        lost_seen_(0), mount_(0), result_(0), created_(0),
+        foreign_(0) {}
+
+  /** Frees bulk_ if it is this task's own: the client's staging buffer, or
+   *  the copy a receiver made of bytes that came over a socket. */
+  ~OpTask() {
+    if (!task_flags_.Any(TASK_DATA_OWNER) || bulk_.IsNull()) return;
+    auto *ipc = CLIO_CPU_IPC;
+    if (ipc != nullptr) ipc->FreeBuffer(bulk_.template Cast<char>());
+  }
+
+  /** @return whether the bytes in bulk_ go to the server (else: come back) */
+  bool BulkIsInput() const {
+    return op_ != static_cast<clio::run::u32>(SingleFsOp::kRead);
+  }
 
   void Copy(const ctp::ipc::FullPtr<OpTask> &o) {
     clio::run::Task::Copy(o.template Cast<clio::run::Task>());
@@ -255,8 +294,10 @@ struct OpTask : public clio::run::Task {
     parent2_ = o->parent2_; off_ = o->off_; n_ = o->n_; type_ = o->type_;
     mode_ = o->mode_; uid_ = o->uid_; gid_ = o->gid_; flags_ = o->flags_;
     name_ = o->name_; name2_ = o->name2_; data_ = o->data_;
+    bulk_ = o->bulk_; bulk_n_ = o->bulk_n_;
     attr_ = o->attr_; lost_seen_ = o->lost_seen_; mount_ = o->mount_;
     result_ = o->result_; created_ = o->created_;
+    foreign_ = o->foreign_;
   }
 
   void AggregateOut(const ctp::ipc::FullPtr<clio::run::Task> &other_base) {
@@ -264,16 +305,22 @@ struct OpTask : public clio::run::Task {
     auto o = other_base.template Cast<OpTask>();
     data_ = o->data_; attr_ = o->attr_; result_ = o->result_;
     created_ = o->created_; lost_seen_ = o->lost_seen_; mount_ = o->mount_;
+    foreign_ = o->foreign_;
   }
 
   template <typename Ar> void SerializeIn(Ar &ar) {
     Task::SerializeIn(ar);
     ar(op_, ino_, parent_, parent2_, off_, n_, type_, mode_, uid_, gid_,
-       flags_, name_, name2_, data_, attr_, lost_seen_);
+       flags_, name_, name2_, data_, attr_, lost_seen_, bulk_, bulk_n_);
+    if (bulk_n_ != 0) {
+      ar.bulk(bulk_, bulk_n_, BulkIsInput() ? BULK_XFER : BULK_EXPOSE);
+    }
   }
   template <typename Ar> void SerializeOut(Ar &ar) {
     Task::SerializeOut(ar);
-    ar(data_, attr_, lost_seen_, mount_, result_, created_);
+    ar(data_, attr_, lost_seen_, mount_, result_, created_, foreign_);
+    // bulk_ itself stays out: each side has its own buffer.
+    if (bulk_n_ != 0 && !BulkIsInput()) ar.bulk(bulk_, bulk_n_, BULK_XFER);
   }
 };
 

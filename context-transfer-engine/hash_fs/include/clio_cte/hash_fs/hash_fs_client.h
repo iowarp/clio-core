@@ -20,6 +20,7 @@
 #include "clio_cte/hash_fs/api.h"
 #include "clio_cte/hash_fs/posix_compat.h"
 #include <cerrno>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 #include <memory>
@@ -77,6 +78,18 @@ static constexpr int kCfsFdBase = 8192;
 static constexpr size_t kCfsBlkSize = 1024 * 1024;
 /** Synthetic device id -- same for every clio:: file. */
 static constexpr dev_t kClioStDev = static_cast<dev_t>(0xC110);
+
+class StatCache;    // fs_stat_cache.h
+class WriteBuffer;  // fs_write_buffer.h
+
+/** One inode as Getattr reported it. */
+struct StatItem {
+  clio::cte::fs::FsStat st;
+  clio::run::u64 id = 0;   ///< packed inode id
+  bool is_dir = false;
+  bool is_symlink = false;
+  bool has_xattr = true;   ///< false: it has no extended attributes
+};
 
 /**
  * Filesystem client — the single API every interceptor (POSIX, STDIO,
@@ -256,13 +269,15 @@ class Client : public clio::cte::core::Client,
   clio::run::Future<OpenTask> AsyncOpen(const std::string &path, clio::run::u32 flags,
                                   clio::run::u32 mode = 0644,
                                   clio::run::u64 lease_daemon = 0,
-                                  clio::run::u32 lease_ms = 0) {
+                                  clio::run::u32 lease_ms = 0,
+                                  clio::run::u64 watch_daemon = 0) {
     auto *ipc = CLIO_CPU_IPC;
     auto task = ipc->NewTask<OpenTask>(clio::run::CreateTaskId(), pool_id_,
                                        FsPathQuery(), path, flags,
                                        mode);
     task->lease_daemon_ = lease_daemon;
     task->lease_ms_ = lease_ms;
+    task->watch_daemon_ = watch_daemon;
     return ipc->Send(task);
   }
 
@@ -1003,6 +1018,15 @@ class Client : public clio::cte::core::Client,
     clio::cte::core::TagId tag = clio::cte::core::TagId::GetNull();
     /** Latest data loss of the file this descriptor reported (LossNote). */
     clio::run::u64 loss_seen = 0;
+    /** The home saw writers of the file on several nodes (at open). */
+    bool multi_writer = false;
+    /** Its writes go to the page owners at once, not to a buffer of this
+     *  node (shm_hashfs: a file that several nodes write). */
+    bool direct_writes = false;
+    /** This descriptor has written: the file's size is not kept (KeepSize). */
+    bool written = false;
+    /** DataMark::ForeignTo this process when it was opened. */
+    clio::run::u64 foreign = 0;
 
     /** @return the tag for a data task: the task then runs on this node's
      *  container and outlives the home that issued the handle; 0 = none */
@@ -1086,22 +1110,100 @@ class Client : public clio::cte::core::Client,
    *  by every descriptor that was open then, as Linux does; a write that failed
    *  for good is reported until the file is emptied (#1722). */
   int SyncFd(int fd) override;
+  /** close(2) of one descriptor: publish what this process buffered and
+   *  report writes known to be lost. Syncs nothing. */
+  int FlushFd(int fd) override;
 
  protected:
   /**
-   * Hand the file's home whatever this process buffered of the file. hash_fs
-   * buffers nothing; a module with a client-side data path overrides it.
+   * What a writer's close must report: a write of the file known to have
+   * failed.
+   * @param of the open file
+   * @param loss_seen the descriptor's OpenFile::loss_seen, updated
+   * @return 0 or a positive errno
+   */
+  int CloseLoss(const OpenFile &of, clio::run::u64 *loss_seen);
+
+  /**
+   * Whether this process holds writes of a file its home does not know of.
+   * @param id the file's packed id
+   */
+  virtual bool HasUnpublished(clio::run::u64 id) {
+    (void)id;
+    return false;
+  }
+
+  /** @return the files this process has open, each once (packed ids) */
+  std::vector<clio::run::u64> OpenFileIds();
+  /** @return whether the size of inode `id` may be kept in the StatCache:
+   *          no descriptor open in this process has written it */
+  bool KeepSize(clio::run::u64 id);
+
+  /** Reports a change this process made to the StatCache when it goes out of
+   *  scope, whatever the change returned. */
+  class ChangeNote {
+   public:
+    /** @param names whether the name itself changes, not just its inode */
+    ChangeNote(Client *c, std::string path, bool names);
+    ~ChangeNote();
+    /** @return the daemon to ask leases for with the change (0: none) */
+    clio::run::u64 LeaseDaemon() const;
+    /** Take the leases the change was granted (EncodeLeaseGrants). */
+    void SetGrants(const std::string &grants);
+    /** Take the file a create opened. */
+    void SetFile(const OpenTask &t);
+    /** The change made the name: nothing had it before. */
+    void SetNew() { new_ = true; }
+    ChangeNote(const ChangeNote &) = delete;
+    ChangeNote &operator=(const ChangeNote &) = delete;
+
+   private:
+    Client *c_;
+    std::string path_;
+    bool names_;
+    bool new_ = false;  ///< see SetNew
+    clio::run::u64 begun_own_ = 0, begun_ms_ = 0;  ///< StatCache::Begun
+    LeaseGrants grants_;
+    StatItem file_;  ///< id 0: none
+  };
+  /** The first write through a descriptor: report it to the StatCache.
+   *  @param of the caller's copy of the descriptor */
+  void NoteWrite(int fd, const OpenFile &of);
+  /** Report a change of an inode's attributes to the StatCache. */
+  void NoteInode(const clio::cte::core::TagId &tag);
+
+  /**
+   * Hand the file's home whatever this process buffered of the file: here,
+   * small writes of a mount. A module with a client-side data path overrides
+   * it.
    * @param of the open file
    * @return 0 or a positive errno
    */
-  virtual int PublishWrites(const OpenFile &of) {
-    (void)of;
-    return 0;
-  }
+  virtual int PublishWrites(const OpenFile &of) { return FlushHeld(of.tag); }
+
+  /**
+   * write(2) at an offset: small writes of a mount are held to be joined with
+   * the next ones (WriteBuffer), all others are one task each.
+   * @param of the open file
+   * @return bytes taken, or -1 with errno
+   */
+  FsSsize WriteOrHold(const OpenFile &of, clio::run::u64 off, const void *buf,
+                      size_t count);
+  /** Write bytes the WriteBuffer held. @return 0 or a positive errno */
+  int WriteHeld(clio::run::u64 id, clio::run::u64 handle, clio::run::u64 off,
+                const char *buf, size_t count);
+  /** Write what is held of a file. @return 0 or a positive errno, which every
+   *          later fsync and close of the file reports as well */
+  int FlushHeld(const clio::cte::core::TagId &tag);
+  /** Write what is held of any file. */
+  void FlushAllHeld();
+  /** StatPathInfo without regard to held writes. */
+  int StatPathOnce(const std::string &raw_path, clio::cte::fs::FsStat *out);
 
   /**
    * Record that acknowledged writes of a file failed for good: every fsync and
-   * close of it says so until it is emptied (#1722).
+   * close of it says so until it is emptied (#1722). EHOSTDOWN is reported
+   * once instead: the node may come back.
    * @param tag the file's tag
    * @param err the errno to report
    */
@@ -1287,11 +1389,52 @@ class Client : public clio::cte::core::Client,
   clio::cte::fs::FsSsize ReadResidentFd(int fd, void *buf, size_t count,
                                         clio::cte::fs::FsOff offset) override;
   /**
+   * This node's container of the pool and how many there are, asked of the
+   * runtime. A client process has no hostfile: its IpcManager::GetNodeId()
+   * and GetNumHosts() are both 0.
+   * @param self receives the id of this node's container
+   * @param count receives the number of containers
+   * @return false when the runtime did not say (both are then unchanged or
+   *         meaningless)
+   */
+  bool PoolShape(clio::run::u32 *self, clio::run::u32 *count);
+
+  /**
    * Kernel caching a mount may do: pages across opens while a file is
    * unchanged, and names for a second on a one-container volume (elsewhere
    * another node may remove them).
    */
   clio::cte::fs::FsCacheHints CacheHints() override;
+  /**
+   * Direct I/O for a file several nodes write at once. A buffered record that
+   * starts mid-page costs the mount two requests, and concurrent shared-file
+   * writers (IOR-hard) pay that on every record. Files used from one node
+   * stay buffered, so shared mmap keeps working there.
+   */
+  clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
+  /** Keep names and attributes in this process under leases (StatCache). */
+  void MountStarted(clio::cte::fs::DropPagesFn drop_pages) override;
+  /** Give the leases up. */
+  void MountStopped() override;
+
+  /** An inode's attributes as a task reports them (GetattrTask's fields of
+   *  the same names). */
+  struct NodeAttr {
+    bool is_dir = false, is_symlink = false, has_xattr = true;
+    clio::run::u64 ino = 0, size = 0, atime = 0, mtime = 0, ctime = 0;
+    clio::run::u32 uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu, mode = 0xFFFFFFFFu;
+    clio::run::u32 nlink = 1;
+  };
+  /**
+   * Turn a task's attributes into what a stat reports.
+   * @param a the attributes
+   * @param out receives the attributes, the id and the type
+   */
+  static void FillItem(const NodeAttr &a, StatItem *out);
+  /** Likewise, from a Getattr that found its inode. */
+  static void FillItem(const GetattrTask &t, StatItem *out);
+  /** @return the errno a task's return code stands for */
+  static int ErrnoOf(clio::run::u32 rc);
 
   /** fstat(2): fill *buf from the fd's chimod metadata. */
   template <typename StatT>
@@ -1343,6 +1486,11 @@ class Client : public clio::cte::core::Client,
   mutable std::mutex fd_mu_;
   std::unordered_map<int, OpenFile> fds_;
   int next_fd_ = kCfsFdBase;
+  /** Set by MountStarted only; a copy of a client has none. */
+  std::shared_ptr<StatCache> stat_cache_;
+  /** Small writes of a mount, set by MountStarted only: an intercepted
+   *  program may exit without closing its files. */
+  std::shared_ptr<WriteBuffer> held_;
 #endif
 };
 

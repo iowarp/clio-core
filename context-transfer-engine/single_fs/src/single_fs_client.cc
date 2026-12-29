@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include <clio_ctp/introspect/system_info.h>
 #include <clio_ctp/util/logging.h>
@@ -56,6 +58,13 @@ std::vector<std::string> Components(const std::string &path) {
     i = j;
   }
   return out;
+}
+
+/** @return the path without "." and "..", as the owner walks it */
+std::string CleanPath(const std::string &path) {
+  std::string walk;
+  for (const auto &c : Components(path)) walk += "/" + c;
+  return walk;
 }
 
 /** Set errno from an error code and return -1 (0 passes through). */
@@ -231,6 +240,23 @@ void Client::Release(u64 ino) {
   Go(t);
 }
 
+char *Client::AttachBulk(OpTask *t, char *mine, size_t n) {
+  constexpr size_t kInlineBytes = 4096;
+  if (n <= kInlineBytes) return nullptr;
+  auto *rt = CLIO_RUNTIME_MANAGER;
+  if (rt->IsRuntime()) {  // one address space: no copy at all
+    t->bulk_ = ctp::ipc::ShmPtr<>::FromRaw(mine);
+    t->bulk_n_ = n;
+    return mine;
+  }
+  auto *ipc = CLIO_CPU_IPC;
+  ctp::ipc::FullPtr<char> b = ipc->AllocateBuffer(n);
+  if (b.IsNull()) return nullptr;
+  t->bulk_ = b.shm_.template Cast<void>();
+  t->bulk_n_ = n;
+  return b.ptr_;
+}
+
 clio::run::i64 Client::Read(u64 ino, u64 off, size_t n, char *buf) {
   size_t done = 0;
   while (done < n) {
@@ -239,15 +265,30 @@ clio::run::i64 Client::Read(u64 ino, u64 off, size_t n, char *buf) {
     t->ino_ = ino;
     t->off_ = off + done;
     t->n_ = want;
+    const char *bulk = AttachBulk(t.get(), buf + done, want);
     auto f = Go(t);
     const int rc = static_cast<int>(f->GetReturnCode());
     if (rc != 0) return done > 0 ? static_cast<clio::run::i64>(done) : -rc;
-    const std::string got = f->data_.str();
-    std::memcpy(buf + done, got.data(), got.size());
-    done += got.size();
-    if (got.size() < want) break;  // end of file
+    const size_t got = std::min(static_cast<size_t>(f->result_), want);
+    if (bulk != nullptr) {
+      if (bulk != buf + done) std::memcpy(buf + done, bulk, got);
+    } else {
+      const std::string in = f->data_.str();
+      std::memcpy(buf + done, in.data(), std::min(got, in.size()));
+    }
+    done += got;
+    if (got < want) break;  // end of file
   }
   return static_cast<clio::run::i64>(done);
+}
+
+void Client::FillPayload(OpTask *t, const char *buf, size_t n) {
+  // A write's bytes are only read, through this pointer too.
+  if (char *bulk = AttachBulk(t, const_cast<char *>(buf), n)) {
+    if (bulk != buf) std::memcpy(bulk, buf, n);
+  } else {
+    t->data_ = clio::run::priv::string(CTP_MALLOC, std::string(buf, n));
+  }
 }
 
 clio::run::i64 Client::Write(u64 ino, u64 off, const char *buf, size_t n) {
@@ -257,7 +298,7 @@ clio::run::i64 Client::Write(u64 ino, u64 off, const char *buf, size_t n) {
     auto t = NewOp(SingleFsOp::kWrite);
     t->ino_ = ino;
     t->off_ = off + done;
-    t->data_ = clio::run::priv::string(CTP_MALLOC, std::string(buf + done, len));
+    FillPayload(t.get(), buf + done, len);
     auto f = Go(t);
     const int rc = static_cast<int>(f->GetReturnCode());
     if (rc != 0) return done > 0 ? static_cast<clio::run::i64>(done) : -rc;
@@ -273,7 +314,7 @@ clio::run::i64 Client::Append(u64 ino, const char *buf, size_t n) {
     const size_t len = std::min(n - done, kMaxIo);
     auto t = NewOp(SingleFsOp::kAppend);
     t->ino_ = ino;
-    t->data_ = clio::run::priv::string(CTP_MALLOC, std::string(buf + done, len));
+    FillPayload(t.get(), buf + done, len);
     auto f = Go(t);
     const int rc = static_cast<int>(f->GetReturnCode());
     if (rc != 0) return done > 0 ? static_cast<clio::run::i64>(done) : -rc;
@@ -362,18 +403,15 @@ void Client::ToStat(const OpAttr &a, clio::cte::fs::FsStat *out) const {
 }
 
 int Client::Resolve(const std::string &path, u64 *ino, OpAttr *attr) {
-  u64 cur = kOpRootIno;
-  OpAttr a;
-  int rc = GetAttr(cur, &a);
+  // The owner walks the whole path in one call: a call per component made
+  // every operation cost more the deeper its path was.
+  auto t = NewOp(SingleFsOp::kResolve);
+  t->name_ = clio::run::priv::string(CTP_MALLOC, CleanPath(path));
+  auto f = Go(t);
+  const int rc = static_cast<int>(f->GetReturnCode());
   if (rc != 0) return rc;
-  for (const auto &c : Components(path)) {
-    rc = Lookup(cur, c, &a);
-    if (rc != 0) return rc;
-    Forget(a.ino, 1);  // a path walk holds no kernel reference
-    cur = a.ino;
-  }
-  if (ino != nullptr) *ino = cur;
-  if (attr != nullptr) *attr = a;
+  if (ino != nullptr) *ino = f->attr_.ino;
+  if (attr != nullptr) *attr = f->attr_;
   return 0;
 }
 
@@ -402,38 +440,84 @@ bool Client::GetFile(int fd, OpenFile *out) {
   return true;
 }
 
+clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
+  clio::cte::fs::FsOpenHints h;
+  bool shared = false;
+  {
+    std::lock_guard<std::mutex> g(fds_mu_);
+    const auto me = fds_.find(fd);
+    if (me == fds_.end()) return h;
+    h.file_id = me->second.ino;
+    h.foreign = me->second.foreign;
+    if ((me->second.flags & O_ACCMODE) == O_RDONLY) return h;
+    for (const auto &kv : fds_) {
+      shared = kv.first != fd && kv.second.ino == me->second.ino &&
+               (kv.second.flags & O_ACCMODE) != O_RDONLY;
+      if (shared) break;
+    }
+  }
+  h.direct_io = shared && clio::cte::fs::ProcessInParallelJob(pid);
+  return h;
+}
+
+void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
+  if (watching_.exchange(true)) return;
+  watcher_ = std::thread(
+      [this, drop = std::move(drop_pages)] { WatchLoop(drop); });
+}
+
+void Client::MountStopped() {
+  if (watching_.exchange(false) && watcher_.joinable()) watcher_.join();
+}
+
+void Client::WatchLoop(const clio::cte::fs::DropPagesFn &drop_pages) {
+  constexpr u64 kWaitMs = 500;
+  constexpr auto kRetry = std::chrono::milliseconds(100);
+  u64 last = 0;
+  bool missed = false;
+  while (watching_.load()) {
+    auto t = NewOp(SingleFsOp::kWatch);
+    t->off_ = last;
+    t->n_ = kWaitMs;
+    auto o = Go(t);
+    if (o->GetReturnCode() != 0) {
+      missed = true;  // the runtime is away; look again when it is back
+      std::this_thread::sleep_for(kRetry);
+      continue;
+    }
+    if (missed && last == 0) drop_pages(0);
+    missed = false;
+    last = static_cast<u64>(o->result_);
+    const std::string ids = o->data_.str();
+    for (size_t p = 0; p + sizeof(u64) <= ids.size(); p += sizeof(u64)) {
+      u64 ino = 0;
+      std::memcpy(&ino, ids.data() + p, sizeof(ino));
+      drop_pages(ino);
+    }
+  }
+}
+
 bool Client::IsFdTracked(int fd) {
   std::lock_guard<std::mutex> g(fds_mu_);
   return fds_.count(fd) != 0;
 }
 
 int Client::OpenFd(const std::string &path, int flags, int mode) {
-  u64 parent = 0;
-  std::string name;
-  int rc = ResolveParent(path, &parent, &name);
-  if (rc != 0) return Fail(rc);
-  OpAttr a;
-  if (flags & O_CREAT) {
-    bool created = false;
-    rc = CreateNode(parent, name, kOpTypeFile, static_cast<u32>(mode) & 07777,
-                    Uid(), Gid(),
-                    std::string(), (flags & O_EXCL) != 0, &a, &created);
-    // Without O_EXCL an existing file is opened, not an error.
-    if (rc == EEXIST && !(flags & O_EXCL)) rc = Lookup(parent, name, &a);
-  } else {
-    rc = Lookup(parent, name, &a);
-  }
-  if (rc != 0) return Fail(rc);
-  Forget(a.ino, 1);  // the descriptor holds an open handle instead
-  auto t = NewOp(SingleFsOp::kOpen);
-  t->ino_ = a.ino;
+  const std::string walk = CleanPath(path);
+  if (walk.empty()) return Fail(EINVAL);
+  auto t = NewOp(SingleFsOp::kOpenPath);
+  t->name_ = clio::run::priv::string(CTP_MALLOC, walk);
   t->flags_ = static_cast<u32>(flags);
+  t->mode_ = static_cast<u32>(mode) & 07777;
+  t->uid_ = Uid();
+  t->gid_ = Gid();
   auto o = Go(t);
-  rc = static_cast<int>(o->GetReturnCode());
+  const int rc = static_cast<int>(o->GetReturnCode());
   if (rc != 0) return Fail(rc);
   const int fd = next_fd_.fetch_add(1);
   std::lock_guard<std::mutex> g(fds_mu_);
-  fds_[fd] = OpenFile{a.ino, 0, flags, o->lost_seen_, o->mount_, 0};
+  fds_[fd] = OpenFile{o->attr_.ino, 0, flags, o->lost_seen_, o->mount_, 0,
+                      o->foreign_};
   return fd;
 }
 
@@ -535,10 +619,11 @@ int Client::CloseFd(int fd) {
     fds_.erase(it);
   }
   // Only a writer's close reports its data's errors.
-  const int rc = (f.flags & O_ACCMODE) == O_RDONLY
-                     ? 0 : Settle(SingleFsOp::kFlush, f.ino, &f);
+  if ((f.flags & O_ACCMODE) != O_RDONLY) {
+    return Fail(Settle(SingleFsOp::kRelease, f.ino, &f));
+  }
   Release(f.ino);
-  return Fail(rc);
+  return 0;
 }
 
 int Client::SyncFd(int fd) {
@@ -555,6 +640,15 @@ int Client::SyncFd(int fd) {
     it->second.mount = f.mount;
   }
   return Fail(rc);
+}
+
+int Client::FlushFd(int fd) {
+  OpenFile f;
+  if (!GetFile(fd, &f)) return -1;
+  if ((f.flags & O_ACCMODE) == O_RDONLY) return 0;
+  // f is a copy: programs ignore close's result, so an fsync through a
+  // duplicate of the descriptor must still report the loss.
+  return Fail(Settle(SingleFsOp::kFlush, f.ino, &f));
 }
 
 int Client::FtruncateFd(int fd, clio::cte::fs::FsOff length) {
@@ -760,10 +854,14 @@ int Client::UtimensPath(const std::string &path, int64_t atime_ns,
 
 int Client::GetxattrPath(const std::string &path, const std::string &name,
                          std::string *value) {
-  u64 ino = 0;
-  const int rc = Resolve(path, &ino, nullptr);
-  if (rc != 0) return Fail(rc);
-  return Fail(GetXattr(ino, name, value));
+  // One call: the kernel asks for security.capability before every write.
+  auto t = NewOp(SingleFsOp::kGetXattr);
+  t->name_ = clio::run::priv::string(CTP_MALLOC, name);
+  t->name2_ = clio::run::priv::string(CTP_MALLOC, CleanPath(path));
+  auto f = Go(t);
+  const int rc = static_cast<int>(f->GetReturnCode());
+  if (rc == 0) *value = f->data_.str();
+  return Fail(rc);
 }
 
 int Client::SetxattrPath(const std::string &path, const std::string &name,

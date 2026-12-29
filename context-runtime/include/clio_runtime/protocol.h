@@ -60,7 +60,7 @@ namespace clio::run {
  * nodes that both serve refuse each other's messages and their clients' file
  * operations (hash_fs), and a client does not attach (see PeerProtocols).
  */
-inline constexpr u32 kProtocolVersion = 2;
+inline constexpr u32 kProtocolVersion = 4;
 
 /** The other half of a message's first word: "CLIO". A build from before the
  *  number reads the word as a list's length, finds it larger than the message

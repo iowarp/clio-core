@@ -477,13 +477,28 @@ inline void View::PrefaultData() {
   u64 budget = std::string(env) == "0"
                    ? ~0ull
                    : static_cast<u64>(ctp::ConfigParse::ParseSize(env));
+  MapExtents(budget);
+}
+
+inline void View::StartPrefault() {
+  if (!Ready() || root_->data_mode_ == 0 || prefault_.joinable()) return;
+  prefault_stop_.store(false);
+  prefault_ = std::thread([this] { MapExtents(~0ull); });
+}
+
+inline void View::MapExtents(u64 budget) {
   // One BulkFault (MADV_POPULATE_WRITE: maps, never alters contents) per
-  // stretch of granules that is contiguous in the device.
+  // stretch of granules that is contiguous in the device, in pieces so that
+  // Detach never waits long.
+  constexpr u64 kPiece = 64ull << 20;
   const u64 n = root_->granules_;
   u64 g = 0;
-  while (g < n && budget > 0) {
+  while (g < n && budget > 0 && !prefault_stop_.load()) {
     u64 e = g + 1;
-    while (e < n && !((brk_bits_[e / 64] >> (e % 64)) & 1ull)) ++e;
+    while (e < n && (e - g) * kGranule < kPiece &&
+           !((brk_bits_[e / 64] >> (e % 64)) & 1ull)) {
+      ++e;
+    }
     const u64 bytes = std::min((e - g) * kGranule, budget);
     ctp::SystemInfo::BulkFault(GranPtr(static_cast<u32>(g)),
                                static_cast<size_t>(bytes));
@@ -525,6 +540,10 @@ inline void View::NoteMapped() {
 inline void View::Detach() {
   if (!mapped_) {
     return;
+  }
+  if (prefault_.joinable()) {
+    prefault_stop_.store(true);
+    prefault_.join();
   }
   if (root_ != nullptr) {
     std::lock_guard<std::mutex> g(detail::MappedMu());
@@ -580,6 +599,19 @@ inline void View::DropUnpendingLocked(BlobEntry *e) {
   // reclaims it once the pin drops.
   e->flags_ &= ~(kComplete | kSizeKnown);
   e->size_ = 0;
+}
+
+inline void View::NoteAccess(BlobEntry *e) {
+  const u64 now = NowNs();
+  u64 last = e->last_access_ns_.load(std::memory_order_relaxed);
+  if (e->hits_.load(std::memory_order_relaxed) != 0 &&
+      now < last + kOneAccessNs) {
+    return;
+  }
+  if (e->last_access_ns_.compare_exchange_strong(last, now,
+                                                 std::memory_order_relaxed)) {
+    e->hits_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 inline double View::Frecency(const BlobEntry *e, u64 now) const {
@@ -1171,8 +1203,7 @@ inline Status View::TryPut(u32 tag_major, u32 tag_minor, const char *name,
     // journal's jwbegin_ to know whether it happened.
     e->wbegin_.fetch_add(1, std::memory_order_acq_rel);
     detail::CrashPointHit(detail::kCpPutCommitted);
-    e->hits_.fetch_add(1, std::memory_order_relaxed);
-    e->last_access_ns_.store(NowNs(), std::memory_order_relaxed);
+    NoteAccess(e);
     dst_e = e;
     // Still under the lock: from here a crash is a write in copy.
     me->jtail_.store(me->tail_.load(std::memory_order_relaxed),
@@ -1246,8 +1277,7 @@ inline Status View::TryGet(u32 tag_major, u32 tag_minor, const char *name,
             if (me != nullptr) {
               me->op_.store(kJCopyOut, std::memory_order_release);
             }
-            e->hits_.fetch_add(1, std::memory_order_relaxed);
-            e->last_access_ns_.store(NowNs(), std::memory_order_relaxed);
+            NoteAccess(e);
             src = e;
           }
         }
@@ -1668,8 +1698,7 @@ inline bool View::Fill(u32 tag_major, u32 tag_minor, const char *name,
   e->flags_ |= kComplete;
   e->valid_lo_ = 0;
   e->valid_hi_ = size;
-  e->hits_.fetch_add(1, std::memory_order_relaxed);
-  e->last_access_ns_.store(NowNs(), std::memory_order_relaxed);
+  NoteAccess(e);
   root_->stats_.fills_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }

@@ -48,7 +48,15 @@ namespace hfs = clio::cte::hash_fs;
 
 bool Client::Create(const std::string &pool_name) {
   if (!hfs::Client::Create(pool_name)) return false;
-  if (!dp_.Bind(this)) {
+  clio::run::u32 self = 0;
+  clio::run::u32 count = 0;
+  if (!PoolShape(&self, &count)) {
+    // Without it a page's home is unknown, and reads could miss its writes.
+    HLOG(kError, "shm_hashfs: pool '{}' did not say how many nodes it spans",
+         pool_name);
+    return false;
+  }
+  if (!dp_.Bind(this, self, count)) {
     HLOG(kWarning,
          "shm_hashfs: pool '{}' has no shm cache segment on this node; file "
          "data takes the hash_fs task path",
@@ -68,8 +76,9 @@ FsSsize Client::WriteAt(const OpenFile &of, u64 id, const void *buf,
                         size_t count, u64 off) {
   u64 n = 0;
   UnsyncedNote(of.tag);  // before the bytes can reach a node that dies
-  const int rc =
-      dp_.Write(id, off, static_cast<const char *>(buf), count, &n);
+  const char *src = static_cast<const char *>(buf);
+  const int rc = of.direct_writes ? dp_.WriteDirect(id, off, src, count, &n)
+                                  : dp_.Write(id, off, src, count, &n);
   if (rc != 0) {
     errno = rc;
     return -1;
@@ -154,6 +163,7 @@ FsSsize Client::WriteFd(int fd, const void *buf, size_t count) {
       return -1;
     }
   }
+  NoteWrite(fd, of);
   const FsSsize n = WriteAt(of, id, buf, count, off);
   if (n > 0) RaiseKnownSize(fd, off + static_cast<u64>(n));
   if (n > 0) {
@@ -179,6 +189,7 @@ FsSsize Client::PwriteFd(int fd, const void *buf, size_t count,
   const int k = IdOf(fd, &of, &id);
   if (k < 0) return -1;
   if (k == 0) return hfs::Client::PwriteFd(fd, buf, count, offset);
+  NoteWrite(fd, of);
   const FsSsize n = WriteAt(of, id, buf, count, static_cast<u64>(offset));
   if (n > 0) RaiseKnownSize(fd, static_cast<u64>(offset) + static_cast<u64>(n));
   return n;
@@ -249,6 +260,20 @@ int Client::StatPathInfo(const std::string &path,
   return 0;
 }
 
+void Client::MountStarted(clio::cte::fs::DropPagesFn drop_pages) {
+  hfs::Client::MountStarted(std::move(drop_pages));
+  clio::cte::core::Client::PrefaultCaches();
+}
+
+clio::cte::fs::FsOpenHints Client::OpenHints(int fd, int pid) {
+  const clio::cte::fs::FsOpenHints h = hfs::Client::OpenHints(fd, pid);
+  if (!h.direct_io) return h;
+  std::lock_guard<std::mutex> g(fd_mu_);
+  auto it = fds_.find(fd);
+  if (it != fds_.end()) it->second.direct_writes = true;
+  return h;
+}
+
 int Client::OpenFd(const std::string &raw_path, int flags, int mode) {
   if ((flags & O_TRUNC) == 0) return hfs::Client::OpenFd(raw_path, flags, mode);
   const int fd = hfs::Client::OpenFd(raw_path, flags & ~O_TRUNC, mode);
@@ -281,6 +306,11 @@ int Client::PublishWrites(const OpenFile &of) {
   // Negative: the pages landed but the size was not recorded. It stays
   // pending and the next publish sends it again (#1690).
   const int rc = dp_.Publish(hfs::FsPack(of.tag));
+  if (rc != 0) {
+    HLOG(kWarning, "clio-fs: publishing the writes of tag {}.{} fails: {} "
+         "(rc {})", of.tag.major_, of.tag.minor_,
+         rc > 0 ? "a page did not land" : "the size was not recorded", rc);
+  }
   if (rc > 0) NoteLostWrites(of.tag, rc);  // the pages themselves
   return std::abs(rc);
 }

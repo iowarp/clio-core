@@ -127,6 +127,111 @@ void TestTcpBasic() {
   std::cout << "[Socket TCP Basic] Test passed!\n";
 }
 
+/**
+ * Clients that all have messages waiting are served in turn. One with a long
+ * queue used to be received to its end before the others' first message.
+ */
+void TestClientsTakeTurns() {
+  std::cout << "\n==== Testing Socket Clients Take Turns ====\n";
+  constexpr int kClients = 3, kEach = 10;
+  const std::string addr = "127.0.0.1";
+  SocketTransport server(TransportMode::kServer, addr, "tcp", 9130);
+  std::vector<std::unique_ptr<SocketTransport>> clients;
+  for (int c = 0; c < kClients; ++c) {
+    clients.push_back(std::make_unique<SocketTransport>(
+        TransportMode::kClient, addr, "tcp", 9130));
+    for (int i = 0; i < kEach; ++i) {
+      TestMeta m;
+      m.request_id = c;
+      m.operation = "turn";
+      m.send_bulks = 0;
+      if (clients.back()->Send(m) != 0) std::abort();
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  int got[kClients] = {0, 0, 0};
+  for (int n = 1; n <= kClients * kEach; ++n) {
+    TestMeta m;
+    auto info = RecvWithRetry(&server, m);
+    if (info.rc != 0) std::abort();
+    ++got[m.request_id];
+    const auto ends = std::minmax_element(got, got + kClients);
+    // Accepting the clients may take the first few calls.
+    if (*ends.second - *ends.first > 3) {
+      std::cerr << "one client was served " << *ends.second
+                << " times, another " << *ends.first << "\n";
+      std::abort();
+    }
+  }
+  std::cout << "[Socket Clients Take Turns] Test passed!\n";
+}
+
+/**
+ * A message whose length, metadata and payload arrive apart is received
+ * whole. The connection used to be dropped when the length came alone.
+ */
+void TestFrameInPieces() {
+  std::cout << "\n==== Testing Socket Frame In Pieces ====\n";
+  const std::string addr = "127.0.0.1";
+  std::string payload(5000, 'p');
+
+  // Take the bytes of a real message off a plain socket.
+  sock::socket_t lfd = sock::Listen(addr, 9128, "tcp");
+  assert(lfd != sock::kInvalidSocket);
+  std::vector<char> frame;
+  {
+    SocketTransport client(TransportMode::kClient, addr, "tcp", 9128);
+    sock::socket_t in = sock::Accept(lfd);
+    assert(in != sock::kInvalidSocket);
+    TestMeta m;
+    m.request_id = 7;
+    m.operation = "pieces";
+    m.send.push_back(client.Expose(ctp::ipc::FullPtr<char>(payload.data()),
+                                   payload.size(), BULK_XFER));
+    m.send_bulks = 1;
+    assert(client.Send(m) == 0);
+    uint32_t net_len = 0;
+    assert(sock::RecvExact(in, reinterpret_cast<char *>(&net_len), 4) == 0);
+    const size_t rest = sock::NetToHost32(net_len) + payload.size();
+    frame.resize(4 + rest);
+    std::memcpy(frame.data(), &net_len, 4);
+    assert(sock::RecvExact(in, frame.data() + 4, rest) == 0);
+    sock::Close(in);
+  }
+  sock::Close(lfd);
+
+  // Send them on in pieces: length, metadata, two halves of the payload.
+  SocketTransport server(TransportMode::kServer, addr, "tcp", 9129);
+  sock::socket_t out = sock::Connect(addr, 9129, "tcp");
+  assert(out != sock::kInvalidSocket);
+  std::thread sender([&] {
+    const size_t meta_end = frame.size() - payload.size();
+    const size_t cuts[] = {0, 4, meta_end, meta_end + 2500, frame.size()};
+    for (int i = 0; i < 4; ++i) {
+      sock::IoBuffer b;
+      b.base = frame.data() + cuts[i];
+      b.len = cuts[i + 1] - cuts[i];
+      assert(sock::SendV(out, &b, 1) == static_cast<ssize_t>(b.len));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+  // The new connection ends a wait at once.
+  assert(server.PollRecv(5000) > 0);
+  TestMeta got;
+  auto info = RecvWithRetry(&server, got);
+  sender.join();
+  assert(info.rc == 0);
+  assert(got.request_id == 7 && got.operation == "pieces");
+  assert(got.recv.size() == 1 && got.recv[0].size == payload.size());
+  assert(std::memcmp(got.recv[0].data.ptr_, payload.data(),
+                     payload.size()) == 0);
+  server.ClearRecvHandles(got);
+  assert(server.PollRecv(50) == 0);  // nothing to receive: waits
+  sock::Close(out);
+  assert(server.PollRecv(5000) > 0);  // the peer closed
+  std::cout << "[Socket Frame In Pieces] Test passed!\n";
+}
+
 void TestMultipleBulks() {
   std::cout << "\n==== Testing Socket Multiple Bulks ====\n";
 
@@ -811,6 +916,8 @@ void TestAbandonedSendDoesNotDesync() {
 
 int main() {
   TestTcpBasic();
+  TestFrameInPieces();
+  TestClientsTakeTurns();
   TestMultipleBulks();
 #ifndef _WIN32
   TestUnixDomain();

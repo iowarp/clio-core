@@ -370,6 +370,8 @@ void Config::EmitYaml(YAML::Emitter &emitter) const {
   }
   emitter << YAML::Key << "transaction_log_capacity"
           << YAML::Value << FormatSizeBytes(performance_.transaction_log_capacity_bytes_);
+  emitter << YAML::Key << "metadata_log_shards"
+          << YAML::Value << performance_.metadata_log_shards_;
   emitter << YAML::Key << "held_free_limit"
           << YAML::Value << FormatSizeBytes(performance_.held_free_limit_bytes_);
   emitter << YAML::Key << "fsync_mode" << YAML::Value
@@ -465,6 +467,11 @@ bool Config::ParsePerformanceConfig(const YAML::Node &node) {
   if (node["transaction_log_capacity"]) {
     std::string cap_str = node["transaction_log_capacity"].as<std::string>();
     ParseSizeString(cap_str, performance_.transaction_log_capacity_bytes_);
+  }
+
+  if (node["metadata_log_shards"]) {
+    performance_.metadata_log_shards_ =
+        node["metadata_log_shards"].as<clio::run::u32>();
   }
 
   if (node["held_free_limit"]) {

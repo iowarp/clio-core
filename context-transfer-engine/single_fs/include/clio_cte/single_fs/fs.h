@@ -66,6 +66,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <clio_cte/core/read_runs.h>
 #include <clio_cte/single_fs/mount_lock.h>
 #include <clio_cte/single_fs/ns_mutex.h>
 #include <clio_cte/single_fs/store.h>
@@ -86,9 +87,19 @@ struct Options {
   clio::run::PoolId core;            ///< the CTE core pool
   std::string name = "single_fs";          ///< the filesystem's tag prefix
   size_t cache_bytes = 256u << 20;   ///< memory budget of cached items
-  u32 flush_ms = 100;                ///< journal flush and sync period
-  u32 writeback_ms = 1000;           ///< item write-back period
+  u32 flush_ms = 100;                ///< least time between journal syncs
+  /** Least time between journal syncs while the only records are writes that
+   *  made files longer: what a kill may take of a stream not yet fsynced. */
+  u32 growth_ms = 1000;
+  u32 writeback_ms = 1000;           ///< least time between write-backs
+  /** Longest rest after a write-back that took long (RestAfter): as long as
+   *  Linux keeps dirty data. A power loss may take what was not fsynced since,
+   *  and a mount replays it. */
+  u32 writeback_rest_ms = 30000;
   u32 stats_s = 0;                   ///< log a stats line this often (0: off)
+  /** Pages to load ahead of many small reads that move through one file
+   *  together (0: off). They go into the shm write-through cache. */
+  u32 read_ahead_pages = 32;
   /** Convert a store with one data tag per file (kLayoutTagPerFile) at
    *  mount, or finish a conversion. No way back; off, the mount refuses. */
   bool convert_old = false;
@@ -142,12 +153,26 @@ class Fs {
 
   // ---- namespace (all return 0 or an errno) ----
 
+  /** What a read called with `cached` returns when it would have to wait: for
+   *  the namespace lock, or for a record that is not in memory. Nothing was
+   *  done then. Such a call never blocks, so a runtime worker may make it. */
+  static constexpr int kNotCached = -1;
+
   /** lookup: the child's attributes; counts a kernel reference. */
-  int Lookup(u64 parent, const std::string &name, Attr *out);
+  int Lookup(u64 parent, const std::string &name, Attr *out,
+             bool cached = false);
+  /**
+   * Walk a path from the root under one lock, counting no kernel reference.
+   * @param path components separated by '/', without "." and ".."
+   * @param out receives the attributes of what the path names
+   * @param cached see kNotCached
+   * @return 0, an errno, or kNotCached
+   */
+  int Resolve(const std::string &path, Attr *out, bool cached = false);
   /** forget: drop `n` kernel references. */
   void Forget(u64 ino, u64 n);
   /** getattr. */
-  int GetAttr(u64 ino, Attr *out);
+  int GetAttr(u64 ino, Attr *out, bool cached = false);
   /**
    * Create a file, directory or symlink and its entry; counts a kernel
    * reference. @param created set when made (vs found, without excl)
@@ -184,7 +209,11 @@ class Fs {
                int flags) {
     return WithRoom([&] { return TrySetXattr(ino, name, value, flags); });
   }
-  int GetXattr(u64 ino, const std::string &name, std::string *value);
+  int GetXattr(u64 ino, const std::string &name, std::string *value,
+               bool cached = false);
+  /** GetXattr of what a path names (see Resolve), in one call. */
+  int GetXattrAt(const std::string &path, const std::string &name,
+                 std::string *value, bool cached = false);
   int ListXattr(u64 ino, std::string *names);
   int RemoveXattr(u64 ino, const std::string &name);
 
@@ -192,6 +221,19 @@ class Fs {
 
   /** open: counts a handle; O_TRUNC truncates. */
   int Open(u64 ino, int flags);
+  /**
+   * open(2) by path: finds the parent, creates or looks up the file, and
+   * counts a handle, but no lookup.
+   * @param path from the root, without "." and ".."
+   * @param flags open flags (O_CREAT, O_EXCL and O_TRUNC matter)
+   * @param mode permissions of a created file
+   * @param uid owner of a created file
+   * @param gid group of a created file
+   * @param out the file's attributes before any truncation
+   * @return 0 or an errno; on an error no handle is held
+   */
+  int OpenPath(const std::string &path, int flags, u32 mode, u32 uid, u32 gid,
+               Attr *out);
   /** release: drops a handle (frees an unlinked, unreferenced file). */
   void Release(u64 ino);
   /** read: bytes read (short at EOF), or -errno. */
@@ -319,6 +361,35 @@ class Fs {
 
   // ---- cache (fs_cache.cc); every *Locked runs under mu_ ----
   InodeEnt *InodeLocked(u64 ino, int *rc);
+  /**
+   * The child a directory's entry names.
+   * @param parent inode of the directory
+   * @param name the entry
+   * @param rc receives 0 or an errno
+   * @return the child, or null with *rc set
+   */
+  InodeEnt *FindLocked(u64 parent, const std::string &name, int *rc);
+  /** Resolve, under mu_; @return the inode, or null with *rc set. */
+  InodeEnt *ResolveLocked(const std::string &path, int *rc);
+  /**
+   * Run a read under mu_.
+   * @param cached only if that needs no waiting (kNotCached)
+   * @param fn the read; returns 0 or an errno
+   * @return what fn returned, or kNotCached
+   */
+  template <typename Fn>
+  int ReadLocked(bool cached, Fn &&fn) {
+    std::unique_lock<NsMutex> g(mu_, std::defer_lock);
+    if (!cached) {
+      g.lock();
+    } else if (!g.try_lock()) {
+      return kNotCached;
+    }
+    cached_only_ = cached;
+    const int rc = fn();
+    cached_only_ = false;
+    return rc;
+  }
   BlockEnt *BlockLocked(u64 dir, u64 block, int *rc);
   BlockEnt *BlockForLocked(u64 dir, const std::string &name, int *rc);
   void TouchLocked(InodeEnt *e);
@@ -349,8 +420,14 @@ class Fs {
   bool EvictableLocked(const InodeEnt &e) const;
 
   // ---- records (fs_apply.cc) ----
-  /** Assign a seq, apply, buffer for the journal. @return the seq */
-  int LogApplyLocked(Rec *r);
+  /**
+   * Assign a seq, apply, buffer for the journal.
+   * @param r the record; its seq is set
+   * @param growth a write made a file longer: the journal thread may leave
+   *        this one longer than other records
+   * @return 0 or an errno
+   */
+  int LogApplyLocked(Rec *r, bool growth = false);
   /** Apply a record to the cached items (live ops and replay alike). */
   int ApplyLocked(const Rec &r);
   /** In replay, ENOENT means "freed later in the log": skip that part. */
@@ -461,7 +538,7 @@ class Fs {
   int TakeMountLock();
   /** Mount, once the lock is held. @return 0 or an errno */
   int MountHeld();
-  /** The journal thread: flushes the buffered records every flush_ms. */
+  /** The journal thread: hands the buffered records over every flush_ms. */
   void JournalLoop();
   /** The write-back thread: stores changed items, evicts over the budget. */
   void WriteBackLoop();
@@ -498,6 +575,14 @@ class Fs {
    *  and 1 KiB for its share of a directory block and of the journal. Longer
    *  names are added by NameRoom. */
   static constexpr u64 kCreateRoom = 9 * 1024;
+  /**
+   * Count the free space again without writing anything back: the core holds
+   * all that was admitted but data being put and names not stored yet, which
+   * are taken off. Only while there is plenty; caller holds dmu_.
+   * @return false if a write-back has to come first: little space is left, or
+   *         much of what was admitted is names not stored yet
+   */
+  bool CountRoom();
   /** The two slots of a new directory's first block. */
   static constexpr u64 kDirRoom = 8 * 1024;
   /** @return bytes a name takes in both slots of a half-full block */
@@ -509,7 +594,11 @@ class Fs {
    * @return false if there is none left: return kNoRoom
    */
   bool AdmitLocked(u64 bytes) {
-    if (!store_.Admit(bytes)) return false;
+    names_admitted_.fetch_add(bytes);  // first: see CountRoom
+    if (!store_.Admit(bytes)) {
+      names_admitted_.fetch_sub(bytes);
+      return false;
+    }
     if (store_.RoomLow()) {
       sync_asked_ = true;
       stop_cv_.notify_all();
@@ -531,8 +620,22 @@ class Fs {
     rc = op();
     return rc == kNoRoom ? ENOSPC : rc;
   }
-  /** Make the buffered records durable as one chunk. Caller holds jmu_. */
-  int FlushJournal();
+  /**
+   * Store the buffered records as one chunk. Caller holds jmu_.
+   * @param flush also flush the drives, with every chunk handed over so far
+   * @return 0 or an errno
+   */
+  int FlushJournal(bool flush);
+  /** Flush the drives if a chunk was only handed over. Caller holds jmu_.
+   *  @return 0 or an errno */
+  int FlushHandedOver();
+  /**
+   * The journal is on the drives up to `seq`: queue the data of the files
+   * freed by then for deletion. Not before: a power loss would bring such a
+   * file back without its data. It can go even while write-back is stuck (a
+   * full tier is exactly when it is).
+   */
+  void NoteFlushed(u64 seq);
   /**
    * Take the buffered records for the next chunk. Caller holds jmu_ (until
    * CommitChunk returned) and mu_.
@@ -547,30 +650,59 @@ class Fs {
    * a long run of deletes never needs more than one piece of the core's
    * reserve at a time (#1686). Caller holds jmu_.
    * @param c the chunk TakeJournalLocked filled
+   * @param flush also flush the drives
    * @return 0 or an errno
    */
-  int CommitChunk(const Chunk &c);
+  int CommitChunk(const Chunk &c, bool flush);
   /**
-   * Put and sync one chunk, and queue the data its records freed.
+   * Put and sync one chunk.
    * @param c the chunk
    * @param frees whether a record in it frees something
+   * @param flush also flush the drives
    * @return 0 or an errno, having changed nothing in memory
    */
-  int CommitPiece(const Chunk &c, bool frees);
+  int CommitPiece(const Chunk &c, bool frees, bool flush);
   /**
    * Store every changed item, advance W and delete the chunks it covers.
    * Caller holds dmu_ and not jmu_, which is taken only while the items are
    * captured and the records up to them become durable.
+   *
+   * Three things must reach the drives in this order: the records, the items,
+   * the superblock. With `finish`, each gets its own flush. Without, only the
+   * records do; that flush covers the items the call before stored, so their
+   * superblock is written now, and the items of this call wait in stored_.
+   * @param finish end with W covering the items captured now
    * @return 0 or an errno (the items stay dirty, W does not move)
    */
-  int WriteBack();
-  int WriteBackHeld();  ///< WriteBack's work
+  int WriteBack(bool finish);
+  int WriteBackHeld(bool finish);  ///< WriteBack's work
+  struct Round;  ///< what one write-back stores
+  /**
+   * Fill a round. Caller holds dmu_, jmu_ and mu_, and stored_ is still set.
+   * @param r the round
+   * @param have_chunk whether records were taken along with it
+   * @param chunk those records
+   */
+  void CaptureLocked(Round *r, bool have_chunk, const Chunk &chunk);
+  /** Put a round's items into their slots. @return 0 or an errno */
+  int StoreItems(Round *r);
+  /**
+   * Move W past a round whose items are on the drives.
+   * @param r the round
+   * @param flush whether the superblock must be on the drives on return
+   * @return 0 or an errno, having changed nothing in memory
+   */
+  int FinishRound(const Round &r, bool flush);
   /**
    * Make a superblock durable: committed_ with `change` applied, the next
    * generation, in the other slot. Takes smu_.
+   * @param change edits the superblock
+   * @param flush false: it need not survive a power loss yet; the one before
+   *        it then stays usable until it does
+   * @return 0 or an errno
    */
   template <typename F>
-  int CommitSuper(F change);
+  int CommitSuper(F change, bool flush = true);
   /**
    * CommitSuper with another layout and nothing else changed.
    * @param layout kLayout*
@@ -717,6 +849,8 @@ class Fs {
   std::string jbuf_;          ///< records not yet in a chunk
   u64 jbuf_first_ = 0;        ///< seq of jbuf_'s first record (0: empty)
   u64 jbuf_last_ = 0;
+  /** jbuf_ holds more than writes that made files longer (JournalLoop). */
+  bool jbuf_other_ = false;
   u64 next_chunk_ = 0;
   std::vector<std::pair<u64, u64>> chunks_;  ///< (chunk no, last seq) on core
   u64 written_back_ = 0;      ///< W
@@ -748,8 +882,11 @@ class Fs {
   std::mutex room_mu_;               ///< one MakeRoom at a time; before dmu_
   std::atomic<bool> writing_back_{false};  ///< WriteBack runs
   std::atomic<u64> frees_seen_{0};   ///< deletes and shrinks so far
-  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() covered by the
-                                          ///< last write-back
+  std::atomic<u64> data_putting_{0};    ///< admitted data not in the core yet
+  std::atomic<u64> names_admitted_{0};  ///< admitted for namespace changes
+  std::atomic<u64> names_written_{0};   ///< names_admitted_ the core holds
+  std::atomic<u64> admitted_written_{0};  ///< Store::Admitted() whose items
+                                          ///< the core holds (WriteBack)
   u64 room_frees_ = 0;               ///< frees_seen_ at the last try (room_mu_)
   std::chrono::steady_clock::time_point room_time_;  ///< of the last try
   /** (ino, page) whose first put is in flight with kCtePutNewBlob: no other
@@ -760,6 +897,16 @@ class Fs {
    *  anywhere but where this mount put it (#1550). Kept apart from InodeEnt,
    *  which the cache may evict mid-write. */
   WrittenMap written_;
+  clio::cte::core::ReadRuns read_runs_;  ///< by inode
+  /**
+   * Have the cache below load the next pages of a file that many small reads
+   * move through together.
+   * @param ino the file
+   * @param off offset of the read about to run
+   * @param want its bytes
+   * @param size the file's size (not 0)
+   */
+  void ReadAhead(u64 ino, u64 off, size_t want, u64 size);
   /** Nobody else has this filesystem: written_ sees every put. */
   MountLock mount_lock_;
   std::atomic<u64> unwritten_reads_{0};
@@ -779,13 +926,18 @@ class Fs {
 
   // durability threads. Lock order: dmu_ -> jmu_ -> mu_ -> smu_.
   std::mutex dmu_;  ///< one write-back at a time
+  /** The items the last write-back stored but did not flush (dmu_), or null. */
+  std::shared_ptr<Round> stored_;
   /** One journal flush at a time, so chunks become durable in order. Not held
    *  while items are stored: an fsync needs only this one. */
   std::mutex jmu_;
   std::mutex stop_mu_;  ///< stop_cv_'s mutex
   std::condition_variable stop_cv_;  ///< end of a period, stop_, sync_asked_
   std::atomic<bool> sync_asked_{false};  ///< wants a write-back now
+  /** Records up to here survive the death of every process, */
   std::atomic<u64> durable_seq_{0};
+  /** and up to here a power loss too. What an fsync waits for. */
+  std::atomic<u64> flushed_seq_{0};
   std::atomic<bool> stop_{false};
   std::thread journal_thread_;
   std::thread writeback_thread_;
@@ -805,6 +957,8 @@ class Fs {
   /** Set while Mount replays the journal: applies probe the store for
    *  items a record creates (live creates mint fresh ids, so never do). */
   bool replaying_ = false;
+  /** Under mu_: a record not in memory is reported (kNotCached), not read. */
+  bool cached_only_ = false;
 
   // file data durability (one shared data tag)
   /** Data puts/deletes completed (bumped after each returns). */

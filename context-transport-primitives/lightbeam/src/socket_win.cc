@@ -51,6 +51,7 @@
 #include <afunix.h>
 
 #include <cstring>
+#include <vector>
 
 namespace ctp::lbm::sock {
 
@@ -232,7 +233,7 @@ int RecvExact(socket_t fd, char* buf, size_t len) {
       if (err == WSAEINTR) continue;
       if (err == WSAEWOULDBLOCK) {
         if (received == 0) return EAGAIN;
-        if (PollRead(fd, 1000) <= 0) return -1;
+        if (!AwaitRest(fd)) return -1;
         continue;
       }
       return -1;
@@ -264,17 +265,17 @@ bool PeerClosed(socket_t fd) {
 }
 
 int PollReadMulti(const socket_t* fds, int count, int timeout_ms) {
-  WSAPOLLFD pfds[128];
-  int n = count < 128 ? count : 128;
+  const int n = count;
+  std::vector<WSAPOLLFD> pfds(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) {
     pfds[i].fd = fds[i];
     pfds[i].events = POLLRDNORM;
     pfds[i].revents = 0;
   }
-  int rc = WSAPoll(pfds, n, timeout_ms);
+  int rc = WSAPoll(pfds.data(), n, timeout_ms);
   if (rc <= 0) return -1;
   for (int i = 0; i < n; ++i) {
-    if (pfds[i].revents & POLLRDNORM) {
+    if (pfds[i].revents != 0) {
       return i;
     }
   }

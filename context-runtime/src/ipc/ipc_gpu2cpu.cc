@@ -14,7 +14,10 @@
 #include "clio_runtime/evlat.h"
 #include <exception>
 #include <mutex>
+#include <thread>
 #include <csignal>
+#include <cstdlib>
+#include <ctime>
 #include "clio_runtime/ipc/ipc_gpu2cpu.h"
 #include "clio_runtime/gpu/gpu_device_ring.h"
 
@@ -360,6 +363,26 @@ void EvDumpOnSignal(int) {
 }
 #endif
 
+/**
+ * CLIO_EVLAT_PERIOD_S=N: print the channel report (totals so far) every N
+ * seconds. For a daemon, whose workers take SIGUSR1 as their wake-up and
+ * which a harness kills before the atexit report.
+ */
+void StartPeriodicReport() {
+  const char *e = std::getenv("CLIO_EVLAT_PERIOD_S");
+  const int period = e != nullptr ? std::atoi(e) : 0;
+  if (period <= 0) return;
+  std::thread([period] {
+    while (true) {
+      std::this_thread::sleep_for(std::chrono::seconds(period));
+      fprintf(stderr, "clio-evtime %lld\n",
+              static_cast<long long>(std::time(nullptr)));
+      EvChanReport();
+      fflush(stderr);
+    }
+  }).detach();
+}
+
 struct EvInit {
   EvInit() {
     g_prev_term = std::set_terminate(EvDumpOnTerminate);
@@ -369,6 +392,7 @@ struct EvInit {
 #endif
     if (std::getenv("CLIO_EVLAT") != nullptr) {
       CalibrateTsc();
+      StartPeriodicReport();
       std::atexit(EvChanReport);
       std::atexit(EvBusyReport);
     }

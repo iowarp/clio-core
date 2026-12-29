@@ -18,6 +18,7 @@
 #define CLIO_CTE_SINGLE_FS_SINGLE_FS_RUNTIME_H_
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/single_fs/change_log.h>
 #include <clio_cte/single_fs/fs.h>
 #include <clio_cte/single_fs/single_fs_client.h>
 #include <clio_cte/single_fs/single_fs_tasks.h>
@@ -133,6 +134,20 @@ class Runtime : public clio::run::Container {
  private:
   /** Run one operation on the filesystem (on an executor thread). */
   void Execute(OpTask *t);
+  /** Note a finished operation that changed a file's data (changes_). */
+  void NoteChange(const OpTask &t);
+  /** Wait until others changed files the asking mount may cache (kWatch). */
+  clio::run::TaskResume Watch(clio::run::shared_ptr<OpTask> &task);
+  /** Run a read, write or append. @return 0 or an errno */
+  int ExecuteIo(OpTask *t);
+  /**
+   * Run a read of the namespace: lookup, resolve, getattr, getxattr.
+   * @param t the operation
+   * @param cached answer only from memory, without ever waiting: for a call
+   *        on a worker, which must not block
+   * @return false if this is no such operation, or waiting is needed
+   */
+  bool ExecuteRead(OpTask *t, bool cached);
 
   Client client_;  ///< this pool's client (set by the generated Init)
   SingleFsConfig config_;
@@ -140,6 +155,7 @@ class Runtime : public clio::run::Container {
   clio::run::u64 mount_ = 0;
   std::unique_ptr<Fs> fs_;
   bool unmounted_ = false;  ///< Destroy unmounted fs_
+  ChangeLog changes_;       ///< who changed files' data
   Executor exec_;
 };
 

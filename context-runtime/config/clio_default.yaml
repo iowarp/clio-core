@@ -549,6 +549,8 @@ compose:
     #   grows -- and reserves -- at a time. The first unit is reserved when
     #   the tier is created, so on a RAM-backed filesystem (tmpfs) each
     #   file tier costs one unit of memory up front; use e.g. "64MB" there.
+    #   A file that keeps growing takes larger steps, up to 16 units and a
+    #   quarter of the free disk: each step pauses all writes to the file.
     # Bdev pool ids are <core major + device index>.<1 + node>, so two cores
     # on one runtime never share a device; give each device its own path.
     # Of a target that survives a restart (persistence_level other than
@@ -586,6 +588,11 @@ compose:
     performance:
       metadata_log_path: "${CLIO_STORAGE_ROOT}/cte_metadata_log"
       transaction_log_capacity: "32MB"
+      # Log files of each kind (blob, tag); 0 = one per worker. Each fsync
+      # flushes the drive once per file with new records, so fewer files make
+      # fsync cheaper under heavy writes, and more keep workers from sharing
+      # a file's lock. A store that already has more files keeps them.
+      # metadata_log_shards: 0
 
     # Data Placement Engine ------------------------------------------------
     dpe:
@@ -853,6 +860,11 @@ compose:
     # data were written since the last one started, so flushing keeps pace
     # with the writes and an fsync finds little left to do. 0 = off.
     flush_dirty_mb: 256
+    # Write around: a write of at least this many KiB to a blob this node owns
+    # and holds no copy of goes straight to the persistent core. Buffering a
+    # stream of whole 1 MiB pages costs memory copies and saves no device
+    # write; small writes are still buffered. 0 = off.
+    write_around_kb: 0
     # Write-back buffers a write on the node that makes it; a flush sends
     # each range of another node's blob to that blob's owner, landing it
     # through this pool there (the shm cache above, which then invalidates
@@ -1061,9 +1073,19 @@ compose:
   #   CLIO_FUSE_ATTR_TIMEOUT      seconds the kernel may reuse attributes
   #   CLIO_FUSE_ENTRY_TIMEOUT     seconds it may reuse a name lookup
   #   CLIO_FUSE_NEGATIVE_TIMEOUT  seconds it may reuse "no such file"
-  #   CLIO_FUSE_KEEP_PAGES        1: cached pages survive an open while size
-  #                               and mtime are unchanged; 0: they do not
+  #   CLIO_FUSE_KEEP_PAGES        1: cached pages survive from a file's close
+  #                               to its next open while no other client
+  #                               changed it; 0: they do not
+  #   CLIO_FUSE_AUTO_INVAL        1: the kernel drops a file's cached pages by
+  #                               itself when its mtime or size changes, which
+  #                               can lose a concurrent write to the same page
+  #                               (#1814); 0 (default): only the mount does,
+  #                               for changes other clients made
   #   CLIO_FUSE_WRITEBACK         1: the kernel writeback cache; 0: off
+  #   CLIO_FUSE_DIRECT_IO         1: every open bypasses the page cache; 0: none
+  #                               does. Unset: the filesystem decides per open
+  #                               (Filesystem::OpenHints; hash_fs: files that
+  #                               several nodes write at once).
   #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
   #                               Default 64. libfuse 3.12+ otherwise caps the
   #                               pool at 10. 0 = libfuse default.
@@ -1149,6 +1171,12 @@ compose:
     # tier down, as all data does without this setting.
     # data_score: -1.0
     # data_score_head_pages: 1
+    # 1 MiB pages to load ahead of many small reads that move through one file
+    # together (int, default -1: 32 in clio_cte_shm_hashfs, off in
+    # clio_cte_hash_fs; 0 = off). The pages are loaded into the shm
+    # write-through cache at their owners, so it does nothing useful without
+    # that cache in the chain.
+    # read_ahead_pages: -1
     # Stream pool holding every file's logical size and merging deferred
     # O_APPEND writes (see the clio_cte_stream entry). clio-fs assumes no
     # pool id: unset, the filesystem creates its own stream pool, named
@@ -1165,6 +1193,9 @@ compose:
   #                          builds (one data tag per file) at mount, or
   #                          finish a conversion. No way back; needs about
   #                          35 MiB free. false: such a store is refused
+  #   read_ahead_pages: 32   1 MiB pages to load ahead of many small reads that
+  #                          move through one file together, into the shm
+  #                          write-through cache below (0: off)
 
   # === Mounting a filesystem pool (clio_cte_fuse, #1518) ===
   # clio_cte_fuse mounts whichever filesystem pool is composed; it names no

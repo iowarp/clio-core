@@ -29,6 +29,7 @@ CLIO_PREFAULT=4GB clio-run start
   <li><code>0</code> means the whole mapping. Any other value is a size string such as <code>512MB</code> or <code>4GB</code>, clamped to the tier's size. Unset (the default) keeps incremental population.</li>
   <li>The runtime logs how much it pre-faulted and how long it took: look for <code>CLIO_PREFAULT=… pre-faulted … bytes</code> in its output.</li>
   <li>Population resumes past the pre-faulted prefix, so a partial prefault still works for a tier larger than it.</li>
+  <li>Without it, two helper threads per RAM tier fault it in ahead of the writes, 512 MiB by default, so a write only pays page faults when writing outruns them. <code>CLIO_POPULATE_AHEAD</code> (size string) sets how far ahead they stay; <code>0</code> turns them off. They are not used on a node with a GPU, whose tiers pin the memory they commit.</li>
 </ul>
 <div class="callout"><span class="callout-title">The cost</span><p>Whatever is pre-faulted is committed RAM at once. <code>CLIO_PREFAULT=0</code> on a 16 GB RAM tier commits 16 GB at startup, whether or not the job uses it. Size the RAM tier's <code>capacity_limit</code> to what the node can spare, or pre-fault a prefix instead of the whole tier.</p></div>
 

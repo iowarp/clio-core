@@ -19,6 +19,7 @@ long run is diagnosable from the result alone.
 import ctypes
 import mmap
 import os
+import random
 import struct
 import threading
 import time
@@ -430,3 +431,157 @@ def cycle_write(path, secs, size=655360, readers=4):
       os.waitpid(pid, 0)
   os.unlink(path)
   return {'loops': loops, 'bad': bad}
+
+
+def _spin_reader(path, size, secs):
+  """Fork a process that keeps reading a file through the page cache."""
+  pid = os.fork()
+  if pid == 0:
+    rc = 0
+    try:
+      fd = os.open(path, os.O_RDONLY)
+      t_end = time.monotonic() + secs
+      while time.monotonic() < t_end:
+        os.pread(fd, size, 0)
+    except BaseException:  # pylint: disable=broad-except
+      rc = 1
+    os._exit(rc)  # pylint: disable=protected-access
+  return pid
+
+
+def reread_own(path, secs, pages=16, readers=3):
+  """Overwrite whole pages through the page cache and read each one back,
+  while `readers` processes keep reading them. Meant to run while another
+  node writes other pages of the file (spin_pages).
+
+  @return {'writes', 'old': pages that came back with old bytes, 'stuck':
+           those still old 200 ms later}
+  """
+  fd = os.open(path, os.O_RDWR)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  old, stuck, gen = [], [], 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    page = gen % pages
+    want = gen.to_bytes(8, 'little') * (PAGE // 8)
+    os.pwrite(fd, want, page * PAGE)
+    got = os.pread(fd, PAGE, page * PAGE)
+    if got == want:
+      continue
+    old.append([gen, int.from_bytes(got[:8], 'little')])
+    time.sleep(0.2)
+    got = os.pread(fd, PAGE, page * PAGE)
+    if got != want:
+      stuck.append([gen, int.from_bytes(got[:8], 'little')])
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'old': old[:5], 'n_old': len(old), 'stuck': stuck,
+          'reader_errors': len(errs)}
+
+
+def spin_pages(path, first, count, secs):
+  """Keep overwriting pages [first, first + count). @return the writes made"""
+  fd = os.open(path, os.O_RDWR)
+  n = 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end:
+    os.pwrite(fd, bytes([n % 256]) * PAGE, (first + n % count) * PAGE)
+    n += 1
+  os.close(fd)
+  return n
+
+
+SLOT = 64  # bytes of one record in share_page: 64 to a page
+
+
+def _slot_bytes(who, gen):
+  return (who.to_bytes(4, 'little') + gen.to_bytes(4, 'little')) * (SLOT // 8)
+
+
+def share_page(path, who, n, secs, pages=2, readers=2, seed=0):
+  """Overwrite this node's records of a few pages it shares with n - 1 other
+  writers (every n-th record, so each page holds everybody's), reading each
+  back at once, while `readers` processes keep the pages in this node's cache.
+
+  @return {'writes', 'last': record -> its last write, 'n_old': reads that
+           missed the node's own completed write, 'stuck': those that still
+           did 200 ms later}
+  """
+  mine = list(range(who, pages * PAGE // SLOT, n))
+  rng = random.Random(seed * 1000 + who)
+  fd = os.open(path, os.O_RDWR)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  last, stuck, n_old, gen = {}, [], 0, 0
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    rec = rng.choice(mine)
+    want = _slot_bytes(who, gen)
+    os.pwrite(fd, want, rec * SLOT)
+    last[rec] = gen
+    if os.pread(fd, SLOT, rec * SLOT) == want:
+      continue
+    n_old += 1
+    time.sleep(0.2)
+    got = os.pread(fd, SLOT, rec * SLOT)
+    if got != want:
+      stuck.append([rec, gen, got[:8].hex()])
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'last': sorted(last.items()), 'n_old': n_old,
+          'stuck': stuck, 'reader_errors': len(errs)}
+
+
+def share_mapped(path, who, n, secs, pages, by_page=True, readers=2, seed=0):
+  """Store this node's records of a file through a shared mapping, msync each,
+  and read it back by pread and through the mapping, while n - 1 other nodes
+  do the same and `readers` processes keep the pages in this node's cache.
+
+  @param by_page this node has every n-th page to itself; False: every n-th
+                 record, so that nodes store into the same pages
+  @return as share_page
+  """
+  slots = PAGE // SLOT
+  mine = [r for r in range(pages * slots)
+          if (r // slots if by_page else r) % n == who]
+  rng = random.Random(seed * 1000 + who)
+  fd = os.open(path, os.O_RDWR)
+  mm = mmap.mmap(fd, pages * PAGE)
+  pids = [_spin_reader(path, pages * PAGE, secs) for _ in range(readers)]
+  last, stuck, n_old, gen = {}, [], 0, 0
+
+  def seen(at):
+    return os.pread(fd, SLOT, at), mm[at:at + SLOT]
+  t_end = time.monotonic() + secs
+  while time.monotonic() < t_end and len(stuck) < 5:
+    gen += 1
+    rec = rng.choice(mine)
+    at, want = rec * SLOT, _slot_bytes(who, gen)
+    mm[at:at + SLOT] = want
+    mm.flush(at // PAGE * PAGE, PAGE)
+    last[rec] = gen
+    if seen(at) == (want, want):
+      continue
+    n_old += 1
+    time.sleep(0.2)
+    got = seen(at)
+    if got != (want, want):
+      stuck.append([rec, gen, got[0][:8].hex(), got[1][:8].hex()])
+  mm.close()
+  os.close(fd)
+  errs = [pid for pid in pids if os.waitpid(pid, 0)[1] != 0]
+  return {'writes': gen, 'last': sorted(last.items()), 'n_old': n_old,
+          'stuck': stuck, 'reader_errors': len(errs)}
+
+
+def check_shared_page(path, last):
+  """Compare records with their last writes.
+
+  @param last [[who, record, gen], ...]
+  @return those that differ, as [who, record, gen, bytes found]
+  """
+  with open(path, 'rb') as f:
+    data = f.read()
+  return [[w, r, g, data[r * SLOT:r * SLOT + 8].hex()] for w, r, g in last
+          if data[r * SLOT:(r + 1) * SLOT] != _slot_bytes(w, g)]

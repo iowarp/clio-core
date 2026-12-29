@@ -39,6 +39,7 @@
  * must ignore) -- and the test creates three caches over them:
  *   566.0 write-through, 567.0 write-back (fallback on, no periodic flush),
  *   568.0 write-back with fallback_to_persistent: false,
+ *   571.0 write-back with write_around_kb 64,
  *   569.0 write-back with flush_fill_pct 50 over its own volatile core 595.0,
  *   570.0 write-back with flush_fill_pct 100 over its own volatile core 596.0
  *         (the fill-trigger tests: their flushes cannot disturb the others).
@@ -82,6 +83,8 @@ static const clio::run::PoolId kVolatilePool(540, 0);
 static const clio::run::PoolId kThruPool(566, 0);
 static const clio::run::PoolId kBackPool(567, 0);
 static const clio::run::PoolId kStrictPool(568, 0);
+/** Write-back cache that writes 64 KiB and more around, over kVolatilePool. */
+static const clio::run::PoolId kAroundPool(571, 0);
 /** Write-back cache with the fill trigger at kFillPct, over kFillVolPool. */
 static const clio::run::PoolId kFillPool(569, 0);
 /** Write-back cache with the fill trigger at 100%, over kWedgeVolPool. */
@@ -291,7 +294,9 @@ class PolicyCacheFixture {
       f.Wait();
       REQUIRE(f->GetReturnCode() == 0);
     }
-    for (int strict = 0; strict < 2; ++strict) {
+    for (int kind = 0; kind < 3; ++kind) {
+      const bool strict = kind == 1;
+      const bool around = kind == 2;
       clio::cte::core_persist_write_back::Client c;
       clio::cte::core_persist_write_back::WriteBackCacheConfig params;
       params.volatile_pool_ = kVolatilePool;
@@ -305,10 +310,12 @@ class PolicyCacheFixture {
       params.flush_period_ms_ = 0;
       params.flush_fill_pct_ = 0;
       params.flush_dirty_mb_ = 0;
-      params.fallback_to_persistent_ = strict == 0;
+      params.fallback_to_persistent_ = !strict;
+      params.write_around_kb_ = around ? 64 : 0;
       auto f = c.AsyncCreateCache(
-          clio::run::PoolQuery::Local(), strict ? "policy_strict" : "policy_back",
-          strict ? kStrictPool : kBackPool, params);
+          clio::run::PoolQuery::Local(),
+          around ? "policy_around" : strict ? "policy_strict" : "policy_back",
+          around ? kAroundPool : strict ? kStrictPool : kBackPool, params);
       f.Wait();
       REQUIRE(f->GetReturnCode() == 0);
     }
@@ -624,6 +631,67 @@ TEST_CASE("Write-back: a batch of partial writes is absorbed",
   REQUIRE(FlushCache(kBackPool) == 0);
   REQUIRE(Get(kPersistentPool, tag, "m0", 0, base.size()) == want0);
   REQUIRE(Get(kPersistentPool, tag, "m1", 0, want1.size()) == want1);
+}
+
+/**
+ * Put records of one tag as a batch.
+ * @param pool the pool to write to
+ * @param tag the tag
+ * @param recs blob name and bytes of each record, written from offset 0
+ * @return the batch's return code
+ */
+static clio::run::u32 PutBatch(
+    const clio::run::PoolId &pool, const TagId &tag,
+    const std::vector<std::pair<std::string, std::string>> &recs) {
+  std::string staged;
+  std::vector<clio::cte::core::MultiPutDesc> descs;
+  for (const auto &r : recs) {
+    descs.push_back({tag, r.first, 0, r.second.size(), staged.size()});
+    staged += r.second;
+  }
+  auto buf = CLIO_IPC->AllocateBuffer(staged.size());
+  REQUIRE(!buf.IsNull());
+  memcpy(buf.ptr_, staged.data(), staged.size());
+  clio::cte::core::Client c(pool);
+  auto f = c.AsyncMultiPutVectored(buf.shm_.template Cast<void>(),
+                                   staged.size(), descs);
+  f.Wait();
+  return f->GetReturnCode();
+}
+
+TEST_CASE("Write-back: large new writes go around the cache, in order",
+          "[cte][policy_cache][write_back][around]") {
+  auto *fx = Fixture();
+  const TagId tag = MakeTag("pc_wb_around");
+  const std::string big = Payload(128 * 1024, 'b');
+  const std::string big2 = Payload(128 * 1024, 'c');
+  const std::string small = Payload(4096, 's');
+  // Alone and as a batch: on persistent at once, no copy in the cache.
+  REQUIRE(Put(kAroundPool, tag, "a0", 0, big) == 0);
+  REQUIRE(PutBatch(kAroundPool, tag, {{"a1", big}, {"a2", big2}}) == 0);
+  for (const char *n : {"a0", "a1", "a2"}) {
+    REQUIRE(SizeOn(kVolatilePool, tag, n) == -1);
+    REQUIRE(SizeOn(kPersistentPool, tag, n) == (long long)big.size());
+  }
+  // A batch with a small record is buffered as before.
+  REQUIRE(PutBatch(kAroundPool, tag, {{"a3", big}, {"a4", small}}) == 0);
+  REQUIRE(SizeOn(kPersistentPool, tag, "a3") == -1);
+  REQUIRE(SizeOn(kPersistentPool, tag, "a4") == -1);
+  // A small write over a page that went around, then the whole page again:
+  // the cache holds the small one, so the page may not pass it.
+  REQUIRE(Put(kAroundPool, tag, "a0", 8192, small) == 0);
+  std::string want = big;
+  want.replace(8192, small.size(), small);
+  REQUIRE(Get(kAroundPool, tag, "a0", 0, want.size()) == want);
+  { std::ofstream f(fx->p_.flush_fail); }  // and it cannot be flushed now
+  REQUIRE(PutBatch(kAroundPool, tag, {{"a0", big2}}) == 0);
+  REQUIRE(Get(kAroundPool, tag, "a0", 0, big2.size()) == big2);
+  fs::remove(fx->p_.flush_fail);
+  REQUIRE(FlushCache(kAroundPool) == 0);
+  REQUIRE(Get(kAroundPool, tag, "a0", 0, big2.size()) == big2);
+  REQUIRE(Get(kPersistentPool, tag, "a0", 0, big2.size()) == big2);
+  REQUIRE(Get(kPersistentPool, tag, "a1", 0, big.size()) == big);
+  REQUIRE(Get(kPersistentPool, tag, "a4", 0, small.size()) == small);
 }
 
 /**

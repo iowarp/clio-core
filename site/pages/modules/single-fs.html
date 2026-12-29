@@ -142,6 +142,11 @@ read. Every FUSE request takes that mutex for a few microseconds; it tries
 the lock 64 times with CPU pauses between before it sleeps, since under many
 clients the wakeup of a sleeping waiter, not the work under the lock, was
 most of the wait.</p>
+<p>The <code>read_ahead_pages</code> compose key (default 32, 0 turns it off)
+is how many 1 MiB pages are loaded ahead of many small reads that move through
+one file together, as the ranks of an ior-hard read do. The pages go into the
+shared-memory write-through cache below the module, so the key does nothing
+useful without that cache in the chain.</p>
 
 <h2 id="cte">How it uses the CTE</h2>
 <p>Every call is synchronous and <code>PoolQuery::Local()</code> on the
@@ -191,10 +196,14 @@ used.</p>
   <li><strong>Apply.</strong> Each operation assigns the next seq, appends
   its record to the journal buffer, then applies it to the cached items.
   Nothing is visible that no record explains.</li>
-  <li><strong>Journal flush, every 100 ms.</strong> The buffer becomes one
+  <li><strong>Journal flush, every 100 ms</strong> (every 1 s while its only
+  records are writes that made files longer). The buffer becomes one
   chunk: <code>PutBlob</code> of <code>j&lt;chunk&gt;</code>, then
   <code>SyncTag</code> of the journal tag. Only then does the durable seq
-  advance. On failure the records go back to the front of the buffer and the
+  advance. The background flush uses <code>kSyncHandOver</code>: the chunk
+  survives the death of every process, but no drive is flushed. An fsync, a
+  truncate and write-back flush the drives too, which covers every chunk
+  before. On failure the records go back to the front of the buffer and the
   chunk number is reused.</li>
   <li><strong>Write-back, every 1 s or when over budget.</strong> Under the
   mutex, snapshot the dirty items and take the journal buffer, whose last
@@ -203,7 +212,12 @@ used.</p>
   write each item to its other slot; sync the meta tag; commit the
   superblock with W = S, the first live chunk, orphans and pending frees, to
   its other slot, and sync again. Only then delete the chunks whose records
-  are all at or below S.</li>
+  are all at or below S. The background rounds overlap, so each flushes the
+  drives once instead of three times: the flush of one round's chunk also
+  covers the items of the round before, whose superblock follows it. A
+  write-back somebody waits for (low space or memory, unmount) does all three.
+  Low space means less than about 4 GiB free: above that, the count of the free
+  space that is due each time a quarter of it was used takes no write-back, or a background round when many new names are not stored yet.</li>
   <li><strong>fsync.</strong> <code>SyncTag</code> of the data tag, unless a
   sync that started after the file's last write already succeeded (concurrent
   fsyncs share one sync); then report any sticky write error and wait until
@@ -256,7 +270,10 @@ writes back twice around draining the reaper, and sets <code>clean =
 <p>The guarantee after a kill of the runtime: the
 namespace comes back as an exact prefix of the operation sequence,
 containing every fsynced operation and whatever was flushed up to about
-100 ms before the kill. An operation acknowledged to a client but not yet
+100 ms before the kill (1 s for the size of a file that is only being
+written to). After a power loss it is the same kind of prefix, but
+only fsyncs and write-back count: up to about 30 seconds of changes that were
+not fsynced can be lost while the drive is busy. An operation acknowledged to a client but not yet
 flushed can be lost, never half-applied: rename and exchange are one record,
 and item writes cannot tear. File data that was not fsynced is not
 journaled: after a crash it may be partly present, or a size may cover
@@ -329,7 +346,8 @@ and attribute timeouts are 0 and the page cache is dropped on open.</p>
   <dt>flush_ms</dt>
   <dd>The journal flush period. Default 100.</dd>
   <dt>writeback_ms</dt>
-  <dd>The write-back period. Default 1000.</dd>
+  <dd>The write-back period. Default 1000. While it is slow, each is followed by
+  a rest 60 times as long as it took, at most 30 seconds; low memory or space starts one at once.</dd>
   <dt>stats_s</dt>
   <dd>Log a line of cache and free-pipeline counters this often (seconds).
   Default 0, off. <code>unwritten reads</code> counts the reads answered

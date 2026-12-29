@@ -84,6 +84,12 @@ class Client : public clio::cte::hash_fs::Client {
   int FtruncateFd(int fd, FsOff length) override;
   int TruncatePath(const std::string &path, FsOff length) override;
   int StatFdInfo(int fd, clio::cte::fs::FsStat *out) override;
+  /** As hash_fs; also marks a descriptor of a file that several nodes write,
+   *  whose writes then skip this node's buffer (DataPath::WriteDirect). */
+  clio::cte::fs::FsOpenHints OpenHints(int fd, int pid) override;
+  /** As hash_fs; also maps the cache's memory into the mount in the
+   *  background, so writes into it do not fault page by page. */
+  void MountStarted(clio::cte::fs::DropPagesFn drop_pages) override;
   /** stat(2) by path; a file this process has open shows its own writes. */
   int StatPathInfo(const std::string &path,
                    clio::cte::fs::FsStat *out) override;
@@ -91,6 +97,11 @@ class Client : public clio::cte::hash_fs::Client {
  protected:
   /** Land this process's pages of the file and record its size at the home. */
   int PublishWrites(const OpenFile &of) override;
+  bool HasUnpublished(u64 id) override {
+    u64 size = 0, mtime = 0;
+    dp_.Adjust(id, &size, &mtime);
+    return size != 0 || mtime != 0;
+  }
 
  private:
   /**

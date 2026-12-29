@@ -246,8 +246,8 @@ struct BlobEntry {
   std::atomic<u64> retired_;
   std::atomic<u64> write_gen_;     /**< bumped by every logged write */
   std::atomic<u64> inval_epoch_;   /**< bumped by every invalidation */
-  std::atomic<u64> hits_;          /**< frecency: access count */
-  std::atomic<u64> last_access_ns_;/**< frecency: last access */
+  std::atomic<u64> hits_;          /**< frecency: accesses (NoteAccess) */
+  std::atomic<u64> last_access_ns_;/**< frecency: last counted access */
   /** Seqlock over the buffer bytes: writers bump wbegin_ under the stripe
    *  lock before their memcpy and wend_ after it. A reader copies only when
    *  they are equal and re-checks wbegin_ afterwards (torn-read guard). */
@@ -597,6 +597,14 @@ class View {
 
   /** Unmap; the runtime also unlinks the segment when it owns it. */
   void Detach();
+
+  /**
+   * Map every leased extent's pages into this process on a thread of its own.
+   * The cache took that memory when it was created, so this commits none; it
+   * spares the first write or read of each page a fault. For a process that
+   * lives long (a mount). No-op when started before; Detach ends it.
+   */
+  void StartPrefault();
 
   /** True when attached/formatted and ready. */
   bool Ready() const {
@@ -1154,6 +1162,14 @@ class View {
   void SanitizeLocked(BlobEntry *e);
   /** Record this mapping in the process-wide set of mapped segments. */
   void NoteMapped();
+  /** Accesses to a blob within this time of a counted one are part of it. */
+  static constexpr u64 kOneAccessNs = 2ull * 1000 * 1000 * 1000;
+  /**
+   * Count an access to an entry for eviction. Accesses close together count
+   * once: a page read or written in pieces is used once, not many times, and
+   * must not outrank pages loaded ahead of the same stream.
+   */
+  void NoteAccess(BlobEntry *e);
   /** Frecency of an entry. */
   double Frecency(const BlobEntry *e, u64 now) const;
   /** Pointer into the segment. */
@@ -1197,6 +1213,10 @@ class View {
    *  process now ("0" = all of them, else a size budget), so first touches
    *  inside a measured run do not each take a fault. Contents unchanged. */
   void PrefaultData();
+  /** Map up to `budget` bytes of the extents, until prefault_stop_. */
+  void MapExtents(u64 budget);
+  std::thread prefault_;  ///< started by StartPrefault, joined by Detach
+  std::atomic<bool> prefault_stop_{false};
   /** Address of a granule's first byte in the RAM bdev. */
   char *GranPtr(u32 g) const { return data_base_ + gran_off_[g]; }
   /** Grow an entry by `add` granules (data_lock_ held); all or nothing. */

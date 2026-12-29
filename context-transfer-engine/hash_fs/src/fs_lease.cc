@@ -69,12 +69,12 @@ constexpr clio::run::u64 kSlowRevokeMs = 2000;
 
 namespace {
 /** Revokes queued, by [kind][owed][own] (CLIO_HASH_FS_STATS_S). */
-std::atomic<clio::run::u64> g_revoke_counts[5][2][2];
+std::atomic<clio::run::u64> g_revoke_counts[6][2][2];
 }  // namespace
 
 std::string RevokeCountsLine() {
   std::string line;
-  for (int k = 1; k < 5; ++k) {
+  for (int k = 1; k < 6; ++k) {
     for (int o = 0; o < 2; ++o) {
       for (int w = 0; w < 2; ++w) {
         const clio::run::u64 n = g_revoke_counts[k][o][w].exchange(0);
@@ -105,7 +105,7 @@ void Runtime::QueueRevokeLocked(clio::run::u64 daemon, clio::run::u32 kind,
   r.own_ = (cur != nullptr && d.pid_ != 0 && cur->task_id_.pid_ == d.pid_ &&
             cur->task_id_.node_id_ == d.node_) ? 1u : 0u;
   const clio::run::u64 seq = r.seq_;
-  if (kind < 5) {
+  if (kind < 6) {
     g_revoke_counts[kind][owe && cur != nullptr ? 1 : 0][r.own_ ? 1 : 0]
         .fetch_add(1, std::memory_order_relaxed);
   }
@@ -157,6 +157,72 @@ void Runtime::RevokeAttrLeases(clio::run::u64 id, bool owe) {
     }
   }
   attr_leases_.erase(it);  // revoked: the daemon leases it again to cache it
+}
+
+void Runtime::CheckPageWatch(clio::run::u64 id,
+                             const clio::cte::fs::DataMark &mark) {
+  if (!page_watch_live_.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> g(lease_mu_);
+  auto it = page_watch_.find(id);
+  if (it == page_watch_.end()) return;
+  const clio::run::u64 now = SteadyMs();
+  for (auto &[daemon, w] : it->second) {
+    const clio::run::u64 foreign = mark.ForeignTo(w.client_);
+    if (foreign <= w.seen_) continue;
+    w.seen_ = foreign;
+    if (w.until_ > now) {
+      QueueRevokeLocked(daemon, kRevokePagesOf, id, "", w.until_);
+    }
+  }
+}
+
+void Runtime::PrunePageWatchLocked(clio::run::u64 now) {
+  for (auto it = page_watch_.begin(); it != page_watch_.end();) {
+    for (auto w = it->second.begin(); w != it->second.end();) {
+      w = w->second.until_ <= now ? it->second.erase(w) : std::next(w);
+    }
+    it = it->second.empty() ? page_watch_.erase(it) : std::next(it);
+  }
+}
+
+clio::run::TaskResume Runtime::WatchPages(clio::run::u64 daemon,
+                                          clio::run::u64 client,
+                                          std::vector<clio::run::u64> ids,
+                                          clio::run::u64 seen) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    std::lock_guard<std::mutex> g(lease_mu_);
+    const clio::run::u64 now = SteadyMs();
+    if (seen == ~0ull) PrunePageWatchLocked(now);
+    daemons_[daemon].last_seen_ms_ = now;
+    for (clio::run::u64 id : ids) {
+      PageWatch &w = page_watch_[id][daemon];
+      // A lease that still runs keeps what its pages reflect: the file is
+      // open already, and an open keeps its pages. One that ran out proves
+      // nothing: 0 has the check below report any change by others.
+      if (w.until_ <= now) w.seen_ = seen == ~0ull ? 0 : seen;
+      w.client_ = client;
+      w.until_ = now + kMaxDaemonLeaseMs;
+    }
+    page_watch_live_.store(true, std::memory_order_release);
+  }
+  // A change made since the caller learned `seen`, or one this container was
+  // not told of. The stat also keeps it registered with the file's home,
+  // which sends it the changes made on other nodes.
+  for (clio::run::u64 id : ids) {
+    FsResp sr;
+    CLIO_CO_AWAIT(StatInode(id, sr));
+    if (sr.rc_ == 0) {
+      CheckPageWatch(id, sr.attr_.mark_);
+    } else if (sr.rc_ != ENOENT) {
+      // Nobody can say: a read must ask, and fail if it has to.
+      std::lock_guard<std::mutex> g(lease_mu_);
+      QueueRevokeLocked(daemon, kRevokePagesOf, id, "",
+                        SteadyMs() + kMaxDaemonLeaseMs, /*owe=*/false);
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
 }
 
 void Runtime::RevokeNameLeaseLocked(clio::run::u64 dir,
@@ -234,6 +300,13 @@ void Runtime::RevokeAllLeases() {
   const clio::run::u64 now = SteadyMs();
   // Each daemon's latest live lease: its kRevokeAll is owed until then.
   std::unordered_map<clio::run::u64, clio::run::u64> latest;
+  // The kLeasePages stay: their holders renew them at once, which checks the
+  // files against their homes.
+  for (const auto &[id, watchers] : page_watch_) {
+    for (const auto &[daemon, w] : watchers) {
+      if (w.until_ > now) latest[daemon] = std::max(latest[daemon], w.until_);
+    }
+  }
   for (auto *table : {&attr_leases_, &entry_leases_}) {
     for (const auto &[id, holders] : *table) {
       for (const auto &[daemon, until] : holders) {
@@ -355,6 +428,7 @@ void Runtime::DropDaemonLocked(clio::run::u64 daemon) {
     }
     d = d->second.empty() ? name_leases_.erase(d) : std::next(d);
   }
+  for (auto &[id, watchers] : page_watch_) watchers.erase(daemon);
   daemons_.erase(daemon);
 }
 
@@ -486,8 +560,21 @@ clio::run::TaskResume Runtime::Lease(clio::run::shared_ptr<LeaseTask> &task) {
   }
   std::vector<clio::run::u64> ids;
   if (!DecodeLeaseIds(task->ids_.str(), &ids) ||
-      (task->kind_ != kLeaseAttr && task->kind_ != kLeaseEntries)) {
+      (task->kind_ != kLeaseAttr && task->kind_ != kLeaseEntries &&
+       task->kind_ != kLeasePages)) {
     task->SetReturnCode(EINVAL);
+    CLIO_CO_RETURN;
+  }
+  if (task->kind_ == kLeasePages) {
+    if (task->op_ != kLeaseGrant) {  // they run out by themselves
+      task->SetReturnCode(EINVAL);
+      CLIO_CO_RETURN;
+    }
+    CLIO_CO_AWAIT(WatchPages(
+        task->daemon_,
+        clio::cte::fs::ClientOf(task->task_id_.pid_, task->task_id_.node_id_),
+        ids, ~0ull));
+    task->granted_ms_ = kMaxDaemonLeaseMs;
     CLIO_CO_RETURN;
   }
   {

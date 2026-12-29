@@ -2220,6 +2220,7 @@ class Client : public clio::run::ContainerClient {
    * @param known the failed writes of the tag the caller has reported
    *        (KnownFailures); null: the sync takes the record of a failure,
    *        and no other sync without `known` hears of it
+   * @param flags more sync flags (kSyncHandOver)
    * @return future for the SyncTagTask (rc kSyncNoSpaceRc / kSyncIoRc on
    *         failure; deferred_ = 1 when fsync_mode is "deferred")
    */
@@ -2227,11 +2228,13 @@ class Client : public clio::run::ContainerClient {
       const TagId &tag_id,
       const clio::run::PoolQuery &pool_query = clio::run::PoolQuery::Broadcast(),
       int min_persistence = -1,
-      const std::vector<clio::run::u64> *known = nullptr) {
+      const std::vector<clio::run::u64> *known = nullptr,
+      clio::run::u32 flags = 0) {
     auto *ipc_manager = CLIO_CPU_IPC;
     auto task = ipc_manager->NewTask<SyncTagTask>(
         clio::run::CreateTaskId(), pool_id_, pool_query, tag_id,
         min_persistence);
+    task->sync_flags_ |= flags;
     if (known != nullptr) {
       task->sync_flags_ |= kSyncKnowsFailures;
       task->known_failures_ = *known;
@@ -2292,7 +2295,26 @@ class Client : public clio::run::ContainerClient {
     view->SetOwner(static_cast<int>(keys.runtime_pid_));
     wtc::View *raw = view.get();
     views[name] = std::move(view);
+    if (PrefaultWanted()) raw->StartPrefault();
     return raw;
+  }
+
+  /** Whether caches this process maps are mapped ahead of use (guarded by
+   *  CacheViewMutex; set by PrefaultCaches). */
+  static bool &PrefaultWanted() {
+    static bool wanted = false;
+    return wanted;
+  }
+
+ public:
+  /**
+   * Map the memory of every cache this process uses, or comes to use, in the
+   * background (wtc::View::StartPrefault). For a process that serves a mount.
+   */
+  static void PrefaultCaches() {
+    std::lock_guard<std::mutex> lk(CacheViewMutex());
+    PrefaultWanted() = true;
+    for (auto &kv : CacheViews()) kv.second->StartPrefault();
   }
 #endif
 };

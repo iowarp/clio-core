@@ -84,10 +84,12 @@ class DataPath {
   /**
    * Bind to a hash_fs client whose pools are bound (Client::BindPools).
    * @param cfs the client (outlives this object)
+   * @param self this node's container (Client::PoolShape)
+   * @param count containers in the pool (Client::PoolShape)
    * @return true when its data client reached the shm cache segment; false
    *         means every page op takes the task path (still correct)
    */
-  bool Bind(hash_fs::Client *cfs);
+  bool Bind(hash_fs::Client *cfs, u32 self, u32 count);
 
   /**
    * Write bytes of a file into the cache segment, page by page.
@@ -109,6 +111,21 @@ class DataPath {
    * @return 0 or EIO
    */
   int Read(u64 id, u64 off, size_t size, char *dst);
+
+  /**
+   * Write through the hash_fs task: the bytes are at the page owners, and the
+   * home knows the size, when it returns. For a file that several nodes write.
+   * Its ranks share pages, and the one that is ahead of the others shares with
+   * nobody: buffered, it runs away from them (3-7x) and fills the segment they
+   * all need.
+   * @param id file
+   * @param off file offset
+   * @param data source bytes
+   * @param size byte count
+   * @param n receives the bytes written
+   * @return 0 or an errno
+   */
+  int WriteDirect(u64 id, u64 off, const char *data, size_t size, u64 *n);
 
   /**
    * Land the file's buffered pages at their owners, then raise its size and
@@ -223,6 +240,14 @@ class DataPath {
    */
   clio::run::PoolQuery CacheQuery(const clio::cte::core::TagId &tag,
                                   const std::string &page);
+  /**
+   * Where to read a page this process has no unlanded bytes of: its home's
+   * cache container, which sees every write acknowledged there.
+   * @param tag the file's tag
+   * @param page the page's blob name
+   */
+  clio::run::PoolQuery ReadQuery(const clio::cte::core::TagId &tag,
+                                 const std::string &page);
 
   hash_fs::Client *cfs_ = nullptr;
   u32 me_ = 0;      ///< this node

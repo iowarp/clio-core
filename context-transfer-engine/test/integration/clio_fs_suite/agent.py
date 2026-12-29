@@ -1430,9 +1430,25 @@ print(json.dumps({'bad': bad}))
     return coherence.grow_writers(path, writers, chunk, nchunks, seed,
                                   pattern, procs)
 
-  def op_hole_model(self, dirpath, procs, rounds, seed):
+  def op_hole_model(self, dirpath, procs, rounds, seed, **kw):
     import hole_model
-    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed)
+    return hole_model.run(dirpath, procs=procs, rounds=rounds, seed=seed, **kw)
+
+  def op_reread_own(self, path, secs, pages=16, readers=3):
+    return coherence.reread_own(path, secs, pages, readers)
+
+  def op_spin_pages(self, path, first, count, secs):
+    return coherence.spin_pages(path, first, count, secs)
+
+  def op_share_page(self, path, who, n, secs, seed=0):
+    return coherence.share_page(path, who, n, secs, seed=seed)
+
+  def op_share_mapped(self, path, who, n, secs, pages, by_page=True, seed=0):
+    return coherence.share_mapped(path, who, n, secs, pages, by_page,
+                                  seed=seed)
+
+  def op_check_shared_page(self, path, last):
+    return coherence.check_shared_page(path, last)
 
   def op_mmap_rw_fault(self, path, opt2=False):
     """xfstests mmap-rw-fault (generic/647, generic/729 with opt2)."""

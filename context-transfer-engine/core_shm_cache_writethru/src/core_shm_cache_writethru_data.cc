@@ -392,6 +392,33 @@ clio::run::TaskResume Runtime::FanoutInvalidateWrite(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::DropOthersCopies(std::vector<BlobKey> keys,
+                                                clio::run::u32 *rc) {
+  CLIO_TASK_BODY_BEGIN
+  if (CLIO_IPC->GetNumHosts() > 1) {
+    std::vector<BlobKey> held;
+    {
+      std::lock_guard<std::mutex> lk(sharers_mtx_);
+      for (BlobKey &k : keys) {
+        const std::string sk = SharerKey(k.major_, k.minor_, k.name_);
+        if (HomeOf(TagId(k.major_, k.minor_), k.name_) == container_id_ &&
+            (sharers_.count(sk) != 0 || unconfirmed_.count(sk) != 0)) {
+          held.push_back(std::move(k));
+        }
+      }
+    }
+    if (!held.empty()) {
+      bool told = true;
+      std::map<clio::run::u32, std::vector<BlobKey>> holders =
+          HomeApply(held, container_id_);
+      CLIO_CO_AWAIT(SendHomeDrops(std::move(holders), &told));
+      if (!told && *rc == 0) *rc = clio::cte::core::kSyncIoRc;
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 // ===========================================================================
 // Writes
 // ===========================================================================
@@ -441,7 +468,13 @@ clio::run::TaskResume Runtime::PutBlob(
         absorbed = st == wtc::Status::kOk;
       }
       if (absorbed) {
-        task->SetReturnCode(0);
+        clio::run::u32 rc = 0;
+        if (task->IsRemote() || task->pool_query_.IsDirectIdMode()) {
+          std::vector<BlobKey> keys{
+              BlobKey{task->tag_id_.major_, task->tag_id_.minor_, name}};
+          CLIO_CO_AWAIT(DropOthersCopies(std::move(keys), &rc));
+        }
+        task->SetReturnCode(rc);
         CLIO_CO_RETURN;
       }
     }
@@ -604,6 +637,9 @@ clio::run::TaskResume Runtime::MultiPutBlob(
     if (view_.Ready() && attached && PlainContext(task->context_)) {
       task->num_ok_ = 0;
       task->first_rc_ = 0;
+      const bool sent_here =
+          task->IsRemote() || task->pool_query_.IsDirectIdMode();
+      std::vector<BlobKey> absorbed;
       for (size_t i = 0; i < batch.size(); ++i) {
         const auto &d = batch.descs_[i];
         if (!batch.RecordValid(i) || d.blob_name_.size() > wtc::kMaxBlobName) {
@@ -630,13 +666,18 @@ clio::run::TaskResume Runtime::MultiPutBlob(
             }
             continue;
           }
-          st = wtc::Status::kOk;
-        }
-        if (st != wtc::Status::kOk) {
-          if (task->first_rc_ == 0) task->first_rc_ = 1;
-          continue;
+        } else if (sent_here) {
+          absorbed.push_back(
+              BlobKey{d.tag_id_.major_, d.tag_id_.minor_, d.blob_name_});
         }
         ++task->num_ok_;
+      }
+      if (!absorbed.empty()) {
+        clio::run::u32 rc = 0;
+        CLIO_CO_AWAIT(DropOthersCopies(std::move(absorbed), &rc));
+        if (rc != 0 && task->first_rc_ == 0) {
+          task->first_rc_ = static_cast<decltype(task->first_rc_)>(rc);
+        }
       }
       task->SetReturnCode(task->first_rc_ == 0 ? 0 : 1);
       CLIO_CO_RETURN;

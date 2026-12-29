@@ -10,6 +10,13 @@
  * they run on the executor while the task yields its worker.
  */
 
+#include <fcntl.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <unordered_map>
 #include <clio_cte/single_fs/single_fs_runtime.h>
 
 #include <cerrno>
@@ -125,6 +132,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   opt.writeback_ms = config_.writeback_ms_;
   opt.stats_s = config_.stats_s_;
   opt.convert_old = config_.convert_old_ != 0;
+  opt.read_ahead_pages = config_.read_ahead_pages_;
   mount_ = static_cast<clio::run::u64>(
       std::chrono::system_clock::now().time_since_epoch().count());
   fs_ = std::make_unique<Fs>(opt);
@@ -173,41 +181,206 @@ clio::run::TaskResume Runtime::Monitor(
   CLIO_TASK_BODY_END
 }
 
+namespace {
+
+/** Mean times of the steps of the operations that go to a thread, by kind;
+ *  logged every kEvery of a kind when CLIO_SINGLE_FS_OP_TIMES is set. */
+class OpTimes {
+ public:
+  using Clock = std::chrono::steady_clock;
+  /** @return whether times are kept in this process */
+  static bool On() {
+    static const bool on = std::getenv("CLIO_SINGLE_FS_OP_TIMES") != nullptr;
+    return on;
+  }
+  /**
+   * Count one operation.
+   * @param op its kind (SingleFsOp)
+   * @param t when it was submitted, started, done, and seen to be done
+   */
+  void Add(clio::run::u32 op, const Clock::time_point (&t)[4]) {
+    constexpr clio::run::u64 kEvery = 1000;
+    std::lock_guard<std::mutex> g(mu_);
+    Sum &s = sums_[op];
+    for (int k = 0; k < 3; ++k) {
+      s.ms[k] += std::chrono::duration<double, std::milli>(t[k + 1] - t[k])
+                     .count();
+    }
+    if (++s.n % kEvery != 0) return;
+    HLOG(kWarning, "single_fs op {} times: {} ops, to start {} ms, run {} ms, "
+         "to notice {} ms", op, s.n, s.ms[0] / kEvery, s.ms[1] / kEvery,
+         s.ms[2] / kEvery);
+    s.ms[0] = s.ms[1] = s.ms[2] = 0;
+  }
+
+ private:
+  struct Sum {
+    clio::run::u64 n = 0;
+    double ms[3] = {0, 0, 0};
+  };
+  std::mutex mu_;
+  std::unordered_map<clio::run::u32, Sum> sums_;
+};
+OpTimes g_op_times;
+
+}  // namespace
+
 clio::run::TaskResume Runtime::Op(clio::run::shared_ptr<OpTask> &task) {
   CLIO_TASK_BODY_BEGIN
   if (!fs_) {
     task->return_code_ = ENODEV;
     CLIO_CO_RETURN;
   }
+  if (static_cast<SingleFsOp>(task->op_) == SingleFsOp::kWatch) {
+    CLIO_CO_AWAIT(Watch(task));
+    CLIO_CO_RETURN;
+  }
+  // What is in memory is answered here: waking a thread for it costs many
+  // times the work.
+  if (ExecuteRead(task.get(), /*cached=*/true)) CLIO_CO_RETURN;
   auto done = std::make_shared<std::atomic<bool>>(false);
   OpTask *t = task.get();
-  exec_.Submit([this, t, done] {
+  auto at = std::make_shared<std::array<OpTimes::Clock::time_point, 3>>();
+  if (OpTimes::On()) (*at)[0] = OpTimes::Clock::now();
+  exec_.Submit([this, t, done, at] {
+    if (OpTimes::On()) (*at)[1] = OpTimes::Clock::now();
     Execute(t);
+    if (OpTimes::On()) (*at)[2] = OpTimes::Clock::now();
     done->store(true, std::memory_order_release);
   });
   while (!done->load(std::memory_order_acquire)) {
     CLIO_CO_AWAIT(clio::run::yield(kPollUs));
   }
+  if (OpTimes::On()) {
+    g_op_times.Add(t->op_, {(*at)[0], (*at)[1], (*at)[2],
+                            OpTimes::Clock::now()});
+  }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume Runtime::Watch(clio::run::shared_ptr<OpTask> &task) {
+  CLIO_TASK_BODY_BEGIN
+  constexpr clio::run::u64 kMaxWaitMs = 1000;
+  constexpr double kLookUs = 1000.0;
+  const auto end = std::chrono::steady_clock::now() +
+                   std::chrono::milliseconds(std::min(task->n_, kMaxWaitMs));
+  const clio::run::u64 client = clio::cte::fs::ClientOf(
+      task->task_id_.pid_, task->task_id_.node_id_);
+  std::vector<clio::run::u64> ids;
+  clio::run::u64 last = task->off_;
+  while (true) {
+    last = changes_.Collect(client, last, &ids);
+    if (!ids.empty() || std::chrono::steady_clock::now() >= end) break;
+    CLIO_CO_AWAIT(clio::run::yield(kLookUs));
+  }
+  task->result_ = static_cast<clio::run::i64>(last);
+  task->data_ = clio::run::priv::string(
+      CTP_MALLOC, std::string(reinterpret_cast<const char *>(ids.data()),
+                              ids.size() * sizeof(clio::run::u64)));
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
+void Runtime::NoteChange(const OpTask &t) {
+  bool data = false;
+  clio::run::u64 ino = t.ino_;
+  switch (static_cast<SingleFsOp>(t.op_)) {
+    case SingleFsOp::kWrite:
+    case SingleFsOp::kAppend:
+    case SingleFsOp::kAllocate:
+      data = true;
+      break;
+    case SingleFsOp::kSetAttr:
+      data = (t.flags_ & kOpSetSize) != 0;
+      break;
+    case SingleFsOp::kOpenPath:
+      data = (t.flags_ & O_TRUNC) != 0;
+      ino = t.attr_.ino;
+      break;
+    default:
+      break;
+  }
+  // A failed one may have changed part of it.
+  if (data && ino != 0) {
+    changes_.Note(ino, clio::cte::fs::ClientOf(t.task_id_.pid_,
+                                               t.task_id_.node_id_));
+  }
+}
+
+bool Runtime::ExecuteRead(OpTask *t, bool cached) {
+  Fs &fs = *fs_;
+  const std::string name = t->name_.str();
+  int rc = 0;
+  Attr a;
+  std::string value;
+  switch (static_cast<SingleFsOp>(t->op_)) {
+    case SingleFsOp::kLookup:
+      rc = fs.Lookup(t->parent_, name, &a, cached);
+      break;
+    case SingleFsOp::kResolve:
+      rc = fs.Resolve(name, &a, cached);
+      break;
+    case SingleFsOp::kGetAttr:
+      rc = fs.GetAttr(t->ino_, &a, cached);
+      break;
+    case SingleFsOp::kGetXattr:
+      rc = t->ino_ != 0
+               ? fs.GetXattr(t->ino_, name, &value, cached)
+               : fs.GetXattrAt(t->name2_.str(), name, &value, cached);
+      break;
+    default:
+      return false;
+  }
+  if (rc == Fs::kNotCached) return false;
+  if (static_cast<SingleFsOp>(t->op_) == SingleFsOp::kGetXattr) {
+    t->data_ = clio::run::priv::string(CTP_MALLOC, value);
+  } else if (rc == 0) {
+    t->attr_ = ToWire(a);
+  }
+  t->return_code_ = static_cast<clio::run::u32>(rc);
+  return true;
+}
+
+int Runtime::ExecuteIo(OpTask *t) {
+  Fs &fs = *fs_;
+  const auto op = static_cast<SingleFsOp>(t->op_);
+  char *bulk = nullptr;
+  if (t->bulk_n_ != 0) {
+    auto *ipc = CLIO_CPU_IPC;
+    bulk = ipc->ToFullPtr(t->bulk_.template Cast<char>()).ptr_;
+    if (bulk == nullptr) return EIO;  // the client is gone
+  }
+  std::int64_t n = 0;
+  if (op == SingleFsOp::kRead) {
+    std::string buf;
+    if (bulk == nullptr) buf.resize(static_cast<size_t>(t->n_));
+    const size_t want = bulk != nullptr ? t->bulk_n_ : buf.size();
+    n = fs.Read(t->ino_, t->off_, want, bulk != nullptr ? bulk : buf.data());
+    buf.resize(bulk != nullptr || n < 0 ? 0 : static_cast<size_t>(n));
+    t->data_ = clio::run::priv::string(CTP_MALLOC, buf);
+  } else {
+    const std::string in = bulk != nullptr ? std::string() : t->data_.str();
+    const char *src = bulk != nullptr ? bulk : in.data();
+    const size_t len = bulk != nullptr ? t->bulk_n_ : in.size();
+    n = op == SingleFsOp::kWrite ? fs.Write(t->ino_, t->off_, src, len)
+                                 : fs.Append(t->ino_, src, len);
+    t->data_ = clio::run::priv::string(CTP_MALLOC, "");
+  }
+  if (n < 0) return static_cast<int>(-n);
+  t->result_ = n;
+  return 0;
+}
+
 void Runtime::Execute(OpTask *t) {
+  if (ExecuteRead(t, /*cached=*/false)) return;
   Fs &fs = *fs_;
   const std::string name = t->name_.str();
   int rc = 0;
   Attr a;
   switch (static_cast<SingleFsOp>(t->op_)) {
-    case SingleFsOp::kLookup:
-      rc = fs.Lookup(t->parent_, name, &a);
-      if (rc == 0) t->attr_ = ToWire(a);
-      break;
     case SingleFsOp::kForget:
       fs.Forget(t->ino_, t->n_);
-      break;
-    case SingleFsOp::kGetAttr:
-      rc = fs.GetAttr(t->ino_, &a);
-      if (rc == 0) t->attr_ = ToWire(a);
       break;
     case SingleFsOp::kCreate: {
       bool created = false;
@@ -257,12 +430,6 @@ void Runtime::Execute(OpTask *t) {
                        static_cast<int>(t->flags_));
       t->data_ = clio::run::priv::string(CTP_MALLOC, "");
       break;
-    case SingleFsOp::kGetXattr: {
-      std::string v;
-      rc = fs.GetXattr(t->ino_, name, &v);
-      t->data_ = clio::run::priv::string(CTP_MALLOC, v);
-      break;
-    }
     case SingleFsOp::kListXattr: {
       std::string v;
       rc = fs.ListXattr(t->ino_, &v);
@@ -277,33 +444,27 @@ void Runtime::Execute(OpTask *t) {
       if (rc == 0) t->lost_seen_ = fs.SampleLost(t->ino_);
       t->mount_ = mount_;
       break;
+    case SingleFsOp::kOpenPath:
+      rc = fs.OpenPath(name, static_cast<int>(t->flags_), t->mode_, t->uid_,
+                       t->gid_, &a);
+      if (rc == 0) {
+        t->attr_ = ToWire(a);
+        t->lost_seen_ = fs.SampleLost(a.ino);
+      }
+      t->mount_ = mount_;
+      break;
     case SingleFsOp::kRelease:
+      if (t->flags_ != 0) {
+        rc = fs.Flush(t->ino_, &t->lost_seen_);
+        t->mount_ = mount_;
+      }
       fs.Release(t->ino_);
       break;
-    case SingleFsOp::kRead: {
-      std::string buf(static_cast<size_t>(t->n_), '\0');
-      const std::int64_t n = fs.Read(t->ino_, t->off_, buf.size(), buf.data());
-      if (n < 0) {
-        rc = static_cast<int>(-n);
-        buf.clear();
-      } else {
-        buf.resize(static_cast<size_t>(n));
-        t->result_ = n;
-      }
-      t->data_ = clio::run::priv::string(CTP_MALLOC, buf);
-      break;
-    }
+    case SingleFsOp::kRead:
     case SingleFsOp::kWrite:
-    case SingleFsOp::kAppend: {
-      const std::string in = t->data_.str();
-      const std::int64_t n =
-          static_cast<SingleFsOp>(t->op_) == SingleFsOp::kWrite
-              ? fs.Write(t->ino_, t->off_, in.data(), in.size())
-              : fs.Append(t->ino_, in.data(), in.size());
-      if (n < 0) rc = static_cast<int>(-n); else t->result_ = n;
-      t->data_ = clio::run::priv::string(CTP_MALLOC, "");
+    case SingleFsOp::kAppend:
+      rc = ExecuteIo(t);
       break;
-    }
     case SingleFsOp::kAllocate:
       rc = fs.Allocate(t->ino_, t->off_);
       break;
@@ -318,6 +479,12 @@ void Runtime::Execute(OpTask *t) {
     default:
       rc = ENOSYS;
       break;
+  }
+  NoteChange(*t);
+  if (rc == 0 && static_cast<SingleFsOp>(t->op_) == SingleFsOp::kOpenPath) {
+    t->foreign_ = changes_.ForeignTo(
+        t->attr_.ino, clio::cte::fs::ClientOf(t->task_id_.pid_,
+                                              t->task_id_.node_id_));
   }
   t->return_code_ = static_cast<clio::run::u32>(rc);
 }

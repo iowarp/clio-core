@@ -6566,6 +6566,11 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncKnowsFailures = 0x4;
  *  before the truncate cannot land after the cut (#1662). Send it only to a
  *  pool of that module. */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncLandOnly = 0x8;
+/** SyncTagTask::sync_flags_: hand over, do not flush. Every module does its
+ *  part of the sync, but the core flushes no drive: what was written before
+ *  the task survives the death of every process, not a power loss. For
+ *  background saves, which an ordinary sync completes later. */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncHandOver = 0x10;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable

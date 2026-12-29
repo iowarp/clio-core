@@ -54,8 +54,10 @@ namespace clio::cte::shm_hashfs {
 namespace hfs = clio::cte::hash_fs;
 namespace core = clio::cte::core;
 
-bool DataPath::Bind(hfs::Client *cfs) {
+bool DataPath::Bind(hfs::Client *cfs, u32 self, u32 count) {
   cfs_ = cfs;
+  me_ = self;
+  nodes_ = count;
   // A read the segment misses goes to the hash_fs Read task (the page
   // owners directly) unless this process buffered writes of the file.
   // CLIO_SHM_HASHFS_READ_FILL=1 fills whole pages into this node's segment
@@ -63,9 +65,6 @@ bool DataPath::Bind(hfs::Client *cfs) {
   // ior-easy read 5.6 vs 4.6 GiB/s, ior-hard read 0.54 vs 1.5 GiB/s).
   const char *e = std::getenv("CLIO_SHM_HASHFS_READ_FILL");
   fill_reads_ = e != nullptr && e[0] == '1';
-  auto *ipc = CLIO_CPU_IPC;
-  me_ = static_cast<u32>(ipc->GetNodeId());
-  nodes_ = static_cast<u32>(ipc->GetNumHosts());
   return cfs_ != nullptr && cfs_->Cte()->HasCache();
 }
 
@@ -77,6 +76,13 @@ clio::run::PoolQuery DataPath::CacheQuery(const core::TagId &tag,
   }
   return clio::run::PoolQuery::DirectId(
       static_cast<clio::run::ContainerId>(me_));
+}
+
+clio::run::PoolQuery DataPath::ReadQuery(const core::TagId &tag,
+                                         const std::string &page) {
+  if (nodes_ <= 1) return clio::run::PoolQuery::Local();
+  return clio::run::PoolQuery::DirectId(static_cast<clio::run::ContainerId>(
+      core::BlobHash(tag, page) % nodes_));
 }
 
 void DataPath::NoteWritten(u64 id, u64 end) {
@@ -141,6 +147,15 @@ int DataPath::Write(u64 id, u64 off, const char *data, size_t size, u64 *n) {
   return done != 0 ? 0 : rc;
 }
 
+int DataPath::WriteDirect(u64 id, u64 off, const char *data, size_t size,
+                          u64 *n) {
+  *n = 0;
+  if (size == 0) return 0;
+  const int rc = WriteViaTask(id, off, size, data);
+  if (rc == 0) *n = size;
+  return rc;
+}
+
 int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
   std::memset(dst, 0, size);
   const core::TagId tag = hfs::FsUnpack(id);
@@ -163,9 +178,17 @@ int DataPath::Read(u64 id, u64 off, size_t size, char *dst) {
         // directly (no page-sized fill into this node's segment).
         return ReadViaTask(id, cur, size - done, dst + done);
       }
+      if (cte->CachedPending(tag, name) != 0) {
+        // This page holds bytes of ours that must land first, next to bytes
+        // the segment does not have: Read publishes, then asks the owners.
+        return ReadViaTask(id, cur, size - done, dst + done);
+      }
     }
-    const u32 grc = cte->GetBlob(tag, name, page_off, len, dst + done, 0u,
-                                 nullptr, CacheQuery(tag, name));
+    // Asked of the page's home, whose segment may hold a write that has been
+    // acknowledged to another node and not landed yet (#1815).
+    const u32 grc = cte->GetBlob(
+        tag, name, page_off, len, dst + done, 0u, nullptr,
+        fill_reads_ ? CacheQuery(tag, name) : ReadQuery(tag, name));
     if (grc == 1) {
       // A hole. A remote miss may still have copied its unfilled transfer
       // buffer (issue #1448): zero it again.
