@@ -513,12 +513,11 @@ clio::run::TaskResume Runtime::DelTag(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume Runtime::AwaitBigLandings(double took_ms) {
+clio::run::TaskResume Runtime::AwaitBigLandings() {
   CLIO_TASK_BODY_BEGIN
   {
-    const double until =
-        WallMs() + clio::cte::core::kBigSyncPatience * took_ms;
-    while (big_landings_.load() != 0 && WallMs() < until) {
+    const clio::run::u64 done_ns = clio::cte::core::BigSyncs::NowNs();
+    while (big_landings_.ShouldWait(done_ns)) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));
     }
@@ -559,7 +558,7 @@ clio::run::TaskResume Runtime::LandOnly(
       CLIO_CO_AWAIT(clio::run::yield(kBarrierPollUs));
     }
     landing.Done();
-    if (big) CLIO_CO_AWAIT(AwaitBigLandings(WallMs() - t0));
+    if (big) CLIO_CO_AWAIT(AwaitBigLandings());
   }
   CLIO_CO_RETURN;
   CLIO_TASK_BODY_END

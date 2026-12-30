@@ -50,6 +50,7 @@
 #include <iostream>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_config.h>
 #include <clio_cte/core/core_tasks.h>
@@ -806,6 +807,33 @@ TEST_CASE("Write-back: SyncTag flushes the tag's dirty copies",
   f.Wait();
   REQUIRE(f->GetReturnCode() == 0);
   REQUIRE(Get(kPersistentPool, tag, "s0", 0, v.size()) == v);
+}
+
+TEST_CASE("Big files synced together wait for the right ones",
+          "[cte][policy_cache][big_sync]") {
+  using clio::cte::core::BigSyncs;
+  using clio::cte::core::kBigSyncGroupNs;
+  using clio::cte::core::kBigSyncMaxWaitNs;
+  const clio::run::u64 done = 1000 * kBigSyncMaxWaitNs;
+  BigSyncs all;
+  REQUIRE(!all.ShouldWait(done, done));  // nobody else
+  all.Start(done - 5);
+  all.Start(done + kBigSyncGroupNs);      // starts a little later
+  all.Start(done + kBigSyncGroupNs + 1);  // a later group
+  REQUIRE(all.ShouldWait(done, done));
+  all.End(done - 5);
+  REQUIRE(all.ShouldWait(done, done));
+  REQUIRE(all.ShouldWait(done, done + kBigSyncMaxWaitNs - 1));
+  REQUIRE(!all.ShouldWait(done, done + kBigSyncMaxWaitNs));  // long enough
+  all.End(done + kBigSyncGroupNs);
+  REQUIRE(!all.ShouldWait(done, done));  // later ones do not hold it up
+  // Two that start at the same instant count twice.
+  all.Start(done);
+  all.Start(done);
+  all.End(done);
+  REQUIRE(all.ShouldWait(done, done));
+  all.End(done);
+  REQUIRE(!all.ShouldWait(done, done));
 }
 
 TEST_CASE("Write-back: a flush that fails is reported and done again",

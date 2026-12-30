@@ -2714,11 +2714,11 @@ clio::run::TaskResume CacheBase::TruncateBlob(
   CLIO_TASK_BODY_END
 }
 
-clio::run::TaskResume CacheBase::AwaitBigSyncs(clio::run::u64 took_ns) {
+clio::run::TaskResume CacheBase::AwaitBigSyncs() {
   CLIO_TASK_BODY_BEGIN
   {
-    const clio::run::u64 until = NowNs() + core::kBigSyncPatience * took_ns;
-    while (big_syncs_.load() != 0 && NowNs() < until) {
+    const clio::run::u64 done_ns = core::BigSyncs::NowNs();
+    while (big_syncs_.ShouldWait(done_ns)) {
       CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));
     }
   }
@@ -2763,7 +2763,6 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
-    const clio::run::u64 start_ns = NowNs();
     const bool big = TagDirtyBytes(task->tag_id_) >= core::kBigSyncBytes;
     core::BigSync big_sync(big ? &big_syncs_ : nullptr);
     const unsigned long long t0 = ev::Now();
@@ -2780,7 +2779,7 @@ clio::run::TaskResume CacheBase::SyncTag(
     }
     // The commit below flushes the drives: big files synced together share it.
     big_sync.Done();
-    if (big && rc == 0) CLIO_CO_AWAIT(AwaitBigSyncs(NowNs() - start_ns));
+    if (big && rc == 0) CLIO_CO_AWAIT(AwaitBigSyncs());
     if (rc != 0) {
       // Any put no-space code: a tier with no room or a device that refused
       // the bytes (rc 28, e.g. a full DAOS pool) is ENOSPC, not EIO.

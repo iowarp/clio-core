@@ -176,12 +176,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::TaskResume LandOnly(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
   /**
-   * core::kSyncTogether: a big file has landed; wait until no other one of
-   * this node is landing, for at most core::kBigSyncPatience times as long as
-   * this one took.
-   * @param took_ms how long the file took to land
+   * core::kSyncTogether: a big file has landed; wait for the other big ones of
+   * this node that are still landing (core::BigSyncs::ShouldWait).
    */
-  clio::run::TaskResume AwaitBigLandings(double took_ms);
+  clio::run::TaskResume AwaitBigLandings();
   clio::run::TaskResume FlushLog(clio::run::shared_ptr<FlushLogTask> &task);
   /**
    * Periodic, and never waits: publish which homes are down, drop every copy
@@ -544,7 +542,7 @@ class Runtime : public clio::cte::core::CoreInterposer {
   /** Bytes a waited-for tag flushes before the next one's turn. */
   static constexpr clio::run::u64 kTurnBytes = 1ull << 20;
   /** Files of core::kBigSyncBytes or more that a kSyncTogether sync waits for. */
-  std::atomic<clio::run::u32> big_landings_{0};
+  clio::cte::core::BigSyncs big_landings_;
   /** Every so many turns, one is stage_'s. */
   static constexpr clio::run::u64 kOldestTurn = 4;
   /** TagKey -> progress of each tag with ranges not landed (stage_mu_). */

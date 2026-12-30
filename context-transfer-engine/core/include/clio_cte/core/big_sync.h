@@ -34,7 +34,9 @@
 #ifndef CLIO_CTE_CORE_BIG_SYNC_H_
 #define CLIO_CTE_CORE_BIG_SYNC_H_
 
-#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <set>
 
 #include "clio_runtime/types.h"
 
@@ -43,38 +45,78 @@ namespace clio::cte::core {
 /** Least bytes a file must still have to write for its sync to count as big. */
 static constexpr clio::run::u64 kBigSyncBytes = 64ull << 20;
 
-/**
- * How many times as long as its own writing took a big file waits for the
- * others. With 1, files with 280 MiB left gave up while others still had
- * 800 MiB to write, and each one that did started a commit round of seconds.
- */
-static constexpr clio::run::u64 kBigSyncPatience = 8;
+/** A finished big file also waits for others that start this much later (ns):
+ *  files synced together do not start at the same instant. */
+static constexpr clio::run::u64 kBigSyncGroupNs = 2000000000ull;
+
+/** Longest a finished big file waits for the others (ns). */
+static constexpr clio::run::u64 kBigSyncMaxWaitNs = 30000000000ull;
 
 /**
- * Counts one big file among those a module is writing out for a sync.
+ * The big files a module is writing out for syncs at the moment.
  *
- * Big files synced at the same time wait for each other, at most
- * kBigSyncPatience times as long as their own writing took, and then share one
+ * Big files synced at the same time wait for each other and then share one
  * flush of the drives: a flush for the first one done would slow down what the
- * others still write.
+ * others still write, for seconds. A file waits only for syncs that started
+ * before it finished or within kBigSyncGroupNs after, so later ones cannot
+ * hold it up, and for at most kBigSyncMaxWaitNs. Small files never wait.
  */
+class BigSyncs {
+ public:
+  /** @return the steady clock (ns) */
+  static clio::run::u64 NowNs() {
+    return static_cast<clio::run::u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+  /** A big file starts writing. @param start_ns the time, for End */
+  void Start(clio::run::u64 start_ns) {
+    std::lock_guard<std::mutex> g(mu_);
+    starts_.insert(start_ns);
+  }
+  /** A big file is written. @param start_ns what Start was given */
+  void End(clio::run::u64 start_ns) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = starts_.find(start_ns);
+    if (it != starts_.end()) starts_.erase(it);
+  }
+  /**
+   * @param done_ns when the asking file was written
+   * @param now_ns the time
+   * @return whether it should wait on for another one
+   */
+  bool ShouldWait(clio::run::u64 done_ns,
+                  clio::run::u64 now_ns = NowNs()) const {
+    if (now_ns >= done_ns + kBigSyncMaxWaitNs) return false;
+    std::lock_guard<std::mutex> g(mu_);
+    return !starts_.empty() && *starts_.begin() <= done_ns + kBigSyncGroupNs;
+  }
+
+ private:
+  mutable std::mutex mu_;                ///< guards starts_
+  std::multiset<clio::run::u64> starts_; ///< start time of each one writing
+};
+
+/** Counts one file in a BigSyncs until Done or destruction. */
 class BigSync {
  public:
-  /** @param n the module's count of such files; null: this file is not big */
-  explicit BigSync(std::atomic<clio::run::u32> *n) : n_(n) {
-    if (n_ != nullptr) n_->fetch_add(1);
+  /** @param all the module's big syncs; null: this file is not big */
+  explicit BigSync(BigSyncs *all) : all_(all), start_ns_(BigSyncs::NowNs()) {
+    if (all_ != nullptr) all_->Start(start_ns_);
   }
   BigSync(const BigSync &) = delete;
   BigSync &operator=(const BigSync &) = delete;
   ~BigSync() { Done(); }
   /** The file is written, or its sync gave up. */
   void Done() {
-    if (n_ != nullptr) n_->fetch_sub(1);
-    n_ = nullptr;
+    if (all_ != nullptr) all_->End(start_ns_);
+    all_ = nullptr;
   }
 
  private:
-  std::atomic<clio::run::u32> *n_;  ///< null: not a big file, or done
+  BigSyncs *all_;            ///< null: not a big file, or done
+  clio::run::u64 start_ns_;  ///< when it started
 };
 
 }  // namespace clio::cte::core

@@ -776,12 +776,10 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::TaskResume FlushTagShared(TagId tag, clio::run::u32 *rc);
   /**
-   * A big file's sync has written its data: before it commits, wait until no
-   * other big one is still writing, for at most core::kBigSyncPatience times
-   * as long as this one took.
-   * @param took_ns how long this file took
+   * A big file's sync has written its data: before it commits, wait for the
+   * other big ones that are still writing (core::BigSyncs::ShouldWait).
    */
-  clio::run::TaskResume AwaitBigSyncs(clio::run::u64 took_ns);
+  clio::run::TaskResume AwaitBigSyncs();
   /**
    * Join the shared work named `id`: at most one round of it runs at a
    * time, and every caller that arrives while a round runs shares the NEXT
@@ -1060,7 +1058,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *  (flush_dirty_mb). */
   std::atomic<clio::run::u64> dirty_since_flush_{0};
   /** Files of core::kBigSyncBytes or more being written for a sync. */
-  std::atomic<clio::run::u32> big_syncs_{0};
+  core::BigSyncs big_syncs_;
   /** Guards rounds_ only: waiters poll it, and must not hold up the
    *  entry map (mu_) while they do. */
   std::mutex round_mu_;
