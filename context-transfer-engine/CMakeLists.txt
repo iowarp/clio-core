@@ -127,16 +127,6 @@ else()
     message(STATUS "CTE: replication chimod disabled (use -DCLIO_CTE_ENABLE_REPLICATION=ON)")
 endif()
 
-# Add the cache ChiMod (issue #886) — write-back node-local uncompressed
-# copies at the top of the interposition chain. Small and dependency-free.
-option(CLIO_CTE_ENABLE_CACHE "Build the cache chimod (#886)" ON)
-if(CLIO_CTE_ENABLE_CACHE)
-    message(STATUS "CTE: building cache chimod")
-    add_subdirectory(cache)
-else()
-    message(STATUS "CTE: cache chimod disabled (use -DCLIO_CTE_ENABLE_CACHE=ON)")
-endif()
-
 # Shared-memory write-through cache: the top of the CTE chain. Clients write
 # and read blobs in its segment directly; it aggregates the logged ranges
 # into MultiPutBlob tasks down the chain (core_shm_cache_writethru/DESIGN.md).

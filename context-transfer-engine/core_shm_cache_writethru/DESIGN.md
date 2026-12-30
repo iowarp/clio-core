@@ -481,7 +481,7 @@ phase 2 lands, not off.
   pool_name: clio_cte_core_shm_cache_writethru
   pool_query: local
   pool_id: "568.0"
-  next_pool_id: "563.0"        # existing cache chimod
+  next_pool_id: "567.0"        # the write-back cache
   capacity: 256M               # segment bytes (buffers + tables + log)
   log_depth: 65536             # DirtyRange entries
   flush_batch_bytes: 16M       # max payload per MultiPutBlob

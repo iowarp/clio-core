@@ -1,8 +1,7 @@
 """Cache-module stress (group 'cache'): cross-node staleness under load.
 
-clio_cte_cache keeps a node-local raw copy of each blob it reads or writes
-and promises reads are never stale (write-through: the authoritative put
-lands before the ack). That promise is easy to keep on one node; these tests
+The caches keep node-local copies of the blobs a node reads or writes and
+promise that reads are never stale. That promise is easy to keep on one node; these tests
 check it across nodes, under load, and through the operations that change a
 file's identity or size rather than just its bytes:
 

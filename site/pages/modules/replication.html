@@ -286,10 +286,9 @@ it.</p>
 <h2>How it is tested</h2>
 <ul>
   <li><code>context-transfer-engine/test/unit</code>: test_blob_replicas
-  (core replica mechanism plus the module's policy verbs),
+  (core replica mechanism plus the module's policy verbs) and
   test_interposer_stack (compressor over replication over core, drop and
-  heal end to end) and test_cache_stack (cache, compressor, replication,
-  core).</li>
+  heal end to end).</li>
   <li><code>context-transfer-engine/test/integration/replication_persist</code>:
   50 blobs written with a RAM primary and a disk replica, runtime
   rebooted, disk replicas verified while the RAM primaries are gone. No

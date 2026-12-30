@@ -76,7 +76,6 @@ CLIO_CTE_ENABLE_FUSE_ADAPTER = "OFF"
 # Cache + replication chimods ship by default (#886/#899). They already
 # default ON in CMake; pin them here so a future default flip cannot
 # silently drop them from published wheels.
-CLIO_CTE_ENABLE_CACHE = "ON"
 CLIO_CTE_ENABLE_REPLICATION = "ON"
 CLIO_CORE_ENABLE_ENCRYPT = "OFF"
 CLIO_CORE_ENABLE_CUDA = "OFF"
