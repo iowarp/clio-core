@@ -96,7 +96,6 @@ jobs:
           -DCLIO_CORE_ENABLE_TESTS=OFF \
           -DCLIO_CORE_ENABLE_PYTHON=OFF \
           -DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON \
-          -DCLIO_CTE_ENABLE_CACHE=ON \
           -DCLIO_CTE_ENABLE_REPLICATION=ON \
           -G Ninja
 
@@ -163,7 +162,6 @@ jobs:
           -DCLIO_CORE_ENABLE_PYTHON=OFF \
           -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
           -DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON \
-          -DCLIO_CTE_ENABLE_CACHE=ON \
           -DCLIO_CTE_ENABLE_REPLICATION=ON \
           -G Ninja
 
@@ -229,7 +227,6 @@ jobs:
           -DCLIO_CORE_ENABLE_TESTS=OFF \
           -DCLIO_CORE_ENABLE_PYTHON=OFF \
           -DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON \
-          -DCLIO_CTE_ENABLE_CACHE=ON \
           -DCLIO_CTE_ENABLE_REPLICATION=ON \
           -G Ninja
 
@@ -311,8 +308,8 @@ jobs:
           echo "FAIL: clio_cte_fuse --help died with exit code $rc"
           exit 1
         fi
-        echo "=== cache + replication chimods present (#899) ==="
-        for mod in clio_cte_cache clio_cte_replication; do
+        echo "=== shm cache + replication chimods present (#899) ==="
+        for mod in clio_cte_core_shm_cache_writethru clio_cte_replication; do
           dpkg -L iowarp-core | grep -q "$mod" || { echo "FAIL: $mod libs missing from package"; exit 1; }
         done
         echo "=== dpkg -L iowarp-core (file manifest) ==="
@@ -369,8 +366,8 @@ jobs:
           echo "FAIL: clio_cte_fuse --help died with exit code $rc"
           exit 1
         fi
-        echo "=== cache + replication chimods present (#899) ==="
-        for mod in clio_cte_cache clio_cte_replication; do
+        echo "=== shm cache + replication chimods present (#899) ==="
+        for mod in clio_cte_core_shm_cache_writethru clio_cte_replication; do
           rpm -ql iowarp-core | grep -q "$mod" || { echo "FAIL: $mod libs missing from package"; exit 1; }
         done
         echo "=== rpm -ql iowarp-core (file manifest) ==="
@@ -438,7 +435,7 @@ jobs:
         "$APPIMG" --appimage-extract >/dev/null
         test -x squashfs-root/usr/bin/clio_cte_fuse || { echo "FAIL: clio_cte_fuse missing from AppImage"; exit 1; }
         ls squashfs-root/usr/lib/libfuse3.so.3* >/dev/null 2>&1 || { echo "FAIL: libfuse3.so.3 not bundled"; exit 1; }
-        for mod in clio_cte_cache clio_cte_replication; do
+        for mod in clio_cte_core_shm_cache_writethru clio_cte_replication; do
           ls squashfs-root/usr/lib/ | grep -q "$mod" || { echo "FAIL: $mod libs missing from AppImage"; exit 1; }
         done
         # Run the bundled adapter against the bundled libs — proves the
@@ -509,7 +506,6 @@ jobs:
           -DCLIO_CORE_ENABLE_TESTS=OFF `
           -DCLIO_CORE_ENABLE_PYTHON=OFF `
           -DCLIO_CTE_ENABLE_FUSE_ADAPTER=ON `
-          -DCLIO_CTE_ENABLE_CACHE=ON `
           -DCLIO_CTE_ENABLE_REPLICATION=ON
 
     - name: Build with CMake
@@ -610,8 +606,8 @@ jobs:
           throw "clio_cte_fuse --help died with exit code $LASTEXITCODE"
         }
 
-        Write-Host "=== cache + replication chimod DLLs present (#899) ==="
-        foreach ($mod in @('clio_cte_cache', 'clio_cte_replication')) {
+        Write-Host "=== shm cache + replication chimod DLLs present (#899) ==="
+        foreach ($mod in @('clio_cte_core_shm_cache_writethru', 'clio_cte_replication')) {
           if (-not (Get-ChildItem -Recurse $root -Filter "*$mod*")) { throw "$mod DLLs missing from package" }
         }
 

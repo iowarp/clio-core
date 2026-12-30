@@ -3,7 +3,7 @@
 # multi-node integration suites, launched with mpiexec, one runtime per node.
 #
 #   1. coherence   -- test_cache_coherence on EVERY node, each against its own
-#                     runtime, through the full chain cache(563) ->
+#                     runtime, through the chain shm cache(568) ->
 #                     replication(561) -> core(512): reader-local caching,
 #                     invalidation on write, concurrent / segmented / fragmented
 #                     writers.
@@ -80,7 +80,7 @@ for s in $SUITES; do
   case $s in
     coherence)
       mkconf "$SRC/context-transfer-engine/test/integration/coherence/clio_config.yaml" coherence.yaml
-      export CLIO_CTE_POOL=563.0   # the client binds the chain top
+      export CLIO_CTE_POOL=568.0   # the client binds the chain top
       run_suite coherence "$OUT/coherence.yaml" all \
         "$BIN/test_cache_coherence" || status=1
       unset CLIO_CTE_POOL ;;

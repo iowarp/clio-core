@@ -1,4 +1,4 @@
-"""Aimed node faults for the replication and cache chimods (group 'repl').
+"""Aimed node faults for the replication and shm cache chimods (group 'repl').
 
 The node-fault tests in tests_fault.py kill whichever node is clear of a
 dataset's directories; whether that node owned a page, held its remote copy
@@ -8,7 +8,7 @@ CTE's BlobHash) to aim each fault at a chosen role:
   owner   the node whose container owns a page (primary copy)
   holder  the next node after the owner, which keeps the page's remote copy
           (replication remote_copies: 1) and serves it while the owner is down
-  reader  a node that has read the file, so its cache chimod holds copies
+  reader  a node that has read the file, so its shm cache holds copies
 
 The rule every test checks: an fsync-acknowledged write is never lost to a
 single node failure at a time, and no read ever returns bytes older than the
