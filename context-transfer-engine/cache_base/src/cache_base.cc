@@ -1737,12 +1737,16 @@ clio::run::TaskResume CacheBase::FlushAll(TagId tag, bool all_tags,
     // only blobs they own when a range lands, so no wait can go in a cycle.
     std::vector<FlushKey> away, here;
     const std::set<std::string> leave = BlobsToLeave(may_leave);
+    clio::run::u64 left_blobs = 0, left_bytes = 0;
     for (auto &d : DirtyKeysOf(all_tags ? nullptr : &tag)) {
+      const clio::run::u64 bytes = d.second;
       FlushKey k{std::move(d.first)};
       k.owner_ = KeyOwner(k.key_);
       k.foreign_ = k.owner_ != container_id_;
       if (!k.foreign_ && leave.count(k.key_) != 0) {
         if (left != nullptr) *left = true;
+        ++left_blobs;
+        left_bytes += bytes;
         continue;
       }
       (k.foreign_ ? away : here).push_back(std::move(k));
@@ -1755,6 +1759,10 @@ clio::run::TaskResume CacheBase::FlushAll(TagId tag, bool all_tags,
     TallyFlush(away, stats);
     TallyFlush(here, stats);
     if (all_tags) TraceRound(away, here, t0);
+    if (left_blobs != 0 && FlushTraceOn()) {
+      HLOG(kInfo, "[FLUSH-TRACE] left blobs={} mb={}", left_blobs,
+           left_bytes >> 20);
+    }
     for (const std::vector<FlushKey> *ks : {&away, &here}) {
       for (const FlushKey &k : *ks) {
         if (k.rc_ != 0 && *rc == 0) *rc = k.rc_;
