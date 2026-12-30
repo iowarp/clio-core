@@ -777,7 +777,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::run::TaskResume FlushTagShared(TagId tag, clio::run::u32 *rc);
   /**
    * A big file's sync has written its data: before it commits, wait until no
-   * other big one is still writing, for at most as long as this one took.
+   * other big one is still writing, for at most core::kBigSyncPatience times
+   * as long as this one took.
    * @param took_ns how long this file took
    */
   clio::run::TaskResume AwaitBigSyncs(clio::run::u64 took_ns);

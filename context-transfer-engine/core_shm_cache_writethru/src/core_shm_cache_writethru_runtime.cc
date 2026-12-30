@@ -516,7 +516,8 @@ clio::run::TaskResume Runtime::DelTag(
 clio::run::TaskResume Runtime::AwaitBigLandings(double took_ms) {
   CLIO_TASK_BODY_BEGIN
   {
-    const double until = WallMs() + took_ms;
+    const double until =
+        WallMs() + clio::cte::core::kBigSyncPatience * took_ms;
     while (big_landings_.load() != 0 && WallMs() < until) {
       KickFlusher();
       CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));

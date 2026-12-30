@@ -177,7 +177,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
   /**
    * core::kSyncTogether: a big file has landed; wait until no other one of
-   * this node is landing, for at most as long as this one took.
+   * this node is landing, for at most core::kBigSyncPatience times as long as
+   * this one took.
    * @param took_ms how long the file took to land
    */
   clio::run::TaskResume AwaitBigLandings(double took_ms);

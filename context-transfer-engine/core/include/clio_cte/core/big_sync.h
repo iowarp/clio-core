@@ -44,11 +44,19 @@ namespace clio::cte::core {
 static constexpr clio::run::u64 kBigSyncBytes = 64ull << 20;
 
 /**
+ * How many times as long as its own writing took a big file waits for the
+ * others. With 1, files with 280 MiB left gave up while others still had
+ * 800 MiB to write, and each one that did started a commit round of seconds.
+ */
+static constexpr clio::run::u64 kBigSyncPatience = 8;
+
+/**
  * Counts one big file among those a module is writing out for a sync.
  *
- * Big files synced at the same time wait for each other, at most as long as
- * their own writing took, and then share one flush of the drives: a flush for
- * the first one done would slow down what the others still write.
+ * Big files synced at the same time wait for each other, at most
+ * kBigSyncPatience times as long as their own writing took, and then share one
+ * flush of the drives: a flush for the first one done would slow down what the
+ * others still write.
  */
 class BigSync {
  public:

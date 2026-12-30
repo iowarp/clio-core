@@ -2717,7 +2717,7 @@ clio::run::TaskResume CacheBase::TruncateBlob(
 clio::run::TaskResume CacheBase::AwaitBigSyncs(clio::run::u64 took_ns) {
   CLIO_TASK_BODY_BEGIN
   {
-    const clio::run::u64 until = NowNs() + took_ns;
+    const clio::run::u64 until = NowNs() + core::kBigSyncPatience * took_ns;
     while (big_syncs_.load() != 0 && NowNs() < until) {
       CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));
     }
