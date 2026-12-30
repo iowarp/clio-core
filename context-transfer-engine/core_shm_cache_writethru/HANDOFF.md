@@ -16,7 +16,8 @@ most metadata ops, correct across nodes.
 
 ## Decisions the user made (do not re-litigate)
 
-- New chimod ON TOP of the existing `cache` chimod (568.0 -> 563.0).
+- New chimod at the top of the chain (568.0). It replaced the older `cache`
+  chimod (563.0), which has been removed.
 - Data lives in chimod-owned, contiguous SHM buffers; metadata (blobs, tags)
   also in SHM. No WAL, no tiering.
 - Writes log the EXACT modified byte ranges on ONE SHM MPSC queue; one

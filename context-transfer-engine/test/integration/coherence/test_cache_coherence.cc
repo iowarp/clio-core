@@ -32,6 +32,7 @@
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_tasks.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -199,30 +200,16 @@ TEST_CASE("Coherence - put once read many (reader-local DRAM)",
   REQUIRE(MatchesPattern(got.data(), kPormSize, peer, 0));
 
   // The first read must leave a NODE-LOCAL DRAM copy behind (reader-side
-  // caching): the LOCAL core container answers for the blob. Poll — the
-  // population is best-effort-async by contract, only its EVENTUAL
-  // existence is guaranteed.
+  // caching): this node's shm cache segment answers without a task. Poll --
+  // only the copy's eventual existence is guaranteed.
   {
-    clio::cte::core::Client direct(clio::cte::core::kCtePoolId);
+    REQUIRE(Chain()->HasCache());
     bool local = false;
     auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (std::chrono::steady_clock::now() < deadline) {
-      auto sz = direct.AsyncGetBlobSize(tag_id, peer_name,
-                                        clio::run::PoolQuery::Local(),
-                                        clio::cte::core::kCacheReplica);
-      sz.Wait();
-      if (sz->GetReturnCode() == 0 && sz->size_ >= kPormSize) {
-        local = true;
-        break;
-      }
-      // The blob's OWNER node keeps no cache-slot copy by design (issue
-      // #894): there the authoritative primary IS the node-local DRAM
-      // copy. A Local primary probe answers only on the owner node.
-      auto psz = direct.AsyncGetBlobSize(tag_id, peer_name,
-                                         clio::run::PoolQuery::Local());
-      psz.Wait();
-      if (psz->GetReturnCode() == 0 && psz->size_ >= kPormSize) {
+      std::fill(got.begin(), got.end(), 0);
+      if (Chain()->TryGetCached(tag_id, peer_name, 0, kPormSize, got.data())) {
         local = true;
         break;
       }
@@ -231,6 +218,7 @@ TEST_CASE("Coherence - put once read many (reader-local DRAM)",
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     REQUIRE(local);
+    REQUIRE(MatchesPattern(got.data(), kPormSize, peer, 0));
   }
 
   // Every subsequent read stays correct.

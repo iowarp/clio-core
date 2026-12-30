@@ -577,7 +577,7 @@ class Cluster:
     # tier: a persistent core (512.0) and a volatile RAM core (540.0) behind
     # a policy cache (567.0; write-back by default, which owns flushing;
     # --cache write_thru for the write-through module). RAM only: one volatile
-    # core under the node-local cache, as before.
+    # core and no policy cache.
     if storage:
       cores = ('  - mod_name: clio_cte_core\n'
                '    pool_name: cte_main\n'
@@ -623,13 +623,7 @@ class Cluster:
                '    dpe:\n'
                '      dpe_type: "max_bw"\n'
                f'{targets}')
-      top = ('  - mod_name: clio_cte_cache\n'
-             '    pool_name: clio_cte_cache\n'
-             '    pool_query: local\n'
-             '    pool_id: "563.0"\n'
-             f'    next_pool_id: "{fs_next}"\n'
-             '    min_score: 0.5\n')
-      top_id = '563.0'
+      top, top_id = '', fs_next
     # The shm cache (pool 568.0) sits on the chain top, below whatever
     # composes above it (clio-fs, stream), as in clio_default.yaml: every
     # clio-fs tag and blob operation passes through it. Data mode: it caches

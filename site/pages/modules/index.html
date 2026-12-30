@@ -21,7 +21,7 @@ facts: Module type | ChiMod (runtime pool) ; Composed in | compose: section of t
   <li><span class="tier-name">clio_cte_core (persistent)</span><span class="tier-desc">Disk tiers with the metadata log</span><span class="tier-type">512.0</span></li>
   <li><span class="tier-name">clio_bdev</span><span class="tier-desc">Block devices: RAM, files, cloud buckets</span><span class="tier-type">301.0</span></li>
 </ol>
-<p>The filesystem (<code>clio_cte_hash_fs</code>) and the stream module (<code>clio_cte_stream</code>) also enter the data path at the shm cache. The compressor, when composed, sits between the shm cache and the write-back cache. The indexer (<code>clio_cte_indexer</code>, 564.0) is opt-in and commented out in the file: to enable keyword search, uncomment it, set the shm cache's <code>entry_pool_id</code> to <code>"564.0"</code>, and point the CAE, stream and filesystem entries' <code>next_pool_id</code> at <code>"564.0"</code>. The cache module (<code>clio_cte_cache</code>, 563.0) is built but not composed by default. A compose that reuses a <code>pool_id</code> is refused at startup. A trimmed version of the default YAML:</p>
+<p>The filesystem (<code>clio_cte_hash_fs</code>) and the stream module (<code>clio_cte_stream</code>) also enter the data path at the shm cache. The compressor, when composed, sits between the shm cache and the write-back cache. The indexer (<code>clio_cte_indexer</code>, 564.0) is opt-in and commented out in the file: to enable keyword search, uncomment it, set the shm cache's <code>entry_pool_id</code> to <code>"564.0"</code>, and point the CAE, stream and filesystem entries' <code>next_pool_id</code> at <code>"564.0"</code>. A compose that reuses a <code>pool_id</code> is refused at startup. A trimmed version of the default YAML:</p>
 <pre data-label="yaml">
 compose:
   - mod_name: clio_bdev
@@ -89,7 +89,6 @@ compose:
   <a href="/modules/shm-cache.html"><span class="feature-index">Data path</span><h3>Shared-memory cache</h3><p>A segment clients map, so puts, gets and metadata lookups complete in the client's own process.</p></a>
   <a href="/modules/write-back.html"><span class="feature-index">Data path</span><h3>Write-back cache</h3><p>Acknowledges writes in the volatile RAM core and flushes them to the persistent chain later.</p></a>
   <a href="/modules/write-through.html"><span class="feature-index">Data path</span><h3>Write-through cache</h3><p>Keeps a volatile copy for reads while every write also lands on the persistent chain.</p></a>
-  <a href="/modules/cache.html"><span class="feature-index">Data path</span><h3>Cache</h3><p>Optional node-local copies, kept consistent with the store below. Not in the default chain.</p></a>
   <a href="/modules/replication.html"><span class="feature-index">Data path</span><h3>Replication</h3><p>Durable copies on persistent tiers, and recovery from them.</p></a>
   <a href="/modules/compressor.html"><span class="feature-index">Data path</span><h3>Compressor</h3><p>Compresses blobs on the way down, with the codec chosen per workload.</p></a>
   <a href="/modules/checkpoint.html"><span class="feature-index">Data path</span><h3>Checkpoint</h3><p>Lazy copies of a tag for CPU and GPU vectors: faults a blob in on first access and saves old bytes before the source changes (copy-on-write).</p></a>

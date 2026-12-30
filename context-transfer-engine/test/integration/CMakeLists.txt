@@ -26,8 +26,9 @@ add_subdirectory(xnode_gpu)
 if(CLIO_CORE_ENABLE_DOCKER_CI)
     message(STATUS "CTE integration tests enabled (Docker CI)")
     add_subdirectory(distributed)
-    # #886: 4-node cache-coherence suite (needs cache + replication chimods)
-    if(TARGET clio_cte_cache_client AND TARGET clio_cte_replication_client)
+    # #886: 4-node cache-coherence suite (needs the shm cache and replication chimods)
+    if(TARGET clio_cte_core_shm_cache_writethru_client AND
+       TARGET clio_cte_replication_client)
         add_subdirectory(coherence)
     endif()
     # shm write-through cache: 4-node cross-node coherence

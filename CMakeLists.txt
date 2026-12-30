@@ -2485,13 +2485,10 @@ endif()
 if(CLIO_CORE_ENABLE_CTE AND TARGET clio_cte_core_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_core_client clio_cte_core_runtime)
 endif()
-# Cache + replication chimods (#886) build ON by default and ship in the
+# The replication chimod (#886) builds ON by default and ships in the
 # deb/rpm/AppImage via the module macros' default-component installs — but
 # the wheel filters to COMPONENT pip_package, so without these entries
-# `pip install iowarp-core` silently lacks both modules (#899).
-if(TARGET clio_cte_cache_client)
-  list(APPEND PIP_LIB_TARGETS clio_cte_cache_client clio_cte_cache_runtime)
-endif()
+# `pip install iowarp-core` silently lacks it (#899).
 if(TARGET clio_cte_replication_client)
   list(APPEND PIP_LIB_TARGETS clio_cte_replication_client clio_cte_replication_runtime)
 endif()
