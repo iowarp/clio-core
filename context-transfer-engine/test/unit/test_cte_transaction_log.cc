@@ -1153,6 +1153,13 @@ using clio::cte::core::CommitShardSeq;
 /** Size of an encoded commit record naming `n` shards. */
 static size_t TxnCommitSize(size_t n) { return 4 + 20 + 12 * n + 4; }
 
+/** Zeros a commit file holds behind its records after a rewrite. */
+#ifdef __linux__
+static constexpr size_t kTxnCommitZeros = CommitLog::kReserveBytes;
+#else
+static constexpr size_t kTxnCommitZeros = 0;
+#endif
+
 TEST_CASE("CommitLog - the last good record is the commit point",
           "[cte][txnlog][commit]") {
   const std::string path = TxnTempFile("txn_commit_file");
@@ -1179,8 +1186,13 @@ TEST_CASE("CommitLog - the last good record is the commit point",
   REQUIRE(recs[1].shards_.size() == 2);
   REQUIRE(recs[1].shards_[1].shard_ == 3);
   REQUIRE(recs[1].shards_[1].seq_ == 5);
+#ifdef __linux__
+  // Records go over the zeros: the file has the length its rewrite gave it.
+  REQUIRE(std::filesystem::file_size(path) == 4 + kTxnCommitZeros);
+#else
   REQUIRE(std::filesystem::file_size(path) ==
           4 + TxnCommitSize(0) + TxnCommitSize(2));
+#endif
   TxnRemove(path);
 }
 
@@ -1194,13 +1206,32 @@ TEST_CASE("CommitLog - a torn or corrupt record falls back to the previous",
     REQUIRE(log.Append(3, {}));
     REQUIRE(log.Append(7, {{1, 6}}));
   }
-  const std::string good = TxnSlurp(path);
+  const std::string good =
+      TxnSlurp(path).substr(0, 4 + TxnCommitSize(0) + TxnCommitSize(1));
   const std::string second = good.substr(4 + TxnCommitSize(0));
   clio::run::u64 cut = 0;
   // Torn: half a record after the last good one.
   TxnWriteAll(path, good + second.substr(0, second.size() / 2));
   REQUIRE(CommitLog::ReadLast(path, cut));
   REQUIRE(cut == 7);
+  // Torn within the zeros the file is written over: every length of it.
+  for (size_t keep = 0; keep < second.size(); ++keep) {
+    TxnWriteAll(path, good.substr(0, good.size() - second.size()) +
+                          second.substr(0, keep) + std::string(4096, '\0'));
+    REQUIRE(CommitLog::ReadLast(path, cut));
+    // Cut short only by zeros the record ends in, it is complete.
+    const bool whole = second.find_first_not_of('\0', keep) ==
+                       std::string::npos;
+    REQUIRE(cut == (whole ? 7 : 3));
+  }
+  // A core that starts on such a file writes behind the last good record.
+  {
+    CommitLog log;
+    REQUIRE(log.Open(path, 3));
+    REQUIRE(log.Append(9, {}));
+  }
+  REQUIRE(CommitLog::ReadLast(path, cut));
+  REQUIRE(cut == 9);
   // Corrupt: the last record's cut changed, its CRC no longer matches.
   std::string bad = good;
   bad[4 + TxnCommitSize(0) + 4] ^= 0x40;
@@ -1282,7 +1313,7 @@ TEST_CASE("CommitLog - the file stays bounded", "[cte][txnlog][commit]") {
     log.MarkComplete(c);
   }
   REQUIRE(std::filesystem::file_size(path) <=
-          CommitLog::kCompactBytes + TxnCommitSize(1) + 4);
+          CommitLog::kCompactBytes + TxnCommitSize(1) + 4 + kTxnCommitZeros);
   clio::run::u64 cut = 0;
   REQUIRE(CommitLog::ReadLast(path, cut));
   REQUIRE(cut == rounds);
@@ -1299,7 +1330,15 @@ TEST_CASE("CommitLog - the file stays bounded", "[cte][txnlog][commit]") {
   REQUIRE(recs[1].shards_.size() == 1);
   log.MarkComplete(rounds + 1);
   REQUIRE(log.Compact());
-  REQUIRE(std::filesystem::file_size(path) == 4 + TxnCommitSize(0));
+  REQUIRE(std::filesystem::file_size(path) ==
+          4 + TxnCommitSize(0) + kTxnCommitZeros);
+  // A record longer than the zeros left extends the file.
+  std::vector<CommitShardSeq> many;
+  for (uint32_t i = 0; i < 8000; ++i) many.push_back({i, 1});
+  REQUIRE(log.Append(rounds + 2, many));
+  REQUIRE(CommitLog::ReadAll(path, recs));
+  REQUIRE(recs.back().cut_ == rounds + 2);
+  REQUIRE(recs.back().shards_.size() == many.size());
   // Reopened at the point a replay settled on.
   CommitLog again;
   REQUIRE(again.Open(path, rounds));
