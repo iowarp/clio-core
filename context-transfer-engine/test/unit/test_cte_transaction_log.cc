@@ -1203,6 +1203,97 @@ TEST_CASE("RecordLog - a newer build's log is refused, a torn one is not",
   TxnRemove(path);
 }
 
+TEST_CASE("RecordLog - a killed run's log goes on where its records ended",
+          "[cte][txnlog][recordlog]") {
+  // Records are written over zeros written ahead (Linux); a kill leaves them.
+  using clio::cte::core::RecordLog;
+  const std::string path = TxnTempFile("record_log_reserved");
+  const std::string killed = TxnTempFile("record_log_reserved_killed");
+  TxnRemove(path);
+  TxnRemove(killed);
+  std::vector<std::string> seen;
+  const auto collect = [&seen](clio::run::u32, const std::string &p) {
+    seen.push_back(p);
+  };
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    REQUIRE(log.Append(1, "a"));
+    const auto length = fs::file_size(path);
+    REQUIRE(log.Append(1, "b"));
+    REQUIRE(log.Unsynced());
+    REQUIRE(log.Sync());
+    REQUIRE_FALSE(log.Unsynced());
+#ifdef __linux__
+    REQUIRE(fs::file_size(path) == length);  // it did not grow
+#endif
+    fs::copy_file(path, killed);
+  }
+  const auto clean = fs::file_size(path);
+  REQUIRE(clean == 2 * (4 + 4 + 1 + 1 + 4));  // a clean stop leaves no zeros
+  {
+    RecordLog log;
+    REQUIRE(log.Open(killed));
+    REQUIRE(log.Unsynced());  // nobody knows whether they were synced
+    REQUIRE(log.Replay(collect) == 2);
+    REQUIRE(fs::file_size(killed) == clean);
+    REQUIRE(log.Append(1, "c"));
+    REQUIRE(log.Rewrite({{1, "x"}, {1, "y"}}));
+    REQUIRE(log.Append(1, "z"));
+    REQUIRE(log.Sync());
+  }
+  REQUIRE(seen == std::vector<std::string>({"a", "b"}));
+  seen.clear();
+  {
+    RecordLog log;
+    REQUIRE(log.Open(killed));
+    REQUIRE(log.Replay(collect) == 3);
+  }
+  REQUIRE(seen == std::vector<std::string>({"x", "y", "z"}));
+  TxnRemove(path);
+  TxnRemove(killed);
+}
+
+TEST_CASE("RecordLog - records appended while it syncs are all kept",
+          "[cte][txnlog][recordlog]") {
+  using clio::cte::core::RecordLog;
+  const std::string path = TxnTempFile("record_log_parallel");
+  TxnRemove(path);
+  const int kThreads = 4;
+  const int kRecords = 2000;
+  {
+    RecordLog log;
+    REQUIRE(log.Open(path));
+    std::atomic<int> left{kThreads};
+    std::atomic<int> failed{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t) {
+      writers.emplace_back([&, t] {
+        for (int i = 0; i < kRecords; ++i) {
+          if (!log.Append(1, std::to_string(t * kRecords + i))) ++failed;
+        }
+        --left;
+      });
+    }
+    std::thread syncer([&] {
+      while (left.load() != 0) {
+        if (!log.Sync()) ++failed;
+      }
+    });
+    for (auto &w : writers) w.join();
+    syncer.join();
+    REQUIRE(failed.load() == 0);
+    REQUIRE(log.Sync());
+    REQUIRE_FALSE(log.Unsynced());
+  }
+  std::set<std::string> seen;
+  RecordLog log;
+  REQUIRE(log.Open(path));
+  log.Replay([&seen](clio::run::u32, const std::string &p) { seen.insert(p); });
+  REQUIRE(seen.size() == static_cast<size_t>(kThreads * kRecords));
+  TxnRemove(path);
+}
+
 using clio::cte::core::CommitLog;
 
 using clio::cte::core::CommitRecord;
