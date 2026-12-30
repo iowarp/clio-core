@@ -560,6 +560,7 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     clio::run::u32 owner_ = 0;  ///< its owner
     clio::run::u64 bytes_ = 0;  ///< bytes of the dirty ranges it queued
     bool flushed_ = false;      ///< every range landed: the blob is durable
+    bool locked_ = false;       ///< its lock was taken when it was added
   };
   /** One range on its way out of volatile into a LandBatch's buffer. */
   struct LandGet {
@@ -624,7 +625,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   clio::run::TaskResume AbsorbBatchFast(
       clio::run::shared_ptr<core::MultiPutBlobTask> task, bool *done);
   /**
-   * Lock a dirty blob of a flush and queue its dirty ranges. A blob with
+   * Lock a dirty blob of a flush (unless FlushKey::locked_) and queue its
+   * dirty ranges. A blob with
    * nothing dirty by then is unlocked again at once.
    * @param keys the flush's blobs
    * @param i the blob to open
@@ -741,9 +743,19 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     std::deque<FlushOp> putting_;  ///< being written to persistent
     size_t next_key_ = 0;          ///< the next blob to lock
     clio::run::u64 held_ = 0;      ///< I/O buffer bytes in flight
+    clio::run::u64 join_until_ns_ = 0;  ///< newly written blobs join until then
+    clio::run::u64 joined_ns_ = 0;      ///< when FlushJoinNew last looked
     /** Time spent filling (locks), waiting for reads and for writes. */
     clio::run::u64 fill_ns_ = 0, read_ns_ = 0, write_ns_ = 0;
   };
+  /**
+   * Whether a flush may start another write. The limit is shared by every
+   * flush of this container: when many files are synced at once, one limit
+   * each queued thousands of writes on the drive and halved its speed.
+   * @param p the flush
+   * @return true if the shared limit has room, or \a p has nothing in flight
+   */
+  bool FlushHasRoom(const FlushPipe &p) const;
   /** Start reads out of volatile until the window is full. */
   clio::run::TaskResume FlushFill(FlushPipe *p);
   /** Send the ranges read out of volatile on to persistent; waits for the
@@ -763,8 +775,20 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * another container owns (FlushKey::foreign_) land on their owner; the
    * others are written to persistent here.
    * @param keys the blobs, in key order; their rc_ receive the results
+   * @param join_new also flush blobs written meanwhile, for up to kFlushJoinNs
+   *        (they are added to keys), so that the drive does not run dry
+   *        between two flushes
    */
-  clio::run::TaskResume FlushWindow(std::vector<FlushKey> *keys);
+  clio::run::TaskResume FlushWindow(std::vector<FlushKey> *keys,
+                                    bool join_new = false);
+  /**
+   * Add blobs that became dirty since a flush started to it, as many as its
+   * window has room for. Only blobs at home here whose lock is free are taken,
+   * locked: the flush holds other locks out of key order by then, and must
+   * not wait for one. Ones written just now are left: more may follow.
+   * @param p the window; every blob it started with was opened
+   */
+  void FlushJoinNew(FlushPipe *p);
   /**
    * @param key a cached blob
    * @return the container that owns it (this one when it is not cached)
@@ -778,8 +802,9 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /**
    * A big file's sync has written its data: before it commits, wait for the
    * other big ones that are still writing (core::BigSyncs::ShouldWait).
+   * @param limit_ns how long at most (core::SyncWaitLimitNs)
    */
-  clio::run::TaskResume AwaitBigSyncs();
+  clio::run::TaskResume AwaitBigSyncs(clio::run::u64 limit_ns);
   /**
    * Join the shared work named `id`: at most one round of it runs at a
    * time, and every caller that arrives while a round runs shares the NEXT
@@ -1057,7 +1082,9 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Dirty bytes written since the last triggered flush started
    *  (flush_dirty_mb). */
   std::atomic<clio::run::u64> dirty_since_flush_{0};
-  /** Files of core::kBigSyncBytes or more being written for a sync. */
+  /** Ranges all flushes together have in flight (FlushHasRoom). */
+  std::atomic<size_t> flush_out_{0};
+  /** Files of core::kMediumSyncBytes or more being written for a sync. */
   core::BigSyncs big_syncs_;
   /** Guards rounds_ only: waiters poll it, and must not hold up the
    *  entry map (mu_) while they do. */

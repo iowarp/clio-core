@@ -52,6 +52,27 @@ static constexpr clio::run::u64 kBigSyncGroupNs = 2000000000ull;
 /** Longest a finished big file waits for the others (ns). */
 static constexpr clio::run::u64 kBigSyncMaxWaitNs = 30000000000ull;
 
+/** Least bytes for a medium file: it waits as a big one does, but not longer
+ *  than SyncWaitLimitNs. A file of many synced together on several nodes has
+ *  only a small part on each. */
+static constexpr clio::run::u64 kMediumSyncBytes = 4ull << 20;
+
+/**
+ * How long a finished file may wait for the others synced with it.
+ * @param bytes what its sync had to write here
+ * @param took_ns how long writing that took
+ * @return 0 for a small file, up to twice \a took_ns for a medium one (its
+ *         sync then takes at most three times as long), else kBigSyncMaxWaitNs
+ */
+inline clio::run::u64 SyncWaitLimitNs(clio::run::u64 bytes,
+                                      clio::run::u64 took_ns) {
+  if (bytes < kMediumSyncBytes) return 0;
+  if (bytes >= kBigSyncBytes || took_ns >= kBigSyncMaxWaitNs / 2) {
+    return kBigSyncMaxWaitNs;
+  }
+  return 2 * took_ns;
+}
+
 /**
  * The big files a module is writing out for syncs at the moment.
  *
@@ -84,11 +105,12 @@ class BigSyncs {
   /**
    * @param done_ns when the asking file was written
    * @param now_ns the time
+   * @param limit_ns how long it may wait at most
    * @return whether it should wait on for another one
    */
-  bool ShouldWait(clio::run::u64 done_ns,
-                  clio::run::u64 now_ns = NowNs()) const {
-    if (now_ns >= done_ns + kBigSyncMaxWaitNs) return false;
+  bool ShouldWait(clio::run::u64 done_ns, clio::run::u64 now_ns = NowNs(),
+                  clio::run::u64 limit_ns = kBigSyncMaxWaitNs) const {
+    if (now_ns >= done_ns + limit_ns) return false;
     std::lock_guard<std::mutex> g(mu_);
     return !starts_.empty() && *starts_.begin() <= done_ns + kBigSyncGroupNs;
   }
