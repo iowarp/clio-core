@@ -805,10 +805,14 @@ TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
     log.Close();
     good_size = fs::file_size(path);
   }
+  {  // a torn record, with zeros behind it
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    out << std::string(17, '\xA5');
+  }
   TxnAppendZeros(path, 1000);
   {
     TransactionLog log;
-    log.Open(path, 1 << 20);  // cuts the zeros, keeps a copy
+    log.Open(path, 1 << 20);  // cuts the tail, keeps a copy
     REQUIRE(fs::file_size(path) == good_size);
     REQUIRE(fs::exists(path + ".bad." + std::to_string(good_size)));
     TxnLogTags(log, 3, 2);
@@ -822,6 +826,58 @@ TEST_CASE("TransactionLog - reopening cuts a bad tail so new records survive",
   REQUIRE(last.tag_name_ == "t4");
   TxnRemove(path + ".bad." + std::to_string(good_size));
   TxnRemove(path);
+}
+
+TEST_CASE("TransactionLog - a killed runtime's shard goes on where it ended",
+          "[cte][txnlog]") {
+  // Records are written over zeros written ahead (Linux). A killed runtime
+  // leaves those zeros: they are the end of the shard, not damage.
+  std::string path = TxnTempFile("txn_reserved");
+  std::string killed = TxnTempFile("txn_reserved_killed");
+  TxnRemove(path);
+  TxnRemove(killed);
+  clio::run::u64 good_size = 0;
+  std::atomic<clio::run::u64> seq{0};
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&seq);
+    log.Open(path, 1 << 20);
+    TxnLogTags(log, 0, 1);
+    const auto length = fs::file_size(path);
+    TxnLogTags(log, 1, 2);
+    REQUIRE(log.Sync());
+    good_size = log.Size();
+#ifdef __linux__
+    REQUIRE(fs::file_size(path) == length);  // it did not grow
+    REQUIRE(length > good_size);
+#endif
+    fs::copy_file(path, killed);
+    log.Close();
+    REQUIRE(fs::file_size(path) == good_size);  // a clean stop leaves none
+    REQUIRE(log.Size() == good_size);
+  }
+  {
+    TransactionLog log;
+    log.SetSeqCounter(&seq);
+    log.Open(killed, 1 << 20);
+    REQUIRE(log.Size() == good_size);
+    REQUIRE_FALSE(fs::exists(killed + ".bad." + std::to_string(good_size)));
+    TxnLogTags(log, 3, 2);
+    log.TruncateThrough(0);  // rewrites the shard, zeros left out
+    TxnLogTags(log, 5, 1);
+    REQUIRE(log.Sync());
+  }
+  TransactionLog reader;
+  reader.Configure(killed, 1 << 20);
+  auto entries = reader.Load();
+  REQUIRE(entries.size() == 6);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    TxnCreateTag tag =
+        TransactionLog::DeserializeCreateTag(entries[i].payload_);
+    REQUIRE(tag.tag_name_ == "t" + std::to_string(i));
+  }
+  TxnRemove(path);
+  TxnRemove(killed);
 }
 
 TEST_CASE("TransactionLog - a record that does not decode ends the shard",
@@ -869,11 +925,12 @@ TEST_CASE("TransactionLog - at most a few cut tails are kept per shard",
   for (int round = 0; round < 6; ++round) {
     {
       TransactionLog log;
-      log.Open(path, 1 << 20);  // cuts the previous round's zeros
+      log.Open(path, 1 << 20);  // cuts the previous round's junk
       TxnLogTags(log, round, 1);
       log.Close();
     }
-    TxnAppendZeros(path, 100);
+    std::ofstream junk(path, std::ios::binary | std::ios::app);
+    junk << std::string(100, '\xA5');
   }
   REQUIRE(copies() == 3);
   for (const auto &e : fs::directory_iterator(fs::path(path).parent_path())) {
@@ -1022,7 +1079,8 @@ TEST_CASE("TransactionLog - a WAL3 shard stays WAL3 until a snapshot",
     TransactionLog reader;
     reader.Configure(path, 1 << 20);
     auto res = reader.LoadChecked();
-    REQUIRE(res.why.empty());
+    // The log is open: zeros written ahead may follow the records.
+    REQUIRE((res.why.empty() || res.zero_tail));
     REQUIRE(res.records.size() == 3);
   }
   log.Close();
@@ -1258,7 +1316,7 @@ TEST_CASE("CommitLog - a shard missing its named seq falls back",
   REQUIRE(commits.Open(pc, 0));
   TxnLogTags(a, 0, 3);  // seq 1..3
   REQUIRE(a.Sync());
-  const clio::run::u64 size_after_3 = std::filesystem::file_size(pa);
+  const clio::run::u64 size_after_3 = a.Size();
   REQUIRE(commits.Append(4, {}));  // round 1: shard already durable
   commits.MarkComplete(4);
   for (int i = 3; i < 6; ++i) {  // seq 4..6, not synced (no TxnLogTags:

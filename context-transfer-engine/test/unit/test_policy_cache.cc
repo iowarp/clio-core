@@ -644,10 +644,14 @@ TEST_CASE("Write-back: partial writes under continuous flushing are exact",
  * @param pool the write-back cache
  * @param tag_name a tag of this case's own
  * @param late_bytes size of the blob written meanwhile
+ * @param cached receives whether that blob was dirty in the cache: it goes
+ *        straight to the persistent pool when the volatile one is full, as an
+ *        earlier case's deletes may leave it for a while
  */
-static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
-                                           const std::string &tag_name,
-                                           size_t late_bytes) {
+static clio::run::u64 FlushedWithLateWriteOnce(const clio::run::PoolId &pool,
+                                               const std::string &tag_name,
+                                               size_t late_bytes,
+                                               bool *cached) {
   auto *fx = Fixture();
   const TagId tag = MakeTag(tag_name);
   const std::string early = Payload(4096, 'e'), late = Payload(late_bytes, 'l');
@@ -658,6 +662,8 @@ static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
   auto flush = c.AsyncFlushData(clio::run::PoolQuery::Local(), 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   const clio::run::u32 put = Put(pool, tag, "late", 0, late);
+  *cached = SizeOn(kPersistentPool, tag, "late") == -1 &&
+            SizeOn(kPersistentPool, tag, "early") == -1;
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   fs::remove(fx->p_.flush_hold);
   flush.Wait();
@@ -669,6 +675,21 @@ static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
   REQUIRE(Get(kPersistentPool, tag, "late", 0, late.size()) == late);
   DropTag(pool, tag);
   return blobs;
+}
+
+/** FlushedWithLateWriteOnce, again until both blobs fit into the cache. */
+static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
+                                           const std::string &tag_name,
+                                           size_t late_bytes) {
+  for (int i = 0; i < 50; ++i) {
+    bool cached = false;
+    const clio::run::u64 blobs = FlushedWithLateWriteOnce(
+        pool, tag_name + std::to_string(i), late_bytes, &cached);
+    if (cached) return blobs;
+    INFO("the volatile pool was full; flushed " << blobs << ", trying again");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return 0;
 }
 
 TEST_CASE("Write-back: a blob written during a continuous flush joins it",

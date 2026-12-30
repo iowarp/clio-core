@@ -489,7 +489,7 @@ class TransactionLog {
     if (magic == kWalMagicV2) MigrateLegacyFile();
     crc_ = is_new ? new_wal4_ && !ForcedWal3() : magic == kWalMagic;
     if (!is_new) CutBadTail();
-    ofs_.open(file_path_, std::ios::binary | std::ios::app);
+    OpenStream(is_new ? 0 : FileLength());
     OpenSyncFd();
     if (is_new && ofs_.is_open()) {
       WriteMagic();
@@ -523,6 +523,11 @@ class TransactionLog {
       max_logged_seq_ = std::max(max_logged_seq_, rec.seq_);
     }
     if (res.foreign || res.valid_end >= res.file_size) return;
+    if (res.zero_tail) {  // the space a killed runtime had written ahead
+      std::error_code ec;
+      fs::resize_file(file_path_, res.valid_end, ec);
+      if (!ec) return;
+    }
     ReportDropped(res);
     const std::string kept =
         file_path_ + ".bad." + std::to_string(res.valid_end);
@@ -663,6 +668,85 @@ class TransactionLog {
   }
 
   /**
+   * Open ofs_ to write from `end` on. On Linux it is no append stream: the
+   * end of the file may be behind zeros written ahead (Reserve).
+   * @param end where the next record goes
+   */
+  void OpenStream(clio::run::u64 end) {
+    ofs_.open(file_path_, std::ios::binary | std::ios::app);
+#ifdef __linux__
+    if (ofs_.is_open()) {
+      ofs_.close();  // it created the file if there was none
+      ofs_.open(file_path_, std::ios::binary | std::ios::in | std::ios::out);
+      if (ofs_.is_open()) ofs_.seekp(static_cast<std::streamoff>(end));
+    }
+#endif
+    end_.store(end);
+    reserved_ = end;
+  }
+
+  /**
+   * Close ofs_ and cut off the zeros written ahead. After a failed write the
+   * file stays as it is: end_ may not be where its records end.
+   */
+  void CloseStream() {
+    ofs_.flush();
+    const bool good = !ofs_.fail();
+    ofs_.close();
+#ifdef __linux__
+    if (good && reserved_ > end_.load() && sync_fd_ >= 0 &&
+        ::ftruncate(sync_fd_, static_cast<off_t>(end_.load())) == 0) {
+      reserved_ = end_.load();
+    }
+#else
+    (void)good;
+#endif
+  }
+
+  /** Zeros written ahead of the records at a time (Linux, WAL4 only). */
+  static constexpr clio::run::u64 kReserveBytes = 1ull << 20;
+
+  /**
+   * Write zeros ahead if the next record would make the file longer (mu_
+   * held). A file that keeps its length is synced without the file system's
+   * own metadata, and the drive takes such syncs of several shards together.
+   * A load takes the zeros for the end; WAL3 records have no checksum to tell
+   * a torn one by, so such a shard gets none. Best effort: without the zeros
+   * the record extends the file.
+   * @param bytes length of the record about to be written
+   */
+  void Reserve(clio::run::u64 bytes) {
+#ifdef __linux__
+    const clio::run::u64 end = end_.load();
+    if (!crc_ || sync_fd_ < 0 || end + bytes <= reserved_) return;
+    const std::string zeros(bytes + kReserveBytes, '\0');
+    const ssize_t n = ::pwrite(sync_fd_, zeros.data(), zeros.size(),
+                               static_cast<off_t>(end));
+    if (n > 0) {
+      reserved_ = std::max(reserved_, end + static_cast<clio::run::u64>(n));
+    }
+#else
+    (void)bytes;
+#endif
+  }
+
+  /**
+   * Make what `fd` names durable, its length included.
+   * @param fd the file
+   * @return true on success
+   */
+  static bool SyncFd(int fd) {
+#ifdef __linux__
+    return ::fdatasync(fd) == 0;
+#elif !defined(_WIN32)
+    return ::fsync(fd) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
+  }
+
+  /**
    * Open the descriptor Sync() fsyncs: the file ofs_ writes, not whatever
    * the path names when Sync runs. A path renamed over (compaction) or
    * unlinked would otherwise sync another file, or fail with ENOENT.
@@ -671,7 +755,7 @@ class TransactionLog {
 #ifndef _WIN32
     CloseSyncFd();
     if (ofs_.is_open()) {
-      sync_fd_ = ::open(file_path_.c_str(), O_RDONLY | O_CLOEXEC);
+      sync_fd_ = ::open(file_path_.c_str(), O_RDWR | O_CLOEXEC);
     }
 #endif
   }
@@ -734,11 +818,9 @@ class TransactionLog {
    * held).
    */
   void CloseFile() {
-    if (ofs_.is_open()) {
-      ofs_.flush();
-      ofs_.close();
-    }
+    if (ofs_.is_open()) CloseStream();
     CloseSyncFd();
+    end_.store(0);
   }
 
   /**
@@ -971,7 +1053,7 @@ class TransactionLog {
     }
     errno = 0;
 #ifndef _WIN32
-    const bool ok = fd >= 0 ? ::fsync(fd) == 0 : FsyncPath(file_path_);
+    const bool ok = fd >= 0 ? SyncFd(fd) : FsyncPath(file_path_);
 #else
     (void)fd;
     const bool ok = FsyncPath(file_path_);
@@ -1094,8 +1176,14 @@ class TransactionLog {
     return FsyncParentDir(path);
   }
 
-  /** Return current on-disk file size */
+  /** @return bytes of records in the file, without zeros written ahead */
   clio::run::u64 Size() const {
+    const clio::run::u64 end = end_.load();
+    return end != 0 ? end : FileLength();
+  }
+
+  /** @return the file's length on disk (0 if there is none) */
+  clio::run::u64 FileLength() const {
     namespace fs = std::filesystem;
     // Non-throwing: a file removed concurrently (exists() then file_size()
     // raced) threw filesystem_error out of a coroutine and aborted the
@@ -1112,6 +1200,7 @@ class TransactionLog {
     clio::run::u64 file_size = 0;    /**< bytes considered (file size, or the limit) */
     bool foreign = false;            /**< the file does not open with a known magic */
     bool newer = false;              /**< written by a newer build: refused */
+    bool zero_tail = false;          /**< only zeros follow the last record */
     std::string why;                 /**< why reading stopped before file_size */
   };
 
@@ -1233,7 +1322,33 @@ class TransactionLog {
     if (res.valid_end < file_size && res.why.empty()) {
       res.why = "a record header is cut short";
     }
+    res.zero_tail = checked && res.valid_end < file_size &&
+                    OnlyZeros(file_path_, res.valid_end, file_size);
     return res;
+  }
+
+  /**
+   * @param path a file
+   * @param from first byte to look at
+   * @param to end of the range
+   * @return whether that range could be read and holds only zeros
+   */
+  static bool OnlyZeros(const std::string &path, clio::run::u64 from,
+                        clio::run::u64 to) {
+    std::ifstream in(path, std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(from));
+    std::vector<char> buf(64 * 1024);
+    while (from < to) {
+      const size_t n = static_cast<size_t>(
+          std::min<clio::run::u64>(buf.size(), to - from));
+      in.read(buf.data(), static_cast<std::streamsize>(n));
+      if (static_cast<size_t>(in.gcount()) != n) return false;
+      for (size_t i = 0; i < n; ++i) {
+        if (buf[i] != 0) return false;
+      }
+      from += n;
+    }
+    return true;
   }
 
   /**
@@ -1242,6 +1357,7 @@ class TransactionLog {
    */
   void ReportDropped(const LoadResult &res) const {
     if (res.foreign || res.valid_end >= res.file_size) return;
+    if (res.zero_tail) return;  // space written ahead: nothing was lost
     HLOG(kError,
          "TransactionLog: {}: {} at offset {}; kept {} records, dropped the "
          "last {} bytes",
@@ -1331,18 +1447,23 @@ class TransactionLog {
     }
     const bool tail_ok =
         kept_ok && (legacy || !to_wal4 || CopyTail(tmp, end));
-    if (was_open) ofs_.close();
+    clio::run::u64 now = Size();  // unless it is replaced
+    if (was_open) CloseStream();
     CloseSyncFd();
+    end_.store(0);
     if (!tail_ok || !DurableReplace(tmp, file_path_)) {
       HLOG(kError, "TransactionLog: could not rewrite {}; keeping it whole",
            file_path_);
-    } else if (to_wal4) {
-      crc_ = true;
-      new_wal4_ = true;
+    } else {
+      now = FileLength();
+      if (to_wal4) {
+        crc_ = true;
+        new_wal4_ = true;
+      }
     }
     // A deactivated shard (volatile core) stays closed.
     if (was_open) {
-      ofs_.open(file_path_, std::ios::binary | std::ios::app);
+      OpenStream(now);
       OpenSyncFd();
     }
   }
@@ -1569,6 +1690,12 @@ class TransactionLog {
   std::string file_path_;
   clio::run::u64 capacity_bytes_ = 0;
   std::ofstream ofs_;
+  /** Bytes in a record before its payload: type, seq and size. */
+  static constexpr clio::run::u64 kRecordHeader = 1 + 8 + 4;
+  /** Where the next record goes; 0 while the shard is closed. Changed with
+   *  mu_ held, read by Size() without. */
+  std::atomic<clio::run::u64> end_{0};
+  clio::run::u64 reserved_ = 0;  /**< file length: zeros from end_ on */
   /** Records were written since the last successful Sync() (guarded by
    *  mu_). Set conservatively: a failed or skipped durable rewrite keeps it. */
   bool dirty_ = false;
@@ -1623,6 +1750,7 @@ class TransactionLog {
   void WriteMagic() {
     uint32_t magic = crc_ ? kWalMagic : kWalMagicV3;
     ofs_.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    end_.store(sizeof(magic));
     // Out of the stream buffer at once: the store's framing is read from
     // the files' magics (FileMagic), also before any record is logged.
     ofs_.flush();
@@ -1646,8 +1774,12 @@ class TransactionLog {
   void WriteRecord(TxnType type, const std::vector<char> &payload) {
     if (!ofs_.is_open()) return;
     const clio::run::u64 seq = NextSeq();
+    const clio::run::u64 bytes = kRecordHeader + payload.size() +
+                                 (crc_ ? sizeof(uint32_t) : 0);
+    Reserve(bytes);
     WriteRecordTo(ofs_, type, seq, payload, crc_);
     ofs_.flush();
+    end_.store(end_.load() + bytes);
     dirty_ = true;
     max_logged_seq_ = std::max(max_logged_seq_, seq);
   }
