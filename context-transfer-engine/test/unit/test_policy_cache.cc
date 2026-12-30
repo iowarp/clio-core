@@ -51,6 +51,7 @@
 #include <iostream>
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/cache_base/cache_base.h>
 #include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/core_config.h>
@@ -699,6 +700,46 @@ TEST_CASE("Write-back: a blob written during a continuous flush joins it",
   REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_small", 4096) == 1);
   // Without continuous flushing a flush takes what was dirty at its start.
   REQUIRE(FlushedWithLateWrite(kBackPool, "pc_wb_no_join", 65536) == 1);
+}
+
+TEST_CASE("Write-back: a background flush leaves a blob with a hole",
+          "[cte][policy_cache][write_back]") {
+  // Persistent would fill the hole with zeros, and the late writer's bytes
+  // would go over them. Only the cache's own flushes wait for it.
+  Fixture();
+  const TagId tag = MakeTag("pc_wb_hole");
+  const std::string part = Payload(4096, 'p');
+  const long long two = 2 * static_cast<long long>(part.size());
+  auto background = [] {
+    clio::cte::core::Client c(kBackPool);
+    auto f = c.AsyncFlushData(clio::run::PoolQuery::Local(),
+                              clio::cte::cache_base::kBackgroundFlush);
+    f.Wait();
+    REQUIRE(f->GetReturnCode() == 0);
+  };
+  REQUIRE(FlushCache(kBackPool) == 0);
+  for (const char *name : {"filled", "synced"}) {
+    REQUIRE(Put(kBackPool, tag, name, part.size(), part) == 0);
+  }
+  REQUIRE(Put(kBackPool, tag, "whole", 0, part) == 0);
+  background();
+  REQUIRE(SizeOn(kPersistentPool, tag, "whole") == two / 2);
+  REQUIRE(SizeOn(kPersistentPool, tag, "filled") == -1);
+  REQUIRE(SizeOn(kPersistentPool, tag, "synced") == -1);
+  // Filled, it goes with the next one.
+  REQUIRE(Put(kBackPool, tag, "filled", 0, part) == 0);
+  background();
+  REQUIRE(Get(kPersistentPool, tag, "filled", 0, two) == part + part);
+  REQUIRE(SizeOn(kPersistentPool, tag, "synced") == -1);
+  // A caller's flush takes it as it is; the hole reads as zeros.
+  REQUIRE(FlushCache(kBackPool) == 0);
+  REQUIRE(Get(kPersistentPool, tag, "synced", 0, two) ==
+          std::string(part.size(), '\0') + part);
+  // Appending to what is stored makes no hole.
+  REQUIRE(Put(kBackPool, tag, "filled", two, part) == 0);
+  background();
+  REQUIRE(SizeOn(kPersistentPool, tag, "filled") == two + two / 2);
+  DropTag(kBackPool, tag);
 }
 
 TEST_CASE("Write-back: a batch of partial writes is absorbed",

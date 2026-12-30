@@ -70,6 +70,11 @@ GLOBAL_CROSS_CONST clio::run::u32 kCopiesFlush = 2;      ///< flush, keep
 /** Highest method id + 1 across the policy cache modules. */
 GLOBAL_CROSS_CONST clio::run::u32 kCacheMaxMethodId = 101;
 
+/** FlushDataTask::target_persistence_level_ of a flush this cache starts by
+ *  itself (periodic, or enough dirty data): it may leave blobs with holes for
+ *  a later one. Any other caller gets every dirty byte flushed. */
+GLOBAL_CROSS_CONST int kBackgroundFlush = -1;
+
 /** A byte range [first, second) of a blob. */
 using Extent = std::pair<clio::run::u64, clio::run::u64>;
 
@@ -279,6 +284,20 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     std::vector<Extent> dirty_;    ///< ranges newer than persistent
     clio::run::u64 last_ns_ = 0;   ///< LRU
     clio::run::u64 written_ns_ = 0;  ///< last write to dirty_ (steady clock)
+    clio::run::u64 stored_end_ = 0;  ///< end of what this copy flushed so far
+    /**
+     * @return whether flushing dirty_ leaves a gap nobody wrote yet, as far
+     *         as this copy knows. The persistent core fills such a gap with
+     *         zeros, and the bytes that belong there are written over them.
+     */
+    bool HasHole() const {
+      clio::run::u64 end = stored_end_;
+      for (const Extent &x : dirty_) {
+        if (x.first > end) return true;
+        end = std::max(end, x.second);
+      }
+      return false;
+    }
     /** @return how many bytes dirty_ covers */
     clio::run::u64 DirtyBytes() const {
       clio::run::u64 sum = 0;
@@ -544,6 +563,13 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    *  tag, or all), sorted by key. */
   std::vector<std::pair<std::string, clio::run::u64>> DirtyKeysOf(
       const TagId *tag);
+  /**
+   * The blobs a background flush leaves for a later one: those with a hole
+   * (Entry::HasHole) and a recent write, the last written first.
+   * @param max_bytes dirty bytes they may hold together (0: leave none)
+   * @return their keys
+   */
+  std::set<std::string> BlobsToLeave(clio::run::u64 max_bytes);
   /** One dirty range of a flush in flight (FlushAll). */
   struct FlushOp {
     size_t key_ = 0;  ///< index into the flush's FlushKey list
@@ -658,9 +684,14 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @param rc set to the first failure, else 0
    * @param stats when not null: the blobs and bytes this call made durable
    *        (added to, not reset)
+   * @param may_leave dirty bytes of blobs with holes it may leave for a later
+   *        flush (BlobsToLeave); 0: everything is flushed
+   * @param left when not null: set when it left any
    */
   clio::run::TaskResume FlushAll(TagId tag, bool all_tags, clio::run::u32 *rc,
-                                 FlushStats *stats = nullptr);
+                                 FlushStats *stats = nullptr,
+                                 clio::run::u64 may_leave = 0,
+                                 bool *left = nullptr);
   /**
    * Add the blobs of a flush that landed (FlushKey::flushed_) to the stats
    * and to the cache's counters.
@@ -678,13 +709,17 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   void TraceRound(const std::vector<FlushKey> &away,
                   const std::vector<FlushKey> &here, clio::run::u64 start_ns);
   /**
-   * Join the shared "flushall" round (every dirty copy of this container):
-   * the periodic flush, fill-level flushes, stop flushes and Destroy share it.
+   * Join the shared round that flushes every dirty copy of this container:
+   * fill-level flushes, stop flushes and Destroy share it. The flushes this
+   * cache starts by itself (kBackgroundFlush) share another one, which may
+   * leave blobs with holes for later (BlobsToLeave).
    * @param rc set to the round's result
    * @param stats set to the round's flushed blobs and bytes
+   * @param background join the round that may leave blobs
    */
   clio::run::TaskResume FlushEverythingShared(clio::run::u32 *rc,
-                                              FlushStats *stats);
+                                              FlushStats *stats,
+                                              bool background = false);
   /**
    * Flush everything dirty here until nothing is left, bounded in rounds, for
    * a write-back Destroy (BeginDrain must have run). With no_flush only the

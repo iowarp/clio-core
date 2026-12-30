@@ -859,6 +859,11 @@ compose:
     # Continuous flushing: start a flush whenever this many MiB of new dirty
     # data were written since the last one started, so flushing keeps pace
     # with the writes and an fsync finds little left to do. 0 = off.
+    # The flushes this cache starts by itself (this one and the timer's) leave
+    # a blob with a gap nobody wrote yet for up to 30 s after its last write,
+    # up to a quarter of the volatile core: the persistent core would write
+    # zeros into the gap, and the data that belongs there over them. An fsync,
+    # a full cache and a stop flush such blobs too.
     flush_dirty_mb: 256
     # Write around: a write of at least this many KiB to a blob this node owns
     # and holds no copy of goes straight to the persistent core. Buffering a
