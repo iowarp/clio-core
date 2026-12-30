@@ -49,6 +49,7 @@
 
 #include <clio_runtime/bdev/bdev_client.h>
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/shared_client.h>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
@@ -541,10 +542,8 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u64 turn_no_ = 0;        ///< turns taken
   /** Bytes a waited-for tag flushes before the next one's turn. */
   static constexpr clio::run::u64 kTurnBytes = 1ull << 20;
-  /** Files of kBigLandBytes or more that a kSyncTogether sync waits for. */
+  /** Files of core::kBigSyncBytes or more that a kSyncTogether sync waits for. */
   std::atomic<clio::run::u32> big_landings_{0};
-  /** Least staged bytes for a file to count in big_landings_. */
-  static constexpr clio::run::u64 kBigLandBytes = 64ull << 20;
   /** Every so many turns, one is stage_'s. */
   static constexpr clio::run::u64 kOldestTurn = 4;
   /** TagKey -> progress of each tag with ranges not landed (stage_mu_). */

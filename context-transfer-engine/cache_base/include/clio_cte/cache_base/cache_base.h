@@ -46,6 +46,7 @@
 
 #include <clio_runtime/clio_runtime.h>
 #include <clio_runtime/admin/admin_tasks.h>
+#include <clio_cte/core/big_sync.h>
 #include <clio_cte/core/blob_batch.h>
 #include <clio_cte/core/blob_placement.h>
 #include <clio_cte/core/core_client.h>
@@ -775,6 +776,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    */
   clio::run::TaskResume FlushTagShared(TagId tag, clio::run::u32 *rc);
   /**
+   * A big file's sync has written its data: before it commits, wait until no
+   * other big one is still writing, for at most as long as this one took.
+   * @param took_ns how long this file took
+   */
+  clio::run::TaskResume AwaitBigSyncs(clio::run::u64 took_ns);
+  /**
    * Join the shared work named `id`: at most one round of it runs at a
    * time, and every caller that arrives while a round runs shares the NEXT
    * round (which starts after the caller arrived, so it covers everything
@@ -1005,6 +1012,11 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
    * @return true when this container holds a dirty copy of one of its blobs
    */
   bool TagDirty(const TagId &tag);
+  /**
+   * @param tag a tag
+   * @return bytes of it buffered here that are not in the persistent tier
+   */
+  clio::run::u64 TagDirtyBytes(const TagId &tag);
   /** Copies kept on the eviction list between scans. */
   static constexpr size_t kVictimQueue = 256;
   /** Eviction list (RefillVictims / TakeVictim). Guarded by mu_. */
@@ -1046,6 +1058,8 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
   /** Dirty bytes written since the last triggered flush started
    *  (flush_dirty_mb). */
   std::atomic<clio::run::u64> dirty_since_flush_{0};
+  /** Files of core::kBigSyncBytes or more being written for a sync. */
+  std::atomic<clio::run::u32> big_syncs_{0};
   /** Guards rounds_ only: waiters poll it, and must not hold up the
    *  entry map (mu_) while they do. */
   std::mutex round_mu_;

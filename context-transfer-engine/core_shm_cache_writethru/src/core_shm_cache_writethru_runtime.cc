@@ -513,27 +513,6 @@ clio::run::TaskResume Runtime::DelTag(
   CLIO_TASK_BODY_END
 }
 
-namespace {
-/** Counts a big file among those landing until Done or destruction. */
-class BigLanding {
- public:
-  explicit BigLanding(std::atomic<clio::run::u32> *n) : n_(n) {
-    if (n_ != nullptr) n_->fetch_add(1);
-  }
-  BigLanding(const BigLanding &) = delete;
-  BigLanding &operator=(const BigLanding &) = delete;
-  ~BigLanding() { Done(); }
-  /** The file has landed, or its sync gave up. */
-  void Done() {
-    if (n_ != nullptr) n_->fetch_sub(1);
-    n_ = nullptr;
-  }
-
- private:
-  std::atomic<clio::run::u32> *n_;  ///< null: not a big file, or done
-};
-}  // namespace
-
 clio::run::TaskResume Runtime::AwaitBigLandings(double took_ms) {
   CLIO_TASK_BODY_BEGIN
   {
@@ -564,8 +543,8 @@ clio::run::TaskResume Runtime::LandOnly(
     const double t0 = WallMs();
     const bool big =
         (task->sync_flags_ & clio::cte::core::kSyncTogether) != 0 &&
-        WaitedBytes(task->tag_id_) >= kBigLandBytes;
-    BigLanding landing(big ? &big_landings_ : nullptr);
+        WaitedBytes(task->tag_id_) >= clio::cte::core::kBigSyncBytes;
+    clio::cte::core::BigSync landing(big ? &big_landings_ : nullptr);
     while (held() || !Landed(&left)) {
       if (WallMs() - t0 > kLandBarrierMaxMs) {
         HLOG(kWarning, "shm cache {}: buffered writes did not land within "

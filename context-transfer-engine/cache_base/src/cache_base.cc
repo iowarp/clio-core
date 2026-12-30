@@ -101,6 +101,8 @@ constexpr size_t kMaxMissCounts = 1u << 20;
 constexpr clio::run::u32 kTooBigToFill = ~0u;
 /** Wait between checks for buffered puts to finish during a drain (us). */
 constexpr double kDrainPollUs = 10.0;
+/** Poll interval while big files wait for each other (us). */
+constexpr double kTogetherPollUs = 500.0;
 /** Flush rounds a write-back Destroy runs before it gives up on dirty data. */
 constexpr clio::run::u32 kUnplugFlushRounds = 8;
 
@@ -722,6 +724,12 @@ void CacheBase::UnindexDirty(const std::string &key) {
 bool CacheBase::TagDirty(const TagId &tag) {
   std::lock_guard<std::mutex> g(mu_);
   return dirty_tags_.count(TagKey(tag.major_, tag.minor_)) != 0;
+}
+
+clio::run::u64 CacheBase::TagDirtyBytes(const TagId &tag) {
+  clio::run::u64 bytes = 0;
+  for (const auto &key : DirtyKeysOf(&tag)) bytes += key.second;
+  return bytes;
 }
 
 std::vector<std::pair<std::string, clio::run::u64>> CacheBase::DirtyKeysOf(
@@ -2706,6 +2714,18 @@ clio::run::TaskResume CacheBase::TruncateBlob(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::AwaitBigSyncs(clio::run::u64 took_ns) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    const clio::run::u64 until = NowNs() + took_ns;
+    while (big_syncs_.load() != 0 && NowNs() < until) {
+      CLIO_CO_AWAIT(clio::run::yield(kTogetherPollUs));
+    }
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::SyncTag(
     clio::run::shared_ptr<core::SyncTagTask> &task) {
   CLIO_TASK_BODY_BEGIN
@@ -2743,6 +2763,9 @@ clio::run::TaskResume CacheBase::SyncTag(
       task->SetReturnCode(rc);
       CLIO_CO_RETURN;
     }
+    const clio::run::u64 start_ns = NowNs();
+    const bool big = TagDirtyBytes(task->tag_id_) >= core::kBigSyncBytes;
+    core::BigSync big_sync(big ? &big_syncs_ : nullptr);
     const unsigned long long t0 = ev::Now();
     CLIO_CO_AWAIT(FlushTagShared(task->tag_id_, &rc));
     const unsigned long long t1 = ev::Now();
@@ -2755,6 +2778,9 @@ clio::run::TaskResume CacheBase::SyncTag(
       CLIO_CO_AWAIT(TagCopiesEverywhere(task->tag_id_, kCopiesFlush, &rc));
       ev::Span(ev::kWbSyncAll, t1, ev::Now());
     }
+    // The commit below flushes the drives: big files synced together share it.
+    big_sync.Done();
+    if (big && rc == 0) CLIO_CO_AWAIT(AwaitBigSyncs(NowNs() - start_ns));
     if (rc != 0) {
       // Any put no-space code: a tier with no room or a device that refused
       // the bytes (rc 28, e.g. a full DAOS pool) is ENOSPC, not EIO.
