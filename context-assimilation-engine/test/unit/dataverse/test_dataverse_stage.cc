@@ -16,6 +16,7 @@
 // the manifest, and the error paths. Needs curl on PATH.
 
 #include <clio_cae/core/factory/dataverse.h>
+#include <clio_cae/core/factory/http_fetch.h>
 #include <clio_cae/core/factory/http_auth.h>
 
 #include <arpa/inet.h>
@@ -436,6 +437,25 @@ TEST_CASE("dataverse_stage_web_zip", "[dataverse][stage]") {
   auto m = cae::DataverseStage(base + "/web/799/gone.zip", {"*.zip/*"}, {},
                                dir, "", false, nullptr);
   REQUIRE(!m.ok);
+}
+
+TEST_CASE("dataverse_stage_browser_check_is_not_retried", "[dataverse][stage]") {
+  auto &s = Server();
+  const std::string base = "http://127.0.0.1:" + std::to_string(s.Port());
+  const std::string dir = TmpDir() + "/check";
+  // A zip whose directory is wanted, then a file fetched whole.
+  s.browser_checks = 0;
+  auto z = cae::DataverseStage(base + "/web/check/a.zip", {"*.zip/*"}, {}, dir,
+                               "", false, nullptr);
+  REQUIRE(!z.ok);
+  REQUIRE(cae::IsBrowserCheckError(z.error));
+  REQUIRE(s.browser_checks == 1);
+  s.browser_checks = 0;
+  auto f = cae::DataverseStage(base + "/web/check/a.h5", {}, {}, dir, "",
+                               false, nullptr);
+  REQUIRE(!f.ok);
+  REQUIRE(cae::IsBrowserCheckError(f.error));
+  REQUIRE(s.browser_checks == 1);
 }
 
 TEST_CASE("dataverse_parse_web_url", "[dataverse]") {

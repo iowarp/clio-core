@@ -61,12 +61,12 @@ test -n "$B" && test -f "${B}/compile_commands.json" || {
 B="$(cd "$B" && pwd)"
 
 # The transpiler: the one the build tree made (-DCLIO_RUN_ENABLE_COROC=ON),
-# else a standalone context-runtime/coroc/build.sh build.
+# else a standalone context-runtime/coroc/scripts/build.sh build.
 if [[ -z "${COROC:-}" ]]; then
   COROC="${W}/build-coroc/clio-coroc"
   [[ -x "${B}/bin/clio-coroc" ]] && COROC="${B}/bin/clio-coroc"
 fi
-test -x "${COROC}" || { echo "no transpiler at ${COROC} -- configure with -DCLIO_RUN_ENABLE_COROC=ON or run context-runtime/coroc/build.sh" >&2; exit 1; }
+test -x "${COROC}" || { echo "no transpiler at ${COROC} -- configure with -DCLIO_RUN_ENABLE_COROC=ON or run context-runtime/coroc/scripts/build.sh" >&2; exit 1; }
 
 GVI=context-transfer-engine/adapter/gpu_vector/include
 BD=context-transfer-engine/adapter/gpu_vector/benchmark/$DIR

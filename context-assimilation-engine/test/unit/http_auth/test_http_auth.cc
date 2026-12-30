@@ -207,6 +207,25 @@ TEST_CASE("http_fetch_probe_parses_ranges_and_redirects", "[http_fetch]") {
   REQUIRE(bad.total == -1);
 }
 
+TEST_CASE("http_fetch_probe_recognizes_a_browser_check", "[http_fetch]") {
+  auto p = cae::http_detail::ParseProbeHeaders(
+      "HTTP/2 403 \r\ncontent-type: text/html; charset=UTF-8\r\n"
+      "cf-mitigated: challenge\r\nserver: cloudflare\r\n\r\n");
+  REQUIRE(p.status == 403);
+  REQUIRE(p.browser_check);
+
+  // An ordinary 403, also from Cloudflare, is not one.
+  auto plain = cae::http_detail::ParseProbeHeaders(
+      "HTTP/2 403 \r\nserver: cloudflare\r\n\r\n");
+  REQUIRE_FALSE(plain.browser_check);
+
+  // Only the final response counts.
+  auto later = cae::http_detail::ParseProbeHeaders(
+      "HTTP/2 403 \r\ncf-mitigated: challenge\r\n\r\n"
+      "HTTP/2 200 \r\ncontent-length: 5\r\n\r\n");
+  REQUIRE_FALSE(later.browser_check);
+}
+
 TEST_CASE("http_auth_client_key", "[http_auth]") {
   const std::string ini =
       "[physionet.org]\nuser = u\npassword = p\nclient = WGET\n"

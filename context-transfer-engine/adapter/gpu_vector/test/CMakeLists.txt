@@ -1032,7 +1032,7 @@ endif()
 # development files that a plain clio build does not:
 #   -DCLIO_RUN_ENABLE_COROC=ON -DCLIO_GV_COROC=ON   (built in this tree)
 #   -DCLIO_GV_COROC=<path>                          (a prebuilt clio-coroc,
-#                                     e.g. from context-runtime/coroc/build.sh)
+#                                     e.g. from context-runtime/coroc/scripts/build.sh)
 #
 #   ctest -L gv_dist_newcoro        # CUDA, 2 nodes, resident
 #   ctest -L gv_dist_ooc_newcoro    # CUDA, 2 nodes, under eviction
@@ -1070,7 +1070,7 @@ if(CLIO_CORE_ENABLE_CUDA AND CLIO_CORE_ENABLE_DOCKER_TESTS AND CLIO_GV_COROC)
     if(NOT _gv_coroc_in_tree AND NOT EXISTS ${_gv_coroc})
         message(WARNING
             "CLIO_GV_COROC is set but ${_gv_coroc} does not exist -- run "
-            "context-runtime/coroc/build.sh, or configure with "
+            "context-runtime/coroc/scripts/build.sh, or configure with "
             "-DCLIO_RUN_ENABLE_COROC=ON. The newcoro docker gates are NOT "
             "registered.")
     else()

@@ -6,9 +6,11 @@
  */
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cae/core/constants.h>
 #include <clio_cae/core/factory/binary_file_assimilator.h>
 #include <clio_cae/core/factory/dataverse.h>
 #include <clio_cae/core/factory/dataverse_file_assimilator.h>
+#include <clio_cae/core/factory/http_fetch.h>
 #include <clio_cae/core/factory/path_policy.h>
 #ifdef CAE_ENABLE_VIDEO
 #include <clio_cae/core/factory/video_hdf5.h>
@@ -145,7 +147,7 @@ clio::run::TaskResume DataverseFileAssimilator::Schedule(
   if (!staged.ok) {
     HLOG(kError, "DataverseFileAssimilator: {} FAILED: {}", ctx.src,
          staged.error);
-    error_code = -13;
+    error_code = IsBrowserCheckError(staged.error) ? kBrowserCheckError : -13;
     CLIO_CO_RETURN;
   }
   HLOG(kInfo,

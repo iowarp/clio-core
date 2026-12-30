@@ -36,8 +36,8 @@ if [[ -z "${LLVM_ROOT}" || ! -x "${LLVM_ROOT}/bin/llvm-config" ]]; then
   exit 1
 fi
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT="${1:-${HERE}/../../build-coroc}"
+COROC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${1:-${COROC_DIR}/../../build-coroc}"
 mkdir -p "${OUT}"
 
 CFG="${LLVM_ROOT}/bin/llvm-config"
@@ -101,7 +101,7 @@ g++ -std=c++20 -O2 ${RTTI_FLAG} \
     -D__STDC_LIMIT_MACROS \
     -DCLIO_COROC_RESOURCE_DIR="\"${RESOURCE_DIR}\"" \
     -DCLIO_COROC_GCC_TOOLCHAIN="\"${GCC_TOOLCHAIN}\"" \
-    "${HERE}/main.cc" \
+    "${COROC_DIR}/main.cc" \
     -L"${STUB}" -Wl,-rpath,"${LIBDIR}" \
     -Wl,-rpath,/usr/lib/"$(uname -m)"-linux-gnu \
     ${LIBS} \

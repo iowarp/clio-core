@@ -10,7 +10,7 @@ J=${J:-32}
 SP=$(ls -d /home/llogan/spack/opt/spack/linux-icelake/* | tr '\n' ';')
 mkdir -p "$B"
 step() { echo "=== $*"; "$@"; local rc=$?; [ $rc -eq 0 ] || { echo "MAKE_EXIT $rc ($1)"; exit $rc; }; }
-step bash "$SRC/context-runtime/coroc/build.sh" "$B/coroc"
+step bash "$SRC/context-runtime/coroc/scripts/build.sh" "$B/coroc"
 step cmake -S "$SRC" -B "$B" -G "Unix Makefiles" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="${EXTRA_CXX_FLAGS:-}" \

@@ -92,7 +92,7 @@ cap hit; the tier runs use 1 MB pages.
 ## How to build and run
 
 ```
-context-runtime/coroc/build.sh                                   # the transpiler, spack LLVM 22
+context-runtime/coroc/scripts/build.sh                                   # the transpiler, spack LLVM 22
 AOT=1 benchmark/build_newcoro_aurora_all.sh            # transpile + AOT for pvc, links against build-fresh
 SKIP=lammps_md benchmark/submit_newcoro_aurora.sh      # one job per benchmark, sequential
 benchmark/submit_one_aurora.sh weights mytag "" --repeat 1   # one benchmark, any tag

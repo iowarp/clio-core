@@ -41,6 +41,7 @@
 #define CLIO_CAE_CORE_OMNI_LOADER_H_
 
 #include <clio_cae/core/factory/assimilation_ctx.h>
+#include <clio_cae/core/omni_local_copy.h>
 #include <clio_cae/core/omni_run.h>
 
 #include <string>
@@ -62,10 +63,15 @@ namespace clio::cae::core {
  * a transfer with `run:` throws, so a caller that does not execute run steps
  * can never ingest the untransformed source by accident.
  *
+ * A transfer from an http(s) URL may name a `local_copy:` and its `sha256:` (see
+ * omni_local_copy.h). They go to *copies, for ApplyLocalCopies; with copies
+ * null such a transfer throws, for the same reason.
+ *
  * Keys the loader does not know are logged as warnings, not ignored silently.
  */
 std::vector<AssimilationCtx> LoadOmni(const std::string& omni_path,
-                                      std::vector<RunStep>* runs = nullptr);
+                                      std::vector<RunStep>* runs = nullptr,
+                                      std::vector<LocalCopy>* copies = nullptr);
 
 }  // namespace clio::cae::core
 
