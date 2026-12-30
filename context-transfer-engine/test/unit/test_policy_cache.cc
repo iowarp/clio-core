@@ -397,6 +397,20 @@ static clio::run::u32 FlushCache(const clio::run::PoolId &pool) {
   return f->GetReturnCode();
 }
 
+/**
+ * Delete a tag and its cached copies. A case that fills the small volatile
+ * core calls this last: the caches share that core, and one cannot evict
+ * what another put there, so a later case's optional fill would find no room.
+ * @param pool the cache the tag was written through
+ * @param tag the tag
+ */
+static void DropTag(const clio::run::PoolId &pool, const TagId &tag) {
+  clio::cte::core::Client c(pool);
+  auto f = c.AsyncMultiDelTag({tag}, clio::run::PoolQuery::Local());
+  f.Wait();
+  REQUIRE(f->GetReturnCode() == 0);
+}
+
 TEST_CASE("Config - durability: stated wins, else inferred from bdevs",
           "[cte][policy_cache][config]") {
   const std::string pers_file = R"(
@@ -587,6 +601,10 @@ TEST_CASE("Write-back: concurrent partial writes under eviction are exact",
   }
   INFO("blobs wrong on persistent after the flush: " << bad_pers);
   REQUIRE(bad_pers == 0);
+  DropTag(kBackPool, tag);
+  for (int b = 0; b < kBlobs; ++b) {
+    REQUIRE(SizeOn(kVolatilePool, tag, "s" + std::to_string(b)) == -1);
+  }
 }
 
 TEST_CASE("Write-back: a batch of partial writes is absorbed",
@@ -925,6 +943,7 @@ TEST_CASE("Write-back: eviction under a small volatile core loses nothing",
     REQUIRE(Get(kPersistentPool, tag, "e" + std::to_string(i), 0, kMiB) ==
             vals[i]);
   }
+  DropTag(kBackPool, tag);
 }
 
 TEST_CASE("Write-back: volatile-full fallback to persistent",
