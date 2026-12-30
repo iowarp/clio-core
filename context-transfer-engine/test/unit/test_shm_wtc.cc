@@ -1309,7 +1309,7 @@ TEST_CASE("ShmWtc - a small tag's sync takes turns with a big one's",
  */
 static void LandBigTagsTogether(bool together) {
   namespace core = clio::cte::core;
-  constexpr int kLess = 66;  // MiB: just past what counts as big
+  constexpr int kLess = 80;  // MiB: big, even without the few being sent
   constexpr int kMore = 100;
   // flushed_ moves just after a tag counts as landed: a few ranges of slack.
   constexpr clio::run::u64 kSlack = 8;
