@@ -237,6 +237,7 @@ struct Run {
       std::string url;
       if (!DataUrl(id, refresh, &url, err)) return false;
       if (Get(url, off, len, out, err)) return true;
+      if (IsBrowserCheckError(*err)) return false;
       if (attempt >= cfg.part_retries) return false;
       refresh = LinkMayHaveExpired(*err);
       Say("data file " + std::to_string(id) + ": " + *err + "; retrying");
@@ -292,6 +293,10 @@ struct Run {
       }
       *err = url + ": probe " +
              (p.error.empty() ? "HTTP " + std::to_string(p.status) : p.error);
+      if (p.browser_check) {
+        *err += std::string(": ") + kBrowserCheckText;
+        return -1;
+      }
       if (attempt >= cfg.part_retries) return -1;
       refresh = LinkMayHaveExpired(*err);
       Say("data file " + std::to_string(id) + ": " + *err + "; retrying");
@@ -477,6 +482,7 @@ bool StageWhole(Run &run, Job &j, std::string *err) {
       return true;
     }
     *err = j.obj.path + ": " + r.error;
+    if (IsBrowserCheckError(r.error)) return false;
     if (attempt >= run.cfg.part_retries) return false;
     refresh = Run::LinkMayHaveExpired(r.error);
     run.Say(*err + "; retrying");
@@ -562,6 +568,7 @@ DataverseStageResult DataverseStage(const std::string &src,
     for (int attempt = 0;; ++attempt) {
       if (run.Get(DataverseDatasetApiUrl(run.src), 0, 0, &body, &res.error))
         break;
+      if (IsBrowserCheckError(res.error)) return res;
       if (attempt >= run.cfg.part_retries) return res;
       run.Say(res.error + "; retrying");
       run.Backoff(attempt + 1);

@@ -115,8 +115,15 @@ int main(int argc, char* argv[]) {
 
     // Load OMNI file and parse transfers
     std::vector<clio::cae::core::RunStep> runs;
+    std::vector<clio::cae::core::LocalCopy> copies;
     std::vector<clio::cae::core::AssimilationCtx> contexts =
-        clio::cae::core::LoadOmni(omni_file_path, &runs);
+        clio::cae::core::LoadOmni(omni_file_path, &runs, &copies);
+
+    std::string copy_err = clio::cae::core::ApplyLocalCopies(copies, &contexts);
+    if (!copy_err.empty()) {
+      HLOG(kError, "local_copy not ready, nothing was submitted:\n{}", copy_err);
+      return 1;
+    }
 
     // `run:` steps transform sources here, in the client, before anything is
     // submitted; the runtime only ever sees their output files.
@@ -157,6 +164,14 @@ int main(int argc, char* argv[]) {
              "  Cause: include_patterns matched no dataset in the file. "
              "Note '*' DOES cross '/' (fnmatch flags=0), so a trailing "
              "wildcard is valid; check the path prefix instead.");
+      } else if (result == clio::cae::core::kBrowserCheckError &&
+                 num_tasks_scheduled < contexts.size()) {
+        // Transfers run in order, so the count is the failed one's index.
+        HLOG(kError,
+             "  Cause: transfer {}: the site lets only browsers download {}. "
+             "Download it in a browser, then add 'local_copy: <path>' (and "
+             "ideally 'sha256: <digest>') to the transfer.",
+             num_tasks_scheduled + 1, contexts[num_tasks_scheduled].src);
       } else {
         HLOG(kError,
              "  Check the RUNTIME log for the underlying cause: assimilation "

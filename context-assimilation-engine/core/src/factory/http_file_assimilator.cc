@@ -6,6 +6,7 @@
  */
 
 #include <clio_runtime/clio_runtime.h>
+#include <clio_cae/core/constants.h>
 #include <clio_cae/core/factory/http_auth.h>
 #include <clio_cae/core/factory/http_fetch.h>
 #include <clio_cae/core/factory/http_file_assimilator.h>
@@ -70,6 +71,7 @@ int HttpFileAssimilator::Run(const AssimilationCtx& ctx) {
   if (!r.ok) {
     HLOG(kError, "HttpFileAssimilator: {} -> {} FAILED: {}", src_log, dst_path,
          r.error);
+    if (IsBrowserCheckError(r.error)) return kBrowserCheckError;
     return r.probe.status >= 400 ? -r.probe.status : -13;
   }
   if (r.skipped) {

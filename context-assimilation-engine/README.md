@@ -274,6 +274,34 @@ listed in the `manifest` blob of the destination tag. The staging directory is
 `$CAE_DATAVERSE_CACHE/web_<host>_<path>`. To `file::<path>` the URL is still
 downloaded whole, as before.
 
+**Web files a person has to download (`local_copy:`):**
+
+```yaml
+transfers:
+  - src: https://repository.example.edu/files/data.h5   # never contacted
+    dst: iowarp::data
+    format: hdf5
+    local_copy: downloads/data.h5       # where the browser download was saved
+    sha256: 9f86d081...                 # 64 hex digits (optional)
+```
+
+Some sites answer anything but a browser with a check page. CAE does not try to
+pass such a check. When it meets a Cloudflare one (the `cf-mitigated: challenge`
+response header) it stops at the first request, and `clio_cae` names the
+transfer. Download the file in a browser and point `local_copy` at it.
+
+- **What gets ingested:** the transfer runs as if `src` were `hdf5::`, `csv::`
+  or `file::<local_copy>`, chosen by `format` as for `run_out`. So tags and
+  `dataset_filter` work as for a local file, not as for a web file, and the
+  members of a zip are not opened. `src` only records where the data came from.
+- **Checks:** a missing file or a wrong `sha256` stops the whole ingest before
+  anything is submitted. Every such transfer is listed, with the URL to download
+  and the path to save it to.
+- **With `run:`:** the script gets the path of the local copy.
+- **Paths:** as for `run_out`: `${VAR}` is expanded, relative paths resolve
+  against the OMNI file's directory, and the runtime process must be able to
+  read the file.
+
 **Transforming a source first (`run:`):**
 
 ```yaml
@@ -317,6 +345,7 @@ in order, as the user running `clio_cae`, and never inside the runtime.
 | `range_off` / `range_size` | Byte range within source (0 = full file) |
 | `src_token` / `dst_token` | Auth tokens; environment variables are expanded |
 | `dataset_filter` | HDF5 dataset / CSV column (`/<header>`) include/exclude glob patterns; for `dataverse://`, file and zip-member patterns |
+| `local_copy` / `sha256` | Browser download that stands in for an `http(s)://` `src`, and its digest (see above) |
 | `run` / `run_out` | Script that turns `src` into `run_out` before ingest (see above) |
 
 A per-transfer key not in this table is logged as a warning and ignored.

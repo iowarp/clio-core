@@ -42,6 +42,10 @@ namespace clio::cae::core {
 // This ID uniquely identifies the CAE core container pool
 constexpr clio::run::PoolId kCaePoolId(400, 0);
 
+// Assimilation result code: the site answered with a browser check instead of
+// the data. Outside the ranges of the other codes (-1..-99, and -<HTTP status>).
+constexpr int kBrowserCheckError = -1403;
+
 }  // namespace clio::cae::core
 
 #endif  // CLIO_CAE_CORE_CONSTANTS_H_
