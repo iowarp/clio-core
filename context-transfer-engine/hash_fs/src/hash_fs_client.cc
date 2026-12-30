@@ -850,7 +850,8 @@ namespace {
  * writes ahead of other files' (core::kSyncLandOnly). Without it a small
  * file's page waits behind everything buffered before it, seconds of other
  * files' data under heavy writes (#1821). It only sets the order: the waiter
- * still checks that its pages landed.
+ * still checks that its pages landed. Big files landing at the same time are
+ * answered together (core::kSyncTogether).
  */
 class LandFirst {
  public:
@@ -867,7 +868,9 @@ class LandFirst {
     if (asked_ || !cte_->HasCache()) return;
     asked_ = true;
     task_ = cte_->AsyncSyncTag(tag_, clio::run::PoolQuery::Local(), -1,
-                               nullptr, clio::cte::core::kSyncLandOnly);
+                               nullptr,
+                               clio::cte::core::kSyncLandOnly |
+                                   clio::cte::core::kSyncTogether);
   }
 
  private:

@@ -174,6 +174,12 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   clio::run::TaskResume LandOnly(
       clio::run::shared_ptr<clio::cte::core::SyncTagTask> &task);
+  /**
+   * core::kSyncTogether: a big file has landed; wait until no other one of
+   * this node is landing, for at most as long as this one took.
+   * @param took_ms how long the file took to land
+   */
+  clio::run::TaskResume AwaitBigLandings(double took_ms);
   clio::run::TaskResume FlushLog(clio::run::shared_ptr<FlushLogTask> &task);
   /**
    * Periodic, and never waits: publish which homes are down, drop every copy
@@ -492,6 +498,11 @@ class Runtime : public clio::cte::core::CoreInterposer {
    */
   LandTargets TagBarrier(const TagId &tag);
   /**
+   * @param tag a tag TagBarrier was called for
+   * @return bytes of it that are staged and not yet being written
+   */
+  clio::run::u64 WaitedBytes(const TagId &tag) const;
+  /**
    * @param t a barrier's targets; those met are removed
    * @return whether every range the barrier covers has landed
    */
@@ -530,6 +541,10 @@ class Runtime : public clio::cte::core::CoreInterposer {
   clio::run::u64 turn_no_ = 0;        ///< turns taken
   /** Bytes a waited-for tag flushes before the next one's turn. */
   static constexpr clio::run::u64 kTurnBytes = 1ull << 20;
+  /** Files of kBigLandBytes or more that a kSyncTogether sync waits for. */
+  std::atomic<clio::run::u32> big_landings_{0};
+  /** Least staged bytes for a file to count in big_landings_. */
+  static constexpr clio::run::u64 kBigLandBytes = 64ull << 20;
   /** Every so many turns, one is stage_'s. */
   static constexpr clio::run::u64 kOldestTurn = 4;
   /** TagKey -> progress of each tag with ranges not landed (stage_mu_). */

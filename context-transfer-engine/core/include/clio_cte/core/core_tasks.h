@@ -6572,6 +6572,12 @@ GLOBAL_CROSS_CONST clio::run::u32 kSyncLandOnly = 0x8;
  *  the task survives the death of every process, not a power loss. For
  *  background saves, which an ordinary sync completes later. */
 GLOBAL_CROSS_CONST clio::run::u32 kSyncHandOver = 0x10;
+/** SyncTagTask::sync_flags_, with kSyncLandOnly: an fsync follows. If the
+ *  file had much to land, the answer waits, for at most as long as that
+ *  took, until the other such files of the node have landed too. Their
+ *  fsyncs then share one flush of the drives, where one flush per file would
+ *  slow down what the others still write. */
+GLOBAL_CROSS_CONST clio::run::u32 kSyncTogether = 0x20;
 
 struct SyncTagTask : public clio::run::Task {
   IN TagId tag_id_;              ///< Tag whose blobs must become durable

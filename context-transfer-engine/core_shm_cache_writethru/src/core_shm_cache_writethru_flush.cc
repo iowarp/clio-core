@@ -789,6 +789,15 @@ LandTargets Runtime::TagBarrier(const TagId &tag) {
   return t;
 }
 
+clio::run::u64 Runtime::WaitedBytes(const TagId &tag) const {
+  std::lock_guard<std::mutex> g(stage_mu_);
+  auto it = waited_.find(TagKey(tag.major_, tag.minor_));
+  if (it == waited_.end()) return 0;
+  clio::run::u64 bytes = 0;
+  for (const StagedRange &s : it->second) bytes += s.r_.size_;
+  return bytes;
+}
+
 bool Runtime::Landed(LandTargets *t) {
   std::lock_guard<std::mutex> g(stage_mu_);
   while (!t->empty()) {
