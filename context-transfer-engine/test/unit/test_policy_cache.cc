@@ -643,12 +643,14 @@ TEST_CASE("Write-back: partial writes under continuous flushing are exact",
  * blobs that flush made durable.
  * @param pool the write-back cache
  * @param tag_name a tag of this case's own
+ * @param late_bytes size of the blob written meanwhile
  */
 static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
-                                           const std::string &tag_name) {
+                                           const std::string &tag_name,
+                                           size_t late_bytes) {
   auto *fx = Fixture();
   const TagId tag = MakeTag(tag_name);
-  const std::string early = Payload(4096, 'e'), late = Payload(4096, 'l');
+  const std::string early = Payload(4096, 'e'), late = Payload(late_bytes, 'l');
   REQUIRE(FlushCache(pool) == 0);  // nothing of earlier cases is dirty
   REQUIRE(Put(pool, tag, "early", 0, early) == 0);
   { std::ofstream f(fx->p_.flush_hold); }
@@ -671,9 +673,11 @@ static clio::run::u64 FlushedWithLateWrite(const clio::run::PoolId &pool,
 
 TEST_CASE("Write-back: a blob written during a continuous flush joins it",
           "[cte][policy_cache][write_back]") {
-  REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_join") == 2);
+  REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_join", 65536) == 2);
+  // Small blobs wait for the next flush: many are written again and again.
+  REQUIRE(FlushedWithLateWrite(kFlowPool, "pc_wb_flow_small", 4096) == 1);
   // Without continuous flushing a flush takes what was dirty at its start.
-  REQUIRE(FlushedWithLateWrite(kBackPool, "pc_wb_no_join") == 1);
+  REQUIRE(FlushedWithLateWrite(kBackPool, "pc_wb_no_join", 65536) == 1);
 }
 
 TEST_CASE("Write-back: a batch of partial writes is absorbed",

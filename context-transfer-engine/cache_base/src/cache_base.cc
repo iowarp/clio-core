@@ -97,6 +97,9 @@ constexpr clio::run::u64 kFlushJoinNs = 2000ull * 1000 * 1000;
 constexpr clio::run::u64 kFlushJoinPollNs = 2ull * 1000 * 1000;
 /** A blob written less than this ago does not join: it may be growing (ns). */
 constexpr clio::run::u64 kFlushJoinAgeNs = 10ull * 1000 * 1000;
+/** Least dirty bytes for a blob to join a running flush. Small blobs are often
+ *  written over and over (directories, inodes): once per flush is enough. */
+constexpr clio::run::u64 kFlushJoinMinBytes = 64ull * 1024;
 /** Least time between two fill-level queries of the volatile core (ns). */
 constexpr clio::run::u64 kFillCheckNs = 10ull * 1000 * 1000;
 /** Wait between checks for a shared round to complete (us). */
@@ -1368,6 +1371,7 @@ void CacheBase::FlushJoinNew(FlushPipe *p) {
       }
       auto it = entries_.find(key);
       if (it == entries_.end() ||
+          it->second.DirtyBytes() < kFlushJoinMinBytes ||
           it->second.written_ns_ + kFlushJoinAgeNs > now ||
           (n > 1 && core::BlobHash(it->second.tag_, it->second.name_) % n !=
                         container_id_)) {

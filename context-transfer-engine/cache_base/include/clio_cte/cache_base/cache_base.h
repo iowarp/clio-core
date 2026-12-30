@@ -279,6 +279,12 @@ class CacheBase : public clio::cte::core::DualTargetInterposer {
     std::vector<Extent> dirty_;    ///< ranges newer than persistent
     clio::run::u64 last_ns_ = 0;   ///< LRU
     clio::run::u64 written_ns_ = 0;  ///< last write to dirty_ (steady clock)
+    /** @return how many bytes dirty_ covers */
+    clio::run::u64 DirtyBytes() const {
+      clio::run::u64 sum = 0;
+      for (const Extent &x : dirty_) sum += x.second - x.first;
+      return sum;
+    }
     /** @return the context to write dirty_ to persistent with */
     core::Context FlushCtx() const {
       core::Context ctx;
