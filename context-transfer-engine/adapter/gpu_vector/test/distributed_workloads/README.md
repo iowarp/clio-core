@@ -30,7 +30,7 @@ The docker gates are opt-in:
 `-DCLIO_CORE_ENABLE_DOCKER_TESTS=ON`; the SYCL ones additionally need
 `-DCLIO_GV_SYCL_BUILD_DIR=build-syclreg` because DPC++ and nvcc cannot share a
 build tree, and the newcoro ones `-DCLIO_GV_COROC=ON` (or a path) with
-`context-runtime/coroc/build.sh` having been run.
+`context-runtime/coroc/scripts/build.sh` having been run.
 
 ## The four editions, and why the newcoro ones are gated separately
 

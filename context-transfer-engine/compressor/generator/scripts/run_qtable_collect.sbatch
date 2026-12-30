@@ -4,7 +4,7 @@
 # (chunk × compressor) units round-robin via SLURM_PROCID/NPROCS.
 #
 #   sbatch --nodes=4 --export=WORKFLOW=montage,INPUT_DIR=/home/llogan/jarvis-runs/montage \
-#          run_qtable_collect.sbatch
+#          scripts/run_qtable_collect.sbatch
 #
 # Env overrides:
 #   WORKFLOW             logical workflow id (also CSV filename stem)
