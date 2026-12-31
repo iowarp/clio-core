@@ -269,15 +269,22 @@ clio::run::TaskResume Runtime::GetOrCreatePool(
   // Wait (cooperatively) for compose to create such a pool, then bind to it.
   // A create with NO pool id is a lookup by name (clients that assume no
   // fixed id find composed pools that way); it waits the same way.
+  // A program outside the runtime waits for the whole compose: what a pool
+  // answers can depend on the pools composed after it. The CTE core names the
+  // shm cache in front of it, and a client told "none" because the cache was
+  // still to come stayed on the bare core for good (#1828). Compose itself
+  // never sends such a task, so it cannot wait for itself here.
   const bool by_name = task->new_pool_id_.IsNull();
+  const bool whole_compose = task->task_flags_.Any(TASK_EXTERNAL_CLIENT);
   if (!task->do_compose_ &&
       (by_name ? IsComposedPoolName(pool_name)
                : IsComposedPool(task->new_pool_id_))) {
     auto *rm = CLIO_RUNTIME_MANAGER;
     const auto t0 = std::chrono::steady_clock::now();
     while (rm != nullptr && !rm->compose_done_.load(std::memory_order_acquire) &&
-           (by_name ? pool_manager->FindPoolByName(pool_name).IsNull()
-                    : !pool_manager->HasPool(task->new_pool_id_)) &&
+           (whole_compose ||
+            (by_name ? pool_manager->FindPoolByName(pool_name).IsNull()
+                     : !pool_manager->HasPool(task->new_pool_id_))) &&
            std::chrono::steady_clock::now() - t0 < std::chrono::seconds(300)) {
       CLIO_CO_AWAIT(clio::run::yield(2000));
     }
