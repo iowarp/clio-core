@@ -313,6 +313,38 @@ TEST_CASE("ClientRetry - Runtime Killed In Mid-Answer SHM",
   TestRuntimeReplaced(true, 3000);
 }
 
+/**
+ * Requests made while no runtime is there wait for the next one, also those
+ * that go to an inbound ring this client never used: it can't be opened any
+ * more. Several at once, since a lone request always takes the first ring.
+ */
+TEST_CASE("ClientRetry - Requests While Runtime Is Gone SHM",
+          "[client_retry][shm]") {
+  constexpr int kRequests = 4;
+  setenv("CLIO_CLIENT_RETRY_TIMEOUT", "30", 1);
+  clio::run::test::RuntimeServer first;
+  REQUIRE(first.Start());
+  REQUIRE(first.WaitForReady());
+  setenv("CLIO_IPC_MODE", "SHM", 1);
+  setenv("CLIO_WITH_RUNTIME", "0", 1);
+  REQUIRE(CLIO_INIT(RuntimeMode::kClient, false));
+  REQUIRE(CreatePoolInTime(8300));
+  first.Kill();
+  std::atomic<int> good{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kRequests; ++i) {
+    threads.emplace_back([&good, i] {
+      if (CreatePoolInTime(8301 + i)) ++good;
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+  clio::run::test::RuntimeServer second;
+  const bool up = second.Start() && second.WaitForReady();
+  for (auto &t : threads) t.join();
+  REQUIRE(up);
+  REQUIRE(good.load() == kRequests);
+}
+
 TEST_CASE("ClientRetry - Server Restart TCP", "[client_retry][tcp]") {
   TestServerRestart("TCP");
 }
