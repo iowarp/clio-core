@@ -42,10 +42,13 @@
  * "no cache", and the client would run without one for good.
  */
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 
 #include "clio_cte/core/core_client.h"
 #include "clio_ctp/introspect/system_info.h"
@@ -108,6 +111,19 @@ compose:
 )";
 }
 
+/**
+ * Wait up to 30 s for a file to appear, and a moment more for its owner to
+ * listen on it.
+ * @param path the file
+ */
+void WaitForFile(const std::string &path) {
+  for (int i = 0; i < 3000 && !fs::exists(path); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(fs::exists(path));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
 }  // namespace
 
 TEST_CASE("EarlyClient - a client that beats the compose still gets the cache",
@@ -118,12 +134,23 @@ TEST_CASE("EarlyClient - a client that beats the compose still gets the cache",
   WriteServerConfig(conf.string());
   ctp::SystemInfo::Setenv("CLIO_SERVER_CONF", conf.string(), 1);
 
+  const std::string socket = ctp::SystemInfo::GetMemfdPath(
+      "clio_" + std::to_string(kPort) + ".ipc");
+  std::error_code ignored;
+  fs::remove(socket, ignored);  // of an earlier daemon
   clio::run::test::RuntimeServer server;
   REQUIRE(server.Start(kPort));
-  // No WaitForReady: the client itself waits until the daemon answers, and
-  // must arrive before the compose is finished.
+  // No WaitForReady: the client must arrive before the compose is finished.
+  // Only the socket has to be there, which the daemon binds before it
+  // composes: macOS refuses a connection to a missing one at once.
+  WaitForFile(socket);
   REQUIRE(clio::run::CLIO_INIT(clio::run::RuntimeMode::kClient, false));
+  const auto t0 = std::chrono::steady_clock::now();
   REQUIRE(clio::cte::core::CLIO_CTE_CLIENT_INIT());
+  std::printf("early client: bound to the cache after %lld ms\n",
+              static_cast<long long>(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count()));
 
   auto *cte = CLIO_CTE_CLIENT;
   REQUIRE(cte->HasCache());
