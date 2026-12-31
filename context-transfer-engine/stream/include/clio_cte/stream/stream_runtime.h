@@ -61,6 +61,7 @@
 #include <clio_runtime/clio_runtime.h>
 #include <clio_cte/core/core_client.h>
 #include <clio_cte/core/record_log.h>
+#include <clio_cte/core/sync_pool.h>
 #include <clio_cte/stream/stream_client.h>
 #include <clio_cte/stream/stream_tasks.h>
 
@@ -445,6 +446,14 @@ class Runtime : public clio::run::Container {
    *        kReadyWaitMs
    */
   clio::run::TaskResume AwaitReady(bool &ok);
+  /**
+   * Make every size logged so far survive power loss. The drive's flush can
+   * take a second while large files are written, so it runs on a helper
+   * thread, and the worker goes on with other tasks. Callers that arrive
+   * during one share the next.
+   * @param ok OUT false if the flush failed
+   */
+  clio::run::TaskResume SyncLogOffWorker(bool &ok);
   /** Set once Create has bound its clients and opened the log. */
   std::atomic<bool> ready_{false};
   /** Longest a task waits for Create (ms). */
@@ -505,6 +514,13 @@ class Runtime : public clio::run::Container {
   std::unordered_map<clio::run::u64, StreamPlan> open_plans_;
   clio::run::u64 next_plan_id_ = 1;
   clio::cte::core::RecordLog log_;
+  /** SyncLogOffWorker: a sync is under way; syncs started; the number of the
+   *  last one that succeeded. */
+  std::atomic<bool> log_sync_busy_{false};
+  std::atomic<clio::run::u64> log_syncs_started_{0};
+  std::atomic<clio::run::u64> log_syncs_done_{0};
+  /** Runs those syncs; after log_, so that it stops before the log goes. */
+  clio::cte::core::SyncPool log_sync_pool_{1};
   /** Unforced size-log records are fsynced at least this often (ms), so a
    *  power loss loses at most this much of them (like ext4's commit). */
   static constexpr int kLogSyncPeriodMs = 5000;
