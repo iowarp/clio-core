@@ -153,6 +153,8 @@ class StatCache {
     u64 own = 0;          ///< own_seq_ of the last change made here
     u64 revoke = 0;       ///< sequence of the last revoke
     u64 revoke_ms = 0;    ///< when it came; older than a lease: void
+    u64 stat = 0;         ///< sequence of the last kRevokeStat
+    u64 stat_ms = 0;      ///< when it came
   };
   static constexpr size_t kBuckets = 4096;
   static constexpr size_t kMaxItems = 1u << 18;
@@ -163,6 +165,9 @@ class StatCache {
   static bool Split(const std::string &path, std::vector<std::string> *out);
   /** Whether something changed the bucket's items after `b` / `seq`. */
   bool ChangedLocked(const Mark &m, const Begun &b, u64 seq) const;
+  /** Whether a kRevokeStat numbered above `seq` reached the bucket: only
+   *  has_xattr of attributes read under that grant may be used. */
+  bool StatRevokedLocked(const Mark &m, u64 seq) const;
   /** A live cached name; false on a miss. */
   bool FindName(u64 dir, const std::string &name, Name *out);
   /** Live cached attributes with their size; false on a miss. */

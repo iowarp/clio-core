@@ -130,6 +130,10 @@ bool StatCache::ChangedLocked(const Mark &m, const Begun &b, u64 seq) const {
   return m.revoke > seq && NowMs() < m.revoke_ms + kMaxDaemonLeaseMs;
 }
 
+bool StatCache::StatRevokedLocked(const Mark &m, u64 seq) const {
+  return m.stat > seq && NowMs() < m.stat_ms + kMaxDaemonLeaseMs;
+}
+
 bool StatCache::FindName(u64 dir, const std::string &name, Name *out) {
   std::shared_lock<std::shared_mutex> g(mu_);
   auto it = names_.find(Key(dir, name));
@@ -182,7 +186,8 @@ void StatCache::Keep(const Begun &b, const GetattrTask &t, u64 dir,
   if (item.id == 0 || t.attr_ms_ == 0) return;
   const Mark &m = attr_marks_[std::hash<u64>()(item.id) % kBuckets];
   if (!ChangedLocked(m, b, t.grant_seq_)) {
-    attrs_[item.id] = Attr{item, sized, b.at_ms + t.attr_ms_};
+    attrs_[item.id] = Attr{item, sized && !StatRevokedLocked(m, t.grant_seq_),
+                           b.at_ms + t.attr_ms_};
   }
 }
 
@@ -318,7 +323,7 @@ void StatCache::OwnPath(const Begun &b, const std::string &path,
                         const LeaseGrants &grants,
                         const Item *file) {
   // Asked before mu_ is taken: it takes the client's descriptor lock.
-  const bool sized = file != nullptr && keep_(file->id);
+  bool sized = file != nullptr && keep_(file->id);
   std::vector<std::string> parts;
   const bool plain = Split(path, &parts) && !parts.empty();
   std::unique_lock<std::shared_mutex> g(mu_);
@@ -358,6 +363,10 @@ void StatCache::OwnPath(const Begun &b, const std::string &path,
   if (!all_ok || file == nullptr ||
       !unchanged(attr_marks_[std::hash<u64>()(file->id) % kBuckets])) {
     keep.attr_ms_ = 0;
+  }
+  if (file != nullptr) {
+    const Mark &m = attr_marks_[std::hash<u64>()(file->id) % kBuckets];
+    sized = sized && !StatRevokedLocked(m, grants.seq_);
   }
   ++own_seq_;
   if (id != 0) OwnInodeLocked(id);
@@ -428,6 +437,12 @@ void StatCache::OnRevokes(const std::vector<LeaseRevoke> &revs) {
       m.revoke = r.seq_;
       m.revoke_ms = now;
       attrs_.erase(r.id_);
+    } else if (r.kind_ == kRevokeStat) {
+      Mark &m = attr_marks_[std::hash<u64>()(r.id_) % kBuckets];
+      m.stat = r.seq_;
+      m.stat_ms = now;
+      auto it = attrs_.find(r.id_);
+      if (it != attrs_.end()) it->second.sized = false;
     } else if (r.kind_ == kRevokeEntry) {
       const std::string key = Key(r.id_, r.name_);
       Mark &m = name_marks_[std::hash<std::string>()(key) % kBuckets];
