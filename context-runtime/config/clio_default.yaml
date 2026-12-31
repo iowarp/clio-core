@@ -1094,6 +1094,10 @@ compose:
   #   CLIO_FUSE_MAX_THREADS       FUSE requests the mount serves at once.
   #                               Default 64. libfuse 3.12+ otherwise caps the
   #                               pool at 10. 0 = libfuse default.
+  #   CLIO_FUSE_GUARD             1 (default): a small process beside the
+  #                               mount (clio_fuse_guard, Linux) frees the
+  #                               programs using it if the mount is killed and
+  #                               cannot finish exiting. 0 = none.
   - mod_name: clio_cte_hash_fs
     pool_name: clio_cte_hash_fs
     pool_query: local

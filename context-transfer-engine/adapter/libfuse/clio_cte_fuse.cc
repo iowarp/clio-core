@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "clio_cte/generic_fs/generic_fs.h"
+#include "fuse_guard.h"
 
 // ===========================================================================
 // Platform
@@ -782,6 +783,9 @@ bool OwnPages(fuse_conn_info *conn) {
 }
 
 void *Init(fuse_conn_info *conn, fuse_config *cfg) {
+#ifdef __linux__
+  clio::cte::fuse_guard::Mounted();
+#endif
   TrackRequests(conn);
   // Connect after daemonizing: the runtime client's threads must live in
   // the process that serves the mount. The pool may not exist yet when the
@@ -1486,8 +1490,16 @@ int main(int argc, char *argv[]) {
 #if defined(__linux__) && FUSE_VERSION >= FUSE_MAKE_VERSION(3, 14)
   if (argc >= 2 && std::strncmp(argv[argc - 1], "/dev/fd/", 8) == 0) {
     const int fd = std::atoi(argv[argc - 1] + 8);
-    if (fd >= 0) return MainOnFd(argc - 1, argv, fd, &ops);
+    if (fd >= 0) {
+      const char *mnt = std::getenv("CLIO_CTE_FUSE_MOUNTPOINT");
+      clio::cte::fuse_guard::Start(argc, argv, mnt != nullptr ? mnt : "");
+      return MainOnFd(argc - 1, argv, fd, &ops);
+    }
   }
+#endif
+#ifdef __linux__
+  clio::cte::fuse_guard::Start(
+      argc, argv, clio::cte::fuse_guard::MountPointOf(argc, argv));
 #endif
   std::vector<std::string> args = MountArgs(argc, argv);
   std::vector<char *> cargv;
