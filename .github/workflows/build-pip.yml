@@ -728,10 +728,10 @@ jobs:
               echo "  $mod: ok"
             done
 
-            echo "=== Cache, replication, stream, filesystem chimods present ==="
+            echo "=== shm cache, replication, stream, filesystem chimods present ==="
             # They ship by default (#886/#899; hash_fs needs stream); a
             # missing lib means the pip_package component lost them.
-            for mod in cache replication stream hash_fs shm_hashfs single_fs \
+            for mod in core_shm_cache_writethru replication stream hash_fs shm_hashfs single_fs \
                        shm_singlefs; do
               if ! ls "$LIB_DIR"/libclio_cte_${mod}_* >/dev/null 2>&1; then
                 echo "FAIL: libclio_cte_${mod}_* missing from wheel lib dir"
@@ -1034,11 +1034,11 @@ jobs:
           throw "clio_cte_fuse --help died with exit code $LASTEXITCODE"
         }
 
-        Write-Host "=== Cache + replication chimods present (#899) ==="
+        Write-Host "=== shm cache + replication chimods present (#899) ==="
         # DLLs are RUNTIME artifacts on Windows, so they land in bin/ (import
         # .lib archives go to lib/) — search both.
-        python -c "import iowarp_core, glob, os, sys; dirs = [iowarp_core.get_lib_dir(), iowarp_core.get_bin_dir()]; missing = [m for m in ('cache', 'replication') if not any(glob.glob(os.path.join(d, f'*clio_cte_{m}_*')) for d in dirs)]; sys.exit(f'missing chimods: {missing}' if missing else 0)"
-        if ($LASTEXITCODE -ne 0) { throw "cache/replication chimod DLLs missing from wheel" }
+        python -c "import iowarp_core, glob, os, sys; dirs = [iowarp_core.get_lib_dir(), iowarp_core.get_bin_dir()]; missing = [m for m in ('core_shm_cache_writethru', 'replication') if not any(glob.glob(os.path.join(d, f'*clio_cte_{m}_*')) for d in dirs)]; sys.exit(f'missing chimods: {missing}' if missing else 0)"
+        if ($LASTEXITCODE -ne 0) { throw "shm cache/replication chimod DLLs missing from wheel" }
 
         Write-Host "=== Web dashboard compiled in and its pages shipped ==="
         python installers/pip/check_wheel_dashboard.py
