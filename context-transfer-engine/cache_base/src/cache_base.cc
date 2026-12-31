@@ -2603,6 +2603,30 @@ clio::run::TaskResume CacheBase::FillAfterMiss(
   CLIO_TASK_BODY_END
 }
 
+clio::run::TaskResume CacheBase::LoadAhead(TagId tag, std::string name,
+                                           std::string key) {
+  CLIO_TASK_BODY_BEGIN
+  {
+    if (params_.Fill() == FillMode::kNone || Cached(key)) CLIO_CO_RETURN;
+    CLIO_CO_AWAIT(LockShared(key));
+    if (!Cached(key) && ClaimFill(key)) {
+      auto sz = pers_client_.AsyncGetBlobSize(tag, name,
+                                              clio::run::PoolQuery::Local());
+      CLIO_CO_AWAIT(sz);
+      const bool full = EvictCleanOnly() && KnownFull(sz->size_) &&
+                        no_clean_.load(std::memory_order_relaxed);
+      if (sz->GetReturnCode() == 0 && sz->size_ > 0 && !full) {
+        clio::run::u32 rc = 0;  // a failed load only costs its reader time
+        CLIO_CO_AWAIT(FillFromPersistent(tag, name, sz->size_, &rc));
+      }
+      ReleaseFill(key);
+    }
+    UnlockShared(key);
+  }
+  CLIO_CO_RETURN;
+  CLIO_TASK_BODY_END
+}
+
 clio::run::TaskResume CacheBase::GetBlobShared(
     clio::run::shared_ptr<core::GetBlobTask> &task, std::string name,
     std::string key, bool *served) {
@@ -2690,6 +2714,11 @@ clio::run::TaskResume CacheBase::GetBlob(
     }
     CLIO_CO_AWAIT(DropCleanIfHeldDead());
     const std::string key = Key(task->tag_id_, name);
+    if ((task->flags_ & core::kCtePrefetchHint) != 0 && task->size_ <= 1) {
+      CLIO_CO_AWAIT(LoadAhead(task->tag_id_, name, key));
+      task->SetReturnCode(0);
+      CLIO_CO_RETURN;
+    }
     bool served = false;
     CLIO_CO_AWAIT(GetBlobShared(task, name, key, &served));
     if (!served) CLIO_CO_AWAIT(GetBlobLocked(task, name, key));

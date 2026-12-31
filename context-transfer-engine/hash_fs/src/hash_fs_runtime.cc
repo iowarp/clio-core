@@ -196,7 +196,7 @@ clio::run::TaskResume Runtime::Create(clio::run::shared_ptr<CreateTask> &task) {
   next_pool_id_ = cfg.next_pool_id_;
   page_score_ = cfg.PageScore();
   read_ahead_pages_ = cfg.read_ahead_pages_ < 0
-                          ? DefaultReadAheadPages()
+                          ? kReadAheadPages
                           : static_cast<clio::run::u64>(cfg.read_ahead_pages_);
   if (page_score_.Enabled()) {
     HLOG(kInfo, "filesystem: file data pages are placed with score {} (the "

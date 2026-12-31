@@ -3591,8 +3591,8 @@ class Runtime : public clio::run::Container {
   /** Owner -> NodeStatesVersion() when it had refused for the whole wait. */
   std::map<clio::run::u32, clio::run::u64> refusing_;
   std::atomic<size_t> refusing_n_{0};  ///< refusing_.size()
-  /** @return read_ahead_pages when the configuration leaves it to us */
-  virtual clio::run::u64 DefaultReadAheadPages() const { return 0; }
+  /** read_ahead_pages when the configuration leaves it to us. */
+  static constexpr clio::run::u64 kReadAheadPages = 32;
   clio::run::u64 read_ahead_pages_ = 0;  ///< see FilesystemConfig; 0: off
   clio::cte::core::ReadRuns read_runs_;  ///< by packed tag
   /**

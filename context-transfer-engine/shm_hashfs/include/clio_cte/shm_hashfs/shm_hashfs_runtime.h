@@ -51,10 +51,6 @@ class Runtime : public clio::cte::hash_fs::Runtime {
   using CreateParams = ShmHashFsConfig;  // required by CLIO_TASK_CC
   Runtime() = default;
   ~Runtime() override = default;
-
- protected:
-  /** The shm cache below keeps what is loaded ahead. */
-  clio::run::u64 DefaultReadAheadPages() const override { return 32; }
 };
 
 }  // namespace clio::cte::shm_hashfs
