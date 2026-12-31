@@ -112,15 +112,32 @@ compose:
 }
 
 /**
+ * Whether a directory lists a file. Windows cannot open a socket file, so
+ * asking for the file itself (fs::exists) throws there.
+ * @param path the file
+ * @return true when its directory has an entry of its name
+ */
+bool Listed(const fs::path &path) {
+  std::error_code ec;
+  fs::directory_iterator it(path.parent_path(), ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    if (it->path().filename() == path.filename()) return true;
+  }
+  return false;
+}
+
+/**
  * Wait up to 30 s for a file to appear, and a moment more for its owner to
  * listen on it.
  * @param path the file
  */
-void WaitForFile(const std::string &path) {
-  for (int i = 0; i < 3000 && !fs::exists(path); ++i) {
+void WaitForFile(const fs::path &path) {
+  bool there = Listed(path);
+  for (int i = 0; i < 3000 && !there; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    there = Listed(path);
   }
-  REQUIRE(fs::exists(path));
+  REQUIRE(there);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 
